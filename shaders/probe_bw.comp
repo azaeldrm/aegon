@@ -1,0 +1,27 @@
+#version 450
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf {
+    uvec4 data[];
+};
+layout(set = 0, binding = 1) writeonly buffer OutBuf {
+    uvec4 out_data[];
+};
+layout(push_constant) uniform Params {
+    uint num_vec4;
+    uint iters;
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    uvec4 acc = uvec4(0u);
+    for (uint it = 0u; it < pc.iters; it++) {
+        for (uint i = gid; i < pc.num_vec4; i += stride) {
+            acc ^= data[i];
+        }
+    }
+    if (gid < 256u) {
+        out_data[gid] = acc;
+    }
+}

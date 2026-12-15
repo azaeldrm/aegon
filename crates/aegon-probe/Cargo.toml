@@ -1,0 +1,14 @@
+[package]
+name = "aegon-probe"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "aegon_probe"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "aegon-probe"
+path = "src/main.rs"
+
+[dependencies]

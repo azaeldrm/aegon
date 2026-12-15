@@ -1,0 +1,13 @@
+# Toolchains & build artifacts
+/.toolchain/
+/target/
+*.o
+*.so
+*.apk
+*.dex
+*.spv
+*.keystore
+
+# Local scratch & device dumps
+/.local/
+/probes/build/
