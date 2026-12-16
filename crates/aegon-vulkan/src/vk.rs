@@ -73,10 +73,12 @@ const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 2;
 const VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT: VkFlags = 1;
 const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
+const VK_PIPELINE_STAGE_HOST_BIT: VkFlags = 0x0000_4000;
 const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: VkFlags = 0x0000_1000;
+const VK_ACCESS_HOST_READ_BIT: VkFlags = 0x0000_2000;
 const VK_WHOLE_SIZE: VkDeviceSize = !0u64;
 
 const fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
@@ -1314,6 +1316,28 @@ impl VkContext {
     }
 
     pub fn submit_and_wait(&self) -> Result<(), String> {
+        // Vulkan spec Section 6.9: make GPU compute/transfer writes visible to both subsequent
+        // compute reads AND host CPU readbacks (flushes dGPU L2 cache over PCIe before fence!).
+        let host_mb = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+        };
+        unsafe {
+            (self.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                1,
+                &host_mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
         let rc = unsafe { (self.end_cmd_buf)(self.cmd_buf) };
         if rc != VK_SUCCESS {
             return Err(format!("vkEndCommandBuffer failed: {rc}"));
@@ -1330,6 +1354,7 @@ impl VkContext {
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let rc = unsafe { (self.queue_submit)(self.queue, 1, &si, self.fence) };
         if rc != VK_SUCCESS {
             return Err(format!("vkQueueSubmit failed: {rc}"));
@@ -1471,11 +1496,9 @@ mod tests {
         }
 
         let w_buf = vk.upload_device_buffer(&slab).unwrap();
-        let x_buf = vk.alloc_buffer(batch * cols * 4, true).unwrap();
+        let x_bytes = unsafe { std::slice::from_raw_parts(x_host.as_ptr() as *const u8, batch * cols * 4) };
+        let x_buf = vk.upload_device_buffer(x_bytes).unwrap();
         let y_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
-        unsafe {
-            ptr::copy_nonoverlapping(x_host.as_ptr() as *const u8, x_buf.mapped, batch * cols * 4);
-        }
 
         // Q4 GEMV (token 0)
         vk.begin_batch().unwrap();
@@ -1660,13 +1683,11 @@ mod tests {
                 }
             }
             let w_buf = vk.upload_device_buffer(&slab).unwrap();
-            let x_buf = vk.alloc_buffer(batch * cols * 4, true).unwrap();
+            let x_bytes = unsafe { std::slice::from_raw_parts(x_host.as_ptr() as *const u8, batch * cols * 4) };
+            let x_buf = vk.upload_device_buffer(x_bytes).unwrap();
             let q_buf = vk.alloc_buffer(batch * n_groups * 32, false).unwrap();
             let m_buf = vk.alloc_buffer(batch * n_groups * 8, false).unwrap();
             let y_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
-            unsafe {
-                ptr::copy_nonoverlapping(x_host.as_ptr() as *const u8, x_buf.mapped, batch * cols * 4);
-            }
             let tot_grp = (batch * n_groups) as u32;
             vk.begin_batch().unwrap();
             vk.dispatch(
@@ -1859,5 +1880,53 @@ mod tests {
         vk.free_buffer(out_q8);
         vk.free_buffer(kv_f32);
         vk.free_buffer(kv_q8);
+
+        // 3. Fused MoE top_k reduction + shared-expert scale (`vk_hc_ops` mode = 4)
+        let hs = 2048usize;
+        let top_k = 8usize;
+        let sh_scale = 0.73f32;
+        let a_off = 0u32;
+        let b_off = hs as u32;
+        let c_off = (hs + top_k * hs) as u32;
+        let mut host = vec![0.0f32; hs + top_k * hs + 16];
+        for i in 0..hs {
+            host[i] = ((i * 17 % 101) as f32 - 50.0) * 0.02;
+        }
+        let weights = [0.24f32, 0.19, 0.16, 0.13, 0.10, 0.08, 0.06, 0.04];
+        for k in 0..top_k {
+            host[c_off as usize + k] = weights[k];
+            for i in 0..hs {
+                host[b_off as usize + k * hs + i] = (((k * 37 + i * 13) % 127) as f32 - 63.0) * 0.03;
+            }
+        }
+        let mut ref_out = vec![0.0f32; hs];
+        for i in 0..hs {
+            let mut acc = host[i] * sh_scale;
+            for k in 0..top_k {
+                acc += weights[k] * host[b_off as usize + k * hs + i];
+            }
+            ref_out[i] = acc;
+        }
+        let hc_buf = vk.alloc_buffer(host.len() * 4, true).unwrap();
+        unsafe { ptr::copy_nonoverlapping(host.as_ptr() as *const u8, hc_buf.mapped, host.len() * 4); }
+        vk.begin_batch().unwrap();
+        vk.dispatch(
+            &vk.p_hc_ops,
+            &[&hc_buf],
+            &crate::ops::HcOpsPush {
+                mode: 4, hs: hs as u32, hc: 4, lr: top_k as u32,
+                a_off, b_off, c_off, d_off: 0, alpha: sh_scale,
+            },
+            (hs as u32 + 63) / 64, 1, 1,
+        ).unwrap();
+        vk.submit_and_wait().unwrap();
+        let got = unsafe { std::slice::from_raw_parts(hc_buf.mapped as *const f32, hs) };
+        let mut max_moe_err = 0.0f32;
+        for i in 0..hs {
+            let e = (got[i] - ref_out[i]).abs();
+            if e > max_moe_err { max_moe_err = e; }
+        }
+        vk.free_buffer(hc_buf);
+        assert!(max_moe_err < 1e-5, "vk_hc_ops mode=4 max_err={max_moe_err}");
     }
 }

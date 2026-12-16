@@ -749,7 +749,7 @@ impl Qwen35VulkanSession {
 
                 vk.begin_batch()?;
                 vk.cmd_copy(&batch_in, 0, &batch_act, b_h as usize * 4, b * hs * 4);
-                vk.barrier();
+                vk.barrier_transfer();
 
                 for layer in &m.layers {
                     let slab = &m.slabs[layer.slab_idx];
@@ -1062,7 +1062,7 @@ impl Qwen35VulkanSession {
         // 2. Record ENTIRE forward pass into ONE single Vulkan command buffer!
         vk.begin_batch()?;
         vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h as usize * 4, hs as usize * 4);
-        vk.barrier();
+        vk.barrier_transfer();
 
         for layer in &m.layers {
             let slab = &m.slabs[layer.slab_idx];

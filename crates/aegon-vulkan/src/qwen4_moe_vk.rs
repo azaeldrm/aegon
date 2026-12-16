@@ -27,7 +27,29 @@ use crate::vk::{VkBuf, VkContext};
 
 const LAYERS_PER_SLAB: usize = 3; // Keep every slab <= 85 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
 const VK_EXPERT_SLAB_BYTES: usize = 112 * 1024 * 1024; // Strictly <= 112 MiB per SSBO for Adreno 750 / Mali!
-const VK_MAX_EXPERT_SLABS: usize = 10; // ~1.1 GB = ~1,140 hot Q2_K/Q4_K experts in GPU memory
+const VK_DEFAULT_EXPERT_SLABS: usize = 14; // ~1.57 GB = ~1,600 hot Q2_K/Q4_K experts (override via AEGON_EXPERT_CACHE_MB)
+
+#[cfg(unix)]
+#[inline]
+fn madvise_willneed(ptr: *const u8, len: usize) {
+    unsafe extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    }
+    const MADV_WILLNEED: i32 = 3;
+    if len == 0 {
+        return;
+    }
+    let addr = ptr as usize;
+    let aligned = addr & !4095usize;
+    let adj_len = len + (addr - aligned);
+    unsafe {
+        let _ = madvise(aligned as *mut std::ffi::c_void, adj_len, MADV_WILLNEED);
+    }
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn madvise_willneed(_ptr: *const u8, _len: usize) {}
 
 #[inline]
 fn silu(x: f32) -> f32 {
@@ -144,9 +166,14 @@ impl VkExpertLruCache {
         let slots_per_slab = VK_EXPERT_SLAB_BYTES / slot_stride;
         let slab_bytes = slots_per_slab * slot_stride;
 
+        let max_slabs = std::env::var("AEGON_EXPERT_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mb| ((mb * 1024 * 1024) / VK_EXPERT_SLAB_BYTES).max(1))
+            .unwrap_or(VK_DEFAULT_EXPERT_SLABS);
         let mut slabs = Vec::new();
         let mut slots = Vec::new();
-        for _ in 0..VK_MAX_EXPERT_SLABS {
+        for _ in 0..max_slabs {
             let Ok(buf) = vk.alloc_buffer(slab_bytes, vk.is_uma) else {
                 break;
             };
@@ -194,10 +221,11 @@ impl VkExpertLruCache {
         })
     }
 
-    /// Resolve top_k experts into `(slab_idx, byte_off)`. Returns pending staging copies
-    /// `(staging_off, dst_slab_idx, dst_byte_off)` to record into the active command batch!
+    /// Resolve top_k experts into `(slab_idx, byte_off)`. Issues high-QD `MADV_WILLNEED`
+    /// across all missed experts and copies them in parallel via `pool`!
     fn resolve(
         &mut self,
+        pool: &CpuPool,
         weights: &WeightSource,
         layer: usize,
         en: &ExpertNames,
@@ -223,6 +251,19 @@ impl VkExpertLruCache {
                 self.misses += 1;
             }
         }
+
+        #[derive(Clone, Copy)]
+        struct MissJob {
+            dst: usize,
+            g_src: usize,
+            u_src: usize,
+            d_src: usize,
+        }
+        let mut jobs: [MissJob; 16] = [MissJob { dst: 0, g_src: 0, u_src: 0, d_src: 0 }; 16];
+        let mut n_jobs = 0usize;
+        let g_len = en.gate_bytes;
+        let u_len = en.up_bytes;
+        let d_len = en.down_bytes;
 
         let n_slots = self.slots.len();
         let mut stg_slot = 0usize;
@@ -262,27 +303,66 @@ impl VkExpertLruCache {
                 out_copies.push((soff, dst_slab, dst_off));
                 unsafe { self.staging.mapped.add(soff) }
             };
-            let dst = unsafe { std::slice::from_raw_parts_mut(write_ptr, self.slot_stride) };
-            let g_len = en.gate_bytes;
-            let u_len = en.up_bytes;
-            let d_len = en.down_bytes;
-            let u_off = g_len;
-            let d_off = u_off + u_len;
-            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.gate, eid)? {
-                dst[0..g_len].copy_from_slice(&bytes[..g_len]);
-            }
-            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.up, eid)? {
-                dst[u_off..u_off + u_len].copy_from_slice(&bytes[..u_len]);
-            }
-            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.down, eid)? {
-                dst[d_off..d_off + d_len].copy_from_slice(&bytes[..d_len]);
-            }
+            let g_src = match weights.expert_matrix(&en.gate, eid)? {
+                TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
+                _ => return Err(format!("expected GGUF tensor for {}", en.gate)),
+            };
+            let u_src = match weights.expert_matrix(&en.up, eid)? {
+                TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
+                _ => return Err(format!("expected GGUF tensor for {}", en.up)),
+            };
+            let d_src = match weights.expert_matrix(&en.down, eid)? {
+                TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
+                _ => return Err(format!("expected GGUF tensor for {}", en.down)),
+            };
+            // Trigger high-QD async UFS/NVMe readahead across ALL missed experts before touching pages!
+            madvise_willneed(g_src, g_len);
+            madvise_willneed(u_src, u_len);
+            madvise_willneed(d_src, d_len);
+            jobs[n_jobs] = MissJob {
+                dst: write_ptr as usize,
+                g_src: g_src as usize,
+                u_src: u_src as usize,
+                d_src: d_src as usize,
+            };
+            n_jobs += 1;
 
             self.slots[slot_idx].key = key;
             self.slots[slot_idx].used_bit = true;
             self.slots[slot_idx].pin_epoch = cur_epoch;
             self.map.insert(key, slot_idx);
             out_locs[k] = (dst_slab, dst_off);
+        }
+
+        if n_jobs > 0 {
+            struct CopyCtx<'a> {
+                jobs: &'a [MissJob],
+                g_len: usize,
+                u_len: usize,
+                d_len: usize,
+            }
+            fn copy_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+                let c = unsafe { &*(ctx_ptr as *const CopyCtx<'_>) };
+                let u_off = c.g_len;
+                let d_off = u_off + c.u_len;
+                let mut i = tid;
+                while i < c.jobs.len() {
+                    let j = c.jobs[i];
+                    let dst = j.dst as *mut u8;
+                    unsafe {
+                        ptr::copy_nonoverlapping(j.g_src as *const u8, dst, c.g_len);
+                        ptr::copy_nonoverlapping(j.u_src as *const u8, dst.add(u_off), c.u_len);
+                        ptr::copy_nonoverlapping(j.d_src as *const u8, dst.add(d_off), c.d_len);
+                    }
+                    i += n_thr;
+                }
+            }
+            let ctx = CopyCtx { jobs: &jobs[..n_jobs], g_len, u_len, d_len };
+            if n_jobs == 1 || pool.num_threads() <= 1 {
+                copy_worker(0, 1, (&ctx as *const CopyCtx<'_>) as usize);
+            } else {
+                pool.dispatch(&ctx, copy_worker);
+            }
         }
         Ok(())
     }
@@ -572,9 +652,16 @@ pub struct Qwen4MoeVulkanSession {
     off_exp_up: u32,
     off_exp_act: u32,
     off_exp_down: u32,
+    off_exp_w: u32,
     io_router_f32: u32,
     io_shdot_f32: u32,
+    io_exp_w_f32: u32,
     io_logits_f32: u32,
+    profile: bool,
+    prof_tokens: u64,
+    prof_gpu_us: u64,
+    prof_miss_us: u64,
+    prof_ple_us: u64,
     // PLE CPU scratch
     h_streams_host: Vec<f32>,
     emb_tmp: Vec<f32>,
@@ -640,17 +727,21 @@ impl Qwen4MoeVulkanSession {
         let off_shexp_up = cur; cur = align16(cur + sh_inter as u32);
         let off_shexp_act = cur; cur = align16(cur + sh_inter as u32);
         let off_moe_acc = cur; cur = align16(cur + hs as u32);
-        let off_exp_gate = cur; cur = align16(cur + moe_inter as u32);
-        let off_exp_up = cur; cur = align16(cur + moe_inter as u32);
-        let off_exp_act = cur; cur = align16(cur + moe_inter as u32);
-        let off_exp_down = cur; cur = align16(cur + hs as u32);
+        let top_k = cfg.num_experts_per_tok;
+        let off_exp_gate = cur; cur = align16(cur + (top_k * moe_inter) as u32);
+        let off_exp_up = cur; cur = align16(cur + (top_k * moe_inter) as u32);
+        let off_exp_act = cur; cur = align16(cur + (top_k * moe_inter) as u32);
+        let off_exp_down = cur; cur = align16(cur + (top_k * hs) as u32);
+        let off_exp_w = cur; cur = align16(cur + 16);
 
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
 
         let io_router_f32 = align16(hc_hs as u32);
         let io_shdot_f32 = align16(io_router_f32 + cfg.num_experts as u32);
-        let io_logits_f32 = align16(io_shdot_f32 + 16);
+        let io_exp_w_f32 = align16(io_shdot_f32 + 16);
+        let io_logits_f32 = align16(io_exp_w_f32 + 16);
         let io_buf = model.vk.alloc_buffer((io_logits_f32 as usize + cfg.vocab_size) * 4, true)?;
+        let profile = std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false);
 
         let ple_state = if !cfg.ple_layers.is_empty() {
             let dilation = cfg.ple_ngram_size;
@@ -704,9 +795,16 @@ impl Qwen4MoeVulkanSession {
             off_exp_up,
             off_exp_act,
             off_exp_down,
+            off_exp_w,
             io_router_f32,
             io_shdot_f32,
+            io_exp_w_f32,
             io_logits_f32,
+            profile,
+            prof_tokens: 0,
+            prof_gpu_us: 0,
+            prof_miss_us: 0,
+            prof_ple_us: 0,
             h_streams_host: vec![0.0f32; hc_hs],
             emb_tmp: vec![0.0f32; hs],
             ple_emb: vec![0.0f32; cfg.ple_embed_dim()],
@@ -1125,20 +1223,28 @@ impl Qwen4MoeVulkanSession {
         let m2 = cfg.ple_layer_multipliers[2];
         let mix_bi = (t0.wrapping_mul(m0)) ^ (t1.wrapping_mul(m1));
         let mix_tri = mix_bi ^ (t2.wrapping_mul(m2));
+        let mut rows = [0usize; 32];
         for h in 0..h_per {
-            let row = (mix_bi % cfg.ple_head_vocab_sizes[h]) + cfg.ple_head_offsets[h];
-            model.weights.lookup_row_f32(
-                "per_layer_token_embd.weight",
-                row as usize,
-                &mut self.ple_emb[h * h_dim..(h + 1) * h_dim],
-            )?;
+            rows[h] = ((mix_bi % cfg.ple_head_vocab_sizes[h]) + cfg.ple_head_offsets[h]) as usize;
         }
         for h in 0..h_per {
             let gh = h_per + h;
-            let row = (mix_tri % cfg.ple_head_vocab_sizes[gh]) + cfg.ple_head_offsets[gh];
+            rows[gh] = ((mix_tri % cfg.ple_head_vocab_sizes[gh]) + cfg.ple_head_offsets[gh]) as usize;
+        }
+        if let Ok(TensorView::Gguf { ggml_type, bytes, rows: n_rows, cols }) =
+            model.weights.matrix("per_layer_token_embd.weight")
+        {
+            if let Ok(stride) = ggml_type.row_bytes(cols) {
+                for gh in 0..(2 * h_per) {
+                    let r = rows[gh].min(n_rows - 1);
+                    madvise_willneed(unsafe { bytes.as_ptr().add(r * stride) }, stride);
+                }
+            }
+        }
+        for gh in 0..(2 * h_per) {
             model.weights.lookup_row_f32(
                 "per_layer_token_embd.weight",
-                row as usize,
+                rows[gh],
                 &mut self.ple_emb[gh * h_dim..(gh + 1) * h_dim],
             )?;
         }
@@ -1212,6 +1318,7 @@ impl Qwen4MoeVulkanSession {
         for l in 0..cfg.num_hidden_layers {
             if !trunk_already_run {
                 if let Some(ple_w) = &model.ple_weights[l] {
+                    let t_ple = std::time::Instant::now();
                     unsafe {
                         ptr::copy_nonoverlapping(self.io_buf.mapped as *const f32, self.h_streams_host.as_mut_ptr(), hc_hs);
                     }
@@ -1219,12 +1326,15 @@ impl Qwen4MoeVulkanSession {
                     unsafe {
                         ptr::copy_nonoverlapping(self.h_streams_host.as_ptr() as *const u8, self.io_buf.mapped, hc_hs * 4);
                     }
+                    if self.profile { self.prof_ple_us += t_ple.elapsed().as_micros() as u64; }
                 }
+                let t_gpu = std::time::Instant::now();
                 vk.begin_batch()?;
                 vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h_streams as usize * 4, hc_hs * 4);
-                vk.barrier();
+                vk.barrier_transfer();
                 self.record_layer_trunk(l, pos)?;
                 vk.submit_and_wait()?;
+                if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             }
 
             // Read back 256 router logits + 1 shared-expert gate scalar from io_buf
@@ -1269,8 +1379,10 @@ impl Qwen4MoeVulkanSession {
                 (sigmoid(sh_dot), &selected[..top_k])
             };
 
-            // Resolve Top-8 Q2_K experts in GPU LRU cache (0 uploads on hits!)
+            // Resolve Top-8 Q2_K/Q4_K experts in GPU LRU cache (0 uploads on hits; parallel high-QD miss copy!)
+            let t_miss = std::time::Instant::now();
             self.expert_cache.resolve(
+                &self.pool,
                 &model.weights,
                 l,
                 &model.expert_names[l],
@@ -1278,27 +1390,29 @@ impl Qwen4MoeVulkanSession {
                 &mut exp_locs[..top_k],
                 &mut stg_copies,
             )?;
+            if self.profile { self.prof_miss_us += t_miss.elapsed().as_micros() as u64; }
 
-            // Record: upload any misses -> scale shared expert -> 8 Q2_K experts -> inject -> fuse next layer!
+            // Copy top_k router weights into io_buf for 1-dispatch GPU MoE reduction
+            unsafe {
+                let w_dst = (self.io_buf.mapped as *mut f32).add(self.io_exp_w_f32 as usize);
+                for k in 0..top_k {
+                    *w_dst.add(k) = top_slice[k].1;
+                }
+            }
+
+            // Record: upload any misses + top_w -> ALL 8 gate+up in parallel -> 1 SwiGLU -> ALL 8 down in parallel -> 1 fused reduce -> inject -> fuse next layer!
+            let t_gpu = std::time::Instant::now();
             vk.begin_batch()?;
+            vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
             if !stg_copies.is_empty() {
                 let stride = self.expert_cache.slot_stride;
                 for &(soff, dst_slab, dst_off) in &stg_copies {
                     vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
                 }
-                vk.barrier();
             }
+            vk.barrier_transfer();
 
-            // Scale shared expert output by sh_scale
-            vk.dispatch(
-                &vk.p_act_mul,
-                &[&self.act_buf, &self.act_buf, &self.act_buf],
-                &ActMulPush { count: hs as u32, a_off: self.off_moe_acc, b_off: self.off_moe_acc, d_off: self.off_moe_acc, mode: 3, alpha: sh_scale },
-                (hs as u32 + 63) / 64, 1, 1,
-            )?;
-            vk.barrier();
-
-            // Run all 8 selected Q2_K / Q4_K experts directly on Vulkan GPU!
+            // Run ALL top_k Q2_K / Q4_K experts in parallel (4 barriers total instead of 34!)
             let en = &model.expert_names[l];
             let gate_words = (en.gate_bytes / 4) as u32;
             let up_words = (en.up_bytes / 4) as u32;
@@ -1306,18 +1420,18 @@ impl Qwen4MoeVulkanSession {
             let p_up = if en.up_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
             let p_down = if en.down_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
 
+            // Wave 1: all top_k gate + up GEMVs concurrently
             for k in 0..top_k {
                 let (slab_idx, byte_off) = exp_locs[k];
-                let w_k = top_slice[k].1;
                 let eslab = &self.expert_cache.slabs[slab_idx];
                 let base_w = (byte_off / 4) as u32;
-
+                let k_off = (k as u32) * moe_inter;
                 vk.dispatch(
                     p_gate,
                     &[eslab, &self.act_buf, &self.act_buf],
                     &Q2kGemvPush {
                         rows: moe_inter, cols: hs as u32,
-                        w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate, alpha: 1.0,
+                        w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
                     },
                     moe_inter, 1, 1,
                 )?;
@@ -1326,39 +1440,54 @@ impl Qwen4MoeVulkanSession {
                     &[eslab, &self.act_buf, &self.act_buf],
                     &Q2kGemvPush {
                         rows: moe_inter, cols: hs as u32,
-                        w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up, alpha: 1.0,
+                        w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
                     },
                     moe_inter, 1, 1,
                 )?;
-                vk.barrier();
-                vk.dispatch(
-                    &vk.p_act_mul,
-                    &[&self.act_buf, &self.act_buf, &self.act_buf],
-                    &ActMulPush { count: moe_inter, a_off: self.off_exp_gate, b_off: self.off_exp_up, d_off: self.off_exp_act, mode: 0, alpha: 1.0 },
-                    (moe_inter + 63) / 64, 1, 1,
-                )?;
-                vk.barrier();
+            }
+            vk.barrier();
+
+            // Wave 2: ONE fused SwiGLU across all top_k * moe_inter elements
+            let tot_inter = (top_k as u32) * moe_inter;
+            vk.dispatch(
+                &vk.p_act_mul,
+                &[&self.act_buf, &self.act_buf, &self.act_buf],
+                &ActMulPush { count: tot_inter, a_off: self.off_exp_gate, b_off: self.off_exp_up, d_off: self.off_exp_act, mode: 0, alpha: 1.0 },
+                (tot_inter + 63) / 64, 1, 1,
+            )?;
+            vk.barrier();
+
+            // Wave 3: all top_k down GEMVs concurrently
+            for k in 0..top_k {
+                let (slab_idx, byte_off) = exp_locs[k];
+                let eslab = &self.expert_cache.slabs[slab_idx];
+                let base_w = (byte_off / 4) as u32;
                 vk.dispatch(
                     p_down,
                     &[eslab, &self.act_buf, &self.act_buf],
                     &Q2kGemvPush {
                         rows: hs as u32, cols: moe_inter,
-                        w_word_off: base_w + gate_words + up_words, x_f32_off: self.off_exp_act, y_f32_off: self.off_exp_down, alpha: 1.0,
+                        w_word_off: base_w + gate_words + up_words,
+                        x_f32_off: self.off_exp_act + (k as u32) * moe_inter,
+                        y_f32_off: self.off_exp_down + (k as u32) * (hs as u32),
+                        alpha: 1.0,
                     },
                     hs as u32, 1, 1,
                 )?;
-                vk.barrier();
-                vk.dispatch(
-                    &vk.p_hc_ops,
-                    &[&self.act_buf],
-                    &HcOpsPush {
-                        mode: 3, hs: hs as u32, hc: hc as u32, lr: 0,
-                        a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: 0, d_off: 0, alpha: w_k,
-                    },
-                    (hs as u32 + 63) / 64, 1, 1,
-                )?;
-                vk.barrier();
             }
+            vk.barrier();
+
+            // Wave 4: ONE fused shared-expert scale + top_k weighted MoE reduction!
+            vk.dispatch(
+                &vk.p_hc_ops,
+                &[&self.act_buf],
+                &HcOpsPush {
+                    mode: 4, hs: hs as u32, hc: hc as u32, lr: top_k as u32,
+                    a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: self.off_exp_w, d_off: 0, alpha: sh_scale,
+                },
+                (hs as u32 + 63) / 64, 1, 1,
+            )?;
+            vk.barrier();
 
             // Inject MoE output into 4 HC streams
             vk.dispatch(
@@ -1400,9 +1529,13 @@ impl Qwen4MoeVulkanSession {
             }
 
             vk.submit_and_wait()?;
+            if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
         }
 
         self.pos += 1;
+        if self.profile {
+            self.prof_tokens += 1;
+        }
         if compute_logits {
             unsafe {
                 let src = (self.io_buf.mapped as *const f32).add(self.io_logits_f32 as usize);
@@ -1415,6 +1548,23 @@ impl Qwen4MoeVulkanSession {
 
 impl Drop for Qwen4MoeVulkanSession {
     fn drop(&mut self) {
+        if self.profile && self.prof_tokens > 0 {
+            let n = self.prof_tokens as f64;
+            let tot_lru = (self.expert_cache.hits + self.expert_cache.misses).max(1) as f64;
+            let hit_pct = 100.0 * (self.expert_cache.hits as f64) / tot_lru;
+            eprintln!(
+                "[Qwen4-VK Profile] tokens={} slots={} ({} MiB) | avg/tok: gpu={:.1}ms miss_io={:.1}ms ple={:.1}ms | LRU hit={:.1}% ({}/{})",
+                self.prof_tokens,
+                self.expert_cache.slots.len(),
+                self.expert_cache.slabs.iter().map(|s| s.size).sum::<usize>() / (1024 * 1024),
+                (self.prof_gpu_us as f64 / 1000.0) / n,
+                (self.prof_miss_us as f64 / 1000.0) / n,
+                (self.prof_ple_us as f64 / 1000.0) / n,
+                hit_pct,
+                self.expert_cache.hits,
+                self.expert_cache.hits + self.expert_cache.misses,
+            );
+        }
         let vk = &self.model.vk;
         let z = || VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() };
         let b1 = std::mem::replace(&mut self.state_buf, z());

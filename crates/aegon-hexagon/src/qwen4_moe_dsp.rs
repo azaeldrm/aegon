@@ -25,7 +25,29 @@ use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 
 const LAYERS_PER_SLAB: usize = 8; // 40 layers -> 5 slabs (~216 MB each)
 const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
-const MAX_EXPERT_CACHE_SLABS: usize = 4; // ~1.0 GB = ~1,036 hot Q2_K/Q4_K experts (DMA-BUF friendly on 12 GB S24 Ultra)
+const DEFAULT_EXPERT_CACHE_SLABS: usize = 3; // ~768 MB = ~780 hot Q2_K/Q4_K experts (override via AEGON_EXPERT_CACHE_MB)
+
+#[cfg(unix)]
+#[inline]
+fn madvise_willneed(ptr: *const u8, len: usize) {
+    unsafe extern "C" {
+        fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    }
+    const MADV_WILLNEED: i32 = 3;
+    if len == 0 {
+        return;
+    }
+    let addr = ptr as usize;
+    let aligned = addr & !4095usize;
+    let adj_len = len + (addr - aligned);
+    unsafe {
+        let _ = madvise(aligned as *mut std::ffi::c_void, adj_len, MADV_WILLNEED);
+    }
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn madvise_willneed(_ptr: *const u8, _len: usize) {}
 
 #[inline]
 fn silu(x: f32) -> f32 {
@@ -190,7 +212,12 @@ impl ExpertLruCache {
         let mut slabs = Vec::new();
         let mut slots = Vec::new();
 
-        for _ in 0..MAX_EXPERT_CACHE_SLABS {
+        let max_slabs = std::env::var("AEGON_EXPERT_CACHE_MB")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|mb| ((mb * 1024 * 1024) / EXPERT_CACHE_SLAB_BYTES).max(1))
+            .unwrap_or(DEFAULT_EXPERT_CACHE_SLABS);
+        for _ in 0..max_slabs {
             let Ok(ptr) = rpc.alloc_rpcmem(slab_bytes) else {
                 break;
             };
@@ -301,7 +328,21 @@ impl ExpertLruCache {
             }
         }
 
-        // Pass 2: evict clock-LRU slots for misses and memcpy raw Q2_K bytes from zero-copy mmap
+        // Pass 2: pre-advise all missed experts for high-QD UFS readahead, then copy into rpcmem slots
+        for (k, &eid) in top_idx.iter().enumerate() {
+            if !need_load[k] {
+                continue;
+            }
+            if let Ok(TensorView::Gguf { bytes, .. }) = weights.expert_matrix(&en.gate, eid as usize) {
+                madvise_willneed(bytes.as_ptr(), en.gate_bytes);
+            }
+            if let Ok(TensorView::Gguf { bytes, .. }) = weights.expert_matrix(&en.up, eid as usize) {
+                madvise_willneed(bytes.as_ptr(), en.up_bytes);
+            }
+            if let Ok(TensorView::Gguf { bytes, .. }) = weights.expert_matrix(&en.down, eid as usize) {
+                madvise_willneed(bytes.as_ptr(), en.down_bytes);
+            }
+        }
         let n_slots = self.slots.len();
         for (k, &eid) in top_idx.iter().enumerate() {
             if !need_load[k] {

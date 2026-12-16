@@ -388,7 +388,7 @@ impl Gemma4VulkanSession {
                 active_ple * 4,
             );
         }
-        vk.barrier();
+        vk.barrier_transfer();
 
         if let Some(mp) = &m.ple_model_proj {
             let active_ple = (max_layers * ple_dim) as u32;
@@ -907,7 +907,7 @@ impl Gemma4VulkanSession {
                         b * prod_ple * 4,
                     );
                 }
-                vk.barrier();
+                vk.barrier_transfer();
 
                 // Batched GPU PLE projection across all B tokens (first_shared producer layers only!)
                 if let Some(mp) = &m.ple_model_proj {
@@ -1379,7 +1379,7 @@ impl Gemma4VulkanSession {
         if ple_dim > 0 {
             vk.cmd_copy(batch_io, in_ple_f32 as usize * 4, batch_act, b_ple_all as usize * 4, b * total_ple * 4);
         }
-        vk.barrier();
+        vk.barrier_transfer();
 
         if let Some(mp) = &m.ple_model_proj {
             let total_ple_u = total_ple as u32;

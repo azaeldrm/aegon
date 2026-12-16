@@ -41,7 +41,7 @@ All models below run **directly from HuggingFace `.gguf` files** with zero conve
 | `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`103.12 tok/s`** | **`28.2–32.1 tok/s`** (**`45.44`** spec) | **`32,768`** (`34 MiB`/layer) | **`32.43 tok/s`** | **`14.45–15.38 tok/s`** |
 | `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`50.63 tok/s`** | **`15.98–17.23 tok/s`** | **`32,768`** (`68 MiB`/layer) | **`14.35 tok/s`** | **`6.57–6.71 tok/s`** |
 | `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`75.29 tok/s`** | **`11.19–13.87 tok/s`** (**`20.74`** spec) | **`8,192`** (`95.6 MiB` total) | **`10.24 tok/s`** | **`5.86–6.45 tok/s`** |
-| `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + `Q8_G32` KV | *S24U download in progress* | *Host Vulkan GPU: **`7.99 tok/s`** decode / **`5.31 tok/s`** prefill* | **`32,768+`** (`34 MiB`/layer) | *S24U download in progress* | *Host CPU oracle: `5.0–5.5 tok/s`* |
+| `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + `Q8_G32` KV | **`1.53–1.81 tok/s`** | **`2.58 tok/s`** (*warm LRU, 12 GB phone*) | **`2,048–32,768`** (`Q8_G32` KV) | **`0.77 tok/s`** | **`0.90 tok/s`** (*8 MB VTCM*) |
 
 ### Bare-Metal Kernel Optimizations Verified Live
 - **Adreno 750 Vulkan 1.3 Compute (16 `spirv-val`-verified shaders, `53.2 GB/s` DRAM)**:
