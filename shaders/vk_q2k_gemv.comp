@@ -1,8 +1,10 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 // Lossless native GGUF Q2_K GEMV (84 bytes = 21 uint32 per 256-weight superblock).
-// Zero-barrier subgroupAdd + 128-bit vec4 activation loads for Adreno/Mali Vulkan GPUs.
+// 4 rows per 64-thread workgroup (16 lanes/row) with zero-barrier butterfly subgroupShuffleXor:
+//   - 100% lane utilization on BOTH down (cols=512, 32 subs -> 2 iters) and gate/up (cols=2048 -> 8 iters)
+//   - 4x fewer workgroups and zero shared-memory barriers on Adreno (64), NVIDIA (32), and Mali (16)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
@@ -18,71 +20,78 @@ layout(push_constant) uniform Push {
     float alpha;
 } pc;
 
-shared float s_sub[8];
+shared float s_fb[64];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint r = gl_WorkGroupID.x;
-    if (r >= pc.rows) return;
+    uint row_local = lid >> 4u; // 0..3
+    uint lane = lid & 15u;      // 0..15
+    uint r = gl_WorkGroupID.x * 4u + row_local;
 
-    uint n_sb = pc.cols >> 8; // cols / 256
-    uint row_words = n_sb * 21u;
-    uint base_row = pc.w_word_off + r * row_words;
-    uint x_off4 = pc.x_f32_off >> 2u;
-
-    // 64 threads divide the (n_sb * 16) 16-element sub-blocks!
-    uint total_subs = n_sb * 16u;
     float acc = 0.0;
+    if (r < pc.rows) {
+        uint n_sb = pc.cols >> 8; // cols / 256
+        uint row_words = n_sb * 21u;
+        uint base_row = pc.w_word_off + r * row_words;
+        uint x_off4 = pc.x_f32_off >> 2u;
+        uint total_subs = n_sb * 16u;
 
-    for (uint sub = lid; sub < total_subs; sub += 64u) {
-        uint sb = sub >> 4;
-        uint is = sub & 15u;
-        uint b = base_row + sb * 21u;
+        for (uint sub = lane; sub < total_subs; sub += 16u) {
+            uint sb = sub >> 4;
+            uint is = sub & 15u;
+            uint b = base_row + sb * 21u;
 
-        uint sc_byte = (slab[b + (is >> 2)] >> ((is & 3u) * 8u)) & 0xFFu;
-        float sc_v = float(sc_byte & 0x0Fu);
-        float mn_v = float(sc_byte >> 4u);
+            uint sc_byte = (slab[b + (is >> 2)] >> ((is & 3u) * 8u)) & 0xFFu;
+            float sc_v = float(sc_byte & 0x0Fu);
+            float mn_v = float(sc_byte >> 4u);
 
-        vec2 dd = unpackHalf2x16(slab[b + 20u]);
-        float dl = dd.x * sc_v;
-        float ml = dd.y * mn_v;
+            vec2 dd = unpackHalf2x16(slab[b + 20u]);
+            float dl = dd.x * sc_v;
+            float ml = dd.y * mn_v;
 
-        // Map sub-block `is` (0..15) -> (n, shift, half16):
-        uint n = is >> 3;
-        uint rem = is & 7u;
-        uint shift = (rem >> 1) * 2u;
-        uint hi16 = rem & 1u;
+            uint n = is >> 3;
+            uint rem = is & 7u;
+            uint shift = (rem >> 1) * 2u;
+            uint hi16 = rem & 1u;
 
-        uint q_word_base = b + 4u + n * 8u + hi16 * 4u;
-        uint x4_base = x_off4 + sb * 64u + n * 32u + (rem >> 1) * 8u + hi16 * 4u;
+            uint q_word_base = b + 4u + n * 8u + hi16 * 4u;
+            uint x4_base = x_off4 + sb * 64u + n * 32u + (rem >> 1) * 8u + hi16 * 4u;
 
-        float dot_q = 0.0;
-        float sum_x = 0.0;
-        for (uint w = 0u; w < 4u; w++) {
-            uint qw = slab[q_word_base + w];
-            vec4 xv = x_in[x4_base + w];
-            sum_x += xv.x + xv.y + xv.z + xv.w;
-            vec4 wv = vec4(
-                float((qw >> (0u  + shift)) & 3u),
-                float((qw >> (8u  + shift)) & 3u),
-                float((qw >> (16u + shift)) & 3u),
-                float((qw >> (24u + shift)) & 3u)
-            );
-            dot_q += dot(wv, xv);
+            float dot_q = 0.0;
+            float sum_x = 0.0;
+            for (uint w = 0u; w < 4u; w++) {
+                uint qw = slab[q_word_base + w];
+                vec4 xv = x_in[x4_base + w];
+                sum_x += xv.x + xv.y + xv.z + xv.w;
+                vec4 wv = vec4(
+                    float((qw >> (0u  + shift)) & 3u),
+                    float((qw >> (8u  + shift)) & 3u),
+                    float((qw >> (16u + shift)) & 3u),
+                    float((qw >> (24u + shift)) & 3u)
+                );
+                dot_q += dot(wv, xv);
+            }
+            acc += dl * dot_q - ml * sum_x;
         }
-        acc += dl * dot_q - ml * sum_x;
     }
 
-    float tot = subgroupAdd(acc);
-    if (gl_NumSubgroups > 1u) {
-        if (gl_SubgroupInvocationID == 0u) s_sub[gl_SubgroupID] = tot;
+    if (gl_SubgroupSize >= 16u) {
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+    } else {
+        s_fb[lid] = acc;
         barrier();
-        if (lid == 0u) {
-            tot = 0.0;
-            for (uint s = 0u; s < gl_NumSubgroups; s++) tot += s_sub[s];
+        if (lane == 0u) {
+            uint base = row_local << 4u;
+            float s = 0.0;
+            for (uint i = 0u; i < 16u; i++) s += s_fb[base + i];
+            acc = s;
         }
     }
-    if (lid == 0u) {
-        y_out[pc.y_f32_off + r] = tot * pc.alpha;
+
+    if (lane == 0u && r < pc.rows) {
+        y_out[pc.y_f32_off + r] = acc * pc.alpha;
     }
 }

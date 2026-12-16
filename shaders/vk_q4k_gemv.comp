@@ -1,8 +1,10 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 // Lossless native GGUF Q4_K GEMV (144 bytes = 36 uint32 per 256-weight superblock).
-// Zero-barrier subgroupAdd + 128-bit vec4 activation loads for mixed Q2_K/Q4_K MoE experts.
+// 4 rows per 64-thread workgroup (16 lanes/row) with zero-barrier butterfly subgroupShuffleXor:
+//   - 100% lane utilization on down (cols=512 -> 16 subs = 1 exact pass!) & gate/up (cols=2048 -> 4 passes)
+//   - 4x fewer workgroups and zero shared-memory barriers on Adreno (64), NVIDIA (32), and Mali (16)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
@@ -18,79 +20,85 @@ layout(push_constant) uniform Push {
     float alpha;
 } pc;
 
-shared float s_sub[8];
+shared float s_fb[64];
 
 uint get_sc_byte(uint b, uint idx) {
-    // scales[0..12] live in slab[b + 1 .. b + 4]
     return (slab[b + 1u + (idx >> 2)] >> ((idx & 3u) * 8u)) & 0xFFu;
 }
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint r = gl_WorkGroupID.x;
-    if (r >= pc.rows) return;
+    uint row_local = lid >> 4u; // 0..3
+    uint lane = lid & 15u;      // 0..15
+    uint r = gl_WorkGroupID.x * 4u + row_local;
 
-    uint n_sb = pc.cols >> 8; // cols / 256
-    uint row_words = n_sb * 36u;
-    uint base_row = pc.w_word_off + r * row_words;
-    uint x_off4 = pc.x_f32_off >> 2u;
-
-    // 64 threads divide the (n_sb * 8) 32-element sub-blocks!
-    uint total_subs = n_sb * 8u;
     float acc = 0.0;
+    if (r < pc.rows) {
+        uint n_sb = pc.cols >> 8; // cols / 256
+        uint row_words = n_sb * 36u;
+        uint base_row = pc.w_word_off + r * row_words;
+        uint x_off4 = pc.x_f32_off >> 2u;
+        uint total_subs = n_sb * 8u;
 
-    for (uint sub = lid; sub < total_subs; sub += 64u) {
-        uint sb = sub >> 3;
-        uint j = sub & 7u; // 0..7 (group of 32 elements)
-        uint b = base_row + sb * 36u;
+        for (uint sub = lane; sub < total_subs; sub += 16u) {
+            uint sb = sub >> 3;
+            uint j = sub & 7u; // 0..7 (group of 32 elements)
+            uint b = base_row + sb * 36u;
 
-        vec2 dd = unpackHalf2x16(slab[b]); // (d, dmin)
-        uint sc_u, mn_u;
-        if (j < 4u) {
-            sc_u = get_sc_byte(b, j) & 63u;
-            mn_u = get_sc_byte(b, j + 4u) & 63u;
-        } else {
-            uint b_j4 = get_sc_byte(b, j + 4u);
-            sc_u = (b_j4 & 0x0Fu) | ((get_sc_byte(b, j - 4u) >> 6u) << 4u);
-            mn_u = (b_j4 >> 4u)   | ((get_sc_byte(b, j) >> 6u) << 4u);
+            vec2 dd = unpackHalf2x16(slab[b]); // (d, dmin)
+            uint sc_u, mn_u;
+            if (j < 4u) {
+                sc_u = get_sc_byte(b, j) & 63u;
+                mn_u = get_sc_byte(b, j + 4u) & 63u;
+            } else {
+                uint b_j4 = get_sc_byte(b, j + 4u);
+                sc_u = (b_j4 & 0x0Fu) | ((get_sc_byte(b, j - 4u) >> 6u) << 4u);
+                mn_u = (b_j4 >> 4u)   | ((get_sc_byte(b, j) >> 6u) << 4u);
+            }
+            float d_sc = dd.x * float(sc_u);
+            float d_mn = dd.y * float(mn_u);
+
+            uint c = j >> 1;
+            uint hi_nib = j & 1u;
+            uint q_word_base = b + 4u + c * 8u;
+            uint x4_base = x_off4 + sb * 64u + j * 8u;
+
+            float dot_q = 0.0;
+            float sum_x = 0.0;
+            uint sh = hi_nib * 4u;
+            for (uint w = 0u; w < 8u; w++) {
+                uint qw = slab[q_word_base + w];
+                vec4 xv = x_in[x4_base + w];
+                sum_x += xv.x + xv.y + xv.z + xv.w;
+                vec4 wv = vec4(
+                    float((qw >> (0u  + sh)) & 0xFu),
+                    float((qw >> (8u  + sh)) & 0xFu),
+                    float((qw >> (16u + sh)) & 0xFu),
+                    float((qw >> (24u + sh)) & 0xFu)
+                );
+                dot_q += dot(wv, xv);
+            }
+            acc += d_sc * dot_q - d_mn * sum_x;
         }
-        float d_sc = dd.x * float(sc_u);
-        float d_mn = dd.y * float(mn_u);
-
-        // c = j / 2 (chunk of 32 bytes = 8 uint32 words in qs); hi_nib = j & 1
-        uint c = j >> 1;
-        uint hi_nib = j & 1u;
-        uint q_word_base = b + 4u + c * 8u;
-        uint x4_base = x_off4 + sb * 64u + j * 8u;
-
-        float dot_q = 0.0;
-        float sum_x = 0.0;
-        uint sh = hi_nib * 4u;
-        for (uint w = 0u; w < 8u; w++) {
-            uint qw = slab[q_word_base + w];
-            vec4 xv = x_in[x4_base + w];
-            sum_x += xv.x + xv.y + xv.z + xv.w;
-            vec4 wv = vec4(
-                float((qw >> (0u  + sh)) & 0xFu),
-                float((qw >> (8u  + sh)) & 0xFu),
-                float((qw >> (16u + sh)) & 0xFu),
-                float((qw >> (24u + sh)) & 0xFu)
-            );
-            dot_q += dot(wv, xv);
-        }
-        acc += d_sc * dot_q - d_mn * sum_x;
     }
 
-    float tot = subgroupAdd(acc);
-    if (gl_NumSubgroups > 1u) {
-        if (gl_SubgroupInvocationID == 0u) s_sub[gl_SubgroupID] = tot;
+    if (gl_SubgroupSize >= 16u) {
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+    } else {
+        s_fb[lid] = acc;
         barrier();
-        if (lid == 0u) {
-            tot = 0.0;
-            for (uint s = 0u; s < gl_NumSubgroups; s++) tot += s_sub[s];
+        if (lane == 0u) {
+            uint base = row_local << 4u;
+            float s = 0.0;
+            for (uint i = 0u; i < 16u; i++) s += s_fb[base + i];
+            acc = s;
         }
     }
-    if (lid == 0u) {
-        y_out[pc.y_f32_off + r] = tot * pc.alpha;
+
+    if (lane == 0u && r < pc.rows) {
+        y_out[pc.y_f32_off + r] = acc * pc.alpha;
     }
 }

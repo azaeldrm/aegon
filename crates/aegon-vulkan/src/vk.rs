@@ -1598,7 +1598,7 @@ mod tests {
                 y_f32_off: 0,
                 alpha: 1.0,
             },
-            q2_rows as u32,
+            ((q2_rows + 3) / 4) as u32,
             1,
             1,
         )

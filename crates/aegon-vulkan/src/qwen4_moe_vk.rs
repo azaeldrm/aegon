@@ -1433,7 +1433,7 @@ impl Qwen4MoeVulkanSession {
                         rows: moe_inter, cols: hs as u32,
                         w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
                     },
-                    moe_inter, 1, 1,
+                    (moe_inter + 3) / 4, 1, 1,
                 )?;
                 vk.dispatch(
                     p_up,
@@ -1442,7 +1442,7 @@ impl Qwen4MoeVulkanSession {
                         rows: moe_inter, cols: hs as u32,
                         w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
                     },
-                    moe_inter, 1, 1,
+                    (moe_inter + 3) / 4, 1, 1,
                 )?;
             }
             vk.barrier();
@@ -1472,7 +1472,7 @@ impl Qwen4MoeVulkanSession {
                         y_f32_off: self.off_exp_down + (k as u32) * (hs as u32),
                         alpha: 1.0,
                     },
-                    hs as u32, 1, 1,
+                    (hs as u32 + 3) / 4, 1, 1,
                 )?;
             }
             vk.barrier();
