@@ -56,6 +56,7 @@ const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 = 1000280000;
 
 const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
@@ -91,6 +92,14 @@ struct VkPhysicalDeviceFeatures2 {
     s_type: u32,
     p_next: *mut c_void,
     features: [VkBool32; 55],
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceShaderFloat16Int8Features {
+    s_type: u32,
+    p_next: *mut c_void,
+    shader_float16: VkBool32,
+    shader_int8: VkBool32,
 }
 
 #[repr(C)]
@@ -469,7 +478,11 @@ unsafe fn load_vk_proc<T>(get_proc: PfnGetInstanceProcAddr, inst: VkInstance, na
 
 // Embedded SPIR-V shaders validated by spirv-val at compile time
 const SPV_Q4_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv.spv"));
+const SPV_Q4_GEMV_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_f16.spv"));
+const SPV_Q4_GEMV_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_glu.spv"));
+const SPV_Q4_GEMV_GLU_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_glu_f16.spv"));
 const SPV_Q4_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm.spv"));
+const SPV_Q4_GEMM_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm_f16.spv"));
 const SPV_Q4_GEMM_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm_dp4a.spv"));
 const SPV_Q4_GEMM_DP4A_TILED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm_dp4a_tiled.spv"));
 const SPV_QUANT_ACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_act.spv"));
@@ -508,6 +521,7 @@ pub struct VkContext {
     pub device_name: String,
     pub is_uma: bool,
     pub has_dp4a: bool,
+    pub has_f16: bool,
     instance: VkInstance,
     device: VkDevice,
     queue: VkQueue,
@@ -518,7 +532,9 @@ pub struct VkContext {
     mem_props: VkPhysicalDeviceMemoryProperties,
     // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
+    pub p_q4_gemv_glu: VkPipelineObj,
     pub p_q4_gemm: VkPipelineObj,
+    pub p_q4_gemm_f16: Option<VkPipelineObj>,
     pub p_q4_gemm_dp4a: Option<VkPipelineObj>,
     pub p_q4_gemm_dp4a_tiled: Option<VkPipelineObj>,
     pub p_quant_act: VkPipelineObj,
@@ -695,8 +711,11 @@ impl VkContext {
         });
         let is_uma = best_type != 2 && has_unified_mem;
 
-        // Query Vulkan 1.3 hardware INT8 DP4A (shaderIntegerDotProduct) support
+        // Query Vulkan 1.2 FP16 (shaderFloat16) and Vulkan 1.3 INT8 DP4A (shaderIntegerDotProduct)
         let dp4a_env_ok = std::env::var("AEGON_VK_DP4A")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let f16_env_ok = std::env::var("AEGON_VK_F16")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
         let mut dp_feat = VkPhysicalDeviceShaderIntegerDotProductFeatures {
@@ -704,25 +723,54 @@ impl VkContext {
             p_next: ptr::null_mut(),
             shader_integer_dot_product: 0,
         };
+        let mut f16_feat = VkPhysicalDeviceShaderFloat16Int8Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
+            p_next: ptr::null_mut(),
+            shader_float16: 0,
+            shader_int8: 0,
+        };
         let mut has_dp4a = false;
-        if dp4a_env_ok
-            && inst_api_ver >= vk_make_api_version(0, 1, 3, 0)
-            && best_api_ver >= vk_make_api_version(0, 1, 3, 0)
-        {
+        let mut has_f16 = false;
+        let can_vk12 = inst_api_ver >= vk_make_api_version(0, 1, 2, 0)
+            && best_api_ver >= vk_make_api_version(0, 1, 2, 0);
+        let can_vk13 = inst_api_ver >= vk_make_api_version(0, 1, 3, 0)
+            && best_api_ver >= vk_make_api_version(0, 1, 3, 0);
+        if can_vk12 {
             if let Ok(get_feat2) = unsafe {
                 load_vk_proc::<PfnGetPhysicalDeviceFeatures2>(get_proc, instance, "vkGetPhysicalDeviceFeatures2")
             } {
+                if can_vk13 {
+                    f16_feat.p_next = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
+                }
                 let mut f2 = VkPhysicalDeviceFeatures2 {
                     s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                    p_next: (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast(),
+                    p_next: (&mut f16_feat as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast(),
                     features: [0; 55],
                 };
                 unsafe { get_feat2(best_phys, &mut f2) };
-                if dp_feat.shader_integer_dot_product != 0 {
+                if f16_env_ok && f16_feat.shader_float16 != 0 {
+                    has_f16 = true;
+                }
+                if dp4a_env_ok && can_vk13 && dp_feat.shader_integer_dot_product != 0 {
                     has_dp4a = true;
                 }
             }
         }
+        // Only pass actually enabled feature structs in VkDeviceCreateInfo.pNext
+        f16_feat.shader_float16 = if has_f16 { 1 } else { 0 };
+        f16_feat.shader_int8 = 0;
+        f16_feat.p_next = ptr::null_mut();
+        dp_feat.shader_integer_dot_product = if has_dp4a { 1 } else { 0 };
+        dp_feat.p_next = ptr::null_mut();
+        let dev_pnext: *const c_void = match (has_f16, has_dp4a) {
+            (true, true) => {
+                f16_feat.p_next = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
+                (&f16_feat as *const VkPhysicalDeviceShaderFloat16Int8Features).cast()
+            }
+            (true, false) => (&f16_feat as *const VkPhysicalDeviceShaderFloat16Int8Features).cast(),
+            (false, true) => (&dp_feat as *const VkPhysicalDeviceShaderIntegerDotProductFeatures).cast(),
+            (false, false) => ptr::null(),
+        };
 
         let prio = 1.0f32;
         let qci = VkDeviceQueueCreateInfo {
@@ -735,11 +783,7 @@ impl VkContext {
         };
         let dci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: if has_dp4a {
-                (&dp_feat as *const VkPhysicalDeviceShaderIntegerDotProductFeatures).cast()
-            } else {
-                ptr::null()
-            },
+            p_next: dev_pnext,
             flags: 0,
             queue_create_info_count: 1,
             p_queue_create_infos: &qci,
@@ -861,7 +905,8 @@ impl VkContext {
         // Persistent on-disk VkPipelineCache so Adreno/Mali/desktop drivers skip SPIR-V recompile on reload!
         let mut cache_sig: u64 = 0xcbf29ce484222325;
         for spv in [
-            SPV_Q4_GEMV, SPV_Q4_GEMM, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
+            SPV_Q4_GEMV, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_F16,
+            SPV_Q4_GEMM, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
             SPV_QUANT_ACT, SPV_Q2K_GEMV, SPV_Q4K_GEMV, SPV_Q2G32_GEMV,
             SPV_F32_GEMV, SPV_RMSNORM, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8, SPV_HC_OPS,
@@ -968,8 +1013,26 @@ impl VkContext {
             Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings })
         };
 
-        let p_q4_gemv = make_pipe(SPV_Q4_GEMV, 3, 32)?;
+        let f16_decode_ok = has_f16
+            && std::env::var("AEGON_VK_F16_DECODE").map(|v| v == "1").unwrap_or(false);
+        let f16_prefill_ok = has_f16
+            && std::env::var("AEGON_VK_F16_PREFILL").map(|v| v == "1").unwrap_or(false);
+        let p_q4_gemv = if f16_decode_ok {
+            make_pipe(SPV_Q4_GEMV_F16, 3, 32).or_else(|_| make_pipe(SPV_Q4_GEMV, 3, 32))?
+        } else {
+            make_pipe(SPV_Q4_GEMV, 3, 32)?
+        };
+        let p_q4_gemv_glu = if f16_decode_ok {
+            make_pipe(SPV_Q4_GEMV_GLU_F16, 3, 36).or_else(|_| make_pipe(SPV_Q4_GEMV_GLU, 3, 36))?
+        } else {
+            make_pipe(SPV_Q4_GEMV_GLU, 3, 36)?
+        };
         let p_q4_gemm = make_pipe(SPV_Q4_GEMM, 3, 32)?;
+        let p_q4_gemm_f16 = if f16_prefill_ok {
+            make_pipe(SPV_Q4_GEMM_F16, 3, 32).ok()
+        } else {
+            None
+        };
         let p_q4_gemm_dp4a = if has_dp4a {
             match make_pipe(SPV_Q4_GEMM_DP4A, 4, 36) {
                 Ok(p) => Some(p),
@@ -1019,6 +1082,7 @@ impl VkContext {
             device_name: best_name,
             is_uma,
             has_dp4a,
+            has_f16,
             instance,
             device,
             queue,
@@ -1028,7 +1092,9 @@ impl VkContext {
             desc_pool,
             mem_props,
             p_q4_gemv,
+            p_q4_gemv_glu,
             p_q4_gemm,
+            p_q4_gemm_f16,
             p_q4_gemm_dp4a,
             p_q4_gemm_dp4a_tiled,
             p_quant_act,
@@ -1443,6 +1509,7 @@ impl Drop for VkContext {
             let _ = (self.queue_wait_idle)(self.queue);
             for p in [
                 &self.p_q4_gemv,
+                &self.p_q4_gemv_glu,
                 &self.p_q4_gemm,
                 &self.p_quant_act,
                 &self.p_q2k_gemv,
@@ -1459,6 +1526,11 @@ impl Drop for VkContext {
                 &self.p_qknorm_rope_q8,
                 &self.p_hc_ops,
             ] {
+                (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+            }
+            if let Some(p) = &self.p_q4_gemm_f16 {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
                 (self.destroy_dsl)(self.device, p.dsl, ptr::null());
@@ -1931,6 +2003,89 @@ mod tests {
                 eprintln!("Vulkan DP4A 32x32 Tiled GEMM PASS: max_diff_vs_4x4={max_tiled_diff:.2e}");
                 assert!(max_tiled_diff < 1e-4, "DP4A tiled vs 4x4 max_diff={max_tiled_diff}");
                 vk.free_buffer(y_tiled_buf);
+            }
+
+            // Also verify 64x32 FP16 f16vec4 tiled GEMM against exact FP32 Q4 dequant reference!
+            if let Some(p_f16) = &vk.p_q4_gemm_f16 {
+                let y_f16_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    p_f16,
+                    &[&w_buf, &x_buf, &y_f16_buf],
+                    &crate::ops::Q4GemmPush {
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        qs_word_off: 0,
+                        sc_word_off: (sc_off / 4) as u32,
+                        x_vec4_off: 0,
+                        y_f32_off: 0,
+                        batch: batch as u32,
+                        y_row_stride: rows as u32,
+                    },
+                    ((rows + 31) / 32) as u32,
+                    ((batch + 31) / 32) as u32,
+                    1,
+                )
+                .unwrap();
+                vk.submit_and_wait().unwrap();
+                let y_f16 = unsafe { std::slice::from_raw_parts(y_f16_buf.mapped as *const f32, batch * rows) };
+                let mut max_f16_err = 0.0f32;
+                for t in 0..batch {
+                    for r in 0..rows {
+                        let expected_f32: f32 = (0..cols)
+                            .map(|c| w_deq[r * cols + c] * x_host[t * cols + c])
+                            .sum();
+                        let e = (y_f16[t * rows + r] - expected_f32).abs();
+                        if e > max_f16_err { max_f16_err = e; }
+                    }
+                }
+                eprintln!("Vulkan FP16 32x32 Tiled GEMM PASS: max_err_vs_f32={max_f16_err:.4}");
+                assert!(max_f16_err < 0.05, "FP16 64x32 tiled GEMM max_err={max_f16_err}");
+                vk.free_buffer(y_f16_buf);
+            }
+
+            // Also verify fused gate+up+GeGLU/SiLU decode shader (`p_q4_gemv_glu`) against FP32 reference!
+            {
+                let y_glu_buf = vk.alloc_buffer(rows * 4, true).unwrap();
+                for mode in [0u32, 1u32] {
+                    vk.begin_batch().unwrap();
+                    vk.dispatch(
+                        &vk.p_q4_gemv_glu,
+                        &[&w_buf, &x_buf, &y_glu_buf],
+                        &crate::ops::Q4GemvGluPush {
+                            rows: rows as u32,
+                            cols: cols as u32,
+                            g_qs_word_off: 0,
+                            g_sc_word_off: (sc_off / 4) as u32,
+                            u_qs_word_off: 0,
+                            u_sc_word_off: (sc_off / 4) as u32,
+                            x_vec4_off: 0,
+                            y_f32_off: 0,
+                            mode,
+                        },
+                        ((rows + 3) / 4) as u32,
+                        1,
+                        1,
+                    )
+                    .unwrap();
+                    vk.submit_and_wait().unwrap();
+                    let y_glu = unsafe { std::slice::from_raw_parts(y_glu_buf.mapped as *const f32, rows) };
+                    let mut max_glu_err = 0.0f32;
+                    for r in 0..rows {
+                        let g: f32 = (0..cols).map(|c| w_deq[r * cols + c] * x_host[c]).sum();
+                        let expected = if mode == 0 {
+                            (g / (1.0 + (-g).exp())) * g
+                        } else {
+                            let c = 0.7978845608f32 * (g + 0.044715f32 * g * g * g);
+                            (0.5f32 * g * (1.0 + c.tanh())) * g
+                        };
+                        let e = (y_glu[r] - expected).abs();
+                        if e > max_glu_err { max_glu_err = e; }
+                    }
+                    eprintln!("Vulkan Fused Q4 GEMV+GLU (mode={mode}, f16={}) PASS: max_err={max_glu_err:.4}", vk.has_f16);
+                    assert!(max_glu_err < 0.05, "p_q4_gemv_glu mode={mode} max_err={max_glu_err}");
+                }
+                vk.free_buffer(y_glu_buf);
             }
 
             vk.free_buffer(w_buf);

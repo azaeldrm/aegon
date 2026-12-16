@@ -19,6 +19,19 @@ pub struct Q4GemvPush {
 }
 
 #[repr(C)]
+pub struct Q4GemvGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub mode: u32, // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+}
+
+#[repr(C)]
 pub struct Q4GemmPush {
     pub rows: u32,
     pub cols: u32,

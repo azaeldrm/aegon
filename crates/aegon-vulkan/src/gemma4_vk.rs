@@ -10,8 +10,8 @@ use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
 use crate::ops::{
-    ActMulPush, AttnQ8Push, LmHeadChunk, Q4GemmDp4aPush, Q4GemmPush, Q4GemvPush, Q4MatLoc,
-    QkNormRopeQ8Push, QuantActPush, RmsNormPush, SlabBuilder, build_lm_head_chunks,
+    ActMulPush, AttnQ8Push, LmHeadChunk, Q4GemmDp4aPush, Q4GemmPush, Q4GemvGluPush, Q4GemvPush,
+    Q4MatLoc, QkNormRopeQ8Push, QuantActPush, RmsNormPush, SlabBuilder, build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
@@ -80,7 +80,11 @@ impl Gemma4VulkanModel {
             let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
             let hd = cfg.layer_head_dim(l);
             let kv_dim = cfg.num_key_value_heads * hd;
-            let cap = if is_sliding { cfg.sliding_window.min(max_ctx) } else { max_ctx };
+            let cap = if is_sliding {
+                (cfg.sliding_window + PREFILL_BATCH).min(max_ctx)
+            } else {
+                max_ctx
+            };
             let q8_w = cap * (kv_dim / 4);
             let sc_w = cap * (kv_dim / 64);
             let k_q8 = kv_u32 as u32; kv_u32 += q8_w;
@@ -234,8 +238,6 @@ pub struct Gemma4VulkanSession {
     off_attn_out: u32,
     off_o: u32,
     off_o_norm: u32,
-    off_mlp_gate: u32,
-    off_mlp_up: u32,
     off_mlp_act: u32,
     off_ple_all: u32,
     off_ple_tmp: u32,
@@ -279,8 +281,6 @@ impl Gemma4VulkanSession {
         let off_attn_out = cur; cur = align16(cur + max_q as u32);
         let off_o = cur; cur = align16(cur + hs as u32);
         let off_o_norm = cur; cur = align16(cur + hs as u32);
-        let off_mlp_gate = cur; cur = align16(cur + inter as u32);
-        let off_mlp_up = cur; cur = align16(cur + inter as u32);
         let off_mlp_act = cur; cur = align16(cur + inter as u32);
         let off_ple_all = cur; cur = align16(cur + ple_total.max(16) as u32);
         let off_ple_tmp = cur; cur = align16(cur + ple_total.max(16) as u32);
@@ -307,8 +307,6 @@ impl Gemma4VulkanSession {
             off_attn_out,
             off_o,
             off_o_norm,
-            off_mlp_gate,
-            off_mlp_up,
             off_mlp_act,
             off_ple_all,
             off_ple_tmp,
@@ -531,8 +529,9 @@ impl Gemma4VulkanSession {
             vk.barrier();
 
             // GQA Attention (Q8_G32 KV cache, Gemma 4 scale = 1.0!)
-            let start_pos = if layer.is_sliding && (pos as u32 + 1) > layer.kv_cap {
-                (pos as u32 + 1) - layer.kv_cap
+            let sw = cfg.sliding_window as u32;
+            let start_pos = if layer.is_sliding && (pos as u32 + 1) > sw {
+                (pos as u32 + 1) - sw
             } else {
                 0
             };
@@ -546,7 +545,7 @@ impl Gemma4VulkanSession {
                     hd,
                     kv_stride,
                     kv_cap: layer.kv_cap,
-                    is_sliding: layer.is_sliding as u32,
+                    is_sliding: if layer.is_sliding { sw } else { 0 },
                     start_pos,
                     seq_len,
                     q_off: self.off_q,
@@ -599,34 +598,16 @@ impl Gemma4VulkanSession {
             )?;
             vk.barrier();
             vk.dispatch(
-                &vk.p_q4_gemv,
+                &vk.p_q4_gemv_glu,
                 &[slab, &self.act_buf, &self.act_buf],
-                &Q4GemvPush {
+                &Q4GemvGluPush {
                     rows: layer.gate.rows, cols: layer.gate.cols,
-                    qs_word_off: layer.gate.qs_word_off, sc_word_off: layer.gate.sc_word_off,
-                    x_vec4_off: self.off_norm / 4, y_f32_off: self.off_mlp_gate,
-                    alpha: 1.0, add_to_y: 0,
+                    g_qs_word_off: layer.gate.qs_word_off, g_sc_word_off: layer.gate.sc_word_off,
+                    u_qs_word_off: layer.up.qs_word_off, u_sc_word_off: layer.up.sc_word_off,
+                    x_vec4_off: self.off_norm / 4, y_f32_off: self.off_mlp_act,
+                    mode: 1,
                 },
                 (layer.gate.rows + 3) / 4, 1, 1,
-            )?;
-            vk.dispatch(
-                &vk.p_q4_gemv,
-                &[slab, &self.act_buf, &self.act_buf],
-                &Q4GemvPush {
-                    rows: layer.up.rows, cols: layer.up.cols,
-                    qs_word_off: layer.up.qs_word_off, sc_word_off: layer.up.sc_word_off,
-                    x_vec4_off: self.off_norm / 4, y_f32_off: self.off_mlp_up,
-                    alpha: 1.0, add_to_y: 0,
-                },
-                (layer.up.rows + 3) / 4, 1, 1,
-            )?;
-            vk.barrier();
-            let inter_u = layer.gate.rows;
-            vk.dispatch(
-                &vk.p_act_mul,
-                &[&self.act_buf, &self.act_buf, &self.act_buf],
-                &ActMulPush { count: inter_u, a_off: self.off_mlp_gate, b_off: self.off_mlp_up, d_off: self.off_mlp_act, mode: 1, alpha: 1.0 },
-                (inter_u + 63) / 64, 1, 1,
             )?;
             vk.barrier();
             vk.dispatch(
@@ -821,6 +802,9 @@ impl Gemma4VulkanSession {
         let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
 
         let quant_if_dp4a = |x_f32_off: u32, cols: u32, b_u: u32| -> Result<(), String> {
+            if b_u >= 8 && vk.p_q4_gemm_f16.is_some() {
+                return Ok(());
+            }
             if vk.p_q4_gemm_dp4a.is_some() {
                 let tot_grp = b_u * (cols / 32);
                 vk.dispatch(
@@ -835,6 +819,19 @@ impl Gemma4VulkanSession {
         };
         let dispatch_gemm = |slab: &VkBuf, rows: u32, mat: Q4MatLoc, x_f32_off: u32, y_f32_off: u32, y_row_stride: u32, b_u: u32, gy: u32| -> Result<(), String> {
             if b_u >= 8 {
+                if let Some(p_f16) = &vk.p_q4_gemm_f16 {
+                    return vk.dispatch(
+                        p_f16,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows, cols: mat.cols,
+                            qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                            x_vec4_off: x_f32_off / 4, y_f32_off,
+                            batch: b_u, y_row_stride,
+                        },
+                        ((rows + 31) / 32).min(65535), (b_u + 31) / 32, 1,
+                    );
+                }
                 if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
                     return vk.dispatch(
                         p_tiled,
@@ -1003,111 +1000,55 @@ impl Gemma4VulkanSession {
                     dispatch_gemm(slab, vm.rows, *vm, b_norm, b_v, kv_stride, b_u, gy)?;
                     vk.barrier();
 
-                    // Q/K norm + RoPE + V unit-norm -> Q8_G32 KV cache + GQA Attention
+                    // 100% parallel 2D-batched Q/K norm + RoPE + Q8_G32 KV write + Attention at ALL context lengths!
+                    // Sliding-window KV ring has cap = sliding_window + PREFILL_BATCH (zero read/write collision!)
                     let (rope_angles, rope_theta) = if layer.is_sliding {
                         (hd / 2, cfg.rope_theta_sliding)
                     } else {
                         (((hd as f32) * cfg.partial_rotary_factor_full * 0.5).round() as u32, cfg.rope_theta_full)
                     };
-                    let can_parallel_kv = !layer.is_sliding || (pos0 as u32 + b_u) <= layer.kv_cap;
-                    if can_parallel_kv {
-                        for t in 0..b_u {
-                            let p_cur = pos0 as u32 + t;
-                            let kv_slot = if layer.is_sliding { p_cur % layer.kv_cap } else { p_cur };
-                            vk.dispatch(
-                                &vk.p_qknorm_rope_q8,
-                                &[&batch_act, slab, &batch_act, &self.kv_buf],
-                                &QkNormRopeQ8Push {
-                                    n_heads, n_kv, hd, rope_angles,
-                                    rope_pair_stride: hd / 2, rope_denom: hd,
-                                    q_in_off: b_q_in + t * q_dim,
-                                    k_in_off: b_k + t * kv_stride,
-                                    v_in_off: b_v + t * kv_stride,
-                                    q_out_off: b_q + t * q_dim,
-                                    gate_out_off: u32::MAX,
-                                    q_norm_off: layer.q_norm_f32,
-                                    k_norm_off: layer.k_norm_f32,
-                                    kv_k_q8_off: layer.kv_k_q8,
-                                    kv_k_sc_off: layer.kv_k_sc,
-                                    kv_v_q8_off: layer.kv_v_q8,
-                                    kv_v_sc_off: layer.kv_v_sc,
-                                    kv_slot, kv_stride, pos: p_cur, rope_theta, eps, norm_v: 1,
-                                },
-                                n_heads + n_kv, 1, 1,
-                            )?;
-                        }
-                        vk.barrier();
-                        for t in 0..b_u {
-                            let p_cur = pos0 as u32 + t;
-                            let start_pos = if layer.is_sliding && (p_cur + 1) > layer.kv_cap {
-                                (p_cur + 1) - layer.kv_cap
-                            } else {
-                                0
-                            };
-                            let seq_len = (p_cur + 1) - start_pos;
-                            vk.dispatch(
-                                &vk.p_attn_q8,
-                                &[&batch_act, &self.kv_buf, &batch_act, &batch_act],
-                                &AttnQ8Push {
-                                    n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
-                                    is_sliding: layer.is_sliding as u32, start_pos, seq_len,
-                                    q_off: b_q + t * q_dim,
-                                    k_q8_off: layer.kv_k_q8, k_sc_off: layer.kv_k_sc,
-                                    v_q8_off: layer.kv_v_q8, v_sc_off: layer.kv_v_sc,
-                                    gate_off: u32::MAX,
-                                    out_off: b_attn + t * q_dim,
-                                    scale: 1.0,
-                                },
-                                n_heads, 1, 1,
-                            )?;
-                        }
-                        vk.barrier();
-                    } else {
-                        for t in 0..b_u {
-                            let p_cur = pos0 as u32 + t;
-                            let kv_slot = p_cur % layer.kv_cap;
-                            vk.dispatch(
-                                &vk.p_qknorm_rope_q8,
-                                &[&batch_act, slab, &batch_act, &self.kv_buf],
-                                &QkNormRopeQ8Push {
-                                    n_heads, n_kv, hd, rope_angles,
-                                    rope_pair_stride: hd / 2, rope_denom: hd,
-                                    q_in_off: b_q_in + t * q_dim,
-                                    k_in_off: b_k + t * kv_stride,
-                                    v_in_off: b_v + t * kv_stride,
-                                    q_out_off: b_q + t * q_dim,
-                                    gate_out_off: u32::MAX,
-                                    q_norm_off: layer.q_norm_f32,
-                                    k_norm_off: layer.k_norm_f32,
-                                    kv_k_q8_off: layer.kv_k_q8,
-                                    kv_k_sc_off: layer.kv_k_sc,
-                                    kv_v_q8_off: layer.kv_v_q8,
-                                    kv_v_sc_off: layer.kv_v_sc,
-                                    kv_slot, kv_stride, pos: p_cur, rope_theta, eps, norm_v: 1,
-                                },
-                                n_heads + n_kv, 1, 1,
-                            )?;
-                            vk.barrier();
-                            let start_pos = if (p_cur + 1) > layer.kv_cap { (p_cur + 1) - layer.kv_cap } else { 0 };
-                            let seq_len = (p_cur + 1) - start_pos;
-                            vk.dispatch(
-                                &vk.p_attn_q8,
-                                &[&batch_act, &self.kv_buf, &batch_act, &batch_act],
-                                &AttnQ8Push {
-                                    n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
-                                    is_sliding: 1, start_pos, seq_len,
-                                    q_off: b_q + t * q_dim,
-                                    k_q8_off: layer.kv_k_q8, k_sc_off: layer.kv_k_sc,
-                                    v_q8_off: layer.kv_v_q8, v_sc_off: layer.kv_v_sc,
-                                    gate_off: u32::MAX,
-                                    out_off: b_attn + t * q_dim,
-                                    scale: 1.0,
-                                },
-                                n_heads, 1, 1,
-                            )?;
-                            vk.barrier();
-                        }
-                    }
+                    let sw = cfg.sliding_window as u32;
+                    let kv_slot0 = if layer.is_sliding { (pos0 as u32) % layer.kv_cap } else { pos0 as u32 };
+                    let norm_v_packed = if layer.is_sliding { (layer.kv_cap << 1) | 1 } else { 1 };
+                    vk.dispatch(
+                        &vk.p_qknorm_rope_q8,
+                        &[&batch_act, slab, &batch_act, &self.kv_buf],
+                        &QkNormRopeQ8Push {
+                            n_heads, n_kv, hd, rope_angles,
+                            rope_pair_stride: hd / 2, rope_denom: hd,
+                            q_in_off: b_q_in,
+                            k_in_off: b_k,
+                            v_in_off: b_v,
+                            q_out_off: b_q,
+                            gate_out_off: u32::MAX,
+                            q_norm_off: layer.q_norm_f32,
+                            k_norm_off: layer.k_norm_f32,
+                            kv_k_q8_off: layer.kv_k_q8,
+                            kv_k_sc_off: layer.kv_k_sc,
+                            kv_v_q8_off: layer.kv_v_q8,
+                            kv_v_sc_off: layer.kv_v_sc,
+                            kv_slot: kv_slot0, kv_stride, pos: pos0 as u32, rope_theta, eps, norm_v: norm_v_packed,
+                        },
+                        n_heads + n_kv, b_u, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_attn_q8,
+                        &[&batch_act, &self.kv_buf, &batch_act, &batch_act],
+                        &AttnQ8Push {
+                            n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
+                            is_sliding: if layer.is_sliding { sw } else { 0 },
+                            start_pos: 0, seq_len: pos0 as u32 + 1,
+                            q_off: b_q,
+                            k_q8_off: layer.kv_k_q8, k_sc_off: layer.kv_k_sc,
+                            v_q8_off: layer.kv_v_q8, v_sc_off: layer.kv_v_sc,
+                            gate_off: u32::MAX,
+                            out_off: b_attn,
+                            scale: 1.0,
+                        },
+                        n_heads, b_u, 1,
+                    )?;
+                    vk.barrier();
 
                     // Batched O proj -> post_attn_norm -> residual add
                     quant_if_dp4a(b_attn, layer.o.cols, b_u)?;
@@ -1471,15 +1412,16 @@ impl Gemma4VulkanSession {
                 )?;
             }
             vk.barrier();
+            let sw = cfg.sliding_window as u32;
             for t in 0..b_u {
                 let p_cur = pos0 as u32 + t;
-                let start_pos = if layer.is_sliding && (p_cur + 1) > layer.kv_cap { (p_cur + 1) - layer.kv_cap } else { 0 };
+                let start_pos = if layer.is_sliding && (p_cur + 1) > sw { (p_cur + 1) - sw } else { 0 };
                 let seq_len = (p_cur + 1) - start_pos;
                 vk.dispatch(
                     &vk.p_attn_q8, &[batch_act, &self.kv_buf, batch_act, batch_act],
                     &AttnQ8Push {
                         n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
-                        is_sliding: layer.is_sliding as u32, start_pos, seq_len,
+                        is_sliding: if layer.is_sliding { sw } else { 0 }, start_pos, seq_len,
                         q_off: b_q + t * q_dim, k_q8_off: layer.kv_k_q8, k_sc_off: layer.kv_k_sc,
                         v_q8_off: layer.kv_v_q8, v_sc_off: layer.kv_v_sc,
                         gate_off: u32::MAX, out_off: b_attn + t * q_dim, scale: 1.0,

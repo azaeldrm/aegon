@@ -1,0 +1,146 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Full-occupancy 32x32 FP16 (f16vec4) shared-memory tiled Q4_G32 prefill GEMM!
+//   - 64 threads/WG (8x8 = 1 Adreno wavefront), 4x4 micro-tile -> ONLY ~26 live regs (MAX occupancy!)
+//   - BK = 32 = 1 Q4_G32 group; 4,096 B shared memory total (bank-conflict-free s_w[8][32] + s_x[8][32])
+//   - Zero quantization pass, zero bit-masks/scales in inner loop, FP32 cross-tile accumulation!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+} pc;
+
+shared f16vec4 s_w[8][32];
+shared f16vec4 s_x[8][32];
+
+float16_t read_scale_f16(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1);
+    uint word = slab4[widx >> 2][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return float16_t(((sh_idx & 1u) == 0u) ? sp.x : sp.y);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tx = lid & 7u;        // 0..7 -> 4 tokens
+    uint ty = lid >> 3u;       // 0..7 -> 4 rows
+    uint t_base = gl_WorkGroupID.y * 32u;
+    if (t_base >= pc.batch) return;
+
+    uint n_groups = pc.cols >> 5;
+    uint qs_u4_off = pc.qs_word_off >> 2;
+    uint x_tok_stride = pc.cols >> 2;
+
+    uint tk_load = lid & 31u;
+    uint t_load = min(t_base + tk_load, pc.batch - 1u);
+    uint xb_load = pc.x_vec4_off + t_load * x_tok_stride;
+
+    uint r_loc = ty * 4u;
+    uint t_loc = tx * 4u;
+
+    for (uint r_base = gl_WorkGroupID.x * 32u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 32u) {
+        uint r_load = min(r_base + tk_load, pc.rows - 1u);
+        uint rq_load = qs_u4_off + r_load * n_groups;
+        uint rs_load = r_load * n_groups;
+
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+
+        for (uint g = 0u; g < n_groups; g++) {
+            if (lid < 32u) {
+                uvec4 w = slab4[rq_load + g];
+                float16_t sc = read_scale_f16(rs_load + g);
+                f16vec4 v_sc = f16vec4(sc);
+                f16vec4 v_bias = f16vec4(float16_t(-8.0) * sc);
+                s_w[0][tk_load] = f16vec4(w.x & 0xFu, (w.x >> 8u) & 0xFu, (w.x >> 16u) & 0xFu, (w.x >> 24u) & 0xFu) * v_sc + v_bias;
+                s_w[1][tk_load] = f16vec4(w.y & 0xFu, (w.y >> 8u) & 0xFu, (w.y >> 16u) & 0xFu, (w.y >> 24u) & 0xFu) * v_sc + v_bias;
+                s_w[2][tk_load] = f16vec4(w.z & 0xFu, (w.z >> 8u) & 0xFu, (w.z >> 16u) & 0xFu, (w.z >> 24u) & 0xFu) * v_sc + v_bias;
+                s_w[3][tk_load] = f16vec4(w.w & 0xFu, (w.w >> 8u) & 0xFu, (w.w >> 16u) & 0xFu, (w.w >> 24u) & 0xFu) * v_sc + v_bias;
+                s_w[4][tk_load] = f16vec4((w.x >> 4u) & 0xFu, (w.x >> 12u) & 0xFu, (w.x >> 20u) & 0xFu, (w.x >> 28u) & 0xFu) * v_sc + v_bias;
+                s_w[5][tk_load] = f16vec4((w.y >> 4u) & 0xFu, (w.y >> 12u) & 0xFu, (w.y >> 20u) & 0xFu, (w.y >> 28u) & 0xFu) * v_sc + v_bias;
+                s_w[6][tk_load] = f16vec4((w.z >> 4u) & 0xFu, (w.z >> 12u) & 0xFu, (w.z >> 20u) & 0xFu, (w.z >> 28u) & 0xFu) * v_sc + v_bias;
+                s_w[7][tk_load] = f16vec4((w.w >> 4u) & 0xFu, (w.w >> 12u) & 0xFu, (w.w >> 20u) & 0xFu, (w.w >> 28u) & 0xFu) * v_sc + v_bias;
+            } else {
+                uint xb = xb_load + (g << 3u);
+                s_x[0][tk_load] = f16vec4(x_vec[xb + 0u]);
+                s_x[1][tk_load] = f16vec4(x_vec[xb + 1u]);
+                s_x[2][tk_load] = f16vec4(x_vec[xb + 2u]);
+                s_x[3][tk_load] = f16vec4(x_vec[xb + 3u]);
+                s_x[4][tk_load] = f16vec4(x_vec[xb + 4u]);
+                s_x[5][tk_load] = f16vec4(x_vec[xb + 5u]);
+                s_x[6][tk_load] = f16vec4(x_vec[xb + 6u]);
+                s_x[7][tk_load] = f16vec4(x_vec[xb + 7u]);
+            }
+            barrier();
+
+            f16vec4 p0 = f16vec4(0.0);
+            f16vec4 p1 = f16vec4(0.0);
+            f16vec4 p2 = f16vec4(0.0);
+            f16vec4 p3 = f16vec4(0.0);
+            for (uint k = 0u; k < 8u; k++) {
+                f16vec4 x0 = s_x[k][t_loc + 0u];
+                f16vec4 x1 = s_x[k][t_loc + 1u];
+                f16vec4 x2 = s_x[k][t_loc + 2u];
+                f16vec4 x3 = s_x[k][t_loc + 3u];
+                f16vec4 w0 = s_w[k][r_loc + 0u];
+                f16vec4 w1 = s_w[k][r_loc + 1u];
+                f16vec4 w2 = s_w[k][r_loc + 2u];
+                f16vec4 w3 = s_w[k][r_loc + 3u];
+                p0 += f16vec4(dot(w0, x0), dot(w0, x1), dot(w0, x2), dot(w0, x3));
+                p1 += f16vec4(dot(w1, x0), dot(w1, x1), dot(w1, x2), dot(w1, x3));
+                p2 += f16vec4(dot(w2, x0), dot(w2, x1), dot(w2, x2), dot(w2, x3));
+                p3 += f16vec4(dot(w3, x0), dot(w3, x1), dot(w3, x2), dot(w3, x3));
+            }
+            acc0 += vec4(p0);
+            acc1 += vec4(p1);
+            acc2 += vec4(p2);
+            acc3 += vec4(p3);
+            barrier();
+        }
+
+        uint r0 = r_base + r_loc;
+        uint t0 = t_base + t_loc;
+        if (t0 + 0u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 0u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.x;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.x;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.x;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.x;
+        }
+        if (t0 + 1u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 1u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.y;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.y;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.y;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.y;
+        }
+        if (t0 + 2u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 2u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.z;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.z;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.z;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.z;
+        }
+        if (t0 + 3u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 3u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.w;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.w;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.w;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.w;
+        }
+    }
+}

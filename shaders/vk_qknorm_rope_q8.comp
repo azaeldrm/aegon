@@ -80,21 +80,30 @@ void write_q8_head(uint lid, uint hd, uint q8_base, uint sc_base) {
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
     uint hd = pc.hd;
     uint n_ang = pc.rope_angles;
     uint stride = pc.rope_pair_stride;
+    uint cur_pos = pc.pos + tok;
+    uint kv_cap = pc.norm_v >> 1u;
+    uint cur_slot = (kv_cap != 0u) ? ((pc.kv_slot + tok) % kv_cap) : (pc.kv_slot + tok);
+    uint q_dim = pc.n_heads * hd;
 
     if (wg < pc.n_heads) {
+        uint q_in_tok = (pc.gate_out_off != 0xFFFFFFFFu)
+            ? (pc.q_in_off + tok * q_dim * 2u)
+            : (pc.q_in_off + tok * q_dim);
         uint src_base = (pc.gate_out_off != 0xFFFFFFFFu)
-            ? (pc.q_in_off + wg * hd * 2u)
-            : (pc.q_in_off + wg * hd);
+            ? (q_in_tok + wg * hd * 2u)
+            : (q_in_tok + wg * hd);
+        uint gate_tok_off = (pc.gate_out_off != 0xFFFFFFFFu) ? (pc.gate_out_off + tok * q_dim) : 0xFFFFFFFFu;
         float ss = 0.0;
         for (uint d = lid; d < hd; d += 64u) {
             float v = in_buf[src_base + d];
             s_vec[d] = v;
             ss += v * v;
-            if (pc.gate_out_off != 0xFFFFFFFFu) {
-                out_buf[pc.gate_out_off + wg * hd + d] = in_buf[src_base + hd + d];
+            if (gate_tok_off != 0xFFFFFFFFu) {
+                out_buf[gate_tok_off + wg * hd + d] = in_buf[src_base + hd + d];
             }
         }
         float inv = inversesqrt(wg_sum(ss) / float(hd) + pc.eps);
@@ -104,7 +113,7 @@ void main() {
         barrier();
         for (uint i = lid; i < n_ang; i += 64u) {
             float inv_f = pow(pc.rope_theta, -float(2u * i) / float(pc.rope_denom));
-            float ang = float(pc.pos) * inv_f;
+            float ang = float(cur_pos) * inv_f;
             float c = cos(ang);
             float sn = sin(ang);
             float x0 = s_vec[i];
@@ -113,7 +122,7 @@ void main() {
             s_vec[i + stride] = x1 * c + x0 * sn;
         }
         barrier();
-        uint dst_base = pc.q_out_off + wg * hd;
+        uint dst_base = pc.q_out_off + tok * q_dim + wg * hd;
         for (uint d = lid; d < hd; d += 64u) {
             out_buf[dst_base + d] = s_vec[d];
         }
@@ -122,7 +131,7 @@ void main() {
         if (kh >= pc.n_kv) return;
 
         // 1. K norm + RoPE -> Q8_G32 kv_k[slot]
-        uint k_src = pc.k_in_off + kh * hd;
+        uint k_src = pc.k_in_off + tok * pc.kv_stride + kh * hd;
         float ss = 0.0;
         for (uint d = lid; d < hd; d += 64u) {
             float v = in_buf[k_src + d];
@@ -136,7 +145,7 @@ void main() {
         barrier();
         for (uint i = lid; i < n_ang; i += 64u) {
             float inv_f = pow(pc.rope_theta, -float(2u * i) / float(pc.rope_denom));
-            float ang = float(pc.pos) * inv_f;
+            float ang = float(cur_pos) * inv_f;
             float c = cos(ang);
             float sn = sin(ang);
             float x0 = s_vec[i];
@@ -152,14 +161,14 @@ void main() {
         uint hd_sc = hd >> 6u;
         write_q8_head(
             lid, hd,
-            pc.kv_k_q8_off + pc.kv_slot * q8_stride + kh * hd_q8,
-            pc.kv_k_sc_off + pc.kv_slot * sc_stride + kh * hd_sc
+            pc.kv_k_q8_off + cur_slot * q8_stride + kh * hd_q8,
+            pc.kv_k_sc_off + cur_slot * sc_stride + kh * hd_sc
         );
         barrier();
 
         // 2. V (with optional unit-weight RMSNorm for Gemma 4) -> Q8_G32 kv_v[slot]
-        uint v_src = pc.v_in_off + kh * hd;
-        if (pc.norm_v != 0u) {
+        uint v_src = pc.v_in_off + tok * pc.kv_stride + kh * hd;
+        if ((pc.norm_v & 1u) != 0u) {
             float vss = 0.0;
             for (uint d = lid; d < hd; d += 64u) {
                 float v = in_buf[v_src + d];
@@ -179,8 +188,8 @@ void main() {
         }
         write_q8_head(
             lid, hd,
-            pc.kv_v_q8_off + pc.kv_slot * q8_stride + kh * hd_q8,
-            pc.kv_v_sc_off + pc.kv_slot * sc_stride + kh * hd_sc
+            pc.kv_v_q8_off + cur_slot * q8_stride + kh * hd_q8,
+            pc.kv_v_sc_off + cur_slot * sc_stride + kh * hd_sc
         );
     }
 }

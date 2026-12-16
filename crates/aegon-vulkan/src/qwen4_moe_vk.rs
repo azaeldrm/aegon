@@ -20,8 +20,8 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, LmHeadChunk,
-    Q2g32GemvPush, Q2kGemvPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, RmsNormPush, SlabBuilder,
-    build_lm_head_chunks,
+    Q2g32GemvPush, Q2kGemvPush, Q4GemvGluPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, RmsNormPush,
+    SlabBuilder, build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
@@ -685,8 +685,6 @@ pub struct Qwen4MoeVulkanSession {
     off_k: u32,
     off_v: u32,
     off_attn_out: u32,
-    off_shexp_gate: u32,
-    off_shexp_up: u32,
     off_shexp_act: u32,
     off_moe_acc: u32,
     off_exp_gate: u32,
@@ -764,8 +762,6 @@ impl Qwen4MoeVulkanSession {
         let off_k = cur; cur = align16(cur + kv_dim as u32);
         let off_v = cur; cur = align16(cur + kv_dim as u32);
         let off_attn_out = cur; cur = align16(cur + q_dim.max(inner) as u32);
-        let off_shexp_gate = cur; cur = align16(cur + sh_inter as u32);
-        let off_shexp_up = cur; cur = align16(cur + sh_inter as u32);
         let off_shexp_act = cur; cur = align16(cur + sh_inter as u32);
         let off_moe_acc = cur; cur = align16(cur + hs as u32);
         let top_k = cfg.num_experts_per_tok;
@@ -828,8 +824,6 @@ impl Qwen4MoeVulkanSession {
             off_k,
             off_v,
             off_attn_out,
-            off_shexp_gate,
-            off_shexp_up,
             off_shexp_act,
             off_moe_acc,
             off_exp_gate,
@@ -959,7 +953,6 @@ impl Qwen4MoeVulkanSession {
         let n_vh = cfg.ssm_num_v_heads as u32;
         let q_dim = (cfg.num_attention_heads * cfg.head_dim) as u32;
         let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as u32;
-        let sh_inter = cfg.shared_expert_intermediate_size as u32;
         let eps = cfg.rms_norm_eps;
 
         // 1. HC Attn mix
@@ -1200,33 +1193,16 @@ impl Qwen4MoeVulkanSession {
             1, 1, 1,
         )?;
         vk.dispatch(
-            &vk.p_q4_gemv,
+            &vk.p_q4_gemv_glu,
             &[slab, &self.act_buf, &self.act_buf],
-            &Q4GemvPush {
+            &Q4GemvGluPush {
                 rows: layer.shexp_gate.rows, cols: layer.shexp_gate.cols,
-                qs_word_off: layer.shexp_gate.qs_word_off, sc_word_off: layer.shexp_gate.sc_word_off,
-                x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_gate,
-                alpha: 1.0, add_to_y: 0,
+                g_qs_word_off: layer.shexp_gate.qs_word_off, g_sc_word_off: layer.shexp_gate.sc_word_off,
+                u_qs_word_off: layer.shexp_up.qs_word_off, u_sc_word_off: layer.shexp_up.sc_word_off,
+                x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_act,
+                mode: 0,
             },
             (layer.shexp_gate.rows + 3) / 4, 1, 1,
-        )?;
-        vk.dispatch(
-            &vk.p_q4_gemv,
-            &[slab, &self.act_buf, &self.act_buf],
-            &Q4GemvPush {
-                rows: layer.shexp_up.rows, cols: layer.shexp_up.cols,
-                qs_word_off: layer.shexp_up.qs_word_off, sc_word_off: layer.shexp_up.sc_word_off,
-                x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_up,
-                alpha: 1.0, add_to_y: 0,
-            },
-            (layer.shexp_up.rows + 3) / 4, 1, 1,
-        )?;
-        vk.barrier();
-        vk.dispatch(
-            &vk.p_act_mul,
-            &[&self.act_buf, &self.act_buf, &self.act_buf],
-            &ActMulPush { count: sh_inter, a_off: self.off_shexp_gate, b_off: self.off_shexp_up, d_off: self.off_shexp_act, mode: 0, alpha: 1.0 },
-            (sh_inter + 63) / 64, 1, 1,
         )?;
         vk.barrier();
         vk.dispatch(

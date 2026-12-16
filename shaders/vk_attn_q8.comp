@@ -34,16 +34,22 @@ shared float s_sub[8];
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint head = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
     if (head >= pc.n_heads) return;
 
     uint hd4 = pc.hd >> 2u;
+    uint q_tok4 = pc.n_heads * hd4;
     uint q8_stride = pc.kv_stride >> 2u;
     uint sc_stride = pc.kv_stride >> 6u;
     uint hd_sc = pc.hd >> 6u;
     uint kvh = head / (pc.n_heads / pc.n_kv);
-    uint q_base = (pc.q_off >> 2u) + head * hd4;
+    uint q_base = (pc.q_off >> 2u) + tok * q_tok4 + head * hd4;
     uint kvh_q8 = kvh * hd4;
     uint kvh_sc = kvh * hd_sc;
+    uint p_cur = pc.start_pos + pc.seq_len - 1u + tok;
+    uint win = (pc.is_sliding == 1u) ? pc.kv_cap : pc.is_sliding;
+    uint cur_start = (win != 0u && (p_cur + 1u) > win) ? (p_cur + 1u - win) : pc.start_pos;
+    uint cur_seq_len = (p_cur + 1u) - cur_start;
 
     bool has0 = (lid < hd4);
     bool has1 = (lid + 64u < hd4);
@@ -62,8 +68,8 @@ void main() {
     float m_max = -1e30;
     float l_sum = 0.0;
 
-    for (uint t = 0u; t < pc.seq_len; t++) {
-        uint abs_p = pc.start_pos + t;
+    for (uint t = 0u; t < cur_seq_len; t++) {
+        uint abs_p = cur_start + t;
         uint slot = (pc.is_sliding != 0u) ? (abs_p % pc.kv_cap) : abs_p;
         uint q8_row = slot * q8_stride + kvh_q8;
         uint sc_row = slot * sc_stride + kvh_sc;
@@ -108,9 +114,9 @@ void main() {
     }
 
     float inv_l = 1.0 / l_sum;
-    uint out_base = (pc.out_off >> 2u) + head * hd4;
+    uint out_base = (pc.out_off >> 2u) + tok * q_tok4 + head * hd4;
     if (pc.gate_off != 0xFFFFFFFFu) {
-        uint g_base = (pc.gate_off >> 2u) + head * hd4;
+        uint g_base = (pc.gate_off >> 2u) + tok * q_tok4 + head * hd4;
         if (has0) {
             vec4 gv = gate_in[g_base + lid];
             vec4 sig = 1.0 / (1.0 + exp(-clamp(gv, vec4(-20.0), vec4(20.0))));

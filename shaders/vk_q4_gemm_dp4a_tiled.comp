@@ -1,12 +1,12 @@
 #version 450
 
-// High-arithmetic-intensity 32x32 shared-memory tiled INT8 DP4A (OpSDotAccSat) Q4_G32 GEMM!
-// Designed for prompt prefill (batch >= 8) on Adreno 750 / Mali / desktop Vulkan 1.3 GPUs:
+// High-throughput pre-masked BK=64 (32x32 output tile) INT8 DP4A (OpSDotAccSat) Q4_G32 GEMM!
+// Optimizations for Adreno 750 / Mali / desktop Vulkan 1.3 GPUs:
 //   - 64 threads/WG (8x8 = 1 Adreno wavefront), 32x32 output tile (4x4 micro-tile per thread)
-//   - BK = 32 = 1 exact Q4_G32 / Q8_G32 quantization group per K-tile
-//   - Only 1,920 bytes of shared memory -> maximum wavefront occupancy
-//   - ~39 live registers/thread -> strictly below Adreno 750's 48-register occupancy cliff
-//   - 8x less DRAM weight & activation bandwidth than the 4x4 register-only DP4A kernel
+//   - Pre-masks w_lo = w & 0x0F0F0F0F and w_hi = (w >> 4) & 0x0F0F0F0F ONCE during cooperative load
+//     -> eliminates ALL 128 bit-mask/shift ops per group from the 4x4 compute loop!
+//   - BK = 64 (2 Q4_G32 groups per barrier) -> cuts barriers in HALF!
+//   - 4,864 bytes shared memory + <= 36 live registers -> full Adreno 750 occupancy!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
@@ -26,12 +26,13 @@ layout(push_constant) uniform Push {
     uint y_row_stride;
 } pc;
 
-// 1,920 bytes total shared memory per workgroup
-shared uvec4 s_w[32];
-shared float s_ws[32];
-shared uvec4 s_xl[32];
-shared uvec4 s_xh[32];
-shared vec2  s_xm[32];
+// 2 groups x (32*16*2 + 32*4 + 32*16*2 + 32*8) = 4,864 B shared memory per WG
+shared uvec4 s_wl[2][32];
+shared uvec4 s_wh[2][32];
+shared float s_ws[2][32];
+shared uvec4 s_xl[2][32];
+shared uvec4 s_xh[2][32];
+shared vec2  s_xm[2][32];
 
 // Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
 int aegon_sdot4_acc(uint a, uint b, int acc) {
@@ -45,16 +46,16 @@ float read_scale(uint sh_idx) {
     return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
 }
 
-float dot_q4_q8(uvec4 w, uvec4 xl, uvec4 xh) {
+float dot_premasked(uvec4 wl, uvec4 wh, uvec4 xl, uvec4 xh) {
     int d = 0;
-    d = aegon_sdot4_acc(w.x & 0x0F0F0F0Fu, xl.x, d);
-    d = aegon_sdot4_acc((w.x >> 4u) & 0x0F0F0F0Fu, xh.x, d);
-    d = aegon_sdot4_acc(w.y & 0x0F0F0F0Fu, xl.y, d);
-    d = aegon_sdot4_acc((w.y >> 4u) & 0x0F0F0F0Fu, xh.y, d);
-    d = aegon_sdot4_acc(w.z & 0x0F0F0F0Fu, xl.z, d);
-    d = aegon_sdot4_acc((w.z >> 4u) & 0x0F0F0F0Fu, xh.z, d);
-    d = aegon_sdot4_acc(w.w & 0x0F0F0F0Fu, xl.w, d);
-    d = aegon_sdot4_acc((w.w >> 4u) & 0x0F0F0F0Fu, xh.w, d);
+    d = aegon_sdot4_acc(wl.x, xl.x, d);
+    d = aegon_sdot4_acc(wh.x, xh.x, d);
+    d = aegon_sdot4_acc(wl.y, xl.y, d);
+    d = aegon_sdot4_acc(wh.y, xh.y, d);
+    d = aegon_sdot4_acc(wl.z, xl.z, d);
+    d = aegon_sdot4_acc(wh.z, xh.z, d);
+    d = aegon_sdot4_acc(wl.w, xl.w, d);
+    d = aegon_sdot4_acc(wh.w, xh.w, d);
     return float(d);
 }
 
@@ -68,81 +69,133 @@ void main() {
     uint n_groups = pc.cols >> 5;
     uint qs_u4_off = pc.qs_word_off >> 2;
 
-    // Precompute activation lane indices for the upper 32 threads (lid 32..63 -> token 0..31)
     uint tk_load = lid & 31u;
     uint t_load = min(t_base + tk_load, pc.batch - 1u);
     uint qb_load = pc.q_uvec4_off + t_load * (n_groups << 1);
     uint mb_load = pc.meta_vec2_off + t_load * n_groups;
+
+    uint r_loc = ty * 4u;
+    uint t_loc = tx * 4u;
+    const uvec4 m0f = uvec4(0x0F0F0F0Fu);
 
     for (uint r_base = gl_WorkGroupID.x * 32u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 32u) {
         uint r_load = min(r_base + tk_load, pc.rows - 1u);
         uint rq_load = qs_u4_off + r_load * n_groups;
         uint rs_load = r_load * n_groups;
 
-        // 4 rows x 4 tokens = 16 FP32 accumulators (acc0..acc3 = rows 0..3, .xyzw = tokens 0..3)
         vec4 acc0 = vec4(0.0);
         vec4 acc1 = vec4(0.0);
         vec4 acc2 = vec4(0.0);
         vec4 acc3 = vec4(0.0);
 
-        uint r_loc = ty * 4u;
-        uint t_loc = tx * 4u;
-
-        for (uint g = 0u; g < n_groups; g++) {
-            // Cooperative coalesced load: threads 0..31 load 32 W rows, threads 32..63 load 32 X tokens
+        // Main BK=64 loop: load 2 groups per barrier (50% fewer barriers!)
+        uint g = 0u;
+        for (; g + 1u < n_groups; g += 2u) {
             if (lid < 32u) {
-                s_w[tk_load] = slab4[rq_load + g];
-                s_ws[tk_load] = read_scale(rs_load + g);
+                uvec4 w0 = slab4[rq_load + g];
+                s_wl[0][tk_load] = w0 & m0f;
+                s_wh[0][tk_load] = (w0 >> 4u) & m0f;
+                s_ws[0][tk_load] = read_scale(rs_load + g);
+
+                uvec4 w1 = slab4[rq_load + g + 1u];
+                s_wl[1][tk_load] = w1 & m0f;
+                s_wh[1][tk_load] = (w1 >> 4u) & m0f;
+                s_ws[1][tk_load] = read_scale(rs_load + g + 1u);
             } else {
-                uint g2 = g << 1;
-                s_xl[tk_load] = q_vec[qb_load + g2];
-                s_xh[tk_load] = q_vec[qb_load + g2 + 1u];
-                s_xm[tk_load] = meta[mb_load + g];
+                uint g2 = g << 1u;
+                s_xl[0][tk_load] = q_vec[qb_load + g2];
+                s_xh[0][tk_load] = q_vec[qb_load + g2 + 1u];
+                s_xm[0][tk_load] = meta[mb_load + g];
+
+                s_xl[1][tk_load] = q_vec[qb_load + g2 + 2u];
+                s_xh[1][tk_load] = q_vec[qb_load + g2 + 3u];
+                s_xm[1][tk_load] = meta[mb_load + g + 1u];
             }
             barrier();
 
-            // Stream 4 tokens from shared memory against 4 rows (hardware LDS broadcast, <= 37 live regs!)
+            for (uint p = 0u; p < 2u; p++) {
+                float ws0 = s_ws[p][r_loc + 0u];
+                float ws1 = s_ws[p][r_loc + 1u];
+                float ws2 = s_ws[p][r_loc + 2u];
+                float ws3 = s_ws[p][r_loc + 3u];
+                {
+                    uvec4 xl = s_xl[p][t_loc + 0u]; uvec4 xh = s_xh[p][t_loc + 0u]; vec2 xm = s_xm[p][t_loc + 0u];
+                    acc0.x += ws0 * (dot_premasked(s_wl[p][r_loc + 0u], s_wh[p][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                    acc1.x += ws1 * (dot_premasked(s_wl[p][r_loc + 1u], s_wh[p][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                    acc2.x += ws2 * (dot_premasked(s_wl[p][r_loc + 2u], s_wh[p][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                    acc3.x += ws3 * (dot_premasked(s_wl[p][r_loc + 3u], s_wh[p][r_loc + 3u], xl, xh) * xm.x + xm.y);
+                }
+                {
+                    uvec4 xl = s_xl[p][t_loc + 1u]; uvec4 xh = s_xh[p][t_loc + 1u]; vec2 xm = s_xm[p][t_loc + 1u];
+                    acc0.y += ws0 * (dot_premasked(s_wl[p][r_loc + 0u], s_wh[p][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                    acc1.y += ws1 * (dot_premasked(s_wl[p][r_loc + 1u], s_wh[p][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                    acc2.y += ws2 * (dot_premasked(s_wl[p][r_loc + 2u], s_wh[p][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                    acc3.y += ws3 * (dot_premasked(s_wl[p][r_loc + 3u], s_wh[p][r_loc + 3u], xl, xh) * xm.x + xm.y);
+                }
+                {
+                    uvec4 xl = s_xl[p][t_loc + 2u]; uvec4 xh = s_xh[p][t_loc + 2u]; vec2 xm = s_xm[p][t_loc + 2u];
+                    acc0.z += ws0 * (dot_premasked(s_wl[p][r_loc + 0u], s_wh[p][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                    acc1.z += ws1 * (dot_premasked(s_wl[p][r_loc + 1u], s_wh[p][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                    acc2.z += ws2 * (dot_premasked(s_wl[p][r_loc + 2u], s_wh[p][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                    acc3.z += ws3 * (dot_premasked(s_wl[p][r_loc + 3u], s_wh[p][r_loc + 3u], xl, xh) * xm.x + xm.y);
+                }
+                {
+                    uvec4 xl = s_xl[p][t_loc + 3u]; uvec4 xh = s_xh[p][t_loc + 3u]; vec2 xm = s_xm[p][t_loc + 3u];
+                    acc0.w += ws0 * (dot_premasked(s_wl[p][r_loc + 0u], s_wh[p][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                    acc1.w += ws1 * (dot_premasked(s_wl[p][r_loc + 1u], s_wh[p][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                    acc2.w += ws2 * (dot_premasked(s_wl[p][r_loc + 2u], s_wh[p][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                    acc3.w += ws3 * (dot_premasked(s_wl[p][r_loc + 3u], s_wh[p][r_loc + 3u], xl, xh) * xm.x + xm.y);
+                }
+            }
+            barrier();
+        }
+        // Tail group if n_groups is odd
+        if (g < n_groups) {
+            if (lid < 32u) {
+                uvec4 w0 = slab4[rq_load + g];
+                s_wl[0][tk_load] = w0 & m0f;
+                s_wh[0][tk_load] = (w0 >> 4u) & m0f;
+                s_ws[0][tk_load] = read_scale(rs_load + g);
+            } else {
+                uint g2 = g << 1u;
+                s_xl[0][tk_load] = q_vec[qb_load + g2];
+                s_xh[0][tk_load] = q_vec[qb_load + g2 + 1u];
+                s_xm[0][tk_load] = meta[mb_load + g];
+            }
+            barrier();
+            float ws0 = s_ws[0][r_loc + 0u]; float ws1 = s_ws[0][r_loc + 1u];
+            float ws2 = s_ws[0][r_loc + 2u]; float ws3 = s_ws[0][r_loc + 3u];
             {
-                uvec4 xl = s_xl[t_loc + 0u];
-                uvec4 xh = s_xh[t_loc + 0u];
-                vec2 xm = s_xm[t_loc + 0u];
-                acc0.x += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
-                acc1.x += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
-                acc2.x += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
-                acc3.x += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+                uvec4 xl = s_xl[0][t_loc + 0u]; uvec4 xh = s_xh[0][t_loc + 0u]; vec2 xm = s_xm[0][t_loc + 0u];
+                acc0.x += ws0 * (dot_premasked(s_wl[0][r_loc + 0u], s_wh[0][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.x += ws1 * (dot_premasked(s_wl[0][r_loc + 1u], s_wh[0][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.x += ws2 * (dot_premasked(s_wl[0][r_loc + 2u], s_wh[0][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.x += ws3 * (dot_premasked(s_wl[0][r_loc + 3u], s_wh[0][r_loc + 3u], xl, xh) * xm.x + xm.y);
             }
             {
-                uvec4 xl = s_xl[t_loc + 1u];
-                uvec4 xh = s_xh[t_loc + 1u];
-                vec2 xm = s_xm[t_loc + 1u];
-                acc0.y += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
-                acc1.y += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
-                acc2.y += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
-                acc3.y += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+                uvec4 xl = s_xl[0][t_loc + 1u]; uvec4 xh = s_xh[0][t_loc + 1u]; vec2 xm = s_xm[0][t_loc + 1u];
+                acc0.y += ws0 * (dot_premasked(s_wl[0][r_loc + 0u], s_wh[0][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.y += ws1 * (dot_premasked(s_wl[0][r_loc + 1u], s_wh[0][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.y += ws2 * (dot_premasked(s_wl[0][r_loc + 2u], s_wh[0][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.y += ws3 * (dot_premasked(s_wl[0][r_loc + 3u], s_wh[0][r_loc + 3u], xl, xh) * xm.x + xm.y);
             }
             {
-                uvec4 xl = s_xl[t_loc + 2u];
-                uvec4 xh = s_xh[t_loc + 2u];
-                vec2 xm = s_xm[t_loc + 2u];
-                acc0.z += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
-                acc1.z += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
-                acc2.z += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
-                acc3.z += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+                uvec4 xl = s_xl[0][t_loc + 2u]; uvec4 xh = s_xh[0][t_loc + 2u]; vec2 xm = s_xm[0][t_loc + 2u];
+                acc0.z += ws0 * (dot_premasked(s_wl[0][r_loc + 0u], s_wh[0][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.z += ws1 * (dot_premasked(s_wl[0][r_loc + 1u], s_wh[0][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.z += ws2 * (dot_premasked(s_wl[0][r_loc + 2u], s_wh[0][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.z += ws3 * (dot_premasked(s_wl[0][r_loc + 3u], s_wh[0][r_loc + 3u], xl, xh) * xm.x + xm.y);
             }
             {
-                uvec4 xl = s_xl[t_loc + 3u];
-                uvec4 xh = s_xh[t_loc + 3u];
-                vec2 xm = s_xm[t_loc + 3u];
-                acc0.w += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
-                acc1.w += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
-                acc2.w += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
-                acc3.w += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+                uvec4 xl = s_xl[0][t_loc + 3u]; uvec4 xh = s_xh[0][t_loc + 3u]; vec2 xm = s_xm[0][t_loc + 3u];
+                acc0.w += ws0 * (dot_premasked(s_wl[0][r_loc + 0u], s_wh[0][r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.w += ws1 * (dot_premasked(s_wl[0][r_loc + 1u], s_wh[0][r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.w += ws2 * (dot_premasked(s_wl[0][r_loc + 2u], s_wh[0][r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.w += ws3 * (dot_premasked(s_wl[0][r_loc + 3u], s_wh[0][r_loc + 3u], xl, xh) * xm.x + xm.y);
             }
-
             barrier();
         }
 
-        // Write 4x4 micro-tile directly to y_out (zero cross-thread reduction!)
         uint r0 = r_base + r_loc;
         uint t0 = t_base + t_loc;
         if (t0 + 0u < pc.batch) {

@@ -11,8 +11,8 @@ use aegon_core::weights::WeightSource;
 
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, LmHeadChunk, Q4GemmDp4aPush,
-    Q4GemmPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, QuantActPush, RmsNormPush, SlabBuilder,
-    build_lm_head_chunks,
+    Q4GemmPush, Q4GemvGluPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, QuantActPush, RmsNormPush,
+    SlabBuilder, build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
@@ -245,8 +245,6 @@ pub struct Qwen35VulkanSession {
     off_v: u32,
     off_attn_out: u32,
     off_o: u32,
-    off_mlp_gate: u32,
-    off_mlp_up: u32,
     off_mlp_act: u32,
     // Lazily allocated speculative verify buffers (bmax = 4) for zero-alloc, zero-replay rollback
     verify_act_buf: Option<VkBuf>,
@@ -296,8 +294,6 @@ impl Qwen35VulkanSession {
         let off_v = cur; cur = align16(cur + kv_dim as u32);
         let off_attn_out = cur; cur = align16(cur + q_dim.max(cfg.ssm_inner_size) as u32);
         let off_o = cur; cur = align16(cur + hs as u32);
-        let off_mlp_gate = cur; cur = align16(cur + inter as u32);
-        let off_mlp_up = cur; cur = align16(cur + inter as u32);
         let off_mlp_act = cur; cur = align16(cur + inter as u32);
 
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
@@ -322,8 +318,6 @@ impl Qwen35VulkanSession {
             off_v,
             off_attn_out,
             off_o,
-            off_mlp_gate,
-            off_mlp_up,
             off_mlp_act,
             verify_act_buf: None,
             verify_io_buf: None,
@@ -652,7 +646,6 @@ impl Qwen35VulkanSession {
         let qk_u = (cfg.ssm_num_k_heads * cfg.ssm_state_size) as u32;
         let n_vh = cfg.ssm_num_v_heads as u32;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
-        let q_u = q_dim as u32;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let kv_u = kv_dim as u32;
         let eps = cfg.rms_norm_eps;
@@ -684,6 +677,9 @@ impl Qwen35VulkanSession {
         let mut h_batch = vec![0.0f32; bmax * hs];
 
         let quant_if_dp4a = |x_f32_off: u32, cols: u32, b_u: u32| -> Result<(), String> {
+            if b_u >= 8 && vk.p_q4_gemm_f16.is_some() {
+                return Ok(());
+            }
             if vk.p_q4_gemm_dp4a.is_some() {
                 let tot_grp = b_u * (cols / 32);
                 vk.dispatch(
@@ -698,6 +694,19 @@ impl Qwen35VulkanSession {
         };
         let dispatch_gemm = |slab: &VkBuf, mat: Q4MatLoc, x_f32_off: u32, y_f32_off: u32, b_u: u32, gy: u32| -> Result<(), String> {
             if b_u >= 8 {
+                if let Some(p_f16) = &vk.p_q4_gemm_f16 {
+                    return vk.dispatch(
+                        p_f16,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: mat.rows, cols: mat.cols,
+                            qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                            x_vec4_off: x_f32_off / 4, y_f32_off,
+                            batch: b_u, y_row_stride: mat.rows,
+                        },
+                        ((mat.rows + 31) / 32).min(65535), (b_u + 31) / 32, 1,
+                    );
+                }
                 if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
                     return vk.dispatch(
                         p_tiled,
@@ -875,67 +884,61 @@ impl Qwen35VulkanSession {
                             dispatch_gemm(slab, *v, b_norm, b_v, b_u, gy)?;
                             vk.barrier();
 
-                            for t in 0..b_u {
-                                let p_cur = pos0 as u32 + t;
-                                vk.dispatch(
-                                    &vk.p_qknorm_rope_q8,
-                                    &[&batch_act, slab, &batch_act, kvb],
-                                    &QkNormRopeQ8Push {
-                                        n_heads: cfg.num_attention_heads as u32,
-                                        n_kv: cfg.num_key_value_heads as u32,
-                                        hd: cfg.head_dim as u32,
-                                        rope_angles: (cfg.rotary_dim / 2) as u32,
-                                        rope_pair_stride: (cfg.rotary_dim / 2) as u32,
-                                        rope_denom: cfg.rotary_dim as u32,
-                                        q_in_off: b_qkv + t * q.rows,
-                                        k_in_off: b_k + t * kv_u,
-                                        v_in_off: b_v + t * kv_u,
-                                        q_out_off: b_conv + t * q_u,
-                                        gate_out_off: b_z + t * q_u,
-                                        q_norm_off: *q_norm_f32,
-                                        k_norm_off: *k_norm_f32,
-                                        kv_k_q8_off: *kv_k_q8,
-                                        kv_k_sc_off: *kv_k_sc,
-                                        kv_v_q8_off: *kv_v_q8,
-                                        kv_v_sc_off: *kv_v_sc,
-                                        kv_slot: p_cur,
-                                        kv_stride: kv_u,
-                                        pos: p_cur,
-                                        rope_theta: cfg.rope_theta,
-                                        eps,
-                                        norm_v: 0,
-                                    },
-                                    (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1, 1,
-                                )?;
-                            }
+                            vk.dispatch(
+                                &vk.p_qknorm_rope_q8,
+                                &[&batch_act, slab, &batch_act, kvb],
+                                &QkNormRopeQ8Push {
+                                    n_heads: cfg.num_attention_heads as u32,
+                                    n_kv: cfg.num_key_value_heads as u32,
+                                    hd: cfg.head_dim as u32,
+                                    rope_angles: (cfg.rotary_dim / 2) as u32,
+                                    rope_pair_stride: (cfg.rotary_dim / 2) as u32,
+                                    rope_denom: cfg.rotary_dim as u32,
+                                    q_in_off: b_qkv,
+                                    k_in_off: b_k,
+                                    v_in_off: b_v,
+                                    q_out_off: b_conv,
+                                    gate_out_off: b_z,
+                                    q_norm_off: *q_norm_f32,
+                                    k_norm_off: *k_norm_f32,
+                                    kv_k_q8_off: *kv_k_q8,
+                                    kv_k_sc_off: *kv_k_sc,
+                                    kv_v_q8_off: *kv_v_q8,
+                                    kv_v_sc_off: *kv_v_sc,
+                                    kv_slot: pos0 as u32,
+                                    kv_stride: kv_u,
+                                    pos: pos0 as u32,
+                                    rope_theta: cfg.rope_theta,
+                                    eps,
+                                    norm_v: 0,
+                                },
+                                (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, b_u, 1,
+                            )?;
                             vk.barrier();
 
-                            for t in 0..b_u {
-                                let p_cur = pos0 as u32 + t;
-                                vk.dispatch(
-                                    &vk.p_attn_q8,
-                                    &[&batch_act, kvb, &batch_act, &batch_act],
-                                    &AttnQ8Push {
-                                        n_heads: cfg.num_attention_heads as u32,
-                                        n_kv: cfg.num_key_value_heads as u32,
-                                        hd: cfg.head_dim as u32,
-                                        kv_stride: kv_u,
-                                        kv_cap: self.max_ctx as u32,
-                                        is_sliding: 0,
-                                        start_pos: 0,
-                                        seq_len: p_cur + 1,
-                                        q_off: b_conv + t * q_u,
-                                        k_q8_off: *kv_k_q8,
-                                        k_sc_off: *kv_k_sc,
-                                        v_q8_off: *kv_v_q8,
-                                        v_sc_off: *kv_v_sc,
-                                        gate_off: b_z + t * q_u,
-                                        out_off: b_attn + t * q_u,
-                                        scale: 1.0 / (cfg.head_dim as f32).sqrt(),
-                                    },
-                                    cfg.num_attention_heads as u32, 1, 1,
-                                )?;
-                            }
+                            vk.dispatch(
+                                &vk.p_attn_q8,
+                                &[&batch_act, kvb, &batch_act, &batch_act],
+                                &AttnQ8Push {
+                                    n_heads: cfg.num_attention_heads as u32,
+                                    n_kv: cfg.num_key_value_heads as u32,
+                                    hd: cfg.head_dim as u32,
+                                    kv_stride: kv_u,
+                                    kv_cap: self.max_ctx as u32,
+                                    is_sliding: 0,
+                                    start_pos: 0,
+                                    seq_len: pos0 as u32 + 1,
+                                    q_off: b_conv,
+                                    k_q8_off: *kv_k_q8,
+                                    k_sc_off: *kv_k_sc,
+                                    v_q8_off: *kv_v_q8,
+                                    v_sc_off: *kv_v_sc,
+                                    gate_off: b_z,
+                                    out_off: b_attn,
+                                    scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+                                },
+                                cfg.num_attention_heads as u32, b_u, 1,
+                            )?;
                             vk.barrier();
 
                             quant_if_dp4a(b_attn, o.cols, b_u)?;
@@ -1055,7 +1058,6 @@ impl Qwen35VulkanSession {
         let cfg = &m.cfg;
         let vk = &m.vk;
         let hs = cfg.hidden_size as u32;
-        let inter = cfg.intermediate_size as u32;
         let qkv_dim = cfg.ssm_qkv_dim() as u32;
         let inner = cfg.ssm_inner_size as u32;
         let qk_dim = (cfg.ssm_num_k_heads * cfg.ssm_state_size) as u32;
@@ -1343,38 +1345,16 @@ impl Qwen35VulkanSession {
             vk.barrier();
 
             vk.dispatch(
-                &vk.p_q4_gemv,
+                &vk.p_q4_gemv_glu,
                 &[slab, &self.act_buf, &self.act_buf],
-                &Q4GemvPush {
+                &Q4GemvGluPush {
                     rows: layer.ffn_gate.rows, cols: layer.ffn_gate.cols,
-                    qs_word_off: layer.ffn_gate.qs_word_off, sc_word_off: layer.ffn_gate.sc_word_off,
-                    x_vec4_off: self.off_norm / 4, y_f32_off: self.off_mlp_gate,
-                    alpha: 1.0, add_to_y: 0,
+                    g_qs_word_off: layer.ffn_gate.qs_word_off, g_sc_word_off: layer.ffn_gate.sc_word_off,
+                    u_qs_word_off: layer.ffn_up.qs_word_off, u_sc_word_off: layer.ffn_up.sc_word_off,
+                    x_vec4_off: self.off_norm / 4, y_f32_off: self.off_mlp_act,
+                    mode: 0,
                 },
                 (layer.ffn_gate.rows + 3) / 4, 1, 1,
-            )?;
-            vk.dispatch(
-                &vk.p_q4_gemv,
-                &[slab, &self.act_buf, &self.act_buf],
-                &Q4GemvPush {
-                    rows: layer.ffn_up.rows, cols: layer.ffn_up.cols,
-                    qs_word_off: layer.ffn_up.qs_word_off, sc_word_off: layer.ffn_up.sc_word_off,
-                    x_vec4_off: self.off_norm / 4, y_f32_off: self.off_mlp_up,
-                    alpha: 1.0, add_to_y: 0,
-                },
-                (layer.ffn_up.rows + 3) / 4, 1, 1,
-            )?;
-            vk.barrier();
-
-            vk.dispatch(
-                &vk.p_act_mul,
-                &[&self.act_buf, &self.act_buf, &self.act_buf],
-                &ActMulPush {
-                    count: inter,
-                    a_off: self.off_mlp_gate, b_off: self.off_mlp_up, d_off: self.off_mlp_act,
-                    mode: 0, alpha: 1.0,
-                },
-                (inter + 63) / 64, 1, 1,
             )?;
             vk.barrier();
 

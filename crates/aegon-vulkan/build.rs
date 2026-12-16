@@ -81,6 +81,7 @@ fn main() {
 
     let shaders = [
         "vk_q4_gemv",
+        "vk_q4_gemv_glu",
         "vk_q4_gemm",
         "vk_q2k_gemv",
         "vk_q4k_gemv",
@@ -116,6 +117,28 @@ fn main() {
             .arg(&dst)
             .status()
             .expect("failed to execute spirv-val");
+        assert!(val_status.success(), "spirv-val failed for {name}.spv");
+    }
+
+    // Build Vulkan 1.2 native FP16 (f16vec4) compute shaders
+    for name in ["vk_q4_gemm_f16", "vk_q4_gemv_f16", "vk_q4_gemv_glu_f16"] {
+        let src = shader_dir.join(format!("{name}.comp"));
+        let dst = out_dir.join(format!("{name}.spv"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        let status = Command::new(&glslc)
+            .args(["-O", "--target-env=vulkan1.2"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&dst)
+            .status()
+            .expect("failed to execute glslc for FP16 shader");
+        assert!(status.success(), "glslc failed for {name}.comp");
+
+        let val_status = Command::new(&spirv_val)
+            .args(["--target-env", "vulkan1.2"])
+            .arg(&dst)
+            .status()
+            .expect("failed to execute spirv-val for FP16 shader");
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
 
