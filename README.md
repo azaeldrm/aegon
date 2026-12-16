@@ -38,7 +38,7 @@ All models below run **directly from HuggingFace `.gguf` files** with zero conve
 ### Adreno 750 Vulkan 1.3 Compute (DP4A + `Q8_G32` KV) vs Hexagon v75 4-HVX NPU (144-tok Prompt, `--temp 0`)
 | Model (GGUF) | Size | Architecture | Adreno 750 Prefill (DP4A) | Adreno 750 Decode | Max Ctx Verified (`Q8_G32` KV) | Hexagon v75 Prefill | Hexagon v75 Decode |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`103.12 tok/s`** | **`28.2–32.1 tok/s`** (**`35.16`** spec) | **`32,768`** (`34 MiB`/layer) | **`32.43 tok/s`** | **`14.45–15.38 tok/s`** |
+| `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`103.12 tok/s`** | **`28.2–32.1 tok/s`** (**`45.44`** spec) | **`32,768`** (`34 MiB`/layer) | **`32.43 tok/s`** | **`14.45–15.38 tok/s`** |
 | `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`50.63 tok/s`** | **`15.98–17.23 tok/s`** | **`32,768`** (`68 MiB`/layer) | **`14.35 tok/s`** | **`6.57–6.71 tok/s`** |
 | `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`75.29 tok/s`** | **`11.19–13.87 tok/s`** (**`20.74`** spec) | **`8,192`** (`95.6 MiB` total) | **`10.24 tok/s`** | **`5.86–6.45 tok/s`** |
 | `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + `Q8_G32` KV | *S24U download in progress* | *Host Vulkan GPU: **`7.99 tok/s`** decode / **`5.31 tok/s`** prefill* | **`32,768+`** (`34 MiB`/layer) | *S24U download in progress* | *Host CPU oracle: `5.0–5.5 tok/s`* |
@@ -59,9 +59,9 @@ All models below run **directly from HuggingFace `.gguf` files** with zero conve
   - Zero-memory `< 2 µs` prompt/history `NgramDrafter` with **deterministic adaptive gating** (`draft_adaptive`): requires `n >= 3`-token matches by default (unlocking `n = 2` only when EWMA acceptance `>= 60%`), dynamically scales draft horizon `3 → 2 → 1` from integer EWMA (`α = 1/2`), and backs off with exponential cooldown (`8 → 16 → 32` normal steps) after consecutive misses so creative/open-ended prose suffers **zero regression**.
   - **Hardware DP4A Batched Verify (`forward_verify_batch`)**: Evaluates up to 4 draft tokens in a single Vulkan command buffer via INT8 DP4A `vk_q4_gemm_dp4a` (falling back to FP32 `vk_q4_gemm` on Vulkan 1.1), with O(1) zero-copy rollback on Gemma 4 and `< 1 ms` per-step DeltaNet GPU snapshot rollback on Qwen3.5 (`commit_verify`, zero layer replay).
   - Live Adreno 750 Vulkan results on S24 Ultra (`--temp 0`, 100% bit-exact identical output):
-    - **`Gemma 4 E4B` grounded note extraction**: **`20.74 tok/s`** vs **`11.19 tok/s`** baseline (**1.85× decode speedup**, `63` tokens in `3.04 s` vs `5.63 s`).
-    - **`Qwen3.5-4B` open-ended prose**: **`17.23 tok/s`** (up from `12.75 tok/s` ungated, eliminating the `-20%` creative-prose penalty).
-    - **`Qwen3.5-2B` grounded Q&A / note extraction**: **`35.16 tok/s`** vs baseline (**2.34×** on desktop Vulkan; transparent behind the unchanged C ABI, `AEGON_SPECULATIVE=0` disables for A/B testing).
+    - **`Qwen3.5-2B` grounded note extraction**: **`45.44 tok/s`** vs **`18.74 tok/s`** baseline (**2.42× decode speedup**, `61` tokens in `1.34 s` vs `3.26 s`).
+    - **`Gemma 4 E4B` grounded note extraction**: **`20.74 tok/s`** vs **`11.19 tok/s`** baseline (**1.85× decode speedup**, `63` tokens in `3.04 s` vs `5.63 s`); open-ended essay `12.07` vs `12.69 tok/s` (`-4.9%`).
+    - **`Qwen3.5-4B` open-ended prose**: **`17.23 tok/s`** (up from `12.75 tok/s` ungated, eliminating the `-20%` creative-prose penalty; transparent behind the unchanged C ABI, `AEGON_SPECULATIVE=0` disables for A/B testing).
 - **Murmur Drop-In Integration Pack (`bindings/expo-aegon/`)**:
   - `src/murmurAdapter.ts`: Exact drop-in for Murmur's `MurmurEdgeLlmModule` (`llmLoad`, FIFO-queued `llmGenerate` with `onToken({ requestId, text })` & `firstTokenMs`, `llmCancel`, `llmRelease`, 60 s idle auto-release, `EdgeLlmErrorCode`).
   - `src/chatTemplate.ts`: Auto-detecting Gemma 4, Qwen3.5, Qwen4 MoE, and ChatML prompt formatter.
