@@ -1,0 +1,95 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Ultra-compact Q2_G32 (2.5 bpw SoA) GEMV for mobile MoE experts & dense trunks:
+//   - 8 bytes (2 uint32) of 2-bit quants + 2 bytes (f16) scale per 32-element group
+//   - Factored -1.5 * sum(x) eliminates 32 float subtractions per group
+//   - 4 rows per 64-thread WG (16 lanes/row) with zero-barrier butterfly subgroupShuffleXor:
+//     100% lane utilization on both cols=512 (1 pass) and cols=2048 (4 passes)!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off; // byte_off / 4
+    uint sc_word_off; // byte_off / 4
+    uint x_vec4_off;  // float_off / 4
+    uint y_f32_off;
+    float alpha;
+} pc;
+
+shared float s_fb[64];
+
+float read_scale(uint sh_idx) {
+    uint word = slab[pc.sc_word_off + (sh_idx >> 1)];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row_local = lid >> 4u; // 0..3
+    uint lane = lid & 15u;      // 0..15
+    uint r = gl_WorkGroupID.x * 4u + row_local;
+
+    float acc = 0.0;
+    if (r < pc.rows) {
+        uint n_groups = pc.cols >> 5; // cols / 32
+        uint q_row = pc.qs_word_off + r * (n_groups << 1);
+        uint s_row = r * n_groups;
+
+        for (uint g = lane; g < n_groups; g += 16u) {
+            uint u0 = slab[q_row + (g << 1)];
+            uint u1 = slab[q_row + (g << 1) + 1u];
+            uint xb = pc.x_vec4_off + (g << 3);
+
+            vec4 x0 = x_in[xb + 0u];
+            vec4 x1 = x_in[xb + 1u];
+            vec4 x2 = x_in[xb + 2u];
+            vec4 x3 = x_in[xb + 3u];
+            vec4 x4 = x_in[xb + 4u];
+            vec4 x5 = x_in[xb + 5u];
+            vec4 x6 = x_in[xb + 6u];
+            vec4 x7 = x_in[xb + 7u];
+
+            float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5));
+
+            vec4 q0 = vec4(u0 & 3u, (u0 >> 8u) & 3u, (u0 >> 16u) & 3u, (u0 >> 24u) & 3u);
+            vec4 q1 = vec4(u1 & 3u, (u1 >> 8u) & 3u, (u1 >> 16u) & 3u, (u1 >> 24u) & 3u);
+            vec4 q2 = vec4((u0 >> 2u) & 3u, (u0 >> 10u) & 3u, (u0 >> 18u) & 3u, (u0 >> 26u) & 3u);
+            vec4 q3 = vec4((u1 >> 2u) & 3u, (u1 >> 10u) & 3u, (u1 >> 18u) & 3u, (u1 >> 26u) & 3u);
+            vec4 q4 = vec4((u0 >> 4u) & 3u, (u0 >> 12u) & 3u, (u0 >> 20u) & 3u, (u0 >> 28u) & 3u);
+            vec4 q5 = vec4((u1 >> 4u) & 3u, (u1 >> 12u) & 3u, (u1 >> 20u) & 3u, (u1 >> 28u) & 3u);
+            vec4 q6 = vec4((u0 >> 6u) & 3u, (u0 >> 14u) & 3u, (u0 >> 22u) & 3u, (u0 >> 30u) & 3u);
+            vec4 q7 = vec4((u1 >> 6u) & 3u, (u1 >> 14u) & 3u, (u1 >> 22u) & 3u, (u1 >> 30u) & 3u);
+
+            float d = dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3)
+                    + dot(q4, x4) + dot(q5, x5) + dot(q6, x6) + dot(q7, x7);
+            acc += (d - sx) * read_scale(s_row + g);
+        }
+    }
+
+    if (gl_SubgroupSize >= 16u) {
+        acc += subgroupShuffleXor(acc, 8u);
+        acc += subgroupShuffleXor(acc, 4u);
+        acc += subgroupShuffleXor(acc, 2u);
+        acc += subgroupShuffleXor(acc, 1u);
+    } else {
+        s_fb[lid] = acc;
+        barrier();
+        if (lane == 0u) {
+            uint base = row_local << 4u;
+            float s = 0.0;
+            for (uint i = 0u; i < 16u; i++) s += s_fb[base + i];
+            acc = s;
+        }
+    }
+
+    if (lane == 0u && r < pc.rows) {
+        y_out[pc.y_f32_off + r] = acc * pc.alpha;
+    }
+}

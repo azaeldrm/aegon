@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config, Qwen4MoeConfig};
-use crate::format::{AEGON_MAGIC, AegonFile};
+use crate::format::{AEGON_MAGIC, AegonFile, ArchId};
 use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::quant::{
@@ -49,7 +49,11 @@ impl WeightSource {
 
     pub fn arch(&self) -> ModelArch {
         match self {
-            Self::Aegon(_) => ModelArch::Gemma4,
+            Self::Aegon(f) => match f.header.arch_id {
+                ArchId::QwenDense => ModelArch::Qwen35,
+                ArchId::QwenMoE => ModelArch::Qwen4Moe,
+                ArchId::Gemma4Text => ModelArch::Gemma4,
+            },
             Self::Gguf(g) => match g.arch() {
                 Some("qwen35") => ModelArch::Qwen35,
                 Some("qwen4exp") | Some("qwen4_moe") => ModelArch::Qwen4Moe,
@@ -75,14 +79,31 @@ impl WeightSource {
     pub fn load_qwen35_config(&self) -> Result<Qwen35Config, String> {
         match self {
             Self::Gguf(g) => qwen35_config_from_gguf(g),
-            Self::Aegon(_) => Err("Qwen3.5 requires native .gguf".into()),
+            Self::Aegon(f) => Qwen35Config::from_json_bytes(f.config_bytes()),
         }
     }
 
     pub fn load_qwen4_moe_config(&self) -> Result<Qwen4MoeConfig, String> {
         match self {
             Self::Gguf(g) => qwen4_moe_config_from_gguf(g),
-            Self::Aegon(_) => Err("Qwen4 MoE requires native .gguf".into()),
+            Self::Aegon(f) => Qwen4MoeConfig::from_json_bytes(f.config_bytes()),
+        }
+    }
+
+    /// Zero-copy slice for a single contiguous Q2_G32 MoE expert (`gate + up + down`) in `.aegon`.
+    pub fn aegon_q2g32_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
+        match self {
+            Self::Aegon(f) => {
+                let name = format!("blk.{layer}.exps_q2g32");
+                let (e, bytes) = f.tensor(&name)?;
+                let n_exp = e.shape[0] as usize;
+                let stride = e.shape[1] as usize;
+                if expert_idx >= n_exp {
+                    return Err(format!("expert_idx {expert_idx} out of range for {name} ({n_exp})"));
+                }
+                Ok(&bytes[expert_idx * stride..(expert_idx + 1) * stride])
+            }
+            Self::Gguf(_) => Err("not an .aegon Q2_G32 expert archive".into()),
         }
     }
 
@@ -160,7 +181,10 @@ impl WeightSource {
                 let (e, bytes) = f.tensor(logical_name)?;
                 let rows = e.shape[0] as usize;
                 let cols = e.shape[1] as usize;
-                if logical_name == "embed" || logical_name == "ple" {
+                if matches!(
+                    logical_name,
+                    "embed" | "ple" | "token_embd.weight" | "per_layer_token_embd.weight"
+                ) {
                     Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols })
                 } else {
                     Ok(TensorView::AegonQ4Soa { bytes, rows, cols })
@@ -321,8 +345,24 @@ impl WeightSource {
                 }
                 Ok((rows, cols))
             }
-            TensorView::AegonQ4RowPacked { .. } => {
-                Err(format!("cannot pack row-packed table '{logical_name}' as SoA"))
+            TensorView::AegonQ4RowPacked { bytes, rows, cols } => {
+                // Zero-math lossless row-packed Q4_G32 -> SoA Q4_G32 byte split!
+                let sc_off = q4_g32_scales_offset(rows, cols);
+                let expected = q4_g32_total_bytes(rows, cols);
+                if dst.len() < expected {
+                    return Err(format!("dst too small for {logical_name}: {} < {expected}", dst.len()));
+                }
+                let q_stride = cols / 2;
+                let s_stride = (cols / 32) * 2;
+                let row_stride = q4_row_stride_bytes(cols);
+                let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
+                let sc_all = &mut sc_rest[..rows * s_stride];
+                for r in 0..rows {
+                    let src = &bytes[r * row_stride..(r + 1) * row_stride];
+                    qs_all[r * q_stride..(r + 1) * q_stride].copy_from_slice(&src[..q_stride]);
+                    sc_all[r * s_stride..(r + 1) * s_stride].copy_from_slice(&src[q_stride..q_stride + s_stride]);
+                }
+                Ok((rows, cols))
             }
         }
     }
@@ -331,8 +371,9 @@ impl WeightSource {
         let view = self.matrix(logical_name)?;
         match view {
             TensorView::AegonQ4Soa { bytes, .. } => Ok(bytes.len()),
-            TensorView::Gguf { rows, cols, .. } => Ok(q4_g32_total_bytes(rows, cols)),
-            TensorView::AegonQ4RowPacked { bytes, .. } => Ok(bytes.len()),
+            TensorView::Gguf { rows, cols, .. } | TensorView::AegonQ4RowPacked { rows, cols, .. } => {
+                Ok(q4_g32_total_bytes(rows, cols))
+            }
         }
     }
 
@@ -446,8 +487,14 @@ impl WeightSource {
                     });
                 }
             }
-            TensorView::AegonQ4RowPacked { .. } => {
-                return Err(format!("cannot pack row-packed table '{logical_name}' as SoA"));
+            TensorView::AegonQ4RowPacked { bytes, .. } => {
+                // Zero-math lossless row-packed Q4_G32 -> SoA Q4_G32 slice split!
+                let row_stride = q4_row_stride_bytes(cols);
+                for r in 0..row_count {
+                    let src = &bytes[(row_start + r) * row_stride..(row_start + r + 1) * row_stride];
+                    qs_all[r * q_stride..(r + 1) * q_stride].copy_from_slice(&src[..q_stride]);
+                    sc_all[r * s_stride..(r + 1) * s_stride].copy_from_slice(&src[q_stride..q_stride + s_stride]);
+                }
             }
         }
         Ok((row_count, cols))
@@ -468,7 +515,22 @@ fn gemma4_config_from_gguf(g: &GgufFile) -> Result<Gemma4Config, String> {
 
     let num_hidden_layers = get_u("gemma4.block_count", 42);
     let hidden_size = get_u("gemma4.embedding_length", 2560);
-    let intermediate_size = get_u("gemma4.feed_forward_length", 10240);
+    let (intermediate_size, use_double_wide_mlp) = match g.meta("gemma4.feed_forward_length") {
+        Some(GgufValue::Array { elem_type, count, offset }) if *count > 0 => {
+            let raw = g.mmap.as_bytes();
+            let read_at = |i: usize| -> usize {
+                match *elem_type {
+                    4 | 5 => u32::from_le_bytes(raw[*offset + i * 4..*offset + i * 4 + 4].try_into().unwrap()) as usize,
+                    10 | 11 => u64::from_le_bytes(raw[*offset + i * 8..*offset + i * 8 + 8].try_into().unwrap()) as usize,
+                    _ => 10240,
+                }
+            };
+            let first = read_at(0);
+            let last = read_at(*count - 1);
+            (first, last == first * 2)
+        }
+        _ => (get_u("gemma4.feed_forward_length", 10240), false),
+    };
     let num_attention_heads = get_u("gemma4.attention.head_count", 8);
     let num_key_value_heads = get_u("gemma4.attention.head_count_kv", 2);
     let global_head_dim = get_u("gemma4.attention.key_length", 512);
@@ -530,6 +592,7 @@ fn gemma4_config_from_gguf(g: &GgufFile) -> Result<Gemma4Config, String> {
         vocab_size,
         hidden_size,
         intermediate_size,
+        use_double_wide_mlp,
         num_hidden_layers,
         num_attention_heads,
         num_key_value_heads,

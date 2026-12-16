@@ -16,7 +16,7 @@ use crate::ops::{
 use crate::vk::{VkBuf, VkContext};
 
 const LAYERS_PER_SLAB: usize = 2; // Keep every slab < 110 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
-const PREFILL_BATCH: usize = 32;  // 32-token batched prefill via 4x4 tiled vk_q4_gemm
+const PREFILL_BATCH: usize = 64;  // 64-token batched prefill via 32x32 shared-memory tiled DP4A GEMM
 
 struct VkGemma4Layer {
     slab_idx: usize,
@@ -259,7 +259,7 @@ impl Gemma4VulkanSession {
     pub fn new(model: Arc<Gemma4VulkanModel>, max_ctx: usize, _num_threads: usize) -> Result<Self, String> {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
-        let inter = cfg.intermediate_size;
+        let inter = cfg.max_intermediate_size();
         let max_hd = cfg.head_dim.max(cfg.global_head_dim);
         let max_q = cfg.num_attention_heads * max_hd;
         let max_kv = cfg.num_key_value_heads * max_hd;
@@ -342,7 +342,6 @@ impl Gemma4VulkanSession {
         let vk = &m.vk;
         let hs = cfg.hidden_size;
         let hs_u = hs as u32;
-        let inter_u = cfg.intermediate_size as u32;
         let eps = cfg.rms_norm_eps;
         let ple_dim = cfg.hidden_size_per_layer_input;
 
@@ -622,6 +621,7 @@ impl Gemma4VulkanSession {
                 (layer.up.rows + 3) / 4, 1, 1,
             )?;
             vk.barrier();
+            let inter_u = layer.gate.rows;
             vk.dispatch(
                 &vk.p_act_mul,
                 &[&self.act_buf, &self.act_buf, &self.act_buf],
@@ -781,8 +781,7 @@ impl Gemma4VulkanSession {
         let vk = &m.vk;
         let hs = cfg.hidden_size;
         let hs_u = hs as u32;
-        let inter = cfg.intermediate_size;
-        let inter_u = inter as u32;
+        let inter = cfg.max_intermediate_size();
         let eps = cfg.rms_norm_eps;
         let max_hd = cfg.head_dim.max(cfg.global_head_dim);
         let max_q = cfg.num_attention_heads * max_hd;
@@ -835,6 +834,21 @@ impl Gemma4VulkanSession {
             Ok(())
         };
         let dispatch_gemm = |slab: &VkBuf, rows: u32, mat: Q4MatLoc, x_f32_off: u32, y_f32_off: u32, y_row_stride: u32, b_u: u32, gy: u32| -> Result<(), String> {
+            if b_u >= 8 {
+                if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
+                    return vk.dispatch(
+                        p_tiled,
+                        &[slab, &batch_q, &batch_m, &batch_act],
+                        &Q4GemmDp4aPush {
+                            rows, cols: mat.cols,
+                            qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                            q_uvec4_off: 0, meta_vec2_off: 0,
+                            y_f32_off, batch: b_u, y_row_stride,
+                        },
+                        ((rows + 31) / 32).min(65535), (b_u + 31) / 32, 1,
+                    );
+                }
+            }
             if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
                 vk.dispatch(
                     p_dp4a,
@@ -962,6 +976,7 @@ impl Gemma4VulkanSession {
                     let q_dim = n_heads * hd;
                     let kv_stride = n_kv * hd;
                     let tot_h = b_u * hs_u;
+                    let inter_u = layer.gate.rows;
                     let tot_inter = b_u * inter_u;
 
                     // Pre-attention broadcast RMSNorm
@@ -1265,8 +1280,7 @@ impl Gemma4VulkanSession {
         let vk = &m.vk;
         let hs = cfg.hidden_size;
         let hs_u = hs as u32;
-        let inter = cfg.intermediate_size;
-        let inter_u = inter as u32;
+        let inter = cfg.max_intermediate_size();
         let eps = cfg.rms_norm_eps;
         let max_hd = cfg.head_dim.max(cfg.global_head_dim);
         let max_q = cfg.num_attention_heads * max_hd;
@@ -1409,11 +1423,12 @@ impl Gemma4VulkanSession {
         }
 
         let tot_h = b_u * hs_u;
-        let tot_inter = b_u * inter_u;
         for l in 0..cfg.num_hidden_layers {
             let layer = &m.layers[l];
             let slab = &m.slabs[layer.slab_idx];
             let hd = cfg.layer_head_dim(l) as u32;
+            let inter_u = layer.gate.rows;
+            let tot_inter = b_u * inter_u;
             let n_heads = cfg.num_attention_heads as u32;
             let n_kv = cfg.num_key_value_heads as u32;
             let q_dim = n_heads * hd;

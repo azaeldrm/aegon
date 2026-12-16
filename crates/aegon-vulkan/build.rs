@@ -84,6 +84,7 @@ fn main() {
         "vk_q4_gemm",
         "vk_q2k_gemv",
         "vk_q4k_gemv",
+        "vk_q2g32_gemv",
         "vk_f32_gemv",
         "vk_rmsnorm",
         "vk_act_mul",
@@ -118,53 +119,55 @@ fn main() {
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
 
-    // Build SPIR-V 1.6 hardware INT8 DP4A shader (OpSDotAccSat)
-    let dp4a_src = shader_dir.join("vk_q4_gemm_dp4a.comp");
-    let dp4a_raw = out_dir.join("vk_q4_gemm_dp4a_raw.spv");
-    let dp4a_asm_path = out_dir.join("vk_q4_gemm_dp4a.spvasm");
-    let dp4a_patched = out_dir.join("vk_q4_gemm_dp4a_patched.spv");
-    let dp4a_dst = out_dir.join("vk_q4_gemm_dp4a.spv");
-    println!("cargo:rerun-if-changed={}", dp4a_src.display());
+    // Build SPIR-V 1.6 hardware INT8 DP4A shaders (OpSDotAccSat)
+    for name in ["vk_q4_gemm_dp4a", "vk_q4_gemm_dp4a_tiled"] {
+        let dp4a_src = shader_dir.join(format!("{name}.comp"));
+        let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));
+        let dp4a_asm_path = out_dir.join(format!("{name}.spvasm"));
+        let dp4a_patched = out_dir.join(format!("{name}_patched.spv"));
+        let dp4a_dst = out_dir.join(format!("{name}.spv"));
+        println!("cargo:rerun-if-changed={}", dp4a_src.display());
 
-    let st = Command::new(&glslc)
-        .args(["-O0", "--target-env=vulkan1.3"])
-        .arg(&dp4a_src)
-        .arg("-o")
-        .arg(&dp4a_raw)
-        .status()
-        .expect("failed to execute glslc for vk_q4_gemm_dp4a");
-    assert!(st.success(), "glslc failed for vk_q4_gemm_dp4a.comp");
+        let st = Command::new(&glslc)
+            .args(["-O0", "--target-env=vulkan1.3"])
+            .arg(&dp4a_src)
+            .arg("-o")
+            .arg(&dp4a_raw)
+            .status()
+            .expect("failed to execute glslc for DP4A shader");
+        assert!(st.success(), "glslc failed for {name}.comp");
 
-    let dis_out = Command::new(&spirv_dis)
-        .arg(&dp4a_raw)
-        .output()
-        .expect("failed to execute spirv-dis");
-    assert!(dis_out.status.success(), "spirv-dis failed for vk_q4_gemm_dp4a");
-    let patched_asm = patch_dp4a_spirv_asm(&String::from_utf8(dis_out.stdout).unwrap());
-    fs::write(&dp4a_asm_path, patched_asm).expect("write patched spvasm");
+        let dis_out = Command::new(&spirv_dis)
+            .arg(&dp4a_raw)
+            .output()
+            .expect("failed to execute spirv-dis");
+        assert!(dis_out.status.success(), "spirv-dis failed for {name}");
+        let patched_asm = patch_dp4a_spirv_asm(&String::from_utf8(dis_out.stdout).unwrap());
+        fs::write(&dp4a_asm_path, patched_asm).expect("write patched spvasm");
 
-    let st = Command::new(&spirv_as)
-        .args(["--target-env", "vulkan1.3"])
-        .arg(&dp4a_asm_path)
-        .arg("-o")
-        .arg(&dp4a_patched)
-        .status()
-        .expect("failed to execute spirv-as");
-    assert!(st.success(), "spirv-as failed for vk_q4_gemm_dp4a");
+        let st = Command::new(&spirv_as)
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&dp4a_asm_path)
+            .arg("-o")
+            .arg(&dp4a_patched)
+            .status()
+            .expect("failed to execute spirv-as");
+        assert!(st.success(), "spirv-as failed for {name}");
 
-    let st = Command::new(&spirv_opt)
-        .arg("-O")
-        .arg(&dp4a_patched)
-        .arg("-o")
-        .arg(&dp4a_dst)
-        .status()
-        .expect("failed to execute spirv-opt");
-    assert!(st.success(), "spirv-opt failed for vk_q4_gemm_dp4a");
+        let st = Command::new(&spirv_opt)
+            .arg("-O")
+            .arg(&dp4a_patched)
+            .arg("-o")
+            .arg(&dp4a_dst)
+            .status()
+            .expect("failed to execute spirv-opt");
+        assert!(st.success(), "spirv-opt failed for {name}");
 
-    let st = Command::new(&spirv_val)
-        .args(["--target-env", "vulkan1.3"])
-        .arg(&dp4a_dst)
-        .status()
-        .expect("failed to execute spirv-val for vk_q4_gemm_dp4a");
-    assert!(st.success(), "spirv-val failed for vk_q4_gemm_dp4a.spv");
+        let st = Command::new(&spirv_val)
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&dp4a_dst)
+            .status()
+            .expect("failed to execute spirv-val for DP4A shader");
+        assert!(st.success(), "spirv-val failed for {name}.spv");
+    }
 }

@@ -43,6 +43,7 @@ const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
 const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
+const VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO: u32 = 17;
 const VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO: u32 = 18;
 const VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO: u32 = 29;
 const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
@@ -416,6 +417,18 @@ type PfnCreateDescriptorSetLayout = unsafe extern "C" fn(VkDevice, *const VkDesc
 type PfnDestroyDescriptorSetLayout = unsafe extern "C" fn(VkDevice, VkDescriptorSetLayout, *const c_void);
 type PfnCreatePipelineLayout = unsafe extern "C" fn(VkDevice, *const VkPipelineLayoutCreateInfo, *const c_void, *mut VkPipelineLayout) -> VkResult;
 type PfnDestroyPipelineLayout = unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void);
+#[repr(C)]
+struct VkPipelineCacheCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    flags: VkFlags,
+    initial_data_size: usize,
+    p_initial_data: *const c_void,
+}
+
+type PfnCreatePipelineCache = unsafe extern "C" fn(VkDevice, *const VkPipelineCacheCreateInfo, *const c_void, *mut VkPipelineCache) -> VkResult;
+type PfnGetPipelineCacheData = unsafe extern "C" fn(VkDevice, VkPipelineCache, *mut usize, *mut c_void) -> VkResult;
+type PfnDestroyPipelineCache = unsafe extern "C" fn(VkDevice, VkPipelineCache, *const c_void);
 type PfnCreateComputePipelines = unsafe extern "C" fn(VkDevice, VkPipelineCache, u32, *const VkComputePipelineCreateInfo, *const c_void, *mut VkPipeline) -> VkResult;
 type PfnDestroyPipeline = unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void);
 type PfnCreateDescriptorPool = unsafe extern "C" fn(VkDevice, *const VkDescriptorPoolCreateInfo, *const c_void, *mut VkDescriptorPool) -> VkResult;
@@ -458,9 +471,11 @@ unsafe fn load_vk_proc<T>(get_proc: PfnGetInstanceProcAddr, inst: VkInstance, na
 const SPV_Q4_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv.spv"));
 const SPV_Q4_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm.spv"));
 const SPV_Q4_GEMM_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm_dp4a.spv"));
+const SPV_Q4_GEMM_DP4A_TILED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm_dp4a_tiled.spv"));
 const SPV_QUANT_ACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_act.spv"));
 const SPV_Q2K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2k_gemv.spv"));
 const SPV_Q4K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4k_gemv.spv"));
+const SPV_Q2G32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g32_gemv.spv"));
 const SPV_F32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_f32_gemv.spv"));
 const SPV_RMSNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm.spv"));
 const SPV_ACT_MUL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_act_mul.spv"));
@@ -505,9 +520,11 @@ pub struct VkContext {
     pub p_q4_gemv: VkPipelineObj,
     pub p_q4_gemm: VkPipelineObj,
     pub p_q4_gemm_dp4a: Option<VkPipelineObj>,
+    pub p_q4_gemm_dp4a_tiled: Option<VkPipelineObj>,
     pub p_quant_act: VkPipelineObj,
     pub p_q2k_gemv: VkPipelineObj,
     pub p_q4k_gemv: VkPipelineObj,
+    pub p_q2g32_gemv: VkPipelineObj,
     pub p_f32_gemv: VkPipelineObj,
     pub p_rmsnorm: VkPipelineObj,
     pub p_act_mul: VkPipelineObj,
@@ -755,6 +772,9 @@ impl VkContext {
         let destroy_dsl: PfnDestroyDescriptorSetLayout = unsafe { load_vk_proc(get_proc, instance, "vkDestroyDescriptorSetLayout")? };
         let create_pipe_layout: PfnCreatePipelineLayout = unsafe { load_vk_proc(get_proc, instance, "vkCreatePipelineLayout")? };
         let destroy_pipe_layout: PfnDestroyPipelineLayout = unsafe { load_vk_proc(get_proc, instance, "vkDestroyPipelineLayout")? };
+        let create_pipe_cache: PfnCreatePipelineCache = unsafe { load_vk_proc(get_proc, instance, "vkCreatePipelineCache")? };
+        let get_pipe_cache_data: PfnGetPipelineCacheData = unsafe { load_vk_proc(get_proc, instance, "vkGetPipelineCacheData")? };
+        let destroy_pipe_cache: PfnDestroyPipelineCache = unsafe { load_vk_proc(get_proc, instance, "vkDestroyPipelineCache")? };
         let create_compute_pipes: PfnCreateComputePipelines = unsafe { load_vk_proc(get_proc, instance, "vkCreateComputePipelines")? };
         let destroy_pipeline: PfnDestroyPipeline = unsafe { load_vk_proc(get_proc, instance, "vkDestroyPipeline")? };
         let create_desc_pool: PfnCreateDescriptorPool = unsafe { load_vk_proc(get_proc, instance, "vkCreateDescriptorPool")? };
@@ -838,6 +858,34 @@ impl VkContext {
             return Err(format!("vkCreateDescriptorPool failed: {rc}"));
         }
 
+        // Persistent on-disk VkPipelineCache so Adreno/Mali/desktop drivers skip SPIR-V recompile on reload!
+        let mut cache_sig: u64 = 0xcbf29ce484222325;
+        for spv in [
+            SPV_Q4_GEMV, SPV_Q4_GEMM, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
+            SPV_QUANT_ACT, SPV_Q2K_GEMV, SPV_Q4K_GEMV, SPV_Q2G32_GEMV,
+            SPV_F32_GEMV, SPV_RMSNORM, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
+            SPV_DELTANET, SPV_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8, SPV_HC_OPS,
+        ] {
+            for &b in spv {
+                cache_sig = (cache_sig ^ b as u64).wrapping_mul(0x100000001b3);
+            }
+        }
+        let cache_path = std::env::var("AEGON_VK_CACHE_PATH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::temp_dir().join(format!("aegon_vk_cache_{cache_sig:016x}.bin"))
+            });
+        let init_cache = std::fs::read(&cache_path).unwrap_or_default();
+        let pcci = VkPipelineCacheCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            initial_data_size: init_cache.len(),
+            p_initial_data: if init_cache.is_empty() { ptr::null() } else { init_cache.as_ptr().cast() },
+        };
+        let mut pipe_cache: VkPipelineCache = 0;
+        let _ = unsafe { create_pipe_cache(device, &pcci, ptr::null(), &mut pipe_cache) };
+
         let make_pipe = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<VkPipelineObj, String> {
             let smci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -912,7 +960,7 @@ impl VkContext {
                 base_pipeline_index: -1,
             };
             let mut pipeline: VkPipeline = 0;
-            let rc = unsafe { create_compute_pipes(device, 0, 1, &cpci, ptr::null(), &mut pipeline) };
+            let rc = unsafe { create_compute_pipes(device, pipe_cache, 1, &cpci, ptr::null(), &mut pipeline) };
             unsafe { destroy_shader(device, sm, ptr::null()) };
             if rc != VK_SUCCESS {
                 return Err(format!("vkCreateComputePipelines failed: {rc}"));
@@ -933,19 +981,39 @@ impl VkContext {
         } else {
             None
         };
+        let tiled_disabled = std::env::var("AEGON_VK_DP4A_TILED").map(|v| v == "0").unwrap_or(false);
+        let p_q4_gemm_dp4a_tiled = if has_dp4a && !tiled_disabled {
+            make_pipe(SPV_Q4_GEMM_DP4A_TILED, 4, 36).ok()
+        } else {
+            None
+        };
         let p_quant_act = make_pipe(SPV_QUANT_ACT, 3, 16)?;
         let p_q2k_gemv = make_pipe(SPV_Q2K_GEMV, 3, 24)?;
         let p_q4k_gemv = make_pipe(SPV_Q4K_GEMV, 3, 24)?;
+        let p_q2g32_gemv = make_pipe(SPV_Q2G32_GEMV, 3, 28)?;
         let p_f32_gemv = make_pipe(SPV_F32_GEMV, 3, 20)?;
         let p_rmsnorm = make_pipe(SPV_RMSNORM, 3, 20)?;
         let p_act_mul = make_pipe(SPV_ACT_MUL, 3, 24)?;
         let p_attn = make_pipe(SPV_ATTN, 5, 56)?;
         let p_attn_q8 = make_pipe(SPV_ATTN_Q8, 4, 64)?;
-        let p_deltanet = make_pipe(SPV_DELTANET, 4, 68)?;
-        let p_conv_silu = make_pipe(SPV_CONV_SILU, 4, 20)?;
+        let p_deltanet = make_pipe(SPV_DELTANET, 4, 84)?;
+        let p_conv_silu = make_pipe(SPV_CONV_SILU, 4, 24)?;
         let p_qknorm_rope = make_pipe(SPV_QKNORM_ROPE, 4, 84)?;
         let p_qknorm_rope_q8 = make_pipe(SPV_QKNORM_ROPE_Q8, 4, 92)?;
         let p_hc_ops = make_pipe(SPV_HC_OPS, 1, 36)?;
+
+        // Persist updated pipeline cache binary to disk (best-effort) and release handle
+        if pipe_cache != 0 {
+            let mut sz: usize = 0;
+            if unsafe { get_pipe_cache_data(device, pipe_cache, &mut sz, ptr::null_mut()) } == VK_SUCCESS && sz > 0 && sz != init_cache.len() {
+                let mut blob = vec![0u8; sz];
+                if unsafe { get_pipe_cache_data(device, pipe_cache, &mut sz, blob.as_mut_ptr().cast()) } == VK_SUCCESS {
+                    blob.truncate(sz);
+                    let _ = std::fs::write(&cache_path, &blob);
+                }
+            }
+            unsafe { destroy_pipe_cache(device, pipe_cache, ptr::null()) };
+        }
 
         Ok(Self {
             device_name: best_name,
@@ -962,9 +1030,11 @@ impl VkContext {
             p_q4_gemv,
             p_q4_gemm,
             p_q4_gemm_dp4a,
+            p_q4_gemm_dp4a_tiled,
             p_quant_act,
             p_q2k_gemv,
             p_q4k_gemv,
+            p_q2g32_gemv,
             p_f32_gemv,
             p_rmsnorm,
             p_act_mul,
@@ -1377,6 +1447,7 @@ impl Drop for VkContext {
                 &self.p_quant_act,
                 &self.p_q2k_gemv,
                 &self.p_q4k_gemv,
+                &self.p_q2g32_gemv,
                 &self.p_f32_gemv,
                 &self.p_rmsnorm,
                 &self.p_act_mul,
@@ -1393,6 +1464,11 @@ impl Drop for VkContext {
                 (self.destroy_dsl)(self.device, p.dsl, ptr::null());
             }
             if let Some(p) = &self.p_q4_gemm_dp4a {
+                (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+            }
+            if let Some(p) = &self.p_q4_gemm_dp4a_tiled {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
                 (self.destroy_dsl)(self.device, p.dsl, ptr::null());
@@ -1622,8 +1698,65 @@ mod tests {
             }
         }
         assert!(max_q2_err < 1e-3, "vk_q2k_gemv max_err={max_q2_err}");
+
+        // 3. Test Q2_G32 (2.5 bpw SoA) GEMV against exact dequantized float dot product
+        let q2g_rows = 64usize;
+        let q2g_cols = 512usize;
+        let q2g_sc_off = aegon_core::quant::q2_g32_scales_offset(q2g_rows, q2g_cols);
+        let q2g_tot = aegon_core::quant::q2_g32_total_bytes(q2g_rows, q2g_cols);
+        let mut q2g_slab = vec![0u8; q2g_tot];
+        let mut q2g_deq = vec![0.0f32; q2g_rows * q2g_cols];
+        let mut q2g_sc = vec![0u16; q2g_cols / 32];
+        for r in 0..q2g_rows {
+            let mut rf = vec![0.0f32; q2g_cols];
+            for c in 0..q2g_cols {
+                rf[c] = (((r * 23 + c * 41) % 211) as f32 - 105.0) * 0.015;
+            }
+            let qd = &mut q2g_slab[r * (q2g_cols / 4)..(r + 1) * (q2g_cols / 4)];
+            aegon_core::quant::quantize_row_q2_g32(&rf, qd, &mut q2g_sc);
+            let sd = &mut q2g_slab[q2g_sc_off + r * (q2g_cols / 32) * 2..q2g_sc_off + (r + 1) * (q2g_cols / 32) * 2];
+            for (g, &h) in q2g_sc.iter().enumerate() {
+                sd[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+            aegon_core::quant::dequantize_row_q2_g32(
+                &q2g_slab[r * (q2g_cols / 4)..(r + 1) * (q2g_cols / 4)],
+                &q2g_slab[q2g_sc_off + r * (q2g_cols / 32) * 2..q2g_sc_off + (r + 1) * (q2g_cols / 32) * 2],
+                &mut q2g_deq[r * q2g_cols..(r + 1) * q2g_cols],
+            );
+        }
+        let q2g_buf = vk.upload_device_buffer(&q2g_slab).unwrap();
+        vk.begin_batch().unwrap();
+        vk.dispatch(
+            &vk.p_q2g32_gemv,
+            &[&q2g_buf, &x_buf, &y_buf],
+            &crate::ops::Q2g32GemvPush {
+                rows: q2g_rows as u32,
+                cols: q2g_cols as u32,
+                qs_word_off: 0,
+                sc_word_off: (q2g_sc_off / 4) as u32,
+                x_vec4_off: 0,
+                y_f32_off: 0,
+                alpha: 1.0,
+            },
+            ((q2g_rows + 3) / 4) as u32,
+            1,
+            1,
+        )
+        .unwrap();
+        vk.submit_and_wait().unwrap();
+        let y_q2g = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, q2g_rows) };
+        let mut max_q2g_err = 0.0f32;
+        for r in 0..q2g_rows {
+            let expected: f32 = (0..q2g_cols).map(|c| q2g_deq[r * q2g_cols + c] * x_host[c]).sum();
+            let err = (y_q2g[r] - expected).abs();
+            if err > max_q2g_err {
+                max_q2g_err = err;
+            }
+        }
+        vk.free_buffer(q2g_buf);
+        assert!(max_q2g_err < 1e-3, "vk_q2g32_gemv max_err={max_q2g_err}");
         eprintln!(
-            "Vulkan shader accuracy PASS: q4_gemv={max_err:.2e}, q4_gemm={max_gemm_err:.2e}, q2k_gemv={max_q2_err:.2e}"
+            "Vulkan shader accuracy PASS: q4_gemv={max_err:.2e}, q4_gemm={max_gemm_err:.2e}, q2k_gemv={max_q2_err:.2e}, q2g32_gemv={max_q2g_err:.2e}"
         );
 
         vk.free_buffer(q2_buf);
@@ -1764,6 +1897,41 @@ mod tests {
             }
             eprintln!("Vulkan DP4A Q4xQ8 GEMM PASS: vs_q8_exact={max_abs_q8:.2e}, vs_f32={max_abs_f32:.4}");
             assert!(max_abs_q8 < 5e-3, "DP4A vs exact Q8xQ4 max_err={max_abs_q8}");
+
+            // Also verify 32x32 shared-memory tiled DP4A GEMM against the exact same Q8xQ4 reference
+            if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
+                let y_tiled_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    p_tiled,
+                    &[&w_buf, &q_buf, &m_buf, &y_tiled_buf],
+                    &crate::ops::Q4GemmDp4aPush {
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        qs_word_off: 0,
+                        sc_word_off: (sc_off / 4) as u32,
+                        q_uvec4_off: 0,
+                        meta_vec2_off: 0,
+                        y_f32_off: 0,
+                        batch: batch as u32,
+                        y_row_stride: rows as u32,
+                    },
+                    ((rows + 31) / 32) as u32,
+                    ((batch + 31) / 32) as u32,
+                    1,
+                )
+                .unwrap();
+                vk.submit_and_wait().unwrap();
+                let y_tiled = unsafe { std::slice::from_raw_parts(y_tiled_buf.mapped as *const f32, batch * rows) };
+                let mut max_tiled_diff = 0.0f32;
+                for i in 0..(batch * rows) {
+                    let d = (y_tiled[i] - y_dp4a[i]).abs();
+                    if d > max_tiled_diff { max_tiled_diff = d; }
+                }
+                eprintln!("Vulkan DP4A 32x32 Tiled GEMM PASS: max_diff_vs_4x4={max_tiled_diff:.2e}");
+                assert!(max_tiled_diff < 1e-4, "DP4A tiled vs 4x4 max_diff={max_tiled_diff}");
+                vk.free_buffer(y_tiled_buf);
+            }
 
             vk.free_buffer(w_buf);
             vk.free_buffer(x_buf);

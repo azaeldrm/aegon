@@ -1,19 +1,22 @@
-//! `aegon-pack`: Streaming Safetensors -> `.aegon` v1 quantizer & packer.
-//! Usage: aegon-pack <model_dir> <output.aegon>
+//! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer & packer.
+//! Usage: aegon-pack <hf_model_dir | model.gguf> <output.aegon>
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Instant;
 
-use aegon_core::config::Gemma4Config;
+use aegon_core::config::{Gemma4Config, ModelArch};
 use aegon_core::format::{AegonWriter, ArchId, DType};
+use aegon_core::gguf_quant::dequantize_gguf_row;
 use aegon_core::json::{JsonValue, parse_json};
 use aegon_core::quant::{
-    bf16_to_f32, f16_to_f32, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
-    quantize_row_packed_q4_g32, quantize_row_q4_g32,
+    bf16_to_f32, f16_to_f32, q2_g32_scales_offset, q2_g32_total_bytes, q4_g32_scales_offset,
+    q4_g32_total_bytes, q4_row_stride_bytes, quantize_row_packed_q4_g32, quantize_row_q2_g32,
+    quantize_row_q4_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::weights::{TensorView, WeightSource};
 
 struct StTensorInfo {
     dtype: String,
@@ -272,14 +275,325 @@ fn pack_q4_rowpacked_streaming(
     Ok(())
 }
 
+fn pack_gguf_f32(w: &WeightSource, name: &str, writer: &mut AegonWriter) -> Result<(), String> {
+    let vals = w.read_f32_vec(name)?;
+    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    writer.add_tensor(name, DType::F32, &[vals.len() as u64], &bytes)
+}
+
+fn pack_gguf_q4_soa(w: &WeightSource, name: &str, writer: &mut AegonWriter) -> Result<(), String> {
+    let (rows, cols) = w.matrix_shape(name)?;
+    let total = w.q4_soa_size_bytes(name)?;
+    let mut out = vec![0u8; total];
+    w.write_matrix_as_q4_soa(name, &mut out)?;
+    writer.add_tensor(name, DType::Q4G32, &[rows as u64, cols as u64], &out)
+}
+
+fn pack_gguf_q4_rowpacked_streaming(
+    w: &WeightSource,
+    name: &str,
+    writer: &mut AegonWriter,
+) -> Result<(), String> {
+    let view = w.matrix(name)?;
+    let (ggml_type, raw_bytes, rows, cols) = match view {
+        TensorView::Gguf { ggml_type, bytes, rows, cols } => (ggml_type, bytes, rows, cols),
+        _ => return Err(format!("expected GGUF matrix for {name}")),
+    };
+    let row_in_bytes = ggml_type.row_bytes(cols)?;
+    let row_out_bytes = q4_row_stride_bytes(cols);
+    let chunk_rows = (32 * 1024 * 1024 / row_out_bytes).clamp(64, 131072);
+    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+
+    let tidx = writer.begin_streaming_tensor(name, DType::Q4G32, &[rows as u64, cols as u64])?;
+    let mut out_buf = vec![0u8; chunk_rows * row_out_bytes];
+    let mut done = 0usize;
+    while done < rows {
+        let take = chunk_rows.min(rows - done);
+        let out_slice = &mut out_buf[..take * row_out_bytes];
+        let in_slice = &raw_bytes[done * row_in_bytes..(done + take) * row_in_bytes];
+        let per_thr = (take + n_threads - 1) / n_threads;
+        std::thread::scope(|s| {
+            let mut out_rem = out_slice;
+            let mut r0 = 0usize;
+            while r0 < take {
+                let cnt = per_thr.min(take - r0);
+                let (o_ch, o_next) = out_rem.split_at_mut(cnt * row_out_bytes);
+                let r_ch = &in_slice[r0 * row_in_bytes..(r0 + cnt) * row_in_bytes];
+                out_rem = o_next;
+                r0 += cnt;
+                s.spawn(move || {
+                    let mut f32_row = vec![0.0f32; cols];
+                    for r in 0..cnt {
+                        dequantize_gguf_row(
+                            ggml_type,
+                            &r_ch[r * row_in_bytes..(r + 1) * row_in_bytes],
+                            &mut f32_row,
+                        )
+                        .unwrap();
+                        quantize_row_packed_q4_g32(
+                            &f32_row,
+                            &mut o_ch[r * row_out_bytes..(r + 1) * row_out_bytes],
+                        );
+                    }
+                });
+            }
+        });
+        writer.write_tensor_chunk(tidx, &out_buf[..take * row_out_bytes])?;
+        done += take;
+    }
+    eprintln!("  [{name}] {rows}x{cols} row-packed Q4_G32 done");
+    Ok(())
+}
+
+fn pack_from_gguf(gguf_path: &Path, out_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let t0 = Instant::now();
+    let w = WeightSource::open(gguf_path)?;
+    let arch = w.arch();
+    let tok = w.load_tokenizer()?;
+    let tok_bin = tok.to_bytes();
+    eprintln!(
+        "Opened GGUF {:?} (arch={:?}, tokenizer={:.2} MB)",
+        gguf_path.file_name().unwrap_or_default(),
+        arch,
+        tok_bin.len() as f64 / (1024.0 * 1024.0)
+    );
+
+    match arch {
+        ModelArch::Gemma4 => {
+            let cfg = w.load_gemma4_config()?;
+            let cfg_bytes = cfg.to_json_bytes();
+            let mut writer = AegonWriter::create(out_path, ArchId::Gemma4Text, &cfg_bytes, &tok_bin)?;
+            pack_gguf_q4_rowpacked_streaming(&w, "embed", &mut writer)?;
+            if cfg.hidden_size_per_layer_input > 0 {
+                pack_gguf_q4_rowpacked_streaming(&w, "ple", &mut writer)?;
+                pack_gguf_q4_soa(&w, "ple_model_proj", &mut writer)?;
+                pack_gguf_f32(&w, "ple_proj_norm", &mut writer)?;
+            }
+            pack_gguf_f32(&w, "final_norm", &mut writer)?;
+            for l in 0..cfg.num_hidden_layers {
+                let p = format!("l{l}");
+                pack_gguf_f32(&w, &format!("{p}.in_norm"), &mut writer)?;
+                pack_gguf_f32(&w, &format!("{p}.post_attn_norm"), &mut writer)?;
+                pack_gguf_f32(&w, &format!("{p}.pre_ffn_norm"), &mut writer)?;
+                pack_gguf_f32(&w, &format!("{p}.post_ffn_norm"), &mut writer)?;
+                if w.has_tensor(&format!("{p}.scalar")) {
+                    pack_gguf_f32(&w, &format!("{p}.scalar"), &mut writer)?;
+                }
+                pack_gguf_f32(&w, &format!("{p}.q_norm"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.q"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.o"), &mut writer)?;
+                if !cfg.is_kv_shared(l) {
+                    pack_gguf_f32(&w, &format!("{p}.k_norm"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.k"), &mut writer)?;
+                    if w.has_tensor(&format!("{p}.v")) {
+                        pack_gguf_q4_soa(&w, &format!("{p}.v"), &mut writer)?;
+                    }
+                }
+                pack_gguf_q4_soa(&w, &format!("{p}.gate"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.up"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.down"), &mut writer)?;
+                if cfg.hidden_size_per_layer_input > 0 {
+                    pack_gguf_q4_soa(&w, &format!("{p}.ple_gate"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.ple_proj"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.post_ple_norm"), &mut writer)?;
+                }
+                if (l + 1) % 6 == 0 || l + 1 == cfg.num_hidden_layers {
+                    eprintln!("  Packed layer {}/{} ({:.1}s)", l + 1, cfg.num_hidden_layers, t0.elapsed().as_secs_f64());
+                }
+            }
+            writer.finish()?;
+        }
+        ModelArch::Qwen35 => {
+            let cfg = w.load_qwen35_config()?;
+            let cfg_bytes = cfg.to_json_bytes();
+            let mut writer = AegonWriter::create(out_path, ArchId::QwenDense, &cfg_bytes, &tok_bin)?;
+            pack_gguf_q4_rowpacked_streaming(&w, "token_embd.weight", &mut writer)?;
+            if !cfg.tie_word_embeddings {
+                pack_gguf_q4_soa(&w, "output.weight", &mut writer)?;
+            }
+            pack_gguf_f32(&w, "output_norm.weight", &mut writer)?;
+            for l in 0..cfg.num_hidden_layers {
+                let p = format!("blk.{l}");
+                pack_gguf_f32(&w, &format!("{p}.attn_norm.weight"), &mut writer)?;
+                pack_gguf_f32(&w, &format!("{p}.post_attention_norm.weight"), &mut writer)?;
+                if cfg.is_full_attention(l) {
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_q.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_k.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_v.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_output.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.attn_q_norm.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.attn_k_norm.weight"), &mut writer)?;
+                } else {
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_qkv.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_gate.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.ssm_out.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_alpha.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_beta.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_conv1d.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_a"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_dt.bias"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_norm.weight"), &mut writer)?;
+                }
+                pack_gguf_q4_soa(&w, &format!("{p}.ffn_gate.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.ffn_up.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.ffn_down.weight"), &mut writer)?;
+                if (l + 1) % 6 == 0 || l + 1 == cfg.num_hidden_layers {
+                    eprintln!("  Packed layer {}/{} ({:.1}s)", l + 1, cfg.num_hidden_layers, t0.elapsed().as_secs_f64());
+                }
+            }
+            writer.finish()?;
+        }
+        ModelArch::Qwen4Moe => {
+            let cfg = w.load_qwen4_moe_config()?;
+            let cfg_bytes = cfg.to_json_bytes();
+            let mut writer = AegonWriter::create(out_path, ArchId::QwenMoE, &cfg_bytes, &tok_bin)?;
+            pack_gguf_q4_rowpacked_streaming(&w, "token_embd.weight", &mut writer)?;
+            if !cfg.tie_word_embeddings {
+                pack_gguf_q4_soa(&w, "output.weight", &mut writer)?;
+            }
+            pack_gguf_f32(&w, "output_hc_norm.weight", &mut writer)?;
+            pack_gguf_q4_soa(&w, "output_hc_down.weight", &mut writer)?;
+            pack_gguf_q4_soa(&w, "output_hc_up.weight", &mut writer)?;
+            if !cfg.ple_layers.is_empty() {
+                pack_gguf_q4_rowpacked_streaming(&w, "per_layer_token_embd.weight", &mut writer)?;
+            }
+            let hs = cfg.hidden_size;
+            let moe_inter = cfg.moe_intermediate_size;
+            let g_bytes = q2_g32_total_bytes(moe_inter, hs);
+            let u_bytes = q2_g32_total_bytes(moe_inter, hs);
+            let d_bytes = q2_g32_total_bytes(hs, moe_inter);
+            let g_sc_off = q2_g32_scales_offset(moe_inter, hs);
+            let d_sc_off = q2_g32_scales_offset(hs, moe_inter);
+            let exp_stride = g_bytes + u_bytes + d_bytes;
+            let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+            let pack_mat_q2g32 = |view: TensorView<'_>, sc_off: usize, dst: &mut [u8]| -> Result<(), String> {
+                let (ggml_type, bytes, rows, cols) = match view {
+                    TensorView::Gguf { ggml_type, bytes, rows, cols } => (ggml_type, bytes, rows, cols),
+                    _ => return Err("expected GGUF expert matrix".into()),
+                };
+                let row_in = ggml_type.row_bytes(cols)?;
+                let n_groups = cols / 32;
+                let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
+                let mut f32_row = vec![0.0f32; cols];
+                let mut sc_tmp = vec![0u16; n_groups];
+                for r in 0..rows {
+                    dequantize_gguf_row(ggml_type, &bytes[r * row_in..(r + 1) * row_in], &mut f32_row)?;
+                    quantize_row_q2_g32(&f32_row, &mut qs_all[r * (cols / 4)..(r + 1) * (cols / 4)], &mut sc_tmp);
+                    let sd = &mut sc_rest[r * n_groups * 2..(r + 1) * n_groups * 2];
+                    for (g, &h) in sc_tmp.iter().enumerate() {
+                        sd[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                    }
+                }
+                Ok(())
+            };
+            let mut chunk_buf = vec![0u8; 8 * exp_stride];
+
+            for l in 0..cfg.num_hidden_layers {
+                let p = format!("blk.{l}");
+                pack_gguf_f32(&w, &format!("{p}.hc_attn_norm.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.hc_attn_down_inject.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.hc_attn_up.weight"), &mut writer)?;
+                if cfg.is_recurrent(l) {
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_qkv_gate.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_beta_alpha.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.ssm_out.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_conv1d.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_a"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_dt.bias"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ssm_norm.weight"), &mut writer)?;
+                } else {
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_q.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_k.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_v.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.attn_output.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.attn_q_norm.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.attn_k_norm.weight"), &mut writer)?;
+                }
+                pack_gguf_f32(&w, &format!("{p}.hc_ffn_norm.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.hc_ffn_down_inject.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.hc_ffn_up.weight"), &mut writer)?;
+                pack_gguf_f32(&w, &format!("{p}.ffn_gate_inp.weight"), &mut writer)?;
+                pack_gguf_f32(&w, &format!("{p}.ffn_gate_inp_shexp.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.ffn_gate_shexp.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.ffn_up_shexp.weight"), &mut writer)?;
+                pack_gguf_q4_soa(&w, &format!("{p}.ffn_down_shexp.weight"), &mut writer)?;
+                if cfg.has_ple(l) {
+                    pack_gguf_q4_soa(&w, &format!("{p}.ple_key.weight"), &mut writer)?;
+                    pack_gguf_q4_soa(&w, &format!("{p}.ple_value.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ple_norm_key.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ple_norm_query.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ple_norm_conv.weight"), &mut writer)?;
+                    pack_gguf_f32(&w, &format!("{p}.ple_conv1d.weight"), &mut writer)?;
+                }
+
+                // Stream-pack all 256 MoE experts contiguously (gate+up+down) into Q2_G32 (2.5 bpw)!
+                let tidx = writer.begin_streaming_tensor(
+                    &format!("{p}.exps_q2g32"),
+                    DType::Q2G32,
+                    &[cfg.num_experts as u64, exp_stride as u64],
+                )?;
+                let g_name = format!("{p}.ffn_gate_exps.weight");
+                let u_name = format!("{p}.ffn_up_exps.weight");
+                let d_name = format!("{p}.ffn_down_exps.weight");
+                let mut e0 = 0usize;
+                while e0 < cfg.num_experts {
+                    let take = 8.min(cfg.num_experts - e0);
+                    let slice = &mut chunk_buf[..take * exp_stride];
+                    slice.fill(0);
+                    let w_ref = &w;
+                    let g_ref = g_name.as_str();
+                    let u_ref = u_name.as_str();
+                    let d_ref = d_name.as_str();
+                    let _ = n_threads;
+                    std::thread::scope(|s| {
+                        let mut rem = slice;
+                        for k in 0..take {
+                            let (esl, next) = rem.split_at_mut(exp_stride);
+                            rem = next;
+                            let eid = e0 + k;
+                            s.spawn(move || {
+                                let (g_sl, rest) = esl.split_at_mut(g_bytes);
+                                let (u_sl, d_sl) = rest.split_at_mut(u_bytes);
+                                pack_mat_q2g32(w_ref.expert_matrix(g_ref, eid).unwrap(), g_sc_off, g_sl).unwrap();
+                                pack_mat_q2g32(w_ref.expert_matrix(u_ref, eid).unwrap(), g_sc_off, u_sl).unwrap();
+                                pack_mat_q2g32(w_ref.expert_matrix(d_ref, eid).unwrap(), d_sc_off, d_sl).unwrap();
+                            });
+                        }
+                    });
+                    writer.write_tensor_chunk(tidx, &chunk_buf[..take * exp_stride])?;
+                    e0 += take;
+                }
+                if (l + 1) % 4 == 0 || l + 1 == cfg.num_hidden_layers {
+                    eprintln!("  Packed Qwen4 MoE layer {}/{} ({:.1}s)", l + 1, cfg.num_hidden_layers, t0.elapsed().as_secs_f64());
+                }
+            }
+            writer.finish()?;
+        }
+    }
+
+    let sz = std::fs::metadata(out_path)?.len();
+    eprintln!(
+        "DONE: packed {} -> {} ({:.2} GB) in {:.1}s",
+        gguf_path.display(),
+        out_path.display(),
+        sz as f64 / (1024.0 * 1024.0 * 1024.0),
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 3 {
-        eprintln!("Usage: aegon-pack <hf_model_dir> <output.aegon>");
+        eprintln!("Usage: aegon-pack <hf_model_dir | model.gguf> <output.aegon>");
         std::process::exit(1);
     }
-    let model_dir = Path::new(&args[1]);
+    let src_path = Path::new(&args[1]);
     let out_path = Path::new(&args[2]);
+    if src_path.is_file() {
+        return pack_from_gguf(src_path, out_path);
+    }
+    let model_dir = src_path;
     let t0 = Instant::now();
 
     let cfg_bytes = std::fs::read(model_dir.join("config.json"))?;

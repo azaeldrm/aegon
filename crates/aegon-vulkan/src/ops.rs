@@ -62,6 +62,17 @@ pub struct Q2kGemvPush {
 }
 
 #[repr(C)]
+pub struct Q2g32GemvPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub alpha: f32,
+}
+
+#[repr(C)]
 pub struct F32GemvPush {
     pub rows: u32,
     pub cols: u32,
@@ -146,6 +157,10 @@ pub struct DeltaNetPush {
     pub y_off: u32,
     pub use_sigmoid_gate: u32,
     pub eps: f32,
+    pub batch: u32,
+    pub qkv_stride: u32,
+    pub z_stride: u32,
+    pub ab_stride: u32,
 }
 
 #[repr(C)]
@@ -155,6 +170,7 @@ pub struct ConvSiluPush {
     pub w_off: u32,
     pub hist_off: u32,
     pub out_off: u32,
+    pub batch: u32,
 }
 
 #[repr(C)]

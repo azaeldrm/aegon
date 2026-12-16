@@ -16,7 +16,7 @@ use crate::ops::{
 };
 use crate::vk::{VkBuf, VkContext};
 
-const PREFILL_BATCH: usize = 32;
+const PREFILL_BATCH: usize = 64;
 
 enum VkLayerSpec {
     DeltaNet {
@@ -506,9 +506,9 @@ impl Qwen35VulkanSession {
 
                     let layer_snap_off = dn_idx * (c_bytes + s_bytes);
                     for t in 0..b_u {
-                        vk.dispatch(&vk.p_conv_silu, &[batch_act, slab, &self.state_buf, batch_act], &ConvSiluPush { qkv_dim: qkv_u, in_off: b_qkv + t * qkv_u, w_off: *ssm_conv1d_f32, hist_off: *state_conv_f32, out_off: b_conv + t * qkv_u }, (qkv_u + 63) / 64, 1, 1)?;
+                        vk.dispatch(&vk.p_conv_silu, &[batch_act, slab, &self.state_buf, batch_act], &ConvSiluPush { qkv_dim: qkv_u, in_off: b_qkv + t * qkv_u, w_off: *ssm_conv1d_f32, hist_off: *state_conv_f32, out_off: b_conv + t * qkv_u, batch: 1 }, (qkv_u + 63) / 64, 1, 1)?;
                         vk.barrier();
-                        vk.dispatch(&vk.p_deltanet, &[batch_act, slab, &self.state_buf, batch_act], &DeltaNetPush { n_kh: cfg.ssm_num_k_heads as u32, n_vh, d_k: cfg.ssm_state_size as u32, d_v: cfg.ssm_v_head_dim() as u32, q_off: b_conv + t * qkv_u, k_off: b_conv + t * qkv_u + qk_u, v_off: b_conv + t * qkv_u + 2 * qk_u, z_off: b_z + t * (inner as u32), alpha_off: b_alpha + t * n_vh, beta_off: b_beta + t * n_vh, ssm_a_off: *ssm_a_f32, dt_bias_off: *ssm_dt_bias_f32, ssm_norm_off: *ssm_norm_f32, state_s_off: *state_s_f32, y_off: b_attn + t * (inner as u32), use_sigmoid_gate: 0, eps }, n_vh, 1, 1)?;
+                        vk.dispatch(&vk.p_deltanet, &[batch_act, slab, &self.state_buf, batch_act], &DeltaNetPush { n_kh: cfg.ssm_num_k_heads as u32, n_vh, d_k: cfg.ssm_state_size as u32, d_v: cfg.ssm_v_head_dim() as u32, q_off: b_conv + t * qkv_u, k_off: b_conv + t * qkv_u + qk_u, v_off: b_conv + t * qkv_u + 2 * qk_u, z_off: b_z + t * (inner as u32), alpha_off: b_alpha + t * n_vh, beta_off: b_beta + t * n_vh, ssm_a_off: *ssm_a_f32, dt_bias_off: *ssm_dt_bias_f32, ssm_norm_off: *ssm_norm_f32, state_s_off: *state_s_f32, y_off: b_attn + t * (inner as u32), use_sigmoid_gate: 0, eps, batch: 1, qkv_stride: 0, z_stride: 0, ab_stride: 0 }, n_vh, 1, 1)?;
                         // Snapshot post-step DeltaNet state for t = 0..b-2 so any partial rejection needs ZERO replay!
                         if (t as usize) + 1 < b {
                             if let Some(sb) = snap_buf {
@@ -697,6 +697,21 @@ impl Qwen35VulkanSession {
             Ok(())
         };
         let dispatch_gemm = |slab: &VkBuf, mat: Q4MatLoc, x_f32_off: u32, y_f32_off: u32, b_u: u32, gy: u32| -> Result<(), String> {
+            if b_u >= 8 {
+                if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
+                    return vk.dispatch(
+                        p_tiled,
+                        &[slab, &batch_q, &batch_m, &batch_act],
+                        &Q4GemmDp4aPush {
+                            rows: mat.rows, cols: mat.cols,
+                            qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                            q_uvec4_off: 0, meta_vec2_off: 0,
+                            y_f32_off, batch: b_u, y_row_stride: mat.rows,
+                        },
+                        ((mat.rows + 31) / 32).min(65535), (b_u + 31) / 32, 1,
+                    );
+                }
+            }
             if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
                 vk.dispatch(
                     p_dp4a,
@@ -776,76 +791,77 @@ impl Qwen35VulkanSession {
                             ssm_alpha_vec4, ssm_beta_vec4, ssm_conv1d_f32, ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32,
                             state_conv_f32, state_s_f32,
                         } => {
-                            // Batched 4x4 tiled Q4 GEMM (DP4A when supported) for qkv and gate
+                            // Batched 32x32 tiled DP4A GEMM for qkv & gate + 2D batched F32 GEMM for alpha & beta!
                             dispatch_gemm(slab, *qkv, b_norm, b_qkv, b_u, gy)?;
                             dispatch_gemm(slab, *gate, b_norm, b_z, b_u, gy)?;
-                            for t in 0..b_u {
-                                vk.dispatch(
-                                    &vk.p_f32_gemv,
-                                    &[slab, &batch_act, &batch_act],
-                                    &F32GemvPush {
-                                        rows: n_vh, cols: hs_u,
-                                        w_vec4_off: *ssm_alpha_vec4,
-                                        x_vec4_off: (b_norm + t * hs_u) / 4,
-                                        y_f32_off: b_alpha + t * n_vh,
-                                    },
-                                    n_vh, 1, 1,
-                                )?;
-                                vk.dispatch(
-                                    &vk.p_f32_gemv,
-                                    &[slab, &batch_act, &batch_act],
-                                    &F32GemvPush {
-                                        rows: n_vh, cols: hs_u,
-                                        w_vec4_off: *ssm_beta_vec4,
-                                        x_vec4_off: (b_norm + t * hs_u) / 4,
-                                        y_f32_off: b_beta + t * n_vh,
-                                    },
-                                    n_vh, 1, 1,
-                                )?;
-                            }
+                            vk.dispatch(
+                                &vk.p_f32_gemv,
+                                &[slab, &batch_act, &batch_act],
+                                &F32GemvPush {
+                                    rows: n_vh, cols: hs_u,
+                                    w_vec4_off: *ssm_alpha_vec4,
+                                    x_vec4_off: b_norm / 4,
+                                    y_f32_off: b_alpha,
+                                },
+                                n_vh, b_u, 1,
+                            )?;
+                            vk.dispatch(
+                                &vk.p_f32_gemv,
+                                &[slab, &batch_act, &batch_act],
+                                &F32GemvPush {
+                                    rows: n_vh, cols: hs_u,
+                                    w_vec4_off: *ssm_beta_vec4,
+                                    x_vec4_off: b_norm / 4,
+                                    y_f32_off: b_beta,
+                                },
+                                n_vh, b_u, 1,
+                            )?;
                             vk.barrier();
 
-                            // Sequential causal Conv1D + DeltaNet recurrence across the B tokens
-                            for t in 0..b_u {
-                                vk.dispatch(
-                                    &vk.p_conv_silu,
-                                    &[&batch_act, slab, &self.state_buf, &batch_act],
-                                    &ConvSiluPush {
-                                        qkv_dim: qkv_u,
-                                        in_off: b_qkv + t * qkv_u,
-                                        w_off: *ssm_conv1d_f32,
-                                        hist_off: *state_conv_f32,
-                                        out_off: b_conv + t * qkv_u,
-                                    },
-                                    (qkv_u + 63) / 64, 1, 1,
-                                )?;
-                                vk.barrier();
-                                vk.dispatch(
-                                    &vk.p_deltanet,
-                                    &[&batch_act, slab, &self.state_buf, &batch_act],
-                                    &DeltaNetPush {
-                                        n_kh: cfg.ssm_num_k_heads as u32,
-                                        n_vh,
-                                        d_k: cfg.ssm_state_size as u32,
-                                        d_v: cfg.ssm_v_head_dim() as u32,
-                                        q_off: b_conv + t * qkv_u,
-                                        k_off: b_conv + t * qkv_u + qk_u,
-                                        v_off: b_conv + t * qkv_u + 2 * qk_u,
-                                        z_off: b_z + t * (inner as u32),
-                                        alpha_off: b_alpha + t * n_vh,
-                                        beta_off: b_beta + t * n_vh,
-                                        ssm_a_off: *ssm_a_f32,
-                                        dt_bias_off: *ssm_dt_bias_f32,
-                                        ssm_norm_off: *ssm_norm_f32,
-                                        state_s_off: *state_s_f32,
-                                        y_off: b_attn + t * (inner as u32),
-                                        use_sigmoid_gate: 0,
-                                        eps,
-                                    },
-                                    n_vh, 1, 1,
-                                )?;
-                                vk.barrier();
-                            }
+                            // ONE batched Conv1D dispatch + ONE L1/L2-resident batched DeltaNet dispatch for ALL b_u tokens!
+                            vk.dispatch(
+                                &vk.p_conv_silu,
+                                &[&batch_act, slab, &self.state_buf, &batch_act],
+                                &ConvSiluPush {
+                                    qkv_dim: qkv_u,
+                                    in_off: b_qkv,
+                                    w_off: *ssm_conv1d_f32,
+                                    hist_off: *state_conv_f32,
+                                    out_off: b_conv,
+                                    batch: b_u,
+                                },
+                                (qkv_u + 63) / 64, 1, 1,
+                            )?;
+                            vk.barrier();
+                            vk.dispatch(
+                                &vk.p_deltanet,
+                                &[&batch_act, slab, &self.state_buf, &batch_act],
+                                &DeltaNetPush {
+                                    n_kh: cfg.ssm_num_k_heads as u32,
+                                    n_vh,
+                                    d_k: cfg.ssm_state_size as u32,
+                                    d_v: cfg.ssm_v_head_dim() as u32,
+                                    q_off: b_conv,
+                                    k_off: b_conv + qk_u,
+                                    v_off: b_conv + 2 * qk_u,
+                                    z_off: b_z,
+                                    alpha_off: b_alpha,
+                                    beta_off: b_beta,
+                                    ssm_a_off: *ssm_a_f32,
+                                    dt_bias_off: *ssm_dt_bias_f32,
+                                    ssm_norm_off: *ssm_norm_f32,
+                                    state_s_off: *state_s_f32,
+                                    y_off: b_attn,
+                                    use_sigmoid_gate: 0,
+                                    eps,
+                                    batch: b_u,
+                                    qkv_stride: qkv_u,
+                                    z_stride: inner as u32,
+                                    ab_stride: n_vh,
+                                },
+                                n_vh, 1, 1,
+                            )?;
+                            vk.barrier();
 
                             // Batched ssm_out GEMM
                             quant_if_dp4a(b_attn, ssm_out.cols, b_u)?;
@@ -1141,6 +1157,7 @@ impl Qwen35VulkanSession {
                             w_off: *ssm_conv1d_f32,
                             hist_off: *state_conv_f32,
                             out_off: self.off_conv,
+                            batch: 1,
                         },
                         (qkv_dim + 63) / 64, 1, 1,
                     )?;
@@ -1167,6 +1184,10 @@ impl Qwen35VulkanSession {
                             y_off: self.off_attn_out,
                             use_sigmoid_gate: 0,
                             eps,
+                            batch: 1,
+                            qkv_stride: 0,
+                            z_stride: 0,
+                            ab_stride: 0,
                         },
                         n_vh, 1, 1,
                     )?;

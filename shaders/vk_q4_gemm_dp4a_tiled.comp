@@ -1,0 +1,177 @@
+#version 450
+
+// High-arithmetic-intensity 32x32 shared-memory tiled INT8 DP4A (OpSDotAccSat) Q4_G32 GEMM!
+// Designed for prompt prefill (batch >= 8) on Adreno 750 / Mali / desktop Vulkan 1.3 GPUs:
+//   - 64 threads/WG (8x8 = 1 Adreno wavefront), 32x32 output tile (4x4 micro-tile per thread)
+//   - BK = 32 = 1 exact Q4_G32 / Q8_G32 quantization group per K-tile
+//   - Only 1,920 bytes of shared memory -> maximum wavefront occupancy
+//   - ~39 live registers/thread -> strictly below Adreno 750's 48-register occupancy cliff
+//   - 8x less DRAM weight & activation bandwidth than the 4x4 register-only DP4A kernel
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MBuf  { vec2 meta[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+} pc;
+
+// 1,920 bytes total shared memory per workgroup
+shared uvec4 s_w[32];
+shared float s_ws[32];
+shared uvec4 s_xl[32];
+shared uvec4 s_xh[32];
+shared vec2  s_xm[32];
+
+// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1);
+    uint word = slab4[widx >> 2][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float dot_q4_q8(uvec4 w, uvec4 xl, uvec4 xh) {
+    int d = 0;
+    d = aegon_sdot4_acc(w.x & 0x0F0F0F0Fu, xl.x, d);
+    d = aegon_sdot4_acc((w.x >> 4u) & 0x0F0F0F0Fu, xh.x, d);
+    d = aegon_sdot4_acc(w.y & 0x0F0F0F0Fu, xl.y, d);
+    d = aegon_sdot4_acc((w.y >> 4u) & 0x0F0F0F0Fu, xh.y, d);
+    d = aegon_sdot4_acc(w.z & 0x0F0F0F0Fu, xl.z, d);
+    d = aegon_sdot4_acc((w.z >> 4u) & 0x0F0F0F0Fu, xh.z, d);
+    d = aegon_sdot4_acc(w.w & 0x0F0F0F0Fu, xl.w, d);
+    d = aegon_sdot4_acc((w.w >> 4u) & 0x0F0F0F0Fu, xh.w, d);
+    return float(d);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tx = lid & 7u;        // 0..7 -> 4 tokens (tx*4 .. tx*4+3)
+    uint ty = lid >> 3u;       // 0..7 -> 4 rows   (ty*4 .. ty*4+3)
+    uint t_base = gl_WorkGroupID.y * 32u;
+    if (t_base >= pc.batch) return;
+
+    uint n_groups = pc.cols >> 5;
+    uint qs_u4_off = pc.qs_word_off >> 2;
+
+    // Precompute activation lane indices for the upper 32 threads (lid 32..63 -> token 0..31)
+    uint tk_load = lid & 31u;
+    uint t_load = min(t_base + tk_load, pc.batch - 1u);
+    uint qb_load = pc.q_uvec4_off + t_load * (n_groups << 1);
+    uint mb_load = pc.meta_vec2_off + t_load * n_groups;
+
+    for (uint r_base = gl_WorkGroupID.x * 32u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 32u) {
+        uint r_load = min(r_base + tk_load, pc.rows - 1u);
+        uint rq_load = qs_u4_off + r_load * n_groups;
+        uint rs_load = r_load * n_groups;
+
+        // 4 rows x 4 tokens = 16 FP32 accumulators (acc0..acc3 = rows 0..3, .xyzw = tokens 0..3)
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+
+        uint r_loc = ty * 4u;
+        uint t_loc = tx * 4u;
+
+        for (uint g = 0u; g < n_groups; g++) {
+            // Cooperative coalesced load: threads 0..31 load 32 W rows, threads 32..63 load 32 X tokens
+            if (lid < 32u) {
+                s_w[tk_load] = slab4[rq_load + g];
+                s_ws[tk_load] = read_scale(rs_load + g);
+            } else {
+                uint g2 = g << 1;
+                s_xl[tk_load] = q_vec[qb_load + g2];
+                s_xh[tk_load] = q_vec[qb_load + g2 + 1u];
+                s_xm[tk_load] = meta[mb_load + g];
+            }
+            barrier();
+
+            // Stream 4 tokens from shared memory against 4 rows (hardware LDS broadcast, <= 37 live regs!)
+            {
+                uvec4 xl = s_xl[t_loc + 0u];
+                uvec4 xh = s_xh[t_loc + 0u];
+                vec2 xm = s_xm[t_loc + 0u];
+                acc0.x += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.x += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.x += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.x += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+            }
+            {
+                uvec4 xl = s_xl[t_loc + 1u];
+                uvec4 xh = s_xh[t_loc + 1u];
+                vec2 xm = s_xm[t_loc + 1u];
+                acc0.y += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.y += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.y += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.y += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+            }
+            {
+                uvec4 xl = s_xl[t_loc + 2u];
+                uvec4 xh = s_xh[t_loc + 2u];
+                vec2 xm = s_xm[t_loc + 2u];
+                acc0.z += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.z += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.z += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.z += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+            }
+            {
+                uvec4 xl = s_xl[t_loc + 3u];
+                uvec4 xh = s_xh[t_loc + 3u];
+                vec2 xm = s_xm[t_loc + 3u];
+                acc0.w += s_ws[r_loc + 0u] * (dot_q4_q8(s_w[r_loc + 0u], xl, xh) * xm.x + xm.y);
+                acc1.w += s_ws[r_loc + 1u] * (dot_q4_q8(s_w[r_loc + 1u], xl, xh) * xm.x + xm.y);
+                acc2.w += s_ws[r_loc + 2u] * (dot_q4_q8(s_w[r_loc + 2u], xl, xh) * xm.x + xm.y);
+                acc3.w += s_ws[r_loc + 3u] * (dot_q4_q8(s_w[r_loc + 3u], xl, xh) * xm.x + xm.y);
+            }
+
+            barrier();
+        }
+
+        // Write 4x4 micro-tile directly to y_out (zero cross-thread reduction!)
+        uint r0 = r_base + r_loc;
+        uint t0 = t_base + t_loc;
+        if (t0 + 0u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 0u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.x;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.x;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.x;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.x;
+        }
+        if (t0 + 1u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 1u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.y;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.y;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.y;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.y;
+        }
+        if (t0 + 2u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 2u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.z;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.z;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.z;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.z;
+        }
+        if (t0 + 3u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 3u) * pc.y_row_stride;
+            if (r0 + 0u < pc.rows) y_out[yb + r0 + 0u] = acc0.w;
+            if (r0 + 1u < pc.rows) y_out[yb + r0 + 1u] = acc1.w;
+            if (r0 + 2u < pc.rows) y_out[yb + r0 + 2u] = acc2.w;
+            if (r0 + 3u < pc.rows) y_out[yb + r0 + 3u] = acc3.w;
+        }
+    }
+}

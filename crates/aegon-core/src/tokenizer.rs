@@ -172,6 +172,48 @@ impl AegonTokenizer {
         Ok(out)
     }
 
+    /// Serialize an already-loaded tokenizer (e.g. from GGUF) into compact `AEGTOK1` binary format.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut merges_sorted: Vec<(u32, u32, u32, u32)> = self
+            .merges
+            .iter()
+            .map(|(&(l, r), &(rank, m))| (rank, l, r, m))
+            .collect();
+        merges_sorted.sort_unstable_by_key(|x| x.0);
+
+        let mut out = Vec::with_capacity(self.vocab.len() * 12 + merges_sorted.len() * 12 + 4096);
+        out.extend_from_slice(&TOK_MAGIC);
+        out.extend_from_slice(&(self.vocab.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(merges_sorted.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.special_tokens.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.bos_id.to_le_bytes());
+        out.extend_from_slice(&self.eos_id.to_le_bytes());
+        for &bt in &self.byte_tokens {
+            out.extend_from_slice(&bt.to_le_bytes());
+        }
+        for tok in &self.vocab {
+            let b = tok.as_bytes();
+            let len = b.len().min(u16::MAX as usize);
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            out.extend_from_slice(&b[..len]);
+        }
+        for &(_, l, r, m) in &merges_sorted {
+            out.extend_from_slice(&l.to_le_bytes());
+            out.extend_from_slice(&r.to_le_bytes());
+            out.extend_from_slice(&m.to_le_bytes());
+        }
+        for (s, id) in &self.special_tokens {
+            let b = s.as_bytes();
+            let len = b.len().min(u16::MAX as usize);
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            out.extend_from_slice(&b[..len]);
+        }
+        let flags: u8 = (self.is_gpt2_byte_bpe as u8) | ((self.add_bos_default as u8) << 1);
+        out.push(flags);
+        out
+    }
+
     /// Deserialize `AEGTOK1` binary blob (fast startup on mobile).
     pub fn from_bytes(buf: &[u8]) -> Result<Self, String> {
         if buf.len() < 28 + 256 * 4 || buf[0..8] != TOK_MAGIC {
@@ -230,6 +272,13 @@ impl AegonTokenizer {
             special_tokens.push((s, id));
         }
 
+        let (is_gpt2_byte_bpe, add_bos_default) = if p < buf.len() {
+            let f = buf[p];
+            ((f & 1) != 0, (f & 2) != 0)
+        } else {
+            (false, true)
+        };
+
         Ok(Self {
             vocab,
             token_to_id,
@@ -238,8 +287,8 @@ impl AegonTokenizer {
             byte_tokens,
             bos_id,
             eos_id,
-            is_gpt2_byte_bpe: false,
-            add_bos_default: true,
+            is_gpt2_byte_bpe,
+            add_bos_default,
         })
     }
 

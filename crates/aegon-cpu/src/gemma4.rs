@@ -217,7 +217,8 @@ impl Gemma4CpuSession {
         }
 
         let max_hd = cfg.head_dim.max(cfg.global_head_dim);
-        let max_k = cfg.hidden_size.max(cfg.intermediate_size).max(cfg.num_attention_heads * max_hd);
+        let max_inter = cfg.max_intermediate_size();
+        let max_k = cfg.hidden_size.max(max_inter).max(cfg.num_attention_heads * max_hd);
         let ple_total = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
 
         let n_thr = if num_threads == 0 {
@@ -241,8 +242,8 @@ impl Gemma4CpuSession {
             v_buf: vec![0.0f32; cfg.num_key_value_heads * max_hd],
             attn_out: vec![0.0f32; cfg.num_attention_heads * max_hd],
             o_buf: vec![0.0f32; cfg.hidden_size],
-            gate_buf: vec![0.0f32; cfg.intermediate_size],
-            up_buf: vec![0.0f32; cfg.intermediate_size],
+            gate_buf: vec![0.0f32; max_inter],
+            up_buf: vec![0.0f32; max_inter],
             down_buf: vec![0.0f32; cfg.hidden_size],
             ple_gate_buf: vec![0.0f32; cfg.hidden_size_per_layer_input.max(1)],
             ple_proj_buf: vec![0.0f32; cfg.hidden_size],
@@ -521,7 +522,7 @@ impl Gemma4CpuSession {
                 &mut self.act_sc[..hs / 32],
                 &mut self.act_sum[..hs / 32],
             );
-            let inter = cfg.intermediate_size;
+            let inter = cfg.layer_intermediate_size(l);
             let gate_view = model.weights.matrix(&lw.gate_name)?;
             let up_view = model.weights.matrix(&lw.up_name)?;
             gemv_view_pool(
@@ -531,7 +532,7 @@ impl Gemma4CpuSession {
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
-                &mut self.gate_buf,
+                &mut self.gate_buf[..inter],
             );
             gemv_view_pool(
                 &self.pool,
@@ -540,13 +541,13 @@ impl Gemma4CpuSession {
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
-                &mut self.up_buf,
+                &mut self.up_buf[..inter],
             );
             for i in 0..inter {
                 self.gate_buf[i] = gelu_pytorch_tanh(self.gate_buf[i]) * self.up_buf[i];
             }
             quantize_act_q8_g32(
-                &self.gate_buf,
+                &self.gate_buf[..inter],
                 &mut self.act_q[..inter],
                 &mut self.act_sc[..inter / 32],
                 &mut self.act_sum[..inter / 32],

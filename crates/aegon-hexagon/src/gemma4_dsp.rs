@@ -177,7 +177,10 @@ impl Gemma4HexagonModel {
         let mut slabs = Vec::new();
         let mut start = 0usize;
         while start < cfg.num_hidden_layers {
-            let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+            let mut end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+            if start < first_shared && end > first_shared {
+                end = first_shared;
+            }
             // Pass 1: measure slab size
             let mut cursor = 0u64;
             let mut descs = [LayerDesc::default(); MAX_SLAB_LAYERS];
@@ -238,12 +241,13 @@ impl Gemma4HexagonModel {
                 };
                 let (o_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.o"))?;
                 let o_sc_off = o_qs_off + q4_g32_scales_offset(cfg.hidden_size, q_dim) as u32;
+                let layer_inter = cfg.layer_intermediate_size(l);
                 let (gate_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.gate"))?;
-                let gate_sc_off = gate_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
+                let gate_sc_off = gate_qs_off + q4_g32_scales_offset(layer_inter, cfg.hidden_size) as u32;
                 let (up_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.up"))?;
-                let up_sc_off = up_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
+                let up_sc_off = up_qs_off + q4_g32_scales_offset(layer_inter, cfg.hidden_size) as u32;
                 let (down_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.down"))?;
-                let down_sc_off = down_qs_off + q4_g32_scales_offset(cfg.hidden_size, cfg.intermediate_size) as u32;
+                let down_sc_off = down_qs_off + q4_g32_scales_offset(cfg.hidden_size, layer_inter) as u32;
 
                 let (ple_gate_qs_off, ple_gate_sc_off, ple_proj_qs_off, ple_proj_sc_off) =
                     if cfg.hidden_size_per_layer_input > 0 {
@@ -357,7 +361,7 @@ impl Gemma4HexagonModel {
                 num_layers: (end - start) as u32,
                 pos: 0,
                 hidden_size: cfg.hidden_size as u32,
-                intermediate_size: cfg.intermediate_size as u32,
+                intermediate_size: cfg.layer_intermediate_size(start) as u32,
                 num_heads: cfg.num_attention_heads as u32,
                 num_kv_heads: cfg.num_key_value_heads as u32,
                 ple_dim: cfg.hidden_size_per_layer_input as u32,

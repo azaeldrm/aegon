@@ -83,6 +83,114 @@ impl Qwen4MoeConfig {
     pub fn ple_embed_dim(&self) -> usize {
         (self.ple_ngram_size - 1) * self.ple_heads_per_ngram * self.ple_head_dim
     }
+
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        let rec: Vec<&str> = self.recurrent_layers.iter().map(|&b| if b { "true" } else { "false" }).collect();
+        let ple: Vec<String> = self.ple_layers.iter().map(|x| x.to_string()).collect();
+        let mul: Vec<String> = self.ple_layer_multipliers.iter().map(|x| x.to_string()).collect();
+        let off: Vec<String> = self.ple_head_offsets.iter().map(|x| x.to_string()).collect();
+        let vsz: Vec<String> = self.ple_head_vocab_sizes.iter().map(|x| x.to_string()).collect();
+        let eos: Vec<String> = self.eos_token_ids.iter().map(|x| x.to_string()).collect();
+        format!(
+            concat!(
+                "{{\"vocab_size\":{},\"hidden_size\":{},\"num_hidden_layers\":{},",
+                "\"hc_count\":{},\"hc_lowrank\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},",
+                "\"head_dim\":{},\"rotary_dim\":{},\"rope_theta\":{},\"rms_norm_eps\":{},",
+                "\"recurrent_layers\":[{}],\"indexer_n_heads\":{},\"indexer_head_dim\":{},",
+                "\"indexer_budget\":{},\"indexer_compress_ratio\":{},",
+                "\"ssm_conv_kernel\":{},\"ssm_state_size\":{},\"ssm_num_k_heads\":{},",
+                "\"ssm_num_v_heads\":{},\"ssm_inner_size\":{},\"num_experts\":{},",
+                "\"num_experts_per_tok\":{},\"moe_intermediate_size\":{},\"shared_expert_intermediate_size\":{},",
+                "\"ple_layers\":[{}],\"ple_ngram_size\":{},\"ple_heads_per_ngram\":{},\"ple_head_dim\":{},",
+                "\"ple_conv_kernel\":{},\"ple_eos_token_id\":{},\"ple_layer_multipliers\":[{}],",
+                "\"ple_head_offsets\":[{}],\"ple_head_vocab_sizes\":[{}],\"tie_word_embeddings\":{},",
+                "\"eos_token_ids\":[{}]}}"
+            ),
+            self.vocab_size, self.hidden_size, self.num_hidden_layers,
+            self.hc_count, self.hc_lowrank, self.num_attention_heads, self.num_key_value_heads,
+            self.head_dim, self.rotary_dim, self.rope_theta, self.rms_norm_eps,
+            rec.join(","), self.indexer_n_heads, self.indexer_head_dim,
+            self.indexer_budget, self.indexer_compress_ratio,
+            self.ssm_conv_kernel, self.ssm_state_size, self.ssm_num_k_heads,
+            self.ssm_num_v_heads, self.ssm_inner_size, self.num_experts,
+            self.num_experts_per_tok, self.moe_intermediate_size, self.shared_expert_intermediate_size,
+            ple.join(","), self.ple_ngram_size, self.ple_heads_per_ngram, self.ple_head_dim,
+            self.ple_conv_kernel, self.ple_eos_token_id, mul.join(","),
+            off.join(","), vsz.join(","), self.tie_word_embeddings,
+            eos.join(",")
+        )
+        .into_bytes()
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let root = parse_json(bytes)?;
+        let get_u = |k: &str, def: usize| -> usize {
+            root.get(k).and_then(|v| v.as_usize()).unwrap_or(def)
+        };
+        let get_f = |k: &str, def: f32| -> f32 {
+            root.get(k).and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(def)
+        };
+        let get_u64_arr = |k: &str| -> Vec<u64> {
+            root.get(k)
+                .and_then(|v| v.as_arr())
+                .map(|a| a.iter().filter_map(|x| x.as_u64()).collect())
+                .unwrap_or_default()
+        };
+        let recurrent_layers: Vec<bool> = root
+            .get("recurrent_layers")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().map(|x| x.as_bool().unwrap_or(true)).collect())
+            .unwrap_or_default();
+        let ple_layers: Vec<usize> = root
+            .get("ple_layers")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_usize()).collect())
+            .unwrap_or_default();
+        let eos_token_ids: Vec<u32> = root
+            .get("eos_token_ids")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
+            .filter(|v: &Vec<u32>| !v.is_empty())
+            .unwrap_or_else(|| vec![248044, 248046]);
+        Ok(Self {
+            vocab_size: get_u("vocab_size", 248320),
+            hidden_size: get_u("hidden_size", 2048),
+            num_hidden_layers: get_u("num_hidden_layers", 40),
+            hc_count: get_u("hc_count", 4),
+            hc_lowrank: get_u("hc_lowrank", 128),
+            num_attention_heads: get_u("num_attention_heads", 16),
+            num_key_value_heads: get_u("num_key_value_heads", 2),
+            head_dim: get_u("head_dim", 256),
+            rotary_dim: get_u("rotary_dim", 64),
+            rope_theta: get_f("rope_theta", 10_000_000.0),
+            rms_norm_eps: get_f("rms_norm_eps", 1e-6),
+            recurrent_layers,
+            indexer_n_heads: get_u("indexer_n_heads", 4),
+            indexer_head_dim: get_u("indexer_head_dim", 64),
+            indexer_budget: get_u("indexer_budget", 2048),
+            indexer_compress_ratio: get_u("indexer_compress_ratio", 16),
+            ssm_conv_kernel: get_u("ssm_conv_kernel", 4),
+            ssm_state_size: get_u("ssm_state_size", 128),
+            ssm_num_k_heads: get_u("ssm_num_k_heads", 16),
+            ssm_num_v_heads: get_u("ssm_num_v_heads", 32),
+            ssm_inner_size: get_u("ssm_inner_size", 4096),
+            num_experts: get_u("num_experts", 256),
+            num_experts_per_tok: get_u("num_experts_per_tok", 8),
+            moe_intermediate_size: get_u("moe_intermediate_size", 512),
+            shared_expert_intermediate_size: get_u("shared_expert_intermediate_size", 512),
+            ple_layers,
+            ple_ngram_size: get_u("ple_ngram_size", 3),
+            ple_heads_per_ngram: get_u("ple_heads_per_ngram", 8),
+            ple_head_dim: get_u("ple_head_dim", 64),
+            ple_conv_kernel: get_u("ple_conv_kernel", 4),
+            ple_eos_token_id: get_u("ple_eos_token_id", 248044) as u32,
+            ple_layer_multipliers: get_u64_arr("ple_layer_multipliers"),
+            ple_head_offsets: get_u64_arr("ple_head_offsets"),
+            ple_head_vocab_sizes: get_u64_arr("ple_head_vocab_sizes"),
+            tie_word_embeddings: root.get("tie_word_embeddings").and_then(|v| v.as_bool()).unwrap_or(false),
+            eos_token_ids,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +230,79 @@ impl Qwen35Config {
     pub fn ssm_v_head_dim(&self) -> usize {
         self.ssm_inner_size / self.ssm_num_v_heads
     }
+
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        let eos: Vec<String> = self.eos_token_ids.iter().map(|x| x.to_string()).collect();
+        format!(
+            concat!(
+                "{{\"vocab_size\":{},\"hidden_size\":{},\"intermediate_size\":{},",
+                "\"num_hidden_layers\":{},\"full_attention_interval\":{},",
+                "\"num_attention_heads\":{},\"num_key_value_heads\":{},\"head_dim\":{},",
+                "\"rotary_dim\":{},\"rope_theta\":{},\"rms_norm_eps\":{},",
+                "\"ssm_conv_kernel\":{},\"ssm_state_size\":{},\"ssm_num_k_heads\":{},",
+                "\"ssm_num_v_heads\":{},\"ssm_inner_size\":{},\"tie_word_embeddings\":{},",
+                "\"eos_token_ids\":[{}]}}"
+            ),
+            self.vocab_size,
+            self.hidden_size,
+            self.intermediate_size,
+            self.num_hidden_layers,
+            self.full_attention_interval,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+            self.rotary_dim,
+            self.rope_theta,
+            self.rms_norm_eps,
+            self.ssm_conv_kernel,
+            self.ssm_state_size,
+            self.ssm_num_k_heads,
+            self.ssm_num_v_heads,
+            self.ssm_inner_size,
+            self.tie_word_embeddings,
+            eos.join(",")
+        )
+        .into_bytes()
+    }
+
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let root = parse_json(bytes)?;
+        let get_u = |k: &str, def: usize| -> usize {
+            root.get(k).and_then(|v| v.as_usize()).unwrap_or(def)
+        };
+        let get_f = |k: &str, def: f32| -> f32 {
+            root.get(k).and_then(|v| v.as_f64()).map(|x| x as f32).unwrap_or(def)
+        };
+        let eos_token_ids: Vec<u32> = root
+            .get("eos_token_ids")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
+            .filter(|v: &Vec<u32>| !v.is_empty())
+            .unwrap_or_else(|| vec![248044, 248046]);
+        Ok(Self {
+            vocab_size: get_u("vocab_size", 248320),
+            hidden_size: get_u("hidden_size", 2048),
+            intermediate_size: get_u("intermediate_size", 6144),
+            num_hidden_layers: get_u("num_hidden_layers", 24),
+            full_attention_interval: get_u("full_attention_interval", 4),
+            num_attention_heads: get_u("num_attention_heads", 8),
+            num_key_value_heads: get_u("num_key_value_heads", 2),
+            head_dim: get_u("head_dim", 256),
+            rotary_dim: get_u("rotary_dim", 64),
+            rope_theta: get_f("rope_theta", 10_000_000.0),
+            rms_norm_eps: get_f("rms_norm_eps", 1e-6),
+            ssm_conv_kernel: get_u("ssm_conv_kernel", 4),
+            ssm_state_size: get_u("ssm_state_size", 128),
+            ssm_num_k_heads: get_u("ssm_num_k_heads", 16),
+            ssm_num_v_heads: get_u("ssm_num_v_heads", 16),
+            ssm_inner_size: get_u("ssm_inner_size", 2048),
+            tie_word_embeddings: root
+                .get("tie_word_embeddings")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true),
+            eos_token_ids,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,6 +316,7 @@ pub struct Gemma4Config {
     pub vocab_size: usize,
     pub hidden_size: usize,
     pub intermediate_size: usize,
+    pub use_double_wide_mlp: bool,
     pub num_hidden_layers: usize,
     pub num_attention_heads: usize,
     pub num_key_value_heads: usize,
@@ -201,13 +383,24 @@ impl Gemma4Config {
             .map(|x| x as f32)
             .unwrap_or(0.25);
 
-        let eos_token_id = tc.get("eos_token_id").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-        let eos_token_ids = vec![eos_token_id, 106, 50];
+        let eos_token_ids: Vec<u32> = tc
+            .get("eos_token_ids")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
+            .filter(|v: &Vec<u32>| !v.is_empty())
+            .unwrap_or_else(|| {
+                let eos_token_id = tc.get("eos_token_id").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                vec![eos_token_id, 106, 50]
+            });
 
         Ok(Self {
             vocab_size: get_u("vocab_size", 262144),
             hidden_size: get_u("hidden_size", 2560),
             intermediate_size: get_u("intermediate_size", 10240),
+            use_double_wide_mlp: tc
+                .get("use_double_wide_mlp")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             num_hidden_layers,
             num_attention_heads: get_u("num_attention_heads", 8),
             num_key_value_heads: get_u("num_key_value_heads", 2),
@@ -232,6 +425,54 @@ impl Gemma4Config {
         })
     }
 
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        let lt: Vec<&str> = self
+            .layer_types
+            .iter()
+            .map(|t| match t {
+                LayerType::Full => "\"full_attention\"",
+                LayerType::Sliding => "\"sliding_attention\"",
+            })
+            .collect();
+        let eos: Vec<String> = self.eos_token_ids.iter().map(|x| x.to_string()).collect();
+        format!(
+            concat!(
+                "{{\"vocab_size\":{},\"hidden_size\":{},\"intermediate_size\":{},\"use_double_wide_mlp\":{},",
+                "\"num_hidden_layers\":{},\"num_attention_heads\":{},\"num_key_value_heads\":{},",
+                "\"head_dim\":{},\"global_head_dim\":{},\"sliding_window\":{},",
+                "\"num_kv_shared_layers\":{},\"hidden_size_per_layer_input\":{},",
+                "\"vocab_size_per_layer_input\":{},\"rms_norm_eps\":{},",
+                "\"final_logit_softcapping\":{},\"tie_word_embeddings\":{},",
+                "\"bos_token_id\":{},\"eos_token_ids\":[{}],\"layer_types\":[{}],",
+                "\"rope_parameters\":{{\"sliding_attention\":{{\"rope_theta\":{}}},",
+                "\"full_attention\":{{\"rope_theta\":{},\"partial_rotary_factor\":{}}}}}}}"
+            ),
+            self.vocab_size,
+            self.hidden_size,
+            self.intermediate_size,
+            self.use_double_wide_mlp,
+            self.num_hidden_layers,
+            self.num_attention_heads,
+            self.num_key_value_heads,
+            self.head_dim,
+            self.global_head_dim,
+            self.sliding_window,
+            self.num_kv_shared_layers,
+            self.hidden_size_per_layer_input,
+            self.vocab_size_per_layer_input,
+            self.rms_norm_eps,
+            self.final_logit_softcapping,
+            self.tie_word_embeddings,
+            self.bos_token_id,
+            eos.join(","),
+            lt.join(","),
+            self.rope_theta_sliding,
+            self.rope_theta_full,
+            self.partial_rotary_factor_full,
+        )
+        .into_bytes()
+    }
+
     #[inline]
     pub fn first_kv_shared_layer(&self) -> usize {
         self.num_hidden_layers - self.num_kv_shared_layers
@@ -240,6 +481,24 @@ impl Gemma4Config {
     #[inline]
     pub fn is_kv_shared(&self, layer: usize) -> bool {
         layer >= self.first_kv_shared_layer()
+    }
+
+    #[inline]
+    pub fn layer_intermediate_size(&self, layer: usize) -> usize {
+        if self.use_double_wide_mlp && self.is_kv_shared(layer) {
+            self.intermediate_size * 2
+        } else {
+            self.intermediate_size
+        }
+    }
+
+    #[inline]
+    pub fn max_intermediate_size(&self) -> usize {
+        if self.use_double_wide_mlp && self.num_kv_shared_layers > 0 {
+            self.intermediate_size * 2
+        } else {
+            self.intermediate_size
+        }
     }
 
     #[inline]

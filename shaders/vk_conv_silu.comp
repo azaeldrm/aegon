@@ -1,6 +1,7 @@
 #version 450
 
-// Causal depthwise Conv1D (kernel = 4) + SiLU + state history shift for Gated DeltaNet.
+// Batched causal depthwise Conv1D (kernel = 4) + SiLU + register-resident history shift!
+// Processes `batch` tokens in ONE dispatch (zero inter-token GPU barriers, 1x state read/write).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer InBuf    { float qkv_in[]; };
@@ -14,6 +15,7 @@ layout(push_constant) uniform Push {
     uint w_off;
     uint hist_off;
     uint out_off;
+    uint batch;
 } pc;
 
 void main() {
@@ -24,15 +26,24 @@ void main() {
     float h0 = conv_hist[pc.hist_off + 0u * d + c];
     float h1 = conv_hist[pc.hist_off + 1u * d + c];
     float h2 = conv_hist[pc.hist_off + 2u * d + c];
-    float cur = qkv_in[pc.in_off + c];
 
     uint wb = pc.w_off + c * 4u;
-    float sum = conv_w[wb + 0u] * h0 + conv_w[wb + 1u] * h1
-              + conv_w[wb + 2u] * h2 + conv_w[wb + 3u] * cur;
-    float sig = 1.0 / (1.0 + exp(-clamp(sum, -20.0, 20.0)));
-    conv_out[pc.out_off + c] = sum * sig;
+    float w0 = conv_w[wb + 0u];
+    float w1 = conv_w[wb + 1u];
+    float w2 = conv_w[wb + 2u];
+    float w3 = conv_w[wb + 3u];
 
-    conv_hist[pc.hist_off + 0u * d + c] = h1;
-    conv_hist[pc.hist_off + 1u * d + c] = h2;
-    conv_hist[pc.hist_off + 2u * d + c] = cur;
+    for (uint t = 0u; t < pc.batch; t++) {
+        float cur = qkv_in[pc.in_off + t * d + c];
+        float sum = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        float sig = 1.0 / (1.0 + exp(-clamp(sum, -20.0, 20.0)));
+        conv_out[pc.out_off + t * d + c] = sum * sig;
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+
+    conv_hist[pc.hist_off + 0u * d + c] = h0;
+    conv_hist[pc.hist_off + 1u * d + c] = h1;
+    conv_hist[pc.hist_off + 2u * d + c] = h2;
 }

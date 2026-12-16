@@ -12,7 +12,7 @@ use std::sync::Arc;
 use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::format::align_up;
 use aegon_core::gguf::GgmlType;
-use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::quant::{q2_g32_scales_offset, q2_g32_total_bytes, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
@@ -20,7 +20,7 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, LmHeadChunk,
-    Q2kGemvPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, RmsNormPush, SlabBuilder,
+    Q2g32GemvPush, Q2kGemvPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, RmsNormPush, SlabBuilder,
     build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
@@ -128,6 +128,7 @@ struct PleLayerWeights {
 }
 
 struct ExpertNames {
+    is_aegon_q2g32: bool,
     gate: String,
     up: String,
     down: String,
@@ -137,6 +138,8 @@ struct ExpertNames {
     gate_bytes: usize,
     up_bytes: usize,
     down_bytes: usize,
+    gate_sc_off: usize,
+    down_sc_off: usize,
 }
 
 struct VkExpertSlot {
@@ -303,22 +306,34 @@ impl VkExpertLruCache {
                 out_copies.push((soff, dst_slab, dst_off));
                 unsafe { self.staging.mapped.add(soff) }
             };
-            let g_src = match weights.expert_matrix(&en.gate, eid)? {
-                TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
-                _ => return Err(format!("expected GGUF tensor for {}", en.gate)),
+            let (g_src, u_src, d_src) = if en.is_aegon_q2g32 {
+                let blob = weights.aegon_q2g32_expert(layer, eid)?;
+                // Single contiguous UFS 4.0 read per expert (1 seek instead of 3!)
+                madvise_willneed(blob.as_ptr(), blob.len());
+                (
+                    blob.as_ptr(),
+                    unsafe { blob.as_ptr().add(g_len) },
+                    unsafe { blob.as_ptr().add(g_len + u_len) },
+                )
+            } else {
+                let gs = match weights.expert_matrix(&en.gate, eid)? {
+                    TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
+                    _ => return Err(format!("expected GGUF tensor for {}", en.gate)),
+                };
+                let us = match weights.expert_matrix(&en.up, eid)? {
+                    TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
+                    _ => return Err(format!("expected GGUF tensor for {}", en.up)),
+                };
+                let ds = match weights.expert_matrix(&en.down, eid)? {
+                    TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
+                    _ => return Err(format!("expected GGUF tensor for {}", en.down)),
+                };
+                // Trigger high-QD async UFS/NVMe readahead across ALL missed experts before touching pages!
+                madvise_willneed(gs, g_len);
+                madvise_willneed(us, u_len);
+                madvise_willneed(ds, d_len);
+                (gs, us, ds)
             };
-            let u_src = match weights.expert_matrix(&en.up, eid)? {
-                TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
-                _ => return Err(format!("expected GGUF tensor for {}", en.up)),
-            };
-            let d_src = match weights.expert_matrix(&en.down, eid)? {
-                TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
-                _ => return Err(format!("expected GGUF tensor for {}", en.down)),
-            };
-            // Trigger high-QD async UFS/NVMe readahead across ALL missed experts before touching pages!
-            madvise_willneed(g_src, g_len);
-            madvise_willneed(u_src, u_len);
-            madvise_willneed(d_src, d_len);
             jobs[n_jobs] = MissJob {
                 dst: write_ptr as usize,
                 g_src: g_src as usize,
@@ -517,34 +532,60 @@ impl Qwen4MoeVulkanModel {
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
-                let inspect_exp = |name: &str| -> Result<(GgmlType, usize), String> {
-                    match weights.expert_matrix(name, 0)? {
-                        TensorView::Gguf { ggml_type, bytes, .. }
-                            if ggml_type == GgmlType::Q2K || ggml_type == GgmlType::Q4K =>
-                        {
-                            Ok((ggml_type, bytes.len()))
+                if weights.has_tensor(&format!("{p}.exps_q2g32")) {
+                    let g_bytes = q2_g32_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
+                    let u_bytes = g_bytes;
+                    let d_bytes = q2_g32_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
+                    let g_sc_off = q2_g32_scales_offset(cfg.moe_intermediate_size, cfg.hidden_size);
+                    let d_sc_off = q2_g32_scales_offset(cfg.hidden_size, cfg.moe_intermediate_size);
+                    max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
+                    expert_names.push(ExpertNames {
+                        is_aegon_q2g32: true,
+                        gate: g_name,
+                        up: u_name,
+                        down: d_name,
+                        gate_ty: GgmlType::Q2K,
+                        up_ty: GgmlType::Q2K,
+                        down_ty: GgmlType::Q2K,
+                        gate_bytes: g_bytes,
+                        up_bytes: u_bytes,
+                        down_bytes: d_bytes,
+                        gate_sc_off: g_sc_off,
+                        down_sc_off: d_sc_off,
+                    });
+                } else {
+                    let inspect_exp = |name: &str| -> Result<(GgmlType, usize), String> {
+                        match weights.expert_matrix(name, 0)? {
+                            TensorView::Gguf { ggml_type, bytes, .. }
+                                if ggml_type == GgmlType::Q2K || ggml_type == GgmlType::Q4K =>
+                            {
+                                Ok((ggml_type, bytes.len()))
+                            }
+                            TensorView::Gguf { ggml_type, .. } => {
+                                Err(format!("Vulkan Qwen4 MoE unsupported expert quant {ggml_type:?} in {name}"))
+                            }
+                            _ => Err(format!("expected GGUF tensor for {name}")),
                         }
-                        TensorView::Gguf { ggml_type, .. } => {
-                            Err(format!("Vulkan Qwen4 MoE unsupported expert quant {ggml_type:?} in {name}"))
-                        }
-                        _ => Err(format!("expected GGUF tensor for {name}")),
-                    }
-                };
-                let (gate_ty, gate_bytes) = inspect_exp(&g_name)?;
-                let (up_ty, up_bytes) = inspect_exp(&u_name)?;
-                let (down_ty, down_bytes) = inspect_exp(&d_name)?;
-                max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
-                expert_names.push(ExpertNames {
-                    gate: g_name,
-                    up: u_name,
-                    down: d_name,
-                    gate_ty,
-                    up_ty,
-                    down_ty,
-                    gate_bytes,
-                    up_bytes,
-                    down_bytes,
-                });
+                    };
+                    let (gate_ty, gate_bytes) = inspect_exp(&g_name)?;
+                    let (up_ty, up_bytes) = inspect_exp(&u_name)?;
+                    let (down_ty, down_bytes) = inspect_exp(&d_name)?;
+                    max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
+                    expert_names.push(ExpertNames {
+                        is_aegon_q2g32: false,
+                        gate: g_name,
+                        up: u_name,
+                        down: d_name,
+                        gate_ty,
+                        up_ty,
+                        down_ty,
+                        gate_bytes,
+                        up_bytes,
+                        down_bytes,
+                        gate_sc_off: 0,
+                        down_sc_off: 0,
+                    });
+                }
                 if cfg.has_ple(l) {
                     ple_weights.push(Some(PleLayerWeights {
                         key_proj: format!("{p}.ple_key.weight"),
@@ -963,6 +1004,7 @@ impl Qwen4MoeVulkanSession {
                         w_off: *ssm_conv1d_f32,
                         hist_off: *state_conv_f32,
                         out_off: self.off_conv,
+                        batch: 1,
                     },
                     (qkv_dim + 63) / 64, 1, 1,
                 )?;
@@ -989,6 +1031,10 @@ impl Qwen4MoeVulkanSession {
                         y_off: self.off_attn_out,
                         use_sigmoid_gate: 1,
                         eps,
+                        batch: 1,
+                        qkv_stride: 0,
+                        z_stride: 0,
+                        ab_stride: 0,
                     },
                     n_vh, 1, 1,
                 )?;
@@ -1231,15 +1277,23 @@ impl Qwen4MoeVulkanSession {
             let gh = h_per + h;
             rows[gh] = ((mix_tri % cfg.ple_head_vocab_sizes[gh]) + cfg.ple_head_offsets[gh]) as usize;
         }
-        if let Ok(TensorView::Gguf { ggml_type, bytes, rows: n_rows, cols }) =
-            model.weights.matrix("per_layer_token_embd.weight")
-        {
-            if let Ok(stride) = ggml_type.row_bytes(cols) {
+        match model.weights.matrix("per_layer_token_embd.weight") {
+            Ok(TensorView::Gguf { ggml_type, bytes, rows: n_rows, cols }) => {
+                if let Ok(stride) = ggml_type.row_bytes(cols) {
+                    for gh in 0..(2 * h_per) {
+                        let r = rows[gh].min(n_rows - 1);
+                        madvise_willneed(unsafe { bytes.as_ptr().add(r * stride) }, stride);
+                    }
+                }
+            }
+            Ok(TensorView::AegonQ4RowPacked { bytes, rows: n_rows, cols }) => {
+                let stride = aegon_core::quant::q4_row_stride_bytes(cols);
                 for gh in 0..(2 * h_per) {
                     let r = rows[gh].min(n_rows - 1);
                     madvise_willneed(unsafe { bytes.as_ptr().add(r * stride) }, stride);
                 }
             }
+            _ => {}
         }
         for gh in 0..(2 * h_per) {
             model.weights.lookup_row_f32(
@@ -1412,7 +1466,7 @@ impl Qwen4MoeVulkanSession {
             }
             vk.barrier_transfer();
 
-            // Run ALL top_k Q2_K / Q4_K experts in parallel (4 barriers total instead of 34!)
+            // Run ALL top_k experts in parallel (4 barriers total instead of 34!)
             let en = &model.expert_names[l];
             let gate_words = (en.gate_bytes / 4) as u32;
             let up_words = (en.up_bytes / 4) as u32;
@@ -1426,24 +1480,48 @@ impl Qwen4MoeVulkanSession {
                 let eslab = &self.expert_cache.slabs[slab_idx];
                 let base_w = (byte_off / 4) as u32;
                 let k_off = (k as u32) * moe_inter;
-                vk.dispatch(
-                    p_gate,
-                    &[eslab, &self.act_buf, &self.act_buf],
-                    &Q2kGemvPush {
-                        rows: moe_inter, cols: hs as u32,
-                        w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
-                    },
-                    (moe_inter + 3) / 4, 1, 1,
-                )?;
-                vk.dispatch(
-                    p_up,
-                    &[eslab, &self.act_buf, &self.act_buf],
-                    &Q2kGemvPush {
-                        rows: moe_inter, cols: hs as u32,
-                        w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
-                    },
-                    (moe_inter + 3) / 4, 1, 1,
-                )?;
+                if en.is_aegon_q2g32 {
+                    let g_sc_w = (en.gate_sc_off / 4) as u32;
+                    vk.dispatch(
+                        &vk.p_q2g32_gemv,
+                        &[eslab, &self.act_buf, &self.act_buf],
+                        &Q2g32GemvPush {
+                            rows: moe_inter, cols: hs as u32,
+                            qs_word_off: base_w, sc_word_off: base_w + g_sc_w,
+                            x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
+                        },
+                        (moe_inter + 3) / 4, 1, 1,
+                    )?;
+                    vk.dispatch(
+                        &vk.p_q2g32_gemv,
+                        &[eslab, &self.act_buf, &self.act_buf],
+                        &Q2g32GemvPush {
+                            rows: moe_inter, cols: hs as u32,
+                            qs_word_off: base_w + gate_words, sc_word_off: base_w + gate_words + g_sc_w,
+                            x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
+                        },
+                        (moe_inter + 3) / 4, 1, 1,
+                    )?;
+                } else {
+                    vk.dispatch(
+                        p_gate,
+                        &[eslab, &self.act_buf, &self.act_buf],
+                        &Q2kGemvPush {
+                            rows: moe_inter, cols: hs as u32,
+                            w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
+                        },
+                        (moe_inter + 3) / 4, 1, 1,
+                    )?;
+                    vk.dispatch(
+                        p_up,
+                        &[eslab, &self.act_buf, &self.act_buf],
+                        &Q2kGemvPush {
+                            rows: moe_inter, cols: hs as u32,
+                            w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
+                        },
+                        (moe_inter + 3) / 4, 1, 1,
+                    )?;
+                }
             }
             vk.barrier();
 
@@ -1462,18 +1540,35 @@ impl Qwen4MoeVulkanSession {
                 let (slab_idx, byte_off) = exp_locs[k];
                 let eslab = &self.expert_cache.slabs[slab_idx];
                 let base_w = (byte_off / 4) as u32;
-                vk.dispatch(
-                    p_down,
-                    &[eslab, &self.act_buf, &self.act_buf],
-                    &Q2kGemvPush {
-                        rows: hs as u32, cols: moe_inter,
-                        w_word_off: base_w + gate_words + up_words,
-                        x_f32_off: self.off_exp_act + (k as u32) * moe_inter,
-                        y_f32_off: self.off_exp_down + (k as u32) * (hs as u32),
-                        alpha: 1.0,
-                    },
-                    (hs as u32 + 3) / 4, 1, 1,
-                )?;
+                if en.is_aegon_q2g32 {
+                    let d_sc_w = (en.down_sc_off / 4) as u32;
+                    let d_base = base_w + gate_words + up_words;
+                    vk.dispatch(
+                        &vk.p_q2g32_gemv,
+                        &[eslab, &self.act_buf, &self.act_buf],
+                        &Q2g32GemvPush {
+                            rows: hs as u32, cols: moe_inter,
+                            qs_word_off: d_base, sc_word_off: d_base + d_sc_w,
+                            x_vec4_off: (self.off_exp_act + (k as u32) * moe_inter) / 4,
+                            y_f32_off: self.off_exp_down + (k as u32) * (hs as u32),
+                            alpha: 1.0,
+                        },
+                        (hs as u32 + 3) / 4, 1, 1,
+                    )?;
+                } else {
+                    vk.dispatch(
+                        p_down,
+                        &[eslab, &self.act_buf, &self.act_buf],
+                        &Q2kGemvPush {
+                            rows: hs as u32, cols: moe_inter,
+                            w_word_off: base_w + gate_words + up_words,
+                            x_f32_off: self.off_exp_act + (k as u32) * moe_inter,
+                            y_f32_off: self.off_exp_down + (k as u32) * (hs as u32),
+                            alpha: 1.0,
+                        },
+                        (hs as u32 + 3) / 4, 1, 1,
+                    )?;
+                }
             }
             vk.barrier();
 

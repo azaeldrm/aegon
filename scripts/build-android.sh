@@ -25,11 +25,12 @@ echo "=== Cross-compiling Rust libaegon.so & tools (aarch64-linux-android) ==="
 "${HOME}/.cargo/bin/cargo" build --locked \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   --target aarch64-linux-android \
-  --release -p aegon-abi -p aegon-hexagon \
+  --release -p aegon-core -p aegon-abi -p aegon-hexagon \
   --target-dir "${TARGET_DIR}"
 
 cp "${TARGET_DIR}/aarch64-linux-android/release/libaegon.so" "${OUT_DIR}/"
 cp "${TARGET_DIR}/aarch64-linux-android/release/aegon-cli" "${OUT_DIR}/"
+cp "${TARGET_DIR}/aarch64-linux-android/release/aegon_pack" "${OUT_DIR}/aegon-pack"
 cp "${TARGET_DIR}/aarch64-linux-android/release/hvx_gemv_bench" "${OUT_DIR}/"
 cp "${ROOT_DIR}/include/aegon.h" "${OUT_DIR}/"
 
