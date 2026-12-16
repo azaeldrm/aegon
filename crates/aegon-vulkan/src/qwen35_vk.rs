@@ -15,7 +15,7 @@ use crate::ops::{
 };
 use crate::vk::{VkBuf, VkContext};
 
-const PREFILL_BATCH: usize = 16;
+const PREFILL_BATCH: usize = 32;
 
 enum VkLayerSpec {
     DeltaNet {
@@ -421,13 +421,11 @@ impl Qwen35VulkanSession {
         let mut dn_idx = 0usize;
         for layer in &m.layers {
             let slab = &m.slabs[layer.slab_idx];
-            for t in 0..b_u {
-                vk.dispatch(
-                    &vk.p_rmsnorm, &[batch_act, slab, batch_act],
-                    &RmsNormPush { group_size: hs_u, x_off: b_h + t * hs_u, w_off: layer.attn_norm_f32, y_off: b_norm + t * hs_u, eps },
-                    1, 1, 1,
-                )?;
-            }
+            vk.dispatch(
+                &vk.p_rmsnorm, &[batch_act, slab, batch_act],
+                &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: layer.attn_norm_f32 | 0x8000_0000, y_off: b_norm, eps },
+                b_u, 1, 1,
+            )?;
             vk.barrier();
 
             match &layer.spec {
@@ -439,12 +437,12 @@ impl Qwen35VulkanSession {
                     vk.dispatch(
                         &vk.p_q4_gemm, &[slab, batch_act, batch_act],
                         &Q4GemmPush { rows: qkv.rows, cols: qkv.cols, qs_word_off: qkv.qs_word_off, sc_word_off: qkv.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_qkv, batch: b_u, y_row_stride: qkv.rows },
-                        qkv.rows, 1, 1,
+                        (qkv.rows + 3) / 4, 1, 1,
                     )?;
                     vk.dispatch(
                         &vk.p_q4_gemm, &[slab, batch_act, batch_act],
                         &Q4GemmPush { rows: gate.rows, cols: gate.cols, qs_word_off: gate.qs_word_off, sc_word_off: gate.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_z, batch: b_u, y_row_stride: gate.rows },
-                        gate.rows, 1, 1,
+                        (gate.rows + 3) / 4, 1, 1,
                     )?;
                     for t in 0..b_u {
                         vk.dispatch(&vk.p_f32_gemv, &[slab, batch_act, batch_act], &F32GemvPush { rows: n_vh, cols: hs_u, w_vec4_off: *ssm_alpha_vec4, x_vec4_off: (b_norm + t * hs_u) / 4, y_f32_off: b_alpha + t * n_vh }, n_vh, 1, 1)?;
@@ -477,15 +475,15 @@ impl Qwen35VulkanSession {
                     vk.dispatch(
                         &vk.p_q4_gemm, &[slab, batch_act, batch_act],
                         &Q4GemmPush { rows: ssm_out.rows, cols: ssm_out.cols, qs_word_off: ssm_out.qs_word_off, sc_word_off: ssm_out.sc_word_off, x_vec4_off: b_attn / 4, y_f32_off: b_o, batch: b_u, y_row_stride: ssm_out.rows },
-                        ssm_out.rows, 1, 1,
+                        (ssm_out.rows + 3) / 4, 1, 1,
                     )?;
                     vk.barrier();
                 }
                 VkLayerSpec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_buf_idx, kv_k_f32, kv_v_f32 } => {
                     let kvb = &self.kv_bufs[*kv_buf_idx];
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: q.rows, cols: q.cols, qs_word_off: q.qs_word_off, sc_word_off: q.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_qkv, batch: b_u, y_row_stride: q.rows }, q.rows, 1, 1)?;
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: k.rows, cols: k.cols, qs_word_off: k.qs_word_off, sc_word_off: k.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_k, batch: b_u, y_row_stride: k.rows }, k.rows, 1, 1)?;
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: v.rows, cols: v.cols, qs_word_off: v.qs_word_off, sc_word_off: v.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_v, batch: b_u, y_row_stride: v.rows }, v.rows, 1, 1)?;
+                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: q.rows, cols: q.cols, qs_word_off: q.qs_word_off, sc_word_off: q.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_qkv, batch: b_u, y_row_stride: q.rows }, (q.rows + 3) / 4, 1, 1)?;
+                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: k.rows, cols: k.cols, qs_word_off: k.qs_word_off, sc_word_off: k.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_k, batch: b_u, y_row_stride: k.rows }, (k.rows + 3) / 4, 1, 1)?;
+                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: v.rows, cols: v.cols, qs_word_off: v.qs_word_off, sc_word_off: v.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_v, batch: b_u, y_row_stride: v.rows }, (v.rows + 3) / 4, 1, 1)?;
                     vk.barrier();
                     for t in 0..b_u {
                         let p_cur = pos0 as u32 + t;
@@ -497,32 +495,28 @@ impl Qwen35VulkanSession {
                         vk.dispatch(&vk.p_attn, &[batch_act, kvb, kvb, batch_act, batch_act], &AttnPush { n_heads: cfg.num_attention_heads as u32, n_kv: cfg.num_key_value_heads as u32, hd: cfg.head_dim as u32, kv_stride: kv_u, kv_cap: self.max_ctx as u32, is_sliding: 0, start_pos: 0, seq_len: p_cur + 1, q_off: b_conv + t * q_u, k_off: *kv_k_f32, v_off: *kv_v_f32, gate_off: b_z + t * q_u, out_off: b_attn + t * q_u, scale: 1.0 / (cfg.head_dim as f32).sqrt() }, cfg.num_attention_heads as u32, 1, 1)?;
                     }
                     vk.barrier();
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: o.rows, cols: o.cols, qs_word_off: o.qs_word_off, sc_word_off: o.sc_word_off, x_vec4_off: b_attn / 4, y_f32_off: b_o, batch: b_u, y_row_stride: o.rows }, o.rows, 1, 1)?;
+                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: o.rows, cols: o.cols, qs_word_off: o.qs_word_off, sc_word_off: o.sc_word_off, x_vec4_off: b_attn / 4, y_f32_off: b_o, batch: b_u, y_row_stride: o.rows }, (o.rows + 3) / 4, 1, 1)?;
                     vk.barrier();
                 }
             }
 
             vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: b_u * hs_u, a_off: b_h, b_off: b_o, d_off: b_h, mode: 2, alpha: 1.0 }, (b_u * hs_u + 63) / 64, 1, 1)?;
             vk.barrier();
-            for t in 0..b_u {
-                vk.dispatch(&vk.p_rmsnorm, &[batch_act, slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h + t * hs_u, w_off: layer.post_attn_norm_f32, y_off: b_norm + t * hs_u, eps }, 1, 1, 1)?;
-            }
+            vk.dispatch(&vk.p_rmsnorm, &[batch_act, slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: layer.post_attn_norm_f32 | 0x8000_0000, y_off: b_norm, eps }, b_u, 1, 1)?;
             vk.barrier();
-            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_gate.rows, cols: layer.ffn_gate.cols, qs_word_off: layer.ffn_gate.qs_word_off, sc_word_off: layer.ffn_gate.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_gate, batch: b_u, y_row_stride: layer.ffn_gate.rows }, layer.ffn_gate.rows, 1, 1)?;
-            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_up.rows, cols: layer.ffn_up.cols, qs_word_off: layer.ffn_up.qs_word_off, sc_word_off: layer.ffn_up.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_up, batch: b_u, y_row_stride: layer.ffn_up.rows }, layer.ffn_up.rows, 1, 1)?;
+            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_gate.rows, cols: layer.ffn_gate.cols, qs_word_off: layer.ffn_gate.qs_word_off, sc_word_off: layer.ffn_gate.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_gate, batch: b_u, y_row_stride: layer.ffn_gate.rows }, (layer.ffn_gate.rows + 3) / 4, 1, 1)?;
+            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_up.rows, cols: layer.ffn_up.cols, qs_word_off: layer.ffn_up.qs_word_off, sc_word_off: layer.ffn_up.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_up, batch: b_u, y_row_stride: layer.ffn_up.rows }, (layer.ffn_up.rows + 3) / 4, 1, 1)?;
             vk.barrier();
             vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: b_u * inter_u, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0 }, (b_u * inter_u + 63) / 64, 1, 1)?;
             vk.barrier();
-            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_down.rows, cols: layer.ffn_down.cols, qs_word_off: layer.ffn_down.qs_word_off, sc_word_off: layer.ffn_down.sc_word_off, x_vec4_off: b_act / 4, y_f32_off: b_o, batch: b_u, y_row_stride: layer.ffn_down.rows }, layer.ffn_down.rows, 1, 1)?;
+            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_down.rows, cols: layer.ffn_down.cols, qs_word_off: layer.ffn_down.qs_word_off, sc_word_off: layer.ffn_down.sc_word_off, x_vec4_off: b_act / 4, y_f32_off: b_o, batch: b_u, y_row_stride: layer.ffn_down.rows }, (layer.ffn_down.rows + 3) / 4, 1, 1)?;
             vk.barrier();
             vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: b_u * hs_u, a_off: b_h, b_off: b_o, d_off: b_h, mode: 2, alpha: 1.0 }, (b_u * hs_u + 63) / 64, 1, 1)?;
             vk.barrier();
         }
 
         // Final norm + batched lm_head GEMM for ALL b verified tokens across row chunks (each <= 112 MiB)
-        for t in 0..b_u {
-            vk.dispatch(&vk.p_rmsnorm, &[batch_act, &m.final_norm_slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h + t * hs_u, w_off: m.final_norm_f32, y_off: b_norm + t * hs_u, eps }, 1, 1, 1)?;
-        }
+        vk.dispatch(&vk.p_rmsnorm, &[batch_act, &m.final_norm_slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: m.final_norm_f32 | 0x8000_0000, y_off: b_norm, eps }, b_u, 1, 1)?;
         vk.barrier();
         for chunk in &m.lm_chunks {
             vk.dispatch(
@@ -534,7 +528,7 @@ impl Qwen35VulkanSession {
                     x_vec4_off: b_norm / 4, y_f32_off: logits_io_f32 + chunk.row_start,
                     batch: b_u, y_row_stride: cfg.vocab_size as u32,
                 },
-                chunk.mat.rows.min(65535), 1, 1,
+                ((chunk.mat.rows + 3) / 4).min(65535), 1, 1,
             )?;
         }
 
@@ -671,21 +665,19 @@ impl Qwen35VulkanSession {
                 for layer in &m.layers {
                     let slab = &m.slabs[layer.slab_idx];
 
-                    // Batched RMSNorm across B tokens
-                    for t in 0..b_u {
-                        vk.dispatch(
-                            &vk.p_rmsnorm,
-                            &[&batch_act, slab, &batch_act],
-                            &RmsNormPush {
-                                group_size: hs_u,
-                                x_off: b_h + t * hs_u,
-                                w_off: layer.attn_norm_f32,
-                                y_off: b_norm + t * hs_u,
-                                eps,
-                            },
-                            1, 1, 1,
-                        )?;
-                    }
+                    // Batched RMSNorm across ALL B tokens in ONE single broadcast dispatch!
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: hs_u,
+                            x_off: b_h,
+                            w_off: layer.attn_norm_f32 | 0x8000_0000,
+                            y_off: b_norm,
+                            eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
                     vk.barrier();
 
                     match &layer.spec {
@@ -694,7 +686,7 @@ impl Qwen35VulkanSession {
                             ssm_alpha_vec4, ssm_beta_vec4, ssm_conv1d_f32, ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32,
                             state_conv_f32, state_s_f32,
                         } => {
-                            // Batched Q4 GEMM for qkv and gate (4x weight reuse across prompt tokens!)
+                            // Batched 2x4 tiled Q4 GEMM for qkv and gate
                             vk.dispatch(
                                 &vk.p_q4_gemm,
                                 &[slab, &batch_act, &batch_act],
@@ -704,7 +696,7 @@ impl Qwen35VulkanSession {
                                     x_vec4_off: b_norm / 4, y_f32_off: b_qkv,
                                     batch: b_u, y_row_stride: qkv.rows,
                                 },
-                                qkv.rows, gy, 1,
+                                (qkv.rows + 3) / 4, gy, 1,
                             )?;
                             vk.dispatch(
                                 &vk.p_q4_gemm,
@@ -715,7 +707,7 @@ impl Qwen35VulkanSession {
                                     x_vec4_off: b_norm / 4, y_f32_off: b_z,
                                     batch: b_u, y_row_stride: gate.rows,
                                 },
-                                gate.rows, gy, 1,
+                                (gate.rows + 3) / 4, gy, 1,
                             )?;
                             for t in 0..b_u {
                                 vk.dispatch(
@@ -795,7 +787,7 @@ impl Qwen35VulkanSession {
                                     x_vec4_off: b_attn / 4, y_f32_off: b_o,
                                     batch: b_u, y_row_stride: ssm_out.rows,
                                 },
-                                ssm_out.rows, gy, 1,
+                                (ssm_out.rows + 3) / 4, gy, 1,
                             )?;
                             vk.barrier();
                         }
@@ -810,7 +802,7 @@ impl Qwen35VulkanSession {
                                     x_vec4_off: b_norm / 4, y_f32_off: b_qkv,
                                     batch: b_u, y_row_stride: q.rows,
                                 },
-                                q.rows, gy, 1,
+                                (q.rows + 3) / 4, gy, 1,
                             )?;
                             vk.dispatch(
                                 &vk.p_q4_gemm,
@@ -821,7 +813,7 @@ impl Qwen35VulkanSession {
                                     x_vec4_off: b_norm / 4, y_f32_off: b_k,
                                     batch: b_u, y_row_stride: k.rows,
                                 },
-                                k.rows, gy, 1,
+                                (k.rows + 3) / 4, gy, 1,
                             )?;
                             vk.dispatch(
                                 &vk.p_q4_gemm,
@@ -832,7 +824,7 @@ impl Qwen35VulkanSession {
                                     x_vec4_off: b_norm / 4, y_f32_off: b_v,
                                     batch: b_u, y_row_stride: v.rows,
                                 },
-                                v.rows, gy, 1,
+                                (v.rows + 3) / 4, gy, 1,
                             )?;
                             vk.barrier();
 
@@ -904,7 +896,7 @@ impl Qwen35VulkanSession {
                                     x_vec4_off: b_attn / 4, y_f32_off: b_o,
                                     batch: b_u, y_row_stride: o.rows,
                                 },
-                                o.rows, gy, 1,
+                                (o.rows + 3) / 4, gy, 1,
                             )?;
                             vk.barrier();
                         }
@@ -919,21 +911,19 @@ impl Qwen35VulkanSession {
                     )?;
                     vk.barrier();
 
-                    // Batched post-attention RMSNorm + SwiGLU MLP GEMM
-                    for t in 0..b_u {
-                        vk.dispatch(
-                            &vk.p_rmsnorm,
-                            &[&batch_act, slab, &batch_act],
-                            &RmsNormPush {
-                                group_size: hs_u,
-                                x_off: b_h + t * hs_u,
-                                w_off: layer.post_attn_norm_f32,
-                                y_off: b_norm + t * hs_u,
-                                eps,
-                            },
-                            1, 1, 1,
-                        )?;
-                    }
+                    // Batched post-attention RMSNorm (single broadcast dispatch!) + SwiGLU MLP GEMM
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: hs_u,
+                            x_off: b_h,
+                            w_off: layer.post_attn_norm_f32 | 0x8000_0000,
+                            y_off: b_norm,
+                            eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
                     vk.barrier();
 
                     vk.dispatch(
@@ -945,7 +935,7 @@ impl Qwen35VulkanSession {
                             x_vec4_off: b_norm / 4, y_f32_off: b_gate,
                             batch: b_u, y_row_stride: layer.ffn_gate.rows,
                         },
-                        layer.ffn_gate.rows, gy, 1,
+                        (layer.ffn_gate.rows + 3) / 4, gy, 1,
                     )?;
                     vk.dispatch(
                         &vk.p_q4_gemm,
@@ -956,7 +946,7 @@ impl Qwen35VulkanSession {
                             x_vec4_off: b_norm / 4, y_f32_off: b_up,
                             batch: b_u, y_row_stride: layer.ffn_up.rows,
                         },
-                        layer.ffn_up.rows, gy, 1,
+                        (layer.ffn_up.rows + 3) / 4, gy, 1,
                     )?;
                     vk.barrier();
 
@@ -977,7 +967,7 @@ impl Qwen35VulkanSession {
                             x_vec4_off: b_act / 4, y_f32_off: b_o,
                             batch: b_u, y_row_stride: layer.ffn_down.rows,
                         },
-                        layer.ffn_down.rows, gy, 1,
+                        (layer.ffn_down.rows + 3) / 4, gy, 1,
                     )?;
                     vk.barrier();
 

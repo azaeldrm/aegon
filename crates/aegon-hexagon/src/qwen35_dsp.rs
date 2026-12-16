@@ -513,6 +513,167 @@ impl Qwen35HexagonSession {
         let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
     }
 
+    /// Batched 4-HVX INT8 `vrmpybusv` prefill (`B = 8` tokens per slab pass via DSP Method 12).
+    /// Streams every Q4 weight matrix from LPDDR5X ONCE per 8 prompt tokens!
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if tokens.len() <= 1 {
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.forward_token(tok, i + 1 == tokens.len())?;
+            }
+            return Ok(());
+        }
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        const PREFILL_B: usize = 8;
+
+        let mut h_in_b = vec![0.0f32; PREFILL_B * hs];
+        let mut h_out_b = vec![0.0f32; PREFILL_B * hs];
+        let mut aux_b = vec![0.0f32; PREFILL_B * 128];
+        let mut dummy_in = 0u32;
+        let mut dummy_out = 0u32;
+        let mut stats = [0u64; 8];
+
+        let mut offset = 0usize;
+        while offset < tokens.len() {
+            let b = (tokens.len() - offset).min(PREFILL_B);
+            let pos0 = self.pos;
+            if pos0 + b > self.max_ctx {
+                return Err("context length exceeded".into());
+            }
+            let is_final = offset + b == tokens.len();
+
+            for t in 0..b {
+                model.weights.lookup_row_f32(
+                    "token_embd.weight",
+                    tokens[offset + t] as usize,
+                    &mut h_in_b[t * hs..(t + 1) * hs],
+                )?;
+                let pos_f = (pos0 + t) as f32;
+                let a = &mut aux_b[t * 128..(t + 1) * 128];
+                for (i, &inv_f) in model.inv_freq.iter().enumerate() {
+                    let ang = pos_f * inv_f;
+                    a[i] = ang.cos();
+                    a[64 + i] = ang.sin();
+                }
+            }
+
+            for slab in &model.slabs {
+                let mut sd = slab.desc_template;
+                sd.pos = pos0 as u32;
+                sd.state_dsp_va = self.state_dsp_va as u32;
+
+                let (slab_arg_ptr, slab_arg_len) = if sd.slab_dsp_va != 0 {
+                    ((&mut dummy_in as *mut u32).cast(), 4usize)
+                } else {
+                    (slab.ptr.cast(), slab.size)
+                };
+                let (st_arg_ptr, st_arg_len) = if sd.state_dsp_va != 0 {
+                    ((&mut dummy_out as *mut u32).cast(), 4usize)
+                } else {
+                    (self.state_ptr.cast(), self.state_size)
+                };
+
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: slab_arg_ptr, n_len: slab_arg_len } },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: (&sd as *const Qwen35SlabDesc as *mut Qwen35SlabDesc).cast(),
+                            n_len: std::mem::size_of::<Qwen35SlabDesc>(),
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: aux_b.as_ptr() as *mut c_void,
+                            n_len: b * 128 * 4,
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: h_in_b.as_ptr() as *mut c_void,
+                            n_len: b * hs * 4,
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: h_out_b.as_mut_ptr().cast(),
+                            n_len: b * hs * 4,
+                        },
+                    },
+                    RemoteArg { buf: RemoteBuf { pv: st_arg_ptr, n_len: st_arg_len } },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: stats.as_mut_ptr().cast(),
+                            n_len: std::mem::size_of_val(&stats),
+                        },
+                    },
+                ];
+                model.rpc.invoke(model.dsp_handle, 12, 4, 3, &mut args)?;
+                h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
+            }
+
+            self.pos += b;
+            offset += b;
+
+            if is_final {
+                self.h.copy_from_slice(&h_in_b[(b - 1) * hs..b * hs]);
+                rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+                if model.lm_head_dsp_va != 0 {
+                    let mut dummy_mat = 0u32;
+                    let params = [
+                        cfg.vocab_size as u32,
+                        hs as u32,
+                        model.lm_head_sc_off,
+                        1u32,
+                        model.lm_head_dsp_va as u32,
+                    ];
+                    let mut lm_stats = [0u64; 4];
+                    let mut args = [
+                        RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: self.norm_buf.as_ptr() as *mut c_void,
+                                n_len: hs * 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: params.as_ptr() as *mut c_void,
+                                n_len: std::mem::size_of_val(&params),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: self.logits.as_mut_ptr().cast(),
+                                n_len: cfg.vocab_size * 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: lm_stats.as_mut_ptr().cast(),
+                                n_len: std::mem::size_of_val(&lm_stats),
+                            },
+                        },
+                    ];
+                    model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut args)?;
+                } else {
+                    quantize_act_q8_g32(&self.norm_buf, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+                    let lm_view = model.weights.matrix(&model.lm_head_name)?;
+                    gemv_view_pool(
+                        &self.cpu_pool,
+                        lm_view,
+                        &self.norm_buf,
+                        &self.act_q,
+                        &self.act_sc,
+                        &self.act_sum,
+                        &mut self.logits,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {

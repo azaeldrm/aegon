@@ -6,19 +6,17 @@ use std::ptr;
 use std::sync::Arc;
 
 use aegon_core::config::{Gemma4Config, LayerType};
-use aegon_core::quant::quantize_act_q8_g32;
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
-use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
-use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
-    ActMulPush, AttnPush, LmHeadChunk, Q4GemvPush, Q4MatLoc, QkNormRopePush, RmsNormPush,
-    SlabBuilder, build_lm_head_chunks,
+    ActMulPush, AttnPush, LmHeadChunk, Q4GemmPush, Q4GemvPush, Q4MatLoc, QkNormRopePush,
+    RmsNormPush, SlabBuilder, build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
 const LAYERS_PER_SLAB: usize = 2; // Keep every slab < 110 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
+const PREFILL_BATCH: usize = 32;  // 32-token batched prefill via 4x4 tiled vk_q4_gemm
 
 struct VkGemma4Layer {
     slab_idx: usize,
@@ -55,8 +53,9 @@ pub struct Gemma4VulkanModel {
     layers: Vec<VkGemma4Layer>,
     final_norm_slab: VkBuf,
     final_norm_f32: u32,
+    ple_proj_norm_f32: u32,
+    ple_model_proj: Option<Q4MatLoc>,
     lm_chunks: Vec<LmHeadChunk>,
-    ple_proj_norm: Vec<f32>,
     kv_total_f32: usize,
     max_ctx: usize,
 }
@@ -69,12 +68,6 @@ impl Gemma4VulkanModel {
         let cfg = weights.load_gemma4_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let vk = Arc::new(VkContext::new()?);
-
-        let ple_proj_norm = if cfg.hidden_size_per_layer_input > 0 {
-            weights.read_f32_vec("ple_proj_norm")?
-        } else {
-            Vec::new()
-        };
 
         // Compute KV cache offsets for producer layers (< first_kv_shared_layer)
         let first_shared = cfg.first_kv_shared_layer();
@@ -171,6 +164,14 @@ impl Gemma4VulkanModel {
 
         let mut norm_sb = SlabBuilder::new();
         let final_norm_f32 = norm_sb.push_f32_vec(&weights, "final_norm")?;
+        let (ple_proj_norm_f32, ple_model_proj) = if cfg.hidden_size_per_layer_input > 0 {
+            (
+                norm_sb.push_f32_vec(&weights, "ple_proj_norm")?,
+                Some(norm_sb.push_q4_matrix(&weights, "ple_model_proj")?),
+            )
+        } else {
+            (0, None)
+        };
         let final_norm_slab = norm_sb.upload(&vk)?;
         let lm_chunks = build_lm_head_chunks(&vk, &weights, "embed")?;
 
@@ -183,8 +184,9 @@ impl Gemma4VulkanModel {
             layers,
             final_norm_slab,
             final_norm_f32,
+            ple_proj_norm_f32,
+            ple_model_proj,
             lm_chunks,
-            ple_proj_norm,
             kv_total_f32: kv_f32,
             max_ctx,
         })
@@ -213,10 +215,9 @@ pub struct Gemma4VulkanSession {
     pub model: Arc<Gemma4VulkanModel>,
     pub max_ctx: usize,
     pub pos: usize,
-    pool: CpuPool,
     kv_buf: VkBuf,
     act_buf: VkBuf,
-    io_buf: VkBuf, // [h_in(hs), ple_all(layers*ple_dim), logits(vocab)]
+    io_buf: VkBuf, // [h_in(hs), ple_tok(layers*ple_dim), logits(vocab)]
     off_h: u32,
     off_norm: u32,
     off_q_in: u32,
@@ -230,22 +231,19 @@ pub struct Gemma4VulkanSession {
     off_mlp_up: u32,
     off_mlp_act: u32,
     off_ple_all: u32,
+    off_ple_tmp: u32,
     off_ple_gate: u32,
     io_ple_f32: u32,
     io_logits_f32: u32,
     h_tmp: Vec<f32>,
     ple_tok: Vec<f32>,
-    ple_all: Vec<f32>,
-    act_q: Vec<i8>,
-    act_sc: Vec<f32>,
-    act_sum: Vec<i32>,
     pub logits: Vec<f32>,
 }
 
 unsafe impl Send for Gemma4VulkanSession {}
 
 impl Gemma4VulkanSession {
-    pub fn new(model: Arc<Gemma4VulkanModel>, max_ctx: usize, num_threads: usize) -> Result<Self, String> {
+    pub fn new(model: Arc<Gemma4VulkanModel>, max_ctx: usize, _num_threads: usize) -> Result<Self, String> {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         let inter = cfg.intermediate_size;
@@ -272,6 +270,7 @@ impl Gemma4VulkanSession {
         let off_mlp_up = cur; cur = align16(cur + inter as u32);
         let off_mlp_act = cur; cur = align16(cur + inter as u32);
         let off_ple_all = cur; cur = align16(cur + ple_total.max(16) as u32);
+        let off_ple_tmp = cur; cur = align16(cur + ple_total.max(16) as u32);
         let off_ple_gate = cur; cur = align16(cur + cfg.hidden_size_per_layer_input.max(16) as u32);
 
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
@@ -280,16 +279,9 @@ impl Gemma4VulkanSession {
         let io_logits_f32 = align16(io_ple_f32 + ple_total.max(16) as u32);
         let io_buf = model.vk.alloc_buffer((io_logits_f32 as usize + cfg.vocab_size) * 4, true)?;
 
-        let n_thr = if num_threads == 0 {
-            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4)
-        } else {
-            num_threads
-        };
-
         Ok(Self {
             max_ctx: effective_ctx,
             pos: 0,
-            pool: CpuPool::new(n_thr),
             kv_buf,
             act_buf,
             io_buf,
@@ -306,15 +298,12 @@ impl Gemma4VulkanSession {
             off_mlp_up,
             off_mlp_act,
             off_ple_all,
+            off_ple_tmp,
             off_ple_gate,
             io_ple_f32,
             io_logits_f32,
             h_tmp: vec![0.0f32; hs],
             ple_tok: vec![0.0f32; ple_total],
-            ple_all: vec![0.0f32; ple_total],
-            act_q: vec![0i8; hs],
-            act_sc: vec![0.0f32; hs / 32],
-            act_sum: vec![0i32; hs / 32],
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -348,58 +337,83 @@ impl Gemma4VulkanSession {
             ptr::copy_nonoverlapping(self.h_tmp.as_ptr() as *const u8, self.io_buf.mapped, hs * 4);
         }
 
-        if ple_dim > 0 {
-            m.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
-            let tok_scale = (ple_dim as f32).sqrt();
-            for v in &mut self.ple_tok {
-                *v *= tok_scale;
-            }
-            quantize_act_q8_g32(&self.h_tmp, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
-            let ple_mp = m.weights.matrix("ple_model_proj")?;
-            gemv_view_pool(
-                &self.pool, ple_mp, &self.h_tmp,
-                &self.act_q, &self.act_sc, &self.act_sum,
-                &mut self.ple_all,
-            );
-            let mp_scale = (hs as f32).powf(-0.5);
-            let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-            let mut tmp_norm = vec![0.0f32; ple_dim];
-            for l in 0..cfg.num_hidden_layers {
-                let sl = &mut self.ple_all[l * ple_dim..(l + 1) * ple_dim];
-                for v in sl.iter_mut() {
-                    *v *= mp_scale;
-                }
-                rmsnorm(sl, &m.ple_proj_norm, eps, &mut tmp_norm);
-                let ts = &self.ple_tok[l * ple_dim..(l + 1) * ple_dim];
-                for i in 0..ple_dim {
-                    sl[i] = (tmp_norm[i] + ts[i]) * inv_sqrt2;
-                }
-            }
-            unsafe {
-                let dst = self.io_buf.mapped.add(self.io_ple_f32 as usize * 4);
-                ptr::copy_nonoverlapping(self.ple_all.as_ptr() as *const u8, dst, self.ple_all.len() * 4);
-            }
-        }
-
-        // 2. Record entire Gemma 4 forward pass into ONE single Vulkan command buffer!
-        vk.begin_batch()?;
-        vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h as usize * 4, hs * 4);
-        if ple_dim > 0 {
-            vk.cmd_copy(
-                &self.io_buf,
-                self.io_ple_f32 as usize * 4,
-                &self.act_buf,
-                self.off_ple_all as usize * 4,
-                self.ple_all.len() * 4,
-            );
-        }
-        vk.barrier();
-
         let max_layers = if compute_logits {
             cfg.num_hidden_layers
         } else {
             cfg.first_kv_shared_layer()
         };
+
+        if ple_dim > 0 {
+            m.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
+            let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+            let active_ple = max_layers * ple_dim;
+            for v in &mut self.ple_tok[..active_ple] {
+                *v *= tok_scale;
+            }
+            unsafe {
+                let dst = self.io_buf.mapped.add(self.io_ple_f32 as usize * 4);
+                ptr::copy_nonoverlapping(self.ple_tok.as_ptr() as *const u8, dst, active_ple * 4);
+            }
+        }
+
+        // 2. Record entire Gemma 4 forward pass (including GPU PLE projection!) into ONE Vulkan command buffer!
+        vk.begin_batch()?;
+        vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h as usize * 4, hs * 4);
+        if ple_dim > 0 {
+            let active_ple = max_layers * ple_dim;
+            vk.cmd_copy(
+                &self.io_buf,
+                self.io_ple_f32 as usize * 4,
+                &self.act_buf,
+                self.off_ple_all as usize * 4,
+                active_ple * 4,
+            );
+        }
+        vk.barrier();
+
+        if let Some(mp) = &m.ple_model_proj {
+            let active_ple = (max_layers * ple_dim) as u32;
+            let mp_scale = (hs as f32).powf(-0.5);
+            vk.dispatch(
+                &vk.p_q4_gemv,
+                &[&m.final_norm_slab, &self.act_buf, &self.act_buf],
+                &Q4GemvPush {
+                    rows: active_ple, cols: mp.cols,
+                    qs_word_off: mp.qs_word_off, sc_word_off: mp.sc_word_off,
+                    x_vec4_off: self.off_h / 4, y_f32_off: self.off_ple_tmp,
+                    alpha: mp_scale, add_to_y: 0,
+                },
+                (active_ple + 3) / 4, 1, 1,
+            )?;
+            vk.barrier();
+            vk.dispatch(
+                &vk.p_rmsnorm,
+                &[&self.act_buf, &m.final_norm_slab, &self.act_buf],
+                &RmsNormPush {
+                    group_size: ple_dim as u32,
+                    x_off: self.off_ple_tmp,
+                    w_off: m.ple_proj_norm_f32 | 0x8000_0000,
+                    y_off: self.off_ple_tmp,
+                    eps,
+                },
+                max_layers as u32, 1, 1,
+            )?;
+            vk.barrier();
+            vk.dispatch(
+                &vk.p_act_mul,
+                &[&self.act_buf, &self.act_buf, &self.act_buf],
+                &ActMulPush {
+                    count: active_ple,
+                    a_off: self.off_ple_all,
+                    b_off: self.off_ple_tmp,
+                    d_off: self.off_ple_all,
+                    mode: 2,
+                    alpha: std::f32::consts::FRAC_1_SQRT_2,
+                },
+                (active_ple + 63) / 64, 1, 1,
+            )?;
+            vk.barrier();
+        }
 
         for l in 0..max_layers {
             let layer = &m.layers[l];
@@ -721,6 +735,523 @@ impl Gemma4VulkanSession {
             }
         }
         Ok(())
+    }
+
+    /// High-throughput 32-token batched Vulkan prefill for Gemma 4 using branchless 4x4 `vk_q4_gemm`.
+    /// Runs ONLY the KV-producer layers (`0..first_kv_shared_layer`) across all prefix tokens in chunks
+    /// of up to 32 tokens, then runs the final prompt token through all 42 layers + `lm_head`.
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        if tokens.is_empty() {
+            return Ok(());
+        }
+        if tokens.len() <= 2 {
+            for (i, &tok) in tokens.iter().enumerate() {
+                self.forward_token(tok, i + 1 == tokens.len())?;
+            }
+            return Ok(());
+        }
+
+        let prefix = &tokens[..tokens.len() - 1];
+        let last_tok = tokens[tokens.len() - 1];
+        let m = &self.model;
+        let cfg = &m.cfg;
+        let vk = &m.vk;
+        let hs = cfg.hidden_size;
+        let hs_u = hs as u32;
+        let inter = cfg.intermediate_size;
+        let inter_u = inter as u32;
+        let eps = cfg.rms_norm_eps;
+        let max_hd = cfg.head_dim.max(cfg.global_head_dim);
+        let max_q = cfg.num_attention_heads * max_hd;
+        let max_kv = cfg.num_key_value_heads * max_hd;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        let first_shared = cfg.first_kv_shared_layer();
+        let prod_ple = first_shared * ple_dim;
+        let bmax = prefix.len().min(PREFILL_BATCH);
+
+        let align16 = |x: u32| -> u32 { (x + 15) & !15 };
+        let mut cur = 0u32;
+        let b_h = cur; cur = align16(cur + (bmax * hs) as u32);
+        let b_norm = cur; cur = align16(cur + (bmax * hs) as u32);
+        let b_q_in = cur; cur = align16(cur + (bmax * max_q) as u32);
+        let b_q = cur; cur = align16(cur + (bmax * max_q) as u32);
+        let b_k = cur; cur = align16(cur + (bmax * max_kv) as u32);
+        let b_v = cur; cur = align16(cur + (bmax * max_kv) as u32);
+        let b_attn = cur; cur = align16(cur + (bmax * max_q) as u32);
+        let b_o = cur; cur = align16(cur + (bmax * hs) as u32);
+        let b_o_norm = cur; cur = align16(cur + (bmax * hs) as u32);
+        let b_gate = cur; cur = align16(cur + (bmax * inter) as u32);
+        let b_up = cur; cur = align16(cur + (bmax * inter) as u32);
+        let b_act = cur; cur = align16(cur + (bmax * inter) as u32);
+        let b_ple_all = cur; cur = align16(cur + (bmax * prod_ple).max(16) as u32);
+        let b_ple_tmp = cur; cur = align16(cur + (bmax * prod_ple).max(16) as u32);
+        let b_ple_gate = cur; cur = align16(cur + (bmax * ple_dim).max(16) as u32);
+
+        let batch_act = vk.alloc_buffer(cur as usize * 4, false)?;
+        let in_ple_f32 = align16((bmax * hs) as u32);
+        let batch_in = vk.alloc_buffer((in_ple_f32 as usize + (bmax * prod_ple).max(16)) * 4, true)?;
+        let mut h_batch = vec![0.0f32; bmax * hs];
+        let mut ple_batch = vec![0.0f32; bmax * prod_ple];
+        let emb_scale = (hs as f32).sqrt();
+        let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+
+        let mut offset = 0usize;
+        let res = (|| -> Result<(), String> {
+            while offset < prefix.len() {
+                let b = (prefix.len() - offset).min(bmax);
+                let b_u = b as u32;
+                let gy = (b_u + 3) / 4;
+                let pos0 = self.pos;
+                if pos0 + b >= self.max_ctx {
+                    return Err("context length exceeded".into());
+                }
+
+                for t in 0..b {
+                    let tid = prefix[offset + t] as usize;
+                    let hs_sl = &mut h_batch[t * hs..(t + 1) * hs];
+                    m.weights.lookup_row_f32("embed", tid, hs_sl)?;
+                    for v in hs_sl.iter_mut() {
+                        *v *= emb_scale;
+                    }
+                    if ple_dim > 0 {
+                        m.weights.lookup_row_f32("ple", tid, &mut self.ple_tok)?;
+                        let dst = &mut ple_batch[t * prod_ple..(t + 1) * prod_ple];
+                        for i in 0..prod_ple {
+                            dst[i] = self.ple_tok[i] * tok_scale;
+                        }
+                    }
+                }
+                unsafe {
+                    ptr::copy_nonoverlapping(h_batch.as_ptr() as *const u8, batch_in.mapped, b * hs * 4);
+                    if ple_dim > 0 {
+                        let dst = batch_in.mapped.add(in_ple_f32 as usize * 4);
+                        ptr::copy_nonoverlapping(ple_batch.as_ptr() as *const u8, dst, b * prod_ple * 4);
+                    }
+                }
+
+                vk.begin_batch()?;
+                vk.cmd_copy(&batch_in, 0, &batch_act, b_h as usize * 4, b * hs * 4);
+                if ple_dim > 0 {
+                    vk.cmd_copy(
+                        &batch_in,
+                        in_ple_f32 as usize * 4,
+                        &batch_act,
+                        b_ple_all as usize * 4,
+                        b * prod_ple * 4,
+                    );
+                }
+                vk.barrier();
+
+                // Batched GPU PLE projection across all B tokens (first_shared producer layers only!)
+                if let Some(mp) = &m.ple_model_proj {
+                    let prod_ple_u = prod_ple as u32;
+                    let tot_ple = b_u * prod_ple_u;
+                    let mp_scale = (hs as f32).powf(-0.5);
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[&m.final_norm_slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: prod_ple_u, cols: mp.cols,
+                            qs_word_off: mp.qs_word_off, sc_word_off: mp.sc_word_off,
+                            x_vec4_off: b_h / 4, y_f32_off: b_ple_tmp,
+                            batch: b_u, y_row_stride: prod_ple_u,
+                        },
+                        (prod_ple_u + 3) / 4, gy, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_act_mul,
+                        &[&batch_act, &batch_act, &batch_act],
+                        &ActMulPush { count: tot_ple, a_off: b_ple_tmp, b_off: b_ple_tmp, d_off: b_ple_tmp, mode: 3, alpha: mp_scale },
+                        (tot_ple + 63) / 64, 1, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, &m.final_norm_slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: ple_dim as u32,
+                            x_off: b_ple_tmp,
+                            w_off: m.ple_proj_norm_f32 | 0x8000_0000,
+                            y_off: b_ple_tmp,
+                            eps,
+                        },
+                        b_u * (first_shared as u32), 1, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_act_mul,
+                        &[&batch_act, &batch_act, &batch_act],
+                        &ActMulPush {
+                            count: tot_ple,
+                            a_off: b_ple_all,
+                            b_off: b_ple_tmp,
+                            d_off: b_ple_all,
+                            mode: 2,
+                            alpha: std::f32::consts::FRAC_1_SQRT_2,
+                        },
+                        (tot_ple + 63) / 64, 1, 1,
+                    )?;
+                    vk.barrier();
+                }
+
+                for l in 0..first_shared {
+                    let layer = &m.layers[l];
+                    let slab = &m.slabs[layer.slab_idx];
+                    let hd = cfg.layer_head_dim(l) as u32;
+                    let n_heads = cfg.num_attention_heads as u32;
+                    let n_kv = cfg.num_key_value_heads as u32;
+                    let q_dim = n_heads * hd;
+                    let kv_stride = n_kv * hd;
+                    let tot_h = b_u * hs_u;
+                    let tot_inter = b_u * inter_u;
+
+                    // Pre-attention broadcast RMSNorm
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: hs_u,
+                            x_off: b_h,
+                            w_off: layer.in_norm_f32 | 0x8000_0000,
+                            y_off: b_norm,
+                            eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    vk.barrier();
+
+                    // Batched 4x4 Q, K, V GEMMs
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: layer.q.rows, cols: layer.q.cols,
+                            qs_word_off: layer.q.qs_word_off, sc_word_off: layer.q.sc_word_off,
+                            x_vec4_off: b_norm / 4, y_f32_off: b_q_in,
+                            batch: b_u, y_row_stride: q_dim,
+                        },
+                        (layer.q.rows + 3) / 4, gy, 1,
+                    )?;
+                    let km = layer.k.as_ref().unwrap();
+                    let vm = layer.v.as_ref().unwrap();
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: km.rows, cols: km.cols,
+                            qs_word_off: km.qs_word_off, sc_word_off: km.sc_word_off,
+                            x_vec4_off: b_norm / 4, y_f32_off: b_k,
+                            batch: b_u, y_row_stride: kv_stride,
+                        },
+                        (km.rows + 3) / 4, gy, 1,
+                    )?;
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: vm.rows, cols: vm.cols,
+                            qs_word_off: vm.qs_word_off, sc_word_off: vm.sc_word_off,
+                            x_vec4_off: b_norm / 4, y_f32_off: b_v,
+                            batch: b_u, y_row_stride: kv_stride,
+                        },
+                        (vm.rows + 3) / 4, gy, 1,
+                    )?;
+                    vk.barrier();
+
+                    // Q/K norm + RoPE + V unit-norm + GQA Attention
+                    let (rope_angles, rope_theta) = if layer.is_sliding {
+                        (hd / 2, cfg.rope_theta_sliding)
+                    } else {
+                        (((hd as f32) * cfg.partial_rotary_factor_full * 0.5).round() as u32, cfg.rope_theta_full)
+                    };
+                    let can_parallel_kv = !layer.is_sliding || (pos0 as u32 + b_u) <= layer.kv_cap;
+                    if can_parallel_kv {
+                        for t in 0..b_u {
+                            let p_cur = pos0 as u32 + t;
+                            let kv_slot = if layer.is_sliding { p_cur % layer.kv_cap } else { p_cur };
+                            vk.dispatch(
+                                &vk.p_qknorm_rope,
+                                &[&batch_act, slab, &batch_act, &self.kv_buf],
+                                &QkNormRopePush {
+                                    n_heads, n_kv, hd, rope_angles,
+                                    rope_pair_stride: hd / 2, rope_denom: hd,
+                                    q_in_off: b_q_in + t * q_dim,
+                                    k_in_off: b_k + t * kv_stride,
+                                    v_in_off: b_v + t * kv_stride,
+                                    q_out_off: b_q + t * q_dim,
+                                    gate_out_off: u32::MAX,
+                                    q_norm_off: layer.q_norm_f32,
+                                    k_norm_off: layer.k_norm_f32,
+                                    kv_k_off: layer.kv_k_f32,
+                                    kv_v_off: layer.kv_v_f32,
+                                    kv_slot, kv_stride, pos: p_cur, rope_theta, eps, norm_v: 1,
+                                },
+                                n_heads + n_kv, 1, 1,
+                            )?;
+                        }
+                        vk.barrier();
+                        for t in 0..b_u {
+                            let p_cur = pos0 as u32 + t;
+                            let start_pos = if layer.is_sliding && (p_cur + 1) > layer.kv_cap {
+                                (p_cur + 1) - layer.kv_cap
+                            } else {
+                                0
+                            };
+                            let seq_len = (p_cur + 1) - start_pos;
+                            vk.dispatch(
+                                &vk.p_attn,
+                                &[&batch_act, &self.kv_buf, &self.kv_buf, &batch_act, &batch_act],
+                                &AttnPush {
+                                    n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
+                                    is_sliding: layer.is_sliding as u32, start_pos, seq_len,
+                                    q_off: b_q + t * q_dim,
+                                    k_off: layer.kv_k_f32, v_off: layer.kv_v_f32,
+                                    gate_off: u32::MAX,
+                                    out_off: b_attn + t * q_dim,
+                                    scale: 1.0,
+                                },
+                                n_heads, 1, 1,
+                            )?;
+                        }
+                        vk.barrier();
+                    } else {
+                        for t in 0..b_u {
+                            let p_cur = pos0 as u32 + t;
+                            let kv_slot = p_cur % layer.kv_cap;
+                            vk.dispatch(
+                                &vk.p_qknorm_rope,
+                                &[&batch_act, slab, &batch_act, &self.kv_buf],
+                                &QkNormRopePush {
+                                    n_heads, n_kv, hd, rope_angles,
+                                    rope_pair_stride: hd / 2, rope_denom: hd,
+                                    q_in_off: b_q_in + t * q_dim,
+                                    k_in_off: b_k + t * kv_stride,
+                                    v_in_off: b_v + t * kv_stride,
+                                    q_out_off: b_q + t * q_dim,
+                                    gate_out_off: u32::MAX,
+                                    q_norm_off: layer.q_norm_f32,
+                                    k_norm_off: layer.k_norm_f32,
+                                    kv_k_off: layer.kv_k_f32,
+                                    kv_v_off: layer.kv_v_f32,
+                                    kv_slot, kv_stride, pos: p_cur, rope_theta, eps, norm_v: 1,
+                                },
+                                n_heads + n_kv, 1, 1,
+                            )?;
+                            vk.barrier();
+                            let start_pos = if (p_cur + 1) > layer.kv_cap { (p_cur + 1) - layer.kv_cap } else { 0 };
+                            let seq_len = (p_cur + 1) - start_pos;
+                            vk.dispatch(
+                                &vk.p_attn,
+                                &[&batch_act, &self.kv_buf, &self.kv_buf, &batch_act, &batch_act],
+                                &AttnPush {
+                                    n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
+                                    is_sliding: 1, start_pos, seq_len,
+                                    q_off: b_q + t * q_dim,
+                                    k_off: layer.kv_k_f32, v_off: layer.kv_v_f32,
+                                    gate_off: u32::MAX,
+                                    out_off: b_attn + t * q_dim,
+                                    scale: 1.0,
+                                },
+                                n_heads, 1, 1,
+                            )?;
+                            vk.barrier();
+                        }
+                    }
+
+                    // Batched O proj -> post_attn_norm -> residual add
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: layer.o.rows, cols: layer.o.cols,
+                            qs_word_off: layer.o.qs_word_off, sc_word_off: layer.o.sc_word_off,
+                            x_vec4_off: b_attn / 4, y_f32_off: b_o,
+                            batch: b_u, y_row_stride: hs_u,
+                        },
+                        (layer.o.rows + 3) / 4, gy, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: hs_u, x_off: b_o,
+                            w_off: layer.post_attn_norm_f32 | 0x8000_0000,
+                            y_off: b_o_norm, eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_act_mul,
+                        &[&batch_act, &batch_act, &batch_act],
+                        &ActMulPush { count: tot_h, a_off: b_h, b_off: b_o_norm, d_off: b_h, mode: 2, alpha: 1.0 },
+                        (tot_h + 63) / 64, 1, 1,
+                    )?;
+                    vk.barrier();
+
+                    // Batched GeGLU MLP -> post_ffn_norm -> residual add
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: hs_u, x_off: b_h,
+                            w_off: layer.pre_ffn_norm_f32 | 0x8000_0000,
+                            y_off: b_norm, eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: layer.gate.rows, cols: layer.gate.cols,
+                            qs_word_off: layer.gate.qs_word_off, sc_word_off: layer.gate.sc_word_off,
+                            x_vec4_off: b_norm / 4, y_f32_off: b_gate,
+                            batch: b_u, y_row_stride: inter_u,
+                        },
+                        (layer.gate.rows + 3) / 4, gy, 1,
+                    )?;
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: layer.up.rows, cols: layer.up.cols,
+                            qs_word_off: layer.up.qs_word_off, sc_word_off: layer.up.sc_word_off,
+                            x_vec4_off: b_norm / 4, y_f32_off: b_up,
+                            batch: b_u, y_row_stride: inter_u,
+                        },
+                        (layer.up.rows + 3) / 4, gy, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_act_mul,
+                        &[&batch_act, &batch_act, &batch_act],
+                        &ActMulPush { count: tot_inter, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 1, alpha: 1.0 },
+                        (tot_inter + 63) / 64, 1, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_q4_gemm,
+                        &[slab, &batch_act, &batch_act],
+                        &Q4GemmPush {
+                            rows: layer.down.rows, cols: layer.down.cols,
+                            qs_word_off: layer.down.qs_word_off, sc_word_off: layer.down.sc_word_off,
+                            x_vec4_off: b_act / 4, y_f32_off: b_o,
+                            batch: b_u, y_row_stride: hs_u,
+                        },
+                        (layer.down.rows + 3) / 4, gy, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: hs_u, x_off: b_o,
+                            w_off: layer.post_ffn_norm_f32 | 0x8000_0000,
+                            y_off: b_o_norm, eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    vk.barrier();
+                    vk.dispatch(
+                        &vk.p_act_mul,
+                        &[&batch_act, &batch_act, &batch_act],
+                        &ActMulPush { count: tot_h, a_off: b_h, b_off: b_o_norm, d_off: b_h, mode: 2, alpha: 1.0 },
+                        (tot_h + 63) / 64, 1, 1,
+                    )?;
+                    vk.barrier();
+
+                    // Batched PLE residual
+                    if let (Some(pg), Some(pp)) = (&layer.ple_gate, &layer.ple_proj) {
+                        let ple_u = ple_dim as u32;
+                        let prod_ple_u = prod_ple as u32;
+                        vk.dispatch(
+                            &vk.p_q4_gemm,
+                            &[slab, &batch_act, &batch_act],
+                            &Q4GemmPush {
+                                rows: pg.rows, cols: pg.cols,
+                                qs_word_off: pg.qs_word_off, sc_word_off: pg.sc_word_off,
+                                x_vec4_off: b_h / 4, y_f32_off: b_ple_gate,
+                                batch: b_u, y_row_stride: ple_u,
+                            },
+                            (pg.rows + 3) / 4, gy, 1,
+                        )?;
+                        vk.barrier();
+                        for t in 0..b_u {
+                            vk.dispatch(
+                                &vk.p_act_mul,
+                                &[&batch_act, &batch_act, &batch_act],
+                                &ActMulPush {
+                                    count: ple_u,
+                                    a_off: b_ple_gate + t * ple_u,
+                                    b_off: b_ple_all + t * prod_ple_u + (l * ple_dim) as u32,
+                                    d_off: b_ple_gate + t * ple_u,
+                                    mode: 1, alpha: 1.0,
+                                },
+                                (ple_u + 63) / 64, 1, 1,
+                            )?;
+                        }
+                        vk.barrier();
+                        vk.dispatch(
+                            &vk.p_q4_gemm,
+                            &[slab, &batch_act, &batch_act],
+                            &Q4GemmPush {
+                                rows: pp.rows, cols: pp.cols,
+                                qs_word_off: pp.qs_word_off, sc_word_off: pp.sc_word_off,
+                                x_vec4_off: b_ple_gate / 4, y_f32_off: b_o,
+                                batch: b_u, y_row_stride: hs_u,
+                            },
+                            (pp.rows + 3) / 4, gy, 1,
+                        )?;
+                        vk.barrier();
+                        vk.dispatch(
+                            &vk.p_rmsnorm,
+                            &[&batch_act, slab, &batch_act],
+                            &RmsNormPush {
+                                group_size: hs_u, x_off: b_o,
+                                w_off: layer.post_ple_norm_f32 | 0x8000_0000,
+                                y_off: b_o_norm, eps,
+                            },
+                            b_u, 1, 1,
+                        )?;
+                        vk.barrier();
+                        vk.dispatch(
+                            &vk.p_act_mul,
+                            &[&batch_act, &batch_act, &batch_act],
+                            &ActMulPush { count: tot_h, a_off: b_h, b_off: b_o_norm, d_off: b_h, mode: 2, alpha: 1.0 },
+                            (tot_h + 63) / 64, 1, 1,
+                        )?;
+                        vk.barrier();
+                    }
+
+                    // Layer scalar multiply
+                    if (layer.scalar - 1.0).abs() > 1e-6 {
+                        vk.dispatch(
+                            &vk.p_act_mul,
+                            &[&batch_act, &batch_act, &batch_act],
+                            &ActMulPush { count: tot_h, a_off: b_h, b_off: b_h, d_off: b_h, mode: 3, alpha: layer.scalar },
+                            (tot_h + 63) / 64, 1, 1,
+                        )?;
+                        vk.barrier();
+                    }
+                }
+
+                vk.submit_and_wait()?;
+                self.pos += b;
+                offset += b;
+            }
+            Ok(())
+        })();
+
+        vk.free_buffer(batch_act);
+        vk.free_buffer(batch_in);
+        res?;
+
+        // Run the final prompt token through all 42 layers + final_norm + lm_head
+        self.forward_token(last_tok, true)
     }
 }
 

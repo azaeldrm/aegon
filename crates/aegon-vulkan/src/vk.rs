@@ -1424,7 +1424,7 @@ mod tests {
                 batch: batch as u32,
                 y_row_stride: rows as u32,
             },
-            rows as u32,
+            ((rows + 3) / 4) as u32,
             ((batch + 3) / 4) as u32,
             1,
         )

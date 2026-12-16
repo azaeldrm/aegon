@@ -178,8 +178,11 @@ impl SessionInner {
         }
     }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        if let SessionInner::Qwen35Vulkan(s) = self {
-            return s.prefill_tokens(tokens);
+        match self {
+            SessionInner::Gemma4Vulkan(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen35Vulkan(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen35Hexagon(s) => return s.prefill_tokens(tokens),
+            _ => {}
         }
         for (i, &tok) in tokens.iter().enumerate() {
             self.forward_token(tok, i + 1 == tokens.len())?;

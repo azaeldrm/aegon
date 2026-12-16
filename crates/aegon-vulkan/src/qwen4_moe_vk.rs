@@ -19,14 +19,15 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
-    ActMulPush, AttnPush, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, Q2kGemvPush,
-    Q4GemvPush, Q4MatLoc, QkNormRopePush, RmsNormPush, SlabBuilder,
+    ActMulPush, AttnPush, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, LmHeadChunk,
+    Q2kGemvPush, Q4GemvPush, Q4MatLoc, QkNormRopePush, RmsNormPush, SlabBuilder,
+    build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
-const LAYERS_PER_SLAB: usize = 8;
-const VK_EXPERT_SLAB_BYTES: usize = 512 * 1024 * 1024;
-const VK_MAX_EXPERT_SLABS: usize = 3; // ~1.5 GB = ~1,554 hot Q2_K experts in GPU memory
+const LAYERS_PER_SLAB: usize = 3; // Keep every slab <= 85 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
+const VK_EXPERT_SLAB_BYTES: usize = 112 * 1024 * 1024; // Strictly <= 112 MiB per SSBO for Adreno 750 / Mali!
+const VK_MAX_EXPERT_SLABS: usize = 10; // ~1.1 GB = ~1,140 hot Q2_K/Q4_K experts in GPU memory
 
 #[inline]
 fn silu(x: f32) -> f32 {
@@ -71,6 +72,7 @@ enum VkQwen4Spec {
         o: Q4MatLoc,
         q_norm_f32: u32,
         k_norm_f32: u32,
+        kv_buf_idx: usize,
         kv_k_f32: u32,
         kv_v_f32: u32,
     },
@@ -313,8 +315,9 @@ pub struct Qwen4MoeVulkanModel {
     output_hc_norm_f32: u32,
     output_hc_down: Q4MatLoc,
     output_hc_up: Q4MatLoc,
-    lm_head: Q4MatLoc,
+    lm_chunks: Vec<LmHeadChunk>,
     state_total_f32: usize,
+    num_full_attn: usize,
     max_ctx: usize,
 }
 
@@ -333,7 +336,10 @@ impl Qwen4MoeVulkanModel {
         let d_v = cfg.ssm_v_head_dim();
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
+        // Keep DeltaNet state in state_buf (~63 MiB) and each FullAttn KV cache in its own
+        // per-layer VkBuf (~8 MiB each) so every SSBO strictly obeys Adreno/Mali 128 MiB limit!
         let mut st_f32 = 0usize;
+        let mut num_full_attn = 0usize;
         let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             if cfg.is_recurrent(l) {
@@ -341,13 +347,11 @@ impl Qwen4MoeVulkanModel {
                 st_f32 += (cfg.ssm_conv_kernel - 1) * qkv_dim;
                 let s_off = st_f32 as u32;
                 st_f32 += cfg.ssm_num_v_heads * d_k * d_v;
-                layer_state_offs.push((conv_off, s_off));
+                layer_state_offs.push((0usize, conv_off, s_off));
             } else {
-                let k_off = st_f32 as u32;
-                st_f32 += max_ctx * kv_dim;
-                let v_off = st_f32 as u32;
-                st_f32 += max_ctx * kv_dim;
-                layer_state_offs.push((k_off, v_off));
+                let kv_idx = num_full_attn;
+                num_full_attn += 1;
+                layer_state_offs.push((kv_idx, 0u32, (max_ctx * kv_dim) as u32));
             }
         }
 
@@ -368,7 +372,7 @@ impl Qwen4MoeVulkanModel {
                 let hc_attn_up = sb.push_q4_matrix(&weights, &format!("{p}.hc_attn_up.weight"))?;
 
                 let spec = if cfg.is_recurrent(l) {
-                    let (state_conv_f32, state_s_f32) = layer_state_offs[l];
+                    let (_, state_conv_f32, state_s_f32) = layer_state_offs[l];
                     let ba_f32 = sb.push_f32_vec(&weights, &format!("{p}.ssm_beta_alpha.weight"))?;
                     VkQwen4Spec::DeltaNet {
                         qkv_gate: sb.push_q4_matrix(&weights, &format!("{p}.attn_qkv_gate.weight"))?,
@@ -382,7 +386,7 @@ impl Qwen4MoeVulkanModel {
                         state_s_f32,
                     }
                 } else {
-                    let (kv_k_f32, kv_v_f32) = layer_state_offs[l];
+                    let (kv_buf_idx, kv_k_f32, kv_v_f32) = layer_state_offs[l];
                     VkQwen4Spec::FullAttn {
                         q: sb.push_q4_matrix(&weights, &format!("{p}.attn_q.weight"))?,
                         k: sb.push_q4_matrix(&weights, &format!("{p}.attn_k.weight"))?,
@@ -390,6 +394,7 @@ impl Qwen4MoeVulkanModel {
                         o: sb.push_q4_matrix(&weights, &format!("{p}.attn_output.weight"))?,
                         q_norm_f32: sb.push_f32_vec(&weights, &format!("{p}.attn_q_norm.weight"))?,
                         k_norm_f32: sb.push_f32_vec(&weights, &format!("{p}.attn_k_norm.weight"))?,
+                        kv_buf_idx,
                         kv_k_f32,
                         kv_v_f32,
                     }
@@ -471,9 +476,9 @@ impl Qwen4MoeVulkanModel {
         let output_hc_norm_f32 = lm_sb.push_f32_vec(&weights, "output_hc_norm.weight")?;
         let output_hc_down = lm_sb.push_q4_matrix(&weights, "output_hc_down.weight")?;
         let output_hc_up = lm_sb.push_q4_matrix(&weights, "output_hc_up.weight")?;
-        let lm_name = if cfg.tie_word_embeddings { "token_embd.weight" } else { "output.weight" };
-        let lm_head = lm_sb.push_q4_matrix(&weights, lm_name)?;
         let lm_slab = lm_sb.upload(&vk)?;
+        let lm_name = if cfg.tie_word_embeddings { "token_embd.weight" } else { "output.weight" };
+        let lm_chunks = build_lm_head_chunks(&vk, &weights, lm_name)?;
 
         Ok(Self {
             weights,
@@ -489,8 +494,9 @@ impl Qwen4MoeVulkanModel {
             output_hc_norm_f32,
             output_hc_down,
             output_hc_up,
-            lm_head,
+            lm_chunks,
             state_total_f32: st_f32,
+            num_full_attn,
             max_ctx,
         })
     }
@@ -500,6 +506,9 @@ impl Drop for Qwen4MoeVulkanModel {
     fn drop(&mut self) {
         for s in self.slabs.drain(..) {
             self.vk.free_buffer(s);
+        }
+        for c in self.lm_chunks.drain(..) {
+            self.vk.free_buffer(c.slab);
         }
         let lm = std::mem::replace(
             &mut self.lm_slab,
@@ -525,6 +534,7 @@ pub struct Qwen4MoeVulkanSession {
     pub pos: usize,
     pool: CpuPool,
     state_buf: VkBuf,
+    kv_bufs: Vec<VkBuf>,
     act_buf: VkBuf,
     io_buf: VkBuf, // [h_streams(8192), router_logits(256), sh_dot(16), logits(vocab)]
     expert_cache: VkExpertLruCache,
@@ -588,8 +598,15 @@ impl Qwen4MoeVulkanSession {
 
         let effective_ctx = max_ctx.min(model.max_ctx);
         let state_bytes = model.state_total_f32 * 4;
-        let state_buf = model.vk.alloc_buffer(state_bytes, true)?;
+        let state_buf = model.vk.alloc_buffer(state_bytes.max(256), true)?;
         unsafe { ptr::write_bytes(state_buf.mapped, 0, state_bytes) };
+
+        let kv_layer_bytes = 2 * model.max_ctx * kv_dim * 4;
+        let mut kv_bufs = Vec::with_capacity(model.num_full_attn);
+        for _ in 0..model.num_full_attn {
+            let kb = model.vk.alloc_buffer(kv_layer_bytes.max(256), false)?;
+            kv_bufs.push(kb);
+        }
 
         let expert_cache = VkExpertLruCache::new(Arc::clone(&model.vk), model.max_expert_bytes)?;
 
@@ -650,6 +667,7 @@ impl Qwen4MoeVulkanSession {
             pos: 0,
             pool: CpuPool::new(n_thr),
             state_buf,
+            kv_bufs,
             act_buf,
             io_buf,
             expert_cache,
@@ -881,7 +899,8 @@ impl Qwen4MoeVulkanSession {
                 )?;
                 vk.barrier();
             }
-            VkQwen4Spec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_k_f32, kv_v_f32 } => {
+            VkQwen4Spec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_buf_idx, kv_k_f32, kv_v_f32 } => {
+                let kvb = &self.kv_bufs[*kv_buf_idx];
                 vk.dispatch(
                     &vk.p_q4_gemv,
                     &[slab, &self.act_buf, &self.act_buf],
@@ -919,7 +938,7 @@ impl Qwen4MoeVulkanSession {
 
                 vk.dispatch(
                     &vk.p_qknorm_rope,
-                    &[&self.act_buf, slab, &self.act_buf, &self.state_buf],
+                    &[&self.act_buf, slab, &self.act_buf, kvb],
                     &QkNormRopePush {
                         n_heads: cfg.num_attention_heads as u32,
                         n_kv: cfg.num_key_value_heads as u32,
@@ -949,7 +968,7 @@ impl Qwen4MoeVulkanSession {
 
                 vk.dispatch(
                     &vk.p_attn,
-                    &[&self.act_buf, &self.state_buf, &self.state_buf, &self.act_buf, &self.act_buf],
+                    &[&self.act_buf, kvb, kvb, &self.act_buf, &self.act_buf],
                     &AttnPush {
                         n_heads: cfg.num_attention_heads as u32,
                         n_kv: cfg.num_key_value_heads as u32,
@@ -1348,19 +1367,21 @@ impl Qwen4MoeVulkanSession {
                 vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
                 trunk_already_run = false;
             } else if compute_logits {
-                // Fuse final output_hc collapse + lm_head right after Layer 39!
+                // Fuse final output_hc collapse + row-chunked lm_head right after Layer 39!
                 self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
-                vk.dispatch(
-                    &vk.p_q4_gemv,
-                    &[&model.lm_slab, &self.act_buf, &self.io_buf],
-                    &Q4GemvPush {
-                        rows: model.lm_head.rows, cols: model.lm_head.cols,
-                        qs_word_off: model.lm_head.qs_word_off, sc_word_off: model.lm_head.sc_word_off,
-                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_logits_f32,
-                        alpha: 1.0, add_to_y: 0,
-                    },
-                    (model.lm_head.rows + 3) / 4, 1, 1,
-                )?;
+                for chunk in &model.lm_chunks {
+                    vk.dispatch(
+                        &vk.p_q4_gemv,
+                        &[&chunk.slab, &self.act_buf, &self.io_buf],
+                        &Q4GemvPush {
+                            rows: chunk.mat.rows, cols: chunk.mat.cols,
+                            qs_word_off: chunk.mat.qs_word_off, sc_word_off: chunk.mat.sc_word_off,
+                            x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_logits_f32 + chunk.row_start,
+                            alpha: 1.0, add_to_y: 0,
+                        },
+                        ((chunk.mat.rows + 3) / 4).min(65535), 1, 1,
+                    )?;
+                }
                 trunk_already_run = false;
             }
 
@@ -1388,5 +1409,8 @@ impl Drop for Qwen4MoeVulkanSession {
         if b1.buffer != 0 { vk.free_buffer(b1); }
         if b2.buffer != 0 { vk.free_buffer(b2); }
         if b3.buffer != 0 { vk.free_buffer(b3); }
+        for kb in self.kv_bufs.drain(..) {
+            if kb.buffer != 0 { vk.free_buffer(kb); }
+        }
     }
 }

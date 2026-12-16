@@ -1,13 +1,15 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// Batched multi-token Q4_G32 SoA GEMM for fast prompt prefill & speculative verification:
+// High-throughput 4x4 tiled Q4_G32 SoA GEMM for prompt prefill & speculative verification:
 // Y[t, r] = dot(W_q4_g32[r, 0..cols], X[t, 0..cols]) for t in 0..batch_tokens.
-// Workgroup (64 threads) processes 1 row x up to 4 tokens per tile (4x weight reuse) with
-// minimal register pressure (unpacks 1 uint32 word at a time -> high occupancy on Adreno/Mali)
-// and grid-stride row looping so gx <= 65535 on all Vulkan 1.1 mobile GPUs.
+// - 4 rows x 4 tokens per 64-thread workgroup (16 outputs/WG, 4x weight reuse + 4x activation reuse!)
+// - Branchless inner loop + 128-bit coalesced uvec4 weight loads + factored -8*sum(x)
+// - Zero-barrier subgroupAdd reduction on 64-wide Adreno wavefronts (1-barrier hybrid on Mali/NVIDIA)
+// - Grid-stride row looping so gx <= 65535 on all mobile Vulkan 1.1 GPUs
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
 layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 
@@ -19,10 +21,17 @@ layout(push_constant) uniform Push {
     uint x_vec4_off;
     uint y_f32_off;
     uint batch;
-    uint y_row_stride; // output stride per token (usually rows)
+    uint y_row_stride;
 } pc;
 
-shared float s_acc[4][64];
+shared float s_sub[16][8];
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1);
+    uint word = slab4[widx >> 2][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -30,69 +39,150 @@ void main() {
     if (t_base >= pc.batch) return;
 
     uint n_groups = pc.cols >> 5;
-    uint row_q_words = pc.cols >> 3;
+    uint qs_u4_off = pc.qs_word_off >> 2;
     uint x_tok_vec4 = pc.cols >> 2;
     uint t_cnt = min(4u, pc.batch - t_base);
 
-    uint x_base0 = pc.x_vec4_off + (t_base + 0u) * x_tok_vec4;
-    uint x_base1 = pc.x_vec4_off + (t_base + min(1u, t_cnt - 1u)) * x_tok_vec4;
-    uint x_base2 = pc.x_vec4_off + (t_base + min(2u, t_cnt - 1u)) * x_tok_vec4;
-    uint x_base3 = pc.x_vec4_off + (t_base + min(3u, t_cnt - 1u)) * x_tok_vec4;
+    uint xb0 = pc.x_vec4_off + (t_base + 0u) * x_tok_vec4;
+    uint xb1 = pc.x_vec4_off + (t_base + min(1u, t_cnt - 1u)) * x_tok_vec4;
+    uint xb2 = pc.x_vec4_off + (t_base + min(2u, t_cnt - 1u)) * x_tok_vec4;
+    uint xb3 = pc.x_vec4_off + (t_base + min(3u, t_cnt - 1u)) * x_tok_vec4;
 
-    for (uint r = gl_WorkGroupID.x; r < pc.rows; r += gl_NumWorkGroups.x) {
-        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-        uint row_q_base = pc.qs_word_off + r * row_q_words;
-        uint row_s_base = r * n_groups;
+    for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {
+        uint r0 = r_base;
+        uint r1 = min(r_base + 1u, pc.rows - 1u);
+        uint r2 = min(r_base + 2u, pc.rows - 1u);
+        uint r3 = min(r_base + 3u, pc.rows - 1u);
+
+        uint q0 = qs_u4_off + r0 * n_groups;
+        uint q1 = qs_u4_off + r1 * n_groups;
+        uint q2 = qs_u4_off + r2 * n_groups;
+        uint q3 = qs_u4_off + r3 * n_groups;
+
+        uint s0 = r0 * n_groups;
+        uint s1 = r1 * n_groups;
+        uint s2 = r2 * n_groups;
+        uint s3 = r3 * n_groups;
+
+        vec4 a0 = vec4(0.0);
+        vec4 a1 = vec4(0.0);
+        vec4 a2 = vec4(0.0);
+        vec4 a3 = vec4(0.0);
 
         for (uint g = lid; g < n_groups; g += 64u) {
-            uint qb = row_q_base + (g << 2);
-            uint sh_idx = row_s_base + g;
-            vec2 s_pair = unpackHalf2x16(slab[pc.sc_word_off + (sh_idx >> 1)]);
-            float sc = ((sh_idx & 1u) == 0u) ? s_pair.x : s_pair.y;
+            uvec4 w0 = slab4[q0 + g];
+            uvec4 w1 = slab4[q1 + g];
+            uvec4 w2 = slab4[q2 + g];
+            uvec4 w3 = slab4[q3 + g];
 
+            vec4 d0 = vec4(0.0), d1 = vec4(0.0), d2 = vec4(0.0), d3 = vec4(0.0);
+            vec4 sx = vec4(0.0);
             uint g8 = g << 3;
-            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
 
             for (uint wi = 0u; wi < 4u; wi++) {
-                uint w = slab[qb + wi];
-                vec4 lo = vec4(float(int(w & 0xFu) - 8), float(int((w >> 8u) & 0xFu) - 8),
-                               float(int((w >> 16u) & 0xFu) - 8), float(int((w >> 24u) & 0xFu) - 8));
-                vec4 hi = vec4(float(int((w >> 4u) & 0xFu) - 8), float(int((w >> 12u) & 0xFu) - 8),
-                               float(int((w >> 20u) & 0xFu) - 8), float(int((w >> 28u) & 0xFu) - 8));
                 uint o_lo = g8 + wi;
                 uint o_hi = o_lo + 4u;
 
-                d0 += dot(lo, x_vec[x_base0 + o_lo]) + dot(hi, x_vec[x_base0 + o_hi]);
-                if (t_cnt > 1u) d1 += dot(lo, x_vec[x_base1 + o_lo]) + dot(hi, x_vec[x_base1 + o_hi]);
-                if (t_cnt > 2u) d2 += dot(lo, x_vec[x_base2 + o_lo]) + dot(hi, x_vec[x_base2 + o_hi]);
-                if (t_cnt > 3u) d3 += dot(lo, x_vec[x_base3 + o_lo]) + dot(hi, x_vec[x_base3 + o_hi]);
+                vec4 x0l = x_vec[xb0 + o_lo], x0h = x_vec[xb0 + o_hi];
+                vec4 x1l = x_vec[xb1 + o_lo], x1h = x_vec[xb1 + o_hi];
+                vec4 x2l = x_vec[xb2 + o_lo], x2h = x_vec[xb2 + o_hi];
+                vec4 x3l = x_vec[xb3 + o_lo], x3h = x_vec[xb3 + o_hi];
+
+                sx += vec4(
+                    dot(x0l + x0h, vec4(8.0)),
+                    dot(x1l + x1h, vec4(8.0)),
+                    dot(x2l + x2h, vec4(8.0)),
+                    dot(x3l + x3h, vec4(8.0))
+                );
+
+                uint u = w0[wi];
+                vec4 lo = vec4(u & 0xFu, (u >> 8u) & 0xFu, (u >> 16u) & 0xFu, (u >> 24u) & 0xFu);
+                vec4 hi = vec4((u >> 4u) & 0xFu, (u >> 12u) & 0xFu, (u >> 20u) & 0xFu, (u >> 28u) & 0xFu);
+                d0 += vec4(dot(lo, x0l) + dot(hi, x0h), dot(lo, x1l) + dot(hi, x1h),
+                           dot(lo, x2l) + dot(hi, x2h), dot(lo, x3l) + dot(hi, x3h));
+
+                u = w1[wi];
+                lo = vec4(u & 0xFu, (u >> 8u) & 0xFu, (u >> 16u) & 0xFu, (u >> 24u) & 0xFu);
+                hi = vec4((u >> 4u) & 0xFu, (u >> 12u) & 0xFu, (u >> 20u) & 0xFu, (u >> 28u) & 0xFu);
+                d1 += vec4(dot(lo, x0l) + dot(hi, x0h), dot(lo, x1l) + dot(hi, x1h),
+                           dot(lo, x2l) + dot(hi, x2h), dot(lo, x3l) + dot(hi, x3h));
+
+                u = w2[wi];
+                lo = vec4(u & 0xFu, (u >> 8u) & 0xFu, (u >> 16u) & 0xFu, (u >> 24u) & 0xFu);
+                hi = vec4((u >> 4u) & 0xFu, (u >> 12u) & 0xFu, (u >> 20u) & 0xFu, (u >> 28u) & 0xFu);
+                d2 += vec4(dot(lo, x0l) + dot(hi, x0h), dot(lo, x1l) + dot(hi, x1h),
+                           dot(lo, x2l) + dot(hi, x2h), dot(lo, x3l) + dot(hi, x3h));
+
+                u = w3[wi];
+                lo = vec4(u & 0xFu, (u >> 8u) & 0xFu, (u >> 16u) & 0xFu, (u >> 24u) & 0xFu);
+                hi = vec4((u >> 4u) & 0xFu, (u >> 12u) & 0xFu, (u >> 20u) & 0xFu, (u >> 28u) & 0xFu);
+                d3 += vec4(dot(lo, x0l) + dot(hi, x0h), dot(lo, x1l) + dot(hi, x1h),
+                           dot(lo, x2l) + dot(hi, x2h), dot(lo, x3l) + dot(hi, x3h));
             }
 
-            a0 += d0 * sc;
-            a1 += d1 * sc;
-            a2 += d2 * sc;
-            a3 += d3 * sc;
+            a0 += (d0 - sx) * read_scale(s0 + g);
+            a1 += (d1 - sx) * read_scale(s1 + g);
+            a2 += (d2 - sx) * read_scale(s2 + g);
+            a3 += (d3 - sx) * read_scale(s3 + g);
         }
 
-        s_acc[0][lid] = a0;
-        s_acc[1][lid] = a1;
-        s_acc[2][lid] = a2;
-        s_acc[3][lid] = a3;
-        barrier();
+        a0 = subgroupAdd(a0);
+        a1 = subgroupAdd(a1);
+        a2 = subgroupAdd(a2);
+        a3 = subgroupAdd(a3);
 
-        for (uint s = 32u; s > 0u; s >>= 1u) {
-            if (lid < s) {
-                s_acc[0][lid] += s_acc[0][lid + s];
-                s_acc[1][lid] += s_acc[1][lid + s];
-                s_acc[2][lid] += s_acc[2][lid + s];
-                s_acc[3][lid] += s_acc[3][lid + s];
+        if (gl_NumSubgroups == 1u) {
+            if (lid == 0u) {
+                uint y0 = pc.y_f32_off + (t_base + 0u) * pc.y_row_stride;
+                y_out[y0 + r0] = a0.x;
+                if (r_base + 1u < pc.rows) y_out[y0 + r1] = a1.x;
+                if (r_base + 2u < pc.rows) y_out[y0 + r2] = a2.x;
+                if (r_base + 3u < pc.rows) y_out[y0 + r3] = a3.x;
+                if (t_cnt > 1u) {
+                    uint y1 = pc.y_f32_off + (t_base + 1u) * pc.y_row_stride;
+                    y_out[y1 + r0] = a0.y;
+                    if (r_base + 1u < pc.rows) y_out[y1 + r1] = a1.y;
+                    if (r_base + 2u < pc.rows) y_out[y1 + r2] = a2.y;
+                    if (r_base + 3u < pc.rows) y_out[y1 + r3] = a3.y;
+                }
+                if (t_cnt > 2u) {
+                    uint y2 = pc.y_f32_off + (t_base + 2u) * pc.y_row_stride;
+                    y_out[y2 + r0] = a0.z;
+                    if (r_base + 1u < pc.rows) y_out[y2 + r1] = a1.z;
+                    if (r_base + 2u < pc.rows) y_out[y2 + r2] = a2.z;
+                    if (r_base + 3u < pc.rows) y_out[y2 + r3] = a3.z;
+                }
+                if (t_cnt > 3u) {
+                    uint y3 = pc.y_f32_off + (t_base + 3u) * pc.y_row_stride;
+                    y_out[y3 + r0] = a0.w;
+                    if (r_base + 1u < pc.rows) y_out[y3 + r1] = a1.w;
+                    if (r_base + 2u < pc.rows) y_out[y3 + r2] = a2.w;
+                    if (r_base + 3u < pc.rows) y_out[y3 + r3] = a3.w;
+                }
+            }
+        } else {
+            if (gl_SubgroupInvocationID == 0u) {
+                s_sub[0][gl_SubgroupID] = a0.x; s_sub[1][gl_SubgroupID] = a0.y;
+                s_sub[2][gl_SubgroupID] = a0.z; s_sub[3][gl_SubgroupID] = a0.w;
+                s_sub[4][gl_SubgroupID] = a1.x; s_sub[5][gl_SubgroupID] = a1.y;
+                s_sub[6][gl_SubgroupID] = a1.z; s_sub[7][gl_SubgroupID] = a1.w;
+                s_sub[8][gl_SubgroupID] = a2.x; s_sub[9][gl_SubgroupID] = a2.y;
+                s_sub[10][gl_SubgroupID] = a2.z; s_sub[11][gl_SubgroupID] = a2.w;
+                s_sub[12][gl_SubgroupID] = a3.x; s_sub[13][gl_SubgroupID] = a3.y;
+                s_sub[14][gl_SubgroupID] = a3.z; s_sub[15][gl_SubgroupID] = a3.w;
+            }
+            barrier();
+            if (lid < 16u) {
+                uint rk = lid >> 2;
+                uint tk = lid & 3u;
+                uint r = r_base + rk;
+                if (r < pc.rows && tk < t_cnt) {
+                    float sum = 0.0;
+                    for (uint k = 0u; k < gl_NumSubgroups; k++) sum += s_sub[lid][k];
+                    y_out[pc.y_f32_off + (t_base + tk) * pc.y_row_stride + r] = sum;
+                }
             }
             barrier();
         }
-
-        if (lid < t_cnt) {
-            y_out[pc.y_f32_off + (t_base + lid) * pc.y_row_stride + r] = s_acc[lid][0];
-        }
-        barrier();
     }
 }

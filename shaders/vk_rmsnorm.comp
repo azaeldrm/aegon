@@ -1,6 +1,11 @@
 #version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 
-// RMSNorm & Grouped RMSNorm (1 workgroup per group; supports optional weights).
+// RMSNorm & Grouped/Batched RMSNorm (1 workgroup per group/token; subgroup-accelerated).
+// w_off encoding:
+//   - 0xFFFFFFFF: unit weights (no multiply)
+//   - bit 31 set (0x80000000 | off): broadcast same weight vector `off` across all workgroups (batched tokens!)
+//   - otherwise: per-group weights at `w_off + grp * group_size`
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer XBuf  { float x_in[]; };
@@ -10,12 +15,12 @@ layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
 layout(push_constant) uniform Push {
     uint group_size;
     uint x_off;
-    uint w_off;     // float index in slab; 0xFFFFFFFF = unit weights (no multiply)
+    uint w_off;
     uint y_off;
     float eps;
 } pc;
 
-shared float s_sq[64];
+shared float s_sub[8];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -29,16 +34,24 @@ void main() {
         float v = x_in[xb + i];
         ss += v * v;
     }
-    s_sq[lid] = ss;
-    barrier();
-    for (uint s = 32u; s > 0u; s >>= 1u) {
-        if (lid < s) s_sq[lid] += s_sq[lid + s];
+
+    float tot = subgroupAdd(ss);
+    if (gl_NumSubgroups > 1u) {
+        if (gl_SubgroupInvocationID == 0u) s_sub[gl_SubgroupID] = tot;
         barrier();
+        tot = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; k++) tot += s_sub[k];
     }
-    float inv = inversesqrt(s_sq[0] / float(n) + pc.eps);
+
+    float inv = inversesqrt(tot / float(n) + pc.eps);
     if (pc.w_off == 0xFFFFFFFFu) {
         for (uint i = lid; i < n; i += 64u) {
             y_out[yb + i] = x_in[xb + i] * inv;
+        }
+    } else if ((pc.w_off & 0x80000000u) != 0u) {
+        uint wb = pc.w_off & 0x7FFFFFFFu;
+        for (uint i = lid; i < n; i += 64u) {
+            y_out[yb + i] = x_in[xb + i] * inv * w_in[wb + i];
         }
     } else {
         uint wb = pc.w_off + grp * n;

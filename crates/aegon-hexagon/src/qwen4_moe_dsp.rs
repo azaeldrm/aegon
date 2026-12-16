@@ -24,8 +24,8 @@ use aegon_cpu::pool::CpuPool;
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 
 const LAYERS_PER_SLAB: usize = 8; // 40 layers -> 5 slabs (~216 MB each)
-const EXPERT_CACHE_SLAB_BYTES: usize = 512 * 1024 * 1024;
-const MAX_EXPERT_CACHE_SLABS: usize = 3; // ~1.5 GB = ~1,554 hot Q2_K experts on 12 GB S24 Ultra
+const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
+const MAX_EXPERT_CACHE_SLABS: usize = 4; // ~1.0 GB = ~1,036 hot Q2_K/Q4_K experts (DMA-BUF friendly on 12 GB S24 Ultra)
 
 #[inline]
 fn silu(x: f32) -> f32 {
