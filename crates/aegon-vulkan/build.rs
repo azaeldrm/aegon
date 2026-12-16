@@ -1,18 +1,83 @@
 use std::env;
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+
+/// Replace the placeholder body of `aegon_sdot4_acc(uint, uint, int)` in disassembled SPIR-V 1.6
+/// with hardware `OpSDotAccSat %int %vx %vy %va PackedVectorFormat4x8Bit`, matching the exact
+/// declared `OpFunctionParameter` IDs so operand order is 100% deterministic.
+fn patch_dp4a_spirv_asm(asm: &str) -> String {
+    assert!(
+        asm.contains("OpCapability Shader"),
+        "expected OpCapability Shader in SPIR-V disassembly"
+    );
+    let mut out = String::with_capacity(asm.len() + 512);
+    let mut injected_caps = false;
+    let mut in_fn = false;
+    let mut saw_label = false;
+    let mut patched_fn = false;
+    let mut params: Vec<String> = Vec::new();
+
+    for line in asm.lines() {
+        if !injected_caps && line.trim() == "OpCapability Shader" {
+            out.push_str(line);
+            out.push('\n');
+            out.push_str("               OpCapability DotProduct\n");
+            out.push_str("               OpCapability DotProductInput4x8BitPacked\n");
+            injected_caps = true;
+            continue;
+        }
+        if line.contains("aegon_sdot4_acc") && line.contains("= OpFunction ") {
+            in_fn = true;
+            saw_label = false;
+            params.clear();
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        if in_fn {
+            if line.contains("OpFunctionParameter") {
+                let id = line.split('=').next().unwrap().trim().to_string();
+                params.push(id);
+                out.push_str(line);
+                out.push('\n');
+            } else if !saw_label && line.contains("= OpLabel") {
+                saw_label = true;
+                assert_eq!(params.len(), 3, "aegon_sdot4_acc must take 3 parameters");
+                out.push_str(line);
+                out.push('\n');
+                out.push_str(&format!("       %dp4a_vx = OpLoad %uint {}\n", params[0]));
+                out.push_str(&format!("       %dp4a_vy = OpLoad %uint {}\n", params[1]));
+                out.push_str(&format!("       %dp4a_va = OpLoad %int {}\n", params[2]));
+                out.push_str("       %dp4a_res = OpSDotAccSat %int %dp4a_vx %dp4a_vy %dp4a_va PackedVectorFormat4x8Bit\n");
+                out.push_str("               OpReturnValue %dp4a_res\n");
+                patched_fn = true;
+            } else if line.trim() == "OpFunctionEnd" {
+                out.push_str(line);
+                out.push('\n');
+                in_fn = false;
+            }
+            // Drop placeholder instructions inside aegon_sdot4_acc
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    assert!(patched_fn, "failed to locate aegon_sdot4_acc in SPIR-V disassembly");
+    out
+}
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("../../shaders");
 
-    let glslc = env::var("GLSLC").unwrap_or_else(|_| {
-        "/home/azael/Android/Sdk/ndk/27.1.12297006/shader-tools/linux-x86_64/glslc".to_string()
-    });
-    let spirv_val = env::var("SPIRV_VAL").unwrap_or_else(|_| {
-        "/home/azael/Android/Sdk/ndk/27.1.12297006/shader-tools/linux-x86_64/spirv-val".to_string()
-    });
+    let tools_dir = "/home/azael/Android/Sdk/ndk/27.1.12297006/shader-tools/linux-x86_64";
+    let glslc = env::var("GLSLC").unwrap_or_else(|_| format!("{tools_dir}/glslc"));
+    let spirv_dis = env::var("SPIRV_DIS").unwrap_or_else(|_| format!("{tools_dir}/spirv-dis"));
+    let spirv_as = env::var("SPIRV_AS").unwrap_or_else(|_| format!("{tools_dir}/spirv-as"));
+    let spirv_opt = env::var("SPIRV_OPT").unwrap_or_else(|_| format!("{tools_dir}/spirv-opt"));
+    let spirv_val = env::var("SPIRV_VAL").unwrap_or_else(|_| format!("{tools_dir}/spirv-val"));
 
     let shaders = [
         "vk_q4_gemv",
@@ -23,10 +88,13 @@ fn main() {
         "vk_rmsnorm",
         "vk_act_mul",
         "vk_attn",
+        "vk_attn_q8",
         "vk_deltanet",
         "vk_conv_silu",
         "vk_qknorm_rope",
+        "vk_qknorm_rope_q8",
         "vk_hc_ops",
+        "vk_quant_act",
     ];
 
     for name in shaders {
@@ -49,4 +117,54 @@ fn main() {
             .expect("failed to execute spirv-val");
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
+
+    // Build SPIR-V 1.6 hardware INT8 DP4A shader (OpSDotAccSat)
+    let dp4a_src = shader_dir.join("vk_q4_gemm_dp4a.comp");
+    let dp4a_raw = out_dir.join("vk_q4_gemm_dp4a_raw.spv");
+    let dp4a_asm_path = out_dir.join("vk_q4_gemm_dp4a.spvasm");
+    let dp4a_patched = out_dir.join("vk_q4_gemm_dp4a_patched.spv");
+    let dp4a_dst = out_dir.join("vk_q4_gemm_dp4a.spv");
+    println!("cargo:rerun-if-changed={}", dp4a_src.display());
+
+    let st = Command::new(&glslc)
+        .args(["-O0", "--target-env=vulkan1.3"])
+        .arg(&dp4a_src)
+        .arg("-o")
+        .arg(&dp4a_raw)
+        .status()
+        .expect("failed to execute glslc for vk_q4_gemm_dp4a");
+    assert!(st.success(), "glslc failed for vk_q4_gemm_dp4a.comp");
+
+    let dis_out = Command::new(&spirv_dis)
+        .arg(&dp4a_raw)
+        .output()
+        .expect("failed to execute spirv-dis");
+    assert!(dis_out.status.success(), "spirv-dis failed for vk_q4_gemm_dp4a");
+    let patched_asm = patch_dp4a_spirv_asm(&String::from_utf8(dis_out.stdout).unwrap());
+    fs::write(&dp4a_asm_path, patched_asm).expect("write patched spvasm");
+
+    let st = Command::new(&spirv_as)
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&dp4a_asm_path)
+        .arg("-o")
+        .arg(&dp4a_patched)
+        .status()
+        .expect("failed to execute spirv-as");
+    assert!(st.success(), "spirv-as failed for vk_q4_gemm_dp4a");
+
+    let st = Command::new(&spirv_opt)
+        .arg("-O")
+        .arg(&dp4a_patched)
+        .arg("-o")
+        .arg(&dp4a_dst)
+        .status()
+        .expect("failed to execute spirv-opt");
+    assert!(st.success(), "spirv-opt failed for vk_q4_gemm_dp4a");
+
+    let st = Command::new(&spirv_val)
+        .args(["--target-env", "vulkan1.3"])
+        .arg(&dp4a_dst)
+        .status()
+        .expect("failed to execute spirv-val for vk_q4_gemm_dp4a");
+    assert!(st.success(), "spirv-val failed for vk_q4_gemm_dp4a.spv");
 }

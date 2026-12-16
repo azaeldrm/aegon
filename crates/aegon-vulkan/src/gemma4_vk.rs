@@ -10,8 +10,8 @@ use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
 use crate::ops::{
-    ActMulPush, AttnPush, LmHeadChunk, Q4GemmPush, Q4GemvPush, Q4MatLoc, QkNormRopePush,
-    RmsNormPush, SlabBuilder, build_lm_head_chunks,
+    ActMulPush, AttnQ8Push, LmHeadChunk, Q4GemmDp4aPush, Q4GemmPush, Q4GemvPush, Q4MatLoc,
+    QkNormRopeQ8Push, QuantActPush, RmsNormPush, SlabBuilder, build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
@@ -22,8 +22,10 @@ struct VkGemma4Layer {
     slab_idx: usize,
     is_sliding: bool,
     shared: bool,
-    kv_k_f32: u32,
-    kv_v_f32: u32,
+    kv_k_q8: u32,
+    kv_k_sc: u32,
+    kv_v_q8: u32,
+    kv_v_sc: u32,
     kv_cap: u32,
     scalar: f32,
     in_norm_f32: u32,
@@ -56,7 +58,7 @@ pub struct Gemma4VulkanModel {
     ple_proj_norm_f32: u32,
     ple_model_proj: Option<Q4MatLoc>,
     lm_chunks: Vec<LmHeadChunk>,
-    kv_total_f32: usize,
+    kv_total_u32: usize,
     max_ctx: usize,
 }
 
@@ -69,20 +71,23 @@ impl Gemma4VulkanModel {
         let tokenizer = weights.load_tokenizer()?;
         let vk = Arc::new(VkContext::new()?);
 
-        // Compute KV cache offsets for producer layers (< first_kv_shared_layer)
+        // Compute Q8_G32 KV cache offsets for producer layers (< first_kv_shared_layer)
+        // 3.76x smaller than FP32: 123.7 MiB -> 32.9 MiB at 2K ctx (unlocks 8K+ ctx in one < 112 MiB buffer!)
         let first_shared = cfg.first_kv_shared_layer();
-        let mut kv_f32 = 0usize;
-        let mut prod_kv_offs = vec![(0u32, 0u32, 0u32); first_shared];
+        let mut kv_u32 = 0usize;
+        let mut prod_kv_offs = vec![(0u32, 0u32, 0u32, 0u32, 0u32); first_shared];
         for l in 0..first_shared {
             let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
             let hd = cfg.layer_head_dim(l);
             let kv_dim = cfg.num_key_value_heads * hd;
             let cap = if is_sliding { cfg.sliding_window.min(max_ctx) } else { max_ctx };
-            let k_off = kv_f32 as u32;
-            kv_f32 += cap * kv_dim;
-            let v_off = kv_f32 as u32;
-            kv_f32 += cap * kv_dim;
-            prod_kv_offs[l] = (k_off, v_off, cap as u32);
+            let q8_w = cap * (kv_dim / 4);
+            let sc_w = cap * (kv_dim / 64);
+            let k_q8 = kv_u32 as u32; kv_u32 += q8_w;
+            let k_sc = kv_u32 as u32; kv_u32 += sc_w;
+            let v_q8 = kv_u32 as u32; kv_u32 += q8_w;
+            let v_sc = kv_u32 as u32; kv_u32 += sc_w;
+            prod_kv_offs[l] = (k_q8, k_sc, v_q8, v_sc, cap as u32);
         }
 
         let mut slabs = Vec::new();
@@ -97,7 +102,7 @@ impl Gemma4VulkanModel {
                 let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
                 let shared = cfg.is_kv_shared(l);
                 let prod = cfg.kv_cache_layer(l);
-                let (kv_k_f32, kv_v_f32, kv_cap) = prod_kv_offs[prod];
+                let (kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc, kv_cap) = prod_kv_offs[prod];
 
                 let scalar = weights.read_f32_vec(&format!("{p}.scalar"))?[0];
                 let in_norm_f32 = sb.push_f32_vec(&weights, &format!("{p}.in_norm"))?;
@@ -136,8 +141,10 @@ impl Gemma4VulkanModel {
                     slab_idx,
                     is_sliding,
                     shared,
-                    kv_k_f32,
-                    kv_v_f32,
+                    kv_k_q8,
+                    kv_k_sc,
+                    kv_v_q8,
+                    kv_v_sc,
                     kv_cap,
                     scalar,
                     in_norm_f32,
@@ -187,7 +194,7 @@ impl Gemma4VulkanModel {
             ple_proj_norm_f32,
             ple_model_proj,
             lm_chunks,
-            kv_total_f32: kv_f32,
+            kv_total_u32: kv_u32,
             max_ctx,
         })
     }
@@ -253,7 +260,7 @@ impl Gemma4VulkanSession {
         let ple_total = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
 
         let effective_ctx = max_ctx.min(model.max_ctx);
-        let kv_buf = model.vk.alloc_buffer(model.kv_total_f32 * 4, false)?;
+        let kv_buf = model.vk.alloc_buffer(model.kv_total_u32 * 4, false)?;
 
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
@@ -481,9 +488,9 @@ impl Gemma4VulkanSession {
             let kv_slot = if layer.is_sliding { (pos as u32) % layer.kv_cap } else { pos as u32 };
             let wg_cnt = if layer.shared { n_heads } else { n_heads + n_kv };
             vk.dispatch(
-                &vk.p_qknorm_rope,
+                &vk.p_qknorm_rope_q8,
                 &[&self.act_buf, slab, &self.act_buf, &self.kv_buf],
-                &QkNormRopePush {
+                &QkNormRopeQ8Push {
                     n_heads,
                     n_kv,
                     hd,
@@ -497,8 +504,10 @@ impl Gemma4VulkanSession {
                     gate_out_off: u32::MAX,
                     q_norm_off: layer.q_norm_f32,
                     k_norm_off: layer.k_norm_f32,
-                    kv_k_off: layer.kv_k_f32,
-                    kv_v_off: layer.kv_v_f32,
+                    kv_k_q8_off: layer.kv_k_q8,
+                    kv_k_sc_off: layer.kv_k_sc,
+                    kv_v_q8_off: layer.kv_v_q8,
+                    kv_v_sc_off: layer.kv_v_sc,
                     kv_slot,
                     kv_stride,
                     pos: pos as u32,
@@ -510,7 +519,7 @@ impl Gemma4VulkanSession {
             )?;
             vk.barrier();
 
-            // GQA Attention (Gemma 4 scale = 1.0!)
+            // GQA Attention (Q8_G32 KV cache, Gemma 4 scale = 1.0!)
             let start_pos = if layer.is_sliding && (pos as u32 + 1) > layer.kv_cap {
                 (pos as u32 + 1) - layer.kv_cap
             } else {
@@ -518,9 +527,9 @@ impl Gemma4VulkanSession {
             };
             let seq_len = (pos as u32 + 1) - start_pos;
             vk.dispatch(
-                &vk.p_attn,
-                &[&self.act_buf, &self.kv_buf, &self.kv_buf, &self.act_buf, &self.act_buf],
-                &AttnPush {
+                &vk.p_attn_q8,
+                &[&self.act_buf, &self.kv_buf, &self.act_buf, &self.act_buf],
+                &AttnQ8Push {
                     n_heads,
                     n_kv,
                     hd,
@@ -530,8 +539,10 @@ impl Gemma4VulkanSession {
                     start_pos,
                     seq_len,
                     q_off: self.off_q,
-                    k_off: layer.kv_k_f32,
-                    v_off: layer.kv_v_f32,
+                    k_q8_off: layer.kv_k_q8,
+                    k_sc_off: layer.kv_k_sc,
+                    v_q8_off: layer.kv_v_q8,
+                    v_sc_off: layer.kv_v_sc,
                     gate_off: u32::MAX,
                     out_off: self.off_attn_out,
                     scale: 1.0,
@@ -790,10 +801,54 @@ impl Gemma4VulkanSession {
         let batch_act = vk.alloc_buffer(cur as usize * 4, false)?;
         let in_ple_f32 = align16((bmax * hs) as u32);
         let batch_in = vk.alloc_buffer((in_ple_f32 as usize + (bmax * prod_ple).max(16)) * 4, true)?;
+        let max_q_cols = hs.max(inter).max(max_q).max(ple_dim).max(32);
+        let batch_q = vk.alloc_buffer(bmax * max_q_cols, false)?;
+        let batch_m = vk.alloc_buffer(bmax * (max_q_cols / 32) * 8, false)?;
         let mut h_batch = vec![0.0f32; bmax * hs];
         let mut ple_batch = vec![0.0f32; bmax * prod_ple];
         let emb_scale = (hs as f32).sqrt();
         let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+
+        let quant_if_dp4a = |x_f32_off: u32, cols: u32, b_u: u32| -> Result<(), String> {
+            if vk.p_q4_gemm_dp4a.is_some() {
+                let tot_grp = b_u * (cols / 32);
+                vk.dispatch(
+                    &vk.p_quant_act,
+                    &[&batch_act, &batch_q, &batch_m],
+                    &QuantActPush { total_groups: tot_grp, x_vec4_off: x_f32_off / 4, q_word_off: 0, meta_vec2_off: 0 },
+                    (tot_grp + 7) / 8, 1, 1,
+                )?;
+                vk.barrier();
+            }
+            Ok(())
+        };
+        let dispatch_gemm = |slab: &VkBuf, rows: u32, mat: Q4MatLoc, x_f32_off: u32, y_f32_off: u32, y_row_stride: u32, b_u: u32, gy: u32| -> Result<(), String> {
+            if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
+                vk.dispatch(
+                    p_dp4a,
+                    &[slab, &batch_q, &batch_m, &batch_act],
+                    &Q4GemmDp4aPush {
+                        rows, cols: mat.cols,
+                        qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                        q_uvec4_off: 0, meta_vec2_off: 0,
+                        y_f32_off, batch: b_u, y_row_stride,
+                    },
+                    ((rows + 3) / 4).min(65535), gy, 1,
+                )
+            } else {
+                vk.dispatch(
+                    &vk.p_q4_gemm,
+                    &[slab, &batch_act, &batch_act],
+                    &Q4GemmPush {
+                        rows, cols: mat.cols,
+                        qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                        x_vec4_off: x_f32_off / 4, y_f32_off,
+                        batch: b_u, y_row_stride,
+                    },
+                    ((rows + 3) / 4).min(65535), gy, 1,
+                )
+            }
+        };
 
         let mut offset = 0usize;
         let res = (|| -> Result<(), String> {
@@ -847,17 +902,8 @@ impl Gemma4VulkanSession {
                     let prod_ple_u = prod_ple as u32;
                     let tot_ple = b_u * prod_ple_u;
                     let mp_scale = (hs as f32).powf(-0.5);
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[&m.final_norm_slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: prod_ple_u, cols: mp.cols,
-                            qs_word_off: mp.qs_word_off, sc_word_off: mp.sc_word_off,
-                            x_vec4_off: b_h / 4, y_f32_off: b_ple_tmp,
-                            batch: b_u, y_row_stride: prod_ple_u,
-                        },
-                        (prod_ple_u + 3) / 4, gy, 1,
-                    )?;
+                    quant_if_dp4a(b_h, mp.cols, b_u)?;
+                    dispatch_gemm(&m.final_norm_slab, prod_ple_u, *mp, b_h, b_ple_tmp, prod_ple_u, b_u, gy)?;
                     vk.barrier();
                     vk.dispatch(
                         &vk.p_act_mul,
@@ -920,46 +966,17 @@ impl Gemma4VulkanSession {
                         b_u, 1, 1,
                     )?;
                     vk.barrier();
+                    quant_if_dp4a(b_norm, hs_u, b_u)?;
 
-                    // Batched 4x4 Q, K, V GEMMs
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: layer.q.rows, cols: layer.q.cols,
-                            qs_word_off: layer.q.qs_word_off, sc_word_off: layer.q.sc_word_off,
-                            x_vec4_off: b_norm / 4, y_f32_off: b_q_in,
-                            batch: b_u, y_row_stride: q_dim,
-                        },
-                        (layer.q.rows + 3) / 4, gy, 1,
-                    )?;
+                    // Batched 4x4 Q, K, V GEMMs (hardware DP4A when supported)
                     let km = layer.k.as_ref().unwrap();
                     let vm = layer.v.as_ref().unwrap();
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: km.rows, cols: km.cols,
-                            qs_word_off: km.qs_word_off, sc_word_off: km.sc_word_off,
-                            x_vec4_off: b_norm / 4, y_f32_off: b_k,
-                            batch: b_u, y_row_stride: kv_stride,
-                        },
-                        (km.rows + 3) / 4, gy, 1,
-                    )?;
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: vm.rows, cols: vm.cols,
-                            qs_word_off: vm.qs_word_off, sc_word_off: vm.sc_word_off,
-                            x_vec4_off: b_norm / 4, y_f32_off: b_v,
-                            batch: b_u, y_row_stride: kv_stride,
-                        },
-                        (vm.rows + 3) / 4, gy, 1,
-                    )?;
+                    dispatch_gemm(slab, layer.q.rows, layer.q, b_norm, b_q_in, q_dim, b_u, gy)?;
+                    dispatch_gemm(slab, km.rows, *km, b_norm, b_k, kv_stride, b_u, gy)?;
+                    dispatch_gemm(slab, vm.rows, *vm, b_norm, b_v, kv_stride, b_u, gy)?;
                     vk.barrier();
 
-                    // Q/K norm + RoPE + V unit-norm + GQA Attention
+                    // Q/K norm + RoPE + V unit-norm -> Q8_G32 KV cache + GQA Attention
                     let (rope_angles, rope_theta) = if layer.is_sliding {
                         (hd / 2, cfg.rope_theta_sliding)
                     } else {
@@ -971,9 +988,9 @@ impl Gemma4VulkanSession {
                             let p_cur = pos0 as u32 + t;
                             let kv_slot = if layer.is_sliding { p_cur % layer.kv_cap } else { p_cur };
                             vk.dispatch(
-                                &vk.p_qknorm_rope,
+                                &vk.p_qknorm_rope_q8,
                                 &[&batch_act, slab, &batch_act, &self.kv_buf],
-                                &QkNormRopePush {
+                                &QkNormRopeQ8Push {
                                     n_heads, n_kv, hd, rope_angles,
                                     rope_pair_stride: hd / 2, rope_denom: hd,
                                     q_in_off: b_q_in + t * q_dim,
@@ -983,8 +1000,10 @@ impl Gemma4VulkanSession {
                                     gate_out_off: u32::MAX,
                                     q_norm_off: layer.q_norm_f32,
                                     k_norm_off: layer.k_norm_f32,
-                                    kv_k_off: layer.kv_k_f32,
-                                    kv_v_off: layer.kv_v_f32,
+                                    kv_k_q8_off: layer.kv_k_q8,
+                                    kv_k_sc_off: layer.kv_k_sc,
+                                    kv_v_q8_off: layer.kv_v_q8,
+                                    kv_v_sc_off: layer.kv_v_sc,
                                     kv_slot, kv_stride, pos: p_cur, rope_theta, eps, norm_v: 1,
                                 },
                                 n_heads + n_kv, 1, 1,
@@ -1000,13 +1019,14 @@ impl Gemma4VulkanSession {
                             };
                             let seq_len = (p_cur + 1) - start_pos;
                             vk.dispatch(
-                                &vk.p_attn,
-                                &[&batch_act, &self.kv_buf, &self.kv_buf, &batch_act, &batch_act],
-                                &AttnPush {
+                                &vk.p_attn_q8,
+                                &[&batch_act, &self.kv_buf, &batch_act, &batch_act],
+                                &AttnQ8Push {
                                     n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
                                     is_sliding: layer.is_sliding as u32, start_pos, seq_len,
                                     q_off: b_q + t * q_dim,
-                                    k_off: layer.kv_k_f32, v_off: layer.kv_v_f32,
+                                    k_q8_off: layer.kv_k_q8, k_sc_off: layer.kv_k_sc,
+                                    v_q8_off: layer.kv_v_q8, v_sc_off: layer.kv_v_sc,
                                     gate_off: u32::MAX,
                                     out_off: b_attn + t * q_dim,
                                     scale: 1.0,
@@ -1020,9 +1040,9 @@ impl Gemma4VulkanSession {
                             let p_cur = pos0 as u32 + t;
                             let kv_slot = p_cur % layer.kv_cap;
                             vk.dispatch(
-                                &vk.p_qknorm_rope,
+                                &vk.p_qknorm_rope_q8,
                                 &[&batch_act, slab, &batch_act, &self.kv_buf],
-                                &QkNormRopePush {
+                                &QkNormRopeQ8Push {
                                     n_heads, n_kv, hd, rope_angles,
                                     rope_pair_stride: hd / 2, rope_denom: hd,
                                     q_in_off: b_q_in + t * q_dim,
@@ -1032,8 +1052,10 @@ impl Gemma4VulkanSession {
                                     gate_out_off: u32::MAX,
                                     q_norm_off: layer.q_norm_f32,
                                     k_norm_off: layer.k_norm_f32,
-                                    kv_k_off: layer.kv_k_f32,
-                                    kv_v_off: layer.kv_v_f32,
+                                    kv_k_q8_off: layer.kv_k_q8,
+                                    kv_k_sc_off: layer.kv_k_sc,
+                                    kv_v_q8_off: layer.kv_v_q8,
+                                    kv_v_sc_off: layer.kv_v_sc,
                                     kv_slot, kv_stride, pos: p_cur, rope_theta, eps, norm_v: 1,
                                 },
                                 n_heads + n_kv, 1, 1,
@@ -1042,13 +1064,14 @@ impl Gemma4VulkanSession {
                             let start_pos = if (p_cur + 1) > layer.kv_cap { (p_cur + 1) - layer.kv_cap } else { 0 };
                             let seq_len = (p_cur + 1) - start_pos;
                             vk.dispatch(
-                                &vk.p_attn,
-                                &[&batch_act, &self.kv_buf, &self.kv_buf, &batch_act, &batch_act],
-                                &AttnPush {
+                                &vk.p_attn_q8,
+                                &[&batch_act, &self.kv_buf, &batch_act, &batch_act],
+                                &AttnQ8Push {
                                     n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
                                     is_sliding: 1, start_pos, seq_len,
                                     q_off: b_q + t * q_dim,
-                                    k_off: layer.kv_k_f32, v_off: layer.kv_v_f32,
+                                    k_q8_off: layer.kv_k_q8, k_sc_off: layer.kv_k_sc,
+                                    v_q8_off: layer.kv_v_q8, v_sc_off: layer.kv_v_sc,
                                     gate_off: u32::MAX,
                                     out_off: b_attn + t * q_dim,
                                     scale: 1.0,
@@ -1060,17 +1083,8 @@ impl Gemma4VulkanSession {
                     }
 
                     // Batched O proj -> post_attn_norm -> residual add
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: layer.o.rows, cols: layer.o.cols,
-                            qs_word_off: layer.o.qs_word_off, sc_word_off: layer.o.sc_word_off,
-                            x_vec4_off: b_attn / 4, y_f32_off: b_o,
-                            batch: b_u, y_row_stride: hs_u,
-                        },
-                        (layer.o.rows + 3) / 4, gy, 1,
-                    )?;
+                    quant_if_dp4a(b_attn, layer.o.cols, b_u)?;
+                    dispatch_gemm(slab, layer.o.rows, layer.o, b_attn, b_o, hs_u, b_u, gy)?;
                     vk.barrier();
                     vk.dispatch(
                         &vk.p_rmsnorm,
@@ -1103,28 +1117,9 @@ impl Gemma4VulkanSession {
                         b_u, 1, 1,
                     )?;
                     vk.barrier();
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: layer.gate.rows, cols: layer.gate.cols,
-                            qs_word_off: layer.gate.qs_word_off, sc_word_off: layer.gate.sc_word_off,
-                            x_vec4_off: b_norm / 4, y_f32_off: b_gate,
-                            batch: b_u, y_row_stride: inter_u,
-                        },
-                        (layer.gate.rows + 3) / 4, gy, 1,
-                    )?;
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: layer.up.rows, cols: layer.up.cols,
-                            qs_word_off: layer.up.qs_word_off, sc_word_off: layer.up.sc_word_off,
-                            x_vec4_off: b_norm / 4, y_f32_off: b_up,
-                            batch: b_u, y_row_stride: inter_u,
-                        },
-                        (layer.up.rows + 3) / 4, gy, 1,
-                    )?;
+                    quant_if_dp4a(b_norm, hs_u, b_u)?;
+                    dispatch_gemm(slab, layer.gate.rows, layer.gate, b_norm, b_gate, inter_u, b_u, gy)?;
+                    dispatch_gemm(slab, layer.up.rows, layer.up, b_norm, b_up, inter_u, b_u, gy)?;
                     vk.barrier();
                     vk.dispatch(
                         &vk.p_act_mul,
@@ -1133,17 +1128,8 @@ impl Gemma4VulkanSession {
                         (tot_inter + 63) / 64, 1, 1,
                     )?;
                     vk.barrier();
-                    vk.dispatch(
-                        &vk.p_q4_gemm,
-                        &[slab, &batch_act, &batch_act],
-                        &Q4GemmPush {
-                            rows: layer.down.rows, cols: layer.down.cols,
-                            qs_word_off: layer.down.qs_word_off, sc_word_off: layer.down.sc_word_off,
-                            x_vec4_off: b_act / 4, y_f32_off: b_o,
-                            batch: b_u, y_row_stride: hs_u,
-                        },
-                        (layer.down.rows + 3) / 4, gy, 1,
-                    )?;
+                    quant_if_dp4a(b_act, inter_u, b_u)?;
+                    dispatch_gemm(slab, layer.down.rows, layer.down, b_act, b_o, hs_u, b_u, gy)?;
                     vk.barrier();
                     vk.dispatch(
                         &vk.p_rmsnorm,
@@ -1168,17 +1154,8 @@ impl Gemma4VulkanSession {
                     if let (Some(pg), Some(pp)) = (&layer.ple_gate, &layer.ple_proj) {
                         let ple_u = ple_dim as u32;
                         let prod_ple_u = prod_ple as u32;
-                        vk.dispatch(
-                            &vk.p_q4_gemm,
-                            &[slab, &batch_act, &batch_act],
-                            &Q4GemmPush {
-                                rows: pg.rows, cols: pg.cols,
-                                qs_word_off: pg.qs_word_off, sc_word_off: pg.sc_word_off,
-                                x_vec4_off: b_h / 4, y_f32_off: b_ple_gate,
-                                batch: b_u, y_row_stride: ple_u,
-                            },
-                            (pg.rows + 3) / 4, gy, 1,
-                        )?;
+                        quant_if_dp4a(b_h, pg.cols, b_u)?;
+                        dispatch_gemm(slab, pg.rows, *pg, b_h, b_ple_gate, ple_u, b_u, gy)?;
                         vk.barrier();
                         for t in 0..b_u {
                             vk.dispatch(
@@ -1195,17 +1172,8 @@ impl Gemma4VulkanSession {
                             )?;
                         }
                         vk.barrier();
-                        vk.dispatch(
-                            &vk.p_q4_gemm,
-                            &[slab, &batch_act, &batch_act],
-                            &Q4GemmPush {
-                                rows: pp.rows, cols: pp.cols,
-                                qs_word_off: pp.qs_word_off, sc_word_off: pp.sc_word_off,
-                                x_vec4_off: b_ple_gate / 4, y_f32_off: b_o,
-                                batch: b_u, y_row_stride: hs_u,
-                            },
-                            (pp.rows + 3) / 4, gy, 1,
-                        )?;
+                        quant_if_dp4a(b_ple_gate, pp.cols, b_u)?;
+                        dispatch_gemm(slab, pp.rows, *pp, b_ple_gate, b_o, hs_u, b_u, gy)?;
                         vk.barrier();
                         vk.dispatch(
                             &vk.p_rmsnorm,
@@ -1248,6 +1216,8 @@ impl Gemma4VulkanSession {
 
         vk.free_buffer(batch_act);
         vk.free_buffer(batch_in);
+        vk.free_buffer(batch_q);
+        vk.free_buffer(batch_m);
         res?;
 
         // Run the final prompt token through all 42 layers + final_norm + lm_head

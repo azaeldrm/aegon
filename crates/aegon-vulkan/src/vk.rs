@@ -54,6 +54,8 @@ const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 = 1000280000;
 
 const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x1;
@@ -79,6 +81,20 @@ const VK_WHOLE_SIZE: VkDeviceSize = !0u64;
 
 const fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
     (variant << 29) | (major << 22) | (minor << 12) | patch
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceFeatures2 {
+    s_type: u32,
+    p_next: *mut c_void,
+    features: [VkBool32; 55],
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
+    s_type: u32,
+    p_next: *mut c_void,
+    shader_integer_dot_product: VkBool32,
 }
 
 #[repr(C)]
@@ -423,6 +439,8 @@ type PfnWaitForFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence, VkBo
 type PfnResetFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> VkResult;
 type PfnQueueSubmit = unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> VkResult;
 type PfnQueueWaitIdle = unsafe extern "C" fn(VkQueue) -> VkResult;
+type PfnEnumerateInstanceVersion = unsafe extern "C" fn(*mut u32) -> VkResult;
+type PfnGetPhysicalDeviceFeatures2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
 
 unsafe fn load_vk_proc<T>(get_proc: PfnGetInstanceProcAddr, inst: VkInstance, name: &str) -> Result<T, String> {
     let c = CString::new(name).unwrap();
@@ -437,15 +455,19 @@ unsafe fn load_vk_proc<T>(get_proc: PfnGetInstanceProcAddr, inst: VkInstance, na
 // Embedded SPIR-V shaders validated by spirv-val at compile time
 const SPV_Q4_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv.spv"));
 const SPV_Q4_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm.spv"));
+const SPV_Q4_GEMM_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm_dp4a.spv"));
+const SPV_QUANT_ACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_act.spv"));
 const SPV_Q2K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2k_gemv.spv"));
 const SPV_Q4K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4k_gemv.spv"));
 const SPV_F32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_f32_gemv.spv"));
 const SPV_RMSNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm.spv"));
 const SPV_ACT_MUL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_act_mul.spv"));
 const SPV_ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn.spv"));
+const SPV_ATTN_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn_q8.spv"));
 const SPV_DELTANET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_deltanet.spv"));
 const SPV_CONV_SILU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_conv_silu.spv"));
 const SPV_QKNORM_ROPE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_qknorm_rope.spv"));
+const SPV_QKNORM_ROPE_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_qknorm_rope_q8.spv"));
 const SPV_HC_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_hc_ops.spv"));
 
 pub struct VkPipelineObj {
@@ -468,6 +490,7 @@ unsafe impl Sync for VkBuf {}
 pub struct VkContext {
     pub device_name: String,
     pub is_uma: bool,
+    pub has_dp4a: bool,
     instance: VkInstance,
     device: VkDevice,
     queue: VkQueue,
@@ -479,15 +502,19 @@ pub struct VkContext {
     // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
     pub p_q4_gemm: VkPipelineObj,
+    pub p_q4_gemm_dp4a: Option<VkPipelineObj>,
+    pub p_quant_act: VkPipelineObj,
     pub p_q2k_gemv: VkPipelineObj,
     pub p_q4k_gemv: VkPipelineObj,
     pub p_f32_gemv: VkPipelineObj,
     pub p_rmsnorm: VkPipelineObj,
     pub p_act_mul: VkPipelineObj,
     pub p_attn: VkPipelineObj,
+    pub p_attn_q8: VkPipelineObj,
     pub p_deltanet: VkPipelineObj,
     pub p_conv_silu: VkPipelineObj,
     pub p_qknorm_rope: VkPipelineObj,
+    pub p_qknorm_rope_q8: VkPipelineObj,
     pub p_hc_ops: VkPipelineObj,
     // Function pointers
     destroy_instance: PfnDestroyInstance,
@@ -549,6 +576,18 @@ impl VkContext {
         let get_proc: PfnGetInstanceProcAddr = unsafe { std::mem::transmute(gipa_ptr) };
 
         let create_instance: PfnCreateInstance = unsafe { load_vk_proc(get_proc, ptr::null_mut(), "vkCreateInstance")? };
+        let inst_api_ver = if let Ok(enum_ver) = unsafe {
+            load_vk_proc::<PfnEnumerateInstanceVersion>(get_proc, ptr::null_mut(), "vkEnumerateInstanceVersion")
+        } {
+            let mut v = vk_make_api_version(0, 1, 1, 0);
+            if unsafe { enum_ver(&mut v) } == VK_SUCCESS && v >= vk_make_api_version(0, 1, 3, 0) {
+                vk_make_api_version(0, 1, 3, 0)
+            } else {
+                vk_make_api_version(0, 1, 1, 0)
+            }
+        } else {
+            vk_make_api_version(0, 1, 1, 0)
+        };
         let app_name = CString::new("aegon").unwrap();
         let app_info = VkApplicationInfo {
             s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -557,7 +596,7 @@ impl VkContext {
             application_version: 1,
             p_engine_name: app_name.as_ptr(),
             engine_version: 1,
-            api_version: vk_make_api_version(0, 1, 1, 0),
+            api_version: inst_api_ver,
         };
         let ici = VkInstanceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -595,6 +634,7 @@ impl VkContext {
         let mut best_phys = phys_devs[0];
         let mut best_rank = 0u32;
         let mut best_type = 0u32;
+        let mut best_api_ver = 0u32;
         let mut best_name = String::new();
         for &pd in &phys_devs {
             let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
@@ -608,6 +648,7 @@ impl VkContext {
             if rank > best_rank {
                 best_rank = rank;
                 best_type = props.device_type;
+                best_api_ver = props.api_version;
                 best_phys = pd;
                 best_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
                     .to_string_lossy()
@@ -635,6 +676,35 @@ impl VkContext {
         });
         let is_uma = best_type != 2 && has_unified_mem;
 
+        // Query Vulkan 1.3 hardware INT8 DP4A (shaderIntegerDotProduct) support
+        let dp4a_env_ok = std::env::var("AEGON_VK_DP4A")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let mut dp_feat = VkPhysicalDeviceShaderIntegerDotProductFeatures {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+            p_next: ptr::null_mut(),
+            shader_integer_dot_product: 0,
+        };
+        let mut has_dp4a = false;
+        if dp4a_env_ok
+            && inst_api_ver >= vk_make_api_version(0, 1, 3, 0)
+            && best_api_ver >= vk_make_api_version(0, 1, 3, 0)
+        {
+            if let Ok(get_feat2) = unsafe {
+                load_vk_proc::<PfnGetPhysicalDeviceFeatures2>(get_proc, instance, "vkGetPhysicalDeviceFeatures2")
+            } {
+                let mut f2 = VkPhysicalDeviceFeatures2 {
+                    s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+                    p_next: (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast(),
+                    features: [0; 55],
+                };
+                unsafe { get_feat2(best_phys, &mut f2) };
+                if dp_feat.shader_integer_dot_product != 0 {
+                    has_dp4a = true;
+                }
+            }
+        }
+
         let prio = 1.0f32;
         let qci = VkDeviceQueueCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
@@ -646,7 +716,11 @@ impl VkContext {
         };
         let dci = VkDeviceCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: ptr::null(),
+            p_next: if has_dp4a {
+                (&dp_feat as *const VkPhysicalDeviceShaderIntegerDotProductFeatures).cast()
+            } else {
+                ptr::null()
+            },
             flags: 0,
             queue_create_info_count: 1,
             p_queue_create_infos: &qci,
@@ -846,20 +920,35 @@ impl VkContext {
 
         let p_q4_gemv = make_pipe(SPV_Q4_GEMV, 3, 32)?;
         let p_q4_gemm = make_pipe(SPV_Q4_GEMM, 3, 32)?;
+        let p_q4_gemm_dp4a = if has_dp4a {
+            match make_pipe(SPV_Q4_GEMM_DP4A, 4, 36) {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    has_dp4a = false;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let p_quant_act = make_pipe(SPV_QUANT_ACT, 3, 16)?;
         let p_q2k_gemv = make_pipe(SPV_Q2K_GEMV, 3, 24)?;
         let p_q4k_gemv = make_pipe(SPV_Q4K_GEMV, 3, 24)?;
         let p_f32_gemv = make_pipe(SPV_F32_GEMV, 3, 20)?;
         let p_rmsnorm = make_pipe(SPV_RMSNORM, 3, 20)?;
         let p_act_mul = make_pipe(SPV_ACT_MUL, 3, 24)?;
         let p_attn = make_pipe(SPV_ATTN, 5, 56)?;
+        let p_attn_q8 = make_pipe(SPV_ATTN_Q8, 4, 64)?;
         let p_deltanet = make_pipe(SPV_DELTANET, 4, 68)?;
         let p_conv_silu = make_pipe(SPV_CONV_SILU, 4, 20)?;
         let p_qknorm_rope = make_pipe(SPV_QKNORM_ROPE, 4, 84)?;
+        let p_qknorm_rope_q8 = make_pipe(SPV_QKNORM_ROPE_Q8, 4, 92)?;
         let p_hc_ops = make_pipe(SPV_HC_OPS, 1, 36)?;
 
         Ok(Self {
             device_name: best_name,
             is_uma,
+            has_dp4a,
             instance,
             device,
             queue,
@@ -870,15 +959,19 @@ impl VkContext {
             mem_props,
             p_q4_gemv,
             p_q4_gemm,
+            p_q4_gemm_dp4a,
+            p_quant_act,
             p_q2k_gemv,
             p_q4k_gemv,
             p_f32_gemv,
             p_rmsnorm,
             p_act_mul,
             p_attn,
+            p_attn_q8,
             p_deltanet,
             p_conv_silu,
             p_qknorm_rope,
+            p_qknorm_rope_q8,
             p_hc_ops,
             destroy_instance,
             destroy_device,
@@ -1256,17 +1349,25 @@ impl Drop for VkContext {
             for p in [
                 &self.p_q4_gemv,
                 &self.p_q4_gemm,
+                &self.p_quant_act,
                 &self.p_q2k_gemv,
                 &self.p_q4k_gemv,
                 &self.p_f32_gemv,
                 &self.p_rmsnorm,
                 &self.p_act_mul,
                 &self.p_attn,
+                &self.p_attn_q8,
                 &self.p_deltanet,
                 &self.p_conv_silu,
                 &self.p_qknorm_rope,
+                &self.p_qknorm_rope_q8,
                 &self.p_hc_ops,
             ] {
+                (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+            }
+            if let Some(p) = &self.p_q4_gemm_dp4a {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
                 (self.destroy_dsl)(self.device, p.dsl, ptr::null());
@@ -1506,5 +1607,257 @@ mod tests {
         vk.free_buffer(w_buf);
         vk.free_buffer(x_buf);
         vk.free_buffer(y_buf);
+    }
+
+    #[test]
+    fn vulkan_dp4a_gemm_and_q8_kv_attn_accuracy() {
+        let vk = match VkContext::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("skipping Vulkan DP4A/Q8KV test (no ICD): {e}");
+                return;
+            }
+        };
+        eprintln!(
+            "Testing DP4A & Q8 KV on: {} (UMA={}, DP4A={})",
+            vk.device_name, vk.is_uma, vk.has_dp4a
+        );
+
+        // 1. Test hardware INT8 DP4A (vk_quant_act + vk_q4_gemm_dp4a) against FP32 reference
+        if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
+            let rows = 128usize;
+            let cols = 512usize;
+            let batch = 8usize;
+            let n_groups = cols / 32;
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            let total = q4_g32_total_bytes(rows, cols);
+            let mut slab = vec![0u8; total];
+            let mut w_deq = vec![0.0f32; rows * cols];
+            let mut sc_tmp = vec![0u16; n_groups];
+            let (qs_all, sc_rest) = slab.split_at_mut(sc_off);
+            for r in 0..rows {
+                let mut row_f = vec![0.0f32; cols];
+                for c in 0..cols {
+                    row_f[c] = (((r * 17 + c * 31) % 251) as f32 - 125.0) * 0.01;
+                }
+                let q_dst = &mut qs_all[r * (cols / 2)..(r + 1) * (cols / 2)];
+                quantize_row_q4_g32(&row_f, q_dst, &mut sc_tmp);
+                let s_dst = &mut sc_rest[r * n_groups * 2..(r + 1) * n_groups * 2];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    s_dst[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                    let sc = aegon_core::quant::f16_to_f32(h);
+                    for j in 0..16 {
+                        let b = q_dst[g * 16 + j];
+                        w_deq[r * cols + g * 32 + j] = ((b & 0x0f) as i32 - 8) as f32 * sc;
+                        w_deq[r * cols + g * 32 + 16 + j] = ((b >> 4) as i32 - 8) as f32 * sc;
+                    }
+                }
+            }
+            let mut x_host = vec![0.0f32; batch * cols];
+            for t in 0..batch {
+                for c in 0..cols {
+                    x_host[t * cols + c] = (((t * 53 + c * 13) % 199) as f32 - 99.0) * 0.02;
+                }
+            }
+            let w_buf = vk.upload_device_buffer(&slab).unwrap();
+            let x_buf = vk.alloc_buffer(batch * cols * 4, true).unwrap();
+            let q_buf = vk.alloc_buffer(batch * n_groups * 32, false).unwrap();
+            let m_buf = vk.alloc_buffer(batch * n_groups * 8, false).unwrap();
+            let y_buf = vk.alloc_buffer(batch * rows * 4, true).unwrap();
+            unsafe {
+                ptr::copy_nonoverlapping(x_host.as_ptr() as *const u8, x_buf.mapped, batch * cols * 4);
+            }
+            let tot_grp = (batch * n_groups) as u32;
+            vk.begin_batch().unwrap();
+            vk.dispatch(
+                &vk.p_quant_act,
+                &[&x_buf, &q_buf, &m_buf],
+                &crate::ops::QuantActPush {
+                    total_groups: tot_grp,
+                    x_vec4_off: 0,
+                    q_word_off: 0,
+                    meta_vec2_off: 0,
+                },
+                (tot_grp + 7) / 8,
+                1,
+                1,
+            )
+            .unwrap();
+            vk.barrier();
+            vk.dispatch(
+                p_dp4a,
+                &[&w_buf, &q_buf, &m_buf, &y_buf],
+                &crate::ops::Q4GemmDp4aPush {
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    qs_word_off: 0,
+                    sc_word_off: (sc_off / 4) as u32,
+                    q_uvec4_off: 0,
+                    meta_vec2_off: 0,
+                    y_f32_off: 0,
+                    batch: batch as u32,
+                    y_row_stride: rows as u32,
+                },
+                ((rows + 3) / 4) as u32,
+                ((batch + 3) / 4) as u32,
+                1,
+            )
+            .unwrap();
+            vk.submit_and_wait().unwrap();
+
+            let y_dp4a = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, batch * rows) };
+            let mut max_abs_f32 = 0.0f32;
+            let mut max_abs_q8 = 0.0f32;
+            let mut x_q = vec![0i8; cols];
+            let mut x_sc = vec![0.0f32; n_groups];
+            let mut x_sum = vec![0i32; n_groups];
+            for t in 0..batch {
+                aegon_core::quant::quantize_act_q8_g32(
+                    &x_host[t * cols..(t + 1) * cols],
+                    &mut x_q,
+                    &mut x_sc,
+                    &mut x_sum,
+                );
+                for r in 0..rows {
+                    let expected_f32: f32 = (0..cols)
+                        .map(|c| w_deq[r * cols + c] * x_host[t * cols + c])
+                        .sum();
+                    let mut expected_q8 = 0.0f32;
+                    for g in 0..n_groups {
+                        let s_off = sc_off + (r * n_groups + g) * 2;
+                        let wsc = aegon_core::quant::f16_to_f32(u16::from_le_bytes([slab[s_off], slab[s_off + 1]]));
+                        let q_off = r * (cols / 2) + g * 16;
+                        let mut idot = 0i32;
+                        for j in 0..16 {
+                            let b = slab[q_off + j];
+                            idot += (b & 0x0f) as i32 * x_q[g * 32 + j] as i32;
+                            idot += (b >> 4) as i32 * x_q[g * 32 + 16 + j] as i32;
+                        }
+                        expected_q8 += wsc * (idot as f32 - 8.0 * x_sum[g] as f32) * x_sc[g];
+                    }
+                    let err_f32 = (y_dp4a[t * rows + r] - expected_f32).abs();
+                    let err_q8 = (y_dp4a[t * rows + r] - expected_q8).abs();
+                    if err_f32 > max_abs_f32 { max_abs_f32 = err_f32; }
+                    if err_q8 > max_abs_q8 { max_abs_q8 = err_q8; }
+                }
+            }
+            eprintln!("Vulkan DP4A Q4xQ8 GEMM PASS: vs_q8_exact={max_abs_q8:.2e}, vs_f32={max_abs_f32:.4}");
+            assert!(max_abs_q8 < 5e-3, "DP4A vs exact Q8xQ4 max_err={max_abs_q8}");
+
+            vk.free_buffer(w_buf);
+            vk.free_buffer(x_buf);
+            vk.free_buffer(q_buf);
+            vk.free_buffer(m_buf);
+            vk.free_buffer(y_buf);
+        }
+
+        // 2. Test Q8_G32 KV cache (vk_qknorm_rope_q8 + vk_attn_q8) vs FP32 (vk_qknorm_rope + vk_attn)
+        let n_heads = 8u32;
+        let n_kv = 2u32;
+        let hd = 256u32;
+        let kv_stride = n_kv * hd;
+        let kv_cap = 16u32;
+        let seq_len = 8u32;
+        let q_dim = (n_heads * hd) as usize;
+        let kv_dim = kv_stride as usize;
+
+        let in_buf = vk.alloc_buffer((q_dim + kv_dim * 2) * 4, true).unwrap();
+        let param_buf = vk.alloc_buffer(hd as usize * 2 * 4, true).unwrap();
+        let out_f32 = vk.alloc_buffer((q_dim * 2) * 4, true).unwrap();
+        let out_q8 = vk.alloc_buffer((q_dim * 2) * 4, true).unwrap();
+        let kv_f32 = vk.alloc_buffer((kv_cap as usize) * kv_dim * 2 * 4, false).unwrap();
+        let q8_words = (kv_cap as usize) * (kv_dim / 4);
+        let sc_words = (kv_cap as usize) * (kv_dim / 64);
+        let k_q8_off = 0u32;
+        let k_sc_off = q8_words as u32;
+        let v_q8_off = k_sc_off + sc_words as u32;
+        let v_sc_off = v_q8_off + q8_words as u32;
+        let kv_q8 = vk.alloc_buffer((v_sc_off as usize + sc_words) * 4, false).unwrap();
+
+        let norms = vec![1.0f32; hd as usize * 2];
+        unsafe {
+            ptr::copy_nonoverlapping(norms.as_ptr() as *const u8, param_buf.mapped, norms.len() * 4);
+        }
+
+        for pos in 0..seq_len {
+            let mut host_in = vec![0.0f32; q_dim + kv_dim * 2];
+            for i in 0..host_in.len() {
+                host_in[i] = (((pos as usize * 97 + i * 29) % 211) as f32 - 105.0) * 0.015;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(host_in.as_ptr() as *const u8, in_buf.mapped, host_in.len() * 4);
+            }
+            vk.begin_batch().unwrap();
+            vk.dispatch(
+                &vk.p_qknorm_rope,
+                &[&in_buf, &param_buf, &out_f32, &kv_f32],
+                &crate::ops::QkNormRopePush {
+                    n_heads, n_kv, hd,
+                    rope_angles: hd / 2, rope_pair_stride: hd / 2, rope_denom: hd,
+                    q_in_off: 0, k_in_off: q_dim as u32, v_in_off: (q_dim + kv_dim) as u32,
+                    q_out_off: 0, gate_out_off: u32::MAX,
+                    q_norm_off: 0, k_norm_off: hd,
+                    kv_k_off: 0, kv_v_off: kv_cap * kv_stride,
+                    kv_slot: pos, kv_stride, pos, rope_theta: 10000.0, eps: 1e-6, norm_v: 1,
+                },
+                n_heads + n_kv, 1, 1,
+            ).unwrap();
+            vk.dispatch(
+                &vk.p_qknorm_rope_q8,
+                &[&in_buf, &param_buf, &out_q8, &kv_q8],
+                &crate::ops::QkNormRopeQ8Push {
+                    n_heads, n_kv, hd,
+                    rope_angles: hd / 2, rope_pair_stride: hd / 2, rope_denom: hd,
+                    q_in_off: 0, k_in_off: q_dim as u32, v_in_off: (q_dim + kv_dim) as u32,
+                    q_out_off: 0, gate_out_off: u32::MAX,
+                    q_norm_off: 0, k_norm_off: hd,
+                    kv_k_q8_off: k_q8_off, kv_k_sc_off: k_sc_off,
+                    kv_v_q8_off: v_q8_off, kv_v_sc_off: v_sc_off,
+                    kv_slot: pos, kv_stride, pos, rope_theta: 10000.0, eps: 1e-6, norm_v: 1,
+                },
+                n_heads + n_kv, 1, 1,
+            ).unwrap();
+            vk.barrier();
+            if pos + 1 == seq_len {
+                vk.dispatch(
+                    &vk.p_attn,
+                    &[&out_f32, &kv_f32, &kv_f32, &out_f32, &out_f32],
+                    &crate::ops::AttnPush {
+                        n_heads, n_kv, hd, kv_stride, kv_cap, is_sliding: 0,
+                        start_pos: 0, seq_len, q_off: 0, k_off: 0, v_off: kv_cap * kv_stride,
+                        gate_off: u32::MAX, out_off: q_dim as u32, scale: 1.0 / (hd as f32).sqrt(),
+                    },
+                    n_heads, 1, 1,
+                ).unwrap();
+                vk.dispatch(
+                    &vk.p_attn_q8,
+                    &[&out_q8, &kv_q8, &out_q8, &out_q8],
+                    &crate::ops::AttnQ8Push {
+                        n_heads, n_kv, hd, kv_stride, kv_cap, is_sliding: 0,
+                        start_pos: 0, seq_len, q_off: 0,
+                        k_q8_off, k_sc_off, v_q8_off, v_sc_off,
+                        gate_off: u32::MAX, out_off: q_dim as u32, scale: 1.0 / (hd as f32).sqrt(),
+                    },
+                    n_heads, 1, 1,
+                ).unwrap();
+            }
+            vk.submit_and_wait().unwrap();
+        }
+        let res_f32 = unsafe { std::slice::from_raw_parts((out_f32.mapped as *const f32).add(q_dim), q_dim) };
+        let res_q8 = unsafe { std::slice::from_raw_parts((out_q8.mapped as *const f32).add(q_dim), q_dim) };
+        let mut max_kv_err = 0.0f32;
+        for i in 0..q_dim {
+            let e = (res_f32[i] - res_q8[i]).abs();
+            if e > max_kv_err { max_kv_err = e; }
+        }
+        eprintln!("Vulkan Q8_G32 KV Attention PASS: max_err={max_kv_err:.5}");
+        assert!(max_kv_err < 0.02, "Q8 KV attn max_err={max_kv_err}");
+
+        vk.free_buffer(in_buf);
+        vk.free_buffer(param_buf);
+        vk.free_buffer(out_f32);
+        vk.free_buffer(out_q8);
+        vk.free_buffer(kv_f32);
+        vk.free_buffer(kv_q8);
     }
 }

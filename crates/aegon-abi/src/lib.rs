@@ -313,20 +313,25 @@ pub unsafe extern "C" fn aegon_model_load(
     };
 
     let arch = weights.arch();
+    let vk_max_ctx = std::env::var("AEGON_MAX_CTX")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 256)
+        .unwrap_or(8192);
     let (inner, active_backend) = match arch {
         ModelArch::Gemma4 => match eng.backend {
             AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
                 Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Vulkan => match Gemma4VulkanModel::load(weights, 2048) {
+            AegonBackend::Vulkan => match Gemma4VulkanModel::load(weights, vk_max_ctx) {
                 Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Auto => {
                 if let Ok(m) = Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
                     (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = Gemma4VulkanModel::load(weights.clone(), 2048) {
+                } else if let Ok(m) = Gemma4VulkanModel::load(weights.clone(), vk_max_ctx) {
                     (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan)
                 } else {
                     match Gemma4CpuModel::load(weights) {
@@ -345,14 +350,14 @@ pub unsafe extern "C" fn aegon_model_load(
                 Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Vulkan => match Qwen35VulkanModel::load(weights, 2048) {
+            AegonBackend::Vulkan => match Qwen35VulkanModel::load(weights, vk_max_ctx) {
                 Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Auto => {
                 if let Ok(m) = Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
                     (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = Qwen35VulkanModel::load(weights.clone(), 2048) {
+                } else if let Ok(m) = Qwen35VulkanModel::load(weights.clone(), vk_max_ctx) {
                     (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan)
                 } else {
                     match Qwen35CpuModel::load(weights) {
@@ -371,14 +376,14 @@ pub unsafe extern "C" fn aegon_model_load(
                 Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Vulkan => match Qwen4MoeVulkanModel::load(weights, 2048) {
+            AegonBackend::Vulkan => match Qwen4MoeVulkanModel::load(weights, vk_max_ctx) {
                 Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Auto => {
                 if let Ok(m) = Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
                     (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = Qwen4MoeVulkanModel::load(weights.clone(), 2048) {
+                } else if let Ok(m) = Qwen4MoeVulkanModel::load(weights.clone(), vk_max_ctx) {
                     (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan)
                 } else {
                     match Qwen4MoeCpuModel::load(weights) {

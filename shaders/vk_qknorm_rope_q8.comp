@@ -1,0 +1,186 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Per-head Q/K RMSNorm + partial half-split RoPE + optional Q-gate split + Q8_G32 KV cache write!
+// Compresses KV cache by 3.76x (packSnorm4x8 + f16 amax per 32-element group) for 32K-64K+ context.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf    { float in_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ParamBuf { float params[]; };
+layout(std430, set = 0, binding = 2) buffer OutBuf            { float out_buf[]; };
+layout(std430, set = 0, binding = 3) buffer KvBuf             { uint kv_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint n_kv;
+    uint hd;
+    uint rope_angles;
+    uint rope_pair_stride;
+    uint rope_denom;
+    uint q_in_off;
+    uint k_in_off;
+    uint v_in_off;
+    uint q_out_off;
+    uint gate_out_off; // 0xFFFFFFFF = no gate split
+    uint q_norm_off;
+    uint k_norm_off;
+    uint kv_k_q8_off;  // uint32 word offset
+    uint kv_k_sc_off;  // uint32 word offset (2 f16 scales per uint32)
+    uint kv_v_q8_off;  // uint32 word offset
+    uint kv_v_sc_off;  // uint32 word offset
+    uint kv_slot;
+    uint kv_stride;    // n_kv * hd (in elements, multiple of 64)
+    uint pos;
+    float rope_theta;
+    float eps;
+    uint norm_v;       // 1 for Gemma 4 v_norm (unit-weight RMSNorm on V), 0 otherwise
+} pc;
+
+shared float s_vec[512];
+shared float s_sc[16];
+shared float s_sub[8];
+
+float wg_sum(float v) {
+    float tot = subgroupAdd(v);
+    if (gl_NumSubgroups > 1u) {
+        if (gl_SubgroupInvocationID == 0u) s_sub[gl_SubgroupID] = tot;
+        barrier();
+        tot = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; s++) tot += s_sub[s];
+        barrier();
+    }
+    return tot;
+}
+
+void write_q8_head(uint lid, uint hd, uint q8_base, uint sc_base) {
+    uint n_grp = hd >> 5u;
+    uint n_sc_w = n_grp >> 1u;
+    if (lid < n_grp) {
+        uint gb = lid << 5u;
+        float amax = 0.0;
+        for (uint i = 0u; i < 32u; i++) {
+            amax = max(amax, abs(s_vec[gb + i]));
+        }
+        s_sc[lid] = amax;
+    }
+    barrier();
+    if (lid < n_sc_w) {
+        kv_u32[sc_base + lid] = packHalf2x16(vec2(s_sc[lid * 2u], s_sc[lid * 2u + 1u]));
+    }
+    uint hd4 = hd >> 2u;
+    for (uint w = lid; w < hd4; w += 64u) {
+        float amax = s_sc[w >> 3u];
+        float inv = (amax > 0.0) ? (1.0 / amax) : 0.0;
+        uint b = w << 2u;
+        vec4 v = vec4(s_vec[b], s_vec[b + 1u], s_vec[b + 2u], s_vec[b + 3u]) * inv;
+        kv_u32[q8_base + w] = packSnorm4x8(v);
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint hd = pc.hd;
+    uint n_ang = pc.rope_angles;
+    uint stride = pc.rope_pair_stride;
+
+    if (wg < pc.n_heads) {
+        uint src_base = (pc.gate_out_off != 0xFFFFFFFFu)
+            ? (pc.q_in_off + wg * hd * 2u)
+            : (pc.q_in_off + wg * hd);
+        float ss = 0.0;
+        for (uint d = lid; d < hd; d += 64u) {
+            float v = in_buf[src_base + d];
+            s_vec[d] = v;
+            ss += v * v;
+            if (pc.gate_out_off != 0xFFFFFFFFu) {
+                out_buf[pc.gate_out_off + wg * hd + d] = in_buf[src_base + hd + d];
+            }
+        }
+        float inv = inversesqrt(wg_sum(ss) / float(hd) + pc.eps);
+        for (uint d = lid; d < hd; d += 64u) {
+            s_vec[d] = s_vec[d] * inv * params[pc.q_norm_off + d];
+        }
+        barrier();
+        for (uint i = lid; i < n_ang; i += 64u) {
+            float inv_f = pow(pc.rope_theta, -float(2u * i) / float(pc.rope_denom));
+            float ang = float(pc.pos) * inv_f;
+            float c = cos(ang);
+            float sn = sin(ang);
+            float x0 = s_vec[i];
+            float x1 = s_vec[i + stride];
+            s_vec[i] = x0 * c - x1 * sn;
+            s_vec[i + stride] = x1 * c + x0 * sn;
+        }
+        barrier();
+        uint dst_base = pc.q_out_off + wg * hd;
+        for (uint d = lid; d < hd; d += 64u) {
+            out_buf[dst_base + d] = s_vec[d];
+        }
+    } else {
+        uint kh = wg - pc.n_heads;
+        if (kh >= pc.n_kv) return;
+
+        // 1. K norm + RoPE -> Q8_G32 kv_k[slot]
+        uint k_src = pc.k_in_off + kh * hd;
+        float ss = 0.0;
+        for (uint d = lid; d < hd; d += 64u) {
+            float v = in_buf[k_src + d];
+            s_vec[d] = v;
+            ss += v * v;
+        }
+        float inv = inversesqrt(wg_sum(ss) / float(hd) + pc.eps);
+        for (uint d = lid; d < hd; d += 64u) {
+            s_vec[d] = s_vec[d] * inv * params[pc.k_norm_off + d];
+        }
+        barrier();
+        for (uint i = lid; i < n_ang; i += 64u) {
+            float inv_f = pow(pc.rope_theta, -float(2u * i) / float(pc.rope_denom));
+            float ang = float(pc.pos) * inv_f;
+            float c = cos(ang);
+            float sn = sin(ang);
+            float x0 = s_vec[i];
+            float x1 = s_vec[i + stride];
+            s_vec[i] = x0 * c - x1 * sn;
+            s_vec[i + stride] = x1 * c + x0 * sn;
+        }
+        barrier();
+
+        uint q8_stride = pc.kv_stride >> 2u;
+        uint sc_stride = pc.kv_stride >> 6u;
+        uint hd_q8 = hd >> 2u;
+        uint hd_sc = hd >> 6u;
+        write_q8_head(
+            lid, hd,
+            pc.kv_k_q8_off + pc.kv_slot * q8_stride + kh * hd_q8,
+            pc.kv_k_sc_off + pc.kv_slot * sc_stride + kh * hd_sc
+        );
+        barrier();
+
+        // 2. V (with optional unit-weight RMSNorm for Gemma 4) -> Q8_G32 kv_v[slot]
+        uint v_src = pc.v_in_off + kh * hd;
+        if (pc.norm_v != 0u) {
+            float vss = 0.0;
+            for (uint d = lid; d < hd; d += 64u) {
+                float v = in_buf[v_src + d];
+                s_vec[d] = v;
+                vss += v * v;
+            }
+            float vinv = inversesqrt(wg_sum(vss) / float(hd) + pc.eps);
+            for (uint d = lid; d < hd; d += 64u) {
+                s_vec[d] *= vinv;
+            }
+            barrier();
+        } else {
+            for (uint d = lid; d < hd; d += 64u) {
+                s_vec[d] = in_buf[v_src + d];
+            }
+            barrier();
+        }
+        write_q8_head(
+            lid, hd,
+            pc.kv_v_q8_off + pc.kv_slot * q8_stride + kh * hd_q8,
+            pc.kv_v_sc_off + pc.kv_slot * sc_stride + kh * hd_sc
+        );
+    }
+}

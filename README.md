@@ -35,20 +35,20 @@ Produces `libaegon.so` (~1.5 MB), `libaegon_dsp_skel.so` (~120 KB), `aegon-cli`,
 ## Measured Benchmarks (Samsung S24 Ultra — Snapdragon 8 Gen 3, SELinux Enforcing)
 All models below run **directly from HuggingFace `.gguf` files** with zero conversion step and zero proprietary vendor SDKs (`libaegon.so` = 1.5 MB, `libaegon_dsp_skel.so` = 156 KB):
 
-### Adreno 750 Vulkan 1.1 Compute vs Hexagon v75 4-HVX NPU (144-tok Prompt, `--temp 0`)
-| Model (GGUF) | Size | Architecture | Adreno 750 Prefill | Adreno 750 Decode | Hexagon v75 Prefill | Hexagon v75 Decode |
-| :--- | :---: | :--- | :---: | :---: | :---: | :---: |
-| `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`52.2–56.7 tok/s`** | **`28.19 tok/s`** (**`35.16`** spec) | **`32.43 tok/s`** | **`14.45–15.38 tok/s`** |
-| `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`24.22 tok/s`** | **`15.91 tok/s`** | **`14.35 tok/s`** | **`6.57–6.71 tok/s`** |
-| `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`36.43 tok/s`** | **`11.83–13.87 tok/s`** | **`10.24 tok/s`** | **`5.86–6.45 tok/s`** |
-| `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + Paged `Q8_G32` KV | *S24U download in progress (128 MiB SSBO-compliant)* | *Host Vulkan GPU: **`7.99 tok/s`** decode / **`5.31 tok/s`** prefill* | *S24U download in progress (256 MB DMA-BUF LRU)* | *Host CPU oracle: `5.0–5.5 tok/s`* |
+### Adreno 750 Vulkan 1.3 Compute (DP4A + `Q8_G32` KV) vs Hexagon v75 4-HVX NPU (144-tok Prompt, `--temp 0`)
+| Model (GGUF) | Size | Architecture | Adreno 750 Prefill (DP4A) | Adreno 750 Decode | Max Ctx Verified (`Q8_G32` KV) | Hexagon v75 Prefill | Hexagon v75 Decode |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
+| `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`103.12 tok/s`** | **`28.2–32.1 tok/s`** (**`35.16`** spec) | **`32,768`** (`34 MiB`/layer) | **`32.43 tok/s`** | **`14.45–15.38 tok/s`** |
+| `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`50.63 tok/s`** | **`15.98 tok/s`** | **`32,768`** (`68 MiB`/layer) | **`14.35 tok/s`** | **`6.57–6.71 tok/s`** |
+| `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`75.29 tok/s`** | **`11.40–13.87 tok/s`** | **`8,192`** (`95.6 MiB` total) | **`10.24 tok/s`** | **`5.86–6.45 tok/s`** |
+| `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + `Q8_G32` KV | *S24U download in progress* | *Host Vulkan GPU: **`7.99 tok/s`** decode / **`5.31 tok/s`** prefill* | **`32,768+`** (`34 MiB`/layer) | *S24U download in progress* | *Host CPU oracle: `5.0–5.5 tok/s`* |
 
 ### Bare-Metal Kernel Optimizations Verified Live
-- **Adreno 750 Vulkan 1.1 Compute (12 `spirv-val`-verified shaders, `53.2 GB/s` DRAM)**:
+- **Adreno 750 Vulkan 1.3 Compute (16 `spirv-val`-verified shaders, `53.2 GB/s` DRAM)**:
   - All storage buffers strictly obey mobile `maxStorageBufferRange <= 128 MiB` (row-chunked `lm_head`, per-layer KV buffers, `<= 112 MiB` layer & MoE expert slabs) and `maxComputeWorkGroupCount <= 65535` (grid-stride row loops).
+  - **Hardware INT8 DP4A (`vk_quant_act.comp` + `vk_q4_gemm_dp4a.comp`)**: Zero-SDK build-time SPIR-V 1.6 `OpSDotAccSat` (`PackedVectorFormat4x8Bit`) 4×4 tiled Q4×Q8 GEMM with automatic Vulkan 1.3 `shaderIntegerDotProduct` probing (graceful FP32 fallback on Vulkan 1.1 GPUs). Doubles Adreno 750 prefill across every model (`Qwen3.5-2B`: **`103.12 tok/s`** [3.52× baseline]; `Qwen3.5-4B`: **`50.63 tok/s`** [4.75×]; `Gemma 4 E4B`: **`75.29 tok/s`** [3.65×]).
+  - **Live `Q8_G32` Quantized KV Cache (`vk_qknorm_rope_q8.comp` + `vk_attn_q8.comp`)**: Hardware `packSnorm4x8`/`unpackSnorm4x8` + `f16` per-32-group scales + zero-barrier `subgroupAdd` online FlashAttention. Compresses KV cache VRAM & bandwidth by **3.76×** (unlocking **32,768 context** on `Qwen3.5-2B/4B` and **8,192 context** on `Gemma 4 E4B` strictly under Adreno 750's 128 MiB SSBO cap).
   - `vk_q4_gemv.comp`: `uvec4` 128-bit coalesced loads, factored `-8*sum(x)`, zero-barrier `subgroupAdd` on 64-wide Adreno wavefronts.
-  - `vk_q4_gemm.comp`: Branchless **4×4 tiled Q4 GEMM** (`4` rows × `4` tokens = 16 outputs/WG) + broadcast `vk_rmsnorm.comp` (up to **2.27× faster prefill** on S24 Ultra, including 32-token batched GPU PLE + producer-layer prefill for Gemma 4 E4B).
-  - `vk_attn.comp`: Zero-barrier 128-bit `vec4` + `subgroupAdd` register-only online FlashAttention (**+32% Gemma 4 decode** at 150-tok ctx).
   - `vk_q2k_gemv.comp` & `vk_q4k_gemv.comp`: Zero-barrier `subgroupAdd` + 128-bit `vec4` activation loads for MoE experts (**`7.99 tok/s`** on `Qwen4-35B-A3B-Q2_K` host GPU, up from `4.92 tok/s`).
 - **Hexagon v75 4-HVX NPU (`4× 128B HVX + 8 MB VTCM`, `1939 MHz`, zero Qualcomm SDK)**:
   - **Method 12** 8-token batched Qwen3.5 prefill with `hvx_accum_sb64_x4` / `tail2_x4` / `tail4_x4` (unpack Q4 weights & scales once across 4 tokens in HVX registers), 4-thread parallel quantization & fast-SiLU SwiGLU, in-place batched Conv1D, and L2-resident head-outer batched DeltaNet (**2.01× prefill speedup** on Qwen3.5-2B: `16.14 → 32.43 tok/s`; **1.92×** on Qwen3.5-4B: `7.49 → 14.35 tok/s`).

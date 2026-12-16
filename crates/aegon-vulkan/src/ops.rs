@@ -31,6 +31,27 @@ pub struct Q4GemmPush {
 }
 
 #[repr(C)]
+pub struct QuantActPush {
+    pub total_groups: u32,
+    pub x_vec4_off: u32,
+    pub q_word_off: u32,
+    pub meta_vec2_off: u32,
+}
+
+#[repr(C)]
+pub struct Q4GemmDp4aPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
 pub struct Q2kGemvPush {
     pub rows: u32,
     pub cols: u32,
@@ -87,6 +108,26 @@ pub struct AttnPush {
 }
 
 #[repr(C)]
+pub struct AttnQ8Push {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub kv_stride: u32,
+    pub kv_cap: u32,
+    pub is_sliding: u32,
+    pub start_pos: u32,
+    pub seq_len: u32,
+    pub q_off: u32,
+    pub k_q8_off: u32,
+    pub k_sc_off: u32,
+    pub v_q8_off: u32,
+    pub v_sc_off: u32,
+    pub gate_off: u32,
+    pub out_off: u32,
+    pub scale: f32,
+}
+
+#[repr(C)]
 pub struct DeltaNetPush {
     pub n_kh: u32,
     pub n_vh: u32,
@@ -133,6 +174,33 @@ pub struct QkNormRopePush {
     pub k_norm_off: u32,
     pub kv_k_off: u32,
     pub kv_v_off: u32,
+    pub kv_slot: u32,
+    pub kv_stride: u32,
+    pub pos: u32,
+    pub rope_theta: f32,
+    pub eps: f32,
+    pub norm_v: u32,
+}
+
+#[repr(C)]
+pub struct QkNormRopeQ8Push {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub rope_angles: u32,
+    pub rope_pair_stride: u32,
+    pub rope_denom: u32,
+    pub q_in_off: u32,
+    pub k_in_off: u32,
+    pub v_in_off: u32,
+    pub q_out_off: u32,
+    pub gate_out_off: u32,
+    pub q_norm_off: u32,
+    pub k_norm_off: u32,
+    pub kv_k_q8_off: u32,
+    pub kv_k_sc_off: u32,
+    pub kv_v_q8_off: u32,
+    pub kv_v_sc_off: u32,
     pub kv_slot: u32,
     pub kv_stride: u32,
     pub pos: u32,

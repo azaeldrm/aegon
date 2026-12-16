@@ -1,0 +1,66 @@
+#version 450
+
+// Fast coalesced FP32 -> Q8_G32 activation quantizer for hardware DP4A (OpSDotAccSat) GEMM.
+// Processes 8 groups of 32 elements (256 floats) per 64-thread workgroup (8 threads/group):
+//   - lane 0..3 pack elements 0..15  -> q_out[grp*8 + 0..3] (uvec4 q_lo, aligns with Q4 low nibbles!)
+//   - lane 4..7 pack elements 16..31 -> q_out[grp*8 + 4..7] (uvec4 q_hi, aligns with Q4 high nibbles!)
+//   - meta_out[grp] = vec2(scale, -8.0 * float(sum_q8) * scale)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf  { vec4 x_in[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer QBuf { uint q_out[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer MBuf { vec2 meta_out[]; };
+
+layout(push_constant) uniform Push {
+    uint total_groups;  // batch * (cols / 32)
+    uint x_vec4_off;
+    uint q_word_off;
+    uint meta_vec2_off;
+} pc;
+
+shared float s_max[64];
+shared int s_sum[64];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint sub_g = lid >> 3u;  // 0..7 group within workgroup
+    uint lane = lid & 7u;    // 0..7 vec4 within 32-element group
+    uint grp = gl_WorkGroupID.x * 8u + sub_g;
+    bool valid = (grp < pc.total_groups);
+
+    vec4 v = valid ? x_in[pc.x_vec4_off + grp * 8u + lane] : vec4(0.0);
+    vec4 av = abs(v);
+    float m = max(max(av.x, av.y), max(av.z, av.w));
+    s_max[lid] = m;
+    barrier();
+
+    uint base = sub_g << 3u;
+    float amax = max(
+        max(max(s_max[base + 0u], s_max[base + 1u]), max(s_max[base + 2u], s_max[base + 3u])),
+        max(max(s_max[base + 4u], s_max[base + 5u]), max(s_max[base + 6u], s_max[base + 7u]))
+    );
+    float scale = amax * (1.0 / 127.0);
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+    int q0 = clamp(int(round(v.x * inv)), -127, 127);
+    int q1 = clamp(int(round(v.y * inv)), -127, 127);
+    int q2 = clamp(int(round(v.z * inv)), -127, 127);
+    int q3 = clamp(int(round(v.w * inv)), -127, 127);
+
+    if (valid) {
+        uint packed = (uint(q0) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        q_out[pc.q_word_off + grp * 8u + lane] = packed;
+    }
+
+    s_sum[lid] = q0 + q1 + q2 + q3;
+    barrier();
+
+    if (valid && lane == 0u) {
+        int tot = (s_sum[base + 0u] + s_sum[base + 1u]) + (s_sum[base + 2u] + s_sum[base + 3u])
+                + (s_sum[base + 4u] + s_sum[base + 5u]) + (s_sum[base + 6u] + s_sum[base + 7u]);
+        meta_out[pc.meta_vec2_off + grp] = vec2(scale, -8.0 * float(tot) * scale);
+    }
+}

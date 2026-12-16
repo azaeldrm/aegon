@@ -19,8 +19,8 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
-    ActMulPush, AttnPush, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, LmHeadChunk,
-    Q2kGemvPush, Q4GemvPush, Q4MatLoc, QkNormRopePush, RmsNormPush, SlabBuilder,
+    ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, LmHeadChunk,
+    Q2kGemvPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, RmsNormPush, SlabBuilder,
     build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
@@ -73,8 +73,10 @@ enum VkQwen4Spec {
         q_norm_f32: u32,
         k_norm_f32: u32,
         kv_buf_idx: usize,
-        kv_k_f32: u32,
-        kv_v_f32: u32,
+        kv_k_q8: u32,
+        kv_k_sc: u32,
+        kv_v_q8: u32,
+        kv_v_sc: u32,
     },
 }
 
@@ -336,10 +338,12 @@ impl Qwen4MoeVulkanModel {
         let d_v = cfg.ssm_v_head_dim();
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
 
-        // Keep DeltaNet state in state_buf (~63 MiB) and each FullAttn KV cache in its own
-        // per-layer VkBuf (~8 MiB each) so every SSBO strictly obeys Adreno/Mali 128 MiB limit!
+        // Keep DeltaNet state in state_buf (~63 MiB) and each FullAttn Q8_G32 KV cache in its own
+        // per-layer VkBuf (~2.1 MiB each at 2K, ~34 MiB at 32K) strictly below Adreno 128 MiB limit!
         let mut st_f32 = 0usize;
         let mut num_full_attn = 0usize;
+        let kv_q8_words = max_ctx * (kv_dim / 4);
+        let kv_sc_words = max_ctx * (kv_dim / 64);
         let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             if cfg.is_recurrent(l) {
@@ -351,7 +355,7 @@ impl Qwen4MoeVulkanModel {
             } else {
                 let kv_idx = num_full_attn;
                 num_full_attn += 1;
-                layer_state_offs.push((kv_idx, 0u32, (max_ctx * kv_dim) as u32));
+                layer_state_offs.push((kv_idx, 0u32, 0u32));
             }
         }
 
@@ -386,7 +390,11 @@ impl Qwen4MoeVulkanModel {
                         state_s_f32,
                     }
                 } else {
-                    let (kv_buf_idx, kv_k_f32, kv_v_f32) = layer_state_offs[l];
+                    let (kv_buf_idx, _, _) = layer_state_offs[l];
+                    let kv_k_q8 = 0u32;
+                    let kv_k_sc = kv_q8_words as u32;
+                    let kv_v_q8 = kv_k_sc + kv_sc_words as u32;
+                    let kv_v_sc = kv_v_q8 + kv_q8_words as u32;
                     VkQwen4Spec::FullAttn {
                         q: sb.push_q4_matrix(&weights, &format!("{p}.attn_q.weight"))?,
                         k: sb.push_q4_matrix(&weights, &format!("{p}.attn_k.weight"))?,
@@ -395,8 +403,10 @@ impl Qwen4MoeVulkanModel {
                         q_norm_f32: sb.push_f32_vec(&weights, &format!("{p}.attn_q_norm.weight"))?,
                         k_norm_f32: sb.push_f32_vec(&weights, &format!("{p}.attn_k_norm.weight"))?,
                         kv_buf_idx,
-                        kv_k_f32,
-                        kv_v_f32,
+                        kv_k_q8,
+                        kv_k_sc,
+                        kv_v_q8,
+                        kv_v_sc,
                     }
                 };
 
@@ -601,7 +611,7 @@ impl Qwen4MoeVulkanSession {
         let state_buf = model.vk.alloc_buffer(state_bytes.max(256), true)?;
         unsafe { ptr::write_bytes(state_buf.mapped, 0, state_bytes) };
 
-        let kv_layer_bytes = 2 * model.max_ctx * kv_dim * 4;
+        let kv_layer_bytes = 2 * (model.max_ctx * (kv_dim / 4) + model.max_ctx * (kv_dim / 64)) * 4;
         let mut kv_bufs = Vec::with_capacity(model.num_full_attn);
         for _ in 0..model.num_full_attn {
             let kb = model.vk.alloc_buffer(kv_layer_bytes.max(256), false)?;
@@ -899,7 +909,7 @@ impl Qwen4MoeVulkanSession {
                 )?;
                 vk.barrier();
             }
-            VkQwen4Spec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_buf_idx, kv_k_f32, kv_v_f32 } => {
+            VkQwen4Spec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_buf_idx, kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc } => {
                 let kvb = &self.kv_bufs[*kv_buf_idx];
                 vk.dispatch(
                     &vk.p_q4_gemv,
@@ -937,9 +947,9 @@ impl Qwen4MoeVulkanSession {
                 vk.barrier();
 
                 vk.dispatch(
-                    &vk.p_qknorm_rope,
+                    &vk.p_qknorm_rope_q8,
                     &[&self.act_buf, slab, &self.act_buf, kvb],
-                    &QkNormRopePush {
+                    &QkNormRopeQ8Push {
                         n_heads: cfg.num_attention_heads as u32,
                         n_kv: cfg.num_key_value_heads as u32,
                         hd: cfg.head_dim as u32,
@@ -953,8 +963,10 @@ impl Qwen4MoeVulkanSession {
                         gate_out_off: self.off_conv + q_dim,
                         q_norm_off: *q_norm_f32,
                         k_norm_off: *k_norm_f32,
-                        kv_k_off: *kv_k_f32,
-                        kv_v_off: *kv_v_f32,
+                        kv_k_q8_off: *kv_k_q8,
+                        kv_k_sc_off: *kv_k_sc,
+                        kv_v_q8_off: *kv_v_q8,
+                        kv_v_sc_off: *kv_v_sc,
                         kv_slot: pos as u32,
                         kv_stride: kv_dim,
                         pos: pos as u32,
@@ -967,9 +979,9 @@ impl Qwen4MoeVulkanSession {
                 vk.barrier();
 
                 vk.dispatch(
-                    &vk.p_attn,
-                    &[&self.act_buf, kvb, kvb, &self.act_buf, &self.act_buf],
-                    &AttnPush {
+                    &vk.p_attn_q8,
+                    &[&self.act_buf, kvb, &self.act_buf, &self.act_buf],
+                    &AttnQ8Push {
                         n_heads: cfg.num_attention_heads as u32,
                         n_kv: cfg.num_key_value_heads as u32,
                         hd: cfg.head_dim as u32,
@@ -979,8 +991,10 @@ impl Qwen4MoeVulkanSession {
                         start_pos: 0,
                         seq_len: (pos + 1) as u32,
                         q_off: self.off_conv,
-                        k_off: *kv_k_f32,
-                        v_off: *kv_v_f32,
+                        k_q8_off: *kv_k_q8,
+                        k_sc_off: *kv_k_sc,
+                        v_q8_off: *kv_v_q8,
+                        v_sc_off: *kv_v_sc,
                         gate_off: self.off_conv + q_dim,
                         out_off: self.off_attn_out,
                         scale: 1.0 / (cfg.head_dim as f32).sqrt(),

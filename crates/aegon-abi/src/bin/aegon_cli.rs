@@ -45,6 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut backend = AegonBackend::Auto;
     let mut dsp_dir = "/data/local/tmp/aegon".to_string();
     let mut max_tokens = 64u32;
+    let mut max_ctx = 0u32;
     let mut num_threads = 0u32;
     let mut temp = 0.0f32;
     let mut raw_prompt = false;
@@ -69,6 +70,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
                 max_tokens = args[i].parse()?;
             }
+            "--max-ctx" => {
+                i += 1;
+                max_ctx = args[i].parse()?;
+            }
             "--threads" => {
                 i += 1;
                 num_threads = args[i].parse()?;
@@ -83,6 +88,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         i += 1;
     }
 
+    if max_ctx > 0 {
+        unsafe { std::env::set_var("AEGON_MAX_CTX", max_ctx.to_string()) };
+    }
     let c_dsp = CString::new(dsp_dir)?;
     let c_path = CString::new(model_path.clone())?;
 
@@ -107,7 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     eprintln!("Loaded {model_path} in {:.1} ms", t_load.elapsed().as_secs_f64() * 1e3);
 
     let sess_opts = AegonSessionOpts {
-        max_context_len: 2048,
+        max_context_len: if max_ctx > 0 { max_ctx } else { 8192 },
         temperature: temp,
         top_p: 0.95,
         top_k: 64,
