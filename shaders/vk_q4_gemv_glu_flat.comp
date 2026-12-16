@@ -1,0 +1,149 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Zero-idle coalesced fused gate + up + GeGLU/SiLU Q4_G32 SoA GEMV for non-multiple-of-64 `n_groups`!
+// 8 rows/WG (2 strips x 4 contiguous rows of gate + 2 strips x 4 contiguous rows of up = 4 weight loads
+// per x load, 100% coalesced 1024B DRAM bursts, 0% idle wavefront lanes, <= 46 live registers!).
+//
+// Preconditions (enforced by dispatcher):
+//   - gl_SubgroupSize >= 16 (Adreno 750 = 64, NVIDIA = 32, Mali-G710 = 16)
+//   - n_groups % 16 == 0 && rows % 8 == 0
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint g_qs_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint mode; // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+} pc;
+
+shared float s_acc[64]; // [0..31]: gate rows 0..7 x 4 quarters; [32..63]: up rows 0..7 x 4 quarters
+
+float read_scale(uint sc_word_off, uint sh_idx) {
+    uint widx = sc_word_off + (sh_idx >> 1);
+    uint word = slab4[widx >> 2][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float dot_u4_q4(uvec4 w, vec4 xl0, vec4 xl1, vec4 xl2, vec4 xl3,
+                vec4 xh0, vec4 xh1, vec4 xh2, vec4 xh3, float x_sum8) {
+    vec4 lo = vec4(w.x & 0xFu, (w.x >> 8u) & 0xFu, (w.x >> 16u) & 0xFu, (w.x >> 24u) & 0xFu);
+    vec4 hi = vec4((w.x >> 4u) & 0xFu, (w.x >> 12u) & 0xFu, (w.x >> 20u) & 0xFu, (w.x >> 28u) & 0xFu);
+    float d = dot(lo, xl0) + dot(hi, xh0);
+
+    lo = vec4(w.y & 0xFu, (w.y >> 8u) & 0xFu, (w.y >> 16u) & 0xFu, (w.y >> 24u) & 0xFu);
+    hi = vec4((w.y >> 4u) & 0xFu, (w.y >> 12u) & 0xFu, (w.y >> 20u) & 0xFu, (w.y >> 28u) & 0xFu);
+    d += dot(lo, xl1) + dot(hi, xh1);
+
+    lo = vec4(w.z & 0xFu, (w.z >> 8u) & 0xFu, (w.z >> 16u) & 0xFu, (w.z >> 24u) & 0xFu);
+    hi = vec4((w.z >> 4u) & 0xFu, (w.z >> 12u) & 0xFu, (w.z >> 20u) & 0xFu, (w.z >> 28u) & 0xFu);
+    d += dot(lo, xl2) + dot(hi, xh2);
+
+    lo = vec4(w.w & 0xFu, (w.w >> 8u) & 0xFu, (w.w >> 16u) & 0xFu, (w.w >> 24u) & 0xFu);
+    hi = vec4((w.w >> 4u) & 0xFu, (w.w >> 12u) & 0xFu, (w.w >> 20u) & 0xFu, (w.w >> 28u) & 0xFu);
+    d += dot(lo, xl3) + dot(hi, xh3);
+    return d - x_sum8;
+}
+
+float apply_glu(float g, float u) {
+    if (pc.mode == 0u) {
+        return (g / (1.0 + exp(-g))) * u;
+    } else {
+        float c = 0.7978845608 * (g + 0.044715 * g * g * g);
+        return (0.5 * g * (1.0 + tanh(c))) * u;
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint q = lid >> 4;
+    uint lane16 = lid & 15u;
+    uint n_groups = pc.cols >> 5;
+    uint m = n_groups >> 4;
+    uint strip_stride = n_groups << 2;
+    uint g_u4_off = pc.g_qs_word_off >> 2;
+    uint u_u4_off = pc.u_qs_word_off >> 2;
+
+    for (uint r_base = gl_WorkGroupID.x * 8u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 8u) {
+        if (lane16 == 0u) {
+            for (uint i = 0u; i < 16u; i++) {
+                s_acc[(i << 2) + q] = 0.0;
+            }
+        }
+
+        uint s0 = r_base * n_groups;
+        uint s1 = s0 + strip_stride;
+
+        uint sub_r = 0u;
+        uint g_blk = q;
+        while (g_blk >= m) {
+            g_blk -= m;
+            sub_r += 1u;
+        }
+
+        for (uint k = 0u; k < m; k++) {
+            uint idx = (k << 6) + lid;
+            uint g = (g_blk << 4) + lane16;
+
+            uint xb = pc.x_vec4_off + (g << 3);
+            vec4 xl0 = x_vec[xb + 0u];
+            vec4 xl1 = x_vec[xb + 1u];
+            vec4 xl2 = x_vec[xb + 2u];
+            vec4 xl3 = x_vec[xb + 3u];
+            vec4 xh0 = x_vec[xb + 4u];
+            vec4 xh1 = x_vec[xb + 5u];
+            vec4 xh2 = x_vec[xb + 6u];
+            vec4 xh3 = x_vec[xb + 7u];
+            float x_sum8 = dot((xl0 + xl1) + (xl2 + xl3) + (xh0 + xh1) + (xh2 + xh3), vec4(8.0));
+
+            float vg0 = dot_u4_q4(slab4[g_u4_off + s0 + idx], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8) * read_scale(pc.g_sc_word_off, s0 + idx);
+            float vg1 = dot_u4_q4(slab4[g_u4_off + s1 + idx], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8) * read_scale(pc.g_sc_word_off, s1 + idx);
+            float vu0 = dot_u4_q4(slab4[u_u4_off + s0 + idx], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8) * read_scale(pc.u_sc_word_off, s0 + idx);
+            float vu1 = dot_u4_q4(slab4[u_u4_off + s1 + idx], xl0, xl1, xl2, xl3, xh0, xh1, xh2, xh3, x_sum8) * read_scale(pc.u_sc_word_off, s1 + idx);
+
+            vg0 += subgroupShuffleXor(vg0, 8u); vg1 += subgroupShuffleXor(vg1, 8u);
+            vu0 += subgroupShuffleXor(vu0, 8u); vu1 += subgroupShuffleXor(vu1, 8u);
+            vg0 += subgroupShuffleXor(vg0, 4u); vg1 += subgroupShuffleXor(vg1, 4u);
+            vu0 += subgroupShuffleXor(vu0, 4u); vu1 += subgroupShuffleXor(vu1, 4u);
+            vg0 += subgroupShuffleXor(vg0, 2u); vg1 += subgroupShuffleXor(vg1, 2u);
+            vu0 += subgroupShuffleXor(vu0, 2u); vu1 += subgroupShuffleXor(vu1, 2u);
+            vg0 += subgroupShuffleXor(vg0, 1u); vg1 += subgroupShuffleXor(vg1, 1u);
+            vu0 += subgroupShuffleXor(vu0, 1u); vu1 += subgroupShuffleXor(vu1, 1u);
+
+            if (lane16 == 0u) {
+                s_acc[((0u  + sub_r) << 2) + q] += vg0;
+                s_acc[((4u  + sub_r) << 2) + q] += vg1;
+                s_acc[((8u  + sub_r) << 2) + q] += vu0;
+                s_acc[((12u + sub_r) << 2) + q] += vu1;
+            }
+
+            g_blk += 4u;
+            while (g_blk >= m) {
+                g_blk -= m;
+                sub_r += 1u;
+            }
+        }
+
+        barrier();
+        if (lid < 8u) {
+            uint gb = lid << 2;
+            uint ub = (lid + 8u) << 2;
+            float sg = (s_acc[gb + 0u] + s_acc[gb + 1u]) + (s_acc[gb + 2u] + s_acc[gb + 3u]);
+            float su = (s_acc[ub + 0u] + s_acc[ub + 1u]) + (s_acc[ub + 2u] + s_acc[ub + 3u]);
+            y_out[pc.y_f32_off + r_base + lid] = apply_glu(sg, su);
+        }
+        if (r_base + gl_NumWorkGroups.x * 8u < pc.rows) {
+            barrier();
+        }
+    }
+}

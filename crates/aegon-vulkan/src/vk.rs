@@ -336,6 +336,7 @@ struct VkDescriptorBufferInfo {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct VkWriteDescriptorSet {
     s_type: u32,
     p_next: *const c_void,
@@ -478,8 +479,10 @@ unsafe fn load_vk_proc<T>(get_proc: PfnGetInstanceProcAddr, inst: VkInstance, na
 
 // Embedded SPIR-V shaders validated by spirv-val at compile time
 const SPV_Q4_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv.spv"));
+const SPV_Q4_GEMV_FLAT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_flat.spv"));
 const SPV_Q4_GEMV_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_f16.spv"));
 const SPV_Q4_GEMV_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_glu.spv"));
+const SPV_Q4_GEMV_GLU_FLAT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_glu_flat.spv"));
 const SPV_Q4_GEMV_GLU_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemv_glu_f16.spv"));
 const SPV_Q4_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm.spv"));
 const SPV_Q4_GEMM_F16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_gemm_f16.spv"));
@@ -491,6 +494,7 @@ const SPV_Q4K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4k_gem
 const SPV_Q2G32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g32_gemv.spv"));
 const SPV_F32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_f32_gemv.spv"));
 const SPV_RMSNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm.spv"));
+const SPV_RMSNORM_FUSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm_fuse.spv"));
 const SPV_ACT_MUL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_act_mul.spv"));
 const SPV_ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn.spv"));
 const SPV_ATTN_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn_q8.spv"));
@@ -522,6 +526,8 @@ pub struct VkContext {
     pub is_uma: bool,
     pub has_dp4a: bool,
     pub has_f16: bool,
+    pub f16_decode: bool,
+    pub use_flat_gemv: bool,
     instance: VkInstance,
     device: VkDevice,
     queue: VkQueue,
@@ -532,7 +538,9 @@ pub struct VkContext {
     mem_props: VkPhysicalDeviceMemoryProperties,
     // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
+    pub p_q4_gemv_flat: VkPipelineObj,
     pub p_q4_gemv_glu: VkPipelineObj,
+    pub p_q4_gemv_glu_flat: VkPipelineObj,
     pub p_q4_gemm: VkPipelineObj,
     pub p_q4_gemm_f16: Option<VkPipelineObj>,
     pub p_q4_gemm_dp4a: Option<VkPipelineObj>,
@@ -543,6 +551,7 @@ pub struct VkContext {
     pub p_q2g32_gemv: VkPipelineObj,
     pub p_f32_gemv: VkPipelineObj,
     pub p_rmsnorm: VkPipelineObj,
+    pub p_rmsnorm_fuse: VkPipelineObj,
     pub p_act_mul: VkPipelineObj,
     pub p_attn: VkPipelineObj,
     pub p_attn_q8: VkPipelineObj,
@@ -905,10 +914,10 @@ impl VkContext {
         // Persistent on-disk VkPipelineCache so Adreno/Mali/desktop drivers skip SPIR-V recompile on reload!
         let mut cache_sig: u64 = 0xcbf29ce484222325;
         for spv in [
-            SPV_Q4_GEMV, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_F16,
+            SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
             SPV_Q4_GEMM, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
             SPV_QUANT_ACT, SPV_Q2K_GEMV, SPV_Q4K_GEMV, SPV_Q2G32_GEMV,
-            SPV_F32_GEMV, SPV_RMSNORM, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
+            SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8, SPV_HC_OPS,
         ] {
             for &b in spv {
@@ -1017,16 +1026,29 @@ impl VkContext {
             && std::env::var("AEGON_VK_F16_DECODE").map(|v| v == "1").unwrap_or(false);
         let f16_prefill_ok = has_f16
             && std::env::var("AEGON_VK_F16_PREFILL").map(|v| v == "1").unwrap_or(false);
+        // Only enable zero-LDS 8-group flat path (cols=256 PLE proj) by default;
+        // full flat16 path is slower on Adreno 750's 64-wide subgroup shuffles (opt-in via AEGON_VK_FLAT_GEMV=2).
+        let flat_mode: u32 = if f16_decode_ok {
+            0
+        } else {
+            std::env::var("AEGON_VK_FLAT_GEMV")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .unwrap_or(1)
+        };
+        let use_flat_gemv = flat_mode >= 2;
         let p_q4_gemv = if f16_decode_ok {
             make_pipe(SPV_Q4_GEMV_F16, 3, 32).or_else(|_| make_pipe(SPV_Q4_GEMV, 3, 32))?
         } else {
             make_pipe(SPV_Q4_GEMV, 3, 32)?
         };
+        let p_q4_gemv_flat = make_pipe(SPV_Q4_GEMV_FLAT, 3, 32)?;
         let p_q4_gemv_glu = if f16_decode_ok {
             make_pipe(SPV_Q4_GEMV_GLU_F16, 3, 36).or_else(|_| make_pipe(SPV_Q4_GEMV_GLU, 3, 36))?
         } else {
             make_pipe(SPV_Q4_GEMV_GLU, 3, 36)?
         };
+        let p_q4_gemv_glu_flat = make_pipe(SPV_Q4_GEMV_GLU_FLAT, 3, 36)?;
         let p_q4_gemm = make_pipe(SPV_Q4_GEMM, 3, 32)?;
         let p_q4_gemm_f16 = if f16_prefill_ok {
             make_pipe(SPV_Q4_GEMM_F16, 3, 32).ok()
@@ -1056,7 +1078,8 @@ impl VkContext {
         let p_q2g32_gemv = make_pipe(SPV_Q2G32_GEMV, 3, 28)?;
         let p_f32_gemv = make_pipe(SPV_F32_GEMV, 3, 20)?;
         let p_rmsnorm = make_pipe(SPV_RMSNORM, 3, 20)?;
-        let p_act_mul = make_pipe(SPV_ACT_MUL, 3, 24)?;
+        let p_rmsnorm_fuse = make_pipe(SPV_RMSNORM_FUSE, 3, 36)?;
+        let p_act_mul = make_pipe(SPV_ACT_MUL, 3, 28)?;
         let p_attn = make_pipe(SPV_ATTN, 5, 56)?;
         let p_attn_q8 = make_pipe(SPV_ATTN_Q8, 4, 64)?;
         let p_deltanet = make_pipe(SPV_DELTANET, 4, 84)?;
@@ -1083,6 +1106,8 @@ impl VkContext {
             is_uma,
             has_dp4a,
             has_f16,
+            f16_decode: f16_decode_ok,
+            use_flat_gemv,
             instance,
             device,
             queue,
@@ -1092,7 +1117,9 @@ impl VkContext {
             desc_pool,
             mem_props,
             p_q4_gemv,
+            p_q4_gemv_flat,
             p_q4_gemv_glu,
+            p_q4_gemv_glu_flat,
             p_q4_gemm,
             p_q4_gemm_f16,
             p_q4_gemm_dp4a,
@@ -1103,6 +1130,7 @@ impl VkContext {
             p_q2g32_gemv,
             p_f32_gemv,
             p_rmsnorm,
+            p_rmsnorm_fuse,
             p_act_mul,
             p_attn,
             p_attn_q8,
@@ -1354,7 +1382,19 @@ impl VkContext {
         }
 
         let mut infos = [VkDescriptorBufferInfo { buffer: 0, offset: 0, range: VK_WHOLE_SIZE }; 8];
-        let mut writes: Vec<VkWriteDescriptorSet> = Vec::with_capacity(bufs.len());
+        let mut writes = [VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ptr::null(),
+            dst_set: ds,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ptr::null(),
+            p_buffer_info: ptr::null(),
+            p_texel_buffer_view: ptr::null(),
+        }; 8];
+        let n = bufs.len();
         for (i, b) in bufs.iter().enumerate() {
             infos[i] = VkDescriptorBufferInfo {
                 buffer: b.buffer,
@@ -1362,22 +1402,12 @@ impl VkContext {
                 range: VK_WHOLE_SIZE,
             };
         }
-        for i in 0..bufs.len() {
-            writes.push(VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: ptr::null(),
-                dst_set: ds,
-                dst_binding: i as u32,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                p_image_info: ptr::null(),
-                p_buffer_info: &infos[i],
-                p_texel_buffer_view: ptr::null(),
-            });
+        for i in 0..n {
+            writes[i].dst_binding = i as u32;
+            writes[i].p_buffer_info = &infos[i];
         }
         unsafe {
-            (self.update_desc_sets)(self.device, writes.len() as u32, writes.as_ptr(), 0, ptr::null());
+            (self.update_desc_sets)(self.device, n as u32, writes.as_ptr(), 0, ptr::null());
             (self.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
             (self.cmd_bind_desc_sets)(
                 self.cmd_buf,
@@ -1400,6 +1430,77 @@ impl VkContext {
             (self.cmd_dispatch)(self.cmd_buf, gx, gy, gz);
         }
         Ok(())
+    }
+
+    /// Smart Q4_G32 GEMV dispatcher: uses zero-LDS zero-barrier 32-row flat path for `cols=256`
+    /// (`n_groups=8`, 8x lane utilization on Gemma 4 `ple_proj`), and register-diet MLP-4 64-lane
+    /// `p_q4_gemv` elsewhere (full `flat16` opt-in via `AEGON_VK_FLAT_GEMV=2`).
+    pub fn dispatch_q4_gemv(
+        &self,
+        slab: &VkBuf,
+        x_buf: &VkBuf,
+        y_buf: &VkBuf,
+        push: &crate::ops::Q4GemvPush,
+    ) -> Result<(), String> {
+        let n_groups = push.cols >> 5;
+        if n_groups == 8 && (push.rows & 31) == 0 && !self.f16_decode {
+            return self.dispatch(
+                &self.p_q4_gemv_flat,
+                &[slab, x_buf, y_buf],
+                push,
+                (push.rows / 32).min(65535),
+                1,
+                1,
+            );
+        }
+        if self.use_flat_gemv && (n_groups & 63) != 0 && (n_groups & 15) == 0 && (push.rows & 15) == 0 {
+            return self.dispatch(
+                &self.p_q4_gemv_flat,
+                &[slab, x_buf, y_buf],
+                push,
+                (push.rows / 16).min(65535),
+                1,
+                1,
+            );
+        }
+        self.dispatch(
+            &self.p_q4_gemv,
+            &[slab, x_buf, y_buf],
+            push,
+            ((push.rows + 3) / 4).min(65535),
+            1,
+            1,
+        )
+    }
+
+    /// Smart fused gate+up+GLU Q4_G32 GEMV dispatcher (2-row register-diet MLP-4 default;
+    /// `flat16` opt-in via `AEGON_VK_FLAT_GEMV=2`).
+    pub fn dispatch_q4_gemv_glu(
+        &self,
+        slab: &VkBuf,
+        x_buf: &VkBuf,
+        y_buf: &VkBuf,
+        push: &crate::ops::Q4GemvGluPush,
+    ) -> Result<(), String> {
+        let n_groups = push.cols >> 5;
+        if self.use_flat_gemv && (n_groups & 63) != 0 && (n_groups & 15) == 0 && (push.rows & 7) == 0 {
+            return self.dispatch(
+                &self.p_q4_gemv_glu_flat,
+                &[slab, x_buf, y_buf],
+                push,
+                (push.rows / 8).min(65535),
+                1,
+                1,
+            );
+        }
+        self.dispatch(
+            &self.p_q4_gemv_glu,
+            &[slab, x_buf, y_buf],
+            push,
+            ((push.rows + 3) / 4).min(65535),
+            1,
+            1,
+        )
     }
 
     pub fn barrier(&self) {
@@ -1509,7 +1610,9 @@ impl Drop for VkContext {
             let _ = (self.queue_wait_idle)(self.queue);
             for p in [
                 &self.p_q4_gemv,
+                &self.p_q4_gemv_flat,
                 &self.p_q4_gemv_glu,
+                &self.p_q4_gemv_glu_flat,
                 &self.p_q4_gemm,
                 &self.p_quant_act,
                 &self.p_q2k_gemv,
@@ -1517,6 +1620,7 @@ impl Drop for VkContext {
                 &self.p_q2g32_gemv,
                 &self.p_f32_gemv,
                 &self.p_rmsnorm,
+                &self.p_rmsnorm_fuse,
                 &self.p_act_mul,
                 &self.p_attn,
                 &self.p_attn_q8,
@@ -2049,9 +2153,8 @@ mod tests {
                 let y_glu_buf = vk.alloc_buffer(rows * 4, true).unwrap();
                 for mode in [0u32, 1u32] {
                     vk.begin_batch().unwrap();
-                    vk.dispatch(
-                        &vk.p_q4_gemv_glu,
-                        &[&w_buf, &x_buf, &y_glu_buf],
+                    vk.dispatch_q4_gemv_glu(
+                        &w_buf, &x_buf, &y_glu_buf,
                         &crate::ops::Q4GemvGluPush {
                             rows: rows as u32,
                             cols: cols as u32,
@@ -2063,9 +2166,6 @@ mod tests {
                             y_f32_off: 0,
                             mode,
                         },
-                        ((rows + 3) / 4) as u32,
-                        1,
-                        1,
                     )
                     .unwrap();
                     vk.submit_and_wait().unwrap();
@@ -2251,5 +2351,211 @@ mod tests {
         }
         vk.free_buffer(hc_buf);
         assert!(max_moe_err < 1e-5, "vk_hc_ops mode=4 max_err={max_moe_err}");
+
+        // 4. Test fused Post-RMSNorm + Residual Add + Layer Scalar + Next Pre-RMSNorm (`p_rmsnorm_fuse`)
+        {
+            let batch = 3usize;
+            let n = 1536usize;
+            let eps = 1e-6f32;
+            let mut x_h = vec![0.0f32; batch * n];
+            let mut h_h = vec![0.0f32; batch * n];
+            let mut w1_h = vec![0.0f32; n];
+            let mut w2_h = vec![0.0f32; n];
+            for i in 0..batch * n {
+                x_h[i] = (((i * 29 + 7) % 199) as f32 - 99.0) * 0.013;
+                h_h[i] = (((i * 41 + 13) % 197) as f32 - 98.0) * 0.017;
+            }
+            for i in 0..n {
+                w1_h[i] = 0.7 + ((i * 19 % 53) as f32) * 0.015;
+                w2_h[i] = 0.8 + ((i * 23 % 47) as f32) * 0.012;
+            }
+            let x_off = 0u32;
+            let h_off = (batch * n) as u32;
+            let y_off = (2 * batch * n) as u32;
+            let act_buf = vk.alloc_buffer(3 * batch * n * 4, true).unwrap();
+            let w1_buf = vk.alloc_buffer(n * 4, true).unwrap();
+            let w2_buf = vk.alloc_buffer(n * 4, true).unwrap();
+            unsafe {
+                ptr::copy_nonoverlapping(w1_h.as_ptr() as *const u8, w1_buf.mapped, n * 4);
+                ptr::copy_nonoverlapping(w2_h.as_ptr() as *const u8, w2_buf.mapped, n * 4);
+            }
+            for &(use_w1, use_w2, x_scale, h_scale) in &[
+                (true, true, 1.0f32, 0.83f32),
+                (true, false, std::f32::consts::FRAC_1_SQRT_2, 1.0f32),
+                (false, true, 1.0f32, 1.0f32),
+            ] {
+                unsafe {
+                    ptr::copy_nonoverlapping(x_h.as_ptr() as *const u8, act_buf.mapped, batch * n * 4);
+                    ptr::copy_nonoverlapping(h_h.as_ptr() as *const u8, act_buf.mapped.add(h_off as usize * 4), batch * n * 4);
+                }
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    &vk.p_rmsnorm_fuse,
+                    &[&act_buf, &w1_buf, &w2_buf],
+                    &crate::ops::RmsNormFusePush {
+                        group_size: n as u32,
+                        x_off,
+                        h_off,
+                        y_off,
+                        w1_off: if use_w1 { 0 } else { u32::MAX },
+                        w2_off: if use_w2 { 0 } else { u32::MAX },
+                        eps,
+                        x_scale,
+                        h_scale,
+                    },
+                    batch as u32, 1, 1,
+                ).unwrap();
+                vk.submit_and_wait().unwrap();
+                let got_h = unsafe { std::slice::from_raw_parts((act_buf.mapped as *const f32).add(h_off as usize), batch * n) };
+                let got_y = unsafe { std::slice::from_raw_parts((act_buf.mapped as *const f32).add(y_off as usize), batch * n) };
+                let mut max_err = 0.0f32;
+                for t in 0..batch {
+                    let xs = &x_h[t * n..(t + 1) * n];
+                    let hs = &h_h[t * n..(t + 1) * n];
+                    let inv1 = if use_w1 {
+                        let ss: f32 = xs.iter().map(|v| v * v).sum();
+                        1.0 / (ss / n as f32 + eps).sqrt()
+                    } else { 1.0 };
+                    let mut h_ref = vec![0.0f32; n];
+                    for i in 0..n {
+                        let dx = if use_w1 { xs[i] * inv1 * w1_h[i] * x_scale } else { xs[i] * x_scale };
+                        h_ref[i] = (hs[i] + dx) * h_scale;
+                        max_err = max_err.max((got_h[t * n + i] - h_ref[i]).abs());
+                    }
+                    if use_w2 {
+                        let ss2: f32 = h_ref.iter().map(|v| v * v).sum();
+                        let inv2 = 1.0 / (ss2 / n as f32 + eps).sqrt();
+                        for i in 0..n {
+                            let y_ref = h_ref[i] * inv2 * w2_h[i];
+                            max_err = max_err.max((got_y[t * n + i] - y_ref).abs());
+                        }
+                    }
+                }
+                assert!(max_err < 1e-4, "p_rmsnorm_fuse (w1={use_w1}, w2={use_w2}) max_err={max_err}");
+            }
+            vk.free_buffer(act_buf);
+            vk.free_buffer(w1_buf);
+            vk.free_buffer(w2_buf);
+        }
+
+        // 5. Test zero-idle coalesced `p_q4_gemv_flat` & `p_q4_gemv_glu_flat` across all non-64 group shapes!
+        for &(rows, cols) in &[(64usize, 256usize), (64, 1536), (64, 2560), (32, 9216)] {
+            let n_groups = cols / 32;
+            let sz = q4_g32_total_bytes(rows, cols);
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            let mut w_soa = vec![0u8; sz];
+            let mut w_deq = vec![0.0f32; rows * cols];
+            let mut sc_tmp = vec![0u16; n_groups];
+            let (qs_all, sc_rest) = w_soa.split_at_mut(sc_off);
+            for r in 0..rows {
+                let mut row_f = vec![0.0f32; cols];
+                for c in 0..cols {
+                    row_f[c] = ((((r * cols + c) * 31 + 11) % 251) as f32 - 125.0) * 0.008;
+                }
+                let q_dst = &mut qs_all[r * (cols / 2)..(r + 1) * (cols / 2)];
+                quantize_row_q4_g32(&row_f, q_dst, &mut sc_tmp);
+                let s_dst = &mut sc_rest[r * n_groups * 2..(r + 1) * n_groups * 2];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    s_dst[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                    let sc = aegon_core::quant::f16_to_f32(h);
+                    for j in 0..16 {
+                        let b = q_dst[g * 16 + j];
+                        w_deq[r * cols + g * 32 + j] = ((b & 0x0f) as i32 - 8) as f32 * sc;
+                        w_deq[r * cols + g * 32 + 16 + j] = ((b >> 4) as i32 - 8) as f32 * sc;
+                    }
+                }
+            }
+            let mut x_host = vec![0.0f32; cols];
+            let mut ple_host = vec![0.0f32; rows];
+            for i in 0..cols {
+                x_host[i] = (((i * 17 + 3) % 193) as f32 - 96.0) * 0.012;
+            }
+            for i in 0..rows {
+                ple_host[i] = (((i * 13 + 5) % 97) as f32 - 48.0) * 0.03;
+            }
+
+            let w_buf = vk.upload_device_buffer(&w_soa).unwrap();
+            let x_buf = vk.alloc_buffer(cols * 4, true).unwrap();
+            let y_buf = vk.alloc_buffer(rows * 2 * 4, true).unwrap();
+            unsafe {
+                ptr::copy_nonoverlapping(x_host.as_ptr() as *const u8, x_buf.mapped, cols * 4);
+                ptr::copy_nonoverlapping(ple_host.as_ptr() as *const u8, y_buf.mapped.add(rows * 4), rows * 4);
+            }
+
+            // Plain GEMV via dispatch_q4_gemv (hits p_q4_gemv_flat!)
+            vk.begin_batch().unwrap();
+            vk.dispatch_q4_gemv(
+                &w_buf, &x_buf, &y_buf,
+                &crate::ops::Q4GemvPush {
+                    rows: rows as u32, cols: cols as u32,
+                    qs_word_off: 0, sc_word_off: (sc_off / 4) as u32,
+                    x_vec4_off: 0, y_f32_off: 0, alpha: 0.75, add_to_y: 0,
+                },
+            ).unwrap();
+            vk.submit_and_wait().unwrap();
+            let y_got = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, rows) };
+            let mut max_err = 0.0f32;
+            for r in 0..rows {
+                let ref_v: f32 = (0..cols).map(|c| w_deq[r * cols + c] * x_host[c]).sum::<f32>() * 0.75;
+                max_err = max_err.max((y_got[r] - ref_v).abs());
+            }
+            assert!(max_err < 1e-3, "p_q4_gemv_flat ({rows}x{cols}) max_err={max_err}");
+
+            // Fused gelu_tanh(y) * ple via add_to_y = rows
+            vk.begin_batch().unwrap();
+            vk.dispatch_q4_gemv(
+                &w_buf, &x_buf, &y_buf,
+                &crate::ops::Q4GemvPush {
+                    rows: rows as u32, cols: cols as u32,
+                    qs_word_off: 0, sc_word_off: (sc_off / 4) as u32,
+                    x_vec4_off: 0, y_f32_off: 0, alpha: 1.0, add_to_y: rows as u32,
+                },
+            ).unwrap();
+            vk.submit_and_wait().unwrap();
+            let y_got2 = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, rows) };
+            let mut max_ple_err = 0.0f32;
+            for r in 0..rows {
+                let v: f32 = (0..cols).map(|c| w_deq[r * cols + c] * x_host[c]).sum();
+                let inner = (0.79788456f32 * (v + 0.044715f32 * v * v * v)).clamp(-10.0, 10.0);
+                let ref_v = (0.5f32 * v * (1.0 + inner.tanh())) * ple_host[r];
+                max_ple_err = max_ple_err.max((y_got2[r] - ref_v).abs());
+            }
+            assert!(max_ple_err < 1e-3, "p_q4_gemv_flat+ple ({rows}x{cols}) max_err={max_ple_err}");
+
+            // Fused gate+up+GLU via dispatch_q4_gemv_glu (hits p_q4_gemv_glu_flat for cols>=1536!)
+            if cols >= 1536 {
+                for mode in [0u32, 1u32] {
+                    vk.begin_batch().unwrap();
+                    vk.dispatch_q4_gemv_glu(
+                        &w_buf, &x_buf, &y_buf,
+                        &crate::ops::Q4GemvGluPush {
+                            rows: rows as u32, cols: cols as u32,
+                            g_qs_word_off: 0, g_sc_word_off: (sc_off / 4) as u32,
+                            u_qs_word_off: 0, u_sc_word_off: (sc_off / 4) as u32,
+                            x_vec4_off: 0, y_f32_off: 0, mode,
+                        },
+                    ).unwrap();
+                    vk.submit_and_wait().unwrap();
+                    let y_glu = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, rows) };
+                    let mut max_glu_err = 0.0f32;
+                    for r in 0..rows {
+                        let g: f32 = (0..cols).map(|c| w_deq[r * cols + c] * x_host[c]).sum();
+                        let ref_v = if mode == 0 {
+                            (g / (1.0 + (-g).exp())) * g
+                        } else {
+                            let c = 0.7978845608f32 * (g + 0.044715f32 * g * g * g);
+                            (0.5f32 * g * (1.0 + c.tanh())) * g
+                        };
+                        max_glu_err = max_glu_err.max((y_glu[r] - ref_v).abs());
+                    }
+                    assert!(max_glu_err < 1e-3, "p_q4_gemv_glu_flat ({rows}x{cols}, mode={mode}) max_err={max_glu_err}");
+                }
+            }
+            eprintln!("Vulkan Flat Q4 GEMV & GLU ({rows}x{cols}) PASS: gemv_err={max_err:.6} ple_err={max_ple_err:.6}");
+
+            vk.free_buffer(w_buf);
+            vk.free_buffer(x_buf);
+            vk.free_buffer(y_buf);
+        }
     }
 }

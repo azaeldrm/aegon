@@ -10,7 +10,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
-layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 
 layout(push_constant) uniform Push {
     uint rows;
@@ -51,6 +51,16 @@ float dot_u4_q4_f16(uvec4 w, f16vec4 xl0, f16vec4 xl1, f16vec4 xl2, f16vec4 xl3,
     hi = f16vec4((w.w >> 4u) & 0xFu, (w.w >> 12u) & 0xFu, (w.w >> 20u) & 0xFu, (w.w >> 28u) & 0xFu) - c8;
     d += dot(lo, xl3) + dot(hi, xh3);
     return float(d);
+}
+
+float finish_val(float acc, uint r) {
+    float v = acc * pc.alpha;
+    if (pc.add_to_y != 0u) {
+        float inner = 0.79788456 * (v + 0.044715 * v * v * v);
+        float th = tanh(clamp(inner, -10.0, 10.0));
+        v = (0.5 * v * (1.0 + th)) * y_out[pc.add_to_y + r];
+    }
+    return v;
 }
 
 void main() {
@@ -99,10 +109,10 @@ void main() {
 
         if (gl_NumSubgroups == 1u) {
             if (lid == 0u) {
-                y_out[pc.y_f32_off + r0] = acc0 * pc.alpha;
-                if (r_base + 1u < pc.rows) y_out[pc.y_f32_off + r1] = acc1 * pc.alpha;
-                if (r_base + 2u < pc.rows) y_out[pc.y_f32_off + r2] = acc2 * pc.alpha;
-                if (r_base + 3u < pc.rows) y_out[pc.y_f32_off + r3] = acc3 * pc.alpha;
+                y_out[pc.y_f32_off + r0] = finish_val(acc0, r0);
+                if (r_base + 1u < pc.rows) y_out[pc.y_f32_off + r1] = finish_val(acc1, r1);
+                if (r_base + 2u < pc.rows) y_out[pc.y_f32_off + r2] = finish_val(acc2, r2);
+                if (r_base + 3u < pc.rows) y_out[pc.y_f32_off + r3] = finish_val(acc3, r3);
             }
         } else {
             if (gl_SubgroupInvocationID == 0u) {
@@ -117,7 +127,7 @@ void main() {
                 if (r < pc.rows) {
                     float sum = 0.0;
                     for (uint k = 0u; k < gl_NumSubgroups; k++) sum += s_sub[lid][k];
-                    y_out[pc.y_f32_off + r] = sum * pc.alpha;
+                    y_out[pc.y_f32_off + r] = finish_val(sum, r);
                 }
             }
             barrier();

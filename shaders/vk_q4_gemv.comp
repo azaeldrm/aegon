@@ -6,11 +6,12 @@
 // - Factored -8*sum(x) eliminates 128 int subtractions per group across 4 rows
 // - Zero-barrier subgroupAdd reduction on 64-wide Adreno wavefronts (1-barrier hybrid on Mali/NVIDIA)
 // - Grid-stride row looping so gx <= 65535 on all mobile Vulkan 1.1 GPUs
+// - Optional fused gelu_tanh(y) * y_out[add_to_y + r] epilogue for Gemma 4 PLE gate
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
-layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
 
 layout(push_constant) uniform Push {
     uint rows;
@@ -20,7 +21,7 @@ layout(push_constant) uniform Push {
     uint x_vec4_off;  // float_off / 4
     uint y_f32_off;   // float_off
     float alpha;
-    uint add_to_y;
+    uint add_to_y;    // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
 } pc;
 
 shared float s_sub[4][8];
@@ -52,9 +53,19 @@ float dot_u4_q4(uvec4 w, vec4 xl0, vec4 xl1, vec4 xl2, vec4 xl3,
     return d - x_sum8;
 }
 
+float finish_val(float acc, uint r) {
+    float v = acc * pc.alpha;
+    if (pc.add_to_y != 0u) {
+        float inner = 0.79788456 * (v + 0.044715 * v * v * v);
+        float th = tanh(clamp(inner, -10.0, 10.0));
+        v = (0.5 * v * (1.0 + th)) * y_out[pc.add_to_y + r];
+    }
+    return v;
+}
+
 void main() {
     uint lid = gl_LocalInvocationID.x;
-    uint n_groups = pc.cols >> 5;       // cols / 32 (= uvec4s per row!)
+    uint n_groups = pc.cols >> 5;
     uint qs_u4_off = pc.qs_word_off >> 2;
 
     for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {
@@ -100,10 +111,10 @@ void main() {
 
         if (gl_NumSubgroups == 1u) {
             if (lid == 0u) {
-                y_out[pc.y_f32_off + r0] = acc0 * pc.alpha;
-                if (r_base + 1u < pc.rows) y_out[pc.y_f32_off + r1] = acc1 * pc.alpha;
-                if (r_base + 2u < pc.rows) y_out[pc.y_f32_off + r2] = acc2 * pc.alpha;
-                if (r_base + 3u < pc.rows) y_out[pc.y_f32_off + r3] = acc3 * pc.alpha;
+                y_out[pc.y_f32_off + r0] = finish_val(acc0, r0);
+                if (r_base + 1u < pc.rows) y_out[pc.y_f32_off + r1] = finish_val(acc1, r1);
+                if (r_base + 2u < pc.rows) y_out[pc.y_f32_off + r2] = finish_val(acc2, r2);
+                if (r_base + 3u < pc.rows) y_out[pc.y_f32_off + r3] = finish_val(acc3, r3);
             }
         } else {
             if (gl_SubgroupInvocationID == 0u) {
@@ -118,7 +129,7 @@ void main() {
                 if (r < pc.rows) {
                     float sum = 0.0;
                     for (uint k = 0u; k < gl_NumSubgroups; k++) sum += s_sub[lid][k];
-                    y_out[pc.y_f32_off + r] = sum * pc.alpha;
+                    y_out[pc.y_f32_off + r] = finish_val(sum, r);
                 }
             }
             barrier();

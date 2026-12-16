@@ -1192,9 +1192,10 @@ impl Qwen4MoeVulkanSession {
             },
             1, 1, 1,
         )?;
-        vk.dispatch(
-            &vk.p_q4_gemv_glu,
-            &[slab, &self.act_buf, &self.act_buf],
+        vk.dispatch_q4_gemv_glu(
+            slab,
+            &self.act_buf,
+            &self.act_buf,
             &Q4GemvGluPush {
                 rows: layer.shexp_gate.rows, cols: layer.shexp_gate.cols,
                 g_qs_word_off: layer.shexp_gate.qs_word_off, g_sc_word_off: layer.shexp_gate.sc_word_off,
@@ -1202,7 +1203,6 @@ impl Qwen4MoeVulkanSession {
                 x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_act,
                 mode: 0,
             },
-            (layer.shexp_gate.rows + 3) / 4, 1, 1,
         )?;
         vk.barrier();
         vk.dispatch(
@@ -1506,7 +1506,7 @@ impl Qwen4MoeVulkanSession {
             vk.dispatch(
                 &vk.p_act_mul,
                 &[&self.act_buf, &self.act_buf, &self.act_buf],
-                &ActMulPush { count: tot_inter, a_off: self.off_exp_gate, b_off: self.off_exp_up, d_off: self.off_exp_act, mode: 0, alpha: 1.0 },
+                &ActMulPush { count: tot_inter, a_off: self.off_exp_gate, b_off: self.off_exp_up, d_off: self.off_exp_act, mode: 0, alpha: 1.0, b_stride: 0 },
                 (tot_inter + 63) / 64, 1, 1,
             )?;
             vk.barrier();

@@ -1,10 +1,11 @@
 #version 450
 
-// Elementwise activation + residual helper:
+// Elementwise activation + residual helper (supports 2D strided batch via gl_WorkGroupID.y!):
 // mode 0: dst[i] = silu(a[i]) * b[i]
 // mode 1: dst[i] = gelu_tanh(a[i]) * b[i]
 // mode 2: dst[i] = a[i] + alpha * b[i]
 // mode 3: dst[i] = a[i] * alpha
+// When gy > 1 (2D batched dispatch): a & d advance by `t * count`, b advances by `t * (b_stride != 0 ? b_stride : count)`.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer ABuf { float a_in[]; };
@@ -18,22 +19,28 @@ layout(push_constant) uniform Push {
     uint d_off;
     uint mode;
     float alpha;
+    uint b_stride;
 } pc;
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= pc.count) return;
-    float a = a_in[pc.a_off + i];
+    uint t = gl_WorkGroupID.y;
+    uint ao = pc.a_off + t * pc.count;
+    uint bo = pc.b_off + t * ((pc.b_stride != 0u) ? pc.b_stride : pc.count);
+    uint doff = pc.d_off + t * pc.count;
+
+    float a = a_in[ao + i];
     if (pc.mode == 0u) {
         float sig = 1.0 / (1.0 + exp(-clamp(a, -20.0, 20.0)));
-        d_out[pc.d_off + i] = (a * sig) * b_in[pc.b_off + i];
+        d_out[doff + i] = (a * sig) * b_in[bo + i];
     } else if (pc.mode == 1u) {
         float inner = 0.79788456 * (a + 0.044715 * a * a * a);
         float th = tanh(clamp(inner, -10.0, 10.0));
-        d_out[pc.d_off + i] = (0.5 * a * (1.0 + th)) * b_in[pc.b_off + i];
+        d_out[doff + i] = (0.5 * a * (1.0 + th)) * b_in[bo + i];
     } else if (pc.mode == 2u) {
-        d_out[pc.d_off + i] = a + pc.alpha * b_in[pc.b_off + i];
+        d_out[doff + i] = a + pc.alpha * b_in[bo + i];
     } else {
-        d_out[pc.d_off + i] = a * pc.alpha;
+        d_out[doff + i] = a * pc.alpha;
     }
 }

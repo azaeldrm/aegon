@@ -104,6 +104,19 @@ pub struct RmsNormPush {
 }
 
 #[repr(C)]
+pub struct RmsNormFusePush {
+    pub group_size: u32,
+    pub x_off: u32,
+    pub h_off: u32,
+    pub y_off: u32,
+    pub w1_off: u32,
+    pub w2_off: u32,
+    pub eps: f32,
+    pub x_scale: f32,
+    pub h_scale: f32,
+}
+
+#[repr(C)]
 pub struct ActMulPush {
     pub count: u32,
     pub a_off: u32,
@@ -111,6 +124,7 @@ pub struct ActMulPush {
     pub d_off: u32,
     pub mode: u32,
     pub alpha: f32,
+    pub b_stride: u32,
 }
 
 #[repr(C)]
@@ -365,7 +379,7 @@ pub fn build_lm_head_chunks(
     const MAX_CHUNK_BYTES: usize = 112 * 1024 * 1024;
     let (total_rows, cols) = weights.matrix_shape(name)?;
     let bytes_per_row = (cols / 2) + (cols / 32) * 2;
-    let max_rows = ((MAX_CHUNK_BYTES / bytes_per_row.max(1)) & !3usize).max(4);
+    let max_rows = ((MAX_CHUNK_BYTES / bytes_per_row.max(1)) & !15usize).max(16);
     let mut chunks = Vec::new();
     let mut row_start = 0usize;
     while row_start < total_rows {

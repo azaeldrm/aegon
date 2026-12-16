@@ -1,0 +1,96 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused Post-RMSNorm + Residual Add + Layer Scalar + Next Pre-RMSNorm!
+// One 64-thread workgroup per token/group (`gl_WorkGroupID.x`).
+// Collapses 2 to 4 separate dispatches & full-GPU barriers into ONE single dispatch and eliminates
+// intermediate DRAM round-trips for `o_norm` and `h`.
+//
+// Semantics per token `grp = gl_WorkGroupID.x`, `n = pc.group_size`:
+//   1. If w1_off != 0xFFFFFFFF:
+//        inv1 = inversesqrt(mean(x^2) + eps)
+//        dx[i] = x[i] * inv1 * w1[i] * x_scale
+//      Else:
+//        dx[i] = x[i] * x_scale
+//   2. h_new[i] = (h[i] + dx[i]) * h_scale
+//      Store h[i] = h_new[i]
+//   3. If w2_off != 0xFFFFFFFF:
+//        inv2 = inversesqrt(mean(h_new^2) + eps)
+//        y[i] = h_new[i] * inv2 * w2[i]
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer ActBuf { float act[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W1Buf { float w1[]; };
+layout(std430, set = 0, binding = 2) readonly buffer W2Buf { float w2[]; };
+
+layout(push_constant) uniform Push {
+    uint group_size;
+    uint x_off;
+    uint h_off;
+    uint y_off;
+    uint w1_off;
+    uint w2_off;
+    float eps;
+    float x_scale;
+    float h_scale;
+} pc;
+
+shared float s_sub[8];
+
+float wg_sum(float v) {
+    float tot = subgroupAdd(v);
+    if (gl_NumSubgroups > 1u) {
+        if (gl_SubgroupInvocationID == 0u) s_sub[gl_SubgroupID] = tot;
+        barrier();
+        tot = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; k++) tot += s_sub[k];
+        barrier();
+    }
+    return tot;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint grp = gl_WorkGroupID.x;
+    uint n = pc.group_size;
+    uint xb = pc.x_off + grp * n;
+    uint hb = pc.h_off + grp * n;
+    uint yb = pc.y_off + grp * n;
+
+    float inv1 = 1.0;
+    bool do_w1 = (pc.w1_off != 0xFFFFFFFFu);
+    if (do_w1) {
+        float ss1 = 0.0;
+        for (uint i = lid; i < n; i += 64u) {
+            float v = act[xb + i];
+            ss1 += v * v;
+        }
+        float tot1 = wg_sum(ss1);
+        inv1 = inversesqrt(tot1 / float(n) + pc.eps);
+    }
+
+    float ss2 = 0.0;
+    float x_mul = inv1 * pc.x_scale;
+    if (do_w1) {
+        for (uint i = lid; i < n; i += 64u) {
+            float dx = act[xb + i] * x_mul * w1[pc.w1_off + i];
+            float hn = (act[hb + i] + dx) * pc.h_scale;
+            act[hb + i] = hn;
+            ss2 += hn * hn;
+        }
+    } else {
+        for (uint i = lid; i < n; i += 64u) {
+            float hn = (act[hb + i] + act[xb + i] * pc.x_scale) * pc.h_scale;
+            act[hb + i] = hn;
+            ss2 += hn * hn;
+        }
+    }
+
+    if (pc.w2_off != 0xFFFFFFFFu) {
+        float tot2 = wg_sum(ss2);
+        float inv2 = inversesqrt(tot2 / float(n) + pc.eps);
+        for (uint i = lid; i < n; i += 64u) {
+            act[yb + i] = act[hb + i] * inv2 * w2[pc.w2_off + i];
+        }
+    }
+}

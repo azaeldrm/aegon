@@ -1,7 +1,9 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
-// Fast coalesced FP32 -> Q8_G32 activation quantizer for hardware DP4A (OpSDotAccSat) GEMM.
+// Zero-LDS, zero-barrier coalesced FP32 -> Q8_G32 activation quantizer for hardware DP4A GEMM.
 // Processes 8 groups of 32 elements (256 floats) per 64-thread workgroup (8 threads/group):
+//   - Uses 3-step width-8 subgroupShuffleXor butterfly (valid on Adreno 64, NVIDIA 32, Mali 16!)
 //   - lane 0..3 pack elements 0..15  -> q_out[grp*8 + 0..3] (uvec4 q_lo, aligns with Q4 low nibbles!)
 //   - lane 4..7 pack elements 16..31 -> q_out[grp*8 + 4..7] (uvec4 q_hi, aligns with Q4 high nibbles!)
 //   - meta_out[grp] = vec2(scale, -8.0 * float(sum_q8) * scale)
@@ -18,9 +20,6 @@ layout(push_constant) uniform Push {
     uint meta_vec2_off;
 } pc;
 
-shared float s_max[64];
-shared int s_sum[64];
-
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint sub_g = lid >> 3u;  // 0..7 group within workgroup
@@ -30,15 +29,11 @@ void main() {
 
     vec4 v = valid ? x_in[pc.x_vec4_off + grp * 8u + lane] : vec4(0.0);
     vec4 av = abs(v);
-    float m = max(max(av.x, av.y), max(av.z, av.w));
-    s_max[lid] = m;
-    barrier();
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    amax = max(amax, subgroupShuffleXor(amax, 4u));
+    amax = max(amax, subgroupShuffleXor(amax, 2u));
+    amax = max(amax, subgroupShuffleXor(amax, 1u));
 
-    uint base = sub_g << 3u;
-    float amax = max(
-        max(max(s_max[base + 0u], s_max[base + 1u]), max(s_max[base + 2u], s_max[base + 3u])),
-        max(max(s_max[base + 4u], s_max[base + 5u]), max(s_max[base + 6u], s_max[base + 7u]))
-    );
     float scale = amax * (1.0 / 127.0);
     float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
 
@@ -55,12 +50,12 @@ void main() {
         q_out[pc.q_word_off + grp * 8u + lane] = packed;
     }
 
-    s_sum[lid] = q0 + q1 + q2 + q3;
-    barrier();
+    int tot = q0 + q1 + q2 + q3;
+    tot += subgroupShuffleXor(tot, 4u);
+    tot += subgroupShuffleXor(tot, 2u);
+    tot += subgroupShuffleXor(tot, 1u);
 
     if (valid && lane == 0u) {
-        int tot = (s_sum[base + 0u] + s_sum[base + 1u]) + (s_sum[base + 2u] + s_sum[base + 3u])
-                + (s_sum[base + 4u] + s_sum[base + 5u]) + (s_sum[base + 6u] + s_sum[base + 7u]);
         meta_out[pc.meta_vec2_off + grp] = vec2(scale, -8.0 * float(tot) * scale);
     }
 }

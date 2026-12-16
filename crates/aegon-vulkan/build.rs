@@ -81,13 +81,16 @@ fn main() {
 
     let shaders = [
         "vk_q4_gemv",
+        "vk_q4_gemv_flat",
         "vk_q4_gemv_glu",
+        "vk_q4_gemv_glu_flat",
         "vk_q4_gemm",
         "vk_q2k_gemv",
         "vk_q4k_gemv",
         "vk_q2g32_gemv",
         "vk_f32_gemv",
         "vk_rmsnorm",
+        "vk_rmsnorm_fuse",
         "vk_act_mul",
         "vk_attn",
         "vk_attn_q8",
