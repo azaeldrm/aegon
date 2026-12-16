@@ -35,13 +35,17 @@ Produces `libaegon.so` (~1.5 MB), `libaegon_dsp_skel.so` (~120 KB), `aegon-cli`,
 ## Measured Benchmarks (Samsung S24 Ultra — Snapdragon 8 Gen 3, SELinux Enforcing)
 All models below run **directly from HuggingFace `.gguf` files** with zero conversion step and zero proprietary vendor SDKs (`libaegon.so` = 1.5 MB, `libaegon_dsp_skel.so` = 156 KB):
 
-### Adreno 750 Vulkan 1.3 Compute (32×32 Tiled DP4A + `Q8_G32` KV + `VkPipelineCache`) vs Hexagon v75 4-HVX NPU (`--temp 0`)
-| Model | Size (GGUF → `.aegon`) | Load (GGUF → `.aegon`) | Architecture | Adreno 750 Prefill (32×32 DP4A) | Adreno 750 Decode | Max Ctx (`Q8_G32` KV) | Hexagon v75 Prefill | Hexagon v75 Decode |
-| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| `Qwen3.5-2B` | 1.28 → **1.00 GB** | 5.7–9.3 s → **1.54 s** | 24L 3:1 Gated DeltaNet + GQA | **`131.25 tok/s`** | **`31.4–36.4 tok/s`** (**`45.44`** spec) | **`32,768`** (`34 MiB`/L) | **`32.43 tok/s`** | **`14.45–15.38 tok/s`** |
-| `Qwen3.5-4B` | 2.74 GB | — | 32L 3:1 Gated DeltaNet + GQA | **`63.83 tok/s`** | **`15.6–17.2 tok/s`** | **`32,768`** (`68 MiB`/L) | **`14.35 tok/s`** | **`6.57–6.71 tok/s`** |
-| `Gemma 4 E4B` | 4.98 → **3.92 GB** | 11.2–14.6 s → **6.51 s** | 42L SWA+Full + PLE + KV-sharing | **`91.25 tok/s`** | **`11.8–14.0 tok/s`** (**`20.74`** spec) | **`8,192`** (`95.6 MiB`) | **`10.24 tok/s`** | **`5.86–6.45 tok/s`** |
-| `Qwen4-35B-A3B` (+20B Engram) | 26.10 → **21.67 GB** | 7.0–7.7 s → **3.50 s** | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (`Q2_G32` 2.5 bpw) + QSA | **`4.28 tok/s`** | **`4.53 tok/s`** (*1,666 slots / 1.55 GiB LRU, 12 GB phone*) | **`2,048–32,768`** (`Q8_G32` KV) | **`1.05 tok/s`** | **`1.38 tok/s`** (*8 MB VTCM*) |
+### Adreno 750 Vulkan 1.3 Compute (32×32 Tiled DP4A + `Q8_G32` KV + `VkPipelineCache`) vs Hexagon v75 4-HVX NPU & Speed References (`--temp 0`)
+| Engine / Model | Size (GGUF → Packed) | Load | Architecture / Stack | Prefill (Encoding) | Decode (Writing) | Max Ctx | Notes |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
+| **`aegon` — `Gemma 4 E2B`** (Adreno 750 / Hexagon v75) | 3.11 → **2.43 GB** | **2.97 s** / **1.38–1.81 s** | 35L SWA+Full + double-wide MLP + PLE (zero-SDK Vulkan / HVX) | **`247.63`** / `35.42 tok/s` | **`19.73`** / `10.02 tok/s` | **`8,192+`** (`Q8_G32`) | Any phone, no SDK; 100% exact JSON |
+| **`aegon` — `Qwen3.5-2B`** (Adreno 750 / Hexagon v75) | 1.28 → **1.00 GB** | 5.7–9.3 s → **1.54 s** | 24L 3:1 DeltaNet + GQA (zero-SDK Vulkan / HVX) | **`131.25`** / `32.43 tok/s` | **`31.4–36.4`** (`45.44` spec) / `14.5–15.4 tok/s` | **`32,768`** (`Q8_G32`) | Any phone, no SDK |
+| **`aegon` — `Qwen3.5-4B`** (Adreno 750 / Hexagon v75) | 2.74 GB | — | 32L 3:1 DeltaNet + GQA (zero-SDK Vulkan / HVX) | **`63.83`** / `14.35 tok/s` | **`15.6–17.2`** / `6.57–6.71 tok/s` | **`32,768`** (`Q8_G32`) | Any phone, no SDK |
+| **`aegon` — `Gemma 4 E4B`** (Adreno 750 / Hexagon v75) | 4.98 → **3.92 GB** | 11.2–14.6 s → **6.51 s** | 42L SWA+Full + PLE + KV-share (zero-SDK Vulkan / HVX) | **`91.25`** / `10.24 tok/s` | **`11.8–14.0`** (`20.74` spec) / `5.86–6.45 tok/s` | **`8,192`** (`Q8_G32`) | Any phone, no SDK |
+| **`aegon` — `Qwen4-35B-A3B`** (+20B Engram, Vulkan / HVX) | 26.10 → **21.67 GB** | 7.0–7.7 s → **3.50 s** | 40L DeltaNet+GQA + 4-HC + 20B Engram + 256×Top-8 MoE (`Q2_G32`) | **`4.28`** / `1.05 tok/s` | **`4.53`** / `1.38 tok/s` | **`2,048–32,768`** | 1,666-slot 1.55 GiB LRU on 12 GB phone |
+| *Ref: Murmur Chat — `Gemma 4 E2B` (QNN 2.52 NPU)* | *2.30 GB (`.litertlm`)* | *`0.98 s`* | *LiteRT-LM 0.20.1 + Qualcomm QNN 2.52 HTP (closed HMX)* | ***`1,118–6,176 tok/s`*** | ***`42–51 tok/s`*** | *`4,096` (`int8`)* | *Same S24 Ultra; SM8650-only AOT binary; `0.5–1.1 GB` PSS* |
+| *Ref: Murmur Chat — `Gemma 4 E2B` (LiteRT-LM OpenCL GPU)* | *2.30 GB (`.litertlm`)* | *—* | *LiteRT-LM 0.20.1 OpenCL FP16 GPU* | ***`617–715 tok/s`*** | ***`22–33 tok/s`*** | *`4,096–24,576`* | *Same S24 Ultra; FP16 GPU (2/12 number-copying misses)* |
+| *Ref: North Star — `Qwen4-35B-A3B` (@redp314)* | *~2.39 bpw trunk* | *—* | *Bare-metal C on Galaxy Z Fold 8 Hexagon v81 NPU (8 MB VTCM)* | ***`up to 675 tok/s`*** | ***`29–35` (`38.5–51.7` MTP)*** | *`64K–128K`* | *Hexagon v81 reference ceiling* |
 
 ### Bare-Metal Kernel Optimizations Verified Live
 - **Adreno 750 Vulkan 1.3 Compute (18 `spirv-val`-verified shaders, persistent `VkPipelineCache`, `53.2 GB/s` DRAM)**:
@@ -52,7 +56,7 @@ All models below run **directly from HuggingFace `.gguf` files** with zero conve
   - `vk_q4_gemv.comp`: `uvec4` 128-bit coalesced loads, factored `-8*sum(x)`, zero-barrier `subgroupAdd` on 64-wide Adreno wavefronts.
   - `vk_q2g32_gemv.comp`, `vk_q2k_gemv.comp`, & `vk_q4k_gemv.comp`: 4-rows/WG × 16-lanes/row butterfly `subgroupShuffleXor` (zero barriers, zero shared memory on Adreno/Mali/NVIDIA, 100% lane utilization on MoE `down`) + parallel 8-expert batched MoE (`vk_hc_ops.comp` `mode=4`, cutting 34 → 4 barriers/layer) + high-QD `MADV_WILLNEED` multi-thread UFS 4.0 expert streaming.
 - **Hexagon v75 4-HVX NPU (`4× 128B HVX + 8 MB VTCM`, `1939 MHz`, zero Qualcomm SDK)**:
-  - **Method 12** 8-token batched Qwen3.5 prefill with `hvx_accum_sb64_x4` / `tail2_x4` / `tail4_x4` (unpack Q4 weights & scales once across 4 tokens in HVX registers), 4-thread parallel quantization & fast-SiLU SwiGLU, in-place batched Conv1D, and L2-resident head-outer batched DeltaNet (**2.01× prefill speedup** on Qwen3.5-2B: `16.14 → 32.43 tok/s`; **1.92×** on Qwen3.5-4B: `7.49 → 14.35 tok/s`).
+  - **Method 12** 8-token batched Qwen3.5 prefill with `hvx_accum_sb64_x4` / `tail2_x4` / `tail4_x4` (unpack Q4 weights & scales once across 4 tokens in HVX registers), zero-spill 2-row specialized `run_q4_gemv_soa_1536/2048/2560` kernels (`Gemma 4 E2B`: `3.59 → 10.02 tok/s` decode, `13.88 → 35.42 tok/s` prefill, **2.79×** speedup), 4-thread parallel quantization & fast-SiLU SwiGLU, in-place batched Conv1D, and L2-resident head-outer batched DeltaNet (**2.01× prefill speedup** on Qwen3.5-2B: `16.14 → 32.43 tok/s`; **1.92×** on Qwen3.5-4B: `7.49 → 14.35 tok/s`).
 - **Auto backend routing**: `Hexagon NPU → Vulkan GPU → CPU oracle`.
 
 ### Milestone 4 — Lossless Adaptive Speculative Decoding (MTP / N-Gram) & Murmur Drop-In Pack
