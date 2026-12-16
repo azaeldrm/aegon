@@ -1,0 +1,38 @@
+{
+  "name": "expo-aegon",
+  "version": "0.1.0",
+  "description": "Standalone Android / Expo native module bridge for the Aegon on-device LLM inference engine (CPU + Qualcomm Hexagon v75 NPU via upstream LLVM)",
+  "main": "build/index.js",
+  "types": "build/index.d.ts",
+  "files": [
+    "build",
+    "src",
+    "android",
+    "expo-module.config.json",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "clean": "rm -rf build",
+    "typecheck": "tsc --noEmit",
+    "sync-libs": "bash scripts/sync-libs.sh"
+  },
+  "keywords": [
+    "expo",
+    "react-native",
+    "android",
+    "llm",
+    "hexagon",
+    "npu",
+    "aegon",
+    "on-device-ai"
+  ],
+  "license": "MIT",
+  "peerDependencies": {
+    "expo": ">=50.0.0",
+    "expo-modules-core": ">=1.11.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.6.0"
+  }
+}
