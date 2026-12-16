@@ -3,5 +3,6 @@
 
 pub mod fastrpc;
 pub mod gemma4_dsp;
+pub mod qwen35_dsp;
 
 pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};

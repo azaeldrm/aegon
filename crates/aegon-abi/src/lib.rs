@@ -7,12 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aegon_core::config::Gemma4Config;
+use aegon_core::config::ModelArch;
 use aegon_core::sampler::Sampler;
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
+use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 
 thread_local! {
     static LAST_ERR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -82,15 +84,19 @@ pub struct AegonEngine {
 }
 
 enum ModelInner {
-    Cpu(Arc<Gemma4CpuModel>),
-    Hexagon(Arc<Gemma4HexagonModel>),
+    Gemma4Cpu(Arc<Gemma4CpuModel>),
+    Gemma4Hexagon(Arc<Gemma4HexagonModel>),
+    Qwen35Cpu(Arc<Qwen35CpuModel>),
+    Qwen35Hexagon(Arc<Qwen35HexagonModel>),
 }
 
 impl ModelInner {
     fn tokenizer(&self) -> &AegonTokenizer {
         match self {
-            ModelInner::Cpu(m) => &m.tokenizer,
-            ModelInner::Hexagon(m) => &m.tokenizer,
+            ModelInner::Gemma4Cpu(m) => &m.tokenizer,
+            ModelInner::Gemma4Hexagon(m) => &m.tokenizer,
+            ModelInner::Qwen35Cpu(m) => &m.tokenizer,
+            ModelInner::Qwen35Hexagon(m) => &m.tokenizer,
         }
     }
 }
@@ -102,45 +108,59 @@ pub struct AegonModel {
 }
 
 enum SessionInner {
-    Cpu(Gemma4CpuSession),
-    Hexagon(Gemma4HexagonSession),
+    Gemma4Cpu(Gemma4CpuSession),
+    Gemma4Hexagon(Gemma4HexagonSession),
+    Qwen35Cpu(Qwen35CpuSession),
+    Qwen35Hexagon(Qwen35HexagonSession),
 }
 
 impl SessionInner {
     fn pos(&self) -> usize {
         match self {
-            SessionInner::Cpu(s) => s.pos,
-            SessionInner::Hexagon(s) => s.pos,
+            SessionInner::Gemma4Cpu(s) => s.pos,
+            SessionInner::Gemma4Hexagon(s) => s.pos,
+            SessionInner::Qwen35Cpu(s) => s.pos,
+            SessionInner::Qwen35Hexagon(s) => s.pos,
         }
     }
     fn reset(&mut self) {
         match self {
-            SessionInner::Cpu(s) => s.reset(),
-            SessionInner::Hexagon(s) => s.reset(),
+            SessionInner::Gemma4Cpu(s) => s.reset(),
+            SessionInner::Gemma4Hexagon(s) => s.reset(),
+            SessionInner::Qwen35Cpu(s) => s.reset(),
+            SessionInner::Qwen35Hexagon(s) => s.reset(),
         }
     }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         match self {
-            SessionInner::Cpu(s) => s.forward_token(token_id, compute_logits),
-            SessionInner::Hexagon(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Gemma4Cpu(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Gemma4Hexagon(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Qwen35Cpu(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Qwen35Hexagon(s) => s.forward_token(token_id, compute_logits),
         }
     }
     fn logits(&self) -> &[f32] {
         match self {
-            SessionInner::Cpu(s) => &s.logits,
-            SessionInner::Hexagon(s) => &s.logits,
+            SessionInner::Gemma4Cpu(s) => &s.logits,
+            SessionInner::Gemma4Hexagon(s) => &s.logits,
+            SessionInner::Qwen35Cpu(s) => &s.logits,
+            SessionInner::Qwen35Hexagon(s) => &s.logits,
         }
     }
-    fn cfg(&self) -> &Gemma4Config {
+    fn eos_token_ids(&self) -> &[u32] {
         match self {
-            SessionInner::Cpu(s) => &s.model.cfg,
-            SessionInner::Hexagon(s) => &s.model.cfg,
+            SessionInner::Gemma4Cpu(s) => &s.model.cfg.eos_token_ids,
+            SessionInner::Gemma4Hexagon(s) => &s.model.cfg.eos_token_ids,
+            SessionInner::Qwen35Cpu(s) => &s.model.cfg.eos_token_ids,
+            SessionInner::Qwen35Hexagon(s) => &s.model.cfg.eos_token_ids,
         }
     }
     fn tokenizer(&self) -> &AegonTokenizer {
         match self {
-            SessionInner::Cpu(s) => &s.model.tokenizer,
-            SessionInner::Hexagon(s) => &s.model.tokenizer,
+            SessionInner::Gemma4Cpu(s) => &s.model.tokenizer,
+            SessionInner::Gemma4Hexagon(s) => &s.model.tokenizer,
+            SessionInner::Qwen35Cpu(s) => &s.model.tokenizer,
+            SessionInner::Qwen35Hexagon(s) => &s.model.tokenizer,
         }
     }
 }
@@ -220,32 +240,63 @@ pub unsafe extern "C" fn aegon_model_load(
         }
     };
 
-    let (inner, active_backend) = match eng.backend {
-        AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
-            Ok(m) => (ModelInner::Hexagon(Arc::new(m)), AegonBackend::Hexagon),
-            Err(e) => {
-                set_last_error(e);
-                return AegonStatus::ErrBackend;
+    let arch = weights.arch();
+    let (inner, active_backend) = match arch {
+        ModelArch::Gemma4 => match eng.backend {
+            AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
+                Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+            },
+            AegonBackend::Auto => {
+                match Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
+                    Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon),
+                    Err(_) => match Gemma4CpuModel::load(weights) {
+                        Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu),
+                        Err(e) => {
+                            set_last_error(e);
+                            return AegonStatus::ErrFormat;
+                        }
+                    },
+                }
             }
+            AegonBackend::Cpu | AegonBackend::Vulkan => match Gemma4CpuModel::load(weights) {
+                Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrFormat;
+                }
+            },
         },
-        AegonBackend::Auto => {
-            match Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
-                Ok(m) => (ModelInner::Hexagon(Arc::new(m)), AegonBackend::Hexagon),
-                Err(_) => match Gemma4CpuModel::load(weights) {
-                    Ok(m) => (ModelInner::Cpu(Arc::new(m)), AegonBackend::Cpu),
-                    Err(e) => {
-                        set_last_error(e);
-                        return AegonStatus::ErrFormat;
-                    }
-                },
+        ModelArch::Qwen35 => match eng.backend {
+            AegonBackend::Hexagon => match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
+                Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+            },
+            AegonBackend::Auto => {
+                match Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
+                    Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon),
+                    Err(_) => match Qwen35CpuModel::load(weights) {
+                        Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu),
+                        Err(e) => {
+                            set_last_error(e);
+                            return AegonStatus::ErrFormat;
+                        }
+                    },
+                }
             }
-        }
-        AegonBackend::Cpu | AegonBackend::Vulkan => match Gemma4CpuModel::load(weights) {
-            Ok(m) => (ModelInner::Cpu(Arc::new(m)), AegonBackend::Cpu),
-            Err(e) => {
-                set_last_error(e);
-                return AegonStatus::ErrFormat;
-            }
+            AegonBackend::Cpu | AegonBackend::Vulkan => match Qwen35CpuModel::load(weights) {
+                Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrFormat;
+                }
+            },
         },
     };
 
@@ -290,14 +341,28 @@ pub unsafe extern "C" fn aegon_session_create(
     };
 
     let (inner, vtcm_bytes) = match &m.inner {
-        ModelInner::Cpu(cm) => (
-            SessionInner::Cpu(Gemma4CpuSession::new(Arc::clone(cm), max_ctx, m.num_threads)),
+        ModelInner::Gemma4Cpu(cm) => (
+            SessionInner::Gemma4Cpu(Gemma4CpuSession::new(Arc::clone(cm), max_ctx, m.num_threads)),
             0u64,
         ),
-        ModelInner::Hexagon(hm) => {
+        ModelInner::Gemma4Hexagon(hm) => {
             let vtcm = hm.vtcm_bytes;
             match Gemma4HexagonSession::new(Arc::clone(hm), max_ctx, m.num_threads) {
-                Ok(hs) => (SessionInner::Hexagon(hs), vtcm),
+                Ok(hs) => (SessionInner::Gemma4Hexagon(hs), vtcm),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+            }
+        }
+        ModelInner::Qwen35Cpu(qm) => (
+            SessionInner::Qwen35Cpu(Qwen35CpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
+            0u64,
+        ),
+        ModelInner::Qwen35Hexagon(qm) => {
+            let vtcm = qm.vtcm_bytes;
+            match Qwen35HexagonSession::new(Arc::clone(qm), max_ctx, m.num_threads) {
+                Ok(qs) => (SessionInner::Qwen35Hexagon(qs), vtcm),
                 Err(e) => {
                     set_last_error(e);
                     return AegonStatus::ErrBackend;
@@ -448,7 +513,7 @@ pub unsafe extern "C" fn aegon_generate(
         return st;
     }
 
-    let eos_ids = s.inner.cfg().eos_token_ids.clone();
+    let eos_ids = s.inner.eos_token_ids().to_vec();
     let mut cur = match s.last_token {
         Some(t) => t,
         None => return AegonStatus::Ok,

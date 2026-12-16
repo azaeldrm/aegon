@@ -470,6 +470,19 @@ impl GgufFile {
             }
         }
 
+        let tok_model = self
+            .meta("tokenizer.ggml.model")
+            .and_then(GgufValue::as_str)
+            .unwrap_or("");
+        let is_gpt2_byte_bpe = tok_model == "gpt2";
+        let add_bos_default = self
+            .meta("tokenizer.ggml.add_bos_token")
+            .and_then(|v| match v {
+                GgufValue::Bool(b) => Some(*b),
+                _ => None,
+            })
+            .unwrap_or(!is_gpt2_byte_bpe);
+
         let bos_id = self
             .meta("tokenizer.ggml.bos_token_id")
             .and_then(GgufValue::as_u64)
@@ -487,6 +500,8 @@ impl GgufFile {
             byte_tokens,
             bos_id,
             eos_id,
+            is_gpt2_byte_bpe,
+            add_bos_default,
         })
     }
 }

@@ -15,6 +15,50 @@ pub struct AegonTokenizer {
     pub byte_tokens: [u32; 256],
     pub bos_id: u32,
     pub eos_id: u32,
+    /// True for GPT-2 / Qwen byte-level BPE (`Ġ` = space, `Ċ` = newline); false for SentencePiece (`▁`).
+    pub is_gpt2_byte_bpe: bool,
+    /// Whether BOS should be prepended by default for this model family.
+    pub add_bos_default: bool,
+}
+
+/// Standard GPT-2 `bytes_to_unicode()` bijective mapping (256 bytes -> printable Unicode chars).
+fn gpt2_byte_to_char(b: u8) -> char {
+    match b {
+        b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => b as char,
+        _ => {
+            let mut n = 0u32;
+            for x in 0..b {
+                if !matches!(x, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+                    n += 1;
+                }
+            }
+            char::from_u32(256 + n).unwrap()
+        }
+    }
+}
+
+fn gpt2_char_to_byte(c: char) -> Option<u8> {
+    let cp = c as u32;
+    if cp < 256 {
+        let b = cp as u8;
+        if matches!(b, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+            return Some(b);
+        }
+        return None;
+    }
+    if (256..256 + 68).contains(&cp) {
+        let target = cp - 256;
+        let mut n = 0u32;
+        for x in 0u8..=255 {
+            if !matches!(x, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+                if n == target {
+                    return Some(x);
+                }
+                n += 1;
+            }
+        }
+    }
+    None
 }
 
 impl AegonTokenizer {
@@ -194,12 +238,14 @@ impl AegonTokenizer {
             byte_tokens,
             bos_id,
             eos_id,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: true,
         })
     }
 
     pub fn encode(&self, text: &str, add_bos: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        if add_bos {
+        if add_bos && self.add_bos_default {
             out.push(self.bos_id);
         }
         // Split around special tokens verbatim
@@ -231,25 +277,7 @@ impl AegonTokenizer {
         out
     }
 
-    fn encode_bpe_segment(&self, seg: &str, out: &mut Vec<u32>) {
-        // Gemma 4 normalizer: replace ' ' with '▁' (U+2581)
-        let norm = seg.replace(' ', "▁");
-        if norm.is_empty() {
-            return;
-        }
-        let mut ids: Vec<u32> = Vec::with_capacity(norm.len());
-        let mut char_buf = [0u8; 4];
-        for ch in norm.chars() {
-            let s = ch.encode_utf8(&mut char_buf);
-            if let Some(&id) = self.token_to_id.get(s) {
-                ids.push(id);
-            } else {
-                for &b in s.as_bytes() {
-                    ids.push(self.byte_tokens[b as usize]);
-                }
-            }
-        }
-        // Standard BPE merge loop
+    fn run_bpe_merges(&self, ids: &mut Vec<u32>) {
         while ids.len() >= 2 {
             let mut best_rank = u32::MAX;
             let mut best_idx = usize::MAX;
@@ -269,6 +297,93 @@ impl AegonTokenizer {
             ids[best_idx] = best_merged;
             ids.remove(best_idx + 1);
         }
+    }
+
+    fn encode_gpt2_chunk(&self, chunk: &str, out: &mut Vec<u32>) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut ids: Vec<u32> = Vec::with_capacity(chunk.len());
+        let mut char_buf = [0u8; 4];
+        for &b in chunk.as_bytes() {
+            let ch = gpt2_byte_to_char(b);
+            let s = ch.encode_utf8(&mut char_buf);
+            if let Some(&id) = self.token_to_id.get(s) {
+                ids.push(id);
+            }
+        }
+        self.run_bpe_merges(&mut ids);
+        out.extend_from_slice(&ids);
+    }
+
+    fn encode_bpe_segment(&self, seg: &str, out: &mut Vec<u32>) {
+        if self.is_gpt2_byte_bpe {
+            // Qwen/GPT-2 pre-tokenization: split into word/number/punct/newline chunks (leading space attaches to word)
+            let bytes = seg.as_bytes();
+            let mut i = 0usize;
+            while i < bytes.len() {
+                let start = i;
+                let ch = seg[i..].chars().next().unwrap();
+                if ch == '\n' || ch == '\r' {
+                    i += ch.len_utf8();
+                    while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+                        i += 1;
+                    }
+                } else if ch == ' ' {
+                    i += 1;
+                    if i < bytes.len() {
+                        let next = seg[i..].chars().next().unwrap();
+                        if next.is_alphabetic() {
+                            while i < bytes.len() {
+                                let c = seg[i..].chars().next().unwrap();
+                                if c.is_alphabetic() { i += c.len_utf8(); } else { break; }
+                            }
+                        } else if next.is_ascii_digit() {
+                            i += 1; // Qwen splits digits individually!
+                        } else if !next.is_whitespace() {
+                            while i < bytes.len() {
+                                let c = seg[i..].chars().next().unwrap();
+                                if !c.is_whitespace() && !c.is_alphanumeric() { i += c.len_utf8(); } else { break; }
+                            }
+                        }
+                    }
+                } else if ch.is_alphabetic() {
+                    while i < bytes.len() {
+                        let c = seg[i..].chars().next().unwrap();
+                        if c.is_alphabetic() { i += c.len_utf8(); } else { break; }
+                    }
+                } else if ch.is_ascii_digit() {
+                    i += 1;
+                } else if ch.is_whitespace() {
+                    i += ch.len_utf8();
+                } else {
+                    while i < bytes.len() {
+                        let c = seg[i..].chars().next().unwrap();
+                        if !c.is_whitespace() && !c.is_alphanumeric() { i += c.len_utf8(); } else { break; }
+                    }
+                }
+                self.encode_gpt2_chunk(&seg[start..i], out);
+            }
+            return;
+        }
+        // Gemma 4 normalizer: replace ' ' with '▁' (U+2581)
+        let norm = seg.replace(' ', "▁");
+        if norm.is_empty() {
+            return;
+        }
+        let mut ids: Vec<u32> = Vec::with_capacity(norm.len());
+        let mut char_buf = [0u8; 4];
+        for ch in norm.chars() {
+            let s = ch.encode_utf8(&mut char_buf);
+            if let Some(&id) = self.token_to_id.get(s) {
+                ids.push(id);
+            } else {
+                for &b in s.as_bytes() {
+                    ids.push(self.byte_tokens[b as usize]);
+                }
+            }
+        }
+        self.run_bpe_merges(&mut ids);
         out.extend_from_slice(&ids);
     }
 
@@ -276,6 +391,21 @@ impl AegonTokenizer {
         let Some(piece) = self.vocab.get(id as usize) else {
             return String::new();
         };
+        if self.is_gpt2_byte_bpe {
+            if self.special_tokens.iter().any(|(_, sid)| *sid == id) {
+                return piece.clone();
+            }
+            let mut raw = Vec::with_capacity(piece.len());
+            for ch in piece.chars() {
+                if let Some(b) = gpt2_char_to_byte(ch) {
+                    raw.push(b);
+                } else {
+                    let mut buf = [0u8; 4];
+                    raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            return String::from_utf8_lossy(&raw).into_owned();
+        }
         // Byte fallback token <0xXX>
         if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
             if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
@@ -291,6 +421,21 @@ impl AegonTokenizer {
             let Some(piece) = self.vocab.get(id as usize) else {
                 continue;
             };
+            if self.is_gpt2_byte_bpe {
+                if self.special_tokens.iter().any(|(_, sid)| *sid == id) {
+                    raw_bytes.extend_from_slice(piece.as_bytes());
+                    continue;
+                }
+                for ch in piece.chars() {
+                    if let Some(b) = gpt2_char_to_byte(ch) {
+                        raw_bytes.push(b);
+                    } else {
+                        let mut buf = [0u8; 4];
+                        raw_bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+                continue;
+            }
             if piece.len() == 6 && piece.starts_with("<0x") && piece.ends_with('>') {
                 if let Ok(b) = u8::from_str_radix(&piece[3..5], 16) {
                     raw_bytes.push(b);

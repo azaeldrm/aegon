@@ -125,6 +125,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let full_prompt = if raw_prompt {
         prompt.clone()
+    } else if model_path.to_ascii_lowercase().contains("qwen") {
+        format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
     } else {
         format!("<|turn>user\n{prompt}<turn|>\n<|turn>model\n")
     };

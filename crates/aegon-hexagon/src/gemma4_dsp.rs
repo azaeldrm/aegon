@@ -103,12 +103,19 @@ pub struct Gemma4HexagonModel {
     pub dsp_threads: u32,
     pub power_vote_mask: u32,
     slabs: Vec<RpcSlab>,
+    lm_head_ptr: *mut u8,
+    lm_head_size: usize,
+    lm_head_dsp_va: u64,
+    lm_head_sc_off: u32,
     kv_total_bytes: usize,
     final_norm: Vec<f32>,
     ple_proj_norm: Vec<f32>,
     inv_freq_sliding: Vec<f32>,
     inv_freq_full: Vec<f32>,
 }
+
+unsafe impl Send for Gemma4HexagonModel {}
+unsafe impl Sync for Gemma4HexagonModel {}
 
 impl Gemma4HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
@@ -370,6 +377,45 @@ impl Gemma4HexagonModel {
             start = end;
         }
 
+        // Optionally offload tied `lm_head` (`embed`) into a static Hexagon slab (~377 MB for Gemma 4 E4B)
+        // for 25 GB/s HVX logit projection instead of CPU! Falls back gracefully to CPU if DSP VA space is full.
+        let mut lm_head_ptr = std::ptr::null_mut();
+        let mut lm_head_size = 0usize;
+        let mut lm_head_dsp_va = 0u64;
+        let lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32;
+        if std::env::var_os("AEGON_CPU_LM_HEAD").is_none() {
+            if let Ok(sz) = weights.q4_soa_size_bytes("embed") {
+                let alloc_sz = align_up(sz as u64, 4096) as usize;
+                if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
+                    if weights.write_matrix_as_q4_soa("embed", slice).is_ok() {
+                        if let Ok(fd) = rpc.to_fd(ptr) {
+                            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
+                            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                            if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
+                                if rva != 0 && rva <= u32::MAX as u64 {
+                                    lm_head_ptr = ptr;
+                                    lm_head_size = alloc_sz;
+                                    lm_head_dsp_va = rva;
+                                } else if rva != 0 {
+                                    rpc.unmap_static(rva, alloc_sz);
+                                    rpc.free_rpcmem(ptr);
+                                } else {
+                                    rpc.free_rpcmem(ptr);
+                                }
+                            } else {
+                                rpc.free_rpcmem(ptr);
+                            }
+                        } else {
+                            rpc.free_rpcmem(ptr);
+                        }
+                    } else {
+                        rpc.free_rpcmem(ptr);
+                    }
+                }
+            }
+        }
+
         let final_norm = weights.read_f32_vec("final_norm")?;
         let ple_proj_norm = if cfg.hidden_size_per_layer_input > 0 {
             weights.read_f32_vec("ple_proj_norm")?
@@ -403,6 +449,10 @@ impl Gemma4HexagonModel {
             dsp_threads: init_out[2] as u32,
             power_vote_mask: init_out[3] as u32,
             slabs,
+            lm_head_ptr,
+            lm_head_size,
+            lm_head_dsp_va,
+            lm_head_sc_off,
             kv_total_bytes,
             final_norm,
             ple_proj_norm,
@@ -414,6 +464,12 @@ impl Gemma4HexagonModel {
 
 impl Drop for Gemma4HexagonModel {
     fn drop(&mut self) {
+        if self.lm_head_dsp_va != 0 {
+            self.rpc.unmap_static(self.lm_head_dsp_va, self.lm_head_size);
+        }
+        if !self.lm_head_ptr.is_null() {
+            self.rpc.free_rpcmem(self.lm_head_ptr);
+        }
         for slab in &self.slabs {
             if slab.dsp_va != 0 {
                 self.rpc.unmap_static(slab.dsp_va, slab.size);
@@ -655,26 +711,76 @@ impl Gemma4HexagonSession {
             0.0
         };
 
-        // 5. Final RMSNorm + tied LM head + logit softcapping (on 8-core ARM64 sdot pool)
+        // 5. Final RMSNorm + tied LM head (Hexagon HVX slab when mapped, else ARM64 sdot pool) + logit softcapping
         let t_lm0 = std::time::Instant::now();
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
-            quantize_act_q8_g32(&self.norm_buf, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
-            let embed_view = model.weights.matrix("embed")?;
-            gemv_view_pool(
-                &self.cpu_pool,
-                embed_view,
-                &self.norm_buf,
-                &self.act_q,
-                &self.act_sc,
-                &self.act_sum,
-                &mut self.logits,
-            );
+            if model.lm_head_dsp_va != 0 {
+                let mut dummy_mat = 0u32;
+                let params = [
+                    cfg.vocab_size as u32,
+                    hs as u32,
+                    model.lm_head_sc_off,
+                    1u32,
+                    model.lm_head_dsp_va as u32,
+                ];
+                let mut lm_stats = [0u64; 4];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: self.norm_buf.as_ptr() as *mut c_void,
+                            n_len: hs * 4,
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: params.as_ptr() as *mut c_void,
+                            n_len: std::mem::size_of_val(&params),
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: self.logits.as_mut_ptr().cast(),
+                            n_len: cfg.vocab_size * 4,
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: lm_stats.as_mut_ptr().cast(),
+                            n_len: std::mem::size_of_val(&lm_stats),
+                        },
+                    },
+                ];
+                model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut args)?;
+            } else {
+                quantize_act_q8_g32(&self.norm_buf, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+                let embed_view = model.weights.matrix("embed")?;
+                gemv_view_pool(
+                    &self.cpu_pool,
+                    embed_view,
+                    &self.norm_buf,
+                    &self.act_q,
+                    &self.act_sc,
+                    &self.act_sum,
+                    &mut self.logits,
+                );
+            }
             if cfg.final_logit_softcapping > 0.0 {
                 let cap = cfg.final_logit_softcapping;
                 let inv_cap = 1.0 / cap;
                 for v in &mut self.logits {
-                    *v = cap * (*v * inv_cap).tanh();
+                    let x = *v * inv_cap;
+                    let t = if x >= 4.97 {
+                        1.0
+                    } else if x <= -4.97 {
+                        -1.0
+                    } else {
+                        let x2 = x * x;
+                        x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))
+                            / (135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0)))
+                    };
+                    *v = cap * t;
                 }
             }
         }

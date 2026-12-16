@@ -31,8 +31,17 @@ Installs upstream LLVM 23.1.8 (with Hexagon backend) into `.toolchain/llvm` (git
 Produces `libaegon.so` (~905 KB), `libaegon_dsp_skel.so` (~51 KB), `aegon-cli`, `hvx_gemv_bench`, and `aegon.h`.
 
 ## Measured Milestones (Samsung S24 Ultra — Snapdragon 8 Gen 3, SELinux Enforcing)
+All models below run **directly from Unsloth HuggingFace `.gguf` files** with zero conversion step and zero proprietary vendor SDKs (`libaegon.so` = 993 KB, `libaegon_dsp_skel.so` = 79 KB):
+
+| Model (Unsloth GGUF) | Size | Architecture | Hexagon v75 Prefill | Hexagon v75 Decode | ARM64 CPU Decode (`adb shell`) |
+| :--- | :---: | :--- | :---: | :---: | :---: |
+| `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`16.14 tok/s`** | **`12.43 tok/s`** (42-tok) | `5.48 tok/s` |
+| `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`7.49 tok/s`** | **`6.55 tok/s`** (47-tok) | `3.76 tok/s` |
+| `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`10.24 tok/s`** | **`5.86 tok/s`** (`~6.45` steady) | `4.42 tok/s` |
+
 - **Milestone 0 (Hardware Probes & APK Sandbox Gate)**:
   - Verified unsigned CDSP PD execution from both `adb shell` and an unprivileged retail Android APK (`u:r:untrusted_app_34:s0`): 4× 128B HVX, 8 MB VTCM (`318.14 GB/s` 4T), Turbo clock `1939 MHz`, `RPC_POLL_QOS` RTT `62 µs`, Adreno 750 Vulkan 1.3 (`55.6 GB/s`, `1.78 TFLOP/s` FP32), ARM64 `i8mm` (`1.49 TOPS`).
-- **Milestone 1 (Gemma 4 E4B — Native Unsloth `gemma-4-E4B-it-Q4_K_M.gguf`, 4.98 GB, Zero Conversion)**:
-  - **Hexagon v75 NPU** (4 persistent HVX threads, 6 statically `remote_mem_map`'d `rpcmem` slabs, 4-HVX QF32 GQA attention, fused 4-thread GeGLU+quantize, `gate+up` sustained **`24.83 GB/s`**): **`8.44 tok/s` prefill**, **`5.14 tok/s` decode** (`4.61 tok/s` sustained 47-token generation; 137.5 ms 42-layer DSP trunk + 2.2 ms FastRPC overhead, running in background `adb shell` cpuset).
-  - **ARM64 `dotprod` CPU** (`adb shell` background cpuset): `370 ms` direct `mmap` load, `4.03 tok/s` prefill, `4.42 tok/s` decode.
+- **Hexagon v75 Sustained Ceilings Achieved**:
+  - Pure-HVX QF32 `Q4_G32` GEMV: up to **`25.81 GB/s`** sustained (`gate+up`, `lm_head`), `max_abs_diff = 0.000180` vs CPU oracle.
+  - Static `remote_mem_map` DSP VAs: **`1.8–3.0 ms`** total FastRPC overhead per token across all slabs + state + `lm_head`.
+  - Pure-HVX 4-thread Gated DeltaNet `[128×128]` recurrent state & 4-HVX QF32 GQA Attention (`1.3–3.7 ms`).

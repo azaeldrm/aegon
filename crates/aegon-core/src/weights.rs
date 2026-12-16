@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::{Gemma4Config, LayerType};
+use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config};
 use crate::format::{AEGON_MAGIC, AegonFile};
 use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
@@ -47,10 +47,34 @@ impl WeightSource {
         }
     }
 
+    pub fn arch(&self) -> ModelArch {
+        match self {
+            Self::Aegon(_) => ModelArch::Gemma4,
+            Self::Gguf(g) => match g.arch() {
+                Some("qwen35") => ModelArch::Qwen35,
+                _ => ModelArch::Gemma4,
+            },
+        }
+    }
+
+    pub fn has_tensor(&self, logical_name: &str) -> bool {
+        match self {
+            Self::Aegon(f) => f.tensor(logical_name).is_ok(),
+            Self::Gguf(g) => g.has_tensor(&Self::map_to_gguf_name(logical_name)),
+        }
+    }
+
     pub fn load_gemma4_config(&self) -> Result<Gemma4Config, String> {
         match self {
             Self::Aegon(f) => Gemma4Config::from_json_bytes(f.config_bytes()),
             Self::Gguf(g) => gemma4_config_from_gguf(g),
+        }
+    }
+
+    pub fn load_qwen35_config(&self) -> Result<Qwen35Config, String> {
+        match self {
+            Self::Gguf(g) => qwen35_config_from_gguf(g),
+            Self::Aegon(_) => Err("Qwen3.5 requires native .gguf".into()),
         }
     }
 
@@ -369,5 +393,68 @@ fn gemma4_config_from_gguf(g: &GgufFile) -> Result<Gemma4Config, String> {
         bos_token_id,
         eos_token_ids,
         layer_types,
+    })
+}
+
+fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
+    let get_u = |k: &str, def: usize| -> usize {
+        g.meta(k).and_then(GgufValue::as_u64).map(|v| v as usize).unwrap_or(def)
+    };
+    let get_f = |k: &str, def: f32| -> f32 {
+        g.meta(k).and_then(GgufValue::as_f32).unwrap_or(def)
+    };
+
+    let (emb_info, _) = g.tensor("token_embd.weight")?;
+    let hidden_size = get_u("qwen35.embedding_length", emb_info.dims[0] as usize);
+    let vocab_size = emb_info.dims[1] as usize;
+    let num_hidden_layers = get_u("qwen35.block_count", 24);
+    let intermediate_size = get_u("qwen35.feed_forward_length", 6144);
+    let full_attention_interval = get_u("qwen35.full_attention_interval", 4);
+    let num_attention_heads = get_u("qwen35.attention.head_count", 8);
+    let num_key_value_heads = get_u("qwen35.attention.head_count_kv", 2);
+    let head_dim = get_u("qwen35.attention.key_length", 256);
+    let rotary_dim = get_u("qwen35.rope.dimension_count", 64);
+    let rope_theta = get_f("qwen35.rope.freq_base", 10_000_000.0);
+    let rms_norm_eps = get_f("qwen35.attention.layer_norm_rms_epsilon", 1e-6);
+
+    let ssm_conv_kernel = get_u("qwen35.ssm.conv_kernel", 4);
+    let ssm_state_size = get_u("qwen35.ssm.state_size", 128);
+    let ssm_num_k_heads = get_u("qwen35.ssm.group_count", 16);
+    let ssm_num_v_heads = get_u("qwen35.ssm.time_step_rank", 16);
+    let ssm_inner_size = get_u("qwen35.ssm.inner_size", 2048);
+
+    let tie_word_embeddings = !g.has_tensor("output.weight");
+    let eos_primary = get_u("tokenizer.ggml.eos_token_id", 248046) as u32;
+    let mut eos_token_ids = vec![eos_primary];
+    if let Some(tokens) = g.meta_string_array("tokenizer.ggml.tokens") {
+        for sp in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tokens.iter().position(|t| t == sp) {
+                let id = id as u32;
+                if !eos_token_ids.contains(&id) {
+                    eos_token_ids.push(id);
+                }
+            }
+        }
+    }
+
+    Ok(Qwen35Config {
+        vocab_size,
+        hidden_size,
+        intermediate_size,
+        num_hidden_layers,
+        full_attention_interval,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim,
+        rope_theta,
+        rms_norm_eps,
+        ssm_conv_kernel,
+        ssm_state_size,
+        ssm_num_k_heads,
+        ssm_num_v_heads,
+        ssm_inner_size,
+        tie_word_embeddings,
+        eos_token_ids,
     })
 }

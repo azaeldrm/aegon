@@ -1,0 +1,687 @@
+//! Persistent 4-HVX + 8 MB VTCM Hexagon v75 Qwen3.5 (2B / 4B) backend.
+//!
+//! Executes the 3:1 hybrid Gated DeltaNet + Full GQA architecture natively on Hexagon v75:
+//! - Contiguous `rpcmem` weight slabs (6 layers / ~240–330 MB each) statically mapped via `remote_mem_map`.
+//! - Persistent statically-mapped `rpcmem` state buffer holding DeltaNet Conv1D histories, `[128x128]`
+//!   per-head recurrent matrices, and Full-Attention KV caches.
+//! - Statically-mapped `lm_head` slab for 25 GB/s HVX logit projection.
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use aegon_core::config::Qwen35Config;
+use aegon_core::format::{DATA_ALIGN, align_up};
+use aegon_core::quant::{q4_g32_scales_offset, quantize_act_q8_g32};
+use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::weights::WeightSource;
+use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
+use aegon_cpu::pool::CpuPool;
+
+use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+
+const MAX_SLAB_LAYERS: usize = 16;
+const LAYERS_PER_SLAB: usize = 6; // 24 -> 4 slabs (~240 MB), 32 -> 6 slabs (~330 MB)
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Qwen35LayerDesc {
+    layer_idx: u32,
+    is_full_attn: u32,
+    attn_norm_off: u32,
+    post_attn_norm_off: u32,
+    // DeltaNet offsets
+    qkv_qs_off: u32,
+    qkv_sc_off: u32,
+    gate_dn_qs_off: u32,
+    gate_dn_sc_off: u32,
+    ssm_out_qs_off: u32,
+    ssm_out_sc_off: u32,
+    ssm_alpha_f32_off: u32,
+    ssm_beta_f32_off: u32,
+    ssm_conv1d_off: u32,
+    ssm_a_off: u32,
+    ssm_dt_bias_off: u32,
+    ssm_norm_off: u32,
+    state_conv_off: u32,
+    state_s_off: u32,
+    // Full Attention offsets
+    q_qs_off: u32,
+    q_sc_off: u32,
+    k_qs_off: u32,
+    k_sc_off: u32,
+    v_qs_off: u32,
+    v_sc_off: u32,
+    o_qs_off: u32,
+    o_sc_off: u32,
+    q_norm_off: u32,
+    k_norm_off: u32,
+    kv_k_off: u32,
+    kv_v_off: u32,
+    // SwiGLU MLP offsets
+    ffn_gate_qs_off: u32,
+    ffn_gate_sc_off: u32,
+    ffn_up_qs_off: u32,
+    ffn_up_sc_off: u32,
+    ffn_down_qs_off: u32,
+    ffn_down_sc_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Qwen35SlabDesc {
+    num_layers: u32,
+    pos: u32,
+    hidden_size: u32,
+    intermediate_size: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    rotary_dim: u32,
+    ssm_num_k_heads: u32,
+    ssm_num_v_heads: u32,
+    ssm_state_size: u32,
+    ssm_inner_size: u32,
+    kv_capacity: u32,
+    rms_norm_eps: f32,
+    slab_dsp_va: u32,
+    state_dsp_va: u32,
+    layers: [Qwen35LayerDesc; MAX_SLAB_LAYERS],
+}
+
+struct Qwen35RpcSlab {
+    ptr: *mut u8,
+    size: usize,
+    dsp_va: u64,
+    desc_template: Qwen35SlabDesc,
+}
+
+unsafe impl Send for Qwen35RpcSlab {}
+unsafe impl Sync for Qwen35RpcSlab {}
+
+pub struct Qwen35HexagonModel {
+    pub weights: WeightSource,
+    pub cfg: Qwen35Config,
+    pub tokenizer: AegonTokenizer,
+    pub rpc: Arc<FastRpc>,
+    pub dsp_handle: u64,
+    pub vtcm_bytes: u64,
+    pub dsp_threads: u32,
+    pub power_vote_mask: u32,
+    slabs: Vec<Qwen35RpcSlab>,
+    lm_head_name: String,
+    lm_head_ptr: *mut u8,
+    lm_head_size: usize,
+    lm_head_dsp_va: u64,
+    lm_head_sc_off: u32,
+    state_total_bytes: usize,
+    final_norm: Vec<f32>,
+    inv_freq: Vec<f32>,
+}
+
+unsafe impl Send for Qwen35HexagonModel {}
+unsafe impl Sync for Qwen35HexagonModel {}
+
+impl Qwen35HexagonModel {
+    pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let cfg = weights.load_qwen35_config()?;
+        let tokenizer = weights.load_tokenizer()?;
+        let lm_head_name = if cfg.tie_word_embeddings {
+            "token_embd.weight".to_string()
+        } else {
+            "output.weight".to_string()
+        };
+
+        let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        rpc.enable_unsigned_pd()?;
+        let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        let dsp_handle = rpc.open(uri)?;
+
+        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote
+        let init_params = [4u32, 8u32 * 1024 * 1024];
+        let mut init_out = [0u64; 4];
+        let mut init_args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_params.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(&init_params),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_out.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&init_out),
+                },
+            },
+        ];
+        rpc.invoke(dsp_handle, 2, 1, 1, &mut init_args)?;
+        if init_out[0] != 0 {
+            rpc.close(dsp_handle);
+            return Err(format!("DSP op_init failed with status {}", init_out[0]));
+        }
+
+        // Compute persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn K/V)
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let d_k = cfg.ssm_state_size;
+        let d_v = cfg.ssm_v_head_dim();
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+
+        let mut st_cursor = 0u64;
+        let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            if cfg.is_full_attention(l) {
+                let bytes = (max_ctx * kv_dim * 4) as u64;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let k_off = st_cursor as u32;
+                st_cursor += bytes;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let v_off = st_cursor as u32;
+                st_cursor += bytes;
+                layer_state_offs.push((k_off, v_off));
+            } else {
+                let conv_bytes = ((cfg.ssm_conv_kernel - 1) * qkv_dim * 4) as u64;
+                let s_bytes = (cfg.ssm_num_v_heads * d_k * d_v * 4) as u64;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let conv_off = st_cursor as u32;
+                st_cursor += conv_bytes;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let s_off = st_cursor as u32;
+                st_cursor += s_bytes;
+                layer_state_offs.push((conv_off, s_off));
+            }
+        }
+        let state_total_bytes = align_up(st_cursor, 4096) as usize;
+
+        // Pack layers into contiguous statically-mapped rpcmem slabs
+        let mut slabs = Vec::new();
+        let mut start = 0usize;
+        while start < cfg.num_hidden_layers {
+            let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+            let mut cursor = 0u64;
+            let mut descs = [Qwen35LayerDesc::default(); MAX_SLAB_LAYERS];
+
+            let alloc_f32 = |cur: &mut u64, name: &str| -> Result<u32, String> {
+                let v = weights.read_f32_vec(name)?;
+                let len = (v.len() * 4) as u64;
+                *cur = align_up(*cur, DATA_ALIGN);
+                let off = *cur as u32;
+                *cur += len;
+                Ok(off)
+            };
+            let alloc_mat = |cur: &mut u64, name: &str| -> Result<u32, String> {
+                let len = weights.q4_soa_size_bytes(name)? as u64;
+                *cur = align_up(*cur, DATA_ALIGN);
+                let off = *cur as u32;
+                *cur += len;
+                Ok(off)
+            };
+
+            for (li, l) in (start..end).enumerate() {
+                let p = format!("blk.{l}");
+                let is_full = cfg.is_full_attention(l);
+                let mut d = Qwen35LayerDesc {
+                    layer_idx: l as u32,
+                    is_full_attn: is_full as u32,
+                    attn_norm_off: alloc_f32(&mut cursor, &format!("{p}.attn_norm.weight"))?,
+                    post_attn_norm_off: alloc_f32(&mut cursor, &format!("{p}.post_attention_norm.weight"))?,
+                    ..Default::default()
+                };
+
+                if !is_full {
+                    let (conv_off, s_off) = layer_state_offs[l];
+                    d.state_conv_off = conv_off;
+                    d.state_s_off = s_off;
+                    d.qkv_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_qkv.weight"))?;
+                    d.qkv_sc_off = d.qkv_qs_off + q4_g32_scales_offset(qkv_dim, cfg.hidden_size) as u32;
+                    d.gate_dn_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_gate.weight"))?;
+                    d.gate_dn_sc_off = d.gate_dn_qs_off + q4_g32_scales_offset(cfg.ssm_inner_size, cfg.hidden_size) as u32;
+                    d.ssm_out_qs_off = alloc_mat(&mut cursor, &format!("{p}.ssm_out.weight"))?;
+                    d.ssm_out_sc_off = d.ssm_out_qs_off + q4_g32_scales_offset(cfg.hidden_size, cfg.ssm_inner_size) as u32;
+                    d.ssm_alpha_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
+                    d.ssm_beta_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_beta.weight"))?;
+                    d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
+                    d.ssm_a_off = alloc_f32(&mut cursor, &format!("{p}.ssm_a"))?;
+                    d.ssm_dt_bias_off = alloc_f32(&mut cursor, &format!("{p}.ssm_dt.bias"))?;
+                    d.ssm_norm_off = alloc_f32(&mut cursor, &format!("{p}.ssm_norm.weight"))?;
+                } else {
+                    let (k_off, v_off) = layer_state_offs[l];
+                    d.kv_k_off = k_off;
+                    d.kv_v_off = v_off;
+                    d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                    d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                    d.q_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_q.weight"))?;
+                    d.q_sc_off = d.q_qs_off + q4_g32_scales_offset(q_dim * 2, cfg.hidden_size) as u32;
+                    d.k_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_k.weight"))?;
+                    d.k_sc_off = d.k_qs_off + q4_g32_scales_offset(kv_dim, cfg.hidden_size) as u32;
+                    d.v_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_v.weight"))?;
+                    d.v_sc_off = d.v_qs_off + q4_g32_scales_offset(kv_dim, cfg.hidden_size) as u32;
+                    d.o_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_output.weight"))?;
+                    d.o_sc_off = d.o_qs_off + q4_g32_scales_offset(cfg.hidden_size, q_dim) as u32;
+                }
+
+                d.ffn_gate_qs_off = alloc_mat(&mut cursor, &format!("{p}.ffn_gate.weight"))?;
+                d.ffn_gate_sc_off = d.ffn_gate_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
+                d.ffn_up_qs_off = alloc_mat(&mut cursor, &format!("{p}.ffn_up.weight"))?;
+                d.ffn_up_sc_off = d.ffn_up_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
+                d.ffn_down_qs_off = alloc_mat(&mut cursor, &format!("{p}.ffn_down.weight"))?;
+                d.ffn_down_sc_off = d.ffn_down_qs_off + q4_g32_scales_offset(cfg.hidden_size, cfg.intermediate_size) as u32;
+
+                descs[li] = d;
+            }
+
+            let slab_size = align_up(cursor, 4096) as usize;
+            let ptr = rpc.alloc_rpcmem(slab_size)?;
+            let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
+
+            let copy_f32 = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
+                let v = weights.read_f32_vec(name)?;
+                let dst = &mut buf[off as usize..off as usize + v.len() * 4];
+                for (i, &val) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                Ok(())
+            };
+            let copy_mat = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
+                let sz = weights.q4_soa_size_bytes(name)?;
+                weights.write_matrix_as_q4_soa(name, &mut buf[off as usize..off as usize + sz])?;
+                Ok(())
+            };
+
+            for (li, l) in (start..end).enumerate() {
+                let p = format!("blk.{l}");
+                let d = &descs[li];
+                copy_f32(slab_slice, &format!("{p}.attn_norm.weight"), d.attn_norm_off)?;
+                copy_f32(slab_slice, &format!("{p}.post_attention_norm.weight"), d.post_attn_norm_off)?;
+                if d.is_full_attn == 0 {
+                    copy_mat(slab_slice, &format!("{p}.attn_qkv.weight"), d.qkv_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_gate.weight"), d.gate_dn_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.ssm_out.weight"), d.ssm_out_qs_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_alpha.weight"), d.ssm_alpha_f32_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_beta.weight"), d.ssm_beta_f32_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_conv1d.weight"), d.ssm_conv1d_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_a"), d.ssm_a_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_dt.bias"), d.ssm_dt_bias_off)?;
+                    copy_f32(slab_slice, &format!("{p}.ssm_norm.weight"), d.ssm_norm_off)?;
+                } else {
+                    copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
+                    copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off)?;
+                }
+                copy_mat(slab_slice, &format!("{p}.ffn_gate.weight"), d.ffn_gate_qs_off)?;
+                copy_mat(slab_slice, &format!("{p}.ffn_up.weight"), d.ffn_up_qs_off)?;
+                copy_mat(slab_slice, &format!("{p}.ffn_down.weight"), d.ffn_down_qs_off)?;
+            }
+
+            let mut dsp_va = 0u64;
+            if let Ok(fd) = rpc.to_fd(ptr) {
+                let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: slab_size } }];
+                let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                if let Ok(rva) = rpc.map_static(fd, ptr as u64, slab_size) {
+                    if rva != 0 && rva <= u32::MAX as u64 {
+                        dsp_va = rva;
+                    } else if rva != 0 {
+                        rpc.unmap_static(rva, slab_size);
+                    }
+                }
+            }
+
+            let desc_template = Qwen35SlabDesc {
+                num_layers: (end - start) as u32,
+                pos: 0,
+                hidden_size: cfg.hidden_size as u32,
+                intermediate_size: cfg.intermediate_size as u32,
+                num_heads: cfg.num_attention_heads as u32,
+                num_kv_heads: cfg.num_key_value_heads as u32,
+                head_dim: cfg.head_dim as u32,
+                rotary_dim: cfg.rotary_dim as u32,
+                ssm_num_k_heads: cfg.ssm_num_k_heads as u32,
+                ssm_num_v_heads: cfg.ssm_num_v_heads as u32,
+                ssm_state_size: cfg.ssm_state_size as u32,
+                ssm_inner_size: cfg.ssm_inner_size as u32,
+                kv_capacity: max_ctx as u32,
+                rms_norm_eps: cfg.rms_norm_eps,
+                slab_dsp_va: dsp_va as u32,
+                state_dsp_va: 0,
+                layers: descs,
+            };
+            slabs.push(Qwen35RpcSlab {
+                ptr,
+                size: slab_size,
+                dsp_va,
+                desc_template,
+            });
+            start = end;
+        }
+
+        // Statically map lm_head on Hexagon (~285 MB for 2B, ~357 MB for 4B) for 25 GB/s logit projection
+        let mut lm_head_ptr = std::ptr::null_mut();
+        let mut lm_head_size = 0usize;
+        let mut lm_head_dsp_va = 0u64;
+        let lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32;
+        if std::env::var_os("AEGON_CPU_LM_HEAD").is_none() {
+            if let Ok(sz) = weights.q4_soa_size_bytes(&lm_head_name) {
+                let alloc_sz = align_up(sz as u64, 4096) as usize;
+                if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
+                    let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
+                    if weights.write_matrix_as_q4_soa(&lm_head_name, slice).is_ok() {
+                        if let Ok(fd) = rpc.to_fd(ptr) {
+                            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
+                            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                            if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
+                                if rva != 0 && rva <= u32::MAX as u64 {
+                                    lm_head_ptr = ptr;
+                                    lm_head_size = alloc_sz;
+                                    lm_head_dsp_va = rva;
+                                } else {
+                                    if rva != 0 {
+                                        rpc.unmap_static(rva, alloc_sz);
+                                    }
+                                    rpc.free_rpcmem(ptr);
+                                }
+                            } else {
+                                rpc.free_rpcmem(ptr);
+                            }
+                        } else {
+                            rpc.free_rpcmem(ptr);
+                        }
+                    } else {
+                        rpc.free_rpcmem(ptr);
+                    }
+                }
+            }
+        }
+
+        let final_norm = weights.read_f32_vec("output_norm.weight")?;
+        let half_r = cfg.rotary_dim / 2;
+        let inv_freq: Vec<f32> = (0..half_r)
+            .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
+            .collect();
+
+        Ok(Self {
+            weights,
+            cfg,
+            tokenizer,
+            rpc,
+            dsp_handle,
+            vtcm_bytes: init_out[1],
+            dsp_threads: init_out[2] as u32,
+            power_vote_mask: init_out[3] as u32,
+            slabs,
+            lm_head_name,
+            lm_head_ptr,
+            lm_head_size,
+            lm_head_dsp_va,
+            lm_head_sc_off,
+            state_total_bytes,
+            final_norm,
+            inv_freq,
+        })
+    }
+}
+
+impl Drop for Qwen35HexagonModel {
+    fn drop(&mut self) {
+        if self.lm_head_dsp_va != 0 {
+            self.rpc.unmap_static(self.lm_head_dsp_va, self.lm_head_size);
+        }
+        if !self.lm_head_ptr.is_null() {
+            self.rpc.free_rpcmem(self.lm_head_ptr);
+        }
+        for slab in &self.slabs {
+            if slab.dsp_va != 0 {
+                self.rpc.unmap_static(slab.dsp_va, slab.size);
+            }
+            self.rpc.free_rpcmem(slab.ptr);
+        }
+        self.rpc.close(self.dsp_handle);
+    }
+}
+
+pub struct Qwen35HexagonSession {
+    pub model: Arc<Qwen35HexagonModel>,
+    pub max_ctx: usize,
+    pub pos: usize,
+    state_ptr: *mut u8,
+    state_size: usize,
+    state_dsp_va: u64,
+    cpu_pool: CpuPool,
+    h: Vec<f32>,
+    h_out: Vec<f32>,
+    norm_buf: Vec<f32>,
+    aux_buf: Vec<f32>,
+    act_q: Vec<i8>,
+    act_sc: Vec<f32>,
+    act_sum: Vec<i32>,
+    pub logits: Vec<f32>,
+}
+
+impl Qwen35HexagonSession {
+    pub fn new(model: Arc<Qwen35HexagonModel>, max_ctx: usize, cpu_threads: usize) -> Result<Self, String> {
+        let cfg = &model.cfg;
+        let state_size = model.state_total_bytes;
+        let state_ptr = model.rpc.alloc_rpcmem(state_size)?;
+        unsafe { std::ptr::write_bytes(state_ptr, 0, state_size) };
+
+        let mut state_dsp_va = 0u64;
+        if let Ok(fd) = model.rpc.to_fd(state_ptr) {
+            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: state_ptr.cast(), n_len: state_size } }];
+            let _ = model.rpc.invoke(model.dsp_handle, 6, 1, 0, &mut sync_args);
+            if let Ok(rva) = model.rpc.map_static(fd, state_ptr as u64, state_size) {
+                if rva != 0 && rva <= u32::MAX as u64 {
+                    state_dsp_va = rva;
+                } else if rva != 0 {
+                    model.rpc.unmap_static(rva, state_size);
+                }
+            }
+        }
+
+        let n_thr = if cpu_threads == 0 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8)
+        } else {
+            cpu_threads
+        };
+        let hs = cfg.hidden_size;
+
+        Ok(Self {
+            max_ctx,
+            pos: 0,
+            state_ptr,
+            state_size,
+            state_dsp_va,
+            cpu_pool: CpuPool::new(n_thr),
+            h: vec![0.0f32; hs],
+            h_out: vec![0.0f32; hs],
+            norm_buf: vec![0.0f32; hs],
+            aux_buf: vec![0.0f32; 128],
+            act_q: vec![0i8; hs],
+            act_sc: vec![0.0f32; hs / 32],
+            act_sum: vec![0i32; hs / 32],
+            logits: vec![0.0f32; cfg.vocab_size],
+            model,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        unsafe { std::ptr::write_bytes(self.state_ptr, 0, self.state_size) };
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+        }];
+        let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
+    }
+
+    pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let pos = self.pos;
+        if pos >= self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+
+        model
+            .weights
+            .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.h)?;
+
+        let pos_f = pos as f32;
+        for (i, &inv_f) in model.inv_freq.iter().enumerate() {
+            let ang = pos_f * inv_f;
+            self.aux_buf[i] = ang.cos();
+            self.aux_buf[64 + i] = ang.sin();
+        }
+
+        let t_dsp0 = std::time::Instant::now();
+        let mut dsp_ticks = 0u64;
+        let mut dsp_cycles = 0u64;
+        let mut sub_ticks = [0u64; 3];
+        let mut dummy_in = 0u32;
+        let mut dummy_out = 0u32;
+        let mut stats = [0u64; 8];
+
+        for slab in &model.slabs {
+            let mut sd = slab.desc_template;
+            sd.pos = pos as u32;
+            sd.state_dsp_va = self.state_dsp_va as u32;
+
+            let (slab_arg_ptr, slab_arg_len) = if sd.slab_dsp_va != 0 {
+                ((&mut dummy_in as *mut u32).cast(), 4usize)
+            } else {
+                (slab.ptr.cast(), slab.size)
+            };
+            let (st_arg_ptr, st_arg_len) = if sd.state_dsp_va != 0 {
+                ((&mut dummy_out as *mut u32).cast(), 4usize)
+            } else {
+                (self.state_ptr.cast(), self.state_size)
+            };
+
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: slab_arg_ptr, n_len: slab_arg_len } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&sd as *const Qwen35SlabDesc as *mut Qwen35SlabDesc).cast(),
+                        n_len: std::mem::size_of::<Qwen35SlabDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.aux_buf.as_ptr() as *mut c_void,
+                        n_len: self.aux_buf.len() * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.h.as_ptr() as *mut c_void,
+                        n_len: hs * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.h_out.as_mut_ptr().cast(),
+                        n_len: hs * 4,
+                    },
+                },
+                RemoteArg { buf: RemoteBuf { pv: st_arg_ptr, n_len: st_arg_len } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 7, 4, 3, &mut args)?;
+            dsp_cycles += stats[0];
+            dsp_ticks += stats[1];
+            sub_ticks[0] += stats[4];
+            sub_ticks[1] += stats[5];
+            sub_ticks[2] += stats[6];
+            self.h.copy_from_slice(&self.h_out);
+        }
+        let dsp_wall_ms = t_dsp0.elapsed().as_secs_f64() * 1e3;
+        let dsp_kern_ms = (dsp_ticks as f64 / 19_200_000.0) * 1e3;
+        let dsp_mhz = if dsp_ticks > 0 {
+            (dsp_cycles as f64 / (dsp_ticks as f64 / 19_200_000.0)) / 1e6
+        } else {
+            0.0
+        };
+
+        let t_lm0 = std::time::Instant::now();
+        if compute_logits {
+            rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            if model.lm_head_dsp_va != 0 {
+                let mut dummy_mat = 0u32;
+                let params = [
+                    cfg.vocab_size as u32,
+                    hs as u32,
+                    model.lm_head_sc_off,
+                    1u32,
+                    model.lm_head_dsp_va as u32,
+                ];
+                let mut lm_stats = [0u64; 4];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: self.norm_buf.as_ptr() as *mut c_void,
+                            n_len: hs * 4,
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: params.as_ptr() as *mut c_void,
+                            n_len: std::mem::size_of_val(&params),
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: self.logits.as_mut_ptr().cast(),
+                            n_len: cfg.vocab_size * 4,
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: lm_stats.as_mut_ptr().cast(),
+                            n_len: std::mem::size_of_val(&lm_stats),
+                        },
+                    },
+                ];
+                model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut args)?;
+            } else {
+                quantize_act_q8_g32(&self.norm_buf, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+                let lm_view = model.weights.matrix(&model.lm_head_name)?;
+                gemv_view_pool(
+                    &self.cpu_pool,
+                    lm_view,
+                    &self.norm_buf,
+                    &self.act_q,
+                    &self.act_sc,
+                    &self.act_sum,
+                    &mut self.logits,
+                );
+            }
+        }
+        let lm_ms = t_lm0.elapsed().as_secs_f64() * 1e3;
+        if compute_logits && std::env::var_os("AEGON_PROFILE").is_some() {
+            let ms = |t: u64| (t as f64 / 19_200_000.0) * 1e3;
+            eprintln!(
+                "[qwen35 pos={pos}] dsp={dsp_kern_ms:.1}({dsp_mhz:.0}MHz) [dn={:.1} attn={:.1} mlp={:.1}] rpc={:.1} lm={lm_ms:.1}",
+                ms(sub_ticks[0]), ms(sub_ticks[1]), ms(sub_ticks[2]),
+                dsp_wall_ms - dsp_kern_ms
+            );
+        }
+
+        self.pos += 1;
+        Ok(())
+    }
+}
+
+impl Drop for Qwen35HexagonSession {
+    fn drop(&mut self) {
+        if self.state_dsp_va != 0 {
+            self.model.rpc.unmap_static(self.state_dsp_va, self.state_size);
+        }
+        self.model.rpc.free_rpcmem(self.state_ptr);
+    }
+}
