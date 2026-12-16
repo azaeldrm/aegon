@@ -194,6 +194,34 @@ impl SlabBuilder {
         })
     }
 
+    /// Pack a row slice `[row_start .. row_start + row_count)` of a 2D weight matrix as Q4_G32 SoA.
+    pub fn push_q4_matrix_rows(
+        &mut self,
+        weights: &WeightSource,
+        name: &str,
+        row_start: usize,
+        row_count: usize,
+        cols: usize,
+    ) -> Result<Q4MatLoc, String> {
+        self.align_cursor();
+        let start = self.data.len();
+        let sz = aegon_core::quant::q4_g32_total_bytes(row_count, cols);
+        self.data.resize(start + sz, 0);
+        let (rows, cols) = weights.write_matrix_rows_as_q4_soa(
+            name,
+            row_start,
+            row_count,
+            &mut self.data[start..start + sz],
+        )?;
+        let sc_off = start + q4_g32_scales_offset(rows, cols);
+        Ok(Q4MatLoc {
+            qs_word_off: (start / 4) as u32,
+            sc_word_off: (sc_off / 4) as u32,
+            rows: rows as u32,
+            cols: cols as u32,
+        })
+    }
+
     /// Pack an F32 vector/matrix and return its `f32` element offset (`byte_off / 4`).
     pub fn push_f32_vec(&mut self, weights: &WeightSource, name: &str) -> Result<u32, String> {
         self.align_cursor();
@@ -222,4 +250,38 @@ impl SlabBuilder {
         self.data.resize(aligned.max(256), 0);
         vk.upload_device_buffer(&self.data)
     }
+}
+
+/// One row-slice chunk of a large `lm_head` matrix kept strictly <= 112 MiB so every Vulkan
+/// storage buffer obeys Adreno/Mali `maxStorageBufferRange = 128 MiB`.
+pub struct LmHeadChunk {
+    pub slab: VkBuf,
+    pub mat: Q4MatLoc,
+    pub row_start: u32,
+}
+
+pub fn build_lm_head_chunks(
+    vk: &VkContext,
+    weights: &WeightSource,
+    name: &str,
+) -> Result<Vec<LmHeadChunk>, String> {
+    const MAX_CHUNK_BYTES: usize = 112 * 1024 * 1024;
+    let (total_rows, cols) = weights.matrix_shape(name)?;
+    let bytes_per_row = (cols / 2) + (cols / 32) * 2;
+    let max_rows = ((MAX_CHUNK_BYTES / bytes_per_row.max(1)) & !3usize).max(4);
+    let mut chunks = Vec::new();
+    let mut row_start = 0usize;
+    while row_start < total_rows {
+        let row_count = max_rows.min(total_rows - row_start);
+        let mut sb = SlabBuilder::new();
+        let mat = sb.push_q4_matrix_rows(weights, name, row_start, row_count, cols)?;
+        let slab = sb.upload(vk)?;
+        chunks.push(LmHeadChunk {
+            slab,
+            mat,
+            row_start: row_start as u32,
+        });
+        row_start += row_count;
+    }
+    Ok(chunks)
 }

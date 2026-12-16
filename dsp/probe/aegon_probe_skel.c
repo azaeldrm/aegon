@@ -57,6 +57,21 @@ __attribute__((weak)) extern int HAP_release_VTCM(void *pVA);
 __attribute__((weak)) extern int HAP_query_total_VTCM(unsigned int *page_size, unsigned int *page_count);
 __attribute__((weak)) extern int HAP_query_avail_VTCM(unsigned int *avail_block_size, unsigned int *max_page_size, unsigned int *num_pages);
 
+// Weak HMX runtime / QuRT symbols to probe inside fastrpc_shell_unsigned_3
+__attribute__((weak)) extern int qurt_hmx_lock(int mode);
+__attribute__((weak)) extern int qurt_hmx_unlock(void);
+__attribute__((weak)) extern int qurt_hmx_assign(unsigned int tid, unsigned int type);
+__attribute__((weak)) extern int qurt_hmx_release(unsigned int tid, unsigned int type);
+__attribute__((weak)) extern int qurt_hmx_get_mode(void);
+__attribute__((weak)) extern int qurt_hmx_context_size(void);
+__attribute__((weak)) extern int qurt_sysenv_get_hmx_info(void *info);
+__attribute__((weak)) extern int HAP_compute_res_attr_set_hmx_param(void *attr, uint8_t enable);
+__attribute__((weak)) extern int HAP_compute_res_hmx_lock(unsigned int ctx);
+__attribute__((weak)) extern int HAP_compute_res_hmx_unlock(unsigned int ctx);
+__attribute__((weak)) extern int HAP_compute_res_hmx_lock2(unsigned int ctx, unsigned int type);
+__attribute__((weak)) extern int HAP_compute_res_hmx_unlock2(unsigned int ctx, unsigned int type);
+__attribute__((weak)) extern void *dlsym(void *handle, const char *symbol);
+
 static inline uint64_t read_upcycle(void) {
     uint64_t val;
     __asm__ volatile("%0 = upcycle" : "=r"(val));
@@ -676,6 +691,107 @@ static int op_hvx_mt_ceiling(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
+// Method 6 (multi-domain 8): Probe HMX runtime symbols, HAP_power_set HMX power-on, and QuRT HMX lock
+// out[0]: uint32_t[16]
+//   [0]: hmx_sym_mask (weak linkage)
+//   [1]: dlsym_mask (RTLD_DEFAULT lookup if dlsym present)
+//   [2..10]: HAP_power_set(type=8..16, payload={1,0,...}) return codes (with power_down afterward if rc==0)
+//   [11]: qurt_hmx_lock(0) rc (0xEEEEEEEE if absent)
+//   [12]: qurt_hmx_unlock() rc (0xEEEEEEEE if absent)
+//   [13]: qurt_hmx_get_mode() rc (0xEEEEEEEE if absent)
+//   [14]: qurt_hmx_assign(0, 0) rc (0xEEEEEEEE if absent)
+//   [15]: qurt_hmx_release(0, 0) rc (0xEEEEEEEE if absent)
+static int op_probe_hmx(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    (void)n_in;
+    if (n_out < 1 || pra[n_in].buf.nLen < 64) return -2;
+    uint32_t *out = (uint32_t *)pra[n_in].buf.pv;
+    for (int i = 0; i < 16; i++) out[i] = 0xEEEEEEEEu;
+
+    uint32_t wmask = 0;
+    if (qurt_hmx_lock) wmask |= 1u << 0;
+    if (qurt_hmx_unlock) wmask |= 1u << 1;
+    if (qurt_hmx_assign) wmask |= 1u << 2;
+    if (qurt_hmx_release) wmask |= 1u << 3;
+    if (qurt_hmx_get_mode) wmask |= 1u << 4;
+    if (qurt_hmx_context_size) wmask |= 1u << 5;
+    if (qurt_sysenv_get_hmx_info) wmask |= 1u << 6;
+    if (HAP_compute_res_attr_set_hmx_param) wmask |= 1u << 7;
+    if (HAP_compute_res_hmx_lock) wmask |= 1u << 8;
+    if (HAP_compute_res_hmx_unlock) wmask |= 1u << 9;
+    if (HAP_compute_res_hmx_lock2) wmask |= 1u << 10;
+    if (HAP_compute_res_hmx_unlock2) wmask |= 1u << 11;
+    if (dlsym) wmask |= 1u << 12;
+    out[0] = wmask;
+
+    uint32_t dmask = 0;
+    if (dlsym) {
+        static const char *const k_names[12] = {
+            "qurt_hmx_lock",
+            "qurt_hmx_unlock",
+            "qurt_hmx_assign",
+            "qurt_hmx_release",
+            "qurt_hmx_get_mode",
+            "qurt_hmx_context_size",
+            "qurt_sysenv_get_hmx_info",
+            "HAP_compute_res_attr_set_hmx_param",
+            "HAP_compute_res_hmx_lock",
+            "HAP_compute_res_hmx_unlock",
+            "HAP_compute_res_hmx_lock2",
+            "HAP_compute_res_hmx_unlock2",
+        };
+        for (int i = 0; i < 12; i++) {
+            if (dlsym((void *)0, k_names[i]) != 0) {
+                dmask |= (1u << i);
+            }
+        }
+    }
+    out[1] = dmask;
+
+    // Test HAP_power_set with candidate HMX request types (types 8..16, payload[0] = 1 = power_up)
+    if (HAP_power_set) {
+        static uint32_t hmx_ctx = 0xAE604D58u;
+        for (uint32_t t = 8; t <= 16; t++) {
+            uint64_t req[16];
+            for (int i = 0; i < 16; i++) req[i] = 0;
+            // HAP_power_request_t: uint32_t type at [0], union payload at byte offset 8 (or 4)
+            uint32_t *r32 = (uint32_t *)req;
+            r32[0] = t;
+            r32[1] = 1; // in case 4-byte aligned union (boolean power_up = 1)
+            r32[2] = 1; // in case 8-byte aligned union (boolean power_up = 1)
+            int rc = HAP_power_set((void *)&hmx_ctx, (void *)req);
+            out[2 + (t - 8)] = (uint32_t)rc;
+            if (rc == 0) {
+                // Power back down cleanly after probing!
+                r32[1] = 0;
+                r32[2] = 0;
+                HAP_power_set((void *)&hmx_ctx, (void *)req);
+            }
+        }
+        if (HAP_power_destroy) {
+            HAP_power_destroy((void *)&hmx_ctx);
+        }
+    }
+
+    if (qurt_hmx_get_mode) {
+        out[13] = (uint32_t)qurt_hmx_get_mode();
+    }
+    if (qurt_hmx_lock) {
+        int rc = qurt_hmx_lock(0);
+        out[11] = (uint32_t)rc;
+        if (rc == 0 && qurt_hmx_unlock) {
+            out[12] = (uint32_t)qurt_hmx_unlock();
+        }
+    }
+    if (qurt_hmx_assign) {
+        int rc = qurt_hmx_assign(0, 0);
+        out[14] = (uint32_t)rc;
+        if (rc == 0 && qurt_hmx_release) {
+            out[15] = (uint32_t)qurt_hmx_release(0, 0);
+        }
+    }
+    return 0;
+}
+
 // FastRPC skeleton entry point (single-domain / legacy)
 __attribute__((visibility("default")))
 int aegon_probe_skel_invoke(uint32_t sc, remote_arg *pra) {
@@ -718,6 +834,7 @@ int aegon_probe_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
         case 5: return op_vtcm_bench(pra, n_in, n_out);
         case 6: return op_ddr_bw(pra, n_in, n_out);
         case 7: return op_hvx_mt_ceiling(pra, n_in, n_out);
+        case 8: return op_probe_hmx(pra, n_in, n_out);
         default: return -99;
     }
 }

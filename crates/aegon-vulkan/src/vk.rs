@@ -746,13 +746,13 @@ impl VkContext {
         // Large descriptor pool for batched command recording (reset between tokens in O(1)!)
         let pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            descriptor_count: 16384,
+            descriptor_count: 32768,
         };
         let dpci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
             flags: VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            max_sets: 4096,
+            max_sets: 8192,
             pool_size_count: 1,
             p_pool_sizes: &pool_size,
         };

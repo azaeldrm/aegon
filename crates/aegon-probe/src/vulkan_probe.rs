@@ -613,10 +613,33 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         (api >> 12) & 0x3ff,
         api & 0xfff
     );
+    let read_u32 = |off: usize| -> u32 {
+        // 4 bytes of alignment padding between pipeline_cache_uuid (off 292) and VkPhysicalDeviceLimits (8B aligned at 296)
+        u32::from_ne_bytes(props2.properties.limits_raw[off + 4..off + 8].try_into().unwrap())
+    };
+    let max_ssbo = read_u32(28);
+    let max_push = read_u32(32);
+    let max_shmem = read_u32(216);
+    let max_wg_x = read_u32(220);
+    let max_wg_y = read_u32(224);
+    let max_wg_z = read_u32(228);
+    let max_invoc = read_u32(232);
     let _ = writeln!(
         out,
         "  Subgroup size: {} (ops mask=0x{:x})",
         sub_props.subgroup_size, sub_props.supported_operations
+    );
+    let _ = writeln!(
+        out,
+        "  Limits: maxStorageBufferRange={} ({:.1} MiB), maxPushConstants={}, maxShmem={} B, maxWG=[{}, {}, {}], maxInvoc={}",
+        max_ssbo,
+        max_ssbo as f64 / (1024.0 * 1024.0),
+        max_push,
+        max_shmem,
+        max_wg_x,
+        max_wg_y,
+        max_wg_z,
+        max_invoc
     );
 
     // Query extensions

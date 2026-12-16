@@ -335,6 +335,123 @@ impl WeightSource {
             TensorView::AegonQ4RowPacked { bytes, .. } => Ok(bytes.len()),
         }
     }
+
+    pub fn matrix_shape(&self, logical_name: &str) -> Result<(usize, usize), String> {
+        let view = self.matrix(logical_name)?;
+        Ok(match view {
+            TensorView::AegonQ4Soa { rows, cols, .. }
+            | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::Gguf { rows, cols, .. } => (rows, cols),
+        })
+    }
+
+    /// Convert a contiguous row slice `[row_start .. row_start + row_count)` of a 2D matrix into `Q4_G32` SoA.
+    pub fn write_matrix_rows_as_q4_soa(
+        &self,
+        logical_name: &str,
+        row_start: usize,
+        row_count: usize,
+        dst: &mut [u8],
+    ) -> Result<(usize, usize), String> {
+        let view = self.matrix(logical_name)?;
+        let (total_rows, cols) = match view {
+            TensorView::AegonQ4Soa { rows, cols, .. }
+            | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::Gguf { rows, cols, .. } => (rows, cols),
+        };
+        if row_start + row_count > total_rows {
+            return Err(format!(
+                "row slice {row_start}..{} out of bounds for '{logical_name}' ({total_rows})",
+                row_start + row_count
+            ));
+        }
+        let sc_off = q4_g32_scales_offset(row_count, cols);
+        let expected = q4_g32_total_bytes(row_count, cols);
+        if dst.len() < expected {
+            return Err(format!("dst too small for {logical_name}: {} < {expected}", dst.len()));
+        }
+        let q_stride = cols / 2;
+        let n_groups = cols / 32;
+        let s_stride = n_groups * 2;
+        let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
+        let sc_all = &mut sc_rest[..row_count * s_stride];
+
+        match view {
+            TensorView::AegonQ4Soa { bytes, rows, .. } => {
+                let src_sc_off = q4_g32_scales_offset(rows, cols);
+                qs_all[..row_count * q_stride]
+                    .copy_from_slice(&bytes[row_start * q_stride..(row_start + row_count) * q_stride]);
+                sc_all.copy_from_slice(
+                    &bytes[src_sc_off + row_start * s_stride..src_sc_off + (row_start + row_count) * s_stride],
+                );
+            }
+            TensorView::Gguf { ggml_type, bytes, .. } => {
+                if ggml_type == GgmlType::Q4_0 {
+                    let row_in = n_groups * 18;
+                    for r in 0..row_count {
+                        let src_row = &bytes[(row_start + r) * row_in..(row_start + r + 1) * row_in];
+                        let q_dst = &mut qs_all[r * q_stride..(r + 1) * q_stride];
+                        let s_dst = &mut sc_all[r * s_stride..(r + 1) * s_stride];
+                        for g in 0..n_groups {
+                            let blk = &src_row[g * 18..(g + 1) * 18];
+                            s_dst[g * 2] = blk[0];
+                            s_dst[g * 2 + 1] = blk[1];
+                            q_dst[g * 16..(g + 1) * 16].copy_from_slice(&blk[2..18]);
+                        }
+                    }
+                } else {
+                    let row_in = ggml_type.row_bytes(cols)?;
+                    let n_thr = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(row_count.max(1));
+                    let per_thr = (row_count + n_thr - 1) / n_thr;
+                    std::thread::scope(|s| {
+                        let mut q_rem = &mut qs_all[..row_count * q_stride];
+                        let mut s_rem = sc_all;
+                        let mut r0 = 0usize;
+                        while r0 < row_count {
+                            let take = per_thr.min(row_count - r0);
+                            let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                            let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                            let in_chunk =
+                                &bytes[(row_start + r0) * row_in..(row_start + r0 + take) * row_in];
+                            q_rem = qn;
+                            s_rem = sn;
+                            r0 += take;
+                            s.spawn(move || {
+                                let mut f32_row = vec![0.0f32; cols];
+                                let mut sc_tmp = vec![0u16; n_groups];
+                                for r in 0..take {
+                                    dequantize_gguf_row(
+                                        ggml_type,
+                                        &in_chunk[r * row_in..(r + 1) * row_in],
+                                        &mut f32_row,
+                                    )
+                                    .unwrap();
+                                    quantize_row_q4_g32(
+                                        &f32_row,
+                                        &mut qc[r * q_stride..(r + 1) * q_stride],
+                                        &mut sc_tmp,
+                                    );
+                                    let sd = &mut sc[r * s_stride..(r + 1) * s_stride];
+                                    for (g, &h) in sc_tmp.iter().enumerate() {
+                                        let b = h.to_le_bytes();
+                                        sd[g * 2] = b[0];
+                                        sd[g * 2 + 1] = b[1];
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+            }
+            TensorView::AegonQ4RowPacked { .. } => {
+                return Err(format!("cannot pack row-packed table '{logical_name}' as SoA"));
+            }
+        }
+        Ok((row_count, cols))
+    }
 }
 
 fn gemma4_config_from_gguf(g: &GgufFile) -> Result<Gemma4Config, String> {

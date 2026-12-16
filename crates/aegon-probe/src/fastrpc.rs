@@ -193,7 +193,17 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         (7, "HMX_SUPPORT_DEPTH"),
         (8, "HMX_SUPPORT_SPATIAL"),
         (9, "ASYNC_FASTRPC_SUPPORT"),
+        (10, "CAP_10"),
+        (11, "CAP_11"),
+        (12, "CAP_12"),
+        (13, "CAP_13"),
         (14, "DSP_IMAGE_CONFIG"),
+        (15, "CAP_15"),
+        (16, "CAP_16"),
+        (17, "CAP_17"),
+        (18, "CAP_18"),
+        (19, "CAP_19"),
+        (20, "CAP_20"),
     ];
     let _ = writeln!(out, "\n--- CDSP Capabilities (DSPRPC_GET_DSP_INFO) ---");
     let mut total_vtcm_mb = 0u32;
@@ -647,6 +657,49 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
         }
         unsafe { (rpc.rpcmem_free)(mt_buf) };
     }
+
+    // 10. Method 6 (multi-domain 8): HMX Unsigned-PD Unlock Probe
+    let _ = writeln!(out, "\n--- Method 6: HMX Unsigned-PD Runtime & Power Probe ---");
+    let mut hmx_out = [0u32; 16];
+    let mut hmx_args = [RemoteArg {
+        buf: RemoteBuf {
+            pv: hmx_out.as_mut_ptr().cast(),
+            n_len: std::mem::size_of_val(&hmx_out),
+        },
+    }];
+    let rc_hmx = unsafe {
+        (rpc.remote_handle64_invoke)(handle, remote_scalars_make(method_base + 6, 0, 1), hmx_args.as_mut_ptr())
+    };
+    let hmx_names: &[(u32, &str)] = &[
+        (0, "qurt_hmx_lock"),
+        (1, "qurt_hmx_unlock"),
+        (2, "qurt_hmx_assign"),
+        (3, "qurt_hmx_release"),
+        (4, "qurt_hmx_get_mode"),
+        (5, "qurt_hmx_context_size"),
+        (6, "qurt_sysenv_get_hmx_info"),
+        (7, "HAP_compute_res_attr_set_hmx_param"),
+        (8, "HAP_compute_res_hmx_lock"),
+        (9, "HAP_compute_res_hmx_unlock"),
+        (10, "HAP_compute_res_hmx_lock2"),
+        (11, "HAP_compute_res_hmx_unlock2"),
+        (12, "dlsym"),
+    ];
+    let present_w: Vec<&str> = hmx_names.iter().filter(|&&(b, _)| (hmx_out[0] & (1u32 << b)) != 0).map(|&(_, n)| n).collect();
+    let present_d: Vec<&str> = hmx_names.iter().filter(|&&(b, _)| b < 12 && (hmx_out[1] & (1u32 << b)) != 0).map(|&(_, n)| n).collect();
+    let _ = writeln!(out, "  PROBE_HMX rc=0x{:08x} weak_mask=0x{:08x} dlsym_mask=0x{:08x}", rc_hmx as u32, hmx_out[0], hmx_out[1]);
+    let _ = writeln!(out, "  Weak present:  {}", if present_w.is_empty() { "(none)".to_string() } else { present_w.join(", ") });
+    let _ = writeln!(out, "  dlsym present: {}", if present_d.is_empty() { "(none)".to_string() } else { present_d.join(", ") });
+    let _ = writeln!(
+        out,
+        "  HAP_power_set(type=8..16): [8:0x{:x}, 9:0x{:x}, 10:0x{:x}, 11:0x{:x}, 12:0x{:x}, 13:0x{:x}, 14:0x{:x}, 15:0x{:x}, 16:0x{:x}]",
+        hmx_out[2], hmx_out[3], hmx_out[4], hmx_out[5], hmx_out[6], hmx_out[7], hmx_out[8], hmx_out[9], hmx_out[10]
+    );
+    let _ = writeln!(
+        out,
+        "  qurt_hmx: mode=0x{:x} lock=0x{:x} unlock=0x{:x} assign=0x{:x} release=0x{:x}",
+        hmx_out[13], hmx_out[11], hmx_out[12], hmx_out[14], hmx_out[15]
+    );
 
     let rc_close = unsafe { (rpc.remote_handle64_close)(handle) };
     let _ = writeln!(out, "\n  remote_handle64_close rc = 0x{:08x}", rc_close as u32);

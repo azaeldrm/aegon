@@ -85,17 +85,11 @@ void main() {
     for (uint i = 0u; i < d_k; i++) {
         uint row_off = s_base + i * d_v;
         float ki = s_k[i];
-        if (j0 < d_v) {
-            float sv = state[row_off + j0] * decay;
-            state[row_off + j0] = sv;
-            r0 += sv * ki;
-        }
-        if (j1 < d_v) {
-            float sv = state[row_off + j1] * decay;
-            state[row_off + j1] = sv;
-            r1 += sv * ki;
-        }
+        if (j0 < d_v) r0 += state[row_off + j0] * ki;
+        if (j1 < d_v) r1 += state[row_off + j1] * ki;
     }
+    r0 *= decay;
+    r1 *= decay;
 
     float u0 = (j0 < d_v) ? beta * (act[pc.v_off + h * d_v + j0] - r0) : 0.0;
     float u1 = (j1 < d_v) ? beta * (act[pc.v_off + h * d_v + j1] - r1) : 0.0;
@@ -106,12 +100,12 @@ void main() {
         float ki = s_k[i];
         float qi = s_q[i];
         if (j0 < d_v) {
-            float sv = state[row_off + j0] + ki * u0;
+            float sv = state[row_off + j0] * decay + ki * u0;
             state[row_off + j0] = sv;
             o0 += sv * qi;
         }
         if (j1 < d_v) {
-            float sv = state[row_off + j1] + ki * u1;
+            float sv = state[row_off + j1] * decay + ki * u1;
             state[row_off + j1] = sv;
             o1 += sv * qi;
         }

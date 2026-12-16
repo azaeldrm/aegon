@@ -13,11 +13,12 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
-    ActMulPush, AttnPush, Q4GemvPush, Q4MatLoc, QkNormRopePush, RmsNormPush, SlabBuilder,
+    ActMulPush, AttnPush, LmHeadChunk, Q4GemvPush, Q4MatLoc, QkNormRopePush, RmsNormPush,
+    SlabBuilder, build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
-const LAYERS_PER_SLAB: usize = 7; // 42 layers -> 6 slabs
+const LAYERS_PER_SLAB: usize = 2; // Keep every slab < 110 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
 
 struct VkGemma4Layer {
     slab_idx: usize,
@@ -52,9 +53,9 @@ pub struct Gemma4VulkanModel {
     pub vk: Arc<VkContext>,
     slabs: Vec<VkBuf>,
     layers: Vec<VkGemma4Layer>,
-    lm_slab: VkBuf,
+    final_norm_slab: VkBuf,
     final_norm_f32: u32,
-    lm_head: Q4MatLoc,
+    lm_chunks: Vec<LmHeadChunk>,
     ple_proj_norm: Vec<f32>,
     kv_total_f32: usize,
     max_ctx: usize,
@@ -168,10 +169,10 @@ impl Gemma4VulkanModel {
             start = end;
         }
 
-        let mut lm_sb = SlabBuilder::new();
-        let final_norm_f32 = lm_sb.push_f32_vec(&weights, "final_norm")?;
-        let lm_head = lm_sb.push_q4_matrix(&weights, "embed")?;
-        let lm_slab = lm_sb.upload(&vk)?;
+        let mut norm_sb = SlabBuilder::new();
+        let final_norm_f32 = norm_sb.push_f32_vec(&weights, "final_norm")?;
+        let final_norm_slab = norm_sb.upload(&vk)?;
+        let lm_chunks = build_lm_head_chunks(&vk, &weights, "embed")?;
 
         Ok(Self {
             weights,
@@ -180,9 +181,9 @@ impl Gemma4VulkanModel {
             vk,
             slabs,
             layers,
-            lm_slab,
+            final_norm_slab,
             final_norm_f32,
-            lm_head,
+            lm_chunks,
             ple_proj_norm,
             kv_total_f32: kv_f32,
             max_ctx,
@@ -195,12 +196,15 @@ impl Drop for Gemma4VulkanModel {
         for s in self.slabs.drain(..) {
             self.vk.free_buffer(s);
         }
-        let lm = std::mem::replace(
-            &mut self.lm_slab,
+        for c in self.lm_chunks.drain(..) {
+            self.vk.free_buffer(c.slab);
+        }
+        let fn_slab = std::mem::replace(
+            &mut self.final_norm_slab,
             VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
         );
-        if lm.buffer != 0 {
-            self.vk.free_buffer(lm);
+        if fn_slab.buffer != 0 {
+            self.vk.free_buffer(fn_slab);
         }
     }
 }
@@ -680,22 +684,24 @@ impl Gemma4VulkanSession {
         if compute_logits {
             vk.dispatch(
                 &vk.p_rmsnorm,
-                &[&self.act_buf, &m.lm_slab, &self.act_buf],
+                &[&self.act_buf, &m.final_norm_slab, &self.act_buf],
                 &RmsNormPush { group_size: hs_u, x_off: self.off_h, w_off: m.final_norm_f32, y_off: self.off_norm, eps },
                 1, 1, 1,
             )?;
             vk.barrier();
-            vk.dispatch(
-                &vk.p_q4_gemv,
-                &[&m.lm_slab, &self.act_buf, &self.io_buf],
-                &Q4GemvPush {
-                    rows: m.lm_head.rows, cols: m.lm_head.cols,
-                    qs_word_off: m.lm_head.qs_word_off, sc_word_off: m.lm_head.sc_word_off,
-                    x_vec4_off: self.off_norm / 4, y_f32_off: self.io_logits_f32,
-                    alpha: 1.0, add_to_y: 0,
-                },
-                (m.lm_head.rows + 3) / 4, 1, 1,
-            )?;
+            for chunk in &m.lm_chunks {
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[&chunk.slab, &self.act_buf, &self.io_buf],
+                    &Q4GemvPush {
+                        rows: chunk.mat.rows, cols: chunk.mat.cols,
+                        qs_word_off: chunk.mat.qs_word_off, sc_word_off: chunk.mat.sc_word_off,
+                        x_vec4_off: self.off_norm / 4, y_f32_off: self.io_logits_f32 + chunk.row_start,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    ((chunk.mat.rows + 3) / 4).min(65535), 1, 1,
+                )?;
+            }
         }
 
         vk.submit_and_wait()?;

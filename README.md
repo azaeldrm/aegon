@@ -43,9 +43,17 @@ All models below run **directly from Unsloth HuggingFace `.gguf` files** with ze
 | `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + Paged `Q8_G32` KV | *Built (100% Hexagon v75 mixed `Q2_K`/`Q4_K` + LRU; S24U bench pending)* | *Verified coherent on host CPU (`5.0–5.5 tok/s`) & hardware Vulkan GPU (`4.92 tok/s`)* | — |
 
 ### Milestone 2 — Zero-SDK Vulkan 1.1 Compute Verified Live (12 `spirv-val`-Verified Shaders)
-Tested end-to-end on hardware Vulkan GPU (`--backend vulkan`, same SPIR-V shaders targeting Adreno 750 & MediaTek Mali-G710):
-- **`Qwen3.5-2B-Q4_K_M.gguf`**: Batched `vk_q4_gemm` prefill **`72.97 tok/s`** (**3.53×** faster than 1-by-1 `20.66 tok/s`), decode **`13.50 tok/s`**, coherent output.
-- **`gemma-4-E4B-it-Q4_K_M.gguf`**: Single-command-buffer 42L SWA+Full + KV-sharing + PLE + GeGLU (`8.62 tok/s` prefill, `4.44 tok/s` decode), exact output.
+All Vulkan storage buffers strictly obey mobile `maxStorageBufferRange <= 128 MiB` (row-chunked `lm_head`, per-layer KV buffers, `<= 100 MiB` slabs) and `maxComputeWorkGroupCount <= 65535` (grid-stride row loops).
+
+**Measured on Samsung S24 Ultra — Adreno 750 (Vulkan 1.3, `53.2 GB/s` DRAM, zero vendor SDKs):**
+| Model (Unsloth GGUF) | Adreno 750 Prefill | Adreno 750 Decode | Speedup vs Hexagon v75 HVX |
+| :--- | :---: | :---: | :---: |
+| `Qwen3.5-2B-Q4_K_M.gguf` | **`29.27 tok/s`** | **`26.89 tok/s`** | **2.16× decode** (`12.43 tok/s` HVX) |
+| `Qwen3.5-4B-Q4_K_M.gguf` | **`10.67 tok/s`** | **`14.38 tok/s`** | **2.20× decode** (`6.55 tok/s` HVX) |
+| `gemma-4-E4B-it-Q4_K_M.gguf` | **`20.60 tok/s`** | **`11.36 tok/s`** | **2.01× prefill / 1.94× decode** |
+
+**Also verified on hardware desktop Vulkan GPU (`--backend vulkan`, identical SPIR-V shaders):**
+- **`Qwen3.5-2B-Q4_K_M.gguf`**: Batched `vk_q4_gemm` prefill **`78.28 tok/s`**, decode **`13.45 tok/s`** baseline / **`31.46 tok/s`** speculative (**2.34×**).
 - **`Qwen4-35B-A3B-Q2_K` (3-shard, 26.1 GB)**: Mixed `Q2_K`/`Q4_K` GPU-resident LRU expert cache (`5.34 tok/s` prefill, `4.92 tok/s` decode), exact output.
 - **Auto backend routing**: `Hexagon NPU → Vulkan GPU → CPU oracle`.
 
