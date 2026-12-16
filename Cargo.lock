@@ -3,5 +3,33 @@
 version = 4
 
 [[package]]
+name = "aegon-abi"
+version = "0.1.0"
+dependencies = [
+ "aegon-core",
+ "aegon-cpu",
+ "aegon-hexagon",
+]
+
+[[package]]
+name = "aegon-core"
+version = "0.1.0"
+
+[[package]]
+name = "aegon-cpu"
+version = "0.1.0"
+dependencies = [
+ "aegon-core",
+]
+
+[[package]]
+name = "aegon-hexagon"
+version = "0.1.0"
+dependencies = [
+ "aegon-core",
+ "aegon-cpu",
+]
+
+[[package]]
 name = "aegon-probe"
 version = "0.1.0"

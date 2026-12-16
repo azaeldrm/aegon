@@ -1,0 +1,501 @@
+//! Stable C ABI (`libaegon.so` matching `include/aegon.h`).
+//! Supports CPU (`aegon-cpu`) and Hexagon v75 NPU (`aegon-hexagon`) backends seamlessly.
+
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use aegon_core::config::Gemma4Config;
+use aegon_core::sampler::Sampler;
+use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::weights::WeightSource;
+use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
+use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+
+thread_local! {
+    static LAST_ERR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
+}
+
+fn set_last_error(msg: impl AsRef<str>) {
+    let s = msg.as_ref().replace('\0', " ");
+    LAST_ERR.with(|c| {
+        *c.borrow_mut() = CString::new(s).unwrap_or_else(|_| CString::new("error").unwrap());
+    });
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AegonBackend {
+    Auto = 0,
+    Cpu = 1,
+    Hexagon = 2,
+    Vulkan = 3,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AegonStatus {
+    Ok = 0,
+    ErrInvalidArg = -1,
+    ErrIo = -2,
+    ErrFormat = -3,
+    ErrBackend = -4,
+    ErrOom = -5,
+    ErrContextFull = -6,
+}
+
+#[repr(C)]
+pub struct AegonEngineOpts {
+    pub backend: AegonBackend,
+    pub num_threads: u32,
+    pub dsp_lib_dir: *const c_char,
+}
+
+#[repr(C)]
+pub struct AegonSessionOpts {
+    pub max_context_len: u32,
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub seed: u64,
+}
+
+#[repr(C)]
+pub struct AegonStats {
+    pub active_backend: AegonBackend,
+    pub prefill_tokens: u32,
+    pub prefill_ms: f64,
+    pub decode_tokens: u32,
+    pub decode_ms: f64,
+    pub vtcm_bytes: u64,
+}
+
+pub type AegonTokenCb =
+    Option<unsafe extern "C" fn(i32, *const c_char, usize, *mut c_void) -> c_int>;
+
+pub struct AegonEngine {
+    backend: AegonBackend,
+    num_threads: usize,
+    dsp_lib_dir: String,
+}
+
+enum ModelInner {
+    Cpu(Arc<Gemma4CpuModel>),
+    Hexagon(Arc<Gemma4HexagonModel>),
+}
+
+impl ModelInner {
+    fn tokenizer(&self) -> &AegonTokenizer {
+        match self {
+            ModelInner::Cpu(m) => &m.tokenizer,
+            ModelInner::Hexagon(m) => &m.tokenizer,
+        }
+    }
+}
+
+pub struct AegonModel {
+    inner: ModelInner,
+    num_threads: usize,
+    active_backend: AegonBackend,
+}
+
+enum SessionInner {
+    Cpu(Gemma4CpuSession),
+    Hexagon(Gemma4HexagonSession),
+}
+
+impl SessionInner {
+    fn pos(&self) -> usize {
+        match self {
+            SessionInner::Cpu(s) => s.pos,
+            SessionInner::Hexagon(s) => s.pos,
+        }
+    }
+    fn reset(&mut self) {
+        match self {
+            SessionInner::Cpu(s) => s.reset(),
+            SessionInner::Hexagon(s) => s.reset(),
+        }
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        match self {
+            SessionInner::Cpu(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Hexagon(s) => s.forward_token(token_id, compute_logits),
+        }
+    }
+    fn logits(&self) -> &[f32] {
+        match self {
+            SessionInner::Cpu(s) => &s.logits,
+            SessionInner::Hexagon(s) => &s.logits,
+        }
+    }
+    fn cfg(&self) -> &Gemma4Config {
+        match self {
+            SessionInner::Cpu(s) => &s.model.cfg,
+            SessionInner::Hexagon(s) => &s.model.cfg,
+        }
+    }
+    fn tokenizer(&self) -> &AegonTokenizer {
+        match self {
+            SessionInner::Cpu(s) => &s.model.tokenizer,
+            SessionInner::Hexagon(s) => &s.model.tokenizer,
+        }
+    }
+}
+
+pub struct AegonSession {
+    inner: SessionInner,
+    sampler: Sampler,
+    active_backend: AegonBackend,
+    prefill_tokens: u32,
+    prefill_ms: f64,
+    decode_tokens: u32,
+    decode_ms: f64,
+    vtcm_bytes: u64,
+    last_token: Option<u32>,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_last_error() -> *const c_char {
+    LAST_ERR.with(|c| c.borrow().as_ptr())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_engine_create(
+    opts: *const AegonEngineOpts,
+    out_engine: *mut *mut AegonEngine,
+) -> AegonStatus {
+    if out_engine.is_null() {
+        set_last_error("out_engine is NULL");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let (backend, num_threads, dsp_dir) = if opts.is_null() {
+        (AegonBackend::Auto, 0usize, String::new())
+    } else {
+        let o = unsafe { &*opts };
+        let dir = if o.dsp_lib_dir.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(o.dsp_lib_dir) }
+                .to_string_lossy()
+                .into_owned()
+        };
+        (o.backend, o.num_threads as usize, dir)
+    };
+    let eng = Box::new(AegonEngine {
+        backend,
+        num_threads,
+        dsp_lib_dir: dsp_dir,
+    });
+    unsafe { *out_engine = Box::into_raw(eng) };
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_engine_destroy(engine: *mut AegonEngine) {
+    if !engine.is_null() {
+        unsafe { drop(Box::from_raw(engine)) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_model_load(
+    engine: *mut AegonEngine,
+    aegon_path: *const c_char,
+    out_model: *mut *mut AegonModel,
+) -> AegonStatus {
+    if engine.is_null() || aegon_path.is_null() || out_model.is_null() {
+        set_last_error("null argument to aegon_model_load");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let eng = unsafe { &*engine };
+    let path_str = unsafe { CStr::from_ptr(aegon_path) }.to_string_lossy();
+    let weights = match WeightSource::open(Path::new(path_str.as_ref())) {
+        Ok(w) => w,
+        Err(e) => {
+            set_last_error(e);
+            return AegonStatus::ErrIo;
+        }
+    };
+
+    let (inner, active_backend) = match eng.backend {
+        AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
+            Ok(m) => (ModelInner::Hexagon(Arc::new(m)), AegonBackend::Hexagon),
+            Err(e) => {
+                set_last_error(e);
+                return AegonStatus::ErrBackend;
+            }
+        },
+        AegonBackend::Auto => {
+            match Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
+                Ok(m) => (ModelInner::Hexagon(Arc::new(m)), AegonBackend::Hexagon),
+                Err(_) => match Gemma4CpuModel::load(weights) {
+                    Ok(m) => (ModelInner::Cpu(Arc::new(m)), AegonBackend::Cpu),
+                    Err(e) => {
+                        set_last_error(e);
+                        return AegonStatus::ErrFormat;
+                    }
+                },
+            }
+        }
+        AegonBackend::Cpu | AegonBackend::Vulkan => match Gemma4CpuModel::load(weights) {
+            Ok(m) => (ModelInner::Cpu(Arc::new(m)), AegonBackend::Cpu),
+            Err(e) => {
+                set_last_error(e);
+                return AegonStatus::ErrFormat;
+            }
+        },
+    };
+
+    let model = Box::new(AegonModel {
+        inner,
+        num_threads: eng.num_threads,
+        active_backend,
+    });
+    unsafe { *out_model = Box::into_raw(model) };
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_model_free(model: *mut AegonModel) {
+    if !model.is_null() {
+        unsafe { drop(Box::from_raw(model)) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_create(
+    model: *mut AegonModel,
+    opts: *const AegonSessionOpts,
+    out_session: *mut *mut AegonSession,
+) -> AegonStatus {
+    if model.is_null() || out_session.is_null() {
+        set_last_error("null argument to aegon_session_create");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let m = unsafe { &*model };
+    let (max_ctx, temp, top_p, top_k, seed) = if opts.is_null() {
+        (2048usize, 0.0f32, 0.95f32, 64usize, 0u64)
+    } else {
+        let o = unsafe { &*opts };
+        (
+            if o.max_context_len == 0 { 2048 } else { o.max_context_len as usize },
+            o.temperature,
+            o.top_p,
+            o.top_k as usize,
+            o.seed,
+        )
+    };
+
+    let (inner, vtcm_bytes) = match &m.inner {
+        ModelInner::Cpu(cm) => (
+            SessionInner::Cpu(Gemma4CpuSession::new(Arc::clone(cm), max_ctx, m.num_threads)),
+            0u64,
+        ),
+        ModelInner::Hexagon(hm) => {
+            let vtcm = hm.vtcm_bytes;
+            match Gemma4HexagonSession::new(Arc::clone(hm), max_ctx, m.num_threads) {
+                Ok(hs) => (SessionInner::Hexagon(hs), vtcm),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+            }
+        }
+    };
+
+    let sess = Box::new(AegonSession {
+        inner,
+        sampler: Sampler::new(temp, top_k, top_p, seed),
+        active_backend: m.active_backend,
+        prefill_tokens: 0,
+        prefill_ms: 0.0,
+        decode_tokens: 0,
+        decode_ms: 0.0,
+        vtcm_bytes,
+        last_token: None,
+    });
+    unsafe { *out_session = Box::into_raw(sess) };
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
+    if !session.is_null() {
+        let s = unsafe { &mut *session };
+        s.inner.reset();
+        s.prefill_tokens = 0;
+        s.prefill_ms = 0.0;
+        s.decode_tokens = 0;
+        s.decode_ms = 0.0;
+        s.last_token = None;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_destroy(session: *mut AegonSession) {
+    if !session.is_null() {
+        unsafe { drop(Box::from_raw(session)) };
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_tokenize(
+    model: *const AegonModel,
+    text: *const c_char,
+    text_len: usize,
+    add_bos: i32,
+    out_tokens: *mut i32,
+    max_tokens: usize,
+    out_count: *mut usize,
+) -> AegonStatus {
+    if model.is_null() || text.is_null() || out_count.is_null() {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let m = unsafe { &*model };
+    let bytes = unsafe { std::slice::from_raw_parts(text.cast::<u8>(), text_len) };
+    let s = String::from_utf8_lossy(bytes);
+    let ids = m.inner.tokenizer().encode(&s, add_bos != 0);
+    unsafe { *out_count = ids.len() };
+    if !out_tokens.is_null() {
+        let copy = ids.len().min(max_tokens);
+        for i in 0..copy {
+            unsafe { *out_tokens.add(i) = ids[i] as i32 };
+        }
+    }
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_prefill(
+    session: *mut AegonSession,
+    tokens: *const i32,
+    count: usize,
+) -> AegonStatus {
+    if session.is_null() || (count > 0 && tokens.is_null()) {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &mut *session };
+    let toks = unsafe { std::slice::from_raw_parts(tokens, count) };
+    let t0 = Instant::now();
+    for (i, &tok) in toks.iter().enumerate() {
+        let is_last = i + 1 == toks.len();
+        if let Err(e) = s.inner.forward_token(tok as u32, is_last) {
+            set_last_error(e);
+            return AegonStatus::ErrContextFull;
+        }
+    }
+    s.prefill_tokens += count as u32;
+    s.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
+    if count > 0 {
+        let next = s.sampler.sample(s.inner.logits());
+        s.last_token = Some(next);
+    }
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_decode_step(
+    session: *mut AegonSession,
+    out_next_token: *mut i32,
+) -> AegonStatus {
+    if session.is_null() || out_next_token.is_null() {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &mut *session };
+    let tok = match s.last_token {
+        Some(t) => t,
+        None => {
+            set_last_error("aegon_decode_step called before prefill");
+            return AegonStatus::ErrInvalidArg;
+        }
+    };
+    let t0 = Instant::now();
+    if let Err(e) = s.inner.forward_token(tok, true) {
+        set_last_error(e);
+        return AegonStatus::ErrContextFull;
+    }
+    let next = s.sampler.sample(s.inner.logits());
+    s.decode_tokens += 1;
+    s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+    s.last_token = Some(next);
+    unsafe { *out_next_token = next as i32 };
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_generate(
+    session: *mut AegonSession,
+    prompt: *const c_char,
+    prompt_len: usize,
+    max_new_tokens: u32,
+    cb: AegonTokenCb,
+    user_data: *mut c_void,
+) -> AegonStatus {
+    if session.is_null() || prompt.is_null() {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &mut *session };
+    let bytes = unsafe { std::slice::from_raw_parts(prompt.cast::<u8>(), prompt_len) };
+    let prompt_str = String::from_utf8_lossy(bytes);
+    let ids = s.inner.tokenizer().encode(&prompt_str, s.inner.pos() == 0);
+    let ids_i32: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+
+    let st = unsafe { aegon_prefill(session, ids_i32.as_ptr(), ids_i32.len()) };
+    if st != AegonStatus::Ok {
+        return st;
+    }
+
+    let eos_ids = s.inner.cfg().eos_token_ids.clone();
+    let mut cur = match s.last_token {
+        Some(t) => t,
+        None => return AegonStatus::Ok,
+    };
+
+    for step in 0..max_new_tokens {
+        if eos_ids.contains(&cur) {
+            break;
+        }
+        if let Some(f) = cb {
+            let piece = s.inner.tokenizer().decode_token(cur);
+            let stop = unsafe { f(cur as i32, piece.as_ptr().cast(), piece.len(), user_data) };
+            if stop != 0 {
+                break;
+            }
+        }
+        if step + 1 == max_new_tokens {
+            break;
+        }
+        let mut next_i32 = 0i32;
+        let st = unsafe { aegon_decode_step(session, &mut next_i32) };
+        if st != AegonStatus::Ok {
+            return st;
+        }
+        cur = next_i32 as u32;
+    }
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_get_stats(
+    session: *const AegonSession,
+    out_stats: *mut AegonStats,
+) -> AegonStatus {
+    if session.is_null() || out_stats.is_null() {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &*session };
+    unsafe {
+        *out_stats = AegonStats {
+            active_backend: s.active_backend,
+            prefill_tokens: s.prefill_tokens,
+            prefill_ms: s.prefill_ms,
+            decode_tokens: s.decode_tokens,
+            decode_ms: s.decode_ms,
+            vtcm_bytes: s.vtcm_bytes,
+        };
+    }
+    AegonStatus::Ok
+}

@@ -1,0 +1,17 @@
+[package]
+name = "aegon-abi"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "aegon"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "aegon-cli"
+path = "src/bin/aegon_cli.rs"
+
+[dependencies]
+aegon-core = { path = "../aegon-core" }
+aegon-cpu = { path = "../aegon-cpu" }
+aegon-hexagon = { path = "../aegon-hexagon" }

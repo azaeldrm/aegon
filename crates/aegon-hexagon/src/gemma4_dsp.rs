@@ -1,0 +1,704 @@
+//! Persistent 4-HVX + 8 MB VTCM Hexagon v75 Gemma 4 E4B backend.
+//!
+//! Architecture:
+//! - Active 42-layer trunk (~2.17 GB) is partitioned into 6 contiguous `rpcmem` slabs (7 layers / ~360 MB each),
+//!   guaranteeing we stay safely inside Hexagon's 32-bit VA space AND matching the exact slab pattern for 35B MoE.
+//! - Persistent `rpcmem` KV cache (~52 MB for 24 producer layers up to `max_ctx=2048`).
+//! - Runs 7 complete Gemma 4 layers per FastRPC invocation (`6 * 62 us = 0.37 ms` total RPC overhead per token).
+//! - Token embeddings (`embed`, `ple`) remain zero-copy mmap'd (6 KB/token random lookup); tied `lm_head` runs on
+//!   persistent ARM64 `dotprod` CPU pool (or DSP).
+
+use std::ffi::c_void;
+use std::sync::Arc;
+
+use aegon_core::config::{Gemma4Config, LayerType};
+use aegon_core::format::{DATA_ALIGN, align_up};
+use aegon_core::quant::{q4_g32_scales_offset, quantize_act_q8_g32};
+use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::weights::WeightSource;
+use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
+use aegon_cpu::pool::CpuPool;
+
+use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+
+const MAX_SLAB_LAYERS: usize = 16;
+const LAYERS_PER_SLAB: usize = 7; // 42 / 7 = 6 slabs (~360 MB each)
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LayerDesc {
+    layer_idx: u32,
+    is_sliding: u32,
+    is_kv_shared: u32,
+    kv_cache_idx: u32,
+    head_dim: u32,
+    q_dim: u32,
+    kv_dim: u32,
+    kv_capacity: u32,
+    kv_k_off: u32,
+    kv_v_off: u32,
+    layer_scalar: f32,
+    in_norm_off: u32,
+    post_attn_norm_off: u32,
+    pre_ffn_norm_off: u32,
+    post_ffn_norm_off: u32,
+    post_ple_norm_off: u32,
+    q_norm_off: u32,
+    k_norm_off: u32,
+    q_qs_off: u32,
+    q_sc_off: u32,
+    k_qs_off: u32,
+    k_sc_off: u32,
+    v_qs_off: u32,
+    v_sc_off: u32,
+    o_qs_off: u32,
+    o_sc_off: u32,
+    gate_qs_off: u32,
+    gate_sc_off: u32,
+    up_qs_off: u32,
+    up_sc_off: u32,
+    down_qs_off: u32,
+    down_sc_off: u32,
+    ple_gate_qs_off: u32,
+    ple_gate_sc_off: u32,
+    ple_proj_qs_off: u32,
+    ple_proj_sc_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SlabDesc {
+    num_layers: u32,
+    pos: u32,
+    hidden_size: u32,
+    intermediate_size: u32,
+    num_heads: u32,
+    num_kv_heads: u32,
+    ple_dim: u32,
+    rms_norm_eps: f32,
+    slab_dsp_va: u32,
+    kv_dsp_va: u32,
+    layers: [LayerDesc; MAX_SLAB_LAYERS],
+}
+
+struct RpcSlab {
+    ptr: *mut u8,
+    size: usize,
+    dsp_va: u64,
+    start_layer: usize,
+    end_layer: usize,
+    desc_template: SlabDesc,
+}
+
+unsafe impl Send for RpcSlab {}
+unsafe impl Sync for RpcSlab {}
+
+pub struct Gemma4HexagonModel {
+    pub weights: WeightSource,
+    pub cfg: Gemma4Config,
+    pub tokenizer: AegonTokenizer,
+    pub rpc: Arc<FastRpc>,
+    pub dsp_handle: u64,
+    pub vtcm_bytes: u64,
+    pub dsp_threads: u32,
+    pub power_vote_mask: u32,
+    slabs: Vec<RpcSlab>,
+    kv_total_bytes: usize,
+    final_norm: Vec<f32>,
+    ple_proj_norm: Vec<f32>,
+    inv_freq_sliding: Vec<f32>,
+    inv_freq_full: Vec<f32>,
+}
+
+impl Gemma4HexagonModel {
+    pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let cfg = weights.load_gemma4_config()?;
+        let tokenizer = weights.load_tokenizer()?;
+
+        let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        rpc.enable_unsigned_pd()?;
+        let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        let dsp_handle = rpc.open(uri)?;
+
+        // Initialize 4-HVX persistent pool + 8 MB VTCM + Turbo power vote
+        let init_params = [4u32, 8u32 * 1024 * 1024];
+        let mut init_out = [0u64; 4];
+        let mut init_args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_params.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(&init_params),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_out.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&init_out),
+                },
+            },
+        ];
+        rpc.invoke(dsp_handle, 2, 1, 1, &mut init_args)?;
+        if init_out[0] != 0 {
+            rpc.close(dsp_handle);
+            return Err(format!("DSP op_init failed with status {}", init_out[0]));
+        }
+
+        // Compute KV cache byte layout for all non-shared producer layers (0..first_kv_shared_layer)
+        let first_shared = cfg.first_kv_shared_layer();
+        let mut kv_offsets = Vec::with_capacity(first_shared);
+        let mut kv_cursor = 0u64;
+        for l in 0..first_shared {
+            let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
+            let cap = if is_sliding {
+                cfg.sliding_window.min(max_ctx)
+            } else {
+                max_ctx
+            };
+            let hd = cfg.layer_head_dim(l);
+            let bytes = (cap * cfg.num_key_value_heads * hd * 4) as u64;
+            kv_cursor = align_up(kv_cursor, DATA_ALIGN);
+            let k_off = kv_cursor as u32;
+            kv_cursor += bytes;
+            kv_cursor = align_up(kv_cursor, DATA_ALIGN);
+            let v_off = kv_cursor as u32;
+            kv_cursor += bytes;
+            kv_offsets.push((k_off, v_off, cap as u32));
+        }
+        let kv_total_bytes = align_up(kv_cursor, 4096) as usize;
+
+        // Pack layers into contiguous rpcmem slabs of LAYERS_PER_SLAB layers each
+        let mut slabs = Vec::new();
+        let mut start = 0usize;
+        while start < cfg.num_hidden_layers {
+            let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+            // Pass 1: measure slab size
+            let mut cursor = 0u64;
+            let mut descs = [LayerDesc::default(); MAX_SLAB_LAYERS];
+
+            let alloc_norm = |cur: &mut u64, name: &str| -> Result<(u32, usize), String> {
+                let v = weights.read_f32_vec(name)?;
+                let len = v.len() * 4;
+                *cur = align_up(*cur, DATA_ALIGN);
+                let off = *cur as u32;
+                *cur += len as u64;
+                Ok((off, len))
+            };
+            let alloc_mat = |cur: &mut u64, name: &str| -> Result<(u32, usize), String> {
+                let len = weights.q4_soa_size_bytes(name)?;
+                *cur = align_up(*cur, DATA_ALIGN);
+                let off = *cur as u32;
+                *cur += len as u64;
+                Ok((off, len))
+            };
+
+            for (li, l) in (start..end).enumerate() {
+                let p = format!("l{l}");
+                let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
+                let shared = cfg.is_kv_shared(l);
+                let kv_idx = cfg.kv_cache_layer(l);
+                let hd = cfg.layer_head_dim(l);
+                let q_dim = cfg.num_attention_heads * hd;
+                let kv_dim = cfg.num_key_value_heads * hd;
+                let (kv_k_off, kv_v_off, kv_cap) = kv_offsets[kv_idx];
+                let scalar = weights.read_f32_vec(&format!("{p}.scalar"))?[0];
+
+                let (in_norm_off, _) = alloc_norm(&mut cursor, &format!("{p}.in_norm"))?;
+                let (post_attn_norm_off, _) = alloc_norm(&mut cursor, &format!("{p}.post_attn_norm"))?;
+                let (pre_ffn_norm_off, _) = alloc_norm(&mut cursor, &format!("{p}.pre_ffn_norm"))?;
+                let (post_ffn_norm_off, _) = alloc_norm(&mut cursor, &format!("{p}.post_ffn_norm"))?;
+                let (post_ple_norm_off, _) = if cfg.hidden_size_per_layer_input > 0 {
+                    alloc_norm(&mut cursor, &format!("{p}.post_ple_norm"))?
+                } else {
+                    (0, 0)
+                };
+                let (q_norm_off, _) = alloc_norm(&mut cursor, &format!("{p}.q_norm"))?;
+                let (k_norm_off, _) = if !shared {
+                    alloc_norm(&mut cursor, &format!("{p}.k_norm"))?
+                } else {
+                    (0, 0)
+                };
+
+                let (q_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.q"))?;
+                let q_sc_off = q_qs_off + q4_g32_scales_offset(q_dim, cfg.hidden_size) as u32;
+                let (k_qs_off, k_sc_off, v_qs_off, v_sc_off) = if !shared {
+                    let (ko, _) = alloc_mat(&mut cursor, &format!("{p}.k"))?;
+                    let ks = ko + q4_g32_scales_offset(kv_dim, cfg.hidden_size) as u32;
+                    let (vo, _) = alloc_mat(&mut cursor, &format!("{p}.v"))?;
+                    let vs = vo + q4_g32_scales_offset(kv_dim, cfg.hidden_size) as u32;
+                    (ko, ks, vo, vs)
+                } else {
+                    (0, 0, 0, 0)
+                };
+                let (o_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.o"))?;
+                let o_sc_off = o_qs_off + q4_g32_scales_offset(cfg.hidden_size, q_dim) as u32;
+                let (gate_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.gate"))?;
+                let gate_sc_off = gate_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
+                let (up_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.up"))?;
+                let up_sc_off = up_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
+                let (down_qs_off, _) = alloc_mat(&mut cursor, &format!("{p}.down"))?;
+                let down_sc_off = down_qs_off + q4_g32_scales_offset(cfg.hidden_size, cfg.intermediate_size) as u32;
+
+                let (ple_gate_qs_off, ple_gate_sc_off, ple_proj_qs_off, ple_proj_sc_off) =
+                    if cfg.hidden_size_per_layer_input > 0 {
+                        let (pgo, _) = alloc_mat(&mut cursor, &format!("{p}.ple_gate"))?;
+                        let pgs = pgo + q4_g32_scales_offset(cfg.hidden_size_per_layer_input, cfg.hidden_size) as u32;
+                        let (ppo, _) = alloc_mat(&mut cursor, &format!("{p}.ple_proj"))?;
+                        let pps = ppo + q4_g32_scales_offset(cfg.hidden_size, cfg.hidden_size_per_layer_input) as u32;
+                        (pgo, pgs, ppo, pps)
+                    } else {
+                        (0, 0, 0, 0)
+                    };
+
+                descs[li] = LayerDesc {
+                    layer_idx: l as u32,
+                    is_sliding: is_sliding as u32,
+                    is_kv_shared: shared as u32,
+                    kv_cache_idx: kv_idx as u32,
+                    head_dim: hd as u32,
+                    q_dim: q_dim as u32,
+                    kv_dim: kv_dim as u32,
+                    kv_capacity: kv_cap,
+                    kv_k_off,
+                    kv_v_off,
+                    layer_scalar: scalar,
+                    in_norm_off,
+                    post_attn_norm_off,
+                    pre_ffn_norm_off,
+                    post_ffn_norm_off,
+                    post_ple_norm_off,
+                    q_norm_off,
+                    k_norm_off,
+                    q_qs_off,
+                    q_sc_off,
+                    k_qs_off,
+                    k_sc_off,
+                    v_qs_off,
+                    v_sc_off,
+                    o_qs_off,
+                    o_sc_off,
+                    gate_qs_off,
+                    gate_sc_off,
+                    up_qs_off,
+                    up_sc_off,
+                    down_qs_off,
+                    down_sc_off,
+                    ple_gate_qs_off,
+                    ple_gate_sc_off,
+                    ple_proj_qs_off,
+                    ple_proj_sc_off,
+                };
+            }
+
+            let slab_size = align_up(cursor, 4096) as usize;
+            let ptr = rpc.alloc_rpcmem(slab_size)?;
+
+            // Pass 2: copy / repack tensors into rpcmem slab
+            let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
+            let copy_norm = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
+                let v = weights.read_f32_vec(name)?;
+                let dst = &mut buf[off as usize..off as usize + v.len() * 4];
+                for (i, &val) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                Ok(())
+            };
+            let copy_mat = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
+                let sz = weights.q4_soa_size_bytes(name)?;
+                weights.write_matrix_as_q4_soa(name, &mut buf[off as usize..off as usize + sz])?;
+                Ok(())
+            };
+            for (li, l) in (start..end).enumerate() {
+                let p = format!("l{l}");
+                let d = &descs[li];
+                copy_norm(slab_slice, &format!("{p}.in_norm"), d.in_norm_off)?;
+                copy_norm(slab_slice, &format!("{p}.post_attn_norm"), d.post_attn_norm_off)?;
+                copy_norm(slab_slice, &format!("{p}.pre_ffn_norm"), d.pre_ffn_norm_off)?;
+                copy_norm(slab_slice, &format!("{p}.post_ffn_norm"), d.post_ffn_norm_off)?;
+                if cfg.hidden_size_per_layer_input > 0 {
+                    copy_norm(slab_slice, &format!("{p}.post_ple_norm"), d.post_ple_norm_off)?;
+                    copy_mat(slab_slice, &format!("{p}.ple_gate"), d.ple_gate_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.ple_proj"), d.ple_proj_qs_off)?;
+                }
+                copy_norm(slab_slice, &format!("{p}.q_norm"), d.q_norm_off)?;
+                copy_mat(slab_slice, &format!("{p}.q"), d.q_qs_off)?;
+                if d.is_kv_shared == 0 {
+                    copy_norm(slab_slice, &format!("{p}.k_norm"), d.k_norm_off)?;
+                    copy_mat(slab_slice, &format!("{p}.k"), d.k_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.v"), d.v_qs_off)?;
+                }
+                copy_mat(slab_slice, &format!("{p}.o"), d.o_qs_off)?;
+                copy_mat(slab_slice, &format!("{p}.gate"), d.gate_qs_off)?;
+                copy_mat(slab_slice, &format!("{p}.up"), d.up_qs_off)?;
+                copy_mat(slab_slice, &format!("{p}.down"), d.down_qs_off)?;
+            }
+
+            // Flush CPU writes once into DDR and statically map slab into DSP VA space (0 per-token cache flush!)
+            let mut dsp_va = 0u64;
+            if let Ok(fd) = rpc.to_fd(ptr) {
+                let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: slab_size } }];
+                let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                if let Ok(rva) = rpc.map_static(fd, ptr as u64, slab_size) {
+                    if rva != 0 && rva <= u32::MAX as u64 {
+                        dsp_va = rva;
+                    } else if rva != 0 {
+                        rpc.unmap_static(rva, slab_size);
+                    }
+                }
+            }
+
+            let desc_template = SlabDesc {
+                num_layers: (end - start) as u32,
+                pos: 0,
+                hidden_size: cfg.hidden_size as u32,
+                intermediate_size: cfg.intermediate_size as u32,
+                num_heads: cfg.num_attention_heads as u32,
+                num_kv_heads: cfg.num_key_value_heads as u32,
+                ple_dim: cfg.hidden_size_per_layer_input as u32,
+                rms_norm_eps: cfg.rms_norm_eps,
+                slab_dsp_va: dsp_va as u32,
+                kv_dsp_va: 0,
+                layers: descs,
+            };
+            slabs.push(RpcSlab {
+                ptr,
+                size: slab_size,
+                dsp_va,
+                start_layer: start,
+                end_layer: end,
+                desc_template,
+            });
+            start = end;
+        }
+
+        let final_norm = weights.read_f32_vec("final_norm")?;
+        let ple_proj_norm = if cfg.hidden_size_per_layer_input > 0 {
+            weights.read_f32_vec("ple_proj_norm")?
+        } else {
+            Vec::new()
+        };
+
+        let half_s = cfg.head_dim / 2;
+        let inv_freq_sliding: Vec<f32> = (0..half_s)
+            .map(|k| 1.0 / cfg.rope_theta_sliding.powf((2 * k) as f32 / cfg.head_dim as f32))
+            .collect();
+        let half_f = cfg.global_head_dim / 2;
+        let rope_angles = ((cfg.partial_rotary_factor_full * cfg.global_head_dim as f32) / 2.0) as usize;
+        let inv_freq_full: Vec<f32> = (0..half_f)
+            .map(|k| {
+                if k < rope_angles {
+                    1.0 / cfg.rope_theta_full.powf((2 * k) as f32 / cfg.global_head_dim as f32)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        Ok(Self {
+            weights,
+            cfg,
+            tokenizer,
+            rpc,
+            dsp_handle,
+            vtcm_bytes: init_out[1],
+            dsp_threads: init_out[2] as u32,
+            power_vote_mask: init_out[3] as u32,
+            slabs,
+            kv_total_bytes,
+            final_norm,
+            ple_proj_norm,
+            inv_freq_sliding,
+            inv_freq_full,
+        })
+    }
+}
+
+impl Drop for Gemma4HexagonModel {
+    fn drop(&mut self) {
+        for slab in &self.slabs {
+            if slab.dsp_va != 0 {
+                self.rpc.unmap_static(slab.dsp_va, slab.size);
+            }
+            self.rpc.free_rpcmem(slab.ptr);
+        }
+        self.rpc.close(self.dsp_handle);
+    }
+}
+
+pub struct Gemma4HexagonSession {
+    pub model: Arc<Gemma4HexagonModel>,
+    pub max_ctx: usize,
+    pub pos: usize,
+    kv_ptr: *mut u8,
+    kv_size: usize,
+    kv_dsp_va: u64,
+    cpu_pool: CpuPool,
+    h: Vec<f32>,
+    h_out: Vec<f32>,
+    norm_buf: Vec<f32>,
+    ple_tok: Vec<f32>,
+    ple_all: Vec<f32>,
+    aux_buf: Vec<f32>,
+    act_q: Vec<i8>,
+    act_sc: Vec<f32>,
+    act_sum: Vec<i32>,
+    pub logits: Vec<f32>,
+}
+
+impl Gemma4HexagonSession {
+    pub fn new(model: Arc<Gemma4HexagonModel>, max_ctx: usize, cpu_threads: usize) -> Result<Self, String> {
+        let cfg = &model.cfg;
+        let kv_size = model.kv_total_bytes;
+        let kv_ptr = model.rpc.alloc_rpcmem(kv_size)?;
+        unsafe { std::ptr::write_bytes(kv_ptr, 0, kv_size) };
+
+        let mut kv_dsp_va = 0u64;
+        if let Ok(fd) = model.rpc.to_fd(kv_ptr) {
+            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: kv_ptr.cast(), n_len: kv_size } }];
+            let _ = model.rpc.invoke(model.dsp_handle, 6, 1, 0, &mut sync_args);
+            if let Ok(rva) = model.rpc.map_static(fd, kv_ptr as u64, kv_size) {
+                if rva != 0 && rva <= u32::MAX as u64 {
+                    kv_dsp_va = rva;
+                } else if rva != 0 {
+                    model.rpc.unmap_static(rva, kv_size);
+                }
+            }
+        }
+
+        let n_thr = if cpu_threads == 0 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8)
+        } else {
+            cpu_threads
+        };
+        let hs = cfg.hidden_size;
+        let ple_total = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+
+        Ok(Self {
+            max_ctx,
+            pos: 0,
+            kv_ptr,
+            kv_size,
+            kv_dsp_va,
+            cpu_pool: CpuPool::new(n_thr),
+            h: vec![0.0f32; hs],
+            h_out: vec![0.0f32; hs],
+            norm_buf: vec![0.0f32; hs],
+            ple_tok: vec![0.0f32; ple_total],
+            ple_all: vec![0.0f32; ple_total],
+            aux_buf: vec![0.0f32; 768 + MAX_SLAB_LAYERS * cfg.hidden_size_per_layer_input],
+            act_q: vec![0i8; hs],
+            act_sc: vec![0.0f32; hs / 32],
+            act_sum: vec![0i32; hs / 32],
+            logits: vec![0.0f32; cfg.vocab_size],
+            model,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let pos = self.pos;
+        if pos >= self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+
+        let t_tok0 = std::time::Instant::now();
+        // 1. Token embedding lookup (zero-copy mmap)
+        model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
+        let embed_scale = (hs as f32).sqrt();
+        for v in &mut self.h {
+            *v *= embed_scale;
+        }
+
+        // 2. Per-Layer Embeddings (PLE: mmap lookup + ple_model_proj on CPU pool)
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        if ple_dim > 0 {
+            model.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
+            let tok_scale = (ple_dim as f32).sqrt();
+            for v in &mut self.ple_tok {
+                *v *= tok_scale;
+            }
+
+            quantize_act_q8_g32(&self.h, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+            let ple_mp_view = model.weights.matrix("ple_model_proj")?;
+            gemv_view_pool(
+                &self.cpu_pool,
+                ple_mp_view,
+                &self.h,
+                &self.act_q,
+                &self.act_sc,
+                &self.act_sum,
+                &mut self.ple_all,
+            );
+            let mp_scale = (hs as f32).powf(-0.5);
+            let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+            let mut tmp_norm = vec![0.0f32; ple_dim];
+            for l in 0..cfg.num_hidden_layers {
+                let sl = &mut self.ple_all[l * ple_dim..(l + 1) * ple_dim];
+                for v in sl.iter_mut() {
+                    *v *= mp_scale;
+                }
+                rmsnorm(sl, &model.ple_proj_norm, cfg.rms_norm_eps, &mut tmp_norm);
+                let tok_s = &self.ple_tok[l * ple_dim..(l + 1) * ple_dim];
+                for i in 0..ple_dim {
+                    sl[i] = (tmp_norm[i] + tok_s[i]) * inv_sqrt2;
+                }
+            }
+        }
+        let ple_ms = t_tok0.elapsed().as_secs_f64() * 1e3;
+
+        // 3. RoPE cos/sin into aux_buf[0..768]
+        let pos_f = pos as f32;
+        for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
+            let ang = pos_f * inv_f;
+            self.aux_buf[i] = ang.cos();
+            self.aux_buf[128 + i] = ang.sin();
+        }
+        for (i, &inv_f) in model.inv_freq_full.iter().enumerate() {
+            let ang = pos_f * inv_f;
+            self.aux_buf[256 + i] = ang.cos();
+            self.aux_buf[512 + i] = ang.sin();
+        }
+
+        // 4. Execute layer slabs on Hexagon v75 (4 HVX threads + 8 MB VTCM!)
+        let t_dsp0 = std::time::Instant::now();
+        let mut dsp_ticks = 0u64;
+        let mut dsp_cycles = 0u64;
+        let mut sub_ticks = [0u64; 7];
+        let max_layer = if compute_logits {
+            cfg.num_hidden_layers
+        } else {
+            cfg.first_kv_shared_layer()
+        };
+
+        let mut dummy_in = 0u32;
+        let mut dummy_out = 0u32;
+        let mut stats = [0u64; 11];
+        for slab in &model.slabs {
+            if slab.start_layer >= max_layer {
+                break;
+            }
+            let mut sd = slab.desc_template;
+            sd.pos = pos as u32;
+            sd.kv_dsp_va = self.kv_dsp_va as u32;
+            let active_end = slab.end_layer.min(max_layer);
+            sd.num_layers = (active_end - slab.start_layer) as u32;
+
+            if ple_dim > 0 {
+                let n_l = sd.num_layers as usize;
+                let src = &self.ple_all[slab.start_layer * ple_dim..(slab.start_layer + n_l) * ple_dim];
+                self.aux_buf[768..768 + n_l * ple_dim].copy_from_slice(src);
+            }
+
+            let (slab_arg_ptr, slab_arg_len) = if sd.slab_dsp_va != 0 {
+                ((&mut dummy_in as *mut u32).cast(), 4usize)
+            } else {
+                (slab.ptr.cast(), slab.size)
+            };
+            let (kv_arg_ptr, kv_arg_len) = if sd.kv_dsp_va != 0 {
+                ((&mut dummy_out as *mut u32).cast(), 4usize)
+            } else {
+                (self.kv_ptr.cast(), self.kv_size)
+            };
+
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: slab_arg_ptr, n_len: slab_arg_len } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&sd as *const SlabDesc as *mut SlabDesc).cast(),
+                        n_len: std::mem::size_of::<SlabDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.aux_buf.as_ptr() as *mut c_void,
+                        n_len: self.aux_buf.len() * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.h.as_ptr() as *mut c_void,
+                        n_len: hs * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.h_out.as_mut_ptr().cast(),
+                        n_len: hs * 4,
+                    },
+                },
+                RemoteArg { buf: RemoteBuf { pv: kv_arg_ptr, n_len: kv_arg_len } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 4, 4, 3, &mut args)?;
+            dsp_cycles += stats[0];
+            dsp_ticks += stats[1];
+            for k in 0..7 {
+                sub_ticks[k] += stats[4 + k];
+            }
+            self.h.copy_from_slice(&self.h_out);
+        }
+        let dsp_wall_ms = t_dsp0.elapsed().as_secs_f64() * 1e3;
+        let dsp_kern_ms = (dsp_ticks as f64 / 19_200_000.0) * 1e3;
+        let dsp_mhz = if dsp_ticks > 0 {
+            (dsp_cycles as f64 / (dsp_ticks as f64 / 19_200_000.0)) / 1e6
+        } else {
+            0.0
+        };
+
+        // 5. Final RMSNorm + tied LM head + logit softcapping (on 8-core ARM64 sdot pool)
+        let t_lm0 = std::time::Instant::now();
+        if compute_logits {
+            rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            quantize_act_q8_g32(&self.norm_buf, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+            let embed_view = model.weights.matrix("embed")?;
+            gemv_view_pool(
+                &self.cpu_pool,
+                embed_view,
+                &self.norm_buf,
+                &self.act_q,
+                &self.act_sc,
+                &self.act_sum,
+                &mut self.logits,
+            );
+            if cfg.final_logit_softcapping > 0.0 {
+                let cap = cfg.final_logit_softcapping;
+                let inv_cap = 1.0 / cap;
+                for v in &mut self.logits {
+                    *v = cap * (*v * inv_cap).tanh();
+                }
+            }
+        }
+        let lm_ms = t_lm0.elapsed().as_secs_f64() * 1e3;
+        if compute_logits && std::env::var_os("AEGON_PROFILE").is_some() {
+            let ms = |t: u64| (t as f64 / 19_200_000.0) * 1e3;
+            eprintln!(
+                "[prof pos={pos}] ple={ple_ms:.1} dsp={dsp_kern_ms:.1}({dsp_mhz:.0}MHz) [qkv={:.1} attn={:.1} o={:.1} gu={:.1} geglu={:.1} dn={:.1} ple_d={:.1}] rpc={:.1} lm={lm_ms:.1}",
+                ms(sub_ticks[0]), ms(sub_ticks[1]), ms(sub_ticks[2]),
+                ms(sub_ticks[3]), ms(sub_ticks[4]), ms(sub_ticks[5]), ms(sub_ticks[6]),
+                dsp_wall_ms - dsp_kern_ms
+            );
+        }
+
+        self.pos += 1;
+        Ok(())
+    }
+}
+
+impl Drop for Gemma4HexagonSession {
+    fn drop(&mut self) {
+        if self.kv_dsp_va != 0 {
+            self.model.rpc.unmap_static(self.kv_dsp_va, self.kv_size);
+        }
+        self.model.rpc.free_rpcmem(self.kv_ptr);
+    }
+}

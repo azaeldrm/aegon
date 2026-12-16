@@ -1,0 +1,373 @@
+//! Unified zero-copy weight source supporting both native `.gguf` (HuggingFace/Unsloth)
+//! and `.aegon` v1 containers transparently via magic-byte detection.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::config::{Gemma4Config, LayerType};
+use crate::format::{AEGON_MAGIC, AegonFile};
+use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
+use crate::gguf_quant::dequantize_gguf_row;
+use crate::quant::{
+    dequantize_row_packed_q4_g32, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
+    quantize_row_q4_g32,
+};
+use crate::tokenizer::AegonTokenizer;
+
+#[derive(Clone)]
+pub enum WeightSource {
+    Aegon(Arc<AegonFile>),
+    Gguf(Arc<GgufFile>),
+}
+
+#[derive(Clone, Copy)]
+pub enum TensorView<'a> {
+    AegonQ4Soa { bytes: &'a [u8], rows: usize, cols: usize },
+    AegonQ4RowPacked { bytes: &'a [u8], rows: usize, cols: usize },
+    Gguf { ggml_type: GgmlType, bytes: &'a [u8], rows: usize, cols: usize },
+}
+
+impl WeightSource {
+    /// Auto-detect `.gguf` vs `.aegon` by magic bytes and open zero-copy `mmap`.
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let mut f = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic)
+            .map_err(|e| format!("read header {}: {e}", path.display()))?;
+        drop(f);
+
+        if magic[0..4] == GGUF_MAGIC {
+            Ok(Self::Gguf(Arc::new(GgufFile::open(path)?)))
+        } else if magic == AEGON_MAGIC {
+            Ok(Self::Aegon(Arc::new(AegonFile::open(path)?)))
+        } else {
+            Err(format!("unrecognized model magic in {}", path.display()))
+        }
+    }
+
+    pub fn load_gemma4_config(&self) -> Result<Gemma4Config, String> {
+        match self {
+            Self::Aegon(f) => Gemma4Config::from_json_bytes(f.config_bytes()),
+            Self::Gguf(g) => gemma4_config_from_gguf(g),
+        }
+    }
+
+    pub fn load_tokenizer(&self) -> Result<AegonTokenizer, String> {
+        match self {
+            Self::Aegon(f) => AegonTokenizer::from_bytes(f.tokenizer_bytes()),
+            Self::Gguf(g) => g.build_tokenizer(),
+        }
+    }
+
+    /// Map our canonical logical Gemma 4 tensor name to GGUF naming convention.
+    fn map_to_gguf_name(logical: &str) -> String {
+        match logical {
+            "embed" => "token_embd.weight".to_string(),
+            "ple" => "per_layer_token_embd.weight".to_string(),
+            "ple_model_proj" => "per_layer_model_proj.weight".to_string(),
+            "ple_proj_norm" => "per_layer_proj_norm.weight".to_string(),
+            "final_norm" => "output_norm.weight".to_string(),
+            other => {
+                if let Some(rest) = other.strip_prefix('l') {
+                    if let Some((idx, field)) = rest.split_once('.') {
+                        let mapped = match field {
+                            "in_norm" => "attn_norm.weight",
+                            "post_attn_norm" => "post_attention_norm.weight",
+                            "pre_ffn_norm" => "ffn_norm.weight",
+                            "post_ffn_norm" => "post_ffw_norm.weight",
+                            "post_ple_norm" => "post_norm.weight",
+                            "q_norm" => "attn_q_norm.weight",
+                            "k_norm" => "attn_k_norm.weight",
+                            "scalar" => "layer_output_scale.weight",
+                            "q" => "attn_q.weight",
+                            "k" => "attn_k.weight",
+                            "v" => "attn_v.weight",
+                            "o" => "attn_output.weight",
+                            "gate" => "ffn_gate.weight",
+                            "up" => "ffn_up.weight",
+                            "down" => "ffn_down.weight",
+                            "ple_gate" => "inp_gate.weight",
+                            "ple_proj" => "proj.weight",
+                            _ => field,
+                        };
+                        return format!("blk.{idx}.{mapped}");
+                    }
+                }
+                other.to_string()
+            }
+        }
+    }
+
+    /// Read a 1D F32 vector (norms, layer_scalar) from either `.aegon` or `.gguf`.
+    pub fn read_f32_vec(&self, logical_name: &str) -> Result<Vec<f32>, String> {
+        match self {
+            Self::Aegon(f) => {
+                let (_, bytes) = f.tensor(logical_name)?;
+                Ok(bytes
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect())
+            }
+            Self::Gguf(g) => {
+                let gname = Self::map_to_gguf_name(logical_name);
+                let (info, bytes) = g.tensor(&gname)?;
+                let n: usize = info.dims.iter().map(|&d| d as usize).product();
+                let mut out = vec![0.0f32; n];
+                dequantize_gguf_row(info.ggml_type, bytes, &mut out)?;
+                Ok(out)
+            }
+        }
+    }
+
+    /// Get a zero-copy 2D matrix view `[rows, cols]` for GEMV or embedding row lookup.
+    pub fn matrix(&self, logical_name: &str) -> Result<TensorView<'_>, String> {
+        match self {
+            Self::Aegon(f) => {
+                let (e, bytes) = f.tensor(logical_name)?;
+                let rows = e.shape[0] as usize;
+                let cols = e.shape[1] as usize;
+                if logical_name == "embed" || logical_name == "ple" {
+                    Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols })
+                } else {
+                    Ok(TensorView::AegonQ4Soa { bytes, rows, cols })
+                }
+            }
+            Self::Gguf(g) => {
+                let gname = Self::map_to_gguf_name(logical_name);
+                let (info, bytes) = g.tensor(&gname)?;
+                if info.dims.len() < 2 {
+                    return Err(format!("GGUF tensor '{gname}' expected 2D, got {:?}", info.dims));
+                }
+                // GGUF dims are innermost-first: dims[0] = cols, dims[1] = rows!
+                let cols = info.dims[0] as usize;
+                let rows = info.dims[1] as usize;
+                Ok(TensorView::Gguf {
+                    ggml_type: info.ggml_type,
+                    bytes,
+                    rows,
+                    cols,
+                })
+            }
+        }
+    }
+
+    /// Dequantize a single row `row_idx` of a 2D embedding/PLE table into `dst[0..cols]`.
+    pub fn lookup_row_f32(&self, logical_name: &str, row_idx: usize, dst: &mut [f32]) -> Result<(), String> {
+        let view = self.matrix(logical_name)?;
+        match view {
+            TensorView::AegonQ4RowPacked { bytes, rows, cols } => {
+                let r = row_idx.min(rows - 1);
+                let stride = q4_row_stride_bytes(cols);
+                dequantize_row_packed_q4_g32(&bytes[r * stride..(r + 1) * stride], dst);
+                Ok(())
+            }
+            TensorView::Gguf { ggml_type, bytes, rows, cols } => {
+                let r = row_idx.min(rows - 1);
+                let stride = ggml_type.row_bytes(cols)?;
+                dequantize_gguf_row(ggml_type, &bytes[r * stride..(r + 1) * stride], dst)
+            }
+            TensorView::AegonQ4Soa { .. } => {
+                Err(format!("cannot row-lookup SoA matrix '{logical_name}'"))
+            }
+        }
+    }
+
+    /// Copy or repack a 2D weight matrix into a Hexagon-native `Q4_G32` SoA byte buffer.
+    /// - `.aegon` Q4_G32 SoA: direct memcpy (zero math!)
+    /// - `.gguf` Q4_0: 100% lossless byte shuffle (zero requantization!)
+    /// - `.gguf` Q4_K/Q6_K/Q5_K/Q8_0/BF16/F16/F32: fast parallel repack directly into `dst`!
+    pub fn write_matrix_as_q4_soa(&self, logical_name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
+        let view = self.matrix(logical_name)?;
+        match view {
+            TensorView::AegonQ4Soa { bytes, rows, cols } => {
+                dst[..bytes.len()].copy_from_slice(bytes);
+                Ok((rows, cols))
+            }
+            TensorView::Gguf { ggml_type, bytes, rows, cols } => {
+                let sc_off = q4_g32_scales_offset(rows, cols);
+                let expected = q4_g32_total_bytes(rows, cols);
+                if dst.len() < expected {
+                    return Err(format!("dst too small for {logical_name}: {} < {expected}", dst.len()));
+                }
+                let q_stride = cols / 2;
+                let n_groups = cols / 32;
+                let s_stride = n_groups * 2;
+                let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
+                let sc_all = &mut sc_rest[..rows * s_stride];
+
+                if ggml_type == GgmlType::Q4_0 {
+                    // 100% LOSSLESS zero-math AoS -> SoA byte shuffle!
+                    let row_in = n_groups * 18;
+                    for r in 0..rows {
+                        let src_row = &bytes[r * row_in..(r + 1) * row_in];
+                        let q_dst = &mut qs_all[r * q_stride..(r + 1) * q_stride];
+                        let s_dst = &mut sc_all[r * s_stride..(r + 1) * s_stride];
+                        for g in 0..n_groups {
+                            let blk = &src_row[g * 18..(g + 1) * 18];
+                            s_dst[g * 2] = blk[0];
+                            s_dst[g * 2 + 1] = blk[1];
+                            q_dst[g * 16..(g + 1) * 16].copy_from_slice(&blk[2..18]);
+                        }
+                    }
+                } else {
+                    // Parallel row dequantize -> Q4_G32 SoA pack
+                    let row_in = ggml_type.row_bytes(cols)?;
+                    let n_thr = std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(4)
+                        .min(rows);
+                    let per_thr = (rows + n_thr - 1) / n_thr;
+                    std::thread::scope(|s| {
+                        let mut q_rem = &mut qs_all[..rows * q_stride];
+                        let mut s_rem = sc_all;
+                        let mut r0 = 0usize;
+                        while r0 < rows {
+                            let take = per_thr.min(rows - r0);
+                            let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                            let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                            let in_chunk = &bytes[r0 * row_in..(r0 + take) * row_in];
+                            q_rem = qn;
+                            s_rem = sn;
+                            r0 += take;
+                            s.spawn(move || {
+                                let mut f32_row = vec![0.0f32; cols];
+                                let mut sc_tmp = vec![0u16; n_groups];
+                                for r in 0..take {
+                                    dequantize_gguf_row(
+                                        ggml_type,
+                                        &in_chunk[r * row_in..(r + 1) * row_in],
+                                        &mut f32_row,
+                                    )
+                                    .unwrap();
+                                    quantize_row_q4_g32(
+                                        &f32_row,
+                                        &mut qc[r * q_stride..(r + 1) * q_stride],
+                                        &mut sc_tmp,
+                                    );
+                                    let sd = &mut sc[r * s_stride..(r + 1) * s_stride];
+                                    for (g, &h) in sc_tmp.iter().enumerate() {
+                                        let b = h.to_le_bytes();
+                                        sd[g * 2] = b[0];
+                                        sd[g * 2 + 1] = b[1];
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                Ok((rows, cols))
+            }
+            TensorView::AegonQ4RowPacked { .. } => {
+                Err(format!("cannot pack row-packed table '{logical_name}' as SoA"))
+            }
+        }
+    }
+
+    pub fn q4_soa_size_bytes(&self, logical_name: &str) -> Result<usize, String> {
+        let view = self.matrix(logical_name)?;
+        match view {
+            TensorView::AegonQ4Soa { bytes, .. } => Ok(bytes.len()),
+            TensorView::Gguf { rows, cols, .. } => Ok(q4_g32_total_bytes(rows, cols)),
+            TensorView::AegonQ4RowPacked { bytes, .. } => Ok(bytes.len()),
+        }
+    }
+}
+
+fn gemma4_config_from_gguf(g: &GgufFile) -> Result<Gemma4Config, String> {
+    let arch = g.arch().unwrap_or("gemma4");
+    if arch != "gemma4" {
+        return Err(format!("expected gemma4 GGUF architecture, got '{arch}'"));
+    }
+    let get_u = |k: &str, def: usize| -> usize {
+        g.meta(k).and_then(GgufValue::as_usize).unwrap_or(def)
+    };
+    let get_f = |k: &str, def: f32| -> f32 {
+        g.meta(k).and_then(GgufValue::as_f32).unwrap_or(def)
+    };
+
+    let num_hidden_layers = get_u("gemma4.block_count", 42);
+    let hidden_size = get_u("gemma4.embedding_length", 2560);
+    let intermediate_size = get_u("gemma4.feed_forward_length", 10240);
+    let num_attention_heads = get_u("gemma4.attention.head_count", 8);
+    let num_key_value_heads = get_u("gemma4.attention.head_count_kv", 2);
+    let global_head_dim = get_u("gemma4.attention.key_length", 512);
+    let head_dim = get_u("gemma4.attention.key_length_swa", 256);
+    let sliding_window = get_u("gemma4.attention.sliding_window", 512);
+    let num_kv_shared_layers = get_u("gemma4.attention.shared_kv_layers", 18);
+    let hidden_size_per_layer_input = get_u("gemma4.embedding_length_per_layer_input", 256);
+
+    let (vocab_size, vocab_size_per_layer_input) = {
+        let vs = g
+            .tensor("token_embd.weight")
+            .map(|(info, _)| info.dims[1] as usize)
+            .unwrap_or(262144);
+        let pvs = g
+            .tensor("per_layer_token_embd.weight")
+            .map(|(info, _)| info.dims[1] as usize)
+            .unwrap_or(vs);
+        (vs, pvs)
+    };
+
+    // Parse sliding_window_pattern bool array
+    let layer_types = if let Some(GgufValue::Array { elem_type: 7, count, offset }) =
+        g.meta("gemma4.attention.sliding_window_pattern")
+    {
+        let raw = &g.mmap.as_bytes()[*offset..*offset + *count];
+        raw.iter()
+            .map(|&b| if b != 0 { LayerType::Sliding } else { LayerType::Full })
+            .collect()
+    } else {
+        (0..num_hidden_layers)
+            .map(|i| if (i + 1) % 6 == 0 { LayerType::Full } else { LayerType::Sliding })
+            .collect()
+    };
+
+    // Detect partial_rotary_factor_full from `rope_freqs.weight` if present (entries <= 1e10 are rotary)
+    let partial_rotary_factor_full = if let Ok((info, bytes)) = g.tensor("rope_freqs.weight") {
+        let half = info.dims[0] as usize;
+        let rot_pairs = bytes
+            .chunks_exact(4)
+            .take(half)
+            .filter(|c| {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                v.is_finite() && v < 1e10
+            })
+            .count();
+        (rot_pairs as f32) / (half as f32)
+    } else {
+        0.25
+    };
+
+    let bos_token_id = get_u("tokenizer.ggml.bos_token_id", 2) as u32;
+    let eos_primary = get_u("tokenizer.ggml.eos_token_id", 106) as u32;
+    let mut eos_token_ids = vec![1, 106, 50];
+    if !eos_token_ids.contains(&eos_primary) {
+        eos_token_ids.push(eos_primary);
+    }
+
+    Ok(Gemma4Config {
+        vocab_size,
+        hidden_size,
+        intermediate_size,
+        num_hidden_layers,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        global_head_dim,
+        sliding_window,
+        num_kv_shared_layers,
+        hidden_size_per_layer_input,
+        vocab_size_per_layer_input,
+        rms_norm_eps: get_f("gemma4.attention.layer_norm_rms_epsilon", 1e-6),
+        final_logit_softcapping: get_f("gemma4.final_logit_softcapping", 30.0),
+        rope_theta_sliding: get_f("gemma4.rope.freq_base_swa", 10000.0),
+        rope_theta_full: get_f("gemma4.rope.freq_base", 1_000_000.0),
+        partial_rotary_factor_full,
+        tie_word_embeddings: true,
+        bos_token_id,
+        eos_token_ids,
+        layer_types,
+    })
+}

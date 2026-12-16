@@ -1,5 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/aegon-core",
+    "crates/aegon-cpu",
+    "crates/aegon-hexagon",
+    "crates/aegon-abi",
     "crates/aegon-probe",
 ]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

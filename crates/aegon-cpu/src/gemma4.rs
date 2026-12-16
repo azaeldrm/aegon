@@ -1,0 +1,652 @@
+//! Gemma 4 E4B (Text Decoder) exact CPU inference engine.
+//! Serves as both the bit-exact verification oracle for Hexagon/Vulkan and a fast ARM64 `dotprod` backend.
+
+use std::sync::Arc;
+
+use aegon_core::config::{Gemma4Config, LayerType};
+use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::weights::WeightSource;
+
+use crate::kernels::{
+    apply_rope_head, gelu_pytorch_tanh, gemv_view_pool, rmsnorm, rmsnorm_noscale,
+};
+use crate::pool::CpuPool;
+
+struct LayerWeightsRef {
+    in_norm: Vec<f32>,
+    post_attn_norm: Vec<f32>,
+    pre_ffn_norm: Vec<f32>,
+    post_ffn_norm: Vec<f32>,
+    post_ple_norm: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Option<Vec<f32>>,
+    scalar: f32,
+    q_name: String,
+    k_name: Option<String>,
+    v_name: Option<String>,
+    o_name: String,
+    gate_name: String,
+    up_name: String,
+    down_name: String,
+    ple_gate_name: String,
+    ple_proj_name: String,
+}
+
+pub struct Gemma4CpuModel {
+    pub weights: WeightSource,
+    pub cfg: Gemma4Config,
+    pub tokenizer: AegonTokenizer,
+    final_norm: Vec<f32>,
+    ple_proj_norm: Vec<f32>,
+    layers: Vec<LayerWeightsRef>,
+    /// Precomputed RoPE inv_freq for sliding (`head_dim/2`) and full (`global_head_dim/2`).
+    inv_freq_sliding: Vec<f32>,
+    inv_freq_full: Vec<f32>,
+}
+
+impl Gemma4CpuModel {
+    pub fn load(weights: WeightSource) -> Result<Self, String> {
+        let cfg = weights.load_gemma4_config()?;
+        let tokenizer = weights.load_tokenizer()?;
+
+        let final_norm = weights.read_f32_vec("final_norm")?;
+        let ple_proj_norm = if cfg.hidden_size_per_layer_input > 0 {
+            weights.read_f32_vec("ple_proj_norm")?
+        } else {
+            Vec::new()
+        };
+
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            let p = format!("l{l}");
+            let shared = cfg.is_kv_shared(l);
+            let scalar_v = weights.read_f32_vec(&format!("{p}.scalar"))?;
+            layers.push(LayerWeightsRef {
+                in_norm: weights.read_f32_vec(&format!("{p}.in_norm"))?,
+                post_attn_norm: weights.read_f32_vec(&format!("{p}.post_attn_norm"))?,
+                pre_ffn_norm: weights.read_f32_vec(&format!("{p}.pre_ffn_norm"))?,
+                post_ffn_norm: weights.read_f32_vec(&format!("{p}.post_ffn_norm"))?,
+                post_ple_norm: if cfg.hidden_size_per_layer_input > 0 {
+                    weights.read_f32_vec(&format!("{p}.post_ple_norm"))?
+                } else {
+                    Vec::new()
+                },
+                q_norm: weights.read_f32_vec(&format!("{p}.q_norm"))?,
+                k_norm: if !shared {
+                    Some(weights.read_f32_vec(&format!("{p}.k_norm"))?)
+                } else {
+                    None
+                },
+                scalar: scalar_v[0],
+                q_name: format!("{p}.q"),
+                k_name: if !shared { Some(format!("{p}.k")) } else { None },
+                v_name: if !shared { Some(format!("{p}.v")) } else { None },
+                o_name: format!("{p}.o"),
+                gate_name: format!("{p}.gate"),
+                up_name: format!("{p}.up"),
+                down_name: format!("{p}.down"),
+                ple_gate_name: format!("{p}.ple_gate"),
+                ple_proj_name: format!("{p}.ple_proj"),
+            });
+        }
+
+        // Sliding RoPE inv_freq: standard 1 / theta^(2k / head_dim)
+        let half_s = cfg.head_dim / 2;
+        let inv_freq_sliding: Vec<f32> = (0..half_s)
+            .map(|k| 1.0 / cfg.rope_theta_sliding.powf((2 * k) as f32 / cfg.head_dim as f32))
+            .collect();
+
+        // Full RoPE inv_freq: proportional RoPE (first `rope_angles` rotate with denominator `global_head_dim`, rest 0.0 -> NoPE)
+        let half_f = cfg.global_head_dim / 2;
+        let rope_angles = ((cfg.partial_rotary_factor_full * cfg.global_head_dim as f32) / 2.0) as usize;
+        let inv_freq_full: Vec<f32> = (0..half_f)
+            .map(|k| {
+                if k < rope_angles {
+                    1.0 / cfg.rope_theta_full.powf((2 * k) as f32 / cfg.global_head_dim as f32)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
+        Ok(Self {
+            weights,
+            cfg,
+            tokenizer,
+            final_norm,
+            ple_proj_norm,
+            layers,
+            inv_freq_sliding,
+            inv_freq_full,
+        })
+    }
+}
+
+/// Per-layer KV cache (only allocated for the non-shared producer layers `0..first_kv_shared_layer`).
+struct LayerKvCache {
+    is_sliding: bool,
+    capacity: usize, // sliding_window for sliding, max_ctx for full
+    n_kv_heads: usize,
+    head_dim: usize,
+    /// Layout: `[slot, n_kv_heads, head_dim]`
+    k: Vec<f32>,
+    v: Vec<f32>,
+}
+
+impl LayerKvCache {
+    fn new(is_sliding: bool, capacity: usize, n_kv_heads: usize, head_dim: usize) -> Self {
+        let len = capacity * n_kv_heads * head_dim;
+        Self {
+            is_sliding,
+            capacity,
+            n_kv_heads,
+            head_dim,
+            k: vec![0.0f32; len],
+            v: vec![0.0f32; len],
+        }
+    }
+
+    #[inline]
+    fn write_pos(&mut self, pos: usize, k_new: &[f32], v_new: &[f32]) {
+        let slot = if self.is_sliding {
+            pos % self.capacity
+        } else {
+            pos
+        };
+        let stride = self.n_kv_heads * self.head_dim;
+        let off = slot * stride;
+        self.k[off..off + stride].copy_from_slice(k_new);
+        self.v[off..off + stride].copy_from_slice(v_new);
+    }
+}
+
+pub struct Gemma4CpuSession {
+    pub model: Arc<Gemma4CpuModel>,
+    pub max_ctx: usize,
+    pub num_threads: usize,
+    pool: CpuPool,
+    pub pos: usize,
+    kv_caches: Vec<LayerKvCache>,
+
+    // Reusable scratch buffers
+    h: Vec<f32>,
+    norm_buf: Vec<f32>,
+    ple_all: Vec<f32>, // [num_layers * ple_dim]
+    ple_tok: Vec<f32>,
+    q_buf: Vec<f32>,
+    k_buf: Vec<f32>,
+    v_buf: Vec<f32>,
+    attn_out: Vec<f32>,
+    o_buf: Vec<f32>,
+    gate_buf: Vec<f32>,
+    up_buf: Vec<f32>,
+    down_buf: Vec<f32>,
+    ple_gate_buf: Vec<f32>,
+    ple_proj_buf: Vec<f32>,
+    scores_buf: Vec<f32>,
+    cos_s: Vec<f32>,
+    sin_s: Vec<f32>,
+    cos_f: Vec<f32>,
+    sin_f: Vec<f32>,
+    // Quantized activation scratch (sized to max(hidden, intermediate))
+    act_q: Vec<i8>,
+    act_sc: Vec<f32>,
+    act_sum: Vec<i32>,
+    pub logits: Vec<f32>,
+}
+
+impl Gemma4CpuSession {
+    pub fn new(model: Arc<Gemma4CpuModel>, max_ctx: usize, num_threads: usize) -> Self {
+        let cfg = &model.cfg;
+        let first_shared = cfg.first_kv_shared_layer();
+        let mut kv_caches = Vec::with_capacity(first_shared);
+        for l in 0..first_shared {
+            let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
+            let cap = if is_sliding {
+                cfg.sliding_window.min(max_ctx)
+            } else {
+                max_ctx
+            };
+            kv_caches.push(LayerKvCache::new(
+                is_sliding,
+                cap,
+                cfg.num_key_value_heads,
+                cfg.layer_head_dim(l),
+            ));
+        }
+
+        let max_hd = cfg.head_dim.max(cfg.global_head_dim);
+        let max_k = cfg.hidden_size.max(cfg.intermediate_size).max(cfg.num_attention_heads * max_hd);
+        let ple_total = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+
+        let n_thr = if num_threads == 0 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4)
+        } else {
+            num_threads
+        };
+
+        Self {
+            max_ctx,
+            num_threads: n_thr,
+            pool: CpuPool::new(n_thr),
+            pos: 0,
+            kv_caches,
+            h: vec![0.0f32; cfg.hidden_size],
+            norm_buf: vec![0.0f32; cfg.hidden_size],
+            ple_all: vec![0.0f32; ple_total],
+            ple_tok: vec![0.0f32; ple_total],
+            q_buf: vec![0.0f32; cfg.num_attention_heads * max_hd],
+            k_buf: vec![0.0f32; cfg.num_key_value_heads * max_hd],
+            v_buf: vec![0.0f32; cfg.num_key_value_heads * max_hd],
+            attn_out: vec![0.0f32; cfg.num_attention_heads * max_hd],
+            o_buf: vec![0.0f32; cfg.hidden_size],
+            gate_buf: vec![0.0f32; cfg.intermediate_size],
+            up_buf: vec![0.0f32; cfg.intermediate_size],
+            down_buf: vec![0.0f32; cfg.hidden_size],
+            ple_gate_buf: vec![0.0f32; cfg.hidden_size_per_layer_input.max(1)],
+            ple_proj_buf: vec![0.0f32; cfg.hidden_size],
+            scores_buf: vec![0.0f32; max_ctx],
+            cos_s: vec![0.0f32; cfg.head_dim / 2],
+            sin_s: vec![0.0f32; cfg.head_dim / 2],
+            cos_f: vec![0.0f32; cfg.global_head_dim / 2],
+            sin_f: vec![0.0f32; cfg.global_head_dim / 2],
+            act_q: vec![0i8; max_k],
+            act_sc: vec![0.0f32; max_k / 32],
+            act_sum: vec![0i32; max_k / 32],
+            logits: vec![0.0f32; cfg.vocab_size],
+            model,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+    }
+
+    fn quantize_act(&mut self, src: &[f32]) {
+        let n = src.len();
+        quantize_act_q8_g32(
+            src,
+            &mut self.act_q[..n],
+            &mut self.act_sc[..n / 32],
+            &mut self.act_sum[..n / 32],
+        );
+    }
+
+    /// Run one token at `self.pos`, advancing `self.pos += 1`.
+    /// When `compute_logits == false` (intermediate prefill tokens), layers `>= first_kv_shared_layer`
+    /// and `lm_head` are skipped since KV-shared layers never write to KV caches!
+    pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let pos = self.pos;
+        if pos >= self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+
+        // 1. Token embedding lookup * sqrt(hidden_size)
+        model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
+        let embed_scale = (hs as f32).sqrt();
+        for v in &mut self.h {
+            *v *= embed_scale;
+        }
+
+        // 2. Per-Layer Embeddings (PLE): token lookup + model projection
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        if ple_dim > 0 {
+            model.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
+            let tok_scale = (ple_dim as f32).sqrt();
+            for v in &mut self.ple_tok {
+                *v *= tok_scale;
+            }
+
+            // Context projection: ple_model_proj(inputs_embeds) * (1 / sqrt(hidden_size))
+            let h_copy: Vec<f32> = self.h.clone();
+            self.quantize_act(&h_copy);
+            let ple_mp_view = model.weights.matrix("ple_model_proj")?;
+            gemv_view_pool(
+                &self.pool,
+                ple_mp_view,
+                &h_copy,
+                &self.act_q[..hs],
+                &self.act_sc[..hs / 32],
+                &self.act_sum[..hs / 32],
+                &mut self.ple_all,
+            );
+            let mp_scale = (hs as f32).powf(-0.5);
+            let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+            let mut tmp_norm = vec![0.0f32; ple_dim];
+            for l in 0..cfg.num_hidden_layers {
+                let slice = &mut self.ple_all[l * ple_dim..(l + 1) * ple_dim];
+                for v in slice.iter_mut() {
+                    *v *= mp_scale;
+                }
+                rmsnorm(slice, &model.ple_proj_norm, cfg.rms_norm_eps, &mut tmp_norm);
+                let tok_s = &self.ple_tok[l * ple_dim..(l + 1) * ple_dim];
+                for i in 0..ple_dim {
+                    slice[i] = (tmp_norm[i] + tok_s[i]) * inv_sqrt2;
+                }
+            }
+        }
+
+        // 3. Precompute RoPE cos/sin for this position
+        let pos_f = pos as f32;
+        for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
+            let ang = pos_f * inv_f;
+            self.cos_s[i] = ang.cos();
+            self.sin_s[i] = ang.sin();
+        }
+        for (i, &inv_f) in model.inv_freq_full.iter().enumerate() {
+            let ang = pos_f * inv_f;
+            self.cos_f[i] = ang.cos();
+            self.sin_f[i] = ang.sin();
+        }
+
+        // 4. Transformer layers (skip KV-shared layers >= first_kv_shared_layer when compute_logits == false!)
+        let max_layers = if compute_logits {
+            cfg.num_hidden_layers
+        } else {
+            cfg.first_kv_shared_layer()
+        };
+
+        for l in 0..max_layers {
+            let lw = &model.layers[l];
+            let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
+            let hd = cfg.layer_head_dim(l);
+            let n_heads = cfg.num_attention_heads;
+            let n_kv = cfg.num_key_value_heads;
+            let q_dim = n_heads * hd;
+            let kv_dim = n_kv * hd;
+            let shared = cfg.is_kv_shared(l);
+            let kv_idx = cfg.kv_cache_layer(l);
+
+            // --- Attention Block ---
+            rmsnorm(&self.h, &lw.in_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            let norm_len = hs;
+            quantize_act_q8_g32(
+                &self.norm_buf,
+                &mut self.act_q[..norm_len],
+                &mut self.act_sc[..norm_len / 32],
+                &mut self.act_sum[..norm_len / 32],
+            );
+
+            // Q projection
+            let q_view = model.weights.matrix(&lw.q_name)?;
+            gemv_view_pool(
+                &self.pool,
+                q_view,
+                &self.norm_buf[..hs],
+                &self.act_q[..hs],
+                &self.act_sc[..hs / 32],
+                &self.act_sum[..hs / 32],
+                &mut self.q_buf[..q_dim],
+            );
+
+            // Q norm + RoPE per head
+            let (cos, sin) = if is_sliding {
+                (&self.cos_s[..hd / 2], &self.sin_s[..hd / 2])
+            } else {
+                (&self.cos_f[..hd / 2], &self.sin_f[..hd / 2])
+            };
+            let mut head_tmp = vec![0.0f32; hd];
+            for head in 0..n_heads {
+                let sl = &mut self.q_buf[head * hd..(head + 1) * hd];
+                rmsnorm(sl, &lw.q_norm, cfg.rms_norm_eps, &mut head_tmp);
+                apply_rope_head(&mut head_tmp, cos, sin);
+                sl.copy_from_slice(&head_tmp);
+            }
+
+            // K, V projections + norms + RoPE + KV cache write (only for non-shared layers!)
+            if !shared {
+                let k_view = model.weights.matrix(lw.k_name.as_ref().unwrap())?;
+                let v_view = model.weights.matrix(lw.v_name.as_ref().unwrap())?;
+                gemv_view_pool(
+                    &self.pool,
+                    k_view,
+                    &self.norm_buf[..hs],
+                    &self.act_q[..hs],
+                    &self.act_sc[..hs / 32],
+                    &self.act_sum[..hs / 32],
+                    &mut self.k_buf[..kv_dim],
+                );
+                gemv_view_pool(
+                    &self.pool,
+                    v_view,
+                    &self.norm_buf[..hs],
+                    &self.act_q[..hs],
+                    &self.act_sc[..hs / 32],
+                    &self.act_sum[..hs / 32],
+                    &mut self.v_buf[..kv_dim],
+                );
+                let k_norm = lw.k_norm.as_ref().unwrap();
+                for head in 0..n_kv {
+                    let ksl = &mut self.k_buf[head * hd..(head + 1) * hd];
+                    rmsnorm(ksl, k_norm, cfg.rms_norm_eps, &mut head_tmp);
+                    apply_rope_head(&mut head_tmp, cos, sin);
+                    ksl.copy_from_slice(&head_tmp);
+
+                    let vsl = &mut self.v_buf[head * hd..(head + 1) * hd];
+                    rmsnorm_noscale(vsl, cfg.rms_norm_eps, &mut head_tmp);
+                    vsl.copy_from_slice(&head_tmp);
+                }
+                self.kv_caches[kv_idx].write_pos(pos, &self.k_buf[..kv_dim], &self.v_buf[..kv_dim]);
+            }
+
+            // GQA Attention (Gemma 4 scaling = 1.0!)
+            let kv_cache = &self.kv_caches[kv_idx];
+            let start_pos = if is_sliding && pos + 1 > kv_cache.capacity {
+                pos + 1 - kv_cache.capacity
+            } else {
+                0
+            };
+            let seq_len = pos + 1 - start_pos;
+            let gqa_group = n_heads / n_kv;
+            let kv_stride = n_kv * hd;
+
+            for head in 0..n_heads {
+                let kvh = head / gqa_group;
+                let qh = &self.q_buf[head * hd..(head + 1) * hd];
+                let mut max_s = f32::NEG_INFINITY;
+                for t in 0..seq_len {
+                    let abs_p = start_pos + t;
+                    let slot = if kv_cache.is_sliding {
+                        abs_p % kv_cache.capacity
+                    } else {
+                        abs_p
+                    };
+                    let kh = &kv_cache.k[slot * kv_stride + kvh * hd..slot * kv_stride + (kvh + 1) * hd];
+                    let mut dot = 0.0f32;
+                    for d in 0..hd {
+                        dot += qh[d] * kh[d];
+                    }
+                    // Gemma 4 attention scaling = 1.0
+                    self.scores_buf[t] = dot;
+                    if dot > max_s {
+                        max_s = dot;
+                    }
+                }
+                // Softmax
+                let mut sum_exp = 0.0f32;
+                for t in 0..seq_len {
+                    let e = (self.scores_buf[t] - max_s).exp();
+                    self.scores_buf[t] = e;
+                    sum_exp += e;
+                }
+                let inv_sum = 1.0 / sum_exp;
+                let out_h = &mut self.attn_out[head * hd..(head + 1) * hd];
+                out_h.fill(0.0);
+                for t in 0..seq_len {
+                    let w = self.scores_buf[t] * inv_sum;
+                    let abs_p = start_pos + t;
+                    let slot = if kv_cache.is_sliding {
+                        abs_p % kv_cache.capacity
+                    } else {
+                        abs_p
+                    };
+                    let vh = &kv_cache.v[slot * kv_stride + kvh * hd..slot * kv_stride + (kvh + 1) * hd];
+                    for d in 0..hd {
+                        out_h[d] += w * vh[d];
+                    }
+                }
+            }
+
+            // O projection + post_attention_layernorm + residual
+            quantize_act_q8_g32(
+                &self.attn_out[..q_dim],
+                &mut self.act_q[..q_dim],
+                &mut self.act_sc[..q_dim / 32],
+                &mut self.act_sum[..q_dim / 32],
+            );
+            let o_view = model.weights.matrix(&lw.o_name)?;
+            gemv_view_pool(
+                &self.pool,
+                o_view,
+                &self.attn_out[..q_dim],
+                &self.act_q[..q_dim],
+                &self.act_sc[..q_dim / 32],
+                &self.act_sum[..q_dim / 32],
+                &mut self.o_buf,
+            );
+            rmsnorm(&self.o_buf, &lw.post_attn_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            for i in 0..hs {
+                self.h[i] += self.norm_buf[i];
+            }
+
+            // --- MLP (GeGLU) Block ---
+            rmsnorm(&self.h, &lw.pre_ffn_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            quantize_act_q8_g32(
+                &self.norm_buf,
+                &mut self.act_q[..hs],
+                &mut self.act_sc[..hs / 32],
+                &mut self.act_sum[..hs / 32],
+            );
+            let inter = cfg.intermediate_size;
+            let gate_view = model.weights.matrix(&lw.gate_name)?;
+            let up_view = model.weights.matrix(&lw.up_name)?;
+            gemv_view_pool(
+                &self.pool,
+                gate_view,
+                &self.norm_buf[..hs],
+                &self.act_q[..hs],
+                &self.act_sc[..hs / 32],
+                &self.act_sum[..hs / 32],
+                &mut self.gate_buf,
+            );
+            gemv_view_pool(
+                &self.pool,
+                up_view,
+                &self.norm_buf[..hs],
+                &self.act_q[..hs],
+                &self.act_sc[..hs / 32],
+                &self.act_sum[..hs / 32],
+                &mut self.up_buf,
+            );
+            for i in 0..inter {
+                self.gate_buf[i] = gelu_pytorch_tanh(self.gate_buf[i]) * self.up_buf[i];
+            }
+            quantize_act_q8_g32(
+                &self.gate_buf,
+                &mut self.act_q[..inter],
+                &mut self.act_sc[..inter / 32],
+                &mut self.act_sum[..inter / 32],
+            );
+            let down_view = model.weights.matrix(&lw.down_name)?;
+            gemv_view_pool(
+                &self.pool,
+                down_view,
+                &self.gate_buf[..inter],
+                &self.act_q[..inter],
+                &self.act_sc[..inter / 32],
+                &self.act_sum[..inter / 32],
+                &mut self.down_buf,
+            );
+            rmsnorm(&self.down_buf, &lw.post_ffn_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            for i in 0..hs {
+                self.h[i] += self.norm_buf[i];
+            }
+
+            // --- PLE Residual Injection ---
+            if ple_dim > 0 {
+                quantize_act_q8_g32(
+                    &self.h,
+                    &mut self.act_q[..hs],
+                    &mut self.act_sc[..hs / 32],
+                    &mut self.act_sum[..hs / 32],
+                );
+                let pg_view = model.weights.matrix(&lw.ple_gate_name)?;
+                gemv_view_pool(
+                    &self.pool,
+                    pg_view,
+                    &self.h[..hs],
+                    &self.act_q[..hs],
+                    &self.act_sc[..hs / 32],
+                    &self.act_sum[..hs / 32],
+                    &mut self.ple_gate_buf[..ple_dim],
+                );
+                let ple_l = &self.ple_all[l * ple_dim..(l + 1) * ple_dim];
+                for i in 0..ple_dim {
+                    self.ple_gate_buf[i] = gelu_pytorch_tanh(self.ple_gate_buf[i]) * ple_l[i];
+                }
+                quantize_act_q8_g32(
+                    &self.ple_gate_buf[..ple_dim],
+                    &mut self.act_q[..ple_dim],
+                    &mut self.act_sc[..ple_dim / 32],
+                    &mut self.act_sum[..ple_dim / 32],
+                );
+                let pp_view = model.weights.matrix(&lw.ple_proj_name)?;
+                gemv_view_pool(
+                    &self.pool,
+                    pp_view,
+                    &self.ple_gate_buf[..ple_dim],
+                    &self.act_q[..ple_dim],
+                    &self.act_sc[..ple_dim / 32],
+                    &self.act_sum[..ple_dim / 32],
+                    &mut self.ple_proj_buf,
+                );
+                rmsnorm(&self.ple_proj_buf, &lw.post_ple_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+                for i in 0..hs {
+                    self.h[i] += self.norm_buf[i];
+                }
+            }
+
+            // --- Layer Scalar ---
+            if lw.scalar != 1.0 {
+                for v in &mut self.h {
+                    *v *= lw.scalar;
+                }
+            }
+        }
+
+        // 5. Final RMSNorm + tied LM head + logit softcapping
+        if compute_logits {
+            rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            quantize_act_q8_g32(
+                &self.norm_buf,
+                &mut self.act_q[..hs],
+                &mut self.act_sc[..hs / 32],
+                &mut self.act_sum[..hs / 32],
+            );
+            let embed_view = model.weights.matrix("embed")?;
+            gemv_view_pool(
+                &self.pool,
+                embed_view,
+                &self.norm_buf[..hs],
+                &self.act_q[..hs],
+                &self.act_sc[..hs / 32],
+                &self.act_sum[..hs / 32],
+                &mut self.logits,
+            );
+            if cfg.final_logit_softcapping > 0.0 {
+                let cap = cfg.final_logit_softcapping;
+                let inv_cap = 1.0 / cap;
+                for v in &mut self.logits {
+                    *v = cap * (*v * inv_cap).tanh();
+                }
+            }
+        }
+
+        self.pos += 1;
+        Ok(())
+    }
+}

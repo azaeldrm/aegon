@@ -1,0 +1,174 @@
+//! `aegon-cli`: Command-line runner & benchmark for `.aegon` models (CPU & Hexagon v75).
+//! Usage: aegon-cli <model.aegon> [prompt] [--backend auto|cpu|hexagon] [--dsp-dir DIR] [--max-tokens N] [--threads T] [--temp F] [--raw]
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::Write;
+use std::time::Instant;
+
+use aegon::{
+    AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonStats, AegonStatus,
+    aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_last_error,
+    aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
+    aegon_session_get_stats,
+};
+
+unsafe extern "C" fn print_cb(
+    _tok: i32,
+    piece: *const c_char,
+    len: usize,
+    _ud: *mut c_void,
+) -> c_int {
+    let bytes = unsafe { std::slice::from_raw_parts(piece.cast::<u8>(), len) };
+    let mut out = std::io::stdout();
+    let _ = out.write_all(bytes);
+    let _ = out.flush();
+    0
+}
+
+fn last_err() -> String {
+    let p = unsafe { aegon_last_error() };
+    if p.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("Usage: aegon-cli <model.aegon> [prompt] [--backend auto|cpu|hexagon] [--dsp-dir DIR] [--max-tokens N] [--threads T] [--temp F] [--raw]");
+        std::process::exit(1);
+    }
+    let model_path = args[1].clone();
+    let mut prompt = "What is the capital of France? Answer in one short sentence.".to_string();
+    let mut backend = AegonBackend::Auto;
+    let mut dsp_dir = "/data/local/tmp/aegon".to_string();
+    let mut max_tokens = 64u32;
+    let mut num_threads = 0u32;
+    let mut temp = 0.0f32;
+    let mut raw_prompt = false;
+
+    let mut i = 2usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--backend" => {
+                i += 1;
+                backend = match args[i].as_str() {
+                    "cpu" => AegonBackend::Cpu,
+                    "hexagon" | "dsp" | "npu" => AegonBackend::Hexagon,
+                    "vulkan" | "gpu" => AegonBackend::Vulkan,
+                    _ => AegonBackend::Auto,
+                };
+            }
+            "--dsp-dir" => {
+                i += 1;
+                dsp_dir = args[i].clone();
+            }
+            "--max-tokens" => {
+                i += 1;
+                max_tokens = args[i].parse()?;
+            }
+            "--threads" => {
+                i += 1;
+                num_threads = args[i].parse()?;
+            }
+            "--temp" => {
+                i += 1;
+                temp = args[i].parse()?;
+            }
+            "--raw" => raw_prompt = true,
+            other => prompt = other.to_string(),
+        }
+        i += 1;
+    }
+
+    let c_dsp = CString::new(dsp_dir)?;
+    let c_path = CString::new(model_path.clone())?;
+
+    let eng_opts = AegonEngineOpts {
+        backend,
+        num_threads,
+        dsp_lib_dir: c_dsp.as_ptr(),
+    };
+    let mut engine = std::ptr::null_mut();
+    let st = unsafe { aegon_engine_create(&eng_opts, &mut engine) };
+    if st != AegonStatus::Ok {
+        return Err(format!("aegon_engine_create failed: {}", last_err()).into());
+    }
+
+    let t_load = Instant::now();
+    let mut model = std::ptr::null_mut();
+    let st = unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) };
+    if st != AegonStatus::Ok {
+        unsafe { aegon_engine_destroy(engine) };
+        return Err(format!("aegon_model_load failed: {}", last_err()).into());
+    }
+    eprintln!("Loaded {model_path} in {:.1} ms", t_load.elapsed().as_secs_f64() * 1e3);
+
+    let sess_opts = AegonSessionOpts {
+        max_context_len: 2048,
+        temperature: temp,
+        top_p: 0.95,
+        top_k: 64,
+        seed: 42,
+    };
+    let mut session = std::ptr::null_mut();
+    let st = unsafe { aegon_session_create(model, &sess_opts, &mut session) };
+    if st != AegonStatus::Ok {
+        unsafe {
+            aegon_model_free(model);
+            aegon_engine_destroy(engine);
+        }
+        return Err(format!("aegon_session_create failed: {}", last_err()).into());
+    }
+
+    let full_prompt = if raw_prompt {
+        prompt.clone()
+    } else {
+        format!("<|turn>user\n{prompt}<turn|>\n<|turn>model\n")
+    };
+
+    let st = unsafe {
+        aegon_generate(
+            session,
+            full_prompt.as_ptr().cast(),
+            full_prompt.len(),
+            max_tokens,
+            Some(print_cb),
+            std::ptr::null_mut(),
+        )
+    };
+    println!();
+    if st != AegonStatus::Ok {
+        eprintln!("Generation error: {}", last_err());
+    }
+
+    let mut stats = AegonStats {
+        active_backend: AegonBackend::Auto,
+        prefill_tokens: 0,
+        prefill_ms: 0.0,
+        decode_tokens: 0,
+        decode_ms: 0.0,
+        vtcm_bytes: 0,
+    };
+    unsafe { aegon_session_get_stats(session, &mut stats) };
+    eprintln!(
+        "\n--- Stats ({:?}, VTCM={:.1} MB) ---\n  Prefill: {} tokens in {:.1} ms ({:.2} tok/s)\n  Decode:  {} tokens in {:.1} ms ({:.2} tok/s)",
+        stats.active_backend,
+        stats.vtcm_bytes as f64 / (1024.0 * 1024.0),
+        stats.prefill_tokens,
+        stats.prefill_ms,
+        stats.prefill_tokens as f64 / (stats.prefill_ms / 1e3).max(1e-6),
+        stats.decode_tokens,
+        stats.decode_ms,
+        stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6),
+    );
+
+    unsafe {
+        aegon_session_destroy(session);
+        aegon_model_free(model);
+        aegon_engine_destroy(engine);
+    }
+    Ok(())
+}
