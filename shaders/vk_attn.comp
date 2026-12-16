@@ -1,0 +1,107 @@
+#version 450
+
+// Full GQA & Sliding Window Attention on Vulkan GPU (1 workgroup per Q head, online softmax!).
+// Uses single-pass online FlashAttention-style softmax so there is ZERO max_ctx scratch limit
+// (works cleanly from 1 token up to 128K+ context!).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf    { float q_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer KCache  { float k_cache[]; };
+layout(std430, set = 0, binding = 2) readonly buffer VCache  { float v_cache[]; };
+layout(std430, set = 0, binding = 3) readonly buffer GateBuf { float gate_in[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer OutBuf { float attn_out[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint n_kv;
+    uint hd;
+    uint kv_stride;
+    uint kv_cap;
+    uint is_sliding;
+    uint start_pos;
+    uint seq_len;
+    uint q_off;
+    uint k_off;
+    uint v_off;
+    uint gate_off; // 0xFFFFFFFF = no output gate
+    uint out_off;
+    float scale;
+} pc;
+
+shared float s_dot[64];
+shared float s_q[512]; // supports head_dim up to 512 (Gemma 4 global_head_dim=512!)
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    if (head >= pc.n_heads) return;
+
+    uint hd = pc.hd;
+    uint kvh = head / (pc.n_heads / pc.n_kv);
+    uint q_base = pc.q_off + head * hd;
+
+    for (uint d = lid; d < hd; d += 64u) {
+        s_q[d] = q_in[q_base + d];
+    }
+    barrier();
+
+    // Each thread maintains output accumulators for dimensions d = lid, lid+64, ... (up to 8 dims/thread)
+    float o_acc[8];
+    for (uint k = 0u; k < 8u; k++) o_acc[k] = 0.0;
+
+    float m_max = -1e30;
+    float l_sum = 0.0;
+
+    for (uint t = 0u; t < pc.seq_len; t++) {
+        uint abs_p = pc.start_pos + t;
+        uint slot = (pc.is_sliding != 0u) ? (abs_p % pc.kv_cap) : abs_p;
+        uint k_base = pc.k_off + slot * pc.kv_stride + kvh * hd;
+        uint v_base = pc.v_off + slot * pc.kv_stride + kvh * hd;
+
+        float part = 0.0;
+        for (uint d = lid; d < hd; d += 64u) {
+            part += s_q[d] * k_cache[k_base + d];
+        }
+        s_dot[lid] = part;
+        barrier();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lid < s) s_dot[lid] += s_dot[lid + s];
+            barrier();
+        }
+        float score = s_dot[0] * pc.scale;
+        float m_new = max(m_max, score);
+        float alpha = exp(m_max - m_new);
+        float p_val = exp(score - m_new);
+        l_sum = l_sum * alpha + p_val;
+        m_max = m_new;
+
+        for (uint k = 0u; k < 8u; k++) {
+            uint d = lid + k * 64u;
+            if (d < hd) {
+                o_acc[k] = o_acc[k] * alpha + p_val * v_cache[v_base + d];
+            }
+        }
+        barrier();
+    }
+
+    float inv_l = 1.0 / l_sum;
+    uint out_base = pc.out_off + head * hd;
+    if (pc.gate_off != 0xFFFFFFFFu) {
+        uint g_base = pc.gate_off + head * hd;
+        for (uint k = 0u; k < 8u; k++) {
+            uint d = lid + k * 64u;
+            if (d < hd) {
+                float gv = gate_in[g_base + d];
+                float sig = 1.0 / (1.0 + exp(-clamp(gv, -20.0, 20.0)));
+                attn_out[out_base + d] = (o_acc[k] * inv_l) * sig;
+            }
+        }
+    } else {
+        for (uint k = 0u; k < 8u; k++) {
+            uint d = lid + k * 64u;
+            if (d < hd) {
+                attn_out[out_base + d] = o_acc[k] * inv_l;
+            }
+        }
+    }
+}

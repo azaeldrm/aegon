@@ -525,6 +525,13 @@ fn qwen4_moe_config_from_gguf(g: &GgufFile) -> Result<Qwen4MoeConfig, String> {
             let interval = get_u("qwen4exp.full_attention_interval", 4);
             (0..num_hidden_layers).map(|i| (i + 1) % interval != 0).collect()
         });
+    let indexer_n_heads = get_u("qwen4exp.attention.indexer.head_count", 4);
+    let indexer_head_dim = get_u("qwen4exp.attention.indexer.key_length", 128);
+    let indexer_budget = get_u("qwen4exp.attention.indexer.top_k", 2048);
+    let indexer_compress_ratio = g
+        .meta_u64_array("qwen4exp.attention.compress_ratios")
+        .and_then(|v| v.into_iter().find(|&r| r > 0).map(|r| r as usize))
+        .unwrap_or(4);
 
     let ssm_conv_kernel = get_u("qwen4exp.ssm.conv_kernel", 4);
     let ssm_state_size = get_u("qwen4exp.ssm.state_size", 128);
@@ -579,6 +586,10 @@ fn qwen4_moe_config_from_gguf(g: &GgufFile) -> Result<Qwen4MoeConfig, String> {
         rope_theta,
         rms_norm_eps,
         recurrent_layers,
+        indexer_n_heads,
+        indexer_head_dim,
+        indexer_budget,
+        indexer_compress_ratio,
         ssm_conv_kernel,
         ssm_state_size,
         ssm_num_k_heads,

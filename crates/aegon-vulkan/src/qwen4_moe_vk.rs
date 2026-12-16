@@ -1,0 +1,1392 @@
+//! 100%-GPU Vulkan Compute Qwen4-35B-A3B MoE (+ 20B Engram) inference engine.
+//!
+//! - Dense trunk (~1.08 GB in 5 `DEVICE_LOCAL` Vulkan slabs) + `lm_head` (~286 MB) + persistent
+//!   DeltaNet/GQA state (~152 MB) execute on Vulkan GPU.
+//! - Top-8 `Q2_K` routed experts execute directly on Vulkan GPU via lossless `vk_q2k_gemv.comp`,
+//!   backed by a GPU-resident bounded LRU cache (~1.5 GB = ~1,500 hot experts; zero upload on hits!).
+
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::Arc;
+
+use aegon_core::config::Qwen4MoeConfig;
+use aegon_core::format::align_up;
+use aegon_core::gguf::GgmlType;
+use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::weights::{TensorView, WeightSource};
+use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
+use aegon_cpu::pool::CpuPool;
+
+use crate::ops::{
+    ActMulPush, AttnPush, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, Q2kGemvPush,
+    Q4GemvPush, Q4MatLoc, QkNormRopePush, RmsNormPush, SlabBuilder,
+};
+use crate::vk::{VkBuf, VkContext};
+
+const LAYERS_PER_SLAB: usize = 8;
+const VK_EXPERT_SLAB_BYTES: usize = 512 * 1024 * 1024;
+const VK_MAX_EXPERT_SLABS: usize = 3; // ~1.5 GB = ~1,554 hot Q2_K experts in GPU memory
+
+#[inline]
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn group_rmsnorm(x: &[f32], weight: &[f32], group_size: usize, eps: f32, out: &mut [f32]) {
+    let n_groups = x.len() / group_size;
+    for g in 0..n_groups {
+        let off = g * group_size;
+        rmsnorm(
+            &x[off..off + group_size],
+            &weight[off..off + group_size],
+            eps,
+            &mut out[off..off + group_size],
+        );
+    }
+}
+
+enum VkQwen4Spec {
+    DeltaNet {
+        qkv_gate: Q4MatLoc,
+        beta_alpha_vec4: u32,
+        ssm_out: Q4MatLoc,
+        ssm_conv1d_f32: u32,
+        ssm_a_f32: u32,
+        ssm_dt_bias_f32: u32,
+        ssm_norm_f32: u32,
+        state_conv_f32: u32,
+        state_s_f32: u32,
+    },
+    FullAttn {
+        q: Q4MatLoc,
+        k: Q4MatLoc,
+        v: Q4MatLoc,
+        o: Q4MatLoc,
+        q_norm_f32: u32,
+        k_norm_f32: u32,
+        kv_k_f32: u32,
+        kv_v_f32: u32,
+    },
+}
+
+struct VkQwen4Layer {
+    slab_idx: usize,
+    hc_attn_norm_f32: u32,
+    hc_attn_down: Q4MatLoc,
+    hc_attn_up: Q4MatLoc,
+    spec: VkQwen4Spec,
+    hc_ffn_norm_f32: u32,
+    hc_ffn_down: Q4MatLoc,
+    hc_ffn_up: Q4MatLoc,
+    router_vec4: u32,
+    shexp_gate_inp_vec4: u32,
+    shexp_gate: Q4MatLoc,
+    shexp_up: Q4MatLoc,
+    shexp_down: Q4MatLoc,
+}
+
+struct PleLayerWeights {
+    key_proj: String,
+    value_proj: String,
+    norm_key: Vec<f32>,
+    norm_query: Vec<f32>,
+    norm_conv: Vec<f32>,
+    conv1d: Vec<f32>,
+}
+
+struct ExpertNames {
+    gate: String,
+    up: String,
+    down: String,
+    gate_ty: GgmlType,
+    up_ty: GgmlType,
+    down_ty: GgmlType,
+    gate_bytes: usize,
+    up_bytes: usize,
+    down_bytes: usize,
+}
+
+struct VkExpertSlot {
+    slab_idx: usize,
+    byte_off: usize,
+    key: u32,
+    used_bit: bool,
+    pin_epoch: u64,
+}
+
+struct VkExpertLruCache {
+    vk: Arc<VkContext>,
+    slabs: Vec<VkBuf>,
+    staging: VkBuf, // 8-slot host-visible staging buffer for dGPU uploads (unused on UMA)
+    slots: Vec<VkExpertSlot>,
+    map: HashMap<u32, usize>,
+    hand: usize,
+    epoch: u64,
+    slot_stride: usize,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl VkExpertLruCache {
+    fn new(vk: Arc<VkContext>, max_expert_bytes: usize) -> Result<Self, String> {
+        let slot_stride = align_up(max_expert_bytes as u64, 256) as usize;
+        let slots_per_slab = VK_EXPERT_SLAB_BYTES / slot_stride;
+        let slab_bytes = slots_per_slab * slot_stride;
+
+        let mut slabs = Vec::new();
+        let mut slots = Vec::new();
+        for _ in 0..VK_MAX_EXPERT_SLABS {
+            let Ok(buf) = vk.alloc_buffer(slab_bytes, vk.is_uma) else {
+                break;
+            };
+            let slab_idx = slabs.len();
+            for i in 0..slots_per_slab {
+                slots.push(VkExpertSlot {
+                    slab_idx,
+                    byte_off: i * slot_stride,
+                    key: u32::MAX,
+                    used_bit: false,
+                    pin_epoch: 0,
+                });
+            }
+            slabs.push(buf);
+        }
+        if slots.len() < 16 {
+            let fb = 64 * slot_stride;
+            let buf = vk.alloc_buffer(fb, vk.is_uma)?;
+            for i in 0..64 {
+                slots.push(VkExpertSlot {
+                    slab_idx: 0,
+                    byte_off: i * slot_stride,
+                    key: u32::MAX,
+                    used_bit: false,
+                    pin_epoch: 0,
+                });
+            }
+            slabs.push(buf);
+        }
+
+        // Staging buffer holds up to 8 missed experts for a single layer on discrete GPUs
+        let staging = vk.alloc_buffer(8 * slot_stride, true)?;
+        let cap = slots.len();
+        Ok(Self {
+            vk,
+            slabs,
+            staging,
+            slots,
+            map: HashMap::with_capacity(cap * 2),
+            hand: 0,
+            epoch: 1,
+            slot_stride,
+            hits: 0,
+            misses: 0,
+        })
+    }
+
+    /// Resolve top_k experts into `(slab_idx, byte_off)`. Returns pending staging copies
+    /// `(staging_off, dst_slab_idx, dst_byte_off)` to record into the active command batch!
+    fn resolve(
+        &mut self,
+        weights: &WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        selected: &[(usize, f32)],
+        out_locs: &mut [(usize, usize)],
+        out_copies: &mut Vec<(usize, usize, usize)>,
+    ) -> Result<(), String> {
+        self.epoch = self.epoch.wrapping_add(1);
+        let cur_epoch = self.epoch;
+        out_copies.clear();
+
+        let mut need = [false; 16];
+        for (k, &(eid, _)) in selected.iter().enumerate() {
+            let key = ((layer as u32) << 12) | (eid as u32);
+            if let Some(&idx) = self.map.get(&key) {
+                let s = &mut self.slots[idx];
+                s.used_bit = true;
+                s.pin_epoch = cur_epoch;
+                out_locs[k] = (s.slab_idx, s.byte_off);
+                self.hits += 1;
+            } else {
+                need[k] = true;
+                self.misses += 1;
+            }
+        }
+
+        let n_slots = self.slots.len();
+        let mut stg_slot = 0usize;
+        for (k, &(eid, _)) in selected.iter().enumerate() {
+            if !need[k] {
+                continue;
+            }
+            let key = ((layer as u32) << 12) | (eid as u32);
+            let slot_idx = loop {
+                let idx = self.hand;
+                self.hand += 1;
+                if self.hand >= n_slots {
+                    self.hand = 0;
+                }
+                let s = &mut self.slots[idx];
+                if s.pin_epoch == cur_epoch {
+                    continue;
+                }
+                if s.used_bit {
+                    s.used_bit = false;
+                    continue;
+                }
+                break idx;
+            };
+            let old_key = self.slots[slot_idx].key;
+            if old_key != u32::MAX {
+                self.map.remove(&old_key);
+            }
+            let dst_slab = self.slots[slot_idx].slab_idx;
+            let dst_off = self.slots[slot_idx].byte_off;
+
+            let write_ptr = if self.vk.is_uma {
+                unsafe { self.slabs[dst_slab].mapped.add(dst_off) }
+            } else {
+                let soff = stg_slot * self.slot_stride;
+                stg_slot += 1;
+                out_copies.push((soff, dst_slab, dst_off));
+                unsafe { self.staging.mapped.add(soff) }
+            };
+            let dst = unsafe { std::slice::from_raw_parts_mut(write_ptr, self.slot_stride) };
+            let g_len = en.gate_bytes;
+            let u_len = en.up_bytes;
+            let d_len = en.down_bytes;
+            let u_off = g_len;
+            let d_off = u_off + u_len;
+            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.gate, eid)? {
+                dst[0..g_len].copy_from_slice(&bytes[..g_len]);
+            }
+            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.up, eid)? {
+                dst[u_off..u_off + u_len].copy_from_slice(&bytes[..u_len]);
+            }
+            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.down, eid)? {
+                dst[d_off..d_off + d_len].copy_from_slice(&bytes[..d_len]);
+            }
+
+            self.slots[slot_idx].key = key;
+            self.slots[slot_idx].used_bit = true;
+            self.slots[slot_idx].pin_epoch = cur_epoch;
+            self.map.insert(key, slot_idx);
+            out_locs[k] = (dst_slab, dst_off);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for VkExpertLruCache {
+    fn drop(&mut self) {
+        for s in self.slabs.drain(..) {
+            self.vk.free_buffer(s);
+        }
+        let st = std::mem::replace(
+            &mut self.staging,
+            VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
+        );
+        if st.buffer != 0 {
+            self.vk.free_buffer(st);
+        }
+    }
+}
+
+pub struct Qwen4MoeVulkanModel {
+    pub weights: WeightSource,
+    pub cfg: Qwen4MoeConfig,
+    pub tokenizer: AegonTokenizer,
+    pub vk: Arc<VkContext>,
+    slabs: Vec<VkBuf>,
+    layers: Vec<VkQwen4Layer>,
+    expert_names: Vec<ExpertNames>,
+    max_expert_bytes: usize,
+    ple_weights: Vec<Option<PleLayerWeights>>,
+    lm_slab: VkBuf,
+    output_hc_norm_f32: u32,
+    output_hc_down: Q4MatLoc,
+    output_hc_up: Q4MatLoc,
+    lm_head: Q4MatLoc,
+    state_total_f32: usize,
+    max_ctx: usize,
+}
+
+unsafe impl Send for Qwen4MoeVulkanModel {}
+unsafe impl Sync for Qwen4MoeVulkanModel {}
+
+impl Qwen4MoeVulkanModel {
+    pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
+        let cfg = weights.load_qwen4_moe_config()?;
+        let tokenizer = weights.load_tokenizer()?;
+        let vk = Arc::new(VkContext::new()?);
+        let mut max_expert_bytes = 0usize;
+
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let d_k = cfg.ssm_state_size;
+        let d_v = cfg.ssm_v_head_dim();
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+
+        let mut st_f32 = 0usize;
+        let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            if cfg.is_recurrent(l) {
+                let conv_off = st_f32 as u32;
+                st_f32 += (cfg.ssm_conv_kernel - 1) * qkv_dim;
+                let s_off = st_f32 as u32;
+                st_f32 += cfg.ssm_num_v_heads * d_k * d_v;
+                layer_state_offs.push((conv_off, s_off));
+            } else {
+                let k_off = st_f32 as u32;
+                st_f32 += max_ctx * kv_dim;
+                let v_off = st_f32 as u32;
+                st_f32 += max_ctx * kv_dim;
+                layer_state_offs.push((k_off, v_off));
+            }
+        }
+
+        let mut slabs = Vec::new();
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut expert_names = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut ple_weights = Vec::with_capacity(cfg.num_hidden_layers);
+
+        let mut start = 0usize;
+        while start < cfg.num_hidden_layers {
+            let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+            let slab_idx = slabs.len();
+            let mut sb = SlabBuilder::new();
+            for l in start..end {
+                let p = format!("blk.{l}");
+                let hc_attn_norm_f32 = sb.push_f32_vec(&weights, &format!("{p}.hc_attn_norm.weight"))?;
+                let hc_attn_down = sb.push_q4_matrix(&weights, &format!("{p}.hc_attn_down_inject.weight"))?;
+                let hc_attn_up = sb.push_q4_matrix(&weights, &format!("{p}.hc_attn_up.weight"))?;
+
+                let spec = if cfg.is_recurrent(l) {
+                    let (state_conv_f32, state_s_f32) = layer_state_offs[l];
+                    let ba_f32 = sb.push_f32_vec(&weights, &format!("{p}.ssm_beta_alpha.weight"))?;
+                    VkQwen4Spec::DeltaNet {
+                        qkv_gate: sb.push_q4_matrix(&weights, &format!("{p}.attn_qkv_gate.weight"))?,
+                        beta_alpha_vec4: ba_f32 / 4,
+                        ssm_out: sb.push_q4_matrix(&weights, &format!("{p}.ssm_out.weight"))?,
+                        ssm_conv1d_f32: sb.push_f32_vec(&weights, &format!("{p}.ssm_conv1d.weight"))?,
+                        ssm_a_f32: sb.push_f32_vec(&weights, &format!("{p}.ssm_a"))?,
+                        ssm_dt_bias_f32: sb.push_f32_vec(&weights, &format!("{p}.ssm_dt.bias"))?,
+                        ssm_norm_f32: sb.push_f32_vec(&weights, &format!("{p}.ssm_norm.weight"))?,
+                        state_conv_f32,
+                        state_s_f32,
+                    }
+                } else {
+                    let (kv_k_f32, kv_v_f32) = layer_state_offs[l];
+                    VkQwen4Spec::FullAttn {
+                        q: sb.push_q4_matrix(&weights, &format!("{p}.attn_q.weight"))?,
+                        k: sb.push_q4_matrix(&weights, &format!("{p}.attn_k.weight"))?,
+                        v: sb.push_q4_matrix(&weights, &format!("{p}.attn_v.weight"))?,
+                        o: sb.push_q4_matrix(&weights, &format!("{p}.attn_output.weight"))?,
+                        q_norm_f32: sb.push_f32_vec(&weights, &format!("{p}.attn_q_norm.weight"))?,
+                        k_norm_f32: sb.push_f32_vec(&weights, &format!("{p}.attn_k_norm.weight"))?,
+                        kv_k_f32,
+                        kv_v_f32,
+                    }
+                };
+
+                let hc_ffn_norm_f32 = sb.push_f32_vec(&weights, &format!("{p}.hc_ffn_norm.weight"))?;
+                let hc_ffn_down = sb.push_q4_matrix(&weights, &format!("{p}.hc_ffn_down_inject.weight"))?;
+                let hc_ffn_up = sb.push_q4_matrix(&weights, &format!("{p}.hc_ffn_up.weight"))?;
+                let router_f32 = sb.push_f32_vec(&weights, &format!("{p}.ffn_gate_inp.weight"))?;
+                let sh_inp_f32 = sb.push_f32_vec(&weights, &format!("{p}.ffn_gate_inp_shexp.weight"))?;
+                let shexp_gate = sb.push_q4_matrix(&weights, &format!("{p}.ffn_gate_shexp.weight"))?;
+                let shexp_up = sb.push_q4_matrix(&weights, &format!("{p}.ffn_up_shexp.weight"))?;
+                let shexp_down = sb.push_q4_matrix(&weights, &format!("{p}.ffn_down_shexp.weight"))?;
+
+                layers.push(VkQwen4Layer {
+                    slab_idx,
+                    hc_attn_norm_f32,
+                    hc_attn_down,
+                    hc_attn_up,
+                    spec,
+                    hc_ffn_norm_f32,
+                    hc_ffn_down,
+                    hc_ffn_up,
+                    router_vec4: router_f32 / 4,
+                    shexp_gate_inp_vec4: sh_inp_f32 / 4,
+                    shexp_gate,
+                    shexp_up,
+                    shexp_down,
+                });
+                let g_name = format!("{p}.ffn_gate_exps.weight");
+                let u_name = format!("{p}.ffn_up_exps.weight");
+                let d_name = format!("{p}.ffn_down_exps.weight");
+                let inspect_exp = |name: &str| -> Result<(GgmlType, usize), String> {
+                    match weights.expert_matrix(name, 0)? {
+                        TensorView::Gguf { ggml_type, bytes, .. }
+                            if ggml_type == GgmlType::Q2K || ggml_type == GgmlType::Q4K =>
+                        {
+                            Ok((ggml_type, bytes.len()))
+                        }
+                        TensorView::Gguf { ggml_type, .. } => {
+                            Err(format!("Vulkan Qwen4 MoE unsupported expert quant {ggml_type:?} in {name}"))
+                        }
+                        _ => Err(format!("expected GGUF tensor for {name}")),
+                    }
+                };
+                let (gate_ty, gate_bytes) = inspect_exp(&g_name)?;
+                let (up_ty, up_bytes) = inspect_exp(&u_name)?;
+                let (down_ty, down_bytes) = inspect_exp(&d_name)?;
+                max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
+                expert_names.push(ExpertNames {
+                    gate: g_name,
+                    up: u_name,
+                    down: d_name,
+                    gate_ty,
+                    up_ty,
+                    down_ty,
+                    gate_bytes,
+                    up_bytes,
+                    down_bytes,
+                });
+                if cfg.has_ple(l) {
+                    ple_weights.push(Some(PleLayerWeights {
+                        key_proj: format!("{p}.ple_key.weight"),
+                        value_proj: format!("{p}.ple_value.weight"),
+                        norm_key: weights.read_f32_vec(&format!("{p}.ple_norm_key.weight"))?,
+                        norm_query: weights.read_f32_vec(&format!("{p}.ple_norm_query.weight"))?,
+                        norm_conv: weights.read_f32_vec(&format!("{p}.ple_norm_conv.weight"))?,
+                        conv1d: weights.read_f32_vec(&format!("{p}.ple_conv1d.weight"))?,
+                    }));
+                } else {
+                    ple_weights.push(None);
+                }
+            }
+            slabs.push(sb.upload(&vk)?);
+            start = end;
+        }
+
+        let mut lm_sb = SlabBuilder::new();
+        let output_hc_norm_f32 = lm_sb.push_f32_vec(&weights, "output_hc_norm.weight")?;
+        let output_hc_down = lm_sb.push_q4_matrix(&weights, "output_hc_down.weight")?;
+        let output_hc_up = lm_sb.push_q4_matrix(&weights, "output_hc_up.weight")?;
+        let lm_name = if cfg.tie_word_embeddings { "token_embd.weight" } else { "output.weight" };
+        let lm_head = lm_sb.push_q4_matrix(&weights, lm_name)?;
+        let lm_slab = lm_sb.upload(&vk)?;
+
+        Ok(Self {
+            weights,
+            cfg,
+            tokenizer,
+            vk,
+            slabs,
+            layers,
+            expert_names,
+            max_expert_bytes,
+            ple_weights,
+            lm_slab,
+            output_hc_norm_f32,
+            output_hc_down,
+            output_hc_up,
+            lm_head,
+            state_total_f32: st_f32,
+            max_ctx,
+        })
+    }
+}
+
+impl Drop for Qwen4MoeVulkanModel {
+    fn drop(&mut self) {
+        for s in self.slabs.drain(..) {
+            self.vk.free_buffer(s);
+        }
+        let lm = std::mem::replace(
+            &mut self.lm_slab,
+            VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
+        );
+        if lm.buffer != 0 {
+            self.vk.free_buffer(lm);
+        }
+    }
+}
+
+struct PleState {
+    prev_tokens: [u32; 2],
+    conv_hist: Vec<f32>,
+    ring_pos: usize,
+    state_len: usize,
+    dilation: usize,
+}
+
+pub struct Qwen4MoeVulkanSession {
+    pub model: Arc<Qwen4MoeVulkanModel>,
+    pub max_ctx: usize,
+    pub pos: usize,
+    pool: CpuPool,
+    state_buf: VkBuf,
+    act_buf: VkBuf,
+    io_buf: VkBuf, // [h_streams(8192), router_logits(256), sh_dot(16), logits(vocab)]
+    expert_cache: VkExpertLruCache,
+    ple_state: Option<PleState>,
+    // f32 offsets inside act_buf
+    off_h_streams: u32,
+    off_hc_norm: u32,
+    off_hc_down_inj: u32,
+    off_hc_down_act: u32,
+    off_hc_inj: u32,
+    off_hc_up: u32,
+    off_mixed: u32,
+    off_sublayer: u32,
+    off_qkv_gate: u32,
+    off_beta_alpha: u32,
+    off_conv: u32,
+    off_k: u32,
+    off_v: u32,
+    off_attn_out: u32,
+    off_shexp_gate: u32,
+    off_shexp_up: u32,
+    off_shexp_act: u32,
+    off_moe_acc: u32,
+    off_exp_gate: u32,
+    off_exp_up: u32,
+    off_exp_act: u32,
+    off_exp_down: u32,
+    io_router_f32: u32,
+    io_shdot_f32: u32,
+    io_logits_f32: u32,
+    // PLE CPU scratch
+    h_streams_host: Vec<f32>,
+    emb_tmp: Vec<f32>,
+    ple_emb: Vec<f32>,
+    ple_key: Vec<f32>,
+    ple_key_n: Vec<f32>,
+    ple_query_n: Vec<f32>,
+    ple_val: Vec<f32>,
+    ple_gv: Vec<f32>,
+    ple_gv_n: Vec<f32>,
+    act_q: Vec<i8>,
+    act_sc: Vec<f32>,
+    act_sum: Vec<i32>,
+    pub logits: Vec<f32>,
+}
+
+unsafe impl Send for Qwen4MoeVulkanSession {}
+
+impl Qwen4MoeVulkanSession {
+    pub fn new(model: Arc<Qwen4MoeVulkanModel>, max_ctx: usize, num_threads: usize) -> Result<Self, String> {
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+        let lr = cfg.hc_lowrank;
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let inner = cfg.ssm_inner_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let sh_inter = cfg.shared_expert_intermediate_size;
+        let moe_inter = cfg.moe_intermediate_size;
+
+        let effective_ctx = max_ctx.min(model.max_ctx);
+        let state_bytes = model.state_total_f32 * 4;
+        let state_buf = model.vk.alloc_buffer(state_bytes, true)?;
+        unsafe { ptr::write_bytes(state_buf.mapped, 0, state_bytes) };
+
+        let expert_cache = VkExpertLruCache::new(Arc::clone(&model.vk), model.max_expert_bytes)?;
+
+        let align16 = |x: u32| -> u32 { (x + 15) & !15 };
+        let mut cur = 0u32;
+        let off_h_streams = cur; cur = align16(cur + hc_hs as u32);
+        let off_hc_norm = cur; cur = align16(cur + hc_hs as u32);
+        let off_hc_down_inj = cur; cur = align16(cur + (lr + cfg.hc_count) as u32);
+        let off_hc_down_act = cur; cur = align16(cur + lr as u32);
+        let off_hc_inj = cur; cur = align16(cur + 16);
+        let off_hc_up = cur; cur = align16(cur + hc_hs as u32);
+        let off_mixed = cur; cur = align16(cur + hs as u32);
+        let off_sublayer = cur; cur = align16(cur + hs as u32);
+        let off_qkv_gate = cur; cur = align16(cur + (qkv_dim + inner).max(q_dim * 2) as u32);
+        let off_beta_alpha = cur; cur = align16(cur + (2 * cfg.ssm_num_v_heads) as u32);
+        let off_conv = cur; cur = align16(cur + qkv_dim.max(q_dim * 2) as u32);
+        let off_k = cur; cur = align16(cur + kv_dim as u32);
+        let off_v = cur; cur = align16(cur + kv_dim as u32);
+        let off_attn_out = cur; cur = align16(cur + q_dim.max(inner) as u32);
+        let off_shexp_gate = cur; cur = align16(cur + sh_inter as u32);
+        let off_shexp_up = cur; cur = align16(cur + sh_inter as u32);
+        let off_shexp_act = cur; cur = align16(cur + sh_inter as u32);
+        let off_moe_acc = cur; cur = align16(cur + hs as u32);
+        let off_exp_gate = cur; cur = align16(cur + moe_inter as u32);
+        let off_exp_up = cur; cur = align16(cur + moe_inter as u32);
+        let off_exp_act = cur; cur = align16(cur + moe_inter as u32);
+        let off_exp_down = cur; cur = align16(cur + hs as u32);
+
+        let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
+
+        let io_router_f32 = align16(hc_hs as u32);
+        let io_shdot_f32 = align16(io_router_f32 + cfg.num_experts as u32);
+        let io_logits_f32 = align16(io_shdot_f32 + 16);
+        let io_buf = model.vk.alloc_buffer((io_logits_f32 as usize + cfg.vocab_size) * 4, true)?;
+
+        let ple_state = if !cfg.ple_layers.is_empty() {
+            let dilation = cfg.ple_ngram_size;
+            let state_len = (cfg.ple_conv_kernel - 1) * dilation;
+            Some(PleState {
+                prev_tokens: [cfg.ple_eos_token_id; 2],
+                conv_hist: vec![0.0f32; state_len * hc_hs],
+                ring_pos: 0,
+                state_len,
+                dilation,
+            })
+        } else {
+            None
+        };
+
+        let n_thr = if num_threads == 0 {
+            std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(4)
+        } else {
+            num_threads
+        };
+
+        Ok(Self {
+            max_ctx: effective_ctx,
+            pos: 0,
+            pool: CpuPool::new(n_thr),
+            state_buf,
+            act_buf,
+            io_buf,
+            expert_cache,
+            ple_state,
+            off_h_streams,
+            off_hc_norm,
+            off_hc_down_inj,
+            off_hc_down_act,
+            off_hc_inj,
+            off_hc_up,
+            off_mixed,
+            off_sublayer,
+            off_qkv_gate,
+            off_beta_alpha,
+            off_conv,
+            off_k,
+            off_v,
+            off_attn_out,
+            off_shexp_gate,
+            off_shexp_up,
+            off_shexp_act,
+            off_moe_acc,
+            off_exp_gate,
+            off_exp_up,
+            off_exp_act,
+            off_exp_down,
+            io_router_f32,
+            io_shdot_f32,
+            io_logits_f32,
+            h_streams_host: vec![0.0f32; hc_hs],
+            emb_tmp: vec![0.0f32; hs],
+            ple_emb: vec![0.0f32; cfg.ple_embed_dim()],
+            ple_key: vec![0.0f32; hc_hs],
+            ple_key_n: vec![0.0f32; hc_hs],
+            ple_query_n: vec![0.0f32; hc_hs],
+            ple_val: vec![0.0f32; hs],
+            ple_gv: vec![0.0f32; hc_hs],
+            ple_gv_n: vec![0.0f32; hc_hs],
+            act_q: vec![0i8; hc_hs],
+            act_sc: vec![0.0f32; hc_hs / 32],
+            act_sum: vec![0i32; hc_hs / 32],
+            logits: vec![0.0f32; cfg.vocab_size],
+            model,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.pos = 0;
+        unsafe { ptr::write_bytes(self.state_buf.mapped, 0, self.model.state_total_f32 * 4) };
+        if let Some(ple) = &mut self.ple_state {
+            ple.prev_tokens = [self.model.cfg.ple_eos_token_id; 2];
+            ple.conv_hist.fill(0.0);
+            ple.ring_pos = 0;
+        }
+    }
+
+    fn record_hc_mix(
+        &self,
+        vk: &VkContext,
+        slab: &VkBuf,
+        norm_f32: u32,
+        down: Q4MatLoc,
+        up: Q4MatLoc,
+        has_inject: bool,
+    ) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let hs = cfg.hidden_size as u32;
+        let hc = cfg.hc_count as u32;
+        let lr = cfg.hc_lowrank as u32;
+        let eps = cfg.rms_norm_eps;
+
+        vk.dispatch(
+            &vk.p_rmsnorm,
+            &[&self.act_buf, slab, &self.act_buf],
+            &RmsNormPush { group_size: hs, x_off: self.off_h_streams, w_off: norm_f32, y_off: self.off_hc_norm, eps },
+            hc, 1, 1,
+        )?;
+        vk.barrier();
+        vk.dispatch(
+            &vk.p_q4_gemv,
+            &[slab, &self.act_buf, &self.act_buf],
+            &Q4GemvPush {
+                rows: down.rows, cols: down.cols,
+                qs_word_off: down.qs_word_off, sc_word_off: down.sc_word_off,
+                x_vec4_off: self.off_hc_norm / 4, y_f32_off: self.off_hc_down_inj,
+                alpha: 1.0, add_to_y: 0,
+            },
+            (down.rows + 3) / 4, 1, 1,
+        )?;
+        vk.barrier();
+        let cnt0 = if has_inject { lr + hc } else { lr };
+        vk.dispatch(
+            &vk.p_hc_ops,
+            &[&self.act_buf],
+            &HcOpsPush {
+                mode: 0, hs, hc, lr,
+                a_off: self.off_hc_down_inj, b_off: self.off_hc_down_act,
+                c_off: self.off_hc_inj, d_off: 0, alpha: 1.0,
+            },
+            (cnt0 + 63) / 64, 1, 1,
+        )?;
+        vk.barrier();
+        vk.dispatch(
+            &vk.p_q4_gemv,
+            &[slab, &self.act_buf, &self.act_buf],
+            &Q4GemvPush {
+                rows: up.rows, cols: up.cols,
+                qs_word_off: up.qs_word_off, sc_word_off: up.sc_word_off,
+                x_vec4_off: self.off_hc_down_act / 4, y_f32_off: self.off_hc_up,
+                alpha: 1.0, add_to_y: 0,
+            },
+            (up.rows + 3) / 4, 1, 1,
+        )?;
+        vk.barrier();
+        vk.dispatch(
+            &vk.p_hc_ops,
+            &[&self.act_buf],
+            &HcOpsPush {
+                mode: 1, hs, hc, lr,
+                a_off: self.off_hc_up, b_off: self.off_hc_norm,
+                c_off: self.off_mixed, d_off: 0, alpha: 1.0,
+            },
+            (hs + 63) / 64, 1, 1,
+        )?;
+        vk.barrier();
+        Ok(())
+    }
+
+    fn record_layer_trunk(&self, l: usize, pos: usize) -> Result<(), String> {
+        let m = &self.model;
+        let cfg = &m.cfg;
+        let vk = &m.vk;
+        let layer = &m.layers[l];
+        let slab = &m.slabs[layer.slab_idx];
+        let hs = cfg.hidden_size as u32;
+        let hc = cfg.hc_count as u32;
+        let hc_hs = cfg.hc_hidden_size() as u32;
+        let qkv_dim = cfg.ssm_qkv_dim() as u32;
+        let qk_dim = (cfg.ssm_num_k_heads * cfg.ssm_state_size) as u32;
+        let n_vh = cfg.ssm_num_v_heads as u32;
+        let q_dim = (cfg.num_attention_heads * cfg.head_dim) as u32;
+        let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as u32;
+        let sh_inter = cfg.shared_expert_intermediate_size as u32;
+        let eps = cfg.rms_norm_eps;
+
+        // 1. HC Attn mix
+        self.record_hc_mix(vk, slab, layer.hc_attn_norm_f32, layer.hc_attn_down, layer.hc_attn_up, true)?;
+
+        // 2. DeltaNet or Full GQA
+        match &layer.spec {
+            VkQwen4Spec::DeltaNet {
+                qkv_gate, beta_alpha_vec4, ssm_out,
+                ssm_conv1d_f32, ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32,
+                state_conv_f32, state_s_f32,
+            } => {
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[slab, &self.act_buf, &self.act_buf],
+                    &Q4GemvPush {
+                        rows: qkv_gate.rows, cols: qkv_gate.cols,
+                        qs_word_off: qkv_gate.qs_word_off, sc_word_off: qkv_gate.sc_word_off,
+                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_qkv_gate,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    (qkv_gate.rows + 3) / 4, 1, 1,
+                )?;
+                vk.dispatch(
+                    &vk.p_f32_gemv,
+                    &[slab, &self.act_buf, &self.act_buf],
+                    &F32GemvPush {
+                        rows: 2 * n_vh, cols: hs,
+                        w_vec4_off: *beta_alpha_vec4,
+                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_beta_alpha,
+                    },
+                    2 * n_vh, 1, 1,
+                )?;
+                vk.barrier();
+
+                vk.dispatch(
+                    &vk.p_conv_silu,
+                    &[&self.act_buf, slab, &self.state_buf, &self.act_buf],
+                    &ConvSiluPush {
+                        qkv_dim,
+                        in_off: self.off_qkv_gate,
+                        w_off: *ssm_conv1d_f32,
+                        hist_off: *state_conv_f32,
+                        out_off: self.off_conv,
+                    },
+                    (qkv_dim + 63) / 64, 1, 1,
+                )?;
+                vk.barrier();
+
+                vk.dispatch(
+                    &vk.p_deltanet,
+                    &[&self.act_buf, slab, &self.state_buf, &self.act_buf],
+                    &DeltaNetPush {
+                        n_kh: cfg.ssm_num_k_heads as u32,
+                        n_vh,
+                        d_k: cfg.ssm_state_size as u32,
+                        d_v: cfg.ssm_v_head_dim() as u32,
+                        q_off: self.off_conv,
+                        k_off: self.off_conv + qk_dim,
+                        v_off: self.off_conv + 2 * qk_dim,
+                        z_off: self.off_qkv_gate + qkv_dim,
+                        alpha_off: self.off_beta_alpha + n_vh,
+                        beta_off: self.off_beta_alpha,
+                        ssm_a_off: *ssm_a_f32,
+                        dt_bias_off: *ssm_dt_bias_f32,
+                        ssm_norm_off: *ssm_norm_f32,
+                        state_s_off: *state_s_f32,
+                        y_off: self.off_attn_out,
+                        use_sigmoid_gate: 1,
+                        eps,
+                    },
+                    n_vh, 1, 1,
+                )?;
+                vk.barrier();
+
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[slab, &self.act_buf, &self.act_buf],
+                    &Q4GemvPush {
+                        rows: ssm_out.rows, cols: ssm_out.cols,
+                        qs_word_off: ssm_out.qs_word_off, sc_word_off: ssm_out.sc_word_off,
+                        x_vec4_off: self.off_attn_out / 4, y_f32_off: self.off_sublayer,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    (ssm_out.rows + 3) / 4, 1, 1,
+                )?;
+                vk.barrier();
+            }
+            VkQwen4Spec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_k_f32, kv_v_f32 } => {
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[slab, &self.act_buf, &self.act_buf],
+                    &Q4GemvPush {
+                        rows: q.rows, cols: q.cols,
+                        qs_word_off: q.qs_word_off, sc_word_off: q.sc_word_off,
+                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_qkv_gate,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    (q.rows + 3) / 4, 1, 1,
+                )?;
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[slab, &self.act_buf, &self.act_buf],
+                    &Q4GemvPush {
+                        rows: k.rows, cols: k.cols,
+                        qs_word_off: k.qs_word_off, sc_word_off: k.sc_word_off,
+                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_k,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    (k.rows + 3) / 4, 1, 1,
+                )?;
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[slab, &self.act_buf, &self.act_buf],
+                    &Q4GemvPush {
+                        rows: v.rows, cols: v.cols,
+                        qs_word_off: v.qs_word_off, sc_word_off: v.sc_word_off,
+                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_v,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    (v.rows + 3) / 4, 1, 1,
+                )?;
+                vk.barrier();
+
+                vk.dispatch(
+                    &vk.p_qknorm_rope,
+                    &[&self.act_buf, slab, &self.act_buf, &self.state_buf],
+                    &QkNormRopePush {
+                        n_heads: cfg.num_attention_heads as u32,
+                        n_kv: cfg.num_key_value_heads as u32,
+                        hd: cfg.head_dim as u32,
+                        rope_angles: (cfg.rotary_dim / 2) as u32,
+                        rope_pair_stride: (cfg.rotary_dim / 2) as u32,
+                        rope_denom: cfg.rotary_dim as u32,
+                        q_in_off: self.off_qkv_gate,
+                        k_in_off: self.off_k,
+                        v_in_off: self.off_v,
+                        q_out_off: self.off_conv,
+                        gate_out_off: self.off_conv + q_dim,
+                        q_norm_off: *q_norm_f32,
+                        k_norm_off: *k_norm_f32,
+                        kv_k_off: *kv_k_f32,
+                        kv_v_off: *kv_v_f32,
+                        kv_slot: pos as u32,
+                        kv_stride: kv_dim,
+                        pos: pos as u32,
+                        rope_theta: cfg.rope_theta,
+                        eps,
+                        norm_v: 0,
+                    },
+                    (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1, 1,
+                )?;
+                vk.barrier();
+
+                vk.dispatch(
+                    &vk.p_attn,
+                    &[&self.act_buf, &self.state_buf, &self.state_buf, &self.act_buf, &self.act_buf],
+                    &AttnPush {
+                        n_heads: cfg.num_attention_heads as u32,
+                        n_kv: cfg.num_key_value_heads as u32,
+                        hd: cfg.head_dim as u32,
+                        kv_stride: kv_dim,
+                        kv_cap: self.max_ctx as u32,
+                        is_sliding: 0,
+                        start_pos: 0,
+                        seq_len: (pos + 1) as u32,
+                        q_off: self.off_conv,
+                        k_off: *kv_k_f32,
+                        v_off: *kv_v_f32,
+                        gate_off: self.off_conv + q_dim,
+                        out_off: self.off_attn_out,
+                        scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+                    },
+                    cfg.num_attention_heads as u32, 1, 1,
+                )?;
+                vk.barrier();
+
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[slab, &self.act_buf, &self.act_buf],
+                    &Q4GemvPush {
+                        rows: o.rows, cols: o.cols,
+                        qs_word_off: o.qs_word_off, sc_word_off: o.sc_word_off,
+                        x_vec4_off: self.off_attn_out / 4, y_f32_off: self.off_sublayer,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    (o.rows + 3) / 4, 1, 1,
+                )?;
+                vk.barrier();
+            }
+        }
+
+        // 3. Inject attn output into 4 HC streams
+        vk.dispatch(
+            &vk.p_hc_ops,
+            &[&self.act_buf],
+            &HcOpsPush {
+                mode: 2, hs, hc, lr: 0,
+                a_off: self.off_h_streams, b_off: self.off_sublayer,
+                c_off: self.off_hc_inj, d_off: 0, alpha: 1.0,
+            },
+            (hc_hs + 63) / 64, 1, 1,
+        )?;
+        vk.barrier();
+
+        // 4. HC FFN mix
+        self.record_hc_mix(vk, slab, layer.hc_ffn_norm_f32, layer.hc_ffn_down, layer.hc_ffn_up, true)?;
+
+        // 5. Router (exact F32 -> io_buf) + Shared Expert gate scalar (exact F32 -> io_buf) + Shared Expert MLP
+        vk.dispatch(
+            &vk.p_f32_gemv,
+            &[slab, &self.act_buf, &self.io_buf],
+            &F32GemvPush {
+                rows: cfg.num_experts as u32, cols: hs,
+                w_vec4_off: layer.router_vec4,
+                x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_router_f32,
+            },
+            cfg.num_experts as u32, 1, 1,
+        )?;
+        vk.dispatch(
+            &vk.p_f32_gemv,
+            &[slab, &self.act_buf, &self.io_buf],
+            &F32GemvPush {
+                rows: 1, cols: hs,
+                w_vec4_off: layer.shexp_gate_inp_vec4,
+                x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_shdot_f32,
+            },
+            1, 1, 1,
+        )?;
+        vk.dispatch(
+            &vk.p_q4_gemv,
+            &[slab, &self.act_buf, &self.act_buf],
+            &Q4GemvPush {
+                rows: layer.shexp_gate.rows, cols: layer.shexp_gate.cols,
+                qs_word_off: layer.shexp_gate.qs_word_off, sc_word_off: layer.shexp_gate.sc_word_off,
+                x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_gate,
+                alpha: 1.0, add_to_y: 0,
+            },
+            (layer.shexp_gate.rows + 3) / 4, 1, 1,
+        )?;
+        vk.dispatch(
+            &vk.p_q4_gemv,
+            &[slab, &self.act_buf, &self.act_buf],
+            &Q4GemvPush {
+                rows: layer.shexp_up.rows, cols: layer.shexp_up.cols,
+                qs_word_off: layer.shexp_up.qs_word_off, sc_word_off: layer.shexp_up.sc_word_off,
+                x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_up,
+                alpha: 1.0, add_to_y: 0,
+            },
+            (layer.shexp_up.rows + 3) / 4, 1, 1,
+        )?;
+        vk.barrier();
+        vk.dispatch(
+            &vk.p_act_mul,
+            &[&self.act_buf, &self.act_buf, &self.act_buf],
+            &ActMulPush { count: sh_inter, a_off: self.off_shexp_gate, b_off: self.off_shexp_up, d_off: self.off_shexp_act, mode: 0, alpha: 1.0 },
+            (sh_inter + 63) / 64, 1, 1,
+        )?;
+        vk.barrier();
+        vk.dispatch(
+            &vk.p_q4_gemv,
+            &[slab, &self.act_buf, &self.act_buf],
+            &Q4GemvPush {
+                rows: layer.shexp_down.rows, cols: layer.shexp_down.cols,
+                qs_word_off: layer.shexp_down.qs_word_off, sc_word_off: layer.shexp_down.sc_word_off,
+                x_vec4_off: self.off_shexp_act / 4, y_f32_off: self.off_moe_acc,
+                alpha: 1.0, add_to_y: 0,
+            },
+            (layer.shexp_down.rows + 3) / 4, 1, 1,
+        )?;
+        vk.barrier();
+        Ok(())
+    }
+
+    fn run_ple_layer(&mut self, token_id: u32, ple_w: &PleLayerWeights) -> Result<(), String> {
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let hc = cfg.hc_count;
+        let hc_hs = cfg.hc_hidden_size();
+        let eps = cfg.rms_norm_eps;
+        let h_per = cfg.ple_heads_per_ngram;
+        let h_dim = cfg.ple_head_dim;
+
+        let ple_st = self.ple_state.as_mut().ok_or("missing PLE state")?;
+        let t0 = token_id as u64;
+        let t1 = ple_st.prev_tokens[1] as u64;
+        let t2 = ple_st.prev_tokens[0] as u64;
+        if token_id == cfg.ple_eos_token_id {
+            ple_st.prev_tokens = [cfg.ple_eos_token_id; 2];
+        } else {
+            ple_st.prev_tokens[0] = ple_st.prev_tokens[1];
+            ple_st.prev_tokens[1] = token_id;
+        }
+        let m0 = cfg.ple_layer_multipliers[0];
+        let m1 = cfg.ple_layer_multipliers[1];
+        let m2 = cfg.ple_layer_multipliers[2];
+        let mix_bi = (t0.wrapping_mul(m0)) ^ (t1.wrapping_mul(m1));
+        let mix_tri = mix_bi ^ (t2.wrapping_mul(m2));
+        for h in 0..h_per {
+            let row = (mix_bi % cfg.ple_head_vocab_sizes[h]) + cfg.ple_head_offsets[h];
+            model.weights.lookup_row_f32(
+                "per_layer_token_embd.weight",
+                row as usize,
+                &mut self.ple_emb[h * h_dim..(h + 1) * h_dim],
+            )?;
+        }
+        for h in 0..h_per {
+            let gh = h_per + h;
+            let row = (mix_tri % cfg.ple_head_vocab_sizes[gh]) + cfg.ple_head_offsets[gh];
+            model.weights.lookup_row_f32(
+                "per_layer_token_embd.weight",
+                row as usize,
+                &mut self.ple_emb[gh * h_dim..(gh + 1) * h_dim],
+            )?;
+        }
+        let emb_dim = self.ple_emb.len();
+        quantize_act_q8_g32(&self.ple_emb, &mut self.act_q[..emb_dim], &mut self.act_sc[..emb_dim / 32], &mut self.act_sum[..emb_dim / 32]);
+        let kp_v = model.weights.matrix(&ple_w.key_proj)?;
+        gemv_view_pool(&self.pool, kp_v, &self.ple_emb, &self.act_q[..emb_dim], &self.act_sc[..emb_dim / 32], &self.act_sum[..emb_dim / 32], &mut self.ple_key);
+        let vp_v = model.weights.matrix(&ple_w.value_proj)?;
+        gemv_view_pool(&self.pool, vp_v, &self.ple_emb, &self.act_q[..emb_dim], &self.act_sc[..emb_dim / 32], &self.act_sum[..emb_dim / 32], &mut self.ple_val);
+        group_rmsnorm(&self.ple_key, &ple_w.norm_key, hs, eps, &mut self.ple_key_n);
+        group_rmsnorm(&self.h_streams_host, &ple_w.norm_query, hs, eps, &mut self.ple_query_n);
+        let inv_sqrt_hs = 1.0 / (hs as f32).sqrt();
+        for s in 0..hc {
+            let off = s * hs;
+            let mut dot = 0.0f32;
+            for d in 0..hs { dot += self.ple_key_n[off + d] * self.ple_query_n[off + d]; }
+            let g_raw = dot * inv_sqrt_hs;
+            let g_sign = if g_raw > 0.0 { 1.0 } else if g_raw < 0.0 { -1.0 } else { 0.0 };
+            let sig = sigmoid(g_raw.abs().max(1e-6).sqrt() * g_sign);
+            for d in 0..hs { self.ple_gv[off + d] = sig * self.ple_val[d]; }
+        }
+        group_rmsnorm(&self.ple_gv, &ple_w.norm_conv, hs, eps, &mut self.ple_gv_n);
+        let ple_st = self.ple_state.as_mut().unwrap();
+        let k_sz = cfg.ple_conv_kernel;
+        let dil = ple_st.dilation;
+        let st_len = ple_st.state_len;
+        let r0 = ple_st.ring_pos;
+        let r1 = (r0 + dil) % st_len;
+        let r2 = (r0 + 2 * dil) % st_len;
+        let h0 = &ple_st.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs];
+        let h1 = &ple_st.conv_hist[r1 * hc_hs..(r1 + 1) * hc_hs];
+        let h2 = &ple_st.conv_hist[r2 * hc_hs..(r2 + 1) * hc_hs];
+        for c in 0..hc_hs {
+            let w = &ple_w.conv1d[c * k_sz..(c + 1) * k_sz];
+            let conv = w[0] * h0[c] + w[1] * h1[c] + w[2] * h2[c] + w[3] * self.ple_gv_n[c];
+            self.h_streams_host[c] += self.ple_gv[c] + silu(conv);
+        }
+        ple_st.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs].copy_from_slice(&self.ple_gv_n);
+        ple_st.ring_pos = (r0 + 1) % st_len;
+        Ok(())
+    }
+
+    pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let pos = self.pos;
+        if pos >= self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let vk = &model.vk;
+        let hs = cfg.hidden_size;
+        let hc = cfg.hc_count;
+        let hc_hs = cfg.hc_hidden_size();
+        let top_k = cfg.num_experts_per_tok;
+        let moe_inter = cfg.moe_intermediate_size as u32;
+
+        // 1. Token embedding -> repeat across 4 HC streams -> io_buf[0..hc_hs]
+        model.weights.lookup_row_f32("token_embd.weight", token_id as usize, &mut self.emb_tmp)?;
+        for s in 0..hc {
+            self.h_streams_host[s * hs..(s + 1) * hs].copy_from_slice(&self.emb_tmp);
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(self.h_streams_host.as_ptr() as *const u8, self.io_buf.mapped, hc_hs * 4);
+        }
+
+        let mut selected = [(0usize, 0.0f32); 16];
+        let mut exp_locs = [(0usize, 0usize); 16];
+        let mut stg_copies: Vec<(usize, usize, usize)> = Vec::with_capacity(top_k);
+        let mut trunk_already_run = false;
+
+        for l in 0..cfg.num_hidden_layers {
+            if !trunk_already_run {
+                if let Some(ple_w) = &model.ple_weights[l] {
+                    unsafe {
+                        ptr::copy_nonoverlapping(self.io_buf.mapped as *const f32, self.h_streams_host.as_mut_ptr(), hc_hs);
+                    }
+                    self.run_ple_layer(token_id, ple_w)?;
+                    unsafe {
+                        ptr::copy_nonoverlapping(self.h_streams_host.as_ptr() as *const u8, self.io_buf.mapped, hc_hs * 4);
+                    }
+                }
+                vk.begin_batch()?;
+                vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h_streams as usize * 4, hc_hs * 4);
+                vk.barrier();
+                self.record_layer_trunk(l, pos)?;
+                vk.submit_and_wait()?;
+            }
+
+            // Read back 256 router logits + 1 shared-expert gate scalar from io_buf
+            let (sh_scale, top_slice) = {
+                let r_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        (self.io_buf.mapped as *const f32).add(self.io_router_f32 as usize),
+                        cfg.num_experts,
+                    )
+                };
+                let sh_dot = unsafe {
+                    *(self.io_buf.mapped as *const f32).add(self.io_shdot_f32 as usize)
+                };
+                let max_r = r_slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut probs = [0.0f32; 256];
+                let mut sum_r = 0.0f32;
+                for (i, &v) in r_slice.iter().enumerate() {
+                    let e = (v - max_r).exp();
+                    probs[i] = e;
+                    sum_r += e;
+                }
+                let inv_r = 1.0 / sum_r;
+                for k in 0..top_k {
+                    selected[k] = (0, f32::NEG_INFINITY);
+                }
+                for (eid, &p_raw) in probs[..cfg.num_experts].iter().enumerate() {
+                    let p = p_raw * inv_r;
+                    if p > selected[top_k - 1].1 {
+                        let mut ins = top_k - 1;
+                        while ins > 0 && p > selected[ins - 1].1 {
+                            selected[ins] = selected[ins - 1];
+                            ins -= 1;
+                        }
+                        selected[ins] = (eid, p);
+                    }
+                }
+                let top_sum: f32 = selected[..top_k].iter().map(|&(_, w)| w).sum();
+                let inv_t = if top_sum > 0.0 { 1.0 / top_sum } else { 1.0 };
+                for pair in &mut selected[..top_k] {
+                    pair.1 *= inv_t;
+                }
+                (sigmoid(sh_dot), &selected[..top_k])
+            };
+
+            // Resolve Top-8 Q2_K experts in GPU LRU cache (0 uploads on hits!)
+            self.expert_cache.resolve(
+                &model.weights,
+                l,
+                &model.expert_names[l],
+                top_slice,
+                &mut exp_locs[..top_k],
+                &mut stg_copies,
+            )?;
+
+            // Record: upload any misses -> scale shared expert -> 8 Q2_K experts -> inject -> fuse next layer!
+            vk.begin_batch()?;
+            if !stg_copies.is_empty() {
+                let stride = self.expert_cache.slot_stride;
+                for &(soff, dst_slab, dst_off) in &stg_copies {
+                    vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
+                }
+                vk.barrier();
+            }
+
+            // Scale shared expert output by sh_scale
+            vk.dispatch(
+                &vk.p_act_mul,
+                &[&self.act_buf, &self.act_buf, &self.act_buf],
+                &ActMulPush { count: hs as u32, a_off: self.off_moe_acc, b_off: self.off_moe_acc, d_off: self.off_moe_acc, mode: 3, alpha: sh_scale },
+                (hs as u32 + 63) / 64, 1, 1,
+            )?;
+            vk.barrier();
+
+            // Run all 8 selected Q2_K / Q4_K experts directly on Vulkan GPU!
+            let en = &model.expert_names[l];
+            let gate_words = (en.gate_bytes / 4) as u32;
+            let up_words = (en.up_bytes / 4) as u32;
+            let p_gate = if en.gate_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
+            let p_up = if en.up_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
+            let p_down = if en.down_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
+
+            for k in 0..top_k {
+                let (slab_idx, byte_off) = exp_locs[k];
+                let w_k = top_slice[k].1;
+                let eslab = &self.expert_cache.slabs[slab_idx];
+                let base_w = (byte_off / 4) as u32;
+
+                vk.dispatch(
+                    p_gate,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2kGemvPush {
+                        rows: moe_inter, cols: hs as u32,
+                        w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate, alpha: 1.0,
+                    },
+                    moe_inter, 1, 1,
+                )?;
+                vk.dispatch(
+                    p_up,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2kGemvPush {
+                        rows: moe_inter, cols: hs as u32,
+                        w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up, alpha: 1.0,
+                    },
+                    moe_inter, 1, 1,
+                )?;
+                vk.barrier();
+                vk.dispatch(
+                    &vk.p_act_mul,
+                    &[&self.act_buf, &self.act_buf, &self.act_buf],
+                    &ActMulPush { count: moe_inter, a_off: self.off_exp_gate, b_off: self.off_exp_up, d_off: self.off_exp_act, mode: 0, alpha: 1.0 },
+                    (moe_inter + 63) / 64, 1, 1,
+                )?;
+                vk.barrier();
+                vk.dispatch(
+                    p_down,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2kGemvPush {
+                        rows: hs as u32, cols: moe_inter,
+                        w_word_off: base_w + gate_words + up_words, x_f32_off: self.off_exp_act, y_f32_off: self.off_exp_down, alpha: 1.0,
+                    },
+                    hs as u32, 1, 1,
+                )?;
+                vk.barrier();
+                vk.dispatch(
+                    &vk.p_hc_ops,
+                    &[&self.act_buf],
+                    &HcOpsPush {
+                        mode: 3, hs: hs as u32, hc: hc as u32, lr: 0,
+                        a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: 0, d_off: 0, alpha: w_k,
+                    },
+                    (hs as u32 + 63) / 64, 1, 1,
+                )?;
+                vk.barrier();
+            }
+
+            // Inject MoE output into 4 HC streams
+            vk.dispatch(
+                &vk.p_hc_ops,
+                &[&self.act_buf],
+                &HcOpsPush {
+                    mode: 2, hs: hs as u32, hc: hc as u32, lr: 0,
+                    a_off: self.off_h_streams, b_off: self.off_moe_acc, c_off: self.off_hc_inj, d_off: 0, alpha: 1.0,
+                },
+                (hc_hs as u32 + 63) / 64, 1, 1,
+            )?;
+            vk.barrier();
+
+            let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
+            if can_fuse_next {
+                self.record_layer_trunk(l + 1, pos)?;
+                trunk_already_run = true;
+            } else if l + 1 < cfg.num_hidden_layers {
+                // Copy h_streams out for Layer 1 PLE
+                vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
+                trunk_already_run = false;
+            } else if compute_logits {
+                // Fuse final output_hc collapse + lm_head right after Layer 39!
+                self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
+                vk.dispatch(
+                    &vk.p_q4_gemv,
+                    &[&model.lm_slab, &self.act_buf, &self.io_buf],
+                    &Q4GemvPush {
+                        rows: model.lm_head.rows, cols: model.lm_head.cols,
+                        qs_word_off: model.lm_head.qs_word_off, sc_word_off: model.lm_head.sc_word_off,
+                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_logits_f32,
+                        alpha: 1.0, add_to_y: 0,
+                    },
+                    (model.lm_head.rows + 3) / 4, 1, 1,
+                )?;
+                trunk_already_run = false;
+            }
+
+            vk.submit_and_wait()?;
+        }
+
+        self.pos += 1;
+        if compute_logits {
+            unsafe {
+                let src = (self.io_buf.mapped as *const f32).add(self.io_logits_f32 as usize);
+                ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Qwen4MoeVulkanSession {
+    fn drop(&mut self) {
+        let vk = &self.model.vk;
+        let z = || VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() };
+        let b1 = std::mem::replace(&mut self.state_buf, z());
+        let b2 = std::mem::replace(&mut self.act_buf, z());
+        let b3 = std::mem::replace(&mut self.io_buf, z());
+        if b1.buffer != 0 { vk.free_buffer(b1); }
+        if b2.buffer != 0 { vk.free_buffer(b2); }
+        if b3.buffer != 0 { vk.free_buffer(b3); }
+    }
+}

@@ -138,6 +138,9 @@ struct Qwen4MoeStepDesc {
     inter: u32,
     gate_bytes: u32,
     up_bytes: u32,
+    gate_is_q4k: u32,
+    up_is_q4k: u32,
+    down_is_q4k: u32,
     has_next_layer: u32,
     return_h_streams: u32,
     exp_dsp_va: [u32; 16],
@@ -171,9 +174,6 @@ struct ExpertLruCache {
     map: HashMap<u32, usize>,
     hand: usize,
     epoch: u64,
-    gate_bytes: usize,
-    up_bytes: usize,
-    down_bytes: usize,
     slot_stride: usize,
     pub hits: u64,
     pub misses: u64,
@@ -182,16 +182,8 @@ struct ExpertLruCache {
 unsafe impl Send for ExpertLruCache {}
 
 impl ExpertLruCache {
-    fn new(
-        rpc: Arc<FastRpc>,
-        dsp_handle: u64,
-        gate_bytes: usize,
-        up_bytes: usize,
-        down_bytes: usize,
-    ) -> Result<Self, String> {
-        // +128B tail zero-padding so HVX unaligned 128B loads at the final Q2_K block stay in-bounds,
-        // rounded to 4096B page boundary for clean per-slot FastRPC cache sync.
-        let slot_stride = align_up((gate_bytes + up_bytes + down_bytes + 128) as u64, 4096) as usize;
+    fn new(rpc: Arc<FastRpc>, dsp_handle: u64, max_expert_bytes: usize) -> Result<Self, String> {
+        let slot_stride = align_up((max_expert_bytes + 128) as u64, 4096) as usize;
         let slots_per_slab = EXPERT_CACHE_SLAB_BYTES / slot_stride;
         let slab_bytes = slots_per_slab * slot_stride;
 
@@ -271,9 +263,6 @@ impl ExpertLruCache {
             map: HashMap::with_capacity(cap * 2),
             hand: 0,
             epoch: 1,
-            gate_bytes,
-            up_bytes,
-            down_bytes,
             slot_stride,
             hits: 0,
             misses: 0,
@@ -343,21 +332,22 @@ impl ExpertLruCache {
 
             let dst_ptr = self.slots[slot_idx].ptr;
             let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, self.slot_stride) };
-            let g_off = 0;
-            let u_off = self.gate_bytes;
-            let d_off = u_off + self.up_bytes;
+            let g_len = en.gate_bytes;
+            let u_len = en.up_bytes;
+            let d_len = en.down_bytes;
+            let u_off = g_len;
+            let d_off = u_off + u_len;
 
             if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.gate, eid as usize)? {
-                dst[g_off..g_off + self.gate_bytes].copy_from_slice(&bytes[..self.gate_bytes]);
+                dst[0..g_len].copy_from_slice(&bytes[..g_len]);
             }
             if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.up, eid as usize)? {
-                dst[u_off..u_off + self.up_bytes].copy_from_slice(&bytes[..self.up_bytes]);
+                dst[u_off..u_off + u_len].copy_from_slice(&bytes[..u_len]);
             }
             if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.down, eid as usize)? {
-                dst[d_off..d_off + self.down_bytes].copy_from_slice(&bytes[..self.down_bytes]);
+                dst[d_off..d_off + d_len].copy_from_slice(&bytes[..d_len]);
             }
-            // Zero 128B HVX load padding tail
-            dst[d_off + self.down_bytes..d_off + self.down_bytes + 128].fill(0);
+            dst[d_off + d_len..d_off + d_len + 128].fill(0);
 
             self.slots[slot_idx].key = key;
             self.slots[slot_idx].used_bit = true;
@@ -394,6 +384,12 @@ struct ExpertNames {
     gate: String,
     up: String,
     down: String,
+    gate_is_q4k: bool,
+    up_is_q4k: bool,
+    down_is_q4k: bool,
+    gate_bytes: usize,
+    up_bytes: usize,
+    down_bytes: usize,
 }
 
 pub struct Qwen4MoeHexagonModel {
@@ -406,9 +402,7 @@ pub struct Qwen4MoeHexagonModel {
     slabs: Vec<Qwen4RpcSlab>,
     layer_descs: Vec<Qwen4LayerDesc>,
     expert_names: Vec<ExpertNames>,
-    expert_gate_bytes: usize,
-    expert_up_bytes: usize,
-    expert_down_bytes: usize,
+    max_expert_bytes: usize,
     ple_weights: Vec<Option<PleLayerWeights>>,
     output_hc_norm: Vec<f32>,
     output_hc_down: String,
@@ -435,21 +429,7 @@ impl Qwen4MoeHexagonModel {
         } else {
             "output.weight".to_string()
         };
-
-        // Verify experts are Q2_K for our native HVX Q2_K kernel
-        let (expert_gate_bytes, expert_up_bytes, expert_down_bytes) = {
-            let g0 = weights.expert_matrix("blk.0.ffn_gate_exps.weight", 0)?;
-            let u0 = weights.expert_matrix("blk.0.ffn_up_exps.weight", 0)?;
-            let d0 = weights.expert_matrix("blk.0.ffn_down_exps.weight", 0)?;
-            match (g0, u0, d0) {
-                (
-                    TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q2K, bytes: gb, .. },
-                    TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q2K, bytes: ub, .. },
-                    TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q2K, bytes: db, .. },
-                ) => (gb.len(), ub.len(), db.len()),
-                _ => return Err("Hexagon Qwen4 MoE currently requires Q2_K routed experts".into()),
-            }
-        };
+        let mut max_expert_bytes = 0usize;
 
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
         rpc.enable_unsigned_pd()?;
@@ -621,10 +601,31 @@ impl Qwen4MoeHexagonModel {
                 d.shexp_down_sc_off = d.shexp_down_qs_off + q4_g32_scales_offset(hs, sh_inter) as u32;
 
                 slab_descs.push(d);
+                let g_name = format!("{p}.ffn_gate_exps.weight");
+                let u_name = format!("{p}.ffn_up_exps.weight");
+                let d_name = format!("{p}.ffn_down_exps.weight");
+                let inspect_exp = |name: &str| -> Result<(bool, usize), String> {
+                    match weights.expert_matrix(name, 0)? {
+                        TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q2K, bytes, .. } => Ok((false, bytes.len())),
+                        TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q4K, bytes, .. } => Ok((true, bytes.len())),
+                        TensorView::Gguf { ggml_type, .. } => Err(format!("Hexagon Qwen4 MoE unsupported expert quant {ggml_type:?} in {name}")),
+                        _ => Err(format!("expected GGUF tensor for {name}")),
+                    }
+                };
+                let (gate_is_q4k, gate_bytes) = inspect_exp(&g_name)?;
+                let (up_is_q4k, up_bytes) = inspect_exp(&u_name)?;
+                let (down_is_q4k, down_bytes) = inspect_exp(&d_name)?;
+                max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
                 expert_names.push(ExpertNames {
-                    gate: format!("{p}.ffn_gate_exps.weight"),
-                    up: format!("{p}.ffn_up_exps.weight"),
-                    down: format!("{p}.ffn_down_exps.weight"),
+                    gate: g_name,
+                    up: u_name,
+                    down: d_name,
+                    gate_is_q4k,
+                    up_is_q4k,
+                    down_is_q4k,
+                    gate_bytes,
+                    up_bytes,
+                    down_bytes,
                 });
                 if cfg.has_ple(l) {
                     ple_weights.push(Some(PleLayerWeights {
@@ -762,9 +763,7 @@ impl Qwen4MoeHexagonModel {
             slabs,
             layer_descs,
             expert_names,
-            expert_gate_bytes,
-            expert_up_bytes,
-            expert_down_bytes,
+            max_expert_bytes,
             ple_weights,
             output_hc_norm,
             output_hc_down: "output_hc_down.weight".to_string(),
@@ -867,9 +866,7 @@ impl Qwen4MoeHexagonSession {
         let expert_cache = ExpertLruCache::new(
             Arc::clone(&model.rpc),
             model.dsp_handle,
-            model.expert_gate_bytes,
-            model.expert_up_bytes,
-            model.expert_down_bytes,
+            model.max_expert_bytes,
         )?;
 
         let ple_state = if !cfg.ple_layers.is_empty() {
@@ -1136,14 +1133,18 @@ impl Qwen4MoeHexagonSession {
                 self.invoke_layer_start(&model, l, pos, &mut route)?;
             }
 
-            // Resolve Layer l's Top-8 Q2_K experts into Hexagon static DSP VAs (copies ONLY cache misses!)
+            // Resolve Layer l's Top-8 Q2_K / Q4_K experts into Hexagon static DSP VAs
+            let en = &model.expert_names[l];
             let mut step = Qwen4MoeStepDesc {
                 top_k: top_k as u32,
                 hs: hs as u32,
                 hc: hc as u32,
                 inter: cfg.moe_intermediate_size as u32,
-                gate_bytes: model.expert_gate_bytes as u32,
-                up_bytes: model.expert_up_bytes as u32,
+                gate_bytes: en.gate_bytes as u32,
+                up_bytes: en.up_bytes as u32,
+                gate_is_q4k: en.gate_is_q4k as u32,
+                up_is_q4k: en.up_is_q4k as u32,
+                down_is_q4k: en.down_is_q4k as u32,
                 has_next_layer: 0,
                 return_h_streams: 0,
                 exp_dsp_va: [0; 16],

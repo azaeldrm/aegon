@@ -1,0 +1,225 @@
+//! Shared strongly-typed push-constant descriptors & slab builder for Vulkan compute pipelines.
+
+use aegon_core::format::{DATA_ALIGN, align_up};
+use aegon_core::quant::q4_g32_scales_offset;
+use aegon_core::weights::WeightSource;
+
+use crate::vk::{VkBuf, VkContext};
+
+#[repr(C)]
+pub struct Q4GemvPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub alpha: f32,
+    pub add_to_y: u32,
+}
+
+#[repr(C)]
+pub struct Q4GemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
+pub struct Q2kGemvPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub w_word_off: u32,
+    pub x_f32_off: u32,
+    pub y_f32_off: u32,
+    pub alpha: f32,
+}
+
+#[repr(C)]
+pub struct F32GemvPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub w_vec4_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+}
+
+#[repr(C)]
+pub struct RmsNormPush {
+    pub group_size: u32,
+    pub x_off: u32,
+    pub w_off: u32,
+    pub y_off: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+pub struct ActMulPush {
+    pub count: u32,
+    pub a_off: u32,
+    pub b_off: u32,
+    pub d_off: u32,
+    pub mode: u32,
+    pub alpha: f32,
+}
+
+#[repr(C)]
+pub struct AttnPush {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub kv_stride: u32,
+    pub kv_cap: u32,
+    pub is_sliding: u32,
+    pub start_pos: u32,
+    pub seq_len: u32,
+    pub q_off: u32,
+    pub k_off: u32,
+    pub v_off: u32,
+    pub gate_off: u32,
+    pub out_off: u32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+pub struct DeltaNetPush {
+    pub n_kh: u32,
+    pub n_vh: u32,
+    pub d_k: u32,
+    pub d_v: u32,
+    pub q_off: u32,
+    pub k_off: u32,
+    pub v_off: u32,
+    pub z_off: u32,
+    pub alpha_off: u32,
+    pub beta_off: u32,
+    pub ssm_a_off: u32,
+    pub dt_bias_off: u32,
+    pub ssm_norm_off: u32,
+    pub state_s_off: u32,
+    pub y_off: u32,
+    pub use_sigmoid_gate: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+pub struct ConvSiluPush {
+    pub qkv_dim: u32,
+    pub in_off: u32,
+    pub w_off: u32,
+    pub hist_off: u32,
+    pub out_off: u32,
+}
+
+#[repr(C)]
+pub struct QkNormRopePush {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub rope_angles: u32,
+    pub rope_pair_stride: u32,
+    pub rope_denom: u32,
+    pub q_in_off: u32,
+    pub k_in_off: u32,
+    pub v_in_off: u32,
+    pub q_out_off: u32,
+    pub gate_out_off: u32,
+    pub q_norm_off: u32,
+    pub k_norm_off: u32,
+    pub kv_k_off: u32,
+    pub kv_v_off: u32,
+    pub kv_slot: u32,
+    pub kv_stride: u32,
+    pub pos: u32,
+    pub rope_theta: f32,
+    pub eps: f32,
+    pub norm_v: u32,
+}
+
+#[repr(C)]
+pub struct HcOpsPush {
+    pub mode: u32,
+    pub hs: u32,
+    pub hc: u32,
+    pub lr: u32,
+    pub a_off: u32,
+    pub b_off: u32,
+    pub c_off: u32,
+    pub d_off: u32,
+    pub alpha: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Q4MatLoc {
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub rows: u32,
+    pub cols: u32,
+}
+
+/// Host staging builder that packs Q4_G32 matrices & F32 vectors into a single aligned byte slab,
+/// then uploads to a `DEVICE_LOCAL` Vulkan storage buffer.
+pub struct SlabBuilder {
+    pub data: Vec<u8>,
+}
+
+impl SlabBuilder {
+    pub fn new() -> Self {
+        Self { data: Vec::new() }
+    }
+
+    fn align_cursor(&mut self) {
+        let aligned = align_up(self.data.len() as u64, DATA_ALIGN) as usize;
+        self.data.resize(aligned, 0);
+    }
+
+    /// Pack a 2D weight matrix as Q4_G32 SoA and return its word offsets.
+    pub fn push_q4_matrix(&mut self, weights: &WeightSource, name: &str) -> Result<Q4MatLoc, String> {
+        self.align_cursor();
+        let start = self.data.len();
+        let sz = weights.q4_soa_size_bytes(name)?;
+        self.data.resize(start + sz, 0);
+        let (rows, cols) = weights.write_matrix_as_q4_soa(name, &mut self.data[start..start + sz])?;
+        let sc_off = start + q4_g32_scales_offset(rows, cols);
+        Ok(Q4MatLoc {
+            qs_word_off: (start / 4) as u32,
+            sc_word_off: (sc_off / 4) as u32,
+            rows: rows as u32,
+            cols: cols as u32,
+        })
+    }
+
+    /// Pack an F32 vector/matrix and return its `f32` element offset (`byte_off / 4`).
+    pub fn push_f32_vec(&mut self, weights: &WeightSource, name: &str) -> Result<u32, String> {
+        self.align_cursor();
+        let start = self.data.len();
+        let v = weights.read_f32_vec(name)?;
+        self.data.reserve(v.len() * 4);
+        for &x in &v {
+            self.data.extend_from_slice(&x.to_le_bytes());
+        }
+        Ok((start / 4) as u32)
+    }
+
+    /// Pack an already-in-memory F32 slice and return its `f32` element offset.
+    pub fn push_f32_slice(&mut self, slice: &[f32]) -> u32 {
+        self.align_cursor();
+        let start = self.data.len();
+        self.data.reserve(slice.len() * 4);
+        for &x in slice {
+            self.data.extend_from_slice(&x.to_le_bytes());
+        }
+        (start / 4) as u32
+    }
+
+    pub fn upload(mut self, vk: &VkContext) -> Result<VkBuf, String> {
+        let aligned = align_up(self.data.len() as u64, 256) as usize;
+        self.data.resize(aligned.max(256), 0);
+        vk.upload_device_buffer(&self.data)
+    }
+}

@@ -4,6 +4,7 @@ members = [
     "crates/aegon-core",
     "crates/aegon-cpu",
     "crates/aegon-hexagon",
+    "crates/aegon-vulkan",
     "crates/aegon-abi",
     "crates/aegon-probe",
 ]

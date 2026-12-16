@@ -1,0 +1,49 @@
+#version 450
+
+// RMSNorm & Grouped RMSNorm (1 workgroup per group; supports optional weights).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf  { float x_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer WSlab { float w_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint group_size;
+    uint x_off;
+    uint w_off;     // float index in slab; 0xFFFFFFFF = unit weights (no multiply)
+    uint y_off;
+    float eps;
+} pc;
+
+shared float s_sq[64];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint grp = gl_WorkGroupID.x;
+    uint n = pc.group_size;
+    uint xb = pc.x_off + grp * n;
+    uint yb = pc.y_off + grp * n;
+
+    float ss = 0.0;
+    for (uint i = lid; i < n; i += 64u) {
+        float v = x_in[xb + i];
+        ss += v * v;
+    }
+    s_sq[lid] = ss;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_sq[lid] += s_sq[lid + s];
+        barrier();
+    }
+    float inv = inversesqrt(s_sq[0] / float(n) + pc.eps);
+    if (pc.w_off == 0xFFFFFFFFu) {
+        for (uint i = lid; i < n; i += 64u) {
+            y_out[yb + i] = x_in[xb + i] * inv;
+        }
+    } else {
+        uint wb = pc.w_off + grp * n;
+        for (uint i = lid; i < n; i += 64u) {
+            y_out[yb + i] = x_in[xb + i] * inv * w_in[wb + i];
+        }
+    }
+}

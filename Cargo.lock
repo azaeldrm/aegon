@@ -9,6 +9,7 @@ dependencies = [
  "aegon-core",
  "aegon-cpu",
  "aegon-hexagon",
+ "aegon-vulkan",
 ]
 
 [[package]]
@@ -33,3 +34,11 @@ dependencies = [
 [[package]]
 name = "aegon-probe"
 version = "0.1.0"
+
+[[package]]
+name = "aegon-vulkan"
+version = "0.1.0"
+dependencies = [
+ "aegon-core",
+ "aegon-cpu",
+]

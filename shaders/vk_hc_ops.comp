@@ -1,0 +1,58 @@
+#version 450
+
+// Hyper-Connection + MoE reduction helpers on Vulkan GPU:
+// mode 0: hc_down_act[i] = silu(down_inj[i] / hc) (i < lr); inj[s] = 2*sigmoid(down_inj[lr+s] / hc) (s < hc)
+// mode 1: mixed_in[d] = (1/hc) * sum_s(sigmoid(hc_up[s*hs+d]) * hc_norm[s*hs+d])  (d < hs)
+// mode 2: h_streams[s*hs+d] += sublayer_out[d] * inj[s]                           (idx < hc*hs)
+// mode 3: dst[d] = dst[d] + alpha * src[d] (in-place accumulate for MoE experts!) (d < hs)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer ActBuf { float act[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint hs;
+    uint hc;
+    uint lr;
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    uint d_off;
+    float alpha;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float inv_hc = 1.0 / float(pc.hc);
+    if (pc.mode == 0u) {
+        if (i < pc.lr) {
+            float x = act[pc.a_off + i] * inv_hc;
+            float sig = 1.0 / (1.0 + exp(-clamp(x, -20.0, 20.0)));
+            act[pc.b_off + i] = x * sig;
+        } else if (i < pc.lr + pc.hc) {
+            uint s = i - pc.lr;
+            float x = act[pc.a_off + i] * inv_hc;
+            float sig = 1.0 / (1.0 + exp(-clamp(x, -20.0, 20.0)));
+            act[pc.c_off + s] = 2.0 * sig;
+        }
+    } else if (pc.mode == 1u) {
+        if (i >= pc.hs) return;
+        float acc = 0.0;
+        for (uint s = 0u; s < pc.hc; s++) {
+            uint off = s * pc.hs + i;
+            float u = act[pc.a_off + off];
+            float sig = 1.0 / (1.0 + exp(-clamp(u, -20.0, 20.0)));
+            acc += sig * act[pc.b_off + off];
+        }
+        act[pc.c_off + i] = acc * inv_hc;
+    } else if (pc.mode == 2u) {
+        uint total = pc.hc * pc.hs;
+        if (i >= total) return;
+        uint s = i / pc.hs;
+        uint d = i - s * pc.hs;
+        act[pc.a_off + i] += act[pc.b_off + d] * act[pc.c_off + s];
+    } else if (pc.mode == 3u) {
+        if (i >= pc.hs) return;
+        act[pc.a_off + i] += pc.alpha * act[pc.b_off + i];
+    }
+}

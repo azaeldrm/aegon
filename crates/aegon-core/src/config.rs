@@ -23,6 +23,11 @@ pub struct Qwen4MoeConfig {
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
     pub recurrent_layers: Vec<bool>,
+    // QSA Sparse Attention Indexer
+    pub indexer_n_heads: usize,
+    pub indexer_head_dim: usize,
+    pub indexer_budget: usize,
+    pub indexer_compress_ratio: usize,
     // Gated DeltaNet
     pub ssm_conv_kernel: usize,
     pub ssm_state_size: usize,

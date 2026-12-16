@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::gguf_quant::dot_gguf_row;
+use aegon_core::kv_cache::{PagedQ8KvCache, QsaIndexerState};
 use aegon_core::quant::quantize_act_q8_g32;
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};
@@ -89,6 +90,10 @@ enum LayerSpec {
         attn_o: String, // [4096 -> 2048]
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
+        idx_q_proj: String,
+        idx_k_proj: String,
+        idx_q_norm: Vec<f32>,
+        idx_k_norm: Vec<f32>,
     },
 }
 
@@ -172,6 +177,10 @@ impl Qwen4MoeCpuModel {
                     attn_o: format!("{p}.attn_output.weight"),
                     q_norm: weights.read_f32_vec(&format!("{p}.attn_q_norm.weight"))?,
                     k_norm: weights.read_f32_vec(&format!("{p}.attn_k_norm.weight"))?,
+                    idx_q_proj: format!("{p}.indexer.q_proj.weight"),
+                    idx_k_proj: format!("{p}.indexer.k_proj.weight"),
+                    idx_q_norm: weights.read_f32_vec(&format!("{p}.indexer.q_norm.weight"))?,
+                    idx_k_norm: weights.read_f32_vec(&format!("{p}.indexer.k_norm.weight"))?,
                 }
             };
 
@@ -219,15 +228,14 @@ struct DeltaNetState {
     s_mat: Vec<f32>,     // [n_v_heads * d_k * d_v]
 }
 
-struct FullKvCache {
-    kv_dim: usize,
-    k: Vec<f32>,
-    v: Vec<f32>,
+struct FullAttnState {
+    kv: PagedQ8KvCache,
+    indexer: QsaIndexerState,
 }
 
 enum LayerState {
     DeltaNet(DeltaNetState),
-    FullAttn(FullKvCache),
+    FullAttn(FullAttnState),
 }
 
 struct PleState {
@@ -391,6 +399,9 @@ pub struct Qwen4MoeCpuSession {
     shexp_down: Vec<f32>,    // [2048]
     expert_outs: Vec<f32>,   // [8 * 2048]
     scores: Vec<f32>,
+    qsa_q_buf: Vec<f32>,
+    qsa_k_buf: Vec<f32>,
+    qsa_indices: Vec<usize>,
     // Quantized activation scratch (covers up to 8192)
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
@@ -419,10 +430,14 @@ impl Qwen4MoeCpuSession {
                     s_mat: vec![0.0f32; cfg.ssm_num_v_heads * d_k * d_v],
                 }));
             } else {
-                states.push(LayerState::FullAttn(FullKvCache {
-                    kv_dim,
-                    k: vec![0.0f32; max_ctx * kv_dim],
-                    v: vec![0.0f32; max_ctx * kv_dim],
+                states.push(LayerState::FullAttn(FullAttnState {
+                    kv: PagedQ8KvCache::new(kv_dim, max_ctx),
+                    indexer: QsaIndexerState::new(
+                        cfg.indexer_n_heads,
+                        cfg.indexer_head_dim,
+                        cfg.indexer_compress_ratio,
+                        cfg.indexer_budget,
+                    ),
                 }));
             }
         }
@@ -483,7 +498,10 @@ impl Qwen4MoeCpuSession {
             shexp_up: vec![0.0f32; cfg.shared_expert_intermediate_size],
             shexp_down: vec![0.0f32; hs],
             expert_outs: vec![0.0f32; cfg.num_experts_per_tok * hs],
-            scores: vec![0.0f32; max_ctx],
+            scores: vec![0.0f32; cfg.indexer_budget + cfg.indexer_compress_ratio + 8],
+            qsa_q_buf: vec![0.0f32; cfg.indexer_n_heads * cfg.indexer_head_dim],
+            qsa_k_buf: vec![0.0f32; cfg.indexer_head_dim],
+            qsa_indices: Vec::with_capacity(cfg.indexer_budget + cfg.indexer_compress_ratio + 8),
             act_q: vec![0i8; max_act],
             act_sc: vec![0.0f32; max_act / 32],
             act_sum: vec![0i32; max_act / 32],
@@ -497,9 +515,15 @@ impl Qwen4MoeCpuSession {
     pub fn reset(&mut self) {
         self.pos = 0;
         for st in &mut self.states {
-            if let LayerState::DeltaNet(dn) = st {
-                dn.conv_hist.fill(0.0);
-                dn.s_mat.fill(0.0);
+            match st {
+                LayerState::DeltaNet(dn) => {
+                    dn.conv_hist.fill(0.0);
+                    dn.s_mat.fill(0.0);
+                }
+                LayerState::FullAttn(fa) => {
+                    fa.kv.reset();
+                    fa.indexer.reset();
+                }
             }
         }
         if let Some(ple) = &mut self.ple_state {
@@ -908,8 +932,12 @@ impl Qwen4MoeCpuSession {
                         attn_o,
                         q_norm,
                         k_norm,
+                        idx_q_proj,
+                        idx_k_proj,
+                        idx_q_norm,
+                        idx_k_norm,
                     },
-                    LayerState::FullAttn(kv),
+                    LayerState::FullAttn(fa),
                 ) => {
                     let hd = cfg.head_dim;
                     let n_heads = cfg.num_attention_heads;
@@ -935,6 +963,15 @@ impl Qwen4MoeCpuSession {
                         &mut self.v_buf,
                     );
 
+                    // Update QSA Indexer compressed key groups (always light; selects Top-2048 when seq_len > 2048!)
+                    let ik_v = model.weights.matrix(idx_k_proj)?;
+                    gemv_view_pool(
+                        &self.pool, ik_v, &self.mixed_in,
+                        &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
+                        &mut self.qsa_k_buf,
+                    );
+                    fa.indexer.push_key(pos, &self.qsa_k_buf, idx_k_norm, cfg.rotary_dim, &model.inv_freq, eps);
+
                     let mut tmp = [0.0f32; 256];
                     for head in 0..n_heads {
                         let base = head * hd * 2;
@@ -952,47 +989,56 @@ impl Qwen4MoeCpuSession {
                         self.k_buf[kh * hd..(kh + 1) * hd].copy_from_slice(&tmp[..hd]);
                     }
 
-                    // Store K/V into cache
-                    let k_dst = &mut kv.k[pos * kv.kv_dim..(pos + 1) * kv.kv_dim];
-                    let v_dst = &mut kv.v[pos * kv.kv_dim..(pos + 1) * kv.kv_dim];
-                    k_dst.copy_from_slice(&self.k_buf);
-                    v_dst.copy_from_slice(&self.v_buf);
+                    // Store K/V into lazily paged Q8_G32 KV cache (3.8x smaller than F32!)
+                    fa.kv.write(pos, &self.k_buf, &self.v_buf);
+
+                    let seq_len = pos + 1;
+                    if seq_len > cfg.indexer_budget {
+                        let iq_v = model.weights.matrix(idx_q_proj)?;
+                        gemv_view_pool(
+                            &self.pool, iq_v, &self.mixed_in,
+                            &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
+                            &mut self.qsa_q_buf,
+                        );
+                        let id = cfg.indexer_head_dim;
+                        for ih in 0..cfg.indexer_n_heads {
+                            let s = &mut self.qsa_q_buf[ih * id..(ih + 1) * id];
+                            rmsnorm(s, idx_q_norm, eps, &mut tmp[..id]);
+                            apply_partial_rope(&mut tmp[..id], cfg.rotary_dim, &self.cos_buf, &self.sin_buf);
+                            s.copy_from_slice(&tmp[..id]);
+                        }
+                    }
+                    fa.indexer.select_indices(seq_len, &self.qsa_q_buf, &mut self.qsa_indices);
 
                     let gqa_rep = n_heads / n_kv;
                     let scale = 1.0 / (hd as f32).sqrt();
-                    let seq_len = pos + 1;
+                    let n_sel = self.qsa_indices.len();
+                    if self.scores.len() < n_sel {
+                        self.scores.resize(n_sel, 0.0);
+                    }
                     self.attn_out.fill(0.0);
 
                     for head in 0..n_heads {
                         let kh = head / gqa_rep;
                         let qh = &self.q_buf[head * hd..(head + 1) * hd];
                         let mut max_s = f32::NEG_INFINITY;
-                        for t in 0..seq_len {
-                            let kt = &kv.k[t * kv.kv_dim + kh * hd..t * kv.kv_dim + (kh + 1) * hd];
-                            let mut dot = 0.0f32;
-                            for i in 0..hd {
-                                dot += qh[i] * kt[i];
-                            }
-                            let s = dot * scale;
-                            self.scores[t] = s;
+                        for (idx_i, &t) in self.qsa_indices.iter().enumerate() {
+                            let s = fa.kv.dot_k(t, kh, hd, qh) * scale;
+                            self.scores[idx_i] = s;
                             if s > max_s {
                                 max_s = s;
                             }
                         }
                         let mut sum_exp = 0.0f32;
-                        for t in 0..seq_len {
-                            let e = (self.scores[t] - max_s).exp();
-                            self.scores[t] = e;
+                        for idx_i in 0..n_sel {
+                            let e = (self.scores[idx_i] - max_s).exp();
+                            self.scores[idx_i] = e;
                             sum_exp += e;
                         }
                         let inv_sum = 1.0 / sum_exp;
                         let oh = &mut self.attn_out[head * hd..(head + 1) * hd];
-                        for t in 0..seq_len {
-                            let w = self.scores[t] * inv_sum;
-                            let vt = &kv.v[t * kv.kv_dim + kh * hd..t * kv.kv_dim + (kh + 1) * hd];
-                            for i in 0..hd {
-                                oh[i] += w * vt[i];
-                            }
+                        for (idx_i, &t) in self.qsa_indices.iter().enumerate() {
+                            fa.kv.accum_v(t, kh, hd, self.scores[idx_i] * inv_sum, oh);
                         }
                         let gh = &self.gate_attn[head * hd..(head + 1) * hd];
                         for i in 0..hd {

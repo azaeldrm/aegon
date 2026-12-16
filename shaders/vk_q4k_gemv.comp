@@ -1,0 +1,92 @@
+#version 450
+
+// Lossless native GGUF Q4_K GEMV (144 bytes = 36 uint32 per 256-weight superblock).
+// Powers mixed Q2_K/Q4_K MoE experts (e.g. Qwen4-35B-A3B-Q2_K ffn_down_exps) directly on Vulkan GPU.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { float x_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint w_word_off; // byte_off / 4
+    uint x_f32_off;
+    uint y_f32_off;
+    float alpha;
+} pc;
+
+shared float s_red[64];
+
+uint get_sc_byte(uint b, uint idx) {
+    // scales[0..12] live in slab[b + 1 .. b + 4]
+    return (slab[b + 1u + (idx >> 2)] >> ((idx & 3u) * 8u)) & 0xFFu;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    if (r >= pc.rows) return;
+
+    uint n_sb = pc.cols >> 8; // cols / 256
+    uint row_words = n_sb * 36u;
+    uint base_row = pc.w_word_off + r * row_words;
+
+    // 64 threads divide the (n_sb * 8) 32-element sub-blocks!
+    uint total_subs = n_sb * 8u;
+    float acc = 0.0;
+
+    for (uint sub = lid; sub < total_subs; sub += 64u) {
+        uint sb = sub >> 3;
+        uint j = sub & 7u; // 0..7 (group of 32 elements)
+        uint b = base_row + sb * 36u;
+
+        vec2 dd = unpackHalf2x16(slab[b]); // (d, dmin)
+        uint sc_u, mn_u;
+        if (j < 4u) {
+            sc_u = get_sc_byte(b, j) & 63u;
+            mn_u = get_sc_byte(b, j + 4u) & 63u;
+        } else {
+            uint b_j4 = get_sc_byte(b, j + 4u);
+            sc_u = (b_j4 & 0x0Fu) | ((get_sc_byte(b, j - 4u) >> 6u) << 4u);
+            mn_u = (b_j4 >> 4u)   | ((get_sc_byte(b, j) >> 6u) << 4u);
+        }
+        float d_sc = dd.x * float(sc_u);
+        float d_mn = dd.y * float(mn_u);
+
+        // c = j / 2 (chunk of 32 bytes = 8 uint32 words in qs); hi_nib = j & 1
+        uint c = j >> 1;
+        uint hi_nib = j & 1u;
+        uint q_word_base = b + 4u + c * 8u;
+        uint x_base = pc.x_f32_off + sb * 256u + j * 32u;
+
+        float dot_q = 0.0;
+        float sum_x = 0.0;
+        uint sh = hi_nib * 4u;
+        for (uint w = 0u; w < 8u; w++) {
+            uint qw = slab[q_word_base + w];
+            uint xb = x_base + w * 4u;
+            float x0 = x_in[xb + 0u];
+            float x1 = x_in[xb + 1u];
+            float x2 = x_in[xb + 2u];
+            float x3 = x_in[xb + 3u];
+            sum_x += x0 + x1 + x2 + x3;
+            dot_q += float((qw >> (0u  + sh)) & 0xFu) * x0
+                   + float((qw >> (8u  + sh)) & 0xFu) * x1
+                   + float((qw >> (16u + sh)) & 0xFu) * x2
+                   + float((qw >> (24u + sh)) & 0xFu) * x3;
+        }
+        acc += d_sc * dot_q - d_mn * sum_x;
+    }
+
+    s_red[lid] = acc;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_red[lid] += s_red[lid + s];
+        barrier();
+    }
+    if (lid == 0u) {
+        y_out[pc.y_f32_off + r] = s_red[0] * pc.alpha;
+    }
+}

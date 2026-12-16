@@ -224,6 +224,67 @@ pub fn dequantize_row_packed_q4_g32(row_bytes: &[u8], dst: &mut [f32]) {
     dequantize_row_q4_g32(qs_part, sc_part, dst);
 }
 
+/// `Q2_G32` symmetric 2.5 bpw SoA layout (44.4% smaller than `Q4_G32` for dense trunk / `lm_head`):
+/// - `qs`: `[rows, cols / 4]` bytes (128B aligned). Each 32-element group uses 8 bytes `b[0..8]`:
+///     - bits `[1:0]` = element `j` (`0..8`)
+///     - bits `[3:2]` = element `j + 8` (`8..16`)
+///     - bits `[5:4]` = element `j + 16` (`16..24`)
+///     - bits `[7:6]` = element `j + 24` (`24..32`)
+///   Value `u2 ∈ {0, 1, 2, 3}` decodes symmetrically as `(2 * u2 - 3) * (scale * 0.5) = (u2 - 1.5) * scale`.
+/// - `scales`: starts at `align_up(rows * cols / 4, 128)`, `[rows, cols / 32]` f16 LE.
+#[inline]
+pub fn q2_g32_scales_offset(rows: usize, cols: usize) -> usize {
+    align_up((rows * (cols / 4)) as u64, DATA_ALIGN) as usize
+}
+
+#[inline]
+pub fn q2_g32_total_bytes(rows: usize, cols: usize) -> usize {
+    let sc_off = q2_g32_scales_offset(rows, cols);
+    align_up((sc_off + rows * (cols / 32) * 2) as u64, DATA_ALIGN) as usize
+}
+
+pub fn quantize_row_q2_g32(row: &[f32], qs_dst: &mut [u8], sc_dst: &mut [u16]) {
+    let n_groups = row.len() / 32;
+    for g in 0..n_groups {
+        let blk = &row[g * 32..(g + 1) * 32];
+        let mut amax = 0.0f32;
+        for &v in blk {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        // Symmetric levels: {-1.5, -0.5, +0.5, +1.5} * scale => scale = amax / 1.5
+        let scale = if amax > 0.0 { amax / 1.5 } else { 0.0 };
+        let inv = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        sc_dst[g] = f32_to_f16(scale);
+        let qd = &mut qs_dst[g * 8..(g + 1) * 8];
+        for j in 0..8 {
+            let q0 = ((blk[j] * inv + 1.5).round().clamp(0.0, 3.0)) as u8;
+            let q1 = ((blk[j + 8] * inv + 1.5).round().clamp(0.0, 3.0)) as u8;
+            let q2 = ((blk[j + 16] * inv + 1.5).round().clamp(0.0, 3.0)) as u8;
+            let q3 = ((blk[j + 24] * inv + 1.5).round().clamp(0.0, 3.0)) as u8;
+            qd[j] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
+        }
+    }
+}
+
+pub fn dequantize_row_q2_g32(qs: &[u8], sc_bytes: &[u8], dst: &mut [f32]) {
+    let n_groups = dst.len() / 32;
+    for g in 0..n_groups {
+        let sc = f16_to_f32(u16::from_le_bytes([sc_bytes[g * 2], sc_bytes[g * 2 + 1]]));
+        let qb = &qs[g * 8..(g + 1) * 8];
+        let out = &mut dst[g * 32..(g + 1) * 32];
+        for j in 0..8 {
+            let b = qb[j];
+            out[j] = ((b & 3) as f32 - 1.5) * sc;
+            out[j + 8] = (((b >> 2) & 3) as f32 - 1.5) * sc;
+            out[j + 16] = (((b >> 4) & 3) as f32 - 1.5) * sc;
+            out[j + 24] = (((b >> 6) & 3) as f32 - 1.5) * sc;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +336,45 @@ mod tests {
         }
         assert!((acc - ref_deq).abs() < 1e-4, "acc={acc} ref_deq={ref_deq}");
         assert!((acc - exact).abs() < 0.6, "acc={acc} exact={exact}");
+    }
+
+    #[test]
+    fn q2_g32_dot_accuracy() {
+        let n = 512;
+        let w: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.13).sin()) * 0.4).collect();
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.29).cos()) * 1.1).collect();
+        let mut qs = vec![0u8; n / 4];
+        let mut sc = vec![0u16; n / 32];
+        quantize_row_q2_g32(&w, &mut qs, &mut sc);
+        let sc_bytes: Vec<u8> = sc.iter().flat_map(|h| h.to_le_bytes()).collect();
+
+        let mut xq = vec![0i8; n];
+        let mut xsc = vec![0.0f32; n / 32];
+        let mut xsum = vec![0i32; n / 32];
+        quantize_act_q8_g32(&x, &mut xq, &mut xsc, &mut xsum);
+
+        let mut acc = 0.0f32;
+        for g in 0..(n / 32) {
+            let wsc = f16_to_f32(sc[g]);
+            let mut dot_u2 = 0i32;
+            for j in 0..8 {
+                let b = qs[g * 8 + j];
+                dot_u2 += ((b & 3) as i32) * (xq[g * 32 + j] as i32)
+                    + (((b >> 2) & 3) as i32) * (xq[g * 32 + j + 8] as i32)
+                    + (((b >> 4) & 3) as i32) * (xq[g * 32 + j + 16] as i32)
+                    + (((b >> 6) & 3) as i32) * (xq[g * 32 + j + 24] as i32);
+            }
+            acc += (dot_u2 as f32 - 1.5 * xsum[g] as f32) * wsc * xsc[g];
+        }
+
+        let mut w_deq = vec![0.0f32; n];
+        dequantize_row_q2_g32(&qs, &sc_bytes, &mut w_deq);
+        let mut ref_deq = 0.0f32;
+        for g in 0..(n / 32) {
+            for j in 0..32 {
+                ref_deq += w_deq[g * 32 + j] * (xq[g * 32 + j] as f32 * xsc[g]);
+            }
+        }
+        assert!((acc - ref_deq).abs() < 1e-4, "acc={acc} ref_deq={ref_deq}");
     }
 }

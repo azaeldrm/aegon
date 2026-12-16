@@ -1,0 +1,8 @@
+[package]
+name = "aegon-vulkan"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aegon-core = { path = "../aegon-core" }
+aegon-cpu = { path = "../aegon-cpu" }

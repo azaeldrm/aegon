@@ -13,8 +13,9 @@ Standalone, zero-SDK, bare-metal on-edge LLM inference engine written in Rust + 
 ## Workspace Layout
 - `crates/aegon-core`: Native GGUF v2/v3 parser & block kernels, `.aegon` v1 container & streaming packer (`aegon_pack`), `Q4_G32` SoA quantization, Gemma 4 config, BPE tokenizer (`AEGTOK1` & GGUF), sampler.
 - `crates/aegon-cpu`: Persistent thread-pool CPU backend (bit-exact reference oracle + ARM64 `dotprod`/`fp16` fast path).
-- `crates/aegon-hexagon`: Zero-SDK FastRPC host + 6-slab persistent 4-HVX / 8 MB VTCM Hexagon v75 runtime.
-- `dsp/aegon_dsp`: Bare-metal Hexagon v75 C kernels (4 persistent HVX threads, 8 MB VTCM scratchpad, `HAP_power_set` Turbo/bus voting, multi-layer slab execution).
+- `crates/aegon-hexagon`: Zero-SDK FastRPC host + persistent 4-HVX / 8 MB VTCM Hexagon v75 runtime (Gemma 4, Qwen3.5, and 100%-Hexagon Qwen4-35B-A3B mixed `Q2_K`/`Q4_K` MoE + LRU cache).
+- `crates/aegon-vulkan`: Zero-SDK `dlopen("libvulkan.so")` Vulkan 1.1 Compute runtime + 12 `spirv-val`-verified SPIR-V shaders (Adreno 750, MediaTek Mali-G710, and desktop GPUs) supporting Gemma 4, Qwen3.5 (with batched multi-token prefill), and Qwen4-35B-A3B MoE.
+- `dsp/aegon_dsp`: Bare-metal Hexagon v75 C kernels (4 persistent HVX threads, 8 MB VTCM, `Q4_G32`/`Q2_G32`/`Q2_K`/`Q4_K`, 4-token batched prefill GEMM, fused MoE + DeltaNet/GQA).
 - `crates/aegon-abi`: Stable C ABI (`libaegon.so`) and `aegon-cli`.
 - `crates/aegon-probe`: Milestone 0 hardware capability & ceiling probes (Hexagon, Vulkan, CPU, Android APK sandbox).
 - `bindings/expo-aegon`: Standalone Android / Expo native module (TypeScript + Kotlin + JNI) bundling `libaegon.so` + `assets/dsp/libaegon_dsp_skel.so` with zero vendor SDK artifacts.
@@ -39,7 +40,14 @@ All models below run **directly from Unsloth HuggingFace `.gguf` files** with ze
 | `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`16.14 tok/s`** | **`12.43 tok/s`** (42-tok) | `5.48 tok/s` |
 | `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`7.49 tok/s`** | **`6.55 tok/s`** (47-tok) | `3.76 tok/s` |
 | `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`10.24 tok/s`** | **`5.86 tok/s`** (`~6.45` steady) | `4.42 tok/s` |
-| `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE | *Built (100% Hexagon v75 Q2_K + LRU)* | *Verified coherent on host CPU (`5.0–5.5 tok/s`); S24U bench pending* | — |
+| `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + Paged `Q8_G32` KV | *Built (100% Hexagon v75 mixed `Q2_K`/`Q4_K` + LRU; S24U bench pending)* | *Verified coherent on host CPU (`5.0–5.5 tok/s`) & hardware Vulkan GPU (`4.92 tok/s`)* | — |
+
+### Milestone 2 — Zero-SDK Vulkan 1.1 Compute Verified Live (12 `spirv-val`-Verified Shaders)
+Tested end-to-end on hardware Vulkan GPU (`--backend vulkan`, same SPIR-V shaders targeting Adreno 750 & MediaTek Mali-G710):
+- **`Qwen3.5-2B-Q4_K_M.gguf`**: Batched `vk_q4_gemm` prefill **`72.97 tok/s`** (**3.53×** faster than 1-by-1 `20.66 tok/s`), decode **`13.50 tok/s`**, coherent output.
+- **`gemma-4-E4B-it-Q4_K_M.gguf`**: Single-command-buffer 42L SWA+Full + KV-sharing + PLE + GeGLU (`8.62 tok/s` prefill, `4.44 tok/s` decode), exact output.
+- **`Qwen4-35B-A3B-Q2_K` (3-shard, 26.1 GB)**: Mixed `Q2_K`/`Q4_K` GPU-resident LRU expert cache (`5.34 tok/s` prefill, `4.92 tok/s` decode), exact output.
+- **Auto backend routing**: `Hexagon NPU → Vulkan GPU → CPU oracle`.
 
 - **Milestone 0 (Hardware Probes & APK Sandbox Gate)**:
   - Verified unsigned CDSP PD execution from both `adb shell` and an unprivileged retail Android APK (`u:r:untrusted_app_34:s0`): 4× 128B HVX, 8 MB VTCM (`318.14 GB/s` 4T), Turbo clock `1939 MHz`, `RPC_POLL_QOS` RTT `62 µs`, Adreno 750 Vulkan 1.3 (`55.6 GB/s`, `1.78 TFLOP/s` FP32), ARM64 `i8mm` (`1.49 TOPS`).

@@ -1,0 +1,99 @@
+#version 450
+
+// Batched multi-token Q4_G32 SoA GEMM for fast prompt prefill:
+// Y[t, r] = dot(W_q4_g32[r, 0..cols], X[t, 0..cols]) for t in 0..batch_tokens.
+// Workgroup (64 threads) processes 1 row x up to 4 tokens per tile (4x weight reuse in registers!).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride; // output stride per token (usually rows)
+} pc;
+
+shared float s_acc[4][64];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    uint t_base = gl_WorkGroupID.y * 4u;
+    if (r >= pc.rows || t_base >= pc.batch) return;
+
+    uint n_groups = pc.cols >> 5;
+    uint row_q_words = pc.cols >> 3;
+    uint x_tok_vec4 = pc.cols >> 2;
+    uint t_cnt = min(4u, pc.batch - t_base);
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+    for (uint g = lid; g < n_groups; g += 64u) {
+        uint qb = pc.qs_word_off + r * row_q_words + (g << 2);
+        uint w0 = slab[qb + 0u];
+        uint w1 = slab[qb + 1u];
+        uint w2 = slab[qb + 2u];
+        uint w3 = slab[qb + 3u];
+
+        uint sh_idx = r * n_groups + g;
+        vec2 s_pair = unpackHalf2x16(slab[pc.sc_word_off + (sh_idx >> 1)]);
+        float sc = ((sh_idx & 1u) == 0u) ? s_pair.x : s_pair.y;
+
+        vec4 lo0 = vec4(float(int(w0 & 0xFu) - 8), float(int((w0 >> 8u) & 0xFu) - 8),
+                        float(int((w0 >> 16u) & 0xFu) - 8), float(int((w0 >> 24u) & 0xFu) - 8));
+        vec4 hi0 = vec4(float(int((w0 >> 4u) & 0xFu) - 8), float(int((w0 >> 12u) & 0xFu) - 8),
+                        float(int((w0 >> 20u) & 0xFu) - 8), float(int((w0 >> 28u) & 0xFu) - 8));
+        vec4 lo1 = vec4(float(int(w1 & 0xFu) - 8), float(int((w1 >> 8u) & 0xFu) - 8),
+                        float(int((w1 >> 16u) & 0xFu) - 8), float(int((w1 >> 24u) & 0xFu) - 8));
+        vec4 hi1 = vec4(float(int((w1 >> 4u) & 0xFu) - 8), float(int((w1 >> 12u) & 0xFu) - 8),
+                        float(int((w1 >> 20u) & 0xFu) - 8), float(int((w1 >> 28u) & 0xFu) - 8));
+        vec4 lo2 = vec4(float(int(w2 & 0xFu) - 8), float(int((w2 >> 8u) & 0xFu) - 8),
+                        float(int((w2 >> 16u) & 0xFu) - 8), float(int((w2 >> 24u) & 0xFu) - 8));
+        vec4 hi2 = vec4(float(int((w2 >> 4u) & 0xFu) - 8), float(int((w2 >> 12u) & 0xFu) - 8),
+                        float(int((w2 >> 20u) & 0xFu) - 8), float(int((w2 >> 28u) & 0xFu) - 8));
+        vec4 lo3 = vec4(float(int(w3 & 0xFu) - 8), float(int((w3 >> 8u) & 0xFu) - 8),
+                        float(int((w3 >> 16u) & 0xFu) - 8), float(int((w3 >> 24u) & 0xFu) - 8));
+        vec4 hi3 = vec4(float(int((w3 >> 4u) & 0xFu) - 8), float(int((w3 >> 12u) & 0xFu) - 8),
+                        float(int((w3 >> 20u) & 0xFu) - 8), float(int((w3 >> 28u) & 0xFu) - 8));
+
+        for (uint ti = 0u; ti < t_cnt; ti++) {
+            uint xb = pc.x_vec4_off + (t_base + ti) * x_tok_vec4 + (g << 3);
+            float d = dot(lo0, x_vec[xb + 0u]) + dot(hi0, x_vec[xb + 4u])
+                    + dot(lo1, x_vec[xb + 1u]) + dot(hi1, x_vec[xb + 5u])
+                    + dot(lo2, x_vec[xb + 2u]) + dot(hi2, x_vec[xb + 6u])
+                    + dot(lo3, x_vec[xb + 3u]) + dot(hi3, x_vec[xb + 7u]);
+            float c = d * sc;
+            if (ti == 0u) a0 += c;
+            else if (ti == 1u) a1 += c;
+            else if (ti == 2u) a2 += c;
+            else a3 += c;
+        }
+    }
+
+    s_acc[0][lid] = a0;
+    s_acc[1][lid] = a1;
+    s_acc[2][lid] = a2;
+    s_acc[3][lid] = a3;
+    barrier();
+
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+            s_acc[0][lid] += s_acc[0][lid + s];
+            s_acc[1][lid] += s_acc[1][lid + s];
+            s_acc[2][lid] += s_acc[2][lid + s];
+            s_acc[3][lid] += s_acc[3][lid + s];
+        }
+        barrier();
+    }
+
+    if (lid < t_cnt) {
+        y_out[pc.y_f32_off + (t_base + lid) * pc.y_row_stride + r] = s_acc[lid][0];
+    }
+}
