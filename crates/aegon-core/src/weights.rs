@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config};
+use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config, Qwen4MoeConfig};
 use crate::format::{AEGON_MAGIC, AegonFile};
 use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
@@ -52,6 +52,7 @@ impl WeightSource {
             Self::Aegon(_) => ModelArch::Gemma4,
             Self::Gguf(g) => match g.arch() {
                 Some("qwen35") => ModelArch::Qwen35,
+                Some("qwen4exp") | Some("qwen4_moe") => ModelArch::Qwen4Moe,
                 _ => ModelArch::Gemma4,
             },
         }
@@ -75,6 +76,13 @@ impl WeightSource {
         match self {
             Self::Gguf(g) => qwen35_config_from_gguf(g),
             Self::Aegon(_) => Err("Qwen3.5 requires native .gguf".into()),
+        }
+    }
+
+    pub fn load_qwen4_moe_config(&self) -> Result<Qwen4MoeConfig, String> {
+        match self {
+            Self::Gguf(g) => qwen4_moe_config_from_gguf(g),
+            Self::Aegon(_) => Err("Qwen4 MoE requires native .gguf".into()),
         }
     }
 
@@ -174,6 +182,36 @@ impl WeightSource {
                     cols,
                 })
             }
+        }
+    }
+
+    /// Zero-copy 2D `[rows, cols]` slice of a 3D MoE expert tensor `[cols, rows, num_experts]`.
+    pub fn expert_matrix(&self, gguf_name: &str, expert_idx: usize) -> Result<TensorView<'_>, String> {
+        match self {
+            Self::Gguf(g) => {
+                let (info, bytes) = g.tensor(gguf_name)?;
+                if info.dims.len() < 3 {
+                    return Err(format!("GGUF tensor '{gguf_name}' expected 3D, got {:?}", info.dims));
+                }
+                let cols = info.dims[0] as usize;
+                let rows = info.dims[1] as usize;
+                let num_experts = info.dims[2] as usize;
+                if expert_idx >= num_experts {
+                    return Err(format!(
+                        "expert_idx {expert_idx} out of range for '{gguf_name}' ({num_experts})"
+                    ));
+                }
+                let exp_bytes = rows * info.ggml_type.row_bytes(cols)?;
+                let start = expert_idx * exp_bytes;
+                let end = start + exp_bytes;
+                Ok(TensorView::Gguf {
+                    ggml_type: info.ggml_type,
+                    bytes: &bytes[start..end],
+                    rows,
+                    cols,
+                })
+            }
+            Self::Aegon(_) => Err(format!("3D expert tensors unsupported in .aegon ('{gguf_name}')")),
         }
     }
 
@@ -454,6 +492,111 @@ fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
         ssm_num_k_heads,
         ssm_num_v_heads,
         ssm_inner_size,
+        tie_word_embeddings,
+        eos_token_ids,
+    })
+}
+
+fn qwen4_moe_config_from_gguf(g: &GgufFile) -> Result<Qwen4MoeConfig, String> {
+    let get_u = |k: &str, def: usize| -> usize {
+        g.meta(k).and_then(GgufValue::as_u64).map(|v| v as usize).unwrap_or(def)
+    };
+    let get_f = |k: &str, def: f32| -> f32 {
+        g.meta(k).and_then(GgufValue::as_f32).unwrap_or(def)
+    };
+
+    let (emb_info, _) = g.tensor("token_embd.weight")?;
+    let hidden_size = get_u("qwen4exp.embedding_length", emb_info.dims[0] as usize);
+    let vocab_size = emb_info.dims[1] as usize;
+    let num_hidden_layers = get_u("qwen4exp.block_count", 40);
+    let hc_count = get_u("qwen4exp.hyper_connection.count", 4);
+    let hc_lowrank = get_u("qwen4exp.hyper_connection.low_rank", 256);
+
+    let num_attention_heads = get_u("qwen4exp.attention.head_count", 16);
+    let num_key_value_heads = get_u("qwen4exp.attention.head_count_kv", 2);
+    let head_dim = get_u("qwen4exp.attention.key_length", 256);
+    let rotary_dim = get_u("qwen4exp.rope.dimension_count", 64);
+    let rope_theta = get_f("qwen4exp.rope.freq_base", 10_000_000.0);
+    let rms_norm_eps = get_f("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+
+    let recurrent_layers = g
+        .meta_bool_array("qwen4exp.attention.recurrent_layers")
+        .unwrap_or_else(|| {
+            let interval = get_u("qwen4exp.full_attention_interval", 4);
+            (0..num_hidden_layers).map(|i| (i + 1) % interval != 0).collect()
+        });
+
+    let ssm_conv_kernel = get_u("qwen4exp.ssm.conv_kernel", 4);
+    let ssm_state_size = get_u("qwen4exp.ssm.state_size", 128);
+    let ssm_num_k_heads = get_u("qwen4exp.ssm.group_count", 16);
+    let ssm_num_v_heads = get_u("qwen4exp.ssm.time_step_rank", 32);
+    let ssm_inner_size = get_u("qwen4exp.ssm.inner_size", 4096);
+
+    let num_experts = get_u("qwen4exp.expert_count", 256);
+    let num_experts_per_tok = get_u("qwen4exp.expert_used_count", 8);
+    let moe_intermediate_size = get_u("qwen4exp.expert_feed_forward_length", 512);
+    let shared_expert_intermediate_size = get_u("qwen4exp.expert_shared_feed_forward_length", 512);
+
+    let ple_layers: Vec<usize> = g
+        .meta_u64_array("qwen4exp.ple.layers")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|v| v as usize)
+        .collect();
+    let ple_ngram_size = get_u("qwen4exp.ple.ngram_size", 3);
+    let ple_heads_per_ngram = get_u("qwen4exp.ple.heads_per_ngram", 8);
+    let ple_head_dim = get_u("qwen4exp.embedding_length_per_layer_input", 128);
+    let ple_conv_kernel = get_u("qwen4exp.ple.conv_kernel", 4);
+    let ple_eos_token_id = get_u("qwen4exp.ple.eos_token_id", 248044) as u32;
+    let ple_layer_multipliers = g.meta_u64_array("qwen4exp.ple.layer_multipliers").unwrap_or_default();
+    let ple_head_offsets = g.meta_u64_array("qwen4exp.ple.head_offsets").unwrap_or_default();
+    let ple_head_vocab_sizes = g.meta_u64_array("qwen4exp.ple.head_vocab_sizes").unwrap_or_default();
+
+    let tie_word_embeddings = !g.has_tensor("output.weight");
+    let eos_primary = get_u("tokenizer.ggml.eos_token_id", 248046) as u32;
+    let mut eos_token_ids = vec![eos_primary];
+    if let Some(tokens) = g.meta_string_array("tokenizer.ggml.tokens") {
+        for sp in ["<|im_end|>", "<|endoftext|>"] {
+            if let Some(id) = tokens.iter().position(|t| t == sp) {
+                let id = id as u32;
+                if !eos_token_ids.contains(&id) {
+                    eos_token_ids.push(id);
+                }
+            }
+        }
+    }
+
+    Ok(Qwen4MoeConfig {
+        vocab_size,
+        hidden_size,
+        num_hidden_layers,
+        hc_count,
+        hc_lowrank,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim,
+        rope_theta,
+        rms_norm_eps,
+        recurrent_layers,
+        ssm_conv_kernel,
+        ssm_state_size,
+        ssm_num_k_heads,
+        ssm_num_v_heads,
+        ssm_inner_size,
+        num_experts,
+        num_experts_per_tok,
+        moe_intermediate_size,
+        shared_expert_intermediate_size,
+        ple_layers,
+        ple_ngram_size,
+        ple_heads_per_ngram,
+        ple_head_dim,
+        ple_conv_kernel,
+        ple_eos_token_id,
+        ple_layer_multipliers,
+        ple_head_offsets,
+        ple_head_vocab_sizes,
         tie_word_embeddings,
         eos_token_ids,
     })

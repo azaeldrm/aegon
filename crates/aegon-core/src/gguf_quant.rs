@@ -332,6 +332,75 @@ unsafe fn dot_q4k_aarch64_dotprod(row_bytes: &[u8], xq: &[i8], xsc: &[f32], xsum
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
+unsafe fn dot_q8_0_aarch64_dotprod(row_bytes: &[u8], xq: &[i8], xsc: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let z32 = vdupq_n_s32(0);
+    let mut acc = 0.0f32;
+    for (g, blk) in row_bytes.chunks_exact(34).enumerate() {
+        let d = rd_f16(blk, 0);
+        let q_ptr = blk.as_ptr().wrapping_add(2) as *const i8;
+        let x_ptr = xq.as_ptr().wrapping_add(g * 32);
+        let q0 = unsafe { vld1q_s8(q_ptr) };
+        let q1 = unsafe { vld1q_s8(q_ptr.wrapping_add(16)) };
+        let x0 = unsafe { vld1q_s8(x_ptr) };
+        let x1 = unsafe { vld1q_s8(x_ptr.wrapping_add(16)) };
+        let dot = vaddvq_s32(vdotq_s32(vdotq_s32(z32, q0, x0), q1, x1));
+        acc += (dot as f32) * (d * xsc[g]);
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn dot_q2k_aarch64_dotprod(row_bytes: &[u8], xq: &[i8], xsc: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let mask_03 = vdupq_n_u8(0x03);
+    let z32 = vdupq_n_s32(0);
+    let mut acc = 0.0f32;
+
+    for (b, blk) in row_bytes.chunks_exact(84).enumerate() {
+        let scales = &blk[0..16];
+        let qs_ptr = blk.as_ptr().wrapping_add(16);
+        let d = rd_f16(blk, 80);
+        let dmin = rd_f16(blk, 82);
+        let g_base = b * 8;
+        let mut is = 0usize;
+
+        for n in 0..2 {
+            let q_ptr = qs_ptr.wrapping_add(n * 32);
+            let mut q_lo = unsafe { vld1q_u8(q_ptr) };
+            let mut q_hi = unsafe { vld1q_u8(q_ptr.wrapping_add(16)) };
+            for j in 0..4 {
+                let g = g_base + n * 4 + j;
+                let x_ptr = xq.as_ptr().wrapping_add(g * 32);
+                let x0 = unsafe { vld1q_s8(x_ptr) };
+                let x1 = unsafe { vld1q_s8(x_ptr.wrapping_add(16)) };
+
+                let w0 = vreinterpretq_s8_u8(vandq_u8(q_lo, mask_03));
+                let w1 = vreinterpretq_s8_u8(vandq_u8(q_hi, mask_03));
+                let dot0 = vaddvq_s32(vdotq_s32(z32, w0, x0));
+                let dot1 = vaddvq_s32(vdotq_s32(z32, w1, x1));
+                let sum0 = vaddlvq_s8(x0) as i32;
+                let sum1 = vaddlvq_s8(x1) as i32;
+
+                let s0 = scales[is];
+                let s1 = scales[is + 1];
+                is += 2;
+
+                let term0 = d * (s0 & 0x0f) as f32 * dot0 as f32 - dmin * (s0 >> 4) as f32 * sum0 as f32;
+                let term1 = d * (s1 & 0x0f) as f32 * dot1 as f32 - dmin * (s1 >> 4) as f32 * sum1 as f32;
+                acc += (term0 + term1) * xsc[g];
+
+                q_lo = vshrq_n_u8::<2>(q_lo);
+                q_hi = vshrq_n_u8::<2>(q_hi);
+            }
+        }
+    }
+    acc
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
 unsafe fn dot_q6k_aarch64_dotprod(row_bytes: &[u8], xq: &[i8], xsc: &[f32]) -> f32 {
     use core::arch::aarch64::*;
     let mask_0f = vdupq_n_u8(0x0f);
@@ -549,6 +618,12 @@ pub fn dot_gguf_row(
             acc
         }
         GgmlType::Q8_0 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    return unsafe { dot_q8_0_aarch64_dotprod(row_bytes, xq, xsc) };
+                }
+            }
             let mut acc = 0.0f32;
             for (g, blk) in row_bytes.chunks_exact(34).enumerate() {
                 let d = rd_f16(blk, 0);
@@ -559,6 +634,52 @@ pub fn dot_gguf_row(
                     dot += ((q[j] as i8) as i32) * (xv[j] as i32);
                 }
                 acc += (dot as f32) * (d * xsc[g]);
+            }
+            acc
+        }
+        GgmlType::Q2K => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    return unsafe { dot_q2k_aarch64_dotprod(row_bytes, xq, xsc) };
+                }
+            }
+            let mut acc = 0.0f32;
+            for (b, blk) in row_bytes.chunks_exact(84).enumerate() {
+                let scales = &blk[0..16];
+                let qs = &blk[16..80];
+                let d = rd_f16(blk, 80);
+                let dmin = rd_f16(blk, 82);
+                let g_base = b * 8;
+                let mut is = 0usize;
+                for n in 0..2 {
+                    let q = &qs[n * 32..(n + 1) * 32];
+                    let mut shift = 0u32;
+                    for j in 0..4 {
+                        let g = g_base + n * 4 + j;
+                        let xv0 = &xq[g * 32..g * 32 + 16];
+                        let xv1 = &xq[g * 32 + 16..g * 32 + 32];
+                        let mut dot0 = 0i32;
+                        let mut sum0 = 0i32;
+                        let mut dot1 = 0i32;
+                        let mut sum1 = 0i32;
+                        for l in 0..16 {
+                            let x0 = xv0[l] as i32;
+                            let x1 = xv1[l] as i32;
+                            dot0 += (((q[l] >> shift) & 3) as i32) * x0;
+                            sum0 += x0;
+                            dot1 += (((q[l + 16] >> shift) & 3) as i32) * x1;
+                            sum1 += x1;
+                        }
+                        let s0 = scales[is];
+                        let s1 = scales[is + 1];
+                        is += 2;
+                        let t0 = d * (s0 & 0x0f) as f32 * dot0 as f32 - dmin * (s0 >> 4) as f32 * sum0 as f32;
+                        let t1 = d * (s1 & 0x0f) as f32 * dot1 as f32 - dmin * (s1 >> 4) as f32 * sum1 as f32;
+                        acc += (t0 + t1) * xsc[g];
+                        shift += 2;
+                    }
+                }
             }
             acc
         }

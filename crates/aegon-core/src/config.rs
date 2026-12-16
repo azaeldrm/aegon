@@ -6,6 +6,78 @@ use crate::json::parse_json;
 pub enum ModelArch {
     Gemma4,
     Qwen35,
+    Qwen4Moe,
+}
+
+#[derive(Debug, Clone)]
+pub struct Qwen4MoeConfig {
+    pub vocab_size: usize,
+    pub hidden_size: usize,
+    pub num_hidden_layers: usize,
+    pub hc_count: usize,
+    pub hc_lowrank: usize,
+    pub num_attention_heads: usize,
+    pub num_key_value_heads: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub recurrent_layers: Vec<bool>,
+    // Gated DeltaNet
+    pub ssm_conv_kernel: usize,
+    pub ssm_state_size: usize,
+    pub ssm_num_k_heads: usize,
+    pub ssm_num_v_heads: usize,
+    pub ssm_inner_size: usize,
+    // MoE
+    pub num_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub moe_intermediate_size: usize,
+    pub shared_expert_intermediate_size: usize,
+    // 20B Engram PLE
+    pub ple_layers: Vec<usize>,
+    pub ple_ngram_size: usize,
+    pub ple_heads_per_ngram: usize,
+    pub ple_head_dim: usize,
+    pub ple_conv_kernel: usize,
+    pub ple_eos_token_id: u32,
+    pub ple_layer_multipliers: Vec<u64>,
+    pub ple_head_offsets: Vec<u64>,
+    pub ple_head_vocab_sizes: Vec<u64>,
+    pub tie_word_embeddings: bool,
+    pub eos_token_ids: Vec<u32>,
+}
+
+impl Qwen4MoeConfig {
+    #[inline]
+    pub fn is_recurrent(&self, layer: usize) -> bool {
+        self.recurrent_layers.get(layer).copied().unwrap_or(true)
+    }
+
+    #[inline]
+    pub fn has_ple(&self, layer: usize) -> bool {
+        self.ple_layers.contains(&layer)
+    }
+
+    #[inline]
+    pub fn hc_hidden_size(&self) -> usize {
+        self.hc_count * self.hidden_size
+    }
+
+    #[inline]
+    pub fn ssm_qkv_dim(&self) -> usize {
+        2 * self.ssm_num_k_heads * self.ssm_state_size + self.ssm_inner_size
+    }
+
+    #[inline]
+    pub fn ssm_v_head_dim(&self) -> usize {
+        self.ssm_inner_size / self.ssm_num_v_heads
+    }
+
+    #[inline]
+    pub fn ple_embed_dim(&self) -> usize {
+        (self.ple_ngram_size - 1) * self.ple_heads_per_ngram * self.ple_head_dim
+    }
 }
 
 #[derive(Debug, Clone)]

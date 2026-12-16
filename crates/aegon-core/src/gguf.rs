@@ -143,14 +143,16 @@ impl GgufValue {
 #[derive(Debug, Clone)]
 pub struct GgufTensorInfo {
     pub name: String,
-    pub dims: Vec<u64>, // GGUF order: dims[0] = innermost (cols), dims[1] = rows
+    pub dims: Vec<u64>, // GGUF order: dims[0] = innermost (cols), dims[1] = rows, dims[2] = experts
     pub ggml_type: GgmlType,
-    pub data_offset: usize, // absolute byte offset in mmap
+    pub shard_idx: usize,
+    pub data_offset: usize, // absolute byte offset in shard mmap
     pub data_size: usize,
 }
 
 pub struct GgufFile {
-    pub mmap: MmapFile,
+    pub mmap: MmapFile,            // shard 0 (holds metadata & tokenizer)
+    pub extra_shards: Vec<MmapFile>, // shards 1..N-1 for split GGUFs
     pub version: u32,
     pub metadata: HashMap<String, GgufValue>,
     pub tensors: Vec<GgufTensorInfo>,
@@ -334,7 +336,7 @@ impl GgufFile {
         let mut tensors = Vec::with_capacity(tensor_count);
         let mut tensor_map = HashMap::with_capacity(tensor_count);
 
-        for (i, rt) in raw_tensors.into_iter().enumerate() {
+        for rt in raw_tensors {
             let data_offset = data_start + rt.rel_offset as usize;
             let n_elems: usize = rt.dims.iter().map(|&d| d as usize).product();
             let data_size = if let Some((be, bb)) = rt.ggml_type.block_layout() {
@@ -342,18 +344,91 @@ impl GgufFile {
             } else {
                 0
             };
-            tensor_map.insert(rt.name.clone(), i);
+            let idx = tensors.len();
+            tensor_map.insert(rt.name.clone(), idx);
             tensors.push(GgufTensorInfo {
                 name: rt.name,
                 dims: rt.dims,
                 ggml_type: rt.ggml_type,
+                shard_idx: 0,
                 data_offset,
                 data_size,
             });
         }
 
+        // Transparently load sibling shards for split GGUFs (`*-00001-of-0000N.gguf`)
+        let split_count = metadata
+            .get("split.count")
+            .and_then(GgufValue::as_u64)
+            .unwrap_or(1) as usize;
+        let mut extra_shards = Vec::new();
+        if split_count > 1 {
+            let path_str = path.to_string_lossy();
+            let needle = format!("-00001-of-{split_count:05}.gguf");
+            if let Some(prefix) = path_str.strip_suffix(&needle) {
+                for s in 2..=split_count {
+                    let shard_path = format!("{prefix}-{s:05}-of-{split_count:05}.gguf");
+                    let smmap = MmapFile::open(Path::new(&shard_path))?;
+                    let sbytes = smmap.as_bytes();
+                    if sbytes.len() < 24 || sbytes[0..4] != GGUF_MAGIC {
+                        return Err(format!("invalid GGUF split shard {shard_path}"));
+                    }
+                    let mut scur = Cursor { buf: sbytes, pos: 4 };
+                    let _sver = scur.u32()?;
+                    let stc = scur.u64()? as usize;
+                    let skvc = scur.u64()? as usize;
+                    let mut salign = alignment;
+                    for _ in 0..skvc {
+                        let sk = scur.str_slice()?;
+                        let sty = scur.u32()?;
+                        let sv = scur.read_value(sty)?;
+                        if sk == "general.alignment" {
+                            if let Some(a) = sv.as_u64() {
+                                salign = a.max(1);
+                            }
+                        }
+                    }
+                    let mut srt_list = Vec::with_capacity(stc);
+                    for _ in 0..stc {
+                        let sname = scur.str_slice()?.to_string();
+                        let sndims = scur.u32()? as usize;
+                        let mut sdims = Vec::with_capacity(sndims);
+                        for _ in 0..sndims {
+                            sdims.push(scur.u64()?);
+                        }
+                        let sggml = GgmlType::from_u32(scur.u32()?);
+                        let srel = scur.u64()?;
+                        srt_list.push((sname, sdims, sggml, srel));
+                    }
+                    let sdata_start = align_up(scur.pos as u64, salign) as usize;
+                    let shard_idx = s - 1;
+                    for (sname, sdims, sggml, srel) in srt_list {
+                        let data_offset = sdata_start + srel as usize;
+                        let n_elems: usize = sdims.iter().map(|&d| d as usize).product();
+                        let data_size = if let Some((be, bb)) = sggml.block_layout() {
+                            (n_elems / be) * bb
+                        } else {
+                            0
+                        };
+                        let idx = tensors.len();
+                        tensor_map.insert(sname.clone(), idx);
+                        tensors.push(GgufTensorInfo {
+                            name: sname,
+                            dims: sdims,
+                            ggml_type: sggml,
+                            shard_idx,
+                            data_offset,
+                            data_size,
+                        });
+                    }
+                    extra_shards.push(smmap);
+                }
+            }
+        }
+
         Ok(Self {
             mmap,
+            extra_shards,
             version,
             metadata,
             tensors,
@@ -389,6 +464,44 @@ impl GgufFile {
         Some(out)
     }
 
+    pub fn meta_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        let GgufValue::Array { elem_type, count, offset } = self.metadata.get(key)? else {
+            return None;
+        };
+        let mut cur = Cursor {
+            buf: self.mmap.as_bytes(),
+            pos: *offset,
+        };
+        let mut out = Vec::with_capacity(*count);
+        for _ in 0..*count {
+            let v = match *elem_type {
+                4 | 5 => cur.u32().ok()? as u64,
+                10 | 11 => cur.u64().ok()?,
+                _ => return None,
+            };
+            out.push(v);
+        }
+        Some(out)
+    }
+
+    pub fn meta_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        let GgufValue::Array { elem_type, count, offset } = self.metadata.get(key)? else {
+            return None;
+        };
+        if *elem_type != 7 {
+            return None;
+        }
+        let mut cur = Cursor {
+            buf: self.mmap.as_bytes(),
+            pos: *offset,
+        };
+        let mut out = Vec::with_capacity(*count);
+        for _ in 0..*count {
+            out.push(cur.u8().ok()? != 0);
+        }
+        Some(out)
+    }
+
     pub fn meta_string_array(&self, key: &str) -> Option<Vec<String>> {
         let GgufValue::Array { elem_type, count, offset } = self.metadata.get(key)? else {
             return None;
@@ -414,7 +527,11 @@ impl GgufFile {
             .ok_or_else(|| format!("missing GGUF tensor '{name}'"))?;
         let info = &self.tensors[idx];
         let end = info.data_offset + info.data_size;
-        let bytes = self.mmap.as_bytes();
+        let bytes = if info.shard_idx == 0 {
+            self.mmap.as_bytes()
+        } else {
+            self.extra_shards[info.shard_idx - 1].as_bytes()
+        };
         if end > bytes.len() {
             return Err(format!("GGUF tensor '{name}' out of bounds"));
         }

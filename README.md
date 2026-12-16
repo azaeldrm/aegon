@@ -17,6 +17,7 @@ Standalone, zero-SDK, bare-metal on-edge LLM inference engine written in Rust + 
 - `dsp/aegon_dsp`: Bare-metal Hexagon v75 C kernels (4 persistent HVX threads, 8 MB VTCM scratchpad, `HAP_power_set` Turbo/bus voting, multi-layer slab execution).
 - `crates/aegon-abi`: Stable C ABI (`libaegon.so`) and `aegon-cli`.
 - `crates/aegon-probe`: Milestone 0 hardware capability & ceiling probes (Hexagon, Vulkan, CPU, Android APK sandbox).
+- `bindings/expo-aegon`: Standalone Android / Expo native module (TypeScript + Kotlin + JNI) bundling `libaegon.so` + `assets/dsp/libaegon_dsp_skel.so` with zero vendor SDK artifacts.
 
 ## Toolchain Setup
 ```bash
@@ -38,6 +39,7 @@ All models below run **directly from Unsloth HuggingFace `.gguf` files** with ze
 | `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`16.14 tok/s`** | **`12.43 tok/s`** (42-tok) | `5.48 tok/s` |
 | `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`7.49 tok/s`** | **`6.55 tok/s`** (47-tok) | `3.76 tok/s` |
 | `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`10.24 tok/s`** | **`5.86 tok/s`** (`~6.45` steady) | `4.42 tok/s` |
+| `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE | *Built (100% Hexagon v75 Q2_K + LRU)* | *Verified coherent on host CPU (`5.0–5.5 tok/s`); S24U bench pending* | — |
 
 - **Milestone 0 (Hardware Probes & APK Sandbox Gate)**:
   - Verified unsigned CDSP PD execution from both `adb shell` and an unprivileged retail Android APK (`u:r:untrusted_app_34:s0`): 4× 128B HVX, 8 MB VTCM (`318.14 GB/s` 4T), Turbo clock `1939 MHz`, `RPC_POLL_QOS` RTT `62 µs`, Adreno 750 Vulkan 1.3 (`55.6 GB/s`, `1.78 TFLOP/s` FP32), ARM64 `i8mm` (`1.49 TOPS`).

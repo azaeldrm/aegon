@@ -13,8 +13,10 @@ use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
+use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
 use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
+use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
 
 thread_local! {
     static LAST_ERR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -88,6 +90,8 @@ enum ModelInner {
     Gemma4Hexagon(Arc<Gemma4HexagonModel>),
     Qwen35Cpu(Arc<Qwen35CpuModel>),
     Qwen35Hexagon(Arc<Qwen35HexagonModel>),
+    Qwen4MoeCpu(Arc<Qwen4MoeCpuModel>),
+    Qwen4MoeHexagon(Arc<Qwen4MoeHexagonModel>),
 }
 
 impl ModelInner {
@@ -97,6 +101,8 @@ impl ModelInner {
             ModelInner::Gemma4Hexagon(m) => &m.tokenizer,
             ModelInner::Qwen35Cpu(m) => &m.tokenizer,
             ModelInner::Qwen35Hexagon(m) => &m.tokenizer,
+            ModelInner::Qwen4MoeCpu(m) => &m.tokenizer,
+            ModelInner::Qwen4MoeHexagon(m) => &m.tokenizer,
         }
     }
 }
@@ -112,6 +118,8 @@ enum SessionInner {
     Gemma4Hexagon(Gemma4HexagonSession),
     Qwen35Cpu(Qwen35CpuSession),
     Qwen35Hexagon(Qwen35HexagonSession),
+    Qwen4MoeCpu(Qwen4MoeCpuSession),
+    Qwen4MoeHexagon(Qwen4MoeHexagonSession),
 }
 
 impl SessionInner {
@@ -121,6 +129,8 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => s.pos,
             SessionInner::Qwen35Cpu(s) => s.pos,
             SessionInner::Qwen35Hexagon(s) => s.pos,
+            SessionInner::Qwen4MoeCpu(s) => s.pos,
+            SessionInner::Qwen4MoeHexagon(s) => s.pos,
         }
     }
     fn reset(&mut self) {
@@ -129,6 +139,8 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => s.reset(),
             SessionInner::Qwen35Cpu(s) => s.reset(),
             SessionInner::Qwen35Hexagon(s) => s.reset(),
+            SessionInner::Qwen4MoeCpu(s) => s.reset(),
+            SessionInner::Qwen4MoeHexagon(s) => s.reset(),
         }
     }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
@@ -137,6 +149,8 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Cpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Hexagon(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Qwen4MoeCpu(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Qwen4MoeHexagon(s) => s.forward_token(token_id, compute_logits),
         }
     }
     fn logits(&self) -> &[f32] {
@@ -145,6 +159,8 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => &s.logits,
             SessionInner::Qwen35Cpu(s) => &s.logits,
             SessionInner::Qwen35Hexagon(s) => &s.logits,
+            SessionInner::Qwen4MoeCpu(s) => &s.logits,
+            SessionInner::Qwen4MoeHexagon(s) => &s.logits,
         }
     }
     fn eos_token_ids(&self) -> &[u32] {
@@ -153,6 +169,8 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Cpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Hexagon(s) => &s.model.cfg.eos_token_ids,
+            SessionInner::Qwen4MoeCpu(s) => &s.model.cfg.eos_token_ids,
+            SessionInner::Qwen4MoeHexagon(s) => &s.model.cfg.eos_token_ids,
         }
     }
     fn tokenizer(&self) -> &AegonTokenizer {
@@ -161,6 +179,8 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen35Cpu(s) => &s.model.tokenizer,
             SessionInner::Qwen35Hexagon(s) => &s.model.tokenizer,
+            SessionInner::Qwen4MoeCpu(s) => &s.model.tokenizer,
+            SessionInner::Qwen4MoeHexagon(s) => &s.model.tokenizer,
         }
     }
 }
@@ -298,6 +318,34 @@ pub unsafe extern "C" fn aegon_model_load(
                 }
             },
         },
+        ModelArch::Qwen4Moe => match eng.backend {
+            AegonBackend::Hexagon => match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
+                Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+            },
+            AegonBackend::Auto => {
+                match Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
+                    Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon),
+                    Err(_) => match Qwen4MoeCpuModel::load(weights) {
+                        Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu),
+                        Err(e) => {
+                            set_last_error(e);
+                            return AegonStatus::ErrFormat;
+                        }
+                    },
+                }
+            }
+            AegonBackend::Cpu | AegonBackend::Vulkan => match Qwen4MoeCpuModel::load(weights) {
+                Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrFormat;
+                }
+            },
+        },
     };
 
     let model = Box::new(AegonModel {
@@ -363,6 +411,20 @@ pub unsafe extern "C" fn aegon_session_create(
             let vtcm = qm.vtcm_bytes;
             match Qwen35HexagonSession::new(Arc::clone(qm), max_ctx, m.num_threads) {
                 Ok(qs) => (SessionInner::Qwen35Hexagon(qs), vtcm),
+                Err(e) => {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+            }
+        }
+        ModelInner::Qwen4MoeCpu(qm) => (
+            SessionInner::Qwen4MoeCpu(Qwen4MoeCpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
+            0u64,
+        ),
+        ModelInner::Qwen4MoeHexagon(qm) => {
+            let vtcm = qm.vtcm_bytes;
+            match Qwen4MoeHexagonSession::new(Arc::clone(qm), max_ctx, m.num_threads) {
+                Ok(qs) => (SessionInner::Qwen4MoeHexagon(qs), vtcm),
                 Err(e) => {
                     set_last_error(e);
                     return AegonStatus::ErrBackend;
