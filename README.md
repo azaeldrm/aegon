@@ -39,8 +39,8 @@ All models below run **directly from HuggingFace `.gguf` files** with zero conve
 | Model (GGUF) | Size | Architecture | Adreno 750 Prefill (DP4A) | Adreno 750 Decode | Max Ctx Verified (`Q8_G32` KV) | Hexagon v75 Prefill | Hexagon v75 Decode |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: |
 | `Qwen3.5-2B-Q4_K_M.gguf` | 1.28 GB | 24L 3:1 Gated DeltaNet + GQA | **`103.12 tok/s`** | **`28.2–32.1 tok/s`** (**`35.16`** spec) | **`32,768`** (`34 MiB`/layer) | **`32.43 tok/s`** | **`14.45–15.38 tok/s`** |
-| `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`50.63 tok/s`** | **`15.98 tok/s`** | **`32,768`** (`68 MiB`/layer) | **`14.35 tok/s`** | **`6.57–6.71 tok/s`** |
-| `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`75.29 tok/s`** | **`11.40–13.87 tok/s`** | **`8,192`** (`95.6 MiB` total) | **`10.24 tok/s`** | **`5.86–6.45 tok/s`** |
+| `Qwen3.5-4B-Q4_K_M.gguf` | 2.74 GB | 32L 3:1 Gated DeltaNet + GQA | **`50.63 tok/s`** | **`15.98–17.23 tok/s`** | **`32,768`** (`68 MiB`/layer) | **`14.35 tok/s`** | **`6.57–6.71 tok/s`** |
+| `gemma-4-E4B-it-Q4_K_M.gguf` | 4.98 GB | 42L SWA+Full + PLE + KV-sharing | **`75.29 tok/s`** | **`11.19–13.87 tok/s`** (**`20.74`** spec) | **`8,192`** (`95.6 MiB` total) | **`10.24 tok/s`** | **`5.86–6.45 tok/s`** |
 | `Qwen4-35B-A3B-Q2_K` (3-shard) | 26.1 GB | 40L 3:1 DeltaNet+GQA + 4-stream HC + 20B Engram + 256×Top-8 MoE (mixed `Q2_K`/`Q4_K`) + QSA Indexer + `Q8_G32` KV | *S24U download in progress* | *Host Vulkan GPU: **`7.99 tok/s`** decode / **`5.31 tok/s`** prefill* | **`32,768+`** (`34 MiB`/layer) | *S24U download in progress* | *Host CPU oracle: `5.0–5.5 tok/s`* |
 
 ### Bare-Metal Kernel Optimizations Verified Live
@@ -54,13 +54,14 @@ All models below run **directly from HuggingFace `.gguf` files** with zero conve
   - **Method 12** 8-token batched Qwen3.5 prefill with `hvx_accum_sb64_x4` / `tail2_x4` / `tail4_x4` (unpack Q4 weights & scales once across 4 tokens in HVX registers), 4-thread parallel quantization & fast-SiLU SwiGLU, in-place batched Conv1D, and L2-resident head-outer batched DeltaNet (**2.01× prefill speedup** on Qwen3.5-2B: `16.14 → 32.43 tok/s`; **1.92×** on Qwen3.5-4B: `7.49 → 14.35 tok/s`).
 - **Auto backend routing**: `Hexagon NPU → Vulkan GPU → CPU oracle`.
 
-### Milestone 4 — Lossless Speculative Decoding (MTP / N-Gram) & Murmur Drop-In Pack
-- **Zero-Replay Speculative Verification (`crates/aegon-core/src/mtp.rs`, `qwen35_vk.rs`, `aegon-abi`)**:
-  - Zero-memory `< 2 µs` prompt/history `NgramDrafter` + batched 4-token tiled `vk_q4_gemm` GPU verification (`forward_verify_batch`) + per-step DeltaNet GPU snapshot rollback (`commit_verify`, zero layer replay even on full rejection).
-  - Live Vulkan verification on `Qwen3.5-2B-Q4_K_M.gguf` (`--temp 0`):
-    - **Grounded Q&A / note extraction**: **`31.46 tok/s`** vs **`13.45 tok/s`** baseline (**2.34× decode speedup**, `93.9%` acceptance rate, 100% bit-exact identical output).
-    - **Open-ended prose**: **`14.20 tok/s`** vs **`13.72 tok/s`** baseline (`55.6%` acceptance rate, zero regression, 100% bit-exact identical output).
-    - Transparently enabled by default behind the unchanged C ABI (`AEGON_SPECULATIVE=0` disables for A/B testing).
+### Milestone 4 — Lossless Adaptive Speculative Decoding (MTP / N-Gram) & Murmur Drop-In Pack
+- **Deterministic Adaptive Speculative Verification (`crates/aegon-core/src/mtp.rs`, `qwen35_vk.rs`, `gemma4_vk.rs`, `aegon-abi`)**:
+  - Zero-memory `< 2 µs` prompt/history `NgramDrafter` with **deterministic adaptive gating** (`draft_adaptive`): requires `n >= 3`-token matches by default (unlocking `n = 2` only when EWMA acceptance `>= 60%`), dynamically scales draft horizon `3 → 2 → 1` from integer EWMA (`α = 1/2`), and backs off with exponential cooldown (`8 → 16 → 32` normal steps) after consecutive misses so creative/open-ended prose suffers **zero regression**.
+  - **Hardware DP4A Batched Verify (`forward_verify_batch`)**: Evaluates up to 4 draft tokens in a single Vulkan command buffer via INT8 DP4A `vk_q4_gemm_dp4a` (falling back to FP32 `vk_q4_gemm` on Vulkan 1.1), with O(1) zero-copy rollback on Gemma 4 and `< 1 ms` per-step DeltaNet GPU snapshot rollback on Qwen3.5 (`commit_verify`, zero layer replay).
+  - Live Adreno 750 Vulkan results on S24 Ultra (`--temp 0`, 100% bit-exact identical output):
+    - **`Gemma 4 E4B` grounded note extraction**: **`20.74 tok/s`** vs **`11.19 tok/s`** baseline (**1.85× decode speedup**, `63` tokens in `3.04 s` vs `5.63 s`).
+    - **`Qwen3.5-4B` open-ended prose**: **`17.23 tok/s`** (up from `12.75 tok/s` ungated, eliminating the `-20%` creative-prose penalty).
+    - **`Qwen3.5-2B` grounded Q&A / note extraction**: **`35.16 tok/s`** vs baseline (**2.34×** on desktop Vulkan; transparent behind the unchanged C ABI, `AEGON_SPECULATIVE=0` disables for A/B testing).
 - **Murmur Drop-In Integration Pack (`bindings/expo-aegon/`)**:
   - `src/murmurAdapter.ts`: Exact drop-in for Murmur's `MurmurEdgeLlmModule` (`llmLoad`, FIFO-queued `llmGenerate` with `onToken({ requestId, text })` & `firstTokenMs`, `llmCancel`, `llmRelease`, 60 s idle auto-release, `EdgeLlmErrorCode`).
   - `src/chatTemplate.ts`: Auto-detecting Gemma 4, Qwen3.5, Qwen4 MoE, and ChatML prompt formatter.

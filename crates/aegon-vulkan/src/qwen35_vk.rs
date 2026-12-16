@@ -251,6 +251,8 @@ pub struct Qwen35VulkanSession {
     // Lazily allocated speculative verify buffers (bmax = 4) for zero-alloc, zero-replay rollback
     verify_act_buf: Option<VkBuf>,
     verify_io_buf: Option<VkBuf>,
+    verify_q_buf: Option<VkBuf>,
+    verify_m_buf: Option<VkBuf>,
     verify_snap_buf: Option<VkBuf>,
     verify_snap_stride: usize,
     verify_h_tmp: Vec<f32>,
@@ -325,6 +327,8 @@ impl Qwen35VulkanSession {
             off_mlp_act,
             verify_act_buf: None,
             verify_io_buf: None,
+            verify_q_buf: None,
+            verify_m_buf: None,
             verify_snap_buf: None,
             verify_snap_stride: 0,
             verify_h_tmp: Vec::new(),
@@ -402,6 +406,9 @@ impl Qwen35VulkanSession {
         if self.verify_act_buf.is_none() {
             self.verify_act_buf = Some(vk.alloc_buffer(cur as usize * 4, false)?);
             self.verify_io_buf = Some(vk.alloc_buffer((logits_io_f32 as usize + VMAX * cfg.vocab_size) * 4, true)?);
+            let max_q_cols = hs.max(inter).max(inner).max(q_dim).max(32);
+            self.verify_q_buf = Some(vk.alloc_buffer(VMAX * max_q_cols, false)?);
+            self.verify_m_buf = Some(vk.alloc_buffer(VMAX * (max_q_cols / 32) * 8, false)?);
             if snap_stride > 0 {
                 // 3 snapshot slots (after t = 0, 1, 2) for instant zero-replay rollback
                 self.verify_snap_buf = Some(vk.alloc_buffer(snap_stride * (VMAX - 1), true)?);
@@ -412,7 +419,50 @@ impl Qwen35VulkanSession {
 
         let batch_act = self.verify_act_buf.as_ref().unwrap();
         let batch_io = self.verify_io_buf.as_ref().unwrap();
+        let batch_q = self.verify_q_buf.as_ref().unwrap();
+        let batch_m = self.verify_m_buf.as_ref().unwrap();
         let snap_buf = self.verify_snap_buf.as_ref();
+
+        let quant_if_dp4a = |x_f32_off: u32, cols: u32| -> Result<(), String> {
+            if vk.p_q4_gemm_dp4a.is_some() {
+                let tot_grp = b_u * (cols / 32);
+                vk.dispatch(
+                    &vk.p_quant_act,
+                    &[batch_act, batch_q, batch_m],
+                    &QuantActPush { total_groups: tot_grp, x_vec4_off: x_f32_off / 4, q_word_off: 0, meta_vec2_off: 0 },
+                    (tot_grp + 7) / 8, 1, 1,
+                )?;
+                vk.barrier();
+            }
+            Ok(())
+        };
+        let dispatch_gemm = |slab: &VkBuf, mat: Q4MatLoc, x_f32_off: u32, out_buf: &VkBuf, y_f32_off: u32, y_row_stride: u32| -> Result<(), String> {
+            if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
+                vk.dispatch(
+                    p_dp4a,
+                    &[slab, batch_q, batch_m, out_buf],
+                    &Q4GemmDp4aPush {
+                        rows: mat.rows, cols: mat.cols,
+                        qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                        q_uvec4_off: 0, meta_vec2_off: 0,
+                        y_f32_off, batch: b_u, y_row_stride,
+                    },
+                    ((mat.rows + 3) / 4).min(65535), 1, 1,
+                )
+            } else {
+                vk.dispatch(
+                    &vk.p_q4_gemm,
+                    &[slab, batch_act, out_buf],
+                    &Q4GemmPush {
+                        rows: mat.rows, cols: mat.cols,
+                        qs_word_off: mat.qs_word_off, sc_word_off: mat.sc_word_off,
+                        x_vec4_off: x_f32_off / 4, y_f32_off,
+                        batch: b_u, y_row_stride,
+                    },
+                    ((mat.rows + 3) / 4).min(65535), 1, 1,
+                )
+            }
+        };
 
         for t in 0..b {
             m.weights.lookup_row_f32(
@@ -438,6 +488,7 @@ impl Qwen35VulkanSession {
                 b_u, 1, 1,
             )?;
             vk.barrier();
+            quant_if_dp4a(b_norm, hs_u)?;
 
             match &layer.spec {
                 VkLayerSpec::DeltaNet {
@@ -445,16 +496,8 @@ impl Qwen35VulkanSession {
                     ssm_alpha_vec4, ssm_beta_vec4, ssm_conv1d_f32, ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32,
                     state_conv_f32, state_s_f32,
                 } => {
-                    vk.dispatch(
-                        &vk.p_q4_gemm, &[slab, batch_act, batch_act],
-                        &Q4GemmPush { rows: qkv.rows, cols: qkv.cols, qs_word_off: qkv.qs_word_off, sc_word_off: qkv.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_qkv, batch: b_u, y_row_stride: qkv.rows },
-                        (qkv.rows + 3) / 4, 1, 1,
-                    )?;
-                    vk.dispatch(
-                        &vk.p_q4_gemm, &[slab, batch_act, batch_act],
-                        &Q4GemmPush { rows: gate.rows, cols: gate.cols, qs_word_off: gate.qs_word_off, sc_word_off: gate.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_z, batch: b_u, y_row_stride: gate.rows },
-                        (gate.rows + 3) / 4, 1, 1,
-                    )?;
+                    dispatch_gemm(slab, *qkv, b_norm, batch_act, b_qkv, qkv.rows)?;
+                    dispatch_gemm(slab, *gate, b_norm, batch_act, b_z, gate.rows)?;
                     for t in 0..b_u {
                         vk.dispatch(&vk.p_f32_gemv, &[slab, batch_act, batch_act], &F32GemvPush { rows: n_vh, cols: hs_u, w_vec4_off: *ssm_alpha_vec4, x_vec4_off: (b_norm + t * hs_u) / 4, y_f32_off: b_alpha + t * n_vh }, n_vh, 1, 1)?;
                         vk.dispatch(&vk.p_f32_gemv, &[slab, batch_act, batch_act], &F32GemvPush { rows: n_vh, cols: hs_u, w_vec4_off: *ssm_beta_vec4, x_vec4_off: (b_norm + t * hs_u) / 4, y_f32_off: b_beta + t * n_vh }, n_vh, 1, 1)?;
@@ -483,18 +526,15 @@ impl Qwen35VulkanSession {
                     }
                     dn_idx += 1;
 
-                    vk.dispatch(
-                        &vk.p_q4_gemm, &[slab, batch_act, batch_act],
-                        &Q4GemmPush { rows: ssm_out.rows, cols: ssm_out.cols, qs_word_off: ssm_out.qs_word_off, sc_word_off: ssm_out.sc_word_off, x_vec4_off: b_attn / 4, y_f32_off: b_o, batch: b_u, y_row_stride: ssm_out.rows },
-                        (ssm_out.rows + 3) / 4, 1, 1,
-                    )?;
+                    quant_if_dp4a(b_attn, ssm_out.cols)?;
+                    dispatch_gemm(slab, *ssm_out, b_attn, batch_act, b_o, ssm_out.rows)?;
                     vk.barrier();
                 }
                 VkLayerSpec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_buf_idx, kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc } => {
                     let kvb = &self.kv_bufs[*kv_buf_idx];
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: q.rows, cols: q.cols, qs_word_off: q.qs_word_off, sc_word_off: q.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_qkv, batch: b_u, y_row_stride: q.rows }, (q.rows + 3) / 4, 1, 1)?;
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: k.rows, cols: k.cols, qs_word_off: k.qs_word_off, sc_word_off: k.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_k, batch: b_u, y_row_stride: k.rows }, (k.rows + 3) / 4, 1, 1)?;
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: v.rows, cols: v.cols, qs_word_off: v.qs_word_off, sc_word_off: v.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_v, batch: b_u, y_row_stride: v.rows }, (v.rows + 3) / 4, 1, 1)?;
+                    dispatch_gemm(slab, *q, b_norm, batch_act, b_qkv, q.rows)?;
+                    dispatch_gemm(slab, *k, b_norm, batch_act, b_k, k.rows)?;
+                    dispatch_gemm(slab, *v, b_norm, batch_act, b_v, v.rows)?;
                     vk.barrier();
                     for t in 0..b_u {
                         let p_cur = pos0 as u32 + t;
@@ -506,7 +546,8 @@ impl Qwen35VulkanSession {
                         vk.dispatch(&vk.p_attn_q8, &[batch_act, kvb, batch_act, batch_act], &AttnQ8Push { n_heads: cfg.num_attention_heads as u32, n_kv: cfg.num_key_value_heads as u32, hd: cfg.head_dim as u32, kv_stride: kv_u, kv_cap: self.max_ctx as u32, is_sliding: 0, start_pos: 0, seq_len: p_cur + 1, q_off: b_conv + t * q_u, k_q8_off: *kv_k_q8, k_sc_off: *kv_k_sc, v_q8_off: *kv_v_q8, v_sc_off: *kv_v_sc, gate_off: b_z + t * q_u, out_off: b_attn + t * q_u, scale: 1.0 / (cfg.head_dim as f32).sqrt() }, cfg.num_attention_heads as u32, 1, 1)?;
                     }
                     vk.barrier();
-                    vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: o.rows, cols: o.cols, qs_word_off: o.qs_word_off, sc_word_off: o.sc_word_off, x_vec4_off: b_attn / 4, y_f32_off: b_o, batch: b_u, y_row_stride: o.rows }, (o.rows + 3) / 4, 1, 1)?;
+                    quant_if_dp4a(b_attn, o.cols)?;
+                    dispatch_gemm(slab, *o, b_attn, batch_act, b_o, o.rows)?;
                     vk.barrier();
                 }
             }
@@ -515,12 +556,14 @@ impl Qwen35VulkanSession {
             vk.barrier();
             vk.dispatch(&vk.p_rmsnorm, &[batch_act, slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: layer.post_attn_norm_f32 | 0x8000_0000, y_off: b_norm, eps }, b_u, 1, 1)?;
             vk.barrier();
-            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_gate.rows, cols: layer.ffn_gate.cols, qs_word_off: layer.ffn_gate.qs_word_off, sc_word_off: layer.ffn_gate.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_gate, batch: b_u, y_row_stride: layer.ffn_gate.rows }, (layer.ffn_gate.rows + 3) / 4, 1, 1)?;
-            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_up.rows, cols: layer.ffn_up.cols, qs_word_off: layer.ffn_up.qs_word_off, sc_word_off: layer.ffn_up.sc_word_off, x_vec4_off: b_norm / 4, y_f32_off: b_up, batch: b_u, y_row_stride: layer.ffn_up.rows }, (layer.ffn_up.rows + 3) / 4, 1, 1)?;
+            quant_if_dp4a(b_norm, hs_u)?;
+            dispatch_gemm(slab, layer.ffn_gate, b_norm, batch_act, b_gate, layer.ffn_gate.rows)?;
+            dispatch_gemm(slab, layer.ffn_up, b_norm, batch_act, b_up, layer.ffn_up.rows)?;
             vk.barrier();
             vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: b_u * inter_u, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0 }, (b_u * inter_u + 63) / 64, 1, 1)?;
             vk.barrier();
-            vk.dispatch(&vk.p_q4_gemm, &[slab, batch_act, batch_act], &Q4GemmPush { rows: layer.ffn_down.rows, cols: layer.ffn_down.cols, qs_word_off: layer.ffn_down.qs_word_off, sc_word_off: layer.ffn_down.sc_word_off, x_vec4_off: b_act / 4, y_f32_off: b_o, batch: b_u, y_row_stride: layer.ffn_down.rows }, (layer.ffn_down.rows + 3) / 4, 1, 1)?;
+            quant_if_dp4a(b_act, inter_u)?;
+            dispatch_gemm(slab, layer.ffn_down, b_act, batch_act, b_o, layer.ffn_down.rows)?;
             vk.barrier();
             vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: b_u * hs_u, a_off: b_h, b_off: b_o, d_off: b_h, mode: 2, alpha: 1.0 }, (b_u * hs_u + 63) / 64, 1, 1)?;
             vk.barrier();
@@ -529,18 +572,9 @@ impl Qwen35VulkanSession {
         // Final norm + batched lm_head GEMM for ALL b verified tokens across row chunks (each <= 112 MiB)
         vk.dispatch(&vk.p_rmsnorm, &[batch_act, &m.final_norm_slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: m.final_norm_f32 | 0x8000_0000, y_off: b_norm, eps }, b_u, 1, 1)?;
         vk.barrier();
+        quant_if_dp4a(b_norm, hs_u)?;
         for chunk in &m.lm_chunks {
-            vk.dispatch(
-                &vk.p_q4_gemm,
-                &[&chunk.slab, batch_act, batch_io],
-                &Q4GemmPush {
-                    rows: chunk.mat.rows, cols: chunk.mat.cols,
-                    qs_word_off: chunk.mat.qs_word_off, sc_word_off: chunk.mat.sc_word_off,
-                    x_vec4_off: b_norm / 4, y_f32_off: logits_io_f32 + chunk.row_start,
-                    batch: b_u, y_row_stride: cfg.vocab_size as u32,
-                },
-                ((chunk.mat.rows + 3) / 4).min(65535), 1, 1,
-            )?;
+            dispatch_gemm(&chunk.slab, chunk.mat, b_norm, batch_io, logits_io_f32 + chunk.row_start, cfg.vocab_size as u32)?;
         }
 
         vk.submit_and_wait()?;
@@ -1406,6 +1440,8 @@ impl Drop for Qwen35VulkanSession {
         if b3.buffer != 0 { vk.free_buffer(b3); }
         if let Some(b) = self.verify_act_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
+        if let Some(b) = self.verify_q_buf.take() { vk.free_buffer(b); }
+        if let Some(b) = self.verify_m_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_snap_buf.take() { vk.free_buffer(b); }
     }
 }

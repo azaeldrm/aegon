@@ -24,6 +24,11 @@ pub struct NgramDrafter {
     pub max_draft: usize,
     pub total_drafted: u64,
     pub total_accepted: u64,
+    // Deterministic adaptive speculative gating state (100% lossless, zero randomness)
+    pub ewma_accept_x1000: u32,
+    pub consecutive_misses: u32,
+    pub cooldown_remaining: usize,
+    pub backoff_steps: usize,
 }
 
 impl NgramDrafter {
@@ -33,6 +38,10 @@ impl NgramDrafter {
             max_draft: max_draft.clamp(1, 8),
             total_drafted: 0,
             total_accepted: 0,
+            ewma_accept_x1000: 500,
+            consecutive_misses: 0,
+            cooldown_remaining: 0,
+            backoff_steps: 8,
         }
     }
 
@@ -40,6 +49,40 @@ impl NgramDrafter {
         self.history.clear();
         self.total_drafted = 0;
         self.total_accepted = 0;
+        self.ewma_accept_x1000 = 500;
+        self.consecutive_misses = 0;
+        self.cooldown_remaining = 0;
+        self.backoff_steps = 8;
+    }
+
+    /// Record one normal (non-speculative) decode step so cooldown decays deterministically.
+    #[inline]
+    pub fn on_normal_step(&mut self) {
+        if self.cooldown_remaining > 0 {
+            self.cooldown_remaining -= 1;
+        }
+    }
+
+    /// Update adaptive gate after a speculative verification batch.
+    pub fn record_verify_outcome(&mut self, drafted: usize, accepted: usize) {
+        self.total_drafted += drafted as u64;
+        self.total_accepted += accepted as u64;
+        if drafted == 0 {
+            return;
+        }
+        let step_rate = ((accepted as u32) * 1000) / (drafted as u32);
+        self.ewma_accept_x1000 = (self.ewma_accept_x1000 + step_rate) / 2;
+        if accepted == 0 {
+            self.consecutive_misses += 1;
+            if self.consecutive_misses >= 2 {
+                self.cooldown_remaining = self.backoff_steps;
+                self.backoff_steps = (self.backoff_steps * 2).min(32);
+            }
+        } else {
+            self.consecutive_misses = 0;
+            self.cooldown_remaining = 0;
+            self.backoff_steps = 8;
+        }
     }
 
     #[inline]
@@ -55,27 +98,55 @@ impl NgramDrafter {
     /// Propose up to `self.max_draft` candidate tokens following `self.history`.
     /// Searches longest matching suffix (`n = 4`, then `3`, then `2`) from most recent backwards.
     pub fn draft(&self, out: &mut Vec<u32>) {
+        self.draft_with_limits(out, 2, self.max_draft);
+    }
+
+    /// Deterministic adaptive speculative drafting:
+    /// - Skips drafting completely during consecutive-miss cooldown (zero overhead on open-ended prose!).
+    /// - Requires `n >= 3` by default so generic English bigrams ("of the", ", and") don't trigger wasted verifies;
+    ///   unlocks `n = 2` only when rolling acceptance is already high (`>= 60%`).
+    /// - Scales draft length dynamically (`max_draft` / `2` / `1`) from rolling integer EWMA acceptance.
+    pub fn draft_adaptive(&self, out: &mut Vec<u32>) {
+        out.clear();
+        if self.cooldown_remaining > 0 {
+            return;
+        }
+        let min_n = if self.ewma_accept_x1000 >= 600 && self.total_accepted >= 2 {
+            2
+        } else {
+            3
+        };
+        let eff_max = if self.ewma_accept_x1000 >= 450 {
+            self.max_draft
+        } else if self.ewma_accept_x1000 >= 250 {
+            self.max_draft.min(2)
+        } else {
+            1
+        };
+        self.draft_with_limits(out, min_n, eff_max);
+    }
+
+    fn draft_with_limits(&self, out: &mut Vec<u32>, min_n: usize, limit: usize) {
         out.clear();
         let len = self.history.len();
-        if len < 3 {
+        if len < min_n + 1 || limit == 0 {
             return;
         }
         // Scan at most the last 2048 tokens to guarantee < 2 us latency even at 128K context.
         let search_start = len.saturating_sub(2048);
 
         for n in [4usize, 3, 2] {
-            if len <= n {
+            if n < min_n || len <= n {
                 continue;
             }
             let needle = &self.history[len - n..len];
-            // Search backwards for the most recent match ending before `len - 1`
             let max_i = len - n;
             let mut i = max_i;
             while i > search_start {
                 i -= 1;
                 if &self.history[i..i + n] == needle {
                     let cont_start = i + n;
-                    let avail = (len - cont_start).min(self.max_draft);
+                    let avail = (len - cont_start).min(limit);
                     if avail > 0 {
                         out.extend_from_slice(&self.history[cont_start..cont_start + avail]);
                         return;
@@ -236,5 +307,45 @@ mod tests {
         assert_eq!(out3.emitted, vec![2]);
         assert_eq!(out3.accepted_drafts, 0);
         assert_eq!(out3.keep_tokens, 1);
+    }
+
+    #[test]
+    fn adaptive_gate_blocks_noisy_bigrams_and_backs_off_on_misses() {
+        let mut d = NgramDrafter::new(3);
+        // Only a 2-gram matches ([10, 20]): adaptive gate skips noisy bigram initially!
+        d.extend_tokens(&[10, 20, 30, 40, 99, 10, 20]);
+        let mut cand = Vec::new();
+        d.draft_adaptive(&mut cand);
+        assert!(cand.is_empty(), "bigram should not fire before high acceptance");
+
+        // A 3-gram matches ([10, 20, 30]): adaptive gate drafts up to 3 tokens
+        d.reset();
+        d.extend_tokens(&[10, 20, 30, 40, 50, 60, 99, 10, 20, 30]);
+        d.draft_adaptive(&mut cand);
+        assert_eq!(cand, vec![40, 50, 60]);
+
+        // Two consecutive 0-accept verifies trigger deterministic 8-token cooldown
+        d.record_verify_outcome(3, 0);
+        assert_eq!(d.cooldown_remaining, 0);
+        d.record_verify_outcome(3, 0);
+        assert_eq!(d.cooldown_remaining, 8);
+        d.draft_adaptive(&mut cand);
+        assert!(cand.is_empty(), "must skip drafting during cooldown");
+
+        // Decaying 8 normal steps re-enables probing (with reduced draft length 1)
+        for _ in 0..8 {
+            d.on_normal_step();
+        }
+        assert_eq!(d.cooldown_remaining, 0);
+        d.draft_adaptive(&mut cand);
+        assert_eq!(cand, vec![40], "low-EWMA probe should draft 1 token");
+
+        // A hit immediately clears backoff and restores full drafting
+        d.record_verify_outcome(1, 1);
+        d.record_verify_outcome(2, 2);
+        assert_eq!(d.consecutive_misses, 0);
+        assert_eq!(d.backoff_steps, 8);
+        d.draft_adaptive(&mut cand);
+        assert_eq!(cand, vec![40, 50, 60]);
     }
 }

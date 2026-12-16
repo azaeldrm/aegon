@@ -624,59 +624,74 @@ pub unsafe extern "C" fn aegon_decode_step(
         }
     };
 
-    // Speculative decode path: if backend supports 4-token tiled verify and N-gram drafter has candidates
+    // Deterministic adaptive speculative decode path (Qwen3.5 Vulkan & Gemma 4 Vulkan):
+    // Zero-overhead cooldown on open-ended prose, full 4-token verify speedup on RAG/code/grounded Q&A!
     if s.speculative_enabled {
-        if let SessionInner::Qwen35Vulkan(vs) = &mut s.inner {
-            let room = vs.max_ctx.saturating_sub(vs.pos + 1).min(3);
-            if room >= 1 {
-                s.drafter.draft(&mut s.draft_buf);
-                if s.draft_buf.len() > room {
-                    s.draft_buf.truncate(room);
+        let room = match &s.inner {
+            SessionInner::Qwen35Vulkan(vs) => vs.max_ctx.saturating_sub(vs.pos + 1).min(3),
+            SessionInner::Gemma4Vulkan(gs) => {
+                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
+                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            _ => 0,
+        };
+        if room >= 1 {
+            s.drafter.draft_adaptive(&mut s.draft_buf);
+            if s.draft_buf.len() > room {
+                s.draft_buf.truncate(room);
+            }
+            if !s.draft_buf.is_empty() {
+                let k = s.draft_buf.len();
+                s.verify_batch_buf.clear();
+                s.verify_batch_buf.push(tok);
+                s.verify_batch_buf.extend_from_slice(&s.draft_buf);
+
+                let t0 = Instant::now();
+                let fwd_res = match &mut s.inner {
+                    SessionInner::Qwen35Vulkan(vs) => vs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    SessionInner::Gemma4Vulkan(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    _ => unreachable!(),
+                };
+                if let Err(e) = fwd_res {
+                    set_last_error(e);
+                    return AegonStatus::ErrContextFull;
                 }
-                if !s.draft_buf.is_empty() {
-                    let k = s.draft_buf.len();
-                    s.verify_batch_buf.clear();
-                    s.verify_batch_buf.push(tok);
-                    s.verify_batch_buf.extend_from_slice(&s.draft_buf);
+                let logit_refs: Vec<&[f32]> = s.verify_logits_buf[..k + 1]
+                    .iter()
+                    .map(|v| v.as_slice())
+                    .collect();
+                let mut outcome = verify_draft_with_sampler(&s.draft_buf, &logit_refs, &mut s.sampler);
 
-                    let t0 = Instant::now();
-                    if let Err(e) = vs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf) {
-                        set_last_error(e);
-                        return AegonStatus::ErrContextFull;
-                    }
-                    let logit_refs: Vec<&[f32]> = s.verify_logits_buf[..k + 1]
-                        .iter()
-                        .map(|v| v.as_slice())
-                        .collect();
-                    let mut outcome = verify_draft_with_sampler(&s.draft_buf, &logit_refs, &mut s.sampler);
-
-                    // Stop cleanly if an EOS token appears inside the verified batch so post-EOS never commits
-                    let eos_ids = &vs.model.cfg.eos_token_ids;
-                    if let Some(eos_idx) = outcome.emitted.iter().position(|t| eos_ids.contains(t)) {
-                        outcome.emitted.truncate(eos_idx + 1);
-                        outcome.accepted_drafts = outcome.accepted_drafts.min(eos_idx);
-                        outcome.keep_tokens = 1 + outcome.accepted_drafts;
-                    }
-
-                    if let Err(e) = vs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens) {
-                        set_last_error(e);
-                        return AegonStatus::ErrBackend;
-                    }
-                    s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
-                    s.drafter.total_drafted += k as u64;
-                    s.drafter.total_accepted += outcome.accepted_drafts as u64;
-
-                    let first = outcome.emitted[0];
-                    let last_unfed = *outcome.emitted.last().unwrap();
-                    s.drafter.extend_tokens(&outcome.emitted);
-                    for &t in &outcome.emitted[1..] {
-                        s.pending_tokens.push_back(t);
-                    }
-                    s.last_token = Some(last_unfed);
-                    s.decode_tokens += 1;
-                    unsafe { *out_next_token = first as i32 };
-                    return AegonStatus::Ok;
+                // Stop cleanly if an EOS token appears inside the verified batch so post-EOS never commits
+                let eos_ids = s.inner.eos_token_ids();
+                if let Some(eos_idx) = outcome.emitted.iter().position(|t| eos_ids.contains(t)) {
+                    outcome.emitted.truncate(eos_idx + 1);
+                    outcome.accepted_drafts = outcome.accepted_drafts.min(eos_idx);
+                    outcome.keep_tokens = 1 + outcome.accepted_drafts;
                 }
+
+                let commit_res = match &mut s.inner {
+                    SessionInner::Qwen35Vulkan(vs) => vs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    SessionInner::Gemma4Vulkan(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    _ => unreachable!(),
+                };
+                if let Err(e) = commit_res {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
+                s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+                s.drafter.record_verify_outcome(k, outcome.accepted_drafts);
+
+                let first = outcome.emitted[0];
+                let last_unfed = *outcome.emitted.last().unwrap();
+                s.drafter.extend_tokens(&outcome.emitted);
+                for &t in &outcome.emitted[1..] {
+                    s.pending_tokens.push_back(t);
+                }
+                s.last_token = Some(last_unfed);
+                s.decode_tokens += 1;
+                unsafe { *out_next_token = first as i32 };
+                return AegonStatus::Ok;
             }
         }
     }
@@ -690,6 +705,7 @@ pub unsafe extern "C" fn aegon_decode_step(
     s.decode_tokens += 1;
     s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
     s.last_token = Some(next);
+    s.drafter.on_normal_step();
     s.drafter.push_token(next);
     unsafe { *out_next_token = next as i32 };
     AegonStatus::Ok
