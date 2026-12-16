@@ -2,12 +2,14 @@
 //! Supports CPU (`aegon-cpu`) and Hexagon v75 NPU (`aegon-hexagon`) backends seamlessly.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
 use aegon_core::config::ModelArch;
+use aegon_core::mtp::{NgramDrafter, verify_draft_with_sampler};
 use aegon_core::sampler::Sampler;
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -235,6 +237,13 @@ pub struct AegonSession {
     decode_ms: f64,
     vtcm_bytes: u64,
     last_token: Option<u32>,
+    // Milestone 4: Lossless speculative decoding state (prompt/history N-gram drafter + verified queue)
+    speculative_enabled: bool,
+    drafter: NgramDrafter,
+    pending_tokens: VecDeque<u32>,
+    draft_buf: Vec<u32>,
+    verify_batch_buf: Vec<u32>,
+    verify_logits_buf: Vec<Vec<f32>>,
 }
 
 #[unsafe(no_mangle)]
@@ -479,6 +488,10 @@ pub unsafe extern "C" fn aegon_session_create(
         },
     };
 
+    let speculative_enabled = std::env::var("AEGON_SPECULATIVE")
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+
     let sess = Box::new(AegonSession {
         inner,
         sampler: Sampler::new(temp, top_k, top_p, seed),
@@ -489,6 +502,12 @@ pub unsafe extern "C" fn aegon_session_create(
         decode_ms: 0.0,
         vtcm_bytes,
         last_token: None,
+        speculative_enabled,
+        drafter: NgramDrafter::new(3),
+        pending_tokens: VecDeque::with_capacity(8),
+        draft_buf: Vec::with_capacity(4),
+        verify_batch_buf: Vec::with_capacity(4),
+        verify_logits_buf: Vec::new(),
     });
     unsafe { *out_session = Box::into_raw(sess) };
     AegonStatus::Ok
@@ -504,6 +523,8 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
         s.decode_tokens = 0;
         s.decode_ms = 0.0;
         s.last_token = None;
+        s.drafter.reset();
+        s.pending_tokens.clear();
     }
 }
 
@@ -560,9 +581,12 @@ pub unsafe extern "C" fn aegon_prefill(
     }
     s.prefill_tokens += count as u32;
     s.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
+    s.pending_tokens.clear();
     if count > 0 {
+        s.drafter.extend_tokens(&toks_u32);
         let next = s.sampler.sample(s.inner.logits());
         s.last_token = Some(next);
+        s.drafter.push_token(next);
     }
     AegonStatus::Ok
 }
@@ -576,6 +600,14 @@ pub unsafe extern "C" fn aegon_decode_step(
         return AegonStatus::ErrInvalidArg;
     }
     let s = unsafe { &mut *session };
+
+    // Fast path: emit an already GPU-verified speculative token from the queue!
+    if let Some(tok) = s.pending_tokens.pop_front() {
+        s.decode_tokens += 1;
+        unsafe { *out_next_token = tok as i32 };
+        return AegonStatus::Ok;
+    }
+
     let tok = match s.last_token {
         Some(t) => t,
         None => {
@@ -583,6 +615,64 @@ pub unsafe extern "C" fn aegon_decode_step(
             return AegonStatus::ErrInvalidArg;
         }
     };
+
+    // Speculative decode path: if backend supports 4-token tiled verify and N-gram drafter has candidates
+    if s.speculative_enabled {
+        if let SessionInner::Qwen35Vulkan(vs) = &mut s.inner {
+            let room = vs.max_ctx.saturating_sub(vs.pos + 1).min(3);
+            if room >= 1 {
+                s.drafter.draft(&mut s.draft_buf);
+                if s.draft_buf.len() > room {
+                    s.draft_buf.truncate(room);
+                }
+                if !s.draft_buf.is_empty() {
+                    let k = s.draft_buf.len();
+                    s.verify_batch_buf.clear();
+                    s.verify_batch_buf.push(tok);
+                    s.verify_batch_buf.extend_from_slice(&s.draft_buf);
+
+                    let t0 = Instant::now();
+                    if let Err(e) = vs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf) {
+                        set_last_error(e);
+                        return AegonStatus::ErrContextFull;
+                    }
+                    let logit_refs: Vec<&[f32]> = s.verify_logits_buf[..k + 1]
+                        .iter()
+                        .map(|v| v.as_slice())
+                        .collect();
+                    let mut outcome = verify_draft_with_sampler(&s.draft_buf, &logit_refs, &mut s.sampler);
+
+                    // Stop cleanly if an EOS token appears inside the verified batch so post-EOS never commits
+                    let eos_ids = &vs.model.cfg.eos_token_ids;
+                    if let Some(eos_idx) = outcome.emitted.iter().position(|t| eos_ids.contains(t)) {
+                        outcome.emitted.truncate(eos_idx + 1);
+                        outcome.accepted_drafts = outcome.accepted_drafts.min(eos_idx);
+                        outcome.keep_tokens = 1 + outcome.accepted_drafts;
+                    }
+
+                    if let Err(e) = vs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens) {
+                        set_last_error(e);
+                        return AegonStatus::ErrBackend;
+                    }
+                    s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+                    s.drafter.total_drafted += k as u64;
+                    s.drafter.total_accepted += outcome.accepted_drafts as u64;
+
+                    let first = outcome.emitted[0];
+                    let last_unfed = *outcome.emitted.last().unwrap();
+                    s.drafter.extend_tokens(&outcome.emitted);
+                    for &t in &outcome.emitted[1..] {
+                        s.pending_tokens.push_back(t);
+                    }
+                    s.last_token = Some(last_unfed);
+                    s.decode_tokens += 1;
+                    unsafe { *out_next_token = first as i32 };
+                    return AegonStatus::Ok;
+                }
+            }
+        }
+    }
+
     let t0 = Instant::now();
     if let Err(e) = s.inner.forward_token(tok, true) {
         set_last_error(e);
@@ -592,6 +682,7 @@ pub unsafe extern "C" fn aegon_decode_step(
     s.decode_tokens += 1;
     s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
     s.last_token = Some(next);
+    s.drafter.push_token(next);
     unsafe { *out_next_token = next as i32 };
     AegonStatus::Ok
 }
@@ -645,6 +736,14 @@ pub unsafe extern "C" fn aegon_generate(
             return st;
         }
         cur = next_i32 as u32;
+    }
+    if s.drafter.total_drafted > 0 && std::env::var("AEGON_DEBUG_SPEC").is_ok() {
+        eprintln!(
+            "[aegon:spec] drafted={} accepted={} rate={:.1}%",
+            s.drafter.total_drafted,
+            s.drafter.total_accepted,
+            s.drafter.acceptance_rate() * 100.0
+        );
     }
     AegonStatus::Ok
 }

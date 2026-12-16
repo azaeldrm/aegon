@@ -1,6 +1,6 @@
 # expo-aegon
 
-Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (ARM64 CPU + Qualcomm Hexagon v75 NPU via upstream LLVM — zero proprietary vendor SDKs).
+Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (Qualcomm Hexagon v75 NPU + Adreno/Mali Vulkan 1.1 Compute + ARM64 CPU oracle — zero proprietary vendor SDKs).
 
 ## Android & Hexagon DSP Packaging Architecture
 
@@ -61,9 +61,21 @@ Then install dependencies:
 npm install
 ```
 
-### 2. Autolinking & Prebuild
+### 2. Autolinking, Config Plugin & Prebuild
 
-Because `expo-aegon` ships `expo-module.config.json` and an Android library `AndroidManifest.xml` with `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`, Expo Modules autolinking wires it up automatically with no custom config plugin required.
+Because `expo-aegon` ships `expo-module.config.json` and `android/src/main/AndroidManifest.xml` with `<uses-native-library android:name="libcdsprpc.so" android:required="false" />`, Expo Modules autolinking wires it up automatically.
+
+If you are migrating from Murmur's `plugins/with-android-npu-packaging.js` (LiteRT/QNN), replace it with Aegon's zero-SDK config plugin in `app.config.ts` / `app.json`:
+
+```json
+{
+  "expo": {
+    "plugins": ["./node_modules/expo-aegon/plugin/withAegonAndroid"]
+  }
+}
+```
+
+This removes all Qualcomm QNN / LiteRT `.so` exclude workarounds and Java bytecode patches while ensuring `expo.useLegacyPackaging=true` and `libcdsprpc.so` are configured cleanly.
 
 Just regenerate / build the native Android project (development build — Expo Go cannot load custom native modules):
 
@@ -72,7 +84,31 @@ npx expo prebuild --platform android
 npx expo run:android --variant release
 ```
 
-> **Optional Expo Config Plugin note:** If your app enforces `abiFilters` or `extractNativeLibs` in `app.json` / `expo-build-properties`, ensure `arm64-v8a` is included (Aegon targets 64-bit Android) and `packagingOptions.jniLibs.useLegacyPackaging` is not forced to `false` if you need extracted `.so` paths on older tooling.
+## Murmur Drop-In Adapter (`MurmurEdgeLlm` Compatible)
+
+`expo-aegon` includes `createMurmurAegonAdapter()`, matching Murmur's `MurmurEdgeLlmModule` contract (`llmLoad`, `llmGenerate` with sequential FIFO queuing and `onToken({ requestId, text })`, `llmCancel`, `llmRelease`, 60 s idle auto-release, `EdgeLlmAnswer`, `EdgeLlmErrorCode`, and automatic Gemma 4 / Qwen3.5 / Qwen4 chat templates):
+
+```ts
+import { createMurmurAegonAdapter } from 'expo-aegon';
+
+const edgeLlm = createMurmurAegonAdapter({
+  backend: 'auto', // Hexagon v75 NPU -> Vulkan 1.1 Compute -> CPU oracle
+  idleTimeoutMs: 60_000,
+});
+
+const sub = edgeLlm.addTokenListener(({ requestId, text }) => {
+  process.stdout.write(text);
+});
+
+await edgeLlm.llmLoad('/data/local/tmp/Qwen3.5-2B-Q4_K_M.gguf', 4096);
+const answer = await edgeLlm.llmGenerate(
+  'req-1',
+  [{ role: 'user', content: 'Summarize my note in one sentence.' }],
+  { maxTokens: 128, temperature: 0.0 }
+);
+sub.remove();
+await edgeLlm.llmRelease();
+```
 
 ## TypeScript API Usage
 

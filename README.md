@@ -11,14 +11,14 @@ Standalone, zero-SDK, bare-metal on-edge LLM inference engine written in Rust + 
 - **Zero external Rust crate dependencies**: Entire workspace builds offline in ~4 seconds.
 
 ## Workspace Layout
-- `crates/aegon-core`: Native GGUF v2/v3 parser & block kernels, `.aegon` v1 container & streaming packer (`aegon_pack`), `Q4_G32` SoA quantization, Gemma 4 config, BPE tokenizer (`AEGTOK1` & GGUF), sampler.
+- `crates/aegon-core`: Native GGUF v2/v3 parser (including multi-shard Split-GGUF) & block kernels, `.aegon` v1 container & streaming packer (`aegon_pack`), `Q4_G32` / `Q2_G32` SoA quantization, `PagedQ8KvCache` + `QsaIndexerState`, lossless speculative decoding (`mtp.rs`), BPE tokenizer (`AEGTOK1` & GGUF), sampler.
 - `crates/aegon-cpu`: Persistent thread-pool CPU backend (bit-exact reference oracle + ARM64 `dotprod`/`fp16` fast path).
 - `crates/aegon-hexagon`: Zero-SDK FastRPC host + persistent 4-HVX / 8 MB VTCM Hexagon v75 runtime (Gemma 4, Qwen3.5, and 100%-Hexagon Qwen4-35B-A3B mixed `Q2_K`/`Q4_K` MoE + LRU cache).
 - `crates/aegon-vulkan`: Zero-SDK `dlopen("libvulkan.so")` Vulkan 1.1 Compute runtime + 12 `spirv-val`-verified SPIR-V shaders (Adreno 750, MediaTek Mali-G710, and desktop GPUs) supporting Gemma 4, Qwen3.5 (with batched multi-token prefill), and Qwen4-35B-A3B MoE.
 - `dsp/aegon_dsp`: Bare-metal Hexagon v75 C kernels (4 persistent HVX threads, 8 MB VTCM, `Q4_G32`/`Q2_G32`/`Q2_K`/`Q4_K`, 4-token batched prefill GEMM, fused MoE + DeltaNet/GQA).
 - `crates/aegon-abi`: Stable C ABI (`libaegon.so`) and `aegon-cli`.
 - `crates/aegon-probe`: Milestone 0 hardware capability & ceiling probes (Hexagon, Vulkan, CPU, Android APK sandbox).
-- `bindings/expo-aegon`: Standalone Android / Expo native module (TypeScript + Kotlin + JNI) bundling `libaegon.so` + `assets/dsp/libaegon_dsp_skel.so` with zero vendor SDK artifacts.
+- `bindings/expo-aegon`: Standalone Android / Expo native module (TypeScript + Kotlin + JNI) bundling `libaegon.so` + `assets/dsp/libaegon_dsp_skel.so`, including a drop-in Murmur `MurmurEdgeLlm` adapter (`createMurmurAegonAdapter`), Gemma 4 / Qwen3.5 / Qwen4 chat templates, and zero-SDK Expo config plugin (`plugin/withAegonAndroid.js`).
 
 ## Toolchain Setup
 ```bash
@@ -30,7 +30,7 @@ Installs upstream LLVM 23.1.8 (with Hexagon backend) into `.toolchain/llvm` (git
 ```bash
 ./scripts/build-android.sh /tmp/aegon-android-dist
 ```
-Produces `libaegon.so` (~905 KB), `libaegon_dsp_skel.so` (~51 KB), `aegon-cli`, `hvx_gemv_bench`, and `aegon.h`.
+Produces `libaegon.so` (~1.5 MB), `libaegon_dsp_skel.so` (~120 KB), `aegon-cli`, `hvx_gemv_bench`, and `aegon.h`.
 
 ## Measured Milestones (Samsung S24 Ultra — Snapdragon 8 Gen 3, SELinux Enforcing)
 All models below run **directly from Unsloth HuggingFace `.gguf` files** with zero conversion step and zero proprietary vendor SDKs (`libaegon.so` = 993 KB, `libaegon_dsp_skel.so` = 79 KB):
@@ -48,6 +48,18 @@ Tested end-to-end on hardware Vulkan GPU (`--backend vulkan`, same SPIR-V shader
 - **`gemma-4-E4B-it-Q4_K_M.gguf`**: Single-command-buffer 42L SWA+Full + KV-sharing + PLE + GeGLU (`8.62 tok/s` prefill, `4.44 tok/s` decode), exact output.
 - **`Qwen4-35B-A3B-Q2_K` (3-shard, 26.1 GB)**: Mixed `Q2_K`/`Q4_K` GPU-resident LRU expert cache (`5.34 tok/s` prefill, `4.92 tok/s` decode), exact output.
 - **Auto backend routing**: `Hexagon NPU → Vulkan GPU → CPU oracle`.
+
+### Milestone 4 — Lossless Speculative Decoding (MTP / N-Gram) & Murmur Drop-In Pack
+- **Zero-Replay Speculative Verification (`crates/aegon-core/src/mtp.rs`, `qwen35_vk.rs`, `aegon-abi`)**:
+  - Zero-memory `< 2 µs` prompt/history `NgramDrafter` + batched 4-token tiled `vk_q4_gemm` GPU verification (`forward_verify_batch`) + per-step DeltaNet GPU snapshot rollback (`commit_verify`, zero layer replay even on full rejection).
+  - Live Vulkan verification on `Qwen3.5-2B-Q4_K_M.gguf` (`--temp 0`):
+    - **Grounded Q&A / note extraction**: **`31.46 tok/s`** vs **`13.45 tok/s`** baseline (**2.34× decode speedup**, `93.9%` acceptance rate, 100% bit-exact identical output).
+    - **Open-ended prose**: **`14.20 tok/s`** vs **`13.72 tok/s`** baseline (`55.6%` acceptance rate, zero regression, 100% bit-exact identical output).
+    - Transparently enabled by default behind the unchanged C ABI (`AEGON_SPECULATIVE=0` disables for A/B testing).
+- **Murmur Drop-In Integration Pack (`bindings/expo-aegon/`)**:
+  - `src/murmurAdapter.ts`: Exact drop-in for Murmur's `MurmurEdgeLlmModule` (`llmLoad`, FIFO-queued `llmGenerate` with `onToken({ requestId, text })` & `firstTokenMs`, `llmCancel`, `llmRelease`, 60 s idle auto-release, `EdgeLlmErrorCode`).
+  - `src/chatTemplate.ts`: Auto-detecting Gemma 4, Qwen3.5, Qwen4 MoE, and ChatML prompt formatter.
+  - `plugin/withAegonAndroid.js`: Zero-SDK Expo config plugin replacing Murmur's QNN/LiteRT `.so` exclude workarounds (`libcdsprpc.so` + `expo.useLegacyPackaging=true`).
 
 - **Milestone 0 (Hardware Probes & APK Sandbox Gate)**:
   - Verified unsigned CDSP PD execution from both `adb shell` and an unprivileged retail Android APK (`u:r:untrusted_app_34:s0`): 4× 128B HVX, 8 MB VTCM (`318.14 GB/s` 4T), Turbo clock `1939 MHz`, `RPC_POLL_QOS` RTT `62 µs`, Adreno 750 Vulkan 1.3 (`55.6 GB/s`, `1.78 TFLOP/s` FP32), ARM64 `i8mm` (`1.49 TOPS`).

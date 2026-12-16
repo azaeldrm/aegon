@@ -70,8 +70,11 @@ const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: VkFlags = 1;
 const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: VkFlags = 2;
 const VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT: VkFlags = 1;
 const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: VkFlags = 0x0000_0800;
+const VK_PIPELINE_STAGE_TRANSFER_BIT: VkFlags = 0x0000_1000;
 const VK_ACCESS_SHADER_READ_BIT: VkFlags = 0x0000_0020;
 const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
+const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
+const VK_ACCESS_TRANSFER_WRITE_BIT: VkFlags = 0x0000_1000;
 const VK_WHOLE_SIZE: VkDeviceSize = !0u64;
 
 const fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
@@ -1180,6 +1183,32 @@ impl VkContext {
                 self.cmd_buf,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+    }
+
+    pub fn barrier_transfer(&self) {
+        let mb = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT
+                | VK_ACCESS_TRANSFER_READ_BIT
+                | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        unsafe {
+            (self.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0,
                 1,
                 &mb,

@@ -333,6 +333,26 @@ export async function getStats(session: SessionHandle): Promise<SessionStats> {
   return enrichStats(raw);
 }
 
+export {
+  detectChatTemplate,
+  formatChatMessages,
+  type ChatTemplateFamily,
+  type EdgeLlmMessage,
+  type FormatChatOptions,
+} from './chatTemplate';
+
+export {
+  createMurmurAegonAdapter,
+  EdgeLlmError,
+  type AegonDriver,
+  type EdgeLlmAnswer,
+  type EdgeLlmErrorCode,
+  type EdgeLlmTokenEvent,
+  type EdgeLlmTokenSubscription,
+  type MurmurAegonAdapter,
+  type MurmurAegonAdapterOptions,
+} from './murmurAdapter';
+
 export default {
   createEngine,
   destroyEngine,

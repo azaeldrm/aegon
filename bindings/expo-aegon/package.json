@@ -7,6 +7,7 @@
   "files": [
     "build",
     "src",
+    "plugin",
     "android",
     "expo-module.config.json",
     "README.md"
