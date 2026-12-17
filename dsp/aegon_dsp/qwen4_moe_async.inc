@@ -1,0 +1,910 @@
+// ============================================================================
+// Qwen4-35B-A3B Async DSP+UFS Pipelined MoE (Methods 14 & 15) +
+// Batched Expert-Grouped Q2_G32 Prefill (Method 16)
+//
+// Included directly after `op_run_qwen4_moe_and_next` in `aegon_dsp_skel.c`.
+// Uses ONLY symbols already declared before `op_run_qwen4_moe_and_next`.
+// Zero large stack allocations (all scratch in g_prefill_l2 / g_l2_scratch).
+// ============================================================================
+
+#define Q4_PREFILL_MAX_B    16u
+#define Q4_PREFILL_MAX_UNIQ 128u
+
+// Self-contained batched dispatch helpers (safe regardless of include position
+// relative to dispatch_quant_xb / dispatch_q4_gemm_b in aegon_dsp_skel.c).
+static inline void q4p_dispatch_quant_xb(const float *x_all, uint32_t batch, uint32_t cols) {
+    g_ctx.job_kind = JOB_KIND_QUANT_B;
+    g_ctx.quant_job.src0 = x_all;
+    g_ctx.quant_job.src1 = NULL;
+    g_ctx.quant_job.cols = cols;
+    g_ctx.quant_job.batch = batch;
+    dispatch_current_job();
+}
+
+static inline void q4p_dispatch_swiglu_quant_xb(
+    const float *gate_all, const float *up_all, uint32_t batch, uint32_t cols
+) {
+    g_ctx.job_kind = JOB_KIND_SWIGLU_QB;
+    g_ctx.quant_job.src0 = gate_all;
+    g_ctx.quant_job.src1 = up_all;
+    g_ctx.quant_job.cols = cols;
+    g_ctx.quant_job.batch = batch;
+    dispatch_current_job();
+}
+
+static inline void q4p_dispatch_q4_gemm_b(
+    const uint8_t *qs_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out
+) {
+    g_ctx.job_kind = JOB_KIND_Q4_GEMM_B;
+    g_ctx.gemm_b_job.qs_all = qs_all;
+    g_ctx.gemm_b_job.sc_all = sc_all;
+    g_ctx.gemm_b_job.rows = rows;
+    g_ctx.gemm_b_job.cols = cols;
+    g_ctx.gemm_b_job.batch = batch;
+    g_ctx.gemm_b_job.out = out;
+    dispatch_current_job();
+}
+
+// ============================================================================
+// Method 14: Execute cached hit experts concurrently while ARM64 reads UFS misses.
+// Accumulates hit expert outputs directly onto `g_q4_shexp_out` (which already
+// holds the Shared Expert output from `run_qwen4_trunk_inplace`), leaving
+// `g_q4_h_streams` untouched for Method 15.
+//
+// in[0]:  qwen4_moe_step_desc_t (top_k = n_hits, exp_dsp_va[0..n_hits], top_w[0..n_hits])
+// out[0]: uint64_t[4] { cycles, total_ticks, n_hits, 0 }
+// ============================================================================
+static int op_run_qwen4_moe_hits(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 1 || n_out < 1) return -1;
+    const qwen4_moe_step_desc_t *D = (const qwen4_moe_step_desc_t *)pra[0].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in].buf.pv;
+
+    uint32_t top_k = D->top_k;
+    uint32_t hs = D->hs;
+    if (top_k > 16u || hs > 2048u) return -2;
+
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+
+    if (top_k > 0u) {
+        if (D->gate_is_q4k == 2u) {
+            quantize_act_q2g32(
+                g_q4_mixed_in, hs,
+                g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3],
+                g_x_q2g_sc_hf, g_x_q2g_sum_x3
+            );
+            g_ctx.job_kind = JOB_KIND_Q2G32_EXPERTS;
+        } else {
+            if (!D->gate_is_q4k || !D->up_is_q4k) {
+                quantize_act_q2k(g_q4_mixed_in, hs, g_q2k_x_vec, g_q2k_x_sc, g_q2k_x_msum);
+            }
+            if (D->gate_is_q4k || D->up_is_q4k) {
+                quantize_act_q4k(g_q4_mixed_in, hs, g_q4k_x_lo, g_q4k_x_hi, g_q4k_x_sc, g_q4k_x_msum);
+            }
+            g_ctx.job_kind = JOB_KIND_Q2K_EXPERTS;
+        }
+        g_ctx.q2k_job.top_k = top_k;
+        g_ctx.q2k_job.hs = hs;
+        g_ctx.q2k_job.inter = D->inter;
+        g_ctx.q2k_job.gate_bytes = D->gate_bytes;
+        g_ctx.q2k_job.up_bytes = D->up_bytes;
+        g_ctx.q2k_job.gate_is_q4k = D->gate_is_q4k;
+        g_ctx.q2k_job.up_is_q4k = D->up_is_q4k;
+        g_ctx.q2k_job.down_is_q4k = D->down_is_q4k;
+        for (uint32_t k = 0; k < top_k; k++) {
+            g_ctx.q2k_job.exp_dsp_va[k] = D->exp_dsp_va[k];
+            g_ctx.q2k_job.top_w[k] = D->top_w[k];
+        }
+        for (uint32_t t = 0; t < g_ctx.n_threads; t++) {
+            g_ctx.q2k_job.thr_out[t] = g_q4_thr_moe[t];
+        }
+        dispatch_current_job();
+
+        // Accumulate 4 per-thread hit expert sums directly onto g_q4_shexp_out
+        uint32_t nt = g_ctx.n_threads;
+        uint32_t hs_v = hs >> 5;
+        HVX_Vector *sh_v = (HVX_Vector *)g_q4_shexp_out;
+        for (uint32_t v = 0; v < hs_v; v++) {
+            HVX_Vector acc = sh_v[v];
+            for (uint32_t t = 0; t < nt; t++) {
+                const HVX_Vector *tv = (const HVX_Vector *)g_q4_thr_moe[t];
+                acc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(acc, tv[v]));
+            }
+            sh_v[v] = acc;
+        }
+    }
+
+    uint64_t t1 = read_utimer();
+    uint64_t c1 = read_upcycle();
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+
+    stats[0] = c1 - c0;
+    stats[1] = t1 - t0;
+    stats[2] = top_k;
+    stats[3] = 0;
+    return 0;
+}
+
+// ============================================================================
+// Method 15: Execute missed experts (after ARM64 finishes UFS load + FastRPC
+// cache sync), combine with `g_q4_shexp_out` (Shared Expert + Method 14 Hits),
+// inject into 4 HC streams (`g_q4_h_streams`), and optionally fuse `next_layer`!
+//
+// in[0]:        qwen4_moe_step_desc_t (top_k = n_misses, ..., next_layer)
+// in[1]:        aux_buf [cos(64), sin(64)]
+// in[2..n_in]:  newly-filled LRU miss slot buffers (auto cache-synced by FastRPC!)
+// out[0]:       qwen4_route_out_t (populated when has_next_layer == 1)
+// out[1]:       h_streams_out (populated when return_h_streams == 1; 4B dummy otherwise)
+// out[2]:       uint64_t[4] { cycles, total_ticks, moe_ticks, trunk_ticks }
+// ============================================================================
+static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 2 || n_out < 3) return -1;
+    const qwen4_moe_step_desc_t *D = (const qwen4_moe_step_desc_t *)pra[0].buf.pv;
+    const float *aux = (const float *)pra[1].buf.pv;
+    qwen4_route_out_t *ro = (qwen4_route_out_t *)pra[n_in].buf.pv;
+    float *h_out = (float *)pra[n_in + 1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
+
+    uint32_t top_k = D->top_k;
+    uint32_t hs = D->hs;
+    uint32_t hc = D->hc;
+    if (top_k > 16u || hs > 2048u || hc > 4u) return -2;
+
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+
+    if (top_k > 0u) {
+        if (D->gate_is_q4k == 2u) {
+            quantize_act_q2g32(
+                g_q4_mixed_in, hs,
+                g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3],
+                g_x_q2g_sc_hf, g_x_q2g_sum_x3
+            );
+            g_ctx.job_kind = JOB_KIND_Q2G32_EXPERTS;
+        } else {
+            if (!D->gate_is_q4k || !D->up_is_q4k) {
+                quantize_act_q2k(g_q4_mixed_in, hs, g_q2k_x_vec, g_q2k_x_sc, g_q2k_x_msum);
+            }
+            if (D->gate_is_q4k || D->up_is_q4k) {
+                quantize_act_q4k(g_q4_mixed_in, hs, g_q4k_x_lo, g_q4k_x_hi, g_q4k_x_sc, g_q4k_x_msum);
+            }
+            g_ctx.job_kind = JOB_KIND_Q2K_EXPERTS;
+        }
+        g_ctx.q2k_job.top_k = top_k;
+        g_ctx.q2k_job.hs = hs;
+        g_ctx.q2k_job.inter = D->inter;
+        g_ctx.q2k_job.gate_bytes = D->gate_bytes;
+        g_ctx.q2k_job.up_bytes = D->up_bytes;
+        g_ctx.q2k_job.gate_is_q4k = D->gate_is_q4k;
+        g_ctx.q2k_job.up_is_q4k = D->up_is_q4k;
+        g_ctx.q2k_job.down_is_q4k = D->down_is_q4k;
+        for (uint32_t k = 0; k < top_k; k++) {
+            g_ctx.q2k_job.exp_dsp_va[k] = D->exp_dsp_va[k];
+            g_ctx.q2k_job.top_w[k] = D->top_w[k];
+        }
+        for (uint32_t t = 0; t < g_ctx.n_threads; t++) {
+            g_ctx.q2k_job.thr_out[t] = g_q4_thr_moe[t];
+        }
+        dispatch_current_job();
+
+        uint32_t nt = g_ctx.n_threads;
+        uint32_t hs_v = hs >> 5;
+        const HVX_Vector *sh_v = (const HVX_Vector *)g_q4_shexp_out;
+        HVX_Vector vinj[4];
+        for (uint32_t s = 0; s < hc; s++) vinj[s] = hvx_splat_f32(g_q4_ffn_inj[s]);
+        for (uint32_t v = 0; v < hs_v; v++) {
+            HVX_Vector acc = sh_v[v];
+            for (uint32_t t = 0; t < nt; t++) {
+                const HVX_Vector *tv = (const HVX_Vector *)g_q4_thr_moe[t];
+                acc = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(acc, tv[v]));
+            }
+            for (uint32_t s = 0; s < hc; s++) {
+                HVX_Vector *hv = (HVX_Vector *)(g_q4_h_streams + (size_t)s * hs);
+                hv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(acc, vinj[s]), hv[v]));
+            }
+        }
+    } else {
+        uint32_t hs_v = hs >> 5;
+        const HVX_Vector *sh_v = (const HVX_Vector *)g_q4_shexp_out;
+        HVX_Vector vinj[4];
+        for (uint32_t s = 0; s < hc; s++) vinj[s] = hvx_splat_f32(g_q4_ffn_inj[s]);
+        for (uint32_t v = 0; v < hs_v; v++) {
+            HVX_Vector acc = sh_v[v];
+            for (uint32_t s = 0; s < hc; s++) {
+                HVX_Vector *hv = (HVX_Vector *)(g_q4_h_streams + (size_t)s * hs);
+                hv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(acc, vinj[s]), hv[v]));
+            }
+        }
+    }
+    uint64_t t_moe = read_utimer();
+
+    if (D->has_next_layer) {
+        run_qwen4_trunk_inplace(&D->next_layer, aux, ro);
+    }
+    uint64_t t1 = read_utimer();
+    uint64_t c1 = read_upcycle();
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+
+    if (D->return_h_streams) {
+        __builtin_memcpy(h_out, g_q4_h_streams, (size_t)hc * hs * sizeof(float));
+    }
+    stats[0] = c1 - c0;
+    stats[1] = t1 - t0;
+    stats[2] = t_moe - t0;
+    stats[3] = t1 - t_moe;
+    return 0;
+}
+
+// ============================================================================
+// Method 16: Batched Multi-Token Qwen4 Prefill (up to B=16 tokens per pass)
+//   op_code == 0: Batched Dense Trunk (HC Attn -> DeltaNet/FullGQA -> HC FFN
+//                 -> Router -> Gated Shared Expert) keeping h_streams_b,
+//                 mixed_in_b, shexp_out_b, ffn_inj_b persistent in g_prefill_l2.
+//   op_code == 1: Expert-Grouped Q2_G32 MoE (supports chunked double-buffered
+//                 Hit/Miss overlap!) + optional HC inject + optional h_streams_out.
+// ============================================================================
+typedef struct {
+    uint32_t op_code;        // 0 = trunk_b, 1 = moe_group_b
+    uint32_t batch;          // 1..Q4_PREFILL_MAX_B
+    uint32_t flags;          // op 0: bit0=load_h_in; op 1: bit0=prequant, bit1=do_inject, bit2=return_h_out
+    uint32_t hs;
+    uint32_t hc;
+    uint32_t inter;
+    uint32_t gate_bytes;
+    uint32_t up_bytes;
+    uint32_t n_groups;       // op 1: unique expert count (0..Q4_PREFILL_MAX_UNIQ)
+    uint32_t _pad0;
+    qwen4_layer_desc_t layer;// op 0: layer descriptor (layer.pos = pos0)
+} qwen4_prefill_desc_t;
+
+typedef struct {
+    uint32_t exp_dsp_va;
+    uint32_t n_toks;
+    uint8_t  tok_idx[Q4_PREFILL_MAX_B];
+    float    tok_w[Q4_PREFILL_MAX_B];
+} qwen4_exp_group_t;
+
+// Persistent L2 offsets inside g_prefill_l2 (4096 KB total, all 128B aligned):
+//   [   0 KB ..  512 KB): h_streams_b[16][8192]
+//   [ 512 KB ..  640 KB): mixed_in_b[16][2048]
+//   [ 640 KB ..  768 KB): shexp_out_b[16][2048]
+//   [ 768 KB ..  772 KB): ffn_inj_b[16][4]
+//   [ 772 KB ..  832 KB): pre-quantized Q2_G32 mixed_in_b[16] (16 * 2432 B = 38 KB)
+//   [ 832 KB .. 4096 KB): 3264 KB phase-overlaid scratch
+#define Q4P_OFF_H_STREAMS   (  0u * 1024u)
+#define Q4P_OFF_MIXED_IN    (512u * 1024u)
+#define Q4P_OFF_SHEXP_OUT   (640u * 1024u)
+#define Q4P_OFF_FFN_INJ     (768u * 1024u)
+#define Q4P_OFF_Q2G_TABLE   (772u * 1024u)
+#define Q4P_OFF_SCRATCH     (832u * 1024u)
+#define Q4P_Q2G_TOK_STRIDE  2432u // 4*512 (xq0..3) + 128 (sc) + 256 (sum)
+
+static inline size_t q4p_align128(size_t x) {
+    return (x + 127u) & ~((size_t)127u);
+}
+
+static void q4p_hc_mix_batch(
+    const float *h_streams_b,
+    const uint8_t *slab,
+    uint32_t norm_off,
+    uint32_t down_qs_off, uint32_t down_sc_off,
+    uint32_t up_qs_off, uint32_t up_sc_off,
+    uint32_t batch, uint32_t hs, uint32_t hc, uint32_t lr, float eps,
+    float *mixed_out_b, float *inj_out_b
+) {
+    uint32_t hc_hs = hc * hs;
+    float inv_hc = 1.0f / (float)hc;
+    const float *nw = (const float *)(slab + norm_off);
+
+    size_t off = Q4P_OFF_SCRATCH;
+    float *hc_norm_b  = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
+    float *down_b     = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * (lr + hc) * 4u);
+    float *down_act_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * lr * 4u);
+    float *up_b       = (float *)(g_prefill_l2 + off);
+
+    for (uint32_t t = 0; t < batch; t++) {
+        const float *ht = h_streams_b + (size_t)t * hc_hs;
+        float *nt = hc_norm_b + (size_t)t * hc_hs;
+        for (uint32_t s = 0; s < hc; s++) {
+            dsp_rmsnorm(ht + (size_t)s * hs, nw + (size_t)s * hs, hs, eps, nt + (size_t)s * hs);
+        }
+    }
+
+    q4p_dispatch_quant_xb(hc_norm_b, batch, hc_hs);
+    q4p_dispatch_q4_gemm_b(
+        slab + down_qs_off, (const uint16_t *)(slab + down_sc_off),
+        lr + hc, hc_hs, batch, down_b
+    );
+
+    uint32_t down_stride = lr + hc;
+    for (uint32_t t = 0; t < batch; t++) {
+        const float *dt = down_b + (size_t)t * down_stride;
+        float *da = down_act_b + (size_t)t * lr;
+        float *inj = inj_out_b + (size_t)t * hc;
+        for (uint32_t i = 0; i < lr; i++) {
+            da[i] = dsp_silu_fast(dt[i] * inv_hc);
+        }
+        for (uint32_t s = 0; s < hc; s++) {
+            inj[s] = 2.0f * dsp_sigmoid_fast(dt[lr + s] * inv_hc);
+        }
+    }
+
+    q4p_dispatch_quant_xb(down_act_b, batch, lr);
+    q4p_dispatch_q4_gemm_b(
+        slab + up_qs_off, (const uint16_t *)(slab + up_sc_off),
+        hc_hs, lr, batch, up_b
+    );
+
+    for (uint32_t t = 0; t < batch; t++) {
+        dispatch_hc_sigmoid_mix(
+            up_b + (size_t)t * hc_hs,
+            hc_norm_b + (size_t)t * hc_hs,
+            mixed_out_b + (size_t)t * hs,
+            hs, hc, inv_hc
+        );
+    }
+}
+
+__attribute__((noinline))
+static int q4p_run_trunk_batch(
+    const qwen4_prefill_desc_t *D,
+    const float *aux_all,
+    const float *h_in,
+    qwen4_route_out_t *route_out_b
+) {
+    const qwen4_layer_desc_t *L = &D->layer;
+    const uint8_t *slab = (const uint8_t *)(uintptr_t)L->slab_dsp_va;
+    uint8_t *state_buf = (uint8_t *)(uintptr_t)L->state_dsp_va;
+
+    uint32_t batch = D->batch;
+    uint32_t hs = L->hidden_size;
+    uint32_t hc = L->hc_count;
+    uint32_t lr = L->hc_lowrank;
+    uint32_t hc_hs = hc * hs;
+    uint32_t n_heads = L->num_heads;
+    uint32_t n_kv = L->num_kv_heads;
+    uint32_t hd = L->head_dim;
+    uint32_t rotary_dim = L->rotary_dim;
+    uint32_t q_dim = n_heads * hd;
+    uint32_t kv_dim = n_kv * hd;
+    uint32_t n_kh = L->ssm_num_k_heads;
+    uint32_t n_vh = L->ssm_num_v_heads;
+    uint32_t d_k = L->ssm_state_size;
+    uint32_t inner = L->ssm_inner_size;
+    uint32_t d_v = inner / n_vh;
+    uint32_t qk_dim = n_kh * d_k;
+    uint32_t qkv_dim = 2u * qk_dim + inner;
+    uint32_t pos0 = L->pos;
+    float eps = L->rms_norm_eps;
+    float attn_scale = 1.0f / dsp_sqrtf((float)hd);
+
+    if (hs > 2048u || hc > 4u || (hs & 255u) != 0u || (lr & 255u) != 0u) return -2;
+
+    float *h_streams_b = (float *)(g_prefill_l2 + Q4P_OFF_H_STREAMS);
+    float *mixed_in_b  = (float *)(g_prefill_l2 + Q4P_OFF_MIXED_IN);
+    float *shexp_out_b = (float *)(g_prefill_l2 + Q4P_OFF_SHEXP_OUT);
+    float *ffn_inj_b   = (float *)(g_prefill_l2 + Q4P_OFF_FFN_INJ);
+
+    // Off-stack small scratch inside g_l2_scratch:
+    float *scores      = (float *)(g_l2_scratch + 164u * 1024u); // 256 KB
+    float *alpha_buf   = (float *)(g_l2_scratch + 420u * 1024u); //   8 KB
+    float *beta_buf    = (float *)(g_l2_scratch + 428u * 1024u); //   8 KB
+    float *attn_inj_b  = (float *)(g_l2_scratch + 436u * 1024u); //   1 KB
+
+    if (D->flags & 1u) {
+        __builtin_memcpy(h_streams_b, h_in, (size_t)batch * hc_hs * sizeof(float));
+    }
+
+    // 1. Batched Attention Hyper-Connection mix
+    q4p_hc_mix_batch(
+        h_streams_b, slab,
+        L->hc_attn_norm_off,
+        L->hc_attn_down_qs_off, L->hc_attn_down_sc_off,
+        L->hc_attn_up_qs_off, L->hc_attn_up_sc_off,
+        batch, hs, hc, lr, eps,
+        mixed_in_b, attn_inj_b
+    );
+
+    // 2. Batched DeltaNet or Full GQA
+    float *sublayer_b = NULL;
+    if (!L->is_full_attn) {
+        size_t off = Q4P_OFF_SCRATCH;
+        float *qkv_gate_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * (qkv_dim + inner) * 4u);
+        float *qkv_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * qkv_dim * 4u);
+        float *z_b        = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * inner * 4u);
+        float *attn_b     = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * inner * 4u);
+        sublayer_b        = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hs * 4u);
+        if (off > sizeof(g_prefill_l2)) return -3;
+
+        q4p_dispatch_quant_xb(mixed_in_b, batch, hs);
+        q4p_dispatch_q4_gemm_b(
+            slab + L->qkv_gate_qs_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
+            qkv_dim + inner, hs, batch, qkv_gate_b
+        );
+
+        // Qwen4 beta_alpha_f32 layout: rows [0..n_vh) = beta_raw, rows [n_vh..2*n_vh) = alpha
+        const float *ba_f32 = (const float *)(slab + L->beta_alpha_f32_off);
+        dispatch_f32_gemm_ab_b(
+            ba_f32 + (size_t)n_vh * hs,
+            ba_f32,
+            mixed_in_b,
+            alpha_buf, beta_buf,
+            n_vh, hs, batch, 64u
+        );
+
+        for (uint32_t t = 0; t < batch; t++) {
+            const float *src = qkv_gate_b + (size_t)t * (qkv_dim + inner);
+            __builtin_memcpy(qkv_b + (size_t)t * qkv_dim, src, (size_t)qkv_dim * sizeof(float));
+            __builtin_memcpy(z_b + (size_t)t * inner, src + qkv_dim, (size_t)inner * sizeof(float));
+        }
+
+        g_ctx.job_kind = JOB_KIND_CONV_SILU_B;
+        g_ctx.conv_job.conv_w = (const float *)(slab + L->ssm_conv1d_off);
+        g_ctx.conv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+        g_ctx.conv_job.conv_out = qkv_b;
+        g_ctx.conv_job.qkv_dim = qkv_dim;
+        g_ctx.conv_job.batch = batch;
+        dispatch_current_job();
+
+        g_ctx.job_kind = JOB_KIND_DELTANET_B;
+        g_ctx.dn_job.q_all = qkv_b;
+        g_ctx.dn_job.z_all = z_b;
+        g_ctx.dn_job.alpha = alpha_buf;
+        g_ctx.dn_job.beta_raw = beta_buf;
+        g_ctx.dn_job.ssm_a = (const float *)(slab + L->ssm_a_off);
+        g_ctx.dn_job.ssm_dt_bias = (const float *)(slab + L->ssm_dt_bias_off);
+        g_ctx.dn_job.ssm_norm = (const float *)(slab + L->ssm_norm_off);
+        g_ctx.dn_job.s_state = (float *)(state_buf + L->state_s_off);
+        g_ctx.dn_job.y_out = attn_b;
+        g_ctx.dn_job.n_k_heads = n_kh;
+        g_ctx.dn_job.n_v_heads = n_vh;
+        g_ctx.dn_job.d_k = d_k;
+        g_ctx.dn_job.d_v = d_v;
+        g_ctx.dn_job.eps = eps;
+        g_ctx.dn_job.use_sigmoid_gate = 1u;
+        g_ctx.dn_job.batch = batch;
+        g_ctx.dn_job.qkv_stride = qkv_dim;
+        g_ctx.dn_job.z_stride = inner;
+        g_ctx.dn_job.ab_stride = 64u;
+        dispatch_current_job();
+
+        q4p_dispatch_quant_xb(attn_b, batch, inner);
+        q4p_dispatch_q4_gemm_b(
+            slab + L->ssm_out_qs_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+            hs, inner, batch, sublayer_b
+        );
+    } else {
+        size_t off = Q4P_OFF_SCRATCH;
+        float *q_gate_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 2u * 4u);
+        float *q_buf_b  = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 4u);
+        float *z_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 4u);
+        float *k_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * kv_dim * 4u);
+        float *v_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * kv_dim * 4u);
+        float *attn_b   = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 4u);
+        sublayer_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hs * 4u);
+        if (off > sizeof(g_prefill_l2)) return -3;
+
+        q4p_dispatch_quant_xb(mixed_in_b, batch, hs);
+        q4p_dispatch_q4_gemm_b(slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off), q_dim * 2u, hs, batch, q_gate_b);
+        q4p_dispatch_q4_gemm_b(slab + L->k_qs_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, batch, k_b);
+        q4p_dispatch_q4_gemm_b(slab + L->v_qs_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, batch, v_b);
+
+        float *kv_k_base = (float *)(state_buf + L->kv_k_off);
+        float *kv_v_base = (float *)(state_buf + L->kv_v_off);
+
+        g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
+        g_ctx.qkv_rope_job.mode = 1u;
+        g_ctx.qkv_rope_job.q_src = q_gate_b;
+        g_ctx.qkv_rope_job.q_dst = q_buf_b;
+        g_ctx.qkv_rope_job.gate_dst = z_b;
+        g_ctx.qkv_rope_job.k_src = k_b;
+        g_ctx.qkv_rope_job.v_src = v_b;
+        g_ctx.qkv_rope_job.q_nw = (const float *)(slab + L->q_norm_off);
+        g_ctx.qkv_rope_job.k_nw = (const float *)(slab + L->k_norm_off);
+        g_ctx.qkv_rope_job.cos_base = aux_all;
+        g_ctx.qkv_rope_job.sin_base = NULL;
+        g_ctx.qkv_rope_job.kv_k_base = kv_k_base;
+        g_ctx.qkv_rope_job.kv_v_base = kv_v_base;
+        g_ctx.qkv_rope_job.eps = eps;
+        g_ctx.qkv_rope_job.batch = batch;
+        g_ctx.qkv_rope_job.n_heads = n_heads;
+        g_ctx.qkv_rope_job.n_kv = n_kv;
+        g_ctx.qkv_rope_job.hd = hd;
+        g_ctx.qkv_rope_job.rotary_dim = rotary_dim;
+        g_ctx.qkv_rope_job.rope_stride = 128u;
+        g_ctx.qkv_rope_job.kv_stride = kv_dim;
+        g_ctx.qkv_rope_job.kv_capacity = L->kv_capacity;
+        g_ctx.qkv_rope_job.is_sliding = 0u;
+        g_ctx.qkv_rope_job.pos0 = pos0;
+        g_ctx.qkv_rope_job.kv_is_fp16 = 0u;
+        dispatch_current_job();
+
+        g_ctx.job_kind = JOB_KIND_ATTN_B;
+        g_ctx.attn_job.q_buf = q_buf_b;
+        g_ctx.attn_job.kv_k_base = kv_k_base;
+        g_ctx.attn_job.kv_v_base = kv_v_base;
+        g_ctx.attn_job.gate_buf = z_b;
+        g_ctx.attn_job.attn_out = attn_b;
+        g_ctx.attn_job.scores_base = scores;
+        g_ctx.attn_job.attn_scale = attn_scale;
+        g_ctx.attn_job.n_heads = n_heads;
+        g_ctx.attn_job.n_kv = n_kv;
+        g_ctx.attn_job.hd = hd;
+        g_ctx.attn_job.kv_stride = kv_dim;
+        g_ctx.attn_job.kv_capacity = L->kv_capacity;
+        g_ctx.attn_job.is_sliding = 0u;
+        g_ctx.attn_job.batch = batch;
+        g_ctx.attn_job.pos0 = pos0;
+        g_ctx.attn_job.sliding_window = 0u;
+        g_ctx.attn_job.kv_is_fp16 = 0u;
+        dispatch_current_job();
+
+        q4p_dispatch_quant_xb(attn_b, batch, q_dim);
+        q4p_dispatch_q4_gemm_b(slab + L->o_qs_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, batch, sublayer_b);
+    }
+
+    // 3. Inject attention output into 4 Hyper-Connection streams (HVX vectorized)
+    {
+        uint32_t hs_v = hs >> 5;
+        for (uint32_t t = 0; t < batch; t++) {
+            const HVX_Vector *sub_v = (const HVX_Vector *)(sublayer_b + (size_t)t * hs);
+            const float *inj_t = attn_inj_b + (size_t)t * hc;
+            for (uint32_t s = 0; s < hc; s++) {
+                HVX_Vector vw = hvx_splat_f32(inj_t[s]);
+                HVX_Vector *hv = (HVX_Vector *)(h_streams_b + ((size_t)t * hc + s) * hs);
+                for (uint32_t v = 0; v < hs_v; v++) {
+                    hv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(sub_v[v], vw), hv[v]));
+                }
+            }
+        }
+    }
+
+    // 4. Batched FFN Hyper-Connection mix
+    q4p_hc_mix_batch(
+        h_streams_b, slab,
+        L->hc_ffn_norm_off,
+        L->hc_ffn_down_qs_off, L->hc_ffn_down_sc_off,
+        L->hc_ffn_up_qs_off, L->hc_ffn_up_sc_off,
+        batch, hs, hc, lr, eps,
+        mixed_in_b, ffn_inj_b
+    );
+
+    // 5. Batched Router (4-thread row-outer x4 F32 GEMM -> softmax -> Top-K normalized)
+    uint32_t n_exp = L->num_experts;
+    uint32_t top_k = L->top_k;
+    size_t off = Q4P_OFF_SCRATCH;
+    float *router_logits_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * n_exp * 4u);
+    float *shexp_gate_b    = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * L->shexp_inter * 4u);
+    float *shexp_up_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * L->shexp_inter * 4u);
+    if (off > sizeof(g_prefill_l2)) return -3;
+
+    const float *router_w = (const float *)(slab + L->router_f32_off);
+    if ((n_exp & 1u) == 0u) {
+        uint32_t half_e = n_exp >> 1;
+        dispatch_f32_gemm_ab_b(
+            router_w,
+            router_w + (size_t)half_e * hs,
+            mixed_in_b,
+            router_logits_b,
+            router_logits_b + half_e,
+            half_e, hs, batch, n_exp
+        );
+    } else {
+        for (uint32_t t = 0; t < batch; t++) {
+            dispatch_f32_gemv(
+                router_w, NULL,
+                mixed_in_b + (size_t)t * hs,
+                router_logits_b + (size_t)t * n_exp, NULL,
+                n_exp, hs
+            );
+        }
+    }
+
+    for (uint32_t t = 0; t < batch; t++) {
+        float *rl = router_logits_b + (size_t)t * n_exp;
+        qwen4_route_out_t *ro = &route_out_b[t];
+        float max_r = -1e30f;
+        for (uint32_t e = 0; e < n_exp; e++) {
+            if (rl[e] > max_r) max_r = rl[e];
+        }
+        float sum_r = 0.0f;
+        for (uint32_t e = 0; e < n_exp; e++) {
+            rl[e] = dsp_expf_fast(rl[e] - max_r);
+            sum_r += rl[e];
+        }
+        float inv_r = 1.0f / sum_r;
+        for (uint32_t e = 0; e < n_exp; e++) rl[e] *= inv_r;
+
+        for (uint32_t k = 0; k < top_k; k++) {
+            ro->top_idx[k] = 0u;
+            ro->top_w[k] = -1e30f;
+        }
+        for (uint32_t e = 0; e < n_exp; e++) {
+            float p = rl[e];
+            if (p > ro->top_w[top_k - 1u]) {
+                uint32_t ins = top_k - 1u;
+                while (ins > 0u && p > ro->top_w[ins - 1u]) {
+                    ro->top_idx[ins] = ro->top_idx[ins - 1u];
+                    ro->top_w[ins] = ro->top_w[ins - 1u];
+                    ins--;
+                }
+                ro->top_idx[ins] = e;
+                ro->top_w[ins] = p;
+            }
+        }
+        float top_sum = 0.0f;
+        for (uint32_t k = 0; k < top_k; k++) top_sum += ro->top_w[k];
+        float inv_top = top_sum > 0.0f ? (1.0f / top_sum) : 1.0f;
+        for (uint32_t k = 0; k < top_k; k++) ro->top_w[k] *= inv_top;
+    }
+
+    // 6. Batched Gated Shared Expert (saved into persistent shexp_out_b!)
+    const float *sh_inp = (const float *)(slab + L->shexp_gate_inp_off);
+    float sh_scale[Q4_PREFILL_MAX_B];
+    {
+        uint32_t hs_v = hs >> 5;
+        uint32_t sh_al = (((uintptr_t)sh_inp) & 127u) == 0u;
+        for (uint32_t t = 0; t < batch; t++) {
+            const HVX_Vector *mv = (const HVX_Vector *)(mixed_in_b + (size_t)t * hs);
+            HVX_Vector acc = Q6_V_vzero();
+            if (sh_al) {
+                const HVX_Vector *sv = (const HVX_Vector *)sh_inp;
+                for (uint32_t v = 0; v < hs_v; v++) {
+                    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(mv[v], sv[v]));
+                }
+            } else {
+                for (uint32_t v = 0; v < hs_v; v++) {
+                    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(mv[v], hvx_load_unaligned(sh_inp + (v << 5))));
+                }
+            }
+            sh_scale[t] = dsp_sigmoid_fast(hvx_reduce_qf32_scalar(acc));
+        }
+    }
+
+    q4p_dispatch_quant_xb(mixed_in_b, batch, hs);
+    q4p_dispatch_q4_gemm_b(
+        slab + L->shexp_gate_qs_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
+        L->shexp_inter, hs, batch, shexp_gate_b
+    );
+    q4p_dispatch_q4_gemm_b(
+        slab + L->shexp_up_qs_off, (const uint16_t *)(slab + L->shexp_up_sc_off),
+        L->shexp_inter, hs, batch, shexp_up_b
+    );
+    q4p_dispatch_swiglu_quant_xb(shexp_gate_b, shexp_up_b, batch, L->shexp_inter);
+    q4p_dispatch_q4_gemm_b(
+        slab + L->shexp_down_qs_off, (const uint16_t *)(slab + L->shexp_down_sc_off),
+        hs, L->shexp_inter, batch, shexp_out_b
+    );
+
+    {
+        uint32_t hs_v = hs >> 5;
+        for (uint32_t t = 0; t < batch; t++) {
+            HVX_Vector vsc = hvx_splat_f32(sh_scale[t]);
+            HVX_Vector *dv = (HVX_Vector *)(shexp_out_b + (size_t)t * hs);
+            for (uint32_t v = 0; v < hs_v; v++) {
+                dv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(dv[v], vsc));
+            }
+        }
+    }
+    return 0;
+}
+
+static inline void q4p_load_q2g_act_from_table(uint32_t t, uint32_t hs) {
+    const uint8_t *slot = g_prefill_l2 + Q4P_OFF_Q2G_TABLE + (size_t)t * Q4P_Q2G_TOK_STRIDE;
+    uint32_t n_qvec = hs >> 9; // 4 HVX vectors per quarter for hs=2048
+    const HVX_Vector *s0 = (const HVX_Vector *)(slot +    0u);
+    const HVX_Vector *s1 = (const HVX_Vector *)(slot +  512u);
+    const HVX_Vector *s2 = (const HVX_Vector *)(slot + 1024u);
+    const HVX_Vector *s3 = (const HVX_Vector *)(slot + 1536u);
+    HVX_Vector *d0 = (HVX_Vector *)g_x_q2g[0];
+    HVX_Vector *d1 = (HVX_Vector *)g_x_q2g[1];
+    HVX_Vector *d2 = (HVX_Vector *)g_x_q2g[2];
+    HVX_Vector *d3 = (HVX_Vector *)g_x_q2g[3];
+    for (uint32_t v = 0; v < n_qvec; v++) {
+        d0[v] = s0[v];
+        d1[v] = s1[v];
+        d2[v] = s2[v];
+        d3[v] = s3[v];
+    }
+    *(HVX_Vector *)g_x_q2g_sc_hf = *(const HVX_Vector *)(slot + 2048u);
+    const HVX_Vector *ssum = (const HVX_Vector *)(slot + 2176u);
+    HVX_Vector *dsum = (HVX_Vector *)g_x_q2g_sum_x3;
+    dsum[0] = ssum[0];
+    dsum[1] = ssum[1];
+}
+
+__attribute__((noinline))
+static void q4p_swiglu_quant_q2g(float *gb, const float *ub, uint32_t inter) {
+    HVX_Vector *gv = (HVX_Vector *)gb;
+    const HVX_Vector *uv = (const HVX_Vector *)ub;
+    uint32_t inter_v = inter >> 5;
+    for (uint32_t v = 0; v < inter_v; v++) {
+        gv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(gv[v]), uv[v]));
+    }
+    quantize_act_q2g32(
+        gb, inter,
+        g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3],
+        g_x_q2g_sc_hf, g_x_q2g_sum_x3
+    );
+}
+
+__attribute__((noinline))
+static void q4p_fma_scaled_add(float *dst, const float *src, float w, uint32_t hs) {
+    uint32_t hs_v = hs >> 5;
+    HVX_Vector vw = hvx_splat_f32(w);
+    const HVX_Vector *dv = (const HVX_Vector *)src;
+    HVX_Vector *acc_v = (HVX_Vector *)dst;
+    for (uint32_t v = 0; v < hs_v; v++) {
+        acc_v[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(dv[v], vw), acc_v[v]));
+    }
+}
+
+__attribute__((noinline))
+static int q4p_run_moe_group_batch(
+    const qwen4_prefill_desc_t *D,
+    const qwen4_exp_group_t *groups,
+    uint64_t *out_total_pairs
+) {
+    uint32_t batch = D->batch;
+    uint32_t hs = D->hs;
+    uint32_t hc = D->hc;
+    uint32_t inter = D->inter;
+    uint32_t n_groups = D->n_groups;
+
+    if (hs > 2048u || hc > 4u || inter > 1024u || (hs & 511u) != 0u || (inter & 511u) != 0u) return -2;
+    if (n_groups > Q4_PREFILL_MAX_UNIQ) return -2;
+
+    float *h_streams_b = (float *)(g_prefill_l2 + Q4P_OFF_H_STREAMS);
+    float *mixed_in_b  = (float *)(g_prefill_l2 + Q4P_OFF_MIXED_IN);
+    float *shexp_out_b = (float *)(g_prefill_l2 + Q4P_OFF_SHEXP_OUT);
+    float *ffn_inj_b   = (float *)(g_prefill_l2 + Q4P_OFF_FFN_INJ);
+
+    // Pre-quantize mixed_in_b[0..batch] into persistent Q2_G32 table on the first chunk
+    if (D->flags & 1u) {
+        for (uint32_t t = 0; t < batch; t++) {
+            uint8_t *slot = g_prefill_l2 + Q4P_OFF_Q2G_TABLE + (size_t)t * Q4P_Q2G_TOK_STRIDE;
+            quantize_act_q2g32(
+                mixed_in_b + (size_t)t * hs, hs,
+                (int8_t *)(slot +    0u),
+                (int8_t *)(slot +  512u),
+                (int8_t *)(slot + 1024u),
+                (int8_t *)(slot + 1536u),
+                (uint16_t *)(slot + 2048u),
+                (int32_t *)(slot + 2176u)
+            );
+        }
+    }
+
+    float *gate_b   = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH);
+    float *up_b     = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + q4p_align128((size_t)batch * inter * 4u));
+    float *down_tmp = (float *)(g_l2_scratch + 0u); // 8 KB (128B aligned)
+
+    uint32_t g_q_stride = hs >> 2;
+    uint32_t g_sc_off = ((inter * g_q_stride) + 127u) & ~127u;
+    uint32_t d_q_stride = inter >> 2;
+    uint32_t d_sc_off = ((hs * d_q_stride) + 127u) & ~127u;
+    uint64_t total_pairs = 0;
+
+    for (uint32_t g = 0; g < n_groups; g++) {
+        const qwen4_exp_group_t *grp = &groups[g];
+        uint32_t m = grp->n_toks;
+        if (m == 0u || m > batch) continue;
+        total_pairs += m;
+
+        const uint8_t *base = (const uint8_t *)(uintptr_t)grp->exp_dsp_va;
+        const uint8_t *gate_qs = base;
+        const uint16_t *gate_sc = (const uint16_t *)(base + g_sc_off);
+        const uint8_t *up_qs = base + D->gate_bytes;
+        const uint16_t *up_sc = (const uint16_t *)(up_qs + g_sc_off);
+        const uint8_t *down_qs = up_qs + D->up_bytes;
+        const uint16_t *down_sc = (const uint16_t *)(down_qs + d_sc_off);
+
+        // Phase A: Gate (320 KB stays 100% L2-resident across all m tokens!)
+        g_ctx.job_kind = JOB_KIND_Q2_G32_GEMV;
+        g_ctx.q2g_job.qs_all = gate_qs;
+        g_ctx.q2g_job.sc_all = gate_sc;
+        g_ctx.q2g_job.rows = inter;
+        g_ctx.q2g_job.cols = hs;
+        for (uint32_t j = 0; j < m; j++) {
+            q4p_load_q2g_act_from_table((uint32_t)grp->tok_idx[j], hs);
+            g_ctx.q2g_job.out = gate_b + (size_t)j * inter;
+            dispatch_current_job();
+        }
+
+        // Phase B: Up (320 KB stays 100% L2-resident across all m tokens!)
+        g_ctx.job_kind = JOB_KIND_Q2_G32_GEMV;
+        g_ctx.q2g_job.qs_all = up_qs;
+        g_ctx.q2g_job.sc_all = up_sc;
+        g_ctx.q2g_job.rows = inter;
+        g_ctx.q2g_job.cols = hs;
+        for (uint32_t j = 0; j < m; j++) {
+            q4p_load_q2g_act_from_table((uint32_t)grp->tok_idx[j], hs);
+            g_ctx.q2g_job.out = up_b + (size_t)j * inter;
+            dispatch_current_job();
+        }
+
+        // Phase C: SwiGLU + quantize + Down (320 KB stays 100% L2-resident across all m tokens!)
+        for (uint32_t j = 0; j < m; j++) {
+            q4p_swiglu_quant_q2g(gate_b + (size_t)j * inter, up_b + (size_t)j * inter, inter);
+            g_ctx.job_kind = JOB_KIND_Q2_G32_GEMV;
+            g_ctx.q2g_job.qs_all = down_qs;
+            g_ctx.q2g_job.sc_all = down_sc;
+            g_ctx.q2g_job.rows = hs;
+            g_ctx.q2g_job.cols = inter;
+            g_ctx.q2g_job.out = down_tmp;
+            dispatch_current_job();
+
+            uint32_t tok = (uint32_t)grp->tok_idx[j];
+            q4p_fma_scaled_add(shexp_out_b + (size_t)tok * hs, down_tmp, grp->tok_w[j], hs);
+        }
+    }
+
+    // Final chunk: inject combined (Shared + Routed) FFN output into 4 HC streams
+    if (D->flags & 2u) {
+        for (uint32_t t = 0; t < batch; t++) {
+            const float *acc_t = shexp_out_b + (size_t)t * hs;
+            const float *inj_t = ffn_inj_b + (size_t)t * hc;
+            for (uint32_t s = 0; s < hc; s++) {
+                q4p_fma_scaled_add(h_streams_b + ((size_t)t * hc + s) * hs, acc_t, inj_t[s], hs);
+            }
+        }
+    }
+
+    *out_total_pairs = total_pairs;
+    return 0;
+}
+
+static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 2 || n_out < 2) return -1;
+    const qwen4_prefill_desc_t *D = (const qwen4_prefill_desc_t *)pra[0].buf.pv;
+    uint32_t batch = D->batch;
+    if (batch == 0u || batch > Q4_PREFILL_MAX_B) return -2;
+
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+
+    int rc = 0;
+    uint64_t stat2 = 0;
+    uint64_t stat3 = 0;
+
+    if (D->op_code == 0u) {
+        if (n_in < 3) {
+            if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+            return -1;
+        }
+        const float *aux_all = (const float *)pra[1].buf.pv;
+        const float *h_in = (const float *)pra[2].buf.pv;
+        qwen4_route_out_t *ro_b = (qwen4_route_out_t *)pra[n_in].buf.pv;
+        rc = q4p_run_trunk_batch(D, aux_all, h_in, ro_b);
+        stat2 = batch;
+    } else if (D->op_code == 1u) {
+        const qwen4_exp_group_t *groups = (const qwen4_exp_group_t *)pra[1].buf.pv;
+        float *h_out = (float *)pra[n_in].buf.pv;
+        rc = q4p_run_moe_group_batch(D, groups, &stat3);
+        stat2 = D->n_groups;
+        if (rc == 0 && (D->flags & 4u)) {
+            const float *h_streams_b = (const float *)(g_prefill_l2 + Q4P_OFF_H_STREAMS);
+            __builtin_memcpy(h_out, h_streams_b, (size_t)batch * D->hc * D->hs * sizeof(float));
+        }
+    } else {
+        rc = -4;
+    }
+
+    uint64_t t1 = read_utimer();
+    uint64_t c1 = read_upcycle();
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+
+    uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
+    stats[0] = c1 - c0;
+    stats[1] = t1 - t0;
+    stats[2] = stat2;
+    stats[3] = stat3;
+    return rc;
+}

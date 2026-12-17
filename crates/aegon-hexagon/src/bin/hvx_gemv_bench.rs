@@ -63,6 +63,61 @@ fn q2_g32_gemv_ref(mat: &[u8], rows: usize, cols: usize, x: &[f32], out: &mut [f
     }
 }
 
+fn gqa_attn_f32_ref(
+    q: &[f32],
+    k: &[f32], // head-major [n_kv][kv_cap][hd]
+    v: &[f32], // head-major [n_kv][kv_cap][hd]
+    n_heads: usize,
+    n_kv: usize,
+    hd: usize,
+    kv_cap: usize,
+    is_sliding: bool,
+    start_pos: usize,
+    seq_len: usize,
+    out: &mut [f32],
+) {
+    let scale = 1.0f32 / (hd as f32).sqrt();
+    let gqa = n_heads / n_kv;
+    let mut scores = vec![0.0f32; seq_len];
+    for h in 0..n_heads {
+        let kvh = h / gqa;
+        let qh = &q[h * hd..(h + 1) * hd];
+        let k_head = &k[kvh * kv_cap * hd..(kvh + 1) * kv_cap * hd];
+        let v_head = &v[kvh * kv_cap * hd..(kvh + 1) * kv_cap * hd];
+        let mut max_s = f32::NEG_INFINITY;
+        for t in 0..seq_len {
+            let slot = if is_sliding { (start_pos + t) % kv_cap } else { start_pos + t };
+            let ks = &k_head[slot * hd..(slot + 1) * hd];
+            let mut dot = 0.0f32;
+            for d in 0..hd {
+                dot += qh[d] * ks[d];
+            }
+            let sc = dot * scale;
+            scores[t] = sc;
+            if sc > max_s {
+                max_s = sc;
+            }
+        }
+        let mut sum_e = 0.0f32;
+        for t in 0..seq_len {
+            let e = (scores[t] - max_s).exp();
+            scores[t] = e;
+            sum_e += e;
+        }
+        let inv_e = 1.0f32 / sum_e;
+        let oh = &mut out[h * hd..(h + 1) * hd];
+        oh.fill(0.0);
+        for t in 0..seq_len {
+            let w = scores[t] * inv_e;
+            let slot = if is_sliding { (start_pos + t) % kv_cap } else { start_pos + t };
+            let vs = &v_head[slot * hd..(slot + 1) * hd];
+            for d in 0..hd {
+                oh[d] += w * vs[d];
+            }
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dsp_dir = std::env::args()
         .nth(1)
@@ -412,6 +467,120 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(mat_q2_rpc);
         rpc.free_rpcmem(x_q2_rpc);
         rpc.free_rpcmem(y_q2_rpc);
+    }
+
+    // Probe Zero-Shuffle Native FP16 Head-Major GQA Attention (Method 17):
+    // Oracle verification vs CPU FP32 reference (must be < 2e-3) + latency & effective GB/s!
+    let attn_cases: &[(usize, usize, usize, usize, bool, usize, usize, &str)] = &[
+        (8, 2, 256, 1024, false, 0, 1024, "E4B-sliding/Qwen35-2B"),
+        (16, 4, 256, 1024, false, 0, 1024, "Qwen35-4B-full"),
+        (8, 2, 512, 1024, false, 0, 1024, "Gemma4-E4B-full"),
+        (8, 1, 512, 1024, false, 0, 1024, "Gemma4-E2B-full"),
+        (8, 2, 256, 512, true, 500, 544, "Gemma4-sliding-wrap"),
+    ];
+    for &(n_heads, n_kv, hd, seq_len, is_sliding, start_pos, kv_cap, label) in attn_cases {
+        let q_len = n_heads * hd;
+        let kv_elems = n_kv * kv_cap * hd;
+        let mut q_cpu = vec![0.0f32; q_len];
+        let mut k_cpu = vec![0.0f32; kv_elems];
+        let mut v_cpu = vec![0.0f32; kv_elems];
+        for i in 0..q_len {
+            let r = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            q_cpu[i] = r * 1.2;
+        }
+        for i in 0..kv_elems {
+            let rk = ((i.wrapping_mul(22695477).wrapping_add(1) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            let rv = ((i.wrapping_mul(1103515245).wrapping_add(12345) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            k_cpu[i] = rk * 1.1;
+            v_cpu[i] = rv * 0.8;
+        }
+        // Spike one token per KV head so softmax exercises both sharp peaks and tiny tail weights!
+        for kvh in 0..n_kv {
+            let peak_slot = if is_sliding { (start_pos + 17) % kv_cap } else { start_pos + 17 };
+            let qh = &q_cpu[(kvh * (n_heads / n_kv)) * hd..(kvh * (n_heads / n_kv) + 1) * hd];
+            let ks = &mut k_cpu[(kvh * kv_cap + peak_slot) * hd..(kvh * kv_cap + peak_slot + 1) * hd];
+            for d in 0..hd {
+                ks[d] = qh[d] * 0.7;
+            }
+        }
+
+        let mut out_ref = vec![0.0f32; q_len];
+        gqa_attn_f32_ref(
+            &q_cpu, &k_cpu, &v_cpu,
+            n_heads, n_kv, hd, kv_cap, is_sliding, start_pos, seq_len,
+            &mut out_ref,
+        );
+
+        let q_rpc = rpc.alloc_rpcmem(q_len * 4)?;
+        let k_rpc = rpc.alloc_rpcmem(kv_elems * 4)?;
+        let v_rpc = rpc.alloc_rpcmem(kv_elems * 4)?;
+        let out_rpc = rpc.alloc_rpcmem(q_len * 4)?;
+        let kv_hf_bytes = 2 * kv_elems * 2;
+        let kv_hf_rpc = rpc.alloc_rpcmem(kv_hf_bytes)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(q_cpu.as_ptr() as *const u8, q_rpc, q_len * 4);
+            std::ptr::copy_nonoverlapping(k_cpu.as_ptr() as *const u8, k_rpc, kv_elems * 4);
+            std::ptr::copy_nonoverlapping(v_cpu.as_ptr() as *const u8, v_rpc, kv_elems * 4);
+        }
+
+        let warm_p = [
+            n_heads as u32, n_kv as u32, hd as u32, seq_len as u32,
+            2u32, is_sliding as u32, start_pos as u32, kv_cap as u32,
+        ];
+        let bench_iters = 50u32;
+        let run_p = [
+            n_heads as u32, n_kv as u32, hd as u32, seq_len as u32,
+            bench_iters, is_sliding as u32, start_pos as u32, kv_cap as u32,
+        ];
+        let mut a_stats = [0u64; 4];
+        let mut a_args = [
+            RemoteArg { buf: RemoteBuf { pv: q_rpc.cast(), n_len: q_len * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: k_rpc.cast(), n_len: kv_elems * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: v_rpc.cast(), n_len: kv_elems * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: warm_p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&warm_p) } },
+            RemoteArg { buf: RemoteBuf { pv: out_rpc.cast(), n_len: q_len * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: kv_hf_rpc.cast(), n_len: kv_hf_bytes } },
+            RemoteArg { buf: RemoteBuf { pv: a_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&a_stats) } },
+        ];
+        rpc.invoke(handle, 17, 4, 3, &mut a_args)?; // warmup
+
+        a_args[3].buf.pv = run_p.as_ptr() as *mut c_void;
+        let t_a = Instant::now();
+        rpc.invoke(handle, 17, 4, 3, &mut a_args)?;
+        let a_wall_ms = t_a.elapsed().as_secs_f64() * 1e3 / bench_iters as f64;
+        let a_s = (a_stats[1] as f64 / UTIMER_HZ) / bench_iters as f64;
+        let a_gbps = (a_stats[2] as f64 / bench_iters as f64) / a_s / 1e9;
+        let a_mhz = if a_stats[1] > 0 {
+            (a_stats[0] as f64 / (a_stats[1] as f64 / UTIMER_HZ)) / 1e6
+        } else {
+            0.0
+        };
+
+        let out_dsp = unsafe { std::slice::from_raw_parts(out_rpc as *const f32, q_len) };
+        let mut a_max_diff = 0.0f32;
+        let mut a_worst = 0usize;
+        for i in 0..q_len {
+            let d = (out_dsp[i] - out_ref[i]).abs();
+            if d > a_max_diff {
+                a_max_diff = d;
+                a_worst = i;
+            }
+        }
+        println!(
+            "DSP 4-HVX FP16 GQA [{label}] (H={n_heads},KV={n_kv},hd={hd},L={seq_len},g_sz={}): {:.3} ms (wall {:.3} ms) -> {a_gbps:.2} GB/s (~{a_mhz:.0} MHz) max_abs_diff={a_max_diff:.6} (worst[{a_worst}]: dsp={} ref={})",
+            a_stats[3], a_s * 1e3, a_wall_ms, out_dsp[a_worst], out_ref[a_worst]
+        );
+        if a_max_diff >= 2e-3 {
+            return Err(format!(
+                "FP16 GQA oracle failed on {label}: max_abs_diff={a_max_diff:.6} >= 2e-3"
+            ).into());
+        }
+
+        rpc.free_rpcmem(q_rpc);
+        rpc.free_rpcmem(k_rpc);
+        rpc.free_rpcmem(v_rpc);
+        rpc.free_rpcmem(out_rpc);
+        rpc.free_rpcmem(kv_hf_rpc);
     }
 
     rpc.free_rpcmem(mat_rpc);

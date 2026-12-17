@@ -170,7 +170,8 @@ impl Qwen35HexagonModel {
         let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             if cfg.is_full_attention(l) {
-                let bytes = (max_ctx * kv_dim * 4) as u64;
+                // Zero-shuffle native FP16 (uint16_t) head-major [n_kv][max_ctx][hd] KV cache (2x smaller, 128B-aligned slots)
+                let bytes = (max_ctx * kv_dim * 2) as u64;
                 st_cursor = align_up(st_cursor, DATA_ALIGN);
                 let k_off = st_cursor as u32;
                 st_cursor += bytes;

@@ -183,6 +183,7 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hexagon(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen4MoeHexagon(s) => return s.prefill_tokens(tokens),
             _ => {}
         }
         for (i, &tok) in tokens.iter().enumerate() {

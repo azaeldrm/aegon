@@ -167,7 +167,8 @@ impl Gemma4HexagonModel {
                 max_ctx
             };
             let hd = cfg.layer_head_dim(l);
-            let bytes = (cap * cfg.num_key_value_heads * hd * 4) as u64;
+            // Zero-shuffle native FP16 (uint16_t) head-major [n_kv][cap][hd] KV cache (2x smaller, 128B-aligned slots)
+            let bytes = (cap * cfg.num_key_value_heads * hd * 2) as u64;
             kv_cursor = align_up(kv_cursor, DATA_ALIGN);
             let k_off = kv_cursor as u32;
             kv_cursor += bytes;
