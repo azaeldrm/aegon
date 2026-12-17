@@ -66,6 +66,7 @@ const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: VkFlags = 0x20;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: VkFlags = 0x1;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: VkFlags = 0x2;
 const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: VkFlags = 0x4;
+const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: VkFlags = 0x8;
 const VK_SHADER_STAGE_COMPUTE_BIT: VkFlags = 0x20;
 const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
@@ -81,6 +82,7 @@ const VK_ACCESS_SHADER_WRITE_BIT: VkFlags = 0x0000_0040;
 const VK_ACCESS_TRANSFER_READ_BIT: VkFlags = 0x0000_0800;
 const VK_ACCESS_TRANSFER_WRITE_BIT: VkFlags = 0x0000_1000;
 const VK_ACCESS_HOST_READ_BIT: VkFlags = 0x0000_2000;
+const VK_ACCESS_HOST_WRITE_BIT: VkFlags = 0x0000_4000;
 const VK_WHOLE_SIZE: VkDeviceSize = !0u64;
 
 const fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u32) -> u32 {
@@ -492,6 +494,7 @@ const SPV_QUANT_ACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_
 const SPV_Q2K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2k_gemv.spv"));
 const SPV_Q4K_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4k_gemv.spv"));
 const SPV_Q2G32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g32_gemv.spv"));
+const SPV_Q2G32_GEMV_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g32_gemv_glu.spv"));
 const SPV_F32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_f32_gemv.spv"));
 const SPV_RMSNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm.spv"));
 const SPV_RMSNORM_FUSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm_fuse.spv"));
@@ -549,6 +552,7 @@ pub struct VkContext {
     pub p_q2k_gemv: VkPipelineObj,
     pub p_q4k_gemv: VkPipelineObj,
     pub p_q2g32_gemv: VkPipelineObj,
+    pub p_q2g32_gemv_glu: VkPipelineObj,
     pub p_f32_gemv: VkPipelineObj,
     pub p_rmsnorm: VkPipelineObj,
     pub p_rmsnorm_fuse: VkPipelineObj,
@@ -916,7 +920,7 @@ impl VkContext {
         for spv in [
             SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
             SPV_Q4_GEMM, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
-            SPV_QUANT_ACT, SPV_Q2K_GEMV, SPV_Q4K_GEMV, SPV_Q2G32_GEMV,
+            SPV_QUANT_ACT, SPV_Q2K_GEMV, SPV_Q4K_GEMV, SPV_Q2G32_GEMV, SPV_Q2G32_GEMV_GLU,
             SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8, SPV_HC_OPS,
         ] {
@@ -1076,6 +1080,7 @@ impl VkContext {
         let p_q2k_gemv = make_pipe(SPV_Q2K_GEMV, 3, 24)?;
         let p_q4k_gemv = make_pipe(SPV_Q4K_GEMV, 3, 24)?;
         let p_q2g32_gemv = make_pipe(SPV_Q2G32_GEMV, 3, 28)?;
+        let p_q2g32_gemv_glu = make_pipe(SPV_Q2G32_GEMV_GLU, 3, 32)?;
         let p_f32_gemv = make_pipe(SPV_F32_GEMV, 3, 20)?;
         let p_rmsnorm = make_pipe(SPV_RMSNORM, 3, 20)?;
         let p_rmsnorm_fuse = make_pipe(SPV_RMSNORM_FUSE, 3, 36)?;
@@ -1128,6 +1133,7 @@ impl VkContext {
             p_q2k_gemv,
             p_q4k_gemv,
             p_q2g32_gemv,
+            p_q2g32_gemv_glu,
             p_f32_gemv,
             p_rmsnorm,
             p_rmsnorm_fuse,
@@ -1223,17 +1229,31 @@ impl VkContext {
                     reqs.size,
                 )
             } else {
-                // On discrete GPUs, skip small-BAR (DEVICE_LOCAL|HOST_VISIBLE) and pick host RAM directly!
-                (0..self.mem_props.memory_type_count).find(|&i| {
-                    let mt = self.mem_props.memory_types[i as usize];
-                    let f = mt.property_flags;
-                    let heap_sz = self.mem_props.memory_heaps[mt.heap_index as usize].size;
-                    (reqs.memory_type_bits & (1u32 << i)) != 0
-                        && (f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
-                            == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
-                        && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0
-                        && heap_sz >= reqs.size
-                })
+                // On discrete GPUs, prefer HOST_VISIBLE | HOST_COHERENT | HOST_CACHED system RAM
+                // (PCIe-snooped write-back RAM: 100x faster logits readback than uncached WC!).
+                (0..self.mem_props.memory_type_count)
+                    .find(|&i| {
+                        let mt = self.mem_props.memory_types[i as usize];
+                        let f = mt.property_flags;
+                        let heap_sz = self.mem_props.memory_heaps[mt.heap_index as usize].size;
+                        (reqs.memory_type_bits & (1u32 << i)) != 0
+                            && (f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+                                == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                            && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0
+                            && heap_sz >= reqs.size
+                    })
+                    .or_else(|| {
+                        (0..self.mem_props.memory_type_count).find(|&i| {
+                            let mt = self.mem_props.memory_types[i as usize];
+                            let f = mt.property_flags;
+                            let heap_sz = self.mem_props.memory_heaps[mt.heap_index as usize].size;
+                            (reqs.memory_type_bits & (1u32 << i)) != 0
+                                && (f & (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+                                    == (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0
+                                && heap_sz >= reqs.size
+                        })
+                    })
             }
             .or_else(|| {
                 self.find_mem_type(
@@ -1361,10 +1381,33 @@ impl VkContext {
         };
         let rc = unsafe { (self.begin_cmd_buf)(self.cmd_buf, &bi) };
         if rc != VK_SUCCESS {
-            Err(format!("vkBeginCommandBuffer failed: {rc}"))
-        } else {
-            Ok(())
+            return Err(format!("vkBeginCommandBuffer failed: {rc}"));
         }
+        // Invalidate GPU L2 cache lines for any HOST_VISIBLE buffers written by CPU before this batch!
+        let host_in_mb = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_HOST_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT
+                | VK_ACCESS_TRANSFER_READ_BIT
+                | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        unsafe {
+            (self.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                1,
+                &host_in_mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        Ok(())
     }
 
     pub fn dispatch<T>(&self, pipe: &VkPipelineObj, bufs: &[&VkBuf], push: &T, gx: u32, gy: u32, gz: u32) -> Result<(), String> {
@@ -1552,9 +1595,7 @@ impl VkContext {
         }
     }
 
-    pub fn submit_and_wait(&self) -> Result<(), String> {
-        // Vulkan spec Section 6.9: make GPU compute/transfer writes visible to both subsequent
-        // compute reads AND host CPU readbacks (flushes dGPU L2 cache over PCIe before fence!).
+    pub fn submit_async(&self) -> Result<(), String> {
         let host_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -1596,11 +1637,20 @@ impl VkContext {
         if rc != VK_SUCCESS {
             return Err(format!("vkQueueSubmit failed: {rc}"));
         }
+        Ok(())
+    }
+
+    pub fn wait_fence(&self) -> Result<(), String> {
         let rc = unsafe { (self.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX) };
         if rc != VK_SUCCESS {
             return Err(format!("vkWaitForFences failed: {rc}"));
         }
         Ok(())
+    }
+
+    pub fn submit_and_wait(&self) -> Result<(), String> {
+        self.submit_async()?;
+        self.wait_fence()
     }
 }
 
@@ -1618,6 +1668,7 @@ impl Drop for VkContext {
                 &self.p_q2k_gemv,
                 &self.p_q4k_gemv,
                 &self.p_q2g32_gemv,
+                &self.p_q2g32_gemv_glu,
                 &self.p_f32_gemv,
                 &self.p_rmsnorm,
                 &self.p_rmsnorm_fuse,
@@ -1914,7 +1965,7 @@ mod tests {
                 y_f32_off: 0,
                 alpha: 1.0,
             },
-            ((q2g_rows + 3) / 4) as u32,
+            ((q2g_rows + 15) / 16) as u32,
             1,
             1,
         )
@@ -1929,10 +1980,43 @@ mod tests {
                 max_q2g_err = err;
             }
         }
+        // Also test fused Q2_G32 gate+up+SiLU (`p_q2g32_gemv_glu`)
+        vk.begin_batch().unwrap();
+        vk.dispatch(
+            &vk.p_q2g32_gemv_glu,
+            &[&q2g_buf, &x_buf, &y_buf],
+            &crate::ops::Q2g32GemvGluPush {
+                rows: q2g_rows as u32,
+                cols: q2g_cols as u32,
+                g_qs_word_off: 0,
+                g_sc_word_off: (q2g_sc_off / 4) as u32,
+                u_qs_word_off: 0,
+                u_sc_word_off: (q2g_sc_off / 4) as u32,
+                x_vec4_off: 0,
+                y_f32_off: 0,
+            },
+            ((q2g_rows + 3) / 4) as u32,
+            1,
+            1,
+        )
+        .unwrap();
+        vk.submit_and_wait().unwrap();
+        let y_q2g_glu = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, q2g_rows) };
+        let mut max_q2g_glu_err = 0.0f32;
+        let mut max_q2g_glu_rel = 0.0f32;
+        for r in 0..q2g_rows {
+            let g: f32 = (0..q2g_cols).map(|c| q2g_deq[r * q2g_cols + c] * x_host[c]).sum();
+            let expected = (g / (1.0 + (-g.clamp(-20.0, 20.0)).exp())) * g;
+            let err = (y_q2g_glu[r] - expected).abs();
+            let rel = err / expected.abs().max(1.0);
+            if err > max_q2g_glu_err { max_q2g_glu_err = err; }
+            if rel > max_q2g_glu_rel { max_q2g_glu_rel = rel; }
+        }
         vk.free_buffer(q2g_buf);
         assert!(max_q2g_err < 1e-3, "vk_q2g32_gemv max_err={max_q2g_err}");
+        assert!(max_q2g_glu_rel < 1e-4, "vk_q2g32_gemv_glu max_err={max_q2g_glu_err} rel={max_q2g_glu_rel}");
         eprintln!(
-            "Vulkan shader accuracy PASS: q4_gemv={max_err:.2e}, q4_gemm={max_gemm_err:.2e}, q2k_gemv={max_q2_err:.2e}, q2g32_gemv={max_q2g_err:.2e}"
+            "Vulkan shader accuracy PASS: q4_gemv={max_err:.2e}, q4_gemm={max_gemm_err:.2e}, q2k_gemv={max_q2_err:.2e}, q2g32_gemv={max_q2g_err:.2e}, q2g32_glu_rel={max_q2g_glu_rel:.2e}"
         );
 
         vk.free_buffer(q2_buf);
@@ -2408,7 +2492,9 @@ mod tests {
                 vk.submit_and_wait().unwrap();
                 let got_h = unsafe { std::slice::from_raw_parts((act_buf.mapped as *const f32).add(h_off as usize), batch * n) };
                 let got_y = unsafe { std::slice::from_raw_parts((act_buf.mapped as *const f32).add(y_off as usize), batch * n) };
-                let mut max_err = 0.0f32;
+                let mut max_h_err = 0.0f32;
+                let mut max_y_err = 0.0f32;
+                let mut first_bad = None;
                 for t in 0..batch {
                     let xs = &x_h[t * n..(t + 1) * n];
                     let hs = &h_h[t * n..(t + 1) * n];
@@ -2420,18 +2506,27 @@ mod tests {
                     for i in 0..n {
                         let dx = if use_w1 { xs[i] * inv1 * w1_h[i] * x_scale } else { xs[i] * x_scale };
                         h_ref[i] = (hs[i] + dx) * h_scale;
-                        max_err = max_err.max((got_h[t * n + i] - h_ref[i]).abs());
+                        let eh = (got_h[t * n + i] - h_ref[i]).abs();
+                        if eh > max_h_err { max_h_err = eh; }
+                        if eh > 1e-3 && first_bad.is_none() {
+                            first_bad = Some(("h", t, i, got_h[t * n + i], h_ref[i]));
+                        }
                     }
                     if use_w2 {
                         let ss2: f32 = h_ref.iter().map(|v| v * v).sum();
                         let inv2 = 1.0 / (ss2 / n as f32 + eps).sqrt();
                         for i in 0..n {
                             let y_ref = h_ref[i] * inv2 * w2_h[i];
-                            max_err = max_err.max((got_y[t * n + i] - y_ref).abs());
+                            let ey = (got_y[t * n + i] - y_ref).abs();
+                            if ey > max_y_err { max_y_err = ey; }
+                            if ey > 1e-3 && first_bad.is_none() {
+                                first_bad = Some(("y", t, i, got_y[t * n + i], y_ref));
+                            }
                         }
                     }
                 }
-                assert!(max_err < 1e-4, "p_rmsnorm_fuse (w1={use_w1}, w2={use_w2}) max_err={max_err}");
+                let max_err = max_h_err.max(max_y_err);
+                assert!(max_err < 1e-4, "p_rmsnorm_fuse (w1={use_w1}, w2={use_w2}) h_err={max_h_err} y_err={max_y_err} first={first_bad:?}");
             }
             vk.free_buffer(act_buf);
             vk.free_buffer(w1_buf);
@@ -2495,11 +2590,16 @@ mod tests {
             vk.submit_and_wait().unwrap();
             let y_got = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, rows) };
             let mut max_err = 0.0f32;
+            let mut bad_info = None;
             for r in 0..rows {
                 let ref_v: f32 = (0..cols).map(|c| w_deq[r * cols + c] * x_host[c]).sum::<f32>() * 0.75;
-                max_err = max_err.max((y_got[r] - ref_v).abs());
+                let e = (y_got[r] - ref_v).abs();
+                if e > max_err { max_err = e; }
+                if e > 1e-3 && bad_info.is_none() {
+                    bad_info = Some((r, y_got[r], ref_v));
+                }
             }
-            assert!(max_err < 1e-3, "p_q4_gemv_flat ({rows}x{cols}) max_err={max_err}");
+            assert!(max_err < 1e-3, "p_q4_gemv_flat ({rows}x{cols}) max_err={max_err} first_bad={bad_info:?} y0..4={:?}", &y_got[..4]);
 
             // Fused gelu_tanh(y) * ple via add_to_y = rows
             vk.begin_batch().unwrap();

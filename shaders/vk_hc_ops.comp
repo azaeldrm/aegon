@@ -62,5 +62,16 @@ void main() {
             acc += act[pc.c_off + k] * act[pc.b_off + k * pc.hs + i];
         }
         act[pc.a_off + i] = acc;
+    } else if (pc.mode == 5u) {
+        // Fused MoE weighted reduction + 4-stream HC injection!
+        // a_off = off_moe_acc (shexp_down), b_off = off_exp_down, c_off = off_exp_w (followed by hc_inj at c_off + 16), d_off = off_h_streams
+        if (i >= pc.hs) return;
+        float acc = act[pc.a_off + i] * pc.alpha;
+        for (uint k = 0u; k < pc.lr; k++) {
+            acc += act[pc.c_off + k] * act[pc.b_off + k * pc.hs + i];
+        }
+        for (uint s = 0u; s < pc.hc; s++) {
+            act[pc.d_off + s * pc.hs + i] += acc * act[pc.c_off + 16u + s];
+        }
     }
 }

@@ -86,6 +86,18 @@ pub struct Q2g32GemvPush {
 }
 
 #[repr(C)]
+pub struct Q2g32GemvGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+}
+
+#[repr(C)]
 pub struct F32GemvPush {
     pub rows: u32,
     pub cols: u32,

@@ -88,6 +88,7 @@ fn main() {
         "vk_q2k_gemv",
         "vk_q4k_gemv",
         "vk_q2g32_gemv",
+        "vk_q2g32_gemv_glu",
         "vk_f32_gemv",
         "vk_rmsnorm",
         "vk_rmsnorm_fuse",

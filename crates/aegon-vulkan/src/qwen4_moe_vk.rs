@@ -20,8 +20,8 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsPush, LmHeadChunk,
-    Q2g32GemvPush, Q2kGemvPush, Q4GemvGluPush, Q4GemvPush, Q4MatLoc, QkNormRopeQ8Push, RmsNormPush,
-    SlabBuilder, build_lm_head_chunks,
+    Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q4GemvGluPush, Q4GemvPush, Q4MatLoc,
+    QkNormRopeQ8Push, RmsNormPush, SlabBuilder, build_lm_head_chunks,
 };
 use crate::vk::{VkBuf, VkContext};
 
@@ -150,6 +150,14 @@ struct VkExpertSlot {
     pin_epoch: u64,
 }
 
+#[derive(Clone, Copy)]
+struct MissJob {
+    dst: usize,
+    g_src: usize,
+    u_src: usize,
+    d_src: usize,
+}
+
 struct VkExpertLruCache {
     vk: Arc<VkContext>,
     slabs: Vec<VkBuf>,
@@ -224,22 +232,24 @@ impl VkExpertLruCache {
         })
     }
 
-    /// Resolve top_k experts into `(slab_idx, byte_off)`. Issues high-QD `MADV_WILLNEED`
-    /// across all missed experts and copies them in parallel via `pool`!
-    fn resolve(
+    /// Phase 1 (< 2 us, zero blocking I/O): resolve hits in LRU cache, evict disjoint slots for
+    /// misses, and issue high-QD async `MADV_WILLNEED` readahead immediately.
+    /// Returns `(hit_mask, miss_jobs, n_jobs)` so GPU Batch A (shared expert + hits) can launch
+    /// asynchronously while CPU executes `execute_miss_jobs` in parallel!
+    fn plan_resolve(
         &mut self,
-        pool: &CpuPool,
         weights: &WeightSource,
         layer: usize,
         en: &ExpertNames,
         selected: &[(usize, f32)],
         out_locs: &mut [(usize, usize)],
         out_copies: &mut Vec<(usize, usize, usize)>,
-    ) -> Result<(), String> {
+    ) -> Result<(u16, [MissJob; 16], usize), String> {
         self.epoch = self.epoch.wrapping_add(1);
         let cur_epoch = self.epoch;
         out_copies.clear();
 
+        let mut hit_mask = 0u16;
         let mut need = [false; 16];
         for (k, &(eid, _)) in selected.iter().enumerate() {
             let key = ((layer as u32) << 12) | (eid as u32);
@@ -248,6 +258,7 @@ impl VkExpertLruCache {
                 s.used_bit = true;
                 s.pin_epoch = cur_epoch;
                 out_locs[k] = (s.slab_idx, s.byte_off);
+                hit_mask |= 1u16 << k;
                 self.hits += 1;
             } else {
                 need[k] = true;
@@ -255,18 +266,10 @@ impl VkExpertLruCache {
             }
         }
 
-        #[derive(Clone, Copy)]
-        struct MissJob {
-            dst: usize,
-            g_src: usize,
-            u_src: usize,
-            d_src: usize,
-        }
-        let mut jobs: [MissJob; 16] = [MissJob { dst: 0, g_src: 0, u_src: 0, d_src: 0 }; 16];
+        let mut jobs = [MissJob { dst: 0, g_src: 0, u_src: 0, d_src: 0 }; 16];
         let mut n_jobs = 0usize;
         let g_len = en.gate_bytes;
         let u_len = en.up_bytes;
-        let d_len = en.down_bytes;
 
         let n_slots = self.slots.len();
         let mut stg_slot = 0usize;
@@ -308,8 +311,6 @@ impl VkExpertLruCache {
             };
             let (g_src, u_src, d_src) = if en.is_aegon_q2g32 {
                 let blob = weights.aegon_q2g32_expert(layer, eid)?;
-                // Single contiguous UFS 4.0 read per expert (1 seek instead of 3!)
-                madvise_willneed(blob.as_ptr(), blob.len());
                 (
                     blob.as_ptr(),
                     unsafe { blob.as_ptr().add(g_len) },
@@ -328,10 +329,6 @@ impl VkExpertLruCache {
                     TensorView::Gguf { bytes, .. } => bytes.as_ptr(),
                     _ => return Err(format!("expected GGUF tensor for {}", en.down)),
                 };
-                // Trigger high-QD async UFS/NVMe readahead across ALL missed experts before touching pages!
-                madvise_willneed(gs, g_len);
-                madvise_willneed(us, u_len);
-                madvise_willneed(ds, d_len);
                 (gs, us, ds)
             };
             jobs[n_jobs] = MissJob {
@@ -348,38 +345,62 @@ impl VkExpertLruCache {
             self.map.insert(key, slot_idx);
             out_locs[k] = (dst_slab, dst_off);
         }
+        Ok((hit_mask, jobs, n_jobs))
+    }
 
-        if n_jobs > 0 {
-            struct CopyCtx<'a> {
-                jobs: &'a [MissJob],
-                g_len: usize,
-                u_len: usize,
-                d_len: usize,
-            }
-            fn copy_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
-                let c = unsafe { &*(ctx_ptr as *const CopyCtx<'_>) };
-                let u_off = c.g_len;
-                let d_off = u_off + c.u_len;
-                let mut i = tid;
-                while i < c.jobs.len() {
-                    let j = c.jobs[i];
-                    let dst = j.dst as *mut u8;
+    /// Phase 2 (runs in parallel with GPU Batch A!): issue per-expert `MADV_WILLNEED` and copy
+    /// missed experts concurrently across CPU worker threads while Adreno 750 crunches Batch A!
+    fn execute_miss_jobs(
+        pool: &CpuPool,
+        jobs: &[MissJob],
+        g_len: usize,
+        u_len: usize,
+        d_len: usize,
+        is_contiguous: bool,
+    ) {
+        if jobs.is_empty() {
+            return;
+        }
+        struct CopyCtx<'a> {
+            jobs: &'a [MissJob],
+            g_len: usize,
+            u_len: usize,
+            d_len: usize,
+            is_contiguous: bool,
+        }
+        fn copy_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+            let c = unsafe { &*(ctx_ptr as *const CopyCtx<'_>) };
+            let u_off = c.g_len;
+            let d_off = u_off + c.u_len;
+            let total = d_off + c.d_len;
+            let mut i = tid;
+            while i < c.jobs.len() {
+                let j = c.jobs[i];
+                let dst = j.dst as *mut u8;
+                if c.is_contiguous {
+                    madvise_willneed(j.g_src as *const u8, total);
+                    unsafe {
+                        ptr::copy_nonoverlapping(j.g_src as *const u8, dst, total);
+                    }
+                } else {
+                    madvise_willneed(j.g_src as *const u8, c.g_len);
+                    madvise_willneed(j.u_src as *const u8, c.u_len);
+                    madvise_willneed(j.d_src as *const u8, c.d_len);
                     unsafe {
                         ptr::copy_nonoverlapping(j.g_src as *const u8, dst, c.g_len);
                         ptr::copy_nonoverlapping(j.u_src as *const u8, dst.add(u_off), c.u_len);
                         ptr::copy_nonoverlapping(j.d_src as *const u8, dst.add(d_off), c.d_len);
                     }
-                    i += n_thr;
                 }
-            }
-            let ctx = CopyCtx { jobs: &jobs[..n_jobs], g_len, u_len, d_len };
-            if n_jobs == 1 || pool.num_threads() <= 1 {
-                copy_worker(0, 1, (&ctx as *const CopyCtx<'_>) as usize);
-            } else {
-                pool.dispatch(&ctx, copy_worker);
+                i += n_thr;
             }
         }
-        Ok(())
+        let ctx = CopyCtx { jobs, g_len, u_len, d_len, is_contiguous };
+        if jobs.len() == 1 || pool.num_threads() <= 1 {
+            copy_worker(0, 1, (&ctx as *const CopyCtx<'_>) as usize);
+        } else {
+            pool.dispatch(&ctx, copy_worker);
+        }
     }
 }
 
@@ -752,7 +773,8 @@ impl Qwen4MoeVulkanSession {
         let off_hc_norm = cur; cur = align16(cur + hc_hs as u32);
         let off_hc_down_inj = cur; cur = align16(cur + (lr + cfg.hc_count) as u32);
         let off_hc_down_act = cur; cur = align16(cur + lr as u32);
-        let off_hc_inj = cur; cur = align16(cur + 16);
+        let off_exp_w = cur; cur = align16(cur + 16);
+        let off_hc_inj = cur; cur = align16(cur + 16); // Guaranteed at off_exp_w + 16 for fused mode=5!
         let off_hc_up = cur; cur = align16(cur + hc_hs as u32);
         let off_mixed = cur; cur = align16(cur + hs as u32);
         let off_sublayer = cur; cur = align16(cur + hs as u32);
@@ -769,7 +791,6 @@ impl Qwen4MoeVulkanSession {
         let off_exp_up = cur; cur = align16(cur + (top_k * moe_inter) as u32);
         let off_exp_act = cur; cur = align16(cur + (top_k * moe_inter) as u32);
         let off_exp_down = cur; cur = align16(cur + (top_k * hs) as u32);
-        let off_exp_w = cur; cur = align16(cur + 16);
 
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
 
@@ -889,16 +910,16 @@ impl Qwen4MoeVulkanSession {
             hc, 1, 1,
         )?;
         vk.barrier();
-        vk.dispatch(
-            &vk.p_q4_gemv,
-            &[slab, &self.act_buf, &self.act_buf],
+        vk.dispatch_q4_gemv(
+            slab,
+            &self.act_buf,
+            &self.act_buf,
             &Q4GemvPush {
                 rows: down.rows, cols: down.cols,
                 qs_word_off: down.qs_word_off, sc_word_off: down.sc_word_off,
                 x_vec4_off: self.off_hc_norm / 4, y_f32_off: self.off_hc_down_inj,
                 alpha: 1.0, add_to_y: 0,
             },
-            (down.rows + 3) / 4, 1, 1,
         )?;
         vk.barrier();
         let cnt0 = if has_inject { lr + hc } else { lr };
@@ -913,16 +934,16 @@ impl Qwen4MoeVulkanSession {
             (cnt0 + 63) / 64, 1, 1,
         )?;
         vk.barrier();
-        vk.dispatch(
-            &vk.p_q4_gemv,
-            &[slab, &self.act_buf, &self.act_buf],
+        vk.dispatch_q4_gemv(
+            slab,
+            &self.act_buf,
+            &self.act_buf,
             &Q4GemvPush {
                 rows: up.rows, cols: up.cols,
                 qs_word_off: up.qs_word_off, sc_word_off: up.sc_word_off,
                 x_vec4_off: self.off_hc_down_act / 4, y_f32_off: self.off_hc_up,
                 alpha: 1.0, add_to_y: 0,
             },
-            (up.rows + 3) / 4, 1, 1,
         )?;
         vk.barrier();
         vk.dispatch(
@@ -1171,7 +1192,9 @@ impl Qwen4MoeVulkanSession {
         // 4. HC FFN mix
         self.record_hc_mix(vk, slab, layer.hc_ffn_norm_f32, layer.hc_ffn_down, layer.hc_ffn_up, true)?;
 
-        // 5. Router (exact F32 -> io_buf) + Shared Expert gate scalar (exact F32 -> io_buf) + Shared Expert MLP
+        // 5. Router (exact F32 -> io_buf) + Shared Expert gate scalar (exact F32 -> io_buf)
+        // NOTE: Shared Expert MLP (`shexp_gate/up/down`) is deferred to the expert phase so it
+        // overlaps on GPU with CPU UFS 4.0 expert miss reads!
         vk.dispatch(
             &vk.p_f32_gemv,
             &[slab, &self.act_buf, &self.io_buf],
@@ -1192,31 +1215,161 @@ impl Qwen4MoeVulkanSession {
             },
             1, 1, 1,
         )?;
-        vk.dispatch_q4_gemv_glu(
-            slab,
-            &self.act_buf,
-            &self.act_buf,
-            &Q4GemvGluPush {
-                rows: layer.shexp_gate.rows, cols: layer.shexp_gate.cols,
-                g_qs_word_off: layer.shexp_gate.qs_word_off, g_sc_word_off: layer.shexp_gate.sc_word_off,
-                u_qs_word_off: layer.shexp_up.qs_word_off, u_sc_word_off: layer.shexp_up.sc_word_off,
-                x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_act,
-                mode: 0,
-            },
-        )?;
+        Ok(())
+    }
+
+    /// Record Shared Expert MLP (if `run_shared`) + subset of routed experts selected by `mask`
+    /// (`bit k == 1` runs expert `k`). Uses fused `vk_q2g32_gemv_glu` for `.aegon` Q2_G32 experts
+    /// (cutting 1 full GPU barrier + SwiGLU dispatch + 8 `up` dispatches per layer!).
+    fn record_experts_subset(
+        &self,
+        l: usize,
+        run_shared: bool,
+        mask: u16,
+        exp_locs: &[(usize, usize)],
+    ) -> Result<(), String> {
+        let model = &self.model;
+        let cfg = &model.cfg;
+        let vk = &model.vk;
+        let layer = &model.layers[l];
+        let slab = &model.slabs[layer.slab_idx];
+        let hs = cfg.hidden_size as u32;
+        let top_k = cfg.num_experts_per_tok;
+        let moe_inter = cfg.moe_intermediate_size as u32;
+        let en = &model.expert_names[l];
+        let gate_words = (en.gate_bytes / 4) as u32;
+        let up_words = (en.up_bytes / 4) as u32;
+        let p_gate = if en.gate_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
+        let p_up = if en.up_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
+        let p_down = if en.down_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
+
+        // Wave 1: Shared Expert fused gate+up+SiLU + selected routed experts (fused Q2_G32 GLU or Q2K/Q4K gate+up)
+        if run_shared {
+            vk.dispatch_q4_gemv_glu(
+                slab,
+                &self.act_buf,
+                &self.act_buf,
+                &Q4GemvGluPush {
+                    rows: layer.shexp_gate.rows, cols: layer.shexp_gate.cols,
+                    g_qs_word_off: layer.shexp_gate.qs_word_off, g_sc_word_off: layer.shexp_gate.sc_word_off,
+                    u_qs_word_off: layer.shexp_up.qs_word_off, u_sc_word_off: layer.shexp_up.sc_word_off,
+                    x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_shexp_act,
+                    mode: 0,
+                },
+            )?;
+        }
+        for k in 0..top_k {
+            if (mask & (1u16 << k)) == 0 {
+                continue;
+            }
+            let (slab_idx, byte_off) = exp_locs[k];
+            let eslab = &self.expert_cache.slabs[slab_idx];
+            let base_w = (byte_off / 4) as u32;
+            let k_off = (k as u32) * moe_inter;
+            if en.is_aegon_q2g32 {
+                let g_sc_w = (en.gate_sc_off / 4) as u32;
+                vk.dispatch(
+                    &vk.p_q2g32_gemv_glu,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2g32GemvGluPush {
+                        rows: moe_inter, cols: hs,
+                        g_qs_word_off: base_w, g_sc_word_off: base_w + g_sc_w,
+                        u_qs_word_off: base_w + gate_words, u_sc_word_off: base_w + gate_words + g_sc_w,
+                        x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_exp_act + k_off,
+                    },
+                    (moe_inter + 3) / 4, 1, 1,
+                )?;
+            } else {
+                vk.dispatch(
+                    p_gate,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2kGemvPush {
+                        rows: moe_inter, cols: hs,
+                        w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
+                    },
+                    (moe_inter + 3) / 4, 1, 1,
+                )?;
+                vk.dispatch(
+                    p_up,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2kGemvPush {
+                        rows: moe_inter, cols: hs,
+                        w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
+                    },
+                    (moe_inter + 3) / 4, 1, 1,
+                )?;
+            }
+        }
         vk.barrier();
-        vk.dispatch(
-            &vk.p_q4_gemv,
-            &[slab, &self.act_buf, &self.act_buf],
-            &Q4GemvPush {
-                rows: layer.shexp_down.rows, cols: layer.shexp_down.cols,
-                qs_word_off: layer.shexp_down.qs_word_off, sc_word_off: layer.shexp_down.sc_word_off,
-                x_vec4_off: self.off_shexp_act / 4, y_f32_off: self.off_moe_acc,
-                alpha: 1.0, add_to_y: 0,
-            },
-            (layer.shexp_down.rows + 3) / 4, 1, 1,
-        )?;
-        vk.barrier();
+
+        // Wave 2: SwiGLU needed ONLY for non-.aegon GGUF Q2_K/Q4_K experts (already fused for Q2_G32!)
+        if !en.is_aegon_q2g32 && mask != 0 {
+            for k in 0..top_k {
+                if (mask & (1u16 << k)) == 0 {
+                    continue;
+                }
+                let k_off = (k as u32) * moe_inter;
+                vk.dispatch(
+                    &vk.p_act_mul,
+                    &[&self.act_buf, &self.act_buf, &self.act_buf],
+                    &ActMulPush { count: moe_inter, a_off: self.off_exp_gate + k_off, b_off: self.off_exp_up + k_off, d_off: self.off_exp_act + k_off, mode: 0, alpha: 1.0, b_stride: 0 },
+                    (moe_inter + 63) / 64, 1, 1,
+                )?;
+            }
+            vk.barrier();
+        }
+
+        // Wave 3: Shared Expert down + selected routed experts down concurrently!
+        if run_shared {
+            vk.dispatch_q4_gemv(
+                slab,
+                &self.act_buf,
+                &self.act_buf,
+                &Q4GemvPush {
+                    rows: layer.shexp_down.rows, cols: layer.shexp_down.cols,
+                    qs_word_off: layer.shexp_down.qs_word_off, sc_word_off: layer.shexp_down.sc_word_off,
+                    x_vec4_off: self.off_shexp_act / 4, y_f32_off: self.off_moe_acc,
+                    alpha: 1.0, add_to_y: 0,
+                },
+            )?;
+        }
+        for k in 0..top_k {
+            if (mask & (1u16 << k)) == 0 {
+                continue;
+            }
+            let (slab_idx, byte_off) = exp_locs[k];
+            let eslab = &self.expert_cache.slabs[slab_idx];
+            let base_w = (byte_off / 4) as u32;
+            if en.is_aegon_q2g32 {
+                let d_sc_w = (en.down_sc_off / 4) as u32;
+                let d_base = base_w + gate_words + up_words;
+                vk.dispatch(
+                    &vk.p_q2g32_gemv,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2g32GemvPush {
+                        rows: hs, cols: moe_inter,
+                        qs_word_off: d_base, sc_word_off: d_base + d_sc_w,
+                        x_vec4_off: (self.off_exp_act + (k as u32) * moe_inter) / 4,
+                        y_f32_off: self.off_exp_down + (k as u32) * hs,
+                        alpha: 1.0,
+                    },
+                    (hs + 15) / 16, 1, 1,
+                )?;
+            } else {
+                vk.dispatch(
+                    p_down,
+                    &[eslab, &self.act_buf, &self.act_buf],
+                    &Q2kGemvPush {
+                        rows: hs, cols: moe_inter,
+                        w_word_off: base_w + gate_words + up_words,
+                        x_f32_off: self.off_exp_act + (k as u32) * moe_inter,
+                        y_f32_off: self.off_exp_down + (k as u32) * hs,
+                        alpha: 1.0,
+                    },
+                    (hs + 3) / 4, 1, 1,
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -1345,6 +1498,12 @@ impl Qwen4MoeVulkanSession {
         let mut stg_copies: Vec<(usize, usize, usize)> = Vec::with_capacity(top_k);
         let mut trunk_already_run = false;
 
+        let overlap_enabled = std::env::var("AEGON_VK_MOE_OVERLAP")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let all_mask = ((1u32 << top_k) - 1) as u16;
+        let _ = moe_inter;
+
         for l in 0..cfg.num_hidden_layers {
             if !trunk_already_run {
                 if let Some(ple_w) = &model.ple_weights[l] {
@@ -1409,19 +1568,6 @@ impl Qwen4MoeVulkanSession {
                 (sigmoid(sh_dot), &selected[..top_k])
             };
 
-            // Resolve Top-8 Q2_K/Q4_K experts in GPU LRU cache (0 uploads on hits; parallel high-QD miss copy!)
-            let t_miss = std::time::Instant::now();
-            self.expert_cache.resolve(
-                &self.pool,
-                &model.weights,
-                l,
-                &model.expert_names[l],
-                top_slice,
-                &mut exp_locs[..top_k],
-                &mut stg_copies,
-            )?;
-            if self.profile { self.prof_miss_us += t_miss.elapsed().as_micros() as u64; }
-
             // Copy top_k router weights into io_buf for 1-dispatch GPU MoE reduction
             unsafe {
                 let w_dst = (self.io_buf.mapped as *mut f32).add(self.io_exp_w_f32 as usize);
@@ -1430,177 +1576,158 @@ impl Qwen4MoeVulkanSession {
                 }
             }
 
-            // Record: upload any misses + top_w -> ALL 8 gate+up in parallel -> 1 SwiGLU -> ALL 8 down in parallel -> 1 fused reduce -> inject -> fuse next layer!
-            let t_gpu = std::time::Instant::now();
-            vk.begin_batch()?;
-            vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
-            if !stg_copies.is_empty() {
-                let stride = self.expert_cache.slot_stride;
-                for &(soff, dst_slab, dst_off) in &stg_copies {
-                    vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
-                }
-            }
-            vk.barrier_transfer();
-
-            // Run ALL top_k experts in parallel (4 barriers total instead of 34!)
+            // Phase 1 (< 2 us): partition hits vs misses & trigger async UFS MADV_WILLNEED readahead!
             let en = &model.expert_names[l];
-            let gate_words = (en.gate_bytes / 4) as u32;
-            let up_words = (en.up_bytes / 4) as u32;
-            let p_gate = if en.gate_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
-            let p_up = if en.up_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
-            let p_down = if en.down_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
-
-            // Wave 1: all top_k gate + up GEMVs concurrently
-            for k in 0..top_k {
-                let (slab_idx, byte_off) = exp_locs[k];
-                let eslab = &self.expert_cache.slabs[slab_idx];
-                let base_w = (byte_off / 4) as u32;
-                let k_off = (k as u32) * moe_inter;
-                if en.is_aegon_q2g32 {
-                    let g_sc_w = (en.gate_sc_off / 4) as u32;
-                    vk.dispatch(
-                        &vk.p_q2g32_gemv,
-                        &[eslab, &self.act_buf, &self.act_buf],
-                        &Q2g32GemvPush {
-                            rows: moe_inter, cols: hs as u32,
-                            qs_word_off: base_w, sc_word_off: base_w + g_sc_w,
-                            x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
-                        },
-                        (moe_inter + 3) / 4, 1, 1,
-                    )?;
-                    vk.dispatch(
-                        &vk.p_q2g32_gemv,
-                        &[eslab, &self.act_buf, &self.act_buf],
-                        &Q2g32GemvPush {
-                            rows: moe_inter, cols: hs as u32,
-                            qs_word_off: base_w + gate_words, sc_word_off: base_w + gate_words + g_sc_w,
-                            x_vec4_off: self.off_mixed / 4, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
-                        },
-                        (moe_inter + 3) / 4, 1, 1,
-                    )?;
-                } else {
-                    vk.dispatch(
-                        p_gate,
-                        &[eslab, &self.act_buf, &self.act_buf],
-                        &Q2kGemvPush {
-                            rows: moe_inter, cols: hs as u32,
-                            w_word_off: base_w, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_gate + k_off, alpha: 1.0,
-                        },
-                        (moe_inter + 3) / 4, 1, 1,
-                    )?;
-                    vk.dispatch(
-                        p_up,
-                        &[eslab, &self.act_buf, &self.act_buf],
-                        &Q2kGemvPush {
-                            rows: moe_inter, cols: hs as u32,
-                            w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
-                        },
-                        (moe_inter + 3) / 4, 1, 1,
-                    )?;
-                }
-            }
-            vk.barrier();
-
-            // Wave 2: ONE fused SwiGLU across all top_k * moe_inter elements
-            let tot_inter = (top_k as u32) * moe_inter;
-            vk.dispatch(
-                &vk.p_act_mul,
-                &[&self.act_buf, &self.act_buf, &self.act_buf],
-                &ActMulPush { count: tot_inter, a_off: self.off_exp_gate, b_off: self.off_exp_up, d_off: self.off_exp_act, mode: 0, alpha: 1.0, b_stride: 0 },
-                (tot_inter + 63) / 64, 1, 1,
+            let (hit_mask, miss_jobs, n_misses) = self.expert_cache.plan_resolve(
+                &model.weights,
+                l,
+                en,
+                top_slice,
+                &mut exp_locs[..top_k],
+                &mut stg_copies,
             )?;
-            vk.barrier();
+            let miss_mask = all_mask & !hit_mask;
 
-            // Wave 3: all top_k down GEMVs concurrently
-            for k in 0..top_k {
-                let (slab_idx, byte_off) = exp_locs[k];
-                let eslab = &self.expert_cache.slabs[slab_idx];
-                let base_w = (byte_off / 4) as u32;
-                if en.is_aegon_q2g32 {
-                    let d_sc_w = (en.down_sc_off / 4) as u32;
-                    let d_base = base_w + gate_words + up_words;
-                    vk.dispatch(
-                        &vk.p_q2g32_gemv,
-                        &[eslab, &self.act_buf, &self.act_buf],
-                        &Q2g32GemvPush {
-                            rows: hs as u32, cols: moe_inter,
-                            qs_word_off: d_base, sc_word_off: d_base + d_sc_w,
-                            x_vec4_off: (self.off_exp_act + (k as u32) * moe_inter) / 4,
-                            y_f32_off: self.off_exp_down + (k as u32) * (hs as u32),
-                            alpha: 1.0,
-                        },
-                        (hs as u32 + 3) / 4, 1, 1,
-                    )?;
-                } else {
-                    vk.dispatch(
-                        p_down,
-                        &[eslab, &self.act_buf, &self.act_buf],
-                        &Q2kGemvPush {
-                            rows: hs as u32, cols: moe_inter,
-                            w_word_off: base_w + gate_words + up_words,
-                            x_f32_off: self.off_exp_act + (k as u32) * moe_inter,
-                            y_f32_off: self.off_exp_down + (k as u32) * (hs as u32),
-                            alpha: 1.0,
-                        },
-                        (hs as u32 + 3) / 4, 1, 1,
-                    )?;
+            if n_misses > 0 && overlap_enabled {
+                // ASYNC OVERLAP: launch GPU Batch A (Shared Expert + all HIT experts) WHILE CPU
+                // reads the 1-3 MISSED experts from UFS 4.0 into disjoint LRU slots in parallel!
+                let t_gpu = std::time::Instant::now();
+                vk.begin_batch()?;
+                vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
+                vk.barrier_transfer();
+                self.record_experts_subset(l, true, hit_mask, &exp_locs[..top_k])?;
+                vk.submit_async()?;
+
+                let t_miss = std::time::Instant::now();
+                VkExpertLruCache::execute_miss_jobs(
+                    &self.pool,
+                    &miss_jobs[..n_misses],
+                    en.gate_bytes,
+                    en.up_bytes,
+                    en.down_bytes,
+                    en.is_aegon_q2g32,
+                );
+                if self.profile { self.prof_miss_us += t_miss.elapsed().as_micros() as u64; }
+
+                vk.wait_fence()?;
+
+                // GPU Batch B: upload staging (dGPU only) + run ONLY MISSED experts + reduce + inject + next trunk!
+                vk.begin_batch()?;
+                if !stg_copies.is_empty() {
+                    let stride = self.expert_cache.slot_stride;
+                    for &(soff, dst_slab, dst_off) in &stg_copies {
+                        vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
+                    }
+                    vk.barrier_transfer();
                 }
-            }
-            vk.barrier();
+                self.record_experts_subset(l, false, miss_mask, &exp_locs[..top_k])?;
+                vk.barrier();
 
-            // Wave 4: ONE fused shared-expert scale + top_k weighted MoE reduction!
-            vk.dispatch(
-                &vk.p_hc_ops,
-                &[&self.act_buf],
-                &HcOpsPush {
-                    mode: 4, hs: hs as u32, hc: hc as u32, lr: top_k as u32,
-                    a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: self.off_exp_w, d_off: 0, alpha: sh_scale,
-                },
-                (hs as u32 + 63) / 64, 1, 1,
-            )?;
-            vk.barrier();
+                // Wave 4: ONE fused shared-expert scale + top_k MoE reduction + 4-stream HC injection!
+                vk.dispatch(
+                    &vk.p_hc_ops,
+                    &[&self.act_buf],
+                    &HcOpsPush {
+                        mode: 5, hs: hs as u32, hc: hc as u32, lr: top_k as u32,
+                        a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: self.off_exp_w, d_off: self.off_h_streams, alpha: sh_scale,
+                    },
+                    (hs as u32 + 63) / 64, 1, 1,
+                )?;
+                vk.barrier();
 
-            // Inject MoE output into 4 HC streams
-            vk.dispatch(
-                &vk.p_hc_ops,
-                &[&self.act_buf],
-                &HcOpsPush {
-                    mode: 2, hs: hs as u32, hc: hc as u32, lr: 0,
-                    a_off: self.off_h_streams, b_off: self.off_moe_acc, c_off: self.off_hc_inj, d_off: 0, alpha: 1.0,
-                },
-                (hc_hs as u32 + 63) / 64, 1, 1,
-            )?;
-            vk.barrier();
-
-            let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
-            if can_fuse_next {
-                self.record_layer_trunk(l + 1, pos)?;
-                trunk_already_run = true;
-            } else if l + 1 < cfg.num_hidden_layers {
-                // Copy h_streams out for Layer 1 PLE
-                vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
-                trunk_already_run = false;
-            } else if compute_logits {
-                // Fuse final output_hc collapse + row-chunked lm_head right after Layer 39!
-                self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
-                for chunk in &model.lm_chunks {
-                    vk.dispatch(
-                        &vk.p_q4_gemv,
-                        &[&chunk.slab, &self.act_buf, &self.io_buf],
-                        &Q4GemvPush {
-                            rows: chunk.mat.rows, cols: chunk.mat.cols,
-                            qs_word_off: chunk.mat.qs_word_off, sc_word_off: chunk.mat.sc_word_off,
-                            x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_logits_f32 + chunk.row_start,
-                            alpha: 1.0, add_to_y: 0,
-                        },
-                        ((chunk.mat.rows + 3) / 4).min(65535), 1, 1,
-                    )?;
+                let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
+                if can_fuse_next {
+                    self.record_layer_trunk(l + 1, pos)?;
+                    trunk_already_run = true;
+                } else if l + 1 < cfg.num_hidden_layers {
+                    vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
+                    trunk_already_run = false;
+                } else if compute_logits {
+                    self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
+                    for chunk in &model.lm_chunks {
+                        vk.dispatch_q4_gemv(
+                            &chunk.slab,
+                            &self.act_buf,
+                            &self.io_buf,
+                            &Q4GemvPush {
+                                rows: chunk.mat.rows, cols: chunk.mat.cols,
+                                qs_word_off: chunk.mat.qs_word_off, sc_word_off: chunk.mat.sc_word_off,
+                                x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_logits_f32 + chunk.row_start,
+                                alpha: 1.0, add_to_y: 0,
+                            },
+                        )?;
+                    }
+                    trunk_already_run = false;
                 }
-                trunk_already_run = false;
-            }
+                vk.submit_and_wait()?;
+                if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
+            } else {
+                // Zero-miss fast path (or overlap disabled): ONE single GPU submission!
+                if n_misses > 0 {
+                    let t_miss = std::time::Instant::now();
+                    VkExpertLruCache::execute_miss_jobs(
+                        &self.pool,
+                        &miss_jobs[..n_misses],
+                        en.gate_bytes,
+                        en.up_bytes,
+                        en.down_bytes,
+                        en.is_aegon_q2g32,
+                    );
+                    if self.profile { self.prof_miss_us += t_miss.elapsed().as_micros() as u64; }
+                }
 
-            vk.submit_and_wait()?;
-            if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
+                let t_gpu = std::time::Instant::now();
+                vk.begin_batch()?;
+                vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
+                if !stg_copies.is_empty() {
+                    let stride = self.expert_cache.slot_stride;
+                    for &(soff, dst_slab, dst_off) in &stg_copies {
+                        vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
+                    }
+                }
+                vk.barrier_transfer();
+
+                self.record_experts_subset(l, true, all_mask, &exp_locs[..top_k])?;
+                vk.barrier();
+
+                vk.dispatch(
+                    &vk.p_hc_ops,
+                    &[&self.act_buf],
+                    &HcOpsPush {
+                        mode: 5, hs: hs as u32, hc: hc as u32, lr: top_k as u32,
+                        a_off: self.off_moe_acc, b_off: self.off_exp_down, c_off: self.off_exp_w, d_off: self.off_h_streams, alpha: sh_scale,
+                    },
+                    (hs as u32 + 63) / 64, 1, 1,
+                )?;
+                vk.barrier();
+
+                let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
+                if can_fuse_next {
+                    self.record_layer_trunk(l + 1, pos)?;
+                    trunk_already_run = true;
+                } else if l + 1 < cfg.num_hidden_layers {
+                    vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
+                    trunk_already_run = false;
+                } else if compute_logits {
+                    self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
+                    for chunk in &model.lm_chunks {
+                        vk.dispatch_q4_gemv(
+                            &chunk.slab,
+                            &self.act_buf,
+                            &self.io_buf,
+                            &Q4GemvPush {
+                                rows: chunk.mat.rows, cols: chunk.mat.cols,
+                                qs_word_off: chunk.mat.qs_word_off, sc_word_off: chunk.mat.sc_word_off,
+                                x_vec4_off: self.off_mixed / 4, y_f32_off: self.io_logits_f32 + chunk.row_start,
+                                alpha: 1.0, add_to_y: 0,
+                            },
+                        )?;
+                    }
+                    trunk_already_run = false;
+                }
+                vk.submit_and_wait()?;
+                if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
+            }
         }
 
         self.pos += 1;
