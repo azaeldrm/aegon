@@ -1,0 +1,438 @@
+// ============================================================================
+// Bit-accurate Host C Emulator for Hexagon v75 128B HVX Intrinsics
+//
+// Used ONLY by host-side unit tests (`AEGON_HVX_HOST_EMU=1`) to compile and
+// execute the ACTUAL `fwht_hvx.inc` and `q2_hvx.inc` kernels on x86_64/arm64
+// and cross-check them against `aegon-core` and `aegon-cpu` oracles.
+// ============================================================================
+#ifndef AEGON_HVX_HOST_EMU_H
+#define AEGON_HVX_HOST_EMU_H
+
+#include <stdint.h>
+#include <stddef.h>
+#include <string.h>
+#include <math.h>
+
+typedef struct __attribute__((aligned(128))) {
+    uint8_t b[128];
+} HVX_Vector;
+
+typedef struct __attribute__((aligned(128))) {
+    HVX_Vector lo;
+    HVX_Vector hi;
+} HVX_VectorPair;
+
+static inline HVX_Vector Q6_V_lo_W(HVX_VectorPair p) { return p.lo; }
+static inline HVX_Vector Q6_V_hi_W(HVX_VectorPair p) { return p.hi; }
+
+static inline HVX_Vector Q6_V_vzero(void) {
+    HVX_Vector v;
+    memset(&v, 0, sizeof(v));
+    return v;
+}
+
+static inline HVX_Vector Q6_V_vsplat_R(int32_t r) {
+    HVX_Vector v;
+    for (int i = 0; i < 32; i++) memcpy(v.b + i * 4, &r, 4);
+    return v;
+}
+
+static inline HVX_Vector Q6_Vb_vsplat_R(int32_t r) {
+    HVX_Vector v;
+    memset(v.b, (uint8_t)(r & 0xff), 128);
+    return v;
+}
+
+static inline HVX_Vector Q6_V_vand_VV(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector v;
+    for (int i = 0; i < 128; i++) v.b[i] = (uint8_t)(a.b[i] & b.b[i]);
+    return v;
+}
+
+static inline HVX_Vector Q6_V_vor_VV(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector v;
+    for (int i = 0; i < 128; i++) v.b[i] = (uint8_t)(a.b[i] | b.b[i]);
+    return v;
+}
+
+static inline HVX_Vector Q6_Vub_vlsr_VubR(HVX_Vector a, int32_t r) {
+    HVX_Vector v;
+    uint32_t s = (uint32_t)(r & 7);
+    for (int i = 0; i < 128; i++) v.b[i] = (uint8_t)(a.b[i] >> s);
+    return v;
+}
+
+static inline HVX_Vector Q6_V_valign_VVR(HVX_Vector vu, HVX_Vector vv, int32_t r) {
+    HVX_Vector v;
+    uint32_t s = (uint32_t)(r & 127);
+    for (uint32_t i = 0; i < 128; i++) {
+        uint32_t idx = i + s;
+        v.b[i] = (idx < 128u) ? vv.b[idx] : vu.b[idx - 128u];
+    }
+    return v;
+}
+
+static inline HVX_Vector Q6_V_vror_VR(HVX_Vector a, int32_t r) {
+    HVX_Vector v;
+    uint32_t s = (uint32_t)(r & 127);
+    for (uint32_t i = 0; i < 128; i++) v.b[i] = a.b[(i + s) & 127u];
+    return v;
+}
+
+static inline int32_t Q6_R_vextract_VR(HVX_Vector a, int32_t byte_off) {
+    uint32_t off = (uint32_t)(byte_off & 124);
+    int32_t w;
+    memcpy(&w, a.b + off, 4);
+    return w;
+}
+
+static inline HVX_VectorPair Q6_W_vdeal_VVR(HVX_Vector vu, HVX_Vector vv, int32_t rt) {
+    HVX_VectorPair out;
+    uint32_t elem = (rt < 0) ? (uint32_t)(-rt) : (uint32_t)rt;
+    uint32_t n = 128u / elem;
+    uint8_t cat[256];
+    memcpy(cat, vv.b, 128);
+    memcpy(cat + 128, vu.b, 128);
+    for (uint32_t k = 0; k < n; k++) {
+        memcpy(out.lo.b + k * elem, cat + (2u * k) * elem, elem);
+        memcpy(out.hi.b + k * elem, cat + (2u * k + 1u) * elem, elem);
+    }
+    return out;
+}
+
+static inline HVX_VectorPair Q6_W_vshuff_VVR(HVX_Vector vu, HVX_Vector vv, int32_t rt) {
+    HVX_VectorPair out;
+    uint32_t elem = (rt < 0) ? (uint32_t)(-rt) : (uint32_t)rt;
+    uint32_t n = 128u / elem;
+    uint8_t cat[256];
+    for (uint32_t k = 0; k < n; k++) {
+        memcpy(cat + (2u * k) * elem, vv.b + k * elem, elem);
+        memcpy(cat + (2u * k + 1u) * elem, vu.b + k * elem, elem);
+    }
+    memcpy(out.lo.b, cat, 128);
+    memcpy(out.hi.b, cat + 128, 128);
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vrmpy_VubVb(HVX_Vector vub, HVX_Vector vb) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t sum = 0;
+        for (int j = 0; j < 4; j++) {
+            uint8_t a = vub.b[w * 4 + j];
+            int8_t b = (int8_t)vb.b[w * 4 + j];
+            sum += (int32_t)a * (int32_t)b;
+        }
+        memcpy(out.b + w * 4, &sum, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vrmpyacc_VwVubVb(HVX_Vector acc, HVX_Vector vub, HVX_Vector vb) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t sum;
+        memcpy(&sum, acc.b + w * 4, 4);
+        for (int j = 0; j < 4; j++) {
+            uint8_t a = vub.b[w * 4 + j];
+            int8_t b = (int8_t)vb.b[w * 4 + j];
+            sum += (int32_t)a * (int32_t)b;
+        }
+        memcpy(out.b + w * 4, &sum, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vadd_VwVw(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t wa, wb;
+        memcpy(&wa, a.b + w * 4, 4);
+        memcpy(&wb, b.b + w * 4, 4);
+        int32_t r = (int32_t)((uint32_t)wa + (uint32_t)wb);
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vsub_VwVw(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t wa, wb;
+        memcpy(&wa, a.b + w * 4, 4);
+        memcpy(&wb, b.b + w * 4, 4);
+        int32_t r = (int32_t)((uint32_t)wa - (uint32_t)wb);
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vmax_VwVw(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t wa, wb;
+        memcpy(&wa, a.b + w * 4, 4);
+        memcpy(&wb, b.b + w * 4, 4);
+        int32_t r = wa > wb ? wa : wb;
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_vmin_VwVw(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t wa, wb;
+        memcpy(&wa, a.b + w * 4, 4);
+        memcpy(&wb, b.b + w * 4, 4);
+        int32_t r = wa < wb ? wa : wb;
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vh_vpacke_VwVw(HVX_Vector vu, HVX_Vector vv) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        memcpy(out.b + w * 2, vv.b + w * 4, 2);
+        memcpy(out.b + 64 + w * 2, vu.b + w * 4, 2);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vb_vpacke_VhVh(HVX_Vector vu, HVX_Vector vv) {
+    HVX_Vector out;
+    for (int h = 0; h < 64; h++) {
+        out.b[h] = vv.b[h * 2];
+        out.b[64 + h] = vu.b[h * 2];
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vqf32_vadd_VsfVsf(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        float fa, fb;
+        memcpy(&fa, a.b + w * 4, 4);
+        memcpy(&fb, b.b + w * 4, 4);
+        float r = fa + fb;
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vqf32_vsub_VsfVsf(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        float fa, fb;
+        memcpy(&fa, a.b + w * 4, 4);
+        memcpy(&fb, b.b + w * 4, 4);
+        float r = fa - fb;
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vqf32_vmpy_VsfVsf(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        float fa, fb;
+        memcpy(&fa, a.b + w * 4, 4);
+        memcpy(&fb, b.b + w * 4, 4);
+        float r = fa * fb;
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vqf32_vadd_Vqf32Vqf32(HVX_Vector a, HVX_Vector b) {
+    return Q6_Vqf32_vadd_VsfVsf(a, b);
+}
+
+static inline HVX_Vector Q6_Vsf_equals_Vqf32(HVX_Vector a) { return a; }
+
+static inline HVX_Vector Q6_Vsf_equals_Vw(HVX_Vector a) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        int32_t iw;
+        memcpy(&iw, a.b + w * 4, 4);
+        float f = (float)iw;
+        memcpy(out.b + w * 4, &f, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vw_equals_Vsf(HVX_Vector a) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        float f;
+        memcpy(&f, a.b + w * 4, 4);
+        int32_t iw = (int32_t)f;
+        memcpy(out.b + w * 4, &iw, 4);
+    }
+    return out;
+}
+
+static inline float emu_f16_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (uint32_t)((h >> 10) & 0x1fu);
+    uint32_t mant = (uint32_t)(h & 0x3ffu);
+    uint32_t bits;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            float v = (float)mant * (1.0f / 16777216.0f);
+            return sign ? -v : v;
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7f800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &bits, 4);
+    return f;
+}
+
+static inline uint16_t f32_to_f16_bits(float x) {
+    uint32_t bits;
+    memcpy(&bits, &x, 4);
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((bits >> 23) & 0xffu) - 127;
+    uint32_t mant = bits & 0x7fffffu;
+    if (exp > 15) return (uint16_t)(sign | 0x7bffu);
+    if (exp < -24) return (uint16_t)sign;
+    if (exp < -14) {
+        uint32_t m = mant | 0x800000u;
+        int32_t shift = -exp - 1;
+        uint32_t h = (m + (1u << (shift - 1))) >> shift;
+        return (uint16_t)(sign | h);
+    }
+    uint32_t round_mant = mant + 0x1000u;
+    if (round_mant >= 0x800000u) {
+        round_mant = 0u;
+        exp += 1;
+        if (exp > 15) return (uint16_t)(sign | 0x7bffu);
+    }
+    return (uint16_t)(sign | ((uint32_t)(exp + 15) << 10) | (round_mant >> 13));
+}
+
+static inline HVX_VectorPair Q6_Wqf32_vmpy_VhfVhf(HVX_Vector a, HVX_Vector b) {
+    HVX_VectorPair out;
+    for (int k = 0; k < 32; k++) {
+        uint16_t ha0, hb0, ha1, hb1;
+        memcpy(&ha0, a.b + (2 * k) * 2, 2);
+        memcpy(&hb0, b.b + (2 * k) * 2, 2);
+        memcpy(&ha1, a.b + (2 * k + 1) * 2, 2);
+        memcpy(&hb1, b.b + (2 * k + 1) * 2, 2);
+        float p0 = emu_f16_to_f32(ha0) * emu_f16_to_f32(hb0);
+        float p1 = emu_f16_to_f32(ha1) * emu_f16_to_f32(hb1);
+        memcpy(out.lo.b + k * 4, &p0, 4);
+        memcpy(out.hi.b + k * 4, &p1, 4);
+    }
+    return out;
+}
+
+// Shared helpers matching `aegon_dsp_skel.c` & `q3_g32_hvx.inc`
+static inline HVX_Vector hvx_splat_f32(float f) {
+    int32_t bits;
+    memcpy(&bits, &f, 4);
+    return Q6_V_vsplat_R(bits);
+}
+
+static inline HVX_Vector hvx_load_unaligned(const void *ptr) {
+    HVX_Vector v;
+    memcpy(v.b, ptr, 128);
+    return v;
+}
+
+static inline void hvx_store_unaligned(void *ptr, HVX_Vector v) {
+    memcpy(ptr, v.b, 128);
+}
+
+static inline HVX_Vector hvx_deal_add_w(HVX_Vector hi, HVX_Vector lo) {
+    HVX_VectorPair p = Q6_W_vdeal_VVR(hi, lo, -4);
+    return Q6_Vw_vadd_VwVw(Q6_V_lo_W(p), Q6_V_hi_W(p));
+}
+
+static inline HVX_Vector hvx_q3_fold64(
+    HVX_Vector acc, HVX_Vector dots_lo, HVX_Vector dots_hi,
+    HVX_Vector w_sc_hf, HVX_Vector x_sc_hf
+) {
+    HVX_VectorPair eo = Q6_W_vdeal_VVR(dots_hi, dots_lo, -4);
+    HVX_VectorPair sc = Q6_Wqf32_vmpy_VhfVhf(w_sc_hf, x_sc_hf);
+    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc))));
+    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc))));
+    return acc;
+}
+
+static inline HVX_Vector hvx_make_tail_mask_q3(uint32_t rem) {
+    HVX_Vector v_all1 = Q6_V_vsplat_R(-1);
+    HVX_Vector v_zero = Q6_V_vzero();
+    if (rem == 1u) return Q6_V_valign_VVR(v_zero, v_all1, 96);
+    if (rem == 2u) return Q6_V_valign_VVR(v_zero, v_all1, 64);
+    if (rem == 3u) return Q6_V_valign_VVR(v_zero, v_all1, 32);
+    return v_all1;
+}
+
+static inline HVX_Vector hvx_load_sc_mod32(const uint8_t *sc_base, size_t byte_off) {
+    const HVX_Vector *sv = (const HVX_Vector *)(sc_base + (byte_off & ~(size_t)127u));
+    uint32_t rem = (uint32_t)(byte_off & 127u);
+    if (rem == 0u) return sv[0];
+    if (rem == 32u) return Q6_V_valign_VVR(sv[1], sv[0], 32);
+    if (rem == 64u) return Q6_V_valign_VVR(sv[1], sv[0], 64);
+    return Q6_V_valign_VVR(sv[1], sv[0], 96);
+}
+
+static inline float hvx_reduce_qf32_scalar(HVX_Vector acc) {
+    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_V_vror_VR(acc, 64));
+    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_V_vror_VR(acc, 32));
+    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_V_vror_VR(acc, 16));
+    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_V_vror_VR(acc, 8));
+    acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_V_vror_VR(acc, 4));
+    HVX_Vector sf = Q6_Vsf_equals_Vqf32(acc);
+    union { int32_t i; float f; } u;
+    u.i = Q6_R_vextract_VR(sf, 0);
+    return u.f;
+}
+
+static inline HVX_Vector hvx_q2_dot16(
+    HVX_Vector p,
+    HVX_Vector x0, HVX_Vector x1, HVX_Vector x2, HVX_Vector x3,
+    HVX_Vector v_03
+) {
+    HVX_Vector w0 = Q6_V_vand_VV(p, v_03);
+    HVX_Vector w1 = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p, 2), v_03);
+    HVX_Vector w2 = Q6_V_vand_VV(Q6_Vub_vlsr_VubR(p, 4), v_03);
+    HVX_Vector w3 = Q6_Vub_vlsr_VubR(p, 6);
+    HVX_Vector d = Q6_Vw_vrmpy_VubVb(w0, x0);
+    d = Q6_Vw_vrmpyacc_VwVubVb(d, w1, x1);
+    d = Q6_Vw_vrmpyacc_VwVubVb(d, w2, x2);
+    d = Q6_Vw_vrmpyacc_VwVubVb(d, w3, x3);
+    return d;
+}
+
+static inline HVX_Vector hvx_silu_fast(HVX_Vector x) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        float f;
+        memcpy(&f, x.b + w * 4, 4);
+        float r = f / (1.0f + expf(-f));
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+static inline HVX_Vector hvx_gelu_tanh(HVX_Vector x) {
+    HVX_Vector out;
+    for (int w = 0; w < 32; w++) {
+        float f;
+        memcpy(&f, x.b + w * 4, 4);
+        float r = 0.5f * f * (1.0f + tanhf(0.7978845608f * (f + 0.044715f * f * f * f)));
+        memcpy(out.b + w * 4, &r, 4);
+    }
+    return out;
+}
+
+#endif // AEGON_HVX_HOST_EMU_H

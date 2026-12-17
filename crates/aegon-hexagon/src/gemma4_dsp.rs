@@ -22,6 +22,10 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::{
+    MAT_DTYPE_Q3_G32, alloc_dsp_mat, copy_dsp_mat, mat_dtype_at, merge_group_had, pack_had_log2,
+    pack_mat_dtype,
+};
 
 const MAX_SLAB_LAYERS: usize = 16;
 const LAYERS_PER_SLAB: usize = 7; // 42 / 7 = 6 slabs (~360 MB each)
@@ -75,8 +79,10 @@ struct LayerDesc {
     down_hi_off: u32,
     ple_gate_hi_off: u32,
     ple_proj_hi_off: u32,
+    mat_dtypes: u32,
+    had_log2_pack: u32,
 }
-const _: () = assert!(std::mem::size_of::<LayerDesc>() == 184);
+const _: () = assert!(std::mem::size_of::<LayerDesc>() == 192);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -216,32 +222,6 @@ impl Gemma4HexagonModel {
                 *cur += len as u64;
                 Ok((off, len))
             };
-            let use_q3 = |name: &str, cols: usize| -> bool {
-                cols >= 512 && cols % 512 == 0 && weights.is_q3_g32(name)
-            };
-            let alloc_mat = |cur: &mut u64, name: &str, rows: usize, cols: usize| -> Result<(u32, u32, u32, bool), String> {
-                if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
-                    return Err(format!("Q2 trunk / Hadamard not yet supported on Hexagon (tensor '{name}')"));
-                }
-                let is_q3 = use_q3(name, cols);
-                let len = if is_q3 {
-                    weights.q3_soa_size_bytes(name)?
-                } else {
-                    weights.q4_soa_size_bytes(name)?
-                };
-                *cur = align_up(*cur, DATA_ALIGN);
-                let off = *cur as u32;
-                *cur += len as u64;
-                if is_q3 {
-                    let hi = off + q3_g32_hi1_offset(rows, cols) as u32;
-                    let sc = off + q3_g32_scales_offset(rows, cols) as u32;
-                    Ok((off, hi, sc, true))
-                } else {
-                    let sc = off + q4_g32_scales_offset(rows, cols) as u32;
-                    Ok((off, 0u32, sc, false))
-                }
-            };
-
             for (li, l) in (start..end).enumerate() {
                 let p = format!("l{l}");
                 let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
@@ -270,48 +250,86 @@ impl Gemma4HexagonModel {
                 };
 
                 let mut q3_mask = 0u32;
-                let (q_qs_off, q_hi_off, q_sc_off, q_q3) =
-                    alloc_mat(&mut cursor, &format!("{p}.q"), q_dim, cfg.hidden_size)?;
-                if q_q3 { q3_mask |= 1u32 << 0; }
+                let mut mat_dtypes = 0u32;
+                let mut had_log2_pack = 0u32;
+
+                let q_name = format!("{p}.q");
+                let (q_qs_off, q_hi_off, q_sc_off, q_dt, q_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim, cfg.hidden_size)?;
+                if q_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 0; }
+                pack_mat_dtype(&mut mat_dtypes, 0, q_dt);
+                let mut qkv_had = q_had;
+
                 let (k_qs_off, k_hi_off, k_sc_off, v_qs_off, v_hi_off, v_sc_off) = if !shared {
-                    let (ko, kh, ks, k_q3) = alloc_mat(&mut cursor, &format!("{p}.k"), kv_dim, cfg.hidden_size)?;
-                    if k_q3 { q3_mask |= 1u32 << 1; }
-                    let (vo, vh, vs, v_q3) = alloc_mat(&mut cursor, &format!("{p}.v"), kv_dim, cfg.hidden_size)?;
-                    if v_q3 { q3_mask |= 1u32 << 2; }
+                    let k_name = format!("{p}.k");
+                    let (ko, kh, ks, k_dt, k_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
+                    if k_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 1; }
+                    pack_mat_dtype(&mut mat_dtypes, 1, k_dt);
+                    qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &k_name, k_had)?;
+
+                    let v_name = format!("{p}.v");
+                    let (vo, vh, vs, v_dt, v_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
+                    if v_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 2; }
+                    pack_mat_dtype(&mut mat_dtypes, 2, v_dt);
+                    qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &v_name, v_had)?;
                     (ko, kh, ks, vo, vh, vs)
                 } else {
                     (0, 0, 0, 0, 0, 0)
                 };
-                let (o_qs_off, o_hi_off, o_sc_off, o_q3) =
-                    alloc_mat(&mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
-                if o_q3 { q3_mask |= 1u32 << 3; }
+                pack_had_log2(&mut had_log2_pack, 0, qkv_had);
+
+                let (o_qs_off, o_hi_off, o_sc_off, o_dt, o_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
+                if o_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 3; }
+                pack_mat_dtype(&mut mat_dtypes, 3, o_dt);
+                pack_had_log2(&mut had_log2_pack, 1, o_had);
+
                 let layer_inter = cfg.layer_intermediate_size(l);
-                let (gate_qs_off, gate_hi_off, gate_sc_off, gate_q3) =
-                    alloc_mat(&mut cursor, &format!("{p}.gate"), layer_inter, cfg.hidden_size)?;
-                if gate_q3 { q3_mask |= 1u32 << 4; }
-                let (up_qs_off, up_hi_off, up_sc_off, up_q3) =
-                    alloc_mat(&mut cursor, &format!("{p}.up"), layer_inter, cfg.hidden_size)?;
-                if up_q3 { q3_mask |= 1u32 << 5; }
-                let (down_qs_off, down_hi_off, down_sc_off, down_q3) =
-                    alloc_mat(&mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
-                if down_q3 { q3_mask |= 1u32 << 6; }
+                let gate_name = format!("{p}.gate");
+                let (gate_qs_off, gate_hi_off, gate_sc_off, gate_dt, gate_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &gate_name, layer_inter, cfg.hidden_size)?;
+                if gate_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 4; }
+                pack_mat_dtype(&mut mat_dtypes, 4, gate_dt);
+
+                let up_name = format!("{p}.up");
+                let (up_qs_off, up_hi_off, up_sc_off, up_dt, up_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &up_name, layer_inter, cfg.hidden_size)?;
+                if up_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 5; }
+                pack_mat_dtype(&mut mat_dtypes, 5, up_dt);
+                let gu_had = merge_group_had(&format!("{p}.gu"), &gate_name, gate_had, &up_name, up_had)?;
+                pack_had_log2(&mut had_log2_pack, 2, gu_had);
+
+                let (down_qs_off, down_hi_off, down_sc_off, down_dt, down_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
+                if down_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 6; }
+                pack_mat_dtype(&mut mat_dtypes, 6, down_dt);
+                pack_had_log2(&mut had_log2_pack, 3, down_had);
 
                 let (ple_gate_qs_off, ple_gate_hi_off, ple_gate_sc_off, ple_proj_qs_off, ple_proj_hi_off, ple_proj_sc_off) =
                     if cfg.hidden_size_per_layer_input > 0 {
-                        let (pgo, pgh, pgs, pg_q3) = alloc_mat(
+                        let (pgo, pgh, pgs, pg_dt, pg_had) = alloc_dsp_mat(
+                            &weights,
                             &mut cursor,
                             &format!("{p}.ple_gate"),
                             cfg.hidden_size_per_layer_input,
                             cfg.hidden_size,
                         )?;
-                        if pg_q3 { q3_mask |= 1u32 << 7; }
-                        let (ppo, pph, pps, pp_q3) = alloc_mat(
+                        if pg_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 7; }
+                        pack_mat_dtype(&mut mat_dtypes, 7, pg_dt);
+                        pack_had_log2(&mut had_log2_pack, 4, pg_had);
+
+                        let (ppo, pph, pps, pp_dt, pp_had) = alloc_dsp_mat(
+                            &weights,
                             &mut cursor,
                             &format!("{p}.ple_proj"),
                             cfg.hidden_size,
                             cfg.hidden_size_per_layer_input,
                         )?;
-                        if pp_q3 { q3_mask |= 1u32 << 8; }
+                        if pp_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 8; }
+                        pack_mat_dtype(&mut mat_dtypes, 8, pp_dt);
+                        pack_had_log2(&mut had_log2_pack, 5, pp_had);
                         (pgo, pgh, pgs, ppo, pph, pps)
                     } else {
                         (0, 0, 0, 0, 0, 0)
@@ -364,6 +382,8 @@ impl Gemma4HexagonModel {
                     down_hi_off,
                     ple_gate_hi_off,
                     ple_proj_hi_off,
+                    mat_dtypes,
+                    had_log2_pack,
                 };
             }
 
@@ -380,40 +400,30 @@ impl Gemma4HexagonModel {
                 }
                 Ok(())
             };
-            let copy_mat = |buf: &mut [u8], name: &str, off: u32, is_q3: bool| -> Result<(), String> {
-                if is_q3 {
-                    let sz = weights.q3_soa_size_bytes(name)?;
-                    weights.write_matrix_as_q3_soa(name, &mut buf[off as usize..off as usize + sz])?;
-                } else {
-                    let sz = weights.q4_soa_size_bytes(name)?;
-                    weights.write_matrix_as_q4_soa(name, &mut buf[off as usize..off as usize + sz])?;
-                }
-                Ok(())
-            };
             for (li, l) in (start..end).enumerate() {
                 let p = format!("l{l}");
                 let d = &descs[li];
-                let q3m = d.q3_mask;
+                let md = d.mat_dtypes;
                 copy_norm(slab_slice, &format!("{p}.in_norm"), d.in_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.post_attn_norm"), d.post_attn_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.pre_ffn_norm"), d.pre_ffn_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.post_ffn_norm"), d.post_ffn_norm_off)?;
                 if cfg.hidden_size_per_layer_input > 0 {
                     copy_norm(slab_slice, &format!("{p}.post_ple_norm"), d.post_ple_norm_off)?;
-                    copy_mat(slab_slice, &format!("{p}.ple_gate"), d.ple_gate_qs_off, (q3m & (1 << 7)) != 0)?;
-                    copy_mat(slab_slice, &format!("{p}.ple_proj"), d.ple_proj_qs_off, (q3m & (1 << 8)) != 0)?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ple_gate"), d.ple_gate_qs_off, mat_dtype_at(md, 7))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ple_proj"), d.ple_proj_qs_off, mat_dtype_at(md, 8))?;
                 }
                 copy_norm(slab_slice, &format!("{p}.q_norm"), d.q_norm_off)?;
-                copy_mat(slab_slice, &format!("{p}.q"), d.q_qs_off, (q3m & (1 << 0)) != 0)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.q"), d.q_qs_off, mat_dtype_at(md, 0))?;
                 if d.is_kv_shared == 0 {
                     copy_norm(slab_slice, &format!("{p}.k_norm"), d.k_norm_off)?;
-                    copy_mat(slab_slice, &format!("{p}.k"), d.k_qs_off, (q3m & (1 << 1)) != 0)?;
-                    copy_mat(slab_slice, &format!("{p}.v"), d.v_qs_off, (q3m & (1 << 2)) != 0)?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.k"), d.k_qs_off, mat_dtype_at(md, 1))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.v"), d.v_qs_off, mat_dtype_at(md, 2))?;
                 }
-                copy_mat(slab_slice, &format!("{p}.o"), d.o_qs_off, (q3m & (1 << 3)) != 0)?;
-                copy_mat(slab_slice, &format!("{p}.gate"), d.gate_qs_off, (q3m & (1 << 4)) != 0)?;
-                copy_mat(slab_slice, &format!("{p}.up"), d.up_qs_off, (q3m & (1 << 5)) != 0)?;
-                copy_mat(slab_slice, &format!("{p}.down"), d.down_qs_off, (q3m & (1 << 6)) != 0)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.o"), d.o_qs_off, mat_dtype_at(md, 3))?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.gate"), d.gate_qs_off, mat_dtype_at(md, 4))?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.up"), d.up_qs_off, mat_dtype_at(md, 5))?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.down"), d.down_qs_off, mat_dtype_at(md, 6))?;
             }
 
             // Flush CPU writes once into DDR and statically map slab into DSP VA space (0 per-token cache flush!)
@@ -470,7 +480,11 @@ impl Gemma4HexagonModel {
         } else {
             (0u32, q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32)
         };
-        if std::env::var_os("AEGON_CPU_LM_HEAD").is_none() {
+        if std::env::var_os("AEGON_CPU_LM_HEAD").is_none()
+            && weights.hadamard_log2("embed") == 0
+            && !weights.is_q2_g32("embed")
+            && !weights.is_q2_g64("embed")
+        {
             let sz_res = if lm_head_is_q3 {
                 weights.q3_soa_size_bytes("embed")
             } else {
@@ -534,7 +548,11 @@ impl Gemma4HexagonModel {
         } else {
             (0u32, 0u32)
         };
-        if ple_total_rows > 0 {
+        if ple_total_rows > 0
+            && weights.hadamard_log2("ple_model_proj") == 0
+            && !weights.is_q2_g32("ple_model_proj")
+            && !weights.is_q2_g64("ple_model_proj")
+        {
             let sz_res = if ple_mp_is_q3 {
                 weights.q3_soa_size_bytes("ple_model_proj")
             } else {
