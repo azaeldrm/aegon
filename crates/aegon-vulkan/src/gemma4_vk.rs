@@ -6,6 +6,10 @@ use std::ptr;
 use std::sync::Arc;
 
 use aegon_core::config::{Gemma4Config, LayerType};
+use aegon_core::handoff::{
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, f16_head_major_to_q8g32,
+    q8g32_to_f16_head_major,
+};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
@@ -255,6 +259,7 @@ pub struct Gemma4VulkanSession {
     verify_m_buf: Option<VkBuf>,
     verify_h_tmp: Vec<f32>,
     verify_ple_tmp: Vec<f32>,
+    handoff_staging: Option<VkBuf>,
     pub logits: Vec<f32>,
 }
 
@@ -324,6 +329,7 @@ impl Gemma4VulkanSession {
             verify_m_buf: None,
             verify_h_tmp: Vec::new(),
             verify_ple_tmp: Vec::new(),
+            handoff_staging: None,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -1562,6 +1568,584 @@ impl Gemma4VulkanSession {
         self.pos = pos0 + keep_tokens;
         Ok(())
     }
+
+    fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
+        if self.handoff_staging.as_ref().is_some_and(|b| b.size >= bytes) {
+            return Ok(());
+        }
+        if let Some(old) = self.handoff_staging.take() {
+            self.model.vk.free_buffer(old);
+        }
+        let buf = self.model.vk.alloc_buffer(bytes, true)?;
+        self.handoff_staging = Some(buf);
+        Ok(())
+    }
+}
+
+/// Contiguous slot runs (1 or 2 if ring-wrapped) covering `positions` in a cache of capacity `cap`.
+fn slot_runs(positions: std::ops::Range<usize>, cap: usize, sliding: bool) -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
+    let len = positions.len();
+    if len == 0 {
+        return (0..0, None);
+    }
+    if !sliding {
+        return (positions, None);
+    }
+    let s0 = positions.start % cap;
+    if s0 + len <= cap {
+        (s0..s0 + len, None)
+    } else {
+        (s0..cap, Some(0..s0 + len - cap))
+    }
+}
+
+impl KvStateHandoff for Gemma4VulkanSession {
+    fn handoff_arch(&self) -> &'static str {
+        "gemma4"
+    }
+
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let first_shared = cfg.first_kv_shared_layer();
+        let n_kv = cfg.num_key_value_heads;
+        let pos = self.pos;
+
+        out.arch.clear();
+        out.arch.push_str("gemma4");
+        out.pos = pos;
+        out.logits.resize(self.logits.len(), 0.0);
+        out.logits.copy_from_slice(&self.logits);
+
+        // Reuse existing KvLayerF16 allocations when shapes match.
+        out.layers.truncate(first_shared);
+        for l in 0..first_shared {
+            let layer = &self.model.layers[l];
+            let hd = cfg.layer_head_dim(l);
+            let cap = layer.kv_cap as usize;
+            let sliding = layer.is_sliding;
+            if l < out.layers.len() {
+                match &mut out.layers[l] {
+                    LayerState::Kv(kv) => kv.reshape(n_kv, hd, cap, sliding),
+                    slot => *slot = LayerState::Kv(KvLayerF16::new(n_kv, hd, cap, sliding)),
+                }
+            } else {
+                out.layers.push(LayerState::Kv(KvLayerF16::new(n_kv, hd, cap, sliding)));
+            }
+        }
+
+        if pos == 0 || first_shared == 0 {
+            return Ok(());
+        }
+
+        struct LayerSliceOffs {
+            k_q8: usize,
+            k_sc: usize,
+            v_q8: usize,
+            v_sc: usize,
+            q8_words: usize,
+            sc_words: usize,
+            hd: usize,
+            cap: usize,
+            sliding: bool,
+        }
+
+        let mapped_direct = !self.kv_buf.mapped.is_null();
+        let mut offs = Vec::with_capacity(first_shared);
+        let mut total_words = 0usize;
+
+        for l in 0..first_shared {
+            let layer = &self.model.layers[l];
+            let hd = cfg.layer_head_dim(l);
+            let cap = layer.kv_cap as usize;
+            let copy_slots = if layer.is_sliding { pos.min(cap) } else { pos };
+            let kv_dim = n_kv * hd;
+            let q8_words = copy_slots * (kv_dim / 4);
+            let sc_words = copy_slots * (kv_dim / 64);
+
+            if mapped_direct {
+                offs.push(LayerSliceOffs {
+                    k_q8: layer.kv_k_q8 as usize,
+                    k_sc: layer.kv_k_sc as usize,
+                    v_q8: layer.kv_v_q8 as usize,
+                    v_sc: layer.kv_v_sc as usize,
+                    q8_words,
+                    sc_words,
+                    hd,
+                    cap,
+                    sliding: layer.is_sliding,
+                });
+            } else {
+                let k_q8 = total_words; total_words += q8_words;
+                let k_sc = total_words; total_words += sc_words;
+                let v_q8 = total_words; total_words += q8_words;
+                let v_sc = total_words; total_words += sc_words;
+                offs.push(LayerSliceOffs {
+                    k_q8,
+                    k_sc,
+                    v_q8,
+                    v_sc,
+                    q8_words,
+                    sc_words,
+                    hd,
+                    cap,
+                    sliding: layer.is_sliding,
+                });
+            }
+        }
+
+        let kv_words: &[u32] = if mapped_direct {
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.kv_buf.mapped as *const u32,
+                    self.model.kv_total_u32,
+                )
+            }
+        } else {
+            self.ensure_handoff_staging(total_words * 4)?;
+            let staging = self.handoff_staging.as_ref().unwrap();
+            let vk = &self.model.vk;
+            vk.begin_batch()?;
+            for (l, o) in offs.iter().enumerate() {
+                let layer = &self.model.layers[l];
+                if o.q8_words > 0 {
+                    vk.cmd_copy(&self.kv_buf, layer.kv_k_q8 as usize * 4, staging, o.k_q8 * 4, o.q8_words * 4);
+                    vk.cmd_copy(&self.kv_buf, layer.kv_k_sc as usize * 4, staging, o.k_sc * 4, o.sc_words * 4);
+                    vk.cmd_copy(&self.kv_buf, layer.kv_v_q8 as usize * 4, staging, o.v_q8 * 4, o.q8_words * 4);
+                    vk.cmd_copy(&self.kv_buf, layer.kv_v_sc as usize * 4, staging, o.v_sc * 4, o.sc_words * 4);
+                }
+            }
+            vk.submit_and_wait()?;
+            unsafe { std::slice::from_raw_parts(staging.mapped as *const u32, total_words) }
+        };
+
+        struct ExportTask<'a> {
+            q8: &'a [u32],
+            sc: &'a [u32],
+            out: &'a mut [u16],
+            hd: usize,
+            cap: usize,
+            sliding: bool,
+            positions: std::ops::Range<usize>,
+        }
+
+        // Push sliding tasks first, full-attention tasks last so `Vec::pop` schedules largest tasks first.
+        let mut small_tasks = Vec::with_capacity(first_shared * 2);
+        let mut big_tasks = Vec::new();
+        const POS_CHUNK: usize = 256;
+
+        for (ls, o) in out.layers.iter_mut().zip(offs.iter()) {
+            let LayerState::Kv(kv) = ls else { unreachable!() };
+            let live = kv.live_range(pos);
+            let k_q8 = &kv_words[o.k_q8..o.k_q8 + o.q8_words];
+            let k_sc = &kv_words[o.k_sc..o.k_sc + o.sc_words];
+            let v_q8 = &kv_words[o.v_q8..o.v_q8 + o.q8_words];
+            let v_sc = &kv_words[o.v_sc..o.v_sc + o.sc_words];
+            if !o.sliding && n_kv == 1 && live.len() > POS_CHUNK {
+                // For n_kv=1 linear layers (e.g. Gemma 4 E2B full attn), both q8/sc and out are
+                // contiguous in position, so we can shard across cores in POS_CHUNK blocks.
+                let q8_stride = o.hd / 4;
+                let sc_stride = o.hd / 64;
+                for (q8_all, sc_all, out_all) in [(k_q8, k_sc, kv.k.as_mut_slice()), (v_q8, v_sc, kv.v.as_mut_slice())] {
+                    let mut rem = &mut out_all[..pos * o.hd];
+                    let mut p0 = 0usize;
+                    while p0 < pos {
+                        let chunk = (pos - p0).min(POS_CHUNK);
+                        let (out_c, rest) = rem.split_at_mut(chunk * o.hd);
+                        rem = rest;
+                        big_tasks.push(ExportTask {
+                            q8: &q8_all[p0 * q8_stride..(p0 + chunk) * q8_stride],
+                            sc: &sc_all[p0 * sc_stride..(p0 + chunk) * sc_stride],
+                            out: out_c,
+                            hd: o.hd,
+                            cap: chunk,
+                            sliding: false,
+                            positions: 0..chunk,
+                        });
+                        p0 += chunk;
+                    }
+                }
+            } else {
+                let target = if o.sliding { &mut small_tasks } else { &mut big_tasks };
+                target.push(ExportTask {
+                    q8: k_q8,
+                    sc: k_sc,
+                    out: &mut kv.k,
+                    hd: o.hd,
+                    cap: o.cap,
+                    sliding: o.sliding,
+                    positions: live.clone(),
+                });
+                target.push(ExportTask {
+                    q8: v_q8,
+                    sc: v_sc,
+                    out: &mut kv.v,
+                    hd: o.hd,
+                    cap: o.cap,
+                    sliding: o.sliding,
+                    positions: live,
+                });
+            }
+        }
+        small_tasks.append(&mut big_tasks);
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16)
+            .min(small_tasks.len().max(1));
+        if n_threads <= 1 {
+            for t in small_tasks {
+                q8g32_to_f16_head_major(
+                    t.q8, t.sc, n_kv, t.hd, t.cap, t.sliding, t.cap, t.sliding, t.positions, t.out,
+                );
+            }
+        } else {
+            let mut buckets: Vec<Vec<ExportTask<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
+            let mut loads = vec![0usize; n_threads];
+            for t in small_tasks.into_iter().rev() {
+                let w = t.positions.len() * n_kv * t.hd;
+                let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
+                loads[bi] += w;
+                buckets[bi].push(t);
+            }
+            std::thread::scope(|s| {
+                for bucket in buckets {
+                    s.spawn(move || {
+                        for t in bucket {
+                            q8g32_to_f16_head_major(
+                                t.q8, t.sc, n_kv, t.hd, t.cap, t.sliding, t.cap, t.sliding,
+                                t.positions, t.out,
+                            );
+                        }
+                    });
+                }
+            });
+        }
+
+        Ok(())
+    }
+
+    fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let first_shared = cfg.first_kv_shared_layer();
+        let n_kv = cfg.num_key_value_heads;
+        let sw = cfg.sliding_window;
+
+        // Validate completely before mutating session state.
+        if st.arch != "gemma4" {
+            return Err(format!("gemma4 vulkan import: arch mismatch {:?} != \"gemma4\"", st.arch));
+        }
+        if st.pos > self.max_ctx {
+            return Err(format!("gemma4 vulkan import: pos {} exceeds max_ctx {}", st.pos, self.max_ctx));
+        }
+        if !st.logits.is_empty() && st.logits.len() != cfg.vocab_size {
+            return Err(format!(
+                "gemma4 vulkan import: logits len {} != vocab_size {}",
+                st.logits.len(),
+                cfg.vocab_size
+            ));
+        }
+        if st.layers.len() != first_shared {
+            return Err(format!(
+                "gemma4 vulkan import: layers len {} != first_kv_shared_layer {}",
+                st.layers.len(),
+                first_shared
+            ));
+        }
+
+        let mut layer_ranges = Vec::with_capacity(first_shared);
+        for (l, ls) in st.layers.iter().enumerate() {
+            let LayerState::Kv(src) = ls else {
+                return Err(format!("gemma4 vulkan import: layer {l} is not LayerState::Kv"));
+            };
+            let layer = &self.model.layers[l];
+            let hd = cfg.layer_head_dim(l);
+            let dst_cap = layer.kv_cap as usize;
+            if src.n_kv != n_kv || src.head_dim != hd {
+                return Err(format!(
+                    "gemma4 vulkan import: layer {l} shape mismatch src=({},{}) dst=({},{})",
+                    src.n_kv, src.head_dim, n_kv, hd
+                ));
+            }
+            let expected = n_kv * src.cap * hd;
+            if src.k.len() != expected || src.v.len() != expected {
+                return Err(format!(
+                    "gemma4 vulkan import: layer {l} k/v len ({},{}) != expected {}",
+                    src.k.len(),
+                    src.v.len(),
+                    expected
+                ));
+            }
+            if !layer.is_sliding {
+                if st.pos > dst_cap {
+                    return Err(format!(
+                        "gemma4 vulkan import: full layer {l} pos {} > dst_cap {}",
+                        st.pos, dst_cap
+                    ));
+                }
+                if st.pos > src.cap {
+                    return Err(format!(
+                        "gemma4 vulkan import: full layer {l} pos {} > src.cap {}",
+                        st.pos, src.cap
+                    ));
+                }
+            } else {
+                if src.sliding {
+                    if st.pos > src.cap && src.cap < sw {
+                        return Err(format!(
+                            "gemma4 vulkan import: sliding layer {l} src.cap {} < sliding_window {} at pos {}",
+                            src.cap, sw, st.pos
+                        ));
+                    }
+                } else if st.pos > src.cap {
+                    return Err(format!(
+                        "gemma4 vulkan import: sliding layer {l} linear src.cap {} < pos {}",
+                        src.cap, st.pos
+                    ));
+                }
+            }
+            let live = src.live_range(st.pos);
+            let start = if layer.is_sliding {
+                live.start.max(st.pos.saturating_sub(dst_cap))
+            } else {
+                live.start
+            };
+            layer_ranges.push(start..st.pos);
+        }
+
+        let pos = st.pos;
+        if pos > 0 && first_shared > 0 {
+            struct ImportLayerOffs {
+                k_q8: usize,
+                k_sc: usize,
+                v_q8: usize,
+                v_sc: usize,
+                q8_words: usize,
+                sc_words: usize,
+                hd: usize,
+                dst_cap: usize,
+                dst_sliding: bool,
+            }
+
+            let mapped_direct = !self.kv_buf.mapped.is_null();
+            let mut offs = Vec::with_capacity(first_shared);
+            let mut total_words = 0usize;
+            for l in 0..first_shared {
+                let layer = &self.model.layers[l];
+                let hd = cfg.layer_head_dim(l);
+                let dst_cap = layer.kv_cap as usize;
+                let copy_slots = if layer.is_sliding { pos.min(dst_cap) } else { pos };
+                let kv_dim = n_kv * hd;
+                let q8_words = copy_slots * (kv_dim / 4);
+                let sc_words = copy_slots * (kv_dim / 64);
+                if mapped_direct {
+                    offs.push(ImportLayerOffs {
+                        k_q8: layer.kv_k_q8 as usize,
+                        k_sc: layer.kv_k_sc as usize,
+                        v_q8: layer.kv_v_q8 as usize,
+                        v_sc: layer.kv_v_sc as usize,
+                        q8_words,
+                        sc_words,
+                        hd,
+                        dst_cap,
+                        dst_sliding: layer.is_sliding,
+                    });
+                } else {
+                    let k_q8 = total_words; total_words += q8_words;
+                    let k_sc = total_words; total_words += sc_words;
+                    let v_q8 = total_words; total_words += q8_words;
+                    let v_sc = total_words; total_words += sc_words;
+                    offs.push(ImportLayerOffs {
+                        k_q8,
+                        k_sc,
+                        v_q8,
+                        v_sc,
+                        q8_words,
+                        sc_words,
+                        hd,
+                        dst_cap,
+                        dst_sliding: layer.is_sliding,
+                    });
+                }
+            }
+
+            if !mapped_direct {
+                self.ensure_handoff_staging(total_words * 4)?;
+            }
+
+            let dst_words: &mut [u32] = if mapped_direct {
+                unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.kv_buf.mapped as *mut u32,
+                        self.model.kv_total_u32,
+                    )
+                }
+            } else {
+                let staging = self.handoff_staging.as_ref().unwrap();
+                unsafe { std::slice::from_raw_parts_mut(staging.mapped as *mut u32, total_words) }
+            };
+
+            struct ImportTask<'a> {
+                src: &'a [u16],
+                q8: &'a mut [u32],
+                sc: &'a mut [u32],
+                hd: usize,
+                src_cap: usize,
+                src_sliding: bool,
+                dst_cap: usize,
+                dst_sliding: bool,
+                positions: std::ops::Range<usize>,
+            }
+
+            // Split `dst_words` into disjoint per-layer `(k_q8, k_sc, v_q8, v_sc)` slices safely.
+            let mut small_tasks = Vec::with_capacity(first_shared * 2);
+            let mut big_tasks = Vec::new();
+            const POS_CHUNK: usize = 256;
+
+            let mut rem = dst_words;
+            let mut cursor = 0usize;
+            for ((ls, o), positions) in st.layers.iter().zip(offs.iter()).zip(layer_ranges.iter()) {
+                let LayerState::Kv(src) = ls else { unreachable!() };
+                let (_, r0) = rem.split_at_mut(o.k_q8 - cursor);
+                let (k_q8, r1) = r0.split_at_mut(o.q8_words);
+                let (_, r2) = r1.split_at_mut(o.k_sc - (o.k_q8 + o.q8_words));
+                let (k_sc, r3) = r2.split_at_mut(o.sc_words);
+                let (_, r4) = r3.split_at_mut(o.v_q8 - (o.k_sc + o.sc_words));
+                let (v_q8, r5) = r4.split_at_mut(o.q8_words);
+                let (_, r6) = r5.split_at_mut(o.v_sc - (o.v_q8 + o.q8_words));
+                let (v_sc, r7) = r6.split_at_mut(o.sc_words);
+                rem = r7;
+                cursor = o.v_sc + o.sc_words;
+
+                if !o.dst_sliding && !src.sliding && n_kv == 1 && positions.len() > POS_CHUNK {
+                    let q8_stride = o.hd / 4;
+                    let sc_stride = o.hd / 64;
+                    for (src_all, q8_all, sc_all) in [
+                        (src.k.as_slice(), k_q8, k_sc),
+                        (src.v.as_slice(), v_q8, v_sc),
+                    ] {
+                        let mut q8_rem = q8_all;
+                        let mut sc_rem = sc_all;
+                        let mut p0 = 0usize;
+                        while p0 < pos {
+                            let chunk = (pos - p0).min(POS_CHUNK);
+                            let (q8_c, q8_rest) = q8_rem.split_at_mut(chunk * q8_stride);
+                            let (sc_c, sc_rest) = sc_rem.split_at_mut(chunk * sc_stride);
+                            q8_rem = q8_rest;
+                            sc_rem = sc_rest;
+                            big_tasks.push(ImportTask {
+                                src: &src_all[p0 * o.hd..(p0 + chunk) * o.hd],
+                                q8: q8_c,
+                                sc: sc_c,
+                                hd: o.hd,
+                                src_cap: chunk,
+                                src_sliding: false,
+                                dst_cap: chunk,
+                                dst_sliding: false,
+                                positions: 0..chunk,
+                            });
+                            p0 += chunk;
+                        }
+                    }
+                } else {
+                    let target = if o.dst_sliding { &mut small_tasks } else { &mut big_tasks };
+                    target.push(ImportTask {
+                        src: &src.k,
+                        q8: k_q8,
+                        sc: k_sc,
+                        hd: o.hd,
+                        src_cap: src.cap,
+                        src_sliding: src.sliding,
+                        dst_cap: o.dst_cap,
+                        dst_sliding: o.dst_sliding,
+                        positions: positions.clone(),
+                    });
+                    target.push(ImportTask {
+                        src: &src.v,
+                        q8: v_q8,
+                        sc: v_sc,
+                        hd: o.hd,
+                        src_cap: src.cap,
+                        src_sliding: src.sliding,
+                        dst_cap: o.dst_cap,
+                        dst_sliding: o.dst_sliding,
+                        positions: positions.clone(),
+                    });
+                }
+            }
+            small_tasks.append(&mut big_tasks);
+
+            let n_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(16)
+                .min(small_tasks.len().max(1));
+            if n_threads <= 1 {
+                for t in small_tasks {
+                    f16_head_major_to_q8g32(
+                        t.src, n_kv, t.hd, t.src_cap, t.src_sliding, t.dst_cap, t.dst_sliding,
+                        t.positions, t.q8, t.sc,
+                    );
+                }
+            } else {
+                let mut buckets: Vec<Vec<ImportTask<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
+                let mut loads = vec![0usize; n_threads];
+                for t in small_tasks.into_iter().rev() {
+                    let w = t.positions.len() * n_kv * t.hd;
+                    let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
+                    loads[bi] += w;
+                    buckets[bi].push(t);
+                }
+                std::thread::scope(|s| {
+                    for bucket in buckets {
+                        s.spawn(move || {
+                            for t in bucket {
+                                f16_head_major_to_q8g32(
+                                    t.src, n_kv, t.hd, t.src_cap, t.src_sliding, t.dst_cap,
+                                    t.dst_sliding, t.positions, t.q8, t.sc,
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+
+            if !mapped_direct {
+                let staging = self.handoff_staging.as_ref().unwrap();
+                let vk = &self.model.vk;
+                vk.begin_batch()?;
+                for (l, (o, positions)) in offs.iter().zip(layer_ranges.iter()).enumerate() {
+                    let layer = &self.model.layers[l];
+                    let kv_dim = n_kv * o.hd;
+                    let q8_stride = kv_dim / 4;
+                    let sc_stride = kv_dim / 64;
+                    let (r1, r2) = slot_runs(positions.clone(), o.dst_cap, o.dst_sliding);
+                    for run in [Some(r1), r2].into_iter().flatten() {
+                        if run.is_empty() {
+                            continue;
+                        }
+                        let q8_off = run.start * q8_stride;
+                        let q8_bytes = run.len() * q8_stride * 4;
+                        let sc_off = run.start * sc_stride;
+                        let sc_bytes = run.len() * sc_stride * 4;
+                        vk.cmd_copy(staging, (o.k_q8 + q8_off) * 4, &self.kv_buf, (layer.kv_k_q8 as usize + q8_off) * 4, q8_bytes);
+                        vk.cmd_copy(staging, (o.k_sc + sc_off) * 4, &self.kv_buf, (layer.kv_k_sc as usize + sc_off) * 4, sc_bytes);
+                        vk.cmd_copy(staging, (o.v_q8 + q8_off) * 4, &self.kv_buf, (layer.kv_v_q8 as usize + q8_off) * 4, q8_bytes);
+                        vk.cmd_copy(staging, (o.v_sc + sc_off) * 4, &self.kv_buf, (layer.kv_v_sc as usize + sc_off) * 4, sc_bytes);
+                    }
+                }
+                vk.submit_and_wait()?;
+            }
+        }
+
+        self.pos = pos;
+        if !st.logits.is_empty() {
+            self.logits.copy_from_slice(&st.logits);
+        } else {
+            self.logits.fill(0.0);
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Gemma4VulkanSession {
@@ -1578,5 +2162,6 @@ impl Drop for Gemma4VulkanSession {
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_q_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_m_buf.take() { vk.free_buffer(b); }
+        if let Some(b) = self.handoff_staging.take() { vk.free_buffer(b); }
     }
 }
