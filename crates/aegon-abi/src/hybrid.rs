@@ -150,10 +150,7 @@ impl<V: Send + Sync + 'static, H> HybridModelSlot<V, H> {
 }
 
 /// Operations required from a backend session participating in [`HybridSession`].
-///
-/// Kept separate from [`KvStateHandoff`] as a trait bound so backend wrappers remain
-/// pluggable and testable independently of handoff implementations.
-pub trait HybridBackendSession {
+pub trait HybridBackendSession: KvStateHandoff {
     fn max_ctx(&self) -> usize;
     fn pos(&self) -> usize;
     fn reset(&mut self);
@@ -199,8 +196,8 @@ pub struct HybridSession<P, D> {
 
 impl<P, D> HybridSession<P, D>
 where
-    P: HybridBackendSession + KvStateHandoff,
-    D: HybridBackendSession + KvStateHandoff,
+    P: HybridBackendSession,
+    D: HybridBackendSession,
 {
     pub fn new(
         prefill: Option<P>,
@@ -300,9 +297,11 @@ where
         }
         let start_pos = self.decode.pos();
         let end_pos = start_pos.saturating_add(tokens.len());
-        if end_pos > self.max_ctx {
+        // Reject prompts that fill or exceed max_ctx up front: pos == max_ctx leaves no room
+        // to decode the sampled next token (and Gemma 4 Vulkan prefill requires pos + len < max_ctx).
+        if end_pos >= self.max_ctx {
             return Err(format!(
-                "context full: hybrid pos={} + prefill={} > max_ctx={}",
+                "context full: hybrid pos={} + prefill={} >= max_ctx={}",
                 start_pos,
                 tokens.len(),
                 self.max_ctx
@@ -952,16 +951,27 @@ mod tests {
         );
         assert_eq!(hybrid.max_ctx(), 64);
 
-        let too_long: Vec<u32> = vec![1; 65];
-        let err = hybrid.prefill_tokens(&too_long).unwrap_err();
+        // Prompts >= max_ctx are rejected up front so there is always room to decode.
+        let at_limit: Vec<u32> = vec![1; 64];
+        let err = hybrid.prefill_tokens(&at_limit).unwrap_err();
         assert!(err.contains("context full"), "unexpected err: {err}");
         assert_eq!(hybrid.pos(), 0);
 
-        let exact: Vec<u32> = vec![1; 64];
-        hybrid.prefill_tokens(&exact).unwrap();
+        let too_long: Vec<u32> = vec![1; 65];
+        let err_over = hybrid.prefill_tokens(&too_long).unwrap_err();
+        assert!(err_over.contains("context full"), "unexpected err: {err_over}");
+        assert_eq!(hybrid.pos(), 0);
+
+        let max_prefill: Vec<u32> = vec![1; 63];
+        hybrid.prefill_tokens(&max_prefill).unwrap();
+        assert_eq!(hybrid.pos(), 63);
+        assert_eq!(hybrid.speculative_room(), 0);
+
+        // One final decode step fills pos -> 64, then the next fails with context full.
+        hybrid.forward_token(2, true).unwrap();
         assert_eq!(hybrid.pos(), 64);
 
-        let err2 = hybrid.forward_token(2, true).unwrap_err();
+        let err2 = hybrid.forward_token(3, true).unwrap_err();
         assert!(err2.contains("context full"), "unexpected err: {err2}");
         assert_eq!(hybrid.speculative_room(), 0);
     }
