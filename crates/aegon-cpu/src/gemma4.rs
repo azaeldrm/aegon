@@ -4,7 +4,10 @@
 use std::sync::Arc;
 
 use aegon_core::config::{Gemma4Config, LayerType};
-use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::handoff::{
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, f32_to_f16_fast,
+};
+use aegon_core::quant::{f16_to_f32, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
@@ -648,6 +651,161 @@ impl Gemma4CpuSession {
         }
 
         self.pos += 1;
+        Ok(())
+    }
+}
+
+impl KvStateHandoff for Gemma4CpuSession {
+    fn handoff_arch(&self) -> &'static str {
+        "gemma4"
+    }
+
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        let pos = self.pos;
+        out.arch.clear();
+        out.arch.push_str("gemma4");
+        out.pos = pos;
+        out.logits.resize(self.logits.len(), 0.0);
+        out.logits.copy_from_slice(&self.logits);
+
+        out.layers.truncate(self.kv_caches.len());
+        for (l, cache) in self.kv_caches.iter().enumerate() {
+            if l < out.layers.len() {
+                match &mut out.layers[l] {
+                    LayerState::Kv(kv) => {
+                        kv.reshape(cache.n_kv_heads, cache.head_dim, cache.capacity, cache.is_sliding);
+                    }
+                    slot => {
+                        *slot = LayerState::Kv(KvLayerF16::new(
+                            cache.n_kv_heads,
+                            cache.head_dim,
+                            cache.capacity,
+                            cache.is_sliding,
+                        ));
+                    }
+                }
+            } else {
+                out.layers.push(LayerState::Kv(KvLayerF16::new(
+                    cache.n_kv_heads,
+                    cache.head_dim,
+                    cache.capacity,
+                    cache.is_sliding,
+                )));
+            }
+            let LayerState::Kv(kv) = &mut out.layers[l] else { unreachable!() };
+            let live = kv.live_range(pos);
+            let hd = cache.head_dim;
+            let stride = cache.n_kv_heads * hd;
+            for p in live {
+                let s = kv.slot(p);
+                for h in 0..cache.n_kv_heads {
+                    let src_off = s * stride + h * hd;
+                    let dst_off = kv.offset(h, s);
+                    for d in 0..hd {
+                        kv.k[dst_off + d] = f32_to_f16_fast(cache.k[src_off + d]);
+                        kv.v[dst_off + d] = f32_to_f16_fast(cache.v[src_off + d]);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        if st.arch != "gemma4" {
+            return Err(format!("gemma4 cpu import: arch mismatch {:?} != \"gemma4\"", st.arch));
+        }
+        if st.pos > self.max_ctx {
+            return Err(format!("gemma4 cpu import: pos {} exceeds max_ctx {}", st.pos, self.max_ctx));
+        }
+        if !st.logits.is_empty() && st.logits.len() != cfg.vocab_size {
+            return Err(format!(
+                "gemma4 cpu import: logits len {} != vocab_size {}",
+                st.logits.len(),
+                cfg.vocab_size
+            ));
+        }
+        if st.layers.len() != self.kv_caches.len() {
+            return Err(format!(
+                "gemma4 cpu import: layers len {} != producer count {}",
+                st.layers.len(),
+                self.kv_caches.len()
+            ));
+        }
+
+        // Validate all layers before mutating any state.
+        for (l, (ls, cache)) in st.layers.iter().zip(self.kv_caches.iter()).enumerate() {
+            let LayerState::Kv(src) = ls else {
+                return Err(format!("gemma4 cpu import: layer {l} is not LayerState::Kv"));
+            };
+            if src.n_kv != cache.n_kv_heads || src.head_dim != cache.head_dim {
+                return Err(format!(
+                    "gemma4 cpu import: layer {l} shape mismatch src=({},{}) dst=({},{})",
+                    src.n_kv, src.head_dim, cache.n_kv_heads, cache.head_dim
+                ));
+            }
+            let expected = src.n_kv * src.cap * src.head_dim;
+            if src.k.len() != expected || src.v.len() != expected {
+                return Err(format!(
+                    "gemma4 cpu import: layer {l} k/v len ({},{}) != expected {}",
+                    src.k.len(),
+                    src.v.len(),
+                    expected
+                ));
+            }
+            if !cache.is_sliding {
+                if st.pos > cache.capacity || st.pos > src.cap {
+                    return Err(format!(
+                        "gemma4 cpu import: full layer {l} pos {} exceeds cap (src={}, dst={})",
+                        st.pos, src.cap, cache.capacity
+                    ));
+                }
+            } else if src.sliding {
+                if st.pos > src.cap && src.cap < cfg.sliding_window {
+                    return Err(format!(
+                        "gemma4 cpu import: sliding layer {l} src.cap {} < sliding_window {}",
+                        src.cap, cfg.sliding_window
+                    ));
+                }
+            } else if st.pos > src.cap {
+                return Err(format!(
+                    "gemma4 cpu import: sliding layer {l} linear src.cap {} < pos {}",
+                    src.cap, st.pos
+                ));
+            }
+        }
+
+        for (ls, cache) in st.layers.iter().zip(self.kv_caches.iter_mut()) {
+            let LayerState::Kv(src) = ls else { unreachable!() };
+            let live = src.live_range(st.pos);
+            let start = if cache.is_sliding {
+                live.start.max(st.pos.saturating_sub(cache.capacity))
+            } else {
+                live.start
+            };
+            let hd = cache.head_dim;
+            let stride = cache.n_kv_heads * hd;
+            for p in start..st.pos {
+                let ss = src.slot(p);
+                let ds = if cache.is_sliding { p % cache.capacity } else { p };
+                for h in 0..cache.n_kv_heads {
+                    let src_off = src.offset(h, ss);
+                    let dst_off = ds * stride + h * hd;
+                    for d in 0..hd {
+                        cache.k[dst_off + d] = f16_to_f32(src.k[src_off + d]);
+                        cache.v[dst_off + d] = f16_to_f32(src.v[src_off + d]);
+                    }
+                }
+            }
+        }
+
+        self.pos = st.pos;
+        if !st.logits.is_empty() {
+            self.logits.copy_from_slice(&st.logits);
+        } else {
+            self.logits.fill(0.0);
+        }
         Ok(())
     }
 }
