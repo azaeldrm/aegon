@@ -1,5 +1,12 @@
 //! Stable C ABI (`libaegon.so` matching `include/aegon.h`).
-//! Supports CPU (`aegon-cpu`) and Hexagon v75 NPU (`aegon-hexagon`) backends seamlessly.
+//! Supports CPU (`aegon-cpu`), Hexagon v75 NPU (`aegon-hexagon`), Vulkan Compute (`aegon-vulkan`),
+//! and Hybrid (Vulkan prefill + Hexagon decode) backends seamlessly.
+
+pub mod hybrid;
+pub use hybrid::{
+    HybridBackendSession, HybridConfig, HybridHandoffStats, HybridModelSlot, HybridSession,
+    ProcMemoryKiB, read_proc_self_memory_kib,
+};
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -42,6 +49,7 @@ pub enum AegonBackend {
     Cpu = 1,
     Hexagon = 2,
     Vulkan = 3,
+    Hybrid = 4,
 }
 
 #[repr(C)]
@@ -91,13 +99,119 @@ pub struct AegonEngine {
     dsp_lib_dir: String,
 }
 
+impl HybridBackendSession for Gemma4VulkanSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Gemma4VulkanSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Gemma4VulkanSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Gemma4VulkanSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        Gemma4VulkanSession::can_speculative_verify(self, batch_len)
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Gemma4VulkanSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Gemma4VulkanSession::commit_verify(self, batch_len, keep_tokens)
+    }
+}
+
+impl HybridBackendSession for Gemma4HexagonSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Gemma4HexagonSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Gemma4HexagonSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Gemma4HexagonSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        Gemma4HexagonSession::can_speculative_verify(self, batch_len)
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Gemma4HexagonSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Gemma4HexagonSession::commit_verify(self, batch_len, keep_tokens)
+    }
+}
+
+impl HybridBackendSession for Qwen35VulkanSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Qwen35VulkanSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Qwen35VulkanSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Qwen35VulkanSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        batch_len >= 1 && batch_len <= 4 && self.pos + batch_len <= self.max_ctx
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Qwen35VulkanSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Qwen35VulkanSession::commit_verify(self, batch_len, keep_tokens)
+    }
+}
+
+impl HybridBackendSession for Qwen35HexagonSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Qwen35HexagonSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Qwen35HexagonSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Qwen35HexagonSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        Qwen35HexagonSession::can_speculative_verify(self, batch_len)
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Qwen35HexagonSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Qwen35HexagonSession::commit_verify(self, batch_len, keep_tokens)
+    }
+}
+
 enum ModelInner {
     Gemma4Cpu(Arc<Gemma4CpuModel>),
     Gemma4Hexagon(Arc<Gemma4HexagonModel>),
     Gemma4Vulkan(Arc<Gemma4VulkanModel>),
+    Gemma4Hybrid(HybridModelSlot<Gemma4VulkanModel, Gemma4HexagonModel>),
     Qwen35Cpu(Arc<Qwen35CpuModel>),
     Qwen35Hexagon(Arc<Qwen35HexagonModel>),
     Qwen35Vulkan(Arc<Qwen35VulkanModel>),
+    Qwen35Hybrid(HybridModelSlot<Qwen35VulkanModel, Qwen35HexagonModel>),
     Qwen4MoeCpu(Arc<Qwen4MoeCpuModel>),
     Qwen4MoeHexagon(Arc<Qwen4MoeHexagonModel>),
     Qwen4MoeVulkan(Arc<Qwen4MoeVulkanModel>),
@@ -109,9 +223,11 @@ impl ModelInner {
             ModelInner::Gemma4Cpu(m) => &m.tokenizer,
             ModelInner::Gemma4Hexagon(m) => &m.tokenizer,
             ModelInner::Gemma4Vulkan(m) => &m.tokenizer,
+            ModelInner::Gemma4Hybrid(p) => &p.decode.tokenizer,
             ModelInner::Qwen35Cpu(m) => &m.tokenizer,
             ModelInner::Qwen35Hexagon(m) => &m.tokenizer,
             ModelInner::Qwen35Vulkan(m) => &m.tokenizer,
+            ModelInner::Qwen35Hybrid(p) => &p.decode.tokenizer,
             ModelInner::Qwen4MoeCpu(m) => &m.tokenizer,
             ModelInner::Qwen4MoeHexagon(m) => &m.tokenizer,
             ModelInner::Qwen4MoeVulkan(m) => &m.tokenizer,
@@ -129,9 +245,13 @@ enum SessionInner {
     Gemma4Cpu(Gemma4CpuSession),
     Gemma4Hexagon(Gemma4HexagonSession),
     Gemma4Vulkan(Gemma4VulkanSession),
+    #[cfg(feature = "hybrid_concrete")]
+    Gemma4Hybrid(HybridSession<Gemma4VulkanSession, Gemma4HexagonSession>),
     Qwen35Cpu(Qwen35CpuSession),
     Qwen35Hexagon(Qwen35HexagonSession),
     Qwen35Vulkan(Qwen35VulkanSession),
+    #[cfg(feature = "hybrid_concrete")]
+    Qwen35Hybrid(HybridSession<Qwen35VulkanSession, Qwen35HexagonSession>),
     Qwen4MoeCpu(Qwen4MoeCpuSession),
     Qwen4MoeHexagon(Qwen4MoeHexagonSession),
     Qwen4MoeVulkan(Qwen4MoeVulkanSession),
@@ -143,9 +263,13 @@ impl SessionInner {
             SessionInner::Gemma4Cpu(s) => s.pos,
             SessionInner::Gemma4Hexagon(s) => s.pos,
             SessionInner::Gemma4Vulkan(s) => s.pos,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => s.pos(),
             SessionInner::Qwen35Cpu(s) => s.pos,
             SessionInner::Qwen35Hexagon(s) => s.pos,
             SessionInner::Qwen35Vulkan(s) => s.pos,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => s.pos(),
             SessionInner::Qwen4MoeCpu(s) => s.pos,
             SessionInner::Qwen4MoeHexagon(s) => s.pos,
             SessionInner::Qwen4MoeVulkan(s) => s.pos,
@@ -156,9 +280,13 @@ impl SessionInner {
             SessionInner::Gemma4Cpu(s) => s.reset(),
             SessionInner::Gemma4Hexagon(s) => s.reset(),
             SessionInner::Gemma4Vulkan(s) => s.reset(),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => s.reset(),
             SessionInner::Qwen35Cpu(s) => s.reset(),
             SessionInner::Qwen35Hexagon(s) => s.reset(),
             SessionInner::Qwen35Vulkan(s) => s.reset(),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => s.reset(),
             SessionInner::Qwen4MoeCpu(s) => s.reset(),
             SessionInner::Qwen4MoeHexagon(s) => s.reset(),
             SessionInner::Qwen4MoeVulkan(s) => s.reset(),
@@ -169,9 +297,13 @@ impl SessionInner {
             SessionInner::Gemma4Cpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Gemma4Hexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Gemma4Vulkan(s) => s.forward_token(token_id, compute_logits),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Cpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Hexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Vulkan(s) => s.forward_token(token_id, compute_logits),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeCpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeHexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeVulkan(s) => s.forward_token(token_id, compute_logits),
@@ -181,8 +313,12 @@ impl SessionInner {
         match self {
             SessionInner::Gemma4Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Gemma4Hexagon(s) => return s.prefill_tokens(tokens),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hexagon(s) => return s.prefill_tokens(tokens),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHexagon(s) => return s.prefill_tokens(tokens),
             _ => {}
         }
@@ -196,9 +332,13 @@ impl SessionInner {
             SessionInner::Gemma4Cpu(s) => &s.logits,
             SessionInner::Gemma4Hexagon(s) => &s.logits,
             SessionInner::Gemma4Vulkan(s) => &s.logits,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => s.logits(),
             SessionInner::Qwen35Cpu(s) => &s.logits,
             SessionInner::Qwen35Hexagon(s) => &s.logits,
             SessionInner::Qwen35Vulkan(s) => &s.logits,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => s.logits(),
             SessionInner::Qwen4MoeCpu(s) => &s.logits,
             SessionInner::Qwen4MoeHexagon(s) => &s.logits,
             SessionInner::Qwen4MoeVulkan(s) => &s.logits,
@@ -209,9 +349,13 @@ impl SessionInner {
             SessionInner::Gemma4Cpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Gemma4Hexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Gemma4Vulkan(s) => &s.model.cfg.eos_token_ids,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => &s.decode().model.cfg.eos_token_ids,
             SessionInner::Qwen35Cpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Hexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Vulkan(s) => &s.model.cfg.eos_token_ids,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => &s.decode().model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeCpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.cfg.eos_token_ids,
@@ -222,12 +366,25 @@ impl SessionInner {
             SessionInner::Gemma4Cpu(s) => &s.model.tokenizer,
             SessionInner::Gemma4Hexagon(s) => &s.model.tokenizer,
             SessionInner::Gemma4Vulkan(s) => &s.model.tokenizer,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => &s.decode().model.tokenizer,
             SessionInner::Qwen35Cpu(s) => &s.model.tokenizer,
             SessionInner::Qwen35Hexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen35Vulkan(s) => &s.model.tokenizer,
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => &s.decode().model.tokenizer,
             SessionInner::Qwen4MoeCpu(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.tokenizer,
+        }
+    }
+    fn hybrid_stats(&self) -> Option<HybridHandoffStats> {
+        match self {
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(s) => Some(s.handoff_stats().clone()),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(s) => Some(s.handoff_stats().clone()),
+            _ => None,
         }
     }
 }
@@ -315,14 +472,16 @@ pub unsafe extern "C" fn aegon_model_load(
     };
 
     let arch = weights.arch();
+    const HEXAGON_MAX_CTX: usize = 2048;
     let vk_max_ctx = std::env::var("AEGON_MAX_CTX")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n >= 256)
         .unwrap_or(8192);
+    let hybrid_max_ctx = vk_max_ctx.min(HEXAGON_MAX_CTX);
     let (inner, active_backend) = match arch {
         ModelArch::Gemma4 => match eng.backend {
-            AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
+            AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
                 Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
@@ -330,8 +489,19 @@ pub unsafe extern "C" fn aegon_model_load(
                 Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
+            AegonBackend::Hybrid => {
+                let hm = match Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
+                    Ok(m) => Arc::new(m),
+                    Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
+                };
+                let vm = match Gemma4VulkanModel::load(weights, hybrid_max_ctx) {
+                    Ok(m) => Arc::new(m),
+                    Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
+                };
+                (ModelInner::Gemma4Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+            }
             AegonBackend::Auto => {
-                if let Ok(m) = Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
+                if let Ok(m) = Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
                     (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon)
                 } else if let Ok(m) = Gemma4VulkanModel::load(weights.clone(), vk_max_ctx) {
                     (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan)
@@ -348,7 +518,7 @@ pub unsafe extern "C" fn aegon_model_load(
             },
         },
         ModelArch::Qwen35 => match eng.backend {
-            AegonBackend::Hexagon => match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
+            AegonBackend::Hexagon => match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
                 Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
@@ -356,8 +526,19 @@ pub unsafe extern "C" fn aegon_model_load(
                 Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
+            AegonBackend::Hybrid => {
+                let hm = match Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
+                    Ok(m) => Arc::new(m),
+                    Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
+                };
+                let vm = match Qwen35VulkanModel::load(weights, hybrid_max_ctx) {
+                    Ok(m) => Arc::new(m),
+                    Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
+                };
+                (ModelInner::Qwen35Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+            }
             AegonBackend::Auto => {
-                if let Ok(m) = Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
+                if let Ok(m) = Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
                     (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon)
                 } else if let Ok(m) = Qwen35VulkanModel::load(weights.clone(), vk_max_ctx) {
                     (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan)
@@ -374,7 +555,7 @@ pub unsafe extern "C" fn aegon_model_load(
             },
         },
         ModelArch::Qwen4Moe => match eng.backend {
-            AegonBackend::Hexagon => match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, 2048) {
+            AegonBackend::Hexagon => match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
                 Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
@@ -382,8 +563,12 @@ pub unsafe extern "C" fn aegon_model_load(
                 Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
+            AegonBackend::Hybrid => {
+                set_last_error("Hybrid backend is not supported yet for Qwen4Moe");
+                return AegonStatus::ErrBackend;
+            }
             AegonBackend::Auto => {
-                if let Ok(m) = Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, 2048) {
+                if let Ok(m) = Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
                     (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon)
                 } else if let Ok(m) = Qwen4MoeVulkanModel::load(weights.clone(), vk_max_ctx) {
                     (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan)
@@ -460,6 +645,37 @@ pub unsafe extern "C" fn aegon_session_create(
             Ok(vs) => (SessionInner::Gemma4Vulkan(vs), 0u64),
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
+        ModelInner::Gemma4Hybrid(slot) => {
+            #[cfg(feature = "hybrid_concrete")]
+            {
+                let effective_ctx = max_ctx.min(slot.max_ctx);
+                let vtcm = slot.decode.vtcm_bytes;
+                let hex_sess = match Gemma4HexagonSession::new(Arc::clone(&slot.decode), effective_ctx, m.num_threads) {
+                    Ok(hs) => hs,
+                    Err(e) => { set_last_error(format!("hybrid hexagon session failed: {e}")); return AegonStatus::ErrBackend; }
+                };
+                let vk_sess = match slot.acquire_prefill() {
+                    Some(vm) => match Gemma4VulkanSession::new(vm, effective_ctx, m.num_threads) {
+                        Ok(vs) => Some(vs),
+                        Err(e) => { set_last_error(format!("hybrid vulkan session failed: {e}")); return AegonStatus::ErrBackend; }
+                    },
+                    None => None,
+                };
+                let hybrid = HybridSession::new(
+                    vk_sess,
+                    hex_sess,
+                    HybridConfig::from_env(),
+                    Some(slot.make_release_hook()),
+                );
+                (SessionInner::Gemma4Hybrid(hybrid), vtcm)
+            }
+            #[cfg(not(feature = "hybrid_concrete"))]
+            {
+                let _ = slot;
+                set_last_error("Hybrid session requires KvStateHandoff impls (pending model branch merge)");
+                return AegonStatus::ErrBackend;
+            }
+        }
         ModelInner::Qwen35Cpu(qm) => (
             SessionInner::Qwen35Cpu(Qwen35CpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
             0u64,
@@ -478,6 +694,37 @@ pub unsafe extern "C" fn aegon_session_create(
             Ok(qs) => (SessionInner::Qwen35Vulkan(qs), 0u64),
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
+        ModelInner::Qwen35Hybrid(slot) => {
+            #[cfg(feature = "hybrid_concrete")]
+            {
+                let effective_ctx = max_ctx.min(slot.max_ctx);
+                let vtcm = slot.decode.vtcm_bytes;
+                let hex_sess = match Qwen35HexagonSession::new(Arc::clone(&slot.decode), effective_ctx, m.num_threads) {
+                    Ok(hs) => hs,
+                    Err(e) => { set_last_error(format!("hybrid hexagon session failed: {e}")); return AegonStatus::ErrBackend; }
+                };
+                let vk_sess = match slot.acquire_prefill() {
+                    Some(vm) => match Qwen35VulkanSession::new(vm, effective_ctx) {
+                        Ok(vs) => Some(vs),
+                        Err(e) => { set_last_error(format!("hybrid vulkan session failed: {e}")); return AegonStatus::ErrBackend; }
+                    },
+                    None => None,
+                };
+                let hybrid = HybridSession::new(
+                    vk_sess,
+                    hex_sess,
+                    HybridConfig::from_env(),
+                    Some(slot.make_release_hook()),
+                );
+                (SessionInner::Qwen35Hybrid(hybrid), vtcm)
+            }
+            #[cfg(not(feature = "hybrid_concrete"))]
+            {
+                let _ = slot;
+                set_last_error("Hybrid session requires KvStateHandoff impls (pending model branch merge)");
+                return AegonStatus::ErrBackend;
+            }
+        }
         ModelInner::Qwen4MoeCpu(qm) => (
             SessionInner::Qwen4MoeCpu(Qwen4MoeCpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
             0u64,
@@ -586,8 +833,13 @@ pub unsafe extern "C" fn aegon_prefill(
     let toks_u32: Vec<u32> = toks.iter().map(|&t| t as u32).collect();
     let t0 = Instant::now();
     if let Err(e) = s.inner.prefill_tokens(&toks_u32) {
+        let is_handoff = e.contains("hybrid handoff");
         set_last_error(e);
-        return AegonStatus::ErrContextFull;
+        return if is_handoff {
+            AegonStatus::ErrBackend
+        } else {
+            AegonStatus::ErrContextFull
+        };
     }
     s.prefill_tokens += count as u32;
     s.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -643,6 +895,10 @@ pub unsafe extern "C" fn aegon_decode_step(
                 let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
                 if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
             }
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Gemma4Hybrid(hs) => hs.speculative_room(),
+            #[cfg(feature = "hybrid_concrete")]
+            SessionInner::Qwen35Hybrid(hs) => hs.speculative_room(),
             _ => 0,
         };
         if room >= 1 {
@@ -662,6 +918,10 @@ pub unsafe extern "C" fn aegon_decode_step(
                     SessionInner::Gemma4Vulkan(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Qwen35Hexagon(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Gemma4Hexagon(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    #[cfg(feature = "hybrid_concrete")]
+                    SessionInner::Gemma4Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    #[cfg(feature = "hybrid_concrete")]
+                    SessionInner::Qwen35Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     _ => unreachable!(),
                 };
                 if let Err(e) = fwd_res {
@@ -687,6 +947,10 @@ pub unsafe extern "C" fn aegon_decode_step(
                     SessionInner::Gemma4Vulkan(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Qwen35Hexagon(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Gemma4Hexagon(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    #[cfg(feature = "hybrid_concrete")]
+                    SessionInner::Gemma4Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    #[cfg(feature = "hybrid_concrete")]
+                    SessionInner::Qwen35Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     _ => unreachable!(),
                 };
                 if let Err(e) = commit_res {
@@ -806,4 +1070,34 @@ pub unsafe extern "C" fn aegon_session_get_stats(
         };
     }
     AegonStatus::Ok
+}
+
+/// Rust-only helper for CLI/diagnostics: returns hybrid handoff telemetry if this session
+/// uses the hybrid backend, without changing the stable C ABI `aegon_stats_t` layout.
+pub unsafe fn session_hybrid_stats(session: *const AegonSession) -> Option<HybridHandoffStats> {
+    if session.is_null() {
+        return None;
+    }
+    let s = unsafe { &*session };
+    s.inner.hybrid_stats()
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use super::*;
+
+    #[test]
+    fn engine_create_accepts_hybrid_backend() {
+        let opts = AegonEngineOpts {
+            backend: AegonBackend::Hybrid,
+            num_threads: 0,
+            dsp_lib_dir: std::ptr::null(),
+        };
+        let mut engine: *mut AegonEngine = std::ptr::null_mut();
+        let st = unsafe { aegon_engine_create(&opts, &mut engine) };
+        assert_eq!(st, AegonStatus::Ok);
+        assert!(!engine.is_null());
+        assert_eq!(AegonBackend::Hybrid as i32, 4);
+        unsafe { aegon_engine_destroy(engine) };
+    }
 }

@@ -11,6 +11,10 @@ crate-type = ["rlib", "cdylib"]
 name = "aegon-cli"
 path = "src/bin/aegon_cli.rs"
 
+[features]
+# Phase 1 gate: enable once model crates implement aegon_core::handoff::KvStateHandoff.
+hybrid_concrete = []
+
 [dependencies]
 aegon-core = { path = "../aegon-core" }
 aegon-cpu = { path = "../aegon-cpu" }
