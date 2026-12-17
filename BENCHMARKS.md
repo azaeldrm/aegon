@@ -80,7 +80,7 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | `.aegon` Q4 | `0.96 s` | **`43.87–47.43`** | **`6.99–7.10`** (`6.61` @ 1.26K) | — | **4.63×** prefill @ 1.26K; exact `ORION-9472` |
 | `c84cff2` | 2026-12-17 | HVX Phase #1: Adaptive Speculative (`B=2..4` + 1× `lm_head`) | Hexagon v75 | `.aegon` Q4 | `1.57 s` | **`48.36`** | `6.94` (`SPEC=0`) | **`16.66`** (**2.40×**) | **100% char-identical** `--temp 0` grounded; beats non-spec Vulkan! |
 | *Phase 2+* | 2026-12-17 | HVX Phase #2: `Q3_G32` (`q3_m` `3.56 GB` / `q3_s` `3.50 GB`, `do_pf=1`, `rem1` split) | Hexagon v75 | `.aegon` `q3_m`/`q3_s` | `1.79 s` | **`44.02`** (`42.17` @ 1.26K) | **`7.20`** (`9.53` @ 1.26K) | **`16.72`** (**2.32×**) | **Beats Q4 `6.99`** (+10.8% vs pre-fix `6.50`); both `q3_m` & `q3_s` exact `ORION-9472` |
-| *Phase 2+* | 2026-12-17 | Vk Phase #2: SWAR `unpackUnorm4x8` `Q3_G32` + `4×4` DP4A (`40.5°C` throttled) | Adreno 750 | `.aegon` `q3_m` | `5.21 s` | `68.70` (@ 40.5°C) | **`8.28`** (vs `7.63` Q4 @ 40.5°C) | `9.07` (@ 40.5°C) | **+8.5% faster than Q4** apples-to-apples at same 40.5°C clamp (**+68%** vs pre-SWAR `4.93`) |
+| `9277ce1` | 2026-12-17 | Vk Phase #2: SWAR `unpackUnorm4x8` `Q3_G32` + `4×4` DP4A (`37.0°C`, 15% bat) | Adreno 750 | `.aegon` `q3_m` | `4.01 s` | **`181.17`** (@ 1.26K) | **`11.40`** (+8.5% vs Q4 @ 40.5°C) | **`22.13`** (**NEW RECORD**) | **+6.7% vs Q4 `20.74`**; exact `ORION-9472` @ 1.26K |
 
 ---
 
@@ -100,7 +100,7 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` | Hexagon v75 | GGUF | `8.20 s` | `35.36` (`28.60` @ 1.4K) | `8.36` (`7.27` @ 1.4K) | — | **2.46×** prefill; exact `ORION-9472` |
 | `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | GGUF | `9.59 s` | **`34.28`** (**`32.36`** @ 1.4K) | **`8.25–8.36`** (`7.89` @ 1.4K) | — | **+13.1%** 1.4K prefill, **+8.5%** 1.4K decode; exact `ORION-9472` |
 | *Phase 2+* | 2026-12-17 | HVX Phase #2: `Q3_G32` (`q3_m`, `1.99 GB`, `do_pf=1`, `rem1` split) | Hexagon v75 | `.aegon` `q3_m` | `3.54 s` | `30.47` (`28.53` @ 1.4K) | **`8.25`** (`9.62` @ 1.4K) | **`16.99`** (**2.06×**) | **2.7× faster load**, exact `ORION-9472` @ 1.4K, 28% smaller disk |
-| *Phase 2+* | 2026-12-17 | Vk Phase #2: SWAR `Q3_G32` + `4×4` DP4A + 64-tok 4B batch (`40.6°C` throttled) | Adreno 750 | `.aegon` `q3_m` | `6.27 s` | `30.53` (@ 40.6°C) | `6.26` (@ 40.6°C) | `11.16` (@ 40.6°C) | Zero KGSL timeout at 40.6°C; clean verbatim grounded copy |
+| `9277ce1` | 2026-12-17 | Vk Phase #2: SWAR `Q3_G32` + `4×4` DP4A + 64-tok 4B batch (`37.4°C`, 14% bat) | Adreno 750 | `.aegon` `q3_m` | `3.18 s` | `58.84` (@ 1.4K) | `11.39` (@ 14% bat) | **`18.62`** (**NEW RECORD**) | **+8.1% vs Q4 `17.23`**; exact `ORION-9472` @ 1.4K; zero KGSL timeouts |
 
 ---
 
