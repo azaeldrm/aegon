@@ -626,12 +626,20 @@ pub unsafe extern "C" fn aegon_decode_step(
         }
     };
 
-    // Deterministic adaptive speculative decode path (Qwen3.5 Vulkan & Gemma 4 Vulkan):
+    // Deterministic adaptive speculative decode path (Qwen3.5 & Gemma 4 on Vulkan & Hexagon v75):
     // Zero-overhead cooldown on open-ended prose, full 4-token verify speedup on RAG/code/grounded Q&A!
     if s.speculative_enabled {
         let room = match &s.inner {
             SessionInner::Qwen35Vulkan(vs) => vs.max_ctx.saturating_sub(vs.pos + 1).min(3),
             SessionInner::Gemma4Vulkan(gs) => {
+                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
+                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Qwen35Hexagon(qs) => {
+                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
+                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Gemma4Hexagon(gs) => {
                 let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
                 if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
             }
@@ -652,6 +660,8 @@ pub unsafe extern "C" fn aegon_decode_step(
                 let fwd_res = match &mut s.inner {
                     SessionInner::Qwen35Vulkan(vs) => vs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Gemma4Vulkan(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    SessionInner::Qwen35Hexagon(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    SessionInner::Gemma4Hexagon(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     _ => unreachable!(),
                 };
                 if let Err(e) = fwd_res {
@@ -675,6 +685,8 @@ pub unsafe extern "C" fn aegon_decode_step(
                 let commit_res = match &mut s.inner {
                     SessionInner::Qwen35Vulkan(vs) => vs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Gemma4Vulkan(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    SessionInner::Qwen35Hexagon(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    SessionInner::Gemma4Hexagon(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     _ => unreachable!(),
                 };
                 if let Err(e) = commit_res {

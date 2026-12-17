@@ -400,6 +400,87 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(y_b_rpc);
     }
 
+    // Verify single-DRAM-pass B = 2, 3, 4 speculative verify GEMM exactness + zero OOB writes across all shapes!
+    for &(v_rows, v_cols, v_label) in &[
+        (2560usize, 256usize, "ple_proj-256"),
+        (1024usize, 1536usize, "e2b-1536"),
+        (1024usize, 2048usize, "blk64-2048"),
+        (1024usize, 2560usize, "e4b-2560"),
+        (512usize, 9216usize, "qwen35-4b-9216"),
+        (512usize, 12288usize, "e2b-double-12288"),
+    ] {
+        let v_sc_off = q4_g32_scales_offset(v_rows, v_cols);
+        let v_total = q4_g32_total_bytes(v_rows, v_cols);
+        let mut w_v = vec![0.0f32; v_rows * v_cols];
+        for i in 0..w_v.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_v[i] = v * 0.1;
+        }
+        let mat_v = quantize_matrix_q4_g32(&w_v, v_rows, v_cols);
+        drop(w_v);
+
+        let mat_v_rpc = rpc.alloc_rpcmem(v_total)?;
+        unsafe { std::ptr::copy_nonoverlapping(mat_v.as_ptr(), mat_v_rpc, v_total) };
+
+        // 4 DISTINCT token inputs + CPU references
+        let mut xs_v = vec![0.0f32; 4 * v_cols];
+        let mut refs_v = vec![0.0f32; 4 * v_rows];
+        let mut xq_v = vec![0i8; v_cols];
+        let mut xsc_v = vec![0.0f32; v_cols / 32];
+        let mut xsum_v = vec![0i32; v_cols / 32];
+        for t in 0..4 {
+            for i in 0..v_cols {
+                xs_v[t * v_cols + i] = ((i as f32 * (0.11 + 0.05 * t as f32) + t as f32).sin()) * 0.7;
+            }
+            let xt = &xs_v[t * v_cols..(t + 1) * v_cols];
+            quantize_act_q8_g32(xt, &mut xq_v, &mut xsc_v, &mut xsum_v);
+            q4_g32_gemv_pool(&pool, &mat_v, v_rows, v_cols, &xq_v, &xsc_v, &xsum_v, &mut refs_v[t * v_rows..(t + 1) * v_rows]);
+        }
+
+        let x_v_rpc = rpc.alloc_rpcmem(4 * v_cols * 4)?;
+        let y_v_rpc = rpc.alloc_rpcmem(4 * v_rows * 4)?;
+        unsafe { std::ptr::copy_nonoverlapping(xs_v.as_ptr() as *const u8, x_v_rpc, 4 * v_cols * 4) };
+
+        for &vb in &[2usize, 3usize, 4usize] {
+            let sentinel = 12345.625f32;
+            unsafe {
+                let y_all = std::slice::from_raw_parts_mut(y_v_rpc as *mut f32, 4 * v_rows);
+                y_all.fill(sentinel);
+            }
+            let v_params = [v_rows as u32, v_cols as u32, v_sc_off as u32, vb as u32, 0u32, 0u32];
+            let mut v_stats = [0u64; 4];
+            let mut v_args = [
+                RemoteArg { buf: RemoteBuf { pv: mat_v_rpc.cast(), n_len: v_total } },
+                RemoteArg { buf: RemoteBuf { pv: x_v_rpc.cast(), n_len: vb * v_cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: v_params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&v_params) } },
+                RemoteArg { buf: RemoteBuf { pv: y_v_rpc.cast(), n_len: vb * v_rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: v_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&v_stats) } },
+            ];
+            rpc.invoke(handle, 10, 3, 2, &mut v_args)?;
+            let y_all = unsafe { std::slice::from_raw_parts(y_v_rpc as *const f32, 4 * v_rows) };
+            let mut v_diff = 0.0f32;
+            for t in 0..vb {
+                for r in 0..v_rows {
+                    let d = (y_all[t * v_rows + r] - refs_v[t * v_rows + r]).abs();
+                    if d > v_diff { v_diff = d; }
+                }
+            }
+            for idx in vb * v_rows..4 * v_rows {
+                if y_all[idx] != sentinel {
+                    return Err(format!("OOB write detected on {v_label} B={vb} at idx={idx}: got {}", y_all[idx]).into());
+                }
+            }
+            let v_ms = (v_stats[1] as f64 / UTIMER_HZ) * 1e3;
+            println!("DSP 4-HVX SpecVerify Q4 GEMM [{v_label}] B={vb} [{v_rows}x{v_cols}]: {v_ms:.3} ms max_diff={v_diff:.6}");
+            if v_diff >= 1e-3 {
+                return Err(format!("SpecVerify Q4 GEMM oracle failed on {v_label} B={vb}: max_diff={v_diff:.6} >= 1e-3").into());
+            }
+        }
+        rpc.free_rpcmem(mat_v_rpc);
+        rpc.free_rpcmem(x_v_rpc);
+        rpc.free_rpcmem(y_v_rpc);
+    }
+
     // Probe pure-HVX Q2_G32 GEMV (Method 11) for exact Qwen4 MoE shapes [512 x 2048] and [2048 x 512]
     for &(q2_rows, q2_cols) in &[(512usize, 2048usize), (2048usize, 512usize)] {
         let q2_sc_off = q2_g32_scales_offset(q2_rows, q2_cols);

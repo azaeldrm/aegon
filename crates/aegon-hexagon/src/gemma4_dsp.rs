@@ -562,6 +562,13 @@ pub struct Gemma4HexagonSession {
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
+    verify_h_in: Vec<f32>,
+    verify_h_out: Vec<f32>,
+    verify_norm: Vec<f32>,
+    verify_ple_tok: Vec<f32>,
+    verify_ple_all: Vec<f32>,
+    verify_aux: Vec<f32>,
+    logits_batch: Vec<f32>,
     pub logits: Vec<f32>,
 }
 
@@ -610,6 +617,13 @@ impl Gemma4HexagonSession {
             act_q: vec![0i8; hs],
             act_sc: vec![0.0f32; hs / 32],
             act_sum: vec![0i32; hs / 32],
+            verify_h_in: Vec::new(),
+            verify_h_out: Vec::new(),
+            verify_norm: Vec::new(),
+            verify_ple_tok: Vec::new(),
+            verify_ple_all: Vec::new(),
+            verify_aux: Vec::new(),
+            logits_batch: Vec::new(),
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -617,6 +631,285 @@ impl Gemma4HexagonSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+    }
+
+    /// Returns whether speculative verification of `batch_len` (1..=4) tokens can roll back cleanly in O(1)
+    /// without overwriting live sliding-window KV slots.
+    #[inline]
+    pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        if batch_len < 1 || batch_len > 4 || self.pos + batch_len > self.max_ctx {
+            return false;
+        }
+        let sw = self.model.cfg.sliding_window;
+        if sw == 0 {
+            return true;
+        }
+        let cap = (sw + 32).min(self.max_ctx);
+        self.pos + batch_len <= cap || cap >= sw + batch_len
+    }
+
+    /// Batched speculative verification for Gemma 4 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
+    /// Evaluates ALL slabs (including KV-shared layers) via Method 13 + batched `ple_model_proj` & `lm_head`
+    /// via Method 10, reading every Q4 weight row from LPDDR5X EXACTLY ONCE across all `B` tokens.
+    pub fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        let b = tokens.len();
+        if b < 1 || b > 4 {
+            return Err("Gemma4 forward_verify_batch expects 1..=4 tokens".into());
+        }
+        let pos0 = self.pos;
+        if pos0 + b > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        let ple_total = cfg.num_hidden_layers * ple_dim;
+
+        // Lazily allocate reusable verify buffers once (0 extra RAM when AEGON_SPECULATIVE=0, 0 per-step allocs!)
+        if self.verify_h_in.len() < 4 * hs {
+            self.verify_h_in.resize(4 * hs, 0.0f32);
+            self.verify_h_out.resize(4 * hs, 0.0f32);
+            self.verify_norm.resize(4 * hs, 0.0f32);
+            self.verify_aux.resize(4 * (768 + MAX_SLAB_LAYERS * ple_dim), 0.0f32);
+            self.logits_batch.resize(4 * vocab, 0.0f32);
+            if ple_dim > 0 {
+                self.verify_ple_tok.resize(4 * ple_total, 0.0f32);
+                self.verify_ple_all.resize(4 * ple_total, 0.0f32);
+            }
+        }
+
+        let embed_scale = (hs as f32).sqrt();
+        let tok_scale = (ple_dim as f32).sqrt();
+        let mp_scale = (hs as f32).powf(-0.5);
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+
+        // 1. Token embeddings + PLE token lookups for all `b` tokens
+        for t in 0..b {
+            let tok = tokens[t] as usize;
+            let ht = &mut self.verify_h_in[t * hs..(t + 1) * hs];
+            model.weights.lookup_row_f32("embed", tok, ht)?;
+            for v in ht.iter_mut() {
+                *v *= embed_scale;
+            }
+            if ple_dim > 0 {
+                let pt = &mut self.verify_ple_tok[t * ple_total..(t + 1) * ple_total];
+                model.weights.lookup_row_f32("ple", tok, pt)?;
+                for v in pt.iter_mut() {
+                    *v *= tok_scale;
+                }
+            }
+        }
+
+        // 2. Batched `ple_model_proj` across all `b` tokens (1 DSP Method 10 call when mapped!)
+        if ple_dim > 0 {
+            if model.ple_mp_dsp_va != 0 {
+                let mut dummy_mp = 0u32;
+                let params = [
+                    ple_total as u32,
+                    hs as u32,
+                    model.ple_mp_sc_off,
+                    b as u32,
+                    model.ple_mp_dsp_va as u32,
+                    0u32,
+                ];
+                let mut mp_stats = [0u64; 4];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mp as *mut u32).cast(), n_len: 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: self.verify_h_in.as_ptr() as *mut c_void, n_len: b * hs * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                    RemoteArg { buf: RemoteBuf { pv: self.verify_ple_all.as_mut_ptr().cast(), n_len: b * ple_total * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: mp_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&mp_stats) } },
+                ];
+                model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut args)?;
+            } else {
+                let ple_mp_view = model.weights.matrix("ple_model_proj")?;
+                for t in 0..b {
+                    let ht = &self.verify_h_in[t * hs..(t + 1) * hs];
+                    quantize_act_q8_g32(ht, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+                    gemv_view_pool(
+                        &self.cpu_pool,
+                        ple_mp_view,
+                        ht,
+                        &self.act_q,
+                        &self.act_sc,
+                        &self.act_sum,
+                        &mut self.verify_ple_all[t * ple_total..(t + 1) * ple_total],
+                    );
+                }
+            }
+            for t in 0..b {
+                let base = t * ple_total;
+                for l in 0..cfg.num_hidden_layers {
+                    let sl = &mut self.verify_ple_all[base + l * ple_dim..base + (l + 1) * ple_dim];
+                    for v in sl.iter_mut() {
+                        *v *= mp_scale;
+                    }
+                    rmsnorm(sl, &model.ple_proj_norm, cfg.rms_norm_eps, &mut self.ple_tmp_norm);
+                    let tok_s = &self.verify_ple_tok[base + l * ple_dim..base + (l + 1) * ple_dim];
+                    for i in 0..ple_dim {
+                        sl[i] = (self.ple_tmp_norm[i] + tok_s[i]) * inv_sqrt2;
+                    }
+                }
+            }
+        }
+
+        // 3. Pack RoPE cos/sin for all `b` tokens: [cos_s(b*128), sin_s(b*128), cos_f(b*256), sin_f(b*256)]
+        let off_cos_s = 0usize;
+        let off_sin_s = b * 128;
+        let off_cos_f = b * 256;
+        let off_sin_f = b * 512;
+        let off_ple_slab = b * 768;
+        for t in 0..b {
+            let pos_f = (pos0 + t) as f32;
+            for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
+                let ang = pos_f * inv_f;
+                self.verify_aux[off_cos_s + t * 128 + i] = ang.cos();
+                self.verify_aux[off_sin_s + t * 128 + i] = ang.sin();
+            }
+            for (i, &inv_f) in model.inv_freq_full.iter().enumerate() {
+                let ang = pos_f * inv_f;
+                self.verify_aux[off_cos_f + t * 256 + i] = ang.cos();
+                self.verify_aux[off_sin_f + t * 256 + i] = ang.sin();
+            }
+        }
+
+        // 4. Execute ALL slabs (producer + KV-shared!) via Method 13 so EVERY token 0..b has exact final hidden state!
+        let mut dummy_in = 0u32;
+        let mut dummy_out = 0u32;
+        let mut stats = [0u64; 11];
+        for slab in &model.slabs {
+            let mut sd = slab.desc_template;
+            sd.pos = pos0 as u32;
+            sd.kv_dsp_va = self.kv_dsp_va as u32;
+            let n_l = slab.end_layer - slab.start_layer;
+            sd.num_layers = n_l as u32;
+
+            let mut aux_f32_len = off_ple_slab;
+            if ple_dim > 0 {
+                for li in 0..n_l {
+                    let l = slab.start_layer + li;
+                    for t in 0..b {
+                        let src = &self.verify_ple_all[t * ple_total + l * ple_dim..t * ple_total + (l + 1) * ple_dim];
+                        let dst_off = off_ple_slab + (li * b + t) * ple_dim;
+                        self.verify_aux[dst_off..dst_off + ple_dim].copy_from_slice(src);
+                    }
+                }
+                aux_f32_len += n_l * b * ple_dim;
+            }
+
+            let (slab_arg_ptr, slab_arg_len) = if sd.slab_dsp_va != 0 {
+                ((&mut dummy_in as *mut u32).cast(), 4usize)
+            } else {
+                (slab.ptr.cast(), slab.size)
+            };
+            let (kv_arg_ptr, kv_arg_len) = if sd.kv_dsp_va != 0 {
+                ((&mut dummy_out as *mut u32).cast(), 4usize)
+            } else {
+                (self.kv_ptr.cast(), self.kv_size)
+            };
+
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: slab_arg_ptr, n_len: slab_arg_len } },
+                RemoteArg { buf: RemoteBuf { pv: (&sd as *const SlabDesc as *mut SlabDesc).cast(), n_len: std::mem::size_of::<SlabDesc>() } },
+                RemoteArg { buf: RemoteBuf { pv: self.verify_aux.as_ptr() as *mut c_void, n_len: aux_f32_len * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: self.verify_h_in.as_ptr() as *mut c_void, n_len: b * hs * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: self.verify_h_out.as_mut_ptr().cast(), n_len: b * hs * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: kv_arg_ptr, n_len: kv_arg_len } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            model.rpc.invoke(model.dsp_handle, 13, 4, 3, &mut args)?;
+            self.verify_h_in[..b * hs].copy_from_slice(&self.verify_h_out[..b * hs]);
+        }
+
+        // 5. Final RMSNorm on all `b` tokens + ONE batched `lm_head` Method 10 call + logit softcapping
+        for t in 0..b {
+            rmsnorm(
+                &self.verify_h_in[t * hs..(t + 1) * hs],
+                &model.final_norm,
+                cfg.rms_norm_eps,
+                &mut self.verify_norm[t * hs..(t + 1) * hs],
+            );
+        }
+
+        if model.lm_head_dsp_va != 0 {
+            let mut dummy_mat = 0u32;
+            let params = [
+                vocab as u32,
+                hs as u32,
+                model.lm_head_sc_off,
+                b as u32,
+                model.lm_head_dsp_va as u32,
+                0u32,
+            ];
+            let mut lm_stats = [0u64; 4];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: self.verify_norm.as_ptr() as *mut c_void, n_len: b * hs * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: self.logits_batch.as_mut_ptr().cast(), n_len: b * vocab * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: lm_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&lm_stats) } },
+            ];
+            model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut args)?;
+        } else {
+            let embed_view = model.weights.matrix("embed")?;
+            for t in 0..b {
+                let nt = &self.verify_norm[t * hs..(t + 1) * hs];
+                quantize_act_q8_g32(nt, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+                gemv_view_pool(
+                    &self.cpu_pool,
+                    embed_view,
+                    nt,
+                    &self.act_q,
+                    &self.act_sc,
+                    &self.act_sum,
+                    &mut self.logits_batch[t * vocab..(t + 1) * vocab],
+                );
+            }
+        }
+
+        if out_logits.len() < b {
+            out_logits.resize_with(b, || vec![0.0f32; vocab]);
+        }
+        for t in 0..b {
+            if out_logits[t].len() != vocab {
+                out_logits[t].resize(vocab, 0.0f32);
+            }
+            out_logits[t].copy_from_slice(&self.logits_batch[t * vocab..(t + 1) * vocab]);
+            if cfg.final_logit_softcapping > 0.0 {
+                let cap = cfg.final_logit_softcapping;
+                let inv_cap = 1.0 / cap;
+                for v in &mut out_logits[t] {
+                    let x = *v * inv_cap;
+                    let th = if x >= 4.97 {
+                        1.0
+                    } else if x <= -4.97 {
+                        -1.0
+                    } else {
+                        let x2 = x * x;
+                        x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))
+                            / (135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0)))
+                    };
+                    *v = cap * th;
+                }
+            }
+        }
+
+        self.pos += b;
+        Ok(())
+    }
+
+    /// O(1) zero-copy rollback for Gemma 4 Hexagon speculative verification!
+    pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
+        self.pos = self.pos - batch_len + keep_tokens;
+        Ok(())
     }
 
     /// Batched 4-HVX + 8 MB VTCM prefill (`B = 32` tokens per slab pass via DSP Method 13!).

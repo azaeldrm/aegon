@@ -44,6 +44,8 @@ struct Qwen35LayerDesc {
     ssm_norm_off: u32,
     state_conv_off: u32,
     state_s_off: u32,
+    snap_conv_off: u32,
+    snap_s_off: u32,
     // Full Attention offsets
     q_qs_off: u32,
     q_sc_off: u32,
@@ -85,7 +87,29 @@ struct Qwen35SlabDesc {
     rms_norm_eps: f32,
     slab_dsp_va: u32,
     state_dsp_va: u32,
+    snap_dsp_va: u32,
+    snap_step_stride: u32,
     layers: [Qwen35LayerDesc; MAX_SLAB_LAYERS],
+}
+
+const MAX_RESTORE_ENTRIES: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Qwen35RestoreEntry {
+    dst_off: u32,
+    src_off: u32,
+    n_bytes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Qwen35RestoreDesc {
+    state_dsp_va: u32,
+    snap_slot_dsp_va: u32,
+    num_entries: u32,
+    _pad: u32,
+    entries: [Qwen35RestoreEntry; MAX_RESTORE_ENTRIES],
 }
 
 struct Qwen35RpcSlab {
@@ -114,6 +138,8 @@ pub struct Qwen35HexagonModel {
     lm_head_dsp_va: u64,
     lm_head_sc_off: u32,
     state_total_bytes: usize,
+    snap_step_stride: usize,
+    restore_entries: Vec<Qwen35RestoreEntry>,
     final_norm: Vec<f32>,
     inv_freq: Vec<f32>,
 }
@@ -167,7 +193,10 @@ impl Qwen35HexagonModel {
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
 
         let mut st_cursor = 0u64;
+        let mut snap_cursor = 0u64;
         let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut layer_snap_offs = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut restore_entries = Vec::new();
         for l in 0..cfg.num_hidden_layers {
             if cfg.is_full_attention(l) {
                 // Zero-shuffle native FP16 (uint16_t) head-major [n_kv][max_ctx][hd] KV cache (2x smaller, 128B-aligned slots)
@@ -179,6 +208,7 @@ impl Qwen35HexagonModel {
                 let v_off = st_cursor as u32;
                 st_cursor += bytes;
                 layer_state_offs.push((k_off, v_off));
+                layer_snap_offs.push((0u32, 0u32));
             } else {
                 let conv_bytes = ((cfg.ssm_conv_kernel - 1) * qkv_dim * 4) as u64;
                 let s_bytes = (cfg.ssm_num_v_heads * d_k * d_v * 4) as u64;
@@ -189,9 +219,29 @@ impl Qwen35HexagonModel {
                 let s_off = st_cursor as u32;
                 st_cursor += s_bytes;
                 layer_state_offs.push((conv_off, s_off));
+
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                let snap_conv_off = snap_cursor as u32;
+                snap_cursor += conv_bytes;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                let snap_s_off = snap_cursor as u32;
+                snap_cursor += s_bytes;
+                layer_snap_offs.push((snap_conv_off, snap_s_off));
+
+                restore_entries.push(Qwen35RestoreEntry {
+                    dst_off: conv_off,
+                    src_off: snap_conv_off,
+                    n_bytes: conv_bytes as u32,
+                });
+                restore_entries.push(Qwen35RestoreEntry {
+                    dst_off: s_off,
+                    src_off: snap_s_off,
+                    n_bytes: s_bytes as u32,
+                });
             }
         }
         let state_total_bytes = align_up(st_cursor, 4096) as usize;
+        let snap_step_stride = align_up(snap_cursor, DATA_ALIGN) as usize;
 
         // Pack layers into contiguous statically-mapped rpcmem slabs
         let mut slabs = Vec::new();
@@ -230,8 +280,11 @@ impl Qwen35HexagonModel {
 
                 if !is_full {
                     let (conv_off, s_off) = layer_state_offs[l];
+                    let (snap_conv_off, snap_s_off) = layer_snap_offs[l];
                     d.state_conv_off = conv_off;
                     d.state_s_off = s_off;
+                    d.snap_conv_off = snap_conv_off;
+                    d.snap_s_off = snap_s_off;
                     d.qkv_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_qkv.weight"))?;
                     d.qkv_sc_off = d.qkv_qs_off + q4_g32_scales_offset(qkv_dim, cfg.hidden_size) as u32;
                     d.gate_dn_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_gate.weight"))?;
@@ -346,6 +399,8 @@ impl Qwen35HexagonModel {
                 rms_norm_eps: cfg.rms_norm_eps,
                 slab_dsp_va: dsp_va as u32,
                 state_dsp_va: 0,
+                snap_dsp_va: 0,
+                snap_step_stride: 0,
                 layers: descs,
             };
             slabs.push(Qwen35RpcSlab {
@@ -417,6 +472,8 @@ impl Qwen35HexagonModel {
             lm_head_dsp_va,
             lm_head_sc_off,
             state_total_bytes,
+            snap_step_stride,
+            restore_entries,
             final_norm,
             inv_freq,
         })
@@ -448,6 +505,9 @@ pub struct Qwen35HexagonSession {
     state_ptr: *mut u8,
     state_size: usize,
     state_dsp_va: u64,
+    snap_ptr: *mut u8,
+    snap_size: usize,
+    snap_dsp_va: u64,
     cpu_pool: CpuPool,
     h: Vec<f32>,
     h_out: Vec<f32>,
@@ -456,6 +516,11 @@ pub struct Qwen35HexagonSession {
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
+    verify_h_in: Vec<f32>,
+    verify_h_out: Vec<f32>,
+    verify_norm: Vec<f32>,
+    verify_aux: Vec<f32>,
+    logits_batch: Vec<f32>,
     pub logits: Vec<f32>,
 }
 
@@ -492,6 +557,9 @@ impl Qwen35HexagonSession {
             state_ptr,
             state_size,
             state_dsp_va,
+            snap_ptr: std::ptr::null_mut(),
+            snap_size: 0,
+            snap_dsp_va: 0,
             cpu_pool: CpuPool::new(n_thr),
             h: vec![0.0f32; hs],
             h_out: vec![0.0f32; hs],
@@ -500,6 +568,11 @@ impl Qwen35HexagonSession {
             act_q: vec![0i8; hs],
             act_sc: vec![0.0f32; hs / 32],
             act_sum: vec![0i32; hs / 32],
+            verify_h_in: Vec::new(),
+            verify_h_out: Vec::new(),
+            verify_norm: Vec::new(),
+            verify_aux: Vec::new(),
+            logits_batch: Vec::new(),
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -512,6 +585,281 @@ impl Qwen35HexagonSession {
             buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
         }];
         let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
+    }
+
+    #[inline]
+    pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        batch_len >= 1
+            && batch_len <= 4
+            && self.pos + batch_len <= self.max_ctx
+            && self.state_dsp_va != 0
+            && self.model.restore_entries.len() <= MAX_RESTORE_ENTRIES
+    }
+
+    fn ensure_verify_bufs(&mut self) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        let vocab = self.model.cfg.vocab_size;
+        if self.verify_h_in.len() < 4 * hs {
+            self.verify_h_in.resize(4 * hs, 0.0f32);
+            self.verify_h_out.resize(4 * hs, 0.0f32);
+            self.verify_norm.resize(4 * hs, 0.0f32);
+            self.verify_aux.resize(4 * 128, 0.0f32);
+            self.logits_batch.resize(4 * vocab, 0.0f32);
+        }
+        if self.snap_ptr.is_null() && self.model.snap_step_stride > 0 {
+            let snap_size = align_up((3 * self.model.snap_step_stride) as u64, 4096) as usize;
+            let ptr = self.model.rpc.alloc_rpcmem(snap_size)?;
+            let fd = match self.model.rpc.to_fd(ptr) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    self.model.rpc.free_rpcmem(ptr);
+                    return Err(e);
+                }
+            };
+            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: snap_size } }];
+            let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
+            match self.model.rpc.map_static(fd, ptr as u64, snap_size) {
+                Ok(rva) if rva != 0 && rva.saturating_add(snap_size as u64) <= u32::MAX as u64 => {
+                    self.snap_ptr = ptr;
+                    self.snap_size = snap_size;
+                    self.snap_dsp_va = rva;
+                }
+                Ok(rva) => {
+                    if rva != 0 {
+                        self.model.rpc.unmap_static(rva, snap_size);
+                    }
+                    self.model.rpc.free_rpcmem(ptr);
+                    return Err("failed to map Qwen3.5 DeltaNet snapshot buffer into 32-bit DSP VA".into());
+                }
+                Err(e) => {
+                    self.model.rpc.free_rpcmem(ptr);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched speculative verification for Qwen3.5 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
+    /// Captures per-step DeltaNet snapshots (`t = 0..B-2`) inside Method 12 while L2-hot so `commit_verify`
+    /// restores state in `< 0.8 ms` on 4 HVX threads (Method 18) with ZERO layer replay!
+    pub fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        let b = tokens.len();
+        if b < 1 || b > 4 {
+            return Err("Qwen35 forward_verify_batch expects 1..=4 tokens".into());
+        }
+        let pos0 = self.pos;
+        if pos0 + b > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        self.ensure_verify_bufs()?;
+
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+
+        for t in 0..b {
+            model.weights.lookup_row_f32(
+                "token_embd.weight",
+                tokens[t] as usize,
+                &mut self.verify_h_in[t * hs..(t + 1) * hs],
+            )?;
+            let pos_f = (pos0 + t) as f32;
+            let a = &mut self.verify_aux[t * 128..(t + 1) * 128];
+            for (i, &inv_f) in model.inv_freq.iter().enumerate() {
+                let ang = pos_f * inv_f;
+                a[i] = ang.cos();
+                a[64 + i] = ang.sin();
+            }
+        }
+
+        let mut dummy_in = 0u32;
+        let mut dummy_out = 0u32;
+        let mut stats = [0u64; 8];
+        for slab in &model.slabs {
+            let mut sd = slab.desc_template;
+            sd.pos = pos0 as u32;
+            sd.state_dsp_va = self.state_dsp_va as u32;
+            if b >= 2 && self.snap_dsp_va != 0 {
+                sd.snap_dsp_va = self.snap_dsp_va as u32;
+                sd.snap_step_stride = model.snap_step_stride as u32;
+            }
+
+            let (slab_arg_ptr, slab_arg_len) = if sd.slab_dsp_va != 0 {
+                ((&mut dummy_in as *mut u32).cast(), 4usize)
+            } else {
+                (slab.ptr.cast(), slab.size)
+            };
+            let (st_arg_ptr, st_arg_len) = if sd.state_dsp_va != 0 {
+                ((&mut dummy_out as *mut u32).cast(), 4usize)
+            } else {
+                (self.state_ptr.cast(), self.state_size)
+            };
+
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: slab_arg_ptr, n_len: slab_arg_len } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&sd as *const Qwen35SlabDesc as *mut Qwen35SlabDesc).cast(),
+                        n_len: std::mem::size_of::<Qwen35SlabDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.verify_aux.as_ptr() as *mut c_void,
+                        n_len: b * 128 * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.verify_h_in.as_ptr() as *mut c_void,
+                        n_len: b * hs * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.verify_h_out.as_mut_ptr().cast(),
+                        n_len: b * hs * 4,
+                    },
+                },
+                RemoteArg { buf: RemoteBuf { pv: st_arg_ptr, n_len: st_arg_len } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 12, 4, 3, &mut args)?;
+            self.verify_h_in[..b * hs].copy_from_slice(&self.verify_h_out[..b * hs]);
+        }
+
+        for t in 0..b {
+            rmsnorm(
+                &self.verify_h_in[t * hs..(t + 1) * hs],
+                &model.final_norm,
+                cfg.rms_norm_eps,
+                &mut self.verify_norm[t * hs..(t + 1) * hs],
+            );
+        }
+
+        if model.lm_head_dsp_va != 0 {
+            let mut dummy_mat = 0u32;
+            let params = [
+                vocab as u32,
+                hs as u32,
+                model.lm_head_sc_off,
+                b as u32,
+                model.lm_head_dsp_va as u32,
+                0u32,
+            ];
+            let mut lm_stats = [0u64; 4];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.verify_norm.as_ptr() as *mut c_void,
+                        n_len: b * hs * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: params.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&params),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.logits_batch.as_mut_ptr().cast(),
+                        n_len: b * vocab * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: lm_stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&lm_stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut args)?;
+        } else {
+            let lm_view = model.weights.matrix(&model.lm_head_name)?;
+            for t in 0..b {
+                let nt = &self.verify_norm[t * hs..(t + 1) * hs];
+                quantize_act_q8_g32(nt, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
+                gemv_view_pool(
+                    &self.cpu_pool,
+                    lm_view,
+                    nt,
+                    &self.act_q,
+                    &self.act_sc,
+                    &self.act_sum,
+                    &mut self.logits_batch[t * vocab..(t + 1) * vocab],
+                );
+            }
+        }
+
+        if out_logits.len() < b {
+            out_logits.resize_with(b, || vec![0.0f32; vocab]);
+        }
+        for t in 0..b {
+            if out_logits[t].len() != vocab {
+                out_logits[t].resize(vocab, 0.0f32);
+            }
+            out_logits[t].copy_from_slice(&self.logits_batch[t * vocab..(t + 1) * vocab]);
+        }
+
+        self.pos += b;
+        Ok(())
+    }
+
+    /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch`.
+    /// - When `keep_tokens == batch_len`: 0 ms NO-OP!
+    /// - When `keep_tokens < batch_len`: invokes DSP Method 18 (4-HVX parallel restore of snapshot
+    ///   `keep_tokens - 1` into `state_dsp_va` in `< 0.8 ms`, zero host cache flush!).
+    pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
+        let pos0 = self.pos - batch_len;
+        self.pos = pos0 + keep_tokens;
+        if keep_tokens == batch_len || self.model.restore_entries.is_empty() {
+            return Ok(());
+        }
+        if self.state_dsp_va == 0 || self.snap_dsp_va == 0 {
+            return Err("Qwen3.5 DeltaNet restore requires statically mapped DSP VA".into());
+        }
+        let slot_off = (keep_tokens - 1) * self.model.snap_step_stride;
+        let mut desc = Qwen35RestoreDesc {
+            state_dsp_va: self.state_dsp_va as u32,
+            snap_slot_dsp_va: (self.snap_dsp_va as u32) + slot_off as u32,
+            num_entries: self.model.restore_entries.len() as u32,
+            _pad: 0,
+            entries: [Qwen35RestoreEntry::default(); MAX_RESTORE_ENTRIES],
+        };
+        for (i, &e) in self.model.restore_entries.iter().enumerate() {
+            desc.entries[i] = e;
+        }
+        let mut stats = [0u64; 2];
+        let mut args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&desc as *const Qwen35RestoreDesc as *mut Qwen35RestoreDesc).cast(),
+                    n_len: std::mem::size_of::<Qwen35RestoreDesc>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: stats.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&stats),
+                },
+            },
+        ];
+        self.model.rpc.invoke(self.model.dsp_handle, 18, 1, 1, &mut args)?;
+        Ok(())
     }
 
     /// Batched 4-HVX INT8 `vrmpybusv` prefill (`B = 8` tokens per slab pass via DSP Method 12).
@@ -845,6 +1193,12 @@ impl Qwen35HexagonSession {
 
 impl Drop for Qwen35HexagonSession {
     fn drop(&mut self) {
+        if self.snap_dsp_va != 0 {
+            self.model.rpc.unmap_static(self.snap_dsp_va, self.snap_size);
+        }
+        if !self.snap_ptr.is_null() {
+            self.model.rpc.free_rpcmem(self.snap_ptr);
+        }
         if self.state_dsp_va != 0 {
             self.model.rpc.unmap_static(self.state_dsp_va, self.state_size);
         }
