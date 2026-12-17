@@ -1,0 +1,120 @@
+# `aegon` Benchmark Evolution Log
+
+Compact, append-only record of verified hardware benchmarks (`--temp 0`, zero proprietary vendor SDKs) across every milestone from Milestone 0 onward.
+Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (Adreno 750 Vulkan 1.3 + Hexagon v75 4× 128B HVX / 8 MB VTCM, SELinux Enforcing).
+
+---
+
+## 1. Micro-Kernel & Hardware Ceilings (S24 Ultra)
+
+| Commit | Date | Target | Kernel / Probe | Measured Result | Oracle `max_abs_diff` |
+| :--- | :--- | :--- | :--- | :---: | :---: |
+| `0580b85` | 2026-12-15 | S24 Ultra | Milestone 0 Probes (`adb` + retail APK sandbox) | VTCM `318.14 GB/s`, Adreno `55.6 GB/s` / `1.78 TF`, RPC `62 µs`, `1939 MHz`, ARM64 `i8mm` `1.49 TOPS` | — |
+| `1939794` | 2026-12-16 | Hexagon v75 | `Q4_G32` GEMV `[10240×2560]` (early 4-HVX) | `24.83–25.81 GB/s`, FastRPC overhead `1.8–3.0 ms/tok` | `0.000180` |
+| `8c702c3` | 2026-12-17 | Hexagon v75 | `Q4_G32` GEMV `[10240×2560]` (Deal-Then-Add + fixed `HAP_power` ABI) | **`25.71–26.54 GB/s`** (`0.556–0.573 ms`) | `0.000180` |
+| `8c702c3` | 2026-12-17 | Hexagon v75 | `B=32` `2×4` `Q4_G32` Prefill GEMM `[10240×2560]` / `[6144×1536]` | **`283.9 GOPS`** / **`235.0 GOPS`** | `0.000180–0.000213` |
+| `c2a060d` | 2026-12-17 | Hexagon v75 | Pure-HVX `Q2_G32` GEMV `[512×2048]` | **`20.26 GB/s`** (`0.016 ms`) | `0.000258` |
+| `c2a060d` | 2026-12-17 | Hexagon v75 | Zero-Shuffle FP16 `Vhf` GQA Attn (`L=1024`, 5 shapes + ring wrap) | **`0.081–0.331 ms`** (`12.4–13.5 GB/s`) | `0.000066–0.000286` |
+| `c84cff2` | 2026-12-17 | Hexagon v75 | SpecVerify single-pass `Q4_G32` GEMM (`B=2, 3, 4` × `cols=256..12288`) | `e4b-2560`: `0.126 / 0.139 / 0.132 ms` (18/18 pass, 0 OOB) | `0.000132–0.001004` |
+| *Phase 2* | 2026-12-17 | Adreno 750 | `aegon-probe` ExternalMem (`VK_EXT_external_memory_dma_buf`) | `fd=true`, `dma_buf=false`, `ahb=true`, `host=false` | — |
+| *Phase 2* | 2026-12-17 | Hexagon v75 | Pure-HVX `Q3_G32` GEMV (`B=1`, 7 shapes `cols=1536..12288`) | **`28.32–31.45 GB/s`** (`0.432 ms` vs `0.559 ms` Q4 on `[2560×10240]`) | `0.000147–0.000498` |
+| *Phase 2* | 2026-12-17 | Hexagon v75 | Pure-HVX `Q3_G32` Batched GEMM (`B=32`, `[2560×10240]` / `[1536×12288]`) | **`275.5 GOPS`** / **`240.6 GOPS`** (35/35 pass, 0 OOB) | `0.000211–0.000604` |
+| *Phase 2* | 2026-12-17 | RTX 3090 Vk | `vk_q3g32_gemv` / `vk_q3g32_gemv_glu` / `vk_q3g32_gemm_dp4a_tiled` | All 3 SPIR-V shaders live-verified (`B=1..37`, `cols=1536..2560`) | `2.32e-6–5.29e-5` |
+
+---
+
+## 2. Per-Model Evolution Over Time (S24 Ultra, `--temp 0`)
+
+### A. `Gemma 4 E2B` (`35L` SWA+Full + Double-Wide MLP + PLE; `3.11 GB` GGUF → `2.43 GB` Q4 `.aegon` → `2.27 GB` `q3_m` `.aegon`)
+
+| Commit | Date | Milestone / Change | Backend | Format | Load | Prefill (tok/s) | Decode (tok/s) | Spec Decode | Quality / Notes |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `e5a0f51` | 2026-12-16 | Initial E2B double-wide MLP support | Hexagon v75 | `.aegon` Q4 | `1.81 s` | `13.88` | `3.59` | — | Pre-`soa_1536` baseline |
+| `3b372fd` | 2026-12-16 | Zero-spill `soa_1536` HVX + 32×32 DP4A Vk | Hexagon v75 | `.aegon` Q4 | `1.38 s` | `35.42` | `10.02` | — | **2.79×** HVX decode jump |
+| `3b372fd` | 2026-12-16 | 32×32 Tiled DP4A + `Q8_G32` KV | Adreno 750 | `.aegon` Q4 | `2.97 s` | `247.63` | `19.73` | — | 100% exact JSON |
+| `4b6955a` | 2026-12-16 | `BK=64` DP4A + 2D-batched attn + fused GLU | Adreno 750 | `.aegon` Q4 | `2.02 s` | `310.6–315.3` | `21.74` | — | Flat 315 tok/s to 1K+ |
+| `2f200eb` | 2026-12-16 | Low-LDS `BK=64` DP4A `B=128` + fused norm/PLE barriers | Adreno 750 | `.aegon` Q4 | `2.02 s` | **`600.9–626.0`** | **`22.49–22.76`** | — | Matches OpenCL GPU (`617–715`) zero-SDK; exact `ORION-9472` |
+| `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` + Method 13 | Hexagon v75 | `.aegon` Q4 | `0.55 s` | `117.34` (`111.8` @ 1.2K) | `13.67` (`11.11` @ 1.2K) | — | **3.31×** prefill; exact `ORION-9472` |
+| `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | `.aegon` Q4 | `0.61 s` | **`117.0–137.57`** | **`13.61–13.67`** (`12.93` @ 1.26K) | — | **+23%** 1.26K prefill, **+16.4%** 1.26K decode; exact `ORION-9472` |
+| `c84cff2` | 2026-12-17 | HVX Phase #1: Adaptive Speculative (`B=2..4` + 1× `lm_head`) | Hexagon v75 | `.aegon` Q4 | `0.44 s` | **`150.48`** | `14.05` (`SPEC=0`) | **`26.56`** (**1.89×**) | **100% char-identical** `--temp 0` grounded; beats non-spec Vulkan! |
+
+---
+
+### B. `Qwen3.5-2B` (`24L` 3:1 DeltaNet + GQA; `1.28 GB` GGUF → `1.00 GB` Q4 `.aegon` → `0.91 GB` `q3_m` `.aegon`)
+
+| Commit | Date | Milestone / Change | Backend | Format | Load | Prefill (tok/s) | Decode (tok/s) | Spec Decode | Quality / Notes |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `1939794` | 2026-12-16 | Milestone 1B: First ARM64 CPU + Hexagon v75 | ARM64 CPU | GGUF | — | — | `5.48` | — | Reference oracle (`adb shell`) |
+| `1939794` | 2026-12-16 | Milestone 1B: Initial Hexagon v75 DeltaNet + GQA | Hexagon v75 | GGUF | — | `16.14` | `12.43` | — | 1-token prefill |
+| `9cfc19b` | 2026-12-16 | Milestone 2: Initial Adreno 750 Vulkan 1.1 | Adreno 750 | GGUF | — | `29.27` | `26.89` | — | 128 MiB SSBO compliant |
+| `1bb4f86` | 2026-12-16 | Batched prefill (`B=8` HVX Method 12 / Vk FP32) | Hexagon v75 | GGUF | — | `32.43` | `14.45–15.38` | — | **2.01×** HVX prefill |
+| `1bb4f86` | 2026-12-16 | Adreno compute tuning + initial Vulkan spec | Adreno 750 | GGUF | — | `52.2–56.7` | `28.19` | `35.16` | — |
+| `9a373cb` | 2026-12-16 | Hardware INT8 DP4A + live `Q8_G32` KV (`32K`) | Adreno 750 | GGUF | — | `103.12` | `28.2–32.1` | `35.16` | `32,768` ctx verified |
+| `14154f3` | 2026-12-16 | Adaptive Speculative Gating + DP4A Verify (M4) | Adreno 750 | GGUF | — | `103.12` | `18.74` (grounded base) | **`45.44`** (**2.42×**) | 100% bit-exact grounded |
+| `e5a0f51` | 2026-12-16 | 32×32 Tiled DP4A + `.aegon` v1 + `VkPipelineCache` | Adreno 750 | `.aegon` Q4 | `1.54 s` | `131.25` | `31.4–36.4` | **`45.44`** | `5.7–9.3 s → 1.54 s` load |
+| `2f200eb` | 2026-12-16 | Low-LDS `BK=64` DP4A `B=128` + batched DeltaNet | Adreno 750 | `.aegon` Q4 | `1.54 s` | **`239.50`** | **`33.96–36.4`** | **`45.44`** | **1.78×** Vk prefill jump |
+| `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` + read-only DN | Hexagon v75 | `.aegon` Q4 | `0.38 s` | `76.23` (`68.93` @ 1.4K) | `18.55` (`16.65` @ 1.4K) | — | **2.35×** prefill; exact `ORION-9472` |
+| `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | `.aegon` Q4 | `0.49 s` | **`75.80`** (**`75.69`** @ 1.4K) | **`18.48–18.55`** (`17.34` @ 1.4K) | — | Flat prefill 24 → 1,402 tok; exact `ORION-9472` |
+| `c84cff2` | 2026-12-17 | HVX Phase #1: Adaptive Speculative + Method 18 DN restore | Hexagon v75 | `.aegon` Q4 | `0.32 s` | **`77.26`** | `18.20` (`SPEC=0`) | **`29.29`** (**1.61×**) | **100% char-identical** `--temp 0` grounded |
+
+---
+
+### C. `Gemma 4 E4B` (`42L` SWA+Full + PLE + KV-Share; `4.98 GB` GGUF → `3.92 GB` Q4 `.aegon` → `3.56 GB` `q3_m` / `3.50 GB` `q3_s`)
+
+| Commit | Date | Milestone / Change | Backend | Format | Load | Prefill (tok/s) | Decode (tok/s) | Spec Decode | Quality / Notes |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `0580b85` | 2026-12-16 | Milestone 1: First ARM64 CPU + Hexagon v75 | ARM64 CPU | GGUF | `0.37 s` | `4.03` | `4.42` | — | Reference oracle (`adb shell`) |
+| `0580b85` | 2026-12-16 | Milestone 1: Initial 6-slab Hexagon v75 | Hexagon v75 | GGUF | — | `8.44` | `5.14` (`4.61` steady) | — | First zero-SDK Hexagon run |
+| `1939794` | 2026-12-16 | Milestone 1B: Hexagon `lm_head` offload | Hexagon v75 | GGUF | — | `10.24` | `5.86–6.45` | — | `25.81 GB/s` `lm_head` |
+| `9cfc19b` | 2026-12-16 | Milestone 2: Initial Adreno 750 Vulkan 1.1 | Adreno 750 | GGUF | — | `20.60` | `11.36` | — | 128 MiB SSBO compliant |
+| `1bb4f86` | 2026-12-16 | Adreno compute tuning | Adreno 750 | GGUF | — | `36.43` | `11.83–13.87` | — | — |
+| `9a373cb` | 2026-12-16 | Hardware INT8 DP4A + live `Q8_G32` KV (`8K`) | Adreno 750 | GGUF | — | `75.29` | `11.40–13.87` | — | `8,192` ctx verified |
+| `9c3085b` | 2026-12-16 | Adaptive Speculative + DP4A Verify (M4) | Adreno 750 | GGUF | — | `75.29` | `11.19` (grounded base) | **`20.74`** (**1.85×**) | 100% bit-exact grounded |
+| `e5a0f51` | 2026-12-16 | 32×32 Tiled DP4A + `.aegon` v1 | Adreno 750 | `.aegon` Q4 | `6.51 s` | `91.25` | `11.8–14.0` | **`20.74`** | `11.2–14.6 s → 6.51 s` load |
+| `2f200eb` | 2026-12-16 | Low-LDS `BK=64` DP4A `B=128` + fused norm/PLE barriers | Adreno 750 | `.aegon` Q4 | `6.51 s` | **`216.29`** | **`11.8–14.0`** | **`20.74`** | **2.20×** Vk prefill jump |
+| `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` + Method 13 | Hexagon v75 | `.aegon` Q4 | `3.68 s` | `44.87` (`39.26` @ 1.26K) | `7.10` (`6.11` @ 1.26K) | — | **4.38×** prefill; exact `ORION-9472` |
+| `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | `.aegon` Q4 | `0.96 s` | **`43.87–47.43`** | **`6.99–7.10`** (`6.61` @ 1.26K) | — | **4.63×** prefill @ 1.26K; exact `ORION-9472` |
+| `c84cff2` | 2026-12-17 | HVX Phase #1: Adaptive Speculative (`B=2..4` + 1× `lm_head`) | Hexagon v75 | `.aegon` Q4 | `1.57 s` | **`48.36`** | `6.94` (`SPEC=0`) | **`16.66`** (**2.40×**) | **100% char-identical** `--temp 0` grounded; beats non-spec Vulkan! |
+
+---
+
+### D. `Qwen3.5-4B` (`32L` 3:1 DeltaNet + GQA; `2.74 GB` GGUF → `1.99 GB` `q3_m` `.aegon`)
+
+| Commit | Date | Milestone / Change | Backend | Format | Load | Prefill (tok/s) | Decode (tok/s) | Spec Decode | Quality / Notes |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| `1939794` | 2026-12-16 | Milestone 1B: First ARM64 CPU + Hexagon v75 | ARM64 CPU | GGUF | — | — | `3.76` | — | Reference oracle (`adb shell`) |
+| `1939794` | 2026-12-16 | Milestone 1B: Initial Hexagon v75 | Hexagon v75 | GGUF | — | `7.49` | `6.55` | — | 1-token prefill |
+| `9cfc19b` | 2026-12-16 | Milestone 2: Initial Adreno 750 Vulkan 1.1 | Adreno 750 | GGUF | — | `10.67` | `14.38` | — | — |
+| `1bb4f86` | 2026-12-16 | Batched prefill (`B=8` HVX / Vk FP32) | Hexagon v75 | GGUF | — | `14.35` | `6.57–6.71` | — | **1.92×** HVX prefill |
+| `1bb4f86` | 2026-12-16 | Adreno compute tuning | Adreno 750 | GGUF | — | `24.22` | `15.91` | — | — |
+| `9a373cb` | 2026-12-16 | Hardware INT8 DP4A + `Q8_G32` KV (`32K`) | Adreno 750 | GGUF | — | `50.63` | `15.98` | — | `32,768` ctx verified |
+| `9c3085b` | 2026-12-16 | Adaptive Speculative Gating (prose check) | Adreno 750 | GGUF | — | `50.63` | `15.98–17.23` | `17.23` | Eliminated `-20%` ungated prose penalty |
+| `e5a0f51` | 2026-12-16 | 32×32 Tiled DP4A | Adreno 750 | GGUF | — | `63.83` | `15.6–17.2` | — | — |
+| `2f200eb` | 2026-12-16 | Low-LDS `BK=64` DP4A `B=128` + batched DeltaNet | Adreno 750 | GGUF | — | **`99.05`** | **`15.6–17.2`** | — | **1.55×** Vk prefill jump |
+| `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` | Hexagon v75 | GGUF | `8.20 s` | `35.36` (`28.60` @ 1.4K) | `8.36` (`7.27` @ 1.4K) | — | **2.46×** prefill; exact `ORION-9472` |
+| `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | GGUF | `9.59 s` | **`34.28`** (**`32.36`** @ 1.4K) | **`8.25–8.36`** (`7.89` @ 1.4K) | — | **+13.1%** 1.4K prefill, **+8.5%** 1.4K decode; exact `ORION-9472` |
+
+---
+
+### E. `Qwen4-35B-A3B` (+20B Engram, `40L` 256×Top-8 MoE; `26.10 GB` Split-GGUF → `21.67 GB` `.aegon` `Q2_G32`)
+
+| Commit | Date | Milestone / Change | Backend | Format | Load | Prefill (tok/s) | Decode (tok/s) | Notes |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| `3415a80` | 2026-12-16 | Initial S24 Ultra live MoE (12 GB phone) | Hexagon v75 | GGUF Q2K | `~7.5 s` | `0.77` | `0.90` | Initial LRU cache |
+| `3415a80` | 2026-12-16 | Initial S24 Ultra live MoE (12 GB phone) | Adreno 750 | GGUF Q2K | `~7.5 s` | `1.53–1.81` | `2.58` | Parallel 8-expert batched MoE |
+| `14c3008` | 2026-12-16 | 4-row 16-lane `subgroupShuffleXor` Q2K/Q4K | Hexagon v75 | GGUF Q2K | `7.0 s` | `1.05` | `1.38` | 8 MB VTCM |
+| `14c3008` | 2026-12-16 | 4-row 16-lane `subgroupShuffleXor` Q2K/Q4K | Adreno 750 | GGUF Q2K | `7.0 s` | `3.68` | `4.30` | 1.55 GB LRU |
+| `e5a0f51` | 2026-12-16 | `.aegon` v1 contiguous `Q2_G32` (1 UFS seek vs 3) | Adreno 750 | `.aegon` Q2 | `3.50 s` | `4.28` | `4.53` | 1,666-slot LRU (+30.8% capacity) |
+| `ab9b3c4` | 2026-12-16 | Async GPU+UFS overlap + fused `Q2_G32` GLU + `mode=5` HC | Adreno 750 | `.aegon` Q2 | `3.43 s` | **`4.86`** | **`5.09–5.23`** | Host RTX 3090: `20.62 tok/s` |
+| `8c702c3` | 2026-12-17 | HVX Wave 1: Pure-HVX `Q2_G32` + 4T router/HC/UFS | Hexagon v75 | `.aegon` Q2 | `2.11 s` | `3.24` | `3.98` | **3.09×** prefill / **2.88×** decode vs baseline |
+| `c2a060d` | 2026-12-17 | HVX Wave 2: Async DSP+UFS + `B=16` Grouped MoE + 2,168 LRU | Hexagon v75 | `.aegon` Q2 | **`1.70 s`** | **`5.19–5.35`** | **`4.04`** | **5.10×** prefill (**beats Vulkan `4.86`!**); exact `ORION-9472` @ 230 |
+
+---
+
+## 3. External Reference Anchors
+
+| Reference | Hardware / Stack | Prefill | Decode | Notes |
+| :--- | :--- | :---: | :---: | :--- |
+| Murmur Chat — `Gemma 4 E2B` (QNN 2.52 NPU) | S24 Ultra, LiteRT-LM 0.20.1 + closed QNN HMX | `1,118–6,176` | `42–51` | SM8650-only AOT `.litertlm` (`2.30 GB`) |
+| Murmur Chat — `Gemma 4 E2B` (OpenCL GPU) | S24 Ultra, LiteRT-LM 0.20.1 OpenCL FP16 | `617–715` | `22–33` | 2/12 number-copying misses |
+| North Star — `Qwen4-35B-A3B` (`@redp314`) | Z Fold 8 Hexagon v81 NPU (`2.39 bpw` trunk) | `up to 675` | `29–35` (`38.5–51.7` MTP) | 8 MB VTCM, 64K–128K ctx |

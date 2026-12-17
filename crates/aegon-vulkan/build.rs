@@ -89,6 +89,8 @@ fn main() {
         "vk_q4k_gemv",
         "vk_q2g32_gemv",
         "vk_q2g32_gemv_glu",
+        "vk_q3g32_gemv",
+        "vk_q3g32_gemv_glu",
         "vk_f32_gemv",
         "vk_rmsnorm",
         "vk_rmsnorm_fuse",
@@ -147,7 +149,11 @@ fn main() {
     }
 
     // Build SPIR-V 1.6 hardware INT8 DP4A shaders (OpSDotAccSat)
-    for name in ["vk_q4_gemm_dp4a", "vk_q4_gemm_dp4a_tiled"] {
+    for name in [
+        "vk_q4_gemm_dp4a",
+        "vk_q4_gemm_dp4a_tiled",
+        "vk_q3g32_gemm_dp4a_tiled",
+    ] {
         let dp4a_src = shader_dir.join(format!("{name}.comp"));
         let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));
         let dp4a_asm_path = out_dir.join(format!("{name}.spvasm"));

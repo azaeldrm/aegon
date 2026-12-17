@@ -2,7 +2,9 @@
 
 use aegon_core::gguf::GgmlType;
 use aegon_core::gguf_quant::dot_gguf_row;
-use aegon_core::quant::{f16_to_f32, q4_g32_scales_offset, q4_row_stride_bytes};
+use aegon_core::quant::{
+    f16_to_f32, q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, q4_row_stride_bytes,
+};
 use aegon_core::weights::TensorView;
 use crate::pool::CpuPool;
 
@@ -337,7 +339,132 @@ fn gemv_gguf_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
     }
 }
 
-/// Unified multi-threaded GEMV over either `.aegon` (`Q4_G32`) or native `.gguf` (`Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`/`BF16`/`F32`).
+/// Inner dot product for one `Q3_G32` row (`lo2_row`: `cols/4` bytes, `hi1_row`: `cols/8` bytes,
+/// `scales_bytes`: `cols/32` f16 LE bytes) against quantized activation (`xq`: `cols` i8,
+/// `xsc`: `cols/32` f32, `xsum`: `cols/32` i32).
+#[inline]
+pub fn dot_q3_g32_row(
+    lo2_row: &[u8],
+    hi1_row: &[u8],
+    scales_bytes: &[u8],
+    xq: &[i8],
+    xsc: &[f32],
+    xsum: &[i32],
+) -> f32 {
+    let n_groups = xsc.len();
+    let mut acc = 0.0f32;
+    for g in 0..n_groups {
+        let wsc = f16_to_f32(u16::from_le_bytes([
+            scales_bytes[g * 2],
+            scales_bytes[g * 2 + 1],
+        ]));
+        let lo2 = &lo2_row[g * 8..(g + 1) * 8];
+        let hi1 = &hi1_row[g * 4..(g + 1) * 4];
+        let xg = &xq[g * 32..(g + 1) * 32];
+        let mut dot_u3 = 0i32;
+        for k in 0..4 {
+            let hb = hi1[k];
+            let lo_nib = hb & 0x0f;
+            let hi_nib = hb >> 4;
+
+            let e = 2 * k;
+            let lb_e = lo2[e];
+            let u0 = ((lb_e & 3) | ((lo_nib & 1) << 2)) as i32;
+            let u1 = (((lb_e >> 2) & 3) | (((lo_nib >> 1) & 1) << 2)) as i32;
+            let u2 = (((lb_e >> 4) & 3) | (((lo_nib >> 2) & 1) << 2)) as i32;
+            let u3 = (((lb_e >> 6) & 3) | (((lo_nib >> 3) & 1) << 2)) as i32;
+            dot_u3 += u0 * (xg[e] as i32)
+                + u1 * (xg[e + 8] as i32)
+                + u2 * (xg[e + 16] as i32)
+                + u3 * (xg[e + 24] as i32);
+
+            let o = 2 * k + 1;
+            let lb_o = lo2[o];
+            let v0 = ((lb_o & 3) | ((hi_nib & 1) << 2)) as i32;
+            let v1 = (((lb_o >> 2) & 3) | (((hi_nib >> 1) & 1) << 2)) as i32;
+            let v2 = (((lb_o >> 4) & 3) | (((hi_nib >> 2) & 1) << 2)) as i32;
+            let v3 = (((lb_o >> 6) & 3) | (((hi_nib >> 3) & 1) << 2)) as i32;
+            dot_u3 += v0 * (xg[o] as i32)
+                + v1 * (xg[o + 8] as i32)
+                + v2 * (xg[o + 16] as i32)
+                + v3 * (xg[o + 24] as i32);
+        }
+        acc += (dot_u3 as f32 - 3.5 * xsum[g] as f32) * (wsc * xsc[g]);
+    }
+    acc
+}
+
+struct GemvQ3SoaCtx {
+    lo2_ptr: *const u8,
+    hi1_ptr: *const u8,
+    sc_ptr: *const u8,
+    xq_ptr: *const i8,
+    xsc_ptr: *const f32,
+    xsum_ptr: *const i32,
+    out_ptr: *mut f32,
+    rows: usize,
+    cols: usize,
+    lo2_stride: usize,
+    hi1_stride: usize,
+    s_stride: usize,
+}
+
+fn gemv_q3_soa_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+    let c = unsafe { &*(ctx_ptr as *const GemvQ3SoaCtx) };
+    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let r0 = tid * chunk;
+    let r1 = (r0 + chunk).min(c.rows);
+    if r0 >= r1 {
+        return;
+    }
+    let n_groups = c.cols / 32;
+    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr, c.cols) };
+    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr, n_groups) };
+    let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr, n_groups) };
+    for r in r0..r1 {
+        let lo2_row = unsafe { std::slice::from_raw_parts(c.lo2_ptr.add(r * c.lo2_stride), c.lo2_stride) };
+        let hi1_row = unsafe { std::slice::from_raw_parts(c.hi1_ptr.add(r * c.hi1_stride), c.hi1_stride) };
+        let sc_row = unsafe { std::slice::from_raw_parts(c.sc_ptr.add(r * c.s_stride), c.s_stride) };
+        let val = dot_q3_g32_row(lo2_row, hi1_row, sc_row, xq, xsc, xsum);
+        unsafe { *c.out_ptr.add(r) = val };
+    }
+}
+
+/// Multi-threaded `Q3_G32` 3-plane SoA GEMV using a persistent `CpuPool`.
+pub fn q3_g32_gemv_pool(
+    pool: &CpuPool,
+    mat_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    xq: &[i8],
+    xsc: &[f32],
+    xsum: &[i32],
+    out: &mut [f32],
+) {
+    let hi1_off = q3_g32_hi1_offset(rows, cols);
+    let scales_off = q3_g32_scales_offset(rows, cols);
+    let ctx = GemvQ3SoaCtx {
+        lo2_ptr: mat_bytes.as_ptr(),
+        hi1_ptr: unsafe { mat_bytes.as_ptr().add(hi1_off) },
+        sc_ptr: unsafe { mat_bytes.as_ptr().add(scales_off) },
+        xq_ptr: xq.as_ptr(),
+        xsc_ptr: xsc.as_ptr(),
+        xsum_ptr: xsum.as_ptr(),
+        out_ptr: out.as_mut_ptr(),
+        rows,
+        cols,
+        lo2_stride: cols / 4,
+        hi1_stride: cols / 8,
+        s_stride: (cols / 32) * 2,
+    };
+    if pool.num_threads() <= 1 || rows < 64 {
+        gemv_q3_soa_worker(0, 1, (&ctx as *const GemvQ3SoaCtx) as usize);
+    } else {
+        pool.dispatch(&ctx, gemv_q3_soa_worker);
+    }
+}
+
+/// Unified multi-threaded GEMV over `.aegon` (`Q4_G32`, `Q3_G32`) or native `.gguf` (`Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`/`BF16`/`F32`).
 pub fn gemv_view_pool(
     pool: &CpuPool,
     view: TensorView<'_>,
@@ -353,6 +480,9 @@ pub fn gemv_view_pool(
         }
         TensorView::AegonQ4RowPacked { bytes, rows, cols } => {
             q4_rowpacked_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
+        }
+        TensorView::AegonQ3Soa { bytes, rows, cols } => {
+            q3_g32_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
         }
         TensorView::Gguf { ggml_type, bytes, rows, cols } => {
             let row_stride = ggml_type.row_bytes(cols).expect("valid gguf row stride");
@@ -467,4 +597,61 @@ pub fn q4_rowpacked_gemv_mt(
             });
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegon_core::quant::{dequantize_row_q3_g32_bytes, quantize_act_q8_g32, quantize_matrix_q3_g32};
+
+    #[test]
+    fn q3_g32_gemv_pool_matches_dequant_ref() {
+        let rows = 128;
+        let cols = 512;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i as f32 * 0.113).sin()) + 0.5 * ((i as f32 * 0.271).cos())) * 0.35)
+            .collect();
+        let x: Vec<f32> = (0..cols)
+            .map(|i| ((i as f32 * 0.193).cos()) * 1.15)
+            .collect();
+
+        let mat = quantize_matrix_q3_g32(&w, rows, cols);
+        let hi1_off = q3_g32_hi1_offset(rows, cols);
+        let sc_off = q3_g32_scales_offset(rows, cols);
+        let n_groups = cols / 32;
+        let mut xq = vec![0i8; cols];
+        let mut xsc = vec![0.0f32; n_groups];
+        let mut xsum = vec![0i32; n_groups];
+        quantize_act_q8_g32(&x, &mut xq, &mut xsc, &mut xsum);
+
+        let pool = CpuPool::new(4);
+        let mut out_pool = vec![0.0f32; rows];
+        let view = TensorView::AegonQ3Soa {
+            bytes: &mat,
+            rows,
+            cols,
+        };
+        gemv_view_pool(&pool, view, &x, &xq, &xsc, &xsum, &mut out_pool);
+
+        let mut w_deq = vec![0.0f32; cols];
+        for r in 0..rows {
+            dequantize_row_q3_g32_bytes(
+                &mat[r * (cols / 4)..(r + 1) * (cols / 4)],
+                &mat[hi1_off + r * (cols / 8)..hi1_off + (r + 1) * (cols / 8)],
+                &mat[sc_off + r * n_groups * 2..sc_off + (r + 1) * n_groups * 2],
+                &mut w_deq,
+            );
+            let mut ref_val = 0.0f32;
+            for g in 0..n_groups {
+                for j in 0..32 {
+                    ref_val += w_deq[g * 32 + j] * (xq[g * 32 + j] as f32 * xsc[g]);
+                }
+            }
+            assert!(
+                (out_pool[r] - ref_val).abs() < 1e-3,
+                "row {r}: got {} expected {ref_val}",
+                out_pool[r]
+            );
+        }
+    }
 }

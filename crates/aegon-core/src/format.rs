@@ -48,6 +48,11 @@ pub enum DType {
     Q4G32 = 4,
     /// Group-32 symmetric 2.5 bpw SoA: qs [rows, cols/4] u8 followed by 128B-aligned scales f16.
     Q2G32 = 5,
+    /// Group-32 symmetric 3.5 bpw 3-plane SoA:
+    /// - lo2 [rows, cols/4] u8 (128B aligned)
+    /// - hi1 [rows, cols/8] u8 nibble-paired (128B aligned)
+    /// - scales [rows, cols/32] f16 LE (128B aligned)
+    Q3G32 = 6,
 }
 
 impl DType {
@@ -59,6 +64,7 @@ impl DType {
             3 => Ok(Self::Q8G32),
             4 => Ok(Self::Q4G32),
             5 => Ok(Self::Q2G32),
+            6 => Ok(Self::Q3G32),
             _ => Err(format!("unknown DType {v}")),
         }
     }

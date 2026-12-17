@@ -662,6 +662,14 @@ fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Resul
         out,
         "  Extensions: float16_int8={has_f16i8} 8bit_storage={has_8bit} 16bit_storage={has_16bit} int_dot_prod={has_idp} coop_matrix={has_coop}"
     );
+    let has_ext_mem_fd = has_ext("VK_KHR_external_memory_fd");
+    let has_ext_mem_dmabuf = has_ext("VK_EXT_external_memory_dma_buf");
+    let has_ext_mem_ahb = has_ext("VK_ANDROID_external_memory_android_hardware_buffer");
+    let has_ext_mem_host = has_ext("VK_EXT_external_memory_host");
+    let _ = writeln!(
+        out,
+        "  ExternalMem: VK_KHR_external_memory_fd={has_ext_mem_fd} VK_EXT_external_memory_dma_buf={has_ext_mem_dmabuf} VK_ANDROID_external_memory_android_hardware_buffer={has_ext_mem_ahb} VK_EXT_external_memory_host={has_ext_mem_host}"
+    );
 
     // Query features chain
     let mut f_coop = VkPhysicalDeviceCooperativeMatrixFeaturesKHR {

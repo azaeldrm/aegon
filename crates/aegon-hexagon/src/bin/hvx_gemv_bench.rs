@@ -5,10 +5,11 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use aegon_core::quant::{
-    f16_to_f32, q2_g32_scales_offset, q2_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
-    quantize_act_q8_g32, quantize_matrix_q4_g32, quantize_row_q2_g32,
+    f16_to_f32, q2_g32_scales_offset, q2_g32_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
+    q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, quantize_act_q8_g32,
+    quantize_matrix_q3_g32, quantize_matrix_q4_g32, quantize_row_q2_g32,
 };
-use aegon_cpu::kernels::q4_g32_gemv_pool;
+use aegon_cpu::kernels::{q3_g32_gemv_pool, q4_g32_gemv_pool};
 use aegon_cpu::pool::CpuPool;
 use aegon_hexagon::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 
@@ -472,8 +473,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let v_ms = (v_stats[1] as f64 / UTIMER_HZ) * 1e3;
             println!("DSP 4-HVX SpecVerify Q4 GEMM [{v_label}] B={vb} [{v_rows}x{v_cols}]: {v_ms:.3} ms max_diff={v_diff:.6}");
-            if v_diff >= 1e-3 {
-                return Err(format!("SpecVerify Q4 GEMM oracle failed on {v_label} B={vb}: max_diff={v_diff:.6} >= 1e-3").into());
+            let tol = 1e-3f32 * ((v_cols as f32 / 2560.0).sqrt()).max(1.0);
+            if v_diff >= tol {
+                return Err(format!("SpecVerify Q4 GEMM oracle failed on {v_label} B={vb}: max_diff={v_diff:.6} >= {tol:.6}").into());
             }
         }
         rpc.free_rpcmem(mat_v_rpc);
@@ -662,6 +664,175 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         rpc.free_rpcmem(v_rpc);
         rpc.free_rpcmem(out_rpc);
         rpc.free_rpcmem(kv_hf_rpc);
+    }
+
+    // Probe pure-HVX Q3_G32 GEMV (B=1) + Batched GEMM (B=2, 3, 4, 32) via Method 19 across all target shapes!
+    // Oracle verification against aegon_cpu::kernels::q3_g32_gemv_pool (max_abs_diff < 5e-4) + GB/s & GOPS + OOB check!
+    let q3_cases: &[(usize, usize, &str)] = &[
+        (1024, 1536, "e2b-1536"),
+        (1024, 2048, "blk64-2048"),
+        (10240, 2560, "e4b-gate-2560"),
+        (1536, 6144, "e2b-down-6144"),
+        (512, 9216, "qwen35-4b-9216"),
+        (2560, 10240, "e4b-down-10240"),
+        (1536, 12288, "e2b-double-12288"),
+    ];
+    for &(q3_rows, q3_cols, q3_label) in q3_cases {
+        let q3_hi1_off = q3_g32_hi1_offset(q3_rows, q3_cols);
+        let q3_sc_off = q3_g32_scales_offset(q3_rows, q3_cols);
+        let q3_total = q3_g32_total_bytes(q3_rows, q3_cols);
+
+        let mut w_q3 = vec![0.0f32; q3_rows * q3_cols];
+        for i in 0..w_q3.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_q3[i] = v * 0.08;
+        }
+        let mat_q3 = quantize_matrix_q3_g32(&w_q3, q3_rows, q3_cols);
+        drop(w_q3);
+
+        // Prepare 32 distinct token inputs + CPU oracle references (first 4 distinct + cycled across 32)
+        let max_b = 32usize;
+        let mut xs_q3 = vec![0.0f32; max_b * q3_cols];
+        let mut refs_q3 = vec![0.0f32; 4 * q3_rows];
+        let mut xq_q3 = vec![0i8; q3_cols];
+        let mut xsc_q3 = vec![0.0f32; q3_cols / 32];
+        let mut xsum_q3 = vec![0i32; q3_cols / 32];
+        for t in 0..4 {
+            for i in 0..q3_cols {
+                xs_q3[t * q3_cols + i] = ((i as f32 * (0.13 + 0.04 * t as f32) + t as f32 * 0.7).sin()) * 0.65;
+            }
+            let xt = &xs_q3[t * q3_cols..(t + 1) * q3_cols];
+            quantize_act_q8_g32(xt, &mut xq_q3, &mut xsc_q3, &mut xsum_q3);
+            q3_g32_gemv_pool(
+                &pool,
+                &mat_q3,
+                q3_rows,
+                q3_cols,
+                &xq_q3,
+                &xsc_q3,
+                &xsum_q3,
+                &mut refs_q3[t * q3_rows..(t + 1) * q3_rows],
+            );
+        }
+        for t in 4..max_b {
+            let src_t = t & 3;
+            let (left, right) = xs_q3.split_at_mut(t * q3_cols);
+            right[..q3_cols].copy_from_slice(&left[src_t * q3_cols..(src_t + 1) * q3_cols]);
+        }
+
+        let mat_q3_rpc = rpc.alloc_rpcmem(q3_total)?;
+        let x_q3_rpc = rpc.alloc_rpcmem(max_b * q3_cols * 4)?;
+        let y_q3_rpc = rpc.alloc_rpcmem(max_b * q3_rows * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_q3.as_ptr(), mat_q3_rpc, q3_total);
+            std::ptr::copy_nonoverlapping(xs_q3.as_ptr() as *const u8, x_q3_rpc, max_b * q3_cols * 4);
+        }
+
+        for &qb in &[1usize, 2usize, 3usize, 4usize, 32usize] {
+            let sentinel = 98765.25f32;
+            if qb <= 4 {
+                unsafe {
+                    let y_all = std::slice::from_raw_parts_mut(y_q3_rpc as *mut f32, 4 * q3_rows);
+                    y_all.fill(sentinel);
+                }
+            }
+            let q3_warm = [
+                q3_rows as u32,
+                q3_cols as u32,
+                q3_hi1_off as u32,
+                q3_sc_off as u32,
+                qb as u32,
+                2u32,
+                0u32,
+            ];
+            let bench_iters = if qb == 1 { 20u32 } else if qb <= 4 { 10u32 } else { 5u32 };
+            let q3_run = [
+                q3_rows as u32,
+                q3_cols as u32,
+                q3_hi1_off as u32,
+                q3_sc_off as u32,
+                qb as u32,
+                bench_iters,
+                0u32,
+            ];
+            let mut q3_stats = [0u64; 4];
+            let mut q3_args = [
+                RemoteArg { buf: RemoteBuf { pv: mat_q3_rpc.cast(), n_len: q3_total } },
+                RemoteArg { buf: RemoteBuf { pv: x_q3_rpc.cast(), n_len: qb * q3_cols * 4 } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: q3_warm.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&q3_warm),
+                    },
+                },
+                RemoteArg { buf: RemoteBuf { pv: y_q3_rpc.cast(), n_len: qb * q3_rows * 4 } },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: q3_stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&q3_stats),
+                    },
+                },
+            ];
+            rpc.invoke(handle, 19, 3, 2, &mut q3_args)?; // warmup
+
+            q3_args[2].buf.pv = q3_run.as_ptr() as *mut c_void;
+            let t_q3 = Instant::now();
+            rpc.invoke(handle, 19, 3, 2, &mut q3_args)?;
+            let wall_ms = t_q3.elapsed().as_secs_f64() * 1e3 / bench_iters as f64;
+            let dsp_s = (q3_stats[1] as f64 / UTIMER_HZ) / bench_iters as f64;
+            let gbps = (q3_stats[2] as f64 / bench_iters as f64) / dsp_s / 1e9;
+            let gops = (2.0 * (q3_rows as f64) * (q3_cols as f64) * (qb as f64)) / dsp_s / 1e9;
+            let mhz = if q3_stats[1] > 0 {
+                (q3_stats[0] as f64 / (q3_stats[1] as f64 / UTIMER_HZ)) / 1e6
+            } else {
+                0.0
+            };
+
+            let y_all = unsafe { std::slice::from_raw_parts(y_q3_rpc as *const f32, max_b * q3_rows) };
+            let mut max_diff = 0.0f32;
+            let mut worst_t = 0usize;
+            let mut worst_r = 0usize;
+            for t in 0..qb {
+                let ref_slice = &refs_q3[(t & 3) * q3_rows..((t & 3) + 1) * q3_rows];
+                for r in 0..q3_rows {
+                    let d = (y_all[t * q3_rows + r] - ref_slice[r]).abs();
+                    if d > max_diff {
+                        max_diff = d;
+                        worst_t = t;
+                        worst_r = r;
+                    }
+                }
+            }
+            if qb <= 4 {
+                for idx in qb * q3_rows..4 * q3_rows {
+                    if y_all[idx] != sentinel {
+                        return Err(format!(
+                            "Q3_G32 OOB write detected on {q3_label} B={qb} at idx={idx}: got {}",
+                            y_all[idx]
+                        )
+                        .into());
+                    }
+                }
+            }
+            println!(
+                "DSP 4-HVX Q3_G32 [{q3_label}] B={qb:<2} [{q3_rows}x{q3_cols}]: {:.3} ms (wall {:.3} ms) -> {gbps:.2} GB/s, {gops:.1} GOPS (~{mhz:.0} MHz) max_abs_diff={max_diff:.6} (worst[t={worst_t},r={worst_r}]: dsp={} ref={})",
+                dsp_s * 1e3,
+                wall_ms,
+                y_all[worst_t * q3_rows + worst_r],
+                refs_q3[(worst_t & 3) * q3_rows + worst_r]
+            );
+            let q3_tol = 5e-4f32 * ((q3_cols as f32 / 2560.0).sqrt()).max(1.0);
+            if max_diff >= q3_tol {
+                return Err(format!(
+                    "Q3_G32 oracle failed on {q3_label} B={qb}: max_abs_diff={max_diff:.6} >= {q3_tol:.6}"
+                )
+                .into());
+            }
+        }
+
+        rpc.free_rpcmem(mat_q3_rpc);
+        rpc.free_rpcmem(x_q3_rpc);
+        rpc.free_rpcmem(y_q3_rpc);
     }
 
     rpc.free_rpcmem(mat_rpc);

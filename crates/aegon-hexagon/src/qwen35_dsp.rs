@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use aegon_core::config::Qwen35Config;
 use aegon_core::format::{DATA_ALIGN, align_up};
-use aegon_core::quant::{q4_g32_scales_offset, quantize_act_q8_g32};
+use aegon_core::quant::{
+    q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
+};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
@@ -66,7 +68,19 @@ struct Qwen35LayerDesc {
     ffn_up_sc_off: u32,
     ffn_down_qs_off: u32,
     ffn_down_sc_off: u32,
+    q3_mask: u32,
+    qkv_hi_off: u32,
+    gate_dn_hi_off: u32,
+    ssm_out_hi_off: u32,
+    q_hi_off: u32,
+    k_hi_off: u32,
+    v_hi_off: u32,
+    o_hi_off: u32,
+    ffn_gate_hi_off: u32,
+    ffn_up_hi_off: u32,
+    ffn_down_hi_off: u32,
 }
+const _: () = assert!(std::mem::size_of::<Qwen35LayerDesc>() == 196);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -137,6 +151,8 @@ pub struct Qwen35HexagonModel {
     lm_head_size: usize,
     lm_head_dsp_va: u64,
     lm_head_sc_off: u32,
+    lm_head_hi_off: u32,
+    lm_head_is_q3: bool,
     state_total_bytes: usize,
     snap_step_stride: usize,
     restore_entries: Vec<Qwen35RestoreEntry>,
@@ -259,12 +275,27 @@ impl Qwen35HexagonModel {
                 *cur += len;
                 Ok(off)
             };
-            let alloc_mat = |cur: &mut u64, name: &str| -> Result<u32, String> {
-                let len = weights.q4_soa_size_bytes(name)? as u64;
+            let use_q3 = |name: &str, cols: usize| -> bool {
+                cols >= 512 && cols % 512 == 0 && weights.is_q3_g32(name)
+            };
+            let alloc_mat = |cur: &mut u64, name: &str, rows: usize, cols: usize| -> Result<(u32, u32, u32, bool), String> {
+                let is_q3 = use_q3(name, cols);
+                let len = if is_q3 {
+                    weights.q3_soa_size_bytes(name)? as u64
+                } else {
+                    weights.q4_soa_size_bytes(name)? as u64
+                };
                 *cur = align_up(*cur, DATA_ALIGN);
                 let off = *cur as u32;
                 *cur += len;
-                Ok(off)
+                if is_q3 {
+                    let hi = off + q3_g32_hi1_offset(rows, cols) as u32;
+                    let sc = off + q3_g32_scales_offset(rows, cols) as u32;
+                    Ok((off, hi, sc, true))
+                } else {
+                    let sc = off + q4_g32_scales_offset(rows, cols) as u32;
+                    Ok((off, 0u32, sc, false))
+                }
             };
 
             for (li, l) in (start..end).enumerate() {
@@ -285,12 +316,15 @@ impl Qwen35HexagonModel {
                     d.state_s_off = s_off;
                     d.snap_conv_off = snap_conv_off;
                     d.snap_s_off = snap_s_off;
-                    d.qkv_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_qkv.weight"))?;
-                    d.qkv_sc_off = d.qkv_qs_off + q4_g32_scales_offset(qkv_dim, cfg.hidden_size) as u32;
-                    d.gate_dn_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_gate.weight"))?;
-                    d.gate_dn_sc_off = d.gate_dn_qs_off + q4_g32_scales_offset(cfg.ssm_inner_size, cfg.hidden_size) as u32;
-                    d.ssm_out_qs_off = alloc_mat(&mut cursor, &format!("{p}.ssm_out.weight"))?;
-                    d.ssm_out_sc_off = d.ssm_out_qs_off + q4_g32_scales_offset(cfg.hidden_size, cfg.ssm_inner_size) as u32;
+                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_qkv.weight"), qkv_dim, cfg.hidden_size)?;
+                    d.qkv_qs_off = o; d.qkv_hi_off = h; d.qkv_sc_off = s;
+                    if q3 { d.q3_mask |= 1u32 << 0; }
+                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_gate.weight"), cfg.ssm_inner_size, cfg.hidden_size)?;
+                    d.gate_dn_qs_off = o; d.gate_dn_hi_off = h; d.gate_dn_sc_off = s;
+                    if q3 { d.q3_mask |= 1u32 << 1; }
+                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ssm_out.weight"), cfg.hidden_size, cfg.ssm_inner_size)?;
+                    d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
+                    if q3 { d.q3_mask |= 1u32 << 3; }
                     d.ssm_alpha_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
                     d.ssm_beta_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_beta.weight"))?;
                     d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
@@ -303,22 +337,29 @@ impl Qwen35HexagonModel {
                     d.kv_v_off = v_off;
                     d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
                     d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
-                    d.q_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_q.weight"))?;
-                    d.q_sc_off = d.q_qs_off + q4_g32_scales_offset(q_dim * 2, cfg.hidden_size) as u32;
-                    d.k_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_k.weight"))?;
-                    d.k_sc_off = d.k_qs_off + q4_g32_scales_offset(kv_dim, cfg.hidden_size) as u32;
-                    d.v_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_v.weight"))?;
-                    d.v_sc_off = d.v_qs_off + q4_g32_scales_offset(kv_dim, cfg.hidden_size) as u32;
-                    d.o_qs_off = alloc_mat(&mut cursor, &format!("{p}.attn_output.weight"))?;
-                    d.o_sc_off = d.o_qs_off + q4_g32_scales_offset(cfg.hidden_size, q_dim) as u32;
+                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_q.weight"), q_dim * 2, cfg.hidden_size)?;
+                    d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
+                    if q3 { d.q3_mask |= 1u32 << 0; }
+                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_k.weight"), kv_dim, cfg.hidden_size)?;
+                    d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
+                    if q3 { d.q3_mask |= 1u32 << 1; }
+                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_v.weight"), kv_dim, cfg.hidden_size)?;
+                    d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
+                    if q3 { d.q3_mask |= 1u32 << 2; }
+                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_output.weight"), cfg.hidden_size, q_dim)?;
+                    d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
+                    if q3 { d.q3_mask |= 1u32 << 3; }
                 }
 
-                d.ffn_gate_qs_off = alloc_mat(&mut cursor, &format!("{p}.ffn_gate.weight"))?;
-                d.ffn_gate_sc_off = d.ffn_gate_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
-                d.ffn_up_qs_off = alloc_mat(&mut cursor, &format!("{p}.ffn_up.weight"))?;
-                d.ffn_up_sc_off = d.ffn_up_qs_off + q4_g32_scales_offset(cfg.intermediate_size, cfg.hidden_size) as u32;
-                d.ffn_down_qs_off = alloc_mat(&mut cursor, &format!("{p}.ffn_down.weight"))?;
-                d.ffn_down_sc_off = d.ffn_down_qs_off + q4_g32_scales_offset(cfg.hidden_size, cfg.intermediate_size) as u32;
+                let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ffn_gate.weight"), cfg.intermediate_size, cfg.hidden_size)?;
+                d.ffn_gate_qs_off = o; d.ffn_gate_hi_off = h; d.ffn_gate_sc_off = s;
+                if q3 { d.q3_mask |= 1u32 << 4; }
+                let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ffn_up.weight"), cfg.intermediate_size, cfg.hidden_size)?;
+                d.ffn_up_qs_off = o; d.ffn_up_hi_off = h; d.ffn_up_sc_off = s;
+                if q3 { d.q3_mask |= 1u32 << 5; }
+                let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ffn_down.weight"), cfg.hidden_size, cfg.intermediate_size)?;
+                d.ffn_down_qs_off = o; d.ffn_down_hi_off = h; d.ffn_down_sc_off = s;
+                if q3 { d.q3_mask |= 1u32 << 6; }
 
                 descs[li] = d;
             }
@@ -335,21 +376,27 @@ impl Qwen35HexagonModel {
                 }
                 Ok(())
             };
-            let copy_mat = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
-                let sz = weights.q4_soa_size_bytes(name)?;
-                weights.write_matrix_as_q4_soa(name, &mut buf[off as usize..off as usize + sz])?;
+            let copy_mat = |buf: &mut [u8], name: &str, off: u32, is_q3: bool| -> Result<(), String> {
+                if is_q3 {
+                    let sz = weights.q3_soa_size_bytes(name)?;
+                    weights.write_matrix_as_q3_soa(name, &mut buf[off as usize..off as usize + sz])?;
+                } else {
+                    let sz = weights.q4_soa_size_bytes(name)?;
+                    weights.write_matrix_as_q4_soa(name, &mut buf[off as usize..off as usize + sz])?;
+                }
                 Ok(())
             };
 
             for (li, l) in (start..end).enumerate() {
                 let p = format!("blk.{l}");
                 let d = &descs[li];
+                let q3m = d.q3_mask;
                 copy_f32(slab_slice, &format!("{p}.attn_norm.weight"), d.attn_norm_off)?;
                 copy_f32(slab_slice, &format!("{p}.post_attention_norm.weight"), d.post_attn_norm_off)?;
                 if d.is_full_attn == 0 {
-                    copy_mat(slab_slice, &format!("{p}.attn_qkv.weight"), d.qkv_qs_off)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_gate.weight"), d.gate_dn_qs_off)?;
-                    copy_mat(slab_slice, &format!("{p}.ssm_out.weight"), d.ssm_out_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_qkv.weight"), d.qkv_qs_off, (q3m & (1 << 0)) != 0)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_gate.weight"), d.gate_dn_qs_off, (q3m & (1 << 1)) != 0)?;
+                    copy_mat(slab_slice, &format!("{p}.ssm_out.weight"), d.ssm_out_qs_off, (q3m & (1 << 3)) != 0)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_alpha.weight"), d.ssm_alpha_f32_off)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_beta.weight"), d.ssm_beta_f32_off)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_conv1d.weight"), d.ssm_conv1d_off)?;
@@ -359,14 +406,14 @@ impl Qwen35HexagonModel {
                 } else {
                     copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
                     copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, (q3m & (1 << 0)) != 0)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, (q3m & (1 << 1)) != 0)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, (q3m & (1 << 2)) != 0)?;
+                    copy_mat(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, (q3m & (1 << 3)) != 0)?;
                 }
-                copy_mat(slab_slice, &format!("{p}.ffn_gate.weight"), d.ffn_gate_qs_off)?;
-                copy_mat(slab_slice, &format!("{p}.ffn_up.weight"), d.ffn_up_qs_off)?;
-                copy_mat(slab_slice, &format!("{p}.ffn_down.weight"), d.ffn_down_qs_off)?;
+                copy_mat(slab_slice, &format!("{p}.ffn_gate.weight"), d.ffn_gate_qs_off, (q3m & (1 << 4)) != 0)?;
+                copy_mat(slab_slice, &format!("{p}.ffn_up.weight"), d.ffn_up_qs_off, (q3m & (1 << 5)) != 0)?;
+                copy_mat(slab_slice, &format!("{p}.ffn_down.weight"), d.ffn_down_qs_off, (q3m & (1 << 6)) != 0)?;
             }
 
             let mut dsp_va = 0u64;
@@ -416,13 +463,32 @@ impl Qwen35HexagonModel {
         let mut lm_head_ptr = std::ptr::null_mut();
         let mut lm_head_size = 0usize;
         let mut lm_head_dsp_va = 0u64;
-        let lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32;
+        let lm_head_is_q3 =
+            cfg.hidden_size >= 512 && cfg.hidden_size % 512 == 0 && weights.is_q3_g32(&lm_head_name);
+        let (lm_head_hi_off, lm_head_sc_off) = if lm_head_is_q3 {
+            (
+                q3_g32_hi1_offset(cfg.vocab_size, cfg.hidden_size) as u32,
+                q3_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32,
+            )
+        } else {
+            (0u32, q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32)
+        };
         if std::env::var_os("AEGON_CPU_LM_HEAD").is_none() {
-            if let Ok(sz) = weights.q4_soa_size_bytes(&lm_head_name) {
+            let sz_res = if lm_head_is_q3 {
+                weights.q3_soa_size_bytes(&lm_head_name)
+            } else {
+                weights.q4_soa_size_bytes(&lm_head_name)
+            };
+            if let Ok(sz) = sz_res {
                 let alloc_sz = align_up(sz as u64, 4096) as usize;
                 if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
                     let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
-                    if weights.write_matrix_as_q4_soa(&lm_head_name, slice).is_ok() {
+                    let ok = if lm_head_is_q3 {
+                        weights.write_matrix_as_q3_soa(&lm_head_name, slice).is_ok()
+                    } else {
+                        weights.write_matrix_as_q4_soa(&lm_head_name, slice).is_ok()
+                    };
+                    if ok {
                         if let Ok(fd) = rpc.to_fd(ptr) {
                             let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
@@ -471,12 +537,69 @@ impl Qwen35HexagonModel {
             lm_head_size,
             lm_head_dsp_va,
             lm_head_sc_off,
+            lm_head_hi_off,
+            lm_head_is_q3,
             state_total_bytes,
             snap_step_stride,
             restore_entries,
             final_norm,
             inv_freq,
         })
+    }
+
+    fn invoke_dsp_mat(
+        &self,
+        dsp_va: u64,
+        is_q3: bool,
+        hi_off: u32,
+        sc_off: u32,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        x: &[f32],
+        y: &mut [f32],
+    ) -> Result<(), String> {
+        let mut dummy_mat = 0u32;
+        let mut stats = [0u64; 4];
+        if is_q3 {
+            let params = [
+                rows as u32,
+                cols as u32,
+                hi_off,
+                sc_off,
+                batch as u32,
+                1u32,
+                dsp_va as u32,
+            ];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: batch * cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: batch * rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)
+        } else if batch == 1 {
+            let params = [rows as u32, cols as u32, sc_off, 1u32, dsp_va as u32];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)
+        } else {
+            let params = [rows as u32, cols as u32, sc_off, batch as u32, dsp_va as u32, 0u32];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: batch * cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: batch * rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)
+        }
     }
 }
 
@@ -749,44 +872,17 @@ impl Qwen35HexagonSession {
         }
 
         if model.lm_head_dsp_va != 0 {
-            let mut dummy_mat = 0u32;
-            let params = [
-                vocab as u32,
-                hs as u32,
+            model.invoke_dsp_mat(
+                model.lm_head_dsp_va,
+                model.lm_head_is_q3,
+                model.lm_head_hi_off,
                 model.lm_head_sc_off,
-                b as u32,
-                model.lm_head_dsp_va as u32,
-                0u32,
-            ];
-            let mut lm_stats = [0u64; 4];
-            let mut args = [
-                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
-                RemoteArg {
-                    buf: RemoteBuf {
-                        pv: self.verify_norm.as_ptr() as *mut c_void,
-                        n_len: b * hs * 4,
-                    },
-                },
-                RemoteArg {
-                    buf: RemoteBuf {
-                        pv: params.as_ptr() as *mut c_void,
-                        n_len: std::mem::size_of_val(&params),
-                    },
-                },
-                RemoteArg {
-                    buf: RemoteBuf {
-                        pv: self.logits_batch.as_mut_ptr().cast(),
-                        n_len: b * vocab * 4,
-                    },
-                },
-                RemoteArg {
-                    buf: RemoteBuf {
-                        pv: lm_stats.as_mut_ptr().cast(),
-                        n_len: std::mem::size_of_val(&lm_stats),
-                    },
-                },
-            ];
-            model.rpc.invoke(model.dsp_handle, 10, 3, 2, &mut args)?;
+                vocab,
+                hs,
+                b,
+                &self.verify_norm,
+                &mut self.logits_batch,
+            )?;
         } else {
             let lm_view = model.weights.matrix(&model.lm_head_name)?;
             for t in 0..b {
@@ -972,43 +1068,17 @@ impl Qwen35HexagonSession {
                 self.h.copy_from_slice(&h_in_b[(b - 1) * hs..b * hs]);
                 rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
                 if model.lm_head_dsp_va != 0 {
-                    let mut dummy_mat = 0u32;
-                    let params = [
-                        cfg.vocab_size as u32,
-                        hs as u32,
+                    model.invoke_dsp_mat(
+                        model.lm_head_dsp_va,
+                        model.lm_head_is_q3,
+                        model.lm_head_hi_off,
                         model.lm_head_sc_off,
-                        1u32,
-                        model.lm_head_dsp_va as u32,
-                    ];
-                    let mut lm_stats = [0u64; 4];
-                    let mut args = [
-                        RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: self.norm_buf.as_ptr() as *mut c_void,
-                                n_len: hs * 4,
-                            },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: params.as_ptr() as *mut c_void,
-                                n_len: std::mem::size_of_val(&params),
-                            },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: self.logits.as_mut_ptr().cast(),
-                                n_len: cfg.vocab_size * 4,
-                            },
-                        },
-                        RemoteArg {
-                            buf: RemoteBuf {
-                                pv: lm_stats.as_mut_ptr().cast(),
-                                n_len: std::mem::size_of_val(&lm_stats),
-                            },
-                        },
-                    ];
-                    model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut args)?;
+                        cfg.vocab_size,
+                        hs,
+                        1,
+                        &self.norm_buf,
+                        &mut self.logits,
+                    )?;
                 } else {
                     quantize_act_q8_g32(&self.norm_buf, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
                     let lm_view = model.weights.matrix(&model.lm_head_name)?;
@@ -1125,43 +1195,17 @@ impl Qwen35HexagonSession {
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
             if model.lm_head_dsp_va != 0 {
-                let mut dummy_mat = 0u32;
-                let params = [
-                    cfg.vocab_size as u32,
-                    hs as u32,
+                model.invoke_dsp_mat(
+                    model.lm_head_dsp_va,
+                    model.lm_head_is_q3,
+                    model.lm_head_hi_off,
                     model.lm_head_sc_off,
-                    1u32,
-                    model.lm_head_dsp_va as u32,
-                ];
-                let mut lm_stats = [0u64; 4];
-                let mut args = [
-                    RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: self.norm_buf.as_ptr() as *mut c_void,
-                            n_len: hs * 4,
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: params.as_ptr() as *mut c_void,
-                            n_len: std::mem::size_of_val(&params),
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: self.logits.as_mut_ptr().cast(),
-                            n_len: cfg.vocab_size * 4,
-                        },
-                    },
-                    RemoteArg {
-                        buf: RemoteBuf {
-                            pv: lm_stats.as_mut_ptr().cast(),
-                            n_len: std::mem::size_of_val(&lm_stats),
-                        },
-                    },
-                ];
-                model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut args)?;
+                    cfg.vocab_size,
+                    hs,
+                    1,
+                    &self.norm_buf,
+                    &mut self.logits,
+                )?;
             } else {
                 quantize_act_q8_g32(&self.norm_buf, &mut self.act_q, &mut self.act_sc, &mut self.act_sum);
                 let lm_view = model.weights.matrix(&model.lm_head_name)?;
