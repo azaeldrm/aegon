@@ -7,8 +7,8 @@
 // Zero large stack allocations (all scratch in g_prefill_l2 / g_l2_scratch).
 // ============================================================================
 
-#define Q4_PREFILL_MAX_B    16u
-#define Q4_PREFILL_MAX_UNIQ 128u
+#define Q4_PREFILL_MAX_B    32u
+#define Q4_PREFILL_MAX_UNIQ 512u
 
 // Self-contained batched dispatch helpers (safe regardless of include position
 // relative to dispatch_quant_xb / dispatch_q4_gemm_b in aegon_dsp_skel.c).
@@ -230,8 +230,10 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
     uint64_t c1 = read_upcycle();
     if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
 
-    if (D->return_h_streams) {
+    if (D->return_h_streams == 1u) {
         __builtin_memcpy(h_out, g_q4_h_streams, (size_t)hc * hs * sizeof(float));
+    } else if (D->return_h_streams == 2u) {
+        __builtin_memcpy(h_out, g_q4_mixed_in, (size_t)hs * sizeof(float));
     }
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
@@ -241,25 +243,32 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
 }
 
 // ============================================================================
-// Method 16: Batched Multi-Token Qwen4 Prefill (up to B=16 tokens per pass)
+// Method 16: Batched Multi-Token Qwen4 Prefill & Speculative Verify (up to B=32)
 //   op_code == 0: Batched Dense Trunk (HC Attn -> DeltaNet/FullGQA -> HC FFN
 //                 -> Router -> Gated Shared Expert) keeping h_streams_b,
 //                 mixed_in_b, shexp_out_b, ffn_inj_b persistent in g_prefill_l2.
+//                 When snap_dsp_va != 0 and batch in 2..=4, also captures per-step
+//                 DeltaNet conv_hist + s_state snapshots (t = 0..batch-2) for
+//                 Method 18 rollback in speculative decoding.
 //   op_code == 1: Expert-Grouped Q2_G32 MoE (supports chunked double-buffered
 //                 Hit/Miss overlap!) + optional HC inject + optional h_streams_out.
 // ============================================================================
 typedef struct {
-    uint32_t op_code;        // 0 = trunk_b, 1 = moe_group_b
-    uint32_t batch;          // 1..Q4_PREFILL_MAX_B
-    uint32_t flags;          // op 0: bit0=load_h_in; op 1: bit0=prequant, bit1=do_inject, bit2=return_h_out
+    uint32_t op_code;          // 0 = trunk_b, 1 = moe_group_b
+    uint32_t batch;            // 1..Q4_PREFILL_MAX_B (32)
+    uint32_t flags;            // op 0: bit0=load_h_in; op 1: bit0=prequant, bit1=do_inject, bit2=return_h_out
     uint32_t hs;
     uint32_t hc;
     uint32_t inter;
     uint32_t gate_bytes;
     uint32_t up_bytes;
-    uint32_t n_groups;       // op 1: unique expert count (0..Q4_PREFILL_MAX_UNIQ)
+    uint32_t n_groups;         // op 1: unique expert count (0..Q4_PREFILL_MAX_UNIQ)
+    uint32_t snap_dsp_va;      // op 0: 0 during normal prefill; non-zero for speculative verify (B=2..4)
+    uint32_t snap_step_stride; // op 0: byte stride between snapshot slots (128B aligned)
+    uint32_t snap_conv_off;    // op 0: layer conv_hist offset inside snapshot slot (128B aligned)
+    uint32_t snap_s_off;       // op 0: layer s_state offset inside snapshot slot (128B aligned)
     uint32_t _pad0;
-    qwen4_layer_desc_t layer;// op 0: layer descriptor (layer.pos = pos0)
+    qwen4_layer_desc_t layer;  // op 0: layer descriptor (layer.pos = pos0)
 } qwen4_prefill_desc_t;
 
 typedef struct {
@@ -269,26 +278,30 @@ typedef struct {
     float    tok_w[Q4_PREFILL_MAX_B];
 } qwen4_exp_group_t;
 
+_Static_assert(sizeof(qwen4_layer_desc_t) == 244u, "qwen4_layer_desc_t ABI size mismatch");
+_Static_assert(sizeof(qwen4_prefill_desc_t) == 300u, "qwen4_prefill_desc_t ABI size mismatch");
+_Static_assert(sizeof(qwen4_exp_group_t) == 168u, "qwen4_exp_group_t ABI size mismatch");
+
 // Persistent L2 offsets inside g_prefill_l2 (4096 KB total, all 128B aligned):
-//   [   0 KB ..  512 KB): h_streams_b[16][8192]
-//   [ 512 KB ..  640 KB): mixed_in_b[16][2048]
-//   [ 640 KB ..  768 KB): shexp_out_b[16][2048]
-//   [ 768 KB ..  772 KB): ffn_inj_b[16][4]
-//   [ 772 KB ..  832 KB): pre-quantized Q2_G32 mixed_in_b[16] (16 * 2432 B = 38 KB)
-//   [ 832 KB .. 4096 KB): 3264 KB phase-overlaid scratch
-#define Q4P_OFF_H_STREAMS   (  0u * 1024u)
-#define Q4P_OFF_MIXED_IN    (512u * 1024u)
-#define Q4P_OFF_SHEXP_OUT   (640u * 1024u)
-#define Q4P_OFF_FFN_INJ     (768u * 1024u)
-#define Q4P_OFF_Q2G_TABLE   (772u * 1024u)
-#define Q4P_OFF_SCRATCH     (832u * 1024u)
+//   [   0 KB .. 1024 KB): h_streams_b[32][8192]
+//   [1024 KB .. 1280 KB): mixed_in_b[32][2048]
+//   [1280 KB .. 1536 KB): shexp_out_b[32][2048]
+//   [1536 KB .. 1540 KB): ffn_inj_b[32][4]
+//   [1540 KB .. 1616 KB): pre-quantized Q2_G32 mixed_in_b[32] (32 * 2432 B = 76 KB)
+//   [1616 KB .. 4096 KB): 2480 KB phase-overlaid scratch
+#define Q4P_OFF_H_STREAMS   (   0u * 1024u)
+#define Q4P_OFF_MIXED_IN    (1024u * 1024u)
+#define Q4P_OFF_SHEXP_OUT   (1280u * 1024u)
+#define Q4P_OFF_FFN_INJ     (1536u * 1024u)
+#define Q4P_OFF_Q2G_TABLE   (1540u * 1024u)
+#define Q4P_OFF_SCRATCH     (1616u * 1024u)
 #define Q4P_Q2G_TOK_STRIDE  2432u // 4*512 (xq0..3) + 128 (sc) + 256 (sum)
 
 static inline size_t q4p_align128(size_t x) {
     return (x + 127u) & ~((size_t)127u);
 }
 
-static void q4p_hc_mix_batch(
+static int q4p_hc_mix_batch(
     const float *h_streams_b,
     const uint8_t *slab,
     uint32_t norm_off,
@@ -305,7 +318,8 @@ static void q4p_hc_mix_batch(
     float *hc_norm_b  = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
     float *down_b     = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * (lr + hc) * 4u);
     float *down_act_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * lr * 4u);
-    float *up_b       = (float *)(g_prefill_l2 + off);
+    float *up_b       = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hc_hs * 4u);
+    if (off > sizeof(g_prefill_l2)) return -3;
 
     for (uint32_t t = 0; t < batch; t++) {
         const float *ht = h_streams_b + (size_t)t * hc_hs;
@@ -348,6 +362,7 @@ static void q4p_hc_mix_batch(
             hs, hc, inv_hc
         );
     }
+    return 0;
 }
 
 __attribute__((noinline))
@@ -401,25 +416,41 @@ static int q4p_run_trunk_batch(
     }
 
     // 1. Batched Attention Hyper-Connection mix
-    q4p_hc_mix_batch(
+    if (q4p_hc_mix_batch(
         h_streams_b, slab,
         L->hc_attn_norm_off,
         L->hc_attn_down_qs_off, L->hc_attn_down_sc_off,
         L->hc_attn_up_qs_off, L->hc_attn_up_sc_off,
         batch, hs, hc, lr, eps,
         mixed_in_b, attn_inj_b
-    );
+    ) != 0) {
+        return -3;
+    }
 
-    // 2. Batched DeltaNet or Full GQA
+    // 2. Batched DeltaNet or Full GQA (phase-overlaid inside 2480 KB scratch -> fits B=32!)
     float *sublayer_b = NULL;
     if (!L->is_full_attn) {
-        size_t off = Q4P_OFF_SCRATCH;
-        float *qkv_gate_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * (qkv_dim + inner) * 4u);
-        float *qkv_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * qkv_dim * 4u);
-        float *z_b        = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * inner * 4u);
-        float *attn_b     = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * inner * 4u);
-        sublayer_b        = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hs * 4u);
-        if (off > sizeof(g_prefill_l2)) return -3;
+        size_t qkv_gate_bytes = q4p_align128((size_t)batch * (qkv_dim + inner) * 4u);
+        size_t qkv_bytes      = q4p_align128((size_t)batch * qkv_dim * 4u);
+        size_t inner_bytes    = q4p_align128((size_t)batch * inner * 4u);
+        size_t hs_bytes       = q4p_align128((size_t)batch * hs * 4u);
+        size_t z_off = Q4P_OFF_SCRATCH + (qkv_gate_bytes >= (qkv_bytes + inner_bytes)
+                                          ? qkv_gate_bytes
+                                          : (qkv_bytes + inner_bytes));
+        if (z_off + inner_bytes > sizeof(g_prefill_l2)) return -3;
+        size_t sub_off = (hs_bytes <= qkv_bytes) ? Q4P_OFF_SCRATCH : (Q4P_OFF_SCRATCH + qkv_bytes + inner_bytes);
+        if (sub_off + hs_bytes > sizeof(g_prefill_l2)) return -3;
+
+        // Phase overlay:
+        //   - GEMM writes qkv_gate_b [SCRATCH + 0 .. +qkv_gate_bytes)
+        //   - In-place split packs qkv_b [SCRATCH + 0 .. +qkv_bytes) and z_b [z_off .. +inner_bytes)
+        //   - DELTANET_B reads qkv_b + z_b and writes attn_b [SCRATCH + qkv_bytes .. +inner_bytes)
+        //   - ssm_out reads attn_b and writes sublayer_b [sub_off .. +hs_bytes)
+        float *qkv_gate_b = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH);
+        float *qkv_b      = qkv_gate_b;
+        float *attn_b     = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + qkv_bytes);
+        float *z_b        = (float *)(g_prefill_l2 + z_off);
+        sublayer_b        = (float *)(g_prefill_l2 + sub_off);
 
         q4p_dispatch_quant_xb(mixed_in_b, batch, hs);
         q4p_dispatch_q4_gemm_b(
@@ -439,9 +470,25 @@ static int q4p_run_trunk_batch(
 
         for (uint32_t t = 0; t < batch; t++) {
             const float *src = qkv_gate_b + (size_t)t * (qkv_dim + inner);
-            __builtin_memcpy(qkv_b + (size_t)t * qkv_dim, src, (size_t)qkv_dim * sizeof(float));
             __builtin_memcpy(z_b + (size_t)t * inner, src + qkv_dim, (size_t)inner * sizeof(float));
+            if (t > 0u) {
+                float *dst = qkv_b + (size_t)t * qkv_dim;
+                // dst < src strictly (t * qkv_dim < t * (qkv_dim + inner)), so forward copy is overlap-safe
+                // and never touches src for any subsequent token t' > t.
+                uint32_t i = 0u;
+                for (; i + 32u <= qkv_dim; i += 32u) {
+                    hvx_store_unaligned(dst + i, hvx_load_unaligned(src + i));
+                }
+                for (; i < qkv_dim; i++) {
+                    *(volatile float *)(dst + i) = src[i];
+                }
+            }
         }
+
+        uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u && batch <= 4u)
+            ? (uint8_t *)(uintptr_t)D->snap_dsp_va
+            : NULL;
+        uint32_t snap_stride_f32 = D->snap_step_stride >> 2;
 
         g_ctx.job_kind = JOB_KIND_CONV_SILU_B;
         g_ctx.conv_job.conv_w = (const float *)(slab + L->ssm_conv1d_off);
@@ -449,6 +496,8 @@ static int q4p_run_trunk_batch(
         g_ctx.conv_job.conv_out = qkv_b;
         g_ctx.conv_job.qkv_dim = qkv_dim;
         g_ctx.conv_job.batch = batch;
+        g_ctx.conv_job.snap_conv_base = snap_buf ? (float *)(snap_buf + D->snap_conv_off) : NULL;
+        g_ctx.conv_job.snap_conv_stride_f32 = snap_stride_f32;
         dispatch_current_job();
 
         g_ctx.job_kind = JOB_KIND_DELTANET_B;
@@ -471,6 +520,8 @@ static int q4p_run_trunk_batch(
         g_ctx.dn_job.qkv_stride = qkv_dim;
         g_ctx.dn_job.z_stride = inner;
         g_ctx.dn_job.ab_stride = 64u;
+        g_ctx.dn_job.snap_s_base = snap_buf ? (float *)(snap_buf + D->snap_s_off) : NULL;
+        g_ctx.dn_job.snap_s_stride_f32 = snap_stride_f32;
         dispatch_current_job();
 
         q4p_dispatch_quant_xb(attn_b, batch, inner);
@@ -479,15 +530,24 @@ static int q4p_run_trunk_batch(
             hs, inner, batch, sublayer_b
         );
     } else {
+        size_t q_gate_bytes = q4p_align128((size_t)batch * q_dim * 2u * 4u);
+        size_t kv_bytes     = q4p_align128((size_t)batch * kv_dim * 4u);
+        size_t q_bytes      = q4p_align128((size_t)batch * q_dim * 4u);
+        size_t hs_bytes     = q4p_align128((size_t)batch * hs * 4u);
+
         size_t off = Q4P_OFF_SCRATCH;
-        float *q_gate_b = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 2u * 4u);
-        float *q_buf_b  = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 4u);
-        float *z_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 4u);
-        float *k_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * kv_dim * 4u);
-        float *v_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * kv_dim * 4u);
-        float *attn_b   = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * q_dim * 4u);
-        sublayer_b      = (float *)(g_prefill_l2 + off); off += q4p_align128((size_t)batch * hs * 4u);
+        float *q_gate_b = (float *)(g_prefill_l2 + off); off += q_gate_bytes;
+        float *k_b      = (float *)(g_prefill_l2 + off); off += kv_bytes;
+        float *v_b      = (float *)(g_prefill_l2 + off); off += kv_bytes;
+        float *q_buf_b  = (float *)(g_prefill_l2 + off); off += q_bytes;
+        float *z_b      = (float *)(g_prefill_l2 + off); off += q_bytes;
         if (off > sizeof(g_prefill_l2)) return -3;
+        if (Q4P_OFF_SCRATCH + q_bytes + hs_bytes > sizeof(g_prefill_l2)) return -3;
+
+        // Phase overlay: q_gate_b/k_b/v_b are dead after QKV_NORM_ROPE_B, so attn_b reuses SCRATCH + 0
+        // (disjoint from q_buf_b/z_b since q_bytes <= q_gate_bytes); sublayer_b reuses SCRATCH + q_bytes.
+        float *attn_b   = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH);
+        sublayer_b      = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + q_bytes);
 
         q4p_dispatch_quant_xb(mixed_in_b, batch, hs);
         q4p_dispatch_q4_gemm_b(slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off), q_dim * 2u, hs, batch, q_gate_b);
@@ -565,14 +625,16 @@ static int q4p_run_trunk_batch(
     }
 
     // 4. Batched FFN Hyper-Connection mix
-    q4p_hc_mix_batch(
+    if (q4p_hc_mix_batch(
         h_streams_b, slab,
         L->hc_ffn_norm_off,
         L->hc_ffn_down_qs_off, L->hc_ffn_down_sc_off,
         L->hc_ffn_up_qs_off, L->hc_ffn_up_sc_off,
         batch, hs, hc, lr, eps,
         mixed_in_b, ffn_inj_b
-    );
+    ) != 0) {
+        return -3;
+    }
 
     // 5. Batched Router (4-thread row-outer x4 F32 GEMM -> softmax -> Top-K normalized)
     uint32_t n_exp = L->num_experts;
@@ -780,8 +842,10 @@ static int q4p_run_moe_group_batch(
         }
     }
 
+    size_t gate_bytes_b = q4p_align128((size_t)batch * inter * 4u);
+    if (Q4P_OFF_SCRATCH + 2u * gate_bytes_b > sizeof(g_prefill_l2)) return -3;
     float *gate_b   = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH);
-    float *up_b     = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + q4p_align128((size_t)batch * inter * 4u));
+    float *up_b     = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + gate_bytes_b);
     float *down_tmp = (float *)(g_l2_scratch + 0u); // 8 KB (128B aligned)
 
     uint32_t g_q_stride = hs >> 2;
@@ -883,6 +947,13 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
         const float *h_in = (const float *)pra[2].buf.pv;
         qwen4_route_out_t *ro_b = (qwen4_route_out_t *)pra[n_in].buf.pv;
         rc = q4p_run_trunk_batch(D, aux_all, h_in, ro_b);
+        if (rc == 0 && (D->flags & 2u) && n_out >= 3u) {
+            size_t mixed_bytes = (size_t)batch * (size_t)D->hs * sizeof(float);
+            if (pra[n_in + 2u].buf.nLen >= mixed_bytes) {
+                const float *mixed_in_b = (const float *)(g_prefill_l2 + Q4P_OFF_MIXED_IN);
+                __builtin_memcpy(pra[n_in + 2u].buf.pv, mixed_in_b, mixed_bytes);
+            }
+        }
         stat2 = batch;
     } else if (D->op_code == 1u) {
         const qwen4_exp_group_t *groups = (const qwen4_exp_group_t *)pra[1].buf.pv;

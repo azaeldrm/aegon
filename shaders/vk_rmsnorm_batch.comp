@@ -1,0 +1,51 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// 2D Batched Grouped RMSNorm for Hyper-Connection multi-stream states [batch, hc, hs].
+// Dispatch: (hc, batch, 1) — each WG normalizes stream `grp = gl_WorkGroupID.x` of token `tok = gl_WorkGroupID.y`
+// using shared per-stream weights at `w_off + grp * group_size`.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf  { float x_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer WSlab { float w_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint group_size;
+    uint tok_stride;
+    uint x_off;
+    uint w_off;
+    uint y_off;
+    float eps;
+} pc;
+
+shared float s_sub[8];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint grp = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint n = pc.group_size;
+    uint xb = pc.x_off + tok * pc.tok_stride + grp * n;
+    uint yb = pc.y_off + tok * pc.tok_stride + grp * n;
+    uint wb = pc.w_off + grp * n;
+
+    float ss = 0.0;
+    for (uint i = lid; i < n; i += 64u) {
+        float v = x_in[xb + i];
+        ss += v * v;
+    }
+
+    float tot = subgroupAdd(ss);
+    if (gl_NumSubgroups > 1u) {
+        if (gl_SubgroupInvocationID == 0u) s_sub[gl_SubgroupID] = tot;
+        barrier();
+        tot = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; k++) tot += s_sub[k];
+    }
+
+    float inv = inversesqrt(tot / float(n) + pc.eps);
+    for (uint i = lid; i < n; i += 64u) {
+        y_out[yb + i] = x_in[xb + i] * inv * w_in[wb + i];
+    }
+}
