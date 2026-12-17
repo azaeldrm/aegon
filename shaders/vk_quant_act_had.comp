@@ -1,0 +1,174 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fused Online FWHT Rotation (B = 64 or 128) + Q8_G32 Activation Quantizer for hardware DP4A GEMM!
+// Eliminates the extra FWHT dispatch, barrier, and FP32 DRAM round-trip for rotated prefill/verify inputs.
+//   - 1 workgroup (64 threads) processes 1 Hadamard block:
+//       * had_log2 == 6 (B = 64):  1 element/thread -> 2 Q8_G32 groups
+//       * had_log2 == 7 (B = 128): 2 elements/thread -> 4 Q8_G32 groups
+//   - Zero-LDS, zero-barrier on 64-wide wavefronts (Adreno 750); 1-stage LDS on wave32 (NVIDIA);
+//     general LDS fallback for narrower subgroups (Mali 16 / Lavapipe)
+//   - Output layout matches vk_quant_act.comp bit-for-bit:
+//       * q_out[grp * 8 + 0..7] = 32 packed int8 values
+//       * meta_out[grp] = vec2(scale, -8.0 * float(sum_q8) * scale)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf  { float x_in[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer QBuf { uint q_out[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer MBuf { vec2 meta_out[]; };
+
+layout(push_constant) uniform Push {
+    uint total_blocks; // total_elems >> had_log2
+    uint x_f32_off;
+    uint q_word_off;
+    uint meta_vec2_off;
+    uint had_log2;     // 6 (B=64) or 7 (B=128)
+} pc;
+
+const float INV_SQRT_64  = 0.125;
+const float INV_SQRT_128 = 0.08838834764831845;
+
+shared float s_buf[2][64];
+shared int   s_q[64];
+
+void fwht64_one(inout float v, uint idx) {
+    if (1u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 1u);  v = ((idx & 1u)  == 0u) ? (v + p) : (p - v); }
+    if (2u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 2u);  v = ((idx & 2u)  == 0u) ? (v + p) : (p - v); }
+    if (4u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 4u);  v = ((idx & 4u)  == 0u) ? (v + p) : (p - v); }
+    if (8u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 8u);  v = ((idx & 8u)  == 0u) ? (v + p) : (p - v); }
+    if (16u < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 16u); v = ((idx & 16u) == 0u) ? (v + p) : (p - v); }
+    if (32u < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 32u); v = ((idx & 32u) == 0u) ? (v + p) : (p - v); }
+    if (gl_SubgroupSize < 64u) {
+        for (uint h = gl_SubgroupSize; h < 64u; h <<= 1u) {
+            s_buf[0][idx] = v;
+            barrier();
+            float p = s_buf[0][idx ^ h];
+            v = ((idx & h) == 0u) ? (v + p) : (p - v);
+            barrier();
+        }
+    }
+}
+
+void fwht64_two(inout float v0, inout float v1, uint idx) {
+    if (1u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 1u);  v0 = ((idx & 1u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 1u);  v1 = ((idx & 1u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (2u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 2u);  v0 = ((idx & 2u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 2u);  v1 = ((idx & 2u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (4u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 4u);  v0 = ((idx & 4u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 4u);  v1 = ((idx & 4u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (8u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 8u);  v0 = ((idx & 8u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 8u);  v1 = ((idx & 8u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (16u < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 16u); v0 = ((idx & 16u) == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 16u); v1 = ((idx & 16u) == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (32u < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 32u); v0 = ((idx & 32u) == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 32u); v1 = ((idx & 32u) == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (gl_SubgroupSize < 64u) {
+        for (uint h = gl_SubgroupSize; h < 64u; h <<= 1u) {
+            s_buf[0][idx] = v0;
+            s_buf[1][idx] = v1;
+            barrier();
+            float p0 = s_buf[0][idx ^ h];
+            float p1 = s_buf[1][idx ^ h];
+            v0 = ((idx & h) == 0u) ? (v0 + p0) : (p0 - v0);
+            v1 = ((idx & h) == 0u) ? (v1 + p1) : (p1 - v1);
+            barrier();
+        }
+    }
+}
+
+void quant_two_groups(float v, uint grp0, uint idx) {
+    uint grp = grp0 + (idx >> 5u);
+    uint lane32 = idx & 31u;
+
+    float amax = abs(v);
+    if (1u  < gl_SubgroupSize) amax = max(amax, subgroupShuffleXor(amax, 1u));
+    if (2u  < gl_SubgroupSize) amax = max(amax, subgroupShuffleXor(amax, 2u));
+    if (4u  < gl_SubgroupSize) amax = max(amax, subgroupShuffleXor(amax, 4u));
+    if (8u  < gl_SubgroupSize) amax = max(amax, subgroupShuffleXor(amax, 8u));
+    if (16u < gl_SubgroupSize) amax = max(amax, subgroupShuffleXor(amax, 16u));
+    if (gl_SubgroupSize < 32u) {
+        for (uint h = gl_SubgroupSize; h < 32u; h <<= 1u) {
+            s_buf[0][idx] = amax;
+            barrier();
+            amax = max(amax, s_buf[0][idx ^ h]);
+            barrier();
+        }
+    }
+
+    float scale = amax * (1.0 / 127.0);
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+    int q = clamp(int(round(v * inv)), -127, 127);
+
+    if (gl_SubgroupSize >= 4u) {
+        int q1 = subgroupShuffleXor(q, 1u);
+        uint pair = (uint(q) & 0xFFu) | ((uint(q1) & 0xFFu) << 8u);
+        uint hi_pair = subgroupShuffleXor(pair, 2u);
+        if ((lane32 & 3u) == 0u) {
+            q_out[pc.q_word_off + grp * 8u + (lane32 >> 2u)] = pair | (hi_pair << 16u);
+        }
+    } else {
+        s_q[idx] = q;
+        barrier();
+        if ((lane32 & 3u) == 0u) {
+            uint packed = (uint(s_q[idx + 0u]) & 0xFFu)
+                        | ((uint(s_q[idx + 1u]) & 0xFFu) << 8u)
+                        | ((uint(s_q[idx + 2u]) & 0xFFu) << 16u)
+                        | ((uint(s_q[idx + 3u]) & 0xFFu) << 24u);
+            q_out[pc.q_word_off + grp * 8u + (lane32 >> 2u)] = packed;
+        }
+        barrier();
+    }
+
+    int tot = q;
+    if (1u  < gl_SubgroupSize) tot += subgroupShuffleXor(tot, 1u);
+    if (2u  < gl_SubgroupSize) tot += subgroupShuffleXor(tot, 2u);
+    if (4u  < gl_SubgroupSize) tot += subgroupShuffleXor(tot, 4u);
+    if (8u  < gl_SubgroupSize) tot += subgroupShuffleXor(tot, 8u);
+    if (16u < gl_SubgroupSize) tot += subgroupShuffleXor(tot, 16u);
+    if (gl_SubgroupSize < 32u) {
+        for (uint h = gl_SubgroupSize; h < 32u; h <<= 1u) {
+            s_q[idx] = tot;
+            barrier();
+            tot += s_q[idx ^ h];
+            barrier();
+        }
+    }
+
+    if (lane32 == 0u) {
+        meta_out[pc.meta_vec2_off + grp] = vec2(scale, -8.0 * float(tot) * scale);
+    }
+}
+
+void main() {
+    uint idx = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    if (pc.had_log2 == 6u) {
+        for (uint blk = gl_WorkGroupID.x; blk < pc.total_blocks; blk += gl_NumWorkGroups.x) {
+            float v = x_in[pc.x_f32_off + blk * 64u + idx];
+            fwht64_one(v, idx);
+            quant_two_groups(v * INV_SQRT_64, blk * 2u, idx);
+        }
+    } else if (pc.had_log2 == 7u) {
+        for (uint blk = gl_WorkGroupID.x; blk < pc.total_blocks; blk += gl_NumWorkGroups.x) {
+            uint base = pc.x_f32_off + blk * 128u + idx;
+            float v0 = x_in[base];
+            float v1 = x_in[base + 64u];
+            fwht64_two(v0, v1, idx);
+            float a = v0;
+            float b = v1;
+            quant_two_groups((a + b) * INV_SQRT_128, blk * 4u, idx);
+            quant_two_groups((a - b) * INV_SQRT_128, blk * 4u + 2u, idx);
+        }
+    }
+}

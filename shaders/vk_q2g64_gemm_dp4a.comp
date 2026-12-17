@@ -1,0 +1,265 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Hardware INT8 DP4A (SPIR-V 1.6 OpSDotAccSat / PackedVectorFormat4x8Bit) 4x4 Q2_G64 GEMM!
+// Dedicated low-batch (B = 2..7) kernel for speculative verification on 2.250 bpw Q2_G64 trunks:
+//   - 4 rows x 4 tokens per 64-thread WG -> 8x higher WG occupancy than 32x32 tiled on B=4
+//   - Each 64-element Q2_G64 group aligns 1-to-1 with 2 consecutive Q8_G32 groups (vk_quant_act / vk_quant_act_had)
+//   - Reuses meta buffer via exact IEEE-754 factor 0.1875 (= 1.5 / 8.0 = 3/16)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MBuf  { vec2 meta[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;   // byte_off / 4 (always 128B aligned)
+    uint sc_word_off;   // scales byte_off / 4 (f16 pairs)
+    uint q_uvec4_off;   // Q8_G32 activation buffer offset in uvec4 (16B) units
+    uint meta_vec2_off; // Q8_G32 meta buffer offset in vec2 (8B) units
+    uint y_f32_off;     // output float offset
+    uint batch;         // number of tokens
+    uint y_row_stride;  // output stride between tokens (in floats)
+} pc;
+
+shared float s_sub[16][8];
+
+// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1u);
+    uvec2 pair = slab2[widx >> 1u];
+    uint word = ((widx & 1u) == 0u) ? pair.x : pair.y;
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float dot_u2_q8(uvec4 wl, uvec4 wh, uvec4 xl, uvec4 xh) {
+    int d = 0;
+    d = aegon_sdot4_acc(wl.x, xl.x, d);
+    d = aegon_sdot4_acc(wl.y, xl.y, d);
+    d = aegon_sdot4_acc(wl.z, xl.z, d);
+    d = aegon_sdot4_acc(wl.w, xl.w, d);
+    d = aegon_sdot4_acc(wh.x, xh.x, d);
+    d = aegon_sdot4_acc(wh.y, xh.y, d);
+    d = aegon_sdot4_acc(wh.z, xh.z, d);
+    d = aegon_sdot4_acc(wh.w, xh.w, d);
+    return float(d);
+}
+
+void unpack_q2_g64_lo(uvec2 lo, uvec2 hi, out uvec4 wl, out uvec4 wh) {
+    uvec4 w = uvec4(lo.x, lo.y, hi.x, hi.y);
+    wl = w & uvec4(0x03030303u);
+    wh = (w >> 2u) & uvec4(0x03030303u);
+}
+
+void unpack_q2_g64_hi(uvec2 lo, uvec2 hi, out uvec4 wl, out uvec4 wh) {
+    uvec4 w = uvec4(lo.x, lo.y, hi.x, hi.y);
+    wl = (w >> 4u) & uvec4(0x03030303u);
+    wh = (w >> 6u) & uvec4(0x03030303u);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint t_base = gl_WorkGroupID.y * 4u;
+    if (t_base >= pc.batch) return;
+
+    uint n_groups64 = pc.cols >> 6u;
+    uint n_q8_groups = n_groups64 << 1u;
+    uint qs_u2_off = pc.qs_word_off >> 1u;
+    uint t_cnt = min(4u, pc.batch - t_base);
+
+    uint t0 = t_base + 0u;
+    uint t1 = t_base + min(1u, t_cnt - 1u);
+    uint t2 = t_base + min(2u, t_cnt - 1u);
+    uint t3 = t_base + min(3u, t_cnt - 1u);
+
+    uint qb0 = pc.q_uvec4_off + t0 * (n_q8_groups << 1u);
+    uint qb1 = pc.q_uvec4_off + t1 * (n_q8_groups << 1u);
+    uint qb2 = pc.q_uvec4_off + t2 * (n_q8_groups << 1u);
+    uint qb3 = pc.q_uvec4_off + t3 * (n_q8_groups << 1u);
+
+    uint mb0 = pc.meta_vec2_off + t0 * n_q8_groups;
+    uint mb1 = pc.meta_vec2_off + t1 * n_q8_groups;
+    uint mb2 = pc.meta_vec2_off + t2 * n_q8_groups;
+    uint mb3 = pc.meta_vec2_off + t3 * n_q8_groups;
+
+    for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {
+        uint r0 = r_base;
+        uint r1 = min(r_base + 1u, pc.rows - 1u);
+        uint r2 = min(r_base + 2u, pc.rows - 1u);
+        uint r3 = min(r_base + 3u, pc.rows - 1u);
+
+        uint s0 = r0 * n_groups64;
+        uint s1 = r1 * n_groups64;
+        uint s2 = r2 * n_groups64;
+        uint s3 = r3 * n_groups64;
+
+        vec4 at0 = vec4(0.0);
+        vec4 at1 = vec4(0.0);
+        vec4 at2 = vec4(0.0);
+        vec4 at3 = vec4(0.0);
+
+        for (uint g = lid; g < n_groups64; g += 64u) {
+            uint q8_g0 = g << 1u;
+            uint q8_v0 = q8_g0 << 1u;
+
+            // Lower 32 elements (Q8 group 2*g)
+            {
+                uvec4 x0l = q_vec[qb0 + q8_v0], x0h = q_vec[qb0 + q8_v0 + 1u]; vec2 m0 = meta[mb0 + q8_g0]; m0.y *= 0.1875;
+                uvec4 x1l = q_vec[qb1 + q8_v0], x1h = q_vec[qb1 + q8_v0 + 1u]; vec2 m1 = meta[mb1 + q8_g0]; m1.y *= 0.1875;
+                uvec4 x2l = q_vec[qb2 + q8_v0], x2h = q_vec[qb2 + q8_v0 + 1u]; vec2 m2 = meta[mb2 + q8_g0]; m2.y *= 0.1875;
+                uvec4 x3l = q_vec[qb3 + q8_v0], x3h = q_vec[qb3 + q8_v0 + 1u]; vec2 m3 = meta[mb3 + q8_g0]; m3.y *= 0.1875;
+
+                uvec4 wl, wh;
+                uint idx = s0 + g;
+                uint qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_lo(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                float ws = read_scale(idx);
+                at0.x = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.x);
+                at1.x = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.x);
+                at2.x = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.x);
+                at3.x = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.x);
+
+                idx = s1 + g;
+                qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_lo(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                ws = read_scale(idx);
+                at0.y = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.y);
+                at1.y = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.y);
+                at2.y = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.y);
+                at3.y = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.y);
+
+                idx = s2 + g;
+                qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_lo(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                ws = read_scale(idx);
+                at0.z = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.z);
+                at1.z = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.z);
+                at2.z = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.z);
+                at3.z = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.z);
+
+                idx = s3 + g;
+                qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_lo(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                ws = read_scale(idx);
+                at0.w = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.w);
+                at1.w = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.w);
+                at2.w = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.w);
+                at3.w = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.w);
+            }
+
+            // Upper 32 elements (Q8 group 2*g + 1)
+            {
+                uint q8_g1 = q8_g0 + 1u;
+                uint q8_v1 = q8_v0 + 2u;
+                uvec4 x0l = q_vec[qb0 + q8_v1], x0h = q_vec[qb0 + q8_v1 + 1u]; vec2 m0 = meta[mb0 + q8_g1]; m0.y *= 0.1875;
+                uvec4 x1l = q_vec[qb1 + q8_v1], x1h = q_vec[qb1 + q8_v1 + 1u]; vec2 m1 = meta[mb1 + q8_g1]; m1.y *= 0.1875;
+                uvec4 x2l = q_vec[qb2 + q8_v1], x2h = q_vec[qb2 + q8_v1 + 1u]; vec2 m2 = meta[mb2 + q8_g1]; m2.y *= 0.1875;
+                uvec4 x3l = q_vec[qb3 + q8_v1], x3h = q_vec[qb3 + q8_v1 + 1u]; vec2 m3 = meta[mb3 + q8_g1]; m3.y *= 0.1875;
+
+                uvec4 wl, wh;
+                uint idx = s0 + g;
+                uint qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_hi(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                float ws = read_scale(idx);
+                at0.x = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.x);
+                at1.x = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.x);
+                at2.x = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.x);
+                at3.x = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.x);
+
+                idx = s1 + g;
+                qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_hi(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                ws = read_scale(idx);
+                at0.y = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.y);
+                at1.y = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.y);
+                at2.y = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.y);
+                at3.y = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.y);
+
+                idx = s2 + g;
+                qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_hi(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                ws = read_scale(idx);
+                at0.z = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.z);
+                at1.z = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.z);
+                at2.z = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.z);
+                at3.z = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.z);
+
+                idx = s3 + g;
+                qoff = qs_u2_off + (idx << 1u);
+                unpack_q2_g64_hi(slab2[qoff], slab2[qoff + 1u], wl, wh);
+                ws = read_scale(idx);
+                at0.w = fma(ws, fma(dot_u2_q8(wl, wh, x0l, x0h), m0.x, m0.y), at0.w);
+                at1.w = fma(ws, fma(dot_u2_q8(wl, wh, x1l, x1h), m1.x, m1.y), at1.w);
+                at2.w = fma(ws, fma(dot_u2_q8(wl, wh, x2l, x2h), m2.x, m2.y), at2.w);
+                at3.w = fma(ws, fma(dot_u2_q8(wl, wh, x3l, x3h), m3.x, m3.y), at3.w);
+            }
+        }
+
+        at0 = subgroupAdd(at0);
+        at1 = subgroupAdd(at1);
+        at2 = subgroupAdd(at2);
+        at3 = subgroupAdd(at3);
+
+        if (gl_NumSubgroups == 1u) {
+            if (lid == 0u) {
+                uint y0 = pc.y_f32_off + (t_base + 0u) * pc.y_row_stride;
+                y_out[y0 + r0] = at0.x;
+                if (r_base + 1u < pc.rows) y_out[y0 + r1] = at0.y;
+                if (r_base + 2u < pc.rows) y_out[y0 + r2] = at0.z;
+                if (r_base + 3u < pc.rows) y_out[y0 + r3] = at0.w;
+                if (t_cnt > 1u) {
+                    uint y1 = pc.y_f32_off + (t_base + 1u) * pc.y_row_stride;
+                    y_out[y1 + r0] = at1.x;
+                    if (r_base + 1u < pc.rows) y_out[y1 + r1] = at1.y;
+                    if (r_base + 2u < pc.rows) y_out[y1 + r2] = at1.z;
+                    if (r_base + 3u < pc.rows) y_out[y1 + r3] = at1.w;
+                }
+                if (t_cnt > 2u) {
+                    uint y2 = pc.y_f32_off + (t_base + 2u) * pc.y_row_stride;
+                    y_out[y2 + r0] = at2.x;
+                    if (r_base + 1u < pc.rows) y_out[y2 + r1] = at2.y;
+                    if (r_base + 2u < pc.rows) y_out[y2 + r2] = at2.z;
+                    if (r_base + 3u < pc.rows) y_out[y2 + r3] = at2.w;
+                }
+                if (t_cnt > 3u) {
+                    uint y3 = pc.y_f32_off + (t_base + 3u) * pc.y_row_stride;
+                    y_out[y3 + r0] = at3.x;
+                    if (r_base + 1u < pc.rows) y_out[y3 + r1] = at3.y;
+                    if (r_base + 2u < pc.rows) y_out[y3 + r2] = at3.z;
+                    if (r_base + 3u < pc.rows) y_out[y3 + r3] = at3.w;
+                }
+            }
+        } else {
+            if (gl_SubgroupInvocationID == 0u) {
+                s_sub[0][gl_SubgroupID] = at0.x;  s_sub[1][gl_SubgroupID] = at1.x;
+                s_sub[2][gl_SubgroupID] = at2.x;  s_sub[3][gl_SubgroupID] = at3.x;
+                s_sub[4][gl_SubgroupID] = at0.y;  s_sub[5][gl_SubgroupID] = at1.y;
+                s_sub[6][gl_SubgroupID] = at2.y;  s_sub[7][gl_SubgroupID] = at3.y;
+                s_sub[8][gl_SubgroupID] = at0.z;  s_sub[9][gl_SubgroupID] = at1.z;
+                s_sub[10][gl_SubgroupID] = at2.z; s_sub[11][gl_SubgroupID] = at3.z;
+                s_sub[12][gl_SubgroupID] = at0.w; s_sub[13][gl_SubgroupID] = at1.w;
+                s_sub[14][gl_SubgroupID] = at2.w; s_sub[15][gl_SubgroupID] = at3.w;
+            }
+            barrier();
+            if (lid < 16u) {
+                uint rk = lid >> 2u;
+                uint tk = lid & 3u;
+                uint r = r_base + rk;
+                if (r < pc.rows && tk < t_cnt) {
+                    float sum = 0.0;
+                    for (uint s = 0u; s < gl_NumSubgroups; s++) sum += s_sub[lid][s];
+                    y_out[pc.y_f32_off + (t_base + tk) * pc.y_row_stride + r] = sum;
+                }
+            }
+            barrier();
+        }
+    }
+}

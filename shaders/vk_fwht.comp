@@ -1,0 +1,106 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Canonical block-diagonal Sylvester Fast Walsh-Hadamard Transform (FWHT) for QuaRot online rotation:
+//   - Supports block sizes B = 64 (had_log2 = 6, scale = 1/sqrt(64) = 0.125) and
+//     B = 128 (had_log2 = 7, scale = 1/sqrt(128))
+//   - Canonical butterfly order (h = 1, 2, 4, ..., B/2) matching aegon_core::quant::fwht_inplace
+//   - Zero-LDS, zero-barrier on 64-wide wavefronts (Adreno 750); 1-stage LDS on wave32 (NVIDIA);
+//     general LDS fallback for narrower subgroups (Mali 16 / Lavapipe)
+//   - Supports both out-of-place (x_f32_off != y_f32_off) and in-place (x_f32_off == y_f32_off)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf  { float x_in[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint total_blocks; // total_elems >> had_log2
+    uint x_f32_off;
+    uint y_f32_off;
+    uint had_log2;     // 6 (B=64) or 7 (B=128)
+} pc;
+
+const float INV_SQRT_64  = 0.125;
+const float INV_SQRT_128 = 0.08838834764831845;
+
+shared float s_buf[2][64];
+
+void fwht64_one(inout float v, uint idx) {
+    if (1u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 1u);  v = ((idx & 1u)  == 0u) ? (v + p) : (p - v); }
+    if (2u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 2u);  v = ((idx & 2u)  == 0u) ? (v + p) : (p - v); }
+    if (4u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 4u);  v = ((idx & 4u)  == 0u) ? (v + p) : (p - v); }
+    if (8u  < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 8u);  v = ((idx & 8u)  == 0u) ? (v + p) : (p - v); }
+    if (16u < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 16u); v = ((idx & 16u) == 0u) ? (v + p) : (p - v); }
+    if (32u < gl_SubgroupSize) { float p = subgroupShuffleXor(v, 32u); v = ((idx & 32u) == 0u) ? (v + p) : (p - v); }
+    if (gl_SubgroupSize < 64u) {
+        for (uint h = gl_SubgroupSize; h < 64u; h <<= 1u) {
+            s_buf[0][idx] = v;
+            barrier();
+            float p = s_buf[0][idx ^ h];
+            v = ((idx & h) == 0u) ? (v + p) : (p - v);
+            barrier();
+        }
+    }
+}
+
+void fwht64_two(inout float v0, inout float v1, uint idx) {
+    if (1u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 1u);  v0 = ((idx & 1u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 1u);  v1 = ((idx & 1u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (2u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 2u);  v0 = ((idx & 2u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 2u);  v1 = ((idx & 2u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (4u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 4u);  v0 = ((idx & 4u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 4u);  v1 = ((idx & 4u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (8u  < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 8u);  v0 = ((idx & 8u)  == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 8u);  v1 = ((idx & 8u)  == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (16u < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 16u); v0 = ((idx & 16u) == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 16u); v1 = ((idx & 16u) == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (32u < gl_SubgroupSize) {
+        float p0 = subgroupShuffleXor(v0, 32u); v0 = ((idx & 32u) == 0u) ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 32u); v1 = ((idx & 32u) == 0u) ? (v1 + p1) : (p1 - v1);
+    }
+    if (gl_SubgroupSize < 64u) {
+        for (uint h = gl_SubgroupSize; h < 64u; h <<= 1u) {
+            s_buf[0][idx] = v0;
+            s_buf[1][idx] = v1;
+            barrier();
+            float p0 = s_buf[0][idx ^ h];
+            float p1 = s_buf[1][idx ^ h];
+            v0 = ((idx & h) == 0u) ? (v0 + p0) : (p0 - v0);
+            v1 = ((idx & h) == 0u) ? (v1 + p1) : (p1 - v1);
+            barrier();
+        }
+    }
+}
+
+void main() {
+    uint idx = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    if (pc.had_log2 == 6u) {
+        for (uint blk = gl_WorkGroupID.x; blk < pc.total_blocks; blk += gl_NumWorkGroups.x) {
+            uint off = blk * 64u + idx;
+            float v = x_in[pc.x_f32_off + off];
+            fwht64_one(v, idx);
+            y_out[pc.y_f32_off + off] = v * INV_SQRT_64;
+        }
+    } else if (pc.had_log2 == 7u) {
+        for (uint blk = gl_WorkGroupID.x; blk < pc.total_blocks; blk += gl_NumWorkGroups.x) {
+            uint base = blk * 128u + idx;
+            float v0 = x_in[pc.x_f32_off + base];
+            float v1 = x_in[pc.x_f32_off + base + 64u];
+            fwht64_two(v0, v1, idx);
+            float a = v0;
+            float b = v1;
+            y_out[pc.y_f32_off + base]       = (a + b) * INV_SQRT_128;
+            y_out[pc.y_f32_off + base + 64u] = (a - b) * INV_SQRT_128;
+        }
+    }
+}

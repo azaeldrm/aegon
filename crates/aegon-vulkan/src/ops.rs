@@ -52,6 +52,36 @@ pub struct QuantActPush {
 }
 
 #[repr(C)]
+pub struct FwhtPush {
+    pub total_blocks: u32,
+    pub x_f32_off: u32,
+    pub y_f32_off: u32,
+    pub had_log2: u32,
+}
+
+#[repr(C)]
+pub struct QuantActHadPush {
+    pub total_blocks: u32,
+    pub x_f32_off: u32,
+    pub q_word_off: u32,
+    pub meta_vec2_off: u32,
+    pub had_log2: u32,
+}
+
+#[repr(C)]
+pub struct Q2GemmDp4aPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
 pub struct Q4GemmDp4aPush {
     pub rows: u32,
     pub cols: u32,
@@ -83,6 +113,7 @@ pub struct Q2g32GemvPush {
     pub x_vec4_off: u32,
     pub y_f32_off: u32,
     pub alpha: f32,
+    pub add_to_y: u32,
 }
 
 #[repr(C)]
@@ -95,6 +126,7 @@ pub struct Q2g32GemvGluPush {
     pub u_sc_word_off: u32,
     pub x_vec4_off: u32,
     pub y_f32_off: u32,
+    pub mode: u32, // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
 }
 
 #[repr(C)]
@@ -303,8 +335,8 @@ impl SlabBuilder {
 
     /// Pack a 2D weight matrix as Q4_G32 SoA and return its word offsets.
     pub fn push_q4_matrix(&mut self, weights: &WeightSource, name: &str) -> Result<Q4MatLoc, String> {
-        if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
-            return Err(format!("Q2 trunk / Hadamard not yet supported on Vulkan (tensor '{name}')"));
+        if weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+            return Err(format!("push_q4_matrix called on Q2 tensor '{name}'; use push_matrix_auto"));
         }
         self.align_cursor();
         let start = self.data.len();
@@ -329,8 +361,8 @@ impl SlabBuilder {
         row_count: usize,
         cols: usize,
     ) -> Result<Q4MatLoc, String> {
-        if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
-            return Err(format!("Q2 trunk / Hadamard not yet supported on Vulkan (tensor '{name}')"));
+        if weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+            return Err(format!("push_q4_matrix_rows called on Q2 tensor '{name}'; use build_lm_head_chunks_auto"));
         }
         self.align_cursor();
         let start = self.data.len();

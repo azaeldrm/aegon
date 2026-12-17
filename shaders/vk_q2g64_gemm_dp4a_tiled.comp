@@ -1,0 +1,205 @@
+#version 450
+
+// High-throughput Coalesced Low-LDS Register-Blocked BK=64 (32x32) Q2_G64 INT8 DP4A (OpSDotAccSat) GEMM!
+//   - 64 threads/WG (8x8 = 1 Adreno wavefront), 32x32 output tile (4x4 strided micro-tile: ty+0/8/16/24)
+//   - Each BK=64 iteration processes 1 full Q2_G64 group (= 2 Q8_G32 groups) with ZERO tail loop!
+//   - Coalesced 64-bit uvec2 weight loads unpack branchlessly into s_w[2][4][32], aligned 1-to-1 with
+//     vk_quant_act / vk_quant_act_had Q8_G32
+//   - Reuses meta buffer via exact IEEE-754 binary fraction 0.1875 (= 1.5 / 8.0 = 3/16)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MBuf  { vec2 meta[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;   // byte_off / 4 (always 128B aligned)
+    uint sc_word_off;   // scales byte_off / 4 (f16 pairs)
+    uint q_uvec4_off;   // Q8_G32 activation buffer offset in uvec4 (16B) units
+    uint meta_vec2_off; // Q8_G32 meta buffer offset in vec2 (8B) units
+    uint y_f32_off;     // output float offset
+    uint batch;         // number of tokens
+    uint y_row_stride;  // output stride between tokens (in floats)
+} pc;
+
+shared uvec2 s_w[2][4][32];
+shared float s_ws[32];
+shared uvec2 s_x[2][4][32];
+shared vec2  s_xm[2][32];
+
+// Patched at build time into SPIR-V `OpSDotAccSat %int %a %b %acc PackedVectorFormat4x8Bit`!
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1u);
+    uvec2 pair = slab2[widx >> 1u];
+    uint word = ((widx & 1u) == 0u) ? pair.x : pair.y;
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tx = lid & 7u;        // 0..7 -> 4 strided tokens (tx + 0, 8, 16, 24)
+    uint ty = lid >> 3u;       // 0..7 -> 4 strided rows   (ty + 0, 8, 16, 24)
+    uint t_base = gl_WorkGroupID.y * 32u;
+    if (t_base >= pc.batch) return;
+
+    uint n_groups64 = pc.cols >> 6u;
+    uint n_q8_groups = n_groups64 << 1u;
+    uint n_q8_uvec4 = n_q8_groups << 1u;
+    uint qs_u2_off = pc.qs_word_off >> 1u;
+
+    uint w_row  = lid >> 1u;   // 0..31
+    uint w_half = lid & 1u;    // 0 = b[0..8], 1 = b[8..16]
+
+    uint x_t0  = lid >> 2u;    // 0..15
+    uint x_t1  = x_t0 + 16u;   // 16..31
+    uint x_sub = lid & 3u;     // 0..3
+    uint x_p   = x_sub >> 1u;  // 0..1 (Q8 group 2g+0 vs 2g+1)
+    uint x_hi  = x_sub & 1u;   // 0..1 (lo vs hi uvec4 -> slices 0,1 vs 2,3)
+    uint x_s0  = x_hi << 1u;
+
+    uint t_g0 = min(t_base + x_t0, pc.batch - 1u);
+    uint t_g1 = min(t_base + x_t1, pc.batch - 1u);
+    uint qb0  = pc.q_uvec4_off + t_g0 * n_q8_uvec4;
+    uint qb1  = pc.q_uvec4_off + t_g1 * n_q8_uvec4;
+    uint mb0  = pc.meta_vec2_off + t_g0 * n_q8_groups;
+    uint mb1  = pc.meta_vec2_off + t_g1 * n_q8_groups;
+
+    for (uint r_base = gl_WorkGroupID.x * 32u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 32u) {
+        uint r_g  = min(r_base + w_row, pc.rows - 1u);
+        uint rs_g = r_g * n_groups64;
+
+        vec4 acc0 = vec4(0.0);
+        vec4 acc1 = vec4(0.0);
+        vec4 acc2 = vec4(0.0);
+        vec4 acc3 = vec4(0.0);
+
+        for (uint g = 0u; g < n_groups64; g++) {
+            // 1. Coalesced Q2_G64 weight load + branch-free 4x8-bit unpack (2 lanes/row = 16B)
+            uint w_idx = rs_g + g;
+            uvec2 raw  = slab2[qs_u2_off + (w_idx << 1u) + w_half];
+
+            s_w[0u][0u + w_half][w_row] = raw & uvec2(0x03030303u);
+            s_w[0u][2u + w_half][w_row] = (raw >> 2u) & uvec2(0x03030303u);
+            s_w[1u][0u + w_half][w_row] = (raw >> 4u) & uvec2(0x03030303u);
+            s_w[1u][2u + w_half][w_row] = (raw >> 6u) & uvec2(0x03030303u);
+            if (w_half == 0u) {
+                s_ws[w_row] = read_scale(w_idx);
+            }
+
+            // 2. Coalesced 64B cache-line Q8_G32 activation loads (2 consecutive Q8 groups = 64 elems)
+            uint g_q8 = g << 1u;
+            uint g_v4 = g << 2u;
+            uvec4 xq0 = q_vec[qb0 + g_v4 + x_sub];
+            s_x[x_p][x_s0 + 0u][x_t0] = xq0.xy;
+            s_x[x_p][x_s0 + 1u][x_t0] = xq0.zw;
+
+            uvec4 xq1 = q_vec[qb1 + g_v4 + x_sub];
+            s_x[x_p][x_s0 + 0u][x_t1] = xq1.xy;
+            s_x[x_p][x_s0 + 1u][x_t1] = xq1.zw;
+
+            if (x_hi == 0u) {
+                vec2 m0 = meta[mb0 + g_q8 + x_p];
+                vec2 m1 = meta[mb1 + g_q8 + x_p];
+                s_xm[x_p][x_t0] = vec2(m0.x, m0.y * 0.1875);
+                s_xm[x_p][x_t1] = vec2(m1.x, m1.y * 0.1875);
+            }
+            barrier();
+
+            // 3. Register-blocked bank-conflict-free DP4A compute (256 OpSDotAccSat per Q2_G64 group!)
+            float ws0 = s_ws[ty + 0u];
+            float ws1 = s_ws[ty + 8u];
+            float ws2 = s_ws[ty + 16u];
+            float ws3 = s_ws[ty + 24u];
+
+            for (uint p = 0u; p < 2u; p++) {
+                ivec4 d0 = ivec4(0);
+                ivec4 d1 = ivec4(0);
+                ivec4 d2 = ivec4(0);
+                ivec4 d3 = ivec4(0);
+
+                for (uint s = 0u; s < 4u; s++) {
+                    uvec2 w0 = s_w[p][s][ty + 0u];
+                    uvec2 w1 = s_w[p][s][ty + 8u];
+                    uvec2 w2 = s_w[p][s][ty + 16u];
+                    uvec2 w3 = s_w[p][s][ty + 24u];
+
+                    uvec2 x0 = s_x[p][s][tx + 0u];
+                    d0.x = aegon_sdot4_acc(w0.x, x0.x, d0.x); d0.x = aegon_sdot4_acc(w0.y, x0.y, d0.x);
+                    d1.x = aegon_sdot4_acc(w1.x, x0.x, d1.x); d1.x = aegon_sdot4_acc(w1.y, x0.y, d1.x);
+                    d2.x = aegon_sdot4_acc(w2.x, x0.x, d2.x); d2.x = aegon_sdot4_acc(w2.y, x0.y, d2.x);
+                    d3.x = aegon_sdot4_acc(w3.x, x0.x, d3.x); d3.x = aegon_sdot4_acc(w3.y, x0.y, d3.x);
+
+                    uvec2 x1 = s_x[p][s][tx + 8u];
+                    d0.y = aegon_sdot4_acc(w0.x, x1.x, d0.y); d0.y = aegon_sdot4_acc(w0.y, x1.y, d0.y);
+                    d1.y = aegon_sdot4_acc(w1.x, x1.x, d1.y); d1.y = aegon_sdot4_acc(w1.y, x1.y, d1.y);
+                    d2.y = aegon_sdot4_acc(w2.x, x1.x, d2.y); d2.y = aegon_sdot4_acc(w2.y, x1.y, d2.y);
+                    d3.y = aegon_sdot4_acc(w3.x, x1.x, d3.y); d3.y = aegon_sdot4_acc(w3.y, x1.y, d3.y);
+
+                    uvec2 x2 = s_x[p][s][tx + 16u];
+                    d0.z = aegon_sdot4_acc(w0.x, x2.x, d0.z); d0.z = aegon_sdot4_acc(w0.y, x2.y, d0.z);
+                    d1.z = aegon_sdot4_acc(w1.x, x2.x, d1.z); d1.z = aegon_sdot4_acc(w1.y, x2.y, d1.z);
+                    d2.z = aegon_sdot4_acc(w2.x, x2.x, d2.z); d2.z = aegon_sdot4_acc(w2.y, x2.y, d2.z);
+                    d3.z = aegon_sdot4_acc(w3.x, x2.x, d3.z); d3.z = aegon_sdot4_acc(w3.y, x2.y, d3.z);
+
+                    uvec2 x3 = s_x[p][s][tx + 24u];
+                    d0.w = aegon_sdot4_acc(w0.x, x3.x, d0.w); d0.w = aegon_sdot4_acc(w0.y, x3.y, d0.w);
+                    d1.w = aegon_sdot4_acc(w1.x, x3.x, d1.w); d1.w = aegon_sdot4_acc(w1.y, x3.y, d1.w);
+                    d2.w = aegon_sdot4_acc(w2.x, x3.x, d2.w); d2.w = aegon_sdot4_acc(w2.y, x3.y, d2.w);
+                    d3.w = aegon_sdot4_acc(w3.x, x3.x, d3.w); d3.w = aegon_sdot4_acc(w3.y, x3.y, d3.w);
+                }
+
+                vec2 xm0 = s_xm[p][tx + 0u];
+                vec2 xm1 = s_xm[p][tx + 8u];
+                vec2 xm2 = s_xm[p][tx + 16u];
+                vec2 xm3 = s_xm[p][tx + 24u];
+                vec4 x_sc = vec4(xm0.x, xm1.x, xm2.x, xm3.x);
+                vec4 x_of = vec4(xm0.y, xm1.y, xm2.y, xm3.y);
+
+                acc0 += ws0 * (vec4(d0) * x_sc + x_of);
+                acc1 += ws1 * (vec4(d1) * x_sc + x_of);
+                acc2 += ws2 * (vec4(d2) * x_sc + x_of);
+                acc3 += ws3 * (vec4(d3) * x_sc + x_of);
+            }
+            barrier();
+        }
+
+        uint r0 = r_base + ty;
+        uint t0 = t_base + tx;
+        if (t0 + 0u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 0u) * pc.y_row_stride;
+            if (r0 + 0u  < pc.rows) y_out[yb + r0 + 0u]  = acc0.x;
+            if (r0 + 8u  < pc.rows) y_out[yb + r0 + 8u]  = acc1.x;
+            if (r0 + 16u < pc.rows) y_out[yb + r0 + 16u] = acc2.x;
+            if (r0 + 24u < pc.rows) y_out[yb + r0 + 24u] = acc3.x;
+        }
+        if (t0 + 8u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 8u) * pc.y_row_stride;
+            if (r0 + 0u  < pc.rows) y_out[yb + r0 + 0u]  = acc0.y;
+            if (r0 + 8u  < pc.rows) y_out[yb + r0 + 8u]  = acc1.y;
+            if (r0 + 16u < pc.rows) y_out[yb + r0 + 16u] = acc2.y;
+            if (r0 + 24u < pc.rows) y_out[yb + r0 + 24u] = acc3.y;
+        }
+        if (t0 + 16u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 16u) * pc.y_row_stride;
+            if (r0 + 0u  < pc.rows) y_out[yb + r0 + 0u]  = acc0.z;
+            if (r0 + 8u  < pc.rows) y_out[yb + r0 + 8u]  = acc1.z;
+            if (r0 + 16u < pc.rows) y_out[yb + r0 + 16u] = acc2.z;
+            if (r0 + 24u < pc.rows) y_out[yb + r0 + 24u] = acc3.z;
+        }
+        if (t0 + 24u < pc.batch) {
+            uint yb = pc.y_f32_off + (t0 + 24u) * pc.y_row_stride;
+            if (r0 + 0u  < pc.rows) y_out[yb + r0 + 0u]  = acc0.w;
+            if (r0 + 8u  < pc.rows) y_out[yb + r0 + 8u]  = acc1.w;
+            if (r0 + 16u < pc.rows) y_out[yb + r0 + 16u] = acc2.w;
+            if (r0 + 24u < pc.rows) y_out[yb + r0 + 24u] = acc3.w;
+        }
+    }
+}
