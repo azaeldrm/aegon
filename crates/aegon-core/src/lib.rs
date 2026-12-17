@@ -2,6 +2,7 @@ pub mod config;
 pub mod format;
 pub mod gguf;
 pub mod gguf_quant;
+pub mod handoff;
 pub mod json;
 pub mod kv_cache;
 pub mod mtp;
