@@ -73,6 +73,21 @@
 #define UDMA_STAT_FLAG_DM_ERROR   (1u << 2)
 #define UDMA_STAT_FLAG_USED       (1u << 3)
 
+// op_init out[4] packed UDMA probe/enable status (when out nLen >= 40):
+//   bits [31:0]  : raw DM0 status word from init self-probe (0 when clean)
+//   bit  32      : enabled (1 if g_udma_enable && g_udma_ok && !g_udma_disabled)
+//   bit  33      : probe_ok (1 if self-probe passed)
+//   bit  34      : probe_timeout
+//   bit  35      : probe_dm_error
+//   bit  36      : probe_mismatch
+//   bits [39:37] : active UDMA mode (0=off, 1=src_bypass=1, 2=src_bypass=0)
+#define UDMA_INIT_OUT_ENABLED     (1u << 0)
+#define UDMA_INIT_OUT_PROBE_OK    (1u << 1)
+#define UDMA_INIT_OUT_TIMEOUT     (1u << 2)
+#define UDMA_INIT_OUT_DM_ERR      (1u << 3)
+#define UDMA_INIT_OUT_MISMATCH    (1u << 4)
+#define UDMA_INIT_OUT_MODE_SHIFT  5u
+
 // Default bounded-wait timeout: 100 ms at 19.2 MHz utimer (1,920,000 ticks).
 // A 128 KB DDR->VTCM tile takes ~2-5 us, so 100 ms is >20,000x headroom while
 // still guaranteeing a stuck DMA engine never hangs the DSP.
@@ -197,6 +212,26 @@ static __attribute__((always_inline)) inline uint64_t udma_pack_stats(
     uint32_t raw_dm_status, uint32_t sw_flags
 ) {
     return ((uint64_t)sw_flags << 32) | (uint64_t)raw_dm_status;
+}
+
+static __attribute__((always_inline)) inline uint64_t udma_pack_init_out(
+    uint32_t raw_dm_status, uint32_t flags, uint32_t active_mode
+) {
+    uint32_t hi = (flags & 0x1Fu) | ((active_mode & 0x7u) << UDMA_INIT_OUT_MODE_SHIFT);
+    return ((uint64_t)hi << 32) | (uint64_t)raw_dm_status;
+}
+
+// Clean & invalidate data cache lines over [addr, addr + len) so a subsequent
+// src_bypass=1 DMA read observes freshly written DSP memory. Uses 32B stride
+// (safe for both 32B and 64B Hexagon cache lines) followed by syncht.
+static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
+    uintptr_t p = ((uintptr_t)addr) & ~(uintptr_t)31u;
+    uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
+    while (p < end) {
+        __asm__ volatile("dccleaninva(%0)" : : "r"(p) : "memory");
+        p += 32u;
+    }
+    __asm__ volatile("syncht" ::: "memory");
 }
 
 // ----------------------------------------------------------------------------
@@ -343,7 +378,11 @@ typedef struct {
     uint64_t n_threads;
     uint64_t vtcm_bytes;
     uint64_t src_bypass;
-    uint64_t reserved;
+    // Diagnostic-only dstate (ctrl bit 31) completion summary across subtests 0..3:
+    //   bits [3:0]   : all_done per subtest s (1 = every completed desc on every thread had bit 31 set)
+    //   bits [7:4]   : any_done per subtest s (1 = at least one completed desc had bit 31 set)
+    //   bits [39:8]  : per-subtest 8-bit detail (lo4 = tail desc per tid, hi4 = head desc per tid)
+    uint64_t dstate_mask;
     udma_probe_test_t tests[UDMA_PROBE_NUM_TESTS];
 } udma_probe_report_t;
 
@@ -362,6 +401,9 @@ typedef struct {
     volatile uint32_t err_acc;
     volatile uint32_t mismatch_acc;
     volatile uint32_t first_bad_off;
+    volatile uint32_t dstate_all_fail;  // set to 1 if any completed desc had dstate==0
+    volatile uint32_t dstate_any_set;   // set to 1 if any completed desc had dstate==1
+    volatile uint32_t dstate_tid_bits;  // lo4 = tail desc per tid, hi4 = head desc per tid
 } udma_probe_job_t;
 
 // Deterministic byte pattern shared between host (`hvx_gemv_bench`) and DSP probe.

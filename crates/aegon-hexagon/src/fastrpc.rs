@@ -248,4 +248,70 @@ impl FastRpc {
             }
         }
     }
+
+    /// Initialize persistent HVX pool + VTCM via Method 2 (`op_init`), passing the
+    /// optional `AEGON_HVX_UDMA` toggle (`0`=off, `1`=enable `src_bypass=1`, `2`=enable `src_bypass=0`).
+    /// Prints one diagnostic line to stderr when `AEGON_HVX_UDMA` requests enable.
+    pub fn dsp_init_with_udma(
+        &self,
+        dsp_handle: u64,
+        req_threads: u32,
+        req_vtcm: u32,
+    ) -> Result<[u64; 5], String> {
+        let udma_flags = read_hvx_udma_env();
+        let init_params = [req_threads, req_vtcm, udma_flags];
+        let mut init_out = [0u64; 5];
+        let mut init_args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_params.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(&init_params),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: init_out.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&init_out),
+                },
+            },
+        ];
+        self.invoke(dsp_handle, 2, 1, 1, &mut init_args)?;
+        if init_out[0] != 0 {
+            return Err(format!("DSP op_init failed with status {}", init_out[0]));
+        }
+        if udma_flags != 0 {
+            let out4 = init_out[4];
+            let dm_status = (out4 & 0xFFFF_FFFF) as u32;
+            let hi = (out4 >> 32) as u32;
+            let enabled = (hi & (1u32 << 0)) != 0;
+            let probe_ok = (hi & (1u32 << 1)) != 0;
+            let timeout = (hi & (1u32 << 2)) != 0;
+            let dm_err = (hi & (1u32 << 3)) != 0;
+            let mismatch = (hi & (1u32 << 4)) != 0;
+            let active_mode = (hi >> 5) & 0x7u32;
+            if enabled && probe_ok {
+                eprintln!(
+                    "aegon-hexagon: UDMA enabled (probe ok, mode {active_mode}, dm_status=0x{dm_status:08x})"
+                );
+            } else {
+                eprintln!(
+                    "aegon-hexagon: UDMA requested (mode {udma_flags}) but probe failed (status 0x{out4:016x}, dm=0x{dm_status:08x}, timeout={}, dm_err={}, mismatch={}), using l2fetch",
+                    timeout as u8, dm_err as u8, mismatch as u8
+                );
+            }
+        }
+        Ok(init_out)
+    }
+}
+
+/// Read `AEGON_HVX_UDMA` host toggle once:
+/// - `"1"` => 1 (enable UDMA with `src_bypass=1`)
+/// - `"2"` => 2 (enable UDMA with `src_bypass=0`)
+/// - unset / `"0"` / other => 0 (off, exact l2fetch behavior)
+pub fn read_hvx_udma_env() -> u32 {
+    match std::env::var("AEGON_HVX_UDMA").ok().as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    }
 }

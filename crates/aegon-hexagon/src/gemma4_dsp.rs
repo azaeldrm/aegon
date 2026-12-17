@@ -149,28 +149,14 @@ impl Gemma4HexagonModel {
         let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
         let dsp_handle = rpc.open(uri)?;
 
-        // Initialize 4-HVX persistent pool + 8 MB VTCM + Turbo power vote
-        let init_params = [4u32, 8u32 * 1024 * 1024];
-        let mut init_out = [0u64; 4];
-        let mut init_args = [
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: init_params.as_ptr() as *mut c_void,
-                    n_len: std::mem::size_of_val(&init_params),
-                },
-            },
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: init_out.as_mut_ptr().cast(),
-                    n_len: std::mem::size_of_val(&init_out),
-                },
-            },
-        ];
-        rpc.invoke(dsp_handle, 2, 1, 1, &mut init_args)?;
-        if init_out[0] != 0 {
-            rpc.close(dsp_handle);
-            return Err(format!("DSP op_init failed with status {}", init_out[0]));
-        }
+        // Initialize 4-HVX persistent pool + 8 MB VTCM + Turbo power vote (+ optional AEGON_HVX_UDMA self-probe)
+        let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
+            Ok(out) => out,
+            Err(e) => {
+                rpc.close(dsp_handle);
+                return Err(e);
+            }
+        };
 
         // Compute KV cache byte layout for all non-shared producer layers (0..first_kv_shared_layer)
         let first_shared = cfg.first_kv_shared_layer();

@@ -1215,19 +1215,13 @@ static void hvx_q3_glu_quant_block(
     }
 }
 
-__attribute__((noinline))
-static void run_q3_gemv_glu_quant_slice(uint32_t tid) {
-    const q3_gemv_glu_job_t *gj = &g_ctx.q3_glu_job;
-    uint32_t nt = g_ctx.n_threads;
+// Shared l2fetch Q3_G32 fused gate+up+GLU+quant loop over row-groups [g_start..g_end).
+static void run_q3_gemv_glu_quant_range(
+    const q3_gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t tid
+) {
+    if (g_start >= g_end) return;
     uint32_t rows = gj->rows;
     uint32_t cols = gj->cols;
-    uint32_t n_row_groups = rows >> 5;
-    uint32_t chunk_g = (n_row_groups + nt - 1u) / nt;
-    uint32_t g0 = tid * chunk_g;
-    uint32_t g1 = g0 + chunk_g;
-    if (g0 >= n_row_groups) return;
-    if (g1 > n_row_groups) g1 = n_row_groups;
-
     uint32_t lo2_stride = cols >> 2;
     uint32_t hi1_stride = cols >> 3;
     uint32_t n_col_groups = cols >> 5;
@@ -1244,20 +1238,19 @@ static void run_q3_gemv_glu_quant_slice(uint32_t tid) {
 
     float g64[64] __attribute__((aligned(128)));
     float u64[64] __attribute__((aligned(128)));
-    uint32_t dst_is_q3 = gj->dst_is_q3;
 
     // Warmup L2 prefetch for first gate block
     {
-        uint32_t first_ng = (g1 - g0) >= 2u ? 2u : 1u;
+        uint32_t first_ng = (g_end - g_start) >= 2u ? 2u : 1u;
         uint32_t first_rows = first_ng << 5;
-        uint32_t r_first = g0 << 5;
+        uint32_t r_first = g_start << 5;
         l2fetch_1d(gj->gate_lo2 + (size_t)r_first * lo2_stride, first_rows * lo2_stride);
         l2fetch_1d(gj->gate_hi1 + (size_t)r_first * hi1_stride, first_rows * hi1_stride);
         l2fetch_1d(gj->gate_sc  + (size_t)r_first * n_col_groups, first_rows * sc_row_bytes);
     }
 
-    for (uint32_t g = g0; g < g1; ) {
-        uint32_t ng = (g1 - g) >= 2u ? 2u : 1u;
+    for (uint32_t g = g_start; g < g_end; ) {
+        uint32_t ng = (g_end - g) >= 2u ? 2u : 1u;
         uint32_t blk_rows = ng << 5;
         uint32_t r_base = g << 5;
         uint32_t fast_safe = (r_base + blk_rows <= r_safe_limit) ? 1u : 0u;
@@ -1269,8 +1262,8 @@ static void run_q3_gemv_glu_quant_slice(uint32_t tid) {
         run_q3_gemv_subblock(gj->gate_lo2, gj->gate_hi1, gj->gate_sc, g64, r_base, blk_rows, cols, fast_safe, v_tail_mask, pad64);
 
         // Cross-handoff prefetch: prefetch next gate block while running up
-        if (g + ng < g1) {
-            uint32_t next_ng = (g1 - (g + ng)) >= 2u ? 2u : 1u;
+        if (g + ng < g_end) {
+            uint32_t next_ng = (g_end - (g + ng)) >= 2u ? 2u : 1u;
             uint32_t next_rows = next_ng << 5;
             uint32_t r_next = (g + ng) << 5;
             l2fetch_1d(gj->gate_lo2 + (size_t)r_next * lo2_stride, next_rows * lo2_stride);
@@ -1282,23 +1275,195 @@ static void run_q3_gemv_glu_quant_slice(uint32_t tid) {
         hvx_q3_glu_quant_block(g64, u64, g, ng, gj);
         g += ng;
     }
-    if (tid == 0) {
-        uint32_t pad_end = (n_row_groups + 63u) & ~63u;
-        if (dst_is_q3) {
-            for (uint32_t g = n_row_groups; g < pad_end; g++) {
-                gj->dst_q3_sc_hf[g] = 0;
-                gj->dst_q3_sum_x7[g] = 0;
-                __asm__ volatile("" ::: "memory");
-            }
-        } else {
-            for (uint32_t g = n_row_groups; g < pad_end; g++) {
-                gj->dst_q4_sc_f32[g] = 0.0f;
-                gj->dst_q4_sc_hf[g] = 0;
-                gj->dst_q4_sum_x8[g] = 0;
-                __asm__ volatile("" ::: "memory");
-            }
+}
+
+static inline void hvx_q3_glu_pad_tail(const q3_gemv_glu_job_t *gj, uint32_t n_row_groups) {
+    uint32_t pad_end = (n_row_groups + 63u) & ~63u;
+    if (gj->dst_is_q3) {
+        for (uint32_t g = n_row_groups; g < pad_end; g++) {
+            gj->dst_q3_sc_hf[g] = 0;
+            gj->dst_q3_sum_x7[g] = 0;
+            __asm__ volatile("" ::: "memory");
+        }
+    } else {
+        for (uint32_t g = n_row_groups; g < pad_end; g++) {
+            gj->dst_q4_sc_f32[g] = 0.0f;
+            gj->dst_q4_sc_hf[g] = 0;
+            gj->dst_q4_sum_x8[g] = 0;
+            __asm__ volatile("" ::: "memory");
         }
     }
+}
+
+__attribute__((noinline))
+static void run_q3_gemv_glu_quant_slice(uint32_t tid) {
+    const q3_gemv_glu_job_t *gj = &g_ctx.q3_glu_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = gj->rows;
+    uint32_t n_row_groups = rows >> 5;
+    uint32_t chunk_g = (n_row_groups + nt - 1u) / nt;
+    uint32_t g0 = tid * chunk_g;
+    uint32_t g1 = g0 + chunk_g;
+    if (g0 >= n_row_groups) return;
+    if (g1 > n_row_groups) g1 = n_row_groups;
+
+    run_q3_gemv_glu_quant_range(gj, g0, g1, tid);
+    if (tid == 0u) hvx_q3_glu_pad_tail(gj, n_row_groups);
+}
+
+// Hardware User DMA double-buffered Q3_G32 fused gate+up+GeGLU/SwiGLU+quant!
+// Streams gate (lo2+hi1+sc) + up (lo2+hi1+sc) for the same row block in ONE 6-desc chained launch.
+// Per-thread 128 KB ping-pong slot layout:
+//   [0   ..  32 KB) : gate_lo2  (128B aligned)
+//   [32  ..  48 KB) : gate_hi1  (128B aligned)
+//   [48  ..  64 KB) : gate_sc   (128B aligned, >= 1024B safe tail padding)
+//   [64  ..  96 KB) : up_lo2    (128B aligned)
+//   [96  .. 112 KB) : up_hi1    (128B aligned)
+//   [112 .. 128 KB) : up_sc     (128B aligned, >= 1024B safe tail padding)
+__attribute__((noinline))
+static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
+    const q3_gemv_glu_job_t *gj = &g_ctx.q3_glu_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = gj->rows;
+    uint32_t cols = gj->cols;
+    uint32_t n_row_groups = rows >> 5;
+    uint32_t chunk_g = (n_row_groups + nt - 1u) / nt;
+    uint32_t g0 = tid * chunk_g;
+    uint32_t g1 = g0 + chunk_g;
+    if (g0 >= n_row_groups) return;
+    if (g1 > n_row_groups) g1 = n_row_groups;
+
+    uint32_t lo2_stride   = cols >> 2;
+    uint32_t hi1_stride   = cols >> 3;
+    uint32_t n_col_groups = cols >> 5;
+    uint32_t sc_row_bytes = n_col_groups << 1;
+
+    // Largest power-of-2 tile rows in {64, 32, 16, 8, 4, 2} fitting gate+up in 128 KB with >= 1024B scale padding.
+    uint32_t sub_rows = 64u;
+    while (sub_rows >= 2u) {
+        if (sub_rows * lo2_stride <= 32u * 1024u
+            && sub_rows * hi1_stride <= 16u * 1024u
+            && sub_rows * sc_row_bytes <= 15u * 1024u) {
+            break;
+        }
+        sub_rows >>= 1;
+    }
+
+    if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
+        || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
+        || (cols & 511u) != 0u
+        || sub_rows < 2u) {
+        __atomic_fetch_or(&g_ctx.q3_glu_job.udma_flags, UDMA_STAT_FLAG_FALLBACK, __ATOMIC_RELAXED);
+        run_q3_gemv_glu_quant_range(gj, g0, g1, tid);
+        if (tid == 0u) hvx_q3_glu_pad_tail(gj, n_row_groups);
+        return;
+    }
+
+    uint64_t *pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
+    uint8_t *slot_buf[2];
+    slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+
+    udma_desc_slot_t *desc_bank[2];
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 8u;
+
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(gj->udma_mode);
+    uint32_t dm_st = 0u;
+    uint32_t sw_flags = UDMA_STAT_FLAG_USED;
+
+    float g64[64] __attribute__((aligned(128)));
+    float u64[64] __attribute__((aligned(128)));
+
+    uint32_t r0 = g0 << 5;
+    uint32_t r1 = g1 << 5;
+    uint32_t cur = 0u;
+    uint32_t r_cur = r0;
+    uint32_t take_cur = (r1 - r_cur) < sub_rows ? (r1 - r_cur) : sub_rows;
+    {
+        udma_desc_1d_t *d0 = &desc_bank[0][0].d1;
+        udma_desc_1d_t *d1 = &desc_bank[0][1].d1;
+        udma_desc_1d_t *d2 = &desc_bank[0][2].d1;
+        udma_desc_1d_t *d3 = &desc_bank[0][3].d1;
+        udma_desc_1d_t *d4 = &desc_bank[0][4].d1;
+        udma_desc_1d_t *d5 = &desc_bank[0][5].d1;
+        udma_build_1d(d0, d1,   gj->gate_lo2 + (size_t)r_cur * lo2_stride,   slot_buf[0] + 0u,            take_cur * lo2_stride,   ctrl_flags);
+        udma_build_1d(d1, d2,   gj->gate_hi1 + (size_t)r_cur * hi1_stride,   slot_buf[0] + 32u * 1024u,   take_cur * hi1_stride,   ctrl_flags);
+        udma_build_1d(d2, d3,   gj->gate_sc  + (size_t)r_cur * n_col_groups, slot_buf[0] + 48u * 1024u,   take_cur * sc_row_bytes, ctrl_flags);
+        udma_build_1d(d3, d4,   gj->up_lo2   + (size_t)r_cur * lo2_stride,   slot_buf[0] + 64u * 1024u,   take_cur * lo2_stride,   ctrl_flags);
+        udma_build_1d(d4, d5,   gj->up_hi1   + (size_t)r_cur * hi1_stride,   slot_buf[0] + 96u * 1024u,   take_cur * hi1_stride,   ctrl_flags);
+        udma_build_1d(d5, NULL, gj->up_sc    + (size_t)r_cur * n_col_groups, slot_buf[0] + 112u * 1024u,  take_cur * sc_row_bytes, ctrl_flags);
+        udma_desc_publish(d0); udma_desc_publish(d1); udma_desc_publish(d2);
+        udma_desc_publish(d3); udma_desc_publish(d4); udma_desc_publish(d5);
+        udma_start(d0);
+    }
+
+    while (r_cur < r1) {
+        uint32_t dm_raw = 0u;
+        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+        dm_st |= dm_raw;
+        if (rc != UDMA_OK) {
+            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            run_q3_gemv_glu_quant_range(gj, r_cur >> 5, g1, tid);
+            break;
+        }
+
+        uint32_t r_next = r_cur + take_cur;
+        uint32_t take_next = 0u;
+        uint32_t nxt = cur ^ 1u;
+        if (r_next < r1) {
+            take_next = (r1 - r_next) < sub_rows ? (r1 - r_next) : sub_rows;
+            udma_desc_1d_t *d0 = &desc_bank[nxt][0].d1;
+            udma_desc_1d_t *d1 = &desc_bank[nxt][1].d1;
+            udma_desc_1d_t *d2 = &desc_bank[nxt][2].d1;
+            udma_desc_1d_t *d3 = &desc_bank[nxt][3].d1;
+            udma_desc_1d_t *d4 = &desc_bank[nxt][4].d1;
+            udma_desc_1d_t *d5 = &desc_bank[nxt][5].d1;
+            udma_build_1d(d0, d1,   gj->gate_lo2 + (size_t)r_next * lo2_stride,   slot_buf[nxt] + 0u,            take_next * lo2_stride,   ctrl_flags);
+            udma_build_1d(d1, d2,   gj->gate_hi1 + (size_t)r_next * hi1_stride,   slot_buf[nxt] + 32u * 1024u,   take_next * hi1_stride,   ctrl_flags);
+            udma_build_1d(d2, d3,   gj->gate_sc  + (size_t)r_next * n_col_groups, slot_buf[nxt] + 48u * 1024u,   take_next * sc_row_bytes, ctrl_flags);
+            udma_build_1d(d3, d4,   gj->up_lo2   + (size_t)r_next * lo2_stride,   slot_buf[nxt] + 64u * 1024u,   take_next * lo2_stride,   ctrl_flags);
+            udma_build_1d(d4, d5,   gj->up_hi1   + (size_t)r_next * hi1_stride,   slot_buf[nxt] + 96u * 1024u,   take_next * hi1_stride,   ctrl_flags);
+            udma_build_1d(d5, NULL, gj->up_sc    + (size_t)r_next * n_col_groups, slot_buf[nxt] + 112u * 1024u,  take_next * sc_row_bytes, ctrl_flags);
+            udma_desc_publish(d0); udma_desc_publish(d1); udma_desc_publish(d2);
+            udma_desc_publish(d3); udma_desc_publish(d4); udma_desc_publish(d5);
+            udma_start(d0);
+        }
+
+        if (sub_rows >= 32u) {
+            run_q3_gemv_subblock_vtcm(
+                slot_buf[cur] + 0u, slot_buf[cur] + 32u * 1024u,
+                (const uint16_t *)(slot_buf[cur] + 48u * 1024u), g64, take_cur, cols, pad64
+            );
+            run_q3_gemv_subblock_vtcm(
+                slot_buf[cur] + 64u * 1024u, slot_buf[cur] + 96u * 1024u,
+                (const uint16_t *)(slot_buf[cur] + 112u * 1024u), u64, take_cur, cols, pad64
+            );
+            hvx_q3_glu_quant_block(g64, u64, r_cur >> 5, take_cur >> 5, gj);
+        } else {
+            uint32_t acc_off = r_cur & 31u;
+            run_q3_gemv_subblock_vtcm(
+                slot_buf[cur] + 0u, slot_buf[cur] + 32u * 1024u,
+                (const uint16_t *)(slot_buf[cur] + 48u * 1024u), g64 + acc_off, take_cur, cols, pad64
+            );
+            run_q3_gemv_subblock_vtcm(
+                slot_buf[cur] + 64u * 1024u, slot_buf[cur] + 96u * 1024u,
+                (const uint16_t *)(slot_buf[cur] + 112u * 1024u), u64 + acc_off, take_cur, cols, pad64
+            );
+            if (acc_off + take_cur == 32u) {
+                hvx_q3_glu_quant_block(g64, u64, r_cur >> 5, 1u, gj);
+            }
+        }
+
+        r_cur = r_next;
+        take_cur = take_next;
+        cur = nxt;
+    }
+
+    if (tid == 0u) hvx_q3_glu_pad_tail(gj, n_row_groups);
+    __atomic_fetch_or(&g_ctx.q3_glu_job.udma_status, dm_st, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&g_ctx.q3_glu_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
 // ============================================================================
