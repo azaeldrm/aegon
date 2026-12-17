@@ -3,9 +3,13 @@
 //! in ONE single Vulkan command buffer submission per token (zero per-op CPU-GPU sync stalls!).
 
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aegon_core::config::Qwen35Config;
+use aegon_core::handoff::{
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
+    f16_head_major_to_q8g32, q8g32_to_f16_head_major,
+};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
@@ -256,8 +260,10 @@ pub struct Qwen35VulkanSession {
     verify_m_buf: Option<VkBuf>,
     verify_snap_buf: Option<VkBuf>,
     verify_snap_stride: usize,
+    verify_pending_batch: usize,
     verify_h_tmp: Vec<f32>,
     h_tmp: Vec<f32>,
+    logits_valid: bool,
     pub logits: Vec<f32>,
 }
 
@@ -330,8 +336,10 @@ impl Qwen35VulkanSession {
             verify_m_buf: None,
             verify_snap_buf: None,
             verify_snap_stride: 0,
+            verify_pending_batch: 0,
             verify_h_tmp: Vec::new(),
             h_tmp: vec![0.0f32; hs],
+            logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -339,6 +347,9 @@ impl Qwen35VulkanSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.verify_pending_batch = 0;
+        self.logits_valid = false;
+        self.logits.fill(0.0);
         unsafe { ptr::write_bytes(self.state_buf.mapped, 0, self.model.state_total_f32 * 4) };
         let kv_bytes = self.model.kv_buf_u32 * 4;
         for kb in &self.kv_bufs {
@@ -602,6 +613,8 @@ impl Qwen35VulkanSession {
 
         vk.submit_and_wait()?;
         self.pos += b;
+        self.verify_pending_batch = b;
+        self.logits_valid = false;
         out_logits.resize_with(b, || vec![0.0f32; cfg.vocab_size]);
         for t in 0..b {
             out_logits[t].resize(cfg.vocab_size, 0.0);
@@ -619,6 +632,18 @@ impl Qwen35VulkanSession {
     ///   `state_buf` in < 1 ms with ZERO layer replay! FullAttn KV slots `0..pos0+keep_tokens` are already exact.
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
+        if keep_tokens < 1 || keep_tokens > batch_len {
+            return Err(format!(
+                "commit_verify invalid keep_tokens={keep_tokens} for batch_len={batch_len}"
+            ));
+        }
+        if self.verify_pending_batch != batch_len {
+            return Err(format!(
+                "commit_verify called without matching pending verify batch (pending={}, got={batch_len})",
+                self.verify_pending_batch
+            ));
+        }
+        self.verify_pending_batch = 0;
         if keep_tokens == batch_len {
             return Ok(());
         }
@@ -1106,6 +1131,7 @@ impl Qwen35VulkanSession {
 
                 vk.submit_and_wait()?;
                 self.pos += b;
+                self.verify_pending_batch = 0;
                 offset += b;
 
                 if is_final_chunk {
@@ -1113,6 +1139,9 @@ impl Qwen35VulkanSession {
                         let src = (self.io_buf.mapped as *const f32).add(logits_io_f32 as usize);
                         ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
                     }
+                    self.logits_valid = true;
+                } else {
+                    self.logits_valid = false;
                 }
             }
             Ok(())
@@ -1505,12 +1534,395 @@ impl Qwen35VulkanSession {
 
         vk.submit_and_wait()?;
         self.pos += 1;
+        self.verify_pending_batch = 0;
 
         if compute_logits {
             unsafe {
                 let src = (self.io_buf.mapped as *const f32).add(logits_io_f32 as usize);
                 ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
             }
+            self.logits_valid = true;
+        } else {
+            self.logits_valid = false;
+        }
+        Ok(())
+    }
+}
+
+fn validate_qwen35_handoff(
+    cfg: &Qwen35Config,
+    max_ctx: usize,
+    st: &HandoffState,
+) -> Result<(), String> {
+    if st.arch != "qwen35" {
+        return Err(format!("handoff arch mismatch: expected \"qwen35\", got {:?}", st.arch));
+    }
+    if st.pos > max_ctx {
+        return Err(format!("handoff pos {} exceeds session max_ctx {}", st.pos, max_ctx));
+    }
+    if cfg.head_dim % 64 != 0 {
+        return Err(format!("Qwen3.5 KV handoff requires head_dim % 64 == 0, got {}", cfg.head_dim));
+    }
+    if st.layers.len() != cfg.num_hidden_layers {
+        return Err(format!(
+            "handoff layer count mismatch: expected {}, got {}",
+            cfg.num_hidden_layers,
+            st.layers.len()
+        ));
+    }
+    if !st.logits.is_empty() && st.logits.len() != cfg.vocab_size {
+        return Err(format!(
+            "handoff logits len mismatch: expected 0 or {}, got {}",
+            cfg.vocab_size,
+            st.logits.len()
+        ));
+    }
+    let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
+    let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
+    for (l, ls) in st.layers.iter().enumerate() {
+        if cfg.is_full_attention(l) {
+            let LayerState::Kv(kv) = ls else {
+                return Err(format!("handoff layer {l}: expected LayerState::Kv for full attention"));
+            };
+            if kv.n_kv != cfg.num_key_value_heads || kv.head_dim != cfg.head_dim {
+                return Err(format!(
+                    "handoff layer {l}: kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
+                    kv.n_kv, kv.head_dim, cfg.num_key_value_heads, cfg.head_dim
+                ));
+            }
+            if kv.sliding {
+                return Err(format!("handoff layer {l}: Qwen3.5 full-attention layer must be linear (sliding == false)"));
+            }
+            if st.pos > kv.cap {
+                return Err(format!("handoff layer {l}: pos {} exceeds kv.cap {}", st.pos, kv.cap));
+            }
+            let expected = kv.n_kv * kv.cap * kv.head_dim;
+            if kv.k.len() != expected || kv.v.len() != expected {
+                return Err(format!(
+                    "handoff layer {l}: kv buffer len mismatch (k={}, v={}, expected={expected})",
+                    kv.k.len(),
+                    kv.v.len()
+                ));
+            }
+        } else {
+            let LayerState::Recurrent(r) = ls else {
+                return Err(format!("handoff layer {l}: expected LayerState::Recurrent for DeltaNet"));
+            };
+            if r.conv.len() != conv_len || r.s.len() != s_len {
+                return Err(format!(
+                    "handoff layer {l}: DeltaNet state len mismatch (conv={}, s={}, expected conv={conv_len}, s={s_len})",
+                    r.conv.len(),
+                    r.s.len()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl KvStateHandoff for Qwen35VulkanSession {
+    fn handoff_arch(&self) -> &'static str {
+        "qwen35"
+    }
+
+    /// Export Qwen3.5 Vulkan state to canonical [`HandoffState`]:
+    /// - Full-attention layers: Q8_G32 slot-major (`kv_bufs[i]`: `K_q8 | K_sc | V_q8 | V_sc`)
+    ///   dequantized to canonical FP16 head-major `[n_kv][self.max_ctx][head_dim]` (linear).
+    /// - Gated DeltaNet layers: bit-exact f32 `memcpy` — Vulkan `vk_conv_silu.comp` stores
+    ///   `[(conv_kernel - 1)][qkv_dim]` oldest-row-first and `vk_deltanet.comp` stores
+    ///   `[n_v_heads][d_k][d_v]` row-major, both identical to canonical layout.
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        if hd % 64 != 0 {
+            return Err(format!("Qwen3.5 KV handoff requires head_dim % 64 == 0, got {hd}"));
+        }
+        let kv_dim = n_kv * hd;
+        let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
+        let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
+        let src_cap = self.model.max_ctx;
+        let dst_cap = self.max_ctx;
+        let kv_q8_words = src_cap * (kv_dim / 4);
+        let kv_sc_words = src_cap * (kv_dim / 64);
+        let pos = self.pos;
+
+        out.arch.clear();
+        out.arch.push_str("qwen35");
+        out.pos = pos;
+
+        if out.layers.len() != cfg.num_hidden_layers {
+            out.layers.clear();
+            out.layers.reserve(cfg.num_hidden_layers);
+            for l in 0..cfg.num_hidden_layers {
+                if cfg.is_full_attention(l) {
+                    out.layers.push(LayerState::Kv(KvLayerF16::new(n_kv, hd, dst_cap, false)));
+                } else {
+                    out.layers.push(LayerState::Recurrent(RecurrentLayerState {
+                        conv: vec![0.0; conv_len],
+                        s: vec![0.0; s_len],
+                    }));
+                }
+            }
+        } else {
+            for (l, slot) in out.layers.iter_mut().enumerate() {
+                if cfg.is_full_attention(l) {
+                    match slot {
+                        LayerState::Kv(kv) => kv.reshape(n_kv, hd, dst_cap, false),
+                        _ => *slot = LayerState::Kv(KvLayerF16::new(n_kv, hd, dst_cap, false)),
+                    }
+                } else {
+                    match slot {
+                        LayerState::Recurrent(r) => {
+                            r.conv.resize(conv_len, 0.0);
+                            r.s.resize(s_len, 0.0);
+                        }
+                        _ => {
+                            *slot = LayerState::Recurrent(RecurrentLayerState {
+                                conv: vec![0.0; conv_len],
+                                s: vec![0.0; s_len],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        enum ExportJob<'a> {
+            KvHalf { q8: &'a [u32], sc: &'a [u32], dst: &'a mut [u16] },
+            DeltaNet {
+                conv_src: &'a [f32],
+                s_src: &'a [f32],
+                conv_dst: &'a mut [f32],
+                s_dst: &'a mut [f32],
+            },
+        }
+
+        let st_f32 = unsafe {
+            std::slice::from_raw_parts(self.state_buf.mapped as *const f32, self.model.state_total_f32)
+        };
+        let mut jobs: Vec<ExportJob<'_>> = Vec::with_capacity(cfg.num_hidden_layers + self.model.num_kv_bufs);
+
+        for (layer, out_slot) in self.model.layers.iter().zip(out.layers.iter_mut()) {
+            match (&layer.spec, out_slot) {
+                (
+                    VkLayerSpec::FullAttn { kv_buf_idx, kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc, .. },
+                    LayerState::Kv(kv),
+                ) => {
+                    if pos > 0 {
+                        let raw = unsafe {
+                            std::slice::from_raw_parts(
+                                self.kv_bufs[*kv_buf_idx].mapped as *const u32,
+                                self.model.kv_buf_u32,
+                            )
+                        };
+                        let (kq, ks) = (*kv_k_q8 as usize, *kv_k_sc as usize);
+                        let (vq, vs) = (*kv_v_q8 as usize, *kv_v_sc as usize);
+                        jobs.push(ExportJob::KvHalf {
+                            q8: &raw[kq..kq + kv_q8_words],
+                            sc: &raw[ks..ks + kv_sc_words],
+                            dst: &mut kv.k,
+                        });
+                        jobs.push(ExportJob::KvHalf {
+                            q8: &raw[vq..vq + kv_q8_words],
+                            sc: &raw[vs..vs + kv_sc_words],
+                            dst: &mut kv.v,
+                        });
+                    }
+                }
+                (
+                    VkLayerSpec::DeltaNet { state_conv_f32, state_s_f32, .. },
+                    LayerState::Recurrent(r),
+                ) => {
+                    let c0 = *state_conv_f32 as usize;
+                    let s0 = *state_s_f32 as usize;
+                    jobs.push(ExportJob::DeltaNet {
+                        conv_src: &st_f32[c0..c0 + conv_len],
+                        s_src: &st_f32[s0..s0 + s_len],
+                        conv_dst: &mut r.conv,
+                        s_dst: &mut r.s,
+                    });
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let run_job = |job: ExportJob<'_>| match job {
+            ExportJob::KvHalf { q8, sc, dst } => {
+                q8g32_to_f16_head_major(q8, sc, n_kv, hd, src_cap, false, dst_cap, false, 0..pos, dst);
+            }
+            ExportJob::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
+                conv_dst.copy_from_slice(conv_src);
+                s_dst.copy_from_slice(s_src);
+            }
+        };
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(jobs.len().max(1));
+        if n_threads <= 1 {
+            for job in jobs {
+                run_job(job);
+            }
+        } else {
+            let queue = Mutex::new(jobs);
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| {
+                        while let Some(job) = queue.lock().unwrap().pop() {
+                            run_job(job);
+                        }
+                    });
+                }
+            });
+        }
+
+        if self.logits_valid {
+            out.logits.resize(self.logits.len(), 0.0);
+            out.logits.copy_from_slice(&self.logits);
+        } else {
+            out.logits.clear();
+        }
+        Ok(())
+    }
+
+    /// Import canonical [`HandoffState`] into this Vulkan session (requantizing FP16 KV to Q8_G32
+    /// and copying DeltaNet f32 state in parallel across layers/K/V). On error `self` is unchanged.
+    fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        validate_qwen35_handoff(cfg, self.max_ctx, st)?;
+
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        let kv_dim = n_kv * hd;
+        let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
+        let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
+        let dst_cap = self.model.max_ctx;
+        let kv_q8_words = dst_cap * (kv_dim / 4);
+        let kv_sc_words = dst_cap * (kv_dim / 64);
+        let pos = st.pos;
+
+        enum ImportJob<'a> {
+            KvHalf {
+                src: &'a [u16],
+                src_cap: usize,
+                q8: &'a mut [u32],
+                sc: &'a mut [u32],
+            },
+            DeltaNet {
+                conv_src: &'a [f32],
+                s_src: &'a [f32],
+                conv_dst: &'a mut [f32],
+                s_dst: &'a mut [f32],
+            },
+        }
+
+        let mut st_rest = unsafe {
+            std::slice::from_raw_parts_mut(
+                self.state_buf.mapped as *mut f32,
+                self.model.state_total_f32,
+            )
+        };
+        let mut st_cursor = 0usize;
+        let mut kv_iter = self.kv_bufs.iter_mut();
+        let mut jobs: Vec<ImportJob<'_>> = Vec::with_capacity(cfg.num_hidden_layers + self.model.num_kv_bufs);
+
+        for (layer, in_slot) in self.model.layers.iter().zip(st.layers.iter()) {
+            match (&layer.spec, in_slot) {
+                (
+                    VkLayerSpec::FullAttn { kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc, .. },
+                    LayerState::Kv(kv),
+                ) => {
+                    let kb = kv_iter.next().expect("kv_bufs length matches FullAttn layer count");
+                    debug_assert_eq!(*kv_k_q8 as usize, 0);
+                    debug_assert_eq!(*kv_k_sc as usize, kv_q8_words);
+                    debug_assert_eq!(*kv_v_q8 as usize, kv_q8_words + kv_sc_words);
+                    debug_assert_eq!(*kv_v_sc as usize, 2 * kv_q8_words + kv_sc_words);
+                    if pos > 0 {
+                        let raw = unsafe {
+                            std::slice::from_raw_parts_mut(kb.mapped as *mut u32, self.model.kv_buf_u32)
+                        };
+                        let (k_q8, r1) = raw.split_at_mut(kv_q8_words);
+                        let (k_sc, r2) = r1.split_at_mut(kv_sc_words);
+                        let (v_q8, v_sc) = r2.split_at_mut(kv_q8_words);
+                        jobs.push(ImportJob::KvHalf {
+                            src: &kv.k,
+                            src_cap: kv.cap,
+                            q8: k_q8,
+                            sc: k_sc,
+                        });
+                        jobs.push(ImportJob::KvHalf {
+                            src: &kv.v,
+                            src_cap: kv.cap,
+                            q8: v_q8,
+                            sc: &mut v_sc[..kv_sc_words],
+                        });
+                    }
+                }
+                (
+                    VkLayerSpec::DeltaNet { state_conv_f32, state_s_f32, .. },
+                    LayerState::Recurrent(r),
+                ) => {
+                    let c0 = *state_conv_f32 as usize;
+                    let s0 = *state_s_f32 as usize;
+                    debug_assert!(c0 >= st_cursor && s0 >= c0 + conv_len);
+                    let (_, after_pad1) = st_rest.split_at_mut(c0 - st_cursor);
+                    let (conv_dst, after_conv) = after_pad1.split_at_mut(conv_len);
+                    let (_, after_pad2) = after_conv.split_at_mut(s0 - (c0 + conv_len));
+                    let (s_dst, tail) = after_pad2.split_at_mut(s_len);
+                    st_rest = tail;
+                    st_cursor = s0 + s_len;
+                    jobs.push(ImportJob::DeltaNet {
+                        conv_src: &r.conv,
+                        s_src: &r.s,
+                        conv_dst,
+                        s_dst,
+                    });
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let run_job = |job: ImportJob<'_>| match job {
+            ImportJob::KvHalf { src, src_cap, q8, sc } => {
+                f16_head_major_to_q8g32(src, n_kv, hd, src_cap, false, dst_cap, false, 0..pos, q8, sc);
+            }
+            ImportJob::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
+                conv_dst.copy_from_slice(conv_src);
+                s_dst.copy_from_slice(s_src);
+            }
+        };
+
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(jobs.len().max(1));
+        if n_threads <= 1 {
+            for job in jobs {
+                run_job(job);
+            }
+        } else {
+            let queue = Mutex::new(jobs);
+            std::thread::scope(|s| {
+                for _ in 0..n_threads {
+                    s.spawn(|| {
+                        while let Some(job) = queue.lock().unwrap().pop() {
+                            run_job(job);
+                        }
+                    });
+                }
+            });
+        }
+
+        self.pos = pos;
+        self.verify_pending_batch = 0;
+        if st.logits.is_empty() {
+            self.logits.fill(0.0);
+            self.logits_valid = false;
+        } else {
+            self.logits.copy_from_slice(&st.logits);
+            self.logits_valid = true;
         }
         Ok(())
     }

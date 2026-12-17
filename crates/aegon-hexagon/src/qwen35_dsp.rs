@@ -7,10 +7,13 @@
 //! - Statically-mapped `lm_head` slab for 25 GB/s HVX logit projection.
 
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use aegon_core::config::Qwen35Config;
 use aegon_core::format::{DATA_ALIGN, align_up};
+use aegon_core::handoff::{
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
+};
 use aegon_core::quant::{
     q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
 };
@@ -23,6 +26,499 @@ use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 
 const MAX_SLAB_LAYERS: usize = 16;
 const LAYERS_PER_SLAB: usize = 6; // 24 -> 4 slabs (~240 MB), 32 -> 6 slabs (~330 MB)
+
+/// Byte offsets of one decoder layer's persistent state inside Hexagon's `state_ptr` rpcmem buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Qwen35HexLayerOff {
+    /// Zero-shuffle HVX `Vhf` FP16 head-major `[n_kv][kv_capacity][head_dim]` K and V caches.
+    /// Within each 64-element (128B) HVX vector, linear elements `0..32` occupy even halfword lanes
+    /// (`2*j`) and elements `32..64` occupy odd halfword lanes (`2*j + 1`), matching
+    /// `hvx_store_f32_as_vhf` and `Q6_Wqf32_vmpy_VhfVhf` in `dsp/aegon_dsp/aegon_dsp_skel.c`.
+    FullAttn { k_off: usize, v_off: usize },
+    /// Gated DeltaNet f32 state: `conv` (`[(ssm_conv_kernel - 1)][qkv_dim]`, oldest row first) and
+    /// `s` (`[ssm_num_v_heads][d_k][d_v]`, row-major) — identical to canonical layout.
+    DeltaNet { conv_off: usize, s_off: usize },
+}
+
+/// Exact byte layout of Hexagon's persistent Qwen3.5 rpcmem state buffer (`state_ptr`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Qwen35HexStateLayout {
+    pub vocab_size: usize,
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub kv_capacity: usize,
+    pub conv_len: usize,
+    pub s_len: usize,
+    pub layers: Vec<Qwen35HexLayerOff>,
+    pub total_bytes: usize,
+}
+
+impl Qwen35HexStateLayout {
+    pub fn from_config(cfg: &Qwen35Config, kv_capacity: usize) -> Self {
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let d_k = cfg.ssm_state_size;
+        let d_v = cfg.ssm_v_head_dim();
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let conv_len = (cfg.ssm_conv_kernel - 1) * qkv_dim;
+        let s_len = cfg.ssm_num_v_heads * d_k * d_v;
+
+        let mut st_cursor = 0u64;
+        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            if cfg.is_full_attention(l) {
+                let bytes = (kv_capacity * kv_dim * 2) as u64;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let k_off = st_cursor as usize;
+                st_cursor += bytes;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let v_off = st_cursor as usize;
+                st_cursor += bytes;
+                layers.push(Qwen35HexLayerOff::FullAttn { k_off, v_off });
+            } else {
+                let conv_bytes = (conv_len * 4) as u64;
+                let s_bytes = (s_len * 4) as u64;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let conv_off = st_cursor as usize;
+                st_cursor += conv_bytes;
+                st_cursor = align_up(st_cursor, DATA_ALIGN);
+                let s_off = st_cursor as usize;
+                st_cursor += s_bytes;
+                layers.push(Qwen35HexLayerOff::DeltaNet { conv_off, s_off });
+            }
+        }
+        let total_bytes = align_up(st_cursor, 4096) as usize;
+        Self {
+            vocab_size: cfg.vocab_size,
+            n_kv: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            kv_capacity,
+            conv_len,
+            s_len,
+            layers,
+            total_bytes,
+        }
+    }
+
+    #[inline]
+    pub fn kv_tensor_bytes(&self) -> usize {
+        self.n_kv * self.kv_capacity * self.head_dim * 2
+    }
+}
+
+/// Pack one linear FP16 head row (`hd` u16 elements, `hd % 64 == 0`) into Hexagon HVX zero-shuffle
+/// `Vhf` little-endian bytes (`hd * 2` bytes).
+///
+/// Mirrors `hvx_store_f32_as_vhf` (`Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(qf_odd, qf_even))`):
+/// within each 64-element (128B) HVX vector, linear elements `0..32` map to even halfword lanes
+/// (`2*j`) and linear elements `32..64` map to odd halfword lanes (`2*j + 1`).
+#[inline]
+pub fn vhf_pack_f16_row_to_le_bytes(src_linear: &[u16], dst_vhf_bytes: &mut [u8]) {
+    debug_assert!(src_linear.len() % 64 == 0);
+    debug_assert_eq!(dst_vhf_bytes.len(), src_linear.len() * 2);
+    for (lin64, dst128) in src_linear.chunks_exact(64).zip(dst_vhf_bytes.chunks_exact_mut(128)) {
+        for j in 0..32 {
+            let e = lin64[j].to_le_bytes();
+            let o = lin64[32 + j].to_le_bytes();
+            dst128[j * 4] = e[0];
+            dst128[j * 4 + 1] = e[1];
+            dst128[j * 4 + 2] = o[0];
+            dst128[j * 4 + 3] = o[1];
+        }
+    }
+}
+
+/// Unpack one Hexagon HVX zero-shuffle `Vhf` little-endian byte row (`hd * 2` bytes, `hd % 64 == 0`)
+/// into canonical linear FP16 order (`hd` u16 elements). Inverse of [`vhf_pack_f16_row_to_le_bytes`].
+#[inline]
+pub fn vhf_unpack_le_bytes_to_f16_row(src_vhf_bytes: &[u8], dst_linear: &mut [u16]) {
+    debug_assert!(dst_linear.len() % 64 == 0);
+    debug_assert_eq!(src_vhf_bytes.len(), dst_linear.len() * 2);
+    for (src128, lin64) in src_vhf_bytes.chunks_exact(128).zip(dst_linear.chunks_exact_mut(64)) {
+        for j in 0..32 {
+            lin64[j] = u16::from_le_bytes([src128[j * 4], src128[j * 4 + 1]]);
+            lin64[32 + j] = u16::from_le_bytes([src128[j * 4 + 2], src128[j * 4 + 3]]);
+        }
+    }
+}
+
+#[inline]
+fn copy_f32_to_le_bytes(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), src.len() * 4);
+    #[cfg(target_endian = "little")]
+    {
+        let src_bytes = unsafe { std::slice::from_raw_parts(src.as_ptr() as *const u8, dst.len()) };
+        dst.copy_from_slice(src_bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (x, d4) in src.iter().zip(dst.chunks_exact_mut(4)) {
+            d4.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+}
+
+#[inline]
+fn copy_le_bytes_to_f32(src: &[u8], dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len() * 4);
+    #[cfg(target_endian = "little")]
+    {
+        let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, src.len()) };
+        dst_bytes.copy_from_slice(src);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (s4, x) in src.chunks_exact(4).zip(dst.iter_mut()) {
+            *x = f32::from_le_bytes([s4[0], s4[1], s4[2], s4[3]]);
+        }
+    }
+}
+
+/// Pure host-testable import of canonical [`HandoffState`] into a Hexagon `state_ptr` byte buffer.
+/// Validates all shapes/bounds before writing any byte; on error `state_bytes` is untouched.
+pub fn import_qwen35_state_into_bytes(
+    layout: &Qwen35HexStateLayout,
+    state_bytes: &mut [u8],
+    session_max_ctx: usize,
+    st: &HandoffState,
+) -> Result<(), String> {
+    if st.arch != "qwen35" {
+        return Err(format!("handoff arch mismatch: expected \"qwen35\", got {:?}", st.arch));
+    }
+    if layout.head_dim % 64 != 0 {
+        return Err(format!("Hexagon Vhf KV requires head_dim % 64 == 0, got {}", layout.head_dim));
+    }
+    if state_bytes.len() < layout.total_bytes {
+        return Err(format!(
+            "Hexagon state buffer too small: {} < {}",
+            state_bytes.len(),
+            layout.total_bytes
+        ));
+    }
+    let eff_cap = session_max_ctx.min(layout.kv_capacity);
+    if st.pos > eff_cap {
+        return Err(format!(
+            "handoff pos {} exceeds Hexagon effective max_ctx {} (session={}, model_cap={})",
+            st.pos, eff_cap, session_max_ctx, layout.kv_capacity
+        ));
+    }
+    if st.layers.len() != layout.layers.len() {
+        return Err(format!(
+            "handoff layer count mismatch: expected {}, got {}",
+            layout.layers.len(),
+            st.layers.len()
+        ));
+    }
+    if !st.logits.is_empty() && st.logits.len() != layout.vocab_size {
+        return Err(format!(
+            "handoff logits len mismatch: expected 0 or {}, got {}",
+            layout.vocab_size,
+            st.logits.len()
+        ));
+    }
+
+    for (l, (off, ls)) in layout.layers.iter().zip(st.layers.iter()).enumerate() {
+        match (off, ls) {
+            (Qwen35HexLayerOff::FullAttn { .. }, LayerState::Kv(kv)) => {
+                if kv.n_kv != layout.n_kv || kv.head_dim != layout.head_dim {
+                    return Err(format!(
+                        "handoff layer {l}: kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
+                        kv.n_kv, kv.head_dim, layout.n_kv, layout.head_dim
+                    ));
+                }
+                if kv.sliding {
+                    return Err(format!(
+                        "handoff layer {l}: Qwen3.5 full-attention layer must be linear (sliding == false)"
+                    ));
+                }
+                if st.pos > kv.cap {
+                    return Err(format!("handoff layer {l}: pos {} exceeds kv.cap {}", st.pos, kv.cap));
+                }
+                let expected = kv.n_kv * kv.cap * kv.head_dim;
+                if kv.k.len() != expected || kv.v.len() != expected {
+                    return Err(format!(
+                        "handoff layer {l}: kv buffer len mismatch (k={}, v={}, expected={expected})",
+                        kv.k.len(),
+                        kv.v.len()
+                    ));
+                }
+            }
+            (Qwen35HexLayerOff::DeltaNet { .. }, LayerState::Recurrent(r)) => {
+                if r.conv.len() != layout.conv_len || r.s.len() != layout.s_len {
+                    return Err(format!(
+                        "handoff layer {l}: DeltaNet len mismatch (conv={}, s={}, expected conv={}, s={})",
+                        r.conv.len(),
+                        r.s.len(),
+                        layout.conv_len,
+                        layout.s_len
+                    ));
+                }
+            }
+            (Qwen35HexLayerOff::FullAttn { .. }, _) => {
+                return Err(format!("handoff layer {l}: expected LayerState::Kv for full attention"));
+            }
+            (Qwen35HexLayerOff::DeltaNet { .. }, _) => {
+                return Err(format!("handoff layer {l}: expected LayerState::Recurrent for DeltaNet"));
+            }
+        }
+    }
+
+    let n_kv = layout.n_kv;
+    let hd = layout.head_dim;
+    let dst_cap = layout.kv_capacity;
+    let kv_bytes = layout.kv_tensor_bytes();
+    let conv_bytes = layout.conv_len * 4;
+    let s_bytes = layout.s_len * 4;
+    let pos = st.pos;
+
+    enum Job<'a> {
+        KvHalf { src: &'a [u16], src_cap: usize, dst_bytes: &'a mut [u8] },
+        DeltaNet { conv_src: &'a [f32], s_src: &'a [f32], conv_dst: &'a mut [u8], s_dst: &'a mut [u8] },
+    }
+
+    let mut rest = &mut state_bytes[..layout.total_bytes];
+    let mut cursor = 0usize;
+    let mut jobs: Vec<Job<'_>> = Vec::with_capacity(layout.layers.len() * 2);
+
+    for (off, ls) in layout.layers.iter().zip(st.layers.iter()) {
+        match (off, ls) {
+            (Qwen35HexLayerOff::FullAttn { k_off, v_off }, LayerState::Kv(kv)) => {
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(kv_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + kv_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(kv_bytes);
+                rest = tail;
+                cursor = *v_off + kv_bytes;
+                if pos > 0 {
+                    jobs.push(Job::KvHalf { src: &kv.k, src_cap: kv.cap, dst_bytes: k_dst });
+                    jobs.push(Job::KvHalf { src: &kv.v, src_cap: kv.cap, dst_bytes: v_dst });
+                }
+            }
+            (Qwen35HexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
+                let (_, after_pad1) = rest.split_at_mut(*conv_off - cursor);
+                let (conv_dst, after_conv) = after_pad1.split_at_mut(conv_bytes);
+                let (_, after_pad2) = after_conv.split_at_mut(*s_off - (*conv_off + conv_bytes));
+                let (s_dst, tail) = after_pad2.split_at_mut(s_bytes);
+                rest = tail;
+                cursor = *s_off + s_bytes;
+                jobs.push(Job::DeltaNet {
+                    conv_src: &r.conv,
+                    s_src: &r.s,
+                    conv_dst,
+                    s_dst,
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let run_job = |job: Job<'_>| match job {
+        Job::KvHalf { src, src_cap, dst_bytes } => {
+            let row_bytes = hd * 2;
+            for h in 0..n_kv {
+                let src_head = h * src_cap * hd;
+                let dst_head = h * dst_cap * row_bytes;
+                for p in 0..pos {
+                    let s_off = src_head + p * hd;
+                    let d_off = dst_head + p * row_bytes;
+                    vhf_pack_f16_row_to_le_bytes(
+                        &src[s_off..s_off + hd],
+                        &mut dst_bytes[d_off..d_off + row_bytes],
+                    );
+                }
+            }
+        }
+        Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
+            copy_f32_to_le_bytes(conv_src, conv_dst);
+            copy_f32_to_le_bytes(s_src, s_dst);
+        }
+    };
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(jobs.len().max(1));
+    if n_threads <= 1 {
+        for job in jobs {
+            run_job(job);
+        }
+    } else {
+        let queue = Mutex::new(jobs);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    while let Some(job) = queue.lock().unwrap().pop() {
+                        run_job(job);
+                    }
+                });
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// Pure host-testable export from a Hexagon `state_ptr` byte buffer into canonical [`HandoffState`].
+pub fn export_qwen35_state_from_bytes(
+    layout: &Qwen35HexStateLayout,
+    state_bytes: &[u8],
+    pos: usize,
+    logits: &[f32],
+    out: &mut HandoffState,
+) -> Result<(), String> {
+    if layout.head_dim % 64 != 0 {
+        return Err(format!("Hexagon Vhf KV requires head_dim % 64 == 0, got {}", layout.head_dim));
+    }
+    if state_bytes.len() < layout.total_bytes {
+        return Err(format!(
+            "Hexagon state buffer too small: {} < {}",
+            state_bytes.len(),
+            layout.total_bytes
+        ));
+    }
+    if pos > layout.kv_capacity {
+        return Err(format!("pos {} exceeds Hexagon kv_capacity {}", pos, layout.kv_capacity));
+    }
+    if !logits.is_empty() && logits.len() != layout.vocab_size {
+        return Err(format!(
+            "logits len mismatch: expected 0 or {}, got {}",
+            layout.vocab_size,
+            logits.len()
+        ));
+    }
+
+    let n_kv = layout.n_kv;
+    let hd = layout.head_dim;
+    let cap = layout.kv_capacity;
+    let kv_bytes = layout.kv_tensor_bytes();
+    let conv_bytes = layout.conv_len * 4;
+    let s_bytes = layout.s_len * 4;
+
+    out.arch.clear();
+    out.arch.push_str("qwen35");
+    out.pos = pos;
+
+    if out.layers.len() != layout.layers.len() {
+        out.layers.clear();
+        out.layers.reserve(layout.layers.len());
+        for off in &layout.layers {
+            match off {
+                Qwen35HexLayerOff::FullAttn { .. } => {
+                    out.layers.push(LayerState::Kv(KvLayerF16::new(n_kv, hd, cap, false)));
+                }
+                Qwen35HexLayerOff::DeltaNet { .. } => {
+                    out.layers.push(LayerState::Recurrent(RecurrentLayerState {
+                        conv: vec![0.0; layout.conv_len],
+                        s: vec![0.0; layout.s_len],
+                    }));
+                }
+            }
+        }
+    } else {
+        for (off, slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
+            match off {
+                Qwen35HexLayerOff::FullAttn { .. } => match slot {
+                    LayerState::Kv(kv) => kv.reshape(n_kv, hd, cap, false),
+                    _ => *slot = LayerState::Kv(KvLayerF16::new(n_kv, hd, cap, false)),
+                },
+                Qwen35HexLayerOff::DeltaNet { .. } => match slot {
+                    LayerState::Recurrent(r) => {
+                        r.conv.resize(layout.conv_len, 0.0);
+                        r.s.resize(layout.s_len, 0.0);
+                    }
+                    _ => {
+                        *slot = LayerState::Recurrent(RecurrentLayerState {
+                            conv: vec![0.0; layout.conv_len],
+                            s: vec![0.0; layout.s_len],
+                        });
+                    }
+                },
+            }
+        }
+    }
+
+    enum Job<'a> {
+        KvHalf { src_bytes: &'a [u8], dst: &'a mut [u16] },
+        DeltaNet { conv_src: &'a [u8], s_src: &'a [u8], conv_dst: &'a mut [f32], s_dst: &'a mut [f32] },
+    }
+
+    let mut jobs: Vec<Job<'_>> = Vec::with_capacity(layout.layers.len() * 2);
+    for (off, out_slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
+        match (off, out_slot) {
+            (Qwen35HexLayerOff::FullAttn { k_off, v_off }, LayerState::Kv(kv)) => {
+                if pos > 0 {
+                    jobs.push(Job::KvHalf {
+                        src_bytes: &state_bytes[*k_off..*k_off + kv_bytes],
+                        dst: &mut kv.k,
+                    });
+                    jobs.push(Job::KvHalf {
+                        src_bytes: &state_bytes[*v_off..*v_off + kv_bytes],
+                        dst: &mut kv.v,
+                    });
+                }
+            }
+            (Qwen35HexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
+                jobs.push(Job::DeltaNet {
+                    conv_src: &state_bytes[*conv_off..*conv_off + conv_bytes],
+                    s_src: &state_bytes[*s_off..*s_off + s_bytes],
+                    conv_dst: &mut r.conv,
+                    s_dst: &mut r.s,
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let run_job = |job: Job<'_>| match job {
+        Job::KvHalf { src_bytes, dst } => {
+            let row_bytes = hd * 2;
+            for h in 0..n_kv {
+                let src_head = h * cap * row_bytes;
+                let dst_head = h * cap * hd;
+                for p in 0..pos {
+                    let s_off = src_head + p * row_bytes;
+                    let d_off = dst_head + p * hd;
+                    vhf_unpack_le_bytes_to_f16_row(
+                        &src_bytes[s_off..s_off + row_bytes],
+                        &mut dst[d_off..d_off + hd],
+                    );
+                }
+            }
+        }
+        Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
+            copy_le_bytes_to_f32(conv_src, conv_dst);
+            copy_le_bytes_to_f32(s_src, s_dst);
+        }
+    };
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(jobs.len().max(1));
+    if n_threads <= 1 {
+        for job in jobs {
+            run_job(job);
+        }
+    } else {
+        let queue = Mutex::new(jobs);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    while let Some(job) = queue.lock().unwrap().pop() {
+                        run_job(job);
+                    }
+                });
+            }
+        });
+    }
+
+    if logits.is_empty() {
+        out.logits.clear();
+    } else {
+        out.logits.resize(logits.len(), 0.0);
+        out.logits.copy_from_slice(logits);
+    }
+    Ok(())
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -153,6 +649,7 @@ pub struct Qwen35HexagonModel {
     lm_head_sc_off: u32,
     lm_head_hi_off: u32,
     lm_head_is_q3: bool,
+    state_layout: Qwen35HexStateLayout,
     state_total_bytes: usize,
     snap_step_stride: usize,
     restore_entries: Vec<Qwen35RestoreEntry>,
@@ -208,56 +705,46 @@ impl Qwen35HexagonModel {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
 
-        let mut st_cursor = 0u64;
+        let state_layout = Qwen35HexStateLayout::from_config(&cfg, max_ctx);
         let mut snap_cursor = 0u64;
         let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
         let mut layer_snap_offs = Vec::with_capacity(cfg.num_hidden_layers);
         let mut restore_entries = Vec::new();
-        for l in 0..cfg.num_hidden_layers {
-            if cfg.is_full_attention(l) {
-                // Zero-shuffle native FP16 (uint16_t) head-major [n_kv][max_ctx][hd] KV cache (2x smaller, 128B-aligned slots)
-                let bytes = (max_ctx * kv_dim * 2) as u64;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let k_off = st_cursor as u32;
-                st_cursor += bytes;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let v_off = st_cursor as u32;
-                st_cursor += bytes;
-                layer_state_offs.push((k_off, v_off));
-                layer_snap_offs.push((0u32, 0u32));
-            } else {
-                let conv_bytes = ((cfg.ssm_conv_kernel - 1) * qkv_dim * 4) as u64;
-                let s_bytes = (cfg.ssm_num_v_heads * d_k * d_v * 4) as u64;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let conv_off = st_cursor as u32;
-                st_cursor += conv_bytes;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let s_off = st_cursor as u32;
-                st_cursor += s_bytes;
-                layer_state_offs.push((conv_off, s_off));
+        for off in &state_layout.layers {
+            match *off {
+                Qwen35HexLayerOff::FullAttn { k_off, v_off } => {
+                    layer_state_offs.push((k_off as u32, v_off as u32));
+                    layer_snap_offs.push((0u32, 0u32));
+                }
+                Qwen35HexLayerOff::DeltaNet { conv_off, s_off } => {
+                    let conv_bytes = (state_layout.conv_len * 4) as u64;
+                    let s_bytes = (state_layout.s_len * 4) as u64;
+                    layer_state_offs.push((conv_off as u32, s_off as u32));
 
-                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
-                let snap_conv_off = snap_cursor as u32;
-                snap_cursor += conv_bytes;
-                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
-                let snap_s_off = snap_cursor as u32;
-                snap_cursor += s_bytes;
-                layer_snap_offs.push((snap_conv_off, snap_s_off));
+                    snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                    let snap_conv_off = snap_cursor as u32;
+                    snap_cursor += conv_bytes;
+                    snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                    let snap_s_off = snap_cursor as u32;
+                    snap_cursor += s_bytes;
+                    layer_snap_offs.push((snap_conv_off, snap_s_off));
 
-                restore_entries.push(Qwen35RestoreEntry {
-                    dst_off: conv_off,
-                    src_off: snap_conv_off,
-                    n_bytes: conv_bytes as u32,
-                });
-                restore_entries.push(Qwen35RestoreEntry {
-                    dst_off: s_off,
-                    src_off: snap_s_off,
-                    n_bytes: s_bytes as u32,
-                });
+                    restore_entries.push(Qwen35RestoreEntry {
+                        dst_off: conv_off as u32,
+                        src_off: snap_conv_off,
+                        n_bytes: conv_bytes as u32,
+                    });
+                    restore_entries.push(Qwen35RestoreEntry {
+                        dst_off: s_off as u32,
+                        src_off: snap_s_off,
+                        n_bytes: s_bytes as u32,
+                    });
+                }
             }
         }
-        let state_total_bytes = align_up(st_cursor, 4096) as usize;
+        let state_total_bytes = state_layout.total_bytes;
         let snap_step_stride = align_up(snap_cursor, DATA_ALIGN) as usize;
+        let _ = (d_k, d_v);
 
         // Pack layers into contiguous statically-mapped rpcmem slabs
         let mut slabs = Vec::new();
@@ -539,6 +1026,7 @@ impl Qwen35HexagonModel {
             lm_head_sc_off,
             lm_head_hi_off,
             lm_head_is_q3,
+            state_layout,
             state_total_bytes,
             snap_step_stride,
             restore_entries,
@@ -631,6 +1119,7 @@ pub struct Qwen35HexagonSession {
     snap_ptr: *mut u8,
     snap_size: usize,
     snap_dsp_va: u64,
+    verify_pending_batch: usize,
     cpu_pool: CpuPool,
     h: Vec<f32>,
     h_out: Vec<f32>,
@@ -644,6 +1133,7 @@ pub struct Qwen35HexagonSession {
     verify_norm: Vec<f32>,
     verify_aux: Vec<f32>,
     logits_batch: Vec<f32>,
+    logits_valid: bool,
     pub logits: Vec<f32>,
 }
 
@@ -674,8 +1164,9 @@ impl Qwen35HexagonSession {
         };
         let hs = cfg.hidden_size;
 
+        let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
         Ok(Self {
-            max_ctx,
+            max_ctx: effective_ctx,
             pos: 0,
             state_ptr,
             state_size,
@@ -683,6 +1174,7 @@ impl Qwen35HexagonSession {
             snap_ptr: std::ptr::null_mut(),
             snap_size: 0,
             snap_dsp_va: 0,
+            verify_pending_batch: 0,
             cpu_pool: CpuPool::new(n_thr),
             h: vec![0.0f32; hs],
             h_out: vec![0.0f32; hs],
@@ -696,6 +1188,7 @@ impl Qwen35HexagonSession {
             verify_norm: Vec::new(),
             verify_aux: Vec::new(),
             logits_batch: Vec::new(),
+            logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -703,6 +1196,9 @@ impl Qwen35HexagonSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.verify_pending_batch = 0;
+        self.logits_valid = false;
+        self.logits.fill(0.0);
         unsafe { std::ptr::write_bytes(self.state_ptr, 0, self.state_size) };
         let mut sync_args = [RemoteArg {
             buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
@@ -911,6 +1407,8 @@ impl Qwen35HexagonSession {
         }
 
         self.pos += b;
+        self.verify_pending_batch = b;
+        self.logits_valid = false;
         Ok(())
     }
 
@@ -920,6 +1418,18 @@ impl Qwen35HexagonSession {
     ///   `keep_tokens - 1` into `state_dsp_va` in `< 0.8 ms`, zero host cache flush!).
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
+        if keep_tokens < 1 || keep_tokens > batch_len {
+            return Err(format!(
+                "commit_verify invalid keep_tokens={keep_tokens} for batch_len={batch_len}"
+            ));
+        }
+        if self.verify_pending_batch != batch_len {
+            return Err(format!(
+                "commit_verify called without matching pending verify batch (pending={}, got={batch_len})",
+                self.verify_pending_batch
+            ));
+        }
+        self.verify_pending_batch = 0;
         let pos0 = self.pos - batch_len;
         self.pos = pos0 + keep_tokens;
         if keep_tokens == batch_len || self.model.restore_entries.is_empty() {
@@ -1062,6 +1572,7 @@ impl Qwen35HexagonSession {
             }
 
             self.pos += b;
+            self.verify_pending_batch = 0;
             offset += b;
 
             if is_final {
@@ -1092,6 +1603,9 @@ impl Qwen35HexagonSession {
                         &mut self.logits,
                     );
                 }
+                self.logits_valid = true;
+            } else {
+                self.logits_valid = false;
             }
         }
         Ok(())
@@ -1231,6 +1745,61 @@ impl Qwen35HexagonSession {
         }
 
         self.pos += 1;
+        self.verify_pending_batch = 0;
+        self.logits_valid = compute_logits;
+        Ok(())
+    }
+}
+
+impl KvStateHandoff for Qwen35HexagonSession {
+    fn handoff_arch(&self) -> &'static str {
+        "qwen35"
+    }
+
+    /// Export Hexagon `state_ptr` into canonical [`HandoffState`]:
+    /// - Invokes FastRPC Method 6 with `(n_in = 0, n_out = 1)` on `state_ptr` so FastRPC flushes
+    ///   DSP L1/L2 caches and invalidates CPU D-cache before CPU reads DSP-written rpcmem
+    ///   (exact reverse of the `(n_in = 1, n_out = 0)` host->DSP sync in `reset()` / `import_state`).
+    /// - Unpacks HVX zero-shuffle `Vhf` KV caches back to canonical linear FP16 head-major and
+    ///   copies DeltaNet `conv`/`s` f32 tensors directly.
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+        }];
+        self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
+        let state_slice = unsafe { std::slice::from_raw_parts(self.state_ptr, self.state_size) };
+        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
+        export_qwen35_state_from_bytes(&self.model.state_layout, state_slice, self.pos, logits, out)
+    }
+
+    /// Import canonical [`HandoffState`] into Hexagon `state_ptr`:
+    /// - Packs canonical linear FP16 head-major KV into Hexagon HVX zero-shuffle `Vhf` head-major
+    ///   (remapping capacities when Vulkan `cap` != Hexagon `kv_capacity`) and copies DeltaNet
+    ///   `conv`/`s` f32 tensors directly.
+    /// - Flushes CPU->DSP cache via Method 6 `(n_in = 1, n_out = 0)` (same path as `reset()`).
+    /// - Invalidates any pending speculative verify snapshot (`verify_pending_batch = 0`) so
+    ///   Method 18 DeltaNet restore can never restore pre-import state.
+    fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        let state_slice = unsafe { std::slice::from_raw_parts_mut(self.state_ptr, self.state_size) };
+        import_qwen35_state_into_bytes(&self.model.state_layout, state_slice, self.max_ctx, st)?;
+
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+        }];
+        if let Err(e) = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args) {
+            self.reset();
+            return Err(format!("Hexagon state cache sync failed during import_state: {e}"));
+        }
+
+        self.pos = st.pos;
+        self.verify_pending_batch = 0;
+        if st.logits.is_empty() {
+            self.logits.fill(0.0);
+            self.logits_valid = false;
+        } else {
+            self.logits.copy_from_slice(&st.logits);
+            self.logits_valid = true;
+        }
         Ok(())
     }
 }
