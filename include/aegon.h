@@ -17,6 +17,7 @@ typedef enum aegon_backend {
     AEGON_BACKEND_CPU     = 1,
     AEGON_BACKEND_HEXAGON = 2,
     AEGON_BACKEND_VULKAN  = 3,
+    AEGON_BACKEND_HYBRID  = 4,
 } aegon_backend_t;
 
 typedef enum aegon_status {

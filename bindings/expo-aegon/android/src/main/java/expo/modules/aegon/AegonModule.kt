@@ -30,6 +30,7 @@ class AegonModule : Module() {
       "cpu" -> AegonNative.BACKEND_CPU
       "hexagon" -> AegonNative.BACKEND_HEXAGON
       "vulkan" -> AegonNative.BACKEND_VULKAN
+      "hybrid" -> AegonNative.BACKEND_HYBRID
       else -> throw IllegalArgumentException("Unsupported Aegon backend: '$name'")
     }
 
@@ -37,6 +38,7 @@ class AegonModule : Module() {
       AegonNative.BACKEND_CPU -> "cpu"
       AegonNative.BACKEND_HEXAGON -> "hexagon"
       AegonNative.BACKEND_VULKAN -> "vulkan"
+      AegonNative.BACKEND_HYBRID -> "hybrid"
       else -> "auto"
     }
 

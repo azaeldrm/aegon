@@ -8,7 +8,7 @@ import ExpoAegon, {
  * Execution backend for Aegon inference.
  * Matches `aegon_backend_t` in `include/aegon.h`.
  */
-export type AegonBackend = 'auto' | 'cpu' | 'hexagon' | 'vulkan';
+export type AegonBackend = 'auto' | 'cpu' | 'hexagon' | 'vulkan' | 'hybrid';
 
 /**
  * Native C ABI status codes matching `aegon_status_t` in `include/aegon.h`.
@@ -125,6 +125,7 @@ function normalizeBackend(value: string): AegonBackend {
     case 'cpu':
     case 'hexagon':
     case 'vulkan':
+    case 'hybrid':
     case 'auto':
       return value;
     default:
