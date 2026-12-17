@@ -16,10 +16,10 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `c2a060d` | 2026-12-17 | Hexagon v75 | Pure-HVX `Q2_G32` GEMV `[512×2048]` | **`20.26 GB/s`** (`0.016 ms`) | `0.000258` |
 | `c2a060d` | 2026-12-17 | Hexagon v75 | Zero-Shuffle FP16 `Vhf` GQA Attn (`L=1024`, 5 shapes + ring wrap) | **`0.081–0.331 ms`** (`12.4–13.5 GB/s`) | `0.000066–0.000286` |
 | `c84cff2` | 2026-12-17 | Hexagon v75 | SpecVerify single-pass `Q4_G32` GEMM (`B=2, 3, 4` × `cols=256..12288`) | `e4b-2560`: `0.126 / 0.139 / 0.132 ms` (18/18 pass, 0 OOB) | `0.000132–0.001004` |
-| *Phase 2* | 2026-12-17 | Adreno 750 | `aegon-probe` ExternalMem (`VK_EXT_external_memory_dma_buf`) | `fd=true`, `dma_buf=false`, `ahb=true`, `host=false` | — |
-| *Phase 2* | 2026-12-17 | Hexagon v75 | Pure-HVX `Q3_G32` GEMV (`B=1`, 7 shapes `cols=1536..12288`) | **`28.32–31.45 GB/s`** (`0.432 ms` vs `0.559 ms` Q4 on `[2560×10240]`) | `0.000147–0.000498` |
-| *Phase 2* | 2026-12-17 | Hexagon v75 | Pure-HVX `Q3_G32` Batched GEMM (`B=32`, `[2560×10240]` / `[1536×12288]`) | **`275.5 GOPS`** / **`240.6 GOPS`** (35/35 pass, 0 OOB) | `0.000211–0.000604` |
-| *Phase 2* | 2026-12-17 | RTX 3090 Vk | `vk_q3g32_gemv` / `vk_q3g32_gemv_glu` / `vk_q3g32_gemm_dp4a_tiled` | All 3 SPIR-V shaders live-verified (`B=1..37`, `cols=1536..2560`) | `2.32e-6–5.29e-5` |
+| `eaa047e` | 2026-12-17 | Adreno 750 | `aegon-probe` ExternalMem (`VK_EXT_external_memory_dma_buf`) | `fd=true`, `dma_buf=false`, `ahb=true`, `host=false` | — |
+| `eaa047e` | 2026-12-17 | Hexagon v75 | Pure-HVX `Q3_G32` GEMV (`B=1`, 7 shapes `cols=1536..12288`) | **`28.32–31.45 GB/s`** (`0.432 ms` vs `0.559 ms` Q4 on `[2560×10240]`) | `0.000147–0.000498` |
+| `eaa047e` | 2026-12-17 | Hexagon v75 | Pure-HVX `Q3_G32` Batched GEMM (`B=32`, `[2560×10240]` / `[1536×12288]`) | **`276.3 GOPS`** / **`242.8 GOPS`** (35/35 pass, 0 OOB) | `0.000211–0.000604` |
+| *Phase 2+* | 2026-12-17 | RTX 3090 Vk | SWAR + `unpackUnorm4x8` `vk_q3g32_gemv`/`glu` + `4×4` & `32×32` DP4A GEMM | All 4 SPIR-V shaders live-verified (`B=1..37`, `cols=1536..2560`) | `2.32e-6–3.05e-5` |
 
 ---
 
@@ -37,6 +37,8 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` + Method 13 | Hexagon v75 | `.aegon` Q4 | `0.55 s` | `117.34` (`111.8` @ 1.2K) | `13.67` (`11.11` @ 1.2K) | — | **3.31×** prefill; exact `ORION-9472` |
 | `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | `.aegon` Q4 | `0.61 s` | **`117.0–137.57`** | **`13.61–13.67`** (`12.93` @ 1.26K) | — | **+23%** 1.26K prefill, **+16.4%** 1.26K decode; exact `ORION-9472` |
 | `c84cff2` | 2026-12-17 | HVX Phase #1: Adaptive Speculative (`B=2..4` + 1× `lm_head`) | Hexagon v75 | `.aegon` Q4 | `0.44 s` | **`150.48`** | `14.05` (`SPEC=0`) | **`26.56`** (**1.89×**) | **100% char-identical** `--temp 0` grounded; beats non-spec Vulkan! |
+| *Phase 2* | 2026-12-17 | HVX Phase #2: Mixed-Precision `Q3_G32` (`q3_m`, `2.27 GB`) | Hexagon v75 | `.aegon` `q3_m` | `0.62 s` | **`139.37`** (@ 1.26K) | **`14.40`** (`18.26` @ 1.26K) | **`29.03`** (**2.02×**) | **+9.3% vs Q4 spec**, exact `ORION-9472` @ 1.26K |
+| *Phase 2+* | 2026-12-17 | Vk Phase #2: SWAR `unpackUnorm4x8` `Q3_G32` + `4×4` DP4A (`39.7°C`) | Adreno 750 | `.aegon` `q3_m` | `1.42 s` | **`525.65`** (@ 1.26K) | `19.81` (@ 39.7°C) | **`32.60`** | **2.51×** vs pre-SWAR; matches OpenCL GPU (`22–33`); exact `ORION-9472` |
 
 ---
 
@@ -56,6 +58,8 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` + read-only DN | Hexagon v75 | `.aegon` Q4 | `0.38 s` | `76.23` (`68.93` @ 1.4K) | `18.55` (`16.65` @ 1.4K) | — | **2.35×** prefill; exact `ORION-9472` |
 | `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | `.aegon` Q4 | `0.49 s` | **`75.80`** (**`75.69`** @ 1.4K) | **`18.48–18.55`** (`17.34` @ 1.4K) | — | Flat prefill 24 → 1,402 tok; exact `ORION-9472` |
 | `c84cff2` | 2026-12-17 | HVX Phase #1: Adaptive Speculative + Method 18 DN restore | Hexagon v75 | `.aegon` Q4 | `0.32 s` | **`77.26`** | `18.20` (`SPEC=0`) | **`29.29`** (**1.61×**) | **100% char-identical** `--temp 0` grounded |
+| *Phase 2* | 2026-12-17 | HVX Phase #2: Mixed-Precision `Q3_G32` (`q3_m`, `0.91 GB`) | Hexagon v75 | `.aegon` `q3_m` | `0.45 s` | **`76.91`** (@ 1.4K) | **`19.72`** (`23.93` @ 1.4K) | **`37.07`** (**1.88×**) | **+26.6% vs Q4 spec**; exact `ORION-9472` @ 1.4K; cleaner copy than Q4 |
+| *Phase 2+* | 2026-12-17 | Vk Phase #2: SWAR `unpackUnorm4x8` `Q3_G32` + `4×4` DP4A (`39.8°C`) | Adreno 750 | `.aegon` `q3_m` | `1.17 s` | **`193.97`** (@ 148 tok) | **`33.70`** | **`48.99`** | **NEW RECORD (+7.8% vs Q4 `45.44`)**; **3.05×** vs pre-fix; exact `ORION-9472` |
 
 ---
 
@@ -75,6 +79,8 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` + Method 13 | Hexagon v75 | `.aegon` Q4 | `3.68 s` | `44.87` (`39.26` @ 1.26K) | `7.10` (`6.11` @ 1.26K) | — | **4.38×** prefill; exact `ORION-9472` |
 | `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | `.aegon` Q4 | `0.96 s` | **`43.87–47.43`** | **`6.99–7.10`** (`6.61` @ 1.26K) | — | **4.63×** prefill @ 1.26K; exact `ORION-9472` |
 | `c84cff2` | 2026-12-17 | HVX Phase #1: Adaptive Speculative (`B=2..4` + 1× `lm_head`) | Hexagon v75 | `.aegon` Q4 | `1.57 s` | **`48.36`** | `6.94` (`SPEC=0`) | **`16.66`** (**2.40×**) | **100% char-identical** `--temp 0` grounded; beats non-spec Vulkan! |
+| *Phase 2+* | 2026-12-17 | HVX Phase #2: `Q3_G32` (`q3_m` `3.56 GB` / `q3_s` `3.50 GB`, `do_pf=1`, `rem1` split) | Hexagon v75 | `.aegon` `q3_m`/`q3_s` | `1.79 s` | **`44.02`** (`42.17` @ 1.26K) | **`7.20`** (`9.53` @ 1.26K) | **`16.72`** (**2.32×**) | **Beats Q4 `6.99`** (+10.8% vs pre-fix `6.50`); both `q3_m` & `q3_s` exact `ORION-9472` |
+| *Phase 2+* | 2026-12-17 | Vk Phase #2: SWAR `unpackUnorm4x8` `Q3_G32` + `4×4` DP4A (`40.5°C` throttled) | Adreno 750 | `.aegon` `q3_m` | `5.21 s` | `68.70` (@ 40.5°C) | **`8.28`** (vs `7.63` Q4 @ 40.5°C) | `9.07` (@ 40.5°C) | **+8.5% faster than Q4** apples-to-apples at same 40.5°C clamp (**+68%** vs pre-SWAR `4.93`) |
 
 ---
 
@@ -93,6 +99,8 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `2f200eb` | 2026-12-16 | Low-LDS `BK=64` DP4A `B=128` + batched DeltaNet | Adreno 750 | GGUF | — | **`99.05`** | **`15.6–17.2`** | — | **1.55×** Vk prefill jump |
 | `8c702c3` | 2026-12-17 | HVX Wave 1: Deal-Then-Add + `B=32` `2×4` | Hexagon v75 | GGUF | `8.20 s` | `35.36` (`28.60` @ 1.4K) | `8.36` (`7.27` @ 1.4K) | — | **2.46×** prefill; exact `ORION-9472` |
 | `c2a060d` | 2026-12-17 | HVX Wave 2: FP16 `Vhf` GQA KV + Fused Decode | Hexagon v75 | GGUF | `9.59 s` | **`34.28`** (**`32.36`** @ 1.4K) | **`8.25–8.36`** (`7.89` @ 1.4K) | — | **+13.1%** 1.4K prefill, **+8.5%** 1.4K decode; exact `ORION-9472` |
+| *Phase 2+* | 2026-12-17 | HVX Phase #2: `Q3_G32` (`q3_m`, `1.99 GB`, `do_pf=1`, `rem1` split) | Hexagon v75 | `.aegon` `q3_m` | `3.54 s` | `30.47` (`28.53` @ 1.4K) | **`8.25`** (`9.62` @ 1.4K) | **`16.99`** (**2.06×**) | **2.7× faster load**, exact `ORION-9472` @ 1.4K, 28% smaller disk |
+| *Phase 2+* | 2026-12-17 | Vk Phase #2: SWAR `Q3_G32` + `4×4` DP4A + 64-tok 4B batch (`40.6°C` throttled) | Adreno 750 | `.aegon` `q3_m` | `6.27 s` | `30.53` (@ 40.6°C) | `6.26` (@ 40.6°C) | `11.16` (@ 40.6°C) | Zero KGSL timeout at 40.6°C; clean verbatim grounded copy |
 
 ---
 

@@ -497,6 +497,7 @@ const SPV_Q2G32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g32
 const SPV_Q2G32_GEMV_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g32_gemv_glu.spv"));
 const SPV_Q3G32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_gemv.spv"));
 const SPV_Q3G32_GEMV_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_gemv_glu.spv"));
+const SPV_Q3G32_GEMM_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_gemm_dp4a.spv"));
 const SPV_Q3G32_GEMM_DP4A_TILED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_gemm_dp4a_tiled.spv"));
 const SPV_F32_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_f32_gemv.spv"));
 const SPV_RMSNORM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm.spv"));
@@ -733,6 +734,7 @@ pub struct VkContext {
     pub p_q2g32_gemv_glu: VkPipelineObj,
     pub p_q3g32_gemv: VkPipelineObj,
     pub p_q3g32_gemv_glu: VkPipelineObj,
+    pub p_q3g32_gemm_dp4a: Option<VkPipelineObj>,
     pub p_q3g32_gemm_dp4a_tiled: Option<VkPipelineObj>,
     pub p_f32_gemv: VkPipelineObj,
     pub p_rmsnorm: VkPipelineObj,
@@ -1102,7 +1104,7 @@ impl VkContext {
             SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
             SPV_Q4_GEMM, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
             SPV_QUANT_ACT, SPV_Q2K_GEMV, SPV_Q4K_GEMV, SPV_Q2G32_GEMV, SPV_Q2G32_GEMV_GLU,
-            SPV_Q3G32_GEMV, SPV_Q3G32_GEMV_GLU, SPV_Q3G32_GEMM_DP4A_TILED,
+            SPV_Q3G32_GEMV, SPV_Q3G32_GEMV_GLU, SPV_Q3G32_GEMM_DP4A, SPV_Q3G32_GEMM_DP4A_TILED,
             SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8, SPV_HC_OPS,
         ] {
@@ -1265,6 +1267,11 @@ impl VkContext {
         let p_q2g32_gemv_glu = make_pipe(SPV_Q2G32_GEMV_GLU, 3, 32)?;
         let p_q3g32_gemv = make_pipe(SPV_Q3G32_GEMV, 3, 36)?;
         let p_q3g32_gemv_glu = make_pipe(SPV_Q3G32_GEMV_GLU, 3, 44)?;
+        let p_q3g32_gemm_dp4a = if has_dp4a {
+            make_pipe(SPV_Q3G32_GEMM_DP4A, 4, 40).ok()
+        } else {
+            None
+        };
         let p_q3g32_gemm_dp4a_tiled = if has_dp4a && !tiled_disabled {
             make_pipe(SPV_Q3G32_GEMM_DP4A_TILED, 4, 40).ok()
         } else {
@@ -1325,6 +1332,7 @@ impl VkContext {
             p_q2g32_gemv_glu,
             p_q3g32_gemv,
             p_q3g32_gemv_glu,
+            p_q3g32_gemm_dp4a,
             p_q3g32_gemm_dp4a_tiled,
             p_f32_gemv,
             p_rmsnorm,
@@ -1738,7 +1746,7 @@ impl VkContext {
         )
     }
 
-    /// Dispatch Q3_G32 (3.500 bpw planar SoA) single-token GEMV (`vk_q3g32_gemv.spv`).
+    /// Dispatch Q3_G32 (3.500 bpw planar SoA) single-token GEMV (`vk_q3g32_gemv.spv`, 4 rows/WG).
     pub fn cmd_q3g32_gemv(
         &self,
         slab: &VkBuf,
@@ -1753,7 +1761,7 @@ impl VkContext {
             &self.p_q3g32_gemv,
             &[slab, x_buf, y_buf],
             push,
-            ((push.rows + 15) / 16).min(65535),
+            ((push.rows + 3) / 4).min(65535),
             1,
             1,
         )
@@ -1780,8 +1788,9 @@ impl VkContext {
         )
     }
 
-    /// Dispatch 32x32 shared-memory tiled INT8 DP4A Q3_G32 GEMM (`vk_q3g32_gemm_dp4a_tiled.spv`).
-    /// Automatically falls back to per-token FP32 `cmd_q3g32_gemv` when hardware INT8 DP4A is unavailable.
+    /// Dispatch INT8 DP4A Q3_G32 GEMM: uses 32x32 tiled (`vk_q3g32_gemm_dp4a_tiled.spv`) for
+    /// `batch >= 8` prefill and 4x4 untiled (`vk_q3g32_gemm_dp4a.spv`) for `batch = 2..7` speculative
+    /// verification (8x higher WG occupancy on Adreno 750!). Falls back to per-token `cmd_q3g32_gemv`.
     pub fn cmd_q3g32_gemm_dp4a_tiled(
         &self,
         slab: &VkBuf,
@@ -1795,7 +1804,28 @@ impl VkContext {
         if push.rows == 0 || push.batch == 0 {
             return Ok(());
         }
-        if let Some(p_tiled) = &self.p_q3g32_gemm_dp4a_tiled {
+        if push.batch >= 8 {
+            if let Some(p_tiled) = &self.p_q3g32_gemm_dp4a_tiled {
+                return self.dispatch(
+                    p_tiled,
+                    &[slab, q_buf, m_buf, y_buf],
+                    push,
+                    ((push.rows + 31) / 32).min(65535),
+                    (push.batch + 31) / 32,
+                    1,
+                );
+            }
+        }
+        if let Some(p_dp4a) = &self.p_q3g32_gemm_dp4a {
+            self.dispatch(
+                p_dp4a,
+                &[slab, q_buf, m_buf, y_buf],
+                push,
+                ((push.rows + 3) / 4).min(65535),
+                (push.batch + 3) / 4,
+                1,
+            )
+        } else if let Some(p_tiled) = &self.p_q3g32_gemm_dp4a_tiled {
             self.dispatch(
                 p_tiled,
                 &[slab, q_buf, m_buf, y_buf],
@@ -2102,6 +2132,11 @@ impl Drop for VkContext {
                 (self.destroy_dsl)(self.device, p.dsl, ptr::null());
             }
             if let Some(p) = &self.p_q4_gemm_dp4a_tiled {
+                (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+            }
+            if let Some(p) = &self.p_q3g32_gemm_dp4a {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
                 (self.destroy_dsl)(self.device, p.dsl, ptr::null());

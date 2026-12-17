@@ -679,12 +679,14 @@ impl Qwen35VulkanSession {
         let kv_u = kv_dim as u32;
         let eps = cfg.rms_norm_eps;
 
-        // Allocate temporary batched activation buffer for up to PREFILL_BATCH tokens
+        // Allocate temporary batched activation buffer (cap 4B models to 64 tok/submit so thermally
+        // clamped mobile GPUs never trip Android's ~3.5s KGSL watchdog on 32-layer DeltaNet prefill)
+        let default_batch = if cfg.hidden_size >= 2560 { 64 } else { PREFILL_BATCH };
         let batch_cap = std::env::var("AEGON_VK_PREFILL_BATCH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(16, PREFILL_BATCH))
-            .unwrap_or(PREFILL_BATCH);
+            .unwrap_or(default_batch);
         let bmax = tokens.len().min(batch_cap);
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;

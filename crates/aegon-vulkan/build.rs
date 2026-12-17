@@ -152,6 +152,7 @@ fn main() {
     for name in [
         "vk_q4_gemm_dp4a",
         "vk_q4_gemm_dp4a_tiled",
+        "vk_q3g32_gemm_dp4a",
         "vk_q3g32_gemm_dp4a_tiled",
     ] {
         let dp4a_src = shader_dir.join(format!("{name}.comp"));

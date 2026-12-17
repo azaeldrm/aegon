@@ -52,14 +52,9 @@ float read_scale(uint sh_idx) {
     return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
 }
 
-// Unpack 4 consecutive Q3_G32 elements for quarter q in {0,1,2,3} into 4x8-bit packed u3 in [0..7].
-// Precondition: hi_half <= 0xFFFFu (bits 16..31 are zero).
-uint unpack_q3_4x8(uint lo_word, uint hi_half, uint q) {
-    uint lo_q = (lo_word >> (q << 1u)) & 0x03030303u;
-    uint hs   = hi_half >> q;
-    uint t    = (hs | (hs << 8u)) & 0x00110011u;
-    uint hi_q = ((t << 2u) | (t << 6u)) & 0x04040404u;
-    return lo_q | hi_q;
+uint scatter_hi16(uint h16) {
+    uint h = (h16 | (h16 << 8u)) & 0x00FF00FFu;
+    return (h | (h << 4u)) & 0x0F0F0F0Fu;
 }
 
 void main() {
@@ -107,13 +102,17 @@ void main() {
             uint w_idx = rs_g + g + w_p;
             uvec2 lo   = slab2[qs_u2_off + w_idx];
             uint  hi   = read_u32(pc.hi1_word_off + w_idx);
-            uint  hi_l = hi & 0xFFFFu;
-            uint  hi_h = hi >> 16u;
+            uint  hx   = scatter_hi16(hi & 0xFFFFu);
+            uint  hy   = scatter_hi16(hi >> 16u);
 
-            s_w[w_p][0u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 0u), unpack_q3_4x8(lo.y, hi_h, 0u));
-            s_w[w_p][1u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 1u), unpack_q3_4x8(lo.y, hi_h, 1u));
-            s_w[w_p][2u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 2u), unpack_q3_4x8(lo.y, hi_h, 2u));
-            s_w[w_p][3u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 3u), unpack_q3_4x8(lo.y, hi_h, 3u));
+            s_w[w_p][0u][w_row] = uvec2((lo.x & 0x03030303u)         | ((hx << 2u) & 0x04040404u),
+                                        (lo.y & 0x03030303u)         | ((hy << 2u) & 0x04040404u));
+            s_w[w_p][1u][w_row] = uvec2(((lo.x >> 2u) & 0x03030303u) | ((hx << 1u) & 0x04040404u),
+                                        ((lo.y >> 2u) & 0x03030303u) | ((hy << 1u) & 0x04040404u));
+            s_w[w_p][2u][w_row] = uvec2(((lo.x >> 4u) & 0x03030303u) | (hx         & 0x04040404u),
+                                        ((lo.y >> 4u) & 0x03030303u) | (hy         & 0x04040404u));
+            s_w[w_p][3u][w_row] = uvec2(((lo.x >> 6u) & 0x03030303u) | ((hx >> 1u) & 0x04040404u),
+                                        ((lo.y >> 6u) & 0x03030303u) | ((hy >> 1u) & 0x04040404u));
             s_ws[w_p][w_row]    = read_scale(w_idx);
 
             // 2. Coalesced 64B cache-line Q8_G32 activation loads (all 64 threads, 2 passes)
@@ -195,13 +194,17 @@ void main() {
                 uint w_idx = rs_g + g;
                 uvec2 lo   = slab2[qs_u2_off + w_idx];
                 uint  hi   = read_u32(pc.hi1_word_off + w_idx);
-                uint  hi_l = hi & 0xFFFFu;
-                uint  hi_h = hi >> 16u;
+                uint  hx   = scatter_hi16(hi & 0xFFFFu);
+                uint  hy   = scatter_hi16(hi >> 16u);
 
-                s_w[0u][0u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 0u), unpack_q3_4x8(lo.y, hi_h, 0u));
-                s_w[0u][1u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 1u), unpack_q3_4x8(lo.y, hi_h, 1u));
-                s_w[0u][2u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 2u), unpack_q3_4x8(lo.y, hi_h, 2u));
-                s_w[0u][3u][w_row] = uvec2(unpack_q3_4x8(lo.x, hi_l, 3u), unpack_q3_4x8(lo.y, hi_h, 3u));
+                s_w[0u][0u][w_row] = uvec2((lo.x & 0x03030303u)         | ((hx << 2u) & 0x04040404u),
+                                           (lo.y & 0x03030303u)         | ((hy << 2u) & 0x04040404u));
+                s_w[0u][1u][w_row] = uvec2(((lo.x >> 2u) & 0x03030303u) | ((hx << 1u) & 0x04040404u),
+                                           ((lo.y >> 2u) & 0x03030303u) | ((hy << 1u) & 0x04040404u));
+                s_w[0u][2u][w_row] = uvec2(((lo.x >> 4u) & 0x03030303u) | (hx         & 0x04040404u),
+                                           ((lo.y >> 4u) & 0x03030303u) | (hy         & 0x04040404u));
+                s_w[0u][3u][w_row] = uvec2(((lo.x >> 6u) & 0x03030303u) | ((hx >> 1u) & 0x04040404u),
+                                           ((lo.y >> 6u) & 0x03030303u) | ((hy >> 1u) & 0x04040404u));
                 s_ws[0u][w_row]    = read_scale(w_idx);
             }
             if (x_p == 0u) {
