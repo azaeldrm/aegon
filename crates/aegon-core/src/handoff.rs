@@ -1,13 +1,15 @@
 //! Backend-neutral session state handoff (Lever #4: Adreno Vulkan prefill → Hexagon decode).
 //!
 //! A session that can hand its state to another backend implements [`KvStateHandoff`]. The
-//! exchange format is [`HandoffState`]: the canonical per-layer state in the layout the
-//! Hexagon backend uses natively, so a Hexagon import is a `memcpy` per layer and every other
-//! backend converts at its own boundary.
+//! exchange format is [`HandoffState`]: the canonical per-layer state, close to the Hexagon
+//! backend's native layout (head-major FP16), and every backend converts at its own boundary.
 //!
 //! ## Canonical layouts
 //! - **Attention KV** ([`KvLayerF16`]): IEEE-754 FP16 bits, head-major `[n_kv][cap][head_dim]`
-//!   for both K and V (identical to the Hexagon zero-shuffle `Vhf` cache). For a sliding-window
+//!   for both K and V, plain linear order within a head. (The Hexagon zero-shuffle `Vhf` cache
+//!   uses the same head-major slots but interleaves each 64-element block, elements 0..32 in even
+//!   and 32..64 in odd halfword lanes, as written by `hvx_store_f32_as_vhf`; the Hexagon backend
+//!   packs/unpacks that at its boundary.) For a sliding-window
 //!   layer (`sliding == true`) the cache is a ring: absolute position `p` lives in slot
 //!   `p % cap`. Otherwise position `p` lives in slot `p`.
 //! - **Recurrent state** ([`RecurrentLayerState`], Gated DeltaNet): `conv` is the causal conv1d
