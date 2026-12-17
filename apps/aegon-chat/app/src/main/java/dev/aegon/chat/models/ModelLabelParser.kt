@@ -39,7 +39,7 @@ object ModelLabelParser {
 
   // Aegon packer profile tags: q4, q3_m, q3_s, q2_m, q2_s, q3, q2, etc. (normalized to lowercase).
   private val AEGON_PROFILE_REGEX = Regex(
-    pattern = """(?<![A-Za-z0-9])(q[2-8](?:_[a-z])?)(?![A-Za-z0-9])""",
+    pattern = """(?<![A-Za-z0-9])(q[2-8](?:_?[a-z])?)(?![A-Za-z0-9])""",
     option = RegexOption.IGNORE_CASE,
   )
 
@@ -107,7 +107,9 @@ object ModelLabelParser {
     if (profileMatches.isNotEmpty()) {
       val m = profileMatches.last()
       val group = m.groups[1]!!
-      return group.value.lowercase(Locale.US) to group.range
+      // Normalize "q3m" / "q3s" / "q2m" to the packer's "q3_m" / "q3_s" / "q2_m" spelling.
+      val tag = group.value.lowercase(Locale.US).replace(Regex("^(q[2-8])([a-z])$"), "$1_$2")
+      return tag to group.range
     }
     return null
   }

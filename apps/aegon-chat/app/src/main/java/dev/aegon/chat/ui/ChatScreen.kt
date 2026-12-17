@@ -409,6 +409,33 @@ private fun ChatTopBar(
   onNewChat: () -> Unit,
   onOpenSettings: () -> Unit,
 ) {
+  // The bar is drawn outside any Surface, so give its text and icons an explicit
+  // on-surface content color (otherwise they default to black on the dark theme).
+  androidx.compose.runtime.CompositionLocalProvider(
+    androidx.compose.material3.LocalContentColor provides MaterialTheme.colorScheme.onSurface,
+  ) {
+    ChatTopBarContent(
+      activeModel = activeModel,
+      engineStatus = engineStatus,
+      preferredBackend = preferredBackend,
+      hasMessages = hasMessages,
+      onOpenModels = onOpenModels,
+      onNewChat = onNewChat,
+      onOpenSettings = onOpenSettings,
+    )
+  }
+}
+
+@Composable
+private fun ChatTopBarContent(
+  activeModel: InstalledModel?,
+  engineStatus: ChatEngineStatus,
+  preferredBackend: Backend,
+  hasMessages: Boolean,
+  onOpenModels: () -> Unit,
+  onNewChat: () -> Unit,
+  onOpenSettings: () -> Unit,
+) {
   val colors = MaterialTheme.colorScheme
   val modelTitle = activeModel?.displayName ?: "No model selected"
 

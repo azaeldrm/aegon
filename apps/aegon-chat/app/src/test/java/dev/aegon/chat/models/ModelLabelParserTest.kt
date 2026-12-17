@@ -92,4 +92,12 @@ class ModelLabelParserTest {
     assertNull(ModelLabelParser.parseShardInfo("model-00001-of-00001.gguf"))
     assertNull(ModelLabelParser.parseShardInfo("model-00001-of-00002.aegon"))
   }
+
+  @Test
+  fun normalizesUnderscorelessProfileTags() {
+    assertEquals("q3_m", ModelLabelParser.parse("Qwen3.5-2B-q3m.aegon").quantTag)
+    assertEquals("q3_s", ModelLabelParser.parse("gemma-4-E4B-q3s.aegon").quantTag)
+    assertEquals("q2_m", ModelLabelParser.parse("Qwen4-35B-A3B-q2m.aegon").quantTag)
+    assertEquals("q4", ModelLabelParser.parse("Qwen3.5-4B-q4.aegon").quantTag)
+  }
 }

@@ -435,4 +435,13 @@ class MarkdownParserTest {
       doc.openBlocks,
     )
   }
+
+  @Test
+  fun tableCellHtmlLineBreaksAreNotRenderedLiterally() {
+    val blocks = MarkdownParser.parse("| A | B |\n|---|---|\n| x<br>y | p<br/>q<BR />r |\n")
+    val table = blocks[0] as MarkdownBlock.Table
+    val cells = table.rows[0].map { it.plainText() }
+    assertFalse(cells.any { it.contains("<br", ignoreCase = true) })
+    assertTrue(cells[0].contains("x") && cells[0].contains("y"))
+  }
 }

@@ -1,6 +1,9 @@
 package dev.aegon.chat.markdown
 
 object MarkdownParser {
+  /** Models often emit HTML line breaks inside GFM table cells; render them as real line breaks. */
+  internal val BR_TAG_REGEX = Regex("""<br\s*/?>""", RegexOption.IGNORE_CASE)
+
   private const val MAX_QUOTE_DEPTH = 4
   private const val MAX_INLINE_DEPTH = 8
   private const val MAX_LIST_DEPTH = 4
@@ -193,11 +196,11 @@ object MarkdownParser {
       rawRows: List<List<String>>,
     ): MarkdownBlock.Table {
       val colCount = headerCells.size
-      val parsedHeaders = headerCells.map { parseInlines(it) }
+      val parsedHeaders = headerCells.map { parseInlines(it.replace(MarkdownParser.BR_TAG_REGEX, "\n")) }
       val parsedRows = rawRows.map { row ->
         List(colCount) { idx ->
           val cell = row.getOrNull(idx).orEmpty()
-          if (cell.isEmpty()) emptyList() else parseInlines(cell)
+          if (cell.isEmpty()) emptyList() else parseInlines(cell.replace(MarkdownParser.BR_TAG_REGEX, "\n"))
         }
       }
       return MarkdownBlock.Table(

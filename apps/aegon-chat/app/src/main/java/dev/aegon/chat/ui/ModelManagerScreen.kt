@@ -1089,7 +1089,7 @@ private fun PackExistingModelDialog(
   onConfirm: (PackProfile, Boolean) -> Unit,
 ) {
   var selectedProfile by remember { mutableStateOf(PackProfile.DEFAULT) }
-  var deleteSource by remember { mutableStateOf(false) }
+  var deleteSource by remember { mutableStateOf(true) }
 
   val estOutputBytes = PackNaming.estimatePackedBytes(model.sizeBytes, selectedProfile)
   val neededBytes = estOutputBytes + ByteFormat.DEFAULT_FREE_HEADROOM_BYTES
