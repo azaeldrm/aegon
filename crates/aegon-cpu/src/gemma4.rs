@@ -4,9 +4,29 @@
 use std::sync::Arc;
 
 use aegon_core::config::{Gemma4Config, LayerType};
-use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::quant::{fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
+
+#[inline]
+fn prep_act_rot(
+    src: &[f32],
+    had_log2: u32,
+    rot_buf: &mut [f32],
+    act_q: &mut [i8],
+    act_sc: &mut [f32],
+    act_sum: &mut [i32],
+) {
+    let n = src.len();
+    if had_log2 > 0 {
+        let r = &mut rot_buf[..n];
+        r.copy_from_slice(src);
+        fwht_inplace(r, had_log2);
+        quantize_act_q8_g32(r, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+    } else {
+        quantize_act_q8_g32(src, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+    }
+}
 
 use crate::kernels::{
     apply_rope_head, gelu_pytorch_tanh, gemv_view_pool, rmsnorm, rmsnorm_noscale,
@@ -31,6 +51,12 @@ struct LayerWeightsRef {
     down_name: String,
     ple_gate_name: String,
     ple_proj_name: String,
+    qkv_had: u32,
+    o_had: u32,
+    gate_up_had: u32,
+    down_had: u32,
+    ple_gate_had: u32,
+    ple_proj_had: u32,
 }
 
 pub struct Gemma4CpuModel {
@@ -39,6 +65,7 @@ pub struct Gemma4CpuModel {
     pub tokenizer: AegonTokenizer,
     final_norm: Vec<f32>,
     ple_proj_norm: Vec<f32>,
+    ple_model_proj_had: u32,
     layers: Vec<LayerWeightsRef>,
     /// Precomputed RoPE inv_freq for sliding (`head_dim/2`) and full (`global_head_dim/2`).
     inv_freq_sliding: Vec<f32>,
@@ -56,12 +83,55 @@ impl Gemma4CpuModel {
         } else {
             Vec::new()
         };
+        let ple_model_proj_had = if cfg.hidden_size_per_layer_input > 0 {
+            weights.hadamard_log2("ple_model_proj")
+        } else {
+            0
+        };
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
             let p = format!("l{l}");
             let shared = cfg.is_kv_shared(l);
             let scalar_v = weights.read_f32_vec(&format!("{p}.scalar"))?;
+            let q_name = format!("{p}.q");
+            let k_name = if !shared { Some(format!("{p}.k")) } else { None };
+            let v_name = if !shared { Some(format!("{p}.v")) } else { None };
+            let o_name = format!("{p}.o");
+            let gate_name = format!("{p}.gate");
+            let up_name = format!("{p}.up");
+            let down_name = format!("{p}.down");
+            let ple_gate_name = format!("{p}.ple_gate");
+            let ple_proj_name = format!("{p}.ple_proj");
+
+            let qkv_had = weights.hadamard_log2(&q_name);
+            if let Some(ref kn) = k_name {
+                if weights.hadamard_log2(kn) != qkv_had {
+                    return Err(format!("mismatched had_log2 between {q_name} and {kn}"));
+                }
+            }
+            if let Some(ref vn) = v_name {
+                if weights.has_tensor(vn) && weights.hadamard_log2(vn) != qkv_had {
+                    return Err(format!("mismatched had_log2 between {q_name} and {vn}"));
+                }
+            }
+            let o_had = weights.hadamard_log2(&o_name);
+            let gate_up_had = weights.hadamard_log2(&gate_name);
+            if weights.hadamard_log2(&up_name) != gate_up_had {
+                return Err(format!("mismatched had_log2 between {gate_name} and {up_name}"));
+            }
+            let down_had = weights.hadamard_log2(&down_name);
+            let ple_gate_had = if cfg.hidden_size_per_layer_input > 0 {
+                weights.hadamard_log2(&ple_gate_name)
+            } else {
+                0
+            };
+            let ple_proj_had = if cfg.hidden_size_per_layer_input > 0 {
+                weights.hadamard_log2(&ple_proj_name)
+            } else {
+                0
+            };
+
             layers.push(LayerWeightsRef {
                 in_norm: weights.read_f32_vec(&format!("{p}.in_norm"))?,
                 post_attn_norm: weights.read_f32_vec(&format!("{p}.post_attn_norm"))?,
@@ -79,15 +149,21 @@ impl Gemma4CpuModel {
                     None
                 },
                 scalar: scalar_v[0],
-                q_name: format!("{p}.q"),
-                k_name: if !shared { Some(format!("{p}.k")) } else { None },
-                v_name: if !shared { Some(format!("{p}.v")) } else { None },
-                o_name: format!("{p}.o"),
-                gate_name: format!("{p}.gate"),
-                up_name: format!("{p}.up"),
-                down_name: format!("{p}.down"),
-                ple_gate_name: format!("{p}.ple_gate"),
-                ple_proj_name: format!("{p}.ple_proj"),
+                q_name,
+                k_name,
+                v_name,
+                o_name,
+                gate_name,
+                up_name,
+                down_name,
+                ple_gate_name,
+                ple_proj_name,
+                qkv_had,
+                o_had,
+                gate_up_had,
+                down_had,
+                ple_gate_had,
+                ple_proj_had,
             });
         }
 
@@ -116,6 +192,7 @@ impl Gemma4CpuModel {
             tokenizer,
             final_norm,
             ple_proj_norm,
+            ple_model_proj_had,
             layers,
             inv_freq_sliding,
             inv_freq_full,
@@ -190,6 +267,7 @@ pub struct Gemma4CpuSession {
     cos_f: Vec<f32>,
     sin_f: Vec<f32>,
     // Quantized activation scratch (sized to max(hidden, intermediate))
+    rot_buf: Vec<f32>,
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
@@ -252,6 +330,7 @@ impl Gemma4CpuSession {
             sin_s: vec![0.0f32; cfg.head_dim / 2],
             cos_f: vec![0.0f32; cfg.global_head_dim / 2],
             sin_f: vec![0.0f32; cfg.global_head_dim / 2],
+            rot_buf: vec![0.0f32; max_k],
             act_q: vec![0i8; max_k],
             act_sc: vec![0.0f32; max_k / 32],
             act_sum: vec![0i32; max_k / 32],
@@ -262,16 +341,6 @@ impl Gemma4CpuSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
-    }
-
-    fn quantize_act(&mut self, src: &[f32]) {
-        let n = src.len();
-        quantize_act_q8_g32(
-            src,
-            &mut self.act_q[..n],
-            &mut self.act_sc[..n / 32],
-            &mut self.act_sum[..n / 32],
-        );
     }
 
     /// Run one token at `self.pos`, advancing `self.pos += 1`.
@@ -303,13 +372,24 @@ impl Gemma4CpuSession {
             }
 
             // Context projection: ple_model_proj(inputs_embeds) * (1 / sqrt(hidden_size))
-            let h_copy: Vec<f32> = self.h.clone();
-            self.quantize_act(&h_copy);
+            prep_act_rot(
+                &self.h[..hs],
+                model.ple_model_proj_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
+            );
+            let ple_mp_x = if model.ple_model_proj_had > 0 {
+                &self.rot_buf[..hs]
+            } else {
+                &self.h[..hs]
+            };
             let ple_mp_view = model.weights.matrix("ple_model_proj")?;
             gemv_view_pool(
                 &self.pool,
                 ple_mp_view,
-                &h_copy,
+                ple_mp_x,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
@@ -364,20 +444,26 @@ impl Gemma4CpuSession {
 
             // --- Attention Block ---
             rmsnorm(&self.h, &lw.in_norm, cfg.rms_norm_eps, &mut self.norm_buf);
-            let norm_len = hs;
-            quantize_act_q8_g32(
-                &self.norm_buf,
-                &mut self.act_q[..norm_len],
-                &mut self.act_sc[..norm_len / 32],
-                &mut self.act_sum[..norm_len / 32],
+            prep_act_rot(
+                &self.norm_buf[..hs],
+                lw.qkv_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
             );
+            let qkv_x = if lw.qkv_had > 0 {
+                &self.rot_buf[..hs]
+            } else {
+                &self.norm_buf[..hs]
+            };
 
             // Q projection
             let q_view = model.weights.matrix(&lw.q_name)?;
             gemv_view_pool(
                 &self.pool,
                 q_view,
-                &self.norm_buf[..hs],
+                qkv_x,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
@@ -405,7 +491,7 @@ impl Gemma4CpuSession {
                 gemv_view_pool(
                     &self.pool,
                     k_view,
-                    &self.norm_buf[..hs],
+                    qkv_x,
                     &self.act_q[..hs],
                     &self.act_sc[..hs / 32],
                     &self.act_sum[..hs / 32],
@@ -414,7 +500,7 @@ impl Gemma4CpuSession {
                 gemv_view_pool(
                     &self.pool,
                     v_view,
-                    &self.norm_buf[..hs],
+                    qkv_x,
                     &self.act_q[..hs],
                     &self.act_sc[..hs / 32],
                     &self.act_sum[..hs / 32],
@@ -493,17 +579,24 @@ impl Gemma4CpuSession {
             }
 
             // O projection + post_attention_layernorm + residual
-            quantize_act_q8_g32(
+            prep_act_rot(
                 &self.attn_out[..q_dim],
-                &mut self.act_q[..q_dim],
-                &mut self.act_sc[..q_dim / 32],
-                &mut self.act_sum[..q_dim / 32],
+                lw.o_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
             );
+            let o_x = if lw.o_had > 0 {
+                &self.rot_buf[..q_dim]
+            } else {
+                &self.attn_out[..q_dim]
+            };
             let o_view = model.weights.matrix(&lw.o_name)?;
             gemv_view_pool(
                 &self.pool,
                 o_view,
-                &self.attn_out[..q_dim],
+                o_x,
                 &self.act_q[..q_dim],
                 &self.act_sc[..q_dim / 32],
                 &self.act_sum[..q_dim / 32],
@@ -516,19 +609,26 @@ impl Gemma4CpuSession {
 
             // --- MLP (GeGLU) Block ---
             rmsnorm(&self.h, &lw.pre_ffn_norm, cfg.rms_norm_eps, &mut self.norm_buf);
-            quantize_act_q8_g32(
-                &self.norm_buf,
-                &mut self.act_q[..hs],
-                &mut self.act_sc[..hs / 32],
-                &mut self.act_sum[..hs / 32],
+            prep_act_rot(
+                &self.norm_buf[..hs],
+                lw.gate_up_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
             );
+            let mlp_in_x = if lw.gate_up_had > 0 {
+                &self.rot_buf[..hs]
+            } else {
+                &self.norm_buf[..hs]
+            };
             let inter = cfg.layer_intermediate_size(l);
             let gate_view = model.weights.matrix(&lw.gate_name)?;
             let up_view = model.weights.matrix(&lw.up_name)?;
             gemv_view_pool(
                 &self.pool,
                 gate_view,
-                &self.norm_buf[..hs],
+                mlp_in_x,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
@@ -537,7 +637,7 @@ impl Gemma4CpuSession {
             gemv_view_pool(
                 &self.pool,
                 up_view,
-                &self.norm_buf[..hs],
+                mlp_in_x,
                 &self.act_q[..hs],
                 &self.act_sc[..hs / 32],
                 &self.act_sum[..hs / 32],
@@ -546,17 +646,24 @@ impl Gemma4CpuSession {
             for i in 0..inter {
                 self.gate_buf[i] = gelu_pytorch_tanh(self.gate_buf[i]) * self.up_buf[i];
             }
-            quantize_act_q8_g32(
+            prep_act_rot(
                 &self.gate_buf[..inter],
-                &mut self.act_q[..inter],
-                &mut self.act_sc[..inter / 32],
-                &mut self.act_sum[..inter / 32],
+                lw.down_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
             );
+            let down_x = if lw.down_had > 0 {
+                &self.rot_buf[..inter]
+            } else {
+                &self.gate_buf[..inter]
+            };
             let down_view = model.weights.matrix(&lw.down_name)?;
             gemv_view_pool(
                 &self.pool,
                 down_view,
-                &self.gate_buf[..inter],
+                down_x,
                 &self.act_q[..inter],
                 &self.act_sc[..inter / 32],
                 &self.act_sum[..inter / 32],
@@ -569,17 +676,24 @@ impl Gemma4CpuSession {
 
             // --- PLE Residual Injection ---
             if ple_dim > 0 {
-                quantize_act_q8_g32(
-                    &self.h,
-                    &mut self.act_q[..hs],
-                    &mut self.act_sc[..hs / 32],
-                    &mut self.act_sum[..hs / 32],
+                prep_act_rot(
+                    &self.h[..hs],
+                    lw.ple_gate_had,
+                    &mut self.rot_buf,
+                    &mut self.act_q,
+                    &mut self.act_sc,
+                    &mut self.act_sum,
                 );
+                let pg_x = if lw.ple_gate_had > 0 {
+                    &self.rot_buf[..hs]
+                } else {
+                    &self.h[..hs]
+                };
                 let pg_view = model.weights.matrix(&lw.ple_gate_name)?;
                 gemv_view_pool(
                     &self.pool,
                     pg_view,
-                    &self.h[..hs],
+                    pg_x,
                     &self.act_q[..hs],
                     &self.act_sc[..hs / 32],
                     &self.act_sum[..hs / 32],
@@ -589,17 +703,24 @@ impl Gemma4CpuSession {
                 for i in 0..ple_dim {
                     self.ple_gate_buf[i] = gelu_pytorch_tanh(self.ple_gate_buf[i]) * ple_l[i];
                 }
-                quantize_act_q8_g32(
+                prep_act_rot(
                     &self.ple_gate_buf[..ple_dim],
-                    &mut self.act_q[..ple_dim],
-                    &mut self.act_sc[..ple_dim / 32],
-                    &mut self.act_sum[..ple_dim / 32],
+                    lw.ple_proj_had,
+                    &mut self.rot_buf,
+                    &mut self.act_q,
+                    &mut self.act_sc,
+                    &mut self.act_sum,
                 );
+                let pp_x = if lw.ple_proj_had > 0 {
+                    &self.rot_buf[..ple_dim]
+                } else {
+                    &self.ple_gate_buf[..ple_dim]
+                };
                 let pp_view = model.weights.matrix(&lw.ple_proj_name)?;
                 gemv_view_pool(
                     &self.pool,
                     pp_view,
-                    &self.ple_gate_buf[..ple_dim],
+                    pp_x,
                     &self.act_q[..ple_dim],
                     &self.act_sc[..ple_dim / 32],
                     &self.act_sum[..ple_dim / 32],

@@ -7,12 +7,34 @@ use std::sync::Arc;
 use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::gguf_quant::dot_gguf_row;
 use aegon_core::kv_cache::{PagedQ8KvCache, QsaIndexerState};
-use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::quant::{
+    fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes, quantize_act_q8_g32,
+};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};
 
-use crate::kernels::{gemv_view_pool, rmsnorm};
+use crate::kernels::{dot_q2_g32_row, f32_gemv, gemv_view_pool, rmsnorm};
 use crate::pool::CpuPool;
+
+#[inline]
+fn prep_act_rot(
+    src: &[f32],
+    had_log2: u32,
+    rot_buf: &mut [f32],
+    act_q: &mut [i8],
+    act_sc: &mut [f32],
+    act_sum: &mut [i32],
+) {
+    let n = src.len();
+    if had_log2 > 0 {
+        let r = &mut rot_buf[..n];
+        r.copy_from_slice(src);
+        fwht_inplace(r, had_log2);
+        quantize_act_q8_g32(r, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+    } else {
+        quantize_act_q8_g32(src, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+    }
+}
 
 #[inline]
 fn silu(x: f32) -> f32 {
@@ -76,8 +98,10 @@ struct PleLayerWeights {
 enum LayerSpec {
     DeltaNet {
         attn_qkv_gate: String,  // [2048 -> 12288] = [Q(2048), K(2048), V(4096), Z(4096)]
-        ssm_beta_alpha: String, // [2048 -> 64] = [beta(32), alpha(32)]
-        ssm_out: String,        // [4096 -> 2048]
+        in_had: u32,
+        ssm_beta_alpha: Vec<f32>, // [64 * 2048], always F32, never rotated
+        ssm_out: String,          // [4096 -> 2048]
+        out_had: u32,
         ssm_conv1d: Vec<f32>,   // [qkv_dim * 4]
         ssm_a: Vec<f32>,        // [32], already negative (-exp(A_log)) in GGUF
         ssm_dt_bias: Vec<f32>,  // [32]
@@ -87,7 +111,9 @@ enum LayerSpec {
         attn_q: String, // [2048 -> 8192] = per-head [q(256), gate(256)]
         attn_k: String, // [2048 -> 512]
         attn_v: String, // [2048 -> 512]
+        in_had: u32,
         attn_o: String, // [4096 -> 2048]
+        out_had: u32,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
         idx_q_proj: String,
@@ -107,14 +133,18 @@ struct Qwen4MoeLayer {
     hc_ffn_down_inject: String, // [8192 -> 260]
     hc_ffn_up: String,          // [256 -> 8192]
     // MoE router + 256 routed experts + gated shared expert
-    router: String,           // [2048 -> 256]
-    ffn_gate_exps: String,    // 3D [2048, 512, 256]
-    ffn_up_exps: String,      // 3D [2048, 512, 256]
-    ffn_down_exps: String,    // 3D [512, 2048, 256]
+    router: Vec<f32>,         // [256 * 2048], always F32, never rotated
+    ffn_gate_exps: String,    // 3D [2048, 512, 256] (GGUF)
+    ffn_up_exps: String,      // 3D [2048, 512, 256] (GGUF)
+    ffn_down_exps: String,    // 3D [512, 2048, 256] (GGUF)
+    has_aegon_exps: bool,     // blk.{l}.exps_q2g32 in .aegon
+    exps_had: u32,            // had_log2 on blk.{l}.exps_q2g32 (0 for GGUF / unrotated)
     shexp_gate_inp: Vec<f32>, // [2048]
     shexp_gate: String,       // [2048 -> 512]
     shexp_up: String,         // [2048 -> 512]
+    shexp_in_had: u32,
     shexp_down: String,       // [512 -> 2048]
+    shexp_down_had: u32,
 }
 
 pub struct Qwen4MoeCpuModel {
@@ -160,29 +190,68 @@ impl Qwen4MoeCpuModel {
             let hc_ffn_norm = weights.read_f32_vec(&format!("{p}.hc_ffn_norm.weight"))?;
 
             let spec = if cfg.is_recurrent(l) {
+                let attn_qkv_gate = format!("{p}.attn_qkv_gate.weight");
+                let ssm_out = format!("{p}.ssm_out.weight");
+                let in_had = weights.hadamard_log2(&attn_qkv_gate);
+                let out_had = weights.hadamard_log2(&ssm_out);
                 LayerSpec::DeltaNet {
-                    attn_qkv_gate: format!("{p}.attn_qkv_gate.weight"),
-                    ssm_beta_alpha: format!("{p}.ssm_beta_alpha.weight"),
-                    ssm_out: format!("{p}.ssm_out.weight"),
+                    attn_qkv_gate,
+                    in_had,
+                    ssm_beta_alpha: weights.read_f32_vec(&format!("{p}.ssm_beta_alpha.weight"))?,
+                    ssm_out,
+                    out_had,
                     ssm_conv1d: weights.read_f32_vec(&format!("{p}.ssm_conv1d.weight"))?,
                     ssm_a: weights.read_f32_vec(&format!("{p}.ssm_a"))?,
                     ssm_dt_bias: weights.read_f32_vec(&format!("{p}.ssm_dt.bias"))?,
                     ssm_norm: weights.read_f32_vec(&format!("{p}.ssm_norm.weight"))?,
                 }
             } else {
+                let attn_q = format!("{p}.attn_q.weight");
+                let attn_k = format!("{p}.attn_k.weight");
+                let attn_v = format!("{p}.attn_v.weight");
+                let attn_o = format!("{p}.attn_output.weight");
+                let in_had = weights.hadamard_log2(&attn_q);
+                if weights.hadamard_log2(&attn_k) != in_had || weights.hadamard_log2(&attn_v) != in_had {
+                    return Err(format!("mismatched had_log2 among {attn_q}/{attn_k}/{attn_v}"));
+                }
+                let out_had = weights.hadamard_log2(&attn_o);
+                let idx_q_norm = weights
+                    .read_f32_vec(&format!("{p}.indexer.q_norm.weight"))
+                    .unwrap_or_default();
+                let idx_k_norm = weights
+                    .read_f32_vec(&format!("{p}.indexer.k_norm.weight"))
+                    .unwrap_or_default();
                 LayerSpec::FullAttn {
-                    attn_q: format!("{p}.attn_q.weight"),
-                    attn_k: format!("{p}.attn_k.weight"),
-                    attn_v: format!("{p}.attn_v.weight"),
-                    attn_o: format!("{p}.attn_output.weight"),
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                    in_had,
+                    attn_o,
+                    out_had,
                     q_norm: weights.read_f32_vec(&format!("{p}.attn_q_norm.weight"))?,
                     k_norm: weights.read_f32_vec(&format!("{p}.attn_k_norm.weight"))?,
                     idx_q_proj: format!("{p}.indexer.q_proj.weight"),
                     idx_k_proj: format!("{p}.indexer.k_proj.weight"),
-                    idx_q_norm: weights.read_f32_vec(&format!("{p}.indexer.q_norm.weight"))?,
-                    idx_k_norm: weights.read_f32_vec(&format!("{p}.indexer.k_norm.weight"))?,
+                    idx_q_norm,
+                    idx_k_norm,
                 }
             };
+
+            let exps_blob_name = format!("{p}.exps_q2g32");
+            let has_aegon_exps = weights.has_tensor(&exps_blob_name);
+            let exps_had = if has_aegon_exps {
+                weights.hadamard_log2(&exps_blob_name)
+            } else {
+                0
+            };
+            let shexp_gate = format!("{p}.ffn_gate_shexp.weight");
+            let shexp_up = format!("{p}.ffn_up_shexp.weight");
+            let shexp_down = format!("{p}.ffn_down_shexp.weight");
+            let shexp_in_had = weights.hadamard_log2(&shexp_gate);
+            if weights.hadamard_log2(&shexp_up) != shexp_in_had {
+                return Err(format!("mismatched had_log2 between {shexp_gate} and {shexp_up}"));
+            }
+            let shexp_down_had = weights.hadamard_log2(&shexp_down);
 
             layers.push(Qwen4MoeLayer {
                 ple,
@@ -193,14 +262,18 @@ impl Qwen4MoeCpuModel {
                 hc_ffn_norm,
                 hc_ffn_down_inject: format!("{p}.hc_ffn_down_inject.weight"),
                 hc_ffn_up: format!("{p}.hc_ffn_up.weight"),
-                router: format!("{p}.ffn_gate_inp.weight"),
+                router: weights.read_f32_vec(&format!("{p}.ffn_gate_inp.weight"))?,
                 ffn_gate_exps: format!("{p}.ffn_gate_exps.weight"),
                 ffn_up_exps: format!("{p}.ffn_up_exps.weight"),
                 ffn_down_exps: format!("{p}.ffn_down_exps.weight"),
+                has_aegon_exps,
+                exps_had,
                 shexp_gate_inp: weights.read_f32_vec(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
-                shexp_gate: format!("{p}.ffn_gate_shexp.weight"),
-                shexp_up: format!("{p}.ffn_up_shexp.weight"),
-                shexp_down: format!("{p}.ffn_down_shexp.weight"),
+                shexp_gate,
+                shexp_up,
+                shexp_in_had,
+                shexp_down,
+                shexp_down_had,
             });
         }
 
@@ -244,6 +317,131 @@ struct PleState {
     ring_pos: usize,
     state_len: usize,
     dilation: usize,
+}
+
+/// Run Top-K `.aegon` Q2_G32 MoE experts (`blk.{layer}.exps_q2g32`) in parallel across `CpuPool`.
+/// `xq/xsc/xsum` must already be rotated with `had_log2` (once per layer); down input is rotated per expert.
+pub fn run_aegon_q2g32_moe_experts_parallel(
+    pool: &CpuPool,
+    weights: &WeightSource,
+    layer: usize,
+    had_log2: u32,
+    selected: &[(usize, f32)],
+    xq: &[i8],
+    xsc: &[f32],
+    xsum: &[i32],
+    inter: usize,
+    hs: usize,
+    expert_outs: &mut [f32],
+    out_sum: &mut [f32],
+) -> Result<(), String> {
+    let top_k = selected.len();
+    let mut blobs = Vec::with_capacity(top_k);
+    for &(eid, _) in selected {
+        blobs.push(weights.aegon_q2g32_expert(layer, eid)?);
+    }
+    let g_bytes = q2_g32_total_bytes(inter, hs);
+    let u_bytes = g_bytes;
+    let g_sc_off = q2_g32_scales_offset(inter, hs);
+    let d_sc_off = q2_g32_scales_offset(hs, inter);
+
+    struct AegonMoeJob<'a> {
+        blobs: &'a [&'a [u8]],
+        xq: &'a [i8],
+        xsc: &'a [f32],
+        xsum: &'a [i32],
+        inter: usize,
+        hs: usize,
+        g_bytes: usize,
+        u_bytes: usize,
+        g_sc_off: usize,
+        d_sc_off: usize,
+        had_log2: u32,
+        outs_ptr: usize,
+        top_k: usize,
+    }
+
+    fn aegon_moe_worker(tid: usize, n_threads: usize, ctx_ptr: usize) {
+        let c = unsafe { &*(ctx_ptr as *const AegonMoeJob) };
+        let inter = c.inter;
+        let hs = c.hs;
+        let g_q_stride = hs / 4;
+        let g_s_stride = (hs / 32) * 2;
+        let d_q_stride = inter / 4;
+        let d_s_stride = (inter / 32) * 2;
+        let mut gate_buf = vec![0.0f32; inter];
+        let mut act_q = vec![0i8; inter];
+        let mut act_sc = vec![0.0f32; inter / 32];
+        let mut act_sum = vec![0i32; inter / 32];
+
+        let mut k = tid;
+        while k < c.top_k {
+            let blob = c.blobs[k];
+            let g_blob = &blob[..c.g_bytes];
+            let u_blob = &blob[c.g_bytes..c.g_bytes + c.u_bytes];
+            let d_blob = &blob[c.g_bytes + c.u_bytes..];
+
+            for r in 0..inter {
+                let gv = dot_q2_g32_row(
+                    &g_blob[r * g_q_stride..(r + 1) * g_q_stride],
+                    &g_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
+                    c.xq,
+                    c.xsc,
+                    c.xsum,
+                );
+                let uv = dot_q2_g32_row(
+                    &u_blob[r * g_q_stride..(r + 1) * g_q_stride],
+                    &u_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
+                    c.xq,
+                    c.xsc,
+                    c.xsum,
+                );
+                gate_buf[r] = silu(gv) * uv;
+            }
+            if c.had_log2 > 0 {
+                fwht_inplace(&mut gate_buf, c.had_log2);
+            }
+            quantize_act_q8_g32(&gate_buf, &mut act_q, &mut act_sc, &mut act_sum);
+            let out_slice = unsafe {
+                core::slice::from_raw_parts_mut((c.outs_ptr as *mut f32).add(k * hs), hs)
+            };
+            for r in 0..hs {
+                out_slice[r] = dot_q2_g32_row(
+                    &d_blob[r * d_q_stride..(r + 1) * d_q_stride],
+                    &d_blob[c.d_sc_off + r * d_s_stride..c.d_sc_off + (r + 1) * d_s_stride],
+                    &act_q,
+                    &act_sc,
+                    &act_sum,
+                );
+            }
+            k += n_threads;
+        }
+    }
+
+    let job = AegonMoeJob {
+        blobs: &blobs,
+        xq,
+        xsc,
+        xsum,
+        inter,
+        hs,
+        g_bytes,
+        u_bytes,
+        g_sc_off,
+        d_sc_off,
+        had_log2,
+        outs_ptr: expert_outs.as_mut_ptr() as usize,
+        top_k,
+    };
+    pool.dispatch(&job, aegon_moe_worker);
+
+    for (k, &(_, weight)) in selected.iter().enumerate() {
+        let eo = &expert_outs[k * hs..(k + 1) * hs];
+        for i in 0..hs {
+            out_sum[i] += weight * eo[i];
+        }
+    }
+    Ok(())
 }
 
 /// Shared helper to run Top-K routed experts in parallel across `CpuPool` threads
@@ -403,6 +601,7 @@ pub struct Qwen4MoeCpuSession {
     qsa_k_buf: Vec<f32>,
     qsa_indices: Vec<usize>,
     // Quantized activation scratch (covers up to 8192)
+    rot_buf: Vec<f32>,
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
@@ -502,6 +701,7 @@ impl Qwen4MoeCpuSession {
             qsa_q_buf: vec![0.0f32; cfg.indexer_n_heads * cfg.indexer_head_dim],
             qsa_k_buf: vec![0.0f32; cfg.indexer_head_dim],
             qsa_indices: Vec::with_capacity(cfg.indexer_budget + cfg.indexer_compress_ratio + 8),
+            rot_buf: vec![0.0f32; max_act],
             act_q: vec![0i8; max_act],
             act_sc: vec![0.0f32; max_act / 32],
             act_sum: vec![0i32; max_act / 32],
@@ -786,15 +986,16 @@ impl Qwen4MoeCpuSession {
                 &layer.hc_attn_up,
                 true,
             )?;
-            self.quantize_act(&self.mixed_in.clone());
 
             // 2c. Gated DeltaNet or Full GQA
             match (&layer.spec, &mut self.states[l]) {
                 (
                     LayerSpec::DeltaNet {
                         attn_qkv_gate,
+                        in_had,
                         ssm_beta_alpha,
                         ssm_out,
+                        out_had,
                         ssm_conv1d,
                         ssm_a,
                         ssm_dt_bias,
@@ -810,17 +1011,24 @@ impl Qwen4MoeCpuSession {
                     let d_k = cfg.ssm_state_size;
                     let d_v = cfg.ssm_v_head_dim();
 
+                    // Unrotated F32 beta/alpha projection
+                    f32_gemv(ssm_beta_alpha, 2 * n_vh, hs, &self.mixed_in, &mut self.beta_alpha);
+
+                    prep_act_rot(
+                        &self.mixed_in[..hs],
+                        *in_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let in_x = if *in_had > 0 { &self.rot_buf[..hs] } else { &self.mixed_in[..hs] };
+
                     let qkvg_v = model.weights.matrix(attn_qkv_gate)?;
                     gemv_view_pool(
-                        &self.pool, qkvg_v, &self.mixed_in,
+                        &self.pool, qkvg_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.qkv_gate_buf,
-                    );
-                    let ba_v = model.weights.matrix(ssm_beta_alpha)?;
-                    gemv_view_pool(
-                        &self.pool, ba_v, &self.mixed_in,
-                        &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
-                        &mut self.beta_alpha,
                     );
 
                     let qkv_raw = &self.qkv_gate_buf[0..qkv_dim];
@@ -916,10 +1124,18 @@ impl Qwen4MoeCpuSession {
                         }
                     }
 
-                    self.quantize_act(&self.ssm_y.clone());
+                    prep_act_rot(
+                        &self.ssm_y[..inner],
+                        *out_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let out_x = if *out_had > 0 { &self.rot_buf[..inner] } else { &self.ssm_y[..inner] };
                     let out_v = model.weights.matrix(ssm_out)?;
                     gemv_view_pool(
-                        &self.pool, out_v, &self.ssm_y,
+                        &self.pool, out_v, out_x,
                         &self.act_q[..inner], &self.act_sc[..inner / 32], &self.act_sum[..inner / 32],
                         &mut self.sublayer_out,
                     );
@@ -929,7 +1145,9 @@ impl Qwen4MoeCpuSession {
                         attn_q,
                         attn_k,
                         attn_v,
+                        in_had,
                         attn_o,
+                        out_had,
                         q_norm,
                         k_norm,
                         idx_q_proj,
@@ -944,33 +1162,54 @@ impl Qwen4MoeCpuSession {
                     let n_kv = cfg.num_key_value_heads;
                     let q_dim = n_heads * hd;
 
+                    // Update QSA Indexer compressed key groups with unrotated mixed_in (if present)
+                    if !idx_k_norm.is_empty() && model.weights.has_tensor(idx_k_proj) {
+                        prep_act_rot(
+                            &self.mixed_in[..hs],
+                            0,
+                            &mut self.rot_buf,
+                            &mut self.act_q,
+                            &mut self.act_sc,
+                            &mut self.act_sum,
+                        );
+                        let ik_v = model.weights.matrix(idx_k_proj)?;
+                        gemv_view_pool(
+                            &self.pool, ik_v, &self.mixed_in,
+                            &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
+                            &mut self.qsa_k_buf,
+                        );
+                        fa.indexer.push_key(pos, &self.qsa_k_buf, idx_k_norm, cfg.rotary_dim, &model.inv_freq, eps);
+                    }
+
+                    // Shared input rotation (once) + Q8 quant for Q, K, V
+                    prep_act_rot(
+                        &self.mixed_in[..hs],
+                        *in_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let in_x = if *in_had > 0 { &self.rot_buf[..hs] } else { &self.mixed_in[..hs] };
+
                     let q_v = model.weights.matrix(attn_q)?;
                     gemv_view_pool(
-                        &self.pool, q_v, &self.mixed_in,
+                        &self.pool, q_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.q_gate_buf,
                     );
                     let k_v = model.weights.matrix(attn_k)?;
                     gemv_view_pool(
-                        &self.pool, k_v, &self.mixed_in,
+                        &self.pool, k_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.k_buf,
                     );
                     let v_v = model.weights.matrix(attn_v)?;
                     gemv_view_pool(
-                        &self.pool, v_v, &self.mixed_in,
+                        &self.pool, v_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.v_buf,
                     );
-
-                    // Update QSA Indexer compressed key groups (always light; selects Top-2048 when seq_len > 2048!)
-                    let ik_v = model.weights.matrix(idx_k_proj)?;
-                    gemv_view_pool(
-                        &self.pool, ik_v, &self.mixed_in,
-                        &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
-                        &mut self.qsa_k_buf,
-                    );
-                    fa.indexer.push_key(pos, &self.qsa_k_buf, idx_k_norm, cfg.rotary_dim, &model.inv_freq, eps);
 
                     let mut tmp = [0.0f32; 256];
                     for head in 0..n_heads {
@@ -993,7 +1232,17 @@ impl Qwen4MoeCpuSession {
                     fa.kv.write(pos, &self.k_buf, &self.v_buf);
 
                     let seq_len = pos + 1;
-                    if seq_len > cfg.indexer_budget {
+                    if seq_len > cfg.indexer_budget && !idx_q_norm.is_empty() && model.weights.has_tensor(idx_q_proj) {
+                        if *in_had > 0 {
+                            prep_act_rot(
+                                &self.mixed_in[..hs],
+                                0,
+                                &mut self.rot_buf,
+                                &mut self.act_q,
+                                &mut self.act_sc,
+                                &mut self.act_sum,
+                            );
+                        }
                         let iq_v = model.weights.matrix(idx_q_proj)?;
                         gemv_view_pool(
                             &self.pool, iq_v, &self.mixed_in,
@@ -1046,10 +1295,18 @@ impl Qwen4MoeCpuSession {
                         }
                     }
 
-                    self.quantize_act(&self.attn_out.clone());
+                    prep_act_rot(
+                        &self.attn_out[..q_dim],
+                        *out_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let o_x = if *out_had > 0 { &self.rot_buf[..q_dim] } else { &self.attn_out[..q_dim] };
                     let o_v = model.weights.matrix(attn_o)?;
                     gemv_view_pool(
-                        &self.pool, o_v, &self.attn_out,
+                        &self.pool, o_v, o_x,
                         &self.act_q[..q_dim], &self.act_sc[..q_dim / 32], &self.act_sum[..q_dim / 32],
                         &mut self.sublayer_out,
                     );
@@ -1074,15 +1331,9 @@ impl Qwen4MoeCpuSession {
                 &layer.hc_ffn_up,
                 true,
             )?;
-            self.quantize_act(&self.mixed_in.clone());
 
-            // 2f. Sparse MoE Router (softmax -> Top-8 -> normalize)
-            let router_v = model.weights.matrix(&layer.router)?;
-            gemv_view_pool(
-                &self.pool, router_v, &self.mixed_in,
-                &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
-                &mut self.router_logits,
-            );
+            // 2f. Sparse MoE Router (always unrotated F32 -> softmax -> Top-8 -> normalize)
+            f32_gemv(&layer.router, cfg.num_experts, hs, &self.mixed_in, &mut self.router_logits);
             let max_r = self.router_logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
             let mut sum_r = 0.0f32;
             for r in &mut self.router_logits {
@@ -1113,7 +1364,7 @@ impl Qwen4MoeCpuSession {
                 pair.1 *= inv_top;
             }
 
-            // 2g. Shared Expert (gated by sigmoid(dot(mixed_in, shexp_gate_inp)))
+            // 2g. Shared Expert (gated by sigmoid(dot(unrotated mixed_in, shexp_gate_inp)))
             let sh_inter = cfg.shared_expert_intermediate_size;
             let mut sh_dot = 0.0f32;
             for d in 0..hs {
@@ -1121,15 +1372,26 @@ impl Qwen4MoeCpuSession {
             }
             let sh_scale = sigmoid(sh_dot);
 
+            // Rotate mixed_in once for shared expert gate/up (and reuse for routed experts if had matches!)
+            prep_act_rot(
+                &self.mixed_in[..hs],
+                layer.shexp_in_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
+            );
+            let shexp_in_x = if layer.shexp_in_had > 0 { &self.rot_buf[..hs] } else { &self.mixed_in[..hs] };
+
             let sg_v = model.weights.matrix(&layer.shexp_gate)?;
             gemv_view_pool(
-                &self.pool, sg_v, &self.mixed_in,
+                &self.pool, sg_v, shexp_in_x,
                 &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                 &mut self.shexp_gate,
             );
             let su_v = model.weights.matrix(&layer.shexp_up)?;
             gemv_view_pool(
-                &self.pool, su_v, &self.mixed_in,
+                &self.pool, su_v, shexp_in_x,
                 &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                 &mut self.shexp_up,
             );
@@ -1140,14 +1402,33 @@ impl Qwen4MoeCpuSession {
             let mut mixed_q = [0i8; 2048];
             let mut mixed_sc = [0.0f32; 64];
             let mut mixed_sum = [0i32; 64];
-            mixed_q[..hs].copy_from_slice(&self.act_q[..hs]);
-            mixed_sc[..hs / 32].copy_from_slice(&self.act_sc[..hs / 32]);
-            mixed_sum[..hs / 32].copy_from_slice(&self.act_sum[..hs / 32]);
+            if layer.exps_had == layer.shexp_in_had {
+                mixed_q[..hs].copy_from_slice(&self.act_q[..hs]);
+                mixed_sc[..hs / 32].copy_from_slice(&self.act_sc[..hs / 32]);
+                mixed_sum[..hs / 32].copy_from_slice(&self.act_sum[..hs / 32]);
+            } else {
+                prep_act_rot(
+                    &self.mixed_in[..hs],
+                    layer.exps_had,
+                    &mut self.rot_buf,
+                    &mut mixed_q,
+                    &mut mixed_sc,
+                    &mut mixed_sum,
+                );
+            }
 
-            self.quantize_act(&self.shexp_gate.clone());
+            prep_act_rot(
+                &self.shexp_gate[..sh_inter],
+                layer.shexp_down_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
+            );
+            let sd_x = if layer.shexp_down_had > 0 { &self.rot_buf[..sh_inter] } else { &self.shexp_gate[..sh_inter] };
             let sd_v = model.weights.matrix(&layer.shexp_down)?;
             gemv_view_pool(
-                &self.pool, sd_v, &self.shexp_gate,
+                &self.pool, sd_v, sd_x,
                 &self.act_q[..sh_inter], &self.act_sc[..sh_inter / 32], &self.act_sum[..sh_inter / 32],
                 &mut self.shexp_down,
             );
@@ -1155,23 +1436,40 @@ impl Qwen4MoeCpuSession {
                 self.sublayer_out[d] = sh_scale * self.shexp_down[d];
             }
 
-            // 2h. Top-8 Routed Experts in parallel (zero-copy mmap Q2_K!)
-            run_moe_experts_parallel(
-                &self.pool,
-                &model.weights,
-                &layer.ffn_gate_exps,
-                &layer.ffn_up_exps,
-                &layer.ffn_down_exps,
-                &top[..top_k],
-                &self.mixed_in,
-                &mixed_q[..hs],
-                &mixed_sc[..hs / 32],
-                &mixed_sum[..hs / 32],
-                cfg.moe_intermediate_size,
-                hs,
-                &mut self.expert_outs,
-                &mut self.sublayer_out,
-            )?;
+            // 2h. Top-8 Routed Experts in parallel (`.aegon` Q2_G32 with optional Hadamard, or zero-copy GGUF)
+            if layer.has_aegon_exps {
+                run_aegon_q2g32_moe_experts_parallel(
+                    &self.pool,
+                    &model.weights,
+                    l,
+                    layer.exps_had,
+                    &top[..top_k],
+                    &mixed_q[..hs],
+                    &mixed_sc[..hs / 32],
+                    &mixed_sum[..hs / 32],
+                    cfg.moe_intermediate_size,
+                    hs,
+                    &mut self.expert_outs,
+                    &mut self.sublayer_out,
+                )?;
+            } else {
+                run_moe_experts_parallel(
+                    &self.pool,
+                    &model.weights,
+                    &layer.ffn_gate_exps,
+                    &layer.ffn_up_exps,
+                    &layer.ffn_down_exps,
+                    &top[..top_k],
+                    &self.mixed_in,
+                    &mixed_q[..hs],
+                    &mixed_sc[..hs / 32],
+                    &mixed_sum[..hs / 32],
+                    cfg.moe_intermediate_size,
+                    hs,
+                    &mut self.expert_outs,
+                    &mut self.sublayer_out,
+                )?;
+            }
 
             // 2i. Inject MoE output into 4 Hyper-Connection streams
             for s in 0..hc {

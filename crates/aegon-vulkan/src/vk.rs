@@ -588,6 +588,9 @@ pub fn push_matrix_auto(
     weights: &aegon_core::weights::WeightSource,
     name: &str,
 ) -> Result<MatSlice, String> {
+    if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+        return Err(format!("Q2 trunk / Hadamard not yet supported on Vulkan (tensor '{name}')"));
+    }
     if weights.is_q3_g32(name) {
         let aligned = aegon_core::format::align_up(
             sb.data.len() as u64,
@@ -626,6 +629,9 @@ pub fn build_lm_head_chunks_auto(
     weights: &aegon_core::weights::WeightSource,
     name: &str,
 ) -> Result<Vec<MixedLmHeadChunk>, String> {
+    if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+        return Err(format!("Q2 trunk / Hadamard not yet supported on Vulkan (tensor '{name}')"));
+    }
     if !weights.is_q3_g32(name) {
         let q4_chunks = crate::ops::build_lm_head_chunks(vk, weights, name)?;
         return Ok(q4_chunks

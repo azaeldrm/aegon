@@ -4,12 +4,32 @@
 use std::sync::Arc;
 
 use aegon_core::config::Qwen35Config;
-use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::quant::{fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
-use crate::kernels::{gemv_view_pool, rmsnorm};
+use crate::kernels::{f32_gemv, gemv_view_pool, rmsnorm};
 use crate::pool::CpuPool;
+
+#[inline]
+fn prep_act_rot(
+    src: &[f32],
+    had_log2: u32,
+    rot_buf: &mut [f32],
+    act_q: &mut [i8],
+    act_sc: &mut [f32],
+    act_sum: &mut [i32],
+) {
+    let n = src.len();
+    if had_log2 > 0 {
+        let r = &mut rot_buf[..n];
+        r.copy_from_slice(src);
+        fwht_inplace(r, had_log2);
+        quantize_act_q8_g32(r, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+    } else {
+        quantize_act_q8_g32(src, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+    }
+}
 
 #[inline]
 fn silu(x: f32) -> f32 {
@@ -50,9 +70,11 @@ enum LayerSpec {
     DeltaNet {
         attn_qkv: String,
         attn_gate: String,
-        ssm_alpha: String,
-        ssm_beta: String,
+        in_had: u32,
+        ssm_alpha: Vec<f32>, // [n_v_heads * hidden_size], always F32, never rotated
+        ssm_beta: Vec<f32>,  // [n_v_heads * hidden_size], always F32, never rotated
         ssm_out: String,
+        out_had: u32,
         ssm_conv1d: Vec<f32>, // [qkv_dim * kernel]
         ssm_a: Vec<f32>,      // [n_v_heads], already negative (-exp(A_log)) in GGUF
         ssm_dt_bias: Vec<f32>, // [n_v_heads]
@@ -62,7 +84,9 @@ enum LayerSpec {
         attn_q: String, // outputs [n_heads * head_dim * 2] = per-head [q, gate]
         attn_k: String,
         attn_v: String,
+        in_had: u32,
         attn_o: String,
+        out_had: u32,
         q_norm: Vec<f32>,
         k_norm: Vec<f32>,
     },
@@ -74,7 +98,9 @@ struct Qwen35Layer {
     spec: LayerSpec,
     ffn_gate: String,
     ffn_up: String,
+    gate_up_had: u32,
     ffn_down: String,
+    down_had: u32,
 }
 
 pub struct Qwen35CpuModel {
@@ -104,34 +130,65 @@ impl Qwen35CpuModel {
             let attn_norm = weights.read_f32_vec(&format!("{p}.attn_norm.weight"))?;
             let post_attn_norm = weights.read_f32_vec(&format!("{p}.post_attention_norm.weight"))?;
             let spec = if cfg.is_full_attention(l) {
+                let attn_q = format!("{p}.attn_q.weight");
+                let attn_k = format!("{p}.attn_k.weight");
+                let attn_v = format!("{p}.attn_v.weight");
+                let attn_o = format!("{p}.attn_output.weight");
+                let in_had = weights.hadamard_log2(&attn_q);
+                if weights.hadamard_log2(&attn_k) != in_had || weights.hadamard_log2(&attn_v) != in_had {
+                    return Err(format!("mismatched had_log2 among {attn_q}/{attn_k}/{attn_v}"));
+                }
+                let out_had = weights.hadamard_log2(&attn_o);
                 LayerSpec::FullAttn {
-                    attn_q: format!("{p}.attn_q.weight"),
-                    attn_k: format!("{p}.attn_k.weight"),
-                    attn_v: format!("{p}.attn_v.weight"),
-                    attn_o: format!("{p}.attn_output.weight"),
+                    attn_q,
+                    attn_k,
+                    attn_v,
+                    in_had,
+                    attn_o,
+                    out_had,
                     q_norm: weights.read_f32_vec(&format!("{p}.attn_q_norm.weight"))?,
                     k_norm: weights.read_f32_vec(&format!("{p}.attn_k_norm.weight"))?,
                 }
             } else {
+                let attn_qkv = format!("{p}.attn_qkv.weight");
+                let attn_gate = format!("{p}.attn_gate.weight");
+                let ssm_out = format!("{p}.ssm_out.weight");
+                let in_had = weights.hadamard_log2(&attn_qkv);
+                if weights.hadamard_log2(&attn_gate) != in_had {
+                    return Err(format!("mismatched had_log2 between {attn_qkv} and {attn_gate}"));
+                }
+                let out_had = weights.hadamard_log2(&ssm_out);
                 LayerSpec::DeltaNet {
-                    attn_qkv: format!("{p}.attn_qkv.weight"),
-                    attn_gate: format!("{p}.attn_gate.weight"),
-                    ssm_alpha: format!("{p}.ssm_alpha.weight"),
-                    ssm_beta: format!("{p}.ssm_beta.weight"),
-                    ssm_out: format!("{p}.ssm_out.weight"),
+                    attn_qkv,
+                    attn_gate,
+                    in_had,
+                    ssm_alpha: weights.read_f32_vec(&format!("{p}.ssm_alpha.weight"))?,
+                    ssm_beta: weights.read_f32_vec(&format!("{p}.ssm_beta.weight"))?,
+                    ssm_out,
+                    out_had,
                     ssm_conv1d: weights.read_f32_vec(&format!("{p}.ssm_conv1d.weight"))?,
                     ssm_a: weights.read_f32_vec(&format!("{p}.ssm_a"))?,
                     ssm_dt_bias: weights.read_f32_vec(&format!("{p}.ssm_dt.bias"))?,
                     ssm_norm: weights.read_f32_vec(&format!("{p}.ssm_norm.weight"))?,
                 }
             };
+            let ffn_gate = format!("{p}.ffn_gate.weight");
+            let ffn_up = format!("{p}.ffn_up.weight");
+            let ffn_down = format!("{p}.ffn_down.weight");
+            let gate_up_had = weights.hadamard_log2(&ffn_gate);
+            if weights.hadamard_log2(&ffn_up) != gate_up_had {
+                return Err(format!("mismatched had_log2 between {ffn_gate} and {ffn_up}"));
+            }
+            let down_had = weights.hadamard_log2(&ffn_down);
             layers.push(Qwen35Layer {
                 attn_norm,
                 post_attn_norm,
                 spec,
-                ffn_gate: format!("{p}.ffn_gate.weight"),
-                ffn_up: format!("{p}.ffn_up.weight"),
-                ffn_down: format!("{p}.ffn_down.weight"),
+                ffn_gate,
+                ffn_up,
+                gate_up_had,
+                ffn_down,
+                down_had,
             });
         }
 
@@ -193,6 +250,7 @@ pub struct Qwen35CpuSession {
     mlp_up: Vec<f32>,
     mlp_down: Vec<f32>,
     scores: Vec<f32>,
+    rot_buf: Vec<f32>,
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
@@ -259,6 +317,7 @@ impl Qwen35CpuSession {
             mlp_up: vec![0.0f32; inter],
             mlp_down: vec![0.0f32; hs],
             scores: vec![0.0f32; max_ctx],
+            rot_buf: vec![0.0f32; max_act],
             act_q: vec![0i8; max_act],
             act_sc: vec![0.0f32; max_act / 32],
             act_sum: vec![0i32; max_act / 32],
@@ -316,16 +375,17 @@ impl Qwen35CpuSession {
         for l in 0..cfg.num_hidden_layers {
             let layer = &model.layers[l];
             rmsnorm(&self.h, &layer.attn_norm, eps, &mut self.norm_buf);
-            self.quantize_act(&self.norm_buf.clone());
 
             match (&layer.spec, &mut self.states[l]) {
                 (
                     LayerSpec::DeltaNet {
                         attn_qkv,
                         attn_gate,
+                        in_had,
                         ssm_alpha,
                         ssm_beta,
                         ssm_out,
+                        out_had,
                         ssm_conv1d,
                         ssm_a,
                         ssm_dt_bias,
@@ -341,29 +401,32 @@ impl Qwen35CpuSession {
                     let d_k = cfg.ssm_state_size;
                     let d_v = cfg.ssm_v_head_dim();
 
+                    // Unrotated F32 alpha / beta projections (always read from unrotated norm_buf)
+                    f32_gemv(ssm_alpha, n_vh, hs, &self.norm_buf, &mut self.alpha_buf);
+                    f32_gemv(ssm_beta, n_vh, hs, &self.norm_buf, &mut self.beta_buf);
+
+                    // Shared input rotation (once) + Q8 quant for attn_qkv and attn_gate
+                    prep_act_rot(
+                        &self.norm_buf,
+                        *in_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let in_x = if *in_had > 0 { &self.rot_buf[..hs] } else { &self.norm_buf[..hs] };
+
                     let qkv_v = model.weights.matrix(attn_qkv)?;
                     gemv_view_pool(
-                        &self.pool, qkv_v, &self.norm_buf,
+                        &self.pool, qkv_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.qkv_buf,
                     );
                     let gate_v = model.weights.matrix(attn_gate)?;
                     gemv_view_pool(
-                        &self.pool, gate_v, &self.norm_buf,
+                        &self.pool, gate_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.z_buf,
-                    );
-                    let alpha_v = model.weights.matrix(ssm_alpha)?;
-                    gemv_view_pool(
-                        &self.pool, alpha_v, &self.norm_buf,
-                        &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
-                        &mut self.alpha_buf,
-                    );
-                    let beta_v = model.weights.matrix(ssm_beta)?;
-                    gemv_view_pool(
-                        &self.pool, beta_v, &self.norm_buf,
-                        &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
-                        &mut self.beta_buf,
                     );
 
                     // Causal depthwise Conv1D (kernel=4) + SiLU
@@ -461,10 +524,18 @@ impl Qwen35CpuSession {
                     }
 
                     // Output projection ssm_out + residual
-                    self.quantize_act(&self.ssm_y.clone());
+                    prep_act_rot(
+                        &self.ssm_y[..inner],
+                        *out_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let out_x = if *out_had > 0 { &self.rot_buf[..inner] } else { &self.ssm_y[..inner] };
                     let out_v = model.weights.matrix(ssm_out)?;
                     gemv_view_pool(
-                        &self.pool, out_v, &self.ssm_y,
+                        &self.pool, out_v, out_x,
                         &self.act_q[..inner], &self.act_sc[..inner / 32], &self.act_sum[..inner / 32],
                         &mut self.o_buf,
                     );
@@ -477,7 +548,9 @@ impl Qwen35CpuSession {
                         attn_q,
                         attn_k,
                         attn_v,
+                        in_had,
                         attn_o,
+                        out_had,
                         q_norm,
                         k_norm,
                     },
@@ -488,21 +561,31 @@ impl Qwen35CpuSession {
                     let n_kv = cfg.num_key_value_heads;
                     let q_dim = n_heads * hd;
 
+                    prep_act_rot(
+                        &self.norm_buf[..hs],
+                        *in_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let in_x = if *in_had > 0 { &self.rot_buf[..hs] } else { &self.norm_buf[..hs] };
+
                     let q_v = model.weights.matrix(attn_q)?;
                     gemv_view_pool(
-                        &self.pool, q_v, &self.norm_buf,
+                        &self.pool, q_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.q_gate_buf,
                     );
                     let k_v = model.weights.matrix(attn_k)?;
                     gemv_view_pool(
-                        &self.pool, k_v, &self.norm_buf,
+                        &self.pool, k_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.k_buf,
                     );
                     let v_v = model.weights.matrix(attn_v)?;
                     gemv_view_pool(
-                        &self.pool, v_v, &self.norm_buf,
+                        &self.pool, v_v, in_x,
                         &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                         &mut self.v_buf,
                     );
@@ -574,10 +657,18 @@ impl Qwen35CpuSession {
                     }
 
                     // O projection + residual
-                    self.quantize_act(&self.attn_out.clone());
+                    prep_act_rot(
+                        &self.attn_out[..q_dim],
+                        *out_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let o_x = if *out_had > 0 { &self.rot_buf[..q_dim] } else { &self.attn_out[..q_dim] };
                     let o_v = model.weights.matrix(attn_o)?;
                     gemv_view_pool(
-                        &self.pool, o_v, &self.attn_out,
+                        &self.pool, o_v, o_x,
                         &self.act_q[..q_dim], &self.act_sc[..q_dim / 32], &self.act_sum[..q_dim / 32],
                         &mut self.o_buf,
                     );
@@ -590,16 +681,24 @@ impl Qwen35CpuSession {
 
             // 3. SwiGLU MLP + residual
             rmsnorm(&self.h, &layer.post_attn_norm, eps, &mut self.norm_buf);
-            self.quantize_act(&self.norm_buf.clone());
+            prep_act_rot(
+                &self.norm_buf[..hs],
+                layer.gate_up_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
+            );
+            let mlp_in_x = if layer.gate_up_had > 0 { &self.rot_buf[..hs] } else { &self.norm_buf[..hs] };
             let gate_v = model.weights.matrix(&layer.ffn_gate)?;
             gemv_view_pool(
-                &self.pool, gate_v, &self.norm_buf,
+                &self.pool, gate_v, mlp_in_x,
                 &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                 &mut self.mlp_gate,
             );
             let up_v = model.weights.matrix(&layer.ffn_up)?;
             gemv_view_pool(
-                &self.pool, up_v, &self.norm_buf,
+                &self.pool, up_v, mlp_in_x,
                 &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                 &mut self.mlp_up,
             );
@@ -607,10 +706,18 @@ impl Qwen35CpuSession {
             for i in 0..inter {
                 self.mlp_gate[i] = silu(self.mlp_gate[i]) * self.mlp_up[i];
             }
-            self.quantize_act(&self.mlp_gate.clone());
+            prep_act_rot(
+                &self.mlp_gate[..inter],
+                layer.down_had,
+                &mut self.rot_buf,
+                &mut self.act_q,
+                &mut self.act_sc,
+                &mut self.act_sum,
+            );
+            let down_x = if layer.down_had > 0 { &self.rot_buf[..inter] } else { &self.mlp_gate[..inter] };
             let down_v = model.weights.matrix(&layer.ffn_down)?;
             gemv_view_pool(
-                &self.pool, down_v, &self.mlp_gate,
+                &self.pool, down_v, down_x,
                 &self.act_q[..inter], &self.act_sc[..inter / 32], &self.act_sum[..inter / 32],
                 &mut self.mlp_down,
             );

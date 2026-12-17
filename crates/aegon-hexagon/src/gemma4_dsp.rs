@@ -220,6 +220,9 @@ impl Gemma4HexagonModel {
                 cols >= 512 && cols % 512 == 0 && weights.is_q3_g32(name)
             };
             let alloc_mat = |cur: &mut u64, name: &str, rows: usize, cols: usize| -> Result<(u32, u32, u32, bool), String> {
+                if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+                    return Err(format!("Q2 trunk / Hadamard not yet supported on Hexagon (tensor '{name}')"));
+                }
                 let is_q3 = use_q3(name, cols);
                 let len = if is_q3 {
                     weights.q3_soa_size_bytes(name)?

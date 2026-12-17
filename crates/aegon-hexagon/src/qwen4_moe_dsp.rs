@@ -845,6 +845,9 @@ impl Qwen4MoeHexagonModel {
                 Ok(off)
             };
             let alloc_mat = |cur: &mut u64, name: &str| -> Result<u32, String> {
+                if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+                    return Err(format!("Q2 trunk / Hadamard not yet supported on Hexagon (tensor '{name}')"));
+                }
                 let len = weights.q4_soa_size_bytes(name)? as u64;
                 *cur = align_up(*cur, DATA_ALIGN);
                 let off = *cur as u32;
@@ -932,6 +935,9 @@ impl Qwen4MoeHexagonModel {
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
                 if weights.aegon_q2g32_expert(l, 0).is_ok() {
+                    if weights.hadamard_log2(&format!("{p}.exps_q2g32")) != 0 {
+                        return Err(format!("Q2 trunk / Hadamard not yet supported on Hexagon (tensor '{p}.exps_q2g32')"));
+                    }
                     let g_bytes = q2_g32_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
                     let u_bytes = g_bytes;
                     let d_bytes = q2_g32_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);

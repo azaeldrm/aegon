@@ -303,6 +303,9 @@ impl SlabBuilder {
 
     /// Pack a 2D weight matrix as Q4_G32 SoA and return its word offsets.
     pub fn push_q4_matrix(&mut self, weights: &WeightSource, name: &str) -> Result<Q4MatLoc, String> {
+        if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+            return Err(format!("Q2 trunk / Hadamard not yet supported on Vulkan (tensor '{name}')"));
+        }
         self.align_cursor();
         let start = self.data.len();
         let sz = weights.q4_soa_size_bytes(name)?;
@@ -326,6 +329,9 @@ impl SlabBuilder {
         row_count: usize,
         cols: usize,
     ) -> Result<Q4MatLoc, String> {
+        if weights.hadamard_log2(name) != 0 || weights.is_q2_g32(name) || weights.is_q2_g64(name) {
+            return Err(format!("Q2 trunk / Hadamard not yet supported on Vulkan (tensor '{name}')"));
+        }
         self.align_cursor();
         let start = self.data.len();
         let sz = aegon_core::quant::q4_g32_total_bytes(row_count, cols);

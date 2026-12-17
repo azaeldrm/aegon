@@ -11,9 +11,11 @@ use crate::format::{AEGON_MAGIC, AegonFile, ArchId, DType};
 use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::quant::{
-    dequantize_row_packed_q4_g32, dequantize_row_q3_g32_bytes, dequantize_row_q4_g32,
-    q3_g32_hi1_offset, q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset,
-    q4_g32_total_bytes, q4_row_stride_bytes, quantize_row_q3_g32, quantize_row_q4_g32,
+    dequantize_row_packed_q4_g32, dequantize_row_q2_g32, dequantize_row_q2_g64,
+    dequantize_row_q3_g32_bytes, dequantize_row_q4_g32, q2_g32_scales_offset, q2_g32_total_bytes,
+    q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
+    q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
+    quantize_row_q2_g32_mse, quantize_row_q2_g64, quantize_row_q3_g32, quantize_row_q4_g32,
     quantize_row_q4_g32_mse,
 };
 use crate::tokenizer::AegonTokenizer;
@@ -29,7 +31,70 @@ pub enum TensorView<'a> {
     AegonQ4Soa { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ4RowPacked { bytes: &'a [u8], rows: usize, cols: usize },
     AegonQ3Soa { bytes: &'a [u8], rows: usize, cols: usize },
+    AegonQ2G32Soa { bytes: &'a [u8], rows: usize, cols: usize },
+    AegonQ2G64Soa { bytes: &'a [u8], rows: usize, cols: usize },
     Gguf { ggml_type: GgmlType, bytes: &'a [u8], rows: usize, cols: usize },
+}
+
+fn dequantize_view_row(view: TensorView<'_>, r: usize, dst: &mut [f32]) -> Result<(), String> {
+    match view {
+        TensorView::AegonQ4Soa { bytes, rows, cols } => {
+            let q_stride = cols / 2;
+            let s_stride = (cols / 32) * 2;
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            dequantize_row_q4_g32(
+                &bytes[r * q_stride..(r + 1) * q_stride],
+                &bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+                dst,
+            );
+            Ok(())
+        }
+        TensorView::AegonQ4RowPacked { bytes, cols, .. } => {
+            let stride = q4_row_stride_bytes(cols);
+            dequantize_row_packed_q4_g32(&bytes[r * stride..(r + 1) * stride], dst);
+            Ok(())
+        }
+        TensorView::AegonQ3Soa { bytes, rows, cols } => {
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let lo2_stride = cols / 4;
+            let hi1_stride = cols / 8;
+            let sc_stride = (cols / 32) * 2;
+            dequantize_row_q3_g32_bytes(
+                &bytes[r * lo2_stride..(r + 1) * lo2_stride],
+                &bytes[hi1_off + r * hi1_stride..hi1_off + (r + 1) * hi1_stride],
+                &bytes[sc_off + r * sc_stride..sc_off + (r + 1) * sc_stride],
+                dst,
+            );
+            Ok(())
+        }
+        TensorView::AegonQ2G32Soa { bytes, rows, cols } => {
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let q_stride = cols / 4;
+            let s_stride = (cols / 32) * 2;
+            dequantize_row_q2_g32(
+                &bytes[r * q_stride..(r + 1) * q_stride],
+                &bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+                dst,
+            );
+            Ok(())
+        }
+        TensorView::AegonQ2G64Soa { bytes, rows, cols } => {
+            let sc_off = q2_g64_scales_offset(rows, cols);
+            let q_stride = cols / 4;
+            let s_stride = (cols / 64) * 2;
+            dequantize_row_q2_g64(
+                &bytes[r * q_stride..(r + 1) * q_stride],
+                &bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+                dst,
+            );
+            Ok(())
+        }
+        TensorView::Gguf { ggml_type, bytes, cols, .. } => {
+            let stride = ggml_type.row_bytes(cols)?;
+            dequantize_gguf_row(ggml_type, &bytes[r * stride..(r + 1) * stride], dst)
+        }
+    }
 }
 
 impl WeightSource {
@@ -184,15 +249,18 @@ impl WeightSource {
                 let (e, bytes) = f.tensor(logical_name)?;
                 let rows = e.shape[0] as usize;
                 let cols = e.shape[1] as usize;
-                if e.dtype == DType::Q3G32 {
-                    Ok(TensorView::AegonQ3Soa { bytes, rows, cols })
-                } else if matches!(
-                    logical_name,
-                    "embed" | "ple" | "token_embd.weight" | "per_layer_token_embd.weight"
-                ) {
-                    Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols })
-                } else {
-                    Ok(TensorView::AegonQ4Soa { bytes, rows, cols })
+                match e.dtype {
+                    DType::Q3G32 => Ok(TensorView::AegonQ3Soa { bytes, rows, cols }),
+                    DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
+                    DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
+                    _ if matches!(
+                        logical_name,
+                        "embed" | "ple" | "token_embd.weight" | "per_layer_token_embd.weight"
+                    ) =>
+                    {
+                        Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols })
+                    }
+                    _ => Ok(TensorView::AegonQ4Soa { bytes, rows, cols }),
                 }
             }
             Self::Gguf(g) => {
@@ -214,12 +282,42 @@ impl WeightSource {
         }
     }
 
+    /// Returns the Hadamard rotation `log2(block_size)` for `name` (0 for GGUF / unrotated / missing).
+    pub fn hadamard_log2(&self, name: &str) -> u32 {
+        match self {
+            Self::Aegon(f) => f.tensor(name).map(|(e, _)| e.had_log2()).unwrap_or(0),
+            Self::Gguf(_) => 0,
+        }
+    }
+
     /// Returns true when the tensor exists in an `.aegon` archive with `DType::Q3G32`.
     pub fn is_q3_g32(&self, name: &str) -> bool {
         match self {
             Self::Aegon(f) => f
                 .tensor(name)
                 .map(|(e, _)| e.dtype == DType::Q3G32)
+                .unwrap_or(false),
+            Self::Gguf(_) => false,
+        }
+    }
+
+    /// Returns true when the tensor exists in an `.aegon` archive with `DType::Q2G32`.
+    pub fn is_q2_g32(&self, name: &str) -> bool {
+        match self {
+            Self::Aegon(f) => f
+                .tensor(name)
+                .map(|(e, _)| e.dtype == DType::Q2G32)
+                .unwrap_or(false),
+            Self::Gguf(_) => false,
+        }
+    }
+
+    /// Returns true when the tensor exists in an `.aegon` archive with `DType::Q2G64`.
+    pub fn is_q2_g64(&self, name: &str) -> bool {
+        match self {
+            Self::Aegon(f) => f
+                .tensor(name)
+                .map(|(e, _)| e.dtype == DType::Q2G64)
                 .unwrap_or(false),
             Self::Gguf(_) => false,
         }
@@ -285,6 +383,10 @@ impl WeightSource {
                 let stride = ggml_type.row_bytes(cols)?;
                 dequantize_gguf_row(ggml_type, &bytes[r * stride..(r + 1) * stride], dst)
             }
+            TensorView::AegonQ2G32Soa { rows, .. } | TensorView::AegonQ2G64Soa { rows, .. } => {
+                let r = row_idx.min(rows - 1);
+                dequantize_view_row(view, r, dst)
+            }
             TensorView::AegonQ4Soa { .. } => {
                 Err(format!("cannot row-lookup SoA matrix '{logical_name}'"))
             }
@@ -320,7 +422,9 @@ impl WeightSource {
                 dst[..bytes.len()].copy_from_slice(bytes);
                 Ok((rows, cols))
             }
-            TensorView::AegonQ3Soa { bytes, rows, cols } => {
+            TensorView::AegonQ3Soa { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. } => {
                 let sc_off = q4_g32_scales_offset(rows, cols);
                 let expected = q4_g32_total_bytes(rows, cols);
                 if dst.len() < expected {
@@ -329,10 +433,6 @@ impl WeightSource {
                 let q_stride = cols / 2;
                 let n_groups = cols / 32;
                 let s_stride = n_groups * 2;
-                let src_hi1_off = q3_g32_hi1_offset(rows, cols);
-                let src_sc_off = q3_g32_scales_offset(rows, cols);
-                let lo2_stride = cols / 4;
-                let hi1_stride = cols / 8;
                 let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
                 let sc_all = &mut sc_rest[..rows * s_stride];
                 let n_thr = std::thread::available_parallelism()
@@ -356,13 +456,7 @@ impl WeightSource {
                             let mut f32_row = vec![0.0f32; cols];
                             let mut sc_tmp = vec![0u16; n_groups];
                             for r in 0..take {
-                                let rr = start_r + r;
-                                dequantize_row_q3_g32_bytes(
-                                    &bytes[rr * lo2_stride..(rr + 1) * lo2_stride],
-                                    &bytes[src_hi1_off + rr * hi1_stride..src_hi1_off + (rr + 1) * hi1_stride],
-                                    &bytes[src_sc_off + rr * s_stride..src_sc_off + (rr + 1) * s_stride],
-                                    &mut f32_row,
-                                );
+                                dequantize_view_row(view, start_r + r, &mut f32_row).unwrap();
                                 if use_mse {
                                     quantize_row_q4_g32_mse(
                                         &f32_row,
@@ -497,6 +591,8 @@ impl WeightSource {
         match view {
             TensorView::AegonQ4Soa { bytes, .. } => Ok(bytes.len()),
             TensorView::AegonQ3Soa { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. } => {
                 Ok(q4_g32_total_bytes(rows, cols))
@@ -511,8 +607,173 @@ impl WeightSource {
             TensorView::AegonQ3Soa { bytes, .. } => Ok(bytes.len()),
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => Ok(q3_g32_total_bytes(rows, cols)),
         }
+    }
+
+    /// Byte size required for a `Q2_G32` 128B-aligned SoA copy of `name`.
+    pub fn q2_g32_soa_size_bytes(&self, name: &str) -> Result<usize, String> {
+        let view = self.matrix(name)?;
+        match view {
+            TensorView::AegonQ2G32Soa { bytes, .. } => Ok(bytes.len()),
+            TensorView::AegonQ4Soa { rows, cols, .. }
+            | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ3Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. }
+            | TensorView::Gguf { rows, cols, .. } => Ok(q2_g32_total_bytes(rows, cols)),
+        }
+    }
+
+    /// Byte size required for a `Q2_G64` 128B-aligned SoA copy of `name`.
+    pub fn q2_g64_soa_size_bytes(&self, name: &str) -> Result<usize, String> {
+        let view = self.matrix(name)?;
+        match view {
+            TensorView::AegonQ2G64Soa { bytes, .. } => Ok(bytes.len()),
+            TensorView::AegonQ4Soa { rows, cols, .. }
+            | TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ3Soa { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::Gguf { rows, cols, .. } => Ok(q2_g64_total_bytes(rows, cols)),
+        }
+    }
+
+    /// Copy or repack a 2D weight matrix into the 128B-aligned `Q2_G32` SoA byte buffer.
+    /// - `.aegon` `DType::Q2G32`: direct memcpy (zero math!)
+    /// - Any other source: parallel row-wise MSE `quantize_row_q2_g32_mse`.
+    pub fn write_matrix_as_q2_g32_soa(&self, name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
+        let view = self.matrix(name)?;
+        if let TensorView::AegonQ2G32Soa { bytes, rows, cols } = view {
+            if dst.len() < bytes.len() {
+                return Err(format!("dst too small for {name}: {} < {}", dst.len(), bytes.len()));
+            }
+            dst[..bytes.len()].copy_from_slice(bytes);
+            return Ok((rows, cols));
+        }
+        let (rows, cols) = self.matrix_shape(name)?;
+        let sc_off = q2_g32_scales_offset(rows, cols);
+        let expected = q2_g32_total_bytes(rows, cols);
+        if dst.len() < expected {
+            return Err(format!("dst too small for {name}: {} < {expected}", dst.len()));
+        }
+        let q_stride = cols / 4;
+        let n_groups = cols / 32;
+        let s_stride = n_groups * 2;
+        dst[rows * q_stride..sc_off].fill(0);
+        dst[sc_off + rows * s_stride..expected].fill(0);
+
+        let (qs_part, sc_rest) = dst.split_at_mut(sc_off);
+        let qs_all = &mut qs_part[..rows * q_stride];
+        let sc_all = &mut sc_rest[..rows * s_stride];
+        let n_thr = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(rows.max(1));
+        let per_thr = (rows + n_thr - 1) / n_thr;
+        std::thread::scope(|s| {
+            let mut q_rem = qs_all;
+            let mut s_rem = sc_all;
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let take = per_thr.min(rows - r0);
+                let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                let start_r = r0;
+                q_rem = qn;
+                s_rem = sn;
+                r0 += take;
+                s.spawn(move || {
+                    let mut f32_row = vec![0.0f32; cols];
+                    let mut sc_tmp = vec![0u16; n_groups];
+                    for r in 0..take {
+                        dequantize_view_row(view, start_r + r, &mut f32_row).unwrap();
+                        quantize_row_q2_g32_mse(
+                            &f32_row,
+                            &mut qc[r * q_stride..(r + 1) * q_stride],
+                            &mut sc_tmp,
+                        );
+                        let sd = &mut sc[r * s_stride..(r + 1) * s_stride];
+                        for (g, &h) in sc_tmp.iter().enumerate() {
+                            let b = h.to_le_bytes();
+                            sd[g * 2] = b[0];
+                            sd[g * 2 + 1] = b[1];
+                        }
+                    }
+                });
+            }
+        });
+        Ok((rows, cols))
+    }
+
+    /// Copy or repack a 2D weight matrix into the 128B-aligned `Q2_G64` SoA byte buffer.
+    /// - `.aegon` `DType::Q2G64`: direct memcpy (zero math!)
+    /// - Any other source: parallel row-wise MSE `quantize_row_q2_g64`.
+    pub fn write_matrix_as_q2_g64_soa(&self, name: &str, dst: &mut [u8]) -> Result<(usize, usize), String> {
+        let view = self.matrix(name)?;
+        if let TensorView::AegonQ2G64Soa { bytes, rows, cols } = view {
+            if dst.len() < bytes.len() {
+                return Err(format!("dst too small for {name}: {} < {}", dst.len(), bytes.len()));
+            }
+            dst[..bytes.len()].copy_from_slice(bytes);
+            return Ok((rows, cols));
+        }
+        let (rows, cols) = self.matrix_shape(name)?;
+        if cols % 64 != 0 {
+            return Err(format!("Q2_G64 requires cols % 64 == 0 for {name}, got {cols}"));
+        }
+        let sc_off = q2_g64_scales_offset(rows, cols);
+        let expected = q2_g64_total_bytes(rows, cols);
+        if dst.len() < expected {
+            return Err(format!("dst too small for {name}: {} < {expected}", dst.len()));
+        }
+        let q_stride = cols / 4;
+        let n_groups = cols / 64;
+        let s_stride = n_groups * 2;
+        dst[rows * q_stride..sc_off].fill(0);
+        dst[sc_off + rows * s_stride..expected].fill(0);
+
+        let (qs_part, sc_rest) = dst.split_at_mut(sc_off);
+        let qs_all = &mut qs_part[..rows * q_stride];
+        let sc_all = &mut sc_rest[..rows * s_stride];
+        let n_thr = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(rows.max(1));
+        let per_thr = (rows + n_thr - 1) / n_thr;
+        std::thread::scope(|s| {
+            let mut q_rem = qs_all;
+            let mut s_rem = sc_all;
+            let mut r0 = 0usize;
+            while r0 < rows {
+                let take = per_thr.min(rows - r0);
+                let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                let start_r = r0;
+                q_rem = qn;
+                s_rem = sn;
+                r0 += take;
+                s.spawn(move || {
+                    let mut f32_row = vec![0.0f32; cols];
+                    let mut sc_tmp = vec![0u16; n_groups];
+                    for r in 0..take {
+                        dequantize_view_row(view, start_r + r, &mut f32_row).unwrap();
+                        quantize_row_q2_g64(
+                            &f32_row,
+                            &mut qc[r * q_stride..(r + 1) * q_stride],
+                            &mut sc_tmp,
+                        );
+                        let sd = &mut sc[r * s_stride..(r + 1) * s_stride];
+                        for (g, &h) in sc_tmp.iter().enumerate() {
+                            let b = h.to_le_bytes();
+                            sd[g * 2] = b[0];
+                            sd[g * 2 + 1] = b[1];
+                        }
+                    }
+                });
+            }
+        });
+        Ok((rows, cols))
     }
 
     /// Copy or repack a 2D weight matrix into the 3-plane 128B-aligned `Q3_G32` SoA byte buffer.
@@ -670,7 +931,9 @@ impl WeightSource {
                 });
                 Ok((rows, cols))
             }
-            TensorView::AegonQ4RowPacked { bytes, rows, cols } => {
+            TensorView::AegonQ4RowPacked { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. } => {
                 let hi1_off = q3_g32_hi1_offset(rows, cols);
                 let sc_off = q3_g32_scales_offset(rows, cols);
                 let expected = q3_g32_total_bytes(rows, cols);
@@ -681,7 +944,6 @@ impl WeightSource {
                 let hi1_stride = cols / 8;
                 let n_groups = cols / 32;
                 let sc_stride = n_groups * 2;
-                let row_stride = q4_row_stride_bytes(cols);
                 dst[rows * lo2_stride..hi1_off].fill(0);
                 dst[hi1_off + rows * hi1_stride..sc_off].fill(0);
                 dst[sc_off + rows * sc_stride..expected].fill(0);
@@ -716,11 +978,7 @@ impl WeightSource {
                             let mut f32_row = vec![0.0f32; cols];
                             let mut sc_tmp = vec![0u16; n_groups];
                             for r in 0..take {
-                                let rr = start_r + r;
-                                dequantize_row_packed_q4_g32(
-                                    &bytes[rr * row_stride..(rr + 1) * row_stride],
-                                    &mut f32_row,
-                                );
+                                dequantize_view_row(view, start_r + r, &mut f32_row).unwrap();
                                 quantize_row_q3_g32(
                                     &f32_row,
                                     &mut lo2_c[r * lo2_stride..(r + 1) * lo2_stride],
@@ -748,6 +1006,8 @@ impl WeightSource {
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
             | TensorView::AegonQ3Soa { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => (rows, cols),
         })
     }
@@ -765,6 +1025,8 @@ impl WeightSource {
             TensorView::AegonQ4Soa { rows, cols, .. }
             | TensorView::AegonQ4RowPacked { rows, cols, .. }
             | TensorView::AegonQ3Soa { rows, cols, .. }
+            | TensorView::AegonQ2G32Soa { rows, cols, .. }
+            | TensorView::AegonQ2G64Soa { rows, cols, .. }
             | TensorView::Gguf { rows, cols, .. } => (rows, cols),
         };
         if row_start + row_count > total_rows {
@@ -793,21 +1055,13 @@ impl WeightSource {
                     &bytes[src_sc_off + row_start * s_stride..src_sc_off + (row_start + row_count) * s_stride],
                 );
             }
-            TensorView::AegonQ3Soa { bytes, rows, .. } => {
-                let src_hi1_off = q3_g32_hi1_offset(rows, cols);
-                let src_sc_off = q3_g32_scales_offset(rows, cols);
-                let lo2_stride = cols / 4;
-                let hi1_stride = cols / 8;
+            TensorView::AegonQ3Soa { .. }
+            | TensorView::AegonQ2G32Soa { .. }
+            | TensorView::AegonQ2G64Soa { .. } => {
                 let mut f32_row = vec![0.0f32; cols];
                 let mut sc_tmp = vec![0u16; n_groups];
                 for r in 0..row_count {
-                    let rr = row_start + r;
-                    dequantize_row_q3_g32_bytes(
-                        &bytes[rr * lo2_stride..(rr + 1) * lo2_stride],
-                        &bytes[src_hi1_off + rr * hi1_stride..src_hi1_off + (rr + 1) * hi1_stride],
-                        &bytes[src_sc_off + rr * s_stride..src_sc_off + (rr + 1) * s_stride],
-                        &mut f32_row,
-                    );
+                    dequantize_view_row(view, row_start + r, &mut f32_row)?;
                     quantize_row_q4_g32(
                         &f32_row,
                         &mut qs_all[r * q_stride..(r + 1) * q_stride],
@@ -1260,5 +1514,60 @@ mod tests {
             &mut ref_row,
         );
         assert_eq!(row_f32, ref_row);
+    }
+
+    #[test]
+    fn aegon_q2_and_hadamard_weight_source_roundtrip() {
+        use crate::quant::{quantize_matrix_q2_g32, quantize_matrix_q2_g64};
+        let rows = 16usize;
+        let cols = 512usize;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i as f32 * 0.23).sin()) * 0.5)
+            .collect();
+        let q2_32 = quantize_matrix_q2_g32(&w, rows, cols);
+        let q2_64 = quantize_matrix_q2_g64(&w, rows, cols);
+
+        let path = std::env::temp_dir().join(format!(
+            "aegon_q2_had_roundtrip_test_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenDense, b"{}", b"").unwrap();
+            wr.add_tensor_with_flags("blk.1.ffn_gate.weight", DType::Q2G64, &[rows as u64, cols as u64], 6, &q2_64)
+                .unwrap();
+            wr.add_tensor_with_flags("blk.1.ffn_down.weight", DType::Q2G32, &[rows as u64, cols as u64], 7, &q2_32)
+                .unwrap();
+            wr.finish().unwrap();
+        }
+
+        let ws = WeightSource::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(ws.is_q2_g64("blk.1.ffn_gate.weight"));
+        assert!(!ws.is_q2_g32("blk.1.ffn_gate.weight"));
+        assert_eq!(ws.hadamard_log2("blk.1.ffn_gate.weight"), 6);
+
+        assert!(ws.is_q2_g32("blk.1.ffn_down.weight"));
+        assert!(!ws.is_q2_g64("blk.1.ffn_down.weight"));
+        assert_eq!(ws.hadamard_log2("blk.1.ffn_down.weight"), 7);
+
+        assert_eq!(ws.hadamard_log2("missing"), 0);
+
+        assert!(matches!(
+            ws.matrix("blk.1.ffn_gate.weight").unwrap(),
+            TensorView::AegonQ2G64Soa { rows: 16, cols: 512, .. }
+        ));
+        assert!(matches!(
+            ws.matrix("blk.1.ffn_down.weight").unwrap(),
+            TensorView::AegonQ2G32Soa { rows: 16, cols: 512, .. }
+        ));
+
+        let mut dst64 = vec![0u8; ws.q2_g64_soa_size_bytes("blk.1.ffn_gate.weight").unwrap()];
+        assert_eq!(ws.write_matrix_as_q2_g64_soa("blk.1.ffn_gate.weight", &mut dst64).unwrap(), (rows, cols));
+        assert_eq!(dst64, q2_64);
+
+        let mut dst32 = vec![0u8; ws.q2_g32_soa_size_bytes("blk.1.ffn_down.weight").unwrap()];
+        assert_eq!(ws.write_matrix_as_q2_g32_soa("blk.1.ffn_down.weight", &mut dst32).unwrap(), (rows, cols));
+        assert_eq!(dst32, q2_32);
     }
 }

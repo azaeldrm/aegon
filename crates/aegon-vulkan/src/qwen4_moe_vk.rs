@@ -554,6 +554,9 @@ impl Qwen4MoeVulkanModel {
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
                 if weights.has_tensor(&format!("{p}.exps_q2g32")) {
+                    if weights.hadamard_log2(&format!("{p}.exps_q2g32")) != 0 {
+                        return Err(format!("Q2 trunk / Hadamard not yet supported on Vulkan (tensor '{p}.exps_q2g32')"));
+                    }
                     let g_bytes = q2_g32_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
                     let u_bytes = g_bytes;
                     let d_bytes = q2_g32_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);

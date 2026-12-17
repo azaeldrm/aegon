@@ -53,6 +53,8 @@ pub enum DType {
     /// - hi1 [rows, cols/8] u8 nibble-paired (128B aligned)
     /// - scales [rows, cols/32] f16 LE (128B aligned)
     Q3G32 = 6,
+    /// Group-64 symmetric 2.25 bpw SoA: qs [rows, cols/4] u8 followed by 128B-aligned scales [rows, cols/64] f16 LE.
+    Q2G64 = 7,
 }
 
 impl DType {
@@ -65,8 +67,27 @@ impl DType {
             4 => Ok(Self::Q4G32),
             5 => Ok(Self::Q2G32),
             6 => Ok(Self::Q3G32),
+            7 => Ok(Self::Q2G64),
             _ => Err(format!("unknown DType {v}")),
         }
+    }
+}
+
+/// Low 4 bits of `TensorEntry::flags` encode the Hadamard rotation `log2(block_size)` (0, 6, or 7).
+pub const TENSOR_FLAG_HAD_MASK: u32 = 0x0f;
+
+/// Validate `TensorEntry::flags`:
+/// - bits `[3:0]` = `had_log2` must be `0` (none), `6` (B=64), or `7` (B=128)
+/// - bits `[31:4]` are reserved and must be `0`.
+#[inline]
+pub fn validate_tensor_flags(flags: u32) -> Result<(), String> {
+    if (flags & !TENSOR_FLAG_HAD_MASK) != 0 {
+        return Err(format!("invalid reserved TensorEntry flags 0x{flags:08x}"));
+    }
+    let had_log2 = flags & TENSOR_FLAG_HAD_MASK;
+    match had_log2 {
+        0 | 6 | 7 => Ok(()),
+        _ => Err(format!("unsupported Hadamard log2 block size {had_log2} in TensorEntry flags 0x{flags:08x}")),
     }
 }
 
@@ -90,9 +111,16 @@ pub struct TensorEntry {
     pub shape: [u64; 4],
     pub data_offset: u64,
     pub data_size: u64,
+    pub flags: u32,
 }
 
 impl TensorEntry {
+    /// Returns the Hadamard rotation `log2(block_size)` encoded in `flags[3:0]` (0 = unrotated, 6 = B64, 7 = B128).
+    #[inline]
+    pub fn had_log2(&self) -> u32 {
+        self.flags & TENSOR_FLAG_HAD_MASK
+    }
+
     pub fn encode(&self) -> [u8; TENSOR_ENTRY_SIZE] {
         let mut buf = [0u8; TENSOR_ENTRY_SIZE];
         let nb = self.name.as_bytes();
@@ -106,6 +134,7 @@ impl TensorEntry {
         }
         buf[104..112].copy_from_slice(&self.data_offset.to_le_bytes());
         buf[112..120].copy_from_slice(&self.data_size.to_le_bytes());
+        buf[120..124].copy_from_slice(&self.flags.to_le_bytes());
         buf
     }
 
@@ -123,6 +152,9 @@ impl TensorEntry {
         }
         let data_offset = u64::from_le_bytes(buf[104..112].try_into().unwrap());
         let data_size = u64::from_le_bytes(buf[112..120].try_into().unwrap());
+        let flags = u32::from_le_bytes(buf[120..124].try_into().unwrap());
+        validate_tensor_flags(flags)
+            .map_err(|e| format!("tensor '{name}': {e}"))?;
         Ok(Self {
             name,
             dtype,
@@ -130,6 +162,7 @@ impl TensorEntry {
             shape,
             data_offset,
             data_size,
+            flags,
         })
     }
 }
@@ -376,6 +409,18 @@ impl AegonWriter {
     }
 
     pub fn add_tensor(&mut self, name: &str, dtype: DType, shape: &[u64], data: &[u8]) -> Result<(), String> {
+        self.add_tensor_with_flags(name, dtype, shape, 0, data)
+    }
+
+    pub fn add_tensor_with_flags(
+        &mut self,
+        name: &str,
+        dtype: DType,
+        shape: &[u64],
+        flags: u32,
+        data: &[u8],
+    ) -> Result<(), String> {
+        validate_tensor_flags(flags)?;
         self.cursor = Self::pad_to(&mut self.file, self.cursor, DATA_ALIGN)?;
         let data_offset = self.cursor;
         self.file.write_all(data).map_err(|e| e.to_string())?;
@@ -392,12 +437,24 @@ impl AegonWriter {
             shape: sh,
             data_offset,
             data_size: data.len() as u64,
+            flags,
         });
         Ok(())
     }
 
     /// Stream a large tensor (like 2.8B PLE table) row-by-row without allocating the whole tensor in RAM.
     pub fn begin_streaming_tensor(&mut self, name: &str, dtype: DType, shape: &[u64]) -> Result<usize, String> {
+        self.begin_streaming_tensor_with_flags(name, dtype, shape, 0)
+    }
+
+    pub fn begin_streaming_tensor_with_flags(
+        &mut self,
+        name: &str,
+        dtype: DType,
+        shape: &[u64],
+        flags: u32,
+    ) -> Result<usize, String> {
+        validate_tensor_flags(flags)?;
         self.cursor = Self::pad_to(&mut self.file, self.cursor, DATA_ALIGN)?;
         let data_offset = self.cursor;
         let mut sh = [0u64; 4];
@@ -412,6 +469,7 @@ impl AegonWriter {
             shape: sh,
             data_offset,
             data_size: 0,
+            flags,
         });
         Ok(idx)
     }
@@ -451,4 +509,100 @@ impl AegonWriter {
 pub fn read_exact_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<(), String> {
     file.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
     file.read_exact(buf).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tensor_entry_legacy_zero_flags_and_roundtrip() {
+        // Legacy entry with bytes [120..128) all zero decodes with flags == 0 and had_log2() == 0
+        let mut raw = [0u8; TENSOR_ENTRY_SIZE];
+        raw[..7].copy_from_slice(b"l0.gate");
+        raw[64..68].copy_from_slice(&(DType::Q4G32 as u32).to_le_bytes());
+        raw[68..72].copy_from_slice(&2u32.to_le_bytes());
+        raw[72..80].copy_from_slice(&1024u64.to_le_bytes());
+        raw[80..88].copy_from_slice(&2560u64.to_le_bytes());
+        raw[104..112].copy_from_slice(&4096u64.to_le_bytes());
+        raw[112..120].copy_from_slice(&128u64.to_le_bytes());
+        assert_eq!(&raw[120..128], &[0u8; 8]);
+
+        let decoded = TensorEntry::decode(&raw).unwrap();
+        assert_eq!(decoded.name, "l0.gate");
+        assert_eq!(decoded.dtype, DType::Q4G32);
+        assert_eq!(decoded.flags, 0);
+        assert_eq!(decoded.had_log2(), 0);
+        assert_eq!(decoded.encode(), raw);
+
+        // Round-trip valid flags (0, 6, 7) and DType::Q2G64 = 7
+        assert_eq!(DType::Q2G64 as u32, 7);
+        assert_eq!(DType::from_u32(7).unwrap(), DType::Q2G64);
+        for &fl in &[0u32, 6u32, 7u32] {
+            let entry = TensorEntry {
+                name: format!("l1.down_{fl}"),
+                dtype: DType::Q2G64,
+                ndim: 2,
+                shape: [2560, 10240, 0, 0],
+                data_offset: 8192,
+                data_size: 4096,
+                flags: fl,
+            };
+            let enc = entry.encode();
+            assert_eq!(u32::from_le_bytes(enc[120..124].try_into().unwrap()), fl);
+            assert_eq!(&enc[124..128], &[0u8; 4]);
+            let dec = TensorEntry::decode(&enc).unwrap();
+            assert_eq!(dec.flags, fl);
+            assert_eq!(dec.had_log2(), fl);
+            assert_eq!(dec.dtype, DType::Q2G64);
+        }
+
+        // Reject invalid had_log2 and nonzero reserved bits
+        for &bad in &[1u32, 2, 5, 8, 15, 1 << 4, (1 << 4) | 6, 0x8000_0000] {
+            let mut bad_raw = raw;
+            bad_raw[120..124].copy_from_slice(&bad.to_le_bytes());
+            assert!(
+                TensorEntry::decode(&bad_raw).is_err(),
+                "expected decode failure for flags=0x{bad:08x}"
+            );
+        }
+    }
+
+    #[test]
+    fn aegon_writer_flags_roundtrip() {
+        let path = std::env::temp_dir().join(format!(
+            "aegon_format_flags_test_{}.aegon",
+            std::process::id()
+        ));
+        let payload = vec![0xABu8; 128];
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenDense, b"{}", b"").unwrap();
+            wr.add_tensor("unrot", DType::Q4G32, &[4, 64], &payload).unwrap();
+            wr.add_tensor_with_flags("rot64", DType::Q2G64, &[4, 64], 6, &payload).unwrap();
+            let tidx = wr
+                .begin_streaming_tensor_with_flags("rot128", DType::Q2G32, &[4, 128], 7)
+                .unwrap();
+            wr.write_tensor_chunk(tidx, &payload).unwrap();
+            assert!(wr.add_tensor_with_flags("bad", DType::Q2G64, &[4, 64], 5, &payload).is_err());
+            wr.finish().unwrap();
+        }
+        let af = AegonFile::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let (e0, b0) = af.tensor("unrot").unwrap();
+        assert_eq!(e0.flags, 0);
+        assert_eq!(e0.had_log2(), 0);
+        assert_eq!(b0, payload.as_slice());
+
+        let (e1, b1) = af.tensor("rot64").unwrap();
+        assert_eq!(e1.dtype, DType::Q2G64);
+        assert_eq!(e1.flags, 6);
+        assert_eq!(e1.had_log2(), 6);
+        assert_eq!(b1, payload.as_slice());
+
+        let (e2, b2) = af.tensor("rot128").unwrap();
+        assert_eq!(e2.dtype, DType::Q2G32);
+        assert_eq!(e2.flags, 7);
+        assert_eq!(e2.had_log2(), 7);
+        assert_eq!(b2, payload.as_slice());
+    }
 }
