@@ -162,6 +162,13 @@ fn run_udma_probe_pair(
             *b = udma_probe_pattern_byte(i as u32);
         }
     }
+    if let Ok(v) = std::env::var("AEGON_UDMA_PROBE_FLAGS") {
+        let f = u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0);
+        let r = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, f, 100u32, 1u32, "staged");
+        println!("staged flags=0x{f:x} -> {:?}", r.as_ref().map(|r| (r.tests[0].pass, r.tests[0].dm_status, r.tests[0].timeout_flag, r.tests[0].mismatch_count, r.tests[0].first_bad_off, r.tests[0].utimer_ticks)).map_err(|e| e.to_string()));
+        rpc.free_rpcmem(probe_src);
+        std::process::exit(0);
+    }
     let rep_b1 = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, 0x7u32, 100u32, 16u32, "src_bypass=1")?;
     let rep_b0 = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, 0x0u32, 100u32, 16u32, "src_bypass=0")?;
     rpc.free_rpcmem(probe_src);

@@ -119,6 +119,28 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ---
 
+### F. Hexagon v75 Hardware UDMA (`feature/hvx-udma`, 2026-12-17, S24 Ultra, unsigned PD)
+
+`AEGON_HVX_UDMA=1` (double-buffered DDR→VTCM ping-pong, `src_bypass=1`; descriptors in DDR, since `dmstart` on a VTCM descriptor kills the unsigned PD). All outputs bit-identical to `l2fetch` (`diff_l2 = 0`), `diff_cpu ≤ 0.00058`.
+
+| Shape (rows×cols) | Q4_G32 l2fetch → UDMA | Q3_G32 | Q2_G32 |
+| :--- | :---: | :---: | :---: |
+| `10240×2560` | `25.9 → 53.9 GB/s` (**2.08×**) | `20.3 → 29.1` (1.43×) | `21.0 → 25.7` (1.22×) |
+| `2560×10240` | `26.6 → 48.9` (1.84×) | `26.8 → 46.0` (1.72×) | `18.8 → 37.8` (2.01×) |
+| `6144×1536` | `27.8 → 44.2` (1.59×) | `13.9 → 20.8` (1.49×) | `16.2 → 17.5` (1.08×) |
+| `1536×12288` | `25.9 → 56.4` (**2.18×**) | `25.5 → 47.2` (1.86×) | `13.7 → 33.5` (**2.45×**) |
+| `2048×6144` | `27.1 → 52.4` (1.93×) | `29.4 → 43.0` (1.46×) | `22.3 → 32.1` (1.44×) |
+| `512×2048` | `46.8 → 29.8` (0.64×) | `28.1 → 23.6` (0.84×) | `16.5 → 14.4` (0.87×) |
+
+Fused gate+up GLU+quant: Q4 `1.73–2.11×`, Q3 `1.62–1.95×`. `src_bypass=0` is only `0.8–1.5×` (L2-allocating reads). Plain GEMVs under 1.5 M weights stay on `l2fetch`.
+
+| Model | Decode `UDMA=0` → `UDMA=1` (tok/s) | Prefill | Greedy text |
+| :--- | :---: | :---: | :---: |
+| `gemma-4-E2B.aegon` (64 tok) | `13.44 → 22.80` (**1.70×**) | `102 → 119` | identical |
+| `Qwen3.5-2B-q3m.aegon` (64 tok) | `18.98 → 29.02` (**1.53×**) | `72 → 73` | identical |
+
+---
+
 ## 3. External Reference Anchors
 
 | Reference | Hardware / Stack | Prefill | Decode | Notes |

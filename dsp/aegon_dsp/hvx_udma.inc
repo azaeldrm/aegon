@@ -97,7 +97,7 @@
 #define UDMA_MAX_POLL_ITERS       10000000u
 
 // VTCM reservation constants (see full VTCM map comment in op_init):
-//   - Descriptors: 4 threads * 16 slots * 32 B = 2048 B @ +896 KB
+//   - Descriptors: DDR g_udma_desc_ddr (4 thr * 16 slots * 32 B); dmstart on a VTCM descriptor kills the unsigned PD
 //   - Ping-pong buffers: 4 threads * 2 slots * 128 KB = 1024 KB @ +1024 KB
 #define UDMA_DESC_SLOTS_PER_THR   16u
 #define UDMA_SLOT_BYTES           (128u * 1024u)
@@ -238,8 +238,11 @@ static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
 // Hardware User-DMA instruction wrappers
 // ----------------------------------------------------------------------------
 static __attribute__((always_inline)) inline void udma_desc_publish(const void *desc) {
-    // Ensure descriptor stores to VTCM are visible to the DMA engine before dmstart/dmlink.
-    __asm__ volatile("release(%0):at" : : "r"(desc) : "memory");
+    // Descriptors live in cacheable DDR (on S24 Ultra / v75 unsigned PD, dmstart on a
+    // VTCM-resident descriptor kills the PD: 0x8000040d, measured 2026-12-17). Write the
+    // descriptor line back to memory so the DMA engine reads the fresh contents.
+    __asm__ volatile("dccleaninva(%0)" : : "r"(desc) : "memory");
+    __asm__ volatile("syncht" ::: "memory");
 }
 
 static __attribute__((always_inline)) inline void udma_start(void *desc) {

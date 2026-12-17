@@ -8296,6 +8296,13 @@ static inline void dispatch_current_job(void) {
     }
 }
 
+// S24 Ultra (2026-12-17): UDMA loses on [512x2048] (0.64-0.87x, setup latency dominates) and wins
+// from [1024x2048] fused GLU / [6144x1536] GEMV up. Plain GEMVs below 1.5 M weights stay on l2fetch.
+#define UDMA_MIN_GEMV_ELEMS (1536u * 1024u)
+static inline uint32_t udma_gemv_big_enough(uint32_t rows, uint32_t cols) {
+    return (uint64_t)rows * (uint64_t)cols >= (uint64_t)UDMA_MIN_GEMV_ELEMS;
+}
+
 static inline uint32_t udma_runtime_ready(void) {
     return (__atomic_load_n(&g_udma_enable, __ATOMIC_ACQUIRE) != 0u)
         && (__atomic_load_n(&g_udma_ok, __ATOMIC_ACQUIRE) != 0u)
@@ -8342,7 +8349,7 @@ static void dispatch_q4_gemv_maybe_udma(
     const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
     uint32_t row_stride, float *out
 ) {
-    if (udma_runtime_ready() && row_stride == 0u && cols >= 256u && (cols & 255u) == 0u) {
+    if (udma_runtime_ready() && udma_gemv_big_enough(rows, cols) && row_stride == 0u && cols >= 256u && (cols & 255u) == 0u) {
         dispatch_q4_gemv_udma(qs_all, sc_all, rows, cols, 0u, out, g_udma_default_mode, NULL, NULL);
     } else {
         dispatch_q4_gemv(qs_all, sc_all, rows, cols, row_stride, out);
@@ -8489,7 +8496,7 @@ static void dispatch_q3_gemv_maybe_udma(
     const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, float *out
 ) {
-    if (udma_runtime_ready() && cols >= 512u && (cols & 511u) == 0u) {
+    if (udma_runtime_ready() && udma_gemv_big_enough(rows, cols) && cols >= 512u && (cols & 511u) == 0u) {
         dispatch_q3_gemv_udma(lo2_all, hi1_all, sc_all, rows, cols, out, g_udma_default_mode, NULL, NULL);
     } else {
         dispatch_q3_gemv(lo2_all, hi1_all, sc_all, rows, cols, out);
@@ -8533,7 +8540,7 @@ __attribute__((unused))
 static void dispatch_q2_g32_gemv_maybe_udma(
     const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, float *out
 ) {
-    if (udma_runtime_ready()) {
+    if (udma_runtime_ready() && udma_gemv_big_enough(rows, cols)) {
         dispatch_q2_g32_gemv_udma(qs_all, sc_all, rows, cols, out, g_udma_default_mode, NULL, NULL);
     } else {
         dispatch_q2_g32_gemv(qs_all, sc_all, rows, cols, out);
@@ -8970,6 +8977,9 @@ static uint64_t udma_apply_init_flags(uint32_t udma_flags) {
     return udma_pack_init_out(dm_st, out_flags, 0u);
 }
 
+// DDR-resident UDMA descriptor pool (4 threads x 16 slots x 32 B), 64B aligned so threads never share a cache line.
+static udma_desc_slot_t g_udma_desc_ddr[4u * UDMA_DESC_SLOTS_PER_THR] __attribute__((aligned(64)));
+
 static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1 || n_out < 1 || pra[0].buf.nLen < 8 || pra[n_in].buf.nLen < 32) return -1;
     const uint32_t *p = (const uint32_t *)pra[0].buf.pv;
@@ -9026,7 +9036,8 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     // 32-token batched prefill activations in VTCM (+320 KB .. +836 KB, 516 KB)
     g_ctx.xb_lohi_vtcm = (int8_t *)(base + VTCM_XB_LOHI_OFF);
     // UDMA descriptors @ +896 KB (4 thr * 16 slots * 32B = 2 KB) and ping-pong tiles @ +1024 KB (1024 KB)
-    g_ctx.udma_desc_vtcm = (udma_desc_slot_t *)(base + VTCM_UDMA_DESC_OFF);
+    // UDMA descriptors MUST be in DDR: dmstart on a VTCM descriptor kills the unsigned PD (S24 Ultra, measured).
+    g_ctx.udma_desc_vtcm = g_udma_desc_ddr;
     g_ctx.udma_buf_vtcm  = (uint8_t *)(base + VTCM_UDMA_BUF_OFF);
     // 32-token batched Q3_G32 prefill activations in VTCM @ +2048 KB (516 KB, total VTCM used = 2564 KB)
     g_ctx.xb_q3_vtcm = (int8_t *)(base + VTCM_XB_Q3_OFF);
@@ -11267,6 +11278,47 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         rep->g_udma_ok_val  = __atomic_load_n(&g_udma_ok, __ATOMIC_ACQUIRE);
         rep->g_udma_dis_val = __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE);
         return 0;
+    }
+
+    // Diagnostic staged bring-up (flags bits [7:4]), caller thread only, no worker pool:
+    //   1 = dry run (dispatch check), 2 = build descriptors, 3 = + release publish,
+    //   4 = + dmpoll (no start), 5 = + dmstart of a single 2 KB 1D descriptor + bounded wait.
+    // Result: tests[0].pass = stage reached, tests[0].dm_status = last DM0 word.
+    {
+        uint32_t stage = (flags >> 4) & 0xFu;
+        if (stage != 0u) {
+            udma_probe_test_t *tr = &rep->tests[0];
+            tr->pass = 1u;
+            if (stage >= 2u) {
+                // stage 6: desc DDR, dst VTCM; 7: desc DDR, dst DDR; 8: desc VTCM, dst DDR
+                static udma_desc_1d_t s_diag_desc __attribute__((aligned(64)));
+                static uint8_t s_diag_dst[2048] __attribute__((aligned(128)));
+                udma_desc_1d_t *d0 = (stage == 6u || stage == 7u) ? &s_diag_desc : &g_ctx.udma_desc_vtcm[0].d1;
+                uint8_t *dst = (stage == 7u || stage == 8u) ? s_diag_dst : g_ctx.udma_buf_vtcm;
+                __builtin_memset(dst, 0x5A, 2048u);
+                udma_build_1d(d0, NULL, src_ddr, dst, 2048u, (flags & 1u) ? UDMA_CTRL_SRC_BYPASS : 0u);
+                tr->pass = 2u;
+                if (stage >= 6u) { udma_dcache_clean_range(d0, sizeof(*d0)); udma_dcache_clean_range(dst, 2048u); }
+                if (stage >= 3u) { udma_desc_publish(d0); tr->pass = 3u; }
+                if (stage >= 4u) { tr->dm_status = udma_poll(); tr->pass = 4u; }
+                if (stage >= 5u) {
+                    uint32_t st = 0u;
+                    uint64_t t0 = read_utimer();
+                    udma_start(d0);
+                    int rc = udma_wait_bounded((uint64_t)timeout_ms * UDMA_UTIMER_TICKS_PER_MS, &st);
+                    tr->utimer_ticks = read_utimer() - t0;
+                    tr->dm_status = st;
+                    tr->timeout_flag = (rc == UDMA_ERR_TIMEOUT) ? 1u : 0u;
+                    uint32_t bad = 0u;
+                    for (uint32_t i = 0u; i < 2048u; i++) if (dst[i] != src_ddr[i]) bad++;
+                    tr->mismatch_count = bad;
+                    tr->bytes = 2048u;
+                    tr->first_bad_off = (uint64_t)(uint32_t)rc;
+                    tr->pass = 5u;
+                }
+            }
+            return 0;
+        }
     }
 
     uint32_t ctrl_flags = (flags & 1u) ? UDMA_CTRL_SRC_BYPASS : 0u;
