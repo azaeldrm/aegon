@@ -119,6 +119,20 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ---
 
+## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
+
+S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
+
+| Model | Hybrid prefill (tok/s) | Hybrid decode (tok/s) | Vk→Hex handoff | Payload | Pure Vk prefill / decode | Pure Hex prefill / decode | Needle | Peak RSS `KEEP_VK=1` / `0` (VmHWM → RSS after release) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| Gemma 4 E2B | **`515.7`** | **`15.53`** | `33.9–45.8 ms` | `20.5 MiB` | `543.7` / `8.42` | `135.0` / `15.41` | exact | `2354 MiB` / `2355 → 1173 MiB` (pure Vk `2298`, pure Hex `1140`) |
+| Gemma 4 E4B | **`144–160`** | **`9.83`** | `90 ms` | `58.0 MiB` | `162.5` / `5.98` | `43.5` / `10.26` | exact | `2742 MiB` / `3184 → 555 MiB` (pure Vk `4071`, pure Hex `2202`) |
+| Qwen3.5-2B | **`183.9–185.8`** | **`18.65–22.21`** | `58 ms` | `44.2 MiB` | `197.9` / `18.96` | — | exact | `2055 MiB` / `2047 → 1024 MiB` (pure Vk `2005`) |
+| Qwen3.5-4B | **`87.7`** | **`10.34`** | `163 ms` | `115.2 MiB` | — | — | exact | `3489 MiB` / — |
+
+- Multi-turn (3 turns, follow-ups forced through Hexagon → Vulkan resync with `AEGON_HYBRID_PREFILL_MIN_TOKENS=8`): Gemma 4 E2B and Qwen3.5-2B output is **character-identical** to pure Vulkan on all turns. Gemma 4 E4B matches on turns 1 and 3; turn 2 wording diverges mid-sentence (decode runs on Hexagon vs Vulkan numerics). Hex→Vk resync: `50–64 ms` (E2B), `92–108 ms` (Qwen3.5-2B), `230–282 ms` (E4B), dominated by host FP16→`Q8_G32` requant + upload.
+- Handoff is above the `< 2 ms` goal: 20–115 MiB of state is converted on the CPU (FP16 conversion + Vulkan staging read-back). Next lever: a Vulkan compute dequant-to-`Vhf` shader writing straight into the rpcmem buffer.
+
 ## 3. External Reference Anchors
 
 | Reference | Hardware / Stack | Prefill | Decode | Notes |

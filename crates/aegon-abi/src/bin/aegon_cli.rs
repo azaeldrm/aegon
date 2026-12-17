@@ -1,6 +1,6 @@
 //! `aegon-cli`: Command-line runner & benchmark for `.aegon` / `.gguf` models
 //! (CPU, Hexagon v75, Vulkan Compute, and Hybrid Vulkan-prefill + Hexagon-decode).
-//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats]
+//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write;
@@ -38,7 +38,7 @@ fn last_err() -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats]");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...");
         std::process::exit(1);
     }
     let model_path = args[1].clone();
@@ -50,6 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut num_threads = 0u32;
     let mut temp = 0.0f32;
     let mut raw_prompt = false;
+    let mut followups: Vec<String> = Vec::new();
     let mut extended_stats = false;
 
     let mut i = 2usize;
@@ -86,6 +87,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 temp = args[i].parse()?;
             }
             "--raw" => raw_prompt = true,
+            "--followup" => {
+                i += 1;
+                followups.push(args[i].clone());
+            }
             "--stats" => extended_stats = true,
             other => prompt = other.to_string(),
         }
@@ -156,6 +161,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     if st != AegonStatus::Ok {
         eprintln!("Generation error: {}", last_err());
+    }
+    // Multi-turn: each --followup continues the same session with a new user turn.
+    let is_qwen = model_path.to_ascii_lowercase().contains("qwen");
+    for (ti, f) in followups.iter().enumerate() {
+        let turn = if is_qwen {
+            format!("<|im_end|>\n<|im_start|>user\n{f}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
+        } else {
+            format!("<turn|>\n<|turn>user\n{f}<turn|>\n<|turn>model\n")
+        };
+        eprintln!("\n--- Turn {} ---", ti + 2);
+        let st = unsafe {
+            aegon_generate(session, turn.as_ptr().cast(), turn.len(), max_tokens, Some(print_cb), std::ptr::null_mut())
+        };
+        println!();
+        if st != AegonStatus::Ok {
+            eprintln!("Generation error (turn {}): {}", ti + 2, last_err());
+            break;
+        }
     }
 
     let mut stats = AegonStats {
