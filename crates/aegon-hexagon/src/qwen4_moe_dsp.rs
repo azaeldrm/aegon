@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::format::{DATA_ALIGN, align_up};
-use aegon_core::quant::{q4_g32_scales_offset, quantize_act_q8_g32};
+use aegon_core::quant::{q2_g32_total_bytes, q4_g32_scales_offset, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
@@ -25,7 +25,7 @@ use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 
 const LAYERS_PER_SLAB: usize = 8; // 40 layers -> 5 slabs (~216 MB each)
 const EXPERT_CACHE_SLAB_BYTES: usize = 256 * 1024 * 1024;
-const DEFAULT_EXPERT_CACHE_SLABS: usize = 3; // ~768 MB = ~780 hot Q2_K/Q4_K experts (override via AEGON_EXPERT_CACHE_MB)
+const DEFAULT_EXPERT_CACHE_SLABS: usize = 6; // ~1.5 GB = ~1,560 hot Q2_K/Q4_K experts (override via AEGON_EXPERT_CACHE_MB)
 
 #[cfg(unix)]
 #[inline]
@@ -328,27 +328,52 @@ impl ExpertLruCache {
             }
         }
 
-        // Pass 2: pre-advise all missed experts for high-QD UFS readahead, then copy into rpcmem slots
-        for (k, &eid) in top_idx.iter().enumerate() {
-            if !need_load[k] {
-                continue;
-            }
-            if let Ok(TensorView::Gguf { bytes, .. }) = weights.expert_matrix(&en.gate, eid as usize) {
-                madvise_willneed(bytes.as_ptr(), en.gate_bytes);
-            }
-            if let Ok(TensorView::Gguf { bytes, .. }) = weights.expert_matrix(&en.up, eid as usize) {
-                madvise_willneed(bytes.as_ptr(), en.up_bytes);
-            }
-            if let Ok(TensorView::Gguf { bytes, .. }) = weights.expert_matrix(&en.down, eid as usize) {
-                madvise_willneed(bytes.as_ptr(), en.down_bytes);
-            }
+        // Pass 2: allocate disjoint LRU slots single-threaded and collect miss jobs,
+        // then run madvise_willneed + memcpy concurrently across up to 4 threads!
+        enum MissSrc<'a> {
+            AegonQ2G32(&'a [u8]),
+            Gguf {
+                gate: &'a [u8],
+                up: &'a [u8],
+                down: &'a [u8],
+            },
         }
+        struct MissJob<'a> {
+            dst_addr: usize,
+            src: MissSrc<'a>,
+        }
+
         let n_slots = self.slots.len();
+        let mut jobs: Vec<MissJob<'_>> = Vec::with_capacity(top_idx.len());
         for (k, &eid) in top_idx.iter().enumerate() {
             if !need_load[k] {
                 continue;
             }
             let key = ((layer as u32) << 12) | eid;
+            if let Some(&slot_idx) = self.map.get(&key) {
+                let s = &mut self.slots[slot_idx];
+                s.used_bit = true;
+                s.pin_epoch = cur_epoch;
+                out_dsp_va[k] = s.dsp_va;
+                continue;
+            }
+
+            let src = if en.is_aegon_q2g32 {
+                MissSrc::AegonQ2G32(weights.aegon_q2g32_expert(layer, eid as usize)?)
+            } else {
+                let get_gguf = |name: &str| -> Result<&[u8], String> {
+                    match weights.expert_matrix(name, eid as usize)? {
+                        TensorView::Gguf { bytes, .. } => Ok(bytes),
+                        _ => Err(format!("expected GGUF tensor for {name}")),
+                    }
+                };
+                MissSrc::Gguf {
+                    gate: get_gguf(&en.gate)?,
+                    up: get_gguf(&en.up)?,
+                    down: get_gguf(&en.down)?,
+                }
+            };
+
             let slot_idx = loop {
                 let idx = self.hand;
                 self.hand += 1;
@@ -372,30 +397,72 @@ impl ExpertLruCache {
             }
 
             let dst_ptr = self.slots[slot_idx].ptr;
-            let dst = unsafe { std::slice::from_raw_parts_mut(dst_ptr, self.slot_stride) };
-            let g_len = en.gate_bytes;
-            let u_len = en.up_bytes;
-            let d_len = en.down_bytes;
-            let u_off = g_len;
-            let d_off = u_off + u_len;
-
-            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.gate, eid as usize)? {
-                dst[0..g_len].copy_from_slice(&bytes[..g_len]);
-            }
-            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.up, eid as usize)? {
-                dst[u_off..u_off + u_len].copy_from_slice(&bytes[..u_len]);
-            }
-            if let TensorView::Gguf { bytes, .. } = weights.expert_matrix(&en.down, eid as usize)? {
-                dst[d_off..d_off + d_len].copy_from_slice(&bytes[..d_len]);
-            }
-            dst[d_off + d_len..d_off + d_len + 128].fill(0);
-
             self.slots[slot_idx].key = key;
             self.slots[slot_idx].used_bit = true;
             self.slots[slot_idx].pin_epoch = cur_epoch;
             self.map.insert(key, slot_idx);
             out_dsp_va[k] = self.slots[slot_idx].dsp_va;
             miss_ptrs.push(dst_ptr);
+            jobs.push(MissJob {
+                dst_addr: dst_ptr as usize,
+                src,
+            });
+        }
+
+        let n_misses = jobs.len();
+        if n_misses > 0 {
+            let g_len = en.gate_bytes;
+            let u_len = en.up_bytes;
+            let d_len = en.down_bytes;
+            let u_off = g_len;
+            let d_off = u_off + u_len;
+            let slot_stride = self.slot_stride;
+
+            let run_chunk = |slice: &[MissJob<'_>]| {
+                for job in slice {
+                    match job.src {
+                        MissSrc::AegonQ2G32(blob) => madvise_willneed(blob.as_ptr(), blob.len()),
+                        MissSrc::Gguf { gate, up, down } => {
+                            madvise_willneed(gate.as_ptr(), g_len);
+                            madvise_willneed(up.as_ptr(), u_len);
+                            madvise_willneed(down.as_ptr(), d_len);
+                        }
+                    }
+                }
+                for job in slice {
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, slot_stride)
+                    };
+                    match job.src {
+                        MissSrc::AegonQ2G32(blob) => {
+                            let tot = g_len + u_len + d_len;
+                            dst[0..tot].copy_from_slice(&blob[..tot]);
+                            dst[tot..tot + 128].fill(0);
+                        }
+                        MissSrc::Gguf { gate, up, down } => {
+                            dst[0..g_len].copy_from_slice(&gate[..g_len]);
+                            dst[u_off..u_off + u_len].copy_from_slice(&up[..u_len]);
+                            dst[d_off..d_off + d_len].copy_from_slice(&down[..d_len]);
+                            dst[d_off + d_len..d_off + d_len + 128].fill(0);
+                        }
+                    }
+                }
+            };
+
+            if n_misses >= 2 {
+                let n_thr = n_misses.min(4);
+                let chunk = (n_misses + n_thr - 1) / n_thr;
+                std::thread::scope(|s| {
+                    let mut chunks = jobs.chunks(chunk);
+                    let first = chunks.next().unwrap();
+                    for slice in chunks {
+                        s.spawn(move || run_chunk(slice));
+                    }
+                    run_chunk(first);
+                });
+            } else {
+                run_chunk(&jobs);
+            }
         }
         Ok(())
     }
@@ -422,6 +489,7 @@ struct PleLayerWeights {
 }
 
 struct ExpertNames {
+    is_aegon_q2g32: bool,
     gate: String,
     up: String,
     down: String,
@@ -645,29 +713,49 @@ impl Qwen4MoeHexagonModel {
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
-                let inspect_exp = |name: &str| -> Result<(bool, usize), String> {
-                    match weights.expert_matrix(name, 0)? {
-                        TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q2K, bytes, .. } => Ok((false, bytes.len())),
-                        TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q4K, bytes, .. } => Ok((true, bytes.len())),
-                        TensorView::Gguf { ggml_type, .. } => Err(format!("Hexagon Qwen4 MoE unsupported expert quant {ggml_type:?} in {name}")),
-                        _ => Err(format!("expected GGUF tensor for {name}")),
-                    }
-                };
-                let (gate_is_q4k, gate_bytes) = inspect_exp(&g_name)?;
-                let (up_is_q4k, up_bytes) = inspect_exp(&u_name)?;
-                let (down_is_q4k, down_bytes) = inspect_exp(&d_name)?;
-                max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
-                expert_names.push(ExpertNames {
-                    gate: g_name,
-                    up: u_name,
-                    down: d_name,
-                    gate_is_q4k,
-                    up_is_q4k,
-                    down_is_q4k,
-                    gate_bytes,
-                    up_bytes,
-                    down_bytes,
-                });
+                if weights.aegon_q2g32_expert(l, 0).is_ok() {
+                    let g_bytes = q2_g32_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
+                    let u_bytes = g_bytes;
+                    let d_bytes = q2_g32_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
+                    max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
+                    expert_names.push(ExpertNames {
+                        is_aegon_q2g32: true,
+                        gate: g_name,
+                        up: u_name,
+                        down: d_name,
+                        gate_is_q4k: false,
+                        up_is_q4k: false,
+                        down_is_q4k: false,
+                        gate_bytes: g_bytes,
+                        up_bytes: u_bytes,
+                        down_bytes: d_bytes,
+                    });
+                } else {
+                    let inspect_exp = |name: &str| -> Result<(bool, usize), String> {
+                        match weights.expert_matrix(name, 0)? {
+                            TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q2K, bytes, .. } => Ok((false, bytes.len())),
+                            TensorView::Gguf { ggml_type: aegon_core::gguf::GgmlType::Q4K, bytes, .. } => Ok((true, bytes.len())),
+                            TensorView::Gguf { ggml_type, .. } => Err(format!("Hexagon Qwen4 MoE unsupported expert quant {ggml_type:?} in {name}")),
+                            _ => Err(format!("expected GGUF tensor for {name}")),
+                        }
+                    };
+                    let (gate_is_q4k, gate_bytes) = inspect_exp(&g_name)?;
+                    let (up_is_q4k, up_bytes) = inspect_exp(&u_name)?;
+                    let (down_is_q4k, down_bytes) = inspect_exp(&d_name)?;
+                    max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
+                    expert_names.push(ExpertNames {
+                        is_aegon_q2g32: false,
+                        gate: g_name,
+                        up: u_name,
+                        down: d_name,
+                        gate_is_q4k,
+                        up_is_q4k,
+                        down_is_q4k,
+                        gate_bytes,
+                        up_bytes,
+                        down_bytes,
+                    });
+                }
                 if cfg.has_ple(l) {
                     ple_weights.push(Some(PleLayerWeights {
                         key_proj: format!("{p}.ple_key.weight"),
@@ -1183,7 +1271,7 @@ impl Qwen4MoeHexagonSession {
                 inter: cfg.moe_intermediate_size as u32,
                 gate_bytes: en.gate_bytes as u32,
                 up_bytes: en.up_bytes as u32,
-                gate_is_q4k: en.gate_is_q4k as u32,
+                gate_is_q4k: if en.is_aegon_q2g32 { 2 } else { en.gate_is_q4k as u32 },
                 up_is_q4k: en.up_is_q4k as u32,
                 down_is_q4k: en.down_is_q4k as u32,
                 has_next_layer: 0,
@@ -1228,11 +1316,12 @@ impl Qwen4MoeHexagonSession {
                 },
             });
             let slot_stride = self.expert_cache.slot_stride;
+            let miss_sync_len = (en.gate_bytes + en.up_bytes + en.down_bytes + 128).min(slot_stride);
             for &mp in &miss_ptrs {
                 args.push(RemoteArg {
                     buf: RemoteBuf {
                         pv: mp.cast(),
-                        n_len: slot_stride,
+                        n_len: miss_sync_len,
                     },
                 });
             }

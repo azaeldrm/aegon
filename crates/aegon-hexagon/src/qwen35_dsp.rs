@@ -525,18 +525,22 @@ impl Qwen35HexagonSession {
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
-        const PREFILL_B: usize = 8;
+        let prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(32usize)
+            .clamp(1, 32);
 
-        let mut h_in_b = vec![0.0f32; PREFILL_B * hs];
-        let mut h_out_b = vec![0.0f32; PREFILL_B * hs];
-        let mut aux_b = vec![0.0f32; PREFILL_B * 128];
+        let mut h_in_b = vec![0.0f32; prefill_b * hs];
+        let mut h_out_b = vec![0.0f32; prefill_b * hs];
+        let mut aux_b = vec![0.0f32; prefill_b * 128];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
         let mut stats = [0u64; 8];
 
         let mut offset = 0usize;
         while offset < tokens.len() {
-            let b = (tokens.len() - offset).min(PREFILL_B);
+            let b = (tokens.len() - offset).min(prefill_b);
             let pos0 = self.pos;
             if pos0 + b > self.max_ctx {
                 return Err("context length exceeded".into());

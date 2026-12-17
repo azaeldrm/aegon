@@ -180,6 +180,7 @@ impl SessionInner {
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         match self {
             SessionInner::Gemma4Vulkan(s) => return s.prefill_tokens(tokens),
+            SessionInner::Gemma4Hexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hexagon(s) => return s.prefill_tokens(tokens),
             _ => {}
