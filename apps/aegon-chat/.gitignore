@@ -1,0 +1,11 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+local.properties
+*.apk
+# Synced native artifacts (built by scripts/build-apk.sh)
+app/src/main/jniLibs/
+app/src/main/assets/dsp/
+.cxx/
+app/.cxx/

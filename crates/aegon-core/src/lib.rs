@@ -5,6 +5,7 @@ pub mod gguf_quant;
 pub mod json;
 pub mod kv_cache;
 pub mod mtp;
+pub mod pack;
 pub mod quant;
 pub mod sampler;
 pub mod tokenizer;

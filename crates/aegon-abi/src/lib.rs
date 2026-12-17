@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use aegon_core::config::ModelArch;
 use aegon_core::mtp::{NgramDrafter, verify_draft_with_sampler};
+use aegon_core::pack::{PackError, PackOptions, PackProfile, PackProgress, pack_file};
 use aegon_core::sampler::Sampler;
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -54,7 +55,29 @@ pub enum AegonStatus {
     ErrBackend = -4,
     ErrOom = -5,
     ErrContextFull = -6,
+    ErrCancelled = -7,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AegonPackProfile {
+    Q4 = 0,
+    Q3M = 1,
+    Q3S = 2,
+}
+
+impl From<AegonPackProfile> for PackProfile {
+    fn from(p: AegonPackProfile) -> Self {
+        match p {
+            AegonPackProfile::Q4 => PackProfile::Q4,
+            AegonPackProfile::Q3M => PackProfile::Q3M,
+            AegonPackProfile::Q3S => PackProfile::Q3S,
+        }
+    }
+}
+
+pub type AegonPackProgressCb =
+    Option<unsafe extern "C" fn(f32, *const c_char, *mut c_void) -> c_int>;
 
 #[repr(C)]
 pub struct AegonEngineOpts {
@@ -806,4 +829,366 @@ pub unsafe extern "C" fn aegon_session_get_stats(
         };
     }
     AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_pack_file(
+    input_gguf_path: *const c_char,
+    output_aegon_path: *const c_char,
+    profile: AegonPackProfile,
+    cb: AegonPackProgressCb,
+    user_data: *mut c_void,
+) -> AegonStatus {
+    if input_gguf_path.is_null() || output_aegon_path.is_null() {
+        set_last_error("null path argument to aegon_pack_file");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let in_cstr = unsafe { CStr::from_ptr(input_gguf_path) };
+    let out_cstr = unsafe { CStr::from_ptr(output_aegon_path) };
+    if in_cstr.to_bytes().is_empty() || out_cstr.to_bytes().is_empty() {
+        set_last_error("empty path argument to aegon_pack_file");
+        return AegonStatus::ErrInvalidArg;
+    }
+
+    #[cfg(unix)]
+    let (in_path, out_path) = {
+        use std::os::unix::ffi::OsStrExt;
+        (
+            Path::new(std::ffi::OsStr::from_bytes(in_cstr.to_bytes())).to_path_buf(),
+            Path::new(std::ffi::OsStr::from_bytes(out_cstr.to_bytes())).to_path_buf(),
+        )
+    };
+    #[cfg(not(unix))]
+    let (in_path, out_path) = (
+        Path::new(in_cstr.to_string_lossy().as_ref()).to_path_buf(),
+        Path::new(out_cstr.to_string_lossy().as_ref()).to_path_buf(),
+    );
+
+    let opts = PackOptions::new(PackProfile::from(profile));
+    let mut progress_cb = |p: PackProgress| -> bool {
+        let Some(f) = cb else {
+            return true;
+        };
+        let clean = p.stage.replace('\0', " ");
+        let c_stage = CString::new(clean).ok();
+        let stage_ptr = c_stage.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+        let rc = unsafe { f(p.fraction, stage_ptr, user_data) };
+        rc == 0
+    };
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pack_file(&in_path, &out_path, &opts, &mut progress_cb)
+    }));
+
+    match result {
+        Ok(Ok(_summary)) => AegonStatus::Ok,
+        Ok(Err(err)) => {
+            set_last_error(err.to_string());
+            match err {
+                PackError::Cancelled => AegonStatus::ErrCancelled,
+                PackError::InvalidArg(_) => AegonStatus::ErrInvalidArg,
+                PackError::Io(_) => AegonStatus::ErrIo,
+                PackError::Format(_) => AegonStatus::ErrFormat,
+            }
+        }
+        Err(_) => {
+            set_last_error("internal panic during aegon_pack_file");
+            AegonStatus::ErrFormat
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::File;
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    fn kv_str(kvs: &mut Vec<(String, Vec<u8>)>, k: &str, v: &str) {
+        let mut b = Vec::new();
+        b.extend_from_slice(&8u32.to_le_bytes());
+        push_str(&mut b, v);
+        kvs.push((k.to_string(), b));
+    }
+
+    fn kv_u32(kvs: &mut Vec<(String, Vec<u8>)>, k: &str, v: u32) {
+        let mut b = Vec::new();
+        b.extend_from_slice(&4u32.to_le_bytes());
+        b.extend_from_slice(&v.to_le_bytes());
+        kvs.push((k.to_string(), b));
+    }
+
+    fn build_tiny_gemma4_gguf(path: &Path) {
+        let mut kvs: Vec<(String, Vec<u8>)> = Vec::new();
+        kv_str(&mut kvs, "general.architecture", "gemma4");
+        kv_u32(&mut kvs, "gemma4.block_count", 4);
+        kv_u32(&mut kvs, "gemma4.embedding_length", 512);
+        kv_u32(&mut kvs, "gemma4.feed_forward_length", 512);
+        kv_u32(&mut kvs, "gemma4.attention.head_count", 2);
+        kv_u32(&mut kvs, "gemma4.attention.head_count_kv", 1);
+        kv_u32(&mut kvs, "gemma4.attention.key_length", 256);
+        kv_u32(&mut kvs, "gemma4.attention.key_length_swa", 256);
+        kv_u32(&mut kvs, "gemma4.attention.sliding_window", 64);
+        kv_u32(&mut kvs, "gemma4.attention.shared_kv_layers", 1);
+        kv_u32(&mut kvs, "gemma4.embedding_length_per_layer_input", 0);
+        {
+            let toks = ["<pad>", "<eos>", "<bos>", "hello", "world", "a", "b", "c"];
+            let mut b = Vec::new();
+            b.extend_from_slice(&9u32.to_le_bytes());
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&(toks.len() as u64).to_le_bytes());
+            for t in toks {
+                push_str(&mut b, t);
+            }
+            kvs.push(("tokenizer.ggml.tokens".to_string(), b));
+        }
+        kv_u32(&mut kvs, "tokenizer.ggml.bos_token_id", 2);
+        kv_u32(&mut kvs, "tokenizer.ggml.eos_token_id", 1);
+
+        let mut tensors: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        let mut add_f32 = |name: &str, dims: &[u64], seed: u32| {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let mut data = Vec::with_capacity(n * 4);
+            for i in 0..n {
+                let v = (((i as u32).wrapping_add(seed) as f32) * 0.17).sin() * 0.5;
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            tensors.push((name.to_string(), dims.to_vec(), data));
+        };
+
+        add_f32("token_embd.weight", &[512, 8], 1);
+        add_f32("output_norm.weight", &[512], 2);
+        for l in 0..4u32 {
+            let s = 10 + l * 20;
+            add_f32(&format!("blk.{l}.attn_norm.weight"), &[512], s);
+            add_f32(&format!("blk.{l}.post_attention_norm.weight"), &[512], s + 1);
+            add_f32(&format!("blk.{l}.ffn_norm.weight"), &[512], s + 2);
+            add_f32(&format!("blk.{l}.post_ffw_norm.weight"), &[512], s + 3);
+            add_f32(&format!("blk.{l}.layer_output_scale.weight"), &[1], s + 4);
+            add_f32(&format!("blk.{l}.attn_q_norm.weight"), &[256], s + 5);
+            add_f32(&format!("blk.{l}.attn_q.weight"), &[512, 512], s + 6);
+            add_f32(&format!("blk.{l}.attn_output.weight"), &[512, 512], s + 7);
+            if l < 3 {
+                add_f32(&format!("blk.{l}.attn_k_norm.weight"), &[256], s + 8);
+                add_f32(&format!("blk.{l}.attn_k.weight"), &[512, 256], s + 9);
+                add_f32(&format!("blk.{l}.attn_v.weight"), &[512, 256], s + 10);
+            }
+            add_f32(&format!("blk.{l}.ffn_gate.weight"), &[512, 512], s + 11);
+            add_f32(&format!("blk.{l}.ffn_up.weight"), &[512, 512], s + 12);
+            add_f32(&format!("blk.{l}.ffn_down.weight"), &[512, 512], s + 13);
+        }
+
+        let align = 32usize;
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes());
+        hdr.extend_from_slice(&(tensors.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(&(kvs.len() as u64).to_le_bytes());
+        for (k, v) in &kvs {
+            push_str(&mut hdr, k);
+            hdr.extend_from_slice(v);
+        }
+        let mut rel_off = 0usize;
+        let mut rel_offs = Vec::with_capacity(tensors.len());
+        for (_, _, data) in &tensors {
+            rel_off = (rel_off + align - 1) & !(align - 1);
+            rel_offs.push(rel_off as u64);
+            rel_off += data.len();
+        }
+        for ((name, dims, _), &off) in tensors.iter().zip(rel_offs.iter()) {
+            push_str(&mut hdr, name);
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&0u32.to_le_bytes());
+            hdr.extend_from_slice(&off.to_le_bytes());
+        }
+        let pad = ((hdr.len() + align - 1) & !(align - 1)) - hdr.len();
+        hdr.resize(hdr.len() + pad, 0);
+
+        let mut f = File::create(path).unwrap();
+        f.write_all(&hdr).unwrap();
+        let mut cur = 0usize;
+        for ((_, _, data), &off) in tensors.iter().zip(rel_offs.iter()) {
+            let target = off as usize;
+            if target > cur {
+                f.write_all(&vec![0u8; target - cur]).unwrap();
+                cur = target;
+            }
+            f.write_all(data).unwrap();
+            cur += data.len();
+        }
+        f.flush().unwrap();
+    }
+
+    fn tmp_file(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("aegon_abi_pack_test_{}_{}", std::process::id(), tag))
+    }
+
+    struct CbState {
+        fractions: Vec<f32>,
+        stages: Vec<String>,
+        cancel_after: Option<f32>,
+    }
+
+    unsafe extern "C" fn test_progress_cb(
+        fraction: f32,
+        stage: *const c_char,
+        user_data: *mut c_void,
+    ) -> c_int {
+        let state = unsafe { &mut *(user_data as *mut CbState) };
+        state.fractions.push(fraction);
+        if !stage.is_null() {
+            let s = unsafe { CStr::from_ptr(stage) }.to_string_lossy().into_owned();
+            state.stages.push(s);
+        }
+        if let Some(thresh) = state.cancel_after {
+            if fraction > thresh {
+                return 1;
+            }
+        }
+        0
+    }
+
+    #[test]
+    fn c_abi_pack_file_roundtrip_progress_and_matches_library() {
+        let gguf = tmp_file("gemma4.gguf");
+        let out_c = tmp_file("gemma4_cabi.aegon");
+        let out_rs = tmp_file("gemma4_rust.aegon");
+        build_tiny_gemma4_gguf(&gguf);
+
+        let c_in = CString::new(gguf.to_string_lossy().as_ref()).unwrap();
+        let c_out = CString::new(out_c.to_string_lossy().as_ref()).unwrap();
+
+        let mut state = CbState {
+            fractions: Vec::new(),
+            stages: Vec::new(),
+            cancel_after: None,
+        };
+        let status = unsafe {
+            aegon_pack_file(
+                c_in.as_ptr(),
+                c_out.as_ptr(),
+                AegonPackProfile::Q3M,
+                Some(test_progress_cb),
+                (&mut state as *mut CbState).cast(),
+            )
+        };
+        assert_eq!(status, AegonStatus::Ok);
+        assert!(state.fractions.len() >= 4);
+        assert_eq!(*state.fractions.first().unwrap(), 0.0);
+        assert_eq!(*state.fractions.last().unwrap(), 1.0);
+        for w in state.fractions.windows(2) {
+            assert!(w[1] >= w[0], "non-monotonic C ABI progress: {} -> {}", w[0], w[1]);
+        }
+        assert_eq!(state.stages.len(), state.fractions.len());
+
+        // Matches Rust library byte-for-byte
+        pack_file(&gguf, &out_rs, &PackOptions::new(PackProfile::Q3M), &mut |_| true).unwrap();
+        assert_eq!(std::fs::read(&out_c).unwrap(), std::fs::read(&out_rs).unwrap());
+
+        // Also works with NULL progress callback
+        let out_null_cb = tmp_file("gemma4_null_cb.aegon");
+        let c_out_null = CString::new(out_null_cb.to_string_lossy().as_ref()).unwrap();
+        let status_null = unsafe {
+            aegon_pack_file(
+                c_in.as_ptr(),
+                c_out_null.as_ptr(),
+                AegonPackProfile::Q4,
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(status_null, AegonStatus::Ok);
+        assert!(out_null_cb.exists());
+
+        let _ = std::fs::remove_file(&gguf);
+        let _ = std::fs::remove_file(&out_c);
+        let _ = std::fs::remove_file(&out_rs);
+        let _ = std::fs::remove_file(&out_null_cb);
+    }
+
+    #[test]
+    fn c_abi_pack_file_cancel_and_error_codes() {
+        let gguf = tmp_file("gemma4_cancel.gguf");
+        let out_cancel = tmp_file("gemma4_cancel.aegon");
+        let tmp_cancel = aegon_core::pack::tmp_path_for(&out_cancel);
+        build_tiny_gemma4_gguf(&gguf);
+
+        let c_in = CString::new(gguf.to_string_lossy().as_ref()).unwrap();
+        let c_out = CString::new(out_cancel.to_string_lossy().as_ref()).unwrap();
+
+        let mut state = CbState {
+            fractions: Vec::new(),
+            stages: Vec::new(),
+            cancel_after: Some(0.25),
+        };
+        let status = unsafe {
+            aegon_pack_file(
+                c_in.as_ptr(),
+                c_out.as_ptr(),
+                AegonPackProfile::Q3S,
+                Some(test_progress_cb),
+                (&mut state as *mut CbState).cast(),
+            )
+        };
+        assert_eq!(status, AegonStatus::ErrCancelled);
+        assert_eq!(status as i32, -7);
+        assert!(!out_cancel.exists());
+        assert!(!tmp_cancel.exists());
+        let err_msg = unsafe { CStr::from_ptr(aegon_last_error()) }
+            .to_string_lossy()
+            .into_owned();
+        assert!(!err_msg.is_empty());
+
+        // Null pointer -> ErrInvalidArg
+        let st_null = unsafe {
+            aegon_pack_file(
+                std::ptr::null(),
+                c_out.as_ptr(),
+                AegonPackProfile::Q4,
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(st_null, AegonStatus::ErrInvalidArg);
+
+        // Missing file -> ErrIo
+        let c_missing = CString::new("/tmp/aegon_definitely_missing_input_file.gguf").unwrap();
+        let st_io = unsafe {
+            aegon_pack_file(
+                c_missing.as_ptr(),
+                c_out.as_ptr(),
+                AegonPackProfile::Q4,
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(st_io, AegonStatus::ErrIo);
+
+        // Invalid magic -> ErrFormat
+        let bad_file = tmp_file("bad_magic.gguf");
+        std::fs::write(&bad_file, b"NOT_A_GGUF_FILE_AT_ALL_12345").unwrap();
+        let c_bad = CString::new(bad_file.to_string_lossy().as_ref()).unwrap();
+        let st_fmt = unsafe {
+            aegon_pack_file(
+                c_bad.as_ptr(),
+                c_out.as_ptr(),
+                AegonPackProfile::Q4,
+                None,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_eq!(st_fmt, AegonStatus::ErrFormat);
+
+        let _ = std::fs::remove_file(&bad_file);
+        let _ = std::fs::remove_file(&gguf);
+    }
 }

@@ -1,0 +1,140 @@
+package dev.aegon.chat.chat
+
+import java.util.Locale
+
+enum class ChatTemplateFamily {
+  AUTO,
+  GEMMA4,
+  QWEN35,
+  QWEN4,
+  CHATML,
+}
+
+data class FormatChatOptions(
+  val template: ChatTemplateFamily = ChatTemplateFamily.AUTO,
+  val modelPath: String? = null,
+  val enableThinking: Boolean = false,
+)
+
+/**
+ * Chat prompt templates for Aegon-supported GGUF and `.aegon` models
+ * (Gemma 4, Qwen3.5, Qwen4 MoE, ChatML).
+ *
+ * Ports `bindings/expo-aegon/src/chatTemplate.ts` exactly.
+ */
+object ChatTemplate {
+  /**
+   * Infer the chat template family from a GGUF / `.aegon` model filename or path.
+   * Always returns a concrete family (never [ChatTemplateFamily.AUTO]).
+   */
+  fun detect(modelPath: String?): ChatTemplateFamily {
+    val lower = modelPath.orEmpty().lowercase(Locale.US)
+    if (lower.contains("gemma")) {
+      return ChatTemplateFamily.GEMMA4
+    }
+    if (lower.contains("qwen4") || lower.contains("qwen-4") || lower.contains("qwen_4")) {
+      return ChatTemplateFamily.QWEN4
+    }
+    if (lower.contains("qwen3.5") || lower.contains("qwen3_5") || lower.contains("qwen")) {
+      return ChatTemplateFamily.QWEN35
+    }
+    return ChatTemplateFamily.CHATML
+  }
+
+  /**
+   * Format a conversation into the raw prompt string expected by the model's tokenizer.
+   */
+  fun format(
+    messages: List<ChatMessage>,
+    options: FormatChatOptions = FormatChatOptions(),
+  ): String {
+    val family = if (options.template == ChatTemplateFamily.AUTO) {
+      detect(options.modelPath)
+    } else {
+      options.template
+    }
+
+    if (family == ChatTemplateFamily.GEMMA4) {
+      return buildString {
+        for (msg in messages) {
+          val roleTag = when (msg.role) {
+            ChatRole.SYSTEM -> "system"
+            ChatRole.USER -> "user"
+            ChatRole.ASSISTANT -> "model"
+          }
+          append("<|turn>")
+          append(roleTag)
+          append('\n')
+          append(msg.content)
+          append("<turn|>\n")
+        }
+        append("<|turn>model\n")
+      }
+    }
+
+    // Qwen3.5, Qwen4 MoE, and generic ChatML
+    return buildString {
+      for (msg in messages) {
+        val roleTag = when (msg.role) {
+          ChatRole.SYSTEM -> "system"
+          ChatRole.USER -> "user"
+          ChatRole.ASSISTANT -> "assistant"
+        }
+        append("<|im_start|>")
+        append(roleTag)
+        append('\n')
+        append(msg.content)
+        append("<|im_end|>\n")
+      }
+      append("<|im_start|>assistant\n")
+      if ((family == ChatTemplateFamily.QWEN35 || family == ChatTemplateFamily.QWEN4) && !options.enableThinking) {
+        append("<think>\n</think>\n")
+      }
+    }
+  }
+
+  fun format(
+    messages: List<ChatMessage>,
+    template: ChatTemplateFamily = ChatTemplateFamily.AUTO,
+    modelPath: String? = null,
+    enableThinking: Boolean = false,
+  ): String = format(
+    messages = messages,
+    options = FormatChatOptions(
+      template = template,
+      modelPath = modelPath,
+      enableThinking = enableThinking,
+    ),
+  )
+
+  /**
+   * Formats an incremental follow-up user turn to append directly onto an existing KV cache
+   * whose previous assistant answer stopped at EOS (before the end-of-turn marker was fed).
+   * Closes the previous assistant turn, appends the new user turn, and opens the next assistant turn.
+   */
+  fun formatIncrementalTurn(
+    userMessage: String,
+    options: FormatChatOptions = FormatChatOptions(),
+  ): String {
+    val family = if (options.template == ChatTemplateFamily.AUTO) {
+      detect(options.modelPath)
+    } else {
+      options.template
+    }
+
+    if (family == ChatTemplateFamily.GEMMA4) {
+      return "<turn|>\n<|turn>user\n$userMessage<turn|>\n<|turn>model\n"
+    }
+
+    return buildString {
+      append("<|im_end|>\n")
+      append("<|im_start|>user\n")
+      append(userMessage)
+      append("<|im_end|>\n")
+      append("<|im_start|>assistant\n")
+      if ((family == ChatTemplateFamily.QWEN35 || family == ChatTemplateFamily.QWEN4) && !options.enableThinking) {
+        append("<think>\n</think>\n")
+      }
+    }
+  }
+}

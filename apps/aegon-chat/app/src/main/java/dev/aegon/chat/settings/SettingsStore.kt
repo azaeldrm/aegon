@@ -1,0 +1,237 @@
+package dev.aegon.chat.settings
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.doublePreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import dev.aegon.chat.chat.ChatTemplateFamily
+import dev.aegon.chat.engine.AegonEngine
+import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.DownloadPackChoice
+import dev.aegon.chat.models.ActiveModelPreference
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import java.util.concurrent.atomic.AtomicReference
+
+private val Context.aegonSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
+  name = "aegon_chat_settings",
+)
+
+data class AppSettings(
+  val backend: Backend = Backend.AUTO,
+  val temperature: Double = DEFAULT_TEMPERATURE,
+  val maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
+  val contextSize: Int = DEFAULT_CONTEXT_SIZE,
+  val speculativeDecoding: Boolean = DEFAULT_SPECULATIVE,
+  val chatTemplate: ChatTemplateFamily = ChatTemplateFamily.AUTO,
+  val systemPrompt: String = "",
+  val downloadPackChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
+  val activeModelId: String? = null,
+) {
+  companion object {
+    const val DEFAULT_TEMPERATURE = 0.7
+    const val MIN_TEMPERATURE = 0.0
+    const val MAX_TEMPERATURE = 1.5
+
+    const val DEFAULT_MAX_OUTPUT_TOKENS = AegonEngine.DEFAULT_MAX_TOKENS
+    const val MIN_OUTPUT_TOKENS = 64
+    const val MAX_OUTPUT_TOKENS = 4096
+    val PRESET_OUTPUT_LENGTHS = listOf(256, 512, 1024, 2048)
+
+    const val DEFAULT_CONTEXT_SIZE = AegonEngine.DEFAULT_CONTEXT_LEN
+    const val MIN_CONTEXT_SIZE = 512
+    const val MAX_CONTEXT_SIZE = 16384
+    val PRESET_CONTEXT_SIZES = listOf(2048, 4096, 8192)
+
+    const val DEFAULT_SPECULATIVE = true
+  }
+}
+
+object SettingsKeys {
+  val BACKEND = stringPreferencesKey("backend")
+  val TEMPERATURE = doublePreferencesKey("temperature")
+  val MAX_OUTPUT_TOKENS = intPreferencesKey("max_output_tokens")
+  val CONTEXT_SIZE = intPreferencesKey("context_size")
+  val SPECULATIVE_DECODING = booleanPreferencesKey("speculative_decoding")
+  val CHAT_TEMPLATE = stringPreferencesKey("chat_template")
+  val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
+  val DOWNLOAD_PACK_CHOICE = stringPreferencesKey("download_pack_choice")
+  val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
+}
+
+/**
+ * Pure DataStore preferences <-> [AppSettings] mapper and reload/reset predicates.
+ */
+object SettingsMapper {
+  fun fromPreferences(prefs: Preferences): AppSettings {
+    val backend = Backend.entries
+      .firstOrNull { it.name.equals(prefs[SettingsKeys.BACKEND], ignoreCase = true) }
+      ?: Backend.AUTO
+
+    val temperature = (prefs[SettingsKeys.TEMPERATURE] ?: AppSettings.DEFAULT_TEMPERATURE)
+      .takeIf { it.isFinite() }
+      ?.coerceIn(AppSettings.MIN_TEMPERATURE, AppSettings.MAX_TEMPERATURE)
+      ?: AppSettings.DEFAULT_TEMPERATURE
+
+    val maxOutputTokens = (prefs[SettingsKeys.MAX_OUTPUT_TOKENS] ?: AppSettings.DEFAULT_MAX_OUTPUT_TOKENS)
+      .coerceIn(AppSettings.MIN_OUTPUT_TOKENS, AppSettings.MAX_OUTPUT_TOKENS)
+
+    val contextSize = (prefs[SettingsKeys.CONTEXT_SIZE] ?: AppSettings.DEFAULT_CONTEXT_SIZE)
+      .coerceIn(AppSettings.MIN_CONTEXT_SIZE, AppSettings.MAX_CONTEXT_SIZE)
+
+    val speculative = prefs[SettingsKeys.SPECULATIVE_DECODING] ?: AppSettings.DEFAULT_SPECULATIVE
+
+    val template = ChatTemplateFamily.entries
+      .firstOrNull { it.name.equals(prefs[SettingsKeys.CHAT_TEMPLATE], ignoreCase = true) }
+      ?: ChatTemplateFamily.AUTO
+
+    val systemPrompt = prefs[SettingsKeys.SYSTEM_PROMPT] ?: ""
+    val packChoice = DownloadPackChoice.fromStored(prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE])
+    val activeModelId = prefs[SettingsKeys.ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
+
+    return AppSettings(
+      backend = backend,
+      temperature = temperature,
+      maxOutputTokens = maxOutputTokens,
+      contextSize = contextSize,
+      speculativeDecoding = speculative,
+      chatTemplate = template,
+      systemPrompt = systemPrompt,
+      downloadPackChoice = packChoice,
+      activeModelId = activeModelId,
+    )
+  }
+
+  /**
+   * Returns true if switching from [previous] to [updated] requires tearing down and reloading
+   * the native engine/model handles.
+   */
+  fun requiresEngineReload(previous: AppSettings, updated: AppSettings): Boolean =
+    previous.backend != updated.backend ||
+      previous.contextSize != updated.contextSize ||
+      previous.speculativeDecoding != updated.speculativeDecoding
+
+  /**
+   * Returns true if switching from [previous] to [updated] invalidates the incremental KV cache
+   * and requires resetting the session before the next turn.
+   */
+  fun requiresSessionReset(previous: AppSettings, updated: AppSettings): Boolean =
+    requiresEngineReload(previous, updated) ||
+      previous.temperature != updated.temperature ||
+      previous.chatTemplate != updated.chatTemplate ||
+      previous.systemPrompt.trim() != updated.systemPrompt.trim()
+}
+
+class SettingsStore(
+  private val dataStore: DataStore<Preferences>,
+) {
+  constructor(context: Context) : this(context.applicationContext.aegonSettingsDataStore)
+
+  val settings: Flow<AppSettings> = dataStore.data.map(SettingsMapper::fromPreferences)
+
+  suspend fun setBackend(backend: Backend) {
+    dataStore.edit { it[SettingsKeys.BACKEND] = backend.name }
+  }
+
+  suspend fun setTemperature(value: Double) {
+    val clamped = if (value.isFinite()) {
+      value.coerceIn(AppSettings.MIN_TEMPERATURE, AppSettings.MAX_TEMPERATURE)
+    } else {
+      AppSettings.DEFAULT_TEMPERATURE
+    }
+    dataStore.edit { it[SettingsKeys.TEMPERATURE] = clamped }
+  }
+
+  suspend fun setMaxOutputTokens(value: Int) {
+    val clamped = value.coerceIn(AppSettings.MIN_OUTPUT_TOKENS, AppSettings.MAX_OUTPUT_TOKENS)
+    dataStore.edit { it[SettingsKeys.MAX_OUTPUT_TOKENS] = clamped }
+  }
+
+  suspend fun setContextSize(value: Int) {
+    val clamped = value.coerceIn(AppSettings.MIN_CONTEXT_SIZE, AppSettings.MAX_CONTEXT_SIZE)
+    dataStore.edit { it[SettingsKeys.CONTEXT_SIZE] = clamped }
+  }
+
+  suspend fun setSpeculativeDecoding(enabled: Boolean) {
+    dataStore.edit { it[SettingsKeys.SPECULATIVE_DECODING] = enabled }
+  }
+
+  suspend fun setChatTemplate(template: ChatTemplateFamily) {
+    dataStore.edit { it[SettingsKeys.CHAT_TEMPLATE] = template.name }
+  }
+
+  suspend fun setSystemPrompt(prompt: String) {
+    dataStore.edit { it[SettingsKeys.SYSTEM_PROMPT] = prompt }
+  }
+
+  suspend fun setDownloadPackChoice(choice: DownloadPackChoice) {
+    dataStore.edit { it[SettingsKeys.DOWNLOAD_PACK_CHOICE] = choice.name }
+  }
+
+  suspend fun setActiveModelId(modelId: String?) {
+    dataStore.edit { prefs ->
+      if (modelId.isNullOrBlank()) {
+        prefs.remove(SettingsKeys.ACTIVE_MODEL_ID)
+      } else {
+        prefs[SettingsKeys.ACTIVE_MODEL_ID] = modelId
+      }
+    }
+  }
+
+  suspend fun updateAll(settings: AppSettings) {
+    dataStore.edit { prefs ->
+      prefs[SettingsKeys.BACKEND] = settings.backend.name
+      prefs[SettingsKeys.TEMPERATURE] = settings.temperature.coerceIn(
+        AppSettings.MIN_TEMPERATURE,
+        AppSettings.MAX_TEMPERATURE,
+      )
+      prefs[SettingsKeys.MAX_OUTPUT_TOKENS] = settings.maxOutputTokens.coerceIn(
+        AppSettings.MIN_OUTPUT_TOKENS,
+        AppSettings.MAX_OUTPUT_TOKENS,
+      )
+      prefs[SettingsKeys.CONTEXT_SIZE] = settings.contextSize.coerceIn(
+        AppSettings.MIN_CONTEXT_SIZE,
+        AppSettings.MAX_CONTEXT_SIZE,
+      )
+      prefs[SettingsKeys.SPECULATIVE_DECODING] = settings.speculativeDecoding
+      prefs[SettingsKeys.CHAT_TEMPLATE] = settings.chatTemplate.name
+      prefs[SettingsKeys.SYSTEM_PROMPT] = settings.systemPrompt
+      prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE] = settings.downloadPackChoice.name
+      if (settings.activeModelId.isNullOrBlank()) {
+        prefs.remove(SettingsKeys.ACTIVE_MODEL_ID)
+      } else {
+        prefs[SettingsKeys.ACTIVE_MODEL_ID] = settings.activeModelId
+      }
+    }
+  }
+}
+
+/**
+ * Synchronous [ActiveModelPreference] adapter backed by an in-memory mirror plus async persistence
+ * callback so [dev.aegon.chat.models.ModelStore] stays synchronous while persisting to DataStore.
+ */
+class CachedActiveModelPreference(
+  initialId: String? = null,
+  private val onPersist: (String?) -> Unit = {},
+) : ActiveModelPreference {
+  private val current = AtomicReference<String?>(initialId)
+
+  override fun getActiveModelId(): String? = current.get()
+
+  override fun setActiveModelId(modelId: String?) {
+    val normalized = modelId?.takeIf { it.isNotBlank() }
+    val prev = current.getAndSet(normalized)
+    if (prev != normalized) {
+      onPersist(normalized)
+    }
+  }
+
+  fun syncFromStore(modelId: String?) {
+    current.set(modelId?.takeIf { it.isNotBlank() })
+  }
+}

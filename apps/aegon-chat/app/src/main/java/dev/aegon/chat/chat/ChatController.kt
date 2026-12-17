@@ -1,0 +1,458 @@
+package dev.aegon.chat.chat
+
+import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.engine.EngineStats
+import dev.aegon.chat.engine.GenerationEvent
+import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.SettingsMapper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
+
+sealed interface ChatEngineStatus {
+  data object Idle : ChatEngineStatus
+
+  data class Loading(
+    val modelName: String,
+    val backend: Backend,
+  ) : ChatEngineStatus
+
+  data class Ready(
+    val modelName: String,
+    val backend: Backend,
+    val loadMs: Long? = null,
+  ) : ChatEngineStatus
+
+  data class Generating(
+    val modelName: String,
+    val backend: Backend,
+  ) : ChatEngineStatus
+
+  data class Error(
+    val message: String,
+  ) : ChatEngineStatus
+}
+
+/**
+ * Owns chat conversation state, engine lifecycle (load on demand, release on switch / settings
+ * reload / background), and KV cache consistency.
+ *
+ * KV cache strategy:
+ * - Prefers incremental KV appending on follow-up turns (`ChatTemplate.formatIncrementalTurn`),
+ *   which feeds the previous turn's end-of-turn marker (`<turn|>\n` or `<|im_end|>\n`) plus the
+ *   new user turn directly onto the existing KV cache for minimal TTFT.
+ * - Falls back cleanly to `engine.reset()` + full trimmed history (`ChatTemplate.format`) whenever:
+ *   - it is the first turn or engine was just loaded/reloaded,
+ *   - `HistoryTrimmer` dropped any older turns,
+ *   - the previous turn was stopped, hit `maxOutputTokens`, or errored, or
+ *   - settings affecting prompt/sampling changed (system prompt, chat template, temperature).
+ */
+class ChatController(
+  private val engine: ChatEngine,
+  private val scope: CoroutineScope,
+  private val clockMs: () -> Long = { System.currentTimeMillis() },
+) {
+  private data class LoadedConfig(
+    val modelPath: String,
+    val backend: Backend,
+    val contextSize: Int,
+    val speculative: Boolean,
+  )
+
+  private data class KvSnapshot(
+    val modelPath: String,
+    val templateFamily: ChatTemplateFamily,
+    val systemPrompt: String,
+    val temperature: Double,
+  )
+
+  private val messageIdGen = AtomicLong(1L)
+
+  private val _messages = MutableStateFlow<List<ChatUiMessage>>(emptyList())
+  val messages: StateFlow<List<ChatUiMessage>> = _messages.asStateFlow()
+
+  private val _engineStatus = MutableStateFlow<ChatEngineStatus>(ChatEngineStatus.Idle)
+  val engineStatus: StateFlow<ChatEngineStatus> = _engineStatus.asStateFlow()
+
+  private var generationJob: Job? = null
+  private var loadedConfig: LoadedConfig? = null
+  private var lastLoadMs: Long? = null
+  private var kvSynced: Boolean = false
+  private var hasSessionContent: Boolean = false
+  private var lastKvSnapshot: KvSnapshot? = null
+
+  val isBusy: Boolean
+    get() = _engineStatus.value is ChatEngineStatus.Loading ||
+      _engineStatus.value is ChatEngineStatus.Generating
+
+  fun sendMessage(
+    rawText: String,
+    model: InstalledModel?,
+    settings: AppSettings,
+  ): Job? {
+    val userText = rawText.trim()
+    if (userText.isEmpty()) return null
+    if (isBusy) return null
+    if (model == null) {
+      _engineStatus.value = ChatEngineStatus.Error("No model installed. Download or import a model first.")
+      return null
+    }
+
+    val priorHistory = _messages.value
+      .filter { !it.isStreaming && it.error == null && it.content.isNotBlank() }
+      .map { ChatMessage(it.role, it.content) }
+
+    val userMsg = ChatUiMessage(
+      id = messageIdGen.getAndIncrement(),
+      role = ChatRole.USER,
+      content = userText,
+    )
+    val assistantId = messageIdGen.getAndIncrement()
+    val assistantPlaceholder = ChatUiMessage(
+      id = assistantId,
+      role = ChatRole.ASSISTANT,
+      content = "",
+      isStreaming = true,
+    )
+    _messages.update { it + userMsg + assistantPlaceholder }
+
+    val job = scope.launch {
+      try {
+        val resolvedBackend = ensureLoaded(model, settings)
+        val trimmed = HistoryTrimmer.trimToBudget(
+          systemPrompt = settings.systemPrompt,
+          priorHistory = priorHistory,
+          nextUserMessage = userText,
+          contextWindowTokens = settings.contextSize,
+          maxOutputTokens = settings.maxOutputTokens,
+        )
+
+        val formatOptions = FormatChatOptions(
+          template = settings.chatTemplate,
+          modelPath = model.file.name,
+          enableThinking = false,
+        )
+        val effectiveFamily = if (settings.chatTemplate == ChatTemplateFamily.AUTO) {
+          ChatTemplate.detect(model.file.name)
+        } else {
+          settings.chatTemplate
+        }
+        val currentKvSnapshot = KvSnapshot(
+          modelPath = model.file.absolutePath,
+          templateFamily = effectiveFamily,
+          systemPrompt = settings.systemPrompt.trim(),
+          temperature = settings.temperature,
+        )
+
+        val canAppendIncrementally = kvSynced &&
+          trimmed.droppedMessages == 0 &&
+          priorHistory.isNotEmpty() &&
+          lastKvSnapshot == currentKvSnapshot &&
+          engine.isLoaded
+
+        val prompt = if (canAppendIncrementally) {
+          ChatTemplate.formatIncrementalTurn(userText, formatOptions)
+        } else {
+          if (hasSessionContent) {
+            engine.reset()
+            hasSessionContent = false
+          }
+          val promptMessages = trimmed.toPromptMessages(
+            systemPrompt = settings.systemPrompt,
+            nextUserMessage = userText,
+          )
+          ChatTemplate.format(promptMessages, formatOptions)
+        }
+
+        _engineStatus.value = ChatEngineStatus.Generating(
+          modelName = model.displayName,
+          backend = resolvedBackend,
+        )
+
+        var accumulated = StringBuilder()
+        var finished = false
+        val turnStartMs = clockMs()
+        var firstTokenMs: Long? = null
+
+        engine.generate(
+          prompt = prompt,
+          maxTokens = settings.maxOutputTokens,
+          temperature = settings.temperature.toFloat(),
+        ).collect { event ->
+          when (event) {
+            is GenerationEvent.Token -> {
+              if (firstTokenMs == null) {
+                firstTokenMs = clockMs()
+              }
+              accumulated.append(event.text)
+              val currentText = accumulated.toString()
+              updateAssistantMessage(assistantId) { msg ->
+                msg.copy(content = currentText)
+              }
+            }
+
+            is GenerationEvent.Done -> {
+              finished = true
+              hasSessionContent = true
+              val finalBackend = event.stats.activeBackend
+              val turnStats = mapTurnStats(
+                stats = event.stats,
+                fallbackPromptTokens = trimmed.estimatedPromptTokens,
+                turnStartMs = turnStartMs,
+                firstTokenMs = firstTokenMs,
+                endMs = clockMs(),
+              )
+              updateAssistantMessage(assistantId) { msg ->
+                msg.copy(
+                  content = accumulated.toString(),
+                  isStreaming = false,
+                  stats = turnStats,
+                  error = null,
+                )
+              }
+              val hitTokenLimit = event.stats.outputTokens >= settings.maxOutputTokens
+              kvSynced = !event.stats.cancelled && !hitTokenLimit
+              lastKvSnapshot = if (kvSynced) currentKvSnapshot else null
+              _engineStatus.value = ChatEngineStatus.Ready(
+                modelName = model.displayName,
+                backend = finalBackend,
+                loadMs = lastLoadMs,
+              )
+            }
+
+            is GenerationEvent.Error -> {
+              finished = true
+              kvSynced = false
+              hasSessionContent = true
+              lastKvSnapshot = null
+              updateAssistantMessage(assistantId) { msg ->
+                msg.copy(
+                  content = accumulated.toString(),
+                  isStreaming = false,
+                  error = event.message,
+                )
+              }
+              _engineStatus.value = ChatEngineStatus.Error(event.message)
+            }
+          }
+        }
+
+        if (!finished) {
+          kvSynced = false
+          lastKvSnapshot = null
+          updateAssistantMessage(assistantId) { msg ->
+            msg.copy(isStreaming = false)
+          }
+          _engineStatus.value = if (engine.isLoaded) {
+            ChatEngineStatus.Ready(
+              modelName = model.displayName,
+              backend = engine.activeBackend ?: resolvedBackend,
+              loadMs = lastLoadMs,
+            )
+          } else {
+            ChatEngineStatus.Idle
+          }
+        }
+      } catch (ce: CancellationException) {
+        kvSynced = false
+        lastKvSnapshot = null
+        updateAssistantMessage(assistantId) { msg ->
+          msg.copy(isStreaming = false)
+        }
+        throw ce
+      } catch (t: Throwable) {
+        kvSynced = false
+        lastKvSnapshot = null
+        val errMsg = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+        updateAssistantMessage(assistantId) { msg ->
+          msg.copy(
+            isStreaming = false,
+            error = errMsg,
+          )
+        }
+        _engineStatus.value = ChatEngineStatus.Error(errMsg)
+      } finally {
+        if (generationJob === coroutineContext[Job]) {
+          generationJob = null
+        }
+      }
+    }
+    generationJob = job
+    return job
+  }
+
+  fun stopGeneration() {
+    engine.cancel()
+  }
+
+  fun newChat(): Job = scope.launch {
+    engine.cancel()
+    generationJob?.join()
+    kvSynced = false
+    hasSessionContent = false
+    lastKvSnapshot = null
+    _messages.value = emptyList()
+    if (engine.isLoaded) {
+      runCatching { engine.reset() }
+      val currentStatus = _engineStatus.value
+      if (currentStatus is ChatEngineStatus.Error) {
+        val loaded = loadedConfig
+        val activeBackend = engine.activeBackend
+        _engineStatus.value = if (loaded != null && activeBackend != null) {
+          ChatEngineStatus.Ready(
+            modelName = java.io.File(loaded.modelPath).name,
+            backend = activeBackend,
+            loadMs = lastLoadMs,
+          )
+        } else {
+          ChatEngineStatus.Idle
+        }
+      }
+    } else if (_engineStatus.value is ChatEngineStatus.Error) {
+      _engineStatus.value = ChatEngineStatus.Idle
+    }
+  }
+
+  /**
+   * Releases the currently loaded native model when switching active models.
+   */
+  fun onModelSwitched(newModel: InstalledModel?): Job = scope.launch {
+    val newPath = newModel?.file?.absolutePath
+    if (loadedConfig?.modelPath == newPath && newPath != null) {
+      return@launch
+    }
+    releaseInternal()
+  }
+
+  /**
+   * Reacts to settings updates: releases the engine if backend/context/speculative changed,
+   * or invalidates the incremental KV cache if sampling/prompt/template changed.
+   */
+  fun onSettingsChanged(previous: AppSettings, updated: AppSettings): Job? {
+    if (SettingsMapper.requiresEngineReload(previous, updated)) {
+      if (loadedConfig != null || engine.isLoaded) {
+        return scope.launch { releaseInternal() }
+      }
+      kvSynced = false
+      lastKvSnapshot = null
+      return null
+    }
+    if (SettingsMapper.requiresSessionReset(previous, updated)) {
+      kvSynced = false
+      lastKvSnapshot = null
+    }
+    return null
+  }
+
+  /**
+   * Releases native model & session memory (e.g., when app goes to background or active model is deleted).
+   */
+  fun releaseEngine(): Job = scope.launch {
+    releaseInternal()
+  }
+
+  private suspend fun releaseInternal() {
+    engine.cancel()
+    generationJob?.cancel()
+    generationJob?.join()
+    generationJob = null
+    runCatching { engine.release() }
+    loadedConfig = null
+    lastLoadMs = null
+    kvSynced = false
+    hasSessionContent = false
+    lastKvSnapshot = null
+    _engineStatus.value = ChatEngineStatus.Idle
+  }
+
+  private suspend fun ensureLoaded(model: InstalledModel, settings: AppSettings): Backend {
+    val desired = LoadedConfig(
+      modelPath = model.file.absolutePath,
+      backend = settings.backend,
+      contextSize = settings.contextSize,
+      speculative = settings.speculativeDecoding,
+    )
+    val existingBackend = engine.activeBackend
+    if (engine.isLoaded && loadedConfig == desired && existingBackend != null) {
+      return existingBackend
+    }
+
+    _engineStatus.value = ChatEngineStatus.Loading(
+      modelName = model.displayName,
+      backend = settings.backend,
+    )
+    kvSynced = false
+    hasSessionContent = false
+    lastKvSnapshot = null
+
+    val startMs = clockMs()
+    val resolved = engine.load(
+      path = desired.modelPath,
+      backend = desired.backend,
+      contextLen = desired.contextSize,
+      speculative = desired.speculative,
+    )
+    val elapsedMs = (clockMs() - startMs).coerceAtLeast(0L)
+    loadedConfig = desired
+    lastLoadMs = elapsedMs
+    _engineStatus.value = ChatEngineStatus.Ready(
+      modelName = model.displayName,
+      backend = resolved,
+      loadMs = elapsedMs,
+    )
+    return resolved
+  }
+
+  private fun updateAssistantMessage(
+    assistantId: Long,
+    transform: (ChatUiMessage) -> ChatUiMessage,
+  ) {
+    _messages.update { list ->
+      list.map { msg ->
+        if (msg.id == assistantId) transform(msg) else msg
+      }
+    }
+  }
+
+  private fun mapTurnStats(
+    stats: EngineStats,
+    fallbackPromptTokens: Int,
+    turnStartMs: Long,
+    firstTokenMs: Long?,
+    endMs: Long,
+  ): TurnStats {
+    val promptTokens = if (stats.prefillTokens > 0) stats.prefillTokens else fallbackPromptTokens
+    val promptEstimated = stats.prefillTokens <= 0
+    val outputTokens = stats.outputTokens.takeIf { it > 0 } ?: stats.decodeTokens
+
+    val ttftMs = stats.ttftMs.takeIf { it.isFinite() && it > 0.0 }
+      ?: firstTokenMs?.let { (it - turnStartMs).coerceAtLeast(0L).toDouble() }
+    val prefillTps = stats.prefillTokensPerSec.takeIf { it.isFinite() && it > 0.0 }
+    val decodeTps = stats.decodeTokensPerSec.takeIf { it.isFinite() && it > 0.0 }
+      ?: firstTokenMs?.let { first ->
+        TurnStatsFormatter.computeFallbackTokPerSec(
+          tokenCount = outputTokens,
+          durationSec = ((endMs - first).coerceAtLeast(1L)) / 1000.0,
+        )
+      }
+
+    return TurnStats(
+      backendLabel = stats.activeBackend.displayLabel,
+      ttftMs = ttftMs,
+      prefillTokensPerSec = prefillTps,
+      decodeTokensPerSec = decodeTps,
+      promptTokens = promptTokens,
+      outputTokens = outputTokens,
+      promptTokensEstimated = promptEstimated,
+      stopped = stats.cancelled,
+    )
+  }
+}
