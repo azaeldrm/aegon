@@ -211,9 +211,8 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot_row_aligned_s
     return acc;
 }
 
-// Leaf 1: cols % 2048 == 0 (2048, 4096, 6144, 8192, 10240, 12288) — 100% aligned vmem() on all 3 planes!
-__attribute__((noinline))
-static void run_q3_gemv_2row_even_aligned(
+// Leaf 1 core: cols % 2048 == 0 (2048, 4096, 6144, 8192, 10240, 12288) — 100% aligned vmem() on all 3 planes!
+static __attribute__((always_inline)) inline void run_q3_gemv_2row_even_aligned_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
     const uint16_t * __restrict sc_all,
@@ -279,6 +278,29 @@ static void run_q3_gemv_2row_even_aligned(
     }
 }
 
+__attribute__((noinline))
+static void run_q3_gemv_2row_even_aligned(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t r0, uint32_t r1, uint32_t cols, uint32_t do_pf
+) {
+    run_q3_gemv_2row_even_aligned_impl(lo2_all, hi1_all, sc_all, out, r0, r1, cols, do_pf);
+}
+
+// VTCM no-l2fetch variant (do_pf constant 0 -> ZERO l2fetch instructions emitted!)
+__attribute__((noinline))
+static void run_q3_gemv_vtcm_even_aligned(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t n_rows, uint32_t cols
+) {
+    run_q3_gemv_2row_even_aligned_impl(lo2_all, hi1_all, sc_all, out, 0u, n_rows, cols, 0u);
+}
+
 // Helper: load 128B of f16 scales from a row whose stride is a multiple of 64B (cols % 1024 == 0, rem == 2)
 // without vmemu: even rows are 128B aligned, odd rows start at +64B!
 // Uses two aligned vmem() loads + constant valign(#64) for odd rows (ZERO vmemu, ZERO valign(r), ZERO spills!).
@@ -342,16 +364,14 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot_row_even_rem2
     return acc;
 }
 
-// Leaf 2: cols % 2048 == 1024 (1024, 3072, 5120, 9216) — 2-row paired, 100% aligned vmem() on ALL 3 planes (ZERO spills!)
-__attribute__((noinline))
-static void run_q3_gemv_2row_even_rem2(
+// Leaf 2 core: cols % 2048 == 1024 (1024, 3072, 5120, 9216) — 2-row paired, 100% aligned vmem() on ALL 3 planes (ZERO spills!)
+static __attribute__((always_inline)) inline void run_q3_gemv_2row_even_rem2_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
     const uint16_t * __restrict sc_all,
     float * __restrict out,
-    uint32_t r0, uint32_t r1, uint32_t cols, HVX_Vector v_tail_mask, uint32_t do_pf
+    uint32_t r0, uint32_t r1, uint32_t cols, uint32_t do_pf
 ) {
-    (void)v_tail_mask;
     uint32_t lo2_stride = cols >> 2;
     uint32_t hi1_stride = cols >> 3;
     uint32_t n_groups = cols >> 5;
@@ -400,6 +420,29 @@ static void run_q3_gemv_2row_even_rem2(
     }
 }
 
+__attribute__((noinline))
+static void run_q3_gemv_2row_even_rem2(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t r0, uint32_t r1, uint32_t cols, HVX_Vector v_tail_mask, uint32_t do_pf
+) {
+    (void)v_tail_mask;
+    run_q3_gemv_2row_even_rem2_impl(lo2_all, hi1_all, sc_all, out, r0, r1, cols, do_pf);
+}
+
+__attribute__((noinline))
+static void run_q3_gemv_vtcm_even_rem2(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t n_even, uint32_t cols
+) {
+    run_q3_gemv_2row_even_rem2_impl(lo2_all, hi1_all, sc_all, out, 0u, n_even, cols, 0u);
+}
+
 // Helper: load aligned 128B scale vector at byte offset `byte_off` from 128B-aligned `sc_base`
 // when `byte_off % 32 == 0` (always true for cols % 512 == 0: 16 groups = 32 bytes!).
 // Uses ONLY aligned vmem() + compile-time constant valign(#32/#64/#96) -> ZERO vmemu, ZERO valign(r)!
@@ -414,10 +457,9 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_load_sc_mod32(
     return Q6_V_valign_VVR(sv[1], sv[0], 96);
 }
 
-// Leaf 3a: Zero-spill 2-Row-Paired Q3_G32 GEMV for rem == 1 (cols = 512, 2560, 4608, ... — Gemma 4 E4B & Qwen3.5-4B!).
+// Leaf 3a core: Zero-spill 2-Row-Paired Q3_G32 GEMV for rem == 1 (cols = 512, 2560, 4608, ... — Gemma 4 E4B & Qwen3.5-4B!).
 // Re-materializes 1-cycle splat constants locally + eliminates rem==1/3 branches -> ZERO HVX spills!
-__attribute__((noinline))
-static void run_q3_gemv_2row_odd_rem1(
+static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem1_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
     const uint16_t * __restrict sc_all,
@@ -544,9 +586,30 @@ static void run_q3_gemv_2row_odd_rem1(
     }
 }
 
-// Leaf 3b: Zero-spill 2-Row-Paired Q3_G32 GEMV for rem == 3 (cols = 1536, 3584, ... — Gemma 4 E2B!).
 __attribute__((noinline))
-static void run_q3_gemv_2row_odd_rem3(
+static void run_q3_gemv_2row_odd_rem1(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t r0, uint32_t r1, uint32_t cols, uint32_t do_pf
+) {
+    run_q3_gemv_2row_odd_rem1_impl(lo2_all, hi1_all, sc_all, out, r0, r1, cols, do_pf);
+}
+
+__attribute__((noinline))
+static void run_q3_gemv_vtcm_odd_rem1(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t n_even, uint32_t cols
+) {
+    run_q3_gemv_2row_odd_rem1_impl(lo2_all, hi1_all, sc_all, out, 0u, n_even, cols, 0u);
+}
+
+// Leaf 3b core: Zero-spill 2-Row-Paired Q3_G32 GEMV for rem == 3 (cols = 1536, 3584, ... — Gemma 4 E2B!).
+static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_rem3_impl(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
     const uint16_t * __restrict sc_all,
@@ -690,6 +753,28 @@ static void run_q3_gemv_2row_odd_rem3(
     }
 }
 
+__attribute__((noinline))
+static void run_q3_gemv_2row_odd_rem3(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t r0, uint32_t r1, uint32_t cols, uint32_t do_pf
+) {
+    run_q3_gemv_2row_odd_rem3_impl(lo2_all, hi1_all, sc_all, out, r0, r1, cols, do_pf);
+}
+
+__attribute__((noinline))
+static void run_q3_gemv_vtcm_odd_rem3(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t n_even, uint32_t cols
+) {
+    run_q3_gemv_2row_odd_rem3_impl(lo2_all, hi1_all, sc_all, out, 0u, n_even, cols, 0u);
+}
+
 static __attribute__((always_inline)) inline void run_q3_gemv_2row_odd_paired(
     const uint8_t * __restrict lo2_all,
     const uint8_t * __restrict hi1_all,
@@ -814,22 +899,12 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_make_tail_mask_q3(
     return v_all1;
 }
 
-// 4-HVX Symmetric 3.5 bpw Q3_G32 GEMV (2-row paired, 100% aligned vmem() on all 3 planes, ZERO valign(r), ZERO vmemu!)
-__attribute__((noinline))
-static void run_q3_g32_gemv_slice(uint32_t tid) {
-    const q3_g32_job_t *jb = &g_ctx.q3g_job;
-    uint32_t nt = g_ctx.n_threads;
+// Helper: execute a row range [r0..r1) of Q3_G32 GEMV via l2fetch (r0 must be even).
+// Shared by both run_q3_g32_gemv_slice and the UDMA fallback path.
+static void run_q3_g32_gemv_range(const q3_g32_job_t *jb, uint32_t r0, uint32_t r1, uint32_t tid) {
+    if (r0 >= r1) return;
     uint32_t rows = jb->rows;
     uint32_t cols = jb->cols;
-
-    // Pair-aligned row partitioning so every thread's r0 is EVEN!
-    uint32_t pairs = rows >> 1;
-    uint32_t chunk_p = (nt == 4u) ? ((pairs + 3u) >> 2) : ((pairs + nt - 1u) / nt);
-    uint32_t r0 = (tid * chunk_p) << 1;
-    uint32_t r1 = ((tid + 1u) * chunk_p) << 1;
-    if (tid + 1u == nt || r1 > rows) r1 = rows;
-    if (r0 >= rows) return;
-
     uint32_t lo2_stride = cols >> 2;
     uint32_t hi1_stride = cols >> 3;
     uint32_t n_groups = cols >> 5;
@@ -870,6 +945,180 @@ static void run_q3_g32_gemv_slice(uint32_t tid) {
             cols, pad64
         );
     }
+}
+
+// 4-HVX Symmetric 3.5 bpw Q3_G32 GEMV (2-row paired, 100% aligned vmem() on all 3 planes, ZERO valign(r), ZERO vmemu!)
+__attribute__((noinline))
+static void run_q3_g32_gemv_slice(uint32_t tid) {
+    const q3_g32_job_t *jb = &g_ctx.q3g_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = jb->rows;
+
+    // Pair-aligned row partitioning so every thread's r0 is EVEN!
+    uint32_t pairs = rows >> 1;
+    uint32_t chunk_p = (nt == 4u) ? ((pairs + 3u) >> 2) : ((pairs + nt - 1u) / nt);
+    uint32_t r0 = (tid * chunk_p) << 1;
+    uint32_t r1 = ((tid + 1u) * chunk_p) << 1;
+    if (tid + 1u == nt || r1 > rows) r1 = rows;
+    if (r0 >= rows) return;
+
+    run_q3_g32_gemv_range(jb, r0, r1, tid);
+}
+
+// Dedicated VTCM no-l2fetch Q3_G32 tile compute dispatcher.
+// Caller guarantees lo2_tile, hi1_tile, sc_tile are 128B-aligned in VTCM and
+// sc_tile has >= 256B safe tail padding inside the thread's VTCM slot.
+static void run_q3_gemv_subblock_vtcm(
+    const uint8_t * __restrict lo2_tile,
+    const uint8_t * __restrict hi1_tile,
+    const uint16_t * __restrict sc_tile,
+    float * __restrict out_sub,
+    uint32_t n_rows, uint32_t cols, uint64_t * __restrict pad64
+) {
+    uint32_t rem = (cols >> 9) & 3u;
+    if (rem == 0u) {
+        run_q3_gemv_vtcm_even_aligned(lo2_tile, hi1_tile, sc_tile, out_sub, n_rows, cols);
+        return;
+    }
+    uint32_t n_even = n_rows & ~1u;
+    if (n_even > 0u) {
+        if (rem == 2u) {
+            run_q3_gemv_vtcm_even_rem2(lo2_tile, hi1_tile, sc_tile, out_sub, n_even, cols);
+        } else if (rem == 1u) {
+            run_q3_gemv_vtcm_odd_rem1(lo2_tile, hi1_tile, sc_tile, out_sub, n_even, cols);
+        } else {
+            run_q3_gemv_vtcm_odd_rem3(lo2_tile, hi1_tile, sc_tile, out_sub, n_even, cols);
+        }
+    }
+    if (n_rows & 1u) {
+        uint32_t lo2_stride = cols >> 2;
+        uint32_t hi1_stride = cols >> 3;
+        uint32_t n_groups   = cols >> 5;
+        out_sub[n_even] = hvx_q3g32_dot_row_safe(
+            lo2_tile + (size_t)n_even * lo2_stride,
+            hi1_tile + (size_t)n_even * hi1_stride,
+            sc_tile  + (size_t)n_even * n_groups,
+            cols, pad64
+        );
+    }
+}
+
+// Hardware User DMA double-buffered LPDDR5X -> 8 MB VTCM Q3_G32 GEMV (3-plane chained descriptors)!
+// Per-thread 128 KB ping-pong slot layout:
+//   [0  .. 64 KB) : lo2 (128B aligned)
+//   [64 .. 96 KB) : hi1 (128B aligned)
+//   [96 ..128 KB) : sc  (128B aligned, >= 1024 B safe tail padding in VTCM)
+__attribute__((noinline))
+static void run_q3_g32_gemv_udma_slice(uint32_t tid) {
+    const q3_g32_job_t *jb = &g_ctx.q3g_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = jb->rows;
+    uint32_t cols = jb->cols;
+
+    // Pair-aligned row partitioning so every thread's r0 is EVEN (128B aligned hi1 in DDR & VTCM).
+    uint32_t pairs = rows >> 1;
+    uint32_t chunk_p = (nt == 4u) ? ((pairs + 3u) >> 2) : ((pairs + nt - 1u) / nt);
+    uint32_t r0 = (tid * chunk_p) << 1;
+    uint32_t r1 = ((tid + 1u) * chunk_p) << 1;
+    if (tid + 1u == nt || r1 > rows) r1 = rows;
+    if (r0 >= rows) return;
+
+    uint32_t lo2_stride   = cols >> 2;
+    uint32_t hi1_stride   = cols >> 3;
+    uint32_t n_groups     = cols >> 5;
+    uint32_t sc_row_bytes = n_groups << 1;
+
+    uint32_t max_lo2_rows = (64u * 1024u) / lo2_stride;
+    uint32_t max_hi1_rows = (32u * 1024u) / hi1_stride;
+    uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    uint32_t tile_rows = max_lo2_rows < max_hi1_rows ? max_lo2_rows : max_hi1_rows;
+    if (max_sc_rows < tile_rows) tile_rows = max_sc_rows;
+    if (tile_rows > 64u) tile_rows = 64u;
+    tile_rows &= ~1u; // Keep tile_rows even so every tile's r_cur is even!
+
+    if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
+        || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
+        || (cols & 511u) != 0u
+        || tile_rows < 2u) {
+        __atomic_fetch_or(&g_ctx.q3g_job.udma_flags, UDMA_STAT_FLAG_FALLBACK, __ATOMIC_RELAXED);
+        run_q3_g32_gemv_range(jb, r0, r1, tid);
+        return;
+    }
+
+    uint64_t *pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
+    uint8_t *slot_buf[2];
+    slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+
+    udma_desc_slot_t *desc_bank[2];
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
+
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(jb->udma_mode);
+    uint32_t dm_st = 0u;
+    uint32_t sw_flags = UDMA_STAT_FLAG_USED;
+
+    // Kick off first tile into slot 0 (3 chained 1D descriptors: lo2 -> hi1 -> sc)
+    uint32_t cur = 0u;
+    uint32_t r_cur = r0;
+    uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
+    {
+        udma_desc_1d_t *d_lo = &desc_bank[0][0].d1;
+        udma_desc_1d_t *d_hi = &desc_bank[0][1].d1;
+        udma_desc_1d_t *d_sc = &desc_bank[0][2].d1;
+        udma_build_1d(d_lo, d_hi, jb->lo2_all + (size_t)r_cur * lo2_stride, slot_buf[0] + 0u,             take_cur * lo2_stride,   ctrl_flags);
+        udma_build_1d(d_hi, d_sc, jb->hi1_all + (size_t)r_cur * hi1_stride, slot_buf[0] + 64u * 1024u,    take_cur * hi1_stride,   ctrl_flags);
+        udma_build_1d(d_sc, NULL, jb->sc_all  + (size_t)r_cur * n_groups,   slot_buf[0] + 96u * 1024u,    take_cur * sc_row_bytes, ctrl_flags);
+        udma_desc_publish(d_lo);
+        udma_desc_publish(d_hi);
+        udma_desc_publish(d_sc);
+        udma_start(d_lo);
+    }
+
+    while (r_cur < r1) {
+        uint32_t dm_raw = 0u;
+        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+        dm_st |= dm_raw;
+        if (rc != UDMA_OK) {
+            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            run_q3_g32_gemv_range(jb, r_cur, r1, tid);
+            break;
+        }
+
+        uint32_t r_next = r_cur + take_cur;
+        uint32_t take_next = 0u;
+        uint32_t nxt = cur ^ 1u;
+        if (r_next < r1) {
+            take_next = (r1 - r_next) < tile_rows ? (r1 - r_next) : tile_rows;
+            udma_desc_1d_t *d_lo = &desc_bank[nxt][0].d1;
+            udma_desc_1d_t *d_hi = &desc_bank[nxt][1].d1;
+            udma_desc_1d_t *d_sc = &desc_bank[nxt][2].d1;
+            udma_build_1d(d_lo, d_hi, jb->lo2_all + (size_t)r_next * lo2_stride, slot_buf[nxt] + 0u,          take_next * lo2_stride,   ctrl_flags);
+            udma_build_1d(d_hi, d_sc, jb->hi1_all + (size_t)r_next * hi1_stride, slot_buf[nxt] + 64u * 1024u, take_next * hi1_stride,   ctrl_flags);
+            udma_build_1d(d_sc, NULL, jb->sc_all  + (size_t)r_next * n_groups,   slot_buf[nxt] + 96u * 1024u, take_next * sc_row_bytes, ctrl_flags);
+            udma_desc_publish(d_lo);
+            udma_desc_publish(d_hi);
+            udma_desc_publish(d_sc);
+            udma_start(d_lo);
+        }
+
+        // Compute current tile directly from VTCM (ZERO l2fetch!) while next tile streams!
+        run_q3_gemv_subblock_vtcm(
+            slot_buf[cur] + 0u,
+            slot_buf[cur] + 64u * 1024u,
+            (const uint16_t *)(slot_buf[cur] + 96u * 1024u),
+            jb->out + r_cur,
+            take_cur, cols, pad64
+        );
+
+        r_cur = r_next;
+        take_cur = take_next;
+        cur = nxt;
+    }
+
+    __atomic_fetch_or(&g_ctx.q3g_job.udma_status, dm_st, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&g_ctx.q3g_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
 // ============================================================================

@@ -14,6 +14,407 @@ use aegon_cpu::pool::CpuPool;
 use aegon_hexagon::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 
 const UTIMER_HZ: f64 = 19_200_000.0;
+const UDMA_CANARY_FLOATS: usize = 64;
+const UDMA_CANARY_BITS: u32 = 0xDEAD_BEEF;
+const UDMA_MAX_ABS_TOL: f32 = 0.0006;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UdmaProbeTest {
+    pass: u64,
+    dm_status: u64,
+    timeout_flag: u64,
+    bytes: u64,
+    cycles: u64,
+    utimer_ticks: u64,
+    mismatch_count: u64,
+    first_bad_off: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UdmaProbeReport {
+    version: u64,
+    overall_pass: u64,
+    g_udma_ok_val: u64,
+    g_udma_dis_val: u64,
+    n_threads: u64,
+    vtcm_bytes: u64,
+    src_bypass: u64,
+    reserved: u64,
+    tests: [UdmaProbeTest; 4],
+}
+
+#[inline]
+fn udma_probe_pattern_byte(idx: u32) -> u8 {
+    (((idx.wrapping_mul(2654435761u32)) >> 24) ^ (idx & 0xFF) ^ 0xA5) as u8
+}
+
+fn fill_output_with_canary(y_rpc: *mut u8, rows: usize) {
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(y_rpc as *mut u32, rows + UDMA_CANARY_FLOATS);
+        slice[..rows].fill(0u32);
+        slice[rows..].fill(UDMA_CANARY_BITS);
+    }
+}
+
+fn check_canary(y_rpc: *const u8, rows: usize, label: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let slice = unsafe { std::slice::from_raw_parts(y_rpc as *const u32, rows + UDMA_CANARY_FLOATS) };
+    for (i, &bits) in slice[rows..].iter().enumerate() {
+        if bits != UDMA_CANARY_BITS {
+            return Err(format!(
+                "OOB write detected after output buffer in {label}: canary[{i}] = 0x{bits:08x} != 0x{UDMA_CANARY_BITS:08x}"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+fn run_udma_probe_once(
+    rpc: &FastRpc,
+    handle: u64,
+    src_rpc: *mut u8,
+    src_bytes: usize,
+    flags: u32,
+    timeout_ms: u32,
+    bw_iters: u32,
+    tag: &str,
+) -> Result<UdmaProbeReport, Box<dyn std::error::Error>> {
+    let params = [flags, timeout_ms, bw_iters, 0u32];
+    let mut rep = UdmaProbeReport::default();
+    let mut args = [
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: src_rpc.cast(),
+                n_len: src_bytes,
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: params.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(&params),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: (&mut rep as *mut UdmaProbeReport).cast(),
+                n_len: std::mem::size_of::<UdmaProbeReport>(),
+            },
+        },
+    ];
+    rpc.invoke(handle, 20, 2, 1, &mut args)?;
+    println!(
+        "UDMA Probe [{tag}]: overall_pass={} g_udma_ok={} g_udma_disabled={} threads={} vtcm={:.2} MB src_bypass={}",
+        rep.overall_pass,
+        rep.g_udma_ok_val,
+        rep.g_udma_dis_val,
+        rep.n_threads,
+        rep.vtcm_bytes as f64 / (1024.0 * 1024.0),
+        rep.src_bypass
+    );
+    let names = [
+        "1D-small+chain+dmwait",
+        "1D-dmlink            ",
+        "2D-strided           ",
+        "1D-1MB-DDR->VTCM-BW  ",
+    ];
+    for (i, t) in rep.tests.iter().enumerate() {
+        let secs = t.utimer_ticks as f64 / UTIMER_HZ;
+        let gbps = if secs > 0.0 {
+            (t.bytes as f64) / secs / 1e9
+        } else {
+            0.0
+        };
+        println!(
+            "  [{i}] {}: pass={} dm_status=0x{:08x} timeout={} bytes={} cycles={} time={:.3} ms ({:.2} GB/s) mismatches={} first_bad={}",
+            names[i],
+            t.pass,
+            t.dm_status,
+            t.timeout_flag,
+            t.bytes,
+            t.cycles,
+            secs * 1e3,
+            gbps,
+            t.mismatch_count,
+            t.first_bad_off
+        );
+    }
+    Ok(rep)
+}
+
+fn run_udma_bench_suite(
+    rpc: &FastRpc,
+    handle: u64,
+    pool: &CpuPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("=== UDMA Hardware Probe (Method 20) ===");
+    let probe_bytes = 1024usize * 1024usize;
+    let probe_src = rpc.alloc_rpcmem(probe_bytes)?;
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(probe_src, probe_bytes);
+        for (i, b) in dst.iter_mut().enumerate() {
+            *b = udma_probe_pattern_byte(i as u32);
+        }
+    }
+    let rep_b1 = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, 0x7u32, 100u32, 16u32, "src_bypass=1")?;
+    let rep_b0 = run_udma_probe_once(rpc, handle, probe_src, probe_bytes, 0x0u32, 100u32, 16u32, "src_bypass=0")?;
+    rpc.free_rpcmem(probe_src);
+
+    if rep_b1.overall_pass == 0 || rep_b0.overall_pass == 0 {
+        return Err(format!(
+            "UDMA probe failed: bypass1_pass={} bypass0_pass={} g_udma_disabled={}",
+            rep_b1.overall_pass, rep_b0.overall_pass, rep_b0.g_udma_dis_val
+        )
+        .into());
+    }
+
+    let shapes: &[(usize, usize)] = &[
+        (10240, 2560),
+        (2560, 10240),
+        (6144, 1536),
+        (1536, 12288),
+        (2048, 6144),
+        (512, 2048),
+    ];
+    let iters = 20u32;
+
+    println!("\n=== UDMA Ping-Pong vs l2fetch Benchmark (Q4_G32, Q3_G32, Q2_G32) ===");
+    for &(rows, cols) in shapes {
+        // Deterministic weights & activations shared across all 3 formats for this shape
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for (i, w) in w_f32.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            *w = v * 0.08;
+        }
+        let x: Vec<f32> = (0..cols).map(|i| ((i as f32 * 0.13).sin()) * 0.65).collect();
+
+        let mut xq = vec![0i8; cols];
+        let mut xsc = vec![0.0f32; cols / 32];
+        let mut xsum = vec![0i32; cols / 32];
+        quantize_act_q8_g32(&x, &mut xq, &mut xsc, &mut xsum);
+
+        let x_rpc = rpc.alloc_rpcmem(cols * 4)?;
+        let y_rpc = rpc.alloc_rpcmem((rows + UDMA_CANARY_FLOATS) * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(x.as_ptr() as *const u8, x_rpc, cols * 4);
+        }
+
+        // ---- 1. Q4_G32 (Method 3) ----
+        {
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            let total = q4_g32_total_bytes(rows, cols);
+            let mat = quantize_matrix_q4_g32(&w_f32, rows, cols);
+            let mut y_ref = vec![0.0f32; rows];
+            q4_g32_gemv_pool(pool, &mat, rows, cols, &xq, &xsc, &xsum, &mut y_ref);
+
+            let mat_rpc = rpc.alloc_rpcmem(total)?;
+            unsafe { std::ptr::copy_nonoverlapping(mat.as_ptr(), mat_rpc, total) };
+
+            let mut stats = [0u64; 4];
+            let mut run_q4 = |mode: u32, n_it: u32| -> Result<(f64, f64, u64), Box<dyn std::error::Error>> {
+                fill_output_with_canary(y_rpc, rows);
+                let p = [rows as u32, cols as u32, sc_off as u32, n_it, 0u32, mode];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: mat_rpc.cast(), n_len: total } },
+                    RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_rpc.cast(), n_len: rows * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+                ];
+                rpc.invoke(handle, 3, 3, 2, &mut args)?;
+                check_canary(y_rpc, rows, &format!("Q4_G32 [{rows}x{cols}] mode={mode}"))?;
+                let s = (stats[1] as f64 / UTIMER_HZ) / n_it as f64;
+                let gbps = (stats[2] as f64 / n_it as f64) / s / 1e9;
+                Ok((s * 1e3, gbps, stats[3]))
+            };
+
+            let _ = run_q4(0, 2)?;
+            let (l2_ms, l2_gbps, _) = run_q4(0, iters)?;
+            let y_l2 = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, rows) }.to_vec();
+            let l2_diff = y_l2
+                .iter()
+                .zip(y_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if l2_diff > UDMA_MAX_ABS_TOL {
+                rpc.free_rpcmem(mat_rpc);
+                rpc.free_rpcmem(x_rpc);
+                rpc.free_rpcmem(y_rpc);
+                return Err(format!("Q4_G32 l2fetch [{rows}x{cols}] max_abs_diff={l2_diff:.6} > {UDMA_MAX_ABS_TOL}").into());
+            }
+
+            for &(mode, tag) in &[(1u32, "bypass=1"), (2u32, "bypass=0")] {
+                let _ = run_q4(mode, 2)?;
+                let (u_ms, u_gbps, u_st) = run_q4(mode, iters)?;
+                let y_u = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, rows) };
+                let diff_cpu = y_u.iter().zip(y_ref.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let diff_l2 = y_u.iter().zip(y_l2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let dm_raw = (u_st & 0xFFFF_FFFF) as u32;
+                let sw_flags = (u_st >> 32) as u32;
+                let speedup = l2_ms / u_ms;
+                println!(
+                    "Q4_G32 [{rows:>5}x{cols:<5}] {tag}: l2={l2_ms:.3}ms ({l2_gbps:>5.2} GB/s) | udma={u_ms:.3}ms ({u_gbps:>5.2} GB/s) | speedup={speedup:.2}x | diff_cpu={diff_cpu:.6} diff_l2={diff_l2:.6} dm=0x{dm_raw:08x} fl=0x{sw_flags:x}"
+                );
+                if diff_cpu > UDMA_MAX_ABS_TOL || diff_l2 > UDMA_MAX_ABS_TOL || (sw_flags & 0x7) != 0 || (sw_flags & 0x8) == 0 {
+                    rpc.free_rpcmem(mat_rpc);
+                    rpc.free_rpcmem(x_rpc);
+                    rpc.free_rpcmem(y_rpc);
+                    return Err(format!(
+                        "Q4_G32 UDMA {tag} [{rows}x{cols}] FAILED: diff_cpu={diff_cpu:.6} diff_l2={diff_l2:.6} dm=0x{dm_raw:08x} fl=0x{sw_flags:x}"
+                    )
+                    .into());
+                }
+            }
+            rpc.free_rpcmem(mat_rpc);
+        }
+
+        // ---- 2. Q3_G32 (Method 19, batch=1) ----
+        {
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let total = q3_g32_total_bytes(rows, cols);
+            let mat = quantize_matrix_q3_g32(&w_f32, rows, cols);
+            let mut y_ref = vec![0.0f32; rows];
+            q3_g32_gemv_pool(pool, &mat, rows, cols, &xq, &xsc, &xsum, &mut y_ref);
+
+            let mat_rpc = rpc.alloc_rpcmem(total)?;
+            unsafe { std::ptr::copy_nonoverlapping(mat.as_ptr(), mat_rpc, total) };
+
+            let mut stats = [0u64; 4];
+            let mut run_q3 = |mode: u32, n_it: u32| -> Result<(f64, f64, u64), Box<dyn std::error::Error>> {
+                fill_output_with_canary(y_rpc, rows);
+                let p = [rows as u32, cols as u32, hi1_off as u32, sc_off as u32, 1u32, n_it, 0u32, mode];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: mat_rpc.cast(), n_len: total } },
+                    RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_rpc.cast(), n_len: rows * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+                ];
+                rpc.invoke(handle, 19, 3, 2, &mut args)?;
+                check_canary(y_rpc, rows, &format!("Q3_G32 [{rows}x{cols}] mode={mode}"))?;
+                let s = (stats[1] as f64 / UTIMER_HZ) / n_it as f64;
+                let gbps = (stats[2] as f64 / n_it as f64) / s / 1e9;
+                Ok((s * 1e3, gbps, stats[3]))
+            };
+
+            let _ = run_q3(0, 2)?;
+            let (l2_ms, l2_gbps, _) = run_q3(0, iters)?;
+            let y_l2 = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, rows) }.to_vec();
+            let l2_diff = y_l2
+                .iter()
+                .zip(y_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if l2_diff > UDMA_MAX_ABS_TOL {
+                rpc.free_rpcmem(mat_rpc);
+                rpc.free_rpcmem(x_rpc);
+                rpc.free_rpcmem(y_rpc);
+                return Err(format!("Q3_G32 l2fetch [{rows}x{cols}] max_abs_diff={l2_diff:.6} > {UDMA_MAX_ABS_TOL}").into());
+            }
+
+            for &(mode, tag) in &[(1u32, "bypass=1"), (2u32, "bypass=0")] {
+                let _ = run_q3(mode, 2)?;
+                let (u_ms, u_gbps, u_st) = run_q3(mode, iters)?;
+                let y_u = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, rows) };
+                let diff_cpu = y_u.iter().zip(y_ref.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let diff_l2 = y_u.iter().zip(y_l2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let dm_raw = (u_st & 0xFFFF_FFFF) as u32;
+                let sw_flags = (u_st >> 32) as u32;
+                let speedup = l2_ms / u_ms;
+                println!(
+                    "Q3_G32 [{rows:>5}x{cols:<5}] {tag}: l2={l2_ms:.3}ms ({l2_gbps:>5.2} GB/s) | udma={u_ms:.3}ms ({u_gbps:>5.2} GB/s) | speedup={speedup:.2}x | diff_cpu={diff_cpu:.6} diff_l2={diff_l2:.6} dm=0x{dm_raw:08x} fl=0x{sw_flags:x}"
+                );
+                if diff_cpu > UDMA_MAX_ABS_TOL || diff_l2 > UDMA_MAX_ABS_TOL || (sw_flags & 0x7) != 0 || (sw_flags & 0x8) == 0 {
+                    rpc.free_rpcmem(mat_rpc);
+                    rpc.free_rpcmem(x_rpc);
+                    rpc.free_rpcmem(y_rpc);
+                    return Err(format!(
+                        "Q3_G32 UDMA {tag} [{rows}x{cols}] FAILED: diff_cpu={diff_cpu:.6} diff_l2={diff_l2:.6} dm=0x{dm_raw:08x} fl=0x{sw_flags:x}"
+                    )
+                    .into());
+                }
+            }
+            rpc.free_rpcmem(mat_rpc);
+        }
+
+        // ---- 3. Q2_G32 (Method 11, extended 6-u32 params) ----
+        {
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let total = q2_g32_total_bytes(rows, cols);
+            let mat = quantize_matrix_q2_g32_local(&w_f32, rows, cols);
+            let mut y_ref = vec![0.0f32; rows];
+            q2_g32_gemv_ref(&mat, rows, cols, &x, &mut y_ref);
+
+            let mat_rpc = rpc.alloc_rpcmem(total)?;
+            unsafe { std::ptr::copy_nonoverlapping(mat.as_ptr(), mat_rpc, total) };
+
+            let mut stats = [0u64; 4];
+            let mut run_q2 = |mode: u32, n_it: u32| -> Result<(f64, f64, u64), Box<dyn std::error::Error>> {
+                fill_output_with_canary(y_rpc, rows);
+                let p = [rows as u32, cols as u32, sc_off as u32, 0u32, n_it, mode];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: mat_rpc.cast(), n_len: total } },
+                    RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_rpc.cast(), n_len: rows * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+                ];
+                rpc.invoke(handle, 11, 3, 2, &mut args)?;
+                check_canary(y_rpc, rows, &format!("Q2_G32 [{rows}x{cols}] mode={mode}"))?;
+                let s = (stats[1] as f64 / UTIMER_HZ) / n_it as f64;
+                let gbps = (stats[2] as f64 / n_it as f64) / s / 1e9;
+                Ok((s * 1e3, gbps, stats[3]))
+            };
+
+            let _ = run_q2(0, 2)?;
+            let (l2_ms, l2_gbps, _) = run_q2(0, iters)?;
+            let y_l2 = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, rows) }.to_vec();
+            let l2_diff = y_l2
+                .iter()
+                .zip(y_ref.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            if l2_diff > UDMA_MAX_ABS_TOL {
+                rpc.free_rpcmem(mat_rpc);
+                rpc.free_rpcmem(x_rpc);
+                rpc.free_rpcmem(y_rpc);
+                return Err(format!("Q2_G32 l2fetch [{rows}x{cols}] max_abs_diff={l2_diff:.6} > {UDMA_MAX_ABS_TOL}").into());
+            }
+
+            for &(mode, tag) in &[(1u32, "bypass=1"), (2u32, "bypass=0")] {
+                let _ = run_q2(mode, 2)?;
+                let (u_ms, u_gbps, u_st) = run_q2(mode, iters)?;
+                let y_u = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, rows) };
+                let diff_cpu = y_u.iter().zip(y_ref.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let diff_l2 = y_u.iter().zip(y_l2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                let dm_raw = (u_st & 0xFFFF_FFFF) as u32;
+                let sw_flags = (u_st >> 32) as u32;
+                let speedup = l2_ms / u_ms;
+                println!(
+                    "Q2_G32 [{rows:>5}x{cols:<5}] {tag}: l2={l2_ms:.3}ms ({l2_gbps:>5.2} GB/s) | udma={u_ms:.3}ms ({u_gbps:>5.2} GB/s) | speedup={speedup:.2}x | diff_cpu={diff_cpu:.6} diff_l2={diff_l2:.6} dm=0x{dm_raw:08x} fl=0x{sw_flags:x}"
+                );
+                if diff_cpu > UDMA_MAX_ABS_TOL || diff_l2 > UDMA_MAX_ABS_TOL || (sw_flags & 0x7) != 0 || (sw_flags & 0x8) == 0 {
+                    rpc.free_rpcmem(mat_rpc);
+                    rpc.free_rpcmem(x_rpc);
+                    rpc.free_rpcmem(y_rpc);
+                    return Err(format!(
+                        "Q2_G32 UDMA {tag} [{rows}x{cols}] FAILED: diff_cpu={diff_cpu:.6} diff_l2={diff_l2:.6} dm=0x{dm_raw:08x} fl=0x{sw_flags:x}"
+                    )
+                    .into());
+                }
+            }
+            rpc.free_rpcmem(mat_rpc);
+        }
+
+        rpc.free_rpcmem(x_rpc);
+        rpc.free_rpcmem(y_rpc);
+    }
+
+    println!("=== ALL UDMA PROBE & GEMV VERIFICATION CHECKS PASSED ===");
+    Ok(())
+}
 
 fn quantize_matrix_q2_g32_local(src: &[f32], rows: usize, cols: usize) -> Vec<u8> {
     assert_eq!(src.len(), rows * cols);
@@ -156,6 +557,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         init_out[3]
     );
 
+    // Dedicated UDMA probe + 6-shape x 3-format (Q4_G32, Q3_G32, Q2_G32) l2fetch vs UDMA mode
+    if std::env::var("AEGON_BENCH_UDMA")
+        .ok()
+        .filter(|v| !v.is_empty() && v != "0")
+        .is_some()
+    {
+        let pool = CpuPool::new(8);
+        let res = run_udma_bench_suite(&rpc, handle, &pool);
+        rpc.close(handle);
+        return res;
+    }
+
     // Prepare exact Gemma 4 E4B `gate_proj` matrix [10240, 2560]
     let rows = 10240usize;
     let cols = 2560usize;
@@ -252,34 +665,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Verification vs CPU oracle: max_abs_diff = {max_diff:.6} (worst row {worst_i}: dsp={} ref={})",
         y_dsp[worst_i], y_ref[worst_i]
     );
-
-    // Probe Hardware User DMA (Q6_dmstart_A / Q6_R_dmwait -> 8 MB VTCM) vs l2fetch!
-    if std::env::var_os("AEGON_BENCH_UDMA").is_some() {
-        for &(mode, label) in &[(1u32, "UDMA src_bypass=1"), (2u32, "UDMA src_bypass=0")] {
-            unsafe { std::ptr::write_bytes(y_rpc, 0, rows * 4) };
-            let udma_warm = [rows as u32, cols as u32, sc_off as u32, 2u32, 0u32, mode];
-            let udma_run = [rows as u32, cols as u32, sc_off as u32, iters, 0u32, mode];
-            args[2].buf.pv = udma_warm.as_ptr() as *mut c_void;
-            args[2].buf.n_len = std::mem::size_of_val(&udma_warm);
-            rpc.invoke(handle, 3, 3, 2, &mut args)?;
-            args[2].buf.pv = udma_run.as_ptr() as *mut c_void;
-            let t_u = Instant::now();
-            rpc.invoke(handle, 3, 3, 2, &mut args)?;
-            let u_wall_ms = t_u.elapsed().as_secs_f64() * 1e3 / iters as f64;
-            let u_s = (stats[1] as f64 / UTIMER_HZ) / iters as f64;
-            let u_gbps = (stats[2] as f64 / iters as f64) / u_s / 1e9;
-            let u_mhz = (stats[0] as f64 / (stats[1] as f64 / UTIMER_HZ)) / 1e6;
-            let mut u_max_diff = 0.0f32;
-            for i in 0..rows {
-                let d = (y_dsp[i] - y_ref[i]).abs();
-                if d > u_max_diff { u_max_diff = d; }
-            }
-            println!(
-                "DSP 4-HVX {label} [{rows}x{cols}]: {:.3} ms (wall {:.3} ms) -> {u_gbps:.2} GB/s (~{u_mhz:.0} MHz) max_diff={u_max_diff:.6} dm_status=0x{:x}",
-                u_s * 1e3, u_wall_ms, stats[3]
-            );
-        }
-    }
 
     // Probe Batched B=32 Q4_G32 GEMM (VTCM-backed prefill throughput in GOPS!)
     {

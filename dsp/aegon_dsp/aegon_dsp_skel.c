@@ -486,8 +486,51 @@ static inline float f16_bits_to_f32(uint16_t h) {
 }
 
 // ============================================================================
+// Clean-Room Hexagon V73/V75 User DMA Primitives
+// ============================================================================
+#include "hvx_udma.inc"
+
+// ============================================================================
 // Persistent 4-HVX Thread Pool + 8 MB VTCM Layout
 // ============================================================================
+// Complete VTCM Memory Map (128B aligned regions; total 2564 KB = ~2.50 MB,
+// strictly < 7.5 MB budget and fits even in 4 MB fallback VTCM!):
+//   +0 KB    .. +256 KB   (256 KB)  : f16_lut          (65536 x f32)
+//   +304 KB  .. +304.5 KB (512 B)   : thr_out_v[0..3]  (4 x 128B reduction/tail scratch)
+//   +320 KB  .. +836 KB   (516 KB)  : xb_lohi_vtcm     (32 x 16512B batched Q4 prefill act)
+//   +896 KB  .. +898 KB   (2 KB)    : udma_desc_vtcm   (4 thr x 16 slots x 32B descriptors)
+//   +1024 KB .. +2048 KB  (1024 KB) : udma_buf_vtcm    (4 thr x 2 x 128KB ping-pong tiles;
+//                                                       also reused as 1 MB probe target)
+//   +2048 KB .. +2564 KB  (516 KB)  : xb_q3_vtcm       (32 x 16512B batched Q3 prefill act)
+// ============================================================================
+#define VTCM_F16_LUT_OFF       (0u)
+#define VTCM_F16_LUT_SIZE      (256u * 1024u)
+#define VTCM_THR_OUT_OFF       (304u * 1024u)
+#define VTCM_THR_OUT_SIZE      (4u * 128u)
+#define VTCM_XB_LOHI_OFF       (320u * 1024u)
+#define VTCM_XB_LOHI_SIZE      (32u * 16512u)
+#define VTCM_UDMA_DESC_OFF     (896u * 1024u)
+#define VTCM_UDMA_DESC_SIZE    (4u * UDMA_DESC_SLOTS_PER_THR * sizeof(udma_desc_slot_t))
+#define VTCM_UDMA_BUF_OFF      (1024u * 1024u)
+#define VTCM_UDMA_BUF_SIZE     (UDMA_TOTAL_BUF_BYTES)
+#define VTCM_XB_Q3_OFF         (2048u * 1024u)
+#define VTCM_XB_Q3_SIZE        (32u * 16512u)
+#define VTCM_TOTAL_USED_BYTES  (VTCM_XB_Q3_OFF + VTCM_XB_Q3_SIZE)
+
+_Static_assert((VTCM_F16_LUT_OFF   & 127u) == 0u, "VTCM f16_lut 128B aligned");
+_Static_assert((VTCM_THR_OUT_OFF   & 127u) == 0u, "VTCM thr_out_v 128B aligned");
+_Static_assert((VTCM_XB_LOHI_OFF   & 127u) == 0u, "VTCM xb_lohi_vtcm 128B aligned");
+_Static_assert((VTCM_UDMA_DESC_OFF & 127u) == 0u, "VTCM udma_desc_vtcm 128B aligned");
+_Static_assert((VTCM_UDMA_BUF_OFF  & 127u) == 0u, "VTCM udma_buf_vtcm 128B aligned");
+_Static_assert((VTCM_XB_Q3_OFF     & 127u) == 0u, "VTCM xb_q3_vtcm 128B aligned");
+_Static_assert(VTCM_F16_LUT_OFF   + VTCM_F16_LUT_SIZE   <= VTCM_THR_OUT_OFF,   "VTCM overlap: f16_lut -> thr_out");
+_Static_assert(VTCM_THR_OUT_OFF   + VTCM_THR_OUT_SIZE   <= VTCM_XB_LOHI_OFF,   "VTCM overlap: thr_out -> xb_lohi");
+_Static_assert(VTCM_XB_LOHI_OFF   + VTCM_XB_LOHI_SIZE   <= VTCM_UDMA_DESC_OFF, "VTCM overlap: xb_lohi -> udma_desc");
+_Static_assert(VTCM_UDMA_DESC_OFF + VTCM_UDMA_DESC_SIZE <= VTCM_UDMA_BUF_OFF,  "VTCM overlap: udma_desc -> udma_buf");
+_Static_assert(VTCM_UDMA_BUF_OFF  + VTCM_UDMA_BUF_SIZE  <= VTCM_XB_Q3_OFF,     "VTCM overlap: udma_buf -> xb_q3");
+_Static_assert(VTCM_TOTAL_USED_BYTES < (7u * 1024u * 1024u + 512u * 1024u),    "VTCM budget must stay < 7.5 MB");
+_Static_assert(VTCM_TOTAL_USED_BYTES <= (4u * 1024u * 1024u),                  "VTCM budget must fit 4 MB fallback");
+
 #define MAX_WORKERS 4
 #define JOB_KIND_GEMV            0u
 #define JOB_KIND_ATTN            1u
@@ -524,6 +567,9 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #define JOB_KIND_GEGLU_Q3_B        32u
 #define JOB_KIND_GEGLU_QUANT_Q3    33u
 #define JOB_KIND_SWIGLU_QUANT_Q3   34u
+#define JOB_KIND_UDMA_PROBE        35u
+#define JOB_KIND_Q3_G32_UDMA       36u
+#define JOB_KIND_Q2_G32_UDMA       37u
 
 typedef struct {
     const uint8_t *qs_all;
@@ -534,6 +580,7 @@ typedef struct {
     uint32_t row_stride;
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
     volatile uint32_t udma_status;
+    volatile uint32_t udma_flags;
 } gemv_job_t;
 
 typedef struct {
@@ -562,6 +609,9 @@ typedef struct {
     uint32_t rows;
     uint32_t cols;
     float *out;
+    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    volatile uint32_t udma_status;
+    volatile uint32_t udma_flags;
 } q3_g32_job_t;
 
 typedef struct {
@@ -594,13 +644,6 @@ typedef struct {
     uint32_t batch;
     float *out;
 } q3_gemm_batch_job_t;
-
-typedef struct __attribute__((aligned(32))) {
-    void *next;
-    uint32_t ctrl;           // bits 0..23=len, 24..25=desc_size(0=1D), 28=dst_bypass, 29=src_bypass, 30=order, 31=done
-    void *src;
-    void *dst;
-} udma_desc_1d_t;
 
 typedef struct {
     const float *q_buf;
@@ -697,6 +740,9 @@ typedef struct {
     uint32_t rows;
     uint32_t cols;
     float *out;
+    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    volatile uint32_t udma_status;
+    volatile uint32_t udma_flags;
 } q2_g32_job_t;
 
 // 4-thread fused post_norm + residual + [layer_scalar] + next pre_norm + direct VTCM quant
@@ -826,7 +872,7 @@ typedef struct {
     float *thr_out_v[4];     // 4 * 128B per-thread HVX reduction scratch in VTCM
     int8_t *xb_lohi_vtcm;    // Interleaved [lo_0, hi_0, ...] bank-staggered: MAX_PREFILL_B * 16512 B (516 KB) @ +320 KB!
     int8_t *xb_q3_vtcm;      // Quarter-packed Q3_G32 prefill VTCM: MAX_PREFILL_B * 16512 B (516 KB) @ +2048 KB!
-    udma_desc_1d_t *udma_desc_vtcm; // 4 threads * 4 descriptors in VTCM @ +896 KB (32B aligned)
+    udma_desc_slot_t *udma_desc_vtcm; // 4 threads * 16 slots * 32B in VTCM @ +896 KB (32B aligned)
     uint8_t *udma_buf_vtcm;  // 4 threads * 2 ping-pong * 128 KB in VTCM @ +1024 KB (128B aligned)
     uint32_t act_bank;       // ping-pong bank 0/1 for race-free fused Q4 GEMV+GLU+Quant
     uint32_t q3_act_bank;    // ping-pong bank 0/1 for race-free fused Q3 GEMV+GLU+Quant
@@ -859,6 +905,7 @@ typedef struct {
     q3_g32_job_t q3g_job;
     q3_gemv_glu_job_t q3_glu_job;
     q3_gemm_batch_job_t q3_gemm_b_job;
+    udma_probe_job_t udma_probe_job;
 } dsp_ctx_t;
 
 static dsp_ctx_t g_ctx;
@@ -6658,18 +6705,12 @@ static float hvx_q2g32_dot_row_safe(
     return hvx_reduce_qf32_scalar(acc);
 }
 
-// 4-HVX Symmetric 2.5 bpw Q2_G32 GEMV (2-row interleaved, Deal-Then-Add, scale prefetch, ZERO memmove@plt!)
-__attribute__((noinline))
-static void run_q2_g32_gemv_slice(uint32_t tid) {
-    const q2_g32_job_t *jb = &g_ctx.q2g_job;
-    uint32_t nt = g_ctx.n_threads;
+// Helper: execute a row range [r0..r1) of Q2_G32 GEMV via l2fetch.
+// Shared by run_q2_g32_gemv_slice and the Q2_G32 UDMA fallback path.
+static void run_q2_g32_gemv_range(const q2_g32_job_t *jb, uint32_t r0, uint32_t r1, uint32_t tid) {
+    if (r0 >= r1) return;
     uint32_t rows = jb->rows;
     uint32_t cols = jb->cols;
-    uint32_t chunk = (rows + nt - 1u) / nt;
-    uint32_t r0 = tid * chunk;
-    uint32_t r1 = r0 + chunk;
-    if (r0 >= rows) return;
-    if (r1 > rows) r1 = rows;
 
     uint32_t q_stride = cols >> 2;
     uint32_t n_groups = cols >> 5;
@@ -6741,6 +6782,176 @@ static void run_q2_g32_gemv_slice(uint32_t tid) {
             n_hvx, xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x3_v, v_03, v_zero, sc_pad64
         );
     }
+}
+
+// 4-HVX Symmetric 2.5 bpw Q2_G32 GEMV (2-row interleaved, Deal-Then-Add, scale prefetch, ZERO memmove@plt!)
+__attribute__((noinline))
+static void run_q2_g32_gemv_slice(uint32_t tid) {
+    const q2_g32_job_t *jb = &g_ctx.q2g_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = jb->rows;
+    uint32_t chunk = (rows + nt - 1u) / nt;
+    uint32_t r0 = tid * chunk;
+    uint32_t r1 = r0 + chunk;
+    if (r0 >= rows) return;
+    if (r1 > rows) r1 = rows;
+    run_q2_g32_gemv_range(jb, r0, r1, tid);
+}
+
+// Dedicated VTCM no-l2fetch Q2_G32 tile compute leaf (ZERO l2fetch, ZERO HVX spills!).
+// Caller guarantees qs_sub is 128B-aligned in VTCM and sc_sub has >= 256B safe tail padding in VTCM.
+__attribute__((noinline))
+static void run_q2_g32_gemv_subblock_vtcm(
+    const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub,
+    float * __restrict out_sub, uint32_t n_rows, uint32_t cols, HVX_Vector v_tail_mask
+) {
+    uint32_t q_stride = cols >> 2;
+    uint32_t n_groups = cols >> 5;
+    uint32_t n_hvx    = cols >> 9;
+
+    const HVX_Vector *xq0       = (const HVX_Vector *)g_x_q2g[0];
+    const HVX_Vector *xq1       = (const HVX_Vector *)g_x_q2g[1];
+    const HVX_Vector *xq2       = (const HVX_Vector *)g_x_q2g[2];
+    const HVX_Vector *xq3       = (const HVX_Vector *)g_x_q2g[3];
+    const HVX_Vector *x_sc_hf_v = (const HVX_Vector *)g_x_q2g_sc_hf;
+    const HVX_Vector *x_sum_x3_v = (const HVX_Vector *)g_x_q2g_sum_x3;
+    HVX_Vector v_03   = Q6_Vb_vsplat_R(0x03);
+    HVX_Vector v_zero = Q6_V_vzero();
+
+    uint32_t r = 0u;
+    for (; r + 1u < n_rows; r += 2u) {
+        __asm__ volatile("" : "+r"(xq0), "+r"(xq1), "+r"(xq2), "+r"(xq3), "+r"(x_sc_hf_v), "+r"(x_sum_x3_v));
+        HVX_Vector a0 = hvx_q2g32_dot_row_fast_acc(
+            (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride),
+            sc_sub + (size_t)(r + 0u) * n_groups,
+            n_hvx, xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x3_v, v_03, v_zero, v_tail_mask
+        );
+        HVX_Vector a1 = hvx_q2g32_dot_row_fast_acc(
+            (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride),
+            sc_sub + (size_t)(r + 1u) * n_groups,
+            n_hvx, xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x3_v, v_03, v_zero, v_tail_mask
+        );
+        hvx_reduce2_qf32_store(a0, a1, &out_sub[r + 0u], &out_sub[r + 1u]);
+    }
+    if (r < n_rows) {
+        HVX_Vector a0 = hvx_q2g32_dot_row_fast_acc(
+            (const HVX_Vector *)(qs_sub + (size_t)r * q_stride),
+            sc_sub + (size_t)r * n_groups,
+            n_hvx, xq0, xq1, xq2, xq3, x_sc_hf_v, x_sum_x3_v, v_03, v_zero, v_tail_mask
+        );
+        out_sub[r] = hvx_reduce_qf32_scalar(a0);
+    }
+}
+
+// Hardware User DMA double-buffered LPDDR5X -> 8 MB VTCM Q2_G32 GEMV!
+// Per-thread 128 KB ping-pong slot layout:
+//   [0  ..  96 KB) : qs (128B aligned)
+//   [96 .. 128 KB) : sc (128B aligned, >= 1024 B safe tail padding in VTCM)
+__attribute__((noinline))
+static void run_q2_g32_gemv_udma_slice(uint32_t tid) {
+    const q2_g32_job_t *jb = &g_ctx.q2g_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = jb->rows;
+    uint32_t cols = jb->cols;
+    uint32_t chunk = (rows + nt - 1u) / nt;
+    uint32_t r0 = tid * chunk;
+    uint32_t r1 = r0 + chunk;
+    if (r0 >= rows) return;
+    if (r1 > rows) r1 = rows;
+
+    uint32_t q_stride     = cols >> 2;
+    uint32_t n_groups     = cols >> 5;
+    uint32_t sc_row_bytes = n_groups << 1;
+
+    uint32_t max_q_rows = (96u * 1024u) / q_stride;
+    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding
+    uint32_t tile_rows  = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
+    if (tile_rows > 64u) tile_rows = 64u;
+    tile_rows &= ~1u;
+
+    if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
+        || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
+        || (cols & 511u) != 0u
+        || tile_rows < 2u) {
+        __atomic_fetch_or(&g_ctx.q2g_job.udma_flags, UDMA_STAT_FLAG_FALLBACK, __ATOMIC_RELAXED);
+        run_q2_g32_gemv_range(jb, r0, r1, tid);
+        return;
+    }
+
+    uint32_t n_hvx = cols >> 9;
+    uint32_t rem = n_hvx & 3u;
+    uint64_t *sc_pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
+    HVX_Vector v_zero = Q6_V_vzero();
+    HVX_Vector v_tail_mask = v_zero;
+    if (rem > 0u) {
+        *(HVX_Vector *)sc_pad64 = v_zero;
+        for (uint32_t k = 0; k < (rem << 2); k++) sc_pad64[k] = ~0ULL;
+        v_tail_mask = *(const HVX_Vector *)sc_pad64;
+    }
+
+    uint8_t *slot_buf[2];
+    slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+    udma_desc_slot_t *desc_bank[2];
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
+
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(jb->udma_mode);
+    uint32_t dm_st = 0u;
+    uint32_t sw_flags = UDMA_STAT_FLAG_USED;
+
+    uint32_t cur = 0u;
+    uint32_t r_cur = r0;
+    uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
+    {
+        udma_desc_1d_t *dq = &desc_bank[0][0].d1;
+        udma_desc_1d_t *ds = &desc_bank[0][1].d1;
+        udma_build_1d(dq, ds,   jb->qs_all + (size_t)r_cur * q_stride, slot_buf[0] + 0u,          take_cur * q_stride,     ctrl_flags);
+        udma_build_1d(ds, NULL, jb->sc_all + (size_t)r_cur * n_groups, slot_buf[0] + 96u * 1024u, take_cur * sc_row_bytes, ctrl_flags);
+        udma_desc_publish(dq);
+        udma_desc_publish(ds);
+        udma_start(dq);
+    }
+
+    while (r_cur < r1) {
+        uint32_t dm_raw = 0u;
+        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+        dm_st |= dm_raw;
+        if (rc != UDMA_OK) {
+            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            run_q2_g32_gemv_range(jb, r_cur, r1, tid);
+            break;
+        }
+
+        uint32_t r_next = r_cur + take_cur;
+        uint32_t take_next = 0u;
+        uint32_t nxt = cur ^ 1u;
+        if (r_next < r1) {
+            take_next = (r1 - r_next) < tile_rows ? (r1 - r_next) : tile_rows;
+            udma_desc_1d_t *dq = &desc_bank[nxt][0].d1;
+            udma_desc_1d_t *ds = &desc_bank[nxt][1].d1;
+            udma_build_1d(dq, ds,   jb->qs_all + (size_t)r_next * q_stride, slot_buf[nxt] + 0u,          take_next * q_stride,     ctrl_flags);
+            udma_build_1d(ds, NULL, jb->sc_all + (size_t)r_next * n_groups, slot_buf[nxt] + 96u * 1024u, take_next * sc_row_bytes, ctrl_flags);
+            udma_desc_publish(dq);
+            udma_desc_publish(ds);
+            udma_start(dq);
+        }
+
+        run_q2_g32_gemv_subblock_vtcm(
+            slot_buf[cur],
+            (const uint16_t *)(slot_buf[cur] + 96u * 1024u),
+            jb->out + r_cur,
+            take_cur, cols, v_tail_mask
+        );
+
+        r_cur = r_next;
+        take_cur = take_next;
+        cur = nxt;
+    }
+
+    __atomic_fetch_or(&g_ctx.q2g_job.udma_status, dm_st, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&g_ctx.q2g_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
 // 4-HVX Pure-HVX `.aegon` Q2_G32 MoE Experts (sequential gate->up->down, 2-row interleaved,
@@ -6950,130 +7161,258 @@ static void run_q2g32_experts_slice(uint32_t tid) {
     }
 }
 
-// Dedicated VTCM no-l2fetch compute path for UDMA double-buffered tiles (ZERO l2fetch instructions!).
-// Caller guarantees qs_sub is 128B-aligned in VTCM and sc_sub has >= 128B safe tail padding in VTCM.
+// Dedicated VTCM no-l2fetch Q4_G32 compute leaves for UDMA double-buffered tiles!
+// Split into noinline leaves per rem_hvx so every inner loop has ZERO HVX stack spills and ZERO l2fetch!
+// Caller guarantees qs_sub is 128B-aligned in VTCM and sc_sub has >= 256B safe tail padding in VTCM.
 __attribute__((noinline))
-static void run_q4_gemv_subblock_vtcm(
+static void run_q4_gemv_vtcm_rem0(
+    const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
+    uint32_t n_rows, uint32_t cols
+) {
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    uint32_t n_blk64  = cols >> 11;
+    const HVX_Vector * __restrict x_lo_v    = (const HVX_Vector *)g_ctx.x_lo;
+    const HVX_Vector * __restrict x_hi_v    = (const HVX_Vector *)g_ctx.x_hi;
+    const HVX_Vector * __restrict x_sc_hf_v = (const HVX_Vector *)g_ctx.x_sc_hf;
+    const HVX_Vector * __restrict x_sum_v   = (const HVX_Vector *)g_ctx.x_sum_x8;
+    HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
+    HVX_Vector v_zero = Q6_V_vzero();
+
+    uint32_t r = 0u;
+    for (; r + 1u < n_rows; r += 2u) {
+        const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
+        const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
+        const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
+        const uint16_t *s1 = sc_sub + (size_t)(r + 1u) * n_groups;
+        HVX_Vector a0 = v_zero, a1 = v_zero;
+        for (uint32_t sb = 0; sb < n_blk64; sb++) {
+            uint32_t b = sb << 3;
+            HVX_Vector xs_lo = x_sum_v[sb * 2u], xs_hi = x_sum_v[sb * 2u + 1u], xsc = x_sc_hf_v[sb];
+            a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
+            a1 = hvx_accum_sb64_aligned(a1, q1 + b, s1 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
+        }
+        hvx_reduce2_qf32_store(a0, a1, &out_sub[r + 0u], &out_sub[r + 1u]);
+    }
+    if (r < n_rows) {
+        const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)r * q_stride);
+        const uint16_t *s0 = sc_sub + (size_t)r * n_groups;
+        HVX_Vector a0 = v_zero;
+        for (uint32_t sb = 0; sb < n_blk64; sb++) {
+            uint32_t b = sb << 3;
+            a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, x_sum_v[sb * 2u], x_sum_v[sb * 2u + 1u], x_sc_hf_v[sb], v_0f);
+        }
+        out_sub[r] = hvx_reduce_qf32_scalar(a0);
+    }
+}
+
+__attribute__((noinline))
+static void run_q4_gemv_vtcm_rem2(
     const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
     uint32_t n_rows, uint32_t cols, HVX_Vector v_tail_mask
 ) {
     uint32_t q_stride = cols >> 1;
     uint32_t n_groups = cols >> 5;
-    uint32_t n_hvx = cols >> 8;
-    uint32_t n_blk64 = n_hvx >> 3;
-    uint32_t rem_hvx = n_hvx & 7u;
-
-    const HVX_Vector * __restrict x_lo_v = (const HVX_Vector *)g_ctx.x_lo;
-    const HVX_Vector * __restrict x_hi_v = (const HVX_Vector *)g_ctx.x_hi;
+    uint32_t n_blk64  = cols >> 11;
+    uint32_t tb       = n_blk64 << 3;
+    const HVX_Vector * __restrict x_lo_v    = (const HVX_Vector *)g_ctx.x_lo;
+    const HVX_Vector * __restrict x_hi_v    = (const HVX_Vector *)g_ctx.x_hi;
     const HVX_Vector * __restrict x_sc_hf_v = (const HVX_Vector *)g_ctx.x_sc_hf;
-    const HVX_Vector * __restrict x_sum_v = (const HVX_Vector *)g_ctx.x_sum_x8;
+    const HVX_Vector * __restrict x_sum_v   = (const HVX_Vector *)g_ctx.x_sum_x8;
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
 
-    if (rem_hvx == 0u) {
-        uint32_t r = 0u;
-        for (; r + 1u < n_rows; r += 2u) {
-            const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
-            const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
-            const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
-            const uint16_t *s1 = sc_sub + (size_t)(r + 1u) * n_groups;
-            HVX_Vector a0 = v_zero, a1 = v_zero;
-            for (uint32_t sb = 0; sb < n_blk64; sb++) {
-                uint32_t b = sb << 3;
-                HVX_Vector xs_lo = x_sum_v[sb * 2u], xs_hi = x_sum_v[sb * 2u + 1u], xsc = x_sc_hf_v[sb];
-                a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
-                a1 = hvx_accum_sb64_aligned(a1, q1 + b, s1 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
-            }
-            hvx_reduce2_qf32_store(a0, a1, &out_sub[r + 0u], &out_sub[r + 1u]);
+    uint32_t r = 0u;
+    for (; r + 1u < n_rows; r += 2u) {
+        __asm__ volatile("" : "+r"(x_lo_v), "+r"(x_hi_v), "+r"(x_sc_hf_v), "+r"(x_sum_v));
+        const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
+        const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
+        const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
+        const uint16_t *s1 = sc_sub + (size_t)(r + 1u) * n_groups;
+        HVX_Vector a0 = v_zero, a1 = v_zero;
+        for (uint32_t sb = 0; sb < n_blk64; sb++) {
+            uint32_t b = sb << 3;
+            HVX_Vector xs_lo = x_sum_v[sb * 2u], xs_hi = x_sum_v[sb * 2u + 1u], xsc = x_sc_hf_v[sb];
+            a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
+            a1 = hvx_accum_sb64_aligned(a1, q1 + b, s1 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
         }
-        if (r < n_rows) {
-            const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)r * q_stride);
-            const uint16_t *s0 = sc_sub + (size_t)r * n_groups;
-            HVX_Vector a0 = v_zero;
-            for (uint32_t sb = 0; sb < n_blk64; sb++) {
-                uint32_t b = sb << 3;
-                a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, x_sum_v[sb * 2u], x_sum_v[sb * 2u + 1u], x_sc_hf_v[sb], v_0f);
-            }
-            out_sub[r] = hvx_reduce_qf32_scalar(a0);
-        }
-        return;
-    }
-
-    if (rem_hvx == 2u) {
-        uint32_t tb = n_blk64 << 3;
         HVX_Vector tx_sum = x_sum_v[n_blk64 * 2u];
         HVX_Vector tx_sc  = x_sc_hf_v[n_blk64];
-        uint32_t r = 0u;
-        for (; r + 1u < n_rows; r += 2u) {
-            const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
-            const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
-            const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
-            const uint16_t *s1 = sc_sub + (size_t)(r + 1u) * n_groups;
-            HVX_Vector a0 = v_zero, a1 = v_zero;
-            for (uint32_t sb = 0; sb < n_blk64; sb++) {
-                uint32_t b = sb << 3;
-                HVX_Vector xs_lo = x_sum_v[sb * 2u], xs_hi = x_sum_v[sb * 2u + 1u], xsc = x_sc_hf_v[sb];
-                a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
-                a1 = hvx_accum_sb64_aligned(a1, q1 + b, s1 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
-            }
-            HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
-            HVX_Vector ws1 = Q6_V_vand_VV(hvx_load_unaligned(s1 + (n_blk64 << 6)), v_tail_mask);
-            a0 = hvx_accum_tail2_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
-            a1 = hvx_accum_tail2_aligned(a1, q1 + tb, ws1, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
-            hvx_reduce2_qf32_store(a0, a1, &out_sub[r + 0u], &out_sub[r + 1u]);
-        }
-        if (r < n_rows) {
-            const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)r * q_stride);
-            const uint16_t *s0 = sc_sub + (size_t)r * n_groups;
-            HVX_Vector a0 = v_zero;
-            for (uint32_t sb = 0; sb < n_blk64; sb++) {
-                uint32_t b = sb << 3;
-                a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, x_sum_v[sb * 2u], x_sum_v[sb * 2u + 1u], x_sc_hf_v[sb], v_0f);
-            }
-            HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
-            a0 = hvx_accum_tail2_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
-            out_sub[r] = hvx_reduce_qf32_scalar(a0);
-        }
-        return;
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
+        HVX_Vector ws1 = Q6_V_vand_VV(hvx_load_unaligned(s1 + (n_blk64 << 6)), v_tail_mask);
+        a0 = hvx_accum_tail2_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
+        a1 = hvx_accum_tail2_aligned(a1, q1 + tb, ws1, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
+        hvx_reduce2_qf32_store(a0, a1, &out_sub[r + 0u], &out_sub[r + 1u]);
     }
+    if (r < n_rows) {
+        const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)r * q_stride);
+        const uint16_t *s0 = sc_sub + (size_t)r * n_groups;
+        HVX_Vector a0 = v_zero;
+        for (uint32_t sb = 0; sb < n_blk64; sb++) {
+            uint32_t b = sb << 3;
+            a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, x_sum_v[sb * 2u], x_sum_v[sb * 2u + 1u], x_sc_hf_v[sb], v_0f);
+        }
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
+        a0 = hvx_accum_tail2_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, x_sum_v[n_blk64 * 2u], x_sc_hf_v[n_blk64], v_0f, v_zero);
+        out_sub[r] = hvx_reduce_qf32_scalar(a0);
+    }
+}
 
-    if (rem_hvx == 4u) {
-        uint32_t tb = n_blk64 << 3;
+__attribute__((noinline))
+static void run_q4_gemv_vtcm_rem4(
+    const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
+    uint32_t n_rows, uint32_t cols, HVX_Vector v_tail_mask
+) {
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    uint32_t n_blk64  = cols >> 11;
+    uint32_t tb       = n_blk64 << 3;
+    const HVX_Vector * __restrict x_lo_v    = (const HVX_Vector *)g_ctx.x_lo;
+    const HVX_Vector * __restrict x_hi_v    = (const HVX_Vector *)g_ctx.x_hi;
+    const HVX_Vector * __restrict x_sc_hf_v = (const HVX_Vector *)g_ctx.x_sc_hf;
+    const HVX_Vector * __restrict x_sum_v   = (const HVX_Vector *)g_ctx.x_sum_x8;
+    HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
+    HVX_Vector v_zero = Q6_V_vzero();
+
+    uint32_t r = 0u;
+    for (; r + 1u < n_rows; r += 2u) {
+        __asm__ volatile("" : "+r"(x_lo_v), "+r"(x_hi_v), "+r"(x_sc_hf_v), "+r"(x_sum_v));
+        const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
+        const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
+        const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
+        const uint16_t *s1 = sc_sub + (size_t)(r + 1u) * n_groups;
+        HVX_Vector a0 = v_zero, a1 = v_zero;
+        for (uint32_t sb = 0; sb < n_blk64; sb++) {
+            uint32_t b = sb << 3;
+            HVX_Vector xs_lo = x_sum_v[sb * 2u], xs_hi = x_sum_v[sb * 2u + 1u], xsc = x_sc_hf_v[sb];
+            a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
+            a1 = hvx_accum_sb64_aligned(a1, q1 + b, s1 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
+        }
         HVX_Vector tx_sum = x_sum_v[n_blk64 * 2u];
         HVX_Vector tx_sc  = x_sc_hf_v[n_blk64];
-        uint32_t r = 0u;
-        for (; r + 1u < n_rows; r += 2u) {
-            const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
-            const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
-            const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
-            const uint16_t *s1 = sc_sub + (size_t)(r + 1u) * n_groups;
-            HVX_Vector a0 = v_zero, a1 = v_zero;
-            for (uint32_t sb = 0; sb < n_blk64; sb++) {
-                uint32_t b = sb << 3;
-                HVX_Vector xs_lo = x_sum_v[sb * 2u], xs_hi = x_sum_v[sb * 2u + 1u], xsc = x_sc_hf_v[sb];
-                a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
-                a1 = hvx_accum_sb64_aligned(a1, q1 + b, s1 + (sb << 6), x_lo_v + b, x_hi_v + b, xs_lo, xs_hi, xsc, v_0f);
-            }
-            HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
-            HVX_Vector ws1 = Q6_V_vand_VV(hvx_load_unaligned(s1 + (n_blk64 << 6)), v_tail_mask);
-            a0 = hvx_accum_tail4_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
-            a1 = hvx_accum_tail4_aligned(a1, q1 + tb, ws1, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
-            hvx_reduce2_qf32_store(a0, a1, &out_sub[r + 0u], &out_sub[r + 1u]);
-        }
-        if (r < n_rows) {
-            const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)r * q_stride);
-            const uint16_t *s0 = sc_sub + (size_t)r * n_groups;
-            HVX_Vector a0 = v_zero;
-            for (uint32_t sb = 0; sb < n_blk64; sb++) {
-                uint32_t b = sb << 3;
-                a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, x_sum_v[sb * 2u], x_sum_v[sb * 2u + 1u], x_sc_hf_v[sb], v_0f);
-            }
-            HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
-            a0 = hvx_accum_tail4_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
-            out_sub[r] = hvx_reduce_qf32_scalar(a0);
-        }
-        return;
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
+        HVX_Vector ws1 = Q6_V_vand_VV(hvx_load_unaligned(s1 + (n_blk64 << 6)), v_tail_mask);
+        a0 = hvx_accum_tail4_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
+        a1 = hvx_accum_tail4_aligned(a1, q1 + tb, ws1, x_lo_v + tb, x_hi_v + tb, tx_sum, tx_sc, v_0f, v_zero);
+        hvx_reduce2_qf32_store(a0, a1, &out_sub[r + 0u], &out_sub[r + 1u]);
     }
+    if (r < n_rows) {
+        const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)r * q_stride);
+        const uint16_t *s0 = sc_sub + (size_t)r * n_groups;
+        HVX_Vector a0 = v_zero;
+        for (uint32_t sb = 0; sb < n_blk64; sb++) {
+            uint32_t b = sb << 3;
+            a0 = hvx_accum_sb64_aligned(a0, q0 + b, s0 + (sb << 6), x_lo_v + b, x_hi_v + b, x_sum_v[sb * 2u], x_sum_v[sb * 2u + 1u], x_sc_hf_v[sb], v_0f);
+        }
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0 + (n_blk64 << 6)), v_tail_mask);
+        a0 = hvx_accum_tail4_aligned(a0, q0 + tb, ws0, x_lo_v + tb, x_hi_v + tb, x_sum_v[n_blk64 * 2u], x_sc_hf_v[n_blk64], v_0f, v_zero);
+        out_sub[r] = hvx_reduce_qf32_scalar(a0);
+    }
+}
+
+// Fast zero-spill 2-row VTCM leaf for cols == 1536 (Gemma 4 E2B, ZERO l2fetch!).
+__attribute__((noinline))
+static void run_q4_gemv_vtcm_1536(
+    const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
+    uint32_t n_rows, HVX_Vector v_tail_mask
+) {
+    const HVX_Vector * __restrict x_lo_v    = (const HVX_Vector *)g_ctx.x_lo;
+    const HVX_Vector * __restrict x_hi_v    = (const HVX_Vector *)g_ctx.x_hi;
+    const HVX_Vector * __restrict x_sum_v   = (const HVX_Vector *)g_ctx.x_sum_x8;
+    const HVX_Vector * __restrict x_sc_hf_v = (const HVX_Vector *)g_ctx.x_sc_hf;
+    HVX_Vector v_0f   = Q6_Vb_vsplat_R(0x0f);
+    HVX_Vector v_zero = Q6_V_vzero();
+
+    uint32_t r = 0u;
+    for (; r + 1u < n_rows; r += 2u) {
+        // Keep row 0 and row 1 live ranges separate so peak HVX reg pressure stays < 16 (ZERO stack spills!).
+        __asm__ volatile("" : "+r"(x_lo_v), "+r"(x_hi_v), "+r"(x_sum_v), "+r"(x_sc_hf_v));
+        const HVX_Vector *qv0 = (const HVX_Vector *)(qs_sub + (size_t)r * 768u);
+        const HVX_Vector *qv1 = qv0 + 6;
+        const uint16_t *s0 = sc_sub + (size_t)r * 48u;
+        const uint16_t *s1 = s0 + 48u;
+
+        HVX_Vector x_sum0 = x_sum_v[0];
+        HVX_Vector x_sum1 = x_sum_v[1];
+        HVX_Vector x_sc0  = x_sc_hf_v[0];
+
+        HVX_Vector d00 = hvx_q4_dot8_raw(qv0[0], x_lo_v[0], x_hi_v[0], v_0f);
+        HVX_Vector d01 = hvx_q4_dot8_raw(qv0[1], x_lo_v[1], x_hi_v[1], v_0f);
+        HVX_Vector d02 = hvx_q4_dot8_raw(qv0[2], x_lo_v[2], x_hi_v[2], v_0f);
+        HVX_Vector d03 = hvx_q4_dot8_raw(qv0[3], x_lo_v[3], x_hi_v[3], v_0f);
+        HVX_Vector dl0 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d00, d01, d02, d03), x_sum0);
+        HVX_Vector d04 = hvx_q4_dot8_raw(qv0[4], x_lo_v[4], x_hi_v[4], v_0f);
+        HVX_Vector d05 = hvx_q4_dot8_raw(qv0[5], x_lo_v[5], x_hi_v[5], v_0f);
+        HVX_Vector dh0 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d04, d05, v_zero, v_zero), x_sum1);
+        HVX_VectorPair eo0 = Q6_W_vdeal_VVR(dh0, dl0, -4);
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0), v_tail_mask);
+        HVX_VectorPair sc0 = Q6_Wqf32_vmpy_VhfVhf(ws0, x_sc0);
+        HVX_Vector acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo0)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc0))),
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo0)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc0)))
+        );
+
+        __asm__ volatile("" : "+v"(acc0), "+r"(qv1), "+r"(s1));
+
+        HVX_Vector d10 = hvx_q4_dot8_raw(qv1[0], x_lo_v[0], x_hi_v[0], v_0f);
+        HVX_Vector d11 = hvx_q4_dot8_raw(qv1[1], x_lo_v[1], x_hi_v[1], v_0f);
+        HVX_Vector d12 = hvx_q4_dot8_raw(qv1[2], x_lo_v[2], x_hi_v[2], v_0f);
+        HVX_Vector d13 = hvx_q4_dot8_raw(qv1[3], x_lo_v[3], x_hi_v[3], v_0f);
+        HVX_Vector dl1 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d10, d11, d12, d13), x_sum0);
+        HVX_Vector d14 = hvx_q4_dot8_raw(qv1[4], x_lo_v[4], x_hi_v[4], v_0f);
+        HVX_Vector d15 = hvx_q4_dot8_raw(qv1[5], x_lo_v[5], x_hi_v[5], v_0f);
+        HVX_Vector dh1 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d14, d15, v_zero, v_zero), x_sum1);
+        HVX_VectorPair eo1 = Q6_W_vdeal_VVR(dh1, dl1, -4);
+        HVX_Vector ws1 = Q6_V_vand_VV(hvx_load_unaligned(s1), v_tail_mask);
+        HVX_VectorPair sc1 = Q6_Wqf32_vmpy_VhfVhf(ws1, x_sc0);
+        HVX_Vector acc1 = Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo1)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc1))),
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo1)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc1)))
+        );
+
+        hvx_reduce2_qf32_store(acc0, acc1, &out_sub[r + 0u], &out_sub[r + 1u]);
+    }
+    if (r < n_rows) {
+        HVX_Vector x_sum0 = x_sum_v[0];
+        HVX_Vector x_sum1 = x_sum_v[1];
+        HVX_Vector x_sc0  = x_sc_hf_v[0];
+        const HVX_Vector *qv0 = (const HVX_Vector *)(qs_sub + (size_t)r * 768u);
+        const uint16_t *s0 = sc_sub + (size_t)r * 48u;
+        HVX_Vector d00 = hvx_q4_dot8_raw(qv0[0], x_lo_v[0], x_hi_v[0], v_0f);
+        HVX_Vector d01 = hvx_q4_dot8_raw(qv0[1], x_lo_v[1], x_hi_v[1], v_0f);
+        HVX_Vector d02 = hvx_q4_dot8_raw(qv0[2], x_lo_v[2], x_hi_v[2], v_0f);
+        HVX_Vector d03 = hvx_q4_dot8_raw(qv0[3], x_lo_v[3], x_hi_v[3], v_0f);
+        HVX_Vector dl0 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d00, d01, d02, d03), x_sum0);
+        HVX_Vector d04 = hvx_q4_dot8_raw(qv0[4], x_lo_v[4], x_hi_v[4], v_0f);
+        HVX_Vector d05 = hvx_q4_dot8_raw(qv0[5], x_lo_v[5], x_hi_v[5], v_0f);
+        HVX_Vector dh0 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d04, d05, v_zero, v_zero), x_sum1);
+        HVX_VectorPair eo0 = Q6_W_vdeal_VVR(dh0, dl0, -4);
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(s0), v_tail_mask);
+        HVX_VectorPair sc0 = Q6_Wqf32_vmpy_VhfVhf(ws0, x_sc0);
+        HVX_Vector acc0 = Q6_Vqf32_vadd_Vqf32Vqf32(
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo0)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc0))),
+            Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo0)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc0)))
+        );
+        out_sub[r] = hvx_reduce_qf32_scalar(acc0);
+    }
+}
+
+__attribute__((noinline))
+static void run_q4_gemv_vtcm_gen(
+    const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
+    uint32_t n_rows, uint32_t cols, HVX_Vector v_tail_mask
+) {
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    uint32_t n_hvx    = cols >> 8;
+    uint32_t n_blk64  = n_hvx >> 3;
+    uint32_t rem_hvx  = n_hvx & 7u;
+    const HVX_Vector * __restrict x_lo_v    = (const HVX_Vector *)g_ctx.x_lo;
+    const HVX_Vector * __restrict x_hi_v    = (const HVX_Vector *)g_ctx.x_hi;
+    const HVX_Vector * __restrict x_sc_hf_v = (const HVX_Vector *)g_ctx.x_sc_hf;
+    const HVX_Vector * __restrict x_sum_v   = (const HVX_Vector *)g_ctx.x_sum_x8;
+    HVX_Vector v_0f   = Q6_Vb_vsplat_R(0x0f);
+    HVX_Vector v_zero = Q6_V_vzero();
 
     for (uint32_t r = 0; r < n_rows; r++) {
         const uint8_t *q_row = qs_sub + (size_t)r * q_stride;
@@ -7095,6 +7434,24 @@ static void run_q4_gemv_subblock_vtcm(
             v_0f, v_zero
         );
         out_sub[r] = hvx_reduce_qf32_scalar(acc_qf32);
+    }
+}
+
+static void run_q4_gemv_subblock_vtcm(
+    const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
+    uint32_t n_rows, uint32_t cols, HVX_Vector v_tail_mask
+) {
+    uint32_t rem_hvx = (cols >> 8) & 7u;
+    if (rem_hvx == 0u) {
+        run_q4_gemv_vtcm_rem0(qs_sub, sc_sub, out_sub, n_rows, cols);
+    } else if (rem_hvx == 2u) {
+        run_q4_gemv_vtcm_rem2(qs_sub, sc_sub, out_sub, n_rows, cols, v_tail_mask);
+    } else if (rem_hvx == 4u) {
+        run_q4_gemv_vtcm_rem4(qs_sub, sc_sub, out_sub, n_rows, cols, v_tail_mask);
+    } else if (cols == 1536u) {
+        run_q4_gemv_vtcm_1536(qs_sub, sc_sub, out_sub, n_rows, v_tail_mask);
+    } else {
+        run_q4_gemv_vtcm_gen(qs_sub, sc_sub, out_sub, n_rows, cols, v_tail_mask);
     }
 }
 
@@ -7298,9 +7655,46 @@ static void run_q4_gemv_glu_quant_slice(uint32_t tid) {
     }
 }
 
-// Hardware User DMA (Q6_dmstart_A / Q6_R_dmwait) double-buffered LPDDR5X -> 8 MB VTCM Q4_G32 GEMV!
+// Fallback helper: execute Q4_G32 rows [r_start..r_end) via l2fetch safely (respecting matrix end-of-buffer!).
+static void run_q4_gemv_fallback_range(
+    const gemv_job_t *job, uint32_t r_start, uint32_t r_end,
+    HVX_Vector v_tail_mask, uint64_t *sc_pad64
+) {
+    if (r_start >= r_end) return;
+    uint32_t rows = job->rows;
+    uint32_t cols = job->cols;
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    uint32_t sc_row_bytes = n_groups << 1;
+    uint32_t rem_hvx = (cols >> 8) & 7u;
+
+    uint32_t r_fast_end = r_end;
+    if (rem_hvx > 0u && r_fast_end == rows) {
+        uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
+        uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
+        if (r_fast_end > limit) r_fast_end = (limit > r_start) ? limit : r_start;
+    }
+    if (r_fast_end > r_start) {
+        run_q4_gemv_subblock(
+            job->qs_all + (size_t)r_start * q_stride,
+            job->sc_all + (size_t)r_start * n_groups,
+            job->out + r_start,
+            r_fast_end - r_start, cols, 1u, v_tail_mask, sc_pad64
+        );
+    }
+    if (r_end > r_fast_end) {
+        run_q4_gemv_subblock(
+            job->qs_all + (size_t)r_fast_end * q_stride,
+            job->sc_all + (size_t)r_fast_end * n_groups,
+            job->out + r_fast_end,
+            r_end - r_fast_end, cols, 0u, v_tail_mask, sc_pad64
+        );
+    }
+}
+
+// Hardware User DMA (hvx_udma.inc) double-buffered LPDDR5X -> 8 MB VTCM Q4_G32 GEMV!
 // Each HVX thread ping-pongs 128 KB tiles (qs + sc chained in 1 DMA launch) straight into 318 GB/s VTCM!
-// Uses dedicated run_q4_gemv_subblock_vtcm (ZERO l2fetch on VTCM!), captures dmwait status + memory barrier!
+// Uses bounded dmpoll wait + sticky g_udma_disabled + seamless l2fetch fallback on timeout/error.
 __attribute__((noinline))
 static void run_q4_gemv_udma_slice(uint32_t tid) {
     const gemv_job_t *job = &g_ctx.job;
@@ -7318,15 +7712,20 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
     uint32_t sc_row_bytes = n_groups * 2u;
 
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
-    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes;
-    if (max_q_rows < 2u || max_s_rows < 2u) {
-        run_q4_gemv_slice(tid);
-        return;
-    }
+    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     if (tile_rows > 64u) tile_rows = 64u;
     tile_rows &= ~1u;
-    if (tile_rows < 2u) tile_rows = 2u;
+
+    if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
+        || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
+        || job->row_stride != 0u
+        || (cols & 255u) != 0u
+        || tile_rows < 2u) {
+        __atomic_fetch_or(&g_ctx.job.udma_flags, UDMA_STAT_FLAG_FALLBACK, __ATOMIC_RELAXED);
+        run_q4_gemv_slice(tid);
+        return;
+    }
 
     uint32_t rem_hvx = (cols >> 8) & 7u;
     uint32_t rem_u64 = rem_hvx << 1;
@@ -7341,56 +7740,53 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
 
     // Per-thread ping-pong VTCM buffers: 2 * 128 KB (qs in [0..96KB), sc in [96KB..128KB))
     uint8_t *slot_buf[2];
-    slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * (256u * 1024u);
-    slot_buf[1] = slot_buf[0] + (128u * 1024u);
-    udma_desc_1d_t *desc_pair[2];
-    desc_pair[0] = g_ctx.udma_desc_vtcm + (size_t)tid * 4u + 0u;
-    desc_pair[1] = g_ctx.udma_desc_vtcm + (size_t)tid * 4u + 2u;
+    slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+    udma_desc_slot_t *desc_bank[2];
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
 
-    uint32_t bypass_bit = (job->udma_mode == 1u) ? (1u << 29) : 0u;
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(job->udma_mode);
     uint32_t dm_st = 0u;
+    uint32_t sw_flags = UDMA_STAT_FLAG_USED;
 
     // Kick off first tile into slot 0
     uint32_t cur = 0u;
     uint32_t r_cur = r0;
     uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
     {
-        udma_desc_1d_t *dq = &desc_pair[0][0];
-        udma_desc_1d_t *ds = &desc_pair[0][1];
-        dq->next = (void *)ds;
-        dq->ctrl = ((take_cur * q_stride) & 0xFFFFFFu) | bypass_bit;
-        dq->src  = (void *)(job->qs_all + (size_t)r_cur * q_stride);
-        dq->dst  = (void *)(slot_buf[0]);
-        ds->next = NULL;
-        ds->ctrl = ((take_cur * sc_row_bytes) & 0xFFFFFFu) | bypass_bit;
-        ds->src  = (void *)(job->sc_all + (size_t)r_cur * n_groups);
-        ds->dst  = (void *)(slot_buf[0] + 96u * 1024u);
-        __asm__ volatile("release(%0):at" : : "r"(dq) : "memory");
-        __asm__ volatile("release(%0):at" : : "r"(ds) : "memory");
-        Q6_dmstart_A(dq);
+        udma_desc_1d_t *dq = &desc_bank[0][0].d1;
+        udma_desc_1d_t *ds = &desc_bank[0][1].d1;
+        udma_build_1d(dq, ds,   job->qs_all + (size_t)r_cur * q_stride, slot_buf[0] + 0u,          take_cur * q_stride,     ctrl_flags);
+        udma_build_1d(ds, NULL, job->sc_all + (size_t)r_cur * n_groups, slot_buf[0] + 96u * 1024u, take_cur * sc_row_bytes, ctrl_flags);
+        udma_desc_publish(dq);
+        udma_desc_publish(ds);
+        udma_start(dq);
     }
 
     while (r_cur < r1) {
-        dm_st |= (uint32_t)Q6_R_dmwait();
-        __asm__ volatile("" ::: "memory");
+        uint32_t dm_raw = 0u;
+        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+        dm_st |= dm_raw;
+        if (rc != UDMA_OK) {
+            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            run_q4_gemv_fallback_range(job, r_cur, r1, v_tail_mask, sc_pad64);
+            break;
+        }
+
         uint32_t r_next = r_cur + take_cur;
         uint32_t take_next = 0u;
         uint32_t nxt = cur ^ 1u;
         if (r_next < r1) {
             take_next = (r1 - r_next) < tile_rows ? (r1 - r_next) : tile_rows;
-            udma_desc_1d_t *dq = &desc_pair[nxt][0];
-            udma_desc_1d_t *ds = &desc_pair[nxt][1];
-            dq->next = (void *)ds;
-            dq->ctrl = ((take_next * q_stride) & 0xFFFFFFu) | bypass_bit;
-            dq->src  = (void *)(job->qs_all + (size_t)r_next * q_stride);
-            dq->dst  = (void *)(slot_buf[nxt]);
-            ds->next = NULL;
-            ds->ctrl = ((take_next * sc_row_bytes) & 0xFFFFFFu) | bypass_bit;
-            ds->src  = (void *)(job->sc_all + (size_t)r_next * n_groups);
-            ds->dst  = (void *)(slot_buf[nxt] + 96u * 1024u);
-            __asm__ volatile("release(%0):at" : : "r"(dq) : "memory");
-            __asm__ volatile("release(%0):at" : : "r"(ds) : "memory");
-            Q6_dmstart_A(dq);
+            udma_desc_1d_t *dq = &desc_bank[nxt][0].d1;
+            udma_desc_1d_t *ds = &desc_bank[nxt][1].d1;
+            udma_build_1d(dq, ds,   job->qs_all + (size_t)r_next * q_stride, slot_buf[nxt] + 0u,          take_next * q_stride,     ctrl_flags);
+            udma_build_1d(ds, NULL, job->sc_all + (size_t)r_next * n_groups, slot_buf[nxt] + 96u * 1024u, take_next * sc_row_bytes, ctrl_flags);
+            udma_desc_publish(dq);
+            udma_desc_publish(ds);
+            udma_start(dq);
         }
 
         // Compute current tile directly from 318 GB/s VTCM (ZERO l2fetch!) while next tile streams!
@@ -7403,6 +7799,166 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
         cur = nxt;
     }
     __atomic_fetch_or(&g_ctx.job.udma_status, dm_st, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&g_ctx.job.udma_flags, sw_flags, __ATOMIC_RELAXED);
+}
+
+// 4-HVX User DMA hardware probe worker (Method 20: op_udma_probe).
+// Subtest 0: 1D small + static 2-desc chain (4T x 2 x 2 KB) + safe dmwait-after-idle check
+// Subtest 1: 1D dynamic dmlink (4T x 2 x 4 KB)
+// Subtest 2: 2D strided copy (4T x 16 rows x 128 B, src_stride=256 -> dst_stride=128)
+// Subtest 3: 1D large DDR->VTCM throughput (4T x 256 KB x bw_iters; verified by op_udma_probe after timing)
+__attribute__((noinline))
+static void run_udma_probe_slice(uint32_t tid) {
+    udma_probe_job_t *pj = &g_ctx.udma_probe_job;
+    uint8_t *slot_base = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    udma_desc_slot_t *desc_base = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR;
+    uint32_t ctrl_flags = pj->ctrl_flags;
+    uint64_t timeout_ticks = pj->timeout_ticks;
+
+    if (pj->subtest == 0u) {
+        // 1D small static 2-descriptor chain: 2 x 2048 B = 4096 B per thread
+        uint32_t base_off = tid * 4096u;
+        __builtin_memset(slot_base, 0x5A, 4096u);
+        udma_desc_1d_t *d0 = &desc_base[0].d1;
+        udma_desc_1d_t *d1 = &desc_base[1].d1;
+        udma_build_1d(d0, d1,   pj->src_ddr + base_off,         slot_base,         2048u, ctrl_flags);
+        udma_build_1d(d1, NULL, pj->src_ddr + base_off + 2048u, slot_base + 2048u, 2048u, ctrl_flags);
+        udma_desc_publish(d0);
+        udma_desc_publish(d1);
+        udma_start(d0);
+
+        uint32_t st = 0u;
+        int rc = udma_wait_bounded(timeout_ticks, &st);
+        if (rc == UDMA_OK) {
+            // Engine is already confirmed IDLE by dmpoll -> safe, non-hanging check of dmwait!
+            uint32_t wst = udma_wait();
+            st |= wst;
+            if (udma_status_is_error(wst)) rc = UDMA_ERR_DM;
+        }
+        __atomic_fetch_or(&pj->dm_status_acc, st, __ATOMIC_RELAXED);
+        if (rc == UDMA_ERR_TIMEOUT) {
+            __atomic_store_n(&pj->timeout_acc, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        if (rc != UDMA_OK) {
+            __atomic_store_n(&pj->err_acc, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        uint32_t bad = 0u;
+        for (uint32_t i = 0u; i < 4096u; i++) {
+            if (slot_base[i] != udma_probe_pattern_byte(base_off + i)) {
+                if (bad == 0u) __atomic_store_n(&pj->first_bad_off, base_off + i, __ATOMIC_RELAXED);
+                bad++;
+            }
+        }
+        if (bad) __atomic_fetch_add(&pj->mismatch_acc, bad, __ATOMIC_RELAXED);
+        return;
+    }
+
+    if (pj->subtest == 1u) {
+        // 1D dynamic dmlink: 2 x 4096 B = 8192 B per thread
+        uint32_t base_off = tid * 8192u;
+        __builtin_memset(slot_base, 0xA5, 8192u);
+        udma_desc_1d_t *d0 = &desc_base[0].d1;
+        udma_desc_1d_t *d1 = &desc_base[1].d1;
+        udma_build_1d(d0, NULL, pj->src_ddr + base_off,         slot_base,         4096u, ctrl_flags);
+        udma_build_1d(d1, NULL, pj->src_ddr + base_off + 4096u, slot_base + 4096u, 4096u, ctrl_flags);
+        udma_desc_publish(d0);
+        udma_desc_publish(d1);
+        udma_start(d0);
+        udma_link(d0, d1);
+
+        uint32_t st = 0u;
+        int rc = udma_wait_bounded(timeout_ticks, &st);
+        __atomic_fetch_or(&pj->dm_status_acc, st, __ATOMIC_RELAXED);
+        if (rc == UDMA_ERR_TIMEOUT) {
+            __atomic_store_n(&pj->timeout_acc, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        if (rc != UDMA_OK) {
+            __atomic_store_n(&pj->err_acc, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        uint32_t bad = 0u;
+        for (uint32_t i = 0u; i < 8192u; i++) {
+            if (slot_base[i] != udma_probe_pattern_byte(base_off + i)) {
+                if (bad == 0u) __atomic_store_n(&pj->first_bad_off, base_off + i, __ATOMIC_RELAXED);
+                bad++;
+            }
+        }
+        if (bad) __atomic_fetch_add(&pj->mismatch_acc, bad, __ATOMIC_RELAXED);
+        return;
+    }
+
+    if (pj->subtest == 2u) {
+        // 2D strided copy: 16 rows x 128 B, src_stride=256 B -> dst_stride=128 B
+        uint32_t rows_2d = 16u;
+        uint32_t w_2d    = 128u;
+        uint32_t s_str   = 256u;
+        uint32_t d_str   = 128u;
+        uint32_t base_off = tid * (rows_2d * s_str);
+        __builtin_memset(slot_base, 0x3C, rows_2d * d_str);
+        udma_desc_2d_t *d2 = &desc_base[0].d2;
+        udma_build_2d(
+            d2, NULL,
+            pj->src_ddr + base_off, slot_base,
+            (uint16_t)w_2d, (uint16_t)rows_2d, (uint16_t)s_str, (uint16_t)d_str,
+            ctrl_flags
+        );
+        udma_desc_publish(d2);
+        udma_start(d2);
+
+        uint32_t st = 0u;
+        int rc = udma_wait_bounded(timeout_ticks, &st);
+        __atomic_fetch_or(&pj->dm_status_acc, st, __ATOMIC_RELAXED);
+        if (rc == UDMA_ERR_TIMEOUT) {
+            __atomic_store_n(&pj->timeout_acc, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        if (rc != UDMA_OK) {
+            __atomic_store_n(&pj->err_acc, 1u, __ATOMIC_RELAXED);
+            return;
+        }
+        uint32_t bad = 0u;
+        for (uint32_t r = 0u; r < rows_2d; r++) {
+            for (uint32_t c = 0u; c < w_2d; c++) {
+                uint32_t src_idx = base_off + r * s_str + c;
+                if (slot_base[r * d_str + c] != udma_probe_pattern_byte(src_idx)) {
+                    if (bad == 0u) __atomic_store_n(&pj->first_bad_off, src_idx, __ATOMIC_RELAXED);
+                    bad++;
+                }
+            }
+        }
+        if (bad) __atomic_fetch_add(&pj->mismatch_acc, bad, __ATOMIC_RELAXED);
+        return;
+    }
+
+    if (pj->subtest == 3u) {
+        // 1D large DDR->VTCM throughput: 256 KB per thread (1 MB total across 4 threads) x bw_iters
+        uint32_t chunk_len = pj->src_bytes / g_ctx.n_threads;
+        if (chunk_len > UDMA_THR_BUF_BYTES) chunk_len = UDMA_THR_BUF_BYTES;
+        chunk_len &= ~127u;
+        uint32_t base_off = tid * chunk_len;
+        udma_desc_1d_t *d0 = &desc_base[0].d1;
+
+        for (uint32_t it = 0u; it < pj->bw_iters; it++) {
+            udma_build_1d(d0, NULL, pj->src_ddr + base_off, slot_base, chunk_len, ctrl_flags);
+            udma_desc_publish(d0);
+            udma_start(d0);
+            uint32_t st = 0u;
+            int rc = udma_wait_bounded(timeout_ticks, &st);
+            __atomic_fetch_or(&pj->dm_status_acc, st, __ATOMIC_RELAXED);
+            if (rc == UDMA_ERR_TIMEOUT) {
+                __atomic_store_n(&pj->timeout_acc, 1u, __ATOMIC_RELAXED);
+                return;
+            }
+            if (rc != UDMA_OK) {
+                __atomic_store_n(&pj->err_acc, 1u, __ATOMIC_RELAXED);
+                return;
+            }
+        }
+        return;
+    }
 }
 
 // 4-HVX parallel 128B vector scatter-restore for Qwen3.5 DeltaNet speculative verify rollback (< 0.8 ms!)
@@ -7499,6 +8055,9 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_GEGLU_Q3_B:        run_quant_q3_batch_common(tid, 2u); break;
         case JOB_KIND_GEGLU_QUANT_Q3:    run_glu_quant_q3_slice(tid, 0u); break;
         case JOB_KIND_SWIGLU_QUANT_Q3:   run_glu_quant_q3_slice(tid, 1u); break;
+        case JOB_KIND_UDMA_PROBE:        run_udma_probe_slice(tid); break;
+        case JOB_KIND_Q3_G32_UDMA:       run_q3_g32_gemv_udma_slice(tid); break;
+        case JOB_KIND_Q2_G32_UDMA:       run_q2_g32_gemv_udma_slice(tid); break;
         default: break;
     }
 }
@@ -7539,6 +8098,13 @@ static inline void dispatch_current_job(void) {
     }
 }
 
+static inline uint32_t udma_runtime_ready(void) {
+    return (__atomic_load_n(&g_udma_enable, __ATOMIC_ACQUIRE) != 0u)
+        && (__atomic_load_n(&g_udma_ok, __ATOMIC_ACQUIRE) != 0u)
+        && (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u)
+        && (g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES);
+}
+
 static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, uint32_t row_stride, float *out) {
     g_ctx.job_kind = JOB_KIND_GEMV;
     g_ctx.job.qs_all = qs_all;
@@ -7548,8 +8114,42 @@ static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint
     g_ctx.job.row_stride = row_stride;
     g_ctx.job.udma_mode = 0u;
     g_ctx.job.udma_status = 0u;
+    g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = out;
     dispatch_current_job();
+}
+
+static void dispatch_q4_gemv_udma(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
+    uint32_t row_stride, float *out, uint32_t udma_mode,
+    uint32_t *out_dm_status, uint32_t *out_sw_flags
+) {
+    g_ctx.job_kind = JOB_KIND_GEMV_UDMA;
+    g_ctx.job.qs_all = qs_all;
+    g_ctx.job.sc_all = sc_all;
+    g_ctx.job.rows = rows;
+    g_ctx.job.cols = cols;
+    g_ctx.job.row_stride = row_stride;
+    g_ctx.job.udma_mode = udma_mode;
+    g_ctx.job.udma_status = 0u;
+    g_ctx.job.udma_flags = 0u;
+    g_ctx.job.out = out;
+    dispatch_current_job();
+    if (out_dm_status) *out_dm_status |= g_ctx.job.udma_status;
+    if (out_sw_flags)  *out_sw_flags  |= g_ctx.job.udma_flags;
+}
+
+// Reusable Phase B entry point: automatically selects UDMA when globally enabled, probed OK, and not tripped.
+__attribute__((unused))
+static void dispatch_q4_gemv_maybe_udma(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
+    uint32_t row_stride, float *out
+) {
+    if (udma_runtime_ready() && row_stride == 0u) {
+        dispatch_q4_gemv_udma(qs_all, sc_all, rows, cols, 0u, out, g_udma_default_mode, NULL, NULL);
+    } else {
+        dispatch_q4_gemv(qs_all, sc_all, rows, cols, row_stride, out);
+    }
 }
 
 static void dispatch_q4_gemv_glu_quant_ex(
@@ -7623,13 +8223,92 @@ static void dispatch_q3_gemv(
     uint32_t rows, uint32_t cols, float *out
 ) {
     g_ctx.job_kind = JOB_KIND_Q3_G32_GEMV;
-    g_ctx.q3g_job.lo2_all = lo2_all;
-    g_ctx.q3g_job.hi1_all = hi1_all;
-    g_ctx.q3g_job.sc_all  = sc_all;
-    g_ctx.q3g_job.rows    = rows;
-    g_ctx.q3g_job.cols    = cols;
-    g_ctx.q3g_job.out     = out;
+    g_ctx.q3g_job.lo2_all     = lo2_all;
+    g_ctx.q3g_job.hi1_all     = hi1_all;
+    g_ctx.q3g_job.sc_all      = sc_all;
+    g_ctx.q3g_job.rows        = rows;
+    g_ctx.q3g_job.cols        = cols;
+    g_ctx.q3g_job.out         = out;
+    g_ctx.q3g_job.udma_mode   = 0u;
+    g_ctx.q3g_job.udma_status = 0u;
+    g_ctx.q3g_job.udma_flags  = 0u;
     dispatch_current_job();
+}
+
+static void dispatch_q3_gemv_udma(
+    const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, float *out, uint32_t udma_mode,
+    uint32_t *out_dm_status, uint32_t *out_sw_flags
+) {
+    g_ctx.job_kind = JOB_KIND_Q3_G32_UDMA;
+    g_ctx.q3g_job.lo2_all     = lo2_all;
+    g_ctx.q3g_job.hi1_all     = hi1_all;
+    g_ctx.q3g_job.sc_all      = sc_all;
+    g_ctx.q3g_job.rows        = rows;
+    g_ctx.q3g_job.cols        = cols;
+    g_ctx.q3g_job.out         = out;
+    g_ctx.q3g_job.udma_mode   = udma_mode;
+    g_ctx.q3g_job.udma_status = 0u;
+    g_ctx.q3g_job.udma_flags  = 0u;
+    dispatch_current_job();
+    if (out_dm_status) *out_dm_status |= g_ctx.q3g_job.udma_status;
+    if (out_sw_flags)  *out_sw_flags  |= g_ctx.q3g_job.udma_flags;
+}
+
+__attribute__((unused))
+static void dispatch_q3_gemv_maybe_udma(
+    const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, float *out
+) {
+    if (udma_runtime_ready()) {
+        dispatch_q3_gemv_udma(lo2_all, hi1_all, sc_all, rows, cols, out, g_udma_default_mode, NULL, NULL);
+    } else {
+        dispatch_q3_gemv(lo2_all, hi1_all, sc_all, rows, cols, out);
+    }
+}
+
+static void dispatch_q2_g32_gemv(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, float *out
+) {
+    g_ctx.job_kind = JOB_KIND_Q2_G32_GEMV;
+    g_ctx.q2g_job.qs_all      = qs_all;
+    g_ctx.q2g_job.sc_all      = sc_all;
+    g_ctx.q2g_job.rows        = rows;
+    g_ctx.q2g_job.cols        = cols;
+    g_ctx.q2g_job.out         = out;
+    g_ctx.q2g_job.udma_mode   = 0u;
+    g_ctx.q2g_job.udma_status = 0u;
+    g_ctx.q2g_job.udma_flags  = 0u;
+    dispatch_current_job();
+}
+
+static void dispatch_q2_g32_gemv_udma(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
+    float *out, uint32_t udma_mode, uint32_t *out_dm_status, uint32_t *out_sw_flags
+) {
+    g_ctx.job_kind = JOB_KIND_Q2_G32_UDMA;
+    g_ctx.q2g_job.qs_all      = qs_all;
+    g_ctx.q2g_job.sc_all      = sc_all;
+    g_ctx.q2g_job.rows        = rows;
+    g_ctx.q2g_job.cols        = cols;
+    g_ctx.q2g_job.out         = out;
+    g_ctx.q2g_job.udma_mode   = udma_mode;
+    g_ctx.q2g_job.udma_status = 0u;
+    g_ctx.q2g_job.udma_flags  = 0u;
+    dispatch_current_job();
+    if (out_dm_status) *out_dm_status |= g_ctx.q2g_job.udma_status;
+    if (out_sw_flags)  *out_sw_flags  |= g_ctx.q2g_job.udma_flags;
+}
+
+__attribute__((unused))
+static void dispatch_q2_g32_gemv_maybe_udma(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, float *out
+) {
+    if (udma_runtime_ready()) {
+        dispatch_q2_g32_gemv_udma(qs_all, sc_all, rows, cols, out, g_udma_default_mode, NULL, NULL);
+    } else {
+        dispatch_q2_g32_gemv(qs_all, sc_all, rows, cols, out);
+    }
 }
 
 static void dispatch_q3_gemv_glu_quant(
@@ -7993,7 +8672,8 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         req_vtcm = 4u * 1024u * 1024u;
         vtcm = HAP_request_VTCM(req_vtcm, 0);
     }
-    if (!vtcm) {
+    if (!vtcm || req_vtcm < VTCM_TOTAL_USED_BYTES) {
+        if (vtcm && HAP_release_VTCM) HAP_release_VTCM(vtcm);
         out[0] = 1;
         return 0;
     }
@@ -8002,7 +8682,7 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     g_ctx.vtcm_bytes = req_vtcm;
 
     uint8_t *base = (uint8_t *)vtcm;
-    g_ctx.f16_lut  = (float *)(base + 0);
+    g_ctx.f16_lut  = (float *)(base + VTCM_F16_LUT_OFF);
     // Keep ping-pong quantization banks in L1D/L2-cached SRAM (2 * 24 KB total, 100% L1/L2 resident)
     // so fused GEMV+GLU+Quant writes into bank (1 - cur) with zero data races!
     g_ctx.act_bank = 0u;
@@ -8016,16 +8696,15 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     g_ctx.x_q3_sc_hf  = g_x_q3_sc_hf[0];
     g_ctx.x_q3_sum_x7 = g_x_q3_sum_x7[0];
     for (uint32_t t = 0; t < MAX_WORKERS; t++) {
-        g_ctx.thr_out_v[t] = (float *)(base + 304u * 1024u + t * 128u);
+        g_ctx.thr_out_v[t] = (float *)(base + VTCM_THR_OUT_OFF + t * 128u);
     }
-    // 32-token batched prefill activations in 8 MB VTCM (318 GB/s SRAM, interleaved [lo, hi],
-    // bank-staggered odd stride 129*128B = 16512B -> 32 * 16512 = 516 KB @ +320 KB, ends at +836 KB).
-    g_ctx.xb_lohi_vtcm = (int8_t *)(base + 320u * 1024u);
-    // UDMA descriptors @ +896 KB (4 threads * 4 descriptors * 32B) and double-buffered 128 KB tiles @ +1024 KB (1 MB total)
-    g_ctx.udma_desc_vtcm = (udma_desc_1d_t *)(base + 896u * 1024u);
-    g_ctx.udma_buf_vtcm  = (uint8_t *)(base + 1024u * 1024u);
-    // 32-token batched Q3_G32 prefill activations in VTCM @ +2048 KB (516 KB, ends at +2564 KB, safe even in 4 MB VTCM!)
-    g_ctx.xb_q3_vtcm = (int8_t *)(base + 2048u * 1024u);
+    // 32-token batched prefill activations in VTCM (+320 KB .. +836 KB, 516 KB)
+    g_ctx.xb_lohi_vtcm = (int8_t *)(base + VTCM_XB_LOHI_OFF);
+    // UDMA descriptors @ +896 KB (4 thr * 16 slots * 32B = 2 KB) and ping-pong tiles @ +1024 KB (1024 KB)
+    g_ctx.udma_desc_vtcm = (udma_desc_slot_t *)(base + VTCM_UDMA_DESC_OFF);
+    g_ctx.udma_buf_vtcm  = (uint8_t *)(base + VTCM_UDMA_BUF_OFF);
+    // 32-token batched Q3_G32 prefill activations in VTCM @ +2048 KB (516 KB, total VTCM used = 2564 KB)
+    g_ctx.xb_q3_vtcm = (int8_t *)(base + VTCM_XB_Q3_OFF);
 
     for (uint32_t h = 0; h < 65536u; h++) {
         g_ctx.f16_lut[h] = f16_bits_to_f32((uint16_t)h);
@@ -8070,22 +8749,16 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
 
     uint32_t udma_status_acc = 0u;
+    uint32_t udma_flags_acc  = 0u;
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
     for (uint32_t it = 0; it < iters; it++) {
         dispatch_quant_act(x, cols);
-        if (udma_mode != 0u && g_ctx.vtcm_bytes >= 2u * 1024u * 1024u) {
-            g_ctx.job_kind = JOB_KIND_GEMV_UDMA;
-            g_ctx.job.qs_all = mat;
-            g_ctx.job.sc_all = (const uint16_t *)(mat + sc_off);
-            g_ctx.job.rows = rows;
-            g_ctx.job.cols = cols;
-            g_ctx.job.row_stride = 0u;
-            g_ctx.job.udma_mode = udma_mode;
-            g_ctx.job.udma_status = 0u;
-            g_ctx.job.out = y;
-            dispatch_current_job();
-            udma_status_acc |= g_ctx.job.udma_status;
+        if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
+            dispatch_q4_gemv_udma(
+                mat, (const uint16_t *)(mat + sc_off), rows, cols, 0u, y,
+                udma_mode, &udma_status_acc, &udma_flags_acc
+            );
         } else {
             dispatch_q4_gemv(mat, (const uint16_t *)(mat + sc_off), rows, cols, 0, y);
         }
@@ -8099,7 +8772,7 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
     stats[2] = mat_bytes * (uint64_t)iters;
-    stats[3] = udma_status_acc;
+    stats[3] = udma_pack_stats(udma_status_acc, udma_flags_acc);
     return 0;
 }
 
@@ -9423,46 +10096,61 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 // Method 11: Sub-4-bit Symmetric 2.5 bpw Q2_G32 GEMV on 4-HVX (44.4% less DRAM than Q4_G32!)
 // in[0]: dummy (if dsp_va != 0) or weight_buf
 // in[1]: x[cols] f32
-// in[2]: uint32_t[4] { rows, cols, sc_off, dsp_va }
+// in[2]: uint32_t[4..6] { rows, cols, sc_off, dsp_va, [iters], [udma_mode] }
 // out[0]: y[rows] f32
-// out[1]: uint64_t[4] stats
+// out[1]: uint64_t[4] stats:
+//   legacy (in[2] < 20B): { cycles, utimer_ticks, rows, cols }
+//   extended (in[2] >= 20B): { cycles, utimer_ticks, mat_bytes * iters, udma_packed_stats }
 static int op_q2_g32_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
+    if (pra[2].buf.nLen < 16u || pra[n_in + 1].buf.nLen < 32u) return -2;
     const uint32_t *params = (const uint32_t *)pra[2].buf.pv;
-    uint32_t rows = params[0];
-    uint32_t cols = params[1];
-    uint32_t sc_off = params[2];
-    uint32_t dsp_va = params[3];
-    if (cols > 8192u || (cols & 511u) != 0u) return -2;
+    uint32_t rows      = params[0];
+    uint32_t cols      = params[1];
+    uint32_t sc_off    = params[2];
+    uint32_t dsp_va    = params[3];
+    uint32_t extended  = (pra[2].buf.nLen >= 20u) ? 1u : 0u;
+    uint32_t iters     = (extended && params[4] > 0u) ? params[4] : 1u;
+    uint32_t udma_mode = (pra[2].buf.nLen >= 24u) ? params[5] : 0u;
+    if (rows == 0u || cols < 512u || cols > 12288u || (cols & 511u) != 0u) return -2;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
     const float *x = (const float *)pra[1].buf.pv;
     float *y = (float *)pra[n_in].buf.pv;
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
 
-    quantize_act_q2g32(x, cols, g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3], g_x_q2g_sc_hf, g_x_q2g_sum_x3);
-
     int locked = 0;
     if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    uint32_t udma_status_acc = 0u;
+    uint32_t udma_flags_acc  = 0u;
+
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
-
-    g_ctx.job_kind = JOB_KIND_Q2_G32_GEMV;
-    g_ctx.q2g_job.qs_all = w_base;
-    g_ctx.q2g_job.sc_all = (const uint16_t *)(w_base + sc_off);
-    g_ctx.q2g_job.rows = rows;
-    g_ctx.q2g_job.cols = cols;
-    g_ctx.q2g_job.out = y;
-    dispatch_current_job();
-
+    for (uint32_t it = 0u; it < iters; it++) {
+        quantize_act_q2g32(x, cols, g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3], g_x_q2g_sc_hf, g_x_q2g_sum_x3);
+        if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
+            dispatch_q2_g32_gemv_udma(
+                w_base, (const uint16_t *)(w_base + sc_off), rows, cols, y,
+                udma_mode, &udma_status_acc, &udma_flags_acc
+            );
+        } else {
+            dispatch_q2_g32_gemv(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, y);
+        }
+    }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
     if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
 
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
-    stats[2] = rows;
-    stats[3] = cols;
+    if (extended) {
+        uint64_t mat_bytes = (uint64_t)rows * (uint64_t)((cols >> 2) + ((cols >> 5) << 1));
+        stats[2] = mat_bytes * (uint64_t)iters;
+        stats[3] = udma_pack_stats(udma_status_acc, udma_flags_acc);
+    } else {
+        stats[2] = rows;
+        stats[3] = cols;
+    }
     return 0;
 }
 
@@ -10150,20 +10838,21 @@ static int op_qwen35_restore_deltanet_snap(remote_arg *pra, uint32_t n_in, uint3
 // Method 19: Pure-HVX Q3_G32 GEMV (batch == 1) & Batched GEMM (batch = 2..32) Oracle & Benchmark!
 // in[0]: mat_buf (or 4B dummy if dsp_va != 0)
 // in[1]: x[batch * cols] f32
-// in[2]: uint32_t[7] { rows, cols, hi1_off, sc_off, batch, iters, dsp_va }
+// in[2]: uint32_t[7..8] { rows, cols, hi1_off, sc_off, batch, iters, dsp_va, [udma_mode] }
 // out[0]: y[batch * rows] f32
-// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, batch }
+// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, (udma_mode && batch==1) ? udma_packed_stats : batch }
 static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     if (pra[2].buf.nLen < 16u || pra[n_in + 1].buf.nLen < 32u) return -2;
     const uint32_t *p = (const uint32_t *)pra[2].buf.pv;
-    uint32_t rows    = p[0];
-    uint32_t cols    = p[1];
-    uint32_t hi1_off = p[2];
-    uint32_t sc_off  = p[3];
-    uint32_t batch   = (pra[2].buf.nLen >= 20u && p[4] > 0u) ? p[4] : 1u;
-    uint32_t iters   = (pra[2].buf.nLen >= 24u && p[5] > 0u) ? p[5] : 1u;
-    uint32_t dsp_va  = (pra[2].buf.nLen >= 28u) ? p[6] : 0u;
+    uint32_t rows      = p[0];
+    uint32_t cols      = p[1];
+    uint32_t hi1_off   = p[2];
+    uint32_t sc_off    = p[3];
+    uint32_t batch     = (pra[2].buf.nLen >= 20u && p[4] > 0u) ? p[4] : 1u;
+    uint32_t iters     = (pra[2].buf.nLen >= 24u && p[5] > 0u) ? p[5] : 1u;
+    uint32_t dsp_va    = (pra[2].buf.nLen >= 28u) ? p[6] : 0u;
+    uint32_t udma_mode = (pra[2].buf.nLen >= 32u) ? p[7] : 0u;
     if (rows == 0u || cols < 512u || cols > 16384u || (cols & 511u) != 0u || batch > MAX_PREFILL_B) return -3;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
@@ -10174,12 +10863,21 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     int locked = 0;
     if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
 
+    uint32_t udma_status_acc = 0u;
+    uint32_t udma_flags_acc  = 0u;
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
     for (uint32_t it = 0; it < iters; it++) {
         if (batch == 1u) {
             dispatch_quant_q3_act(x, cols);
-            dispatch_q3_gemv(w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off), rows, cols, y);
+            if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
+                dispatch_q3_gemv_udma(
+                    w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off),
+                    rows, cols, y, udma_mode, &udma_status_acc, &udma_flags_acc
+                );
+            } else {
+                dispatch_q3_gemv(w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off), rows, cols, y);
+            }
         } else {
             dispatch_quant_q3_xb(x, batch, cols);
             dispatch_q3_gemm_b(w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y);
@@ -10194,7 +10892,220 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
     stats[2] = mat_bytes * (uint64_t)iters;
-    stats[3] = batch;
+    stats[3] = (udma_mode != 0u && batch == 1u)
+        ? udma_pack_stats(udma_status_acc, udma_flags_acc)
+        : (uint64_t)batch;
+    return 0;
+}
+
+// Method 20: Hardware User-DMA (uDMA) Self-Test & DDR->VTCM Bandwidth Probe (4-HVX, bounded polling!)
+// in[0]: src_ddr (>= 1 MB rpcmem buffer filled with udma_probe_pattern_byte(idx))
+// in[1]: uint32_t[4] { flags, timeout_ms, bw_iters, reserved }
+//        flags: bit 0 = src_bypass (default 1 when nLen < 4), bit 1 = run_2d, bit 2 = run_dmlink, bit 3 = clear g_udma_disabled
+// out[0]: udma_probe_report_t (320 bytes = 40 x uint64_t)
+static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 2 || n_out < 1) return -1;
+    if (pra[0].buf.nLen < (64u * 1024u) || pra[n_in].buf.nLen < sizeof(udma_probe_report_t)) return -2;
+
+    const uint8_t *src_ddr = (const uint8_t *)pra[0].buf.pv;
+    uint32_t src_bytes = pra[0].buf.nLen;
+    uint32_t flags      = (pra[1].buf.nLen >= 4u)  ? ((const uint32_t *)pra[1].buf.pv)[0] : 0x7u;
+    uint32_t timeout_ms = (pra[1].buf.nLen >= 8u)  ? ((const uint32_t *)pra[1].buf.pv)[1] : 0u;
+    uint32_t bw_iters   = (pra[1].buf.nLen >= 12u) ? ((const uint32_t *)pra[1].buf.pv)[2] : 0u;
+    if (timeout_ms == 0u) timeout_ms = UDMA_DEFAULT_TIMEOUT_MS;
+    if (bw_iters == 0u)   bw_iters   = 16u;
+    if (flags & (1u << 3)) {
+        __atomic_store_n(&g_udma_disabled, 0u, __ATOMIC_RELEASE);
+    }
+
+    udma_probe_report_t *rep = (udma_probe_report_t *)pra[n_in].buf.pv;
+    __builtin_memset(rep, 0, sizeof(*rep));
+    rep->version    = 1u;
+    rep->n_threads  = g_ctx.n_threads;
+    rep->vtcm_bytes = g_ctx.vtcm_bytes;
+    rep->src_bypass = (flags & 1u) ? 1u : 0u;
+
+    if (g_ctx.vtcm_bytes < VTCM_TOTAL_USED_BYTES || __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u) {
+        rep->g_udma_ok_val  = __atomic_load_n(&g_udma_ok, __ATOMIC_ACQUIRE);
+        rep->g_udma_dis_val = __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE);
+        return 0;
+    }
+
+    uint32_t ctrl_flags = (flags & 1u) ? UDMA_CTRL_SRC_BYPASS : 0u;
+    uint64_t timeout_ticks = (uint64_t)timeout_ms * UDMA_UTIMER_TICKS_PER_MS;
+    uint32_t run_2d     = (flags & (1u << 1)) ? 1u : 0u;
+    uint32_t run_dmlink = (flags & (1u << 2)) ? 1u : 0u;
+
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t fatal_trip = 0u;
+
+    // Subtest 0: 1D small + static 2-desc chain + dmwait-after-idle (4T x 4 KB)
+    {
+        udma_probe_job_t *pj = &g_ctx.udma_probe_job;
+        __builtin_memset(pj, 0, sizeof(*pj));
+        pj->src_ddr       = src_ddr;
+        pj->src_bytes     = src_bytes;
+        pj->subtest       = 0u;
+        pj->ctrl_flags    = ctrl_flags;
+        pj->bw_iters      = 1u;
+        pj->timeout_ticks = timeout_ticks;
+        g_ctx.job_kind    = JOB_KIND_UDMA_PROBE;
+
+        uint64_t c0 = read_upcycle();
+        uint64_t t0 = read_utimer();
+        dispatch_current_job();
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+
+        udma_probe_test_t *tr = &rep->tests[0];
+        tr->dm_status      = pj->dm_status_acc;
+        tr->timeout_flag   = pj->timeout_acc;
+        tr->bytes          = (uint64_t)nt * 4096ULL;
+        tr->cycles         = c1 - c0;
+        tr->utimer_ticks   = t1 - t0;
+        tr->mismatch_count = pj->mismatch_acc;
+        tr->first_bad_off  = pj->first_bad_off;
+        tr->pass = (pj->timeout_acc == 0u && pj->err_acc == 0u && pj->mismatch_acc == 0u) ? 1u : 0u;
+        if (pj->timeout_acc != 0u || pj->err_acc != 0u) {
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            fatal_trip = 1u;
+        }
+    }
+
+    // Subtest 1: 1D dynamic dmlink (4T x 8 KB)
+    if (!fatal_trip && run_dmlink && src_bytes >= nt * 8192u) {
+        udma_probe_job_t *pj = &g_ctx.udma_probe_job;
+        __builtin_memset(pj, 0, sizeof(*pj));
+        pj->src_ddr       = src_ddr;
+        pj->src_bytes     = src_bytes;
+        pj->subtest       = 1u;
+        pj->ctrl_flags    = ctrl_flags;
+        pj->bw_iters      = 1u;
+        pj->timeout_ticks = timeout_ticks;
+        g_ctx.job_kind    = JOB_KIND_UDMA_PROBE;
+
+        uint64_t c0 = read_upcycle();
+        uint64_t t0 = read_utimer();
+        dispatch_current_job();
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+
+        udma_probe_test_t *tr = &rep->tests[1];
+        tr->dm_status      = pj->dm_status_acc;
+        tr->timeout_flag   = pj->timeout_acc;
+        tr->bytes          = (uint64_t)nt * 8192ULL;
+        tr->cycles         = c1 - c0;
+        tr->utimer_ticks   = t1 - t0;
+        tr->mismatch_count = pj->mismatch_acc;
+        tr->first_bad_off  = pj->first_bad_off;
+        tr->pass = (pj->timeout_acc == 0u && pj->err_acc == 0u && pj->mismatch_acc == 0u) ? 1u : 0u;
+        if (pj->timeout_acc != 0u || pj->err_acc != 0u) {
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            fatal_trip = 1u;
+        }
+    }
+
+    // Subtest 2: 2D strided copy (4T x 16 rows x 128 B, src_stride=256 -> dst_stride=128)
+    if (!fatal_trip && run_2d && src_bytes >= nt * 4096u) {
+        udma_probe_job_t *pj = &g_ctx.udma_probe_job;
+        __builtin_memset(pj, 0, sizeof(*pj));
+        pj->src_ddr       = src_ddr;
+        pj->src_bytes     = src_bytes;
+        pj->subtest       = 2u;
+        pj->ctrl_flags    = ctrl_flags;
+        pj->bw_iters      = 1u;
+        pj->timeout_ticks = timeout_ticks;
+        g_ctx.job_kind    = JOB_KIND_UDMA_PROBE;
+
+        uint64_t c0 = read_upcycle();
+        uint64_t t0 = read_utimer();
+        dispatch_current_job();
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+
+        udma_probe_test_t *tr = &rep->tests[2];
+        tr->dm_status      = pj->dm_status_acc;
+        tr->timeout_flag   = pj->timeout_acc;
+        tr->bytes          = (uint64_t)nt * 2048ULL;
+        tr->cycles         = c1 - c0;
+        tr->utimer_ticks   = t1 - t0;
+        tr->mismatch_count = pj->mismatch_acc;
+        tr->first_bad_off  = pj->first_bad_off;
+        tr->pass = (pj->timeout_acc == 0u && pj->err_acc == 0u && pj->mismatch_acc == 0u) ? 1u : 0u;
+        if (pj->timeout_acc != 0u || pj->err_acc != 0u) {
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            fatal_trip = 1u;
+        }
+    }
+
+    // Subtest 3: 1D large DDR->VTCM throughput (~1 MB across 4 threads x bw_iters) + full byte verification
+    if (!fatal_trip) {
+        uint32_t chunk_len = src_bytes / nt;
+        if (chunk_len > UDMA_THR_BUF_BYTES) chunk_len = UDMA_THR_BUF_BYTES;
+        chunk_len &= ~127u;
+
+        // Pre-poison VTCM destination outside the timed window so verification is 100% honest
+        for (uint32_t t = 0u; t < nt; t++) {
+            __builtin_memset(g_ctx.udma_buf_vtcm + (size_t)t * UDMA_THR_BUF_BYTES, 0x5A, chunk_len);
+        }
+
+        udma_probe_job_t *pj = &g_ctx.udma_probe_job;
+        __builtin_memset(pj, 0, sizeof(*pj));
+        pj->src_ddr       = src_ddr;
+        pj->src_bytes     = src_bytes;
+        pj->subtest       = 3u;
+        pj->ctrl_flags    = ctrl_flags;
+        pj->bw_iters      = bw_iters;
+        pj->timeout_ticks = timeout_ticks;
+        g_ctx.job_kind    = JOB_KIND_UDMA_PROBE;
+
+        uint64_t c0 = read_upcycle();
+        uint64_t t0 = read_utimer();
+        dispatch_current_job();
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+
+        uint64_t bad = 0u;
+        uint64_t first_bad = 0u;
+        if (pj->timeout_acc == 0u && pj->err_acc == 0u) {
+            for (uint32_t t = 0u; t < nt; t++) {
+                const uint8_t *dst_t = g_ctx.udma_buf_vtcm + (size_t)t * UDMA_THR_BUF_BYTES;
+                uint32_t base_off = t * chunk_len;
+                for (uint32_t i = 0u; i < chunk_len; i++) {
+                    if (dst_t[i] != udma_probe_pattern_byte(base_off + i)) {
+                        if (bad == 0u) first_bad = (uint64_t)(base_off + i);
+                        bad++;
+                    }
+                }
+            }
+        } else {
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+        }
+
+        udma_probe_test_t *tr = &rep->tests[3];
+        tr->dm_status      = pj->dm_status_acc;
+        tr->timeout_flag   = pj->timeout_acc;
+        tr->bytes          = (uint64_t)nt * (uint64_t)chunk_len * (uint64_t)bw_iters;
+        tr->cycles         = c1 - c0;
+        tr->utimer_ticks   = t1 - t0;
+        tr->mismatch_count = bad;
+        tr->first_bad_off  = first_bad;
+        tr->pass = (pj->timeout_acc == 0u && pj->err_acc == 0u && bad == 0u && chunk_len > 0u) ? 1u : 0u;
+    }
+
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+
+    // Mark DSP-side g_udma_ok if the core 1D chained + 1 MB throughput checks passed without tripping g_udma_disabled.
+    uint32_t ok = (rep->tests[0].pass == 1u && rep->tests[3].pass == 1u
+                   && __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) == 0u) ? 1u : 0u;
+    __atomic_store_n(&g_udma_ok, ok, __ATOMIC_RELEASE);
+
+    rep->overall_pass   = ok;
+    rep->g_udma_ok_val  = __atomic_load_n(&g_udma_ok, __ATOMIC_ACQUIRE);
+    rep->g_udma_dis_val = __atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE);
     return 0;
 }
 
@@ -10249,6 +11160,7 @@ int aegon_dsp_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
         case 17: return op_attn_fp16_bench(pra, n_in, n_out);
         case 18: return op_qwen35_restore_deltanet_snap(pra, n_in, n_out);
         case 19: return op_q3_g32_bench(pra, n_in, n_out);
+        case 20: return op_udma_probe(pra, n_in, n_out);
         default: return -99;
     }
 }
