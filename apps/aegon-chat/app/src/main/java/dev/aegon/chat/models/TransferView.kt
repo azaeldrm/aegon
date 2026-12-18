@@ -11,6 +11,27 @@ enum class TransferOrigin {
   EXISTING,
 }
 
+/** What asking for a download should do when a file with its name may already be on the device. */
+enum class DownloadStart {
+  DOWNLOAD,
+
+  /** The same model is already here, not optimized: use it instead of fetching it again. */
+  OPTIMIZE_EXISTING,
+
+  /** Some other model has this file name. Downloading would replace it. */
+  NAME_TAKEN,
+  ;
+
+  companion object {
+    fun of(spec: DownloadSpec, targetExists: Boolean, unfinishedSourceName: String?): DownloadStart = when {
+      !targetExists -> DOWNLOAD
+      spec.fileName == unfinishedSourceName || ModelCatalog.byUrl(spec.url)?.fileName == spec.fileName ->
+        OPTIMIZE_EXISTING
+      else -> NAME_TAKEN
+    }
+  }
+}
+
 enum class TransferStatus { RUNNING, PAUSED, FAILED }
 
 /**

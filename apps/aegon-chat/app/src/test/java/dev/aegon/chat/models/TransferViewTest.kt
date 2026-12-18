@@ -2,6 +2,7 @@ package dev.aegon.chat.models
 
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.engine.PackProfile
+import dev.aegon.chat.ui.SampleData
 import dev.aegon.chat.engine.PackProgress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -103,13 +104,31 @@ class TransferViewTest {
     val pending = PendingDownload(preset.url, preset.fileName, 10, 100)
     val state = ModelManagerUiState(
       pendingDownloads = listOf(pending),
-      errorMessage = "Connection closed early.",
+      transferError = "Connection closed early.",
       failedSpec = preset.toDownloadSpec(),
       failedCanResume = true,
     )
     assertEquals(TransferStatus.FAILED, state.transfer?.status)
     assertTrue(state.pausedDownloads.isEmpty())
-    assertEquals(listOf(pending), state.copy(errorMessage = null, failedSpec = null).pausedDownloads)
+    assertEquals(listOf(pending), state.copy(transferError = null, failedSpec = null).pausedDownloads)
+  }
+
+  @Test
+  fun anInstalledModelIsNeverReplacedByADownload() {
+    val spec = preset.toDownloadSpec()
+    val link = spec.copy(url = "https://example.com/${spec.fileName}")
+    assertEquals(DownloadStart.DOWNLOAD, DownloadStart.of(spec, targetExists = false, unfinishedSourceName = null))
+    assertEquals(DownloadStart.OPTIMIZE_EXISTING, DownloadStart.of(spec, targetExists = true, unfinishedSourceName = null))
+    assertEquals(DownloadStart.NAME_TAKEN, DownloadStart.of(link, targetExists = true, unfinishedSourceName = null))
+    assertEquals(DownloadStart.OPTIMIZE_EXISTING, DownloadStart.of(link, true, unfinishedSourceName = link.fileName))
+  }
+
+  @Test
+  fun aDownloadThatNeedsNoOptimizingIsListedWhenItFinishes() {
+    val model = SampleData.qwen
+    val state = ModelManagerUiState(activeTransfer = optimize(0f).copy(sourceFileName = model.file.name))
+    assertTrue(state.finishedModels(listOf(model)).isEmpty())
+    assertEquals(listOf(model), state.finishedModels(listOf(model), justFinished = model.file.name))
   }
 
   @Test

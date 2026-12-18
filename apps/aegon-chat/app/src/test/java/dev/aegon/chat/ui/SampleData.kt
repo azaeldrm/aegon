@@ -136,7 +136,7 @@ internal object SampleData {
     ),
   )
   val optimizeFailed = noModels.copy(
-    errorMessage = "Not enough free storage to optimize this model (need 1.36 GB, 0.80 GB available).",
+    transferError = "Not enough free storage to optimize this model (need 1.36 GB, 0.80 GB available).",
     failedSource = File("/data/models/${ModelCatalog.QWEN_35_2B.fileName}"),
   )
   val justReady = noModels.copy(installed = listOf(qwen), activeModel = qwen, recentlyInstalledModelId = qwen.id)

@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -106,6 +107,12 @@ private val SAMPLE_PROMPTS = listOf(
 private const val CHAT_BOTTOM_ANCHOR_KEY = "chat_bottom_anchor"
 private val BOTTOM_FOLLOW_THRESHOLD_DP = 48.dp
 
+/** Kept with the list position, so coming back to the chat does not jump to the newest message. */
+private val FollowStateSaver = listSaver<ScrollFollowState, Boolean>(
+  save = { listOf(it.isFollowing, it.isAtBottom, it.hasUnreadBelow) },
+  restore = { ScrollFollowState(it[0], it[1], it[2]) },
+)
+
 /**
  * The chat tab. [noModelContent] replaces the conversation while nothing is installed; it is null
  * when a model is ready or the first scan of the device has not finished yet.
@@ -131,9 +138,9 @@ fun ChatScreen(
   val scope = rememberCoroutineScope()
   val bottomThresholdPx = with(LocalDensity.current) { BOTTOM_FOLLOW_THRESHOLD_DP.roundToPx() }
 
-  var followState by remember { mutableStateOf(ScrollFollowState()) }
+  var followState by rememberSaveable(stateSaver = FollowStateSaver) { mutableStateOf(ScrollFollowState()) }
   var isProgrammaticScroll by remember { mutableStateOf(false) }
-  var lastUserScrollUp by remember { mutableStateOf(false) }
+  var lastUserScrollUp by rememberSaveable { mutableStateOf(false) }
   var prevMessageCount by remember { mutableIntStateOf(messages.size) }
 
   fun currentDistanceToBottomPx(): Int {
@@ -623,7 +630,7 @@ private fun AssistantMessageRow(
         StateText(UserText.plain(message.error), colors.err, style = AegonType.monoValue)
       }
 
-      if (!message.isStreaming && (message.content.isNotEmpty() || message.error != null)) {
+      if (!message.isStreaming) {
         AnswerFooter(message = message, onRegenerate = onRegenerate)
       }
     }

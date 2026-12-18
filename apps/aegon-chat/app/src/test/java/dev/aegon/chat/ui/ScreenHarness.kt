@@ -87,6 +87,19 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
     }
   }
 
+  /** Runs [actions] on live [content], for tests that tap and type. */
+  fun interact(content: @Composable () -> Unit, actions: () -> Unit) {
+    shadowOf(ApplicationProvider.getApplicationContext<Application>().packageManager)
+      .addActivityIfNotPresent(ComponentName(ApplicationProvider.getApplicationContext(), ComponentActivity::class.java))
+    RuntimeEnvironment.setQualifiers("w411dp-h891dp-xhdpi")
+    RuntimeEnvironment.setFontScale(1f)
+    rule.mainClock.autoAdvance = true
+    ActivityScenario.launch(ComponentActivity::class.java).use { scenario ->
+      scenario.onActivity { it.setContent { AegonTheme(darkTheme = true, reducedMotion = true) { content() } } }
+      actions()
+    }
+  }
+
   fun assertClean() = assertTrue(problems.joinToString("\n", prefix = "Layout problems:\n"), problems.isEmpty())
 
   private fun dispatchInsets(view: View, look: Look) {

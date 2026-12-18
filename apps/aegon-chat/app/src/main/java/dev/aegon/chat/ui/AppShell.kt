@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.windowInsetsBottomHeight
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.Layout
 import dev.aegon.chat.R
@@ -39,10 +40,12 @@ fun AppShell(
   tab: AppTab,
   onTabChange: (AppTab) -> Unit,
   modifier: Modifier = Modifier,
-  content: @Composable () -> Unit,
+  content: @Composable (AppTab) -> Unit,
 ) {
   val bg = Aegon.colors.bg
   val ime = WindowInsets.ime
+  // Only one tab is composed at a time; this keeps the typed message and scroll position of the others.
+  val tabStates = rememberSaveableStateHolder()
   Layout(
     contents = listOf(
       {
@@ -51,7 +54,7 @@ fun AppShell(
           Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.navigationBars))
         }
       },
-      { Box(Modifier.statusBarsPadding()) { content() } },
+      { Box(Modifier.statusBarsPadding()) { tabStates.SaveableStateProvider(tab) { content(tab) } } },
     ),
     modifier = modifier
       .fillMaxSize()

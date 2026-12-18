@@ -230,7 +230,7 @@ private fun LazyListScope.activity(
       )
     }
   }
-  if (transfer == null && state.errorMessage != null) {
+  if (state.errorMessage != null) {
     item(key = "error") { NoticeRow(state.errorMessage, Aegon.colors.err, actions.onDismissNotice) }
   }
   if (state.statusBanner != null) {
@@ -321,6 +321,7 @@ private fun LazyListScope.installed(
       model = model,
       isActive = model.id == state.activeModel?.id,
       canOptimize = !state.isTransferActive,
+      canDelete = !state.isBeingPrepared(model.id),
       onMakeActive = { actions.onSelectModel(model.id) },
       onOptimize = { actions.onOptimizeModel(model) },
       onDelete = { onDelete(model) },
@@ -384,6 +385,7 @@ private fun InstalledCard(
   model: InstalledModel,
   isActive: Boolean,
   canOptimize: Boolean,
+  canDelete: Boolean,
   onMakeActive: () -> Unit,
   onOptimize: () -> Unit,
   onDelete: () -> Unit,
@@ -413,7 +415,7 @@ private fun InstalledCard(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
     ) {
-      AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true)
+      AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true, enabled = canDelete)
       if (!model.isOptimized && !splitInParts) {
         AegonButton("Optimize", onOptimize, small = true, enabled = canOptimize, icon = R.drawable.ic_speed)
       }
@@ -478,6 +480,7 @@ private fun LazyListScope.browse(
   val all = browseEntries(device, profile)
   val shown = all.filter { it.matches(query) && (!onlyFitting || it.fits) }
   items(shown, key = { it.preset.id }) { entry ->
+    val original = state.installed.firstOrNull { it.file.name == entry.preset.fileName }
     BrowseCard(
       entry = entry,
       isInstalled = state.installed.any {
@@ -485,6 +488,7 @@ private fun LazyListScope.browse(
       },
       canGet = !state.isTransferActive,
       onGet = { actions.onGetPreset(entry.preset) },
+      onOptimize = original?.let { { actions.onOptimizeModel(it) } },
     )
   }
   if (shown.isEmpty()) {
@@ -612,12 +616,16 @@ private fun BrowseCard(
   isInstalled: Boolean,
   canGet: Boolean,
   onGet: () -> Unit,
+  /** Set when the model is already on the device, not optimized, so there is nothing to download. */
+  onOptimize: (() -> Unit)?,
 ) {
   val c = Aegon.colors
   AegonCard {
     ModelHeading(name = entry.preset.shortName, detail = entry.about) {
       if (isInstalled) {
         StateText("On device", c.ok)
+      } else if (onOptimize != null) {
+        AegonButton("Optimize", onOptimize, small = true, enabled = canGet, icon = R.drawable.ic_speed)
       } else {
         AegonButton("Get", onGet, small = true, enabled = canGet, icon = R.drawable.ic_download)
       }

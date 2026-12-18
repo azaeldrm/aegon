@@ -165,8 +165,8 @@ class MainActivity : ComponentActivity() {
 
         BackHandler(enabled = tab != AppTab.CHAT) { tab = AppTab.CHAT }
 
-        AppShell(tab = tab, onTabChange = { tab = it }) {
-          when (tab) {
+        AppShell(tab = tab, onTabChange = { tab = it }) { shown ->
+          when (shown) {
             AppTab.MODELS -> ModelsScreen(
               state = modelState,
               device = chatApp.device,
@@ -216,7 +216,7 @@ class MainActivity : ComponentActivity() {
                     onBrowse = { openModels(ModelsPage.BROWSE) },
                     onImport = importFile,
                     modifier = modifier,
-                    problem = modelState.errorMessage.takeIf { modelState.transfer == null },
+                    problem = modelState.errorMessage,
                     progress = if (modelState.transfer != null || modelState.pausedDownloads.isNotEmpty()) {
                       { TransferSection(modelState, settings.profile, modelsActions) }
                     } else {
