@@ -116,6 +116,8 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `ab9b3c4` | 2026-12-16 | Async GPU+UFS overlap + fused `Q2_G32` GLU + `mode=5` HC | Adreno 750 | `.aegon` Q2 | `3.43 s` | **`4.86`** | **`5.09–5.23`** | Host RTX 3090: `20.62 tok/s` |
 | `8c702c3` | 2026-12-17 | HVX Wave 1: Pure-HVX `Q2_G32` + 4T router/HC/UFS | Hexagon v75 | `.aegon` Q2 | `2.11 s` | `3.24` | `3.98` | **3.09×** prefill / **2.88×** decode vs baseline |
 | `c2a060d` | 2026-12-17 | HVX Wave 2: Async DSP+UFS + `B=16` Grouped MoE + 2,168 LRU | Hexagon v75 | `.aegon` Q2 | **`1.70 s`** | **`5.19–5.35`** | **`4.04`** | **5.10×** prefill (**beats Vulkan `4.86`!**); exact `ORION-9472` @ 230 |
+| `0c317eb` | 2026-12-17 | moe-northstar: `B=32` expert-grouped Vk prefill + TinyLFU-SLRU cache + `L+1` lookahead + MoE spec verify (54°C, 11% battery) | Adreno 750 | `.aegon` Q2 | `5.01 s` | **`10.57`** (@ 435 tok) | `3.26` (spec, @ 435) / `4.59` (`SPEC=0`, prose) | **2.17×** prefill; exact `ORION-9472`; 2,565 MiB auto cache, hit 56.0%, lookahead hit 57.7%; RSS 5.58 GB |
+| `0c317eb` | 2026-12-17 | moe-northstar: Method 16 `B=32` + TinyLFU-SLRU + `L+1` lookahead + MoE spec verify (55°C) | Hexagon v75 | `.aegon` Q2 | `2.18 s` | **`8.37`** (@ 435 tok) | `2.88` (spec, @ 435) | **1.56×** prefill; exact `ORION-9472`; 1,785 MiB cache, hit 54.1%, prefetch hit 63.2%; RSS 2.16 GB |
 
 ---
 
