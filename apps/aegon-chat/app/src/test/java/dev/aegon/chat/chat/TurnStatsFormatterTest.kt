@@ -74,4 +74,35 @@ class TurnStatsFormatterTest {
     assertNull(TurnStatsFormatter.computeFallbackTokPerSec(10, Double.NaN))
     assertNull(TurnStatsFormatter.computeFallbackTokPerSec(10, Double.POSITIVE_INFINITY))
   }
+
+  @Test
+  fun compactLineShowsLengthSpeedAndBackend() {
+    val stats = TurnStats(
+      backendLabel = "Hexagon NPU",
+      prefillTokensPerSec = 132.8,
+      decodeTokensPerSec = 19.07,
+      promptTokens = 31,
+      outputTokens = 61,
+    )
+    assertEquals("61 tok · 19.07 tok/s · HEXAGON", TurnStatsFormatter.formatCompact(stats))
+    assertEquals(
+      "stopped · 61 tok · 19.07 tok/s · HEXAGON",
+      TurnStatsFormatter.formatCompact(stats.copy(stopped = true)),
+    )
+    assertEquals("", TurnStatsFormatter.formatCompact(TurnStats(decodeTokensPerSec = Double.NaN)))
+  }
+
+  @Test
+  fun compactLineNamesBothPhasesOnHybrid() {
+    val stats = TurnStats(
+      backendLabel = "Hybrid (GPU+NPU)",
+      prefillTokensPerSec = 536.2,
+      decodeTokensPerSec = 22.28,
+      outputTokens = 14,
+    )
+    assertEquals(
+      "14 tok · prefill VULKAN 536.2 tok/s · decode HEXAGON 22.28 tok/s",
+      TurnStatsFormatter.formatCompact(stats),
+    )
+  }
 }

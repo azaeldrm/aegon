@@ -133,31 +133,31 @@ object ModelUrlValidator {
   internal fun validateInternal(rawUrl: String, allowHttp: Boolean): UrlValidationResult {
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty()) {
-      return UrlValidationResult.Invalid("Model URL is empty.")
+      return UrlValidationResult.Invalid("Enter a link to a model file.")
     }
     if (trimmed.any { it.isWhitespace() }) {
-      return UrlValidationResult.Invalid("Model URL must not contain whitespace.")
+      return UrlValidationResult.Invalid("The link must not contain spaces.")
     }
 
     val uri = runCatching { URI(trimmed) }.getOrNull()
-      ?: return UrlValidationResult.Invalid("Model URL is not valid.")
+      ?: return UrlValidationResult.Invalid("This is not a valid link.")
 
     val scheme = uri.scheme?.lowercase(Locale.US)
     if (scheme == "http" && !allowHttp) {
-      return UrlValidationResult.Invalid("Cleartext HTTP is not allowed. Use an https:// URL.")
+      return UrlValidationResult.Invalid("Plain HTTP is not allowed. Use an https:// link.")
     }
     if (scheme != "https" && !(allowHttp && scheme == "http")) {
-      return UrlValidationResult.Invalid("Model URL must start with https://.")
+      return UrlValidationResult.Invalid("The link must start with https://.")
     }
     if (uri.host.isNullOrBlank()) {
-      return UrlValidationResult.Invalid("Model URL is missing a host.")
+      return UrlValidationResult.Invalid("The link has no website in it.")
     }
 
     val fileName = deriveFileName(trimmed)
-      ?: return UrlValidationResult.Invalid("Model URL does not end with a valid filename.")
+      ?: return UrlValidationResult.Invalid("The link does not end with a file name.")
 
     val format = formatForFileName(fileName)
-      ?: return UrlValidationResult.Invalid("Model URL must point to a .gguf or .aegon file.")
+      ?: return UrlValidationResult.Invalid("This link does not point to a supported model file.")
 
     return UrlValidationResult.Valid(
       normalizedUrl = trimmed,
@@ -235,6 +235,10 @@ object ByteFormat {
       else -> "$bytes B"
     }
   }
+
+  /** Model sizes always read in GB ("0.91 GB"), so they can be compared at a glance. */
+  fun formatModelSize(bytes: Long): String =
+    if (bytes >= 50_000_000L) String.format(Locale.US, "%.2f GB", bytes / 1_000_000_000.0) else formatBytes(bytes)
 
   fun formatProgressMb(bytesDone: Long, totalBytes: Long?): String {
     val doneMb = bytesDone.coerceAtLeast(0L) / 1_000_000.0

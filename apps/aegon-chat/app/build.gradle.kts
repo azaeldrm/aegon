@@ -85,7 +85,6 @@ dependencies {
   implementation("androidx.compose.ui:ui-tooling-preview:1.10.5")
   implementation("androidx.compose.foundation:foundation:1.10.5")
   implementation("androidx.compose.material3:material3:1.4.0")
-  implementation("androidx.compose.material:material-icons-extended:1.7.8")
   debugImplementation("androidx.compose.ui:ui-tooling:1.10.5")
   implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.10.0")
   implementation("androidx.lifecycle:lifecycle-runtime-compose:2.9.4")

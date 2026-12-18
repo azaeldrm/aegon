@@ -130,4 +130,22 @@ class SettingsStoreTest {
     assertEquals(Backend.HYBRID, loaded.backend)
     assertEquals(DownloadPackChoice.Q4, loaded.downloadPackChoice)
   }
+
+  @Test
+  fun darkIsTheDefaultThemeAndTheChoiceIsKept() = runTest {
+    assertEquals(ThemeMode.DARK, SettingsMapper.fromPreferences(emptyPreferences()).theme)
+    val storeFile = tempFolder.newFile("aegon_settings_theme_test.preferences_pb")
+    val store = SettingsStore(
+      PreferenceDataStoreFactory.create(scope = backgroundScope, produceFile = { storeFile }),
+    )
+    store.setTheme(ThemeMode.LIGHT)
+    assertEquals(ThemeMode.LIGHT, store.settings.first().theme)
+    assertFalse(SettingsMapper.requiresSessionReset(AppSettings(), AppSettings(theme = ThemeMode.LIGHT)))
+  }
+
+  @Test
+  fun anOldKeepRawChoiceBecomesTheDefaultProfile() {
+    val prefs = mutablePreferencesOf(SettingsKeys.DOWNLOAD_PACK_CHOICE to "KEEP_RAW")
+    assertEquals(DownloadPackChoice.Q3_M, SettingsMapper.fromPreferences(prefs).downloadPackChoice)
+  }
 }

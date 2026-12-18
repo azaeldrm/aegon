@@ -1,0 +1,80 @@
+package dev.aegon.chat.ui
+
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import dev.aegon.chat.R
+import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.ui.components.OptionGroup
+import dev.aegon.chat.ui.components.OptionRow
+import dev.aegon.chat.ui.components.SheetBody
+import dev.aegon.chat.ui.theme.Aegon
+import dev.aegon.chat.ui.theme.AegonType
+
+internal const val RELOAD_NOTE =
+  "Changing the backend, context length or speculative decoding reloads the model on the next turn."
+
+private class BackendOption(val backend: Backend, val tag: String, val about: String, val icon: Int)
+
+private val BACKENDS = listOf(
+  BackendOption(
+    Backend.AUTO,
+    "default",
+    "Hexagon NPU → Vulkan GPU → CPU: the first that loads the model.",
+    R.drawable.ic_backend_auto,
+  ),
+  BackendOption(
+    Backend.HYBRID,
+    "prefill ▸ decode",
+    "Vulkan prefills the prompt, then hands the KV cache to Hexagon to decode.",
+    R.drawable.ic_backend_hybrid,
+  ),
+  BackendOption(
+    Backend.HEXAGON,
+    "NPU",
+    "Bare-metal HVX kernels on the NPU. Fastest load, least memory.",
+    R.drawable.ic_backend_hexagon,
+  ),
+  BackendOption(
+    Backend.VULKAN,
+    "GPU",
+    "SPIR-V compute on the Adreno GPU. Fastest prefill.",
+    R.drawable.ic_backend_vulkan,
+  ),
+  BackendOption(
+    Backend.CPU,
+    "ARM64",
+    "NEON kernels. Slowest, but works everywhere.",
+    R.drawable.ic_backend_cpu,
+  ),
+)
+
+@Composable
+fun BackendSheetContent(
+  selected: Backend,
+  modelLabel: String?,
+  onSelect: (Backend) -> Unit,
+) {
+  SheetBody(title = "Backend", subtitle = modelLabel) {
+    OptionGroup {
+      BACKENDS.forEach { option ->
+        OptionRow(
+          name = option.backend.name,
+          tag = option.tag,
+          description = option.about,
+          selected = option.backend == selected,
+          onClick = { onSelect(option.backend) },
+          icon = option.icon,
+        )
+      }
+    }
+    Text(
+      "Changing it reloads the model on the next turn.",
+      style = AegonType.caption,
+      color = Aegon.colors.textMuted,
+      modifier = Modifier.padding(top = 6.dp),
+    )
+  }
+}

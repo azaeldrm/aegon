@@ -9,15 +9,18 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.aegon.chat.chat.ChatController
 import dev.aegon.chat.chat.ChatTemplateFamily
+import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonPacker
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DownloadPackChoice
 import dev.aegon.chat.engine.DspAssets
+import dev.aegon.chat.engine.PackNaming
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.models.DownloadPackPipeline
 import dev.aegon.chat.models.DownloadSpec
+import dev.aegon.chat.models.DownloadStart
 import dev.aegon.chat.models.HttpUrlConnectionFetchClient
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelDownloader
@@ -28,10 +31,17 @@ import dev.aegon.chat.models.PipelineControl
 import dev.aegon.chat.models.PipelineProgress
 import dev.aegon.chat.models.PipelineResult
 import dev.aegon.chat.models.PipelineStage
+import dev.aegon.chat.models.TransferOrigin
+import dev.aegon.chat.models.TransferView
+import dev.aegon.chat.models.UserText
+import dev.aegon.chat.models.shortName
 import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
 import dev.aegon.chat.settings.SettingsStore
+import dev.aegon.chat.settings.ThemeMode
+import java.io.File
+import java.io.FileOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,8 +56,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.FileOutputStream
 
 data class ImportTransferProgress(
   val fileName: String,
@@ -77,17 +85,65 @@ data class ModelManagerUiState(
   val importProgress: ImportTransferProgress? = null,
   val statusBanner: String? = null,
   val recentlyInstalledModelId: String? = null,
+  /** A problem that is not about the model being prepared, such as a file that cannot be imported. */
   val errorMessage: String? = null,
+  /** Why the model described by [failedSpec] or [failedSource] could not be prepared. */
+  val transferError: String? = null,
   val failedSpec: DownloadSpec? = null,
   val failedCanResume: Boolean = false,
   val failedPackChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
+  /** Copy that could not be optimized. It is kept, so Retry optimizes again without downloading. */
+  val failedSource: File? = null,
+  val transferOrigin: TransferOrigin = TransferOrigin.DOWNLOAD,
   val isScanning: Boolean = false,
+  /** False until the first scan of the device has finished, so the UI can tell "none" from "not known yet". */
+  val hasScanned: Boolean = false,
 ) {
   val isTransferActive: Boolean
     get() = activeTransfer != null || importProgress != null
 
-  val hasInstalledModels: Boolean
-    get() = installed.isNotEmpty()
+  /** The one model being prepared right now, paused while optimizing, or failed. */
+  val transfer: TransferView?
+    get() {
+      importProgress?.let {
+        return TransferView.ofCopy(it.fileName, it.fraction, it.bytesCopied, it.totalBytes, it.bytesPerSec)
+      }
+      activeTransfer?.let { return TransferView.ofProgress(it, transferOrigin) }
+      pausedPack?.let { return TransferView.ofPausedOptimize(it, transferOrigin) }
+      val failedFile = failedSource?.name ?: failedSpec?.fileName ?: return null
+      return TransferView.ofFailure(
+        fileName = failedFile,
+        message = transferError.orEmpty(),
+        optimizing = failedSource != null,
+        profile = failedPackChoice.profile,
+        origin = transferOrigin,
+      )
+    }
+
+  /** Paused downloads other than the one already shown by [transfer]. */
+  val pausedDownloads: List<PendingDownload>
+    get() {
+      val shown = activeTransfer?.sourceFileName ?: failedSpec?.fileName
+      return pendingDownloads.filterNot { it.fileName == shown }
+    }
+
+  /**
+   * The copy that is being turned into a model, or that still can be. It is hidden from the installed
+   * list so a half-prepared model is never offered, or picked, as a finished one.
+   */
+  val unfinishedSourceName: String?
+    get() = if (transferOrigin == TransferOrigin.EXISTING) {
+      null
+    } else {
+      activeTransfer?.sourceFileName ?: pausedPack?.sourceGgufFile?.name ?: failedSource?.name
+    }
+
+  /** True while [modelId] is the file being read by the running transfer, so it must not be deleted. */
+  fun isBeingPrepared(modelId: String): Boolean = activeTransfer?.sourceFileName == modelId
+
+  /** [all] without the copy still being prepared. [justFinished] is done, whatever the transfer says. */
+  fun finishedModels(all: List<InstalledModel>, justFinished: String? = null): List<InstalledModel> =
+    all.filterNot { it.file.name == unfinishedSourceName && it.file.name != justFinished }
 }
 
 class AegonChatApp : Application() {
@@ -97,6 +153,7 @@ class AegonChatApp : Application() {
     private set
   var externalDevDir: File? = null
     private set
+  val device: DeviceProfile by lazy { DeviceProfile.read(this) }
   lateinit var settingsStore: SettingsStore
     private set
   lateinit var settings: StateFlow<AppSettings>
@@ -121,6 +178,7 @@ class AegonChatApp : Application() {
 
   @Volatile private var activePipelineControl: PipelineControl? = null
   private var importJob: Job? = null
+  private var resumeOptimizeOnStart = false
   private var idleReleaseJob: Job? = null
   private var lastObservedSettings: AppSettings = AppSettings()
 
@@ -186,6 +244,10 @@ class AegonChatApp : Application() {
         idleReleaseJob?.cancel()
         idleReleaseJob = null
         refreshModels(adoptExternal = true)
+        if (resumeOptimizeOnStart) {
+          resumeOptimizeOnStart = false
+          resumePausedPack()
+        }
       }
 
       override fun onStop(owner: LifecycleOwner) {
@@ -218,7 +280,7 @@ class AegonChatApp : Application() {
         } else {
           0
         }
-        val installed = modelStore.listInstalled()
+        val installed = listFinishedModels()
         val active = modelStore.activeModel(installed)
         val freeBytes = availableModelsSpaceBytes()
         val pending = downloader.listPendingDownloads()
@@ -237,7 +299,7 @@ class AegonChatApp : Application() {
 
       _modelManagerState.update { current ->
         val banner = when {
-          result.adoptedCount > 0 -> "Discovered ${result.adoptedCount} model file(s) from device storage."
+          result.adoptedCount > 0 -> if (result.adoptedCount == 1) "Found 1 new model on this device." else "Found ${result.adoptedCount} new models on this device."
           else -> current.statusBanner
         }
         current.copy(
@@ -248,16 +310,20 @@ class AegonChatApp : Application() {
           pendingDownloads = result.pending,
           statusBanner = banner,
           isScanning = false,
+          hasScanned = true,
         )
       }
     }
   }
 
+  private fun listFinishedModels(justFinished: String? = null): List<InstalledModel> =
+    _modelManagerState.value.finishedModels(modelStore.listInstalled(), justFinished)
+
   fun selectActiveModel(modelId: String) {
     appScope.launch {
       val switched = withContext(Dispatchers.IO) {
         if (modelStore.setActiveModel(modelId)) {
-          val installed = modelStore.listInstalled()
+          val installed = listFinishedModels()
           installed to modelStore.activeModel(installed)
         } else {
           null
@@ -271,7 +337,7 @@ class AegonChatApp : Application() {
           installed = installed,
           activeModel = active,
           recentlyInstalledModelId = null,
-          statusBanner = active?.let { m -> "Active model: ${m.displayName}" },
+          statusBanner = active?.let { m -> "${m.shortName} is now the active model." },
           errorMessage = null,
         )
       }
@@ -280,6 +346,7 @@ class AegonChatApp : Application() {
 
   fun deleteModel(modelId: String) {
     appScope.launch {
+      if (_modelManagerState.value.isBeingPrepared(modelId)) return@launch
       val wasActive = _modelManagerState.value.activeModel?.id == modelId
       if (wasActive) {
         chatController.releaseEngine().join()
@@ -287,20 +354,23 @@ class AegonChatApp : Application() {
       withContext(Dispatchers.IO) {
         modelStore.deleteModel(modelId)
       }
-      val installed = withContext(Dispatchers.IO) { modelStore.listInstalled() }
+      val installed = withContext(Dispatchers.IO) { listFinishedModels() }
       val nextActive = modelStore.activeModel(installed)
       if (wasActive) {
         chatController.onModelSwitched(nextActive)
       }
       _modelManagerState.update { current ->
         val clearedPausedPack = current.pausedPack?.takeIf { it.sourceGgufFile.exists() }
+        val failedSourceGone = current.failedSource?.exists() == false
         current.copy(
           installed = installed,
           activeModel = nextActive,
           availableFreeBytes = availableModelsSpaceBytes(),
           pausedPack = clearedPausedPack,
+          failedSource = current.failedSource.takeUnless { failedSourceGone },
+          transferError = current.transferError.takeUnless { failedSourceGone },
           recentlyInstalledModelId = current.recentlyInstalledModelId.takeUnless { it == modelId },
-          statusBanner = "Deleted model.",
+          statusBanner = "Model deleted.",
         )
       }
     }
@@ -310,71 +380,121 @@ class AegonChatApp : Application() {
     spec: DownloadSpec,
     packChoice: DownloadPackChoice,
   ) {
-    if (_modelManagerState.value.isTransferActive) return
+    val state = _modelManagerState.value
+    if (state.isTransferActive) return
     appScope.launch {
       settingsStore.setDownloadPackChoice(packChoice)
+    }
+    // A download replaces a file with the same name, and cancelling it removes that file.
+    val target = File(modelsDir, spec.fileName)
+    when (DownloadStart.of(spec, target.exists(), state.unfinishedSourceName)) {
+      DownloadStart.DOWNLOAD -> Unit
+      DownloadStart.OPTIMIZE_EXISTING -> {
+        val origin = if (state.unfinishedSourceName == target.name) state.transferOrigin else TransferOrigin.EXISTING
+        startOptimize(target, packChoice.profile ?: PackProfile.DEFAULT, origin)
+        return
+      }
+      DownloadStart.NAME_TAKEN -> {
+        _modelManagerState.update {
+          it.copy(errorMessage = "A model with this file name is already on this device. Delete it first to get it again.")
+        }
+        return
+      }
     }
     _modelManagerState.update {
       it.copy(
         errorMessage = null,
+        transferError = null,
         statusBanner = null,
         failedSpec = null,
+        failedSource = null,
         failedCanResume = false,
         pausedPack = null,
+        transferOrigin = TransferOrigin.DOWNLOAD,
       )
     }
     ModelTransferService.startDownloadAndPack(this, spec, packChoice)
   }
 
-  fun startPackExistingModel(
-    model: InstalledModel,
-    profile: PackProfile,
-    deleteSource: Boolean,
-  ) {
+  /** Optimizes a model that was installed before the app did this by itself. */
+  fun optimizeExistingModel(model: InstalledModel, profile: PackProfile) {
     if (_modelManagerState.value.isTransferActive) return
+    startOptimize(model.file, profile, TransferOrigin.EXISTING)
+  }
+
+  /**
+   * Optimizes [source], whose copy in app storage is removed once, and only if, that succeeds. The system can
+   * refuse to start the work while the app is in the background; it is then left paused and continues
+   * when the app is opened again.
+   */
+  private fun startOptimize(source: File, profile: PackProfile, origin: TransferOrigin) {
     _modelManagerState.update {
       it.copy(
         errorMessage = null,
+        transferError = null,
         statusBanner = null,
-        pausedPack = null,
+        // Waiting until the service reports that it started, so the source is never listed as a model.
+        pausedPack = PipelineResult.PausedPack(source, profile, deleteSourceOnComplete = true),
+        failedSpec = null,
+        failedSource = null,
+        failedCanResume = false,
+        transferOrigin = origin,
       )
     }
-    ModelTransferService.startPackLocal(
-      context = this,
-      sourceFile = model.file,
-      profile = profile,
-      deleteSource = deleteSource,
-    )
+    try {
+      ModelTransferService.startPackLocal(
+        context = this,
+        sourceFile = source,
+        profile = profile,
+        deleteSource = true,
+      )
+    } catch (e: IllegalStateException) {
+      Log.w(TAG, "Optimizing has to wait for the app to be open: ${e.message}")
+      resumeOptimizeOnStart = true
+      refreshModels(adoptExternal = false)
+    }
   }
 
   fun resumePausedPack() {
-    val paused = _modelManagerState.value.pausedPack ?: return
-    if (_modelManagerState.value.isTransferActive) return
-    _modelManagerState.update { it.copy(pausedPack = null, errorMessage = null) }
-    ModelTransferService.startPackLocal(
-      context = this,
-      sourceFile = paused.sourceGgufFile,
-      profile = paused.profile,
-      deleteSource = paused.deleteSourceOnComplete,
-    )
+    val state = _modelManagerState.value
+    val paused = state.pausedPack ?: return
+    if (state.isTransferActive) return
+    startOptimize(paused.sourceGgufFile, paused.profile, state.transferOrigin)
   }
 
-  fun discardPausedPack(deleteSourceGguf: Boolean) {
-    val paused = _modelManagerState.value.pausedPack ?: return
+  /** Retry after a failure: optimizes the copy that was kept, or downloads (continues) again. */
+  fun retryFailedTransfer() {
+    val state = _modelManagerState.value
+    if (state.isTransferActive) return
+    val source = state.failedSource
+    val spec = state.failedSpec
+    when {
+      source != null && source.exists() ->
+        startOptimize(source, state.failedPackChoice.profile ?: PackProfile.DEFAULT, state.transferOrigin)
+      spec != null -> startDownloadAndPack(spec, state.failedPackChoice)
+    }
+  }
+
+  /** Gives up on the paused or failed model and removes what was fetched for it. Installed models are kept. */
+  fun discardTransfer() {
+    val state = _modelManagerState.value
+    if (state.isTransferActive) return
+    val partial = state.failedSpec?.fileName
+    val source = (state.pausedPack?.sourceGgufFile ?: state.failedSource)
+      ?.takeIf { state.transferOrigin != TransferOrigin.EXISTING }
     appScope.launch {
-      if (deleteSourceGguf) {
-        withContext(Dispatchers.IO) {
-          paused.sourceGgufFile.delete()
-        }
+      withContext(Dispatchers.IO) {
+        source?.delete()
+        if (partial != null) downloader.clearPartialDownload(partial)
       }
       _modelManagerState.update {
         it.copy(
           pausedPack = null,
-          statusBanner = if (deleteSourceGguf) {
-            "Removed ${paused.sourceGgufFile.name}."
-          } else {
-            "Kept raw ${paused.sourceGgufFile.name}."
-          },
+          failedSpec = null,
+          failedSource = null,
+          failedCanResume = false,
+          errorMessage = null,
+          transferError = null,
         )
       }
       refreshModels(adoptExternal = false)
@@ -386,7 +506,9 @@ class AegonChatApp : Application() {
     ModelTransferService.pauseTransfer(this)
   }
 
-  fun cancelActiveTransfer(keepSourceGguf: Boolean = false) {
+  /** Stops the work and removes what was fetched. A model that was already installed is always kept. */
+  fun cancelActiveTransfer() {
+    val keepSourceGguf = _modelManagerState.value.transferOrigin == TransferOrigin.EXISTING
     if (_modelManagerState.value.importProgress != null) {
       importJob?.cancel()
       return
@@ -409,6 +531,7 @@ class AegonChatApp : Application() {
       _modelManagerState.update {
         it.copy(
           errorMessage = null,
+          transferError = it.transferError.takeIf { _ -> it.failedSource != null },
           failedSpec = null,
           failedCanResume = false,
         )
@@ -428,7 +551,7 @@ class AegonChatApp : Application() {
         val format = ModelUrlValidator.formatForFileName(sanitizedName)
         if (format == null) {
           _modelManagerState.update {
-            it.copy(errorMessage = "Unsupported file \"$sanitizedName\". Pick a .gguf or .aegon model.")
+            it.copy(errorMessage = "This file is not a model Aegon can run.")
           }
           return@launch
         }
@@ -436,11 +559,16 @@ class AegonChatApp : Application() {
         val expectedSize = meta.sizeBytes?.takeIf { it > 0L }
         if (expectedSize != null) {
           val available = availableModelsSpaceBytes()
-          val needed = expectedSize + ByteFormat.DEFAULT_FREE_HEADROOM_BYTES
+          val needed = PackNaming.requiredFreeBytesForDownloadAndPack(
+            ggufTotalBytes = expectedSize,
+            alreadyDownloadedBytes = 0L,
+            profile = settings.value.profile.takeIf { TransferView.needsOptimize(sanitizedName) },
+            headroomBytes = ByteFormat.DEFAULT_FREE_HEADROOM_BYTES,
+          )
           if (available < needed) {
             _modelManagerState.update {
               it.copy(
-                errorMessage = "Not enough free storage to import $sanitizedName " +
+                errorMessage = "Not enough free storage to import this model " +
                   "(need ${ByteFormat.formatBytes(needed)}, ${ByteFormat.formatBytes(available)} available).",
               )
             }
@@ -451,7 +579,12 @@ class AegonChatApp : Application() {
         _modelManagerState.update {
           it.copy(
             errorMessage = null,
+            transferError = null,
             statusBanner = null,
+            pausedPack = null,
+            failedSpec = null,
+            failedSource = null,
+            transferOrigin = TransferOrigin.IMPORT,
             importProgress = ImportTransferProgress(
               fileName = sanitizedName,
               bytesCopied = 0L,
@@ -467,7 +600,7 @@ class AegonChatApp : Application() {
           tempFile = tmp
 
           val input = contentResolver.openInputStream(uri)
-            ?: throw IllegalStateException("Could not open selected file.")
+            ?: throw IllegalStateException("The selected file could not be opened.")
 
           input.use { stream ->
             FileOutputStream(tmp).use { out ->
@@ -515,13 +648,18 @@ class AegonChatApp : Application() {
 
           if (!tmp.renameTo(target)) {
             tmp.delete()
-            throw IllegalStateException("Failed to save imported model to storage.")
+            throw IllegalStateException("The model could not be saved on this device.")
           }
           tempFile = null
           target
         }
 
-        onNewModelInstalled(targetFile, "Imported ${targetFile.name}")
+        _modelManagerState.update { it.copy(importProgress = null) }
+        if (TransferView.needsOptimize(targetFile.name)) {
+          startOptimize(targetFile, settings.value.profile, TransferOrigin.IMPORT)
+        } else {
+          onNewModelInstalled(targetFile)
+        }
       } catch (ce: CancellationException) {
         tempFile?.delete()
         _modelManagerState.update {
@@ -536,7 +674,7 @@ class AegonChatApp : Application() {
         _modelManagerState.update {
           it.copy(
             importProgress = null,
-            errorMessage = "Import failed: ${t.message ?: t.javaClass.simpleName}",
+            errorMessage = "Import failed: ${UserText.plain(t.message ?: t.javaClass.simpleName)}",
           )
         }
       } finally {
@@ -569,12 +707,22 @@ class AegonChatApp : Application() {
     }
   }
 
+  fun regenerateLast() {
+    idleReleaseJob?.cancel()
+    chatController.regenerateLast(_modelManagerState.value.activeModel, settings.value)
+      ?.invokeOnCompletion { scheduleIdleRelease() }
+  }
+
   fun stopGeneration() {
     chatController.stopGeneration()
   }
 
   fun newChat() {
     chatController.newChat()
+  }
+
+  fun updateTheme(theme: ThemeMode) {
+    appScope.launch { settingsStore.setTheme(theme) }
   }
 
   fun updateBackend(backend: Backend) {
@@ -629,59 +777,52 @@ class AegonChatApp : Application() {
     activePipelineControl = null
     appScope.launch {
       when (result) {
-        is PipelineResult.Installed -> {
-          val msg = if (result.packedFromGguf) {
-            "Packed & ready: ${result.modelFile.name}"
-          } else {
-            "Ready: ${result.modelFile.name}"
-          }
-          onNewModelInstalled(result.modelFile, msg)
-        }
+        is PipelineResult.Installed -> onNewModelInstalled(result.modelFile)
 
         is PipelineResult.PausedDownload -> {
-          _modelManagerState.update {
-            it.copy(
-              activeTransfer = null,
-              statusBanner = "Download paused (${ByteFormat.formatProgressMb(result.bytesDownloaded, result.totalBytes)}).",
-            )
-          }
+          _modelManagerState.update { it.copy(activeTransfer = null) }
           refreshModels(adoptExternal = false)
         }
 
         is PipelineResult.PausedPack -> {
-          _modelManagerState.update {
-            it.copy(
-              activeTransfer = null,
-              pausedPack = result,
-              statusBanner = "Packing paused. Downloaded ${result.sourceGgufFile.name} was kept.",
-            )
-          }
+          _modelManagerState.update { it.copy(activeTransfer = null, pausedPack = result) }
           refreshModels(adoptExternal = false)
         }
 
         is PipelineResult.Cancelled -> {
-          val msg = if (result.keptSourceFile != null) {
-            "Cancelled packing. Kept ${result.keptSourceFile.name}."
-          } else {
-            "Transfer cancelled."
-          }
+          val kept = result.keptSourceFile?.takeIf { it.exists() }
           _modelManagerState.update {
-            it.copy(
-              activeTransfer = null,
-              statusBanner = msg,
-            )
+            if (kept != null && it.transferOrigin != TransferOrigin.EXISTING) {
+              // Cancelled from the notification: the download is worth keeping, so it waits as paused.
+              it.copy(
+                activeTransfer = null,
+                pausedPack = PipelineResult.PausedPack(
+                  sourceGgufFile = kept,
+                  profile = it.activeTransfer?.packProfile ?: PackProfile.DEFAULT,
+                  deleteSourceOnComplete = true,
+                ),
+              )
+            } else {
+              it.copy(activeTransfer = null, statusBanner = "Cancelled.")
+            }
           }
           refreshModels(adoptExternal = false)
         }
 
         is PipelineResult.Failed -> {
           _modelManagerState.update {
+            // The optimize stage does not report the profile it used, the progress before it does.
+            val choice = it.activeTransfer?.packProfile?.let(DownloadPackChoice::of) ?: result.packChoice
+            val message = UserText.plain(result.message)
+            val hasCard = result.failedSpec != null || result.keptSourceFile != null
             it.copy(
               activeTransfer = null,
-              errorMessage = result.message,
+              errorMessage = message.takeUnless { hasCard },
+              transferError = message.takeIf { hasCard },
               failedSpec = result.failedSpec,
+              failedSource = result.keptSourceFile,
               failedCanResume = result.canResumeDownload,
-              failedPackChoice = result.packChoice,
+              failedPackChoice = choice,
             )
           }
           refreshModels(adoptExternal = false)
@@ -690,9 +831,12 @@ class AegonChatApp : Application() {
     }
   }
 
-  private suspend fun onNewModelInstalled(modelFile: File, message: String) {
-    val hadActiveBefore = _modelManagerState.value.activeModel != null
-    val installed = withContext(Dispatchers.IO) { modelStore.listInstalled() }
+  private suspend fun onNewModelInstalled(modelFile: File) {
+    val previousActive = _modelManagerState.value.activeModel
+    // Optimizing the active model replaces its file, so the new one takes its place.
+    val replacedActive = previousActive != null && !previousActive.file.exists()
+    val hadActiveBefore = previousActive != null && !replacedActive
+    val installed = withContext(Dispatchers.IO) { listFinishedModels(justFinished = modelFile.name) }
     val installedEntry = installed.firstOrNull { it.file.name == modelFile.name }
 
     val active = if (!hadActiveBefore && installedEntry != null) {
@@ -702,10 +846,8 @@ class AegonChatApp : Application() {
       modelStore.activeModel(installed)
     }
 
-    val offerActivateId = if (hadActiveBefore && installedEntry != null && active?.id != installedEntry.id) {
-      installedEntry.id
-    } else {
-      null
+    if (replacedActive && !chatController.isBusy) {
+      chatController.onModelSwitched(active)
     }
 
     _modelManagerState.update {
@@ -717,10 +859,12 @@ class AegonChatApp : Application() {
         activeTransfer = null,
         importProgress = null,
         pausedPack = null,
-        statusBanner = message,
-        recentlyInstalledModelId = offerActivateId,
+        statusBanner = null,
+        recentlyInstalledModelId = installedEntry?.id,
         errorMessage = null,
+        transferError = null,
         failedSpec = null,
+        failedSource = null,
         failedCanResume = false,
       )
     }

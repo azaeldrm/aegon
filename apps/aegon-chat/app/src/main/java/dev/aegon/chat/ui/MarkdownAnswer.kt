@@ -13,30 +13,33 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -52,6 +55,13 @@ import dev.aegon.chat.markdown.MarkdownBlock
 import dev.aegon.chat.markdown.MarkdownInline
 import dev.aegon.chat.markdown.TextAlignMode
 import dev.aegon.chat.markdown.plainText
+import dev.aegon.chat.ui.components.CardShape
+import dev.aegon.chat.ui.components.HexDot
+import dev.aegon.chat.ui.theme.Aegon
+import dev.aegon.chat.ui.theme.AegonType
+import dev.aegon.chat.ui.theme.LocalReducedMotion
+import dev.aegon.chat.ui.theme.MonoFamily
+import kotlinx.coroutines.delay
 
 @Immutable
 internal data class ClosedBlocksSnapshot(
@@ -161,6 +171,7 @@ private fun OpenBlocksLeaf(controller: MarkdownStreamController) {
   val blocks = snapshot.blocks
   if (blocks.isEmpty()) return
 
+  val caret = rememberCaret()
   var prev = snapshot.precedingBlock
   for (i in blocks.indices) {
     val block = blocks[i]
@@ -168,10 +179,59 @@ private fun OpenBlocksLeaf(controller: MarkdownStreamController) {
     if (topSpace > 0.dp) {
       Spacer(modifier = Modifier.height(topSpace))
     }
-    MarkdownBlockView(block = block, muted = false)
+    MarkdownBlockView(block = block, muted = false, caret = caret.takeIf { i == blocks.lastIndex })
     prev = block
   }
 }
+
+/**
+ * The yellow block that marks where the next token lands. It is drawn over the text instead of being
+ * part of it, so it never changes line breaks or heights. It blinks, or holds still with reduced motion.
+ */
+@Stable
+private class Caret(val color: Color) {
+  var visible by mutableStateOf(true)
+}
+
+@Composable
+private fun rememberCaret(): Caret {
+  val color = Aegon.colors.signalText
+  val caret = remember(color) { Caret(color) }
+  val blinks = !LocalReducedMotion.current
+  LaunchedEffect(caret, blinks) {
+    caret.visible = true
+    while (blinks) {
+      delay(CARET_BLINK_MS)
+      caret.visible = !caret.visible
+    }
+  }
+  return caret
+}
+
+/** Layout of the block the caret is on. */
+@Stable
+private class CaretAnchor {
+  var layout: TextLayoutResult? by mutableStateOf(null)
+}
+
+private fun Modifier.drawCaret(caret: Caret?, anchor: CaretAnchor): Modifier =
+  if (caret == null) {
+    this
+  } else {
+    drawWithContent {
+      drawContent()
+      val layout = anchor.layout ?: return@drawWithContent
+      if (!caret.visible) return@drawWithContent
+      val end = layout.getCursorRect(layout.layoutInput.text.length)
+      drawRect(
+        color = caret.color,
+        topLeft = Offset(end.left + 3.dp.toPx(), end.center.y - 8.sp.toPx()),
+        size = Size(7.dp.toPx(), 16.sp.toPx()),
+      )
+    }
+  }
+
+private const val CARET_BLINK_MS = 500L
 
 private fun blockTopSpacing(prev: MarkdownBlock?, current: MarkdownBlock): Dp {
   if (prev == null) return 0.dp
@@ -192,11 +252,12 @@ private fun blockTopSpacing(prev: MarkdownBlock?, current: MarkdownBlock): Dp {
 private fun MarkdownBlockView(
   block: MarkdownBlock,
   muted: Boolean,
+  caret: Caret? = null,
 ) {
   when (block) {
-    is MarkdownBlock.Paragraph -> ParagraphBlockView(block = block, muted = muted)
-    is MarkdownBlock.Heading -> HeadingBlockView(block = block, muted = muted)
-    is MarkdownBlock.ListItem -> ListItemBlockView(block = block, muted = muted)
+    is MarkdownBlock.Paragraph -> ParagraphBlockView(block = block, muted = muted, caret = caret)
+    is MarkdownBlock.Heading -> HeadingBlockView(block = block, muted = muted, caret = caret)
+    is MarkdownBlock.ListItem -> ListItemBlockView(block = block, muted = muted, caret = caret)
     is MarkdownBlock.CodeBlock -> CodeBlockView(block = block)
     is MarkdownBlock.BlockQuote -> BlockQuoteView(block = block)
     MarkdownBlock.HorizontalRule -> HorizontalRuleView()
@@ -208,7 +269,9 @@ private fun MarkdownBlockView(
 private fun ParagraphBlockView(
   block: MarkdownBlock.Paragraph,
   muted: Boolean,
+  caret: Caret?,
 ) {
+  val anchor = remember { CaretAnchor() }
   val colors = MaterialTheme.colorScheme
   val baseStyle = MaterialTheme.typography.bodyLarge
   val textColor = if (muted) colors.onSurfaceVariant else colors.onSurface
@@ -216,16 +279,17 @@ private fun ParagraphBlockView(
     buildMarkdownAnnotatedString(
       inlines = block.inlines,
       colors = colors,
-      codeFontSize = 13.5.sp,
+      codeFontSize = 13.sp,
     )
   }
   Text(
     text = annotated,
+    onTextLayout = { anchor.layout = it },
     style = baseStyle.copy(
       color = textColor,
-      lineHeight = 24.sp,
+      lineHeight = 23.sp,
     ),
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier.fillMaxWidth().drawCaret(caret, anchor),
   )
 }
 
@@ -233,15 +297,17 @@ private fun ParagraphBlockView(
 private fun HeadingBlockView(
   block: MarkdownBlock.Heading,
   muted: Boolean,
+  caret: Caret?,
 ) {
+  val anchor = remember { CaretAnchor() }
   val colors = MaterialTheme.colorScheme
   val typography = MaterialTheme.typography
   val baseStyle = when (block.level) {
-    1 -> typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
-    2 -> typography.titleMedium.copy(fontWeight = FontWeight.SemiBold, fontSize = 18.sp)
-    3 -> typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-    4 -> typography.titleSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-    5 -> typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+    1 -> typography.titleLarge.copy(fontSize = 19.sp, lineHeight = 25.sp)
+    2 -> typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 23.sp)
+    3 -> typography.titleSmall.copy(fontSize = 16.sp, lineHeight = 22.sp)
+    4 -> typography.titleSmall
+    5 -> typography.titleSmall.copy(fontSize = 14.sp)
     else -> typography.labelLarge.copy(fontWeight = FontWeight.Medium)
   }
   val color = if (muted || block.level >= 5) colors.onSurfaceVariant else colors.onSurface
@@ -256,8 +322,9 @@ private fun HeadingBlockView(
   }
   Text(
     text = annotated,
+    onTextLayout = { anchor.layout = it },
     style = baseStyle.copy(color = color),
-    modifier = Modifier.fillMaxWidth(),
+    modifier = Modifier.fillMaxWidth().drawCaret(caret, anchor),
   )
 }
 
@@ -265,19 +332,14 @@ private fun HeadingBlockView(
 private fun ListItemBlockView(
   block: MarkdownBlock.ListItem,
   muted: Boolean,
+  caret: Caret?,
 ) {
+  val anchor = remember { CaretAnchor() }
   val colors = MaterialTheme.colorScheme
   val bodyStyle = MaterialTheme.typography.bodyLarge
   val textColor = if (muted) colors.onSurfaceVariant else colors.onSurface
   val indentDp = (block.depth * 18).dp
-  val markerText = when (val m = block.marker) {
-    ListMarker.Bullet -> when (block.depth) {
-      0 -> "•"
-      1 -> "◦"
-      else -> "▪"
-    }
-    is ListMarker.Ordered -> m.label
-  }
+  val marker = block.marker
   val markerMinWidth = when (block.marker) {
     ListMarker.Bullet -> 16.dp
     is ListMarker.Ordered -> 24.dp
@@ -286,7 +348,7 @@ private fun ListItemBlockView(
     buildMarkdownAnnotatedString(
       inlines = block.inlines,
       colors = colors,
-      codeFontSize = 13.5.sp,
+      codeFontSize = 13.sp,
     )
   }
 
@@ -295,23 +357,36 @@ private fun ListItemBlockView(
       .fillMaxWidth()
       .padding(start = indentDp),
   ) {
-    Text(
-      text = markerText,
-      style = bodyStyle.copy(
-        color = colors.onSurfaceVariant,
-        lineHeight = 24.sp,
-      ),
-      modifier = Modifier
-        .widthIn(min = markerMinWidth)
-        .padding(end = 6.dp),
-    )
+    when (marker) {
+      // Small hexagon bullet, centred on the first line at any font scale; nested levels are quieter.
+      ListMarker.Bullet -> Box(
+        modifier = Modifier
+          .width(markerMinWidth)
+          .height(with(LocalDensity.current) { 23.sp.toDp() }),
+        contentAlignment = Alignment.CenterStart,
+      ) {
+        HexDot(
+          color = if (block.depth == 0) colors.onSurfaceVariant else colors.outlineVariant,
+          width = 6.dp,
+          height = 7.dp,
+        )
+      }
+      is ListMarker.Ordered -> Text(
+        text = marker.label,
+        style = AegonType.monoValue.copy(color = colors.onSurfaceVariant, lineHeight = 23.sp),
+        modifier = Modifier
+          .widthIn(min = markerMinWidth)
+          .padding(end = 6.dp),
+      )
+    }
     Text(
       text = annotated,
+      onTextLayout = { anchor.layout = it },
       style = bodyStyle.copy(
         color = textColor,
-        lineHeight = 24.sp,
+        lineHeight = 23.sp,
       ),
-      modifier = Modifier.weight(1f),
+      modifier = Modifier.weight(1f).drawCaret(caret, anchor),
     )
   }
 }
@@ -319,12 +394,12 @@ private fun ListItemBlockView(
 @Composable
 private fun CodeBlockView(block: MarkdownBlock.CodeBlock) {
   val colors = MaterialTheme.colorScheme
-  val shape = RoundedCornerShape(10.dp)
+  val shape = CardShape
   Column(
     modifier = Modifier
       .fillMaxWidth()
       .clip(shape)
-      .background(colors.surfaceContainerHighest)
+      .background(colors.surfaceContainer)
       .border(1.dp, colors.outlineVariant, shape),
   ) {
     if (!block.language.isNullOrBlank()) {
@@ -344,12 +419,8 @@ private fun CodeBlockView(block: MarkdownBlock.CodeBlock) {
     ) {
       Text(
         text = block.code,
-        style = TextStyle(
-          fontFamily = FontFamily.Monospace,
-          fontSize = 13.sp,
-          lineHeight = 19.sp,
-          color = colors.onSurface,
-        ),
+        style = AegonType.code,
+        color = colors.onSurface,
         softWrap = false,
       )
     }
@@ -358,12 +429,12 @@ private fun CodeBlockView(block: MarkdownBlock.CodeBlock) {
 
 @Composable
 private fun BlockQuoteView(block: MarkdownBlock.BlockQuote) {
-  val ruleColor = MaterialTheme.colorScheme.outline
+  val ruleColor = Aegon.colors.signalText
   Column(
     modifier = Modifier
       .fillMaxWidth()
       .drawBehind {
-        val strokePx = 3.dp.toPx()
+        val strokePx = 2.dp.toPx()
         drawRoundRect(
           color = ruleColor,
           topLeft = Offset.Zero,
@@ -399,18 +470,20 @@ private fun HorizontalRuleView() {
 @Composable
 private fun TableBlockView(block: MarkdownBlock.Table) {
   val colors = MaterialTheme.colorScheme
-  val shape = RoundedCornerShape(8.dp)
+  val shape = CardShape
   val colCount = block.headers.size
   if (colCount == 0) return
 
-  val columnWidths = remember(block) {
+  // Widths are estimated from the text length, so they have to grow with the font scale too.
+  val fontScale = LocalDensity.current.fontScale
+  val columnWidths = remember(block, fontScale) {
     List(colCount) { col ->
       var maxChars = block.headers[col].plainText().length
       for (row in block.rows) {
         val len = row.getOrNull(col)?.plainText()?.length ?: 0
         if (len > maxChars) maxChars = len
       }
-      (maxChars * 8.5f + 28f).dp.coerceIn(76.dp, 220.dp)
+      (maxChars * 8.5f * fontScale + 28f).dp.coerceIn(76.dp, 220.dp * fontScale)
     }
   }
   val totalWidth = remember(columnWidths) {
@@ -419,7 +492,6 @@ private fun TableBlockView(block: MarkdownBlock.Table) {
 
   Box(
     modifier = Modifier
-      .fillMaxWidth()
       .clip(shape)
       .border(1.dp, colors.outlineVariant, shape)
       .horizontalScroll(rememberScrollState()),
@@ -428,7 +500,7 @@ private fun TableBlockView(block: MarkdownBlock.Table) {
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .background(colors.surfaceContainerHigh),
+          .background(colors.surfaceContainer),
       ) {
         for (col in 0 until colCount) {
           val align = block.alignments.getOrElse(col) { TextAlignMode.START }.toComposeTextAlign()
@@ -437,7 +509,7 @@ private fun TableBlockView(block: MarkdownBlock.Table) {
           }
           Text(
             text = headerAnnotated,
-            style = MaterialTheme.typography.labelLarge.copy(
+            style = AegonType.buttonSmall.copy(
               fontWeight = FontWeight.SemiBold,
               color = colors.onSurface,
               textAlign = align,
@@ -460,7 +532,7 @@ private fun TableBlockView(block: MarkdownBlock.Table) {
             }
             Text(
               text = cellAnnotated,
-              style = MaterialTheme.typography.bodyMedium.copy(
+              style = AegonType.small.copy(
                 color = colors.onSurface,
                 textAlign = align,
               ),
@@ -513,9 +585,9 @@ internal fun buildMarkdownAnnotatedString(
         is MarkdownInline.Code -> {
           pushStyle(
             SpanStyle(
-              fontFamily = FontFamily.Monospace,
+              fontFamily = MonoFamily,
               fontSize = codeFontSize,
-              background = colors.surfaceContainerHighest,
+              background = colors.surfaceContainer,
               color = colors.onSurface,
             ),
           )
@@ -525,7 +597,7 @@ internal fun buildMarkdownAnnotatedString(
         is MarkdownInline.Link -> {
           pushStyle(
             SpanStyle(
-              color = colors.primary,
+              color = colors.onSurface,
               textDecoration = TextDecoration.Underline,
             ),
           )

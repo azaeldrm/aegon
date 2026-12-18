@@ -13,6 +13,7 @@ import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DownloadPackChoice
+import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ActiveModelPreference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -22,7 +23,10 @@ private val Context.aegonSettingsDataStore: DataStore<Preferences> by preference
   name = "aegon_chat_settings",
 )
 
+enum class ThemeMode { DARK, LIGHT }
+
 data class AppSettings(
+  val theme: ThemeMode = ThemeMode.DARK,
   val backend: Backend = Backend.AUTO,
   val temperature: Double = DEFAULT_TEMPERATURE,
   val maxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
@@ -33,6 +37,10 @@ data class AppSettings(
   val downloadPackChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
   val activeModelId: String? = null,
 ) {
+  /** The profile every downloaded or imported model is optimized to. */
+  val profile: PackProfile
+    get() = downloadPackChoice.profile ?: PackProfile.DEFAULT
+
   companion object {
     const val DEFAULT_TEMPERATURE = 0.7
     const val MIN_TEMPERATURE = 0.0
@@ -53,6 +61,7 @@ data class AppSettings(
 }
 
 object SettingsKeys {
+  val THEME = stringPreferencesKey("theme")
   val BACKEND = stringPreferencesKey("backend")
   val TEMPERATURE = doublePreferencesKey("temperature")
   val MAX_OUTPUT_TOKENS = intPreferencesKey("max_output_tokens")
@@ -69,6 +78,10 @@ object SettingsKeys {
  */
 object SettingsMapper {
   fun fromPreferences(prefs: Preferences): AppSettings {
+    val theme = ThemeMode.entries
+      .firstOrNull { it.name.equals(prefs[SettingsKeys.THEME], ignoreCase = true) }
+      ?: ThemeMode.DARK
+
     val backend = Backend.entries
       .firstOrNull { it.name.equals(prefs[SettingsKeys.BACKEND], ignoreCase = true) }
       ?: Backend.AUTO
@@ -92,9 +105,12 @@ object SettingsMapper {
 
     val systemPrompt = prefs[SettingsKeys.SYSTEM_PROMPT] ?: ""
     val packChoice = DownloadPackChoice.fromStored(prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE])
+      .takeIf { it.profile != null }
+      ?: DownloadPackChoice.DEFAULT
     val activeModelId = prefs[SettingsKeys.ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
 
     return AppSettings(
+      theme = theme,
       backend = backend,
       temperature = temperature,
       maxOutputTokens = maxOutputTokens,
@@ -133,6 +149,10 @@ class SettingsStore(
   constructor(context: Context) : this(context.applicationContext.aegonSettingsDataStore)
 
   val settings: Flow<AppSettings> = dataStore.data.map(SettingsMapper::fromPreferences)
+
+  suspend fun setTheme(theme: ThemeMode) {
+    dataStore.edit { it[SettingsKeys.THEME] = theme.name }
+  }
 
   suspend fun setBackend(backend: Backend) {
     dataStore.edit { it[SettingsKeys.BACKEND] = backend.name }
@@ -185,6 +205,7 @@ class SettingsStore(
 
   suspend fun updateAll(settings: AppSettings) {
     dataStore.edit { prefs ->
+      prefs[SettingsKeys.THEME] = settings.theme.name
       prefs[SettingsKeys.BACKEND] = settings.backend.name
       prefs[SettingsKeys.TEMPERATURE] = settings.temperature.coerceIn(
         AppSettings.MIN_TEMPERATURE,

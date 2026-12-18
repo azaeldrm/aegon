@@ -43,45 +43,6 @@ data class PipelineProgress(
       PipelineStage.DOWNLOADING, PipelineStage.VERIFYING -> downloadProgress?.percent
       PipelineStage.PACKING -> packProgress?.percent
     }
-
-  fun statusHeadline(): String = when (stage) {
-    PipelineStage.DOWNLOADING -> {
-      val pct = downloadProgress?.percent
-      val speed = downloadProgress?.let { ByteFormat.formatSpeed(it.bytesPerSec) }.orEmpty()
-      val base = if (pct != null) "Downloading $pct%" else "Downloading…"
-      if (speed.isNotEmpty()) "$base · $speed" else base
-    }
-
-    PipelineStage.VERIFYING -> {
-      val pct = downloadProgress?.percent
-      if (pct != null) "Verifying $pct%" else "Verifying…"
-    }
-
-    PipelineStage.PACKING -> {
-      val tag = packProfile?.tag ?: "aegon"
-      val pct = packProgress?.percent ?: 0
-      "Packing $tag $pct%"
-    }
-  }
-
-  fun detailLine(): String = when (stage) {
-    PipelineStage.DOWNLOADING -> {
-      val dp = downloadProgress ?: return sourceFileName
-      val size = ByteFormat.formatProgressMb(dp.bytesDone, dp.totalBytes)
-      val speed = ByteFormat.formatSpeed(dp.bytesPerSec)
-      if (speed.isNotEmpty()) "$size · $speed" else size
-    }
-
-    PipelineStage.VERIFYING -> {
-      val dp = downloadProgress ?: return "Checking SHA-256…"
-      "Checking SHA-256 · ${ByteFormat.formatProgressMb(dp.bytesDone, dp.totalBytes)}"
-    }
-
-    PipelineStage.PACKING -> {
-      val stg = packProgress?.stage?.takeIf { it.isNotBlank() }
-      stg ?: "Quantizing tensors to .aegon…"
-    }
-  }
 }
 
 class PipelineControl {
@@ -215,7 +176,7 @@ class DownloadPackPipeline(
       if (available < needed) {
         return PipelineResult.Failed(
           stage = PipelineStage.DOWNLOADING,
-          message = "Not enough free storage to download and pack to ${effectiveProfile.tag}. " +
+          message = "Not enough free storage to download and optimize this model. " +
             "Need ${ByteFormat.formatBytes(needed)}, ${ByteFormat.formatBytes(available)} available.",
           canResumeDownload = false,
           failedSpec = spec,
@@ -303,7 +264,7 @@ class DownloadPackPipeline(
     if (!sourceGgufFile.isFile) {
       return PipelineResult.Failed(
         stage = PipelineStage.PACKING,
-        message = "Source GGUF file not found: ${sourceGgufFile.name}",
+        message = "The downloaded model is no longer on this device.",
         failedSpec = spec,
       )
     }
@@ -314,9 +275,9 @@ class DownloadPackPipeline(
     if (available < neededForPack) {
       return PipelineResult.Failed(
         stage = PipelineStage.PACKING,
-        message = "Not enough free storage to pack to ${profile.tag} " +
+        message = "Not enough free storage to optimize this model " +
           "(need ${ByteFormat.formatBytes(neededForPack)}, ${ByteFormat.formatBytes(available)} available). " +
-          "Kept ${sourceGgufFile.name}.",
+          "The model you have was kept.",
         keptSourceFile = sourceGgufFile,
         failedSpec = spec,
       )
@@ -333,7 +294,7 @@ class DownloadPackPipeline(
         sourceFileName = sourceGgufFile.name,
         spec = spec,
         packProfile = profile,
-        packProgress = PackProgress(fraction = 0f, stage = "Starting ${profile.tag} packer…"),
+        packProgress = PackProgress(fraction = 0f, stage = "Starting…"),
       ),
     )
 
@@ -396,7 +357,7 @@ class DownloadPackPipeline(
         // Always keep the source .gguf on packing failure so the user doesn't lose a multi-GB download.
         PipelineResult.Failed(
           stage = PipelineStage.PACKING,
-          message = "Packing failed (${packResult.message}). Kept ${sourceGgufFile.name}.",
+          message = "${packResult.message.trimEnd('.')}. The model you have was kept.",
           keptSourceFile = sourceGgufFile.takeIf { it.exists() },
           failedSpec = spec,
         )

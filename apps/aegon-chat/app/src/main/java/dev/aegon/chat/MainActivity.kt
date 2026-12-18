@@ -11,7 +11,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -21,16 +20,23 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.aegon.chat.models.DownloadSpec
+import dev.aegon.chat.engine.DownloadPackChoice
 import dev.aegon.chat.models.ModelCatalog
+import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.settings.ThemeMode
+import dev.aegon.chat.ui.AppShell
+import dev.aegon.chat.ui.AppTab
+import dev.aegon.chat.ui.BackendSheetContent
 import dev.aegon.chat.ui.ChatScreen
-import dev.aegon.chat.ui.ModelManagerScreen
-import dev.aegon.chat.ui.SettingsSheet
+import dev.aegon.chat.ui.FirstRunPane
+import dev.aegon.chat.ui.ModelsActions
+import dev.aegon.chat.ui.ModelsPage
+import dev.aegon.chat.ui.ModelsScreen
+import dev.aegon.chat.ui.TransferSection
+import dev.aegon.chat.ui.SettingsActions
+import dev.aegon.chat.ui.SettingsScreen
+import dev.aegon.chat.ui.components.AegonSheet
 import dev.aegon.chat.ui.theme.AegonTheme
-
-private enum class AppRoute {
-  CHAT,
-  MODELS,
-}
 
 class MainActivity : ComponentActivity() {
   private val chatApp: AegonChatApp
@@ -41,7 +47,8 @@ class MainActivity : ComponentActivity() {
     enableEdgeToEdge()
 
     setContent {
-      val darkTheme = isSystemInDarkTheme()
+      val settings by chatApp.settings.collectAsStateWithLifecycle()
+      val darkTheme = settings.theme == ThemeMode.DARK
       LaunchedEffect(darkTheme) {
         enableEdgeToEdge(
           statusBarStyle = if (darkTheme) {
@@ -59,23 +66,14 @@ class MainActivity : ComponentActivity() {
 
       AegonTheme(darkTheme = darkTheme) {
         val modelState by chatApp.modelManagerState.collectAsStateWithLifecycle()
-        val settings by chatApp.settings.collectAsStateWithLifecycle()
         val messages by chatApp.chatController.messages.collectAsStateWithLifecycle()
         val engineStatus by chatApp.chatController.engineStatus.collectAsStateWithLifecycle()
 
-        var route by rememberSaveable {
-          mutableStateOf(if (modelState.hasInstalledModels) AppRoute.CHAT else AppRoute.MODELS)
-        }
-        var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+        var tab by rememberSaveable { mutableStateOf(AppTab.CHAT) }
+        var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
+        var showBackends by rememberSaveable { mutableStateOf(false) }
         var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
         var pendingTransferAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-        // Ensure first run with no models stays on Model Manager.
-        LaunchedEffect(modelState.hasInstalledModels, modelState.isScanning) {
-          if (!modelState.isScanning && !modelState.hasInstalledModels) {
-            route = AppRoute.MODELS
-          }
-        }
 
         val notificationPermLauncher = rememberLauncherForActivityResult(
           contract = ActivityResultContracts.RequestPermission(),
@@ -109,72 +107,98 @@ class MainActivity : ComponentActivity() {
           }
         }
 
-        when {
-          route == AppRoute.MODELS || !modelState.hasInstalledModels -> {
-            if (modelState.hasInstalledModels) {
-              BackHandler { route = AppRoute.CHAT }
+        val importFile = {
+          runWithNotificationPermissionCheck { importDocumentLauncher.launch(arrayOf("*/*")) }
+        }
+        val openModels = { page: ModelsPage ->
+          modelsPage = page
+          tab = AppTab.MODELS
+        }
+        val modelsActions = ModelsActions(
+          onStartChat = {
+            chatApp.dismissBanner()
+            tab = AppTab.CHAT
+          },
+          onSelectModel = { modelId ->
+            chatApp.selectActiveModel(modelId)
+            tab = AppTab.CHAT
+          },
+          onDeleteModel = { chatApp.deleteModel(it) },
+          onOptimizeModel = { model ->
+            runWithNotificationPermissionCheck { chatApp.optimizeExistingModel(model, settings.profile) }
+          },
+          onGetPreset = { preset ->
+            runWithNotificationPermissionCheck {
+              chatApp.startDownloadAndPack(preset.toDownloadSpec(), settings.downloadPackChoice)
             }
-            ModelManagerScreen(
-              state = modelState,
-              selectedPackChoice = settings.downloadPackChoice,
-              canNavigateBack = modelState.hasInstalledModels,
-              onBack = { route = AppRoute.CHAT },
-              onRescan = { chatApp.refreshModels(adoptExternal = true) },
-              onOpenSettings = { showSettingsSheet = true },
-              onSelectModel = { modelId ->
-                chatApp.selectActiveModel(modelId)
-                route = AppRoute.CHAT
-              },
-              onDeleteModel = { chatApp.deleteModel(it) },
-              onPackChoiceChange = { chatApp.updateDownloadPackChoice(it) },
-              onDownloadPreset = { preset, choice ->
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(preset.toDownloadSpec(), choice)
-                }
-              },
-              onDownloadCustomUrl = { spec, choice ->
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(spec, choice)
-                }
-              },
-              onResumePending = { pending, choice ->
-                val preset = ModelCatalog.byUrl(pending.url)
-                val spec = preset?.toDownloadSpec() ?: DownloadSpec(
-                  url = pending.url,
-                  fileName = pending.fileName,
-                  expectedBytes = pending.expectedBytes,
-                )
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(spec, choice)
-                }
-              },
-              onDiscardPending = { chatApp.clearPendingDownload(it) },
-              onImportFile = { importDocumentLauncher.launch(arrayOf("*/*")) },
-              onPackExistingModel = { model, profile, deleteSource ->
-                runWithNotificationPermissionCheck {
-                  chatApp.startPackExistingModel(model, profile, deleteSource)
-                }
-              },
-              onPauseTransfer = { chatApp.pauseActiveTransfer() },
-              onCancelTransfer = { keepSource -> chatApp.cancelActiveTransfer(keepSource) },
-              onResumePausedPack = {
-                runWithNotificationPermissionCheck {
-                  chatApp.resumePausedPack()
-                }
-              },
-              onDiscardPausedPack = { deleteSource -> chatApp.discardPausedPack(deleteSource) },
-              onRetryFailed = {
-                val spec = modelState.failedSpec ?: return@ModelManagerScreen
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(spec, modelState.failedPackChoice)
-                }
-              },
-              onDismissBanner = { chatApp.dismissBanner() },
+          },
+          onGetLink = { spec ->
+            runWithNotificationPermissionCheck {
+              chatApp.startDownloadAndPack(spec, settings.downloadPackChoice)
+            }
+          },
+          onImportFile = importFile,
+          onPause = { chatApp.pauseActiveTransfer() },
+          onCancel = { chatApp.cancelActiveTransfer() },
+          onResumeOptimize = {
+            runWithNotificationPermissionCheck { chatApp.resumePausedPack() }
+          },
+          onRetry = {
+            runWithNotificationPermissionCheck { chatApp.retryFailedTransfer() }
+          },
+          onDiscard = { chatApp.discardTransfer() },
+          onResumeDownload = { pending ->
+            val spec = ModelCatalog.byUrl(pending.url)?.toDownloadSpec() ?: DownloadSpec(
+              url = pending.url,
+              fileName = pending.fileName,
+              expectedBytes = pending.expectedBytes,
             )
-          }
+            runWithNotificationPermissionCheck {
+              chatApp.startDownloadAndPack(spec, settings.downloadPackChoice)
+            }
+          },
+          onDiscardDownload = { chatApp.clearPendingDownload(it) },
+          onProfileChange = { chatApp.updateDownloadPackChoice(DownloadPackChoice.of(it)) },
+          onRescan = { chatApp.refreshModels(adoptExternal = true) },
+          onDismissNotice = { chatApp.dismissBanner() },
+        )
 
-          else -> {
-            ChatScreen(
+        BackHandler(enabled = tab != AppTab.CHAT) { tab = AppTab.CHAT }
+
+        AppShell(tab = tab, onTabChange = { tab = it }) { shown ->
+          when (shown) {
+            AppTab.MODELS -> ModelsScreen(
+              state = modelState,
+              device = chatApp.device,
+              profile = settings.profile,
+              page = modelsPage,
+              onPageChange = { modelsPage = it },
+              actions = modelsActions,
+            )
+
+            AppTab.SETTINGS -> SettingsScreen(
+              settings = settings,
+              models = modelState,
+              deviceName = chatApp.device.name,
+              actions = SettingsActions(
+                onThemeChange = { chatApp.updateTheme(it) },
+                onProfileChange = modelsActions.onProfileChange,
+                onImportFile = {
+                  importFile()
+                  openModels(ModelsPage.INSTALLED)
+                },
+                onOpenBackends = { showBackends = true },
+                onOpenModels = { openModels(ModelsPage.INSTALLED) },
+                onSpeculativeChange = { chatApp.updateSpeculativeDecoding(it) },
+                onContextSizeChange = { chatApp.updateContextSize(it) },
+                onMaxOutputTokensChange = { chatApp.updateMaxOutputTokens(it) },
+                onTemperatureChange = { chatApp.updateTemperature(it) },
+                onChatTemplateChange = { chatApp.updateChatTemplate(it) },
+                onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
+              ),
+            )
+
+            AppTab.CHAT -> ChatScreen(
               messages = messages,
               engineStatus = engineStatus,
               activeModel = modelState.activeModel,
@@ -182,24 +206,42 @@ class MainActivity : ComponentActivity() {
               onSend = { chatApp.sendMessage(it) },
               onStop = { chatApp.stopGeneration() },
               onNewChat = { chatApp.newChat() },
-              onOpenModels = { route = AppRoute.MODELS },
-              onOpenSettings = { showSettingsSheet = true },
+              onRegenerate = { chatApp.regenerateLast() },
+              onOpenModels = { tab = AppTab.MODELS },
+              onOpenBackends = { showBackends = true },
+              noModelContent = if (modelState.hasScanned) {
+                { modifier ->
+                  FirstRunPane(
+                    device = chatApp.device,
+                    onBrowse = { openModels(ModelsPage.BROWSE) },
+                    onImport = importFile,
+                    modifier = modifier,
+                    problem = modelState.errorMessage,
+                    progress = if (modelState.transfer != null || modelState.pausedDownloads.isNotEmpty()) {
+                      { TransferSection(modelState, settings.profile, modelsActions) }
+                    } else {
+                      null
+                    },
+                  )
+                }
+              } else {
+                null
+              },
             )
           }
         }
 
-        if (showSettingsSheet) {
-          SettingsSheet(
-            settings = settings,
-            onBackendChange = { chatApp.updateBackend(it) },
-            onTemperatureChange = { chatApp.updateTemperature(it) },
-            onMaxOutputTokensChange = { chatApp.updateMaxOutputTokens(it) },
-            onContextSizeChange = { chatApp.updateContextSize(it) },
-            onSpeculativeChange = { chatApp.updateSpeculativeDecoding(it) },
-            onChatTemplateChange = { chatApp.updateChatTemplate(it) },
-            onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
-            onDismiss = { showSettingsSheet = false },
-          )
+        if (showBackends) {
+          AegonSheet(onDismiss = { showBackends = false }) {
+            BackendSheetContent(
+              selected = settings.backend,
+              modelLabel = modelState.activeModel?.shortLabel,
+              onSelect = {
+                chatApp.updateBackend(it)
+                showBackends = false
+              },
+            )
+          }
         }
       }
     }
