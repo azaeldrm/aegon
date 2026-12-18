@@ -241,13 +241,36 @@ impl Drop for Gemma4VulkanModel {
     }
 }
 
+const VMAX: usize = 4;
+
+enum Gemma4OutMode<'a> {
+    NoLogits,
+    FullLogitsSingle,
+    FullLogitsBatch(&'a mut Vec<Vec<f32>>),
+    Argmax(&'a mut Vec<u32>),
+}
+
+/// K and V slices for the last non-shared sliding layer and last non-shared full layer of Gemma 4,
+/// laid out as f32 `[slot, kv_heads, head_dim]` matching `Gemma4CpuSession`'s KV cache convention
+/// (post q/k norm + RoPE for K, post unit RMSNorm for V).
+#[derive(Default, Clone, Debug)]
+pub struct MtpKvSlots {
+    pub sliding_k: Vec<f32>,
+    pub sliding_v: Vec<f32>,
+    pub full_k: Vec<f32>,
+    pub full_v: Vec<f32>,
+}
+
 pub struct Gemma4VulkanSession {
     pub model: Arc<Gemma4VulkanModel>,
     pub max_ctx: usize,
     pub pos: usize,
     kv_buf: VkBuf,
     act_buf: VkBuf,
-    io_buf: VkBuf, // [h_in(hs), ple_tok(layers*ple_dim), logits(vocab)]
+    io_buf: VkBuf, // host-visible: [h_batch(VMAX*hs), ple_batch(VMAX*total_ple), ids(16), logits(vocab)]
+    logits_dev_buf: VkBuf, // device-local: VMAX * vocab_size f32
+    argmax_val_buf: VkBuf, // device-local: VMAX * 256 f32
+    argmax_idx_buf: VkBuf, // device-local: VMAX * 256 u32
     off_h: u32,
     off_norm: u32,
     off_q_in: u32,
@@ -263,15 +286,15 @@ pub struct Gemma4VulkanSession {
     off_ple_gate: u32,
     off_rot: u32,
     io_ple_f32: u32,
+    io_ids_u32: u32,
     io_logits_f32: u32,
-    h_tmp: Vec<f32>,
-    ple_tok: Vec<f32>,
-    verify_act_buf: Option<VkBuf>,
-    verify_io_buf: Option<VkBuf>,
-    verify_q_buf: Option<VkBuf>,
-    verify_m_buf: Option<VkBuf>,
+    io_hidden_f32: u32,
+    verify_io_buf: Option<VkBuf>, // lazily allocated only for full-logits B > 1
     verify_h_tmp: Vec<f32>,
     verify_ple_tmp: Vec<f32>,
+    verify_hidden_buf: Vec<f32>,
+    verify_hidden_rows: usize,
+    mtp_kv_staging: Option<VkHostBuf>,
     handoff_staging: Option<VkHostBuf>,
     pending_staging: Option<PendingHostBuf>,
     last_handoff_phases: HandoffPhaseTimings,
@@ -288,34 +311,41 @@ impl Gemma4VulkanSession {
         let max_hd = cfg.head_dim.max(cfg.global_head_dim);
         let max_q = cfg.num_attention_heads * max_hd;
         let max_kv = cfg.num_key_value_heads * max_hd;
-        let ple_total = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        let ple_total = cfg.num_hidden_layers * ple_dim;
 
         let effective_ctx = max_ctx.min(model.max_ctx);
         let kv_buf = model.vk.alloc_buffer(model.kv_total_u32 * 4, false)?;
 
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
-        let off_h = cur; cur = align16(cur + hs as u32);
-        let off_norm = cur; cur = align16(cur + hs as u32);
-        let off_q_in = cur; cur = align16(cur + max_q as u32);
-        let off_q = cur; cur = align16(cur + max_q as u32);
-        let off_k = cur; cur = align16(cur + max_kv as u32);
-        let off_v = cur; cur = align16(cur + max_kv as u32);
-        let off_attn_out = cur; cur = align16(cur + max_q as u32);
-        let off_o = cur; cur = align16(cur + hs as u32);
-        let off_mlp_act = cur; cur = align16(cur + inter as u32);
-        let off_mlp_up = cur; cur = align16(cur + inter as u32);
-        let off_ple_all = cur; cur = align16(cur + ple_total.max(16) as u32);
-        let off_ple_tmp = cur; cur = align16(cur + ple_total.max(16) as u32);
-        let off_ple_gate = cur; cur = align16(cur + cfg.hidden_size_per_layer_input.max(16) as u32);
-        let max_rot = hs.max(inter).max(max_q).max(cfg.hidden_size_per_layer_input).max(16);
-        let off_rot = cur; cur = align16(cur + max_rot as u32);
+        let off_h = cur; cur = align16(cur + (VMAX * hs) as u32);
+        let off_norm = cur; cur = align16(cur + (VMAX * hs) as u32);
+        let off_q_in = cur; cur = align16(cur + (VMAX * max_q) as u32);
+        let off_q = cur; cur = align16(cur + (VMAX * max_q) as u32);
+        let off_k = cur; cur = align16(cur + (VMAX * max_kv) as u32);
+        let off_v = cur; cur = align16(cur + (VMAX * max_kv) as u32);
+        let off_attn_out = cur; cur = align16(cur + (VMAX * max_q) as u32);
+        let off_o = cur; cur = align16(cur + (VMAX * hs) as u32);
+        let off_mlp_act = cur; cur = align16(cur + (VMAX * inter) as u32);
+        let off_mlp_up = cur; cur = align16(cur + (VMAX * inter) as u32);
+        let off_ple_all = cur; cur = align16(cur + (VMAX * ple_total).max(16) as u32);
+        let off_ple_tmp = cur; cur = align16(cur + (VMAX * ple_total).max(16) as u32);
+        let off_ple_gate = cur; cur = align16(cur + (VMAX * ple_dim).max(16) as u32);
+        let max_rot = hs.max(inter).max(max_q).max(ple_dim).max(16);
+        let off_rot = cur; cur = align16(cur + (VMAX * max_rot) as u32);
 
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
 
-        let io_ple_f32 = align16(hs as u32);
-        let io_logits_f32 = align16(io_ple_f32 + ple_total.max(16) as u32);
-        let io_buf = model.vk.alloc_buffer((io_logits_f32 as usize + cfg.vocab_size) * 4, true)?;
+        let io_ple_f32 = align16((VMAX * hs) as u32);
+        let io_ids_u32 = align16(io_ple_f32 + (VMAX * ple_total).max(16) as u32);
+        let io_logits_f32 = align16(io_ids_u32 + 16);
+        let io_hidden_f32 = align16(io_logits_f32 + cfg.vocab_size as u32);
+        let io_total_f32 = align16(io_hidden_f32 + (VMAX * hs) as u32) as usize;
+        let io_buf = model.vk.alloc_buffer(io_total_f32 * 4, true)?;
+        let logits_dev_buf = model.vk.alloc_buffer(VMAX * cfg.vocab_size * 4, false)?;
+        let argmax_val_buf = model.vk.alloc_buffer(VMAX * 256 * 4, false)?;
+        let argmax_idx_buf = model.vk.alloc_buffer(VMAX * 256 * 4, false)?;
 
         Ok(Self {
             max_ctx: effective_ctx,
@@ -323,6 +353,9 @@ impl Gemma4VulkanSession {
             kv_buf,
             act_buf,
             io_buf,
+            logits_dev_buf,
+            argmax_val_buf,
+            argmax_idx_buf,
             off_h,
             off_norm,
             off_q_in,
@@ -338,15 +371,15 @@ impl Gemma4VulkanSession {
             off_ple_gate,
             off_rot,
             io_ple_f32,
+            io_ids_u32,
             io_logits_f32,
-            h_tmp: vec![0.0f32; hs],
-            ple_tok: vec![0.0f32; ple_total],
-            verify_act_buf: None,
+            io_hidden_f32,
             verify_io_buf: None,
-            verify_q_buf: None,
-            verify_m_buf: None,
-            verify_h_tmp: Vec::new(),
-            verify_ple_tmp: Vec::new(),
+            verify_h_tmp: vec![0.0f32; VMAX * hs],
+            verify_ple_tmp: vec![0.0f32; VMAX * ple_total],
+            verify_hidden_buf: vec![0.0f32; VMAX * hs],
+            verify_hidden_rows: 0,
+            mtp_kv_staging: None,
             handoff_staging: None,
             pending_staging: None,
             last_handoff_phases: HandoffPhaseTimings::default(),
@@ -357,64 +390,325 @@ impl Gemma4VulkanSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.verify_hidden_rows = 0;
     }
 
-    pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
-        let pos = self.pos;
-        if pos >= self.max_ctx {
+    /// Post-final-norm hidden state (`len == hidden_size`) for `row` of the last
+    /// `forward_verify_batch` / `forward_verify_argmax`, or `row == 0` after `forward_token` /
+    /// `forward_token_argmax` / `prefill_tokens`.
+    pub fn verify_hidden(&self, row: usize) -> &[f32] {
+        let hs = self.model.cfg.hidden_size;
+        assert!(
+            row < self.verify_hidden_rows,
+            "verify_hidden row {row} out of range (last step had {} rows)",
+            self.verify_hidden_rows
+        );
+        &self.verify_hidden_buf[row * hs..(row + 1) * hs]
+    }
+
+    /// Read K and V of the last non-shared sliding layer and last non-shared full layer for
+    /// positions `[from, to)`, dequantized to f32 `[slot, kv_heads, head_dim]` matching
+    /// `Gemma4CpuSession`. Returns `Err` if `[from, to)` is invalid or includes positions already
+    /// evicted from the sliding window.
+    pub fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        if from > to {
+            return Err(format!("read_mtp_kv: invalid range [{from}, {to})"));
+        }
+        if to > self.pos {
+            return Err(format!(
+                "read_mtp_kv: end position {to} exceeds current session pos {}",
+                self.pos
+            ));
+        }
+        if from == to {
+            out.sliding_k.clear();
+            out.sliding_v.clear();
+            out.full_k.clear();
+            out.full_v.clear();
+            return Ok(());
+        }
+
+        let cfg = &self.model.cfg;
+        let first_shared = cfg.first_kv_shared_layer();
+        let n_kv = cfg.num_key_value_heads;
+        let last_sliding = self.model.layers[..first_shared]
+            .iter()
+            .rposition(|l| l.is_sliding);
+        let last_full = self.model.layers[..first_shared]
+            .iter()
+            .rposition(|l| !l.is_sliding);
+
+        if let Some(sl_idx) = last_sliding {
+            let sl = &self.model.layers[sl_idx];
+            let sw = cfg.sliding_window;
+            let eff_win = sw.min(sl.kv_cap as usize);
+            if self.pos > eff_win && from < self.pos - eff_win {
+                return Err(format!(
+                    "read_mtp_kv: position {from} evicted from sliding window (pos={}, sliding_window={sw}, cap={})",
+                    self.pos, sl.kv_cap
+                ));
+            }
+        }
+
+        let n_slots = to - from;
+        struct LayerPlan {
+            layer_idx: usize,
+            hd: usize,
+            q8_stride: usize,
+            sc_stride: usize,
+            s0: usize,
+            first_len: usize,
+            second_len: usize,
+            dst_k_q8: usize,
+            dst_k_sc: usize,
+            dst_v_q8: usize,
+            dst_v_sc: usize,
+        }
+
+        let mut total_words = 0usize;
+        let mut build_plan = |layer_idx: usize| -> LayerPlan {
+            let layer = &self.model.layers[layer_idx];
+            let hd = cfg.layer_head_dim(layer_idx);
+            let kv_dim = n_kv * hd;
+            let q8_stride = kv_dim / 4;
+            let sc_stride = kv_dim / 64;
+            let cap = layer.kv_cap as usize;
+            let s0 = if layer.is_sliding { from % cap } else { from };
+            let first_len = if layer.is_sliding { n_slots.min(cap - s0) } else { n_slots };
+            let second_len = n_slots - first_len;
+            let q8_words = n_slots * q8_stride;
+            let sc_words = n_slots * sc_stride;
+            let dst_k_q8 = total_words; total_words += q8_words;
+            let dst_k_sc = total_words; total_words += sc_words;
+            let dst_v_q8 = total_words; total_words += q8_words;
+            let dst_v_sc = total_words; total_words += sc_words;
+            LayerPlan {
+                layer_idx,
+                hd,
+                q8_stride,
+                sc_stride,
+                s0,
+                first_len,
+                second_len,
+                dst_k_q8,
+                dst_k_sc,
+                dst_v_q8,
+                dst_v_sc,
+            }
+        };
+
+        let sl_plan = last_sliding.map(&mut build_plan);
+        let fl_plan = last_full.map(&mut build_plan);
+
+        let total_bytes = total_words * 4;
+        if total_bytes == 0 {
+            out.sliding_k.clear();
+            out.sliding_v.clear();
+            out.full_k.clear();
+            out.full_v.clear();
+            return Ok(());
+        }
+
+        let need_alloc = match &self.mtp_kv_staging {
+            Some(b) => b.buf.size < total_bytes,
+            None => true,
+        };
+        if need_alloc {
+            if let Some(old) = self.mtp_kv_staging.take() {
+                self.model.vk.free_host_buffer(old);
+            }
+            let alloc_bytes = total_bytes.max(64 * 1024);
+            self.mtp_kv_staging = Some(self.model.vk.alloc_host_cached_buffer(alloc_bytes)?);
+        }
+
+        let staging = self.mtp_kv_staging.as_ref().unwrap();
+        let vk = &self.model.vk;
+        vk.begin_batch()?;
+        let copy_plan = |p: &LayerPlan| {
+            let layer = &self.model.layers[p.layer_idx];
+            for &(src_base_u32, dst_base_w, stride_w) in &[
+                (layer.kv_k_q8 as usize, p.dst_k_q8, p.q8_stride),
+                (layer.kv_k_sc as usize, p.dst_k_sc, p.sc_stride),
+                (layer.kv_v_q8 as usize, p.dst_v_q8, p.q8_stride),
+                (layer.kv_v_sc as usize, p.dst_v_sc, p.sc_stride),
+            ] {
+                let first_w = p.first_len * stride_w;
+                vk.cmd_copy(
+                    &self.kv_buf,
+                    (src_base_u32 + p.s0 * stride_w) * 4,
+                    &staging.buf,
+                    dst_base_w * 4,
+                    first_w * 4,
+                );
+                if p.second_len > 0 {
+                    let second_w = p.second_len * stride_w;
+                    vk.cmd_copy(
+                        &self.kv_buf,
+                        src_base_u32 * 4,
+                        &staging.buf,
+                        (dst_base_w + first_w) * 4,
+                        second_w * 4,
+                    );
+                }
+            }
+        };
+        if let Some(p) = &sl_plan { copy_plan(p); }
+        if let Some(p) = &fl_plan { copy_plan(p); }
+        vk.submit_and_wait()?;
+        vk.invalidate_host_buf(staging, 0, total_bytes)?;
+
+        let staged = unsafe { std::slice::from_raw_parts(staging.buf.mapped as *const u32, total_words) };
+
+        #[inline]
+        fn dequant_slots(
+            q8: &[u32],
+            sc: &[u32],
+            n_slots: usize,
+            n_kv: usize,
+            hd: usize,
+            out: &mut Vec<f32>,
+        ) {
+            let kv_dim = n_kv * hd;
+            let q8_stride = kv_dim / 4;
+            let sc_stride = kv_dim / 64;
+            let hd_q8 = hd / 4;
+            let hd_sc = hd / 64;
+            out.resize(n_slots * kv_dim, 0.0);
+            for s in 0..n_slots {
+                for h in 0..n_kv {
+                    let qrow = &q8[s * q8_stride + h * hd_q8..s * q8_stride + (h + 1) * hd_q8];
+                    let srow = &sc[s * sc_stride + h * hd_sc..s * sc_stride + (h + 1) * hd_sc];
+                    let dst = &mut out[s * kv_dim + h * hd..s * kv_dim + (h + 1) * hd];
+                    for (g, d32) in dst.chunks_exact_mut(32).enumerate() {
+                        let sw = srow[g >> 1];
+                        let amax = aegon_core::quant::f16_to_f32(if (g & 1) == 0 {
+                            sw as u16
+                        } else {
+                            (sw >> 16) as u16
+                        });
+                        let scale = amax * (1.0 / 127.0);
+                        let words = &qrow[g * 8..g * 8 + 8];
+                        for (wi, &w) in words.iter().enumerate() {
+                            let b0 = ((w as i8).max(-127)) as f32 * scale;
+                            let b1 = (((w >> 8) as i8).max(-127)) as f32 * scale;
+                            let b2 = (((w >> 16) as i8).max(-127)) as f32 * scale;
+                            let b3 = (((w >> 24) as i8).max(-127)) as f32 * scale;
+                            let o = wi * 4;
+                            d32[o] = b0;
+                            d32[o + 1] = b1;
+                            d32[o + 2] = b2;
+                            d32[o + 3] = b3;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(p) = &sl_plan {
+            let q8_w = n_slots * p.q8_stride;
+            let sc_w = n_slots * p.sc_stride;
+            dequant_slots(&staged[p.dst_k_q8..p.dst_k_q8 + q8_w], &staged[p.dst_k_sc..p.dst_k_sc + sc_w], n_slots, n_kv, p.hd, &mut out.sliding_k);
+            dequant_slots(&staged[p.dst_v_q8..p.dst_v_q8 + q8_w], &staged[p.dst_v_sc..p.dst_v_sc + sc_w], n_slots, n_kv, p.hd, &mut out.sliding_v);
+        } else {
+            out.sliding_k.clear();
+            out.sliding_v.clear();
+        }
+        if let Some(p) = &fl_plan {
+            let q8_w = n_slots * p.q8_stride;
+            let sc_w = n_slots * p.sc_stride;
+            dequant_slots(&staged[p.dst_k_q8..p.dst_k_q8 + q8_w], &staged[p.dst_k_sc..p.dst_k_sc + sc_w], n_slots, n_kv, p.hd, &mut out.full_k);
+            dequant_slots(&staged[p.dst_v_q8..p.dst_v_q8 + q8_w], &staged[p.dst_v_sc..p.dst_v_sc + sc_w], n_slots, n_kv, p.hd, &mut out.full_v);
+        } else {
+            out.full_k.clear();
+            out.full_v.clear();
+        }
+        Ok(())
+    }
+
+    /// Unified bit-exact Gemma 4 forward pass for `tokens.len() in 1..=4`.
+    /// Both plain decode (`B=1`) and speculative verify (`B=1..4`) execute the exact same shaders,
+    /// fusion schedule, and GPU softcapping/argmax so every verified row is bit-identical to plain decode!
+    fn run_forward_batch(&mut self, tokens: &[u32], out_mode: Gemma4OutMode<'_>) -> Result<(), String> {
+        let b = tokens.len();
+        if b == 0 || b > VMAX {
+            return Err("Gemma4 forward batch expects 1..=4 tokens".into());
+        }
+        let pos0 = self.pos;
+        if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
-        let m = &self.model;
+        let m = Arc::clone(&self.model);
         let cfg = &m.cfg;
         let vk = &m.vk;
         let hs = cfg.hidden_size;
         let hs_u = hs as u32;
         let eps = cfg.rms_norm_eps;
         let ple_dim = cfg.hidden_size_per_layer_input;
-
-        // 1. Token embedding * sqrt(hs) + PLE preparation
-        m.weights.lookup_row_f32("embed", token_id as usize, &mut self.h_tmp)?;
-        let emb_scale = (hs as f32).sqrt();
-        for v in &mut self.h_tmp {
-            *v *= emb_scale;
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(self.h_tmp.as_ptr() as *const u8, self.io_buf.mapped, hs * 4);
-        }
+        let b_u = b as u32;
+        let compute_logits = !matches!(out_mode, Gemma4OutMode::NoLogits);
 
         let max_layers = if compute_logits {
             cfg.num_hidden_layers
         } else {
             cfg.first_kv_shared_layer()
         };
+        let active_ple = max_layers * ple_dim;
+        let active_ple_u = active_ple as u32;
 
-        if ple_dim > 0 {
-            m.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
-            let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
-            let active_ple = max_layers * ple_dim;
-            for v in &mut self.ple_tok[..active_ple] {
-                *v *= tok_scale;
-            }
-            unsafe {
-                let dst = self.io_buf.mapped.add(self.io_ple_f32 as usize * 4);
-                ptr::copy_nonoverlapping(self.ple_tok.as_ptr() as *const u8, dst, active_ple * 4);
-            }
+        if b > 1 && matches!(out_mode, Gemma4OutMode::FullLogitsBatch(_)) && self.verify_io_buf.is_none() {
+            self.verify_io_buf = Some(vk.alloc_buffer(VMAX * cfg.vocab_size * 4, true)?);
         }
 
-        // 2. Record entire Gemma 4 forward pass (including GPU PLE projection!) into ONE Vulkan command buffer!
+        let prof = vk.is_profiling();
+        let t_cpu0 = if prof { Some(std::time::Instant::now()) } else { None };
+        let emb_scale = (hs as f32).sqrt();
+        let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+        for t in 0..b {
+            let tid = tokens[t] as usize;
+            let hs_sl = &mut self.verify_h_tmp[t * hs..(t + 1) * hs];
+            m.weights.lookup_row_f32("embed", tid, hs_sl)?;
+            for v in hs_sl.iter_mut() {
+                *v *= emb_scale;
+            }
+            if ple_dim > 0 {
+                let ps = &mut self.verify_ple_tmp[t * active_ple..(t + 1) * active_ple];
+                // lookup_row_f32 expects full ple_total slice when max_layers < num_hidden_layers
+                if max_layers == cfg.num_hidden_layers {
+                    m.weights.lookup_row_f32("ple", tid, ps)?;
+                } else {
+                    let full_len = cfg.num_hidden_layers * ple_dim;
+                    let mut tmp = vec![0.0f32; full_len];
+                    m.weights.lookup_row_f32("ple", tid, &mut tmp)?;
+                    ps.copy_from_slice(&tmp[..active_ple]);
+                }
+                for v in ps.iter_mut() {
+                    *v *= tok_scale;
+                }
+            }
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(self.verify_h_tmp.as_ptr() as *const u8, self.io_buf.mapped, b * hs * 4);
+            if ple_dim > 0 && active_ple > 0 {
+                let dst = self.io_buf.mapped.add(self.io_ple_f32 as usize * 4);
+                ptr::copy_nonoverlapping(self.verify_ple_tmp.as_ptr() as *const u8, dst, b * active_ple * 4);
+            }
+        }
+        let t_cpu1 = if prof { Some(std::time::Instant::now()) } else { None };
+
         vk.begin_batch()?;
-        vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h as usize * 4, hs * 4);
-        if ple_dim > 0 {
-            let active_ple = max_layers * ple_dim;
+        if prof { vk.prof_begin(); }
+        vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h as usize * 4, b * hs * 4);
+        if ple_dim > 0 && active_ple > 0 {
             vk.cmd_copy(
                 &self.io_buf,
                 self.io_ple_f32 as usize * 4,
                 &self.act_buf,
                 self.off_ple_all as usize * 4,
-                active_ple * 4,
+                b * active_ple * 4,
             );
         }
         vk.barrier_transfer();
+        if prof { vk.prof_mark("upload"); }
 
         // Overlap layer 0's pre-attn RMSNorm with ple_model_proj (both read off_h, write disjoint targets)!
         if max_layers > 0 {
@@ -422,33 +716,40 @@ impl Gemma4VulkanSession {
             vk.dispatch(
                 &vk.p_rmsnorm,
                 &[&self.act_buf, &m.slabs[l0.slab_idx], &self.act_buf],
-                &RmsNormPush { group_size: hs_u, x_off: self.off_h, w_off: l0.in_norm_f32, y_off: self.off_norm, eps },
-                1, 1, 1,
+                &RmsNormPush {
+                    group_size: hs_u,
+                    x_off: self.off_h,
+                    w_off: l0.in_norm_f32 | 0x8000_0000,
+                    y_off: self.off_norm,
+                    eps,
+                },
+                b_u, 1, 1,
             )?;
         }
         if let Some(mp) = &m.ple_model_proj {
-            let active_ple = (max_layers * ple_dim) as u32;
             let mp_scale = (hs as f32).powf(-0.5);
             let mp_x = if mp.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_h, self.off_rot, hs_u, mp.had_log2)?;
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_h, self.off_rot, b_u * hs_u, mp.had_log2)?;
                 vk.barrier();
                 self.off_rot
             } else {
                 self.off_h
             };
-            vk.dispatch_mat_gemv(
+            vk.dispatch_mat_verify(
                 &m.final_norm_slab,
                 mp,
-                Some(active_ple),
+                Some(active_ple_u),
                 &self.act_buf,
                 &self.act_buf,
                 mp_x / 4,
                 self.off_ple_tmp,
+                b_u,
+                active_ple_u,
                 mp_scale,
+                0,
                 0,
             )?;
             vk.barrier();
-            // Fused PLE proj norm + scaled residual add into off_ple_all (1 dispatch instead of 2!)
             vk.dispatch(
                 &vk.p_rmsnorm_fuse,
                 &[&self.act_buf, &m.final_norm_slab, &m.final_norm_slab],
@@ -463,76 +764,51 @@ impl Gemma4VulkanSession {
                     x_scale: std::f32::consts::FRAC_1_SQRT_2,
                     h_scale: 1.0,
                 },
-                max_layers as u32, 1, 1,
+                b_u * (max_layers as u32), 1, 1,
             )?;
             vk.barrier();
+            if prof { vk.prof_mark("ple_init"); }
         } else if max_layers > 0 {
             vk.barrier();
+            if prof { vk.prof_mark("norm"); }
         }
 
+        let sw = cfg.sliding_window as u32;
         for l in 0..max_layers {
             let layer = &m.layers[l];
             let slab = &m.slabs[layer.slab_idx];
             let hd = cfg.layer_head_dim(l) as u32;
             let n_heads = cfg.num_attention_heads as u32;
             let n_kv = cfg.num_key_value_heads as u32;
+            let q_dim = n_heads * hd;
             let kv_stride = n_kv * hd;
 
             // off_norm ALREADY holds rmsnorm(h, layer.in_norm) from pre-loop (l=0) or prior layer's fused epilogue!
             let qkv_x = if layer.q.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, hs_u, layer.q.had_log2)?;
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.q.had_log2)?;
                 vk.barrier();
                 self.off_rot
             } else {
                 self.off_norm
             };
-            // Q (and K, V if not KV-shared)
-            vk.dispatch_mat_gemv(
-                slab,
-                &layer.q,
-                None,
-                &self.act_buf,
-                &self.act_buf,
-                qkv_x / 4,
-                self.off_q_in,
-                1.0,
-                0,
-            )?;
+            vk.dispatch_mat_verify(slab, &layer.q, None, &self.act_buf, &self.act_buf, qkv_x / 4, self.off_q_in, b_u, q_dim, 1.0, 0, 0)?;
             if !layer.shared {
                 let km = layer.k.as_ref().unwrap();
                 let vm = layer.v.as_ref().unwrap();
-                vk.dispatch_mat_gemv(
-                    slab,
-                    km,
-                    None,
-                    &self.act_buf,
-                    &self.act_buf,
-                    qkv_x / 4,
-                    self.off_k,
-                    1.0,
-                    0,
-                )?;
-                vk.dispatch_mat_gemv(
-                    slab,
-                    vm,
-                    None,
-                    &self.act_buf,
-                    &self.act_buf,
-                    qkv_x / 4,
-                    self.off_v,
-                    1.0,
-                    0,
-                )?;
+                vk.dispatch_mat_verify(slab, km, None, &self.act_buf, &self.act_buf, qkv_x / 4, self.off_k, b_u, kv_stride, 1.0, 0, 0)?;
+                vk.dispatch_mat_verify(slab, vm, None, &self.act_buf, &self.act_buf, qkv_x / 4, self.off_v, b_u, kv_stride, 1.0, 0, 0)?;
             }
             vk.barrier();
+            if prof { vk.prof_mark("qkv"); }
 
-            // Q/K norm + RoPE + V unit-norm + KV write
+            // Single 2D batched Q/K norm + RoPE + V unit-norm + KV write across all b_u tokens!
             let (rope_angles, rope_theta) = if layer.is_sliding {
                 (hd / 2, cfg.rope_theta_sliding)
             } else {
                 (((hd as f32) * cfg.partial_rotary_factor_full * 0.5).round() as u32, cfg.rope_theta_full)
             };
-            let kv_slot = if layer.is_sliding { (pos as u32) % layer.kv_cap } else { pos as u32 };
+            let kv_slot = if layer.is_sliding { (pos0 as u32) % layer.kv_cap } else { pos0 as u32 };
+            let norm_v = if layer.is_sliding { (layer.kv_cap << 1) | 1 } else { 1 };
             let wg_cnt = if layer.shared { n_heads } else { n_heads + n_kv };
             vk.dispatch(
                 &vk.p_qknorm_rope_q8,
@@ -557,23 +833,23 @@ impl Gemma4VulkanSession {
                     kv_v_sc_off: layer.kv_v_sc,
                     kv_slot,
                     kv_stride,
-                    pos: pos as u32,
+                    pos: pos0 as u32,
                     rope_theta,
                     eps,
-                    norm_v: 1,
+                    norm_v,
                 },
-                wg_cnt, 1, 1,
+                wg_cnt, b_u, 1,
             )?;
             vk.barrier();
+            if prof { vk.prof_mark("rope"); }
 
-            // GQA Attention (Q8_G32 KV cache, Gemma 4 scale = 1.0!)
-            let sw = cfg.sliding_window as u32;
-            let start_pos = if layer.is_sliding && (pos as u32 + 1) > sw {
-                (pos as u32 + 1) - sw
+            // Single 2D batched GQA Attention (Q8_G32 KV cache, Gemma 4 scale = 1.0!)
+            let start_pos = if layer.is_sliding && (pos0 as u32 + 1) > sw {
+                (pos0 as u32 + 1) - sw
             } else {
                 0
             };
-            let seq_len = (pos as u32 + 1) - start_pos;
+            let seq_len = (pos0 as u32 + 1) - start_pos;
             vk.dispatch(
                 &vk.p_attn_q8,
                 &[&self.act_buf, &self.kv_buf, &self.act_buf, &self.act_buf],
@@ -595,30 +871,22 @@ impl Gemma4VulkanSession {
                     out_off: self.off_attn_out,
                     scale: 1.0,
                 },
-                n_heads, 1, 1,
+                n_heads, b_u, 1,
             )?;
             vk.barrier();
+            if prof { vk.prof_mark("attn"); }
 
-            // O proj -> FUSED(post_attn_norm + residual add + pre_ffn_norm) [1 barrier instead of 3!]
+            // O proj -> FUSED(post_attn_norm + residual add + pre_ffn_norm)
             let o_x = if layer.o.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, layer.o.cols, layer.o.had_log2)?;
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, b_u * layer.o.cols, layer.o.had_log2)?;
                 vk.barrier();
                 self.off_rot
             } else {
                 self.off_attn_out
             };
-            vk.dispatch_mat_gemv(
-                slab,
-                &layer.o,
-                None,
-                &self.act_buf,
-                &self.act_buf,
-                o_x / 4,
-                self.off_o,
-                1.0,
-                0,
-            )?;
+            vk.dispatch_mat_verify(slab, &layer.o, None, &self.act_buf, &self.act_buf, o_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
             vk.barrier();
+            if prof { vk.prof_mark("o_proj"); }
             vk.dispatch(
                 &vk.p_rmsnorm_fuse,
                 &[&self.act_buf, slab, slab],
@@ -633,19 +901,20 @@ impl Gemma4VulkanSession {
                     x_scale: 1.0,
                     h_scale: 1.0,
                 },
-                1, 1, 1,
+                b_u, 1, 1,
             )?;
             vk.barrier();
+            if prof { vk.prof_mark("norm"); }
 
-            // GeGLU MLP -> down
+            // Fused GeGLU MLP -> down
             let mlp_x = if layer.gate.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, hs_u, layer.gate.had_log2)?;
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.gate.had_log2)?;
                 vk.barrier();
                 self.off_rot
             } else {
                 self.off_norm
             };
-            vk.dispatch_mat_gemv_glu(
+            vk.dispatch_mat_verify_glu(
                 slab,
                 &layer.gate,
                 &layer.up,
@@ -654,28 +923,22 @@ impl Gemma4VulkanSession {
                 mlp_x / 4,
                 self.off_mlp_act,
                 self.off_mlp_up,
+                b_u,
+                layer.gate.rows,
                 1,
             )?;
             vk.barrier();
+            if prof { vk.prof_mark("ffn_gu"); }
             let down_x = if layer.down.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, layer.down.cols, layer.down.had_log2)?;
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * layer.down.cols, layer.down.had_log2)?;
                 vk.barrier();
                 self.off_rot
             } else {
                 self.off_mlp_act
             };
-            vk.dispatch_mat_gemv(
-                slab,
-                &layer.down,
-                None,
-                &self.act_buf,
-                &self.act_buf,
-                down_x / 4,
-                self.off_o,
-                1.0,
-                0,
-            )?;
+            vk.dispatch_mat_verify(slab, &layer.down, None, &self.act_buf, &self.act_buf, down_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
             vk.barrier();
+            if prof { vk.prof_mark("ffn_down"); }
 
             // Determine next pre-norm weights (next layer's in_norm, or final_norm on last layer)
             let (next_w2_slab, next_w2_off) = if l + 1 < max_layers {
@@ -689,7 +952,6 @@ impl Gemma4VulkanSession {
 
             // Per-Layer Embedding (PLE) residual + layer_scalar + next pre-norm fusion
             if let (Some(pg), Some(pp)) = (&layer.ple_gate, &layer.ple_proj) {
-                // FUSED(post_ffn_norm + residual add) [1 barrier instead of 2!]
                 vk.dispatch(
                     &vk.p_rmsnorm_fuse,
                     &[&self.act_buf, slab, slab],
@@ -704,19 +966,19 @@ impl Gemma4VulkanSession {
                         x_scale: 1.0,
                         h_scale: 1.0,
                     },
-                    1, 1, 1,
+                    b_u, 1, 1,
                 )?;
                 vk.barrier();
-                // FUSED(ple_gate GEMV + gelu_tanh * ple_all[l]) [1 barrier instead of 2!]
+                // FUSED(ple_gate GEMM + gelu_tanh * ple_all[t, l]) for all b_u tokens!
                 let p_off = self.off_ple_all + (l * ple_dim) as u32;
                 let pg_x = if pg.had_log2 > 0 {
-                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_h, self.off_rot, pg.cols, pg.had_log2)?;
+                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_h, self.off_rot, b_u * pg.cols, pg.had_log2)?;
                     vk.barrier();
                     self.off_rot
                 } else {
                     self.off_h
                 };
-                vk.dispatch_mat_gemv(
+                vk.dispatch_mat_verify(
                     slab,
                     pg,
                     None,
@@ -724,30 +986,23 @@ impl Gemma4VulkanSession {
                     &self.act_buf,
                     pg_x / 4,
                     self.off_ple_gate,
+                    b_u,
+                    ple_dim as u32,
                     1.0,
                     p_off,
+                    active_ple_u,
                 )?;
                 vk.barrier();
                 let pp_x = if pp.had_log2 > 0 {
-                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_ple_gate, self.off_rot, pp.cols, pp.had_log2)?;
+                    vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_ple_gate, self.off_rot, b_u * pp.cols, pp.had_log2)?;
                     vk.barrier();
                     self.off_rot
                 } else {
                     self.off_ple_gate
                 };
-                vk.dispatch_mat_gemv(
-                    slab,
-                    pp,
-                    None,
-                    &self.act_buf,
-                    &self.act_buf,
-                    pp_x / 4,
-                    self.off_o,
-                    1.0,
-                    0,
-                )?;
+                vk.dispatch_mat_verify(slab, pp, None, &self.act_buf, &self.act_buf, pp_x / 4, self.off_o, b_u, hs_u, 1.0, 0, 0)?;
                 vk.barrier();
-                // FUSED(post_ple_norm + residual add + layer.scalar + next in_norm/final_norm) [1 barrier instead of 4!]
+                // FUSED(post_ple_norm + residual add + layer.scalar + next in_norm/final_norm)
                 vk.dispatch(
                     &vk.p_rmsnorm_fuse,
                     &[&self.act_buf, slab, next_w2_slab],
@@ -762,11 +1017,11 @@ impl Gemma4VulkanSession {
                         x_scale: 1.0,
                         h_scale: layer.scalar,
                     },
-                    1, 1, 1,
+                    b_u, 1, 1,
                 )?;
                 vk.barrier();
+                if prof { vk.prof_mark("ple_layer"); }
             } else {
-                // FUSED(post_ffn_norm + residual add + layer.scalar + next in_norm/final_norm)
                 vk.dispatch(
                     &vk.p_rmsnorm_fuse,
                     &[&self.act_buf, slab, next_w2_slab],
@@ -781,9 +1036,10 @@ impl Gemma4VulkanSession {
                         x_scale: 1.0,
                         h_scale: layer.scalar,
                     },
-                    1, 1, 1,
+                    b_u, 1, 1,
                 )?;
                 vk.barrier();
+                if prof { vk.prof_mark("norm"); }
             }
         }
 
@@ -792,43 +1048,184 @@ impl Gemma4VulkanSession {
                 vk.dispatch(
                     &vk.p_rmsnorm,
                     &[&self.act_buf, &m.final_norm_slab, &self.act_buf],
-                    &RmsNormPush { group_size: hs_u, x_off: self.off_h, w_off: m.final_norm_f32, y_off: self.off_norm, eps },
-                    1, 1, 1,
+                    &RmsNormPush {
+                        group_size: hs_u,
+                        x_off: self.off_h,
+                        w_off: m.final_norm_f32 | 0x8000_0000,
+                        y_off: self.off_norm,
+                        eps,
+                    },
+                    b_u, 1, 1,
                 )?;
                 vk.barrier();
             }
+            let lm_had = m.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
+            let lm_x = if lm_had > 0 {
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, lm_had)?;
+                vk.barrier();
+                self.off_rot
+            } else {
+                self.off_norm
+            };
+            let vocab_u = cfg.vocab_size as u32;
+            let cap = cfg.final_logit_softcapping;
             for chunk in &m.lm_chunks {
-                vk.dispatch_mat_gemv(
+                vk.dispatch_mat_verify(
                     &chunk.slab,
                     &chunk.mat,
                     None,
                     &self.act_buf,
-                    &self.io_buf,
-                    self.off_norm / 4,
-                    self.io_logits_f32 + chunk.row_start,
+                    &self.logits_dev_buf,
+                    lm_x / 4,
+                    chunk.row_start,
+                    b_u,
+                    vocab_u,
                     1.0,
+                    0,
                     0,
                 )?;
             }
+            vk.barrier();
+            if prof { vk.prof_mark("lm_head"); }
+            match &out_mode {
+                Gemma4OutMode::Argmax(_) => {
+                    vk.cmd_argmax(
+                        &self.logits_dev_buf,
+                        &self.argmax_val_buf,
+                        &self.argmax_idx_buf,
+                        &self.io_buf,
+                        0,
+                        vocab_u,
+                        vocab_u,
+                        b_u,
+                        self.io_ids_u32,
+                        cap,
+                    )?;
+                    if prof { vk.prof_mark("argmax"); }
+                }
+                Gemma4OutMode::FullLogitsSingle => {
+                    if cap > 0.0 {
+                        vk.cmd_softcap(&self.logits_dev_buf, &self.io_buf, 0, self.io_logits_f32, vocab_u, cap)?;
+                    } else {
+                        vk.barrier_transfer();
+                        vk.cmd_copy(&self.logits_dev_buf, 0, &self.io_buf, self.io_logits_f32 as usize * 4, cfg.vocab_size * 4);
+                    }
+                    if prof { vk.prof_mark("softcap"); }
+                }
+                Gemma4OutMode::FullLogitsBatch(_) => {
+                    let (dst_buf, dst_off_f32) = if b == 1 {
+                        (&self.io_buf, self.io_logits_f32)
+                    } else {
+                        (self.verify_io_buf.as_ref().unwrap(), 0u32)
+                    };
+                    if cap > 0.0 {
+                        vk.cmd_softcap(&self.logits_dev_buf, dst_buf, 0, dst_off_f32, b_u * vocab_u, cap)?;
+                    } else {
+                        vk.barrier_transfer();
+                        vk.cmd_copy(&self.logits_dev_buf, 0, dst_buf, dst_off_f32 as usize * 4, b * cfg.vocab_size * 4);
+                    }
+                    if prof { vk.prof_mark("softcap"); }
+                }
+                Gemma4OutMode::NoLogits => {}
+            }
+            // Piggyback post-final-norm hidden states (only b * hs * 4 bytes, <= 40 KB) onto existing readback.
+            vk.barrier_transfer();
+            vk.cmd_copy(
+                &self.act_buf,
+                self.off_norm as usize * 4,
+                &self.io_buf,
+                self.io_hidden_f32 as usize * 4,
+                b * hs * 4,
+            );
         }
+        let t_cpu2 = if prof { Some(std::time::Instant::now()) } else { None };
 
         vk.submit_and_wait()?;
-        self.pos += 1;
-
+        let t_cpu3 = if prof { Some(std::time::Instant::now()) } else { None };
+        self.pos += b;
         if compute_logits {
             unsafe {
-                let src = (self.io_buf.mapped as *const f32).add(self.io_logits_f32 as usize);
-                ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
+                let src = (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize);
+                ptr::copy_nonoverlapping(src, self.verify_hidden_buf.as_mut_ptr(), b * hs);
             }
-            if cfg.final_logit_softcapping > 0.0 {
-                let cap = cfg.final_logit_softcapping;
-                let inv = 1.0 / cap;
-                for v in &mut self.logits {
-                    *v = (*v * inv).tanh() * cap;
+            self.verify_hidden_rows = b;
+        } else {
+            self.verify_hidden_rows = 0;
+        }
+
+        match out_mode {
+            Gemma4OutMode::NoLogits => {}
+            Gemma4OutMode::FullLogitsSingle => {
+                unsafe {
+                    let src = (self.io_buf.mapped as *const f32).add(self.io_logits_f32 as usize);
+                    ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
+                }
+            }
+            Gemma4OutMode::FullLogitsBatch(out_logits) => {
+                let (src_ptr, base_f32) = if b == 1 {
+                    (self.io_buf.mapped as *const f32, self.io_logits_f32 as usize)
+                } else {
+                    (self.verify_io_buf.as_ref().unwrap().mapped as *const f32, 0usize)
+                };
+                out_logits.resize_with(b, || vec![0.0f32; cfg.vocab_size]);
+                for t in 0..b {
+                    out_logits[t].resize(cfg.vocab_size, 0.0);
+                    unsafe {
+                        let src = src_ptr.add(base_f32 + t * cfg.vocab_size);
+                        ptr::copy_nonoverlapping(src, out_logits[t].as_mut_ptr(), cfg.vocab_size);
+                    }
+                }
+            }
+            Gemma4OutMode::Argmax(out_ids) => {
+                out_ids.resize(b, 0);
+                unsafe {
+                    let src = (self.io_buf.mapped as *const u32).add(self.io_ids_u32 as usize);
+                    ptr::copy_nonoverlapping(src, out_ids.as_mut_ptr(), b);
                 }
             }
         }
+
+        if prof && compute_logits {
+            let t_cpu4 = std::time::Instant::now();
+            static CNT_P: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            static CNT_V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let show = if b == 1 {
+                CNT_P.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 5
+            } else if b == 4 {
+                CNT_V.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+            } else {
+                false
+            };
+            if show {
+                let emb_ms = (t_cpu1.unwrap() - t_cpu0.unwrap()).as_secs_f64() * 1e3;
+                let rec_ms = (t_cpu2.unwrap() - t_cpu1.unwrap()).as_secs_f64() * 1e3;
+                let wait_ms = (t_cpu3.unwrap() - t_cpu2.unwrap()).as_secs_f64() * 1e3;
+                let read_ms = (t_cpu4 - t_cpu3.unwrap()).as_secs_f64() * 1e3;
+                eprint!("[PROF Gemma4 B={b}] CPU emb={emb_ms:.2} rec={rec_ms:.2} wait={wait_ms:.2} read={read_ms:.2}ms");
+                if let Some((gtot, phases)) = vk.prof_collect_ms() {
+                    eprint!(" | GPU total={gtot:.2}ms:");
+                    for (k, v) in phases { eprint!(" {k}={v:.2}"); }
+                }
+                eprintln!();
+            }
+        }
         Ok(())
+    }
+
+    pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let mode = if compute_logits {
+            Gemma4OutMode::FullLogitsSingle
+        } else {
+            Gemma4OutMode::NoLogits
+        };
+        self.run_forward_batch(&[token_id], mode)
+    }
+
+    /// Single-token greedy decode using the exact same unified forward pass + GPU softcap & argmax.
+    pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        let mut ids = Vec::with_capacity(1);
+        self.run_forward_batch(&[token_id], Gemma4OutMode::Argmax(&mut ids))?;
+        Ok(ids[0])
     }
 
     /// High-throughput 32-token batched Vulkan prefill for Gemma 4 using branchless 4x4 `vk_q4_gemm`.
@@ -914,10 +1311,11 @@ impl Gemma4VulkanSession {
                         *v *= emb_scale;
                     }
                     if ple_dim > 0 {
-                        m.weights.lookup_row_f32("ple", tid, &mut self.ple_tok)?;
+                        let full_ple = cfg.num_hidden_layers * ple_dim;
+                        m.weights.lookup_row_f32("ple", tid, &mut self.verify_ple_tmp[..full_ple])?;
                         let dst = &mut ple_batch[t * prod_ple..(t + 1) * prod_ple];
                         for i in 0..prod_ple {
-                            dst[i] = self.ple_tok[i] * tok_scale;
+                            dst[i] = self.verify_ple_tmp[i] * tok_scale;
                         }
                     }
                 }
@@ -1218,266 +1616,24 @@ impl Gemma4VulkanSession {
         self.pos + batch_len <= self.max_ctx && (sw == 0 || self.pos + batch_len <= sw)
     }
 
-    /// Batched speculative verification for Gemma 4 (`2 <= tokens.len() <= 4`) in ONE Vulkan submission!
-    /// Evaluates all 42 layers + GPU PLE + `final_norm` + row-chunked `lm_head` via FP32 4x4 `vk_q4_gemm`
-    /// and returns exact logits for every token in the batch. Zero DeltaNet state means O(1) rollback!
+    /// Batched speculative verification for Gemma 4 (`1 <= tokens.len() <= 4`) in ONE Vulkan submission,
+    /// returning full GPU-softcapped FP32 logits bit-identical to `forward_token` (for sampled `temp > 0`).
     pub fn forward_verify_batch(
         &mut self,
         tokens: &[u32],
         out_logits: &mut Vec<Vec<f32>>,
     ) -> Result<(), String> {
-        let b = tokens.len();
-        if b < 2 || b > 4 {
-            return Err("Gemma4 forward_verify_batch expects 2..=4 tokens".into());
-        }
-        let pos0 = self.pos;
-        if pos0 + b > self.max_ctx {
-            return Err("context length exceeded".into());
-        }
-        let m = Arc::clone(&self.model);
-        let cfg = &m.cfg;
-        let vk = &m.vk;
-        let hs = cfg.hidden_size;
-        let hs_u = hs as u32;
-        let inter = cfg.max_intermediate_size();
-        let eps = cfg.rms_norm_eps;
-        let max_hd = cfg.head_dim.max(cfg.global_head_dim);
-        let max_q = cfg.num_attention_heads * max_hd;
-        let max_kv = cfg.num_key_value_heads * max_hd;
-        let ple_dim = cfg.hidden_size_per_layer_input;
-        let total_ple = cfg.num_hidden_layers * ple_dim;
-        let bmax = 4usize;
-        let b_u = b as u32;
+        self.run_forward_batch(tokens, Gemma4OutMode::FullLogitsBatch(out_logits))
+    }
 
-        let align16 = |x: u32| -> u32 { (x + 15) & !15 };
-        let mut cur = 0u32;
-        let b_h = cur; cur = align16(cur + (bmax * hs) as u32);
-        let b_norm = cur; cur = align16(cur + (bmax * hs) as u32);
-        let b_q_in = cur; cur = align16(cur + (bmax * max_q) as u32);
-        let b_q = cur; cur = align16(cur + (bmax * max_q) as u32);
-        let b_k = cur; cur = align16(cur + (bmax * max_kv) as u32);
-        let b_v = cur; cur = align16(cur + (bmax * max_kv) as u32);
-        let b_attn = cur; cur = align16(cur + (bmax * max_q) as u32);
-        let b_o = cur; cur = align16(cur + (bmax * hs) as u32);
-        let b_gate = cur; cur = align16(cur + (bmax * inter) as u32);
-        let b_up = cur; cur = align16(cur + (bmax * inter) as u32);
-        let b_act = cur; cur = align16(cur + (bmax * inter) as u32);
-        let b_ple_all = cur; cur = align16(cur + (bmax * total_ple).max(16) as u32);
-        let b_ple_tmp = cur; cur = align16(cur + (bmax * total_ple).max(16) as u32);
-        let b_ple_gate = cur; cur = align16(cur + (bmax * ple_dim).max(16) as u32);
-        let max_q_cols = hs.max(inter).max(max_q).max(ple_dim).max(32);
-        let b_rot = cur; cur = align16(cur + (bmax * max_q_cols) as u32);
-
-        let in_ple_f32 = align16((bmax * hs) as u32);
-        let logits_io_f32 = align16(in_ple_f32 + (bmax * total_ple).max(16) as u32);
-
-        if self.verify_act_buf.is_none() {
-            self.verify_act_buf = Some(vk.alloc_buffer(cur as usize * 4, false)?);
-            let io_words = logits_io_f32 as usize + bmax * cfg.vocab_size;
-            self.verify_io_buf = Some(vk.alloc_buffer(io_words * 4, true)?);
-            self.verify_q_buf = Some(vk.alloc_buffer(bmax * max_q_cols, false)?);
-            self.verify_m_buf = Some(vk.alloc_buffer(bmax * (max_q_cols / 32) * 8, false)?);
-            self.verify_h_tmp = vec![0.0f32; bmax * hs];
-            self.verify_ple_tmp = vec![0.0f32; bmax * total_ple];
-        }
-        let batch_act = self.verify_act_buf.as_ref().unwrap();
-        let batch_io = self.verify_io_buf.as_ref().unwrap();
-        let batch_q = self.verify_q_buf.as_ref().unwrap();
-        let batch_m = self.verify_m_buf.as_ref().unwrap();
-
-        let emb_scale = (hs as f32).sqrt();
-        let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
-        for t in 0..b {
-            let tid = tokens[t] as usize;
-            let hs_sl = &mut self.verify_h_tmp[t * hs..(t + 1) * hs];
-            m.weights.lookup_row_f32("embed", tid, hs_sl)?;
-            for v in hs_sl.iter_mut() { *v *= emb_scale; }
-            if ple_dim > 0 {
-                let ps = &mut self.verify_ple_tmp[t * total_ple..(t + 1) * total_ple];
-                m.weights.lookup_row_f32("ple", tid, ps)?;
-                for v in ps.iter_mut() { *v *= tok_scale; }
-            }
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(self.verify_h_tmp.as_ptr() as *const u8, batch_io.mapped, b * hs * 4);
-            if ple_dim > 0 {
-                let dst = batch_io.mapped.add(in_ple_f32 as usize * 4);
-                ptr::copy_nonoverlapping(self.verify_ple_tmp.as_ptr() as *const u8, dst, b * total_ple * 4);
-            }
-        }
-
-        vk.begin_batch()?;
-        vk.cmd_copy(batch_io, 0, batch_act, b_h as usize * 4, b * hs * 4);
-        if ple_dim > 0 {
-            vk.cmd_copy(batch_io, in_ple_f32 as usize * 4, batch_act, b_ple_all as usize * 4, b * total_ple * 4);
-        }
-        vk.barrier_transfer();
-
-        if let Some(mp) = &m.ple_model_proj {
-            let total_ple_u = total_ple as u32;
-            let tot_ple = b_u * total_ple_u;
-            let mp_scale = (hs as f32).powf(-0.5);
-            let mp_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_h, b_rot, mp.cols, b_u, mp.had_log2, &[mp])?;
-            vk.dispatch_mat_gemm(&m.final_norm_slab, mp, Some(total_ple_u), batch_act, batch_q, batch_m, batch_act, mp_x, b_ple_tmp, b_u, total_ple_u)?;
-            vk.barrier();
-            vk.dispatch(
-                &vk.p_act_mul, &[batch_act, batch_act, batch_act],
-                &ActMulPush { count: tot_ple, a_off: b_ple_tmp, b_off: b_ple_tmp, d_off: b_ple_tmp, mode: 3, alpha: mp_scale, b_stride: 0 },
-                (tot_ple + 63) / 64, 1, 1,
-            )?;
-            vk.barrier();
-            vk.dispatch(
-                &vk.p_rmsnorm_fuse, &[batch_act, &m.final_norm_slab, &m.final_norm_slab],
-                &RmsNormFusePush {
-                    group_size: ple_dim as u32,
-                    x_off: b_ple_tmp, h_off: b_ple_all, y_off: 0,
-                    w1_off: m.ple_proj_norm_f32, w2_off: u32::MAX,
-                    eps, x_scale: std::f32::consts::FRAC_1_SQRT_2, h_scale: 1.0,
-                },
-                b_u * (cfg.num_hidden_layers as u32), 1, 1,
-            )?;
-            vk.barrier();
-        }
-
-        let tot_h = b_u * hs_u;
-        for l in 0..cfg.num_hidden_layers {
-            let layer = &m.layers[l];
-            let slab = &m.slabs[layer.slab_idx];
-            let hd = cfg.layer_head_dim(l) as u32;
-            let inter_u = layer.gate.rows;
-            let tot_inter = b_u * inter_u;
-            let n_heads = cfg.num_attention_heads as u32;
-            let n_kv = cfg.num_key_value_heads as u32;
-            let q_dim = n_heads * hd;
-            let kv_stride = n_kv * hd;
-
-            vk.dispatch(&vk.p_rmsnorm, &[batch_act, slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: layer.in_norm_f32 | 0x8000_0000, y_off: b_norm, eps }, b_u, 1, 1)?;
-            vk.barrier();
-            let qkv_x = if layer.shared {
-                vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, layer.q.had_log2, &[&layer.q])?
-            } else {
-                let km = layer.k.as_ref().unwrap();
-                let vm = layer.v.as_ref().unwrap();
-                vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, layer.q.had_log2, &[&layer.q, km, vm])?
-            };
-
-            vk.dispatch_mat_gemm(slab, &layer.q, None, batch_act, batch_q, batch_m, batch_act, qkv_x, b_q_in, b_u, q_dim)?;
-            if !layer.shared {
-                let km = layer.k.as_ref().unwrap();
-                let vm = layer.v.as_ref().unwrap();
-                vk.dispatch_mat_gemm(slab, km, None, batch_act, batch_q, batch_m, batch_act, qkv_x, b_k, b_u, kv_stride)?;
-                vk.dispatch_mat_gemm(slab, vm, None, batch_act, batch_q, batch_m, batch_act, qkv_x, b_v, b_u, kv_stride)?;
-            }
-            vk.barrier();
-
-            let (rope_angles, rope_theta) = if layer.is_sliding {
-                (hd / 2, cfg.rope_theta_sliding)
-            } else {
-                (((hd as f32) * cfg.partial_rotary_factor_full * 0.5).round() as u32, cfg.rope_theta_full)
-            };
-            let wg_cnt = if layer.shared { n_heads } else { n_heads + n_kv };
-            for t in 0..b_u {
-                let p_cur = pos0 as u32 + t;
-                let kv_slot = if layer.is_sliding { p_cur % layer.kv_cap } else { p_cur };
-                vk.dispatch(
-                    &vk.p_qknorm_rope_q8, &[batch_act, slab, batch_act, &self.kv_buf],
-                    &QkNormRopeQ8Push {
-                        n_heads, n_kv, hd, rope_angles, rope_pair_stride: hd / 2, rope_denom: hd,
-                        q_in_off: b_q_in + t * q_dim, k_in_off: b_k + t * kv_stride, v_in_off: b_v + t * kv_stride,
-                        q_out_off: b_q + t * q_dim, gate_out_off: u32::MAX,
-                        q_norm_off: layer.q_norm_f32, k_norm_off: layer.k_norm_f32,
-                        kv_k_q8_off: layer.kv_k_q8, kv_k_sc_off: layer.kv_k_sc,
-                        kv_v_q8_off: layer.kv_v_q8, kv_v_sc_off: layer.kv_v_sc,
-                        kv_slot, kv_stride, pos: p_cur, rope_theta, eps, norm_v: 1,
-                    },
-                    wg_cnt, 1, 1,
-                )?;
-            }
-            vk.barrier();
-            let sw = cfg.sliding_window as u32;
-            for t in 0..b_u {
-                let p_cur = pos0 as u32 + t;
-                let start_pos = if layer.is_sliding && (p_cur + 1) > sw { (p_cur + 1) - sw } else { 0 };
-                let seq_len = (p_cur + 1) - start_pos;
-                vk.dispatch(
-                    &vk.p_attn_q8, &[batch_act, &self.kv_buf, batch_act, batch_act],
-                    &AttnQ8Push {
-                        n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
-                        is_sliding: if layer.is_sliding { sw } else { 0 }, start_pos, seq_len,
-                        q_off: b_q + t * q_dim, k_q8_off: layer.kv_k_q8, k_sc_off: layer.kv_k_sc,
-                        v_q8_off: layer.kv_v_q8, v_sc_off: layer.kv_v_sc,
-                        gate_off: u32::MAX, out_off: b_attn + t * q_dim, scale: 1.0,
-                    },
-                    n_heads, 1, 1,
-                )?;
-            }
-            vk.barrier();
-
-            let o_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_attn, b_rot, layer.o.cols, b_u, layer.o.had_log2, &[&layer.o])?;
-            vk.dispatch_mat_gemm(slab, &layer.o, None, batch_act, batch_q, batch_m, batch_act, o_x, b_o, b_u, hs_u)?;
-            vk.barrier();
-            vk.dispatch(&vk.p_rmsnorm_fuse, &[batch_act, slab, slab], &RmsNormFusePush { group_size: hs_u, x_off: b_o, h_off: b_h, y_off: b_norm, w1_off: layer.post_attn_norm_f32, w2_off: layer.pre_ffn_norm_f32, eps, x_scale: 1.0, h_scale: 1.0 }, b_u, 1, 1)?;
-            vk.barrier();
-            let mlp_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, layer.gate.had_log2, &[&layer.gate, &layer.up])?;
-            vk.dispatch_mat_gemm(slab, &layer.gate, None, batch_act, batch_q, batch_m, batch_act, mlp_x, b_gate, b_u, inter_u)?;
-            vk.dispatch_mat_gemm(slab, &layer.up, None, batch_act, batch_q, batch_m, batch_act, mlp_x, b_up, b_u, inter_u)?;
-            vk.barrier();
-            vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: tot_inter, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 1, alpha: 1.0, b_stride: 0 }, (tot_inter + 63) / 64, 1, 1)?;
-            vk.barrier();
-            let down_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_act, b_rot, inter_u, b_u, layer.down.had_log2, &[&layer.down])?;
-            vk.dispatch_mat_gemm(slab, &layer.down, None, batch_act, batch_q, batch_m, batch_act, down_x, b_o, b_u, hs_u)?;
-            vk.barrier();
-
-            if let (Some(pg), Some(pp)) = (&layer.ple_gate, &layer.ple_proj) {
-                vk.dispatch(&vk.p_rmsnorm_fuse, &[batch_act, slab, slab], &RmsNormFusePush { group_size: hs_u, x_off: b_o, h_off: b_h, y_off: 0, w1_off: layer.post_ffn_norm_f32, w2_off: u32::MAX, eps, x_scale: 1.0, h_scale: 1.0 }, b_u, 1, 1)?;
-                vk.barrier();
-                let ple_u = ple_dim as u32;
-                let total_ple_u = total_ple as u32;
-                let pg_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_h, b_rot, pg.cols, b_u, pg.had_log2, &[pg])?;
-                vk.dispatch_mat_gemm(slab, pg, None, batch_act, batch_q, batch_m, batch_act, pg_x, b_ple_gate, b_u, ple_u)?;
-                vk.barrier();
-                vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: ple_u, a_off: b_ple_gate, b_off: b_ple_all + (l * ple_dim) as u32, d_off: b_ple_gate, mode: 1, alpha: 1.0, b_stride: total_ple_u }, (ple_u + 63) / 64, b_u, 1)?;
-                vk.barrier();
-                let pp_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_ple_gate, b_rot, pp.cols, b_u, pp.had_log2, &[pp])?;
-                vk.dispatch_mat_gemm(slab, pp, None, batch_act, batch_q, batch_m, batch_act, pp_x, b_o, b_u, hs_u)?;
-                vk.barrier();
-                vk.dispatch(&vk.p_rmsnorm_fuse, &[batch_act, slab, slab], &RmsNormFusePush { group_size: hs_u, x_off: b_o, h_off: b_h, y_off: 0, w1_off: layer.post_ple_norm_f32, w2_off: u32::MAX, eps, x_scale: 1.0, h_scale: layer.scalar }, b_u, 1, 1)?;
-                vk.barrier();
-            } else {
-                vk.dispatch(&vk.p_rmsnorm_fuse, &[batch_act, slab, slab], &RmsNormFusePush { group_size: hs_u, x_off: b_o, h_off: b_h, y_off: 0, w1_off: layer.post_ffn_norm_f32, w2_off: u32::MAX, eps, x_scale: 1.0, h_scale: layer.scalar }, b_u, 1, 1)?;
-                vk.barrier();
-            }
-            let _ = tot_h;
-        }
-
-        // Final norm + row-chunked batched lm_head across all b verified tokens
-        vk.dispatch(&vk.p_rmsnorm, &[batch_act, &m.final_norm_slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: m.final_norm_f32 | 0x8000_0000, y_off: b_norm, eps }, b_u, 1, 1)?;
-        vk.barrier();
-        let lm_mats: Vec<&MatSlice> = m.lm_chunks.iter().map(|c| &c.mat).collect();
-        let lm_had = m.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
-        let lm_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, lm_had, &lm_mats)?;
-        for chunk in &m.lm_chunks {
-            vk.dispatch_mat_gemm(&chunk.slab, &chunk.mat, None, batch_act, batch_q, batch_m, batch_io, lm_x, logits_io_f32 + chunk.row_start, b_u, cfg.vocab_size as u32)?;
-        }
-
-        vk.submit_and_wait()?;
-        self.pos += b;
-        out_logits.resize_with(b, || vec![0.0f32; cfg.vocab_size]);
-        for t in 0..b {
-            out_logits[t].resize(cfg.vocab_size, 0.0);
-            unsafe {
-                let src = (batch_io.mapped as *const f32).add(logits_io_f32 as usize + t * cfg.vocab_size);
-                ptr::copy_nonoverlapping(src, out_logits[t].as_mut_ptr(), cfg.vocab_size);
-            }
-            if cfg.final_logit_softcapping > 0.0 {
-                let cap = cfg.final_logit_softcapping;
-                let inv = 1.0 / cap;
-                for v in &mut out_logits[t] {
-                    *v = (*v * inv).tanh() * cap;
-                }
-            }
-        }
-        Ok(())
+    /// Batched greedy speculative verification (`1 <= tokens.len() <= 4`): runs the exact same forward
+    /// pass + 2-stage GPU softcap & argmax (first-index-wins), reading back only `B` u32 token IDs!
+    pub fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        self.run_forward_batch(tokens, Gemma4OutMode::Argmax(out_ids))
     }
 
     /// O(1) zero-copy rollback for Gemma 4 speculative verification!
@@ -2780,13 +2936,17 @@ impl Drop for Gemma4VulkanSession {
         let b1 = std::mem::replace(&mut self.kv_buf, z());
         let b2 = std::mem::replace(&mut self.act_buf, z());
         let b3 = std::mem::replace(&mut self.io_buf, z());
+        let b4 = std::mem::replace(&mut self.logits_dev_buf, z());
+        let b5 = std::mem::replace(&mut self.argmax_val_buf, z());
+        let b6 = std::mem::replace(&mut self.argmax_idx_buf, z());
         if b1.buffer != 0 { vk.free_buffer(b1); }
         if b2.buffer != 0 { vk.free_buffer(b2); }
         if b3.buffer != 0 { vk.free_buffer(b3); }
-        if let Some(b) = self.verify_act_buf.take() { vk.free_buffer(b); }
+        if b4.buffer != 0 { vk.free_buffer(b4); }
+        if b5.buffer != 0 { vk.free_buffer(b5); }
+        if b6.buffer != 0 { vk.free_buffer(b6); }
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
-        if let Some(b) = self.verify_q_buf.take() { vk.free_buffer(b); }
-        if let Some(b) = self.verify_m_buf.take() { vk.free_buffer(b); }
+        if let Some(b) = self.mtp_kv_staging.take() { vk.free_host_buffer(b); }
         if let Some(b) = join_host_staging(&mut self.pending_staging) { vk.free_host_buffer(b); }
         if let Some(b) = self.handoff_staging.take() { vk.free_host_buffer(b); }
     }

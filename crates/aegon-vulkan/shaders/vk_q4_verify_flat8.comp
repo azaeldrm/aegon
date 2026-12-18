@@ -1,0 +1,156 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// High-bandwidth unified bit-exact zero-LDS Q4_G32 GEMV/GEMM for n_groups == 8 (cols == 256, Gemma 4 ple_proj)
+// and B = 1..4 (and arbitrary batch):
+// - 32 rows/WG (4 strips x 8 rows x 8 groups = 100% lane utilization, 0 barriers, 0 LDS!)
+// - X-chunk-outer across all 4 strips: loads each x vec4 ONCE (5x fewer L1 loads!)
+// - Hardware unpackUnorm4x8 unpacks each weight word ONCE across all B tokens!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint T_SPEC = 0u;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    float alpha;
+    uint ple_off;
+    uint ple_stride;
+} pc;
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1);
+    uint word = slab4[widx >> 2][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float finish_val(float acc, uint r, uint t_abs) {
+    float v = acc * (255.0 * pc.alpha);
+    if (pc.ple_off != 0u) {
+        float inner = 0.79788456 * (v + 0.044715 * v * v * v);
+        float th = tanh(clamp(inner, -10.0, 10.0));
+        v = (0.5 * v * (1.0 + th)) * y_out[pc.ple_off + t_abs * pc.ple_stride + r];
+    }
+    return v;
+}
+
+void reduce_and_store(float v0, float v1, float v2, float v3, uint r_base, uint sub_r, uint g, uint t_abs) {
+    v0 += subgroupShuffleXor(v0, 4u); v1 += subgroupShuffleXor(v1, 4u);
+    v2 += subgroupShuffleXor(v2, 4u); v3 += subgroupShuffleXor(v3, 4u);
+    v0 += subgroupShuffleXor(v0, 2u); v1 += subgroupShuffleXor(v1, 2u);
+    v2 += subgroupShuffleXor(v2, 2u); v3 += subgroupShuffleXor(v3, 2u);
+    v0 += subgroupShuffleXor(v0, 1u); v1 += subgroupShuffleXor(v1, 1u);
+    v2 += subgroupShuffleXor(v2, 1u); v3 += subgroupShuffleXor(v3, 1u);
+    if (g == 0u) {
+        uint r0 = r_base + sub_r;
+        uint yb = pc.y_f32_off + t_abs * pc.y_row_stride;
+        y_out[yb + r0]       = finish_val(v0, r0,       t_abs);
+        y_out[yb + r0 + 8u]  = finish_val(v1, r0 + 8u,  t_abs);
+        y_out[yb + r0 + 16u] = finish_val(v2, r0 + 16u, t_abs);
+        y_out[yb + r0 + 24u] = finish_val(v3, r0 + 24u, t_abs);
+    }
+}
+
+#define ACC_FLAT8_CHUNK(C, W0B, W1B, W2B, W3B) { \
+    vec4 x0 = x_vec[xb0 + (C)]; \
+    xs.x += dot(x0, vec4(1.0)); \
+    vec4 x1, x2, x3; \
+    if (t_cnt > 1u) { x1 = x_vec[xb1 + (C)]; xs.y += dot(x1, vec4(1.0)); } \
+    if (t_cnt > 2u) { x2 = x_vec[xb2 + (C)]; xs.z += dot(x2, vec4(1.0)); } \
+    if (t_cnt > 3u) { x3 = x_vec[xb3 + (C)]; xs.w += dot(x3, vec4(1.0)); } \
+    { \
+        vec4 u = unpackUnorm4x8(W0B); \
+        v0.x = fma(dot(u, x0), sc0, v0.x); \
+        if (t_cnt > 1u) v0.y = fma(dot(u, x1), sc0, v0.y); \
+        if (t_cnt > 2u) v0.z = fma(dot(u, x2), sc0, v0.z); \
+        if (t_cnt > 3u) v0.w = fma(dot(u, x3), sc0, v0.w); \
+    } \
+    { \
+        vec4 u = unpackUnorm4x8(W1B); \
+        v1.x = fma(dot(u, x0), sc1, v1.x); \
+        if (t_cnt > 1u) v1.y = fma(dot(u, x1), sc1, v1.y); \
+        if (t_cnt > 2u) v1.z = fma(dot(u, x2), sc1, v1.z); \
+        if (t_cnt > 3u) v1.w = fma(dot(u, x3), sc1, v1.w); \
+    } \
+    { \
+        vec4 u = unpackUnorm4x8(W2B); \
+        v2.x = fma(dot(u, x0), sc2, v2.x); \
+        if (t_cnt > 1u) v2.y = fma(dot(u, x1), sc2, v2.y); \
+        if (t_cnt > 2u) v2.z = fma(dot(u, x2), sc2, v2.z); \
+        if (t_cnt > 3u) v2.w = fma(dot(u, x3), sc2, v2.w); \
+    } \
+    { \
+        vec4 u = unpackUnorm4x8(W3B); \
+        v3.x = fma(dot(u, x0), sc3, v3.x); \
+        if (t_cnt > 1u) v3.y = fma(dot(u, x1), sc3, v3.y); \
+        if (t_cnt > 2u) v3.z = fma(dot(u, x2), sc3, v3.z); \
+        if (t_cnt > 3u) v3.w = fma(dot(u, x3), sc3, v3.w); \
+    } \
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint t_base = gl_WorkGroupID.y * 4u;
+    if (t_base >= pc.batch) return;
+
+    uint t_cnt = (T_SPEC != 0u) ? T_SPEC : min(4u, pc.batch - t_base);
+    uint qs_u4_off = pc.qs_word_off >> 2;
+    uint x_tok_vec4 = pc.cols >> 2; // 64
+    uint sub_r = lid >> 3;
+    uint g = lid & 7u;
+    uint g8 = g << 3;
+
+    uint xb0 = pc.x_vec4_off + (t_base + 0u) * x_tok_vec4 + g8;
+    uint xb1 = pc.x_vec4_off + (t_base + min(1u, t_cnt - 1u)) * x_tok_vec4 + g8;
+    uint xb2 = pc.x_vec4_off + (t_base + min(2u, t_cnt - 1u)) * x_tok_vec4 + g8;
+    uint xb3 = pc.x_vec4_off + (t_base + min(3u, t_cnt - 1u)) * x_tok_vec4 + g8;
+
+    for (uint r_base = gl_WorkGroupID.x * 32u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 32u) {
+        uint s0 = r_base * 8u;
+        uint s1 = s0 + 64u;
+        uint s2 = s1 + 64u;
+        uint s3 = s2 + 64u;
+
+        uvec4 w0 = slab4[qs_u4_off + s0 + lid];
+        uvec4 w1 = slab4[qs_u4_off + s1 + lid];
+        uvec4 w2 = slab4[qs_u4_off + s2 + lid];
+        uvec4 w3 = slab4[qs_u4_off + s3 + lid];
+
+        float sc0 = read_scale(s0 + lid);
+        float sc1 = read_scale(s1 + lid);
+        float sc2 = read_scale(s2 + lid);
+        float sc3 = read_scale(s3 + lid);
+
+        vec4 v0 = vec4(0.0), v1 = vec4(0.0), v2 = vec4(0.0), v3 = vec4(0.0);
+        vec4 xs = vec4(0.0);
+
+        ACC_FLAT8_CHUNK(0u, w0.x & 0x0F0F0F0Fu, w1.x & 0x0F0F0F0Fu, w2.x & 0x0F0F0F0Fu, w3.x & 0x0F0F0F0Fu);
+        ACC_FLAT8_CHUNK(1u, w0.y & 0x0F0F0F0Fu, w1.y & 0x0F0F0F0Fu, w2.y & 0x0F0F0F0Fu, w3.y & 0x0F0F0F0Fu);
+        ACC_FLAT8_CHUNK(2u, w0.z & 0x0F0F0F0Fu, w1.z & 0x0F0F0F0Fu, w2.z & 0x0F0F0F0Fu, w3.z & 0x0F0F0F0Fu);
+        ACC_FLAT8_CHUNK(3u, w0.w & 0x0F0F0F0Fu, w1.w & 0x0F0F0F0Fu, w2.w & 0x0F0F0F0Fu, w3.w & 0x0F0F0F0Fu);
+        ACC_FLAT8_CHUNK(4u, (w0.x >> 4u) & 0x0F0F0F0Fu, (w1.x >> 4u) & 0x0F0F0F0Fu, (w2.x >> 4u) & 0x0F0F0F0Fu, (w3.x >> 4u) & 0x0F0F0F0Fu);
+        ACC_FLAT8_CHUNK(5u, (w0.y >> 4u) & 0x0F0F0F0Fu, (w1.y >> 4u) & 0x0F0F0F0Fu, (w2.y >> 4u) & 0x0F0F0F0Fu, (w3.y >> 4u) & 0x0F0F0F0Fu);
+        ACC_FLAT8_CHUNK(6u, (w0.z >> 4u) & 0x0F0F0F0Fu, (w1.z >> 4u) & 0x0F0F0F0Fu, (w2.z >> 4u) & 0x0F0F0F0Fu, (w3.z >> 4u) & 0x0F0F0F0Fu);
+        ACC_FLAT8_CHUNK(7u, (w0.w >> 4u) & 0x0F0F0F0Fu, (w1.w >> 4u) & 0x0F0F0F0Fu, (w2.w >> 4u) & 0x0F0F0F0Fu, (w3.w >> 4u) & 0x0F0F0F0Fu);
+
+        v0 = fma(xs, vec4((-8.0 / 255.0) * sc0), v0);
+        v1 = fma(xs, vec4((-8.0 / 255.0) * sc1), v1);
+        v2 = fma(xs, vec4((-8.0 / 255.0) * sc2), v2);
+        v3 = fma(xs, vec4((-8.0 / 255.0) * sc3), v3);
+
+        reduce_and_store(v0.x, v1.x, v2.x, v3.x, r_base, sub_r, g, t_base + 0u);
+        if (t_cnt > 1u) reduce_and_store(v0.y, v1.y, v2.y, v3.y, r_base, sub_r, g, t_base + 1u);
+        if (t_cnt > 2u) reduce_and_store(v0.z, v1.z, v2.z, v3.z, r_base, sub_r, g, t_base + 2u);
+        if (t_cnt > 3u) reduce_and_store(v0.w, v1.w, v2.w, v3.w, r_base, sub_r, g, t_base + 3u);
+    }
+}

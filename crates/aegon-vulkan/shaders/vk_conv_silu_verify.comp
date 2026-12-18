@@ -1,0 +1,56 @@
+#version 450
+
+// Batched causal depthwise Conv1D (kernel = 4) + SiLU + register-resident history shift
+// with optional zero-barrier t=0 snapshot write for speculative verification rollback!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf    { float qkv_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ParamBuf { float conv_w[]; };
+layout(std430, set = 0, binding = 2) buffer StateBuf          { float conv_hist[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf  { float conv_out[]; };
+layout(std430, set = 0, binding = 4) buffer SnapBuf           { float snap_hist[]; };
+
+layout(push_constant) uniform Push {
+    uint qkv_dim;
+    uint in_off;
+    uint w_off;
+    uint hist_off;
+    uint out_off;
+    uint batch;
+    uint save_snap; // 1 = write post-(t=0) history into snap_hist[hist_off]
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.qkv_dim) return;
+
+    uint d = pc.qkv_dim;
+    float h0 = conv_hist[pc.hist_off + 0u * d + c];
+    float h1 = conv_hist[pc.hist_off + 1u * d + c];
+    float h2 = conv_hist[pc.hist_off + 2u * d + c];
+
+    uint wb = pc.w_off + c * 4u;
+    float w0 = conv_w[wb + 0u];
+    float w1 = conv_w[wb + 1u];
+    float w2 = conv_w[wb + 2u];
+    float w3 = conv_w[wb + 3u];
+
+    for (uint t = 0u; t < pc.batch; t++) {
+        float cur = qkv_in[pc.in_off + t * d + c];
+        float sum = w0 * h0 + w1 * h1 + w2 * h2 + w3 * cur;
+        float sig = 1.0 / (1.0 + exp(-clamp(sum, -20.0, 20.0)));
+        conv_out[pc.out_off + t * d + c] = sum * sig;
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+        if (pc.save_snap != 0u && t == 0u) {
+            snap_hist[pc.hist_off + 0u * d + c] = h0;
+            snap_hist[pc.hist_off + 1u * d + c] = h1;
+            snap_hist[pc.hist_off + 2u * d + c] = h2;
+        }
+    }
+
+    conv_hist[pc.hist_off + 0u * d + c] = h0;
+    conv_hist[pc.hist_off + 1u * d + c] = h1;
+    conv_hist[pc.hist_off + 2u * d + c] = h2;
+}

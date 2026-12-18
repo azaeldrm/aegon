@@ -14,8 +14,8 @@ use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
 use crate::ops::{
-    ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, QkNormRopeQ8Push,
-    RmsNormFusePush, RmsNormPush, SlabBuilder,
+    ActMulPush, AttnQ8Push, ConvSiluPush, ConvSiluVerifyPush, DeltaNetPush, DeltaNetVerifyPush,
+    F32GemvPush, QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
     KvExportVhfPush, KvImportVhfPush, MatSlice, MixedLmHeadChunk, VkBuf, VkContext, VkHostBuf, PendingHostBuf, join_host_staging, spawn_host_staging,
@@ -247,6 +247,15 @@ impl Drop for Qwen35VulkanModel {
     }
 }
 
+const VMAX: usize = 4;
+
+enum Qwen35OutMode<'a> {
+    NoLogits,
+    FullLogitsSingle,
+    FullLogitsBatch(&'a mut Vec<Vec<f32>>),
+    Argmax(&'a mut Vec<u32>),
+}
+
 pub struct Qwen35VulkanSession {
     pub model: Arc<Qwen35VulkanModel>,
     pub max_ctx: usize,
@@ -254,15 +263,16 @@ pub struct Qwen35VulkanSession {
     state_buf: VkBuf,
     kv_bufs: Vec<VkBuf>,
     act_buf: VkBuf,
-    io_buf: VkBuf, // host-visible: [h_in(hs), logits(vocab)]
-    // f32 offsets inside act_buf (all 16-float aligned for vec4 access!)
+    io_buf: VkBuf, // host-visible: [h_in(align16(hs)), logits(vocab), ids(16), h_batch(VMAX*hs)]
+    logits_dev_buf: VkBuf, // device-local: VMAX * vocab_size f32
+    argmax_val_buf: VkBuf, // device-local: VMAX * 256 f32
+    argmax_idx_buf: VkBuf, // device-local: VMAX * 256 u32
+    // f32 offsets inside act_buf (all 16-float aligned for vec4 access, sized for VMAX = 4!)
     off_h: u32,
     off_norm: u32,
     off_qkv: u32,
     off_conv: u32,
     off_z: u32,
-    off_alpha: u32,
-    off_beta: u32,
     off_k: u32,
     off_v: u32,
     off_attn_out: u32,
@@ -270,16 +280,25 @@ pub struct Qwen35VulkanSession {
     off_mlp_act: u32,
     off_mlp_up: u32,
     off_rot: u32,
-    // Lazily allocated speculative verify buffers (bmax = 4) for zero-alloc, zero-replay rollback
-    verify_act_buf: Option<VkBuf>,
-    verify_io_buf: Option<VkBuf>,
-    verify_q_buf: Option<VkBuf>,
-    verify_m_buf: Option<VkBuf>,
-    verify_snap_buf: Option<VkBuf>,
-    verify_snap_stride: usize,
+    // Per-DeltaNet-layer replay region inside act_buf: [qkv(VMAX*qkv_dim), alpha(VMAX*n_vh), beta(VMAX*n_vh)]
+    off_dn_replay: u32,
+    dn_replay_qkv_stride: u32,
+    dn_replay_ab_stride: u32,
+    dn_replay_layer_stride: u32,
+    io_logits_f32: u32,
+    io_ids_u32: u32,
+    io_h_batch_f32: u32,
+    io_hidden_f32: u32,
+    // Lazily allocated only when b > 1 speculative verification is used
+    verify_io_buf: Option<VkBuf>,   // host-visible: VMAX * vocab_size f32 (only for full-logits B>1)
+    verify_snap_buf: Option<VkBuf>, // exact same size/layout as state_buf (t=0 post-step snapshot)
     verify_pending_batch: usize,
     verify_h_tmp: Vec<f32>,
-    h_tmp: Vec<f32>,
+    verify_hidden_buf: Vec<f32>,
+    verify_hidden_rows: usize,
+    prefill_hidden_window: usize,
+    prefill_hidden_first_pos: usize,
+    prefill_hidden_buf: Vec<f32>,
     handoff_staging: Option<VkHostBuf>,
     pending_staging: Option<PendingHostBuf>,
     last_handoff_phases: HandoffPhaseTimings,
@@ -297,40 +316,67 @@ impl Qwen35VulkanSession {
         let qkv_dim = cfg.ssm_qkv_dim();
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let inner = cfg.ssm_inner_size;
 
         let effective_ctx = max_ctx.min(model.max_ctx);
         let state_bytes = model.state_total_f32 * 4;
-        let state_buf = model.vk.alloc_buffer(state_bytes, true)?;
-        unsafe { ptr::write_bytes(state_buf.mapped, 0, state_bytes) };
+        // On UMA (Adreno), host_visible=true is DEVICE_LOCAL|HOST_VISIBLE; on discrete GPUs,
+        // host_visible=false puts state_buf & kv_bufs in fast GDDR VRAM instead of PCIe RAM!
+        let host_vis_state = model.vk.is_uma;
+        let state_buf = model.vk.alloc_buffer(state_bytes, host_vis_state)?;
         let kv_bytes = model.kv_buf_u32 * 4;
         let mut kv_bufs = Vec::with_capacity(model.num_kv_bufs);
         for _ in 0..model.num_kv_bufs {
-            let kb = model.vk.alloc_buffer(kv_bytes.max(256), true)?;
-            unsafe { ptr::write_bytes(kb.mapped, 0, kv_bytes) };
+            let kb = model.vk.alloc_buffer(kv_bytes.max(256), host_vis_state)?;
             kv_bufs.push(kb);
+        }
+        if host_vis_state {
+            unsafe { ptr::write_bytes(state_buf.mapped, 0, state_bytes) };
+            for kb in &kv_bufs {
+                unsafe { ptr::write_bytes(kb.mapped, 0, kv_bytes) };
+            }
+        } else {
+            let mut to_zero: Vec<(&VkBuf, usize)> = Vec::with_capacity(1 + kv_bufs.len());
+            to_zero.push((&state_buf, state_bytes));
+            for kb in &kv_bufs {
+                to_zero.push((kb, kv_bytes));
+            }
+            model.vk.fill_zero_sync(&to_zero)?;
         }
 
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
-        let off_h = cur; cur = align16(cur + hs as u32);
-        let off_norm = cur; cur = align16(cur + hs as u32);
-        let off_qkv = cur; cur = align16(cur + qkv_dim.max(q_dim * 2) as u32);
-        let off_conv = cur; cur = align16(cur + qkv_dim.max(q_dim) as u32);
-        let off_z = cur; cur = align16(cur + cfg.ssm_inner_size.max(q_dim) as u32);
-        let off_alpha = cur; cur = align16(cur + cfg.ssm_num_v_heads as u32);
-        let off_beta = cur; cur = align16(cur + cfg.ssm_num_v_heads as u32);
-        let off_k = cur; cur = align16(cur + kv_dim as u32);
-        let off_v = cur; cur = align16(cur + kv_dim as u32);
-        let off_attn_out = cur; cur = align16(cur + q_dim.max(cfg.ssm_inner_size) as u32);
-        let off_o = cur; cur = align16(cur + hs as u32);
-        let off_mlp_act = cur; cur = align16(cur + inter as u32);
-        let off_mlp_up = cur; cur = align16(cur + inter as u32);
-        let max_rot = hs.max(inter).max(q_dim).max(cfg.ssm_inner_size).max(16);
-        let off_rot = cur; cur = align16(cur + max_rot as u32);
+        let off_h = cur; cur = align16(cur + (VMAX * hs) as u32);
+        let off_norm = cur; cur = align16(cur + (VMAX * hs) as u32);
+        let off_qkv = cur; cur = align16(cur + (VMAX * qkv_dim.max(q_dim * 2)) as u32);
+        let off_conv = cur; cur = align16(cur + (VMAX * qkv_dim.max(q_dim)) as u32);
+        let off_z = cur; cur = align16(cur + (VMAX * inner.max(q_dim)) as u32);
+        let off_k = cur; cur = align16(cur + (VMAX * kv_dim) as u32);
+        let off_v = cur; cur = align16(cur + (VMAX * kv_dim) as u32);
+        let off_attn_out = cur; cur = align16(cur + (VMAX * q_dim.max(inner)) as u32);
+        let off_o = cur; cur = align16(cur + (VMAX * hs) as u32);
+        let off_mlp_act = cur; cur = align16(cur + (VMAX * inter) as u32);
+        let off_mlp_up = cur; cur = align16(cur + (VMAX * inter) as u32);
+        let max_rot = hs.max(inter).max(q_dim).max(inner).max(16);
+        let off_rot = cur; cur = align16(cur + (VMAX * max_rot) as u32);
+
+        let dn_layers = model.layers.iter().filter(|l| matches!(l.spec, VkLayerSpec::DeltaNet { .. })).count();
+        let dn_replay_qkv_stride = align16((VMAX * qkv_dim) as u32);
+        let dn_replay_ab_stride = align16((VMAX * cfg.ssm_num_v_heads) as u32);
+        let dn_replay_layer_stride = dn_replay_qkv_stride + 2 * dn_replay_ab_stride;
+        let off_dn_replay = cur;
+        cur = align16(cur + (dn_layers as u32) * dn_replay_layer_stride);
 
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
-        let io_f32 = align16(hs as u32) as usize + cfg.vocab_size;
-        let io_buf = model.vk.alloc_buffer(io_f32 * 4, true)?;
+        let io_logits_f32 = align16(hs as u32);
+        let io_ids_u32 = align16(io_logits_f32 + cfg.vocab_size as u32);
+        let io_h_batch_f32 = align16(io_ids_u32 + 16);
+        let io_hidden_f32 = align16(io_h_batch_f32 + (VMAX * hs) as u32);
+        let io_total_f32 = align16(io_hidden_f32 + (VMAX * hs) as u32) as usize;
+        let io_buf = model.vk.alloc_buffer(io_total_f32 * 4, true)?;
+        let logits_dev_buf = model.vk.alloc_buffer(VMAX * cfg.vocab_size * 4, false)?;
+        let argmax_val_buf = model.vk.alloc_buffer(VMAX * 256 * 4, false)?;
+        let argmax_idx_buf = model.vk.alloc_buffer(VMAX * 256 * 4, false)?;
 
         Ok(Self {
             max_ctx: effective_ctx,
@@ -339,13 +385,14 @@ impl Qwen35VulkanSession {
             kv_bufs,
             act_buf,
             io_buf,
+            logits_dev_buf,
+            argmax_val_buf,
+            argmax_idx_buf,
             off_h,
             off_norm,
             off_qkv,
             off_conv,
             off_z,
-            off_alpha,
-            off_beta,
             off_k,
             off_v,
             off_attn_out,
@@ -353,15 +400,23 @@ impl Qwen35VulkanSession {
             off_mlp_act,
             off_mlp_up,
             off_rot,
-            verify_act_buf: None,
+            off_dn_replay,
+            dn_replay_qkv_stride,
+            dn_replay_ab_stride,
+            dn_replay_layer_stride,
+            io_logits_f32,
+            io_ids_u32,
+            io_h_batch_f32,
+            io_hidden_f32,
             verify_io_buf: None,
-            verify_q_buf: None,
-            verify_m_buf: None,
             verify_snap_buf: None,
-            verify_snap_stride: 0,
             verify_pending_batch: 0,
-            verify_h_tmp: Vec::new(),
-            h_tmp: vec![0.0f32; hs],
+            verify_h_tmp: vec![0.0f32; VMAX * hs],
+            verify_hidden_buf: vec![0.0f32; VMAX * hs],
+            verify_hidden_rows: 0,
+            prefill_hidden_window: 0,
+            prefill_hidden_first_pos: 0,
+            prefill_hidden_buf: Vec::new(),
             handoff_staging: None,
             pending_staging: None,
             last_handoff_phases: HandoffPhaseTimings::default(),
@@ -374,23 +429,39 @@ impl Qwen35VulkanSession {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.verify_pending_batch = 0;
+        self.verify_hidden_rows = 0;
+        self.prefill_hidden_first_pos = 0;
+        self.prefill_hidden_buf.clear();
         self.logits_valid = false;
         self.logits.fill(0.0);
-        unsafe { ptr::write_bytes(self.state_buf.mapped, 0, self.model.state_total_f32 * 4) };
+        let state_bytes = self.model.state_total_f32 * 4;
         let kv_bytes = self.model.kv_buf_u32 * 4;
-        for kb in &self.kv_bufs {
-            unsafe { ptr::write_bytes(kb.mapped, 0, kv_bytes) };
+        if !self.state_buf.mapped.is_null() {
+            unsafe { ptr::write_bytes(self.state_buf.mapped, 0, state_bytes) };
+            for kb in &self.kv_bufs {
+                unsafe { ptr::write_bytes(kb.mapped, 0, kv_bytes) };
+            }
+        } else {
+            let mut to_zero: Vec<(&VkBuf, usize)> = Vec::with_capacity(1 + self.kv_bufs.len());
+            to_zero.push((&self.state_buf, state_bytes));
+            for kb in &self.kv_bufs {
+                to_zero.push((kb, kv_bytes));
+            }
+            let _ = self.model.vk.fill_zero_sync(&to_zero);
         }
     }
 
-    /// Batched multi-token speculative verification (`tokens.len() = M in 2..=4`):
-    /// Evaluates `[t_0, d_0, ..., d_{M-2}]` in ONE `vk_q4_gemm` 4-token register tile, returning ALL `M`
-    /// logit vectors! Captures per-step DeltaNet snapshots (`t = 0..M-2`) inside the same command buffer
-    /// so `commit_verify(keep)` restores state in < 1 ms with ZERO layer replay even on full rejection!
-    pub fn forward_verify_batch(&mut self, tokens: &[u32], out_logits: &mut Vec<Vec<f32>>) -> Result<(), String> {
+    /// Unified bit-exact forward pass for `tokens.len() in 1..=4`.
+    /// Every single shader, arithmetic order, and reduction matches bit-for-bit across B = 1..4!
+    fn run_forward_batch(
+        &mut self,
+        tokens: &[u32],
+        out_mode: Qwen35OutMode<'_>,
+        set_pending_verify: bool,
+    ) -> Result<(), String> {
         let b = tokens.len();
-        if b == 0 || b > 4 {
-            return Err("forward_verify_batch expects 1..=4 tokens".into());
+        if b == 0 || b > VMAX {
+            return Err("Qwen35 forward batch expects 1..=4 tokens".into());
         }
         let pos0 = self.pos;
         if pos0 + b > self.max_ctx {
@@ -401,11 +472,10 @@ impl Qwen35VulkanSession {
         let vk = &m.vk;
         let hs = cfg.hidden_size;
         let hs_u = hs as u32;
-        let inter = cfg.intermediate_size;
-        let inter_u = inter as u32;
         let qkv_dim = cfg.ssm_qkv_dim();
         let qkv_u = qkv_dim as u32;
         let inner = cfg.ssm_inner_size;
+        let inner_u = inner as u32;
         let qk_u = (cfg.ssm_num_k_heads * cfg.ssm_state_size) as u32;
         let n_vh = cfg.ssm_num_v_heads as u32;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -414,52 +484,17 @@ impl Qwen35VulkanSession {
         let kv_u = kv_dim as u32;
         let eps = cfg.rms_norm_eps;
         let b_u = b as u32;
+        let compute_logits = !matches!(out_mode, Qwen35OutMode::NoLogits);
 
-        const VMAX: usize = 4;
-        let align16 = |x: u32| -> u32 { (x + 15) & !15 };
-        let mut cur = 0u32;
-        let b_h = cur; cur = align16(cur + (VMAX * hs) as u32);
-        let b_norm = cur; cur = align16(cur + (VMAX * hs) as u32);
-        let b_qkv = cur; cur = align16(cur + (VMAX * qkv_dim.max(q_dim * 2)) as u32);
-        let b_conv = cur; cur = align16(cur + (VMAX * qkv_dim.max(q_dim)) as u32);
-        let b_z = cur; cur = align16(cur + (VMAX * inner.max(q_dim)) as u32);
-        let b_alpha = cur; cur = align16(cur + (VMAX * cfg.ssm_num_v_heads) as u32);
-        let b_beta = cur; cur = align16(cur + (VMAX * cfg.ssm_num_v_heads) as u32);
-        let b_k = cur; cur = align16(cur + (VMAX * kv_dim) as u32);
-        let b_v = cur; cur = align16(cur + (VMAX * kv_dim) as u32);
-        let b_attn = cur; cur = align16(cur + (VMAX * q_dim.max(inner)) as u32);
-        let b_o = cur; cur = align16(cur + (VMAX * hs) as u32);
-        let b_gate = cur; cur = align16(cur + (VMAX * inter) as u32);
-        let b_up = cur; cur = align16(cur + (VMAX * inter) as u32);
-        let b_act = cur; cur = align16(cur + (VMAX * inter) as u32);
-        let max_q_cols = hs.max(inter).max(inner).max(q_dim).max(32);
-        let b_rot = cur; cur = align16(cur + (VMAX * max_q_cols) as u32);
-
-        let logits_io_f32 = align16((VMAX * hs) as u32);
-        let c_bytes = (cfg.ssm_conv_kernel - 1) * qkv_dim * 4;
-        let s_bytes = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim() * 4;
-        let dn_layers = m.layers.iter().filter(|l| matches!(l.spec, VkLayerSpec::DeltaNet { .. })).count();
-        let snap_stride = dn_layers * (c_bytes + s_bytes);
-
-        if self.verify_act_buf.is_none() {
-            self.verify_act_buf = Some(vk.alloc_buffer(cur as usize * 4, false)?);
-            self.verify_io_buf = Some(vk.alloc_buffer((logits_io_f32 as usize + VMAX * cfg.vocab_size) * 4, true)?);
-            self.verify_q_buf = Some(vk.alloc_buffer(VMAX * max_q_cols, false)?);
-            self.verify_m_buf = Some(vk.alloc_buffer(VMAX * (max_q_cols / 32) * 8, false)?);
-            if snap_stride > 0 {
-                // 3 snapshot slots (after t = 0, 1, 2) for instant zero-replay rollback
-                self.verify_snap_buf = Some(vk.alloc_buffer(snap_stride * (VMAX - 1), true)?);
-                self.verify_snap_stride = snap_stride;
-            }
-            self.verify_h_tmp.resize(VMAX * hs, 0.0);
+        if b > 1 && self.verify_snap_buf.is_none() && m.state_total_f32 > 0 {
+            self.verify_snap_buf = Some(vk.alloc_buffer(m.state_total_f32 * 4, vk.is_uma)?);
+        }
+        if b > 1 && matches!(out_mode, Qwen35OutMode::FullLogitsBatch(_)) && self.verify_io_buf.is_none() {
+            self.verify_io_buf = Some(vk.alloc_buffer(VMAX * cfg.vocab_size * 4, true)?);
         }
 
-        let batch_act = self.verify_act_buf.as_ref().unwrap();
-        let batch_io = self.verify_io_buf.as_ref().unwrap();
-        let batch_q = self.verify_q_buf.as_ref().unwrap();
-        let batch_m = self.verify_m_buf.as_ref().unwrap();
-        let snap_buf = self.verify_snap_buf.as_ref();
-
+        let prof = vk.is_profiling();
+        let t_cpu0 = if prof { Some(std::time::Instant::now()) } else { None };
         for t in 0..b {
             m.weights.lookup_row_f32(
                 "token_embd.weight",
@@ -467,131 +502,509 @@ impl Qwen35VulkanSession {
                 &mut self.verify_h_tmp[t * hs..(t + 1) * hs],
             )?;
         }
+        let h_in_byte_off = self.io_h_batch_f32 as usize * 4;
         unsafe {
-            ptr::copy_nonoverlapping(self.verify_h_tmp.as_ptr() as *const u8, batch_io.mapped, b * hs * 4);
+            ptr::copy_nonoverlapping(
+                self.verify_h_tmp.as_ptr() as *const u8,
+                self.io_buf.mapped.add(h_in_byte_off),
+                b * hs * 4,
+            );
         }
+        let t_cpu1 = if prof { Some(std::time::Instant::now()) } else { None };
 
         vk.begin_batch()?;
-        vk.cmd_copy(batch_io, 0, batch_act, b_h as usize * 4, b * hs * 4);
+        if prof { vk.prof_begin(); }
+        vk.cmd_copy(&self.io_buf, h_in_byte_off, &self.act_buf, self.off_h as usize * 4, b * hs * 4);
         vk.barrier_transfer();
+        if prof { vk.prof_mark("upload"); }
 
-        let mut dn_idx = 0usize;
-        for layer in &m.layers {
-            let slab = &m.slabs[layer.slab_idx];
+        // Pre-compute layer 0's pre-attention RMSNorm; subsequent layers fuse it into prior layer's FFN epilogue!
+        if !m.layers.is_empty() {
+            let l0 = &m.layers[0];
             vk.dispatch(
-                &vk.p_rmsnorm, &[batch_act, slab, batch_act],
-                &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: layer.attn_norm_f32 | 0x8000_0000, y_off: b_norm, eps },
+                &vk.p_rmsnorm,
+                &[&self.act_buf, &m.slabs[l0.slab_idx], &self.act_buf],
+                &RmsNormPush {
+                    group_size: hs_u,
+                    x_off: self.off_h,
+                    w_off: l0.attn_norm_f32 | 0x8000_0000,
+                    y_off: self.off_norm,
+                    eps,
+                },
                 b_u, 1, 1,
             )?;
             vk.barrier();
+            if prof { vk.prof_mark("norm"); }
+        }
+
+        let snap_ref: &VkBuf = self.verify_snap_buf.as_ref().unwrap_or(&self.state_buf);
+        let save_snap_flag = u32::from(b > 1 && self.verify_snap_buf.is_some());
+
+        let mut dn_idx = 0u32;
+        for (l_idx, layer) in m.layers.iter().enumerate() {
+            let slab = &m.slabs[layer.slab_idx];
+
             match &layer.spec {
                 VkLayerSpec::DeltaNet {
                     qkv, gate, ssm_out,
                     ssm_alpha_vec4, ssm_beta_vec4, ssm_conv1d_f32, ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32,
                     state_conv_f32, state_s_f32,
                 } => {
-                    let in_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, qkv.had_log2, &[qkv, gate])?;
-                    vk.dispatch_mat_gemm(slab, qkv, None, batch_act, batch_q, batch_m, batch_act, in_x, b_qkv, b_u, qkv.rows)?;
-                    vk.dispatch_mat_gemm(slab, gate, None, batch_act, batch_q, batch_m, batch_act, in_x, b_z, b_u, gate.rows)?;
-                    for t in 0..b_u {
-                        vk.dispatch(&vk.p_f32_gemv, &[slab, batch_act, batch_act], &F32GemvPush { rows: n_vh, cols: hs_u, w_vec4_off: *ssm_alpha_vec4, x_vec4_off: (b_norm + t * hs_u) / 4, y_f32_off: b_alpha + t * n_vh }, n_vh, 1, 1)?;
-                        vk.dispatch(&vk.p_f32_gemv, &[slab, batch_act, batch_act], &F32GemvPush { rows: n_vh, cols: hs_u, w_vec4_off: *ssm_beta_vec4, x_vec4_off: (b_norm + t * hs_u) / 4, y_f32_off: b_beta + t * n_vh }, n_vh, 1, 1)?;
-                    }
-                    vk.barrier();
-
-                    let layer_snap_off = dn_idx * (c_bytes + s_bytes);
-                    for t in 0..b_u {
-                        vk.dispatch(&vk.p_conv_silu, &[batch_act, slab, &self.state_buf, batch_act], &ConvSiluPush { qkv_dim: qkv_u, in_off: b_qkv + t * qkv_u, w_off: *ssm_conv1d_f32, hist_off: *state_conv_f32, out_off: b_conv + t * qkv_u, batch: 1 }, (qkv_u + 63) / 64, 1, 1)?;
-                        vk.barrier();
-                        vk.dispatch(&vk.p_deltanet, &[batch_act, slab, &self.state_buf, batch_act], &DeltaNetPush { n_kh: cfg.ssm_num_k_heads as u32, n_vh, d_k: cfg.ssm_state_size as u32, d_v: cfg.ssm_v_head_dim() as u32, q_off: b_conv + t * qkv_u, k_off: b_conv + t * qkv_u + qk_u, v_off: b_conv + t * qkv_u + 2 * qk_u, z_off: b_z + t * (inner as u32), alpha_off: b_alpha + t * n_vh, beta_off: b_beta + t * n_vh, ssm_a_off: *ssm_a_f32, dt_bias_off: *ssm_dt_bias_f32, ssm_norm_off: *ssm_norm_f32, state_s_off: *state_s_f32, y_off: b_attn + t * (inner as u32), use_sigmoid_gate: 0, eps, batch: 1, qkv_stride: 0, z_stride: 0, ab_stride: 0 }, n_vh, 1, 1)?;
-                        // Snapshot post-step DeltaNet state for t = 0..b-2 so any partial rejection needs ZERO replay!
-                        if (t as usize) + 1 < b {
-                            if let Some(sb) = snap_buf {
-                                vk.barrier_transfer();
-                                let slot_base = (t as usize) * self.verify_snap_stride + layer_snap_off;
-                                vk.cmd_copy(&self.state_buf, *state_conv_f32 as usize * 4, sb, slot_base, c_bytes);
-                                vk.cmd_copy(&self.state_buf, *state_s_f32 as usize * 4, sb, slot_base + c_bytes, s_bytes);
-                                vk.barrier_transfer();
-                            } else {
-                                vk.barrier();
-                            }
-                        } else {
-                            vk.barrier();
-                        }
-                    }
+                    let qkv_off = self.off_dn_replay + dn_idx * self.dn_replay_layer_stride;
+                    let alpha_off = qkv_off + self.dn_replay_qkv_stride;
+                    let beta_off = alpha_off + self.dn_replay_ab_stride;
                     dn_idx += 1;
 
-                    let out_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_attn, b_rot, ssm_out.cols, b_u, ssm_out.had_log2, &[ssm_out])?;
-                    vk.dispatch_mat_gemm(slab, ssm_out, None, batch_act, batch_q, batch_m, batch_act, out_x, b_o, b_u, ssm_out.rows)?;
+                    let in_x = if qkv.had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, qkv.had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_norm
+                    };
+                    vk.dispatch_mat_verify(slab, qkv, None, &self.act_buf, &self.act_buf, in_x / 4, qkv_off, b_u, qkv.rows, 1.0, 0, 0)?;
+                    vk.dispatch_mat_verify(slab, gate, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_z, b_u, gate.rows, 1.0, 0, 0)?;
+                    vk.dispatch(
+                        &vk.p_f32_gemv,
+                        &[slab, &self.act_buf, &self.act_buf],
+                        &F32GemvPush { rows: n_vh, cols: hs_u, w_vec4_off: *ssm_alpha_vec4, x_vec4_off: self.off_norm / 4, y_f32_off: alpha_off },
+                        n_vh, b_u, 1,
+                    )?;
+                    vk.dispatch(
+                        &vk.p_f32_gemv,
+                        &[slab, &self.act_buf, &self.act_buf],
+                        &F32GemvPush { rows: n_vh, cols: hs_u, w_vec4_off: *ssm_beta_vec4, x_vec4_off: self.off_norm / 4, y_f32_off: beta_off },
+                        n_vh, b_u, 1,
+                    )?;
                     vk.barrier();
+                    if prof { vk.prof_mark("dn_proj"); }
+
+                    vk.dispatch(
+                        &vk.p_conv_silu_verify,
+                        &[&self.act_buf, slab, &self.state_buf, &self.act_buf, snap_ref],
+                        &ConvSiluVerifyPush {
+                            qkv_dim: qkv_u,
+                            in_off: qkv_off,
+                            w_off: *ssm_conv1d_f32,
+                            hist_off: *state_conv_f32,
+                            out_off: self.off_conv,
+                            batch: b_u,
+                            save_snap: save_snap_flag,
+                        },
+                        (qkv_u + 63) / 64, 1, 1,
+                    )?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("conv"); }
+
+                    vk.dispatch(
+                        &vk.p_deltanet_verify,
+                        &[&self.act_buf, slab, &self.state_buf, &self.act_buf, snap_ref],
+                        &DeltaNetVerifyPush {
+                            n_kh: cfg.ssm_num_k_heads as u32,
+                            n_vh,
+                            d_k: cfg.ssm_state_size as u32,
+                            d_v: cfg.ssm_v_head_dim() as u32,
+                            q_off: self.off_conv,
+                            k_off: self.off_conv + qk_u,
+                            v_off: self.off_conv + 2 * qk_u,
+                            z_off: self.off_z,
+                            alpha_off,
+                            beta_off,
+                            ssm_a_off: *ssm_a_f32,
+                            dt_bias_off: *ssm_dt_bias_f32,
+                            ssm_norm_off: *ssm_norm_f32,
+                            state_s_off: *state_s_f32,
+                            y_off: self.off_attn_out,
+                            use_sigmoid_gate: 0,
+                            eps,
+                            batch: b_u,
+                            qkv_stride: qkv_u,
+                            z_stride: inner_u,
+                            ab_stride: n_vh,
+                            flags: save_snap_flag,
+                        },
+                        n_vh, 1, 1,
+                    )?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("deltanet"); }
+
+                    let out_x = if ssm_out.had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, b_u * ssm_out.cols, ssm_out.had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_attn_out
+                    };
+                    vk.dispatch_mat_verify(slab, ssm_out, None, &self.act_buf, &self.act_buf, out_x / 4, self.off_o, b_u, ssm_out.rows, 1.0, 0, 0)?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("dn_out"); }
                 }
                 VkLayerSpec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_buf_idx, kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc } => {
                     let kvb = &self.kv_bufs[*kv_buf_idx];
-                    let in_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, q.had_log2, &[q, k, v])?;
-                    vk.dispatch_mat_gemm(slab, q, None, batch_act, batch_q, batch_m, batch_act, in_x, b_qkv, b_u, q.rows)?;
-                    vk.dispatch_mat_gemm(slab, k, None, batch_act, batch_q, batch_m, batch_act, in_x, b_k, b_u, k.rows)?;
-                    vk.dispatch_mat_gemm(slab, v, None, batch_act, batch_q, batch_m, batch_act, in_x, b_v, b_u, v.rows)?;
+                    let in_x = if q.had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, q.had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_norm
+                    };
+                    vk.dispatch_mat_verify(slab, q, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_qkv, b_u, q.rows, 1.0, 0, 0)?;
+                    vk.dispatch_mat_verify(slab, k, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_k, b_u, k.rows, 1.0, 0, 0)?;
+                    vk.dispatch_mat_verify(slab, v, None, &self.act_buf, &self.act_buf, in_x / 4, self.off_v, b_u, v.rows, 1.0, 0, 0)?;
                     vk.barrier();
-                    for t in 0..b_u {
-                        let p_cur = pos0 as u32 + t;
-                        vk.dispatch(&vk.p_qknorm_rope_q8, &[batch_act, slab, batch_act, kvb], &QkNormRopeQ8Push { n_heads: cfg.num_attention_heads as u32, n_kv: cfg.num_key_value_heads as u32, hd: cfg.head_dim as u32, rope_angles: (cfg.rotary_dim / 2) as u32, rope_pair_stride: (cfg.rotary_dim / 2) as u32, rope_denom: cfg.rotary_dim as u32, q_in_off: b_qkv + t * q.rows, k_in_off: b_k + t * kv_u, v_in_off: b_v + t * kv_u, q_out_off: b_conv + t * q_u, gate_out_off: b_z + t * q_u, q_norm_off: *q_norm_f32, k_norm_off: *k_norm_f32, kv_k_q8_off: *kv_k_q8, kv_k_sc_off: *kv_k_sc, kv_v_q8_off: *kv_v_q8, kv_v_sc_off: *kv_v_sc, kv_slot: p_cur, kv_stride: kv_u, pos: p_cur, rope_theta: cfg.rope_theta, eps, norm_v: 0 }, (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1, 1)?;
-                    }
+                    if prof { vk.prof_mark("attn_qkv"); }
+
+                    vk.dispatch(
+                        &vk.p_qknorm_rope_q8,
+                        &[&self.act_buf, slab, &self.act_buf, kvb],
+                        &QkNormRopeQ8Push {
+                            n_heads: cfg.num_attention_heads as u32,
+                            n_kv: cfg.num_key_value_heads as u32,
+                            hd: cfg.head_dim as u32,
+                            rope_angles: (cfg.rotary_dim / 2) as u32,
+                            rope_pair_stride: (cfg.rotary_dim / 2) as u32,
+                            rope_denom: cfg.rotary_dim as u32,
+                            q_in_off: self.off_qkv,
+                            k_in_off: self.off_k,
+                            v_in_off: self.off_v,
+                            q_out_off: self.off_conv,
+                            gate_out_off: self.off_z,
+                            q_norm_off: *q_norm_f32,
+                            k_norm_off: *k_norm_f32,
+                            kv_k_q8_off: *kv_k_q8,
+                            kv_k_sc_off: *kv_k_sc,
+                            kv_v_q8_off: *kv_v_q8,
+                            kv_v_sc_off: *kv_v_sc,
+                            kv_slot: pos0 as u32,
+                            kv_stride: kv_u,
+                            pos: pos0 as u32,
+                            rope_theta: cfg.rope_theta,
+                            eps,
+                            norm_v: 0,
+                        },
+                        (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, b_u, 1,
+                    )?;
                     vk.barrier();
-                    for t in 0..b_u {
-                        let p_cur = pos0 as u32 + t;
-                        vk.dispatch(&vk.p_attn_q8, &[batch_act, kvb, batch_act, batch_act], &AttnQ8Push { n_heads: cfg.num_attention_heads as u32, n_kv: cfg.num_key_value_heads as u32, hd: cfg.head_dim as u32, kv_stride: kv_u, kv_cap: self.max_ctx as u32, is_sliding: 0, start_pos: 0, seq_len: p_cur + 1, q_off: b_conv + t * q_u, k_q8_off: *kv_k_q8, k_sc_off: *kv_k_sc, v_q8_off: *kv_v_q8, v_sc_off: *kv_v_sc, gate_off: b_z + t * q_u, out_off: b_attn + t * q_u, scale: 1.0 / (cfg.head_dim as f32).sqrt() }, cfg.num_attention_heads as u32, 1, 1)?;
-                    }
+                    if prof { vk.prof_mark("rope"); }
+
+                    vk.dispatch(
+                        &vk.p_attn_q8,
+                        &[&self.act_buf, kvb, &self.act_buf, &self.act_buf],
+                        &AttnQ8Push {
+                            n_heads: cfg.num_attention_heads as u32,
+                            n_kv: cfg.num_key_value_heads as u32,
+                            hd: cfg.head_dim as u32,
+                            kv_stride: kv_u,
+                            kv_cap: self.max_ctx as u32,
+                            is_sliding: 0,
+                            start_pos: 0,
+                            seq_len: (pos0 + 1) as u32,
+                            q_off: self.off_conv,
+                            k_q8_off: *kv_k_q8,
+                            k_sc_off: *kv_k_sc,
+                            v_q8_off: *kv_v_q8,
+                            v_sc_off: *kv_v_sc,
+                            gate_off: self.off_z,
+                            out_off: self.off_attn_out,
+                            scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+                        },
+                        cfg.num_attention_heads as u32, b_u, 1,
+                    )?;
                     vk.barrier();
-                    let o_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_attn, b_rot, o.cols, b_u, o.had_log2, &[o])?;
-                    vk.dispatch_mat_gemm(slab, o, None, batch_act, batch_q, batch_m, batch_act, o_x, b_o, b_u, o.rows)?;
+                    if prof { vk.prof_mark("attn"); }
+
+                    let o_x = if o.had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, b_u * o.cols, o.had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_attn_out
+                    };
+                    vk.dispatch_mat_verify(slab, o, None, &self.act_buf, &self.act_buf, o_x / 4, self.off_o, b_u, o.rows, 1.0, 0, 0)?;
                     vk.barrier();
+                    if prof { vk.prof_mark("attn_o"); }
                 }
             }
 
-            vk.dispatch(&vk.p_rmsnorm_fuse, &[batch_act, slab, slab], &RmsNormFusePush { group_size: hs_u, x_off: b_o, h_off: b_h, y_off: b_norm, w1_off: u32::MAX, w2_off: layer.post_attn_norm_f32, eps, x_scale: 1.0, h_scale: 1.0 }, b_u, 1, 1)?;
+            // Fused residual add (h += o) + post-attention RMSNorm
+            vk.dispatch(
+                &vk.p_rmsnorm_fuse,
+                &[&self.act_buf, slab, slab],
+                &RmsNormFusePush {
+                    group_size: hs_u,
+                    x_off: self.off_o,
+                    h_off: self.off_h,
+                    y_off: self.off_norm,
+                    w1_off: u32::MAX,
+                    w2_off: layer.post_attn_norm_f32,
+                    eps,
+                    x_scale: 1.0,
+                    h_scale: 1.0,
+                },
+                b_u, 1, 1,
+            )?;
             vk.barrier();
-            let mlp_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, layer.ffn_gate.had_log2, &[&layer.ffn_gate, &layer.ffn_up])?;
-            vk.dispatch_mat_gemm(slab, &layer.ffn_gate, None, batch_act, batch_q, batch_m, batch_act, mlp_x, b_gate, b_u, layer.ffn_gate.rows)?;
-            vk.dispatch_mat_gemm(slab, &layer.ffn_up, None, batch_act, batch_q, batch_m, batch_act, mlp_x, b_up, b_u, layer.ffn_up.rows)?;
+            if prof { vk.prof_mark("norm"); }
+
+            let mlp_x = if layer.ffn_gate.had_log2 > 0 {
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.ffn_gate.had_log2)?;
+                vk.barrier();
+                self.off_rot
+            } else {
+                self.off_norm
+            };
+            vk.dispatch_mat_verify_glu(
+                slab,
+                &layer.ffn_gate,
+                &layer.ffn_up,
+                &self.act_buf,
+                &self.act_buf,
+                mlp_x / 4,
+                self.off_mlp_act,
+                self.off_mlp_up,
+                b_u,
+                layer.ffn_gate.rows,
+                0,
+            )?;
             vk.barrier();
-            vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: b_u * inter_u, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 }, (b_u * inter_u + 63) / 64, 1, 1)?;
+            if prof { vk.prof_mark("ffn_gu"); }
+
+            let down_x = if layer.ffn_down.had_log2 > 0 {
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * layer.ffn_down.cols, layer.ffn_down.had_log2)?;
+                vk.barrier();
+                self.off_rot
+            } else {
+                self.off_mlp_act
+            };
+            vk.dispatch_mat_verify(slab, &layer.ffn_down, None, &self.act_buf, &self.act_buf, down_x / 4, self.off_o, b_u, layer.ffn_down.rows, 1.0, 0, 0)?;
             vk.barrier();
-            let down_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_act, b_rot, inter_u, b_u, layer.ffn_down.had_log2, &[&layer.ffn_down])?;
-            vk.dispatch_mat_gemm(slab, &layer.ffn_down, None, batch_act, batch_q, batch_m, batch_act, down_x, b_o, b_u, layer.ffn_down.rows)?;
+            if prof { vk.prof_mark("ffn_down"); }
+
+            // Fused residual add (h += o) + next layer's attn_norm (or final_norm on last layer)!
+            let (next_w2_slab, next_w2_off) = if l_idx + 1 < m.layers.len() {
+                let nl = &m.layers[l_idx + 1];
+                (&m.slabs[nl.slab_idx], nl.attn_norm_f32)
+            } else if compute_logits {
+                (&m.final_norm_slab, m.final_norm_f32)
+            } else {
+                (slab, u32::MAX)
+            };
+            vk.dispatch(
+                &vk.p_rmsnorm_fuse,
+                &[&self.act_buf, slab, next_w2_slab],
+                &RmsNormFusePush {
+                    group_size: hs_u,
+                    x_off: self.off_o,
+                    h_off: self.off_h,
+                    y_off: self.off_norm,
+                    w1_off: u32::MAX,
+                    w2_off: next_w2_off,
+                    eps,
+                    x_scale: 1.0,
+                    h_scale: 1.0,
+                },
+                b_u, 1, 1,
+            )?;
             vk.barrier();
-            vk.dispatch(&vk.p_act_mul, &[batch_act, batch_act, batch_act], &ActMulPush { count: b_u * hs_u, a_off: b_h, b_off: b_o, d_off: b_h, mode: 2, alpha: 1.0, b_stride: 0 }, (b_u * hs_u + 63) / 64, 1, 1)?;
-            vk.barrier();
+            if prof { vk.prof_mark("norm"); }
         }
 
-        // Final norm + batched lm_head GEMM for ALL b verified tokens across row chunks (each <= 112 MiB)
-        vk.dispatch(&vk.p_rmsnorm, &[batch_act, &m.final_norm_slab, batch_act], &RmsNormPush { group_size: hs_u, x_off: b_h, w_off: m.final_norm_f32 | 0x8000_0000, y_off: b_norm, eps }, b_u, 1, 1)?;
-        vk.barrier();
-        let lm_mats: Vec<&MatSlice> = m.lm_chunks.iter().map(|c| &c.mat).collect();
-        let lm_had = m.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
-        let lm_x = vk.prepare_batch_input(batch_act, batch_q, batch_m, b_norm, b_rot, hs_u, b_u, lm_had, &lm_mats)?;
-        for chunk in &m.lm_chunks {
-            vk.dispatch_mat_gemm(&chunk.slab, &chunk.mat, None, batch_act, batch_q, batch_m, batch_io, lm_x, logits_io_f32 + chunk.row_start, b_u, cfg.vocab_size as u32)?;
+        if compute_logits {
+            if m.layers.is_empty() {
+                vk.dispatch(
+                    &vk.p_rmsnorm,
+                    &[&self.act_buf, &m.final_norm_slab, &self.act_buf],
+                    &RmsNormPush {
+                        group_size: hs_u,
+                        x_off: self.off_h,
+                        w_off: m.final_norm_f32 | 0x8000_0000,
+                        y_off: self.off_norm,
+                        eps,
+                    },
+                    b_u, 1, 1,
+                )?;
+                vk.barrier();
+            }
+            let lm_had = m.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
+            let lm_x = if lm_had > 0 {
+                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, lm_had)?;
+                vk.barrier();
+                self.off_rot
+            } else {
+                self.off_norm
+            };
+            let vocab_u = cfg.vocab_size as u32;
+            match &out_mode {
+                Qwen35OutMode::Argmax(_) => {
+                    for chunk in &m.lm_chunks {
+                        vk.dispatch_mat_verify(&chunk.slab, &chunk.mat, None, &self.act_buf, &self.logits_dev_buf, lm_x / 4, chunk.row_start, b_u, vocab_u, 1.0, 0, 0)?;
+                    }
+                    vk.barrier();
+                    if prof { vk.prof_mark("lm_head"); }
+                    vk.cmd_argmax(
+                        &self.logits_dev_buf,
+                        &self.argmax_val_buf,
+                        &self.argmax_idx_buf,
+                        &self.io_buf,
+                        0,
+                        vocab_u,
+                        vocab_u,
+                        b_u,
+                        self.io_ids_u32,
+                        0.0,
+                    )?;
+                    if prof { vk.prof_mark("argmax"); }
+                }
+                Qwen35OutMode::FullLogitsSingle => {
+                    if vk.is_uma {
+                        for chunk in &m.lm_chunks {
+                            vk.dispatch_mat_verify(&chunk.slab, &chunk.mat, None, &self.act_buf, &self.io_buf, lm_x / 4, self.io_logits_f32 + chunk.row_start, b_u, vocab_u, 1.0, 0, 0)?;
+                        }
+                    } else {
+                        for chunk in &m.lm_chunks {
+                            vk.dispatch_mat_verify(&chunk.slab, &chunk.mat, None, &self.act_buf, &self.logits_dev_buf, lm_x / 4, chunk.row_start, b_u, vocab_u, 1.0, 0, 0)?;
+                        }
+                        vk.barrier_transfer();
+                        vk.cmd_copy(&self.logits_dev_buf, 0, &self.io_buf, self.io_logits_f32 as usize * 4, cfg.vocab_size * 4);
+                    }
+                    if prof { vk.prof_mark("lm_head"); }
+                }
+                Qwen35OutMode::FullLogitsBatch(_) => {
+                    let (dst_buf, dst_off_f32) = if b == 1 {
+                        (&self.io_buf, self.io_logits_f32)
+                    } else {
+                        (self.verify_io_buf.as_ref().unwrap(), 0u32)
+                    };
+                    if vk.is_uma {
+                        for chunk in &m.lm_chunks {
+                            vk.dispatch_mat_verify(&chunk.slab, &chunk.mat, None, &self.act_buf, dst_buf, lm_x / 4, dst_off_f32 + chunk.row_start, b_u, vocab_u, 1.0, 0, 0)?;
+                        }
+                    } else {
+                        for chunk in &m.lm_chunks {
+                            vk.dispatch_mat_verify(&chunk.slab, &chunk.mat, None, &self.act_buf, &self.logits_dev_buf, lm_x / 4, chunk.row_start, b_u, vocab_u, 1.0, 0, 0)?;
+                        }
+                        vk.barrier_transfer();
+                        vk.cmd_copy(&self.logits_dev_buf, 0, dst_buf, dst_off_f32 as usize * 4, b * cfg.vocab_size * 4);
+                    }
+                    if prof { vk.prof_mark("lm_head"); }
+                }
+                Qwen35OutMode::NoLogits => {}
+            }
+            // Piggyback post-final-norm hidden states (only b * hs * 4 bytes, <= 40 KB) onto existing readback.
+            vk.barrier_transfer();
+            vk.cmd_copy(
+                &self.act_buf,
+                self.off_norm as usize * 4,
+                &self.io_buf,
+                self.io_hidden_f32 as usize * 4,
+                b * hs * 4,
+            );
         }
+        let _ = q_u;
+        let t_cpu2 = if prof { Some(std::time::Instant::now()) } else { None };
 
         vk.submit_and_wait()?;
+        let t_cpu3 = if prof { Some(std::time::Instant::now()) } else { None };
         self.pos += b;
-        self.verify_pending_batch = b;
-        self.logits_valid = false;
-        out_logits.resize_with(b, || vec![0.0f32; cfg.vocab_size]);
-        for t in 0..b {
-            out_logits[t].resize(cfg.vocab_size, 0.0);
+        self.verify_pending_batch = if set_pending_verify { b } else { 0 };
+        if compute_logits {
             unsafe {
-                let src = (batch_io.mapped as *const f32).add(logits_io_f32 as usize + t * cfg.vocab_size);
-                ptr::copy_nonoverlapping(src, out_logits[t].as_mut_ptr(), cfg.vocab_size);
+                let src = (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize);
+                ptr::copy_nonoverlapping(src, self.verify_hidden_buf.as_mut_ptr(), b * hs);
+            }
+            self.verify_hidden_rows = b;
+        } else {
+            self.verify_hidden_rows = 0;
+        }
+
+        match out_mode {
+            Qwen35OutMode::NoLogits => {
+                self.logits_valid = false;
+            }
+            Qwen35OutMode::FullLogitsSingle => {
+                unsafe {
+                    let src = (self.io_buf.mapped as *const f32).add(self.io_logits_f32 as usize);
+                    ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
+                }
+                self.logits_valid = true;
+            }
+            Qwen35OutMode::FullLogitsBatch(out_logits) => {
+                self.logits_valid = false;
+                let (src_ptr, base_f32) = if b == 1 {
+                    (self.io_buf.mapped as *const f32, self.io_logits_f32 as usize)
+                } else {
+                    (self.verify_io_buf.as_ref().unwrap().mapped as *const f32, 0usize)
+                };
+                out_logits.resize_with(b, || vec![0.0f32; cfg.vocab_size]);
+                for t in 0..b {
+                    out_logits[t].resize(cfg.vocab_size, 0.0);
+                    unsafe {
+                        let src = src_ptr.add(base_f32 + t * cfg.vocab_size);
+                        ptr::copy_nonoverlapping(src, out_logits[t].as_mut_ptr(), cfg.vocab_size);
+                    }
+                }
+            }
+            Qwen35OutMode::Argmax(out_ids) => {
+                self.logits_valid = false;
+                out_ids.resize(b, 0);
+                unsafe {
+                    let src = (self.io_buf.mapped as *const u32).add(self.io_ids_u32 as usize);
+                    ptr::copy_nonoverlapping(src, out_ids.as_mut_ptr(), b);
+                }
+            }
+        }
+
+        if prof && compute_logits {
+            let t_cpu4 = std::time::Instant::now();
+            static CNT_P: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            static CNT_V: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let show = if b == 1 {
+                CNT_P.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 5
+            } else if b == 4 {
+                CNT_V.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 3
+            } else {
+                false
+            };
+            if show {
+                let emb_ms = (t_cpu1.unwrap() - t_cpu0.unwrap()).as_secs_f64() * 1e3;
+                let rec_ms = (t_cpu2.unwrap() - t_cpu1.unwrap()).as_secs_f64() * 1e3;
+                let wait_ms = (t_cpu3.unwrap() - t_cpu2.unwrap()).as_secs_f64() * 1e3;
+                let read_ms = (t_cpu4 - t_cpu3.unwrap()).as_secs_f64() * 1e3;
+                eprint!("[PROF Qwen35 B={b}] CPU emb={emb_ms:.2} rec={rec_ms:.2} wait={wait_ms:.2} read={read_ms:.2}ms");
+                if let Some((gtot, phases)) = vk.prof_collect_ms() {
+                    eprint!(" | GPU total={gtot:.2}ms:");
+                    for (k, v) in phases { eprint!(" {k}={v:.2}"); }
+                }
+                eprintln!();
             }
         }
         Ok(())
     }
 
-    /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch`.
-    /// - When `keep_tokens == batch_len` (all drafts accepted): ZERO-cost no-op!
-    /// - When `keep_tokens < batch_len`: restores snapshot slot `keep_tokens - 1` directly into
-    ///   `state_buf` in < 1 ms with ZERO layer replay! FullAttn KV slots `0..pos0+keep_tokens` are already exact.
+    /// Batched multi-token speculative verification (`tokens.len() = M in 1..=4`), returning full
+    /// FP32 logits bit-identical to `forward_token` (required for sampled `temp > 0` decoding).
+    pub fn forward_verify_batch(&mut self, tokens: &[u32], out_logits: &mut Vec<Vec<f32>>) -> Result<(), String> {
+        self.run_forward_batch(tokens, Qwen35OutMode::FullLogitsBatch(out_logits), true)
+    }
+
+    /// Batched greedy speculative verification (`tokens.len() = M in 1..=4`): runs the exact same
+    /// forward pass + 2-stage GPU argmax (first-index-wins), reading back only `M` u32 token IDs!
+    pub fn forward_verify_argmax(&mut self, tokens: &[u32], out_ids: &mut Vec<u32>) -> Result<(), String> {
+        self.run_forward_batch(tokens, Qwen35OutMode::Argmax(out_ids), true)
+    }
+
+    /// Single-token greedy decode using the exact same unified forward pass + GPU argmax.
+    pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        let mut ids = Vec::with_capacity(1);
+        self.run_forward_batch(&[token_id], Qwen35OutMode::Argmax(&mut ids), false)?;
+        Ok(ids[0])
+    }
+
+    /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch` or `forward_verify_argmax`.
+    /// - `keep_tokens == batch_len`: ZERO-cost no-op!
+    /// - `keep_tokens == 1`: ZERO-copy `state_buf <-> verify_snap_buf` pointer swap!
+    /// - `1 < keep_tokens < batch_len`: swap to post-(t=0) snapshot + lightweight `keep_tokens - 1`
+    ///   Conv+DeltaNet-only state replay (no GEMMs, no norms, no attention, bit-exact to `forward_token`).
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
         if keep_tokens < 1 || keep_tokens > batch_len {
@@ -611,30 +1024,80 @@ impl Qwen35VulkanSession {
         }
         let pos0 = self.pos - batch_len;
         self.pos = pos0 + keep_tokens;
-        if let Some(sb) = self.verify_snap_buf.as_ref() {
-            let cfg = &self.model.cfg;
-            let qkv_dim = cfg.ssm_qkv_dim();
-            let c_bytes = (cfg.ssm_conv_kernel - 1) * qkv_dim * 4;
-            let s_bytes = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim() * 4;
-            let slot_base = (keep_tokens - 1) * self.verify_snap_stride;
-            let mut off = 0usize;
-            for l in &self.model.layers {
-                if let VkLayerSpec::DeltaNet { state_conv_f32, state_s_f32, .. } = &l.spec {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            sb.mapped.add(slot_base + off),
-                            self.state_buf.mapped.add(*state_conv_f32 as usize * 4),
-                            c_bytes,
-                        );
-                        off += c_bytes;
-                        ptr::copy_nonoverlapping(
-                            sb.mapped.add(slot_base + off),
-                            self.state_buf.mapped.add(*state_s_f32 as usize * 4),
-                            s_bytes,
-                        );
-                        off += s_bytes;
+        if let Some(sb) = self.verify_snap_buf.as_mut() {
+            // Instantly restore exact post-(t=0) conv_hist & DeltaNet S with ZERO bytes copied!
+            std::mem::swap(&mut self.state_buf, sb);
+            if keep_tokens > 1 {
+                let m = &self.model;
+                let cfg = &m.cfg;
+                let vk = &m.vk;
+                let qkv_u = cfg.ssm_qkv_dim() as u32;
+                let inner_u = cfg.ssm_inner_size as u32;
+                let qk_u = (cfg.ssm_num_k_heads * cfg.ssm_state_size) as u32;
+                let n_vh = cfg.ssm_num_v_heads as u32;
+                let replay_n = (keep_tokens - 1) as u32;
+                vk.begin_batch()?;
+                let mut dn_idx = 0u32;
+                for layer in &m.layers {
+                    if let VkLayerSpec::DeltaNet {
+                        ssm_conv1d_f32, ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32,
+                        state_conv_f32, state_s_f32, ..
+                    } = &layer.spec
+                    {
+                        let slab = &m.slabs[layer.slab_idx];
+                        let qkv_off = self.off_dn_replay + dn_idx * self.dn_replay_layer_stride;
+                        let alpha_off = qkv_off + self.dn_replay_qkv_stride;
+                        let beta_off = alpha_off + self.dn_replay_ab_stride;
+                        dn_idx += 1;
+
+                        vk.dispatch(
+                            &vk.p_conv_silu_verify,
+                            &[&self.act_buf, slab, &self.state_buf, &self.act_buf, &self.state_buf],
+                            &ConvSiluVerifyPush {
+                                qkv_dim: qkv_u,
+                                in_off: qkv_off + qkv_u, // start at t = 1
+                                w_off: *ssm_conv1d_f32,
+                                hist_off: *state_conv_f32,
+                                out_off: self.off_conv,
+                                batch: replay_n,
+                                save_snap: 0,
+                            },
+                            (qkv_u + 63) / 64, 1, 1,
+                        )?;
+                        vk.barrier();
+                        vk.dispatch(
+                            &vk.p_deltanet_verify,
+                            &[&self.act_buf, slab, &self.state_buf, &self.act_buf, &self.state_buf],
+                            &DeltaNetVerifyPush {
+                                n_kh: cfg.ssm_num_k_heads as u32,
+                                n_vh,
+                                d_k: cfg.ssm_state_size as u32,
+                                d_v: cfg.ssm_v_head_dim() as u32,
+                                q_off: self.off_conv,
+                                k_off: self.off_conv + qk_u,
+                                v_off: self.off_conv + 2 * qk_u,
+                                z_off: self.off_z,
+                                alpha_off: alpha_off + n_vh, // start at t = 1
+                                beta_off: beta_off + n_vh,   // start at t = 1
+                                ssm_a_off: *ssm_a_f32,
+                                dt_bias_off: *ssm_dt_bias_f32,
+                                ssm_norm_off: *ssm_norm_f32,
+                                state_s_off: *state_s_f32,
+                                y_off: self.off_attn_out,
+                                use_sigmoid_gate: 0,
+                                eps: cfg.rms_norm_eps,
+                                batch: replay_n,
+                                qkv_stride: qkv_u,
+                                z_stride: inner_u,
+                                ab_stride: n_vh,
+                                flags: 2, // skip_y = 1, save_snap = 0
+                            },
+                            n_vh, 1, 1,
+                        )?;
+                        vk.barrier();
                     }
                 }
+                vk.submit_and_wait()?;
             }
         }
         Ok(())
@@ -643,9 +1106,28 @@ impl Qwen35VulkanSession {
     /// Batched multi-token GPU prefill using `vk_q4_gemm.comp` (`PREFILL_BATCH = 16` tokens/chunk).
     /// Reads each Q4_G32 weight matrix only once per 4-token register tile instead of once per token!
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let prefill_start_pos = self.pos;
+        let keep_n = self.prefill_hidden_window.min(tokens.len());
+        let win_start_idx = tokens.len().saturating_sub(keep_n);
+        if keep_n == 0 {
+            self.prefill_hidden_buf.clear();
+            self.prefill_hidden_first_pos = 0;
+        }
         if tokens.len() <= 2 {
+            let hs = self.model.cfg.hidden_size;
+            if keep_n > 0 {
+                self.prefill_hidden_buf.resize(keep_n * hs, 0.0);
+                self.prefill_hidden_first_pos = prefill_start_pos + win_start_idx;
+            }
             for (i, &tok) in tokens.iter().enumerate() {
-                self.forward_token(tok, i + 1 == tokens.len())?;
+                let in_win = keep_n > 0 && i >= win_start_idx;
+                let is_last = i + 1 == tokens.len();
+                self.forward_token(tok, is_last || in_win)?;
+                if in_win {
+                    let dst_idx = i - win_start_idx;
+                    self.prefill_hidden_buf[dst_idx * hs..(dst_idx + 1) * hs]
+                        .copy_from_slice(&self.verify_hidden_buf[..hs]);
+                }
             }
             return Ok(());
         }
@@ -654,6 +1136,10 @@ impl Qwen35VulkanSession {
         let vk = &m.vk;
         let hs = cfg.hidden_size;
         let hs_u = hs as u32;
+        if keep_n > 0 {
+            self.prefill_hidden_buf.resize(keep_n * hs, 0.0);
+            self.prefill_hidden_first_pos = prefill_start_pos + win_start_idx;
+        }
         let inter = cfg.intermediate_size;
         let inter_u = inter as u32;
         let qkv_dim = cfg.ssm_qkv_dim();
@@ -964,7 +1450,44 @@ impl Qwen35VulkanSession {
                 }
 
                 let logits_io_f32 = ((hs_u + 15) & !15) as u32;
-                if is_final_chunk {
+                let ov_start = offset.max(win_start_idx);
+                let ov_end = (offset + b).min(tokens.len());
+                let ov_cnt = if keep_n > 0 && ov_end > ov_start { ov_end - ov_start } else { 0 };
+                let loc_start = ov_start.saturating_sub(offset);
+
+                if ov_cnt > 0 {
+                    vk.dispatch(
+                        &vk.p_rmsnorm,
+                        &[&batch_act, &m.final_norm_slab, &batch_act],
+                        &RmsNormPush {
+                            group_size: hs_u,
+                            x_off: b_h + (loc_start as u32) * hs_u,
+                            w_off: m.final_norm_f32 | 0x8000_0000,
+                            y_off: b_norm,
+                            eps,
+                        },
+                        ov_cnt as u32, 1, 1,
+                    )?;
+                    vk.barrier();
+                    if is_final_chunk {
+                        let last_norm_off = b_norm + ((ov_cnt - 1) as u32) * hs_u;
+                        for chunk in &m.lm_chunks {
+                            vk.dispatch_mat_gemv(
+                                &chunk.slab,
+                                &chunk.mat,
+                                None,
+                                &batch_act,
+                                &self.io_buf,
+                                last_norm_off / 4,
+                                logits_io_f32 + chunk.row_start,
+                                1.0,
+                                0,
+                            )?;
+                        }
+                    }
+                    vk.barrier_transfer();
+                    vk.cmd_copy(&batch_act, b_norm as usize * 4, &batch_in, 0, ov_cnt * hs * 4);
+                } else if is_final_chunk {
                     let last_h_off = b_h + (b_u - 1) * hs_u;
                     vk.dispatch(
                         &vk.p_rmsnorm,
@@ -972,7 +1495,7 @@ impl Qwen35VulkanSession {
                         &RmsNormPush {
                             group_size: hs_u,
                             x_off: last_h_off,
-                            w_off: m.final_norm_f32,
+                            w_off: m.final_norm_f32 | 0x8000_0000,
                             y_off: b_norm,
                             eps,
                         },
@@ -992,12 +1515,44 @@ impl Qwen35VulkanSession {
                             0,
                         )?;
                     }
+                    vk.barrier_transfer();
+                    vk.cmd_copy(
+                        &batch_act,
+                        b_norm as usize * 4,
+                        &self.io_buf,
+                        self.io_hidden_f32 as usize * 4,
+                        hs * 4,
+                    );
                 }
 
                 vk.submit_and_wait()?;
                 self.pos += b;
                 self.verify_pending_batch = 0;
                 offset += b;
+
+                if ov_cnt > 0 {
+                    let dst_base = (ov_start - win_start_idx) * hs;
+                    unsafe {
+                        let src = batch_in.mapped as *const f32;
+                        ptr::copy_nonoverlapping(
+                            src,
+                            self.prefill_hidden_buf.as_mut_ptr().add(dst_base),
+                            ov_cnt * hs,
+                        );
+                    }
+                    if is_final_chunk {
+                        let last_base = (keep_n - 1) * hs;
+                        self.verify_hidden_buf[..hs]
+                            .copy_from_slice(&self.prefill_hidden_buf[last_base..last_base + hs]);
+                        self.verify_hidden_rows = 1;
+                    }
+                } else if is_final_chunk {
+                    unsafe {
+                        let src = (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize);
+                        ptr::copy_nonoverlapping(src, self.verify_hidden_buf.as_mut_ptr(), hs);
+                    }
+                    self.verify_hidden_rows = 1;
+                }
 
                 if is_final_chunk {
                     unsafe {
@@ -1019,440 +1574,42 @@ impl Qwen35VulkanSession {
         res
     }
 
+    /// Post-final-norm hidden state (`len == hidden_size`) for `row` of the last
+    /// `forward_verify_batch` / `forward_verify_argmax`, or `row == 0` after `forward_token` /
+    /// `forward_token_argmax` / `prefill_tokens`.
+    pub fn verify_hidden(&self, row: usize) -> &[f32] {
+        let hs = self.model.cfg.hidden_size;
+        assert!(
+            row < self.verify_hidden_rows,
+            "verify_hidden row {row} out of range (last step had {} rows)",
+            self.verify_hidden_rows
+        );
+        &self.verify_hidden_buf[row * hs..(row + 1) * hs]
+    }
+
+    /// Configure how many trailing tokens of the next `prefill_tokens` call have their
+    /// post-final-norm hidden states captured (default `0` = off with zero cost).
+    pub fn set_prefill_hidden_window(&mut self, n: usize) {
+        self.prefill_hidden_window = n;
+        if n == 0 {
+            self.prefill_hidden_buf.clear();
+            self.prefill_hidden_first_pos = 0;
+        }
+    }
+
+    /// Returns `(first_pos, flat_slice)` of post-final-norm hidden states (`count * hidden_size`)
+    /// captured for up to the last `n` tokens of the last `prefill_tokens` call.
+    pub fn prefill_hidden(&self) -> (usize, &[f32]) {
+        (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
-        let pos = self.pos;
-        if pos >= self.max_ctx {
-            return Err("context length exceeded".into());
-        }
-        let m = &self.model;
-        let cfg = &m.cfg;
-        let vk = &m.vk;
-        let hs = cfg.hidden_size as u32;
-        let qkv_dim = cfg.ssm_qkv_dim() as u32;
-        let inner = cfg.ssm_inner_size as u32;
-        let qk_dim = (cfg.ssm_num_k_heads * cfg.ssm_state_size) as u32;
-        let n_vh = cfg.ssm_num_v_heads as u32;
-        let q_dim = (cfg.num_attention_heads * cfg.head_dim) as u32;
-        let kv_dim = (cfg.num_key_value_heads * cfg.head_dim) as u32;
-        let eps = cfg.rms_norm_eps;
-
-        // 1. Embedding lookup -> write into host-visible io_buf[0..hs]
-        m.weights
-            .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.h_tmp)?;
-        unsafe {
-            ptr::copy_nonoverlapping(
-                self.h_tmp.as_ptr() as *const u8,
-                self.io_buf.mapped,
-                hs as usize * 4,
-            );
-        }
-
-        // 2. Record ENTIRE forward pass into ONE single Vulkan command buffer!
-        vk.begin_batch()?;
-        vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h as usize * 4, hs as usize * 4);
-        vk.barrier_transfer();
-
-        // Pre-compute layer 0's pre-attention RMSNorm; subsequent layers fuse it into prior layer's FFN epilogue!
-        if !m.layers.is_empty() {
-            let l0 = &m.layers[0];
-            vk.dispatch(
-                &vk.p_rmsnorm,
-                &[&self.act_buf, &m.slabs[l0.slab_idx], &self.act_buf],
-                &RmsNormPush {
-                    group_size: hs,
-                    x_off: self.off_h,
-                    w_off: l0.attn_norm_f32,
-                    y_off: self.off_norm,
-                    eps,
-                },
-                1, 1, 1,
-            )?;
-            vk.barrier();
-        }
-
-        for (l_idx, layer) in m.layers.iter().enumerate() {
-            let slab = &m.slabs[layer.slab_idx];
-
-            match &layer.spec {
-                VkLayerSpec::DeltaNet {
-                    qkv, gate, ssm_out,
-                    ssm_alpha_vec4, ssm_beta_vec4, ssm_conv1d_f32, ssm_a_f32, ssm_dt_bias_f32, ssm_norm_f32,
-                    state_conv_f32, state_s_f32,
-                } => {
-                    let in_x = if qkv.had_log2 > 0 {
-                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, hs, qkv.had_log2)?;
-                        vk.barrier();
-                        self.off_rot
-                    } else {
-                        self.off_norm
-                    };
-                    vk.dispatch_mat_gemv(
-                        slab,
-                        qkv,
-                        None,
-                        &self.act_buf,
-                        &self.act_buf,
-                        in_x / 4,
-                        self.off_qkv,
-                        1.0,
-                        0,
-                    )?;
-                    vk.dispatch_mat_gemv(
-                        slab,
-                        gate,
-                        None,
-                        &self.act_buf,
-                        &self.act_buf,
-                        in_x / 4,
-                        self.off_z,
-                        1.0,
-                        0,
-                    )?;
-                    vk.dispatch(
-                        &vk.p_f32_gemv,
-                        &[slab, &self.act_buf, &self.act_buf],
-                        &F32GemvPush {
-                            rows: n_vh, cols: hs,
-                            w_vec4_off: *ssm_alpha_vec4,
-                            x_vec4_off: self.off_norm / 4, y_f32_off: self.off_alpha,
-                        },
-                        n_vh, 1, 1,
-                    )?;
-                    vk.dispatch(
-                        &vk.p_f32_gemv,
-                        &[slab, &self.act_buf, &self.act_buf],
-                        &F32GemvPush {
-                            rows: n_vh, cols: hs,
-                            w_vec4_off: *ssm_beta_vec4,
-                            x_vec4_off: self.off_norm / 4, y_f32_off: self.off_beta,
-                        },
-                        n_vh, 1, 1,
-                    )?;
-                    vk.barrier();
-
-                    vk.dispatch(
-                        &vk.p_conv_silu,
-                        &[&self.act_buf, slab, &self.state_buf, &self.act_buf],
-                        &ConvSiluPush {
-                            qkv_dim,
-                            in_off: self.off_qkv,
-                            w_off: *ssm_conv1d_f32,
-                            hist_off: *state_conv_f32,
-                            out_off: self.off_conv,
-                            batch: 1,
-                        },
-                        (qkv_dim + 63) / 64, 1, 1,
-                    )?;
-                    vk.barrier();
-
-                    vk.dispatch(
-                        &vk.p_deltanet,
-                        &[&self.act_buf, slab, &self.state_buf, &self.act_buf],
-                        &DeltaNetPush {
-                            n_kh: cfg.ssm_num_k_heads as u32,
-                            n_vh,
-                            d_k: cfg.ssm_state_size as u32,
-                            d_v: cfg.ssm_v_head_dim() as u32,
-                            q_off: self.off_conv,
-                            k_off: self.off_conv + qk_dim,
-                            v_off: self.off_conv + 2 * qk_dim,
-                            z_off: self.off_z,
-                            alpha_off: self.off_alpha,
-                            beta_off: self.off_beta,
-                            ssm_a_off: *ssm_a_f32,
-                            dt_bias_off: *ssm_dt_bias_f32,
-                            ssm_norm_off: *ssm_norm_f32,
-                            state_s_off: *state_s_f32,
-                            y_off: self.off_attn_out,
-                            use_sigmoid_gate: 0,
-                            eps,
-                            batch: 1,
-                            qkv_stride: 0,
-                            z_stride: 0,
-                            ab_stride: 0,
-                        },
-                        n_vh, 1, 1,
-                    )?;
-                    vk.barrier();
-
-                    let out_x = if ssm_out.had_log2 > 0 {
-                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, ssm_out.cols, ssm_out.had_log2)?;
-                        vk.barrier();
-                        self.off_rot
-                    } else {
-                        self.off_attn_out
-                    };
-                    vk.dispatch_mat_gemv(
-                        slab,
-                        ssm_out,
-                        None,
-                        &self.act_buf,
-                        &self.act_buf,
-                        out_x / 4,
-                        self.off_o,
-                        1.0,
-                        0,
-                    )?;
-                    vk.barrier();
-                }
-                VkLayerSpec::FullAttn { q, k, v, o, q_norm_f32, k_norm_f32, kv_buf_idx, kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc } => {
-                    let kvb = &self.kv_bufs[*kv_buf_idx];
-                    let in_x = if q.had_log2 > 0 {
-                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, hs, q.had_log2)?;
-                        vk.barrier();
-                        self.off_rot
-                    } else {
-                        self.off_norm
-                    };
-                    vk.dispatch_mat_gemv(
-                        slab,
-                        q,
-                        None,
-                        &self.act_buf,
-                        &self.act_buf,
-                        in_x / 4,
-                        self.off_qkv,
-                        1.0,
-                        0,
-                    )?;
-                    vk.dispatch_mat_gemv(
-                        slab,
-                        k,
-                        None,
-                        &self.act_buf,
-                        &self.act_buf,
-                        in_x / 4,
-                        self.off_k,
-                        1.0,
-                        0,
-                    )?;
-                    vk.dispatch_mat_gemv(
-                        slab,
-                        v,
-                        None,
-                        &self.act_buf,
-                        &self.act_buf,
-                        in_x / 4,
-                        self.off_v,
-                        1.0,
-                        0,
-                    )?;
-                    vk.barrier();
-
-                    vk.dispatch(
-                        &vk.p_qknorm_rope_q8,
-                        &[&self.act_buf, slab, &self.act_buf, kvb],
-                        &QkNormRopeQ8Push {
-                            n_heads: cfg.num_attention_heads as u32,
-                            n_kv: cfg.num_key_value_heads as u32,
-                            hd: cfg.head_dim as u32,
-                            rope_angles: (cfg.rotary_dim / 2) as u32,
-                            rope_pair_stride: (cfg.rotary_dim / 2) as u32,
-                            rope_denom: cfg.rotary_dim as u32,
-                            q_in_off: self.off_qkv,
-                            k_in_off: self.off_k,
-                            v_in_off: self.off_v,
-                            q_out_off: self.off_conv,
-                            gate_out_off: self.off_z,
-                            q_norm_off: *q_norm_f32,
-                            k_norm_off: *k_norm_f32,
-                            kv_k_q8_off: *kv_k_q8,
-                            kv_k_sc_off: *kv_k_sc,
-                            kv_v_q8_off: *kv_v_q8,
-                            kv_v_sc_off: *kv_v_sc,
-                            kv_slot: pos as u32,
-                            kv_stride: kv_dim,
-                            pos: pos as u32,
-                            rope_theta: cfg.rope_theta,
-                            eps,
-                            norm_v: 0,
-                        },
-                        (cfg.num_attention_heads + cfg.num_key_value_heads) as u32, 1, 1,
-                    )?;
-                    vk.barrier();
-
-                    vk.dispatch(
-                        &vk.p_attn_q8,
-                        &[&self.act_buf, kvb, &self.act_buf, &self.act_buf],
-                        &AttnQ8Push {
-                            n_heads: cfg.num_attention_heads as u32,
-                            n_kv: cfg.num_key_value_heads as u32,
-                            hd: cfg.head_dim as u32,
-                            kv_stride: kv_dim,
-                            kv_cap: self.max_ctx as u32,
-                            is_sliding: 0,
-                            start_pos: 0,
-                            seq_len: (pos + 1) as u32,
-                            q_off: self.off_conv,
-                            k_q8_off: *kv_k_q8,
-                            k_sc_off: *kv_k_sc,
-                            v_q8_off: *kv_v_q8,
-                            v_sc_off: *kv_v_sc,
-                            gate_off: self.off_z,
-                            out_off: self.off_attn_out,
-                            scale: 1.0 / (cfg.head_dim as f32).sqrt(),
-                        },
-                        cfg.num_attention_heads as u32, 1, 1,
-                    )?;
-                    vk.barrier();
-
-                    let o_x = if o.had_log2 > 0 {
-                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_attn_out, self.off_rot, o.cols, o.had_log2)?;
-                        vk.barrier();
-                        self.off_rot
-                    } else {
-                        self.off_attn_out
-                    };
-                    vk.dispatch_mat_gemv(
-                        slab,
-                        o,
-                        None,
-                        &self.act_buf,
-                        &self.act_buf,
-                        o_x / 4,
-                        self.off_o,
-                        1.0,
-                        0,
-                    )?;
-                    vk.barrier();
-                }
-            }
-
-            // Fused residual add (h += o) + post-attention RMSNorm (1 barrier instead of 2!)
-            vk.dispatch(
-                &vk.p_rmsnorm_fuse,
-                &[&self.act_buf, slab, slab],
-                &RmsNormFusePush {
-                    group_size: hs,
-                    x_off: self.off_o,
-                    h_off: self.off_h,
-                    y_off: self.off_norm,
-                    w1_off: u32::MAX,
-                    w2_off: layer.post_attn_norm_f32,
-                    eps,
-                    x_scale: 1.0,
-                    h_scale: 1.0,
-                },
-                1, 1, 1,
-            )?;
-            vk.barrier();
-
-            let mlp_x = if layer.ffn_gate.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, hs, layer.ffn_gate.had_log2)?;
-                vk.barrier();
-                self.off_rot
-            } else {
-                self.off_norm
-            };
-            vk.dispatch_mat_gemv_glu(
-                slab,
-                &layer.ffn_gate,
-                &layer.ffn_up,
-                &self.act_buf,
-                &self.act_buf,
-                mlp_x / 4,
-                self.off_mlp_act,
-                self.off_mlp_up,
-                0,
-            )?;
-            vk.barrier();
-
-            let down_x = if layer.ffn_down.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, layer.ffn_down.cols, layer.ffn_down.had_log2)?;
-                vk.barrier();
-                self.off_rot
-            } else {
-                self.off_mlp_act
-            };
-            vk.dispatch_mat_gemv(
-                slab,
-                &layer.ffn_down,
-                None,
-                &self.act_buf,
-                &self.act_buf,
-                down_x / 4,
-                self.off_o,
-                1.0,
-                0,
-            )?;
-            vk.barrier();
-
-            // Fused residual add (h += o) + next layer's attn_norm (or final_norm on last layer)!
-            let (next_w2_slab, next_w2_off) = if l_idx + 1 < m.layers.len() {
-                let nl = &m.layers[l_idx + 1];
-                (&m.slabs[nl.slab_idx], nl.attn_norm_f32)
-            } else if compute_logits {
-                (&m.final_norm_slab, m.final_norm_f32)
-            } else {
-                (slab, u32::MAX)
-            };
-            vk.dispatch(
-                &vk.p_rmsnorm_fuse,
-                &[&self.act_buf, slab, next_w2_slab],
-                &RmsNormFusePush {
-                    group_size: hs,
-                    x_off: self.off_o,
-                    h_off: self.off_h,
-                    y_off: self.off_norm,
-                    w1_off: u32::MAX,
-                    w2_off: next_w2_off,
-                    eps,
-                    x_scale: 1.0,
-                    h_scale: 1.0,
-                },
-                1, 1, 1,
-            )?;
-            vk.barrier();
-        }
-
-        let logits_io_f32 = ((hs + 15) & !15) as u32;
-        if compute_logits {
-            if m.layers.is_empty() {
-                vk.dispatch(
-                    &vk.p_rmsnorm,
-                    &[&self.act_buf, &m.final_norm_slab, &self.act_buf],
-                    &RmsNormPush {
-                        group_size: hs,
-                        x_off: self.off_h,
-                        w_off: m.final_norm_f32,
-                        y_off: self.off_norm,
-                        eps,
-                    },
-                    1, 1, 1,
-                )?;
-                vk.barrier();
-            }
-
-            for chunk in &m.lm_chunks {
-                vk.dispatch_mat_gemv(
-                    &chunk.slab,
-                    &chunk.mat,
-                    None,
-                    &self.act_buf,
-                    &self.io_buf,
-                    self.off_norm / 4,
-                    logits_io_f32 + chunk.row_start,
-                    1.0,
-                    0,
-                )?;
-            }
-        }
-        let _ = (inner, q_dim);
-
-        vk.submit_and_wait()?;
-        self.pos += 1;
-        self.verify_pending_batch = 0;
-
-        if compute_logits {
-            unsafe {
-                let src = (self.io_buf.mapped as *const f32).add(logits_io_f32 as usize);
-                ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
-            }
-            self.logits_valid = true;
+        let mode = if compute_logits {
+            Qwen35OutMode::FullLogitsSingle
         } else {
-            self.logits_valid = false;
-        }
-        Ok(())
+            Qwen35OutMode::NoLogits
+        };
+        self.run_forward_batch(&[token_id], mode, false)
     }
 
     fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
@@ -1653,11 +1810,36 @@ impl KvStateHandoff for Qwen35VulkanSession {
             },
         }
 
+        let num_hidden_layers = cfg.num_hidden_layers;
         let t_cp = std::time::Instant::now();
+        let need_stage = self.state_buf.mapped.is_null();
+        let state_bytes = self.model.state_total_f32 * 4;
+        let kv_bytes = self.model.kv_buf_u32 * 4;
+        let kv_stage_count = if pos > 0 { self.kv_bufs.len() } else { 0 };
+        if need_stage {
+            let total_stage = state_bytes + kv_stage_count * kv_bytes;
+            self.ensure_handoff_staging(total_stage.max(256))?;
+            let staging = self.handoff_staging.as_ref().unwrap();
+            let vk = &self.model.vk;
+            vk.begin_batch()?;
+            if state_bytes > 0 {
+                vk.cmd_copy(&self.state_buf, 0, &staging.buf, 0, state_bytes);
+            }
+            for i in 0..kv_stage_count {
+                vk.cmd_copy(&self.kv_bufs[i], 0, &staging.buf, state_bytes + i * kv_bytes, kv_bytes);
+            }
+            vk.submit_and_wait()?;
+            vk.invalidate_host_buf(staging, 0, total_stage)?;
+        }
         let st_f32 = unsafe {
-            std::slice::from_raw_parts(self.state_buf.mapped as *const f32, self.model.state_total_f32)
+            let ptr = if need_stage {
+                self.handoff_staging.as_ref().unwrap().buf.mapped as *const f32
+            } else {
+                self.state_buf.mapped as *const f32
+            };
+            std::slice::from_raw_parts(ptr, self.model.state_total_f32)
         };
-        let mut jobs: Vec<ExportJob<'_>> = Vec::with_capacity(cfg.num_hidden_layers + self.model.num_kv_bufs);
+        let mut jobs: Vec<ExportJob<'_>> = Vec::with_capacity(num_hidden_layers + self.model.num_kv_bufs);
 
         for (layer, out_slot) in self.model.layers.iter().zip(out.layers.iter_mut()) {
             match (&layer.spec, out_slot) {
@@ -1667,10 +1849,17 @@ impl KvStateHandoff for Qwen35VulkanSession {
                 ) => {
                     if pos > 0 {
                         let raw = unsafe {
-                            std::slice::from_raw_parts(
-                                self.kv_bufs[*kv_buf_idx].mapped as *const u32,
-                                self.model.kv_buf_u32,
-                            )
+                            let ptr = if need_stage {
+                                self.handoff_staging
+                                    .as_ref()
+                                    .unwrap()
+                                    .buf
+                                    .mapped
+                                    .add(state_bytes + (*kv_buf_idx) * kv_bytes) as *const u32
+                            } else {
+                                self.kv_bufs[*kv_buf_idx].mapped as *const u32
+                            };
+                            std::slice::from_raw_parts(ptr, self.model.kv_buf_u32)
                         };
                         let (kq, ks) = (*kv_k_q8 as usize, *kv_k_sc as usize);
                         let (vq, vs) = (*kv_v_q8 as usize, *kv_v_sc as usize);
@@ -1780,16 +1969,29 @@ impl KvStateHandoff for Qwen35VulkanSession {
             },
         }
 
+        let num_hidden_layers = cfg.num_hidden_layers;
         let t_cp = std::time::Instant::now();
+        let need_stage = self.state_buf.mapped.is_null();
+        let state_bytes = self.model.state_total_f32 * 4;
+        let kv_bytes = self.model.kv_buf_u32 * 4;
+        let kv_stage_count = if pos > 0 { self.kv_bufs.len() } else { 0 };
+        let total_stage = state_bytes + kv_stage_count * kv_bytes;
+        if need_stage {
+            self.ensure_handoff_staging(total_stage.max(256))?;
+        }
+        let stage_base: *mut u8 = if need_stage {
+            self.handoff_staging.as_ref().unwrap().buf.mapped
+        } else {
+            ptr::null_mut()
+        };
         let mut st_rest = unsafe {
-            std::slice::from_raw_parts_mut(
-                self.state_buf.mapped as *mut f32,
-                self.model.state_total_f32,
-            )
+            let ptr = if need_stage { stage_base as *mut f32 } else { self.state_buf.mapped as *mut f32 };
+            std::slice::from_raw_parts_mut(ptr, self.model.state_total_f32)
         };
         let mut st_cursor = 0usize;
+        let mut kv_idx_cur = 0usize;
         let mut kv_iter = self.kv_bufs.iter_mut();
-        let mut jobs: Vec<ImportJob<'_>> = Vec::with_capacity(cfg.num_hidden_layers + self.model.num_kv_bufs);
+        let mut jobs: Vec<ImportJob<'_>> = Vec::with_capacity(num_hidden_layers + self.model.num_kv_bufs);
 
         for (layer, in_slot) in self.model.layers.iter().zip(st.layers.iter()) {
             match (&layer.spec, in_slot) {
@@ -1798,13 +2000,20 @@ impl KvStateHandoff for Qwen35VulkanSession {
                     LayerState::Kv(kv),
                 ) => {
                     let kb = kv_iter.next().expect("kv_bufs length matches FullAttn layer count");
+                    let this_kv_idx = kv_idx_cur;
+                    kv_idx_cur += 1;
                     debug_assert_eq!(*kv_k_q8 as usize, 0);
                     debug_assert_eq!(*kv_k_sc as usize, kv_q8_words);
                     debug_assert_eq!(*kv_v_q8 as usize, kv_q8_words + kv_sc_words);
                     debug_assert_eq!(*kv_v_sc as usize, 2 * kv_q8_words + kv_sc_words);
                     if pos > 0 {
                         let raw = unsafe {
-                            std::slice::from_raw_parts_mut(kb.mapped as *mut u32, self.model.kv_buf_u32)
+                            let ptr = if need_stage {
+                                stage_base.add(state_bytes + this_kv_idx * kv_bytes) as *mut u32
+                            } else {
+                                kb.mapped as *mut u32
+                            };
+                            std::slice::from_raw_parts_mut(ptr, self.model.kv_buf_u32)
                         };
                         let (k_q8, r1) = raw.split_at_mut(kv_q8_words);
                         let (k_sc, r2) = r1.split_at_mut(kv_sc_words);
@@ -1876,6 +2085,20 @@ impl KvStateHandoff for Qwen35VulkanSession {
                     });
                 }
             });
+        }
+
+        if need_stage && total_stage > 0 {
+            let staging = self.handoff_staging.as_ref().unwrap();
+            let vk = &self.model.vk;
+            vk.flush_host_buf(staging, 0, total_stage)?;
+            vk.begin_batch()?;
+            if state_bytes > 0 {
+                vk.cmd_copy(&staging.buf, 0, &self.state_buf, 0, state_bytes);
+            }
+            for i in 0..kv_stage_count {
+                vk.cmd_copy(&staging.buf, state_bytes + i * kv_bytes, &self.kv_bufs[i], 0, kv_bytes);
+            }
+            vk.submit_and_wait()?;
         }
 
         self.pos = pos;
@@ -2017,8 +2240,8 @@ impl KvStateHandoff for Qwen35VulkanSession {
 
         // On mobile UMA (Adreno), `state_buf` is uncached coherent WC memory; copy it on GPU into
         // our HOST_CACHED staging buffer so CPU reads DeltaNet state at full cached DRAM speed.
-        // On discrete GPUs, `state_buf` is already HOST_CACHED system RAM, so borrow directly!
-        let copy_dn_via_staging = vk.is_uma && state_bytes > 0;
+        // Copy DeltaNet state via staging on UMA (uncached WC) OR discrete GPU DEVICE_LOCAL!
+        let copy_dn_via_staging = (vk.is_uma || self.state_buf.mapped.is_null()) && state_bytes > 0;
         let dn_stage_off = if copy_dn_via_staging {
             cursor = qwen35_align_up(cursor, stage_align);
             let off = cursor;
@@ -2500,16 +2723,37 @@ impl KvStateHandoff for Qwen35VulkanSession {
             phases.gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
         }
 
-        // 2. Direct single-pass memcpy of DeltaNet recurrent state into state_buf (fast WC write on UMA, cached RAM on dGPU).
+        // 2. Upload DeltaNet recurrent state into state_buf (direct memcpy on UMA, staged GPU copy on discrete DEVICE_LOCAL).
         if !dn_plans.is_empty() {
-            let t_dn = std::time::Instant::now();
             let state_bytes = self.model.state_total_f32 * 4;
-            let dst_state = unsafe { std::slice::from_raw_parts_mut(self.state_buf.mapped, state_bytes) };
-            for p in &dn_plans {
-                dst_state[p.conv_off_bytes..p.conv_off_bytes + conv_bytes].copy_from_slice(p.conv_src);
-                dst_state[p.s_off_bytes..p.s_off_bytes + s_bytes].copy_from_slice(p.s_src);
+            if self.state_buf.mapped.is_null() {
+                self.ensure_handoff_staging(state_bytes.max(256))?;
+                let staging = self.handoff_staging.as_ref().unwrap();
+                let t_dn = std::time::Instant::now();
+                let dst_state = unsafe { std::slice::from_raw_parts_mut(staging.buf.mapped, state_bytes) };
+                for p in &dn_plans {
+                    dst_state[p.conv_off_bytes..p.conv_off_bytes + conv_bytes].copy_from_slice(p.conv_src);
+                    dst_state[p.s_off_bytes..p.s_off_bytes + s_bytes].copy_from_slice(p.s_src);
+                }
+                phases.memcpy_ms += t_dn.elapsed().as_secs_f64() * 1e3;
+                let vk = &self.model.vk;
+                let t_sync = std::time::Instant::now();
+                vk.flush_host_buf(staging, 0, state_bytes)?;
+                phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
+                let t_gpu = std::time::Instant::now();
+                vk.begin_batch()?;
+                vk.cmd_copy(&staging.buf, 0, &self.state_buf, 0, state_bytes);
+                vk.submit_and_wait()?;
+                phases.gpu_ms += t_gpu.elapsed().as_secs_f64() * 1e3;
+            } else {
+                let t_dn = std::time::Instant::now();
+                let dst_state = unsafe { std::slice::from_raw_parts_mut(self.state_buf.mapped, state_bytes) };
+                for p in &dn_plans {
+                    dst_state[p.conv_off_bytes..p.conv_off_bytes + conv_bytes].copy_from_slice(p.conv_src);
+                    dst_state[p.s_off_bytes..p.s_off_bytes + s_bytes].copy_from_slice(p.s_src);
+                }
+                phases.memcpy_ms += t_dn.elapsed().as_secs_f64() * 1e3;
             }
-            phases.memcpy_ms += t_dn.elapsed().as_secs_f64() * 1e3;
         }
 
         self.pos = pos;
@@ -2537,14 +2781,17 @@ impl Drop for Qwen35VulkanSession {
         let b1 = std::mem::replace(&mut self.state_buf, z());
         let b2 = std::mem::replace(&mut self.act_buf, z());
         let b3 = std::mem::replace(&mut self.io_buf, z());
+        let b4 = std::mem::replace(&mut self.logits_dev_buf, z());
+        let b5 = std::mem::replace(&mut self.argmax_val_buf, z());
+        let b6 = std::mem::replace(&mut self.argmax_idx_buf, z());
         if b1.buffer != 0 { vk.free_buffer(b1); }
         for kb in self.kv_bufs.drain(..) { vk.free_buffer(kb); }
         if b2.buffer != 0 { vk.free_buffer(b2); }
         if b3.buffer != 0 { vk.free_buffer(b3); }
-        if let Some(b) = self.verify_act_buf.take() { vk.free_buffer(b); }
+        if b4.buffer != 0 { vk.free_buffer(b4); }
+        if b5.buffer != 0 { vk.free_buffer(b5); }
+        if b6.buffer != 0 { vk.free_buffer(b6); }
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
-        if let Some(b) = self.verify_q_buf.take() { vk.free_buffer(b); }
-        if let Some(b) = self.verify_m_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_snap_buf.take() { vk.free_buffer(b); }
         if let Some(b) = join_host_staging(&mut self.pending_staging) { vk.free_host_buffer(b); }
         if let Some(b) = self.handoff_staging.take() { vk.free_host_buffer(b); }

@@ -418,6 +418,140 @@ pub struct MoeGatherQ8Push {
     pub dst_m_off: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VerifyGemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub alpha: f32,
+    pub ple_off: u32,
+    pub ple_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VerifyGemmGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub mode: u32, // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q3VerifyGemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub hi1_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub alpha: f32,
+    pub ple_off: u32,
+    pub ple_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q3VerifyGemmGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_hi1_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_hi1_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ConvSiluVerifyPush {
+    pub qkv_dim: u32,
+    pub in_off: u32,
+    pub w_off: u32,
+    pub hist_off: u32,
+    pub out_off: u32,
+    pub batch: u32,
+    pub save_snap: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DeltaNetVerifyPush {
+    pub n_kh: u32,
+    pub n_vh: u32,
+    pub d_k: u32,
+    pub d_v: u32,
+    pub q_off: u32,
+    pub k_off: u32,
+    pub v_off: u32,
+    pub z_off: u32,
+    pub alpha_off: u32,
+    pub beta_off: u32,
+    pub ssm_a_off: u32,
+    pub dt_bias_off: u32,
+    pub ssm_norm_off: u32,
+    pub state_s_off: u32,
+    pub y_off: u32,
+    pub use_sigmoid_gate: u32,
+    pub eps: f32,
+    pub batch: u32,
+    pub qkv_stride: u32,
+    pub z_stride: u32,
+    pub ab_stride: u32,
+    pub flags: u32, // bit 0 = save_snap, bit 1 = skip_y
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SoftcapPush {
+    pub count: u32,
+    pub in_off: u32,
+    pub out_off: u32,
+    pub cap: f32,
+    pub inv_cap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ArgmaxS1Push {
+    pub vocab_size: u32,
+    pub in_off: u32,
+    pub row_stride: u32,
+    pub num_blocks: u32,
+    pub cap: f32,
+    pub inv_cap: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ArgmaxS2Push {
+    pub num_blocks: u32,
+    pub out_u32_off: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Q4MatLoc {
     pub qs_word_off: u32,

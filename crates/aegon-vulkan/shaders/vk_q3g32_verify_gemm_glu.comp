@@ -1,0 +1,260 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// High-bandwidth unified bit-exact fused gate + up + SiLU/GeLU Q3_G32 GEMV/GEMM for B = 1..4:
+//   - 2 output rows per WG = 4 weight rows (g0, u0, g1, u1)
+//   - X-chunk-outer across all 4 weight rows: loads each x vec4 ONCE (9x fewer L1 loads!)
+//   - Unpacks each Q3 4-element chunk ONCE via SWAR + hardware unpackUnorm4x8 across all B tokens!
+//   - Direct fma(dot, sc, a) eliminates 16 temporary d regs (~58 regs/thread -> zero spills!)
+//   - Tiny LDS: 512 bytes
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint T_SPEC = 0u;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint g_qs_word_off;
+    uint g_hi1_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_hi1_word_off;
+    uint u_sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    uint mode; // 0 = SiLU(g)*u, 1 = GeLU_tanh(g)*u
+} pc;
+
+shared float s_sub[16][8];
+
+uint read_u32(uint word_idx) {
+    uvec2 pair = slab2[word_idx >> 1u];
+    return ((word_idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float read_scale(uint sc_word_off, uint sh_idx) {
+    uint widx = sc_word_off + (sh_idx >> 1u);
+    uint word = read_u32(widx);
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+uint scatter_hi16(uint h16) {
+    uint h = (h16 | (h16 << 8u)) & 0x00FF00FFu;
+    return (h | (h << 4u)) & 0x0F0F0F0Fu;
+}
+
+float apply_glu(float g_s, float u_s) {
+    float g = g_s * 255.0;
+    float u = u_s * 255.0;
+    if (pc.mode == 0u) {
+        return (g / (1.0 + exp(-clamp(g, -20.0, 20.0)))) * u;
+    } else {
+        float c = 0.7978845608 * (g + 0.044715 * g * g * g);
+        return (0.5 * g * (1.0 + tanh(clamp(c, -10.0, 10.0)))) * u;
+    }
+}
+
+#define ACC_Q3_GLU_CHUNK(C, WG0B, WU0B, WG1B, WU1B) { \
+    vec4 x0 = x_vec[xb0 + (C)]; \
+    xs.x += dot(x0, vec4(1.0)); \
+    vec4 x1, x2, x3; \
+    if (t_cnt > 1u) { x1 = x_vec[xb1 + (C)]; xs.y += dot(x1, vec4(1.0)); } \
+    if (t_cnt > 2u) { x2 = x_vec[xb2 + (C)]; xs.z += dot(x2, vec4(1.0)); } \
+    if (t_cnt > 3u) { x3 = x_vec[xb3 + (C)]; xs.w += dot(x3, vec4(1.0)); } \
+    { \
+        vec4 u = unpackUnorm4x8(WG0B); \
+        g0.x = fma(dot(u, x0), scg0, g0.x); \
+        if (t_cnt > 1u) g0.y = fma(dot(u, x1), scg0, g0.y); \
+        if (t_cnt > 2u) g0.z = fma(dot(u, x2), scg0, g0.z); \
+        if (t_cnt > 3u) g0.w = fma(dot(u, x3), scg0, g0.w); \
+    } \
+    { \
+        vec4 u = unpackUnorm4x8(WU0B); \
+        u0.x = fma(dot(u, x0), scu0, u0.x); \
+        if (t_cnt > 1u) u0.y = fma(dot(u, x1), scu0, u0.y); \
+        if (t_cnt > 2u) u0.z = fma(dot(u, x2), scu0, u0.z); \
+        if (t_cnt > 3u) u0.w = fma(dot(u, x3), scu0, u0.w); \
+    } \
+    { \
+        vec4 u = unpackUnorm4x8(WG1B); \
+        g1.x = fma(dot(u, x0), scg1, g1.x); \
+        if (t_cnt > 1u) g1.y = fma(dot(u, x1), scg1, g1.y); \
+        if (t_cnt > 2u) g1.z = fma(dot(u, x2), scg1, g1.z); \
+        if (t_cnt > 3u) g1.w = fma(dot(u, x3), scg1, g1.w); \
+    } \
+    { \
+        vec4 u = unpackUnorm4x8(WU1B); \
+        u1.x = fma(dot(u, x0), scu1, u1.x); \
+        if (t_cnt > 1u) u1.y = fma(dot(u, x1), scu1, u1.y); \
+        if (t_cnt > 2u) u1.z = fma(dot(u, x2), scu1, u1.z); \
+        if (t_cnt > 3u) u1.w = fma(dot(u, x3), scu1, u1.w); \
+    } \
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint t_base = gl_WorkGroupID.y * 4u;
+    if (t_base >= pc.batch) return;
+
+    uint n_groups = pc.cols >> 5u;
+    uint g_u2_off = pc.g_qs_word_off >> 1u;
+    uint u_u2_off = pc.u_qs_word_off >> 1u;
+    uint x_tok_vec4 = pc.cols >> 2u;
+    uint t_cnt = (T_SPEC != 0u) ? T_SPEC : min(4u, pc.batch - t_base);
+
+    uint xb0_base = pc.x_vec4_off + (t_base + 0u) * x_tok_vec4;
+    uint xb1_base = pc.x_vec4_off + (t_base + min(1u, t_cnt - 1u)) * x_tok_vec4;
+    uint xb2_base = pc.x_vec4_off + (t_base + min(2u, t_cnt - 1u)) * x_tok_vec4;
+    uint xb3_base = pc.x_vec4_off + (t_base + min(3u, t_cnt - 1u)) * x_tok_vec4;
+
+    for (uint r_base = gl_WorkGroupID.x * 2u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 2u) {
+        uint r0 = r_base;
+        uint r1 = min(r_base + 1u, pc.rows - 1u);
+
+        uint s0 = r0 * n_groups;
+        uint s1 = r1 * n_groups;
+
+        vec4 g0 = vec4(0.0), u0 = vec4(0.0), g1 = vec4(0.0), u1 = vec4(0.0);
+
+        for (uint g = lid; g < n_groups; g += 64u) {
+            uint g8 = g << 3u;
+            uint xb0 = xb0_base + g8;
+            uint xb1 = xb1_base + g8;
+            uint xb2 = xb2_base + g8;
+            uint xb3 = xb3_base + g8;
+
+            uint i0 = s0 + g, i1 = s1 + g;
+            uvec2 lg0 = slab2[g_u2_off + i0];
+            uvec2 lu0 = slab2[u_u2_off + i0];
+            uvec2 lg1 = slab2[g_u2_off + i1];
+            uvec2 lu1 = slab2[u_u2_off + i1];
+
+            uint hg0 = read_u32(pc.g_hi1_word_off + i0);
+            uint hu0 = read_u32(pc.u_hi1_word_off + i0);
+            uint hg1 = read_u32(pc.g_hi1_word_off + i1);
+            uint hu1 = read_u32(pc.u_hi1_word_off + i1);
+
+            float scg0 = read_scale(pc.g_sc_word_off, i0);
+            float scu0 = read_scale(pc.u_sc_word_off, i0);
+            float scg1 = read_scale(pc.g_sc_word_off, i1);
+            float scu1 = read_scale(pc.u_sc_word_off, i1);
+
+            vec4 xs = vec4(0.0);
+            {
+                uint h0 = scatter_hi16(hg0 & 0xFFFFu);
+                uint h1 = scatter_hi16(hu0 & 0xFFFFu);
+                uint h2 = scatter_hi16(hg1 & 0xFFFFu);
+                uint h3 = scatter_hi16(hu1 & 0xFFFFu);
+                ACC_Q3_GLU_CHUNK(0u, (lg0.x & 0x03030303u) | ((h0 << 2u) & 0x04040404u),
+                                     (lu0.x & 0x03030303u) | ((h1 << 2u) & 0x04040404u),
+                                     (lg1.x & 0x03030303u) | ((h2 << 2u) & 0x04040404u),
+                                     (lu1.x & 0x03030303u) | ((h3 << 2u) & 0x04040404u));
+                ACC_Q3_GLU_CHUNK(2u, ((lg0.x >> 2u) & 0x03030303u) | ((h0 << 1u) & 0x04040404u),
+                                     ((lu0.x >> 2u) & 0x03030303u) | ((h1 << 1u) & 0x04040404u),
+                                     ((lg1.x >> 2u) & 0x03030303u) | ((h2 << 1u) & 0x04040404u),
+                                     ((lu1.x >> 2u) & 0x03030303u) | ((h3 << 1u) & 0x04040404u));
+                ACC_Q3_GLU_CHUNK(4u, ((lg0.x >> 4u) & 0x03030303u) | (h0 & 0x04040404u),
+                                     ((lu0.x >> 4u) & 0x03030303u) | (h1 & 0x04040404u),
+                                     ((lg1.x >> 4u) & 0x03030303u) | (h2 & 0x04040404u),
+                                     ((lu1.x >> 4u) & 0x03030303u) | (h3 & 0x04040404u));
+                ACC_Q3_GLU_CHUNK(6u, ((lg0.x >> 6u) & 0x03030303u) | ((h0 >> 1u) & 0x04040404u),
+                                     ((lu0.x >> 6u) & 0x03030303u) | ((h1 >> 1u) & 0x04040404u),
+                                     ((lg1.x >> 6u) & 0x03030303u) | ((h2 >> 1u) & 0x04040404u),
+                                     ((lu1.x >> 6u) & 0x03030303u) | ((h3 >> 1u) & 0x04040404u));
+            }
+            {
+                uint h0 = scatter_hi16(hg0 >> 16u);
+                uint h1 = scatter_hi16(hu0 >> 16u);
+                uint h2 = scatter_hi16(hg1 >> 16u);
+                uint h3 = scatter_hi16(hu1 >> 16u);
+                ACC_Q3_GLU_CHUNK(1u, (lg0.y & 0x03030303u) | ((h0 << 2u) & 0x04040404u),
+                                     (lu0.y & 0x03030303u) | ((h1 << 2u) & 0x04040404u),
+                                     (lg1.y & 0x03030303u) | ((h2 << 2u) & 0x04040404u),
+                                     (lu1.y & 0x03030303u) | ((h3 << 2u) & 0x04040404u));
+                ACC_Q3_GLU_CHUNK(3u, ((lg0.y >> 2u) & 0x03030303u) | ((h0 << 1u) & 0x04040404u),
+                                     ((lu0.y >> 2u) & 0x03030303u) | ((h1 << 1u) & 0x04040404u),
+                                     ((lg1.y >> 2u) & 0x03030303u) | ((h2 << 1u) & 0x04040404u),
+                                     ((lu1.y >> 2u) & 0x03030303u) | ((h3 << 1u) & 0x04040404u));
+                ACC_Q3_GLU_CHUNK(5u, ((lg0.y >> 4u) & 0x03030303u) | (h0 & 0x04040404u),
+                                     ((lu0.y >> 4u) & 0x03030303u) | (h1 & 0x04040404u),
+                                     ((lg1.y >> 4u) & 0x03030303u) | (h2 & 0x04040404u),
+                                     ((lu1.y >> 4u) & 0x03030303u) | (h3 & 0x04040404u));
+                ACC_Q3_GLU_CHUNK(7u, ((lg0.y >> 6u) & 0x03030303u) | ((h0 >> 1u) & 0x04040404u),
+                                     ((lu0.y >> 6u) & 0x03030303u) | ((h1 >> 1u) & 0x04040404u),
+                                     ((lg1.y >> 6u) & 0x03030303u) | ((h2 >> 1u) & 0x04040404u),
+                                     ((lu1.y >> 6u) & 0x03030303u) | ((h3 >> 1u) & 0x04040404u));
+            }
+
+            g0 = fma(xs, vec4((-3.5 / 255.0) * scg0), g0);
+            u0 = fma(xs, vec4((-3.5 / 255.0) * scu0), u0);
+            g1 = fma(xs, vec4((-3.5 / 255.0) * scg1), g1);
+            u1 = fma(xs, vec4((-3.5 / 255.0) * scu1), u1);
+        }
+
+        g0.x = subgroupAdd(g0.x); u0.x = subgroupAdd(u0.x); g1.x = subgroupAdd(g1.x); u1.x = subgroupAdd(u1.x);
+        if (t_cnt > 1u) { g0.y = subgroupAdd(g0.y); u0.y = subgroupAdd(u0.y); g1.y = subgroupAdd(g1.y); u1.y = subgroupAdd(u1.y); }
+        if (t_cnt > 2u) { g0.z = subgroupAdd(g0.z); u0.z = subgroupAdd(u0.z); g1.z = subgroupAdd(g1.z); u1.z = subgroupAdd(u1.z); }
+        if (t_cnt > 3u) { g0.w = subgroupAdd(g0.w); u0.w = subgroupAdd(u0.w); g1.w = subgroupAdd(g1.w); u1.w = subgroupAdd(u1.w); }
+
+        if (gl_NumSubgroups == 1u) {
+            if (lid == 0u) {
+                uint y0 = pc.y_f32_off + (t_base + 0u) * pc.y_row_stride;
+                y_out[y0 + r0] = apply_glu(g0.x, u0.x);
+                if (r_base + 1u < pc.rows) y_out[y0 + r1] = apply_glu(g1.x, u1.x);
+                if (t_cnt > 1u) {
+                    uint y1 = pc.y_f32_off + (t_base + 1u) * pc.y_row_stride;
+                    y_out[y1 + r0] = apply_glu(g0.y, u0.y);
+                    if (r_base + 1u < pc.rows) y_out[y1 + r1] = apply_glu(g1.y, u1.y);
+                }
+                if (t_cnt > 2u) {
+                    uint y2 = pc.y_f32_off + (t_base + 2u) * pc.y_row_stride;
+                    y_out[y2 + r0] = apply_glu(g0.z, u0.z);
+                    if (r_base + 1u < pc.rows) y_out[y2 + r1] = apply_glu(g1.z, u1.z);
+                }
+                if (t_cnt > 3u) {
+                    uint y3 = pc.y_f32_off + (t_base + 3u) * pc.y_row_stride;
+                    y_out[y3 + r0] = apply_glu(g0.w, u0.w);
+                    if (r_base + 1u < pc.rows) y_out[y3 + r1] = apply_glu(g1.w, u1.w);
+                }
+            }
+        } else {
+            if (gl_SubgroupInvocationID == 0u) {
+                s_sub[0][gl_SubgroupID]  = g0.x; s_sub[4][gl_SubgroupID]  = g1.x;
+                s_sub[8][gl_SubgroupID]  = u0.x; s_sub[12][gl_SubgroupID] = u1.x;
+                if (t_cnt > 1u) {
+                    s_sub[1][gl_SubgroupID]  = g0.y; s_sub[5][gl_SubgroupID]  = g1.y;
+                    s_sub[9][gl_SubgroupID]  = u0.y; s_sub[13][gl_SubgroupID] = u1.y;
+                }
+                if (t_cnt > 2u) {
+                    s_sub[2][gl_SubgroupID]  = g0.z; s_sub[6][gl_SubgroupID]  = g1.z;
+                    s_sub[10][gl_SubgroupID] = u0.z; s_sub[14][gl_SubgroupID] = u1.z;
+                }
+                if (t_cnt > 3u) {
+                    s_sub[3][gl_SubgroupID]  = g0.w; s_sub[7][gl_SubgroupID]  = g1.w;
+                    s_sub[11][gl_SubgroupID] = u0.w; s_sub[15][gl_SubgroupID] = u1.w;
+                }
+            }
+            barrier();
+            if (lid < 8u) {
+                uint rk = lid >> 2;
+                uint tk = lid & 3u;
+                uint r = r_base + rk;
+                if (r < pc.rows && tk < t_cnt) {
+                    float sg = 0.0, su = 0.0;
+                    for (uint k = 0u; k < gl_NumSubgroups; k++) {
+                        sg += s_sub[lid][k];
+                        su += s_sub[lid + 8u][k];
+                    }
+                    y_out[pc.y_f32_off + (t_base + tk) * pc.y_row_stride + r] = apply_glu(sg, su);
+                }
+            }
+            barrier();
+        }
+    }
+}

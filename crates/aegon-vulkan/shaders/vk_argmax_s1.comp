@@ -1,0 +1,73 @@
+#version 450
+
+// Stage 1 of 2-stage GPU ArgMax with exact first-index-wins tie-breaking and optional softcapping!
+// Grid: (num_blocks, batch, 1), local_size_x = 256, 2 KB LDS.
+// Applies the EXACT same softcap formula as vk_softcap.comp before comparing so even when f32 tanh
+// saturates and creates ties at `cap`, the winning smallest index is 100% provably identical!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LogitBuf   { float logits[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer PartValBuf { float part_val[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer PartIdxBuf { uint  part_idx[]; };
+
+layout(push_constant) uniform Push {
+    uint vocab_size;
+    uint in_off;     // f32 offset of token 0 in logits[]
+    uint row_stride; // f32 stride between tokens
+    uint num_blocks; // gl_NumWorkGroups.x (<= 256)
+    float cap;       // > 0.0 enables tanh softcapping
+    float inv_cap;
+} pc;
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+bool is_better(float va, uint ia, float vb, uint ib) {
+    if (ia == 0xFFFFFFFFu) return false;
+    if (ib == 0xFFFFFFFFu) return true;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint blk = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    uint base = pc.in_off + tok * pc.row_stride;
+    uint stride = pc.num_blocks * 256u;
+
+    float best_v = -3.402823466e+38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = blk * 256u + lid; i < pc.vocab_size; i += stride) {
+        float v = logits[base + i];
+        if (pc.cap > 0.0) {
+            v = tanh(clamp(v * pc.inv_cap, -20.0, 20.0)) * pc.cap;
+        }
+        if (is_better(v, i, best_v, best_i)) {
+            best_v = v;
+            best_i = i;
+        }
+    }
+
+    s_val[lid] = best_v;
+    s_idx[lid] = best_i;
+    barrier();
+
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (lid < step) {
+            float ov = s_val[lid + step];
+            uint  oi = s_idx[lid + step];
+            if (is_better(ov, oi, s_val[lid], s_idx[lid])) {
+                s_val[lid] = ov;
+                s_idx[lid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        uint out_slot = tok * pc.num_blocks + blk;
+        part_val[out_slot] = s_val[0];
+        part_idx[out_slot] = s_idx[0];
+    }
+}

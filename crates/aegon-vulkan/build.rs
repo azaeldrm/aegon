@@ -137,9 +137,26 @@ fn main() {
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
 
-    // Build crate-local Vulkan 1.1 KV handoff shaders (pure uint32, no shaderFloat16/16bit/8bit storage)
+    // Build crate-local Vulkan 1.1 shaders (KV handoff + unified bit-exact verify/decode + GPU argmax)
     let local_shader_dir = manifest_dir.join("shaders");
-    for name in ["vk_kv_export_vhf", "vk_kv_import_vhf"] {
+    for name in [
+        "vk_kv_export_vhf",
+        "vk_kv_import_vhf",
+        "vk_q4_verify_gemm",
+        "vk_q4_verify_flat8",
+        "vk_q4_verify_gemm_glu",
+        "vk_q3g32_verify_gemm",
+        "vk_q3g32_verify_gemm_glu",
+        "vk_q2g32_verify_gemm",
+        "vk_q2g32_verify_gemm_glu",
+        "vk_q2g64_verify_gemm",
+        "vk_q2g64_verify_gemm_glu",
+        "vk_conv_silu_verify",
+        "vk_deltanet_verify",
+        "vk_softcap",
+        "vk_argmax_s1",
+        "vk_argmax_s2",
+    ] {
         let src = local_shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));
         println!("cargo:rerun-if-changed={}", src.display());

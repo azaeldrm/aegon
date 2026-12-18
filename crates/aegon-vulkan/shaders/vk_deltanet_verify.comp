@@ -1,0 +1,219 @@
+#version 450
+
+// Register-resident unified bit-exact batched Gated DeltaNet recurrent kernel (B = 1..4)!
+//   - 512 threads/WG = 128 columns (j = lid & 127) x 4 row-chunks (rc = lid >> 7, 32 rows each)
+//   - Holds the ENTIRE 128x128 state matrix S in registers (float sr[32] per thread = ~44 regs/thread)!
+//   - Reads state[] ONCE before t=0, writes snap[] ONCE at t=0 (if B>1), updates S 100% in registers
+//     for t=1..B-1 (ZERO intermediate global traffic!), and writes state[] ONCE at t=B-1!
+//   - Tiny LDS: 6.1 KB (s_q[4][128] + s_k[4][128] + s_red[4][128] + norm partials)
+//   - 100% BIT-IDENTICAL to sequential B=1 execution for every token t=0..B-1 and for commit_verify replay!
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ActBuf   { float act[]; };
+layout(std430, set = 0, binding = 1) readonly buffer ParamBuf { float params[]; };
+layout(std430, set = 0, binding = 2) buffer StateBuf          { float state[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf  { float y_out[]; };
+layout(std430, set = 0, binding = 4) buffer SnapBuf           { float snap[]; };
+
+layout(push_constant) uniform Push {
+    uint n_kh;
+    uint n_vh;
+    uint d_k;
+    uint d_v;
+    uint q_off;
+    uint k_off;
+    uint v_off;
+    uint z_off;
+    uint alpha_off;
+    uint beta_off;
+    uint ssm_a_off;
+    uint dt_bias_off;
+    uint ssm_norm_off;
+    uint state_s_off;
+    uint y_off;
+    uint use_sigmoid_gate;
+    float eps;
+    uint batch;
+    uint qkv_stride;
+    uint z_stride;
+    uint ab_stride;
+    uint flags; // bit 0 = save_snap (batch >= 2), bit 1 = skip_y (commit_verify replay)
+} pc;
+
+shared float s_q[4][128];
+shared float s_k[4][128];
+shared float s_red[4][128];
+// Norm sums use 16 threads x 8 columns in a fixed order. subgroupAdd() gave wrong
+// sums on Adreno with this 512-thread workgroup, and varies with subgroup size.
+shared float s_nq[4][16];
+shared float s_nk[4][16];
+shared float s_no[16];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint h = gl_WorkGroupID.x;
+    if (h >= pc.n_vh) return;
+
+    uint d_k = pc.d_k;
+    uint d_v = pc.d_v;
+    uint kh = h % pc.n_kh;
+    uint s_base = pc.state_s_off + h * d_k * d_v;
+
+    uint j  = lid & 127u; // column 0..127
+    uint rc = lid >> 7u;  // row chunk 0..3
+    uint r0 = rc * 32u;
+    bool active_j = (j < d_v);
+
+    float ssm_a_h   = params[pc.ssm_a_off + h];
+    float dt_bias_h = params[pc.dt_bias_off + h];
+    float norm_w    = (rc == 0u && active_j) ? params[pc.ssm_norm_off + j] : 0.0;
+    float inv_sqrt_dk = 1.0 / sqrt(float(d_k));
+
+    bool save_snap = (pc.flags & 1u) != 0u;
+    bool skip_y    = (pc.flags & 2u) != 0u;
+    uint b = pc.batch;
+
+    // 1. Load q[0..b-1] and k[0..b-1] into LDS + precompute decay[t], beta[t]
+    float decays[4];
+    float betas[4];
+    for (uint t = 0u; t < b; t++) {
+        uint qkv_t = t * pc.qkv_stride;
+        if (lid < 128u) {
+            s_k[t][lid] = (lid < d_k) ? act[pc.k_off + qkv_t + kh * d_k + lid] : 0.0;
+            s_q[t][lid] = (lid < d_k && !skip_y) ? act[pc.q_off + qkv_t + kh * d_k + lid] : 0.0;
+        }
+        uint ab_t = t * pc.ab_stride;
+        float alpha_raw = act[pc.alpha_off + ab_t + h];
+        float beta_raw  = act[pc.beta_off + ab_t + h];
+        float dt_in = alpha_raw + dt_bias_h;
+        float sp = (dt_in > 20.0) ? dt_in : ((dt_in < -20.0) ? exp(dt_in) : log(1.0 + exp(dt_in)));
+        decays[t] = exp(ssm_a_h * sp);
+        betas[t]  = 1.0 / (1.0 + exp(-clamp(beta_raw, -20.0, 20.0)));
+    }
+    barrier();
+    if (lid < 16u) {
+        for (uint t = 0u; t < b; t++) {
+            float q_sq = 0.0, k_sq = 0.0;
+            for (uint i = lid * 8u; i < lid * 8u + 8u; i++) {
+                q_sq += s_q[t][i] * s_q[t][i];
+                k_sq += s_k[t][i] * s_k[t][i];
+            }
+            s_nq[t][lid] = q_sq;
+            s_nk[t][lid] = k_sq;
+        }
+    }
+    barrier();
+    if (lid < 128u) {
+        for (uint t = 0u; t < b; t++) {
+            float q_sq = 0.0, k_sq = 0.0;
+            for (uint i = 0u; i < 16u; i++) {
+                q_sq += s_nq[t][i];
+                k_sq += s_nk[t][i];
+            }
+            s_q[t][lid] *= inv_sqrt_dk * inversesqrt(q_sq + 1e-6);
+            s_k[t][lid] *= inversesqrt(k_sq + 1e-6);
+        }
+    }
+    barrier();
+
+    // 2. Load 32 rows of column j from state[] ONCE into registers!
+    float sr[32];
+    uint col_off = s_base + j;
+    if (active_j) {
+        if (d_k == 128u) {
+            for (uint i = 0u; i < 32u; i++) {
+                sr[i] = state[col_off + (r0 + i) * d_v];
+            }
+        } else {
+            for (uint i = 0u; i < 32u; i++) {
+                uint r = r0 + i;
+                sr[i] = (r < d_k) ? state[col_off + r * d_v] : 0.0;
+            }
+        }
+    }
+
+    // 3. Process tokens t = 0..b-1 completely in registers!
+    for (uint t = 0u; t < b; t++) {
+        // 3a. r_t = decay_t * (S^T k_t)
+        float r_part = 0.0;
+        if (active_j) {
+            if (d_k == 128u) {
+                for (uint i = 0u; i < 32u; i += 4u) {
+                    r_part += sr[i + 0u] * s_k[t][r0 + i + 0u];
+                    r_part += sr[i + 1u] * s_k[t][r0 + i + 1u];
+                    r_part += sr[i + 2u] * s_k[t][r0 + i + 2u];
+                    r_part += sr[i + 3u] * s_k[t][r0 + i + 3u];
+                }
+            } else {
+                for (uint i = 0u; i < 32u; i++) {
+                    uint r = r0 + i;
+                    if (r < d_k) r_part += sr[i] * s_k[t][r];
+                }
+            }
+        }
+        s_red[rc][j] = r_part;
+        barrier();
+
+        float r_tot = ((s_red[0][j] + s_red[1][j]) + (s_red[2][j] + s_red[3][j])) * decays[t];
+        float u = active_j ? (betas[t] * (act[pc.v_off + t * pc.qkv_stride + h * d_v + j] - r_tot)) : 0.0;
+        float dt = decays[t];
+        bool do_snap = (t == 0u && save_snap);
+        bool do_store = (t + 1u == b);
+
+        // 3b. S = decay_t * S + k_t * u^T, fused with o_t = S^T q_t and optional snap/final store
+        float o_part = 0.0;
+        if (active_j) {
+            if (d_k == 128u) {
+                for (uint i = 0u; i < 32u; i++) {
+                    uint r = r0 + i;
+                    float sv = sr[i] * dt + s_k[t][r] * u;
+                    sr[i] = sv;
+                    if (do_snap)  snap[col_off + r * d_v] = sv;
+                    if (do_store) state[col_off + r * d_v] = sv;
+                    if (!skip_y)  o_part += sv * s_q[t][r];
+                }
+            } else {
+                for (uint i = 0u; i < 32u; i++) {
+                    uint r = r0 + i;
+                    if (r < d_k) {
+                        float sv = sr[i] * dt + s_k[t][r] * u;
+                        sr[i] = sv;
+                        if (do_snap)  snap[col_off + r * d_v] = sv;
+                        if (do_store) state[col_off + r * d_v] = sv;
+                        if (!skip_y)  o_part += sv * s_q[t][r];
+                    }
+                }
+            }
+        }
+
+        if (!skip_y) {
+            barrier(); // ensure all threads finished reading s_red from r_tot
+            s_red[rc][j] = o_part;
+            barrier();
+            float o = (rc == 0u && active_j) ? ((s_red[0][j] + s_red[1][j]) + (s_red[2][j] + s_red[3][j])) : 0.0;
+            if (lid < 16u) {
+                float osq = 0.0;
+                for (uint i = lid * 8u; i < lid * 8u + 8u; i++) {
+                    float oi = (s_red[0][i] + s_red[1][i]) + (s_red[2][i] + s_red[3][i]);
+                    osq += oi * oi;
+                }
+                s_no[lid] = osq;
+            }
+            barrier();
+            float o_sum = 0.0;
+            for (uint i = 0u; i < 16u; i++) o_sum += s_no[i];
+            float n_inv = inversesqrt(o_sum / float(d_v) + pc.eps);
+            if (rc == 0u && active_j) {
+                uint z_t = t * pc.z_stride;
+                float nv = o * n_inv * norm_w;
+                float zv = act[pc.z_off + z_t + h * d_v + j];
+                float sig = 1.0 / (1.0 + exp(-clamp(zv, -20.0, 20.0)));
+                float g = (pc.use_sigmoid_gate != 0u) ? sig : (zv * sig);
+                y_out[pc.y_off + z_t + h * d_v + j] = nv * g;
+            }
+        }
+        if (t + 1u < b) {
+            barrier(); // ensure s_red and s_no are safe before next token
+        }
+    }
+}

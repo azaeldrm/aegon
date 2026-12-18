@@ -1,0 +1,55 @@
+#version 450
+
+// Stage 2 of 2-stage GPU ArgMax: reduces `num_blocks` (<= 256) partial (val, idx) pairs per token
+// into a single winning u32 token ID with exact first-index-wins tie-breaking.
+// Grid: (1, batch, 1), local_size_x = 256, 2 KB LDS.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer PartValBuf { float part_val[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PartIdxBuf { uint  part_idx[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutIdsBuf { uint  out_ids[]; };
+
+layout(push_constant) uniform Push {
+    uint num_blocks; // <= 256
+    uint out_u32_off;
+} pc;
+
+shared float s_val[256];
+shared uint  s_idx[256];
+
+bool is_better(float va, uint ia, float vb, uint ib) {
+    if (ia == 0xFFFFFFFFu) return false;
+    if (ib == 0xFFFFFFFFu) return true;
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+
+    if (lid < pc.num_blocks) {
+        uint slot = tok * pc.num_blocks + lid;
+        s_val[lid] = part_val[slot];
+        s_idx[lid] = part_idx[slot];
+    } else {
+        s_val[lid] = -3.402823466e+38;
+        s_idx[lid] = 0xFFFFFFFFu;
+    }
+    barrier();
+
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (lid < step) {
+            float ov = s_val[lid + step];
+            uint  oi = s_idx[lid + step];
+            if (is_better(ov, oi, s_val[lid], s_idx[lid])) {
+                s_val[lid] = ov;
+                s_idx[lid] = oi;
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        out_ids[pc.out_u32_off + tok] = s_idx[0];
+    }
+}
