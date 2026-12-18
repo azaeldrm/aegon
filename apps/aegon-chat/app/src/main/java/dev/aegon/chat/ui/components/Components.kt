@@ -763,7 +763,11 @@ fun StateText(
     modifier = modifier,
     horizontalArrangement = Arrangement.spacedBy(7.dp),
   ) {
-    HexDot(color, Modifier.padding(top = 3.dp), width = 7.dp, height = 8.dp)
+    // Centred on the first line, whatever the font scale.
+    val firstLine = with(LocalDensity.current) { style.lineHeight.toDp() }
+    Box(Modifier.height(firstLine), contentAlignment = Alignment.Center) {
+      HexDot(color, width = 7.dp, height = 8.dp)
+    }
     Text(text, style = style, color = color)
   }
 }

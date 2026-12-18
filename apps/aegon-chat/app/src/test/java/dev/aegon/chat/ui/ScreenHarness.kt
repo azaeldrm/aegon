@@ -46,6 +46,7 @@ internal data class Look(
     val NARROW = Look("dark-360", widthDp = 360, heightDp = 780)
     val LARGE_TEXT = Look("dark-font130", fontScale = 1.3f)
     val NARROW_LARGE = Look("light-360-font130", dark = false, widthDp = 360, heightDp = 780, fontScale = 1.3f)
+    val ALL = listOf(DARK, LIGHT, NARROW, LARGE_TEXT, NARROW_LARGE)
   }
 }
 
@@ -55,6 +56,9 @@ internal data class Look(
  */
 internal class ScreenHarness(private val rule: ComposeTestRule) {
   private val problems = mutableListOf<String>()
+
+  fun each(name: String, looks: List<Look> = listOf(Look.DARK, Look.LIGHT), content: @Composable () -> Unit) =
+    looks.forEach { shoot(name, it, content) }
 
   fun shoot(name: String, look: Look, content: @Composable () -> Unit) {
     shadowOf(ApplicationProvider.getApplicationContext<Application>().packageManager)

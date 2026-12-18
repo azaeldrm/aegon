@@ -1,13 +1,22 @@
 package dev.aegon.chat.ui
 
+import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.PackProfile
+import dev.aegon.chat.engine.PackProgress
+import dev.aegon.chat.models.DownloadPhase
+import dev.aegon.chat.models.DownloadProgress
 import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.models.ModelFormat
+import dev.aegon.chat.models.PendingDownload
+import dev.aegon.chat.models.PipelineProgress
+import dev.aegon.chat.models.PipelineStage
 import java.io.File
 
 /** State for the screen renders. The numbers match the design deck so both can be compared side by side. */
@@ -100,5 +109,39 @@ internal object SampleData {
         outputTokens = 140,
       ),
     ),
+  )
+
+  val noModels = ModelManagerUiState(hasScanned = true, availableFreeBytes = 98_000_000_000L)
+  val models = noModels.copy(
+    installed = listOf(gemma, oldRaw, qwen),
+    activeModel = gemma,
+    adbPushPath = "/storage/emulated/0/Android/data/dev.aegon.chat/files/models",
+  )
+
+  private fun progress(stage: PipelineStage) = PipelineProgress(
+    stage = stage,
+    sourceFileName = ModelCatalog.QWEN_35_2B.fileName,
+    spec = ModelCatalog.QWEN_35_2B.toDownloadSpec(),
+    packProfile = PackProfile.Q3_M,
+    downloadProgress = DownloadProgress(DownloadPhase.DOWNLOADING, 832_000_000L, 1_280_835_840L, 42_300_000L)
+      .takeIf { stage != PipelineStage.PACKING },
+    packProgress = PackProgress(0.44f, "Quantizing").takeIf { stage == PipelineStage.PACKING },
+  )
+
+  val downloading = noModels.copy(activeTransfer = progress(PipelineStage.DOWNLOADING))
+  val optimizing = noModels.copy(activeTransfer = progress(PipelineStage.PACKING))
+  val paused = noModels.copy(
+    pendingDownloads = listOf(
+      PendingDownload(ModelCatalog.QWEN_35_2B.url, ModelCatalog.QWEN_35_2B.fileName, 832_000_000L, 1_280_835_840L),
+    ),
+  )
+  val optimizeFailed = noModels.copy(
+    errorMessage = "Not enough free storage to optimize this model (need 1.36 GB, 0.80 GB available).",
+    failedSource = File("/data/models/${ModelCatalog.QWEN_35_2B.fileName}"),
+  )
+  val justReady = noModels.copy(installed = listOf(qwen), activeModel = qwen, recentlyInstalledModelId = qwen.id)
+
+  val modelsActions = ModelsActions(
+    {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
   )
 }

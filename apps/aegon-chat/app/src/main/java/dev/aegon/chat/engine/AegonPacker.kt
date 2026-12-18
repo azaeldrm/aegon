@@ -26,21 +26,21 @@ enum class PackProfile(
         nativeCode = AegonNative.PACK_PROFILE_Q3_M,
         tag = "q3_m",
         displayLabel = "q3_m",
-        description = "Recommended · balanced speed & quality",
+        description = "Recommended",
         estimatedSpaceRatio = 0.85,
     ),
     Q4(
         nativeCode = AegonNative.PACK_PROFILE_Q4,
         tag = "q4",
         displayLabel = "q4",
-        description = "Highest quality · largest size",
+        description = "Highest accuracy",
         estimatedSpaceRatio = 1.05,
     ),
     Q3_S(
         nativeCode = AegonNative.PACK_PROFILE_Q3_S,
         tag = "q3_s",
         displayLabel = "q3_s",
-        description = "Compact footprint · fast",
+        description = "Compact",
         estimatedSpaceRatio = 0.72,
     );
 
@@ -56,8 +56,8 @@ enum class PackProfile(
 }
 
 /**
- * Per-download user choice: pack downloaded `.gguf` to one of the `.aegon` profiles,
- * or keep the raw `.gguf` untouched.
+ * Profile a downloaded or imported model is optimized to. [KEEP_RAW] is kept for the pipeline only;
+ * the app never offers it and stored values of it read back as the default profile.
  */
 enum class DownloadPackChoice(
     val profile: PackProfile?,
@@ -67,27 +67,27 @@ enum class DownloadPackChoice(
 ) {
     Q3_M(
         profile = PackProfile.Q3_M,
-        displayLabel = "Pack to q3_m (Recommended)",
+        displayLabel = "q3_m · Recommended",
         shortLabel = "q3_m",
-        description = "Auto-pack to .aegon q3_m & delete temp .gguf",
+        description = "Recommended",
     ),
     Q4(
         profile = PackProfile.Q4,
-        displayLabel = "Pack to q4",
+        displayLabel = "q4 · Highest accuracy",
         shortLabel = "q4",
-        description = "Higher accuracy .aegon q4 & delete temp .gguf",
+        description = "Highest accuracy",
     ),
     Q3_S(
         profile = PackProfile.Q3_S,
-        displayLabel = "Pack to q3_s",
+        displayLabel = "q3_s · Compact",
         shortLabel = "q3_s",
-        description = "Compact .aegon q3_s & delete temp .gguf",
+        description = "Compact",
     ),
     KEEP_RAW(
         profile = null,
-        displayLabel = "Keep raw .gguf",
-        shortLabel = "Raw .gguf",
-        description = "Skip on-device packing",
+        displayLabel = "Not optimized",
+        shortLabel = "raw",
+        description = "Internal only: the app always optimizes",
     );
 
     companion object {
@@ -95,6 +95,9 @@ enum class DownloadPackChoice(
 
         fun fromStored(value: String?): DownloadPackChoice =
             entries.firstOrNull { it.name.equals(value?.trim(), ignoreCase = true) } ?: DEFAULT
+
+        fun of(profile: PackProfile): DownloadPackChoice =
+            entries.first { it.profile == profile }
     }
 }
 
@@ -223,7 +226,7 @@ class AegonPacker : ModelPacker, Closeable {
         onProgress: (PackProgress) -> Unit,
     ): PackResult {
         if (closed.get()) {
-            return PackResult.Failed("Packer has been closed")
+            return PackResult.Failed("The optimizer was closed")
         }
         if (control.isCancelled) {
             return PackResult.Cancelled
@@ -231,7 +234,7 @@ class AegonPacker : ModelPacker, Closeable {
 
         return withContext(dispatcher) {
             if (closed.get()) {
-                return@withContext PackResult.Failed("Packer has been closed")
+                return@withContext PackResult.Failed("The optimizer was closed")
             }
             if (control.isCancelled) {
                 return@withContext PackResult.Cancelled
@@ -271,7 +274,7 @@ class AegonPacker : ModelPacker, Closeable {
                     }
                     PackResult.Cancelled
                 } else if (!outputFile.isFile || outputFile.length() <= 0L) {
-                    PackResult.Failed("Packed output file was not created.")
+                    PackResult.Failed("The optimized model was not written.")
                 } else {
                     PackResult.Success(
                         outputFile = outputFile,

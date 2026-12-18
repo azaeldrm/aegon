@@ -13,6 +13,7 @@ import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DownloadPackChoice
+import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ActiveModelPreference
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -33,6 +34,10 @@ data class AppSettings(
   val downloadPackChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
   val activeModelId: String? = null,
 ) {
+  /** The profile every downloaded or imported model is optimized to. */
+  val profile: PackProfile
+    get() = downloadPackChoice.profile ?: PackProfile.DEFAULT
+
   companion object {
     const val DEFAULT_TEMPERATURE = 0.7
     const val MIN_TEMPERATURE = 0.0
@@ -92,6 +97,8 @@ object SettingsMapper {
 
     val systemPrompt = prefs[SettingsKeys.SYSTEM_PROMPT] ?: ""
     val packChoice = DownloadPackChoice.fromStored(prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE])
+      .takeIf { it.profile != null }
+      ?: DownloadPackChoice.DEFAULT
     val activeModelId = prefs[SettingsKeys.ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
 
     return AppSettings(

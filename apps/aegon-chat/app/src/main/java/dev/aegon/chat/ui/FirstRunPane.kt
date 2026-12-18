@@ -17,6 +17,7 @@ import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonMark
 import dev.aegon.chat.ui.components.ButtonKind
+import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 
@@ -28,6 +29,7 @@ fun FirstRunPane(
   onBrowse: () -> Unit,
   onImport: () -> Unit,
   modifier: Modifier = Modifier,
+  problem: String? = null,
   progress: (@Composable () -> Unit)? = null,
 ) {
   val c = Aegon.colors
@@ -59,6 +61,7 @@ fun FirstRunPane(
         AegonButton("Import local file", onImport, icon = R.drawable.ic_attach)
       }
     }
+    if (problem != null) StateText(problem, c.err, style = AegonType.caption)
     Text(
       text = "${device.name} · ${device.ramLabel}",
       style = AegonType.monoMeta,

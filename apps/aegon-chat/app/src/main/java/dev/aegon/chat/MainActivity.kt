@@ -21,12 +21,16 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.aegon.chat.models.DownloadSpec
+import dev.aegon.chat.engine.DownloadPackChoice
 import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.ui.AppShell
 import dev.aegon.chat.ui.AppTab
 import dev.aegon.chat.ui.ChatScreen
 import dev.aegon.chat.ui.FirstRunPane
-import dev.aegon.chat.ui.ModelManagerScreen
+import dev.aegon.chat.ui.ModelsActions
+import dev.aegon.chat.ui.ModelsPage
+import dev.aegon.chat.ui.ModelsScreen
+import dev.aegon.chat.ui.TransferSection
 import dev.aegon.chat.ui.SettingsSheet
 import dev.aegon.chat.ui.theme.AegonTheme
 
@@ -62,6 +66,7 @@ class MainActivity : ComponentActivity() {
         val engineStatus by chatApp.chatController.engineStatus.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(AppTab.CHAT) }
+        var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
         var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
         var pendingTransferAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -97,67 +102,73 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        val importFile = {
+          runWithNotificationPermissionCheck { importDocumentLauncher.launch(arrayOf("*/*")) }
+        }
+        val openModels = { page: ModelsPage ->
+          modelsPage = page
+          tab = AppTab.MODELS
+        }
+        val modelsActions = ModelsActions(
+          onStartChat = {
+            chatApp.dismissBanner()
+            tab = AppTab.CHAT
+          },
+          onSelectModel = { modelId ->
+            chatApp.selectActiveModel(modelId)
+            tab = AppTab.CHAT
+          },
+          onDeleteModel = { chatApp.deleteModel(it) },
+          onOptimizeModel = { model ->
+            runWithNotificationPermissionCheck { chatApp.optimizeExistingModel(model, settings.profile) }
+          },
+          onGetPreset = { preset ->
+            runWithNotificationPermissionCheck {
+              chatApp.startDownloadAndPack(preset.toDownloadSpec(), settings.downloadPackChoice)
+            }
+          },
+          onGetLink = { spec ->
+            runWithNotificationPermissionCheck {
+              chatApp.startDownloadAndPack(spec, settings.downloadPackChoice)
+            }
+          },
+          onImportFile = importFile,
+          onPause = { chatApp.pauseActiveTransfer() },
+          onCancel = { chatApp.cancelActiveTransfer() },
+          onResumeOptimize = {
+            runWithNotificationPermissionCheck { chatApp.resumePausedPack() }
+          },
+          onRetry = {
+            runWithNotificationPermissionCheck { chatApp.retryFailedTransfer() }
+          },
+          onDiscard = { chatApp.discardTransfer() },
+          onResumeDownload = { pending ->
+            val spec = ModelCatalog.byUrl(pending.url)?.toDownloadSpec() ?: DownloadSpec(
+              url = pending.url,
+              fileName = pending.fileName,
+              expectedBytes = pending.expectedBytes,
+            )
+            runWithNotificationPermissionCheck {
+              chatApp.startDownloadAndPack(spec, settings.downloadPackChoice)
+            }
+          },
+          onDiscardDownload = { chatApp.clearPendingDownload(it) },
+          onProfileChange = { chatApp.updateDownloadPackChoice(DownloadPackChoice.of(it)) },
+          onRescan = { chatApp.refreshModels(adoptExternal = true) },
+          onDismissNotice = { chatApp.dismissBanner() },
+        )
+
         BackHandler(enabled = tab != AppTab.CHAT) { tab = AppTab.CHAT }
 
         AppShell(tab = tab, onTabChange = { tab = it }) {
           when (tab) {
-            AppTab.MODELS ->
-            ModelManagerScreen(
+            AppTab.MODELS -> ModelsScreen(
               state = modelState,
-              selectedPackChoice = settings.downloadPackChoice,
-              canNavigateBack = false,
-              onBack = { tab = AppTab.CHAT },
-              onRescan = { chatApp.refreshModels(adoptExternal = true) },
-              onOpenSettings = { tab = AppTab.SETTINGS },
-              onSelectModel = { modelId ->
-                chatApp.selectActiveModel(modelId)
-                tab = AppTab.CHAT
-              },
-              onDeleteModel = { chatApp.deleteModel(it) },
-              onPackChoiceChange = { chatApp.updateDownloadPackChoice(it) },
-              onDownloadPreset = { preset, choice ->
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(preset.toDownloadSpec(), choice)
-                }
-              },
-              onDownloadCustomUrl = { spec, choice ->
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(spec, choice)
-                }
-              },
-              onResumePending = { pending, choice ->
-                val preset = ModelCatalog.byUrl(pending.url)
-                val spec = preset?.toDownloadSpec() ?: DownloadSpec(
-                  url = pending.url,
-                  fileName = pending.fileName,
-                  expectedBytes = pending.expectedBytes,
-                )
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(spec, choice)
-                }
-              },
-              onDiscardPending = { chatApp.clearPendingDownload(it) },
-              onImportFile = { importDocumentLauncher.launch(arrayOf("*/*")) },
-              onPackExistingModel = { model, profile, deleteSource ->
-                runWithNotificationPermissionCheck {
-                  chatApp.startPackExistingModel(model, profile, deleteSource)
-                }
-              },
-              onPauseTransfer = { chatApp.pauseActiveTransfer() },
-              onCancelTransfer = { keepSource -> chatApp.cancelActiveTransfer(keepSource) },
-              onResumePausedPack = {
-                runWithNotificationPermissionCheck {
-                  chatApp.resumePausedPack()
-                }
-              },
-              onDiscardPausedPack = { deleteSource -> chatApp.discardPausedPack(deleteSource) },
-              onRetryFailed = {
-                val spec = modelState.failedSpec ?: return@ModelManagerScreen
-                runWithNotificationPermissionCheck {
-                  chatApp.startDownloadAndPack(spec, modelState.failedPackChoice)
-                }
-              },
-              onDismissBanner = { chatApp.dismissBanner() },
+              device = chatApp.device,
+              profile = settings.profile,
+              page = modelsPage,
+              onPageChange = { modelsPage = it },
+              actions = modelsActions,
             )
 
             else -> ChatScreen(
@@ -175,9 +186,15 @@ class MainActivity : ComponentActivity() {
                 { modifier ->
                   FirstRunPane(
                     device = chatApp.device,
-                    onBrowse = { tab = AppTab.MODELS },
-                    onImport = { importDocumentLauncher.launch(arrayOf("*/*")) },
+                    onBrowse = { openModels(ModelsPage.BROWSE) },
+                    onImport = importFile,
                     modifier = modifier,
+                    problem = modelState.errorMessage.takeIf { modelState.transfer == null },
+                    progress = if (modelState.transfer != null || modelState.pausedDownloads.isNotEmpty()) {
+                      { TransferSection(modelState, settings.profile, modelsActions) }
+                    } else {
+                      null
+                    },
                   )
                 }
               } else {
