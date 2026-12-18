@@ -20,6 +20,17 @@ Standalone, zero-SDK, bare-metal on-edge LLM inference engine written in Rust + 
 - `crates/aegon-probe`: Milestone 0 hardware capability & ceiling probes (Hexagon, Vulkan, CPU, Android APK sandbox).
 - `bindings/expo-aegon`: Standalone Android / Expo native module (TypeScript + Kotlin + JNI) bundling `libaegon.so` + `assets/dsp/libaegon_dsp_skel.so`, including a drop-in Murmur `MurmurEdgeLlm` adapter (`createMurmurAegonAdapter`), Gemma 4 / Qwen3.5 / Qwen4 chat templates, and zero-SDK Expo config plugin (`plugin/withAegonAndroid.js`).
 
+## Image input
+Gemma 4 E2B/E4B and Qwen3.5 2B/4B can read images. The vision encoder is packed into the same `.aegon` file as the text model:
+```bash
+aegon-pack gemma-4-E2B-it-Q4_K_M.gguf gemma-4-E2B.aegon --mmproj mmproj-F16.gguf
+aegon-cli gemma-4-E2B.aegon "What does this say?" --image photo.ppm --backend vulkan
+```
+- `--image` takes a binary PPM and can be repeated; `--image-tokens N` limits the detail per image (default: 280 tokens for Gemma 4, 1024 for Qwen3.5).
+- In C, put `AEGON_IMAGE_MARKER` in the prompt where each image goes and call `aegon_generate_multimodal()` with RGB pixels (see `include/aegon.h`). Files without a vision encoder keep working as text-only models.
+- The encoder runs on the GPU for the Vulkan, Hexagon and Hybrid backends, and on the CPU for the CPU backend or if the GPU can't be used. It loads on the first image, so text-only chats don't pay for it.
+- The encoders are checked layer by layer against Hugging Face's own model code (`crates/aegon-cpu/tests/vision_reference.rs`, `crates/aegon-vulkan/tests/vision_parity.rs`).
+
 ## Toolchain Setup
 ```bash
 ./scripts/setup-toolchain.sh
