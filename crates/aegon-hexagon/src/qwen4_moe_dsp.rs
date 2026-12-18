@@ -22,7 +22,9 @@ use aegon_core::moe_prefetch::{
     PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
     predict_router_topk_with_scores,
 };
-use aegon_core::quant::{q2_g32_total_bytes, q4_g32_scales_offset, quantize_act_q8_g32};
+use aegon_core::quant::{
+    q2_g32_total_bytes, q2_g64_total_bytes, q4_g32_scales_offset, quantize_act_q8_g32,
+};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
@@ -1072,7 +1074,11 @@ fn build_miss_src<'a>(
     en: &ExpertNames,
     eid: u32,
 ) -> Result<MissSrc<'a>, String> {
-    if en.is_aegon_q2g32 {
+    if en.is_aegon_q2g64 {
+        Ok(MissSrc::AegonQ2G32(
+            weights.aegon_q2g64_expert(layer, eid as usize)?,
+        ))
+    } else if en.is_aegon_q2g32 {
         Ok(MissSrc::AegonQ2G32(
             weights.aegon_q2g32_expert(layer, eid as usize)?,
         ))
@@ -1097,8 +1103,12 @@ fn build_prefetch_src(
     en: &ExpertNames,
     eid: u32,
 ) -> Option<PrefetchSrc> {
-    if en.is_aegon_q2g32 {
-        let blob = weights.aegon_q2g32_expert(layer, eid as usize).ok()?;
+    if en.is_aegon_q2g64 || en.is_aegon_q2g32 {
+        let blob = if en.is_aegon_q2g64 {
+            weights.aegon_q2g64_expert(layer, eid as usize).ok()?
+        } else {
+            weights.aegon_q2g32_expert(layer, eid as usize).ok()?
+        };
         let tot = en.gate_bytes + en.up_bytes + en.down_bytes;
         if blob.len() < tot {
             return None;
@@ -1443,7 +1453,11 @@ impl MoeExpertStore for HexagonExpertCache {
                     if ready {
                         miss_jobs.push(None);
                     } else {
-                        let blob = weights.aegon_q2g32_expert(layer, eg.expert as usize)?;
+                        let blob = if en.is_aegon_q2g64 {
+                            weights.aegon_q2g64_expert(layer, eg.expert as usize)?
+                        } else {
+                            weights.aegon_q2g32_expert(layer, eg.expert as usize)?
+                        };
                         miss_jobs.push(Some(MissJob {
                             dst_addr: st.ptr as usize,
                             src: MissSrc::AegonQ2G32(blob),
@@ -1452,7 +1466,11 @@ impl MoeExpertStore for HexagonExpertCache {
                 }
                 GroupStatus::Miss => {
                     self.engine.needs_dsp_sync[slot] = false;
-                    let blob = weights.aegon_q2g32_expert(layer, eg.expert as usize)?;
+                    let blob = if en.is_aegon_q2g64 {
+                        weights.aegon_q2g64_expert(layer, eg.expert as usize)?
+                    } else {
+                        weights.aegon_q2g32_expert(layer, eg.expert as usize)?
+                    };
                     miss_groups.push(grp);
                     miss_ptrs.push(st.ptr as usize);
                     miss_jobs.push(Some(MissJob {
@@ -1517,6 +1535,7 @@ struct PleLayerWeights {
 
 struct ExpertNames {
     is_aegon_q2g32: bool,
+    is_aegon_q2g64: bool,
     exps_had_log2: u32,
     gate: String,
     up: String,
@@ -1777,7 +1796,30 @@ impl Qwen4MoeHexagonModel {
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
-                if weights.aegon_q2g32_expert(l, 0).is_ok() {
+                if weights.aegon_q2g64_expert(l, 0).is_ok() {
+                    let exp_key = format!("{p}.exps_q2g64");
+                    let raw_had = weights.hadamard_log2(&exp_key);
+                    let exps_had_log2 = validate_had_log2(&exp_key, raw_had, cfg.hidden_size)?;
+                    validate_had_log2(&exp_key, exps_had_log2, cfg.moe_intermediate_size)?;
+                    let g_bytes = q2_g64_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
+                    let u_bytes = g_bytes;
+                    let d_bytes = q2_g64_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
+                    max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
+                    expert_names.push(ExpertNames {
+                        is_aegon_q2g32: false,
+                        is_aegon_q2g64: true,
+                        exps_had_log2,
+                        gate: g_name,
+                        up: u_name,
+                        down: d_name,
+                        gate_is_q4k: false,
+                        up_is_q4k: false,
+                        down_is_q4k: false,
+                        gate_bytes: g_bytes,
+                        up_bytes: u_bytes,
+                        down_bytes: d_bytes,
+                    });
+                } else if weights.aegon_q2g32_expert(l, 0).is_ok() {
                     let exp_key = format!("{p}.exps_q2g32");
                     let raw_had = weights.hadamard_log2(&exp_key);
                     let exps_had_log2 = validate_had_log2(&exp_key, raw_had, cfg.hidden_size)?;
@@ -1788,6 +1830,7 @@ impl Qwen4MoeHexagonModel {
                     max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
                     expert_names.push(ExpertNames {
                         is_aegon_q2g32: true,
+                        is_aegon_q2g64: false,
                         exps_had_log2,
                         gate: g_name,
                         up: u_name,
@@ -1814,6 +1857,7 @@ impl Qwen4MoeHexagonModel {
                     max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
                     expert_names.push(ExpertNames {
                         is_aegon_q2g32: false,
+                        is_aegon_q2g64: false,
                         exps_had_log2: 0,
                         gate: g_name,
                         up: u_name,
@@ -1951,7 +1995,7 @@ impl Qwen4MoeHexagonModel {
         let inv_freq: Vec<f32> = (0..half_r)
             .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
             .collect();
-        let all_q2g32 = expert_names.iter().all(|e| e.is_aegon_q2g32);
+        let all_q2g32 = expert_names.iter().all(|e| e.is_aegon_q2g32 || e.is_aegon_q2g64);
         let can_batch_method16 = supports_method16_batch(&cfg, all_q2g32);
 
         Ok(Self {
@@ -2973,7 +3017,9 @@ impl Qwen4MoeHexagonSession {
                     inter: cfg.moe_intermediate_size as u32,
                     gate_bytes: en.gate_bytes as u32,
                     up_bytes: en.up_bytes as u32,
-                    gate_is_q4k: if en.is_aegon_q2g32 {
+                    gate_is_q4k: if en.is_aegon_q2g64 {
+                        3
+                    } else if en.is_aegon_q2g32 {
                         2
                     } else {
                         en.gate_is_q4k as u32
@@ -3423,7 +3469,7 @@ impl Qwen4MoeHexagonSession {
             let make_moe_desc = |n_groups: usize, flags: u32| Qwen4PrefillDesc {
                 op_code: 1,
                 batch: batch as u32,
-                flags,
+                flags: flags | if en.is_aegon_q2g64 { 8u32 } else { 0u32 },
                 hs: hs as u32,
                 hc: hc as u32,
                 inter: cfg.moe_intermediate_size as u32,

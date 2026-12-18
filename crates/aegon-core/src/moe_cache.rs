@@ -35,7 +35,7 @@ const DIRECT_KEY_LIMIT: usize = 1 << 18; // 262,144 keys (1 MiB index + 256 KiB 
 const VICTIM_SCAN_WINDOW: usize = 4;
 
 /// Default auto-sizing hard ceiling on hosts with large RAM (8 GiB).
-pub const AUTO_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024 * 1024;
+pub const AUTO_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024 * 1024;
 /// Fallback auto-sizing budget when `/proc/meminfo` is unavailable (1.5 GiB).
 pub const FALLBACK_CACHE_BYTES: usize = 1536 * 1024 * 1024;
 
@@ -1528,8 +1528,8 @@ pub fn read_system_memory() -> Option<(u64, u64)> {
 /// - `headroom = clamp(mem_total / 8, 1 GiB, 2 GiB)` — preserves OS / Android `lmkd` / GPU
 ///   driver headroom so slab allocation never triggers OOM kills.
 /// - `avail_budget = mem_available.saturating_sub(headroom)`
-/// - `total_cap    = mem_total * 48 / 100` (~5.47 GiB on a 12 GB / 11.4 GiB `MemTotal` phone)
-/// - `raw_budget   = min(avail_budget, total_cap, AUTO_CACHE_MAX_BYTES (8 GiB))`
+/// - `total_cap    = mem_total * 65 / 100` (~7.4 GiB on 12 GB, ~9.9 GiB on 16 GB phones)
+/// - `raw_budget   = min(avail_budget, total_cap, AUTO_CACHE_MAX_BYTES (12 GiB))`
 /// - Floored at `64 * slot_bytes` (minimum usable cache when `slot_bytes > 0`).
 ///
 /// Examples:
@@ -1546,7 +1546,7 @@ pub fn auto_budget_bytes_for_mem(
     const GIB: u64 = 1024 * 1024 * 1024;
     let headroom = (mem_total_bytes / 8).clamp(GIB, 2 * GIB);
     let avail_budget = mem_available_bytes.saturating_sub(headroom);
-    let total_cap = (mem_total_bytes / 100).saturating_mul(48);
+    let total_cap = (mem_total_bytes / 100).saturating_mul(65);
     let raw = avail_budget
         .min(total_cap)
         .min(AUTO_CACHE_MAX_BYTES as u64);

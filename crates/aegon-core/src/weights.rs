@@ -175,6 +175,23 @@ impl WeightSource {
         }
     }
 
+    /// Zero-copy slice for a single contiguous Q2_G64 MoE expert (`gate + up + down`) in `.aegon`.
+    pub fn aegon_q2g64_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
+        match self {
+            Self::Aegon(f) => {
+                let name = format!("blk.{layer}.exps_q2g64");
+                let (e, bytes) = f.tensor(&name)?;
+                let n_exp = e.shape[0] as usize;
+                let stride = e.shape[1] as usize;
+                if expert_idx >= n_exp {
+                    return Err(format!("expert_idx {expert_idx} out of range for {name} ({n_exp})"));
+                }
+                Ok(&bytes[expert_idx * stride..(expert_idx + 1) * stride])
+            }
+            Self::Gguf(_) => Err("not an .aegon Q2_G64 expert archive".into()),
+        }
+    }
+
     pub fn load_tokenizer(&self) -> Result<AegonTokenizer, String> {
         match self {
             Self::Aegon(f) => AegonTokenizer::from_bytes(f.tokenizer_bytes()),

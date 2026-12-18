@@ -21,7 +21,10 @@ use aegon_core::moe_prefetch::{
     PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
     predict_router_topk_with_scores,
 };
-use aegon_core::quant::{q2_g32_scales_offset, q2_g32_total_bytes, quantize_act_q8_g32};
+use aegon_core::quant::{
+    q2_g32_scales_offset, q2_g32_total_bytes, q2_g64_scales_offset, q2_g64_total_bytes,
+    quantize_act_q8_g32,
+};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
@@ -29,9 +32,10 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsBatchPush, HcOpsPush,
-    MoeGatherQ8Push, Q2g32GemmDp4aGluPush, Q2g32GemmDp4aPush, Q2g32GemmGluPush, Q2g32GemmPush,
-    Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q4GemmDp4aPush, Q4GemmPush, Q4GemvPush,
-    QkNormRopeQ8Push, QuantActPush, Qwen4ConvSiluPush, RmsNormBatchPush, RmsNormPush, SlabBuilder,
+    MoeGatherQ8Push, Q2GemmDp4aPush, Q2g32GemmDp4aGluPush, Q2g32GemmDp4aPush, Q2g32GemmGluPush,
+    Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q4GemmDp4aPush, Q4GemmPush,
+    Q4GemvPush, QkNormRopeQ8Push, QuantActPush, Qwen4ConvSiluPush, RmsNormBatchPush, RmsNormPush,
+    SlabBuilder,
 };
 use crate::vk::{
     MatKind, MatSlice, MixedLmHeadChunk, VkBuf, VkContext, build_lm_head_chunks_auto,
@@ -152,6 +156,7 @@ struct PleLayerWeights {
 
 struct ExpertNames {
     is_aegon_q2g32: bool,
+    is_aegon_q2g64: bool,
     exps_had: u32,
     gate: String,
     up: String,
@@ -164,6 +169,13 @@ struct ExpertNames {
     down_bytes: usize,
     gate_sc_off: usize,
     down_sc_off: usize,
+}
+
+impl ExpertNames {
+    #[inline]
+    fn is_aegon_q2(&self) -> bool {
+        self.is_aegon_q2g32 || self.is_aegon_q2g64
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -299,7 +311,14 @@ impl VkExpertCache {
         en: &ExpertNames,
         eid: usize,
     ) -> Result<(usize, usize, usize), String> {
-        if en.is_aegon_q2g32 {
+        if en.is_aegon_q2g64 {
+            let blob = weights.aegon_q2g64_expert(layer, eid)?;
+            Ok((
+                blob.as_ptr() as usize,
+                unsafe { blob.as_ptr().add(en.gate_bytes) as usize },
+                unsafe { blob.as_ptr().add(en.gate_bytes + en.up_bytes) as usize },
+            ))
+        } else if en.is_aegon_q2g32 {
             let blob = weights.aegon_q2g32_expert(layer, eid)?;
             Ok((
                 blob.as_ptr() as usize,
@@ -441,7 +460,7 @@ impl VkExpertCache {
             } else {
                 unsafe { self.prefetch_staging.mapped.add(stg_idx * self.slot_stride) }
             };
-            let src = if en.is_aegon_q2g32 {
+            let src = if en.is_aegon_q2() {
                 PrefetchSrc::Mmap {
                     ptr: g_src,
                     len: total_len,
@@ -529,7 +548,7 @@ impl VkExpertCache {
             };
             let total = en.gate_bytes + en.up_bytes + en.down_bytes;
             unsafe {
-                if en.is_aegon_q2g32 {
+                if en.is_aegon_q2() {
                     ptr::copy_nonoverlapping(g_src as *const u8, dst, total);
                 } else {
                     ptr::copy_nonoverlapping(g_src as *const u8, dst, en.gate_bytes);
@@ -955,8 +974,45 @@ impl Qwen4MoeVulkanModel {
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
+                let exps_g64_blob = format!("{p}.exps_q2g64");
                 let exps_blob = format!("{p}.exps_q2g32");
-                if weights.has_tensor(&exps_blob) {
+                if weights.has_tensor(&exps_g64_blob) {
+                    let exps_had = weights.hadamard_log2(&exps_g64_blob);
+                    if exps_had != 0 && exps_had != 6 && exps_had != 7 {
+                        return Err(format!("unsupported had_log2={exps_had} on '{exps_g64_blob}'"));
+                    }
+                    if exps_had > 0 {
+                        let blk = 1usize << exps_had;
+                        if cfg.hidden_size % blk != 0 || cfg.moe_intermediate_size % blk != 0 {
+                            return Err(format!(
+                                "'{exps_g64_blob}' had_log2={exps_had} incompatible with hs={} moe_inter={}",
+                                cfg.hidden_size, cfg.moe_intermediate_size
+                            ));
+                        }
+                    }
+                    let g_bytes = q2_g64_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
+                    let u_bytes = g_bytes;
+                    let d_bytes = q2_g64_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
+                    let g_sc_off = q2_g64_scales_offset(cfg.moe_intermediate_size, cfg.hidden_size);
+                    let d_sc_off = q2_g64_scales_offset(cfg.hidden_size, cfg.moe_intermediate_size);
+                    max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
+                    expert_names.push(ExpertNames {
+                        is_aegon_q2g32: false,
+                        is_aegon_q2g64: true,
+                        exps_had,
+                        gate: g_name,
+                        up: u_name,
+                        down: d_name,
+                        gate_ty: GgmlType::Q2K,
+                        up_ty: GgmlType::Q2K,
+                        down_ty: GgmlType::Q2K,
+                        gate_bytes: g_bytes,
+                        up_bytes: u_bytes,
+                        down_bytes: d_bytes,
+                        gate_sc_off: g_sc_off,
+                        down_sc_off: d_sc_off,
+                    });
+                } else if weights.has_tensor(&exps_blob) {
                     let exps_had = weights.hadamard_log2(&exps_blob);
                     if exps_had != 0 && exps_had != 6 && exps_had != 7 {
                         return Err(format!("unsupported had_log2={exps_had} on '{exps_blob}'"));
@@ -978,6 +1034,7 @@ impl Qwen4MoeVulkanModel {
                     max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
                     expert_names.push(ExpertNames {
                         is_aegon_q2g32: true,
+                        is_aegon_q2g64: false,
                         exps_had,
                         gate: g_name,
                         up: u_name,
@@ -1011,6 +1068,7 @@ impl Qwen4MoeVulkanModel {
                     max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
                     expert_names.push(ExpertNames {
                         is_aegon_q2g32: false,
+                        is_aegon_q2g64: false,
                         exps_had: 0,
                         gate: g_name,
                         up: u_name,
@@ -2072,20 +2130,20 @@ impl Qwen4MoeVulkanSession {
             let eslab = &self.expert_cache.slabs[slab_idx];
             let base_w = (byte_off / 4) as u32;
             let k_off = (k as u32) * moe_inter;
-            if en.is_aegon_q2g32 {
+            if en.is_aegon_q2() {
                 let g_sc_w = (en.gate_sc_off / 4) as u32;
-                vk.cmd_q2g32_gemv_glu(
-                    eslab,
-                    &self.act_buf,
-                    &self.act_buf,
-                    &Q2g32GemvGluPush {
-                        rows: moe_inter, cols: hs,
-                        g_qs_word_off: base_w, g_sc_word_off: base_w + g_sc_w,
-                        u_qs_word_off: base_w + gate_words, u_sc_word_off: base_w + gate_words + g_sc_w,
-                        x_vec4_off: exp_in_off / 4, y_f32_off: self.off_exp_act + k_off,
-                        mode: 0,
-                    },
-                )?;
+                let push = Q2g32GemvGluPush {
+                    rows: moe_inter, cols: hs,
+                    g_qs_word_off: base_w, g_sc_word_off: base_w + g_sc_w,
+                    u_qs_word_off: base_w + gate_words, u_sc_word_off: base_w + gate_words + g_sc_w,
+                    x_vec4_off: exp_in_off / 4, y_f32_off: self.off_exp_act + k_off,
+                    mode: 0,
+                };
+                if en.is_aegon_q2g64 {
+                    vk.cmd_q2g64_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                } else {
+                    vk.cmd_q2g32_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                }
             } else {
                 vk.dispatch(
                     p_gate,
@@ -2109,8 +2167,8 @@ impl Qwen4MoeVulkanSession {
         }
         vk.barrier();
 
-        // Wave 2a: SwiGLU needed ONLY for non-.aegon GGUF Q2_K/Q4_K experts (already fused for Q2_G32!)
-        if !en.is_aegon_q2g32 && mask != 0 {
+        // Wave 2a: SwiGLU needed ONLY for non-.aegon GGUF Q2_K/Q4_K experts (already fused for Q2_G32/Q2_G64!)
+        if !en.is_aegon_q2() && mask != 0 {
             for k in 0..top_k {
                 if (mask & (1u16 << k)) == 0 {
                     continue;
@@ -2128,7 +2186,7 @@ impl Qwen4MoeVulkanSession {
 
         // Wave 2b: In-place FWHT rotation for down-projection inputs (concurrently across shared + active experts!)
         let rot_shexp_down = run_shared && layer.shexp_down.had_log2 > 0;
-        let rot_exps_down = en.is_aegon_q2g32 && en.exps_had > 0 && mask != 0;
+        let rot_exps_down = en.is_aegon_q2() && en.exps_had > 0 && mask != 0;
         if rot_shexp_down || rot_exps_down {
             if rot_shexp_down {
                 vk.cmd_fwht(
@@ -2173,22 +2231,22 @@ impl Qwen4MoeVulkanSession {
             let (slab_idx, byte_off) = exp_locs[k];
             let eslab = &self.expert_cache.slabs[slab_idx];
             let base_w = (byte_off / 4) as u32;
-            if en.is_aegon_q2g32 {
+            if en.is_aegon_q2() {
                 let d_sc_w = (en.down_sc_off / 4) as u32;
                 let d_base = base_w + gate_words + up_words;
-                vk.cmd_q2g32_gemv(
-                    eslab,
-                    &self.act_buf,
-                    &self.act_buf,
-                    &Q2g32GemvPush {
-                        rows: hs, cols: moe_inter,
-                        qs_word_off: d_base, sc_word_off: d_base + d_sc_w,
-                        x_vec4_off: (self.off_exp_act + (k as u32) * moe_inter) / 4,
-                        y_f32_off: self.off_exp_down + (k as u32) * hs,
-                        alpha: 1.0,
-                        add_to_y: 0,
-                    },
-                )?;
+                let push = Q2g32GemvPush {
+                    rows: hs, cols: moe_inter,
+                    qs_word_off: d_base, sc_word_off: d_base + d_sc_w,
+                    x_vec4_off: (self.off_exp_act + (k as u32) * moe_inter) / 4,
+                    y_f32_off: self.off_exp_down + (k as u32) * hs,
+                    alpha: 1.0,
+                    add_to_y: 0,
+                };
+                if en.is_aegon_q2g64 {
+                    vk.cmd_q2g64_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                } else {
+                    vk.cmd_q2g32_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                }
             } else {
                 vk.dispatch(
                     p_down,
@@ -2454,7 +2512,7 @@ impl Qwen4MoeVulkanSession {
                         en.gate_bytes,
                         en.up_bytes,
                         en.down_bytes,
-                        en.is_aegon_q2g32,
+                        en.is_aegon_q2(),
                     );
                 }
                 for info in pending_slots.drain(..) {
@@ -2539,7 +2597,7 @@ impl Qwen4MoeVulkanSession {
                             en.gate_bytes,
                             en.up_bytes,
                             en.down_bytes,
-                            en.is_aegon_q2g32,
+                            en.is_aegon_q2(),
                         );
                     }
                     for info in pending_slots.drain(..) {
@@ -3500,10 +3558,12 @@ impl Qwen4MoeVulkanSession {
         let p_down = if en.down_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
 
         let use_q2_dp4a = Self::use_moe_dp4a(vk, b_u)
-            && en.is_aegon_q2g32
-            && vk.p_q2g32_gemm_dp4a.is_some()
-            && vk.p_q2g32_gemm_dp4a_glu.is_some();
-        let exps_had = if en.is_aegon_q2g32 { en.exps_had } else { 0 };
+            && ((en.is_aegon_q2g32
+                && vk.p_q2g32_gemm_dp4a.is_some()
+                && vk.p_q2g32_gemm_dp4a_glu.is_some())
+                || (en.is_aegon_q2g64
+                    && (vk.p_q2g64_gemm_dp4a.is_some() || vk.p_q2g64_gemm_dp4a_tiled.is_some())));
+        let exps_had = if en.is_aegon_q2() { en.exps_had } else { 0 };
         let exp_in_off = if exps_had > 0 { ws.off_exp_in_rot } else { ws.off_mixed };
 
         // Step 0 (once per layer): rotate routed expert input (if exps_had > 0), quantize & gather Q8
@@ -3631,7 +3691,68 @@ impl Qwen4MoeVulkanSession {
         for g in groups {
             let eslab = &self.expert_cache.slabs[g.slab_idx];
             let base_w = (g.byte_off / 4) as u32;
-            if en.is_aegon_q2g32 {
+            if en.is_aegon_q2g64 {
+                if g.m >= 2 && use_q2_dp4a {
+                    vk.cmd_q2g64_gemm_dp4a_tiled(
+                        eslab,
+                        &ws.act_buf,
+                        &ws.q_buf,
+                        &ws.m_buf,
+                        &ws.act_buf,
+                        exp_in_off / 4,
+                        &Q2GemmDp4aPush {
+                            rows: moe_inter,
+                            cols: hs,
+                            qs_word_off: base_w,
+                            sc_word_off: base_w + g_sc_w,
+                            q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                            meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                            y_f32_off: ws.off_exp_gate + g.a_start * moe_inter,
+                            batch: g.m,
+                            y_row_stride: moe_inter,
+                        },
+                    )?;
+                    vk.cmd_q2g64_gemm_dp4a_tiled(
+                        eslab,
+                        &ws.act_buf,
+                        &ws.q_buf,
+                        &ws.m_buf,
+                        &ws.act_buf,
+                        exp_in_off / 4,
+                        &Q2GemmDp4aPush {
+                            rows: moe_inter,
+                            cols: hs,
+                            qs_word_off: base_w + gate_words,
+                            sc_word_off: base_w + gate_words + g_sc_w,
+                            q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                            meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                            y_f32_off: ws.off_exp_up + g.a_start * moe_inter,
+                            batch: g.m,
+                            y_row_stride: moe_inter,
+                        },
+                    )?;
+                } else {
+                    for a in g.a_start..g.a_start + g.m {
+                        let tok = assign_tok[a as usize];
+                        vk.cmd_q2g64_gemv_glu(
+                            eslab,
+                            &ws.act_buf,
+                            &ws.act_buf,
+                            &Q2g32GemvGluPush {
+                                rows: moe_inter,
+                                cols: hs,
+                                g_qs_word_off: base_w,
+                                g_sc_word_off: base_w + g_sc_w,
+                                u_qs_word_off: base_w + gate_words,
+                                u_sc_word_off: base_w + gate_words + g_sc_w,
+                                x_vec4_off: (exp_in_off + tok * hs) / 4,
+                                y_f32_off: ws.off_exp_act + a * moe_inter,
+                                mode: 0,
+                            },
+                        )?;
+                    }
+                }
+            } else if en.is_aegon_q2g32 {
                 if g.m >= 2 && use_q2_dp4a {
                     vk.cmd_q2g32_gemm_dp4a_glu(
                         eslab,
@@ -3750,7 +3871,31 @@ impl Qwen4MoeVulkanSession {
             ws.off_sh_act
         };
         let mut need_mid_barrier = false;
-        if en.is_aegon_q2g32 {
+        if en.is_aegon_q2() {
+            if en.is_aegon_q2g64 && use_q2_dp4a && wave_has_multi {
+                for g in groups {
+                    if g.m >= 2 {
+                        let cnt = g.m * moe_inter;
+                        vk.dispatch(
+                            &vk.p_act_mul,
+                            &[&ws.act_buf, &ws.act_buf, &ws.act_buf],
+                            &ActMulPush {
+                                count: cnt,
+                                a_off: ws.off_exp_gate + g.a_start * moe_inter,
+                                b_off: ws.off_exp_up + g.a_start * moe_inter,
+                                d_off: ws.off_exp_act + g.a_start * moe_inter,
+                                mode: 0,
+                                alpha: 1.0,
+                                b_stride: 0,
+                            },
+                            (cnt + 63) / 64,
+                            1,
+                            1,
+                        )?;
+                    }
+                }
+                vk.barrier();
+            }
             if exps_had > 0 && wave_a_end > wave_a_start {
                 let n_wave_a = wave_a_end - wave_a_start;
                 let a_off = ws.off_exp_act + wave_a_start * moe_inter;
@@ -3817,7 +3962,48 @@ impl Qwen4MoeVulkanSession {
             let eslab = &self.expert_cache.slabs[g.slab_idx];
             let base_w = (g.byte_off / 4) as u32;
             let d_base = base_w + gate_words + up_words;
-            if en.is_aegon_q2g32 {
+            if en.is_aegon_q2g64 {
+                if g.m >= 2 && use_q2_dp4a {
+                    let rel_a = g.a_start - wave_a_start;
+                    vk.cmd_q2g64_gemm_dp4a_tiled(
+                        eslab,
+                        &ws.act_buf,
+                        &ws.q_buf,
+                        &ws.m_buf,
+                        &ws.act_buf,
+                        (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                        &Q2GemmDp4aPush {
+                            rows: hs,
+                            cols: moe_inter,
+                            qs_word_off: d_base,
+                            sc_word_off: d_base + d_sc_w,
+                            q_uvec4_off: ws.q_exp_act_u4 + rel_a * (moe_inter / 16),
+                            meta_vec2_off: ws.m_exp_act_v2 + rel_a * (moe_inter / 32),
+                            y_f32_off: ws.off_exp_down + g.a_start * hs,
+                            batch: g.m,
+                            y_row_stride: hs,
+                        },
+                    )?;
+                } else {
+                    for a in g.a_start..g.a_start + g.m {
+                        vk.cmd_q2g64_gemv(
+                            eslab,
+                            &ws.act_buf,
+                            &ws.act_buf,
+                            &Q2g32GemvPush {
+                                rows: hs,
+                                cols: moe_inter,
+                                qs_word_off: d_base,
+                                sc_word_off: d_base + d_sc_w,
+                                x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
+                                y_f32_off: ws.off_exp_down + a * hs,
+                                alpha: 1.0,
+                                add_to_y: 0,
+                            },
+                        )?;
+                    }
+                }
+            } else if en.is_aegon_q2g32 {
                 if g.m >= 2 && use_q2_dp4a {
                     let rel_a = g.a_start - wave_a_start;
                     vk.cmd_q2g32_gemm_dp4a(
@@ -4485,7 +4671,7 @@ impl Qwen4MoeVulkanSession {
                                 en.gate_bytes,
                                 en.up_bytes,
                                 en.down_bytes,
-                                en.is_aegon_q2g32,
+                                en.is_aegon_q2(),
                             );
                         }
                         for info in pending_slot_infos.drain(..) {
@@ -4590,7 +4776,7 @@ impl Qwen4MoeVulkanSession {
                                     en.gate_bytes,
                                     en.up_bytes,
                                     en.down_bytes,
-                                    en.is_aegon_q2g32,
+                                    en.is_aegon_q2(),
                                 );
                                 if self.profile {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
@@ -4677,7 +4863,7 @@ impl Qwen4MoeVulkanSession {
                                     en.gate_bytes,
                                     en.up_bytes,
                                     en.down_bytes,
-                                    en.is_aegon_q2g32,
+                                    en.is_aegon_q2(),
                                 );
                                 if self.profile {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;

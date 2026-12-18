@@ -8,12 +8,13 @@ use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::gguf_quant::dot_gguf_row;
 use aegon_core::kv_cache::{PagedQ8KvCache, QsaIndexerState};
 use aegon_core::quant::{
-    fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes, quantize_act_q8_g32,
+    fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes, q2_g64_scales_offset,
+    q2_g64_total_bytes, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{TensorView, WeightSource};
 
-use crate::kernels::{dot_q2_g32_row, f32_gemv, gemv_view_pool, rmsnorm};
+use crate::kernels::{dot_q2_g32_row, dot_q2_g64_row, f32_gemv, gemv_view_pool, rmsnorm};
 use crate::pool::CpuPool;
 
 #[inline]
@@ -137,8 +138,9 @@ struct Qwen4MoeLayer {
     ffn_gate_exps: String,    // 3D [2048, 512, 256] (GGUF)
     ffn_up_exps: String,      // 3D [2048, 512, 256] (GGUF)
     ffn_down_exps: String,    // 3D [512, 2048, 256] (GGUF)
-    has_aegon_exps: bool,     // blk.{l}.exps_q2g32 in .aegon
-    exps_had: u32,            // had_log2 on blk.{l}.exps_q2g32 (0 for GGUF / unrotated)
+    has_aegon_exps: bool,     // blk.{l}.exps_q2g32 or blk.{l}.exps_q2g64 in .aegon
+    is_aegon_q2g64: bool,     // true when blk.{l}.exps_q2g64 (2.25 bpw)
+    exps_had: u32,            // had_log2 on blk.{l}.exps_q2g{32,64} (0 for GGUF / unrotated)
     shexp_gate_inp: Vec<f32>, // [2048]
     shexp_gate: String,       // [2048 -> 512]
     shexp_up: String,         // [2048 -> 512]
@@ -237,10 +239,14 @@ impl Qwen4MoeCpuModel {
                 }
             };
 
-            let exps_blob_name = format!("{p}.exps_q2g32");
-            let has_aegon_exps = weights.has_tensor(&exps_blob_name);
-            let exps_had = if has_aegon_exps {
-                weights.hadamard_log2(&exps_blob_name)
+            let exps_g64_name = format!("{p}.exps_q2g64");
+            let exps_g32_name = format!("{p}.exps_q2g32");
+            let is_aegon_q2g64 = weights.has_tensor(&exps_g64_name);
+            let has_aegon_exps = is_aegon_q2g64 || weights.has_tensor(&exps_g32_name);
+            let exps_had = if is_aegon_q2g64 {
+                weights.hadamard_log2(&exps_g64_name)
+            } else if has_aegon_exps {
+                weights.hadamard_log2(&exps_g32_name)
             } else {
                 0
             };
@@ -267,6 +273,7 @@ impl Qwen4MoeCpuModel {
                 ffn_up_exps: format!("{p}.ffn_up_exps.weight"),
                 ffn_down_exps: format!("{p}.ffn_down_exps.weight"),
                 has_aegon_exps,
+                is_aegon_q2g64,
                 exps_had,
                 shexp_gate_inp: weights.read_f32_vec(&format!("{p}.ffn_gate_inp_shexp.weight"))?,
                 shexp_gate,
@@ -319,12 +326,13 @@ struct PleState {
     dilation: usize,
 }
 
-/// Run Top-K `.aegon` Q2_G32 MoE experts (`blk.{layer}.exps_q2g32`) in parallel across `CpuPool`.
+/// Run Top-K `.aegon` Q2_G32 or Q2_G64 MoE experts (`blk.{layer}.exps_q2g{32,64}`) in parallel across `CpuPool`.
 /// `xq/xsc/xsum` must already be rotated with `had_log2` (once per layer); down input is rotated per expert.
 pub fn run_aegon_q2g32_moe_experts_parallel(
     pool: &CpuPool,
     weights: &WeightSource,
     layer: usize,
+    is_g64: bool,
     had_log2: u32,
     selected: &[(usize, f32)],
     xq: &[i8],
@@ -338,12 +346,27 @@ pub fn run_aegon_q2g32_moe_experts_parallel(
     let top_k = selected.len();
     let mut blobs = Vec::with_capacity(top_k);
     for &(eid, _) in selected {
-        blobs.push(weights.aegon_q2g32_expert(layer, eid)?);
+        let blob = if is_g64 {
+            weights.aegon_q2g64_expert(layer, eid)?
+        } else {
+            weights.aegon_q2g32_expert(layer, eid)?
+        };
+        blobs.push(blob);
     }
-    let g_bytes = q2_g32_total_bytes(inter, hs);
+    let (g_bytes, g_sc_off, d_sc_off) = if is_g64 {
+        (
+            q2_g64_total_bytes(inter, hs),
+            q2_g64_scales_offset(inter, hs),
+            q2_g64_scales_offset(hs, inter),
+        )
+    } else {
+        (
+            q2_g32_total_bytes(inter, hs),
+            q2_g32_scales_offset(inter, hs),
+            q2_g32_scales_offset(hs, inter),
+        )
+    };
     let u_bytes = g_bytes;
-    let g_sc_off = q2_g32_scales_offset(inter, hs);
-    let d_sc_off = q2_g32_scales_offset(hs, inter);
 
     struct AegonMoeJob<'a> {
         blobs: &'a [&'a [u8]],
@@ -356,6 +379,7 @@ pub fn run_aegon_q2g32_moe_experts_parallel(
         u_bytes: usize,
         g_sc_off: usize,
         d_sc_off: usize,
+        is_g64: bool,
         had_log2: u32,
         outs_ptr: usize,
         top_k: usize,
@@ -366,9 +390,9 @@ pub fn run_aegon_q2g32_moe_experts_parallel(
         let inter = c.inter;
         let hs = c.hs;
         let g_q_stride = hs / 4;
-        let g_s_stride = (hs / 32) * 2;
+        let g_s_stride = if c.is_g64 { (hs / 64) * 2 } else { (hs / 32) * 2 };
         let d_q_stride = inter / 4;
-        let d_s_stride = (inter / 32) * 2;
+        let d_s_stride = if c.is_g64 { (inter / 64) * 2 } else { (inter / 32) * 2 };
         let mut gate_buf = vec![0.0f32; inter];
         let mut act_q = vec![0i8; inter];
         let mut act_sc = vec![0.0f32; inter / 32];
@@ -382,20 +406,41 @@ pub fn run_aegon_q2g32_moe_experts_parallel(
             let d_blob = &blob[c.g_bytes + c.u_bytes..];
 
             for r in 0..inter {
-                let gv = dot_q2_g32_row(
-                    &g_blob[r * g_q_stride..(r + 1) * g_q_stride],
-                    &g_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
-                    c.xq,
-                    c.xsc,
-                    c.xsum,
-                );
-                let uv = dot_q2_g32_row(
-                    &u_blob[r * g_q_stride..(r + 1) * g_q_stride],
-                    &u_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
-                    c.xq,
-                    c.xsc,
-                    c.xsum,
-                );
+                let (gv, uv) = if c.is_g64 {
+                    (
+                        dot_q2_g64_row(
+                            &g_blob[r * g_q_stride..(r + 1) * g_q_stride],
+                            &g_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
+                            c.xq,
+                            c.xsc,
+                            c.xsum,
+                        ),
+                        dot_q2_g64_row(
+                            &u_blob[r * g_q_stride..(r + 1) * g_q_stride],
+                            &u_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
+                            c.xq,
+                            c.xsc,
+                            c.xsum,
+                        ),
+                    )
+                } else {
+                    (
+                        dot_q2_g32_row(
+                            &g_blob[r * g_q_stride..(r + 1) * g_q_stride],
+                            &g_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
+                            c.xq,
+                            c.xsc,
+                            c.xsum,
+                        ),
+                        dot_q2_g32_row(
+                            &u_blob[r * g_q_stride..(r + 1) * g_q_stride],
+                            &u_blob[c.g_sc_off + r * g_s_stride..c.g_sc_off + (r + 1) * g_s_stride],
+                            c.xq,
+                            c.xsc,
+                            c.xsum,
+                        ),
+                    )
+                };
                 gate_buf[r] = silu(gv) * uv;
             }
             if c.had_log2 > 0 {
@@ -406,13 +451,23 @@ pub fn run_aegon_q2g32_moe_experts_parallel(
                 core::slice::from_raw_parts_mut((c.outs_ptr as *mut f32).add(k * hs), hs)
             };
             for r in 0..hs {
-                out_slice[r] = dot_q2_g32_row(
-                    &d_blob[r * d_q_stride..(r + 1) * d_q_stride],
-                    &d_blob[c.d_sc_off + r * d_s_stride..c.d_sc_off + (r + 1) * d_s_stride],
-                    &act_q,
-                    &act_sc,
-                    &act_sum,
-                );
+                out_slice[r] = if c.is_g64 {
+                    dot_q2_g64_row(
+                        &d_blob[r * d_q_stride..(r + 1) * d_q_stride],
+                        &d_blob[c.d_sc_off + r * d_s_stride..c.d_sc_off + (r + 1) * d_s_stride],
+                        &act_q,
+                        &act_sc,
+                        &act_sum,
+                    )
+                } else {
+                    dot_q2_g32_row(
+                        &d_blob[r * d_q_stride..(r + 1) * d_q_stride],
+                        &d_blob[c.d_sc_off + r * d_s_stride..c.d_sc_off + (r + 1) * d_s_stride],
+                        &act_q,
+                        &act_sc,
+                        &act_sum,
+                    )
+                };
             }
             k += n_threads;
         }
@@ -429,6 +484,7 @@ pub fn run_aegon_q2g32_moe_experts_parallel(
         u_bytes,
         g_sc_off,
         d_sc_off,
+        is_g64,
         had_log2,
         outs_ptr: expert_outs.as_mut_ptr() as usize,
         top_k,
@@ -1442,6 +1498,7 @@ impl Qwen4MoeCpuSession {
                     &self.pool,
                     &model.weights,
                     l,
+                    layer.is_aegon_q2g64,
                     layer.exps_had,
                     &top[..top_k],
                     &mixed_q[..hs],

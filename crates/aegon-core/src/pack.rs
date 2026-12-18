@@ -193,6 +193,9 @@ pub struct PackOptions {
     pub profile: PackProfile,
     /// Force MSE-optimal clipping on Q4_G32 tensors (also enabled automatically for non-`Q4` profiles).
     pub mse_q4: bool,
+    /// Pack MoE routed experts using MSE-clipped `Q2_G64` (2.25 bpw, `-10%` slot size) instead of
+    /// `Q2_G32` (2.50 bpw). Enabled automatically for `Q3M`/`Q3S` profiles and via `--moe-g64`.
+    pub moe_q2_g64: bool,
     /// Hadamard rotation `log2(block_size)` used when `profile == PackProfile::Q2M` (`6` for B=64, `7` for B=128, `0` to disable).
     pub had_log2: u32,
     /// Print CLI-style progress lines to stderr (false by default for library / C ABI callers).
@@ -210,6 +213,7 @@ impl PackOptions {
         Self {
             profile,
             mse_q4: profile != PackProfile::Q4,
+            moe_q2_g64: matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
             had_log2: DEFAULT_HADAMARD_BLOCK.trailing_zeros(),
             verbose_stderr: false,
         }
@@ -2198,14 +2202,31 @@ fn pack_from_gguf(
             let hs = cfg.hidden_size;
             let moe_inter = cfg.moe_intermediate_size;
             let sh_inter = cfg.shared_expert_intermediate_size;
-            let g_bytes = q2_g32_total_bytes(moe_inter, hs);
-            let u_bytes = q2_g32_total_bytes(moe_inter, hs);
-            let d_bytes = q2_g32_total_bytes(hs, moe_inter);
-            let g_sc_off = q2_g32_scales_offset(moe_inter, hs);
-            let d_sc_off = q2_g32_scales_offset(hs, moe_inter);
+            let use_moe_g64 = opts.moe_q2_g64 && (hs % 64 == 0) && (moe_inter % 64 == 0);
+            let (g_bytes, u_bytes, d_bytes, g_sc_off, d_sc_off) = if use_moe_g64 {
+                let gb = q2_g64_total_bytes(moe_inter, hs);
+                let db = q2_g64_total_bytes(hs, moe_inter);
+                (
+                    gb,
+                    gb,
+                    db,
+                    q2_g64_scales_offset(moe_inter, hs),
+                    q2_g64_scales_offset(hs, moe_inter),
+                )
+            } else {
+                let gb = q2_g32_total_bytes(moe_inter, hs);
+                let db = q2_g32_total_bytes(hs, moe_inter);
+                (
+                    gb,
+                    gb,
+                    db,
+                    q2_g32_scales_offset(moe_inter, hs),
+                    q2_g32_scales_offset(hs, moe_inter),
+                )
+            };
             let exp_stride = g_bytes + u_bytes + d_bytes;
             let exp_had = profile.trunk_group_had_log2(eff_had, &[hs, moe_inter]);
-            let exp_use_mse = profile == PackProfile::Q2M;
+            let exp_use_mse = profile == PackProfile::Q2M || use_moe_g64;
 
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
             if !cfg.tie_word_embeddings {
@@ -2281,7 +2302,7 @@ fn pack_from_gguf(
                 )?;
             }
 
-            let pack_mat_q2g32 = |view: TensorView<'_>, sc_off: usize, dst: &mut [u8]| -> Result<(), String> {
+            let pack_mat_q2 = |view: TensorView<'_>, sc_off: usize, dst: &mut [u8]| -> Result<(), String> {
                 let (ggml_type, bytes, rows, cols) = match view {
                     TensorView::Gguf {
                         ggml_type,
@@ -2292,7 +2313,7 @@ fn pack_from_gguf(
                     _ => return Err("expected GGUF expert matrix".into()),
                 };
                 let row_in = ggml_type.row_bytes(cols)?;
-                let n_groups = cols / 32;
+                let n_groups = if use_moe_g64 { cols / 64 } else { cols / 32 };
                 let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
                 let mut f32_row = vec![0.0f32; cols];
                 let mut sc_tmp = vec![0u16; n_groups];
@@ -2305,7 +2326,13 @@ fn pack_from_gguf(
                     if exp_had > 0 {
                         fwht_inplace(&mut f32_row, exp_had);
                     }
-                    if exp_use_mse {
+                    if use_moe_g64 {
+                        quantize_row_q2_g64(
+                            &f32_row,
+                            &mut qs_all[r * (cols / 4)..(r + 1) * (cols / 4)],
+                            &mut sc_tmp,
+                        );
+                    } else if exp_use_mse {
                         quantize_row_q2_g32_mse(
                             &f32_row,
                             &mut qs_all[r * (cols / 4)..(r + 1) * (cols / 4)],
@@ -2438,11 +2465,16 @@ fn pack_from_gguf(
                     pack_gguf_f32(&w, &format!("{p}.ple_conv1d.weight"), &mut writer, &mut stats)?;
                 }
 
-                // Stream-pack all MoE experts contiguously (gate+up+down) into Q2_G32 (2.5 bpw).
+                // Stream-pack all MoE experts contiguously (gate+up+down) into Q2_G64 (2.25 bpw) or Q2_G32 (2.5 bpw).
+                let (exps_name, exps_dtype) = if use_moe_g64 {
+                    (format!("{p}.exps_q2g64"), DType::Q2G64)
+                } else {
+                    (format!("{p}.exps_q2g32"), DType::Q2G32)
+                };
                 let tidx = writer
                     .begin_streaming_tensor_with_flags(
-                        &format!("{p}.exps_q2g32"),
-                        DType::Q2G32,
+                        &exps_name,
+                        exps_dtype,
                         &[cfg.num_experts as u64, exp_stride as u64],
                         exp_had,
                     )
@@ -2472,11 +2504,11 @@ fn pack_from_gguf(
                                 let (u_sl, d_sl) = rest.split_at_mut(u_bytes);
                                 let res = w_ref
                                     .expert_matrix(g_ref, eid)
-                                    .and_then(|v| pack_mat_q2g32(v, g_sc_off, g_sl))
+                                    .and_then(|v| pack_mat_q2(v, g_sc_off, g_sl))
                                     .and_then(|()| w_ref.expert_matrix(u_ref, eid))
-                                    .and_then(|v| pack_mat_q2g32(v, g_sc_off, u_sl))
+                                    .and_then(|v| pack_mat_q2(v, g_sc_off, u_sl))
                                     .and_then(|()| w_ref.expert_matrix(d_ref, eid))
-                                    .and_then(|v| pack_mat_q2g32(v, d_sc_off, d_sl));
+                                    .and_then(|v| pack_mat_q2(v, d_sc_off, d_sl));
                                 if let Err(e) = res {
                                     let mut guard = err_ref.lock().unwrap();
                                     if guard.is_none() {
@@ -2507,8 +2539,13 @@ fn pack_from_gguf(
                 }
                 let exps_total_bytes = (cfg.num_experts as u64) * (exp_stride as u64);
                 let exps_total_elems = (cfg.num_experts as u64) * 3 * (hs as u64) * (moe_inter as u64);
-                stats.q2_g32_tensors += 1;
-                stats.q2_g32_bytes += exps_total_bytes;
+                if use_moe_g64 {
+                    stats.q2_g64_tensors += 1;
+                    stats.q2_g64_bytes += exps_total_bytes;
+                } else {
+                    stats.q2_g32_tensors += 1;
+                    stats.q2_g32_bytes += exps_total_bytes;
+                }
                 if exp_had > 0 {
                     stats.rotated_tensors += 1;
                 }

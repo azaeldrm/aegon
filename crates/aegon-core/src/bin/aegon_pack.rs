@@ -1,11 +1,11 @@
 //! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer & packer CLI.
-//! Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--mse] <hf_model_dir | model.gguf> <output.aegon>
+//! Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] <hf_model_dir | model.gguf> <output.aegon>
 
 use std::path::PathBuf;
 
 use aegon_core::pack::{PackOptions, PackProfile, pack_file};
 
-const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--mse] <hf_model_dir | model.gguf> <output.aegon>";
+const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] <hf_model_dir | model.gguf> <output.aegon>";
 
 fn parse_cli_profile(val: &str) -> Result<PackProfile, String> {
     match val {
@@ -20,6 +20,7 @@ fn parse_cli() -> Result<(PathBuf, PathBuf, PackOptions), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut profile = PackProfile::Q4;
     let mut explicit_mse = false;
+    let mut explicit_moe_g64 = false;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -32,6 +33,8 @@ fn parse_cli() -> Result<(PathBuf, PathBuf, PackOptions), String> {
             profile = parse_cli_profile(&args[i])?;
         } else if let Some(val) = a.strip_prefix("--profile=") {
             profile = parse_cli_profile(val)?;
+        } else if a == "--moe-g64" {
+            explicit_moe_g64 = true;
         } else if a == "--mse" {
             explicit_mse = true;
         } else if a == "-h" || a == "--help" {
@@ -49,6 +52,7 @@ fn parse_cli() -> Result<(PathBuf, PathBuf, PackOptions), String> {
     let opts = PackOptions {
         profile,
         mse_q4: explicit_mse || profile != PackProfile::Q4,
+        moe_q2_g64: explicit_moe_g64 || matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
         had_log2: 0,
         verbose_stderr: true,
     };
