@@ -400,13 +400,6 @@ class DownloadPackPipelineTest {
     assertEquals("Gemma 4 E2B", parsedGemma.familyLabel)
     assertEquals("q4", parsedGemma.quantTag)
     assertEquals(ModelFormat.AEGON, parsedGemma.format)
-
-    val q2mPacked = PackNaming.packedOutputFileName("Qwen3.5-4B-Q4_K_M.gguf", PackProfile.Q2_M)
-    assertEquals("Qwen3.5-4B-q2_m.aegon", q2mPacked)
-    val parsedQ2m = ModelLabelParser.parse(q2mPacked)
-    assertEquals("Qwen3.5-4B", parsedQ2m.familyLabel)
-    assertEquals("q2_m", parsedQ2m.quantTag)
-    assertEquals(ModelFormat.AEGON, parsedQ2m.format)
   }
 
   @Test
@@ -453,50 +446,5 @@ class DownloadPackPipelineTest {
     assertTrue(delRes is PipelineResult.Installed)
     assertTrue((delRes as PipelineResult.Installed).deletedSourceGguf)
     assertFalse(sourceKeep.exists())
-  }
-
-  @Test
-  fun downloadThenPackWithQ2MProfileInstallsCompactAegon() = runTest {
-    val modelsDir = tempFolder.newFolder("models")
-    var observedProfile: PackProfile? = null
-
-    val fakeDownloader = ModelDownloadRunner { spec, _, _ ->
-      val file = writeDummyFile(File(modelsDir, spec.fileName), 10_000)
-      DownloadResult.Success(file, file.length(), null)
-    }
-    val fakePacker = object : ModelPacker {
-      override suspend fun pack(
-        inputFile: File,
-        outputFile: File,
-        profile: PackProfile,
-        control: PackControl,
-        onProgress: (PackProgress) -> Unit,
-      ): PackResult {
-        observedProfile = profile
-        writeDummyFile(outputFile, 5_500)
-        return PackResult.Success(outputFile, outputFile.length())
-      }
-    }
-
-    val pipeline = DownloadPackPipeline(
-      modelsDir = modelsDir,
-      downloadRunner = fakeDownloader,
-      packer = fakePacker,
-      freeSpaceProvider = { 10L * 1024L * 1024L * 1024L },
-      headroomBytes = 1_000L,
-    )
-
-    val result = pipeline.runDownloadAndPack(
-      spec = ggufSpec("gemma-4-E4B-it-Q4_K_M.gguf", 10_000L),
-      packChoice = DownloadPackChoice.Q2_M,
-    )
-
-    assertEquals(PackProfile.Q2_M, observedProfile)
-    assertTrue(result is PipelineResult.Installed)
-    val installed = result as PipelineResult.Installed
-    assertEquals(ModelFormat.AEGON, installed.format)
-    assertEquals("gemma-4-E4B-it-q2_m.aegon", installed.modelFile.name)
-    assertTrue(installed.packedFromGguf)
-    assertTrue(installed.deletedSourceGguf)
   }
 }

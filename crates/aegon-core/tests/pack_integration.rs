@@ -142,7 +142,6 @@ fn cli_and_library_produce_identical_bytes() {
         (PackProfile::Q4, "q4"),
         (PackProfile::Q3M, "q3_m"),
         (PackProfile::Q3S, "q3_s"),
-        (PackProfile::Q2M, "q2_m"),
     ] {
         let out_lib = tmp_path(&format!("lib_{flag}.aegon"));
         let out_cli = tmp_path(&format!("cli_{flag}.aegon"));
@@ -161,30 +160,6 @@ fn cli_and_library_produce_identical_bytes() {
         let bytes_cli = std::fs::read(&out_cli).unwrap();
         assert_eq!(bytes_lib.len(), bytes_cli.len(), "size mismatch for {flag}");
         assert_eq!(bytes_lib, bytes_cli, "byte mismatch between CLI and library for {flag}");
-
-        let _ = std::fs::remove_file(&out_lib);
-        let _ = std::fs::remove_file(&out_cli);
-    }
-
-    // Also verify --hadamard-block 128 parity between CLI and library.
-    {
-        let out_lib = tmp_path("lib_q2_m_b128.aegon");
-        let out_cli = tmp_path("cli_q2_m_b128.aegon");
-        let mut opts = PackOptions::new(PackProfile::Q2M);
-        opts.had_log2 = 7;
-        pack_file(&gguf, &out_lib, &opts, &mut |_| true).unwrap();
-
-        let status = Command::new(bin)
-            .args(["--profile", "q2_m", "--hadamard-block", "128"])
-            .arg(&gguf)
-            .arg(&out_cli)
-            .status()
-            .expect("failed to run aegon_pack binary");
-        assert!(status.success(), "aegon_pack CLI failed for q2_m B=128");
-
-        let bytes_lib = std::fs::read(&out_lib).unwrap();
-        let bytes_cli = std::fs::read(&out_cli).unwrap();
-        assert_eq!(bytes_lib, bytes_cli, "byte mismatch between CLI and library for q2_m B=128");
 
         let _ = std::fs::remove_file(&out_lib);
         let _ = std::fs::remove_file(&out_cli);

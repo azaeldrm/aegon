@@ -72,7 +72,6 @@ pub enum AegonPackProfile {
     Q4 = 0,
     Q3M = 1,
     Q3S = 2,
-    Q2M = 3,
 }
 
 impl From<AegonPackProfile> for PackProfile {
@@ -81,7 +80,6 @@ impl From<AegonPackProfile> for PackProfile {
             AegonPackProfile::Q4 => PackProfile::Q4,
             AegonPackProfile::Q3M => PackProfile::Q3M,
             AegonPackProfile::Q3S => PackProfile::Q3S,
-            AegonPackProfile::Q2M => PackProfile::Q2M,
         }
     }
 }
@@ -1360,25 +1358,6 @@ mod tests {
         // Matches Rust library byte-for-byte
         pack_file(&gguf, &out_rs, &PackOptions::new(PackProfile::Q3M), &mut |_| true).unwrap();
         assert_eq!(std::fs::read(&out_c).unwrap(), std::fs::read(&out_rs).unwrap());
-
-        // Q2M via C ABI matches Rust library byte-for-byte
-        let out_q2m_c = tmp_file("gemma4_q2m_cabi.aegon");
-        let out_q2m_rs = tmp_file("gemma4_q2m_rust.aegon");
-        let c_out_q2m = CString::new(out_q2m_c.to_string_lossy().as_ref()).unwrap();
-        let status_q2m = unsafe {
-            aegon_pack_file(
-                c_in.as_ptr(),
-                c_out_q2m.as_ptr(),
-                AegonPackProfile::Q2M,
-                None,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(status_q2m, AegonStatus::Ok);
-        pack_file(&gguf, &out_q2m_rs, &PackOptions::new(PackProfile::Q2M), &mut |_| true).unwrap();
-        assert_eq!(std::fs::read(&out_q2m_c).unwrap(), std::fs::read(&out_q2m_rs).unwrap());
-        let _ = std::fs::remove_file(&out_q2m_c);
-        let _ = std::fs::remove_file(&out_q2m_rs);
 
         // Also works with NULL progress callback
         let out_null_cb = tmp_file("gemma4_null_cb.aegon");

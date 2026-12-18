@@ -115,8 +115,8 @@ class SettingsStoreTest {
   }
 
   @Test
-  fun dataStoreRoundTripsHybridBackendAndQ2MPackChoice() = runTest {
-    val storeFile = tempFolder.newFile("aegon_settings_hybrid_q2m.preferences_pb")
+  fun dataStoreRoundTripsHybridBackendAndQ4PackChoice() = runTest {
+    val storeFile = tempFolder.newFile("aegon_settings_hybrid_q4.preferences_pb")
     val dataStore = PreferenceDataStoreFactory.create(
       scope = backgroundScope,
       produceFile = { storeFile },
@@ -124,10 +124,10 @@ class SettingsStoreTest {
     val store = SettingsStore(dataStore)
 
     store.setBackend(Backend.HYBRID)
-    store.setDownloadPackChoice(DownloadPackChoice.Q2_M)
+    store.setDownloadPackChoice(DownloadPackChoice.Q4)
 
     val loaded = store.settings.first()
     assertEquals(Backend.HYBRID, loaded.backend)
-    assertEquals(DownloadPackChoice.Q2_M, loaded.downloadPackChoice)
+    assertEquals(DownloadPackChoice.Q4, loaded.downloadPackChoice)
   }
 }

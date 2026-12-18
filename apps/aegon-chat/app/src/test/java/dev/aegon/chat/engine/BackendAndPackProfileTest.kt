@@ -47,45 +47,39 @@ class BackendAndPackProfileTest {
   }
 
   @Test
-  fun packProfileNativeCodesTagsAndDefaultMatchCAbiIncludingQ2M() {
+  fun packProfileNativeCodesTagsAndDefaultMatchCAbi() {
     assertEquals(PackProfile.Q3_M, PackProfile.DEFAULT)
     assertEquals(DownloadPackChoice.Q3_M, DownloadPackChoice.DEFAULT)
 
     assertEquals(0, PackProfile.Q4.nativeCode)
     assertEquals(1, PackProfile.Q3_M.nativeCode)
     assertEquals(2, PackProfile.Q3_S.nativeCode)
-    assertEquals(3, PackProfile.Q2_M.nativeCode)
 
     assertEquals(PackProfile.Q4, PackProfile.fromNativeCode(0))
     assertEquals(PackProfile.Q3_M, PackProfile.fromNativeCode(1))
     assertEquals(PackProfile.Q3_S, PackProfile.fromNativeCode(2))
-    assertEquals(PackProfile.Q2_M, PackProfile.fromNativeCode(3))
     assertNull(PackProfile.fromNativeCode(-1))
-    assertNull(PackProfile.fromNativeCode(4))
+    assertNull(PackProfile.fromNativeCode(3))
 
-    assertEquals(PackProfile.Q2_M, PackProfile.fromTag("q2_m"))
-    assertEquals(PackProfile.Q2_M, PackProfile.fromTag("Q2_M"))
-    assertEquals("q2_m (2.4 bpw, ultra-compact)", PackProfile.Q2_M.displayLabel)
-    assertEquals(PackProfile.Q2_M, DownloadPackChoice.Q2_M.profile)
-    assertEquals(DownloadPackChoice.Q2_M, DownloadPackChoice.fromStored("Q2_M"))
-    assertEquals(DownloadPackChoice.Q2_M, DownloadPackChoice.fromStored("q2_m"))
+    assertEquals(PackProfile.Q3_M, PackProfile.fromTag("q3_m"))
+    assertEquals(PackProfile.Q3_S, PackProfile.fromTag("Q3_S"))
+    assertNull(PackProfile.fromTag("q2_m"))
+    assertEquals(DownloadPackChoice.DEFAULT, DownloadPackChoice.fromStored("Q2_M"))
   }
 
   @Test
-  fun q2mPackNamingAndSizeEstimateAreCompact() {
+  fun packNamingAndSizeEstimatesScaleByProfile() {
     val ggufBytes = 3_000_000_000L
-    val q2mBytes = PackNaming.estimatePackedBytes(ggufBytes, PackProfile.Q2_M)
     val q3sBytes = PackNaming.estimatePackedBytes(ggufBytes, PackProfile.Q3_S)
     val q3mBytes = PackNaming.estimatePackedBytes(ggufBytes, PackProfile.Q3_M)
     val q4Bytes = PackNaming.estimatePackedBytes(ggufBytes, PackProfile.Q4)
 
-    assertTrue(q2mBytes in 1L until q3sBytes)
-    assertTrue(q3sBytes < q3mBytes)
+    assertTrue(q3sBytes in 1L until q3mBytes)
     assertTrue(q3mBytes < q4Bytes)
 
     assertEquals(
-      "gemma-4-E4B-it-q2_m.aegon",
-      PackNaming.packedOutputFileName("gemma-4-E4B-it-Q4_K_M.gguf", PackProfile.Q2_M),
+      "gemma-4-E4B-it-q3_m.aegon",
+      PackNaming.packedOutputFileName("gemma-4-E4B-it-Q4_K_M.gguf", PackProfile.Q3_M),
     )
   }
 }

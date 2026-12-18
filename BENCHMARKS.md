@@ -162,7 +162,7 @@ S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--
 
 ## 2c. Unified `feature/northstar-integrated` Combined Run (`6ca1b88`, S24 Ultra, 2026-12-17)
 
-All 5 features running together (`AEGON_HVX_UDMA=1` default + `--backend hybrid` + `q3_m`/`q2_m` + `B=32` Zipf/Lookahead MoE + Phase #1 Speculative, `--temp 0`, charging at `37.8–40.9°C`):
+All North Star features running together (`AEGON_HVX_UDMA=1` default + `--backend hybrid` + `q3_m` + `B=32` Zipf/Lookahead MoE + Phase #1 Speculative, `--temp 0`, charging at `37.8–40.9°C`):
 
 | Model | Format | Mode | Load | Prefill (tok/s) | Plain Decode (tok/s) | Grounded `SPEC=1` | Peak RSS | Quality / Notes |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -176,8 +176,6 @@ All 5 features running together (`AEGON_HVX_UDMA=1` default + `--backend hybrid`
 | **`Qwen3.5-4B`** | `q3_m` (`1.99 GB`) | **Hybrid (Vk→UDMA)** | `7.07 s` | `65.3` (`50.8` @ 1.4K) | **`13.09`** (@ 1.4K) | **`16.39`** | `3.91 GB` | Exact `ORION-9472`; `56.3–140.5 ms` handoff |
 | **`Qwen4-35B-A3B`** | `Q2_G32` (`21.67 GB`) | **Hexagon UDMA + MoE** | **`1.55 s`** | **`8.79`** (@ 731 tok) | **`5.40`** (**ALL-TIME RECORD**) | `3.65` | `2.59 GB` | **Beats Vulkan on BOTH prefill & decode**; exact `ORION-9472` |
 | **`Qwen4-35B-A3B`** | `Q2_G32` (`21.67 GB`) | **Vulkan MoE** | `4.85 s` | `6.10` (@ 731 tok, 40°C) | `3.80` (@ 40°C) | `2.33` | `6.66 GB` | Exact `ORION-9472` (GPU throttled at 40°C charging) |
-
-*(Live `q2_m` check on 2B/4B dense: `Qwen3.5-2B-q2_m` hits `33.54 tok/s` plain / `752 MiB` RSS, but both 2B & 4B `q2_m` degrade on open prose when re-quantized from Q4 GGUF—`q3_m` stays the lossless default for dense models, with `q2_m` best reserved for ultra-compact/MoE cold experts.)*
 
 ---
 

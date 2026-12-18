@@ -35,8 +35,6 @@ typedef enum aegon_pack_profile {
     AEGON_PACK_Q4           = 0,
     AEGON_PACK_Q3_M         = 1,
     AEGON_PACK_Q3_S         = 2,
-    AEGON_PACK_Q2_M         = 3,
-    AEGON_PACK_PROFILE_Q2_M = 3,
 } aegon_pack_profile_t;
 
 typedef struct aegon_engine_opts {

@@ -1188,7 +1188,7 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFile(
         throw_invalid_arg(env, "input_path and output_path must be non-null");
         return static_cast<jint>(AEGON_ERR_INVALID_ARG);
     }
-    if (profile < AEGON_PACK_Q4 || profile > AEGON_PACK_PROFILE_Q2_M) {
+    if (profile < AEGON_PACK_Q4 || profile > AEGON_PACK_Q3_S) {
         throw_invalid_arg(env, "Invalid aegon_pack_profile_t value");
         return static_cast<jint>(AEGON_ERR_INVALID_ARG);
     }
