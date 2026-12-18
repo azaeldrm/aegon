@@ -207,6 +207,8 @@ pub struct Qwen35Config {
     pub num_key_value_heads: usize,
     pub head_dim: usize,
     pub rotary_dim: usize,
+    /// Interleaved M-RoPE section counts `[temporal, height, width]` (sum = `rotary_dim / 2`).
+    pub mrope_sections: [usize; 3],
     pub rope_theta: f32,
     pub rms_norm_eps: f32,
     pub ssm_conv_kernel: usize,
@@ -234,6 +236,18 @@ impl Qwen35Config {
         self.ssm_inner_size / self.ssm_num_v_heads
     }
 
+    #[inline]
+    pub fn default_mrope_sections(rotary_dim: usize) -> [usize; 3] {
+        let half = rotary_dim / 2;
+        let base = half / 3;
+        let rem = half % 3;
+        [
+            base + usize::from(rem > 0),
+            base + usize::from(rem > 1),
+            base,
+        ]
+    }
+
     pub fn to_json_bytes(&self) -> Vec<u8> {
         let eos: Vec<String> = self.eos_token_ids.iter().map(|x| x.to_string()).collect();
         format!(
@@ -241,7 +255,7 @@ impl Qwen35Config {
                 "{{\"vocab_size\":{},\"hidden_size\":{},\"intermediate_size\":{},",
                 "\"num_hidden_layers\":{},\"full_attention_interval\":{},",
                 "\"num_attention_heads\":{},\"num_key_value_heads\":{},\"head_dim\":{},",
-                "\"rotary_dim\":{},\"rope_theta\":{},\"rms_norm_eps\":{},",
+                "\"rotary_dim\":{},\"mrope_sections\":[{},{},{}],\"rope_theta\":{},\"rms_norm_eps\":{},",
                 "\"ssm_conv_kernel\":{},\"ssm_state_size\":{},\"ssm_num_k_heads\":{},",
                 "\"ssm_num_v_heads\":{},\"ssm_inner_size\":{},\"tie_word_embeddings\":{},",
                 "\"eos_token_ids\":[{}]}}"
@@ -255,6 +269,9 @@ impl Qwen35Config {
             self.num_key_value_heads,
             self.head_dim,
             self.rotary_dim,
+            self.mrope_sections[0],
+            self.mrope_sections[1],
+            self.mrope_sections[2],
             self.rope_theta,
             self.rms_norm_eps,
             self.ssm_conv_kernel,
@@ -282,6 +299,18 @@ impl Qwen35Config {
             .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
             .filter(|v: &Vec<u32>| !v.is_empty())
             .unwrap_or_else(|| vec![248044, 248046]);
+        let rotary_dim = get_u("rotary_dim", 64);
+        let mrope_sections = root
+            .get("mrope_sections")
+            .and_then(|v| v.as_arr())
+            .and_then(|a| {
+                if a.len() >= 3 {
+                    Some([a[0].as_usize()?, a[1].as_usize()?, a[2].as_usize()?])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| Self::default_mrope_sections(rotary_dim));
         Ok(Self {
             vocab_size: get_u("vocab_size", 248320),
             hidden_size: get_u("hidden_size", 2048),
@@ -291,7 +320,8 @@ impl Qwen35Config {
             num_attention_heads: get_u("num_attention_heads", 8),
             num_key_value_heads: get_u("num_key_value_heads", 2),
             head_dim: get_u("head_dim", 256),
-            rotary_dim: get_u("rotary_dim", 64),
+            rotary_dim,
+            mrope_sections,
             rope_theta: get_f("rope_theta", 10_000_000.0),
             rms_norm_eps: get_f("rms_norm_eps", 1e-6),
             ssm_conv_kernel: get_u("ssm_conv_kernel", 4),
@@ -617,5 +647,22 @@ impl MtpMetadata {
     #[inline]
     pub const fn has_mtp(&self) -> bool {
         self.nextn_predict_layers > 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen35_mrope_sections_json_roundtrip_and_legacy_default() {
+        let legacy = br#"{"vocab_size":248320,"hidden_size":2048,"rotary_dim":64}"#;
+        let cfg = Qwen35Config::from_json_bytes(legacy).unwrap();
+        assert_eq!(cfg.mrope_sections, [11, 11, 10]);
+
+        let mut custom = cfg.clone();
+        custom.mrope_sections = [12, 10, 10];
+        let rt = Qwen35Config::from_json_bytes(&custom.to_json_bytes()).unwrap();
+        assert_eq!(rt.mrope_sections, [12, 10, 10]);
     }
 }

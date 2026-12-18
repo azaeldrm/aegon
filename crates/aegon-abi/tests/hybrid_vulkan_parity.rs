@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aegon::{HybridBackendSession, HybridConfig, HybridSession};
+use aegon_core::vision::{ImageEmbeds, PrefillSpan};
 use aegon_core::weights::WeightSource;
 use aegon_vulkan::{
     Gemma4VulkanModel, Gemma4VulkanSession, Qwen35VulkanModel, Qwen35VulkanSession,
@@ -356,4 +357,164 @@ Explain how Vulkan batched prefill and decode handoff preserve exact outputs acr
         &turn3,
         0,
     );
+}
+
+fn make_scaled_random_image(grid_w: usize, grid_h: usize, dim: usize, target_rms: f32, seed: u64) -> ImageEmbeds {
+    let n = grid_w * grid_h * dim;
+    let mut state = seed;
+    let mut data = Vec::with_capacity(n);
+    let mut sum_sq = 0.0f64;
+    for _ in 0..n {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((state >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+        sum_sq += (u as f64) * (u as f64);
+        data.push(u);
+    }
+    let rms = (sum_sq / n as f64).sqrt() as f32;
+    let scale = if rms > 0.0 { target_rms / rms } else { 1.0 };
+    for v in &mut data {
+        *v *= scale;
+    }
+    ImageEmbeds { data, dim, grid_w, grid_h }
+}
+
+fn run_multimodal_multiturn_parity<S>(
+    label: &str,
+    mut hybrid: HybridSession<S, S>,
+    mut reference: S,
+    pre: &[u32],
+    img: &ImageEmbeds,
+    post: &[u32],
+    short_turn2: &[u32],
+    long_turn3: &[u32],
+    expect_gpu_handoffs: u32,
+) where
+    S: HybridBackendSession,
+{
+    let spans1 = [PrefillSpan::Tokens(pre), PrefillSpan::Image(img), PrefillSpan::Tokens(post)];
+    hybrid.prefill_spans(&spans1).expect("hybrid turn1 prefill_spans");
+    reference.prefill_spans(&spans1).expect("ref turn1 prefill_spans");
+    assert_eq!(hybrid.pos(), reference.pos());
+    assert_eq!(hybrid.handoff_stats().prefill_to_decode_count, 1);
+    assert_eq!(max_abs_diff(hybrid.logits(), reference.logits()), 0.0, "[{label}] turn1 prefill diff");
+
+    let mut tok = argmax(hybrid.logits());
+    for step in 0..8 {
+        hybrid.forward_token(tok, true).expect("hybrid turn1 decode");
+        reference.forward_token(tok, true).expect("ref turn1 decode");
+        assert_eq!(max_abs_diff(hybrid.logits(), reference.logits()), 0.0, "[{label}] turn1 decode {step} diff");
+        tok = argmax(hybrid.logits());
+    }
+
+    // Turn 2: short text turn (< 32) on decode side directly
+    hybrid.prefill_tokens(short_turn2).expect("hybrid turn2");
+    reference.prefill_tokens(short_turn2).expect("ref turn2");
+    assert_eq!(hybrid.handoff_stats().decode_to_prefill_count, 0);
+    assert_eq!(max_abs_diff(hybrid.logits(), reference.logits()), 0.0, "[{label}] turn2 prefill diff");
+    tok = argmax(hybrid.logits());
+    for step in 0..4 {
+        hybrid.forward_token(tok, true).expect("hybrid turn2 decode");
+        reference.forward_token(tok, true).expect("ref turn2 decode");
+        assert_eq!(max_abs_diff(hybrid.logits(), reference.logits()), 0.0, "[{label}] turn2 decode {step} diff");
+        tok = argmax(hybrid.logits());
+    }
+
+    // Turn 3: long turn (>= 32) triggers decode->prefill resync (carrying rope_delta!) + prefill + handoff
+    hybrid.prefill_tokens(long_turn3).expect("hybrid turn3");
+    reference.prefill_tokens(long_turn3).expect("ref turn3");
+    assert_eq!(hybrid.handoff_stats().decode_to_prefill_count, 1);
+    assert_eq!(hybrid.handoff_stats().prefill_to_decode_count, 2);
+    assert_eq!(hybrid.handoff_stats().gpu_handoff_count, expect_gpu_handoffs);
+    assert_eq!(max_abs_diff(hybrid.logits(), reference.logits()), 0.0, "[{label}] turn3 prefill diff");
+    tok = argmax(hybrid.logits());
+    for step in 0..8 {
+        hybrid.forward_token(tok, true).expect("hybrid turn3 decode");
+        reference.forward_token(tok, true).expect("ref turn3 decode");
+        assert_eq!(max_abs_diff(hybrid.logits(), reference.logits()), 0.0, "[{label}] turn3 decode {step} diff");
+        tok = argmax(hybrid.logits());
+    }
+    eprintln!("[{label}] PASS (exact 0.0 logit diff across image turn + short turn + resync turn)");
+}
+
+#[test]
+#[ignore]
+fn gemma4_e2b_hybrid_vulkan_multimodal_parity() {
+    let model_path = std::env::var("AEGON_GEMMA4_E2B_MODEL")
+        .expect("set AEGON_GEMMA4_E2B_MODEL to Gemma 4 E2B model path");
+    let model = Arc::new(
+        Gemma4VulkanModel::load(WeightSource::open(Path::new(&model_path)).unwrap(), 512).unwrap(),
+    );
+    let hs = model.cfg.hidden_size;
+    let mut row = vec![0.0f32; hs];
+    model.weights.lookup_row_f32("embed", 100, &mut row).unwrap();
+    let rms = ((row.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / hs as f64).sqrt() as f32)
+        * (hs as f32).sqrt();
+    let img = make_scaled_random_image(6, 4, hs, rms, 0x1111_2222);
+
+    let pre = model.tokenizer.encode("<|turn>user\nDescribe this image:", true);
+    let post = model.tokenizer.encode("\nGive three details.<turn|>\n<|turn>model\n", false);
+    let turn2 = make_token_chunk(&post, 10, 0);
+    let turn3 = make_token_chunk(&post, 40, 2);
+
+    let cfg = HybridConfig {
+        keep_prefill: true,
+        prefill_min_tokens: 32,
+        verbose: true,
+        prefill_label: "vk_prefill",
+        decode_label: "vk_decode",
+    };
+
+    for (gpu, exp_gpu, label) in [
+        (true, 3u32, "gemma4-e2b-multimodal-hybrid-gpu"),
+        (false, 0u32, "gemma4-e2b-multimodal-hybrid-cpu"),
+    ] {
+        let p = Gemma4VulkanSession::new(Arc::clone(&model), 512, 0).unwrap();
+        let d = Gemma4VulkanSession::new(Arc::clone(&model), 512, 0).unwrap();
+        let r = Gemma4VulkanSession::new(Arc::clone(&model), 512, 0).unwrap();
+        let mut h = HybridSession::new(Some(p), d, cfg.clone(), None);
+        h.set_gpu_handoff(gpu);
+        run_multimodal_multiturn_parity(label, h, r, &pre, &img, &post, &turn2, &turn3, exp_gpu);
+    }
+}
+
+#[test]
+#[ignore]
+fn qwen35_2b_hybrid_vulkan_multimodal_parity() {
+    let model_path = std::env::var("AEGON_QWEN35_2B_MODEL")
+        .expect("set AEGON_QWEN35_2B_MODEL to Qwen3.5-2B model path");
+    let model = Arc::new(
+        Qwen35VulkanModel::load(WeightSource::open(Path::new(&model_path)).unwrap(), 512).unwrap(),
+    );
+    let hs = model.cfg.hidden_size;
+    let mut row = vec![0.0f32; hs];
+    model.weights.lookup_row_f32("token_embd.weight", 100, &mut row).unwrap();
+    let rms = (row.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / hs as f64).sqrt() as f32;
+    let img = make_scaled_random_image(6, 4, hs, rms, 0x3333_4444);
+
+    let pre = model.tokenizer.encode("<|im_start|>user\nDescribe this image:", false);
+    let post = model.tokenizer.encode("\nGive three details.<|im_end|>\n<|im_start|>assistant\n", false);
+    let turn2 = make_token_chunk(&post, 10, 0);
+    let turn3 = make_token_chunk(&post, 40, 2);
+
+    let cfg = HybridConfig {
+        keep_prefill: true,
+        prefill_min_tokens: 32,
+        verbose: true,
+        prefill_label: "vk_prefill",
+        decode_label: "vk_decode",
+    };
+
+    for (gpu, exp_gpu, label) in [
+        (true, 3u32, "qwen35-2b-multimodal-hybrid-gpu"),
+        (false, 0u32, "qwen35-2b-multimodal-hybrid-cpu"),
+    ] {
+        let p = Qwen35VulkanSession::new(Arc::clone(&model), 512).unwrap();
+        let d = Qwen35VulkanSession::new(Arc::clone(&model), 512).unwrap();
+        let r = Qwen35VulkanSession::new(Arc::clone(&model), 512).unwrap();
+        let mut h = HybridSession::new(Some(p), d, cfg.clone(), None);
+        h.set_gpu_handoff(gpu);
+        run_multimodal_multiturn_parity(label, h, r, &pre, &img, &post, &turn2, &turn3, exp_gpu);
+    }
 }

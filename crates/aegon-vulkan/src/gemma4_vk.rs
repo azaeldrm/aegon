@@ -11,6 +11,7 @@ use aegon_core::handoff::{
     VhfLayerSpec, VhfTransferView, f16_head_major_to_q8g32, kv_slot_runs, q8g32_to_f16_head_major,
 };
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::vision::{PrefillRow, PrefillSpan, flatten_spans, spans_len};
 use aegon_core::weights::WeightSource;
 
 use crate::ops::{
@@ -360,6 +361,10 @@ impl Gemma4VulkanSession {
     }
 
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        self.forward_row(PrefillRow::Token(token_id), compute_logits)
+    }
+
+    fn forward_row(&mut self, row: PrefillRow<'_>, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -372,12 +377,21 @@ impl Gemma4VulkanSession {
         let eps = cfg.rms_norm_eps;
         let ple_dim = cfg.hidden_size_per_layer_input;
 
-        // 1. Token embedding * sqrt(hs) + PLE preparation
-        m.weights.lookup_row_f32("embed", token_id as usize, &mut self.h_tmp)?;
-        let emb_scale = (hs as f32).sqrt();
-        for v in &mut self.h_tmp {
-            *v *= emb_scale;
-        }
+        // 1. Token embedding * sqrt(hs) (or ready image row) + PLE preparation
+        let ple_token_id = match row {
+            PrefillRow::Token(token_id) => {
+                m.weights.lookup_row_f32("embed", token_id as usize, &mut self.h_tmp)?;
+                let emb_scale = (hs as f32).sqrt();
+                for v in &mut self.h_tmp {
+                    *v *= emb_scale;
+                }
+                token_id
+            }
+            PrefillRow::Embed(embed) => {
+                self.h_tmp.copy_from_slice(embed);
+                0
+            }
+        };
         unsafe {
             ptr::copy_nonoverlapping(self.h_tmp.as_ptr() as *const u8, self.io_buf.mapped, hs * 4);
         }
@@ -389,7 +403,7 @@ impl Gemma4VulkanSession {
         };
 
         if ple_dim > 0 {
-            m.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
+            m.weights.lookup_row_f32("ple", ple_token_id as usize, &mut self.ple_tok)?;
             let tok_scale = (ple_dim as f32).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
             let active_ple = max_layers * ple_dim;
             for v in &mut self.ple_tok[..active_ple] {
@@ -831,26 +845,36 @@ impl Gemma4VulkanSession {
         Ok(())
     }
 
-    /// High-throughput 32-token batched Vulkan prefill for Gemma 4 using branchless 4x4 `vk_q4_gemm`.
-    /// Runs ONLY the KV-producer layers (`0..first_kv_shared_layer`) across all prefix tokens in chunks
-    /// of up to 32 tokens, then runs the final prompt token through all 42 layers + `lm_head`.
-    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        if tokens.is_empty() {
+    /// High-throughput batched Vulkan prefill for Gemma 4 supporting mixed token and image spans.
+    /// Runs ONLY the KV-producer layers (`0..first_kv_shared_layer`) across all prefix rows in chunks,
+    /// then runs the final prompt row through all layers + `lm_head`.
+    pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        for span in spans {
+            if let PrefillSpan::Image(embeds) = *span {
+                embeds.validate(hs)?;
+            }
+        }
+        let total = spans_len(spans);
+        if total == 0 {
             return Ok(());
         }
-        if tokens.len() <= 2 {
-            for (i, &tok) in tokens.iter().enumerate() {
-                self.forward_token(tok, i + 1 == tokens.len())?;
+        if self.pos.saturating_add(total) > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let (rows, _) = flatten_spans(spans, self.pos as u32, false);
+        if rows.len() <= 2 {
+            for (i, inp) in rows.iter().enumerate() {
+                self.forward_row(inp.row, i + 1 == rows.len())?;
             }
             return Ok(());
         }
 
-        let prefix = &tokens[..tokens.len() - 1];
-        let last_tok = tokens[tokens.len() - 1];
+        let prefix = &rows[..rows.len() - 1];
+        let last_row = rows[rows.len() - 1].row;
         let m = &self.model;
         let cfg = &m.cfg;
         let vk = &m.vk;
-        let hs = cfg.hidden_size;
         let hs_u = hs as u32;
         let inter = cfg.max_intermediate_size();
         let eps = cfg.rms_norm_eps;
@@ -907,14 +931,22 @@ impl Gemma4VulkanSession {
                 }
 
                 for t in 0..b {
-                    let tid = prefix[offset + t] as usize;
                     let hs_sl = &mut h_batch[t * hs..(t + 1) * hs];
-                    m.weights.lookup_row_f32("embed", tid, hs_sl)?;
-                    for v in hs_sl.iter_mut() {
-                        *v *= emb_scale;
-                    }
+                    let ple_tid = match prefix[offset + t].row {
+                        PrefillRow::Token(tid) => {
+                            m.weights.lookup_row_f32("embed", tid as usize, hs_sl)?;
+                            for v in hs_sl.iter_mut() {
+                                *v *= emb_scale;
+                            }
+                            tid as usize
+                        }
+                        PrefillRow::Embed(embed) => {
+                            hs_sl.copy_from_slice(embed);
+                            0
+                        }
+                    };
                     if ple_dim > 0 {
-                        m.weights.lookup_row_f32("ple", tid, &mut self.ple_tok)?;
+                        m.weights.lookup_row_f32("ple", ple_tid, &mut self.ple_tok)?;
                         let dst = &mut ple_batch[t * prod_ple..(t + 1) * prod_ple];
                         for i in 0..prod_ple {
                             dst[i] = self.ple_tok[i] * tok_scale;
@@ -1206,8 +1238,12 @@ impl Gemma4VulkanSession {
         vk.free_buffer(batch_m);
         res?;
 
-        // Run the final prompt token through all 42 layers + final_norm + lm_head
-        self.forward_token(last_tok, true)
+        // Run the final prompt row through all layers + final_norm + lm_head
+        self.forward_row(last_row, true)
+    }
+
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
     }
 
     /// Returns whether speculative verification of `batch_len` tokens can roll back cleanly in O(1)
@@ -1557,6 +1593,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
         out.arch.clear();
         out.arch.push_str("gemma4");
         out.pos = pos;
+        out.rope_delta = 0;
         out.logits.resize(self.logits.len(), 0.0);
         out.logits.copy_from_slice(&self.logits);
 
@@ -2373,6 +2410,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
         let view = VhfTransferView {
             arch: "gemma4",
             pos,
+            rope_delta: 0,
             layers: &layers,
             logits: &self.logits,
         };

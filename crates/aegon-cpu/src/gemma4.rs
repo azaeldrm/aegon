@@ -9,6 +9,7 @@ use aegon_core::handoff::{
 };
 use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::vision::{PrefillRow, PrefillSpan, flatten_spans, spans_len};
 use aegon_core::weights::WeightSource;
 
 #[inline]
@@ -346,10 +347,39 @@ impl Gemma4CpuSession {
         self.pos = 0;
     }
 
+    pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        for span in spans {
+            if let PrefillSpan::Image(embeds) = *span {
+                embeds.validate(hs)?;
+            }
+        }
+        let total = spans_len(spans);
+        if total == 0 {
+            return Ok(());
+        }
+        if self.pos.saturating_add(total) > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let (rows, _) = flatten_spans(spans, self.pos as u32, false);
+        for (i, inp) in rows.iter().enumerate() {
+            self.forward_row(inp.row, i + 1 == rows.len())?;
+        }
+        Ok(())
+    }
+
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+    }
+
     /// Run one token at `self.pos`, advancing `self.pos += 1`.
     /// When `compute_logits == false` (intermediate prefill tokens), layers `>= first_kv_shared_layer`
     /// and `lm_head` are skipped since KV-shared layers never write to KV caches!
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        self.forward_row(PrefillRow::Token(token_id), compute_logits)
+    }
+
+    fn forward_row(&mut self, row: PrefillRow<'_>, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -358,17 +388,26 @@ impl Gemma4CpuSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
 
-        // 1. Token embedding lookup * sqrt(hidden_size)
-        model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
-        let embed_scale = (hs as f32).sqrt();
-        for v in &mut self.h {
-            *v *= embed_scale;
-        }
+        // 1. Token embedding * sqrt(hidden_size), or ready image row as-is.
+        let ple_token_id = match row {
+            PrefillRow::Token(token_id) => {
+                model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
+                let embed_scale = (hs as f32).sqrt();
+                for v in &mut self.h {
+                    *v *= embed_scale;
+                }
+                token_id
+            }
+            PrefillRow::Embed(embed) => {
+                self.h.copy_from_slice(embed);
+                0
+            }
+        };
 
-        // 2. Per-Layer Embeddings (PLE): token lookup + model projection
+        // 2. Per-Layer Embeddings (PLE): token lookup (id 0 for images) + model projection of `self.h`
         let ple_dim = cfg.hidden_size_per_layer_input;
         if ple_dim > 0 {
-            model.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
+            model.weights.lookup_row_f32("ple", ple_token_id as usize, &mut self.ple_tok)?;
             let tok_scale = (ple_dim as f32).sqrt();
             for v in &mut self.ple_tok {
                 *v *= tok_scale;
@@ -786,6 +825,7 @@ impl KvStateHandoff for Gemma4CpuSession {
         out.arch.clear();
         out.arch.push_str("gemma4");
         out.pos = pos;
+        out.rope_delta = 0;
         out.logits.resize(self.logits.len(), 0.0);
         out.logits.copy_from_slice(&self.logits);
 
