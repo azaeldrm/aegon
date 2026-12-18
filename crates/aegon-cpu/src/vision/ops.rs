@@ -453,7 +453,28 @@ unsafe fn gemm_strip_avx2(
     }
 }
 
-fn gemm_strip_scalar(
+/// `acc + a * b`, fused where the target always has it (aarch64), so the loops below vectorize well.
+#[inline(always)]
+fn fmadd(a: f32, b: f32, acc: f32) -> f32 {
+    if cfg!(target_arch = "aarch64") { a.mul_add(b, acc) } else { acc + a * b }
+}
+
+/// Portable tile kernel: `R` rows by `NR` columns in fixed-size arrays, which the compiler turns
+/// into SIMD code (NEON on phones).
+#[inline(always)]
+fn gemm_tile_portable<const R: usize>(a_rows: [&[f32]; R], bp: &[f32], acc: &mut [[f32; NR]; R]) {
+    for (k, b_row) in bp.chunks_exact(NR).enumerate().take(a_rows[0].len()) {
+        let b_row: &[f32; NR] = b_row.try_into().unwrap();
+        for r in 0..R {
+            let av = a_rows[r][k];
+            for j in 0..NR {
+                acc[r][j] = fmadd(av, b_row[j], acc[r][j]);
+            }
+        }
+    }
+}
+
+fn gemm_strip_portable(
     a: &[f32],
     bp: &[f32],
     c_ptr: *mut f32,
@@ -465,23 +486,44 @@ fn gemm_strip_scalar(
     n0: usize,
     nr_valid: usize,
 ) {
-    let mut acc = [0.0f32; NR];
-    for row in 0..m {
-        let a_row = &a[row * k_total + k0..row * k_total + k0 + kc];
-        let c_row = unsafe { std::slice::from_raw_parts_mut(c_ptr.add(row * n_total + n0), nr_valid) };
-        if k0 == 0 {
-            acc = [0.0; NR];
-        } else {
-            acc[..nr_valid].copy_from_slice(c_row);
-        }
-        for k in 0..kc {
-            let av = a_row[k];
-            let b_row = &bp[k * NR..k * NR + NR];
-            for j in 0..nr_valid {
-                acc[j] += av * b_row[j];
+    fn rows<const R: usize>(
+        a: &[f32],
+        bp: &[f32],
+        c_ptr: *mut f32,
+        row0: usize,
+        (k_total, n_total): (usize, usize),
+        (k0, kc): (usize, usize),
+        (n0, nr_valid): (usize, usize),
+    ) {
+        let a_rows: [&[f32]; R] = std::array::from_fn(|r| {
+            let s = (row0 + r) * k_total + k0;
+            &a[s..s + kc]
+        });
+        let mut acc = [[0.0f32; NR]; R];
+        // Threads own disjoint column strips, so only this strip's columns may be touched.
+        let c_row = |r: usize| unsafe {
+            std::slice::from_raw_parts_mut(c_ptr.add((row0 + r) * n_total + n0), nr_valid)
+        };
+        if k0 > 0 {
+            for r in 0..R {
+                acc[r][..nr_valid].copy_from_slice(c_row(r));
             }
         }
-        c_row.copy_from_slice(&acc[..nr_valid]);
+        gemm_tile_portable(a_rows, bp, &mut acc);
+        for r in 0..R {
+            c_row(r).copy_from_slice(&acc[r][..nr_valid]);
+        }
+    }
+
+    let (dims, k, n) = ((k_total, n_total), (k0, kc), (n0, nr_valid));
+    let mut row = 0;
+    while row + 4 <= m {
+        rows::<4>(a, bp, c_ptr, row, dims, k, n);
+        row += 4;
+    }
+    while row < m {
+        rows::<1>(a, bp, c_ptr, row, dims, k, n);
+        row += 1;
     }
 }
 
@@ -492,6 +534,7 @@ struct GemmCtx<'a> {
     out_clamp: Option<(f32, f32)>,
     c_ptr: *mut f32,
     m: usize,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     use_avx2: bool,
 }
 
@@ -534,7 +577,7 @@ fn gemm_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
                 k0 += kc;
                 continue;
             }
-            gemm_strip_scalar(
+            gemm_strip_portable(
                 ctx.a,
                 &bp,
                 ctx.c_ptr,
@@ -684,11 +727,15 @@ fn dot_f32(a: &[f32], b: &[f32], use_avx2: bool) -> f32 {
         return unsafe { dot_f32_avx2(a.as_ptr(), b.as_ptr(), a.len()) };
     }
     let _ = use_avx2;
-    let mut sum = 0.0f32;
-    for i in 0..a.len() {
-        sum += a[i] * b[i];
+    let mut lanes = [0.0f32; 16];
+    let (ca, cb) = (a.chunks_exact(16), b.chunks_exact(16));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for j in 0..16 {
+            lanes[j] = fmadd(x[j], y[j], lanes[j]);
+        }
     }
-    sum
+    ra.iter().zip(rb).fold(lanes.iter().sum(), |s, (&x, &y)| fmadd(x, y, s))
 }
 
 #[inline]
@@ -699,8 +746,8 @@ fn axpy_f32(dst: &mut [f32], src: &[f32], w: f32, use_avx2: bool) {
         return;
     }
     let _ = use_avx2;
-    for i in 0..dst.len() {
-        dst[i] += w * src[i];
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = fmadd(w, s, *d);
     }
 }
 
@@ -905,6 +952,31 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Phones use the portable kernels; check them here even when this machine has AVX2.
+    #[test]
+    fn portable_kernels_match_naive() {
+        let (m, k, n) = (9, 270, 37);
+        let a: Vec<f32> = (0..m * k).map(|i| ((i as f32 * 0.13).sin()) * 0.7).collect();
+        let b: Vec<f32> = (0..n * k).map(|i| ((i as f32 * 0.29).cos()) * 0.5).collect();
+        let mat = WeightMatrix::from_f32(n, k, b.clone());
+        let mut got = vec![0.0f32; m * n];
+        let ctx = GemmCtx { a: &a, b: &mat, bias: None, out_clamp: None, c_ptr: got.as_mut_ptr(), m, use_avx2: false };
+        for tid in 0..2 {
+            gemm_worker(tid, 2, &ctx as *const GemmCtx<'_> as usize);
+        }
+        for r in 0..m {
+            for c in 0..n {
+                let (x, y) = (&a[r * k..(r + 1) * k], &b[c * k..(c + 1) * k]);
+                let want: f32 = x.iter().zip(y).map(|(p, q)| p * q).sum();
+                assert!((got[r * n + c] - want).abs() < 1e-4, "gemm ({r},{c})");
+                assert!((dot_f32(x, y, false) - want).abs() < 1e-4, "dot ({r},{c})");
+            }
+        }
+        let mut d = vec![1.0f32; 21];
+        axpy_f32(&mut d, &a[..21], 0.5, false);
+        assert!(d.iter().zip(&a).all(|(d, s)| (d - (1.0 + 0.5 * s)).abs() < 1e-6));
     }
 
     #[test]
