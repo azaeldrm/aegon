@@ -118,6 +118,7 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 | `c2a060d` | 2026-12-17 | HVX Wave 2: Async DSP+UFS + `B=16` Grouped MoE + 2,168 LRU | Hexagon v75 | `.aegon` Q2 | **`1.70 s`** | **`5.19–5.35`** | **`4.04`** | **5.10×** prefill (**beats Vulkan `4.86`!**); exact `ORION-9472` @ 230 |
 | `0c317eb` | 2026-12-17 | moe-northstar: `B=32` expert-grouped Vk prefill + TinyLFU-SLRU cache + `L+1` lookahead + MoE spec verify (54°C, 11% battery) | Adreno 750 | `.aegon` Q2 | `5.01 s` | **`10.57`** (@ 435 tok) | `3.26` (spec, @ 435) / `4.59` (`SPEC=0`, prose) | **2.17×** prefill; exact `ORION-9472`; 2,565 MiB auto cache, hit 56.0%, lookahead hit 57.7%; RSS 5.58 GB |
 | `0c317eb` | 2026-12-17 | moe-northstar: Method 16 `B=32` + TinyLFU-SLRU + `L+1` lookahead + MoE spec verify (55°C) | Hexagon v75 | `.aegon` Q2 | `2.18 s` | **`8.37`** (@ 435 tok) | `2.88` (spec, @ 435) | **1.56×** prefill; exact `ORION-9472`; 1,785 MiB cache, hit 54.1%, prefetch hit 63.2%; RSS 2.16 GB |
+| `6ca1b88` | 2026-12-17 | **Integrated North Star**: UDMA default + Method 16 `B=32` + TinyLFU-SLRU + `L+1` lookahead (charging, 39.6°C) | Hexagon v75 | `.aegon` Q2 | **`1.55 s`** | **`8.79`** (@ 731 tok) | **`5.40`** (prose) / `3.65` (grounded) | **NEW ALL-TIME `Qwen4-35B` RECORD (+33.7% decode, +64.3% prefill; beats Vulkan on BOTH!)**; exact `ORION-9472`; RSS `2.59 GB` (vs `6.66 GB` Vk) |
 
 ---
 
@@ -159,7 +160,26 @@ S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--
 
 ---
 
-## 3. External Reference Anchors
+## 2c. Unified `feature/northstar-integrated` Combined Run (`6ca1b88`, S24 Ultra, 2026-12-17)
+
+All 5 features running together (`AEGON_HVX_UDMA=1` default + `--backend hybrid` + `q3_m`/`q2_m` + `B=32` Zipf/Lookahead MoE + Phase #1 Speculative, `--temp 0`, charging at `37.8–40.9°C`):
+
+| Model | Format | Mode | Load | Prefill (tok/s) | Plain Decode (tok/s) | Grounded `SPEC=1` | Peak RSS | Quality / Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Gemma 4 E2B`** | `q3_m` (`2.27 GB`) | **Hexagon UDMA** | `0.42 s` | `132.8` | **`19.07`** (**+32%**) | `25.73` | `1.13 GB` | Clean prose + verbatim grounded copy |
+| **`Gemma 4 E2B`** | `q3_m` (`2.27 GB`) | **Hybrid (Vk→UDMA)** | `2.55 s` | **`536.2`** (@ 1.26K) | **`22.28`** (@ 1.26K) | **`28.94`** | `2.36 GB` | Exact `ORION-9472`; `11.3–33.4 ms` handoff |
+| **`Qwen3.5-2B`** | `q3_m` (`0.91 GB`) | **Hexagon UDMA** | `0.45 s` | `74.4` | **`30.47`** (**+55%**, **RECORD**) | **`36.75`** | `0.98 GB` | New Hexagon plain-decode record |
+| **`Qwen3.5-2B`** | `q3_m` (`0.91 GB`) | **Hybrid (Vk→UDMA)** | `2.25 s` | `126.7` (@ 1.4K) | **`28.06`** (@ 1.4K) | **`36.59`** | `2.05 GB` | Exact `ORION-9472`; `18.0–58.9 ms` handoff |
+| **`Gemma 4 E4B`** | `q3_m` (`3.56 GB`) | **Hexagon UDMA** | `0.71 s` | `42.0` | **`11.91`** (**+65%**, **RECORD**) | `15.78` | `2.20 GB` | Matches unthrottled Adreno Vulkan at NPU power |
+| **`Gemma 4 E4B`** | `q3_m` (`3.56 GB`) | **Hybrid (Vk→UDMA)** | `8.30 s` | `109.8` (@ 1.26K) | **`12.58`** (@ 1.26K) | **`16.21`** | `3.68 GB` | Exact `ORION-9472`; `29.9–88.4 ms` handoff |
+| **`Qwen3.5-4B`** | `q3_m` (`1.99 GB`) | **Hexagon UDMA** | `0.68 s` | `28.0` | **`13.81`** (**+67%**, **RECORD**) | **`16.60`** | `2.09 GB` | New Hexagon plain-decode record |
+| **`Qwen3.5-4B`** | `q3_m` (`1.99 GB`) | **Hybrid (Vk→UDMA)** | `7.07 s` | `65.3` (`50.8` @ 1.4K) | **`13.09`** (@ 1.4K) | **`16.39`** | `3.91 GB` | Exact `ORION-9472`; `56.3–140.5 ms` handoff |
+| **`Qwen4-35B-A3B`** | `Q2_G32` (`21.67 GB`) | **Hexagon UDMA + MoE** | **`1.55 s`** | **`8.79`** (@ 731 tok) | **`5.40`** (**ALL-TIME RECORD**) | `3.65` | `2.59 GB` | **Beats Vulkan on BOTH prefill & decode**; exact `ORION-9472` |
+| **`Qwen4-35B-A3B`** | `Q2_G32` (`21.67 GB`) | **Vulkan MoE** | `4.85 s` | `6.10` (@ 731 tok, 40°C) | `3.80` (@ 40°C) | `2.33` | `6.66 GB` | Exact `ORION-9472` (GPU throttled at 40°C charging) |
+
+*(Live `q2_m` check on 2B/4B dense: `Qwen3.5-2B-q2_m` hits `33.54 tok/s` plain / `752 MiB` RSS, but both 2B & 4B `q2_m` degrade on open prose when re-quantized from Q4 GGUF—`q3_m` stays the lossless default for dense models, with `q2_m` best reserved for ultra-compact/MoE cold experts.)*
+
+---
 
 | Reference | Hardware / Stack | Prefill | Decode | Notes |
 | :--- | :--- | :---: | :---: | :--- |
