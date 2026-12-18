@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- The site has its own dark and light themes: stop Dark Reader and forced dark modes from recolouring it. -->
+<meta name="color-scheme" content="dark light">
+<meta name="darkreader-lock">
+<meta name="theme-color" content="#101113">
+<title>Aegon: LLM inference on your phone</title>
+<meta name="description" content="Aegon runs open language models directly on an Android phone, on its NPU and GPU. Get Aegon Chat, see measured speeds, or build on the C API.">
+<meta property="og:title" content="Aegon: LLM inference on your phone">
+<meta property="og:description" content="Aegon runs open language models directly on an Android phone, on its NPU and GPU.">
+<meta property="og:type" content="website">
+<!-- Before first paint: dark unless the reader chose light here earlier. -->
+<style>html{background:#101113}html[data-theme="light"]{background:#F2F1EB}</style>
+<script>
+(function (r) { r.classList.add("js"); try { if (localStorage.getItem("aegon-theme") === "light") r.dataset.theme = "light"; } catch (e) {} })(document.documentElement);
+</script>
+<link rel="icon" type="image/svg+xml" href="assets/mark/favicon-b.svg">
+<link rel="preload" href="assets/fonts/Inter-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="css/site.css">
+<script src="js/site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<!-- Marks and icons, inlined unchanged from assets/mark and assets/icons so they take the theme's text colour. -->
+<svg class="sprite" aria-hidden="true">
+  <symbol id="mark-s" viewBox="0 0 100 100" fill="currentColor"><g><polygon points="46.66,38.62 23.66,31.26 6.66,60.71 23.67,90.15 57.66,90.15 74.66,60.71 57.66,31.26 49.16,45.99 57.66,60.71 49.16,75.43 32.17,75.43 23.66,60.71 32.16,45.99"/><polygon points="33.94,9.85 64.29,25.69 69.57,25.69 72.22,29.32 88.06,29.32 93.34,32.95 92.02,36.25 70.9,36.25 85.41,42.85 84.09,46.81 70.24,47.47 65.62,50.77 69.57,56.71 51.76,56.71 51.76,56.71 46.48,56.38 51.76,53.41 51.76,44.83 46.48,41.86 51.76,38.89 51.76,37.57 33.94,22.39 58.35,29.98"/></g><polygon points="60.99,27.67 69.57,27.67 66.94,31.63" class="sig" fill="#F4D438"/></symbol>
+  <symbol id="lockup" viewBox="0 0 208.2 64" fill="currentColor"><svg x="0" y="0" width="64" height="64" viewBox="0 0 100 100"><g><polygon points="47.97,36.03 24.96,29.53 7.97,58.98 24.97,88.42 58.97,88.42 75.97,58.98 58.97,29.53 51.47,42.52 60.97,58.98 51.47,75.43 32.47,75.43 22.97,58.98 32.46,42.52"/><polygon points="38.1,11.58 65.38,26.46 70.34,26.46 72.2,28.94 84.59,28.94 85.84,30.8 87.08,28.94 88.94,28.94 92.03,32.04 90.8,35.14 87.08,35.14 86.15,38.24 85.22,35.14 79.64,35.14 78.7,37.93 77.78,35.14 70.95,36.07 83.98,42.58 83.36,45.06 70.95,46.3 66.62,49.4 70.34,54.98 53.59,54.98 53.59,54.98 49.26,54.98 53.59,53.74 53.59,50.02 49.26,47.54 53.59,45.06 53.59,41.34 49.26,38.86 53.59,36.38 38.1,22.74 59.8,29.56"/></g><polygon points="63.52,28.07 70.03,28.07 68.17,30.55" class="sig" fill="#F4D438"/></svg>
+<g><path d="M108.6 21.1 L123.65 21.1 L123.65 24.52 L112.44 24.52 L112.44 30.59 L122.6 30.59 L122.6 34.01 L112.44 34.01 L112.44 39.48 L123.65 39.48 L123.65 42.91 L108.6 42.91 Z"/><path d="M149.08 24.86 L148.5 24.14 L147.87 23.49 L147.18 22.89 L146.45 22.37 L145.69 21.92 L144.89 21.55 L144.07 21.26 L143.23 21.06 L142.37 20.93 L141.51 20.9 L140.65 20.94 L139.8 21.08 L138.96 21.29 L138.14 21.59 L137.34 21.97 L136.58 22.43 L135.86 22.96 L135.18 23.56 L134.55 24.23 L133.98 24.96 L133.46 25.74 L133.01 26.56 L132.62 27.43 L132.3 28.34 L132.05 29.27 L131.88 30.23 L131.78 31.2 L131.75 32.17 L131.8 33.14 L131.93 34.11 L132.13 35.06 L132.4 35.98 L132.75 36.87 L133.16 37.73 L133.63 38.54 L134.17 39.3 L134.77 40.01 L135.41 40.65 L136.11 41.23 L136.84 41.74 L137.62 42.17 L138.42 42.52 L139.25 42.79 L140.09 42.98 L140.95 43.08 L141.81 43.1 L142.67 43.03 L143.52 42.88 L144.36 42.65 L145.17 42.33 L145.96 41.93 L146.71 41.46 L147.42 40.91 L148.09 40.29 L148.71 39.61 L149.27 38.88 L149.78 38.08 L150.22 37.25 L150.59 36.37 L150.89 35.45 L151.12 34.52 L151.28 33.56 L151.37 32.59 L151.37 31.61 L147.54 31.74 L147.53 32.4 L147.48 33.05 L147.38 33.7 L147.24 34.33 L147.06 34.95 L146.83 35.54 L146.56 36.11 L146.26 36.64 L145.91 37.14 L145.54 37.6 L145.13 38.01 L144.7 38.38 L144.24 38.7 L143.76 38.97 L143.26 39.19 L142.76 39.34 L142.24 39.45 L141.71 39.49 L141.19 39.48 L140.67 39.41 L140.15 39.28 L139.65 39.1 L139.16 38.86 L138.69 38.57 L138.24 38.23 L137.82 37.84 L137.43 37.41 L137.06 36.93 L136.74 36.42 L136.45 35.87 L136.2 35.29 L135.99 34.69 L135.82 34.06 L135.7 33.42 L135.62 32.77 L135.59 32.11 L135.61 31.46 L135.67 30.8 L135.77 30.16 L135.92 29.53 L136.12 28.92 L136.36 28.33 L136.63 27.77 L136.95 27.24 L137.3 26.76 L137.68 26.31 L138.09 25.9 L138.53 25.54 L139 25.23 L139.48 24.98 L139.98 24.77 L140.49 24.63 L141.01 24.54 L141.53 24.5 L142.06 24.53 L142.58 24.61 L143.09 24.75 L143.59 24.95 L144.07 25.2 L144.54 25.5 L144.98 25.85 L145.4 26.25 L145.79 26.7 L146.14 27.18 Z"/><path d="M142.44 31.35 L151.38 31.35 L151.38 34.78 L147.54 34.78 L147.54 34.77 L142.44 34.77 Z"/><path d="M187.86 42.91 L187.86 21.1 L191.7 21.1 L191.7 42.91 Z"/><path d="M202.34 42.91 L202.34 21.1 L206.18 21.1 L206.18 42.91 Z"/><path d="M187.86 21.1 L191.92 21.1 L206.18 42.91 L202.12 42.91 Z"/><path fill-rule="evenodd" d="M80 42.91 L88.43 21.1 L92.07 21.1 L100.5 42.91 L96.38 42.91 L93.94 36.58 L86.56 36.58 L84.12 42.91 Z M87.88 33.16 L92.62 33.16 L90.25 24.06 Z"/><path fill-rule="evenodd" d="M179.76 32 L179.74 31.27 L179.68 30.55 L179.57 29.83 L179.42 29.13 L179.22 28.43 L178.99 27.75 L178.72 27.09 L178.4 26.45 L178.05 25.83 L177.67 25.24 L177.25 24.68 L176.79 24.15 L176.31 23.65 L175.79 23.19 L175.26 22.77 L174.69 22.38 L174.11 22.04 L173.5 21.74 L172.88 21.48 L172.25 21.27 L171.6 21.11 L170.94 20.99 L170.28 20.92 L169.62 20.9 L168.96 20.92 L168.3 20.99 L167.64 21.11 L167 21.27 L166.36 21.48 L165.74 21.74 L165.14 22.04 L164.55 22.38 L163.99 22.77 L163.45 23.19 L162.93 23.65 L162.45 24.15 L162 24.68 L161.58 25.24 L161.19 25.83 L160.84 26.45 L160.53 27.09 L160.25 27.75 L160.02 28.43 L159.82 29.13 L159.67 29.83 L159.57 30.55 L159.5 31.27 L159.48 32 L159.5 32.73 L159.57 33.45 L159.67 34.17 L159.82 34.87 L160.02 35.57 L160.25 36.25 L160.53 36.91 L160.84 37.55 L161.19 38.17 L161.58 38.76 L162 39.32 L162.45 39.85 L162.93 40.35 L163.45 40.81 L163.99 41.23 L164.55 41.62 L165.14 41.96 L165.74 42.26 L166.36 42.52 L167 42.73 L167.64 42.89 L168.3 43.01 L168.96 43.08 L169.62 43.1 L170.28 43.08 L170.94 43.01 L171.6 42.89 L172.25 42.73 L172.88 42.52 L173.5 42.26 L174.11 41.96 L174.69 41.62 L175.26 41.23 L175.79 40.81 L176.31 40.35 L176.79 39.85 L177.25 39.32 L177.67 38.76 L178.05 38.17 L178.4 37.55 L178.72 36.91 L178.99 36.25 L179.22 35.57 L179.42 34.87 L179.57 34.17 L179.68 33.45 L179.74 32.73 Z M175.92 32 L175.91 31.51 L175.87 31.02 L175.8 30.54 L175.71 30.06 L175.59 29.59 L175.44 29.13 L175.27 28.68 L175.08 28.25 L174.86 27.84 L174.62 27.44 L174.36 27.06 L174.08 26.7 L173.78 26.36 L173.46 26.05 L173.12 25.77 L172.77 25.51 L172.41 25.28 L172.03 25.08 L171.65 24.9 L171.25 24.76 L170.85 24.65 L170.44 24.57 L170.03 24.52 L169.62 24.5 L169.21 24.52 L168.8 24.57 L168.39 24.65 L167.99 24.76 L167.6 24.9 L167.21 25.08 L166.83 25.28 L166.47 25.51 L166.12 25.77 L165.78 26.05 L165.47 26.36 L165.17 26.7 L164.88 27.06 L164.62 27.44 L164.38 27.84 L164.16 28.25 L163.97 28.68 L163.8 29.13 L163.65 29.59 L163.53 30.06 L163.44 30.54 L163.37 31.02 L163.33 31.51 L163.32 32 L163.33 32.49 L163.37 32.98 L163.44 33.46 L163.53 33.94 L163.65 34.41 L163.8 34.87 L163.97 35.32 L164.16 35.75 L164.38 36.16 L164.62 36.56 L164.88 36.94 L165.17 37.3 L165.47 37.64 L165.78 37.95 L166.12 38.23 L166.47 38.49 L166.83 38.72 L167.21 38.92 L167.6 39.1 L167.99 39.24 L168.39 39.35 L168.8 39.43 L169.21 39.48 L169.62 39.5 L170.03 39.48 L170.44 39.43 L170.85 39.35 L171.25 39.24 L171.65 39.1 L172.03 38.92 L172.41 38.72 L172.77 38.49 L173.12 38.23 L173.46 37.95 L173.78 37.64 L174.08 37.3 L174.36 36.94 L174.62 36.56 L174.86 36.16 L175.08 35.75 L175.27 35.32 L175.44 34.87 L175.59 34.41 L175.71 33.94 L175.8 33.46 L175.87 32.98 L175.91 32.49 Z"/></g></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M12 3.5 V15 M6.5 11.8 L12 15 L17.5 11.8 M4 15.5 V20 H20 V15.5"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M12 3 L19.79 7.5 19.79 16.5 12 21 4.21 16.5 4.21 7.5 Z"/><path d="M12 3 V21 L4.21 16.5 V7.5 Z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-backend-hexagon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M12 3 L19.79 7.5 19.79 16.5 12 21 4.21 16.5 4.21 7.5 Z"/><path d="M12 8.5 L15.03 10.25 15.03 13.75 12 15.5 8.97 13.75 8.97 10.25 Z"/><path d="M12 8.5 L12 3 M15.03 13.75 L19.79 16.5 M8.97 13.75 L4.21 16.5"/></symbol>
+  <symbol id="i-backend-vulkan" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M4.5 6 H19.5 L21 7.5 V16.5 L19.5 18 H4.5 L3 16.5 V7.5 Z M3 20 H8"/><path d="M10 8.7 L12.86 10.35 12.86 13.65 10 15.3 7.14 13.65 7.14 10.35 Z"/><path d="M16 9.5 V14.5"/></symbol>
+  <symbol id="i-backend-hybrid" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M8.75 5.8 L14.12 8.9 14.12 15.1 8.75 18.2 3.38 15.1 3.38 8.9 Z"/><path d="M15.25 5.8 L20.62 8.9 20.62 15.1 15.25 18.2 9.88 15.1 9.88 8.9 Z"/></symbol>
+  <symbol id="i-backend-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M8 6.5 H16 L17.5 8 V16 L16 17.5 H8 L6.5 16 V8 Z M9.5 3.5 V6.5 M9.5 17.5 V20.5 M3.5 9.5 H6.5 M17.5 9.5 H20.5 M14.5 3.5 V6.5 M14.5 17.5 V20.5 M3.5 14.5 H6.5 M17.5 14.5 H20.5"/><path d="M10.5 9.75 H13.5 L14.25 10.5 V13.5 L13.5 14.25 H10.5 L9.75 13.5 V10.5 Z"/></symbol>
+  <symbol id="i-speed" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M3 17.5 L7.5 9.7 H16.5 L21 17.5 M12 17.5 L15.5 11.5"/><path d="M13.7 17.5 L12.85 18.97 11.15 18.97 10.3 17.5 11.15 16.03 12.85 16.03 Z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M9.5 8 H19 L20.5 9.5 V19 L19 20.5 H9.5 L8 19 V9.5 Z"/><path d="M5 15.5 L3.5 14 V5 L5 3.5 H14 L15.5 5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="miter" stroke-linecap="butt"><path d="M4.5 12.5 L9.5 17.5 L19.5 6.5"/></symbol>
+</svg>
+
+<div class="top ticks">
+  <div class="col">
+    <header class="head">
+      <a class="brand" href="./"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</a>
+      <nav class="nav" aria-label="Main">
+        <a href="#app">App</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#how">How it works</a>
+        <a href="#developers">Developers</a>
+      </nav>
+      <button class="toggle" type="button" aria-label="Switch to light theme"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-theme"/></svg></button>
+    </header>
+    <div class="hero">
+      <p class="eyebrow">zero-SDK · on-device</p>
+      <h1>Bare-metal LLM inference on your phone.</h1>
+      <p>Aegon is an engine that runs open language models directly on an Android phone, using its AI processor and graphics chip. Aegon Chat is its app.</p>
+      <div class="ctas">
+        <a class="btn p" data-release-link href="downloads/aegon-chat-0.1.0.apk" download><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-download"/></svg>Download for Android</a>
+        <a class="btn" href="#benchmarks">See the benchmarks</a>
+      </div>
+      <p class="small muted">Version <span data-release="version">0.1.0</span> · <span data-release="size">7.6 MB</span> · Android 12+</p>
+      <dl class="stats">
+        <div><dt>tok/s writing<br>Qwen3.5-2B</dt><dd class="on">30.47</dd></div>
+        <div><dt>tok/s reading<br>Gemma 4 E2B</dt><dd>536.2</dd></div>
+        <div><dt>tok/s writing<br>Qwen4-35B-A3B</dt><dd>5.40</dd></div>
+      </dl>
+      <p class="fine muted">tok/s is tokens per second. A token is a word or a piece of one. Measured on a Samsung S24 Ultra; <a href="#benchmarks">conditions below</a>.</p>
+    </div>
+  </div>
+</div>
+
+<main id="main">
+  <section id="app">
+    <div class="col">
+      <div class="intro">
+        <h2>Aegon Chat</h2>
+        <div>
+          <p class="lede">A chat app whose model lives on your phone. There is no account and no server. The app goes online only to download a model; what you type and what it answers stay on the device.</p>
+        </div>
+      </div>
+      <ol class="shots">
+        <li>
+          <div class="txt"><span class="n">1</span><h3>Pick a model</h3><p>Browse shows what fits in your phone’s memory, with the download size and the size it ends up.</p></div>
+          <div class="screen">
+            <img class="d-only" src="assets/app/browse-dark.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
+            <img class="l-only" src="assets/app/browse-light.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
+          </div>
+        </li>
+        <li>
+          <div class="txt"><span class="n">2</span><h3>Let it get ready</h3><p>One progress bar covers both stages: Downloading, then Optimizing for device. You can pause it.</p></div>
+          <div class="screen">
+            <img class="d-only" src="assets/app/models-optimizing-dark.webp" width="640" height="1388" loading="lazy" alt="A Qwen3.5-2B card at 77 percent: Downloading is done and Optimizing for device is running.">
+            <img class="l-only" src="assets/app/models-optimizing-light.webp" width="640" height="1388" loading="lazy" alt="A Qwen3.5-2B card at 77 percent: Downloading is done and Optimizing for device is running.">
+          </div>
+        </li>
+        <li>
+          <div class="txt"><span class="n">3</span><h3>Chat</h3><p>Each answer shows how fast it was written and which processor wrote it.</p></div>
+          <div class="screen end">
+            <img class="d-only" src="assets/app/chat-done-dark.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
+            <img class="l-only" src="assets/app/chat-done-light.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
+          </div>
+        </li>
+      </ol>
+      <p class="note" style="margin-top:28px">Screens from the app, with sample data.</p>
+    </div>
+  </section>
+
+  <section id="benchmarks">
+    <div class="col">
+      <div class="intro">
+        <h2>Measured on one phone</h2>
+        <div>
+          <p class="lede">Every number here comes from a Samsung S24 Ultra with a Snapdragon 8 Gen 3 chip.</p>
+          <p class="muted">A model does two jobs. It reads your prompt, then it writes the answer one token at a time. Reading speed decides how long you wait for the first word; writing speed is what you see on screen. Hexagon runs both on the NPU, the phone’s AI processor. Hybrid reads on the GPU and writes on the NPU.</p>
+        </div>
+      </div>
+      <table class="tbl">
+        <caption><strong>Speed by model</strong>Reads and writes are in tok/s. Higher is better. Memory is the peak while running.</caption>
+        <thead><tr><th scope="col">Mode</th><th scope="col">Load</th><th scope="col">Memory</th><th scope="col">Reads</th><th scope="col">Writes</th><td class="b" aria-hidden="true"></td></tr></thead>
+        <tbody>
+          <tr class="grp"><th colspan="6" scope="rowgroup">Gemma 4 E2B<span>2.27 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.42 s</td><td>1.13 GB</td><td>132.8</td><td class="w">19.07</td><td class="b" aria-hidden="true"><i style="--v:19.07"></i></td></tr>
+          <tr><th scope="row">Hybrid</th><td>2.55 s</td><td>2.36 GB</td><td>536.2</td><td class="w">22.28</td><td class="b" aria-hidden="true"><i style="--v:22.28"></i></td></tr>
+        </tbody>
+        <tbody>
+          <tr class="grp"><th colspan="6" scope="rowgroup">Gemma 4 E4B<span>3.56 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.71 s</td><td>2.20 GB</td><td>42.0</td><td class="w">11.91</td><td class="b" aria-hidden="true"><i style="--v:11.91"></i></td></tr>
+          <tr><th scope="row">Hybrid</th><td>8.30 s</td><td>3.68 GB</td><td>109.8</td><td class="w">12.58</td><td class="b" aria-hidden="true"><i style="--v:12.58"></i></td></tr>
+        </tbody>
+        <tbody>
+          <tr class="grp"><th colspan="6" scope="rowgroup">Qwen3.5-2B<span>0.91 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.45 s</td><td>0.98 GB</td><td>74.4</td><td class="w">30.47</td><td class="b" aria-hidden="true"><i style="--v:30.47"></i></td></tr>
+          <tr><th scope="row">Hybrid</th><td>2.25 s</td><td>2.05 GB</td><td>126.7</td><td class="w">28.06</td><td class="b" aria-hidden="true"><i style="--v:28.06"></i></td></tr>
+        </tbody>
+        <tbody>
+          <tr class="grp"><th colspan="6" scope="rowgroup">Qwen3.5-4B<span>1.99 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.68 s</td><td>2.09 GB</td><td>28.0</td><td class="w">13.81</td><td class="b" aria-hidden="true"><i style="--v:13.81"></i></td></tr>
+          <tr><th scope="row">Hybrid</th><td>7.07 s</td><td>3.91 GB</td><td>50.8</td><td class="w">13.09</td><td class="b" aria-hidden="true"><i style="--v:13.09"></i></td></tr>
+        </tbody>
+        <tbody>
+          <tr class="grp"><th colspan="6" scope="rowgroup">Qwen4-35B-A3B<span>21.67 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>1.55 s</td><td>2.59 GB</td><td>8.79</td><td class="w">5.40</td><td class="b" aria-hidden="true"><i style="--v:5.40"></i></td></tr>
+        </tbody>
+      </table>
+      <p class="note">One combined run on 17 December 2026 (commit 6ca1b88), phone charging at 37.8–40.9 °C, ordinary writing without speculative decoding. The Gemma and Qwen3.5 models use the q3_m profile. Hybrid rows are for prompts of about 1,260 tokens (Gemma) and 1,400 tokens (Qwen3.5).</p>
+
+      <dl class="rows">
+        <div>
+          <dt>Qwen4-35B-A3B is slow, and it runs</dt>
+          <dd>The model is 21.67 GB, more than the phone’s 12 GB of memory. Aegon streams it from storage and keeps the parts it uses most in RAM, so it peaks at 2.59 GB. It writes 5.40 tok/s. It runs in the engine today and is not in the app’s Browse list.</dd>
+        </div>
+      </dl>
+
+      <table class="tbl spec">
+        <caption><strong>When the answer repeats the prompt</strong>Copying out of a note or a document, Aegon guesses several tokens ahead and checks them in one pass. This is speculative decoding. A wrong guess is thrown away, so the text stays the same. Writing speed in tok/s, before and after these checks moved to user DMA, the faster memory path described under <a href="#how">How it works</a>.</caption>
+        <thead><tr><th scope="col">Mode</th><th scope="col">Before</th><th scope="col">Now</th><th scope="col">Gain</th></tr></thead>
+        <tbody>
+          <tr class="grp"><th colspan="4" scope="rowgroup">Gemma 4 E2B</th></tr>
+          <tr><th scope="row">Hexagon</th><td>17.48</td><td class="w">20.43</td><td>+17%</td></tr>
+          <tr><th scope="row">Hybrid</th><td>18.79</td><td class="w">20.41</td><td>+9%</td></tr>
+        </tbody>
+        <tbody>
+          <tr class="grp"><th colspan="4" scope="rowgroup">Gemma 4 E4B</th></tr>
+          <tr><th scope="row">Hexagon</th><td>12.47</td><td class="w">14.46</td><td>+16%</td></tr>
+          <tr><th scope="row">Hybrid</th><td>12.57</td><td class="w">14.86</td><td>+18%</td></tr>
+        </tbody>
+        <tbody>
+          <tr class="grp"><th colspan="4" scope="rowgroup">Qwen3.5-2B</th></tr>
+          <tr><th scope="row">Hexagon</th><td>26.71</td><td class="w">32.48</td><td>+22%</td></tr>
+          <tr><th scope="row">Hybrid</th><td>27.80</td><td class="w">33.41</td><td>+20%</td></tr>
+        </tbody>
+        <tbody>
+          <tr class="grp"><th colspan="4" scope="rowgroup">Qwen3.5-4B</th></tr>
+          <tr><th scope="row">Hexagon</th><td>14.45</td><td class="w">17.83</td><td>+23%</td></tr>
+          <tr><th scope="row">Hybrid</th><td>14.40</td><td class="w">17.98</td><td>+25%</td></tr>
+        </tbody>
+      </table>
+      <p class="note">Measured on 18 December 2026 (commit c50d14a, before: 1d04725), on battery at 33.3–42.3 °C, q3_m profile, with a prompt of about 610 tokens that the answer copies from. Mean of two runs. Ordinary prose showed no measured gain. The conditions differ from the first table, so the two can’t be compared.</p>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="col">
+      <div class="intro">
+        <h2>How it works</h2>
+        <div>
+          <p class="lede">Aegon talks to the phone’s processors itself. The engine is written in Rust, with its own C code for the NPU and its own compute shaders for the GPU.</p>
+          <p class="muted">“Zero-SDK” means no vendor SDK anywhere in it: the NPU code is built with the standard open-source LLVM compiler, not Qualcomm’s tools.</p>
+        </div>
+      </div>
+      <ol class="hand" aria-label="Hybrid, from prompt to answer">
+        <li><div class="st">Reads the prompt<b>GPU 536.2 tok/s</b></div><span class="ar"></span></li>
+        <li><div class="st mid">Hands over its state<b>11.3–33.4 ms</b></div><span class="ar"></span></li>
+        <li><div class="st live">Writes the answer<b>NPU 22.28 tok/s</b></div></li>
+      </ol>
+      <p class="note">Hybrid with Gemma 4 E2B, from the same run as the first table.</p>
+      <dl class="rows">
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg>Hexagon NPU</dt><dd>The AI processor in Snapdragon chips. Its user DMA engine copies model weights from main memory straight into the NPU’s fast on-chip memory, while the NPU works on the previous block.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models it reads a long prompt faster than the NPU does.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg>Hybrid</dt><dd>Uses each for what it does best: the GPU reads, the NPU writes. It takes longer to load and needs more memory, because both hold the model.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg>CPU fallback</dt><dd>The default setting, Auto, tries the NPU first, then the GPU, then the CPU. The CPU is the slowest of the three.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg>Speculative decoding</dt><dd>On by default. It drafts from text already in the conversation, so it needs no second model. When the guesses keep missing, it stops guessing for a while.</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section id="profiles">
+    <div class="col">
+      <div class="intro">
+        <h2>Three sizes for each model</h2>
+        <div>
+          <p class="lede">Optimizing rewrites a model with fewer bits per weight, so it takes less space and memory. A profile sets how far that goes.</p>
+          <p class="muted">q4 is the most accurate: it stores the main weights in 4 bits. q3_m, the app’s default, stores the feed-forward weights of the middle layers in 3 bits. q3_s does the same for the attention weights of those layers too.</p>
+        </div>
+      </div>
+      <table class="tbl prof">
+        <caption><strong>Size on the phone, in GB</strong>A dash means we have no measured size yet.</caption>
+        <thead><tr><th scope="col">Model</th><th scope="col">Download</th><th scope="col">q4</th><th scope="col">q3_m</th><th scope="col">q3_s</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">Gemma 4 E2B</th><td>3.11</td><td>2.43</td><td class="w">2.27</td><td class="none">–</td></tr>
+          <tr><th scope="row">Gemma 4 E4B</th><td>4.98</td><td>3.92</td><td class="w">3.56</td><td>3.50</td></tr>
+          <tr><th scope="row">Qwen3.5-2B</th><td>1.28</td><td>1.00</td><td class="w">0.91</td><td class="none">–</td></tr>
+          <tr><th scope="row">Qwen3.5-4B</th><td>2.74</td><td class="none">–</td><td class="w">1.99</td><td class="none">–</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="developers">
+    <div class="col">
+      <div class="intro">
+        <h2>For developers</h2>
+        <div>
+          <p class="lede">The engine is one shared library, <code>libaegon.so</code>, with a small C API in <code>aegon.h</code>. Load a <code>.aegon</code> file, open a session, and get tokens through a callback.</p>
+          <p class="muted">These steps start from the Aegon source on a Linux x64 machine, with Rust’s <code>aarch64-linux-android</code> target and Android NDK 27 installed. Set the NDK linker path in <code>.cargo/config.toml</code> first. To make a <code>.aegon</code> file from a downloaded model, call <code>aegon_pack_file()</code>.</p>
+        </div>
+      </div>
+      <div class="codes">
+        <div class="stack">
+          <div class="code">
+            <h3>Build</h3>
+            <p>Fetches LLVM, then builds the library, the NPU code and the command-line tool.</p>
+            <div class="box"><pre tabindex="0" aria-label="Build"><code>./scripts/setup-toolchain.sh
+./scripts/build-android.sh /tmp/aegon-android-dist</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+          </div>
+          <div class="code">
+            <h3>Run on a phone</h3>
+            <p>Put your model file in the same folder first. Keep “qwen” in a Qwen model’s file name: the tool picks the chat format from it.</p>
+            <div class="box"><pre tabindex="0" aria-label="Run on a phone"><code>cd /tmp/aegon-android-dist
+adb shell mkdir -p /data/local/tmp/aegon
+adb push aegon-cli libaegon_dsp_skel.so /data/local/tmp/aegon/
+adb push qwen3.5-2b.aegon /data/local/tmp/aegon/
+adb shell "cd /data/local/tmp/aegon &amp;&amp; ./aegon-cli \
+  qwen3.5-2b.aegon 'What is an NPU?' --backend hybrid --stats"</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+          </div>
+        </div>
+        <div class="code">
+            <h3>Call it from C</h3>
+            <p>Loads a model and prints the answer as it is written.</p>
+            <div class="box"><pre tabindex="0" aria-label="Call it from C"><code>#include &lt;stdio.h&gt;
+#include &lt;string.h&gt;
+#include "aegon.h"
+
+static int on_token(int32_t id, const char *text, size_t len,
+                    void *user) {
+    (void)id; (void)user;
+    fwrite(text, 1, len, stdout);
+    return 0; /* non-zero stops early */
+}
+
+int main(void) {
+    const char *prompt =
+        "&lt;|im_start|&gt;user\nWhat is an NPU?&lt;|im_end|&gt;\n"
+        "&lt;|im_start|&gt;assistant\n";
+    aegon_engine_opts_t engine_opts = {
+        .backend = AEGON_BACKEND_AUTO, /* NPU, GPU, then CPU */
+        .dsp_lib_dir = "/data/local/tmp/aegon",
+    };
+    aegon_session_opts_t session_opts = {
+        .max_context_len = 4096,
+    };
+    aegon_engine_t *engine = NULL;
+    aegon_model_t *model = NULL;
+    aegon_session_t *session = NULL;
+
+    int ok =
+        aegon_engine_create(&amp;engine_opts, &amp;engine) == AEGON_OK &amp;&amp;
+        aegon_model_load(engine, "qwen3.5-2b.aegon",
+                         &amp;model) == AEGON_OK &amp;&amp;
+        aegon_session_create(model, &amp;session_opts,
+                             &amp;session) == AEGON_OK &amp;&amp;
+        aegon_generate(session, prompt, strlen(prompt), 256,
+                       on_token, NULL) == AEGON_OK;
+    if (!ok) fprintf(stderr, "aegon: %s\n", aegon_last_error());
+
+    if (session) aegon_session_destroy(session);
+    if (model) aegon_model_free(model);
+    if (engine) aegon_engine_destroy(engine);
+    return ok ? 0 : 1;
+}</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
+          </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="download">
+    <div class="col">
+      <h2>Get Aegon Chat</h2>
+      <div class="rel">
+        <div>
+          <div class="card ticks">
+            <div class="t"><span class="wm"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</span><span>release <span data-release="version">0.1.0</span></span></div>
+            <div class="v">on-device decode</div>
+            <div class="n"><b>30.47</b><span>tok/s<br>Qwen3.5-2B</span></div>
+            <div class="s"><span>Hexagon NPU · udma</span><span>Snapdragon 8 Gen 3</span></div>
+          </div>
+        </div>
+        <div>
+          <dl class="facts">
+            <div><dt>Version</dt><dd data-release="version">0.1.0</dd></div>
+            <div><dt>Size</dt><dd><span data-release="size">7.6 MB</span> (<span data-release="bytes">7,606,310</span> bytes)</dd></div>
+            <div><dt>Needs</dt><dd>Android 12 or later, 64-bit Arm (arm64)</dd></div>
+            <div><dt>SHA-256</dt><dd class="sha" data-release="sha256">0745c2e59115c2c0378197128cf14598b047b20cb1f0f07634403574423f3e88</dd></div>
+          </dl>
+          <a class="btn p" data-release-link href="downloads/aegon-chat-0.1.0.apk" download><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-download"/></svg>Download for Android</a>
+          <p class="note">The file is an APK, so Android asks you to allow the install. Models download separately, from inside the app. All speeds on this page are from an S24 Ultra; other phones will differ.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="col">
+    <svg class="lock" viewBox="0 0 208.2 64" role="img" aria-label="Aegon"><use href="#lockup"/></svg>
+    <p>On-device LLM inference for Android. This site sets no cookies and loads nothing from other sites.</p>
+  </div>
+</footer>
+</body>
+</html>
