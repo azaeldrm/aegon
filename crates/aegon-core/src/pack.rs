@@ -17,13 +17,14 @@ use crate::format::{AegonWriter, ArchId, DType};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::json::{JsonValue, parse_json};
 use crate::quant::{
-    bf16_to_f32, f16_to_f32, fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes,
+    bf16_to_f32, f16_to_f32, f32_to_f16, fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes,
     q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
     q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
     quantize_row_packed_q4_g32, quantize_row_q2_g32, quantize_row_q2_g32_mse, quantize_row_q2_g64,
     quantize_row_q3_g32, quantize_row_q4_g32, quantize_row_q4_g32_mse,
 };
 use crate::tokenizer::AegonTokenizer;
+use crate::vision_model::{VisionArch, VisionConfig, VisionWeights};
 use crate::weights::{TensorView, WeightSource};
 
 /// Default Hadamard block size for `--profile q2_m` (B=64, `had_log2 = 6`).
@@ -284,6 +285,8 @@ pub struct PackStats {
     pub q2_g32_bytes: u64,
     pub q2_g64_tensors: usize,
     pub q2_g64_bytes: u64,
+    pub f16_tensors: usize,
+    pub f16_bytes: u64,
     pub f32_tensors: usize,
     pub f32_bytes: u64,
     pub rotated_tensors: usize,
@@ -361,6 +364,14 @@ impl PackStats {
             mb(q4_total_b),
             q4_total_b
         );
+        if self.f16_tensors > 0 {
+            eprintln!(
+                "  F16:                 {:>4} tensors, {:>8.2} MB ({} bytes)",
+                self.f16_tensors,
+                mb(self.f16_bytes),
+                self.f16_bytes
+            );
+        }
         eprintln!(
             "  F32:                 {:>4} tensors, {:>8.2} MB ({} bytes)",
             self.f32_tensors,
@@ -504,8 +515,27 @@ pub fn pack_file(
     opts: &PackOptions,
     progress: &mut dyn FnMut(PackProgress) -> bool,
 ) -> Result<PackSummary, PackError> {
+    pack_file_with_vision(input, None, output, opts, progress)
+}
+
+/// Stream-pack a text model and optional `mmproj` vision encoder GGUF into a single `.aegon` v1 archive.
+///
+/// When `vision` is `None`, the output is byte-identical to [`pack_file`]. When `vision` is `Some`,
+/// the vision file is opened and checked against the text model before any output bytes are written.
+pub fn pack_file_with_vision(
+    input: &Path,
+    vision: Option<&Path>,
+    output: &Path,
+    opts: &PackOptions,
+    progress: &mut dyn FnMut(PackProgress) -> bool,
+) -> Result<PackSummary, PackError> {
     if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
         return Err(PackError::InvalidArg("input and output paths must not be empty".into()));
+    }
+    if let Some(vp) = vision {
+        if vp.as_os_str().is_empty() {
+            return Err(PackError::InvalidArg("vision path must not be empty".into()));
+        }
     }
     let eff_had = opts.effective_had_log2();
     if !matches!(eff_had, 0 | 6 | 7) {
@@ -515,19 +545,235 @@ pub fn pack_file(
     }
     let meta = std::fs::metadata(input)
         .map_err(|e| PackError::Io(format!("stat {}: {e}", input.display())))?;
+    let vision_weights = match vision {
+        Some(vp) => Some(open_vision_weights(vp)?),
+        None => None,
+    };
     let mut tracker = ProgressTracker::new(progress);
     tracker.emit("Opening model", 0.0)?;
 
     if meta.is_file() {
-        pack_from_gguf(input, output, opts, &mut tracker)
+        pack_from_gguf(input, vision_weights.as_ref(), output, opts, &mut tracker)
     } else if meta.is_dir() {
-        pack_from_safetensors_dir(input, output, opts, &mut tracker)
+        pack_from_safetensors_dir(input, vision_weights.as_ref(), output, opts, &mut tracker)
     } else {
         Err(PackError::InvalidArg(format!(
             "input path is neither a file nor a directory: {}",
             input.display()
         )))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Vision encoder packing helpers
+// ---------------------------------------------------------------------------
+
+struct PlannedVisionTensor {
+    name: String,
+    shape: Vec<u64>,
+    out_dtype: DType,
+    convert_f32_to_f16: bool,
+    out_bytes: u64,
+}
+
+fn open_vision_weights(path: &Path) -> Result<VisionWeights, PackError> {
+    VisionWeights::open_gguf(path).map_err(|e| {
+        if e.starts_with("open ") || e.starts_with("stat ") || e.starts_with("mmap failed:") {
+            PackError::Io(e)
+        } else {
+            PackError::Format(e)
+        }
+    })
+}
+
+fn validate_vision_compat(
+    text_arch: ModelArch,
+    hidden_size: usize,
+    vw: &VisionWeights,
+) -> Result<(), PackError> {
+    let expected = match text_arch {
+        ModelArch::Gemma4 => VisionArch::Gemma4,
+        ModelArch::Qwen35 => VisionArch::Qwen35,
+        ModelArch::Qwen4Moe => {
+            return Err(PackError::Format(
+                "vision encoder packing is only supported for Gemma 4 and Qwen3.5 text models".into(),
+            ));
+        }
+    };
+    if vw.cfg.arch != expected {
+        return Err(PackError::Format(format!(
+            "vision architecture {:?} does not match text architecture {:?}",
+            vw.cfg.arch, text_arch
+        )));
+    }
+    if vw.cfg.out_dim != hidden_size {
+        return Err(PackError::Format(format!(
+            "vision out_dim {} does not match text hidden_size {hidden_size}",
+            vw.cfg.out_dim
+        )));
+    }
+    Ok(())
+}
+
+/// True if every F32 value in `raw_f32` is finite and converts to F16 with max error < 1e-3 * max_abs.
+fn can_downcast_f32_to_f16(raw_f32: &[u8]) -> bool {
+    if raw_f32.is_empty() || raw_f32.len() % 4 != 0 {
+        return false;
+    }
+    let mut max_abs = 0.0f32;
+    let mut max_err = 0.0f32;
+    for ch in raw_f32.chunks_exact(4) {
+        let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        if !v.is_finite() {
+            return false;
+        }
+        let r = f16_to_f32(f32_to_f16(v));
+        if !r.is_finite() {
+            return false;
+        }
+        let a = v.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+        let err = (v - r).abs();
+        if err > max_err {
+            max_err = err;
+        }
+    }
+    max_abs > 0.0 && max_err < 1e-3 * max_abs
+}
+
+fn plan_vision_tensors(vw: &VisionWeights) -> Result<(Vec<PlannedVisionTensor>, u64), PackError> {
+    let names = vw.tensor_names();
+    let mut plan = Vec::with_capacity(names.len());
+    let mut total_bytes = 0u64;
+    for name in names {
+        if name.len() > 63 {
+            return Err(PackError::Format(format!(
+                "vision tensor name '{name}' exceeds 63-byte .aegon limit"
+            )));
+        }
+        let dims = vw.dims(&name).map_err(PackError::Format)?;
+        if dims.is_empty() || dims.len() > 4 {
+            return Err(PackError::Format(format!(
+                "vision tensor '{name}' has unsupported rank {}",
+                dims.len()
+            )));
+        }
+        let (raw, is_f16) = vw.raw(&name).map_err(PackError::Format)?;
+        let (out_dtype, convert_f32_to_f16, out_bytes) = if is_f16 {
+            (DType::F16, false, raw.len() as u64)
+        } else if name == "v.position_embd.weight" && can_downcast_f32_to_f16(raw) {
+            (DType::F16, true, (raw.len() / 2) as u64)
+        } else {
+            (DType::F32, false, raw.len() as u64)
+        };
+        total_bytes = total_bytes.saturating_add(out_bytes);
+        plan.push(PlannedVisionTensor {
+            name,
+            shape: dims.into_iter().map(|d| d as u64).collect(),
+            out_dtype,
+            convert_f32_to_f16,
+            out_bytes,
+        });
+    }
+    Ok((plan, total_bytes))
+}
+
+fn embed_vision_config_json(
+    cfg_bytes: &[u8],
+    vision_cfg: &VisionConfig,
+) -> Result<Vec<u8>, PackError> {
+    let trimmed_end = cfg_bytes
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .ok_or_else(|| PackError::Format("text model config JSON is empty".into()))?;
+    if cfg_bytes[trimmed_end] != b'}' {
+        return Err(PackError::Format(
+            "text model config JSON does not end with '}'".into(),
+        ));
+    }
+    let prefix = &cfg_bytes[..trimmed_end];
+    let has_entries = prefix
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace())
+        .map(|i| prefix[i] != b'{')
+        .unwrap_or(false);
+    let vision_json = vision_cfg.to_json();
+    let mut out = Vec::with_capacity(trimmed_end + vision_json.len() + 16);
+    out.extend_from_slice(prefix);
+    if has_entries {
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"vision\":");
+    out.extend_from_slice(vision_json.as_bytes());
+    out.push(b'}');
+    Ok(out)
+}
+
+fn pack_vision_tensors(
+    vw: &VisionWeights,
+    plan: &[PlannedVisionTensor],
+    verbose: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<(), PackError> {
+    const CHUNK_BYTES: usize = 4 * 1024 * 1024;
+    let mut f16_buf: Vec<u8> = Vec::new();
+    let total_tensors = plan.len();
+
+    for (idx, item) in plan.iter().enumerate() {
+        let stage = format!("Packing vision ({}/{})", idx + 1, total_tensors);
+        let (raw, _is_f16) = vw.raw(&item.name).map_err(PackError::Format)?;
+        let tidx = writer
+            .begin_streaming_tensor(&item.name, item.out_dtype, &item.shape)
+            .map_err(PackError::Io)?;
+
+        if item.convert_f32_to_f16 {
+            let in_chunk = CHUNK_BYTES * 2;
+            if f16_buf.len() < CHUNK_BYTES {
+                f16_buf.resize(CHUNK_BYTES, 0);
+            }
+            for src_chunk in raw.chunks(in_chunk) {
+                let mut off = 0usize;
+                for c in src_chunk.chunks_exact(4) {
+                    let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                    let h = f32_to_f16(v).to_le_bytes();
+                    f16_buf[off] = h[0];
+                    f16_buf[off + 1] = h[1];
+                    off += 2;
+                }
+                writer
+                    .write_tensor_chunk(tidx, &f16_buf[..off])
+                    .map_err(PackError::Io)?;
+                tracker.advance(off as u64, stage.clone())?;
+            }
+        } else {
+            for src_chunk in raw.chunks(CHUNK_BYTES) {
+                writer
+                    .write_tensor_chunk(tidx, src_chunk)
+                    .map_err(PackError::Io)?;
+                tracker.advance(src_chunk.len() as u64, stage.clone())?;
+            }
+        }
+
+        match item.out_dtype {
+            DType::F16 => {
+                stats.f16_tensors += 1;
+                stats.f16_bytes += item.out_bytes;
+            }
+            DType::F32 => {
+                stats.f32_tensors += 1;
+                stats.f32_bytes += item.out_bytes;
+            }
+            _ => {}
+        }
+    }
+    if verbose {
+        eprintln!("  Packed {total_tensors} vision tensors");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1890,6 +2136,7 @@ fn est_st_trunk(
 
 fn pack_from_gguf(
     gguf_path: &Path,
+    vision: Option<&VisionWeights>,
     out_path: &Path,
     opts: &PackOptions,
     tracker: &mut ProgressTracker<'_>,
@@ -1935,6 +2182,13 @@ fn pack_from_gguf(
     match arch {
         ModelArch::Gemma4 => {
             let cfg = w.load_gemma4_config().map_err(PackError::Format)?;
+            let vision_plan = match vision {
+                Some(vw) => {
+                    validate_vision_compat(ModelArch::Gemma4, cfg.hidden_size, vw)?;
+                    Some(plan_vision_tensors(vw)?)
+                }
+                None => None,
+            };
             let mut est_total = est_gguf_rowpacked(&w, "embed");
             if cfg.hidden_size_per_layer_input > 0 {
                 est_total += est_gguf_rowpacked(&w, "ple");
@@ -1963,10 +2217,16 @@ fn pack_from_gguf(
                     est_total += est_gguf_q4(&w, &format!("{p}.ple_proj"));
                 }
             }
+            if let Some((_, vision_bytes)) = &vision_plan {
+                est_total = est_total.saturating_add(*vision_bytes);
+            }
             tracker.set_total(est_total);
             tracker.emit("Preparing Gemma 4 archive", 0.02)?;
 
-            let cfg_bytes = cfg.to_json_bytes();
+            let cfg_bytes = match vision {
+                Some(vw) => embed_vision_config_json(&cfg.to_json_bytes(), &vw.cfg)?,
+                None => cfg.to_json_bytes(),
+            };
             let mut writer = AegonWriter::create(&tmp_path, ArchId::Gemma4Text, &cfg_bytes, &tok_bin)
                 .map_err(PackError::Io)?;
             pack_gguf_q4_rowpacked_streaming(&w, "embed", verbose, &mut writer, &mut stats, tracker)?;
@@ -2064,11 +2324,21 @@ fn pack_from_gguf(
                     );
                 }
             }
+            if let (Some(vw), Some((plan, _))) = (vision, vision_plan.as_ref()) {
+                pack_vision_tensors(vw, plan, verbose, &mut writer, &mut stats, tracker)?;
+            }
             tracker.emit("Finalizing archive", 0.99)?;
             writer.finish().map_err(PackError::Io)?;
         }
         ModelArch::Qwen35 => {
             let cfg = w.load_qwen35_config().map_err(PackError::Format)?;
+            let vision_plan = match vision {
+                Some(vw) => {
+                    validate_vision_compat(ModelArch::Qwen35, cfg.hidden_size, vw)?;
+                    Some(plan_vision_tensors(vw)?)
+                }
+                None => None,
+            };
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
             if !cfg.tie_word_embeddings {
                 est_total += est_gguf_q4(&w, "output.weight");
@@ -2089,10 +2359,16 @@ fn pack_from_gguf(
                 est_total += est_gguf_trunk(&w, &format!("{p}.ffn_up.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
                 est_total += est_gguf_trunk(&w, &format!("{p}.ffn_down.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
             }
+            if let Some((_, vision_bytes)) = &vision_plan {
+                est_total = est_total.saturating_add(*vision_bytes);
+            }
             tracker.set_total(est_total);
             tracker.emit("Preparing Qwen3.5 archive", 0.02)?;
 
-            let cfg_bytes = cfg.to_json_bytes();
+            let cfg_bytes = match vision {
+                Some(vw) => embed_vision_config_json(&cfg.to_json_bytes(), &vw.cfg)?,
+                None => cfg.to_json_bytes(),
+            };
             let mut writer = AegonWriter::create(&tmp_path, ArchId::QwenDense, &cfg_bytes, &tok_bin)
                 .map_err(PackError::Io)?;
             pack_gguf_q4_rowpacked_streaming(
@@ -2194,11 +2470,17 @@ fn pack_from_gguf(
                     );
                 }
             }
+            if let (Some(vw), Some((plan, _))) = (vision, vision_plan.as_ref()) {
+                pack_vision_tensors(vw, plan, verbose, &mut writer, &mut stats, tracker)?;
+            }
             tracker.emit("Finalizing archive", 0.99)?;
             writer.finish().map_err(PackError::Io)?;
         }
         ModelArch::Qwen4Moe => {
             let cfg = w.load_qwen4_moe_config().map_err(PackError::Format)?;
+            if let Some(vw) = vision {
+                validate_vision_compat(ModelArch::Qwen4Moe, cfg.hidden_size, vw)?;
+            }
             let hs = cfg.hidden_size;
             let moe_inter = cfg.moe_intermediate_size;
             let sh_inter = cfg.shared_expert_intermediate_size;
@@ -2602,6 +2884,7 @@ fn pack_from_gguf(
 
 fn pack_from_safetensors_dir(
     model_dir: &Path,
+    vision: Option<&VisionWeights>,
     out_path: &Path,
     opts: &PackOptions,
     tracker: &mut ProgressTracker<'_>,
@@ -2613,9 +2896,20 @@ fn pack_from_safetensors_dir(
     let verbose = opts.verbose_stderr;
     let mut stats = PackStats::default();
 
-    let cfg_bytes = std::fs::read(model_dir.join("config.json"))
+    let raw_cfg_bytes = std::fs::read(model_dir.join("config.json"))
         .map_err(|e| PackError::Io(format!("read config.json: {e}")))?;
-    let cfg = Gemma4Config::from_json_bytes(&cfg_bytes).map_err(PackError::Format)?;
+    let cfg = Gemma4Config::from_json_bytes(&raw_cfg_bytes).map_err(PackError::Format)?;
+    let vision_plan = match vision {
+        Some(vw) => {
+            validate_vision_compat(ModelArch::Gemma4, cfg.hidden_size, vw)?;
+            Some(plan_vision_tensors(vw)?)
+        }
+        None => None,
+    };
+    let cfg_bytes = match vision {
+        Some(vw) => embed_vision_config_json(&raw_cfg_bytes, &vw.cfg)?,
+        None => raw_cfg_bytes,
+    };
     if verbose {
         eprintln!(
             "Loaded Gemma4 config (profile={}, mse_q4={}, had_block={}): layers={} hidden={} inter={} heads={}/{} head_dim={}/{} kv_shared={} ple_dim={}",
@@ -2680,6 +2974,9 @@ fn pack_from_safetensors_dir(
             est_total += est_st_q4(&map, &format!("{pfx}.per_layer_input_gate.weight"));
             est_total += est_st_q4(&map, &format!("{pfx}.per_layer_projection.weight"));
         }
+    }
+    if let Some((_, vision_bytes)) = &vision_plan {
+        est_total = est_total.saturating_add(*vision_bytes);
     }
     tracker.set_total(est_total);
     tracker.emit("Preparing Gemma 4 archive", 0.02)?;
@@ -2841,6 +3138,10 @@ fn pack_from_safetensors_dir(
                 t0.elapsed().as_secs_f64()
             );
         }
+    }
+
+    if let (Some(vw), Some((plan, _))) = (vision, vision_plan.as_ref()) {
+        pack_vision_tensors(vw, plan, verbose, &mut writer, &mut stats, tracker)?;
     }
 
     tracker.emit("Finalizing archive", 0.99)?;
@@ -3029,6 +3330,13 @@ mod tests {
             self.kvs.push((k.to_string(), b));
         }
 
+        fn kv_f32(&mut self, k: &str, v: f32) {
+            let mut b = Vec::new();
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+            self.kvs.push((k.to_string(), b));
+        }
+
         fn kv_str_array(&mut self, k: &str, vals: &[&str]) {
             let mut b = Vec::new();
             b.extend_from_slice(&9u32.to_le_bytes());
@@ -3070,6 +3378,24 @@ mod tests {
                 data.extend_from_slice(&v.to_le_bytes());
             }
             self.tensors.push((name.to_string(), dims.to_vec(), 0u32, data));
+        }
+
+        fn add_f32_tensor_vals(&mut self, name: &str, dims: &[u64], vals: &[f32]) {
+            let mut data = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            self.tensors.push((name.to_string(), dims.to_vec(), 0u32, data));
+        }
+
+        fn add_f16_tensor(&mut self, name: &str, dims: &[u64], seed: u32) {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let mut data = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let v = (((i as u32).wrapping_add(seed) as f32) * 0.17).cos() * 0.5;
+                data.extend_from_slice(&f32_to_f16(v).to_le_bytes());
+            }
+            self.tensors.push((name.to_string(), dims.to_vec(), 1u32, data));
         }
 
         fn write_to(&self, path: &Path) {
@@ -3464,5 +3790,266 @@ mod tests {
 
         let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_file(&gguf);
+    }
+
+    fn build_tiny_vision_gguf(
+        path: &Path,
+        projector: &str,
+        out_dim: u32,
+        pos_overflow: bool,
+        include_audio: bool,
+    ) {
+        let mut b = TestGgufBuilder::new();
+        b.kv_str("general.architecture", "clip");
+        if projector == "gemma4v" {
+            b.kv_str("clip.vision.projector_type", projector);
+        } else {
+            b.kv_str("clip.projector_type", projector);
+        }
+        b.kv_u32("clip.vision.embedding_length", 64);
+        b.kv_u32("clip.vision.feed_forward_length", 128);
+        b.kv_u32("clip.vision.block_count", 2);
+        b.kv_u32("clip.vision.attention.head_count", 4);
+        b.kv_u32("clip.vision.patch_size", 16);
+        b.kv_u32("clip.vision.projection_dim", out_dim);
+        b.kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6);
+
+        if include_audio {
+            b.add_f32_tensor("a.blk.0.ln1.weight", &[64], 1);
+            b.add_f16_tensor("mm.a.input_projection.weight", &[64, out_dim as u64], 2);
+        }
+        b.add_f16_tensor("mm.input_projection.weight", &[64, out_dim as u64], 10);
+        b.add_f32_tensor("v.blk.0.ln1.weight", &[64], 11);
+        b.add_f16_tensor("v.blk.0.attn_q.weight", &[64, 64], 12);
+        b.add_f16_tensor("v.patch_embd.weight", &[16, 16, 3, 64], 13);
+        let pos_dims: &[u64] = if projector == "gemma4v" { &[64, 8, 2] } else { &[64, 16] };
+        if pos_overflow {
+            let n: usize = pos_dims.iter().map(|&d| d as usize).product();
+            let mut vals = vec![1.0f32; n];
+            vals[0] = 100_000.0; // overflows f16 max (65504)
+            b.add_f32_tensor_vals("v.position_embd.weight", pos_dims, &vals);
+        } else {
+            b.add_f32_tensor("v.position_embd.weight", pos_dims, 14);
+        }
+        b.write_to(path);
+    }
+
+    #[test]
+    fn pack_file_with_vision_roundtrip_gemma4_and_qwen35() {
+        let gemma_txt = test_tmp_file("vis_rt_gemma_txt.gguf");
+        let gemma_vis = test_tmp_file("vis_rt_gemma_vis.gguf");
+        let gemma_vis_ovf = test_tmp_file("vis_rt_gemma_vis_ovf.gguf");
+        let gemma_out = test_tmp_file("vis_rt_gemma.aegon");
+        let gemma_out_ovf = test_tmp_file("vis_rt_gemma_ovf.aegon");
+        let gemma_out_txt = test_tmp_file("vis_rt_gemma_txt.aegon");
+
+        build_tiny_gemma4_gguf(&gemma_txt);
+        build_tiny_vision_gguf(&gemma_vis, "gemma4v", 512, false, true);
+        build_tiny_vision_gguf(&gemma_vis_ovf, "gemma4v", 512, true, false);
+
+        // Text-only pack has no vision block.
+        pack_file(&gemma_txt, &gemma_out_txt, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        let ws_txt = WeightSource::open(&gemma_out_txt).unwrap();
+        assert!(VisionWeights::from_model(&ws_txt).unwrap().is_none());
+
+        // Gemma 4 + Gemma vision round-trip (position_embd downcast to F16, audio excluded).
+        let mut events = Vec::new();
+        let summary = pack_file_with_vision(
+            &gemma_txt,
+            Some(&gemma_vis),
+            &gemma_out,
+            &PackOptions::new(PackProfile::Q4),
+            &mut |p| {
+                events.push(p);
+                true
+            },
+        )
+        .unwrap();
+        assert_progress_monotonic_to_one(&events);
+        assert!(events.iter().any(|e| e.stage.starts_with("Packing vision")));
+        assert!(summary.stats.f16_tensors >= 4);
+
+        let src_vw = VisionWeights::open_gguf(&gemma_vis).unwrap();
+        let ws = WeightSource::open(&gemma_out).unwrap();
+        let _ = ws.load_gemma4_config().unwrap();
+        let packed_vw = VisionWeights::from_model(&ws).unwrap().expect("embedded vision");
+        assert_eq!(packed_vw.cfg, src_vw.cfg);
+        assert_eq!(packed_vw.tensor_names(), src_vw.tensor_names());
+        assert!(!packed_vw.has_tensor("a.blk.0.ln1.weight"));
+        assert!(!packed_vw.has_tensor("mm.a.input_projection.weight"));
+        for name in src_vw.tensor_names() {
+            assert_eq!(packed_vw.dims(&name).unwrap(), src_vw.dims(&name).unwrap(), "{name}");
+            if name == "v.position_embd.weight" {
+                let (_, is_f16) = packed_vw.raw(&name).unwrap();
+                assert!(is_f16, "position_embd should downcast to F16");
+                let src_vals = src_vw.tensor_f32(&name).unwrap();
+                let dst_vals = packed_vw.tensor_f32(&name).unwrap();
+                assert_eq!(src_vals.len(), dst_vals.len());
+                let max_abs = src_vals.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+                let max_err = src_vals
+                    .iter()
+                    .zip(dst_vals.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(max_err < 1e-3 * max_abs);
+            } else {
+                assert_eq!(packed_vw.raw(&name).unwrap(), src_vw.raw(&name).unwrap(), "{name}");
+            }
+        }
+
+        // Overflowing v.position_embd.weight stays F32 byte-for-byte.
+        pack_file_with_vision(
+            &gemma_txt,
+            Some(&gemma_vis_ovf),
+            &gemma_out_ovf,
+            &PackOptions::new(PackProfile::Q4),
+            &mut |_| true,
+        )
+        .unwrap();
+        let src_ovf = VisionWeights::open_gguf(&gemma_vis_ovf).unwrap();
+        let ws_ovf = WeightSource::open(&gemma_out_ovf).unwrap();
+        let packed_ovf = VisionWeights::from_model(&ws_ovf).unwrap().unwrap();
+        let (bytes, is_f16) = packed_ovf.raw("v.position_embd.weight").unwrap();
+        assert!(!is_f16, "overflowing position_embd must remain F32");
+        assert_eq!(bytes, src_ovf.raw("v.position_embd.weight").unwrap().0);
+
+        // Qwen3.5 + Qwen vision round-trip.
+        let qwen_txt = test_tmp_file("vis_rt_qwen_txt.gguf");
+        let qwen_vis = test_tmp_file("vis_rt_qwen_vis.gguf");
+        let qwen_out = test_tmp_file("vis_rt_qwen.aegon");
+        build_tiny_qwen35_gguf(&qwen_txt);
+        build_tiny_vision_gguf(&qwen_vis, "qwen3vl_merger", 512, false, false);
+
+        let mut q_events = Vec::new();
+        pack_file_with_vision(
+            &qwen_txt,
+            Some(&qwen_vis),
+            &qwen_out,
+            &PackOptions::new(PackProfile::Q4),
+            &mut |p| {
+                q_events.push(p);
+                true
+            },
+        )
+        .unwrap();
+        assert_progress_monotonic_to_one(&q_events);
+
+        let src_qvw = VisionWeights::open_gguf(&qwen_vis).unwrap();
+        let qws = WeightSource::open(&qwen_out).unwrap();
+        let _ = qws.load_qwen35_config().unwrap();
+        let packed_qvw = VisionWeights::from_model(&qws).unwrap().expect("embedded qwen vision");
+        assert_eq!(packed_qvw.cfg, src_qvw.cfg);
+        assert_eq!(packed_qvw.tensor_names(), src_qvw.tensor_names());
+        for name in src_qvw.tensor_names() {
+            assert_eq!(packed_qvw.dims(&name).unwrap(), src_qvw.dims(&name).unwrap());
+            if name == "v.position_embd.weight" {
+                assert!(packed_qvw.raw(&name).unwrap().1);
+            } else {
+                assert_eq!(packed_qvw.raw(&name).unwrap(), src_qvw.raw(&name).unwrap());
+            }
+        }
+
+        for p in [
+            gemma_txt,
+            gemma_vis,
+            gemma_vis_ovf,
+            gemma_out,
+            gemma_out_ovf,
+            gemma_out_txt,
+            qwen_txt,
+            qwen_vis,
+            qwen_out,
+        ] {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    #[test]
+    fn pack_file_with_vision_rejects_mismatches_before_writing() {
+        let gemma_txt = test_tmp_file("vis_err_gemma_txt.gguf");
+        let qwen_txt = test_tmp_file("vis_err_qwen_txt.gguf");
+        let moe_txt = test_tmp_file("vis_err_moe_txt.gguf");
+        let gemma_vis_512 = test_tmp_file("vis_err_gemma_512.gguf");
+        let gemma_vis_256 = test_tmp_file("vis_err_gemma_256.gguf");
+        let qwen_vis_512 = test_tmp_file("vis_err_qwen_512.gguf");
+        let out = test_tmp_file("vis_err_out.aegon");
+
+        build_tiny_gemma4_gguf(&gemma_txt);
+        build_tiny_qwen35_gguf(&qwen_txt);
+        build_tiny_qwen4_moe_gguf(&moe_txt);
+        build_tiny_vision_gguf(&gemma_vis_512, "gemma4v", 512, false, false);
+        build_tiny_vision_gguf(&gemma_vis_256, "gemma4v", 256, false, false);
+        build_tiny_vision_gguf(&qwen_vis_512, "qwen3vl_merger", 512, false, false);
+
+        for (txt, vis) in [
+            (&gemma_txt, &qwen_vis_512),
+            (&qwen_txt, &gemma_vis_512),
+            (&gemma_txt, &gemma_vis_256),
+            (&moe_txt, &qwen_vis_512),
+        ] {
+            let err = pack_file_with_vision(
+                txt,
+                Some(vis),
+                &out,
+                &PackOptions::new(PackProfile::Q4),
+                &mut |_| true,
+            )
+            .unwrap_err();
+            assert!(matches!(err, PackError::Format(_)), "expected Format error, got {err:?}");
+            assert!(!out.exists());
+            assert!(!tmp_path_for(&out).exists());
+        }
+
+        let missing = test_tmp_file("does_not_exist_mmproj.gguf");
+        let err = pack_file_with_vision(
+            &gemma_txt,
+            Some(&missing),
+            &out,
+            &PackOptions::new(PackProfile::Q4),
+            &mut |_| true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, PackError::Io(_)), "expected Io error, got {err:?}");
+        assert!(!out.exists());
+        assert!(!tmp_path_for(&out).exists());
+
+        for p in [gemma_txt, qwen_txt, moe_txt, gemma_vis_512, gemma_vis_256, qwen_vis_512, out] {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    #[test]
+    fn pack_file_with_vision_cancel_during_vision_deletes_tmp() {
+        let gemma_txt = test_tmp_file("vis_cancel_txt.gguf");
+        let gemma_vis = test_tmp_file("vis_cancel_vis.gguf");
+        let out = test_tmp_file("vis_cancel_out.aegon");
+        let tmp = tmp_path_for(&out);
+
+        build_tiny_gemma4_gguf(&gemma_txt);
+        build_tiny_vision_gguf(&gemma_vis, "gemma4v", 512, false, false);
+
+        let mut saw_vision = false;
+        let err = pack_file_with_vision(
+            &gemma_txt,
+            Some(&gemma_vis),
+            &out,
+            &PackOptions::new(PackProfile::Q4),
+            &mut |p| {
+                if p.stage.starts_with("Packing vision") {
+                    saw_vision = true;
+                    return false;
+                }
+                true
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(err, PackError::Cancelled);
+        assert!(saw_vision, "expected cancellation during vision stage");
+        assert!(!out.exists());
+        assert!(!tmp.exists(), ".tmp must be deleted when cancelled during vision packing");
+
+        let _ = std::fs::remove_file(&gemma_txt);
+        let _ = std::fs::remove_file(&gemma_vis);
     }
 }

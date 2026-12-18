@@ -1,11 +1,11 @@
 //! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer & packer CLI.
-//! Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] <hf_model_dir | model.gguf> <output.aegon>
+//! Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>
 
 use std::path::PathBuf;
 
-use aegon_core::pack::{PackOptions, PackProfile, pack_file};
+use aegon_core::pack::{PackOptions, PackProfile, pack_file_with_vision};
 
-const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] <hf_model_dir | model.gguf> <output.aegon>";
+const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>";
 
 fn parse_cli_profile(val: &str) -> Result<PackProfile, String> {
     match val {
@@ -16,11 +16,12 @@ fn parse_cli_profile(val: &str) -> Result<PackProfile, String> {
     }
 }
 
-fn parse_cli() -> Result<(PathBuf, PathBuf, PackOptions), String> {
+fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut profile = PackProfile::Q4;
     let mut explicit_mse = false;
     let mut explicit_moe_g64 = false;
+    let mut mmproj: Option<PathBuf> = None;
     let mut positional: Vec<String> = Vec::new();
     let mut i = 0usize;
     while i < args.len() {
@@ -33,6 +34,17 @@ fn parse_cli() -> Result<(PathBuf, PathBuf, PackOptions), String> {
             profile = parse_cli_profile(&args[i])?;
         } else if let Some(val) = a.strip_prefix("--profile=") {
             profile = parse_cli_profile(val)?;
+        } else if a == "--mmproj" {
+            i += 1;
+            if i >= args.len() || args[i].is_empty() {
+                return Err("--mmproj requires a path to a vision GGUF".into());
+            }
+            mmproj = Some(PathBuf::from(&args[i]));
+        } else if let Some(val) = a.strip_prefix("--mmproj=") {
+            if val.is_empty() {
+                return Err("--mmproj requires a path to a vision GGUF".into());
+            }
+            mmproj = Some(PathBuf::from(val));
         } else if a == "--moe-g64" {
             explicit_moe_g64 = true;
         } else if a == "--mse" {
@@ -56,17 +68,17 @@ fn parse_cli() -> Result<(PathBuf, PathBuf, PackOptions), String> {
         had_log2: 0,
         verbose_stderr: true,
     };
-    Ok((PathBuf::from(&positional[0]), PathBuf::from(&positional[1]), opts))
+    Ok((PathBuf::from(&positional[0]), mmproj, PathBuf::from(&positional[1]), opts))
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (src_path, out_path, opts) = match parse_cli() {
+    let (src_path, mmproj, out_path, opts) = match parse_cli() {
         Ok(v) => v,
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(1);
         }
     };
-    pack_file(&src_path, &out_path, &opts, &mut |_| true)?;
+    pack_file_with_vision(&src_path, mmproj.as_deref(), &out_path, &opts, &mut |_| true)?;
     Ok(())
 }
