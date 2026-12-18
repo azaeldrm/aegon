@@ -12,18 +12,33 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::config::{Gemma4Config, ModelArch};
+use crate::config::{Gemma4Config, LayerType, ModelArch};
 use crate::format::{AegonWriter, ArchId, DType};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::json::{JsonValue, parse_json};
 use crate::quant::{
-    bf16_to_f32, f16_to_f32, q2_g32_scales_offset, q2_g32_total_bytes, q3_g32_hi1_offset,
-    q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
-    q4_row_stride_bytes, quantize_row_packed_q4_g32, quantize_row_q2_g32, quantize_row_q3_g32,
-    quantize_row_q4_g32, quantize_row_q4_g32_mse,
+    bf16_to_f32, f16_to_f32, fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes,
+    q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
+    q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes,
+    quantize_row_packed_q4_g32, quantize_row_q2_g32, quantize_row_q2_g32_mse, quantize_row_q2_g64,
+    quantize_row_q3_g32, quantize_row_q4_g32, quantize_row_q4_g32_mse,
 };
 use crate::tokenizer::AegonTokenizer;
 use crate::weights::{TensorView, WeightSource};
+
+/// Default Hadamard block size for `--profile q2_m` (B=64, `had_log2 = 6`).
+pub const DEFAULT_HADAMARD_BLOCK: usize = 64;
+
+/// Parse a CLI `--hadamard-block` value (`"64"` or `"128"`) into its `log2(block_size)` (`6` or `7`).
+pub fn parse_hadamard_block(val: &str) -> Result<u32, String> {
+    match val {
+        "64" => Ok(6),
+        "128" => Ok(7),
+        other => Err(format!(
+            "invalid --hadamard-block '{other}' (expected 64 or 128)"
+        )),
+    }
+}
 
 /// Quantization profile for packing trunk linear projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +52,30 @@ pub enum PackProfile {
     /// projections with `cols >= 512 && cols % 512 == 0` at Q3_G32, keeping Layer 0, final 2 layers,
     /// PLE, embed/lm_head at Q4_G32.
     Q3S,
+    /// Sub-3-bit QuaRot Hadamard + mixed-precision (~2.35-2.50 bpw trunk):
+    /// - First & last 2 layers (`l == 0 || l + 2 >= num_layers`): rotated MSE `Q3_G32` (3.50 bpw)
+    /// - Middle Full-Attention projections (`q/k/v/o`): rotated MSE `Q3_G32` (3.50 bpw)
+    /// - Middle Sliding-Attention / DeltaNet & MLP projections: rotated MSE `Q2_G64` (2.25 bpw)
+    /// - MoE routed experts (`exps_q2g32`): rotated MSE `Q2_G32` (2.50 bpw)
+    /// - Embeddings, lm_head, norms, routers, PLE, HC: unchanged from `q3_m` (never rotated).
+    Q2M,
+}
+
+/// Logical category of a trunk projection used by [`PackProfile::trunk_quant`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrunkKind {
+    FullAttn,
+    SlidingOrDeltaNet,
+    Mlp,
+}
+
+/// Target quantized matrix format chosen for a trunk projection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixQuant {
+    Q4G32,
+    Q3G32,
+    Q2G32,
+    Q2G64,
 }
 
 impl PackProfile {
@@ -45,8 +84,9 @@ impl PackProfile {
             "q4" => Ok(Self::Q4),
             "q3_m" => Ok(Self::Q3M),
             "q3_s" => Ok(Self::Q3S),
+            "q2_m" => Ok(Self::Q2M),
             other => Err(format!(
-                "unknown --profile '{other}' (expected q4, q3_m, or q3_s)"
+                "unknown --profile '{other}' (expected q4, q3_m, q3_s, or q2_m)"
             )),
         }
     }
@@ -56,12 +96,18 @@ impl PackProfile {
             Self::Q4 => "q4",
             Self::Q3M => "q3_m",
             Self::Q3S => "q3_s",
+            Self::Q2M => "q2_m",
         }
     }
 
     #[inline]
     pub fn is_middle_layer(layer: usize, num_layers: usize) -> bool {
         layer >= 1 && layer + 2 < num_layers
+    }
+
+    #[inline]
+    pub fn is_edge_layer_q2m(layer: usize, num_layers: usize) -> bool {
+        layer == 0 || layer + 2 >= num_layers
     }
 
     #[inline]
@@ -78,14 +124,77 @@ impl PackProfile {
     pub fn eligible_q3_cols(cols: usize) -> bool {
         cols >= 512 && cols % 512 == 0
     }
+
+    /// Choose target quantization format for a trunk matrix `(layer, num_layers, kind, cols)`.
+    #[inline]
+    pub fn trunk_quant(
+        self,
+        layer: usize,
+        num_layers: usize,
+        kind: TrunkKind,
+        cols: usize,
+    ) -> MatrixQuant {
+        match self {
+            Self::Q4 => MatrixQuant::Q4G32,
+            Self::Q3M => {
+                if kind == TrunkKind::Mlp
+                    && Self::is_middle_layer(layer, num_layers)
+                    && Self::eligible_q3_cols(cols)
+                {
+                    MatrixQuant::Q3G32
+                } else {
+                    MatrixQuant::Q4G32
+                }
+            }
+            Self::Q3S => {
+                if Self::is_middle_layer(layer, num_layers) && Self::eligible_q3_cols(cols) {
+                    MatrixQuant::Q3G32
+                } else {
+                    MatrixQuant::Q4G32
+                }
+            }
+            Self::Q2M => {
+                if Self::is_edge_layer_q2m(layer, num_layers) || kind == TrunkKind::FullAttn {
+                    if Self::eligible_q3_cols(cols) {
+                        MatrixQuant::Q3G32
+                    } else {
+                        MatrixQuant::Q4G32
+                    }
+                } else if cols >= 64 && cols % 64 == 0 {
+                    MatrixQuant::Q2G64
+                } else if cols >= 32 && cols % 32 == 0 {
+                    MatrixQuant::Q2G32
+                } else {
+                    MatrixQuant::Q4G32
+                }
+            }
+        }
+    }
+
+    /// Returns `had_log2` (`6` for B=64, `7` for B=128) for a trunk input group whose members have
+    /// column widths `group_cols`, or `0` if not rotated.
+    #[inline]
+    pub fn trunk_group_had_log2(self, had_log2: u32, group_cols: &[usize]) -> u32 {
+        if self != Self::Q2M || had_log2 == 0 {
+            return 0;
+        }
+        let block = 1usize << had_log2;
+        if group_cols.iter().all(|&c| c > 0 && c % block == 0) {
+            had_log2
+        } else {
+            0
+        }
+    }
 }
 
 /// Options controlling `pack_file`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackOptions {
     pub profile: PackProfile,
-    /// Force MSE-optimal clipping on Q4_G32 tensors (also enabled automatically for `Q3M` and `Q3S`).
+    /// Force MSE-optimal clipping on Q4_G32 tensors (also enabled automatically for non-`Q4` profiles).
     pub mse_q4: bool,
+    /// Hadamard rotation `log2(block_size)` used when `profile == PackProfile::Q2M` (`6` for B=64, `7` for B=128, `0` to disable).
+    pub had_log2: u32,
     /// Print CLI-style progress lines to stderr (false by default for library / C ABI callers).
     pub verbose_stderr: bool,
 }
@@ -101,6 +210,7 @@ impl PackOptions {
         Self {
             profile,
             mse_q4: profile != PackProfile::Q4,
+            had_log2: DEFAULT_HADAMARD_BLOCK.trailing_zeros(),
             verbose_stderr: false,
         }
     }
@@ -108,6 +218,15 @@ impl PackOptions {
     #[inline]
     pub fn effective_mse_q4(&self) -> bool {
         self.mse_q4 || self.profile != PackProfile::Q4
+    }
+
+    #[inline]
+    pub fn effective_had_log2(&self) -> u32 {
+        if self.profile == PackProfile::Q2M {
+            self.had_log2
+        } else {
+            0
+        }
     }
 }
 
@@ -157,22 +276,63 @@ pub struct PackStats {
     pub q4_soa_bytes: u64,
     pub q4_row_tensors: usize,
     pub q4_row_bytes: u64,
-    pub q2_tensors: usize,
-    pub q2_bytes: u64,
+    pub q2_g32_tensors: usize,
+    pub q2_g32_bytes: u64,
+    pub q2_g64_tensors: usize,
+    pub q2_g64_bytes: u64,
     pub f32_tensors: usize,
     pub f32_bytes: u64,
+    pub rotated_tensors: usize,
+    pub trunk_elems: u64,
+    pub trunk_bytes: u64,
 }
 
 impl PackStats {
-    pub fn print(&self, profile: PackProfile, use_mse_q4: bool) {
+    pub fn record_trunk(&mut self, rows: usize, cols: usize, bytes: u64) {
+        self.trunk_elems += (rows as u64) * (cols as u64);
+        self.trunk_bytes += bytes;
+    }
+
+    pub fn trunk_bpw(&self) -> f64 {
+        if self.trunk_elems == 0 {
+            0.0
+        } else {
+            (self.trunk_bytes as f64 * 8.0) / (self.trunk_elems as f64)
+        }
+    }
+
+    /// Print the CLI tensor breakdown. `had_log2` is the effective Hadamard block (`0` when unrotated).
+    pub fn print(&self, profile: PackProfile, use_mse_q4: bool, had_log2: u32) {
         let mb = |b: u64| b as f64 / (1024.0 * 1024.0);
         let q4_total_t = self.q4_soa_tensors + self.q4_row_tensors;
         let q4_total_b = self.q4_soa_bytes + self.q4_row_bytes;
+        let had_b = if profile == PackProfile::Q2M && had_log2 > 0 {
+            1usize << had_log2
+        } else {
+            0
+        };
         eprintln!(
-            "Tensor breakdown (profile={}, mse_q4={}):",
+            "Tensor breakdown (profile={}, mse_q4={}, had_block={}):",
             profile.as_str(),
-            use_mse_q4
+            use_mse_q4,
+            had_b
         );
+        if self.q2_g64_tensors > 0 {
+            eprintln!(
+                "  Q2_G64 (SoA):        {:>4} tensors, {:>8.2} MB ({} bytes)",
+                self.q2_g64_tensors,
+                mb(self.q2_g64_bytes),
+                self.q2_g64_bytes
+            );
+        }
+        if self.q2_g32_tensors > 0 {
+            eprintln!(
+                "  Q2_G32 (SoA/MoE):    {:>4} tensors, {:>8.2} MB ({} bytes)",
+                self.q2_g32_tensors,
+                mb(self.q2_g32_bytes),
+                self.q2_g32_bytes
+            );
+        }
         eprintln!(
             "  Q3_G32 (SoA):        {:>4} tensors, {:>8.2} MB ({} bytes)",
             self.q3_tensors,
@@ -197,20 +357,21 @@ impl PackStats {
             mb(q4_total_b),
             q4_total_b
         );
-        if self.q2_tensors > 0 {
-            eprintln!(
-                "  Q2_G32 (MoE):        {:>4} tensors, {:>8.2} MB ({} bytes)",
-                self.q2_tensors,
-                mb(self.q2_bytes),
-                self.q2_bytes
-            );
-        }
         eprintln!(
             "  F32:                 {:>4} tensors, {:>8.2} MB ({} bytes)",
             self.f32_tensors,
             mb(self.f32_bytes),
             self.f32_bytes
         );
+        if self.trunk_elems > 0 {
+            eprintln!(
+                "  Trunk bpw:           {:.3} bpw ({:.2} MB over {:.2}M trunk weights, {} rotated tensors)",
+                self.trunk_bpw(),
+                mb(self.trunk_bytes),
+                self.trunk_elems as f64 / 1e6,
+                self.rotated_tensors
+            );
+        }
     }
 }
 
@@ -220,6 +381,7 @@ pub struct PackSummary {
     pub arch: ModelArch,
     pub profile: PackProfile,
     pub mse_q4: bool,
+    pub had_log2: u32,
     pub stats: PackStats,
     pub output_bytes: u64,
     pub elapsed_secs: f64,
@@ -340,6 +502,12 @@ pub fn pack_file(
 ) -> Result<PackSummary, PackError> {
     if input.as_os_str().is_empty() || output.as_os_str().is_empty() {
         return Err(PackError::InvalidArg("input and output paths must not be empty".into()));
+    }
+    let eff_had = opts.effective_had_log2();
+    if !matches!(eff_had, 0 | 6 | 7) {
+        return Err(PackError::InvalidArg(format!(
+            "unsupported had_log2 {eff_had} (expected 0, 6, or 7)"
+        )));
     }
     let meta = std::fs::metadata(input)
         .map_err(|e| PackError::Io(format!("stat {}: {e}", input.display())))?;
@@ -706,12 +874,13 @@ fn pack_q3_soa_tensor(
     Ok(len)
 }
 
-fn pack_st_matrix(
+fn pack_st_matrix_general(
     st: &mut File,
     map: &HashMap<String, StTensorInfo>,
     src_name: &str,
     dst_name: &str,
-    want_q3: bool,
+    quant: MatrixQuant,
+    had_log2: u32,
     use_mse_q4: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
@@ -719,15 +888,336 @@ fn pack_st_matrix(
     let info = map
         .get(src_name)
         .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
-    let cols = *info
-        .shape
-        .get(1)
-        .ok_or_else(|| PackError::Format(format!("expected 2D matrix for {src_name}")))? as usize;
-    if want_q3 && PackProfile::eligible_q3_cols(cols) {
-        pack_q3_soa_tensor(st, map, src_name, dst_name, writer, stats)
-    } else {
-        pack_q4_soa_tensor(st, map, src_name, dst_name, use_mse_q4, writer, stats)
+    if info.shape.len() != 2 {
+        return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
     }
+    let rows = info.shape[0] as usize;
+    let cols = info.shape[1] as usize;
+
+    // Fast path for legacy unrotated Q4 / Q3 (byte-identical to pre-sub3 behavior)
+    if had_log2 == 0 {
+        match quant {
+            MatrixQuant::Q4G32 => {
+                let len = pack_q4_soa_tensor(st, map, src_name, dst_name, use_mse_q4, writer, stats)?;
+                stats.record_trunk(rows, cols, len);
+                return Ok(len);
+            }
+            MatrixQuant::Q3G32 => {
+                let len = pack_q3_soa_tensor(st, map, src_name, dst_name, writer, stats)?;
+                stats.record_trunk(rows, cols, len);
+                return Ok(len);
+            }
+            _ => {}
+        }
+    }
+
+    let n_bytes = (info.data_end - info.data_start) as usize;
+    let mut raw = vec![0u8; n_bytes];
+    st.seek(SeekFrom::Start(info.data_start))
+        .map_err(|e| PackError::Io(e.to_string()))?;
+    st.read_exact(&mut raw)
+        .map_err(|e| PackError::Io(e.to_string()))?;
+    let row_raw_bytes = cols * elem_size(&info.dtype);
+    let dtype_str = info.dtype.as_str();
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(rows.max(1));
+    let rows_per_thr = (rows + n_threads - 1) / n_threads;
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    let (out_dtype, out) = match quant {
+        MatrixQuant::Q2G64 => {
+            if cols % 64 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q2_G64 requires cols % 64 == 0 for {src_name} (got {cols})"
+                )));
+            }
+            let sc_off = q2_g64_scales_offset(rows, cols);
+            let total = q2_g64_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let q_stride = cols / 4;
+            let n_groups = cols / 64;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_rest) = out.split_at_mut(sc_off);
+            let qs_all = &mut qs_part[..rows * q_stride];
+            let sc_all = &mut sc_rest[..rows * s_stride];
+            std::thread::scope(|s| {
+                let mut q_rem = qs_all;
+                let mut s_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                    let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                    let r_chunk = &raw[r0 * row_raw_bytes..(r0 + take) * row_raw_bytes];
+                    q_rem = qn;
+                    s_rem = sn;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = decode_raw_to_f32(
+                                &r_chunk[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                                dtype_str,
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            quantize_row_q2_g64(
+                                &f32_row,
+                                &mut qc[r * q_stride..(r + 1) * q_stride],
+                                &mut sc_tmp,
+                            );
+                            let sr = &mut sc[r * s_stride..(r + 1) * s_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q2_g64_tensors += 1;
+            stats.q2_g64_bytes += out.len() as u64;
+            (DType::Q2G64, out)
+        }
+        MatrixQuant::Q2G32 => {
+            if cols % 32 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q2_G32 requires cols % 32 == 0 for {src_name} (got {cols})"
+                )));
+            }
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let total = q2_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let q_stride = cols / 4;
+            let n_groups = cols / 32;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_rest) = out.split_at_mut(sc_off);
+            let qs_all = &mut qs_part[..rows * q_stride];
+            let sc_all = &mut sc_rest[..rows * s_stride];
+            std::thread::scope(|s| {
+                let mut q_rem = qs_all;
+                let mut s_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                    let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                    let r_chunk = &raw[r0 * row_raw_bytes..(r0 + take) * row_raw_bytes];
+                    q_rem = qn;
+                    s_rem = sn;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = decode_raw_to_f32(
+                                &r_chunk[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                                dtype_str,
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            quantize_row_q2_g32_mse(
+                                &f32_row,
+                                &mut qc[r * q_stride..(r + 1) * q_stride],
+                                &mut sc_tmp,
+                            );
+                            let sr = &mut sc[r * s_stride..(r + 1) * s_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q2_g32_tensors += 1;
+            stats.q2_g32_bytes += out.len() as u64;
+            (DType::Q2G32, out)
+        }
+        MatrixQuant::Q3G32 => {
+            if cols % 32 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q3_G32 requires cols % 32 == 0 for {src_name} (got {cols})"
+                )));
+            }
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let total = q3_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let lo2_stride = cols / 4;
+            let hi1_stride = cols / 8;
+            let n_groups = cols / 32;
+            let sc_stride = n_groups * 2;
+            let (lo2_part, rest1) = out.split_at_mut(hi1_off);
+            let (hi1_part, rest2) = rest1.split_at_mut(sc_off - hi1_off);
+            let lo2_all = &mut lo2_part[..rows * lo2_stride];
+            let hi1_all = &mut hi1_part[..rows * hi1_stride];
+            let sc_all = &mut rest2[..rows * sc_stride];
+            std::thread::scope(|s| {
+                let mut lo2_rem = lo2_all;
+                let mut hi1_rem = hi1_all;
+                let mut sc_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (lo2_c, lo2_n) = lo2_rem.split_at_mut(take * lo2_stride);
+                    let (hi1_c, hi1_n) = hi1_rem.split_at_mut(take * hi1_stride);
+                    let (sc_c, sc_n) = sc_rem.split_at_mut(take * sc_stride);
+                    let r_chunk = &raw[r0 * row_raw_bytes..(r0 + take) * row_raw_bytes];
+                    lo2_rem = lo2_n;
+                    hi1_rem = hi1_n;
+                    sc_rem = sc_n;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = decode_raw_to_f32(
+                                &r_chunk[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                                dtype_str,
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            quantize_row_q3_g32(
+                                &f32_row,
+                                &mut lo2_c[r * lo2_stride..(r + 1) * lo2_stride],
+                                &mut hi1_c[r * hi1_stride..(r + 1) * hi1_stride],
+                                &mut sc_tmp,
+                            );
+                            let sr = &mut sc_c[r * sc_stride..(r + 1) * sc_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q3_tensors += 1;
+            stats.q3_bytes += out.len() as u64;
+            (DType::Q3G32, out)
+        }
+        MatrixQuant::Q4G32 => {
+            if cols % 32 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q4_G32 requires cols % 32 == 0 for {src_name} (got {cols})"
+                )));
+            }
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            let total = q4_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let q_stride = cols / 2;
+            let n_groups = cols / 32;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_rest) = out.split_at_mut(sc_off);
+            let qs_all = &mut qs_part[..rows * q_stride];
+            let sc_all = &mut sc_rest[..rows * s_stride];
+            std::thread::scope(|s| {
+                let mut q_rem = qs_all;
+                let mut s_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                    let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                    let r_chunk = &raw[r0 * row_raw_bytes..(r0 + take) * row_raw_bytes];
+                    q_rem = qn;
+                    s_rem = sn;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = decode_raw_to_f32(
+                                &r_chunk[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                                dtype_str,
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            if use_mse_q4 {
+                                quantize_row_q4_g32_mse(
+                                    &f32_row,
+                                    &mut qc[r * q_stride..(r + 1) * q_stride],
+                                    &mut sc_tmp,
+                                );
+                            } else {
+                                quantize_row_q4_g32(
+                                    &f32_row,
+                                    &mut qc[r * q_stride..(r + 1) * q_stride],
+                                    &mut sc_tmp,
+                                );
+                            }
+                            let sr = &mut sc[r * s_stride..(r + 1) * s_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q4_soa_tensors += 1;
+            stats.q4_soa_bytes += out.len() as u64;
+            (DType::Q4G32, out)
+        }
+    };
+
+    if had_log2 > 0 {
+        stats.rotated_tensors += 1;
+    }
+    let len = out.len() as u64;
+    stats.record_trunk(rows, cols, len);
+    writer
+        .add_tensor_with_flags(dst_name, out_dtype, &info.shape, had_log2, &out)
+        .map_err(PackError::Io)?;
+    Ok(len)
 }
 
 /// Stream-quantize giant embedding tables (`embed_tokens`, `embed_tokens_per_layer`) in row-packed Q4_G32
@@ -897,20 +1387,340 @@ fn pack_gguf_q3_soa(
     Ok(len)
 }
 
-fn pack_gguf_matrix(
+fn pack_gguf_matrix_general(
     w: &WeightSource,
     name: &str,
-    want_q3: bool,
+    quant: MatrixQuant,
+    had_log2: u32,
     use_mse_q4: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
 ) -> Result<u64, PackError> {
-    let (_, cols) = w.matrix_shape(name).map_err(PackError::Format)?;
-    if want_q3 && PackProfile::eligible_q3_cols(cols) {
-        pack_gguf_q3_soa(w, name, writer, stats)
-    } else {
-        pack_gguf_q4_soa(w, name, use_mse_q4, writer, stats)
+    let (rows, cols) = w.matrix_shape(name).map_err(PackError::Format)?;
+    // Fast path for legacy unrotated Q4 / Q3 (byte-identical to pre-sub3 behavior)
+    if had_log2 == 0 {
+        match quant {
+            MatrixQuant::Q4G32 => {
+                let len = pack_gguf_q4_soa(w, name, use_mse_q4, writer, stats)?;
+                stats.record_trunk(rows, cols, len);
+                return Ok(len);
+            }
+            MatrixQuant::Q3G32 => {
+                let len = pack_gguf_q3_soa(w, name, writer, stats)?;
+                stats.record_trunk(rows, cols, len);
+                return Ok(len);
+            }
+            _ => {}
+        }
     }
+
+    let view = w.matrix(name).map_err(PackError::Format)?;
+    let (ggml_type, raw_bytes) = match view {
+        TensorView::Gguf {
+            ggml_type, bytes, ..
+        } => (ggml_type, bytes),
+        _ => return Err(PackError::Format(format!("expected GGUF matrix for {name}"))),
+    };
+    let row_in = ggml_type.row_bytes(cols).map_err(PackError::Format)?;
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(rows.max(1));
+    let rows_per_thr = (rows + n_threads - 1) / n_threads;
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+
+    let (out_dtype, out) = match quant {
+        MatrixQuant::Q2G64 => {
+            if cols % 64 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q2_G64 requires cols % 64 == 0 for {name} (got {cols})"
+                )));
+            }
+            let sc_off = q2_g64_scales_offset(rows, cols);
+            let total = q2_g64_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let q_stride = cols / 4;
+            let n_groups = cols / 64;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_rest) = out.split_at_mut(sc_off);
+            let qs_all = &mut qs_part[..rows * q_stride];
+            let sc_all = &mut sc_rest[..rows * s_stride];
+            std::thread::scope(|s| {
+                let mut q_rem = qs_all;
+                let mut s_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                    let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    q_rem = qn;
+                    s_rem = sn;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = dequantize_gguf_row(
+                                ggml_type,
+                                &in_chunk[r * row_in..(r + 1) * row_in],
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            quantize_row_q2_g64(
+                                &f32_row,
+                                &mut qc[r * q_stride..(r + 1) * q_stride],
+                                &mut sc_tmp,
+                            );
+                            let sr = &mut sc[r * s_stride..(r + 1) * s_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q2_g64_tensors += 1;
+            stats.q2_g64_bytes += out.len() as u64;
+            (DType::Q2G64, out)
+        }
+        MatrixQuant::Q2G32 => {
+            if cols % 32 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q2_G32 requires cols % 32 == 0 for {name} (got {cols})"
+                )));
+            }
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let total = q2_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let q_stride = cols / 4;
+            let n_groups = cols / 32;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_rest) = out.split_at_mut(sc_off);
+            let qs_all = &mut qs_part[..rows * q_stride];
+            let sc_all = &mut sc_rest[..rows * s_stride];
+            std::thread::scope(|s| {
+                let mut q_rem = qs_all;
+                let mut s_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                    let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    q_rem = qn;
+                    s_rem = sn;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = dequantize_gguf_row(
+                                ggml_type,
+                                &in_chunk[r * row_in..(r + 1) * row_in],
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            quantize_row_q2_g32_mse(
+                                &f32_row,
+                                &mut qc[r * q_stride..(r + 1) * q_stride],
+                                &mut sc_tmp,
+                            );
+                            let sr = &mut sc[r * s_stride..(r + 1) * s_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q2_g32_tensors += 1;
+            stats.q2_g32_bytes += out.len() as u64;
+            (DType::Q2G32, out)
+        }
+        MatrixQuant::Q3G32 => {
+            if cols % 32 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q3_G32 requires cols % 32 == 0 for {name} (got {cols})"
+                )));
+            }
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let total = q3_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let lo2_stride = cols / 4;
+            let hi1_stride = cols / 8;
+            let n_groups = cols / 32;
+            let sc_stride = n_groups * 2;
+            let (lo2_part, rest1) = out.split_at_mut(hi1_off);
+            let (hi1_part, rest2) = rest1.split_at_mut(sc_off - hi1_off);
+            let lo2_all = &mut lo2_part[..rows * lo2_stride];
+            let hi1_all = &mut hi1_part[..rows * hi1_stride];
+            let sc_all = &mut rest2[..rows * sc_stride];
+            std::thread::scope(|s| {
+                let mut lo2_rem = lo2_all;
+                let mut hi1_rem = hi1_all;
+                let mut sc_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (lo2_c, lo2_n) = lo2_rem.split_at_mut(take * lo2_stride);
+                    let (hi1_c, hi1_n) = hi1_rem.split_at_mut(take * hi1_stride);
+                    let (sc_c, sc_n) = sc_rem.split_at_mut(take * sc_stride);
+                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    lo2_rem = lo2_n;
+                    hi1_rem = hi1_n;
+                    sc_rem = sc_n;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = dequantize_gguf_row(
+                                ggml_type,
+                                &in_chunk[r * row_in..(r + 1) * row_in],
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            quantize_row_q3_g32(
+                                &f32_row,
+                                &mut lo2_c[r * lo2_stride..(r + 1) * lo2_stride],
+                                &mut hi1_c[r * hi1_stride..(r + 1) * hi1_stride],
+                                &mut sc_tmp,
+                            );
+                            let sr = &mut sc_c[r * sc_stride..(r + 1) * sc_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q3_tensors += 1;
+            stats.q3_bytes += out.len() as u64;
+            (DType::Q3G32, out)
+        }
+        MatrixQuant::Q4G32 => {
+            if cols % 32 != 0 {
+                return Err(PackError::Format(format!(
+                    "Q4_G32 requires cols % 32 == 0 for {name} (got {cols})"
+                )));
+            }
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            let total = q4_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let q_stride = cols / 2;
+            let n_groups = cols / 32;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_rest) = out.split_at_mut(sc_off);
+            let qs_all = &mut qs_part[..rows * q_stride];
+            let sc_all = &mut sc_rest[..rows * s_stride];
+            std::thread::scope(|s| {
+                let mut q_rem = qs_all;
+                let mut s_rem = sc_all;
+                let mut r0 = 0usize;
+                while r0 < rows {
+                    let take = rows_per_thr.min(rows - r0);
+                    let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+                    let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    q_rem = qn;
+                    s_rem = sn;
+                    r0 += take;
+                    let err_ref = &first_err;
+                    s.spawn(move || {
+                        let mut f32_row = vec![0.0f32; cols];
+                        let mut sc_tmp = vec![0u16; n_groups];
+                        for r in 0..take {
+                            if let Err(e) = dequantize_gguf_row(
+                                ggml_type,
+                                &in_chunk[r * row_in..(r + 1) * row_in],
+                                &mut f32_row,
+                            ) {
+                                let mut guard = err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(&mut f32_row, had_log2);
+                            }
+                            if use_mse_q4 {
+                                quantize_row_q4_g32_mse(
+                                    &f32_row,
+                                    &mut qc[r * q_stride..(r + 1) * q_stride],
+                                    &mut sc_tmp,
+                                );
+                            } else {
+                                quantize_row_q4_g32(
+                                    &f32_row,
+                                    &mut qc[r * q_stride..(r + 1) * q_stride],
+                                    &mut sc_tmp,
+                                );
+                            }
+                            let sr = &mut sc[r * s_stride..(r + 1) * s_stride];
+                            for (g, &h) in sc_tmp.iter().enumerate() {
+                                sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                            }
+                        }
+                    });
+                }
+            });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(PackError::Format(e));
+            }
+            stats.q4_soa_tensors += 1;
+            stats.q4_soa_bytes += out.len() as u64;
+            (DType::Q4G32, out)
+        }
+    };
+
+    if had_log2 > 0 {
+        stats.rotated_tensors += 1;
+    }
+    let len = out.len() as u64;
+    stats.record_trunk(rows, cols, len);
+    writer
+        .add_tensor_with_flags(name, out_dtype, &[rows as u64, cols as u64], had_log2, &out)
+        .map_err(PackError::Io)?;
+    Ok(len)
 }
 
 fn pack_gguf_q4_rowpacked_streaming(
@@ -1010,15 +1820,31 @@ fn est_gguf_rowpacked(w: &WeightSource, name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn est_gguf_matrix(w: &WeightSource, name: &str, want_q3: bool) -> u64 {
+fn quant_total_bytes(quant: MatrixQuant, rows: usize, cols: usize) -> u64 {
+    match quant {
+        MatrixQuant::Q4G32 => q4_g32_total_bytes(rows, cols) as u64,
+        MatrixQuant::Q3G32 => q3_g32_total_bytes(rows, cols) as u64,
+        MatrixQuant::Q2G32 => q2_g32_total_bytes(rows, cols) as u64,
+        MatrixQuant::Q2G64 => q2_g64_total_bytes(rows, cols) as u64,
+    }
+}
+
+fn est_gguf_q4(w: &WeightSource, name: &str) -> u64 {
     w.matrix_shape(name)
-        .map(|(r, c)| {
-            if want_q3 && PackProfile::eligible_q3_cols(c) {
-                q3_g32_total_bytes(r, c) as u64
-            } else {
-                q4_g32_total_bytes(r, c) as u64
-            }
-        })
+        .map(|(r, c)| q4_g32_total_bytes(r, c) as u64)
+        .unwrap_or(0)
+}
+
+fn est_gguf_trunk(
+    w: &WeightSource,
+    name: &str,
+    profile: PackProfile,
+    layer: usize,
+    num_layers: usize,
+    kind: TrunkKind,
+) -> u64 {
+    w.matrix_shape(name)
+        .map(|(r, c)| quant_total_bytes(profile.trunk_quant(layer, num_layers, kind, c), r, c))
         .unwrap_or(0)
 }
 
@@ -1029,17 +1855,27 @@ fn est_st_rowpacked(map: &HashMap<String, StTensorInfo>, name: &str) -> u64 {
         .unwrap_or(0)
 }
 
-fn est_st_matrix(map: &HashMap<String, StTensorInfo>, name: &str, want_q3: bool) -> u64 {
+fn est_st_q4(map: &HashMap<String, StTensorInfo>, name: &str) -> u64 {
+    map.get(name)
+        .filter(|i| i.shape.len() == 2)
+        .map(|i| q4_g32_total_bytes(i.shape[0] as usize, i.shape[1] as usize) as u64)
+        .unwrap_or(0)
+}
+
+fn est_st_trunk(
+    map: &HashMap<String, StTensorInfo>,
+    name: &str,
+    profile: PackProfile,
+    layer: usize,
+    num_layers: usize,
+    kind: TrunkKind,
+) -> u64 {
     map.get(name)
         .filter(|i| i.shape.len() == 2)
         .map(|i| {
             let r = i.shape[0] as usize;
             let c = i.shape[1] as usize;
-            if want_q3 && PackProfile::eligible_q3_cols(c) {
-                q3_g32_total_bytes(r, c) as u64
-            } else {
-                q4_g32_total_bytes(r, c) as u64
-            }
+            quant_total_bytes(profile.trunk_quant(layer, num_layers, kind, c), r, c)
         })
         .unwrap_or(0)
 }
@@ -1057,6 +1893,7 @@ fn pack_from_gguf(
     let t0 = Instant::now();
     let profile = opts.profile;
     let use_mse_q4 = opts.effective_mse_q4();
+    let eff_had = opts.effective_had_log2();
     let verbose = opts.verbose_stderr;
 
     let w = WeightSource::open(gguf_path).map_err(|e| {
@@ -1078,11 +1915,12 @@ fn pack_from_gguf(
     let mut stats = PackStats::default();
     if verbose {
         eprintln!(
-            "Opened GGUF {:?} (arch={:?}, profile={}, mse_q4={}, tokenizer={:.2} MB)",
+            "Opened GGUF {:?} (arch={:?}, profile={}, mse_q4={}, had_block={}, tokenizer={:.2} MB)",
             gguf_path.file_name().unwrap_or_default(),
             arch,
             profile.as_str(),
             use_mse_q4,
+            if eff_had > 0 { 1usize << eff_had } else { 0 },
             tok_bin.len() as f64 / (1024.0 * 1024.0)
         );
     }
@@ -1096,26 +1934,29 @@ fn pack_from_gguf(
             let mut est_total = est_gguf_rowpacked(&w, "embed");
             if cfg.hidden_size_per_layer_input > 0 {
                 est_total += est_gguf_rowpacked(&w, "ple");
-                est_total += est_gguf_matrix(&w, "ple_model_proj", false);
+                est_total += est_gguf_q4(&w, "ple_model_proj");
             }
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("l{l}");
-                let q3_attn = profile.want_q3_attn(l, cfg.num_hidden_layers);
-                let q3_mlp = profile.want_q3_mlp(l, cfg.num_hidden_layers);
-                est_total += est_gguf_matrix(&w, &format!("{p}.q"), q3_attn);
-                est_total += est_gguf_matrix(&w, &format!("{p}.o"), q3_attn);
+                let attn_kind = if cfg.layer_types[l] == LayerType::Full {
+                    TrunkKind::FullAttn
+                } else {
+                    TrunkKind::SlidingOrDeltaNet
+                };
+                est_total += est_gguf_trunk(&w, &format!("{p}.q"), profile, l, cfg.num_hidden_layers, attn_kind);
+                est_total += est_gguf_trunk(&w, &format!("{p}.o"), profile, l, cfg.num_hidden_layers, attn_kind);
                 if !cfg.is_kv_shared(l) {
-                    est_total += est_gguf_matrix(&w, &format!("{p}.k"), q3_attn);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.k"), profile, l, cfg.num_hidden_layers, attn_kind);
                     if w.has_tensor(&format!("{p}.v")) {
-                        est_total += est_gguf_matrix(&w, &format!("{p}.v"), q3_attn);
+                        est_total += est_gguf_trunk(&w, &format!("{p}.v"), profile, l, cfg.num_hidden_layers, attn_kind);
                     }
                 }
-                est_total += est_gguf_matrix(&w, &format!("{p}.gate"), q3_mlp);
-                est_total += est_gguf_matrix(&w, &format!("{p}.up"), q3_mlp);
-                est_total += est_gguf_matrix(&w, &format!("{p}.down"), q3_mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.gate"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.up"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.down"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
                 if cfg.hidden_size_per_layer_input > 0 {
-                    est_total += est_gguf_matrix(&w, &format!("{p}.ple_gate"), false);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.ple_proj"), false);
+                    est_total += est_gguf_q4(&w, &format!("{p}.ple_gate"));
+                    est_total += est_gguf_q4(&w, &format!("{p}.ple_proj"));
                 }
             }
             tracker.set_total(est_total);
@@ -1135,8 +1976,11 @@ fn pack_from_gguf(
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("l{l}");
                 let stage = format!("Packing layer {}/{}", l + 1, cfg.num_hidden_layers);
-                let q3_attn = profile.want_q3_attn(l, cfg.num_hidden_layers);
-                let q3_mlp = profile.want_q3_mlp(l, cfg.num_hidden_layers);
+                let attn_kind = if cfg.layer_types[l] == LayerType::Full {
+                    TrunkKind::FullAttn
+                } else {
+                    TrunkKind::SlidingOrDeltaNet
+                };
                 pack_gguf_f32(&w, &format!("{p}.in_norm"), &mut writer, &mut stats)?;
                 pack_gguf_f32(&w, &format!("{p}.post_attn_norm"), &mut writer, &mut stats)?;
                 pack_gguf_f32(&w, &format!("{p}.pre_ffn_norm"), &mut writer, &mut stats)?;
@@ -1145,24 +1989,60 @@ fn pack_from_gguf(
                     pack_gguf_f32(&w, &format!("{p}.scalar"), &mut writer, &mut stats)?;
                 }
                 pack_gguf_f32(&w, &format!("{p}.q_norm"), &mut writer, &mut stats)?;
-                let b = pack_gguf_matrix(&w, &format!("{p}.q"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+
+                let q_name = format!("{p}.q");
+                let o_name = format!("{p}.o");
+                let k_name = format!("{p}.k");
+                let v_name = format!("{p}.v");
+                let (_, q_cols) = w.matrix_shape(&q_name).map_err(PackError::Format)?;
+                let (_, o_cols) = w.matrix_shape(&o_name).map_err(PackError::Format)?;
+                let mut qkv_cols = vec![q_cols];
+                let has_v = !cfg.is_kv_shared(l) && w.has_tensor(&v_name);
+                if !cfg.is_kv_shared(l) {
+                    qkv_cols.push(w.matrix_shape(&k_name).map_err(PackError::Format)?.1);
+                    if has_v {
+                        qkv_cols.push(w.matrix_shape(&v_name).map_err(PackError::Format)?.1);
+                    }
+                }
+                let qkv_had = profile.trunk_group_had_log2(eff_had, &qkv_cols);
+                let o_had = profile.trunk_group_had_log2(eff_had, &[o_cols]);
+
+                let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, q_cols);
+                let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, o_cols);
+                let b = pack_gguf_matrix_general(&w, &q_name, q_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_matrix(&w, &format!("{p}.o"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                let b = pack_gguf_matrix_general(&w, &o_name, o_q, o_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
                 if !cfg.is_kv_shared(l) {
                     pack_gguf_f32(&w, &format!("{p}.k_norm"), &mut writer, &mut stats)?;
-                    let b = pack_gguf_matrix(&w, &format!("{p}.k"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let k_cols = w.matrix_shape(&k_name).map_err(PackError::Format)?.1;
+                    let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, k_cols);
+                    let b = pack_gguf_matrix_general(&w, &k_name, k_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
-                    if w.has_tensor(&format!("{p}.v")) {
-                        let b = pack_gguf_matrix(&w, &format!("{p}.v"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    if has_v {
+                        let v_cols = w.matrix_shape(&v_name).map_err(PackError::Format)?.1;
+                        let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, v_cols);
+                        let b = pack_gguf_matrix_general(&w, &v_name, v_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                         tracker.advance(b, stage.clone())?;
                     }
                 }
-                let b = pack_gguf_matrix(&w, &format!("{p}.gate"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+
+                let gate_name = format!("{p}.gate");
+                let up_name = format!("{p}.up");
+                let down_name = format!("{p}.down");
+                let g_cols = w.matrix_shape(&gate_name).map_err(PackError::Format)?.1;
+                let u_cols = w.matrix_shape(&up_name).map_err(PackError::Format)?.1;
+                let d_cols = w.matrix_shape(&down_name).map_err(PackError::Format)?.1;
+                let gu_had = profile.trunk_group_had_log2(eff_had, &[g_cols, u_cols]);
+                let d_had = profile.trunk_group_had_log2(eff_had, &[d_cols]);
+                let g_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, g_cols);
+                let u_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, u_cols);
+                let d_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, d_cols);
+                let b = pack_gguf_matrix_general(&w, &gate_name, g_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_matrix(&w, &format!("{p}.up"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+                let b = pack_gguf_matrix_general(&w, &up_name, u_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_matrix(&w, &format!("{p}.down"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+                let b = pack_gguf_matrix_general(&w, &down_name, d_q, d_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
                 if cfg.hidden_size_per_layer_input > 0 {
                     let b = pack_gguf_q4_soa(&w, &format!("{p}.ple_gate"), use_mse_q4, &mut writer, &mut stats)?;
@@ -1187,25 +2067,23 @@ fn pack_from_gguf(
             let cfg = w.load_qwen35_config().map_err(PackError::Format)?;
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
             if !cfg.tie_word_embeddings {
-                est_total += est_gguf_matrix(&w, "output.weight", false);
+                est_total += est_gguf_q4(&w, "output.weight");
             }
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("blk.{l}");
-                let q3_attn = profile.want_q3_attn(l, cfg.num_hidden_layers);
-                let q3_mlp = profile.want_q3_mlp(l, cfg.num_hidden_layers);
                 if cfg.is_full_attention(l) {
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_q.weight"), q3_attn);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_k.weight"), q3_attn);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_v.weight"), q3_attn);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_output.weight"), q3_attn);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_q.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_k.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_v.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_output.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
                 } else {
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_qkv.weight"), q3_attn);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_gate.weight"), q3_attn);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.ssm_out.weight"), q3_attn);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_qkv.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_gate.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.ssm_out.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
                 }
-                est_total += est_gguf_matrix(&w, &format!("{p}.ffn_gate.weight"), q3_mlp);
-                est_total += est_gguf_matrix(&w, &format!("{p}.ffn_up.weight"), q3_mlp);
-                est_total += est_gguf_matrix(&w, &format!("{p}.ffn_down.weight"), q3_mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.ffn_gate.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.ffn_up.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.ffn_down.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
             }
             tracker.set_total(est_total);
             tracker.emit("Preparing Qwen3.5 archive", 0.02)?;
@@ -1229,8 +2107,6 @@ fn pack_from_gguf(
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("blk.{l}");
                 let stage = format!("Packing layer {}/{}", l + 1, cfg.num_hidden_layers);
-                let q3_attn = profile.want_q3_attn(l, cfg.num_hidden_layers);
-                let q3_mlp = profile.want_q3_mlp(l, cfg.num_hidden_layers);
                 pack_gguf_f32(&w, &format!("{p}.attn_norm.weight"), &mut writer, &mut stats)?;
                 pack_gguf_f32(
                     &w,
@@ -1239,22 +2115,47 @@ fn pack_from_gguf(
                     &mut stats,
                 )?;
                 if cfg.is_full_attention(l) {
-                    let b = pack_gguf_matrix(&w, &format!("{p}.attn_q.weight"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let qn = format!("{p}.attn_q.weight");
+                    let kn = format!("{p}.attn_k.weight");
+                    let vn = format!("{p}.attn_v.weight");
+                    let on = format!("{p}.attn_output.weight");
+                    let qc = w.matrix_shape(&qn).map_err(PackError::Format)?.1;
+                    let kc = w.matrix_shape(&kn).map_err(PackError::Format)?.1;
+                    let vc = w.matrix_shape(&vn).map_err(PackError::Format)?.1;
+                    let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
+                    let qkv_had = profile.trunk_group_had_log2(eff_had, &[qc, kc, vc]);
+                    let o_had = profile.trunk_group_had_log2(eff_had, &[oc]);
+                    let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, qc);
+                    let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, kc);
+                    let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, vc);
+                    let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, oc);
+                    let b = pack_gguf_matrix_general(&w, &qn, qq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix(&w, &format!("{p}.attn_k.weight"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let b = pack_gguf_matrix_general(&w, &kn, kq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix(&w, &format!("{p}.attn_v.weight"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let b = pack_gguf_matrix_general(&w, &vn, vq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix(&w, &format!("{p}.attn_output.weight"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let b = pack_gguf_matrix_general(&w, &on, oq, o_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
                     pack_gguf_f32(&w, &format!("{p}.attn_q_norm.weight"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.attn_k_norm.weight"), &mut writer, &mut stats)?;
                 } else {
-                    let b = pack_gguf_matrix(&w, &format!("{p}.attn_qkv.weight"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let qkvn = format!("{p}.attn_qkv.weight");
+                    let gn = format!("{p}.attn_gate.weight");
+                    let on = format!("{p}.ssm_out.weight");
+                    let qkvc = w.matrix_shape(&qkvn).map_err(PackError::Format)?.1;
+                    let gc = w.matrix_shape(&gn).map_err(PackError::Format)?.1;
+                    let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
+                    let in_had = profile.trunk_group_had_log2(eff_had, &[qkvc, gc]);
+                    let out_had = profile.trunk_group_had_log2(eff_had, &[oc]);
+                    let qkvq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, qkvc);
+                    let gq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, gc);
+                    let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, oc);
+                    let b = pack_gguf_matrix_general(&w, &qkvn, qkvq, in_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix(&w, &format!("{p}.attn_gate.weight"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let b = pack_gguf_matrix_general(&w, &gn, gq, in_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_matrix(&w, &format!("{p}.ssm_out.weight"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+                    let b = pack_gguf_matrix_general(&w, &on, oq, out_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_alpha.weight"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_beta.weight"), &mut writer, &mut stats)?;
@@ -1263,11 +2164,22 @@ fn pack_from_gguf(
                     pack_gguf_f32(&w, &format!("{p}.ssm_dt.bias"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_norm.weight"), &mut writer, &mut stats)?;
                 }
-                let b = pack_gguf_matrix(&w, &format!("{p}.ffn_gate.weight"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+                let gn = format!("{p}.ffn_gate.weight");
+                let un = format!("{p}.ffn_up.weight");
+                let dn = format!("{p}.ffn_down.weight");
+                let gc = w.matrix_shape(&gn).map_err(PackError::Format)?.1;
+                let uc = w.matrix_shape(&un).map_err(PackError::Format)?.1;
+                let dc = w.matrix_shape(&dn).map_err(PackError::Format)?.1;
+                let gu_had = profile.trunk_group_had_log2(eff_had, &[gc, uc]);
+                let d_had = profile.trunk_group_had_log2(eff_had, &[dc]);
+                let gq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, gc);
+                let uq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, uc);
+                let dq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, dc);
+                let b = pack_gguf_matrix_general(&w, &gn, gq, gu_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_matrix(&w, &format!("{p}.ffn_up.weight"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+                let b = pack_gguf_matrix_general(&w, &un, uq, gu_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_matrix(&w, &format!("{p}.ffn_down.weight"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+                let b = pack_gguf_matrix_general(&w, &dn, dq, d_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
                 if verbose && ((l + 1) % 6 == 0 || l + 1 == cfg.num_hidden_layers) {
                     eprintln!(
@@ -1285,43 +2197,53 @@ fn pack_from_gguf(
             let cfg = w.load_qwen4_moe_config().map_err(PackError::Format)?;
             let hs = cfg.hidden_size;
             let moe_inter = cfg.moe_intermediate_size;
+            let sh_inter = cfg.shared_expert_intermediate_size;
             let g_bytes = q2_g32_total_bytes(moe_inter, hs);
             let u_bytes = q2_g32_total_bytes(moe_inter, hs);
             let d_bytes = q2_g32_total_bytes(hs, moe_inter);
             let g_sc_off = q2_g32_scales_offset(moe_inter, hs);
             let d_sc_off = q2_g32_scales_offset(hs, moe_inter);
             let exp_stride = g_bytes + u_bytes + d_bytes;
+            let exp_had = profile.trunk_group_had_log2(eff_had, &[hs, moe_inter]);
+            let exp_use_mse = profile == PackProfile::Q2M;
 
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
             if !cfg.tie_word_embeddings {
-                est_total += est_gguf_matrix(&w, "output.weight", false);
+                est_total += est_gguf_q4(&w, "output.weight");
             }
-            est_total += est_gguf_matrix(&w, "output_hc_down.weight", false);
-            est_total += est_gguf_matrix(&w, "output_hc_up.weight", false);
+            est_total += est_gguf_q4(&w, "output_hc_down.weight");
+            est_total += est_gguf_q4(&w, "output_hc_up.weight");
             if !cfg.ple_layers.is_empty() {
                 est_total += est_gguf_rowpacked(&w, "per_layer_token_embd.weight");
             }
+            let est_moe_trunk = |name: &str, l: usize, kind: TrunkKind| -> u64 {
+                if profile == PackProfile::Q2M {
+                    est_gguf_trunk(&w, name, profile, l, cfg.num_hidden_layers, kind)
+                } else {
+                    est_gguf_q4(&w, name)
+                }
+            };
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("blk.{l}");
-                est_total += est_gguf_matrix(&w, &format!("{p}.hc_attn_down_inject.weight"), false);
-                est_total += est_gguf_matrix(&w, &format!("{p}.hc_attn_up.weight"), false);
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_attn_down_inject.weight"));
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_attn_up.weight"));
                 if cfg.is_recurrent(l) {
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_qkv_gate.weight"), false);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.ssm_out.weight"), false);
+                    est_total += est_moe_trunk(&format!("{p}.attn_qkv_gate.weight"), l, TrunkKind::SlidingOrDeltaNet);
+                    est_total += est_moe_trunk(&format!("{p}.ssm_out.weight"), l, TrunkKind::SlidingOrDeltaNet);
                 } else {
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_q.weight"), false);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_k.weight"), false);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_v.weight"), false);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.attn_output.weight"), false);
+                    est_total += est_moe_trunk(&format!("{p}.attn_q.weight"), l, TrunkKind::FullAttn);
+                    est_total += est_moe_trunk(&format!("{p}.attn_k.weight"), l, TrunkKind::FullAttn);
+                    est_total += est_moe_trunk(&format!("{p}.attn_v.weight"), l, TrunkKind::FullAttn);
+                    est_total += est_moe_trunk(&format!("{p}.attn_output.weight"), l, TrunkKind::FullAttn);
                 }
-                est_total += est_gguf_matrix(&w, &format!("{p}.hc_ffn_down_inject.weight"), false);
-                est_total += est_gguf_matrix(&w, &format!("{p}.hc_ffn_up.weight"), false);
-                est_total += est_gguf_matrix(&w, &format!("{p}.ffn_gate_shexp.weight"), false);
-                est_total += est_gguf_matrix(&w, &format!("{p}.ffn_up_shexp.weight"), false);
-                est_total += est_gguf_matrix(&w, &format!("{p}.ffn_down_shexp.weight"), false);
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_ffn_down_inject.weight"));
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_ffn_up.weight"));
+                est_total += est_moe_trunk(&format!("{p}.ffn_gate_shexp.weight"), l, TrunkKind::Mlp);
+                est_total += est_moe_trunk(&format!("{p}.ffn_up_shexp.weight"), l, TrunkKind::Mlp);
+                est_total += est_moe_trunk(&format!("{p}.ffn_down_shexp.weight"), l, TrunkKind::Mlp);
                 if cfg.has_ple(l) {
-                    est_total += est_gguf_matrix(&w, &format!("{p}.ple_key.weight"), false);
-                    est_total += est_gguf_matrix(&w, &format!("{p}.ple_value.weight"), false);
+                    est_total += est_gguf_q4(&w, &format!("{p}.ple_key.weight"));
+                    est_total += est_gguf_q4(&w, &format!("{p}.ple_value.weight"));
                 }
                 est_total += (cfg.num_experts as u64) * (exp_stride as u64);
             }
@@ -1380,11 +2302,22 @@ fn pack_from_gguf(
                         &bytes[r * row_in..(r + 1) * row_in],
                         &mut f32_row,
                     )?;
-                    quantize_row_q2_g32(
-                        &f32_row,
-                        &mut qs_all[r * (cols / 4)..(r + 1) * (cols / 4)],
-                        &mut sc_tmp,
-                    );
+                    if exp_had > 0 {
+                        fwht_inplace(&mut f32_row, exp_had);
+                    }
+                    if exp_use_mse {
+                        quantize_row_q2_g32_mse(
+                            &f32_row,
+                            &mut qs_all[r * (cols / 4)..(r + 1) * (cols / 4)],
+                            &mut sc_tmp,
+                        );
+                    } else {
+                        quantize_row_q2_g32(
+                            &f32_row,
+                            &mut qs_all[r * (cols / 4)..(r + 1) * (cols / 4)],
+                            &mut sc_tmp,
+                        );
+                    }
                     let sd = &mut sc_rest[r * n_groups * 2..(r + 1) * n_groups * 2];
                     for (g, &h) in sc_tmp.iter().enumerate() {
                         sd[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
@@ -1403,24 +2336,65 @@ fn pack_from_gguf(
                 let b = pack_gguf_q4_soa(&w, &format!("{p}.hc_attn_up.weight"), use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
                 if cfg.is_recurrent(l) {
-                    let b = pack_gguf_q4_soa(&w, &format!("{p}.attn_qkv_gate.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    pack_gguf_f32(&w, &format!("{p}.ssm_beta_alpha.weight"), &mut writer, &mut stats)?;
-                    let b = pack_gguf_q4_soa(&w, &format!("{p}.ssm_out.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
+                    if profile == PackProfile::Q2M {
+                        let qkvgn = format!("{p}.attn_qkv_gate.weight");
+                        let on = format!("{p}.ssm_out.weight");
+                        let qc = w.matrix_shape(&qkvgn).map_err(PackError::Format)?.1;
+                        let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
+                        let in_had = profile.trunk_group_had_log2(eff_had, &[qc]);
+                        let out_had = profile.trunk_group_had_log2(eff_had, &[oc]);
+                        let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, qc);
+                        let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet, oc);
+                        let b = pack_gguf_matrix_general(&w, &qkvgn, qq, in_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        pack_gguf_f32(&w, &format!("{p}.ssm_beta_alpha.weight"), &mut writer, &mut stats)?;
+                        let b = pack_gguf_matrix_general(&w, &on, oq, out_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                    } else {
+                        let b = pack_gguf_matrix_general(&w, &format!("{p}.attn_qkv_gate.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        pack_gguf_f32(&w, &format!("{p}.ssm_beta_alpha.weight"), &mut writer, &mut stats)?;
+                        let b = pack_gguf_matrix_general(&w, &format!("{p}.ssm_out.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                    }
                     pack_gguf_f32(&w, &format!("{p}.ssm_conv1d.weight"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_a"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_dt.bias"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.ssm_norm.weight"), &mut writer, &mut stats)?;
                 } else {
-                    let b = pack_gguf_q4_soa(&w, &format!("{p}.attn_q.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_q4_soa(&w, &format!("{p}.attn_k.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_q4_soa(&w, &format!("{p}.attn_v.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
-                    let b = pack_gguf_q4_soa(&w, &format!("{p}.attn_output.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                    tracker.advance(b, stage.clone())?;
+                    if profile == PackProfile::Q2M {
+                        let qn = format!("{p}.attn_q.weight");
+                        let kn = format!("{p}.attn_k.weight");
+                        let vn = format!("{p}.attn_v.weight");
+                        let on = format!("{p}.attn_output.weight");
+                        let qc = w.matrix_shape(&qn).map_err(PackError::Format)?.1;
+                        let kc = w.matrix_shape(&kn).map_err(PackError::Format)?.1;
+                        let vc = w.matrix_shape(&vn).map_err(PackError::Format)?.1;
+                        let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
+                        let qkv_had = profile.trunk_group_had_log2(eff_had, &[qc, kc, vc]);
+                        let o_had = profile.trunk_group_had_log2(eff_had, &[oc]);
+                        let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, qc);
+                        let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, kc);
+                        let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, vc);
+                        let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, oc);
+                        let b = pack_gguf_matrix_general(&w, &qn, qq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &kn, kq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &vn, vq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &on, oq, o_had, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                    } else {
+                        let b = pack_gguf_matrix_general(&w, &format!("{p}.attn_q.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &format!("{p}.attn_k.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &format!("{p}.attn_v.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                        let b = pack_gguf_matrix_general(&w, &format!("{p}.attn_output.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                        tracker.advance(b, stage.clone())?;
+                    }
                     pack_gguf_f32(&w, &format!("{p}.attn_q_norm.weight"), &mut writer, &mut stats)?;
                     pack_gguf_f32(&w, &format!("{p}.attn_k_norm.weight"), &mut writer, &mut stats)?;
                 }
@@ -1431,12 +2405,28 @@ fn pack_from_gguf(
                 tracker.advance(b, stage.clone())?;
                 pack_gguf_f32(&w, &format!("{p}.ffn_gate_inp.weight"), &mut writer, &mut stats)?;
                 pack_gguf_f32(&w, &format!("{p}.ffn_gate_inp_shexp.weight"), &mut writer, &mut stats)?;
-                let b = pack_gguf_q4_soa(&w, &format!("{p}.ffn_gate_shexp.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_q4_soa(&w, &format!("{p}.ffn_up_shexp.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                tracker.advance(b, stage.clone())?;
-                let b = pack_gguf_q4_soa(&w, &format!("{p}.ffn_down_shexp.weight"), use_mse_q4, &mut writer, &mut stats)?;
-                tracker.advance(b, stage.clone())?;
+                if profile == PackProfile::Q2M {
+                    let sgn = format!("{p}.ffn_gate_shexp.weight");
+                    let sun = format!("{p}.ffn_up_shexp.weight");
+                    let sdn = format!("{p}.ffn_down_shexp.weight");
+                    let sh_in_had = exp_had;
+                    let sh_down_had = profile.trunk_group_had_log2(eff_had, &[sh_inter]);
+                    let sgq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, hs);
+                    let sdq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, sh_inter);
+                    let b = pack_gguf_matrix_general(&w, &sgn, sgq, sh_in_had, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                    let b = pack_gguf_matrix_general(&w, &sun, sgq, sh_in_had, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                    let b = pack_gguf_matrix_general(&w, &sdn, sdq, sh_down_had, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                } else {
+                    let b = pack_gguf_matrix_general(&w, &format!("{p}.ffn_gate_shexp.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                    let b = pack_gguf_matrix_general(&w, &format!("{p}.ffn_up_shexp.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                    let b = pack_gguf_matrix_general(&w, &format!("{p}.ffn_down_shexp.weight"), MatrixQuant::Q4G32, 0, use_mse_q4, &mut writer, &mut stats)?;
+                    tracker.advance(b, stage.clone())?;
+                }
                 if cfg.has_ple(l) {
                     let b = pack_gguf_q4_soa(&w, &format!("{p}.ple_key.weight"), use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
@@ -1450,10 +2440,11 @@ fn pack_from_gguf(
 
                 // Stream-pack all MoE experts contiguously (gate+up+down) into Q2_G32 (2.5 bpw).
                 let tidx = writer
-                    .begin_streaming_tensor(
+                    .begin_streaming_tensor_with_flags(
                         &format!("{p}.exps_q2g32"),
                         DType::Q2G32,
                         &[cfg.num_experts as u64, exp_stride as u64],
+                        exp_had,
                     )
                     .map_err(PackError::Io)?;
                 let g_name = format!("{p}.ffn_gate_exps.weight");
@@ -1514,8 +2505,15 @@ fn pack_from_gguf(
                         ),
                     )?;
                 }
-                stats.q2_tensors += 1;
-                stats.q2_bytes += (cfg.num_experts as u64) * (exp_stride as u64);
+                let exps_total_bytes = (cfg.num_experts as u64) * (exp_stride as u64);
+                let exps_total_elems = (cfg.num_experts as u64) * 3 * (hs as u64) * (moe_inter as u64);
+                stats.q2_g32_tensors += 1;
+                stats.q2_g32_bytes += exps_total_bytes;
+                if exp_had > 0 {
+                    stats.rotated_tensors += 1;
+                }
+                stats.trunk_elems += exps_total_elems;
+                stats.trunk_bytes += exps_total_bytes;
                 if verbose && ((l + 1) % 4 == 0 || l + 1 == cfg.num_hidden_layers) {
                     eprintln!(
                         "  Packed Qwen4 MoE layer {}/{} ({:.1}s)",
@@ -1540,7 +2538,7 @@ fn pack_from_gguf(
     tracker.finish();
 
     if verbose {
-        stats.print(profile, use_mse_q4);
+        stats.print(profile, use_mse_q4, eff_had);
         eprintln!(
             "DONE: packed {} -> {} ({:.2} GB) in {:.1}s",
             gguf_path.display(),
@@ -1554,6 +2552,7 @@ fn pack_from_gguf(
         arch,
         profile,
         mse_q4: use_mse_q4,
+        had_log2: eff_had,
         stats,
         output_bytes,
         elapsed_secs,
@@ -1573,6 +2572,7 @@ fn pack_from_safetensors_dir(
     let t0 = Instant::now();
     let profile = opts.profile;
     let use_mse_q4 = opts.effective_mse_q4();
+    let eff_had = opts.effective_had_log2();
     let verbose = opts.verbose_stderr;
     let mut stats = PackStats::default();
 
@@ -1581,9 +2581,10 @@ fn pack_from_safetensors_dir(
     let cfg = Gemma4Config::from_json_bytes(&cfg_bytes).map_err(PackError::Format)?;
     if verbose {
         eprintln!(
-            "Loaded Gemma4 config (profile={}, mse_q4={}): layers={} hidden={} inter={} heads={}/{} head_dim={}/{} kv_shared={} ple_dim={}",
+            "Loaded Gemma4 config (profile={}, mse_q4={}, had_block={}): layers={} hidden={} inter={} heads={}/{} head_dim={}/{} kv_shared={} ple_dim={}",
             profile.as_str(),
             use_mse_q4,
+            if eff_had > 0 { 1usize << eff_had } else { 0 },
             cfg.num_hidden_layers,
             cfg.hidden_size,
             cfg.intermediate_size,
@@ -1617,28 +2618,30 @@ fn pack_from_safetensors_dir(
     let mut est_total = est_st_rowpacked(&map, "model.language_model.embed_tokens.weight");
     if cfg.hidden_size_per_layer_input > 0 {
         est_total += est_st_rowpacked(&map, "model.language_model.embed_tokens_per_layer.weight");
-        est_total += est_st_matrix(
+        est_total += est_st_q4(
             &map,
             "model.language_model.per_layer_model_projection.weight",
-            false,
         );
     }
     for l in 0..cfg.num_hidden_layers {
         let pfx = format!("model.language_model.layers.{l}");
-        let q3_attn = profile.want_q3_attn(l, cfg.num_hidden_layers);
-        let q3_mlp = profile.want_q3_mlp(l, cfg.num_hidden_layers);
-        est_total += est_st_matrix(&map, &format!("{pfx}.self_attn.q_proj.weight"), q3_attn);
-        est_total += est_st_matrix(&map, &format!("{pfx}.self_attn.o_proj.weight"), q3_attn);
+        let attn_kind = if cfg.layer_types[l] == LayerType::Full {
+            TrunkKind::FullAttn
+        } else {
+            TrunkKind::SlidingOrDeltaNet
+        };
+        est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.q_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
+        est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.o_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
         if !cfg.is_kv_shared(l) {
-            est_total += est_st_matrix(&map, &format!("{pfx}.self_attn.k_proj.weight"), q3_attn);
-            est_total += est_st_matrix(&map, &format!("{pfx}.self_attn.v_proj.weight"), q3_attn);
+            est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.k_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
+            est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.v_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
         }
-        est_total += est_st_matrix(&map, &format!("{pfx}.mlp.gate_proj.weight"), q3_mlp);
-        est_total += est_st_matrix(&map, &format!("{pfx}.mlp.up_proj.weight"), q3_mlp);
-        est_total += est_st_matrix(&map, &format!("{pfx}.mlp.down_proj.weight"), q3_mlp);
+        est_total += est_st_trunk(&map, &format!("{pfx}.mlp.gate_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+        est_total += est_st_trunk(&map, &format!("{pfx}.mlp.up_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+        est_total += est_st_trunk(&map, &format!("{pfx}.mlp.down_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
         if cfg.hidden_size_per_layer_input > 0 {
-            est_total += est_st_matrix(&map, &format!("{pfx}.per_layer_input_gate.weight"), false);
-            est_total += est_st_matrix(&map, &format!("{pfx}.per_layer_projection.weight"), false);
+            est_total += est_st_q4(&map, &format!("{pfx}.per_layer_input_gate.weight"));
+            est_total += est_st_q4(&map, &format!("{pfx}.per_layer_projection.weight"));
         }
     }
     tracker.set_total(est_total);
@@ -1706,12 +2709,26 @@ fn pack_from_safetensors_dir(
         &mut stats,
     )?;
 
+    let st_cols = |name: &str| -> Result<usize, PackError> {
+        let info = map
+            .get(name)
+            .ok_or_else(|| PackError::Format(format!("missing tensor {name}")))?;
+        Ok(*info
+            .shape
+            .get(1)
+            .ok_or_else(|| PackError::Format(format!("expected 2D matrix for {name}")))?
+            as usize)
+    };
+
     for l in 0..cfg.num_hidden_layers {
         let pfx = format!("model.language_model.layers.{l}");
         let dst = format!("l{l}");
         let stage = format!("Packing layer {}/{}", l + 1, cfg.num_hidden_layers);
-        let q3_attn = profile.want_q3_attn(l, cfg.num_hidden_layers);
-        let q3_mlp = profile.want_q3_mlp(l, cfg.num_hidden_layers);
+        let attn_kind = if cfg.layer_types[l] == LayerType::Full {
+            TrunkKind::FullAttn
+        } else {
+            TrunkKind::SlidingOrDeltaNet
+        };
 
         pack_f32_tensor(&mut st, &map, &format!("{pfx}.input_layernorm.weight"), &format!("{dst}.in_norm"), &mut writer, &mut stats)?;
         pack_f32_tensor(&mut st, &map, &format!("{pfx}.post_attention_layernorm.weight"), &format!("{dst}.post_attn_norm"), &mut writer, &mut stats)?;
@@ -1720,24 +2737,55 @@ fn pack_from_safetensors_dir(
         pack_f32_tensor(&mut st, &map, &format!("{pfx}.layer_scalar"), &format!("{dst}.scalar"), &mut writer, &mut stats)?;
         pack_f32_tensor(&mut st, &map, &format!("{pfx}.self_attn.q_norm.weight"), &format!("{dst}.q_norm"), &mut writer, &mut stats)?;
 
-        let b = pack_st_matrix(&mut st, &map, &format!("{pfx}.self_attn.q_proj.weight"), &format!("{dst}.q"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+        let q_src = format!("{pfx}.self_attn.q_proj.weight");
+        let o_src = format!("{pfx}.self_attn.o_proj.weight");
+        let k_src = format!("{pfx}.self_attn.k_proj.weight");
+        let v_src = format!("{pfx}.self_attn.v_proj.weight");
+        let q_cols = st_cols(&q_src)?;
+        let o_cols = st_cols(&o_src)?;
+        let mut qkv_cols = vec![q_cols];
+        if !cfg.is_kv_shared(l) {
+            qkv_cols.push(st_cols(&k_src)?);
+            qkv_cols.push(st_cols(&v_src)?);
+        }
+        let qkv_had = profile.trunk_group_had_log2(eff_had, &qkv_cols);
+        let o_had = profile.trunk_group_had_log2(eff_had, &[o_cols]);
+
+        let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, q_cols);
+        let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, o_cols);
+        let b = pack_st_matrix_general(&mut st, &map, &q_src, &format!("{dst}.q"), q_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
         tracker.advance(b, stage.clone())?;
-        let b = pack_st_matrix(&mut st, &map, &format!("{pfx}.self_attn.o_proj.weight"), &format!("{dst}.o"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+        let b = pack_st_matrix_general(&mut st, &map, &o_src, &format!("{dst}.o"), o_q, o_had, use_mse_q4, &mut writer, &mut stats)?;
         tracker.advance(b, stage.clone())?;
 
         if !cfg.is_kv_shared(l) {
             pack_f32_tensor(&mut st, &map, &format!("{pfx}.self_attn.k_norm.weight"), &format!("{dst}.k_norm"), &mut writer, &mut stats)?;
-            let b = pack_st_matrix(&mut st, &map, &format!("{pfx}.self_attn.k_proj.weight"), &format!("{dst}.k"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+            let k_cols = st_cols(&k_src)?;
+            let v_cols = st_cols(&v_src)?;
+            let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, k_cols);
+            let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, v_cols);
+            let b = pack_st_matrix_general(&mut st, &map, &k_src, &format!("{dst}.k"), k_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
             tracker.advance(b, stage.clone())?;
-            let b = pack_st_matrix(&mut st, &map, &format!("{pfx}.self_attn.v_proj.weight"), &format!("{dst}.v"), q3_attn, use_mse_q4, &mut writer, &mut stats)?;
+            let b = pack_st_matrix_general(&mut st, &map, &v_src, &format!("{dst}.v"), v_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
             tracker.advance(b, stage.clone())?;
         }
 
-        let b = pack_st_matrix(&mut st, &map, &format!("{pfx}.mlp.gate_proj.weight"), &format!("{dst}.gate"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+        let g_src = format!("{pfx}.mlp.gate_proj.weight");
+        let u_src = format!("{pfx}.mlp.up_proj.weight");
+        let d_src = format!("{pfx}.mlp.down_proj.weight");
+        let g_cols = st_cols(&g_src)?;
+        let u_cols = st_cols(&u_src)?;
+        let d_cols = st_cols(&d_src)?;
+        let gu_had = profile.trunk_group_had_log2(eff_had, &[g_cols, u_cols]);
+        let d_had = profile.trunk_group_had_log2(eff_had, &[d_cols]);
+        let g_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, g_cols);
+        let u_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, u_cols);
+        let d_q = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, d_cols);
+        let b = pack_st_matrix_general(&mut st, &map, &g_src, &format!("{dst}.gate"), g_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
         tracker.advance(b, stage.clone())?;
-        let b = pack_st_matrix(&mut st, &map, &format!("{pfx}.mlp.up_proj.weight"), &format!("{dst}.up"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+        let b = pack_st_matrix_general(&mut st, &map, &u_src, &format!("{dst}.up"), u_q, gu_had, use_mse_q4, &mut writer, &mut stats)?;
         tracker.advance(b, stage.clone())?;
-        let b = pack_st_matrix(&mut st, &map, &format!("{pfx}.mlp.down_proj.weight"), &format!("{dst}.down"), q3_mlp, use_mse_q4, &mut writer, &mut stats)?;
+        let b = pack_st_matrix_general(&mut st, &map, &d_src, &format!("{dst}.down"), d_q, d_had, use_mse_q4, &mut writer, &mut stats)?;
         tracker.advance(b, stage.clone())?;
 
         if cfg.hidden_size_per_layer_input > 0 {
@@ -1771,7 +2819,7 @@ fn pack_from_safetensors_dir(
     tracker.finish();
 
     if verbose {
-        stats.print(profile, use_mse_q4);
+        stats.print(profile, use_mse_q4, eff_had);
         eprintln!(
             "DONE: wrote {} ({:.2} GB) in {:.1}s",
             out_path.display(),
@@ -1784,6 +2832,7 @@ fn pack_from_safetensors_dir(
         arch: ModelArch::Gemma4,
         profile,
         mse_q4: use_mse_q4,
+        had_log2: eff_had,
         stats,
         output_bytes,
         elapsed_secs,
@@ -1828,6 +2877,86 @@ mod tests {
         assert!(PackProfile::eligible_q3_cols(1536));
         assert!(PackProfile::eligible_q3_cols(2560));
         assert!(PackProfile::eligible_q3_cols(10240));
+    }
+
+    #[test]
+    fn q2_m_policy_and_trunk_bpw_targets() {
+        assert_eq!(PackProfile::from_str("q2_m").unwrap(), PackProfile::Q2M);
+        assert_eq!(parse_hadamard_block("64").unwrap(), 6);
+        assert_eq!(parse_hadamard_block("128").unwrap(), 7);
+        assert!(parse_hadamard_block("32").is_err());
+
+        // Group Hadamard eligibility: only Q2M sets flags, and only when every member is divisible by B
+        assert_eq!(PackProfile::Q4.trunk_group_had_log2(6, &[2048, 2048]), 0);
+        assert_eq!(PackProfile::Q3M.trunk_group_had_log2(6, &[2048, 2048]), 0);
+        assert_eq!(PackProfile::Q3S.trunk_group_had_log2(6, &[2048, 2048]), 0);
+        assert_eq!(PackProfile::Q2M.trunk_group_had_log2(6, &[2560, 2560, 2560]), 6);
+        assert_eq!(PackProfile::Q2M.trunk_group_had_log2(7, &[2560, 2560, 2560]), 7);
+        assert_eq!(PackProfile::Q2M.trunk_group_had_log2(7, &[2560, 192]), 0);
+        assert_eq!(PackProfile::Q2M.trunk_group_had_log2(6, &[2560, 192]), 6);
+
+        // Edge layers (layer 0 + final 2 layers) & full attention -> Q3_G32; middle sliding/DeltaNet & MLP -> Q2_G64
+        assert_eq!(PackProfile::Q2M.trunk_quant(0, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q3G32);
+        assert_eq!(PackProfile::Q2M.trunk_quant(22, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q3G32);
+        assert_eq!(PackProfile::Q2M.trunk_quant(23, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q3G32);
+        assert_eq!(PackProfile::Q2M.trunk_quant(3, 24, TrunkKind::FullAttn, 2048), MatrixQuant::Q3G32);
+        assert_eq!(PackProfile::Q2M.trunk_quant(3, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q2G64);
+        assert_eq!(PackProfile::Q2M.trunk_quant(1, 24, TrunkKind::SlidingOrDeltaNet, 2048), MatrixQuant::Q2G64);
+        assert_eq!(PackProfile::Q2M.trunk_quant(1, 24, TrunkKind::Mlp, 6144), MatrixQuant::Q2G64);
+
+        // 1. Qwen3.5-2B (24L, hs=2048, inter=6144, full attn every 4th layer)
+        let mut st_qwen2b = PackStats::default();
+        for l in 0..24usize {
+            let is_full = (l + 1) % 4 == 0;
+            if is_full {
+                for &(r, c) in &[(4096, 2048), (512, 2048), (512, 2048), (2048, 2048)] {
+                    let q = PackProfile::Q2M.trunk_quant(l, 24, TrunkKind::FullAttn, c);
+                    st_qwen2b.record_trunk(r, c, quant_total_bytes(q, r, c));
+                }
+            } else {
+                for &(r, c) in &[(6144, 2048), (2048, 2048), (2048, 2048)] {
+                    let q = PackProfile::Q2M.trunk_quant(l, 24, TrunkKind::SlidingOrDeltaNet, c);
+                    st_qwen2b.record_trunk(r, c, quant_total_bytes(q, r, c));
+                }
+            }
+            for &(r, c) in &[(6144, 2048), (6144, 2048), (2048, 6144)] {
+                let q = PackProfile::Q2M.trunk_quant(l, 24, TrunkKind::Mlp, c);
+                st_qwen2b.record_trunk(r, c, quant_total_bytes(q, r, c));
+            }
+        }
+        let bpw_qwen2b = st_qwen2b.trunk_bpw();
+        assert!(
+            (2.35..=2.50).contains(&bpw_qwen2b),
+            "Qwen3.5-2B trunk bpw={bpw_qwen2b:.3} outside 2.35..=2.50"
+        );
+
+        // 2. Gemma4-E4B (42L, hs=2560, inter=10240, full attn every 6th layer, 18 shared KV layers)
+        let mut st_gemma = PackStats::default();
+        for l in 0..42usize {
+            let is_full = (l + 1) % 6 == 0;
+            let shared = l >= 24;
+            let kind = if is_full { TrunkKind::FullAttn } else { TrunkKind::SlidingOrDeltaNet };
+            let (q_dim, kv_dim) = if is_full { (4096, 1024) } else { (2048, 512) };
+            for &(r, c) in &[(q_dim, 2560), (2560, q_dim)] {
+                let q = PackProfile::Q2M.trunk_quant(l, 42, kind, c);
+                st_gemma.record_trunk(r, c, quant_total_bytes(q, r, c));
+            }
+            if !shared {
+                for &(r, c) in &[(kv_dim, 2560), (kv_dim, 2560)] {
+                    let q = PackProfile::Q2M.trunk_quant(l, 42, kind, c);
+                    st_gemma.record_trunk(r, c, quant_total_bytes(q, r, c));
+                }
+            }
+            for &(r, c) in &[(10240, 2560), (10240, 2560), (2560, 10240)] {
+                let q = PackProfile::Q2M.trunk_quant(l, 42, TrunkKind::Mlp, c);
+                st_gemma.record_trunk(r, c, quant_total_bytes(q, r, c));
+            }
+        }
+        let bpw_gemma = st_gemma.trunk_bpw();
+        assert!(
+            (2.35..=2.50).contains(&bpw_gemma),
+            "Gemma4-E4B trunk bpw={bpw_gemma:.3} outside 2.35..=2.50"
+        );
     }
 
     // Minimal zero-dependency GGUF v3 builder for unit testing all 3 packer architectures.
@@ -2138,7 +3267,7 @@ mod tests {
         let gguf = test_tmp_file("gemma4.gguf");
         build_tiny_gemma4_gguf(&gguf);
 
-        for profile in [PackProfile::Q4, PackProfile::Q3M, PackProfile::Q3S] {
+        for profile in [PackProfile::Q4, PackProfile::Q3M, PackProfile::Q3S, PackProfile::Q2M] {
             let out = test_tmp_file(&format!("gemma4_{}.aegon", profile.as_str()));
             let mut events = Vec::new();
             let summary = pack_file(&gguf, &out, &PackOptions::new(profile), &mut |p| {
@@ -2149,19 +3278,40 @@ mod tests {
 
             assert_eq!(summary.arch, ModelArch::Gemma4);
             assert_eq!(summary.profile, profile);
+            assert_eq!(summary.had_log2, if profile == PackProfile::Q2M { 6 } else { 0 });
             assert!(summary.output_bytes > 4096);
             assert!(!tmp_path_for(&out).exists(), ".tmp file must be cleaned up");
             assert_progress_monotonic_to_one(&events);
 
             let ws = WeightSource::open(&out).unwrap();
             assert_eq!(ws.arch(), ModelArch::Gemma4);
-            assert!(!ws.is_q3_g32("l0.gate"));
-            assert!(!ws.is_q3_g32("l2.gate"));
-            assert!(!ws.is_q3_g32("l3.gate"));
-            assert_eq!(ws.is_q3_g32("l1.gate"), matches!(profile, PackProfile::Q3M | PackProfile::Q3S));
-            assert_eq!(ws.is_q3_g32("l1.q"), matches!(profile, PackProfile::Q3S));
-            // ple_proj has cols=256 so always Q4 even in Q3S
-            assert!(!ws.is_q3_g32("l1.ple_proj"));
+            if profile == PackProfile::Q2M {
+                // Edge layers (0, 2, 3) -> rotated Q3_G32
+                assert!(ws.is_q3_g32("l0.gate"));
+                assert!(ws.is_q3_g32("l2.gate"));
+                assert!(ws.is_q3_g32("l3.gate"));
+                assert_eq!(ws.hadamard_log2("l0.gate"), 6);
+                // Middle sliding layer 1 -> rotated Q2_G64
+                assert!(ws.is_q2_g64("l1.gate"));
+                assert!(ws.is_q2_g64("l1.q"));
+                assert_eq!(ws.hadamard_log2("l1.gate"), 6);
+                assert_eq!(ws.hadamard_log2("l1.q"), 6);
+                // PLE never rotated, stays Q4
+                assert!(!ws.is_q3_g32("l1.ple_proj"));
+                assert!(!ws.is_q2_g64("l1.ple_proj"));
+                assert_eq!(ws.hadamard_log2("l1.ple_proj"), 0);
+                assert!(summary.stats.q2_g64_tensors > 0);
+                assert!(summary.stats.rotated_tensors > 0);
+            } else {
+                assert!(!ws.is_q3_g32("l0.gate"));
+                assert!(!ws.is_q3_g32("l2.gate"));
+                assert!(!ws.is_q3_g32("l3.gate"));
+                assert_eq!(ws.is_q3_g32("l1.gate"), matches!(profile, PackProfile::Q3M | PackProfile::Q3S));
+                assert_eq!(ws.is_q3_g32("l1.q"), matches!(profile, PackProfile::Q3S));
+                assert_eq!(ws.hadamard_log2("l1.gate"), 0);
+                // ple_proj has cols=256 so always Q4 even in Q3S
+                assert!(!ws.is_q3_g32("l1.ple_proj"));
+            }
 
             let _ = std::fs::remove_file(&out);
         }
@@ -2173,7 +3323,7 @@ mod tests {
         let gguf = test_tmp_file("qwen35.gguf");
         build_tiny_qwen35_gguf(&gguf);
 
-        for profile in [PackProfile::Q4, PackProfile::Q3M, PackProfile::Q3S] {
+        for profile in [PackProfile::Q4, PackProfile::Q3M, PackProfile::Q3S, PackProfile::Q2M] {
             let out = test_tmp_file(&format!("qwen35_{}.aegon", profile.as_str()));
             let mut events = Vec::new();
             let summary = pack_file(&gguf, &out, &PackOptions::new(profile), &mut |p| {
@@ -2188,14 +3338,24 @@ mod tests {
 
             let ws = WeightSource::open(&out).unwrap();
             assert_eq!(ws.arch(), ModelArch::Qwen35);
-            assert_eq!(
-                ws.is_q3_g32("blk.1.ffn_gate.weight"),
-                matches!(profile, PackProfile::Q3M | PackProfile::Q3S)
-            );
-            assert_eq!(
-                ws.is_q3_g32("blk.1.attn_qkv.weight"),
-                matches!(profile, PackProfile::Q3S)
-            );
+            if profile == PackProfile::Q2M {
+                assert!(ws.is_q2_g64("blk.1.ffn_gate.weight"));
+                assert!(ws.is_q2_g64("blk.1.attn_qkv.weight"));
+                assert_eq!(ws.hadamard_log2("blk.1.ffn_gate.weight"), 6);
+                assert_eq!(ws.hadamard_log2("blk.1.attn_qkv.weight"), 6);
+                assert!(ws.is_q3_g32("blk.3.attn_q.weight"));
+                assert_eq!(ws.hadamard_log2("blk.3.attn_q.weight"), 6);
+            } else {
+                assert_eq!(
+                    ws.is_q3_g32("blk.1.ffn_gate.weight"),
+                    matches!(profile, PackProfile::Q3M | PackProfile::Q3S)
+                );
+                assert_eq!(
+                    ws.is_q3_g32("blk.1.attn_qkv.weight"),
+                    matches!(profile, PackProfile::Q3S)
+                );
+                assert_eq!(ws.hadamard_log2("blk.1.ffn_gate.weight"), 0);
+            }
             let _ = std::fs::remove_file(&out);
         }
         let _ = std::fs::remove_file(&gguf);
@@ -2205,31 +3365,35 @@ mod tests {
     fn pack_file_qwen4_moe_q2g32_progress_and_roundtrip() {
         let gguf = test_tmp_file("qwen4_moe.gguf");
         build_tiny_qwen4_moe_gguf(&gguf);
-        let out = test_tmp_file("qwen4_moe.aegon");
 
-        let mut events = Vec::new();
-        let summary = pack_file(&gguf, &out, &PackOptions::new(PackProfile::Q4), &mut |p| {
-            events.push(p);
-            true
-        })
-        .unwrap();
+        for profile in [PackProfile::Q4, PackProfile::Q2M] {
+            let out = test_tmp_file(&format!("qwen4_moe_{}.aegon", profile.as_str()));
+            let mut events = Vec::new();
+            let summary = pack_file(&gguf, &out, &PackOptions::new(profile), &mut |p| {
+                events.push(p);
+                true
+            })
+            .unwrap();
 
-        assert_eq!(summary.arch, ModelArch::Qwen4Moe);
-        assert_eq!(summary.stats.q2_tensors, 2);
-        assert!(summary.stats.q2_bytes > 0);
-        assert!(!tmp_path_for(&out).exists());
-        assert_progress_monotonic_to_one(&events);
+            assert_eq!(summary.arch, ModelArch::Qwen4Moe);
+            assert_eq!(summary.stats.q2_g32_tensors, 2);
+            assert!(summary.stats.q2_g32_bytes > 0);
+            assert!(!tmp_path_for(&out).exists());
+            assert_progress_monotonic_to_one(&events);
 
-        let ws = WeightSource::open(&out).unwrap();
-        assert_eq!(ws.arch(), ModelArch::Qwen4Moe);
-        for l in 0..2 {
-            for eid in 0..10 {
-                let slice = ws.aegon_q2g32_expert(l, eid).unwrap();
-                assert!(!slice.is_empty());
+            let ws = WeightSource::open(&out).unwrap();
+            assert_eq!(ws.arch(), ModelArch::Qwen4Moe);
+            let exp_had = if profile == PackProfile::Q2M { 6 } else { 0 };
+            for l in 0..2 {
+                assert_eq!(ws.hadamard_log2(&format!("blk.{l}.exps_q2g32")), exp_had);
+                for eid in 0..10 {
+                    let slice = ws.aegon_q2g32_expert(l, eid).unwrap();
+                    assert!(!slice.is_empty());
+                }
             }
-        }
 
-        let _ = std::fs::remove_file(&out);
+            let _ = std::fs::remove_file(&out);
+        }
         let _ = std::fs::remove_file(&gguf);
     }
 

@@ -59,12 +59,13 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_q3_dot16_unpacked(
     return d;
 }
 
-// 4-thread pure-HVX Q3_G32 quarter-packed activation quantizer (cols % 512 == 0).
+// 4-thread pure-HVX Q3_G32 quarter-packed activation quantizer (cols % 512 == 0, with optional FWHT).
 __attribute__((noinline))
 static void run_quant_q3_slice(uint32_t tid) {
     const quant_job_t *qj = &g_ctx.quant_job;
     uint32_t n_groups = qj->cols >> 5;
     uint32_t n_g16 = n_groups >> 4;
+    uint32_t had_log2 = qj->had_log2;
     uint32_t nt = g_ctx.n_threads;
     uint32_t chunk = (n_g16 + nt - 1u) / nt;
     uint32_t b0 = tid * chunk;
@@ -83,15 +84,22 @@ static void run_quant_q3_slice(uint32_t tid) {
     for (uint32_t g16 = b0; g16 < b1; g16++) {
         uint32_t g_base = g16 << 4;
         HVX_Vector acc0 = v_zero, acc1 = v_zero, acc2 = v_zero, acc3 = v_zero;
-        for (uint32_t k = 0; k < 16u; k++) {
-            uint32_t g = g_base + k;
-            const float *p = qj->src0 + (g << 5);
-            HVX_Vector v = x_al ? *(const HVX_Vector *)p : hvx_load_unaligned(p);
-            HVX_Vector vb = hvx_quant_group32_q3_vec(v, &sc_dst[g], &sum_dst[g]);
-            acc0 = Q6_V_valign_VVR(vb, acc0, 8);
-            acc1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), acc1, 8);
-            acc2 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc2, 8);
-            acc3 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 24), acc3, 8);
+        for (uint32_t q4 = 0; q4 < 16u; q4 += 4u) {
+            uint32_t g0 = g_base + q4;
+            HVX_Vector v[4];
+            for (uint32_t j = 0; j < 4u; j++) {
+                const float *p = qj->src0 + ((g0 + j) << 5);
+                v[j] = x_al ? *(const HVX_Vector *)p : hvx_load_unaligned(p);
+            }
+            hvx_fwht_apply4(&v[0], &v[1], &v[2], &v[3], had_log2);
+            for (uint32_t j = 0; j < 4u; j++) {
+                uint32_t g = g0 + j;
+                HVX_Vector vb = hvx_quant_group32_q3_vec(v[j], &sc_dst[g], &sum_dst[g]);
+                acc0 = Q6_V_valign_VVR(vb, acc0, 8);
+                acc1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), acc1, 8);
+                acc2 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc2, 8);
+                acc3 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 24), acc3, 8);
+            }
         }
         vq0[g16] = acc0;
         vq1[g16] = acc1;
@@ -108,12 +116,13 @@ static void run_quant_q3_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX GeGLU/SwiGLU + Q3_G32 quantization (fallback when gate & up have mixed precision).
+// 4-thread pure-HVX GeGLU/SwiGLU + optional FWHT + Q3_G32 quantization (fallback when gate & up have mixed precision).
 __attribute__((noinline))
 static void run_glu_quant_q3_slice(uint32_t tid, uint32_t is_silu) {
     const quant_job_t *qj = &g_ctx.quant_job;
     uint32_t n_groups = qj->cols >> 5;
     uint32_t n_g16 = n_groups >> 4;
+    uint32_t had_log2 = qj->had_log2;
     uint32_t nt = g_ctx.n_threads;
     uint32_t chunk = (n_g16 + nt - 1u) / nt;
     uint32_t b0 = tid * chunk;
@@ -132,20 +141,28 @@ static void run_glu_quant_q3_slice(uint32_t tid, uint32_t is_silu) {
     for (uint32_t g16 = b0; g16 < b1; g16++) {
         uint32_t g_base = g16 << 4;
         HVX_Vector acc0 = v_zero, acc1 = v_zero, acc2 = v_zero, acc3 = v_zero;
-        for (uint32_t k = 0; k < 16u; k++) {
-            uint32_t g = g_base + k;
-            const float *gp = qj->src0 + (g << 5);
-            const float *up = qj->src1 + (g << 5);
-            HVX_Vector vg = al ? *(const HVX_Vector *)gp : hvx_load_unaligned(gp);
-            HVX_Vector vu = al ? *(const HVX_Vector *)up : hvx_load_unaligned(up);
-            HVX_Vector va = is_silu
-                ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(vg), vu))
-                : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(vg), vu));
-            HVX_Vector vb = hvx_quant_group32_q3_vec(va, &sc_dst[g], &sum_dst[g]);
-            acc0 = Q6_V_valign_VVR(vb, acc0, 8);
-            acc1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), acc1, 8);
-            acc2 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc2, 8);
-            acc3 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 24), acc3, 8);
+        for (uint32_t q4 = 0; q4 < 16u; q4 += 4u) {
+            uint32_t g0 = g_base + q4;
+            HVX_Vector v[4];
+            for (uint32_t j = 0; j < 4u; j++) {
+                uint32_t g = g0 + j;
+                const float *gp = qj->src0 + (g << 5);
+                const float *up = qj->src1 + (g << 5);
+                HVX_Vector vg = al ? *(const HVX_Vector *)gp : hvx_load_unaligned(gp);
+                HVX_Vector vu = al ? *(const HVX_Vector *)up : hvx_load_unaligned(up);
+                v[j] = is_silu
+                    ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(vg), vu))
+                    : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(vg), vu));
+            }
+            hvx_fwht_apply4(&v[0], &v[1], &v[2], &v[3], had_log2);
+            for (uint32_t j = 0; j < 4u; j++) {
+                uint32_t g = g0 + j;
+                HVX_Vector vb = hvx_quant_group32_q3_vec(v[j], &sc_dst[g], &sum_dst[g]);
+                acc0 = Q6_V_valign_VVR(vb, acc0, 8);
+                acc1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), acc1, 8);
+                acc2 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc2, 8);
+                acc3 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 24), acc3, 8);
+            }
         }
         vq0[g16] = acc0;
         vq1[g16] = acc1;
@@ -1179,45 +1196,10 @@ static void run_q3_gemv_subblock(
     }
 }
 
+// Shared l2fetch Q3_G32 fused gate+up+GLU+FWHT+quant loop over row-groups [g_start..g_end).
 __attribute__((noinline))
-static void hvx_q3_glu_quant_block(
-    const float * __restrict g64, const float * __restrict u64,
-    uint32_t g, uint32_t ng, const q3_gemv_glu_job_t * __restrict gj
-) {
-    uint32_t is_silu = gj->is_silu;
-    uint32_t dst_is_q3 = gj->dst_is_q3;
-    for (uint32_t k = 0; k < ng; k++) {
-        uint32_t gk = g + k;
-        HVX_Vector vg = *(const HVX_Vector *)(g64 + (k << 5));
-        HVX_Vector vu = *(const HVX_Vector *)(u64 + (k << 5));
-        HVX_Vector vact = is_silu
-            ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(vg), vu))
-            : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(vg), vu));
-        if (dst_is_q3) {
-            HVX_Vector vb = hvx_quant_group32_q3_vec(vact, &gj->dst_q3_sc_hf[gk], &gj->dst_q3_sum_x7[gk]);
-            hvx_store_group32_q3(
-                vb,
-                (uint32_t *)(gj->dst_q3[0] + (gk << 3)),
-                (uint32_t *)(gj->dst_q3[1] + (gk << 3)),
-                (uint32_t *)(gj->dst_q3[2] + (gk << 3)),
-                (uint32_t *)(gj->dst_q3[3] + (gk << 3))
-            );
-        } else {
-            HVX_Vector vb = hvx_quant_group32_vec(
-                vact, &gj->dst_q4_sc_hf[gk], &gj->dst_q4_sc_f32[gk], &gj->dst_q4_sum_x8[gk]
-            );
-            hvx_store_group32_lohi(
-                vb,
-                (uint32_t *)(gj->dst_q4_lo + (gk << 4)),
-                (uint32_t *)(gj->dst_q4_hi + (gk << 4))
-            );
-        }
-    }
-}
-
-// Shared l2fetch Q3_G32 fused gate+up+GLU+quant loop over row-groups [g_start..g_end).
 static void run_q3_gemv_glu_quant_range(
-    const q3_gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t tid
+    const q3_gemv_glu_job_t *gj, uint32_t g_start, uint32_t g_end, uint32_t unit_g, uint32_t tid
 ) {
     if (g_start >= g_end) return;
     uint32_t rows = gj->rows;
@@ -1236,22 +1218,20 @@ static void run_q3_gemv_glu_quant_range(
         r_safe_limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
     }
 
-    float g64[64] __attribute__((aligned(128)));
-    float u64[64] __attribute__((aligned(128)));
+    float g128[128] __attribute__((aligned(128)));
+    float u128[128] __attribute__((aligned(128)));
 
     // Warmup L2 prefetch for first gate block
     {
-        uint32_t first_ng = (g_end - g_start) >= 2u ? 2u : 1u;
-        uint32_t first_rows = first_ng << 5;
+        uint32_t first_rows = unit_g << 5;
         uint32_t r_first = g_start << 5;
         l2fetch_1d(gj->gate_lo2 + (size_t)r_first * lo2_stride, first_rows * lo2_stride);
         l2fetch_1d(gj->gate_hi1 + (size_t)r_first * hi1_stride, first_rows * hi1_stride);
         l2fetch_1d(gj->gate_sc  + (size_t)r_first * n_col_groups, first_rows * sc_row_bytes);
     }
 
-    for (uint32_t g = g_start; g < g_end; ) {
-        uint32_t ng = (g_end - g) >= 2u ? 2u : 1u;
-        uint32_t blk_rows = ng << 5;
+    for (uint32_t g = g_start; g < g_end; g += unit_g) {
+        uint32_t blk_rows = unit_g << 5;
         uint32_t r_base = g << 5;
         uint32_t fast_safe = (r_base + blk_rows <= r_safe_limit) ? 1u : 0u;
 
@@ -1259,39 +1239,18 @@ static void run_q3_gemv_glu_quant_range(
         l2fetch_1d(gj->up_lo2 + (size_t)r_base * lo2_stride, blk_rows * lo2_stride);
         l2fetch_1d(gj->up_hi1 + (size_t)r_base * hi1_stride, blk_rows * hi1_stride);
         l2fetch_1d(gj->up_sc  + (size_t)r_base * n_col_groups, blk_rows * sc_row_bytes);
-        run_q3_gemv_subblock(gj->gate_lo2, gj->gate_hi1, gj->gate_sc, g64, r_base, blk_rows, cols, fast_safe, v_tail_mask, pad64);
+        run_q3_gemv_subblock(gj->gate_lo2, gj->gate_hi1, gj->gate_sc, g128, r_base, blk_rows, cols, fast_safe, v_tail_mask, pad64);
 
         // Cross-handoff prefetch: prefetch next gate block while running up
-        if (g + ng < g_end) {
-            uint32_t next_ng = (g_end - (g + ng)) >= 2u ? 2u : 1u;
-            uint32_t next_rows = next_ng << 5;
-            uint32_t r_next = (g + ng) << 5;
-            l2fetch_1d(gj->gate_lo2 + (size_t)r_next * lo2_stride, next_rows * lo2_stride);
-            l2fetch_1d(gj->gate_hi1 + (size_t)r_next * hi1_stride, next_rows * hi1_stride);
-            l2fetch_1d(gj->gate_sc  + (size_t)r_next * n_col_groups, next_rows * sc_row_bytes);
+        if (g + unit_g < g_end) {
+            uint32_t r_next = (g + unit_g) << 5;
+            l2fetch_1d(gj->gate_lo2 + (size_t)r_next * lo2_stride, blk_rows * lo2_stride);
+            l2fetch_1d(gj->gate_hi1 + (size_t)r_next * hi1_stride, blk_rows * hi1_stride);
+            l2fetch_1d(gj->gate_sc  + (size_t)r_next * n_col_groups, blk_rows * sc_row_bytes);
         }
-        run_q3_gemv_subblock(gj->up_lo2, gj->up_hi1, gj->up_sc, u64, r_base, blk_rows, cols, fast_safe, v_tail_mask, pad64);
+        run_q3_gemv_subblock(gj->up_lo2, gj->up_hi1, gj->up_sc, u128, r_base, blk_rows, cols, fast_safe, v_tail_mask, pad64);
 
-        hvx_q3_glu_quant_block(g64, u64, g, ng, gj);
-        g += ng;
-    }
-}
-
-static inline void hvx_q3_glu_pad_tail(const q3_gemv_glu_job_t *gj, uint32_t n_row_groups) {
-    uint32_t pad_end = (n_row_groups + 63u) & ~63u;
-    if (gj->dst_is_q3) {
-        for (uint32_t g = n_row_groups; g < pad_end; g++) {
-            gj->dst_q3_sc_hf[g] = 0;
-            gj->dst_q3_sum_x7[g] = 0;
-            __asm__ volatile("" ::: "memory");
-        }
-    } else {
-        for (uint32_t g = n_row_groups; g < pad_end; g++) {
-            gj->dst_q4_sc_f32[g] = 0.0f;
-            gj->dst_q4_sc_hf[g] = 0;
-            gj->dst_q4_sum_x8[g] = 0;
-            __asm__ volatile("" ::: "memory");
-        }
+        hvx_glu_fwht_quant_store_block(g128, u128, g, unit_g, gj->is_silu, gj->dst_dtype, gj->dst_had_log2, &gj->dst);
     }
 }
 
@@ -1301,17 +1260,19 @@ static void run_q3_gemv_glu_quant_slice(uint32_t tid) {
     uint32_t nt = g_ctx.n_threads;
     uint32_t rows = gj->rows;
     uint32_t n_row_groups = rows >> 5;
-    uint32_t chunk_g = (n_row_groups + nt - 1u) / nt;
-    uint32_t g0 = tid * chunk_g;
-    uint32_t g1 = g0 + chunk_g;
+    uint32_t unit_g = ((n_row_groups & 3u) == 0u) ? 4u : (((n_row_groups & 1u) == 0u) ? 2u : 1u);
+    uint32_t n_units = n_row_groups / unit_g;
+    uint32_t chunk_u = (n_units + nt - 1u) / nt;
+    uint32_t g0 = (tid * chunk_u) * unit_g;
+    uint32_t g1 = ((tid + 1u) * chunk_u) * unit_g;
     if (g0 >= n_row_groups) return;
     if (g1 > n_row_groups) g1 = n_row_groups;
 
-    run_q3_gemv_glu_quant_range(gj, g0, g1, tid);
-    if (tid == 0u) hvx_q3_glu_pad_tail(gj, n_row_groups);
+    run_q3_gemv_glu_quant_range(gj, g0, g1, unit_g, tid);
+    if (tid == 0u) hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
 }
 
-// Hardware User DMA double-buffered Q3_G32 fused gate+up+GeGLU/SwiGLU+quant!
+// Hardware User DMA double-buffered Q3_G32 fused gate+up+GeGLU/SwiGLU+FWHT+quant!
 // Streams gate (lo2+hi1+sc) + up (lo2+hi1+sc) for the same row block in ONE 6-desc chained launch.
 // Per-thread 128 KB ping-pong slot layout:
 //   [0   ..  32 KB) : gate_lo2  (128B aligned)
@@ -1327,9 +1288,12 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
     uint32_t rows = gj->rows;
     uint32_t cols = gj->cols;
     uint32_t n_row_groups = rows >> 5;
-    uint32_t chunk_g = (n_row_groups + nt - 1u) / nt;
-    uint32_t g0 = tid * chunk_g;
-    uint32_t g1 = g0 + chunk_g;
+    uint32_t unit_g = ((n_row_groups & 3u) == 0u) ? 4u : (((n_row_groups & 1u) == 0u) ? 2u : 1u);
+    uint32_t unit_rows = unit_g << 5;
+    uint32_t n_units = n_row_groups / unit_g;
+    uint32_t chunk_u = (n_units + nt - 1u) / nt;
+    uint32_t g0 = (tid * chunk_u) * unit_g;
+    uint32_t g1 = ((tid + 1u) * chunk_u) * unit_g;
     if (g0 >= n_row_groups) return;
     if (g1 > n_row_groups) g1 = n_row_groups;
 
@@ -1339,7 +1303,7 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
     uint32_t sc_row_bytes = n_col_groups << 1;
 
     // Largest power-of-2 tile rows in {64, 32, 16, 8, 4, 2} fitting gate+up in 128 KB with >= 1024B scale padding.
-    uint32_t sub_rows = 64u;
+    uint32_t sub_rows = (unit_rows < 64u) ? unit_rows : 64u;
     while (sub_rows >= 2u) {
         if (sub_rows * lo2_stride <= 32u * 1024u
             && sub_rows * hi1_stride <= 16u * 1024u
@@ -1354,8 +1318,8 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
         || (cols & 511u) != 0u
         || sub_rows < 2u) {
         __atomic_fetch_or(&g_ctx.q3_glu_job.udma_flags, UDMA_STAT_FLAG_FALLBACK, __ATOMIC_RELAXED);
-        run_q3_gemv_glu_quant_range(gj, g0, g1, tid);
-        if (tid == 0u) hvx_q3_glu_pad_tail(gj, n_row_groups);
+        run_q3_gemv_glu_quant_range(gj, g0, g1, unit_g, tid);
+        if (tid == 0u) hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
         return;
     }
 
@@ -1372,8 +1336,8 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
     uint32_t dm_st = 0u;
     uint32_t sw_flags = UDMA_STAT_FLAG_USED;
 
-    float g64[64] __attribute__((aligned(128)));
-    float u64[64] __attribute__((aligned(128)));
+    float g128[128] __attribute__((aligned(128)));
+    float u128[128] __attribute__((aligned(128)));
 
     uint32_t r0 = g0 << 5;
     uint32_t r1 = g1 << 5;
@@ -1405,7 +1369,7 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
         if (rc != UDMA_OK) {
             sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
             __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
-            run_q3_gemv_glu_quant_range(gj, r_cur >> 5, g1, tid);
+            run_q3_gemv_glu_quant_range(gj, (r_cur & ~(unit_rows - 1u)) >> 5, g1, unit_g, tid);
             break;
         }
 
@@ -1431,29 +1395,20 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
             udma_start(d0);
         }
 
-        if (sub_rows >= 32u) {
-            run_q3_gemv_subblock_vtcm(
-                slot_buf[cur] + 0u, slot_buf[cur] + 32u * 1024u,
-                (const uint16_t *)(slot_buf[cur] + 48u * 1024u), g64, take_cur, cols, pad64
+        uint32_t acc_off = r_cur & (unit_rows - 1u);
+        run_q3_gemv_subblock_vtcm(
+            slot_buf[cur] + 0u, slot_buf[cur] + 32u * 1024u,
+            (const uint16_t *)(slot_buf[cur] + 48u * 1024u), g128 + acc_off, take_cur, cols, pad64
+        );
+        run_q3_gemv_subblock_vtcm(
+            slot_buf[cur] + 64u * 1024u, slot_buf[cur] + 96u * 1024u,
+            (const uint16_t *)(slot_buf[cur] + 112u * 1024u), u128 + acc_off, take_cur, cols, pad64
+        );
+        if (acc_off + take_cur == unit_rows) {
+            hvx_glu_fwht_quant_store_block(
+                g128, u128, (r_cur + take_cur - unit_rows) >> 5, unit_g,
+                gj->is_silu, gj->dst_dtype, gj->dst_had_log2, &gj->dst
             );
-            run_q3_gemv_subblock_vtcm(
-                slot_buf[cur] + 64u * 1024u, slot_buf[cur] + 96u * 1024u,
-                (const uint16_t *)(slot_buf[cur] + 112u * 1024u), u64, take_cur, cols, pad64
-            );
-            hvx_q3_glu_quant_block(g64, u64, r_cur >> 5, take_cur >> 5, gj);
-        } else {
-            uint32_t acc_off = r_cur & 31u;
-            run_q3_gemv_subblock_vtcm(
-                slot_buf[cur] + 0u, slot_buf[cur] + 32u * 1024u,
-                (const uint16_t *)(slot_buf[cur] + 48u * 1024u), g64 + acc_off, take_cur, cols, pad64
-            );
-            run_q3_gemv_subblock_vtcm(
-                slot_buf[cur] + 64u * 1024u, slot_buf[cur] + 96u * 1024u,
-                (const uint16_t *)(slot_buf[cur] + 112u * 1024u), u64 + acc_off, take_cur, cols, pad64
-            );
-            if (acc_off + take_cur == 32u) {
-                hvx_q3_glu_quant_block(g64, u64, r_cur >> 5, 1u, gj);
-            }
         }
 
         r_cur = r_next;
@@ -1461,7 +1416,7 @@ static void run_q3_gemv_glu_quant_udma_slice(uint32_t tid) {
         cur = nxt;
     }
 
-    if (tid == 0u) hvx_q3_glu_pad_tail(gj, n_row_groups);
+    if (tid == 0u) hvx_glu_pad_dst_tail(n_row_groups, gj->dst_dtype, &gj->dst);
     __atomic_fetch_or(&g_ctx.q3_glu_job.udma_status, dm_st, __ATOMIC_RELAXED);
     __atomic_fetch_or(&g_ctx.q3_glu_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
@@ -2204,13 +2159,14 @@ static void run_q3_gemm_batch_slice(uint32_t tid) {
     }
 }
 
-// 4-thread pure-HVX batched Q3_G32 quantization (with optional SiLU/GeLU fusion) into VTCM xb_q3_vtcm!
+// 4-thread pure-HVX batched Q3_G32 quantization (with optional SiLU/GeLU + FWHT fusion) into VTCM xb_q3_vtcm!
 // mode: 0 = plain quant (src0), 1 = SwiGLU (silu(src0)*src1), 2 = GeGLU (gelu(src0)*src1).
 __attribute__((noinline))
 static void run_quant_q3_batch_common(uint32_t tid, uint32_t mode) {
     const quant_job_t *qj = &g_ctx.quant_job;
     uint32_t cols = qj->cols;
     uint32_t batch = qj->batch;
+    uint32_t had_log2 = qj->had_log2;
     uint32_t n_groups = cols >> 5;
     uint32_t n_g16 = n_groups >> 4;
     uint32_t total = batch * n_g16;
@@ -2232,23 +2188,29 @@ static void run_quant_q3_batch_common(uint32_t tid, uint32_t mode) {
         const float *p0 = qj->src0 + (size_t)t * cols + (g_base << 5);
         const float *p1 = (mode != 0u) ? (qj->src1 + (size_t)t * cols + (g_base << 5)) : NULL;
         HVX_Vector acc0 = v_zero, acc1 = v_zero, acc2 = v_zero, acc3 = v_zero;
-        for (uint32_t k = 0; k < 16u; k++) {
-            uint32_t g = g_base + k;
-            HVX_Vector v0 = al ? ((const HVX_Vector *)p0)[k] : hvx_load_unaligned(p0 + (k << 5));
-            HVX_Vector va;
-            if (mode == 0u) {
-                va = v0;
-            } else {
-                HVX_Vector v1 = al ? ((const HVX_Vector *)p1)[k] : hvx_load_unaligned(p1 + (k << 5));
-                va = (mode == 1u)
-                    ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(v0), v1))
-                    : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(v0), v1));
+        for (uint32_t q4 = 0; q4 < 16u; q4 += 4u) {
+            HVX_Vector v[4];
+            for (uint32_t j = 0; j < 4u; j++) {
+                uint32_t k = q4 + j;
+                HVX_Vector x0 = al ? ((const HVX_Vector *)p0)[k] : hvx_load_unaligned(p0 + (k << 5));
+                if (mode == 0u) {
+                    v[j] = x0;
+                } else {
+                    HVX_Vector x1 = al ? ((const HVX_Vector *)p1)[k] : hvx_load_unaligned(p1 + (k << 5));
+                    v[j] = (mode == 1u)
+                        ? Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_silu_fast(x0), x1))
+                        : Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(hvx_gelu_tanh(x0), x1));
+                }
             }
-            HVX_Vector vb = hvx_quant_group32_q3_vec(va, &g_xb_q3_sc[t][g], &g_xb_q3_sum_x7[t][g]);
-            acc0 = Q6_V_valign_VVR(vb, acc0, 8);
-            acc1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), acc1, 8);
-            acc2 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc2, 8);
-            acc3 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 24), acc3, 8);
+            hvx_fwht_apply4(&v[0], &v[1], &v[2], &v[3], had_log2);
+            for (uint32_t j = 0; j < 4u; j++) {
+                uint32_t g = g_base + q4 + j;
+                HVX_Vector vb = hvx_quant_group32_q3_vec(v[j], &g_xb_q3_sc[t][g], &g_xb_q3_sum_x7[t][g]);
+                acc0 = Q6_V_valign_VVR(vb, acc0, 8);
+                acc1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), acc1, 8);
+                acc2 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc2, 8);
+                acc3 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 24), acc3, 8);
+            }
         }
         HVX_Vector *vout = (HVX_Vector *)(g_ctx.xb_q3_vtcm + (size_t)t * XB_Q3_STRIDE_BYTES) + (g16 << 2);
         vout[0] = acc0;

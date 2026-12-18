@@ -23,6 +23,10 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::{
+    MAT_DTYPE_Q3_G32, alloc_dsp_mat, copy_dsp_mat, mat_dtype_at, merge_group_had, pack_had_log2,
+    pack_mat_dtype,
+};
 
 const MAX_SLAB_LAYERS: usize = 16;
 const LAYERS_PER_SLAB: usize = 6; // 24 -> 4 slabs (~240 MB), 32 -> 6 slabs (~330 MB)
@@ -575,8 +579,10 @@ struct Qwen35LayerDesc {
     ffn_gate_hi_off: u32,
     ffn_up_hi_off: u32,
     ffn_down_hi_off: u32,
+    mat_dtypes: u32,
+    had_log2_pack: u32,
 }
-const _: () = assert!(std::mem::size_of::<Qwen35LayerDesc>() == 196);
+const _: () = assert!(std::mem::size_of::<Qwen35LayerDesc>() == 204);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -675,7 +681,7 @@ impl Qwen35HexagonModel {
         let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
         let dsp_handle = rpc.open(uri)?;
 
-        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ optional AEGON_HVX_UDMA self-probe)
+        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA self-probe, ON by default; AEGON_HVX_UDMA=0 opts out)
         let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
             Ok(out) => out,
             Err(e) => {
@@ -748,29 +754,6 @@ impl Qwen35HexagonModel {
                 *cur += len;
                 Ok(off)
             };
-            let use_q3 = |name: &str, cols: usize| -> bool {
-                cols >= 512 && cols % 512 == 0 && weights.is_q3_g32(name)
-            };
-            let alloc_mat = |cur: &mut u64, name: &str, rows: usize, cols: usize| -> Result<(u32, u32, u32, bool), String> {
-                let is_q3 = use_q3(name, cols);
-                let len = if is_q3 {
-                    weights.q3_soa_size_bytes(name)? as u64
-                } else {
-                    weights.q4_soa_size_bytes(name)? as u64
-                };
-                *cur = align_up(*cur, DATA_ALIGN);
-                let off = *cur as u32;
-                *cur += len;
-                if is_q3 {
-                    let hi = off + q3_g32_hi1_offset(rows, cols) as u32;
-                    let sc = off + q3_g32_scales_offset(rows, cols) as u32;
-                    Ok((off, hi, sc, true))
-                } else {
-                    let sc = off + q4_g32_scales_offset(rows, cols) as u32;
-                    Ok((off, 0u32, sc, false))
-                }
-            };
-
             for (li, l) in (start..end).enumerate() {
                 let p = format!("blk.{l}");
                 let is_full = cfg.is_full_attention(l);
@@ -789,15 +772,34 @@ impl Qwen35HexagonModel {
                     d.state_s_off = s_off;
                     d.snap_conv_off = snap_conv_off;
                     d.snap_s_off = snap_s_off;
-                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_qkv.weight"), qkv_dim, cfg.hidden_size)?;
+                    let qkv_name = format!("{p}.attn_qkv.weight");
+                    let (o, h, s, dt, qkv_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &qkv_name, qkv_dim, cfg.hidden_size)?;
                     d.qkv_qs_off = o; d.qkv_hi_off = h; d.qkv_sc_off = s;
-                    if q3 { d.q3_mask |= 1u32 << 0; }
-                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_gate.weight"), cfg.ssm_inner_size, cfg.hidden_size)?;
+                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
+                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+
+                    let gdn_name = format!("{p}.attn_gate.weight");
+                    let (o, h, s, dt, gdn_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &gdn_name, cfg.ssm_inner_size, cfg.hidden_size)?;
                     d.gate_dn_qs_off = o; d.gate_dn_hi_off = h; d.gate_dn_sc_off = s;
-                    if q3 { d.q3_mask |= 1u32 << 1; }
-                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ssm_out.weight"), cfg.hidden_size, cfg.ssm_inner_size)?;
+                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
+                    pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
+                    let in_had = merge_group_had(&format!("{p}.dn_in"), &qkv_name, qkv_had, &gdn_name, gdn_had)?;
+                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        &weights,
+                        &mut cursor,
+                        &format!("{p}.ssm_out.weight"),
+                        cfg.hidden_size,
+                        cfg.ssm_inner_size,
+                    )?;
                     d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
-                    if q3 { d.q3_mask |= 1u32 << 3; }
+                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
+                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+
                     d.ssm_alpha_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
                     d.ssm_beta_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_beta.weight"))?;
                     d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
@@ -810,29 +812,71 @@ impl Qwen35HexagonModel {
                     d.kv_v_off = v_off;
                     d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
                     d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
-                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_q.weight"), q_dim * 2, cfg.hidden_size)?;
+
+                    let q_name = format!("{p}.attn_q.weight");
+                    let (o, h, s, dt, q_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim * 2, cfg.hidden_size)?;
                     d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
-                    if q3 { d.q3_mask |= 1u32 << 0; }
-                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_k.weight"), kv_dim, cfg.hidden_size)?;
+                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
+                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+
+                    let k_name = format!("{p}.attn_k.weight");
+                    let (o, h, s, dt, k_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
                     d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
-                    if q3 { d.q3_mask |= 1u32 << 1; }
-                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_v.weight"), kv_dim, cfg.hidden_size)?;
+                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
+                    pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
+                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
+
+                    let v_name = format!("{p}.attn_v.weight");
+                    let (o, h, s, dt, v_had) =
+                        alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
                     d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
-                    if q3 { d.q3_mask |= 1u32 << 2; }
-                    let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.attn_output.weight"), cfg.hidden_size, q_dim)?;
+                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 2; }
+                    pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
+                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
+                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        &weights,
+                        &mut cursor,
+                        &format!("{p}.attn_output.weight"),
+                        cfg.hidden_size,
+                        q_dim,
+                    )?;
                     d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
-                    if q3 { d.q3_mask |= 1u32 << 3; }
+                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
+                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
                 }
 
-                let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ffn_gate.weight"), cfg.intermediate_size, cfg.hidden_size)?;
+                let fg_name = format!("{p}.ffn_gate.weight");
+                let (o, h, s, dt, fg_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &fg_name, cfg.intermediate_size, cfg.hidden_size)?;
                 d.ffn_gate_qs_off = o; d.ffn_gate_hi_off = h; d.ffn_gate_sc_off = s;
-                if q3 { d.q3_mask |= 1u32 << 4; }
-                let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ffn_up.weight"), cfg.intermediate_size, cfg.hidden_size)?;
+                if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 4; }
+                pack_mat_dtype(&mut d.mat_dtypes, 4, dt);
+
+                let fu_name = format!("{p}.ffn_up.weight");
+                let (o, h, s, dt, fu_had) =
+                    alloc_dsp_mat(&weights, &mut cursor, &fu_name, cfg.intermediate_size, cfg.hidden_size)?;
                 d.ffn_up_qs_off = o; d.ffn_up_hi_off = h; d.ffn_up_sc_off = s;
-                if q3 { d.q3_mask |= 1u32 << 5; }
-                let (o, h, s, q3) = alloc_mat(&mut cursor, &format!("{p}.ffn_down.weight"), cfg.hidden_size, cfg.intermediate_size)?;
+                if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 5; }
+                pack_mat_dtype(&mut d.mat_dtypes, 5, dt);
+                let gu_had = merge_group_had(&format!("{p}.ffn_gu"), &fg_name, fg_had, &fu_name, fu_had)?;
+                pack_had_log2(&mut d.had_log2_pack, 2, gu_had);
+
+                let (o, h, s, dt, fd_had) = alloc_dsp_mat(
+                    &weights,
+                    &mut cursor,
+                    &format!("{p}.ffn_down.weight"),
+                    cfg.hidden_size,
+                    cfg.intermediate_size,
+                )?;
                 d.ffn_down_qs_off = o; d.ffn_down_hi_off = h; d.ffn_down_sc_off = s;
-                if q3 { d.q3_mask |= 1u32 << 6; }
+                if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 6; }
+                pack_mat_dtype(&mut d.mat_dtypes, 6, dt);
+                pack_had_log2(&mut d.had_log2_pack, 3, fd_had);
 
                 descs[li] = d;
             }
@@ -849,27 +893,17 @@ impl Qwen35HexagonModel {
                 }
                 Ok(())
             };
-            let copy_mat = |buf: &mut [u8], name: &str, off: u32, is_q3: bool| -> Result<(), String> {
-                if is_q3 {
-                    let sz = weights.q3_soa_size_bytes(name)?;
-                    weights.write_matrix_as_q3_soa(name, &mut buf[off as usize..off as usize + sz])?;
-                } else {
-                    let sz = weights.q4_soa_size_bytes(name)?;
-                    weights.write_matrix_as_q4_soa(name, &mut buf[off as usize..off as usize + sz])?;
-                }
-                Ok(())
-            };
 
             for (li, l) in (start..end).enumerate() {
                 let p = format!("blk.{l}");
                 let d = &descs[li];
-                let q3m = d.q3_mask;
+                let md = d.mat_dtypes;
                 copy_f32(slab_slice, &format!("{p}.attn_norm.weight"), d.attn_norm_off)?;
                 copy_f32(slab_slice, &format!("{p}.post_attention_norm.weight"), d.post_attn_norm_off)?;
                 if d.is_full_attn == 0 {
-                    copy_mat(slab_slice, &format!("{p}.attn_qkv.weight"), d.qkv_qs_off, (q3m & (1 << 0)) != 0)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_gate.weight"), d.gate_dn_qs_off, (q3m & (1 << 1)) != 0)?;
-                    copy_mat(slab_slice, &format!("{p}.ssm_out.weight"), d.ssm_out_qs_off, (q3m & (1 << 3)) != 0)?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_qkv.weight"), d.qkv_qs_off, mat_dtype_at(md, 0))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_gate.weight"), d.gate_dn_qs_off, mat_dtype_at(md, 1))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ssm_out.weight"), d.ssm_out_qs_off, mat_dtype_at(md, 3))?;
                     copy_f32(slab_slice, &format!("{p}.ssm_alpha.weight"), d.ssm_alpha_f32_off)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_beta.weight"), d.ssm_beta_f32_off)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_conv1d.weight"), d.ssm_conv1d_off)?;
@@ -879,14 +913,14 @@ impl Qwen35HexagonModel {
                 } else {
                     copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
                     copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, (q3m & (1 << 0)) != 0)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, (q3m & (1 << 1)) != 0)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, (q3m & (1 << 2)) != 0)?;
-                    copy_mat(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, (q3m & (1 << 3)) != 0)?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, mat_dtype_at(md, 0))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, mat_dtype_at(md, 1))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, mat_dtype_at(md, 2))?;
+                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, mat_dtype_at(md, 3))?;
                 }
-                copy_mat(slab_slice, &format!("{p}.ffn_gate.weight"), d.ffn_gate_qs_off, (q3m & (1 << 4)) != 0)?;
-                copy_mat(slab_slice, &format!("{p}.ffn_up.weight"), d.ffn_up_qs_off, (q3m & (1 << 5)) != 0)?;
-                copy_mat(slab_slice, &format!("{p}.ffn_down.weight"), d.ffn_down_qs_off, (q3m & (1 << 6)) != 0)?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.ffn_gate.weight"), d.ffn_gate_qs_off, mat_dtype_at(md, 4))?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.ffn_up.weight"), d.ffn_up_qs_off, mat_dtype_at(md, 5))?;
+                copy_dsp_mat(&weights, slab_slice, &format!("{p}.ffn_down.weight"), d.ffn_down_qs_off, mat_dtype_at(md, 6))?;
             }
 
             let mut dsp_va = 0u64;
@@ -946,7 +980,11 @@ impl Qwen35HexagonModel {
         } else {
             (0u32, q4_g32_scales_offset(cfg.vocab_size, cfg.hidden_size) as u32)
         };
-        if std::env::var_os("AEGON_CPU_LM_HEAD").is_none() {
+        if std::env::var_os("AEGON_CPU_LM_HEAD").is_none()
+            && weights.hadamard_log2(&lm_head_name) == 0
+            && !weights.is_q2_g32(&lm_head_name)
+            && !weights.is_q2_g64(&lm_head_name)
+        {
             let sz_res = if lm_head_is_q3 {
                 weights.q3_soa_size_bytes(&lm_head_name)
             } else {

@@ -41,24 +41,25 @@ float read_scale(uint sc_word_off, uint sh_idx) {
     return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
 }
 
-float dot_u2_q2(uvec2 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3,
-                vec4 x4, vec4 x5, vec4 x6, vec4 x7, float sx) {
-    uint u0 = w.x;
-    uint u1 = w.y;
-    vec4 q0 = vec4(u0 & 3u, (u0 >> 8u) & 3u, (u0 >> 16u) & 3u, (u0 >> 24u) & 3u);
-    vec4 q1 = vec4(u1 & 3u, (u1 >> 8u) & 3u, (u1 >> 16u) & 3u, (u1 >> 24u) & 3u);
-    vec4 q2 = vec4((u0 >> 2u) & 3u, (u0 >> 10u) & 3u, (u0 >> 18u) & 3u, (u0 >> 26u) & 3u);
-    vec4 q3 = vec4((u1 >> 2u) & 3u, (u1 >> 10u) & 3u, (u1 >> 18u) & 3u, (u1 >> 26u) & 3u);
-    vec4 q4 = vec4((u0 >> 4u) & 3u, (u0 >> 12u) & 3u, (u0 >> 20u) & 3u, (u0 >> 28u) & 3u);
-    vec4 q5 = vec4((u1 >> 4u) & 3u, (u1 >> 12u) & 3u, (u1 >> 20u) & 3u, (u1 >> 28u) & 3u);
-    vec4 q6 = vec4((u0 >> 6u) & 3u, (u0 >> 14u) & 3u, (u0 >> 22u) & 3u, (u0 >> 30u) & 3u);
-    vec4 q7 = vec4((u1 >> 6u) & 3u, (u1 >> 14u) & 3u, (u1 >> 22u) & 3u, (u1 >> 30u) & 3u);
-    float d = dot(q0, x0) + dot(q1, x1) + dot(q2, x2) + dot(q3, x3)
-            + dot(q4, x4) + dot(q5, x5) + dot(q6, x6) + dot(q7, x7);
-    return d - sx;
+float dot_q2_g32_scaled(uvec2 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+                        vec4 x4, vec4 x5, vec4 x6, vec4 x7, float x_sum15_255) {
+    uint u = w.x;
+    float d = dot(unpackUnorm4x8(u & 0x03030303u), x0);
+    d +=      dot(unpackUnorm4x8((u >> 2u) & 0x03030303u), x2);
+    d +=      dot(unpackUnorm4x8((u >> 4u) & 0x03030303u), x4);
+    d +=      dot(unpackUnorm4x8((u >> 6u) & 0x03030303u), x6);
+
+    u = w.y;
+    d +=      dot(unpackUnorm4x8(u & 0x03030303u), x1);
+    d +=      dot(unpackUnorm4x8((u >> 2u) & 0x03030303u), x3);
+    d +=      dot(unpackUnorm4x8((u >> 4u) & 0x03030303u), x5);
+    d +=      dot(unpackUnorm4x8((u >> 6u) & 0x03030303u), x7);
+    return d - x_sum15_255;
 }
 
-float apply_silu(float g, float u) {
+float apply_silu(float g_s, float u_s) {
+    float g = g_s * 255.0;
+    float u = u_s * 255.0;
     return (g / (1.0 + exp(-clamp(g, -20.0, 20.0)))) * u;
 }
 
@@ -115,41 +116,41 @@ void main() {
                 uint xb = xb0 + g8;
                 vec4 x0 = x_in[xb + 0u], x1 = x_in[xb + 1u], x2 = x_in[xb + 2u], x3 = x_in[xb + 3u];
                 vec4 x4 = x_in[xb + 4u], x5 = x_in[xb + 5u], x6 = x_in[xb + 6u], x7 = x_in[xb + 7u];
-                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5));
-                at0.x += dot_u2_q2(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs0;
-                at0.y += dot_u2_q2(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs1;
-                at0.z += dot_u2_q2(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us0;
-                at0.w += dot_u2_q2(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us1;
+                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5 / 255.0));
+                at0.x = fma(dot_q2_g32_scaled(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs0, at0.x);
+                at0.y = fma(dot_q2_g32_scaled(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs1, at0.y);
+                at0.z = fma(dot_q2_g32_scaled(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), us0, at0.z);
+                at0.w = fma(dot_q2_g32_scaled(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), us1, at0.w);
             }
             if (t_cnt > 1u) {
                 uint xb = xb1 + g8;
                 vec4 x0 = x_in[xb + 0u], x1 = x_in[xb + 1u], x2 = x_in[xb + 2u], x3 = x_in[xb + 3u];
                 vec4 x4 = x_in[xb + 4u], x5 = x_in[xb + 5u], x6 = x_in[xb + 6u], x7 = x_in[xb + 7u];
-                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5));
-                at1.x += dot_u2_q2(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs0;
-                at1.y += dot_u2_q2(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs1;
-                at1.z += dot_u2_q2(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us0;
-                at1.w += dot_u2_q2(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us1;
+                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5 / 255.0));
+                at1.x = fma(dot_q2_g32_scaled(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs0, at1.x);
+                at1.y = fma(dot_q2_g32_scaled(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs1, at1.y);
+                at1.z = fma(dot_q2_g32_scaled(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), us0, at1.z);
+                at1.w = fma(dot_q2_g32_scaled(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), us1, at1.w);
             }
             if (t_cnt > 2u) {
                 uint xb = xb2 + g8;
                 vec4 x0 = x_in[xb + 0u], x1 = x_in[xb + 1u], x2 = x_in[xb + 2u], x3 = x_in[xb + 3u];
                 vec4 x4 = x_in[xb + 4u], x5 = x_in[xb + 5u], x6 = x_in[xb + 6u], x7 = x_in[xb + 7u];
-                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5));
-                at2.x += dot_u2_q2(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs0;
-                at2.y += dot_u2_q2(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs1;
-                at2.z += dot_u2_q2(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us0;
-                at2.w += dot_u2_q2(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us1;
+                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5 / 255.0));
+                at2.x = fma(dot_q2_g32_scaled(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs0, at2.x);
+                at2.y = fma(dot_q2_g32_scaled(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs1, at2.y);
+                at2.z = fma(dot_q2_g32_scaled(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), us0, at2.z);
+                at2.w = fma(dot_q2_g32_scaled(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), us1, at2.w);
             }
             if (t_cnt > 3u) {
                 uint xb = xb3 + g8;
                 vec4 x0 = x_in[xb + 0u], x1 = x_in[xb + 1u], x2 = x_in[xb + 2u], x3 = x_in[xb + 3u];
                 vec4 x4 = x_in[xb + 4u], x5 = x_in[xb + 5u], x6 = x_in[xb + 6u], x7 = x_in[xb + 7u];
-                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5));
-                at3.x += dot_u2_q2(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs0;
-                at3.y += dot_u2_q2(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * gs1;
-                at3.z += dot_u2_q2(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us0;
-                at3.w += dot_u2_q2(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx) * us1;
+                float sx = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5 / 255.0));
+                at3.x = fma(dot_q2_g32_scaled(gw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs0, at3.x);
+                at3.y = fma(dot_q2_g32_scaled(gw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), gs1, at3.y);
+                at3.z = fma(dot_q2_g32_scaled(uw0, x0, x1, x2, x3, x4, x5, x6, x7, sx), us0, at3.z);
+                at3.w = fma(dot_q2_g32_scaled(uw1, x0, x1, x2, x3, x4, x5, x6, x7, sx), us1, at3.w);
             }
         }
 

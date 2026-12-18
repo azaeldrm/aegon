@@ -250,8 +250,9 @@ impl FastRpc {
     }
 
     /// Initialize persistent HVX pool + VTCM via Method 2 (`op_init`), passing the
-    /// optional `AEGON_HVX_UDMA` toggle (`0`=off, `1`=enable `src_bypass=1`, `2`=enable `src_bypass=0`).
-    /// Prints one diagnostic line to stderr when `AEGON_HVX_UDMA` requests enable.
+    /// `AEGON_HVX_UDMA` mode (`1`=default on with `src_bypass=1`, `0`=off, `2`=on with `src_bypass=0`).
+    /// On UDMA probe failure the DSP stays on l2fetch safely and init still succeeds.
+    /// Prints one diagnostic line to stderr when UDMA is enabled/attempted.
     pub fn dsp_init_with_udma(
         &self,
         dsp_handle: u64,
@@ -304,14 +305,32 @@ impl FastRpc {
     }
 }
 
-/// Read `AEGON_HVX_UDMA` host toggle once:
-/// - `"1"` => 1 (enable UDMA with `src_bypass=1`)
+/// Read `AEGON_HVX_UDMA` host toggle once (ON by default):
+/// - unset / `"1"` / other => 1 (enable UDMA with DDR descriptors, `src_bypass=1`, 1.5M-weight cutoff)
+/// - `"0"` => 0 (opt out, pure l2fetch behavior)
 /// - `"2"` => 2 (enable UDMA with `src_bypass=0`)
-/// - unset / `"0"` / other => 0 (off, exact l2fetch behavior)
 pub fn read_hvx_udma_env() -> u32 {
-    match std::env::var("AEGON_HVX_UDMA").ok().as_deref() {
-        Some("1") => 1,
+    parse_hvx_udma_env(std::env::var("AEGON_HVX_UDMA").ok().as_deref())
+}
+
+pub(crate) fn parse_hvx_udma_env(val: Option<&str>) -> u32 {
+    match val {
+        Some("0") => 0,
         Some("2") => 2,
-        _ => 0,
+        _ => 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_hvx_udma_env;
+
+    #[test]
+    fn test_parse_hvx_udma_env_defaults_on() {
+        assert_eq!(parse_hvx_udma_env(None), 1);
+        assert_eq!(parse_hvx_udma_env(Some("")), 1);
+        assert_eq!(parse_hvx_udma_env(Some("1")), 1);
+        assert_eq!(parse_hvx_udma_env(Some("0")), 0);
+        assert_eq!(parse_hvx_udma_env(Some("2")), 2);
     }
 }

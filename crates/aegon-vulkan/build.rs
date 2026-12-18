@@ -92,6 +92,8 @@ fn main() {
         "vk_q2g32_gemv_glu",
         "vk_q2g32_gemm",
         "vk_q2g32_gemm_glu",
+        "vk_q2g64_gemv",
+        "vk_q2g64_gemv_glu",
         "vk_q3g32_gemv",
         "vk_q3g32_gemv_glu",
         "vk_f32_gemv",
@@ -110,6 +112,8 @@ fn main() {
         "vk_qwen4_conv_silu",
         "vk_moe_gather_q8",
         "vk_quant_act",
+        "vk_fwht",
+        "vk_quant_act_had",
     ];
 
     for name in shaders {
@@ -163,6 +167,10 @@ fn main() {
         "vk_q3g32_gemm_dp4a_tiled",
         "vk_q2g32_gemm_dp4a",
         "vk_q2g32_gemm_dp4a_glu",
+        "vk_q2g32_trunk_gemm_dp4a",
+        "vk_q2g32_gemm_dp4a_tiled",
+        "vk_q2g64_gemm_dp4a",
+        "vk_q2g64_gemm_dp4a_tiled",
     ] {
         let dp4a_src = shader_dir.join(format!("{name}.comp"));
         let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));

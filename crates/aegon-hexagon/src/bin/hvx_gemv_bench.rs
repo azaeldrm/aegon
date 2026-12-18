@@ -5,11 +5,12 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use aegon_core::quant::{
-    f16_to_f32, q2_g32_scales_offset, q2_g32_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
-    q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes, quantize_act_q8_g32,
-    quantize_matrix_q3_g32, quantize_matrix_q4_g32, quantize_row_q2_g32,
+    f16_to_f32, fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes, q2_g64_scales_offset,
+    q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset, q3_g32_total_bytes,
+    q4_g32_scales_offset, q4_g32_total_bytes, quantize_act_q8_g32, quantize_matrix_q2_g32,
+    quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32, quantize_row_q2_g32,
 };
-use aegon_cpu::kernels::{q3_g32_gemv_pool, q4_g32_gemv_pool};
+use aegon_cpu::kernels::{q2_g32_gemv_pool, q2_g64_gemv_pool, q3_g32_gemv_pool, q4_g32_gemv_pool};
 use aegon_cpu::pool::CpuPool;
 use aegon_hexagon::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 
@@ -782,9 +783,13 @@ fn gqa_attn_f32_ref(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let dsp_dir = std::env::args()
-        .nth(1)
+    let args_cli: Vec<String> = std::env::args().collect();
+    let dsp_dir = args_cli
+        .get(1)
+        .filter(|s| !s.starts_with("--"))
+        .cloned()
         .unwrap_or_else(|| "/data/local/tmp/aegon".to_string());
+    let only_sub3 = args_cli.iter().any(|a| a == "--only-sub3");
 
     let rpc = FastRpc::load(Some(&dsp_dir))?;
     rpc.enable_unsigned_pd()?;
@@ -843,6 +848,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return res;
     }
 
+    let pool = CpuPool::new(8);
+    if !only_sub3 {
     // Prepare exact Gemma 4 E4B `gate_proj` matrix [10240, 2560]
     let rows = 10240usize;
     let cols = 2560usize;
@@ -865,7 +872,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut xsum = vec![0i32; cols / 32];
     quantize_act_q8_g32(&x, &mut xq, &mut xsc, &mut xsum);
     let mut y_ref = vec![0.0f32; rows];
-    let pool = CpuPool::new(8);
     q4_g32_gemv_pool(&pool, &mat_cpu, rows, cols, &xq, &xsc, &xsum, &mut y_ref); // warmup
     let t_cpu = Instant::now();
     for _ in 0..10 {
@@ -1497,6 +1503,366 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     rpc.free_rpcmem(mat_rpc);
     rpc.free_rpcmem(x_rpc);
     rpc.free_rpcmem(y_rpc);
+    } // end !only_sub3
+
+    // === Sub-3-Bit + Hadamard (FWHT + Q2_G32 + Q2_G64 + Fused Q2 GLU) ===
+    // 1. Pure-HVX FWHT Oracle & Benchmark (Method 22)
+    println!("\n=== Method 22: Pure-HVX FWHT (B=64 / B=128) Oracle & Benchmark ===");
+    for &(cols_h, had_log2, batch_h) in &[
+        (2048usize, 6u32, 1usize),
+        (2048usize, 7u32, 1usize),
+        (2560usize, 6u32, 1usize),
+        (2560usize, 7u32, 1usize),
+        (10240usize, 6u32, 1usize),
+        (10240usize, 7u32, 1usize),
+        (2560usize, 6u32, 4usize),
+        (2560usize, 7u32, 4usize),
+    ] {
+        let n_el = batch_h * cols_h;
+        let x_h: Vec<f32> = (0..n_el)
+            .map(|i| ((i as f32 * 0.19 + 0.3).sin()) * 1.3 + ((i as f32 * 0.07).cos()) * 0.4)
+            .collect();
+        let mut y_ref_h = x_h.clone();
+        for t in 0..batch_h {
+            fwht_inplace(&mut y_ref_h[t * cols_h..(t + 1) * cols_h], had_log2);
+        }
+
+        let x_h_rpc = rpc.alloc_rpcmem(n_el * 4)?;
+        let y_h_rpc = rpc.alloc_rpcmem(n_el * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(x_h.as_ptr() as *const u8, x_h_rpc, n_el * 4);
+        }
+        let iters_h = 100u32;
+        let warm_p = [cols_h as u32, had_log2, batch_h as u32, 5u32];
+        let run_p = [cols_h as u32, had_log2, batch_h as u32, iters_h];
+        let mut h_stats = [0u64; 4];
+        let mut h_args = [
+            RemoteArg { buf: RemoteBuf { pv: x_h_rpc.cast(), n_len: n_el * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: warm_p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&warm_p) } },
+            RemoteArg { buf: RemoteBuf { pv: y_h_rpc.cast(), n_len: n_el * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: h_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&h_stats) } },
+        ];
+        rpc.invoke(handle, 22, 2, 2, &mut h_args)?;
+        h_args[1].buf.pv = run_p.as_ptr() as *mut c_void;
+        rpc.invoke(handle, 22, 2, 2, &mut h_args)?;
+
+        let y_dsp_h = unsafe { std::slice::from_raw_parts(y_h_rpc as *const f32, n_el) };
+        let mut max_diff = 0.0f32;
+        for i in 0..n_el {
+            let d = (y_dsp_h[i] - y_ref_h[i]).abs();
+            if d > max_diff { max_diff = d; }
+        }
+        let dsp_us = ((h_stats[1] as f64 / UTIMER_HZ) / iters_h as f64) * 1e6;
+        println!(
+            "DSP 4-HVX FWHT B={} [batch={batch_h} x {cols_h:<5}]: {:6.2} us/call  max_abs_diff={max_diff:.2e}",
+            1u32 << had_log2,
+            dsp_us
+        );
+        if max_diff >= 1e-5 {
+            return Err(format!(
+                "FWHT oracle failed for B={} cols={cols_h} batch={batch_h}: max_abs_diff={max_diff:.2e}",
+                1u32 << had_log2
+            ).into());
+        }
+        rpc.free_rpcmem(x_h_rpc);
+        rpc.free_rpcmem(y_h_rpc);
+    }
+
+    // 2. Pure-HVX Q2_G32 & Q2_G64 Trunk GEMV + Batched GEMM + Fused FWHT (Method 23)
+    println!("\n=== Method 23: Pure-HVX Q2_G32 / Q2_G64 Trunk GEMV & GEMM + FWHT Oracle & Benchmark ===");
+    let q2_shapes: &[(&str, bool, usize, usize, u32, &[usize])] = &[
+        ("Q2_G32_512_odd_h6",  false,   513,   512, 6, &[1, 2, 3, 4, 8]),
+        ("Q2_G32_1536_odd_h7", false,  1027,  1536, 7, &[1, 2, 3, 4, 8]),
+        ("Q2_G32_E4B_gate_h0", false, 10240,  2560, 0, &[1]),
+        ("Q2_G32_E4B_gate_h6", false, 10240,  2560, 6, &[1, 4, 8]),
+        ("Q2_G32_E4B_down_h7", false,  2560, 10240, 7, &[1, 4]),
+        ("Q2_G64_512_odd_h6",  true,    513,   512, 6, &[1, 2, 3, 4, 8]),
+        ("Q2_G64_1536_odd_h7", true,   1027,  1536, 7, &[1, 2, 3, 4, 8]),
+        ("Q2_G64_4096_al_h6",  true,   2048,  4096, 6, &[1, 4, 8]),
+        ("Q2_G64_E4B_gate_h0", true,  10240,  2560, 0, &[1]),
+        ("Q2_G64_E4B_gate_h6", true,  10240,  2560, 6, &[1, 2, 3, 4, 8]),
+        ("Q2_G64_E4B_down_h7", true,   2560, 10240, 7, &[1, 4]),
+        ("Q2_G64_Q35_down_h6", true,   2560,  9216, 6, &[1, 4]),
+    ];
+    for &(label, is_g64, q2_rows, q2_cols, had_log2, batches) in q2_shapes {
+        let mut w_q2 = vec![0.0f32; q2_rows * q2_cols];
+        for i in 0..w_q2.len() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            w_q2[i] = v * 0.1;
+        }
+        let (mat_q2, sc_off_q2, total_q2) = if is_g64 {
+            (
+                quantize_matrix_q2_g64(&w_q2, q2_rows, q2_cols),
+                q2_g64_scales_offset(q2_rows, q2_cols),
+                q2_g64_total_bytes(q2_rows, q2_cols),
+            )
+        } else {
+            (
+                quantize_matrix_q2_g32(&w_q2, q2_rows, q2_cols),
+                q2_g32_scales_offset(q2_rows, q2_cols),
+                q2_g32_total_bytes(q2_rows, q2_cols),
+            )
+        };
+        drop(w_q2);
+
+        let max_b = batches.iter().copied().max().unwrap_or(1).max(4);
+        let mut xs_q2 = vec![0.0f32; max_b * q2_cols];
+        let mut refs_q2 = vec![0.0f32; 4 * q2_rows];
+        let mut xq_t = vec![0i8; q2_cols];
+        let mut xsc_t = vec![0.0f32; q2_cols / 32];
+        let mut xsum_t = vec![0i32; q2_cols / 32];
+        for t in 0..4usize {
+            let x_slice: Vec<f32> = (0..q2_cols)
+                .map(|i| ((i as f32 * (0.11 + 0.03 * t as f32) + t as f32).sin()) * 0.7)
+                .collect();
+            for b_slot in (t..max_b).step_by(4) {
+                xs_q2[b_slot * q2_cols..(b_slot + 1) * q2_cols].copy_from_slice(&x_slice);
+            }
+            let mut x_rot = x_slice;
+            if had_log2 != 0 {
+                fwht_inplace(&mut x_rot, had_log2);
+            }
+            quantize_act_q8_g32(&x_rot, &mut xq_t, &mut xsc_t, &mut xsum_t);
+            let out_ref = &mut refs_q2[t * q2_rows..(t + 1) * q2_rows];
+            if is_g64 {
+                q2_g64_gemv_pool(&pool, &mat_q2, q2_rows, q2_cols, &xq_t, &xsc_t, &xsum_t, out_ref);
+            } else {
+                q2_g32_gemv_pool(&pool, &mat_q2, q2_rows, q2_cols, &xq_t, &xsc_t, &xsum_t, out_ref);
+            }
+        }
+
+        let mat_q2_rpc = rpc.alloc_rpcmem(total_q2)?;
+        let x_q2_rpc = rpc.alloc_rpcmem(max_b * q2_cols * 4)?;
+        let y_q2_rpc = rpc.alloc_rpcmem(max_b * q2_rows * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_q2.as_ptr(), mat_q2_rpc, total_q2);
+            std::ptr::copy_nonoverlapping(xs_q2.as_ptr() as *const u8, x_q2_rpc, max_b * q2_cols * 4);
+        }
+
+        let sentinel = 1337.25f32;
+        for &qb in batches {
+            unsafe {
+                let y_mut = std::slice::from_raw_parts_mut(y_q2_rpc as *mut f32, max_b * q2_rows);
+                y_mut.fill(sentinel);
+            }
+            let bench_iters = if q2_rows >= 2560 && qb == 1 { 20u32 } else { 5u32 };
+            let q2_warm = [
+                q2_rows as u32,
+                q2_cols as u32,
+                sc_off_q2 as u32,
+                is_g64 as u32,
+                had_log2,
+                qb as u32,
+                2u32,
+                0u32,
+            ];
+            let q2_run = [
+                q2_rows as u32,
+                q2_cols as u32,
+                sc_off_q2 as u32,
+                is_g64 as u32,
+                had_log2,
+                qb as u32,
+                bench_iters,
+                0u32,
+            ];
+            let mut q2_stats = [0u64; 4];
+            let mut q2_args = [
+                RemoteArg { buf: RemoteBuf { pv: mat_q2_rpc.cast(), n_len: total_q2 } },
+                RemoteArg { buf: RemoteBuf { pv: x_q2_rpc.cast(), n_len: qb * q2_cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: q2_warm.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&q2_warm) } },
+                RemoteArg { buf: RemoteBuf { pv: y_q2_rpc.cast(), n_len: qb * q2_rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: q2_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&q2_stats) } },
+            ];
+            rpc.invoke(handle, 23, 3, 2, &mut q2_args)?;
+            q2_args[2].buf.pv = q2_run.as_ptr() as *mut c_void;
+            let t_q2 = Instant::now();
+            rpc.invoke(handle, 23, 3, 2, &mut q2_args)?;
+            let wall_ms = t_q2.elapsed().as_secs_f64() * 1e3 / bench_iters as f64;
+            let dsp_s = (q2_stats[1] as f64 / UTIMER_HZ) / bench_iters as f64;
+            let gbps = (q2_stats[2] as f64 / bench_iters as f64) / dsp_s / 1e9;
+            let gops = (2.0 * (q2_rows as f64) * (q2_cols as f64) * (qb as f64)) / dsp_s / 1e9;
+
+            let y_all = unsafe { std::slice::from_raw_parts(y_q2_rpc as *const f32, max_b * q2_rows) };
+            let mut max_diff = 0.0f32;
+            let mut worst_t = 0usize;
+            let mut worst_r = 0usize;
+            for t in 0..qb {
+                let ref_slice = &refs_q2[(t & 3) * q2_rows..((t & 3) + 1) * q2_rows];
+                for r in 0..q2_rows {
+                    let d = (y_all[t * q2_rows + r] - ref_slice[r]).abs();
+                    if d > max_diff {
+                        max_diff = d;
+                        worst_t = t;
+                        worst_r = r;
+                    }
+                }
+            }
+            if qb <= 4 {
+                for idx in qb * q2_rows..4 * q2_rows {
+                    if y_all[idx] != sentinel {
+                        return Err(format!(
+                            "Q2 OOB write detected on {label} B={qb} at idx={idx}: got {}",
+                            y_all[idx]
+                        ).into());
+                    }
+                }
+            }
+            println!(
+                "DSP 4-HVX [{label:<19}] B={qb:<2} [{q2_rows:>5}x{q2_cols:<5}]: {:.3} ms (wall {:.3} ms) -> {gbps:5.2} GB/s, {gops:6.1} GOPS  max_abs_diff={max_diff:.6} (worst[t={worst_t},r={worst_r}]: dsp={:.5} ref={:.5})",
+                dsp_s * 1e3,
+                wall_ms,
+                y_all[worst_t * q2_rows + worst_r],
+                refs_q2[(worst_t & 3) * q2_rows + worst_r]
+            );
+            let q2_tol = 1.5e-3f32 * ((q2_cols as f32 / 2560.0).sqrt()).max(1.0);
+            if max_diff >= q2_tol {
+                return Err(format!(
+                    "Q2 oracle failed on {label} B={qb}: max_abs_diff={max_diff:.6} >= {q2_tol:.6}"
+                ).into());
+            }
+        }
+        rpc.free_rpcmem(mat_q2_rpc);
+        rpc.free_rpcmem(x_q2_rpc);
+        rpc.free_rpcmem(y_q2_rpc);
+    }
+
+    // 3. Fused Q2_G32 / Q2_G64 Gate+Up+GLU+FWHT+Quant+Down Oracle & Benchmark (Method 24)
+    println!("\n=== Method 24: Fused Q2 Gate+Up+GLU+FWHT+Quant+Down Oracle & Benchmark ===");
+    let glu_cases: &[(&str, bool, bool, usize, usize, u32, u32)] = &[
+        ("Q2_G32_GeGLU_h6",  false, false,  2048, 1024, 6, 6),
+        ("Q2_G32_SwiGLU_h7", false, true,   2048, 1024, 7, 7),
+        ("Q2_G64_GeGLU_h6",  true,  false,  2048, 1024, 6, 6),
+        ("Q2_G64_SwiGLU_h7", true,  true,   2048, 1024, 7, 7),
+        ("Q2_G64_E4B_GeGLU", true,  false, 10240, 2560, 6, 7),
+    ];
+    for &(label, is_g64, is_silu, inter, hs, gu_had, dn_had) in glu_cases {
+        let mk_w = |r: usize, c: usize, seed: usize| -> Vec<f32> {
+            (0..r * c)
+                .map(|i| {
+                    let v = ((i.wrapping_add(seed).wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+                    v * 0.1
+                })
+                .collect()
+        };
+        let wg_f = mk_w(inter, hs, 17);
+        let wu_f = mk_w(inter, hs, 53);
+        let wd_f = mk_w(hs, inter, 97);
+        let (mg, mu, md, g_sc, u_sc, d_sc) = if is_g64 {
+            (
+                quantize_matrix_q2_g64(&wg_f, inter, hs),
+                quantize_matrix_q2_g64(&wu_f, inter, hs),
+                quantize_matrix_q2_g64(&wd_f, hs, inter),
+                q2_g64_scales_offset(inter, hs),
+                q2_g64_scales_offset(inter, hs),
+                q2_g64_scales_offset(hs, inter),
+            )
+        } else {
+            (
+                quantize_matrix_q2_g32(&wg_f, inter, hs),
+                quantize_matrix_q2_g32(&wu_f, inter, hs),
+                quantize_matrix_q2_g32(&wd_f, hs, inter),
+                q2_g32_scales_offset(inter, hs),
+                q2_g32_scales_offset(inter, hs),
+                q2_g32_scales_offset(hs, inter),
+            )
+        };
+        let x_in: Vec<f32> = (0..hs).map(|i| ((i as f32 * 0.13).sin()) * 0.7).collect();
+        let mut x_rot = x_in.clone();
+        if gu_had != 0 { fwht_inplace(&mut x_rot, gu_had); }
+        let mut xq_h = vec![0i8; hs];
+        let mut xsc_h = vec![0.0f32; hs / 32];
+        let mut xsum_h = vec![0i32; hs / 32];
+        quantize_act_q8_g32(&x_rot, &mut xq_h, &mut xsc_h, &mut xsum_h);
+        let mut gate_ref = vec![0.0f32; inter];
+        let mut up_ref = vec![0.0f32; inter];
+        if is_g64 {
+            q2_g64_gemv_pool(&pool, &mg, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut gate_ref);
+            q2_g64_gemv_pool(&pool, &mu, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut up_ref);
+        } else {
+            q2_g32_gemv_pool(&pool, &mg, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut gate_ref);
+            q2_g32_gemv_pool(&pool, &mu, inter, hs, &xq_h, &xsc_h, &xsum_h, &mut up_ref);
+        }
+        let mut act_ref = vec![0.0f32; inter];
+        for i in 0..inter {
+            let g = gate_ref[i];
+            let a = if is_silu {
+                g / (1.0 + (-g).exp())
+            } else {
+                const SQRT_2_OVER_PI: f32 = 0.7978845608;
+                0.5 * g * (1.0 + (SQRT_2_OVER_PI * (g + 0.044715 * g * g * g)).tanh())
+            };
+            act_ref[i] = a * up_ref[i];
+        }
+        if dn_had != 0 { fwht_inplace(&mut act_ref, dn_had); }
+        let mut aq = vec![0i8; inter];
+        let mut asc = vec![0.0f32; inter / 32];
+        let mut asum = vec![0i32; inter / 32];
+        quantize_act_q8_g32(&act_ref, &mut aq, &mut asc, &mut asum);
+        let mut y_ref_g = vec![0.0f32; hs];
+        if is_g64 {
+            q2_g64_gemv_pool(&pool, &md, hs, inter, &aq, &asc, &asum, &mut y_ref_g);
+        } else {
+            q2_g32_gemv_pool(&pool, &md, hs, inter, &aq, &asc, &asum, &mut y_ref_g);
+        }
+
+        let g_rpc = rpc.alloc_rpcmem(mg.len())?;
+        let u_rpc = rpc.alloc_rpcmem(mu.len())?;
+        let d_rpc = rpc.alloc_rpcmem(md.len())?;
+        let x_rpc_g = rpc.alloc_rpcmem(hs * 4)?;
+        let y_rpc_g = rpc.alloc_rpcmem(hs * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mg.as_ptr(), g_rpc, mg.len());
+            std::ptr::copy_nonoverlapping(mu.as_ptr(), u_rpc, mu.len());
+            std::ptr::copy_nonoverlapping(md.as_ptr(), d_rpc, md.len());
+            std::ptr::copy_nonoverlapping(x_in.as_ptr() as *const u8, x_rpc_g, hs * 4);
+        }
+        let iters_g = if inter >= 10240 { 10u32 } else { 5u32 };
+        let warm_g = [inter as u32, hs as u32, g_sc as u32, u_sc as u32, d_sc as u32, is_g64 as u32, is_silu as u32, gu_had, dn_had, 2u32];
+        let run_g = [inter as u32, hs as u32, g_sc as u32, u_sc as u32, d_sc as u32, is_g64 as u32, is_silu as u32, gu_had, dn_had, iters_g];
+        let mut g_stats = [0u64; 4];
+        let mut g_args = [
+            RemoteArg { buf: RemoteBuf { pv: g_rpc.cast(), n_len: mg.len() } },
+            RemoteArg { buf: RemoteBuf { pv: u_rpc.cast(), n_len: mu.len() } },
+            RemoteArg { buf: RemoteBuf { pv: d_rpc.cast(), n_len: md.len() } },
+            RemoteArg { buf: RemoteBuf { pv: x_rpc_g.cast(), n_len: hs * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: warm_g.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&warm_g) } },
+            RemoteArg { buf: RemoteBuf { pv: y_rpc_g.cast(), n_len: hs * 4 } },
+            RemoteArg { buf: RemoteBuf { pv: g_stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&g_stats) } },
+        ];
+        rpc.invoke(handle, 24, 5, 2, &mut g_args)?;
+        g_args[4].buf.pv = run_g.as_ptr() as *mut c_void;
+        rpc.invoke(handle, 24, 5, 2, &mut g_args)?;
+
+        let y_dsp_g = unsafe { std::slice::from_raw_parts(y_rpc_g as *const f32, hs) };
+        let mut max_diff = 0.0f32;
+        for i in 0..hs {
+            let d = (y_dsp_g[i] - y_ref_g[i]).abs();
+            if d > max_diff { max_diff = d; }
+        }
+        let dsp_s = (g_stats[1] as f64 / UTIMER_HZ) / iters_g as f64;
+        let gbps = (g_stats[2] as f64 / iters_g as f64) / dsp_s / 1e9;
+        println!(
+            "DSP 4-HVX Fused GLU [{label:<17}] [{hs}->{inter}->{hs}]: {:.3} ms -> {gbps:5.2} GB/s  max_abs_diff={max_diff:.6}",
+            dsp_s * 1e3
+        );
+        // Two-stage Q2 GEMV -> GLU (hvx_gelu_tanh via x*sigmoid_fast(2u)) -> FWHT -> Q8_G32
+        // re-quant -> down GEMV compares DSP f16 activation scales (x_sc_hf = f16(0.5*scale))
+        // and fast GeLU against the CPU f32-scale / exact f32::tanh reference. Even sub-1e-3
+        // deltas from f16 x_sc rounding or fast-tanh vs f32::tanh occasionally flip an
+        // intermediate int8 Q8_G32 bucket by +/-1 after FWHT, adding up to ~1e-2 at the down
+        // projection output (verified via hvx_host_verify op=5: Q2_G32_GeGLU_h6 drops from
+        // 7.52e-3 to 8e-6 when the reference uses the same f16 x_sc + hvx_gelu_tanh).
+        if max_diff >= 1.5e-2 {
+            return Err(format!("Fused Q2 GLU oracle failed on {label}: max_abs_diff={max_diff:.6}").into());
+        }
+        rpc.free_rpcmem(g_rpc);
+        rpc.free_rpcmem(u_rpc);
+        rpc.free_rpcmem(d_rpc);
+        rpc.free_rpcmem(x_rpc_g);
+        rpc.free_rpcmem(y_rpc_g);
+    }
+
     rpc.close(handle);
     Ok(())
 }
