@@ -80,6 +80,30 @@ static inline HVX_Vector Q6_Vub_vlsr_VubR(HVX_Vector a, int32_t r) {
     return v;
 }
 
+static inline HVX_Vector Q6_Vh_vasl_VhR(HVX_Vector a, int32_t r) {
+    HVX_Vector out;
+    uint32_t s = (uint32_t)(r & 15);
+    for (int h = 0; h < 64; h++) {
+        uint16_t ha;
+        memcpy(&ha, a.b + h * 2, 2);
+        uint16_t res = (uint16_t)(ha << s);
+        memcpy(out.b + h * 2, &res, 2);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vb_vadd_VbVb(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector v;
+    for (int i = 0; i < 128; i++) v.b[i] = (uint8_t)(a.b[i] + b.b[i]);
+    return v;
+}
+
+static inline HVX_Vector Q6_Vub_vavg_VubVub(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector v;
+    for (int i = 0; i < 128; i++) v.b[i] = (uint8_t)(((uint32_t)a.b[i] + (uint32_t)b.b[i]) >> 1);
+    return v;
+}
+
 static inline HVX_Vector Q6_V_valign_VVR(HVX_Vector vu, HVX_Vector vv, int32_t r) {
     HVX_Vector v;
     uint32_t s = (uint32_t)(r & 127);
@@ -402,6 +426,7 @@ static inline HVX_Vector hvx_deal_add_w(HVX_Vector hi, HVX_Vector lo) {
     return Q6_Vw_vadd_VwVw(Q6_V_lo_W(p), Q6_V_hi_W(p));
 }
 
+#define AEGON_Q3_FOLD64_DEFINED
 static inline HVX_Vector hvx_q3_fold64(
     HVX_Vector acc, HVX_Vector dots_lo, HVX_Vector dots_hi,
     HVX_Vector w_sc_hf, HVX_Vector x_sc_hf
@@ -422,6 +447,7 @@ static inline HVX_Vector hvx_make_tail_mask_q3(uint32_t rem) {
     return v_all1;
 }
 
+#define AEGON_HVX_LOAD_SC_MOD32_DEFINED
 static inline HVX_Vector hvx_load_sc_mod32(const uint8_t *sc_base, size_t byte_off) {
     const HVX_Vector *sv = (const HVX_Vector *)(sc_base + (byte_off & ~(size_t)127u));
     uint32_t rem = (uint32_t)(byte_off & 127u);
@@ -441,6 +467,31 @@ static inline float hvx_reduce_qf32_scalar(HVX_Vector acc) {
     union { int32_t i; float f; } u;
     u.i = Q6_R_vextract_VR(sf, 0);
     return u.f;
+}
+
+static inline void hvx_reduce2_qf32_store(HVX_Vector a0, HVX_Vector a1, float *out0, float *out1) {
+    *out0 = hvx_reduce_qf32_scalar(a0);
+    *out1 = hvx_reduce_qf32_scalar(a1);
+}
+
+static inline void hvx_reduce4_qf32_store(
+    HVX_Vector a0, HVX_Vector a1, HVX_Vector a2, HVX_Vector a3,
+    float *out, uint32_t rows, uint32_t t0, uint32_t r
+) {
+    out[(size_t)(t0 + 0u) * rows + r] = hvx_reduce_qf32_scalar(a0);
+    out[(size_t)(t0 + 1u) * rows + r] = hvx_reduce_qf32_scalar(a1);
+    out[(size_t)(t0 + 2u) * rows + r] = hvx_reduce_qf32_scalar(a2);
+    out[(size_t)(t0 + 3u) * rows + r] = hvx_reduce_qf32_scalar(a3);
+}
+
+static inline void hvx_reduce4_qf32_store_rem(
+    HVX_Vector a0, HVX_Vector a1, HVX_Vector a2, HVX_Vector a3,
+    float *out, uint32_t rows, uint32_t t0, uint32_t r, uint32_t rem_t
+) {
+    out[(size_t)(t0 + 0u) * rows + r] = hvx_reduce_qf32_scalar(a0);
+    if (rem_t >= 2u) out[(size_t)(t0 + 1u) * rows + r] = hvx_reduce_qf32_scalar(a1);
+    if (rem_t >= 3u) out[(size_t)(t0 + 2u) * rows + r] = hvx_reduce_qf32_scalar(a2);
+    if (rem_t >= 4u) out[(size_t)(t0 + 3u) * rows + r] = hvx_reduce_qf32_scalar(a3);
 }
 
 static inline HVX_Vector hvx_q2_dot16(

@@ -178,7 +178,7 @@ mod tests {
                 std::process::id()
             ));
             let status = Command::new("cc")
-                .args(["-O2", "-Wall", "-Wextra", "-Wno-psabi", "-Werror"])
+                .args(["-O0", "-Wall", "-Wextra", "-Wno-psabi", "-Werror"])
                 .arg(format!("-I{}", dsp_dir.display()))
                 .arg(&src)
                 .arg("-o")
@@ -189,6 +189,23 @@ mod tests {
             assert!(status.success(), "compiling hvx_host_verify.c failed");
             out
         })
+    }
+
+    /// Runs the real Q3_G32 kernels (GEMV and B=1..32 GEMM) against the previous kernels and the
+    /// scalar reference, with output canaries.
+    #[test]
+    fn hvx_host_q3_g32_kernels_match_reference() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q3")
+            .output()
+            .expect("run hvx_host_verify --self-test-q3");
+        assert!(
+            out.status.success(),
+            "Q3 self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Q3_SELF_TEST PASS"));
     }
 
     fn run_hvx_fwht(x: &[f32], had_log2: u32) -> Vec<f32> {

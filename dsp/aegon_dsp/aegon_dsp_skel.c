@@ -489,6 +489,8 @@ static inline float f16_bits_to_f32(uint16_t h) {
 // Clean-Room Hexagon V73/V75 User DMA Primitives
 // ============================================================================
 #include "hvx_udma.inc"
+// Default UDMA ping-pong tile-row cap (production default stays 64; bench ops may override via trailing param).
+#define UDMA_DEFAULT_TILE_CAP 64u
 
 // ============================================================================
 // Persistent 4-HVX Thread Pool + 8 MB VTCM Layout
@@ -649,6 +651,7 @@ typedef struct {
     float *out;
     uint32_t row_stride;
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } gemv_job_t;
@@ -677,6 +680,7 @@ typedef struct {
     uint32_t cols;
     float *out;
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q3_g32_job_t;
@@ -722,6 +726,7 @@ typedef struct {
     uint32_t batch;
     float *out;
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q3_gemm_batch_job_t;
@@ -817,6 +822,7 @@ typedef struct {
     uint32_t batch;          // 1..32 tokens processed in parallel per weight-row stream!
     float *out;              // [batch * rows]
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q4_gemm_batch_job_t;
@@ -828,6 +834,7 @@ typedef struct {
     uint32_t cols;
     float *out;
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q2_g32_job_t;
@@ -6877,7 +6884,8 @@ static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
     uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
-    if (tile_rows > 64u) tile_rows = 64u;
+    uint32_t tile_cap = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
+    if (tile_rows > tile_cap) tile_rows = tile_cap;
     tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
@@ -7332,7 +7340,8 @@ static void run_q2_g32_gemv_udma_slice(uint32_t tid) {
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
     uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding
     uint32_t tile_rows  = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
-    if (tile_rows > 64u) tile_rows = 64u;
+    uint32_t tile_cap   = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
+    if (tile_rows > tile_cap) tile_rows = tile_cap;
     tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
@@ -8288,7 +8297,8 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
     uint32_t max_q_rows = (96u * 1024u) / q_stride;
     uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
-    if (tile_rows > 64u) tile_rows = 64u;
+    uint32_t tile_cap = job->udma_tile_cap ? job->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
+    if (tile_rows > tile_cap) tile_rows = tile_cap;
     tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
@@ -8941,6 +8951,7 @@ static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint
     g_ctx.job.cols = cols;
     g_ctx.job.row_stride = row_stride;
     g_ctx.job.udma_mode = 0u;
+    g_ctx.job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
     g_ctx.job.udma_status = 0u;
     g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = out;
@@ -8949,7 +8960,7 @@ static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint
 
 static void dispatch_q4_gemv_udma(
     const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
-    uint32_t row_stride, float *out, uint32_t udma_mode,
+    uint32_t row_stride, float *out, uint32_t udma_mode, uint32_t tile_cap,
     uint32_t *out_dm_status, uint32_t *out_sw_flags
 ) {
     g_ctx.job_kind = JOB_KIND_GEMV_UDMA;
@@ -8959,6 +8970,7 @@ static void dispatch_q4_gemv_udma(
     g_ctx.job.cols = cols;
     g_ctx.job.row_stride = row_stride;
     g_ctx.job.udma_mode = udma_mode;
+    g_ctx.job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
     g_ctx.job.udma_status = 0u;
     g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = out;
@@ -8973,7 +8985,7 @@ static void dispatch_q4_gemv_maybe_udma(
     uint32_t row_stride, float *out
 ) {
     if (udma_runtime_ready() && udma_gemv_big_enough(rows, cols) && row_stride == 0u && cols >= 256u && (cols & 255u) == 0u) {
-        dispatch_q4_gemv_udma(qs_all, sc_all, rows, cols, 0u, out, g_udma_default_mode, NULL, NULL);
+        dispatch_q4_gemv_udma(qs_all, sc_all, rows, cols, 0u, out, g_udma_default_mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
     } else {
         dispatch_q4_gemv(qs_all, sc_all, rows, cols, row_stride, out);
     }
@@ -9164,33 +9176,35 @@ static void dispatch_q3_gemv(
     uint32_t rows, uint32_t cols, float *out
 ) {
     g_ctx.job_kind = JOB_KIND_Q3_G32_GEMV;
-    g_ctx.q3g_job.lo2_all     = lo2_all;
-    g_ctx.q3g_job.hi1_all     = hi1_all;
-    g_ctx.q3g_job.sc_all      = sc_all;
-    g_ctx.q3g_job.rows        = rows;
-    g_ctx.q3g_job.cols        = cols;
-    g_ctx.q3g_job.out         = out;
-    g_ctx.q3g_job.udma_mode   = 0u;
-    g_ctx.q3g_job.udma_status = 0u;
-    g_ctx.q3g_job.udma_flags  = 0u;
+    g_ctx.q3g_job.lo2_all       = lo2_all;
+    g_ctx.q3g_job.hi1_all       = hi1_all;
+    g_ctx.q3g_job.sc_all        = sc_all;
+    g_ctx.q3g_job.rows          = rows;
+    g_ctx.q3g_job.cols          = cols;
+    g_ctx.q3g_job.out           = out;
+    g_ctx.q3g_job.udma_mode     = 0u;
+    g_ctx.q3g_job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
+    g_ctx.q3g_job.udma_status   = 0u;
+    g_ctx.q3g_job.udma_flags    = 0u;
     dispatch_current_job();
 }
 
 static void dispatch_q3_gemv_udma(
     const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
-    uint32_t rows, uint32_t cols, float *out, uint32_t udma_mode,
+    uint32_t rows, uint32_t cols, float *out, uint32_t udma_mode, uint32_t tile_cap,
     uint32_t *out_dm_status, uint32_t *out_sw_flags
 ) {
     g_ctx.job_kind = JOB_KIND_Q3_G32_UDMA;
-    g_ctx.q3g_job.lo2_all     = lo2_all;
-    g_ctx.q3g_job.hi1_all     = hi1_all;
-    g_ctx.q3g_job.sc_all      = sc_all;
-    g_ctx.q3g_job.rows        = rows;
-    g_ctx.q3g_job.cols        = cols;
-    g_ctx.q3g_job.out         = out;
-    g_ctx.q3g_job.udma_mode   = udma_mode;
-    g_ctx.q3g_job.udma_status = 0u;
-    g_ctx.q3g_job.udma_flags  = 0u;
+    g_ctx.q3g_job.lo2_all       = lo2_all;
+    g_ctx.q3g_job.hi1_all       = hi1_all;
+    g_ctx.q3g_job.sc_all        = sc_all;
+    g_ctx.q3g_job.rows          = rows;
+    g_ctx.q3g_job.cols          = cols;
+    g_ctx.q3g_job.out           = out;
+    g_ctx.q3g_job.udma_mode     = udma_mode;
+    g_ctx.q3g_job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
+    g_ctx.q3g_job.udma_status   = 0u;
+    g_ctx.q3g_job.udma_flags    = 0u;
     dispatch_current_job();
     if (out_dm_status) *out_dm_status |= g_ctx.q3g_job.udma_status;
     if (out_sw_flags)  *out_sw_flags  |= g_ctx.q3g_job.udma_flags;
@@ -9201,7 +9215,7 @@ static void dispatch_q3_gemv_maybe_udma(
     uint32_t rows, uint32_t cols, float *out
 ) {
     if (udma_runtime_ready() && udma_gemv_big_enough(rows, cols) && cols >= 512u && (cols & 511u) == 0u) {
-        dispatch_q3_gemv_udma(lo2_all, hi1_all, sc_all, rows, cols, out, g_udma_default_mode, NULL, NULL);
+        dispatch_q3_gemv_udma(lo2_all, hi1_all, sc_all, rows, cols, out, g_udma_default_mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
     } else {
         dispatch_q3_gemv(lo2_all, hi1_all, sc_all, rows, cols, out);
     }
@@ -9211,30 +9225,32 @@ static void dispatch_q2_g32_gemv(
     const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, float *out
 ) {
     g_ctx.job_kind = JOB_KIND_Q2_G32_GEMV;
-    g_ctx.q2g_job.qs_all      = qs_all;
-    g_ctx.q2g_job.sc_all      = sc_all;
-    g_ctx.q2g_job.rows        = rows;
-    g_ctx.q2g_job.cols        = cols;
-    g_ctx.q2g_job.out         = out;
-    g_ctx.q2g_job.udma_mode   = 0u;
-    g_ctx.q2g_job.udma_status = 0u;
-    g_ctx.q2g_job.udma_flags  = 0u;
+    g_ctx.q2g_job.qs_all        = qs_all;
+    g_ctx.q2g_job.sc_all        = sc_all;
+    g_ctx.q2g_job.rows          = rows;
+    g_ctx.q2g_job.cols          = cols;
+    g_ctx.q2g_job.out           = out;
+    g_ctx.q2g_job.udma_mode     = 0u;
+    g_ctx.q2g_job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
+    g_ctx.q2g_job.udma_status   = 0u;
+    g_ctx.q2g_job.udma_flags    = 0u;
     dispatch_current_job();
 }
 
 static void dispatch_q2_g32_gemv_udma(
     const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
-    float *out, uint32_t udma_mode, uint32_t *out_dm_status, uint32_t *out_sw_flags
+    float *out, uint32_t udma_mode, uint32_t tile_cap, uint32_t *out_dm_status, uint32_t *out_sw_flags
 ) {
     g_ctx.job_kind = JOB_KIND_Q2_G32_UDMA;
-    g_ctx.q2g_job.qs_all      = qs_all;
-    g_ctx.q2g_job.sc_all      = sc_all;
-    g_ctx.q2g_job.rows        = rows;
-    g_ctx.q2g_job.cols        = cols;
-    g_ctx.q2g_job.out         = out;
-    g_ctx.q2g_job.udma_mode   = udma_mode;
-    g_ctx.q2g_job.udma_status = 0u;
-    g_ctx.q2g_job.udma_flags  = 0u;
+    g_ctx.q2g_job.qs_all        = qs_all;
+    g_ctx.q2g_job.sc_all        = sc_all;
+    g_ctx.q2g_job.rows          = rows;
+    g_ctx.q2g_job.cols          = cols;
+    g_ctx.q2g_job.out           = out;
+    g_ctx.q2g_job.udma_mode     = udma_mode;
+    g_ctx.q2g_job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
+    g_ctx.q2g_job.udma_status   = 0u;
+    g_ctx.q2g_job.udma_flags    = 0u;
     dispatch_current_job();
     if (out_dm_status) *out_dm_status |= g_ctx.q2g_job.udma_status;
     if (out_sw_flags)  *out_sw_flags  |= g_ctx.q2g_job.udma_flags;
@@ -9245,7 +9261,7 @@ static void dispatch_q2_g32_gemv_maybe_udma(
     const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols, float *out
 ) {
     if (udma_runtime_ready() && udma_gemv_big_enough(rows, cols)) {
-        dispatch_q2_g32_gemv_udma(qs_all, sc_all, rows, cols, out, g_udma_default_mode, NULL, NULL);
+        dispatch_q2_g32_gemv_udma(qs_all, sc_all, rows, cols, out, g_udma_default_mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
     } else {
         dispatch_q2_g32_gemv(qs_all, sc_all, rows, cols, out);
     }
@@ -9782,6 +9798,7 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t mat_dsp_va = (pra[2].buf.nLen >= 20u) ? p[4] : 0u;
     uint32_t has_udma_mode = (pra[2].buf.nLen >= 24u) ? 1u : 0u;
     uint32_t udma_mode     = has_udma_mode ? p[5] : 0u;
+    uint32_t udma_tile_cap = (pra[2].buf.nLen >= 28u && p[6] > 0u) ? p[6] : UDMA_DEFAULT_TILE_CAP;
     const uint8_t *mat = mat_dsp_va ? (const uint8_t *)(uintptr_t)mat_dsp_va : (const uint8_t *)pra[0].buf.pv;
     const float *x = (const float *)pra[1].buf.pv;
 
@@ -9801,7 +9818,7 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
                 dispatch_q4_gemv_udma(
                     mat, (const uint16_t *)(mat + sc_off), rows, cols, 0u, y,
-                    udma_mode, &udma_status_acc, &udma_flags_acc
+                    udma_mode, udma_tile_cap, &udma_status_acc, &udma_flags_acc
                 );
             } else {
                 dispatch_q4_gemv(mat, (const uint16_t *)(mat + sc_off), rows, cols, 0, y);
@@ -11104,7 +11121,7 @@ static inline void dispatch_quant_xb(const float *x_all, uint32_t batch, uint32_
 static inline void dispatch_q4_gemm_b_mode(
     const uint8_t *qs_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, uint32_t batch, float *out,
-    uint32_t udma_mode, uint32_t *out_dm_status, uint32_t *out_sw_flags
+    uint32_t udma_mode, uint32_t tile_cap, uint32_t *out_dm_status, uint32_t *out_sw_flags
 ) {
     g_ctx.job_kind = (udma_mode != 0u) ? JOB_KIND_Q4_GEMM_B_UDMA : JOB_KIND_Q4_GEMM_B;
     g_ctx.gemm_b_job.qs_all = qs_all;
@@ -11114,6 +11131,7 @@ static inline void dispatch_q4_gemm_b_mode(
     g_ctx.gemm_b_job.batch = batch;
     g_ctx.gemm_b_job.out = out;
     g_ctx.gemm_b_job.udma_mode = udma_mode;
+    g_ctx.gemm_b_job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
     g_ctx.gemm_b_job.udma_status = 0u;
     g_ctx.gemm_b_job.udma_flags = 0u;
     dispatch_current_job();
@@ -11130,7 +11148,7 @@ static inline void dispatch_q4_gemm_b(
         && batch <= UDMA_MAX_GEMM_B
         && cols >= 256u
         && (cols & 255u) == 0u) ? g_udma_default_mode : 0u;
-    dispatch_q4_gemm_b_mode(qs_all, sc_all, rows, cols, batch, out, mode, NULL, NULL);
+    dispatch_q4_gemm_b_mode(qs_all, sc_all, rows, cols, batch, out, mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
 }
 
 static inline void dispatch_quant_q3_xb(const float *x_all, uint32_t batch, uint32_t cols) {
@@ -11147,7 +11165,7 @@ static inline void dispatch_quant_q3_xb(const float *x_all, uint32_t batch, uint
 static inline void dispatch_q3_gemm_b_mode(
     const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, uint32_t batch, float *out,
-    uint32_t udma_mode, uint32_t *out_dm_status, uint32_t *out_sw_flags
+    uint32_t udma_mode, uint32_t tile_cap, uint32_t *out_dm_status, uint32_t *out_sw_flags
 ) {
     g_ctx.job_kind = (udma_mode != 0u) ? JOB_KIND_Q3_GEMM_B_UDMA : JOB_KIND_Q3_GEMM_B;
     g_ctx.q3_gemm_b_job.lo2_all = lo2_all;
@@ -11158,6 +11176,7 @@ static inline void dispatch_q3_gemm_b_mode(
     g_ctx.q3_gemm_b_job.batch   = batch;
     g_ctx.q3_gemm_b_job.out     = out;
     g_ctx.q3_gemm_b_job.udma_mode = udma_mode;
+    g_ctx.q3_gemm_b_job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
     g_ctx.q3_gemm_b_job.udma_status = 0u;
     g_ctx.q3_gemm_b_job.udma_flags = 0u;
     dispatch_current_job();
@@ -11174,7 +11193,7 @@ static inline void dispatch_q3_gemm_b(
         && batch <= UDMA_MAX_GEMM_B
         && cols >= 512u
         && (cols & 511u) == 0u) ? g_udma_default_mode : 0u;
-    dispatch_q3_gemm_b_mode(lo2_all, hi1_all, sc_all, rows, cols, batch, out, mode, NULL, NULL);
+    dispatch_q3_gemm_b_mode(lo2_all, hi1_all, sc_all, rows, cols, batch, out, mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
 }
 
 static inline void dispatch_q2g32_gemm_b(
@@ -11273,7 +11292,7 @@ static inline void dispatch_glu_quant_xb_ex(
 // Method 10: Batched Multi-Token Q4_G32 Prefill/SpecVerify GEMM on 4-HVX (up to 32 tokens per call, VTCM-backed!)
 // in[0]: dummy (if dsp_va != 0) or weight_buf
 // in[1]: x_batch[batch * cols] f32
-// in[2]: uint32_t[6] { rows, cols, sc_off, batch, dsp_va, udma_mode }
+// in[2]: uint32_t[6..7] { rows, cols, sc_off, batch, dsp_va, udma_mode, [udma_tile_cap] }
 //        udma_mode: 0=auto (follows AEGON_HVX_UDMA & B<=UDMA_MAX_GEMM_B), 1=force UDMA bypass=1,
 //                   2=force UDMA bypass=0, 3=force l2fetch
 // out[0]: y_batch[batch * rows] f32
@@ -11287,6 +11306,7 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t batch = params[3];
     uint32_t dsp_va = params[4];
     uint32_t udma_req = (pra[2].buf.nLen >= 24u) ? params[5] : 0u;
+    uint32_t udma_tile_cap = (pra[2].buf.nLen >= 28u && params[6] > 0u) ? params[6] : UDMA_DEFAULT_TILE_CAP;
     if (batch == 0u || batch > MAX_PREFILL_B || cols > 16384u || (cols & 255u) != 0u) return -2;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
@@ -11305,12 +11325,12 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (udma_req == 1u || udma_req == 2u) {
         dispatch_q4_gemm_b_mode(
             w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
-            udma_req, &udma_status_acc, &udma_flags_acc
+            udma_req, udma_tile_cap, &udma_status_acc, &udma_flags_acc
         );
     } else if (udma_req == 3u) {
         dispatch_q4_gemm_b_mode(
             w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
-            0u, NULL, NULL
+            0u, UDMA_DEFAULT_TILE_CAP, NULL, NULL
         );
     } else {
         dispatch_q4_gemm_b(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all);
@@ -11332,7 +11352,7 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 // Method 11: Sub-4-bit Symmetric 2.5 bpw Q2_G32 GEMV on 4-HVX (44.4% less DRAM than Q4_G32!)
 // in[0]: dummy (if dsp_va != 0) or weight_buf
 // in[1]: x[cols] f32
-// in[2]: uint32_t[4..6] { rows, cols, sc_off, dsp_va, [iters], [udma_mode] }
+// in[2]: uint32_t[4..7] { rows, cols, sc_off, dsp_va, [iters], [udma_mode], [udma_tile_cap] }
 // out[0]: y[rows] f32
 // out[1]: uint64_t[4] stats:
 //   legacy (in[2] < 20B): { cycles, utimer_ticks, rows, cols }
@@ -11341,13 +11361,14 @@ static int op_q2_g32_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     if (pra[2].buf.nLen < 16u || pra[n_in + 1].buf.nLen < 32u) return -2;
     const uint32_t *params = (const uint32_t *)pra[2].buf.pv;
-    uint32_t rows      = params[0];
-    uint32_t cols      = params[1];
-    uint32_t sc_off    = params[2];
-    uint32_t dsp_va    = params[3];
-    uint32_t extended  = (pra[2].buf.nLen >= 20u) ? 1u : 0u;
-    uint32_t iters     = (extended && params[4] > 0u) ? params[4] : 1u;
-    uint32_t udma_mode = (pra[2].buf.nLen >= 24u) ? params[5] : 0u;
+    uint32_t rows          = params[0];
+    uint32_t cols          = params[1];
+    uint32_t sc_off        = params[2];
+    uint32_t dsp_va        = params[3];
+    uint32_t extended      = (pra[2].buf.nLen >= 20u) ? 1u : 0u;
+    uint32_t iters         = (extended && params[4] > 0u) ? params[4] : 1u;
+    uint32_t udma_mode     = (pra[2].buf.nLen >= 24u) ? params[5] : 0u;
+    uint32_t udma_tile_cap = (pra[2].buf.nLen >= 28u && params[6] > 0u) ? params[6] : UDMA_DEFAULT_TILE_CAP;
     if (rows == 0u || cols < 512u || cols > 12288u || (cols & 511u) != 0u) return -2;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
@@ -11367,7 +11388,7 @@ static int op_q2_g32_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
             dispatch_q2_g32_gemv_udma(
                 w_base, (const uint16_t *)(w_base + sc_off), rows, cols, y,
-                udma_mode, &udma_status_acc, &udma_flags_acc
+                udma_mode, udma_tile_cap, &udma_status_acc, &udma_flags_acc
             );
         } else {
             dispatch_q2_g32_gemv(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, y);
@@ -12060,9 +12081,9 @@ static int op_qwen35_restore_deltanet_snap(remote_arg *pra, uint32_t n_in, uint3
 // Method 19: Pure-HVX Q3_G32 GEMV (batch == 1) & Batched GEMM (batch = 2..32) Oracle & Benchmark!
 // in[0]: mat_buf (or 4B dummy if dsp_va != 0)
 // in[1]: x[batch * cols] f32
-// in[2]: uint32_t[7..8] { rows, cols, hi1_off, sc_off, batch, iters, dsp_va, [udma_mode] }
+// in[2]: uint32_t[7..9] { rows, cols, hi1_off, sc_off, batch, iters, dsp_va, [udma_mode], [udma_tile_cap] }
 // out[0]: y[batch * rows] f32
-// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, (udma_mode && batch==1) ? udma_packed_stats : batch }
+// out[1]: uint64_t[4] { cycles, utimer_ticks, total_weight_bytes * iters, (udma_mode) ? udma_packed_stats : batch }
 static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     if (pra[2].buf.nLen < 16u || pra[n_in + 1].buf.nLen < 32u) return -2;
@@ -12076,6 +12097,7 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t dsp_va    = (pra[2].buf.nLen >= 28u) ? p[6] : 0u;
     uint32_t has_udma_mode = (pra[2].buf.nLen >= 32u) ? 1u : 0u;
     uint32_t udma_mode     = has_udma_mode ? p[7] : 0u;
+    uint32_t udma_tile_cap = (pra[2].buf.nLen >= 36u && p[8] > 0u) ? p[8] : UDMA_DEFAULT_TILE_CAP;
     if (rows == 0u || cols < 512u || cols > 16384u || (cols & 511u) != 0u || batch > MAX_PREFILL_B) return -3;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
@@ -12097,7 +12119,7 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
                     dispatch_q3_gemv_udma(
                         w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off),
-                        rows, cols, y, udma_mode, &udma_status_acc, &udma_flags_acc
+                        rows, cols, y, udma_mode, udma_tile_cap, &udma_status_acc, &udma_flags_acc
                     );
                 } else {
                     dispatch_q3_gemv(w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off), rows, cols, y);
@@ -12111,12 +12133,12 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
                 if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
                     dispatch_q3_gemm_b_mode(
                         w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off),
-                        rows, cols, batch, y, udma_mode, &udma_status_acc, &udma_flags_acc
+                        rows, cols, batch, y, udma_mode, udma_tile_cap, &udma_status_acc, &udma_flags_acc
                     );
                 } else {
                     dispatch_q3_gemm_b_mode(
                         w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off),
-                        rows, cols, batch, y, 0u, NULL, NULL
+                        rows, cols, batch, y, 0u, UDMA_DEFAULT_TILE_CAP, NULL, NULL
                     );
                 }
             } else {
