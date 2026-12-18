@@ -1,5 +1,8 @@
 //! Model configurations (Gemma 4 & Qwen3.5) parsed from HuggingFace `config.json` or GGUF metadata.
 
+use std::collections::HashMap;
+
+use crate::gguf::{GgufFile, GgufValue};
 use crate::json::parse_json;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -524,5 +527,95 @@ impl Gemma4Config {
             }
         }
         0
+    }
+}
+
+/// Generic Multi-Token Prediction (MTP) metadata parsed from GGUF KV metadata
+/// (`{arch}.nextn_predict_layers`) or HuggingFace `config.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MtpMetadata {
+    /// Architecture prefix from GGUF `general.architecture` (if present).
+    pub arch: Option<String>,
+    /// Base number of transformer layers (`n_layer`), so llama.cpp `nextn` layers live at
+    /// `blk.{num_base_layers + i}.nextn.*`.
+    pub num_base_layers: usize,
+    /// Declared number of native MTP prediction layers (`0` when absent).
+    pub nextn_predict_layers: usize,
+}
+
+impl MtpMetadata {
+    /// Extract MTP metadata from a parsed [`GgufFile`].
+    pub fn from_gguf(gguf: &GgufFile) -> Self {
+        Self::from_gguf_kv(&gguf.metadata, 0)
+    }
+
+    /// Extract MTP metadata from a GGUF key-value map.
+    ///
+    /// Checks `{arch}.nextn_predict_layers` (llama.cpp standard), plus fallback keys
+    /// `nextn_predict_layers` and `mtp.num_predict_layers`, and reads `{arch}.block_count`
+    /// for `num_base_layers`.
+    pub fn from_gguf_kv(metadata: &HashMap<String, GgufValue>, fallback_num_layers: usize) -> Self {
+        let arch = metadata
+            .get("general.architecture")
+            .and_then(GgufValue::as_str)
+            .map(|s| s.to_string());
+
+        let num_base_layers = arch
+            .as_deref()
+            .and_then(|a| metadata.get(&format!("{a}.block_count")))
+            .and_then(GgufValue::as_usize)
+            .unwrap_or(fallback_num_layers);
+
+        let nextn_predict_layers = arch
+            .as_deref()
+            .and_then(|a| metadata.get(&format!("{a}.nextn_predict_layers")))
+            .and_then(GgufValue::as_usize)
+            .or_else(|| {
+                metadata
+                    .get("nextn_predict_layers")
+                    .and_then(GgufValue::as_usize)
+            })
+            .or_else(|| {
+                metadata
+                    .get("mtp.num_predict_layers")
+                    .and_then(GgufValue::as_usize)
+            })
+            .unwrap_or(0);
+
+        Self {
+            arch,
+            num_base_layers,
+            nextn_predict_layers,
+        }
+    }
+
+    /// Extract MTP metadata from HuggingFace / `.aegon` JSON config bytes.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        let root = parse_json(bytes)?;
+        let tc = root.get("text_config").unwrap_or(&root);
+        let num_base_layers = tc
+            .get("num_hidden_layers")
+            .and_then(|v| v.as_usize())
+            .unwrap_or(0);
+        let nextn_predict_layers = tc
+            .get("num_nextn_predict_layers")
+            .and_then(|v| v.as_usize())
+            .or_else(|| tc.get("nextn_predict_layers").and_then(|v| v.as_usize()))
+            .or_else(|| tc.get("mtp_num_hidden_layers").and_then(|v| v.as_usize()))
+            .unwrap_or(0);
+        let arch = tc
+            .get("model_type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        Ok(Self {
+            arch,
+            num_base_layers,
+            nextn_predict_layers,
+        })
+    }
+
+    #[inline]
+    pub const fn has_mtp(&self) -> bool {
+        self.nextn_predict_layers > 0
     }
 }

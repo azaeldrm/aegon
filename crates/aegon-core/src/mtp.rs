@@ -7,13 +7,266 @@
 //! 3. `verify_draft_greedy` & `verify_draft_stochastic`: Exact lossless speculative verification
 //!    guaranteeing bit-identical greedy output (and distribution-preserving rejection sampling).
 
-use crate::sampler::Sampler;
+use std::collections::BTreeMap;
 
-/// Configuration for native Multi-Token Prediction (MTP) heads when present in a GGUF file.
-#[derive(Debug, Clone)]
+use crate::config::MtpMetadata;
+use crate::gguf::GgufFile;
+use crate::sampler::Sampler;
+use crate::weights::WeightSource;
+
+/// Naming convention detected for a model's native MTP head tensors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpNamingScheme {
+    /// llama.cpp convention (`blk.{n_layer + i}.nextn.*`, e.g. DeepSeek-V3 / Qwen3-Next / GLM).
+    LlamaCppNextN,
+    /// Explicit `mtp.*` / `mtp.{i}.*` prefix convention.
+    MtpPrefix,
+}
+
+/// Tensor names belonging to a single native MTP prediction layer `i` (0-indexed).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MtpLayerTensors {
+    /// 0-based MTP layer index (`0..num_predict_layers`).
+    pub layer_index: usize,
+    /// Underlying block index in GGUF when using `blk.{block_index}.nextn.*` (`None` for `mtp.*`).
+    pub block_index: Option<usize>,
+    /// Embedding + hidden concatenation projection (`eh_proj` / `fc`).
+    pub eh_proj: Option<String>,
+    /// Embedding RMSNorm (`enorm` / `pre_fc_norm_embedding`).
+    pub enorm: Option<String>,
+    /// Hidden-state RMSNorm (`hnorm` / `pre_fc_norm_hidden`).
+    pub hnorm: Option<String>,
+    /// Shared LM head projection (`shared_head_head` / `shared_head.head`).
+    pub shared_head_head: Option<String>,
+    /// Shared LM head RMSNorm (`shared_head_norm` / `shared_head.norm`).
+    pub shared_head_norm: Option<String>,
+    /// MTP token embedding table (`embed_tokens`).
+    pub embed_tokens: Option<String>,
+    /// Any additional tensors belonging to this MTP layer (e.g., transformer/MoE sublayer weights).
+    pub extra_tensors: Vec<String>,
+}
+
+impl MtpLayerTensors {
+    fn is_empty(&self) -> bool {
+        self.eh_proj.is_none()
+            && self.enorm.is_none()
+            && self.hnorm.is_none()
+            && self.shared_head_head.is_none()
+            && self.shared_head_norm.is_none()
+            && self.embed_tokens.is_none()
+            && self.extra_tensors.is_empty()
+    }
+
+    fn assign_field(&mut self, suffix: &str, full_name: &str) {
+        let stem = suffix.strip_suffix(".weight").unwrap_or(suffix);
+        match stem {
+            "eh_proj" | "fc" => self.eh_proj = Some(full_name.to_string()),
+            "enorm" | "pre_fc_norm_embedding" => self.enorm = Some(full_name.to_string()),
+            "hnorm" | "pre_fc_norm_hidden" => self.hnorm = Some(full_name.to_string()),
+            "shared_head_head" | "shared_head.head" => {
+                self.shared_head_head = Some(full_name.to_string())
+            }
+            "shared_head_norm" | "shared_head.norm" | "norm" => {
+                self.shared_head_norm = Some(full_name.to_string())
+            }
+            "embed_tokens" => self.embed_tokens = Some(full_name.to_string()),
+            _ => self.extra_tensors.push(full_name.to_string()),
+        }
+    }
+}
+
+/// Configuration for native Multi-Token Prediction (MTP) heads when present in a GGUF / `.aegon` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MtpHeadSpec {
     pub num_predict_layers: usize,
     pub draft_k: usize,
+    pub scheme: MtpNamingScheme,
+    pub layers: Vec<MtpLayerTensors>,
+}
+
+/// Detect native Multi-Token Prediction (MTP) head tensors from model metadata and tensor names.
+///
+/// Recognizes both:
+/// 1. llama.cpp conventions: `{arch}.nextn_predict_layers` metadata + tensors named
+///    `blk.{n_layer + i}.nextn.{eh_proj,enorm,hnorm,shared_head_head,shared_head_norm,embed_tokens}`
+///    (with or without `.weight` suffix, plus any accompanying `blk.{n_layer + i}.*` layer tensors), and
+/// 2. Explicit `mtp.*` / `mtp.{i}.*` naming conventions.
+///
+/// Returns `None` if no actual MTP tensors are present (even if metadata declares
+/// `nextn_predict_layers > 0`, as happens when GGUF conversions strip MTP weights).
+pub fn detect_mtp_head<'a, I>(
+    num_base_layers: usize,
+    nextn_predict_layers_meta: Option<usize>,
+    tensor_names: I,
+) -> Option<MtpHeadSpec>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let names: Vec<&'a str> = tensor_names.into_iter().collect();
+    let meta_layers = nextn_predict_layers_meta.unwrap_or(0);
+
+    // 1. Scan for llama.cpp `blk.{blk_idx}.nextn.*` tensors where `blk_idx >= num_base_layers`.
+    let mut nextn_map: BTreeMap<usize, MtpLayerTensors> = BTreeMap::new();
+    for &name in &names {
+        let Some(rest) = name.strip_prefix("blk.") else {
+            continue;
+        };
+        let Some((idx_str, field)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(blk_idx) = idx_str.parse::<usize>() else {
+            continue;
+        };
+        if blk_idx < num_base_layers {
+            continue;
+        }
+        if let Some(nextn_field) = field.strip_prefix("nextn.") {
+            let mtp_i = blk_idx - num_base_layers;
+            let entry = nextn_map.entry(mtp_i).or_insert_with(|| MtpLayerTensors {
+                layer_index: mtp_i,
+                block_index: Some(blk_idx),
+                ..MtpLayerTensors::default()
+            });
+            entry.assign_field(nextn_field, name);
+        }
+    }
+
+    if !nextn_map.is_empty() {
+        // Attach any sibling transformer block tensors (`blk.{blk_idx}.attn_*`, etc.) for
+        // discovered MTP blocks (or blocks within `meta_layers`).
+        for &name in &names {
+            let Some(rest) = name.strip_prefix("blk.") else {
+                continue;
+            };
+            let Some((idx_str, field)) = rest.split_once('.') else {
+                continue;
+            };
+            if field.starts_with("nextn.") {
+                continue;
+            }
+            let Ok(blk_idx) = idx_str.parse::<usize>() else {
+                continue;
+            };
+            if blk_idx < num_base_layers {
+                continue;
+            }
+            let mtp_i = blk_idx - num_base_layers;
+            if let Some(entry) = nextn_map.get_mut(&mtp_i) {
+                entry.extra_tensors.push(name.to_string());
+            } else if meta_layers > 0 && mtp_i < meta_layers {
+                let entry = nextn_map.entry(mtp_i).or_insert_with(|| MtpLayerTensors {
+                    layer_index: mtp_i,
+                    block_index: Some(blk_idx),
+                    ..MtpLayerTensors::default()
+                });
+                entry.extra_tensors.push(name.to_string());
+            }
+        }
+        let layers: Vec<MtpLayerTensors> = nextn_map
+            .into_values()
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !layers.is_empty() {
+            let num_predict_layers = layers.len();
+            return Some(MtpHeadSpec {
+                num_predict_layers,
+                draft_k: num_predict_layers.clamp(1, 8),
+                scheme: MtpNamingScheme::LlamaCppNextN,
+                layers,
+            });
+        }
+    }
+
+    // 2. Scan for explicit `mtp.*` or `mtp.{i}.*` tensor names.
+    let mut mtp_map: BTreeMap<usize, MtpLayerTensors> = BTreeMap::new();
+    for &name in &names {
+        let Some(rest) = name.strip_prefix("mtp.") else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue;
+        }
+        let (mtp_i, field) = if let Some((first, tail)) = rest.split_once('.') {
+            if let Ok(idx) = first.parse::<usize>() {
+                (idx, tail)
+            } else {
+                (0, rest)
+            }
+        } else {
+            (0, rest)
+        };
+        let entry = mtp_map.entry(mtp_i).or_insert_with(|| MtpLayerTensors {
+            layer_index: mtp_i,
+            block_index: None,
+            ..MtpLayerTensors::default()
+        });
+        entry.assign_field(field, name);
+    }
+
+    let layers: Vec<MtpLayerTensors> = mtp_map.into_values().filter(|l| !l.is_empty()).collect();
+    if !layers.is_empty() {
+        let num_predict_layers = layers.len();
+        return Some(MtpHeadSpec {
+            num_predict_layers,
+            draft_k: num_predict_layers.clamp(1, 8),
+            scheme: MtpNamingScheme::MtpPrefix,
+            layers,
+        });
+    }
+
+    None
+}
+
+/// Detect native MTP heads directly from a parsed [`GgufFile`] (reading `{arch}.nextn_predict_layers`
+/// and `{arch}.block_count` metadata plus all GGUF tensor names).
+pub fn detect_mtp_head_from_gguf(gguf: &GgufFile) -> Option<MtpHeadSpec> {
+    let meta = MtpMetadata::from_gguf(gguf);
+    let nextn = if meta.nextn_predict_layers > 0 {
+        Some(meta.nextn_predict_layers)
+    } else {
+        None
+    };
+    detect_mtp_head(
+        meta.num_base_layers,
+        nextn,
+        gguf.tensors.iter().map(|t| t.name.as_str()),
+    )
+}
+
+/// Detect native MTP heads from a [`WeightSource`] (`.gguf` or `.aegon`).
+pub fn detect_mtp_head_from_weights(
+    weights: &WeightSource,
+    num_base_layers: usize,
+) -> Option<MtpHeadSpec> {
+    match weights {
+        WeightSource::Gguf(g) => {
+            let meta = MtpMetadata::from_gguf_kv(&g.metadata, num_base_layers);
+            let nextn = if meta.nextn_predict_layers > 0 {
+                Some(meta.nextn_predict_layers)
+            } else {
+                None
+            };
+            detect_mtp_head(
+                meta.num_base_layers,
+                nextn,
+                g.tensors.iter().map(|t| t.name.as_str()),
+            )
+        }
+        WeightSource::Aegon(a) => {
+            let meta = MtpMetadata::from_json_bytes(a.config_bytes()).unwrap_or_default();
+            let base = if meta.num_base_layers > 0 {
+                meta.num_base_layers
+            } else {
+                num_base_layers
+            };
+            let nextn = if meta.nextn_predict_layers > 0 {
+                Some(meta.nextn_predict_layers)
+            } else {
+                None
+            };
+            detect_mtp_head(base, nextn, a.tensors.iter().map(|t| t.name.as_str()))
+        }
+    }
 }
 
 /// Fast zero-allocation suffix-match N-gram drafter over the active token history (prompt + generated).
@@ -347,5 +600,176 @@ mod tests {
         assert_eq!(d.backoff_steps, 8);
         d.draft_adaptive(&mut cand);
         assert_eq!(cand, vec![40, 50, 60]);
+    }
+
+    #[test]
+    fn detect_mtp_head_llamacpp_nextn_convention() {
+        let names = [
+            "token_embd.weight",
+            "blk.0.attn_norm.weight",
+            "blk.39.ffn_down_exps.weight",
+            // Native MTP layer 0 at blk.40.nextn.*
+            "blk.40.nextn.eh_proj.weight",
+            "blk.40.nextn.enorm.weight",
+            "blk.40.nextn.hnorm.weight",
+            "blk.40.nextn.shared_head_head.weight",
+            "blk.40.nextn.shared_head_norm.weight",
+            "blk.40.nextn.embed_tokens.weight",
+            "blk.40.attn_q.weight",
+            // Native MTP layer 1 at blk.41.nextn.*
+            "blk.41.nextn.eh_proj.weight",
+            "blk.41.nextn.enorm.weight",
+            "blk.41.nextn.hnorm.weight",
+            "blk.41.nextn.shared_head_norm.weight",
+            "output_norm.weight",
+            "output.weight",
+        ];
+
+        let spec = detect_mtp_head(40, Some(2), names).expect("should detect 2 nextn MTP layers");
+        assert_eq!(spec.scheme, MtpNamingScheme::LlamaCppNextN);
+        assert_eq!(spec.num_predict_layers, 2);
+        assert_eq!(spec.draft_k, 2);
+        assert_eq!(spec.layers.len(), 2);
+
+        let l0 = &spec.layers[0];
+        assert_eq!(l0.layer_index, 0);
+        assert_eq!(l0.block_index, Some(40));
+        assert_eq!(l0.eh_proj.as_deref(), Some("blk.40.nextn.eh_proj.weight"));
+        assert_eq!(l0.enorm.as_deref(), Some("blk.40.nextn.enorm.weight"));
+        assert_eq!(l0.hnorm.as_deref(), Some("blk.40.nextn.hnorm.weight"));
+        assert_eq!(
+            l0.shared_head_head.as_deref(),
+            Some("blk.40.nextn.shared_head_head.weight")
+        );
+        assert_eq!(
+            l0.shared_head_norm.as_deref(),
+            Some("blk.40.nextn.shared_head_norm.weight")
+        );
+        assert_eq!(
+            l0.embed_tokens.as_deref(),
+            Some("blk.40.nextn.embed_tokens.weight")
+        );
+        assert_eq!(l0.extra_tensors, vec!["blk.40.attn_q.weight".to_string()]);
+
+        let l1 = &spec.layers[1];
+        assert_eq!(l1.layer_index, 1);
+        assert_eq!(l1.block_index, Some(41));
+        assert_eq!(l1.eh_proj.as_deref(), Some("blk.41.nextn.eh_proj.weight"));
+        assert!(l1.shared_head_head.is_none());
+    }
+
+    #[test]
+    fn detect_mtp_head_mtp_prefix_indexed_and_unindexed() {
+        // Unindexed single-layer `mtp.*`
+        let unindexed = [
+            "token_embd.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "mtp.eh_proj.weight",
+            "mtp.enorm.weight",
+            "mtp.hnorm.weight",
+            "mtp.shared_head_norm.weight",
+            "mtp.shared_head_head.weight",
+            "mtp.embed_tokens.weight",
+        ];
+        let spec = detect_mtp_head(40, None, unindexed).expect("should detect unindexed mtp.*");
+        assert_eq!(spec.scheme, MtpNamingScheme::MtpPrefix);
+        assert_eq!(spec.num_predict_layers, 1);
+        assert_eq!(spec.layers[0].layer_index, 0);
+        assert_eq!(spec.layers[0].block_index, None);
+        assert_eq!(spec.layers[0].eh_proj.as_deref(), Some("mtp.eh_proj.weight"));
+
+        // Indexed multi-layer `mtp.{i}.*` with HF aliases (`fc`, `pre_fc_norm_*`)
+        let indexed = [
+            "mtp.0.fc.weight",
+            "mtp.0.pre_fc_norm_embedding.weight",
+            "mtp.0.pre_fc_norm_hidden.weight",
+            "mtp.0.norm.weight",
+            "mtp.1.fc.weight",
+            "mtp.1.layers.0.self_attn.q_proj.weight",
+        ];
+        let spec2 = detect_mtp_head(40, None, indexed).expect("should detect indexed mtp.{i}.*");
+        assert_eq!(spec2.scheme, MtpNamingScheme::MtpPrefix);
+        assert_eq!(spec2.num_predict_layers, 2);
+        assert_eq!(spec2.layers[0].eh_proj.as_deref(), Some("mtp.0.fc.weight"));
+        assert_eq!(
+            spec2.layers[0].enorm.as_deref(),
+            Some("mtp.0.pre_fc_norm_embedding.weight")
+        );
+        assert_eq!(
+            spec2.layers[0].hnorm.as_deref(),
+            Some("mtp.0.pre_fc_norm_hidden.weight")
+        );
+        assert_eq!(
+            spec2.layers[0].shared_head_norm.as_deref(),
+            Some("mtp.0.norm.weight")
+        );
+        assert_eq!(
+            spec2.layers[1].extra_tensors,
+            vec!["mtp.1.layers.0.self_attn.q_proj.weight".to_string()]
+        );
+    }
+
+    #[test]
+    fn detect_mtp_head_returns_none_for_standard_qwen4_and_stripped_metadata() {
+        let qwen4_names = [
+            "token_embd.weight",
+            "blk.0.attn_norm.weight",
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.ffn_gate_exps.weight",
+            "blk.39.ffn_down_exps.weight",
+            "output_norm.weight",
+            "output.weight",
+        ];
+        // No metadata, no MTP tensors -> None
+        assert_eq!(detect_mtp_head(40, None, qwen4_names), None);
+        // Even if metadata claims nextn_predict_layers=1, missing tensors must yield None!
+        assert_eq!(detect_mtp_head(40, Some(1), qwen4_names), None);
+
+        // Verify MtpMetadata parsing from GGUF KV map.
+        use crate::gguf::GgufValue;
+        use std::collections::HashMap;
+        let mut kv = HashMap::new();
+        kv.insert(
+            "general.architecture".to_string(),
+            GgufValue::Str("qwen4exp".to_string()),
+        );
+        kv.insert("qwen4exp.block_count".to_string(), GgufValue::U32(40));
+        let meta_none = MtpMetadata::from_gguf_kv(&kv, 0);
+        assert_eq!(meta_none.num_base_layers, 40);
+        assert_eq!(meta_none.nextn_predict_layers, 0);
+        assert!(!meta_none.has_mtp());
+
+        kv.insert(
+            "qwen4exp.nextn_predict_layers".to_string(),
+            GgufValue::U32(2),
+        );
+        let meta_two = MtpMetadata::from_gguf_kv(&kv, 0);
+        assert_eq!(meta_two.nextn_predict_layers, 2);
+        assert!(meta_two.has_mtp());
+    }
+
+    #[test]
+    fn detect_mtp_head_on_local_qwen4_files_if_present() {
+        use std::path::Path;
+        let gguf_path = Path::new(
+            "/srv/code/aegon/.local/models/qwen4-35b-a3b-q2k/Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf",
+        );
+        if gguf_path.exists() {
+            let gguf = GgufFile::open(gguf_path).expect("open local Qwen4 GGUF");
+            assert_eq!(
+                detect_mtp_head_from_gguf(&gguf),
+                None,
+                "local Qwen4 GGUF has no native MTP head"
+            );
+        }
+        let aegon_path = Path::new("/tmp/Qwen4-35B-A3B.aegon");
+        if aegon_path.exists() {
+            let ws = WeightSource::open(aegon_path).expect("open local Qwen4 .aegon");
+            assert_eq!(
+                detect_mtp_head_from_weights(&ws, 40),
+                None,
+                "local Qwen4 .aegon has no native MTP head"
+            );
+        }
     }
 }

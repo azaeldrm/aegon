@@ -1,0 +1,43 @@
+#version 450
+
+// Gather quantized Q8_G32 activations (q_vec + meta) from [batch, cols] into expert-grouped
+// contiguous rows [n_assigns, cols] in a single coalesced dispatch (1 WG per assignment).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcQ   { uvec4 src_q[]; };
+layout(std430, set = 0, binding = 1) readonly buffer SrcM   { vec2 src_m[]; };
+layout(std430, set = 0, binding = 2) readonly buffer IdxBuf { uint assign_tok[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer DstQ  { uvec4 dst_q[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer DstM  { vec2 dst_m[]; };
+
+layout(push_constant) uniform Push {
+    uint cols;
+    uint n_assigns;
+    uint src_q_off; // uvec4 offset
+    uint src_m_off; // vec2 offset
+    uint idx_off;   // uint offset
+    uint dst_q_off; // uvec4 offset
+    uint dst_m_off; // vec2 offset
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint a = gl_WorkGroupID.y;
+    if (a >= pc.n_assigns) return;
+
+    uint tok = assign_tok[pc.idx_off + a];
+    uint n_groups = pc.cols >> 5u;
+    uint n_u4 = n_groups << 1u;
+
+    uint sq = pc.src_q_off + tok * n_u4;
+    uint dq = pc.dst_q_off + a * n_u4;
+    for (uint i = lid; i < n_u4; i += 64u) {
+        dst_q[dq + i] = src_q[sq + i];
+    }
+
+    uint sm = pc.src_m_off + tok * n_groups;
+    uint dm = pc.dst_m_off + a * n_groups;
+    for (uint g = lid; g < n_groups; g += 64u) {
+        dst_m[dm + g] = src_m[sm + g];
+    }
+}

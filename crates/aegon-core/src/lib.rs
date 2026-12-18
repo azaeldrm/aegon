@@ -5,6 +5,8 @@ pub mod gguf_quant;
 pub mod handoff;
 pub mod json;
 pub mod kv_cache;
+pub mod moe_cache;
+pub mod moe_prefetch;
 pub mod mtp;
 pub mod pack;
 pub mod quant;

@@ -1,0 +1,82 @@
+#version 450
+
+// 2D Batched Hyper-Connection + Deterministic MoE Reduction helpers (gl_WorkGroupID.y = token):
+// mode 0: hc_down_act[t,i] = silu(down_inj[t,i] / hc) (i < lr);
+//         if aux > lr: hc_inj[t,s] = 2*sigmoid(down_inj[t,lr+s] / hc) (s < hc)
+// mode 1: mixed_in[t,d] = (1/hc) * sum_s(sigmoid(hc_up[t,s,d]) * hc_norm[t,s,d]) (d < hs)
+// mode 2: h_streams[t,s,d] += sublayer[t,d] * hc_inj[t,s] (idx < hc*hs)
+// mode 5: Deterministic MoE reduction + Shared Expert scale + 4-stream HC injection (d < hs):
+//         acc = shexp_down[t,d] * sh_scale[t] + sum_{k=0..top_k-1} w[t,k] * exp_down[idx[t,k], d]
+//         h_streams[t,s,d] += acc * hc_inj[t,s]
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer ActBuf           { float act[]; };
+layout(std430, set = 0, binding = 1) readonly buffer MetaBuf { uint meta[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint hs;
+    uint hc;
+    uint lr;           // lowrank (modes 0..2) or top_k (mode 5)
+    uint a_off;
+    uint b_off;
+    uint c_off;
+    uint d_off;
+    uint aux;          // in_stride for mode 0
+    uint meta_sh_off;  // uint offset of sh_scales[batch] (mode 5)
+    uint meta_idx_off; // uint offset of tok_assign_idx[batch * top_k] (mode 5)
+    uint meta_w_off;   // uint offset of tok_assign_w[batch * top_k] (mode 5)
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    float inv_hc = 1.0 / float(pc.hc);
+
+    if (pc.mode == 0u) {
+        uint in_base = pc.a_off + tok * pc.aux;
+        if (i < pc.lr) {
+            float x = act[in_base + i] * inv_hc;
+            float sig = 1.0 / (1.0 + exp(-clamp(x, -20.0, 20.0)));
+            act[pc.b_off + tok * pc.lr + i] = x * sig;
+        } else if (pc.aux > pc.lr && i < pc.lr + pc.hc) {
+            uint s = i - pc.lr;
+            float x = act[in_base + i] * inv_hc;
+            float sig = 1.0 / (1.0 + exp(-clamp(x, -20.0, 20.0)));
+            act[pc.c_off + tok * pc.hc + s] = 2.0 * sig;
+        }
+    } else if (pc.mode == 1u) {
+        if (i >= pc.hs) return;
+        uint hc_hs = pc.hc * pc.hs;
+        uint tok_hc = tok * hc_hs;
+        float acc = 0.0;
+        for (uint s = 0u; s < pc.hc; s++) {
+            uint off = tok_hc + s * pc.hs + i;
+            float u = act[pc.a_off + off];
+            float sig = 1.0 / (1.0 + exp(-clamp(u, -20.0, 20.0)));
+            acc += sig * act[pc.b_off + off];
+        }
+        act[pc.c_off + tok * pc.hs + i] = acc * inv_hc;
+    } else if (pc.mode == 2u) {
+        uint total = pc.hc * pc.hs;
+        if (i >= total) return;
+        uint s = i / pc.hs;
+        uint d = i - s * pc.hs;
+        act[pc.a_off + tok * total + i] += act[pc.b_off + tok * pc.hs + d] * act[pc.c_off + tok * pc.hc + s];
+    } else if (pc.mode == 5u) {
+        if (i >= pc.hs) return;
+        float sh_sc = uintBitsToFloat(meta[pc.meta_sh_off + tok]);
+        float acc = act[pc.a_off + tok * pc.hs + i] * sh_sc;
+        uint tk_base = tok * pc.lr;
+        for (uint k = 0u; k < pc.lr; k++) {
+            uint a_idx = meta[pc.meta_idx_off + tk_base + k];
+            float w = uintBitsToFloat(meta[pc.meta_w_off + tk_base + k]);
+            acc += w * act[pc.b_off + a_idx * pc.hs + i];
+        }
+        uint inj_base = pc.c_off + tok * pc.hc;
+        uint h_base = pc.d_off + tok * (pc.hc * pc.hs) + i;
+        for (uint s = 0u; s < pc.hc; s++) {
+            act[h_base + s * pc.hs] += acc * act[inj_base + s];
+        }
+    }
+}

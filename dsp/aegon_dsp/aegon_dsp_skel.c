@@ -10212,6 +10212,10 @@ static int op_run_qwen4_layer_start(remote_arg *pra, uint32_t n_in, uint32_t n_o
     uint64_t c1 = read_upcycle();
     if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
 
+    if (n_out >= 3u && pra[n_in + 2u].buf.nLen >= (size_t)L->hidden_size * sizeof(float)) {
+        __builtin_memcpy(pra[n_in + 2u].buf.pv, g_q4_mixed_in, (size_t)L->hidden_size * sizeof(float));
+    }
+
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
     stats[2] = 0;
@@ -10302,8 +10306,10 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
     uint64_t c1 = read_upcycle();
     if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
 
-    if (D->return_h_streams) {
+    if (D->return_h_streams == 1u) {
         __builtin_memcpy(h_out, g_q4_h_streams, (size_t)hc * hs * sizeof(float));
+    } else if (D->return_h_streams == 2u) {
+        __builtin_memcpy(h_out, g_q4_mixed_in, (size_t)hs * sizeof(float));
     }
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;

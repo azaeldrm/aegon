@@ -333,6 +333,7 @@ impl SessionInner {
             SessionInner::Qwen35Hexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHexagon(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen4MoeVulkan(s) => return s.prefill_tokens(tokens),
             _ => {}
         }
         for (i, &tok) in tokens.iter().enumerate() {
@@ -878,6 +879,14 @@ pub unsafe extern "C" fn aegon_decode_step(
                 let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
                 if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
             }
+            SessionInner::Qwen4MoeHexagon(qs) => {
+                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
+                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Qwen4MoeVulkan(qs) => {
+                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
+                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
             SessionInner::Gemma4Hexagon(gs) => {
                 let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
                 if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
@@ -902,6 +911,8 @@ pub unsafe extern "C" fn aegon_decode_step(
                     SessionInner::Qwen35Vulkan(vs) => vs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Gemma4Vulkan(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Qwen35Hexagon(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    SessionInner::Qwen4MoeHexagon(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    SessionInner::Qwen4MoeVulkan(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Gemma4Hexagon(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Gemma4Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Qwen35Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
@@ -929,6 +940,8 @@ pub unsafe extern "C" fn aegon_decode_step(
                     SessionInner::Qwen35Vulkan(vs) => vs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Gemma4Vulkan(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Qwen35Hexagon(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    SessionInner::Qwen4MoeHexagon(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    SessionInner::Qwen4MoeVulkan(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Gemma4Hexagon(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Gemma4Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Qwen35Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),

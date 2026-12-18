@@ -85,10 +85,13 @@ fn main() {
         "vk_q4_gemv_glu",
         "vk_q4_gemv_glu_flat",
         "vk_q4_gemm",
+        "vk_q4_gemm_exact",
         "vk_q2k_gemv",
         "vk_q4k_gemv",
         "vk_q2g32_gemv",
         "vk_q2g32_gemv_glu",
+        "vk_q2g32_gemm",
+        "vk_q2g32_gemm_glu",
         "vk_q3g32_gemv",
         "vk_q3g32_gemv_glu",
         "vk_f32_gemv",
@@ -102,6 +105,10 @@ fn main() {
         "vk_qknorm_rope",
         "vk_qknorm_rope_q8",
         "vk_hc_ops",
+        "vk_hc_ops_batch",
+        "vk_rmsnorm_batch",
+        "vk_qwen4_conv_silu",
+        "vk_moe_gather_q8",
         "vk_quant_act",
     ];
 
@@ -154,6 +161,8 @@ fn main() {
         "vk_q4_gemm_dp4a_tiled",
         "vk_q3g32_gemm_dp4a",
         "vk_q3g32_gemm_dp4a_tiled",
+        "vk_q2g32_gemm_dp4a",
+        "vk_q2g32_gemm_dp4a_glu",
     ] {
         let dp4a_src = shader_dir.join(format!("{name}.comp"));
         let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));

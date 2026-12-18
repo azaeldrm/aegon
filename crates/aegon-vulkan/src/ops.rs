@@ -98,6 +98,65 @@ pub struct Q2g32GemvGluPush {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q2g32GemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q2g32GemmGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub idx_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q2g32GemmDp4aPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q2g32GemmDp4aGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
 pub struct F32GemvPush {
     pub rows: u32,
     pub cols: u32,
@@ -275,6 +334,56 @@ pub struct HcOpsPush {
     pub c_off: u32,
     pub d_off: u32,
     pub alpha: f32,
+}
+
+#[repr(C)]
+pub struct RmsNormBatchPush {
+    pub group_size: u32,
+    pub tok_stride: u32,
+    pub x_off: u32,
+    pub w_off: u32,
+    pub y_off: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+pub struct Qwen4ConvSiluPush {
+    pub qkv_dim: u32,
+    pub z_dim: u32,
+    pub in_stride: u32,
+    pub in_off: u32,
+    pub w_off: u32,
+    pub hist_off: u32,
+    pub out_off: u32,
+    pub z_out_off: u32,
+    pub batch: u32,
+}
+
+#[repr(C)]
+pub struct HcOpsBatchPush {
+    pub mode: u32,
+    pub hs: u32,
+    pub hc: u32,
+    pub lr: u32,
+    pub a_off: u32,
+    pub b_off: u32,
+    pub c_off: u32,
+    pub d_off: u32,
+    pub aux: u32,
+    pub meta_sh_off: u32,
+    pub meta_idx_off: u32,
+    pub meta_w_off: u32,
+}
+
+#[repr(C)]
+pub struct MoeGatherQ8Push {
+    pub cols: u32,
+    pub n_assigns: u32,
+    pub src_q_off: u32,
+    pub src_m_off: u32,
+    pub idx_off: u32,
+    pub dst_q_off: u32,
+    pub dst_m_off: u32,
 }
 
 #[derive(Clone, Copy, Default)]
