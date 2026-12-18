@@ -104,6 +104,7 @@ class ModelsActions(
   val onProfileChange: (PackProfile) -> Unit,
   val onRescan: () -> Unit,
   val onDismissNotice: () -> Unit,
+  val onGetImageSupport: (InstalledModel, ModelPreset) -> Unit = { _, _ -> },
 )
 
 private sealed interface Confirm {
@@ -317,6 +318,11 @@ private fun LazyListScope.installed(
     item(key = "empty") { NoModels(onBrowse, actions.onImportFile) }
   }
   items(state.installed, key = { it.id }) { model ->
+    val imageSupportPreset = if (model.isOptimized && !model.hasVision) {
+      ModelCatalog.visionPresetFor(model)
+    } else {
+      null
+    }
     InstalledCard(
       model = model,
       isActive = model.id == state.activeModel?.id,
@@ -324,6 +330,7 @@ private fun LazyListScope.installed(
       canDelete = !state.isBeingPrepared(model.id),
       onMakeActive = { actions.onSelectModel(model.id) },
       onOptimize = { actions.onOptimizeModel(model) },
+      onGetImageSupport = imageSupportPreset?.let { preset -> { actions.onGetImageSupport(model, preset) } },
       onDelete = { onDelete(model) },
     )
   }
@@ -388,6 +395,7 @@ private fun InstalledCard(
   canDelete: Boolean,
   onMakeActive: () -> Unit,
   onOptimize: () -> Unit,
+  onGetImageSupport: (() -> Unit)?,
   onDelete: () -> Unit,
 ) {
   val c = Aegon.colors
@@ -414,10 +422,14 @@ private fun InstalledCard(
     FlowRow(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true, enabled = canDelete)
       if (!model.isOptimized && !splitInParts) {
         AegonButton("Optimize", onOptimize, small = true, enabled = canOptimize, icon = R.drawable.ic_speed)
+      }
+      if (onGetImageSupport != null) {
+        AegonButton("Get image support", onGetImageSupport, small = true, enabled = canOptimize, icon = R.drawable.ic_attach)
       }
       if (!isActive) AegonButton("Make active", onMakeActive, small = true)
     }
@@ -637,7 +649,7 @@ private fun BrowseCard(
     ) {
       Text(entry.sizeLabel, style = AegonType.monoValue, color = c.text)
       if (entry.fits) AegonTag("Fits in RAM", color = c.ok) else AegonTag("Needs more RAM", color = c.warn)
-      AegonTag("${ByteFormat.formatModelSize(entry.preset.sizeBytes)} download")
+      AegonTag("${ByteFormat.formatModelSize(entry.preset.totalDownloadBytes)} download")
     }
   }
 }

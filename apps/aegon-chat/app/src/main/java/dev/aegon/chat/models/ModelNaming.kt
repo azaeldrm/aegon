@@ -47,7 +47,7 @@ object ModelNaming {
  */
 object UserText {
   private val FILE_REGEX = Regex("""[^\s"'()<>]*\.(?:gguf|aegon)\b""", RegexOption.IGNORE_CASE)
-  private val FORMAT_REGEX = Regex("""\bgguf\b""", RegexOption.IGNORE_CASE)
+  private val FORMAT_REGEX = Regex("""\b(?:gguf|mmproj)\b""", RegexOption.IGNORE_CASE)
   private val PACK_REGEX = Regex("""\b(pack)(ing|ed|er|s)?\b""", RegexOption.IGNORE_CASE)
 
   fun plain(message: String): String = message

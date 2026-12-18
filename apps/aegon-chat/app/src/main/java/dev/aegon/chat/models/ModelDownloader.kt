@@ -338,6 +338,98 @@ class ModelDownloader(
     deletePartAndMeta(partFileFor(fileName), metaFileFor(fileName))
   }
 
+  /**
+   * Combines partial downloads and completed vision files belonging to the same preset into a
+   * single [PendingDownload] entry with the model's name and combined byte progress.
+   *
+   * Also surfaces a preset whose vision file finished while the main file has no bytes yet
+   * (e.g. after a crash or network drop between files), unless a main file or pack temp file
+   * already exists.
+   */
+  fun listCombinedPendingDownloads(
+    catalog: List<ModelPreset> = ModelCatalog.presets,
+  ): List<PendingDownload> {
+    val raw = listPendingDownloads()
+    val byKey = linkedMapOf<String, PendingDownload>()
+    for (entry in raw) {
+      val preset = catalog.firstOrNull {
+        it.url == entry.url.trim() ||
+          it.vision?.url == entry.url.trim() ||
+          it.fileName.equals(entry.fileName, ignoreCase = true) ||
+          it.vision?.fileName?.equals(entry.fileName, ignoreCase = true) == true
+      }
+      if (preset != null && preset.vision != null) {
+        val visionFile = File(modelsDir, preset.vision.fileName)
+        val visionDone = if (visionFile.isFile && visionFile.length() == preset.vision.expectedBytes) {
+          preset.vision.expectedBytes
+        } else {
+          readPendingDownload(preset.vision.fileName)?.partBytes ?: 0L
+        }
+        val mainDone = readPendingDownload(preset.fileName)?.partBytes ?: 0L
+        byKey[preset.fileName] = PendingDownload(
+          url = preset.url,
+          fileName = preset.fileName,
+          partBytes = (visionDone + mainDone).coerceAtMost(preset.totalDownloadBytes),
+          expectedBytes = preset.totalDownloadBytes,
+          etag = entry.etag,
+        )
+      } else {
+        byKey[entry.fileName] = entry
+      }
+    }
+
+    if (modelsDir.isDirectory) {
+      val existingNames = modelsDir.listFiles()?.map { it.name }.orEmpty()
+      for (preset in catalog) {
+        val vision = preset.vision ?: continue
+        if (byKey.containsKey(preset.fileName)) continue
+        val visionFile = File(modelsDir, vision.fileName)
+        if (!visionFile.isFile || visionFile.length() != vision.expectedBytes) continue
+        if (File(modelsDir, preset.fileName).exists()) continue
+        if (hasPendingPackTempFor(existingNames, preset.fileName)) continue
+        byKey[preset.fileName] = PendingDownload(
+          url = preset.url,
+          fileName = preset.fileName,
+          partBytes = visionFile.length(),
+          expectedBytes = preset.totalDownloadBytes,
+        )
+      }
+    }
+    return byKey.values.toList()
+  }
+
+  /**
+   * Deletes partial files and any companion vision file/parts associated with [fileName].
+   * Never deletes a completed main `.gguf` file.
+   */
+  fun clearCompanionDownload(
+    fileName: String,
+    catalog: List<ModelPreset> = ModelCatalog.presets,
+  ) {
+    clearPartialDownload(fileName)
+    val preset = catalog.firstOrNull {
+      it.fileName.equals(fileName, ignoreCase = true) ||
+        it.vision?.fileName?.equals(fileName, ignoreCase = true) == true
+    } ?: return
+    clearPartialDownload(preset.fileName)
+    preset.vision?.let { vision ->
+      clearPartialDownload(vision.fileName)
+      File(modelsDir, vision.fileName).delete()
+    }
+  }
+
+  private fun hasPendingPackTempFor(fileNames: List<String>, mainFileName: String): Boolean {
+    val prefixes = dev.aegon.chat.engine.PackProfile.entries.map { profile ->
+      dev.aegon.chat.engine.PackNaming.packedOutputFileName(mainFileName, profile)
+        .removeSuffix(ModelFormat.AEGON.extension)
+        .lowercase(Locale.US)
+    }
+    return fileNames.any { name ->
+      val lower = name.lowercase(Locale.US)
+      lower.endsWith(".aegon.tmp") && prefixes.any { prefix -> lower.startsWith(prefix) }
+    }
+  }
+
   fun download(
     spec: DownloadSpec,
     control: DownloadControl = DownloadControl(),

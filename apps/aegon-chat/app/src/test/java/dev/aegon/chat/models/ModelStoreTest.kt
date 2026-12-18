@@ -172,4 +172,19 @@ class ModelStoreTest {
     assertNull(activePref.getActiveModelId())
     assertNull(store.activeModel())
   }
+
+  @Test
+  fun deletingPresetGgufAlsoDeletesCompanionVisionFile() {
+    val preset = ModelCatalog.QWEN_35_2B
+    val vision = requireNotNull(preset.vision)
+    val mainFile = File(modelsDir, preset.fileName).apply { writeBytes(ByteArray(512)) }
+    val visionFile = File(modelsDir, vision.fileName).apply { writeBytes(ByteArray(256)) }
+    val visionPart = File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").apply { writeBytes(ByteArray(64)) }
+
+    assertEquals(listOf(preset.fileName), store.listInstalled().map { it.fileName })
+    assertTrue(store.deleteModel(preset.fileName))
+    assertFalse(mainFile.exists())
+    assertFalse(visionFile.exists())
+    assertFalse(visionPart.exists())
+  }
 }

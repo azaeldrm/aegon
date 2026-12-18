@@ -34,6 +34,7 @@ internal object SampleData {
     size: Long,
     quant: String? = "q3_m",
     format: ModelFormat = ModelFormat.AEGON,
+    hasVision: Boolean = false,
   ) = InstalledModel(
     id = fileName,
     file = File("/data/models/$fileName"),
@@ -43,10 +44,11 @@ internal object SampleData {
     familyLabel = family,
     quantTag = quant,
     templateFamily = ChatTemplateFamily.AUTO,
+    hasVision = hasVision,
   )
 
-  val gemma = model("Gemma 4 E2B", "gemma-4-E2B-it-q3_m.aegon", 2_270_000_000L)
-  val qwen = model("Qwen3.5-2B", "Qwen3.5-2B-q3_m.aegon", 910_000_000L)
+  val gemma = model("Gemma 4 E2B", "gemma-4-E2B-it-q3_m.aegon", 2_270_000_000L, hasVision = true)
+  val qwen = model("Qwen3.5-2B", "Qwen3.5-2B-q3_m.aegon", 910_000_000L, hasVision = false)
   val oldRaw = model("Qwen3.5-4B", "Qwen3.5-4B-Q4_K_M.gguf", 2_740_937_888L, "Q4_K_M", ModelFormat.GGUF)
 
   val question = ChatUiMessage(1, ChatRole.USER, "Explain what the KV cache does, briefly.")
