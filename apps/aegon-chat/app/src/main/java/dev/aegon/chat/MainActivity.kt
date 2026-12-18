@@ -22,15 +22,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.ModelCatalog
+import dev.aegon.chat.ui.AppShell
+import dev.aegon.chat.ui.AppTab
 import dev.aegon.chat.ui.ChatScreen
+import dev.aegon.chat.ui.FirstRunPane
 import dev.aegon.chat.ui.ModelManagerScreen
 import dev.aegon.chat.ui.SettingsSheet
 import dev.aegon.chat.ui.theme.AegonTheme
-
-private enum class AppRoute {
-  CHAT,
-  MODELS,
-}
 
 class MainActivity : ComponentActivity() {
   private val chatApp: AegonChatApp
@@ -63,19 +61,9 @@ class MainActivity : ComponentActivity() {
         val messages by chatApp.chatController.messages.collectAsStateWithLifecycle()
         val engineStatus by chatApp.chatController.engineStatus.collectAsStateWithLifecycle()
 
-        var route by rememberSaveable {
-          mutableStateOf(if (modelState.hasInstalledModels) AppRoute.CHAT else AppRoute.MODELS)
-        }
-        var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
+        var tab by rememberSaveable { mutableStateOf(AppTab.CHAT) }
         var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
         var pendingTransferAction by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-        // Ensure first run with no models stays on Model Manager.
-        LaunchedEffect(modelState.hasInstalledModels, modelState.isScanning) {
-          if (!modelState.isScanning && !modelState.hasInstalledModels) {
-            route = AppRoute.MODELS
-          }
-        }
 
         val notificationPermLauncher = rememberLauncherForActivityResult(
           contract = ActivityResultContracts.RequestPermission(),
@@ -109,21 +97,21 @@ class MainActivity : ComponentActivity() {
           }
         }
 
-        when {
-          route == AppRoute.MODELS || !modelState.hasInstalledModels -> {
-            if (modelState.hasInstalledModels) {
-              BackHandler { route = AppRoute.CHAT }
-            }
+        BackHandler(enabled = tab != AppTab.CHAT) { tab = AppTab.CHAT }
+
+        AppShell(tab = tab, onTabChange = { tab = it }) {
+          when (tab) {
+            AppTab.MODELS ->
             ModelManagerScreen(
               state = modelState,
               selectedPackChoice = settings.downloadPackChoice,
-              canNavigateBack = modelState.hasInstalledModels,
-              onBack = { route = AppRoute.CHAT },
+              canNavigateBack = false,
+              onBack = { tab = AppTab.CHAT },
               onRescan = { chatApp.refreshModels(adoptExternal = true) },
-              onOpenSettings = { showSettingsSheet = true },
+              onOpenSettings = { tab = AppTab.SETTINGS },
               onSelectModel = { modelId ->
                 chatApp.selectActiveModel(modelId)
-                route = AppRoute.CHAT
+                tab = AppTab.CHAT
               },
               onDeleteModel = { chatApp.deleteModel(it) },
               onPackChoiceChange = { chatApp.updateDownloadPackChoice(it) },
@@ -171,10 +159,8 @@ class MainActivity : ComponentActivity() {
               },
               onDismissBanner = { chatApp.dismissBanner() },
             )
-          }
 
-          else -> {
-            ChatScreen(
+            else -> ChatScreen(
               messages = messages,
               engineStatus = engineStatus,
               activeModel = modelState.activeModel,
@@ -182,13 +168,26 @@ class MainActivity : ComponentActivity() {
               onSend = { chatApp.sendMessage(it) },
               onStop = { chatApp.stopGeneration() },
               onNewChat = { chatApp.newChat() },
-              onOpenModels = { route = AppRoute.MODELS },
-              onOpenSettings = { showSettingsSheet = true },
+              onRegenerate = { chatApp.regenerateLast() },
+              onOpenModels = { tab = AppTab.MODELS },
+              onOpenBackends = { tab = AppTab.SETTINGS },
+              noModelContent = if (modelState.hasScanned) {
+                { modifier ->
+                  FirstRunPane(
+                    device = chatApp.device,
+                    onBrowse = { tab = AppTab.MODELS },
+                    onImport = { importDocumentLauncher.launch(arrayOf("*/*")) },
+                    modifier = modifier,
+                  )
+                }
+              } else {
+                null
+              },
             )
           }
         }
 
-        if (showSettingsSheet) {
+        if (tab == AppTab.SETTINGS) {
           SettingsSheet(
             settings = settings,
             onBackendChange = { chatApp.updateBackend(it) },
@@ -198,7 +197,7 @@ class MainActivity : ComponentActivity() {
             onSpeculativeChange = { chatApp.updateSpeculativeDecoding(it) },
             onChatTemplateChange = { chatApp.updateChatTemplate(it) },
             onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
-            onDismiss = { showSettingsSheet = false },
+            onDismiss = { tab = AppTab.CHAT },
           )
         }
       }

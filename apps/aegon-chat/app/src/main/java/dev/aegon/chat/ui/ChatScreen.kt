@@ -1,51 +1,37 @@
 package dev.aegon.chat.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.rounded.AddComment
-import androidx.compose.material.icons.rounded.ArrowDownward
-import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.SwapHoriz
-import androidx.compose.material3.FilledIconButton
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SmallFloatingActionButton
-import androidx.compose.material3.SuggestionChip
-import androidx.compose.material3.Surface
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,29 +46,53 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import dev.aegon.chat.R
 import dev.aegon.chat.chat.ChatEngineStatus
 import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStatsFormatter
-import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.models.UserText
+import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.models.shortName
 import dev.aegon.chat.scroll.ChatScrollFollowPolicy
 import dev.aegon.chat.scroll.ScrollFollowAction
 import dev.aegon.chat.scroll.ScrollFollowEvent
 import dev.aegon.chat.scroll.ScrollFollowState
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.ui.components.AegonIcon
+import dev.aegon.chat.ui.components.AegonIconButton
+import dev.aegon.chat.ui.components.AegonMark
+import dev.aegon.chat.ui.components.AegonTopBar
+import dev.aegon.chat.ui.components.BackendPill
+import dev.aegon.chat.ui.components.CardShape
+import dev.aegon.chat.ui.components.ChamferShape
+import dev.aegon.chat.ui.components.FieldShape
+import dev.aegon.chat.ui.components.HexBadge
+import dev.aegon.chat.ui.components.HexSendButton
+import dev.aegon.chat.ui.components.HexShape
+import dev.aegon.chat.ui.components.StateText
+import dev.aegon.chat.ui.components.ThinkingCells
+import dev.aegon.chat.ui.theme.Aegon
+import dev.aegon.chat.ui.theme.AegonType
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -96,6 +106,10 @@ private val SAMPLE_PROMPTS = listOf(
 private const val CHAT_BOTTOM_ANCHOR_KEY = "chat_bottom_anchor"
 private val BOTTOM_FOLLOW_THRESHOLD_DP = 48.dp
 
+/**
+ * The chat tab. [noModelContent] replaces the conversation while nothing is installed; it is null
+ * when a model is ready or the first scan of the device has not finished yet.
+ */
 @Composable
 fun ChatScreen(
   messages: List<ChatUiMessage>,
@@ -105,8 +119,11 @@ fun ChatScreen(
   onSend: (String) -> Unit,
   onStop: () -> Unit,
   onNewChat: () -> Unit,
+  onRegenerate: () -> Unit,
   onOpenModels: () -> Unit,
-  onOpenSettings: () -> Unit,
+  onOpenBackends: () -> Unit,
+  modifier: Modifier = Modifier,
+  noModelContent: (@Composable (Modifier) -> Unit)? = null,
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
   val isBusy = engineStatus is ChatEngineStatus.Loading || engineStatus is ChatEngineStatus.Generating
@@ -303,28 +320,24 @@ fun ChatScreen(
       }
   }
 
-  Column(
-    modifier = Modifier
-      .fillMaxSize()
-      .background(MaterialTheme.colorScheme.background)
-      .statusBarsPadding()
-      .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime)),
-  ) {
+  Column(modifier = modifier.fillMaxSize()) {
     ChatTopBar(
-      activeModel = activeModel,
+      messages = messages,
       engineStatus = engineStatus,
-      preferredBackend = settings.backend,
-      hasMessages = messages.isNotEmpty(),
+      activeModel = activeModel,
+      settings = settings,
       onOpenModels = onOpenModels,
-      onNewChat = onNewChat,
-      onOpenSettings = onOpenSettings,
+      onOpenBackends = onOpenBackends,
     )
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+    if (activeModel == null && messages.isEmpty() && noModelContent != null) {
+      noModelContent(Modifier.weight(1f))
+      return@Column
+    }
 
     if (messages.isEmpty()) {
       EmptyChatPane(
-        activeModel = activeModel,
-        settings = settings,
+        canSend = activeModel != null && !isBusy,
         modifier = Modifier.weight(1f),
         onSuggestion = { prompt -> if (!isBusy) onSend(prompt) },
       )
@@ -340,8 +353,8 @@ fun ChatScreen(
             .fillMaxSize()
             .nestedScroll(userScrollConnection)
             .testTag("chat_list"),
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-          verticalArrangement = Arrangement.spacedBy(16.dp),
+          contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
+          verticalArrangement = Arrangement.spacedBy(18.dp, Alignment.Bottom),
         ) {
           items(messages, key = { it.id }) { msg ->
             when (msg.role) {
@@ -349,6 +362,7 @@ fun ChatScreen(
               ChatRole.ASSISTANT -> AssistantMessageRow(
                 message = msg,
                 isLoadingModel = msg.isStreaming && engineStatus is ChatEngineStatus.Loading,
+                onRegenerate = onRegenerate.takeIf { msg.id == lastMsg?.id && !isBusy && activeModel != null },
               )
               ChatRole.SYSTEM -> Unit
             }
@@ -359,7 +373,7 @@ fun ChatScreen(
         }
 
         if (followState.showJumpToBottom) {
-          SmallFloatingActionButton(
+          JumpToLatestButton(
             onClick = {
               lastUserScrollUp = false
               dispatchFollowEvent(
@@ -368,226 +382,173 @@ fun ChatScreen(
             },
             modifier = Modifier
               .align(Alignment.BottomCenter)
-              .padding(bottom = 12.dp)
+              .padding(bottom = 8.dp)
               .testTag("jump_to_latest_button"),
-            shape = CircleShape,
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.ArrowDownward,
-              contentDescription = "Jump to latest",
-            )
-          }
+          )
         }
       }
     }
 
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    ChatComposerBar(
-      value = draft,
-      onValueChange = { draft = it },
-      isBusy = isBusy,
-      hasModel = activeModel != null,
-      onSend = {
-        val text = draft.trim()
-        if (text.isNotEmpty() && !isBusy && activeModel != null) {
-          draft = ""
-          onSend(text)
-        }
-      },
-      onStop = onStop,
-    )
+    Column(
+      modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 10.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      TelemetryLine(messages = messages, engineStatus = engineStatus, contextSize = settings.contextSize)
+      ChatComposerBar(
+        value = draft,
+        onValueChange = { draft = it },
+        placeholder = activeModel?.let { "Message ${it.shortName}" } ?: "Get a model first",
+        isBusy = isBusy,
+        hasModel = activeModel != null,
+        onNewChat = onNewChat.takeIf { messages.isNotEmpty() },
+        onSend = {
+          val text = draft.trim()
+          if (text.isNotEmpty() && !isBusy && activeModel != null) {
+            draft = ""
+            onSend(text)
+          }
+        },
+        onStop = onStop,
+      )
+    }
   }
 }
 
 @Composable
 private fun ChatTopBar(
-  activeModel: InstalledModel?,
+  messages: List<ChatUiMessage>,
   engineStatus: ChatEngineStatus,
-  preferredBackend: Backend,
-  hasMessages: Boolean,
+  activeModel: InstalledModel?,
+  settings: AppSettings,
   onOpenModels: () -> Unit,
-  onNewChat: () -> Unit,
-  onOpenSettings: () -> Unit,
+  onOpenBackends: () -> Unit,
 ) {
-  // The bar is drawn outside any Surface, so give its text and icons an explicit
-  // on-surface content color (otherwise they default to black on the dark theme).
-  androidx.compose.runtime.CompositionLocalProvider(
-    androidx.compose.material3.LocalContentColor provides MaterialTheme.colorScheme.onSurface,
+  val title = messages.firstOrNull { it.role == ChatRole.USER }?.content?.trim()?.lineSequence()?.firstOrNull()
+    ?: if (activeModel == null) "Aegon Chat" else "New chat"
+  val subtitle = activeModel?.shortLabel ?: "no model loaded"
+  val lastRate = messages.lastOrNull { it.stats != null }?.stats?.decodeTokensPerSec
+
+  AegonTopBar(
+    title = title,
+    subtitle = subtitle,
+    onTitleClick = onOpenModels,
+    titleClickLabel = "Open models",
   ) {
-    ChatTopBarContent(
-      activeModel = activeModel,
-      engineStatus = engineStatus,
-      preferredBackend = preferredBackend,
-      hasMessages = hasMessages,
-      onOpenModels = onOpenModels,
-      onNewChat = onNewChat,
-      onOpenSettings = onOpenSettings,
-    )
+    when (engineStatus) {
+      ChatEngineStatus.Idle -> BackendPill(
+        backend = if (activeModel == null) "IDLE" else settings.backend.name,
+        onClick = onOpenBackends,
+      )
+      is ChatEngineStatus.Loading -> BackendPill(
+        backend = engineStatus.backend.name,
+        note = "loading",
+        active = true,
+        onClick = onOpenBackends,
+      )
+      is ChatEngineStatus.Ready -> BackendPill(
+        backend = engineStatus.backend.name,
+        rate = lastRate,
+        active = true,
+        onClick = onOpenBackends,
+      )
+      is ChatEngineStatus.Generating -> BackendPill(
+        backend = engineStatus.backend.name,
+        rate = engineStatus.tokensPerSec,
+        rateLive = true,
+        active = true,
+        onClick = onOpenBackends,
+      )
+      is ChatEngineStatus.Error -> BackendPill(
+        backend = settings.backend.name,
+        note = "error",
+        isError = true,
+        onClick = onOpenBackends,
+      )
+    }
   }
 }
 
+/** What the engine just did, and how full the context window is. Only measured numbers. */
 @Composable
-private fun ChatTopBarContent(
-  activeModel: InstalledModel?,
+private fun TelemetryLine(
+  messages: List<ChatUiMessage>,
   engineStatus: ChatEngineStatus,
-  preferredBackend: Backend,
-  hasMessages: Boolean,
-  onOpenModels: () -> Unit,
-  onNewChat: () -> Unit,
-  onOpenSettings: () -> Unit,
+  contextSize: Int,
 ) {
-  val colors = MaterialTheme.colorScheme
-  val modelTitle = activeModel?.displayName ?: "No model selected"
-
-  val (dotColor, statusText, isError) = when (engineStatus) {
-    ChatEngineStatus.Idle -> Triple(
-      colors.outline,
-      "${preferredBackend.badgeLabel} · ready to load",
-      false,
-    )
-    is ChatEngineStatus.Loading -> Triple(
-      colors.tertiary,
-      "Loading on ${engineStatus.backend.badgeLabel}…",
-      false,
-    )
-    is ChatEngineStatus.Ready -> {
-      val loadSuffix = engineStatus.loadMs?.let { ms ->
-        String.format(Locale.US, " · %.1f s load", ms / 1000.0)
-      }.orEmpty()
-      Triple(
-        colors.primary,
-        "${engineStatus.backend.badgeLabel} · ready$loadSuffix",
-        false,
-      )
+  val stats = messages.lastOrNull { it.stats != null }?.stats
+  val left = when (engineStatus) {
+    is ChatEngineStatus.Loading -> "loading model…"
+    is ChatEngineStatus.Generating -> "prefill — · ${engineStatus.outputTokens} tok"
+    else -> buildString {
+      append("prefill ")
+      val rate = stats?.prefillTokensPerSec
+      append(if (rate != null) String.format(Locale.US, "%.1f tok/s", rate) else "—")
+      append(" · ").append(stats?.outputTokens ?: 0).append(" tok")
+      (engineStatus as? ChatEngineStatus.Ready)?.loadMs?.let {
+        append(String.format(Locale.US, " · load %.1f s", it / 1000.0))
+      }
     }
-    is ChatEngineStatus.Generating -> Triple(
-      colors.primary,
-      "${engineStatus.backend.badgeLabel} · generating…",
-      false,
-    )
-    is ChatEngineStatus.Error -> Triple(
-      colors.error,
-      engineStatus.message,
-      true,
-    )
   }
-
+  val used = when {
+    engineStatus is ChatEngineStatus.Generating -> "—"
+    stats?.contextTokensEstimated == true -> "~${stats.contextTokens ?: 0}"
+    else -> "${stats?.contextTokens ?: 0}"
+  }
   Row(
     modifier = Modifier
       .fillMaxWidth()
-      .padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-    verticalAlignment = Alignment.CenterVertically,
+      .padding(horizontal = 4.dp),
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    Column(
-      modifier = Modifier
-        .weight(1f)
-        .clip(RoundedCornerShape(8.dp))
-        .clickable(onClick = onOpenModels)
-        .padding(vertical = 4.dp, horizontal = 4.dp),
-      verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-      Text(
-        text = modelTitle,
-        style = MaterialTheme.typography.titleMedium,
-        fontWeight = FontWeight.SemiBold,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
-      Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-      ) {
-        Box(
-          modifier = Modifier
-            .size(7.dp)
-            .clip(CircleShape)
-            .background(dotColor),
-        )
-        Text(
-          text = statusText,
-          style = MaterialTheme.typography.bodySmall,
-          color = if (isError) colors.error else colors.onSurfaceVariant,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-        )
-      }
-    }
-
-    IconButton(onClick = onOpenModels) {
-      Icon(
-        imageVector = Icons.Rounded.SwapHoriz,
-        contentDescription = "Switch model",
-      )
-    }
-    IconButton(
-      onClick = onNewChat,
-      enabled = hasMessages,
-    ) {
-      Icon(
-        imageVector = Icons.Rounded.AddComment,
-        contentDescription = "New chat",
-      )
-    }
-    IconButton(onClick = onOpenSettings) {
-      Icon(
-        imageVector = Icons.Rounded.Settings,
-        contentDescription = "Settings",
-      )
-    }
+    Text(
+      text = left,
+      style = AegonType.monoTag,
+      color = Aegon.colors.textMuted,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+      modifier = Modifier.weight(1f),
+    )
+    Text(
+      text = "ctx $used / $contextSize",
+      style = AegonType.monoTag,
+      color = Aegon.colors.textMuted,
+      maxLines = 1,
+    )
   }
 }
 
 @Composable
 private fun EmptyChatPane(
-  activeModel: InstalledModel?,
-  settings: AppSettings,
-  modifier: Modifier = Modifier,
+  canSend: Boolean,
   onSuggestion: (String) -> Unit,
+  modifier: Modifier = Modifier,
 ) {
-  Column(
-    modifier = modifier
-      .fillMaxWidth()
-      .padding(horizontal = 24.dp),
-    horizontalAlignment = Alignment.CenterHorizontally,
-    verticalArrangement = Arrangement.Center,
-  ) {
+  CenteredPane(modifier) {
+    AegonMark(40.dp)
     Text(
-      text = "Aegon Chat",
-      style = MaterialTheme.typography.headlineSmall,
-      fontWeight = FontWeight.SemiBold,
+      text = "Ask anything. Nothing leaves this phone.",
+      style = AegonType.row,
+      color = Aegon.colors.textMuted,
       textAlign = TextAlign.Center,
     )
-    Spacer(modifier = Modifier.height(6.dp))
-    val summary = if (activeModel != null) {
-      "${activeModel.displayName} (${activeModel.format.displayName}) · " +
-        "${settings.backend.displayLabel} · ${settings.contextSize} ctx · offline"
-    } else {
-      "Select or download a model to start chatting"
-    }
-    Text(
-      text = summary,
-      style = MaterialTheme.typography.bodySmall,
-      color = MaterialTheme.colorScheme.onSurfaceVariant,
-      textAlign = TextAlign.Center,
-    )
-    if (activeModel != null) {
-      Spacer(modifier = Modifier.height(20.dp))
-      Column(
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        SAMPLE_PROMPTS.forEach { sample ->
-          SuggestionChip(
-            onClick = { onSuggestion(sample) },
-            label = {
-              Text(
-                text = sample,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-              )
-            },
-          )
-        }
+    Column(
+      modifier = Modifier.widthIn(max = 300.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      SAMPLE_PROMPTS.forEach { sample ->
+        Text(
+          text = sample,
+          style = AegonType.small,
+          color = Aegon.colors.textMuted,
+          modifier = Modifier
+            .fillMaxWidth()
+            .clip(CardShape)
+            .border(1.dp, Aegon.colors.line, CardShape)
+            .clickable(enabled = canSend, role = Role.Button) { onSuggestion(sample) }
+            .heightIn(min = 48.dp)
+            .wrapContentHeight(Alignment.CenterVertically)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        )
       }
     }
   }
@@ -599,24 +560,19 @@ private fun UserBubble(text: String) {
     modifier = Modifier.fillMaxWidth(),
     contentAlignment = Alignment.CenterEnd,
   ) {
-    SelectionContainer {
-      Surface(
-        modifier = Modifier.widthIn(max = 310.dp),
-        shape = RoundedCornerShape(
-          topStart = 18.dp,
-          topEnd = 18.dp,
-          bottomStart = 18.dp,
-          bottomEnd = 4.dp,
-        ),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-      ) {
-        Text(
-          text = text,
-          style = MaterialTheme.typography.bodyLarge,
-          modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-        )
-      }
+    SelectionContainer(
+      modifier = Modifier
+        .fillMaxWidth(0.78f)
+        .wrapContentWidth(Alignment.End),
+    ) {
+      Text(
+        text = text,
+        style = AegonType.bubble,
+        color = Aegon.colors.text,
+        modifier = Modifier
+          .background(Aegon.colors.surface, ChamferShape())
+          .padding(horizontal = 14.dp, vertical = 10.dp),
+      )
     }
   }
 }
@@ -625,50 +581,126 @@ private fun UserBubble(text: String) {
 private fun AssistantMessageRow(
   message: ChatUiMessage,
   isLoadingModel: Boolean,
+  onRegenerate: (() -> Unit)?,
 ) {
-  val colors = MaterialTheme.colorScheme
-  Column(
-    modifier = Modifier
-      .fillMaxWidth()
-      .padding(end = 12.dp),
-    verticalArrangement = Arrangement.spacedBy(6.dp),
+  val colors = Aegon.colors
+  Row(
+    modifier = Modifier.fillMaxWidth(),
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
   ) {
-    if (message.content.isEmpty() && message.isStreaming) {
-      Text(
-        text = if (isLoadingModel) "Loading model…" else "Thinking…",
-        style = MaterialTheme.typography.bodyMedium,
-        color = colors.onSurfaceVariant,
-      )
-    } else if (message.content.isNotEmpty()) {
-      SelectionContainer {
-        MarkdownAnswer(
-          messageId = message.id,
-          text = message.content,
-          isStreaming = message.isStreaming,
-        )
+    // The eye stays signal yellow in both themes: it sits inside the dark head, not on the page.
+    HexBadge { AegonMark(24.dp, eye = colors.signal) }
+    Column(
+      modifier = Modifier
+        .weight(1f)
+        .padding(top = 5.dp),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      if (message.content.isEmpty() && message.isStreaming) {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier.semantics(mergeDescendants = true) {
+            if (!isLoadingModel) contentDescription = "Thinking"
+          },
+        ) {
+          ThinkingCells()
+          if (isLoadingModel) {
+            Text("loading model…", style = AegonType.monoMeta, color = colors.textMuted)
+          }
+        }
+      } else if (message.content.isNotEmpty()) {
+        SelectionContainer {
+          MarkdownAnswer(
+            messageId = message.id,
+            text = message.content,
+            isStreaming = message.isStreaming,
+          )
+        }
+      }
+
+      if (message.error != null) {
+        StateText(UserText.plain(message.error), colors.err, style = AegonType.monoValue)
+      }
+
+      if (!message.isStreaming && (message.content.isNotEmpty() || message.error != null)) {
+        AnswerFooter(message = message, onRegenerate = onRegenerate)
       }
     }
+  }
+}
 
-    if (message.error != null) {
-      Surface(
-        shape = RoundedCornerShape(8.dp),
-        color = colors.errorContainer,
-        contentColor = colors.onErrorContainer,
-      ) {
+/** Numbers of the finished turn (tap for all of them), copy and regenerate. */
+@Composable
+private fun AnswerFooter(
+  message: ChatUiMessage,
+  onRegenerate: (() -> Unit)?,
+) {
+  val clipboard = LocalClipboard.current
+  val scope = rememberCoroutineScope()
+  var showAll by rememberSaveable(message.id) { mutableStateOf(false) }
+  val stats = message.stats
+  Row(verticalAlignment = Alignment.CenterVertically) {
+    Box(modifier = Modifier.weight(1f)) {
+      if (stats != null) {
+        val line = if (showAll) TurnStatsFormatter.format(stats) else TurnStatsFormatter.formatCompact(stats)
         Text(
-          text = message.error,
-          style = MaterialTheme.typography.bodySmall,
-          modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+          text = line,
+          style = AegonType.monoMeta,
+          color = Aegon.colors.textMuted,
+          modifier = Modifier
+            .clickable(onClickLabel = if (showAll) "Show fewer numbers" else "Show all numbers") {
+              showAll = !showAll
+            }
+            .heightIn(min = 48.dp)
+            .wrapContentHeight(Alignment.CenterVertically),
         )
       }
     }
+    if (message.content.isNotEmpty()) {
+      AegonIconButton(
+        icon = R.drawable.ic_copy,
+        contentDescription = "Copy answer",
+        iconSize = 15.dp,
+        onClick = {
+          scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Answer", message.content))) }
+        },
+      )
+    }
+    if (onRegenerate != null) {
+      AegonIconButton(
+        icon = R.drawable.ic_regenerate,
+        contentDescription = "Regenerate answer",
+        iconSize = 15.dp,
+        onClick = onRegenerate,
+        modifier = Modifier.offset(x = 8.dp),
+      )
+    }
+  }
+}
 
-    val statsLine = message.stats?.let { TurnStatsFormatter.format(it) }.orEmpty()
-    if (!message.isStreaming && statsLine.isNotEmpty()) {
-      Text(
-        text = statsLine,
-        style = MaterialTheme.typography.labelSmall,
-        color = colors.onSurfaceVariant,
+@Composable
+private fun JumpToLatestButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
+  val c = Aegon.colors
+  Box(
+    modifier = modifier
+      .size(48.dp)
+      .clip(HexShape)
+      .clickable(role = Role.Button, onClick = onClick),
+    contentAlignment = Alignment.Center,
+  ) {
+    Box(
+      modifier = Modifier
+        .size(34.dp, 39.dp)
+        .background(c.surface2, HexShape)
+        .border(1.dp, c.line, HexShape),
+      contentAlignment = Alignment.Center,
+    ) {
+      AegonIcon(
+        id = R.drawable.ic_send,
+        contentDescription = "Jump to latest",
+        size = 16.dp,
+        modifier = Modifier.rotate(180f),
       )
     }
   }
@@ -678,29 +710,38 @@ private fun AssistantMessageRow(
 private fun ChatComposerBar(
   value: String,
   onValueChange: (String) -> Unit,
+  placeholder: String,
   isBusy: Boolean,
   hasModel: Boolean,
+  onNewChat: (() -> Unit)?,
   onSend: () -> Unit,
   onStop: () -> Unit,
 ) {
+  val c = Aegon.colors
   val canSend = value.isNotBlank() && !isBusy && hasModel
-
   Row(
     modifier = Modifier
       .fillMaxWidth()
-      .background(MaterialTheme.colorScheme.surface)
-      .padding(horizontal = 12.dp, vertical = 8.dp),
+      .background(c.bg, FieldShape)
+      .border(1.dp, c.line, FieldShape)
+      .padding(start = if (onNewChat == null) 14.dp else 0.dp, end = 1.dp, top = 5.dp, bottom = 5.dp),
     verticalAlignment = Alignment.Bottom,
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
   ) {
-    OutlinedTextField(
+    if (onNewChat != null) {
+      AegonIconButton(
+        icon = R.drawable.ic_new_chat,
+        contentDescription = "New chat",
+        onClick = onNewChat,
+        iconSize = 18.dp,
+      )
+    }
+    BasicTextField(
       value = value,
       onValueChange = onValueChange,
-      modifier = Modifier.weight(1f),
-      placeholder = { Text(if (hasModel) "Message…" else "Install a model first") },
-      shape = RoundedCornerShape(24.dp),
-      maxLines = 5,
       enabled = hasModel,
+      textStyle = AegonType.body.copy(color = c.text),
+      cursorBrush = SolidColor(c.signalText),
+      maxLines = 5,
       keyboardOptions = KeyboardOptions(
         capitalization = KeyboardCapitalization.Sentences,
         imeAction = ImeAction.Send,
@@ -708,27 +749,55 @@ private fun ChatComposerBar(
       keyboardActions = KeyboardActions(
         onSend = { if (canSend) onSend() },
       ),
-    )
-
-    FilledIconButton(
-      onClick = { if (isBusy) onStop() else onSend() },
-      enabled = isBusy || canSend,
       modifier = Modifier
-        .padding(bottom = 4.dp)
-        .size(48.dp),
-      colors = if (isBusy) {
-        IconButtonDefaults.filledIconButtonColors(
-          containerColor = MaterialTheme.colorScheme.errorContainer,
-          contentColor = MaterialTheme.colorScheme.onErrorContainer,
-        )
-      } else {
-        IconButtonDefaults.filledIconButtonColors()
+        .weight(1f)
+        .testTag("chat_input")
+        .semantics { contentDescription = placeholder },
+      decorationBox = { field ->
+        Box(
+          modifier = Modifier
+            .heightIn(min = 48.dp)
+            .padding(end = 6.dp, top = 4.dp, bottom = 4.dp),
+          contentAlignment = Alignment.CenterStart,
+        ) {
+          if (value.isEmpty()) {
+            Text(
+              text = placeholder,
+              style = AegonType.body,
+              color = c.textMuted,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+          field()
+        }
       },
-    ) {
-      Icon(
-        imageVector = if (isBusy) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.Send,
-        contentDescription = if (isBusy) "Stop" else "Send",
-      )
-    }
+    )
+    HexSendButton(
+      isBusy = isBusy,
+      canSend = canSend,
+      onSend = onSend,
+      onStop = onStop,
+    )
+  }
+}
+
+/** Centres [content] and lets it scroll when the screen is short or the text is large. */
+@Composable
+internal fun CenteredPane(
+  modifier: Modifier = Modifier,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+    Column(
+      modifier = Modifier
+        .fillMaxWidth()
+        .verticalScroll(rememberScrollState())
+        .heightIn(min = maxHeight)
+        .padding(horizontal = 18.dp, vertical = 18.dp),
+      horizontalAlignment = Alignment.CenterHorizontally,
+      verticalArrangement = Arrangement.spacedBy(14.dp, Alignment.CenterVertically),
+      content = content,
+    )
   }
 }

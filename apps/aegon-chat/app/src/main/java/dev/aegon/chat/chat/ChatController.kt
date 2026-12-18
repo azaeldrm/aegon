@@ -34,6 +34,9 @@ sealed interface ChatEngineStatus {
   data class Generating(
     val modelName: String,
     val backend: Backend,
+    /** Tokens streamed so far this turn, and their live decode rate (null until it can be measured). */
+    val outputTokens: Int = 0,
+    val tokensPerSec: Double? = null,
   ) : ChatEngineStatus
 
   data class Error(
@@ -88,6 +91,8 @@ class ChatController(
   private var kvSynced: Boolean = false
   private var hasSessionContent: Boolean = false
   private var lastKvSnapshot: KvSnapshot? = null
+  private var contextTokens: Int = 0
+  private var contextEstimated: Boolean = false
 
   val isBusy: Boolean
     get() = _engineStatus.value is ChatEngineStatus.Loading ||
@@ -177,8 +182,14 @@ class ChatController(
           backend = resolvedBackend,
         )
 
+        if (!canAppendIncrementally) {
+          contextTokens = 0
+          contextEstimated = false
+        }
+
         var accumulated = StringBuilder()
         var finished = false
+        var streamedTokens = 0
         val turnStartMs = clockMs()
         var firstTokenMs: Long? = null
 
@@ -197,6 +208,13 @@ class ChatController(
               updateAssistantMessage(assistantId) { msg ->
                 msg.copy(content = currentText)
               }
+              streamedTokens += 1
+              _engineStatus.value = ChatEngineStatus.Generating(
+                modelName = model.displayName,
+                backend = resolvedBackend,
+                outputTokens = streamedTokens,
+                tokensPerSec = liveTokensPerSec(streamedTokens, clockMs() - (firstTokenMs ?: clockMs())),
+              )
             }
 
             is GenerationEvent.Done -> {
@@ -209,7 +227,11 @@ class ChatController(
                 turnStartMs = turnStartMs,
                 firstTokenMs = firstTokenMs,
                 endMs = clockMs(),
-              )
+              ).let { stats ->
+                contextTokens += (stats.promptTokens ?: 0) + (stats.outputTokens ?: 0)
+                contextEstimated = contextEstimated || stats.promptTokensEstimated
+                stats.copy(contextTokens = contextTokens, contextTokensEstimated = contextEstimated)
+              }
               updateAssistantMessage(assistantId) { msg ->
                 msg.copy(
                   content = accumulated.toString(),
@@ -287,6 +309,22 @@ class ChatController(
     }
     generationJob = job
     return job
+  }
+
+  /**
+   * Drops the last answer and asks the same question again. The conversation before it is kept;
+   * the next prompt is rebuilt from the full history because the KV cache still holds the old answer.
+   */
+  fun regenerateLast(model: InstalledModel?, settings: AppSettings): Job? {
+    if (isBusy || model == null) return null
+    val current = _messages.value
+    val lastUser = current.indexOfLast { it.role == ChatRole.USER }
+    if (lastUser < 0) return null
+    val prompt = current[lastUser].content
+    _messages.value = current.take(lastUser)
+    kvSynced = false
+    lastKvSnapshot = null
+    return sendMessage(prompt, model, settings)
   }
 
   fun stopGeneration() {
@@ -422,6 +460,11 @@ class ChatController(
     }
   }
 
+  private fun liveTokensPerSec(tokens: Int, sinceFirstTokenMs: Long): Double? {
+    if (sinceFirstTokenMs < MIN_RATE_WINDOW_MS) return null
+    return TurnStatsFormatter.computeFallbackTokPerSec(tokens - 1, sinceFirstTokenMs / 1000.0)
+  }
+
   private fun mapTurnStats(
     stats: EngineStats,
     fallbackPromptTokens: Int,
@@ -454,5 +497,10 @@ class ChatController(
       promptTokensEstimated = promptEstimated,
       stopped = stats.cancelled,
     )
+  }
+
+  private companion object {
+    /** Below this the rate jumps around too much to show. */
+    const val MIN_RATE_WINDOW_MS = 250L
   }
 }

@@ -1,5 +1,6 @@
 package dev.aegon.chat.chat
 
+import dev.aegon.chat.engine.Backend
 import java.util.Locale
 
 data class TurnStats(
@@ -11,6 +12,9 @@ data class TurnStats(
   val outputTokens: Int? = null,
   val promptTokensEstimated: Boolean = false,
   val stopped: Boolean = false,
+  /** Tokens held in the context window after this turn. */
+  val contextTokens: Int? = null,
+  val contextTokensEstimated: Boolean = false,
 )
 
 object TurnStatsFormatter {
@@ -18,6 +22,32 @@ object TurnStatsFormatter {
     if (tokenCount <= 0 || durationSec <= 0.0 || !durationSec.isFinite()) return null
     val rate = tokenCount / durationSec
     return if (rate.isFinite() && rate > 0.0) rate else null
+  }
+
+  /**
+   * The one line kept under an answer: length, decode speed and backend. Hybrid names both phases,
+   * because they ran in different places. [format] holds every number.
+   */
+  fun formatCompact(stats: TurnStats): String {
+    val parts = ArrayList<String>(4)
+    if (stats.stopped) parts += "stopped"
+    stats.outputTokens?.takeIf { it > 0 }?.let { parts += "$it tok" }
+    val decode = stats.decodeTokensPerSec?.takeIf { it.isFinite() && it > 0.0 }
+    val prefill = stats.prefillTokensPerSec?.takeIf { it.isFinite() && it > 0.0 }
+    val backend = shortBackend(stats.backendLabel)
+    if (backend == Backend.HYBRID.name && prefill != null && decode != null) {
+      parts += String.format(Locale.US, "prefill VULKAN %.1f tok/s", prefill)
+      parts += String.format(Locale.US, "decode HEXAGON %.2f tok/s", decode)
+    } else {
+      if (decode != null) parts += String.format(Locale.US, "%.2f tok/s", decode)
+      if (backend != null) parts += backend
+    }
+    return parts.joinToString(" · ")
+  }
+
+  private fun shortBackend(label: String?): String? {
+    val trimmed = label?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    return Backend.entries.firstOrNull { it.badgeLabel == trimmed }?.name ?: trimmed.uppercase(Locale.US)
   }
 
   fun format(stats: TurnStats): String {

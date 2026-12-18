@@ -1,6 +1,7 @@
 package dev.aegon.chat.ui.components
 
 import androidx.annotation.DrawableRes
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -37,7 +38,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,6 +54,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.painterResource
@@ -250,6 +256,19 @@ fun BackendPill(
   val density = LocalDensity.current
   val widthDp = with(density) { LocalWindowInfo.current.containerSize.width.toDp() }
   val showUnit = widthDp / density.fontScale >= 380.dp
+  // The border flashes yellow once when the model moves to another backend.
+  val flash = remember { Animatable(0f) }
+  var shownBackend by remember { mutableStateOf(backend) }
+  val reduced = LocalReducedMotion.current
+  LaunchedEffect(backend) {
+    if (backend != shownBackend) {
+      shownBackend = backend
+      if (!reduced) {
+        flash.snapTo(1f)
+        flash.animateTo(0f, tween(900))
+      }
+    }
+  }
   val rateText = rate?.let { String.format(Locale.US, "%.1f", it) }
   val spoken = buildString {
     append("Backend ").append(backend.lowercase(Locale.US))
@@ -267,7 +286,7 @@ fun BackendPill(
     Row(
       modifier = Modifier
         .background(c.bg, PillShape)
-        .border(1.dp, c.line, PillShape)
+        .border(1.dp, lerp(c.line, c.signalText, flash.value), PillShape)
         .defaultMinSize(minHeight = 28.dp)
         .padding(horizontal = 10.dp, vertical = 5.dp),
       horizontalArrangement = Arrangement.spacedBy(7.dp),

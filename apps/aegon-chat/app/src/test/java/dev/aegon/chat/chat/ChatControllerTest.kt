@@ -400,4 +400,48 @@ class ChatControllerTest {
     assertTrue(status is ChatEngineStatus.Ready)
     assertEquals(Backend.HYBRID, (status as ChatEngineStatus.Ready).backend)
   }
+
+  @Test
+  fun contextUseAddsUpAcrossTurnsAndRestartsWithANewChat() = runTest {
+    val engine = FakeChatEngine()
+    val controller = ChatController(engine = engine, scope = this)
+    val settings = AppSettings()
+
+    controller.sendMessage("One", sampleModel(), settings)!!.join()
+    assertEquals(26, controller.messages.value.last().stats?.contextTokens)
+    controller.sendMessage("Two", sampleModel(), settings)!!.join()
+    assertEquals(52, controller.messages.value.last().stats?.contextTokens)
+
+    controller.newChat().join()
+    controller.sendMessage("Three", sampleModel(), settings)!!.join()
+    assertEquals(26, controller.messages.value.last().stats?.contextTokens)
+  }
+
+  @Test
+  fun regenerateReplacesOnlyTheLastAnswerAndRebuildsThePrompt() = runTest {
+    val engine = FakeChatEngine()
+    val controller = ChatController(engine = engine, scope = this)
+    val settings = AppSettings()
+
+    controller.sendMessage("First", sampleModel(), settings)!!.join()
+    controller.sendMessage("Second", sampleModel(), settings)!!.join()
+    val firstAnswer = controller.messages.value[1]
+    controller.regenerateLast(sampleModel(), settings)!!.join()
+
+    val messages = controller.messages.value
+    assertEquals(listOf("First", "Hello world", "Second", "Hello world"), messages.map { it.content })
+    assertEquals(firstAnswer, messages[1])
+    assertEquals(
+      "<|turn>user\nFirst<turn|>\n<|turn>model\nHello world<turn|>\n<|turn>user\nSecond<turn|>\n<|turn>model\n",
+      engine.generatedPrompts.last(),
+    )
+    assertEquals(1, engine.resetCount)
+    assertEquals(1, engine.loadCalls.size)
+  }
+
+  @Test
+  fun regenerateDoesNothingWithoutAQuestion() = runTest {
+    val controller = ChatController(engine = FakeChatEngine(), scope = this)
+    assertNull(controller.regenerateLast(sampleModel(), AppSettings()))
+  }
 }

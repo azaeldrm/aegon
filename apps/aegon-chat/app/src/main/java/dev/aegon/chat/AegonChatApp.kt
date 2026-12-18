@@ -9,6 +9,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.aegon.chat.chat.ChatController
 import dev.aegon.chat.chat.ChatTemplateFamily
+import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonPacker
 import dev.aegon.chat.engine.Backend
@@ -82,6 +83,8 @@ data class ModelManagerUiState(
   val failedCanResume: Boolean = false,
   val failedPackChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
   val isScanning: Boolean = false,
+  /** False until the first scan of the device has finished, so the UI can tell "none" from "not known yet". */
+  val hasScanned: Boolean = false,
 ) {
   val isTransferActive: Boolean
     get() = activeTransfer != null || importProgress != null
@@ -97,6 +100,7 @@ class AegonChatApp : Application() {
     private set
   var externalDevDir: File? = null
     private set
+  val device: DeviceProfile by lazy { DeviceProfile.read(this) }
   lateinit var settingsStore: SettingsStore
     private set
   lateinit var settings: StateFlow<AppSettings>
@@ -248,6 +252,7 @@ class AegonChatApp : Application() {
           pendingDownloads = result.pending,
           statusBanner = banner,
           isScanning = false,
+          hasScanned = true,
         )
       }
     }
@@ -567,6 +572,12 @@ class AegonChatApp : Application() {
     job?.invokeOnCompletion {
       scheduleIdleRelease()
     }
+  }
+
+  fun regenerateLast() {
+    idleReleaseJob?.cancel()
+    chatController.regenerateLast(_modelManagerState.value.activeModel, settings.value)
+      ?.invokeOnCompletion { scheduleIdleRelease() }
   }
 
   fun stopGeneration() {
