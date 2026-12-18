@@ -27,6 +27,7 @@ import dev.aegon.chat.models.PipelineProgress
 import dev.aegon.chat.models.PipelineResult
 import dev.aegon.chat.models.PipelineStage
 import dev.aegon.chat.models.TransferView
+import dev.aegon.chat.models.VisionFileSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,7 +79,7 @@ class ModelTransferService : Service() {
         } else {
           val fileName = intent.getStringExtra(EXTRA_FILE_NAME)
           if (!fileName.isNullOrBlank()) {
-            chatApp.downloader.clearPartialDownload(fileName)
+            chatApp.downloader.clearCompanionDownload(fileName)
           }
           chatApp.onTransferFinished(PipelineResult.Cancelled())
           stopSelf(startId)
@@ -93,6 +94,26 @@ class ModelTransferService : Service() {
         val expectedSha256 = intent.getStringExtra(EXTRA_EXPECTED_SHA256)?.takeIf { it.isNotBlank() }
         val packChoice = DownloadPackChoice.fromStored(intent.getStringExtra(EXTRA_PACK_CHOICE))
 
+        val visionUrl = intent.getStringExtra(EXTRA_VISION_URL)?.takeIf { it.isNotBlank() }
+        val visionFileName = intent.getStringExtra(EXTRA_VISION_FILE_NAME)?.takeIf { it.isNotBlank() }
+        val visionExpectedBytes = intent.getLongExtra(EXTRA_VISION_EXPECTED_BYTES, -1L).takeIf { it > 0L }
+        val visionExpectedSha256 = intent.getStringExtra(EXTRA_VISION_EXPECTED_SHA256)?.takeIf { it.isNotBlank() }
+        val visionSpec = if (
+          visionUrl != null &&
+          visionFileName != null &&
+          visionExpectedBytes != null &&
+          visionExpectedSha256 != null
+        ) {
+          VisionFileSpec(
+            url = visionUrl,
+            fileName = visionFileName,
+            expectedBytes = visionExpectedBytes,
+            expectedSha256 = visionExpectedSha256,
+          )
+        } else {
+          null
+        }
+
         if (url.isBlank() || fileName.isBlank()) {
           stopSelf(startId)
           return START_NOT_STICKY
@@ -103,6 +124,7 @@ class ModelTransferService : Service() {
           fileName = fileName,
           expectedBytes = expectedBytes,
           expectedSha256 = expectedSha256,
+          vision = visionSpec,
         )
         val initialProgress = PipelineProgress(
           stage = PipelineStage.DOWNLOADING,
@@ -112,7 +134,7 @@ class ModelTransferService : Service() {
           downloadProgress = DownloadProgress(
             phase = DownloadPhase.DOWNLOADING,
             bytesDone = 0L,
-            totalBytes = expectedBytes,
+            totalBytes = spec.totalExpectedBytes,
             bytesPerSec = 0L,
           ),
         )
@@ -167,6 +189,7 @@ class ModelTransferService : Service() {
 
       ACTION_PACK_LOCAL -> {
         val sourcePath = intent.getStringExtra(EXTRA_SOURCE_PATH).orEmpty()
+        val visionPath = intent.getStringExtra(EXTRA_VISION_PATH)?.takeIf { it.isNotBlank() }
         val profile = PackProfile.fromTag(intent.getStringExtra(EXTRA_PACK_PROFILE)) ?: PackProfile.DEFAULT
         val deleteSource = intent.getBooleanExtra(EXTRA_DELETE_SOURCE, false)
 
@@ -176,6 +199,7 @@ class ModelTransferService : Service() {
         }
 
         val sourceFile = File(sourcePath)
+        val visionFile = visionPath?.let { File(it) }
         val initialProgress = PipelineProgress(
           stage = PipelineStage.PACKING,
           sourceFileName = sourceFile.name,
@@ -204,6 +228,7 @@ class ModelTransferService : Service() {
               sourceGgufFile = sourceFile,
               profile = profile,
               deleteSourceOnComplete = deleteSource,
+              visionGgufFile = visionFile,
               control = control,
               onProgress = { progress ->
                 currentProgress = progress
@@ -216,6 +241,7 @@ class ModelTransferService : Service() {
               stage = PipelineStage.PACKING,
               message = "Optimizing failed: ${t.message ?: t.javaClass.simpleName}",
               keptSourceFile = sourceFile.takeIf { it.exists() },
+              keptVisionFile = visionFile?.takeIf { it.exists() },
             )
           } finally {
             releaseWakeLock()
@@ -366,8 +392,13 @@ class ModelTransferService : Service() {
     const val EXTRA_FILE_NAME = "extra_file_name"
     const val EXTRA_EXPECTED_BYTES = "extra_expected_bytes"
     const val EXTRA_EXPECTED_SHA256 = "extra_expected_sha256"
+    const val EXTRA_VISION_URL = "extra_vision_url"
+    const val EXTRA_VISION_FILE_NAME = "extra_vision_file_name"
+    const val EXTRA_VISION_EXPECTED_BYTES = "extra_vision_expected_bytes"
+    const val EXTRA_VISION_EXPECTED_SHA256 = "extra_vision_expected_sha256"
     const val EXTRA_PACK_CHOICE = "extra_pack_choice"
     const val EXTRA_SOURCE_PATH = "extra_source_path"
+    const val EXTRA_VISION_PATH = "extra_vision_path"
     const val EXTRA_PACK_PROFILE = "extra_pack_profile"
     const val EXTRA_DELETE_SOURCE = "extra_delete_source"
     const val EXTRA_KEEP_SOURCE_GGUF = "extra_keep_source_gguf"
@@ -390,6 +421,12 @@ class ModelTransferService : Service() {
         putExtra(EXTRA_FILE_NAME, spec.fileName)
         spec.expectedBytes?.let { putExtra(EXTRA_EXPECTED_BYTES, it) }
         spec.expectedSha256?.let { putExtra(EXTRA_EXPECTED_SHA256, it) }
+        spec.vision?.let { vision ->
+          putExtra(EXTRA_VISION_URL, vision.url)
+          putExtra(EXTRA_VISION_FILE_NAME, vision.fileName)
+          putExtra(EXTRA_VISION_EXPECTED_BYTES, vision.expectedBytes)
+          putExtra(EXTRA_VISION_EXPECTED_SHA256, vision.expectedSha256)
+        }
         putExtra(EXTRA_PACK_CHOICE, packChoice.name)
       }
       ContextCompat.startForegroundService(context, intent)
@@ -400,10 +437,12 @@ class ModelTransferService : Service() {
       sourceFile: File,
       profile: PackProfile,
       deleteSource: Boolean,
+      visionFile: File? = null,
     ) {
       val intent = Intent(context, ModelTransferService::class.java).apply {
         action = ACTION_PACK_LOCAL
         putExtra(EXTRA_SOURCE_PATH, sourceFile.absolutePath)
+        visionFile?.let { putExtra(EXTRA_VISION_PATH, it.absolutePath) }
         putExtra(EXTRA_PACK_PROFILE, profile.tag)
         putExtra(EXTRA_DELETE_SOURCE, deleteSource)
       }

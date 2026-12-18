@@ -23,6 +23,26 @@ data class FormatChatOptions(
  * Ports `bindings/expo-aegon/src/chatTemplate.ts` exactly.
  */
 object ChatTemplate {
+  const val IMAGE_MARKER = "<__aegon_image__>"
+
+  fun stripImageMarkers(text: String): String =
+    if (text.contains(IMAGE_MARKER)) text.replace(IMAGE_MARKER, "") else text
+
+  private fun formatMessageContent(msg: ChatMessage): String {
+    val clean = stripImageMarkers(msg.content)
+    if (msg.role != ChatRole.USER || msg.images.isEmpty()) return clean
+    return formatUserContent(clean, msg.images.size)
+  }
+
+  private fun formatUserContent(rawContent: String, imageCount: Int): String {
+    val clean = stripImageMarkers(rawContent)
+    if (imageCount <= 0) return clean
+    return buildString(IMAGE_MARKER.length * imageCount + clean.length) {
+      repeat(imageCount) { append(IMAGE_MARKER) }
+      append(clean)
+    }
+  }
+
   /**
    * Infer the chat template family from a GGUF / `.aegon` model filename or path.
    * Always returns a concrete family (never [ChatTemplateFamily.AUTO]).
@@ -65,7 +85,7 @@ object ChatTemplate {
           append("<|turn>")
           append(roleTag)
           append('\n')
-          append(msg.content)
+          append(formatMessageContent(msg))
           append("<turn|>\n")
         }
         append("<|turn>model\n")
@@ -83,7 +103,7 @@ object ChatTemplate {
         append("<|im_start|>")
         append(roleTag)
         append('\n')
-        append(msg.content)
+        append(formatMessageContent(msg))
         append("<|im_end|>\n")
       }
       append("<|im_start|>assistant\n")
@@ -115,21 +135,23 @@ object ChatTemplate {
   fun formatIncrementalTurn(
     userMessage: String,
     options: FormatChatOptions = FormatChatOptions(),
+    imageCount: Int = 0,
   ): String {
     val family = if (options.template == ChatTemplateFamily.AUTO) {
       detect(options.modelPath)
     } else {
       options.template
     }
+    val body = formatUserContent(userMessage, imageCount)
 
     if (family == ChatTemplateFamily.GEMMA4) {
-      return "<turn|>\n<|turn>user\n$userMessage<turn|>\n<|turn>model\n"
+      return "<turn|>\n<|turn>user\n$body<turn|>\n<|turn>model\n"
     }
 
     return buildString {
       append("<|im_end|>\n")
       append("<|im_start|>user\n")
-      append(userMessage)
+      append(body)
       append("<|im_end|>\n")
       append("<|im_start|>assistant\n")
       if ((family == ChatTemplateFamily.QWEN35 || family == ChatTemplateFamily.QWEN4) && !options.enableThinking) {

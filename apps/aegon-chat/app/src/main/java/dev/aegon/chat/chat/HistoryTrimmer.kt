@@ -14,6 +14,7 @@ data class TrimmedHistory(
   fun toPromptMessages(
     systemPrompt: String,
     nextUserMessage: String,
+    nextUserImages: List<ChatImageAttachment> = emptyList(),
   ): List<ChatMessage> {
     val result = ArrayList<ChatMessage>(keptMessages.size + 2)
     val trimmedSystem = systemPrompt.trim()
@@ -21,7 +22,7 @@ data class TrimmedHistory(
       result += ChatMessage(ChatRole.SYSTEM, trimmedSystem)
     }
     result.addAll(keptMessages)
-    result += ChatMessage(ChatRole.USER, nextUserMessage)
+    result += ChatMessage(ChatRole.USER, nextUserMessage, nextUserImages)
     return result
   }
 }
@@ -31,6 +32,22 @@ object HistoryTrimmer {
   const val BOS_OVERHEAD_TOKENS = 4
   const val TURN_OVERHEAD_TOKENS = 8
   const val DEFAULT_SAFETY_MARGIN_TOKENS = 64
+  const val GEMMA_IMAGE_TOKENS = 280
+  const val QWEN_IMAGE_TOKENS = 512
+  const val DEFAULT_IMAGE_TOKENS = 512
+
+  fun tokensPerImage(family: ChatTemplateFamily): Int = when (family) {
+    ChatTemplateFamily.GEMMA4 -> GEMMA_IMAGE_TOKENS
+    ChatTemplateFamily.QWEN35, ChatTemplateFamily.QWEN4 -> QWEN_IMAGE_TOKENS
+    ChatTemplateFamily.AUTO, ChatTemplateFamily.CHATML -> DEFAULT_IMAGE_TOKENS
+  }
+
+  /** Value passed as `aegon_image_t.max_tokens`: 0 uses Gemma's built-in 280 default; Qwen caps at 512. */
+  fun maxImageTokensRequest(family: ChatTemplateFamily): Int = when (family) {
+    ChatTemplateFamily.GEMMA4 -> 0
+    ChatTemplateFamily.QWEN35, ChatTemplateFamily.QWEN4 -> QWEN_IMAGE_TOKENS
+    ChatTemplateFamily.AUTO, ChatTemplateFamily.CHATML -> QWEN_IMAGE_TOKENS
+  }
 
   fun estimateTextTokens(text: String): Int {
     if (text.isEmpty()) return 0
@@ -40,7 +57,8 @@ object HistoryTrimmer {
   fun estimateMessageTokens(
     message: ChatMessage,
     tokenCounter: (String) -> Int = ::estimateTextTokens,
-  ): Int = TURN_OVERHEAD_TOKENS + tokenCounter(message.content)
+    tokensPerImage: Int = DEFAULT_IMAGE_TOKENS,
+  ): Int = TURN_OVERHEAD_TOKENS + tokenCounter(message.content) + message.images.size * tokensPerImage
 
   fun trimToBudget(
     systemPrompt: String,
@@ -50,6 +68,8 @@ object HistoryTrimmer {
     maxOutputTokens: Int = 512,
     safetyMarginTokens: Int = DEFAULT_SAFETY_MARGIN_TOKENS,
     tokenCounter: (String) -> Int = ::estimateTextTokens,
+    nextUserImageCount: Int = 0,
+    tokensPerImage: Int = DEFAULT_IMAGE_TOKENS,
   ): TrimmedHistory {
     val reservedForAnswer = maxOutputTokens.coerceAtLeast(1)
     val promptBudget = max(128, contextWindowTokens - reservedForAnswer - safetyMarginTokens)
@@ -60,7 +80,9 @@ object HistoryTrimmer {
     } else {
       TURN_OVERHEAD_TOKENS + tokenCounter(trimmedSystem)
     }
-    val nextUserTokens = TURN_OVERHEAD_TOKENS + tokenCounter(nextUserMessage)
+    val nextUserTokens = TURN_OVERHEAD_TOKENS +
+      tokenCounter(nextUserMessage) +
+      nextUserImageCount.coerceAtLeast(0) * tokensPerImage
     val fixedTokens = BOS_OVERHEAD_TOKENS + systemTokens + nextUserTokens
 
     val normalizedHistory = normalizeAlternatingPairs(priorHistory)
@@ -76,7 +98,7 @@ object HistoryTrimmer {
     var usedTokens = fixedTokens
     var keepFromIndex = normalizedHistory.size
     for (i in normalizedHistory.lastIndex downTo 0) {
-      val cost = estimateMessageTokens(normalizedHistory[i], tokenCounter)
+      val cost = estimateMessageTokens(normalizedHistory[i], tokenCounter, tokensPerImage)
       if (usedTokens + cost > promptBudget) {
         break
       }
@@ -85,7 +107,7 @@ object HistoryTrimmer {
     }
 
     while (keepFromIndex < normalizedHistory.size && normalizedHistory[keepFromIndex].role != ChatRole.USER) {
-      usedTokens -= estimateMessageTokens(normalizedHistory[keepFromIndex], tokenCounter)
+      usedTokens -= estimateMessageTokens(normalizedHistory[keepFromIndex], tokenCounter, tokensPerImage)
       keepFromIndex++
     }
 

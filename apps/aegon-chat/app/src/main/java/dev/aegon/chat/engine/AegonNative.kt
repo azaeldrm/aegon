@@ -23,6 +23,17 @@ data class NativeStats(
 )
 
 /**
+ * Snapshot of `aegon_vision_stats_t` constructed directly by `nativeGetVisionStats` in JNI.
+ * Constructor signature MUST stay `(IIDI)V` to match `aegon_jni.cpp`.
+ */
+data class NativeVisionStats(
+    val images: Int,
+    val imageTokens: Int,
+    val encodeMs: Double,
+    val encoderBackend: Int,
+)
+
+/**
  * Streaming token callback invoked from `aegon_generate` via `aegon_jni.cpp`.
  * Method signature MUST stay `onToken(ILjava/lang/String;)Z` to match `aegon_jni.cpp`.
  * Return `true` to stop generation early, `false` to continue.
@@ -60,6 +71,8 @@ object AegonNative {
     const val PACK_PROFILE_Q3_M = 1
     const val PACK_PROFILE_Q3_S = 2
 
+    const val IMAGE_MARKER = "<__aegon_image__>"
+
     init {
         // Load libaegon.so first so its C ABI symbols are resolved before libaegon_jni.so loads.
         System.loadLibrary("aegon")
@@ -90,6 +103,9 @@ object AegonNative {
 
     @JvmStatic
     external fun nativeFreeModel(modelPtr: Long)
+
+    @JvmStatic
+    external fun nativeModelHasVision(modelPtr: Long): Boolean
 
     @JvmStatic
     external fun nativeCreateSession(
@@ -136,6 +152,23 @@ object AegonNative {
     ): Boolean
 
     /**
+     * Runs `aegon_generate_multimodal` synchronously on the calling thread.
+     * Each entry in [imagesRgb] must be `widths[i] * heights[i] * 3` RGB bytes.
+     * Returns `true` if generation stopped early due to cancellation, `false` otherwise.
+     */
+    @JvmStatic
+    external fun nativeGenerateMultimodal(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        imagesRgb: Array<ByteArray>,
+        widths: IntArray,
+        heights: IntArray,
+        maxTokensPerImage: IntArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+    ): Boolean
+
+    /**
      * Thread-safe cooperative cancellation signal checked atomically inside the native token callback.
      */
     @JvmStatic
@@ -143,6 +176,9 @@ object AegonNative {
 
     @JvmStatic
     external fun nativeGetStats(sessionPtr: Long): NativeStats
+
+    @JvmStatic
+    external fun nativeGetVisionStats(sessionPtr: Long): NativeVisionStats
 
     /**
      * Runs `aegon_pack_file` synchronously on the calling thread.
@@ -158,7 +194,22 @@ object AegonNative {
     ): Int
 
     /**
-     * Convenience Kotlin wrapper around [nativePackFile].
+     * Runs `aegon_pack_file_with_vision` synchronously on the calling thread.
+     * [visionPath] may be null for a text-only archive.
+     * Returns [STATUS_OK] on completion or [STATUS_ERR_CANCELLED] if cancelled by [listener].
+     * Throws [AegonNativeException] on any other error.
+     */
+    @JvmStatic
+    external fun nativePackFileWithVision(
+        inputPath: String,
+        visionPath: String?,
+        outputPath: String,
+        profile: Int,
+        listener: PackProgressListener?,
+    ): Int
+
+    /**
+     * Convenience Kotlin wrapper around [nativePackFile] and [nativePackFileWithVision].
      * Returns `true` if packing completed, `false` if cancelled via [listener].
      */
     fun packFile(
@@ -166,13 +217,24 @@ object AegonNative {
         output: String,
         profile: PackProfile,
         listener: PackProgressListener? = null,
+        visionInput: String? = null,
     ): Boolean {
-        val status = nativePackFile(
-            inputPath = input,
-            outputPath = output,
-            profile = profile.nativeCode,
-            listener = listener,
-        )
+        val status = if (visionInput == null) {
+            nativePackFile(
+                inputPath = input,
+                outputPath = output,
+                profile = profile.nativeCode,
+                listener = listener,
+            )
+        } else {
+            nativePackFileWithVision(
+                inputPath = input,
+                visionPath = visionInput,
+                outputPath = output,
+                profile = profile.nativeCode,
+                listener = listener,
+            )
+        }
         return status == STATUS_OK
     }
 }

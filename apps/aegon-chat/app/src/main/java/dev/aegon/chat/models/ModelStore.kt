@@ -31,6 +31,7 @@ data class InstalledModel(
   val shardCount: Int = 1,
   val completeShards: Boolean = true,
   val presetId: String? = null,
+  val hasVision: Boolean = false,
 ) {
   val fileName: String get() = file.name
 
@@ -85,6 +86,7 @@ class ModelStore(
   val modelsDir: File,
   val externalDevDir: File? = null,
   private val activePreference: ActiveModelPreference = InMemoryActiveModelPreference(),
+  private val catalog: List<ModelPreset> = ModelCatalog.presets,
 ) {
   fun listInstalled(): List<InstalledModel> {
     if (!modelsDir.exists() || !modelsDir.isDirectory) return emptyList()
@@ -208,6 +210,16 @@ class ModelStore(
       File(modelsDir, "${file.name}${ModelDownloader.PART_SUFFIX}").delete()
       File(modelsDir, "${file.name}${ModelDownloader.META_SUFFIX}").delete()
     }
+    if (target.format == ModelFormat.GGUF) {
+      val vision = catalog.firstOrNull {
+        it.fileName.equals(target.file.name, ignoreCase = true)
+      }?.vision
+      if (vision != null) {
+        File(modelsDir, vision.fileName).delete()
+        File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").delete()
+        File(modelsDir, "${vision.fileName}${ModelDownloader.META_SUFFIX}").delete()
+      }
+    }
 
     if (activePreference.getActiveModelId() == modelId) {
       val remaining = listInstalled()
@@ -286,6 +298,7 @@ class ModelStore(
       } else {
         val label = ModelLabelParser.parse(file.name)
         val preset = ModelCatalog.byFileName(file.name)
+        val vision = label.format == ModelFormat.AEGON && AegonHeaderReader.hasVision(file)
         result += InstalledModel(
           id = file.name,
           file = file,
@@ -298,6 +311,7 @@ class ModelStore(
           shardCount = 1,
           completeShards = true,
           presetId = preset?.id,
+          hasVision = vision,
         )
       }
     }
@@ -362,12 +376,18 @@ class ModelStore(
   }
 
   companion object {
+    fun isVisionSidecarFile(fileName: String): Boolean {
+      val lower = fileName.lowercase(Locale.US)
+      return lower.endsWith(ModelFormat.GGUF.extension) && lower.contains("mmproj")
+    }
+
     fun isSupportedModelFile(fileName: String): Boolean {
       if (fileName.startsWith('.')) return false
       val lower = fileName.lowercase(Locale.US)
       if (lower.endsWith(ModelDownloader.PART_SUFFIX) || lower.endsWith(".tmp") || lower.endsWith(".meta")) {
         return false
       }
+      if (isVisionSidecarFile(fileName)) return false
       return lower.endsWith(ModelFormat.GGUF.extension) || lower.endsWith(ModelFormat.AEGON.extension)
     }
 

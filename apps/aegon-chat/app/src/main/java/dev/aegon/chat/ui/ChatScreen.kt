@@ -1,15 +1,19 @@
 package dev.aegon.chat.ui
 
 import android.content.ClipData
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -27,6 +31,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -49,10 +54,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
@@ -66,9 +74,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.R
+import dev.aegon.chat.chat.ChatController
 import dev.aegon.chat.chat.ChatEngineStatus
+import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
+import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.chat.TurnStatsFormatter
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.UserText
@@ -79,23 +90,32 @@ import dev.aegon.chat.scroll.ScrollFollowAction
 import dev.aegon.chat.scroll.ScrollFollowEvent
 import dev.aegon.chat.scroll.ScrollFollowState
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonIcon
 import dev.aegon.chat.ui.components.AegonIconButton
 import dev.aegon.chat.ui.components.AegonMark
+import dev.aegon.chat.ui.components.AegonSheet
 import dev.aegon.chat.ui.components.AegonTopBar
 import dev.aegon.chat.ui.components.BackendPill
+import dev.aegon.chat.ui.components.ButtonKind
 import dev.aegon.chat.ui.components.CardShape
 import dev.aegon.chat.ui.components.ChamferShape
 import dev.aegon.chat.ui.components.FieldShape
 import dev.aegon.chat.ui.components.HexBadge
 import dev.aegon.chat.ui.components.HexSendButton
 import dev.aegon.chat.ui.components.HexShape
+import dev.aegon.chat.ui.components.NoticeRow
+import dev.aegon.chat.ui.components.RowLabel
+import dev.aegon.chat.ui.components.SheetBody
 import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.components.ThinkingCells
+import dev.aegon.chat.ui.components.bottomHairline
+import dev.aegon.chat.ui.components.topHairline
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.io.File
 import java.util.Locale
 
 private val SAMPLE_PROMPTS = listOf(
@@ -131,9 +151,19 @@ fun ChatScreen(
   onOpenBackends: () -> Unit,
   modifier: Modifier = Modifier,
   noModelContent: (@Composable (Modifier) -> Unit)? = null,
+  canAttachImages: Boolean = activeModel?.hasVision == true,
+  attachedImages: List<ChatImageAttachment> = emptyList(),
+  attachmentError: String? = null,
+  onChoosePhoto: () -> Unit = {},
+  onTakePhoto: () -> Unit = {},
+  onRemoveImage: (String) -> Unit = {},
+  onClearImages: () -> Unit = {},
+  onDismissAttachmentError: () -> Unit = {},
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
+  var showAttachSheet by rememberSaveable { mutableStateOf(false) }
   val isBusy = engineStatus is ChatEngineStatus.Loading || engineStatus is ChatEngineStatus.Generating
+  val hasUnsupportedImages = attachedImages.isNotEmpty() && activeModel != null && !canAttachImages
   val listState = rememberLazyListState()
   val scope = rememberCoroutineScope()
   val bottomThresholdPx = with(LocalDensity.current) { BOTTOM_FOLLOW_THRESHOLD_DP.roundToPx() }
@@ -365,7 +395,7 @@ fun ChatScreen(
         ) {
           items(messages, key = { it.id }) { msg ->
             when (msg.role) {
-              ChatRole.USER -> UserBubble(text = msg.content)
+              ChatRole.USER -> UserBubble(text = msg.content, images = msg.images)
               ChatRole.ASSISTANT -> AssistantMessageRow(
                 message = msg,
                 isLoadingModel = msg.isStreaming && engineStatus is ChatEngineStatus.Loading,
@@ -400,6 +430,19 @@ fun ChatScreen(
       modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 10.dp),
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+      if (hasUnsupportedImages) {
+        UnsupportedImagesBanner(
+          modelName = activeModel.shortName,
+          onClear = onClearImages,
+        )
+      }
+      if (attachmentError != null) {
+        NoticeRow(
+          text = attachmentError,
+          color = Aegon.colors.err,
+          onDismiss = onDismissAttachmentError,
+        )
+      }
       TelemetryLine(messages = messages, engineStatus = engineStatus, contextSize = settings.contextSize)
       ChatComposerBar(
         value = draft,
@@ -407,15 +450,39 @@ fun ChatScreen(
         placeholder = activeModel?.let { "Message ${it.shortName}" } ?: "Get a model first",
         isBusy = isBusy,
         hasModel = activeModel != null,
+        canAttachImages = canAttachImages,
+        hasUnsupportedImages = hasUnsupportedImages,
+        attachedImages = attachedImages,
+        onAttach = { showAttachSheet = true },
+        onRemoveImage = onRemoveImage,
         onNewChat = onNewChat.takeIf { messages.isNotEmpty() },
         onSend = {
-          val text = draft.trim()
-          if (text.isNotEmpty() && !isBusy && activeModel != null) {
+          val trimmed = draft.trim()
+          val text = trimmed.ifEmpty {
+            if (attachedImages.isNotEmpty()) ChatController.DEFAULT_IMAGE_PROMPT else ""
+          }
+          if (text.isNotEmpty() && !isBusy && activeModel != null && !hasUnsupportedImages) {
             draft = ""
             onSend(text)
           }
         },
         onStop = onStop,
+      )
+    }
+  }
+
+  if (showAttachSheet) {
+    AegonSheet(onDismiss = { showAttachSheet = false }) {
+      AttachImageSheetContent(
+        remainingSlots = (ChatController.MAX_ATTACHED_IMAGES - attachedImages.size).coerceAtLeast(0),
+        onChoosePhoto = {
+          showAttachSheet = false
+          onChoosePhoto()
+        },
+        onTakePhoto = {
+          showAttachSheet = false
+          onTakePhoto()
+        },
       )
     }
   }
@@ -561,26 +628,183 @@ private fun EmptyChatPane(
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun UserBubble(text: String) {
+private fun UserBubble(
+  text: String,
+  images: List<ChatImageAttachment> = emptyList(),
+) {
   Box(
     modifier = Modifier.fillMaxWidth(),
     contentAlignment = Alignment.CenterEnd,
   ) {
-    SelectionContainer(
-      modifier = Modifier
-        .fillMaxWidth(0.78f)
-        .wrapContentWidth(Alignment.End),
-    ) {
-      Text(
-        text = text,
-        style = AegonType.bubble,
-        color = Aegon.colors.text,
+    if (images.isEmpty()) {
+      SelectionContainer(
         modifier = Modifier
+          .fillMaxWidth(0.78f)
+          .wrapContentWidth(Alignment.End),
+      ) {
+        Text(
+          text = text,
+          style = AegonType.bubble,
+          color = Aegon.colors.text,
+          modifier = Modifier
+            .background(Aegon.colors.surface, ChamferShape())
+            .padding(horizontal = 14.dp, vertical = 10.dp),
+        )
+      }
+    } else {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth(0.78f)
+          .wrapContentWidth(Alignment.End)
           .background(Aegon.colors.surface, ChamferShape())
-          .padding(horizontal = 14.dp, vertical = 10.dp),
-      )
+          .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        FlowRow(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          val single = images.size == 1
+          images.forEachIndexed { index, attachment ->
+            val description = if (single) {
+              "Attached image"
+            } else {
+              "Attached image ${index + 1} of ${images.size}"
+            }
+            AttachmentThumbnailImage(
+              filePath = attachment.filePath,
+              contentDescription = description,
+              modifier = if (single) {
+                Modifier.size(width = 196.dp, height = 140.dp)
+              } else {
+                Modifier.size(96.dp)
+              },
+            )
+          }
+        }
+        if (text.isNotEmpty()) {
+          SelectionContainer {
+            Text(
+              text = text,
+              style = AegonType.bubble,
+              color = Aegon.colors.text,
+            )
+          }
+        }
+      }
     }
+  }
+}
+
+@Composable
+private fun rememberAttachmentBitmap(filePath: String): ImageBitmap? =
+  remember(filePath) {
+    ImageDecoder.decodeThumbnail(File(filePath))?.asImageBitmap()
+  }
+
+@Composable
+private fun AttachmentThumbnailImage(
+  filePath: String,
+  contentDescription: String,
+  modifier: Modifier = Modifier,
+) {
+  val c = Aegon.colors
+  val bitmap = rememberAttachmentBitmap(filePath)
+  Box(
+    modifier = modifier
+      .clip(CardShape)
+      .background(c.surface2)
+      .border(1.dp, c.line, CardShape)
+      .semantics { this.contentDescription = contentDescription },
+    contentAlignment = Alignment.Center,
+  ) {
+    if (bitmap != null) {
+      Image(
+        bitmap = bitmap,
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize(),
+      )
+    } else {
+      AegonIcon(R.drawable.ic_attach, null, size = 20.dp, tint = c.textMuted)
+    }
+  }
+}
+
+@Composable
+private fun UnsupportedImagesBanner(
+  modelName: String,
+  onClear: () -> Unit,
+) {
+  val c = Aegon.colors
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .padding(horizontal = 2.dp),
+    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    StateText(
+      text = "$modelName can't read images. Remove them or switch to a model with image support.",
+      color = c.warn,
+      style = AegonType.small,
+      modifier = Modifier.weight(1f),
+    )
+    AegonButton(
+      text = "Remove",
+      onClick = onClear,
+      kind = ButtonKind.GHOST,
+      small = true,
+    )
+  }
+}
+
+@Composable
+internal fun AttachImageSheetContent(
+  remainingSlots: Int,
+  onChoosePhoto: () -> Unit,
+  onTakePhoto: () -> Unit,
+) {
+  val subtitle = if (remainingSlots < ChatController.MAX_ATTACHED_IMAGES) {
+    "$remainingSlots of ${ChatController.MAX_ATTACHED_IMAGES} left"
+  } else {
+    "up to ${ChatController.MAX_ATTACHED_IMAGES} images"
+  }
+  SheetBody(title = "Attach image", subtitle = subtitle) {
+    AttachSheetRow(
+      title = "Choose a photo",
+      subtitle = "Pick from your library",
+      onClick = onChoosePhoto,
+    )
+    AttachSheetRow(
+      title = "Take a photo",
+      subtitle = "Use the camera",
+      onClick = onTakePhoto,
+    )
+  }
+}
+
+@Composable
+private fun AttachSheetRow(
+  title: String,
+  subtitle: String,
+  onClick: () -> Unit,
+) {
+  val c = Aegon.colors
+  Row(
+    modifier = Modifier
+      .fillMaxWidth()
+      .topHairline(c.line)
+      .clickable(role = Role.Button, onClick = onClick)
+      .heightIn(min = 52.dp)
+      .padding(vertical = 11.dp),
+    horizontalArrangement = Arrangement.spacedBy(12.dp),
+    verticalAlignment = Alignment.CenterVertically,
+  ) {
+    RowLabel(title = title, subtitle = subtitle, modifier = Modifier.weight(1f))
+    AegonIcon(R.drawable.ic_chevron, null, size = 14.dp, tint = c.textMuted)
   }
 }
 
@@ -720,72 +944,156 @@ private fun ChatComposerBar(
   placeholder: String,
   isBusy: Boolean,
   hasModel: Boolean,
+  canAttachImages: Boolean,
+  hasUnsupportedImages: Boolean,
+  attachedImages: List<ChatImageAttachment>,
+  onAttach: () -> Unit,
+  onRemoveImage: (String) -> Unit,
   onNewChat: (() -> Unit)?,
   onSend: () -> Unit,
   onStop: () -> Unit,
 ) {
   val c = Aegon.colors
-  val canSend = value.isNotBlank() && !isBusy && hasModel
-  Row(
+  val hasContent = value.isNotBlank() || attachedImages.isNotEmpty()
+  val canSend = hasContent && !isBusy && hasModel && !hasUnsupportedImages
+  val hasLeadingAction = onNewChat != null || canAttachImages
+
+  Column(
     modifier = Modifier
       .fillMaxWidth()
       .background(c.bg, FieldShape)
-      .border(1.dp, c.line, FieldShape)
-      .padding(start = if (onNewChat == null) 14.dp else 0.dp, end = 1.dp, top = 5.dp, bottom = 5.dp),
-    verticalAlignment = Alignment.Bottom,
+      .border(1.dp, c.line, FieldShape),
   ) {
-    if (onNewChat != null) {
-      AegonIconButton(
-        icon = R.drawable.ic_new_chat,
-        contentDescription = "New chat",
-        onClick = onNewChat,
-        iconSize = 18.dp,
+    if (attachedImages.isNotEmpty()) {
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .bottomHairline(c.line)
+          .horizontalScroll(rememberScrollState())
+          .padding(horizontal = 10.dp, vertical = 8.dp)
+          .testTag("composer_thumbnails"),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        attachedImages.forEachIndexed { index, attachment ->
+          ComposerThumbnailTile(
+            attachment = attachment,
+            index = index,
+            onRemove = { onRemoveImage(attachment.id) },
+          )
+        }
+      }
+    }
+
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .padding(start = if (hasLeadingAction) 0.dp else 14.dp, end = 1.dp, top = 5.dp, bottom = 5.dp),
+      verticalAlignment = Alignment.Bottom,
+    ) {
+      if (onNewChat != null) {
+        AegonIconButton(
+          icon = R.drawable.ic_new_chat,
+          contentDescription = "New chat",
+          onClick = onNewChat,
+          iconSize = 18.dp,
+        )
+      }
+      if (canAttachImages) {
+        AegonIconButton(
+          icon = R.drawable.ic_attach,
+          contentDescription = "Attach image",
+          onClick = onAttach,
+          enabled = !isBusy && attachedImages.size < ChatController.MAX_ATTACHED_IMAGES,
+          iconSize = 18.dp,
+        )
+      }
+      BasicTextField(
+        value = value,
+        onValueChange = onValueChange,
+        enabled = hasModel,
+        textStyle = AegonType.body.copy(color = c.text),
+        cursorBrush = SolidColor(c.signalText),
+        maxLines = 5,
+        keyboardOptions = KeyboardOptions(
+          capitalization = KeyboardCapitalization.Sentences,
+          imeAction = ImeAction.Send,
+        ),
+        keyboardActions = KeyboardActions(
+          onSend = { if (canSend) onSend() },
+        ),
+        modifier = Modifier
+          .weight(1f)
+          .testTag("chat_input")
+          .semantics { contentDescription = placeholder },
+        decorationBox = { field ->
+          Box(
+            modifier = Modifier
+              .heightIn(min = 48.dp)
+              .padding(end = 6.dp, top = 4.dp, bottom = 4.dp),
+            contentAlignment = Alignment.CenterStart,
+          ) {
+            if (value.isEmpty()) {
+              Text(
+                text = placeholder,
+                style = AegonType.body,
+                color = c.textMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            field()
+          }
+        },
+      )
+      HexSendButton(
+        isBusy = isBusy,
+        canSend = canSend,
+        onSend = onSend,
+        onStop = onStop,
       )
     }
-    BasicTextField(
-      value = value,
-      onValueChange = onValueChange,
-      enabled = hasModel,
-      textStyle = AegonType.body.copy(color = c.text),
-      cursorBrush = SolidColor(c.signalText),
-      maxLines = 5,
-      keyboardOptions = KeyboardOptions(
-        capitalization = KeyboardCapitalization.Sentences,
-        imeAction = ImeAction.Send,
-      ),
-      keyboardActions = KeyboardActions(
-        onSend = { if (canSend) onSend() },
-      ),
+  }
+}
+
+@Composable
+private fun ComposerThumbnailTile(
+  attachment: ChatImageAttachment,
+  index: Int,
+  onRemove: () -> Unit,
+) {
+  val c = Aegon.colors
+  Box(modifier = Modifier.size(68.dp)) {
+    AttachmentThumbnailImage(
+      filePath = attachment.filePath,
+      contentDescription = "Attached image ${index + 1}",
+      modifier = Modifier.fillMaxSize(),
+    )
+    // 48 dp touch target aligned to the top-end corner; the drawn badge stays compact.
+    Box(
       modifier = Modifier
-        .weight(1f)
-        .testTag("chat_input")
-        .semantics { contentDescription = placeholder },
-      decorationBox = { field ->
-        Box(
-          modifier = Modifier
-            .heightIn(min = 48.dp)
-            .padding(end = 6.dp, top = 4.dp, bottom = 4.dp),
-          contentAlignment = Alignment.CenterStart,
-        ) {
-          if (value.isEmpty()) {
-            Text(
-              text = placeholder,
-              style = AegonType.body,
-              color = c.textMuted,
-              maxLines = 1,
-              overflow = TextOverflow.Ellipsis,
-            )
-          }
-          field()
-        }
-      },
-    )
-    HexSendButton(
-      isBusy = isBusy,
-      canSend = canSend,
-      onSend = onSend,
-      onStop = onStop,
-    )
+        .align(Alignment.TopEnd)
+        .size(48.dp)
+        .clickable(role = Role.Button, onClick = onRemove)
+        .semantics { contentDescription = "Remove image ${index + 1}" },
+      contentAlignment = Alignment.TopEnd,
+    ) {
+      Box(
+        modifier = Modifier
+          .padding(4.dp)
+          .size(20.dp)
+          .background(c.bg, RoundedCornerShape(5.dp))
+          .border(1.dp, c.line, RoundedCornerShape(5.dp)),
+        contentAlignment = Alignment.Center,
+      ) {
+        AegonIcon(
+          id = R.drawable.ic_close,
+          contentDescription = null,
+          size = 11.dp,
+          tint = c.text,
+        )
+      }
+    }
   }
 }
 

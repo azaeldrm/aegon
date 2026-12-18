@@ -15,6 +15,7 @@ interface ChatEngine : Closeable {
     val requestedBackend: Backend?
     val isLoaded: Boolean
     val isGenerating: Boolean
+    val hasVision: Boolean
 
     suspend fun load(
         path: String,
@@ -31,6 +32,7 @@ interface ChatEngine : Closeable {
         topP: Float = AegonEngine.DEFAULT_TOP_P,
         topK: Int = AegonEngine.DEFAULT_TOP_K,
         seed: Long = 0L,
+        images: List<ImagePixels> = emptyList(),
     ): Flow<GenerationEvent>
 
     fun cancel()

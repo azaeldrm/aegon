@@ -181,9 +181,11 @@ object PackNaming {
         alreadyDownloadedBytes: Long,
         profile: PackProfile?,
         headroomBytes: Long,
+        visionTotalBytes: Long = 0L,
     ): Long {
-        val remainingDownload = (ggufTotalBytes - alreadyDownloadedBytes).coerceAtLeast(0L)
-        val packOutput = if (profile != null) estimatePackedBytes(ggufTotalBytes, profile) else 0L
+        val visionBytes = visionTotalBytes.coerceAtLeast(0L)
+        val remainingDownload = (ggufTotalBytes + visionBytes - alreadyDownloadedBytes).coerceAtLeast(0L)
+        val packOutput = if (profile != null) estimatePackedBytes(ggufTotalBytes, profile) + visionBytes else 0L
         return remainingDownload + packOutput + headroomBytes
     }
 }
@@ -197,6 +199,7 @@ interface ModelPacker {
         outputFile: File,
         profile: PackProfile,
         control: PackControl = PackControl(),
+        visionFile: File? = null,
         onProgress: (PackProgress) -> Unit = {},
     ): PackResult
 }
@@ -223,6 +226,7 @@ class AegonPacker : ModelPacker, Closeable {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
     ): PackResult {
         if (closed.get()) {
@@ -241,6 +245,9 @@ class AegonPacker : ModelPacker, Closeable {
             }
             if (!inputFile.isFile) {
                 return@withContext PackResult.Failed("Source model not found: ${inputFile.name}")
+            }
+            if (visionFile != null && !visionFile.isFile) {
+                return@withContext PackResult.Failed("Image support file not found.")
             }
             outputFile.parentFile?.mkdirs()
             val tmpFile = File(outputFile.parentFile, "${outputFile.name}.tmp")
@@ -265,6 +272,7 @@ class AegonPacker : ModelPacker, Closeable {
                     output = outputFile.absolutePath,
                     profile = profile,
                     listener = listener,
+                    visionInput = visionFile?.absolutePath,
                 )
 
                 if (!completed || control.isCancelled) {

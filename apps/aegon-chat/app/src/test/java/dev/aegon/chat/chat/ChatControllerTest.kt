@@ -5,6 +5,7 @@ import dev.aegon.chat.engine.ChatEngine
 import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.engine.EngineStats
 import dev.aegon.chat.engine.GenerationEvent
+import dev.aegon.chat.engine.ImagePixels
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelFormat
 import dev.aegon.chat.settings.AppSettings
@@ -29,6 +30,7 @@ class ChatControllerTest {
 
   private class FakeChatEngine(
     private val resolvedBackend: Backend = Backend.HEXAGON,
+    private val visionCapable: Boolean = false,
   ) : ChatEngine {
     data class LoadCall(
       val path: String,
@@ -44,9 +46,11 @@ class ChatControllerTest {
     override val requestedBackend: Backend? get() = _state.value.requestedBackend
     override val isLoaded: Boolean get() = _state.value.isLoaded
     override val isGenerating: Boolean get() = _state.value.isGenerating
+    override val hasVision: Boolean get() = _state.value.hasVision
 
     val loadCalls = mutableListOf<LoadCall>()
     val generatedPrompts = mutableListOf<String>()
+    val generatedImages = mutableListOf<List<ImagePixels>>()
     var resetCount = 0
     var releaseCount = 0
     var cancelCount = 0
@@ -87,6 +91,7 @@ class ChatControllerTest {
         contextLen = contextLen,
         speculative = speculative,
         isGenerating = false,
+        hasVision = visionCapable,
       )
       return resolvedBackend
     }
@@ -98,8 +103,10 @@ class ChatControllerTest {
       topP: Float,
       topK: Int,
       seed: Long,
+      images: List<ImagePixels>,
     ): Flow<GenerationEvent> = flow {
       generatedPrompts += prompt
+      generatedImages += images
       _state.value = _state.value.copy(isGenerating = true)
       try {
         generator(prompt) { event -> emit(event) }
@@ -131,6 +138,7 @@ class ChatControllerTest {
   private fun sampleModel(
     fileName: String = "gemma-4-E2B-it-q3_m.aegon",
     family: ChatTemplateFamily = ChatTemplateFamily.GEMMA4,
+    hasVision: Boolean = false,
   ): InstalledModel = InstalledModel(
     id = fileName,
     file = File("/tmp/models/$fileName"),
@@ -140,6 +148,7 @@ class ChatControllerTest {
     familyLabel = "Gemma 4 E2B",
     quantTag = "q3_m",
     templateFamily = family,
+    hasVision = hasVision,
   )
 
   @Test
@@ -443,5 +452,118 @@ class ChatControllerTest {
   fun regenerateDoesNothingWithoutAQuestion() = runTest {
     val controller = ChatController(engine = FakeChatEngine(), scope = this)
     assertNull(controller.regenerateLast(sampleModel(), AppSettings()))
+  }
+
+  @Test
+  fun incrementalTurnSendsOnlyNewImagesAndRebuildSendsKeptImagesInOrder() = runTest {
+    val engine = FakeChatEngine(visionCapable = true)
+    val loadedIds = mutableListOf<Pair<String, Int>>()
+    val loader = ImagePixelLoader { att, maxTokens ->
+      loadedIds += att.id to maxTokens
+      val tag = att.id.toInt().toByte()
+      ImagePixels(rgb = byteArrayOf(tag, 0, 0), width = 1, height = 1, maxTokens = maxTokens)
+    }
+    val controller = ChatController(engine = engine, scope = this, imagePixelLoader = loader)
+    val gemma = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4, hasVision = true)
+    val settings = AppSettings()
+
+    val img1 = ChatImageAttachment("1", "/cache/1.jpg", 1, 1)
+    val img2 = ChatImageAttachment("2", "/cache/2.jpg", 1, 1)
+    val img3 = ChatImageAttachment("3", "/cache/3.jpg", 1, 1)
+
+    // Turn 1: image 1 with empty text -> asks "Describe this image."
+    controller.sendMessage("", gemma, settings, images = listOf(img1))!!.join()
+    assertEquals(ChatController.DEFAULT_IMAGE_PROMPT, controller.messages.value.first().content)
+    assertEquals("<|turn>user\n<__aegon_image__>Describe this image.<turn|>\n<|turn>model\n", engine.generatedPrompts[0])
+    assertEquals(listOf<Byte>(1), engine.generatedImages[0].map { it.rgb[0] })
+    assertEquals(0, engine.generatedImages[0].single().maxTokens)
+
+    // Turn 2 (incremental): sends ONLY image 2
+    controller.sendMessage("Now check this", gemma, settings, images = listOf(img2))!!.join()
+    assertEquals(0, engine.resetCount)
+    assertEquals(
+      "<turn|>\n<|turn>user\n<__aegon_image__>Now check this<turn|>\n<|turn>model\n",
+      engine.generatedPrompts[1],
+    )
+    assertEquals(listOf<Byte>(2), engine.generatedImages[1].map { it.rgb[0] })
+
+    // Force rebuild (settings change invalidates KV): turn 3 with image 3 must send [1, 2, 3] in order!
+    val updatedSettings = settings.copy(temperature = 0.2)
+    controller.onSettingsChanged(settings, updatedSettings)
+    controller.sendMessage("Compare all", gemma, updatedSettings, images = listOf(img3))!!.join()
+    assertEquals(1, engine.resetCount)
+    assertEquals(
+      "<|turn>user\n<__aegon_image__>Describe this image.<turn|>\n" +
+        "<|turn>model\nHello world<turn|>\n" +
+        "<|turn>user\n<__aegon_image__>Now check this<turn|>\n" +
+        "<|turn>model\nHello world<turn|>\n" +
+        "<|turn>user\n<__aegon_image__>Compare all<turn|>\n" +
+        "<|turn>model\n",
+      engine.generatedPrompts[2],
+    )
+    assertEquals(listOf<Byte>(1, 2, 3), engine.generatedImages[2].map { it.rgb[0] })
+  }
+
+  @Test
+  fun qwenRequests512MaxTokensAndTrimmedRebuildDropsOldImages() = runTest {
+    val engine = FakeChatEngine(visionCapable = true)
+    val loader = ImagePixelLoader { att, maxTokens ->
+      ImagePixels(rgb = byteArrayOf(att.id.toInt().toByte(), 0, 0), width = 1, height = 1, maxTokens = maxTokens)
+    }
+    val controller = ChatController(engine = engine, scope = this, imagePixelLoader = loader)
+    val qwen = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35, hasVision = true)
+    // Context 1200, maxOutput 256, safety 64 => promptBudget = 880.
+    // One Qwen image = 512 tokens, so two turns with images exceed 880 -> turn 1 must be trimmed out!
+    val settings = AppSettings(contextSize = 1200, maxOutputTokens = 256)
+
+    val img1 = ChatImageAttachment("1", "/cache/1.jpg", 1, 1)
+    val img2 = ChatImageAttachment("2", "/cache/2.jpg", 1, 1)
+
+    controller.sendMessage("First photo", qwen, settings, images = listOf(img1))!!.join()
+    assertEquals(512, engine.generatedImages[0].single().maxTokens)
+
+    controller.sendMessage("Second photo", qwen, settings, images = listOf(img2))!!.join()
+    assertEquals(1, engine.resetCount)
+    assertEquals(listOf<Byte>(2), engine.generatedImages[1].map { it.rgb[0] })
+    assertEquals(512, engine.generatedImages[1].single().maxTokens)
+  }
+
+  @Test
+  fun nonVisionModelRejectsImagesAndAttachmentLimitAndCleanupWork() = runTest {
+    val engine = FakeChatEngine(visionCapable = false)
+    val deleted = mutableListOf<String>()
+    val controller = ChatController(
+      engine = engine,
+      scope = this,
+      onClearImages = { list -> deleted += list.map { it.id } },
+    )
+
+    // Attach up to 4 images; 5th is rejected and cleaned up.
+    for (i in 1..4) {
+      assertTrue(controller.addAttachment(ChatImageAttachment("$i", "/cache/$i.jpg", 10, 10)))
+    }
+    assertEquals(4, controller.pendingAttachments.value.size)
+    assertFalse(controller.addAttachment(ChatImageAttachment("5", "/cache/5.jpg", 10, 10)))
+    assertEquals(4, controller.pendingAttachments.value.size)
+    assertNotNull(controller.attachmentError.value)
+    assertEquals(listOf("5"), deleted)
+
+    // Removing one deletes its cached file and frees a slot.
+    controller.removeAttachment("2")
+    assertEquals(listOf("1", "3", "4"), controller.pendingAttachments.value.map { it.id })
+    assertEquals(listOf("5", "2"), deleted)
+
+    // Sending an image to a text-only model surfaces a plain error and never calls generate.
+    val textOnly = sampleModel(hasVision = false)
+    val img = controller.pendingAttachments.value.first()
+    controller.sendMessage("Look", textOnly, AppSettings(), images = listOf(img))!!.join()
+    assertTrue(engine.generatedPrompts.isEmpty())
+    assertTrue(controller.engineStatus.value is ChatEngineStatus.Error)
+
+    // New chat clears all remaining pending and message attachments.
+    controller.newChat().join()
+    assertTrue(controller.pendingAttachments.value.isEmpty())
+    assertTrue(controller.messages.value.isEmpty())
+    assertTrue(deleted.containsAll(listOf("1", "3", "4")))
   }
 }

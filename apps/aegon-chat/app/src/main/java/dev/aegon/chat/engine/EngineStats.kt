@@ -13,6 +13,8 @@ data class EngineStats(
     val ttftMs: Double = prefillMs,
     val outputTokens: Int = decodeTokens,
     val cancelled: Boolean = false,
+    val imageTokens: Int = 0,
+    val imageEncodeMs: Double = 0.0,
 ) {
     val prefillTokensPerSec: Double
         get() = if (prefillMs > 0.0) prefillTokens * 1000.0 / prefillMs else 0.0

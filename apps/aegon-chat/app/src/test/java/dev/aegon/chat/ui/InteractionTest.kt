@@ -10,6 +10,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -19,16 +20,20 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import dev.aegon.chat.ModelManagerUiState
+import dev.aegon.chat.chat.ChatController
 import dev.aegon.chat.chat.ChatEngineStatus
+import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.PackProfile
+import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.PipelineResult
 import dev.aegon.chat.models.TransferOrigin
 import dev.aegon.chat.settings.AppSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -138,6 +143,107 @@ class InteractionTest {
       state = SampleData.optimizeFailed.copy(errorMessage = error)
       rule.onNodeWithText(error).assertIsDisplayed()
       rule.onNodeWithText("Not enough free storage", substring = true).assertIsDisplayed()
+    }
+  }
+
+  @Test
+  fun attachButtonFollowsModelVisionAndSwitchingModelKeepsDraftAndExplains() {
+    var activeModel by mutableStateOf<InstalledModel>(SampleData.gemma) // hasVision = true
+    var attached by mutableStateOf(listOf(ChatImageAttachment("1", "/tmp/missing.jpg", 100, 100)))
+    var sentText: String? = null
+
+    harness.interact({
+      ChatScreen(
+        messages = emptyList(),
+        engineStatus = ChatEngineStatus.Ready("m", Backend.HEXAGON),
+        activeModel = activeModel,
+        settings = AppSettings(),
+        onSend = { sentText = it },
+        onStop = {},
+        onNewChat = {},
+        onRegenerate = {},
+        onOpenModels = {},
+        onOpenBackends = {},
+        attachedImages = attached,
+        onRemoveImage = { id -> attached = attached.filterNot { it.id == id } },
+        onClearImages = { attached = emptyList() },
+      )
+    }) {
+      // Vision model shows attach button and allows sending image with no text -> "Describe this image."
+      rule.onNodeWithContentDescription("Attach image").assertIsDisplayed()
+      rule.onNodeWithContentDescription("Attached image 1").assertIsDisplayed()
+      rule.onNodeWithTag("chat_input").performTextInput("keep this draft")
+
+      // Switch to text-only model: attach button hides, draft and image are preserved, explanation appears, Send is disabled.
+      activeModel = SampleData.qwen // hasVision = false
+      assertEquals(0, rule.onAllNodesWithContentDescription("Attach image").fetchSemanticsNodes().size)
+      rule.onNodeWithText("keep this draft").assertIsDisplayed()
+      rule.onNodeWithContentDescription("Attached image 1").assertIsDisplayed()
+      rule.onNodeWithText("can't read images", substring = true).assertIsDisplayed()
+      rule.onNodeWithContentDescription("Send").assertIsNotEnabled()
+
+      // Switch back to vision model and clear draft -> Send with image only asks "Describe this image."
+      activeModel = SampleData.gemma
+      rule.onNodeWithContentDescription("Send").assertIsEnabled()
+    }
+
+    // Also test sending with empty text + attached image directly.
+    attached = listOf(ChatImageAttachment("2", "/tmp/missing2.jpg", 100, 100))
+    harness.interact({
+      ChatScreen(
+        messages = emptyList(),
+        engineStatus = ChatEngineStatus.Ready("m", Backend.HEXAGON),
+        activeModel = SampleData.gemma,
+        settings = AppSettings(),
+        onSend = { sentText = it },
+        onStop = {},
+        onNewChat = {},
+        onRegenerate = {},
+        onOpenModels = {},
+        onOpenBackends = {},
+        attachedImages = attached,
+      )
+    }) {
+      rule.onNodeWithContentDescription("Send").assertIsEnabled().performClick()
+      rule.runOnIdle { assertEquals(ChatController.DEFAULT_IMAGE_PROMPT, sentText) }
+    }
+  }
+
+  @Test
+  fun installedVisionPresetWithoutVisionOffersGetImageSupportOnlyOnTap() {
+    var tappedModelId: String? = null
+    val actions = ModelsActions(
+      onStartChat = {},
+      onSelectModel = {},
+      onDeleteModel = {},
+      onOptimizeModel = {},
+      onGetPreset = {},
+      onGetLink = {},
+      onImportFile = {},
+      onPause = {},
+      onCancel = {},
+      onResumeOptimize = {},
+      onRetry = {},
+      onDiscard = {},
+      onResumeDownload = {},
+      onDiscardDownload = {},
+      onProfileChange = {},
+      onRescan = {},
+      onDismissNotice = {},
+      onGetImageSupport = { model, _ -> tappedModelId = model.id },
+    )
+    // gemma hasVision = true (no button), qwen hasVision = false (offers "Get image support").
+    val state = SampleData.noModels.copy(
+      installed = listOf(SampleData.gemma, SampleData.qwen),
+      activeModel = SampleData.gemma,
+    )
+    harness.interact({
+      ModelsScreen(state, SampleData.device, PackProfile.Q3_M, ModelsPage.INSTALLED, {}, actions)
+    }) {
+      assertEquals(1, rule.onAllNodesWithText("Get image support").fetchSemanticsNodes().size)
+      assertTrue(tappedModelId == null)
+      rule.onNodeWithText("Get image support").performClick()
+      rule.runOnIdle { assertEquals(SampleData.qwen.id, tappedModelId) }
     }
   }
 }

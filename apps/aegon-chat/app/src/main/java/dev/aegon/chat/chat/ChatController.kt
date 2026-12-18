@@ -5,6 +5,7 @@ import dev.aegon.chat.engine.ChatEngine
 import dev.aegon.chat.engine.EngineStats
 import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.models.shortName
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.SettingsMapper
 import kotlinx.coroutines.CancellationException
@@ -62,6 +63,8 @@ class ChatController(
   private val engine: ChatEngine,
   private val scope: CoroutineScope,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
+  private val imagePixelLoader: ImagePixelLoader = ImageDecoder.defaultPixelLoader(),
+  private val onClearImages: (List<ChatImageAttachment>) -> Unit = { ImageDecoder.deleteAttachmentFiles(it) },
 ) {
   private data class LoadedConfig(
     val modelPath: String,
@@ -85,6 +88,48 @@ class ChatController(
   private val _engineStatus = MutableStateFlow<ChatEngineStatus>(ChatEngineStatus.Idle)
   val engineStatus: StateFlow<ChatEngineStatus> = _engineStatus.asStateFlow()
 
+  private val _pendingAttachments = MutableStateFlow<List<ChatImageAttachment>>(emptyList())
+  val pendingAttachments: StateFlow<List<ChatImageAttachment>> = _pendingAttachments.asStateFlow()
+
+  private val _attachmentError = MutableStateFlow<String?>(null)
+  val attachmentError: StateFlow<String?> = _attachmentError.asStateFlow()
+
+  fun addAttachment(attachment: ChatImageAttachment): Boolean {
+    if (_pendingAttachments.value.size >= MAX_ATTACHED_IMAGES) {
+      _attachmentError.value = "You can attach up to $MAX_ATTACHED_IMAGES images."
+      runCatching { onClearImages(listOf(attachment)) }
+      return false
+    }
+    _pendingAttachments.update { it + attachment }
+    _attachmentError.value = null
+    return true
+  }
+
+  fun removeAttachment(id: String) {
+    var removed: ChatImageAttachment? = null
+    _pendingAttachments.update { list ->
+      val idx = list.indexOfFirst { it.id == id }
+      if (idx < 0) return@update list
+      removed = list[idx]
+      list.filterNot { it.id == id }
+    }
+    removed?.let { runCatching { onClearImages(listOf(it)) } }
+    _attachmentError.value = null
+  }
+
+  fun clearPendingAttachments() {
+    val removed = _pendingAttachments.value
+    _pendingAttachments.value = emptyList()
+    _attachmentError.value = null
+    if (removed.isNotEmpty()) {
+      runCatching { onClearImages(removed) }
+    }
+  }
+
+  fun setAttachmentError(message: String?) {
+    _attachmentError.value = message
+  }
+
   private var generationJob: Job? = null
   private var loadedConfig: LoadedConfig? = null
   private var lastLoadMs: Long? = null
@@ -102,23 +147,32 @@ class ChatController(
     rawText: String,
     model: InstalledModel?,
     settings: AppSettings,
+    images: List<ChatImageAttachment> = emptyList(),
   ): Job? {
-    val userText = rawText.trim()
-    if (userText.isEmpty()) return null
+    val trimmedInput = rawText.trim()
+    if (trimmedInput.isEmpty() && images.isEmpty()) return null
     if (isBusy) return null
     if (model == null) {
       _engineStatus.value = ChatEngineStatus.Error("No model on this device yet. Get one in Models first.")
       return null
     }
+    val userText = trimmedInput.ifEmpty { DEFAULT_IMAGE_PROMPT }
+
+    if (images.isNotEmpty()) {
+      val sentIds = images.mapTo(HashSet()) { it.id }
+      _pendingAttachments.update { list -> list.filterNot { it.id in sentIds } }
+      _attachmentError.value = null
+    }
 
     val priorHistory = _messages.value
-      .filter { !it.isStreaming && it.error == null && it.content.isNotBlank() }
-      .map { ChatMessage(it.role, it.content) }
+      .filter { !it.isStreaming && it.error == null && (it.content.isNotBlank() || it.images.isNotEmpty()) }
+      .map { ChatMessage(it.role, it.content, it.images) }
 
     val userMsg = ChatUiMessage(
       id = messageIdGen.getAndIncrement(),
       role = ChatRole.USER,
       content = userText,
+      images = images,
     )
     val assistantId = messageIdGen.getAndIncrement()
     val assistantPlaceholder = ChatUiMessage(
@@ -132,12 +186,33 @@ class ChatController(
     val job = scope.launch {
       try {
         val resolvedBackend = ensureLoaded(model, settings)
+        val modelCanSeeImages = engine.hasVision
+        if (images.isNotEmpty() && !modelCanSeeImages) {
+          throw IllegalStateException("${model.shortName} can't read images.")
+        }
+
+        val effectiveFamily = if (settings.chatTemplate == ChatTemplateFamily.AUTO) {
+          ChatTemplate.detect(model.file.name)
+        } else {
+          settings.chatTemplate
+        }
+        val tokensPerImage = HistoryTrimmer.tokensPerImage(effectiveFamily)
+        val maxImageTokens = HistoryTrimmer.maxImageTokensRequest(effectiveFamily)
+        // If the user switched to a text-only model mid-chat, omit older images when rebuilding history.
+        val historyForTrim = if (modelCanSeeImages) {
+          priorHistory
+        } else {
+          priorHistory.map { if (it.images.isEmpty()) it else it.copy(images = emptyList()) }
+        }
+
         val trimmed = HistoryTrimmer.trimToBudget(
           systemPrompt = settings.systemPrompt,
-          priorHistory = priorHistory,
+          priorHistory = historyForTrim,
           nextUserMessage = userText,
           contextWindowTokens = settings.contextSize,
           maxOutputTokens = settings.maxOutputTokens,
+          nextUserImageCount = images.size,
+          tokensPerImage = tokensPerImage,
         )
 
         val formatOptions = FormatChatOptions(
@@ -145,11 +220,6 @@ class ChatController(
           modelPath = model.file.name,
           enableThinking = false,
         )
-        val effectiveFamily = if (settings.chatTemplate == ChatTemplateFamily.AUTO) {
-          ChatTemplate.detect(model.file.name)
-        } else {
-          settings.chatTemplate
-        }
         val currentKvSnapshot = KvSnapshot(
           modelPath = model.file.absolutePath,
           templateFamily = effectiveFamily,
@@ -159,12 +229,15 @@ class ChatController(
 
         val canAppendIncrementally = kvSynced &&
           trimmed.droppedMessages == 0 &&
-          priorHistory.isNotEmpty() &&
+          historyForTrim.isNotEmpty() &&
           lastKvSnapshot == currentKvSnapshot &&
           engine.isLoaded
 
-        val prompt = if (canAppendIncrementally) {
-          ChatTemplate.formatIncrementalTurn(userText, formatOptions)
+        val prompt: String
+        val attachmentsToSend: List<ChatImageAttachment>
+        if (canAppendIncrementally) {
+          prompt = ChatTemplate.formatIncrementalTurn(userText, formatOptions, imageCount = images.size)
+          attachmentsToSend = images
         } else {
           if (hasSessionContent) {
             engine.reset()
@@ -173,8 +246,18 @@ class ChatController(
           val promptMessages = trimmed.toPromptMessages(
             systemPrompt = settings.systemPrompt,
             nextUserMessage = userText,
+            nextUserImages = images,
           )
-          ChatTemplate.format(promptMessages, formatOptions)
+          prompt = ChatTemplate.format(promptMessages, formatOptions)
+          attachmentsToSend = promptMessages
+            .filter { it.role == ChatRole.USER }
+            .flatMap { it.images }
+        }
+
+        val imagePixels = if (attachmentsToSend.isEmpty()) {
+          emptyList()
+        } else {
+          attachmentsToSend.map { imagePixelLoader.load(it, maxImageTokens) }
         }
 
         _engineStatus.value = ChatEngineStatus.Generating(
@@ -197,12 +280,11 @@ class ChatController(
           prompt = prompt,
           maxTokens = settings.maxOutputTokens,
           temperature = settings.temperature.toFloat(),
+          images = imagePixels,
         ).collect { event ->
           when (event) {
             is GenerationEvent.Token -> {
-              if (firstTokenMs == null) {
-                firstTokenMs = clockMs()
-              }
+              val firstMs = firstTokenMs ?: clockMs().also { firstTokenMs = it }
               accumulated.append(event.text)
               val currentText = accumulated.toString()
               updateAssistantMessage(assistantId) { msg ->
@@ -213,7 +295,7 @@ class ChatController(
                 modelName = model.displayName,
                 backend = resolvedBackend,
                 outputTokens = streamedTokens,
-                tokensPerSec = liveTokensPerSec(streamedTokens, clockMs() - (firstTokenMs ?: clockMs())),
+                tokensPerSec = liveTokensPerSec(streamedTokens, clockMs() - firstMs),
               )
             }
 
@@ -321,10 +403,11 @@ class ChatController(
     val lastUser = current.indexOfLast { it.role == ChatRole.USER }
     if (lastUser < 0) return null
     val prompt = current[lastUser].content
+    val images = current[lastUser].images
     _messages.value = current.take(lastUser)
     kvSynced = false
     lastKvSnapshot = null
-    return sendMessage(prompt, model, settings)
+    return sendMessage(prompt, model, settings, images = images)
   }
 
   fun stopGeneration() {
@@ -337,7 +420,13 @@ class ChatController(
     kvSynced = false
     hasSessionContent = false
     lastKvSnapshot = null
+    val clearedImages = _messages.value.flatMap { it.images } + _pendingAttachments.value
     _messages.value = emptyList()
+    _pendingAttachments.value = emptyList()
+    _attachmentError.value = null
+    if (clearedImages.isNotEmpty()) {
+      runCatching { onClearImages(clearedImages) }
+    }
     if (engine.isLoaded) {
       runCatching { engine.reset() }
       val currentStatus = _engineStatus.value
@@ -499,8 +588,11 @@ class ChatController(
     )
   }
 
-  private companion object {
+  companion object {
+    const val DEFAULT_IMAGE_PROMPT = "Describe this image."
+    const val MAX_ATTACHED_IMAGES = 4
+
     /** Below this the rate jumps around too much to show. */
-    const val MIN_RATE_WINDOW_MS = 250L
+    private const val MIN_RATE_WINDOW_MS = 250L
   }
 }
