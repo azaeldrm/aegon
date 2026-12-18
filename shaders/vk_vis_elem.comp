@@ -1,0 +1,194 @@
+#version 450
+
+// Multi-mode vision helper kernel (2D dispatch so gx <= 32768 <= 65535):
+//   mode 0: dst[dst_off + i] = gelu_pytorch_tanh(dst[dst_off + i]) * src[src_off + i]
+//   mode 1: patch extract raster [3, H, W] -> [pw*ph, 3*p*p] (Gemma 4)
+//   mode 2: patch extract merge x merge block order [3, H, W] -> [pw*ph, 3*p*p] (Qwen3.5)
+//   mode 3: add Gemma 4 2D position embeddings src[0..pw, pw..pw+ph] into dst[pw*ph, h]
+//   mode 4: add Qwen3.5 align-corners bilinear interpolated position embeddings into dst[pw*ph, h]
+//   mode 5: Gemma 4 merge x merge 2D average pool scaled by sqrt(h), plus optional std_bias/scale
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer SrcBuf { float src[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PBuf   { float param[]; };
+layout(std430, set = 0, binding = 2) buffer DstBuf          { float dst[]; };
+
+layout(push_constant) uniform Push {
+    uint mode;
+    uint src_off;
+    uint dst_off;
+    uint p0; // mode0: count; mode1/2: width; mode3/4/5: pw
+    uint p1; // mode1/2: height; mode3/4/5: ph
+    uint p2; // mode1/2: patch_size; mode3/4/5: hidden_size
+    uint p3; // mode2/4/5: merge
+    uint p4; // mode4: pos_side; mode5: std_bias_off
+    uint p5; // mode5: std_scale_off
+    uint p6; // mode5: has_std (0/1)
+} pc;
+
+float gelu_tanh(float x) {
+    float inner = 0.79788456 * (x + 0.044715 * x * x * x);
+    float t = tanh(clamp(inner, -15.0, 15.0));
+    return 0.5 * x * (1.0 + t);
+}
+
+void main() {
+    uint gid = (gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+
+    if (pc.mode == 0u) {
+        if (gid >= pc.p0) return;
+        float g = dst[pc.dst_off + gid];
+        float u = src[pc.src_off + gid];
+        dst[pc.dst_off + gid] = gelu_tanh(g) * u;
+        return;
+    }
+
+    if (pc.mode == 1u) {
+        uint width = pc.p0;
+        uint height = pc.p1;
+        uint p = pc.p2;
+        uint pw = width / p;
+        uint ph = height / p;
+        uint patch_area = p * p;
+        uint patch_dim = 3u * patch_area;
+        uint total = pw * ph * patch_dim;
+        if (gid >= total) return;
+
+        uint tok = gid / patch_dim;
+        uint rem = gid % patch_dim;
+        uint c = rem / patch_area;
+        uint r2 = rem % patch_area;
+        uint dy = r2 / p;
+        uint dx = r2 % p;
+        uint py = tok / pw;
+        uint px = tok % pw;
+
+        uint plane = width * height;
+        dst[pc.dst_off + gid] = src[pc.src_off + c * plane + (py * p + dy) * width + (px * p + dx)];
+        return;
+    }
+
+    if (pc.mode == 2u) {
+        uint width = pc.p0;
+        uint height = pc.p1;
+        uint p = pc.p2;
+        uint merge = pc.p3;
+        uint pw = width / p;
+        uint ph = height / p;
+        uint gw = pw / merge;
+        uint patch_area = p * p;
+        uint patch_dim = 3u * patch_area;
+        uint total = pw * ph * patch_dim;
+        if (gid >= total) return;
+
+        uint tok = gid / patch_dim;
+        uint rem = gid % patch_dim;
+        uint c = rem / patch_area;
+        uint r2 = rem % patch_area;
+        uint ky = r2 / p;
+        uint kx = r2 % p;
+
+        uint m2 = merge * merge;
+        uint blk = tok / m2;
+        uint brem = tok % m2;
+        uint by = blk / gw;
+        uint bx = blk % gw;
+        uint dy = brem / merge;
+        uint dx = brem % merge;
+        uint py = by * merge + dy;
+        uint px = bx * merge + dx;
+
+        uint plane = width * height;
+        dst[pc.dst_off + gid] = src[pc.src_off + c * plane + (py * p + ky) * width + (px * p + kx)];
+        return;
+    }
+
+    if (pc.mode == 3u) {
+        uint pw = pc.p0;
+        uint ph = pc.p1;
+        uint h = pc.p2;
+        if (gid >= pw * ph * h) return;
+        uint tok = gid / h;
+        uint d = gid % h;
+        uint py = tok / pw;
+        uint px = tok % pw;
+        dst[pc.dst_off + gid] += src[pc.src_off + px * h + d] + src[pc.src_off + (pw + py) * h + d];
+        return;
+    }
+
+    if (pc.mode == 4u) {
+        uint pw = pc.p0;
+        uint ph = pc.p1;
+        uint h = pc.p2;
+        uint merge = pc.p3;
+        uint side = pc.p4;
+        if (gid >= pw * ph * h) return;
+
+        uint gw = pw / merge;
+        uint tok = gid / h;
+        uint d = gid % h;
+        uint m2 = merge * merge;
+        uint blk = tok / m2;
+        uint brem = tok % m2;
+        uint by = blk / gw;
+        uint bx = blk % gw;
+        uint dy = brem / merge;
+        uint dx = brem % merge;
+        uint py = by * merge + dy;
+        uint px = bx * merge + dx;
+
+        uint max_idx = side - 1u;
+        float denom_y = float(max(ph > 0u ? ph - 1u : 0u, 1u));
+        float denom_x = float(max(pw > 0u ? pw - 1u : 0u, 1u));
+        float sy = float(py) * float(max_idx) / denom_y;
+        float sx = float(px) * float(max_idx) / denom_x;
+
+        float y0_f = floor(sy);
+        float x0_f = floor(sx);
+        uint y0 = min(uint(y0_f), max_idx);
+        uint x0 = min(uint(x0_f), max_idx);
+        uint y1 = min(y0 + 1u, max_idx);
+        uint x1 = min(x0 + 1u, max_idx);
+
+        float wy1 = sy - y0_f;
+        float wy0 = 1.0 - wy1;
+        float wx1 = sx - x0_f;
+        float wx0 = 1.0 - wx1;
+
+        float val = (wy0 * wx0) * src[pc.src_off + (y0 * side + x0) * h + d]
+                  + (wy0 * wx1) * src[pc.src_off + (y0 * side + x1) * h + d]
+                  + (wy1 * wx0) * src[pc.src_off + (y1 * side + x0) * h + d]
+                  + (wy1 * wx1) * src[pc.src_off + (y1 * side + x1) * h + d];
+        dst[pc.dst_off + gid] += val;
+        return;
+    }
+
+    if (pc.mode == 5u) {
+        uint pw = pc.p0;
+        uint ph = pc.p1;
+        uint h = pc.p2;
+        uint merge = pc.p3;
+        uint gw = pw / merge;
+        uint gh = ph / merge;
+        if (gid >= gw * gh * h) return;
+
+        uint out_tok = gid / h;
+        uint d = gid % h;
+        uint oy = out_tok / gw;
+        uint ox = out_tok % gw;
+        float sum = 0.0;
+        for (uint dy = 0u; dy < merge; dy++) {
+            for (uint dx = 0u; dx < merge; dx++) {
+                uint py = oy * merge + dy;
+                uint px = ox * merge + dx;
+                sum += src[pc.src_off + (py * pw + px) * h + d];
+            }
+        }
+        float scale = sqrt(float(h)) / float(merge * merge);
+        float val = sum * scale;
+        if (pc.p6 != 0u) {
+            val = (val - param[pc.p4 + d]) * param[pc.p5 + d];
+        }
+        dst[pc.dst_off + gid] = val;
+    }
+}
