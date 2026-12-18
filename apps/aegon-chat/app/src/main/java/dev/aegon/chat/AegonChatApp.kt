@@ -38,6 +38,7 @@ import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
 import dev.aegon.chat.settings.SettingsStore
+import dev.aegon.chat.settings.ThemeMode
 import java.io.File
 import java.io.FileOutputStream
 import kotlinx.coroutines.CancellationException
@@ -683,6 +684,10 @@ class AegonChatApp : Application() {
 
   fun newChat() {
     chatController.newChat()
+  }
+
+  fun updateTheme(theme: ThemeMode) {
+    appScope.launch { settingsStore.setTheme(theme) }
   }
 
   fun updateBackend(backend: Backend) {
