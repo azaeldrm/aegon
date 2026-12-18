@@ -14,6 +14,91 @@ use crate::gguf::GgufFile;
 use crate::sampler::Sampler;
 use crate::weights::WeightSource;
 
+/// Plain borrowed view of a single target KV cache layer for KV-sharing MTP drafters
+/// (e.g. Gemma 4 Assistant). Keeps target-session types completely out of drafter code.
+///
+/// Layout of `k` and `v`: `[slot, n_kv_heads, head_dim]`, where
+/// `slot = abs_pos % capacity` when `is_sliding` is true, and `slot = abs_pos` otherwise.
+#[derive(Debug, Clone, Copy)]
+pub struct KvCacheView<'a> {
+    pub is_sliding: bool,
+    pub capacity: usize,
+    /// Total number of valid token positions written so far (`0..kv_len`).
+    pub kv_len: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub k: &'a [f32],
+    pub v: &'a [f32],
+}
+
+/// Static resource and compute summary for an MTP drafter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MtpDrafterCost {
+    /// On-disk checkpoint size in bytes (from safetensors file).
+    pub disk_bytes: u64,
+    /// Raw tensor payload bytes in checkpoint.
+    pub tensor_bytes: u64,
+    /// In-memory working weight size in bytes.
+    pub f32_weight_bytes: u64,
+    /// Fixed linear-layer multiply-adds per drafted token (excluding KV-length-dependent attention).
+    pub linear_macs_per_token: u64,
+}
+
+/// Quantization format for fast CPU MTP drafter linear layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MtpQuantFormat {
+    /// Symmetric 8-bit weights per 32-element group (`1.0625 B/weight`).
+    Q8G32,
+    /// Symmetric 4-bit weights per 32-element group (`0.5625 B/weight`, fast max-abs scale).
+    Q4G32,
+    /// Symmetric 4-bit weights per 32-element group with MSE-optimal scale clipping (`0.5625 B/weight`).
+    Q4G32Mse,
+}
+
+/// Engine-facing interface for native Multi-Token Prediction (MTP) CPU drafters.
+///
+/// # Deterministic Top-1 Drafts & Exact Verification
+/// Implementations produce **deterministic top-1 (`argmax`)** candidate tokens, paired with a
+/// per-token confidence score in `out_confidence` (the drafter's top-1 softmax probability in
+/// `[0.0, 1.0]`). Because proposals are deterministic (`q(d_i) = 1.0`), speculative verification
+/// remains 100% lossless for both greedy decoding ([`verify_draft_greedy`]) and stochastic
+/// sampling ([`verify_draft_with_sampler`]).
+pub trait MtpDrafter {
+    /// Propose up to `k_max` candidate tokens following `(last_token, last_hidden)`.
+    ///
+    /// - `last_token`: most recently sampled/accepted token ID (not yet processed by the target).
+    /// - `last_hidden`: target's post-final-norm hidden state that produced `last_token`.
+    /// - `k_max`: maximum number of draft tokens to propose.
+    /// - `out_tokens`: cleared and filled with `0..=k_max` proposed token IDs.
+    /// - `out_confidence`: cleared and filled with matching per-token confidence scores in `[0, 1]`.
+    ///
+    /// Implementations may stop drafting early before `k_max` if an internal confidence threshold
+    /// is configured and a proposed token falls below it.
+    fn draft(
+        &mut self,
+        last_token: u32,
+        last_hidden: &[f32],
+        k_max: usize,
+        out_tokens: &mut Vec<u32>,
+        out_confidence: &mut Vec<f32>,
+    ) -> Result<(), String>;
+
+    /// Commit `n` newly verified/accepted draft tokens and the target's real post-final-norm
+    /// hidden states (`[n * hidden_size]`) that produced each token.
+    ///
+    /// - For Qwen3.5 MTP (which owns a KV cache), this advances its KV cache with the exact
+    ///   `(real_hidden[i], accepted_tokens[i])` pairs and updates its dynamic shortlist history.
+    /// - For Gemma 4 Assistant (which mirrors target KV caches incrementally via `push_kv_range`
+    ///   / `sync_kv_from_views`), this validates dimensions and is otherwise a no-op.
+    fn commit(&mut self, accepted_tokens: &[u32], real_hiddens: &[f32]) -> Result<(), String>;
+
+    /// Reset all drafter state (KV cache / KV mirror / history) for a new conversation.
+    fn reset(&mut self);
+
+    /// Roll back internal drafter KV/position state to `pos` (must be `<= current_pos`).
+    fn rollback(&mut self, pos: usize);
+}
+
 /// Naming convention detected for a model's native MTP head tensors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MtpNamingScheme {

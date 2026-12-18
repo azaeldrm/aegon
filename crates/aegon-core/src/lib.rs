@@ -8,6 +8,7 @@ pub mod kv_cache;
 pub mod moe_cache;
 pub mod moe_prefetch;
 pub mod mtp;
+pub mod mtp_weights;
 pub mod pack;
 pub mod quant;
 pub mod sampler;

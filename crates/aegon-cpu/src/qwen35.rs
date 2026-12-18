@@ -8,6 +8,7 @@ use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState as HandoffLayerState, RecurrentLayerState,
     f32_to_f16_fast,
 };
+use aegon_core::mtp::KvCacheView;
 use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -211,6 +212,49 @@ impl Qwen35CpuModel {
             inv_freq,
         })
     }
+
+    /// Look up an unscaled target token embedding from `token_embd.weight`.
+    pub fn embed_token(&self, token_id: u32, out: &mut [f32]) -> Result<(), String> {
+        let hs = self.cfg.hidden_size;
+        if out.len() != hs {
+            return Err(format!(
+                "embed_token: out len {} != hidden_size {hs}",
+                out.len()
+            ));
+        }
+        self.weights
+            .lookup_row_f32("token_embd.weight", token_id as usize, out)
+    }
+
+    /// Project a normalized hidden state `[hidden_size]` through the target's (tied) LM head.
+    pub fn lm_head_logits(
+        &self,
+        pool: &CpuPool,
+        hidden: &[f32],
+        out_logits: &mut [f32],
+    ) -> Result<(), String> {
+        let hs = self.cfg.hidden_size;
+        if hidden.len() != hs {
+            return Err(format!(
+                "lm_head_logits: hidden len {} != hidden_size {hs}",
+                hidden.len()
+            ));
+        }
+        if out_logits.len() != self.cfg.vocab_size {
+            return Err(format!(
+                "lm_head_logits: out len {} != vocab_size {}",
+                out_logits.len(),
+                self.cfg.vocab_size
+            ));
+        }
+        let mut act_q = vec![0i8; hs];
+        let mut act_sc = vec![0.0f32; hs / 32];
+        let mut act_sum = vec![0i32; hs / 32];
+        quantize_act_q8_g32(hidden, &mut act_q, &mut act_sc, &mut act_sum);
+        let lm_v = self.weights.matrix(&self.lm_head_name)?;
+        gemv_view_pool(pool, lm_v, hidden, &act_q, &act_sc, &act_sum, out_logits);
+        Ok(())
+    }
 }
 
 struct DeltaNetState {
@@ -344,6 +388,95 @@ impl Qwen35CpuSession {
                 dn.s_mat.fill(0.0);
             }
         }
+    }
+
+    /// Roll back `self.pos` to `new_pos` (must be `<= self.pos`).
+    /// Note: Full-attention KV entries past `new_pos` are logically discarded; DeltaNet recurrent
+    /// states are not snapshot-restored by this helper.
+    pub fn rollback_pos(&mut self, new_pos: usize) {
+        assert!(
+            new_pos <= self.pos,
+            "rollback_pos({new_pos}) > current pos ({})",
+            self.pos
+        );
+        self.pos = new_pos;
+        self.logits_valid = false;
+    }
+
+    /// Post-`output_norm` hidden state from the most recent `forward_token(_, true)`.
+    pub fn last_hidden(&self) -> &[f32] {
+        &self.norm_buf
+    }
+
+    /// Pre-`output_norm` hidden state from the most recent `forward_token`.
+    pub fn last_hidden_pre_norm(&self) -> &[f32] {
+        &self.h
+    }
+
+    /// Compute and copy the post-`output_norm` hidden state of the most recent `forward_token`
+    /// into `out` (works even when `compute_logits == false`, e.g. during prompt prefill).
+    pub fn copy_last_hidden(&self, out: &mut [f32]) {
+        rmsnorm(
+            &self.h,
+            &self.model.final_norm,
+            self.model.cfg.rms_norm_eps,
+            out,
+        );
+    }
+
+    /// Read-only view of a full-attention layer's KV cache (`None` for DeltaNet layers).
+    pub fn kv_layer_view(&self, layer_idx: usize) -> Option<KvCacheView<'_>> {
+        match self.states.get(layer_idx)? {
+            LayerState::FullAttn(kv) => Some(KvCacheView {
+                is_sliding: false,
+                capacity: self.max_ctx,
+                kv_len: self.pos,
+                n_kv_heads: self.model.cfg.num_key_value_heads,
+                head_dim: self.model.cfg.head_dim,
+                k: &kv.k,
+                v: &kv.v,
+            }),
+            LayerState::DeltaNet(_) => None,
+        }
+    }
+
+    /// Project a normalized hidden state through the target's tied LM head using this session's thread pool.
+    pub fn compute_lm_head(
+        &mut self,
+        hidden: &[f32],
+        out_logits: &mut [f32],
+    ) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        if hidden.len() != hs {
+            return Err(format!(
+                "compute_lm_head: hidden len {} != hidden_size {hs}",
+                hidden.len()
+            ));
+        }
+        if out_logits.len() != self.model.cfg.vocab_size {
+            return Err(format!(
+                "compute_lm_head: out len {} != vocab_size {}",
+                out_logits.len(),
+                self.model.cfg.vocab_size
+            ));
+        }
+        quantize_act_q8_g32(
+            hidden,
+            &mut self.act_q[..hs],
+            &mut self.act_sc[..hs / 32],
+            &mut self.act_sum[..hs / 32],
+        );
+        let lm_v = self.model.weights.matrix(&self.model.lm_head_name)?;
+        gemv_view_pool(
+            &self.pool,
+            lm_v,
+            hidden,
+            &self.act_q[..hs],
+            &self.act_sc[..hs / 32],
+            &self.act_sum[..hs / 32],
+            out_logits,
+        );
+        Ok(())
     }
 
     fn quantize_act(&mut self, x: &[f32]) {

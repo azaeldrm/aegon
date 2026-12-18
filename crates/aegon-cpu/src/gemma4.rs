@@ -7,6 +7,7 @@ use aegon_core::config::{Gemma4Config, LayerType};
 use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState, f32_to_f16_fast,
 };
+use aegon_core::mtp::KvCacheView;
 use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -201,6 +202,39 @@ impl Gemma4CpuModel {
             inv_freq_full,
         })
     }
+
+    /// Look up the target token embedding scaled by `sqrt(hidden_size)`, matching Gemma 4's input scaling.
+    pub fn embed_token_scaled(&self, token_id: u32, out: &mut [f32]) -> Result<(), String> {
+        let hs = self.cfg.hidden_size;
+        if out.len() != hs {
+            return Err(format!(
+                "embed_token_scaled: out len {} != hidden_size {hs}",
+                out.len()
+            ));
+        }
+        self.weights.lookup_row_f32("embed", token_id as usize, out)?;
+        let scale = (hs as f32).sqrt();
+        for v in out.iter_mut() {
+            *v *= scale;
+        }
+        Ok(())
+    }
+
+    /// Index of the last non-shared sliding-attention KV owner layer.
+    pub fn last_sliding_kv_layer(&self) -> Option<usize> {
+        let first_shared = self.cfg.first_kv_shared_layer();
+        (0..first_shared)
+            .rev()
+            .find(|&l| self.cfg.layer_types[l] == LayerType::Sliding)
+    }
+
+    /// Index of the last non-shared full-attention KV owner layer.
+    pub fn last_full_kv_layer(&self) -> Option<usize> {
+        let first_shared = self.cfg.first_kv_shared_layer();
+        (0..first_shared)
+            .rev()
+            .find(|&l| self.cfg.layer_types[l] == LayerType::Full)
+    }
 }
 
 /// Per-layer KV cache (only allocated for the non-shared producer layers `0..first_kv_shared_layer`).
@@ -344,6 +378,59 @@ impl Gemma4CpuSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+    }
+
+    /// Roll back the session position to `new_pos` (must be `<= self.pos`).
+    /// For sliding-window layers, positions evicted past `sliding_window` cannot be recovered.
+    pub fn rollback_pos(&mut self, new_pos: usize) {
+        assert!(
+            new_pos <= self.pos,
+            "rollback_pos({new_pos}) > current pos ({})",
+            self.pos
+        );
+        self.pos = new_pos;
+    }
+
+    /// Post-`final_norm` hidden state from the most recent `forward_token(_, true)`.
+    pub fn last_hidden(&self) -> &[f32] {
+        &self.norm_buf
+    }
+
+    /// Pre-`final_norm` hidden state from the most recent `forward_token`.
+    pub fn last_hidden_pre_norm(&self) -> &[f32] {
+        &self.h
+    }
+
+    /// Read-only view of a KV-owner layer's cache (`layer_idx < first_kv_shared_layer`).
+    pub fn kv_layer_view(&self, layer_idx: usize) -> Option<KvCacheView<'_>> {
+        let kv = self.kv_caches.get(layer_idx)?;
+        Some(KvCacheView {
+            is_sliding: kv.is_sliding,
+            capacity: kv.capacity,
+            kv_len: self.pos,
+            n_kv_heads: kv.n_kv_heads,
+            head_dim: kv.head_dim,
+            k: &kv.k,
+            v: &kv.v,
+        })
+    }
+
+    /// Read-only views of the target's last non-shared `(sliding_kv, full_kv)` caches,
+    /// used by the Gemma 4 Assistant MTP drafter.
+    pub fn shared_kv_views(&self) -> Result<(KvCacheView<'_>, KvCacheView<'_>), String> {
+        let sl_idx = self
+            .model
+            .last_sliding_kv_layer()
+            .ok_or("target Gemma 4 model has no non-shared sliding KV layer")?;
+        let fl_idx = self
+            .model
+            .last_full_kv_layer()
+            .ok_or("target Gemma 4 model has no non-shared full KV layer")?;
+        let sl = self
+            .kv_layer_view(sl_idx)
+            .ok_or("missing sliding KV cache")?;
+        let fl = self.kv_layer_view(fl_idx).ok_or("missing full KV cache")?;
+        Ok((sl, fl))
     }
 
     /// Run one token at `self.pos`, advancing `self.pos += 1`.
