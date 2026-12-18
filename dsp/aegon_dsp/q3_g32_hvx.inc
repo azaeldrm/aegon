@@ -1514,7 +1514,7 @@ static void run_q3_gemm_batch_even_aligned(
     const uint8_t * __restrict hi1_all,
     const uint16_t * __restrict sc_all,
     float * __restrict out,
-    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t cols, uint32_t batch
+    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t cols, uint32_t batch, uint32_t do_pf
 ) {
     uint32_t lo2_stride = cols >> 2;
     uint32_t hi1_stride = cols >> 3;
@@ -1529,7 +1529,7 @@ static void run_q3_gemm_batch_even_aligned(
     HVX_Vector v_zero = Q6_V_vzero();
 
     uint32_t pf_rows = (lo2_stride <= 1024u) ? 8u : 4u;
-    if (r0 < r1) {
+    if (do_pf && r0 < r1) {
         uint32_t warm = (r1 - r0) < pf_rows ? (r1 - r0) : pf_rows;
         l2fetch_1d(lo2_all + (size_t)r0 * lo2_stride, warm * lo2_stride);
         l2fetch_1d(hi1_all + (size_t)r0 * hi1_stride, warm * hi1_stride);
@@ -1537,7 +1537,7 @@ static void run_q3_gemm_batch_even_aligned(
     }
 
     for (uint32_t r = r0; r < r1; r++) {
-        if (((r - r0) & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
+        if (do_pf && ((r - r0) & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
             uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
             l2fetch_1d(lo2_all + (size_t)(r + pf_rows) * lo2_stride, pf * lo2_stride);
             l2fetch_1d(hi1_all + (size_t)(r + pf_rows) * hi1_stride, pf * hi1_stride);
@@ -1631,7 +1631,7 @@ static void run_q3_gemm_batch_2row_odd_paired(
     const uint8_t * __restrict hi1_all,
     const uint16_t * __restrict sc_all,
     float * __restrict out,
-    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask
+    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask, uint32_t do_pf
 ) {
     uint32_t lo2_stride = cols >> 2;
     uint32_t hi1_stride = cols >> 3;
@@ -1650,7 +1650,7 @@ static void run_q3_gemm_batch_2row_odd_paired(
     HVX_Vector v_zero = Q6_V_vzero();
 
     uint32_t pf_rows = 8u;
-    if (r0 < r1) {
+    if (do_pf && r0 < r1) {
         uint32_t warm = (r1 - r0) < pf_rows ? (r1 - r0) : pf_rows;
         l2fetch_1d(lo2_all  + (size_t)r0 * lo2_stride,   warm * lo2_stride);
         l2fetch_1d(hi1_all  + (size_t)r0 * hi1_stride,   warm * hi1_stride);
@@ -1658,7 +1658,7 @@ static void run_q3_gemm_batch_2row_odd_paired(
     }
 
     for (uint32_t r = r0; r + 1u < r1; r += 2u) {
-        if (((r - r0) & 7u) == 0u && r + 8u < r1) {
+        if (do_pf && ((r - r0) & 7u) == 0u && r + 8u < r1) {
             uint32_t pf = (r1 - (r + 8u)) < 8u ? (r1 - (r + 8u)) : 8u;
             l2fetch_1d(lo2_all  + (size_t)(r + 8u) * lo2_stride,   pf * lo2_stride);
             l2fetch_1d(hi1_all  + (size_t)(r + 8u) * hi1_stride,   pf * hi1_stride);
@@ -1915,7 +1915,7 @@ static void run_q3_gemm_batch_even_rem2(
     const uint8_t * __restrict hi1_all,
     const uint16_t * __restrict sc_all,
     float * __restrict out,
-    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask
+    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask, uint32_t do_pf
 ) {
     uint32_t lo2_stride = cols >> 2;
     uint32_t hi1_stride = cols >> 3;
@@ -1931,7 +1931,7 @@ static void run_q3_gemm_batch_even_rem2(
     HVX_Vector v_zero = Q6_V_vzero();
 
     for (uint32_t r = r0; r < r1; r++) {
-        if (((r - r0) & 3u) == 0u && r + 4u < r1) {
+        if (do_pf && ((r - r0) & 3u) == 0u && r + 4u < r1) {
             uint32_t pf = (r1 - (r + 4u)) < 4u ? (r1 - (r + 4u)) : 4u;
             l2fetch_1d(lo2_all  + (size_t)(r + 4u) * lo2_stride,   pf * lo2_stride);
             l2fetch_1d(hi1_all  + (size_t)(r + 4u) * hi1_stride,   pf * hi1_stride);
@@ -2092,6 +2092,59 @@ static void run_q3_gemm_batch_row_safe(
     }
 }
 
+// Core batched Q3_G32 GEMM range runner (shared by DDR l2fetch path and VTCM UDMA tiles).
+// Requires `r0` to be EVEN when `rem == 1 || rem == 3` so `hi1_all + r0*hi1_stride` is 128B aligned.
+__attribute__((noinline))
+static void run_q3_gemm_batch_range_core(
+    const uint8_t * __restrict lo2_all,
+    const uint8_t * __restrict hi1_all,
+    const uint16_t * __restrict sc_all,
+    float * __restrict out,
+    uint32_t out_stride, uint32_t r0, uint32_t r1, uint32_t r1_fast,
+    uint32_t cols, uint32_t batch, uint64_t * __restrict pad64, uint32_t do_pf
+) {
+    uint32_t lo2_stride = cols >> 2;
+    uint32_t hi1_stride = cols >> 3;
+    uint32_t n_groups = cols >> 5;
+    uint32_t n_hvx = cols >> 9;
+    uint32_t rem = n_hvx & 3u;
+
+    if (rem == 0u) {
+        run_q3_gemm_batch_even_aligned(lo2_all, hi1_all, sc_all, out, out_stride, r0, r1, cols, batch, do_pf);
+        return;
+    }
+
+    HVX_Vector v_tail_mask = hvx_make_tail_mask_q3(rem, pad64);
+
+    if (rem == 2u) {
+        if (r1_fast > r0) {
+            run_q3_gemm_batch_even_rem2(lo2_all, hi1_all, sc_all, out, out_stride, r0, r1_fast, cols, batch, v_tail_mask, do_pf);
+        }
+        for (uint32_t r = r1_fast; r < r1; r++) {
+            run_q3_gemm_batch_row_safe(
+                lo2_all + (size_t)r * lo2_stride,
+                hi1_all + (size_t)r * hi1_stride,
+                sc_all  + (size_t)r * n_groups,
+                out, out_stride, r, cols, batch, pad64
+            );
+        }
+    } else {
+        uint32_t r1_even = r1_fast & ~1u;
+        if (r1_even < r0) r1_even = r0;
+        if (r1_even > r0) {
+            run_q3_gemm_batch_2row_odd_paired(lo2_all, hi1_all, sc_all, out, out_stride, r0, r1_even, cols, batch, v_tail_mask, do_pf);
+        }
+        for (uint32_t r = r1_even; r < r1; r++) {
+            run_q3_gemm_batch_row_safe(
+                lo2_all + (size_t)r * lo2_stride,
+                hi1_all + (size_t)r * hi1_stride,
+                sc_all  + (size_t)r * n_groups,
+                out, out_stride, r, cols, batch, pad64
+            );
+        }
+    }
+}
+
 __attribute__((noinline))
 static void run_q3_gemm_batch_slice(uint32_t tid) {
     const q3_gemm_batch_job_t *jb = &g_ctx.q3_gemm_b_job;
@@ -2108,55 +2161,147 @@ static void run_q3_gemm_batch_slice(uint32_t tid) {
     if (tid + 1u == nt || r1 > rows) r1 = rows;
     if (r0 >= rows) return;
 
-    uint32_t lo2_stride = cols >> 2;
-    uint32_t hi1_stride = cols >> 3;
     uint32_t n_groups = cols >> 5;
     uint32_t sc_row_bytes = n_groups << 1;
-    uint32_t n_hvx = cols >> 9;
-    uint32_t rem = n_hvx & 3u;
+    uint32_t rem = (cols >> 9) & 3u;
     uint64_t *pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
 
-    if (rem == 0u) {
-        run_q3_gemm_batch_even_aligned(jb->lo2_all, jb->hi1_all, jb->sc_all, jb->out, rows, r0, r1, cols, batch);
-        return;
-    }
-
-    HVX_Vector v_tail_mask = hvx_make_tail_mask_q3(rem, pad64);
-
     uint32_t r1_fast = r1;
-    if (r1_fast == rows) {
+    if (rem != 0u && r1_fast == rows) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
     }
 
-    if (rem == 2u) {
-        if (r1_fast > r0) {
-            run_q3_gemm_batch_even_rem2(jb->lo2_all, jb->hi1_all, jb->sc_all, jb->out, rows, r0, r1_fast, cols, batch, v_tail_mask);
-        }
-        for (uint32_t r = r1_fast; r < r1; r++) {
-            run_q3_gemm_batch_row_safe(
-                jb->lo2_all + (size_t)r * lo2_stride,
-                jb->hi1_all + (size_t)r * hi1_stride,
-                jb->sc_all  + (size_t)r * n_groups,
-                jb->out, rows, r, cols, batch, pad64
-            );
-        }
-    } else {
-        uint32_t r1_even = r1_fast & ~1u;
-        if (r1_even < r0) r1_even = r0;
-        if (r1_even > r0) {
-            run_q3_gemm_batch_2row_odd_paired(jb->lo2_all, jb->hi1_all, jb->sc_all, jb->out, rows, r0, r1_even, cols, batch, v_tail_mask);
-        }
-        for (uint32_t r = r1_even; r < r1; r++) {
-            run_q3_gemm_batch_row_safe(
-                jb->lo2_all + (size_t)r * lo2_stride,
-                jb->hi1_all + (size_t)r * hi1_stride,
-                jb->sc_all  + (size_t)r * n_groups,
-                jb->out, rows, r, cols, batch, pad64
-            );
-        }
+    run_q3_gemm_batch_range_core(
+        jb->lo2_all, jb->hi1_all, jb->sc_all, jb->out, rows, r0, r1, r1_fast, cols, batch, pad64, 1u
+    );
+}
+
+// Hardware User DMA (hvx_udma.inc) double-buffered LPDDR5X -> 8 MB VTCM Batched Q3_G32 GEMM (SpecVerify B=2..4+!).
+// Per-thread 128 KB VTCM slot layout:
+//   [0  .. 64 KB) : lo2 (128B aligned)
+//   [64 .. 96 KB) : hi1 (128B aligned, r_cur always EVEN!)
+//   [96 ..128 KB) : sc  (128B aligned, >= 1024 B safe tail padding in VTCM)
+__attribute__((noinline))
+static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
+    const q3_gemm_batch_job_t *jb = &g_ctx.q3_gemm_b_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = jb->rows;
+    uint32_t cols = jb->cols;
+    uint32_t batch = jb->batch;
+
+    // Pair-aligned row partitioning so every thread's r0 is EVEN!
+    uint32_t pairs = rows >> 1;
+    uint32_t chunk_p = (pairs + nt - 1u) / nt;
+    uint32_t r0 = (tid * chunk_p) << 1;
+    uint32_t r1 = ((tid + 1u) * chunk_p) << 1;
+    if (tid + 1u == nt || r1 > rows) r1 = rows;
+    if (r0 >= rows) return;
+
+    uint32_t lo2_stride   = cols >> 2;
+    uint32_t hi1_stride   = cols >> 3;
+    uint32_t n_groups     = cols >> 5;
+    uint32_t sc_row_bytes = n_groups << 1;
+
+    uint32_t max_lo2_rows = (64u * 1024u) / lo2_stride;
+    uint32_t max_hi1_rows = (32u * 1024u) / hi1_stride;
+    uint32_t max_sc_rows  = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    uint32_t tile_rows = max_lo2_rows < max_hi1_rows ? max_lo2_rows : max_hi1_rows;
+    if (max_sc_rows < tile_rows) tile_rows = max_sc_rows;
+    if (tile_rows > 64u) tile_rows = 64u;
+    tile_rows &= ~1u; // Keep tile_rows even so every tile's r_cur is even!
+
+    if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
+        || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
+        || (cols & 511u) != 0u
+        || tile_rows < 2u) {
+        __atomic_fetch_or(&g_ctx.q3_gemm_b_job.udma_flags, UDMA_STAT_FLAG_FALLBACK, __ATOMIC_RELAXED);
+        run_q3_gemm_batch_slice(tid);
+        return;
     }
+
+    uint64_t *pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
+    uint8_t *slot_buf[2];
+    slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+    udma_desc_slot_t *desc_bank[2];
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
+
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(jb->udma_mode);
+    uint32_t dm_st = 0u;
+    uint32_t sw_flags = UDMA_STAT_FLAG_USED;
+
+    // Kick off first tile into slot 0 (3 chained 1D descriptors: lo2 -> hi1 -> sc)
+    uint32_t cur = 0u;
+    uint32_t r_cur = r0;
+    uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
+    {
+        udma_desc_1d_t *d_lo = &desc_bank[0][0].d1;
+        udma_desc_1d_t *d_hi = &desc_bank[0][1].d1;
+        udma_desc_1d_t *d_sc = &desc_bank[0][2].d1;
+        udma_build_1d(d_lo, d_hi, jb->lo2_all + (size_t)r_cur * lo2_stride, slot_buf[0] + 0u,          take_cur * lo2_stride,   ctrl_flags);
+        udma_build_1d(d_hi, d_sc, jb->hi1_all + (size_t)r_cur * hi1_stride, slot_buf[0] + 64u * 1024u, take_cur * hi1_stride,   ctrl_flags);
+        udma_build_1d(d_sc, NULL, jb->sc_all  + (size_t)r_cur * n_groups,   slot_buf[0] + 96u * 1024u, take_cur * sc_row_bytes, ctrl_flags);
+        udma_desc_publish(d_lo);
+        udma_desc_publish(d_hi);
+        udma_desc_publish(d_sc);
+        udma_start(d_lo);
+    }
+
+    while (r_cur < r1) {
+        uint32_t dm_raw = 0u;
+        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+        dm_st |= dm_raw;
+        if (rc != UDMA_OK) {
+            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            uint32_t r1_fast_fb = r1;
+            if (((cols >> 9) & 3u) != 0u && r1_fast_fb == rows) {
+                uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
+                uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
+                if (r1_fast_fb > limit) r1_fast_fb = (limit > r_cur) ? limit : r_cur;
+            }
+            run_q3_gemm_batch_range_core(
+                jb->lo2_all, jb->hi1_all, jb->sc_all, jb->out, rows, r_cur, r1, r1_fast_fb,
+                cols, batch, pad64, 1u
+            );
+            break;
+        }
+
+        uint32_t r_next = r_cur + take_cur;
+        uint32_t take_next = 0u;
+        uint32_t nxt = cur ^ 1u;
+        if (r_next < r1) {
+            take_next = (r1 - r_next) < tile_rows ? (r1 - r_next) : tile_rows;
+            udma_desc_1d_t *d_lo = &desc_bank[nxt][0].d1;
+            udma_desc_1d_t *d_hi = &desc_bank[nxt][1].d1;
+            udma_desc_1d_t *d_sc = &desc_bank[nxt][2].d1;
+            udma_build_1d(d_lo, d_hi, jb->lo2_all + (size_t)r_next * lo2_stride, slot_buf[nxt] + 0u,          take_next * lo2_stride,   ctrl_flags);
+            udma_build_1d(d_hi, d_sc, jb->hi1_all + (size_t)r_next * hi1_stride, slot_buf[nxt] + 64u * 1024u, take_next * hi1_stride,   ctrl_flags);
+            udma_build_1d(d_sc, NULL, jb->sc_all  + (size_t)r_next * n_groups,   slot_buf[nxt] + 96u * 1024u, take_next * sc_row_bytes, ctrl_flags);
+            udma_desc_publish(d_lo);
+            udma_desc_publish(d_hi);
+            udma_desc_publish(d_sc);
+            udma_start(d_lo);
+        }
+
+        run_q3_gemm_batch_range_core(
+            slot_buf[cur] + 0u,
+            slot_buf[cur] + 64u * 1024u,
+            (const uint16_t *)(slot_buf[cur] + 96u * 1024u),
+            jb->out + r_cur, rows, 0u, take_cur, take_cur,
+            cols, batch, pad64, 0u
+        );
+
+        r_cur = r_next;
+        take_cur = take_next;
+        cur = nxt;
+    }
+
+    __atomic_fetch_or(&g_ctx.q3_gemm_b_job.udma_status, dm_st, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&g_ctx.q3_gemm_b_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
 // 4-thread pure-HVX batched Q3_G32 quantization (with optional SiLU/GeLU + FWHT fusion) into VTCM xb_q3_vtcm!

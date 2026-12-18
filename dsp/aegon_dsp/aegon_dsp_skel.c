@@ -602,6 +602,8 @@ _Static_assert(VTCM_TOTAL_USED_BYTES <= (4u * 1024u * 1024u),                  "
 #define JOB_KIND_SWIGLU_MULTI            62u
 #define JOB_KIND_GEGLU_MULTI             63u
 #define JOB_KIND_Q2G64_EXPERTS           64u
+#define JOB_KIND_Q4_GEMM_B_UDMA          65u
+#define JOB_KIND_Q3_GEMM_B_UDMA          66u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -719,6 +721,9 @@ typedef struct {
     uint32_t cols;
     uint32_t batch;
     float *out;
+    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    volatile uint32_t udma_status;
+    volatile uint32_t udma_flags;
 } q3_gemm_batch_job_t;
 
 typedef struct {
@@ -809,8 +814,11 @@ typedef struct {
     const uint16_t *sc_all;
     uint32_t rows;
     uint32_t cols;
-    uint32_t batch;          // 1..4 tokens processed in parallel per weight-row stream!
+    uint32_t batch;          // 1..32 tokens processed in parallel per weight-row stream!
     float *out;              // [batch * rows]
+    uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
+    volatile uint32_t udma_status;
+    volatile uint32_t udma_flags;
 } q4_gemm_batch_job_t;
 
 typedef struct {
@@ -5954,7 +5962,7 @@ static __attribute__((always_inline)) inline void hvx_accum_tail6_2x4(
 __attribute__((noinline))
 static void run_q4_gemm_batch_2x4_blk64(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
-    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t n_blk64, uint32_t batch4, uint32_t tid
+    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t n_blk64, uint32_t batch4, uint32_t tid, uint32_t do_pf
 ) {
     if (batch4 == 0u) return;
     uint32_t n_tiles = batch4 >> 2;
@@ -5969,20 +5977,22 @@ static void run_q4_gemm_batch_2x4_blk64(
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
 
-    if (r0 < r1) {
+    if (do_pf && r0 < r1) {
         uint32_t warm = (r1 - r0) < pf_rows ? (r1 - r0) : pf_rows;
         l2fetch_1d(qs_all + (size_t)r0 * q_stride, warm * q_stride);
     }
 
     uint32_t r = r0;
     for (; r + 2u <= r1; r += 2u) {
-        uint32_t dr = r - r0;
-        if ((dr & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
-            uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
-            l2fetch_1d(qs_all + (size_t)(r + pf_rows) * q_stride, pf * q_stride);
-        } else if ((dr & (pf_rows - 1u)) == (pf_rows - 2u) && r + 2u < r1) {
-            uint32_t pf = (r1 - (r + 2u)) < pf_rows ? (r1 - (r + 2u)) : pf_rows;
-            l2fetch_1d(sc_all + (size_t)(r + 2u) * n_groups, pf * (n_groups << 1));
+        if (do_pf) {
+            uint32_t dr = r - r0;
+            if ((dr & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
+                uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
+                l2fetch_1d(qs_all + (size_t)(r + pf_rows) * q_stride, pf * q_stride);
+            } else if ((dr & (pf_rows - 1u)) == (pf_rows - 2u) && r + 2u < r1) {
+                uint32_t pf = (r1 - (r + 2u)) < pf_rows ? (r1 - (r + 2u)) : pf_rows;
+                l2fetch_1d(sc_all + (size_t)(r + 2u) * n_groups, pf * (n_groups << 1));
+            }
         }
         const HVX_Vector *qv0 = (const HVX_Vector *)(qs_all + (size_t)r * q_stride);
         const HVX_Vector *qv1 = qv0 + q_vecs;
@@ -6072,7 +6082,7 @@ static void run_q4_gemm_batch_2x4_blk64(
 __attribute__((noinline))
 static void run_q4_gemm_batch_2x4_blk64_rem(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
-    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t n_blk64, uint32_t t0, uint32_t rem
+    uint32_t rows, uint32_t r0, uint32_t r1, uint32_t n_blk64, uint32_t t0, uint32_t rem, uint32_t do_pf
 ) {
     uint32_t q_stride = n_blk64 << 10;
     uint32_t n_groups = n_blk64 << 6;
@@ -6082,20 +6092,22 @@ static void run_q4_gemm_batch_2x4_blk64_rem(
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
 
-    if (r0 < r1) {
+    if (do_pf && r0 < r1) {
         uint32_t warm = (r1 - r0) < pf_rows ? (r1 - r0) : pf_rows;
         l2fetch_1d(qs_all + (size_t)r0 * q_stride, warm * q_stride);
     }
 
     uint32_t r = r0;
     for (; r + 2u <= r1; r += 2u) {
-        uint32_t dr = r - r0;
-        if ((dr & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
-            uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
-            l2fetch_1d(qs_all + (size_t)(r + pf_rows) * q_stride, pf * q_stride);
-        } else if ((dr & (pf_rows - 1u)) == (pf_rows - 2u) && r + 2u < r1) {
-            uint32_t pf = (r1 - (r + 2u)) < pf_rows ? (r1 - (r + 2u)) : pf_rows;
-            l2fetch_1d(sc_all + (size_t)(r + 2u) * n_groups, pf * (n_groups << 1));
+        if (do_pf) {
+            uint32_t dr = r - r0;
+            if ((dr & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
+                uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
+                l2fetch_1d(qs_all + (size_t)(r + pf_rows) * q_stride, pf * q_stride);
+            } else if ((dr & (pf_rows - 1u)) == (pf_rows - 2u) && r + 2u < r1) {
+                uint32_t pf = (r1 - (r + 2u)) < pf_rows ? (r1 - (r + 2u)) : pf_rows;
+                l2fetch_1d(sc_all + (size_t)(r + 2u) * n_groups, pf * (n_groups << 1));
+            }
         }
         const HVX_Vector *qv0_s = (const HVX_Vector *)(qs_all + (size_t)r * q_stride);
         const HVX_Vector *qv1_s = qv0_s + q_vecs;
@@ -6171,7 +6183,7 @@ static void run_q4_gemm_batch_2x4_blk64_rem(
 __attribute__((noinline))
 static void run_q4_gemm_batch_2x4_1536(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
-    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t batch4, HVX_Vector v_tail_mask, uint32_t tid
+    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t batch4, HVX_Vector v_tail_mask, uint32_t tid, uint32_t do_pf
 ) {
     if (batch4 == 0u) return;
     uint32_t n_tiles = batch4 >> 2;
@@ -6182,20 +6194,22 @@ static void run_q4_gemm_batch_2x4_1536(
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
 
-    if (r0 < r1_fast) {
+    if (do_pf && r0 < r1_fast) {
         uint32_t warm = (r1_fast - r0) < 8u ? (r1_fast - r0) : 8u;
         l2fetch_1d(qs_all + (size_t)r0 * 768u, warm * 768u);
     }
 
     uint32_t r = r0;
     for (; r + 2u <= r1_fast; r += 2u) {
-        uint32_t dr = r - r0;
-        if ((dr & 7u) == 0u && r + 8u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
-            l2fetch_1d(qs_all + (size_t)(r + 8u) * 768u, pf * 768u);
-        } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
-            l2fetch_1d(sc_all + (size_t)(r + 2u) * 48u, pf * 96u);
+        if (do_pf) {
+            uint32_t dr = r - r0;
+            if ((dr & 7u) == 0u && r + 8u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
+                l2fetch_1d(qs_all + (size_t)(r + 8u) * 768u, pf * 768u);
+            } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
+                l2fetch_1d(sc_all + (size_t)(r + 2u) * 48u, pf * 96u);
+            }
         }
         const HVX_Vector *qv0 = (const HVX_Vector *)(qs_all + (size_t)r * 768u);
         const HVX_Vector *qv1 = qv0 + 6;
@@ -6271,26 +6285,28 @@ static void run_q4_gemm_batch_2x4_1536(
 __attribute__((noinline))
 static void run_q4_gemm_batch_2x4_1536_rem(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
-    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t t0, uint32_t rem, HVX_Vector v_tail_mask
+    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t t0, uint32_t rem, HVX_Vector v_tail_mask, uint32_t do_pf
 ) {
     const int8_t *xb_base = g_ctx.xb_lohi_vtcm;
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
 
-    if (r0 < r1_fast) {
+    if (do_pf && r0 < r1_fast) {
         uint32_t warm = (r1_fast - r0) < 8u ? (r1_fast - r0) : 8u;
         l2fetch_1d(qs_all + (size_t)r0 * 768u, warm * 768u);
     }
 
     uint32_t r = r0;
     for (; r + 2u <= r1_fast; r += 2u) {
-        uint32_t dr = r - r0;
-        if ((dr & 7u) == 0u && r + 8u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
-            l2fetch_1d(qs_all + (size_t)(r + 8u) * 768u, pf * 768u);
-        } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
-            l2fetch_1d(sc_all + (size_t)(r + 2u) * 48u, pf * 96u);
+        if (do_pf) {
+            uint32_t dr = r - r0;
+            if ((dr & 7u) == 0u && r + 8u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
+                l2fetch_1d(qs_all + (size_t)(r + 8u) * 768u, pf * 768u);
+            } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
+                l2fetch_1d(sc_all + (size_t)(r + 2u) * 48u, pf * 96u);
+            }
         }
         const HVX_Vector *qv0_s = (const HVX_Vector *)(qs_all + (size_t)r * 768u);
         const HVX_Vector *qv1_s = qv0_s + 6;
@@ -6350,7 +6366,7 @@ static void run_q4_gemm_batch_2x4_1536_rem(
 __attribute__((noinline))
 static void run_q4_gemm_batch_2x4_2560(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
-    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t batch4, HVX_Vector v_tail_mask, uint32_t tid
+    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t batch4, HVX_Vector v_tail_mask, uint32_t tid, uint32_t do_pf
 ) {
     if (batch4 == 0u) return;
     uint32_t n_tiles = batch4 >> 2;
@@ -6361,20 +6377,22 @@ static void run_q4_gemm_batch_2x4_2560(
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
 
-    if (r0 < r1_fast) {
+    if (do_pf && r0 < r1_fast) {
         uint32_t warm = (r1_fast - r0) < 8u ? (r1_fast - r0) : 8u;
         l2fetch_1d(qs_all + (size_t)r0 * 1280u, warm * 1280u);
     }
 
     uint32_t r = r0;
     for (; r + 2u <= r1_fast; r += 2u) {
-        uint32_t dr = r - r0;
-        if ((dr & 7u) == 0u && r + 8u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
-            l2fetch_1d(qs_all + (size_t)(r + 8u) * 1280u, pf * 1280u);
-        } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
-            l2fetch_1d(sc_all + (size_t)(r + 2u) * 80u, pf * 160u);
+        if (do_pf) {
+            uint32_t dr = r - r0;
+            if ((dr & 7u) == 0u && r + 8u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
+                l2fetch_1d(qs_all + (size_t)(r + 8u) * 1280u, pf * 1280u);
+            } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
+                l2fetch_1d(sc_all + (size_t)(r + 2u) * 80u, pf * 160u);
+            }
         }
         const HVX_Vector *qv0 = (const HVX_Vector *)(qs_all + (size_t)r * 1280u);
         const HVX_Vector *qv1 = qv0 + 10;
@@ -6464,26 +6482,28 @@ static void run_q4_gemm_batch_2x4_2560(
 __attribute__((noinline))
 static void run_q4_gemm_batch_2x4_2560_rem(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
-    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t t0, uint32_t rem, HVX_Vector v_tail_mask
+    uint32_t rows, uint32_t r0, uint32_t r1_fast, uint32_t t0, uint32_t rem, HVX_Vector v_tail_mask, uint32_t do_pf
 ) {
     const int8_t *xb_base = g_ctx.xb_lohi_vtcm;
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
 
-    if (r0 < r1_fast) {
+    if (do_pf && r0 < r1_fast) {
         uint32_t warm = (r1_fast - r0) < 8u ? (r1_fast - r0) : 8u;
         l2fetch_1d(qs_all + (size_t)r0 * 1280u, warm * 1280u);
     }
 
     uint32_t r = r0;
     for (; r + 2u <= r1_fast; r += 2u) {
-        uint32_t dr = r - r0;
-        if ((dr & 7u) == 0u && r + 8u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
-            l2fetch_1d(qs_all + (size_t)(r + 8u) * 1280u, pf * 1280u);
-        } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
-            uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
-            l2fetch_1d(sc_all + (size_t)(r + 2u) * 80u, pf * 160u);
+        if (do_pf) {
+            uint32_t dr = r - r0;
+            if ((dr & 7u) == 0u && r + 8u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 8u)) < 8u ? (r1_fast - (r + 8u)) : 8u;
+                l2fetch_1d(qs_all + (size_t)(r + 8u) * 1280u, pf * 1280u);
+            } else if ((dr & 7u) == 6u && r + 2u < r1_fast) {
+                uint32_t pf = (r1_fast - (r + 2u)) < 8u ? (r1_fast - (r + 2u)) : 8u;
+                l2fetch_1d(sc_all + (size_t)(r + 2u) * 80u, pf * 160u);
+            }
         }
         const HVX_Vector *qv0_s = (const HVX_Vector *)(qs_all + (size_t)r * 1280u);
         const HVX_Vector *qv1_s = qv0_s + 10;
@@ -6606,46 +6626,26 @@ static HVX_Vector hvx_accum_tail_gen_interleaved(
     return acc_qf32;
 }
 
-// 4-HVX Batched Multi-Token Q4_G32 GEMM (2x4 peak-GOPS + bank-staggered VTCM + tid-staggered tiles!)
+// Core batched Q4_G32 GEMM range runner (shared by DDR l2fetch path and VTCM UDMA tiles).
+// `out` points to row 0 of the range (`jb->out` for DDR, `jb->out + r_cur` for a VTCM tile),
+// and `out_stride` is the full matrix `rows` so `out[t * out_stride + r]` writes exact token-major output.
 __attribute__((noinline))
-static void run_q4_gemm_batch_slice(uint32_t tid) {
-    const q4_gemm_batch_job_t *jb = &g_ctx.gemm_b_job;
-    uint32_t nt = g_ctx.n_threads;
-    uint32_t rows = jb->rows;
-    uint32_t cols = jb->cols;
-    uint32_t batch = jb->batch;
-    uint32_t chunk = (rows + nt - 1u) / nt;
-    uint32_t r0 = tid * chunk;
-    uint32_t r1 = r0 + chunk;
-    if (r0 >= rows) return;
-    if (r1 > rows) r1 = rows;
-
+static void run_q4_gemm_batch_range_core(
+    const uint8_t *qs_all, const uint16_t *sc_all, float *out,
+    uint32_t out_stride, uint32_t r0, uint32_t r1, uint32_t r1_fast,
+    uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask, uint64_t *sc_pad64,
+    uint32_t tid, uint32_t do_pf
+) {
     uint32_t q_stride = cols >> 1;
     uint32_t n_groups = cols >> 5;
     uint32_t n_hvx = cols >> 8;
     uint32_t n_blk64 = n_hvx >> 3;
     uint32_t rem_hvx = n_hvx & 7u;
     uint32_t rem_u64 = rem_hvx << 1;
-    uint64_t *sc_pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
     uint32_t pf_rows = (q_stride <= 2048u) ? 8u : 4u;
 
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
-
-    HVX_Vector v_tail_mask = v_zero;
-    if (rem_hvx > 0) {
-        *(HVX_Vector *)sc_pad64 = v_zero;
-        for (uint32_t k = 0; k < rem_u64; k++) sc_pad64[k] = ~0ULL;
-        v_tail_mask = *(const HVX_Vector *)sc_pad64;
-    }
-
-    uint32_t r1_fast = r1;
-    if (rem_hvx > 0 && r1_fast == rows) {
-        uint32_t row_sc_bytes = n_groups * 2u;
-        uint32_t tail_safe = (256u + row_sc_bytes - 1u) / row_sc_bytes;
-        uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
-        if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
-    }
 
     // Fast peak-GOPS 2x4 leaf dispatch for batch4 = batch & ~3u AND single-DRAM-pass 2x4_rem for rem = 2, 3!
     uint32_t batch4 = batch & ~3u;
@@ -6654,32 +6654,32 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
     uint32_t r_done_b4 = r0;
     if (rem_hvx == 0u) {
         if (batch4 > 0u) {
-            run_q4_gemm_batch_2x4_blk64(jb->qs_all, jb->sc_all, jb->out, rows, r0, r1, n_blk64, batch4, tid);
+            run_q4_gemm_batch_2x4_blk64(qs_all, sc_all, out, out_stride, r0, r1, n_blk64, batch4, tid, do_pf);
             r_done_b4 = r1;
         }
         if (rem >= 2u) {
-            run_q4_gemm_batch_2x4_blk64_rem(jb->qs_all, jb->sc_all, jb->out, rows, r0, r1, n_blk64, batch4, rem);
+            run_q4_gemm_batch_2x4_blk64_rem(qs_all, sc_all, out, out_stride, r0, r1, n_blk64, batch4, rem, do_pf);
             return;
         }
         if (rem == 0u) return;
     } else if (cols == 1536u && r1_fast > r0) {
         if (batch4 > 0u) {
-            run_q4_gemm_batch_2x4_1536(jb->qs_all, jb->sc_all, jb->out, rows, r0, r1_fast, batch4, v_tail_mask, tid);
+            run_q4_gemm_batch_2x4_1536(qs_all, sc_all, out, out_stride, r0, r1_fast, batch4, v_tail_mask, tid, do_pf);
             r_done_b4 = r1_fast;
         }
         if (rem >= 2u) {
-            run_q4_gemm_batch_2x4_1536_rem(jb->qs_all, jb->sc_all, jb->out, rows, r0, r1_fast, batch4, rem, v_tail_mask);
+            run_q4_gemm_batch_2x4_1536_rem(qs_all, sc_all, out, out_stride, r0, r1_fast, batch4, rem, v_tail_mask, do_pf);
             r_start = r1_fast;
         } else if (rem == 0u) {
             r_start = r1_fast;
         }
     } else if (cols == 2560u && r1_fast > r0) {
         if (batch4 > 0u) {
-            run_q4_gemm_batch_2x4_2560(jb->qs_all, jb->sc_all, jb->out, rows, r0, r1_fast, batch4, v_tail_mask, tid);
+            run_q4_gemm_batch_2x4_2560(qs_all, sc_all, out, out_stride, r0, r1_fast, batch4, v_tail_mask, tid, do_pf);
             r_done_b4 = r1_fast;
         }
         if (rem >= 2u) {
-            run_q4_gemm_batch_2x4_2560_rem(jb->qs_all, jb->sc_all, jb->out, rows, r0, r1_fast, batch4, rem, v_tail_mask);
+            run_q4_gemm_batch_2x4_2560_rem(qs_all, sc_all, out, out_stride, r0, r1_fast, batch4, rem, v_tail_mask, do_pf);
             r_start = r1_fast;
         } else if (rem == 0u) {
             r_start = r1_fast;
@@ -6689,16 +6689,18 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
     const int8_t *xb_base = g_ctx.xb_lohi_vtcm;
 
     for (uint32_t r = r_start; r < r1; r++) {
-        uint32_t dr = r - r_start;
-        if ((dr & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
-            uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
-            l2fetch_1d(jb->qs_all + (size_t)(r + pf_rows) * q_stride, pf * q_stride);
-        } else if ((dr & (pf_rows - 1u)) == (pf_rows - 1u) && r + 1u < r1) {
-            uint32_t pf = (r1 - (r + 1u)) < pf_rows ? (r1 - (r + 1u)) : pf_rows;
-            l2fetch_1d(jb->sc_all + (size_t)(r + 1u) * n_groups, pf * (n_groups << 1));
+        if (do_pf) {
+            uint32_t dr = r - r_start;
+            if ((dr & (pf_rows - 1u)) == 0u && r + pf_rows < r1) {
+                uint32_t pf = (r1 - (r + pf_rows)) < pf_rows ? (r1 - (r + pf_rows)) : pf_rows;
+                l2fetch_1d(qs_all + (size_t)(r + pf_rows) * q_stride, pf * q_stride);
+            } else if ((dr & (pf_rows - 1u)) == (pf_rows - 1u) && r + 1u < r1) {
+                uint32_t pf = (r1 - (r + 1u)) < pf_rows ? (r1 - (r + 1u)) : pf_rows;
+                l2fetch_1d(sc_all + (size_t)(r + 1u) * n_groups, pf * (n_groups << 1));
+            }
         }
-        const HVX_Vector *qv = (const HVX_Vector *)(jb->qs_all + (size_t)r * q_stride);
-        const uint16_t *s_row = jb->sc_all + (size_t)r * n_groups;
+        const HVX_Vector *qv = (const HVX_Vector *)(qs_all + (size_t)r * q_stride);
+        const uint16_t *s_row = sc_all + (size_t)r * n_groups;
 
         HVX_Vector w_sc_tail = v_zero;
         if (rem_hvx > 0) {
@@ -6714,10 +6716,10 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
 
         uint32_t t0 = (r < r_done_b4) ? batch4 : 0u;
         for (; t0 + 2u <= batch; t0 += 4u) {
-            uint32_t rem = batch - t0;
+            uint32_t rem_t = batch - t0;
             uint32_t i1 = t0 + 1u;
-            uint32_t i2 = (rem >= 3u) ? (t0 + 2u) : t0;
-            uint32_t i3 = (rem >= 4u) ? (t0 + 3u) : t0;
+            uint32_t i2 = (rem_t >= 3u) ? (t0 + 2u) : t0;
+            uint32_t i3 = (rem_t >= 4u) ? (t0 + 3u) : t0;
             const HVX_Vector *xt0 = (const HVX_Vector *)(xb_base + (size_t)t0 * XB_LOHI_STRIDE_BYTES);
             const HVX_Vector *xt1 = (const HVX_Vector *)(xb_base + (size_t)i1 * XB_LOHI_STRIDE_BYTES);
             const HVX_Vector *xt2 = (const HVX_Vector *)(xb_base + (size_t)i2 * XB_LOHI_STRIDE_BYTES);
@@ -6791,7 +6793,7 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
                 a2 = hvx_accum_tail_gen_interleaved(a2, qv + b, w_sc_tail, rem_hvx, xt2 + xb, xs2[n_blk64 * 2], xs2[n_blk64 * 2 + 1], xc2[n_blk64], v_0f, v_zero);
                 a3 = hvx_accum_tail_gen_interleaved(a3, qv + b, w_sc_tail, rem_hvx, xt3 + xb, xs3[n_blk64 * 2], xs3[n_blk64 * 2 + 1], xc3[n_blk64], v_0f, v_zero);
             }
-            hvx_reduce4_qf32_store_rem(a0, a1, a2, a3, jb->out, rows, t0, r, rem);
+            hvx_reduce4_qf32_store_rem(a0, a1, a2, a3, out, out_stride, t0, r, rem_t);
         }
         if (t0 < batch) {
             uint32_t t = t0;
@@ -6807,9 +6809,169 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
                 uint32_t b = n_blk64 << 3, xb = n_blk64 << 4;
                 a = hvx_accum_tail_gen_interleaved(a, qv + b, w_sc_tail, rem_hvx, xt + xb, xs[n_blk64 * 2], xs[n_blk64 * 2 + 1], xc[n_blk64], v_0f, v_zero);
             }
-            jb->out[(size_t)t * rows + r] = hvx_reduce_qf32_scalar(a);
+            out[(size_t)t * out_stride + r] = hvx_reduce_qf32_scalar(a);
         }
     }
+}
+
+// 4-HVX Batched Multi-Token Q4_G32 GEMM (2x4 peak-GOPS + bank-staggered VTCM + tid-staggered tiles!)
+__attribute__((noinline))
+static void run_q4_gemm_batch_slice(uint32_t tid) {
+    const q4_gemm_batch_job_t *jb = &g_ctx.gemm_b_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = jb->rows;
+    uint32_t cols = jb->cols;
+    uint32_t batch = jb->batch;
+    uint32_t chunk = (rows + nt - 1u) / nt;
+    uint32_t r0 = tid * chunk;
+    uint32_t r1 = r0 + chunk;
+    if (r0 >= rows) return;
+    if (r1 > rows) r1 = rows;
+
+    uint32_t n_groups = cols >> 5;
+    uint32_t rem_hvx = (cols >> 8) & 7u;
+    uint32_t rem_u64 = rem_hvx << 1;
+    uint64_t *sc_pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
+    HVX_Vector v_zero = Q6_V_vzero();
+    HVX_Vector v_tail_mask = v_zero;
+    if (rem_hvx > 0u) {
+        *(HVX_Vector *)sc_pad64 = v_zero;
+        for (uint32_t k = 0; k < rem_u64; k++) sc_pad64[k] = ~0ULL;
+        v_tail_mask = *(const HVX_Vector *)sc_pad64;
+    }
+
+    uint32_t r1_fast = r1;
+    if (rem_hvx > 0u && r1_fast == rows) {
+        uint32_t row_sc_bytes = n_groups * 2u;
+        uint32_t tail_safe = (256u + row_sc_bytes - 1u) / row_sc_bytes;
+        uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
+        if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
+    }
+
+    run_q4_gemm_batch_range_core(
+        jb->qs_all, jb->sc_all, jb->out, rows, r0, r1, r1_fast,
+        cols, batch, v_tail_mask, sc_pad64, tid, 1u
+    );
+}
+
+// Hardware User DMA (hvx_udma.inc) double-buffered LPDDR5X -> 8 MB VTCM Batched Q4_G32 GEMM (SpecVerify B=2..4+!).
+// Each HVX thread ping-pongs 128 KB weight tiles (qs + sc chained in 1 DMA launch) straight into VTCM
+// while computing 2x4 HVX batched dots from VTCM with ZERO l2fetch!
+__attribute__((noinline))
+static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
+    const q4_gemm_batch_job_t *jb = &g_ctx.gemm_b_job;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t rows = jb->rows;
+    uint32_t cols = jb->cols;
+    uint32_t batch = jb->batch;
+    uint32_t chunk = (rows + nt - 1u) / nt;
+    uint32_t r0 = tid * chunk;
+    uint32_t r1 = r0 + chunk;
+    if (r0 >= rows) return;
+    if (r1 > rows) r1 = rows;
+
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    uint32_t sc_row_bytes = n_groups * 2u;
+
+    uint32_t max_q_rows = (96u * 1024u) / q_stride;
+    uint32_t max_s_rows = (31u * 1024u) / sc_row_bytes; // leaves >= 1024B safe tail padding in VTCM
+    uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
+    if (tile_rows > 64u) tile_rows = 64u;
+    tile_rows &= ~1u;
+
+    if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
+        || g_ctx.vtcm_bytes < UDMA_VTCM_MIN_BYTES
+        || (cols & 255u) != 0u
+        || tile_rows < 2u) {
+        __atomic_fetch_or(&g_ctx.gemm_b_job.udma_flags, UDMA_STAT_FLAG_FALLBACK, __ATOMIC_RELAXED);
+        run_q4_gemm_batch_slice(tid);
+        return;
+    }
+
+    uint32_t rem_hvx = (cols >> 8) & 7u;
+    uint32_t rem_u64 = rem_hvx << 1;
+    uint64_t *sc_pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
+    HVX_Vector v_zero = Q6_V_vzero();
+    HVX_Vector v_tail_mask = v_zero;
+    if (rem_hvx > 0u) {
+        *(HVX_Vector *)sc_pad64 = v_zero;
+        for (uint32_t k = 0; k < rem_u64; k++) sc_pad64[k] = ~0ULL;
+        v_tail_mask = *(const HVX_Vector *)sc_pad64;
+    }
+
+    uint8_t *slot_buf[2];
+    slot_buf[0] = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    slot_buf[1] = slot_buf[0] + UDMA_SLOT_BYTES;
+    udma_desc_slot_t *desc_bank[2];
+    desc_bank[0] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 0u;
+    desc_bank[1] = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR + 4u;
+
+    uint32_t ctrl_flags = udma_mode_ctrl_flags(jb->udma_mode);
+    uint32_t dm_st = 0u;
+    uint32_t sw_flags = UDMA_STAT_FLAG_USED;
+
+    uint32_t cur = 0u;
+    uint32_t r_cur = r0;
+    uint32_t take_cur = (r1 - r_cur) < tile_rows ? (r1 - r_cur) : tile_rows;
+    {
+        udma_desc_1d_t *dq = &desc_bank[0][0].d1;
+        udma_desc_1d_t *ds = &desc_bank[0][1].d1;
+        udma_build_1d(dq, ds,   jb->qs_all + (size_t)r_cur * q_stride, slot_buf[0] + 0u,          take_cur * q_stride,     ctrl_flags);
+        udma_build_1d(ds, NULL, jb->sc_all + (size_t)r_cur * n_groups, slot_buf[0] + 96u * 1024u, take_cur * sc_row_bytes, ctrl_flags);
+        udma_desc_publish(dq);
+        udma_desc_publish(ds);
+        udma_start(dq);
+    }
+
+    while (r_cur < r1) {
+        uint32_t dm_raw = 0u;
+        int rc = udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &dm_raw);
+        dm_st |= dm_raw;
+        if (rc != UDMA_OK) {
+            sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            uint32_t r1_fast_fb = r1;
+            if (rem_hvx > 0u && r1_fast_fb == rows) {
+                uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
+                uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
+                if (r1_fast_fb > limit) r1_fast_fb = (limit > r_cur) ? limit : r_cur;
+            }
+            run_q4_gemm_batch_range_core(
+                jb->qs_all, jb->sc_all, jb->out, rows, r_cur, r1, r1_fast_fb,
+                cols, batch, v_tail_mask, sc_pad64, tid, 1u
+            );
+            break;
+        }
+
+        uint32_t r_next = r_cur + take_cur;
+        uint32_t take_next = 0u;
+        uint32_t nxt = cur ^ 1u;
+        if (r_next < r1) {
+            take_next = (r1 - r_next) < tile_rows ? (r1 - r_next) : tile_rows;
+            udma_desc_1d_t *dq = &desc_bank[nxt][0].d1;
+            udma_desc_1d_t *ds = &desc_bank[nxt][1].d1;
+            udma_build_1d(dq, ds,   jb->qs_all + (size_t)r_next * q_stride, slot_buf[nxt] + 0u,          take_next * q_stride,     ctrl_flags);
+            udma_build_1d(ds, NULL, jb->sc_all + (size_t)r_next * n_groups, slot_buf[nxt] + 96u * 1024u, take_next * sc_row_bytes, ctrl_flags);
+            udma_desc_publish(dq);
+            udma_desc_publish(ds);
+            udma_start(dq);
+        }
+
+        const uint8_t *qs_tile = slot_buf[cur];
+        const uint16_t *sc_tile = (const uint16_t *)(slot_buf[cur] + 96u * 1024u);
+        run_q4_gemm_batch_range_core(
+            qs_tile, sc_tile, jb->out + r_cur, rows, 0u, take_cur, take_cur,
+            cols, batch, v_tail_mask, sc_pad64, tid, 0u
+        );
+
+        r_cur = r_next;
+        take_cur = take_next;
+        cur = nxt;
+    }
+
+    __atomic_fetch_or(&g_ctx.gemm_b_job.udma_status, dm_st, __ATOMIC_RELAXED);
+    __atomic_fetch_or(&g_ctx.gemm_b_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
 // Pure-HVX 16-group (512-weight = 128B) Q2_G32 raw dot-product helper (NO vror!).
@@ -8712,6 +8874,8 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_SWIGLU_QUANT_Q2G64:     run_quant_q2g64_slice(tid, 1u); break;
         case JOB_KIND_GEGLU_QUANT_Q2G64:      run_quant_q2g64_slice(tid, 2u); break;
         case JOB_KIND_Q2G64_EXPERTS:          run_q2g64_experts_slice(tid); break;
+        case JOB_KIND_Q4_GEMM_B_UDMA:         run_q4_gemm_batch_udma_slice(tid); break;
+        case JOB_KIND_Q3_GEMM_B_UDMA:         run_q3_gemm_batch_udma_slice(tid); break;
         default: break;
     }
 }
@@ -8755,6 +8919,9 @@ static inline void dispatch_current_job(void) {
 // S24 Ultra (2026-12-17): UDMA loses on [512x2048] (0.64-0.87x, setup latency dominates) and wins
 // from [1024x2048] fused GLU / [6144x1536] GEMV up. Plain GEMVs below 1.5 M weights stay on l2fetch.
 #define UDMA_MIN_GEMV_ELEMS (1536u * 1024u)
+// Batched GEMMs: on S24 Ultra (2026-12-18) UDMA beat l2fetch on all 7 benchmarked shapes for Q4 and
+// Q3 at B=2..32 (1.1-1.6x at B<=4, 1.02-1.2x at B=32), so the cap is the full prefill batch.
+#define UDMA_MAX_GEMM_B 32u
 static inline uint32_t udma_gemv_big_enough(uint32_t rows, uint32_t cols) {
     return (uint64_t)rows * (uint64_t)cols >= (uint64_t)UDMA_MIN_GEMV_ELEMS;
 }
@@ -10934,18 +11101,36 @@ static inline void dispatch_quant_xb(const float *x_all, uint32_t batch, uint32_
     dispatch_current_job();
 }
 
-static inline void dispatch_q4_gemm_b(
+static inline void dispatch_q4_gemm_b_mode(
     const uint8_t *qs_all, const uint16_t *sc_all,
-    uint32_t rows, uint32_t cols, uint32_t batch, float *out
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out,
+    uint32_t udma_mode, uint32_t *out_dm_status, uint32_t *out_sw_flags
 ) {
-    g_ctx.job_kind = JOB_KIND_Q4_GEMM_B;
+    g_ctx.job_kind = (udma_mode != 0u) ? JOB_KIND_Q4_GEMM_B_UDMA : JOB_KIND_Q4_GEMM_B;
     g_ctx.gemm_b_job.qs_all = qs_all;
     g_ctx.gemm_b_job.sc_all = sc_all;
     g_ctx.gemm_b_job.rows = rows;
     g_ctx.gemm_b_job.cols = cols;
     g_ctx.gemm_b_job.batch = batch;
     g_ctx.gemm_b_job.out = out;
+    g_ctx.gemm_b_job.udma_mode = udma_mode;
+    g_ctx.gemm_b_job.udma_status = 0u;
+    g_ctx.gemm_b_job.udma_flags = 0u;
     dispatch_current_job();
+    if (out_dm_status) *out_dm_status |= g_ctx.gemm_b_job.udma_status;
+    if (out_sw_flags)  *out_sw_flags  |= g_ctx.gemm_b_job.udma_flags;
+}
+
+static inline void dispatch_q4_gemm_b(
+    const uint8_t *qs_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out
+) {
+    uint32_t mode = (udma_runtime_ready()
+        && udma_gemv_big_enough(rows, cols)
+        && batch <= UDMA_MAX_GEMM_B
+        && cols >= 256u
+        && (cols & 255u) == 0u) ? g_udma_default_mode : 0u;
+    dispatch_q4_gemm_b_mode(qs_all, sc_all, rows, cols, batch, out, mode, NULL, NULL);
 }
 
 static inline void dispatch_quant_q3_xb(const float *x_all, uint32_t batch, uint32_t cols) {
@@ -10959,11 +11144,12 @@ static inline void dispatch_quant_q3_xb(const float *x_all, uint32_t batch, uint
     dispatch_current_job();
 }
 
-static inline void dispatch_q3_gemm_b(
+static inline void dispatch_q3_gemm_b_mode(
     const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
-    uint32_t rows, uint32_t cols, uint32_t batch, float *out
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out,
+    uint32_t udma_mode, uint32_t *out_dm_status, uint32_t *out_sw_flags
 ) {
-    g_ctx.job_kind = JOB_KIND_Q3_GEMM_B;
+    g_ctx.job_kind = (udma_mode != 0u) ? JOB_KIND_Q3_GEMM_B_UDMA : JOB_KIND_Q3_GEMM_B;
     g_ctx.q3_gemm_b_job.lo2_all = lo2_all;
     g_ctx.q3_gemm_b_job.hi1_all = hi1_all;
     g_ctx.q3_gemm_b_job.sc_all  = sc_all;
@@ -10971,7 +11157,24 @@ static inline void dispatch_q3_gemm_b(
     g_ctx.q3_gemm_b_job.cols    = cols;
     g_ctx.q3_gemm_b_job.batch   = batch;
     g_ctx.q3_gemm_b_job.out     = out;
+    g_ctx.q3_gemm_b_job.udma_mode = udma_mode;
+    g_ctx.q3_gemm_b_job.udma_status = 0u;
+    g_ctx.q3_gemm_b_job.udma_flags = 0u;
     dispatch_current_job();
+    if (out_dm_status) *out_dm_status |= g_ctx.q3_gemm_b_job.udma_status;
+    if (out_sw_flags)  *out_sw_flags  |= g_ctx.q3_gemm_b_job.udma_flags;
+}
+
+static inline void dispatch_q3_gemm_b(
+    const uint8_t *lo2_all, const uint8_t *hi1_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *out
+) {
+    uint32_t mode = (udma_runtime_ready()
+        && udma_gemv_big_enough(rows, cols)
+        && batch <= UDMA_MAX_GEMM_B
+        && cols >= 512u
+        && (cols & 511u) == 0u) ? g_udma_default_mode : 0u;
+    dispatch_q3_gemm_b_mode(lo2_all, hi1_all, sc_all, rows, cols, batch, out, mode, NULL, NULL);
 }
 
 static inline void dispatch_q2g32_gemm_b(
@@ -11067,12 +11270,14 @@ static inline void dispatch_glu_quant_xb_ex(
 
 #include "qwen4_moe_async.inc"
 
-// Method 10: Batched Multi-Token Q4_G32 Prefill GEMM on 4-HVX (up to 32 tokens per call, VTCM-backed!)
+// Method 10: Batched Multi-Token Q4_G32 Prefill/SpecVerify GEMM on 4-HVX (up to 32 tokens per call, VTCM-backed!)
 // in[0]: dummy (if dsp_va != 0) or weight_buf
 // in[1]: x_batch[batch * cols] f32
-// in[2]: uint32_t[6] { rows, cols, sc_off, batch, dsp_va, 0 }
+// in[2]: uint32_t[6] { rows, cols, sc_off, batch, dsp_va, udma_mode }
+//        udma_mode: 0=auto (follows AEGON_HVX_UDMA & B<=UDMA_MAX_GEMM_B), 1=force UDMA bypass=1,
+//                   2=force UDMA bypass=0, 3=force l2fetch
 // out[0]: y_batch[batch * rows] f32
-// out[1]: uint64_t[4] stats
+// out[1]: uint64_t[4] stats (stats[3] = udma_pack_stats when udma_mode==1 or 2, else 0)
 static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     const uint32_t *params = (const uint32_t *)pra[2].buf.pv;
@@ -11081,6 +11286,7 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t sc_off = params[2];
     uint32_t batch = params[3];
     uint32_t dsp_va = params[4];
+    uint32_t udma_req = (pra[2].buf.nLen >= 24u) ? params[5] : 0u;
     if (batch == 0u || batch > MAX_PREFILL_B || cols > 16384u || (cols & 255u) != 0u) return -2;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
@@ -11090,11 +11296,25 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     int locked = 0;
     if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    uint32_t udma_status_acc = 0u;
+    uint32_t udma_flags_acc = 0u;
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
     dispatch_quant_xb(x_all, batch, cols);
-    dispatch_q4_gemm_b(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all);
+    if (udma_req == 1u || udma_req == 2u) {
+        dispatch_q4_gemm_b_mode(
+            w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
+            udma_req, &udma_status_acc, &udma_flags_acc
+        );
+    } else if (udma_req == 3u) {
+        dispatch_q4_gemm_b_mode(
+            w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
+            0u, NULL, NULL
+        );
+    } else {
+        dispatch_q4_gemm_b(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all);
+    }
 
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
@@ -11103,7 +11323,9 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
     stats[2] = batch;
-    stats[3] = 0;
+    stats[3] = (udma_req == 1u || udma_req == 2u)
+        ? udma_pack_stats(udma_status_acc, udma_flags_acc)
+        : 0u;
     return 0;
 }
 
@@ -11885,7 +12107,21 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             }
         } else {
             dispatch_quant_q3_xb(x, batch, cols);
-            dispatch_q3_gemm_b(w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y);
+            if (has_udma_mode) {
+                if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
+                    dispatch_q3_gemm_b_mode(
+                        w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off),
+                        rows, cols, batch, y, udma_mode, &udma_status_acc, &udma_flags_acc
+                    );
+                } else {
+                    dispatch_q3_gemm_b_mode(
+                        w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off),
+                        rows, cols, batch, y, 0u, NULL, NULL
+                    );
+                }
+            } else {
+                dispatch_q3_gemm_b(w_base, w_base + hi1_off, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y);
+            }
         }
     }
     uint64_t t1 = read_utimer();
@@ -11897,7 +12133,7 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
     stats[2] = mat_bytes * (uint64_t)iters;
-    stats[3] = (udma_mode != 0u && batch == 1u)
+    stats[3] = (has_udma_mode && udma_mode != 0u)
         ? udma_pack_stats(udma_status_acc, udma_flags_acc)
         : (uint64_t)batch;
     return 0;

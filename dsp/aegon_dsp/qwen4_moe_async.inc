@@ -40,13 +40,21 @@ static inline void q4p_dispatch_q4_gemm_b(
     const uint8_t *qs_all, const uint16_t *sc_all,
     uint32_t rows, uint32_t cols, uint32_t batch, float *out
 ) {
-    g_ctx.job_kind = JOB_KIND_Q4_GEMM_B;
+    uint32_t mode = (udma_runtime_ready()
+        && udma_gemv_big_enough(rows, cols)
+        && batch <= UDMA_MAX_GEMM_B
+        && cols >= 256u
+        && (cols & 255u) == 0u) ? g_udma_default_mode : 0u;
+    g_ctx.job_kind = (mode != 0u) ? JOB_KIND_Q4_GEMM_B_UDMA : JOB_KIND_Q4_GEMM_B;
     g_ctx.gemm_b_job.qs_all = qs_all;
     g_ctx.gemm_b_job.sc_all = sc_all;
     g_ctx.gemm_b_job.rows = rows;
     g_ctx.gemm_b_job.cols = cols;
     g_ctx.gemm_b_job.batch = batch;
     g_ctx.gemm_b_job.out = out;
+    g_ctx.gemm_b_job.udma_mode = mode;
+    g_ctx.gemm_b_job.udma_status = 0u;
+    g_ctx.gemm_b_job.udma_flags = 0u;
     dispatch_current_job();
 }
 

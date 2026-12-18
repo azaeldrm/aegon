@@ -145,6 +145,49 @@ Fused gate+up GLU+quant: Q4 `1.73–2.11×`, Q3 `1.62–1.95×`. `src_bypass=0` 
 | `gemma-4-E2B.aegon` (64 tok) | `13.44 → 22.80` (**1.70×**) | `102 → 119` | identical |
 | `Qwen3.5-2B-q3m.aegon` (64 tok) | `18.98 → 29.02` (**1.53×**) | `72 → 73` | identical |
 
+### G. Batched UDMA GEMM: speculative verify + Hexagon prefill (`feature/northstar-integrated`, 2026-12-18, S24 Ultra)
+
+Batched `Q4_G32`/`Q3_G32` GEMMs (`B = 2..32`, matrices ≥ 1.5 M weights) now stream weights through the same DDR→VTCM ping-pong tiles as single-token decode. Kernel time in ms, `l2fetch → UDMA` (speedup), median of 3 runs at 32.8 °C (`AEGON_BENCH_UDMA_BATCH=1 hvx_gemv_bench`):
+
+| Shape (rows×cols) | Format | B=2 | B=3 | B=4 | B=8 | B=16 | B=32 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `10240×2560` | Q4_G32 | `1.08 → 0.71` (1.53×) | `1.07 → 0.72` (1.48×) | `1.01 → 0.74` (1.37×) | `1.67 → 1.43` (1.17×) | `3.18 → 2.79` (1.14×) | `6.08 → 5.50` (1.10×) |
+| `10240×2560` | Q3_G32 | `1.21 → 0.98` (1.23×) | `1.37 → 1.01` (1.35×) | `1.37 → 1.03` (1.33×) | `2.35 → 1.92` (1.22×) | `4.49 → 3.79` (1.19×) | `8.10 → 7.40` (1.09×) |
+| `2560×10240` | Q4_G32 | `0.82 → 0.52` (1.57×) | `0.85 → 0.55` (1.54×) | `1.10 → 0.79` (1.40×) | `1.90 → 1.55` (1.23×) | `3.59 → 3.06` (1.17×) | `6.84 → 6.07` (1.13×) |
+| `2560×10240` | Q3_G32 | `0.71 → 0.65` (1.10×) | `0.73 → 0.66` (1.11×) | `0.78 → 0.67` (1.16×) | `1.43 → 1.30` (1.10×) | `2.90 → 2.62` (1.11×) | `5.53 → 5.29` (1.05×) |
+| `6144×1536` | Q4_G32 | `0.43 → 0.31` (1.38×) | `0.41 → 0.32` (1.30×) | `0.46 → 0.34` (1.36×) | `0.77 → 0.64` (1.20×) | `1.39 → 1.24` (1.12×) | `2.74 → 2.47` (1.11×) |
+| `6144×1536` | Q3_G32 | `0.52 → 0.41` (1.26×) | `0.49 → 0.41` (1.18×) | `0.53 → 0.43` (1.24×) | `0.99 → 0.80` (1.24×) | `1.82 → 1.52` (1.20×) | `3.56 → 3.01` (1.18×) |
+| `2048×6144` | Q4_G32 | `0.42 → 0.29` (1.45×) | `0.43 → 0.31` (1.41×) | `0.54 → 0.42` (1.30×) | `0.92 → 0.79` (1.17×) | `1.71 → 1.57` (1.09×) | `3.39 → 3.11` (1.09×) |
+| `2048×6144` | Q3_G32 | `0.38 → 0.33` (1.14×) | `0.40 → 0.34` (1.17×) | `0.41 → 0.35` (1.17×) | `0.76 → 0.67` (1.13×) | `1.50 → 1.33` (1.13×) | `3.00 → 2.68` (1.12×) |
+| `9216×2560` | Q4_G32 | `0.91 → 0.64` (1.43×) | `0.97 → 0.66` (1.47×) | `0.91 → 0.67` (1.36×) | `1.51 → 1.28` (1.18×) | `2.88 → 2.53` (1.14×) | `5.48 → 4.98` (1.10×) |
+| `9216×2560` | Q3_G32 | `1.12 → 0.88` (1.27×) | `1.19 → 0.91` (1.31×) | `1.23 → 0.93` (1.33×) | `2.12 → 1.73` (1.23×) | `4.06 → 3.40` (1.19×) | `7.47 → 6.66` (1.12×) |
+| `2561×2560` | Q4_G32 | `0.27 → 0.21` (1.28×) | `0.28 → 0.22` (1.29×) | `0.27 → 0.23` (1.21×) | `0.46 → 0.41` (1.11×) | `0.86 → 0.79` (1.09×) | `1.62 → 1.57` (1.04×) |
+| `2561×2560` | Q3_G32 | `0.33 → 0.26` (1.26×) | `0.34 → 0.27` (1.27×) | `0.35 → 0.28` (1.27×) | `0.64 → 0.52` (1.24×) | `1.21 → 1.00` (1.20×) | `2.19 → 1.95` (1.12×) |
+| `1537×1536` | Q4_G32 | `0.11 → 0.10` (1.10×) | `0.12 → 0.11` (1.10×) | `0.13 → 0.12` (1.14×) | `0.21 → 0.20` (1.08×) | `0.38 → 0.37` (1.04×) | `0.73 → 0.71` (1.03×) |
+| `1537×1536` | Q3_G32 | `0.12 → 0.11` (1.11×) | `0.13 → 0.12` (1.13×) | `0.14 → 0.12` (1.13×) | `0.27 → 0.22` (1.21×) | `0.50 → 0.42` (1.18×) | `0.94 → 0.82` (1.15×) |
+
+- Every case is bit-identical to `l2fetch` (`diff_l2 = 0`), with clean output canaries and no UDMA timeout, error or fallback. `diff_cpu ≤ 0.000564` for `B ≤ 4`. The largest is `0.000625` (Q4 `2560×10240`, `B ≥ 16`); `l2fetch` has the same error there, so it comes from the HVX kernel's rounding, not from UDMA.
+- UDMA wins on every shape at every batch size, so the automatic cutoff is `UDMA_MAX_GEMM_B = 32` (the full prefill batch).
+
+End to end, `q3_m` packs, `--temp 0 --max-tokens 64 --max-ctx 2048`, `AEGON_SPECULATIVE=1`, on battery (not charging). Grounded = ~610-token `ORION-9472` needle + copy prompt, mean of 2 passes in different arm order; prose = 1 run, 24–27-token prompt. All decode figures are tok/s:
+
+| Model | Backend | Grounded decode: `UDMA=0` | `UDMA=1` before (`1d04725`) | `UDMA=1` now | Gain vs before | Hexagon prefill before → now | Prose decode `UDMA=0` / before / now | Battery temp (°C) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `gemma-4-E4B-q3m` | hexagon | `11.61` | `12.47` | **`14.46`** | **+16%** | `43.8 → 45.9` | `6.9` / `11.9` / `11.9` | `35.8–41.8` |
+| `gemma-4-E4B-q3m` | hybrid | `11.91` | `12.57` | **`14.86`** | **+18%** | — (GPU) | `6.9` / `11.9` / `12.5` | `37.0–42.0` |
+| `gemma-4-E2B-q3m` | hexagon | `15.72` | `17.48` | **`20.43`** | **+17%** | `141.7 → 145.0` | `12.0` / `22.4` / `20.8` | `35.0–40.5` |
+| `gemma-4-E2B-q3m` | hybrid | `16.16` | `18.79` | **`20.41`** | **+9%** | — (GPU) | `11.8` / `19.8` / `20.4` | `35.1–40.9` |
+| `Qwen3.5-2B-q3m` | hexagon | `22.84` | `26.71` | **`32.48`** | **+22%** | `75.6 → 79.7` | `17.7` / `28.8` / `29.6` | `33.3–41.4` |
+| `Qwen3.5-2B-q3m` | hybrid | `22.71` | `27.80` | **`33.41`** | **+20%** | — (GPU) | `17.8` / `29.2` / `29.1` | `33.7–41.4` |
+| `Qwen3.5-4B-q3m` | hexagon | `13.75` | `14.45` | **`17.83`** | **+23%** | `29.6 → 30.7` | `7.6` / `14.3` / `13.9` | `38.4–42.3` |
+| `Qwen3.5-4B-q3m` | hybrid | `13.80` | `14.40` | **`17.98`** | **+25%** | — (GPU) | `7.7` / `14.0` / `14.3` | `39.5–42.3` |
+
+- Greedy text is character-identical across all three arms and both backends for each model and prompt, and every grounded run returned `ORION-9472`.
+- `UDMA=0` also turns off the older single-token UDMA path, so the change from this work is "before → now".
+- Prose rarely drafts, so it mostly runs single-token decode; its before/now change was mixed (−7% to +5%) and was not repeated, so treat it as no measured gain. Hybrid prefill runs on the GPU and swung widely with heat, so it is not compared.
+- One extra E4B hybrid run failed with `vkQueueSubmit` `-4` (`VK_ERROR_DEVICE_LOST`) during GPU prefill at 41.8 °C, before any Hexagon handoff. It did not recur in 4 runs with each DSP build at 40.7–41.8 °C; cause unknown. It is excluded from the table.
+- `Qwen4-35B-A3B` (`Q2_G32`, Hexagon): short `ORION-9472` check, same text before and after.
+
 ---
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
