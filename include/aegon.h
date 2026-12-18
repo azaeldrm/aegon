@@ -112,6 +112,7 @@ typedef struct aegon_vision_stats {
     uint32_t images;           /* images encoded since the last reset */
     uint32_t image_tokens;
     double encode_ms;          /* resize + vision encoder, not included in prefill_ms */
+    double load_ms;            /* loading the encoder, once per model, on its first image */
     aegon_backend_t encoder_backend;  /* AEGON_BACKEND_CPU or AEGON_BACKEND_VULKAN */
 } aegon_vision_stats_t;
 

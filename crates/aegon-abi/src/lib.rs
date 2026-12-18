@@ -29,11 +29,12 @@ use aegon_core::sampler::Sampler;
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillSpan, spans_len};
 use aegon_core::vision_image::RgbImage;
+use aegon_core::vision_model::VisionWeights;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
-use multimodal::{VisionRuntime, VisionTotals, interleave};
+use multimodal::{VisionDevice, VisionRuntime, VisionTotals, interleave};
 use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
@@ -328,6 +329,23 @@ enum ModelInner {
 }
 
 impl ModelInner {
+    /// The vision encoder runs on the GPU for every backend but the CPU one: Hexagon has no
+    /// vision kernels, and the GPU is far faster than the CPU cores.
+    fn vision_device(&self) -> VisionDevice {
+        match self {
+            ModelInner::Gemma4Cpu(_) | ModelInner::Qwen35Cpu(_) | ModelInner::Qwen4MoeCpu(_) => VisionDevice::Cpu,
+            ModelInner::Gemma4Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
+            ModelInner::Qwen35Vulkan(m) => VisionDevice::Vulkan(Some(Arc::clone(&m.vk))),
+            ModelInner::Gemma4Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
+            ModelInner::Qwen35Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
+            ModelInner::Gemma4Hexagon(_)
+            | ModelInner::Qwen35Hexagon(_)
+            | ModelInner::Qwen4MoeHexagon(_)
+            | ModelInner::Qwen4MoeVulkan(_)
+            | ModelInner::Qwen4MoeHybrid(_) => VisionDevice::Vulkan(None),
+        }
+    }
+
     fn tokenizer(&self) -> &AegonTokenizer {
         match self {
             ModelInner::Gemma4Cpu(m) => &m.tokenizer,
@@ -605,7 +623,7 @@ pub unsafe extern "C" fn aegon_model_load(
         }
     };
 
-    let vision = match VisionRuntime::from_model(&weights, eng.num_threads) {
+    let vision_weights = match VisionWeights::from_model(&weights) {
         Ok(v) => v,
         Err(e) => {
             set_last_error(e);
@@ -729,6 +747,7 @@ pub unsafe extern "C" fn aegon_model_load(
         },
     };
 
+    let vision = vision_weights.map(|w| Arc::new(VisionRuntime::new(w, inner.vision_device(), eng.num_threads)));
     let model = Box::new(AegonModel {
         inner,
         vision,
@@ -1041,6 +1060,7 @@ pub struct AegonVisionStats {
     pub images: u32,
     pub image_tokens: u32,
     pub encode_ms: f64,
+    pub load_ms: f64,
     pub encoder_backend: AegonBackend,
 }
 
@@ -1124,6 +1144,7 @@ pub unsafe extern "C" fn aegon_session_get_vision_stats(
             images: v.images,
             image_tokens: v.image_tokens,
             encode_ms: v.encode_ms,
+            load_ms: v.load_ms,
             encoder_backend: v.backend,
         }
     };

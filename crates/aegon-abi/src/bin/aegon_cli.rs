@@ -234,11 +234,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6),
     );
     if !images.is_empty() {
-        let mut vs = AegonVisionStats { images: 0, image_tokens: 0, encode_ms: 0.0, encoder_backend: AegonBackend::Cpu };
+        let mut vs = AegonVisionStats { images: 0, image_tokens: 0, encode_ms: 0.0, load_ms: 0.0, encoder_backend: AegonBackend::Cpu };
         unsafe { aegon_session_get_vision_stats(session, &mut vs) };
         eprintln!(
-            "  Vision:  {} image(s), {} tokens in {:.1} ms on {:?}",
-            vs.images, vs.image_tokens, vs.encode_ms, vs.encoder_backend
+            "  Vision:  {} image(s), {} tokens in {:.1} ms on {:?} (+ {:.1} ms to load the encoder)",
+            vs.images, vs.image_tokens, vs.encode_ms, vs.encoder_backend, vs.load_ms
         );
     }
     if let Some(hs) = hybrid_stats {

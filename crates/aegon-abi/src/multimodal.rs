@@ -7,17 +7,31 @@ use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{IMAGE_MARKER, ImageEmbeds, PrefillSpan};
 use aegon_core::vision_image::{RgbImage, preprocess};
 use aegon_core::vision_model::{VisionArch, VisionWeights};
-use aegon_core::weights::WeightSource;
 use aegon_cpu::vision::VisionEncoder;
+use aegon_vulkan::VulkanVisionEncoder;
+use aegon_vulkan::vk::VkContext;
 
 use crate::AegonBackend;
+
+/// Where the vision encoder runs.
+pub(crate) enum VisionDevice {
+    Cpu,
+    /// On the GPU, in the text model's context when it has one. Falls back to the CPU.
+    Vulkan(Option<Arc<VkContext>>),
+}
+
+enum Encoder {
+    Cpu(VisionEncoder),
+    Vulkan(VulkanVisionEncoder),
+}
 
 /// The vision part of a loaded model. The encoder is built on the first image, so text-only use
 /// of a vision model costs no extra memory or load time.
 pub(crate) struct VisionRuntime {
     weights: VisionWeights,
+    device: VisionDevice,
     num_threads: usize,
-    encoder: Mutex<Option<Arc<VisionEncoder>>>,
+    encoder: Mutex<Option<Encoder>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -25,12 +39,13 @@ pub(crate) struct VisionTotals {
     pub images: u32,
     pub image_tokens: u32,
     pub encode_ms: f64,
+    pub load_ms: f64,
     pub backend: AegonBackend,
 }
 
 impl Default for VisionTotals {
     fn default() -> Self {
-        Self { images: 0, image_tokens: 0, encode_ms: 0.0, backend: AegonBackend::Cpu }
+        Self { images: 0, image_tokens: 0, encode_ms: 0.0, load_ms: 0.0, backend: AegonBackend::Cpu }
     }
 }
 
@@ -44,20 +59,22 @@ fn encoder_threads(requested: usize) -> usize {
 }
 
 impl VisionRuntime {
-    pub(crate) fn from_model(weights: &WeightSource, num_threads: usize) -> Result<Option<Arc<Self>>, String> {
-        Ok(VisionWeights::from_model(weights)?.map(|weights| {
-            Arc::new(Self { weights, num_threads: encoder_threads(num_threads), encoder: Mutex::new(None) })
-        }))
+    pub(crate) fn new(weights: VisionWeights, device: VisionDevice, num_threads: usize) -> Self {
+        Self { weights, device, num_threads: encoder_threads(num_threads), encoder: Mutex::new(None) }
     }
 
-    fn encoder(&self) -> Result<Arc<VisionEncoder>, String> {
-        let mut slot = self.encoder.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = slot.as_ref() {
-            return Ok(Arc::clone(e));
+    fn load_cpu(&self) -> Result<Encoder, String> {
+        Ok(Encoder::Cpu(VisionEncoder::load(&self.weights, self.num_threads)?))
+    }
+
+    fn load_encoder(&self) -> Result<Encoder, String> {
+        if let VisionDevice::Vulkan(ctx) = &self.device {
+            match VulkanVisionEncoder::load(&self.weights, ctx.clone()) {
+                Ok(e) => return Ok(Encoder::Vulkan(e)),
+                Err(e) => eprintln!("[aegon] vision encoder can't use the GPU, using the CPU: {e}"),
+            }
         }
-        let e = Arc::new(VisionEncoder::load(&self.weights, self.num_threads)?);
-        *slot = Some(Arc::clone(&e));
-        Ok(e)
+        self.load_cpu()
     }
 
     /// Encode `images` in order and add their cost to `totals`.
@@ -66,17 +83,52 @@ impl VisionRuntime {
         images: &[(RgbImage<'_>, Option<usize>)],
         totals: &mut VisionTotals,
     ) -> Result<Vec<ImageEmbeds>, String> {
+        if images.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Held for the whole call: sessions of one model share the encoder.
+        let mut slot = self.encoder.lock().unwrap_or_else(|e| e.into_inner());
+        let mut encoder = match slot.take() {
+            Some(e) => e,
+            None => {
+                let t_load = Instant::now();
+                let e = self.load_encoder()?;
+                totals.load_ms += t_load.elapsed().as_secs_f64() * 1e3;
+                e
+            }
+        };
         let t0 = Instant::now();
-        let encoder = self.encoder()?;
         let mut out = Vec::with_capacity(images.len());
         for (image, max_tokens) in images {
             let input = preprocess(&self.weights.cfg, image, *max_tokens)?;
-            out.push(encoder.encode(&input.pixels, input.width, input.height)?);
+            let (pixels, w, h) = (&input.pixels, input.width, input.height);
+            let embeds = match &encoder {
+                Encoder::Cpu(e) => e.encode(pixels, w, h)?,
+                Encoder::Vulkan(e) => match e.encode(pixels, w, h) {
+                    Ok(embeds) => embeds,
+                    Err(err) => {
+                        eprintln!("[aegon] vision encoder failed on the GPU, using the CPU: {err}");
+                        encoder = self.load_cpu()?;
+                        match &encoder {
+                            Encoder::Cpu(e) => e.encode(pixels, w, h)?,
+                            Encoder::Vulkan(_) => unreachable!("load_cpu returns a CPU encoder"),
+                        }
+                    }
+                },
+            };
+            out.push(embeds);
         }
+        totals.backend = match &encoder {
+            Encoder::Cpu(_) => AegonBackend::Cpu,
+            Encoder::Vulkan(e) => {
+                e.release_workspace();
+                AegonBackend::Vulkan
+            }
+        };
+        *slot = Some(encoder);
         totals.images += out.len() as u32;
         totals.image_tokens += out.iter().map(|e| e.n_tokens() as u32).sum::<u32>();
         totals.encode_ms += t0.elapsed().as_secs_f64() * 1e3;
-        totals.backend = AegonBackend::Cpu;
         Ok(out)
     }
 
