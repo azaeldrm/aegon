@@ -98,40 +98,20 @@ fn limit_long_edge(mut w: usize, mut h: usize, factor: usize, max_pixels: u64) -
     (w, h)
 }
 
-/// Gemma 4 aspect-preserving target size (f32 math, round-half-away-from-zero, then long-edge cap).
-fn target_size_gemma4(
-    w: usize,
-    h: usize,
-    factor: usize,
-    min_pixels: u64,
-    max_pixels: u64,
-) -> (usize, usize) {
-    let f = factor as f32;
-    let wf = w as f32;
-    let hf = h as f32;
-    let round_by = |x: f32| -> usize { ((x / f).round() as usize) * factor };
-    let ceil_by = |x: f32| -> usize { ((x / f).ceil() as usize) * factor };
-    let floor_by = |x: f32| -> usize { ((x / f).floor() as usize) * factor };
-
-    let mut w_bar = round_by(wf).max(factor);
-    let mut h_bar = round_by(hf).max(factor);
-    let area = (w_bar as u64) * (h_bar as u64);
-
-    if max_pixels > 0 && area > max_pixels {
-        let beta = (hf * wf / (max_pixels as f32)).sqrt();
-        h_bar = floor_by(hf / beta).max(factor);
-        w_bar = floor_by(wf / beta).max(factor);
-    } else if min_pixels > 0 && area < min_pixels {
-        let beta = ((min_pixels as f32) / (hf * wf)).sqrt();
-        h_bar = ceil_by(hf * beta);
-        w_bar = ceil_by(wf * beta);
-    }
-
-    if max_pixels > 0 {
-        limit_long_edge(w_bar, h_bar, factor, max_pixels)
-    } else {
-        (w_bar, h_bar)
-    }
+/// Gemma 4 target size, as in Google's reference image processor: the largest size that keeps the
+/// aspect ratio and fits `max_tokens`. Small images are enlarged, since the model is trained that way.
+fn target_size_gemma4(w: usize, h: usize, factor: usize, max_tokens: usize) -> (usize, usize) {
+    let (wf, hf, f) = (w as f64, h as f64, factor as f64);
+    let target_px = (max_tokens * factor * factor) as f64;
+    let scale = (target_px / (hf * wf)).sqrt();
+    let cols = (scale * wf / f).floor() as usize;
+    let rows = (scale * hf / f).floor() as usize;
+    let (cols, rows) = match (cols, rows) {
+        (_, 0) => ((w / h).clamp(1, max_tokens), 1),
+        (0, _) => (1, (h / w).clamp(1, max_tokens)),
+        both => both,
+    };
+    (cols * factor, rows * factor)
 }
 
 /// Qwen3.5 `smart_resize` for still images (`n_frames = temporal_factor = 1`, f64 math,
@@ -194,8 +174,7 @@ pub fn target_size(
     match cfg.arch {
         VisionArch::Gemma4 => {
             let max_tok = requested_max.clamp(70, 1120);
-            let min_tok = cfg.min_tokens.min(max_tok);
-            target_size_gemma4(w, h, factor, (min_tok as u64) * token_px, (max_tok as u64) * token_px)
+            target_size_gemma4(w, h, factor, max_tok)
         }
         VisionArch::Qwen35 => {
             let max_tok = requested_max.clamp(8, 4096);
@@ -587,31 +566,28 @@ mod tests {
     fn target_sizes_gemma4() {
         let cfg = gemma4_cfg();
         let factor = cfg.patch_size * cfg.merge; // 48
+        // Expected sizes come from `get_aspect_ratio_preserving_size` in Hugging Face transformers.
         let cases = [
-            ((640, 488), (624, 480)),
-            ((4000, 3000), (912, 672)),
-            ((3000, 4000), (672, 912)),
-            ((32, 32), (432, 432)),
-            ((5000, 40), (4992, 48)),
-            ((1, 1), (432, 432)),
+            ((640, 488), None, (912, 672)),
+            ((4000, 3000), None, (912, 672)),
+            ((3000, 4000), None, (672, 912)),
+            ((32, 32), None, (768, 768)),
+            ((5000, 40), None, (8976, 48)),
+            ((40, 5000), None, (48, 8976)),
+            ((1, 1), None, (768, 768)),
+            ((900, 500), None, (1056, 576)),
+            ((600, 900), None, (624, 960)),
+            ((20000, 10), None, (13440, 48)),
+            // Caller limits are clamped to 70..=1120.
+            ((5000, 40), Some(10), (3360, 48)),
+            ((4000, 3000), Some(9999), (1824, 1344)),
         ];
-        for ((w, h), expected) in cases {
-            let got = target_size(&cfg, w, h, None);
-            assert_eq!(got, expected, "gemma4 {w}x{h}");
-            assert_eq!(got.0 % factor, 0);
-            assert_eq!(got.1 % factor, 0);
+        for ((w, h), max, expected) in cases {
+            let got = target_size(&cfg, w, h, max);
+            assert_eq!(got, expected, "gemma4 {w}x{h} max {max:?}");
             let toks = (got.0 / factor) * (got.1 / factor);
-            assert!((70..=280).contains(&toks), "gemma4 {w}x{h} -> {toks} tokens");
+            assert!(toks <= max.unwrap_or(280).clamp(70, 1120), "gemma4 {w}x{h} -> {toks} tokens");
         }
-
-        // Caller max clamping to 70..=1120 and long-edge limit on thin images.
-        let (tw, th) = target_size(&cfg, 5000, 40, Some(10));
-        assert_eq!((tw, th), (3360, 48));
-        assert_eq!((tw / factor) * (th / factor), 70);
-
-        let (tw_hi, th_hi) = target_size(&cfg, 4000, 3000, Some(9999));
-        let toks_hi = (tw_hi / factor) * (th_hi / factor);
-        assert!(toks_hi <= 1120 && toks_hi > 280, "clamped high max gave {toks_hi}");
     }
 
     #[test]

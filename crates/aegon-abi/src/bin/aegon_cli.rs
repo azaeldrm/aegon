@@ -1,16 +1,16 @@
 //! `aegon-cli`: Command-line runner & benchmark for `.aegon` / `.gguf` models
 //! (CPU, Hexagon v75, Vulkan Compute, and Hybrid Vulkan-prefill + Hexagon-decode).
-//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...
+//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write;
 use std::time::Instant;
 
 use aegon::{
-    AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonStats, AegonStatus,
-    aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_last_error,
+    AegonBackend, AegonEngineOpts, AegonImage, AegonVisionStats, AegonSessionOpts, AegonStats, AegonStatus,
+    aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_generate_multimodal, aegon_last_error,
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
-    aegon_session_get_stats, read_proc_self_memory_kib, session_hybrid_stats,
+    aegon_session_get_stats, aegon_session_get_vision_stats, parse_ppm, read_proc_self_memory_kib, session_hybrid_stats,
     session_staged_hybrid_stats,
 };
 
@@ -39,7 +39,7 @@ fn last_err() -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
         std::process::exit(1);
     }
     let model_path = args[1].clone();
@@ -53,6 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut raw_prompt = false;
     let mut followups: Vec<String> = Vec::new();
     let mut extended_stats = false;
+    let mut image_paths: Vec<String> = Vec::new();
+    let mut image_tokens = 0u32;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -88,6 +90,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 temp = args[i].parse()?;
             }
             "--raw" => raw_prompt = true,
+            "--image" => {
+                i += 1;
+                image_paths.push(args.get(i).ok_or("--image needs a PPM file")?.clone());
+            }
+            "--image-tokens" => {
+                i += 1;
+                image_tokens = args.get(i).ok_or("--image-tokens needs a number")?.parse()?;
+            }
             "--followup" => {
                 i += 1;
                 followups.push(args[i].clone());
@@ -96,6 +106,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             other => prompt = other.to_string(),
         }
         i += 1;
+    }
+
+    let image_files = image_paths
+        .iter()
+        .map(|p| std::fs::read(p).map_err(|e| format!("read {p}: {e}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let images = image_files
+        .iter()
+        .zip(&image_paths)
+        .map(|(bytes, p)| {
+            let (width, height, rgb) = parse_ppm(bytes).map_err(|e| format!("{p}: {e}"))?;
+            Ok(AegonImage { rgb: rgb.as_ptr(), width, height, stride: 0, max_tokens: image_tokens })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    if !raw_prompt {
+        prompt = aegon_core::vision::IMAGE_MARKER.repeat(images.len()) + &prompt;
     }
 
     if max_ctx > 0 {
@@ -150,10 +176,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let st = unsafe {
-        aegon_generate(
+        aegon_generate_multimodal(
             session,
             full_prompt.as_ptr().cast(),
             full_prompt.len(),
+            images.as_ptr(),
+            images.len(),
             max_tokens,
             Some(print_cb),
             std::ptr::null_mut(),
@@ -205,6 +233,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.decode_ms,
         stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6),
     );
+    if !images.is_empty() {
+        let mut vs = AegonVisionStats { images: 0, image_tokens: 0, encode_ms: 0.0, encoder_backend: AegonBackend::Cpu };
+        unsafe { aegon_session_get_vision_stats(session, &mut vs) };
+        eprintln!(
+            "  Vision:  {} image(s), {} tokens in {:.1} ms on {:?}",
+            vs.images, vs.image_tokens, vs.encode_ms, vs.encoder_backend
+        );
+    }
     if let Some(hs) = hybrid_stats {
         eprintln!(
             "  Hybrid:  {} handoffs ({} vk->hex {:.1} ms, {} hex->vk {:.1} ms, {:.2} MiB total, vk_released={})",

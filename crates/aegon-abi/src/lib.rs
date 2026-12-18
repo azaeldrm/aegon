@@ -4,6 +4,8 @@
 
 pub mod hybrid;
 pub mod hybrid_moe;
+mod multimodal;
+pub use multimodal::parse_ppm;
 pub use hybrid::{
     HybridBackendSession, HybridConfig, HybridHandoffStats, HybridModelSlot, HybridSession,
     ProcMemoryKiB, read_proc_self_memory_kib,
@@ -22,13 +24,16 @@ use std::time::Instant;
 
 use aegon_core::config::ModelArch;
 use aegon_core::mtp::{NgramDrafter, verify_draft_with_sampler};
-use aegon_core::pack::{PackError, PackOptions, PackProfile, PackProgress, pack_file};
+use aegon_core::pack::{PackError, PackOptions, PackProfile, PackProgress, pack_file_with_vision};
 use aegon_core::sampler::Sampler;
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::vision::{PrefillSpan, spans_len};
+use aegon_core::vision_image::RgbImage;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
+use multimodal::{VisionRuntime, VisionTotals, interleave};
 use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
@@ -343,6 +348,7 @@ impl ModelInner {
 
 pub struct AegonModel {
     inner: ModelInner,
+    vision: Option<Arc<VisionRuntime>>,
     num_threads: usize,
     active_backend: AegonBackend,
 }
@@ -429,6 +435,22 @@ impl SessionInner {
         }
         Ok(())
     }
+    fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        match self {
+            SessionInner::Gemma4Cpu(s) => s.prefill_spans(spans),
+            SessionInner::Gemma4Hexagon(s) => s.prefill_spans(spans),
+            SessionInner::Gemma4Vulkan(s) => s.prefill_spans(spans),
+            SessionInner::Gemma4Hybrid(s) => s.prefill_spans(spans),
+            SessionInner::Qwen35Cpu(s) => s.prefill_spans(spans),
+            SessionInner::Qwen35Hexagon(s) => s.prefill_spans(spans),
+            SessionInner::Qwen35Vulkan(s) => s.prefill_spans(spans),
+            SessionInner::Qwen35Hybrid(s) => s.prefill_spans(spans),
+            SessionInner::Qwen4MoeCpu(_)
+            | SessionInner::Qwen4MoeHexagon(_)
+            | SessionInner::Qwen4MoeVulkan(_)
+            | SessionInner::Qwen4MoeHybrid(_) => Err("this model does not accept images".into()),
+        }
+    }
     fn logits(&self) -> &[f32] {
         match self {
             SessionInner::Gemma4Cpu(s) => &s.logits,
@@ -501,6 +523,8 @@ impl SessionInner {
 
 pub struct AegonSession {
     inner: SessionInner,
+    vision: Option<Arc<VisionRuntime>>,
+    vision_totals: VisionTotals,
     sampler: Sampler,
     active_backend: AegonBackend,
     prefill_tokens: u32,
@@ -581,6 +605,13 @@ pub unsafe extern "C" fn aegon_model_load(
         }
     };
 
+    let vision = match VisionRuntime::from_model(&weights, eng.num_threads) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return AegonStatus::ErrFormat;
+        }
+    };
     let arch = weights.arch();
     const HEXAGON_MAX_CTX: usize = 2048;
     let vk_max_ctx = std::env::var("AEGON_MAX_CTX")
@@ -700,6 +731,7 @@ pub unsafe extern "C" fn aegon_model_load(
 
     let model = Box::new(AegonModel {
         inner,
+        vision,
         num_threads: eng.num_threads,
         active_backend,
     });
@@ -863,6 +895,8 @@ pub unsafe extern "C" fn aegon_session_create(
 
     let sess = Box::new(AegonSession {
         inner,
+        vision: m.vision.clone(),
+        vision_totals: VisionTotals::default(),
         sampler: Sampler::new(temp, top_k, top_p, seed),
         active_backend: m.active_backend,
         prefill_tokens: 0,
@@ -887,6 +921,7 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
     if !session.is_null() {
         let s = unsafe { &mut *session };
         s.inner.reset();
+        s.vision_totals = VisionTotals::default();
         s.prefill_tokens = 0;
         s.prefill_ms = 0.0;
         s.decode_tokens = 0;
@@ -931,20 +966,15 @@ pub unsafe extern "C" fn aegon_tokenize(
     AegonStatus::Ok
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn aegon_prefill(
-    session: *mut AegonSession,
-    tokens: *const i32,
-    count: usize,
-) -> AegonStatus {
-    if session.is_null() || (count > 0 && tokens.is_null()) {
-        return AegonStatus::ErrInvalidArg;
-    }
-    let s = unsafe { &mut *session };
-    let toks = unsafe { std::slice::from_raw_parts(tokens, count) };
-    let toks_u32: Vec<u32> = toks.iter().map(|&t| t as u32).collect();
+/// Prefill `spans`, update the statistics and sample the first new token.
+fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
     let t0 = Instant::now();
-    if let Err(e) = s.inner.prefill_tokens(&toks_u32) {
+    let result = match spans {
+        [] => Ok(()),
+        [PrefillSpan::Tokens(tokens)] => s.inner.prefill_tokens(tokens),
+        _ => s.inner.prefill_spans(spans),
+    };
+    if let Err(e) = result {
         let is_context_full = e.contains("context full") || e.contains("context length exceeded");
         let is_backend =
             !is_context_full && (e.contains("hybrid handoff") || e.contains("hybrid moe"));
@@ -955,15 +985,148 @@ pub unsafe extern "C" fn aegon_prefill(
             AegonStatus::ErrContextFull
         };
     }
-    s.prefill_tokens += count as u32;
+    s.prefill_tokens += spans_len(spans) as u32;
     s.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
     s.pending_tokens.clear();
-    if count > 0 {
-        s.drafter.extend_tokens(&toks_u32);
+    if !spans.is_empty() {
+        for span in spans {
+            if let PrefillSpan::Tokens(tokens) = span {
+                s.drafter.extend_tokens(tokens);
+            }
+        }
         let next = s.sampler.sample(s.inner.logits());
         s.last_token = Some(next);
         s.drafter.push_token(next);
     }
+    AegonStatus::Ok
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_prefill(
+    session: *mut AegonSession,
+    tokens: *const i32,
+    count: usize,
+) -> AegonStatus {
+    if session.is_null() || (count > 0 && tokens.is_null()) {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &mut *session };
+    let toks: Vec<u32> = if count == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(tokens, count) }.iter().map(|&t| t as u32).collect()
+    };
+    if toks.is_empty() {
+        run_prefill(s, &[])
+    } else {
+        run_prefill(s, &[PrefillSpan::Tokens(&toks)])
+    }
+}
+
+/// `aegon_image_t`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AegonImage {
+    pub rgb: *const u8,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub max_tokens: u32,
+}
+
+/// `aegon_vision_stats_t`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AegonVisionStats {
+    pub images: u32,
+    pub image_tokens: u32,
+    pub encode_ms: f64,
+    pub encoder_backend: AegonBackend,
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_model_has_vision(model: *const AegonModel) -> i32 {
+    (!model.is_null() && unsafe { &*model }.vision.is_some()) as i32
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_prefill_multimodal(
+    session: *mut AegonSession,
+    prompt: *const c_char,
+    prompt_len: usize,
+    images: *const AegonImage,
+    image_count: usize,
+) -> AegonStatus {
+    if session.is_null() || prompt.is_null() || (image_count > 0 && images.is_null()) {
+        set_last_error("null argument to aegon_session_prefill_multimodal");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &mut *session };
+    let bytes = unsafe { std::slice::from_raw_parts(prompt.cast::<u8>(), prompt_len) };
+    let prompt = String::from_utf8_lossy(bytes);
+    let add_bos = s.inner.pos() == 0;
+    if image_count == 0 {
+        let ids = s.inner.tokenizer().encode(&prompt, add_bos);
+        return if ids.is_empty() { AegonStatus::Ok } else { run_prefill(s, &[PrefillSpan::Tokens(&ids)]) };
+    }
+    let Some(vision) = s.vision.clone() else {
+        set_last_error("this model file has no vision encoder");
+        return AegonStatus::ErrInvalidArg;
+    };
+    let mut views = Vec::with_capacity(image_count);
+    for (i, img) in unsafe { std::slice::from_raw_parts(images, image_count) }.iter().enumerate() {
+        let row = img.width as usize * 3;
+        let stride = if img.stride == 0 { row } else { img.stride as usize };
+        let len = stride.checked_mul(img.height as usize).filter(|&n| n <= isize::MAX as usize);
+        let (Some(len), false) = (len, img.rgb.is_null()) else {
+            set_last_error(format!("image {i} has no pixels or an invalid size"));
+            return AegonStatus::ErrInvalidArg;
+        };
+        // The last row may end before the full stride.
+        let len = len.saturating_sub(stride.saturating_sub(row));
+        let rgb = unsafe { std::slice::from_raw_parts(img.rgb, len) };
+        match RgbImage::new(rgb, img.width as usize, img.height as usize, stride) {
+            Ok(v) => views.push((v, (img.max_tokens > 0).then_some(img.max_tokens as usize))),
+            Err(e) => {
+                set_last_error(format!("image {i}: {e}"));
+                return AegonStatus::ErrInvalidArg;
+            }
+        }
+    }
+    let text = match vision.tokenize_around_images(s.inner.tokenizer(), &prompt, image_count, add_bos) {
+        Ok(t) => t,
+        Err(e) => {
+            set_last_error(e);
+            return AegonStatus::ErrInvalidArg;
+        }
+    };
+    let embeds = match vision.encode(&views, &mut s.vision_totals) {
+        Ok(e) => e,
+        Err(e) => {
+            set_last_error(e);
+            return AegonStatus::ErrBackend;
+        }
+    };
+    run_prefill(s, &interleave(&text, &embeds))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_get_vision_stats(
+    session: *const AegonSession,
+    out_stats: *mut AegonVisionStats,
+) -> AegonStatus {
+    if session.is_null() || out_stats.is_null() {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let v = unsafe { &*session }.vision_totals;
+    unsafe {
+        *out_stats = AegonVisionStats {
+            images: v.images,
+            image_tokens: v.image_tokens,
+            encode_ms: v.encode_ms,
+            encoder_backend: v.backend,
+        }
+    };
     AegonStatus::Ok
 }
 
@@ -1121,19 +1284,27 @@ pub unsafe extern "C" fn aegon_generate(
     cb: AegonTokenCb,
     user_data: *mut c_void,
 ) -> AegonStatus {
-    if session.is_null() || prompt.is_null() {
-        return AegonStatus::ErrInvalidArg;
+    unsafe {
+        aegon_generate_multimodal(session, prompt, prompt_len, std::ptr::null(), 0, max_new_tokens, cb, user_data)
     }
-    let s = unsafe { &mut *session };
-    let bytes = unsafe { std::slice::from_raw_parts(prompt.cast::<u8>(), prompt_len) };
-    let prompt_str = String::from_utf8_lossy(bytes);
-    let ids = s.inner.tokenizer().encode(&prompt_str, s.inner.pos() == 0);
-    let ids_i32: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+}
 
-    let st = unsafe { aegon_prefill(session, ids_i32.as_ptr(), ids_i32.len()) };
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_generate_multimodal(
+    session: *mut AegonSession,
+    prompt: *const c_char,
+    prompt_len: usize,
+    images: *const AegonImage,
+    image_count: usize,
+    max_new_tokens: u32,
+    cb: AegonTokenCb,
+    user_data: *mut c_void,
+) -> AegonStatus {
+    let st = unsafe { aegon_session_prefill_multimodal(session, prompt, prompt_len, images, image_count) };
     if st != AegonStatus::Ok {
         return st;
     }
+    let s = unsafe { &mut *session };
 
     let eos_ids = s.inner.eos_token_ids().to_vec();
     let mut cur = match s.last_token {
@@ -1243,30 +1414,44 @@ pub unsafe extern "C" fn aegon_pack_file(
     cb: AegonPackProgressCb,
     user_data: *mut c_void,
 ) -> AegonStatus {
+    unsafe {
+        aegon_pack_file_with_vision(input_gguf_path, std::ptr::null(), output_aegon_path, profile, cb, user_data)
+    }
+}
+
+unsafe fn path_arg(p: *const c_char) -> std::path::PathBuf {
+    let c = unsafe { CStr::from_ptr(p) };
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Path::new(std::ffi::OsStr::from_bytes(c.to_bytes())).to_path_buf()
+    }
+    #[cfg(not(unix))]
+    {
+        Path::new(c.to_string_lossy().as_ref()).to_path_buf()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_pack_file_with_vision(
+    input_gguf_path: *const c_char,
+    vision_gguf_path: *const c_char,
+    output_aegon_path: *const c_char,
+    profile: AegonPackProfile,
+    cb: AegonPackProgressCb,
+    user_data: *mut c_void,
+) -> AegonStatus {
     if input_gguf_path.is_null() || output_aegon_path.is_null() {
         set_last_error("null path argument to aegon_pack_file");
         return AegonStatus::ErrInvalidArg;
     }
-    let in_cstr = unsafe { CStr::from_ptr(input_gguf_path) };
-    let out_cstr = unsafe { CStr::from_ptr(output_aegon_path) };
-    if in_cstr.to_bytes().is_empty() || out_cstr.to_bytes().is_empty() {
+    let in_path = unsafe { path_arg(input_gguf_path) };
+    let out_path = unsafe { path_arg(output_aegon_path) };
+    let vision_path = (!vision_gguf_path.is_null()).then(|| unsafe { path_arg(vision_gguf_path) });
+    if [Some(&in_path), Some(&out_path), vision_path.as_ref()].into_iter().flatten().any(|p| p.as_os_str().is_empty()) {
         set_last_error("empty path argument to aegon_pack_file");
         return AegonStatus::ErrInvalidArg;
     }
-
-    #[cfg(unix)]
-    let (in_path, out_path) = {
-        use std::os::unix::ffi::OsStrExt;
-        (
-            Path::new(std::ffi::OsStr::from_bytes(in_cstr.to_bytes())).to_path_buf(),
-            Path::new(std::ffi::OsStr::from_bytes(out_cstr.to_bytes())).to_path_buf(),
-        )
-    };
-    #[cfg(not(unix))]
-    let (in_path, out_path) = (
-        Path::new(in_cstr.to_string_lossy().as_ref()).to_path_buf(),
-        Path::new(out_cstr.to_string_lossy().as_ref()).to_path_buf(),
-    );
 
     let opts = PackOptions::new(PackProfile::from(profile));
     let mut progress_cb = |p: PackProgress| -> bool {
@@ -1281,7 +1466,7 @@ pub unsafe extern "C" fn aegon_pack_file(
     };
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pack_file(&in_path, &out_path, &opts, &mut progress_cb)
+        pack_file_with_vision(&in_path, vision_path.as_deref(), &out_path, &opts, &mut progress_cb)
     }));
 
     match result {
@@ -1305,6 +1490,7 @@ pub unsafe extern "C" fn aegon_pack_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aegon_core::pack::pack_file;
     use std::fs::File;
     use std::io::Write;
     use std::path::PathBuf;
