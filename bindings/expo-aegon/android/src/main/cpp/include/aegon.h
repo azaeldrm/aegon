@@ -28,7 +28,14 @@ typedef enum aegon_status {
     AEGON_ERR_BACKEND       = -4,
     AEGON_ERR_OOM           = -5,
     AEGON_ERR_CONTEXT_FULL  = -6,
+    AEGON_ERR_CANCELLED     = -7,
 } aegon_status_t;
+
+typedef enum aegon_pack_profile {
+    AEGON_PACK_Q4   = 0,
+    AEGON_PACK_Q3_M = 1,
+    AEGON_PACK_Q3_S = 2,
+} aegon_pack_profile_t;
 
 typedef struct aegon_engine_opts {
     aegon_backend_t backend;
@@ -56,6 +63,10 @@ typedef struct aegon_stats {
 /* Token callback: return 0 to continue, non-zero to stop generation early. */
 typedef int (*aegon_token_cb)(int32_t token_id, const char *piece_utf8, size_t piece_len, void *user_data);
 
+/* Pack progress callback: fraction in [0.0, 1.0], stage text (UTF-8, may be NULL).
+ * Return 0 to continue, non-zero to cancel packing. */
+typedef int (*aegon_pack_progress_cb)(float fraction, const char *stage, void *user_data);
+
 aegon_status_t aegon_engine_create(const aegon_engine_opts_t *opts, aegon_engine_t **out_engine);
 void aegon_engine_destroy(aegon_engine_t *engine);
 
@@ -76,6 +87,12 @@ aegon_status_t aegon_generate(aegon_session_t *session, const char *prompt, size
 
 aegon_status_t aegon_session_get_stats(const aegon_session_t *session, aegon_stats_t *out_stats);
 const char *aegon_last_error(void);
+
+/* Stream-pack a HuggingFace .gguf file (or HF safetensors model dir) to an .aegon v1 archive.
+ * Writes to <output_aegon_path>.tmp and renames atomically on completion.
+ * If cb returns non-zero, stops promptly, deletes the partial output, and returns AEGON_ERR_CANCELLED. */
+aegon_status_t aegon_pack_file(const char *input_gguf_path, const char *output_aegon_path,
+                               aegon_pack_profile_t profile, aegon_pack_progress_cb cb, void *user_data);
 
 #ifdef __cplusplus
 }

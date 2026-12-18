@@ -1,0 +1,386 @@
+package dev.aegon.chat.chat
+
+import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.engine.EngineState
+import dev.aegon.chat.engine.EngineStats
+import dev.aegon.chat.engine.GenerationEvent
+import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.models.ModelFormat
+import dev.aegon.chat.settings.AppSettings
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class ChatControllerTest {
+
+  private class FakeChatEngine(
+    private val resolvedBackend: Backend = Backend.HEXAGON,
+  ) : ChatEngine {
+    data class LoadCall(
+      val path: String,
+      val backend: Backend,
+      val contextLen: Int,
+      val speculative: Boolean,
+    )
+
+    private val _state = MutableStateFlow(EngineState())
+    override val state: StateFlow<EngineState> = _state.asStateFlow()
+    override val loadedModelPath: String? get() = _state.value.loadedModelPath
+    override val activeBackend: Backend? get() = _state.value.activeBackend
+    override val requestedBackend: Backend? get() = _state.value.requestedBackend
+    override val isLoaded: Boolean get() = _state.value.isLoaded
+    override val isGenerating: Boolean get() = _state.value.isGenerating
+
+    val loadCalls = mutableListOf<LoadCall>()
+    val generatedPrompts = mutableListOf<String>()
+    var resetCount = 0
+    var releaseCount = 0
+    var cancelCount = 0
+
+    var loadError: Throwable? = null
+    var generator: suspend (prompt: String, emit: suspend (GenerationEvent) -> Unit) -> Unit = { _, emit ->
+      emit(GenerationEvent.Token("Hello "))
+      emit(GenerationEvent.Token("world"))
+      emit(
+        GenerationEvent.Done(
+          EngineStats(
+            activeBackend = resolvedBackend,
+            prefillTokens = 24,
+            prefillMs = 120.0,
+            decodeTokens = 2,
+            decodeMs = 50.0,
+            ttftMs = 120.0,
+            outputTokens = 2,
+            cancelled = false,
+          ),
+        ),
+      )
+    }
+
+    override suspend fun load(
+      path: String,
+      backend: Backend,
+      contextLen: Int,
+      speculative: Boolean,
+      numThreads: Int,
+    ): Backend {
+      loadCalls += LoadCall(path, backend, contextLen, speculative)
+      loadError?.let { throw it }
+      _state.value = EngineState(
+        loadedModelPath = path,
+        requestedBackend = backend,
+        activeBackend = resolvedBackend,
+        contextLen = contextLen,
+        speculative = speculative,
+        isGenerating = false,
+      )
+      return resolvedBackend
+    }
+
+    override fun generate(
+      prompt: String,
+      maxTokens: Int,
+      temperature: Float,
+      topP: Float,
+      topK: Int,
+      seed: Long,
+    ): Flow<GenerationEvent> = flow {
+      generatedPrompts += prompt
+      _state.value = _state.value.copy(isGenerating = true)
+      try {
+        generator(prompt) { event -> emit(event) }
+      } finally {
+        _state.value = _state.value.copy(isGenerating = false)
+      }
+    }
+
+    override fun cancel() {
+      cancelCount++
+    }
+
+    override suspend fun reset() {
+      resetCount++
+    }
+
+    override suspend fun tokenize(text: String, addBos: Boolean): IntArray = IntArray(text.length / 3 + 1)
+
+    override suspend fun release() {
+      releaseCount++
+      _state.value = EngineState()
+    }
+
+    override fun close() {
+      _state.value = EngineState()
+    }
+  }
+
+  private fun sampleModel(
+    fileName: String = "gemma-4-E2B-it-q3_m.aegon",
+    family: ChatTemplateFamily = ChatTemplateFamily.GEMMA4,
+  ): InstalledModel = InstalledModel(
+    id = fileName,
+    file = File("/tmp/models/$fileName"),
+    allFiles = listOf(File("/tmp/models/$fileName")),
+    format = ModelFormat.AEGON,
+    sizeBytes = 2_000_000_000L,
+    familyLabel = "Gemma 4 E2B",
+    quantTag = "q3_m",
+    templateFamily = family,
+  )
+
+  @Test
+  fun sendStreamingDoneUpdatesMessagesAndStats() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+    val settings = AppSettings(backend = Backend.AUTO, contextSize = 4096, speculativeDecoding = true)
+
+    val job = controller.sendMessage("Hi there", model, settings)
+    assertNotNull(job)
+    job!!.join()
+
+    assertEquals(1, engine.loadCalls.size)
+    assertEquals(model.file.absolutePath, engine.loadCalls.first().path)
+
+    val messages = controller.messages.value
+    assertEquals(2, messages.size)
+    assertEquals(ChatRole.USER, messages[0].role)
+    assertEquals("Hi there", messages[0].content)
+    assertEquals(ChatRole.ASSISTANT, messages[1].role)
+    assertEquals("Hello world", messages[1].content)
+    assertFalse(messages[1].isStreaming)
+    assertNull(messages[1].error)
+    assertEquals("Hexagon NPU", messages[1].stats?.backendLabel)
+    assertEquals(24, messages[1].stats?.promptTokens)
+    assertEquals(2, messages[1].stats?.outputTokens)
+
+    val status = controller.engineStatus.value
+    assertTrue(status is ChatEngineStatus.Ready)
+    assertEquals(Backend.HEXAGON, (status as ChatEngineStatus.Ready).backend)
+  }
+
+  @Test
+  fun followUpTurnUsesIncrementalKvWithClosingTurnMarker() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.VULKAN)
+    val controller = ChatController(engine = engine, scope = this)
+    val gemmaModel = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4)
+    val settings = AppSettings()
+
+    controller.sendMessage("First question", gemmaModel, settings)!!.join()
+    controller.sendMessage("Second question", gemmaModel, settings)!!.join()
+
+    assertEquals(1, engine.loadCalls.size)
+    assertEquals(0, engine.resetCount)
+    assertEquals(2, engine.generatedPrompts.size)
+
+    // Turn 1: full Gemma 4 prompt
+    assertEquals("<|turn>user\nFirst question<turn|>\n<|turn>model\n", engine.generatedPrompts[0])
+    // Turn 2: closes previous model turn with <turn|>\n, appends new user turn, opens model turn
+    assertEquals("<turn|>\n<|turn>user\nSecond question<turn|>\n<|turn>model\n", engine.generatedPrompts[1])
+  }
+
+  @Test
+  fun followUpTurnQwenUsesImEndClosingMarker() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.CPU)
+    val controller = ChatController(engine = engine, scope = this)
+    val qwenModel = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val settings = AppSettings()
+
+    controller.sendMessage("Hello", qwenModel, settings)!!.join()
+    controller.sendMessage("Follow up", qwenModel, settings)!!.join()
+
+    assertEquals(0, engine.resetCount)
+    assertEquals(
+      "<|im_end|>\n<|im_start|>user\nFollow up<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+      engine.generatedPrompts[1],
+    )
+  }
+
+  @Test
+  fun trimmedHistoryResetsKvAndSendsFullTrimmedPrompt() = runTest {
+    val engine = FakeChatEngine()
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+    // Tight context window forces HistoryTrimmer to drop earlier turn on turn 2.
+    val settings = AppSettings(contextSize = 512, maxOutputTokens = 256)
+
+    val longFirstMsg = "word ".repeat(180).trim()
+    controller.sendMessage(longFirstMsg, model, settings)!!.join()
+    controller.sendMessage("Now a new question", model, settings)!!.join()
+
+    assertEquals(1, engine.resetCount)
+    assertEquals("<|turn>user\nNow a new question<turn|>\n<|turn>model\n", engine.generatedPrompts[1])
+  }
+
+  @Test
+  fun stopCancelsGenerationAndMarksTurnStoppedAndResetsNextTurn() = runTest {
+    val engine = FakeChatEngine()
+    val tokenGate = CompletableDeferred<Unit>()
+    val cancelGate = CompletableDeferred<Unit>()
+    var turn = 0
+    engine.generator = { _, emit ->
+      turn++
+      if (turn == 1) {
+        emit(GenerationEvent.Token("Partial"))
+        tokenGate.complete(Unit)
+        cancelGate.await()
+        emit(
+          GenerationEvent.Done(
+            EngineStats(
+              activeBackend = Backend.HEXAGON,
+              prefillTokens = 10,
+              prefillMs = 50.0,
+              decodeTokens = 1,
+              decodeMs = 20.0,
+              outputTokens = 1,
+              cancelled = true,
+            ),
+          ),
+        )
+      } else {
+        emit(GenerationEvent.Token("Fresh reply"))
+        emit(
+          GenerationEvent.Done(
+            EngineStats(
+              activeBackend = Backend.HEXAGON,
+              prefillTokens = 12,
+              prefillMs = 60.0,
+              decodeTokens = 2,
+              decodeMs = 30.0,
+              outputTokens = 2,
+              cancelled = false,
+            ),
+          ),
+        )
+      }
+    }
+
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+    val settings = AppSettings()
+
+    val job1 = controller.sendMessage("Start", model, settings)!!
+    tokenGate.await()
+    controller.stopGeneration()
+    assertEquals(1, engine.cancelCount)
+    cancelGate.complete(Unit)
+    job1.join()
+
+    val assistantMsg = controller.messages.value.last()
+    assertEquals("Partial", assistantMsg.content)
+    assertFalse(assistantMsg.isStreaming)
+    assertTrue(assistantMsg.stats?.stopped == true)
+
+    // Because turn 1 was cancelled, turn 2 must reset KV and send full formatted prompt.
+    controller.sendMessage("Next", model, settings)!!.join()
+    assertEquals(1, engine.resetCount)
+    assertTrue(engine.generatedPrompts[1].startsWith("<|turn>user\nStart"))
+  }
+
+  @Test
+  fun modelSwitchReleasesOldEngineAndLoadsNewModel() = runTest {
+    val engine = FakeChatEngine()
+    val controller = ChatController(engine = engine, scope = this)
+    val modelA = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4)
+    val modelB = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val settings = AppSettings()
+
+    controller.sendMessage("Hi A", modelA, settings)!!.join()
+    assertTrue(engine.isLoaded)
+
+    controller.onModelSwitched(modelB).join()
+    assertEquals(1, engine.releaseCount)
+    assertFalse(engine.isLoaded)
+    assertEquals(ChatEngineStatus.Idle, controller.engineStatus.value)
+
+    controller.sendMessage("Hi B", modelB, settings)!!.join()
+    assertEquals(2, engine.loadCalls.size)
+    assertEquals(modelB.file.absolutePath, engine.loadCalls[1].path)
+  }
+
+  @Test
+  fun settingsChangeRequiringReloadReleasesEngine() = runTest {
+    val engine = FakeChatEngine()
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+    val initial = AppSettings(backend = Backend.AUTO, contextSize = 4096, speculativeDecoding = true)
+
+    controller.sendMessage("Hi", model, initial)!!.join()
+    assertTrue(engine.isLoaded)
+
+    val updated = initial.copy(backend = Backend.VULKAN)
+    controller.onSettingsChanged(initial, updated)?.join()
+
+    assertEquals(1, engine.releaseCount)
+    assertFalse(engine.isLoaded)
+    assertEquals(ChatEngineStatus.Idle, controller.engineStatus.value)
+  }
+
+  @Test
+  fun errorPathSurfacesMessageOnAssistantAndStatus() = runTest {
+    val engine = FakeChatEngine()
+    engine.loadError = IllegalStateException("Failed to map model weights")
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+
+    controller.sendMessage("Hello", model, AppSettings())!!.join()
+
+    val assistantMsg = controller.messages.value.last()
+    assertFalse(assistantMsg.isStreaming)
+    assertEquals("Failed to map model weights", assistantMsg.error)
+    assertTrue(controller.engineStatus.value is ChatEngineStatus.Error)
+    assertEquals(
+      "Failed to map model weights",
+      (controller.engineStatus.value as ChatEngineStatus.Error).message,
+    )
+  }
+
+  @Test
+  fun newChatClearsMessagesAndResetsLoadedSession() = runTest {
+    val engine = FakeChatEngine()
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+
+    controller.sendMessage("Hello", model, AppSettings())!!.join()
+    assertEquals(2, controller.messages.value.size)
+
+    controller.newChat().join()
+    assertTrue(controller.messages.value.isEmpty())
+    assertEquals(1, engine.resetCount)
+  }
+
+  @Test
+  fun releaseEngineUnloadsModelAndReloadsOnNextTurn() = runTest {
+    val engine = FakeChatEngine()
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+
+    controller.sendMessage("Before background", model, AppSettings())!!.join()
+    assertTrue(engine.isLoaded)
+
+    controller.releaseEngine().join()
+    assertEquals(1, engine.releaseCount)
+    assertFalse(engine.isLoaded)
+    assertEquals(ChatEngineStatus.Idle, controller.engineStatus.value)
+
+    // After returning from background, next turn reloads and sends full history.
+    controller.sendMessage("After resume", model, AppSettings())!!.join()
+    assertEquals(2, engine.loadCalls.size)
+    assertTrue(engine.generatedPrompts[1].contains("Before background"))
+    assertTrue(engine.generatedPrompts[1].contains("After resume"))
+  }
+}

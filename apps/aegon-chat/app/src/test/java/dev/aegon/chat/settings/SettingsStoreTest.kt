@@ -1,0 +1,115 @@
+package dev.aegon.chat.settings
+
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.emptyPreferences
+import androidx.datastore.preferences.core.mutablePreferencesOf
+import dev.aegon.chat.chat.ChatTemplateFamily
+import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.DownloadPackChoice
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class SettingsStoreTest {
+
+  @get:Rule
+  val tempFolder = TemporaryFolder()
+
+  @Test
+  fun emptyPreferencesMapToDefaults() {
+    val settings = SettingsMapper.fromPreferences(emptyPreferences())
+    assertEquals(Backend.AUTO, settings.backend)
+    assertEquals(AppSettings.DEFAULT_TEMPERATURE, settings.temperature, 1e-6)
+    assertEquals(AppSettings.DEFAULT_MAX_OUTPUT_TOKENS, settings.maxOutputTokens)
+    assertEquals(AppSettings.DEFAULT_CONTEXT_SIZE, settings.contextSize)
+    assertTrue(settings.speculativeDecoding)
+    assertEquals(ChatTemplateFamily.AUTO, settings.chatTemplate)
+    assertEquals("", settings.systemPrompt)
+    assertEquals(DownloadPackChoice.Q3_M, settings.downloadPackChoice)
+    assertNull(settings.activeModelId)
+  }
+
+  @Test
+  fun outOfRangeAndInvalidValuesClampAndFallbackCleanly() {
+    val prefs = mutablePreferencesOf(
+      SettingsKeys.BACKEND to "BOGUS_BACKEND",
+      SettingsKeys.TEMPERATURE to 99.0,
+      SettingsKeys.MAX_OUTPUT_TOKENS to 12,
+      SettingsKeys.CONTEXT_SIZE to 999_999,
+      SettingsKeys.SPECULATIVE_DECODING to false,
+      SettingsKeys.CHAT_TEMPLATE to "UNKNOWN",
+      SettingsKeys.DOWNLOAD_PACK_CHOICE to "INVALID",
+      SettingsKeys.ACTIVE_MODEL_ID to "   ",
+    )
+
+    val settings = SettingsMapper.fromPreferences(prefs)
+    assertEquals(Backend.AUTO, settings.backend)
+    assertEquals(AppSettings.MAX_TEMPERATURE, settings.temperature, 1e-6)
+    assertEquals(AppSettings.MIN_OUTPUT_TOKENS, settings.maxOutputTokens)
+    assertEquals(AppSettings.MAX_CONTEXT_SIZE, settings.contextSize)
+    assertFalse(settings.speculativeDecoding)
+    assertEquals(ChatTemplateFamily.AUTO, settings.chatTemplate)
+    assertEquals(DownloadPackChoice.DEFAULT, settings.downloadPackChoice)
+    assertNull(settings.activeModelId)
+  }
+
+  @Test
+  fun reloadAndSessionResetPredicatesMatchEngineSemantics() {
+    val base = AppSettings()
+
+    assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.HEXAGON)))
+    assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(contextSize = 8192)))
+    assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(speculativeDecoding = false)))
+
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(temperature = 0.2)))
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(maxOutputTokens = 1024)))
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(systemPrompt = "Be brief.")))
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(chatTemplate = ChatTemplateFamily.GEMMA4)))
+
+    assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(temperature = 0.2)))
+    assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(systemPrompt = "Be brief.")))
+    assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(chatTemplate = ChatTemplateFamily.QWEN35)))
+    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(maxOutputTokens = 1024)))
+    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(downloadPackChoice = DownloadPackChoice.Q4)))
+  }
+
+  @Test
+  fun dataStoreRoundTripsAllSettings() = runTest {
+    val storeFile = tempFolder.newFile("aegon_settings_test.preferences_pb")
+    val dataStore = PreferenceDataStoreFactory.create(
+      scope = backgroundScope,
+      produceFile = { storeFile },
+    )
+    val store = SettingsStore(dataStore)
+
+    store.setBackend(Backend.VULKAN)
+    store.setTemperature(0.35)
+    store.setMaxOutputTokens(1024)
+    store.setContextSize(8192)
+    store.setSpeculativeDecoding(false)
+    store.setChatTemplate(ChatTemplateFamily.QWEN4)
+    store.setSystemPrompt("Answer concisely.")
+    store.setDownloadPackChoice(DownloadPackChoice.Q3_S)
+    store.setActiveModelId("Qwen3.5-2B-q3_s.aegon")
+
+    val loaded = store.settings.first()
+    assertEquals(Backend.VULKAN, loaded.backend)
+    assertEquals(0.35, loaded.temperature, 1e-6)
+    assertEquals(1024, loaded.maxOutputTokens)
+    assertEquals(8192, loaded.contextSize)
+    assertFalse(loaded.speculativeDecoding)
+    assertEquals(ChatTemplateFamily.QWEN4, loaded.chatTemplate)
+    assertEquals("Answer concisely.", loaded.systemPrompt)
+    assertEquals(DownloadPackChoice.Q3_S, loaded.downloadPackChoice)
+    assertEquals("Qwen3.5-2B-q3_s.aegon", loaded.activeModelId)
+
+    store.setActiveModelId(null)
+    assertNull(store.settings.first().activeModelId)
+  }
+}

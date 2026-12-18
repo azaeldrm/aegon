@@ -1,0 +1,177 @@
+package dev.aegon.chat.engine
+
+/**
+ * Exception thrown from `aegon_jni.cpp` carrying the native `aegon_status_t` code
+ * and the diagnostic message returned by `aegon_last_error()`.
+ */
+class AegonNativeException(
+    val statusCode: Int,
+    message: String,
+) : RuntimeException(message)
+
+/**
+ * Snapshot of `aegon_stats_t` constructed directly by `nativeGetStats` in JNI.
+ * Constructor signature MUST stay `(IIDIDJ)V` to match `aegon_jni.cpp`.
+ */
+data class NativeStats(
+    val activeBackend: Int,
+    val prefillTokens: Int,
+    val prefillMs: Double,
+    val decodeTokens: Int,
+    val decodeMs: Double,
+    val vtcmBytes: Long,
+)
+
+/**
+ * Streaming token callback invoked from `aegon_generate` via `aegon_jni.cpp`.
+ * Method signature MUST stay `onToken(ILjava/lang/String;)Z` to match `aegon_jni.cpp`.
+ * Return `true` to stop generation early, `false` to continue.
+ */
+fun interface TokenCallback {
+    fun onToken(tokenId: Int, piece: String): Boolean
+}
+
+/**
+ * Progress callback invoked from `aegon_pack_file` via `aegon_jni.cpp`.
+ * Method signature MUST stay `onProgress(FLjava/lang/String;)Z` to match `aegon_jni.cpp`.
+ * Return `true` to cancel packing early, `false` to continue.
+ */
+fun interface PackProgressListener {
+    fun onProgress(fraction: Float, stage: String): Boolean
+}
+
+object AegonNative {
+    const val BACKEND_AUTO = 0
+    const val BACKEND_CPU = 1
+    const val BACKEND_HEXAGON = 2
+    const val BACKEND_VULKAN = 3
+
+    const val STATUS_OK = 0
+    const val STATUS_ERR_INVALID_ARG = -1
+    const val STATUS_ERR_IO = -2
+    const val STATUS_ERR_FORMAT = -3
+    const val STATUS_ERR_BACKEND = -4
+    const val STATUS_ERR_OOM = -5
+    const val STATUS_ERR_CONTEXT_FULL = -6
+    const val STATUS_ERR_CANCELLED = -7
+
+    const val PACK_PROFILE_Q4 = 0
+    const val PACK_PROFILE_Q3_M = 1
+    const val PACK_PROFILE_Q3_S = 2
+
+    init {
+        // Load libaegon.so first so its C ABI symbols are resolved before libaegon_jni.so loads.
+        System.loadLibrary("aegon")
+        System.loadLibrary("aegon_jni")
+    }
+
+    @JvmStatic
+    external fun nativeSetEnv(name: String, value: String?, overwrite: Boolean): Boolean
+
+    @JvmStatic
+    external fun nativeGetLastError(): String
+
+    @JvmStatic
+    external fun nativeCreateEngine(
+        backend: Int,
+        numThreads: Int,
+        dspLibDir: String?,
+    ): Long
+
+    @JvmStatic
+    external fun nativeDestroyEngine(enginePtr: Long)
+
+    @JvmStatic
+    external fun nativeLoadModel(
+        enginePtr: Long,
+        modelPath: String,
+    ): Long
+
+    @JvmStatic
+    external fun nativeFreeModel(modelPtr: Long)
+
+    @JvmStatic
+    external fun nativeCreateSession(
+        modelPtr: Long,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    ): Long
+
+    @JvmStatic
+    external fun nativeResetSession(sessionPtr: Long)
+
+    @JvmStatic
+    external fun nativeDestroySession(sessionPtr: Long)
+
+    @JvmStatic
+    external fun nativeTokenize(
+        modelPtr: Long,
+        textUtf8: ByteArray,
+        addBos: Boolean,
+    ): IntArray
+
+    @JvmStatic
+    external fun nativePrefill(
+        sessionPtr: Long,
+        tokens: IntArray,
+    )
+
+    @JvmStatic
+    external fun nativeDecodeStep(sessionPtr: Long): Int
+
+    /**
+     * Runs `aegon_generate` synchronously on the calling thread.
+     * Returns `true` if generation stopped early due to cancellation, `false` otherwise.
+     */
+    @JvmStatic
+    external fun nativeGenerate(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+    ): Boolean
+
+    /**
+     * Thread-safe cooperative cancellation signal checked atomically inside the native token callback.
+     */
+    @JvmStatic
+    external fun nativeCancelGeneration(sessionPtr: Long)
+
+    @JvmStatic
+    external fun nativeGetStats(sessionPtr: Long): NativeStats
+
+    /**
+     * Runs `aegon_pack_file` synchronously on the calling thread.
+     * Returns [STATUS_OK] on completion or [STATUS_ERR_CANCELLED] if cancelled by [listener].
+     * Throws [AegonNativeException] on any other error.
+     */
+    @JvmStatic
+    external fun nativePackFile(
+        inputPath: String,
+        outputPath: String,
+        profile: Int,
+        listener: PackProgressListener?,
+    ): Int
+
+    /**
+     * Convenience Kotlin wrapper around [nativePackFile].
+     * Returns `true` if packing completed, `false` if cancelled via [listener].
+     */
+    fun packFile(
+        input: String,
+        output: String,
+        profile: PackProfile,
+        listener: PackProgressListener? = null,
+    ): Boolean {
+        val status = nativePackFile(
+            inputPath = input,
+            outputPath = output,
+            profile = profile.nativeCode,
+            listener = listener,
+        )
+        return status == STATUS_OK
+    }
+}
