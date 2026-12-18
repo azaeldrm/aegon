@@ -5,6 +5,60 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ---
 
+## 0. Current Best Verified Runs & North Star Scoreboard
+
+Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-18). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "grounded" = speculative decode while copying from the prompt. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
+
+**Gemma 4 E2B**
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`626.0`** (Q4) | **`22.8`** (Q4) | **`32.6`** | — | `2298 MiB` |
+| Hexagon v75 | `155.9` | `21.1` | `29.0` | — | **`1133 MiB`** |
+| Hybrid | `594.0` | `22.4` | `28.9` | `6.5 ms` | `2356 MiB` |
+
+**Qwen3.5-2B**
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`239.5`** (Q4) | **`36.4`** (Q4) | **`49.0`** | — | `2005 MiB` |
+| Hexagon v75 | `85.4` | `31.2` | `37.1` | — | **`982 MiB`** |
+| Hybrid | `221.6` | `30.6` | `36.6` | `12.7 ms` | `2044 MiB` |
+
+**Gemma 4 E4B**
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`216.3`** (Q4) | **`14.0`** (Q4) | **`22.1`** | — | `4071 MiB` |
+| Hexagon v75 | `50.6` | `13.8` | `16.7` | — | **`2206 MiB`** |
+| Hybrid | `186.8` | `13.6` | `16.3` | `15.4 ms` | `4145 MiB` |
+
+**Qwen3.5-4B**
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`99.1`** (Q4) | **`17.2`** (Q4) | `18.6` | — | — |
+| Hexagon v75 | `35.4` (Q4) | `15.2` | `19.1` | — | **`2089 MiB`** |
+| Hybrid | `88.7` | `16.1` | **`19.5`** | `26.0 ms` | `4271 MiB` |
+
+**Qwen4-35B-A3B** (MoE, `Q2_G32`)
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`10.6`** | `5.35` | `3.3` | — | `6.2–6.7 GB` |
+| Hexagon v75 (recommended) | `8.8` | **`5.40`** | **`4.1`** | — | **`2.6–3.0 GB`** |
+| Hybrid (staged) | `6.5` incl. GPU load and release | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
+
+**Gap to the references**
+
+| Model | Reference | Prefill: ours / reference | Decode: ours / reference |
+| :--- | :--- | :---: | :---: |
+| Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `626` / `1,118–6,176` | `22.8` plain, `32.6` grounded / `42–51` |
+| Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `626` / `617–715` | `22.8` plain, `32.6` grounded / `22–33` |
+| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `10.6` / up to `675` | `5.4` / `29–35` (`38.5–51.7` MTP) |
+
+---
+
 ## 1. Micro-Kernel & Hardware Ceilings (S24 Ultra)
 
 | Commit | Date | Target | Kernel / Probe | Measured Result | Oracle `max_abs_diff` |
@@ -187,6 +241,73 @@ End to end, `q3_m` packs, `--temp 0 --max-tokens 64 --max-ctx 2048`, `AEGON_SPEC
 - Prose rarely drafts, so it mostly runs single-token decode; its before/now change was mixed (−7% to +5%) and was not repeated, so treat it as no measured gain. Hybrid prefill runs on the GPU and swung widely with heat, so it is not compared.
 - One extra E4B hybrid run failed with `vkQueueSubmit` `-4` (`VK_ERROR_DEVICE_LOST`) during GPU prefill at 41.8 °C, before any Hexagon handoff. It did not recur in 4 runs with each DSP build at 40.7–41.8 °C; cause unknown. It is excluded from the table.
 - `Qwen4-35B-A3B` (`Q2_G32`, Hexagon): short `ORION-9472` check, same text before and after.
+
+---
+
+### H. `Q3_G32` UDMA kernels + GPU KV handoff + hybrid MoE (`feature/northstar-integrated`, 2026-12-18, S24 Ultra)
+
+**H1. `Q3_G32` kernels.** `Q3_G32` UDMA time in ms, `c50d14a → now`, median of 5 interleaved rounds at 30.0–32.1 °C, battery 6–7%:
+
+| Shape (rows×cols) | B=1 | B=2 | B=3 | B=4 | B=8–32 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `10240×2560` | `0.395 → 0.295` (1.34×, ~39 GB/s) | 1.88× | 1.55× | 1.22× | 1.17–1.18× |
+| `2560×10240` | `0.237 → 0.208` (1.14×, ~55 GB/s) | 1.93× | 1.37× | 1.08× | 1.08× |
+| `6144×1536` | `0.194 → 0.136` (1.43×, ~30 GB/s) | 1.58× | 1.37× | 1.15× | 1.13–1.14× |
+| `1536×12288` | `0.175 → 0.156` (1.12×) | — | — | — | — |
+| `2048×6144` | `0.127 → 0.112` (1.13×) | 1.82× | 1.35× | 1.07–1.09× | 1.07–1.09× |
+
+Fused gate+up GLU: E2B `0.395 → 0.277` (1.43×), E4B `0.831 → 0.603` (1.38×), Qwen3.5-4B `0.748 → 0.540` (1.39×), Qwen3.5-2B `0.338 → 0.304` (1.11×).
+
+- All 140 cases pass in every round: UDMA equals `l2fetch` exactly (`diff_l2 = 0`), no overrun, timeout or fallback.
+- The `45–54 GB/s` goal was **not** reached on `10240×2560` (~39) or `6144×1536` (~30). These shapes are now limited by compute.
+- Tile cap 64 vs 128 vs 256 rows: ≤ 1% difference, so it stays at 64.
+- `lm_head` (Q4) takes ~13% of a plain decode step on E4B (9.5 ms) and ~24% on Qwen3.5-2B (7.8 ms). It already uses UDMA; larger tiles gave 0.5–5%, so nothing changed there.
+
+**H2. End to end.** `q3_m`, `--max-tokens 64`, ~610-token needle + copy prompt, mean of 2 passes in different arm order, charging at 7–9%, 37.7–41.2 °C. Decode in tok/s, `c50d14a → now`:
+
+| Model | Backend | Grounded decode | `SPECULATIVE=0` decode | Hexagon prefill |
+| :--- | :---: | :---: | :---: | :---: |
+| Gemma 4 E2B | hexagon | `20.7 → 22.2` (+8%) | `16.1 → 19.9` (**+24%**) | `149.4 → 155.4` |
+| Gemma 4 E2B | hybrid | `20.8 → 22.1` (+6%) | `18.5 → 21.1` (+14%) | — (GPU) |
+| Qwen3.5-2B | hexagon | `31.5 → 33.5` (+6%) | `29.8 → 30.6` (+3%) | `79.7 → 83.5` |
+| Qwen3.5-2B | hybrid (1 pass) | `33.6 → 33.9` (+1%) | `30.2 → 30.6` (+1%) | — (GPU) |
+| Gemma 4 E4B | hexagon | `15.0 → 16.2` (+8%) | `11.4 → 12.7` (+11%) | `46.2 → 50.0` |
+| Gemma 4 E4B | hybrid | `14.7 → 16.2` (+10%) | `11.7 → 13.4` (+14%, new: 1 pass) | — (GPU) |
+| Qwen3.5-4B | hexagon | `17.6 → 19.1` (+8%) | `13.7 → 15.0` (+10%) | `30.8 → 32.5` |
+| Qwen3.5-4B | hybrid | `18.0 → 19.4` (+8%) | `14.0 → 16.0` (+14%) | — (GPU) |
+
+- Grounded text is character-identical before/after, with speculation on/off, and on both backends; every completed run returned `ORION-9472`.
+- Prose decode (1 run each, Hexagon, speculation on): E2B `20.7 → 24.6`, Qwen3.5-2B `29.4 → 29.7`, E4B `12.3 → 13.5`, Qwen3.5-4B `13.1 → 15.2`.
+- Prose **wording changed** on E2B and E4B with speculation on. The batched kernel now does one `qf32` accumulation per superblock instead of two, the likely cause (not proven). On E4B, speculation on and off already gave different prose before this change.
+- Hybrid GPU prefill fell as the phone heated up: E2B `559–594 → 152–258` tok/s, E4B `131–187 → 64–70` tok/s.
+
+**H3. Vulkan ↔ Hexagon KV handoff on the GPU.** Compute shaders convert Vulkan `Q8_G32` KV to and from Hexagon `Vhf`; the CPU only copies. Staging is allocated and paged in on a helper thread during prefill. ~1.44K-token prompt + follow-up turn, ms. CPU path = 2 runs; GPU path = 1 run of the final code at 39.5–40.0 °C:
+
+| Model | First Vk→Hex: CPU → GPU | Hex→Vk resync: CPU → GPU | Second Vk→Hex: CPU → GPU | Payload |
+| :--- | :---: | :---: | :---: | :---: |
+| Gemma 4 E2B | `31.6–38.5 → 6.5` | `29.7–48.7 → 15.5` | `23.2–26.5 → 6.6` | `15.8 MiB` |
+| Qwen3.5-2B | `37.6–89.9 → 12.7` | `44.3–79.9 → 17.7` | `54.1–70.2 → 13.1` | `37.2 MiB` |
+| Gemma 4 E4B | `47.4–67.5 → 15.4` | `35.6–47.0 → 23.0` | `23.2–38.5 → 11.1` | `44.7 MiB` |
+| Qwen3.5-4B | `85.4–93.9 → 26.0` | `80.0–85.3 → 33.1` | `66.6–69.7 → 29.2` | `96.4 MiB` |
+
+- Text is identical on the CPU and GPU paths for all 4 models. On the RTX 3090, GPU and CPU transfers are bit-exact (logit diff 0).
+- Goal `< 5–15 ms` (Vk→Hex) and `< 15–30 ms` (resync): met on E2B and Qwen3.5-2B, missed by 0.4 ms on E4B's first handoff, and missed on Qwen3.5-4B (copying 96 MiB dominates).
+- `AEGON_HYBRID_GPU_HANDOFF=0` selects the CPU path.
+
+**H4. `Qwen4-35B-A3B` hybrid.** Vulkan prefills, exports its state and is released before Hexagon loads. `--max-tokens 48`, speculation on, 41.1–41.5 °C, battery 9–10%:
+
+| Prompt | Backend | Prefill (tok/s) | Decode (tok/s) | Handoff (export + import) | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 613 tokens | hexagon | **`7.72`** | **`3.75`** | — | **`2777 MiB`** |
+| 613 tokens | hybrid (2 runs) | `4.42` / `4.78` | `3.28` / `2.07` | `110` / `178 ms` | `6517–6588 MiB` |
+| 1446 tokens | hexagon | **`8.38`** | **`3.42`** | — | **`2970 MiB`** |
+| 1446 tokens | hybrid | `6.45` | `2.80` | `191 ms` | `6770 MiB` |
+
+- **Hybrid loses to pure Hexagon here** at both lengths and uses more than twice the memory, so Hexagon stays the recommended and automatic backend for this model. Loading and releasing Vulkan plus starting Hexagon costs ~13 s, and the warm GPU prefills no faster than Hexagon. The release works: RSS falls from ~6.4 GB to 0.6–1.2 GB before Hexagon starts, with no out-of-memory kill.
+- Five more Hexagon runs of the 613-token prompt (both builds, 38.5–40.7 °C): `8.27–8.56` prefill, `3.95–4.06` decode.
+- **Open: the 613-token needle is unreliable on this 2-bit model.** Hexagon with the default cache misses `ORION-9472`, identically on `c50d14a` and this build, and Vulkan on the RTX 3090 misses it too. CPU, hybrid, and Hexagon with a 1000 or 2000 MiB cache find it. Repeated probes give identical logits, and every tested setup is about equally far from the CPU logits (RMS `2.08–2.20`), so the default cache is no worse than the others; why small numeric differences grow this large is not known. All 1446-token runs were correct.
+
+**H5. GPU device loss.** Five hybrid runs at 40.7–41.2 °C failed in GPU prefill with `vkQueueSubmit` `-4` (E4B once, Qwen3.5-2B four times in a row; 2 of the 5 on `c50d14a`). They are excluded above. It did not recur in 6 later Qwen3.5-2B runs at 40.5 °C; cause unknown. Hybrid sessions on the dense models now continue on Hexagon when GPU prefill fails (unit-tested; not yet triggered on the phone).
 
 ---
 
