@@ -1048,6 +1048,11 @@ pub struct VkContext {
     unmap_memory: PfnUnmapMemory,
     flush_mapped_mem: PfnFlushMappedMemoryRanges,
     invalidate_mapped_mem: PfnInvalidateMappedMemoryRanges,
+    create_shader: PfnCreateShaderModule,
+    destroy_shader: PfnDestroyShaderModule,
+    create_dsl: PfnCreateDescriptorSetLayout,
+    create_pipe_layout: PfnCreatePipelineLayout,
+    create_compute_pipes: PfnCreateComputePipelines,
     destroy_dsl: PfnDestroyDescriptorSetLayout,
     destroy_pipe_layout: PfnDestroyPipelineLayout,
     destroy_pipeline: PfnDestroyPipeline,
@@ -1767,6 +1772,11 @@ impl VkContext {
             unmap_memory,
             flush_mapped_mem,
             invalidate_mapped_mem,
+            create_shader,
+            destroy_shader,
+            create_dsl,
+            create_pipe_layout,
+            create_compute_pipes,
             destroy_dsl,
             destroy_pipe_layout,
             destroy_pipeline,
@@ -3542,6 +3552,117 @@ impl VkContext {
     pub fn submit_and_wait(&self) -> Result<(), String> {
         self.submit_async()?;
         self.wait_fence()
+    }
+
+    /// Compile a SPIR-V compute shader into a standalone pipeline with `num_bindings` storage
+    /// buffers and `push_bytes` of push constants. Caller destroys it via `destroy_compute_pipeline`.
+    pub fn create_compute_pipeline(
+        &self,
+        spv: &[u8],
+        num_bindings: u32,
+        push_bytes: u32,
+    ) -> Result<VkPipelineObj, String> {
+        if spv.len() % 4 != 0 {
+            return Err(format!("SPIR-V byte length {} is not a multiple of 4", spv.len()));
+        }
+        let words: Vec<u32> = spv
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let smci = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: spv.len(),
+            p_code: words.as_ptr(),
+        };
+        let mut sm: VkShaderModule = 0;
+        let rc = unsafe { (self.create_shader)(self.device, &smci, ptr::null(), &mut sm) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkCreateShaderModule failed: {rc}"));
+        }
+        let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
+            .map(|b| VkDescriptorSetLayoutBinding {
+                binding: b,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            })
+            .collect();
+        let dslci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: num_bindings,
+            p_bindings: bindings.as_ptr(),
+        };
+        let mut dsl: VkDescriptorSetLayout = 0;
+        let rc = unsafe { (self.create_dsl)(self.device, &dslci, ptr::null(), &mut dsl) };
+        if rc != VK_SUCCESS {
+            unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+            return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
+        }
+        let pcr = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: push_bytes,
+        };
+        let plci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &dsl,
+            push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
+            p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
+        };
+        let mut layout: VkPipelineLayout = 0;
+        let rc = unsafe { (self.create_pipe_layout)(self.device, &plci, ptr::null(), &mut layout) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.destroy_dsl)(self.device, dsl, ptr::null());
+                (self.destroy_shader)(self.device, sm, ptr::null());
+            }
+            return Err(format!("vkCreatePipelineLayout failed: {rc}"));
+        }
+        let entry = CString::new("main").unwrap();
+        let cpci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: sm,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = 0;
+        let rc = unsafe { (self.create_compute_pipes)(self.device, 0, 1, &cpci, ptr::null(), &mut pipeline) };
+        unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.destroy_pipe_layout)(self.device, layout, ptr::null());
+                (self.destroy_dsl)(self.device, dsl, ptr::null());
+            }
+            return Err(format!("vkCreateComputePipelines failed: {rc}"));
+        }
+        Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings })
+    }
+
+    pub fn destroy_compute_pipeline(&self, pipe: VkPipelineObj) {
+        unsafe {
+            (self.destroy_pipeline)(self.device, pipe.pipeline, ptr::null());
+            (self.destroy_pipe_layout)(self.device, pipe.layout, ptr::null());
+            (self.destroy_dsl)(self.device, pipe.dsl, ptr::null());
+        }
     }
 }
 

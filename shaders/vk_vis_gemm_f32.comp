@@ -1,0 +1,201 @@
+#version 450
+
+// Tiled 64x64x16 outer-product FP32 vision GEMM: Y[M, N] = X[M, K] * W[N, K]^T.
+// Weights stay packed F16 (uvec4 = 8 halves) in global memory; unpacked to FP32 in shared memory.
+// 128 threads (16x8), 8x4 micro-tile per thread with vec4 shared loads (3 LDS.128 -> 32 FMAs per k).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 w_slab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer PBuf  { float param_buf[]; };
+layout(std430, set = 0, binding = 3) buffer YBuf           { float y_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint M;
+    uint N;
+    uint K;
+    uint w_row_u4;   // (K + 7) / 8, zero-padded per row
+    uint w_u4_off;   // offset into w_slab in uvec4 units
+    uint x_v4_off;   // offset into x_buf in vec4 units
+    uint y_f32_off;  // offset into y_buf in f32 units
+    uint b_f32_off;  // offset into param_buf in f32 units
+    uint flags;      // 1=bias, 2=clamp_in, 4=clamp_out, 8=add_to_y, 16=gelu_tanh, 32=gelu_erf
+    float in_min;
+    float in_max;
+    float out_min;
+    float out_max;
+} pc;
+
+// Padded to 17 vec4s (68 floats) per K row for bank-conflict-free 128-bit vector reads.
+shared vec4 s_w[16][17];
+shared vec4 s_x[16][17];
+
+float gelu_tanh(float x) {
+    float inner = 0.79788456 * (x + 0.044715 * x * x * x);
+    float t = tanh(clamp(inner, -15.0, 15.0));
+    return 0.5 * x * (1.0 + t);
+}
+
+float gelu_erf(float x) {
+    float z = x * 0.7071067811865475;
+    float s = (z < 0.0) ? -1.0 : 1.0;
+    float az = abs(z);
+    float t = 1.0 / (1.0 + 0.3275911 * az);
+    float poly = t * (0.254829592
+        + t * (-0.284496736
+            + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    float e = s * (1.0 - poly * exp(-min(az * az, 80.0)));
+    return 0.5 * x * (1.0 + e);
+}
+
+float apply_epilogue(float v, float bias, uint flags) {
+    if ((flags & 1u) != 0u) v += bias;
+    if ((flags & 4u) != 0u) v = clamp(v, pc.out_min, pc.out_max);
+    if ((flags & 16u) != 0u) v = gelu_tanh(v);
+    if ((flags & 32u) != 0u) v = gelu_erf(v);
+    return v;
+}
+
+void store_row(uint row, vec4 acc, uint c0, vec4 bias, bool add_y) {
+    if (row >= pc.M) return;
+    uint yb = pc.y_f32_off + row * pc.N;
+    if (c0 + 0u < pc.N) {
+        float v = apply_epilogue(acc.x, bias.x, pc.flags);
+        if (add_y) y_buf[yb + c0 + 0u] += v; else y_buf[yb + c0 + 0u] = v;
+    }
+    if (c0 + 1u < pc.N) {
+        float v = apply_epilogue(acc.y, bias.y, pc.flags);
+        if (add_y) y_buf[yb + c0 + 1u] += v; else y_buf[yb + c0 + 1u] = v;
+    }
+    if (c0 + 2u < pc.N) {
+        float v = apply_epilogue(acc.z, bias.z, pc.flags);
+        if (add_y) y_buf[yb + c0 + 2u] += v; else y_buf[yb + c0 + 2u] = v;
+    }
+    if (c0 + 3u < pc.N) {
+        float v = apply_epilogue(acc.w, bias.w, pc.flags);
+        if (add_y) y_buf[yb + c0 + 3u] += v; else y_buf[yb + c0 + 3u] = v;
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tx = lid & 15u;          // 0..15 -> 4 consecutive cols tx*4 + 0..3
+    uint ty = lid >> 4u;          // 0..7  -> 8 rows: ty*4 + 0..3 and 32 + ty*4 + 0..3
+    uint n_base = gl_WorkGroupID.x * 64u;
+    uint m_base = gl_WorkGroupID.y * 64u;
+    if (n_base >= pc.N || m_base >= pc.M) return;
+
+    uint x_row_v4 = pc.K >> 2u;
+    bool clamp_in = (pc.flags & 2u) != 0u;
+
+    uint wn = lid >> 1u;          // 0..63
+    uint wk = lid & 1u;           // 0..1
+    uint wn_v4 = wn >> 2u;
+    uint wn_ln = wn & 3u;
+    uint g_n_load = n_base + wn;
+
+    uint xm = lid >> 2u;          // 0..31 (loaded twice: +0, +32)
+    uint xk = lid & 3u;           // 0..3
+    uint xm_v4 = xm >> 2u;
+    uint xm_ln = xm & 3u;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+    vec4 acc4 = vec4(0.0);
+    vec4 acc5 = vec4(0.0);
+    vec4 acc6 = vec4(0.0);
+    vec4 acc7 = vec4(0.0);
+
+    for (uint k0 = 0u; k0 < pc.K; k0 += 16u) {
+        uint g_ku4 = (k0 >> 3u) + wk;
+        uint kb = wk * 8u;
+        if (g_n_load < pc.N && g_ku4 < pc.w_row_u4) {
+            uvec4 packed = w_slab[pc.w_u4_off + g_n_load * pc.w_row_u4 + g_ku4];
+            vec2 a0 = unpackHalf2x16(packed.x);
+            vec2 a1 = unpackHalf2x16(packed.y);
+            vec2 a2 = unpackHalf2x16(packed.z);
+            vec2 a3 = unpackHalf2x16(packed.w);
+            s_w[kb + 0u][wn_v4][wn_ln] = a0.x;
+            s_w[kb + 1u][wn_v4][wn_ln] = a0.y;
+            s_w[kb + 2u][wn_v4][wn_ln] = a1.x;
+            s_w[kb + 3u][wn_v4][wn_ln] = a1.y;
+            s_w[kb + 4u][wn_v4][wn_ln] = a2.x;
+            s_w[kb + 5u][wn_v4][wn_ln] = a2.y;
+            s_w[kb + 6u][wn_v4][wn_ln] = a3.x;
+            s_w[kb + 7u][wn_v4][wn_ln] = a3.y;
+        } else {
+            s_w[kb + 0u][wn_v4][wn_ln] = 0.0;
+            s_w[kb + 1u][wn_v4][wn_ln] = 0.0;
+            s_w[kb + 2u][wn_v4][wn_ln] = 0.0;
+            s_w[kb + 3u][wn_v4][wn_ln] = 0.0;
+            s_w[kb + 4u][wn_v4][wn_ln] = 0.0;
+            s_w[kb + 5u][wn_v4][wn_ln] = 0.0;
+            s_w[kb + 6u][wn_v4][wn_ln] = 0.0;
+            s_w[kb + 7u][wn_v4][wn_ln] = 0.0;
+        }
+
+        uint g_kv4 = (k0 >> 2u) + xk;
+        uint xkb = xk * 4u;
+        uint g_m0 = m_base + xm;
+        vec4 v0 = vec4(0.0);
+        if (g_m0 < pc.M && g_kv4 < x_row_v4) {
+            v0 = x_buf[pc.x_v4_off + g_m0 * x_row_v4 + g_kv4];
+            if (clamp_in) v0 = clamp(v0, vec4(pc.in_min), vec4(pc.in_max));
+        }
+        s_x[xkb + 0u][xm_v4][xm_ln] = v0.x;
+        s_x[xkb + 1u][xm_v4][xm_ln] = v0.y;
+        s_x[xkb + 2u][xm_v4][xm_ln] = v0.z;
+        s_x[xkb + 3u][xm_v4][xm_ln] = v0.w;
+
+        uint g_m1 = m_base + xm + 32u;
+        vec4 v1 = vec4(0.0);
+        if (g_m1 < pc.M && g_kv4 < x_row_v4) {
+            v1 = x_buf[pc.x_v4_off + g_m1 * x_row_v4 + g_kv4];
+            if (clamp_in) v1 = clamp(v1, vec4(pc.in_min), vec4(pc.in_max));
+        }
+        s_x[xkb + 0u][xm_v4 + 8u][xm_ln] = v1.x;
+        s_x[xkb + 1u][xm_v4 + 8u][xm_ln] = v1.y;
+        s_x[xkb + 2u][xm_v4 + 8u][xm_ln] = v1.z;
+        s_x[xkb + 3u][xm_v4 + 8u][xm_ln] = v1.w;
+
+        barrier();
+
+        for (uint k = 0u; k < 16u; k++) {
+            vec4 w = s_w[k][tx];
+            vec4 xa = s_x[k][ty];
+            vec4 xb = s_x[k][ty + 8u];
+            acc0 = fma(vec4(xa.x), w, acc0);
+            acc1 = fma(vec4(xa.y), w, acc1);
+            acc2 = fma(vec4(xa.z), w, acc2);
+            acc3 = fma(vec4(xa.w), w, acc3);
+            acc4 = fma(vec4(xb.x), w, acc4);
+            acc5 = fma(vec4(xb.y), w, acc5);
+            acc6 = fma(vec4(xb.z), w, acc6);
+            acc7 = fma(vec4(xb.w), w, acc7);
+        }
+
+        barrier();
+    }
+
+    uint c0 = n_base + tx * 4u;
+    vec4 bias = vec4(0.0);
+    if ((pc.flags & 1u) != 0u) {
+        if (c0 + 0u < pc.N) bias.x = param_buf[pc.b_f32_off + c0 + 0u];
+        if (c0 + 1u < pc.N) bias.y = param_buf[pc.b_f32_off + c0 + 1u];
+        if (c0 + 2u < pc.N) bias.z = param_buf[pc.b_f32_off + c0 + 2u];
+        if (c0 + 3u < pc.N) bias.w = param_buf[pc.b_f32_off + c0 + 3u];
+    }
+
+    bool add_y = (pc.flags & 8u) != 0u;
+    uint r0 = m_base + ty * 4u;
+    store_row(r0 + 0u, acc0, c0, bias, add_y);
+    store_row(r0 + 1u, acc1, c0, bias, add_y);
+    store_row(r0 + 2u, acc2, c0, bias, add_y);
+    store_row(r0 + 3u, acc3, c0, bias, add_y);
+    store_row(r0 + 32u, acc4, c0, bias, add_y);
+    store_row(r0 + 33u, acc5, c0, bias, add_y);
+    store_row(r0 + 34u, acc6, c0, bias, add_y);
+    store_row(r0 + 35u, acc7, c0, bias, add_y);
+}
