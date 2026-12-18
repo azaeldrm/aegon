@@ -162,6 +162,7 @@ fn build_patterned_state(
     HandoffState {
         arch: QWEN4_MOE_HANDOFF_ARCH.to_string(),
         pos,
+        rope_delta: 0,
         layers,
         logits,
     }
@@ -421,6 +422,7 @@ fn qwen4_moe_35b_scale_hexagon_roundtrip_and_timing() {
     let state = HandoffState {
         arch: QWEN4_MOE_HANDOFF_ARCH.to_string(),
         pos,
+        rope_delta: 0,
         layers,
         logits: vec![0.25f32; cfg.vocab_size],
     };

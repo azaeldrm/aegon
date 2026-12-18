@@ -103,6 +103,8 @@ pub struct HandoffState {
     pub arch: String,
     /// Number of tokens already processed (the next token is written at `pos`).
     pub pos: usize,
+    /// Rotary position offset (`next_rope_pos - pos`) after multimodal M-RoPE image spans.
+    pub rope_delta: i64,
     /// Per state-slot layer state (see module docs for indexing).
     pub layers: Vec<LayerState>,
     /// Logits of the last processed token (empty when not computed).
@@ -194,6 +196,8 @@ pub enum VhfLayerRef<'a> {
 pub struct VhfTransferView<'a> {
     pub arch: &'a str,
     pub pos: usize,
+    /// Rotary position offset (`next_rope_pos - pos`) after multimodal M-RoPE image spans.
+    pub rope_delta: i64,
     pub layers: &'a [VhfLayerRef<'a>],
     pub logits: &'a [f32],
 }

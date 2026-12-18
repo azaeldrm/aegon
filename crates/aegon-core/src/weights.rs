@@ -1298,6 +1298,11 @@ fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
     let num_key_value_heads = get_u("qwen35.attention.head_count_kv", 2);
     let head_dim = get_u("qwen35.attention.key_length", 256);
     let rotary_dim = get_u("qwen35.rope.dimension_count", 64);
+    let mrope_sections = g
+        .meta_u64_array("qwen35.rope.dimension_sections")
+        .filter(|a| a.len() >= 3 && a[0] + a[1] + a[2] > 0)
+        .map(|a| [a[0] as usize, a[1] as usize, a[2] as usize])
+        .unwrap_or_else(|| Qwen35Config::default_mrope_sections(rotary_dim));
     let rope_theta = get_f("qwen35.rope.freq_base", 10_000_000.0);
     let rms_norm_eps = get_f("qwen35.attention.layer_norm_rms_epsilon", 1e-6);
 
@@ -1331,6 +1336,7 @@ fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
         num_key_value_heads,
         head_dim,
         rotary_dim,
+        mrope_sections,
         rope_theta,
         rms_norm_eps,
         ssm_conv_kernel,

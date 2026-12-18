@@ -134,6 +134,12 @@ impl HybridBackendSession for Gemma4VulkanSession {
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         Gemma4VulkanSession::prefill_tokens(self, tokens)
     }
+    fn prefill_spans(&mut self, spans: &[aegon_core::vision::PrefillSpan<'_>]) -> Result<(), String> {
+        Gemma4VulkanSession::prefill_spans(self, spans)
+    }
+    fn hidden_size(&self) -> Option<usize> {
+        Some(self.model.cfg.hidden_size)
+    }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         Gemma4VulkanSession::forward_token(self, token_id, compute_logits)
     }
@@ -159,6 +165,12 @@ impl HybridBackendSession for Gemma4HexagonSession {
     fn reset(&mut self) { Gemma4HexagonSession::reset(self); }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         Gemma4HexagonSession::prefill_tokens(self, tokens)
+    }
+    fn prefill_spans(&mut self, spans: &[aegon_core::vision::PrefillSpan<'_>]) -> Result<(), String> {
+        Gemma4HexagonSession::prefill_spans(self, spans)
+    }
+    fn hidden_size(&self) -> Option<usize> {
+        Some(self.model.cfg.hidden_size)
     }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         Gemma4HexagonSession::forward_token(self, token_id, compute_logits)
@@ -186,6 +198,12 @@ impl HybridBackendSession for Qwen35VulkanSession {
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         Qwen35VulkanSession::prefill_tokens(self, tokens)
     }
+    fn prefill_spans(&mut self, spans: &[aegon_core::vision::PrefillSpan<'_>]) -> Result<(), String> {
+        Qwen35VulkanSession::prefill_spans(self, spans)
+    }
+    fn hidden_size(&self) -> Option<usize> {
+        Some(self.model.cfg.hidden_size)
+    }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         Qwen35VulkanSession::forward_token(self, token_id, compute_logits)
     }
@@ -211,6 +229,12 @@ impl HybridBackendSession for Qwen35HexagonSession {
     fn reset(&mut self) { Qwen35HexagonSession::reset(self); }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         Qwen35HexagonSession::prefill_tokens(self, tokens)
+    }
+    fn prefill_spans(&mut self, spans: &[aegon_core::vision::PrefillSpan<'_>]) -> Result<(), String> {
+        Qwen35HexagonSession::prefill_spans(self, spans)
+    }
+    fn hidden_size(&self) -> Option<usize> {
+        Some(self.model.cfg.hidden_size)
     }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         Qwen35HexagonSession::forward_token(self, token_id, compute_logits)

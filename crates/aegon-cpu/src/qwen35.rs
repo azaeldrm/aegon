@@ -10,6 +10,7 @@ use aegon_core::handoff::{
 };
 use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, mrope_axis, spans_len};
 use aegon_core::weights::WeightSource;
 
 use crate::kernels::{f32_gemv, gemv_view_pool, rmsnorm};
@@ -233,6 +234,7 @@ pub struct Qwen35CpuSession {
     pub model: Arc<Qwen35CpuModel>,
     pub max_ctx: usize,
     pub pos: usize,
+    pub rope_delta: i64,
     pool: CpuPool,
     states: Vec<LayerState>,
     h: Vec<f32>,
@@ -301,6 +303,7 @@ impl Qwen35CpuSession {
         Self {
             max_ctx,
             pos: 0,
+            rope_delta: 0,
             pool: CpuPool::new(n_thr),
             states,
             h: vec![0.0f32; hs],
@@ -336,6 +339,7 @@ impl Qwen35CpuSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.rope_delta = 0;
         self.logits_valid = false;
         self.logits.fill(0.0);
         for st in &mut self.states {
@@ -356,7 +360,48 @@ impl Qwen35CpuSession {
         );
     }
 
+    #[inline]
+    fn next_rope_pos(&self) -> Result<u32, String> {
+        let p = self.pos as i64 + self.rope_delta;
+        if p < 0 {
+            return Err(format!("invalid negative rotary position {p}"));
+        }
+        Ok(p as u32)
+    }
+
+    pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        for span in spans {
+            if let PrefillSpan::Image(embeds) = *span {
+                embeds.validate(hs)?;
+            }
+        }
+        let total = spans_len(spans);
+        if total == 0 {
+            return Ok(());
+        }
+        if self.pos.saturating_add(total) > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let rope0 = self.next_rope_pos()?;
+        let (rows, next_rope) = flatten_spans(spans, rope0, true);
+        for (i, inp) in rows.iter().enumerate() {
+            self.forward_row(inp.row, inp.rope, i + 1 == rows.len())?;
+        }
+        self.rope_delta = next_rope as i64 - self.pos as i64;
+        Ok(())
+    }
+
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let rp = self.next_rope_pos()?;
+        self.forward_row(PrefillRow::Token(token_id), [rp; 3], compute_logits)
+    }
+
+    fn forward_row(&mut self, row: PrefillRow<'_>, rope: RopePos, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -366,15 +411,22 @@ impl Qwen35CpuSession {
         let hs = cfg.hidden_size;
         let eps = cfg.rms_norm_eps;
 
-        // 1. Token embedding lookup (no sqrt(hs) scaling in Qwen3.5!)
-        model
-            .weights
-            .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.h)?;
+        // 1. Token embedding lookup (no sqrt(hs) scaling in Qwen3.5) or ready image row
+        match row {
+            PrefillRow::Token(token_id) => {
+                model
+                    .weights
+                    .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.h)?;
+            }
+            PrefillRow::Embed(embed) => {
+                self.h.copy_from_slice(embed);
+            }
+        }
 
-        // Precompute RoPE cos/sin for Full Attention layers
-        let pos_f = pos as f32;
+        // Precompute interleaved M-RoPE cos/sin for Full Attention layers
+        let sections = cfg.mrope_sections;
         for (i, &inv_f) in model.inv_freq.iter().enumerate() {
-            let ang = pos_f * inv_f;
+            let ang = rope[mrope_axis(i, sections)] as f32 * inv_f;
             self.cos_buf[i] = ang.cos();
             self.sin_buf[i] = ang.sin();
         }
@@ -769,6 +821,7 @@ impl KvStateHandoff for Qwen35CpuSession {
         out.arch.clear();
         out.arch.push_str("qwen35");
         out.pos = pos;
+        out.rope_delta = self.rope_delta;
         out.layers.clear();
         out.layers.reserve(cfg.num_hidden_layers);
 
@@ -817,6 +870,12 @@ impl KvStateHandoff for Qwen35CpuSession {
         }
         if st.pos > self.max_ctx {
             return Err(format!("handoff pos {} exceeds CPU session max_ctx {}", st.pos, self.max_ctx));
+        }
+        if (st.pos as i64) + st.rope_delta < 0 {
+            return Err(format!(
+                "handoff pos {} + rope_delta {} is negative",
+                st.pos, st.rope_delta
+            ));
         }
         if st.layers.len() != cfg.num_hidden_layers {
             return Err(format!(
@@ -888,6 +947,7 @@ impl KvStateHandoff for Qwen35CpuSession {
         }
 
         self.pos = st.pos;
+        self.rope_delta = st.rope_delta;
         if st.logits.is_empty() {
             self.logits.fill(0.0);
             self.logits_valid = false;

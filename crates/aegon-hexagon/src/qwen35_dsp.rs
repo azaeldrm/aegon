@@ -19,6 +19,7 @@ use aegon_core::quant::{
     q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, mrope_axis, spans_len};
 use aegon_core::weights::WeightSource;
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
@@ -204,6 +205,12 @@ pub fn import_qwen35_state_into_bytes(
         return Err(format!(
             "handoff pos {} exceeds Hexagon effective max_ctx {} (session={}, model_cap={})",
             st.pos, eff_cap, session_max_ctx, layout.kv_capacity
+        ));
+    }
+    if (st.pos as i64) + st.rope_delta < 0 {
+        return Err(format!(
+            "handoff pos {} + rope_delta {} is negative",
+            st.pos, st.rope_delta
         ));
     }
     if st.layers.len() != layout.layers.len() {
@@ -401,6 +408,7 @@ pub fn export_qwen35_state_from_bytes(
     out.arch.clear();
     out.arch.push_str("qwen35");
     out.pos = pos;
+    out.rope_delta = 0;
 
     if out.layers.len() != layout.layers.len() {
         out.layers.clear();
@@ -555,6 +563,12 @@ pub fn import_qwen35_vhf_into_bytes(
         return Err(format!(
             "qwen35 hexagon vhf import: pos {} exceeds Hexagon effective max_ctx {} (session={}, model_cap={})",
             view.pos, eff_cap, session_max_ctx, layout.kv_capacity
+        ));
+    }
+    if (view.pos as i64) + view.rope_delta < 0 {
+        return Err(format!(
+            "qwen35 hexagon vhf import: pos {} + rope_delta {} is negative",
+            view.pos, view.rope_delta
         ));
     }
     if view.layers.len() != layout.layers.len() {
@@ -1386,10 +1400,27 @@ impl Drop for Qwen35HexagonModel {
     }
 }
 
+/// Fill one token's 128-float Hexagon RoPE table (`aux[0..half]` = cos, `aux[64..64+half]` = sin)
+/// using Qwen3.5 interleaved M-RoPE axes.
+#[inline]
+pub fn fill_qwen35_mrope_aux(
+    inv_freq: &[f32],
+    sections: [usize; 3],
+    rope: RopePos,
+    aux_128: &mut [f32],
+) {
+    for (i, &inv_f) in inv_freq.iter().enumerate() {
+        let ang = rope[mrope_axis(i, sections)] as f32 * inv_f;
+        aux_128[i] = ang.cos();
+        aux_128[64 + i] = ang.sin();
+    }
+}
+
 pub struct Qwen35HexagonSession {
     pub model: Arc<Qwen35HexagonModel>,
     pub max_ctx: usize,
     pub pos: usize,
+    pub rope_delta: i64,
     state_ptr: *mut u8,
     state_size: usize,
     state_dsp_va: u64,
@@ -1446,6 +1477,7 @@ impl Qwen35HexagonSession {
         Ok(Self {
             max_ctx: effective_ctx,
             pos: 0,
+            rope_delta: 0,
             state_ptr,
             state_size,
             state_dsp_va,
@@ -1475,6 +1507,7 @@ impl Qwen35HexagonSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.rope_delta = 0;
         self.verify_pending_batch = 0;
         self.logits_valid = false;
         self.logits.fill(0.0);
@@ -1538,6 +1571,15 @@ impl Qwen35HexagonSession {
         Ok(())
     }
 
+    #[inline]
+    fn next_rope_pos(&self) -> Result<u32, String> {
+        let p = self.pos as i64 + self.rope_delta;
+        if p < 0 {
+            return Err(format!("invalid negative rotary position {p}"));
+        }
+        Ok(p as u32)
+    }
+
     /// Batched speculative verification for Qwen3.5 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
     /// Captures per-step DeltaNet snapshots (`t = 0..B-2`) inside Method 12 while L2-hot so `commit_verify`
     /// restores state in `< 0.8 ms` on 4 HVX threads (Method 18) with ZERO layer replay!
@@ -1554,6 +1596,7 @@ impl Qwen35HexagonSession {
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let rope0 = self.next_rope_pos()?;
         self.ensure_verify_bufs()?;
 
         let model = Arc::clone(&self.model);
@@ -1567,13 +1610,9 @@ impl Qwen35HexagonSession {
                 tokens[t] as usize,
                 &mut self.verify_h_in[t * hs..(t + 1) * hs],
             )?;
-            let pos_f = (pos0 + t) as f32;
+            let r_cur = rope0 + t as u32;
             let a = &mut self.verify_aux[t * 128..(t + 1) * 128];
-            for (i, &inv_f) in model.inv_freq.iter().enumerate() {
-                let ang = pos_f * inv_f;
-                a[i] = ang.cos();
-                a[64 + i] = ang.sin();
-            }
+            fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, [r_cur; 3], a);
         }
 
         let mut dummy_in = 0u32;
@@ -1710,6 +1749,7 @@ impl Qwen35HexagonSession {
         }
         self.verify_pending_batch = 0;
         let pos0 = self.pos - batch_len;
+        // Text verification advances KV slots and rotary positions 1:1, so `rope_delta` stays valid after rollback.
         self.pos = pos0 + keep_tokens;
         if keep_tokens == batch_len || self.model.restore_entries.is_empty() {
             return Ok(());
@@ -1747,18 +1787,32 @@ impl Qwen35HexagonSession {
         Ok(())
     }
 
-    /// Batched 4-HVX INT8 `vrmpybusv` prefill (`B = 8` tokens per slab pass via DSP Method 12).
-    /// Streams every Q4 weight matrix from LPDDR5X ONCE per 8 prompt tokens!
-    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        if tokens.len() <= 1 {
-            for (i, &tok) in tokens.iter().enumerate() {
-                self.forward_token(tok, i + 1 == tokens.len())?;
+    /// Batched 4-HVX INT8 `vrmpybusv` prefill supporting mixed token and image spans (interleaved M-RoPE).
+    pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        for span in spans {
+            if let PrefillSpan::Image(embeds) = *span {
+                embeds.validate(hs)?;
             }
+        }
+        let total = spans_len(spans);
+        if total == 0 {
+            return Ok(());
+        }
+        if self.pos.saturating_add(total) > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let rope0 = self.next_rope_pos()?;
+        let (rows, next_rope) = flatten_spans(spans, rope0, true);
+        if rows.len() <= 1 {
+            for (i, inp) in rows.iter().enumerate() {
+                self.forward_row(inp.row, inp.rope, i + 1 == rows.len())?;
+            }
+            self.rope_delta = next_rope as i64 - self.pos as i64;
             return Ok(());
         }
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
-        let hs = cfg.hidden_size;
         let prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1773,27 +1827,26 @@ impl Qwen35HexagonSession {
         let mut stats = [0u64; 8];
 
         let mut offset = 0usize;
-        while offset < tokens.len() {
-            let b = (tokens.len() - offset).min(prefill_b);
+        while offset < rows.len() {
+            let b = (rows.len() - offset).min(prefill_b);
             let pos0 = self.pos;
             if pos0 + b > self.max_ctx {
                 return Err("context length exceeded".into());
             }
-            let is_final = offset + b == tokens.len();
+            let is_final = offset + b == rows.len();
 
             for t in 0..b {
-                model.weights.lookup_row_f32(
-                    "token_embd.weight",
-                    tokens[offset + t] as usize,
-                    &mut h_in_b[t * hs..(t + 1) * hs],
-                )?;
-                let pos_f = (pos0 + t) as f32;
-                let a = &mut aux_b[t * 128..(t + 1) * 128];
-                for (i, &inv_f) in model.inv_freq.iter().enumerate() {
-                    let ang = pos_f * inv_f;
-                    a[i] = ang.cos();
-                    a[64 + i] = ang.sin();
+                let dst = &mut h_in_b[t * hs..(t + 1) * hs];
+                match rows[offset + t].row {
+                    PrefillRow::Token(tok) => {
+                        model.weights.lookup_row_f32("token_embd.weight", tok as usize, dst)?;
+                    }
+                    PrefillRow::Embed(embed) => {
+                        dst.copy_from_slice(embed);
+                    }
                 }
+                let a = &mut aux_b[t * 128..(t + 1) * 128];
+                fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, rows[offset + t].rope, a);
             }
 
             for slab in &model.slabs {
@@ -1887,10 +1940,20 @@ impl Qwen35HexagonSession {
                 self.logits_valid = false;
             }
         }
+        self.rope_delta = next_rope as i64 - self.pos as i64;
         Ok(())
     }
 
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let rp = self.next_rope_pos()?;
+        self.forward_row(PrefillRow::Token(token_id), [rp; 3], compute_logits)
+    }
+
+    fn forward_row(&mut self, row: PrefillRow<'_>, rope: RopePos, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -1899,16 +1962,18 @@ impl Qwen35HexagonSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
 
-        model
-            .weights
-            .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.h)?;
-
-        let pos_f = pos as f32;
-        for (i, &inv_f) in model.inv_freq.iter().enumerate() {
-            let ang = pos_f * inv_f;
-            self.aux_buf[i] = ang.cos();
-            self.aux_buf[64 + i] = ang.sin();
+        match row {
+            PrefillRow::Token(token_id) => {
+                model
+                    .weights
+                    .lookup_row_f32("token_embd.weight", token_id as usize, &mut self.h)?;
+            }
+            PrefillRow::Embed(embed) => {
+                self.h.copy_from_slice(embed);
+            }
         }
+
+        fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, rope, &mut self.aux_buf);
 
         let t_dsp0 = std::time::Instant::now();
         let mut dsp_ticks = 0u64;
@@ -2054,6 +2119,9 @@ impl KvStateHandoff for Qwen35HexagonSession {
         let state_slice = unsafe { std::slice::from_raw_parts(self.state_ptr, self.state_size) };
         let logits = if self.logits_valid { &self.logits[..] } else { &[] };
         let res = export_qwen35_state_from_bytes(&self.model.state_layout, state_slice, self.pos, logits, out);
+        if res.is_ok() {
+            out.rope_delta = self.rope_delta;
+        }
         phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
         self.last_handoff_phases = phases;
         res
@@ -2084,6 +2152,7 @@ impl KvStateHandoff for Qwen35HexagonSession {
         phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
 
         self.pos = st.pos;
+        self.rope_delta = st.rope_delta;
         self.verify_pending_batch = 0;
         if st.logits.is_empty() {
             self.logits.fill(0.0);
@@ -2137,6 +2206,7 @@ impl KvStateHandoff for Qwen35HexagonSession {
         let view = VhfTransferView {
             arch: "qwen35",
             pos: self.pos,
+            rope_delta: self.rope_delta,
             layers: &layers,
             logits,
         };
@@ -2171,6 +2241,7 @@ impl KvStateHandoff for Qwen35HexagonSession {
         phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
 
         self.pos = view.pos;
+        self.rope_delta = view.rope_delta;
         self.verify_pending_batch = 0;
         if view.logits.is_empty() {
             self.logits.fill(0.0);

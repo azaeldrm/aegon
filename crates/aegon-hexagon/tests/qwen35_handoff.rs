@@ -39,6 +39,7 @@ fn synthetic_qwen35_config(num_layers: usize) -> Qwen35Config {
         num_key_value_heads: 2,
         head_dim: 256,
         rotary_dim: 64,
+        mrope_sections: [11, 11, 10],
         rope_theta: 10_000_000.0,
         rms_norm_eps: 1e-6,
         ssm_conv_kernel: 4,
@@ -62,6 +63,7 @@ fn qwen35_2b_like_config() -> Qwen35Config {
         num_key_value_heads: 2,
         head_dim: 256,
         rotary_dim: 64,
+        mrope_sections: [11, 11, 10],
         rope_theta: 10_000_000.0,
         rms_norm_eps: 1e-6,
         ssm_conv_kernel: 4,
@@ -105,6 +107,7 @@ fn build_patterned_state(cfg: &Qwen35Config, kv_cap: usize, pos: usize) -> Hando
     HandoffState {
         arch: "qwen35".to_string(),
         pos,
+        rope_delta: 0,
         layers,
         logits,
     }
@@ -388,6 +391,7 @@ fn hexagon_2k_positions_timing_and_roundtrip() {
     let state = HandoffState {
         arch: "qwen35".to_string(),
         pos,
+        rope_delta: 0,
         layers,
         logits: vec![0.5f32; cfg.vocab_size],
     };
@@ -568,6 +572,7 @@ fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     let view = VhfTransferView {
         arch: "qwen35",
         pos,
+        rope_delta: 0,
         layers: &borrowed,
         logits: &canon.logits,
     };
@@ -581,6 +586,7 @@ fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     let bad = VhfTransferView {
         arch: "gemma4",
         pos,
+        rope_delta: 0,
         layers: &borrowed,
         logits: &canon.logits,
     };
@@ -594,6 +600,7 @@ fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     let view_2k = VhfTransferView {
         arch: "qwen35",
         pos: hex_cap,
+        rope_delta: 0,
         layers: &layers_2k,
         logits: &[],
     };
@@ -605,4 +612,62 @@ fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         "[qwen35-2b hex 2K direct Vhf memcpy] import_vhf={direct_ms:.2} ms ({:.2} MiB)",
         view_2k.live_payload_bytes() as f64 / (1024.0 * 1024.0)
     );
+}
+
+#[test]
+fn qwen35_hexagon_mrope_aux_and_rope_delta_validation() {
+    use aegon_core::vision::mrope_axis;
+    use aegon_hexagon::qwen35_dsp::fill_qwen35_mrope_aux;
+
+    let rotary_dim = 64usize;
+    let rope_theta = 10_000_000.0f32;
+    let sections = [11usize, 11, 10];
+    let inv_freq: Vec<f32> = (0..rotary_dim / 2)
+        .map(|k| 1.0 / rope_theta.powf((2 * k) as f32 / rotary_dim as f32))
+        .collect();
+
+    let rope = [10u32, 13, 15];
+    let mut aux = [0.0f32; 128];
+    fill_qwen35_mrope_aux(&inv_freq, sections, rope, &mut aux);
+    for (i, &inv_f) in inv_freq.iter().enumerate() {
+        let ang = rope[mrope_axis(i, sections)] as f32 * inv_f;
+        assert_eq!(aux[i].to_bits(), ang.cos().to_bits(), "cos mismatch at pair {i}");
+        assert_eq!(aux[64 + i].to_bits(), ang.sin().to_bits(), "sin mismatch at pair {i}");
+    }
+
+    // Valid negative rope_delta passes; pos + rope_delta < 0 is rejected without mutating bytes.
+    let cfg = synthetic_qwen35_config(4);
+    let layout = Qwen35HexStateLayout::from_config(&cfg, 64);
+    let mut st = build_patterned_state(&cfg, 64, 30);
+    st.rope_delta = -18;
+    let mut buf = vec![0u8; layout.total_bytes];
+    import_qwen35_state_into_bytes(&layout, &mut buf, 64, &st).unwrap();
+
+    let sentinel = vec![0x7Au8; layout.total_bytes];
+    let mut untouched = sentinel.clone();
+    st.rope_delta = -31; // 30 + (-31) = -1 < 0
+    assert!(import_qwen35_state_into_bytes(&layout, &mut untouched, 64, &st).is_err());
+    assert_eq!(untouched, sentinel);
+
+    let borrowed = build_qwen35_hexagon_vhf_layers(&layout, &buf, 30).unwrap();
+    let ok_view = VhfTransferView {
+        arch: "qwen35",
+        pos: 30,
+        rope_delta: -18,
+        layers: &borrowed,
+        logits: &st.logits,
+    };
+    let mut dst_vhf = vec![0u8; layout.total_bytes];
+    import_qwen35_vhf_into_bytes(&layout, &mut dst_vhf, 64, &ok_view).unwrap();
+    assert_eq!(dst_vhf, buf);
+
+    let bad_view = VhfTransferView {
+        arch: "qwen35",
+        pos: 30,
+        rope_delta: -31,
+        layers: &borrowed,
+        logits: &st.logits,
+    };
+    assert!(import_qwen35_vhf_into_bytes(&layout, &mut untouched, 64, &bad_view).is_err());
+    assert_eq!(untouched, sentinel);
 }

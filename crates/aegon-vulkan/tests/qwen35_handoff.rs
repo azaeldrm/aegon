@@ -161,6 +161,7 @@ fn hexagon_byte_layout_roundtrip(
     HandoffState {
         arch: src.arch.clone(),
         pos: src.pos,
+        rope_delta: src.rope_delta,
         layers: out_layers,
         logits: src.logits.clone(),
     }
@@ -405,6 +406,7 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     let bad_view = VhfTransferView {
         arch: "gemma4",
         pos: prompt.len(),
+        rope_delta: 0,
         layers: &[],
         logits: &a_prefill_logits,
     };
