@@ -341,7 +341,7 @@ JNIEXPORT jlong JNICALL Java_expo_modules_aegon_AegonNative_nativeCreateEngine(
     jint num_threads,
     jstring dsp_lib_dir
 ) {
-    if (backend < AEGON_BACKEND_AUTO || backend > AEGON_BACKEND_VULKAN) {
+    if (backend < AEGON_BACKEND_AUTO || backend > AEGON_BACKEND_HYBRID) {
         throw_invalid_arg(env, "Invalid aegon_backend_t value");
         return 0;
     }

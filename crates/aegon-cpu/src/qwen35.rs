@@ -4,7 +4,11 @@
 use std::sync::Arc;
 
 use aegon_core::config::Qwen35Config;
-use aegon_core::quant::quantize_act_q8_g32;
+use aegon_core::handoff::{
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState as HandoffLayerState, RecurrentLayerState,
+    f32_to_f16_fast,
+};
+use aegon_core::quant::{f16_to_f32, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
@@ -198,6 +202,7 @@ pub struct Qwen35CpuSession {
     act_sum: Vec<i32>,
     cos_buf: Vec<f32>,
     sin_buf: Vec<f32>,
+    logits_valid: bool,
     pub logits: Vec<f32>,
 }
 
@@ -264,6 +269,7 @@ impl Qwen35CpuSession {
             act_sum: vec![0i32; max_act / 32],
             cos_buf: vec![0.0f32; cfg.rotary_dim / 2],
             sin_buf: vec![0.0f32; cfg.rotary_dim / 2],
+            logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         }
@@ -271,6 +277,8 @@ impl Qwen35CpuSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.logits_valid = false;
+        self.logits.fill(0.0);
         for st in &mut self.states {
             if let LayerState::DeltaNet(dn) = st {
                 dn.conv_hist.fill(0.0);
@@ -632,6 +640,154 @@ impl Qwen35CpuSession {
         }
 
         self.pos += 1;
+        self.logits_valid = compute_logits;
+        Ok(())
+    }
+}
+
+impl KvStateHandoff for Qwen35CpuSession {
+    fn handoff_arch(&self) -> &'static str {
+        "qwen35"
+    }
+
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        let kv_dim = n_kv * hd;
+        let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
+        let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
+        let pos = self.pos;
+
+        out.arch.clear();
+        out.arch.push_str("qwen35");
+        out.pos = pos;
+        out.layers.clear();
+        out.layers.reserve(cfg.num_hidden_layers);
+
+        for st in &self.states {
+            match st {
+                LayerState::FullAttn(kv) => {
+                    let mut layer = KvLayerF16::new(n_kv, hd, self.max_ctx, false);
+                    for p in 0..pos {
+                        let sbase = p * kv_dim;
+                        for h in 0..n_kv {
+                            let dbase = layer.offset(h, p);
+                            let ks = &kv.k[sbase + h * hd..sbase + (h + 1) * hd];
+                            let vs = &kv.v[sbase + h * hd..sbase + (h + 1) * hd];
+                            for d in 0..hd {
+                                layer.k[dbase + d] = f32_to_f16_fast(ks[d]);
+                                layer.v[dbase + d] = f32_to_f16_fast(vs[d]);
+                            }
+                        }
+                    }
+                    out.layers.push(HandoffLayerState::Kv(layer));
+                }
+                LayerState::DeltaNet(dn) => {
+                    debug_assert_eq!(dn.conv_hist.len(), conv_len);
+                    debug_assert_eq!(dn.s_mat.len(), s_len);
+                    out.layers.push(HandoffLayerState::Recurrent(RecurrentLayerState {
+                        conv: dn.conv_hist.clone(),
+                        s: dn.s_mat.clone(),
+                    }));
+                }
+            }
+        }
+
+        if self.logits_valid {
+            out.logits.resize(self.logits.len(), 0.0);
+            out.logits.copy_from_slice(&self.logits);
+        } else {
+            out.logits.clear();
+        }
+        Ok(())
+    }
+
+    fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        if st.arch != "qwen35" {
+            return Err(format!("handoff arch mismatch: expected \"qwen35\", got {:?}", st.arch));
+        }
+        if st.pos > self.max_ctx {
+            return Err(format!("handoff pos {} exceeds CPU session max_ctx {}", st.pos, self.max_ctx));
+        }
+        if st.layers.len() != cfg.num_hidden_layers {
+            return Err(format!(
+                "handoff layer count mismatch: expected {}, got {}",
+                cfg.num_hidden_layers,
+                st.layers.len()
+            ));
+        }
+        if !st.logits.is_empty() && st.logits.len() != cfg.vocab_size {
+            return Err(format!(
+                "handoff logits len mismatch: expected 0 or {}, got {}",
+                cfg.vocab_size,
+                st.logits.len()
+            ));
+        }
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        let kv_dim = n_kv * hd;
+        let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
+        let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
+
+        for (l, ls) in st.layers.iter().enumerate() {
+            if cfg.is_full_attention(l) {
+                let HandoffLayerState::Kv(kv) = ls else {
+                    return Err(format!("handoff layer {l}: expected LayerState::Kv"));
+                };
+                if kv.n_kv != n_kv || kv.head_dim != hd || kv.sliding || st.pos > kv.cap {
+                    return Err(format!(
+                        "handoff layer {l}: incompatible KV metadata (n_kv={} hd={} cap={} sliding={})",
+                        kv.n_kv, kv.head_dim, kv.cap, kv.sliding
+                    ));
+                }
+                let expected = kv.n_kv * kv.cap * kv.head_dim;
+                if kv.k.len() != expected || kv.v.len() != expected {
+                    return Err(format!("handoff layer {l}: kv buffer len mismatch"));
+                }
+            } else {
+                let HandoffLayerState::Recurrent(r) = ls else {
+                    return Err(format!("handoff layer {l}: expected LayerState::Recurrent"));
+                };
+                if r.conv.len() != conv_len || r.s.len() != s_len {
+                    return Err(format!("handoff layer {l}: DeltaNet len mismatch"));
+                }
+            }
+        }
+
+        for (dst_slot, src_slot) in self.states.iter_mut().zip(st.layers.iter()) {
+            match (dst_slot, src_slot) {
+                (LayerState::FullAttn(dst), HandoffLayerState::Kv(src)) => {
+                    for p in 0..st.pos {
+                        let dbase = p * kv_dim;
+                        for h in 0..n_kv {
+                            let sbase = src.offset(h, p);
+                            let kd = &mut dst.k[dbase + h * hd..dbase + (h + 1) * hd];
+                            let vd = &mut dst.v[dbase + h * hd..dbase + (h + 1) * hd];
+                            for d in 0..hd {
+                                kd[d] = f16_to_f32(src.k[sbase + d]);
+                                vd[d] = f16_to_f32(src.v[sbase + d]);
+                            }
+                        }
+                    }
+                }
+                (LayerState::DeltaNet(dst), HandoffLayerState::Recurrent(src)) => {
+                    dst.conv_hist.copy_from_slice(&src.conv);
+                    dst.s_mat.copy_from_slice(&src.s);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        self.pos = st.pos;
+        if st.logits.is_empty() {
+            self.logits.fill(0.0);
+            self.logits_valid = false;
+        } else {
+            self.logits.copy_from_slice(&st.logits);
+            self.logits_valid = true;
+        }
         Ok(())
     }
 }

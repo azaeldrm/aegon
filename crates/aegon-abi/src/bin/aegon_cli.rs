@@ -1,5 +1,6 @@
-//! `aegon-cli`: Command-line runner & benchmark for `.aegon` models (CPU & Hexagon v75).
-//! Usage: aegon-cli <model.aegon> [prompt] [--backend auto|cpu|hexagon] [--dsp-dir DIR] [--max-tokens N] [--threads T] [--temp F] [--raw]
+//! `aegon-cli`: Command-line runner & benchmark for `.aegon` / `.gguf` models
+//! (CPU, Hexagon v75, Vulkan Compute, and Hybrid Vulkan-prefill + Hexagon-decode).
+//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write;
@@ -9,7 +10,7 @@ use aegon::{
     AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonStats, AegonStatus,
     aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_last_error,
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
-    aegon_session_get_stats,
+    aegon_session_get_stats, read_proc_self_memory_kib, session_hybrid_stats,
 };
 
 unsafe extern "C" fn print_cb(
@@ -37,7 +38,7 @@ fn last_err() -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model.aegon> [prompt] [--backend auto|cpu|hexagon] [--dsp-dir DIR] [--max-tokens N] [--threads T] [--temp F] [--raw]");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...");
         std::process::exit(1);
     }
     let model_path = args[1].clone();
@@ -49,6 +50,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut num_threads = 0u32;
     let mut temp = 0.0f32;
     let mut raw_prompt = false;
+    let mut followups: Vec<String> = Vec::new();
+    let mut extended_stats = false;
 
     let mut i = 2usize;
     while i < args.len() {
@@ -59,6 +62,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     "cpu" => AegonBackend::Cpu,
                     "hexagon" | "dsp" | "npu" => AegonBackend::Hexagon,
                     "vulkan" | "gpu" => AegonBackend::Vulkan,
+                    "hybrid" => AegonBackend::Hybrid,
                     _ => AegonBackend::Auto,
                 };
             }
@@ -83,6 +87,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 temp = args[i].parse()?;
             }
             "--raw" => raw_prompt = true,
+            "--followup" => {
+                i += 1;
+                followups.push(args[i].clone());
+            }
+            "--stats" => extended_stats = true,
             other => prompt = other.to_string(),
         }
         i += 1;
@@ -153,6 +162,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if st != AegonStatus::Ok {
         eprintln!("Generation error: {}", last_err());
     }
+    // Multi-turn: each --followup continues the same session with a new user turn.
+    let is_qwen = model_path.to_ascii_lowercase().contains("qwen");
+    for (ti, f) in followups.iter().enumerate() {
+        let turn = if is_qwen {
+            format!("<|im_end|>\n<|im_start|>user\n{f}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
+        } else {
+            format!("<turn|>\n<|turn>user\n{f}<turn|>\n<|turn>model\n")
+        };
+        eprintln!("\n--- Turn {} ---", ti + 2);
+        let st = unsafe {
+            aegon_generate(session, turn.as_ptr().cast(), turn.len(), max_tokens, Some(print_cb), std::ptr::null_mut())
+        };
+        println!();
+        if st != AegonStatus::Ok {
+            eprintln!("Generation error (turn {}): {}", ti + 2, last_err());
+            break;
+        }
+    }
 
     let mut stats = AegonStats {
         active_backend: AegonBackend::Auto,
@@ -163,6 +190,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         vtcm_bytes: 0,
     };
     unsafe { aegon_session_get_stats(session, &mut stats) };
+    let hybrid_stats = unsafe { session_hybrid_stats(session) };
+    let mem_kib = read_proc_self_memory_kib();
     eprintln!(
         "\n--- Stats ({:?}, VTCM={:.1} MB) ---\n  Prefill: {} tokens in {:.1} ms ({:.2} tok/s)\n  Decode:  {} tokens in {:.1} ms ({:.2} tok/s)",
         stats.active_backend,
@@ -174,6 +203,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.decode_ms,
         stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6),
     );
+    if let Some(hs) = hybrid_stats {
+        eprintln!(
+            "  Hybrid:  {} handoffs ({} vk->hex {:.1} ms, {} hex->vk {:.1} ms, {:.2} MiB total, vk_released={})",
+            hs.handoff_count,
+            hs.prefill_to_decode_count,
+            hs.prefill_to_decode_ms,
+            hs.decode_to_prefill_count,
+            hs.decode_to_prefill_ms,
+            hs.total_handoff_bytes as f64 / (1024.0 * 1024.0),
+            hs.prefill_released,
+        );
+    }
+    if let Some(mem) = mem_kib {
+        let hwm_mib = mem.vm_hwm_kib.map(|k| k as f64 / 1024.0);
+        let rss_mib = mem.vm_rss_kib.map(|k| k as f64 / 1024.0);
+        if extended_stats || stats.active_backend == AegonBackend::Hybrid || hwm_mib.is_some() {
+            match (hwm_mib, rss_mib) {
+                (Some(hwm), Some(rss)) => {
+                    eprintln!("  Memory:  Peak RSS (VmHWM) {:.1} MiB, Current RSS (VmRSS) {:.1} MiB", hwm, rss);
+                }
+                (Some(hwm), None) => {
+                    eprintln!("  Memory:  Peak RSS (VmHWM) {:.1} MiB", hwm);
+                }
+                (None, Some(rss)) => {
+                    eprintln!("  Memory:  Current RSS (VmRSS) {:.1} MiB", rss);
+                }
+                (None, None) => {}
+            }
+        }
+    }
 
     unsafe {
         aegon_session_destroy(session);

@@ -36,6 +36,7 @@ internal object AegonNative {
   const val BACKEND_CPU = 1
   const val BACKEND_HEXAGON = 2
   const val BACKEND_VULKAN = 3
+  const val BACKEND_HYBRID = 4
 
   init {
     // Load the core C ABI first so its symbols are available in the linker namespace,

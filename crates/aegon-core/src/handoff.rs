@@ -1,0 +1,394 @@
+//! Backend-neutral session state handoff (Lever #4: Adreno Vulkan prefill → Hexagon decode).
+//!
+//! A session that can hand its state to another backend implements [`KvStateHandoff`]. The
+//! exchange format is [`HandoffState`]: the canonical per-layer state, close to the Hexagon
+//! backend's native layout (head-major FP16), and every backend converts at its own boundary.
+//!
+//! ## Canonical layouts
+//! - **Attention KV** ([`KvLayerF16`]): IEEE-754 FP16 bits, head-major `[n_kv][cap][head_dim]`
+//!   for both K and V, plain linear order within a head. (The Hexagon zero-shuffle `Vhf` cache
+//!   uses the same head-major slots but interleaves each 64-element block, elements 0..32 in even
+//!   and 32..64 in odd halfword lanes, as written by `hvx_store_f32_as_vhf`; the Hexagon backend
+//!   packs/unpacks that at its boundary.) For a sliding-window
+//!   layer (`sliding == true`) the cache is a ring: absolute position `p` lives in slot
+//!   `p % cap`. Otherwise position `p` lives in slot `p`.
+//! - **Recurrent state** ([`RecurrentLayerState`], Gated DeltaNet): `conv` is the causal conv1d
+//!   history `[(conv_kernel - 1)][qkv_dim]` f32, oldest row first; `s` is the recurrent matrix
+//!   `[n_v_heads][d_k][d_v]` f32. Backends whose native layout differs must transpose at their
+//!   own boundary and document it.
+//!
+//! [`HandoffState::layers`] is indexed by the backend's *state slot*: for Gemma 4 the KV producer
+//! layers `0..first_kv_shared_layer` (KV-shared layers own no state); for Qwen3.5 every decoder
+//! layer in order (full-attention layers carry `Kv`, DeltaNet layers `Recurrent`). Future
+//! architectures (e.g. Qwen4 MoE) reuse the same two variants.
+//!
+//! Only slots holding live positions need to be valid: an exporter may leave stale slots as-is
+//! and an importer must only read positions `live_range(pos)`.
+
+use crate::quant::f16_to_f32;
+
+/// One attention KV-producer layer in canonical FP16 head-major `[n_kv][cap][head_dim]` layout.
+#[derive(Clone, Debug, Default)]
+pub struct KvLayerF16 {
+    pub n_kv: usize,
+    pub head_dim: usize,
+    /// Number of slots per head.
+    pub cap: usize,
+    /// Ring buffer (sliding window): position `p` is stored in slot `p % cap`.
+    pub sliding: bool,
+    /// FP16 bits, `n_kv * cap * head_dim` elements.
+    pub k: Vec<u16>,
+    /// FP16 bits, `n_kv * cap * head_dim` elements.
+    pub v: Vec<u16>,
+}
+
+impl KvLayerF16 {
+    pub fn new(n_kv: usize, head_dim: usize, cap: usize, sliding: bool) -> Self {
+        let n = n_kv * cap * head_dim;
+        Self { n_kv, head_dim, cap, sliding, k: vec![0; n], v: vec![0; n] }
+    }
+
+    /// Resize (keeping allocations when the shape is unchanged).
+    pub fn reshape(&mut self, n_kv: usize, head_dim: usize, cap: usize, sliding: bool) {
+        self.n_kv = n_kv;
+        self.head_dim = head_dim;
+        self.cap = cap;
+        self.sliding = sliding;
+        let n = n_kv * cap * head_dim;
+        self.k.resize(n, 0);
+        self.v.resize(n, 0);
+    }
+
+    /// Absolute positions that are live after `pos` tokens have been processed.
+    #[inline]
+    pub fn live_range(&self, pos: usize) -> std::ops::Range<usize> {
+        let start = if self.sliding { pos.saturating_sub(self.cap) } else { 0 };
+        start..pos
+    }
+
+    /// Slot holding absolute position `p`.
+    #[inline]
+    pub fn slot(&self, p: usize) -> usize {
+        if self.sliding { p % self.cap } else { p }
+    }
+
+    /// Element offset of `(head, slot)` in `k` / `v`.
+    #[inline]
+    pub fn offset(&self, head: usize, slot: usize) -> usize {
+        (head * self.cap + slot) * self.head_dim
+    }
+}
+
+/// Gated DeltaNet recurrent state of one layer.
+#[derive(Clone, Debug, Default)]
+pub struct RecurrentLayerState {
+    /// conv1d history `[(conv_kernel - 1)][qkv_dim]` f32, oldest row first.
+    pub conv: Vec<f32>,
+    /// Recurrent matrix `[n_v_heads][d_k][d_v]` f32.
+    pub s: Vec<f32>,
+}
+
+#[derive(Clone, Debug)]
+pub enum LayerState {
+    Kv(KvLayerF16),
+    Recurrent(RecurrentLayerState),
+    /// The layer owns no state (e.g. a KV-shared layer when a backend chooses to index every layer).
+    None,
+}
+
+/// Full transferable session state.
+#[derive(Clone, Debug, Default)]
+pub struct HandoffState {
+    /// Architecture tag (e.g. `"gemma4"`, `"qwen35"`); importers reject a mismatch.
+    pub arch: String,
+    /// Number of tokens already processed (the next token is written at `pos`).
+    pub pos: usize,
+    /// Per state-slot layer state (see module docs for indexing).
+    pub layers: Vec<LayerState>,
+    /// Logits of the last processed token (empty when not computed).
+    pub logits: Vec<f32>,
+}
+
+impl HandoffState {
+    /// Bytes of state payload (for logging and RAM accounting).
+    pub fn payload_bytes(&self) -> usize {
+        let mut b = self.logits.len() * 4;
+        for l in &self.layers {
+            match l {
+                LayerState::Kv(kv) => b += (kv.k.len() + kv.v.len()) * 2,
+                LayerState::Recurrent(r) => b += (r.conv.len() + r.s.len()) * 4,
+                LayerState::None => {}
+            }
+        }
+        b
+    }
+}
+
+/// A session whose state can be moved to or from another backend's session of the same model.
+pub trait KvStateHandoff {
+    /// Architecture tag written into [`HandoffState::arch`].
+    fn handoff_arch(&self) -> &'static str;
+    /// Write this session's state into `out`, reusing its allocations where possible.
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String>;
+    /// Replace this session's state with `st`. On error the session must be left reset or unchanged.
+    fn import_state(&mut self, st: &HandoffState) -> Result<(), String>;
+}
+
+/// Copy the live positions of `src` into `dst` (same `n_kv` / `head_dim`), remapping slots when the
+/// capacities or ring modes differ. Errors when `dst` cannot hold the live window.
+pub fn copy_kv_remap(src: &KvLayerF16, dst: &mut KvLayerF16, pos: usize) -> Result<(), String> {
+    if src.n_kv != dst.n_kv || src.head_dim != dst.head_dim {
+        return Err(format!(
+            "kv shape mismatch: src n_kv={} hd={} dst n_kv={} hd={}",
+            src.n_kv, src.head_dim, dst.n_kv, dst.head_dim
+        ));
+    }
+    let live = src.live_range(pos);
+    if !dst.sliding && pos > dst.cap {
+        return Err(format!("kv destination cap {} < pos {}", dst.cap, pos));
+    }
+    let hd = src.head_dim;
+    let same_layout = src.cap == dst.cap && src.sliding == dst.sliding;
+    for h in 0..src.n_kv {
+        if same_layout && !src.sliding {
+            let o = src.offset(h, 0);
+            let n = pos * hd;
+            dst.k[o..o + n].copy_from_slice(&src.k[o..o + n]);
+            dst.v[o..o + n].copy_from_slice(&src.v[o..o + n]);
+            continue;
+        }
+        let start = if dst.sliding { live.start.max(pos.saturating_sub(dst.cap)) } else { live.start };
+        for p in start..pos {
+            let so = src.offset(h, src.slot(p));
+            let d_o = dst.offset(h, dst.slot(p));
+            dst.k[d_o..d_o + hd].copy_from_slice(&src.k[so..so + hd]);
+            dst.v[d_o..d_o + hd].copy_from_slice(&src.v[so..so + hd]);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fast FP16 <-> F32 (branch-light, auto-vectorizable). Round-to-nearest-even on the normal range.
+// ---------------------------------------------------------------------------------------------
+
+/// f32 → f16 bits, branch-light (normals, subnormals, overflow → inf). NaN maps to a quiet NaN.
+#[inline(always)]
+pub fn f32_to_f16_fast(x: f32) -> u16 {
+    // Algorithm after F. Giesen's "float_to_half_fast3_rtne".
+    let f32infty: u32 = 255 << 23;
+    let f16max: u32 = (127 + 16) << 23;
+    let denorm_magic_bits: u32 = ((127 - 15) + (23 - 10) + 1) << 23;
+    let sign_mask: u32 = 0x8000_0000;
+    let bits = x.to_bits();
+    let sign = bits & sign_mask;
+    let f = bits ^ sign;
+    let o: u32 = if f >= f16max {
+        if f > f32infty { 0x7e00 } else { 0x7c00 }
+    } else if f < (113 << 23) {
+        let v = f32::from_bits(f) + f32::from_bits(denorm_magic_bits);
+        v.to_bits().wrapping_sub(denorm_magic_bits)
+    } else {
+        let mant_odd = (f >> 13) & 1;
+        let f2 = f.wrapping_add(((15u32.wrapping_sub(127)) << 23).wrapping_add(0xfff));
+        f2.wrapping_add(mant_odd) >> 13
+    };
+    (o | (sign >> 16)) as u16
+}
+
+// ---------------------------------------------------------------------------------------------
+// Vulkan Q8_G32 KV layout (vk_qknorm_rope_q8.comp / vk_attn_q8.comp):
+//   q8: u32 words, slot-major `[cap][n_kv * hd / 4]`, each word = packSnorm4x8(x / amax)
+//       (byte i = round(clamp(x_i / amax, -1, 1) * 127) as i8, little-endian lanes).
+//   sc: u32 words, slot-major `[cap][n_kv * hd / 64]`, each word = packHalf2x16(amax_g0, amax_g1)
+//       (one f16 amax per 32-element group, low half = even group).
+//   Dequant: x = max(q / 127, -1) * amax.
+// ---------------------------------------------------------------------------------------------
+
+/// Q8_G32 slot-major → canonical FP16 head-major for absolute positions `positions` of one K or V
+/// tensor. `q8` / `sc` are the tensor's word arrays (starting at slot 0); `src_cap` / `src_sliding`
+/// describe the Vulkan slot mapping; `dst` describes the canonical layer (its `k` or `v` is `out`).
+pub fn q8g32_to_f16_head_major(
+    q8: &[u32],
+    sc: &[u32],
+    n_kv: usize,
+    hd: usize,
+    src_cap: usize,
+    src_sliding: bool,
+    dst_cap: usize,
+    dst_sliding: bool,
+    positions: std::ops::Range<usize>,
+    out: &mut [u16],
+) {
+    debug_assert!(hd % 64 == 0, "Q8_G32 KV needs head_dim % 64 == 0");
+    let kv_dim = n_kv * hd;
+    let q8_stride = kv_dim / 4;
+    let sc_stride = kv_dim / 64;
+    let hd_q8 = hd / 4;
+    let hd_sc = hd / 64;
+    for p in positions {
+        let ss = if src_sliding { p % src_cap } else { p };
+        let ds = if dst_sliding { p % dst_cap } else { p };
+        for h in 0..n_kv {
+            let qrow = &q8[ss * q8_stride + h * hd_q8..ss * q8_stride + (h + 1) * hd_q8];
+            let srow = &sc[ss * sc_stride + h * hd_sc..ss * sc_stride + (h + 1) * hd_sc];
+            let o = (h * dst_cap + ds) * hd;
+            let dst = &mut out[o..o + hd];
+            for (g, d32) in dst.chunks_exact_mut(32).enumerate() {
+                let sw = srow[g >> 1];
+                let amax = f16_to_f32(if g & 1 == 0 { sw as u16 } else { (sw >> 16) as u16 });
+                let s = amax * (1.0 / 127.0);
+                let words = &qrow[g * 8..g * 8 + 8];
+                for (w, d4) in words.iter().zip(d32.chunks_exact_mut(4)) {
+                    let b = w.to_le_bytes();
+                    for i in 0..4 {
+                        let q = (b[i] as i8).max(-127) as f32;
+                        d4[i] = f32_to_f16_fast(q * s);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Canonical FP16 head-major → Vulkan Q8_G32 slot-major for absolute positions `positions`
+/// (inverse of [`q8g32_to_f16_head_major`], same quantizer as the Vulkan KV write shader).
+pub fn f16_head_major_to_q8g32(
+    src: &[u16],
+    n_kv: usize,
+    hd: usize,
+    src_cap: usize,
+    src_sliding: bool,
+    dst_cap: usize,
+    dst_sliding: bool,
+    positions: std::ops::Range<usize>,
+    q8: &mut [u32],
+    sc: &mut [u32],
+) {
+    debug_assert!(hd % 64 == 0, "Q8_G32 KV needs head_dim % 64 == 0");
+    let kv_dim = n_kv * hd;
+    let q8_stride = kv_dim / 4;
+    let sc_stride = kv_dim / 64;
+    let hd_q8 = hd / 4;
+    let hd_sc = hd / 64;
+    let mut tmp = [0f32; 32];
+    for p in positions {
+        let ss = if src_sliding { p % src_cap } else { p };
+        let ds = if dst_sliding { p % dst_cap } else { p };
+        for h in 0..n_kv {
+            let o = (h * src_cap + ss) * hd;
+            let row = &src[o..o + hd];
+            let qbase = ds * q8_stride + h * hd_q8;
+            let sbase = ds * sc_stride + h * hd_sc;
+            for g in 0..hd / 32 {
+                let mut amax = 0f32;
+                for i in 0..32 {
+                    tmp[i] = f16_to_f32(row[g * 32 + i]);
+                    amax = amax.max(tmp[i].abs());
+                }
+                let h16 = crate::quant::f32_to_f16(amax) as u32;
+                let w = &mut sc[sbase + (g >> 1)];
+                *w = if g & 1 == 0 { (*w & 0xffff_0000) | h16 } else { (*w & 0xffff) | (h16 << 16) };
+                let inv = if amax > 0.0 { 1.0 / amax } else { 0.0 };
+                for j in 0..8 {
+                    let mut b = [0u8; 4];
+                    for i in 0..4 {
+                        let v = (tmp[j * 4 + i] * inv).clamp(-1.0, 1.0) * 127.0;
+                        b[i] = (v.round() as i8) as u8;
+                    }
+                    q8[qbase + g * 8 + j] = u32::from_le_bytes(b);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quant::f32_to_f16;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn f(&mut self) -> f32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+        }
+    }
+
+    #[test]
+    fn fast_f16_matches_reference() {
+        let mut r = Lcg(7);
+        for _ in 0..200_000 {
+            let x = r.f() * 70000.0 * r.f().abs().powi(6);
+            let (a, b) = (f32_to_f16_fast(x), f32_to_f16(x));
+            // The reference rounds ties up and truncates subnormals; the fast path is true RNE, so
+            // allow 1 ulp where it is at least as close to x.
+            assert!(a.abs_diff(b) <= 1, "x={x}");
+            if a != b {
+                let (ea, eb) = ((f16_to_f32(a) - x).abs(), (f16_to_f32(b) - x).abs());
+                assert!(ea <= eb, "x={x} fast={a} ref={b}");
+            }
+        }
+        for x in [0.0f32, -0.0, 1.0, -1.0, 65504.0, 65520.0, 1e-8, -6.2e-5, f32::INFINITY] {
+            assert_eq!(f32_to_f16_fast(x), f32_to_f16(x), "x={x}");
+        }
+    }
+
+    #[test]
+    fn q8_roundtrip_with_ring_remap() {
+        let (n_kv, hd, cap) = (2usize, 128usize, 16usize);
+        let pos = 37usize; // ring wrapped twice
+        let mut r = Lcg(1);
+        let mut canon = KvLayerF16::new(n_kv, hd, cap, true);
+        for x in canon.k.iter_mut() {
+            *x = f32_to_f16(r.f() * 3.0);
+        }
+        let words = cap * n_kv * hd / 4;
+        let (mut q8, mut sc) = (vec![0u32; words], vec![0u32; cap * n_kv * hd / 64]);
+        let live = canon.live_range(pos);
+        f16_head_major_to_q8g32(&canon.k, n_kv, hd, cap, true, cap, true, live.clone(), &mut q8, &mut sc);
+        let mut back = vec![0u16; canon.k.len()];
+        q8g32_to_f16_head_major(&q8, &sc, n_kv, hd, cap, true, cap, true, live.clone(), &mut back);
+        for p in live {
+            for h in 0..n_kv {
+                let o = canon.offset(h, canon.slot(p));
+                for g in 0..hd / 32 {
+                    let amax = (0..32).map(|i| f16_to_f32(canon.k[o + g * 32 + i]).abs()).fold(0f32, f32::max);
+                    for i in 0..32 {
+                        let a = f16_to_f32(canon.k[o + g * 32 + i]);
+                        let b = f16_to_f32(back[o + g * 32 + i]);
+                        assert!((a - b).abs() <= amax / 127.0 * 0.51 + 2e-3, "p={p} h={h} a={a} b={b}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn remap_ring_into_linear_and_back() {
+        let (n_kv, hd) = (1usize, 64usize);
+        let pos = 40usize;
+        let mut src = KvLayerF16::new(n_kv, hd, 16, true);
+        for p in src.live_range(pos) {
+            let o = src.offset(0, src.slot(p));
+            src.k[o..o + hd].fill(p as u16);
+            src.v[o..o + hd].fill(1000 + p as u16);
+        }
+        let mut big = KvLayerF16::new(n_kv, hd, 64, true);
+        copy_kv_remap(&src, &mut big, pos).unwrap();
+        for p in src.live_range(pos) {
+            let o = big.offset(0, big.slot(p));
+            assert_eq!(big.k[o], p as u16);
+            assert_eq!(big.v[o + hd - 1], 1000 + p as u16);
+        }
+        let mut back = KvLayerF16::new(n_kv, hd, 16, true);
+        copy_kv_remap(&big, &mut back, pos).unwrap();
+        for p in src.live_range(pos) {
+            let o = back.offset(0, back.slot(p));
+            assert_eq!(back.k[o], p as u16);
+        }
+        let mut lin_small = KvLayerF16::new(n_kv, hd, 32, false);
+        assert!(copy_kv_remap(&src, &mut lin_small, pos).is_err());
+    }
+}
