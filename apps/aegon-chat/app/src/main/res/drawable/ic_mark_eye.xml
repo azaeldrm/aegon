@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Aegon mark "Hex Coil" (B). Geometry copied point for point from design/aegon-revamp/assets/mark. Never redraw. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="100dp"
+    android:height="100dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+  <path
+      android:pathData="M63.52,28.07 L70.03,28.07 L68.17,30.55 Z"
+      android:fillColor="#FFFFFFFF" />
+</vector>

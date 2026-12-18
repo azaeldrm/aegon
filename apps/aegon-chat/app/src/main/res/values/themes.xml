@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-  <style name="Theme.AegonChat" parent="android:Theme.Material.Light.NoActionBar">
-    <item name="android:windowBackground">@android:color/white</item>
+  <!-- Dark is the app's default theme, so the launch window is ink whatever the system mode. -->
+  <style name="Theme.AegonChat" parent="android:Theme.Material.NoActionBar">
+    <item name="android:windowBackground">@color/aegon_ink</item>
+    <item name="android:windowSplashScreenBackground">@color/aegon_ink</item>
+    <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
   </style>
 </resources>

@@ -1,10 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Aegon mark "Hex Coil" (B). Geometry copied point for point from design/aegon-revamp/assets/mark. Never redraw. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="24"
-    android:viewportHeight="24">
+    android:viewportWidth="100"
+    android:viewportHeight="100">
   <path
-      android:fillColor="#FFFFFFFF"
-      android:pathData="M12,3 L5,20 L8.2,20 L9.8,15.8 L14.2,15.8 L15.8,20 L19,20 L12,3 Z M12,8.5 L13.4,13.1 L10.6,13.1 Z" />
+      android:pathData="M46.66,38.62 L23.66,31.26 L6.66,60.71 L23.67,90.15 L57.66,90.15 L74.66,60.71 L57.66,31.26 L49.16,45.99 L57.66,60.71 L49.16,75.43 L32.17,75.43 L23.66,60.71 L32.16,45.99 Z"
+      android:fillColor="#FFFFFFFF" />
+  <path
+      android:pathData="M33.94,9.85 L64.29,25.69 L69.57,25.69 L72.22,29.32 L88.06,29.32 L93.34,32.95 L92.02,36.25 L70.9,36.25 L85.41,42.85 L84.09,46.81 L70.24,47.47 L65.62,50.77 L69.57,56.71 L51.76,56.71 L51.76,56.71 L46.48,56.38 L51.76,53.41 L51.76,44.83 L46.48,41.86 L51.76,38.89 L51.76,37.57 L33.94,22.39 L58.35,29.98 Z M66.94,31.63 L69.57,27.67 L60.99,27.67 Z"
+      android:fillColor="#FFFFFFFF" />
 </vector>
