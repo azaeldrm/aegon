@@ -56,7 +56,7 @@ object DspAssets {
             Log.w(
                 TAG,
                 "Bundled Hexagon DSP skeleton '$ASSET_PATH' not found in assets; " +
-                    "Hexagon NPU backend will be unavailable (Vulkan/CPU fallback remains available).",
+                    "Hexagon NPU and Hybrid backends will be unavailable (Vulkan/CPU fallback remains available).",
             )
             if (!dspDir.exists()) {
                 dspDir.mkdirs()
@@ -107,6 +107,8 @@ object DspAssets {
     }
 
     fun skeletonFile(context: Context): File = File(File(context.filesDir, DSP_DIR_NAME), SKEL_FILENAME)
+
+    fun isRequiredFor(backend: Backend): Boolean = backend.requiresDspSkeleton
 
     private fun probeAssetLength(context: Context, assetPath: String): Long {
         return try {

@@ -104,7 +104,8 @@ class AegonEngine(context: Context) : ChatEngine {
     /**
      * Loads a `.gguf` or `.aegon` model onto the requested backend, replacing any previously loaded
      * model cleanly. Returns the resolved active [Backend] (for example, `AUTO` resolves to
-     * `HEXAGON`, `VULKAN`, or `CPU`).
+     * `HEXAGON`, `VULKAN`, or `CPU`; `HYBRID` runs Vulkan GPU prefill + Hexagon NPU decode and
+     * requires the extracted DSP skeleton).
      */
     override suspend fun load(
         path: String,
@@ -126,7 +127,11 @@ class AegonEngine(context: Context) : ChatEngine {
                 throw FileNotFoundException("Model file not found: $path")
             }
 
-            val dspDir = DspAssets.extract(appContext)
+            val dspDir = if (DspAssets.isRequiredFor(backend)) {
+                DspAssets.extract(appContext)
+            } else {
+                null
+            }
             configureNativeEnvLocked(
                 dspDir = dspDir,
                 contextLen = normalizedCtx,
@@ -140,7 +145,7 @@ class AegonEngine(context: Context) : ChatEngine {
                 newEngine = AegonNative.nativeCreateEngine(
                     backend = backend.nativeCode,
                     numThreads = numThreads,
-                    dspLibDir = dspDir.absolutePath,
+                    dspLibDir = dspDir?.absolutePath,
                 )
                 newModel = AegonNative.nativeLoadModel(newEngine, modelFile.absolutePath)
 
@@ -394,13 +399,15 @@ class AegonEngine(context: Context) : ChatEngine {
     }
 
     private fun configureNativeEnvLocked(
-        dspDir: File,
+        dspDir: File?,
         contextLen: Int,
         speculative: Boolean,
     ) {
-        val dspSearchPath = "${dspDir.absolutePath}$DSP_SEARCH_SUFFIX"
-        AegonNative.nativeSetEnv("ADSP_LIBRARY_PATH", dspSearchPath, true)
-        AegonNative.nativeSetEnv("DSP_LIBRARY_PATH", dspSearchPath, true)
+        if (dspDir != null) {
+            val dspSearchPath = "${dspDir.absolutePath}$DSP_SEARCH_SUFFIX"
+            AegonNative.nativeSetEnv("ADSP_LIBRARY_PATH", dspSearchPath, true)
+            AegonNative.nativeSetEnv("DSP_LIBRARY_PATH", dspSearchPath, true)
+        }
         AegonNative.nativeSetEnv("AEGON_MAX_CTX", contextLen.toString(), true)
         AegonNative.nativeSetEnv("AEGON_SPECULATIVE", if (speculative) "1" else "0", true)
 

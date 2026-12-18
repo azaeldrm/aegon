@@ -383,4 +383,21 @@ class ChatControllerTest {
     assertTrue(engine.generatedPrompts[1].contains("Before background"))
     assertTrue(engine.generatedPrompts[1].contains("After resume"))
   }
+
+  @Test
+  fun hybridBackendSurfacesHybridBadgeInStatusAndTurnStats() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.HYBRID)
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+    val settings = AppSettings(backend = Backend.HYBRID)
+
+    controller.sendMessage("Test hybrid", model, settings)!!.join()
+
+    assertEquals(Backend.HYBRID, engine.loadCalls.single().backend)
+    val assistantMsg = controller.messages.value.last()
+    assertEquals("Hybrid (GPU+NPU)", assistantMsg.stats?.backendLabel)
+    val status = controller.engineStatus.value
+    assertTrue(status is ChatEngineStatus.Ready)
+    assertEquals(Backend.HYBRID, (status as ChatEngineStatus.Ready).backend)
+  }
 }

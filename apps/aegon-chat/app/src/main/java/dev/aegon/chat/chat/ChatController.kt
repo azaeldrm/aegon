@@ -445,7 +445,7 @@ class ChatController(
       }
 
     return TurnStats(
-      backendLabel = stats.activeBackend.displayLabel,
+      backendLabel = stats.backendBadge,
       ttftMs = ttftMs,
       prefillTokensPerSec = prefillTps,
       decodeTokensPerSec = decodeTps,

@@ -45,6 +45,7 @@ object AegonNative {
     const val BACKEND_CPU = 1
     const val BACKEND_HEXAGON = 2
     const val BACKEND_VULKAN = 3
+    const val BACKEND_HYBRID = 4
 
     const val STATUS_OK = 0
     const val STATUS_ERR_INVALID_ARG = -1
@@ -58,6 +59,7 @@ object AegonNative {
     const val PACK_PROFILE_Q4 = 0
     const val PACK_PROFILE_Q3_M = 1
     const val PACK_PROFILE_Q3_S = 2
+    const val PACK_PROFILE_Q2_M = 3
 
     init {
         // Load libaegon.so first so its C ABI symbols are resolved before libaegon_jni.so loads.

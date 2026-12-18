@@ -442,12 +442,12 @@ private fun ChatTopBarContent(
   val (dotColor, statusText, isError) = when (engineStatus) {
     ChatEngineStatus.Idle -> Triple(
       colors.outline,
-      "${preferredBackend.displayLabel} · ready to load",
+      "${preferredBackend.badgeLabel} · ready to load",
       false,
     )
     is ChatEngineStatus.Loading -> Triple(
       colors.tertiary,
-      "Loading on ${engineStatus.backend.displayLabel}…",
+      "Loading on ${engineStatus.backend.badgeLabel}…",
       false,
     )
     is ChatEngineStatus.Ready -> {
@@ -456,13 +456,13 @@ private fun ChatTopBarContent(
       }.orEmpty()
       Triple(
         colors.primary,
-        "${engineStatus.backend.displayLabel} · ready$loadSuffix",
+        "${engineStatus.backend.badgeLabel} · ready$loadSuffix",
         false,
       )
     }
     is ChatEngineStatus.Generating -> Triple(
       colors.primary,
-      "${engineStatus.backend.displayLabel} · generating…",
+      "${engineStatus.backend.badgeLabel} · generating…",
       false,
     )
     is ChatEngineStatus.Error -> Triple(

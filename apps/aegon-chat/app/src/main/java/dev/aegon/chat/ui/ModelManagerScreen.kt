@@ -1055,6 +1055,11 @@ private fun CustomUrlDialog(
                 )
               }
             }
+            Text(
+              text = packChoice.description,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
           }
         }
       }

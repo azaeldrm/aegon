@@ -64,6 +64,7 @@ class SettingsStoreTest {
     val base = AppSettings()
 
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.HEXAGON)))
+    assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(backend = Backend.HYBRID)))
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(contextSize = 8192)))
     assertTrue(SettingsMapper.requiresEngineReload(base, base.copy(speculativeDecoding = false)))
 
@@ -111,5 +112,22 @@ class SettingsStoreTest {
 
     store.setActiveModelId(null)
     assertNull(store.settings.first().activeModelId)
+  }
+
+  @Test
+  fun dataStoreRoundTripsHybridBackendAndQ2MPackChoice() = runTest {
+    val storeFile = tempFolder.newFile("aegon_settings_hybrid_q2m.preferences_pb")
+    val dataStore = PreferenceDataStoreFactory.create(
+      scope = backgroundScope,
+      produceFile = { storeFile },
+    )
+    val store = SettingsStore(dataStore)
+
+    store.setBackend(Backend.HYBRID)
+    store.setDownloadPackChoice(DownloadPackChoice.Q2_M)
+
+    val loaded = store.settings.first()
+    assertEquals(Backend.HYBRID, loaded.backend)
+    assertEquals(DownloadPackChoice.Q2_M, loaded.downloadPackChoice)
   }
 }

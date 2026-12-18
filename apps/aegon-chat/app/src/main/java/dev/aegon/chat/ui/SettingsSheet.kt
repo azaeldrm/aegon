@@ -120,7 +120,7 @@ fun SettingsSheet(
           }
         }
         Text(
-          text = "Auto prefers Hexagon NPU, then Vulkan GPU, then ARM64 CPU.",
+          text = "Auto prefers Hexagon NPU, then Vulkan GPU, then ARM64 CPU. Hybrid uses Vulkan GPU for prefill and Hexagon NPU for decode.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

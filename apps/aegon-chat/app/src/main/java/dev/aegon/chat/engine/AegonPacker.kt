@@ -40,12 +40,22 @@ enum class PackProfile(
         nativeCode = AegonNative.PACK_PROFILE_Q3_S,
         tag = "q3_s",
         displayLabel = "q3_s",
-        description = "Smallest footprint · fastest",
+        description = "Compact footprint · fast",
         estimatedSpaceRatio = 0.72,
+    ),
+    Q2_M(
+        nativeCode = AegonNative.PACK_PROFILE_Q2_M,
+        tag = "q2_m",
+        displayLabel = "q2_m (2.4 bpw, ultra-compact)",
+        description = "2.4 bpw Hadamard · ultra-compact footprint",
+        estimatedSpaceRatio = 0.60,
     );
 
     companion object {
         val DEFAULT: PackProfile = Q3_M
+
+        fun fromNativeCode(code: Int): PackProfile? =
+            entries.firstOrNull { it.nativeCode == code }
 
         fun fromTag(tag: String?): PackProfile? =
             entries.firstOrNull { it.tag.equals(tag?.trim(), ignoreCase = true) }
@@ -78,7 +88,13 @@ enum class DownloadPackChoice(
         profile = PackProfile.Q3_S,
         displayLabel = "Pack to q3_s",
         shortLabel = "q3_s",
-        description = "Smallest .aegon q3_s & delete temp .gguf",
+        description = "Compact .aegon q3_s & delete temp .gguf",
+    ),
+    Q2_M(
+        profile = PackProfile.Q2_M,
+        displayLabel = "Pack to q2_m (2.4 bpw, ultra-compact)",
+        shortLabel = "q2_m (2.4 bpw, ultra-compact)",
+        description = "Ultra-compact 2.4 bpw Hadamard .aegon q2_m & delete temp .gguf",
     ),
     KEEP_RAW(
         profile = null,
@@ -140,7 +156,7 @@ object PackNaming {
     /**
      * Derives a clean `.aegon` filename from a source `.gguf` filename and [profile].
      * Strips trailing GGUF quant suffixes (e.g. `-Q4_K_M`) so [ModelLabelParser] reads
-     * the new `.aegon` profile tag (`q3_m`, `q4`, `q3_s`) cleanly.
+     * the new `.aegon` profile tag (`q3_m`, `q4`, `q3_s`, `q2_m`) cleanly.
      */
     fun packedOutputFileName(sourceGgufName: String, profile: PackProfile): String {
         val trimmed = sourceGgufName.trim()

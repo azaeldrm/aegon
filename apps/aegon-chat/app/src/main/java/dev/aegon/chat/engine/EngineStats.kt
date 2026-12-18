@@ -19,4 +19,7 @@ data class EngineStats(
 
     val decodeTokensPerSec: Double
         get() = if (decodeMs > 0.0) decodeTokens * 1000.0 / decodeMs else 0.0
+
+    val backendBadge: String
+        get() = activeBackend.badgeLabel
 }
