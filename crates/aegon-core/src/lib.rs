@@ -12,4 +12,6 @@ pub mod pack;
 pub mod quant;
 pub mod sampler;
 pub mod tokenizer;
+pub mod vision;
+pub mod vision_model;
 pub mod weights;
