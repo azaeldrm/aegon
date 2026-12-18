@@ -109,6 +109,7 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
         val b = node.boundsInRoot
         if (b.width <= 0f || b.height <= 0f) return@walk
         val label = describe(node)
+        if (BANNED.containsMatchIn(spoken(node))) problems += "$shot: internal wording on screen: $label"
         if (b.right > look.widthDp * density + 1f || b.left < -1f) problems += "$shot: past the edge: $label $b"
         if (SemanticsActions.OnClick in node.config) {
           val t = node.touchBoundsInRoot
@@ -164,6 +165,8 @@ internal class ScreenHarness(private val rule: ComposeTestRule) {
   }
 
   private companion object {
+    /** File formats and packing are internals; the app only talks about models and optimizing. */
+    val BANNED = Regex("""gguf|\.aegon\b|\bpack(ing|ed|er|s)?\b|keep raw|huggingface""", RegexOption.IGNORE_CASE)
     const val MIN_TOUCH_DP = 48
     const val SLACK_PX = 2f
     const val STATUS_DP = 28

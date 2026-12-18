@@ -107,7 +107,7 @@ class ChatController(
     if (userText.isEmpty()) return null
     if (isBusy) return null
     if (model == null) {
-      _engineStatus.value = ChatEngineStatus.Error("No model installed. Download or import a model first.")
+      _engineStatus.value = ChatEngineStatus.Error("No model on this device yet. Get one in Models first.")
       return null
     }
 

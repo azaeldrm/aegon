@@ -26,6 +26,7 @@ import dev.aegon.chat.models.PipelineControl
 import dev.aegon.chat.models.PipelineProgress
 import dev.aegon.chat.models.PipelineResult
 import dev.aegon.chat.models.PipelineStage
+import dev.aegon.chat.models.TransferView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -180,7 +181,7 @@ class ModelTransferService : Service() {
           sourceFileName = sourceFile.name,
           spec = null,
           packProfile = profile,
-          packProgress = PackProgress(fraction = 0f, stage = "Preparing ${profile.tag} packer…"),
+          packProgress = PackProgress(fraction = 0f, stage = "Starting…"),
         )
         startForegroundNotification(initialProgress)
 
@@ -213,7 +214,7 @@ class ModelTransferService : Service() {
           } catch (t: Throwable) {
             result = PipelineResult.Failed(
               stage = PipelineStage.PACKING,
-              message = "Packing failed: ${t.message ?: t.javaClass.simpleName}",
+              message = "Optimizing failed: ${t.message ?: t.javaClass.simpleName}",
               keptSourceFile = sourceFile.takeIf { it.exists() },
             )
           } finally {
@@ -279,10 +280,10 @@ class ModelTransferService : Service() {
     val nm = getSystemService(NotificationManager::class.java) ?: return
     val channel = NotificationChannel(
       CHANNEL_ID,
-      "Model download & packing",
+      "Getting models ready",
       NotificationManager.IMPORTANCE_LOW,
     ).apply {
-      description = "Live progress while downloading and packing on-device models"
+      description = "Progress while a model is downloaded and optimized for this device"
       setShowBadge(false)
     }
     nm.createNotificationChannel(channel)
@@ -315,7 +316,7 @@ class ModelTransferService : Service() {
       Intent(this, ModelTransferService::class.java).setAction(ACTION_PAUSE),
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
-    // Cancelling from notification during pack preserves the downloaded .gguf by default so
+    // Cancelling from notification during pack keeps the downloaded model (shown as paused) so
     // an accidental swipe-action tap never discards a multi-GB download.
     val cancelPending = PendingIntent.getService(
       this,
@@ -326,10 +327,11 @@ class ModelTransferService : Service() {
       PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
     )
 
+    val view = TransferView.ofProgress(progress, chatApp.modelManagerState.value.transferOrigin)
     val builder = NotificationCompat.Builder(this, CHANNEL_ID)
       .setSmallIcon(R.drawable.ic_stat_aegon)
-      .setContentTitle(progress.statusHeadline())
-      .setContentText("${progress.sourceFileName} · ${progress.detailLine()}")
+      .setContentTitle(view.notificationTitle)
+      .setContentText(view.notificationText)
       .setContentIntent(openPending)
       .setOngoing(true)
       .setOnlyAlertOnce(true)
@@ -337,7 +339,7 @@ class ModelTransferService : Service() {
       .setCategory(NotificationCompat.CATEGORY_PROGRESS)
       .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
 
-    val fraction = progress.fraction
+    val fraction = view.fraction
     if (fraction != null) {
       builder.setProgress(1000, (fraction * 1000f).toInt().coerceIn(0, 1000), false)
     } else {

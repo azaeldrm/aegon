@@ -179,6 +179,7 @@ class MainActivity : ComponentActivity() {
             AppTab.SETTINGS -> SettingsScreen(
               settings = settings,
               models = modelState,
+              deviceName = chatApp.device.name,
               actions = SettingsActions(
                 onThemeChange = { chatApp.updateTheme(it) },
                 onProfileChange = modelsActions.onProfileChange,

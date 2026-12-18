@@ -32,6 +32,13 @@ data class TransferView(
   val percent: Int?
     get() = fraction?.let { (it * 100f).toInt().coerceIn(0, 100) }
 
+  /** One progress in the notification too: the same percentage as in the app. */
+  val notificationTitle: String
+    get() = listOfNotNull(name, percent?.let { "$it %" }).joinToString(" · ")
+
+  val notificationText: String
+    get() = listOfNotNull(headline, detail, profile?.tag.takeIf { optimizing }).joinToString(" · ")
+
   companion object {
     private const val FIRST_STAGE_SHARE = 0.6f
 

@@ -68,10 +68,25 @@ class TransferViewTest {
     )
     val banned = Regex("gguf|\\.aegon|\\bpack", RegexOption.IGNORE_CASE)
     views.forEach { v ->
-      val text = listOfNotNull(v.name, v.firstStage, v.headline, v.detail, v.source).joinToString("\n")
+      val text = listOfNotNull(
+        v.name,
+        v.firstStage,
+        v.headline,
+        v.detail,
+        v.source,
+        v.notificationTitle,
+        v.notificationText,
+      ).joinToString("\n")
       assertFalse(text, banned.containsMatchIn(text))
       assertEquals("qwen3.5-2b", v.name)
     }
+  }
+
+  @Test
+  fun theNotificationShowsTheSameProgressAsTheApp() {
+    val view = TransferView.ofProgress(optimize(0.5f), TransferOrigin.DOWNLOAD)
+    assertEquals("qwen3.5-2b · 80 %", view.notificationTitle)
+    assertEquals("Optimizing for device · q3_m", view.notificationText)
   }
 
   @Test

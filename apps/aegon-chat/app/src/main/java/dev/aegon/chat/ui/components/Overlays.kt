@@ -151,7 +151,11 @@ private fun HexRadio(selected: Boolean) {
       .background(if (selected) c.signal else c.textMuted, HexShape),
     contentAlignment = Alignment.Center,
   ) {
-    if (!selected) Box(Modifier.size(12.dp, 13.6.dp).background(c.surface, HexShape))
+    if (selected) {
+      Box(Modifier.size(5.dp, 5.7.dp).background(c.onSignal, HexShape))
+    } else {
+      Box(Modifier.size(12.dp, 13.6.dp).background(c.surface, HexShape))
+    }
   }
 }
 

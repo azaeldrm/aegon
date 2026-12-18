@@ -43,41 +43,6 @@ data class PipelineProgress(
       PipelineStage.DOWNLOADING, PipelineStage.VERIFYING -> downloadProgress?.percent
       PipelineStage.PACKING -> packProgress?.percent
     }
-
-  fun statusHeadline(): String = when (stage) {
-    PipelineStage.DOWNLOADING -> {
-      val pct = downloadProgress?.percent
-      val speed = downloadProgress?.let { ByteFormat.formatSpeed(it.bytesPerSec) }.orEmpty()
-      val base = if (pct != null) "Downloading $pct%" else "Downloading…"
-      if (speed.isNotEmpty()) "$base · $speed" else base
-    }
-
-    PipelineStage.VERIFYING -> {
-      val pct = downloadProgress?.percent
-      if (pct != null) "Verifying $pct%" else "Verifying…"
-    }
-
-    PipelineStage.PACKING -> {
-      val pct = packProgress?.percent ?: 0
-      "Optimizing for device $pct%"
-    }
-  }
-
-  fun detailLine(): String = when (stage) {
-    PipelineStage.DOWNLOADING -> {
-      val dp = downloadProgress ?: return sourceFileName
-      val size = ByteFormat.formatProgressMb(dp.bytesDone, dp.totalBytes)
-      val speed = ByteFormat.formatSpeed(dp.bytesPerSec)
-      if (speed.isNotEmpty()) "$size · $speed" else size
-    }
-
-    PipelineStage.VERIFYING -> {
-      val dp = downloadProgress ?: return "Checking the download"
-      "Checking the download · ${ByteFormat.formatProgressMb(dp.bytesDone, dp.totalBytes)}"
-    }
-
-    PipelineStage.PACKING -> packProfile?.tag.orEmpty()
-  }
 }
 
 class PipelineControl {

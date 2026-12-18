@@ -1,7 +1,9 @@
 package dev.aegon.chat.ui
 
+import android.content.ClipData
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -16,16 +18,19 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ClipEntry
+import androidx.compose.ui.platform.LocalClipboard
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
@@ -76,6 +81,7 @@ import dev.aegon.chat.ui.components.SheetBody
 import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
+import kotlinx.coroutines.launch
 
 enum class ModelsPage { INSTALLED, BROWSE }
 
@@ -341,16 +347,15 @@ private fun LazyListScope.installed(
   }
   if (state.adbPushPath.isNotEmpty()) {
     item(key = "adb") {
-      SelectionContainer {
-        Column(Modifier.fillMaxWidth().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-          Text(
-            "Developers: models pushed with adb to this folder are picked up here.",
-            style = AegonType.caption,
-            color = Aegon.colors.textMuted,
-          )
-          Text(state.adbPushPath, style = AegonType.monoTag, color = Aegon.colors.textMuted)
-        }
-      }
+      val clipboard = LocalClipboard.current
+      val scope = rememberCoroutineScope()
+      AegonNavRow(
+        title = "Copy folder path",
+        subtitle = "Developers: models pushed with adb to this folder are picked up here",
+        onClick = {
+          scope.launch { clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("Folder", state.adbPushPath))) }
+        },
+      )
     }
   }
 }
@@ -453,41 +458,25 @@ private fun LazyListScope.browse(
 ) {
   item(key = "device") { DeviceStrip(device) }
   item(key = "search") {
-    val focus = LocalFocusManager.current
-    AegonTextField(
-      value = query,
-      onValueChange = onQueryChange,
-      label = "Search models",
-      leadingIcon = R.drawable.ic_search,
-      keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-      keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
-      trailing = if (query.isEmpty()) {
-        null
-      } else {
-        {
-          AegonIconButton(
-            R.drawable.ic_close,
-            "Clear search",
-            onClick = { onQueryChange("") },
-            iconSize = 16.dp,
-          )
+    // Side by side as designed; stacked when the screen is narrow or the text is large.
+    BoxWithConstraints {
+      val sideBySide = maxWidth / LocalDensity.current.fontScale >= 340.dp
+      if (sideBySide) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+          SearchField(query, onQueryChange, Modifier.weight(1f))
+          AegonInlineSwitch("Fits in RAM", onlyFitting, onOnlyFittingChange)
         }
-      },
-    )
+      } else {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          SearchField(query, onQueryChange)
+          AegonInlineSwitch("Fits in RAM", onlyFitting, onOnlyFittingChange)
+        }
+      }
+    }
   }
 
   val all = browseEntries(device, profile)
   val shown = all.filter { it.matches(query) && (!onlyFitting || it.fits) }
-  item(key = "filter") {
-    FlowRow(
-      modifier = Modifier.fillMaxWidth(),
-      horizontalArrangement = Arrangement.SpaceBetween,
-      itemVerticalAlignment = Alignment.CenterVertically,
-    ) {
-      AegonInlineSwitch("Fits in RAM", onlyFitting, onOnlyFittingChange)
-      Text("${shown.size} of ${all.size}", style = AegonType.monoMeta, color = Aegon.colors.textMuted)
-    }
-  }
   items(shown, key = { it.preset.id }) { entry ->
     BrowseCard(
       entry = entry,
@@ -541,6 +530,25 @@ private fun LazyListScope.browse(
       enabled = !state.isTransferActive,
     )
   }
+}
+
+@Composable
+private fun SearchField(query: String, onQueryChange: (String) -> Unit, modifier: Modifier = Modifier) {
+  val focus = LocalFocusManager.current
+  AegonTextField(
+    value = query,
+    onValueChange = onQueryChange,
+    label = "Search models",
+    modifier = modifier,
+    leadingIcon = R.drawable.ic_search,
+    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+    keyboardActions = KeyboardActions(onSearch = { focus.clearFocus() }),
+    trailing = if (query.isEmpty()) {
+      null
+    } else {
+      { AegonIconButton(R.drawable.ic_close, "Clear search", onClick = { onQueryChange("") }, iconSize = 16.dp) }
+    },
+  )
 }
 
 private data class BrowseEntry(
@@ -619,7 +627,7 @@ private fun BrowseCard(
       verticalArrangement = Arrangement.spacedBy(6.dp),
       itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-      AegonTag(entry.sizeLabel, color = c.text)
+      Text(entry.sizeLabel, style = AegonType.monoValue, color = c.text)
       if (entry.fits) AegonTag("Fits in RAM", color = c.ok) else AegonTag("Needs more RAM", color = c.warn)
       AegonTag("${ByteFormat.formatModelSize(entry.preset.sizeBytes)} download")
     }

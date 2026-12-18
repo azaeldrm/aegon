@@ -287,7 +287,7 @@ class AegonPacker : ModelPacker, Closeable {
                     PackResult.Cancelled
                 } else {
                     PackResult.Failed(
-                        message = e.message?.takeIf { it.isNotBlank() } ?: "Packing failed (code ${e.statusCode}).",
+                        message = e.message?.takeIf { it.isNotBlank() } ?: "Optimizing failed (code ${e.statusCode}).",
                         statusCode = e.statusCode,
                     )
                 }

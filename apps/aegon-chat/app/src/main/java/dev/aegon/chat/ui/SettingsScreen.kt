@@ -52,6 +52,7 @@ import dev.aegon.chat.ui.components.OptionRow
 import dev.aegon.chat.ui.components.RowLabel
 import dev.aegon.chat.ui.components.SegmentedChoice
 import dev.aegon.chat.ui.components.SheetBody
+import dev.aegon.chat.ui.components.topHairline
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 import java.util.Locale
@@ -75,6 +76,7 @@ class SettingsActions(
 fun SettingsScreen(
   settings: AppSettings,
   models: ModelManagerUiState,
+  deviceName: String,
   actions: SettingsActions,
   modifier: Modifier = Modifier,
 ) {
@@ -82,7 +84,7 @@ fun SettingsScreen(
   var showTemplates by rememberSaveable { mutableStateOf(false) }
 
   Column(modifier.fillMaxSize()) {
-    AegonTopBar(title = "Settings", subtitle = "everything stays on this phone")
+    AegonTopBar(title = "Settings", subtitle = deviceName)
     Column(
       modifier = Modifier
         .weight(1f)
@@ -91,7 +93,7 @@ fun SettingsScreen(
         .padding(bottom = 24.dp),
     ) {
       GroupLabel("Appearance")
-      ChoiceRow("Theme", "Dark is the default") {
+      ChoiceRow("Theme", "Dark is the default", divider = false) {
         SegmentedChoice(
           options = ThemeMode.entries,
           selected = settings.theme,
@@ -108,6 +110,7 @@ fun SettingsScreen(
         onClick = { showProfiles = true },
       )
       AegonNavRow(
+        modifier = Modifier.topHairline(Aegon.colors.line),
         title = "Import local file",
         subtitle = "Your original file is left untouched",
         onClick = actions.onImportFile,
@@ -122,6 +125,7 @@ fun SettingsScreen(
         onClick = actions.onOpenBackends,
       )
       AegonSwitchRow(
+        modifier = Modifier.topHairline(Aegon.colors.line),
         title = "Speculative decoding",
         subtitle = "Guesses the next words from the text so far. Faster, same answers",
         checked = settings.speculativeDecoding,
@@ -209,9 +213,12 @@ fun SettingsScreen(
 /** A label with a choice beside it, or below it when both do not fit. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ChoiceRow(title: String, subtitle: String, control: @Composable () -> Unit) {
+private fun ChoiceRow(title: String, subtitle: String, divider: Boolean = true, control: @Composable () -> Unit) {
   FlowRow(
-    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+    modifier = Modifier
+      .fillMaxWidth()
+      .then(if (divider) Modifier.topHairline(Aegon.colors.line) else Modifier)
+      .padding(vertical = 4.dp),
     horizontalArrangement = Arrangement.SpaceBetween,
     itemVerticalAlignment = Alignment.CenterVertically,
   ) {
@@ -228,7 +235,7 @@ private fun TemperatureRow(temperature: Double, onChange: (Double) -> Unit) {
   val max = AppSettings.MAX_TEMPERATURE.toFloat()
   var value by remember(temperature) { mutableFloatStateOf(temperature.toFloat()) }
   val shown = if (value <= 0.001f) "0.00 greedy" else String.format(Locale.US, "%.2f", value)
-  Column(Modifier.padding(vertical = 6.dp)) {
+  Column(Modifier.topHairline(c.line).padding(vertical = 6.dp)) {
     Row(verticalAlignment = Alignment.CenterVertically) {
       RowLabel("Temperature", "Higher is more varied, 0 is repeatable", Modifier.weight(1f))
       Text(shown, style = AegonType.monoValue, color = c.text)
@@ -259,7 +266,7 @@ private fun SystemPromptField(saved: String, onChange: (String) -> Unit) {
   var edited by rememberSaveable { mutableStateOf(false) }
   // Follow the stored value until the user types: a late write must not replace newer text.
   LaunchedEffect(saved) { if (!edited) draft = saved }
-  Column(Modifier.padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+  Column(Modifier.topHairline(Aegon.colors.line).padding(vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     RowLabel("System prompt", "Added to the start of every chat")
     AegonTextField(
       value = draft,
