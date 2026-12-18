@@ -5,15 +5,16 @@ use std::time::Instant;
 use aegon_core::config::Qwen35Config;
 use aegon_core::format::DATA_ALIGN;
 use aegon_core::handoff::{
-    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState, copy_kv_remap,
-    f32_to_f16_fast,
+    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState, VhfTransferView,
+    copy_kv_remap, f32_to_f16_fast,
 };
 use aegon_core::quant::f16_to_f32;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_hexagon::qwen35_dsp::{
-    Qwen35HexLayerOff, Qwen35HexStateLayout, export_qwen35_state_from_bytes,
-    import_qwen35_state_into_bytes, vhf_pack_f16_row_to_le_bytes, vhf_unpack_le_bytes_to_f16_row,
+    Qwen35HexLayerOff, Qwen35HexStateLayout, build_qwen35_hexagon_vhf_layers,
+    export_qwen35_state_from_bytes, import_qwen35_state_into_bytes, import_qwen35_vhf_into_bytes,
+    vhf_pack_f16_row_to_le_bytes, vhf_unpack_le_bytes_to_f16_row,
 };
 
 struct Lcg(u64);
@@ -549,4 +550,59 @@ fn qwen35_cpu_hexagon_byte_roundtrip_end_to_end() {
     assert_eq!(c_toks, a_toks, "CPU tokens after Hexagon byte-layout roundtrip diverged");
     // CPU native KV is FP32, so FP32->FP16->FP32 roundtrip introduces expected FP16 quantization delta.
     assert!(max_diff < 0.5, "CPU FP32->FP16 step1 logits max_abs_diff {max_diff} >= 0.5");
+}
+
+#[test]
+fn qwen35_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
+    let cfg = qwen35_2b_like_config();
+    let hex_cap = 2048usize;
+    let layout = Qwen35HexStateLayout::from_config(&cfg, hex_cap);
+
+    // 1. Bit-exact roundtrip at partial pos=317
+    let pos = 317usize;
+    let canon = build_patterned_state(&cfg, hex_cap, pos);
+    let mut ref_buf = vec![0x99u8; layout.total_bytes];
+    import_qwen35_state_into_bytes(&layout, &mut ref_buf, hex_cap, &canon).unwrap();
+
+    let borrowed = build_qwen35_hexagon_vhf_layers(&layout, &ref_buf, pos).unwrap();
+    let view = VhfTransferView {
+        arch: "qwen35",
+        pos,
+        layers: &borrowed,
+        logits: &canon.logits,
+    };
+    let mut direct_buf = vec![0x99u8; layout.total_bytes];
+    import_qwen35_vhf_into_bytes(&layout, &mut direct_buf, hex_cap, &view).unwrap();
+    assert_eq!(direct_buf, ref_buf, "direct Vhf import must match canonical bit-for-bit");
+
+    // Validation error leaves buffer untouched
+    let sentinel = vec![0x33u8; layout.total_bytes];
+    let mut untouched = sentinel.clone();
+    let bad = VhfTransferView {
+        arch: "gemma4",
+        pos,
+        layers: &borrowed,
+        logits: &canon.logits,
+    };
+    assert!(import_qwen35_vhf_into_bytes(&layout, &mut untouched, hex_cap, &bad).is_err());
+    assert_eq!(untouched, sentinel);
+
+    // 2. Host 2K direct Vhf memcpy timing
+    let src_2k = vec![0x42u8; layout.total_bytes];
+    let mut dst_2k = vec![0u8; layout.total_bytes];
+    let layers_2k = build_qwen35_hexagon_vhf_layers(&layout, &src_2k, hex_cap).unwrap();
+    let view_2k = VhfTransferView {
+        arch: "qwen35",
+        pos: hex_cap,
+        layers: &layers_2k,
+        logits: &[],
+    };
+    import_qwen35_vhf_into_bytes(&layout, &mut dst_2k, hex_cap, &view_2k).unwrap();
+    let t0 = Instant::now();
+    import_qwen35_vhf_into_bytes(&layout, &mut dst_2k, hex_cap, &view_2k).unwrap();
+    let direct_ms = t0.elapsed().as_secs_f64() * 1e3;
+    eprintln!(
+        "[qwen35-2b hex 2K direct Vhf memcpy] import_vhf={direct_ms:.2} ms ({:.2} MiB)",
+        view_2k.live_payload_bytes() as f64 / (1024.0 * 1024.0)
+    );
 }

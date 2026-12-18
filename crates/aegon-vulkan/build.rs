@@ -137,6 +137,29 @@ fn main() {
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
     }
 
+    // Build crate-local Vulkan 1.1 KV handoff shaders (pure uint32, no shaderFloat16/16bit/8bit storage)
+    let local_shader_dir = manifest_dir.join("shaders");
+    for name in ["vk_kv_export_vhf", "vk_kv_import_vhf"] {
+        let src = local_shader_dir.join(format!("{name}.comp"));
+        let dst = out_dir.join(format!("{name}.spv"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        let status = Command::new(&glslc)
+            .args(["-O", "--target-env=vulkan1.1"])
+            .arg(&src)
+            .arg("-o")
+            .arg(&dst)
+            .status()
+            .expect("failed to execute glslc for KV handoff shader");
+        assert!(status.success(), "glslc failed for {name}.comp");
+
+        let val_status = Command::new(&spirv_val)
+            .args(["--target-env", "vulkan1.1"])
+            .arg(&dst)
+            .status()
+            .expect("failed to execute spirv-val for KV handoff shader");
+        assert!(val_status.success(), "spirv-val failed for {name}.spv");
+    }
+
     // Build Vulkan 1.2 native FP16 (f16vec4) compute shaders
     for name in ["vk_q4_gemm_f16", "vk_q4_gemv_f16", "vk_q4_gemv_glu_f16"] {
         let src = shader_dir.join(format!("{name}.comp"));

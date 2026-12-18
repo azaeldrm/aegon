@@ -3,9 +3,14 @@
 //! and Hybrid (Vulkan prefill + Hexagon decode) backends seamlessly.
 
 pub mod hybrid;
+pub mod hybrid_moe;
 pub use hybrid::{
     HybridBackendSession, HybridConfig, HybridHandoffStats, HybridModelSlot, HybridSession,
     ProcMemoryKiB, read_proc_self_memory_kib,
+};
+pub use hybrid_moe::{
+    Qwen4MoeHybridModel, Qwen4MoeHybridSession, Qwen4MoeStagedFactory, StagedHybridConfig,
+    StagedHybridFactory, StagedHybridModel, StagedHybridSession, StagedHybridStats,
 };
 
 use std::cell::RefCell;
@@ -226,6 +231,58 @@ impl HybridBackendSession for Qwen35HexagonSession {
     }
 }
 
+impl HybridBackendSession for Qwen4MoeVulkanSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Qwen4MoeVulkanSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Qwen4MoeVulkanSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Qwen4MoeVulkanSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        Qwen4MoeVulkanSession::can_speculative_verify(self, batch_len)
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Qwen4MoeVulkanSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Qwen4MoeVulkanSession::commit_verify(self, batch_len, keep_tokens)
+    }
+}
+
+impl HybridBackendSession for Qwen4MoeHexagonSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Qwen4MoeHexagonSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Qwen4MoeHexagonSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Qwen4MoeHexagonSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        Qwen4MoeHexagonSession::can_speculative_verify(self, batch_len)
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Qwen4MoeHexagonSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Qwen4MoeHexagonSession::commit_verify(self, batch_len, keep_tokens)
+    }
+}
+
 enum ModelInner {
     Gemma4Cpu(Arc<Gemma4CpuModel>),
     Gemma4Hexagon(Arc<Gemma4HexagonModel>),
@@ -238,6 +295,7 @@ enum ModelInner {
     Qwen4MoeCpu(Arc<Qwen4MoeCpuModel>),
     Qwen4MoeHexagon(Arc<Qwen4MoeHexagonModel>),
     Qwen4MoeVulkan(Arc<Qwen4MoeVulkanModel>),
+    Qwen4MoeHybrid(Arc<Qwen4MoeHybridModel>),
 }
 
 impl ModelInner {
@@ -254,6 +312,7 @@ impl ModelInner {
             ModelInner::Qwen4MoeCpu(m) => &m.tokenizer,
             ModelInner::Qwen4MoeHexagon(m) => &m.tokenizer,
             ModelInner::Qwen4MoeVulkan(m) => &m.tokenizer,
+            ModelInner::Qwen4MoeHybrid(m) => &m.tokenizer,
         }
     }
 }
@@ -276,6 +335,7 @@ enum SessionInner {
     Qwen4MoeCpu(Qwen4MoeCpuSession),
     Qwen4MoeHexagon(Qwen4MoeHexagonSession),
     Qwen4MoeVulkan(Qwen4MoeVulkanSession),
+    Qwen4MoeHybrid(Qwen4MoeHybridSession),
 }
 
 impl SessionInner {
@@ -292,6 +352,7 @@ impl SessionInner {
             SessionInner::Qwen4MoeCpu(s) => s.pos,
             SessionInner::Qwen4MoeHexagon(s) => s.pos,
             SessionInner::Qwen4MoeVulkan(s) => s.pos,
+            SessionInner::Qwen4MoeHybrid(s) => s.pos(),
         }
     }
     fn reset(&mut self) {
@@ -307,6 +368,7 @@ impl SessionInner {
             SessionInner::Qwen4MoeCpu(s) => s.reset(),
             SessionInner::Qwen4MoeHexagon(s) => s.reset(),
             SessionInner::Qwen4MoeVulkan(s) => s.reset(),
+            SessionInner::Qwen4MoeHybrid(s) => s.reset(),
         }
     }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
@@ -322,6 +384,7 @@ impl SessionInner {
             SessionInner::Qwen4MoeCpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeHexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeVulkan(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Qwen4MoeHybrid(s) => s.forward_token(token_id, compute_logits),
         }
     }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
@@ -334,6 +397,7 @@ impl SessionInner {
             SessionInner::Qwen35Hybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeVulkan(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen4MoeHybrid(s) => return s.prefill_tokens(tokens),
             _ => {}
         }
         for (i, &tok) in tokens.iter().enumerate() {
@@ -354,6 +418,7 @@ impl SessionInner {
             SessionInner::Qwen4MoeCpu(s) => &s.logits,
             SessionInner::Qwen4MoeHexagon(s) => &s.logits,
             SessionInner::Qwen4MoeVulkan(s) => &s.logits,
+            SessionInner::Qwen4MoeHybrid(s) => s.logits(),
         }
     }
     fn eos_token_ids(&self) -> &[u32] {
@@ -369,6 +434,7 @@ impl SessionInner {
             SessionInner::Qwen4MoeCpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.cfg.eos_token_ids,
+            SessionInner::Qwen4MoeHybrid(s) => s.eos_token_ids(),
         }
     }
     fn tokenizer(&self) -> &AegonTokenizer {
@@ -384,12 +450,26 @@ impl SessionInner {
             SessionInner::Qwen4MoeCpu(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.tokenizer,
+            SessionInner::Qwen4MoeHybrid(s) => s.tokenizer(),
         }
     }
     fn hybrid_stats(&self) -> Option<HybridHandoffStats> {
         match self {
             SessionInner::Gemma4Hybrid(s) => Some(s.handoff_stats().clone()),
             SessionInner::Qwen35Hybrid(s) => Some(s.handoff_stats().clone()),
+            SessionInner::Qwen4MoeHybrid(s) => Some(s.handoff_stats()),
+            _ => None,
+        }
+    }
+    fn staged_hybrid_stats(&self) -> Option<StagedHybridStats> {
+        match self {
+            SessionInner::Qwen4MoeHybrid(s) => Some(s.staged_stats().clone()),
+            _ => None,
+        }
+    }
+    fn vtcm_bytes(&self) -> Option<u64> {
+        match self {
+            SessionInner::Qwen4MoeHybrid(s) => Some(s.vtcm_bytes()),
             _ => None,
         }
     }
@@ -570,8 +650,10 @@ pub unsafe extern "C" fn aegon_model_load(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
-                set_last_error("Hybrid backend is not supported yet for Qwen4Moe");
-                return AegonStatus::ErrBackend;
+                match Qwen4MoeHybridModel::load_qwen4_moe(weights, eng.dsp_lib_dir.clone(), hybrid_max_ctx) {
+                    Ok(m) => (ModelInner::Qwen4MoeHybrid(Arc::new(m)), AegonBackend::Hybrid),
+                    Err(e) => { set_last_error(format!("hybrid moe model load failed: {e}")); return AegonStatus::ErrBackend; }
+                }
             }
             AegonBackend::Auto => {
                 if let Ok(m) = Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
@@ -731,6 +813,24 @@ pub unsafe extern "C" fn aegon_session_create(
             Ok(qs) => (SessionInner::Qwen4MoeVulkan(qs), 0u64),
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
+        ModelInner::Qwen4MoeHybrid(hm) => {
+            let effective_ctx = max_ctx.min(hm.max_ctx);
+            match Qwen4MoeHybridSession::new(
+                Arc::clone(hm),
+                effective_ctx,
+                m.num_threads,
+                StagedHybridConfig::from_env(),
+            ) {
+                Ok(hs) => {
+                    let vtcm = hs.vtcm_bytes();
+                    (SessionInner::Qwen4MoeHybrid(hs), vtcm)
+                }
+                Err(e) => {
+                    set_last_error(format!("hybrid moe session failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+            }
+        }
     };
 
     let speculative_enabled = std::env::var("AEGON_SPECULATIVE")
@@ -821,9 +921,11 @@ pub unsafe extern "C" fn aegon_prefill(
     let toks_u32: Vec<u32> = toks.iter().map(|&t| t as u32).collect();
     let t0 = Instant::now();
     if let Err(e) = s.inner.prefill_tokens(&toks_u32) {
-        let is_handoff = e.contains("hybrid handoff");
+        let is_context_full = e.contains("context full") || e.contains("context length exceeded");
+        let is_backend =
+            !is_context_full && (e.contains("hybrid handoff") || e.contains("hybrid moe"));
         set_last_error(e);
-        return if is_handoff {
+        return if is_backend {
             AegonStatus::ErrBackend
         } else {
             AegonStatus::ErrContextFull
@@ -893,6 +995,7 @@ pub unsafe extern "C" fn aegon_decode_step(
             }
             SessionInner::Gemma4Hybrid(hs) => hs.speculative_room(),
             SessionInner::Qwen35Hybrid(hs) => hs.speculative_room(),
+            SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room(),
             _ => 0,
         };
         if room >= 1 {
@@ -916,6 +1019,7 @@ pub unsafe extern "C" fn aegon_decode_step(
                     SessionInner::Gemma4Hexagon(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Gemma4Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     SessionInner::Qwen35Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
+                    SessionInner::Qwen4MoeHybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
                     _ => unreachable!(),
                 };
                 if let Err(e) = fwd_res {
@@ -945,6 +1049,7 @@ pub unsafe extern "C" fn aegon_decode_step(
                     SessionInner::Gemma4Hexagon(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Gemma4Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     SessionInner::Qwen35Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
+                    SessionInner::Qwen4MoeHybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
                     _ => unreachable!(),
                 };
                 if let Err(e) = commit_res {
@@ -1060,7 +1165,7 @@ pub unsafe extern "C" fn aegon_session_get_stats(
             prefill_ms: s.prefill_ms,
             decode_tokens: s.decode_tokens,
             decode_ms: s.decode_ms,
-            vtcm_bytes: s.vtcm_bytes,
+            vtcm_bytes: s.inner.vtcm_bytes().unwrap_or(s.vtcm_bytes),
         };
     }
     AegonStatus::Ok
@@ -1074,6 +1179,16 @@ pub unsafe fn session_hybrid_stats(session: *const AegonSession) -> Option<Hybri
     }
     let s = unsafe { &*session };
     s.inner.hybrid_stats()
+}
+
+/// Rust-only helper for CLI/diagnostics: returns staged hybrid MoE telemetry (separating
+/// Vulkan load/release and Hexagon init from pure state handoff) without changing C ABI.
+pub unsafe fn session_staged_hybrid_stats(session: *const AegonSession) -> Option<StagedHybridStats> {
+    if session.is_null() {
+        return None;
+    }
+    let s = unsafe { &*session };
+    s.inner.staged_hybrid_stats()
 }
 
 #[cfg(test)]

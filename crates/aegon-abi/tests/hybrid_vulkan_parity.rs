@@ -39,6 +39,11 @@ fn make_token_chunk(
         .collect()
 }
 
+fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
 fn run_multiturn_parity<S>(
     label: &str,
     mut hybrid: HybridSession<S, S>,
@@ -46,10 +51,12 @@ fn run_multiturn_parity<S>(
     turn1: &[u32],
     turn2: &[u32],
     turn3: &[u32],
+    expect_gpu_handoffs: u32,
 ) where
     S: HybridBackendSession,
 {
     let t0 = Instant::now();
+    let mut worst_logit_diff = 0.0f32;
 
     // --- Turn 1: 600-token long prefill (>= 32) -> prefill backend + handoff -> decode 16 ---
     hybrid.prefill_tokens(turn1).expect("hybrid turn1 prefill");
@@ -59,6 +66,7 @@ fn run_multiturn_parity<S>(
     assert_eq!(reference.pos(), turn1.len());
     assert_eq!(hybrid.handoff_stats().prefill_to_decode_count, 1);
     assert_eq!(hybrid.handoff_stats().decode_to_prefill_count, 0);
+    worst_logit_diff = worst_logit_diff.max(max_abs_diff(hybrid.logits(), reference.logits()));
 
     let mut h_tok = argmax(hybrid.logits());
     let mut r_tok = argmax(reference.logits());
@@ -74,6 +82,7 @@ fn run_multiturn_parity<S>(
         reference
             .forward_token(r_tok, true)
             .expect("ref turn1 decode");
+        worst_logit_diff = worst_logit_diff.max(max_abs_diff(hybrid.logits(), reference.logits()));
         h_tok = argmax(hybrid.logits());
         r_tok = argmax(reference.logits());
         assert_eq!(
@@ -98,6 +107,7 @@ fn run_multiturn_parity<S>(
         0,
         "[{label}] turn2 short prefill must not trigger decode->prefill resync"
     );
+    worst_logit_diff = worst_logit_diff.max(max_abs_diff(hybrid.logits(), reference.logits()));
 
     h_tok = argmax(hybrid.logits());
     r_tok = argmax(reference.logits());
@@ -113,6 +123,7 @@ fn run_multiturn_parity<S>(
         reference
             .forward_token(r_tok, true)
             .expect("ref turn2 decode");
+        worst_logit_diff = worst_logit_diff.max(max_abs_diff(hybrid.logits(), reference.logits()));
         h_tok = argmax(hybrid.logits());
         r_tok = argmax(reference.logits());
         assert_eq!(
@@ -137,6 +148,12 @@ fn run_multiturn_parity<S>(
         2,
         "[{label}] turn3 long prefill must trigger prefill->decode handoff"
     );
+    assert_eq!(
+        hybrid.handoff_stats().gpu_handoff_count,
+        expect_gpu_handoffs,
+        "[{label}] unexpected gpu_handoff_count"
+    );
+    worst_logit_diff = worst_logit_diff.max(max_abs_diff(hybrid.logits(), reference.logits()));
 
     h_tok = argmax(hybrid.logits());
     r_tok = argmax(reference.logits());
@@ -152,6 +169,7 @@ fn run_multiturn_parity<S>(
         reference
             .forward_token(r_tok, true)
             .expect("ref turn3 decode");
+        worst_logit_diff = worst_logit_diff.max(max_abs_diff(hybrid.logits(), reference.logits()));
         h_tok = argmax(hybrid.logits());
         r_tok = argmax(reference.logits());
         assert_eq!(
@@ -161,14 +179,23 @@ fn run_multiturn_parity<S>(
         turn3_tokens.push(h_tok);
     }
 
+    assert_eq!(
+        worst_logit_diff, 0.0,
+        "[{label}] expected exact 0.0 logit diff across all 3 turns, got {worst_logit_diff}"
+    );
+
     let hs = hybrid.handoff_stats();
     eprintln!(
-        "[{label}] PASS in {:.2}s: final_pos={}, handoffs={} (vk->dec {:.1}ms, dec->vk {:.1}ms, {:.2} MiB), matched {}/{}/{} tokens across 3 turns",
+        "[{label}] PASS in {:.2}s: final_pos={}, handoffs={} (gpu={}, vk->dec {:.1}ms, dec->vk {:.1}ms | gpu={:.1}ms memcpy={:.1}ms sync={:.1}ms, {:.2} MiB), max_logit_diff={worst_logit_diff:.1e}, matched {}/{}/{} tokens",
         t0.elapsed().as_secs_f64(),
         hybrid.pos(),
         hs.handoff_count,
+        hs.gpu_handoff_count,
         hs.prefill_to_decode_ms,
         hs.decode_to_prefill_ms,
+        hs.handoff_gpu_ms,
+        hs.handoff_memcpy_ms,
+        hs.handoff_sync_ms,
         hs.total_handoff_bytes as f64 / (1024.0 * 1024.0),
         turn1_tokens.len(),
         turn2_tokens.len(),
@@ -222,19 +249,36 @@ Summarize how Vulkan batched prefill cooperates with Hexagon decode across turns
     let cfg = HybridConfig {
         keep_prefill: true,
         prefill_min_tokens: 32,
-        verbose: false,
+        verbose: true,
         prefill_label: "vk_prefill",
         decode_label: "vk_decode",
     };
-    let hybrid = HybridSession::new(Some(prefill_sess), decode_sess, cfg, None);
-
+    let mut hybrid_gpu = HybridSession::new(Some(prefill_sess), decode_sess, cfg.clone(), None);
+    hybrid_gpu.set_gpu_handoff(true);
     run_multiturn_parity(
-        "gemma4-e2b-vk-hybrid",
-        hybrid,
+        "gemma4-e2b-vk-hybrid-gpu",
+        hybrid_gpu,
         reference,
         &turn1,
         &turn2,
         &turn3,
+        3,
+    );
+
+    // Also verify AEGON_HYBRID_GPU_HANDOFF=0 (CPU reference path) produces exact 0.0 logit diff.
+    let prefill_cpu = Gemma4VulkanSession::new(Arc::clone(&model), 2048, 0).expect("vk prefill cpu");
+    let decode_cpu = Gemma4VulkanSession::new(Arc::clone(&model), 2048, 0).expect("vk decode cpu");
+    let ref_cpu = Gemma4VulkanSession::new(Arc::clone(&model), 2048, 0).expect("vk ref cpu");
+    let mut hybrid_cpu = HybridSession::new(Some(prefill_cpu), decode_cpu, cfg, None);
+    hybrid_cpu.set_gpu_handoff(false);
+    run_multiturn_parity(
+        "gemma4-e2b-vk-hybrid-cpu",
+        hybrid_cpu,
+        ref_cpu,
+        &turn1,
+        &turn2,
+        &turn3,
+        0,
     );
 }
 
@@ -282,18 +326,34 @@ Explain how Vulkan batched prefill and decode handoff preserve exact outputs acr
     let cfg = HybridConfig {
         keep_prefill: true,
         prefill_min_tokens: 32,
-        verbose: false,
+        verbose: true,
         prefill_label: "vk_prefill",
         decode_label: "vk_decode",
     };
-    let hybrid = HybridSession::new(Some(prefill_sess), decode_sess, cfg, None);
-
+    let mut hybrid_gpu = HybridSession::new(Some(prefill_sess), decode_sess, cfg.clone(), None);
+    hybrid_gpu.set_gpu_handoff(true);
     run_multiturn_parity(
-        "qwen35-2b-vk-hybrid",
-        hybrid,
+        "qwen35-2b-vk-hybrid-gpu",
+        hybrid_gpu,
         reference,
         &turn1,
         &turn2,
         &turn3,
+        3,
+    );
+
+    let prefill_cpu = Qwen35VulkanSession::new(Arc::clone(&model), 2048).expect("vk prefill cpu");
+    let decode_cpu = Qwen35VulkanSession::new(Arc::clone(&model), 2048).expect("vk decode cpu");
+    let ref_cpu = Qwen35VulkanSession::new(Arc::clone(&model), 2048).expect("vk ref cpu");
+    let mut hybrid_cpu = HybridSession::new(Some(prefill_cpu), decode_cpu, cfg, None);
+    hybrid_cpu.set_gpu_handoff(false);
+    run_multiturn_parity(
+        "qwen35-2b-vk-hybrid-cpu",
+        hybrid_cpu,
+        ref_cpu,
+        &turn1,
+        &turn2,
+        &turn3,
+        0,
     );
 }

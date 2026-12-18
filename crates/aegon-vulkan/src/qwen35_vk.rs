@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use aegon_core::config::Qwen35Config;
 use aegon_core::handoff::{
-    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
-    f16_head_major_to_q8g32, q8g32_to_f16_head_major,
+    HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
+    VhfLayerRef, VhfLayerSpec, VhfTransferView, f16_head_major_to_q8g32, q8g32_to_f16_head_major,
 };
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -18,7 +18,8 @@ use crate::ops::{
     RmsNormFusePush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
-    MatSlice, MixedLmHeadChunk, VkBuf, VkContext, build_lm_head_chunks_auto, push_matrix_auto,
+    KvExportVhfPush, KvImportVhfPush, MatSlice, MixedLmHeadChunk, VkBuf, VkContext, VkHostBuf, PendingHostBuf, join_host_staging, spawn_host_staging,
+    build_lm_head_chunks_auto, push_matrix_auto,
 };
 
 const PREFILL_BATCH: usize = 128;
@@ -279,6 +280,9 @@ pub struct Qwen35VulkanSession {
     verify_pending_batch: usize,
     verify_h_tmp: Vec<f32>,
     h_tmp: Vec<f32>,
+    handoff_staging: Option<VkHostBuf>,
+    pending_staging: Option<PendingHostBuf>,
+    last_handoff_phases: HandoffPhaseTimings,
     logits_valid: bool,
     pub logits: Vec<f32>,
 }
@@ -358,6 +362,9 @@ impl Qwen35VulkanSession {
             verify_pending_batch: 0,
             verify_h_tmp: Vec::new(),
             h_tmp: vec![0.0f32; hs],
+            handoff_staging: None,
+            pending_staging: None,
+            last_handoff_phases: HandoffPhaseTimings::default(),
             logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
@@ -1447,6 +1454,54 @@ impl Qwen35VulkanSession {
         }
         Ok(())
     }
+
+    fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
+        if let Some(b) = join_host_staging(&mut self.pending_staging) {
+            if let Some(old) = self.handoff_staging.replace(b) {
+                self.model.vk.free_host_buffer(old);
+            }
+        }
+        if self.handoff_staging.as_ref().is_some_and(|b| b.buf.size >= bytes) {
+            return Ok(());
+        }
+        let alloc_bytes = if let Some(old) = self.handoff_staging.take() {
+            let grown = bytes.max(old.buf.size.saturating_mul(2));
+            self.model.vk.free_host_buffer(old);
+            grown
+        } else {
+            bytes.saturating_add(bytes / 2).max(bytes)
+        };
+        let buf = self.model.vk.alloc_host_cached_buffer(alloc_bytes)?;
+        self.handoff_staging = Some(buf);
+        Ok(())
+    }
+}
+
+const MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES: usize = 16 * 1024 * 1024;
+/// Upper bound on the padding before each staged tensor (`minStorageBufferOffsetAlignment` <= 256).
+const STAGING_ALIGN_SLACK: usize = 256;
+
+#[inline]
+fn qwen35_align_up(v: usize, align: usize) -> usize {
+    let a = align.max(1);
+    (v + a - 1) & !(a - 1)
+}
+
+#[inline]
+fn qwen35_aligned_kv_subrange(
+    q8_word_off: u32,
+    sc_word_off: u32,
+    sc_words: usize,
+    align: u64,
+    buf_bytes: usize,
+) -> (u64, u64, u32, u32) {
+    let byte_start = (q8_word_off as u64) * 4;
+    let byte_end = ((sc_word_off as u64) + (sc_words as u64)) * 4;
+    let base = byte_start & !(align - 1);
+    let range = byte_end.min(buf_bytes as u64).saturating_sub(base).max(4);
+    let q8_rel = ((byte_start - base) / 4) as u32;
+    let sc_rel = (((sc_word_off as u64) * 4 - base) / 4) as u32;
+    (base, range, q8_rel, sc_rel)
 }
 
 fn validate_qwen35_handoff(
@@ -1598,6 +1653,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
             },
         }
 
+        let t_cp = std::time::Instant::now();
         let st_f32 = unsafe {
             std::slice::from_raw_parts(self.state_buf.mapped as *const f32, self.model.state_total_f32)
         };
@@ -1684,6 +1740,12 @@ impl KvStateHandoff for Qwen35VulkanSession {
         } else {
             out.logits.clear();
         }
+        self.last_handoff_phases = HandoffPhaseTimings {
+            gpu_ms: 0.0,
+            memcpy_ms: t_cp.elapsed().as_secs_f64() * 1e3,
+            sync_ms: 0.0,
+            used_gpu: false,
+        };
         Ok(())
     }
 
@@ -1718,6 +1780,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
             },
         }
 
+        let t_cp = std::time::Instant::now();
         let mut st_rest = unsafe {
             std::slice::from_raw_parts_mut(
                 self.state_buf.mapped as *mut f32,
@@ -1824,7 +1887,646 @@ impl KvStateHandoff for Qwen35VulkanSession {
             self.logits.copy_from_slice(&st.logits);
             self.logits_valid = true;
         }
+        self.last_handoff_phases = HandoffPhaseTimings {
+            gpu_ms: 0.0,
+            memcpy_ms: t_cp.elapsed().as_secs_f64() * 1e3,
+            sync_ms: 0.0,
+            used_gpu: false,
+        };
         Ok(())
+    }
+
+    fn supports_vhf_handoff(&self) -> bool {
+        self.model.vk.has_kv_vhf_pipelines()
+    }
+
+    fn vhf_layer_specs(&self) -> Option<Vec<Option<VhfLayerSpec>>> {
+        let cfg = &self.model.cfg;
+        Some(
+            (0..cfg.num_hidden_layers)
+                .map(|l| {
+                    if cfg.is_full_attention(l) {
+                        Some(VhfLayerSpec {
+                            n_kv: cfg.num_key_value_heads,
+                            head_dim: cfg.head_dim,
+                            cap: self.max_ctx,
+                            sliding: false,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn prepare_vhf_export(&mut self, end_pos: usize, dst_specs: Option<&[Option<VhfLayerSpec>]>) {
+        // Only the first handoff needs this; later turns reuse or grow the buffer.
+        if self.handoff_staging.is_some() || self.pending_staging.is_some() || !self.model.vk.has_kv_vhf_pipelines() {
+            return;
+        }
+        let _ = dst_specs;
+        let cfg = &self.model.cfg;
+        let kv_layers = self.model.layers.iter().filter(|l| matches!(l.spec, VkLayerSpec::FullAttn { .. })).count();
+        let tensor = cfg.num_key_value_heads * end_pos * cfg.head_dim * 2;
+        let recurrent = if self.model.vk.is_uma { self.model.state_total_f32 * 4 } else { 0 };
+        let bytes = 2 * kv_layers * (tensor + STAGING_ALIGN_SLACK) + recurrent + STAGING_ALIGN_SLACK;
+        self.pending_staging = spawn_host_staging(&self.model.vk, bytes);
+    }
+
+    fn export_vhf_with(
+        &mut self,
+        dst_specs: Option<&[Option<VhfLayerSpec>]>,
+        consumer: &mut dyn FnMut(&VhfTransferView<'_>) -> Result<Option<HandoffPhaseTimings>, String>,
+    ) -> Result<Option<(HandoffPhaseTimings, u64)>, String> {
+        let vk = &self.model.vk;
+        if !vk.has_kv_vhf_pipelines() {
+            return Ok(None);
+        }
+        let cfg = &self.model.cfg;
+        let num_hidden_layers = cfg.num_hidden_layers;
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        if hd == 0 || hd % 64 != 0 {
+            return Ok(None);
+        }
+        if let Some(specs) = dst_specs {
+            if specs.len() != num_hidden_layers {
+                return Ok(None);
+            }
+        }
+        let pos = self.pos;
+        let src_cap = self.model.max_ctx;
+        let conv_bytes = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim() * 4;
+        let s_bytes = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim() * 4;
+        let state_bytes = self.model.state_total_f32 * 4;
+
+        let align_u64 = vk.min_storage_buffer_offset_alignment.max(4);
+        let stage_align = (align_u64 as usize).max(128);
+        let max_range = vk.max_storage_buffer_range as u64;
+        let kv_tensor_bytes = n_kv * pos * hd * 2;
+        if (kv_tensor_bytes as u64) > max_range {
+            return Ok(None);
+        }
+        let sc_words = src_cap * (n_kv * hd / 64);
+
+        struct KvExportPlan {
+            kv_buf_idx: usize,
+            dst_cap: usize,
+            k_byte_off: usize,
+            v_byte_off: usize,
+            kv_k_sub: (u64, u64, u32, u32),
+            kv_v_sub: (u64, u64, u32, u32),
+        }
+
+        let mut kv_plans = Vec::with_capacity(self.model.num_kv_bufs);
+        let mut cursor = 0usize;
+        for (l, layer) in self.model.layers.iter().enumerate() {
+            if let VkLayerSpec::FullAttn { kv_buf_idx, kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc, .. } = &layer.spec {
+                let dst_cap = match dst_specs.and_then(|s| s[l]) {
+                    Some(spec) => {
+                        if spec.n_kv != n_kv || spec.head_dim != hd || spec.sliding || pos > spec.cap {
+                            return Ok(None);
+                        }
+                        spec.cap
+                    }
+                    None => self.max_ctx,
+                };
+                let kb_sz = self.kv_bufs[*kv_buf_idx].size;
+                let kv_k_sub = qwen35_aligned_kv_subrange(*kv_k_q8, *kv_k_sc, sc_words, align_u64, kb_sz);
+                let kv_v_sub = qwen35_aligned_kv_subrange(*kv_v_q8, *kv_v_sc, sc_words, align_u64, kb_sz);
+                if kv_k_sub.1 > max_range || kv_v_sub.1 > max_range {
+                    return Ok(None);
+                }
+                cursor = qwen35_align_up(cursor, stage_align);
+                let k_byte_off = cursor;
+                cursor += kv_tensor_bytes;
+                cursor = qwen35_align_up(cursor, stage_align);
+                let v_byte_off = cursor;
+                cursor += kv_tensor_bytes;
+                kv_plans.push(KvExportPlan {
+                    kv_buf_idx: *kv_buf_idx,
+                    dst_cap,
+                    k_byte_off,
+                    v_byte_off,
+                    kv_k_sub,
+                    kv_v_sub,
+                });
+            }
+        }
+
+        // On mobile UMA (Adreno), `state_buf` is uncached coherent WC memory; copy it on GPU into
+        // our HOST_CACHED staging buffer so CPU reads DeltaNet state at full cached DRAM speed.
+        // On discrete GPUs, `state_buf` is already HOST_CACHED system RAM, so borrow directly!
+        let copy_dn_via_staging = vk.is_uma && state_bytes > 0;
+        let dn_stage_off = if copy_dn_via_staging {
+            cursor = qwen35_align_up(cursor, stage_align);
+            let off = cursor;
+            cursor += state_bytes;
+            off
+        } else {
+            0
+        };
+        let total_staging_bytes = cursor;
+
+        let mut gpu_ms = 0.0;
+        let mut sync_ms = 0.0;
+
+        if total_staging_bytes > 0 {
+            self.ensure_handoff_staging(total_staging_bytes)?;
+            let staging = self.handoff_staging.as_ref().unwrap();
+            let vk = &self.model.vk;
+            let t_gpu = std::time::Instant::now();
+            let mut batch_open = false;
+            let mut batch_bytes = 0usize;
+
+            if pos > 0 && kv_tensor_bytes > 0 {
+                let bytes_per_pos = 2 * n_kv * hd * 2;
+                let max_pos_per_batch = (MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES / bytes_per_pos.max(1)).max(1);
+                for pl in &kv_plans {
+                    let kb = &self.kv_bufs[pl.kv_buf_idx];
+                    let mut done = 0usize;
+                    while done < pos {
+                        let rem_pos = pos - done;
+                        if batch_open && batch_bytes >= MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES {
+                            vk.submit_and_wait()?;
+                            batch_open = false;
+                            batch_bytes = 0;
+                        }
+                        let chunk = rem_pos.min(max_pos_per_batch).min(
+                            ((MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES.saturating_sub(batch_bytes)) / bytes_per_pos.max(1)).max(1),
+                        );
+                        if !batch_open {
+                            vk.begin_batch()?;
+                            batch_open = true;
+                        }
+                        let (k_base, k_rng, k_q8_rel, k_sc_rel) = pl.kv_k_sub;
+                        let (v_base, v_rng, v_q8_rel, v_sc_rel) = pl.kv_v_sub;
+                        vk.cmd_kv_export_vhf(
+                            kb,
+                            k_base,
+                            k_rng,
+                            &staging.buf,
+                            pl.k_byte_off as u64,
+                            kv_tensor_bytes as u64,
+                            &KvExportVhfPush {
+                                q8_off: k_q8_rel,
+                                sc_off: k_sc_rel,
+                                out_off: 0,
+                                n_kv: n_kv as u32,
+                                hd: hd as u32,
+                                src_cap: src_cap as u32,
+                                src_sliding: 0,
+                                dst_cap: pl.dst_cap as u32,
+                                dst_sliding: 0,
+                                dst_head_stride: pos as u32,
+                                pos_start: done as u32,
+                                pos_count: chunk as u32,
+                            },
+                        )?;
+                        vk.cmd_kv_export_vhf(
+                            kb,
+                            v_base,
+                            v_rng,
+                            &staging.buf,
+                            pl.v_byte_off as u64,
+                            kv_tensor_bytes as u64,
+                            &KvExportVhfPush {
+                                q8_off: v_q8_rel,
+                                sc_off: v_sc_rel,
+                                out_off: 0,
+                                n_kv: n_kv as u32,
+                                hd: hd as u32,
+                                src_cap: src_cap as u32,
+                                src_sliding: 0,
+                                dst_cap: pl.dst_cap as u32,
+                                dst_sliding: 0,
+                                dst_head_stride: pos as u32,
+                                pos_start: done as u32,
+                                pos_count: chunk as u32,
+                            },
+                        )?;
+                        batch_bytes += chunk * bytes_per_pos;
+                        done += chunk;
+                    }
+                }
+            }
+
+            if copy_dn_via_staging {
+                if !batch_open {
+                    vk.begin_batch()?;
+                    batch_open = true;
+                }
+                vk.cmd_copy(&self.state_buf, 0, &staging.buf, dn_stage_off, state_bytes);
+            }
+
+            if batch_open {
+                vk.submit_and_wait()?;
+            }
+            gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
+
+            let t_sync = std::time::Instant::now();
+            vk.invalidate_host_buf(staging, 0, total_staging_bytes)?;
+            sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+        }
+
+        let staging_bytes: &[u8] = if total_staging_bytes > 0 {
+            let staging = self.handoff_staging.as_ref().unwrap();
+            unsafe { std::slice::from_raw_parts(staging.buf.mapped, total_staging_bytes) }
+        } else {
+            &[]
+        };
+        let dn_bytes_all: &[u8] = if copy_dn_via_staging {
+            &staging_bytes[dn_stage_off..dn_stage_off + state_bytes]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.state_buf.mapped, state_bytes) }
+        };
+
+        let mut layers = Vec::with_capacity(num_hidden_layers);
+        let mut kv_plan_iter = kv_plans.iter();
+        for layer in &self.model.layers {
+            match &layer.spec {
+                VkLayerSpec::FullAttn { .. } => {
+                    let pl = kv_plan_iter.next().unwrap();
+                    layers.push(VhfLayerRef::Kv {
+                        n_kv,
+                        head_dim: hd,
+                        cap: pl.dst_cap,
+                        head_stride_slots: pos,
+                        live_slots: pos,
+                        sliding: false,
+                        k: &staging_bytes[pl.k_byte_off..pl.k_byte_off + kv_tensor_bytes],
+                        v: &staging_bytes[pl.v_byte_off..pl.v_byte_off + kv_tensor_bytes],
+                    });
+                }
+                VkLayerSpec::DeltaNet { state_conv_f32, state_s_f32, .. } => {
+                    let c0 = (*state_conv_f32 as usize) * 4;
+                    let s0 = (*state_s_f32 as usize) * 4;
+                    layers.push(VhfLayerRef::Recurrent {
+                        conv_bytes: &dn_bytes_all[c0..c0 + conv_bytes],
+                        s_bytes: &dn_bytes_all[s0..s0 + s_bytes],
+                    });
+                }
+            }
+        }
+
+        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
+        let view = VhfTransferView {
+            arch: "qwen35",
+            pos,
+            layers: &layers,
+            logits,
+        };
+        let payload_bytes = view.live_payload_bytes();
+        let Some(mut imp_phases) = consumer(&view)? else {
+            return Ok(None);
+        };
+        imp_phases.gpu_ms += gpu_ms;
+        imp_phases.sync_ms += sync_ms;
+        imp_phases.used_gpu = true;
+        self.last_handoff_phases = imp_phases;
+        Ok(Some((imp_phases, payload_bytes)))
+    }
+
+    fn import_vhf(
+        &mut self,
+        view: &VhfTransferView<'_>,
+    ) -> Result<Option<HandoffPhaseTimings>, String> {
+        let vk = &self.model.vk;
+        if !vk.has_kv_vhf_pipelines() {
+            return Ok(None);
+        }
+        let cfg = &self.model.cfg;
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        if hd == 0 || hd % 64 != 0 {
+            return Ok(None);
+        }
+
+        // Validate completely before mutating session state or GPU buffers.
+        if view.arch != "qwen35" {
+            return Err(format!("qwen35 vulkan vhf import: arch mismatch {:?} != \"qwen35\"", view.arch));
+        }
+        if view.pos > self.max_ctx {
+            return Err(format!("qwen35 vulkan vhf import: pos {} exceeds max_ctx {}", view.pos, self.max_ctx));
+        }
+        if view.layers.len() != cfg.num_hidden_layers {
+            return Err(format!(
+                "qwen35 vulkan vhf import: layers len {} != expected {}",
+                view.layers.len(),
+                cfg.num_hidden_layers
+            ));
+        }
+        if !view.logits.is_empty() && view.logits.len() != cfg.vocab_size {
+            return Err(format!(
+                "qwen35 vulkan vhf import: logits len {} != vocab_size {}",
+                view.logits.len(),
+                cfg.vocab_size
+            ));
+        }
+
+        let pos = view.pos;
+        let dst_cap = self.model.max_ctx;
+        let conv_bytes = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim() * 4;
+        let s_bytes = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim() * 4;
+        let align_u64 = vk.min_storage_buffer_offset_alignment.max(4);
+        let stage_align = (align_u64 as usize).max(128);
+        let max_range = vk.max_storage_buffer_range as u64;
+        let kv_tensor_bytes = n_kv * pos * hd * 2;
+        if (kv_tensor_bytes as u64) > max_range {
+            return Ok(None);
+        }
+        let sc_words = dst_cap * (n_kv * hd / 64);
+
+        struct KvImportPlan<'a> {
+            kv_buf_idx: usize,
+            src_cap: usize,
+            src_stride: usize,
+            k_src: &'a [u8],
+            v_src: &'a [u8],
+            k_byte_off: usize,
+            v_byte_off: usize,
+            kv_k_sub: (u64, u64, u32, u32),
+            kv_v_sub: (u64, u64, u32, u32),
+        }
+        struct DnImportPlan<'a> {
+            conv_off_bytes: usize,
+            s_off_bytes: usize,
+            conv_src: &'a [u8],
+            s_src: &'a [u8],
+        }
+
+        let mut kv_plans = Vec::with_capacity(self.model.num_kv_bufs);
+        let mut dn_plans = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut cursor = 0usize;
+
+        for (l, (layer, ls)) in self.model.layers.iter().zip(view.layers.iter()).enumerate() {
+            match (&layer.spec, ls) {
+                (
+                    VkLayerSpec::FullAttn { kv_buf_idx, kv_k_q8, kv_k_sc, kv_v_q8, kv_v_sc, .. },
+                    VhfLayerRef::Kv {
+                        n_kv: sn,
+                        head_dim: shd,
+                        cap,
+                        head_stride_slots,
+                        live_slots,
+                        sliding,
+                        k,
+                        v,
+                    },
+                ) => {
+                    if *sn != n_kv || *shd != hd {
+                        return Err(format!(
+                            "qwen35 vulkan vhf import: layer {l} kv shape ({sn},{shd}) != ({n_kv},{hd})"
+                        ));
+                    }
+                    if *sliding {
+                        return Err(format!(
+                            "qwen35 vulkan vhf import: layer {l} full-attention must be linear"
+                        ));
+                    }
+                    if pos > *cap || *live_slots < pos || *head_stride_slots < pos {
+                        return Err(format!(
+                            "qwen35 vulkan vhf import: layer {l} pos={pos} exceeds cap={cap}/live={live_slots}/stride={head_stride_slots}"
+                        ));
+                    }
+                    let min_bytes = n_kv * (*head_stride_slots) * hd * 2;
+                    if k.len() < min_bytes || v.len() < min_bytes {
+                        return Err(format!(
+                            "qwen35 vulkan vhf import: layer {l} kv bytes ({},{}) < {min_bytes}",
+                            k.len(),
+                            v.len()
+                        ));
+                    }
+                    let kb_sz = self.kv_bufs[*kv_buf_idx].size;
+                    let kv_k_sub = qwen35_aligned_kv_subrange(*kv_k_q8, *kv_k_sc, sc_words, align_u64, kb_sz);
+                    let kv_v_sub = qwen35_aligned_kv_subrange(*kv_v_q8, *kv_v_sc, sc_words, align_u64, kb_sz);
+                    if kv_k_sub.1 > max_range || kv_v_sub.1 > max_range {
+                        return Ok(None);
+                    }
+                    cursor = qwen35_align_up(cursor, stage_align);
+                    let k_byte_off = cursor;
+                    cursor += kv_tensor_bytes;
+                    cursor = qwen35_align_up(cursor, stage_align);
+                    let v_byte_off = cursor;
+                    cursor += kv_tensor_bytes;
+                    kv_plans.push(KvImportPlan {
+                        kv_buf_idx: *kv_buf_idx,
+                        src_cap: *cap,
+                        src_stride: *head_stride_slots,
+                        k_src: k,
+                        v_src: v,
+                        k_byte_off,
+                        v_byte_off,
+                        kv_k_sub,
+                        kv_v_sub,
+                    });
+                }
+                (
+                    VkLayerSpec::DeltaNet { state_conv_f32, state_s_f32, .. },
+                    VhfLayerRef::Recurrent { conv_bytes: cb, s_bytes: sb },
+                ) => {
+                    if cb.len() != conv_bytes || sb.len() != s_bytes {
+                        return Err(format!(
+                            "qwen35 vulkan vhf import: layer {l} DeltaNet bytes ({},{}) != ({conv_bytes},{s_bytes})",
+                            cb.len(),
+                            sb.len()
+                        ));
+                    }
+                    dn_plans.push(DnImportPlan {
+                        conv_off_bytes: (*state_conv_f32 as usize) * 4,
+                        s_off_bytes: (*state_s_f32 as usize) * 4,
+                        conv_src: cb,
+                        s_src: sb,
+                    });
+                }
+                (VkLayerSpec::FullAttn { .. }, _) => {
+                    return Err(format!("qwen35 vulkan vhf import: layer {l} expected VhfLayerRef::Kv"));
+                }
+                (VkLayerSpec::DeltaNet { .. }, _) => {
+                    return Err(format!("qwen35 vulkan vhf import: layer {l} expected VhfLayerRef::Recurrent"));
+                }
+            }
+        }
+
+        let total_staging_bytes = cursor;
+        let mut phases = HandoffPhaseTimings { used_gpu: true, ..Default::default() };
+
+        // 1. Stage live KV Vhf bytes + run GPU Vhf -> Q8_G32 import shader (if GPU fails, DeltaNet/pos/logits untouched).
+        if pos > 0 && total_staging_bytes > 0 {
+            self.ensure_handoff_staging(total_staging_bytes)?;
+            let staging = self.handoff_staging.as_ref().unwrap();
+            let dst_all = unsafe { std::slice::from_raw_parts_mut(staging.buf.mapped, total_staging_bytes) };
+
+            let t_cp = std::time::Instant::now();
+            let row_b = hd * 2;
+            let copy_head_bytes = pos * row_b;
+            struct CopyJob<'a> {
+                src: &'a [u8],
+                src_stride: usize,
+                dst: &'a mut [u8],
+            }
+            let mut copies = Vec::with_capacity(kv_plans.len() * 2);
+            let mut rem = dst_all;
+            let mut cur = 0usize;
+            for pl in &kv_plans {
+                let (_, r0) = rem.split_at_mut(pl.k_byte_off - cur);
+                let (k_dst, r1) = r0.split_at_mut(kv_tensor_bytes);
+                let (_, r2) = r1.split_at_mut(pl.v_byte_off - (pl.k_byte_off + kv_tensor_bytes));
+                let (v_dst, r3) = r2.split_at_mut(kv_tensor_bytes);
+                rem = r3;
+                cur = pl.v_byte_off + kv_tensor_bytes;
+                copies.push(CopyJob { src: pl.k_src, src_stride: pl.src_stride, dst: k_dst });
+                copies.push(CopyJob { src: pl.v_src, src_stride: pl.src_stride, dst: v_dst });
+            }
+            let run_copy = |c: CopyJob<'_>| {
+                if n_kv == 1 || c.src_stride == pos {
+                    c.dst.copy_from_slice(&c.src[..kv_tensor_bytes]);
+                } else {
+                    for h in 0..n_kv {
+                        let so = h * c.src_stride * row_b;
+                        let d_o = h * copy_head_bytes;
+                        c.dst[d_o..d_o + copy_head_bytes].copy_from_slice(&c.src[so..so + copy_head_bytes]);
+                    }
+                }
+            };
+            let n_threads = if total_staging_bytes >= 2 * 1024 * 1024 {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(4)
+                    .min(4)
+                    .min(copies.len().max(1))
+            } else {
+                1
+            };
+            if n_threads <= 1 {
+                for c in copies {
+                    run_copy(c);
+                }
+            } else {
+                let queue = Mutex::new(copies);
+                std::thread::scope(|s| {
+                    for _ in 0..n_threads {
+                        s.spawn(|| {
+                            while let Some(c) = queue.lock().unwrap().pop() {
+                                run_copy(c);
+                            }
+                        });
+                    }
+                });
+            }
+            phases.memcpy_ms += t_cp.elapsed().as_secs_f64() * 1e3;
+
+            let vk = &self.model.vk;
+            let t_sync = std::time::Instant::now();
+            vk.flush_host_buf(staging, 0, total_staging_bytes)?;
+            phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
+
+            let t_gpu = std::time::Instant::now();
+            let bytes_per_pos = 2 * n_kv * hd * 2;
+            let max_pos_per_batch = (MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES / bytes_per_pos.max(1)).max(1);
+            let mut batch_open = false;
+            let mut batch_bytes = 0usize;
+            for pl in &kv_plans {
+                let kb = &self.kv_bufs[pl.kv_buf_idx];
+                let mut done = 0usize;
+                while done < pos {
+                    let rem_pos = pos - done;
+                    if batch_open && batch_bytes >= MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES {
+                        vk.submit_and_wait()?;
+                        batch_open = false;
+                        batch_bytes = 0;
+                    }
+                    let chunk = rem_pos.min(max_pos_per_batch).min(
+                        ((MAX_QWEN35_HANDOFF_BATCH_VHF_BYTES.saturating_sub(batch_bytes)) / bytes_per_pos.max(1)).max(1),
+                    );
+                    if !batch_open {
+                        vk.begin_batch()?;
+                        batch_open = true;
+                    }
+                    let (k_base, k_rng, k_q8_rel, k_sc_rel) = pl.kv_k_sub;
+                    let (v_base, v_rng, v_q8_rel, v_sc_rel) = pl.kv_v_sub;
+                    vk.cmd_kv_import_vhf(
+                        &staging.buf,
+                        pl.k_byte_off as u64,
+                        kv_tensor_bytes as u64,
+                        kb,
+                        k_base,
+                        k_rng,
+                        &KvImportVhfPush {
+                            in_off: 0,
+                            q8_off: k_q8_rel,
+                            sc_off: k_sc_rel,
+                            n_kv: n_kv as u32,
+                            hd: hd as u32,
+                            src_cap: pl.src_cap as u32,
+                            src_sliding: 0,
+                            src_head_stride: pos as u32,
+                            dst_cap: dst_cap as u32,
+                            dst_sliding: 0,
+                            pos_start: done as u32,
+                            pos_count: chunk as u32,
+                        },
+                    )?;
+                    vk.cmd_kv_import_vhf(
+                        &staging.buf,
+                        pl.v_byte_off as u64,
+                        kv_tensor_bytes as u64,
+                        kb,
+                        v_base,
+                        v_rng,
+                        &KvImportVhfPush {
+                            in_off: 0,
+                            q8_off: v_q8_rel,
+                            sc_off: v_sc_rel,
+                            n_kv: n_kv as u32,
+                            hd: hd as u32,
+                            src_cap: pl.src_cap as u32,
+                            src_sliding: 0,
+                            src_head_stride: pos as u32,
+                            dst_cap: dst_cap as u32,
+                            dst_sliding: 0,
+                            pos_start: done as u32,
+                            pos_count: chunk as u32,
+                        },
+                    )?;
+                    batch_bytes += chunk * bytes_per_pos;
+                    done += chunk;
+                }
+            }
+            if batch_open {
+                vk.submit_and_wait()?;
+            }
+            phases.gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
+        }
+
+        // 2. Direct single-pass memcpy of DeltaNet recurrent state into state_buf (fast WC write on UMA, cached RAM on dGPU).
+        if !dn_plans.is_empty() {
+            let t_dn = std::time::Instant::now();
+            let state_bytes = self.model.state_total_f32 * 4;
+            let dst_state = unsafe { std::slice::from_raw_parts_mut(self.state_buf.mapped, state_bytes) };
+            for p in &dn_plans {
+                dst_state[p.conv_off_bytes..p.conv_off_bytes + conv_bytes].copy_from_slice(p.conv_src);
+                dst_state[p.s_off_bytes..p.s_off_bytes + s_bytes].copy_from_slice(p.s_src);
+            }
+            phases.memcpy_ms += t_dn.elapsed().as_secs_f64() * 1e3;
+        }
+
+        self.pos = pos;
+        self.verify_pending_batch = 0;
+        if view.logits.is_empty() {
+            self.logits.fill(0.0);
+            self.logits_valid = false;
+        } else {
+            self.logits.copy_from_slice(view.logits);
+            self.logits_valid = true;
+        }
+        self.last_handoff_phases = phases;
+        Ok(Some(phases))
+    }
+
+    fn last_handoff_phases(&self) -> HandoffPhaseTimings {
+        self.last_handoff_phases
     }
 }
 
@@ -1844,5 +2546,7 @@ impl Drop for Qwen35VulkanSession {
         if let Some(b) = self.verify_q_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_m_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_snap_buf.take() { vk.free_buffer(b); }
+        if let Some(b) = join_host_staging(&mut self.pending_staging) { vk.free_host_buffer(b); }
+        if let Some(b) = self.handoff_staging.take() { vk.free_host_buffer(b); }
     }
 }

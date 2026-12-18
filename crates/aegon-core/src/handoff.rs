@@ -124,6 +124,153 @@ impl HandoffState {
     }
 }
 
+/// Phase timing breakdown (in milliseconds) for a session state handoff.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HandoffPhaseTimings {
+    /// GPU compute dispatch + wait (or host/device transfer wait) in ms.
+    pub gpu_ms: f64,
+    /// Host memcpy and/or CPU layout/quant conversion in ms.
+    pub memcpy_ms: f64,
+    /// Cache synchronization (Vulkan flush/invalidate + FastRPC Method 6) in ms.
+    pub sync_ms: f64,
+    /// True when the GPU direct Vhf fast path was used; false for the CPU reference path.
+    pub used_gpu: bool,
+}
+
+impl HandoffPhaseTimings {
+    #[inline]
+    pub fn total_ms(&self) -> f64 {
+        self.gpu_ms + self.memcpy_ms + self.sync_ms
+    }
+
+    #[inline]
+    pub fn add_assign(&mut self, other: Self) {
+        self.gpu_ms += other.gpu_ms;
+        self.memcpy_ms += other.memcpy_ms;
+        self.sync_ms += other.sync_ms;
+        self.used_gpu = self.used_gpu || other.used_gpu;
+    }
+}
+
+/// Per-layer KV geometry describing a backend's native Vhf (or target) KV layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VhfLayerSpec {
+    pub n_kv: usize,
+    pub head_dim: usize,
+    pub cap: usize,
+    pub sliding: bool,
+}
+
+/// One layer in a direct zero-intermediate-copy Vhf handoff view.
+pub enum VhfLayerRef<'a> {
+    /// Hexagon HVX zero-shuffle `Vhf` FP16 bytes in head-major
+    /// `[n_kv][head_stride_slots][head_dim * 2]` order, where each 64-element block packs
+    /// elements `0..32` into even halfwords and `32..64` into odd halfwords (little-endian).
+    ///
+    /// Live positions `live_range` are stored at slot `p % cap` when `sliding == true`, or `p`
+    /// when `sliding == false`. `live_slots` is `min(pos, cap)` when `sliding`, else `pos`.
+    Kv {
+        n_kv: usize,
+        head_dim: usize,
+        cap: usize,
+        head_stride_slots: usize,
+        live_slots: usize,
+        sliding: bool,
+        k: &'a [u8],
+        v: &'a [u8],
+    },
+    /// Gated DeltaNet recurrent state as raw little-endian f32 bytes (`conv` oldest-first,
+    /// `s` `[n_v_heads][d_k][d_v]`).
+    Recurrent {
+        conv_bytes: &'a [u8],
+        s_bytes: &'a [u8],
+    },
+    /// Layer owns no state.
+    None,
+}
+
+/// Borrowed full session state in Hexagon-native `Vhf` format, enabling single-memcpy
+/// Vulkan staging <-> Hexagon rpcmem transfers without an intermediate canonical buffer.
+pub struct VhfTransferView<'a> {
+    pub arch: &'a str,
+    pub pos: usize,
+    pub layers: &'a [VhfLayerRef<'a>],
+    pub logits: &'a [f32],
+}
+
+impl VhfTransferView<'_> {
+    /// Live payload bytes carried by this transfer view (only live KV slots + recurrent + logits).
+    pub fn live_payload_bytes(&self) -> u64 {
+        let mut b = (self.logits.len() * 4) as u64;
+        for l in self.layers {
+            match l {
+                VhfLayerRef::Kv { n_kv, head_dim, live_slots, .. } => {
+                    b += (2 * (*n_kv) * (*live_slots) * (*head_dim) * 2) as u64;
+                }
+                VhfLayerRef::Recurrent { conv_bytes, s_bytes } => {
+                    b += (conv_bytes.len() + s_bytes.len()) as u64;
+                }
+                VhfLayerRef::None => {}
+            }
+        }
+        b
+    }
+}
+
+/// Contiguous slot runs (1, or 2 when ring-wrapped) covering `positions` in a cache of capacity `cap`.
+#[inline]
+pub fn kv_slot_runs(
+    positions: std::ops::Range<usize>,
+    cap: usize,
+    sliding: bool,
+) -> (std::ops::Range<usize>, Option<std::ops::Range<usize>>) {
+    let len = positions.len();
+    if len == 0 {
+        return (0..0, None);
+    }
+    if !sliding {
+        return (positions, None);
+    }
+    let s0 = positions.start % cap;
+    if s0 + len <= cap {
+        (s0..s0 + len, None)
+    } else {
+        (s0..cap, Some(0..s0 + len - cap))
+    }
+}
+
+/// Pack linear IEEE-754 FP16 elements (`src.len() % 64 == 0`) into Hexagon HVX zero-shuffle
+/// `Vhf` little-endian bytes (even halfwords = `0..32`, odd halfwords = `32..64` per 64-elem block).
+#[inline]
+pub fn pack_f16_to_vhf_bytes(src: &[u16], dst: &mut [u8]) {
+    debug_assert_eq!(src.len() % 64, 0);
+    debug_assert_eq!(dst.len(), src.len() * 2);
+    for (s64, d128) in src.chunks_exact(64).zip(dst.chunks_exact_mut(128)) {
+        let lo = &s64[..32];
+        let hi = &s64[32..64];
+        for (k, out4) in d128.chunks_exact_mut(4).enumerate() {
+            let w = (lo[k] as u32) | ((hi[k] as u32) << 16);
+            out4.copy_from_slice(&w.to_le_bytes());
+        }
+    }
+}
+
+/// Unpack Hexagon HVX zero-shuffle `Vhf` little-endian bytes (`dst.len() % 64 == 0`) back to
+/// linear IEEE-754 FP16 `u16` elements. Exact inverse of [`pack_f16_to_vhf_bytes`].
+#[inline]
+pub fn unpack_vhf_bytes_to_f16(src: &[u8], dst: &mut [u16]) {
+    debug_assert_eq!(dst.len() % 64, 0);
+    debug_assert_eq!(src.len(), dst.len() * 2);
+    for (s128, d64) in src.chunks_exact(128).zip(dst.chunks_exact_mut(64)) {
+        let (lo, hi) = d64.split_at_mut(32);
+        for (k, in4) in s128.chunks_exact(4).enumerate() {
+            let w = u32::from_le_bytes([in4[0], in4[1], in4[2], in4[3]]);
+            lo[k] = w as u16;
+            hi[k] = (w >> 16) as u16;
+        }
+    }
+}
+
 /// A session whose state can be moved to or from another backend's session of the same model.
 pub trait KvStateHandoff {
     /// Architecture tag written into [`HandoffState::arch`].
@@ -132,6 +279,52 @@ pub trait KvStateHandoff {
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String>;
     /// Replace this session's state with `st`. On error the session must be left reset or unchanged.
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String>;
+
+    /// Whether this session supports direct Hexagon-native `Vhf` transfer (GPU compute export/import
+    /// or direct rpcmem memcpy). Defaults to `false` (falls back to canonical [`HandoffState`]).
+    fn supports_vhf_handoff(&self) -> bool {
+        false
+    }
+
+    /// Optional per-layer KV geometry for direct `Vhf` transfer (`Some(spec)` for KV layers,
+    /// `None` for non-KV/recurrent layers). Used by a GPU exporter to remap SWA rings directly
+    /// into the receiver's slot order.
+    fn vhf_layer_specs(&self) -> Option<Vec<Option<VhfLayerSpec>>> {
+        None
+    }
+
+    /// Export state directly into a borrowed [`VhfTransferView`] (e.g., GPU shader -> `HOST_CACHED`
+    /// staging, or Hexagon cache-sync -> borrowed `rpcmem`) and pass it to `consumer` so the
+    /// receiver can import with a single memcpy and zero intermediate buffers.
+    ///
+    /// Returns `Ok(Some((combined_timings, live_payload_bytes)))` when handled, or `Ok(None)` to
+    /// fall back to [`Self::export_state`] / [`Self::import_state`].
+    fn export_vhf_with(
+        &mut self,
+        _dst_specs: Option<&[Option<VhfLayerSpec>]>,
+        _consumer: &mut dyn FnMut(&VhfTransferView<'_>) -> Result<Option<HandoffPhaseTimings>, String>,
+    ) -> Result<Option<(HandoffPhaseTimings, u64)>, String> {
+        Ok(None)
+    }
+
+    /// Hint, sent before a prefill that will end at `end_pos`, that an [`Self::export_vhf_with`]
+    /// follows. Backends may allocate staging in the background so the handoff does not wait for it.
+    fn prepare_vhf_export(&mut self, _end_pos: usize, _dst_specs: Option<&[Option<VhfLayerSpec>]>) {}
+
+    /// Import state directly from a borrowed [`VhfTransferView`]. On error the session must be
+    /// left reset or unchanged. Returns `Ok(Some(timings))` when handled, or `Ok(None)` to fall
+    /// back to canonical [`HandoffState`].
+    fn import_vhf(
+        &mut self,
+        _view: &VhfTransferView<'_>,
+    ) -> Result<Option<HandoffPhaseTimings>, String> {
+        Ok(None)
+    }
+
+    /// Phase timing breakdown of the most recent `export_state` / `import_state` / `*_vhf` call.
+    fn last_handoff_phases(&self) -> HandoffPhaseTimings {
+        HandoffPhaseTimings::default()
+    }
 }
 
 /// Copy the live positions of `src` into `dst` (same `n_kv` / `head_dim`), remapping slots when the

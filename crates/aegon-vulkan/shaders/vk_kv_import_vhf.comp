@@ -1,0 +1,181 @@
+#version 450
+
+// GPU KV Import: Hexagon HVX zero-shuffle Vhf FP16 head-major -> Vulkan Q8_G32 slot-major.
+// Pure Vulkan 1.1 uint32 bit manipulation: no shaderFloat16, 16-bit storage, or 8-bit storage.
+// Matches unpack_hvx_vhf_to_linear_f16 + aegon_core::handoff::f16_head_major_to_q8g32 bit-for-bit.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf  { uint in_u32[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer KvBuf { uint kv_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint in_off;           // u32 word offset of Vhf K (or V) source in in_u32
+    uint q8_off;           // u32 word offset of K_q8 (or V_q8) in kv_u32
+    uint sc_off;           // u32 word offset of K_sc (or V_sc) in kv_u32
+    uint n_kv;             // number of KV heads
+    uint hd;               // head_dim (positive multiple of 64)
+    uint src_cap;          // Source ring capacity (for p % src_cap when src_sliding != 0)
+    uint src_sliding;      // 1 if source is ring-buffered, else 0
+    uint src_head_stride;  // slots per head in in_u32
+    uint dst_cap;          // Destination Vulkan KV capacity
+    uint dst_sliding;      // 1 if destination is ring-buffered, else 0
+    uint pos_start;        // first absolute position p in this dispatch chunk
+    uint pos_count;        // number of absolute positions in this dispatch chunk
+} pc;
+
+shared uint s_he[64];
+shared uint s_ho[64];
+shared uint s_me[64];
+shared uint s_mo[64];
+
+float f16_bits_to_f32(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp = (h >> 10u) & 0x1Fu;
+    uint mant = h & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return uintBitsToFloat(sign);
+        }
+        int msb = findMSB(mant);
+        uint shift = uint(10 - msb);
+        uint m = (mant << shift) & 0x3FFu;
+        uint f_exp = uint(127 - 14 - int(shift)) << 23u;
+        return uintBitsToFloat(sign | f_exp | (m << 13u));
+    } else if (exp == 31u) {
+        return uintBitsToFloat(sign | (0xFFu << 23u) | (mant << 13u));
+    } else {
+        uint f_exp = (exp + 112u) << 23u;
+        return uintBitsToFloat(sign | f_exp | (mant << 13u));
+    }
+}
+
+// Exact IEEE-754 binary32 RNE reciprocal of a non-negative FP16 value `amax_h` (0x0000..=0x7C00).
+// Matches Rust `if amax > 0.0 { 1.0f32 / amax } else { 0.0f32 }` bit-for-bit on every GPU
+// (avoids approximate GPU rcp instructions).
+float exact_f16_inv(uint amax_h) {
+    if (amax_h == 0u || amax_h >= 0x7C00u) {
+        return 0.0;
+    }
+    uint abits = floatBitsToUint(f16_bits_to_f32(amax_h));
+    int e_a = int(abits >> 23u) - 127;
+    uint m_a = ((abits & 0x7FFFFFu) | 0x800000u) >> 13u; // 1024..=2047
+    if (m_a == 1024u) {
+        return uintBitsToFloat(uint(127 - e_a) << 23u);
+    }
+    // Exact 24-bit RNE quotient of 2^34 / m_a using two 32-bit unsigned divisions.
+    uint q_hi = 0x40000000u / m_a;
+    uint r_hi = 0x40000000u - q_hi * m_a;
+    uint num_lo = r_hi << 4u;
+    uint q_lo = num_lo / m_a;
+    uint rem = num_lo - q_lo * m_a;
+    uint q = (q_hi << 4u) + q_lo;
+    uint rem2 = rem << 1u;
+    if (rem2 > m_a || (rem2 == m_a && (q & 1u) != 0u)) {
+        q += 1u;
+    }
+    int e_r = -e_a - 1;
+    if (q == 0x1000000u) {
+        e_r += 1;
+        q = 0x800000u;
+    }
+    return uintBitsToFloat((uint(e_r + 127) << 23u) | (q & 0x7FFFFFu));
+}
+
+// Matches Rust `(tmp * inv).clamp(-1.0, 1.0) * 127.0` -> `(v.round() as i8) as u8` bit-for-bit.
+uint quantize_f16_elem(uint h, uint amax_h, float inv) {
+    if ((h & 0x7FFFu) > 0x7C00u || amax_h == 0u || amax_h >= 0x7C00u) {
+        return 0u;
+    }
+    float x = f16_bits_to_f32(h);
+    float v = clamp(x * inv, -1.0, 1.0) * 127.0;
+    float av = abs(v);
+    float t = trunc(av);
+    float frac = av - t;
+    int mag = int(t) + ((frac >= 0.5) ? 1 : 0);
+    mag = min(mag, 127);
+    int qi = (v < 0.0) ? -mag : mag;
+    return uint(qi) & 0xFFu;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint sub = lid >> 5u; // 0 or 1 (two 64-element Vhf blocks per 64-thread workgroup)
+    uint k = lid & 31u;   // 0..31
+    uint base = sub << 5u;
+
+    uint h = gl_WorkGroupID.y;
+    if (h >= pc.n_kv) return;
+
+    uint n_blk = pc.hd >> 6u;
+    uint total_blks = pc.pos_count * n_blk;
+    uint bidx = (gl_WorkGroupID.x << 1u) + sub;
+    bool active_blk = bidx < total_blks;
+
+    uint ds = 0u;
+    uint blk = 0u;
+    if (active_blk) {
+        uint local_idx = bidx / n_blk;
+        blk = bidx - local_idx * n_blk;
+        uint p = pc.pos_start + local_idx;
+        uint ss = (pc.src_sliding != 0u) ? (p % pc.src_cap) : p;
+        ds = (pc.dst_sliding != 0u) ? (p % pc.dst_cap) : p;
+
+        uint words_per_row = pc.hd >> 1u;
+        uint in_idx = pc.in_off + (h * pc.src_head_stride + ss) * words_per_row + (blk << 5u) + k;
+        uint w = in_u32[in_idx];
+        uint h_e = w & 0xFFFFu;
+        uint h_o = w >> 16u;
+        s_he[lid] = h_e;
+        s_ho[lid] = h_o;
+        uint ae = h_e & 0x7FFFu;
+        uint ao = h_o & 0x7FFFu;
+        s_me[lid] = (ae <= 0x7C00u) ? ae : 0u;
+        s_mo[lid] = (ao <= 0x7C00u) ? ao : 0u;
+    } else {
+        s_he[lid] = 0u;
+        s_ho[lid] = 0u;
+        s_me[lid] = 0u;
+        s_mo[lid] = 0u;
+    }
+    barrier();
+
+    for (uint stride = 16u; stride > 0u; stride >>= 1u) {
+        if (k < stride) {
+            s_me[base + k] = max(s_me[base + k], s_me[base + k + stride]);
+            s_mo[base + k] = max(s_mo[base + k], s_mo[base + k + stride]);
+        }
+        barrier();
+    }
+
+    if (!active_blk) return;
+
+    uint amax_e = s_me[base];
+    uint amax_o = s_mo[base];
+    uint kv_dim = pc.n_kv * pc.hd;
+    if (k == 0u) {
+        uint sc_idx = pc.sc_off + ds * (kv_dim >> 6u) + h * n_blk + blk;
+        kv_u32[sc_idx] = amax_e | (amax_o << 16u);
+    }
+    if (k < 16u) {
+        bool is_odd = (k >= 8u);
+        uint j = k & 7u;
+        uint amax_h = is_odd ? amax_o : amax_e;
+        float inv = exact_f16_inv(amax_h);
+        uint s_idx = base + (j << 2u);
+        uint b0, b1, b2, b3;
+        if (is_odd) {
+            b0 = quantize_f16_elem(s_ho[s_idx], amax_h, inv);
+            b1 = quantize_f16_elem(s_ho[s_idx + 1u], amax_h, inv);
+            b2 = quantize_f16_elem(s_ho[s_idx + 2u], amax_h, inv);
+            b3 = quantize_f16_elem(s_ho[s_idx + 3u], amax_h, inv);
+        } else {
+            b0 = quantize_f16_elem(s_he[s_idx], amax_h, inv);
+            b1 = quantize_f16_elem(s_he[s_idx + 1u], amax_h, inv);
+            b2 = quantize_f16_elem(s_he[s_idx + 2u], amax_h, inv);
+            b3 = quantize_f16_elem(s_he[s_idx + 3u], amax_h, inv);
+        }
+        uint packed = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        uint q8_idx = pc.q8_off + ds * (kv_dim >> 2u) + h * (pc.hd >> 2u) + (blk << 4u) + k;
+        kv_u32[q8_idx] = packed;
+    }
+}

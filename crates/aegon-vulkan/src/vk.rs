@@ -40,6 +40,7 @@ const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
 const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
 const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
+const VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE: u32 = 6;
 const VK_STRUCTURE_TYPE_FENCE_CREATE_INFO: u32 = 8;
 const VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO: u32 = 12;
 const VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO: u32 = 16;
@@ -143,8 +144,17 @@ struct VkPhysicalDeviceProperties {
     device_type: u32, // 1=Integrated, 2=Discrete, 3=Virtual, 4=CPU
     device_name: [c_char; 256],
     pipeline_cache_uuid: [u8; 16],
-    limits_raw: [u8; 504],
+    limits_raw: [u64; 63], // 504 bytes, 8-byte aligned (offset 296 in C ABI)
     sparse_raw: [u8; 20],
+}
+
+#[repr(C)]
+struct VkMappedMemoryRange {
+    s_type: u32,
+    p_next: *const c_void,
+    memory: VkDeviceMemory,
+    offset: VkDeviceSize,
+    size: VkDeviceSize,
 }
 
 #[repr(C)]
@@ -423,6 +433,8 @@ type PfnFreeMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_voi
 type PfnBindBufferMemory = unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) -> VkResult;
 type PfnMapMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *mut *mut c_void) -> VkResult;
 type PfnUnmapMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory);
+type PfnFlushMappedMemoryRanges = unsafe extern "C" fn(VkDevice, u32, *const VkMappedMemoryRange) -> VkResult;
+type PfnInvalidateMappedMemoryRanges = unsafe extern "C" fn(VkDevice, u32, *const VkMappedMemoryRange) -> VkResult;
 type PfnCreateShaderModule = unsafe extern "C" fn(VkDevice, *const VkShaderModuleCreateInfo, *const c_void, *mut VkShaderModule) -> VkResult;
 type PfnDestroyShaderModule = unsafe extern "C" fn(VkDevice, VkShaderModule, *const c_void);
 type PfnCreateDescriptorSetLayout = unsafe extern "C" fn(VkDevice, *const VkDescriptorSetLayoutCreateInfo, *const c_void, *mut VkDescriptorSetLayout) -> VkResult;
@@ -527,6 +539,42 @@ const SPV_HC_OPS_BATCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_hc_
 const SPV_RMSNORM_BATCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm_batch.spv"));
 const SPV_QWEN4_CONV_SILU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_qwen4_conv_silu.spv"));
 const SPV_MOE_GATHER_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_gather_q8.spv"));
+const SPV_KV_EXPORT_VHF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_kv_export_vhf.spv"));
+const SPV_KV_IMPORT_VHF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_kv_import_vhf.spv"));
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvExportVhfPush {
+    pub q8_off: u32,
+    pub sc_off: u32,
+    pub out_off: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub src_cap: u32,
+    pub src_sliding: u32,
+    pub dst_cap: u32,
+    pub dst_sliding: u32,
+    pub dst_head_stride: u32,
+    pub pos_start: u32,
+    pub pos_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvImportVhfPush {
+    pub in_off: u32,
+    pub q8_off: u32,
+    pub sc_off: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub src_cap: u32,
+    pub src_sliding: u32,
+    pub src_head_stride: u32,
+    pub dst_cap: u32,
+    pub dst_sliding: u32,
+    pub pos_start: u32,
+    pub pos_count: u32,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -906,6 +954,19 @@ pub struct VkBuf {
 unsafe impl Send for VkBuf {}
 unsafe impl Sync for VkBuf {}
 
+/// Host-visible Vulkan staging buffer tracking cacheability & coherency properties
+/// so non-coherent `HOST_CACHED` buffers on Adreno/mobile GPUs can be explicitly
+/// invalidated before CPU reads and flushed after CPU writes.
+pub struct VkHostBuf {
+    pub buf: VkBuf,
+    pub is_coherent: bool,
+    pub is_cached: bool,
+    pub alloc_size: u64,
+}
+
+unsafe impl Send for VkHostBuf {}
+unsafe impl Sync for VkHostBuf {}
+
 pub struct VkContext {
     pub device_name: String,
     pub is_uma: bool,
@@ -913,6 +974,11 @@ pub struct VkContext {
     pub has_f16: bool,
     pub f16_decode: bool,
     pub use_flat_gemv: bool,
+    pub max_storage_buffer_range: u32,
+    pub max_push_constants_size: u32,
+    pub max_compute_workgroup_count: [u32; 3],
+    pub min_storage_buffer_offset_alignment: u64,
+    pub non_coherent_atom_size: u64,
     instance: VkInstance,
     device: VkDevice,
     queue: VkQueue,
@@ -967,6 +1033,8 @@ pub struct VkContext {
     pub p_rmsnorm_batch: VkPipelineObj,
     pub p_qwen4_conv_silu: VkPipelineObj,
     pub p_moe_gather_q8: VkPipelineObj,
+    pub p_kv_export_vhf: Option<VkPipelineObj>,
+    pub p_kv_import_vhf: Option<VkPipelineObj>,
     // Function pointers
     destroy_instance: PfnDestroyInstance,
     destroy_device: PfnDestroyDevice,
@@ -978,6 +1046,8 @@ pub struct VkContext {
     bind_buf_mem: PfnBindBufferMemory,
     map_memory: PfnMapMemory,
     unmap_memory: PfnUnmapMemory,
+    flush_mapped_mem: PfnFlushMappedMemoryRanges,
+    invalidate_mapped_mem: PfnInvalidateMappedMemoryRanges,
     destroy_dsl: PfnDestroyDescriptorSetLayout,
     destroy_pipe_layout: PfnDestroyPipelineLayout,
     destroy_pipeline: PfnDestroyPipeline,
@@ -1088,6 +1158,7 @@ impl VkContext {
         let mut best_type = 0u32;
         let mut best_api_ver = 0u32;
         let mut best_name = String::new();
+        let mut best_props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
         if let Ok(dev_str) = std::env::var("AEGON_VK_DEVICE") {
             if let Ok(idx) = dev_str.trim().parse::<usize>() {
                 if idx >= phys_devs.len() {
@@ -1106,6 +1177,7 @@ impl VkContext {
                 best_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
                     .to_string_lossy()
                     .into_owned();
+                best_props = props;
                 best_rank = 1;
             }
         }
@@ -1127,9 +1199,30 @@ impl VkContext {
                     best_name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }
                         .to_string_lossy()
                         .into_owned();
+                    best_props = props;
                 }
             }
         }
+
+        // Parse VkPhysicalDeviceLimits from aligned limits_raw (offsets verified against vulkan_core.h).
+        let lim_bytes = unsafe {
+            std::slice::from_raw_parts(best_props.limits_raw.as_ptr() as *const u8, 504)
+        };
+        let lim_u32 = |off: usize| -> u32 {
+            u32::from_ne_bytes(lim_bytes[off..off + 4].try_into().unwrap())
+        };
+        let lim_u64 = |off: usize| -> u64 {
+            u64::from_ne_bytes(lim_bytes[off..off + 8].try_into().unwrap())
+        };
+        let max_storage_buffer_range = lim_u32(28).max(128 * 1024 * 1024);
+        let max_push_constants_size = lim_u32(32).max(128);
+        let max_compute_workgroup_count = [
+            lim_u32(220).max(65535),
+            lim_u32(224).max(65535),
+            lim_u32(228).max(65535),
+        ];
+        let min_storage_buffer_offset_alignment = lim_u64(328).max(1);
+        let non_coherent_atom_size = lim_u64(496).max(1);
 
         let mut qf_cnt = 0u32;
         unsafe { get_qf_props(best_phys, &mut qf_cnt, ptr::null_mut()) };
@@ -1250,6 +1343,8 @@ impl VkContext {
         let bind_buf_mem: PfnBindBufferMemory = unsafe { load_vk_proc(get_proc, instance, "vkBindBufferMemory")? };
         let map_memory: PfnMapMemory = unsafe { load_vk_proc(get_proc, instance, "vkMapMemory")? };
         let unmap_memory: PfnUnmapMemory = unsafe { load_vk_proc(get_proc, instance, "vkUnmapMemory")? };
+        let flush_mapped_mem: PfnFlushMappedMemoryRanges = unsafe { load_vk_proc(get_proc, instance, "vkFlushMappedMemoryRanges")? };
+        let invalidate_mapped_mem: PfnInvalidateMappedMemoryRanges = unsafe { load_vk_proc(get_proc, instance, "vkInvalidateMappedMemoryRanges")? };
         let create_shader: PfnCreateShaderModule = unsafe { load_vk_proc(get_proc, instance, "vkCreateShaderModule")? };
         let destroy_shader: PfnDestroyShaderModule = unsafe { load_vk_proc(get_proc, instance, "vkDestroyShaderModule")? };
         let create_dsl: PfnCreateDescriptorSetLayout = unsafe { load_vk_proc(get_proc, instance, "vkCreateDescriptorSetLayout")? };
@@ -1354,7 +1449,7 @@ impl VkContext {
             SPV_Q3G32_GEMV, SPV_Q3G32_GEMV_GLU, SPV_Q3G32_GEMM_DP4A, SPV_Q3G32_GEMM_DP4A_TILED,
             SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_RMSNORM_BATCH, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QWEN4_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8,
-            SPV_HC_OPS, SPV_HC_OPS_BATCH, SPV_MOE_GATHER_Q8,
+            SPV_HC_OPS, SPV_HC_OPS_BATCH, SPV_MOE_GATHER_Q8, SPV_KV_EXPORT_VHF, SPV_KV_IMPORT_VHF,
         ] {
             for &b in spv {
                 cache_sig = (cache_sig ^ b as u64).wrapping_mul(0x100000001b3);
@@ -1577,6 +1672,8 @@ impl VkContext {
         let p_rmsnorm_batch = make_pipe(SPV_RMSNORM_BATCH, 3, 24)?;
         let p_qwen4_conv_silu = make_pipe(SPV_QWEN4_CONV_SILU, 4, 36)?;
         let p_moe_gather_q8 = make_pipe(SPV_MOE_GATHER_Q8, 5, 28)?;
+        let p_kv_export_vhf = make_pipe(SPV_KV_EXPORT_VHF, 2, std::mem::size_of::<KvExportVhfPush>() as u32).ok();
+        let p_kv_import_vhf = make_pipe(SPV_KV_IMPORT_VHF, 2, std::mem::size_of::<KvImportVhfPush>() as u32).ok();
 
         // Persist updated pipeline cache binary to disk (best-effort) and release handle
         if pipe_cache != 0 {
@@ -1598,6 +1695,11 @@ impl VkContext {
             has_f16,
             f16_decode: f16_decode_ok,
             use_flat_gemv,
+            max_storage_buffer_range,
+            max_push_constants_size,
+            max_compute_workgroup_count,
+            min_storage_buffer_offset_alignment,
+            non_coherent_atom_size,
             instance,
             device,
             queue,
@@ -1651,6 +1753,8 @@ impl VkContext {
             p_rmsnorm_batch,
             p_qwen4_conv_silu,
             p_moe_gather_q8,
+            p_kv_export_vhf,
+            p_kv_import_vhf,
             destroy_instance,
             destroy_device,
             create_buffer,
@@ -1661,6 +1765,8 @@ impl VkContext {
             bind_buf_mem,
             map_memory,
             unmap_memory,
+            flush_mapped_mem,
+            invalidate_mapped_mem,
             destroy_dsl,
             destroy_pipe_layout,
             destroy_pipeline,
@@ -1832,6 +1938,173 @@ impl VkContext {
         Ok(VkBuf { buffer, memory, size: alloc_sz, mapped })
     }
 
+    /// Allocate a host-visible Vulkan staging buffer strongly preferring `HOST_CACHED` memory
+    /// so CPU reads (e.g. Vulkan -> Hexagon KV handoff on Adreno) run at full cached DRAM speed
+    /// instead of uncached write-combining speed. Tracks `is_coherent` so callers invalidate
+    /// before CPU reads and flush after CPU writes when non-coherent.
+    pub fn alloc_host_cached_buffer(&self, size: usize) -> Result<VkHostBuf, String> {
+        let alloc_sz = size.max(16);
+        let bci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size: alloc_sz as VkDeviceSize,
+            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+                | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        let mut buffer: VkBuffer = 0;
+        let rc = unsafe { (self.create_buffer)(self.device, &bci, ptr::null(), &mut buffer) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkCreateBuffer({alloc_sz}) failed: {rc}"));
+        }
+        let mut reqs = VkMemoryRequirements::default();
+        unsafe { (self.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
+
+        let find_exact = |required: VkFlags, forbidden: VkFlags| -> Option<u32> {
+            (0..self.mem_props.memory_type_count).find(|&i| {
+                let mt = self.mem_props.memory_types[i as usize];
+                let f = mt.property_flags;
+                let heap_sz = self.mem_props.memory_heaps[mt.heap_index as usize].size;
+                (reqs.memory_type_bits & (1u32 << i)) != 0
+                    && (f & required) == required
+                    && (f & forbidden) == 0
+                    && heap_sz >= reqs.size
+            })
+        };
+
+        let hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+        let hc = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        let coh = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let dl = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+        let mem_idx = if self.is_uma {
+            // On mobile UMA (Adreno/Mali), prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_CACHED
+            // (coherent first, then non-coherent which Adreno exposes for fast CPU reads).
+            find_exact(dl | hv | hc | coh, 0)
+                .or_else(|| find_exact(dl | hv | hc, 0))
+                .or_else(|| find_exact(hv | hc | coh, 0))
+                .or_else(|| find_exact(hv | hc, 0))
+                .or_else(|| find_exact(dl | hv | coh, 0))
+                .or_else(|| find_exact(hv | coh, 0))
+                .or_else(|| find_exact(hv, 0))
+        } else {
+            // On discrete GPUs, keep staging in system RAM (non-DEVICE_LOCAL) so 256 MB BAR is untouched.
+            find_exact(hv | hc | coh, dl)
+                .or_else(|| find_exact(hv | hc, dl))
+                .or_else(|| find_exact(hv | coh, dl))
+                .or_else(|| find_exact(hv | hc | coh, 0))
+                .or_else(|| find_exact(hv | hc, 0))
+                .or_else(|| find_exact(hv | coh, 0))
+                .or_else(|| find_exact(hv, 0))
+        }
+        .ok_or_else(|| {
+            unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
+            "no host-visible Vulkan memory type for cached staging".to_string()
+        })?;
+
+        let flags = self.mem_props.memory_types[mem_idx as usize].property_flags;
+        let is_coherent = (flags & coh) != 0;
+        let is_cached = (flags & hc) != 0;
+
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_idx,
+        };
+        let mut memory: VkDeviceMemory = 0;
+        let rc = unsafe { (self.alloc_memory)(self.device, &mai, ptr::null(), &mut memory) };
+        if rc != VK_SUCCESS {
+            unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
+            return Err(format!("vkAllocateMemory({}) failed: {rc}", reqs.size));
+        }
+        let rc = unsafe { (self.bind_buf_mem)(self.device, buffer, memory, 0) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.free_memory)(self.device, memory, ptr::null());
+                (self.destroy_buffer)(self.device, buffer, ptr::null());
+            }
+            return Err(format!("vkBindBufferMemory failed: {rc}"));
+        }
+        let mut p: *mut c_void = ptr::null_mut();
+        let rc = unsafe { (self.map_memory)(self.device, memory, 0, VK_WHOLE_SIZE, 0, &mut p) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.free_memory)(self.device, memory, ptr::null());
+                (self.destroy_buffer)(self.device, buffer, ptr::null());
+            }
+            return Err(format!("vkMapMemory failed: {rc}"));
+        }
+        Ok(VkHostBuf {
+            buf: VkBuf { buffer, memory, size: alloc_sz, mapped: p.cast() },
+            is_coherent,
+            is_cached,
+            alloc_size: reqs.size,
+        })
+    }
+
+    pub fn free_host_buffer(&self, hbuf: VkHostBuf) {
+        self.free_buffer(hbuf.buf);
+    }
+
+    /// Invalidate CPU caches for a GPU-written host buffer range (no-op if `HOST_COHERENT`).
+    pub fn invalidate_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
+        if hbuf.is_coherent || len == 0 {
+            return Ok(());
+        }
+        let atom = self.non_coherent_atom_size.max(1);
+        let start = (offset as u64) & !(atom - 1);
+        let raw_end = (offset as u64).saturating_add(len as u64);
+        let end = ((raw_end + atom - 1) & !(atom - 1)).min(hbuf.alloc_size);
+        let size = if end >= hbuf.alloc_size { VK_WHOLE_SIZE } else { end.saturating_sub(start) };
+        if size == 0 {
+            return Ok(());
+        }
+        let range = VkMappedMemoryRange {
+            s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            p_next: ptr::null(),
+            memory: hbuf.buf.memory,
+            offset: start,
+            size,
+        };
+        let rc = unsafe { (self.invalidate_mapped_mem)(self.device, 1, &range) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkInvalidateMappedMemoryRanges failed: {rc}"));
+        }
+        Ok(())
+    }
+
+    /// Flush CPU writes for a host buffer range before GPU reads (no-op if `HOST_COHERENT`).
+    pub fn flush_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
+        if hbuf.is_coherent || len == 0 {
+            return Ok(());
+        }
+        let atom = self.non_coherent_atom_size.max(1);
+        let start = (offset as u64) & !(atom - 1);
+        let raw_end = (offset as u64).saturating_add(len as u64);
+        let end = ((raw_end + atom - 1) & !(atom - 1)).min(hbuf.alloc_size);
+        let size = if end >= hbuf.alloc_size { VK_WHOLE_SIZE } else { end.saturating_sub(start) };
+        if size == 0 {
+            return Ok(());
+        }
+        let range = VkMappedMemoryRange {
+            s_type: VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            p_next: ptr::null(),
+            memory: hbuf.buf.memory,
+            offset: start,
+            size,
+        };
+        let rc = unsafe { (self.flush_mapped_mem)(self.device, 1, &range) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkFlushMappedMemoryRanges failed: {rc}"));
+        }
+        Ok(())
+    }
+
     /// Upload host bytes into a `DEVICE_LOCAL` buffer (zero-copy memcpy on UMA; fast staging copy on dGPU).
     pub fn upload_device_buffer(&self, bytes: &[u8]) -> Result<VkBuf, String> {
         if self.is_uma {
@@ -1981,7 +2254,219 @@ impl VkContext {
         Ok(())
     }
 
-    /// Smart Q4_G32 GEMV dispatcher: uses zero-LDS zero-barrier 32-row flat path for `cols=256`
+    /// Dispatch a compute pipeline with explicit `(buffer, byte_offset, byte_range)` descriptors,
+    /// enforcing `min_storage_buffer_offset_alignment`, `max_storage_buffer_range`, and
+    /// `max_push_constants_size`.
+    pub fn dispatch_ranges<T>(
+        &self,
+        pipe: &VkPipelineObj,
+        bufs: &[(&VkBuf, u64, u64)],
+        push: &T,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+    ) -> Result<(), String> {
+        let push_sz = std::mem::size_of::<T>() as u32;
+        if push_sz > self.max_push_constants_size {
+            return Err(format!(
+                "push constant size {push_sz} exceeds maxPushConstantsSize {}",
+                self.max_push_constants_size
+            ));
+        }
+        if gx > self.max_compute_workgroup_count[0]
+            || gy > self.max_compute_workgroup_count[1]
+            || gz > self.max_compute_workgroup_count[2]
+        {
+            return Err(format!(
+                "dispatch ({gx},{gy},{gz}) exceeds maxComputeWorkGroupCount {:?}",
+                self.max_compute_workgroup_count
+            ));
+        }
+        let align = self.min_storage_buffer_offset_alignment.max(1);
+        let max_range = self.max_storage_buffer_range as u64;
+        for &(b, off, rng) in bufs {
+            if off % align != 0 {
+                return Err(format!(
+                    "SSBO offset {off} not aligned to minStorageBufferOffsetAlignment {align}"
+                ));
+            }
+            let eff_rng = if rng == VK_WHOLE_SIZE {
+                (b.size as u64).saturating_sub(off)
+            } else {
+                rng
+            };
+            if eff_rng > max_range {
+                return Err(format!(
+                    "SSBO range {eff_rng} exceeds maxStorageBufferRange {max_range}"
+                ));
+            }
+        }
+
+        let dsai = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            descriptor_pool: self.desc_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &pipe.dsl,
+        };
+        let mut ds: VkDescriptorSet = 0;
+        let rc = unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut ds) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
+        }
+
+        let mut infos = [VkDescriptorBufferInfo { buffer: 0, offset: 0, range: VK_WHOLE_SIZE }; 8];
+        let mut writes = [VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: ptr::null(),
+            dst_set: ds,
+            dst_binding: 0,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: ptr::null(),
+            p_buffer_info: ptr::null(),
+            p_texel_buffer_view: ptr::null(),
+        }; 8];
+        let n = bufs.len();
+        for (i, &(b, off, rng)) in bufs.iter().enumerate() {
+            infos[i] = VkDescriptorBufferInfo {
+                buffer: b.buffer,
+                offset: off,
+                range: rng,
+            };
+        }
+        for i in 0..n {
+            writes[i].dst_binding = i as u32;
+            writes[i].p_buffer_info = &infos[i];
+        }
+        unsafe {
+            (self.update_desc_sets)(self.device, n as u32, writes.as_ptr(), 0, ptr::null());
+            (self.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+            (self.cmd_bind_desc_sets)(
+                self.cmd_buf,
+                VK_PIPELINE_BIND_POINT_COMPUTE,
+                pipe.layout,
+                0,
+                1,
+                &ds,
+                0,
+                ptr::null(),
+            );
+            (self.cmd_push_constants)(
+                self.cmd_buf,
+                pipe.layout,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                push_sz,
+                (push as *const T).cast(),
+            );
+            (self.cmd_dispatch)(self.cmd_buf, gx, gy, gz);
+        }
+        Ok(())
+    }
+
+    /// Whether both GPU KV Vhf export and import compute pipelines are available.
+    #[inline]
+    pub fn has_kv_vhf_pipelines(&self) -> bool {
+        self.p_kv_export_vhf.is_some() && self.p_kv_import_vhf.is_some()
+    }
+
+    /// Record GPU Q8_G32 -> Hexagon Vhf FP16 export dispatch(es) for one K or V tensor,
+    /// chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
+    pub fn cmd_kv_export_vhf(
+        &self,
+        kv_buf: &VkBuf,
+        kv_byte_off: u64,
+        kv_byte_range: u64,
+        out_buf: &VkBuf,
+        out_byte_off: u64,
+        out_byte_range: u64,
+        push: &KvExportVhfPush,
+    ) -> Result<(), String> {
+        let pipe = self
+            .p_kv_export_vhf
+            .as_ref()
+            .ok_or_else(|| "vk_kv_export_vhf pipeline unavailable".to_string())?;
+        if push.pos_count == 0 || push.n_kv == 0 || push.hd == 0 {
+            return Ok(());
+        }
+        let words_per_row = push.hd >> 1;
+        let max_wg_x = self.max_compute_workgroup_count[0].min(65535);
+        let max_pos_per_dispatch = ((max_wg_x as u64 * 64) / (words_per_row as u64).max(1))
+            .min(u32::MAX as u64)
+            .max(1) as u32;
+        let mut done = 0u32;
+        while done < push.pos_count {
+            let chunk = (push.pos_count - done).min(max_pos_per_dispatch);
+            let mut sub = *push;
+            sub.pos_start = push.pos_start + done;
+            sub.pos_count = chunk;
+            let total_words = (chunk as u64) * (words_per_row as u64);
+            let gx = total_words.div_ceil(64) as u32;
+            self.dispatch_ranges(
+                pipe,
+                &[
+                    (kv_buf, kv_byte_off, kv_byte_range),
+                    (out_buf, out_byte_off, out_byte_range),
+                ],
+                &sub,
+                gx,
+                push.n_kv,
+                1,
+            )?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Record GPU Hexagon Vhf FP16 -> Q8_G32 import dispatch(es) for one K or V tensor,
+    /// chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
+    pub fn cmd_kv_import_vhf(
+        &self,
+        in_buf: &VkBuf,
+        in_byte_off: u64,
+        in_byte_range: u64,
+        kv_buf: &VkBuf,
+        kv_byte_off: u64,
+        kv_byte_range: u64,
+        push: &KvImportVhfPush,
+    ) -> Result<(), String> {
+        let pipe = self
+            .p_kv_import_vhf
+            .as_ref()
+            .ok_or_else(|| "vk_kv_import_vhf pipeline unavailable".to_string())?;
+        if push.pos_count == 0 || push.n_kv == 0 || push.hd == 0 {
+            return Ok(());
+        }
+        let n_blk = push.hd >> 6;
+        let max_wg_x = self.max_compute_workgroup_count[0].min(65535);
+        let max_pos_per_dispatch = ((max_wg_x as u64 * 2) / (n_blk as u64).max(1))
+            .min(u32::MAX as u64)
+            .max(1) as u32;
+        let mut done = 0u32;
+        while done < push.pos_count {
+            let chunk = (push.pos_count - done).min(max_pos_per_dispatch);
+            let mut sub = *push;
+            sub.pos_start = push.pos_start + done;
+            sub.pos_count = chunk;
+            let total_blks = (chunk as u64) * (n_blk as u64);
+            let gx = total_blks.div_ceil(2) as u32;
+            self.dispatch_ranges(
+                pipe,
+                &[
+                    (in_buf, in_byte_off, in_byte_range),
+                    (kv_buf, kv_byte_off, kv_byte_range),
+                ],
+                &sub,
+                gx,
+                push.n_kv,
+                1,
+            )?;
+            done += chunk;
+        }
+        Ok(())
+    }
     /// (`n_groups=8`, 8x lane utilization on Gemma 4 `ple_proj`), and register-diet MLP-4 64-lane
     /// `p_q4_gemv` elsewhere (full `flat16` opt-in via `AEGON_VK_FLAT_GEMV=2`).
     pub fn dispatch_q4_gemv(
@@ -3060,6 +3545,32 @@ impl VkContext {
     }
 }
 
+/// Host staging being allocated on a helper thread while the GPU runs a prefill.
+/// `vkAllocateMemory` of 60-150 MB takes tens of ms on Adreno.
+pub type PendingHostBuf = std::thread::JoinHandle<Result<VkHostBuf, String>>;
+
+/// Start allocating a staging buffer of `bytes` plus 50% headroom for later turns.
+pub fn spawn_host_staging(vk: &std::sync::Arc<VkContext>, bytes: usize) -> Option<PendingHostBuf> {
+    let vk = std::sync::Arc::clone(vk);
+    std::thread::Builder::new()
+        .name("aegon-vk-staging".into())
+        .spawn(move || {
+            let b = vk.alloc_host_cached_buffer(bytes.saturating_add(bytes / 2))?;
+            // Read one byte per page now, so the handoff copy does not take the page faults.
+            // Reads only: a write could leave dirty cache lines over later GPU output.
+            for off in (0..bytes.min(b.buf.size)).step_by(4096) {
+                unsafe { std::ptr::read_volatile(b.buf.mapped.add(off)) };
+            }
+            Ok(b)
+        })
+        .ok()
+}
+
+/// Wait for a pending allocation. Failure yields `None`; the caller then allocates synchronously.
+pub fn join_host_staging(pending: &mut Option<PendingHostBuf>) -> Option<VkHostBuf> {
+    pending.take()?.join().ok()?.ok()
+}
+
 impl Drop for VkContext {
     fn drop(&mut self) {
         unsafe {
@@ -3116,6 +3627,8 @@ impl Drop for VkContext {
                 &self.p_q2g32_gemm_dp4a_tiled,
                 &self.p_q2g64_gemm_dp4a,
                 &self.p_q2g64_gemm_dp4a_tiled,
+                &self.p_kv_export_vhf,
+                &self.p_kv_import_vhf,
             ] {
                 if let Some(p) = opt_p {
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
@@ -5520,5 +6033,404 @@ mod tests {
                 "Vulkan {label} accuracy PASS (had=0,6,7): gemv={worst_gemv:.2e}, ple={worst_ple:.2e}, glu_silu={worst_glu_silu:.2e}, glu_gelu={worst_glu_gelu:.2e}, dp4a_vs_cpu_q8={worst_gemm_cpu:.2e}, dp4a_vs_gpu_q8={worst_gemm_exact:.2e}"
             );
         }
+    }
+
+    #[test]
+    fn vk_kv_vhf_export_import_bit_exact_random_and_edges() {
+        use aegon_core::handoff::{
+            f16_head_major_to_q8g32, f32_to_f16_fast, pack_f16_to_vhf_bytes,
+            q8g32_to_f16_head_major,
+        };
+
+        let vk = match VkContext::new() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[skip] no Vulkan device: {e}");
+                return;
+            }
+        };
+        assert!(vk.has_kv_vhf_pipelines(), "kv_vhf pipelines should compile on Vulkan 1.1+");
+        assert!(vk.max_storage_buffer_range >= 128 * 1024 * 1024);
+        assert!(vk.max_push_constants_size >= 128);
+        assert!(vk.min_storage_buffer_offset_alignment.is_power_of_two());
+        assert!(vk.non_coherent_atom_size.is_power_of_two());
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u32(&mut self) -> u32 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (self.0 >> 32) as u32
+            }
+            fn next_f16_finite(&mut self) -> u16 {
+                let raw = (self.next_u32() & 0xFFFF) as u16;
+                if (raw & 0x7C00) == 0x7C00 {
+                    raw & !0x0400 // turn Inf/NaN into finite
+                } else {
+                    raw
+                }
+            }
+        }
+        let mut rng = Rng(0xA360_1234_5678_9ABC);
+
+        // --- 1. Exhaustive edge-value groups for BOTH Import (Vhf -> Q8_G32) and Export (Q8_G32 -> Vhf) ---
+        let n_kv = 2usize;
+        let hd = 256usize;
+        let cap = 32usize;
+        let pos = 19usize; // partial lane/WG blocks
+        let kv_dim = n_kv * hd;
+        let q8_words = cap * (kv_dim / 4);
+        let sc_words = cap * (kv_dim / 64);
+
+        let mut lin_f16 = vec![0u16; n_kv * cap * hd];
+        // Fill random finite FP16 across all live slots first.
+        for v in &mut lin_f16 {
+            *v = rng.next_f16_finite();
+        }
+
+        // Inject targeted edge-case 32-element groups into head 0, slots 0..16:
+        let set_group = |buf: &mut [u16], h: usize, slot: usize, grp: usize, vals: &[u16; 32]| {
+            let o = (h * cap + slot) * hd + grp * 32;
+            buf[o..o + 32].copy_from_slice(vals);
+        };
+        // Group 0: all +0.0
+        set_group(&mut lin_f16, 0, 0, 0, &[0x0000; 32]);
+        // Group 1: all -0.0
+        set_group(&mut lin_f16, 0, 0, 1, &[0x8000; 32]);
+        // Group 2: mixed +0.0 / -0.0
+        let mut g_z = [0u16; 32];
+        for i in 0..32 {
+            g_z[i] = if i & 1 == 0 { 0x0000 } else { 0x8000 };
+        }
+        set_group(&mut lin_f16, 0, 0, 2, &g_z);
+        // Group 3: all tiny positive subnormals (0x0001..0x0020) -> subnormal amax!
+        let mut g_den = [0u16; 32];
+        for i in 0..32 {
+            g_den[i] = (i as u16) + 1;
+        }
+        set_group(&mut lin_f16, 0, 0, 3, &g_den);
+        // Group 4: mixed +/- subnormals up to 0x03FF / 0x83FF
+        let mut g_den2 = [0u16; 32];
+        for i in 0..32 {
+            let mag = if i == 31 { 0x03FF } else { ((i * 31 + 1) as u16) & 0x03FF };
+            g_den2[i] = mag | if i & 1 == 1 { 0x8000 } else { 0 };
+        }
+        set_group(&mut lin_f16, 0, 0, 4, &g_den2);
+        // Group 5: +-max (65504.0 = 0x7BFF, -65504.0 = 0xFBFF) + subnormals + zeros
+        let mut g_max = [0u16; 32];
+        for i in 0..32 {
+            g_max[i] = match i % 5 {
+                0 => 0x7BFF,
+                1 => 0xFBFF,
+                2 => 0x0001,
+                3 => 0x8001,
+                _ => 0x0000,
+            };
+        }
+        set_group(&mut lin_f16, 0, 0, 5, &g_max);
+        // Group 6: all-equal groups (positive normal, negative normal, subnormal, max)
+        set_group(&mut lin_f16, 0, 0, 6, &[f32_to_f16_fast(1.375); 32]);
+        set_group(&mut lin_f16, 0, 0, 7, &[f32_to_f16_fast(-0.3); 32]);
+        set_group(&mut lin_f16, 0, 1, 0, &[0x0001; 32]);
+        set_group(&mut lin_f16, 0, 1, 1, &[0xFBFF; 32]);
+        // Group: all NaN (qNaN, sNaN, -NaN)
+        let mut g_nan = [0x7E00u16; 32];
+        for i in 0..32 {
+            g_nan[i] = match i % 3 {
+                0 => 0x7E00,
+                1 => 0x7C01,
+                _ => 0xFE01,
+            };
+        }
+        set_group(&mut lin_f16, 0, 1, 2, &g_nan);
+        // Group: mixed NaN + finite values (NaN must be ignored in amax and quantized to 0!)
+        let mut g_nan_mix = [f32_to_f16_fast(2.5); 32];
+        g_nan_mix[0] = 0x7E00;
+        g_nan_mix[7] = 0xFE01;
+        g_nan_mix[15] = f32_to_f16_fast(-4.0);
+        g_nan_mix[31] = 0x7C01;
+        set_group(&mut lin_f16, 0, 1, 3, &g_nan_mix);
+        // Group: +-Inf mixed with finite (amax=+Inf -> inv=0 -> all codes 0, sc=0x7C00)
+        let mut g_inf = [f32_to_f16_fast(1.0); 32];
+        g_inf[3] = 0x7C00;
+        g_inf[9] = 0xFC00;
+        set_group(&mut lin_f16, 0, 1, 4, &g_inf);
+        // Groups: exact halfway ties (k + 0.5) / 127 * amax across even/odd k, +/-!
+        // With amax = 127.0 (exact in FP16 = 0x57F0!), value (k + 0.5) is exact in FP16 for k <= 126!
+        let mut g_ties_pos = [0u16; 32];
+        let mut g_ties_neg = [0u16; 32];
+        g_ties_pos[0] = f32_to_f16_fast(127.0);
+        g_ties_neg[0] = f32_to_f16_fast(-127.0);
+        for i in 1..32 {
+            g_ties_pos[i] = f32_to_f16_fast((i as f32) - 0.5); // 0.5, 1.5, 2.5, ..., 30.5
+            g_ties_neg[i] = f32_to_f16_fast(-((i as f32) - 0.5)); // -0.5, -1.5, ..., -30.5
+        }
+        set_group(&mut lin_f16, 0, 1, 5, &g_ties_pos);
+        set_group(&mut lin_f16, 0, 1, 6, &g_ties_neg);
+        // Non-power-of-two amax values (e.g. 3.0, 7.0, 0.3, 65504.0) to stress exact_f16_inv
+        let mut g_npt = [0u16; 32];
+        g_npt[0] = f32_to_f16_fast(3.0);
+        for i in 1..32 {
+            g_npt[i] = f32_to_f16_fast(((i as f32) - 16.0) * (3.0 / 16.0));
+        }
+        set_group(&mut lin_f16, 0, 1, 7, &g_npt);
+
+        // Pack into HVX Vhf bytes
+        let mut vhf_in = vec![0u8; n_kv * cap * hd * 2];
+        pack_f16_to_vhf_bytes(&lin_f16, &mut vhf_in);
+
+        // CPU reference Import: Vhf (lin_f16) -> Q8_G32
+        let mut ref_q8 = vec![0u32; q8_words];
+        let mut ref_sc = vec![0u32; sc_words];
+        f16_head_major_to_q8g32(&lin_f16, n_kv, hd, cap, false, cap, false, 0..pos, &mut ref_q8, &mut ref_sc);
+
+        // GPU Import with non-zero aligned SSBO offsets!
+        let align = (vk.min_storage_buffer_offset_alignment as usize).max(128);
+        let in_off = align;
+        let kv_off = align;
+        let in_host = vk.alloc_host_cached_buffer(in_off + vhf_in.len()).unwrap();
+        let kv_host = vk.alloc_host_cached_buffer(kv_off + (q8_words + sc_words) * 4).unwrap();
+        unsafe {
+            ptr::write_bytes(kv_host.buf.mapped, 0xCC, kv_off + (q8_words + sc_words) * 4);
+            ptr::copy_nonoverlapping(vhf_in.as_ptr(), in_host.buf.mapped.add(in_off), vhf_in.len());
+        }
+        vk.flush_host_buf(&in_host, in_off, vhf_in.len()).unwrap();
+
+        vk.begin_batch().unwrap();
+        vk.cmd_kv_import_vhf(
+            &in_host.buf,
+            in_off as u64,
+            vhf_in.len() as u64,
+            &kv_host.buf,
+            kv_off as u64,
+            ((q8_words + sc_words) * 4) as u64,
+            &KvImportVhfPush {
+                in_off: 0,
+                q8_off: 0,
+                sc_off: q8_words as u32,
+                n_kv: n_kv as u32,
+                hd: hd as u32,
+                src_cap: cap as u32,
+                src_sliding: 0,
+                src_head_stride: cap as u32,
+                dst_cap: cap as u32,
+                dst_sliding: 0,
+                pos_start: 0,
+                pos_count: pos as u32,
+            },
+        )
+        .unwrap();
+        vk.submit_and_wait().unwrap();
+        vk.invalidate_host_buf(&kv_host, kv_off, (q8_words + sc_words) * 4).unwrap();
+
+        let gpu_kv = unsafe {
+            std::slice::from_raw_parts(kv_host.buf.mapped.add(kv_off) as *const u32, q8_words + sc_words)
+        };
+        let gpu_q8 = &gpu_kv[..q8_words];
+        let gpu_sc = &gpu_kv[q8_words..];
+
+        let live_q8_words = pos * (kv_dim / 4);
+        let live_sc_words = pos * (kv_dim / 64);
+        for i in 0..live_sc_words {
+            assert_eq!(
+                gpu_sc[i], ref_sc[i],
+                "GPU import sc word mismatch at {i}: gpu=0x{:08x} ref=0x{:08x}",
+                gpu_sc[i], ref_sc[i]
+            );
+        }
+        for i in 0..live_q8_words {
+            assert_eq!(
+                gpu_q8[i], ref_q8[i],
+                "GPU import q8 word mismatch at {i}: gpu=0x{:08x} ref=0x{:08x}",
+                gpu_q8[i], ref_q8[i]
+            );
+        }
+
+        // --- 2. Export (Q8_G32 -> Vhf) with edge q8=-128, subnormal/zero/max scales + SWA wrap & odd hd ---
+        // Test multiple shapes: hd=64 (1 block), hd=192 (3 blocks), hd=256 (4 blocks), hd=512 (8 blocks)
+        // and multiple ring/linear & cap mismatch scenarios!
+        let cases: &[(usize, usize, usize, bool, usize, bool, usize)] = &[
+            // (n_kv, hd, src_cap, src_sliding, dst_cap, dst_sliding, pos)
+            (1, 64, 32, false, 32, false, 1),
+            (2, 64, 32, false, 32, false, 7),
+            (1, 192, 64, false, 64, false, 63),
+            (2, 256, 640, true, 544, true, 37),    // SWA before wrap
+            (2, 256, 640, true, 544, true, 544),   // SWA exact dst_cap
+            (2, 256, 640, true, 544, true, 545),   // SWA +1 wrap
+            (2, 256, 640, true, 544, true, 700),   // SWA wrapped beyond src_cap
+            (2, 256, 640, true, 544, true, 1283),  // SWA multi-wrap
+            (2, 256, 544, true, 640, true, 700),   // Hex -> Vk SWA wrap (src_cap < dst_cap)
+            (2, 512, 16, true, 16, true, 37),      // small cap multi-wrap, hd=512
+            (4, 256, 130, false, 130, false, 129), // Qwen3.5-4B n_kv=4 partial block
+        ];
+
+        for &(cn_kv, chd, src_cap, src_sl, dst_cap, dst_sl, cpos) in cases {
+            let ckv_dim = cn_kv * chd;
+            let cq8_w = src_cap * (ckv_dim / 4);
+            let csc_w = src_cap * (ckv_dim / 64);
+            let mut src_q8 = vec![0u32; cq8_w];
+            let mut src_sc = vec![0u32; csc_w];
+            for w in &mut src_q8 {
+                *w = rng.next_u32();
+            }
+            // Inject -128 (0x80) bytes and zero bytes into slot 0 to verify clamp(-127)
+            src_q8[0] = 0x80_81_7F_00;
+            for w in &mut src_sc {
+                let lo = rng.next_f16_finite() & 0x7FFF;
+                let hi = rng.next_f16_finite() & 0x7FFF;
+                *w = (lo as u32) | ((hi as u32) << 16);
+            }
+            // Edge scales: zero (0x0000), smallest subnormal (0x0001), largest subnormal (0x03FF), max finite (0x7BFF)
+            src_sc[0] = 0x0001_0000;
+            if src_sc.len() > 1 {
+                src_sc[1] = 0x7BFF_03FF;
+            }
+
+            let src_start = if src_sl { cpos.saturating_sub(src_cap) } else { 0 };
+            let dst_start = if dst_sl { cpos.saturating_sub(dst_cap) } else { 0 };
+            let live_start = src_start.max(dst_start);
+            let live_range = live_start..cpos;
+            let dst_stride = if dst_sl { cpos.min(dst_cap) } else { cpos };
+
+            // CPU reference Export: Q8_G32 -> canonical f16 -> Vhf bytes
+            let mut ref_f16 = vec![0u16; cn_kv * dst_cap * chd];
+            q8g32_to_f16_head_major(
+                &src_q8, &src_sc, cn_kv, chd, src_cap, src_sl, dst_cap, dst_sl, live_range.clone(),
+                &mut ref_f16,
+            );
+            let mut ref_vhf = vec![0u8; cn_kv * dst_stride * chd * 2];
+            for h in 0..cn_kv {
+                for p in live_range.clone() {
+                    let ds = if dst_sl { p % dst_cap } else { p };
+                    let fo = (h * dst_cap + ds) * chd;
+                    let vo = (h * dst_stride + ds) * chd * 2;
+                    pack_f16_to_vhf_bytes(&ref_f16[fo..fo + chd], &mut ref_vhf[vo..vo + chd * 2]);
+                }
+            }
+
+            // GPU Export
+            let kv_b = vk.alloc_host_cached_buffer((cq8_w + csc_w) * 4).unwrap();
+            let out_b = vk.alloc_host_cached_buffer(ref_vhf.len()).unwrap();
+            unsafe {
+                ptr::copy_nonoverlapping(src_q8.as_ptr() as *const u8, kv_b.buf.mapped, cq8_w * 4);
+                ptr::copy_nonoverlapping(src_sc.as_ptr() as *const u8, kv_b.buf.mapped.add(cq8_w * 4), csc_w * 4);
+                ptr::write_bytes(out_b.buf.mapped, 0xA5, ref_vhf.len());
+            }
+            vk.flush_host_buf(&kv_b, 0, (cq8_w + csc_w) * 4).unwrap();
+
+            vk.begin_batch().unwrap();
+            vk.cmd_kv_export_vhf(
+                &kv_b.buf,
+                0,
+                ((cq8_w + csc_w) * 4) as u64,
+                &out_b.buf,
+                0,
+                ref_vhf.len() as u64,
+                &KvExportVhfPush {
+                    q8_off: 0,
+                    sc_off: cq8_w as u32,
+                    out_off: 0,
+                    n_kv: cn_kv as u32,
+                    hd: chd as u32,
+                    src_cap: src_cap as u32,
+                    src_sliding: u32::from(src_sl),
+                    dst_cap: dst_cap as u32,
+                    dst_sliding: u32::from(dst_sl),
+                    dst_head_stride: dst_stride as u32,
+                    pos_start: live_start as u32,
+                    pos_count: live_range.len() as u32,
+                },
+            )
+            .unwrap();
+            vk.submit_and_wait().unwrap();
+            vk.invalidate_host_buf(&out_b, 0, ref_vhf.len()).unwrap();
+
+            let gpu_vhf = unsafe { std::slice::from_raw_parts(out_b.buf.mapped, ref_vhf.len()) };
+            for h in 0..cn_kv {
+                for p in live_range.clone() {
+                    let ds = if dst_sl { p % dst_cap } else { p };
+                    let vo = (h * dst_stride + ds) * chd * 2;
+                    assert_eq!(
+                        &gpu_vhf[vo..vo + chd * 2],
+                        &ref_vhf[vo..vo + chd * 2],
+                        "GPU export Vhf bit mismatch: n_kv={cn_kv} hd={chd} ({src_cap},{src_sl})->({dst_cap},{dst_sl}) pos={cpos} h={h} p={p}"
+                    );
+                }
+            }
+
+            // Also roundtrip that exact GPU-exported Vhf through GPU Import into a fresh Q8_G32 buffer
+            // and verify bit-for-bit equality against CPU f16_head_major_to_q8g32!
+            let dq8_w = dst_cap * (ckv_dim / 4);
+            let dsc_w = dst_cap * (ckv_dim / 64);
+            let mut ref_imp_q8 = vec![0u32; dq8_w];
+            let mut ref_imp_sc = vec![0u32; dsc_w];
+            f16_head_major_to_q8g32(
+                &ref_f16, cn_kv, chd, dst_cap, dst_sl, dst_cap, dst_sl, live_range.clone(),
+                &mut ref_imp_q8, &mut ref_imp_sc,
+            );
+
+            let imp_kv_b = vk.alloc_host_cached_buffer((dq8_w + dsc_w) * 4).unwrap();
+            unsafe { ptr::write_bytes(imp_kv_b.buf.mapped, 0x55, (dq8_w + dsc_w) * 4); }
+            vk.flush_host_buf(&out_b, 0, ref_vhf.len()).unwrap();
+            vk.begin_batch().unwrap();
+            vk.cmd_kv_import_vhf(
+                &out_b.buf,
+                0,
+                ref_vhf.len() as u64,
+                &imp_kv_b.buf,
+                0,
+                ((dq8_w + dsc_w) * 4) as u64,
+                &KvImportVhfPush {
+                    in_off: 0,
+                    q8_off: 0,
+                    sc_off: dq8_w as u32,
+                    n_kv: cn_kv as u32,
+                    hd: chd as u32,
+                    src_cap: dst_cap as u32,
+                    src_sliding: u32::from(dst_sl),
+                    src_head_stride: dst_stride as u32,
+                    dst_cap: dst_cap as u32,
+                    dst_sliding: u32::from(dst_sl),
+                    pos_start: live_start as u32,
+                    pos_count: live_range.len() as u32,
+                },
+            )
+            .unwrap();
+            vk.submit_and_wait().unwrap();
+            vk.invalidate_host_buf(&imp_kv_b, 0, (dq8_w + dsc_w) * 4).unwrap();
+
+            let got_imp = unsafe {
+                std::slice::from_raw_parts(imp_kv_b.buf.mapped as *const u32, dq8_w + dsc_w)
+            };
+            let q8_row_w = ckv_dim / 4;
+            let sc_row_w = ckv_dim / 64;
+            for p in live_range.clone() {
+                let ds = if dst_sl { p % dst_cap } else { p };
+                assert_eq!(
+                    &got_imp[dq8_w + ds * sc_row_w..dq8_w + (ds + 1) * sc_row_w],
+                    &ref_imp_sc[ds * sc_row_w..(ds + 1) * sc_row_w],
+                    "GPU roundtrip import sc mismatch: n_kv={cn_kv} hd={chd} pos={cpos} p={p}"
+                );
+                assert_eq!(
+                    &got_imp[ds * q8_row_w..(ds + 1) * q8_row_w],
+                    &ref_imp_q8[ds * q8_row_w..(ds + 1) * q8_row_w],
+                    "GPU roundtrip import q8 mismatch: n_kv={cn_kv} hd={chd} pos={cpos} p={p}"
+                );
+            }
+
+            vk.free_host_buffer(kv_b);
+            vk.free_host_buffer(out_b);
+            vk.free_host_buffer(imp_kv_b);
+        }
+
+        let (cached, coherent) = (in_host.is_cached, in_host.is_coherent);
+        vk.free_host_buffer(in_host);
+        vk.free_host_buffer(kv_host);
+        eprintln!(
+            "Vulkan KV Vhf export/import bit-exact PASS (host_cached={cached}, host_coherent={coherent}, all edge groups + {} shape/wrap cases)",
+            cases.len()
+        );
     }
 }

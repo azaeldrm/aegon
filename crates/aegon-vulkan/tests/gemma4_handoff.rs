@@ -3,7 +3,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aegon_core::config::LayerType;
-use aegon_core::handoff::{HandoffState, KvLayerF16, KvStateHandoff, LayerState, copy_kv_remap};
+use aegon_core::handoff::{
+    HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, VhfLayerRef,
+    VhfLayerSpec, VhfTransferView, copy_kv_remap, pack_f16_to_vhf_bytes,
+};
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
 use aegon_vulkan::gemma4_vk::{Gemma4VulkanModel, Gemma4VulkanSession};
@@ -188,6 +191,90 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     // Verify Vulkan export -> Hexagon Vhf byte layout -> back reproduces FP16 bit-exactly.
     verify_vulkan_export_through_hexagon_vhf_bytes(&state, &model, 2048);
 
+    // Verify GPU Vhf export matches CPU reference exporter + pack_f16_to_vhf_bytes BIT FOR BIT
+    // (including SWA ring wrap from Vulkan cap=640 into Hexagon cap=544!), AND GPU Vhf import
+    // produces exact 0.0 logit diff across 16 decode steps!
+    assert!(sess_b.supports_vhf_handoff());
+    let hex_specs: Vec<Option<VhfLayerSpec>> = (0..model.cfg.first_kv_shared_layer())
+        .map(|l| {
+            let is_sliding = model.cfg.layer_types[l] == LayerType::Sliding;
+            let cap = if is_sliding {
+                (model.cfg.sliding_window + 32).min(max_ctx)
+            } else {
+                max_ctx
+            };
+            Some(VhfLayerSpec {
+                n_kv: model.cfg.num_key_value_heads,
+                head_dim: model.cfg.layer_head_dim(l),
+                cap,
+                sliding: is_sliding,
+            })
+        })
+        .collect();
+    let mut sess_gpu = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_gpu");
+    sess_b
+        .export_vhf_with(Some(&hex_specs), &mut |view| {
+            assert_eq!(view.arch, "gemma4");
+            assert_eq!(view.pos, prompt.len());
+            assert_eq!(view.layers.len(), model.cfg.first_kv_shared_layer());
+            for (l, (v_ls, c_ls)) in view.layers.iter().zip(state.layers.iter()).enumerate() {
+                let VhfLayerRef::Kv {
+                    n_kv,
+                    head_dim,
+                    cap,
+                    head_stride_slots,
+                    live_slots,
+                    sliding,
+                    k,
+                    v,
+                } = *v_ls
+                else {
+                    panic!("layer {l} not VhfLayerRef::Kv");
+                };
+                let LayerState::Kv(cpu_kv) = c_ls else { unreachable!() };
+                let mut hex_lin = KvLayerF16::new(n_kv, head_dim, cap, sliding);
+                copy_kv_remap(cpu_kv, &mut hex_lin, view.pos).expect("remap cpu->hex");
+                let mut ref_row = vec![0u8; head_dim * 2];
+                for h in 0..n_kv {
+                    for s in 0..live_slots {
+                        let co = hex_lin.offset(h, s);
+                        let vo = (h * head_stride_slots + s) * head_dim * 2;
+                        pack_f16_to_vhf_bytes(&hex_lin.k[co..co + head_dim], &mut ref_row);
+                        assert_eq!(
+                            &k[vo..vo + head_dim * 2],
+                            ref_row.as_slice(),
+                            "[{label}] GPU Vhf export K bit mismatch l={l} h={h} slot={s}"
+                        );
+                        pack_f16_to_vhf_bytes(&hex_lin.v[co..co + head_dim], &mut ref_row);
+                        assert_eq!(
+                            &v[vo..vo + head_dim * 2],
+                            ref_row.as_slice(),
+                            "[{label}] GPU Vhf export V bit mismatch l={l} h={h} slot={s}"
+                        );
+                    }
+                }
+            }
+            sess_gpu.import_vhf(view)
+        })
+        .expect("gpu vhf export+import")
+        .expect("gpu vhf path active");
+    assert_eq!(sess_gpu.pos, prompt.len());
+    assert_eq!(max_abs_diff(&sess_gpu.logits, &a_step0_logits), 0.0);
+    let mut tokens_gpu = vec![argmax(&sess_gpu.logits)];
+    let mut tok_g = tokens_gpu[0];
+    let mut gpu_step1_diff = 0.0f32;
+    for step in 1..16 {
+        sess_gpu.forward_token(tok_g, true).expect("sess_gpu decode");
+        if step == 1 {
+            gpu_step1_diff = max_abs_diff(&sess_gpu.logits, &a_step1_logits);
+        }
+        tok_g = argmax(&sess_gpu.logits);
+        tokens_gpu.push(tok_g);
+    }
+    assert_eq!(gpu_step1_diff, 0.0, "[{label}] GPU Vhf import step1 logit diff != 0: {gpu_step1_diff}");
+    assert_eq!(tokens_gpu, tokens_a, "[{label}] GPU Vhf imported tokens diverged");
+    drop(sess_gpu);
+
     // Fresh Session C: import state, greedy-decode 16 tokens.
     let mut sess_c = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_c");
     sess_c.import_state(&state).expect("sess_c import");
@@ -264,19 +351,66 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     // Warm passes (steady-state multi-turn cost, zero allocs; report median of 3)
     let mut exp_runs = [0.0f64; 3];
     let mut imp_runs = [0.0f64; 3];
+    let mut cpu_exp_ph = HandoffPhaseTimings::default();
+    let mut cpu_imp_ph = HandoffPhaseTimings::default();
     for i in 0..3 {
         let t_exp = Instant::now();
         sess_b.export_state(&mut st_2k).expect("timed 2k export");
         exp_runs[i] = t_exp.elapsed().as_secs_f64() * 1e3;
+        if i == 1 {
+            cpu_exp_ph = sess_b.last_handoff_phases();
+        }
 
         let t_imp = Instant::now();
         sess_d.import_state(&st_2k).expect("timed 2k import");
         imp_runs[i] = t_imp.elapsed().as_secs_f64() * 1e3;
+        if i == 1 {
+            cpu_imp_ph = sess_d.last_handoff_phases();
+        }
     }
     exp_runs.sort_by(|a, b| a.total_cmp(b));
     imp_runs.sort_by(|a, b| a.total_cmp(b));
     let exp_ms = exp_runs[1];
     let imp_ms = imp_runs[1];
+
+    // Warm GPU Vhf direct path (Vulkan -> Hexagon-shaped staging -> Vulkan, median of 3)
+    let mut gpu_exp_runs = [0.0f64; 3];
+    let mut gpu_imp_runs = [0.0f64; 3];
+    let mut gpu_exp_ph = HandoffPhaseTimings::default();
+    let mut gpu_imp_ph = HandoffPhaseTimings::default();
+    // Cold warmup pass
+    sess_b
+        .export_vhf_with(Some(&hex_specs), &mut |view| sess_d.import_vhf(view))
+        .expect("warmup gpu 2k")
+        .expect("gpu active");
+    for i in 0..3 {
+        let mut exp_only = 0.0f64;
+        let mut imp_only = 0.0f64;
+        let t0 = Instant::now();
+        let (comb, _) = sess_b
+            .export_vhf_with(Some(&hex_specs), &mut |view| {
+                exp_only = t0.elapsed().as_secs_f64() * 1e3;
+                let t_i = Instant::now();
+                let ph = sess_d.import_vhf(view)?;
+                imp_only = t_i.elapsed().as_secs_f64() * 1e3;
+                Ok(ph)
+            })
+            .expect("timed gpu 2k")
+            .expect("gpu active");
+        gpu_exp_runs[i] = exp_only;
+        gpu_imp_runs[i] = imp_only;
+        if i == 1 {
+            gpu_imp_ph = sess_d.last_handoff_phases();
+            gpu_exp_ph = HandoffPhaseTimings {
+                gpu_ms: (comb.gpu_ms - gpu_imp_ph.gpu_ms).max(0.0),
+                memcpy_ms: (comb.memcpy_ms - gpu_imp_ph.memcpy_ms).max(0.0),
+                sync_ms: (comb.sync_ms - gpu_imp_ph.sync_ms).max(0.0),
+                used_gpu: true,
+            };
+        }
+    }
+    gpu_exp_runs.sort_by(|a, b| a.total_cmp(b));
+    gpu_imp_runs.sort_by(|a, b| a.total_cmp(b));
 
     let payload_bytes = st_2k.payload_bytes();
     let live_f16_bytes: usize = st_2k
@@ -304,7 +438,20 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
         .sum();
 
     eprintln!(
-        "[{label} 2K timing @ pos={max_ctx}] export={exp_ms:.2} ms import={imp_ms:.2} ms | q8_staged={:.2} MiB live_f16={:.2} MiB payload={:.2} MiB",
+        "[{label} 2K timing @ pos={max_ctx}] CPU export={exp_ms:.2}ms (gpu={:.2}, conv={:.2}, sync={:.2}) import={imp_ms:.2}ms (gpu={:.2}, conv={:.2}, sync={:.2}) | GPU-Vhf export={:.2}ms (gpu={:.2}, sync={:.2}) import={:.2}ms (gpu={:.2}, memcpy={:.2}, sync={:.2}) | q8={:.2}MiB live_f16={:.2}MiB payload={:.2}MiB",
+        cpu_exp_ph.gpu_ms,
+        cpu_exp_ph.memcpy_ms,
+        cpu_exp_ph.sync_ms,
+        cpu_imp_ph.gpu_ms,
+        cpu_imp_ph.memcpy_ms,
+        cpu_imp_ph.sync_ms,
+        gpu_exp_runs[1],
+        gpu_exp_ph.gpu_ms,
+        gpu_exp_ph.sync_ms,
+        gpu_imp_runs[1],
+        gpu_imp_ph.gpu_ms,
+        gpu_imp_ph.memcpy_ms,
+        gpu_imp_ph.sync_ms,
         q8_bytes as f64 / (1024.0 * 1024.0),
         live_f16_bytes as f64 / (1024.0 * 1024.0),
         payload_bytes as f64 / (1024.0 * 1024.0),
@@ -365,6 +512,27 @@ fn gemma4_vulkan_import_validation() {
     let mut bad = valid.clone();
     bad.logits.pop();
     assert!(sess.import_state(&bad).is_err());
+    assert_eq!(sess.pos, orig_pos);
+    assert_eq!(sess.logits, orig_logits);
+
+    // GPU import_vhf validation errors must also leave destination session completely unchanged!
+    let bad_arch_view = VhfTransferView {
+        arch: "qwen35",
+        pos: orig_pos,
+        layers: &[],
+        logits: &orig_logits,
+    };
+    assert!(sess.import_vhf(&bad_arch_view).is_err());
+    assert_eq!(sess.pos, orig_pos);
+    assert_eq!(sess.logits, orig_logits);
+
+    let bad_pos_view = VhfTransferView {
+        arch: "gemma4",
+        pos: max_ctx + 1,
+        layers: &[],
+        logits: &orig_logits,
+    };
+    assert!(sess.import_vhf(&bad_pos_view).is_err());
     assert_eq!(sess.pos, orig_pos);
     assert_eq!(sess.logits, orig_logits);
 }

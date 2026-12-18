@@ -16,13 +16,27 @@
 //!     without incurring a state handoff.
 //!   - Prefill chunks `>=` this threshold run on the prefill backend (Vulkan) when resident.
 //! - `AEGON_HYBRID_VERBOSE` (default `0`):
-//!   - When non-zero (`1`/`true`), logs each handoff (direction, positions, payload bytes, export/import
-//!     timings in ms), short-prefill bypasses, and Vulkan release events to `stderr`.
+//!   - When non-zero (`1`/`true`), logs each handoff (direction, `[gpu]`/`[cpu]`, positions,
+//!     payload bytes, total time and phase split `gpu`, `memcpy`, `sync` in ms), short-prefill
+//!     bypasses, and Vulkan release events to `stderr`.
+//! - `AEGON_HYBRID_GPU_HANDOFF` (default `1`):
+//!   - `1` (true): use direct GPU compute `Vhf` export/import + single-memcpy handoff when both
+//!     backends support it (falling back automatically to CPU if unsupported).
+//!   - `0` (false): force the canonical CPU reference handoff path.
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use aegon_core::handoff::{HandoffState, KvStateHandoff};
+use aegon_core::handoff::{HandoffPhaseTimings, HandoffState, KvStateHandoff};
+
+fn gpu_handoff_enabled_from_env() -> bool {
+    std::env::var("AEGON_HYBRID_GPU_HANDOFF")
+        .map(|v| {
+            let s = v.trim();
+            s != "0" && !s.eq_ignore_ascii_case("false") && !s.eq_ignore_ascii_case("no")
+        })
+        .unwrap_or(true)
+}
 
 /// Runtime knobs controlling [`HybridSession`] lifecycle and routing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,10 +104,14 @@ impl HybridConfig {
 #[derive(Clone, Debug, Default)]
 pub struct HybridHandoffStats {
     pub handoff_count: u32,
+    pub gpu_handoff_count: u32,
     pub prefill_to_decode_count: u32,
     pub decode_to_prefill_count: u32,
     pub prefill_to_decode_ms: f64,
     pub decode_to_prefill_ms: f64,
+    pub handoff_gpu_ms: f64,
+    pub handoff_memcpy_ms: f64,
+    pub handoff_sync_ms: f64,
     pub total_handoff_bytes: u64,
     pub prefill_on_prefill_tokens: u64,
     pub prefill_on_decode_tokens: u64,
@@ -187,6 +205,8 @@ pub struct HybridSession<P, D> {
     config: HybridConfig,
     /// True when `prefill` (if present) holds identical state to `decode` at `decode.pos()`.
     prefill_in_sync: bool,
+    /// Controlled by `AEGON_HYBRID_GPU_HANDOFF` (default `true`): direct GPU Vhf fast path.
+    gpu_handoff: bool,
     /// Reusable handoff staging buffer (allocated once, reused across turns; freed on `KEEP_VK=0` drop).
     handoff_buf: HandoffState,
     /// Optional hook to release the shared prefill model slot once no session holds an `Arc`.
@@ -228,10 +248,21 @@ where
             max_ctx,
             config,
             prefill_in_sync,
+            gpu_handoff: gpu_handoff_enabled_from_env(),
             handoff_buf: HandoffState::default(),
             on_drop_prefill,
             stats,
         }
+    }
+
+    #[inline]
+    pub fn gpu_handoff(&self) -> bool {
+        self.gpu_handoff
+    }
+
+    #[inline]
+    pub fn set_gpu_handoff(&mut self, enabled: bool) {
+        self.gpu_handoff = enabled;
     }
 
     #[inline]
@@ -289,6 +320,16 @@ where
             prefill_released: released,
             ..Default::default()
         };
+    }
+
+    /// Drop the prefill session and staging, and the model's weight slabs if nothing else holds them.
+    /// Returns whether the slabs were freed. Later prefills run on the decode backend.
+    fn release_prefill(&mut self) -> bool {
+        self.prefill = None;
+        self.prefill_in_sync = false;
+        self.handoff_buf = HandoffState::default();
+        self.stats.prefill_released = true;
+        self.on_drop_prefill.as_mut().map(|cb| cb()).unwrap_or(false)
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
@@ -349,80 +390,96 @@ where
                     p.reset();
                 } else {
                     let prev_p_pos = p.pos();
-                    let t_exp = Instant::now();
-                    self.decode
-                        .export_state(&mut self.handoff_buf)
-                        .map_err(|e| {
-                            format!(
-                                "hybrid handoff {}->{} export failed: {e}",
-                                self.config.decode_label, self.config.prefill_label
-                            )
-                        })?;
-                    let exp_ms = t_exp.elapsed().as_secs_f64() * 1e3;
-
-                    let bytes = self.handoff_buf.payload_bytes() as u64;
-                    let t_imp = Instant::now();
-                    p.import_state(&self.handoff_buf).map_err(|e| {
-                        format!(
-                            "hybrid handoff {}->{} import failed: {e}",
-                            self.config.decode_label, self.config.prefill_label
-                        )
-                    })?;
-                    let imp_ms = t_imp.elapsed().as_secs_f64() * 1e3;
-                    let total_ms = exp_ms + imp_ms;
+                    let (phases, bytes, total_ms, cpu_split) = run_state_handoff(
+                        &mut self.decode,
+                        p,
+                        &mut self.handoff_buf,
+                        self.gpu_handoff,
+                        self.config.decode_label,
+                        self.config.prefill_label,
+                    )?;
 
                     self.stats.handoff_count += 1;
+                    if phases.used_gpu {
+                        self.stats.gpu_handoff_count += 1;
+                    }
                     self.stats.decode_to_prefill_count += 1;
                     self.stats.decode_to_prefill_ms += total_ms;
+                    self.stats.handoff_gpu_ms += phases.gpu_ms;
+                    self.stats.handoff_memcpy_ms += phases.memcpy_ms;
+                    self.stats.handoff_sync_ms += phases.sync_ms;
                     self.stats.total_handoff_bytes += bytes;
 
                     if self.config.verbose {
-                        eprintln!(
-                            "[aegon:hybrid] handoff {}->{} pos={} (prev_prefill_pos={}) bytes={} ({:.2} MiB) time={:.2} ms (export={:.2} ms, import={:.2} ms)",
-                            self.config.decode_label,
-                            self.config.prefill_label,
-                            start_pos,
-                            prev_p_pos,
-                            bytes,
-                            bytes as f64 / (1024.0 * 1024.0),
-                            total_ms,
-                            exp_ms,
-                            imp_ms
-                        );
+                        if let Some((exp_ms, imp_ms)) = cpu_split {
+                            eprintln!(
+                                "[aegon:hybrid] handoff {}->{} [cpu] pos={} (prev_prefill_pos={}) bytes={} ({:.2} MiB) time={:.2} ms (export={:.2} ms, import={:.2} ms | gpu={:.2} ms, memcpy={:.2} ms, sync={:.2} ms)",
+                                self.config.decode_label,
+                                self.config.prefill_label,
+                                start_pos,
+                                prev_p_pos,
+                                bytes,
+                                bytes as f64 / (1024.0 * 1024.0),
+                                total_ms,
+                                exp_ms,
+                                imp_ms,
+                                phases.gpu_ms,
+                                phases.memcpy_ms,
+                                phases.sync_ms,
+                            );
+                        } else {
+                            eprintln!(
+                                "[aegon:hybrid] handoff {}->{} [gpu] pos={} (prev_prefill_pos={}) bytes={} ({:.2} MiB) time={:.2} ms (gpu={:.2} ms, memcpy={:.2} ms, sync={:.2} ms)",
+                                self.config.decode_label,
+                                self.config.prefill_label,
+                                start_pos,
+                                prev_p_pos,
+                                bytes,
+                                bytes as f64 / (1024.0 * 1024.0),
+                                total_ms,
+                                phases.gpu_ms,
+                                phases.memcpy_ms,
+                                phases.sync_ms,
+                            );
+                        }
                     }
                 }
                 self.prefill_in_sync = true;
             }
 
             // 2. Run batched prefill on the prefill backend.
+            if self.gpu_handoff && p.supports_vhf_handoff() && self.decode.supports_vhf_handoff() {
+                p.prepare_vhf_export(end_pos, self.decode.vhf_layer_specs().as_deref());
+            }
             if let Err(e) = p.prefill_tokens(tokens) {
-                self.prefill_in_sync = false;
-                return Err(e);
+                // `decode` has not been touched and still holds the state at `start_pos`, so it can
+                // take the whole chunk. A lost Vulkan device never recovers: stop using the session.
+                eprintln!(
+                    "[aegon:hybrid] {} prefill failed ({e}); continuing on {}",
+                    self.config.prefill_label, self.config.decode_label
+                );
+                self.release_prefill();
+                self.decode.prefill_tokens(tokens)?;
+                self.stats.prefill_on_decode_tokens += tokens.len() as u64;
+                return Ok(());
             }
             self.stats.prefill_on_prefill_tokens += tokens.len() as u64;
 
             // 3. Handoff updated state + logits from prefill -> decode.
-            let t_exp = Instant::now();
-            p.export_state(&mut self.handoff_buf).map_err(|e| {
-                self.prefill_in_sync = false;
-                format!(
-                    "hybrid handoff {}->{} export failed: {e}",
-                    self.config.prefill_label, self.config.decode_label
-                )
-            })?;
-            let exp_ms = t_exp.elapsed().as_secs_f64() * 1e3;
-
-            let bytes = self.handoff_buf.payload_bytes() as u64;
-            let t_imp = Instant::now();
-            self.decode.import_state(&self.handoff_buf).map_err(|e| {
-                self.prefill_in_sync = false;
-                format!(
-                    "hybrid handoff {}->{} import failed: {e}",
-                    self.config.prefill_label, self.config.decode_label
-                )
-            })?;
-            let imp_ms = t_imp.elapsed().as_secs_f64() * 1e3;
-            let total_ms = exp_ms + imp_ms;
+            let (phases, bytes, total_ms, cpu_split) = match run_state_handoff(
+                p,
+                &mut self.decode,
+                &mut self.handoff_buf,
+                self.gpu_handoff,
+                self.config.prefill_label,
+                self.config.decode_label,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.prefill_in_sync = false;
+                    return Err(e);
+                }
+            };
 
             if self.decode.pos() != end_pos {
                 self.prefill_in_sync = false;
@@ -436,25 +493,51 @@ where
             }
 
             self.stats.handoff_count += 1;
+            if phases.used_gpu {
+                self.stats.gpu_handoff_count += 1;
+            }
             self.stats.prefill_to_decode_count += 1;
             self.stats.prefill_to_decode_ms += total_ms;
+            self.stats.handoff_gpu_ms += phases.gpu_ms;
+            self.stats.handoff_memcpy_ms += phases.memcpy_ms;
+            self.stats.handoff_sync_ms += phases.sync_ms;
             self.stats.total_handoff_bytes += bytes;
             self.prefill_in_sync = true;
 
             if self.config.verbose {
-                eprintln!(
-                    "[aegon:hybrid] handoff {}->{} pos={}..{} ({} tok) bytes={} ({:.2} MiB) time={:.2} ms (export={:.2} ms, import={:.2} ms)",
-                    self.config.prefill_label,
-                    self.config.decode_label,
-                    start_pos,
-                    end_pos,
-                    tokens.len(),
-                    bytes,
-                    bytes as f64 / (1024.0 * 1024.0),
-                    total_ms,
-                    exp_ms,
-                    imp_ms
-                );
+                if let Some((exp_ms, imp_ms)) = cpu_split {
+                    eprintln!(
+                        "[aegon:hybrid] handoff {}->{} [cpu] pos={}..{} ({} tok) bytes={} ({:.2} MiB) time={:.2} ms (export={:.2} ms, import={:.2} ms | gpu={:.2} ms, memcpy={:.2} ms, sync={:.2} ms)",
+                        self.config.prefill_label,
+                        self.config.decode_label,
+                        start_pos,
+                        end_pos,
+                        tokens.len(),
+                        bytes,
+                        bytes as f64 / (1024.0 * 1024.0),
+                        total_ms,
+                        exp_ms,
+                        imp_ms,
+                        phases.gpu_ms,
+                        phases.memcpy_ms,
+                        phases.sync_ms,
+                    );
+                } else {
+                    eprintln!(
+                        "[aegon:hybrid] handoff {}->{} [gpu] pos={}..{} ({} tok) bytes={} ({:.2} MiB) time={:.2} ms (gpu={:.2} ms, memcpy={:.2} ms, sync={:.2} ms)",
+                        self.config.prefill_label,
+                        self.config.decode_label,
+                        start_pos,
+                        end_pos,
+                        tokens.len(),
+                        bytes,
+                        bytes as f64 / (1024.0 * 1024.0),
+                        total_ms,
+                        phases.gpu_ms,
+                        phases.memcpy_ms,
+                        phases.sync_ms,
+                    );
+                }
             }
 
             if !self.config.keep_prefill {
@@ -465,15 +548,7 @@ where
         // 4. If AEGON_HYBRID_KEEP_VK=0, drop the prefill session, free staging buffers,
         //    and release the prefill model's weight slabs if no other session holds an Arc.
         if dropped_now {
-            self.prefill = None;
-            self.prefill_in_sync = false;
-            self.handoff_buf = HandoffState::default();
-            let model_freed = self
-                .on_drop_prefill
-                .as_mut()
-                .map(|cb| cb())
-                .unwrap_or(false);
-            self.stats.prefill_released = true;
+            let model_freed = self.release_prefill();
             if self.config.verbose {
                 eprintln!(
                     "[aegon:hybrid] released {} session (AEGON_HYBRID_KEEP_VK=0, model_slabs_freed={})",
@@ -532,6 +607,51 @@ where
     }
 }
 
+/// Execute a state handoff from `src` to `dst`, preferring the direct GPU `Vhf` fast path when
+/// enabled and supported by both sides, and falling back seamlessly to canonical `HandoffState`.
+fn run_state_handoff<S: KvStateHandoff, D: KvStateHandoff>(
+    src: &mut S,
+    dst: &mut D,
+    handoff_buf: &mut HandoffState,
+    gpu_handoff: bool,
+    src_label: &str,
+    dst_label: &str,
+) -> Result<(HandoffPhaseTimings, u64, f64, Option<(f64, f64)>), String> {
+    if gpu_handoff && src.supports_vhf_handoff() && dst.supports_vhf_handoff() {
+        let dst_specs = dst.vhf_layer_specs();
+        let t_all = Instant::now();
+        let res = src.export_vhf_with(dst_specs.as_deref(), &mut |view| dst.import_vhf(view));
+        match res {
+            Ok(Some((phases, bytes))) => {
+                let total_ms = t_all.elapsed().as_secs_f64() * 1e3;
+                return Ok((phases, bytes, total_ms, None));
+            }
+            Ok(None) => {
+                // Automatic fallback to canonical CPU reference path.
+            }
+            Err(e) => {
+                return Err(format!("hybrid handoff {src_label}->{dst_label} gpu vhf failed: {e}"));
+            }
+        }
+    }
+
+    let t_exp = Instant::now();
+    src.export_state(handoff_buf)
+        .map_err(|e| format!("hybrid handoff {src_label}->{dst_label} export failed: {e}"))?;
+    let exp_ms = t_exp.elapsed().as_secs_f64() * 1e3;
+
+    let bytes = handoff_buf.payload_bytes() as u64;
+    let t_imp = Instant::now();
+    dst.import_state(handoff_buf)
+        .map_err(|e| format!("hybrid handoff {src_label}->{dst_label} import failed: {e}"))?;
+    let imp_ms = t_imp.elapsed().as_secs_f64() * 1e3;
+
+    let mut phases = src.last_handoff_phases();
+    phases.add_assign(dst.last_handoff_phases());
+    phases.used_gpu = false;
+    Ok((phases, bytes, exp_ms + imp_ms, Some((exp_ms, imp_ms))))
+}
+
 /// Process memory footprint parsed from Linux/Android `/proc/self/status` (in KiB).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ProcMemoryKiB {
@@ -587,6 +707,8 @@ mod tests {
         /// Saved state for speculative rollback (`pos` -> `(history_len, state_acc)`).
         verify_snaps: Vec<(usize, f32)>,
         prefill_calls: usize,
+        /// Fail this prefill call (1-based) after half its tokens, like a lost GPU device.
+        fail_prefill_call: usize,
         decode_calls: usize,
         export_calls: usize,
         import_calls: usize,
@@ -610,6 +732,7 @@ mod tests {
                 logits: vec![0.0; MOCK_VOCAB],
                 verify_snaps: Vec::new(),
                 prefill_calls: 0,
+                fail_prefill_call: 0,
                 decode_calls: 0,
                 export_calls: 0,
                 import_calls: 0,
@@ -657,6 +780,9 @@ mod tests {
         fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
             self.prefill_calls += 1;
             for (i, &t) in tokens.iter().enumerate() {
+                if self.prefill_calls == self.fail_prefill_call && i == tokens.len() / 2 {
+                    return Err("mock device lost".into());
+                }
                 self.step_token(t, i + 1 == tokens.len())?;
             }
             Ok(())
@@ -852,6 +978,38 @@ mod tests {
     }
 
     #[test]
+    fn failed_prefill_falls_back_to_decode_backend() {
+        // fail_at 1: fresh prompt. fail_at 2: second turn, after decode has moved on.
+        for fail_at in [1usize, 2] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let slot = HybridModelSlot::new(Arc::new(DropCounter(Arc::clone(&drops))), Arc::new(()), 256);
+            let mut gpu = MockSession::new(256, slot.acquire_prefill());
+            gpu.fail_prefill_call = fail_at;
+            let mut hybrid = HybridSession::new(
+                Some(gpu),
+                MockSession::new(256, None),
+                HybridConfig::default(),
+                Some(slot.make_release_hook()),
+            );
+            let mut reference = MockSession::new(256, None);
+            for turn in 1..=3usize {
+                let toks: Vec<u32> = (0..40).map(|x| (x * turn as u32) % 50).collect();
+                hybrid.prefill_tokens(&toks).unwrap();
+                reference.prefill_tokens(&toks).unwrap();
+                assert_eq!(hybrid.logits(), reference.logits(), "fail_at {fail_at} turn {turn}");
+                assert_eq!(hybrid.has_prefill(), turn < fail_at);
+                for t in [7, 9, 11] {
+                    hybrid.forward_token(t, true).unwrap();
+                    reference.forward_token(t, true).unwrap();
+                    assert_eq!(hybrid.logits(), reference.logits());
+                }
+            }
+            assert!(hybrid.handoff_stats().prefill_released);
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
     fn keep_vk_zero_drops_prefill_and_model_when_unshared() {
         let drops = Arc::new(AtomicUsize::new(0));
         let model = Arc::new(DropCounter(Arc::clone(&drops)));
@@ -1037,5 +1195,38 @@ Threads:\t8
             assert!(live.vm_hwm_kib.unwrap_or(0) > 0);
             assert!(live.vm_rss_kib.unwrap_or(0) > 0);
         }
+    }
+
+    #[test]
+    fn gpu_handoff_switch_and_fallback_behavior() {
+        let cfg = HybridConfig {
+            keep_prefill: true,
+            prefill_min_tokens: 16,
+            verbose: false,
+            ..Default::default()
+        };
+        let mut hybrid = HybridSession::new(
+            Some(MockSession::new(128, None)),
+            MockSession::new(128, None),
+            cfg,
+            None,
+        );
+        // MockSession has default supports_vhf_handoff() == false, so even with gpu_handoff=true
+        // it automatically falls back to CPU export_state/import_state cleanly.
+        hybrid.set_gpu_handoff(true);
+        assert!(hybrid.gpu_handoff());
+        let t1: Vec<u32> = (1..=20).collect();
+        hybrid.prefill_tokens(&t1).unwrap();
+        assert_eq!(hybrid.handoff_stats().handoff_count, 1);
+        assert_eq!(hybrid.handoff_stats().gpu_handoff_count, 0);
+
+        // Explicitly disabling GPU handoff also runs the CPU path.
+        hybrid.set_gpu_handoff(false);
+        assert!(!hybrid.gpu_handoff());
+        hybrid.forward_token(7, true).unwrap();
+        let t2: Vec<u32> = (30..50).collect();
+        hybrid.prefill_tokens(&t2).unwrap();
+        assert_eq!(hybrid.handoff_stats().handoff_count, 3);
+        assert_eq!(hybrid.handoff_stats().gpu_handoff_count, 0);
     }
 }

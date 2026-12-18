@@ -13,7 +13,10 @@ use std::sync::Arc;
 
 use aegon_core::config::{Gemma4Config, LayerType};
 use aegon_core::format::{DATA_ALIGN, align_up};
-use aegon_core::handoff::{HandoffState, KvLayerF16, KvStateHandoff, LayerState};
+use aegon_core::handoff::{
+    HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, VhfLayerRef,
+    VhfLayerSpec, VhfTransferView,
+};
 use aegon_core::quant::{
     q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
 };
@@ -544,6 +547,293 @@ pub fn import_gemma4_kv_to_hexagon_buf(
     }
 
     Ok(())
+}
+
+/// Pure host-testable zero-conversion import of a pre-packed [`VhfTransferView`] into Gemma 4
+/// Hexagon `rpcmem` KV bytes (`kv_buf`).
+///
+/// Validates all shapes, caps, and bounds before touching `kv_buf` (leaves `kv_buf` untouched
+/// on error). When the GPU export shader has already remapped SWA rings to Hexagon's slot order
+/// (`src_cap == desc.cap && src_sliding == desc.sliding`, or linear full attention), each live
+/// contiguous head/tensor region is transferred with a single `memcpy`.
+pub fn import_gemma4_vhf_to_hexagon_buf(
+    view: &VhfTransferView<'_>,
+    layout: &[HexagonKvLayerDesc],
+    max_ctx: usize,
+    sliding_window: usize,
+    vocab_size: usize,
+    kv_buf: &mut [u8],
+) -> Result<(), String> {
+    if view.arch != "gemma4" {
+        return Err(format!("gemma4 hexagon vhf import: arch mismatch {:?} != \"gemma4\"", view.arch));
+    }
+    if view.pos > max_ctx {
+        return Err(format!("gemma4 hexagon vhf import: pos {} exceeds max_ctx {}", view.pos, max_ctx));
+    }
+    if !view.logits.is_empty() && view.logits.len() != vocab_size {
+        return Err(format!(
+            "gemma4 hexagon vhf import: logits len {} != vocab_size {}",
+            view.logits.len(),
+            vocab_size
+        ));
+    }
+    if view.layers.len() != layout.len() {
+        return Err(format!(
+            "gemma4 hexagon vhf import: layers len {} != producer count {}",
+            view.layers.len(),
+            layout.len()
+        ));
+    }
+
+    let pos = view.pos;
+    for (l, (ls, desc)) in view.layers.iter().zip(layout.iter()).enumerate() {
+        let VhfLayerRef::Kv {
+            n_kv,
+            head_dim,
+            cap: src_cap,
+            head_stride_slots,
+            live_slots,
+            sliding: src_sliding,
+            k,
+            v,
+        } = *ls
+        else {
+            return Err(format!("gemma4 hexagon vhf import: layer {l} is not VhfLayerRef::Kv"));
+        };
+        if desc.head_dim == 0 || desc.head_dim % 64 != 0 {
+            return Err(format!(
+                "gemma4 hexagon vhf import: layer {l} head_dim {} must be a positive multiple of 64",
+                desc.head_dim
+            ));
+        }
+        if n_kv != desc.n_kv || head_dim != desc.head_dim {
+            return Err(format!(
+                "gemma4 hexagon vhf import: layer {l} shape mismatch src=({n_kv},{head_dim}) dst=({},{})",
+                desc.n_kv, desc.head_dim
+            ));
+        }
+        let need_src_slots = if src_sliding { pos.min(src_cap) } else { pos };
+        if live_slots < need_src_slots || head_stride_slots < live_slots {
+            return Err(format!(
+                "gemma4 hexagon vhf import: layer {l} live_slots={live_slots} stride={head_stride_slots} < need={need_src_slots}"
+            ));
+        }
+        let min_bytes = n_kv * head_stride_slots * head_dim * 2;
+        if k.len() < min_bytes || v.len() < min_bytes {
+            return Err(format!(
+                "gemma4 hexagon vhf import: layer {l} k/v bytes ({},{}) < expected {min_bytes}",
+                k.len(),
+                v.len()
+            ));
+        }
+        let layer_bytes = desc.tensor_bytes();
+        if desc.k_off.checked_add(layer_bytes).map_or(true, |end| end > kv_buf.len())
+            || desc.v_off.checked_add(layer_bytes).map_or(true, |end| end > kv_buf.len())
+        {
+            return Err(format!(
+                "gemma4 hexagon vhf import: layer {l} offsets ({}, {}) + {} exceed kv_buf len {}",
+                desc.k_off,
+                desc.v_off,
+                layer_bytes,
+                kv_buf.len()
+            ));
+        }
+        if !desc.sliding {
+            if pos > desc.cap {
+                return Err(format!("gemma4 hexagon vhf import: full layer {l} pos {pos} > dst cap {}", desc.cap));
+            }
+            if pos > src_cap {
+                return Err(format!("gemma4 hexagon vhf import: full layer {l} pos {pos} > src cap {src_cap}"));
+            }
+        } else if src_sliding {
+            if pos > src_cap && src_cap < sliding_window {
+                return Err(format!(
+                    "gemma4 hexagon vhf import: sliding layer {l} src cap {src_cap} < sliding_window {sliding_window} at pos {pos}"
+                ));
+            }
+        } else if pos > src_cap {
+            return Err(format!(
+                "gemma4 hexagon vhf import: sliding layer {l} linear src cap {src_cap} < pos {pos}"
+            ));
+        }
+    }
+
+    if pos == 0 || layout.is_empty() {
+        return Ok(());
+    }
+
+    let copy_one_tensor = |src: &[u8],
+                           src_cap: usize,
+                           src_stride: usize,
+                           src_sliding: bool,
+                           desc: &HexagonKvLayerDesc,
+                           dst: &mut [u8]| {
+        let row_bytes = desc.head_dim * 2;
+        let same_slot_order = (src_cap == desc.cap && src_sliding == desc.sliding)
+            || (!desc.sliding && !src_sliding);
+        let live_slots = if desc.sliding { pos.min(desc.cap) } else { pos };
+        if same_slot_order {
+            if desc.n_kv == 1 || (live_slots == desc.cap && src_stride == desc.cap) {
+                let bytes = desc.n_kv * live_slots * row_bytes;
+                dst[..bytes].copy_from_slice(&src[..bytes]);
+            } else {
+                let copy_bytes = live_slots * row_bytes;
+                for h in 0..desc.n_kv {
+                    let so = h * src_stride * row_bytes;
+                    let d_o = h * desc.cap * row_bytes;
+                    dst[d_o..d_o + copy_bytes].copy_from_slice(&src[so..so + copy_bytes]);
+                }
+            }
+        } else {
+            let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
+            let start = if desc.sliding { src_start.max(pos.saturating_sub(desc.cap)) } else { src_start };
+            for h in 0..desc.n_kv {
+                let s_head = h * src_stride * row_bytes;
+                let d_head = h * desc.cap * row_bytes;
+                for p in start..pos {
+                    let ss = if src_sliding { p % src_cap } else { p };
+                    let ds = if desc.sliding { p % desc.cap } else { p };
+                    let so = s_head + ss * row_bytes;
+                    let d_o = d_head + ds * row_bytes;
+                    dst[d_o..d_o + row_bytes].copy_from_slice(&src[so..so + row_bytes]);
+                }
+            }
+        }
+    };
+
+    let monotonic = {
+        let mut cur = 0usize;
+        let mut ok = true;
+        for d in layout {
+            let b = d.tensor_bytes();
+            if d.k_off < cur || d.v_off < d.k_off + b {
+                ok = false;
+                break;
+            }
+            cur = d.v_off + b;
+        }
+        ok
+    };
+
+    if monotonic {
+        struct CopyJob<'a> {
+            src: &'a [u8],
+            src_cap: usize,
+            src_stride: usize,
+            src_sliding: bool,
+            desc: HexagonKvLayerDesc,
+            dst: &'a mut [u8],
+        }
+        let mut jobs = Vec::with_capacity(layout.len() * 2);
+        let mut rem = kv_buf;
+        let mut cur = 0usize;
+        for (ls, &desc) in view.layers.iter().zip(layout.iter()) {
+            let VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } = *ls else {
+                unreachable!()
+            };
+            let b = desc.tensor_bytes();
+            let (_, r0) = rem.split_at_mut(desc.k_off - cur);
+            let (k_dst, r1) = r0.split_at_mut(b);
+            let (_, r2) = r1.split_at_mut(desc.v_off - (desc.k_off + b));
+            let (v_dst, r3) = r2.split_at_mut(b);
+            rem = r3;
+            cur = desc.v_off + b;
+            jobs.push(CopyJob { src: k, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
+            jobs.push(CopyJob { src: v, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
+        }
+
+        let total_live_bytes: usize = layout
+            .iter()
+            .map(|d| 2 * d.n_kv * (if d.sliding { pos.min(d.cap) } else { pos }) * d.head_dim * 2)
+            .sum();
+        let n_threads = if total_live_bytes >= 2 * 1024 * 1024 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+                .min(4)
+                .min(jobs.len().max(1))
+        } else {
+            1
+        };
+
+        if n_threads <= 1 {
+            for j in jobs {
+                copy_one_tensor(j.src, j.src_cap, j.src_stride, j.src_sliding, &j.desc, j.dst);
+            }
+        } else {
+            let mut buckets: Vec<Vec<CopyJob<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
+            let mut loads = vec![0usize; n_threads];
+            for j in jobs {
+                let w = j.desc.n_kv * (if j.desc.sliding { pos.min(j.desc.cap) } else { pos }) * j.desc.head_dim;
+                let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
+                loads[bi] += w;
+                buckets[bi].push(j);
+            }
+            std::thread::scope(|s| {
+                for bucket in buckets {
+                    s.spawn(move || {
+                        for j in bucket {
+                            copy_one_tensor(j.src, j.src_cap, j.src_stride, j.src_sliding, &j.desc, j.dst);
+                        }
+                    });
+                }
+            });
+        }
+    } else {
+        for (ls, desc) in view.layers.iter().zip(layout.iter()) {
+            let VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } = *ls else {
+                unreachable!()
+            };
+            let b = desc.tensor_bytes();
+            copy_one_tensor(k, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.k_off..desc.k_off + b]);
+            copy_one_tensor(v, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.v_off..desc.v_off + b]);
+        }
+    }
+
+    Ok(())
+}
+
+/// Build zero-copy borrowed [`VhfLayerRef`] views directly over Hexagon `rpcmem` KV bytes.
+pub fn build_gemma4_hexagon_vhf_layers<'a>(
+    kv_buf: &'a [u8],
+    layout: &[HexagonKvLayerDesc],
+    pos: usize,
+) -> Result<Vec<VhfLayerRef<'a>>, String> {
+    let mut layers = Vec::with_capacity(layout.len());
+    for (l, d) in layout.iter().enumerate() {
+        if d.head_dim == 0 || d.head_dim % 64 != 0 {
+            return Err(format!(
+                "gemma4 hexagon vhf export: layer {l} head_dim {} must be a positive multiple of 64",
+                d.head_dim
+            ));
+        }
+        if !d.sliding && pos > d.cap {
+            return Err(format!("gemma4 hexagon vhf export: full layer {l} pos {pos} > cap {}", d.cap));
+        }
+        let b = d.tensor_bytes();
+        if d.k_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
+            || d.v_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
+        {
+            return Err(format!(
+                "gemma4 hexagon vhf export: layer {l} offsets ({},{}) + {b} exceed kv_buf len {}",
+                d.k_off,
+                d.v_off,
+                kv_buf.len()
+            ));
+        }
+        let live_slots = if d.sliding { pos.min(d.cap) } else { pos };
+        layers.push(VhfLayerRef::Kv {
+            n_kv: d.n_kv,
+            head_dim: d.head_dim,
+            cap: d.cap,
+            head_stride_slots: d.cap,
+            live_slots,
+            sliding: d.sliding,
+            k: &kv_buf[d.k_off..d.k_off + b],
+            v: &kv_buf[d.v_off..d.v_off + b],
+        });
+    }
+    Ok(layers)
 }
 
 /// Pure byte-buffer export of Gemma 4 Hexagon `rpcmem` KV bytes into canonical [`HandoffState`].
@@ -1260,6 +1550,7 @@ pub struct Gemma4HexagonSession {
     verify_ple_all: Vec<f32>,
     verify_aux: Vec<f32>,
     logits_batch: Vec<f32>,
+    last_handoff_phases: HandoffPhaseTimings,
     pub logits: Vec<f32>,
 }
 
@@ -1315,6 +1606,7 @@ impl Gemma4HexagonSession {
             verify_ple_all: Vec::new(),
             verify_aux: Vec::new(),
             logits_batch: Vec::new(),
+            last_handoff_phases: HandoffPhaseTimings::default(),
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -2120,24 +2412,33 @@ impl KvStateHandoff for Gemma4HexagonSession {
     }
 
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        let mut phases = HandoffPhaseTimings::default();
         if self.pos > 0 {
+            let t_sync = std::time::Instant::now();
             // Flush DSP L2 writes to DDR and invalidate ARM CPU cache (outbuf on method 6 no-op).
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
             }];
             self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
+            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
         }
+        let t_cp = std::time::Instant::now();
         let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
-        export_gemma4_kv_from_hexagon_buf(
+        let res = export_gemma4_kv_from_hexagon_buf(
             kv_slice,
             &self.model.kv_layout,
             self.pos,
             &self.logits,
             out,
-        )
+        );
+        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
+        self.last_handoff_phases = phases;
+        res
     }
 
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        let mut phases = HandoffPhaseTimings::default();
+        let t_cp = std::time::Instant::now();
         let kv_slice = unsafe { std::slice::from_raw_parts_mut(self.kv_ptr, self.kv_size) };
         import_gemma4_kv_to_hexagon_buf(
             st,
@@ -2147,12 +2448,18 @@ impl KvStateHandoff for Gemma4HexagonSession {
             self.model.cfg.vocab_size,
             kv_slice,
         )?;
+        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
         if st.pos > 0 {
+            let t_sync = std::time::Instant::now();
             // Flush ARM CPU writes to DDR and invalidate DSP L2 cache (inbuf on method 6 no-op).
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
             }];
-            self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args)?;
+            if let Err(e) = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args) {
+                self.reset();
+                return Err(format!("gemma4 hexagon cache sync failed during import_state: {e}"));
+            }
+            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
         }
         self.pos = st.pos;
         if !st.logits.is_empty() {
@@ -2160,7 +2467,102 @@ impl KvStateHandoff for Gemma4HexagonSession {
         } else {
             self.logits.fill(0.0);
         }
+        self.last_handoff_phases = phases;
         Ok(())
+    }
+
+    fn supports_vhf_handoff(&self) -> bool {
+        true
+    }
+
+    fn vhf_layer_specs(&self) -> Option<Vec<Option<VhfLayerSpec>>> {
+        Some(
+            self.model
+                .kv_layout
+                .iter()
+                .map(|d| {
+                    Some(VhfLayerSpec {
+                        n_kv: d.n_kv,
+                        head_dim: d.head_dim,
+                        cap: d.cap,
+                        sliding: d.sliding,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn export_vhf_with(
+        &mut self,
+        _dst_specs: Option<&[Option<VhfLayerSpec>]>,
+        consumer: &mut dyn FnMut(&VhfTransferView<'_>) -> Result<Option<HandoffPhaseTimings>, String>,
+    ) -> Result<Option<(HandoffPhaseTimings, u64)>, String> {
+        let mut sync_ms = 0.0;
+        if self.pos > 0 {
+            let t_sync = std::time::Instant::now();
+            let mut sync_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
+            }];
+            self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
+            sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+        }
+        let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
+        let layers = build_gemma4_hexagon_vhf_layers(kv_slice, &self.model.kv_layout, self.pos)?;
+        let view = VhfTransferView {
+            arch: "gemma4",
+            pos: self.pos,
+            layers: &layers,
+            logits: &self.logits,
+        };
+        let bytes = view.live_payload_bytes();
+        let Some(mut imp_phases) = consumer(&view)? else {
+            return Ok(None);
+        };
+        imp_phases.sync_ms += sync_ms;
+        imp_phases.used_gpu = true;
+        self.last_handoff_phases = imp_phases;
+        Ok(Some((imp_phases, bytes)))
+    }
+
+    fn import_vhf(
+        &mut self,
+        view: &VhfTransferView<'_>,
+    ) -> Result<Option<HandoffPhaseTimings>, String> {
+        let mut phases = HandoffPhaseTimings { used_gpu: true, ..Default::default() };
+        let t_cp = std::time::Instant::now();
+        let kv_slice = unsafe { std::slice::from_raw_parts_mut(self.kv_ptr, self.kv_size) };
+        import_gemma4_vhf_to_hexagon_buf(
+            view,
+            &self.model.kv_layout,
+            self.max_ctx,
+            self.model.cfg.sliding_window,
+            self.model.cfg.vocab_size,
+            kv_slice,
+        )?;
+        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
+        if view.pos > 0 {
+            let t_sync = std::time::Instant::now();
+            let mut sync_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
+            }];
+            if let Err(e) = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args) {
+                self.reset();
+                return Err(format!("gemma4 hexagon cache sync failed during import_vhf: {e}"));
+            }
+            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+        }
+        self.pos = view.pos;
+        if !view.logits.is_empty() {
+            self.logits.copy_from_slice(view.logits);
+        } else {
+            self.logits.fill(0.0);
+        }
+        self.last_handoff_phases = phases;
+        Ok(Some(phases))
+    }
+
+    fn last_handoff_phases(&self) -> HandoffPhaseTimings {
+        self.last_handoff_phases
     }
 }
 

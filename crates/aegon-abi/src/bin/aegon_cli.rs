@@ -11,6 +11,7 @@ use aegon::{
     aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_last_error,
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
     aegon_session_get_stats, read_proc_self_memory_kib, session_hybrid_stats,
+    session_staged_hybrid_stats,
 };
 
 unsafe extern "C" fn print_cb(
@@ -191,6 +192,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     unsafe { aegon_session_get_stats(session, &mut stats) };
     let hybrid_stats = unsafe { session_hybrid_stats(session) };
+    let staged_stats = unsafe { session_staged_hybrid_stats(session) };
     let mem_kib = read_proc_self_memory_kib();
     eprintln!(
         "\n--- Stats ({:?}, VTCM={:.1} MB) ---\n  Prefill: {} tokens in {:.1} ms ({:.2} tok/s)\n  Decode:  {} tokens in {:.1} ms ({:.2} tok/s)",
@@ -213,6 +215,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             hs.decode_to_prefill_ms,
             hs.total_handoff_bytes as f64 / (1024.0 * 1024.0),
             hs.prefill_released,
+        );
+    }
+    if let Some(ss) = staged_stats {
+        let fmt_rss = |kib: Option<u64>| match kib {
+            Some(k) => format!("{:.1} MiB", k as f64 / 1024.0),
+            None => "n/a".to_string(),
+        };
+        eprintln!(
+            "  Staged:  load_vk={:.1} ms prefill={:.1} ms export={:.1} ms release_vk={:.1} ms init_hex={:.1} ms import={:.1} ms | rss: before_drop={} after_drop={} after_hex_init={}",
+            ss.prefill_load_ms,
+            ss.prefill_exec_ms,
+            ss.handoff_export_ms,
+            ss.prefill_release_ms,
+            ss.decode_init_ms,
+            ss.handoff_import_ms,
+            fmt_rss(ss.rss_before_drop_kib),
+            fmt_rss(ss.rss_after_drop_kib),
+            fmt_rss(ss.rss_after_decode_init_kib),
         );
     }
     if let Some(mem) = mem_kib {
