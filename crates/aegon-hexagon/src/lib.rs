@@ -6,6 +6,8 @@ pub mod gemma4_dsp;
 pub mod qwen35_dsp;
 pub mod qwen4_moe_dsp;
 
+pub use gemma4_dsp::MtpKvSlots;
+
 pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 
 use aegon_core::format::{DATA_ALIGN, align_up};
@@ -192,7 +194,7 @@ mod tests {
     }
 
     /// Runs the real Q3_G32 kernels (GEMV and B=1..32 GEMM) against the previous kernels and the
-    /// scalar reference, with output canaries.
+    /// scalar reference, with output canaries and strict 0-bit batched vs single-row checks.
     #[test]
     fn hvx_host_q3_g32_kernels_match_reference() {
         let out = Command::new(build_hvx_host_verify())
@@ -206,6 +208,24 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q3_SELF_TEST PASS"));
+    }
+
+    /// Runs the real Q4_G32 kernels (single-row GEMV and batched B=1..8 GEMM across all dense
+    /// model shapes, odd row tails, rem_hvx=0..7, DDR + poisoned-tail VTCM, and fused batched
+    /// GLU packing) verifying strict 0-bit identity against the single-row kernel.
+    #[test]
+    fn hvx_host_q4_g32_kernels_match_single_row_bit_exact() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q4")
+            .output()
+            .expect("run hvx_host_verify --self-test-q4");
+        assert!(
+            out.status.success(),
+            "Q4 self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Q4_SELF_TEST PASS"));
     }
 
     fn run_hvx_fwht(x: &[f32], had_log2: u32) -> Vec<f32> {

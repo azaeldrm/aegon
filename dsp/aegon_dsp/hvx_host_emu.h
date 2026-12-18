@@ -470,28 +470,68 @@ static inline float hvx_reduce_qf32_scalar(HVX_Vector acc) {
 }
 
 static inline void hvx_reduce2_qf32_store(HVX_Vector a0, HVX_Vector a1, float *out0, float *out1) {
-    *out0 = hvx_reduce_qf32_scalar(a0);
-    *out1 = hvx_reduce_qf32_scalar(a1);
+    HVX_VectorPair p = Q6_W_vdeal_VVR(a1, a0, -64);
+    HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 32));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 16));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 8));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 4));
+    HVX_Vector sf = Q6_Vsf_equals_Vqf32(s);
+    union { int32_t i; float f; } o0, o1;
+    o0.i = Q6_R_vextract_VR(sf, 0);
+    o1.i = Q6_R_vextract_VR(sf, 64);
+    *out0 = o0.f;
+    *out1 = o1.f;
 }
 
 static inline void hvx_reduce4_qf32_store(
     HVX_Vector a0, HVX_Vector a1, HVX_Vector a2, HVX_Vector a3,
     float *out, uint32_t rows, uint32_t t0, uint32_t r
 ) {
-    out[(size_t)(t0 + 0u) * rows + r] = hvx_reduce_qf32_scalar(a0);
-    out[(size_t)(t0 + 1u) * rows + r] = hvx_reduce_qf32_scalar(a1);
-    out[(size_t)(t0 + 2u) * rows + r] = hvx_reduce_qf32_scalar(a2);
-    out[(size_t)(t0 + 3u) * rows + r] = hvx_reduce_qf32_scalar(a3);
+    HVX_VectorPair p0 = Q6_W_vdeal_VVR(a1, a0, -64);
+    HVX_Vector s01 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p0), Q6_V_hi_W(p0));
+    HVX_VectorPair p1 = Q6_W_vdeal_VVR(a3, a2, -64);
+    HVX_Vector s23 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p1), Q6_V_hi_W(p1));
+    HVX_VectorPair p2 = Q6_W_vdeal_VVR(s23, s01, -32);
+    HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p2), Q6_V_hi_W(p2));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 16));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 8));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 4));
+    HVX_Vector sf = Q6_Vsf_equals_Vqf32(s);
+    union { int32_t i; float f; } o0, o1, o2, o3;
+    o0.i = Q6_R_vextract_VR(sf, 0);
+    o1.i = Q6_R_vextract_VR(sf, 32);
+    o2.i = Q6_R_vextract_VR(sf, 64);
+    o3.i = Q6_R_vextract_VR(sf, 96);
+    out[(size_t)(t0 + 0u) * rows + r] = o0.f;
+    out[(size_t)(t0 + 1u) * rows + r] = o1.f;
+    out[(size_t)(t0 + 2u) * rows + r] = o2.f;
+    out[(size_t)(t0 + 3u) * rows + r] = o3.f;
 }
 
 static inline void hvx_reduce4_qf32_store_rem(
     HVX_Vector a0, HVX_Vector a1, HVX_Vector a2, HVX_Vector a3,
     float *out, uint32_t rows, uint32_t t0, uint32_t r, uint32_t rem_t
 ) {
-    out[(size_t)(t0 + 0u) * rows + r] = hvx_reduce_qf32_scalar(a0);
-    if (rem_t >= 2u) out[(size_t)(t0 + 1u) * rows + r] = hvx_reduce_qf32_scalar(a1);
-    if (rem_t >= 3u) out[(size_t)(t0 + 2u) * rows + r] = hvx_reduce_qf32_scalar(a2);
-    if (rem_t >= 4u) out[(size_t)(t0 + 3u) * rows + r] = hvx_reduce_qf32_scalar(a3);
+    HVX_VectorPair p0 = Q6_W_vdeal_VVR(a1, a0, -64);
+    HVX_Vector s01 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p0), Q6_V_hi_W(p0));
+    HVX_VectorPair p1 = Q6_W_vdeal_VVR(a3, a2, -64);
+    HVX_Vector s23 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p1), Q6_V_hi_W(p1));
+    HVX_VectorPair p2 = Q6_W_vdeal_VVR(s23, s01, -32);
+    HVX_Vector s = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p2), Q6_V_hi_W(p2));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 16));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 8));
+    s = Q6_Vqf32_vadd_Vqf32Vqf32(s, Q6_V_vror_VR(s, 4));
+    HVX_Vector sf = Q6_Vsf_equals_Vqf32(s);
+    union { int32_t i; float f; } o0, o1, o2, o3;
+    o0.i = Q6_R_vextract_VR(sf, 0);
+    o1.i = Q6_R_vextract_VR(sf, 32);
+    o2.i = Q6_R_vextract_VR(sf, 64);
+    o3.i = Q6_R_vextract_VR(sf, 96);
+    out[(size_t)(t0 + 0u) * rows + r] = o0.f;
+    if (rem_t >= 2u) out[(size_t)(t0 + 1u) * rows + r] = o1.f;
+    if (rem_t >= 3u) out[(size_t)(t0 + 2u) * rows + r] = o2.f;
+    if (rem_t >= 4u) out[(size_t)(t0 + 3u) * rows + r] = o3.f;
 }
 
 static inline HVX_Vector hvx_q2_dot16(

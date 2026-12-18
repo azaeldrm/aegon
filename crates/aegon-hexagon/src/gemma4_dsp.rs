@@ -18,7 +18,7 @@ use aegon_core::handoff::{
     VhfLayerSpec, VhfTransferView,
 };
 use aegon_core::quant::{
-    q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
+    f16_to_f32, q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -967,6 +967,193 @@ pub fn export_gemma4_kv_from_hexagon_buf(
     Ok(())
 }
 
+/// Extracted KV slots for Gemma 4's last non-shared sliding layer and last non-shared full layer,
+/// laid out as `f32` `[slot, kv_heads, head_dim]` (after k-norm + RoPE for K, and rmsnorm_noscale
+/// for V, matching `Gemma4CpuSession`'s KV cache convention).
+#[derive(Debug, Clone, Default)]
+pub struct MtpKvSlots {
+    pub sliding_k: Vec<f32>,
+    pub sliding_v: Vec<f32>,
+    pub full_k: Vec<f32>,
+    pub full_v: Vec<f32>,
+}
+
+/// Returns `(last_sliding_idx, last_full_idx)` in `layout` (the non-shared KV producer layers).
+pub fn gemma4_mtp_kv_layer_indices(
+    layout: &[HexagonKvLayerDesc],
+) -> Result<(usize, usize), String> {
+    let last_sliding = layout
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, d)| d.sliding)
+        .map(|(i, _)| i)
+        .ok_or_else(|| "gemma4 read_mtp_kv: no non-shared sliding KV layer".to_string())?;
+    let last_full = layout
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, d)| !d.sliding)
+        .map(|(i, _)| i)
+        .ok_or_else(|| "gemma4 read_mtp_kv: no non-shared full KV layer".to_string())?;
+    Ok((last_sliding, last_full))
+}
+
+fn validate_mtp_kv_range(
+    sw_desc: &HexagonKvLayerDesc,
+    fl_desc: &HexagonKvLayerDesc,
+    sliding_window: usize,
+    pos: usize,
+    from: usize,
+    to: usize,
+) -> Result<(), String> {
+    if from > to {
+        return Err(format!("gemma4 read_mtp_kv: invalid range from={from} > to={to}"));
+    }
+    if to > pos {
+        return Err(format!(
+            "gemma4 read_mtp_kv: requested end {to} exceeds current session pos {pos}"
+        ));
+    }
+    if from == to {
+        return Ok(());
+    }
+    let eff_sw = if sliding_window > 0 {
+        sliding_window.min(sw_desc.cap)
+    } else {
+        sw_desc.cap
+    };
+    let earliest_live = pos.saturating_sub(eff_sw);
+    if from < earliest_live {
+        return Err(format!(
+            "gemma4 read_mtp_kv: position {from} already evicted from sliding window (pos={pos}, sliding_window={eff_sw}, earliest_live={earliest_live})"
+        ));
+    }
+    if to > fl_desc.cap {
+        return Err(format!(
+            "gemma4 read_mtp_kv: end {to} exceeds full-layer KV capacity {}",
+            fl_desc.cap
+        ));
+    }
+    Ok(())
+}
+
+/// Unpack raw HVX `Vhf` bytes `[sw_k, sw_v, fl_k, fl_v]` (each `[slot_idx][head][hd*2B]`, as
+/// produced by DSP Method 25) into `f32` `[slot, kv_heads, head_dim]` in `out`.
+pub fn unpack_gemma4_mtp_kv_raw(
+    raw: &[u8],
+    sw_desc: &HexagonKvLayerDesc,
+    fl_desc: &HexagonKvLayerDesc,
+    n_slots: usize,
+    out: &mut MtpKvSlots,
+) -> Result<(), String> {
+    let sw_elems = n_slots * sw_desc.n_kv * sw_desc.head_dim;
+    let fl_elems = n_slots * fl_desc.n_kv * fl_desc.head_dim;
+    let sw_bytes = sw_elems * 2;
+    let fl_bytes = fl_elems * 2;
+    let need_bytes = 2 * (sw_bytes + fl_bytes);
+    if raw.len() < need_bytes {
+        return Err(format!(
+            "gemma4 read_mtp_kv: raw buffer too small ({} < {need_bytes})",
+            raw.len()
+        ));
+    }
+    out.sliding_k.resize(sw_elems, 0.0f32);
+    out.sliding_v.resize(sw_elems, 0.0f32);
+    out.full_k.resize(fl_elems, 0.0f32);
+    out.full_v.resize(fl_elems, 0.0f32);
+
+    let mut tmp_f16 = vec![0u16; sw_desc.head_dim.max(fl_desc.head_dim)];
+    let mut off = 0usize;
+
+    for (dst, n_kv, hd) in [
+        (out.sliding_k.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
+        (out.sliding_v.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
+        (out.full_k.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
+        (out.full_v.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
+    ] {
+        let row_bytes = hd * 2;
+        let row_f16 = &mut tmp_f16[..hd];
+        for s in 0..n_slots {
+            for h in 0..n_kv {
+                unpack_hvx_vhf_to_linear_f16(&raw[off..off + row_bytes], row_f16);
+                off += row_bytes;
+                let base = (s * n_kv + h) * hd;
+                for d in 0..hd {
+                    dst[base + d] = f16_to_f32(row_f16[d]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pure byte-buffer extraction of Gemma 4 MTP KV slots for positions `[from, to)` directly from
+/// a Hexagon `kv_buf` (head-major HVX `Vhf` FP16). Used by host tests and bulk/fallback reads.
+pub fn read_gemma4_mtp_kv_from_buf(
+    kv_buf: &[u8],
+    layout: &[HexagonKvLayerDesc],
+    sliding_window: usize,
+    pos: usize,
+    from: usize,
+    to: usize,
+    out: &mut MtpKvSlots,
+) -> Result<(), String> {
+    let (sw_idx, fl_idx) = gemma4_mtp_kv_layer_indices(layout)?;
+    let sw_desc = &layout[sw_idx];
+    let fl_desc = &layout[fl_idx];
+    validate_mtp_kv_range(sw_desc, fl_desc, sliding_window, pos, from, to)?;
+    let n_slots = to - from;
+    if n_slots == 0 {
+        out.sliding_k.clear();
+        out.sliding_v.clear();
+        out.full_k.clear();
+        out.full_v.clear();
+        return Ok(());
+    }
+    for desc in [sw_desc, fl_desc] {
+        let b = desc.tensor_bytes();
+        if desc.k_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
+            || desc.v_off.checked_add(b).map_or(true, |e| e > kv_buf.len())
+        {
+            return Err("gemma4 read_mtp_kv: kv_buf smaller than layer layout".into());
+        }
+    }
+
+    let sw_elems = n_slots * sw_desc.n_kv * sw_desc.head_dim;
+    let fl_elems = n_slots * fl_desc.n_kv * fl_desc.head_dim;
+    out.sliding_k.resize(sw_elems, 0.0f32);
+    out.sliding_v.resize(sw_elems, 0.0f32);
+    out.full_k.resize(fl_elems, 0.0f32);
+    out.full_v.resize(fl_elems, 0.0f32);
+
+    let mut tmp_f16 = vec![0u16; sw_desc.head_dim.max(fl_desc.head_dim)];
+    let mut extract_layer = |desc: &HexagonKvLayerDesc, is_v: bool, dst: &mut [f32]| {
+        let base_off = if is_v { desc.v_off } else { desc.k_off };
+        let hd = desc.head_dim;
+        let row_bytes = hd * 2;
+        let head_bytes = desc.cap * row_bytes;
+        let row_f16 = &mut tmp_f16[..hd];
+        for s in 0..n_slots {
+            let p = from + s;
+            let phys = if desc.sliding { p % desc.cap } else { p };
+            for h in 0..desc.n_kv {
+                let src_off = base_off + h * head_bytes + phys * row_bytes;
+                unpack_hvx_vhf_to_linear_f16(&kv_buf[src_off..src_off + row_bytes], row_f16);
+                let dst_base = (s * desc.n_kv + h) * hd;
+                for d in 0..hd {
+                    dst[dst_base + d] = f16_to_f32(row_f16[d]);
+                }
+            }
+        }
+    };
+    extract_layer(sw_desc, false, &mut out.sliding_k);
+    extract_layer(sw_desc, true, &mut out.sliding_v);
+    extract_layer(fl_desc, false, &mut out.full_k);
+    extract_layer(fl_desc, true, &mut out.full_v);
+    Ok(())
+}
+
 unsafe impl Send for Gemma4HexagonModel {}
 unsafe impl Sync for Gemma4HexagonModel {}
 
@@ -1550,6 +1737,7 @@ pub struct Gemma4HexagonSession {
     verify_ple_all: Vec<f32>,
     verify_aux: Vec<f32>,
     logits_batch: Vec<f32>,
+    mtp_kv_raw: Vec<u8>,
     last_handoff_phases: HandoffPhaseTimings,
     pub logits: Vec<f32>,
 }
@@ -1601,11 +1789,12 @@ impl Gemma4HexagonSession {
             act_sum: vec![0i32; hs / 32],
             verify_h_in: Vec::new(),
             verify_h_out: Vec::new(),
-            verify_norm: Vec::new(),
+            verify_norm: vec![0.0f32; 4 * hs],
             verify_ple_tok: Vec::new(),
             verify_ple_all: Vec::new(),
             verify_aux: Vec::new(),
             logits_batch: Vec::new(),
+            mtp_kv_raw: Vec::new(),
             last_handoff_phases: HandoffPhaseTimings::default(),
             logits: vec![0.0f32; cfg.vocab_size],
             model,
@@ -1614,6 +1803,108 @@ impl Gemma4HexagonSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.verify_norm.fill(0.0);
+    }
+
+    /// Final hidden state AFTER the target's final RMSNorm, length `hidden_size`, for row `row`
+    /// of the last `forward_verify_batch` / `forward_verify_batch_greedy`, or row `0` after
+    /// `forward_token(..., true)` or the end of `prefill_tokens`.
+    #[inline]
+    pub fn verify_hidden(&self, row: usize) -> &[f32] {
+        let hs = self.model.cfg.hidden_size;
+        &self.verify_norm[row * hs..(row + 1) * hs]
+    }
+
+    /// Read K and V of the last non-shared sliding layer and the last non-shared full layer for
+    /// positions `[from, to)`, laid out as `f32` `[slot, kv_heads, head_dim]` (matching
+    /// `Gemma4CpuSession`). Returns an error for positions already evicted from the sliding window.
+    pub fn read_mtp_kv(
+        &mut self,
+        from: usize,
+        to: usize,
+        out: &mut MtpKvSlots,
+    ) -> Result<(), String> {
+        let (sw_idx, fl_idx) = gemma4_mtp_kv_layer_indices(&self.model.kv_layout)?;
+        let sw_desc = self.model.kv_layout[sw_idx];
+        let fl_desc = self.model.kv_layout[fl_idx];
+        let sliding_window = self.model.cfg.sliding_window;
+        validate_mtp_kv_range(&sw_desc, &fl_desc, sliding_window, self.pos, from, to)?;
+
+        let n_slots = to - from;
+        if n_slots == 0 {
+            out.sliding_k.clear();
+            out.sliding_v.clear();
+            out.full_k.clear();
+            out.full_v.clear();
+            return Ok(());
+        }
+
+        // Fast path: DSP Method 25 copies only the requested slots directly from L2-hot kv_dsp_va
+        // (6-24 KB for 1-4 slots -> < 0.15 ms, avoiding a full 100+ MB KV cache flush).
+        if self.kv_dsp_va != 0 && n_slots <= 256 {
+            let sw_bytes = n_slots * sw_desc.n_kv * sw_desc.head_dim * 2;
+            let fl_bytes = n_slots * fl_desc.n_kv * fl_desc.head_dim * 2;
+            let need_bytes = 2 * (sw_bytes + fl_bytes);
+            if self.mtp_kv_raw.len() < need_bytes {
+                self.mtp_kv_raw.resize(need_bytes, 0u8);
+            }
+            let params = [
+                self.kv_dsp_va as u32,
+                sw_desc.k_off as u32,
+                sw_desc.v_off as u32,
+                sw_desc.n_kv as u32,
+                sw_desc.head_dim as u32,
+                sw_desc.cap as u32,
+                fl_desc.k_off as u32,
+                fl_desc.v_off as u32,
+                fl_desc.n_kv as u32,
+                fl_desc.head_dim as u32,
+                fl_desc.cap as u32,
+                from as u32,
+                to as u32,
+                (from % sw_desc.cap) as u32,
+            ];
+            let mut args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: params.as_ptr() as *mut c_void,
+                        n_len: std::mem::size_of_val(&params),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.mtp_kv_raw.as_mut_ptr().cast(),
+                        n_len: need_bytes,
+                    },
+                },
+            ];
+            self.model.rpc.invoke(self.model.dsp_handle, 25, 1, 1, &mut args)?;
+            return unpack_gemma4_mtp_kv_raw(
+                &self.mtp_kv_raw[..need_bytes],
+                &sw_desc,
+                &fl_desc,
+                n_slots,
+                out,
+            );
+        }
+
+        // Bulk or non-static-VA fallback: flush kv_ptr if statically mapped and unpack directly.
+        if self.kv_dsp_va != 0 {
+            let mut sync_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
+            }];
+            self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
+        }
+        let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
+        read_gemma4_mtp_kv_from_buf(
+            kv_slice,
+            &self.model.kv_layout,
+            sliding_window,
+            self.pos,
+            from,
+            to,
+            out,
+        )
     }
 
     /// Returns whether speculative verification of `batch_len` (1..=4) tokens can roll back cleanly in O(1)
@@ -1632,13 +1923,8 @@ impl Gemma4HexagonSession {
     }
 
     /// Batched speculative verification for Gemma 4 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
-    /// Evaluates ALL slabs (including KV-shared layers) via Method 13 + batched `ple_model_proj` & `lm_head`
-    /// via Method 10, reading every Q4 weight row from LPDDR5X EXACTLY ONCE across all `B` tokens.
-    pub fn forward_verify_batch(
-        &mut self,
-        tokens: &[u32],
-        out_logits: &mut Vec<Vec<f32>>,
-    ) -> Result<(), String> {
+    /// Shared internal raw-logit verify batch execution (populates `self.logits_batch[0..b * vocab]`).
+    fn forward_verify_batch_raw(&mut self, tokens: &[u32]) -> Result<(), String> {
         let b = tokens.len();
         if b < 1 || b > 4 {
             return Err("Gemma4 forward_verify_batch expects 1..=4 tokens".into());
@@ -1843,6 +2129,22 @@ impl Gemma4HexagonSession {
             }
         }
 
+        self.pos += b;
+        Ok(())
+    }
+
+    /// Evaluates ALL slabs (including KV-shared layers) via Method 13 + batched `ple_model_proj` & `lm_head`
+    /// via Method 10, reading every weight row from LPDDR5X EXACTLY ONCE across all `B` tokens.
+    pub fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        self.forward_verify_batch_raw(tokens)?;
+        let b = tokens.len();
+        let vocab = self.model.cfg.vocab_size;
+        let cap = self.model.cfg.final_logit_softcapping;
+
         if out_logits.len() < b {
             out_logits.resize_with(b, || vec![0.0f32; vocab]);
         }
@@ -1851,26 +2153,34 @@ impl Gemma4HexagonSession {
                 out_logits[t].resize(vocab, 0.0f32);
             }
             out_logits[t].copy_from_slice(&self.logits_batch[t * vocab..(t + 1) * vocab]);
-            if cfg.final_logit_softcapping > 0.0 {
-                let cap = cfg.final_logit_softcapping;
+            if cap > 0.0 {
                 let inv_cap = 1.0 / cap;
                 for v in &mut out_logits[t] {
-                    let x = *v * inv_cap;
-                    let th = if x >= 4.97 {
-                        1.0
-                    } else if x <= -4.97 {
-                        -1.0
-                    } else {
-                        let x2 = x * x;
-                        x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))
-                            / (135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0)))
-                    };
-                    *v = cap * th;
+                    *v = softcap_logit(*v, cap, inv_cap);
                 }
             }
         }
+        Ok(())
+    }
 
-        self.pos += b;
+    /// Additive greedy-verify batch API: executes the exact same DSP verify pass as
+    /// `forward_verify_batch`, skips the `B * vocab` logit copy and full-vocab softcap loop,
+    /// and writes the provably exact greedy argmax token IDs into `out_tokens` (length `tokens.len()`).
+    pub fn forward_verify_batch_greedy(
+        &mut self,
+        tokens: &[u32],
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        self.forward_verify_batch_raw(tokens)?;
+        let b = tokens.len();
+        let vocab = self.model.cfg.vocab_size;
+        let cap = self.model.cfg.final_logit_softcapping;
+        out_tokens.clear();
+        out_tokens.reserve(b);
+        for t in 0..b {
+            let row = &self.logits_batch[t * vocab..(t + 1) * vocab];
+            out_tokens.push(argmax_softcap_exact(row, cap));
+        }
         Ok(())
     }
 
@@ -2121,6 +2431,7 @@ impl Gemma4HexagonSession {
 
                 // Final RMSNorm + tied LM head + logit softcapping
                 rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+                self.verify_norm[..hs].copy_from_slice(&self.norm_buf);
                 if model.lm_head_dsp_va != 0 {
                     model.invoke_dsp_mat(
                         model.lm_head_dsp_va,
@@ -2347,6 +2658,7 @@ impl Gemma4HexagonSession {
         let t_lm0 = std::time::Instant::now();
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            self.verify_norm[..hs].copy_from_slice(&self.norm_buf);
             if model.lm_head_dsp_va != 0 {
                 model.invoke_dsp_mat(
                     model.lm_head_dsp_va,
@@ -2572,5 +2884,182 @@ impl Drop for Gemma4HexagonSession {
             self.model.rpc.unmap_static(self.kv_dsp_va, self.kv_size);
         }
         self.model.rpc.free_rpcmem(self.kv_ptr);
+    }
+}
+
+/// Exact Padé [7/6] logit softcapping used by Gemma 4 decode and verify paths.
+#[inline]
+pub(crate) fn softcap_logit(v: f32, cap: f32, inv_cap: f32) -> f32 {
+    let x = v * inv_cap;
+    let th = if x >= 4.97 {
+        1.0
+    } else if x <= -4.97 {
+        -1.0
+    } else {
+        let x2 = x * x;
+        x * (135135.0 + x2 * (17325.0 + x2 * (378.0 + x2)))
+            / (135135.0 + x2 * (62370.0 + x2 * (3150.0 + x2 * 28.0)))
+    };
+    cap * th
+}
+
+/// First-wins raw argmax (`v > best_val`, matching standard greedy decoding).
+#[inline]
+pub(crate) fn argmax_raw(logits: &[f32]) -> u32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u32
+}
+
+/// Provably exact greedy argmax under `softcap_logit(v, cap, 1/cap)` in O(1) softcap calls
+/// on the fast path, with an exact zero-copy fallback whenever saturation ties, near-ties
+/// within the IEEE-754 Padé [7/6] rounding non-monotonicity envelope, or non-finite values occur.
+///
+/// Proof of exactness:
+/// Exhaustive sweep over all IEEE-754 `f32` values in `[-5.0, 5.0]` shows the Padé [7/6]
+/// rational approximation `th(x)` has:
+/// - `th(x) == -1.0` for `x <= -4.97`, `th(x) == 1.0` for `x >= 4.97`, `th(x) <= 1.0` everywhere;
+/// - maximum downward rounding drop `max_{x1 < x2} (th(x1) - th(x2)) = 5.36441803e-7 < 1e-6`.
+/// Including final `cap * th` rounding (`<= 2 * f32::EPSILON * cap`), for any finite `v1 <= v2`:
+///   `softcap(v1) <= softcap(v2) + 2e-6 * cap`.
+/// Let `best_i` be the first index achieving `best_raw = max(logits)`, and `second_strict` be
+/// `max { v in logits : v < best_raw }`. If all values are finite and either `second_strict == -inf`
+/// (all entries equal) or `softcap(second_strict) + 1e-5 * cap < softcap(best_raw)`, then every
+/// index with `v < best_raw` has `softcap(v) < softcap(best_raw)` strictly, and every index with
+/// `v == best_raw` occurs at `k >= best_i` with `softcap(v) == softcap(best_raw)` so first-wins
+/// preserves `best_i`. Otherwise we run the exact zero-copy softcap scan.
+pub(crate) fn argmax_softcap_exact(logits: &[f32], cap: f32) -> u32 {
+    if logits.is_empty() {
+        return 0;
+    }
+    if cap <= 0.0 {
+        return argmax_raw(logits);
+    }
+    let inv_cap = 1.0 / cap;
+    let mut best_i = 0usize;
+    let mut best_raw = f32::NEG_INFINITY;
+    let mut second_strict = f32::NEG_INFINITY;
+    let mut has_non_finite = false;
+
+    for (i, &v) in logits.iter().enumerate() {
+        if !v.is_finite() {
+            has_non_finite = true;
+            continue;
+        }
+        if v > best_raw {
+            second_strict = best_raw;
+            best_raw = v;
+            best_i = i;
+        } else if v < best_raw && v > second_strict {
+            second_strict = v;
+        }
+    }
+
+    if !has_non_finite && best_raw > f32::NEG_INFINITY {
+        if second_strict == f32::NEG_INFINITY {
+            return best_i as u32;
+        }
+        let sc_best = softcap_logit(best_raw, cap, inv_cap);
+        let sc_second = softcap_logit(second_strict, cap, inv_cap);
+        if sc_second + 1e-5 * cap < sc_best {
+            return best_i as u32;
+        }
+    }
+
+    // Exact zero-copy fallback (saturation tie, near-tie near Padé rounding drop, or NaN/Inf).
+    let mut exact_i = 0usize;
+    let mut exact_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        let sv = softcap_logit(v, cap, inv_cap);
+        if sv > exact_v {
+            exact_v = sv;
+            exact_i = i;
+        }
+    }
+    exact_i as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_argmax_softcap(logits: &[f32], cap: f32) -> u32 {
+        let inv_cap = if cap > 0.0 { 1.0 / cap } else { 0.0 };
+        let mut best_i = 0usize;
+        let mut best_v = f32::NEG_INFINITY;
+        for (i, &v) in logits.iter().enumerate() {
+            let sv = if cap > 0.0 {
+                softcap_logit(v, cap, inv_cap)
+            } else {
+                v
+            };
+            if sv > best_v {
+                best_v = sv;
+                best_i = i;
+            }
+        }
+        best_i as u32
+    }
+
+    #[test]
+    fn argmax_softcap_exact_matches_naive_on_all_edge_cases() {
+        let cap = 30.0f32;
+        let inv_cap = 1.0 / cap;
+
+        // 1. Normal separated logits (fast path: 2 softcap evals)
+        let normal = vec![-10.0, 2.5, 14.2, 14.1, -0.5, 8.0];
+        assert_eq!(argmax_softcap_exact(&normal, cap), naive_argmax_softcap(&normal, cap));
+        assert_eq!(argmax_softcap_exact(&normal, 0.0), naive_argmax_softcap(&normal, 0.0));
+
+        // 2. Positive saturation tie: earlier smaller raw value (>= 4.97 * cap) MUST win!
+        let sat_tie = vec![10.0, 150.0, 200.0, 500.0];
+        assert_eq!(argmax_softcap_exact(&sat_tie, cap), 1);
+        assert_eq!(argmax_softcap_exact(&sat_tie, cap), naive_argmax_softcap(&sat_tie, cap));
+
+        // 3. Negative saturation: all elements <= -4.97 * cap (index 0 must win)
+        let neg_sat = vec![-200.0, -160.0, -150.0];
+        assert_eq!(argmax_softcap_exact(&neg_sat, cap), 0);
+        assert_eq!(argmax_softcap_exact(&neg_sat, cap), naive_argmax_softcap(&neg_sat, cap));
+
+        // 4. Exact raw tie below saturation: first-wins
+        let raw_tie = vec![-1.0, 12.0, 5.0, 12.0];
+        assert_eq!(argmax_softcap_exact(&raw_tie, cap), 1);
+        assert_eq!(argmax_softcap_exact(&raw_tie, cap), naive_argmax_softcap(&raw_tie, cap));
+
+        // 5. All equal finite values
+        let all_eq = vec![3.25; 16];
+        assert_eq!(argmax_softcap_exact(&all_eq, cap), 0);
+        assert_eq!(argmax_softcap_exact(&all_eq, cap), naive_argmax_softcap(&all_eq, cap));
+
+        // 6. IEEE-754 Padé [7/6] non-monotonicity inversion point:
+        //    x1 = -4.48534966 < x2 = -4.48533583, yet softcap(v1) > softcap(v2)!
+        let v1 = -4.48534966f32 * cap;
+        let v2 = -4.48533583f32 * cap;
+        assert!(v1 < v2);
+        assert!(softcap_logit(v1, cap, inv_cap) > softcap_logit(v2, cap, inv_cap));
+        let pade_inv = vec![-200.0, v2, v1];
+        assert_eq!(
+            argmax_softcap_exact(&pade_inv, cap),
+            naive_argmax_softcap(&pade_inv, cap),
+            "must trigger exact fallback on Padé f32 rounding inversion"
+        );
+        assert_eq!(argmax_softcap_exact(&pade_inv, cap), 2);
+
+        // 7. NaN and +/-Infinity handling
+        let with_nan = vec![f32::NAN, -5.0, 3.0, f32::NAN];
+        assert_eq!(argmax_softcap_exact(&with_nan, cap), naive_argmax_softcap(&with_nan, cap));
+        let with_inf = vec![150.0, f32::INFINITY, 300.0];
+        assert_eq!(argmax_softcap_exact(&with_inf, cap), naive_argmax_softcap(&with_inf, cap));
+        let all_nan = vec![f32::NAN, f32::NAN];
+        assert_eq!(argmax_softcap_exact(&all_nan, cap), naive_argmax_softcap(&all_nan, cap));
+
+        // 8. Empty slice
+        assert_eq!(argmax_softcap_exact(&[], cap), 0);
     }
 }

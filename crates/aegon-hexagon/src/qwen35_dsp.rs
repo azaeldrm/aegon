@@ -1411,6 +1411,9 @@ pub struct Qwen35HexagonSession {
     verify_aux: Vec<f32>,
     logits_batch: Vec<f32>,
     logits_valid: bool,
+    prefill_hidden_window: usize,
+    prefill_hidden_first_pos: usize,
+    prefill_hidden_buf: Vec<f32>,
     last_handoff_phases: HandoffPhaseTimings,
     pub logits: Vec<f32>,
 }
@@ -1463,10 +1466,13 @@ impl Qwen35HexagonSession {
             act_sum: vec![0i32; hs / 32],
             verify_h_in: Vec::new(),
             verify_h_out: Vec::new(),
-            verify_norm: Vec::new(),
+            verify_norm: vec![0.0f32; 4 * hs],
             verify_aux: Vec::new(),
             logits_batch: Vec::new(),
             logits_valid: false,
+            prefill_hidden_window: 0,
+            prefill_hidden_first_pos: 0,
+            prefill_hidden_buf: Vec::new(),
             last_handoff_phases: HandoffPhaseTimings::default(),
             logits: vec![0.0f32; cfg.vocab_size],
             model,
@@ -1478,11 +1484,41 @@ impl Qwen35HexagonSession {
         self.verify_pending_batch = 0;
         self.logits_valid = false;
         self.logits.fill(0.0);
+        self.verify_norm.fill(0.0);
+        self.prefill_hidden_first_pos = 0;
+        self.prefill_hidden_buf.clear();
         unsafe { std::ptr::write_bytes(self.state_ptr, 0, self.state_size) };
         let mut sync_args = [RemoteArg {
             buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
         }];
         let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
+    }
+
+    /// Final hidden state AFTER the target's final RMSNorm, length `hidden_size`, for row `row`
+    /// of the last `forward_verify_batch` / `forward_verify_batch_greedy`, or row `0` after
+    /// `forward_token` or the end of `prefill_tokens`.
+    #[inline]
+    pub fn verify_hidden(&self, row: usize) -> &[f32] {
+        let hs = self.model.cfg.hidden_size;
+        &self.verify_norm[row * hs..(row + 1) * hs]
+    }
+
+    /// Configure how many trailing post-final-norm hidden states `prefill_tokens` retains
+    /// (`0` = disabled, default, zero cost).
+    #[inline]
+    pub fn set_prefill_hidden_window(&mut self, n: usize) {
+        self.prefill_hidden_window = n;
+        if n == 0 {
+            self.prefill_hidden_buf.clear();
+            self.prefill_hidden_first_pos = 0;
+        }
+    }
+
+    /// Post-final-norm hidden states for up to the last `n` tokens of the last `prefill_tokens`
+    /// call: returns `(first_pos, flat_slice)` where `flat_slice.len() == count * hidden_size`.
+    #[inline]
+    pub fn prefill_hidden(&self) -> (usize, &[f32]) {
+        (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
     }
 
     #[inline]
@@ -1538,14 +1574,8 @@ impl Qwen35HexagonSession {
         Ok(())
     }
 
-    /// Batched speculative verification for Qwen3.5 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
-    /// Captures per-step DeltaNet snapshots (`t = 0..B-2`) inside Method 12 while L2-hot so `commit_verify`
-    /// restores state in `< 0.8 ms` on 4 HVX threads (Method 18) with ZERO layer replay!
-    pub fn forward_verify_batch(
-        &mut self,
-        tokens: &[u32],
-        out_logits: &mut Vec<Vec<f32>>,
-    ) -> Result<(), String> {
+    /// Shared internal raw-logit verify batch execution (populates `self.logits_batch[0..b * vocab]`).
+    fn forward_verify_batch_raw(&mut self, tokens: &[u32]) -> Result<(), String> {
         let b = tokens.len();
         if b < 1 || b > 4 {
             return Err("Qwen35 forward_verify_batch expects 1..=4 tokens".into());
@@ -1675,6 +1705,24 @@ impl Qwen35HexagonSession {
             }
         }
 
+        self.pos += b;
+        self.verify_pending_batch = b;
+        self.logits_valid = false;
+        Ok(())
+    }
+
+    /// Batched speculative verification for Qwen3.5 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
+    /// Captures per-step DeltaNet snapshots (`t = 0..B-2`) inside Method 12 while L2-hot so `commit_verify`
+    /// restores state in `< 0.8 ms` on 4 HVX threads (Method 18) with ZERO layer replay!
+    pub fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        self.forward_verify_batch_raw(tokens)?;
+        let b = tokens.len();
+        let vocab = self.model.cfg.vocab_size;
+
         if out_logits.len() < b {
             out_logits.resize_with(b, || vec![0.0f32; vocab]);
         }
@@ -1684,10 +1732,26 @@ impl Qwen35HexagonSession {
             }
             out_logits[t].copy_from_slice(&self.logits_batch[t * vocab..(t + 1) * vocab]);
         }
+        Ok(())
+    }
 
-        self.pos += b;
-        self.verify_pending_batch = b;
-        self.logits_valid = false;
+    /// Additive greedy-verify batch API: executes the exact same DSP verify pass as
+    /// `forward_verify_batch`, skips the `B * vocab` logit copy, and writes exact
+    /// first-wins greedy argmax token IDs into `out_tokens` (length `tokens.len()`).
+    pub fn forward_verify_batch_greedy(
+        &mut self,
+        tokens: &[u32],
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        self.forward_verify_batch_raw(tokens)?;
+        let b = tokens.len();
+        let vocab = self.model.cfg.vocab_size;
+        out_tokens.clear();
+        out_tokens.reserve(b);
+        for t in 0..b {
+            let row = &self.logits_batch[t * vocab..(t + 1) * vocab];
+            out_tokens.push(crate::gemma4_dsp::argmax_raw(row));
+        }
         Ok(())
     }
 
@@ -1750,15 +1814,35 @@ impl Qwen35HexagonSession {
     /// Batched 4-HVX INT8 `vrmpybusv` prefill (`B = 8` tokens per slab pass via DSP Method 12).
     /// Streams every Q4 weight matrix from LPDDR5X ONCE per 8 prompt tokens!
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let window = self.prefill_hidden_window;
+        let start_pos = self.pos;
         if tokens.len() <= 1 {
             for (i, &tok) in tokens.iter().enumerate() {
                 self.forward_token(tok, i + 1 == tokens.len())?;
+            }
+            if window > 0 && tokens.len() == 1 {
+                let hs = self.model.cfg.hidden_size;
+                self.prefill_hidden_first_pos = start_pos;
+                self.prefill_hidden_buf.resize(hs, 0.0f32);
+                self.prefill_hidden_buf.copy_from_slice(&self.verify_norm[..hs]);
+            } else {
+                self.prefill_hidden_first_pos = self.pos;
+                self.prefill_hidden_buf.clear();
             }
             return Ok(());
         }
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
+        let keep_count = if window > 0 { tokens.len().min(window) } else { 0 };
+        let keep_start = tokens.len() - keep_count;
+        if keep_count > 0 {
+            self.prefill_hidden_first_pos = start_pos + keep_start;
+            self.prefill_hidden_buf.resize(keep_count * hs, 0.0f32);
+        } else {
+            self.prefill_hidden_first_pos = 0;
+            self.prefill_hidden_buf.clear();
+        }
         let prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1850,13 +1934,32 @@ impl Qwen35HexagonSession {
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
             }
 
+            if keep_count > 0 && offset + b > keep_start {
+                let t0 = keep_start.saturating_sub(offset);
+                for t in t0..b {
+                    let dst_slot = (offset + t) - keep_start;
+                    rmsnorm(
+                        &h_in_b[t * hs..(t + 1) * hs],
+                        &model.final_norm,
+                        cfg.rms_norm_eps,
+                        &mut self.prefill_hidden_buf[dst_slot * hs..(dst_slot + 1) * hs],
+                    );
+                }
+            }
+
             self.pos += b;
             self.verify_pending_batch = 0;
             offset += b;
 
             if is_final {
                 self.h.copy_from_slice(&h_in_b[(b - 1) * hs..b * hs]);
-                rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+                if keep_count > 0 {
+                    let last_off = (keep_count - 1) * hs;
+                    self.norm_buf.copy_from_slice(&self.prefill_hidden_buf[last_off..last_off + hs]);
+                } else {
+                    rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+                }
+                self.verify_norm[..hs].copy_from_slice(&self.norm_buf);
                 if model.lm_head_dsp_va != 0 {
                     model.invoke_dsp_mat(
                         model.lm_head_dsp_va,
@@ -1985,8 +2088,9 @@ impl Qwen35HexagonSession {
         };
 
         let t_lm0 = std::time::Instant::now();
+        rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+        self.verify_norm[..hs].copy_from_slice(&self.norm_buf);
         if compute_logits {
-            rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
             if model.lm_head_dsp_va != 0 {
                 model.invoke_dsp_mat(
                     model.lm_head_dsp_va,
