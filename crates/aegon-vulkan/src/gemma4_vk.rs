@@ -305,7 +305,7 @@ impl Drop for Gemma4VulkanModel {
     }
 }
 
-const VMAX: usize = 4;
+const VMAX: usize = 8;
 
 enum Gemma4OutMode<'a> {
     NoLogits,
@@ -713,13 +713,13 @@ impl Gemma4VulkanSession {
         Ok(())
     }
 
-    /// Unified bit-exact Gemma 4 forward pass for `tokens.len() in 1..=4`.
-    /// Both plain decode (`B=1`) and speculative verify (`B=1..4`) execute the exact same shaders,
+    /// Unified bit-exact Gemma 4 forward pass for `tokens.len() in 1..=8`.
+    /// Both plain decode (`B=1`) and speculative verify (`B=1..8`) execute the exact same shaders,
     /// fusion schedule, and GPU softcapping/argmax so every verified row is bit-identical to plain decode!
     fn run_forward_batch(&mut self, tokens: &[u32], out_mode: Gemma4OutMode<'_>) -> Result<(), String> {
         let b = tokens.len();
         if b == 0 || b > VMAX {
-            return Err("Gemma4 forward batch expects 1..=4 tokens".into());
+            return Err("Gemma4 forward batch expects 1..=8 tokens".into());
         }
         let mut rows = [PrefillRow::Token(0); VMAX];
         for (row, &tok) in rows.iter_mut().zip(tokens) {
@@ -1748,21 +1748,21 @@ impl Gemma4VulkanSession {
         self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
     }
 
-    /// Returns whether speculative verification of `batch_len` tokens can roll back cleanly in O(1)
-    /// without overwriting live sliding-window KV slots.
+    /// Returns whether speculative verification of `batch_len` tokens (`1..=8`) can roll back cleanly
+    /// in O(1) without overwriting live sliding-window KV slots.
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         let sw = self.model.cfg.sliding_window;
-        if batch_len < 1 || batch_len > 4 || self.pos + batch_len > self.max_ctx {
+        if batch_len < 1 || batch_len > VMAX || self.pos + batch_len > self.max_ctx {
             return false;
         }
         // A batch may wrap around the KV ring as long as it only overwrites positions that have
         // already left the sliding window, so rejected tokens never destroy live entries.
-        let cap = (sw + PREFILL_BATCH).min(self.max_ctx);
+        let cap = (sw + PREFILL_BATCH).min(self.model.max_ctx);
         sw == 0 || self.pos + batch_len <= cap || cap >= sw + batch_len
     }
 
-    /// Batched speculative verification for Gemma 4 (`1 <= tokens.len() <= 4`) in ONE Vulkan submission,
+    /// Batched speculative verification for Gemma 4 (`1 <= tokens.len() <= 8`) in ONE Vulkan submission,
     /// returning full GPU-softcapped FP32 logits bit-identical to `forward_token` (for sampled `temp > 0`).
     pub fn forward_verify_batch(
         &mut self,
@@ -1772,7 +1772,7 @@ impl Gemma4VulkanSession {
         self.run_forward_batch(tokens, Gemma4OutMode::FullLogitsBatch(out_logits))
     }
 
-    /// Batched greedy speculative verification (`1 <= tokens.len() <= 4`): runs the exact same forward
+    /// Batched greedy speculative verification (`1 <= tokens.len() <= 8`): runs the exact same forward
     /// pass + 2-stage GPU softcap & argmax (first-index-wins), reading back only `B` u32 token IDs!
     pub fn forward_verify_argmax(
         &mut self,

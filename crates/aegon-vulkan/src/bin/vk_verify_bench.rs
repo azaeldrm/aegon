@@ -2,7 +2,7 @@
 //!
 //! Needs no model files: builds synthetic Q3_G32 and Q4_G32 matrices matching the real shapes
 //! of Qwen3.5-2B, Qwen3.5-4B, Gemma 4 E2B, and Gemma 4 E4B (plain and GLU), measures GPU
-//! timestamps for B=1..4 across all candidate kernels, checks bit-exactness vs each candidate's
+//! timestamps for B=1..8 across all candidate kernels, checks bit-exactness vs each candidate's
 //! own B=1, checks numeric error vs an independent CPU f32 reference, prints
 //! `VK_KHR_pipeline_executable_properties` statistics when offered, and interleaves bursts with
 //! cool-down rests + `/sys/class/kgsl/kgsl-3d0/max_gpuclk` telemetry for Adreno thermal control.
@@ -14,6 +14,8 @@ use aegon_core::quant::{
 };
 use aegon_vulkan::vk::{MatKind, MatSlice, VerifyCandidatePipelines, VerifyKernel, VkBuf, VkContext};
 use std::time::{Duration, Instant};
+
+const MAX_B: usize = 8;
 
 struct Rng(u64);
 impl Rng {
@@ -333,8 +335,8 @@ fn print_pipeline_stats(vk: &VkContext, cands: &[VerifyCandidatePipelines]) {
             ("Q4_plain", &c.q4_gemm),
             ("Q4_glu  ", &c.q4_glu),
         ] {
-            for b in 1..=4usize {
-                match vk.pipeline_stats(&arr[b]) {
+            for (b_idx, b_label) in [(1usize, "B=1"), (2, "B=2"), (3, "B=3"), (4, "B=4"), (0, "B=5..8")] {
+                match vk.pipeline_stats(&arr[b_idx]) {
                     Ok(reps) if !reps.is_empty() => {
                         for rep in &reps {
                             let kv: Vec<String> = rep
@@ -342,11 +344,11 @@ fn print_pipeline_stats(vk: &VkContext, cands: &[VerifyCandidatePipelines]) {
                                 .iter()
                                 .map(|s| format!("{}={}", s.name, s.value))
                                 .collect();
-                            println!("    {label} B={b} (sg={}): {}", rep.subgroup_size, kv.join(", "));
+                            println!("    {label} {b_label} (sg={}): {}", rep.subgroup_size, kv.join(", "));
                         }
                     }
-                    Ok(_) => println!("    {label} B={b}: (no executables reported)"),
-                    Err(e) => println!("    {label} B={b}: err={e}"),
+                    Ok(_) => println!("    {label} {b_label}: (no executables reported)"),
+                    Err(e) => println!("    {label} {b_label}: err={e}"),
                 }
             }
         }
@@ -408,15 +410,16 @@ fn main() {
 
     // Accumulators for weighted summary per quant family (Q3 and Q4)
     // Index 0 = Q3, 1 = Q4
-    let mut sum_ms = vec![[[0.0f64; 4]; 2]; n_cands];
-    let mut sum_rel_cur = vec![[[0.0f64; 4]; 2]; n_cands];
+    let mut sum_ms = vec![[[0.0f64; MAX_B]; 2]; n_cands];
+    let mut sum_rel_cur = vec![[[0.0f64; MAX_B]; 2]; n_cands];
     let mut sum_w = [0.0f64; 2];
     let mut total_bad_bits = vec![0usize; n_cands];
     let mut worst_cpu_err = vec![0.0f32; n_cands];
 
     let mut rng = Rng(0xA360_7F4A_7C15_9E37);
+    let cpu_check_b = if quick { 2 } else { MAX_B };
 
-    println!("\n=== Interleaved Burst Benchmarks (GPU timestamps, ms) ===");
+    println!("\n=== Interleaved Burst Benchmarks (B=1..{MAX_B}, GPU timestamps, ms) ===");
     for (s_idx, shape) in SHAPES.iter().enumerate() {
         if quick && s_idx != 0 && s_idx != 1 && s_idx != 7 && s_idx != 8 {
             continue;
@@ -438,12 +441,12 @@ fn main() {
         slab_bytes.resize(slab_aligned, 0);
         let slab_buf = vk.upload_device_buffer(&slab_bytes).expect("upload slab");
 
-        let x_data: Vec<f32> = (0..(4 * cols)).map(|_| rng.f32(1.5)).collect();
-        let x_buf = vk.alloc_buffer(4 * cols * 4, true).expect("alloc x");
+        let x_data: Vec<f32> = (0..(MAX_B * cols)).map(|_| rng.f32(1.5)).collect();
+        let x_buf = vk.alloc_buffer(MAX_B * cols * 4, true).expect("alloc x");
         unsafe { std::ptr::copy_nonoverlapping(x_data.as_ptr(), x_buf.mapped as *mut f32, x_data.len()) };
-        let y_buf = vk.alloc_buffer(4 * rows * 4, true).expect("alloc y");
+        let y_buf = vk.alloc_buffer(MAX_B * rows * 4, true).expect("alloc y");
 
-        let y_cpu = cpu_ref(&slab_bytes, &m1, m2.as_ref(), &x_data, 4, shape.glu_mode);
+        let y_cpu = cpu_ref(&slab_bytes, &m1, m2.as_ref(), &x_data, cpu_check_b, shape.glu_mode);
 
         let clk_pre = read_kgsl_clk();
         println!(
@@ -456,13 +459,13 @@ fn main() {
             clk_pre
         );
 
-        // 1. Correctness pass: for each candidate, compute B=1 for each token t=0..4,
-        //    then check B=2,3,4 bit-exact vs that candidate's B=1 AND numeric error vs CPU ref.
+        // 1. Correctness pass: for each candidate, compute B=1 for each token t=0..MAX_B,
+        //    then check B=2..MAX_B bit-exact vs that candidate's B=1 AND numeric error vs CPU ref.
         let mut cand_bits = vec![0usize; n_cands];
         let mut cand_err = vec![0.0f32; n_cands];
         for (ci, cand) in cands.iter().enumerate() {
-            let mut b1_ref = vec![0.0f32; 4 * rows];
-            for t in 0..4usize {
+            let mut b1_ref = vec![0.0f32; MAX_B * rows];
+            for t in 0..MAX_B {
                 vk.begin_batch().unwrap();
                 run_one(
                     &vk,
@@ -483,9 +486,9 @@ fn main() {
                 let got = read_f32(&y_buf, rows);
                 b1_ref[t * rows..(t + 1) * rows].copy_from_slice(&got);
             }
-            cand_err[ci] = rel_err(&y_cpu, &b1_ref);
+            cand_err[ci] = rel_err(&y_cpu, &b1_ref[..cpu_check_b * rows]);
             let mut bad = 0usize;
-            for b in 2..=4usize {
+            for b in 2..=MAX_B {
                 vk.begin_batch().unwrap();
                 run_one(
                     &vk,
@@ -516,18 +519,18 @@ fn main() {
         // 2. Interleaved GPU timing burst:
         //    Measure `cur` before AND after the other candidates in the same burst so we can
         //    average `cur` across the burst and normalize every candidate against same-burst `cur`.
-        let mut cur_pre = [0.0f64; 4];
-        let mut cur_post = [0.0f64; 4];
-        let mut cand_ms = vec![[0.0f64; 4]; n_cands];
+        let mut cur_pre = [0.0f64; MAX_B];
+        let mut cur_post = [0.0f64; MAX_B];
+        let mut cand_ms = vec![[0.0f64; MAX_B]; n_cands];
 
-        for b in 1..=4usize {
+        for b in 1..=MAX_B {
             cur_pre[b - 1] = time_candidate_ms(
                 &vk, &cands[cur_idx], &slab_buf, &m1, m2.as_ref(), &x_buf, &y_buf, b as u32, rows as u32, shape.glu_mode, iters,
             )
             .unwrap();
         }
-        // Interleave candidates per batch size B=1..4
-        for b in 1..=4usize {
+        // Interleave candidates per batch size B=1..MAX_B
+        for b in 1..=MAX_B {
             for (ci, cand) in cands.iter().enumerate() {
                 if ci == cur_idx {
                     continue;
@@ -538,7 +541,7 @@ fn main() {
                 .unwrap();
             }
         }
-        for b in 1..=4usize {
+        for b in 1..=MAX_B {
             cur_post[b - 1] = time_candidate_ms(
                 &vk, &cands[cur_idx], &slab_buf, &m1, m2.as_ref(), &x_buf, &y_buf, b as u32, rows as u32, shape.glu_mode, iters,
             )
@@ -550,24 +553,23 @@ fn main() {
         let fam = if shape.kind == MatKind::Q3G32 { 0 } else { 1 };
         sum_w[fam] += shape.weight;
 
-        println!(
-            "  {:<8} | {:>14} | {:>14} | {:>14} | {:>14} | {:>6} | {:>9}",
-            "cand", "B=1 (rel_cur)", "B=2 (rel/xB1)", "B=3 (rel/xB1)", "B=4 (rel/xB1)", "bits", "cpu_rel"
-        );
         let cur_b = cand_ms[cur_idx];
-        for (ci, cand) in cands.iter().enumerate() {
+        for (ci, _) in cands.iter().enumerate() {
             let m = cand_ms[ci];
-            for b in 0..4 {
+            for b in 0..MAX_B {
                 sum_ms[ci][fam][b] += m[b] * shape.weight;
                 sum_rel_cur[ci][fam][b] += (m[b] / cur_b[b].max(1e-9)) * shape.weight;
             }
-            let r1 = m[0] / cur_b[0].max(1e-9);
-            let r2 = m[1] / cur_b[1].max(1e-9);
-            let r3 = m[2] / cur_b[2].max(1e-9);
-            let r4 = m[3] / cur_b[3].max(1e-9);
-            let x2 = m[1] / m[0].max(1e-9);
-            let x3 = m[2] / m[0].max(1e-9);
-            let x4 = m[3] / m[0].max(1e-9);
+        }
+
+        println!(
+            "  {:<8} | {:>14} | {:>17} | {:>17} | {:>17} | {:>6} | {:>9}",
+            "cand", "B=1 (rel_cur)", "B=2 (rel/xB1)", "B=3 (rel/xB1)", "B=4 (rel/xB1)", "bits", "cpu_rel"
+        );
+        for (ci, cand) in cands.iter().enumerate() {
+            let m = cand_ms[ci];
+            let r = |idx: usize| m[idx] / cur_b[idx].max(1e-9);
+            let x = |idx: usize| m[idx] / m[0].max(1e-9);
             let bit_str = if cand_bits[ci] == 0 {
                 "0b".to_string()
             } else {
@@ -576,17 +578,36 @@ fn main() {
             println!(
                 "  {:<8} | {:5.2}ms ({:4.2}x) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:>6} | {:.2e}",
                 cand.kind.name(),
-                m[0], r1,
-                m[1], r2, x2,
-                m[2], r3, x3,
-                m[3], r4, x4,
+                m[0], r(0),
+                m[1], r(1), x(1),
+                m[2], r(2), x(2),
+                m[3], r(3), x(3),
                 bit_str,
                 cand_err[ci]
             );
         }
         println!(
-            "  cur drift pre->post B1..B4: {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2} ms | post: {}",
-            cur_pre[0], cur_post[0], cur_pre[1], cur_post[1], cur_pre[2], cur_post[2], cur_pre[3], cur_post[3], clk_post
+            "  {:<8} | {:>17} | {:>17} | {:>17} | {:>17}",
+            "cand", "B=5 (rel/xB1)", "B=6 (rel/xB1)", "B=7 (rel/xB1)", "B=8 (rel/xB1)"
+        );
+        for (ci, cand) in cands.iter().enumerate() {
+            let m = cand_ms[ci];
+            let r = |idx: usize| m[idx] / cur_b[idx].max(1e-9);
+            let x = |idx: usize| m[idx] / m[0].max(1e-9);
+            println!(
+                "  {:<8} | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2})",
+                cand.kind.name(),
+                m[4], r(4), x(4),
+                m[5], r(5), x(5),
+                m[6], r(6), x(6),
+                m[7], r(7), x(7),
+            );
+        }
+        println!(
+            "  cur drift pre->post B1..B8: {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2} ms | post: {}",
+            cur_pre[0], cur_post[0], cur_pre[1], cur_post[1], cur_pre[2], cur_post[2], cur_pre[3], cur_post[3],
+            cur_pre[4], cur_post[4], cur_pre[5], cur_post[5], cur_pre[6], cur_post[6], cur_pre[7], cur_post[7],
+            clk_post
         );
 
         vk.free_buffer(slab_buf);
@@ -594,36 +615,49 @@ fn main() {
         vk.free_buffer(y_buf);
     }
 
-    println!("\n=== Weighted Summary Relative to `cur` (same-burst normalized) ===");
+    println!("\n=== Weighted Summary Relative to `cur` (same-burst normalized, B=1..{MAX_B}) ===");
     for (fam, fam_name) in [(0usize, "Q3_G32"), (1usize, "Q4_G32")] {
         if sum_w[fam] <= 0.0 {
             continue;
         }
-        println!("\n[{fam_name}] (B1/B2/B3/B4 rel_cur = candidate/cur in same burst; xB1 = candidate B/B1; xCurB1 = candidate B / cur B1)");
+        println!("\n[{fam_name}] (rel_cur = candidate/cur in same burst; xB1 = candidate B/B1; xC1 = candidate B / cur B1)");
         println!(
             "  {:<8} | {:>10} | {:>17} | {:>17} | {:>17} | {:>6} | {:>9}",
             "cand", "B=1/cur1", "B=2 (rCur/xB1/xC1)", "B=3 (rCur/xB1/xC1)", "B=4 (rCur/xB1/xC1)", "bits", "max_err"
         );
         let cur_b1_tot = sum_ms[cur_idx][fam][0].max(1e-9);
         for (ci, cand) in cands.iter().enumerate() {
-            let r = [
-                sum_rel_cur[ci][fam][0] / sum_w[fam],
-                sum_rel_cur[ci][fam][1] / sum_w[fam],
-                sum_rel_cur[ci][fam][2] / sum_w[fam],
-                sum_rel_cur[ci][fam][3] / sum_w[fam],
-            ];
             let m = sum_ms[ci][fam];
-            let xb = [1.0, m[1] / m[0].max(1e-9), m[2] / m[0].max(1e-9), m[3] / m[0].max(1e-9)];
-            let xc1 = [m[0] / cur_b1_tot, m[1] / cur_b1_tot, m[2] / cur_b1_tot, m[3] / cur_b1_tot];
+            let r = |b: usize| sum_rel_cur[ci][fam][b] / sum_w[fam];
+            let xb = |b: usize| m[b] / m[0].max(1e-9);
+            let xc1 = |b: usize| m[b] / cur_b1_tot;
             println!(
                 "  {:<8} | {:>9.2}x | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:>6} | {:.2e}",
                 cand.kind.name(),
-                r[0],
-                r[1], xb[1], xc1[1],
-                r[2], xb[2], xc1[2],
-                r[3], xb[3], xc1[3],
+                r(0),
+                r(1), xb(1), xc1(1),
+                r(2), xb(2), xc1(2),
+                r(3), xb(3), xc1(3),
                 total_bad_bits[ci],
                 worst_cpu_err[ci],
+            );
+        }
+        println!(
+            "  {:<8} | {:>17} | {:>17} | {:>17} | {:>17}",
+            "cand", "B=5 (rCur/xB1/xC1)", "B=6 (rCur/xB1/xC1)", "B=7 (rCur/xB1/xC1)", "B=8 (rCur/xB1/xC1)"
+        );
+        for (ci, cand) in cands.iter().enumerate() {
+            let m = sum_ms[ci][fam];
+            let r = |b: usize| sum_rel_cur[ci][fam][b] / sum_w[fam];
+            let xb = |b: usize| m[b] / m[0].max(1e-9);
+            let xc1 = |b: usize| m[b] / cur_b1_tot;
+            println!(
+                "  {:<8} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2}",
+                cand.kind.name(),
+                r(4), xb(4), xc1(4),
+                r(5), xb(5), xc1(5),
+                r(6), xb(6), xc1(6),
+                r(7), xb(7), xc1(7),
             );
         }
     }

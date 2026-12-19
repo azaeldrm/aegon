@@ -255,7 +255,7 @@ impl Drop for Qwen35VulkanModel {
     }
 }
 
-const VMAX: usize = 4;
+const VMAX: usize = 8;
 
 enum Qwen35OutMode<'a> {
     NoLogits,
@@ -276,7 +276,7 @@ pub struct Qwen35VulkanSession {
     logits_dev_buf: VkBuf, // device-local: VMAX * vocab_size f32
     argmax_val_buf: VkBuf, // device-local: VMAX * 256 f32
     argmax_idx_buf: VkBuf, // device-local: VMAX * 256 u32
-    // f32 offsets inside act_buf (all 16-float aligned for vec4 access, sized for VMAX = 4!)
+    // f32 offsets inside act_buf (all 16-float aligned for vec4 access, sized for VMAX = 8!)
     off_h: u32,
     off_norm: u32,
     off_qkv: u32,
@@ -477,8 +477,8 @@ impl Qwen35VulkanSession {
         Ok(p as u32)
     }
 
-    /// Unified bit-exact forward pass for `tokens.len() in 1..=4`.
-    /// Every single shader, arithmetic order, and reduction matches bit-for-bit across B = 1..4!
+    /// Unified bit-exact forward pass for `tokens.len() in 1..=8`.
+    /// Every single shader, arithmetic order, and reduction matches bit-for-bit across B = 1..8!
     fn run_forward_batch(
         &mut self,
         tokens: &[u32],
@@ -487,7 +487,7 @@ impl Qwen35VulkanSession {
     ) -> Result<(), String> {
         let b = tokens.len();
         if b == 0 || b > VMAX {
-            return Err("Qwen35 forward batch expects 1..=4 tokens".into());
+            return Err("Qwen35 forward batch expects 1..=8 tokens".into());
         }
         let mut rows = [PrefillRow::Token(0); VMAX];
         for (row, &tok) in rows.iter_mut().zip(tokens) {
@@ -664,36 +664,43 @@ impl Qwen35VulkanSession {
                     vk.barrier();
                     if prof { vk.prof_mark("conv"); }
 
-                    vk.dispatch(
-                        &vk.p_deltanet_verify,
-                        &[&self.act_buf, slab, &self.state_buf, &self.act_buf, snap_ref],
-                        &DeltaNetVerifyPush {
-                            n_kh: cfg.ssm_num_k_heads as u32,
-                            n_vh,
-                            d_k: cfg.ssm_state_size as u32,
-                            d_v: cfg.ssm_v_head_dim() as u32,
-                            q_off: self.off_conv,
-                            k_off: self.off_conv + qk_u,
-                            v_off: self.off_conv + 2 * qk_u,
-                            z_off: self.off_z,
-                            alpha_off,
-                            beta_off,
-                            ssm_a_off: *ssm_a_f32,
-                            dt_bias_off: *ssm_dt_bias_f32,
-                            ssm_norm_off: *ssm_norm_f32,
-                            state_s_off: *state_s_f32,
-                            y_off: self.off_attn_out,
-                            use_sigmoid_gate: 0,
-                            eps,
-                            batch: b_u,
-                            qkv_stride: qkv_u,
-                            z_stride: inner_u,
-                            ab_stride: n_vh,
-                            flags: save_snap_flag,
-                        },
-                        n_vh, 1, 1,
-                    )?;
-                    vk.barrier();
+                    // vk_deltanet_verify has fixed 4-token shared arrays, so chunk >4 tokens in groups of 4.
+                    let mut t_off = 0u32;
+                    while t_off < b_u {
+                        let chunk = (b_u - t_off).min(4);
+                        let flags = if t_off == 0 { save_snap_flag } else { 0 };
+                        vk.dispatch(
+                            &vk.p_deltanet_verify,
+                            &[&self.act_buf, slab, &self.state_buf, &self.act_buf, snap_ref],
+                            &DeltaNetVerifyPush {
+                                n_kh: cfg.ssm_num_k_heads as u32,
+                                n_vh,
+                                d_k: cfg.ssm_state_size as u32,
+                                d_v: cfg.ssm_v_head_dim() as u32,
+                                q_off: self.off_conv + t_off * qkv_u,
+                                k_off: self.off_conv + qk_u + t_off * qkv_u,
+                                v_off: self.off_conv + 2 * qk_u + t_off * qkv_u,
+                                z_off: self.off_z + t_off * inner_u,
+                                alpha_off: alpha_off + t_off * n_vh,
+                                beta_off: beta_off + t_off * n_vh,
+                                ssm_a_off: *ssm_a_f32,
+                                dt_bias_off: *ssm_dt_bias_f32,
+                                ssm_norm_off: *ssm_norm_f32,
+                                state_s_off: *state_s_f32,
+                                y_off: self.off_attn_out + t_off * inner_u,
+                                use_sigmoid_gate: 0,
+                                eps,
+                                batch: chunk,
+                                qkv_stride: qkv_u,
+                                z_stride: inner_u,
+                                ab_stride: n_vh,
+                                flags,
+                            },
+                            n_vh, 1, 1,
+                        )?;
+                        vk.barrier();
+                        t_off += chunk;
+                    }
                     if prof { vk.prof_mark("deltanet"); }
 
                     let out_x = if ssm_out.had_log2 > 0 {
@@ -1052,13 +1059,19 @@ impl Qwen35VulkanSession {
         Ok(())
     }
 
-    /// Batched multi-token speculative verification (`tokens.len() = M in 1..=4`), returning full
+    /// Returns whether speculative verification of `batch_len` tokens (`1..=8`) fits within `max_ctx`.
+    #[inline]
+    pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        batch_len >= 1 && batch_len <= VMAX && self.pos + batch_len <= self.max_ctx
+    }
+
+    /// Batched multi-token speculative verification (`tokens.len() = M in 1..=8`), returning full
     /// FP32 logits bit-identical to `forward_token` (required for sampled `temp > 0` decoding).
     pub fn forward_verify_batch(&mut self, tokens: &[u32], out_logits: &mut Vec<Vec<f32>>) -> Result<(), String> {
         self.run_forward_batch(tokens, Qwen35OutMode::FullLogitsBatch(out_logits), true)
     }
 
-    /// Batched greedy speculative verification (`tokens.len() = M in 1..=4`): runs the exact same
+    /// Batched greedy speculative verification (`tokens.len() = M in 1..=8`): runs the exact same
     /// forward pass + 2-stage GPU argmax (first-index-wins), reading back only `M` u32 token IDs!
     pub fn forward_verify_argmax(&mut self, tokens: &[u32], out_ids: &mut Vec<u32>) -> Result<(), String> {
         self.run_forward_batch(tokens, Qwen35OutMode::Argmax(out_ids), true)
@@ -1137,36 +1150,41 @@ impl Qwen35VulkanSession {
                             (qkv_u + 63) / 64, 1, 1,
                         )?;
                         vk.barrier();
-                        vk.dispatch(
-                            &vk.p_deltanet_verify,
-                            &[&self.act_buf, slab, &self.state_buf, &self.act_buf, &self.state_buf],
-                            &DeltaNetVerifyPush {
-                                n_kh: cfg.ssm_num_k_heads as u32,
-                                n_vh,
-                                d_k: cfg.ssm_state_size as u32,
-                                d_v: cfg.ssm_v_head_dim() as u32,
-                                q_off: self.off_conv,
-                                k_off: self.off_conv + qk_u,
-                                v_off: self.off_conv + 2 * qk_u,
-                                z_off: self.off_z,
-                                alpha_off: alpha_off + n_vh, // start at t = 1
-                                beta_off: beta_off + n_vh,   // start at t = 1
-                                ssm_a_off: *ssm_a_f32,
-                                dt_bias_off: *ssm_dt_bias_f32,
-                                ssm_norm_off: *ssm_norm_f32,
-                                state_s_off: *state_s_f32,
-                                y_off: self.off_attn_out,
-                                use_sigmoid_gate: 0,
-                                eps: cfg.rms_norm_eps,
-                                batch: replay_n,
-                                qkv_stride: qkv_u,
-                                z_stride: inner_u,
-                                ab_stride: n_vh,
-                                flags: 2, // skip_y = 1, save_snap = 0
-                            },
-                            n_vh, 1, 1,
-                        )?;
-                        vk.barrier();
+                        let mut t_off = 0u32;
+                        while t_off < replay_n {
+                            let chunk = (replay_n - t_off).min(4);
+                            vk.dispatch(
+                                &vk.p_deltanet_verify,
+                                &[&self.act_buf, slab, &self.state_buf, &self.act_buf, &self.state_buf],
+                                &DeltaNetVerifyPush {
+                                    n_kh: cfg.ssm_num_k_heads as u32,
+                                    n_vh,
+                                    d_k: cfg.ssm_state_size as u32,
+                                    d_v: cfg.ssm_v_head_dim() as u32,
+                                    q_off: self.off_conv + t_off * qkv_u,
+                                    k_off: self.off_conv + qk_u + t_off * qkv_u,
+                                    v_off: self.off_conv + 2 * qk_u + t_off * qkv_u,
+                                    z_off: self.off_z,
+                                    alpha_off: alpha_off + (1 + t_off) * n_vh, // start at t = 1 + t_off
+                                    beta_off: beta_off + (1 + t_off) * n_vh,   // start at t = 1 + t_off
+                                    ssm_a_off: *ssm_a_f32,
+                                    dt_bias_off: *ssm_dt_bias_f32,
+                                    ssm_norm_off: *ssm_norm_f32,
+                                    state_s_off: *state_s_f32,
+                                    y_off: self.off_attn_out,
+                                    use_sigmoid_gate: 0,
+                                    eps: cfg.rms_norm_eps,
+                                    batch: chunk,
+                                    qkv_stride: qkv_u,
+                                    z_stride: inner_u,
+                                    ab_stride: n_vh,
+                                    flags: 2, // skip_y = 1, save_snap = 0
+                                },
+                                n_vh, 1, 1,
+                            )?;
+                            vk.barrier();
+                            t_off += chunk;
+                        }
                     }
                 }
                 vk.submit_and_wait()?;

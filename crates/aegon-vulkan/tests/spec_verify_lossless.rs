@@ -587,3 +587,418 @@ fn test_repeated_contexts_keep_the_same_gpu() {
         assert_eq!(vk.device_name, first, "context {i} landed on another device");
     }
 }
+
+/// Like `assert_handoff_state_bits_eq`, but for sliding-window layers restricts the comparison
+/// to the live sliding window `[pos.saturating_sub(sw), pos)` (rejected speculative writes past
+/// the ring wrap intentionally overwrite only already-evicted slots outside the live window).
+fn assert_handoff_state_live_bits_eq(label: &str, a: &HandoffState, b: &HandoffState, sw: usize) {
+    assert_eq!(a.arch, b.arch, "{label}: arch mismatch");
+    assert_eq!(a.pos, b.pos, "{label}: pos mismatch");
+    assert_eq!(a.layers.len(), b.layers.len(), "{label}: layers len mismatch");
+    for (l, (la, lb)) in a.layers.iter().zip(b.layers.iter()).enumerate() {
+        match (la, lb) {
+            (LayerState::Kv(ka), LayerState::Kv(kb)) => {
+                assert_eq!(ka.n_kv, kb.n_kv, "{label} layer {l}: n_kv");
+                assert_eq!(ka.head_dim, kb.head_dim, "{label} layer {l}: head_dim");
+                assert_eq!(ka.cap, kb.cap, "{label} layer {l}: cap");
+                assert_eq!(ka.sliding, kb.sliding, "{label} layer {l}: sliding");
+                let start = if ka.sliding && sw > 0 {
+                    a.pos.saturating_sub(sw.min(ka.cap))
+                } else {
+                    ka.live_range(a.pos).start
+                };
+                for p in start..a.pos {
+                    let s = if ka.sliding { p % ka.cap } else { p };
+                    for h in 0..ka.n_kv {
+                        let off = (h * ka.cap + s) * ka.head_dim;
+                        let end = off + ka.head_dim;
+                        assert_eq!(
+                            &ka.k[off..end],
+                            &kb.k[off..end],
+                            "{label} layer {l} pos {p} head {h}: K mismatch"
+                        );
+                        assert_eq!(
+                            &ka.v[off..end],
+                            &kb.v[off..end],
+                            "{label} layer {l} pos {p} head {h}: V mismatch"
+                        );
+                    }
+                }
+            }
+            (LayerState::Recurrent(da), LayerState::Recurrent(db)) => {
+                assert_eq!(da.conv.len(), db.conv.len(), "{label} layer {l}: conv len");
+                assert_eq!(da.s.len(), db.s.len(), "{label} layer {l}: s_state len");
+                assert_bits_eq(&format!("{label} layer {l} conv"), &da.conv, &db.conv);
+                assert_bits_eq(&format!("{label} layer {l} s"), &da.s, &db.s);
+            }
+            (LayerState::None, LayerState::None) => {}
+            _ => panic!("{label} layer {l}: mismatched LayerState variants"),
+        }
+    }
+}
+
+/// Deterministic schedule of `(batch_len, keep_tokens)` exercising every `B in 5..=8` with
+/// full rejection (`keep = 1`), partial rejections spanning both `keep - 1 <= 4` and `keep - 1 > 4`
+/// (to cover DeltaNet chunked replay), and full acceptance (`keep = B`).
+const B5_TO_B8_SCHEDULE: &[(usize, usize)] = &[
+    (8, 1), // full rejection of 7 drafts
+    (5, 1), // full rejection of 4 drafts
+    (5, 3), // partial accept (replay_n = 2)
+    (5, 5), // full accept
+    (6, 1), // full rejection of 5 drafts
+    (6, 5), // partial accept (replay_n = 4)
+    (6, 6), // full accept
+    (7, 1), // full rejection of 6 drafts
+    (7, 6), // partial accept (replay_n = 5 -> chunked DeltaNet replay!)
+    (7, 7), // full accept
+    (8, 2), // partial accept (replay_n = 1)
+    (8, 6), // partial accept (replay_n = 5 -> chunked DeltaNet replay!)
+    (8, 7), // partial accept (replay_n = 6 -> chunked DeltaNet replay!)
+    (8, 8), // full accept
+    (8, 1), // trailing full rejection right before final state check
+];
+
+fn run_qwen35_b5_to_b8_check(path: &str) {
+    let file = locate(path);
+    if !file.exists() {
+        eprintln!("skipping {path} (missing)");
+        return;
+    }
+    let w = WeightSource::open(&file).expect("open weights");
+    let model = Arc::new(Qwen35VulkanModel::load(w, 512).expect("load model"));
+    let prompt = "<|im_start|>user\nExplain how a sailing boat travels upwind.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
+    let prompt_ids = model.tokenizer.encode(prompt, true);
+
+    let mut plain = Qwen35VulkanSession::new(Arc::clone(&model), 512).expect("plain sess");
+    let mut verify = Qwen35VulkanSession::new(Arc::clone(&model), 512).expect("verify sess");
+    let mut am_sess = Qwen35VulkanSession::new(Arc::clone(&model), 512).expect("am sess");
+
+    assert!(!verify.can_speculative_verify(0));
+    assert!(verify.can_speculative_verify(1));
+    assert!(verify.can_speculative_verify(8));
+    assert!(!verify.can_speculative_verify(9));
+
+    plain.prefill_tokens(&prompt_ids).unwrap();
+    verify.prefill_tokens(&prompt_ids).unwrap();
+    am_sess.prefill_tokens(&prompt_ids).unwrap();
+
+    let mut cur_tok = cpu_argmax(&plain.logits);
+    let mut rng = Rng::new(0x55AA_1234_9876_F00D);
+    let mut out_logits: Vec<Vec<f32>> = Vec::new();
+    let mut out_ids: Vec<u32> = Vec::new();
+
+    for (step_idx, &(b, keep)) in B5_TO_B8_SCHEDULE.iter().enumerate() {
+        assert!(verify.can_speculative_verify(b), "qwen {path} step {step_idx} B={b}");
+        let mut batch_toks = Vec::with_capacity(b);
+        batch_toks.push(cur_tok);
+        for _ in 1..b {
+            batch_toks.push((rng.next_u64() as u32) % (model.cfg.vocab_size as u32));
+        }
+
+        verify.forward_verify_batch(&batch_toks, &mut out_logits).unwrap();
+        am_sess.forward_verify_argmax(&batch_toks, &mut out_ids).unwrap();
+        assert_eq!(out_logits.len(), b);
+        assert_eq!(out_ids.len(), b);
+
+        for t in 0..keep {
+            plain.forward_token(batch_toks[t], true).unwrap();
+            assert_bits_eq(
+                &format!("qwen-k8 {path} step={step_idx} B={b} keep={keep} row={t} logits"),
+                &out_logits[t],
+                &plain.logits,
+            );
+            assert_bits_eq(
+                &format!("qwen-k8 {path} step={step_idx} B={b} keep={keep} row={t} hidden"),
+                verify.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+            assert_eq!(
+                out_ids[t],
+                cpu_argmax(&plain.logits),
+                "qwen-k8 {path} argmax mismatch step={step_idx} B={b} row={t}"
+            );
+            assert_bits_eq(
+                &format!("qwen-k8 {path} argmax hidden step={step_idx} B={b} row={t}"),
+                am_sess.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+        }
+
+        verify.commit_verify(b, keep).unwrap();
+        am_sess.commit_verify(b, keep).unwrap();
+        cur_tok = cpu_argmax(&plain.logits);
+
+        // Verify exact recurrent & KV state after chunked partial replays (keep = 6 or 7) and full rejection.
+        if keep == 1 || keep >= 6 {
+            let mut st_p = HandoffState::default();
+            let mut st_v = HandoffState::default();
+            plain.export_state(&mut st_p).unwrap();
+            verify.export_state(&mut st_v).unwrap();
+            assert_handoff_state_bits_eq(
+                &format!("qwen-k8 {path} step={step_idx} B={b} keep={keep}"),
+                &st_p,
+                &st_v,
+            );
+        }
+    }
+
+    let mut st_p = HandoffState::default();
+    let mut st_v = HandoffState::default();
+    let mut st_a = HandoffState::default();
+    plain.export_state(&mut st_p).unwrap();
+    verify.export_state(&mut st_v).unwrap();
+    am_sess.export_state(&mut st_a).unwrap();
+    assert_handoff_state_bits_eq(&format!("qwen-k8 {path} final verify state"), &st_p, &st_v);
+    assert_handoff_state_bits_eq(&format!("qwen-k8 {path} final argmax state"), &st_p, &st_a);
+
+    // Follow up with a plain step to confirm post-rollback decode stays bit-identical.
+    let next_am = am_sess.forward_token_argmax(cur_tok).unwrap();
+    plain.forward_token(cur_tok, true).unwrap();
+    assert_eq!(next_am, cpu_argmax(&plain.logits));
+}
+
+fn run_gemma4_b5_to_b8_check(path: &str, prompt_len: usize) {
+    let file = locate(path);
+    if !file.exists() {
+        eprintln!("skipping {path} (missing)");
+        return;
+    }
+    let w = WeightSource::open(&file).expect("open weights");
+    let model = Arc::new(Gemma4VulkanModel::load(w, 1024).expect("load model"));
+    let sw = model.cfg.sliding_window;
+    let prompt = "<|turn>user\nExplain how a sailing boat travels upwind.<turn|>\n<|turn>model\n";
+    let mut prompt_ids = model.tokenizer.encode(prompt, true);
+    if prompt_len > 0 {
+        prompt_ids = prompt_ids.iter().copied().cycle().take(prompt_len).collect();
+    }
+
+    let mut plain = Gemma4VulkanSession::new(Arc::clone(&model), 1024, 4).expect("plain sess");
+    let mut verify = Gemma4VulkanSession::new(Arc::clone(&model), 1024, 4).expect("verify sess");
+    let mut am_sess = Gemma4VulkanSession::new(Arc::clone(&model), 1024, 4).expect("am sess");
+
+    assert!(!verify.can_speculative_verify(0));
+    assert!(verify.can_speculative_verify(1));
+    assert!(verify.can_speculative_verify(8));
+    assert!(!verify.can_speculative_verify(9));
+
+    plain.prefill_tokens(&prompt_ids).unwrap();
+    verify.prefill_tokens(&prompt_ids).unwrap();
+    am_sess.prefill_tokens(&prompt_ids).unwrap();
+
+    let mut cur_tok = cpu_argmax(&plain.logits);
+    let mut rng = Rng::new(0xCAFE_BABE_1357_2468);
+    let mut out_logits: Vec<Vec<f32>> = Vec::new();
+    let mut out_ids: Vec<u32> = Vec::new();
+
+    for (step_idx, &(b, keep)) in B5_TO_B8_SCHEDULE.iter().enumerate() {
+        assert!(verify.can_speculative_verify(b), "gemma {path} step {step_idx} pos {} B={b}", verify.pos);
+        let mut batch_toks = Vec::with_capacity(b);
+        batch_toks.push(cur_tok);
+        for _ in 1..b {
+            batch_toks.push((rng.next_u64() as u32) % (model.cfg.vocab_size as u32));
+        }
+
+        verify.forward_verify_batch(&batch_toks, &mut out_logits).unwrap();
+        am_sess.forward_verify_argmax(&batch_toks, &mut out_ids).unwrap();
+        assert_eq!(out_logits.len(), b);
+        assert_eq!(out_ids.len(), b);
+
+        for t in 0..keep {
+            plain.forward_token(batch_toks[t], true).unwrap();
+            assert_bits_eq(
+                &format!("gemma-k8 {path} plen={prompt_len} step={step_idx} B={b} keep={keep} row={t} logits"),
+                &out_logits[t],
+                &plain.logits,
+            );
+            assert_bits_eq(
+                &format!("gemma-k8 {path} plen={prompt_len} step={step_idx} B={b} keep={keep} row={t} hidden"),
+                verify.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+            assert_eq!(
+                out_ids[t],
+                cpu_argmax(&plain.logits),
+                "gemma-k8 {path} plen={prompt_len} argmax mismatch step={step_idx} B={b} row={t}"
+            );
+            assert_bits_eq(
+                &format!("gemma-k8 {path} plen={prompt_len} argmax hidden step={step_idx} B={b} row={t}"),
+                am_sess.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+        }
+
+        verify.commit_verify(b, keep).unwrap();
+        am_sess.commit_verify(b, keep).unwrap();
+        cur_tok = cpu_argmax(&plain.logits);
+
+        // After full rejection of 8 tokens, verify every live sliding-window KV entry is untouched.
+        if b == 8 && keep == 1 {
+            let mut st_p = HandoffState::default();
+            let mut st_v = HandoffState::default();
+            plain.export_state(&mut st_p).unwrap();
+            verify.export_state(&mut st_v).unwrap();
+            assert_handoff_state_live_bits_eq(
+                &format!("gemma-k8 {path} plen={prompt_len} step={step_idx} after B=8 full reject"),
+                &st_p,
+                &st_v,
+                sw,
+            );
+        }
+    }
+
+    let mut st_p = HandoffState::default();
+    let mut st_v = HandoffState::default();
+    let mut st_a = HandoffState::default();
+    plain.export_state(&mut st_p).unwrap();
+    verify.export_state(&mut st_v).unwrap();
+    am_sess.export_state(&mut st_a).unwrap();
+    assert_handoff_state_live_bits_eq(&format!("gemma-k8 {path} plen={prompt_len} final verify"), &st_p, &st_v, sw);
+    assert_handoff_state_live_bits_eq(&format!("gemma-k8 {path} plen={prompt_len} final argmax"), &st_p, &st_a, sw);
+
+    // Follow up with 4 plain steps after the trailing B=8 full rejection to prove live KV integrity.
+    for follow in 0..4 {
+        let next_am = am_sess.forward_token_argmax(cur_tok).unwrap();
+        verify.forward_token(cur_tok, true).unwrap();
+        plain.forward_token(cur_tok, true).unwrap();
+        assert_bits_eq(
+            &format!("gemma-k8 {path} plen={prompt_len} post-reject plain {follow}"),
+            &verify.logits,
+            &plain.logits,
+        );
+        assert_eq!(next_am, cpu_argmax(&plain.logits));
+        cur_tok = next_am;
+    }
+}
+
+#[test]
+fn test_qwen35_2b_q4_verify_b5_to_b8_bit_exact() {
+    run_qwen35_b5_to_b8_check(QWEN2B_Q4_PATH);
+}
+
+#[test]
+fn test_qwen35_4b_q4_verify_b5_to_b8_bit_exact() {
+    run_qwen35_b5_to_b8_check(QWEN4B_Q4_PATH);
+}
+
+#[test]
+fn test_qwen35_2b_q3_verify_b5_to_b8_bit_exact() {
+    run_qwen35_b5_to_b8_check(QWEN2B_Q3_PATH);
+}
+
+#[test]
+fn test_gemma4_e2b_verify_b5_to_b8_bit_exact() {
+    run_gemma4_b5_to_b8_check(GEMMA_E2B_PATH, 0);
+}
+
+#[test]
+fn test_gemma4_e4b_q4_verify_b5_to_b8_bit_exact() {
+    run_gemma4_b5_to_b8_check(GEMMA_E4B_PATH, 0);
+}
+
+#[test]
+fn test_gemma4_e2b_verify_b5_to_b8_sliding_wrap() {
+    run_gemma4_b5_to_b8_check(GEMMA_E2B_PATH, 508); // crosses the 512-token window on first B=8 full reject
+    run_gemma4_b5_to_b8_check(GEMMA_E2B_PATH, 636); // crosses the 640-slot ring wrap on first B=8 full reject
+}
+
+#[test]
+fn test_gemma4_e4b_q4_verify_b5_to_b8_sliding_wrap() {
+    run_gemma4_b5_to_b8_check(GEMMA_E4B_PATH, 636); // crosses the 640-slot ring wrap on first B=8 full reject
+}
+
+#[test]
+#[ignore]
+fn bench_desktop_verify_b1_to_b8() {
+    use std::time::Instant;
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    let qwen_models = [
+        ("Qwen3.5-2B-Q4", QWEN2B_Q4_PATH),
+        ("Qwen3.5-2B-Q3", QWEN2B_Q3_PATH),
+        ("Qwen3.5-4B-Q4", QWEN4B_Q4_PATH),
+    ];
+    let gemma_models = [
+        ("Gemma4-E2B", GEMMA_E2B_PATH),
+        ("Gemma4-E4B-Q4", GEMMA_E4B_PATH),
+    ];
+
+    println!("=== Desktop Vulkan Verify Latency B=1..8 (forward_verify_argmax, median of 7 iters, ms) ===");
+    for (name, path) in qwen_models {
+        let file = locate(path);
+        if !file.exists() {
+            println!("{name}: missing");
+            continue;
+        }
+        let w = WeightSource::open(&file).expect("open");
+        let model = Arc::new(Qwen35VulkanModel::load(w, 512).expect("load"));
+        let mut sess = Qwen35VulkanSession::new(Arc::clone(&model), 512).expect("sess");
+        let prompt = "<|im_start|>user\nExplain how a sailing boat travels upwind.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
+        let prompt_ids = model.tokenizer.encode(prompt, true);
+        sess.prefill_tokens(&prompt_ids).unwrap();
+        let seed_tok = cpu_argmax(&sess.logits);
+        let mut out_ids = Vec::new();
+        let mut ms_b = [0.0f64; 8];
+        for b in 1..=8usize {
+            let toks: Vec<u32> = (0..b).map(|i| (seed_tok + i as u32) % (model.cfg.vocab_size as u32)).collect();
+            // Warmup 2 calls (commit_verify(b, 1) keeps pos near start)
+            for _ in 0..2 {
+                sess.forward_verify_argmax(&toks, &mut out_ids).unwrap();
+                sess.commit_verify(b, 1).unwrap();
+            }
+            let mut samples = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                sess.forward_verify_argmax(&toks, &mut out_ids).unwrap();
+                sess.commit_verify(b, 1).unwrap();
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ms_b[b - 1] = median(samples);
+        }
+        print!("{name:<16} ({}):", model.vk.device_name);
+        for b in 0..8 {
+            print!(" B{}={:.2}ms", b + 1, ms_b[b]);
+        }
+        println!();
+    }
+
+    for (name, path) in gemma_models {
+        let file = locate(path);
+        if !file.exists() {
+            println!("{name}: missing");
+            continue;
+        }
+        let w = WeightSource::open(&file).expect("open");
+        let model = Arc::new(Gemma4VulkanModel::load(w, 1024).expect("load"));
+        let mut sess = Gemma4VulkanSession::new(Arc::clone(&model), 1024, 4).expect("sess");
+        let prompt = "<|turn>user\nExplain how a sailing boat travels upwind.<turn|>\n<|turn>model\n";
+        let prompt_ids = model.tokenizer.encode(prompt, true);
+        sess.prefill_tokens(&prompt_ids).unwrap();
+        let seed_tok = cpu_argmax(&sess.logits);
+        let mut out_ids = Vec::new();
+        let mut ms_b = [0.0f64; 8];
+        for b in 1..=8usize {
+            let toks: Vec<u32> = (0..b).map(|i| (seed_tok + i as u32) % (model.cfg.vocab_size as u32)).collect();
+            for _ in 0..2 {
+                sess.forward_verify_argmax(&toks, &mut out_ids).unwrap();
+                sess.commit_verify(b, 1).unwrap();
+            }
+            let mut samples = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                sess.forward_verify_argmax(&toks, &mut out_ids).unwrap();
+                sess.commit_verify(b, 1).unwrap();
+                samples.push(t0.elapsed().as_secs_f64() * 1e3);
+            }
+            ms_b[b - 1] = median(samples);
+        }
+        print!("{name:<16} ({}):", model.vk.device_name);
+        for b in 0..8 {
+            print!(" B{}={:.2}ms", b + 1, ms_b[b]);
+        }
+        println!();
+    }
+}
