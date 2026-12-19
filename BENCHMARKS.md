@@ -7,55 +7,55 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ## 0. Current Best Verified Runs & North Star Scoreboard
 
-Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-18). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "grounded" = speculative decode while copying from the prompt. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
+Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-18). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; section I); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
 
 **Gemma 4 E2B**
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`626.0`** (Q4) | **`22.8`** (Q4) | **`32.6`** | — | `2298 MiB` |
-| Hexagon v75 | `155.9` | `21.1` | `29.0` | — | **`1133 MiB`** |
-| Hybrid | `594.0` | `22.4` | `28.9` | `6.5 ms` | `2356 MiB` |
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`626.0`** (Q4) | `22.8` (Q4) | **`34.2`** | **`37.1`** | — | `2298 MiB` |
+| Hexagon v75 | `155.9` | **`25.6`** | `24.7` | `29.0` | — | **`1133 MiB`** |
+| Hybrid | `594.0` | `23.3` | `25.0` | `30.6` | `6.5 ms` | `2356 MiB` |
 
 **Qwen3.5-2B**
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`239.5`** (Q4) | **`36.4`** (Q4) | **`49.0`** | — | `2005 MiB` |
-| Hexagon v75 | `85.4` | `31.2` | `37.1` | — | **`982 MiB`** |
-| Hybrid | `221.6` | `30.6` | `36.6` | `12.7 ms` | `2044 MiB` |
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`239.5`** (Q4) | **`37.3`** | **`38.3`** | **`58.1`** | — | `2005 MiB` |
+| Hexagon v75 | `85.4` | `33.6` | `32.8` | `41.6` | — | **`982 MiB`** |
+| Hybrid | `221.6` | `33.0` | `32.0` | `40.3` | `12.7 ms` | `2044 MiB` |
 
 **Gemma 4 E4B**
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`216.3`** (Q4) | **`14.0`** (Q4) | **`22.1`** | — | `4071 MiB` |
-| Hexagon v75 | `50.6` | `13.8` | `16.7` | — | **`2206 MiB`** |
-| Hybrid | `186.8` | `13.6` | `16.3` | `15.4 ms` | `4145 MiB` |
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`216.3`** (Q4) | `14.0` (Q4) | **`19.3`** | **`23.1`** | — | `4071 MiB` |
+| Hexagon v75 | `50.6` | `13.8` | `16.3` | `20.8` | — | **`2206 MiB`** |
+| Hybrid | `186.8` | **`14.5`** | `15.2` | `21.4` | `15.4 ms` | `4145 MiB` |
 
 **Qwen3.5-4B**
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`99.1`** (Q4) | **`17.2`** (Q4) | `18.6` | — | — |
-| Hexagon v75 | `35.4` (Q4) | `15.2` | `19.1` | — | **`2089 MiB`** |
-| Hybrid | `88.7` | `16.1` | **`19.5`** | `26.0 ms` | `4271 MiB` |
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`99.1`** (Q4) | **`17.2`** (Q4) | **`22.9`** | **`34.7`** | — | `4223 MiB` |
+| Hexagon v75 | `35.4` (Q4) | `15.9` | `16.1` | `21.5` | — | **`2089 MiB`** |
+| Hybrid | `88.7` | `16.1` | `16.0` | `22.2` | `26.0 ms` | `4271 MiB` |
 
 **Qwen4-35B-A3B** (MoE, `Q2_G32`)
 
-| Backend | Prefill (tok/s) | Plain decode (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`10.6`** | `5.35` | `3.3` | — | `6.2–6.7 GB` |
-| Hexagon v75 (recommended) | `8.8` | **`5.40`** | **`4.1`** | — | **`2.6–3.0 GB`** |
-| Hybrid (staged) | `6.5` incl. GPU load and release | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`10.6`** | `5.35` | — | `3.3` | — | `6.2–6.7 GB` |
+| Hexagon v75 (recommended) | `10.3` | **`5.73`** | — | **`5.0`** | — | **`2.6–3.0 GB`** |
+| Hybrid (staged) | `6.5` incl. GPU load and release | — | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
 
 **Gap to the references**
 
 | Model | Reference | Prefill: ours / reference | Decode: ours / reference |
 | :--- | :--- | :---: | :---: |
-| Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `626` / `1,118–6,176` | `22.8` plain, `32.6` grounded / `42–51` |
-| Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `626` / `617–715` | `22.8` plain, `32.6` grounded / `22–33` |
-| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `10.6` / up to `675` | `5.4` / `29–35` (`38.5–51.7` MTP) |
+| Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `626` / `1,118–6,176` | `22.8` plain, `34.2` with drafter, `37.1` grounded / `42–51` |
+| Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `626` / `617–715` | `22.8` plain, `34.2` with drafter, `37.1` grounded / `22–33` |
+| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `10.6` / up to `675` | `5.7` / `29–35` (`38.5–51.7` MTP) |
 
 ---
 
@@ -308,6 +308,87 @@ Fused gate+up GLU: E2B `0.395 → 0.277` (1.43×), E4B `0.831 → 0.603` (1.38×
 - **Open: the 613-token needle is unreliable on this 2-bit model.** Hexagon with the default cache misses `ORION-9472`, identically on `c50d14a` and this build, and Vulkan on the RTX 3090 misses it too. CPU, hybrid, and Hexagon with a 1000 or 2000 MiB cache find it. Repeated probes give identical logits, and every tested setup is about equally far from the CPU logits (RMS `2.08–2.20`), so the default cache is no worse than the others; why small numeric differences grow this large is not known. All 1446-token runs were correct.
 
 **H5. GPU device loss.** Five hybrid runs at 40.7–41.2 °C failed in GPU prefill with `vkQueueSubmit` `-4` (E4B once, Qwen3.5-2B four times in a row; 2 of the 5 on `c50d14a`). They are excluded above. It did not recur in 6 later Qwen3.5-2B runs at 40.5 °C; cause unknown. Hybrid sessions on the dense models now continue on Hexagon when GPU prefill fails (unit-tested; not yet triggered on the phone).
+
+### I. Speculative drafting for ordinary prose: MTP drafters + cheaper exact verify (`feature/northstar-integrated`, 2026-12-18, S24 Ultra)
+
+Each step uses an n-gram match when there is one (free), otherwise the model's official MTP drafter on the phone's CPU, otherwise a plain step. An adaptive policy picks 0–3 draft tokens from measured times and acceptance. Drafters: E2B 151 MB, Qwen3.5-2B 117 MB, E4B 152 MB, Qwen3.5-4B 231 MB. The 35B has no drafter here.
+
+**I1. End to end.** `q3_m` models, `--temp 0`, `--max-tokens 128`, `--max-ctx 2048`. Prose = 32–36-token prompt; grounded = 607–613-token `ORION-9472` prompt. tok/s = net decode including drafting. Started at ≤ 38.0 °C except E2B hybrid (up to 38.7 °C) and one Qwen3.5-4B hybrid run (38.3 °C). **One run per cell**, so differences of a few percent are noise.
+
+| Model | Backend | Prose: off | Prose: n-gram | Prose: + drafter | Grounded: off | Grounded: n-gram | Grounded: + drafter |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Gemma 4 E2B | Vulkan | `21.76` | `21.52` | **`34.21`** | `13.80` | `27.72` | **`37.14`** |
+| Gemma 4 E2B | Hexagon | **`25.56`** | `24.25` | `24.71` | `22.46` | **`28.29`** | `26.32` |
+| Gemma 4 E2B | Hybrid | `23.29` | `25.00` | **`25.02`** | `23.31` | **`30.58`** | `30.52` |
+| Qwen3.5-2B | Vulkan | `37.33` | `37.83` | **`38.34`** | `31.94` | **`58.05`** | `54.01` |
+| Qwen3.5-2B | Hexagon | **`33.64`** | `31.34` | `32.81` | `32.02` | **`41.55`** | `39.32` |
+| Qwen3.5-2B | Hybrid | **`32.95`** | `31.61` | `32.01` | `31.72` | **`40.28`** | `37.41` |
+| Gemma 4 E4B | Vulkan | `12.85` | `12.33` | **`19.30`** | `8.38` † | `22.77` | **`23.07`** |
+| Gemma 4 E4B | Hexagon | `13.65` | `14.09` | **`16.28`** | `12.72` | `19.83` | **`20.77`** |
+| Gemma 4 E4B | Hybrid | `14.46` | `14.28` | **`15.15`** | `13.82` | **`21.36`** | `20.92` |
+| Qwen3.5-4B | Vulkan | `16.70` | `16.63` | **`22.85`** | `15.72` | `34.06` | **`34.67`** |
+| Qwen3.5-4B | Hexagon | `15.91` | `15.45` | **`16.14`** | `15.18` | `21.33` | **`21.48`** |
+| Qwen3.5-4B | Hybrid | **`16.04`** ‡ | `15.36` | `16.00` | `15.66` | **`22.19`** | `22.17` |
+| Qwen4-35B-A3B | Hexagon | `5.73` | **`6.03`** | — | **`5.04`** | `4.98` | — |
+
+† GPU clock limited by heat in both tries, so the gain in this row is overstated. ‡ Also limited, but hybrid decodes on Hexagon. Clock limits were not recorded for the dense Hexagon runs or for Vulkan prose on E2B, E4B and Qwen3.5-4B, so heat may have slowed some of those.
+
+- **Every run's text is identical to the same backend with `AEGON_SPECULATIVE=0`**, and every grounded run returns `ORION-9472`.
+- The drafter pays for prose on Vulkan (E2B, E4B, Qwen3.5-4B) and on E4B Hexagon. Elsewhere it is within noise of off or slightly slower: "drafting never slows a step" is the policy's aim, not a guarantee. It spends a few rounds measuring before it gives up, which shows on short Qwen3.5-2B answers. Those timings are now kept across `aegon_session_reset`; this came after the runs above and is unit-tested only.
+- On grounded text n-gram does nearly all the work; the drafter adds little, except on E2B Vulkan.
+- 35B: n-gram drafts are often accepted (43/53 and 49/74), but a verify step costs about as much as it saves.
+
+Drafter runs in detail (accepted / drafted tokens; ms are totals over the answer; `accepted/step` includes n-gram):
+
+| Model | Backend | Prompt | MTP accepted | Accepted/step | Draft ms | Verify ms | Plain ms | Peak RSS | Start °C |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Gemma 4 E2B | Vulkan | prose | `63/98` | `0.98` | `626` | `2969` | `118` | `2355 MiB` | `38.0` |
+| Gemma 4 E2B | Vulkan | grounded | `9/12` | `2.10` | `195` | `3028` | `195` | `2348 MiB` | `37.7` |
+| Gemma 4 E2B | Hexagon | prose | `13/24` | `0.13` | `292` | `1378` | `3470` | `1268 MiB` | `37.9` |
+| Gemma 4 E2B | Hexagon | grounded | `3/3` | `1.44` | `102` | `4017` | `708` | `1249 MiB` | `38.1` |
+| Gemma 4 E2B | Hybrid | prose | `53/78` | `0.74` | `634` | `4138` | `303` | `2417 MiB` | `38.4` |
+| Gemma 4 E2B | Hybrid | grounded | `3/3` | `1.44` | `95` | `3471` | `596` | `2407 MiB` | `38.0` |
+| Qwen3.5-2B | Vulkan | prose | `36/60` | `0.43` | `611` | `1107` | `1594` | `2094 MiB` | `38.0` |
+| Qwen3.5-2B | Vulkan | grounded | `4/10` | `1.31` | `158` | `1590` | `603` | `2097 MiB` | `38.0` |
+| Qwen3.5-2B | Hexagon | prose | `3/8` | `0.03` | `72` | `319` | `3480` | `1119 MiB` | `38.0` |
+| Qwen3.5-2B | Hexagon | grounded | `1/1` | `1.81` | `11` | `2011` | `190` | `1121 MiB` | `38.0` |
+| Qwen3.5-2B | Hybrid | prose | `2/8` | `0.03` | `82` | `445` | `3440` | `2169 MiB` | `37.5` |
+| Qwen3.5-2B | Hybrid | grounded | `2/6` | `1.31` | `52` | `2694` | `649` | `2180 MiB` | `33.4` |
+| Gemma 4 E4B | Vulkan | prose | `62/128` | `0.95` | `912` | `5385` | `282` | `4205 MiB` | `38.0` |
+| Gemma 4 E4B | Vulkan | grounded | `2/2` | `2.17` | `150` | `5250` | `104` | `3913 MiB` | `37.6` |
+| Gemma 4 E4B | Hexagon | prose | `53/77` | `0.74` | `757` | `5869` | `1174` | `2327 MiB` | `37.8` |
+| Gemma 4 E4B | Hexagon | grounded | `1/1` | `2.17` | `64` | `5899` | `151` | `1765 MiB` | `38.0` |
+| Gemma 4 E4B | Hybrid | prose | `41/57` | `0.49` | `868` | `4239` | `3276` | `3935 MiB` | `38.0` |
+| Gemma 4 E4B | Hybrid | grounded | `1/1` | `2.17` | `44` | `5876` | `149` | `3958 MiB` | `38.0` |
+| Qwen3.5-4B | Vulkan | prose | `82/124` | `1.82` | `1318` | `4111` | `128` | `3812 MiB` | `38.0` |
+| Qwen3.5-4B | Vulkan | grounded | `1/3` | `2.24` | `50` | `3433` | `66` | `3999 MiB` | `38.0` |
+| Qwen3.5-4B | Hexagon | prose | `38/51` | `0.43` | `942` | `2914` | `4011` | `2306 MiB` | `37.9` |
+| Qwen3.5-4B | Hexagon | grounded | `1/3` | `2.24` | `57` | `5604` | `65` | `2227 MiB` | `38.0` |
+| Qwen3.5-4B | Hybrid | prose | `42/56` | `0.49` | `1034` | `3346` | `3558` | `4194 MiB` | `38.0` |
+| Qwen3.5-4B | Hybrid | grounded | `1/3` | `2.24` | `55` | `5431` | `63` | `3716 MiB` | `37.4` |
+
+**I2. Cost of checking drafts, bit-exact with one-token decode.** Vulkan verify now uses INT8 dot products (`dp4a`) where the device has them. `B` = tokens per step; ratio = `B=4` step / plain step:
+
+| Model (Vulkan) | `B=4`, `dp4a` |
+| :--- | :---: |
+| Qwen3.5-2B | **`1.63×`** |
+| Gemma 4 E2B | **`1.41×`** |
+| Qwen3.5-4B | **`2.08×`** |
+| Gemma 4 E4B | **`1.42×`** |
+
+- The previous kernel needed `3.1–3.5×` on these models.
+- `dp4a`: 0 of 45 checks differ on all four dense models. It rounds activations to INT8, so plain Vulkan text can differ from earlier builds. `AEGON_VK_VERIFY_KERNEL=cur` selects the old kernel.
+- Two other candidates (`fp16`, `tloop`) were exact on the RTX 3090 but **wrong on Adreno**, and were removed with four slower ones.
+- 35B on Hexagon: 0 of 77 checks differ (was 11 of 77). Median `264 / 419 / 559 / 676 ms` for `B=1..4`.
+
+**I3. Bugs found on the way, all fixed.**
+
+- *Drafter, ARM only:* an assembly register constraint corrupted half of the Gemma drafter's KV reads, so almost nothing was accepted on the phone.
+- *Vulkan Gemma:* drafting stopped for good after 512 tokens. Exact past the window and the KV ring wrap on PC; past the window on the phone (E2B).
+- *MoE prefetch (old):* a stale worker could fill a reused expert slot with another expert's bytes. Stress test: 8 of 200 runs failed before, 0 of 200 after.
+- *Desktop Vulkan only:* after about 10 contexts in one process, the NVIDIA cards vanished from the device list. One idle instance now keeps the driver loaded.
+
+**I4. Open.** Plain Vulkan decode of Gemma slows a lot with a ~600-token prompt (E2B `23.9 → 14.9 tok/s`). The old kernels do it too, so GPU attention cost is the next target. About 90 s of continuous GPU load halves the GPU clock limit; runs whose mean limit fell below 900 MHz are repeated once and marked.
 
 ---
 
