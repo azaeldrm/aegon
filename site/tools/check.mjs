@@ -190,6 +190,35 @@ for (const [width, height] of [[390, 844], [1440, 900]]) for (const reducedMotio
   return bad;
 }]);
 
+cases.push(["ripple ends before the next one", async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  await page.addInitScript(() => { // step the clock by hand
+    let t = 0, queue = [];
+    performance.now = () => t;
+    window.requestAnimationFrame = (f) => queue.push(f);
+    window.cancelAnimationFrame = () => { queue = []; };
+    window.stepTo = (ms) => { while (t < ms) { t += 20; const run = queue; queue = []; run.forEach((f) => f(t)); } };
+  });
+  await page.goto(origin + "/");
+  await page.waitForSelector(".ripple");
+  await page.waitForTimeout(200);
+  const bad = await page.evaluate(() => {
+    const c = document.querySelector(".ripple"), still = [];
+    const copy = new OffscreenCanvas(c.width, c.height).getContext("2d", { willReadFrequently: true });
+    for (let ms = 100; ms <= 9200; ms += 100) {
+      stepTo(ms);
+      copy.clearRect(0, 0, c.width, c.height); copy.drawImage(c, 0, 0);
+      if (!copy.getImageData(0, 0, c.width, c.height).data.some((v) => v)) still.push(ms);
+    }
+    const quiet = still.filter((ms) => ms < 4500).length * 100;
+    const moves = !still.includes(500) && !still.includes(5100);
+    return [...(moves ? [] : ["no ripple at 0.5 s or 5.1 s"]), ...(quiet >= 2000 ? [] : [`only ${quiet} ms still between ripples`])];
+  });
+  await context.close();
+  return bad;
+}]);
+
 cases.push(["theme toggle", async () => {
   const { context, page, bad } = await open({ colorScheme: "light" });
   if (await bg(page) !== DARK) bad.push("does not start dark when the system is light");

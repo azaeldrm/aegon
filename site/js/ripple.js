@@ -24,7 +24,8 @@
   }
 
   const STARTS = [[.77, .35], [.97, .88], [.64, .09], [.9, .55]]; // where each wave begins, in turn, as a share of what is visible
-  const EVERY = 4600, WIDTH = 150, REACH = 2400;
+  const EVERY = 4600, WIDTH = 150;
+  const CALM = 1, END = 2.2; // seconds: a ripple starts to die down, then is completely still until the next drop
   // Like a drop landing in water: the ring bursts outwards, then settles to a steady pace.
   const spread = (s) => 380 * s + 190 * (1 - Math.exp(-s / .45));
   const LOOK = {
@@ -50,28 +51,28 @@
       ctx[i === from ? "moveTo" : "lineTo"](t.x + x * inset, t.y + y * inset);
     }
   };
-  // A crest with weaker rings following it, fading with distance from where the drop landed.
-  const height = (t) => {
-    let sum = 0;
-    const newest = Math.floor(clock / EVERY);
-    for (let n = Math.max(0, newest - 1); n <= newest; n++) {
-      const front = spread((clock - n * EVERY) / 1000);
-      const [u, v] = STARTS[n % STARTS.length];
-      const sx = (u * w - dx) / scale, sy = (v * h - dy) / scale;
-      const d = Math.hypot(t.x - sx, t.y - sy), off = (d - front) / WIDTH;
-      if (off > 1.5 || off < -8 || front > REACH) continue;
-      const envelope = off > 0 ? Math.exp(-off * off * 2) : Math.exp(off / 2.6);
-      sum += Math.cos(off * 2.9) * envelope * Math.min(1, front / 80) / (1 + front / 1500);
-    }
-    return Math.max(-1, Math.min(1, sum));
+  // A crest with a weaker ring following it, fading with distance from where the drop landed.
+  const height = (t, drop) => {
+    const off = (Math.hypot(t.x - drop.x, t.y - drop.y) - drop.front) / WIDTH;
+    if (off > 1.5 || off < -4) return 0;
+    const envelope = off > 0 ? Math.exp(-off * off * 2) : Math.exp(off / 1.3);
+    return Math.cos(off * 2.9) * envelope * drop.power;
   };
   const draw = () => {
     const look = LOOK[document.documentElement.dataset.theme === "light" ? "light" : "dark"];
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    const age = clock % EVERY / 1000;
+    if (age >= END) return;
+    const [u, v] = STARTS[Math.floor(clock / EVERY) % STARTS.length];
+    const front = spread(age), left = Math.min(1, (END - age) / (END - CALM));
+    const drop = {
+      x: (u * w - dx) / scale, y: (v * h - dy) / scale, front,
+      power: Math.min(1, front / 80) / (1 + front / 1500) * left * left * (3 - 2 * left),
+    };
     ctx.setTransform(scale * ratio, 0, 0, scale * ratio, dx * ratio, dy * ratio);
     for (const t of tiles) {
-      const a = height(t) * t.k;
+      const a = height(t, drop) * t.k;
       if (Math.abs(a) < .012) continue;
       path(t, 0, 6, 1);
       ctx.fillStyle = a > 0 ? `rgba(${look.up},${a * look.fill})` : `rgba(${look.down},${-a * look.dip})`;
@@ -89,7 +90,8 @@
     }
   };
   const tick = (now) => {
-    clock += Math.min(50, now - last); // after a pause, carry on from where it stopped
+    // After a pause, carry on from where it stopped. The first frame can be stamped slightly before `last`.
+    clock += Math.max(0, Math.min(50, now - last));
     last = now;
     draw();
     frame = requestAnimationFrame(tick);
