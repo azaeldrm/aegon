@@ -34,7 +34,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          APK="aegon-chat-${TAG}-arm64.apk"
+          APK="aegon-bench-${TAG}-arm64.apk"
           gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "${APK}" --dir "${RUNNER_TEMP}/apk"
           node site/tools/release.mjs "${RUNNER_TEMP}/apk/${APK}" "${TAG#v}"
           sed -i "s|https://github.com/azaeldrm/aegon|https://github.com/${GITHUB_REPOSITORY}|g" site/index.html

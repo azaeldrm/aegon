@@ -14,7 +14,7 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory site
 node site/tools/release.mjs <path to the APK> <version>
 ```
 
-This copies the APK to `site/downloads/aegon-chat-<version>.apk` and writes the version, size and SHA-256 into `index.html`. Commit `index.html`; the APK is gitignored. Delete older APKs from `downloads/` yourself.
+This copies the APK to `site/downloads/aegon-bench-<version>.apk` and writes the version, size and SHA-256 into `index.html`. Commit `index.html`; the APK is gitignored. Delete older APKs from `downloads/` yourself.
 
 ## Add a model to the charts
 

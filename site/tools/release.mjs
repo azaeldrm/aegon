@@ -13,7 +13,7 @@ if (!apk || !/^\d+\.\d+\.\d+[\w.-]*$/.test(version ?? "")) {
 const site = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const page = path.join(site, "index.html");
 const data = fs.readFileSync(apk);
-const name = `aegon-chat-${version}.apk`;
+const name = `aegon-bench-${version}.apk`;
 const values = {
   version,
   size: `${(data.length / 1e6).toFixed(1)} MB`,
