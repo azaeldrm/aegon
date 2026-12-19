@@ -24,7 +24,7 @@ Add it to `site/tools/benchmarks.json` (sizes and memory in GB, load in seconds,
 node site/tools/benchmarks.mjs
 ```
 
-This rewrites the two speed charts and the full table in `index.html`. Keep the conditions as close as possible; the page leaves them out, and `BENCHMARKS.md` records them. The opening figures and the profile sizes are edited by hand.
+This rewrites the two speed charts in `index.html`. Sizes, load times and memory stay in the JSON as a record; the page does not show them. Keep the conditions as close as possible; the page leaves them out, and `BENCHMARKS.md` records them. The opening figures and the profile sizes are edited by hand.
 
 ## Check
 
@@ -47,5 +47,5 @@ The workflow downloads the APK from the release, writes its version, size and SH
 
 ## Content rules
 
-- Every number comes from `BENCHMARKS.md`. The charts and first table are section 2c, except the Vulkan rows for Gemma and Qwen3.5: those are the `q3_m` Vulkan runs in 2.A–2.D, with peak memory from 2b. Leave test conditions and before-and-after engine results off the page.
+- Every number comes from `BENCHMARKS.md`. The charts are section 2c, except the Vulkan rows for Gemma and Qwen3.5: those are the `q3_m` Vulkan runs in 2.A–2.D, with peak memory from 2b. Leave test conditions and before-and-after engine results off the page.
 - Marks, icons, backdrops and fonts are copied unchanged from the design deck. The marks and icons are also inlined at the top of `index.html`; update both together.
