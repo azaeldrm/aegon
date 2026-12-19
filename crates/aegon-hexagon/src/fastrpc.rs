@@ -186,7 +186,11 @@ impl FastRpc {
 
     pub fn invoke(&self, handle: u64, method: u32, n_in: u32, n_out: u32, args: &mut [RemoteArg]) -> Result<(), String> {
         let sc = remote_scalars_make(method, n_in, n_out);
+        let t = aegon_core::moe_prof::start();
         let rc = unsafe { (self.remote_handle64_invoke)(handle, sc, args.as_mut_ptr()) };
+        if let Some(t) = t {
+            aegon_core::moe_prof::RPC.add(t);
+        }
         if rc == 0 {
             Ok(())
         } else {

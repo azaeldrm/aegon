@@ -370,6 +370,22 @@ impl WeightSource {
         }
     }
 
+    /// Ask the OS to start reading a row that [`lookup_row_f32`](Self::lookup_row_f32) will need soon.
+    pub fn hint_row(&self, logical_name: &str, row_idx: usize) {
+        let (bytes, stride, rows) = match self.matrix(logical_name) {
+            Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols }) => (bytes, q4_row_stride_bytes(cols), rows),
+            Ok(TensorView::Gguf { ggml_type, bytes, rows, cols }) => match ggml_type.row_bytes(cols) {
+                Ok(stride) => (bytes, stride, rows),
+                Err(_) => return,
+            },
+            _ => return,
+        };
+        let r = row_idx.min(rows.saturating_sub(1));
+        if let Some(row) = bytes.get(r * stride..(r + 1) * stride) {
+            crate::moe_prefetch::madvise_willneed(row.as_ptr(), row.len());
+        }
+    }
+
     /// Dequantize a single row `row_idx` of a 2D embedding/PLE table into `dst[0..cols]`.
     pub fn lookup_row_f32(&self, logical_name: &str, row_idx: usize, dst: &mut [f32]) -> Result<(), String> {
         let view = self.matrix(logical_name)?;

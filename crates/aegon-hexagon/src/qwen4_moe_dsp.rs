@@ -21,9 +21,10 @@ use aegon_core::moe_cache::{
     CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
     GroupedPlan, SlotDecision, plan_slabs,
 };
+use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
     PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
-    predict_router_topk_with_scores,
+    RouterI8,
 };
 use aegon_core::quant::{
     f16_to_f32, q2_g32_total_bytes, q2_g64_total_bytes, q4_g32_scales_offset, quantize_act_q8_g32,
@@ -1288,6 +1289,11 @@ struct PrefillExpertPlan<'a> {
     miss_jobs: Vec<Option<MissJob<'a>>>,
 }
 
+/// Hexagon's 19.2 MHz `utimer` ticks to nanoseconds.
+fn utimer_ns(ticks: u64) -> u64 {
+    ticks * 10_000 / 192
+}
+
 #[inline]
 fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     let g_len = en.gate_bytes;
@@ -1296,6 +1302,15 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     let u_off = g_len;
     let d_off = u_off + u_len;
 
+    // Bit i: was the i-th expert already in the file cache before we asked for it?
+    let mut ram = 0u32;
+    if moe_prof::on() {
+        for (i, job) in slice.iter().enumerate() {
+            if let MissSrc::AegonQ2G32(blob) = &job.src {
+                ram |= (moe_prof::in_ram(blob.as_ptr(), blob.len()) as u32) << i;
+            }
+        }
+    }
     for job in slice {
         match job.src {
             MissSrc::AegonQ2G32(blob) => madvise_willneed(blob.as_ptr(), blob.len()),
@@ -1311,8 +1326,13 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
         match job.src {
             MissSrc::AegonQ2G32(blob) => {
                 let tot = g_len + u_len + d_len;
+                let t = moe_prof::start();
                 dst[0..tot].copy_from_slice(&blob[..tot]);
                 dst[tot..tot + 128].fill(0);
+                if let Some(t) = t {
+                    if ram & 1 == 1 { &moe_prof::DEMAND_RAM } else { &moe_prof::DEMAND_FLASH }.add(t);
+                    ram >>= 1;
+                }
             }
             MissSrc::Gguf { gate, up, down } => {
                 dst[0..g_len].copy_from_slice(&gate[..g_len]);
@@ -1455,12 +1475,12 @@ fn predict_batch_lookahead_experts(
     mixed_in_b: &[f32],
     batch: usize,
     hs: usize,
-    router_weight: &[f32],
+    router: &RouterI8,
     num_experts: usize,
     top_k: usize,
     max_candidates: usize,
     out_candidates: &mut Vec<u32>,
-    scratch: &mut Vec<f32>,
+    scratch: &mut Vec<i16>,
 ) {
     out_candidates.clear();
     if batch == 0 || hs == 0 || num_experts == 0 || top_k == 0 || max_candidates == 0 {
@@ -1471,12 +1491,8 @@ fn predict_batch_lookahead_experts(
     let mut tok_scores = [0.0f32; 16];
 
     if batch == 1 {
-        let n = predict_router_topk_with_scores(
+        let n = router.predict(
             &mixed_in_b[..hs],
-            None,
-            1e-6,
-            router_weight,
-            num_experts,
             &mut tok_top[..k],
             Some(&mut tok_scores[..k]),
             scratch,
@@ -1488,12 +1504,8 @@ fn predict_batch_lookahead_experts(
     let mut votes: Vec<(u32, f32)> = vec![(0u32, f32::NEG_INFINITY); num_experts];
     let mut seen: Vec<u32> = Vec::with_capacity(batch * k);
     for t in 0..batch {
-        let n = predict_router_topk_with_scores(
+        let n = router.predict(
             &mixed_in_b[t * hs..(t + 1) * hs],
-            None,
-            1e-6,
-            router_weight,
-            num_experts,
             &mut tok_top[..k],
             Some(&mut tok_scores[..k]),
             scratch,
@@ -1639,7 +1651,11 @@ impl HexagonCacheEngine {
         slot: usize,
         payload_bytes: usize,
     ) -> bool {
+        let t = moe_prof::start();
         let outcome = self.prefetch_pool.wait_slot(slot);
+        if let Some(t) = t {
+            moe_prof::WAIT_PREFETCH.add(t);
+        }
         if let Some(pos) = self.inflight_slots.iter().position(|&(s, _)| s == slot) {
             self.inflight_slots.swap_remove(pos);
         }
@@ -2814,6 +2830,23 @@ pub struct Qwen4MoePleState {
     pub dilation: usize,
 }
 
+/// Rows of the n-gram embedding table for `token_id`: the bigram heads, then the trigram heads.
+/// `prev` holds the two tokens before it, oldest first.
+fn ngram_rows(cfg: &Qwen4MoeConfig, token_id: u32, prev: [u32; 2]) -> impl Iterator<Item = usize> + '_ {
+    let m = &cfg.ple_layer_multipliers;
+    let bi = (token_id as u64).wrapping_mul(m[0]) ^ (prev[1] as u64).wrapping_mul(m[1]);
+    let tri = bi ^ (prev[0] as u64).wrapping_mul(m[2]);
+    let per = cfg.ple_heads_per_ngram;
+    (0..2 * per).map(move |h| {
+        let mix = if h < per { bi } else { tri };
+        (mix % cfg.ple_head_vocab_sizes[h] + cfg.ple_head_offsets[h]) as usize
+    })
+}
+
+fn next_prev_tokens(cfg: &Qwen4MoeConfig, token_id: u32, prev: [u32; 2]) -> [u32; 2] {
+    if token_id == cfg.ple_eos_token_id { [cfg.ple_eos_token_id; 2] } else { [prev[1], token_id] }
+}
+
 type PleState = Qwen4MoePleState;
 
 impl Qwen4MoePleState {
@@ -2937,12 +2970,16 @@ pub struct Qwen4MoeHexagonSession {
     snap_dsp_va: u64,
     expert_cache: HexagonExpertCache,
     lookahead_enabled: bool,
+    /// 8-bit router per layer; empty when lookahead is off.
+    lookahead_routers: Vec<RouterI8>,
+    /// How many of the predicted experts to load early while decoding (`AEGON_MOE_PREFETCH_TOP`).
+    prefetch_top: usize,
     profile: bool,
     prof_tokens: u64,
     lookahead_hidden: Vec<f32>,
     lookahead_mixed_b: Vec<f32>,
     lookahead_eids: Vec<u32>,
-    lookahead_scratch: Vec<f32>,
+    lookahead_scratch: Vec<i16>,
     ple_state: Option<PleState>,
     verify_ple_snaps: PleVerifySnapshots,
     verify_h_streams_b: Vec<f32>,
@@ -3046,6 +3083,13 @@ impl Qwen4MoeHexagonSession {
         };
 
         let lookahead_enabled = moe_lookahead_enabled();
+        let lookahead_routers = if lookahead_enabled {
+            (0..model.cfg.num_hidden_layers)
+                .map(|l| RouterI8::new(model.layer_router_f32(l), model.cfg.num_experts))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let profile = profile_enabled();
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
 
@@ -3061,6 +3105,8 @@ impl Qwen4MoeHexagonSession {
             snap_dsp_va,
             expert_cache,
             lookahead_enabled,
+            lookahead_routers,
+            prefetch_top: std::env::var("AEGON_MOE_PREFETCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             profile,
             prof_tokens: 0,
             lookahead_hidden: vec![0.0f32; hs],
@@ -3161,43 +3207,13 @@ impl Qwen4MoeHexagonSession {
         let hc = cfg.hc_count;
         let hc_hs = cfg.hc_hidden_size();
         let eps = cfg.rms_norm_eps;
-        let h_per = cfg.ple_heads_per_ngram;
-        let h_dim = cfg.ple_head_dim;
 
+        let t_prof = moe_prof::start();
         let ple_st = self.ple_state.as_mut().ok_or("missing PLE state")?;
-        let t0 = token_id as u64;
-        let t1 = ple_st.prev_tokens[1] as u64;
-        let t2 = ple_st.prev_tokens[0] as u64;
-
-        if token_id == cfg.ple_eos_token_id {
-            ple_st.prev_tokens = [cfg.ple_eos_token_id; 2];
-        } else {
-            ple_st.prev_tokens[0] = ple_st.prev_tokens[1];
-            ple_st.prev_tokens[1] = token_id;
-        }
-
-        let m0 = cfg.ple_layer_multipliers[0];
-        let m1 = cfg.ple_layer_multipliers[1];
-        let m2 = cfg.ple_layer_multipliers[2];
-        let mix_bi = (t0.wrapping_mul(m0)) ^ (t1.wrapping_mul(m1));
-        let mix_tri = mix_bi ^ (t2.wrapping_mul(m2));
-
-        for h in 0..h_per {
-            let row = (mix_bi % cfg.ple_head_vocab_sizes[h]) + cfg.ple_head_offsets[h];
-            model.weights.lookup_row_f32(
-                "per_layer_token_embd.weight",
-                row as usize,
-                &mut self.ple_emb[h * h_dim..(h + 1) * h_dim],
-            )?;
-        }
-        for h in 0..h_per {
-            let gh = h_per + h;
-            let row = (mix_tri % cfg.ple_head_vocab_sizes[gh]) + cfg.ple_head_offsets[gh];
-            model.weights.lookup_row_f32(
-                "per_layer_token_embd.weight",
-                row as usize,
-                &mut self.ple_emb[gh * h_dim..(gh + 1) * h_dim],
-            )?;
+        let rows = ngram_rows(cfg, token_id, ple_st.prev_tokens);
+        ple_st.prev_tokens = next_prev_tokens(cfg, token_id, ple_st.prev_tokens);
+        for (row, emb) in rows.zip(self.ple_emb.chunks_exact_mut(cfg.ple_head_dim)) {
+            model.weights.lookup_row_f32("per_layer_token_embd.weight", row, emb)?;
         }
 
         let emb_dim = self.ple_emb.len();
@@ -3260,7 +3276,24 @@ impl Qwen4MoeHexagonSession {
 
         ple_st.conv_hist[r0 * hc_hs..(r0 + 1) * hc_hs].copy_from_slice(&self.ple_gv_n);
         ple_st.ring_pos = (r0 + 1) % st_len;
+        if let Some(t) = t_prof {
+            moe_prof::NGRAM_ROWS.add(t);
+        }
         Ok(())
+    }
+
+    /// Start reading the n-gram rows of the next `tokens` from flash while layer 0 runs. They are
+    /// scattered over gigabytes, and looked up one by one each could wait for its own read.
+    fn hint_ngram_rows(&self, tokens: &[u32]) {
+        let cfg = &self.model.cfg;
+        let Some(ple_st) = &self.ple_state else { return };
+        let mut prev = ple_st.prev_tokens;
+        for &tok in tokens {
+            for row in ngram_rows(cfg, tok, prev) {
+                self.model.weights.hint_row("per_layer_token_embd.weight", row);
+            }
+            prev = next_prev_tokens(cfg, tok, prev);
+        }
     }
 
     fn invoke_layer_start(
@@ -3315,7 +3348,7 @@ impl Qwen4MoeHexagonSession {
                     },
                 },
             ];
-            model.rpc.invoke(model.dsp_handle, 8, 3, 3, &mut args)
+            model.rpc.invoke(model.dsp_handle, 8, 3, 3, &mut args)?;
         } else {
             let mut args = [
                 RemoteArg {
@@ -3349,8 +3382,12 @@ impl Qwen4MoeHexagonSession {
                     },
                 },
             ];
-            model.rpc.invoke(model.dsp_handle, 8, 3, 2, &mut args)
+            model.rpc.invoke(model.dsp_handle, 8, 3, 2, &mut args)?;
         }
+        if moe_prof::on() {
+            moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[1]));
+        }
+        Ok(())
     }
 
     fn invoke_moe_step(
@@ -3424,7 +3461,12 @@ impl Qwen4MoeHexagonSession {
             },
         });
 
-        model.rpc.invoke(model.dsp_handle, method, n_in, 3, &mut args)
+        model.rpc.invoke(model.dsp_handle, method, n_in, 3, &mut args)?;
+        if moe_prof::on() {
+            moe_prof::DSP_EXPERTS.add_ns(utimer_ns(stats[2]));
+            moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[3]));
+        }
+        Ok(())
     }
 
     fn collapse_output_hc_single(
@@ -3672,16 +3714,55 @@ impl Qwen4MoeHexagonSession {
     }
 
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        if compute_logits && moe_prof::on() && std::env::var("AEGON_MOE_REPLAY").is_ok_and(|v| v == "1") {
+            return self.forward_token_twice(token_id);
+        }
+        self.forward_token_once(token_id, compute_logits)
+    }
+
+    /// Measurement only (`AEGON_MOE_REPLAY=1`): run the token, rewind, and run it again with every
+    /// expert it needs already in memory. The second run's time is what a token costs without loads.
+    fn forward_token_twice(&mut self, token_id: u32) -> Result<(), String> {
+        let model = Arc::clone(&self.model);
+        moe_prof::set_phase(moe_prof::UNTIMED);
+        let (pos, h, ple) = (self.pos, self.h_streams.clone(), self.ple_state.clone());
+        let state = self.save_deltanet_state_for_debug(&model)?;
+        moe_prof::set_phase(moe_prof::NORMAL);
+        self.forward_token_once(token_id, true)?;
+        moe_prof::set_phase(moe_prof::UNTIMED);
+        let logits = self.logits.clone();
+        self.expert_cache.drain_prefetches();
+        self.pos = pos;
+        self.h_streams.copy_from_slice(&h);
+        self.ple_state = ple;
+        self.restore_deltanet_state_for_debug(&model, &state)?;
+        let lookahead = std::mem::replace(&mut self.lookahead_enabled, false);
+        moe_prof::set_phase(moe_prof::WARM);
+        let res = self.forward_token_once(token_id, true);
+        moe_prof::set_phase(moe_prof::NORMAL);
+        self.lookahead_enabled = lookahead;
+        res?;
+        let diff = logits.iter().zip(&self.logits).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        if diff != 0 {
+            eprintln!("[moe-prof] replay at {pos} changed {diff} logits");
+        }
+        Ok(())
+    }
+
+    fn forward_token_once(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let t_step = moe_prof::start();
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         let hc = cfg.hc_count;
         let top_k = cfg.num_experts_per_tok;
         let stats_before = self.expert_cache.stats();
+
+        self.hint_ngram_rows(&[token_id]);
 
         // 1. Token embedding -> repeat across 4 HC streams
         model
@@ -3734,14 +3815,15 @@ impl Qwen4MoeHexagonSession {
             // (`g_q4_mixed_in`) using Layer l+1's RAM-resident F32 router, and submit background
             // PrefetchPool jobs to overlap with Layer l's MoE + Layer l+1's fused dense trunk!
             if self.lookahead_enabled && have_lookahead_hidden && l + 1 < cfg.num_hidden_layers {
+                let t = moe_prof::start();
                 predict_batch_lookahead_experts(
                     &self.lookahead_hidden,
                     1,
                     hs,
-                    model.layer_router_f32(l + 1),
+                    &self.lookahead_routers[l + 1],
                     cfg.num_experts,
                     top_k,
-                    top_k,
+                    top_k.min(self.prefetch_top),
                     &mut self.lookahead_eids,
                     &mut self.lookahead_scratch,
                 );
@@ -3751,6 +3833,9 @@ impl Qwen4MoeHexagonSession {
                     &model.expert_names[l + 1],
                     &self.lookahead_eids,
                 );
+                if let Some(t) = t {
+                    moe_prof::PREDICT.add(t);
+                }
             }
 
             let can_fuse_next =
@@ -3826,7 +3911,11 @@ impl Qwen4MoeHexagonSession {
                 )?;
             } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
                 // Balanced 1-RPC Method 9: avoids second RPC + 4-HVX imbalance on 1-miss or cold layers!
+                let t = moe_prof::start();
                 run_miss_jobs(&plan.miss_jobs, en, slot_stride);
+                if let Some(t) = t {
+                    moe_prof::DEMAND_SYNC.add(t);
+                }
                 let mut all_exec = Vec::with_capacity(plan.hits.len() + plan.miss_exec.len());
                 all_exec.extend_from_slice(&plan.hits);
                 all_exec.extend_from_slice(&plan.miss_exec);
@@ -3843,6 +3932,7 @@ impl Qwen4MoeHexagonSession {
             } else {
                 // Partial hit: TRUE concurrent Hexagon v75 (Method 14 hits) + ARM64 UFS (misses)!
                 let hit_step = make_base_step(plan.hits.len(), &plan.hits, false);
+                let t = moe_prof::start();
                 let rpc_res: Result<(), String> = std::thread::scope(|s| {
                     let rpc_handle = s.spawn(|| {
                         let mut hit_stats = [0u64; 4];
@@ -3860,7 +3950,13 @@ impl Qwen4MoeHexagonSession {
                                 },
                             },
                         ];
-                        model.rpc.invoke(model.dsp_handle, 14, 1, 1, &mut hit_args)
+                        let t = moe_prof::start();
+                        let res = model.rpc.invoke(model.dsp_handle, 14, 1, 1, &mut hit_args);
+                        if let Some(t) = t {
+                            moe_prof::RPC_OVERLAP.add(t);
+                            moe_prof::DSP_EXPERTS.add_ns(utimer_ns(hit_stats[1]));
+                        }
+                        res
                     });
                     run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride);
                     rpc_handle
@@ -3868,6 +3964,9 @@ impl Qwen4MoeHexagonSession {
                         .map_err(|_| "Method 14 worker thread panicked".to_string())?
                 });
                 rpc_res?;
+                if let Some(t) = t {
+                    moe_prof::DEMAND_OVERLAP.add(t);
+                }
 
                 // Complete ONLY missed/prefetched-sync experts + HC inject + fused next_layer via Method 15!
                 let miss_step = make_base_step(plan.miss_exec.len(), &plan.miss_exec, true);
@@ -3917,7 +4016,13 @@ impl Qwen4MoeHexagonSession {
             return Ok(());
         }
 
-        self.compute_final_logits(&model)
+        let t = moe_prof::start();
+        let res = self.compute_final_logits(&model);
+        if let (Some(t), Some(t_step)) = (t, t_step) {
+            moe_prof::LOGITS.add(t);
+            moe_prof::STEP.add(t_step);
+        }
+        res
     }
 
     fn invoke_prefill_moe_chunk(
@@ -4031,6 +4136,8 @@ impl Qwen4MoeHexagonSession {
         let top_k = cfg.num_experts_per_tok;
         let mut dummy_in = [0.0f32; 1];
         let mut trunk_stats = [0u64; 4];
+
+        self.hint_ngram_rows(chunk_toks);
 
         // 1. Embeddings + RoPE tables for all `batch` tokens
         for (t, &tok) in chunk_toks.iter().enumerate() {
@@ -4235,7 +4342,7 @@ impl Qwen4MoeHexagonSession {
                     &self.lookahead_mixed_b[..batch * hs],
                     batch,
                     hs,
-                    model.layer_router_f32(l + 1),
+                    &self.lookahead_routers[l + 1],
                     cfg.num_experts,
                     top_k,
                     max_cand,
@@ -5007,6 +5114,7 @@ impl Qwen4MoeHexagonSession {
                 self.expert_cache.slot_count()
             );
         }
+        moe_prof::report("prefill"); // Start decode with clean counters.
         Ok(())
     }
 }
@@ -5096,6 +5204,7 @@ impl Drop for Qwen4MoeHexagonSession {
     fn drop(&mut self) {
         self.expert_cache.drain_prefetches();
         if self.profile && self.prof_tokens > 0 {
+            moe_prof::report("decode");
             let st = self.expert_cache.stats();
             let tot = st.hits + st.misses;
             let cache_mib = self.expert_cache.total_bytes() / (1024 * 1024);
@@ -5517,7 +5626,7 @@ mod tests {
         let h1 = [0.5f32, 0.0, 1.0, 0.0];
         let mut out = Vec::new();
         let mut scratch = Vec::new();
-        predict_batch_lookahead_experts(&h1, 1, hs, &router, num_experts, 2, 2, &mut out, &mut scratch);
+        predict_batch_lookahead_experts(&h1, 1, hs, &RouterI8::new(&router, num_experts), num_experts, 2, 2, &mut out, &mut scratch);
         assert_eq!(out, vec![2, 0]);
 
         // Batch B=3: all 3 tokens pick expert 1; 2 tokens pick expert 0; 1 token picks expert 3
@@ -5526,7 +5635,7 @@ mod tests {
             0.7f32, 1.0, 0.0, 0.0, // top-2: 1, 0
             0.0f32, 1.0, 0.0, 0.9, // top-2: 1, 3
         ];
-        predict_batch_lookahead_experts(&h3, 3, hs, &router, num_experts, 2, 3, &mut out, &mut scratch);
+        predict_batch_lookahead_experts(&h3, 3, hs, &RouterI8::new(&router, num_experts), num_experts, 2, 3, &mut out, &mut scratch);
         assert_eq!(out, vec![1, 0, 3]);
     }
 
