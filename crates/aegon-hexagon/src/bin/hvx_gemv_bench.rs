@@ -1390,6 +1390,13 @@ fn run_verify_batch_exact_suite(
         ("E2B_ple",    1536,   256, false),
         ("E4B_ple",    2560,   256, false),
         ("odd_256",      17,   256, false),
+        // Qwen4-35B-A3B MoE dense trunk & shared-expert Q4_G32 shapes (incl. cols=512 & cols=256)
+        ("Q4M_hcDn",    260,  8192, false),
+        ("Q4M_hcUp",   8192,   256, false),
+        ("Q4M_shDn",   2048,   512, false),
+        ("Q4M_shGU",    512,  2048, false),
+        ("Q4M_qkvG",  12288,  2048, false),
+        ("Q4M_ssmO",   2048,  4096, false),
     ];
     let max_b = 4usize;
 
@@ -1641,6 +1648,151 @@ fn run_verify_batch_exact_suite(
             rpc.free_rpcmem(mat_rpc);
         }
 
+        rpc.free_rpcmem(x_rpc);
+        rpc.free_rpcmem(y_rpc);
+    }
+
+    // ---- 3. Q2_G32 & Q2_G64 Trunk + Multi-Token MoE (Method 23 moe_mode=0 & moe_mode=1) ----
+    println!("\n=== Bit-for-Bit Batched (B=2,3,4) vs Single-Row (B=1) Verification (Q2_G32 & Q2_G64 Trunk + MoE) ===");
+    let q2_shapes: &[(&str, bool, usize, usize, u32)] = &[
+        ("Q2G32_expGU_h0", false,  512, 2048, 0),
+        ("Q2G32_expDn_h0", false, 2048,  512, 0),
+        ("Q2G32_expGU_h6", false,  512, 2048, 6),
+        ("Q2G32_expDn_h6", false, 2048,  512, 6),
+        ("Q2G32_odd512",   false,   33,  512, 0),
+        ("Q2G64_expGU_h0", true,   512, 2048, 0),
+        ("Q2G64_expDn_h0", true,  2048,  512, 0),
+        ("Q2G64_expDn_h6", true,  2048,  512, 6),
+        ("Q2G64_odd512",   true,    33,  512, 0),
+    ];
+    for &(label, is_g64, rows, cols, had_log2) in q2_shapes {
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for (i, w) in w_f32.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            *w = v * 0.09;
+        }
+        let mut x_all = vec![0.0f32; max_b * cols];
+        for t in 0..max_b {
+            for c in 0..cols {
+                x_all[t * cols + c] =
+                    (((c as f32) * (0.09 + 0.04 * t as f32) + (t as f32) * 0.61).sin()) * 0.65
+                        + (((c as f32) * 0.03 - (t as f32) * 0.37).cos()) * 0.25;
+            }
+        }
+        let (mat, sc_off, total) = if is_g64 {
+            (
+                quantize_matrix_q2_g64(&w_f32, rows, cols),
+                q2_g64_scales_offset(rows, cols),
+                q2_g64_total_bytes(rows, cols),
+            )
+        } else {
+            (
+                quantize_matrix_q2_g32(&w_f32, rows, cols),
+                q2_g32_scales_offset(rows, cols),
+                q2_g32_total_bytes(rows, cols),
+            )
+        };
+        let mat_rpc = rpc.alloc_rpcmem(total)?;
+        let x_rpc = rpc.alloc_rpcmem(max_b * cols * 4)?;
+        let y_rpc = rpc.alloc_rpcmem((max_b * rows + UDMA_CANARY_FLOATS) * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat.as_ptr(), mat_rpc, total);
+            std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_rpc, max_b * cols * 4);
+        }
+        let mut stats = [0u64; 4];
+        let bench_iters = if rows >= 512 { 10u32 } else { 3u32 };
+
+        let mut run_q2_m23 = |t_off: usize, batch: usize, moe_mode: u32, n_it: u32| -> Result<(Vec<f32>, f64), Box<dyn std::error::Error>> {
+            fill_output_with_canary(y_rpc, batch * rows);
+            let p = [
+                rows as u32,
+                cols as u32,
+                sc_off as u32,
+                u32::from(is_g64),
+                had_log2,
+                batch as u32,
+                n_it,
+                0u32,
+                moe_mode,
+            ];
+            let x_ptr = unsafe { x_rpc.add(t_off * cols * 4) };
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: mat_rpc.cast(), n_len: total } },
+                RemoteArg { buf: RemoteBuf { pv: x_ptr.cast(), n_len: batch * cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                RemoteArg { buf: RemoteBuf { pv: y_rpc.cast(), n_len: batch * rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            rpc.invoke(handle, 23, 3, 2, &mut args)?;
+            check_canary(y_rpc, batch * rows, &format!("EXACT Q2 M23 [{label}] B={batch} moe={moe_mode}"))?;
+            let y = unsafe { std::slice::from_raw_parts(y_rpc as *const f32, batch * rows) }.to_vec();
+            let ms = ((stats[1] as f64 / UTIMER_HZ) / n_it as f64) * 1e3;
+            Ok((y, ms))
+        };
+
+        let mut y_ref_b1 = vec![0.0f32; max_b * rows];
+        let mut b1_trunk_ms = 0.0f64;
+        let mut b1_moe_ms = 0.0f64;
+        for t in 0..max_b {
+            let it = if t == 0 { bench_iters } else { 1 };
+            if t == 0 {
+                let _ = run_q2_m23(0, 1, 0, 1)?;
+                let _ = run_q2_m23(0, 1, 1, 1)?;
+            }
+            let (yt, t_ms) = run_q2_m23(t, 1, 0, it)?;
+            let (ym, m_ms) = run_q2_m23(t, 1, 1, it)?;
+            if t == 0 {
+                b1_trunk_ms = t_ms;
+                b1_moe_ms = m_ms;
+            }
+            let (mm, idx, gb, eb, mad) = compare_bits_exact(&ym, &yt);
+            if mm != 0 {
+                rpc.free_rpcmem(mat_rpc);
+                rpc.free_rpcmem(x_rpc);
+                rpc.free_rpcmem(y_rpc);
+                return Err(format!(
+                    "EXACT Q2 M23 B=1 moe vs trunk [{label} {rows}x{cols}] t={t} FAILED: bit_mismatches={mm} first_idx={idx} got=0x{gb:08x} exp=0x{eb:08x} max_abs={mad:.3e}"
+                ).into());
+            }
+            y_ref_b1[t * rows..(t + 1) * rows].copy_from_slice(&yt);
+        }
+
+        let mut line = format!(
+            "EXACT Q2 [{label:<14} {rows:>4}x{cols:<4}] B1(tr={b1_trunk_ms:.3}ms moe={b1_moe_ms:.3}ms)"
+        );
+        for batch in 2..=max_b {
+            let ref_slice = &y_ref_b1[..batch * rows];
+            let _ = run_q2_m23(0, batch, 0, 1)?;
+            let (y_tr, tr_ms) = run_q2_m23(0, batch, 0, bench_iters)?;
+            let (mm_tr, idx, gb, eb, mad) = compare_bits_exact(&y_tr, ref_slice);
+            if mm_tr != 0 {
+                rpc.free_rpcmem(mat_rpc);
+                rpc.free_rpcmem(x_rpc);
+                rpc.free_rpcmem(y_rpc);
+                return Err(format!(
+                    "EXACT Q2 M23 trunk [{label} {rows}x{cols}] B={batch} FAILED: bit_mismatches={mm_tr} first_idx={idx} (t={},r={}) got=0x{gb:08x} exp=0x{eb:08x} max_abs={mad:.3e}",
+                    idx / rows, idx % rows
+                ).into());
+            }
+            let _ = run_q2_m23(0, batch, 1, 1)?;
+            let (y_moe, moe_ms) = run_q2_m23(0, batch, 1, bench_iters)?;
+            let (mm_moe, idx, gb, eb, mad) = compare_bits_exact(&y_moe, ref_slice);
+            if mm_moe != 0 {
+                rpc.free_rpcmem(mat_rpc);
+                rpc.free_rpcmem(x_rpc);
+                rpc.free_rpcmem(y_rpc);
+                return Err(format!(
+                    "EXACT Q2 M23 moe [{label} {rows}x{cols}] B={batch} FAILED: bit_mismatches={mm_moe} first_idx={idx} (t={},r={}) got=0x{gb:08x} exp=0x{eb:08x} max_abs={mad:.3e}",
+                    idx / rows, idx % rows
+                ).into());
+            }
+            line.push_str(&format!(
+                " | B{batch}(tr={tr_ms:.3}ms moe={moe_ms:.3}ms {:.2}x 0-bit)",
+                moe_ms / b1_moe_ms.max(1e-9)
+            ));
+        }
+        println!("{line}");
+        rpc.free_rpcmem(mat_rpc);
         rpc.free_rpcmem(x_rpc);
         rpc.free_rpcmem(y_rpc);
     }

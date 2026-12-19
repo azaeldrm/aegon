@@ -39,6 +39,28 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_accum_sb64_aligned(
     return acc_qf32;
 }
 
+// Aligned-only always_inline first-block kernel for cols == 512 (n_blk64 == 0, rem_hvx == 2):
+// Exact direct Q6_Vqf32_vadd_Vqf32Vqf32(pe, po) matching hvx_accum_tail_gen(..., is_first=1)!
+static __attribute__((always_inline)) inline HVX_Vector hvx_accum_tail2_first_aligned(
+    const HVX_Vector * __restrict qv,
+    HVX_Vector w_sc_hf,
+    const HVX_Vector * __restrict x_lo_v,
+    const HVX_Vector * __restrict x_hi_v,
+    HVX_Vector x_sum_lo,
+    HVX_Vector x_sc_hf,
+    HVX_Vector v_0f,
+    HVX_Vector v_zero
+) {
+    HVX_Vector d0 = hvx_q4_dot8_raw(qv[0], x_lo_v[0], x_hi_v[0], v_0f);
+    HVX_Vector d1 = hvx_q4_dot8_raw(qv[1], x_lo_v[1], x_hi_v[1], v_0f);
+    HVX_Vector dots_lo = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d0, d1, v_zero, v_zero), x_sum_lo);
+    HVX_VectorPair dots_eo = Q6_W_vdeal_VVR(v_zero, dots_lo, -4);
+    HVX_VectorPair sc_eo = Q6_Wqf32_vmpy_VhfVhf(w_sc_hf, x_sc_hf);
+    HVX_Vector pe = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(dots_eo)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc_eo)));
+    HVX_Vector po = Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(dots_eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc_eo)));
+    return Q6_Vqf32_vadd_Vqf32Vqf32(pe, po);
+}
+
 // Generic (possibly unaligned) superblock accumulator for row_stride != 0 fallback only
 static inline HVX_Vector hvx_accum_sb64_unaligned(
     HVX_Vector acc_qf32,
@@ -1428,6 +1450,120 @@ static void q4_2row_1536_2x3_loop(
     }
 }
 
+// Fast exact 2-row batched Q4 GEMM for cols == 512 (n_blk64 == 0, rem_hvx == 2, e.g. Qwen4 shexp_down)
+// Exact direct Q6_Vqf32_vadd_Vqf32Vqf32(pe, po) matching hvx_accum_tail_gen(..., is_first=1) bit-for-bit!
+__attribute__((noinline))
+static void q4_2row_512_2x2_loop(
+    const HVX_Vector * __restrict qv, const uint16_t * __restrict sc,
+    const HVX_Vector * __restrict xt0, const HVX_Vector * __restrict xs0, const HVX_Vector * __restrict xc0,
+    const HVX_Vector * __restrict xt1, const HVX_Vector * __restrict xs1, const HVX_Vector * __restrict xc1,
+    HVX_Vector v_tail_mask, uint32_t n_pairs, float * __restrict out, uint32_t out_stride, uint32_t t0, uint32_t r0
+) {
+    HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f), v_zero = Q6_V_vzero();
+    HVX_Vector x0_l0 = xt0[0], x0_h0 = xt0[1], x0_l1 = xt0[2], x0_h1 = xt0[3];
+    HVX_Vector x1_l0 = xt1[0], x1_h0 = xt1[1], x1_l1 = xt1[2], x1_h1 = xt1[3];
+    HVX_Vector s0_v = xs0[0], c0_v = xc0[0];
+    HVX_Vector s1_v = xs1[0], c1_v = xc1[0];
+    uint32_t r = r0;
+    for (uint32_t p = 0; p < n_pairs; p++, qv += 4u, sc += 32u, r += 2u) {
+        HVX_Vector p0, p1, lo0, hi0, lo1, hi1;
+        p0 = qv[0]; lo0 = Q6_V_vand_VV(p0, v_0f); hi0 = Q6_Vub_vlsr_VubR(p0, 4);
+        p1 = qv[2]; lo1 = Q6_V_vand_VV(p1, v_0f); hi1 = Q6_Vub_vlsr_VubR(p1, 4);
+        HVX_Vector d00 = hvx_q4_dot8_unpacked_raw(lo0, hi0, x0_l0, x0_h0);
+        HVX_Vector d10 = hvx_q4_dot8_unpacked_raw(lo1, hi1, x0_l0, x0_h0);
+        HVX_Vector d01 = hvx_q4_dot8_unpacked_raw(lo0, hi0, x1_l0, x1_h0);
+        HVX_Vector d11 = hvx_q4_dot8_unpacked_raw(lo1, hi1, x1_l0, x1_h0);
+
+        p0 = qv[1]; lo0 = Q6_V_vand_VV(p0, v_0f); hi0 = Q6_Vub_vlsr_VubR(p0, 4);
+        p1 = qv[3]; lo1 = Q6_V_vand_VV(p1, v_0f); hi1 = Q6_Vub_vlsr_VubR(p1, 4);
+        HVX_Vector dl00 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d00, hvx_q4_dot8_unpacked_raw(lo0, hi0, x0_l1, x0_h1), v_zero, v_zero), s0_v);
+        HVX_Vector dl10 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d10, hvx_q4_dot8_unpacked_raw(lo1, hi1, x0_l1, x0_h1), v_zero, v_zero), s0_v);
+        HVX_Vector dl01 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d01, hvx_q4_dot8_unpacked_raw(lo0, hi0, x1_l1, x1_h1), v_zero, v_zero), s1_v);
+        HVX_Vector dl11 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw(d11, hvx_q4_dot8_unpacked_raw(lo1, hi1, x1_l1, x1_h1), v_zero, v_zero), s1_v);
+
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(sc), v_tail_mask);
+        HVX_Vector ws1 = Q6_V_vand_VV(hvx_load_unaligned(sc + 16u), v_tail_mask);
+        HVX_Vector a00, a01, a10, a11;
+        {
+            HVX_VectorPair eo = Q6_W_vdeal_VVR(v_zero, dl00, -4);
+            HVX_VectorPair sc_eo = Q6_Wqf32_vmpy_VhfVhf(ws0, c0_v);
+            a00 = Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc_eo))),
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc_eo))));
+        }
+        {
+            HVX_VectorPair eo = Q6_W_vdeal_VVR(v_zero, dl01, -4);
+            HVX_VectorPair sc_eo = Q6_Wqf32_vmpy_VhfVhf(ws0, c1_v);
+            a01 = Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc_eo))),
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc_eo))));
+        }
+        {
+            HVX_VectorPair eo = Q6_W_vdeal_VVR(v_zero, dl10, -4);
+            HVX_VectorPair sc_eo = Q6_Wqf32_vmpy_VhfVhf(ws1, c0_v);
+            a10 = Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc_eo))),
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc_eo))));
+        }
+        {
+            HVX_VectorPair eo = Q6_W_vdeal_VVR(v_zero, dl11, -4);
+            HVX_VectorPair sc_eo = Q6_Wqf32_vmpy_VhfVhf(ws1, c1_v);
+            a11 = Q6_Vqf32_vadd_Vqf32Vqf32(
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(sc_eo))),
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc_eo))));
+        }
+        hvx_reduce2_qf32_store(a00, a01, &out[(size_t)(t0 + 0u) * out_stride + r + 0u], &out[(size_t)(t0 + 1u) * out_stride + r + 0u]);
+        hvx_reduce2_qf32_store(a10, a11, &out[(size_t)(t0 + 0u) * out_stride + r + 1u], &out[(size_t)(t0 + 1u) * out_stride + r + 1u]);
+    }
+}
+
+__attribute__((noinline))
+static void q4_2row_512_2x3_loop(
+    const HVX_Vector * __restrict qv, const uint16_t * __restrict sc,
+    const HVX_Vector * __restrict xt0, const HVX_Vector * __restrict xs0, const HVX_Vector * __restrict xc0,
+    const HVX_Vector * __restrict xt1, const HVX_Vector * __restrict xs1, const HVX_Vector * __restrict xc1,
+    const HVX_Vector * __restrict xt2, const HVX_Vector * __restrict xs2, const HVX_Vector * __restrict xc2,
+    HVX_Vector v_tail_mask, uint32_t n_pairs, float * __restrict out, uint32_t out_stride, uint32_t t0, uint32_t r0
+) {
+    HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f), v_zero = Q6_V_vzero();
+    uint32_t r = r0;
+    for (uint32_t p = 0; p < n_pairs; p++, qv += 4u, sc += 32u, r += 2u) {
+        HVX_Vector p0, p1, lo0, hi0, lo1, hi1, xl, xh;
+        p0 = qv[0]; lo0 = Q6_V_vand_VV(p0, v_0f); hi0 = Q6_Vub_vlsr_VubR(p0, 4);
+        p1 = qv[2]; lo1 = Q6_V_vand_VV(p1, v_0f); hi1 = Q6_Vub_vlsr_VubR(p1, 4);
+        xl = xt0[0]; xh = xt0[1]; HVX_Vector d00 = hvx_q4_dot8_unpacked_raw(lo0, hi0, xl, xh), d10 = hvx_q4_dot8_unpacked_raw(lo1, hi1, xl, xh);
+        xl = xt1[0]; xh = xt1[1]; HVX_Vector d01 = hvx_q4_dot8_unpacked_raw(lo0, hi0, xl, xh), d11 = hvx_q4_dot8_unpacked_raw(lo1, hi1, xl, xh);
+        xl = xt2[0]; xh = xt2[1]; HVX_Vector d02 = hvx_q4_dot8_unpacked_raw(lo0, hi0, xl, xh), d12 = hvx_q4_dot8_unpacked_raw(lo1, hi1, xl, xh);
+
+        p0 = qv[1]; lo0 = Q6_V_vand_VV(p0, v_0f); hi0 = Q6_Vub_vlsr_VubR(p0, 4);
+        p1 = qv[3]; lo1 = Q6_V_vand_VV(p1, v_0f); hi1 = Q6_Vub_vlsr_VubR(p1, 4);
+        HVX_Vector ws0 = Q6_V_vand_VV(hvx_load_unaligned(sc), v_tail_mask);
+        HVX_Vector ws1 = Q6_V_vand_VV(hvx_load_unaligned(sc + 16u), v_tail_mask);
+        HVX_Vector a00, a01, a02, a10, a11, a12;
+        #define Q4_512_FOLD(XT, XS, XC, D0, D1, A0, A1) do { \
+            HVX_Vector _xl = (XT)[2], _xh = (XT)[3], _xs = (XS)[0], _xc = (XC)[0]; \
+            HVX_Vector _dl0 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw((D0), hvx_q4_dot8_unpacked_raw(lo0, hi0, _xl, _xh), v_zero, v_zero), _xs); \
+            HVX_Vector _dl1 = Q6_Vw_vsub_VwVw(hvx_pack32_dots_raw((D1), hvx_q4_dot8_unpacked_raw(lo1, hi1, _xl, _xh), v_zero, v_zero), _xs); \
+            HVX_VectorPair _eo0 = Q6_W_vdeal_VVR(v_zero, _dl0, -4); \
+            HVX_VectorPair _sc0 = Q6_Wqf32_vmpy_VhfVhf(ws0, _xc); \
+            (A0) = Q6_Vqf32_vadd_Vqf32Vqf32( \
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(_eo0)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(_sc0))), \
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(_eo0)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(_sc0)))); \
+            HVX_VectorPair _eo1 = Q6_W_vdeal_VVR(v_zero, _dl1, -4); \
+            HVX_VectorPair _sc1 = Q6_Wqf32_vmpy_VhfVhf(ws1, _xc); \
+            (A1) = Q6_Vqf32_vadd_Vqf32Vqf32( \
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_lo_W(_eo1)), Q6_Vsf_equals_Vqf32(Q6_V_lo_W(_sc1))), \
+                Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(_eo1)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(_sc1)))); \
+        } while (0)
+        Q4_512_FOLD(xt0, xs0, xc0, d00, d10, a00, a10);
+        Q4_512_FOLD(xt1, xs1, xc1, d01, d11, a01, a11);
+        Q4_512_FOLD(xt2, xs2, xc2, d02, d12, a02, a12);
+        #undef Q4_512_FOLD
+        hvx_reduce4_qf32_store_rem(a00, a01, a02, v_zero, out, out_stride, t0, r + 0u, 3u);
+        hvx_reduce4_qf32_store_rem(a10, a11, a12, v_zero, out, out_stride, t0, r + 1u, 3u);
+    }
+}
+
 // Fast exact 4-row-packed batched Q4 GEMM for cols == 256 (Gemma 4 ple_proj)
 // Exact bit-for-bit mirror of run_q4_gemv_soa_256!
 __attribute__((noinline))
@@ -1750,6 +1886,44 @@ static void run_q4_gemm_batch_range_core(
                 }
             }
             r_start = r;
+        } else if (cols == 512u && r1_fast >= r0 + 2u) {
+            uint32_t r_even_end = r0 + ((r1_fast - r0) & ~1u);
+            uint32_t chunk_rows = do_pf ? 16u : (r_even_end - r0);
+            if (do_pf) {
+                uint32_t warm = (r_even_end - r0) < 16u ? (r_even_end - r0) : 16u;
+                l2fetch_1d(qs_all + (size_t)r0 * q_stride, warm * q_stride);
+                l2fetch_1d(sc_all + (size_t)r0 * n_groups, warm * (n_groups << 1));
+            }
+            for (uint32_t rc = r0; rc < r_even_end; rc += chunk_rows) {
+                uint32_t rc_end = rc + chunk_rows;
+                if (rc_end > r_even_end) rc_end = r_even_end;
+                uint32_t n_pairs = (rc_end - rc) >> 1;
+                if (do_pf && rc_end < r_even_end) {
+                    uint32_t pf = (r_even_end - rc_end) < 16u ? (r_even_end - rc_end) : 16u;
+                    l2fetch_1d(qs_all + (size_t)rc_end * q_stride, pf * q_stride);
+                    l2fetch_1d(sc_all + (size_t)rc_end * n_groups, pf * (n_groups << 1));
+                }
+                const HVX_Vector *qv = (const HVX_Vector *)(qs_all + (size_t)rc * q_stride);
+                const uint16_t *sc = sc_all + (size_t)rc * n_groups;
+                for (uint32_t t0 = 0u; t0 < batch2; t0 += 2u) {
+                    const HVX_Vector *xt0 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 0u) * XB_LOHI_STRIDE_BYTES);
+                    const HVX_Vector *xt1 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 1u) * XB_LOHI_STRIDE_BYTES);
+                    const HVX_Vector *xs0 = (const HVX_Vector *)g_xb_sum[t0 + 0u], *xc0 = (const HVX_Vector *)g_xb_sc[t0 + 0u];
+                    const HVX_Vector *xs1 = (const HVX_Vector *)g_xb_sum[t0 + 1u], *xc1 = (const HVX_Vector *)g_xb_sc[t0 + 1u];
+                    q4_2row_512_2x2_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, v_tail_mask, n_pairs, out, out_stride, t0, rc);
+                }
+                if (has_b3) {
+                    uint32_t t0 = batch2;
+                    const HVX_Vector *xt0 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 0u) * XB_LOHI_STRIDE_BYTES);
+                    const HVX_Vector *xt1 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 1u) * XB_LOHI_STRIDE_BYTES);
+                    const HVX_Vector *xt2 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 2u) * XB_LOHI_STRIDE_BYTES);
+                    const HVX_Vector *xs0 = (const HVX_Vector *)g_xb_sum[t0 + 0u], *xc0 = (const HVX_Vector *)g_xb_sc[t0 + 0u];
+                    const HVX_Vector *xs1 = (const HVX_Vector *)g_xb_sum[t0 + 1u], *xc1 = (const HVX_Vector *)g_xb_sc[t0 + 1u];
+                    const HVX_Vector *xs2 = (const HVX_Vector *)g_xb_sum[t0 + 2u], *xc2 = (const HVX_Vector *)g_xb_sc[t0 + 2u];
+                    q4_2row_512_2x3_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, xt2, xs2, xc2, v_tail_mask, n_pairs, out, out_stride, t0, rc);
+                }
+            }
+            r_start = r_even_end;
         } else if (cols == 256u && r1_fast > r0) {
             run_q4_gemm_batch_256(qs_all, sc_all, out, out_stride, r0, r1_fast, batch, v_tail_mask, do_pf);
             r_start = r1_fast;
