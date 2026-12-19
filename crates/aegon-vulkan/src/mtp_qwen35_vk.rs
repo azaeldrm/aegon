@@ -1128,6 +1128,7 @@ impl Qwen35MtpVulkanDrafter {
         dst_off: u32,
         dst_stride: u32,
         batch: u32,
+        known_tok: Option<u32>,
     ) -> Result<(), String> {
         let pipes = self.pipes.as_ref().unwrap();
         let h = self.cfg.hidden_size as u32;
@@ -1136,6 +1137,11 @@ impl Qwen35MtpVulkanDrafter {
         let dispatch_chunks = |chunks: &[MixedLmHeadChunk]| -> Result<(), String> {
             let had_log2 = chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
             for c in chunks {
+                if let Some(tok) = known_tok {
+                    if tok < c.row_start || tok >= c.row_start + c.mat.rows {
+                        continue;
+                    }
+                }
                 let push = MtpEmbedFetchPush {
                     tok_idx,
                     row_start: c.row_start,
@@ -1236,13 +1242,14 @@ impl Qwen35MtpVulkanDrafter {
                 hidden_f32_off
             };
 
-            // Contiguous prefix rows [0 .. prefix_n) via target's proven verify GEMV path.
+            // Contiguous prefix rows [0 .. prefix_n) via single-token FP32-activation GEMV
+            // (avoids per-step dp4a activation quant dispatch/barrier and preserves full FP32 logit precision).
             for c in chunks {
                 if c.row_start >= prefix_n {
                     continue;
                 }
                 let take = (prefix_n - c.row_start).min(c.mat.rows);
-                self.vk.dispatch_mat_verify(
+                self.vk.dispatch_mat_gemv(
                     &c.slab,
                     &c.mat,
                     Some(take),
@@ -1250,10 +1257,7 @@ impl Qwen35MtpVulkanDrafter {
                     &self.logits_buf,
                     lm_x >> 2,
                     c.row_start,
-                    1,
-                    prefix_n,
                     1.0,
-                    0,
                     0,
                 )?;
             }
@@ -1375,9 +1379,9 @@ impl Qwen35MtpVulkanDrafter {
                 h * 4,
             );
         }
-        vk.barrier();
+        vk.barrier_transfer();
 
-        self.dispatch_target_embed(self.off_commit_toks, self.off_concat_in, 2 * h_u, b_u)?;
+        self.dispatch_target_embed(self.off_commit_toks, self.off_concat_in, 2 * h_u, b_u, None)?;
         vk.barrier();
 
         // Pre-FC RMSNorms on [embed, hidden] for all `batch` pairs in one dispatch.
@@ -1720,14 +1724,15 @@ impl Qwen35MtpVulkanDrafter {
             self.off_tok_buf as usize * 4,
             4,
         );
-        vk.barrier();
+        vk.barrier_transfer();
 
         for step in 0..k_max as u32 {
             let cur_slot = base_kv_len as u32 + step;
             let cur_rope_pos = self.rope_offset as u32 + cur_slot;
 
             // A. Fetch target embedding for tok_buf[step] into act_buf[off_concat_in..+H].
-            self.dispatch_target_embed(self.off_tok_buf + step, self.off_concat_in, 0, 1)?;
+            let known = if step == 0 { Some(last_token) } else { None };
+            self.dispatch_target_embed(self.off_tok_buf + step, self.off_concat_in, 0, 1, known)?;
             vk.barrier();
             if prof {
                 vk.prof_mark("mtp_embed");
@@ -2020,7 +2025,9 @@ impl Qwen35MtpVulkanDrafter {
                 1,
                 1,
             )?;
-            vk.barrier();
+            if step + 1 < k_max as u32 {
+                vk.barrier();
+            }
             if prof {
                 vk.prof_mark("mtp_argmax");
             }

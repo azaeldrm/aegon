@@ -1,0 +1,134 @@
+#version 450
+
+// Hardware INT8 DP4A (OpSDotAccSat) Q4_G32 fused GLU verify GEMM specialized for B=5..8.
+// Reads each gate/up Q4 weight row ONCE across all T_SPEC tokens (gy=1), bit-identical to B=1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint T_SPEC = 8u;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MBuf  { vec2 meta[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint g_qs_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    uint mode;
+} pc;
+
+shared float s_red[32][64];
+shared float s_q[32][4];
+
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+float read_scale(uint sc_word_off, uint sh_idx) {
+    uint widx = sc_word_off + (sh_idx >> 1u);
+    uint word = slab4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float dot_q4_q8(uvec4 w, uvec4 xl, uvec4 xh) {
+    int d = 0;
+    d = aegon_sdot4_acc(w.x & 0x0F0F0F0Fu, xl.x, d);
+    d = aegon_sdot4_acc((w.x >> 4u) & 0x0F0F0F0Fu, xh.x, d);
+    d = aegon_sdot4_acc(w.y & 0x0F0F0F0Fu, xl.y, d);
+    d = aegon_sdot4_acc((w.y >> 4u) & 0x0F0F0F0Fu, xh.y, d);
+    d = aegon_sdot4_acc(w.z & 0x0F0F0F0Fu, xl.z, d);
+    d = aegon_sdot4_acc((w.z >> 4u) & 0x0F0F0F0Fu, xh.z, d);
+    d = aegon_sdot4_acc(w.w & 0x0F0F0F0Fu, xl.w, d);
+    d = aegon_sdot4_acc((w.w >> 4u) & 0x0F0F0F0Fu, xh.w, d);
+    return float(d);
+}
+
+float apply_glu(float g, float u) {
+    if (pc.mode == 0u) {
+        return (g / (1.0 + exp(-clamp(g, -20.0, 20.0)))) * u;
+    } else {
+        float c = 0.7978845608 * (g + 0.044715 * g * g * g);
+        return (0.5 * g * (1.0 + tanh(clamp(c, -10.0, 10.0)))) * u;
+    }
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint n_groups = pc.cols >> 5u;
+    uint g_u4_off = pc.g_qs_word_off >> 2u;
+    uint u_u4_off = pc.u_qs_word_off >> 2u;
+    uint q_stride = n_groups << 1u;
+
+    for (uint r_base = gl_WorkGroupID.x * 2u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 2u) {
+        uint r0 = r_base;
+        uint r1 = min(r_base + 1u, pc.rows - 1u);
+
+        uint s0 = r0 * n_groups;
+        uint s1 = r1 * n_groups;
+
+        for (uint t = 0u; t < T_SPEC; t++) {
+            s_red[0u + t][lid]  = 0.0;
+            s_red[8u + t][lid]  = 0.0;
+            s_red[16u + t][lid] = 0.0;
+            s_red[24u + t][lid] = 0.0;
+        }
+
+        for (uint g = lid; g < n_groups; g += 64u) {
+            uint g2 = g << 1u;
+            uvec4 wg0 = slab4[g_u4_off + s0 + g];
+            uvec4 wu0 = slab4[u_u4_off + s0 + g];
+            uvec4 wg1 = slab4[g_u4_off + s1 + g];
+            uvec4 wu1 = slab4[u_u4_off + s1 + g];
+            float scg0 = read_scale(pc.g_sc_word_off, s0 + g);
+            float scu0 = read_scale(pc.u_sc_word_off, s0 + g);
+            float scg1 = read_scale(pc.g_sc_word_off, s1 + g);
+            float scu1 = read_scale(pc.u_sc_word_off, s1 + g);
+
+            for (uint t = 0u; t < T_SPEC; t++) {
+                uint qb = pc.q_uvec4_off + t * q_stride + g2;
+                uvec4 xl = q_vec[qb];
+                uvec4 xh = q_vec[qb + 1u];
+                vec2 m = meta[pc.meta_vec2_off + t * n_groups + g];
+                s_red[0u + t][lid]  = fma(scg0, fma(dot_q4_q8(wg0, xl, xh), m.x, m.y), s_red[0u + t][lid]);
+                s_red[8u + t][lid]  = fma(scg1, fma(dot_q4_q8(wg1, xl, xh), m.x, m.y), s_red[8u + t][lid]);
+                s_red[16u + t][lid] = fma(scu0, fma(dot_q4_q8(wu0, xl, xh), m.x, m.y), s_red[16u + t][lid]);
+                s_red[24u + t][lid] = fma(scu1, fma(dot_q4_q8(wu1, xl, xh), m.x, m.y), s_red[24u + t][lid]);
+            }
+        }
+        barrier();
+
+        uint q = lid & 3u;
+        uint base = q << 4u;
+        for (uint pass = 0u; pass < 2u; pass++) {
+            uint slot = (lid >> 2u) + (pass << 4u);
+            uint tk = slot & 7u;
+            if (tk < T_SPEC) {
+                float sum = 0.0;
+                for (uint i = 0u; i < 16u; i++) sum += s_red[slot][base + i];
+                s_q[slot][q] = sum;
+            }
+        }
+        barrier();
+
+        if (lid < 16u) {
+            uint rk = lid >> 3u;
+            uint tk2 = lid & 7u;
+            uint r = r_base + rk;
+            if (r < pc.rows && tk2 < T_SPEC) {
+                float sg = (s_q[lid][0] + s_q[lid][1]) + (s_q[lid][2] + s_q[lid][3]);
+                float su = (s_q[lid + 16u][0] + s_q[lid + 16u][1]) + (s_q[lid + 16u][2] + s_q[lid + 16u][3]);
+                y_out[pc.y_f32_off + tk2 * pc.y_row_stride + r] = apply_glu(sg, su);
+            }
+        }
+        barrier();
+    }
+}

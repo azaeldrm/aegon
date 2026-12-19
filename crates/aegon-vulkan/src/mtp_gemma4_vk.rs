@@ -673,7 +673,7 @@ impl Gemma4MtpVulkanDrafter {
         }
     }
 
-    fn dispatch_target_embed(&self, step: u32) -> Result<(), String> {
+    fn dispatch_target_embed(&self, step: u32, known_tok: Option<u32>) -> Result<(), String> {
         let pipes = self.pipes.as_ref().unwrap();
         let bh = self.cfg.backbone_hidden_size as u32;
         let scale = (bh as f32).sqrt();
@@ -683,6 +683,11 @@ impl Gemma4MtpVulkanDrafter {
         let dispatch_chunks = |chunks: &[MixedLmHeadChunk]| -> Result<(), String> {
             let had_log2 = chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
             for c in chunks {
+                if let Some(tok) = known_tok {
+                    if tok < c.row_start || tok >= c.row_start + c.mat.rows {
+                        continue;
+                    }
+                }
                 let push = MtpEmbedFetchPush {
                     tok_idx,
                     row_start: c.row_start,
@@ -855,11 +860,12 @@ impl Gemma4MtpVulkanDrafter {
             self.off_tok_buf as usize * 4,
             4,
         );
-        vk.barrier();
+        vk.barrier_transfer();
 
         for step in 0..k_max as u32 {
             // 1. Fetch & scale target embedding for tok_buf[step] directly into act_buf[off_concat..+bh].
-            self.dispatch_target_embed(step)?;
+            let known = if step == 0 { Some(last_token) } else { None };
+            self.dispatch_target_embed(step, known)?;
             vk.barrier();
             if prof {
                 vk.prof_mark("mtp_embed");
@@ -1189,7 +1195,9 @@ impl Gemma4MtpVulkanDrafter {
                 1,
                 1,
             )?;
-            vk.barrier();
+            if step + 1 < k_max as u32 {
+                vk.barrier();
+            }
             if prof {
                 vk.prof_mark("mtp_argmax");
             }

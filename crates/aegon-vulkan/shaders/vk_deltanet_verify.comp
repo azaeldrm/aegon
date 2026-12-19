@@ -1,11 +1,11 @@
 #version 450
 
-// Register-resident unified bit-exact batched Gated DeltaNet recurrent kernel (B = 1..4)!
+// Register-resident unified bit-exact batched Gated DeltaNet recurrent kernel (B = 1..8)!
 //   - 512 threads/WG = 128 columns (j = lid & 127) x 4 row-chunks (rc = lid >> 7, 32 rows each)
 //   - Holds the ENTIRE 128x128 state matrix S in registers (float sr[32] per thread = ~44 regs/thread)!
 //   - Reads state[] ONCE before t=0, writes snap[] ONCE at t=0 (if B>1), updates S 100% in registers
 //     for t=1..B-1 (ZERO intermediate global traffic!), and writes state[] ONCE at t=B-1!
-//   - Tiny LDS: 6.1 KB (s_q[4][128] + s_k[4][128] + s_red[4][128] + norm partials)
+//   - Tiny LDS: 11.3 KB (s_q[8][128] + s_k[8][128] + s_red[4][128] + norm/decay partials)
 //   - 100% BIT-IDENTICAL to sequential B=1 execution for every token t=0..B-1 and for commit_verify replay!
 layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 
@@ -40,13 +40,15 @@ layout(push_constant) uniform Push {
     uint flags; // bit 0 = save_snap (batch >= 2), bit 1 = skip_y (commit_verify replay)
 } pc;
 
-shared float s_q[4][128];
-shared float s_k[4][128];
+shared float s_q[8][128];
+shared float s_k[8][128];
 shared float s_red[4][128];
 // Norm sums use 16 threads x 8 columns in a fixed order. subgroupAdd() gave wrong
 // sums on Adreno with this 512-thread workgroup, and varies with subgroup size.
-shared float s_nq[4][16];
-shared float s_nk[4][16];
+shared float s_nq[8][16];
+shared float s_nk[8][16];
+shared float s_decay[8];
+shared float s_beta[8];
 shared float s_no[16];
 
 void main() {
@@ -73,22 +75,22 @@ void main() {
     bool skip_y    = (pc.flags & 2u) != 0u;
     uint b = pc.batch;
 
-    // 1. Load q[0..b-1] and k[0..b-1] into LDS + precompute decay[t], beta[t]
-    float decays[4];
-    float betas[4];
+    // 1. Load q[0..b-1] and k[0..b-1] into LDS + precompute workgroup-uniform decay[t], beta[t]
     for (uint t = 0u; t < b; t++) {
         uint qkv_t = t * pc.qkv_stride;
         if (lid < 128u) {
             s_k[t][lid] = (lid < d_k) ? act[pc.k_off + qkv_t + kh * d_k + lid] : 0.0;
             s_q[t][lid] = (lid < d_k && !skip_y) ? act[pc.q_off + qkv_t + kh * d_k + lid] : 0.0;
         }
-        uint ab_t = t * pc.ab_stride;
+    }
+    if (lid < b) {
+        uint ab_t = lid * pc.ab_stride;
         float alpha_raw = act[pc.alpha_off + ab_t + h];
         float beta_raw  = act[pc.beta_off + ab_t + h];
         float dt_in = alpha_raw + dt_bias_h;
         float sp = (dt_in > 20.0) ? dt_in : ((dt_in < -20.0) ? exp(dt_in) : log(1.0 + exp(dt_in)));
-        decays[t] = exp(ssm_a_h * sp);
-        betas[t]  = 1.0 / (1.0 + exp(-clamp(beta_raw, -20.0, 20.0)));
+        s_decay[lid] = exp(ssm_a_h * sp);
+        s_beta[lid]  = 1.0 / (1.0 + exp(-clamp(beta_raw, -20.0, 20.0)));
     }
     barrier();
     if (lid < 16u) {
@@ -154,9 +156,9 @@ void main() {
         s_red[rc][j] = r_part;
         barrier();
 
-        float r_tot = ((s_red[0][j] + s_red[1][j]) + (s_red[2][j] + s_red[3][j])) * decays[t];
-        float u = active_j ? (betas[t] * (act[pc.v_off + t * pc.qkv_stride + h * d_v + j] - r_tot)) : 0.0;
-        float dt = decays[t];
+        float dt = s_decay[t];
+        float r_tot = ((s_red[0][j] + s_red[1][j]) + (s_red[2][j] + s_red[3][j])) * dt;
+        float u = active_j ? (s_beta[t] * (act[pc.v_off + t * pc.qkv_stride + h * d_v + j] - r_tot)) : 0.0;
         bool do_snap = (t == 0u && save_snap);
         bool do_store = (t + 1u == b);
 

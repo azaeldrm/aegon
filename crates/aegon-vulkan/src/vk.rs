@@ -557,6 +557,7 @@ type PfnDestroyPipeline = unsafe extern "C" fn(VkDevice, VkPipeline, *const c_vo
 type PfnCreateDescriptorPool = unsafe extern "C" fn(VkDevice, *const VkDescriptorPoolCreateInfo, *const c_void, *mut VkDescriptorPool) -> VkResult;
 type PfnDestroyDescriptorPool = unsafe extern "C" fn(VkDevice, VkDescriptorPool, *const c_void);
 type PfnAllocateDescriptorSets = unsafe extern "C" fn(VkDevice, *const VkDescriptorSetAllocateInfo, *mut VkDescriptorSet) -> VkResult;
+type PfnFreeDescriptorSets = unsafe extern "C" fn(VkDevice, VkDescriptorPool, u32, *const VkDescriptorSet) -> VkResult;
 type PfnResetDescriptorPool = unsafe extern "C" fn(VkDevice, VkDescriptorPool, VkFlags) -> VkResult;
 type PfnUpdateDescriptorSets = unsafe extern "C" fn(VkDevice, u32, *const VkWriteDescriptorSet, u32, *const c_void);
 type PfnCreateCommandPool = unsafe extern "C" fn(VkDevice, *const VkCommandPoolCreateInfo, *const c_void, *mut VkCommandPool) -> VkResult;
@@ -671,6 +672,10 @@ const SPV_Q3G32_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/v
 const SPV_Q3G32_VERIFY_DP4A_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_glu.spv"));
 const SPV_Q4_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a.spv"));
 const SPV_Q4_VERIFY_DP4A_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu.spv"));
+const SPV_Q3G32_VERIFY_DP4A_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_b8.spv"));
+const SPV_Q3G32_VERIFY_DP4A_GLU_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_glu_b8.spv"));
+const SPV_Q4_VERIFY_DP4A_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_b8.spv"));
+const SPV_Q4_VERIFY_DP4A_GLU_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_b8.spv"));
 
 /// Runtime-selectable Q3_G32 & Q4_G32 verify kernel candidate (`AEGON_VK_VERIFY_KERNEL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1127,11 +1132,13 @@ pub fn build_lm_head_chunks_auto(
     Ok(chunks)
 }
 
+#[derive(Clone, Copy)]
 pub struct VkPipelineObj {
     pub dsl: VkDescriptorSetLayout,
     pub layout: VkPipelineLayout,
     pub pipeline: VkPipeline,
     pub num_bindings: u32,
+    owns_layout: bool,
 }
 
 pub const ATTN_Q8_SPLIT_MIN: u32 = 64;
@@ -1235,6 +1242,84 @@ struct VkTsProfiler {
 unsafe impl Send for VkTsProfiler {}
 unsafe impl Sync for VkTsProfiler {}
 
+const DESC_CACHE_MAX_SETS: usize = 2048;
+
+#[derive(Default)]
+struct FastU64Hasher(u64);
+
+impl std::hash::Hasher for FastU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for chunk in bytes.chunks_exact(8) {
+            let v = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
+        }
+        for &b in bytes.chunks_exact(8).remainder() {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.0 = (self.0.rotate_left(5) ^ (v as u64)).wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+type FastMap<K, V> =
+    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastU64Hasher>>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DescCacheKey {
+    dsl: VkDescriptorSetLayout,
+    n_bufs: u8,
+    bufs: [VkBuffer; 8],
+}
+
+impl std::hash::Hash for DescCacheKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.dsl);
+        state.write_u8(self.n_bufs);
+        for &b in &self.bufs[..self.n_bufs as usize] {
+            state.write_u64(b);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DescCacheState {
+    entries: FastMap<DescCacheKey, VkDescriptorSet>,
+    buf_refs: FastMap<VkBuffer, Vec<DescCacheKey>>,
+    dsl_refs: FastMap<VkDescriptorSetLayout, Vec<DescCacheKey>>,
+    last_pipeline: VkPipeline,
+    last_desc_layout: VkPipelineLayout,
+    last_desc_set: VkDescriptorSet,
+    transient_desc_used: bool,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[derive(Default)]
+struct Dp4aB8Pipelines {
+    // Indexed by `batch - 5` for specialized T_SPEC in 5..=8; lazily compiled on first use.
+    q4_gemm: [Option<VkPipelineObj>; 4],
+    q4_glu: [Option<VkPipelineObj>; 4],
+    q3_gemm: [Option<VkPipelineObj>; 4],
+    q3_glu: [Option<VkPipelineObj>; 4],
+}
+
 pub struct VkContext {
     pub device_name: String,
     pub is_uma: bool,
@@ -1257,11 +1342,17 @@ pub struct VkContext {
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
     desc_pool: VkDescriptorPool,
+    cache_desc_pool: VkDescriptorPool,
+    shared_dsls: [VkDescriptorSetLayout; 9],
+    shared_layouts: [VkPipelineLayout; 9],
+    shared_push_range: u32,
+    desc_cache: std::sync::Mutex<DescCacheState>,
     mem_props: VkPhysicalDeviceMemoryProperties,
     profiler: Option<VkTsProfiler>,
     verify_q8_buf: VkBuf,
     verify_meta_buf: VkBuf,
     attn_scratch_buf: VkBuf,
+    has_verify_quant: std::sync::atomic::AtomicBool,
     last_verify_quant: std::sync::Mutex<Option<(VkBuffer, u32, u32, u32)>>,
     // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
@@ -1318,6 +1409,7 @@ pub struct VkContext {
     pub p_q4_verify_gemm_glu: [VkPipelineObj; 5],
     pub p_q3g32_verify_gemm: [VkPipelineObj; 5],
     pub p_q3g32_verify_gemm_glu: [VkPipelineObj; 5],
+    dp4a_b8_pipes: std::sync::Mutex<Dp4aB8Pipelines>,
     pub p_q2g32_verify_gemm: VkPipelineObj,
     pub p_q2g32_verify_gemm_glu: VkPipelineObj,
     pub p_q2g64_verify_gemm: VkPipelineObj,
@@ -1353,6 +1445,7 @@ pub struct VkContext {
     get_pipe_exec_stats: Option<PfnGetPipelineExecutableStatisticsKHR>,
     destroy_desc_pool: PfnDestroyDescriptorPool,
     alloc_desc_sets: PfnAllocateDescriptorSets,
+    free_desc_sets: PfnFreeDescriptorSets,
     reset_desc_pool: PfnResetDescriptorPool,
     update_desc_sets: PfnUpdateDescriptorSets,
     destroy_cmd_pool: PfnDestroyCommandPool,
@@ -1743,6 +1836,7 @@ impl VkContext {
         let create_desc_pool: PfnCreateDescriptorPool = unsafe { load_vk_proc(get_proc, instance, "vkCreateDescriptorPool")? };
         let destroy_desc_pool: PfnDestroyDescriptorPool = unsafe { load_vk_proc(get_proc, instance, "vkDestroyDescriptorPool")? };
         let alloc_desc_sets: PfnAllocateDescriptorSets = unsafe { load_vk_proc(get_proc, instance, "vkAllocateDescriptorSets")? };
+        let free_desc_sets: PfnFreeDescriptorSets = unsafe { load_vk_proc(get_proc, instance, "vkFreeDescriptorSets")? };
         let reset_desc_pool: PfnResetDescriptorPool = unsafe { load_vk_proc(get_proc, instance, "vkResetDescriptorPool")? };
         let update_desc_sets: PfnUpdateDescriptorSets = unsafe { load_vk_proc(get_proc, instance, "vkUpdateDescriptorSets")? };
         let create_cmd_pool: PfnCreateCommandPool = unsafe { load_vk_proc(get_proc, instance, "vkCreateCommandPool")? };
@@ -1830,7 +1924,7 @@ impl VkContext {
             return Err(format!("vkCreateFence failed: {rc}"));
         }
 
-        // Large descriptor pool for batched command recording (reset between tokens in O(1)!)
+        // Large transient descriptor pool for dispatch_ranges / overflow fallback (reset only when used).
         let pool_size = VkDescriptorPoolSize {
             ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             descriptor_count: 32768,
@@ -1838,7 +1932,7 @@ impl VkContext {
         let dpci = VkDescriptorPoolCreateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             p_next: ptr::null(),
-            flags: VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            flags: 0,
             max_sets: 8192,
             pool_size_count: 1,
             p_pool_sizes: &pool_size,
@@ -1847,6 +1941,25 @@ impl VkContext {
         let rc = unsafe { create_desc_pool(device, &dpci, ptr::null(), &mut desc_pool) };
         if rc != VK_SUCCESS {
             return Err(format!("vkCreateDescriptorPool failed: {rc}"));
+        }
+
+        // Persistent descriptor cache pool keyed by (dsl, buffers), invalidated on buffer/pipeline destroy.
+        let cache_pool_size = VkDescriptorPoolSize {
+            ty: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: (DESC_CACHE_MAX_SETS as u32) * 8,
+        };
+        let cdpci = VkDescriptorPoolCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+            max_sets: DESC_CACHE_MAX_SETS as u32,
+            pool_size_count: 1,
+            p_pool_sizes: &cache_pool_size,
+        };
+        let mut cache_desc_pool: VkDescriptorPool = 0;
+        let rc = unsafe { create_desc_pool(device, &cdpci, ptr::null(), &mut cache_desc_pool) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkCreateDescriptorPool(cache) failed: {rc}"));
         }
 
         let profiler = if (force_timestamps || std::env::var("AEGON_VK_PROFILE").map(|v| v == "1").unwrap_or(false))
@@ -1964,14 +2077,15 @@ impl VkContext {
         let mut pipe_cache: VkPipelineCache = 0;
         let _ = unsafe { create_pipe_cache(device, &pcci, ptr::null(), &mut pipe_cache) };
 
-        let make_pipe_from_sm = |sm: VkShaderModule,
-                                 num_bindings: u32,
-                                 push_bytes: u32,
-                                 flags: VkFlags,
-                                 cache: VkPipelineCache,
-                                 spec_u32s: &[u32]|
-         -> Result<VkPipelineObj, String> {
-            let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
+        // Shared descriptor set layouts & pipeline layouts for 1..=8 SSBO bindings.
+        // Vulkan 1.1 guarantees maxPushConstantsSize >= 128; sharing identical set-0 DSL and
+        // push-constant range makes consecutive dispatches across different pipelines skip
+        // vkCmdBindDescriptorSets and share one cached VkDescriptorSet per buffer tuple.
+        let shared_push_range = max_push_constants_size.min(128);
+        let mut shared_dsls = [0u64; 9];
+        let mut shared_layouts = [0u64; 9];
+        for n_b in 1usize..=8usize {
+            let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..n_b as u32)
                 .map(|b| VkDescriptorSetLayoutBinding {
                     binding: b,
                     descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1984,18 +2098,18 @@ impl VkContext {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
                 p_next: ptr::null(),
                 flags: 0,
-                binding_count: num_bindings,
+                binding_count: n_b as u32,
                 p_bindings: bindings.as_ptr(),
             };
             let mut dsl: VkDescriptorSetLayout = 0;
             let rc = unsafe { create_dsl(device, &dslci, ptr::null(), &mut dsl) };
             if rc != VK_SUCCESS {
-                return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
+                return Err(format!("vkCreateDescriptorSetLayout(shared {n_b}) failed: {rc}"));
             }
             let pcr = VkPushConstantRange {
                 stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
                 offset: 0,
-                size: push_bytes,
+                size: shared_push_range,
             };
             let plci = VkPipelineLayoutCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -2003,14 +2117,76 @@ impl VkContext {
                 flags: 0,
                 set_layout_count: 1,
                 p_set_layouts: &dsl,
-                push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
-                p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
+                push_constant_range_count: 1,
+                p_push_constant_ranges: &pcr,
             };
             let mut layout: VkPipelineLayout = 0;
             let rc = unsafe { create_pipe_layout(device, &plci, ptr::null(), &mut layout) };
             if rc != VK_SUCCESS {
-                return Err(format!("vkCreatePipelineLayout failed: {rc}"));
+                return Err(format!("vkCreatePipelineLayout(shared {n_b}) failed: {rc}"));
             }
+            shared_dsls[n_b] = dsl;
+            shared_layouts[n_b] = layout;
+        }
+
+        let make_pipe_from_sm = |sm: VkShaderModule,
+                                 num_bindings: u32,
+                                 push_bytes: u32,
+                                 flags: VkFlags,
+                                 cache: VkPipelineCache,
+                                 spec_u32s: &[u32]|
+         -> Result<VkPipelineObj, String> {
+            let (dsl, layout, owns_layout) = if (1..=8).contains(&num_bindings)
+                && push_bytes <= shared_push_range
+            {
+                (
+                    shared_dsls[num_bindings as usize],
+                    shared_layouts[num_bindings as usize],
+                    false,
+                )
+            } else {
+                let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
+                    .map(|b| VkDescriptorSetLayoutBinding {
+                        binding: b,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        descriptor_count: 1,
+                        stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                        p_immutable_samplers: ptr::null(),
+                    })
+                    .collect();
+                let dslci = VkDescriptorSetLayoutCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    binding_count: num_bindings,
+                    p_bindings: bindings.as_ptr(),
+                };
+                let mut dsl: VkDescriptorSetLayout = 0;
+                let rc = unsafe { create_dsl(device, &dslci, ptr::null(), &mut dsl) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
+                }
+                let pcr = VkPushConstantRange {
+                    stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                    offset: 0,
+                    size: push_bytes,
+                };
+                let plci = VkPipelineLayoutCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    set_layout_count: 1,
+                    p_set_layouts: &dsl,
+                    push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
+                    p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
+                };
+                let mut layout: VkPipelineLayout = 0;
+                let rc = unsafe { create_pipe_layout(device, &plci, ptr::null(), &mut layout) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkCreatePipelineLayout failed: {rc}"));
+                }
+                (dsl, layout, true)
+            };
             let entry = CString::new("main").unwrap();
             let map_entries: Vec<VkSpecializationMapEntry> = (0..spec_u32s.len())
                 .map(|i| VkSpecializationMapEntry {
@@ -2052,7 +2228,7 @@ impl VkContext {
             if rc != VK_SUCCESS {
                 return Err(format!("vkCreateComputePipelines failed: {rc}"));
             }
-            Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings })
+            Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings, owns_layout })
         };
 
         let make_shader = |spv: &[u8]| -> Result<VkShaderModule, String> {
@@ -2314,11 +2490,17 @@ impl VkContext {
             cmd_buf,
             fence,
             desc_pool,
+            cache_desc_pool,
+            shared_dsls,
+            shared_layouts,
+            shared_push_range,
+            desc_cache: std::sync::Mutex::new(DescCacheState::default()),
             mem_props,
             profiler,
             verify_q8_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
             verify_meta_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
             attn_scratch_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
+            has_verify_quant: std::sync::atomic::AtomicBool::new(false),
             last_verify_quant: std::sync::Mutex::new(None),
             p_q4_gemv,
             p_q4_gemv_flat,
@@ -2374,6 +2556,7 @@ impl VkContext {
             p_q4_verify_gemm_glu,
             p_q3g32_verify_gemm,
             p_q3g32_verify_gemm_glu,
+            dp4a_b8_pipes: std::sync::Mutex::new(Dp4aB8Pipelines::default()),
             p_q2g32_verify_gemm,
             p_q2g32_verify_gemm_glu,
             p_q2g64_verify_gemm,
@@ -2408,6 +2591,7 @@ impl VkContext {
             get_pipe_exec_stats,
             destroy_desc_pool,
             alloc_desc_sets,
+            free_desc_sets,
             reset_desc_pool,
             update_desc_sets,
             destroy_cmd_pool,
@@ -2570,7 +2754,7 @@ impl VkContext {
                     unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
                     return Err(format!("vkCreateComputePipelines(spec={t_spec}) failed: {rc}"));
                 }
-                out.push(VkPipelineObj { dsl, layout, pipeline, num_bindings });
+                out.push(VkPipelineObj { dsl, layout, pipeline, num_bindings, owns_layout: true });
             }
             unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
             Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
@@ -2589,9 +2773,12 @@ impl VkContext {
             let _ = (self.queue_wait_idle)(self.queue);
             for arr in [&c.q4_gemm, &c.q4_glu, &c.q3_gemm, &c.q3_glu] {
                 for p in arr {
+                    self.invalidate_desc_cache_pipeline(p);
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
-                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
-                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    if p.owns_layout {
+                        (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                        (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    }
                 }
             }
         }
@@ -2626,52 +2813,63 @@ impl VkContext {
             return Err(format!("vkCreateShaderModule failed: {rc}"));
         }
 
-        let dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
-            .map(|i| VkDescriptorSetLayoutBinding {
-                binding: i,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: 1,
-                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                p_immutable_samplers: ptr::null(),
-            })
-            .collect();
-        let dslci = VkDescriptorSetLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            binding_count: num_bindings,
-            p_bindings: dsl_bindings.as_ptr(),
-        };
-        let mut dsl: VkDescriptorSetLayout = 0;
-        let rc = unsafe { (self.create_dsl)(self.device, &dslci, ptr::null(), &mut dsl) };
-        if rc != VK_SUCCESS {
-            unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
-            return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
-        }
-
-        let pcr = VkPushConstantRange {
-            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-            offset: 0,
-            size: push_bytes,
-        };
-        let plci = VkPipelineLayoutCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            set_layout_count: 1,
-            p_set_layouts: &dsl,
-            push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
-            p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
-        };
-        let mut layout: VkPipelineLayout = 0;
-        let rc = unsafe { (self.create_pipe_layout)(self.device, &plci, ptr::null(), &mut layout) };
-        if rc != VK_SUCCESS {
-            unsafe {
-                (self.destroy_dsl)(self.device, dsl, ptr::null());
-                (self.destroy_shader)(self.device, sm, ptr::null());
+        let (dsl, layout, owns_layout) = if (1..=8).contains(&num_bindings)
+            && push_bytes <= self.shared_push_range
+        {
+            (
+                self.shared_dsls[num_bindings as usize],
+                self.shared_layouts[num_bindings as usize],
+                false,
+            )
+        } else {
+            let dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
+                .map(|i| VkDescriptorSetLayoutBinding {
+                    binding: i,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    descriptor_count: 1,
+                    stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                    p_immutable_samplers: ptr::null(),
+                })
+                .collect();
+            let dslci = VkDescriptorSetLayoutCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                binding_count: num_bindings,
+                p_bindings: dsl_bindings.as_ptr(),
+            };
+            let mut dsl: VkDescriptorSetLayout = 0;
+            let rc = unsafe { (self.create_dsl)(self.device, &dslci, ptr::null(), &mut dsl) };
+            if rc != VK_SUCCESS {
+                unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+                return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
             }
-            return Err(format!("vkCreatePipelineLayout failed: {rc}"));
-        }
+
+            let pcr = VkPushConstantRange {
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                offset: 0,
+                size: push_bytes,
+            };
+            let plci = VkPipelineLayoutCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                set_layout_count: 1,
+                p_set_layouts: &dsl,
+                push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
+                p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
+            };
+            let mut layout: VkPipelineLayout = 0;
+            let rc = unsafe { (self.create_pipe_layout)(self.device, &plci, ptr::null(), &mut layout) };
+            if rc != VK_SUCCESS {
+                unsafe {
+                    (self.destroy_dsl)(self.device, dsl, ptr::null());
+                    (self.destroy_shader)(self.device, sm, ptr::null());
+                }
+                return Err(format!("vkCreatePipelineLayout failed: {rc}"));
+            }
+            (dsl, layout, true)
+        };
 
         let map_entries: Vec<VkSpecializationMapEntry> = (0..spec_u32.len())
             .map(|i| VkSpecializationMapEntry {
@@ -2712,13 +2910,15 @@ impl VkContext {
         let rc = unsafe { (self.create_compute_pipes)(self.device, 0, 1, &cpci, ptr::null(), &mut pipeline) };
         unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
         if rc != VK_SUCCESS {
-            unsafe {
-                (self.destroy_pipe_layout)(self.device, layout, ptr::null());
-                (self.destroy_dsl)(self.device, dsl, ptr::null());
+            if owns_layout {
+                unsafe {
+                    (self.destroy_pipe_layout)(self.device, layout, ptr::null());
+                    (self.destroy_dsl)(self.device, dsl, ptr::null());
+                }
             }
             return Err(format!("vkCreateComputePipelines failed: {rc}"));
         }
-        Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings })
+        Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings, owns_layout })
     }
 
     /// Query `VK_KHR_pipeline_executable_properties` statistics for a pipeline created with
@@ -3167,7 +3367,122 @@ impl VkContext {
         self.submit_and_wait()
     }
 
+    /// Descriptor-set cache counters `(hits, misses, evictions, live_entries)`.
+    pub fn desc_cache_stats(&self) -> (u64, u64, u64, usize) {
+        let st = self.desc_cache.lock().unwrap();
+        (st.hits, st.misses, st.evictions, st.entries.len())
+    }
+
+    fn invalidate_desc_cache_buffer(&self, buffer: VkBuffer) {
+        if buffer == 0 {
+            return;
+        }
+        let to_free: Vec<VkDescriptorSet> = {
+            let mut st = self.desc_cache.lock().unwrap();
+            let Some(keys) = st.buf_refs.remove(&buffer) else {
+                return;
+            };
+            let mut freed = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(ds) = st.entries.remove(&k) {
+                    freed.push(ds);
+                    if st.last_desc_set == ds {
+                        st.last_desc_set = 0;
+                        st.last_desc_layout = 0;
+                    }
+                    if let Some(v) = st.dsl_refs.get_mut(&k.dsl) {
+                        v.retain(|x| x != &k);
+                        if v.is_empty() {
+                            st.dsl_refs.remove(&k.dsl);
+                        }
+                    }
+                    for &other_b in &k.bufs[..k.n_bufs as usize] {
+                        if other_b != buffer {
+                            if let Some(v) = st.buf_refs.get_mut(&other_b) {
+                                v.retain(|x| x != &k);
+                                if v.is_empty() {
+                                    st.buf_refs.remove(&other_b);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            st.evictions += freed.len() as u64;
+            freed
+        };
+        if !to_free.is_empty() {
+            unsafe {
+                let _ = (self.free_desc_sets)(
+                    self.device,
+                    self.cache_desc_pool,
+                    to_free.len() as u32,
+                    to_free.as_ptr(),
+                );
+            }
+        }
+    }
+
+    fn invalidate_desc_cache_pipeline(&self, pipe: &VkPipelineObj) {
+        let to_free: Vec<VkDescriptorSet> = {
+            let mut st = self.desc_cache.lock().unwrap();
+            if st.last_pipeline == pipe.pipeline {
+                st.last_pipeline = 0;
+            }
+            if !pipe.owns_layout {
+                return;
+            }
+            if st.last_desc_layout == pipe.layout {
+                st.last_desc_layout = 0;
+                st.last_desc_set = 0;
+            }
+            let Some(keys) = st.dsl_refs.remove(&pipe.dsl) else {
+                return;
+            };
+            let mut freed = Vec::with_capacity(keys.len());
+            for k in keys {
+                if let Some(ds) = st.entries.remove(&k) {
+                    freed.push(ds);
+                    if st.last_desc_set == ds {
+                        st.last_desc_set = 0;
+                        st.last_desc_layout = 0;
+                    }
+                    for &b in &k.bufs[..k.n_bufs as usize] {
+                        if let Some(v) = st.buf_refs.get_mut(&b) {
+                            v.retain(|x| x != &k);
+                            if v.is_empty() {
+                                st.buf_refs.remove(&b);
+                            }
+                        }
+                    }
+                }
+            }
+            st.evictions += freed.len() as u64;
+            freed
+        };
+        if !to_free.is_empty() {
+            unsafe {
+                let _ = (self.free_desc_sets)(
+                    self.device,
+                    self.cache_desc_pool,
+                    to_free.len() as u32,
+                    to_free.as_ptr(),
+                );
+            }
+        }
+    }
+
     pub fn free_buffer(&self, buf: VkBuf) {
+        if buf.buffer != 0 {
+            self.invalidate_desc_cache_buffer(buf.buffer);
+            if self.has_verify_quant.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut lvq = self.last_verify_quant.lock().unwrap();
+                if lvq.map(|k| k.0 == buf.buffer).unwrap_or(false) {
+                    *lvq = None;
+                    self.has_verify_quant.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
         unsafe {
             if !buf.mapped.is_null() {
                 (self.unmap_memory)(self.device, buf.memory);
@@ -3178,9 +3493,20 @@ impl VkContext {
     }
 
     pub fn begin_batch(&self) -> Result<(), String> {
-        *self.last_verify_quant.lock().unwrap() = None;
+        if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            *self.last_verify_quant.lock().unwrap() = None;
+        }
+        let reset_transient = {
+            let mut st = self.desc_cache.lock().unwrap();
+            st.last_pipeline = 0;
+            st.last_desc_layout = 0;
+            st.last_desc_set = 0;
+            std::mem::replace(&mut st.transient_desc_used, false)
+        };
         unsafe {
-            (self.reset_desc_pool)(self.device, self.desc_pool, 0);
+            if reset_transient {
+                (self.reset_desc_pool)(self.device, self.desc_pool, 0);
+            }
             (self.reset_cmd_buf)(self.cmd_buf, 0);
         }
         let bi = VkCommandBufferBeginInfo {
@@ -3221,57 +3547,141 @@ impl VkContext {
     }
 
     pub fn dispatch<T>(&self, pipe: &VkPipelineObj, bufs: &[&VkBuf], push: &T, gx: u32, gy: u32, gz: u32) -> Result<(), String> {
-        let dsai = VkDescriptorSetAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: ptr::null(),
-            descriptor_pool: self.desc_pool,
-            descriptor_set_count: 1,
-            p_set_layouts: &pipe.dsl,
-        };
-        let mut ds: VkDescriptorSet = 0;
-        let rc = unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut ds) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
-        }
-
-        let mut infos = [VkDescriptorBufferInfo { buffer: 0, offset: 0, range: VK_WHOLE_SIZE }; 8];
-        let mut writes = [VkWriteDescriptorSet {
-            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            p_next: ptr::null(),
-            dst_set: ds,
-            dst_binding: 0,
-            dst_array_element: 0,
-            descriptor_count: 1,
-            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            p_image_info: ptr::null(),
-            p_buffer_info: ptr::null(),
-            p_texel_buffer_view: ptr::null(),
-        }; 8];
         let n = bufs.len();
+        if n > 8 {
+            return Err(format!("dispatch: too many buffers ({n} > 8)"));
+        }
+        let mut key_bufs = [0u64; 8];
         for (i, b) in bufs.iter().enumerate() {
-            infos[i] = VkDescriptorBufferInfo {
-                buffer: b.buffer,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
+            key_bufs[i] = b.buffer;
+        }
+        let key = DescCacheKey {
+            dsl: pipe.dsl,
+            n_bufs: n as u8,
+            bufs: key_bufs,
+        };
+
+        let (ds, need_bind_pipe, need_bind_desc) = {
+            let mut st = self.desc_cache.lock().unwrap();
+            let (ds, is_cached) = if let Some(&cached_ds) = st.entries.get(&key) {
+                st.hits += 1;
+                (cached_ds, true)
+            } else {
+                st.misses += 1;
+                let mut allocated: VkDescriptorSet = 0;
+                let mut cached = false;
+                if st.entries.len() < DESC_CACHE_MAX_SETS {
+                    let dsai = VkDescriptorSetAllocateInfo {
+                        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                        p_next: ptr::null(),
+                        descriptor_pool: self.cache_desc_pool,
+                        descriptor_set_count: 1,
+                        p_set_layouts: &pipe.dsl,
+                    };
+                    if unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut allocated) }
+                        == VK_SUCCESS
+                    {
+                        cached = true;
+                    }
+                }
+                if !cached {
+                    let dsai = VkDescriptorSetAllocateInfo {
+                        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                        p_next: ptr::null(),
+                        descriptor_pool: self.desc_pool,
+                        descriptor_set_count: 1,
+                        p_set_layouts: &pipe.dsl,
+                    };
+                    let rc = unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut allocated) };
+                    if rc != VK_SUCCESS {
+                        return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
+                    }
+                    st.transient_desc_used = true;
+                }
+
+                let mut infos =
+                    [VkDescriptorBufferInfo { buffer: 0, offset: 0, range: VK_WHOLE_SIZE }; 8];
+                let mut writes = [VkWriteDescriptorSet {
+                    s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    p_next: ptr::null(),
+                    dst_set: allocated,
+                    dst_binding: 0,
+                    dst_array_element: 0,
+                    descriptor_count: 1,
+                    descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                    p_image_info: ptr::null(),
+                    p_buffer_info: ptr::null(),
+                    p_texel_buffer_view: ptr::null(),
+                }; 8];
+                for i in 0..n {
+                    infos[i] = VkDescriptorBufferInfo {
+                        buffer: key_bufs[i],
+                        offset: 0,
+                        range: VK_WHOLE_SIZE,
+                    };
+                    writes[i].dst_binding = i as u32;
+                    writes[i].p_buffer_info = &infos[i];
+                }
+                unsafe {
+                    (self.update_desc_sets)(
+                        self.device,
+                        n as u32,
+                        writes.as_ptr(),
+                        0,
+                        ptr::null(),
+                    );
+                }
+                if cached {
+                    st.entries.insert(key, allocated);
+                    st.dsl_refs.entry(pipe.dsl).or_default().push(key);
+                    for i in 0..n {
+                        let b = key_bufs[i];
+                        if !key_bufs[..i].contains(&b) {
+                            st.buf_refs.entry(b).or_default().push(key);
+                        }
+                    }
+                }
+                (allocated, cached)
             };
-        }
-        for i in 0..n {
-            writes[i].dst_binding = i as u32;
-            writes[i].p_buffer_info = &infos[i];
-        }
+
+            let need_bind_pipe = st.last_pipeline != pipe.pipeline;
+            if need_bind_pipe {
+                st.last_pipeline = pipe.pipeline;
+            }
+            let need_bind_desc =
+                !is_cached || st.last_desc_layout != pipe.layout || st.last_desc_set != ds;
+            if is_cached {
+                if need_bind_desc {
+                    st.last_desc_layout = pipe.layout;
+                    st.last_desc_set = ds;
+                }
+            } else {
+                st.last_desc_layout = 0;
+                st.last_desc_set = 0;
+            }
+            (ds, need_bind_pipe, need_bind_desc)
+        };
+
         unsafe {
-            (self.update_desc_sets)(self.device, n as u32, writes.as_ptr(), 0, ptr::null());
-            (self.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
-            (self.cmd_bind_desc_sets)(
-                self.cmd_buf,
-                VK_PIPELINE_BIND_POINT_COMPUTE,
-                pipe.layout,
-                0,
-                1,
-                &ds,
-                0,
-                ptr::null(),
-            );
+            if need_bind_pipe {
+                (self.cmd_bind_pipeline)(
+                    self.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.pipeline,
+                );
+            }
+            if need_bind_desc {
+                (self.cmd_bind_desc_sets)(
+                    self.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.layout,
+                    0,
+                    1,
+                    &ds,
+                    0,
+                    ptr::null(),
+                );
+            }
             (self.cmd_push_constants)(
                 self.cmd_buf,
                 pipe.layout,
@@ -3371,9 +3781,24 @@ impl VkContext {
             writes[i].dst_binding = i as u32;
             writes[i].p_buffer_info = &infos[i];
         }
+        let need_bind_pipe = {
+            let mut st = self.desc_cache.lock().unwrap();
+            st.transient_desc_used = true;
+            let bind_pipe = st.last_pipeline != pipe.pipeline;
+            st.last_pipeline = pipe.pipeline;
+            st.last_desc_layout = 0;
+            st.last_desc_set = 0;
+            bind_pipe
+        };
         unsafe {
             (self.update_desc_sets)(self.device, n as u32, writes.as_ptr(), 0, ptr::null());
-            (self.cmd_bind_pipeline)(self.cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipe.pipeline);
+            if need_bind_pipe {
+                (self.cmd_bind_pipeline)(
+                    self.cmd_buf,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.pipeline,
+                );
+            }
             (self.cmd_bind_desc_sets)(
                 self.cmd_buf,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -4322,7 +4747,57 @@ impl VkContext {
         )?;
         self.barrier_raw();
         *self.last_verify_quant.lock().unwrap() = Some(key);
+        self.has_verify_quant.store(true, std::sync::atomic::Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Count of lazily compiled specialized B=5..8 dp4a verify pipelines (0 until B>=5 is dispatched).
+    pub fn dp4a_b8_compiled_count(&self) -> usize {
+        let g = self.dp4a_b8_pipes.lock().unwrap();
+        g.q4_gemm.iter().filter(|p| p.is_some()).count()
+            + g.q4_glu.iter().filter(|p| p.is_some()).count()
+            + g.q3_gemm.iter().filter(|p| p.is_some()).count()
+            + g.q3_glu.iter().filter(|p| p.is_some()).count()
+    }
+
+    fn get_or_create_dp4a_b8(
+        &self,
+        kind: MatKind,
+        glu: bool,
+        batch: u32,
+    ) -> Result<VkPipelineObj, String> {
+        debug_assert!((5..=8).contains(&batch));
+        let idx = (batch - 5) as usize;
+        let mut guard = self.dp4a_b8_pipes.lock().unwrap();
+        let (slot, spv, push_bytes): (&mut Option<VkPipelineObj>, &[u8], u32) = match (kind, glu) {
+            (MatKind::Q4G32, false) => (
+                &mut guard.q4_gemm[idx],
+                SPV_Q4_VERIFY_DP4A_B8,
+                std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
+            ),
+            (MatKind::Q4G32, true) => (
+                &mut guard.q4_glu[idx],
+                SPV_Q4_VERIFY_DP4A_GLU_B8,
+                std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
+            ),
+            (MatKind::Q3G32, false) => (
+                &mut guard.q3_gemm[idx],
+                SPV_Q3G32_VERIFY_DP4A_B8,
+                std::mem::size_of::<crate::ops::Q3VerifyDp4aPush>() as u32,
+            ),
+            (MatKind::Q3G32, true) => (
+                &mut guard.q3_glu[idx],
+                SPV_Q3G32_VERIFY_DP4A_GLU_B8,
+                std::mem::size_of::<crate::ops::Q3VerifyDp4aGluPush>() as u32,
+            ),
+            _ => return Err("dp4a B=5..8 verify only applies to Q4G32/Q3G32".into()),
+        };
+        if let Some(p) = *slot {
+            return Ok(p);
+        }
+        let pipe = self.create_compute_pipeline_spec(spv, 4, push_bytes, &[batch])?;
+        *slot = Some(pipe);
+        Ok(pipe)
     }
 
     /// Dispatch a Q4_G32 or Q3_G32 plain verify GEMM using an explicit candidate pipeline set.
@@ -4356,50 +4831,66 @@ impl VkContext {
         };
         if kind == VerifyKernel::Dp4a {
             self.ensure_verify_quant(x_buf, x_vec4_off, mat.cols, batch)?;
+            let use_b8 = (5..=8).contains(&batch);
+            let eff_gy = if use_b8 { 1 } else { gy };
             return match mat.kind {
-                MatKind::Q4G32 => self.dispatch(
-                    &q4_pipes[spec_idx],
-                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
-                    &crate::ops::VerifyDp4aPush {
-                        rows,
-                        cols: mat.cols,
-                        qs_word_off: mat.qs_word_off,
-                        sc_word_off: mat.sc_word_off,
-                        q_uvec4_off: 0,
-                        meta_vec2_off: 0,
-                        y_f32_off,
-                        batch,
-                        y_row_stride,
-                        alpha,
-                        ple_off,
-                        ple_stride,
-                    },
-                    gx,
-                    gy,
-                    1,
-                ),
-                MatKind::Q3G32 => self.dispatch(
-                    &q3_pipes[spec_idx],
-                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
-                    &crate::ops::Q3VerifyDp4aPush {
-                        rows,
-                        cols: mat.cols,
-                        qs_word_off: mat.qs_word_off,
-                        hi1_word_off: mat.hi1_word_off,
-                        sc_word_off: mat.sc_word_off,
-                        q_uvec4_off: 0,
-                        meta_vec2_off: 0,
-                        y_f32_off,
-                        batch,
-                        y_row_stride,
-                        alpha,
-                        ple_off,
-                        ple_stride,
-                    },
-                    gx,
-                    gy,
-                    1,
-                ),
+                MatKind::Q4G32 => {
+                    let pipe = if use_b8 {
+                        self.get_or_create_dp4a_b8(MatKind::Q4G32, false, batch)?
+                    } else {
+                        q4_pipes[spec_idx]
+                    };
+                    self.dispatch(
+                        &pipe,
+                        &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                        &crate::ops::VerifyDp4aPush {
+                            rows,
+                            cols: mat.cols,
+                            qs_word_off: mat.qs_word_off,
+                            sc_word_off: mat.sc_word_off,
+                            q_uvec4_off: 0,
+                            meta_vec2_off: 0,
+                            y_f32_off,
+                            batch,
+                            y_row_stride,
+                            alpha,
+                            ple_off,
+                            ple_stride,
+                        },
+                        gx,
+                        eff_gy,
+                        1,
+                    )
+                }
+                MatKind::Q3G32 => {
+                    let pipe = if use_b8 {
+                        self.get_or_create_dp4a_b8(MatKind::Q3G32, false, batch)?
+                    } else {
+                        q3_pipes[spec_idx]
+                    };
+                    self.dispatch(
+                        &pipe,
+                        &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                        &crate::ops::Q3VerifyDp4aPush {
+                            rows,
+                            cols: mat.cols,
+                            qs_word_off: mat.qs_word_off,
+                            hi1_word_off: mat.hi1_word_off,
+                            sc_word_off: mat.sc_word_off,
+                            q_uvec4_off: 0,
+                            meta_vec2_off: 0,
+                            y_f32_off,
+                            batch,
+                            y_row_stride,
+                            alpha,
+                            ple_off,
+                            ple_stride,
+                        },
+                        gx,
+                        eff_gy,
+                        1,
+                    )
+                }
                 _ => Err("dp4a verify only applies to Q4G32/Q3G32".into()),
             };
         }
@@ -4477,51 +4968,67 @@ impl VkContext {
         };
         if kind == VerifyKernel::Dp4a {
             self.ensure_verify_quant(x_buf, x_vec4_off, gate.cols, batch)?;
+            let use_b8 = (5..=8).contains(&batch);
+            let eff_gy = if use_b8 { 1 } else { gy };
             return match gate.kind {
-                MatKind::Q4G32 => self.dispatch(
-                    &q4_glu_pipes[spec_idx],
-                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
-                    &crate::ops::VerifyDp4aGluPush {
-                        rows: gate.rows,
-                        cols: gate.cols,
-                        g_qs_word_off: gate.qs_word_off,
-                        g_sc_word_off: gate.sc_word_off,
-                        u_qs_word_off: up.qs_word_off,
-                        u_sc_word_off: up.sc_word_off,
-                        q_uvec4_off: 0,
-                        meta_vec2_off: 0,
-                        y_f32_off,
-                        batch,
-                        y_row_stride,
-                        mode,
-                    },
-                    gx,
-                    gy,
-                    1,
-                ),
-                MatKind::Q3G32 => self.dispatch(
-                    &q3_glu_pipes[spec_idx],
-                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
-                    &crate::ops::Q3VerifyDp4aGluPush {
-                        rows: gate.rows,
-                        cols: gate.cols,
-                        g_qs_word_off: gate.qs_word_off,
-                        g_hi1_word_off: gate.hi1_word_off,
-                        g_sc_word_off: gate.sc_word_off,
-                        u_qs_word_off: up.qs_word_off,
-                        u_hi1_word_off: up.hi1_word_off,
-                        u_sc_word_off: up.sc_word_off,
-                        q_uvec4_off: 0,
-                        meta_vec2_off: 0,
-                        y_f32_off,
-                        batch,
-                        y_row_stride,
-                        mode,
-                    },
-                    gx,
-                    gy,
-                    1,
-                ),
+                MatKind::Q4G32 => {
+                    let pipe = if use_b8 {
+                        self.get_or_create_dp4a_b8(MatKind::Q4G32, true, batch)?
+                    } else {
+                        q4_glu_pipes[spec_idx]
+                    };
+                    self.dispatch(
+                        &pipe,
+                        &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                        &crate::ops::VerifyDp4aGluPush {
+                            rows: gate.rows,
+                            cols: gate.cols,
+                            g_qs_word_off: gate.qs_word_off,
+                            g_sc_word_off: gate.sc_word_off,
+                            u_qs_word_off: up.qs_word_off,
+                            u_sc_word_off: up.sc_word_off,
+                            q_uvec4_off: 0,
+                            meta_vec2_off: 0,
+                            y_f32_off,
+                            batch,
+                            y_row_stride,
+                            mode,
+                        },
+                        gx,
+                        eff_gy,
+                        1,
+                    )
+                }
+                MatKind::Q3G32 => {
+                    let pipe = if use_b8 {
+                        self.get_or_create_dp4a_b8(MatKind::Q3G32, true, batch)?
+                    } else {
+                        q3_glu_pipes[spec_idx]
+                    };
+                    self.dispatch(
+                        &pipe,
+                        &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                        &crate::ops::Q3VerifyDp4aGluPush {
+                            rows: gate.rows,
+                            cols: gate.cols,
+                            g_qs_word_off: gate.qs_word_off,
+                            g_hi1_word_off: gate.hi1_word_off,
+                            g_sc_word_off: gate.sc_word_off,
+                            u_qs_word_off: up.qs_word_off,
+                            u_hi1_word_off: up.hi1_word_off,
+                            u_sc_word_off: up.sc_word_off,
+                            q_uvec4_off: 0,
+                            meta_vec2_off: 0,
+                            y_f32_off,
+                            batch,
+                            y_row_stride,
+                            mode,
+                        },
+                        gx,
+                        eff_gy,
+                        1,
+                    )
+                }
                 _ => Err("dp4a verify GLU only applies to Q4G32/Q3G32".into()),
             };
         }
@@ -5319,12 +5826,16 @@ impl VkContext {
     }
 
     pub fn barrier(&self) {
-        *self.last_verify_quant.lock().unwrap() = None;
+        if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            *self.last_verify_quant.lock().unwrap() = None;
+        }
         self.barrier_raw();
     }
 
     pub fn barrier_transfer(&self) {
-        *self.last_verify_quant.lock().unwrap() = None;
+        if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            *self.last_verify_quant.lock().unwrap() = None;
+        }
         let mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -5489,10 +6000,13 @@ impl VkContext {
     }
 
     pub fn destroy_compute_pipeline(&self, pipe: VkPipelineObj) {
+        self.invalidate_desc_cache_pipeline(&pipe);
         unsafe {
             (self.destroy_pipeline)(self.device, pipe.pipeline, ptr::null());
-            (self.destroy_pipe_layout)(self.device, pipe.layout, ptr::null());
-            (self.destroy_dsl)(self.device, pipe.dsl, ptr::null());
+            if pipe.owns_layout {
+                (self.destroy_pipe_layout)(self.device, pipe.layout, ptr::null());
+                (self.destroy_dsl)(self.device, pipe.dsl, ptr::null());
+            }
         }
     }
 }
@@ -5575,14 +6089,18 @@ impl Drop for VkContext {
                 &self.p_quant_act_verify,
             ] {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
-                (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
-                (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                if p.owns_layout {
+                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                }
             }
             for row in &self.p_attn_q8_new {
                 for p in row {
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
-                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
-                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    if p.owns_layout {
+                        (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                        (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    }
                 }
             }
             for arr in [
@@ -5594,8 +6112,10 @@ impl Drop for VkContext {
             ] {
                 for p in arr {
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
-                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
-                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    if p.owns_layout {
+                        (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                        (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    }
                 }
             }
             for opt_p in [
@@ -5615,8 +6135,31 @@ impl Drop for VkContext {
             ] {
                 if let Some(p) = opt_p {
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
-                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
-                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    if p.owns_layout {
+                        (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                        (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    }
+                }
+            }
+            if let Ok(b8) = self.dp4a_b8_pipes.get_mut() {
+                for arr in [&b8.q4_gemm, &b8.q4_glu, &b8.q3_gemm, &b8.q3_glu] {
+                    for opt_p in arr {
+                        if let Some(p) = opt_p {
+                            (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                            if p.owns_layout {
+                                (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                                (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                            }
+                        }
+                    }
+                }
+            }
+            for i in 1..=8 {
+                if self.shared_layouts[i] != 0 {
+                    (self.destroy_pipe_layout)(self.device, self.shared_layouts[i], ptr::null());
+                }
+                if self.shared_dsls[i] != 0 {
+                    (self.destroy_dsl)(self.device, self.shared_dsls[i], ptr::null());
                 }
             }
             if let Some(p) = &self.profiler {
@@ -5634,6 +6177,7 @@ impl Drop for VkContext {
                 (self.destroy_buffer)(self.device, self.attn_scratch_buf.buffer, ptr::null());
                 (self.free_memory)(self.device, self.attn_scratch_buf.memory, ptr::null());
             }
+            (self.destroy_desc_pool)(self.device, self.cache_desc_pool, ptr::null());
             (self.destroy_desc_pool)(self.device, self.desc_pool, ptr::null());
             (self.destroy_fence)(self.device, self.fence, ptr::null());
             (self.destroy_cmd_pool)(self.device, self.cmd_pool, ptr::null());
@@ -8605,5 +9149,110 @@ mod tests {
         vk.free_buffer(out_f32);
         vk.free_buffer(kv_q8);
         vk.free_buffer(kv_f32);
+    }
+
+    #[test]
+    fn desc_cache_buffer_reuse_safety() {
+        let vk = VkContext::new().expect("VkContext::new");
+        let n = 64usize;
+        let w_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        let y_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        unsafe {
+            let wp = std::slice::from_raw_parts_mut(w_buf.mapped as *mut f32, n);
+            for (i, v) in wp.iter_mut().enumerate() {
+                *v = 1.0 + (i as f32) * 0.01;
+            }
+        }
+        let push = crate::ops::RmsNormPush {
+            group_size: n as u32,
+            x_off: 0,
+            w_off: 0,
+            y_off: 0,
+            eps: 1e-6,
+        };
+
+        // 1. Verify cache hit on repeated dispatch with identical buffers.
+        let x0 = vk.alloc_buffer(n * 4, true).unwrap();
+        unsafe {
+            let xp = std::slice::from_raw_parts_mut(x0.mapped as *mut f32, n);
+            for (i, v) in xp.iter_mut().enumerate() {
+                *v = (i as f32) + 1.0;
+            }
+        }
+        vk.begin_batch().unwrap();
+        vk.dispatch(&vk.p_rmsnorm, &[&x0, &w_buf, &y_buf], &push, 1, 1, 1).unwrap();
+        vk.barrier();
+        vk.dispatch(&vk.p_rmsnorm, &[&x0, &w_buf, &y_buf], &push, 1, 1, 1).unwrap();
+        vk.submit_and_wait().unwrap();
+        let (hits1, misses1, ev1, live1) = vk.desc_cache_stats();
+        assert!(hits1 >= 1, "expected at least 1 cache hit, got {hits1}");
+        assert!(misses1 >= 1, "expected at least 1 cache miss, got {misses1}");
+        assert_eq!(live1, 1, "expected 1 live cache entry, got {live1}");
+        vk.free_buffer(x0);
+        let (_, _, ev2, live2) = vk.desc_cache_stats();
+        assert!(ev2 > ev1, "free_buffer must evict cached descriptor sets");
+        assert_eq!(live2, 0, "expected 0 live entries after freeing x0, got {live2}");
+
+        // 2. Repeated alloc -> dispatch -> free with changing signs/values so driver reuses
+        // VkBuffer handles; every output must match the newly allocated buffer, never stale data.
+        for round in 0..32u32 {
+            let xb = vk.alloc_buffer(n * 4, true).unwrap();
+            let sign = if (round & 1) == 0 { 1.0f32 } else { -1.0f32 };
+            let shift = (round as f32) * 0.25 + 1.0;
+            let mut host_x = vec![0.0f32; n];
+            for i in 0..n {
+                host_x[i] = sign * (shift + (i as f32) * 0.1);
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(host_x.as_ptr(), xb.mapped as *mut f32, n);
+            }
+            vk.begin_batch().unwrap();
+            vk.dispatch(&vk.p_rmsnorm, &[&xb, &w_buf, &y_buf], &push, 1, 1, 1).unwrap();
+            vk.submit_and_wait().unwrap();
+
+            let got = unsafe { std::slice::from_raw_parts(y_buf.mapped as *const f32, n) };
+            let ss: f32 = host_x.iter().map(|&v| v * v).sum();
+            let inv = 1.0 / (ss / n as f32 + 1e-6).sqrt();
+            for i in 0..n {
+                let want = host_x[i] * inv * (1.0 + (i as f32) * 0.01);
+                let err = (got[i] - want).abs();
+                assert!(
+                    err < 1e-4,
+                    "round {round} idx {i}: got {} want {want} (stale descriptor handle reuse?)",
+                    got[i]
+                );
+            }
+            vk.free_buffer(xb);
+            let (_, _, _, live_now) = vk.desc_cache_stats();
+            assert_eq!(live_now, 0, "round {round}: cache entry leaked after free_buffer");
+        }
+
+        // 3. Verify custom pipeline shares the 3-binding descriptor set cleanly with p_rmsnorm,
+        //    survives destroy_compute_pipeline, and evicts when x_tmp is freed.
+        let custom_pipe = vk
+            .create_compute_pipeline(
+                include_bytes!(concat!(env!("OUT_DIR"), "/vk_rmsnorm.spv")),
+                3,
+                std::mem::size_of::<crate::ops::RmsNormPush>() as u32,
+            )
+            .unwrap();
+        let x_tmp = vk.alloc_buffer(n * 4, true).unwrap();
+        vk.begin_batch().unwrap();
+        vk.dispatch(&custom_pipe, &[&x_tmp, &w_buf, &y_buf], &push, 1, 1, 1).unwrap();
+        let (hits_before, _, _, live_before) = vk.desc_cache_stats();
+        assert_eq!(live_before, 1);
+        vk.barrier();
+        vk.dispatch(&vk.p_rmsnorm, &[&x_tmp, &w_buf, &y_buf], &push, 1, 1, 1).unwrap();
+        let (hits_after, _, _, live_shared) = vk.desc_cache_stats();
+        assert_eq!(live_shared, 1, "shared 3-binding DSL should reuse one descriptor set");
+        assert_eq!(hits_after, hits_before + 1, "p_rmsnorm should hit custom_pipe's cached set");
+        vk.submit_and_wait().unwrap();
+        vk.destroy_compute_pipeline(custom_pipe);
+
+        vk.free_buffer(x_tmp);
+        let (_, _, _, live_after_free) = vk.desc_cache_stats();
+        assert_eq!(live_after_free, 0);
+        vk.free_buffer(w_buf);
+        vk.free_buffer(y_buf);
     }
 }

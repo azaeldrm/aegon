@@ -1294,6 +1294,26 @@ impl FastQwen35MtpDrafter {
         self.rope_offset
     }
 
+    /// Active K cache slice (`[0..kv_len * kv_dim]`, f16 bits). Used by state checks.
+    #[inline]
+    pub fn kv_k_f16(&self) -> &[u16] {
+        let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        &self.kv_k[..self.kv_len * kv_dim]
+    }
+
+    /// Active V cache slice (`[0..kv_len * kv_dim]`, f16 bits). Used by state checks.
+    #[inline]
+    pub fn kv_v_f16(&self) -> &[u16] {
+        let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        &self.kv_v[..self.kv_len * kv_dim]
+    }
+
+    /// Active dynamic extra shortlist token IDs. Used by state checks.
+    #[inline]
+    pub fn extra_ids(&self) -> &[u32] {
+        &self.extra_ids
+    }
+
     /// Compare live MTP KV cache state, RoPE offset, and active shortlist history against another
     /// drafter (used to verify state parity after mixed rounds vs a fresh drafter).
     pub fn state_equals(&self, other: &Self) -> bool {

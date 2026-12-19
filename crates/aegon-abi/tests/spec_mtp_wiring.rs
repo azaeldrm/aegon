@@ -29,15 +29,19 @@ use aegon::{
     aegon_session_get_spec_stats, aegon_session_reset, aegon_session_set_draft_model,
     aegon_tokenize, session_create_hybrid_vk_gemma4, session_create_hybrid_vk_qwen35,
     session_create_vk_gemma4, session_create_vk_qwen35, session_gemma4_drafter_state_equals,
-    session_hybrid_stats, session_pos, session_qwen35_drafter_state_equals,
-    session_set_spec_test_hooks, session_set_speculative_enabled,
+    session_hybrid_stats, session_pos, session_qwen35_drafter_state_diff,
+    session_qwen35_drafter_state_equals, session_qwen35_gpu_drafter_state_equals,
+    session_qwen35_gpu_read_kv, session_set_spec_test_hooks, session_set_speculative_enabled,
+    qwen35_compare_kv_per_position,
 };
 use aegon_core::mtp::{MtpDrafter, MtpKvSlots};
+use aegon_core::quant::f16_to_f32;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::mtp_gemma4::FastGemma4MtpDrafter;
 use aegon_cpu::mtp_qwen35::FastQwen35MtpDrafter;
 use aegon_vulkan::{
-    Gemma4VulkanModel, Gemma4VulkanSession, Qwen35VulkanModel, Qwen35VulkanSession,
+    Gemma4VulkanModel, Gemma4VulkanSession, Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter,
+    Qwen35VulkanModel, Qwen35VulkanSession,
 };
 
 const E2B_MODEL: &str = "/tmp/gemma-4-E2B.aegon";
@@ -727,14 +731,27 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
             4,
         )
         .unwrap();
+        let gpu_cfg = Qwen35MtpGpuConfig::from_env_for_hidden(vm.cfg.hidden_size).unwrap();
+        let mut fresh_gpu = Qwen35MtpVulkanDrafter::load_for_target(
+            draft_dir,
+            Arc::clone(&vm),
+            gpu_cfg,
+            1024,
+            4,
+        )
+        .unwrap();
         vs.prefill_tokens(&ids1).unwrap();
         let (fp1, ph1) = vs.prefill_hidden();
         fresh
             .prefill_prompt_window(&ids1, fp1, &ids1[fp1..], ph1, true)
             .unwrap();
+        fresh_gpu
+            .prefill_prompt_window(&ids1, fp1, &ids1[fp1..], ph1, true)
+            .unwrap();
         let mut prev_h = vs.verify_hidden(0).to_vec();
         for &tok in &out1.tokens[..fed1] {
             fresh.commit(&[tok], &prev_h).unwrap();
+            fresh_gpu.commit(&[tok], &prev_h).unwrap();
             vs.forward_token_argmax(tok).unwrap();
             prev_h.copy_from_slice(vs.verify_hidden(0));
         }
@@ -742,22 +759,104 @@ fn run_vulkan_and_hybrid_qwen35(label: &str, model_path: &str, draft_dir: &str) 
         let (_, ph2) = vs.prefill_hidden();
         let hs = vm.cfg.hidden_size;
         fresh.commit(&[ids2[0]], &prev_h).unwrap();
+        fresh_gpu.commit(&[ids2[0]], &prev_h).unwrap();
         if ids2.len() > 1 {
             fresh
+                .commit(&ids2[1..], &ph2[..(ids2.len() - 1) * hs])
+                .unwrap();
+            fresh_gpu
                 .commit(&ids2[1..], &ph2[..(ids2.len() - 1) * hs])
                 .unwrap();
         }
         prev_h.copy_from_slice(vs.verify_hidden(0));
         for &tok in &out2.tokens[..fed2] {
             fresh.commit(&[tok], &prev_h).unwrap();
+            fresh_gpu.commit(&[tok], &prev_h).unwrap();
             vs.forward_token_argmax(tok).unwrap();
             prev_h.copy_from_slice(vs.verify_hidden(0));
         }
-        assert!(
-            unsafe { session_qwen35_drafter_state_equals(s, &fresh) },
-            "[vk-{label}] Qwen3.5 MTP drafter state after mixed rounds != fresh drafter"
-        );
-        eprintln!("[vk-{label}] drafter state parity vs fresh drafter EXACT (pos={pos2})");
+        let (cpu_ok, diff_opt) = unsafe { session_qwen35_drafter_state_diff(s, &fresh) };
+        if let Some(st) = diff_opt {
+            eprintln!(
+                "[vk-{label}] GPU vs fresh CPU KV parity (pos={pos2}, slots={}): max_k={:.4e} (mean={:.4e}, tol={:.4e}) max_v={:.4e} (mean={:.4e}, tol={:.4e}) passed={}",
+                st.positions, st.max_k_rel_l2, st.mean_k_rel_l2, st.k_tol, st.max_v_rel_l2, st.mean_v_rel_l2, st.v_tol, st.passed
+            );
+            assert!(
+                cpu_ok && unsafe { session_qwen35_drafter_state_equals(s, &fresh) },
+                "[vk-{label}] GPU Qwen3.5 MTP drafter state != fresh CPU drafter (stats={st:?})"
+            );
+            // Exact bit-for-bit parity against a fresh GPU drafter on the same real history.
+            assert!(
+                unsafe { session_qwen35_gpu_drafter_state_equals(s, &mut fresh_gpu) },
+                "[vk-{label}] GPU Qwen3.5 MTP drafter state != fresh GPU drafter (exact)"
+            );
+            eprintln!("[vk-{label}] GPU vs fresh GPU drafter state parity EXACT (pos={pos2})");
+
+            // Bite tests: swapped positions, neighbour replacement, and 1-slot shift MUST all fail!
+            let (mut k_gpu, mut v_gpu) = (Vec::new(), Vec::new());
+            assert!(unsafe { session_qwen35_gpu_read_kv(s, &mut k_gpu, &mut v_gpu) });
+            let k_cpu: Vec<f32> = fresh.kv_k_f16().iter().map(|&x| f16_to_f32(x)).collect();
+            let v_cpu: Vec<f32> = fresh.kv_v_f16().iter().map(|&x| f16_to_f32(x)).collect();
+            let kv_dim = vm.cfg.num_key_value_heads * vm.cfg.head_dim;
+            let n_slots = st.positions;
+            assert!(n_slots >= 20);
+
+            // (a) Swapped positions (10 <-> 11)
+            let (mut k_swap, mut v_swap) = (k_gpu.clone(), v_gpu.clone());
+            for d in 0..kv_dim {
+                k_swap.swap(10 * kv_dim + d, 11 * kv_dim + d);
+                v_swap.swap(10 * kv_dim + d, 11 * kv_dim + d);
+            }
+            let st_swap = qwen35_compare_kv_per_position(
+                &k_swap, &v_swap, &k_cpu, &v_cpu, kv_dim, st.k_tol, st.v_tol,
+            );
+            assert!(
+                !st_swap.passed,
+                "[vk-{label}] bite test (swapped pos 10<->11) unexpectedly passed! {st_swap:?}"
+            );
+
+            // (b) One position replaced by its neighbour (pos 10 <- pos 11)
+            let (mut k_rep, mut v_rep) = (k_gpu.clone(), v_gpu.clone());
+            for d in 0..kv_dim {
+                k_rep[10 * kv_dim + d] = k_gpu[11 * kv_dim + d];
+                v_rep[10 * kv_dim + d] = v_gpu[11 * kv_dim + d];
+            }
+            let st_rep = qwen35_compare_kv_per_position(
+                &k_rep, &v_rep, &k_cpu, &v_cpu, kv_dim, st.k_tol, st.v_tol,
+            );
+            assert!(
+                !st_rep.passed,
+                "[vk-{label}] bite test (neighbour replace pos 10<-11) unexpectedly passed! {st_rep:?}"
+            );
+
+            // (c) Entire KV shifted by one slot
+            let mut k_shift = vec![0.0f32; k_gpu.len()];
+            let mut v_shift = vec![0.0f32; v_gpu.len()];
+            k_shift[kv_dim..].copy_from_slice(&k_gpu[..k_gpu.len() - kv_dim]);
+            v_shift[kv_dim..].copy_from_slice(&v_gpu[..v_gpu.len() - kv_dim]);
+            let st_shift = qwen35_compare_kv_per_position(
+                &k_shift, &v_shift, &k_cpu, &v_cpu, kv_dim, st.k_tol, st.v_tol,
+            );
+            assert!(
+                !st_shift.passed,
+                "[vk-{label}] bite test (shifted by 1) unexpectedly passed! {st_shift:?}"
+            );
+            eprintln!(
+                "[vk-{label}] bite tests PASS (all failed as required): swap=(k={:.3},v={:.3}) rep=(k={:.3},v={:.3}) shift=(k={:.3},v={:.3})",
+                st_swap.max_k_rel_l2,
+                st_swap.max_v_rel_l2,
+                st_rep.max_k_rel_l2,
+                st_rep.max_v_rel_l2,
+                st_shift.max_k_rel_l2,
+                st_shift.max_v_rel_l2
+            );
+        } else {
+            assert!(
+                cpu_ok,
+                "[vk-{label}] CPU Qwen3.5 MTP drafter state after mixed rounds != fresh drafter"
+            );
+            eprintln!("[vk-{label}] CPU drafter state parity vs fresh drafter EXACT (pos={pos2})");
+        }
         unsafe { aegon_session_destroy(s) };
     }
 
