@@ -122,6 +122,12 @@ fn main() {
         "vk_vis_gemma4_qkv_norm_rope",
         "vk_vis_qwen_rope",
         "vk_vis_elem",
+        "vk_mtp_embed_fetch",
+        "vk_mtp_q8_gemv",
+        "vk_mtp_q8_gemv_glu",
+        "vk_mtp_topk",
+        "vk_mtp_cand_head",
+        "vk_mtp_cand_argmax_prob",
     ];
 
     for name in shaders {

@@ -665,6 +665,89 @@ pub struct ArgmaxS2Push {
     pub out_u32_off: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpEmbedFetchPush {
+    pub tok_idx: u32,
+    pub row_start: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub hi1_word_off: u32,
+    pub sc_word_off: u32,
+    pub dst_off: u32,
+    pub kind: u32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpQ8GemvPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpQ8GemvGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpTopkPush {
+    pub n_items: u32,
+    pub top_k: u32,
+    pub scores_off: u32,
+    pub out_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpCandHeadPush {
+    pub n_cands: u32,
+    pub per_centroid: u32,
+    pub cols: u32,
+    pub vocab_half: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub cent_off: u32,
+    pub x_vec4_off: u32,
+    pub out_scores_off: u32,
+    pub out_ids_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpArgmaxProbPush {
+    pub n_cands: u32,
+    pub scores_off: u32,
+    pub ids_off: u32,
+    pub tok_buf_off: u32,
+    pub out_ids_off: u32,
+    pub out_probs_off: u32,
+    pub step: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Q8MatLoc {
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub rows: u32,
+    pub cols: u32,
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Q4MatLoc {
     pub qs_word_off: u32,
@@ -753,6 +836,32 @@ impl SlabBuilder {
 
     /// Pack an already-in-memory F32 slice and return its `f32` element offset.
     pub fn push_f32_slice(&mut self, slice: &[f32]) -> u32 {
+        self.align_cursor();
+        let start = self.data.len();
+        self.data.reserve(slice.len() * 4);
+        for &x in slice {
+            self.data.extend_from_slice(&x.to_le_bytes());
+        }
+        (start / 4) as u32
+    }
+
+    /// Pack a pre-quantized Q8_G32 SoA byte buffer (`[rows, cols]` i8 + aligned `[rows, cols/32]` f16)
+    /// and return its word offsets.
+    pub fn push_q8_soa_bytes(&mut self, raw: &[u8], rows: usize, cols: usize) -> Q8MatLoc {
+        self.align_cursor();
+        let start = self.data.len();
+        self.data.extend_from_slice(raw);
+        let sc_off = start + aegon_core::mtp_weights::q8_g32_scales_offset(rows, cols);
+        Q8MatLoc {
+            qs_word_off: (start / 4) as u32,
+            sc_word_off: (sc_off / 4) as u32,
+            rows: rows as u32,
+            cols: cols as u32,
+        }
+    }
+
+    /// Pack a `u32` slice and return its `u32` element offset.
+    pub fn push_u32_slice(&mut self, slice: &[u32]) -> u32 {
         self.align_cursor();
         let start = self.data.len();
         self.data.reserve(slice.len() * 4);

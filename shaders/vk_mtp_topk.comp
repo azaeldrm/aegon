@@ -1,0 +1,198 @@
+#version 450
+
+// Deterministic top-K selection over centroid scores (e.g. top-32 of 2048, supports top_k <= 64).
+// Single 64-thread workgroup, no subgroup ops, read-only scores buffer.
+// Fast LDS path for n_items <= 2048: 1 coalesced read pass, 2 barriers total, bitmask exclusion.
+// Tie-break: higher score wins; on exact tie, smaller index wins.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ScoresBuf { float scores[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf   { uint out_idx[]; };
+
+layout(push_constant) uniform Push {
+    uint n_items;
+    uint top_k;
+    uint scores_off;
+    uint out_off;
+} pc;
+
+shared float s_val[2048];
+shared uint s_used[64];
+shared float s_max[64];
+shared uint s_idx[64];
+shared float s_gmax[8];
+shared uint s_gidx[8];
+shared uint s_picked[64];
+shared uint s_winner;
+
+bool is_better(float va, uint ia, float vb, uint ib) {
+    return (va > vb) || (va == vb && ia < ib);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint k_lim = min(pc.top_k, min(pc.n_items, 64u));
+
+    if (pc.n_items <= 2048u) {
+        s_used[lid] = 0u;
+        float my_max = -3.4028234e38;
+        uint my_idx = 0xFFFFFFFFu;
+        for (uint i = lid; i < pc.n_items; i += 64u) {
+            float v = scores[pc.scores_off + i];
+            s_val[i] = v;
+            if (my_idx == 0xFFFFFFFFu || is_better(v, i, my_max, my_idx)) {
+                my_max = v;
+                my_idx = i;
+            }
+        }
+        s_max[lid] = my_max;
+        s_idx[lid] = my_idx;
+        barrier();
+
+        if (lid < 8u) {
+            uint base = lid << 3u;
+            float gm = s_max[base];
+            uint gi = s_idx[base];
+            for (uint j = 1u; j < 8u; j++) {
+                float v = s_max[base + j];
+                uint idx = s_idx[base + j];
+                if (idx != 0xFFFFFFFFu && (gi == 0xFFFFFFFFu || is_better(v, idx, gm, gi))) {
+                    gm = v;
+                    gi = idx;
+                }
+            }
+            s_gmax[lid] = gm;
+            s_gidx[lid] = gi;
+        }
+        barrier();
+
+        if (lid == 0u) {
+            for (uint k = 0u; k < k_lim; k++) {
+                float bm = s_gmax[0u];
+                uint bi = s_gidx[0u];
+                for (uint j = 1u; j < 8u; j++) {
+                    float v = s_gmax[j];
+                    uint idx = s_gidx[j];
+                    if (idx != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || is_better(v, idx, bm, bi))) {
+                        bm = v;
+                        bi = idx;
+                    }
+                }
+                out_idx[pc.out_off + k] = bi;
+                if (k + 1u < k_lim) {
+                    uint lane = bi & 63u;
+                    uint mask = s_used[lane] | (1u << (bi >> 6u));
+                    s_used[lane] = mask;
+
+                    float nm = -3.4028234e38;
+                    uint ni = 0xFFFFFFFFu;
+                    for (uint j = 0u; j < 32u; j++) {
+                        uint i = lane + (j << 6u);
+                        if (i >= pc.n_items) break;
+                        if ((mask & (1u << j)) != 0u) continue;
+                        float v = s_val[i];
+                        if (ni == 0xFFFFFFFFu || is_better(v, i, nm, ni)) {
+                            nm = v;
+                            ni = i;
+                        }
+                    }
+                    s_max[lane] = nm;
+                    s_idx[lane] = ni;
+
+                    uint grp = lane >> 3u;
+                    uint gbase = grp << 3u;
+                    float gm = s_max[gbase];
+                    uint gi = s_idx[gbase];
+                    for (uint j = 1u; j < 8u; j++) {
+                        float v = s_max[gbase + j];
+                        uint idx = s_idx[gbase + j];
+                        if (idx != 0xFFFFFFFFu && (gi == 0xFFFFFFFFu || is_better(v, idx, gm, gi))) {
+                            gm = v;
+                            gi = idx;
+                        }
+                    }
+                    s_gmax[grp] = gm;
+                    s_gidx[grp] = gi;
+                }
+            }
+        }
+        return;
+    }
+
+    // General fallback for n_items > 2048.
+    float my_max = -3.4028234e38;
+    uint my_idx = 0xFFFFFFFFu;
+    for (uint i = lid; i < pc.n_items; i += 64u) {
+        float v = scores[pc.scores_off + i];
+        if (my_idx == 0xFFFFFFFFu || is_better(v, i, my_max, my_idx)) {
+            my_max = v;
+            my_idx = i;
+        }
+    }
+    s_max[lid] = my_max;
+    s_idx[lid] = my_idx;
+    barrier();
+
+    for (uint k = 0u; k < k_lim; k++) {
+        if (lid < 8u) {
+            uint base = lid << 3u;
+            float gm = s_max[base];
+            uint gi = s_idx[base];
+            for (uint j = 1u; j < 8u; j++) {
+                float v = s_max[base + j];
+                uint idx = s_idx[base + j];
+                if (idx != 0xFFFFFFFFu && (gi == 0xFFFFFFFFu || is_better(v, idx, gm, gi))) {
+                    gm = v;
+                    gi = idx;
+                }
+            }
+            s_gmax[lid] = gm;
+            s_gidx[lid] = gi;
+        }
+        barrier();
+
+        if (lid == 0u) {
+            float bm = s_gmax[0u];
+            uint bi = s_gidx[0u];
+            for (uint j = 1u; j < 8u; j++) {
+                float v = s_gmax[j];
+                uint idx = s_gidx[j];
+                if (idx != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || is_better(v, idx, bm, bi))) {
+                    bm = v;
+                    bi = idx;
+                }
+            }
+            out_idx[pc.out_off + k] = bi;
+            s_picked[k] = bi;
+            s_winner = bi;
+        }
+        barrier();
+
+        if (k + 1u < k_lim) {
+            uint w = s_winner;
+            if (lid == (w & 63u)) {
+                float nm = -3.4028234e38;
+                uint ni = 0xFFFFFFFFu;
+                for (uint i = lid; i < pc.n_items; i += 64u) {
+                    bool skip = false;
+                    for (uint p = 0u; p <= k; p++) {
+                        if (s_picked[p] == i) {
+                            skip = true;
+                            break;
+                        }
+                    }
+                    if (!skip) {
+                        float v = scores[pc.scores_off + i];
+                        if (ni == 0xFFFFFFFFu || is_better(v, i, nm, ni)) {
+                            nm = v;
+                            ni = i;
+                        }
+                    }
+                }
+                s_max[lid] = nm;
+                s_idx[lid] = ni;
+            }
+            barrier();
+        }
+    }
+}

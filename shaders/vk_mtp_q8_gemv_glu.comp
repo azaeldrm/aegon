@@ -1,0 +1,105 @@
+#version 450
+
+// Adreno-safe fused Q8_G32 Gate+Up GeGLU GEMV (8 rows/WG x 8 lanes/row, tiled x in LDS).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint g_qs_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_sc_word_off;
+    uint x_vec4_off;
+    uint y_f32_off;
+} pc;
+
+shared vec4 s_x[64];
+shared float s_g[64];
+shared float s_u[64];
+
+float read_scale(uint base_word_off, uint sh_idx) {
+    uint widx = base_word_off + (sh_idx >> 1u);
+    uint word = slab4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint n_groups = pc.cols >> 5u;
+    uint r_local = lid >> 3u;
+    uint lane = lid & 7u;
+    uint r = gl_WorkGroupID.x * 8u + r_local;
+
+    uint g_row_u4 = (pc.g_qs_word_off >> 2u) + r * (n_groups << 1u);
+    uint u_row_u4 = (pc.u_qs_word_off >> 2u) + r * (n_groups << 1u);
+    uint row_sc = r * n_groups;
+
+    float ag = 0.0;
+    float au = 0.0;
+
+    for (uint g_tile = 0u; g_tile < n_groups; g_tile += 8u) {
+        uint tile_v4 = min(64u, (n_groups - g_tile) << 3u);
+        if (lid < tile_v4) {
+            s_x[lid] = x_vec[pc.x_vec4_off + (g_tile << 3u) + lid];
+        }
+        barrier();
+
+        uint g = g_tile + lane;
+        if (r < pc.rows && g < n_groups) {
+            uint xb = lane << 3u;
+            vec4 x0 = s_x[xb + 0u];
+            vec4 x1 = s_x[xb + 1u];
+            vec4 x2 = s_x[xb + 2u];
+            vec4 x3 = s_x[xb + 3u];
+            vec4 x4 = s_x[xb + 4u];
+            vec4 x5 = s_x[xb + 5u];
+            vec4 x6 = s_x[xb + 6u];
+            vec4 x7 = s_x[xb + 7u];
+
+            float scg = read_scale(pc.g_sc_word_off, row_sc + g);
+            uvec4 gw0 = slab4[g_row_u4 + (g << 1u)];
+            uvec4 gw1 = slab4[g_row_u4 + (g << 1u) + 1u];
+            float dg = ((dot(unpackSnorm4x8(gw0.x), x0) + dot(unpackSnorm4x8(gw0.y), x1))
+                      + (dot(unpackSnorm4x8(gw0.z), x2) + dot(unpackSnorm4x8(gw0.w), x3)))
+                     + ((dot(unpackSnorm4x8(gw1.x), x4) + dot(unpackSnorm4x8(gw1.y), x5))
+                      + (dot(unpackSnorm4x8(gw1.z), x6) + dot(unpackSnorm4x8(gw1.w), x7)));
+            ag = fma(dg, scg, ag);
+
+            float scu = read_scale(pc.u_sc_word_off, row_sc + g);
+            uvec4 uw0 = slab4[u_row_u4 + (g << 1u)];
+            uvec4 uw1 = slab4[u_row_u4 + (g << 1u) + 1u];
+            float du = ((dot(unpackSnorm4x8(uw0.x), x0) + dot(unpackSnorm4x8(uw0.y), x1))
+                      + (dot(unpackSnorm4x8(uw0.z), x2) + dot(unpackSnorm4x8(uw0.w), x3)))
+                     + ((dot(unpackSnorm4x8(uw1.x), x4) + dot(unpackSnorm4x8(uw1.y), x5))
+                      + (dot(unpackSnorm4x8(uw1.z), x6) + dot(unpackSnorm4x8(uw1.w), x7)));
+            au = fma(du, scu, au);
+        }
+        if (g_tile + 8u < n_groups) {
+            barrier();
+        }
+    }
+
+    s_g[lid] = ag;
+    s_u[lid] = au;
+    barrier();
+
+    if (lid < 8u) {
+        uint out_r = gl_WorkGroupID.x * 8u + lid;
+        if (out_r < pc.rows) {
+            uint b = lid << 3u;
+            float gv = (((s_g[b + 0u] + s_g[b + 1u]) + (s_g[b + 2u] + s_g[b + 3u]))
+                      + ((s_g[b + 4u] + s_g[b + 5u]) + (s_g[b + 6u] + s_g[b + 7u]))) * 127.0;
+            float uv = (((s_u[b + 0u] + s_u[b + 1u]) + (s_u[b + 2u] + s_u[b + 3u]))
+                      + ((s_u[b + 4u] + s_u[b + 5u]) + (s_u[b + 6u] + s_u[b + 7u]))) * 127.0;
+            float inner = 0.79788456 * (gv + 0.044715 * gv * gv * gv);
+            float th = tanh(clamp(inner, -10.0, 10.0));
+            y_out[pc.y_f32_off + out_r] = (0.5 * gv * (1.0 + th)) * uv;
+        }
+    }
+}

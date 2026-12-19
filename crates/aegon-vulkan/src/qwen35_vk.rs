@@ -230,6 +230,13 @@ impl Qwen35VulkanModel {
     }
 }
 
+impl Qwen35VulkanModel {
+    /// Borrow the target's `lm_head` GPU chunks (`[vocab_size, hidden_size]`).
+    pub fn lm_chunks(&self) -> &[MixedLmHeadChunk] {
+        &self.lm_chunks
+    }
+}
+
 impl Drop for Qwen35VulkanModel {
     fn drop(&mut self) {
         for s in self.slabs.drain(..) {

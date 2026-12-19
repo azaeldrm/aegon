@@ -1,0 +1,98 @@
+#version 450
+
+// Fetch and dequantize one row `tok = tok_ids[pc.tok_idx]` from a target embedding chunk
+// (Q4_G32, Q3_G32, Q2_G32, Q2_G64, or F32), multiplied by `pc.scale`, into `out_f32`.
+// Inactive chunks (where tok is outside [row_start, row_start + rows)) exit immediately.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uint slab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer TokBuf { uint tok_ids[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { float out_f32[]; };
+
+layout(push_constant) uniform Push {
+    uint tok_idx;
+    uint row_start;
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint hi1_word_off;
+    uint sc_word_off;
+    uint dst_off;
+    uint kind; // 0=Q4G32, 1=Q3G32, 2=Q2G32, 3=Q2G64, 4=F32
+    float scale;
+} pc;
+
+float read_scale(uint sh_idx) {
+    uint word = slab[pc.sc_word_off + (sh_idx >> 1u)];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    if (col >= pc.cols) return;
+
+    uint tok = tok_ids[pc.tok_idx];
+    if (tok < pc.row_start || tok >= pc.row_start + pc.rows) return;
+    uint r = tok - pc.row_start;
+
+    float val = 0.0;
+    if (pc.kind == 0u) {
+        // Q4_G32: 16 bytes (4 words) per 32-elem group; low nibble = 0..15, high nibble = 16..31.
+        uint n_groups = pc.cols >> 5u;
+        uint g = col >> 5u;
+        uint sub = col & 31u;
+        uint j = sub & 15u;
+        float sc = read_scale(r * n_groups + g);
+        uint w = slab[pc.qs_word_off + r * (pc.cols >> 3u) + (g << 2u) + (j >> 2u)];
+        uint b = (w >> ((j & 3u) << 3u)) & 0xFFu;
+        uint nib = (sub < 16u) ? (b & 0xFu) : (b >> 4u);
+        val = (float(int(nib) - 8) * sc) * pc.scale;
+    } else if (pc.kind == 1u) {
+        // Q3_G32: lo2 = 8 bytes (2 words) per group, hi1 = 4 bytes (1 word) per group.
+        uint n_groups = pc.cols >> 5u;
+        uint g = col >> 5u;
+        uint sub = col & 31u;
+        uint lane = sub & 7u;
+        uint quarter = sub >> 3u;
+        float sc = read_scale(r * n_groups + g);
+        uint lo_w = slab[pc.qs_word_off + r * (pc.cols >> 4u) + (g << 1u) + (lane >> 2u)];
+        uint lo_b = (lo_w >> ((lane & 3u) << 3u)) & 0xFFu;
+        uint lo2 = (lo_b >> (quarter << 1u)) & 3u;
+        uint hi_w = slab[pc.hi1_word_off + r * n_groups + g];
+        uint hi_b = (hi_w >> ((lane >> 1u) << 3u)) & 0xFFu;
+        uint hi_nib = ((lane & 1u) == 0u) ? (hi_b & 0xFu) : (hi_b >> 4u);
+        uint hi1 = (hi_nib >> quarter) & 1u;
+        uint q3 = lo2 | (hi1 << 2u);
+        val = ((float(q3) - 3.5) * sc) * pc.scale;
+    } else if (pc.kind == 2u) {
+        // Q2_G32: 8 bytes (2 words) per 32-elem group.
+        uint n_groups = pc.cols >> 5u;
+        uint g = col >> 5u;
+        uint sub = col & 31u;
+        uint lane = sub & 7u;
+        uint quarter = sub >> 3u;
+        float sc = read_scale(r * n_groups + g);
+        uint w = slab[pc.qs_word_off + r * (pc.cols >> 4u) + (g << 1u) + (lane >> 2u)];
+        uint b = (w >> ((lane & 3u) << 3u)) & 0xFFu;
+        uint q2 = (b >> (quarter << 1u)) & 3u;
+        val = ((float(q2) - 1.5) * sc) * pc.scale;
+    } else if (pc.kind == 3u) {
+        // Q2_G64: 16 bytes (4 words) per 64-elem group.
+        uint n_groups = pc.cols >> 6u;
+        uint g = col >> 6u;
+        uint sub = col & 63u;
+        uint lane = sub & 15u;
+        uint quarter = sub >> 4u;
+        float sc = read_scale(r * n_groups + g);
+        uint w = slab[pc.qs_word_off + r * (pc.cols >> 4u) + (g << 2u) + (lane >> 2u)];
+        uint b = (w >> ((lane & 3u) << 3u)) & 0xFFu;
+        uint q2 = (b >> (quarter << 1u)) & 3u;
+        val = ((float(q2) - 1.5) * sc) * pc.scale;
+    } else {
+        // F32 table (synthetic tests).
+        val = uintBitsToFloat(slab[pc.qs_word_off + r * pc.cols + col]) * pc.scale;
+    }
+
+    out_f32[pc.dst_off + col] = val;
+}

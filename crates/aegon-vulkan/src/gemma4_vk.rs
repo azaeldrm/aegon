@@ -222,6 +222,69 @@ impl Gemma4VulkanModel {
             max_ctx,
         })
     }
+
+    /// Borrow the target's tied embedding / `lm_head` GPU chunks (`[vocab_size, hidden_size]`).
+    pub fn lm_chunks(&self) -> &[MixedLmHeadChunk] {
+        &self.lm_chunks
+    }
+
+    /// Return the GPU KV buffer offsets and capacities for the last non-shared sliding layer
+    /// and last non-shared full layer, used directly by the GPU Gemma 4 MTP drafter.
+    pub fn mtp_kv_layout(&self) -> Result<Gemma4MtpKvLayout, String> {
+        let cfg = &self.cfg;
+        let first_shared = cfg.first_kv_shared_layer();
+        let sl_idx = self.layers[..first_shared]
+            .iter()
+            .rposition(|l| l.is_sliding)
+            .ok_or("Gemma4VulkanModel::mtp_kv_layout: no non-shared sliding KV layer")?;
+        let fl_idx = self.layers[..first_shared]
+            .iter()
+            .rposition(|l| !l.is_sliding)
+            .ok_or("Gemma4VulkanModel::mtp_kv_layout: no non-shared full KV layer")?;
+        let sl = &self.layers[sl_idx];
+        let fl = &self.layers[fl_idx];
+        Ok(Gemma4MtpKvLayout {
+            sliding: Gemma4MtpKvLayerLayout {
+                k_q8_off: sl.kv_k_q8,
+                k_sc_off: sl.kv_k_sc,
+                v_q8_off: sl.kv_v_q8,
+                v_sc_off: sl.kv_v_sc,
+                kv_cap: sl.kv_cap,
+                head_dim: cfg.head_dim as u32,
+                n_kv_heads: cfg.num_key_value_heads as u32,
+            },
+            full: Gemma4MtpKvLayerLayout {
+                k_q8_off: fl.kv_k_q8,
+                k_sc_off: fl.kv_k_sc,
+                v_q8_off: fl.kv_v_q8,
+                v_sc_off: fl.kv_v_sc,
+                kv_cap: fl.kv_cap,
+                head_dim: cfg.global_head_dim as u32,
+                n_kv_heads: cfg.num_key_value_heads as u32,
+            },
+            sliding_window: cfg.sliding_window as u32,
+        })
+    }
+}
+
+/// GPU Q8_G32 KV cache layout for one target Gemma 4 layer bound directly by the GPU MTP drafter.
+#[derive(Clone, Copy, Debug)]
+pub struct Gemma4MtpKvLayerLayout {
+    pub k_q8_off: u32,
+    pub k_sc_off: u32,
+    pub v_q8_off: u32,
+    pub v_sc_off: u32,
+    pub kv_cap: u32,
+    pub head_dim: u32,
+    pub n_kv_heads: u32,
+}
+
+/// Paired sliding + full target KV cache layout for the GPU Gemma 4 MTP drafter.
+#[derive(Clone, Copy, Debug)]
+pub struct Gemma4MtpKvLayout {
+    pub sliding: Gemma4MtpKvLayerLayout,
+    pub full: Gemma4MtpKvLayerLayout,
+    pub sliding_window: u32,
 }
 
 impl Drop for Gemma4VulkanModel {
@@ -385,6 +448,26 @@ impl Gemma4VulkanSession {
         self.verify_hidden_rows = 0;
     }
 
+    /// Borrow the session's device-local Q8_G32 KV cache buffer directly (used by GPU MTP drafter).
+    pub fn kv_buf(&self) -> &VkBuf {
+        &self.kv_buf
+    }
+
+    /// Read-only variant of `read_mtp_kv` using a temporary staging buffer (used by test helpers).
+    pub fn read_mtp_kv_readonly(
+        &self,
+        from: usize,
+        to: usize,
+        out: &mut MtpKvSlots,
+    ) -> Result<(), String> {
+        let mut tmp_staging: Option<VkHostBuf> = None;
+        let res = self.read_mtp_kv_with_staging(from, to, out, &mut tmp_staging);
+        if let Some(buf) = tmp_staging {
+            self.model.vk.free_host_buffer(buf);
+        }
+        res
+    }
+
     /// Post-final-norm hidden state (`len == hidden_size`) for `row` of the last
     /// `forward_verify_batch` / `forward_verify_argmax`, or `row == 0` after `forward_token` /
     /// `forward_token_argmax` / `prefill_tokens`.
@@ -403,6 +486,19 @@ impl Gemma4VulkanSession {
     /// `Gemma4CpuSession`. Returns `Err` if `[from, to)` is invalid or includes positions already
     /// evicted from the sliding window.
     pub fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        let mut staging = self.mtp_kv_staging.take();
+        let res = self.read_mtp_kv_with_staging(from, to, out, &mut staging);
+        self.mtp_kv_staging = staging;
+        res
+    }
+
+    fn read_mtp_kv_with_staging(
+        &self,
+        from: usize,
+        to: usize,
+        out: &mut MtpKvSlots,
+        staging_slot: &mut Option<VkHostBuf>,
+    ) -> Result<(), String> {
         if from > to {
             return Err(format!("read_mtp_kv: invalid range [{from}, {to})"));
         }
@@ -501,19 +597,19 @@ impl Gemma4VulkanSession {
             return Ok(());
         }
 
-        let need_alloc = match &self.mtp_kv_staging {
+        let need_alloc = match staging_slot {
             Some(b) => b.buf.size < total_bytes,
             None => true,
         };
         if need_alloc {
-            if let Some(old) = self.mtp_kv_staging.take() {
+            if let Some(old) = staging_slot.take() {
                 self.model.vk.free_host_buffer(old);
             }
             let alloc_bytes = total_bytes.max(64 * 1024);
-            self.mtp_kv_staging = Some(self.model.vk.alloc_host_cached_buffer(alloc_bytes)?);
+            *staging_slot = Some(self.model.vk.alloc_host_cached_buffer(alloc_bytes)?);
         }
 
-        let staging = self.mtp_kv_staging.as_ref().unwrap();
+        let staging = staging_slot.as_ref().unwrap();
         let vk = &self.model.vk;
         vk.begin_batch()?;
         let copy_plan = |p: &LayerPlan| {

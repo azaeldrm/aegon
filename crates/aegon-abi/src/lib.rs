@@ -35,7 +35,7 @@ use aegon_core::vision_image::RgbImage;
 use aegon_core::vision_model::VisionWeights;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
-use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4MtpConfig};
+use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4EmbedSource, Gemma4MtpConfig};
 use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35MtpConfig};
 use aegon_cpu::pool::FastCoreGuard;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
@@ -45,8 +45,8 @@ use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
 use aegon_vulkan::{
-    Gemma4VulkanModel, Gemma4VulkanSession, Qwen35VulkanModel, Qwen35VulkanSession,
-    Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
+    Gemma4MtpVulkanDrafter, Gemma4VulkanModel, Gemma4VulkanSession, MtpHeadFormat,
+    Qwen35VulkanModel, Qwen35VulkanSession, Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
 
 thread_local! {
@@ -526,6 +526,7 @@ pub struct AegonModel {
 
 enum MtpSessionDrafter {
     Gemma4(Box<FastGemma4MtpDrafter>),
+    Gemma4Gpu(Box<Gemma4MtpVulkanDrafter>),
     Qwen35(Box<FastQwen35MtpDrafter>),
 }
 
@@ -533,11 +534,13 @@ impl MtpSessionDrafter {
     fn reset(&mut self) {
         match self {
             MtpSessionDrafter::Gemma4(d) => d.reset(),
+            MtpSessionDrafter::Gemma4Gpu(d) => d.reset(),
             MtpSessionDrafter::Qwen35(d) => d.reset(),
         }
     }
-    fn draft(
+    fn draft_with_session(
         &mut self,
+        inner: &SessionInner,
         last_token: u32,
         last_hidden: &[f32],
         k_max: usize,
@@ -548,6 +551,21 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Gemma4(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
             }
+            MtpSessionDrafter::Gemma4Gpu(d) => match inner {
+                SessionInner::Gemma4Vulkan(vk_sess) => {
+                    debug_assert_eq!(d.kv_len(), vk_sess.pos);
+                    d.draft_with_kv(
+                        last_token,
+                        last_hidden,
+                        k_max,
+                        vk_sess.kv_buf(),
+                        vk_sess.pos,
+                        out_tokens,
+                        out_confidence,
+                    )
+                }
+                _ => Err("Gemma4MtpVulkanDrafter requires Gemma4VulkanSession".into()),
+            },
             MtpSessionDrafter::Qwen35(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
             }
@@ -555,6 +573,22 @@ impl MtpSessionDrafter {
     }
     fn is_qwen35(&self) -> bool {
         matches!(self, MtpSessionDrafter::Qwen35(_))
+    }
+}
+
+fn mtp_prefer_gpu() -> bool {
+    match std::env::var("AEGON_MTP_DEVICE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "gpu" => true,
+            "cpu" => false,
+            other => {
+                eprintln!(
+                    "aegon: unrecognized AEGON_MTP_DEVICE='{other}' (expected 'cpu' or 'gpu'); using CPU drafter"
+                );
+                false
+            }
+        },
     }
 }
 
@@ -1516,6 +1550,33 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 s.mtp_drafter = None;
                 return Ok(());
             }
+            if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner {
+                if mtp_prefer_gpu() {
+                    let gpu_res = MtpHeadFormat::from_env().and_then(|head_fmt| {
+                        Gemma4MtpVulkanDrafter::load_for_target(
+                            dir,
+                            Arc::clone(&vk_sess.model),
+                            head_fmt,
+                            mtp_threads,
+                        )
+                    });
+                    match gpu_res {
+                        Ok(mut drafter) => {
+                            drafter.bind_target_kv(vk_sess.kv_buf());
+                            let h = drafter.cfg.backbone_hidden_size;
+                            warm_up_drafter(&mut drafter, h);
+                            s.mtp_drafter = Some(MtpSessionDrafter::Gemma4Gpu(Box::new(drafter)));
+                            s.spec_policy.reset();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "aegon: GPU Gemma 4 MTP drafter setup failed ({e}); falling back to CPU drafter"
+                            );
+                        }
+                    }
+                }
+            }
             let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
             let mut drafter = FastGemma4MtpDrafter::load_for_target(
                 dir,
@@ -1768,6 +1829,11 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                         Ok(())
                     }
                 }
+                MtpSessionDrafter::Gemma4Gpu(drafter) => {
+                    // GPU drafter reads target session's kv_buf directly; no readback or mirror sync.
+                    drafter.set_kv_len(new_pos);
+                    Ok(())
+                }
                 MtpSessionDrafter::Qwen35(drafter) => {
                     let hs = drafter.cfg.hidden_size;
                     let (first_pos, prefill_h) = s.inner.prefill_hidden();
@@ -1955,7 +2021,8 @@ fn decode_step_inner(
                     }
                 }
                 let t_draft = Instant::now();
-                let draft_res = s.mtp_drafter.as_mut().unwrap().draft(
+                let draft_res = s.mtp_drafter.as_mut().unwrap().draft_with_session(
+                    &s.inner,
                     tok,
                     &s.last_hidden,
                     plan.k,
@@ -2080,6 +2147,10 @@ fn decode_step_inner(
                             )
                         })
                 }
+                MtpSessionDrafter::Gemma4Gpu(drafter) => {
+                    drafter.set_kv_len(pos_before + 1 + acc);
+                    Ok(())
+                }
                 MtpSessionDrafter::Qwen35(_drafter) => {
                     // Defer Qwen3.5 commits lazily until the next MTP draft or Turn 2 prefill
                     // so plain/N-gram/end-of-turn steps pay zero CPU MTP layer cost.
@@ -2191,6 +2262,10 @@ fn decode_step_inner(
                         &s.mtp_kv_slots.full_v,
                     )
                 }),
+            MtpSessionDrafter::Gemma4Gpu(drafter) => {
+                drafter.set_kv_len(pos_before + 1);
+                Ok(())
+            }
             MtpSessionDrafter::Qwen35(_drafter) => {
                 if !qwen_step0_committed {
                     s.qwen_pending_tokens.push(tok);
@@ -2663,8 +2738,56 @@ pub unsafe fn session_gemma4_drafter_state_equals(
     if session.is_null() {
         return false;
     }
-    match &unsafe { &*session }.mtp_drafter {
+    let s = unsafe { &*session };
+    match &s.mtp_drafter {
         Some(MtpSessionDrafter::Gemma4(d)) => d.state_equals(fresh),
+        Some(MtpSessionDrafter::Gemma4Gpu(d)) => {
+            let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner else {
+                return false;
+            };
+            if d.kv_len() != fresh.kv_len() || d.kv_len() != vk_sess.pos {
+                return false;
+            }
+            if d.kv_len() == 0 {
+                return true;
+            }
+            let Some(dir) = d.draft_dir() else {
+                return false;
+            };
+            let bh = d.cfg.backbone_hidden_size;
+            let embed_src = Gemma4EmbedSource::Table {
+                hidden_size: bh,
+                entries: std::collections::HashMap::new(),
+                fallback: vec![0.0f32; bh],
+            };
+            let Ok(mut tmp) = FastGemma4MtpDrafter::load_standalone(
+                dir,
+                embed_src,
+                FastGemma4MtpDrafter::RECOMMENDED_QUANT,
+                vk_sess.max_ctx,
+                1,
+            ) else {
+                return false;
+            };
+            let mut kv = MtpKvSlots::default();
+            if vk_sess.read_mtp_kv_readonly(0, vk_sess.pos, &mut kv).is_err() {
+                return false;
+            }
+            if tmp
+                .push_kv_range(
+                    0,
+                    vk_sess.pos,
+                    &kv.sliding_k,
+                    &kv.sliding_v,
+                    &kv.full_k,
+                    &kv.full_v,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            tmp.state_equals(fresh)
+        }
         _ => false,
     }
 }
