@@ -24,7 +24,9 @@
   }
 
   const STARTS = [[.77, .35], [.97, .88], [.64, .09], [.9, .55]]; // where each wave begins, in turn, as a share of what is visible
-  const SPEED = 330, EVERY = 4600, WIDTH = 150, REACH = 1900;
+  const EVERY = 4600, WIDTH = 150, REACH = 2400;
+  // Like a drop landing in water: the ring bursts outwards, then settles to a steady pace.
+  const spread = (s) => 380 * s + 190 * (1 - Math.exp(-s / .45));
   const LOOK = {
     dark: { up: "255,255,255", down: "0,0,0", rim: "244,212,56", fill: .075, dip: .3, edge: .3, line: .42 },
     light: { up: "255,255,255", down: "94,90,72", rim: "138,114,0", fill: .75, dip: .13, edge: .9, line: .34 },
@@ -48,17 +50,18 @@
       ctx[i === from ? "moveTo" : "lineTo"](t.x + x * inset, t.y + y * inset);
     }
   };
-  // Crest, then a dip on either side, fading with distance from where the wave began.
+  // A crest with weaker rings following it, fading with distance from where the drop landed.
   const height = (t) => {
     let sum = 0;
     const newest = Math.floor(clock / EVERY);
     for (let n = Math.max(0, newest - 1); n <= newest; n++) {
-      const front = (clock - n * EVERY) / 1000 * SPEED;
+      const front = spread((clock - n * EVERY) / 1000);
       const [u, v] = STARTS[n % STARTS.length];
       const sx = (u * w - dx) / scale, sy = (v * h - dy) / scale;
       const d = Math.hypot(t.x - sx, t.y - sy), off = (d - front) / WIDTH;
-      if (off > 2 || off < -2 || front > REACH) continue;
-      sum += Math.cos(off * 2.2) * Math.exp(-off * off) * Math.min(1, front / 160) * (1 - .55 * front / REACH);
+      if (off > 1.5 || off < -8 || front > REACH) continue;
+      const envelope = off > 0 ? Math.exp(-off * off * 2) : Math.exp(off / 2.6);
+      sum += Math.cos(off * 2.9) * envelope * Math.min(1, front / 80) / (1 + front / 1500);
     }
     return Math.max(-1, Math.min(1, sum));
   };
