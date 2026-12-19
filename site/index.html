@@ -48,8 +48,8 @@
       <a class="brand" href="./"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</a>
       <nav class="nav" aria-label="Main">
         <a href="#benchmarks">Benchmarks</a>
-        <a href="#app">App</a>
         <a href="#how">How it works</a>
+        <a href="#app">App</a>
         <a href="#developers">Developers</a>
       </nav>
       <button class="toggle" type="button" aria-label="Switch to light theme"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-theme"/></svg></button>
@@ -181,6 +181,31 @@
     </div>
   </section>
 
+  <section id="how">
+    <div class="col">
+      <div class="intro">
+        <h2>How it works</h2>
+        <div>
+          <p class="lede">Aegon talks to the phone’s processors itself. The engine is written in Rust, with its own C code for the NPU and its own compute shaders for the GPU.</p>
+          <p class="muted">“Zero-SDK” means no vendor SDK anywhere in it: the NPU code is built with the standard open-source LLVM compiler, not Qualcomm’s tools.</p>
+        </div>
+      </div>
+      <ol class="hand" aria-label="Hybrid, from prompt to answer">
+        <li><div class="st">Reads the prompt<b>GPU 536.2 tok/s</b></div><span class="ar"></span></li>
+        <li><div class="st mid">Hands over its state<b>11.3–33.4 ms</b></div><span class="ar"></span></li>
+        <li><div class="st live">Writes the answer<b>NPU 22.28 tok/s</b></div></li>
+      </ol>
+      <p class="note">Hybrid with Gemma 4 E2B.</p>
+      <dl class="rows">
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg>Hexagon NPU</dt><dd>The AI processor in Snapdragon chips. Its user DMA engine copies model weights from main memory straight into the NPU’s fast on-chip memory, while the NPU works on the previous block.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models tested so far, it reads a long prompt faster than the NPU does.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg>Hybrid</dt><dd>Uses each for what it does best: the GPU reads, the NPU writes. It takes longer to load and needs more memory, because both hold the model.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg>CPU fallback</dt><dd>The default setting, Auto, tries the NPU first, then the GPU, then the CPU. The CPU is the slowest of the three.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg>Speculative decoding</dt><dd>On by default. It drafts from text already in the conversation, so it needs no second model. When the guesses keep missing, it stops guessing for a while.</dd></div>
+      </dl>
+    </div>
+  </section>
+
   <section id="app">
     <div class="col">
       <div class="intro">
@@ -227,31 +252,6 @@
             <div><dt>SHA-256</dt><dd class="sha" data-release="sha256">0745c2e59115c2c0378197128cf14598b047b20cb1f0f07634403574423f3e88</dd></div>
         </dl>
       </div>
-    </div>
-  </section>
-
-  <section id="how">
-    <div class="col">
-      <div class="intro">
-        <h2>How it works</h2>
-        <div>
-          <p class="lede">Aegon talks to the phone’s processors itself. The engine is written in Rust, with its own C code for the NPU and its own compute shaders for the GPU.</p>
-          <p class="muted">“Zero-SDK” means no vendor SDK anywhere in it: the NPU code is built with the standard open-source LLVM compiler, not Qualcomm’s tools.</p>
-        </div>
-      </div>
-      <ol class="hand" aria-label="Hybrid, from prompt to answer">
-        <li><div class="st">Reads the prompt<b>GPU 536.2 tok/s</b></div><span class="ar"></span></li>
-        <li><div class="st mid">Hands over its state<b>11.3–33.4 ms</b></div><span class="ar"></span></li>
-        <li><div class="st live">Writes the answer<b>NPU 22.28 tok/s</b></div></li>
-      </ol>
-      <p class="note">Hybrid with Gemma 4 E2B.</p>
-      <dl class="rows">
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg>Hexagon NPU</dt><dd>The AI processor in Snapdragon chips. Its user DMA engine copies model weights from main memory straight into the NPU’s fast on-chip memory, while the NPU works on the previous block.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models tested so far, it reads a long prompt faster than the NPU does.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg>Hybrid</dt><dd>Uses each for what it does best: the GPU reads, the NPU writes. It takes longer to load and needs more memory, because both hold the model.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg>CPU fallback</dt><dd>The default setting, Auto, tries the NPU first, then the GPU, then the CPU. The CPU is the slowest of the three.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg>Speculative decoding</dt><dd>On by default. It drafts from text already in the conversation, so it needs no second model. When the guesses keep missing, it stops guessing for a while.</dd></div>
-      </dl>
     </div>
   </section>
 
