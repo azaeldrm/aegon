@@ -1,0 +1,131 @@
+#version 450
+
+// Stage 1 of 2-stage deterministic argmax + online top-1 softmax probability over
+// shortlist logits [0 .. prefix_n) union extra_ids [0 .. n_extra).
+// Grid: (num_blocks, 1, 1), local_size_x = 64, 0 subgroup ops, full f32, race-free reduction.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LogitBuf { float logits[]; };
+layout(std430, set = 0, binding = 1) readonly buffer IdBuf    { uint ids[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer PartBuf { uint part[]; };
+
+layout(push_constant) uniform Push {
+    uint prefix_n;
+    uint n_extra;
+    uint logits_off;
+    uint extra_ids_off;
+    uint part_max_off;
+    uint part_tok_off;
+    uint part_sum_off;
+    uint num_blocks;
+} pc;
+
+shared float s_max[64];
+shared uint  s_tok[64];
+shared float s_sum[64];
+shared float s_pmax[8];
+shared uint  s_ptok[8];
+shared float s_psum[8];
+shared float s_wg_max;
+shared uint  s_wg_tok;
+
+bool is_better(float va, uint ta, float vb, uint tb) {
+    if (ta == 0xFFFFFFFFu) return false;
+    if (tb == 0xFFFFFFFFu) return true;
+    return (va > vb) || (va == vb && ta < tb);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint blk = gl_WorkGroupID.x;
+    uint total = pc.prefix_n + pc.n_extra;
+    uint stride = pc.num_blocks * 64u;
+
+    float my_max = -3.4028234e38;
+    uint my_tok = 0xFFFFFFFFu;
+    float my_sum = 0.0;
+
+    for (uint i = blk * 64u + lid; i < total; i += stride) {
+        float v = logits[pc.logits_off + i];
+        uint tok = (i < pc.prefix_n) ? i : ids[pc.extra_ids_off + (i - pc.prefix_n)];
+        if (my_tok == 0xFFFFFFFFu) {
+            my_max = v;
+            my_tok = tok;
+            my_sum = 1.0;
+        } else if (v > my_max) {
+            float d = my_max - v;
+            my_sum = (d > -20.0) ? (my_sum * exp(d) + 1.0) : 1.0;
+            my_max = v;
+            my_tok = tok;
+        } else {
+            if (v == my_max && tok < my_tok) {
+                my_tok = tok;
+            }
+            float d = v - my_max;
+            if (d > -20.0) {
+                my_sum += exp(d);
+            }
+        }
+    }
+
+    s_max[lid] = my_max;
+    s_tok[lid] = my_tok;
+    barrier();
+
+    if (lid < 8u) {
+        uint b = lid << 3u;
+        float bm = s_max[b];
+        uint bt = s_tok[b];
+        for (uint j = 1u; j < 8u; j++) {
+            float vm = s_max[b + j];
+            uint vt = s_tok[b + j];
+            if (is_better(vm, vt, bm, bt)) {
+                bm = vm;
+                bt = vt;
+            }
+        }
+        s_pmax[lid] = bm;
+        s_ptok[lid] = bt;
+    }
+    barrier();
+
+    if (lid == 0u) {
+        float bm = s_pmax[0u];
+        uint bt = s_ptok[0u];
+        for (uint j = 1u; j < 8u; j++) {
+            if (is_better(s_pmax[j], s_ptok[j], bm, bt)) {
+                bm = s_pmax[j];
+                bt = s_ptok[j];
+            }
+        }
+        s_wg_max = bm;
+        s_wg_tok = bt;
+    }
+    barrier();
+
+    float wg_max = s_wg_max;
+    float scaled = 0.0;
+    if (my_tok != 0xFFFFFFFFu) {
+        float d = my_max - wg_max;
+        if (d > -20.0) {
+            scaled = my_sum * exp(d);
+        }
+    }
+    s_sum[lid] = scaled;
+    barrier();
+
+    if (lid < 8u) {
+        uint b = lid << 3u;
+        s_psum[lid] = ((s_sum[b + 0u] + s_sum[b + 1u]) + (s_sum[b + 2u] + s_sum[b + 3u]))
+                    + ((s_sum[b + 4u] + s_sum[b + 5u]) + (s_sum[b + 6u] + s_sum[b + 7u]));
+    }
+    barrier();
+
+    if (lid == 0u) {
+        float wg_sum = ((s_psum[0u] + s_psum[1u]) + (s_psum[2u] + s_psum[3u]))
+                     + ((s_psum[4u] + s_psum[5u]) + (s_psum[6u] + s_psum[7u]));
+        part[pc.part_max_off + blk] = floatBitsToUint(wg_max);
+        part[pc.part_tok_off + blk] = s_wg_tok;
+        part[pc.part_sum_off + blk] = floatBitsToUint(wg_sum);
+    }
+}

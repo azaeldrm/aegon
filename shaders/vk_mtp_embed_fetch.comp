@@ -20,6 +20,7 @@ layout(push_constant) uniform Push {
     uint dst_off;
     uint kind; // 0=Q4G32, 1=Q3G32, 2=Q2G32, 3=Q2G64, 4=F32
     float scale;
+    uint dst_stride; // 0 = cols, >0 = f32 stride per token when gy > 1
 } pc;
 
 float read_scale(uint sh_idx) {
@@ -32,7 +33,8 @@ void main() {
     uint col = gl_GlobalInvocationID.x;
     if (col >= pc.cols) return;
 
-    uint tok = tok_ids[pc.tok_idx];
+    uint t = gl_WorkGroupID.y;
+    uint tok = tok_ids[pc.tok_idx + t];
     if (tok < pc.row_start || tok >= pc.row_start + pc.rows) return;
     uint r = tok - pc.row_start;
 
@@ -94,5 +96,6 @@ void main() {
         val = uintBitsToFloat(slab[pc.qs_word_off + r * pc.cols + col]) * pc.scale;
     }
 
-    out_f32[pc.dst_off + col] = val;
+    uint stride = (pc.dst_stride != 0u) ? pc.dst_stride : pc.cols;
+    out_f32[pc.dst_off + t * stride + col] = val;
 }

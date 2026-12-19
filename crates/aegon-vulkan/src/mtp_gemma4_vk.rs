@@ -694,6 +694,7 @@ impl Gemma4MtpVulkanDrafter {
                     dst_off: self.off_concat,
                     kind: mat_kind_code(c.mat.kind),
                     scale,
+                    dst_stride: 0,
                 };
                 self.vk.dispatch(
                     &pipes.embed_fetch,
@@ -738,6 +739,7 @@ impl Gemma4MtpVulkanDrafter {
                     dst_off: self.off_concat,
                     kind: 4,
                     scale: if *prescaled { 1.0 } else { scale },
+                    dst_stride: 0,
                 };
                 self.vk.dispatch(
                     &pipes.embed_fetch,

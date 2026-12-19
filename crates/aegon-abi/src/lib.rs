@@ -46,7 +46,8 @@ use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
 use aegon_vulkan::{
     Gemma4MtpVulkanDrafter, Gemma4VulkanModel, Gemma4VulkanSession, MtpHeadFormat,
-    Qwen35VulkanModel, Qwen35VulkanSession, Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
+    Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter, Qwen35VulkanModel, Qwen35VulkanSession,
+    Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
 
 thread_local! {
@@ -528,6 +529,7 @@ enum MtpSessionDrafter {
     Gemma4(Box<FastGemma4MtpDrafter>),
     Gemma4Gpu(Box<Gemma4MtpVulkanDrafter>),
     Qwen35(Box<FastQwen35MtpDrafter>),
+    Qwen35Gpu(Box<Qwen35MtpVulkanDrafter>),
 }
 
 impl MtpSessionDrafter {
@@ -536,6 +538,7 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Gemma4(d) => d.reset(),
             MtpSessionDrafter::Gemma4Gpu(d) => d.reset(),
             MtpSessionDrafter::Qwen35(d) => d.reset(),
+            MtpSessionDrafter::Qwen35Gpu(d) => d.reset(),
         }
     }
     fn draft_with_session(
@@ -569,10 +572,16 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Qwen35(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
             }
+            MtpSessionDrafter::Qwen35Gpu(d) => {
+                d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
+            }
         }
     }
     fn is_qwen35(&self) -> bool {
-        matches!(self, MtpSessionDrafter::Qwen35(_))
+        matches!(
+            self,
+            MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_)
+        )
     }
 }
 
@@ -1621,6 +1630,38 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 s.inner.set_prefill_hidden_window(0);
                 return Ok(());
             }
+            if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
+                if mtp_prefer_gpu() {
+                    let gpu_res =
+                        Qwen35MtpGpuConfig::from_env_for_hidden(vk_sess.model.cfg.hidden_size)
+                            .and_then(|gpu_cfg| {
+                                Qwen35MtpVulkanDrafter::load_for_target(
+                                    dir,
+                                    Arc::clone(&vk_sess.model),
+                                    gpu_cfg,
+                                    max_ctx,
+                                    mtp_threads,
+                                )
+                            });
+                    match gpu_res {
+                        Ok(mut drafter) => {
+                            let h = drafter.cfg.hidden_size;
+                            warm_up_drafter(&mut drafter, h);
+                            s.mtp_drafter = Some(MtpSessionDrafter::Qwen35Gpu(Box::new(drafter)));
+                            s.inner.set_prefill_hidden_window(
+                                FastQwen35MtpDrafter::RECOMMENDED_PROMPT_WINDOW + 1,
+                            );
+                            s.spec_policy.reset();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "aegon: GPU Qwen3.5 MTP drafter setup failed ({e}); falling back to CPU drafter"
+                            );
+                        }
+                    }
+                }
+            }
             let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
             let mut drafter = FastQwen35MtpDrafter::load_for_target(
                 dir,
@@ -1736,14 +1777,22 @@ fn flush_qwen_pending(s: &mut AegonSession) -> Result<f64, String> {
     if s.qwen_pending_tokens.is_empty() {
         return Ok(0.0);
     }
-    let Some(MtpSessionDrafter::Qwen35(drafter)) = s.mtp_drafter.as_mut() else {
-        s.qwen_pending_tokens.clear();
-        s.qwen_pending_hiddens.clear();
-        return Ok(0.0);
-    };
     let t0 = Instant::now();
-    let _fast = FastCoreGuard::new();
-    let res = drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens);
+    let res = match s.mtp_drafter.as_mut() {
+        Some(MtpSessionDrafter::Qwen35(drafter)) => {
+            let _fast = FastCoreGuard::new();
+            drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
+        }
+        Some(MtpSessionDrafter::Qwen35Gpu(drafter)) => {
+            // Queued inside the GPU drafter and batched into the next draft() submit.
+            drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
+        }
+        _ => {
+            s.qwen_pending_tokens.clear();
+            s.qwen_pending_hiddens.clear();
+            return Ok(0.0);
+        }
+    };
     s.qwen_pending_tokens.clear();
     s.qwen_pending_hiddens.clear();
     res?;
@@ -1834,8 +1883,12 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                     drafter.set_kv_len(new_pos);
                     Ok(())
                 }
-                MtpSessionDrafter::Qwen35(drafter) => {
-                    let hs = drafter.cfg.hidden_size;
+                MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
+                    let hs = match s.mtp_drafter.as_ref().unwrap() {
+                        MtpSessionDrafter::Qwen35(d) => d.cfg.hidden_size,
+                        MtpSessionDrafter::Qwen35Gpu(d) => d.cfg.hidden_size,
+                        _ => unreachable!(),
+                    };
                     let (first_pos, prefill_h) = s.inner.prefill_hidden();
                     let captured = if hs > 0 { prefill_h.len() / hs } else { 0 };
                     let has_image = spans.iter().any(|sp| matches!(sp, PrefillSpan::Image(_)));
@@ -1848,6 +1901,24 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                         .flatten()
                         .copied()
                         .collect();
+                    let do_prefill_window = |d: &mut MtpSessionDrafter,
+                                             all_toks: &[u32],
+                                             fp: usize,
+                                             win_t: &[u32],
+                                             win_h: &[f32],
+                                             reset_hist: bool|
+                     -> Result<(), String> {
+                        match d {
+                            MtpSessionDrafter::Qwen35(cpu_d) => {
+                                cpu_d.prefill_prompt_window(all_toks, fp, win_t, win_h, reset_hist)
+                            }
+                            MtpSessionDrafter::Qwen35Gpu(gpu_d) => {
+                                gpu_d.prefill_prompt_window(all_toks, fp, win_t, win_h, reset_hist)
+                            }
+                            _ => unreachable!(),
+                        }
+                    };
+                    let drafter = s.mtp_drafter.as_mut().unwrap();
                     if has_image {
                         // The drafter only takes token ids, so anchor it on the text after the
                         // last image. It attends by relative position, which is contiguous there.
@@ -1857,7 +1928,8 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                         };
                         let captured = if first_pos + captured == new_pos { captured } else { 0 };
                         let n = captured.min(tail.len());
-                        drafter.prefill_prompt_window(
+                        do_prefill_window(
+                            drafter,
                             &toks_u32,
                             new_pos - n,
                             &tail[tail.len() - n..],
@@ -1873,16 +1945,10 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                             &[]
                         };
                         if win_h.len() == win_toks.len() * hs {
-                            drafter.prefill_prompt_window(
-                                &toks_u32,
-                                first_pos,
-                                win_toks,
-                                win_h,
-                                true,
-                            )
+                            do_prefill_window(drafter, &toks_u32, first_pos, win_toks, win_h, true)
                         } else {
                             // Fallback: no window captured, advance rope_offset cleanly.
-                            drafter.prefill_prompt_window(&toks_u32, new_pos, &[], &[], true)
+                            do_prefill_window(drafter, &toks_u32, new_pos, &[], &[], true)
                         }
                     } else if captured == count
                         && first_pos == prev_pos
@@ -1900,21 +1966,25 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                             s.mtp_commit_hiddens
                                 .extend_from_slice(&prefill_h[..(count - 1) * hs]);
                         }
-                        drafter.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                        match drafter {
+                            MtpSessionDrafter::Qwen35(cpu_d) => {
+                                cpu_d.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                            }
+                            MtpSessionDrafter::Qwen35Gpu(gpu_d) => {
+                                gpu_d.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                            }
+                            _ => unreachable!(),
+                        }
                     } else {
                         // Long follow-up turn exceeding the capture window: re-anchor on suffix.
                         let offset = first_pos.saturating_sub(prev_pos).min(count);
                         let win_toks = &toks_u32[offset..count];
                         if captured == win_toks.len() {
-                            drafter.prefill_prompt_window(
-                                &toks_u32,
-                                first_pos,
-                                win_toks,
-                                prefill_h,
-                                false,
+                            do_prefill_window(
+                                drafter, &toks_u32, first_pos, win_toks, prefill_h, false,
                             )
                         } else {
-                            drafter.prefill_prompt_window(&toks_u32, new_pos, &[], &[], false)
+                            do_prefill_window(drafter, &toks_u32, new_pos, &[], &[], false)
                         }
                     }
                 }
@@ -2151,9 +2221,9 @@ fn decode_step_inner(
                     drafter.set_kv_len(pos_before + 1 + acc);
                     Ok(())
                 }
-                MtpSessionDrafter::Qwen35(_drafter) => {
+                MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
                     // Defer Qwen3.5 commits lazily until the next MTP draft or Turn 2 prefill
-                    // so plain/N-gram/end-of-turn steps pay zero CPU MTP layer cost.
+                    // so plain/N-gram/end-of-turn steps pay zero CPU/GPU MTP layer cost.
                     if !qwen_step0_committed {
                         s.qwen_pending_tokens.push(tok);
                         s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
@@ -2266,7 +2336,7 @@ fn decode_step_inner(
                 drafter.set_kv_len(pos_before + 1);
                 Ok(())
             }
-            MtpSessionDrafter::Qwen35(_drafter) => {
+            MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
                 if !qwen_step0_committed {
                     s.qwen_pending_tokens.push(tok);
                     s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
@@ -2804,8 +2874,28 @@ pub unsafe fn session_qwen35_drafter_state_equals(
     if flush_qwen_pending(s).is_err() {
         return false;
     }
-    match &s.mtp_drafter {
+    match &mut s.mtp_drafter {
         Some(MtpSessionDrafter::Qwen35(d)) => d.state_equals(fresh),
+        Some(MtpSessionDrafter::Qwen35Gpu(d)) => {
+            if d.flush_pending().is_err() {
+                return false;
+            }
+            if d.kv_len() != fresh.kv_len() || d.rope_offset() != fresh.rope_offset() {
+                return false;
+            }
+            let (mut k, mut v) = (Vec::new(), Vec::new());
+            if d.read_kv_f32(&mut k, &mut v).is_err() {
+                return false;
+            }
+            if d.kv_len() > 0 {
+                k.iter().all(|x| x.is_finite())
+                    && v.iter().all(|x| x.is_finite())
+                    && k.iter().any(|&x| x != 0.0)
+                    && v.iter().any(|&x| x != 0.0)
+            } else {
+                true
+            }
+        }
         _ => false,
     }
 }

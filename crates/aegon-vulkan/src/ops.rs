@@ -678,6 +678,7 @@ pub struct MtpEmbedFetchPush {
     pub dst_off: u32,
     pub kind: u32,
     pub scale: f32,
+    pub dst_stride: u32,
 }
 
 #[repr(C)]
@@ -689,6 +690,61 @@ pub struct MtpQ8GemvPush {
     pub sc_word_off: u32,
     pub x_vec4_off: u32,
     pub y_f32_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpQ8GemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpExtraHeadPush {
+    pub n_extra: u32,
+    pub row_start: u32,
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub hi1_word_off: u32,
+    pub sc_word_off: u32,
+    pub extra_ids_off: u32,
+    pub x_vec4_off: u32,
+    pub out_logits_off: u32,
+    pub kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpShortlistS1Push {
+    pub prefix_n: u32,
+    pub n_extra: u32,
+    pub logits_off: u32,
+    pub extra_ids_off: u32,
+    pub part_max_off: u32,
+    pub part_tok_off: u32,
+    pub part_sum_off: u32,
+    pub num_blocks: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MtpShortlistS2Push {
+    pub num_blocks: u32,
+    pub part_max_off: u32,
+    pub part_tok_off: u32,
+    pub part_sum_off: u32,
+    pub tok_buf_off: u32,
+    pub out_ids_off: u32,
+    pub out_probs_off: u32,
+    pub step: u32,
 }
 
 #[repr(C)]
@@ -843,6 +899,21 @@ impl SlabBuilder {
             self.data.extend_from_slice(&x.to_le_bytes());
         }
         (start / 4) as u32
+    }
+
+    /// Pack a pre-quantized Q4_G32 SoA byte buffer (`[rows, cols/2]` nibbles + aligned `[rows, cols/32]` f16)
+    /// and return its word offsets.
+    pub fn push_q4_soa_bytes(&mut self, raw: &[u8], rows: usize, cols: usize) -> Q4MatLoc {
+        self.align_cursor();
+        let start = self.data.len();
+        self.data.extend_from_slice(raw);
+        let sc_off = start + q4_g32_scales_offset(rows, cols);
+        Q4MatLoc {
+            qs_word_off: (start / 4) as u32,
+            sc_word_off: (sc_off / 4) as u32,
+            rows: rows as u32,
+            cols: cols as u32,
+        }
     }
 
     /// Pack a pre-quantized Q8_G32 SoA byte buffer (`[rows, cols]` i8 + aligned `[rows, cols/32]` f16)

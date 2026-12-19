@@ -1,0 +1,186 @@
+#version 450
+
+// Gathered extra-shortlist LM head dot product against a target lm_head chunk
+// (Q4_G32, Q3_G32, Q2_G32, Q2_G64, or F32). 1 WG (64 threads) per extra token ID, no subgroup ops.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab  { uint slab[]; };
+layout(std430, set = 0, binding = 1) readonly buffer IdBuf  { uint ids[]; };
+layout(std430, set = 0, binding = 2) readonly buffer XBuf   { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf { float out_logits[]; };
+
+layout(push_constant) uniform Push {
+    uint n_extra;
+    uint row_start;
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint hi1_word_off;
+    uint sc_word_off;
+    uint extra_ids_off;
+    uint x_vec4_off;
+    uint out_logits_off;
+    uint kind; // 0=Q4G32, 1=Q3G32, 2=Q2G32, 3=Q2G64, 4=F32
+} pc;
+
+shared float s_red[64];
+shared float s_part[8];
+
+float read_scale(uint sh_idx) {
+    uint word = slab[pc.sc_word_off + (sh_idx >> 1u)];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float read_x(uint col) {
+    vec4 xv = x_vec[pc.x_vec4_off + (col >> 2u)];
+    return xv[col & 3u];
+}
+
+void main() {
+    uint wg = gl_WorkGroupID.x;
+    if (wg >= pc.n_extra) return;
+
+    uint tok = ids[pc.extra_ids_off + wg];
+    if (tok < pc.row_start || tok >= pc.row_start + pc.rows) return;
+    uint r = tok - pc.row_start;
+    uint lid = gl_LocalInvocationID.x;
+
+    float acc = 0.0;
+    if (pc.kind == 0u) {
+        // Q4_G32: 4 words/group (low nibble = 0..15, high nibble = 16..31)
+        uint n_groups = pc.cols >> 5u;
+        uint row_q = pc.qs_word_off + r * (pc.cols >> 3u);
+        uint row_sc = r * n_groups;
+        for (uint g = lid; g < n_groups; g += 64u) {
+            float sc = read_scale(row_sc + g);
+            uint qb = row_q + (g << 2u);
+            uint w0 = slab[qb + 0u];
+            uint w1 = slab[qb + 1u];
+            uint w2 = slab[qb + 2u];
+            uint w3 = slab[qb + 3u];
+            uint xb = pc.x_vec4_off + (g << 3u);
+            vec4 x0 = x_vec[xb + 0u];
+            vec4 x1 = x_vec[xb + 1u];
+            vec4 x2 = x_vec[xb + 2u];
+            vec4 x3 = x_vec[xb + 3u];
+            vec4 x4 = x_vec[xb + 4u];
+            vec4 x5 = x_vec[xb + 5u];
+            vec4 x6 = x_vec[xb + 6u];
+            vec4 x7 = x_vec[xb + 7u];
+            float d = (dot(unpackUnorm4x8(w0 & 0x0F0F0F0Fu), x0)
+                     + dot(unpackUnorm4x8(w1 & 0x0F0F0F0Fu), x1))
+                    + (dot(unpackUnorm4x8(w2 & 0x0F0F0F0Fu), x2)
+                     + dot(unpackUnorm4x8(w3 & 0x0F0F0F0Fu), x3))
+                    + (dot(unpackUnorm4x8((w0 >> 4u) & 0x0F0F0F0Fu), x4)
+                     + dot(unpackUnorm4x8((w1 >> 4u) & 0x0F0F0F0Fu), x5))
+                    + (dot(unpackUnorm4x8((w2 >> 4u) & 0x0F0F0F0Fu), x6)
+                     + dot(unpackUnorm4x8((w3 >> 4u) & 0x0F0F0F0Fu), x7));
+            float xs = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.0));
+            acc = fma(fma(d, 255.0, -8.0 * xs), sc, acc);
+        }
+    } else if (pc.kind == 1u) {
+        // Q3_G32: 2 lo2 words + 1 hi1 word per 32-elem group
+        uint n_groups = pc.cols >> 5u;
+        uint row_lo = pc.qs_word_off + r * (pc.cols >> 4u);
+        uint row_hi = pc.hi1_word_off + r * n_groups;
+        uint row_sc = r * n_groups;
+        for (uint g = lid; g < n_groups; g += 64u) {
+            float sc = read_scale(row_sc + g);
+            uint lo0 = slab[row_lo + (g << 1u)];
+            uint lo1 = slab[row_lo + (g << 1u) + 1u];
+            uint hi_w = slab[row_hi + g];
+            float d = 0.0;
+            uint col_base = g << 5u;
+            for (uint sub = 0u; sub < 32u; sub++) {
+                uint lane = sub & 7u;
+                uint quarter = sub >> 3u;
+                uint lo_w = (lane < 4u) ? lo0 : lo1;
+                uint lo_b = (lo_w >> ((lane & 3u) << 3u)) & 0xFFu;
+                uint lo2 = (lo_b >> (quarter << 1u)) & 3u;
+                uint hi_b = (hi_w >> ((lane >> 1u) << 3u)) & 0xFFu;
+                uint hi_nib = ((lane & 1u) == 0u) ? (hi_b & 0xFu) : (hi_b >> 4u);
+                uint hi1 = (hi_nib >> quarter) & 1u;
+                float wv = float(lo2 | (hi1 << 2u)) - 3.5;
+                d = fma(wv, read_x(col_base + sub), d);
+            }
+            acc = fma(d, sc, acc);
+        }
+    } else if (pc.kind == 2u) {
+        // Q2_G32: 2 lo2 words per 32-elem group
+        uint n_groups = pc.cols >> 5u;
+        uint row_lo = pc.qs_word_off + r * (pc.cols >> 4u);
+        uint row_sc = r * n_groups;
+        for (uint g = lid; g < n_groups; g += 64u) {
+            float sc = read_scale(row_sc + g);
+            uint lo0 = slab[row_lo + (g << 1u)];
+            uint lo1 = slab[row_lo + (g << 1u) + 1u];
+            float d = 0.0;
+            uint col_base = g << 5u;
+            for (uint sub = 0u; sub < 32u; sub++) {
+                uint lane = sub & 7u;
+                uint quarter = sub >> 3u;
+                uint lo_w = (lane < 4u) ? lo0 : lo1;
+                uint lo_b = (lo_w >> ((lane & 3u) << 3u)) & 0xFFu;
+                uint q2 = (lo_b >> (quarter << 1u)) & 3u;
+                d = fma(float(q2) - 1.5, read_x(col_base + sub), d);
+            }
+            acc = fma(d, sc, acc);
+        }
+    } else if (pc.kind == 3u) {
+        // Q2_G64: 4 lo2 words per 64-elem group
+        uint n_groups = pc.cols >> 6u;
+        uint row_lo = pc.qs_word_off + r * (pc.cols >> 4u);
+        uint row_sc = r * n_groups;
+        for (uint g = lid; g < n_groups; g += 64u) {
+            float sc = read_scale(row_sc + g);
+            uint lb = row_lo + (g << 2u);
+            uint w0 = slab[lb + 0u];
+            uint w1 = slab[lb + 1u];
+            uint w2 = slab[lb + 2u];
+            uint w3 = slab[lb + 3u];
+            float d = 0.0;
+            uint col_base = g << 6u;
+            for (uint sub = 0u; sub < 64u; sub++) {
+                uint lane = sub & 15u;
+                uint quarter = sub >> 4u;
+                uint lw_idx = lane >> 2u;
+                uint lo_w = (lw_idx == 0u) ? w0 : ((lw_idx == 1u) ? w1 : ((lw_idx == 2u) ? w2 : w3));
+                uint lo_b = (lo_w >> ((lane & 3u) << 3u)) & 0xFFu;
+                uint q2 = (lo_b >> (quarter << 1u)) & 3u;
+                d = fma(float(q2) - 1.5, read_x(col_base + sub), d);
+            }
+            acc = fma(d, sc, acc);
+        }
+    } else {
+        // F32 table (synthetic tests)
+        uint row_f = pc.qs_word_off + r * pc.cols;
+        uint cols4 = pc.cols >> 2u;
+        for (uint i = lid; i < cols4; i += 64u) {
+            uint b = row_f + (i << 2u);
+            vec4 wv = vec4(
+                uintBitsToFloat(slab[b + 0u]),
+                uintBitsToFloat(slab[b + 1u]),
+                uintBitsToFloat(slab[b + 2u]),
+                uintBitsToFloat(slab[b + 3u])
+            );
+            acc += dot(wv, x_vec[pc.x_vec4_off + i]);
+        }
+    }
+
+    s_red[lid] = acc;
+    barrier();
+
+    if (lid < 8u) {
+        uint b = lid << 3u;
+        s_part[lid] = ((s_red[b + 0u] + s_red[b + 1u]) + (s_red[b + 2u] + s_red[b + 3u]))
+                    + ((s_red[b + 4u] + s_red[b + 5u]) + (s_red[b + 6u] + s_red[b + 7u]));
+    }
+    barrier();
+
+    if (lid == 0u) {
+        float tot = ((s_part[0u] + s_part[1u]) + (s_part[2u] + s_part[3u]))
+                  + ((s_part[4u] + s_part[5u]) + (s_part[6u] + s_part[7u]));
+        out_logits[pc.out_logits_off + wg] = tot;
+    }
+}

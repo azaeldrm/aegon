@@ -1,7 +1,9 @@
 #version 450
 
-// Adreno-safe fused Q8_G32 Gate+Up GeGLU GEMV (8 rows/WG x 8 lanes/row, tiled x in LDS).
+// Adreno-safe fused Q8_G32 Gate+Up GLU GEMV (8 rows/WG x 8 lanes/row, tiled x in LDS).
+// ACT_MODE == 0: GeLU_tanh(g) * u (Gemma 4); ACT_MODE == 1: SiLU(g) * u (Qwen3.5).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint ACT_MODE = 0u;
 
 layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
 layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
@@ -97,9 +99,14 @@ void main() {
                       + ((s_g[b + 4u] + s_g[b + 5u]) + (s_g[b + 6u] + s_g[b + 7u]))) * 127.0;
             float uv = (((s_u[b + 0u] + s_u[b + 1u]) + (s_u[b + 2u] + s_u[b + 3u]))
                       + ((s_u[b + 4u] + s_u[b + 5u]) + (s_u[b + 6u] + s_u[b + 7u]))) * 127.0;
-            float inner = 0.79788456 * (gv + 0.044715 * gv * gv * gv);
-            float th = tanh(clamp(inner, -10.0, 10.0));
-            y_out[pc.y_f32_off + out_r] = (0.5 * gv * (1.0 + th)) * uv;
+            if (ACT_MODE == 0u) {
+                float inner = 0.79788456 * (gv + 0.044715 * gv * gv * gv);
+                float th = tanh(clamp(inner, -10.0, 10.0));
+                y_out[pc.y_f32_off + out_r] = (0.5 * gv * (1.0 + th)) * uv;
+            } else {
+                float sig = 1.0 / (1.0 + exp(-clamp(gv, -20.0, 20.0)));
+                y_out[pc.y_f32_off + out_r] = (gv * sig) * uv;
+            }
         }
     }
 }
