@@ -3,6 +3,7 @@
 // PLAYWRIGHT = path to a playwright package, CHROME = path to a Chrome binary.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import http from "node:http";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -77,7 +78,7 @@ function audit({ banned, phone }) {
     yellowInk++;
     if (getComputedStyle(u).color !== "rgb(16, 17, 19)") bad.push(`icon on yellow: ${name(u.parentElement)}`);
   }
-  if (yellowInk < 4) bad.push(`only ${yellowInk} inks found on yellow, expected the two download buttons`);
+  if (yellowInk < 4) bad.push(`only ${yellowInk} inks found on yellow, expected the two yellow buttons`);
 
   if (phone) for (const e of document.querySelectorAll("a, button")) {
     if (!shown(e) || (e.tagName === "A" && e.closest("p, caption"))) continue; // links inside sentences are exempt
@@ -162,6 +163,11 @@ for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${bas
   if (apk.length.toLocaleString("en-US") !== await page.locator('[data-release="bytes"]').textContent()) bad.push("the download does not match the size on the page");
   await context.close();
   return bad;
+}]);
+
+cases.push(["charts match benchmarks.json", async () => {
+  const run = spawnSync(process.execPath, [path.join(site, "tools/benchmarks.mjs"), "--check"], { encoding: "utf8" });
+  return run.status === 0 ? [] : [run.stderr.trim()];
 }]);
 
 cases.push(["theme toggle", async () => {

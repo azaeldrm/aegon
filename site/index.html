@@ -8,7 +8,7 @@
 <meta name="darkreader-lock">
 <meta name="theme-color" content="#101113">
 <title>Aegon: LLM inference on your phone</title>
-<meta name="description" content="Aegon runs open language models directly on an Android phone, on its NPU and GPU. Get Aegon Chat, see measured speeds, or build on the C API.">
+<meta name="description" content="Aegon runs open language models directly on an Android phone, on its NPU and GPU. See how fast each model runs, then measure your own phone.">
 <meta property="og:title" content="Aegon: LLM inference on your phone">
 <meta property="og:description" content="Aegon runs open language models directly on an Android phone, on its NPU and GPU.">
 <meta property="og:type" content="website">
@@ -47,8 +47,8 @@
     <header class="head">
       <a class="brand" href="./"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</a>
       <nav class="nav" aria-label="Main">
-        <a href="#app">App</a>
         <a href="#benchmarks">Benchmarks</a>
+        <a href="#app">App</a>
         <a href="#how">How it works</a>
         <a href="#developers">Developers</a>
       </nav>
@@ -57,10 +57,10 @@
     <div class="hero">
       <p class="eyebrow">zero-SDK · on-device</p>
       <h1>Bare-metal LLM inference on your phone.</h1>
-      <p>Aegon is an engine that runs open language models directly on an Android phone, using its AI processor and graphics chip. Aegon Chat is its app.</p>
+      <p>Aegon is an engine that runs open language models directly on an Android phone, using its AI processor and graphics chip. See how fast each one runs, then measure your own phone.</p>
       <div class="ctas">
-        <a class="btn p" data-release-link href="downloads/aegon-chat-0.1.0.apk" download><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-download"/></svg>Download for Android</a>
-        <a class="btn" href="#benchmarks">See the benchmarks</a>
+        <a class="btn p" href="#benchmarks"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg>See the benchmarks</a>
+        <a class="btn" data-release-link href="downloads/aegon-chat-0.1.0.apk" download><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-download"/></svg>Download for Android</a>
       </div>
       <p class="small muted">Version <span data-release="version">0.1.0</span> · <span data-release="size">7.6 MB</span> · Android 12+</p>
       <dl class="stats">
@@ -74,78 +74,96 @@
 </div>
 
 <main id="main">
-  <section id="app">
-    <div class="col">
-      <div class="intro">
-        <h2>Aegon Chat</h2>
-        <div>
-          <p class="lede">A chat app whose model lives on your phone. There is no account and no server. The app goes online only to download a model; what you type and what it answers stay on the device.</p>
-        </div>
-      </div>
-      <ol class="shots">
-        <li>
-          <div class="txt"><span class="n">1</span><h3>Pick a model</h3><p>Browse shows what fits in your phone’s memory, with the download size and the size it ends up.</p></div>
-          <div class="screen">
-            <img class="d-only" src="assets/app/browse-dark.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
-            <img class="l-only" src="assets/app/browse-light.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
-          </div>
-        </li>
-        <li>
-          <div class="txt"><span class="n">2</span><h3>Let it get ready</h3><p>One progress bar covers both stages: Downloading, then Optimizing for device. You can pause it.</p></div>
-          <div class="screen">
-            <img class="d-only" src="assets/app/models-optimizing-dark.webp" width="640" height="1388" loading="lazy" alt="A Qwen3.5-2B card at 77 percent: Downloading is done and Optimizing for device is running.">
-            <img class="l-only" src="assets/app/models-optimizing-light.webp" width="640" height="1388" loading="lazy" alt="A Qwen3.5-2B card at 77 percent: Downloading is done and Optimizing for device is running.">
-          </div>
-        </li>
-        <li>
-          <div class="txt"><span class="n">3</span><h3>Chat</h3><p>Each answer shows how fast it was written and which processor wrote it.</p></div>
-          <div class="screen end">
-            <img class="d-only" src="assets/app/chat-done-dark.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
-            <img class="l-only" src="assets/app/chat-done-light.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
-          </div>
-        </li>
-      </ol>
-      <p class="note" style="margin-top:28px">Screens from the app, with sample data.</p>
-    </div>
-  </section>
-
   <section id="benchmarks">
     <div class="col">
       <div class="intro">
-        <h2>Measured on one phone</h2>
+        <h2>How fast each model runs</h2>
         <div>
-          <p class="lede">Every number here comes from a Samsung S24 Ultra with a Snapdragon 8 Gen 3 chip.</p>
-          <p class="muted">A model does two jobs. It reads your prompt, then it writes the answer one token at a time. Reading speed decides how long you wait for the first word; writing speed is what you see on screen. Hexagon runs both on the NPU, the phone’s AI processor. Hybrid reads on the GPU and writes on the NPU.</p>
+          <p class="lede">Aegon is made to run many open models, especially small ones. Gemma and Qwen are the first we have measured; more model families will join these charts as the engine supports them.</p>
+          <p class="muted">Every number here comes from a Samsung S24 Ultra with a Snapdragon 8 Gen 3 chip. A model does two jobs. It reads your prompt, then it writes the answer one token at a time. Reading speed decides how long you wait for the first word; writing speed is what you see on screen. Hexagon runs both on the NPU, the phone’s AI processor. Hybrid reads on the GPU and writes on the NPU.</p>
         </div>
       </div>
-      <table class="tbl">
-        <caption><strong>Speed by model</strong>Reads and writes are in tok/s. Higher is better. Memory is the peak while running.</caption>
-        <thead><tr><th scope="col">Mode</th><th scope="col">Load</th><th scope="col">Memory</th><th scope="col">Reads</th><th scope="col">Writes</th><td class="b" aria-hidden="true"></td></tr></thead>
+      <p class="key"><span><i class="hx"></i>Hexagon: the NPU does everything</span><span><i class="hy"></i>Hybrid: the GPU reads, the NPU writes</span></p>
+      <!-- benchmarks: written by tools/benchmarks.mjs -->
+      <div class="charts">
+        <figure class="chart" style="--max:30.47">
+          <figcaption><strong>Writing speed</strong>How fast the answer appears, in tok/s. Longer is faster.</figcaption>
+          <ul>
+            <li><p>Gemma 4 E2B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:19.07"></i><b>19.07</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:22.28"></i><b>22.28</b></span></div>
+            </li>
+            <li><p>Gemma 4 E4B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:11.91"></i><b>11.91</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:12.58"></i><b>12.58</b></span></div>
+            </li>
+            <li><p>Qwen3.5-2B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:30.47"></i><b>30.47</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:28.06"></i><b>28.06</b></span></div>
+            </li>
+            <li><p>Qwen3.5-4B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:13.81"></i><b>13.81</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:13.09"></i><b>13.09</b></span></div>
+            </li>
+            <li><p>Qwen4-35B-A3B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:5.40"></i><b>5.40</b></span></div>
+            </li>
+          </ul>
+        </figure>
+        <figure class="chart" style="--max:536.2">
+          <figcaption><strong>Reading speed</strong>How fast it takes in your prompt, in tok/s. Longer is faster. The scale differs from the writing chart.</figcaption>
+          <ul>
+            <li><p>Gemma 4 E2B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:132.8"></i><b>132.8</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:536.2"></i><b>536.2</b></span></div>
+            </li>
+            <li><p>Gemma 4 E4B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:42.0"></i><b>42.0</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:109.8"></i><b>109.8</b></span></div>
+            </li>
+            <li><p>Qwen3.5-2B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:74.4"></i><b>74.4</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:126.7"></i><b>126.7</b></span></div>
+            </li>
+            <li><p>Qwen3.5-4B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:28.0"></i><b>28.0</b></span></div>
+              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:50.8"></i><b>50.8</b></span></div>
+            </li>
+            <li><p>Qwen4-35B-A3B</p>
+              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:8.79"></i><b>8.79</b></span></div>
+            </li>
+          </ul>
+        </figure>
+      </div>
+      <table class="tbl full">
+        <caption><strong>The full run</strong>The same speeds, with how long each model takes to load and the most memory it uses.</caption>
+        <thead><tr><th scope="col">Mode</th><th scope="col">Load</th><th scope="col">Memory</th><th scope="col">Reads</th><th scope="col">Writes</th></tr></thead>
         <tbody>
-          <tr class="grp"><th colspan="6" scope="rowgroup">Gemma 4 E2B<span>2.27 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.42 s</td><td>1.13 GB</td><td>132.8</td><td class="w">19.07</td><td class="b" aria-hidden="true"><i style="--v:19.07"></i></td></tr>
-          <tr><th scope="row">Hybrid</th><td>2.55 s</td><td>2.36 GB</td><td>536.2</td><td class="w">22.28</td><td class="b" aria-hidden="true"><i style="--v:22.28"></i></td></tr>
+          <tr class="grp"><th colspan="5" scope="rowgroup">Gemma 4 E2B<span>2.27 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.42 s</td><td>1.13 GB</td><td>132.8</td><td class="w">19.07</td></tr>
+          <tr><th scope="row">Hybrid</th><td>2.55 s</td><td>2.36 GB</td><td>536.2</td><td class="w">22.28</td></tr>
         </tbody>
         <tbody>
-          <tr class="grp"><th colspan="6" scope="rowgroup">Gemma 4 E4B<span>3.56 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.71 s</td><td>2.20 GB</td><td>42.0</td><td class="w">11.91</td><td class="b" aria-hidden="true"><i style="--v:11.91"></i></td></tr>
-          <tr><th scope="row">Hybrid</th><td>8.30 s</td><td>3.68 GB</td><td>109.8</td><td class="w">12.58</td><td class="b" aria-hidden="true"><i style="--v:12.58"></i></td></tr>
+          <tr class="grp"><th colspan="5" scope="rowgroup">Gemma 4 E4B<span>3.56 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.71 s</td><td>2.20 GB</td><td>42.0</td><td class="w">11.91</td></tr>
+          <tr><th scope="row">Hybrid</th><td>8.30 s</td><td>3.68 GB</td><td>109.8</td><td class="w">12.58</td></tr>
         </tbody>
         <tbody>
-          <tr class="grp"><th colspan="6" scope="rowgroup">Qwen3.5-2B<span>0.91 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.45 s</td><td>0.98 GB</td><td>74.4</td><td class="w">30.47</td><td class="b" aria-hidden="true"><i style="--v:30.47"></i></td></tr>
-          <tr><th scope="row">Hybrid</th><td>2.25 s</td><td>2.05 GB</td><td>126.7</td><td class="w">28.06</td><td class="b" aria-hidden="true"><i style="--v:28.06"></i></td></tr>
+          <tr class="grp"><th colspan="5" scope="rowgroup">Qwen3.5-2B<span>0.91 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.45 s</td><td>0.98 GB</td><td>74.4</td><td class="w">30.47</td></tr>
+          <tr><th scope="row">Hybrid</th><td>2.25 s</td><td>2.05 GB</td><td>126.7</td><td class="w">28.06</td></tr>
         </tbody>
         <tbody>
-          <tr class="grp"><th colspan="6" scope="rowgroup">Qwen3.5-4B<span>1.99 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.68 s</td><td>2.09 GB</td><td>28.0</td><td class="w">13.81</td><td class="b" aria-hidden="true"><i style="--v:13.81"></i></td></tr>
-          <tr><th scope="row">Hybrid</th><td>7.07 s</td><td>3.91 GB</td><td>50.8</td><td class="w">13.09</td><td class="b" aria-hidden="true"><i style="--v:13.09"></i></td></tr>
+          <tr class="grp"><th colspan="5" scope="rowgroup">Qwen3.5-4B<span>1.99 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>0.68 s</td><td>2.09 GB</td><td>28.0</td><td class="w">13.81</td></tr>
+          <tr><th scope="row">Hybrid</th><td>7.07 s</td><td>3.91 GB</td><td>50.8</td><td class="w">13.09</td></tr>
         </tbody>
         <tbody>
-          <tr class="grp"><th colspan="6" scope="rowgroup">Qwen4-35B-A3B<span>21.67 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>1.55 s</td><td>2.59 GB</td><td>8.79</td><td class="w">5.40</td><td class="b" aria-hidden="true"><i style="--v:5.40"></i></td></tr>
+          <tr class="grp"><th colspan="5" scope="rowgroup">Qwen4-35B-A3B<span>21.67 GB</span></th></tr>
+          <tr><th scope="row">Hexagon</th><td>1.55 s</td><td>2.59 GB</td><td>8.79</td><td class="w">5.40</td></tr>
         </tbody>
       </table>
+      <!-- /benchmarks -->
       <p class="note">One combined run on 17 December 2026 (commit 6ca1b88), phone charging at 37.8–40.9 °C, ordinary writing without speculative decoding. The Gemma and Qwen3.5 models use the q3_m profile. Hybrid rows are for prompts of about 1,260 tokens (Gemma) and 1,400 tokens (Qwen3.5).</p>
 
       <dl class="rows">
@@ -183,6 +201,42 @@
     </div>
   </section>
 
+  <section id="app">
+    <div class="col">
+      <div class="intro">
+        <h2>Measure your own phone</h2>
+        <div>
+          <p class="lede">Aegon Chat runs the same engine on your phone and reports the speed of every answer, so you can compare models and processors on your own hardware.</p>
+          <p class="muted">For a fair comparison, use the same prompt in a new chat each time and let the phone cool down between runs. There is no account and no server: what you type and what it answers stay on the device.</p>
+        </div>
+      </div>
+      <ol class="shots">
+        <li>
+          <div class="txt"><span class="n">1</span><h3>Pick a model</h3><p>Browse shows what fits in your phone’s memory and how big each model is. You can also add a supported model from a link or a file.</p></div>
+          <div class="screen">
+            <img class="d-only" src="assets/app/browse-dark.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
+            <img class="l-only" src="assets/app/browse-light.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
+          </div>
+        </li>
+        <li>
+          <div class="txt"><span class="n">2</span><h3>Choose the processor</h3><p>Run the same model on the NPU, the GPU, both together or the CPU, and see what changes.</p></div>
+          <div class="screen end">
+            <img class="d-only" src="assets/app/backend-dark.webp" width="640" height="1388" loading="lazy" alt="The Backend sheet with five choices: Auto, Hybrid, Hexagon, Vulkan and CPU. Hexagon is selected.">
+            <img class="l-only" src="assets/app/backend-light.webp" width="640" height="1388" loading="lazy" alt="The Backend sheet with five choices: Auto, Hybrid, Hexagon, Vulkan and CPU. Hexagon is selected.">
+          </div>
+        </li>
+        <li>
+          <div class="txt"><span class="n">3</span><h3>Read the speed</h3><p>Ask it anything. Each answer shows its writing speed and the processor used. Tap that line to add the reading speed and the wait for the first token.</p></div>
+          <div class="screen end">
+            <img class="d-only" src="assets/app/chat-done-dark.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
+            <img class="l-only" src="assets/app/chat-done-light.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
+          </div>
+        </li>
+      </ol>
+      <p class="note" style="margin-top:28px">Screens from the app, with sample data.</p>
+    </div>
+  </section>
+
   <section id="how">
     <div class="col">
       <div class="intro">
@@ -200,7 +254,7 @@
       <p class="note">Hybrid with Gemma 4 E2B, from the same run as the first table.</p>
       <dl class="rows">
         <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg>Hexagon NPU</dt><dd>The AI processor in Snapdragon chips. Its user DMA engine copies model weights from main memory straight into the NPU’s fast on-chip memory, while the NPU works on the previous block.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models it reads a long prompt faster than the NPU does.</dd></div>
+        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models tested so far, it reads a long prompt faster than the NPU does.</dd></div>
         <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg>Hybrid</dt><dd>Uses each for what it does best: the GPU reads, the NPU writes. It takes longer to load and needs more memory, because both hold the model.</dd></div>
         <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg>CPU fallback</dt><dd>The default setting, Auto, tries the NPU first, then the GPU, then the CPU. The CPU is the slowest of the three.</dd></div>
         <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg>Speculative decoding</dt><dd>On by default. It drafts from text already in the conversation, so it needs no second model. When the guesses keep missing, it stops guessing for a while.</dd></div>

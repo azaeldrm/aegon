@@ -16,6 +16,16 @@ node site/tools/release.mjs <path to the APK> <version>
 
 This copies the APK to `site/downloads/aegon-chat-<version>.apk` and writes the version, size and SHA-256 into `index.html`. Commit `index.html`; the APK is gitignored. Delete older APKs from `downloads/` yourself.
 
+## Add a model to the charts
+
+Add it to `site/tools/benchmarks.json` (sizes and memory in GB, load in seconds, speeds in tok/s; leave out a mode that wasn't measured), then run:
+
+```bash
+node site/tools/benchmarks.mjs
+```
+
+This rewrites the two speed charts and the full table in `index.html`. Only put models in the same file if they were measured under the same conditions, and update the note under the table to match. The opening figures, the speculative decoding table and the profile sizes are edited by hand.
+
 ## Check
 
 ```bash
