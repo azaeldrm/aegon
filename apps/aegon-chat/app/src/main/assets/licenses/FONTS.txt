@@ -1,4 +1,4 @@
-Fonts bundled with Aegon Chat
+Fonts bundled with Aegon Bench
 =============================
 
 Inter (res/font/inter_var.ttf)

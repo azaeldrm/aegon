@@ -159,6 +159,8 @@ fun ChatScreen(
   onRemoveImage: (String) -> Unit = {},
   onClearImages: () -> Unit = {},
   onDismissAttachmentError: () -> Unit = {},
+  /** Asked before a message leaves the input, so it is not lost while something else uses the model. */
+  canSendNow: () -> Boolean = { true },
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
   var showAttachSheet by rememberSaveable { mutableStateOf(false) }
@@ -376,7 +378,7 @@ fun ChatScreen(
       EmptyChatPane(
         canSend = activeModel != null && !isBusy,
         modifier = Modifier.weight(1f),
-        onSuggestion = { prompt -> if (!isBusy) onSend(prompt) },
+        onSuggestion = { prompt -> if (!isBusy && canSendNow()) onSend(prompt) },
       )
     } else {
       Box(
@@ -461,7 +463,7 @@ fun ChatScreen(
           val text = trimmed.ifEmpty {
             if (attachedImages.isNotEmpty()) ChatController.DEFAULT_IMAGE_PROMPT else ""
           }
-          if (text.isNotEmpty() && !isBusy && activeModel != null && !hasUnsupportedImages) {
+          if (text.isNotEmpty() && !isBusy && activeModel != null && !hasUnsupportedImages && canSendNow()) {
             draft = ""
             onSend(text)
           }
@@ -498,7 +500,7 @@ private fun ChatTopBar(
   onOpenBackends: () -> Unit,
 ) {
   val title = messages.firstOrNull { it.role == ChatRole.USER }?.content?.trim()?.lineSequence()?.firstOrNull()
-    ?: if (activeModel == null) "Aegon Chat" else "New chat"
+    ?: if (activeModel == null) "Chat" else "New chat"
   val subtitle = activeModel?.shortLabel ?: "no model loaded"
   val lastRate = messages.lastOrNull { it.stats != null }?.stats?.decodeTokensPerSec
 

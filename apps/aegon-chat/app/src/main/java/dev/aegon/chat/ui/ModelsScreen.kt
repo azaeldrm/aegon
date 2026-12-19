@@ -327,7 +327,7 @@ private fun LazyListScope.installed(
       model = model,
       isActive = model.id == state.activeModel?.id,
       canOptimize = !state.isTransferActive,
-      canDelete = !state.isBeingPrepared(model.id),
+      canDelete = !state.isInUse(model.id),
       onMakeActive = { actions.onSelectModel(model.id) },
       onOptimize = { actions.onOptimizeModel(model) },
       onGetImageSupport = imageSupportPreset?.let { preset -> { actions.onGetImageSupport(model, preset) } },

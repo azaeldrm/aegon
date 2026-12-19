@@ -1,0 +1,86 @@
+package dev.aegon.chat.bench
+
+import android.app.Application
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35], application = Application::class)
+class BenchStoreTest {
+  @get:Rule
+  val folder = TemporaryFolder()
+
+  private val file get() = File(folder.root, "bench-runs.json")
+  private val store get() = BenchStore(file)
+  private val done = BenchResult.Done(BenchFakes.measurement(0.9, 2.1, 20.0))
+
+  private fun run(id: Long) = BenchFakes.run(id, true, BenchProcessor.HEXAGON to done)
+
+  @Test
+  fun everyKindOfResultComesBackUnchanged() {
+    val runs = listOf(
+      BenchFakes.run(
+        2, false,
+        BenchProcessor.HEXAGON to done,
+        BenchProcessor.VULKAN to BenchResult.Failed("Could not load this model", "no device"),
+        BenchProcessor.HYBRID to BenchResult.Failed("Failed while writing"),
+        BenchProcessor.CPU to BenchResult.NotRun,
+      ),
+      BenchFakes.run(1, true, BenchProcessor.CPU to BenchResult.Done(BenchFakes.measurement(1.0, 9.0, 3.0, null, null))),
+    )
+    store.save(runs)
+    assertEquals(runs, store.load())
+    assertEquals(listOf("bench-runs.json"), folder.root.list()!!.toList())
+  }
+
+  @Test
+  fun onlyTheNewestFiftyAreKept() {
+    store.save((1L..60L).map(::run))
+    val ids = store.load().map { it.id }
+    assertEquals((60L downTo 11L).toList(), ids)
+    assertTrue("small file", file.length() < 200_000)
+  }
+
+  @Test
+  fun aMissingFileIsAnEmptyList() = assertEquals(emptyList<BenchRun>(), store.load())
+
+  @Test
+  fun aDamagedFileIsSetAsideAndBenchGoesOn() {
+    store.save(listOf(run(1)))
+    val cut = file.readText().dropLast(40)
+    file.writeText(cut)
+    assertEquals(emptyList<BenchRun>(), store.load())
+    assertFalse(file.exists())
+    assertEquals(cut, File(folder.root, "bench-runs.json.damaged").readText())
+    store.save(listOf(run(2)))
+    assertEquals(listOf(2L), store.load().map { it.id })
+  }
+
+  @Test
+  fun oneDamagedRunDoesNotTakeTheOthersWithIt() {
+    store.save((1L..4L).map(::run))
+    val json = JSONObject(file.readText())
+    val runs = json.getJSONArray("runs")
+    runs.getJSONObject(0).remove("modelName")
+    runs.getJSONObject(1).getJSONArray("entries").getJSONObject(0).put("processor", "toaster")
+    runs.getJSONObject(2).getJSONArray("entries").getJSONObject(0).getJSONArray("tokenNs").put(5, -1)
+    file.writeText(json.toString())
+    assertEquals(listOf(1L), store.load().map { it.id })
+  }
+
+  @Test
+  fun aFileFromANewerAppIsNotOverwritten() {
+    file.writeText("""{"version":2,"runs":[]}""")
+    assertEquals(emptyList<BenchRun>(), store.load())
+    assertTrue(File(folder.root, "bench-runs.json.damaged").exists())
+  }
+}

@@ -7,6 +7,10 @@ import android.util.Log
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import dev.aegon.chat.bench.AndroidDeviceProbe
+import dev.aegon.chat.bench.BenchController
+import dev.aegon.chat.bench.BenchStore
+import dev.aegon.chat.bench.NativeBenchEngine
 import dev.aegon.chat.chat.ChatController
 import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatTemplateFamily
@@ -57,10 +61,14 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class ImportTransferProgress(
   val fileName: String,
@@ -104,6 +112,8 @@ data class ModelManagerUiState(
   val isScanning: Boolean = false,
   /** False until the first scan of the device has finished, so the UI can tell "none" from "not known yet". */
   val hasScanned: Boolean = false,
+  /** The model a benchmark is running on. */
+  val benchModelId: String? = null,
 ) {
   val isTransferActive: Boolean
     get() = activeTransfer != null || importProgress != null
@@ -147,6 +157,9 @@ data class ModelManagerUiState(
   /** True while [modelId] is the file being read by the running transfer, so it must not be deleted. */
   fun isBeingPrepared(modelId: String): Boolean = activeTransfer?.sourceFileName == modelId
 
+  /** True while something reads the files of [modelId]: a transfer or a benchmark. */
+  fun isInUse(modelId: String): Boolean = isBeingPrepared(modelId) || benchModelId == modelId
+
   /** [all] without the copy still being prepared. [justFinished] is done, whatever the transfer says. */
   fun finishedModels(all: List<InstalledModel>, justFinished: String? = null): List<InstalledModel> =
     all.filterNot { it.file.name == unfinishedSourceName && it.file.name != justFinished }
@@ -177,6 +190,8 @@ class AegonChatApp : Application() {
   lateinit var engine: AegonEngine
     private set
   lateinit var chatController: ChatController
+    private set
+  lateinit var bench: BenchController
     private set
 
   private val _modelManagerState = MutableStateFlow(ModelManagerUiState())
@@ -231,6 +246,18 @@ class AegonChatApp : Application() {
     )
     engine = AegonEngine(this)
     chatController = ChatController(engine = engine, scope = appScope)
+    bench = BenchController(
+      engine = NativeBenchEngine(this),
+      probe = AndroidDeviceProbe(this),
+      store = BenchStore(File(filesDir, "bench-runs.json")),
+      scope = appScope,
+      makeRoom = ::makeRoomForBench,
+    )
+    appScope.launch {
+      bench.state.map { it.live?.run?.modelId }.distinctUntilChanged().collect { id ->
+        _modelManagerState.update { it.copy(benchModelId = id) }
+      }
+    }
 
     // Remove leftover cached photos from previous runs without touching in-flight camera captures
     // or anything attached in this process.
@@ -279,6 +306,7 @@ class AegonChatApp : Application() {
       override fun onStop(owner: LifecycleOwner) {
         idleReleaseJob?.cancel()
         idleReleaseJob = null
+        bench.onBackground()
         chatController.releaseEngine()
       }
     })
@@ -297,11 +325,30 @@ class AegonChatApp : Application() {
       ?: "/sdcard/Android/data/${packageName}/files/models"
   }
 
+  /** Frees Chat's model (it loads again with the next message) and pauses a model being prepared. */
+  private suspend fun makeRoomForBench(): Boolean {
+    idleReleaseJob?.cancel()
+    chatController.releaseEngine().join()
+    if (!_modelManagerState.value.isTransferActive) return true
+    pauseActiveTransfer()
+    return withTimeoutOrNull(PAUSE_TIMEOUT_MS) { _modelManagerState.first { !it.isTransferActive } } != null
+  }
+
+  /** Heavy work would slow a running benchmark down, so it has to wait. Says so and returns true. */
+  private fun waitsForBench(): Boolean {
+    if (!bench.isRunning) return false
+    _modelManagerState.update {
+      it.copy(errorMessage = "A benchmark is running. Stop it in Bench, or try again when it is done.")
+    }
+    return true
+  }
+
   fun refreshModels(adoptExternal: Boolean = true) {
     appScope.launch {
       _modelManagerState.update { it.copy(isScanning = true) }
       val result = withContext(Dispatchers.IO) {
-        val adoptedCount = if (adoptExternal) {
+        // Taking over a model can copy gigabytes, which would slow a benchmark down.
+        val adoptedCount = if (adoptExternal && !bench.isRunning) {
           modelStore.adoptExternalModels().adoptedFiles.size
         } else {
           0
@@ -379,7 +426,7 @@ class AegonChatApp : Application() {
 
   fun deleteModel(modelId: String) {
     appScope.launch {
-      if (_modelManagerState.value.isBeingPrepared(modelId)) return@launch
+      if (_modelManagerState.value.isBeingPrepared(modelId) || bench.modelInUse == modelId) return@launch
       val wasActive = _modelManagerState.value.activeModel?.id == modelId
       if (wasActive) {
         chatController.releaseEngine().join()
@@ -416,7 +463,7 @@ class AegonChatApp : Application() {
     replacesModelId: String? = null,
   ) {
     val state = _modelManagerState.value
-    if (state.isTransferActive) return
+    if (state.isTransferActive || waitsForBench()) return
     appScope.launch {
       settingsStore.setDownloadPackChoice(packChoice)
     }
@@ -466,7 +513,7 @@ class AegonChatApp : Application() {
 
   /** Optimizes a model that was installed before the app did this by itself. */
   fun optimizeExistingModel(model: InstalledModel, profile: PackProfile) {
-    if (_modelManagerState.value.isTransferActive) return
+    if (_modelManagerState.value.isTransferActive || waitsForBench()) return
     val visionFile = ModelCatalog.companionVisionFile(modelsDir, model.file.name)
     startOptimize(model.file, profile, TransferOrigin.EXISTING, visionFile = visionFile)
   }
@@ -519,14 +566,14 @@ class AegonChatApp : Application() {
   fun resumePausedPack() {
     val state = _modelManagerState.value
     val paused = state.pausedPack ?: return
-    if (state.isTransferActive) return
+    if (state.isTransferActive || waitsForBench()) return
     startOptimize(paused.sourceGgufFile, paused.profile, state.transferOrigin, paused.visionGgufFile)
   }
 
   /** Retry after a failure: optimizes the copy that was kept, or downloads (continues) again. */
   fun retryFailedTransfer() {
     val state = _modelManagerState.value
-    if (state.isTransferActive) return
+    if (state.isTransferActive || waitsForBench()) return
     val source = state.failedSource
     val spec = state.failedSpec
     when {
@@ -612,7 +659,7 @@ class AegonChatApp : Application() {
   }
 
   fun importFromDocumentUri(uri: Uri) {
-    if (_modelManagerState.value.isTransferActive) return
+    if (_modelManagerState.value.isTransferActive || waitsForBench()) return
 
     importJob = appScope.launch {
       var tempFile: File? = null
@@ -766,6 +813,7 @@ class AegonChatApp : Application() {
   }
 
   fun sendMessage(rawText: String, images: List<ChatImageAttachment> = emptyList()) {
+    if (bench.isRunning) return
     idleReleaseJob?.cancel()
     val model = _modelManagerState.value.activeModel
     val job = chatController.sendMessage(
@@ -846,6 +894,7 @@ class AegonChatApp : Application() {
   }
 
   fun regenerateLast() {
+    if (bench.isRunning) return
     idleReleaseJob?.cancel()
     chatController.regenerateLast(_modelManagerState.value.activeModel, settings.value)
       ?.invokeOnCompletion { scheduleIdleRelease() }
@@ -1090,5 +1139,6 @@ class AegonChatApp : Application() {
   companion object {
     private const val TAG = "AegonChatApp"
     private const val IDLE_RELEASE_TIMEOUT_MS = 5L * 60L * 1000L
+    private const val PAUSE_TIMEOUT_MS = 15_000L
   }
 }

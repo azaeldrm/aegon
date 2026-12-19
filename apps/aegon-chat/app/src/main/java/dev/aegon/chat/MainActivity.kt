@@ -1,6 +1,7 @@
 package dev.aegon.chat
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -34,8 +35,12 @@ import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.AppShell
 import dev.aegon.chat.ui.AppTab
 import dev.aegon.chat.ui.BackendSheetContent
+import dev.aegon.chat.ui.BenchActions
+import dev.aegon.chat.ui.BenchRunningDialog
+import dev.aegon.chat.ui.BenchScreen
 import dev.aegon.chat.ui.ChatScreen
 import dev.aegon.chat.ui.FirstRunPane
+import dev.aegon.chat.ui.KeepScreenOn
 import dev.aegon.chat.ui.ModelsActions
 import dev.aegon.chat.ui.ModelsPage
 import dev.aegon.chat.ui.ModelsScreen
@@ -50,9 +55,13 @@ class MainActivity : ComponentActivity() {
   private val chatApp: AegonChatApp
     get() = application as AegonChatApp
 
+  /** The tab a notification or another intent asked for, until it has been opened. */
+  private var requestedTab by mutableStateOf<AppTab?>(null)
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
+    if (savedInstanceState == null) requestedTab = tabIn(intent)
 
     setContent {
       val settings by chatApp.settings.collectAsStateWithLifecycle()
@@ -80,7 +89,10 @@ class MainActivity : ComponentActivity() {
         val pendingImages by chatApp.chatController.pendingAttachments.collectAsStateWithLifecycle()
         val attachmentError by chatApp.chatController.attachmentError.collectAsStateWithLifecycle()
 
-        var tab by rememberSaveable { mutableStateOf(AppTab.CHAT) }
+        val bench by chatApp.bench.state.collectAsStateWithLifecycle()
+
+        var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
+        var showBenchRunning by remember { mutableStateOf(false) }
         var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
         var showBackends by rememberSaveable { mutableStateOf(false) }
         var askedNotificationPermission by rememberSaveable { mutableStateOf(false) }
@@ -210,10 +222,34 @@ class MainActivity : ComponentActivity() {
           },
         )
 
-        BackHandler(enabled = tab != AppTab.CHAT) { tab = AppTab.CHAT }
+        LaunchedEffect(requestedTab) {
+          requestedTab?.let { tab = it }
+          requestedTab = null
+        }
+        BackHandler(enabled = tab != AppTab.BENCH) { tab = AppTab.BENCH }
+        if (bench.live != null) KeepScreenOn()
+        val chatHasEngine = {
+          if (chatApp.bench.isRunning) showBenchRunning = true
+          !chatApp.bench.isRunning
+        }
 
         AppShell(tab = tab, onTabChange = { tab = it }) { shown ->
           when (shown) {
+            AppTab.BENCH -> BenchScreen(
+              state = bench,
+              models = modelState,
+              chatStatus = engineStatus,
+              device = chatApp.device,
+              actions = BenchActions(
+                onRun = { model, processors -> chatApp.bench.start(model, processors) },
+                onStop = { chatApp.bench.stop() },
+                onSkipCooling = { chatApp.bench.skipCooling() },
+                onDismissNotice = { chatApp.bench.dismissNotice() },
+                onFreshRunShown = { chatApp.bench.onFreshRunShown() },
+                onOpenModels = { openModels(if (modelState.installed.isEmpty()) ModelsPage.BROWSE else ModelsPage.INSTALLED) },
+              ),
+            )
+
             AppTab.MODELS -> ModelsScreen(
               state = modelState,
               device = chatApp.device,
@@ -262,7 +298,8 @@ class MainActivity : ComponentActivity() {
                 onSend = { chatApp.sendMessage(it, pendingImages) },
                 onStop = { chatApp.stopGeneration() },
                 onNewChat = { chatApp.newChat() },
-                onRegenerate = { chatApp.regenerateLast() },
+                onRegenerate = { if (chatHasEngine()) chatApp.regenerateLast() },
+                canSendNow = chatHasEngine,
                 onOpenModels = { tab = AppTab.MODELS },
                 onOpenBackends = { showBackends = true },
                 canAttachImages = canAttachImages,
@@ -296,6 +333,14 @@ class MainActivity : ComponentActivity() {
           }
         }
 
+        if (showBenchRunning) {
+          BenchRunningDialog(
+            live = bench.live,
+            onStop = { chatApp.bench.stop() },
+            onDismiss = { showBenchRunning = false },
+          )
+        }
+
         if (showBackends) {
           AegonSheet(onDismiss = { showBackends = false }) {
             BackendSheetContent(
@@ -312,9 +357,23 @@ class MainActivity : ComponentActivity() {
     }
   }
 
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    setIntent(intent)
+    requestedTab = tabIn(intent)
+  }
+
   override fun onResume() {
     super.onResume()
     chatApp.refreshModels(adoptExternal = true)
+  }
+
+  private fun tabIn(intent: Intent?): AppTab? =
+    intent?.getStringExtra(EXTRA_TAB)?.let { name -> AppTab.entries.firstOrNull { it.name == name } }
+
+  companion object {
+    /** Name of the [AppTab] to open. */
+    const val EXTRA_TAB = "dev.aegon.chat.extra.TAB"
   }
 }
 

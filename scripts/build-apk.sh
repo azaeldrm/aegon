@@ -131,7 +131,7 @@ if [[ ! -f "${RELEASE_APK}" ]]; then
 fi
 
 mkdir -p "${OUT_DIR}"
-APK_FILENAME="aegon-chat-${VERSION}-arm64.apk"
+APK_FILENAME="aegon-bench-${VERSION}-arm64.apk"
 TARGET_APK="${OUT_DIR}/${APK_FILENAME}"
 cp -f "${RELEASE_APK}" "${TARGET_APK}"
 

@@ -56,6 +56,25 @@ class AegonEngine(context: Context) : ChatEngine {
         private const val INFERENCE_STACK_SIZE_BYTES = 8L * 1024L * 1024L
         private const val DSP_SEARCH_SUFFIX = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
         private const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
+
+        /** Settings the native library reads when a model is loaded. Bench uses the same ones as Chat. */
+        internal fun configureNativeEnv(
+            context: Context,
+            dspDir: File?,
+            contextLen: Int,
+            speculative: Boolean,
+        ) {
+            if (dspDir != null) {
+                val dspSearchPath = "${dspDir.absolutePath}$DSP_SEARCH_SUFFIX"
+                AegonNative.nativeSetEnv("ADSP_LIBRARY_PATH", dspSearchPath, true)
+                AegonNative.nativeSetEnv("DSP_LIBRARY_PATH", dspSearchPath, true)
+            }
+            AegonNative.nativeSetEnv("AEGON_MAX_CTX", contextLen.toString(), true)
+            AegonNative.nativeSetEnv("AEGON_SPECULATIVE", if (speculative) "1" else "0", true)
+
+            val vkCacheFile = File(context.cacheDir, VK_CACHE_FILENAME)
+            AegonNative.nativeSetEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, true)
+        }
     }
 
     private data class SamplingConfig(
@@ -136,7 +155,8 @@ class AegonEngine(context: Context) : ChatEngine {
             } else {
                 null
             }
-            configureNativeEnvLocked(
+            configureNativeEnv(
+                context = appContext,
                 dspDir = dspDir,
                 contextLen = normalizedCtx,
                 speculative = speculative,
@@ -440,23 +460,6 @@ class AegonEngine(context: Context) : ChatEngine {
             }
         }
         executor.shutdown()
-    }
-
-    private fun configureNativeEnvLocked(
-        dspDir: File?,
-        contextLen: Int,
-        speculative: Boolean,
-    ) {
-        if (dspDir != null) {
-            val dspSearchPath = "${dspDir.absolutePath}$DSP_SEARCH_SUFFIX"
-            AegonNative.nativeSetEnv("ADSP_LIBRARY_PATH", dspSearchPath, true)
-            AegonNative.nativeSetEnv("DSP_LIBRARY_PATH", dspSearchPath, true)
-        }
-        AegonNative.nativeSetEnv("AEGON_MAX_CTX", contextLen.toString(), true)
-        AegonNative.nativeSetEnv("AEGON_SPECULATIVE", if (speculative) "1" else "0", true)
-
-        val vkCacheFile = File(appContext.cacheDir, VK_CACHE_FILENAME)
-        AegonNative.nativeSetEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, true)
     }
 
     private fun ensureSessionForSamplingLocked(desired: SamplingConfig): Long {

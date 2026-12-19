@@ -28,6 +28,7 @@ import dev.aegon.chat.models.PipelineResult
 import dev.aegon.chat.models.PipelineStage
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.VisionFileSpec
+import dev.aegon.chat.ui.AppTab
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -328,6 +329,7 @@ class ModelTransferService : Service() {
   private fun buildNotification(progress: PipelineProgress): Notification {
     val openIntent = Intent(this, MainActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+      putExtra(MainActivity.EXTRA_TAB, AppTab.MODELS.name)
     }
     val openPending = PendingIntent.getActivity(
       this,

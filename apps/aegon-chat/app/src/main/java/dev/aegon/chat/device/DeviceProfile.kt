@@ -26,12 +26,12 @@ data class DeviceProfile(
     fun read(context: Context): DeviceProfile {
       val memory = ActivityManager.MemoryInfo()
       context.getSystemService(ActivityManager::class.java)?.getMemoryInfo(memory)
-      val advertised = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) memory.advertisedMem else 0L
       val deviceName = Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)
       return DeviceProfile(
         name = deviceName?.trim()?.takeIf { it.isNotEmpty() } ?: Build.MODEL,
         totalRamBytes = memory.totalMem,
-        ramLabel = ramLabel(if (advertised > 0L) advertised else memory.totalMem),
+        // Not advertisedMem: it makes a 12 GB Galaxy S24 Ultra read as 16 GB.
+        ramLabel = ramLabel(memory.totalMem),
         chipLabel = chipLabel(Build.SOC_MODEL),
       )
     }

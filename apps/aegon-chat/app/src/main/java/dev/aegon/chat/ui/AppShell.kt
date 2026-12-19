@@ -23,9 +23,10 @@ import dev.aegon.chat.ui.components.AegonBottomTabs
 import dev.aegon.chat.ui.components.TabItem
 import dev.aegon.chat.ui.theme.Aegon
 
-enum class AppTab { CHAT, MODELS, SETTINGS }
+enum class AppTab { BENCH, CHAT, MODELS, SETTINGS }
 
 private val TABS = listOf(
+  TabItem(AppTab.BENCH, "Bench", R.drawable.ic_telemetry),
   TabItem(AppTab.CHAT, "Chat", R.drawable.ic_chat),
   TabItem(AppTab.MODELS, "Models", R.drawable.ic_models),
   TabItem(AppTab.SETTINGS, "Settings", R.drawable.ic_settings),
