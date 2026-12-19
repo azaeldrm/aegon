@@ -5,7 +5,7 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") <path-to-apk>
 
-Verifies an Aegon Chat APK meets all native packaging, zero-SDK, and manifest invariants:
+Verifies an Aegon Bench APK meets all native packaging, zero-SDK, and manifest invariants:
   1. Contains lib/arm64-v8a/libaegon.so (ELF64 AArch64)
   2. Contains lib/arm64-v8a/libaegon_jni.so (ELF64 AArch64)
   3. Contains assets/dsp/libaegon_dsp_skel.so (ELF32 Hexagon/QDSP6) and NOT under lib/

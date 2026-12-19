@@ -433,7 +433,7 @@ private fun ChatTopBar(
   onOpenBackends: () -> Unit,
 ) {
   val title = messages.firstOrNull { it.role == ChatRole.USER }?.content?.trim()?.lineSequence()?.firstOrNull()
-    ?: if (activeModel == null) "Aegon Chat" else "New chat"
+    ?: if (activeModel == null) "Chat" else "New chat"
   val subtitle = activeModel?.shortLabel ?: "no model loaded"
   val lastRate = messages.lastOrNull { it.stats != null }?.stats?.decodeTokensPerSec
 
