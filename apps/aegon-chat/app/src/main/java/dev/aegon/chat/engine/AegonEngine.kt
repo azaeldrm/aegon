@@ -1,6 +1,7 @@
 package dev.aegon.chat.engine
 
 import android.content.Context
+import android.util.Log
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
@@ -38,6 +39,103 @@ data class EngineState(
         get() = loadedModelPath != null
 }
 
+internal interface AegonNativeBridge {
+    fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean
+    fun getLastError(): String
+    fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long
+    fun destroyEngine(enginePtr: Long)
+    fun loadModel(enginePtr: Long, modelPath: String): Long
+    fun freeModel(modelPtr: Long)
+    fun modelHasVision(modelPtr: Long): Boolean
+    fun createSession(
+        modelPtr: Long,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    ): Long
+    fun setDraftModel(sessionPtr: Long, draftDir: String): Int
+    fun resetSession(sessionPtr: Long)
+    fun destroySession(sessionPtr: Long)
+    fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
+    fun generate(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+    ): Boolean
+    fun generateMultimodal(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        imagesRgb: Array<ByteArray>,
+        widths: IntArray,
+        heights: IntArray,
+        maxTokensPerImage: IntArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+    ): Boolean
+    fun cancelGeneration(sessionPtr: Long)
+    fun getStats(sessionPtr: Long): NativeStats
+    fun getVisionStats(sessionPtr: Long): NativeVisionStats
+}
+
+private object DefaultAegonNativeBridge : AegonNativeBridge {
+    override fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean =
+        AegonNative.nativeSetEnv(name, value, overwrite)
+    override fun getLastError(): String = AegonNative.nativeGetLastError()
+    override fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long =
+        AegonNative.nativeCreateEngine(backend, numThreads, dspLibDir)
+    override fun destroyEngine(enginePtr: Long) = AegonNative.nativeDestroyEngine(enginePtr)
+    override fun loadModel(enginePtr: Long, modelPath: String): Long =
+        AegonNative.nativeLoadModel(enginePtr, modelPath)
+    override fun freeModel(modelPtr: Long) = AegonNative.nativeFreeModel(modelPtr)
+    override fun modelHasVision(modelPtr: Long): Boolean = AegonNative.nativeModelHasVision(modelPtr)
+    override fun createSession(
+        modelPtr: Long,
+        maxContextLen: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int,
+        seed: Long,
+    ): Long = AegonNative.nativeCreateSession(modelPtr, maxContextLen, temperature, topP, topK, seed)
+    override fun setDraftModel(sessionPtr: Long, draftDir: String): Int =
+        AegonNative.nativeSetDraftModel(sessionPtr, draftDir)
+    override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
+    override fun destroySession(sessionPtr: Long) = AegonNative.nativeDestroySession(sessionPtr)
+    override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
+        AegonNative.nativeTokenize(modelPtr, textUtf8, addBos)
+    override fun generate(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+    ): Boolean = AegonNative.nativeGenerate(sessionPtr, promptUtf8, maxNewTokens, callback)
+    override fun generateMultimodal(
+        sessionPtr: Long,
+        promptUtf8: ByteArray,
+        imagesRgb: Array<ByteArray>,
+        widths: IntArray,
+        heights: IntArray,
+        maxTokensPerImage: IntArray,
+        maxNewTokens: Int,
+        callback: TokenCallback?,
+    ): Boolean = AegonNative.nativeGenerateMultimodal(
+        sessionPtr,
+        promptUtf8,
+        imagesRgb,
+        widths,
+        heights,
+        maxTokensPerImage,
+        maxNewTokens,
+        callback,
+    )
+    override fun cancelGeneration(sessionPtr: Long) = AegonNative.nativeCancelGeneration(sessionPtr)
+    override fun getStats(sessionPtr: Long): NativeStats = AegonNative.nativeGetStats(sessionPtr)
+    override fun getVisionStats(sessionPtr: Long): NativeVisionStats =
+        AegonNative.nativeGetVisionStats(sessionPtr)
+}
+
 /**
  * Thread-safe Kotlin wrapper around `libaegon.so` + `libaegon_jni.so`.
  *
@@ -45,9 +143,24 @@ data class EngineState(
  * dispatcher with an 8 MiB stack. Cooperative cancellation (`cancel()`) is non-blocking and signals
  * both a Kotlin [AtomicBoolean] and the native `std::atomic<bool>` checked inside the token callback.
  */
-class AegonEngine(context: Context) : ChatEngine {
+class AegonEngine internal constructor(
+    private val cacheDirProvider: () -> File,
+    private val dspExtractor: (Backend) -> File?,
+    private val native: AegonNativeBridge = DefaultAegonNativeBridge,
+    private val warnLog: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
+) : ChatEngine {
+
+    constructor(context: Context) : this(
+        cacheDirProvider = { (context.applicationContext ?: context).cacheDir },
+        dspExtractor = { backend ->
+            val appCtx = context.applicationContext ?: context
+            if (DspAssets.isRequiredFor(backend)) DspAssets.extract(appCtx) else null
+        },
+        native = DefaultAegonNativeBridge,
+    )
 
     companion object {
+        private const val TAG = "AegonEngine"
         const val DEFAULT_CONTEXT_LEN = 4096
         const val DEFAULT_MAX_TOKENS = 512
         const val DEFAULT_TEMPERATURE = 0.7f
@@ -64,16 +177,32 @@ class AegonEngine(context: Context) : ChatEngine {
             contextLen: Int,
             speculative: Boolean,
         ) {
+            configureNativeEnv(
+                native = DefaultAegonNativeBridge,
+                cacheDir = (context.applicationContext ?: context).cacheDir,
+                dspDir = dspDir,
+                contextLen = contextLen,
+                speculative = speculative,
+            )
+        }
+
+        private fun configureNativeEnv(
+            native: AegonNativeBridge,
+            cacheDir: File,
+            dspDir: File?,
+            contextLen: Int,
+            speculative: Boolean,
+        ) {
             if (dspDir != null) {
                 val dspSearchPath = "${dspDir.absolutePath}$DSP_SEARCH_SUFFIX"
-                AegonNative.nativeSetEnv("ADSP_LIBRARY_PATH", dspSearchPath, true)
-                AegonNative.nativeSetEnv("DSP_LIBRARY_PATH", dspSearchPath, true)
+                native.setEnv("ADSP_LIBRARY_PATH", dspSearchPath, true)
+                native.setEnv("DSP_LIBRARY_PATH", dspSearchPath, true)
             }
-            AegonNative.nativeSetEnv("AEGON_MAX_CTX", contextLen.toString(), true)
-            AegonNative.nativeSetEnv("AEGON_SPECULATIVE", if (speculative) "1" else "0", true)
+            native.setEnv("AEGON_MAX_CTX", contextLen.toString(), true)
+            native.setEnv("AEGON_SPECULATIVE", if (speculative) "1" else "0", true)
 
-            val vkCacheFile = File(context.cacheDir, VK_CACHE_FILENAME)
-            AegonNative.nativeSetEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, true)
+            val vkCacheFile = File(cacheDir, VK_CACHE_FILENAME)
+            native.setEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, true)
         }
     }
 
@@ -83,8 +212,6 @@ class AegonEngine(context: Context) : ChatEngine {
         val topK: Int,
         val seed: Long,
     )
-
-    private val appContext: Context = context.applicationContext ?: context
 
     private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(null, runnable, "aegon-engine", INFERENCE_STACK_SIZE_BYTES).apply {
@@ -99,6 +226,10 @@ class AegonEngine(context: Context) : ChatEngine {
     private var modelPtr: Long = 0L
     private val sessionPtr = AtomicLong(0L)
     private var currentSampling: SamplingConfig? = null
+    // Tracks whether draft attachment has already been attempted for the current session so the
+    // ~150 MB drafter is attached once before first prefill and never double-loaded when the first
+    // message's sampling settings differ from the default session created in load().
+    private var draftAttemptedForSession: Boolean = false
 
     private val currentCancelFlag = AtomicReference<AtomicBoolean?>(null)
     private val closed = AtomicBoolean(false)
@@ -150,13 +281,10 @@ class AegonEngine(context: Context) : ChatEngine {
                 throw FileNotFoundException("Model file not found: $path")
             }
 
-            val dspDir = if (DspAssets.isRequiredFor(backend)) {
-                DspAssets.extract(appContext)
-            } else {
-                null
-            }
+            val dspDir = dspExtractor(backend)
             configureNativeEnv(
-                context = appContext,
+                native = native,
+                cacheDir = cacheDirProvider(),
                 dspDir = dspDir,
                 contextLen = normalizedCtx,
                 speculative = speculative,
@@ -166,12 +294,12 @@ class AegonEngine(context: Context) : ChatEngine {
             var newModel = 0L
             var newSession = 0L
             try {
-                newEngine = AegonNative.nativeCreateEngine(
+                newEngine = native.createEngine(
                     backend = backend.nativeCode,
                     numThreads = numThreads,
                     dspLibDir = dspDir?.absolutePath,
                 )
-                newModel = AegonNative.nativeLoadModel(newEngine, modelFile.absolutePath)
+                newModel = native.loadModel(newEngine, modelFile.absolutePath)
 
                 val initialSampling = SamplingConfig(
                     temperature = DEFAULT_TEMPERATURE,
@@ -179,7 +307,7 @@ class AegonEngine(context: Context) : ChatEngine {
                     topK = DEFAULT_TOP_K,
                     seed = 0L,
                 )
-                newSession = AegonNative.nativeCreateSession(
+                newSession = native.createSession(
                     modelPtr = newModel,
                     maxContextLen = normalizedCtx,
                     temperature = initialSampling.temperature,
@@ -188,14 +316,15 @@ class AegonEngine(context: Context) : ChatEngine {
                     seed = initialSampling.seed,
                 )
 
-                val stats = AegonNative.nativeGetStats(newSession)
+                val stats = native.getStats(newSession)
                 val resolvedBackend = Backend.fromNativeCode(stats.activeBackend)
-                val modelHasVision = AegonNative.nativeModelHasVision(newModel)
+                val modelHasVision = native.modelHasVision(newModel)
 
                 enginePtr = newEngine
                 modelPtr = newModel
                 sessionPtr.set(newSession)
                 currentSampling = initialSampling
+                draftAttemptedForSession = false
 
                 _state.value = EngineState(
                     loadedModelPath = modelFile.absolutePath,
@@ -208,9 +337,9 @@ class AegonEngine(context: Context) : ChatEngine {
                 )
                 resolvedBackend
             } catch (t: Throwable) {
-                if (newSession != 0L) runCatching { AegonNative.nativeDestroySession(newSession) }
-                if (newModel != 0L) runCatching { AegonNative.nativeFreeModel(newModel) }
-                if (newEngine != 0L) runCatching { AegonNative.nativeDestroyEngine(newEngine) }
+                if (newSession != 0L) runCatching { native.destroySession(newSession) }
+                if (newModel != 0L) runCatching { native.freeModel(newModel) }
+                if (newEngine != 0L) runCatching { native.destroyEngine(newEngine) }
                 _state.value = EngineState()
                 throw t
             }
@@ -242,7 +371,7 @@ class AegonEngine(context: Context) : ChatEngine {
         currentCancelFlag.getAndSet(runCancel)?.set(true)
         val existingSession = sessionPtr.get()
         if (existingSession != 0L) {
-            AegonNative.nativeCancelGeneration(existingSession)
+            native.cancelGeneration(existingSession)
         }
 
         val job = launch(dispatcher) {
@@ -283,9 +412,9 @@ class AegonEngine(context: Context) : ChatEngine {
                     return@launch
                 }
 
-                val statsBefore = AegonNative.nativeGetStats(sess)
+                val statsBefore = native.getStats(sess)
                 val visionBefore = if (images.isNotEmpty()) {
-                    runCatching { AegonNative.nativeGetVisionStats(sess) }.getOrNull()
+                    runCatching { native.getVisionStats(sess) }.getOrNull()
                 } else {
                     null
                 }
@@ -310,14 +439,14 @@ class AegonEngine(context: Context) : ChatEngine {
                 val promptBytes = prompt.toByteArray(Charsets.UTF_8)
                 val maxNew = maxTokens.coerceAtLeast(1)
                 val nativeCancelled = if (images.isEmpty()) {
-                    AegonNative.nativeGenerate(
+                    native.generate(
                         sessionPtr = sess,
                         promptUtf8 = promptBytes,
                         maxNewTokens = maxNew,
                         callback = callback,
                     )
                 } else {
-                    AegonNative.nativeGenerateMultimodal(
+                    native.generateMultimodal(
                         sessionPtr = sess,
                         promptUtf8 = promptBytes,
                         imagesRgb = Array(images.size) { images[it].rgb },
@@ -329,9 +458,9 @@ class AegonEngine(context: Context) : ChatEngine {
                     )
                 }
 
-                val statsAfter = AegonNative.nativeGetStats(sess)
+                val statsAfter = native.getStats(sess)
                 val visionAfter = if (images.isNotEmpty()) {
-                    runCatching { AegonNative.nativeGetVisionStats(sess) }.getOrNull()
+                    runCatching { native.getVisionStats(sess) }.getOrNull()
                 } else {
                     null
                 }
@@ -377,7 +506,7 @@ class AegonEngine(context: Context) : ChatEngine {
             } catch (t: Throwable) {
                 if (t is CancellationException) throw t
                 val msg = t.message?.takeIf { it.isNotBlank() }
-                    ?: runCatching { AegonNative.nativeGetLastError() }.getOrNull()?.takeIf { it.isNotBlank() }
+                    ?: runCatching { native.getLastError() }.getOrNull()?.takeIf { it.isNotBlank() }
                     ?: t.javaClass.simpleName
                 trySend(GenerationEvent.Error(msg))
             } finally {
@@ -393,7 +522,7 @@ class AegonEngine(context: Context) : ChatEngine {
                 runCancel.set(true)
                 val s = sessionPtr.get()
                 if (s != 0L) {
-                    AegonNative.nativeCancelGeneration(s)
+                    native.cancelGeneration(s)
                 }
             }
         }
@@ -406,7 +535,7 @@ class AegonEngine(context: Context) : ChatEngine {
         currentCancelFlag.get()?.set(true)
         val s = sessionPtr.get()
         if (s != 0L) {
-            AegonNative.nativeCancelGeneration(s)
+            native.cancelGeneration(s)
         }
     }
 
@@ -419,7 +548,7 @@ class AegonEngine(context: Context) : ChatEngine {
         withContext(dispatcher) {
             val s = sessionPtr.get()
             if (s != 0L) {
-                AegonNative.nativeResetSession(s)
+                native.resetSession(s)
             }
         }
     }
@@ -432,7 +561,7 @@ class AegonEngine(context: Context) : ChatEngine {
         return withContext(dispatcher) {
             val m = modelPtr
             check(m != 0L) { "No model loaded" }
-            AegonNative.nativeTokenize(m, text.toByteArray(Charsets.UTF_8), addBos)
+            native.tokenize(m, text.toByteArray(Charsets.UTF_8), addBos)
         }
     }
 
@@ -468,17 +597,22 @@ class AegonEngine(context: Context) : ChatEngine {
 
         val existing = sessionPtr.get()
         if (existing != 0L && currentSampling == desired) {
+            if (!draftAttemptedForSession) {
+                attachDraftModelForSessionLocked(existing)
+                draftAttemptedForSession = true
+            }
             return existing
         }
 
         if (existing != 0L) {
             sessionPtr.set(0L)
-            AegonNative.nativeDestroySession(existing)
+            draftAttemptedForSession = false
+            native.destroySession(existing)
         }
 
         val currentState = _state.value
-        AegonNative.nativeSetEnv("AEGON_SPECULATIVE", if (currentState.speculative) "1" else "0", true)
-        val created = AegonNative.nativeCreateSession(
+        native.setEnv("AEGON_SPECULATIVE", if (currentState.speculative) "1" else "0", true)
+        val created = native.createSession(
             modelPtr = m,
             maxContextLen = currentState.contextLen,
             temperature = desired.temperature,
@@ -488,23 +622,40 @@ class AegonEngine(context: Context) : ChatEngine {
         )
         sessionPtr.set(created)
         currentSampling = desired
+        draftAttemptedForSession = false
+        attachDraftModelForSessionLocked(created)
+        draftAttemptedForSession = true
         return created
+    }
+
+    private fun attachDraftModelForSessionLocked(session: Long) {
+        val currentState = _state.value
+        val modelFile = currentState.loadedModelPath?.let(::File)
+        DraftModelAttachment.attachIfAvailable(
+            sessionPtr = session,
+            modelFile = modelFile,
+            speculative = currentState.speculative,
+            attacher = { ptr, dir -> native.setDraftModel(ptr, dir) },
+            lastErrorProvider = { native.getLastError() },
+            warnLog = warnLog,
+        )
     }
 
     private fun releaseNativeLocked() {
         val s = sessionPtr.getAndSet(0L)
+        draftAttemptedForSession = false
         if (s != 0L) {
-            runCatching { AegonNative.nativeDestroySession(s) }
+            runCatching { native.destroySession(s) }
         }
         if (modelPtr != 0L) {
             val m = modelPtr
             modelPtr = 0L
-            runCatching { AegonNative.nativeFreeModel(m) }
+            runCatching { native.freeModel(m) }
         }
         if (enginePtr != 0L) {
             val e = enginePtr
             enginePtr = 0L
-            runCatching { AegonNative.nativeDestroyEngine(e) }
+            runCatching { native.destroyEngine(e) }
         }
         currentSampling = null
         _state.value = EngineState()

@@ -25,15 +25,38 @@ data class VisionFileSpec(
   )
 }
 
+enum class DrafterFormat(val weightsFileName: String) {
+  GEMMA_ASSISTANT(DrafterStorage.GEMMA_WEIGHTS_FILE_NAME),
+  QWEN_MTP(DrafterStorage.QWEN_WEIGHTS_FILE_NAME),
+}
+
+data class DrafterSpec(
+  val id: String,
+  val format: DrafterFormat,
+  val repoBaseUrl: String,
+  val configUrl: String,
+  val configExpectedBytes: Long,
+  val configExpectedSha256: String,
+  val weightsUrl: String,
+  val weightsExpectedBytes: Long,
+  val weightsExpectedSha256: String,
+  val indexExpectedBytes: Long? = null,
+  val indexExpectedSha256: String? = null,
+) {
+  val weightsFileName: String get() = format.weightsFileName
+  val expectedBytes: Long get() = configExpectedBytes + weightsExpectedBytes
+}
+
 data class DownloadSpec(
   val url: String,
   val fileName: String,
   val expectedBytes: Long? = null,
   val expectedSha256: String? = null,
   val vision: VisionFileSpec? = null,
+  val drafter: DrafterSpec? = null,
 ) {
   val totalExpectedBytes: Long?
-    get() = expectedBytes?.let { it + (vision?.expectedBytes ?: 0L) }
+    get() = expectedBytes?.let { it + (vision?.expectedBytes ?: 0L) + (drafter?.expectedBytes ?: 0L) }
 }
 
 data class ModelPreset(
@@ -47,9 +70,10 @@ data class ModelPreset(
   val sha256: String? = null,
   val format: ModelFormat = ModelFormat.GGUF,
   val vision: VisionFileSpec? = null,
+  val drafter: DrafterSpec? = null,
 ) {
   val totalDownloadBytes: Long
-    get() = sizeBytes + (vision?.expectedBytes ?: 0L)
+    get() = sizeBytes + (vision?.expectedBytes ?: 0L) + (drafter?.expectedBytes ?: 0L)
 
   fun toDownloadSpec(): DownloadSpec = DownloadSpec(
     url = url,
@@ -57,6 +81,7 @@ data class ModelPreset(
     expectedBytes = sizeBytes,
     expectedSha256 = sha256,
     vision = vision,
+    drafter = drafter,
   )
 }
 
@@ -82,6 +107,17 @@ object ModelCatalog {
       expectedBytes = 985_654_080L,
       expectedSha256 = "140be8d7849741f88c50757d529b84373ee8e27052cc2236855b537f4a8215fa",
     ),
+    drafter = DrafterSpec(
+      id = "gemma-4-e2b-it-assistant",
+      format = DrafterFormat.GEMMA_ASSISTANT,
+      repoBaseUrl = "https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/2d874ef7d29f9a30599a1e4b3c1cbc9595f005df",
+      configUrl = "https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/2d874ef7d29f9a30599a1e4b3c1cbc9595f005df/config.json",
+      configExpectedBytes = 2_315L,
+      configExpectedSha256 = "7f42f559a6a69ffaeaf6b61a1ece3a562a2ed5ad00b8d30f16917ba5ab1bcbe9",
+      weightsUrl = "https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/2d874ef7d29f9a30599a1e4b3c1cbc9595f005df/model.safetensors",
+      weightsExpectedBytes = 157_565_344L,
+      weightsExpectedSha256 = "93682eb1c97639d18f007704dc880bd74cbe530adaf7b1bb561213863fdad2a6",
+    ),
   )
 
   val GEMMA_4_E4B = ModelPreset(
@@ -99,6 +135,17 @@ object ModelCatalog {
       fileName = "gemma-4-E4B-it-mmproj-F16.gguf",
       expectedBytes = 990_372_672L,
       expectedSha256 = "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51",
+    ),
+    drafter = DrafterSpec(
+      id = "gemma-4-e4b-it-assistant",
+      format = DrafterFormat.GEMMA_ASSISTANT,
+      repoBaseUrl = "https://huggingface.co/google/gemma-4-E4B-it-assistant/resolve/8d0031ea8c2109e2b1e86bb9368a4539b537f80a",
+      configUrl = "https://huggingface.co/google/gemma-4-E4B-it-assistant/resolve/8d0031ea8c2109e2b1e86bb9368a4539b537f80a/config.json",
+      configExpectedBytes = 2_315L,
+      configExpectedSha256 = "13cdf5418e5a89cf951717a953cd11cef4e5c2743c4767e9e5dd72802954f822",
+      weightsUrl = "https://huggingface.co/google/gemma-4-E4B-it-assistant/resolve/8d0031ea8c2109e2b1e86bb9368a4539b537f80a/model.safetensors",
+      weightsExpectedBytes = 159_138_208L,
+      weightsExpectedSha256 = "12875062fc25c51e8fa9b62abd2de7ad48b7d63f8559d5d604fbd5a3d6bcff16",
     ),
   )
 
@@ -118,6 +165,19 @@ object ModelCatalog {
       expectedBytes = 668_227_264L,
       expectedSha256 = "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7",
     ),
+    drafter = DrafterSpec(
+      id = "qwen35-2b-mtp",
+      format = DrafterFormat.QWEN_MTP,
+      repoBaseUrl = "https://huggingface.co/Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc",
+      configUrl = "https://huggingface.co/Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc/config.json",
+      configExpectedBytes = 2_908L,
+      configExpectedSha256 = "ed1c1723241f23f7f4e23430759cbd7dcfb4103cbdfe052bfe7626b57c2615b4",
+      weightsUrl = "https://huggingface.co/Qwen/Qwen3.5-2B/resolve/15852e8c16360a2fea060d615a32b45270f8a8fc/model.safetensors.index.json",
+      weightsExpectedBytes = 121_658_032L,
+      weightsExpectedSha256 = "06feba6e547a72b1c40798be0c57e6156e89a860c3e2bb62ce2d54f104b8d017",
+      indexExpectedBytes = 64_460L,
+      indexExpectedSha256 = "aca8afed9da75b0f050b408d270766fd77627f1af401e240f61c3b47d0db02f9",
+    ),
   )
 
   val QWEN_35_4B = ModelPreset(
@@ -135,6 +195,19 @@ object ModelCatalog {
       fileName = "Qwen3.5-4B-mmproj-F16.gguf",
       expectedBytes = 672_423_616L,
       expectedSha256 = "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+    ),
+    drafter = DrafterSpec(
+      id = "qwen35-4b-mtp",
+      format = DrafterFormat.QWEN_MTP,
+      repoBaseUrl = "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+      configUrl = "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/config.json",
+      configExpectedBytes = 3_161L,
+      configExpectedSha256 = "ddc63e1c717afa86c865bb5e01313d89d72bb53b97ad4a8a03ba8510c0621670",
+      weightsUrl = "https://huggingface.co/Qwen/Qwen3.5-4B/resolve/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a/model.safetensors.index.json",
+      weightsExpectedBytes = 241_200_832L,
+      weightsExpectedSha256 = "7e42172e7451bc3a522d986eb15fac88780dc7f7c4c8832dd5844603b590ee35",
+      indexExpectedBytes = 76_196L,
+      indexExpectedSha256 = "cf3f798ee02ba45f9622aa8892a47369ab667d0afbf154ee7c2212de42e6302d",
     ),
   )
 
@@ -189,6 +262,13 @@ object ModelCatalog {
     val candidate = File(modelsDir, vision.fileName)
     return candidate.takeIf { it.isFile && it.length() == vision.expectedBytes }
   }
+
+  /** Returns the drafter spec associated with [fileName] in [catalog], if any. */
+  fun drafterSpecForFileName(
+    fileName: String,
+    catalog: List<ModelPreset> = presets,
+  ): DrafterSpec? =
+    catalog.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }?.drafter
 }
 
 sealed interface UrlValidationResult {

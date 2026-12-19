@@ -672,6 +672,39 @@ class ModelDownloaderTest {
     assertTrue(downloader.listCombinedPendingDownloads().isEmpty())
   }
 
+  @Test
+  fun stagedDrafterCountsTowardCombinedPendingAndClearRespectsSharedStaging() {
+    val preset = ModelCatalog.QWEN_35_2B
+    val drafter = requireNotNull(preset.drafter)
+    val downloader = newDownloader()
+
+    val stage = DrafterStorage.stagingDir(modelsDir, drafter.id).apply { mkdirs() }
+    File(stage, DrafterStorage.CONFIG_FILE_NAME).writeBytes(ByteArray(drafter.configExpectedBytes.toInt()))
+    File(stage, "${drafter.weightsFileName}${ModelDownloader.PART_SUFFIX}").writeBytes(ByteArray(50_000))
+    File(stage, "${drafter.weightsFileName}${ModelDownloader.META_SUFFIX}").writeText("url=${drafter.weightsUrl}\n")
+
+    // Raw listPendingDownloads must NEVER expose anything inside .drafters.
+    assertTrue(downloader.listPendingDownloads().isEmpty())
+
+    // Combined pending list surfaces the preset with staged drafter bytes included.
+    val combined = downloader.listCombinedPendingDownloads()
+    assertEquals(1, combined.size)
+    assertEquals(preset.fileName, combined.single().fileName)
+    assertEquals(drafter.configExpectedBytes + 50_000L, combined.single().partBytes)
+    assertEquals(preset.totalDownloadBytes, combined.single().expectedBytes)
+
+    // If another preset sharing the same drafterId has a file on disk, clearCompanionDownload keeps staging.
+    val siblingPreset = preset.copy(id = "qwen-sibling", fileName = "Qwen3.5-2B-Q8_0.gguf")
+    val siblingFile = File(modelsDir, siblingPreset.fileName).apply { writeBytes(ByteArray(16)) }
+    downloader.clearCompanionDownload(preset.fileName, catalog = listOf(preset, siblingPreset))
+    assertTrue("Shared staging must not be deleted while sibling needs it", stage.exists())
+
+    // Once sibling is gone, clearCompanionDownload cleans up staging completely.
+    assertTrue(siblingFile.delete())
+    downloader.clearCompanionDownload(preset.fileName, catalog = listOf(preset, siblingPreset))
+    assertFalse("Unshared staging must be deleted on discard", stage.exists())
+  }
+
   companion object {
     private fun sha256Hex(bytes: ByteArray): String {
       val md = MessageDigest.getInstance("SHA-256")

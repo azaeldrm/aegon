@@ -917,6 +917,38 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDestroySessi
     }
 }
 
+JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSetDraftModel(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong session_ptr,
+    jstring draft_dir
+) {
+    if (session_ptr == 0) {
+        return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+    }
+    if (draft_dir == nullptr) {
+        const aegon_status_t status = aegon_session_set_draft_model(
+            from_handle<aegon_session_t>(session_ptr),
+            nullptr
+        );
+        return static_cast<jint>(status);
+    }
+
+    std::string dir_str;
+    if (!copy_jstring_utf8(env, draft_dir, dir_str)) {
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+        return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+    }
+
+    const aegon_status_t status = aegon_session_set_draft_model(
+        from_handle<aegon_session_t>(session_ptr),
+        dir_str.empty() ? nullptr : dir_str.c_str()
+    );
+    return static_cast<jint>(status);
+}
+
 JNIEXPORT jintArray JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeTokenize(
     JNIEnv* env,
     jclass /*clazz*/,

@@ -28,6 +28,7 @@ import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.models.DownloadPackPipeline
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.DownloadStart
+import dev.aegon.chat.models.DrafterStorage
 import dev.aegon.chat.models.HttpUrlConnectionFetchClient
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelCatalog
@@ -555,6 +556,7 @@ class AegonChatApp : Application() {
         profile = profile,
         deleteSource = true,
         visionFile = visionFile,
+        useStagedDrafter = origin != TransferOrigin.IMPORT,
       )
     } catch (e: IllegalStateException) {
       Log.w(TAG, "Optimizing has to wait for the app to be open: ${e.message}")
@@ -603,6 +605,7 @@ class AegonChatApp : Application() {
         source?.delete()
         visionSource?.delete()
         if (partial != null) clearCompanionDownloads(partial)
+        if (source != null && source.name != partial) clearCompanionDownloads(source.name)
       }
       _modelManagerState.update {
         it.copy(
@@ -767,6 +770,10 @@ class AegonChatApp : Application() {
           if (!tmp.renameTo(target)) {
             tmp.delete()
             throw IllegalStateException("The model could not be saved on this device.")
+          }
+          // Never leave an old drafter attached to a freshly imported model of the same name.
+          if (!TransferView.needsOptimize(target.name)) {
+            DrafterStorage.deleteDrafterForModel(target)
           }
           tempFile = null
           target
@@ -1040,8 +1047,13 @@ class AegonChatApp : Application() {
           replacedOldActive = true
         }
         withContext(Dispatchers.IO) {
-          if (oldFile.delete() && modelFile.renameTo(oldFile)) {
-            finalFile = oldFile
+          if (oldFile.delete()) {
+            if (modelFile.renameTo(oldFile)) {
+              DrafterStorage.moveDrafterForRenamedModel(fromModelFile = modelFile, toModelFile = oldFile)
+              finalFile = oldFile
+            } else {
+              DrafterStorage.deleteDrafterForModel(oldFile)
+            }
           }
         }
       }

@@ -182,9 +182,11 @@ object PackNaming {
         profile: PackProfile?,
         headroomBytes: Long,
         visionTotalBytes: Long = 0L,
+        drafterTotalBytes: Long = 0L,
     ): Long {
         val visionBytes = visionTotalBytes.coerceAtLeast(0L)
-        val remainingDownload = (ggufTotalBytes + visionBytes - alreadyDownloadedBytes).coerceAtLeast(0L)
+        val drafterBytes = drafterTotalBytes.coerceAtLeast(0L)
+        val remainingDownload = (ggufTotalBytes + visionBytes + drafterBytes - alreadyDownloadedBytes).coerceAtLeast(0L)
         val packOutput = if (profile != null) estimatePackedBytes(ggufTotalBytes, profile) + visionBytes else 0L
         return remainingDownload + packOutput + headroomBytes
     }

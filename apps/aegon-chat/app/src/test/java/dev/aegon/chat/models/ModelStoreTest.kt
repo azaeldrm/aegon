@@ -187,4 +187,70 @@ class ModelStoreTest {
     assertFalse(visionFile.exists())
     assertFalse(visionPart.exists())
   }
+
+  @Test
+  fun deletingAegonRemovesOnlyThatModelsDrafterAndDraftersNeverAppearInListsOrAdoption() {
+    val modelA = File(modelsDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(512)) }
+    val modelB = File(modelsDir, "Qwen3.5-2B-q3_m-2.aegon").apply { writeBytes(ByteArray(512)) }
+
+    val drafterA = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
+    File(drafterA, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
+    File(drafterA, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(128))
+    DrafterStorage.writeCompleteMarker(drafterA)
+
+    val drafterB = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m-2").apply { mkdirs() }
+    File(drafterB, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
+    File(drafterB, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(128))
+    DrafterStorage.writeCompleteMarker(drafterB)
+
+    // Also place a stray .aegon inside .drafters and inside externalDir/.drafters to ensure neither is listed/adopted.
+    File(DrafterStorage.draftersRoot(modelsDir), "sneaky.aegon").writeBytes(ByteArray(64))
+    val extDrafters = File(externalDir, DrafterStorage.DRAFTERS_DIR_NAME).apply { mkdirs() }
+    File(extDrafters, "external.aegon").writeBytes(ByteArray(64))
+
+    val adoption = store.adoptExternalModels()
+    assertTrue("Nothing in .drafters may be adopted", adoption.adoptedFiles.isEmpty())
+    assertEquals(listOf(modelA.name, modelB.name).sorted(), store.listInstalled().map { it.fileName }.sorted())
+
+    // Deleting modelA deletes ONLY drafterA, leaving modelB and drafterB untouched.
+    assertTrue(store.deleteModel(modelA.name))
+    assertFalse(modelA.exists())
+    assertFalse("Deleted model's drafter dir must be removed", drafterA.exists())
+    assertTrue("Sibling model must remain", modelB.exists())
+    assertTrue("Sibling model's drafter dir must remain", drafterB.isDirectory)
+    assertTrue(DrafterStorage.isCompleteDir(drafterB))
+  }
+
+  @Test
+  fun moveDrafterForRenamedModelMovesCompleteDrafterAtomically() {
+    val fromModel = File(modelsDir, "Qwen3.5-2B-q3_m-2.aegon").apply { writeBytes(ByteArray(64)) }
+    val toModel = File(modelsDir, "Qwen3.5-2B-q3_m.aegon")
+
+    val fromDir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m-2").apply { mkdirs() }
+    File(fromDir, DrafterStorage.CONFIG_FILE_NAME).writeText("new-cfg")
+    File(fromDir, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(32) { 7 })
+    DrafterStorage.writeCompleteMarker(fromDir)
+
+    val oldToDir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
+    File(oldToDir, DrafterStorage.CONFIG_FILE_NAME).writeText("old-cfg")
+
+    DrafterStorage.moveDrafterForRenamedModel(fromModel, toModel)
+    assertFalse(fromDir.exists())
+    assertTrue(DrafterStorage.isCompleteDir(oldToDir))
+    assertEquals("new-cfg", File(oldToDir, DrafterStorage.CONFIG_FILE_NAME).readText())
+  }
+
+  @Test
+  fun adoptingExternalAegonDeletesOrphanedDrafterOfSameName() {
+    val staleDrafter = File(DrafterStorage.draftersRoot(modelsDir), "custom-q3_m").apply { mkdirs() }
+    File(staleDrafter, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
+    File(staleDrafter, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(32))
+    DrafterStorage.writeCompleteMarker(staleDrafter)
+
+    val externalAegon = File(externalDir, "custom-q3_m.aegon").apply { writeBytes(ByteArray(256)) }
+    val res = store.adoptExternalModels()
+    assertEquals(1, res.adoptedFiles.size)
+    assertFalse(externalAegon.exists())
+    assertFalse("Orphaned drafter must not attach to newly adopted model", staleDrafter.exists())
+  }
 }

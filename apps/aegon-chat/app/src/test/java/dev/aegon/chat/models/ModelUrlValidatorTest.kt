@@ -90,6 +90,22 @@ class ModelUrlValidatorTest {
       assertTrue("Preset ${preset.id} vision URL must be valid HTTPS", visionValidated is UrlValidationResult.Valid)
       assertTrue("Preset ${preset.id} vision size must be > 0", vision.expectedBytes > 0L)
       assertEquals(64, vision.expectedSha256.length)
+
+      assertNotNull("Preset ${preset.id} must include drafter spec", preset.drafter)
+      val drafter = requireNotNull(preset.drafter)
+      assertEquals(drafter, resolved.drafter)
+      assertNull("Drafter repoBaseUrl must validate", DrafterUrlValidator.validate(drafter.repoBaseUrl))
+      assertNull("Drafter configUrl must validate", DrafterUrlValidator.validate(drafter.configUrl))
+      assertNull("Drafter weightsUrl must validate", DrafterUrlValidator.validate(drafter.weightsUrl))
+      assertTrue("Drafter URL must be pinned to a commit SHA, not main", !drafter.repoBaseUrl.contains("/resolve/main"))
+      assertTrue("Drafter expectedBytes must be > 0", drafter.expectedBytes > 0L)
+      assertEquals(64, drafter.configExpectedSha256.length)
+      assertEquals(64, drafter.weightsExpectedSha256.length)
+      assertEquals(
+        preset.sizeBytes + vision.expectedBytes + drafter.expectedBytes,
+        preset.totalDownloadBytes,
+      )
+      assertEquals(preset.totalDownloadBytes, resolved.totalExpectedBytes)
     }
 
     val visionLocalNames = ModelCatalog.presets.map { it.vision!!.fileName }

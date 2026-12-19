@@ -19,11 +19,11 @@ object DeviceFit {
   const val RUNTIME_OVERHEAD_BYTES = 2_000_000_000L
   const val USABLE_RAM_FRACTION = 0.60
 
-  fun estimatedRuntimeBytes(optimizedBytes: Long): Long =
-    optimizedBytes.coerceAtLeast(0L) + RUNTIME_OVERHEAD_BYTES
+  fun estimatedRuntimeBytes(optimizedBytes: Long, drafterBytes: Long = 0L): Long =
+    optimizedBytes.coerceAtLeast(0L) + drafterBytes.coerceAtLeast(0L) + RUNTIME_OVERHEAD_BYTES
 
-  fun fitsInRam(optimizedBytes: Long, totalRamBytes: Long): Boolean =
-    estimatedRuntimeBytes(optimizedBytes) <= totalRamBytes * USABLE_RAM_FRACTION
+  fun fitsInRam(optimizedBytes: Long, totalRamBytes: Long, drafterBytes: Long = 0L): Boolean =
+    estimatedRuntimeBytes(optimizedBytes, drafterBytes) <= totalRamBytes * USABLE_RAM_FRACTION
 }
 
 data class OptimizedSize(val bytes: Long, val isMeasured: Boolean) {

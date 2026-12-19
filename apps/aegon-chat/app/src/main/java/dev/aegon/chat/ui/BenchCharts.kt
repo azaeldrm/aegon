@@ -395,7 +395,7 @@ internal fun WaitBars(
       Row(
         modifier = Modifier
           .fillMaxWidth()
-          .then(if (canOpen) Modifier.clickable(role = Role.Button) { onOpen?.invoke(row.processor) } else Modifier)
+          .then(if (canOpen) Modifier.clickable(role = Role.Button) { onOpen(row.processor) } else Modifier)
           .clearAndSetSemantics { contentDescription = describe(row) }
           .heightIn(min = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),

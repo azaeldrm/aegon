@@ -123,6 +123,17 @@ object AegonNative {
     @JvmStatic
     external fun nativeDestroySession(sessionPtr: Long)
 
+    /**
+     * Attaches a draft model directory to [sessionPtr] via `aegon_session_set_draft_model`.
+     * Must be called before prefill or after [nativeResetSession].
+     * Returns the native `aegon_status_t` code (e.g. [STATUS_OK]) without throwing.
+     */
+    @JvmStatic
+    external fun nativeSetDraftModel(
+        sessionPtr: Long,
+        draftDir: String,
+    ): Int
+
     @JvmStatic
     external fun nativeTokenize(
         modelPtr: Long,

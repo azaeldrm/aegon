@@ -52,4 +52,20 @@ class DeviceFitTest {
     assertEquals("0.91 GB", OptimizedSizes.of(ModelCatalog.QWEN_35_2B, PackProfile.Q3_M).label)
     assertTrue(OptimizedSizes.of(ModelCatalog.QWEN_35_4B, PackProfile.Q4).label.startsWith("~"))
   }
+
+  @Test
+  fun runtimeEstimateIncludesDrafterBytesWhenProvided() {
+    val qwen2b = ModelCatalog.QWEN_35_2B
+    val drafterBytes = requireNotNull(qwen2b.drafter).expectedBytes
+    assertEquals(
+      DeviceFit.estimatedRuntimeBytes(size(qwen2b)) + drafterBytes,
+      DeviceFit.estimatedRuntimeBytes(size(qwen2b), drafterBytes),
+    )
+    ModelCatalog.presets.forEach { preset ->
+      assertTrue(
+        preset.displayName,
+        DeviceFit.fitsInRam(size(preset), ram12, preset.drafter?.expectedBytes ?: 0L),
+      )
+    }
+  }
 }

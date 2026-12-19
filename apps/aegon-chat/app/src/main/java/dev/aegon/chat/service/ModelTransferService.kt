@@ -22,6 +22,8 @@ import dev.aegon.chat.engine.PackProgress
 import dev.aegon.chat.models.DownloadPhase
 import dev.aegon.chat.models.DownloadProgress
 import dev.aegon.chat.models.DownloadSpec
+import dev.aegon.chat.models.DrafterFormat
+import dev.aegon.chat.models.DrafterSpec
 import dev.aegon.chat.models.PipelineControl
 import dev.aegon.chat.models.PipelineProgress
 import dev.aegon.chat.models.PipelineResult
@@ -115,6 +117,47 @@ class ModelTransferService : Service() {
           null
         }
 
+        val drafterId = intent.getStringExtra(EXTRA_DRAFTER_ID)?.takeIf { it.isNotBlank() }
+        val drafterFormat = intent.getStringExtra(EXTRA_DRAFTER_FORMAT)?.let { name ->
+          DrafterFormat.entries.firstOrNull { it.name == name }
+        }
+        val drafterRepoBaseUrl = intent.getStringExtra(EXTRA_DRAFTER_REPO_BASE_URL)?.takeIf { it.isNotBlank() }
+        val drafterConfigUrl = intent.getStringExtra(EXTRA_DRAFTER_CONFIG_URL)?.takeIf { it.isNotBlank() }
+        val drafterConfigExpectedBytes = intent.getLongExtra(EXTRA_DRAFTER_CONFIG_EXPECTED_BYTES, -1L).takeIf { it > 0L }
+        val drafterConfigExpectedSha256 = intent.getStringExtra(EXTRA_DRAFTER_CONFIG_EXPECTED_SHA256)?.takeIf { it.isNotBlank() }
+        val drafterWeightsUrl = intent.getStringExtra(EXTRA_DRAFTER_WEIGHTS_URL)?.takeIf { it.isNotBlank() }
+        val drafterWeightsExpectedBytes = intent.getLongExtra(EXTRA_DRAFTER_WEIGHTS_EXPECTED_BYTES, -1L).takeIf { it > 0L }
+        val drafterWeightsExpectedSha256 = intent.getStringExtra(EXTRA_DRAFTER_WEIGHTS_EXPECTED_SHA256)?.takeIf { it.isNotBlank() }
+        val drafterIndexExpectedBytes = intent.getLongExtra(EXTRA_DRAFTER_INDEX_EXPECTED_BYTES, -1L).takeIf { it > 0L }
+        val drafterIndexExpectedSha256 = intent.getStringExtra(EXTRA_DRAFTER_INDEX_EXPECTED_SHA256)?.takeIf { it.isNotBlank() }
+        val drafterSpec = if (
+          drafterId != null &&
+          drafterFormat != null &&
+          drafterRepoBaseUrl != null &&
+          drafterConfigUrl != null &&
+          drafterConfigExpectedBytes != null &&
+          drafterConfigExpectedSha256 != null &&
+          drafterWeightsUrl != null &&
+          drafterWeightsExpectedBytes != null &&
+          drafterWeightsExpectedSha256 != null
+        ) {
+          DrafterSpec(
+            id = drafterId,
+            format = drafterFormat,
+            repoBaseUrl = drafterRepoBaseUrl,
+            configUrl = drafterConfigUrl,
+            configExpectedBytes = drafterConfigExpectedBytes,
+            configExpectedSha256 = drafterConfigExpectedSha256,
+            weightsUrl = drafterWeightsUrl,
+            weightsExpectedBytes = drafterWeightsExpectedBytes,
+            weightsExpectedSha256 = drafterWeightsExpectedSha256,
+            indexExpectedBytes = drafterIndexExpectedBytes,
+            indexExpectedSha256 = drafterIndexExpectedSha256,
+          )
+        } else {
+          null
+        }
+
         if (url.isBlank() || fileName.isBlank()) {
           stopSelf(startId)
           return START_NOT_STICKY
@@ -126,6 +169,7 @@ class ModelTransferService : Service() {
           expectedBytes = expectedBytes,
           expectedSha256 = expectedSha256,
           vision = visionSpec,
+          drafter = drafterSpec,
         )
         val initialProgress = PipelineProgress(
           stage = PipelineStage.DOWNLOADING,
@@ -193,6 +237,7 @@ class ModelTransferService : Service() {
         val visionPath = intent.getStringExtra(EXTRA_VISION_PATH)?.takeIf { it.isNotBlank() }
         val profile = PackProfile.fromTag(intent.getStringExtra(EXTRA_PACK_PROFILE)) ?: PackProfile.DEFAULT
         val deleteSource = intent.getBooleanExtra(EXTRA_DELETE_SOURCE, false)
+        val useStagedDrafter = intent.getBooleanExtra(EXTRA_USE_STAGED_DRAFTER, true)
 
         if (sourcePath.isBlank()) {
           stopSelf(startId)
@@ -230,6 +275,7 @@ class ModelTransferService : Service() {
               profile = profile,
               deleteSourceOnComplete = deleteSource,
               visionGgufFile = visionFile,
+              useStagedDrafter = useStagedDrafter,
               control = control,
               onProgress = { progress ->
                 currentProgress = progress
@@ -398,11 +444,23 @@ class ModelTransferService : Service() {
     const val EXTRA_VISION_FILE_NAME = "extra_vision_file_name"
     const val EXTRA_VISION_EXPECTED_BYTES = "extra_vision_expected_bytes"
     const val EXTRA_VISION_EXPECTED_SHA256 = "extra_vision_expected_sha256"
+    const val EXTRA_DRAFTER_ID = "extra_drafter_id"
+    const val EXTRA_DRAFTER_FORMAT = "extra_drafter_format"
+    const val EXTRA_DRAFTER_REPO_BASE_URL = "extra_drafter_repo_base_url"
+    const val EXTRA_DRAFTER_CONFIG_URL = "extra_drafter_config_url"
+    const val EXTRA_DRAFTER_CONFIG_EXPECTED_BYTES = "extra_drafter_config_expected_bytes"
+    const val EXTRA_DRAFTER_CONFIG_EXPECTED_SHA256 = "extra_drafter_config_expected_sha256"
+    const val EXTRA_DRAFTER_WEIGHTS_URL = "extra_drafter_weights_url"
+    const val EXTRA_DRAFTER_WEIGHTS_EXPECTED_BYTES = "extra_drafter_weights_expected_bytes"
+    const val EXTRA_DRAFTER_WEIGHTS_EXPECTED_SHA256 = "extra_drafter_weights_expected_sha256"
+    const val EXTRA_DRAFTER_INDEX_EXPECTED_BYTES = "extra_drafter_index_expected_bytes"
+    const val EXTRA_DRAFTER_INDEX_EXPECTED_SHA256 = "extra_drafter_index_expected_sha256"
     const val EXTRA_PACK_CHOICE = "extra_pack_choice"
     const val EXTRA_SOURCE_PATH = "extra_source_path"
     const val EXTRA_VISION_PATH = "extra_vision_path"
     const val EXTRA_PACK_PROFILE = "extra_pack_profile"
     const val EXTRA_DELETE_SOURCE = "extra_delete_source"
+    const val EXTRA_USE_STAGED_DRAFTER = "extra_use_staged_drafter"
     const val EXTRA_KEEP_SOURCE_GGUF = "extra_keep_source_gguf"
 
     private const val REQ_OPEN = 1
@@ -429,6 +487,19 @@ class ModelTransferService : Service() {
           putExtra(EXTRA_VISION_EXPECTED_BYTES, vision.expectedBytes)
           putExtra(EXTRA_VISION_EXPECTED_SHA256, vision.expectedSha256)
         }
+        spec.drafter?.let { drafter ->
+          putExtra(EXTRA_DRAFTER_ID, drafter.id)
+          putExtra(EXTRA_DRAFTER_FORMAT, drafter.format.name)
+          putExtra(EXTRA_DRAFTER_REPO_BASE_URL, drafter.repoBaseUrl)
+          putExtra(EXTRA_DRAFTER_CONFIG_URL, drafter.configUrl)
+          putExtra(EXTRA_DRAFTER_CONFIG_EXPECTED_BYTES, drafter.configExpectedBytes)
+          putExtra(EXTRA_DRAFTER_CONFIG_EXPECTED_SHA256, drafter.configExpectedSha256)
+          putExtra(EXTRA_DRAFTER_WEIGHTS_URL, drafter.weightsUrl)
+          putExtra(EXTRA_DRAFTER_WEIGHTS_EXPECTED_BYTES, drafter.weightsExpectedBytes)
+          putExtra(EXTRA_DRAFTER_WEIGHTS_EXPECTED_SHA256, drafter.weightsExpectedSha256)
+          drafter.indexExpectedBytes?.let { putExtra(EXTRA_DRAFTER_INDEX_EXPECTED_BYTES, it) }
+          drafter.indexExpectedSha256?.let { putExtra(EXTRA_DRAFTER_INDEX_EXPECTED_SHA256, it) }
+        }
         putExtra(EXTRA_PACK_CHOICE, packChoice.name)
       }
       ContextCompat.startForegroundService(context, intent)
@@ -440,6 +511,7 @@ class ModelTransferService : Service() {
       profile: PackProfile,
       deleteSource: Boolean,
       visionFile: File? = null,
+      useStagedDrafter: Boolean = true,
     ) {
       val intent = Intent(context, ModelTransferService::class.java).apply {
         action = ACTION_PACK_LOCAL
@@ -447,6 +519,7 @@ class ModelTransferService : Service() {
         visionFile?.let { putExtra(EXTRA_VISION_PATH, it.absolutePath) }
         putExtra(EXTRA_PACK_PROFILE, profile.tag)
         putExtra(EXTRA_DELETE_SOURCE, deleteSource)
+        putExtra(EXTRA_USE_STAGED_DRAFTER, useStagedDrafter)
       }
       ContextCompat.startForegroundService(context, intent)
     }

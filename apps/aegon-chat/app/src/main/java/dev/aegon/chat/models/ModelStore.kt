@@ -145,6 +145,8 @@ class ModelStore(
     for (file in standalone) {
       val target = uniqueTargetFile(file.name)
       if (moveFile(file, target)) {
+        // Never leave an orphaned drafter attached to a freshly adopted model of the same name.
+        DrafterStorage.deleteDrafterForModel(target)
         adopted += target
       } else {
         skipped += file
@@ -210,14 +212,24 @@ class ModelStore(
       File(modelsDir, "${file.name}${ModelDownloader.PART_SUFFIX}").delete()
       File(modelsDir, "${file.name}${ModelDownloader.META_SUFFIX}").delete()
     }
-    if (target.format == ModelFormat.GGUF) {
-      val vision = catalog.firstOrNull {
+    if (target.format == ModelFormat.AEGON) {
+      DrafterStorage.deleteDrafterForModel(target.file)
+    } else if (target.format == ModelFormat.GGUF) {
+      val preset = catalog.firstOrNull {
         it.fileName.equals(target.file.name, ignoreCase = true)
-      }?.vision
-      if (vision != null) {
+      }
+      preset?.vision?.let { vision ->
         File(modelsDir, vision.fileName).delete()
         File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").delete()
         File(modelsDir, "${vision.fileName}${ModelDownloader.META_SUFFIX}").delete()
+      }
+      preset?.drafter?.let { drafter ->
+        DrafterStorage.deleteStagingIfUnshared(
+          modelsDir = modelsDir,
+          drafterId = drafter.id,
+          excludingFileName = target.file.name,
+          catalog = catalog,
+        )
       }
     }
 

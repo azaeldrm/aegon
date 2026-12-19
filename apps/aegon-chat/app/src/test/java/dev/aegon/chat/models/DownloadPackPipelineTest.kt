@@ -911,4 +911,338 @@ class DownloadPackPipelineTest {
     assertFalse(visionGguf.exists())
     assertFalse(mainGguf.exists())
   }
+
+  private fun fakeDrafterSpec(
+    id: String = "test-drafter",
+    configBytes: Long = 1_000L,
+    weightsBytes: Long = 19_000L,
+    format: DrafterFormat = DrafterFormat.GEMMA_ASSISTANT,
+  ): DrafterSpec = DrafterSpec(
+    id = id,
+    format = format,
+    repoBaseUrl = "https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/deadbeef",
+    configUrl = "https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/deadbeef/config.json",
+    configExpectedBytes = configBytes,
+    configExpectedSha256 = "a".repeat(64),
+    weightsUrl = "https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/deadbeef/${format.weightsFileName}",
+    weightsExpectedBytes = weightsBytes,
+    weightsExpectedSha256 = "b".repeat(64),
+  )
+
+  private fun populateCompleteStaging(modelsDir: File, spec: DrafterSpec): File {
+    val stage = DrafterStorage.stagingDir(modelsDir, spec.id).apply { mkdirs() }
+    writeDummyFile(File(stage, DrafterStorage.CONFIG_FILE_NAME), spec.configExpectedBytes.toInt())
+    writeDummyFile(File(stage, spec.weightsFileName), spec.weightsExpectedBytes.toInt())
+    DrafterStorage.writeCompleteMarker(stage)
+    return stage
+  }
+
+  @Test
+  fun drafterFailureIsNonFatalCleansUpStagingKeepsProgressMonotonicAndInstallsModel() = runTest {
+    val modelsDir = tempFolder.newFolder("drafter_nonfatal")
+    val drafter = fakeDrafterSpec(id = "nonfatal-drafter", configBytes = 2_000L, weightsBytes = 18_000L)
+    val visionBytes = ByteArray(40_000) { 1 }
+    val mainBytes = ByteArray(100_000) { 2 }
+    val spec = twoFileSpec(mainBytes, visionBytes).copy(drafter = drafter)
+
+    val warnings = mutableListOf<String>()
+    val failingDrafterRunner = DrafterDownloadRunner { dSpec, _, onProgress ->
+      val stage = DrafterStorage.stagingDir(modelsDir, dSpec.id).apply { mkdirs() }
+      File(stage, "partial.part").writeBytes(ByteArray(5_000))
+      onProgress(DownloadProgress(DownloadPhase.DOWNLOADING, 10_000L, dSpec.expectedBytes, 1_000_000L))
+      DrafterDownloadResult.Failed(DownloadFailureKind.HTTP_ERROR, "HTTP 503")
+    }
+    val fakePacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult {
+        writeDummyFile(outputFile, 70_000)
+        return PackResult.Success(outputFile, outputFile.length())
+      }
+    }
+    val downloader = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = inMemoryHttpClient(mapOf(spec.url to mainBytes, spec.vision!!.url to visionBytes)),
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      progressIntervalNanos = 0L,
+    )
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = downloader,
+      packer = fakePacker,
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      drafterRunner = failingDrafterRunner,
+      warnLog = { warnings += it },
+    )
+
+    val downloadDone = mutableListOf<Long>()
+    val downloadFractions = mutableListOf<Float>()
+    val res = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q3_M) { p ->
+      p.downloadProgress?.let { dp ->
+        downloadDone += dp.bytesDone
+        dp.fraction?.let { downloadFractions += it }
+      }
+    }
+
+    assertTrue("Expected Installed despite drafter failure, got $res", res is PipelineResult.Installed)
+    val installed = res as PipelineResult.Installed
+    assertTrue(installed.modelFile.isFile)
+    assertEquals(1, warnings.size)
+    assertFalse("Failed drafter staging must be cleaned up", DrafterStorage.stagingDir(modelsDir, drafter.id).exists())
+    assertNull("No drafter dir should be installed on failure", DrafterStorage.resolveCompleteDrafterDir(installed.modelFile))
+
+    // Progress must NEVER go backwards even when drafter fails halfway through.
+    for (i in 1 until downloadDone.size) {
+      assertTrue(
+        "bytesDone went backwards at $i: ${downloadDone[i - 1]} -> ${downloadDone[i]}",
+        downloadDone[i] >= downloadDone[i - 1],
+      )
+    }
+    for (i in 1 until downloadFractions.size) {
+      assertTrue(
+        "fraction went backwards at $i: ${downloadFractions[i - 1]} -> ${downloadFractions[i]}",
+        downloadFractions[i] >= downloadFractions[i - 1],
+      )
+    }
+    assertEquals(160_000L, downloadDone.last())
+  }
+
+  @Test
+  fun stagedDrafterSurvivesFailedPackingAndIsPromotedOnRetryIncludingRenamedDashTwoOutput() = runTest {
+    val modelsDir = tempFolder.newFolder("drafter_retry_dash2")
+    val drafter = fakeDrafterSpec(id = "qwen-retry-drafter", configBytes = 1_000L, weightsBytes = 9_000L)
+    val mainBytes = ByteArray(50_000) { 3 }
+    val testPreset = ModelCatalog.QWEN_35_2B.copy(
+      sizeBytes = mainBytes.size.toLong(),
+      sha256 = sha256Hex(mainBytes),
+      vision = null,
+      drafter = drafter,
+    )
+    val spec = testPreset.toDownloadSpec()
+
+    // Pre-existing installed model + its own drafter so uniqueOutputFile picks `-2`.
+    val existingAegon = writeDummyFile(File(modelsDir, "Qwen3.5-2B-q3_m.aegon"), 10_000)
+    val existingDrafterDir = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
+    File(existingDrafterDir, DrafterStorage.CONFIG_FILE_NAME).writeText("existing")
+    File(existingDrafterDir, DrafterStorage.GEMMA_WEIGHTS_FILE_NAME).writeBytes(ByteArray(16) { 9 })
+    DrafterStorage.writeCompleteMarker(existingDrafterDir)
+
+    val okDrafterRunner = DrafterDownloadRunner { dSpec, _, onProgress ->
+      val stage = populateCompleteStaging(modelsDir, dSpec)
+      onProgress(DownloadProgress(DownloadPhase.DOWNLOADING, dSpec.expectedBytes, dSpec.expectedBytes, 1_000_000L))
+      DrafterDownloadResult.Success(stage, dSpec.expectedBytes)
+    }
+    val failingPacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult = PackResult.Failed("transient OOM")
+    }
+    val downloader = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = inMemoryHttpClient(mapOf(spec.url to mainBytes)),
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      progressIntervalNanos = 0L,
+    )
+    val pipeline1 = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = downloader,
+      packer = failingPacker,
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      catalog = listOf(testPreset),
+      drafterRunner = okDrafterRunner,
+    )
+
+    val failRes = pipeline1.runDownloadAndPack(spec, DownloadPackChoice.Q3_M)
+    assertTrue("Expected Failed at PACKING, got $failRes", failRes is PipelineResult.Failed)
+    val keptSource = requireNotNull((failRes as PipelineResult.Failed).keptSourceFile)
+    val stageDir = DrafterStorage.stagingDir(modelsDir, drafter.id)
+    assertTrue("Staged drafter must survive failed packing", DrafterStorage.isCompleteStagingDir(stageDir, drafter))
+
+    // Simulate app restart: construct a brand-new pipeline and call runPackOnly without passing spec/drafterSpec!
+    val succeedingPacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult {
+        writeDummyFile(outputFile, 30_000)
+        return PackResult.Success(outputFile, outputFile.length())
+      }
+    }
+    val restartedPipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloadRunner = ModelDownloadRunner { _, _, _ -> error("must not re-download") },
+      packer = succeedingPacker,
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      catalog = listOf(testPreset),
+    )
+
+    val retryRes = restartedPipeline.runPackOnly(
+      sourceGgufFile = keptSource,
+      profile = PackProfile.Q3_M,
+      deleteSourceOnComplete = true,
+    )
+    assertTrue("Expected Installed on retry, got $retryRes", retryRes is PipelineResult.Installed)
+    val installed = retryRes as PipelineResult.Installed
+    assertEquals("Qwen3.5-2B-q3_m-2.aegon", installed.modelFile.name)
+
+    val promotedDir = DrafterStorage.resolveCompleteDrafterDir(installed.modelFile)
+    assertNotNull("Promoted drafter must exist for -2 renamed output", promotedDir)
+    assertEquals("Qwen3.5-2B-q3_m-2", promotedDir!!.name)
+    assertFalse("Staging should be moved away after promote", stageDir.exists())
+    // Original model's drafter must remain intact.
+    assertTrue(existingAegon.isFile)
+    assertEquals("existing", File(existingDrafterDir, DrafterStorage.CONFIG_FILE_NAME).readText())
+  }
+
+  @Test
+  fun keepRawSkipsDrafterAndSharedStagingSurvivesCancelOfOneModel() = runTest {
+    val modelsDir = tempFolder.newFolder("drafter_raw_and_shared")
+    val sharedDrafter = fakeDrafterSpec(id = "shared-drafter", configBytes = 1_000L, weightsBytes = 9_000L)
+    val mainBytes = ByteArray(40_000) { 4 }
+
+    var drafterCalled = false
+    val spyDrafterRunner = DrafterDownloadRunner { dSpec, _, _ ->
+      drafterCalled = true
+      DrafterDownloadResult.Success(populateCompleteStaging(modelsDir, dSpec), dSpec.expectedBytes)
+    }
+    val presetA = ModelCatalog.QWEN_35_2B.copy(
+      fileName = "model-a-Q4_K_M.gguf",
+      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/model-a-Q4_K_M.gguf",
+      sizeBytes = mainBytes.size.toLong(),
+      sha256 = sha256Hex(mainBytes),
+      vision = null,
+      drafter = sharedDrafter,
+    )
+    val presetB = ModelCatalog.QWEN_35_2B.copy(
+      id = "model-b",
+      fileName = "model-b-Q4_K_M.gguf",
+      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/model-b-Q4_K_M.gguf",
+      sizeBytes = mainBytes.size.toLong(),
+      sha256 = sha256Hex(mainBytes),
+      vision = null,
+      drafter = sharedDrafter,
+    )
+
+    // 1) KEEP_RAW must NOT fetch drafter.
+    val pipelineRaw = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = ModelDownloader(
+        modelsDir = modelsDir,
+        httpClient = inMemoryHttpClient(mapOf(presetA.url to mainBytes)),
+        freeSpaceProvider = { 50_000_000L },
+        headroomBytes = 1_000L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = error("should not pack")
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      catalog = listOf(presetA, presetB),
+      drafterRunner = spyDrafterRunner,
+    )
+    val rawRes = pipelineRaw.runDownloadAndPack(presetA.toDownloadSpec(), DownloadPackChoice.KEEP_RAW)
+    assertTrue(rawRes is PipelineResult.Installed)
+    assertFalse("Drafter must NOT be fetched for KEEP_RAW", drafterCalled)
+
+    // 2) Shared staging: presetA's source gguf is on disk and shares staging with presetB.
+    // Cancelling presetB must NOT delete the shared staging directory.
+    val stage = populateCompleteStaging(modelsDir, sharedDrafter)
+    val control = PipelineControl()
+    val cancelPipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloadRunner = ModelDownloadRunner { _, dlControl, _ ->
+        control.cancel()
+        assertTrue(dlControl.isCancelled)
+        DownloadResult.Cancelled
+      },
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = error("should not pack")
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      catalog = listOf(presetA, presetB),
+      drafterRunner = spyDrafterRunner,
+    )
+    val cancelRes = cancelPipeline.runDownloadAndPack(presetB.toDownloadSpec(), DownloadPackChoice.Q3_M, control)
+    assertTrue(cancelRes is PipelineResult.Cancelled)
+    assertTrue("Shared staging must survive while presetA still needs it", DrafterStorage.isCompleteStagingDir(stage, sharedDrafter))
+  }
+
+  @Test
+  fun packWithoutDrafterRemovesOrphanedDrafterOfSameStem() = runTest {
+    val modelsDir = tempFolder.newFolder("orphan_drafter_pack")
+    val sourceGguf = writeDummyFile(File(modelsDir, "Qwen3.5-2B-Q4_K_M.gguf"), 10_000)
+
+    // Pre-existing orphaned drafter directory matching the output stem Qwen3.5-2B-q3_m
+    val orphanDrafter = File(DrafterStorage.draftersRoot(modelsDir), "Qwen3.5-2B-q3_m").apply { mkdirs() }
+    File(orphanDrafter, DrafterStorage.CONFIG_FILE_NAME).writeText("{}")
+    File(orphanDrafter, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).writeBytes(ByteArray(32))
+    DrafterStorage.writeCompleteMarker(orphanDrafter)
+
+    // Also place a staged drafter and verify useStagedDrafter = false (imported file) ignores it AND removes orphan.
+    val preset = ModelCatalog.QWEN_35_2B
+    populateCompleteStaging(modelsDir, requireNotNull(preset.drafter))
+
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloadRunner = ModelDownloadRunner { _, _, _ -> DownloadResult.Cancelled },
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult {
+          writeDummyFile(outputFile, 7_000)
+          return PackResult.Success(outputFile, outputFile.length())
+        }
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 500L,
+    )
+
+    val res = pipeline.runPackOnly(
+      sourceGgufFile = sourceGguf,
+      profile = PackProfile.Q3_M,
+      deleteSourceOnComplete = true,
+      useStagedDrafter = false,
+    )
+    assertTrue(res is PipelineResult.Installed)
+    assertFalse("Orphaned drafter must be removed when packing without drafter", orphanDrafter.exists())
+  }
 }

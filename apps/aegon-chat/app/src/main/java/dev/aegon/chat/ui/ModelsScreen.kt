@@ -594,7 +594,7 @@ private fun browseEntries(device: DeviceProfile, profile: PackProfile): List<Bro
           else -> preset.displayName
         },
         sizeLabel = size.label,
-        fits = DeviceFit.fitsInRam(size.bytes, device.totalRamBytes),
+        fits = DeviceFit.fitsInRam(size.bytes, device.totalRamBytes, drafterBytes = preset.drafter?.expectedBytes ?: 0L),
       )
     }
 
