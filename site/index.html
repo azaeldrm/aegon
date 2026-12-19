@@ -184,12 +184,30 @@
 
   <section id="app">
     <div class="col">
-      <div class="intro">
-        <h2>Measure your own phone</h2>
+      <div class="card wide ticks">
+        <div class="t"><span class="wm"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</span><span>release <span data-release="version">0.1.0</span></span></div>
+        <div class="v">on-device decode</div>
+        <div class="n"><b>30.47</b><span>tok/s<br>Qwen3.5-2B</span></div>
+        <div class="s"><span>Hexagon NPU · udma</span><span>Snapdragon 8 Gen 3</span></div>
+      </div>
+      <div class="about">
         <div>
-          <p class="lede">Aegon Chat runs the same engine on your phone and reports the speed of every answer, so you can compare models and processors on your own hardware.</p>
-          <p class="muted">For a fair comparison, use the same prompt in a new chat each time and let the phone cool down between runs. There is no account and no server: what you type and what it answers stay on the device.</p>
+          <h2>Aegon Chat</h2>
+          <p class="lede">A chat app whose model lives on your phone. There is no account and no server. The app goes online only to download a model; what you type and what it answers stay on the device.</p>
+          <p class="muted">It runs the same engine as the charts above and reports the speed of every answer, so it is also how you test your own phone.</p>
+          <a class="btn p" data-release-link href="downloads/aegon-chat-0.1.0.apk" download><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-download"/></svg>Download for Android</a>
+          <p class="note">The file is an APK, so Android asks you to allow the install. Models download separately, from inside the app.</p>
         </div>
+        <dl class="facts">
+            <div><dt>Version</dt><dd data-release="version">0.1.0</dd></div>
+            <div><dt>Size</dt><dd><span data-release="size">7.6 MB</span> (<span data-release="bytes">7,606,310</span> bytes)</dd></div>
+            <div><dt>Needs</dt><dd>Android 12 or later, 64-bit Arm (arm64)</dd></div>
+            <div><dt>SHA-256</dt><dd class="sha" data-release="sha256">0745c2e59115c2c0378197128cf14598b047b20cb1f0f07634403574423f3e88</dd></div>
+        </dl>
+      </div>
+      <div class="sub">
+        <h3>Measure your own phone</h3>
+        <p class="muted">Compare models and processors on your own hardware. For a fair comparison, use the same prompt in a new chat each time and let the phone cool down between runs.</p>
       </div>
       <ol class="shots">
         <li>
@@ -338,32 +356,6 @@ int main(void) {
     return ok ? 0 : 1;
 }</code></pre><button class="copy" type="button"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-copy"/></svg><span aria-live="polite">Copy</span></button></div>
           </div>
-      </div>
-    </div>
-  </section>
-
-  <section id="download">
-    <div class="col">
-      <h2>Get Aegon Chat</h2>
-      <div class="rel">
-        <div>
-          <div class="card ticks">
-            <div class="t"><span class="wm"><svg viewBox="0 0 100 100" aria-hidden="true"><use href="#mark-s"/></svg>AEGON</span><span>release <span data-release="version">0.1.0</span></span></div>
-            <div class="v">on-device decode</div>
-            <div class="n"><b>30.47</b><span>tok/s<br>Qwen3.5-2B</span></div>
-            <div class="s"><span>Hexagon NPU · udma</span><span>Snapdragon 8 Gen 3</span></div>
-          </div>
-        </div>
-        <div>
-          <dl class="facts">
-            <div><dt>Version</dt><dd data-release="version">0.1.0</dd></div>
-            <div><dt>Size</dt><dd><span data-release="size">7.6 MB</span> (<span data-release="bytes">7,606,310</span> bytes)</dd></div>
-            <div><dt>Needs</dt><dd>Android 12 or later, 64-bit Arm (arm64)</dd></div>
-            <div><dt>SHA-256</dt><dd class="sha" data-release="sha256">0745c2e59115c2c0378197128cf14598b047b20cb1f0f07634403574423f3e88</dd></div>
-          </dl>
-          <a class="btn p" data-release-link href="downloads/aegon-chat-0.1.0.apk" download><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-download"/></svg>Download for Android</a>
-          <p class="note">The file is an APK, so Android asks you to allow the install. Models download separately, from inside the app. All speeds on this page are from an S24 Ultra; other phones will differ.</p>
-        </div>
       </div>
     </div>
   </section>
