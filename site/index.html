@@ -22,6 +22,7 @@
 <link rel="preload" href="assets/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="css/site.css">
 <script src="js/site.js" defer></script>
+<script src="js/ripple.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -163,13 +164,13 @@
         <li><div class="st live">Writes the answer<b>NPU 23.3 tok/s</b></div></li>
       </ol>
       <p class="note">Hybrid with Gemma 4 E2B.</p>
-      <dl class="rows">
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg>Hexagon NPU</dt><dd>The AI processor in Snapdragon chips. Its user DMA engine copies model weights from main memory straight into the NPU’s fast on-chip memory, while the NPU works on the previous block.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models tested so far, it reads a long prompt faster than the NPU does.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg>Hybrid</dt><dd>Uses each for what it does best: the GPU reads, the NPU writes. It takes longer to load and needs more memory, because both hold the model.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg>CPU fallback</dt><dd>The default setting, Auto, tries the NPU first, then the GPU, then the CPU. The CPU is the slowest of the three.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg>Speculative decoding</dt><dd>On by default. It guesses the next few words, from the conversation or a small helper model, and keeps only the ones that check out. When the guesses keep missing, it stops for a while.</dd></div>
-      </dl>
+      <ul class="five">
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg><h3>Hexagon NPU</h3><p>The phone’s AI processor. Needs the least memory.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg><h3>Adreno GPU</h3><p>The graphics chip. Reads long prompts quickly.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg><h3>Hybrid</h3><p>Both together: the GPU reads, the NPU writes.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg><h3>CPU fallback</h3><p>Takes over when neither of them can run.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg><h3>Speculative decoding</h3><p>Guesses a few words ahead, keeps the right ones.</p></li>
+      </ul>
     </div>
   </section>
 

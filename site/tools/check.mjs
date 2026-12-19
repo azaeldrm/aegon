@@ -170,6 +170,26 @@ cases.push(["charts match benchmarks.json", async () => {
   return run.status === 0 ? [] : [run.stderr.trim()];
 }]);
 
+for (const [width, height] of [[390, 844], [1440, 900]]) for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`ripple ${width}x${height}, motion ${reducedMotion}`, async () => {
+  const { context, page, bad } = await open({ theme: "dark", viewport: { width, height }, reducedMotion });
+  const lit = () => page.evaluate(() => document.querySelector(".ripple")?.toDataURL() ?? null);
+  await page.waitForTimeout(1200);
+  const first = await lit();
+  await page.waitForTimeout(500);
+  const second = await lit();
+  if (reducedMotion === "reduce") { if (first !== null) bad.push("the ripple runs with reduced motion"); }
+  else {
+    if (!first || first === second) bad.push("the ripple does not move");
+    await page.locator("#developers").scrollIntoViewIfNeeded();
+    await page.waitForTimeout(900);
+    const away = await lit();
+    await page.waitForTimeout(300);
+    if (away !== await lit()) bad.push("the ripple keeps drawing off screen");
+  }
+  await context.close();
+  return bad;
+}]);
+
 cases.push(["theme toggle", async () => {
   const { context, page, bad } = await open({ colorScheme: "light" });
   if (await bg(page) !== DARK) bad.push("does not start dark when the system is light");
