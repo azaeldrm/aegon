@@ -1383,6 +1383,20 @@ impl VkContext {
         let get_qf_props: PfnGetPhysicalDeviceQueueFamilyProperties = unsafe { load_vk_proc(get_proc, instance, "vkGetPhysicalDeviceQueueFamilyProperties")? };
         let create_device: PfnCreateDevice = unsafe { load_vk_proc(get_proc, instance, "vkCreateDevice")? };
 
+        // Desktop NVIDIA drivers disappear from the device list after about 10 create/destroy
+        // cycles in one process, so one idle instance is kept open to keep the driver loaded.
+        #[cfg(not(target_os = "android"))]
+        {
+            static KEEP_DRIVER_LOADED: std::sync::Once = std::sync::Once::new();
+            KEEP_DRIVER_LOADED.call_once(|| {
+                let mut idle: VkInstance = ptr::null_mut();
+                if unsafe { create_instance(&ici, ptr::null(), &mut idle) } == VK_SUCCESS {
+                    let mut n = 0u32;
+                    unsafe { enum_phys(idle, &mut n, ptr::null_mut()) };
+                }
+            });
+        }
+
         let mut dev_cnt = 0u32;
         unsafe { enum_phys(instance, &mut dev_cnt, ptr::null_mut()) };
         if dev_cnt == 0 {
