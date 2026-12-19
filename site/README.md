@@ -26,7 +26,14 @@ Needs Playwright and Chrome; set `PLAYWRIGHT` and `CHROME` if they are not in th
 
 ## Publish
 
-Upload the whole `site/` folder, **including `downloads/*.apk`**. A publish made from a git checkout alone has no APK, so the download button would lead nowhere: run `release.mjs` first. `.nojekyll` is there for GitHub Pages.
+The site is not published yet. `.github/workflows/site.yml` puts it on GitHub Pages. It only runs when started by hand, and is skipped while the repository is private. The page says the source is on GitHub, so publish it together with the source.
+
+1. Make the repository public, with this folder, `LICENSE` and the workflow on its default branch.
+2. In Settings → Pages, set Source to **GitHub Actions**.
+3. Push a version tag such as `v0.1.0`. `release-apk.yml` builds the APK and attaches it to the release.
+4. In Actions → **Publish website**, choose Run workflow and enter that tag.
+
+The workflow downloads the APK from the release, writes its version, size and SHA-256 into the page, and points the source link at the repository. The result is at `https://<owner>.github.io/<repository>/`. Repeat steps 3 and 4 for each new version.
 
 ## Content rules
 

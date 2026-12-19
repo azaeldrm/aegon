@@ -149,7 +149,10 @@ for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${bas
   const { context, page, bad } = await open({ url: base });
   await settle(page);
   const links = await page.evaluate(() => [...document.querySelectorAll("a[href]")].map((a) => ({ raw: a.getAttribute("href"), full: a.href })));
-  for (const { raw, full } of links) {
+  // The source link is the only one allowed to leave the site. It is not fetched: the repository may still be private.
+  const source = "https://github.com/azaeldrm/aegon";
+  const own = links.filter((l) => l.raw !== source);
+  for (const { raw, full } of own) {
     if (!full.startsWith(origin + base)) bad.push(`link leaves ${base}: ${raw}`);
     if (raw.startsWith("#") && !await page.locator(`[id="${raw.slice(1)}"]`).count()) bad.push(`no target for ${raw}`);
     if (!raw.startsWith("#") && (await context.request.get(full)).status() !== 200) bad.push(`dead link ${raw}`);
