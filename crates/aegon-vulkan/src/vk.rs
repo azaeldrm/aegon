@@ -5069,6 +5069,117 @@ impl VkContext {
         self.submit_async()?;
         self.wait_fence()
     }
+
+    /// Compile a SPIR-V compute shader into a standalone pipeline with `num_bindings` storage
+    /// buffers and `push_bytes` of push constants. Caller destroys it via `destroy_compute_pipeline`.
+    pub fn create_compute_pipeline(
+        &self,
+        spv: &[u8],
+        num_bindings: u32,
+        push_bytes: u32,
+    ) -> Result<VkPipelineObj, String> {
+        if spv.len() % 4 != 0 {
+            return Err(format!("SPIR-V byte length {} is not a multiple of 4", spv.len()));
+        }
+        let words: Vec<u32> = spv
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let smci = VkShaderModuleCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: spv.len(),
+            p_code: words.as_ptr(),
+        };
+        let mut sm: VkShaderModule = 0;
+        let rc = unsafe { (self.create_shader)(self.device, &smci, ptr::null(), &mut sm) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkCreateShaderModule failed: {rc}"));
+        }
+        let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
+            .map(|b| VkDescriptorSetLayoutBinding {
+                binding: b,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 1,
+                stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                p_immutable_samplers: ptr::null(),
+            })
+            .collect();
+        let dslci = VkDescriptorSetLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            binding_count: num_bindings,
+            p_bindings: bindings.as_ptr(),
+        };
+        let mut dsl: VkDescriptorSetLayout = 0;
+        let rc = unsafe { (self.create_dsl)(self.device, &dslci, ptr::null(), &mut dsl) };
+        if rc != VK_SUCCESS {
+            unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+            return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
+        }
+        let pcr = VkPushConstantRange {
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            offset: 0,
+            size: push_bytes,
+        };
+        let plci = VkPipelineLayoutCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            set_layout_count: 1,
+            p_set_layouts: &dsl,
+            push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
+            p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
+        };
+        let mut layout: VkPipelineLayout = 0;
+        let rc = unsafe { (self.create_pipe_layout)(self.device, &plci, ptr::null(), &mut layout) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.destroy_dsl)(self.device, dsl, ptr::null());
+                (self.destroy_shader)(self.device, sm, ptr::null());
+            }
+            return Err(format!("vkCreatePipelineLayout failed: {rc}"));
+        }
+        let entry = CString::new("main").unwrap();
+        let cpci = VkComputePipelineCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                module: sm,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = 0;
+        let rc = unsafe { (self.create_compute_pipes)(self.device, 0, 1, &cpci, ptr::null(), &mut pipeline) };
+        unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.destroy_pipe_layout)(self.device, layout, ptr::null());
+                (self.destroy_dsl)(self.device, dsl, ptr::null());
+            }
+            return Err(format!("vkCreateComputePipelines failed: {rc}"));
+        }
+        Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings })
+    }
+
+    pub fn destroy_compute_pipeline(&self, pipe: VkPipelineObj) {
+        unsafe {
+            (self.destroy_pipeline)(self.device, pipe.pipeline, ptr::null());
+            (self.destroy_pipe_layout)(self.device, pipe.layout, ptr::null());
+            (self.destroy_dsl)(self.device, pipe.dsl, ptr::null());
+        }
+    }
 }
 
 /// Host staging being allocated on a helper thread while the GPU runs a prefill.
@@ -7992,5 +8103,177 @@ mod tests {
             "Vulkan KV Vhf export/import bit-exact PASS (host_cached={cached}, host_coherent={coherent}, all edge groups + {} shape/wrap cases)",
             cases.len()
         );
+    }
+
+    #[test]
+    fn test_qknorm_rope_mrope_matches_cpu() {
+        let vk = match VkContext::new() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[test_qknorm_rope_mrope_matches_cpu] skipping: {e}");
+                return;
+            }
+        };
+        let n_heads = 4u32;
+        let n_kv = 2u32;
+        let hd = 256u32;
+        let rotary_dim = 64u32;
+        let sections = [11usize, 11, 10];
+        let rope_theta = 10_000_000.0f32;
+        let eps = 1e-6f32;
+        let q_dim = (n_heads * hd) as usize;
+        let kv_dim = (n_kv * hd) as usize;
+        let ropes: &[[u32; 3]] = &[
+            [3, 3, 3],
+            [4, 4, 4],
+            [4, 4, 5],
+            [4, 5, 4],
+            [4, 5, 6],
+            [7, 7, 7],
+        ];
+        let batch = ropes.len();
+
+        let q_in_off = 0u32;
+        let k_in_off = (batch * q_dim) as u32;
+        let v_in_off = k_in_off + (batch * kv_dim) as u32;
+        let rope_off = v_in_off + (batch * kv_dim) as u32;
+        let in_len = rope_off as usize + 2 + 3 * batch;
+
+        let in_buf = vk.alloc_buffer(in_len * 4, true).unwrap();
+        let param_buf = vk.alloc_buffer(hd as usize * 2 * 4, true).unwrap();
+        let out_q8 = vk.alloc_buffer((batch * q_dim) * 4, true).unwrap();
+        let out_f32 = vk.alloc_buffer(q_dim * 4, true).unwrap();
+        let kv_cap = batch as u32;
+        let q8_w = batch * (kv_dim / 4);
+        let sc_w = batch * (kv_dim / 64);
+        let kv_q8 = vk.alloc_buffer(2 * (q8_w + sc_w) * 4, true).unwrap();
+        let kv_f32 = vk.alloc_buffer(2 * kv_dim * 4, true).unwrap();
+
+        let mut host_in = vec![0.0f32; in_len];
+        for i in 0..rope_off as usize {
+            host_in[i] = (((i * 37 + 13) % 199) as f32 - 99.0) * 0.02;
+        }
+        host_in[rope_off as usize] = (3 * sections[1]) as f32;
+        host_in[rope_off as usize + 1] = (3 * sections[2]) as f32;
+        for (t, r) in ropes.iter().enumerate() {
+            host_in[rope_off as usize + 2 + t * 3] = r[0] as f32;
+            host_in[rope_off as usize + 2 + t * 3 + 1] = r[1] as f32;
+            host_in[rope_off as usize + 2 + t * 3 + 2] = r[2] as f32;
+        }
+        let mut norms = vec![0.0f32; hd as usize * 2];
+        for (i, v) in norms.iter_mut().enumerate() {
+            *v = 0.7 + ((i * 19) % 41) as f32 * 0.015;
+        }
+        unsafe {
+            ptr::copy_nonoverlapping(host_in.as_ptr() as *const u8, in_buf.mapped, in_len * 4);
+            ptr::copy_nonoverlapping(norms.as_ptr() as *const u8, param_buf.mapped, norms.len() * 4);
+        }
+
+        // Dispatch batched vk_qknorm_rope_q8 with M-RoPE table
+        vk.begin_batch().unwrap();
+        vk.dispatch(
+            &vk.p_qknorm_rope_q8,
+            &[&in_buf, &param_buf, &out_q8, &kv_q8],
+            &crate::ops::QkNormRopeQ8Push {
+                n_heads, n_kv, hd,
+                rope_angles: rotary_dim / 2, rope_pair_stride: rotary_dim / 2, rope_denom: rotary_dim,
+                q_in_off, k_in_off, v_in_off,
+                q_out_off: 0, gate_out_off: u32::MAX,
+                q_norm_off: 0, k_norm_off: hd,
+                kv_k_q8_off: 0, kv_k_sc_off: q8_w as u32,
+                kv_v_q8_off: (q8_w + sc_w) as u32, kv_v_sc_off: (2 * q8_w + sc_w) as u32,
+                kv_slot: 0, kv_stride: kv_dim as u32,
+                pos: rope_off | 0x8000_0000,
+                rope_theta, eps, norm_v: 0,
+            },
+            n_heads + n_kv, kv_cap, 1,
+        ).unwrap();
+        vk.submit_and_wait().unwrap();
+
+        let got_q_batch = unsafe { std::slice::from_raw_parts(out_q8.mapped as *const f32, batch * q_dim) };
+
+        // Also test single-token vk_qknorm_rope on token 4 ([4, 5, 6])
+        let tok4_rope_off = rope_off;
+        host_in[tok4_rope_off as usize + 2] = ropes[4][0] as f32;
+        host_in[tok4_rope_off as usize + 3] = ropes[4][1] as f32;
+        host_in[tok4_rope_off as usize + 4] = ropes[4][2] as f32;
+        unsafe {
+            ptr::copy_nonoverlapping(host_in.as_ptr() as *const u8, in_buf.mapped, in_len * 4);
+        }
+        vk.begin_batch().unwrap();
+        vk.dispatch(
+            &vk.p_qknorm_rope,
+            &[&in_buf, &param_buf, &out_f32, &kv_f32],
+            &crate::ops::QkNormRopePush {
+                n_heads, n_kv, hd,
+                rope_angles: rotary_dim / 2, rope_pair_stride: rotary_dim / 2, rope_denom: rotary_dim,
+                q_in_off: q_in_off + 4 * q_dim as u32,
+                k_in_off: k_in_off + 4 * kv_dim as u32,
+                v_in_off: v_in_off + 4 * kv_dim as u32,
+                q_out_off: 0, gate_out_off: u32::MAX,
+                q_norm_off: 0, k_norm_off: hd,
+                kv_k_off: 0, kv_v_off: kv_dim as u32,
+                kv_slot: 0, kv_stride: kv_dim as u32,
+                pos: tok4_rope_off | 0x8000_0000,
+                rope_theta, eps, norm_v: 0,
+            },
+            n_heads + n_kv, 1, 1,
+        ).unwrap();
+        vk.submit_and_wait().unwrap();
+
+        let got_q_f32 = unsafe { std::slice::from_raw_parts(out_f32.mapped as *const f32, q_dim) };
+        let got_k_f32 = unsafe { std::slice::from_raw_parts(kv_f32.mapped as *const f32, kv_dim) };
+
+        let ref_mrope = |src: &[f32], norm: &[f32], rope: [u32; 3]| -> Vec<f32> {
+            let hd_u = hd as usize;
+            let ss: f32 = src.iter().map(|&x| x * x).sum();
+            let inv = 1.0 / (ss / hd_u as f32 + eps).sqrt();
+            let mut v: Vec<f32> = src.iter().zip(norm.iter()).map(|(&x, &w)| x * inv * w).collect();
+            let half = (rotary_dim / 2) as usize;
+            for i in 0..half {
+                let inv_f = 1.0 / rope_theta.powf((2 * i) as f32 / rotary_dim as f32);
+                let p = rope[aegon_core::vision::mrope_axis(i, sections)] as f32;
+                let ang = p * inv_f;
+                let (c, s) = (ang.cos(), ang.sin());
+                let (x0, x1) = (v[i], v[i + half]);
+                v[i] = x0 * c - x1 * s;
+                v[i + half] = x1 * c + x0 * s;
+            }
+            v
+        };
+
+        let mut max_err = 0.0f32;
+        for (t, &rp) in ropes.iter().enumerate() {
+            for h in 0..n_heads as usize {
+                let src = &host_in[q_in_off as usize + t * q_dim + h * hd as usize..q_in_off as usize + t * q_dim + (h + 1) * hd as usize];
+                let expected = ref_mrope(src, &norms[..hd as usize], rp);
+                let got = &got_q_batch[t * q_dim + h * hd as usize..t * q_dim + (h + 1) * hd as usize];
+                for (&a, &b) in got.iter().zip(expected.iter()) {
+                    max_err = max_err.max((a - b).abs());
+                }
+            }
+        }
+        for h in 0..n_heads as usize {
+            let src = &host_in[q_in_off as usize + 4 * q_dim + h * hd as usize..q_in_off as usize + 4 * q_dim + (h + 1) * hd as usize];
+            let expected = ref_mrope(src, &norms[..hd as usize], ropes[4]);
+            for (&a, &b) in got_q_f32[h * hd as usize..(h + 1) * hd as usize].iter().zip(expected.iter()) {
+                max_err = max_err.max((a - b).abs());
+            }
+        }
+        for kh in 0..n_kv as usize {
+            let src = &host_in[k_in_off as usize + 4 * kv_dim + kh * hd as usize..k_in_off as usize + 4 * kv_dim + (kh + 1) * hd as usize];
+            let expected = ref_mrope(src, &norms[hd as usize..], ropes[4]);
+            for (&a, &b) in got_k_f32[kh * hd as usize..(kh + 1) * hd as usize].iter().zip(expected.iter()) {
+                max_err = max_err.max((a - b).abs());
+            }
+        }
+        assert!(max_err < 1e-4, "M-RoPE shader mismatch vs CPU: max_err={max_err:.3e}");
+
+        vk.free_buffer(in_buf);
+        vk.free_buffer(param_buf);
+        vk.free_buffer(out_q8);
+        vk.free_buffer(out_f32);
+        vk.free_buffer(kv_q8);
+        vk.free_buffer(kv_f32);
     }
 }

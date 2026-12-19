@@ -83,12 +83,27 @@ class ModelUrlValidatorTest {
       assertNotNull(resolved)
       assertEquals(preset.sizeBytes, resolved!!.expectedBytes)
       assertEquals(preset.sha256, resolved.expectedSha256)
+      assertNotNull("Preset ${preset.id} must include vision spec", preset.vision)
+      val vision = requireNotNull(preset.vision)
+      assertEquals(vision, resolved.vision)
+      val visionValidated = ModelUrlValidator.validate(vision.url)
+      assertTrue("Preset ${preset.id} vision URL must be valid HTTPS", visionValidated is UrlValidationResult.Valid)
+      assertTrue("Preset ${preset.id} vision size must be > 0", vision.expectedBytes > 0L)
+      assertEquals(64, vision.expectedSha256.length)
     }
+
+    val visionLocalNames = ModelCatalog.presets.map { it.vision!!.fileName }
+    assertEquals(
+      "Each preset must use a distinct local filename for its vision file",
+      visionLocalNames.size,
+      visionLocalNames.toSet().size,
+    )
 
     val custom = ModelUrlValidator.resolveDownloadSpec("https://example.com/custom-q3_m.aegon?sig=1")
     assertNotNull(custom)
     assertEquals("custom-q3_m.aegon", custom!!.fileName)
     assertNull(custom.expectedBytes)
     assertNull(custom.expectedSha256)
+    assertNull(custom.vision)
   }
 }

@@ -115,6 +115,45 @@ aegon_status_t aegon_session_get_spec_stats(const aegon_session_t *session, aego
 aegon_status_t aegon_pack_file(const char *input_gguf_path, const char *output_aegon_path,
                                aegon_pack_profile_t profile, aegon_pack_progress_cb cb, void *user_data);
 
+/* --- Images (additive; text-only callers are unaffected) --- */
+
+/* Put this text in the prompt where each image goes, in order. Remove it from user-typed text. */
+#define AEGON_IMAGE_MARKER "<__aegon_image__>"
+
+/* One decoded, upright image: 8-bit R,G,B rows from top to bottom. Only read during the call. */
+typedef struct aegon_image {
+    const uint8_t *rgb;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride;           /* bytes per row, 0 = width * 3 */
+    uint32_t max_tokens;       /* upper limit on image tokens, 0 = model default */
+} aegon_image_t;
+
+typedef struct aegon_vision_stats {
+    uint32_t images;           /* images encoded since the last reset */
+    uint32_t image_tokens;
+    double encode_ms;          /* resize + vision encoder, not included in prefill_ms */
+    double load_ms;            /* loading the encoder, once per model, on its first image */
+    aegon_backend_t encoder_backend;  /* AEGON_BACKEND_CPU or AEGON_BACKEND_VULKAN */
+} aegon_vision_stats_t;
+
+/* 1 if the model file contains a vision encoder, else 0 (also for NULL). */
+int32_t aegon_model_has_vision(const aegon_model_t *model);
+
+/* Tokenize and prefill a prompt with images. The number of markers must equal image_count. */
+aegon_status_t aegon_session_prefill_multimodal(aegon_session_t *session, const char *prompt, size_t prompt_len,
+                                                const aegon_image_t *images, size_t image_count);
+/* aegon_generate() with images. image_count may be 0. */
+aegon_status_t aegon_generate_multimodal(aegon_session_t *session, const char *prompt, size_t prompt_len,
+                                         const aegon_image_t *images, size_t image_count,
+                                         uint32_t max_new_tokens, aegon_token_cb cb, void *user_data);
+aegon_status_t aegon_session_get_vision_stats(const aegon_session_t *session, aegon_vision_stats_t *out_stats);
+
+/* aegon_pack_file() that also embeds a vision encoder. vision_gguf_path may be NULL for a text-only file. */
+aegon_status_t aegon_pack_file_with_vision(const char *input_gguf_path, const char *vision_gguf_path,
+                                           const char *output_aegon_path, aegon_pack_profile_t profile,
+                                           aegon_pack_progress_cb cb, void *user_data);
+
 #ifdef __cplusplus
 }
 #endif

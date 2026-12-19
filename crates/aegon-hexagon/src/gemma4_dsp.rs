@@ -21,6 +21,7 @@ use aegon_core::quant::{
     f16_to_f32, q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::vision::{PrefillRow, PrefillSpan, flatten_spans, spans_len};
 use aegon_core::weights::WeightSource;
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
@@ -874,6 +875,7 @@ pub fn export_gemma4_kv_from_hexagon_buf(
     out.arch.clear();
     out.arch.push_str("gemma4");
     out.pos = pos;
+    out.rope_delta = 0;
     out.logits.resize(logits.len(), 0.0);
     out.logits.copy_from_slice(logits);
 
@@ -2182,19 +2184,31 @@ impl Gemma4HexagonSession {
         Ok(())
     }
 
-    /// Batched 4-HVX + 8 MB VTCM prefill (`B = 32` tokens per slab pass via DSP Method 13!).
-    /// Streams every Q4 weight matrix from LPDDR5X ONCE per B prompt tokens and skips KV-shared
-    /// layers for all non-final prompt tokens (100% mathematically exact!).
-    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        if tokens.len() <= 1 {
-            for (i, &tok) in tokens.iter().enumerate() {
-                self.forward_token(tok, i + 1 == tokens.len())?;
+    /// Batched 4-HVX + 8 MB VTCM prefill (`B = 32` rows per slab pass via DSP Method 13)
+    /// supporting mixed token and image spans.
+    pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        for span in spans {
+            if let PrefillSpan::Image(embeds) = *span {
+                embeds.validate(hs)?;
+            }
+        }
+        let total = spans_len(spans);
+        if total == 0 {
+            return Ok(());
+        }
+        if self.pos.saturating_add(total) > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let (rows, _) = flatten_spans(spans, self.pos as u32, false);
+        if rows.len() <= 1 {
+            for (i, inp) in rows.iter().enumerate() {
+                self.forward_row(inp.row, i + 1 == rows.len())?;
             }
             return Ok(());
         }
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
-        let hs = cfg.hidden_size;
         let ple_dim = cfg.hidden_size_per_layer_input;
         let ple_total = cfg.num_hidden_layers * ple_dim;
         let first_shared = cfg.first_kv_shared_layer();
@@ -2220,25 +2234,33 @@ impl Gemma4HexagonSession {
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
 
         let mut offset = 0usize;
-        while offset < tokens.len() {
-            let b = (tokens.len() - offset).min(prefill_b);
+        while offset < rows.len() {
+            let b = (rows.len() - offset).min(prefill_b);
             let pos0 = self.pos;
             if pos0 + b > self.max_ctx {
                 return Err("context length exceeded".into());
             }
-            let is_final = offset + b == tokens.len();
+            let is_final = offset + b == rows.len();
 
-            // 1. Lookup embeddings (+ PLE token rows) for all `b` tokens
+            // 1. Lookup embeddings (+ PLE token rows, using id 0 for images) for all `b` rows
             for t in 0..b {
-                let tok = tokens[offset + t] as usize;
                 let ht = &mut h_in_b[t * hs..(t + 1) * hs];
-                model.weights.lookup_row_f32("embed", tok, ht)?;
-                for v in ht.iter_mut() {
-                    *v *= embed_scale;
-                }
+                let ple_tid = match rows[offset + t].row {
+                    PrefillRow::Token(tok) => {
+                        model.weights.lookup_row_f32("embed", tok as usize, ht)?;
+                        for v in ht.iter_mut() {
+                            *v *= embed_scale;
+                        }
+                        tok as usize
+                    }
+                    PrefillRow::Embed(embed) => {
+                        ht.copy_from_slice(embed);
+                        0
+                    }
+                };
                 if ple_dim > 0 {
                     let pt = &mut ple_tok_b[t * ple_total..(t + 1) * ple_total];
-                    model.weights.lookup_row_f32("ple", tok, pt)?;
+                    model.weights.lookup_row_f32("ple", ple_tid, pt)?;
                     for v in pt.iter_mut() {
                         *v *= tok_scale;
                     }
@@ -2473,7 +2495,15 @@ impl Gemma4HexagonSession {
         Ok(())
     }
 
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        self.forward_row(PrefillRow::Token(token_id), compute_logits)
+    }
+
+    fn forward_row(&mut self, row: PrefillRow<'_>, compute_logits: bool) -> Result<(), String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -2483,18 +2513,27 @@ impl Gemma4HexagonSession {
         let hs = cfg.hidden_size;
 
         let t_tok0 = std::time::Instant::now();
-        // 1. Token embedding lookup (zero-copy mmap)
-        model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
-        let embed_scale = (hs as f32).sqrt();
-        for v in &mut self.h {
-            *v *= embed_scale;
-        }
+        // 1. Token embedding lookup (zero-copy mmap) or ready image row
+        let ple_tid = match row {
+            PrefillRow::Token(token_id) => {
+                model.weights.lookup_row_f32("embed", token_id as usize, &mut self.h)?;
+                let embed_scale = (hs as f32).sqrt();
+                for v in &mut self.h {
+                    *v *= embed_scale;
+                }
+                token_id as usize
+            }
+            PrefillRow::Embed(embed) => {
+                self.h.copy_from_slice(embed);
+                0
+            }
+        };
 
-        // 2. Per-Layer Embeddings (PLE: mmap lookup + ple_model_proj on Hexagon DSP when mapped, else CPU fallback)
+        // 2. Per-Layer Embeddings (PLE: mmap lookup using id 0 for images + ple_model_proj of `self.h`)
         let ple_dim = cfg.hidden_size_per_layer_input;
         if ple_dim > 0 {
             let ple_total = cfg.num_hidden_layers * ple_dim;
-            model.weights.lookup_row_f32("ple", token_id as usize, &mut self.ple_tok)?;
+            model.weights.lookup_row_f32("ple", ple_tid, &mut self.ple_tok)?;
             let tok_scale = (ple_dim as f32).sqrt();
             for v in &mut self.ple_tok {
                 *v *= tok_scale;
@@ -2814,6 +2853,7 @@ impl KvStateHandoff for Gemma4HexagonSession {
         let view = VhfTransferView {
             arch: "gemma4",
             pos: self.pos,
+            rope_delta: 0,
             layers: &layers,
             logits: &self.logits,
         };

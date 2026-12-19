@@ -5,8 +5,10 @@ pub mod gemma4_vk;
 pub mod ops;
 pub mod qwen35_vk;
 pub mod qwen4_moe_vk;
+pub mod vision;
 pub mod vk;
 
 pub use gemma4_vk::{Gemma4VulkanModel, Gemma4VulkanSession, MtpKvSlots};
 pub use qwen35_vk::{Qwen35VulkanModel, Qwen35VulkanSession};
 pub use qwen4_moe_vk::{Qwen4MoeVulkanModel, Qwen4MoeVulkanSession};
+pub use vision::{VisionEncodeProfile, VulkanVisionEncoder};

@@ -5,3 +5,4 @@ pub mod mtp_qwen35;
 pub mod pool;
 pub mod qwen35;
 pub mod qwen4_moe;
+pub mod vision;

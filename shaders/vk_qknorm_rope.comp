@@ -29,7 +29,7 @@ layout(push_constant) uniform Push {
     uint kv_v_off;
     uint kv_slot;
     uint kv_stride;
-    uint pos;
+    uint pos;          // bit 31 = 0: scalar pos; bit 31 = 1: M-RoPE table float offset in in_buf
     float rope_theta;
     float eps;
     uint norm_v;       // 1 for Gemma 4 v_norm (unit-weight RMSNorm on V), 0 otherwise
@@ -44,6 +44,21 @@ void main() {
     uint hd = pc.hd;
     uint n_ang = pc.rope_angles;
     uint stride = pc.rope_pair_stride;
+
+    bool use_mrope = (pc.pos & 0x80000000u) != 0u;
+    uint s1_lim = 0u;
+    uint s2_lim = 0u;
+    float mp0 = 0.0;
+    float mp1 = 0.0;
+    float mp2 = 0.0;
+    if (use_mrope) {
+        uint rbase = pc.pos & 0x7FFFFFFFu;
+        s1_lim = uint(in_buf[rbase]);
+        s2_lim = uint(in_buf[rbase + 1u]);
+        mp0 = in_buf[rbase + 2u];
+        mp1 = in_buf[rbase + 3u];
+        mp2 = in_buf[rbase + 4u];
+    }
 
     if (wg < pc.n_heads) {
         // Process Q head (and copy gate if split_gate)
@@ -69,7 +84,12 @@ void main() {
         barrier();
         for (uint i = lid; i < n_ang; i += 64u) {
             float inv_f = pow(pc.rope_theta, -float(2u * i) / float(pc.rope_denom));
-            float ang = float(pc.pos) * inv_f;
+            float p = float(pc.pos);
+            if (use_mrope) {
+                uint mod3 = i % 3u;
+                p = (mod3 == 1u && i < s1_lim) ? mp1 : ((mod3 == 2u && i < s2_lim) ? mp2 : mp0);
+            }
+            float ang = p * inv_f;
             float c = cos(ang);
             float sn = sin(ang);
             float x0 = s_vec[i];
@@ -103,7 +123,12 @@ void main() {
         barrier();
         for (uint i = lid; i < n_ang; i += 64u) {
             float inv_f = pow(pc.rope_theta, -float(2u * i) / float(pc.rope_denom));
-            float ang = float(pc.pos) * inv_f;
+            float p = float(pc.pos);
+            if (use_mrope) {
+                uint mod3 = i % 3u;
+                p = (mod3 == 1u && i < s1_lim) ? mp1 : ((mod3 == 2u && i < s2_lim) ? mp2 : mp0);
+            }
+            float ang = p * inv_f;
             float c = cos(ang);
             float sn = sin(ang);
             float x0 = s_vec[i];

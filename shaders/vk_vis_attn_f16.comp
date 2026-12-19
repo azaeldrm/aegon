@@ -1,0 +1,154 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Tiled bidirectional FlashAttention (Br=16, Bc=16, head_dim <= 64).
+// 64 threads = 16 query rows x 4 lanes; each lane owns 4 vec4s (16 dims).
+// Q/K/V tiles use FP16 in shared memory (4 KiB total); online softmax and O stay FP32.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf { vec4 q_buf[]; };
+layout(std430, set = 0, binding = 1) readonly buffer KBuf { vec4 k_buf[]; };
+layout(std430, set = 0, binding = 2) readonly buffer VBuf { vec4 v_buf[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OBuf { vec4 o_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;        // <= 64, multiple of 4
+    uint q_v4_off;
+    uint k_v4_off;
+    uint v_v4_off;
+    uint o_v4_off;
+    uint q_tok_v4_stride;
+    uint kv_tok_v4_stride;
+    uint o_tok_v4_stride;
+    float scale;
+} pc;
+
+shared f16vec4 s_k[16][16];
+shared f16vec4 s_v[16][16];
+shared float s_red[16][4];
+
+float sum4(float v, uint row_local, uint lane) {
+    if (gl_SubgroupSize >= 4u) {
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        return v;
+    }
+    s_red[row_local][lane] = v;
+    barrier();
+    float s = s_red[row_local][0] + s_red[row_local][1] + s_red[row_local][2] + s_red[row_local][3];
+    barrier();
+    return s;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row_local = lid >> 2u;   // 0..15
+    uint lane = lid & 3u;         // 0..3
+    uint q_tok = gl_WorkGroupID.x * 16u + row_local;
+    uint head = gl_WorkGroupID.y;
+    uint hd_v4 = pc.head_dim >> 2u;
+    uint head_v4 = head * hd_v4;
+
+    f16vec4 q0 = f16vec4(0.0);
+    f16vec4 q1 = f16vec4(0.0);
+    f16vec4 q2 = f16vec4(0.0);
+    f16vec4 q3 = f16vec4(0.0);
+    if (q_tok < pc.seq_len) {
+        uint qb = pc.q_v4_off + q_tok * pc.q_tok_v4_stride + head_v4;
+        if (lane + 0u < hd_v4)  q0 = f16vec4(q_buf[qb + lane + 0u]);
+        if (lane + 4u < hd_v4)  q1 = f16vec4(q_buf[qb + lane + 4u]);
+        if (lane + 8u < hd_v4)  q2 = f16vec4(q_buf[qb + lane + 8u]);
+        if (lane + 12u < hd_v4) q3 = f16vec4(q_buf[qb + lane + 12u]);
+    }
+
+    vec4 o0 = vec4(0.0);
+    vec4 o1 = vec4(0.0);
+    vec4 o2 = vec4(0.0);
+    vec4 o3 = vec4(0.0);
+    float m_i = -1e30;
+    float l_i = 0.0;
+
+    for (uint kv_base = 0u; kv_base < pc.seq_len; kv_base += 16u) {
+        uint kv_tok = kv_base + row_local;
+        if (kv_tok < pc.seq_len) {
+            uint kb = pc.k_v4_off + kv_tok * pc.kv_tok_v4_stride + head_v4;
+            uint vb = pc.v_v4_off + kv_tok * pc.kv_tok_v4_stride + head_v4;
+            s_k[row_local][lane + 0u]  = (lane + 0u < hd_v4)  ? f16vec4(k_buf[kb + lane + 0u])  : f16vec4(0.0);
+            s_k[row_local][lane + 4u]  = (lane + 4u < hd_v4)  ? f16vec4(k_buf[kb + lane + 4u])  : f16vec4(0.0);
+            s_k[row_local][lane + 8u]  = (lane + 8u < hd_v4)  ? f16vec4(k_buf[kb + lane + 8u])  : f16vec4(0.0);
+            s_k[row_local][lane + 12u] = (lane + 12u < hd_v4) ? f16vec4(k_buf[kb + lane + 12u]) : f16vec4(0.0);
+
+            s_v[row_local][lane + 0u]  = (lane + 0u < hd_v4)  ? f16vec4(v_buf[vb + lane + 0u])  : f16vec4(0.0);
+            s_v[row_local][lane + 4u]  = (lane + 4u < hd_v4)  ? f16vec4(v_buf[vb + lane + 4u])  : f16vec4(0.0);
+            s_v[row_local][lane + 8u]  = (lane + 8u < hd_v4)  ? f16vec4(v_buf[vb + lane + 8u])  : f16vec4(0.0);
+            s_v[row_local][lane + 12u] = (lane + 12u < hd_v4) ? f16vec4(v_buf[vb + lane + 12u]) : f16vec4(0.0);
+        } else {
+            s_k[row_local][lane + 0u]  = f16vec4(0.0);
+            s_k[row_local][lane + 4u]  = f16vec4(0.0);
+            s_k[row_local][lane + 8u]  = f16vec4(0.0);
+            s_k[row_local][lane + 12u] = f16vec4(0.0);
+            s_v[row_local][lane + 0u]  = f16vec4(0.0);
+            s_v[row_local][lane + 4u]  = f16vec4(0.0);
+            s_v[row_local][lane + 8u]  = f16vec4(0.0);
+            s_v[row_local][lane + 12u] = f16vec4(0.0);
+        }
+        barrier();
+
+        // Process 16 keys as two 8-key sub-blocks to keep register pressure low on mobile GPUs.
+        for (uint sub = 0u; sub < 16u; sub += 8u) {
+            float sc[8];
+            float m_blk = -1e30;
+            for (uint jj = 0u; jj < 8u; jj++) {
+                uint j = sub + jj;
+                float part = float(dot(q0, s_k[j][lane + 0u]))
+                           + float(dot(q1, s_k[j][lane + 4u]))
+                           + float(dot(q2, s_k[j][lane + 8u]))
+                           + float(dot(q3, s_k[j][lane + 12u]));
+                float s = sum4(part, row_local, lane);
+                if (kv_base + j < pc.seq_len) {
+                    s *= pc.scale;
+                    sc[jj] = s;
+                    m_blk = max(m_blk, s);
+                } else {
+                    sc[jj] = -1e30;
+                }
+            }
+
+            if (m_blk > -1e29) {
+                float m_new = max(m_i, m_blk);
+                float alpha = (m_i > -1e29) ? exp(m_i - m_new) : 0.0;
+                o0 *= alpha;
+                o1 *= alpha;
+                o2 *= alpha;
+                o3 *= alpha;
+                l_i *= alpha;
+
+                for (uint jj = 0u; jj < 8u; jj++) {
+                    uint j = sub + jj;
+                    if (kv_base + j < pc.seq_len) {
+                        float p = exp(sc[jj] - m_new);
+                        l_i += p;
+                        o0 += p * vec4(s_v[j][lane + 0u]);
+                        o1 += p * vec4(s_v[j][lane + 4u]);
+                        o2 += p * vec4(s_v[j][lane + 8u]);
+                        o3 += p * vec4(s_v[j][lane + 12u]);
+                    }
+                }
+                m_i = m_new;
+            }
+        }
+        barrier();
+    }
+
+    if (q_tok < pc.seq_len) {
+        float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+        uint ob = pc.o_v4_off + q_tok * pc.o_tok_v4_stride + head_v4;
+        if (lane + 0u < hd_v4)  o_buf[ob + lane + 0u]  = o0 * inv_l;
+        if (lane + 4u < hd_v4)  o_buf[ob + lane + 4u]  = o1 * inv_l;
+        if (lane + 8u < hd_v4)  o_buf[ob + lane + 8u]  = o2 * inv_l;
+        if (lane + 12u < hd_v4) o_buf[ob + lane + 12u] = o3 * inv_l;
+    }
+}

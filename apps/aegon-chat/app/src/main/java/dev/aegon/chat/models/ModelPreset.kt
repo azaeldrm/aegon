@@ -1,6 +1,7 @@
 package dev.aegon.chat.models
 
 import dev.aegon.chat.chat.ChatTemplateFamily
+import java.io.File
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
@@ -10,12 +11,30 @@ enum class ModelFormat(val extension: String, val displayName: String) {
   AEGON(".aegon", "AEGON"),
 }
 
+data class VisionFileSpec(
+  val url: String,
+  val fileName: String,
+  val expectedBytes: Long,
+  val expectedSha256: String,
+) {
+  fun toDownloadSpec(): DownloadSpec = DownloadSpec(
+    url = url,
+    fileName = fileName,
+    expectedBytes = expectedBytes,
+    expectedSha256 = expectedSha256,
+  )
+}
+
 data class DownloadSpec(
   val url: String,
   val fileName: String,
   val expectedBytes: Long? = null,
   val expectedSha256: String? = null,
-)
+  val vision: VisionFileSpec? = null,
+) {
+  val totalExpectedBytes: Long?
+    get() = expectedBytes?.let { it + (vision?.expectedBytes ?: 0L) }
+}
 
 data class ModelPreset(
   val id: String,
@@ -27,12 +46,17 @@ data class ModelPreset(
   val sizeBytes: Long,
   val sha256: String? = null,
   val format: ModelFormat = ModelFormat.GGUF,
+  val vision: VisionFileSpec? = null,
 ) {
+  val totalDownloadBytes: Long
+    get() = sizeBytes + (vision?.expectedBytes ?: 0L)
+
   fun toDownloadSpec(): DownloadSpec = DownloadSpec(
     url = url,
     fileName = fileName,
     expectedBytes = sizeBytes,
     expectedSha256 = sha256,
+    vision = vision,
   )
 }
 
@@ -52,6 +76,12 @@ object ModelCatalog {
     sizeBytes = 3_106_738_272L,
     sha256 = "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8",
     format = ModelFormat.GGUF,
+    vision = VisionFileSpec(
+      url = "https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/mmproj-F16.gguf",
+      fileName = "gemma-4-E2B-it-mmproj-F16.gguf",
+      expectedBytes = 985_654_080L,
+      expectedSha256 = "140be8d7849741f88c50757d529b84373ee8e27052cc2236855b537f4a8215fa",
+    ),
   )
 
   val GEMMA_4_E4B = ModelPreset(
@@ -64,6 +94,12 @@ object ModelCatalog {
     sizeBytes = 4_977_171_584L,
     sha256 = "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87",
     format = ModelFormat.GGUF,
+    vision = VisionFileSpec(
+      url = "https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF/resolve/main/mmproj-F16.gguf",
+      fileName = "gemma-4-E4B-it-mmproj-F16.gguf",
+      expectedBytes = 990_372_672L,
+      expectedSha256 = "ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51",
+    ),
   )
 
   val QWEN_35_2B = ModelPreset(
@@ -76,6 +112,12 @@ object ModelCatalog {
     sizeBytes = 1_280_835_840L,
     sha256 = "aaf42c8b7c3cab2bf3d69c355048d4a0ee9973d48f16c731c0520ee914699223",
     format = ModelFormat.GGUF,
+    vision = VisionFileSpec(
+      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
+      fileName = "Qwen3.5-2B-mmproj-F16.gguf",
+      expectedBytes = 668_227_264L,
+      expectedSha256 = "7035e9cb8d7c6a9681d07eef9a364783e86ea4cd73faab2eabb4f43a101830c7",
+    ),
   )
 
   val QWEN_35_4B = ModelPreset(
@@ -88,6 +130,12 @@ object ModelCatalog {
     sizeBytes = 2_740_937_888L,
     sha256 = "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
     format = ModelFormat.GGUF,
+    vision = VisionFileSpec(
+      url = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/mmproj-F16.gguf",
+      fileName = "Qwen3.5-4B-mmproj-F16.gguf",
+      expectedBytes = 672_423_616L,
+      expectedSha256 = "cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864",
+    ),
   )
 
   val presets: List<ModelPreset> = listOf(
@@ -102,9 +150,44 @@ object ModelCatalog {
   fun byFileName(fileName: String): ModelPreset? =
     presets.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) }
 
+  fun byVisionFileName(fileName: String): ModelPreset? =
+    presets.firstOrNull { it.vision?.fileName?.equals(fileName, ignoreCase = true) == true }
+
+  fun byAnyFileName(fileName: String): ModelPreset? =
+    byFileName(fileName) ?: byVisionFileName(fileName)
+
   fun byUrl(url: String): ModelPreset? {
     val trimmed = url.trim()
     return presets.firstOrNull { it.url == trimmed }
+  }
+
+  fun byVisionUrl(url: String): ModelPreset? {
+    val trimmed = url.trim()
+    return presets.firstOrNull { it.vision?.url == trimmed }
+  }
+
+  fun byAnyUrl(url: String): ModelPreset? =
+    byUrl(url) ?: byVisionUrl(url)
+
+  /** Returns the matching vision-capable preset for an installed model, if any. */
+  fun visionPresetFor(model: InstalledModel): ModelPreset? {
+    val short = model.shortName
+    return presets.firstOrNull { it.vision != null && it.shortName == short }
+  }
+
+  /**
+   * Returns the preset's companion vision file in [modelsDir] if [fileName] is that preset's
+   * main model file and the vision file is present at its full expected byte size.
+   */
+  fun companionVisionFile(
+    modelsDir: File,
+    fileName: String,
+    catalog: List<ModelPreset> = presets,
+  ): File? {
+    val preset = catalog.firstOrNull { it.fileName.equals(fileName, ignoreCase = true) } ?: return null
+    val vision = preset.vision ?: return null
+    val candidate = File(modelsDir, vision.fileName)
+    return candidate.takeIf { it.isFile && it.length() == vision.expectedBytes }
   }
 }
 

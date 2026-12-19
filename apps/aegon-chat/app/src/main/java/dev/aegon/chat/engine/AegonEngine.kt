@@ -32,6 +32,7 @@ data class EngineState(
     val contextLen: Int = AegonEngine.DEFAULT_CONTEXT_LEN,
     val speculative: Boolean = true,
     val isGenerating: Boolean = false,
+    val hasVision: Boolean = false,
 ) {
     val isLoaded: Boolean
         get() = loadedModelPath != null
@@ -101,6 +102,9 @@ class AegonEngine(context: Context) : ChatEngine {
     override val isGenerating: Boolean
         get() = _state.value.isGenerating
 
+    override val hasVision: Boolean
+        get() = _state.value.hasVision
+
     /**
      * Loads a `.gguf` or `.aegon` model onto the requested backend, replacing any previously loaded
      * model cleanly. Returns the resolved active [Backend] (for example, `AUTO` resolves to
@@ -166,6 +170,7 @@ class AegonEngine(context: Context) : ChatEngine {
 
                 val stats = AegonNative.nativeGetStats(newSession)
                 val resolvedBackend = Backend.fromNativeCode(stats.activeBackend)
+                val modelHasVision = AegonNative.nativeModelHasVision(newModel)
 
                 enginePtr = newEngine
                 modelPtr = newModel
@@ -179,6 +184,7 @@ class AegonEngine(context: Context) : ChatEngine {
                     contextLen = normalizedCtx,
                     speculative = speculative,
                     isGenerating = false,
+                    hasVision = modelHasVision,
                 )
                 resolvedBackend
             } catch (t: Throwable) {
@@ -204,6 +210,7 @@ class AegonEngine(context: Context) : ChatEngine {
         topP: Float,
         topK: Int,
         seed: Long,
+        images: List<ImagePixels>,
     ): Flow<GenerationEvent> = channelFlow {
         if (closed.get()) {
             trySend(GenerationEvent.Error("Engine has been closed"))
@@ -257,6 +264,11 @@ class AegonEngine(context: Context) : ChatEngine {
                 }
 
                 val statsBefore = AegonNative.nativeGetStats(sess)
+                val visionBefore = if (images.isNotEmpty()) {
+                    runCatching { AegonNative.nativeGetVisionStats(sess) }.getOrNull()
+                } else {
+                    null
+                }
                 val startNs = System.nanoTime()
                 var firstTokenNs = 0L
                 var emittedTokens = 0
@@ -275,14 +287,34 @@ class AegonEngine(context: Context) : ChatEngine {
                     runCancel.get() || !isActive
                 }
 
-                val nativeCancelled = AegonNative.nativeGenerate(
-                    sessionPtr = sess,
-                    promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
-                    maxNewTokens = maxTokens.coerceAtLeast(1),
-                    callback = callback,
-                )
+                val promptBytes = prompt.toByteArray(Charsets.UTF_8)
+                val maxNew = maxTokens.coerceAtLeast(1)
+                val nativeCancelled = if (images.isEmpty()) {
+                    AegonNative.nativeGenerate(
+                        sessionPtr = sess,
+                        promptUtf8 = promptBytes,
+                        maxNewTokens = maxNew,
+                        callback = callback,
+                    )
+                } else {
+                    AegonNative.nativeGenerateMultimodal(
+                        sessionPtr = sess,
+                        promptUtf8 = promptBytes,
+                        imagesRgb = Array(images.size) { images[it].rgb },
+                        widths = IntArray(images.size) { images[it].width },
+                        heights = IntArray(images.size) { images[it].height },
+                        maxTokensPerImage = IntArray(images.size) { images[it].maxTokens },
+                        maxNewTokens = maxNew,
+                        callback = callback,
+                    )
+                }
 
                 val statsAfter = AegonNative.nativeGetStats(sess)
+                val visionAfter = if (images.isNotEmpty()) {
+                    runCatching { AegonNative.nativeGetVisionStats(sess) }.getOrNull()
+                } else {
+                    null
+                }
                 val resolvedBackend = Backend.fromNativeCode(statsAfter.activeBackend)
                 if (_state.value.activeBackend != resolvedBackend) {
                     _state.value = _state.value.copy(activeBackend = resolvedBackend)
@@ -292,6 +324,16 @@ class AegonEngine(context: Context) : ChatEngine {
                 val deltaPrefillMs = (statsAfter.prefillMs - statsBefore.prefillMs).coerceAtLeast(0.0)
                 val deltaDecodeTokens = (statsAfter.decodeTokens - statsBefore.decodeTokens).coerceAtLeast(0)
                 val deltaDecodeMs = (statsAfter.decodeMs - statsBefore.decodeMs).coerceAtLeast(0.0)
+                val deltaImageTokens = if (visionAfter != null && visionBefore != null) {
+                    (visionAfter.imageTokens - visionBefore.imageTokens).coerceAtLeast(0)
+                } else {
+                    0
+                }
+                val deltaEncodeMs = if (visionAfter != null && visionBefore != null) {
+                    (visionAfter.encodeMs - visionBefore.encodeMs).coerceAtLeast(0.0)
+                } else {
+                    0.0
+                }
                 val ttftMs = if (firstTokenNs > 0L) {
                     (firstTokenNs - startNs) / 1_000_000.0
                 } else {
@@ -308,6 +350,8 @@ class AegonEngine(context: Context) : ChatEngine {
                     ttftMs = ttftMs,
                     outputTokens = emittedTokens,
                     cancelled = nativeCancelled || runCancel.get(),
+                    imageTokens = deltaImageTokens,
+                    imageEncodeMs = deltaEncodeMs,
                 )
                 trySend(GenerationEvent.Done(turnStats))
             } catch (t: Throwable) {

@@ -114,6 +114,12 @@ fn main() {
         "vk_quant_act",
         "vk_fwht",
         "vk_quant_act_had",
+        "vk_vis_gemm_f32",
+        "vk_vis_attn_f32",
+        "vk_vis_norm",
+        "vk_vis_gemma4_qkv_norm_rope",
+        "vk_vis_qwen_rope",
+        "vk_vis_elem",
     ];
 
     for name in shaders {
@@ -236,7 +242,13 @@ fn main() {
     }
 
     // Build Vulkan 1.2 native FP16 (f16vec4) compute shaders
-    for name in ["vk_q4_gemm_f16", "vk_q4_gemv_f16", "vk_q4_gemv_glu_f16"] {
+    for name in [
+        "vk_q4_gemm_f16",
+        "vk_q4_gemv_f16",
+        "vk_q4_gemv_glu_f16",
+        "vk_vis_gemm_f16",
+        "vk_vis_attn_f16",
+    ] {
         let src = shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));
         println!("cargo:rerun-if-changed={}", src.display());

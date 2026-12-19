@@ -29,6 +29,7 @@ use std::time::Instant;
 
 use aegon_core::handoff::{HandoffPhaseTimings, HandoffState, KvStateHandoff};
 use aegon_core::mtp::MtpKvSlots;
+use aegon_core::vision::{PrefillSpan, spans_len};
 
 #[inline]
 fn argmax_logits(logits: &[f32]) -> u32 {
@@ -187,6 +188,21 @@ pub trait HybridBackendSession: KvStateHandoff {
     fn pos(&self) -> usize;
     fn reset(&mut self);
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String>;
+    fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        let mut tokens = Vec::new();
+        for span in spans {
+            match *span {
+                PrefillSpan::Tokens(t) => tokens.extend_from_slice(t),
+                PrefillSpan::Image(_) => {
+                    return Err("image spans are not supported on this backend".into());
+                }
+            }
+        }
+        self.prefill_tokens(&tokens)
+    }
+    fn hidden_size(&self) -> Option<usize> {
+        None
+    }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String>;
     fn logits(&self) -> &[f32];
 
@@ -380,6 +396,7 @@ where
             self.prefill_in_sync = false;
         }
         self.handoff_buf.pos = 0;
+        self.handoff_buf.rope_delta = 0;
         self.handoff_buf.logits.clear();
         let released = self.prefill.is_none();
         self.stats = HybridHandoffStats {
@@ -404,31 +421,43 @@ where
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        if tokens.is_empty() {
+        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+    }
+
+    pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        // Validate all image spans before mutating state, resyncing, or falling back on errors.
+        let expected_dim = self.decode.hidden_size();
+        for span in spans {
+            if let PrefillSpan::Image(embeds) = *span {
+                embeds.validate(expected_dim.unwrap_or(embeds.dim))?;
+            }
+        }
+        let total = spans_len(spans);
+        if total == 0 {
             return Ok(());
         }
         let start_pos = self.decode.pos();
-        let end_pos = start_pos.saturating_add(tokens.len());
+        let end_pos = start_pos.saturating_add(total);
         // Reject prompts that fill or exceed max_ctx up front: pos == max_ctx leaves no room
         // to decode the sampled next token (and Gemma 4 Vulkan prefill requires pos + len < max_ctx).
         if end_pos >= self.max_ctx {
             return Err(format!(
                 "context full: hybrid pos={} + prefill={} >= max_ctx={}",
                 start_pos,
-                tokens.len(),
+                total,
                 self.max_ctx
             ));
         }
 
         // Route short chunks (or all chunks after Vulkan drop) directly to the decode backend.
-        if self.prefill.is_none() || tokens.len() < self.config.prefill_min_tokens {
+        if self.prefill.is_none() || total < self.config.prefill_min_tokens {
             if self.config.verbose {
                 if self.prefill.is_none() {
                     eprintln!(
                         "[aegon:hybrid] prefill on {} ({} released): {} tok, pos {}->{}",
                         self.config.decode_label,
                         self.config.prefill_label,
-                        tokens.len(),
+                        total,
                         start_pos,
                         end_pos
                     );
@@ -436,18 +465,18 @@ where
                     eprintln!(
                         "[aegon:hybrid] prefill on {} (len={} < min_tokens={}): pos {}->{}",
                         self.config.decode_label,
-                        tokens.len(),
+                        total,
                         self.config.prefill_min_tokens,
                         start_pos,
                         end_pos
                     );
                 }
             }
-            self.decode.prefill_tokens(tokens)?;
+            self.decode.prefill_spans(spans)?;
             self.prefill_in_sync = false;
             self.last_step_from_prefill = false;
             self.last_prefill_on_prefill = false;
-            self.stats.prefill_on_decode_tokens += tokens.len() as u64;
+            self.stats.prefill_on_decode_tokens += total as u64;
             return Ok(());
         }
 
@@ -524,7 +553,7 @@ where
             if self.gpu_handoff && p.supports_vhf_handoff() && self.decode.supports_vhf_handoff() {
                 p.prepare_vhf_export(end_pos, self.decode.vhf_layer_specs().as_deref());
             }
-            if let Err(e) = p.prefill_tokens(tokens) {
+            if let Err(e) = p.prefill_spans(spans) {
                 // `decode` has not been touched and still holds the state at `start_pos`, so it can
                 // take the whole chunk. A lost Vulkan device never recovers: stop using the session.
                 eprintln!(
@@ -532,13 +561,13 @@ where
                     self.config.prefill_label, self.config.decode_label
                 );
                 self.release_prefill();
-                self.decode.prefill_tokens(tokens)?;
+                self.decode.prefill_spans(spans)?;
                 self.last_step_from_prefill = false;
                 self.last_prefill_on_prefill = false;
-                self.stats.prefill_on_decode_tokens += tokens.len() as u64;
+                self.stats.prefill_on_decode_tokens += total as u64;
                 return Ok(());
             }
-            self.stats.prefill_on_prefill_tokens += tokens.len() as u64;
+            self.stats.prefill_on_prefill_tokens += total as u64;
 
             // Capture post-norm hidden states from the prefill backend before any KEEP_VK=0 drop.
             let vh = p.verify_hidden(0);
@@ -603,7 +632,7 @@ where
                         self.config.decode_label,
                         start_pos,
                         end_pos,
-                        tokens.len(),
+                        total,
                         bytes,
                         bytes as f64 / (1024.0 * 1024.0),
                         total_ms,
@@ -620,7 +649,7 @@ where
                         self.config.decode_label,
                         start_pos,
                         end_pos,
-                        tokens.len(),
+                        total,
                         bytes,
                         bytes as f64 / (1024.0 * 1024.0),
                         total_ms,
@@ -878,6 +907,7 @@ mod tests {
     struct MockSession {
         max_ctx: usize,
         pos: usize,
+        rope_delta: i64,
         /// Rolling hash of all tokens processed (stored in both KV slot and recurrent state).
         history: Vec<u32>,
         state_acc: f32,
@@ -905,6 +935,7 @@ mod tests {
             Self {
                 max_ctx,
                 pos: 0,
+                rope_delta: 0,
                 history: Vec::new(),
                 state_acc: 0.0,
                 logits: vec![0.0; MOCK_VOCAB],
@@ -919,13 +950,19 @@ mod tests {
         }
 
         fn step_token(&mut self, tok: u32, compute_logits: bool) -> Result<(), String> {
+            let rp = (self.pos as i64 + self.rope_delta) as u32;
+            self.step_with_rope(tok, [rp; 3], compute_logits)
+        }
+
+        fn step_with_rope(&mut self, tok: u32, rope: [u32; 3], compute_logits: bool) -> Result<(), String> {
             if self.pos >= self.max_ctx {
                 return Err(format!("mock context full: pos={} >= {}", self.pos, self.max_ctx));
             }
             self.history.push(tok);
             self.pos += 1;
-            // Deterministic state transition sensitive to order and position.
-            self.state_acc = (self.state_acc * 0.75 + (tok as f32) * 0.125 + (self.pos as f32) * 0.0625)
+            let r_mix = (rope[0] as f32) * 0.0625 + (rope[1] as f32) * 0.03125 + (rope[2] as f32) * 0.015625;
+            // Deterministic state transition sensitive to order, slot, and M-RoPE coordinates.
+            self.state_acc = (self.state_acc * 0.75 + (tok as f32) * 0.125 + r_mix)
                 .rem_euclid(1024.0);
             if compute_logits {
                 self.recompute_logits();
@@ -950,20 +987,39 @@ mod tests {
         }
         fn reset(&mut self) {
             self.pos = 0;
+            self.rope_delta = 0;
             self.history.clear();
             self.state_acc = 0.0;
             self.logits.fill(0.0);
             self.verify_snaps.clear();
         }
         fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+            self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+        }
+        fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
             self.prefill_calls += 1;
-            for (i, &t) in tokens.iter().enumerate() {
-                if self.prefill_calls == self.fail_prefill_call && i == tokens.len() / 2 {
+            for span in spans {
+                if let PrefillSpan::Image(e) = *span {
+                    e.validate(MOCK_HEAD_DIM)?;
+                }
+            }
+            let rope0 = (self.pos as i64 + self.rope_delta) as u32;
+            let (rows, next_rope) = aegon_core::vision::flatten_spans(spans, rope0, true);
+            for (i, inp) in rows.iter().enumerate() {
+                if self.prefill_calls == self.fail_prefill_call && i == rows.len() / 2 {
                     return Err("mock device lost".into());
                 }
-                self.step_token(t, i + 1 == tokens.len())?;
+                let tok = match inp.row {
+                    aegon_core::vision::PrefillRow::Token(t) => t,
+                    aegon_core::vision::PrefillRow::Embed(e) => (e[0].abs() as u32) % 64,
+                };
+                self.step_with_rope(tok, inp.rope, i + 1 == rows.len())?;
             }
+            self.rope_delta = next_rope as i64 - self.pos as i64;
             Ok(())
+        }
+        fn hidden_size(&self) -> Option<usize> {
+            Some(MOCK_HEAD_DIM)
         }
         fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
             self.decode_calls += 1;
@@ -1010,6 +1066,7 @@ mod tests {
             out.arch.clear();
             out.arch.push_str(self.handoff_arch());
             out.pos = self.pos;
+            out.rope_delta = self.rope_delta;
 
             if out.layers.len() != 2 {
                 out.layers.clear();
@@ -1048,6 +1105,7 @@ mod tests {
                 return Err(format!("import pos {} > max_ctx {}", st.pos, self.max_ctx));
             }
             self.pos = st.pos;
+            self.rope_delta = st.rope_delta;
             self.history.clear();
             if let LayerState::Kv(kv) = &st.layers[0] {
                 for p in 0..st.pos {
@@ -1406,5 +1464,78 @@ Threads:\t8
         hybrid.prefill_tokens(&t2).unwrap();
         assert_eq!(hybrid.handoff_stats().handoff_count, 3);
         assert_eq!(hybrid.handoff_stats().gpu_handoff_count, 0);
+    }
+
+    #[test]
+    fn prefill_spans_routing_validation_and_rope_delta_handoff() {
+        use aegon_core::vision::ImageEmbeds;
+
+        let cfg = HybridConfig {
+            keep_prefill: true,
+            prefill_min_tokens: 16,
+            verbose: false,
+            ..Default::default()
+        };
+        let mut hybrid = HybridSession::new(
+            Some(MockSession::new(256, None)),
+            MockSession::new(256, None),
+            cfg,
+            None,
+        );
+        let mut reference = MockSession::new(256, None);
+
+        // Invalid image width is rejected before changing state or dropping prefill backend.
+        let bad_img = ImageEmbeds { data: vec![1.0; 6], dim: 2, grid_w: 3, grid_h: 1 };
+        assert!(hybrid.prefill_spans(&[PrefillSpan::Image(&bad_img)]).is_err());
+        assert_eq!(hybrid.pos(), 0);
+        assert!(hybrid.has_prefill());
+
+        // Turn 1: mixed text + 6x4 image + text (30 rows >= 16 -> prefill backend + handoff)
+        let img = ImageEmbeds {
+            data: (0..24 * MOCK_HEAD_DIM).map(|i| (i % 17) as f32 + 1.0).collect(),
+            dim: MOCK_HEAD_DIM,
+            grid_w: 6,
+            grid_h: 4,
+        };
+        let spans1 = [
+            PrefillSpan::Tokens(&[1, 2, 3]),
+            PrefillSpan::Image(&img),
+            PrefillSpan::Tokens(&[4, 5, 6]),
+        ];
+        hybrid.prefill_spans(&spans1).unwrap();
+        reference.prefill_spans(&spans1).unwrap();
+        assert_eq!(hybrid.pos(), 30);
+        assert_eq!(hybrid.decode().rope_delta, -18);
+        assert_eq!(hybrid.logits(), reference.logits());
+        assert_eq!(hybrid.handoff_stats().prefill_to_decode_count, 1);
+
+        // Decode 4 tokens on decode backend with rope_delta = -18
+        for t in [7u32, 8, 9, 10] {
+            hybrid.forward_token(t, true).unwrap();
+            reference.forward_token(t, true).unwrap();
+            assert_eq!(hybrid.logits(), reference.logits());
+        }
+
+        // Turn 2: short image span (2x2 = 4 rows < 16 -> runs directly on decode backend)
+        let img_small = ImageEmbeds {
+            data: (0..4 * MOCK_HEAD_DIM).map(|i| (i % 11) as f32 + 2.0).collect(),
+            dim: MOCK_HEAD_DIM,
+            grid_w: 2,
+            grid_h: 2,
+        };
+        hybrid.prefill_spans(&[PrefillSpan::Image(&img_small)]).unwrap();
+        reference.prefill_spans(&[PrefillSpan::Image(&img_small)]).unwrap();
+        assert_eq!(hybrid.decode().rope_delta, -20);
+        assert_eq!(hybrid.logits(), reference.logits());
+        assert_eq!(hybrid.handoff_stats().prefill_to_decode_count, 1);
+
+        // Turn 3: long text turn (20 >= 16 -> decode->prefill resync must carry rope_delta = -20!)
+        let turn3: Vec<u32> = (20..40).collect();
+        hybrid.prefill_tokens(&turn3).unwrap();
+        reference.prefill_tokens(&turn3).unwrap();
+        assert_eq!(hybrid.handoff_stats().decode_to_prefill_count, 1);
+        assert_eq!(hybrid.prefill().unwrap().rope_delta, -20);
+        assert_eq!(hybrid.decode().rope_delta, -20);
+        assert_eq!(hybrid.logits(), reference.logits());
     }
 }

@@ -16,7 +16,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
 
 class DownloadPackPipelineTest {
 
@@ -57,10 +60,12 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         packerCalled = true
         assertEquals(PackProfile.Q3_M, profile)
+        assertNull(visionFile)
         onProgress(PackProgress(0.5f, "packing layer 12/24"))
         onProgress(PackProgress(1.0f, "finalizing"))
         writeDummyFile(outputFile, 7_000)
@@ -112,6 +117,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         packerCalled = true
@@ -157,6 +163,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         packerCalled = true
@@ -198,6 +205,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         // Simulate partial output written before cancel
@@ -234,6 +242,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         writeDummyFile(File(outputFile.parentFile, "${outputFile.name}.tmp"), 512)
@@ -274,6 +283,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         writeDummyFile(File(outputFile.parentFile, "${outputFile.name}.tmp"), 512)
@@ -316,6 +326,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         writeDummyFile(File(outputFile.parentFile, "${outputFile.name}.tmp"), 256)
@@ -360,6 +371,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult = PackResult.Failed("should not reach pack")
     }
@@ -412,6 +424,7 @@ class DownloadPackPipelineTest {
         outputFile: File,
         profile: PackProfile,
         control: PackControl,
+        visionFile: File?,
         onProgress: (PackProgress) -> Unit,
       ): PackResult {
         writeDummyFile(outputFile, 3_500)
@@ -446,5 +459,456 @@ class DownloadPackPipelineTest {
     assertTrue(delRes is PipelineResult.Installed)
     assertTrue((delRes as PipelineResult.Installed).deletedSourceGguf)
     assertFalse(sourceKeep.exists())
+  }
+
+  private fun sha256Hex(bytes: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+  private fun inMemoryHttpClient(files: Map<String, ByteArray>): HttpFetchClient = HttpFetchClient { url, rangeStart, _ ->
+    val data = files[url] ?: error("Unexpected URL: $url")
+    val start = (rangeStart ?: 0L).toInt().coerceIn(0, data.size)
+    val slice = data.copyOfRange(start, data.size)
+    object : HttpResponse {
+      override val statusCode: Int = if (start > 0) 206 else 200
+      override val contentLength: Long = slice.size.toLong()
+      override val contentRange: ContentRange? = if (start > 0) {
+        ContentRange.ByteRange(start.toLong(), (data.size - 1).toLong(), data.size.toLong())
+      } else {
+        null
+      }
+      override val etag: String = "\"v1\""
+      override val body: InputStream = ByteArrayInputStream(slice)
+      override fun close() {}
+    }
+  }
+
+  private fun twoFileSpec(
+    mainBytes: ByteArray,
+    visionBytes: ByteArray,
+    mainSha: String = sha256Hex(mainBytes),
+    visionSha: String = sha256Hex(visionBytes),
+  ): DownloadSpec = DownloadSpec(
+    url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+    fileName = "Qwen3.5-2B-Q4_K_M.gguf",
+    expectedBytes = mainBytes.size.toLong(),
+    expectedSha256 = mainSha,
+    vision = VisionFileSpec(
+      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
+      fileName = "Qwen3.5-2B-mmproj-F16.gguf",
+      expectedBytes = visionBytes.size.toLong(),
+      expectedSha256 = visionSha,
+    ),
+  )
+
+  @Test
+  fun twoFileDownloadAndPackUsesCombinedProgressPassesBothAndCleansUpBoth() = runTest {
+    val modelsDir = tempFolder.newFolder("two_file_ok")
+    val visionBytes = ByteArray(40_000) { (it * 7).toByte() }
+    val mainBytes = ByteArray(100_000) { (it * 13).toByte() }
+    val spec = twoFileSpec(mainBytes, visionBytes)
+
+    val downloader = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = inMemoryHttpClient(mapOf(spec.url to mainBytes, spec.vision!!.url to visionBytes)),
+      freeSpaceProvider = { 10_000_000L },
+      headroomBytes = 1_000L,
+      progressIntervalNanos = 0L,
+    )
+    var receivedVision: File? = null
+    val fakePacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult {
+        receivedVision = visionFile
+        assertTrue(inputFile.isFile)
+        assertTrue(visionFile != null && visionFile.isFile)
+        writeDummyFile(outputFile, 80_000)
+        return PackResult.Success(outputFile, outputFile.length())
+      }
+    }
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = downloader,
+      packer = fakePacker,
+      freeSpaceProvider = { 10_000_000L },
+      headroomBytes = 1_000L,
+    )
+
+    val progressTotals = mutableListOf<Long?>()
+    val progressDone = mutableListOf<Long>()
+    val result = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q3_M) { p ->
+      p.downloadProgress?.let {
+        progressTotals += it.totalBytes
+        progressDone += it.bytesDone
+      }
+    }
+
+    assertTrue("Expected Installed, got $result", result is PipelineResult.Installed)
+    assertNotNull(receivedVision)
+    assertTrue(progressTotals.all { it == 140_000L })
+    assertEquals(140_000L, progressDone.last())
+    // Only the final packed .aegon remains; both temporary GGUF files were deleted.
+    assertEquals(listOf("Qwen3.5-2B-q3_m.aegon"), modelsDir.listFiles()?.map { it.name })
+  }
+
+  @Test
+  fun twoFileDownloadChecksCombinedFreeSpace() = runTest {
+    val modelsDir = tempFolder.newFolder("two_file_space")
+    val visionBytes = ByteArray(40_000)
+    val mainBytes = ByteArray(100_000)
+    val spec = twoFileSpec(mainBytes, visionBytes)
+    var httpCalled = false
+    val downloader = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = HttpFetchClient { _, _, _ ->
+        httpCalled = true
+        error("should not be called")
+      },
+      freeSpaceProvider = { 200_000L },
+      headroomBytes = 1_000L,
+    )
+    val fakePacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult = PackResult.Failed("should not reach pack")
+    }
+    // Needs: (100k + 40k) download + (85k + 40k) packed + 1k headroom = 266k. 200k is enough for main-only, not both.
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = downloader,
+      packer = fakePacker,
+      freeSpaceProvider = { 200_000L },
+      headroomBytes = 1_000L,
+    )
+    val res = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q3_M)
+    assertFalse(httpCalled)
+    assertTrue(res is PipelineResult.Failed)
+    assertTrue((res as PipelineResult.Failed).message.contains("Not enough free storage"))
+  }
+
+  @Test
+  fun twoFilePauseAndResumeDuringEachFileCompletesCleanly() = runTest {
+    val modelsDir = tempFolder.newFolder("two_file_resume")
+    val visionBytes = ByteArray(300_000) { (it * 3).toByte() }
+    val mainBytes = ByteArray(400_000) { (it * 5).toByte() }
+    val spec = twoFileSpec(mainBytes, visionBytes)
+    val requestLog = mutableListOf<Pair<String, Long?>>()
+    val client = HttpFetchClient { url, rangeStart, _ ->
+      requestLog += url to rangeStart
+      inMemoryHttpClient(mapOf(spec.url to mainBytes, spec.vision!!.url to visionBytes)).open(url, rangeStart, null)
+    }
+    val downloader = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = client,
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      progressIntervalNanos = 0L,
+    )
+    val fakePacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult {
+        assertEquals(mainBytes.size.toLong(), inputFile.length())
+        assertEquals(visionBytes.size.toLong(), visionFile?.length())
+        writeDummyFile(outputFile, 250_000)
+        return PackResult.Success(outputFile, outputFile.length())
+      }
+    }
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = downloader,
+      packer = fakePacker,
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+    )
+
+    // Pause during file 1 (vision).
+    val pause1 = PipelineControl()
+    val res1 = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q3_M, pause1) { p ->
+      if ((p.downloadProgress?.bytesDone ?: 0L) >= 128_000L) {
+        pause1.pause()
+      }
+    }
+    assertTrue("Expected PausedDownload on file 1, got $res1", res1 is PipelineResult.PausedDownload)
+    assertEquals(700_000L, (res1 as PipelineResult.PausedDownload).totalBytes)
+
+    // Resume, finish file 1, then pause during file 2 (main).
+    val pause2 = PipelineControl()
+    val res2 = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q3_M, pause2) { p ->
+      if ((p.downloadProgress?.bytesDone ?: 0L) >= 428_000L) {
+        pause2.pause()
+      }
+    }
+    assertTrue("Expected PausedDownload on file 2, got $res2", res2 is PipelineResult.PausedDownload)
+    assertTrue(File(modelsDir, spec.vision!!.fileName).isFile)
+
+    // Resume again: must NOT re-download vision file; resumes main file and finishes cleanly.
+    val beforeFinalRequests = requestLog.size
+    val res3 = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q3_M)
+    assertTrue("Expected Installed after second resume, got $res3", res3 is PipelineResult.Installed)
+    val finalRequests = requestLog.drop(beforeFinalRequests)
+    assertEquals(1, finalRequests.size)
+    assertEquals(spec.url, finalRequests.single().first)
+    assertTrue((finalRequests.single().second ?: 0L) > 0L)
+    assertEquals(listOf("Qwen3.5-2B-q3_m.aegon"), modelsDir.listFiles()?.map { it.name })
+  }
+
+  @Test
+  fun twoFileCancelAtEachStageLeavesNoOrphanFiles() = runTest {
+    val visionBytes = ByteArray(300_000) { it.toByte() }
+    val mainBytes = ByteArray(400_000) { (it * 2).toByte() }
+    val spec = twoFileSpec(mainBytes, visionBytes)
+
+    // 1) Cancel during file 1 (vision)
+    val dir1 = tempFolder.newFolder("cancel_f1")
+    val pipe1 = DownloadPackPipeline(
+      modelsDir = dir1,
+      downloader = ModelDownloader(
+        modelsDir = dir1,
+        httpClient = inMemoryHttpClient(mapOf(spec.url to mainBytes, spec.vision!!.url to visionBytes)),
+        freeSpaceProvider = { 50_000_000L },
+        headroomBytes = 1_000L,
+        progressIntervalNanos = 0L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = PackResult.Failed("should not pack")
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+    )
+    val c1 = PipelineControl()
+    val r1 = pipe1.runDownloadAndPack(spec, DownloadPackChoice.Q3_M, c1) { p ->
+      if ((p.downloadProgress?.bytesDone ?: 0L) >= 128_000L) c1.cancel()
+    }
+    assertTrue(r1 is PipelineResult.Cancelled)
+    assertTrue("Orphans after cancel on file 1: ${dir1.listFiles()?.map { it.name }}", dir1.listFiles().isNullOrEmpty())
+
+    // 2) Cancel during file 2 (main) — completed vision file MUST also be removed
+    val dir2 = tempFolder.newFolder("cancel_f2")
+    val visionUrl = requireNotNull(spec.vision).url
+    val pipe2 = DownloadPackPipeline(
+      modelsDir = dir2,
+      downloader = ModelDownloader(
+        modelsDir = dir2,
+        httpClient = inMemoryHttpClient(mapOf(spec.url to mainBytes, visionUrl to visionBytes)),
+        freeSpaceProvider = { 50_000_000L },
+        headroomBytes = 1_000L,
+        progressIntervalNanos = 0L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = PackResult.Failed("should not pack")
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+    )
+    val c2 = PipelineControl()
+    val r2 = pipe2.runDownloadAndPack(spec, DownloadPackChoice.Q3_M, c2) { p ->
+      if ((p.downloadProgress?.bytesDone ?: 0L) >= 428_000L) c2.cancel()
+    }
+    assertTrue(r2 is PipelineResult.Cancelled)
+    assertTrue("Orphans after cancel on file 2: ${dir2.listFiles()?.map { it.name }}", dir2.listFiles().isNullOrEmpty())
+
+    // 3) Cancel during packing (keepSourceGguf = false) — both GGUFs and .aegon.tmp removed
+    val dir3 = tempFolder.newFolder("cancel_pack")
+    val c3 = PipelineControl()
+    val pipe3 = DownloadPackPipeline(
+      modelsDir = dir3,
+      downloader = ModelDownloader(
+        modelsDir = dir3,
+        httpClient = inMemoryHttpClient(mapOf(spec.url to mainBytes, visionUrl to visionBytes)),
+        freeSpaceProvider = { 50_000_000L },
+        headroomBytes = 1_000L,
+        progressIntervalNanos = 0L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult {
+          writeDummyFile(File(outputFile.parentFile, "${outputFile.name}.tmp"), 512)
+          c3.cancel(keepSourceGguf = false)
+          return PackResult.Cancelled
+        }
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+    )
+    val r3 = pipe3.runDownloadAndPack(spec, DownloadPackChoice.Q3_M, c3)
+    assertTrue(r3 is PipelineResult.Cancelled)
+    assertTrue("Orphans after cancel on pack: ${dir3.listFiles()?.map { it.name }}", dir3.listFiles().isNullOrEmpty())
+  }
+
+  @Test
+  fun twoFileHashFailureOnEitherFileLeavesNoOrphanFiles() = runTest {
+    val visionBytes = ByteArray(64_000) { (it * 11).toByte() }
+    val mainBytes = ByteArray(80_000) { (it * 19).toByte() }
+    val badSha = "0".repeat(64)
+
+    // 1) Hash failure on vision file (file 1)
+    val dir1 = tempFolder.newFolder("hash_fail_vision")
+    val specBadVision = twoFileSpec(mainBytes, visionBytes, visionSha = badSha)
+    val pipe1 = DownloadPackPipeline(
+      modelsDir = dir1,
+      downloader = ModelDownloader(
+        modelsDir = dir1,
+        httpClient = inMemoryHttpClient(mapOf(specBadVision.url to mainBytes, specBadVision.vision!!.url to visionBytes)),
+        freeSpaceProvider = { 50_000_000L },
+        headroomBytes = 1_000L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = PackResult.Failed("should not pack")
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+    )
+    val res1 = pipe1.runDownloadAndPack(specBadVision, DownloadPackChoice.Q3_M)
+    assertTrue(res1 is PipelineResult.Failed)
+    assertFalse((res1 as PipelineResult.Failed).canResumeDownload)
+    assertTrue("Orphans after vision hash fail: ${dir1.listFiles()?.map { it.name }}", dir1.listFiles().isNullOrEmpty())
+
+    // 2) Hash failure on main file (file 2) — completed vision file must also be removed
+    val dir2 = tempFolder.newFolder("hash_fail_main")
+    val specBadMain = twoFileSpec(mainBytes, visionBytes, mainSha = badSha)
+    val pipe2 = DownloadPackPipeline(
+      modelsDir = dir2,
+      downloader = ModelDownloader(
+        modelsDir = dir2,
+        httpClient = inMemoryHttpClient(mapOf(specBadMain.url to mainBytes, specBadMain.vision!!.url to visionBytes)),
+        freeSpaceProvider = { 50_000_000L },
+        headroomBytes = 1_000L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = PackResult.Failed("should not pack")
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+    )
+    val res2 = pipe2.runDownloadAndPack(specBadMain, DownloadPackChoice.Q3_M)
+    assertTrue(res2 is PipelineResult.Failed)
+    assertFalse((res2 as PipelineResult.Failed).canResumeDownload)
+    assertTrue("Orphans after main hash fail: ${dir2.listFiles()?.map { it.name }}", dir2.listFiles().isNullOrEmpty())
+  }
+
+  @Test
+  fun runPackOnlyAutoUsesFullSizeCompanionVisionFileAndCleansItWithoutDeletingKeptMainGguf() = runTest {
+    val modelsDir = tempFolder.newFolder("optimize_existing_vision")
+    val visionSpec = VisionFileSpec(
+      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
+      fileName = "Qwen3.5-2B-mmproj-F16.gguf",
+      expectedBytes = 4_000L,
+      expectedSha256 = "a".repeat(64),
+    )
+    val testPreset = ModelCatalog.QWEN_35_2B.copy(sizeBytes = 10_000L, vision = visionSpec)
+    val mainGguf = writeDummyFile(File(modelsDir, testPreset.fileName), 10_000)
+    val visionGguf = writeDummyFile(File(modelsDir, visionSpec.fileName), 4_000)
+
+    val seenVisionFiles = mutableListOf<File?>()
+    val fakePacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult {
+        seenVisionFiles += visionFile
+        writeDummyFile(outputFile, 8_000)
+        return PackResult.Success(outputFile, outputFile.length())
+      }
+    }
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloadRunner = ModelDownloadRunner { _, _, _ -> DownloadResult.Cancelled },
+      packer = fakePacker,
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 500L,
+      catalog = listOf(testPreset),
+    )
+
+    // 1) Truncated vision file must NOT be passed to packer.
+    val partialVision = writeDummyFile(File(modelsDir, visionSpec.fileName), 1_234)
+    val partialRes = pipeline.runPackOnly(
+      sourceGgufFile = mainGguf,
+      profile = PackProfile.Q3_S,
+      deleteSourceOnComplete = false,
+    )
+    assertTrue(partialRes is PipelineResult.Installed)
+    assertNull(seenVisionFiles.last())
+    assertTrue(mainGguf.exists())
+    assertTrue(partialVision.exists())
+
+    // 2) Full-size vision file with deleteSourceOnComplete = false:
+    // passes vision to packer, removes vision after success, keeps user's main .gguf.
+    writeDummyFile(visionGguf, 4_000)
+    val keepMainRes = pipeline.runPackOnly(
+      sourceGgufFile = mainGguf,
+      profile = PackProfile.Q3_M,
+      deleteSourceOnComplete = false,
+    )
+    assertTrue(keepMainRes is PipelineResult.Installed)
+    assertEquals(visionGguf.absolutePath, seenVisionFiles.last()?.absolutePath)
+    assertFalse("Vision file must be deleted after pack succeeds", visionGguf.exists())
+    assertTrue("User's own main .gguf must be kept when deleteSourceOnComplete=false", mainGguf.exists())
+
+    // 3) Full-size vision file with deleteSourceOnComplete = true (optimizeExistingModel):
+    // passes vision to packer and removes both temporary files on success.
+    writeDummyFile(visionGguf, 4_000)
+    val deleteBothRes = pipeline.runPackOnly(
+      sourceGgufFile = mainGguf,
+      profile = PackProfile.Q4,
+      deleteSourceOnComplete = true,
+    )
+    assertTrue(deleteBothRes is PipelineResult.Installed)
+    assertEquals(visionGguf.absolutePath, seenVisionFiles.last()?.absolutePath)
+    assertFalse(visionGguf.exists())
+    assertFalse(mainGguf.exists())
   }
 }

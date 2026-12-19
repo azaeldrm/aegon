@@ -8,7 +8,10 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import dev.aegon.chat.chat.ChatController
+import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatTemplateFamily
+import dev.aegon.chat.chat.ImageDecodeException
+import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.AegonPacker
@@ -23,7 +26,9 @@ import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.DownloadStart
 import dev.aegon.chat.models.HttpUrlConnectionFetchClient
 import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.models.ModelDownloader
+import dev.aegon.chat.models.ModelPreset
 import dev.aegon.chat.models.ModelStore
 import dev.aegon.chat.models.ModelUrlValidator
 import dev.aegon.chat.models.PendingDownload
@@ -94,6 +99,7 @@ data class ModelManagerUiState(
   val failedPackChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
   /** Copy that could not be optimized. It is kept, so Retry optimizes again without downloading. */
   val failedSource: File? = null,
+  val failedVisionSource: File? = null,
   val transferOrigin: TransferOrigin = TransferOrigin.DOWNLOAD,
   val isScanning: Boolean = false,
   /** False until the first scan of the device has finished, so the UI can tell "none" from "not known yet". */
@@ -179,8 +185,11 @@ class AegonChatApp : Application() {
   @Volatile private var activePipelineControl: PipelineControl? = null
   private var importJob: Job? = null
   private var resumeOptimizeOnStart = false
+  private var replacingModelId: String? = null
   private var idleReleaseJob: Job? = null
   private var lastObservedSettings: AppSettings = AppSettings()
+  // Whole-second floor matches filesystem mtime granularity so files created right at startup are kept.
+  private val processStartMs: Long = (System.currentTimeMillis() / 1000L) * 1000L
 
   override fun onCreate() {
     super.onCreate()
@@ -222,6 +231,23 @@ class AegonChatApp : Application() {
     )
     engine = AegonEngine(this)
     chatController = ChatController(engine = engine, scope = appScope)
+
+    // Remove leftover cached photos from previous runs without touching in-flight camera captures
+    // or anything attached in this process.
+    appScope.launch(Dispatchers.IO) {
+      val keepPaths = buildSet {
+        chatController.pendingAttachments.value.forEach { add(it.filePath) }
+        chatController.messages.value.forEach { msg -> msg.images.forEach { add(it.filePath) } }
+      }
+      runCatching {
+        ImageDecoder.cleanupStaleCaches(
+          chatImagesDir = ImageDecoder.imagesCacheDir(this@AegonChatApp),
+          cameraCapturesDir = ImageDecoder.cameraCapturesDir(this@AegonChatApp),
+          processStartMs = processStartMs,
+          keepPaths = keepPaths,
+        )
+      }
+    }
 
     settings = settingsStore.settings.stateIn(
       scope = appScope,
@@ -283,7 +309,7 @@ class AegonChatApp : Application() {
         val installed = listFinishedModels()
         val active = modelStore.activeModel(installed)
         val freeBytes = availableModelsSpaceBytes()
-        val pending = downloader.listPendingDownloads()
+        val pending = listCombinedPendingDownloads()
         RefreshSnapshot(
           installed = installed,
           active = active,
@@ -318,6 +344,13 @@ class AegonChatApp : Application() {
 
   private fun listFinishedModels(justFinished: String? = null): List<InstalledModel> =
     _modelManagerState.value.finishedModels(modelStore.listInstalled(), justFinished)
+
+  private fun listCombinedPendingDownloads(): List<PendingDownload> =
+    downloader.listCombinedPendingDownloads()
+
+  private fun clearCompanionDownloads(fileName: String) {
+    downloader.clearCompanionDownload(fileName)
+  }
 
   fun selectActiveModel(modelId: String) {
     appScope.launch {
@@ -368,6 +401,7 @@ class AegonChatApp : Application() {
           availableFreeBytes = availableModelsSpaceBytes(),
           pausedPack = clearedPausedPack,
           failedSource = current.failedSource.takeUnless { failedSourceGone },
+          failedVisionSource = current.failedVisionSource.takeUnless { failedSourceGone },
           transferError = current.transferError.takeUnless { failedSourceGone },
           recentlyInstalledModelId = current.recentlyInstalledModelId.takeUnless { it == modelId },
           statusBanner = "Model deleted.",
@@ -379,6 +413,7 @@ class AegonChatApp : Application() {
   fun startDownloadAndPack(
     spec: DownloadSpec,
     packChoice: DownloadPackChoice,
+    replacesModelId: String? = null,
   ) {
     val state = _modelManagerState.value
     if (state.isTransferActive) return
@@ -391,7 +426,8 @@ class AegonChatApp : Application() {
       DownloadStart.DOWNLOAD -> Unit
       DownloadStart.OPTIMIZE_EXISTING -> {
         val origin = if (state.unfinishedSourceName == target.name) state.transferOrigin else TransferOrigin.EXISTING
-        startOptimize(target, packChoice.profile ?: PackProfile.DEFAULT, origin)
+        val visionFile = ModelCatalog.companionVisionFile(modelsDir, spec.fileName)
+        startOptimize(target, packChoice.profile ?: PackProfile.DEFAULT, origin, visionFile)
         return
       }
       DownloadStart.NAME_TAKEN -> {
@@ -401,6 +437,7 @@ class AegonChatApp : Application() {
         return
       }
     }
+    replacingModelId = replacesModelId
     _modelManagerState.update {
       it.copy(
         errorMessage = null,
@@ -408,6 +445,7 @@ class AegonChatApp : Application() {
         statusBanner = null,
         failedSpec = null,
         failedSource = null,
+        failedVisionSource = null,
         failedCanResume = false,
         pausedPack = null,
         transferOrigin = TransferOrigin.DOWNLOAD,
@@ -416,10 +454,21 @@ class AegonChatApp : Application() {
     ModelTransferService.startDownloadAndPack(this, spec, packChoice)
   }
 
+  /** Re-downloads a previously installed preset with image support through the normal job. */
+  fun getImageSupport(model: InstalledModel, preset: ModelPreset) {
+    val profile = PackProfile.fromTag(model.quantTag) ?: settings.value.profile
+    startDownloadAndPack(
+      spec = preset.toDownloadSpec(),
+      packChoice = DownloadPackChoice.of(profile),
+      replacesModelId = model.id,
+    )
+  }
+
   /** Optimizes a model that was installed before the app did this by itself. */
   fun optimizeExistingModel(model: InstalledModel, profile: PackProfile) {
     if (_modelManagerState.value.isTransferActive) return
-    startOptimize(model.file, profile, TransferOrigin.EXISTING)
+    val visionFile = ModelCatalog.companionVisionFile(modelsDir, model.file.name)
+    startOptimize(model.file, profile, TransferOrigin.EXISTING, visionFile = visionFile)
   }
 
   /**
@@ -427,16 +476,27 @@ class AegonChatApp : Application() {
    * refuse to start the work while the app is in the background; it is then left paused and continues
    * when the app is opened again.
    */
-  private fun startOptimize(source: File, profile: PackProfile, origin: TransferOrigin) {
+  private fun startOptimize(
+    source: File,
+    profile: PackProfile,
+    origin: TransferOrigin,
+    visionFile: File? = null,
+  ) {
     _modelManagerState.update {
       it.copy(
         errorMessage = null,
         transferError = null,
         statusBanner = null,
         // Waiting until the service reports that it started, so the source is never listed as a model.
-        pausedPack = PipelineResult.PausedPack(source, profile, deleteSourceOnComplete = true),
+        pausedPack = PipelineResult.PausedPack(
+          sourceGgufFile = source,
+          profile = profile,
+          deleteSourceOnComplete = true,
+          visionGgufFile = visionFile,
+        ),
         failedSpec = null,
         failedSource = null,
+        failedVisionSource = null,
         failedCanResume = false,
         transferOrigin = origin,
       )
@@ -447,6 +507,7 @@ class AegonChatApp : Application() {
         sourceFile = source,
         profile = profile,
         deleteSource = true,
+        visionFile = visionFile,
       )
     } catch (e: IllegalStateException) {
       Log.w(TAG, "Optimizing has to wait for the app to be open: ${e.message}")
@@ -459,7 +520,7 @@ class AegonChatApp : Application() {
     val state = _modelManagerState.value
     val paused = state.pausedPack ?: return
     if (state.isTransferActive) return
-    startOptimize(paused.sourceGgufFile, paused.profile, state.transferOrigin)
+    startOptimize(paused.sourceGgufFile, paused.profile, state.transferOrigin, paused.visionGgufFile)
   }
 
   /** Retry after a failure: optimizes the copy that was kept, or downloads (continues) again. */
@@ -470,8 +531,13 @@ class AegonChatApp : Application() {
     val spec = state.failedSpec
     when {
       source != null && source.exists() ->
-        startOptimize(source, state.failedPackChoice.profile ?: PackProfile.DEFAULT, state.transferOrigin)
-      spec != null -> startDownloadAndPack(spec, state.failedPackChoice)
+        startOptimize(
+          source = source,
+          profile = state.failedPackChoice.profile ?: PackProfile.DEFAULT,
+          origin = state.transferOrigin,
+          visionFile = state.failedVisionSource?.takeIf { it.exists() },
+        )
+      spec != null -> startDownloadAndPack(spec, state.failedPackChoice, replacesModelId = replacingModelId)
     }
   }
 
@@ -479,19 +545,24 @@ class AegonChatApp : Application() {
   fun discardTransfer() {
     val state = _modelManagerState.value
     if (state.isTransferActive) return
+    replacingModelId = null
     val partial = state.failedSpec?.fileName
     val source = (state.pausedPack?.sourceGgufFile ?: state.failedSource)
+      ?.takeIf { state.transferOrigin != TransferOrigin.EXISTING }
+    val visionSource = (state.pausedPack?.visionGgufFile ?: state.failedVisionSource)
       ?.takeIf { state.transferOrigin != TransferOrigin.EXISTING }
     appScope.launch {
       withContext(Dispatchers.IO) {
         source?.delete()
-        if (partial != null) downloader.clearPartialDownload(partial)
+        visionSource?.delete()
+        if (partial != null) clearCompanionDownloads(partial)
       }
       _modelManagerState.update {
         it.copy(
           pausedPack = null,
           failedSpec = null,
           failedSource = null,
+          failedVisionSource = null,
           failedCanResume = false,
           errorMessage = null,
           transferError = null,
@@ -526,7 +597,7 @@ class AegonChatApp : Application() {
   fun clearPendingDownload(fileName: String) {
     appScope.launch {
       withContext(Dispatchers.IO) {
-        downloader.clearPartialDownload(fileName)
+        clearCompanionDownloads(fileName)
       }
       _modelManagerState.update {
         it.copy(
@@ -694,17 +765,84 @@ class AegonChatApp : Application() {
     }
   }
 
-  fun sendMessage(rawText: String) {
+  fun sendMessage(rawText: String, images: List<ChatImageAttachment> = emptyList()) {
     idleReleaseJob?.cancel()
     val model = _modelManagerState.value.activeModel
     val job = chatController.sendMessage(
       rawText = rawText,
       model = model,
       settings = settings.value,
+      images = images,
     )
     job?.invokeOnCompletion {
       scheduleIdleRelease()
     }
+  }
+
+  fun attachImagesFromUris(uris: List<Uri>) {
+    if (uris.isEmpty()) return
+    appScope.launch {
+      val cacheDir = ImageDecoder.imagesCacheDir(this@AegonChatApp)
+      var remaining = ChatController.MAX_ATTACHED_IMAGES - chatController.pendingAttachments.value.size
+      if (remaining <= 0) {
+        chatController.setAttachmentError("You can attach up to ${ChatController.MAX_ATTACHED_IMAGES} images.")
+        return@launch
+      }
+      for (uri in uris) {
+        if (remaining <= 0) {
+          chatController.setAttachmentError("You can attach up to ${ChatController.MAX_ATTACHED_IMAGES} images.")
+          break
+        }
+        try {
+          val attachment = ImageDecoder.importFromUri(contentResolver, uri, cacheDir)
+          if (chatController.addAttachment(attachment)) {
+            remaining -= 1
+          } else {
+            break
+          }
+        } catch (e: ImageDecodeException) {
+          chatController.setAttachmentError(e.message)
+        } catch (_: Throwable) {
+          chatController.setAttachmentError("Couldn't open that image. Try another photo.")
+        }
+      }
+    }
+  }
+
+  fun attachCapturedPhoto(captureFile: File, success: Boolean) {
+    if (!success || !captureFile.isFile || captureFile.length() <= 0L) {
+      runCatching { captureFile.delete() }
+      return
+    }
+    appScope.launch {
+      val cacheDir = ImageDecoder.imagesCacheDir(this@AegonChatApp)
+      try {
+        val attachment = ImageDecoder.importFromUri(
+          contentResolver = contentResolver,
+          uri = Uri.fromFile(captureFile),
+          cacheDir = cacheDir,
+        )
+        chatController.addAttachment(attachment)
+      } catch (e: ImageDecodeException) {
+        chatController.setAttachmentError(e.message)
+      } catch (_: Throwable) {
+        chatController.setAttachmentError("Couldn't read that photo. Try taking it again.")
+      } finally {
+        runCatching { captureFile.delete() }
+      }
+    }
+  }
+
+  fun removePendingImage(id: String) {
+    chatController.removeAttachment(id)
+  }
+
+  fun clearPendingImages() {
+    chatController.clearPendingAttachments()
+  }
+
+  fun dismissAttachmentError() {
+    chatController.setAttachmentError(null)
   }
 
   fun regenerateLast() {
@@ -791,6 +929,10 @@ class AegonChatApp : Application() {
 
         is PipelineResult.Cancelled -> {
           val kept = result.keptSourceFile?.takeIf { it.exists() }
+          val keptVision = result.keptVisionFile?.takeIf { it.exists() }
+          if (kept == null) {
+            replacingModelId = null
+          }
           _modelManagerState.update {
             if (kept != null && it.transferOrigin != TransferOrigin.EXISTING) {
               // Cancelled from the notification: the download is worth keeping, so it waits as paused.
@@ -800,6 +942,7 @@ class AegonChatApp : Application() {
                   sourceGgufFile = kept,
                   profile = it.activeTransfer?.packProfile ?: PackProfile.DEFAULT,
                   deleteSourceOnComplete = true,
+                  visionGgufFile = keptVision,
                 ),
               )
             } else {
@@ -821,6 +964,7 @@ class AegonChatApp : Application() {
               transferError = message.takeIf { hasCard },
               failedSpec = result.failedSpec,
               failedSource = result.keptSourceFile,
+              failedVisionSource = result.keptVisionFile,
               failedCanResume = result.canResumeDownload,
               failedPackChoice = choice,
             )
@@ -833,13 +977,34 @@ class AegonChatApp : Application() {
 
   private suspend fun onNewModelInstalled(modelFile: File) {
     val previousActive = _modelManagerState.value.activeModel
-    // Optimizing the active model replaces its file, so the new one takes its place.
-    val replacedActive = previousActive != null && !previousActive.file.exists()
-    val hadActiveBefore = previousActive != null && !replacedActive
-    val installed = withContext(Dispatchers.IO) { listFinishedModels(justFinished = modelFile.name) }
-    val installedEntry = installed.firstOrNull { it.file.name == modelFile.name }
+    val replaceId = replacingModelId
+    replacingModelId = null
 
-    val active = if (!hadActiveBefore && installedEntry != null) {
+    var finalFile = modelFile
+    var replacedOldActive = false
+    if (replaceId != null && replaceId != modelFile.name) {
+      val oldFile = File(modelsDir, replaceId)
+      if (oldFile.exists()) {
+        val wasActive = previousActive?.id == replaceId
+        if (wasActive) {
+          chatController.releaseEngine().join()
+          replacedOldActive = true
+        }
+        withContext(Dispatchers.IO) {
+          if (oldFile.delete() && modelFile.renameTo(oldFile)) {
+            finalFile = oldFile
+          }
+        }
+      }
+    }
+
+    // Optimizing the active model replaces its file, so the new one takes its place.
+    val replacedActive = replacedOldActive || (previousActive != null && !previousActive.file.exists())
+    val hadActiveBefore = previousActive != null && !replacedActive
+    val installed = withContext(Dispatchers.IO) { listFinishedModels(justFinished = finalFile.name) }
+    val installedEntry = installed.firstOrNull { it.file.name == finalFile.name }
+
+    val active = if ((!hadActiveBefore || replacedOldActive) && installedEntry != null) {
       withContext(Dispatchers.IO) { modelStore.setActiveModel(installedEntry.id) }
       installedEntry
     } else {
@@ -855,7 +1020,7 @@ class AegonChatApp : Application() {
         installed = installed,
         activeModel = active,
         availableFreeBytes = availableModelsSpaceBytes(),
-        pendingDownloads = withContext(Dispatchers.IO) { downloader.listPendingDownloads() },
+        pendingDownloads = withContext(Dispatchers.IO) { listCombinedPendingDownloads() },
         activeTransfer = null,
         importProgress = null,
         pausedPack = null,
@@ -865,6 +1030,7 @@ class AegonChatApp : Application() {
         transferError = null,
         failedSpec = null,
         failedSource = null,
+        failedVisionSource = null,
         failedCanResume = false,
       )
     }

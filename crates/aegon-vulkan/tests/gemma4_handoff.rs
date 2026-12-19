@@ -519,6 +519,7 @@ fn gemma4_vulkan_import_validation() {
     let bad_arch_view = VhfTransferView {
         arch: "qwen35",
         pos: orig_pos,
+        rope_delta: 0,
         layers: &[],
         logits: &orig_logits,
     };
@@ -529,6 +530,7 @@ fn gemma4_vulkan_import_validation() {
     let bad_pos_view = VhfTransferView {
         arch: "gemma4",
         pos: max_ctx + 1,
+        rope_delta: 0,
         layers: &[],
         logits: &orig_logits,
     };

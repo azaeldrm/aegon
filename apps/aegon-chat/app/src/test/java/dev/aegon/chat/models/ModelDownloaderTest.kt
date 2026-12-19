@@ -638,6 +638,40 @@ class ModelDownloaderTest {
     assertNull(ContentRange.parse("items 0-10/20"))
   }
 
+  @Test
+  fun finishedVisionFileWithoutMainFileShowsAsResumableAndDiscardablePausedDownload() {
+    val preset = ModelCatalog.QWEN_35_2B
+    val vision = requireNotNull(preset.vision)
+    val downloader = newDownloader()
+
+    // Simulate process death or network drop after vision finished and before main wrote any bytes.
+    val visionFile = File(modelsDir, vision.fileName)
+    java.io.RandomAccessFile(visionFile, "rw").use { it.setLength(vision.expectedBytes) }
+
+    val pendingList = downloader.listCombinedPendingDownloads()
+    assertEquals(1, pendingList.size)
+    val pending = pendingList.single()
+    assertEquals(preset.url, pending.url)
+    assertEquals(preset.fileName, pending.fileName)
+    assertEquals(vision.expectedBytes, pending.partBytes)
+    assertEquals(preset.totalDownloadBytes, pending.expectedBytes)
+
+    // If a pack .aegon.tmp is in progress, it must not be reported as a paused download.
+    val packTmp = File(modelsDir, "Qwen3.5-2B-q3_m.aegon.tmp").apply { writeBytes(byteArrayOf(1)) }
+    assertTrue(downloader.listCombinedPendingDownloads().isEmpty())
+    assertTrue(packTmp.delete())
+
+    // If the main .gguf already exists (waiting to be optimized), it must not show as a paused download.
+    val mainFile = File(modelsDir, preset.fileName).apply { writeBytes(byteArrayOf(1, 2, 3)) }
+    assertTrue(downloader.listCombinedPendingDownloads().isEmpty())
+    assertTrue(mainFile.delete())
+
+    // Discarding removes the finished vision file so ~1 GB is never left hidden.
+    downloader.clearCompanionDownload(pending.fileName)
+    assertFalse(visionFile.exists())
+    assertTrue(downloader.listCombinedPendingDownloads().isEmpty())
+  }
+
   companion object {
     private fun sha256Hex(bytes: ByteArray): String {
       val md = MessageDigest.getInstance("SHA-256")

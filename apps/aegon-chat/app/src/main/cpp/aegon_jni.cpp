@@ -29,12 +29,15 @@ jclass g_exception_class = nullptr;
 jmethodID g_exception_ctor = nullptr;
 jclass g_stats_class = nullptr;
 jmethodID g_stats_ctor = nullptr;
+jclass g_vision_stats_class = nullptr;
+jmethodID g_vision_stats_ctor = nullptr;
 
 std::mutex g_cancel_mutex;
 std::unordered_map<jlong, std::shared_ptr<std::atomic<bool>>> g_active_cancels;
 
 constexpr const char* kExceptionClassName = "dev/aegon/chat/engine/AegonNativeException";
 constexpr const char* kStatsClassName = "dev/aegon/chat/engine/NativeStats";
+constexpr const char* kVisionStatsClassName = "dev/aegon/chat/engine/NativeVisionStats";
 
 const char* status_name(aegon_status_t status) {
     switch (status) {
@@ -690,6 +693,14 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
         env->ExceptionClear();
     }
 
+    if (jclass vstats_cls = env->FindClass(kVisionStatsClassName)) {
+        g_vision_stats_class = static_cast<jclass>(env->NewGlobalRef(vstats_cls));
+        g_vision_stats_ctor = env->GetMethodID(vstats_cls, "<init>", "(IIDI)V");
+        env->DeleteLocalRef(vstats_cls);
+    } else {
+        env->ExceptionClear();
+    }
+
     return JNI_VERSION_1_6;
 }
 
@@ -714,6 +725,11 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* /*reserved*/) {
             env->DeleteGlobalRef(g_stats_class);
             g_stats_class = nullptr;
             g_stats_ctor = nullptr;
+        }
+        if (g_vision_stats_class != nullptr) {
+            env->DeleteGlobalRef(g_vision_stats_class);
+            g_vision_stats_class = nullptr;
+            g_vision_stats_ctor = nullptr;
         }
     }
     g_jvm = nullptr;
@@ -830,6 +846,19 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeFreeModel(
     if (model_ptr != 0) {
         aegon_model_free(from_handle<aegon_model_t>(model_ptr));
     }
+}
+
+JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeModelHasVision(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong model_ptr
+) {
+    if (model_ptr == 0) {
+        return JNI_FALSE;
+    }
+    return aegon_model_has_vision(from_handle<const aegon_model_t>(model_ptr)) != 0
+        ? JNI_TRUE
+        : JNI_FALSE;
 }
 
 JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateSession(
@@ -1106,6 +1135,187 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerate
     return was_cancelled ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGenerateMultimodal(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong session_ptr,
+    jbyteArray prompt_utf8,
+    jobjectArray images_rgb,
+    jintArray widths,
+    jintArray heights,
+    jintArray max_tokens_per_image,
+    jint max_new_tokens,
+    jobject callback
+) {
+    if (session_ptr == 0 || prompt_utf8 == nullptr) {
+        throw_invalid_arg(env, "session_ptr and prompt_utf8 must be non-null");
+        return JNI_FALSE;
+    }
+
+    std::vector<char> prompt_bytes;
+    if (!copy_jbytearray(env, prompt_utf8, prompt_bytes)) {
+        if (!env->ExceptionCheck()) {
+            throw_invalid_arg(env, "Failed to read prompt_utf8 byte array");
+        }
+        return JNI_FALSE;
+    }
+
+    const jsize image_count = (images_rgb != nullptr) ? env->GetArrayLength(images_rgb) : 0;
+    if (image_count < 0) {
+        throw_invalid_arg(env, "Invalid images array length");
+        return JNI_FALSE;
+    }
+
+    std::vector<std::vector<uint8_t>> image_buffers;
+    std::vector<aegon_image_t> c_images;
+
+    if (image_count > 0) {
+        if (widths == nullptr || heights == nullptr || max_tokens_per_image == nullptr) {
+            throw_invalid_arg(env, "widths, heights, and max_tokens_per_image must be non-null");
+            return JNI_FALSE;
+        }
+        if (env->GetArrayLength(widths) != image_count ||
+            env->GetArrayLength(heights) != image_count ||
+            env->GetArrayLength(max_tokens_per_image) != image_count) {
+            throw_invalid_arg(env, "Image metadata array lengths must match images_rgb length");
+            return JNI_FALSE;
+        }
+
+        const auto count = static_cast<size_t>(image_count);
+        std::vector<jint> w_vec(count);
+        std::vector<jint> h_vec(count);
+        std::vector<jint> mt_vec(count);
+
+        env->GetIntArrayRegion(widths, 0, image_count, w_vec.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
+        env->GetIntArrayRegion(heights, 0, image_count, h_vec.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
+        env->GetIntArrayRegion(max_tokens_per_image, 0, image_count, mt_vec.data());
+        if (env->ExceptionCheck()) return JNI_FALSE;
+
+        image_buffers.resize(count);
+        c_images.resize(count);
+
+        for (jsize i = 0; i < image_count; ++i) {
+            const auto idx = static_cast<size_t>(i);
+            const jint w = w_vec[idx];
+            const jint h = h_vec[idx];
+            if (w <= 0 || h <= 0) {
+                throw_invalid_arg(env, "Image width and height must be positive");
+                return JNI_FALSE;
+            }
+            const uint64_t expected_bytes =
+                static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 3u;
+            if (expected_bytes > static_cast<uint64_t>(std::numeric_limits<jsize>::max())) {
+                throw_invalid_arg(env, "Image byte size exceeds JNI limit");
+                return JNI_FALSE;
+            }
+
+            jobject obj = env->GetObjectArrayElement(images_rgb, i);
+            if (env->ExceptionCheck()) {
+                return JNI_FALSE;
+            }
+            if (obj == nullptr) {
+                throw_invalid_arg(env, "Image pixel array element must be non-null");
+                return JNI_FALSE;
+            }
+            auto elem = static_cast<jbyteArray>(obj);
+            const jsize byte_len = env->GetArrayLength(elem);
+            if (byte_len < 0 || static_cast<uint64_t>(byte_len) != expected_bytes) {
+                env->DeleteLocalRef(elem);
+                throw_invalid_arg(env, "Image pixel array length does not match width * height * 3");
+                return JNI_FALSE;
+            }
+
+            // Copy pixel data into native memory so GC arrays are never pinned across inference.
+            image_buffers[idx].resize(static_cast<size_t>(expected_bytes));
+            env->GetByteArrayRegion(
+                elem,
+                0,
+                byte_len,
+                reinterpret_cast<jbyte*>(image_buffers[idx].data())
+            );
+            env->DeleteLocalRef(elem);
+            if (env->ExceptionCheck()) {
+                return JNI_FALSE;
+            }
+
+            c_images[idx].rgb = image_buffers[idx].data();
+            c_images[idx].width = static_cast<uint32_t>(w);
+            c_images[idx].height = static_cast<uint32_t>(h);
+            c_images[idx].stride = 0u;
+            c_images[idx].max_tokens = mt_vec[idx] > 0 ? static_cast<uint32_t>(mt_vec[idx]) : 0u;
+        }
+    }
+
+    TokenCallbackContext cb_ctx{};
+    JavaVM* vm = g_jvm;
+    if (vm == nullptr) {
+        env->GetJavaVM(&vm);
+    }
+    cb_ctx.jvm = vm;
+    cb_ctx.cancel_flag = std::make_shared<std::atomic<bool>>(false);
+
+    ActiveCancelRegistration cancel_guard(session_ptr, cb_ctx.cancel_flag);
+
+    if (callback != nullptr) {
+        jclass cb_cls = env->GetObjectClass(callback);
+        if (cb_cls == nullptr) {
+            throw_invalid_arg(env, "Failed to inspect TokenCallback class");
+            return JNI_FALSE;
+        }
+        jmethodID method_id = env->GetMethodID(cb_cls, "onToken", "(ILjava/lang/String;)Z");
+        env->DeleteLocalRef(cb_cls);
+        if (method_id == nullptr) {
+            return JNI_FALSE;
+        }
+
+        cb_ctx.callback_global_ref = env->NewGlobalRef(callback);
+        if (cb_ctx.callback_global_ref == nullptr) {
+            throw_aegon_exception(env, AEGON_ERR_OOM, "Failed to create GlobalRef for TokenCallback");
+            return JNI_FALSE;
+        }
+        cb_ctx.on_token_method = method_id;
+    }
+
+    const uint32_t max_tokens = max_new_tokens > 0 ? static_cast<uint32_t>(max_new_tokens) : 0u;
+    const char* prompt_ptr = prompt_bytes.empty() ? "" : prompt_bytes.data();
+
+    const aegon_status_t status = aegon_generate_multimodal(
+        from_handle<aegon_session_t>(session_ptr),
+        prompt_ptr,
+        prompt_bytes.size(),
+        c_images.empty() ? nullptr : c_images.data(),
+        c_images.size(),
+        max_tokens,
+        aegon_token_trampoline,
+        &cb_ctx
+    );
+
+    if (!cb_ctx.callback_threw &&
+        !cb_ctx.cancelled &&
+        !(cb_ctx.cancel_flag && cb_ctx.cancel_flag->load(std::memory_order_acquire)) &&
+        !cb_ctx.utf8_pending.empty() &&
+        cb_ctx.callback_global_ref != nullptr) {
+        emit_utf8_chunk(&cb_ctx, -1, cb_ctx.utf8_pending.data(), cb_ctx.utf8_pending.size());
+        cb_ctx.utf8_pending.clear();
+    }
+
+    if (cb_ctx.callback_threw && cb_ctx.pending_exception != nullptr) {
+        env->Throw(cb_ctx.pending_exception);
+        return JNI_FALSE;
+    }
+
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_generate_multimodal failed");
+        return JNI_FALSE;
+    }
+
+    const bool was_cancelled = cb_ctx.cancelled ||
+        (cb_ctx.cancel_flag && cb_ctx.cancel_flag->load(std::memory_order_acquire));
+    return was_cancelled ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCancelGeneration(
     JNIEnv* /*env*/,
     jclass /*clazz*/,
@@ -1167,6 +1377,59 @@ JNIEXPORT jobject JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetStats(
         static_cast<jint>(stats.decode_tokens),
         static_cast<jdouble>(stats.decode_ms),
         static_cast<jlong>(stats.vtcm_bytes)
+    );
+
+    if (local_cls != nullptr) {
+        env->DeleteLocalRef(local_cls);
+    }
+
+    return result;
+}
+
+JNIEXPORT jobject JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeGetVisionStats(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong session_ptr
+) {
+    if (session_ptr == 0) {
+        throw_invalid_arg(env, "session_ptr must be non-null");
+        return nullptr;
+    }
+
+    aegon_vision_stats_t stats{};
+    const aegon_status_t status = aegon_session_get_vision_stats(
+        from_handle<const aegon_session_t>(session_ptr),
+        &stats
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_session_get_vision_stats failed");
+        return nullptr;
+    }
+
+    jclass vstats_cls = g_vision_stats_class;
+    jmethodID vstats_ctor = g_vision_stats_ctor;
+    jclass local_cls = nullptr;
+
+    if (vstats_cls == nullptr || vstats_ctor == nullptr) {
+        local_cls = env->FindClass(kVisionStatsClassName);
+        if (local_cls == nullptr) {
+            return nullptr;
+        }
+        vstats_cls = local_cls;
+        vstats_ctor = env->GetMethodID(local_cls, "<init>", "(IIDI)V");
+        if (vstats_ctor == nullptr) {
+            env->DeleteLocalRef(local_cls);
+            return nullptr;
+        }
+    }
+
+    jobject result = env->NewObject(
+        vstats_cls,
+        vstats_ctor,
+        static_cast<jint>(stats.images),
+        static_cast<jint>(stats.image_tokens),
+        static_cast<jdouble>(stats.encode_ms),
+        static_cast<jint>(stats.encoder_backend)
     );
 
     if (local_cls != nullptr) {
@@ -1254,6 +1517,94 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFile(
     }
 
     throw_aegon_exception(env, status, "aegon_pack_file failed");
+    return static_cast<jint>(status);
+}
+
+JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFileWithVision(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jstring input_path,
+    jstring vision_path,
+    jstring output_path,
+    jint profile,
+    jobject listener
+) {
+    if (input_path == nullptr || output_path == nullptr) {
+        throw_invalid_arg(env, "input_path and output_path must be non-null");
+        return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+    }
+    if (profile < AEGON_PACK_Q4 || profile > AEGON_PACK_Q3_S) {
+        throw_invalid_arg(env, "Invalid aegon_pack_profile_t value");
+        return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+    }
+
+    std::string in_str;
+    std::string out_str;
+    if (!copy_jstring_utf8(env, input_path, in_str) || in_str.empty()) {
+        throw_invalid_arg(env, "input_path must be a non-empty string");
+        return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+    }
+    if (!copy_jstring_utf8(env, output_path, out_str) || out_str.empty()) {
+        throw_invalid_arg(env, "output_path must be a non-empty string");
+        return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+    }
+
+    std::string vision_str;
+    const bool has_vision = (vision_path != nullptr) &&
+        copy_jstring_utf8(env, vision_path, vision_str) &&
+        !vision_str.empty();
+
+    PackCallbackContext cb_ctx{};
+    JavaVM* vm = g_jvm;
+    if (vm == nullptr) {
+        env->GetJavaVM(&vm);
+    }
+    cb_ctx.jvm = vm;
+
+    aegon_pack_progress_cb cb_fn = nullptr;
+    void* cb_user_data = nullptr;
+
+    if (listener != nullptr) {
+        jclass listener_cls = env->GetObjectClass(listener);
+        if (listener_cls == nullptr) {
+            throw_invalid_arg(env, "Failed to inspect PackProgressListener class");
+            return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+        }
+        jmethodID method_id = env->GetMethodID(listener_cls, "onProgress", "(FLjava/lang/String;)Z");
+        env->DeleteLocalRef(listener_cls);
+        if (method_id == nullptr) {
+            return static_cast<jint>(AEGON_ERR_INVALID_ARG);
+        }
+
+        cb_ctx.listener_global_ref = env->NewGlobalRef(listener);
+        if (cb_ctx.listener_global_ref == nullptr) {
+            throw_aegon_exception(env, AEGON_ERR_OOM, "Failed to create GlobalRef for PackProgressListener");
+            return static_cast<jint>(AEGON_ERR_OOM);
+        }
+        cb_ctx.on_progress_method = method_id;
+        cb_fn = aegon_pack_trampoline;
+        cb_user_data = &cb_ctx;
+    }
+
+    const aegon_status_t status = aegon_pack_file_with_vision(
+        in_str.c_str(),
+        has_vision ? vision_str.c_str() : nullptr,
+        out_str.c_str(),
+        static_cast<aegon_pack_profile_t>(profile),
+        cb_fn,
+        cb_user_data
+    );
+
+    if (cb_ctx.callback_threw && cb_ctx.pending_exception != nullptr) {
+        env->Throw(cb_ctx.pending_exception);
+        return static_cast<jint>(AEGON_ERR_CANCELLED);
+    }
+
+    if (status == AEGON_OK || status == AEGON_ERR_CANCELLED) {
+        return static_cast<jint>(status);
+    }
+
+    throw_aegon_exception(env, status, "aegon_pack_file_with_vision failed");
     return static_cast<jint>(status);
 }
 

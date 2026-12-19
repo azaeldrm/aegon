@@ -155,4 +155,52 @@ class HistoryTrimmerTest {
       trimmed.toPromptMessages("   ", "Hello"),
     )
   }
+
+  @Test
+  fun countsGemma280AndQwen512ImageCostsAndRequestLimits() {
+    assertEquals(280, HistoryTrimmer.tokensPerImage(ChatTemplateFamily.GEMMA4))
+    assertEquals(512, HistoryTrimmer.tokensPerImage(ChatTemplateFamily.QWEN35))
+    assertEquals(0, HistoryTrimmer.maxImageTokensRequest(ChatTemplateFamily.GEMMA4))
+    assertEquals(512, HistoryTrimmer.maxImageTokensRequest(ChatTemplateFamily.QWEN35))
+
+    val img = ChatImageAttachment("1", "/cache/1.jpg", 640, 480)
+    val history = listOf(
+      ChatMessage(ChatRole.USER, "first", listOf(img)),
+      ChatMessage(ChatRole.ASSISTANT, "reply1"),
+      ChatMessage(ChatRole.USER, "second", listOf(img)),
+      ChatMessage(ChatRole.ASSISTANT, "reply2"),
+    )
+
+    // Budget = 1200 - 200 - 64 = 936 tokens.
+    // Gemma (280/img): fixed = 4 + (8 + 4 + 280) = 296; turn2 = (8+6+280)+(8+6) = 308 (total 604);
+    // turn1 = (8+5+280)+(8+6) = 307 (total 911 <= 936) => keeps ALL 4 messages!
+    val gemmaTrimmed = HistoryTrimmer.trimToBudget(
+      systemPrompt = "",
+      priorHistory = history,
+      nextUserMessage = "next",
+      contextWindowTokens = 1200,
+      maxOutputTokens = 200,
+      safetyMarginTokens = 64,
+      tokenCounter = onePerChar,
+      nextUserImageCount = 1,
+      tokensPerImage = HistoryTrimmer.tokensPerImage(ChatTemplateFamily.GEMMA4),
+    )
+    assertEquals(4, gemmaTrimmed.keptMessages.size)
+    assertEquals(0, gemmaTrimmed.droppedMessages)
+
+    // Qwen (512/img): fixed = 4 + (8 + 4 + 512) = 528; turn2 = (8+6+512)+(8+6) = 540 => 1068 > 936 => drops all!
+    val qwenTrimmed = HistoryTrimmer.trimToBudget(
+      systemPrompt = "",
+      priorHistory = history,
+      nextUserMessage = "next",
+      contextWindowTokens = 1200,
+      maxOutputTokens = 200,
+      safetyMarginTokens = 64,
+      tokenCounter = onePerChar,
+      nextUserImageCount = 1,
+      tokensPerImage = HistoryTrimmer.tokensPerImage(ChatTemplateFamily.QWEN35),
+    )
+    assertEquals(0, qwenTrimmed.keptMessages.size)
+    assertEquals(4, qwenTrimmed.droppedMessages)
+  }
 }

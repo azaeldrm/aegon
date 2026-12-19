@@ -176,6 +176,7 @@ fn gemma4_hexagon_vulkan_cap_mismatch_and_ring_wrap_roundtrip() {
         let mut vk_state = HandoffState {
             arch: "gemma4".into(),
             pos,
+            rope_delta: 0,
             layers: Vec::with_capacity(hex_layout.len()),
             logits: (0..cfg.vocab_size).map(|i| (i as f32) * 0.25 - 4.0).collect(),
         };
@@ -277,6 +278,7 @@ fn gemma4_q8_export_to_hexagon_buf_and_back_exact_fp16() {
     let mut vk_exported = HandoffState {
         arch: "gemma4".into(),
         pos,
+        rope_delta: 0,
         layers: Vec::with_capacity(hex_layout.len()),
         logits: vec![1.5; cfg.vocab_size],
     };
@@ -355,6 +357,7 @@ fn gemma4_hexagon_import_validation_leaves_buf_unchanged() {
         HandoffState {
             arch: "gemma4".into(),
             pos,
+            rope_delta: 0,
             layers,
             logits: vec![0.0; cfg.vocab_size],
         }
@@ -420,6 +423,7 @@ fn gemma4_hexagon_e4b_2k_import_export_timing() {
     let mut vk_state = HandoffState {
         arch: "gemma4".into(),
         pos,
+        rope_delta: 0,
         layers: layout
             .iter()
             .map(|d| {
@@ -478,6 +482,7 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         let mut canon_state = HandoffState {
             arch: "gemma4".into(),
             pos,
+            rope_delta: 0,
             layers: Vec::with_capacity(layout.len()),
             logits: vec![0.25; cfg.vocab_size],
         };
@@ -544,6 +549,7 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         let view = VhfTransferView {
             arch: "gemma4",
             pos,
+            rope_delta: 0,
             layers: &vhf_layers,
             logits: &canon_state.logits,
         };
@@ -565,6 +571,7 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         let exp_view = VhfTransferView {
             arch: "gemma4",
             pos,
+            rope_delta: 0,
             layers: &borrowed,
             logits: &canon_state.logits,
         };
@@ -586,6 +593,7 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
         let bad_view = VhfTransferView {
             arch: "wrong",
             pos,
+            rope_delta: 0,
             layers: &borrowed,
             logits: &canon_state.logits,
         };
@@ -609,6 +617,7 @@ fn gemma4_hexagon_direct_vhf_import_export_bit_exact_and_timing() {
     let view = VhfTransferView {
         arch: "gemma4",
         pos,
+        rope_delta: 0,
         layers: &borrowed,
         logits: &[],
     };

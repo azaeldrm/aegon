@@ -97,10 +97,12 @@ sealed interface PipelineResult {
     val sourceGgufFile: File,
     val profile: PackProfile,
     val deleteSourceOnComplete: Boolean,
+    val visionGgufFile: File? = null,
   ) : PipelineResult
 
   data class Cancelled(
     val keptSourceFile: File? = null,
+    val keptVisionFile: File? = null,
   ) : PipelineResult
 
   data class Failed(
@@ -108,6 +110,7 @@ sealed interface PipelineResult {
     val message: String,
     val canResumeDownload: Boolean = false,
     val keptSourceFile: File? = null,
+    val keptVisionFile: File? = null,
     val failedSpec: DownloadSpec? = null,
     val packChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
   ) : PipelineResult
@@ -129,6 +132,7 @@ class DownloadPackPipeline(
   },
   private val pendingBytesProvider: (String) -> Long = { 0L },
   private val headroomBytes: Long = ByteFormat.DEFAULT_FREE_HEADROOM_BYTES,
+  private val catalog: List<ModelPreset> = ModelCatalog.presets,
 ) {
   constructor(
     modelsDir: File,
@@ -139,6 +143,7 @@ class DownloadPackPipeline(
       modelsDir.usableSpace
     },
     headroomBytes: Long = ByteFormat.DEFAULT_FREE_HEADROOM_BYTES,
+    catalog: List<ModelPreset> = ModelCatalog.presets,
   ) : this(
     modelsDir = modelsDir,
     downloadRunner = ModelDownloadRunner { spec, control, onProgress ->
@@ -148,6 +153,7 @@ class DownloadPackPipeline(
     freeSpaceProvider = freeSpaceProvider,
     pendingBytesProvider = { fileName -> downloader.readPendingDownload(fileName)?.partBytes ?: 0L },
     headroomBytes = headroomBytes,
+    catalog = catalog,
   )
 
   /**
@@ -161,16 +167,31 @@ class DownloadPackPipeline(
   ): PipelineResult {
     val fileFormat = ModelUrlValidator.formatForFileName(spec.fileName) ?: ModelFormat.GGUF
     val effectiveProfile: PackProfile? = if (fileFormat == ModelFormat.GGUF) packChoice.profile else null
+    val visionSpec: VisionFileSpec? = if (effectiveProfile != null) spec.vision else null
 
-    // Combined free-space check: downloaded .gguf + packed .aegon output + headroom.
+    // Combined free-space check: remaining download of both files + packed .aegon output + headroom.
     val expectedBytes = spec.expectedBytes
+    val visionExpectedBytes = visionSpec?.expectedBytes ?: 0L
+    val combinedTotalBytes = expectedBytes?.let { it + visionExpectedBytes }
     if (expectedBytes != null && expectedBytes > 0L && effectiveProfile != null) {
-      val alreadyDownloaded = pendingBytesProvider(spec.fileName).coerceIn(0L, expectedBytes)
+      val mainPending = pendingBytesProvider(spec.fileName).coerceAtLeast(0L)
+      val visionAlready = if (visionSpec != null) {
+        val existingVision = File(modelsDir, visionSpec.fileName)
+        if (existingVision.isFile && existingVision.length() == visionSpec.expectedBytes) {
+          visionSpec.expectedBytes
+        } else {
+          pendingBytesProvider(visionSpec.fileName).coerceAtLeast(0L)
+        }
+      } else {
+        0L
+      }
+      val alreadyDownloaded = (mainPending + visionAlready).coerceIn(0L, expectedBytes + visionExpectedBytes)
       val needed = PackNaming.requiredFreeBytesForDownloadAndPack(
         ggufTotalBytes = expectedBytes,
         alreadyDownloadedBytes = alreadyDownloaded,
         profile = effectiveProfile,
         headroomBytes = headroomBytes,
+        visionTotalBytes = visionExpectedBytes,
       )
       val available = freeSpaceProvider()
       if (available < needed) {
@@ -185,13 +206,95 @@ class DownloadPackPipeline(
       }
     }
 
+    var visionFile: File? = null
+    var visionBytesDone = 0L
+
+    if (visionSpec != null) {
+      val existingVision = File(modelsDir, visionSpec.fileName)
+      if (existingVision.isFile && existingVision.length() == visionSpec.expectedBytes) {
+        // Vision file finished and passed hash verification before a pause.
+        visionFile = existingVision
+        visionBytesDone = visionSpec.expectedBytes
+      } else {
+        if (existingVision.exists()) {
+          existingVision.delete()
+        }
+        val visionResult = downloadRunner.download(
+          spec = visionSpec.toDownloadSpec(),
+          control = control.downloadControl,
+          onProgress = { dp ->
+            val stage = when (dp.phase) {
+              DownloadPhase.DOWNLOADING -> PipelineStage.DOWNLOADING
+              DownloadPhase.VERIFYING -> PipelineStage.VERIFYING
+            }
+            val combinedProgress = DownloadProgress(
+              phase = dp.phase,
+              bytesDone = dp.bytesDone,
+              totalBytes = combinedTotalBytes ?: dp.totalBytes,
+              bytesPerSec = dp.bytesPerSec,
+            )
+            onProgress(
+              PipelineProgress(
+                stage = stage,
+                sourceFileName = spec.fileName,
+                spec = spec,
+                packProfile = effectiveProfile,
+                downloadProgress = combinedProgress,
+              ),
+            )
+          },
+        )
+        when (visionResult) {
+          is DownloadResult.Success -> {
+            visionFile = visionResult.modelFile
+            visionBytesDone = visionResult.sizeBytes.takeIf { it > 0L } ?: visionSpec.expectedBytes
+          }
+          is DownloadResult.Paused -> {
+            return PipelineResult.PausedDownload(
+              spec = spec,
+              bytesDownloaded = visionResult.bytesDownloaded,
+              totalBytes = combinedTotalBytes ?: visionResult.totalBytes,
+              packChoice = packChoice,
+            )
+          }
+          DownloadResult.Cancelled -> {
+            cleanupDownloadArtifacts(spec.fileName, visionSpec.fileName)
+            return PipelineResult.Cancelled()
+          }
+          is DownloadResult.Failed -> {
+            if (!visionResult.canResume) {
+              cleanupDownloadArtifacts(spec.fileName, visionSpec.fileName)
+            }
+            return PipelineResult.Failed(
+              stage = PipelineStage.DOWNLOADING,
+              message = visionResult.message,
+              canResumeDownload = visionResult.canResume,
+              failedSpec = spec,
+              packChoice = packChoice,
+            )
+          }
+        }
+      }
+    }
+
+    val mainSpec = if (spec.vision != null) spec.copy(vision = null) else spec
     val downloadResult = downloadRunner.download(
-      spec = spec,
+      spec = mainSpec,
       control = control.downloadControl,
       onProgress = { dp ->
         val stage = when (dp.phase) {
           DownloadPhase.DOWNLOADING -> PipelineStage.DOWNLOADING
           DownloadPhase.VERIFYING -> PipelineStage.VERIFYING
+        }
+        val combinedProgress = if (visionSpec != null) {
+          DownloadProgress(
+            phase = dp.phase,
+            bytesDone = visionBytesDone + dp.bytesDone,
+            totalBytes = combinedTotalBytes ?: dp.totalBytes?.let { visionBytesDone + it },
+            bytesPerSec = dp.bytesPerSec,
+          )
+        } else {
+          dp
         }
         onProgress(
           PipelineProgress(
@@ -199,7 +302,7 @@ class DownloadPackPipeline(
             sourceFileName = spec.fileName,
             spec = spec,
             packProfile = effectiveProfile,
-            downloadProgress = dp,
+            downloadProgress = combinedProgress,
           ),
         )
       },
@@ -210,13 +313,21 @@ class DownloadPackPipeline(
       is DownloadResult.Paused -> {
         return PipelineResult.PausedDownload(
           spec = spec,
-          bytesDownloaded = downloadResult.bytesDownloaded,
-          totalBytes = downloadResult.totalBytes,
+          bytesDownloaded = visionBytesDone + downloadResult.bytesDownloaded,
+          totalBytes = combinedTotalBytes ?: downloadResult.totalBytes?.let { visionBytesDone + it },
           packChoice = packChoice,
         )
       }
-      DownloadResult.Cancelled -> return PipelineResult.Cancelled()
+      DownloadResult.Cancelled -> {
+        visionFile?.delete()
+        cleanupDownloadArtifacts(spec.fileName, visionSpec?.fileName)
+        return PipelineResult.Cancelled()
+      }
       is DownloadResult.Failed -> {
+        if (!downloadResult.canResume) {
+          visionFile?.delete()
+          cleanupDownloadArtifacts(spec.fileName, visionSpec?.fileName)
+        }
         return PipelineResult.Failed(
           stage = PipelineStage.DOWNLOADING,
           message = downloadResult.message,
@@ -241,6 +352,7 @@ class DownloadPackPipeline(
       profile = effectiveProfile,
       deleteSourceOnComplete = true,
       spec = spec,
+      visionGgufFile = visionFile,
       control = control,
       onProgress = onProgress,
     )
@@ -258,18 +370,36 @@ class DownloadPackPipeline(
     profile: PackProfile,
     deleteSourceOnComplete: Boolean,
     spec: DownloadSpec? = null,
+    visionGgufFile: File? = null,
     control: PipelineControl = PipelineControl(),
     onProgress: (PipelineProgress) -> Unit = {},
   ): PipelineResult {
+    val effectiveVisionFile = visionGgufFile ?: ModelCatalog.companionVisionFile(
+      modelsDir = sourceGgufFile.parentFile ?: modelsDir,
+      fileName = sourceGgufFile.name,
+      catalog = catalog,
+    )
     if (!sourceGgufFile.isFile) {
+      if (deleteSourceOnComplete) {
+        effectiveVisionFile?.delete()
+      }
       return PipelineResult.Failed(
         stage = PipelineStage.PACKING,
         message = "The downloaded model is no longer on this device.",
         failedSpec = spec,
       )
     }
+    if (effectiveVisionFile != null && !effectiveVisionFile.isFile) {
+      return PipelineResult.Failed(
+        stage = PipelineStage.PACKING,
+        message = "Image support data is no longer on this device.",
+        keptSourceFile = sourceGgufFile,
+        failedSpec = spec,
+      )
+    }
 
-    val estimatedOutput = PackNaming.estimatePackedBytes(sourceGgufFile.length(), profile)
+    val visionLen = effectiveVisionFile?.length() ?: 0L
+    val estimatedOutput = PackNaming.estimatePackedBytes(sourceGgufFile.length(), profile) + visionLen
     val neededForPack = estimatedOutput + headroomBytes
     val available = freeSpaceProvider()
     if (available < neededForPack) {
@@ -279,6 +409,7 @@ class DownloadPackPipeline(
           "(need ${ByteFormat.formatBytes(neededForPack)}, ${ByteFormat.formatBytes(available)} available). " +
           "The model you have was kept.",
         keptSourceFile = sourceGgufFile,
+        keptVisionFile = effectiveVisionFile,
         failedSpec = spec,
       )
     }
@@ -303,6 +434,7 @@ class DownloadPackPipeline(
       outputFile = outputFile,
       profile = profile,
       control = control.packControl,
+      visionFile = effectiveVisionFile,
       onProgress = { pp ->
         onProgress(
           PipelineProgress(
@@ -322,6 +454,8 @@ class DownloadPackPipeline(
         if (deleteSourceOnComplete) {
           deletedSource = sourceGgufFile.delete()
         }
+        // Vision sidecar is now embedded in the packed .aegon and is no longer needed on disk.
+        effectiveVisionFile?.delete()
         PipelineResult.Installed(
           modelFile = packResult.outputFile,
           format = ModelFormat.AEGON,
@@ -339,14 +473,17 @@ class DownloadPackPipeline(
             sourceGgufFile = sourceGgufFile,
             profile = profile,
             deleteSourceOnComplete = deleteSourceOnComplete,
+            visionGgufFile = effectiveVisionFile,
           )
         } else {
           val keepSource = !deleteSourceOnComplete || control.shouldKeepSourceOnCancel
           if (!keepSource) {
             sourceGgufFile.delete()
+            effectiveVisionFile?.delete()
           }
           PipelineResult.Cancelled(
             keptSourceFile = if (keepSource && sourceGgufFile.exists()) sourceGgufFile else null,
+            keptVisionFile = if (keepSource && effectiveVisionFile?.exists() == true) effectiveVisionFile else null,
           )
         }
       }
@@ -354,14 +491,27 @@ class DownloadPackPipeline(
       is PackResult.Failed -> {
         tmpFile.delete()
         if (outputFile.exists()) outputFile.delete()
-        // Always keep the source .gguf on packing failure so the user doesn't lose a multi-GB download.
+        // Always keep the source files on packing failure so the user doesn't lose a multi-GB download.
         PipelineResult.Failed(
           stage = PipelineStage.PACKING,
           message = "${packResult.message.trimEnd('.')}. The model you have was kept.",
           keptSourceFile = sourceGgufFile.takeIf { it.exists() },
+          keptVisionFile = effectiveVisionFile?.takeIf { it.exists() },
           failedSpec = spec,
         )
       }
+    }
+  }
+
+  private fun cleanupDownloadArtifacts(mainFileName: String, visionFileName: String?) {
+    fun deletePartAndMeta(name: String) {
+      File(modelsDir, "$name${ModelDownloader.PART_SUFFIX}").delete()
+      File(modelsDir, "$name${ModelDownloader.META_SUFFIX}").delete()
+    }
+    deletePartAndMeta(mainFileName)
+    if (visionFileName != null) {
+      File(modelsDir, visionFileName).delete()
+      deletePartAndMeta(visionFileName)
     }
   }
 

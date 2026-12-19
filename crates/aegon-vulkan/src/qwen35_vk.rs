@@ -11,6 +11,7 @@ use aegon_core::handoff::{
     VhfLayerRef, VhfLayerSpec, VhfTransferView, f16_head_major_to_q8g32, q8g32_to_f16_head_major,
 };
 use aegon_core::tokenizer::AegonTokenizer;
+use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, spans_len};
 use aegon_core::weights::WeightSource;
 
 use crate::ops::{
@@ -260,10 +261,11 @@ pub struct Qwen35VulkanSession {
     pub model: Arc<Qwen35VulkanModel>,
     pub max_ctx: usize,
     pub pos: usize,
+    pub rope_delta: i64,
     state_buf: VkBuf,
     kv_bufs: Vec<VkBuf>,
     act_buf: VkBuf,
-    io_buf: VkBuf, // host-visible: [h_in(align16(hs)), logits(vocab), ids(16), h_batch(VMAX*hs)]
+    io_buf: VkBuf, // host-visible: [h_in(align16(hs)), logits(vocab), ids(16), h_batch(VMAX*hs), hidden(VMAX*hs), rope_meta(16)]
     logits_dev_buf: VkBuf, // device-local: VMAX * vocab_size f32
     argmax_val_buf: VkBuf, // device-local: VMAX * 256 f32
     argmax_idx_buf: VkBuf, // device-local: VMAX * 256 u32
@@ -285,6 +287,8 @@ pub struct Qwen35VulkanSession {
     dn_replay_qkv_stride: u32,
     dn_replay_ab_stride: u32,
     dn_replay_layer_stride: u32,
+    off_rope: u32,
+    io_rope_f32: u32,
     io_logits_f32: u32,
     io_ids_u32: u32,
     io_h_batch_f32: u32,
@@ -366,13 +370,15 @@ impl Qwen35VulkanSession {
         let dn_replay_layer_stride = dn_replay_qkv_stride + 2 * dn_replay_ab_stride;
         let off_dn_replay = cur;
         cur = align16(cur + (dn_layers as u32) * dn_replay_layer_stride);
+        let off_rope = cur; cur = align16(cur + 16);
 
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
         let io_logits_f32 = align16(hs as u32);
         let io_ids_u32 = align16(io_logits_f32 + cfg.vocab_size as u32);
         let io_h_batch_f32 = align16(io_ids_u32 + 16);
         let io_hidden_f32 = align16(io_h_batch_f32 + (VMAX * hs) as u32);
-        let io_total_f32 = align16(io_hidden_f32 + (VMAX * hs) as u32) as usize;
+        let io_rope_f32 = align16(io_hidden_f32 + (VMAX * hs) as u32);
+        let io_total_f32 = align16(io_rope_f32 + 16) as usize;
         let io_buf = model.vk.alloc_buffer(io_total_f32 * 4, true)?;
         let logits_dev_buf = model.vk.alloc_buffer(VMAX * cfg.vocab_size * 4, false)?;
         let argmax_val_buf = model.vk.alloc_buffer(VMAX * 256 * 4, false)?;
@@ -381,6 +387,7 @@ impl Qwen35VulkanSession {
         Ok(Self {
             max_ctx: effective_ctx,
             pos: 0,
+            rope_delta: 0,
             state_buf,
             kv_bufs,
             act_buf,
@@ -404,6 +411,8 @@ impl Qwen35VulkanSession {
             dn_replay_qkv_stride,
             dn_replay_ab_stride,
             dn_replay_layer_stride,
+            off_rope,
+            io_rope_f32,
             io_logits_f32,
             io_ids_u32,
             io_h_batch_f32,
@@ -428,6 +437,7 @@ impl Qwen35VulkanSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.rope_delta = 0;
         self.verify_pending_batch = 0;
         self.verify_hidden_rows = 0;
         self.prefill_hidden_first_pos = 0;
@@ -451,6 +461,15 @@ impl Qwen35VulkanSession {
         }
     }
 
+    #[inline]
+    fn next_rope_pos(&self) -> Result<u32, String> {
+        let p = self.pos as i64 + self.rope_delta;
+        if p < 0 {
+            return Err(format!("invalid negative rotary position {p}"));
+        }
+        Ok(p as u32)
+    }
+
     /// Unified bit-exact forward pass for `tokens.len() in 1..=4`.
     /// Every single shader, arithmetic order, and reduction matches bit-for-bit across B = 1..4!
     fn run_forward_batch(
@@ -463,10 +482,32 @@ impl Qwen35VulkanSession {
         if b == 0 || b > VMAX {
             return Err("Qwen35 forward batch expects 1..=4 tokens".into());
         }
+        let mut rows = [PrefillRow::Token(0); VMAX];
+        for (row, &tok) in rows.iter_mut().zip(tokens) {
+            *row = PrefillRow::Token(tok);
+        }
+        let rope0 = self.next_rope_pos()?;
+        self.run_forward_rows(&rows[..b], [rope0; 3], out_mode, set_pending_verify)
+    }
+
+    /// Forward pass of `run_forward_batch` for tokens or ready image rows. `rope` is the rotary
+    /// position of the first row. Only a single row may have three different values.
+    fn run_forward_rows(
+        &mut self,
+        rows: &[PrefillRow<'_>],
+        rope: RopePos,
+        out_mode: Qwen35OutMode<'_>,
+        set_pending_verify: bool,
+    ) -> Result<(), String> {
+        let b = rows.len();
+        debug_assert!((1..=VMAX).contains(&b));
         let pos0 = self.pos;
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let is_uniform_rope = rope == [rope[0]; 3];
+        debug_assert!(is_uniform_rope || b == 1);
+        let rope_pc_pos = if is_uniform_rope { rope[0] } else { self.off_rope | 0x8000_0000 };
         let m = Arc::clone(&self.model);
         let cfg = &m.cfg;
         let vk = &m.vk;
@@ -495,12 +536,12 @@ impl Qwen35VulkanSession {
 
         let prof = vk.is_profiling();
         let t_cpu0 = if prof { Some(std::time::Instant::now()) } else { None };
-        for t in 0..b {
-            m.weights.lookup_row_f32(
-                "token_embd.weight",
-                tokens[t] as usize,
-                &mut self.verify_h_tmp[t * hs..(t + 1) * hs],
-            )?;
+        for (t, row) in rows.iter().enumerate() {
+            let dst = &mut self.verify_h_tmp[t * hs..(t + 1) * hs];
+            match *row {
+                PrefillRow::Token(tid) => m.weights.lookup_row_f32("token_embd.weight", tid as usize, dst)?,
+                PrefillRow::Embed(embed) => dst.copy_from_slice(embed),
+            }
         }
         let h_in_byte_off = self.io_h_batch_f32 as usize * 4;
         unsafe {
@@ -509,12 +550,32 @@ impl Qwen35VulkanSession {
                 self.io_buf.mapped.add(h_in_byte_off),
                 b * hs * 4,
             );
+            if !is_uniform_rope {
+                let meta: [f32; 5] = [
+                    (3 * cfg.mrope_sections[1]) as f32,
+                    (3 * cfg.mrope_sections[2]) as f32,
+                    rope[0] as f32,
+                    rope[1] as f32,
+                    rope[2] as f32,
+                ];
+                let dst = self.io_buf.mapped.add(self.io_rope_f32 as usize * 4);
+                ptr::copy_nonoverlapping(meta.as_ptr() as *const u8, dst, meta.len() * 4);
+            }
         }
         let t_cpu1 = if prof { Some(std::time::Instant::now()) } else { None };
 
         vk.begin_batch()?;
         if prof { vk.prof_begin(); }
         vk.cmd_copy(&self.io_buf, h_in_byte_off, &self.act_buf, self.off_h as usize * 4, b * hs * 4);
+        if !is_uniform_rope {
+            vk.cmd_copy(
+                &self.io_buf,
+                self.io_rope_f32 as usize * 4,
+                &self.act_buf,
+                self.off_rope as usize * 4,
+                5 * 4,
+            );
+        }
         vk.barrier_transfer();
         if prof { vk.prof_mark("upload"); }
 
@@ -677,7 +738,7 @@ impl Qwen35VulkanSession {
                             kv_v_sc_off: *kv_v_sc,
                             kv_slot: pos0 as u32,
                             kv_stride: kv_u,
-                            pos: pos0 as u32,
+                            pos: rope_pc_pos,
                             rope_theta: cfg.rope_theta,
                             eps,
                             norm_v: 0,
@@ -1023,6 +1084,7 @@ impl Qwen35VulkanSession {
             return Ok(());
         }
         let pos0 = self.pos - batch_len;
+        // Text verification advances KV slots and rotary positions 1:1, so `rope_delta` stays valid after rollback.
         self.pos = pos0 + keep_tokens;
         if let Some(sb) = self.verify_snap_buf.as_mut() {
             // Instantly restore exact post-(t=0) conv_hist & DeltaNet S with ZERO bytes copied!
@@ -1103,43 +1165,50 @@ impl Qwen35VulkanSession {
         Ok(())
     }
 
-    /// Batched multi-token GPU prefill using `vk_q4_gemm.comp` (`PREFILL_BATCH = 16` tokens/chunk).
-    /// Reads each Q4_G32 weight matrix only once per 4-token register tile instead of once per token!
-    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        let prefill_start_pos = self.pos;
-        let keep_n = self.prefill_hidden_window.min(tokens.len());
-        let win_start_idx = tokens.len().saturating_sub(keep_n);
-        if keep_n == 0 {
+    /// Batched multi-token GPU prefill supporting mixed token and image spans (interleaved M-RoPE).
+    /// Uses `vk_q4_gemm.comp`, which reads each Q4_G32 weight matrix only once per 4-token register tile.
+    pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        let hs = self.model.cfg.hidden_size;
+        for span in spans {
+            if let PrefillSpan::Image(embeds) = *span {
+                embeds.validate(hs)?;
+            }
+        }
+        let total = spans_len(spans);
+        if total == 0 {
+            return Ok(());
+        }
+        if self.pos.saturating_add(total) > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let rope0 = self.next_rope_pos()?;
+        let (rows, next_rope) = flatten_spans(spans, rope0, true);
+        let keep_n = self.prefill_hidden_window.min(rows.len());
+        let win_start_idx = rows.len() - keep_n;
+        if keep_n > 0 {
+            self.prefill_hidden_buf.resize(keep_n * hs, 0.0);
+            self.prefill_hidden_first_pos = self.pos + win_start_idx;
+        } else {
             self.prefill_hidden_buf.clear();
             self.prefill_hidden_first_pos = 0;
         }
-        if tokens.len() <= 2 {
-            let hs = self.model.cfg.hidden_size;
-            if keep_n > 0 {
-                self.prefill_hidden_buf.resize(keep_n * hs, 0.0);
-                self.prefill_hidden_first_pos = prefill_start_pos + win_start_idx;
-            }
-            for (i, &tok) in tokens.iter().enumerate() {
-                let in_win = keep_n > 0 && i >= win_start_idx;
-                let is_last = i + 1 == tokens.len();
-                self.forward_token(tok, is_last || in_win)?;
+        if rows.len() <= 2 {
+            for (i, inp) in rows.iter().enumerate() {
+                let in_win = i >= win_start_idx;
+                self.forward_row(inp.row, inp.rope, i + 1 == rows.len() || in_win)?;
                 if in_win {
                     let dst_idx = i - win_start_idx;
                     self.prefill_hidden_buf[dst_idx * hs..(dst_idx + 1) * hs]
                         .copy_from_slice(&self.verify_hidden_buf[..hs]);
                 }
             }
+            self.rope_delta = next_rope as i64 - self.pos as i64;
             return Ok(());
         }
         let m = Arc::clone(&self.model);
         let cfg = &m.cfg;
         let vk = &m.vk;
-        let hs = cfg.hidden_size;
         let hs_u = hs as u32;
-        if keep_n > 0 {
-            self.prefill_hidden_buf.resize(keep_n * hs, 0.0);
-            self.prefill_hidden_first_pos = prefill_start_pos + win_start_idx;
-        }
         let inter = cfg.intermediate_size;
         let inter_u = inter as u32;
         let qkv_dim = cfg.ssm_qkv_dim();
@@ -1160,7 +1229,7 @@ impl Qwen35VulkanSession {
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(16, PREFILL_BATCH))
             .unwrap_or(default_batch);
-        let bmax = tokens.len().min(batch_cap);
+        let bmax = rows.len().min(batch_cap);
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
         let b_h = cur; cur = align16(cur + (bmax * hs) as u32);
@@ -1179,37 +1248,74 @@ impl Qwen35VulkanSession {
         let b_act = cur; cur = align16(cur + (bmax * inter) as u32);
         let max_q_cols = hs.max(inter).max(inner).max(q_dim);
         let b_rot = cur; cur = align16(cur + (bmax * max_q_cols) as u32);
+        let rope_words = align16((2 + 3 * bmax) as u32);
+        let b_rope = cur; cur = align16(cur + rope_words);
 
         let batch_act = vk.alloc_buffer(cur as usize * 4, false)?;
-        let batch_in = vk.alloc_buffer(bmax * hs * 4, true)?;
+        let in_rope_f32 = align16((bmax * hs) as u32);
+        let batch_in = vk.alloc_buffer((in_rope_f32 + rope_words) as usize * 4, true)?;
         let batch_q = vk.alloc_buffer(bmax * max_q_cols, false)?;
         let batch_m = vk.alloc_buffer(bmax * (max_q_cols / 32) * 8, false)?;
         let mut h_batch = vec![0.0f32; bmax * hs];
+        let mut rope_batch = vec![0.0f32; 2 + 3 * bmax];
 
         let mut offset = 0usize;
         let res = (|| -> Result<(), String> {
-            while offset < tokens.len() {
-                let b = (tokens.len() - offset).min(bmax);
+            while offset < rows.len() {
+                let b = (rows.len() - offset).min(bmax);
                 let b_u = b as u32;
-                let is_final_chunk = offset + b == tokens.len();
+                let is_final_chunk = offset + b == rows.len();
                 let pos0 = self.pos;
                 if pos0 + b > self.max_ctx {
                     return Err("context length exceeded".into());
                 }
 
                 for t in 0..b {
-                    m.weights.lookup_row_f32(
-                        "token_embd.weight",
-                        tokens[offset + t] as usize,
-                        &mut h_batch[t * hs..(t + 1) * hs],
-                    )?;
+                    let dst = &mut h_batch[t * hs..(t + 1) * hs];
+                    match rows[offset + t].row {
+                        PrefillRow::Token(tid) => {
+                            m.weights.lookup_row_f32("token_embd.weight", tid as usize, dst)?;
+                        }
+                        PrefillRow::Embed(embed) => {
+                            dst.copy_from_slice(embed);
+                        }
+                    }
                 }
+                let r0 = rows[offset].rope[0];
+                let is_uniform_seq = (0..b).all(|t| rows[offset + t].rope == [r0 + t as u32; 3]);
+                let rope_pc_pos = if is_uniform_seq {
+                    r0
+                } else {
+                    rope_batch[0] = (3 * cfg.mrope_sections[1]) as f32;
+                    rope_batch[1] = (3 * cfg.mrope_sections[2]) as f32;
+                    for t in 0..b {
+                        let rp = rows[offset + t].rope;
+                        rope_batch[2 + t * 3] = rp[0] as f32;
+                        rope_batch[2 + t * 3 + 1] = rp[1] as f32;
+                        rope_batch[2 + t * 3 + 2] = rp[2] as f32;
+                    }
+                    b_rope | 0x8000_0000
+                };
+                let rope_copy_len = 2 + 3 * b;
                 unsafe {
                     ptr::copy_nonoverlapping(h_batch.as_ptr() as *const u8, batch_in.mapped, b * hs * 4);
+                    if !is_uniform_seq {
+                        let dst = batch_in.mapped.add(in_rope_f32 as usize * 4);
+                        ptr::copy_nonoverlapping(rope_batch.as_ptr() as *const u8, dst, rope_copy_len * 4);
+                    }
                 }
 
                 vk.begin_batch()?;
                 vk.cmd_copy(&batch_in, 0, &batch_act, b_h as usize * 4, b * hs * 4);
+                if !is_uniform_seq {
+                    vk.cmd_copy(
+                        &batch_in,
+                        in_rope_f32 as usize * 4,
+                        &batch_act,
+                        b_rope as usize * 4,
+                        rope_copy_len * 4,
+                    );
+                }
                 vk.barrier_transfer();
 
                 if !m.layers.is_empty() {
@@ -1348,7 +1454,7 @@ impl Qwen35VulkanSession {
                                     kv_v_sc_off: *kv_v_sc,
                                     kv_slot: pos0 as u32,
                                     kv_stride: kv_u,
-                                    pos: pos0 as u32,
+                                    pos: rope_pc_pos,
                                     rope_theta: cfg.rope_theta,
                                     eps,
                                     norm_v: 0,
@@ -1449,9 +1555,9 @@ impl Qwen35VulkanSession {
                     vk.barrier();
                 }
 
-                let logits_io_f32 = ((hs_u + 15) & !15) as u32;
+                let logits_io_f32 = self.io_logits_f32;
                 let ov_start = offset.max(win_start_idx);
-                let ov_end = (offset + b).min(tokens.len());
+                let ov_end = (offset + b).min(rows.len());
                 let ov_cnt = if keep_n > 0 && ov_end > ov_start { ov_end - ov_start } else { 0 };
                 let loc_start = ov_start.saturating_sub(offset);
 
@@ -1564,6 +1670,7 @@ impl Qwen35VulkanSession {
                     self.logits_valid = false;
                 }
             }
+            self.rope_delta = next_rope as i64 - self.pos as i64;
             Ok(())
         })();
 
@@ -1603,13 +1710,22 @@ impl Qwen35VulkanSession {
         (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
     }
 
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+    }
+
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        let rp = self.next_rope_pos()?;
+        self.forward_row(PrefillRow::Token(token_id), [rp; 3], compute_logits)
+    }
+
+    fn forward_row(&mut self, row: PrefillRow<'_>, rope: RopePos, compute_logits: bool) -> Result<(), String> {
         let mode = if compute_logits {
             Qwen35OutMode::FullLogitsSingle
         } else {
             Qwen35OutMode::NoLogits
         };
-        self.run_forward_batch(&[token_id], mode, false)
+        self.run_forward_rows(&[row], rope, mode, false)
     }
 
     fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
@@ -1671,6 +1787,9 @@ fn validate_qwen35_handoff(
     }
     if st.pos > max_ctx {
         return Err(format!("handoff pos {} exceeds session max_ctx {}", st.pos, max_ctx));
+    }
+    if (st.pos as i64) + st.rope_delta < 0 {
+        return Err(format!("handoff pos {} + rope_delta {} is negative", st.pos, st.rope_delta));
     }
     if cfg.head_dim % 64 != 0 {
         return Err(format!("Qwen3.5 KV handoff requires head_dim % 64 == 0, got {}", cfg.head_dim));
@@ -1762,6 +1881,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
         out.arch.clear();
         out.arch.push_str("qwen35");
         out.pos = pos;
+        out.rope_delta = self.rope_delta;
 
         if out.layers.len() != cfg.num_hidden_layers {
             out.layers.clear();
@@ -2102,6 +2222,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
         }
 
         self.pos = pos;
+        self.rope_delta = st.rope_delta;
         self.verify_pending_batch = 0;
         if st.logits.is_empty() {
             self.logits.fill(0.0);
@@ -2397,6 +2518,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
         let view = VhfTransferView {
             arch: "qwen35",
             pos,
+            rope_delta: self.rope_delta,
             layers: &layers,
             logits,
         };
@@ -2432,6 +2554,12 @@ impl KvStateHandoff for Qwen35VulkanSession {
         }
         if view.pos > self.max_ctx {
             return Err(format!("qwen35 vulkan vhf import: pos {} exceeds max_ctx {}", view.pos, self.max_ctx));
+        }
+        if (view.pos as i64) + view.rope_delta < 0 {
+            return Err(format!(
+                "qwen35 vulkan vhf import: pos {} + rope_delta {} is negative",
+                view.pos, view.rope_delta
+            ));
         }
         if view.layers.len() != cfg.num_hidden_layers {
             return Err(format!(
@@ -2757,6 +2885,7 @@ impl KvStateHandoff for Qwen35VulkanSession {
         }
 
         self.pos = pos;
+        self.rope_delta = view.rope_delta;
         self.verify_pending_batch = 0;
         if view.logits.is_empty() {
             self.logits.fill(0.0);

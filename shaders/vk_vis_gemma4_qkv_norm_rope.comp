@@ -1,0 +1,100 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Fused in-place per-head Q/K RMSNorm + 2D axial RoPE and unscaled V RMSNorm for Gemma 4.
+// Dispatch: (num_heads * 3, n_patches, 1), local_size_x = 64 (supports head_dim <= 64).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer QkvBuf       { float qkv[]; };
+layout(std430, set = 0, binding = 1) readonly buffer PBuf { float param[]; };
+layout(std430, set = 0, binding = 2) readonly buffer RBuf { float rope[]; };
+
+layout(push_constant) uniform Push {
+    uint n_patches;
+    uint num_heads;
+    uint head_dim; // <= 64, multiple of 4
+    uint q_off;
+    uint k_off;
+    uint v_off;
+    uint qn_off;
+    uint kn_off;
+    float eps;
+} pc;
+
+shared float s_sub[16];
+shared float s_h[64];
+
+float wg_sum(float v) {
+    float tot = subgroupAdd(v);
+    if (gl_NumSubgroups > 1u) {
+        if (gl_SubgroupInvocationID == 0u) s_sub[gl_SubgroupID] = tot;
+        barrier();
+        tot = 0.0;
+        for (uint k = 0u; k < gl_NumSubgroups; k++) tot += s_sub[k];
+        barrier();
+    }
+    return tot;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint kind = gl_WorkGroupID.x / pc.num_heads; // 0=Q, 1=K, 2=V
+    uint head = gl_WorkGroupID.x % pc.num_heads;
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.n_patches) return;
+
+    uint row_stride = pc.num_heads * pc.head_dim;
+    uint slice_off = (kind == 0u) ? pc.q_off : ((kind == 1u) ? pc.k_off : pc.v_off);
+    uint base = slice_off + tok * row_stride + head * pc.head_dim;
+
+    float x = (lid < pc.head_dim) ? qkv[base + lid] : 0.0;
+    float ss = wg_sum(x * x);
+    float inv = 1.0 / sqrt(ss / float(pc.head_dim) + pc.eps);
+
+    if (kind == 2u) {
+        if (lid < pc.head_dim) {
+            qkv[base + lid] = x * inv;
+        }
+        return;
+    }
+
+    uint w_off = (kind == 0u) ? pc.qn_off : pc.kn_off;
+    if (lid < pc.head_dim) {
+        s_h[lid] = x * inv * param[w_off + lid];
+    }
+    barrier();
+
+    if (lid < pc.head_dim) {
+        uint half_d = pc.head_dim >> 1u;
+        uint quarter = pc.head_dim >> 2u;
+        uint rb = tok * pc.head_dim;
+        float out_val;
+        if (lid < half_d) {
+            // First half rotates by x coordinate.
+            if (lid < quarter) {
+                float c = rope[rb + lid];
+                float s = rope[rb + quarter + lid];
+                out_val = s_h[lid] * c - s_h[lid + quarter] * s;
+            } else {
+                uint i = lid - quarter;
+                float c = rope[rb + i];
+                float s = rope[rb + quarter + i];
+                out_val = s_h[lid] * c + s_h[i] * s;
+            }
+        } else {
+            // Second half rotates by y coordinate.
+            uint j = lid - half_d;
+            if (j < quarter) {
+                float c = rope[rb + half_d + j];
+                float s = rope[rb + half_d + quarter + j];
+                out_val = s_h[lid] * c - s_h[lid + quarter] * s;
+            } else {
+                uint i = j - quarter;
+                float c = rope[rb + half_d + i];
+                float s = rope[rb + half_d + quarter + i];
+                out_val = s_h[lid] * c + s_h[half_d + i] * s;
+            }
+        }
+        qkv[base + lid] = out_val;
+    }
+}

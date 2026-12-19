@@ -2,6 +2,7 @@ package dev.aegon.chat
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -10,15 +11,21 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.aegon.chat.chat.ChatController
+import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.engine.DownloadPackChoice
 import dev.aegon.chat.models.ModelCatalog
@@ -37,6 +44,7 @@ import dev.aegon.chat.ui.SettingsActions
 import dev.aegon.chat.ui.SettingsScreen
 import dev.aegon.chat.ui.components.AegonSheet
 import dev.aegon.chat.ui.theme.AegonTheme
+import java.io.File
 
 class MainActivity : ComponentActivity() {
   private val chatApp: AegonChatApp
@@ -68,6 +76,9 @@ class MainActivity : ComponentActivity() {
         val modelState by chatApp.modelManagerState.collectAsStateWithLifecycle()
         val messages by chatApp.chatController.messages.collectAsStateWithLifecycle()
         val engineStatus by chatApp.chatController.engineStatus.collectAsStateWithLifecycle()
+        val engineState by chatApp.engine.state.collectAsStateWithLifecycle()
+        val pendingImages by chatApp.chatController.pendingAttachments.collectAsStateWithLifecycle()
+        val attachmentError by chatApp.chatController.attachmentError.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(AppTab.CHAT) }
         var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
@@ -106,6 +117,35 @@ class MainActivity : ComponentActivity() {
             chatApp.importFromDocumentUri(uri)
           }
         }
+
+        val pickPhotosLauncher = rememberLauncherForActivityResult(
+          contract = ActivityResultContracts.PickMultipleVisualMedia(ChatController.MAX_ATTACHED_IMAGES),
+        ) { uris ->
+          if (uris.isNotEmpty()) {
+            chatApp.attachImagesFromUris(uris)
+          }
+        }
+
+        val choosePhoto = {
+          pickPhotosLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+          )
+        }
+
+        val takePhoto = rememberCameraPhotoLauncher(
+          createCaptureFile = { ImageDecoder.createCameraCaptureFile(this@MainActivity) },
+          uriForFile = { captureFile ->
+            FileProvider.getUriForFile(
+              this@MainActivity,
+              "${packageName}.fileprovider",
+              captureFile,
+            )
+          },
+          onPhotoCaptured = { file, success -> chatApp.attachCapturedPhoto(file, success) },
+          onLaunchError = {
+            chatApp.chatController.setAttachmentError("No camera app is available on this device.")
+          },
+        )
 
         val importFile = {
           runWithNotificationPermissionCheck { importDocumentLauncher.launch(arrayOf("*/*")) }
@@ -148,11 +188,13 @@ class MainActivity : ComponentActivity() {
           },
           onDiscard = { chatApp.discardTransfer() },
           onResumeDownload = { pending ->
-            val spec = ModelCatalog.byUrl(pending.url)?.toDownloadSpec() ?: DownloadSpec(
-              url = pending.url,
-              fileName = pending.fileName,
-              expectedBytes = pending.expectedBytes,
-            )
+            val spec = ModelCatalog.byAnyUrl(pending.url)?.toDownloadSpec()
+              ?: ModelCatalog.byAnyFileName(pending.fileName)?.toDownloadSpec()
+              ?: DownloadSpec(
+                url = pending.url,
+                fileName = pending.fileName,
+                expectedBytes = pending.expectedBytes,
+              )
             runWithNotificationPermissionCheck {
               chatApp.startDownloadAndPack(spec, settings.downloadPackChoice)
             }
@@ -161,6 +203,11 @@ class MainActivity : ComponentActivity() {
           onProfileChange = { chatApp.updateDownloadPackChoice(DownloadPackChoice.of(it)) },
           onRescan = { chatApp.refreshModels(adoptExternal = true) },
           onDismissNotice = { chatApp.dismissBanner() },
+          onGetImageSupport = { model, preset ->
+            runWithNotificationPermissionCheck {
+              chatApp.getImageSupport(model, preset)
+            }
+          },
         )
 
         BackHandler(enabled = tab != AppTab.CHAT) { tab = AppTab.CHAT }
@@ -198,36 +245,54 @@ class MainActivity : ComponentActivity() {
               ),
             )
 
-            AppTab.CHAT -> ChatScreen(
-              messages = messages,
-              engineStatus = engineStatus,
-              activeModel = modelState.activeModel,
-              settings = settings,
-              onSend = { chatApp.sendMessage(it) },
-              onStop = { chatApp.stopGeneration() },
-              onNewChat = { chatApp.newChat() },
-              onRegenerate = { chatApp.regenerateLast() },
-              onOpenModels = { tab = AppTab.MODELS },
-              onOpenBackends = { showBackends = true },
-              noModelContent = if (modelState.hasScanned) {
-                { modifier ->
-                  FirstRunPane(
-                    device = chatApp.device,
-                    onBrowse = { openModels(ModelsPage.BROWSE) },
-                    onImport = importFile,
-                    modifier = modifier,
-                    problem = modelState.errorMessage,
-                    progress = if (modelState.transfer != null || modelState.pausedDownloads.isNotEmpty()) {
-                      { TransferSection(modelState, settings.profile, modelsActions) }
-                    } else {
-                      null
-                    },
-                  )
+            AppTab.CHAT -> {
+              val active = modelState.activeModel
+              val canAttachImages = active != null && (
+                if (engineState.isLoaded && engineState.loadedModelPath == active.file.absolutePath) {
+                  engineState.hasVision
+                } else {
+                  active.hasVision
                 }
-              } else {
-                null
-              },
-            )
+              )
+              ChatScreen(
+                messages = messages,
+                engineStatus = engineStatus,
+                activeModel = active,
+                settings = settings,
+                onSend = { chatApp.sendMessage(it, pendingImages) },
+                onStop = { chatApp.stopGeneration() },
+                onNewChat = { chatApp.newChat() },
+                onRegenerate = { chatApp.regenerateLast() },
+                onOpenModels = { tab = AppTab.MODELS },
+                onOpenBackends = { showBackends = true },
+                canAttachImages = canAttachImages,
+                attachedImages = pendingImages,
+                attachmentError = attachmentError,
+                onChoosePhoto = choosePhoto,
+                onTakePhoto = takePhoto,
+                onRemoveImage = { chatApp.removePendingImage(it) },
+                onClearImages = { chatApp.clearPendingImages() },
+                onDismissAttachmentError = { chatApp.dismissAttachmentError() },
+                noModelContent = if (modelState.hasScanned) {
+                  { modifier ->
+                    FirstRunPane(
+                      device = chatApp.device,
+                      onBrowse = { openModels(ModelsPage.BROWSE) },
+                      onImport = importFile,
+                      modifier = modifier,
+                      problem = modelState.errorMessage,
+                      progress = if (modelState.transfer != null || modelState.pausedDownloads.isNotEmpty()) {
+                        { TransferSection(modelState, settings.profile, modelsActions) }
+                      } else {
+                        null
+                      },
+                    )
+                  }
+                } else {
+                  null
+                },
+              )
+            }
           }
         }
 
@@ -250,5 +315,43 @@ class MainActivity : ComponentActivity() {
   override fun onResume() {
     super.onResume()
     chatApp.refreshModels(adoptExternal = true)
+  }
+}
+
+/**
+ * Launches [ActivityResultContracts.TakePicture] while storing the pending capture file path
+ * in [rememberSaveable] so the captured photo still attaches if Android recreates the activity
+ * or restarts the process while the camera app is open.
+ */
+@Composable
+internal fun rememberCameraPhotoLauncher(
+  createCaptureFile: () -> File,
+  uriForFile: (File) -> Uri,
+  onPhotoCaptured: (File, Boolean) -> Unit,
+  onLaunchError: () -> Unit,
+): () -> Unit {
+  var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
+  val currentOnCaptured by rememberUpdatedState(onPhotoCaptured)
+  val currentOnError by rememberUpdatedState(onLaunchError)
+
+  val launcher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.TakePicture(),
+  ) { success ->
+    val path = pendingCameraPath
+    pendingCameraPath = null
+    if (path != null) {
+      currentOnCaptured(File(path), success)
+    }
+  }
+
+  return {
+    val captureFile = createCaptureFile()
+    val uri = uriForFile(captureFile)
+    pendingCameraPath = captureFile.absolutePath
+    runCatching { launcher.launch(uri) }.onFailure {
+      pendingCameraPath = null
+      captureFile.delete()
+      currentOnError()
+    }
   }
 }

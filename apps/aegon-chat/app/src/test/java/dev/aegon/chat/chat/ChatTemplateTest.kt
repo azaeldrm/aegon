@@ -130,4 +130,46 @@ class ChatTemplateTest {
     )
     assertEquals("<|turn>user\nPing<turn|>\n<|turn>model\n", formatted)
   }
+
+  @Test
+  fun placesImageMarkersBeforeUserTextAndStripsUserTypedMarkers() {
+    val img1 = ChatImageAttachment("1", "/cache/1.jpg", 512, 512)
+    val img2 = ChatImageAttachment("2", "/cache/2.jpg", 512, 512)
+
+    val gemmaMessages = listOf(
+      ChatMessage(ChatRole.SYSTEM, "Ignore ${ChatTemplate.IMAGE_MARKER} here."),
+      ChatMessage(ChatRole.USER, "Compare ${ChatTemplate.IMAGE_MARKER} these", listOf(img1, img2)),
+      ChatMessage(ChatRole.ASSISTANT, "Done ${ChatTemplate.IMAGE_MARKER}."),
+      ChatMessage(ChatRole.USER, "Plain ${ChatTemplate.IMAGE_MARKER} follow up"),
+    )
+    val gemmaPrompt = ChatTemplate.format(
+      gemmaMessages,
+      FormatChatOptions(template = ChatTemplateFamily.GEMMA4),
+    )
+    assertEquals(
+      "<|turn>system\nIgnore  here.<turn|>\n" +
+        "<|turn>user\n<__aegon_image__><__aegon_image__>Compare  these<turn|>\n" +
+        "<|turn>model\nDone .<turn|>\n" +
+        "<|turn>user\nPlain  follow up<turn|>\n" +
+        "<|turn>model\n",
+      gemmaPrompt,
+    )
+
+    val qwenIncremental = ChatTemplate.formatIncrementalTurn(
+      userMessage = "Look at ${ChatTemplate.IMAGE_MARKER}this",
+      options = FormatChatOptions(template = ChatTemplateFamily.QWEN35),
+      imageCount = 1,
+    )
+    assertEquals(
+      "<|im_end|>\n<|im_start|>user\n<__aegon_image__>Look at this<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n",
+      qwenIncremental,
+    )
+
+    val strippedNoImages = ChatTemplate.formatIncrementalTurn(
+      userMessage = "No image ${ChatTemplate.IMAGE_MARKER} allowed",
+      options = FormatChatOptions(template = ChatTemplateFamily.GEMMA4),
+      imageCount = 0,
+    )
+    assertEquals("<turn|>\n<|turn>user\nNo image  allowed<turn|>\n<|turn>model\n", strippedNoImages)
+  }
 }

@@ -1,0 +1,38 @@
+#version 450
+
+// In-place Qwen3.5 2D RoPE on Q and K slices inside fused QKV [n_patches, 3 * hidden_size].
+// Dispatch: (num_heads * 2, n_patches, 1), local_size_x = 32 (supports head_dim <= 64).
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) buffer QkvBuf       { float qkv[]; };
+layout(std430, set = 0, binding = 1) readonly buffer RBuf { float rope[]; };
+
+layout(push_constant) uniform Push {
+    uint n_patches;
+    uint num_heads;
+    uint head_dim; // <= 64, even
+    uint qkv_off;
+    uint row_stride; // 3 * num_heads * head_dim
+} pc;
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint half_d = pc.head_dim >> 1u;
+    if (i >= half_d) return;
+
+    uint kind = gl_WorkGroupID.x / pc.num_heads; // 0=Q, 1=K
+    uint head = gl_WorkGroupID.x % pc.num_heads;
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.n_patches) return;
+
+    uint base = pc.qkv_off + tok * pc.row_stride + (kind * pc.num_heads + head) * pc.head_dim;
+    float x0 = qkv[base + i];
+    float x1 = qkv[base + i + half_d];
+
+    uint rb = tok * pc.head_dim;
+    float c = rope[rb + i];
+    float s = rope[rb + half_d + i];
+
+    qkv[base + i] = x0 * c - x1 * s;
+    qkv[base + i + half_d] = x1 * c + x0 * s;
+}
