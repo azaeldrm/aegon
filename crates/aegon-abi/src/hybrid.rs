@@ -28,6 +28,20 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use aegon_core::handoff::{HandoffPhaseTimings, HandoffState, KvStateHandoff};
+use aegon_core::mtp::MtpKvSlots;
+
+#[inline]
+fn argmax_logits(logits: &[f32]) -> u32 {
+    let mut best_i = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best_i = i;
+        }
+    }
+    best_i as u32
+}
 
 fn gpu_handoff_enabled_from_env() -> bool {
     std::env::var("AEGON_HYBRID_GPU_HANDOFF")
@@ -191,6 +205,45 @@ pub trait HybridBackendSession: KvStateHandoff {
     fn commit_verify(&mut self, _batch_len: usize, _keep_tokens: usize) -> Result<(), String> {
         Err("speculative verification not supported on this backend".into())
     }
+
+    fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        self.forward_token(token_id, true)?;
+        Ok(argmax_logits(self.logits()))
+    }
+
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        let mut logits = Vec::new();
+        self.forward_verify_batch(tokens, &mut logits)?;
+        out_ids.clear();
+        out_ids.reserve(tokens.len());
+        for row in &logits[..tokens.len()] {
+            out_ids.push(argmax_logits(row));
+        }
+        Ok(())
+    }
+
+    fn verify_hidden(&self, _row: usize) -> &[f32] {
+        &[]
+    }
+
+    fn set_prefill_hidden_window(&mut self, _n: usize) {}
+
+    fn prefill_hidden(&self) -> (usize, &[f32]) {
+        (0, &[])
+    }
+
+    fn read_mtp_kv(
+        &mut self,
+        _from: usize,
+        _to: usize,
+        _out: &mut MtpKvSlots,
+    ) -> Result<(), String> {
+        Err("read_mtp_kv not supported on this backend".into())
+    }
 }
 
 /// Generic hybrid session pairing a fast prefill backend `P` (e.g. Adreno Vulkan)
@@ -212,6 +265,13 @@ pub struct HybridSession<P, D> {
     /// Optional hook to release the shared prefill model slot once no session holds an `Arc`.
     on_drop_prefill: Option<Box<dyn FnMut() -> bool + Send>>,
     stats: HybridHandoffStats,
+    /// MTP hook state preserved across prefill->decode handoff and optional prefill drop.
+    prefill_hidden_window: usize,
+    cached_last_hidden: Vec<f32>,
+    cached_prefill_hidden_first_pos: usize,
+    cached_prefill_hidden: Vec<f32>,
+    last_step_from_prefill: bool,
+    last_prefill_on_prefill: bool,
 }
 
 impl<P, D> HybridSession<P, D>
@@ -252,6 +312,12 @@ where
             handoff_buf: HandoffState::default(),
             on_drop_prefill,
             stats,
+            prefill_hidden_window: 0,
+            cached_last_hidden: Vec::new(),
+            cached_prefill_hidden_first_pos: 0,
+            cached_prefill_hidden: Vec::new(),
+            last_step_from_prefill: false,
+            last_prefill_on_prefill: false,
         }
     }
 
@@ -320,6 +386,11 @@ where
             prefill_released: released,
             ..Default::default()
         };
+        self.cached_last_hidden.clear();
+        self.cached_prefill_hidden.clear();
+        self.cached_prefill_hidden_first_pos = 0;
+        self.last_step_from_prefill = false;
+        self.last_prefill_on_prefill = false;
     }
 
     /// Drop the prefill session and staging, and the model's weight slabs if nothing else holds them.
@@ -374,6 +445,8 @@ where
             }
             self.decode.prefill_tokens(tokens)?;
             self.prefill_in_sync = false;
+            self.last_step_from_prefill = false;
+            self.last_prefill_on_prefill = false;
             self.stats.prefill_on_decode_tokens += tokens.len() as u64;
             return Ok(());
         }
@@ -460,10 +533,28 @@ where
                 );
                 self.release_prefill();
                 self.decode.prefill_tokens(tokens)?;
+                self.last_step_from_prefill = false;
+                self.last_prefill_on_prefill = false;
                 self.stats.prefill_on_decode_tokens += tokens.len() as u64;
                 return Ok(());
             }
             self.stats.prefill_on_prefill_tokens += tokens.len() as u64;
+
+            // Capture post-norm hidden states from the prefill backend before any KEEP_VK=0 drop.
+            let vh = p.verify_hidden(0);
+            self.cached_last_hidden.clear();
+            self.cached_last_hidden.extend_from_slice(vh);
+            if self.prefill_hidden_window > 0 {
+                let (fp, sl) = p.prefill_hidden();
+                self.cached_prefill_hidden_first_pos = fp;
+                self.cached_prefill_hidden.clear();
+                self.cached_prefill_hidden.extend_from_slice(sl);
+            } else {
+                self.cached_prefill_hidden_first_pos = 0;
+                self.cached_prefill_hidden.clear();
+            }
+            self.last_step_from_prefill = true;
+            self.last_prefill_on_prefill = true;
 
             // 3. Handoff updated state + logits from prefill -> decode.
             let (phases, bytes, total_ms, cpu_split) = match run_state_handoff(
@@ -569,7 +660,21 @@ where
             ));
         }
         self.prefill_in_sync = false;
+        self.last_step_from_prefill = false;
         self.decode.forward_token(token_id, compute_logits)
+    }
+
+    pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        let cur = self.decode.pos();
+        if cur >= self.max_ctx {
+            return Err(format!(
+                "context full: hybrid pos={} >= max_ctx={}",
+                cur, self.max_ctx
+            ));
+        }
+        self.prefill_in_sync = false;
+        self.last_step_from_prefill = false;
+        self.decode.forward_token_argmax(token_id)
     }
 
     /// Maximum draft tokens (`0..=3`) that can be verified on the decode backend
@@ -598,12 +703,85 @@ where
             ));
         }
         self.prefill_in_sync = false;
+        self.last_step_from_prefill = false;
         self.decode.forward_verify_batch(tokens, out_logits)
+    }
+
+    pub fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        let cur = self.decode.pos();
+        if cur.saturating_add(tokens.len()) > self.max_ctx {
+            return Err(format!(
+                "context full: hybrid verify pos={} + batch={} > max_ctx={}",
+                cur,
+                tokens.len(),
+                self.max_ctx
+            ));
+        }
+        self.prefill_in_sync = false;
+        self.last_step_from_prefill = false;
+        self.decode.forward_verify_argmax(tokens, out_ids)
     }
 
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         self.prefill_in_sync = false;
+        self.last_step_from_prefill = false;
         self.decode.commit_verify(batch_len, keep_tokens)
+    }
+
+    /// Post-final-norm hidden state for `row` of the last verify batch, or `row == 0` after
+    /// `forward_token` / `prefill_tokens` (from whichever side processed the step).
+    pub fn verify_hidden(&self, row: usize) -> &[f32] {
+        if self.last_step_from_prefill {
+            assert_eq!(
+                row, 0,
+                "HybridSession::verify_hidden row {row} out of range after prefill"
+            );
+            &self.cached_last_hidden
+        } else {
+            self.decode.verify_hidden(row)
+        }
+    }
+
+    /// Configure the trailing prompt hidden-state window on both prefill and decode sides.
+    pub fn set_prefill_hidden_window(&mut self, n: usize) {
+        self.prefill_hidden_window = n;
+        self.decode.set_prefill_hidden_window(n);
+        if let Some(p) = &mut self.prefill {
+            p.set_prefill_hidden_window(n);
+        }
+        if n == 0 {
+            self.cached_prefill_hidden_first_pos = 0;
+            self.cached_prefill_hidden.clear();
+        }
+    }
+
+    /// Post-final-norm prompt hidden states from whichever side processed the last `prefill_tokens`.
+    pub fn prefill_hidden(&self) -> (usize, &[f32]) {
+        if self.last_prefill_on_prefill {
+            (self.cached_prefill_hidden_first_pos, &self.cached_prefill_hidden)
+        } else {
+            self.decode.prefill_hidden()
+        }
+    }
+
+    /// Read Gemma 4 MTP KV slots `[from, to)` from whichever side processed the prompt (when still
+    /// resident and in sync) or from the decode side after handoff / decode / prefill release.
+    pub fn read_mtp_kv(
+        &mut self,
+        from: usize,
+        to: usize,
+        out: &mut MtpKvSlots,
+    ) -> Result<(), String> {
+        if self.last_prefill_on_prefill && self.prefill_in_sync {
+            if let Some(p) = &mut self.prefill {
+                return p.read_mtp_kv(from, to, out);
+            }
+        }
+        self.decode.read_mtp_kv(from, to, out)
     }
 }
 

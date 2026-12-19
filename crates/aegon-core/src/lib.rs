@@ -12,5 +12,6 @@ pub mod mtp_weights;
 pub mod pack;
 pub mod quant;
 pub mod sampler;
+pub mod spec_policy;
 pub mod tokenizer;
 pub mod weights;

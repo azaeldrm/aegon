@@ -17,7 +17,12 @@ struct Shared {
     cv: Condvar,
     done: AtomicUsize,
     stop: AtomicBool,
+    /// Copy of `job.epoch` that idle workers can poll without taking the lock.
+    epoch: AtomicUsize,
 }
+
+/// Polls before an idle worker sleeps (tens of microseconds).
+const SPIN_BEFORE_SLEEP: usize = 1000;
 
 pub struct CpuPool {
     shared: Arc<Shared>,
@@ -37,6 +42,7 @@ impl CpuPool {
             cv: Condvar::new(),
             done: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            epoch: AtomicUsize::new(0),
         });
         let mut workers = Vec::with_capacity(n.saturating_sub(1));
         for tid in 1..n {
@@ -44,6 +50,13 @@ impl CpuPool {
             workers.push(std::thread::spawn(move || {
                 let mut last_epoch = 0usize;
                 loop {
+                    // Jobs arrive in bursts (one per matrix), so poll briefly before sleeping.
+                    for _ in 0..SPIN_BEFORE_SLEEP {
+                        if sh.epoch.load(Ordering::Acquire) != last_epoch {
+                            break;
+                        }
+                        std::hint::spin_loop();
+                    }
                     let (f, ctx) = {
                         let mut g = sh.job.lock().unwrap();
                         while g.epoch == last_epoch && !sh.stop.load(Ordering::Acquire) {
@@ -82,6 +95,7 @@ impl CpuPool {
             g.func = func;
             g.ctx_ptr = ptr;
             g.epoch = g.epoch.wrapping_add(1);
+            self.shared.epoch.store(g.epoch, Ordering::Release);
             self.shared.cv.notify_all();
         }
         func(0, n, ptr);
@@ -106,3 +120,118 @@ impl Drop for CpuPool {
 }
 
 fn noop_job(_: usize, _: usize, _: usize) {}
+
+/// Keeps the current thread off the slowest CPU cores until dropped, then restores its previous
+/// affinity. Threads spawned while it is held inherit the restriction for their lifetime.
+/// Does nothing on machines whose cores are all alike, or where the affinity cannot be changed.
+pub struct FastCoreGuard {
+    saved: Option<u64>,
+}
+
+impl FastCoreGuard {
+    pub fn new() -> Self {
+        static FAST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let fast = *FAST.get_or_init(fast_core_mask);
+        let saved = if fast == 0 { None } else { affinity::get() };
+        match saved {
+            Some(cur) if cur & fast != 0 && cur & fast != cur && affinity::set(cur & fast) => {
+                Self { saved: Some(cur) }
+            }
+            _ => Self { saved: None },
+        }
+    }
+}
+
+impl Default for FastCoreGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for FastCoreGuard {
+    fn drop(&mut self) {
+        if let Some(mask) = self.saved {
+            affinity::set(mask);
+        }
+    }
+}
+
+/// Bit mask of cores faster than the slowest one, or 0 when unknown or all equal.
+fn fast_core_mask() -> u64 {
+    if !cfg!(target_arch = "aarch64") {
+        return 0;
+    }
+    let mut freqs = Vec::new();
+    for cpu in 0..64 {
+        let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+        match std::fs::read_to_string(path).ok().and_then(|s| s.trim().parse::<u64>().ok()) {
+            Some(f) => freqs.push((cpu, f)),
+            None => break,
+        }
+    }
+    let slowest = freqs.iter().map(|&(_, f)| f).min().unwrap_or(0);
+    freqs.iter().filter(|&&(_, f)| f > slowest).fold(0u64, |m, &(cpu, _)| m | 1 << cpu)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod affinity {
+    unsafe extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+        fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+    }
+
+    /// Affinity of the current thread, if it fits in 64 CPUs.
+    pub fn get() -> Option<u64> {
+        let mut m = [0u64; 16];
+        let rc = unsafe { sched_getaffinity(0, std::mem::size_of_val(&m), m.as_mut_ptr()) };
+        (rc >= 0 && m[1..].iter().all(|&w| w == 0)).then_some(m[0])
+    }
+
+    pub fn set(mask: u64) -> bool {
+        unsafe { sched_setaffinity(0, 8, &mask) == 0 }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+mod affinity {
+    pub fn get() -> Option<u64> {
+        None
+    }
+    pub fn set(_mask: u64) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pool_runs_every_thread_for_bursts_and_after_idle() {
+        static HITS: AtomicUsize = AtomicUsize::new(0);
+        fn job(tid: usize, _n: usize, _ctx: usize) {
+            HITS.fetch_add(1 << (tid * 16), Ordering::Relaxed);
+        }
+        let pool = CpuPool::new(3);
+        for i in 0..2000 {
+            if i % 500 == 499 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            pool.dispatch(&(), job);
+        }
+        assert_eq!(HITS.load(Ordering::Relaxed), 2000 | 2000 << 16 | 2000 << 32);
+    }
+
+    #[test]
+    fn fast_core_guard_restores_affinity() {
+        let before = affinity::get();
+        let fast = fast_core_mask();
+        {
+            let _g = FastCoreGuard::new();
+            if let (Some(b), true) = (before, fast != 0) {
+                assert_eq!(affinity::get(), Some(if b & fast != 0 { b & fast } else { b }));
+            }
+        }
+        assert_eq!(affinity::get(), before);
+    }
+}

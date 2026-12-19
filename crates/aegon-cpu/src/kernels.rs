@@ -701,6 +701,244 @@ pub fn gemv_view_pool(
     }
 }
 
+#[derive(Clone, Copy)]
+enum GemmKind {
+    Q4Soa,
+    Q4RowPacked,
+    Q3Soa,
+    Q2G32Soa,
+    Q2G64Soa,
+    Gguf(GgmlType),
+}
+
+struct GemmBatchCtx {
+    kind: GemmKind,
+    p0: *const u8,
+    p1: *const u8,
+    p2: *const u8,
+    s0: usize,
+    s1: usize,
+    s2: usize,
+    x_f32_ptr: *const f32,
+    xq_ptr: *const i8,
+    xsc_ptr: *const f32,
+    xsum_ptr: *const i32,
+    out_ptr: *mut f32,
+    rows: usize,
+    cols: usize,
+    batch: usize,
+}
+
+fn gemm_batch_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+    let c = unsafe { &*(ctx_ptr as *const GemmBatchCtx) };
+    let chunk = (c.rows + n_thr - 1) / n_thr;
+    let r0 = tid * chunk;
+    let r1 = (r0 + chunk).min(c.rows);
+    if r0 >= r1 {
+        return;
+    }
+    let n_groups = c.cols / 32;
+    let b = c.batch;
+    for r in r0..r1 {
+        match c.kind {
+            GemmKind::Q4Soa => {
+                let qs_row = unsafe { std::slice::from_raw_parts(c.p0.add(r * c.s0), c.s0) };
+                let sc_row = unsafe { std::slice::from_raw_parts(c.p1.add(r * c.s1), c.s1) };
+                for t in 0..b {
+                    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr.add(t * c.cols), c.cols) };
+                    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
+                    let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr.add(t * n_groups), n_groups) };
+                    let val = dot_q4_g32_row(qs_row, sc_row, xq, xsc, xsum);
+                    unsafe { *c.out_ptr.add(t * c.rows + r) = val };
+                }
+            }
+            GemmKind::Q4RowPacked => {
+                let base = unsafe { c.p0.add(r * c.s0) };
+                let qs_row = unsafe { std::slice::from_raw_parts(base, c.s1) };
+                let sc_row = unsafe { std::slice::from_raw_parts(base.add(c.s1), c.s2) };
+                for t in 0..b {
+                    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr.add(t * c.cols), c.cols) };
+                    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
+                    let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr.add(t * n_groups), n_groups) };
+                    let val = dot_q4_g32_row(qs_row, sc_row, xq, xsc, xsum);
+                    unsafe { *c.out_ptr.add(t * c.rows + r) = val };
+                }
+            }
+            GemmKind::Q3Soa => {
+                let lo2_row = unsafe { std::slice::from_raw_parts(c.p0.add(r * c.s0), c.s0) };
+                let hi1_row = unsafe { std::slice::from_raw_parts(c.p1.add(r * c.s1), c.s1) };
+                let sc_row = unsafe { std::slice::from_raw_parts(c.p2.add(r * c.s2), c.s2) };
+                for t in 0..b {
+                    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr.add(t * c.cols), c.cols) };
+                    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
+                    let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr.add(t * n_groups), n_groups) };
+                    let val = dot_q3_g32_row(lo2_row, hi1_row, sc_row, xq, xsc, xsum);
+                    unsafe { *c.out_ptr.add(t * c.rows + r) = val };
+                }
+            }
+            GemmKind::Q2G32Soa => {
+                let qs_row = unsafe { std::slice::from_raw_parts(c.p0.add(r * c.s0), c.s0) };
+                let sc_row = unsafe { std::slice::from_raw_parts(c.p1.add(r * c.s1), c.s1) };
+                for t in 0..b {
+                    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr.add(t * c.cols), c.cols) };
+                    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
+                    let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr.add(t * n_groups), n_groups) };
+                    let val = dot_q2_g32_row(qs_row, sc_row, xq, xsc, xsum);
+                    unsafe { *c.out_ptr.add(t * c.rows + r) = val };
+                }
+            }
+            GemmKind::Q2G64Soa => {
+                let qs_row = unsafe { std::slice::from_raw_parts(c.p0.add(r * c.s0), c.s0) };
+                let sc_row = unsafe { std::slice::from_raw_parts(c.p1.add(r * c.s1), c.s1) };
+                for t in 0..b {
+                    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr.add(t * c.cols), c.cols) };
+                    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
+                    let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr.add(t * n_groups), n_groups) };
+                    let val = dot_q2_g64_row(qs_row, sc_row, xq, xsc, xsum);
+                    unsafe { *c.out_ptr.add(t * c.rows + r) = val };
+                }
+            }
+            GemmKind::Gguf(ty) => {
+                let row = unsafe { std::slice::from_raw_parts(c.p0.add(r * c.s0), c.s0) };
+                for t in 0..b {
+                    let x_f32 = unsafe { std::slice::from_raw_parts(c.x_f32_ptr.add(t * c.cols), c.cols) };
+                    let xq = unsafe { std::slice::from_raw_parts(c.xq_ptr.add(t * c.cols), c.cols) };
+                    let xsc = unsafe { std::slice::from_raw_parts(c.xsc_ptr.add(t * n_groups), n_groups) };
+                    let xsum = unsafe { std::slice::from_raw_parts(c.xsum_ptr.add(t * n_groups), n_groups) };
+                    let val = dot_gguf_row(ty, row, x_f32, xq, xsc, xsum);
+                    unsafe { *c.out_ptr.add(t * c.rows + r) = val };
+                }
+            }
+        }
+    }
+}
+
+/// Unified multi-threaded batched GEMM over `batch` tokens (`out`: `[batch, rows]`,
+/// `x_f32`/`xq`: `[batch, cols]`, `xsc`/`xsum`: `[batch, cols/32]`). Reads each weight row once
+/// across all `batch` tokens and is bit-identical to calling `gemv_view_pool` per token.
+pub fn gemm_view_pool(
+    pool: &CpuPool,
+    view: TensorView<'_>,
+    batch: usize,
+    x_f32: &[f32],
+    xq: &[i8],
+    xsc: &[f32],
+    xsum: &[i32],
+    out: &mut [f32],
+) {
+    if batch == 0 {
+        return;
+    }
+    if batch == 1 {
+        gemv_view_pool(pool, view, x_f32, xq, xsc, xsum, out);
+        return;
+    }
+    let (kind, p0, p1, p2, s0, s1, s2, rows, cols) = match view {
+        TensorView::AegonQ4Soa { bytes, rows, cols } => {
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            (
+                GemmKind::Q4Soa,
+                bytes.as_ptr(),
+                unsafe { bytes.as_ptr().add(sc_off) },
+                std::ptr::null(),
+                cols / 2,
+                (cols / 32) * 2,
+                0,
+                rows,
+                cols,
+            )
+        }
+        TensorView::AegonQ4RowPacked { bytes, rows, cols } => (
+            GemmKind::Q4RowPacked,
+            bytes.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            q4_row_stride_bytes(cols),
+            cols / 2,
+            (cols / 32) * 2,
+            rows,
+            cols,
+        ),
+        TensorView::AegonQ3Soa { bytes, rows, cols } => {
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            (
+                GemmKind::Q3Soa,
+                bytes.as_ptr(),
+                unsafe { bytes.as_ptr().add(hi1_off) },
+                unsafe { bytes.as_ptr().add(sc_off) },
+                cols / 4,
+                cols / 8,
+                (cols / 32) * 2,
+                rows,
+                cols,
+            )
+        }
+        TensorView::AegonQ2G32Soa { bytes, rows, cols } => {
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            (
+                GemmKind::Q2G32Soa,
+                bytes.as_ptr(),
+                unsafe { bytes.as_ptr().add(sc_off) },
+                std::ptr::null(),
+                cols / 4,
+                (cols / 32) * 2,
+                0,
+                rows,
+                cols,
+            )
+        }
+        TensorView::AegonQ2G64Soa { bytes, rows, cols } => {
+            let sc_off = q2_g64_scales_offset(rows, cols);
+            (
+                GemmKind::Q2G64Soa,
+                bytes.as_ptr(),
+                unsafe { bytes.as_ptr().add(sc_off) },
+                std::ptr::null(),
+                cols / 4,
+                (cols / 64) * 2,
+                0,
+                rows,
+                cols,
+            )
+        }
+        TensorView::Gguf { ggml_type, bytes, rows, cols } => (
+            GemmKind::Gguf(ggml_type),
+            bytes.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            ggml_type.row_bytes(cols).expect("valid gguf row stride"),
+            0,
+            0,
+            rows,
+            cols,
+        ),
+    };
+
+    let ctx = GemmBatchCtx {
+        kind,
+        p0,
+        p1,
+        p2,
+        s0,
+        s1,
+        s2,
+        x_f32_ptr: x_f32.as_ptr(),
+        xq_ptr: xq.as_ptr(),
+        xsc_ptr: xsc.as_ptr(),
+        xsum_ptr: xsum.as_ptr(),
+        out_ptr: out.as_mut_ptr(),
+        rows,
+        cols,
+        batch,
+    };
+    if pool.num_threads() <= 1 || rows < 64 {
+        gemm_batch_worker(0, 1, (&ctx as *const GemmBatchCtx) as usize);
+    } else {
+        pool.dispatch(&ctx, gemm_batch_worker);
+    }
+}
+
 /// Multi-threaded Q4_G32 SoA GEMV: `out[0..rows] = mat[rows, cols] @ x[0..cols]`.
 pub fn q4_g32_gemv_mt(
     mat_bytes: &[u8],

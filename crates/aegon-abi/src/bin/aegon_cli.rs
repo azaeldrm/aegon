@@ -1,17 +1,17 @@
 //! `aegon-cli`: Command-line runner & benchmark for `.aegon` / `.gguf` models
 //! (CPU, Hexagon v75, Vulkan Compute, and Hybrid Vulkan-prefill + Hexagon-decode).
-//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...
+//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--stats] [--followup TEXT]...
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write;
 use std::time::Instant;
 
 use aegon::{
-    AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonStats, AegonStatus,
+    AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonSpecStats, AegonStats, AegonStatus,
     aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_last_error,
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
-    aegon_session_get_stats, read_proc_self_memory_kib, session_hybrid_stats,
-    session_staged_hybrid_stats,
+    aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_set_draft_model,
+    read_proc_self_memory_kib, session_hybrid_stats, session_staged_hybrid_stats,
 };
 
 unsafe extern "C" fn print_cb(
@@ -39,17 +39,19 @@ fn last_err() -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--raw] [--stats] [--followup TEXT]...");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--stats] [--followup TEXT]...");
         std::process::exit(1);
     }
     let model_path = args[1].clone();
     let mut prompt = "What is the capital of France? Answer in one short sentence.".to_string();
     let mut backend = AegonBackend::Auto;
     let mut dsp_dir = "/data/local/tmp/aegon".to_string();
+    let mut draft_model_dir: Option<String> = None;
     let mut max_tokens = 64u32;
     let mut max_ctx = 0u32;
     let mut num_threads = 0u32;
     let mut temp = 0.0f32;
+    let mut seed = 42u64;
     let mut raw_prompt = false;
     let mut followups: Vec<String> = Vec::new();
     let mut extended_stats = false;
@@ -71,6 +73,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 i += 1;
                 dsp_dir = args[i].clone();
             }
+            "--draft-model" => {
+                i += 1;
+                draft_model_dir = Some(args[i].clone());
+            }
             "--max-tokens" => {
                 i += 1;
                 max_tokens = args[i].parse()?;
@@ -86,6 +92,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--temp" => {
                 i += 1;
                 temp = args[i].parse()?;
+            }
+            "--seed" => {
+                i += 1;
+                seed = args[i].parse()?;
             }
             "--raw" => raw_prompt = true,
             "--followup" => {
@@ -129,7 +139,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         temperature: temp,
         top_p: 0.95,
         top_k: 64,
-        seed: 42,
+        seed,
     };
     let mut session = std::ptr::null_mut();
     let st = unsafe { aegon_session_create(model, &sess_opts, &mut session) };
@@ -139,6 +149,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             aegon_engine_destroy(engine);
         }
         return Err(format!("aegon_session_create failed: {}", last_err()).into());
+    }
+
+    if let Some(ref ddir) = draft_model_dir {
+        let t_draft_load = Instant::now();
+        let c_ddir = CString::new(ddir.as_str())?;
+        let st = unsafe { aegon_session_set_draft_model(session, c_ddir.as_ptr()) };
+        if st != AegonStatus::Ok {
+            let err = last_err();
+            unsafe {
+                aegon_session_destroy(session);
+                aegon_model_free(model);
+                aegon_engine_destroy(engine);
+            }
+            return Err(format!("aegon_session_set_draft_model failed: {err}").into());
+        }
+        eprintln!(
+            "Loaded draft model {ddir} in {:.1} ms",
+            t_draft_load.elapsed().as_secs_f64() * 1e3
+        );
     }
 
     let full_prompt = if raw_prompt {
@@ -190,10 +219,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         decode_ms: 0.0,
         vtcm_bytes: 0,
     };
-    unsafe { aegon_session_get_stats(session, &mut stats) };
+    let mut spec_stats = AegonSpecStats::default();
+    unsafe {
+        aegon_session_get_stats(session, &mut stats);
+        aegon_session_get_spec_stats(session, &mut spec_stats);
+    }
     let hybrid_stats = unsafe { session_hybrid_stats(session) };
     let staged_stats = unsafe { session_staged_hybrid_stats(session) };
     let mem_kib = read_proc_self_memory_kib();
+    let net_tok_s = stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6);
     eprintln!(
         "\n--- Stats ({:?}, VTCM={:.1} MB) ---\n  Prefill: {} tokens in {:.1} ms ({:.2} tok/s)\n  Decode:  {} tokens in {:.1} ms ({:.2} tok/s)",
         stats.active_backend,
@@ -203,8 +237,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         stats.prefill_tokens as f64 / (stats.prefill_ms / 1e3).max(1e-6),
         stats.decode_tokens,
         stats.decode_ms,
-        stats.decode_tokens as f64 / (stats.decode_ms / 1e3).max(1e-6),
+        net_tok_s,
     );
+    let total_spec_rounds = spec_stats.ngram_rounds + spec_stats.mtp_rounds;
+    let total_steps = total_spec_rounds + spec_stats.plain_steps;
+    if extended_stats || draft_model_dir.is_some() || total_spec_rounds > 0 {
+        let total_accepted = spec_stats.ngram_accepted + spec_stats.mtp_accepted;
+        let mean_acc_per_step = if total_steps > 0 {
+            total_accepted as f64 / total_steps as f64
+        } else {
+            0.0
+        };
+        let mean_tok_per_step = if total_steps > 0 {
+            stats.decode_tokens as f64 / total_steps as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "  Spec:    ngram={} rounds ({}/{} acc) | mtp={} rounds ({}/{} acc) | plain={} steps ({:.1} ms) | mean_acc={:.2}/step ({:.2} tok/step) | draft={:.1} ms verify={:.1} ms | net={:.2} tok/s",
+            spec_stats.ngram_rounds,
+            spec_stats.ngram_accepted,
+            spec_stats.ngram_drafted,
+            spec_stats.mtp_rounds,
+            spec_stats.mtp_accepted,
+            spec_stats.mtp_drafted,
+            spec_stats.plain_steps,
+            spec_stats.plain_ms,
+            mean_acc_per_step,
+            mean_tok_per_step,
+            spec_stats.draft_ms,
+            spec_stats.verify_ms,
+            net_tok_s,
+        );
+    }
     if let Some(hs) = hybrid_stats {
         eprintln!(
             "  Hybrid:  {} handoffs ({} vk->hex {:.1} ms, {} hex->vk {:.1} ms, {:.2} MiB total, vk_released={})",

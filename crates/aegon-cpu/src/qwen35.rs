@@ -13,7 +13,7 @@ use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 
-use crate::kernels::{f32_gemv, gemv_view_pool, rmsnorm};
+use crate::kernels::{f32_gemv, gemm_view_pool, gemv_view_pool, rmsnorm};
 use crate::pool::CpuPool;
 
 #[inline]
@@ -33,6 +33,41 @@ fn prep_act_rot(
         quantize_act_q8_g32(r, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
     } else {
         quantize_act_q8_g32(src, &mut act_q[..n], &mut act_sc[..n / 32], &mut act_sum[..n / 32]);
+    }
+}
+
+#[inline]
+fn prep_act_rot_batch(
+    src: &[f32],
+    b: usize,
+    n: usize,
+    had_log2: u32,
+    rot_buf: &mut [f32],
+    act_q: &mut [i8],
+    act_sc: &mut [f32],
+    act_sum: &mut [i32],
+) {
+    let ng = n / 32;
+    for t in 0..b {
+        let s = &src[t * n..(t + 1) * n];
+        if had_log2 > 0 {
+            let r = &mut rot_buf[t * n..(t + 1) * n];
+            r.copy_from_slice(s);
+            fwht_inplace(r, had_log2);
+            quantize_act_q8_g32(
+                r,
+                &mut act_q[t * n..(t + 1) * n],
+                &mut act_sc[t * ng..(t + 1) * ng],
+                &mut act_sum[t * ng..(t + 1) * ng],
+            );
+        } else {
+            quantize_act_q8_g32(
+                s,
+                &mut act_q[t * n..(t + 1) * n],
+                &mut act_sc[t * ng..(t + 1) * ng],
+                &mut act_sum[t * ng..(t + 1) * ng],
+            );
+        }
     }
 }
 
@@ -273,6 +308,220 @@ enum LayerState {
     FullAttn(FullKvCache),
 }
 
+const QWEN35_CPU_VERIFY_MAX_B: usize = 4;
+
+struct DeltaNetVerifySnap {
+    /// Post-`t=0` snapshots of `conv_hist` and `s_mat` for O(1) swap rollback.
+    conv_t0: Vec<f32>,
+    s_t0: Vec<f32>,
+    /// Saved inputs for `t = 1..B` (`(B_MAX - 1)` entries) for exact `commit_verify` replay.
+    qkv_tail: Vec<f32>,
+    alpha_tail: Vec<f32>,
+    beta_tail: Vec<f32>,
+}
+
+struct Qwen35VerifyScratch {
+    h: Vec<f32>,
+    norm: Vec<f32>,
+    qkv: Vec<f32>,
+    z: Vec<f32>,
+    alpha: Vec<f32>,
+    beta: Vec<f32>,
+    ssm_y: Vec<f32>,
+    q_gate: Vec<f32>,
+    q: Vec<f32>,
+    gate_attn: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    o: Vec<f32>,
+    mlp_gate: Vec<f32>,
+    mlp_up: Vec<f32>,
+    mlp_down: Vec<f32>,
+    rot: Vec<f32>,
+    act_q: Vec<i8>,
+    act_sc: Vec<f32>,
+    act_sum: Vec<i32>,
+    logits: Vec<f32>,
+    /// Indexed by layer `l` (Some for DeltaNet layers, None for FullAttn).
+    dn_snaps: Vec<Option<DeltaNetVerifySnap>>,
+}
+
+impl Qwen35VerifyScratch {
+    fn new(cfg: &Qwen35Config) -> Self {
+        let bmax = QWEN35_CPU_VERIFY_MAX_B;
+        let hs = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let d_k = cfg.ssm_state_size;
+        let d_v = cfg.ssm_v_head_dim();
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let max_act = hs.max(inter).max(q_dim).max(cfg.ssm_inner_size);
+        let hist_len = cfg.ssm_conv_kernel - 1;
+        let s_len = cfg.ssm_num_v_heads * d_k * d_v;
+
+        let mut dn_snaps = Vec::with_capacity(cfg.num_hidden_layers);
+        for l in 0..cfg.num_hidden_layers {
+            if cfg.is_full_attention(l) {
+                dn_snaps.push(None);
+            } else {
+                dn_snaps.push(Some(DeltaNetVerifySnap {
+                    conv_t0: vec![0.0f32; hist_len * qkv_dim],
+                    s_t0: vec![0.0f32; s_len],
+                    qkv_tail: vec![0.0f32; (bmax - 1) * qkv_dim],
+                    alpha_tail: vec![0.0f32; (bmax - 1) * cfg.ssm_num_v_heads],
+                    beta_tail: vec![0.0f32; (bmax - 1) * cfg.ssm_num_v_heads],
+                }));
+            }
+        }
+
+        Self {
+            h: vec![0.0f32; bmax * hs],
+            norm: vec![0.0f32; bmax * hs],
+            qkv: vec![0.0f32; bmax * qkv_dim],
+            z: vec![0.0f32; bmax * cfg.ssm_inner_size],
+            alpha: vec![0.0f32; bmax * cfg.ssm_num_v_heads],
+            beta: vec![0.0f32; bmax * cfg.ssm_num_v_heads],
+            ssm_y: vec![0.0f32; bmax * cfg.ssm_inner_size],
+            q_gate: vec![0.0f32; bmax * q_dim * 2],
+            q: vec![0.0f32; bmax * q_dim],
+            gate_attn: vec![0.0f32; bmax * q_dim],
+            k: vec![0.0f32; bmax * kv_dim],
+            v: vec![0.0f32; bmax * kv_dim],
+            attn_out: vec![0.0f32; bmax * q_dim],
+            o: vec![0.0f32; bmax * hs],
+            mlp_gate: vec![0.0f32; bmax * inter],
+            mlp_up: vec![0.0f32; bmax * inter],
+            mlp_down: vec![0.0f32; bmax * hs],
+            rot: vec![0.0f32; bmax * max_act],
+            act_q: vec![0i8; bmax * max_act],
+            act_sc: vec![0.0f32; bmax * (max_act / 32)],
+            act_sum: vec![0i32; bmax * (max_act / 32)],
+            logits: vec![0.0f32; bmax * cfg.vocab_size],
+            dn_snaps,
+        }
+    }
+}
+
+/// Exact single-token Conv1D + Gated DeltaNet state update (shared by batched verify and rollback replay).
+#[allow(clippy::too_many_arguments)]
+fn deltanet_step_cpu(
+    cfg: &Qwen35Config,
+    dn: &mut DeltaNetState,
+    ssm_conv1d: &[f32],
+    ssm_a: &[f32],
+    ssm_dt_bias: &[f32],
+    ssm_norm: &[f32],
+    qkv_in: &[f32],
+    alpha_in: &[f32],
+    beta_in: &[f32],
+    z_in: Option<&[f32]>,
+    conv_out: &mut [f32],
+    out_ssm_y: Option<&mut [f32]>,
+) {
+    let qkv_dim = cfg.ssm_qkv_dim();
+    let inner = cfg.ssm_inner_size;
+    let k_sz = cfg.ssm_conv_kernel;
+    let n_kh = cfg.ssm_num_k_heads;
+    let n_vh = cfg.ssm_num_v_heads;
+    let d_k = cfg.ssm_state_size;
+    let d_v = cfg.ssm_v_head_dim();
+    let eps = cfg.rms_norm_eps;
+    let hist_len = k_sz - 1;
+
+    for c in 0..qkv_dim {
+        let w = &ssm_conv1d[c * k_sz..(c + 1) * k_sz];
+        let mut sum = w[k_sz - 1] * qkv_in[c];
+        for t in 0..hist_len {
+            sum += w[t] * dn.conv_hist[t * qkv_dim + c];
+        }
+        conv_out[c] = silu(sum);
+    }
+    for t in 0..hist_len - 1 {
+        let (dst_part, src_part) = dn.conv_hist.split_at_mut((t + 1) * qkv_dim);
+        dst_part[t * qkv_dim..(t + 1) * qkv_dim].copy_from_slice(&src_part[..qkv_dim]);
+    }
+    dn.conv_hist[(hist_len - 1) * qkv_dim..hist_len * qkv_dim].copy_from_slice(qkv_in);
+
+    let qk_dim = n_kh * d_k;
+    let q_all = &conv_out[0..qk_dim];
+    let k_all = &conv_out[qk_dim..2 * qk_dim];
+    let v_all = &conv_out[2 * qk_dim..2 * qk_dim + inner];
+
+    let q_scale = 1.0 / (d_k as f32).sqrt();
+    let mut qn = vec![0.0f32; d_k];
+    let mut kn = vec![0.0f32; d_k];
+    let mut ret = vec![0.0f32; d_v];
+    let mut out_h = vec![0.0f32; d_v];
+    let mut norm_h = vec![0.0f32; d_v];
+
+    let mut out_y = out_ssm_y;
+    for h in 0..n_vh {
+        let kh = h % n_kh;
+        let q_src = &q_all[kh * d_k..(kh + 1) * d_k];
+        let k_src = &k_all[kh * d_k..(kh + 1) * d_k];
+        let v_src = &v_all[h * d_v..(h + 1) * d_v];
+
+        let q_sq: f32 = q_src.iter().map(|&x| x * x).sum();
+        let q_inv = q_scale / (q_sq + 1e-6).sqrt();
+        for i in 0..d_k {
+            qn[i] = q_src[i] * q_inv;
+        }
+        let k_sq: f32 = k_src.iter().map(|&x| x * x).sum();
+        let k_inv = 1.0 / (k_sq + 1e-6).sqrt();
+        for i in 0..d_k {
+            kn[i] = k_src[i] * k_inv;
+        }
+
+        let g = ssm_a[h] * softplus(alpha_in[h] + ssm_dt_bias[h]);
+        let decay = g.exp();
+        let beta = sigmoid(beta_in[h]);
+
+        let s_mat = &mut dn.s_mat[h * d_k * d_v..(h + 1) * d_k * d_v];
+        ret.fill(0.0);
+        for i in 0..d_k {
+            let row = &mut s_mat[i * d_v..(i + 1) * d_v];
+            let ki = kn[i];
+            for j in 0..d_v {
+                let sv = row[j] * decay;
+                row[j] = sv;
+                ret[j] += sv * ki;
+            }
+        }
+        for j in 0..d_v {
+            ret[j] = beta * (v_src[j] - ret[j]);
+        }
+        if let (Some(y_buf), Some(z_all)) = (out_y.as_deref_mut(), z_in) {
+            out_h.fill(0.0);
+            for i in 0..d_k {
+                let row = &mut s_mat[i * d_v..(i + 1) * d_v];
+                let ki = kn[i];
+                let qi = qn[i];
+                for j in 0..d_v {
+                    let sv = row[j] + ki * ret[j];
+                    row[j] = sv;
+                    out_h[j] += sv * qi;
+                }
+            }
+            rmsnorm(&out_h, ssm_norm, eps, &mut norm_h);
+            let z_h = &z_all[h * d_v..(h + 1) * d_v];
+            let y_dst = &mut y_buf[h * d_v..(h + 1) * d_v];
+            for j in 0..d_v {
+                y_dst[j] = norm_h[j] * silu(z_h[j]);
+            }
+        } else {
+            for i in 0..d_k {
+                let row = &mut s_mat[i * d_v..(i + 1) * d_v];
+                let ki = kn[i];
+                for j in 0..d_v {
+                    row[j] += ki * ret[j];
+                }
+            }
+        }
+    }
+}
+
 pub struct Qwen35CpuSession {
     pub model: Arc<Qwen35CpuModel>,
     pub max_ctx: usize,
@@ -304,6 +553,14 @@ pub struct Qwen35CpuSession {
     act_sum: Vec<i32>,
     cos_buf: Vec<f32>,
     sin_buf: Vec<f32>,
+    verify_hidden_buf: Vec<f32>,
+    verify_hidden_rows: usize,
+    prefill_hidden_window: usize,
+    prefill_hidden_first_pos: usize,
+    prefill_hidden_buf: Vec<f32>,
+    verify_start_pos: usize,
+    verify_last_batch_len: usize,
+    verify_scratch: Option<Box<Qwen35VerifyScratch>>,
     logits_valid: bool,
     pub logits: Vec<f32>,
 }
@@ -372,6 +629,14 @@ impl Qwen35CpuSession {
             act_sum: vec![0i32; max_act / 32],
             cos_buf: vec![0.0f32; cfg.rotary_dim / 2],
             sin_buf: vec![0.0f32; cfg.rotary_dim / 2],
+            verify_hidden_buf: vec![0.0f32; QWEN35_CPU_VERIFY_MAX_B * hs],
+            verify_hidden_rows: 0,
+            prefill_hidden_window: 0,
+            prefill_hidden_first_pos: 0,
+            prefill_hidden_buf: Vec::new(),
+            verify_start_pos: 0,
+            verify_last_batch_len: 0,
+            verify_scratch: None,
             logits_valid: false,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
@@ -382,12 +647,93 @@ impl Qwen35CpuSession {
         self.pos = 0;
         self.logits_valid = false;
         self.logits.fill(0.0);
+        self.verify_hidden_rows = 0;
+        self.prefill_hidden_first_pos = 0;
+        self.prefill_hidden_buf.clear();
+        self.verify_last_batch_len = 0;
         for st in &mut self.states {
             if let LayerState::DeltaNet(dn) = st {
                 dn.conv_hist.fill(0.0);
                 dn.s_mat.fill(0.0);
             }
         }
+    }
+
+    /// Post-`output_norm` hidden state for row `row` of the last `forward_verify_batch`, or
+    /// `row == 0` after `forward_token(_, true)` / `prefill_tokens`.
+    pub fn verify_hidden(&self, row: usize) -> &[f32] {
+        let hs = self.model.cfg.hidden_size;
+        assert!(
+            row < self.verify_hidden_rows,
+            "Qwen35CpuSession::verify_hidden row {row} out of range (last step had {} rows)",
+            self.verify_hidden_rows
+        );
+        &self.verify_hidden_buf[row * hs..(row + 1) * hs]
+    }
+
+    /// Configure how many trailing post-`output_norm` hidden states `prefill_tokens` retains
+    /// (`0` = disabled, zero overhead).
+    pub fn set_prefill_hidden_window(&mut self, n: usize) {
+        self.prefill_hidden_window = n;
+        if n == 0 {
+            self.prefill_hidden_first_pos = 0;
+            self.prefill_hidden_buf.clear();
+        }
+    }
+
+    /// Post-`output_norm` hidden states captured during the last `prefill_tokens` call:
+    /// `(first_pos, flat_slice)` with length `count * hidden_size`.
+    pub fn prefill_hidden(&self) -> (usize, &[f32]) {
+        (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
+    }
+
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        let len = tokens.len();
+        if len == 0 {
+            self.prefill_hidden_first_pos = self.pos;
+            self.prefill_hidden_buf.clear();
+            return Ok(());
+        }
+        let start_pos = self.pos;
+        if start_pos + len > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let hs = self.model.cfg.hidden_size;
+        let eps = self.model.cfg.rms_norm_eps;
+        let keep = if self.prefill_hidden_window > 0 {
+            len.min(self.prefill_hidden_window)
+        } else {
+            0
+        };
+        let capture_from = len - keep;
+        if keep > 0 {
+            self.prefill_hidden_first_pos = start_pos + capture_from;
+            self.prefill_hidden_buf.resize(keep * hs, 0.0);
+        } else {
+            self.prefill_hidden_first_pos = 0;
+            self.prefill_hidden_buf.clear();
+        }
+
+        for (i, &tok) in tokens.iter().enumerate() {
+            let is_last = i + 1 == len;
+            self.forward_token(tok, is_last)?;
+            if keep > 0 && i >= capture_from {
+                let slot = i - capture_from;
+                let dst = &mut self.prefill_hidden_buf[slot * hs..(slot + 1) * hs];
+                if is_last {
+                    dst.copy_from_slice(&self.norm_buf);
+                } else {
+                    rmsnorm(&self.h, &self.model.final_norm, eps, dst);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        batch_len >= 1
+            && batch_len <= QWEN35_CPU_VERIFY_MAX_B
+            && self.pos + batch_len <= self.max_ctx
     }
 
     /// Roll back `self.pos` to `new_pos` (must be `<= self.pos`).
@@ -870,6 +1216,8 @@ impl Qwen35CpuSession {
         // 4. Final RMSNorm + LM Head
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, eps, &mut self.norm_buf);
+            self.verify_hidden_buf[..hs].copy_from_slice(&self.norm_buf);
+            self.verify_hidden_rows = 1;
             self.quantize_act(&self.norm_buf.clone());
             let lm_v = model.weights.matrix(&model.lm_head_name)?;
             gemv_view_pool(
@@ -877,10 +1225,589 @@ impl Qwen35CpuSession {
                 &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
                 &mut self.logits,
             );
+        } else {
+            self.verify_hidden_rows = 0;
         }
 
         self.pos += 1;
         self.logits_valid = compute_logits;
+        Ok(())
+    }
+
+    /// Batched speculative verification for `B = 1..=4` tokens, reading each weight matrix once
+    /// across all `B` tokens and producing bit-for-bit identical logits, hidden states, KV cache,
+    /// and DeltaNet recurrent state to sequential `forward_token` calls.
+    pub fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        let b = tokens.len();
+        if b == 0 || b > QWEN35_CPU_VERIFY_MAX_B {
+            return Err(format!(
+                "Qwen35CpuSession::forward_verify_batch: invalid batch len {b}"
+            ));
+        }
+        let start_pos = self.pos;
+        if start_pos + b > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let vocab = self.model.cfg.vocab_size;
+        if out_logits.len() < b {
+            out_logits.resize_with(b, || vec![0.0f32; vocab]);
+        }
+        for row in &mut out_logits[..b] {
+            if row.len() != vocab {
+                row.resize(vocab, 0.0);
+            }
+        }
+        if b == 1 {
+            self.forward_token(tokens[0], true)?;
+            out_logits[0].copy_from_slice(&self.logits);
+            self.verify_start_pos = start_pos;
+            self.verify_last_batch_len = 1;
+            return Ok(());
+        }
+
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let eps = cfg.rms_norm_eps;
+        let qkv_dim = cfg.ssm_qkv_dim();
+        let inner = cfg.ssm_inner_size;
+        let n_vh = cfg.ssm_num_v_heads;
+        let hd = cfg.head_dim;
+        let n_heads = cfg.num_attention_heads;
+        let n_kv = cfg.num_key_value_heads;
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let inter = cfg.intermediate_size;
+        let half_r = cfg.rotary_dim / 2;
+
+        let mut scratch = self
+            .verify_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(Qwen35VerifyScratch::new(cfg)));
+
+        let res = (|| -> Result<(), String> {
+            // 1. Token embeddings
+            for (t, &tok) in tokens.iter().enumerate() {
+                model.weights.lookup_row_f32(
+                    "token_embd.weight",
+                    tok as usize,
+                    &mut scratch.h[t * hs..(t + 1) * hs],
+                )?;
+            }
+
+            // Precompute RoPE cos/sin for start_pos..start_pos + b
+            let mut cos_b = vec![0.0f32; b * half_r];
+            let mut sin_b = vec![0.0f32; b * half_r];
+            for t in 0..b {
+                let pos_f = (start_pos + t) as f32;
+                for (i, &inv_f) in model.inv_freq.iter().enumerate() {
+                    let ang = pos_f * inv_f;
+                    cos_b[t * half_r + i] = ang.cos();
+                    sin_b[t * half_r + i] = ang.sin();
+                }
+            }
+
+            let mut head_tmp = vec![0.0f32; hd];
+
+            // 2. Hybrid Transformer Layers
+            for l in 0..cfg.num_hidden_layers {
+                let layer = &model.layers[l];
+                for t in 0..b {
+                    rmsnorm(
+                        &scratch.h[t * hs..(t + 1) * hs],
+                        &layer.attn_norm,
+                        eps,
+                        &mut scratch.norm[t * hs..(t + 1) * hs],
+                    );
+                }
+
+                match (&layer.spec, &mut self.states[l]) {
+                    (
+                        LayerSpec::DeltaNet {
+                            attn_qkv,
+                            attn_gate,
+                            in_had,
+                            ssm_alpha,
+                            ssm_beta,
+                            ssm_out,
+                            out_had,
+                            ssm_conv1d,
+                            ssm_a,
+                            ssm_dt_bias,
+                            ssm_norm,
+                        },
+                        LayerState::DeltaNet(dn),
+                    ) => {
+                        for t in 0..b {
+                            f32_gemv(
+                                ssm_alpha,
+                                n_vh,
+                                hs,
+                                &scratch.norm[t * hs..(t + 1) * hs],
+                                &mut scratch.alpha[t * n_vh..(t + 1) * n_vh],
+                            );
+                            f32_gemv(
+                                ssm_beta,
+                                n_vh,
+                                hs,
+                                &scratch.norm[t * hs..(t + 1) * hs],
+                                &mut scratch.beta[t * n_vh..(t + 1) * n_vh],
+                            );
+                        }
+
+                        prep_act_rot_batch(
+                            &scratch.norm[..b * hs],
+                            b,
+                            hs,
+                            *in_had,
+                            &mut scratch.rot,
+                            &mut scratch.act_q,
+                            &mut scratch.act_sc,
+                            &mut scratch.act_sum,
+                        );
+                        let in_x = if *in_had > 0 {
+                            &scratch.rot[..b * hs]
+                        } else {
+                            &scratch.norm[..b * hs]
+                        };
+                        let qkv_v = model.weights.matrix(attn_qkv)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            qkv_v,
+                            b,
+                            in_x,
+                            &scratch.act_q[..b * hs],
+                            &scratch.act_sc[..b * (hs / 32)],
+                            &scratch.act_sum[..b * (hs / 32)],
+                            &mut scratch.qkv[..b * qkv_dim],
+                        );
+                        let gate_v = model.weights.matrix(attn_gate)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            gate_v,
+                            b,
+                            in_x,
+                            &scratch.act_q[..b * hs],
+                            &scratch.act_sc[..b * (hs / 32)],
+                            &scratch.act_sum[..b * (hs / 32)],
+                            &mut scratch.z[..b * inner],
+                        );
+
+                        let snap = scratch.dn_snaps[l].as_mut().unwrap();
+                        snap.qkv_tail[..(b - 1) * qkv_dim]
+                            .copy_from_slice(&scratch.qkv[qkv_dim..b * qkv_dim]);
+                        snap.alpha_tail[..(b - 1) * n_vh]
+                            .copy_from_slice(&scratch.alpha[n_vh..b * n_vh]);
+                        snap.beta_tail[..(b - 1) * n_vh]
+                            .copy_from_slice(&scratch.beta[n_vh..b * n_vh]);
+
+                        for t in 0..b {
+                            deltanet_step_cpu(
+                                cfg,
+                                dn,
+                                ssm_conv1d,
+                                ssm_a,
+                                ssm_dt_bias,
+                                ssm_norm,
+                                &scratch.qkv[t * qkv_dim..(t + 1) * qkv_dim],
+                                &scratch.alpha[t * n_vh..(t + 1) * n_vh],
+                                &scratch.beta[t * n_vh..(t + 1) * n_vh],
+                                Some(&scratch.z[t * inner..(t + 1) * inner]),
+                                &mut self.conv_out,
+                                Some(&mut scratch.ssm_y[t * inner..(t + 1) * inner]),
+                            );
+                            if t == 0 {
+                                snap.conv_t0.copy_from_slice(&dn.conv_hist);
+                                snap.s_t0.copy_from_slice(&dn.s_mat);
+                            }
+                        }
+
+                        prep_act_rot_batch(
+                            &scratch.ssm_y[..b * inner],
+                            b,
+                            inner,
+                            *out_had,
+                            &mut scratch.rot,
+                            &mut scratch.act_q,
+                            &mut scratch.act_sc,
+                            &mut scratch.act_sum,
+                        );
+                        let out_x = if *out_had > 0 {
+                            &scratch.rot[..b * inner]
+                        } else {
+                            &scratch.ssm_y[..b * inner]
+                        };
+                        let out_v = model.weights.matrix(ssm_out)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            out_v,
+                            b,
+                            out_x,
+                            &scratch.act_q[..b * inner],
+                            &scratch.act_sc[..b * (inner / 32)],
+                            &scratch.act_sum[..b * (inner / 32)],
+                            &mut scratch.o[..b * hs],
+                        );
+                        for i in 0..b * hs {
+                            scratch.h[i] += scratch.o[i];
+                        }
+                    }
+                    (
+                        LayerSpec::FullAttn {
+                            attn_q,
+                            attn_k,
+                            attn_v,
+                            in_had,
+                            attn_o,
+                            out_had,
+                            q_norm,
+                            k_norm,
+                        },
+                        LayerState::FullAttn(kv),
+                    ) => {
+                        prep_act_rot_batch(
+                            &scratch.norm[..b * hs],
+                            b,
+                            hs,
+                            *in_had,
+                            &mut scratch.rot,
+                            &mut scratch.act_q,
+                            &mut scratch.act_sc,
+                            &mut scratch.act_sum,
+                        );
+                        let in_x = if *in_had > 0 {
+                            &scratch.rot[..b * hs]
+                        } else {
+                            &scratch.norm[..b * hs]
+                        };
+                        let q_v = model.weights.matrix(attn_q)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            q_v,
+                            b,
+                            in_x,
+                            &scratch.act_q[..b * hs],
+                            &scratch.act_sc[..b * (hs / 32)],
+                            &scratch.act_sum[..b * (hs / 32)],
+                            &mut scratch.q_gate[..b * q_dim * 2],
+                        );
+                        let k_v = model.weights.matrix(attn_k)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            k_v,
+                            b,
+                            in_x,
+                            &scratch.act_q[..b * hs],
+                            &scratch.act_sc[..b * (hs / 32)],
+                            &scratch.act_sum[..b * (hs / 32)],
+                            &mut scratch.k[..b * kv_dim],
+                        );
+                        let v_v = model.weights.matrix(attn_v)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            v_v,
+                            b,
+                            in_x,
+                            &scratch.act_q[..b * hs],
+                            &scratch.act_sc[..b * (hs / 32)],
+                            &scratch.act_sum[..b * (hs / 32)],
+                            &mut scratch.v[..b * kv_dim],
+                        );
+
+                        let scale = 1.0 / (hd as f32).sqrt();
+                        let gqa = n_heads / n_kv;
+                        for t in 0..b {
+                            let pos = start_pos + t;
+                            let cos = &cos_b[t * half_r..(t + 1) * half_r];
+                            let sin = &sin_b[t * half_r..(t + 1) * half_r];
+                            for head in 0..n_heads {
+                                let base = t * q_dim * 2 + head * hd * 2;
+                                let q_src = &scratch.q_gate[base..base + hd];
+                                let g_src = &scratch.q_gate[base + hd..base + 2 * hd];
+                                scratch.gate_attn[t * q_dim + head * hd..t * q_dim + (head + 1) * hd]
+                                    .copy_from_slice(g_src);
+                                rmsnorm(q_src, q_norm, eps, &mut head_tmp);
+                                apply_partial_rope(&mut head_tmp, cfg.rotary_dim, cos, sin);
+                                scratch.q[t * q_dim + head * hd..t * q_dim + (head + 1) * hd]
+                                    .copy_from_slice(&head_tmp);
+                            }
+                            for head in 0..n_kv {
+                                let kh = &mut scratch.k[t * kv_dim + head * hd..t * kv_dim + (head + 1) * hd];
+                                rmsnorm(kh, k_norm, eps, &mut head_tmp);
+                                apply_partial_rope(&mut head_tmp, cfg.rotary_dim, cos, sin);
+                                kh.copy_from_slice(&head_tmp);
+                            }
+                            let kv_off = pos * kv.kv_dim;
+                            kv.k[kv_off..kv_off + kv.kv_dim]
+                                .copy_from_slice(&scratch.k[t * kv_dim..(t + 1) * kv_dim]);
+                            kv.v[kv_off..kv_off + kv.kv_dim]
+                                .copy_from_slice(&scratch.v[t * kv_dim..(t + 1) * kv_dim]);
+
+                            let seq_len = pos + 1;
+                            for head in 0..n_heads {
+                                let kvh = head / gqa;
+                                let qh = &scratch.q[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
+                                let mut max_s = f32::NEG_INFINITY;
+                                for s_i in 0..seq_len {
+                                    let kh = &kv.k[s_i * kv.kv_dim + kvh * hd..s_i * kv.kv_dim + (kvh + 1) * hd];
+                                    let mut dot = 0.0f32;
+                                    for d in 0..hd {
+                                        dot += qh[d] * kh[d];
+                                    }
+                                    let sc = dot * scale;
+                                    self.scores[s_i] = sc;
+                                    if sc > max_s {
+                                        max_s = sc;
+                                    }
+                                }
+                                let mut sum_exp = 0.0f32;
+                                for s_i in 0..seq_len {
+                                    let e = (self.scores[s_i] - max_s).exp();
+                                    self.scores[s_i] = e;
+                                    sum_exp += e;
+                                }
+                                let inv_sum = 1.0 / sum_exp;
+                                let oh = &mut scratch.attn_out[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
+                                oh.fill(0.0);
+                                for s_i in 0..seq_len {
+                                    let w = self.scores[s_i] * inv_sum;
+                                    let vh = &kv.v[s_i * kv.kv_dim + kvh * hd..s_i * kv.kv_dim + (kvh + 1) * hd];
+                                    for d in 0..hd {
+                                        oh[d] += w * vh[d];
+                                    }
+                                }
+                                let gh = &scratch.gate_attn[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
+                                for d in 0..hd {
+                                    oh[d] *= sigmoid(gh[d]);
+                                }
+                            }
+                        }
+
+                        prep_act_rot_batch(
+                            &scratch.attn_out[..b * q_dim],
+                            b,
+                            q_dim,
+                            *out_had,
+                            &mut scratch.rot,
+                            &mut scratch.act_q,
+                            &mut scratch.act_sc,
+                            &mut scratch.act_sum,
+                        );
+                        let o_x = if *out_had > 0 {
+                            &scratch.rot[..b * q_dim]
+                        } else {
+                            &scratch.attn_out[..b * q_dim]
+                        };
+                        let o_v = model.weights.matrix(attn_o)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            o_v,
+                            b,
+                            o_x,
+                            &scratch.act_q[..b * q_dim],
+                            &scratch.act_sc[..b * (q_dim / 32)],
+                            &scratch.act_sum[..b * (q_dim / 32)],
+                            &mut scratch.o[..b * hs],
+                        );
+                        for i in 0..b * hs {
+                            scratch.h[i] += scratch.o[i];
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+
+                // 3. SwiGLU MLP + residual
+                for t in 0..b {
+                    rmsnorm(
+                        &scratch.h[t * hs..(t + 1) * hs],
+                        &layer.post_attn_norm,
+                        eps,
+                        &mut scratch.norm[t * hs..(t + 1) * hs],
+                    );
+                }
+                prep_act_rot_batch(
+                    &scratch.norm[..b * hs],
+                    b,
+                    hs,
+                    layer.gate_up_had,
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                );
+                let mlp_in_x = if layer.gate_up_had > 0 {
+                    &scratch.rot[..b * hs]
+                } else {
+                    &scratch.norm[..b * hs]
+                };
+                let gate_v = model.weights.matrix(&layer.ffn_gate)?;
+                gemm_view_pool(
+                    &self.pool,
+                    gate_v,
+                    b,
+                    mlp_in_x,
+                    &scratch.act_q[..b * hs],
+                    &scratch.act_sc[..b * (hs / 32)],
+                    &scratch.act_sum[..b * (hs / 32)],
+                    &mut scratch.mlp_gate[..b * inter],
+                );
+                let up_v = model.weights.matrix(&layer.ffn_up)?;
+                gemm_view_pool(
+                    &self.pool,
+                    up_v,
+                    b,
+                    mlp_in_x,
+                    &scratch.act_q[..b * hs],
+                    &scratch.act_sc[..b * (hs / 32)],
+                    &scratch.act_sum[..b * (hs / 32)],
+                    &mut scratch.mlp_up[..b * inter],
+                );
+                for i in 0..b * inter {
+                    scratch.mlp_gate[i] = silu(scratch.mlp_gate[i]) * scratch.mlp_up[i];
+                }
+                prep_act_rot_batch(
+                    &scratch.mlp_gate[..b * inter],
+                    b,
+                    inter,
+                    layer.down_had,
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                );
+                let down_x = if layer.down_had > 0 {
+                    &scratch.rot[..b * inter]
+                } else {
+                    &scratch.mlp_gate[..b * inter]
+                };
+                let down_v = model.weights.matrix(&layer.ffn_down)?;
+                gemm_view_pool(
+                    &self.pool,
+                    down_v,
+                    b,
+                    down_x,
+                    &scratch.act_q[..b * inter],
+                    &scratch.act_sc[..b * (inter / 32)],
+                    &scratch.act_sum[..b * (inter / 32)],
+                    &mut scratch.mlp_down[..b * hs],
+                );
+                for i in 0..b * hs {
+                    scratch.h[i] += scratch.mlp_down[i];
+                }
+            }
+
+            // 4. Final RMSNorm + LM Head
+            for t in 0..b {
+                rmsnorm(
+                    &scratch.h[t * hs..(t + 1) * hs],
+                    &model.final_norm,
+                    eps,
+                    &mut scratch.norm[t * hs..(t + 1) * hs],
+                );
+            }
+            self.verify_hidden_buf[..b * hs].copy_from_slice(&scratch.norm[..b * hs]);
+            self.verify_hidden_rows = b;
+            self.norm_buf.copy_from_slice(&scratch.norm[(b - 1) * hs..b * hs]);
+            self.h.copy_from_slice(&scratch.h[(b - 1) * hs..b * hs]);
+
+            prep_act_rot_batch(
+                &scratch.norm[..b * hs],
+                b,
+                hs,
+                0,
+                &mut scratch.rot,
+                &mut scratch.act_q,
+                &mut scratch.act_sc,
+                &mut scratch.act_sum,
+            );
+            let lm_v = model.weights.matrix(&model.lm_head_name)?;
+            gemm_view_pool(
+                &self.pool,
+                lm_v,
+                b,
+                &scratch.norm[..b * hs],
+                &scratch.act_q[..b * hs],
+                &scratch.act_sc[..b * (hs / 32)],
+                &scratch.act_sum[..b * (hs / 32)],
+                &mut scratch.logits[..b * vocab],
+            );
+            for t in 0..b {
+                out_logits[t].copy_from_slice(&scratch.logits[t * vocab..(t + 1) * vocab]);
+            }
+            self.logits.copy_from_slice(&out_logits[b - 1]);
+            self.logits_valid = true;
+            self.pos = start_pos + b;
+            self.verify_start_pos = start_pos;
+            self.verify_last_batch_len = b;
+            Ok(())
+        })();
+
+        self.verify_scratch = Some(scratch);
+        res
+    }
+
+    /// Commit `keep_tokens` (`1..=batch_len`) from the last `forward_verify_batch`, restoring
+    /// DeltaNet recurrent states (via O(1) swap with post-`t=0` snapshot + replay of `keep_tokens-1`
+    /// steps) when `keep_tokens < batch_len`.
+    pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        if batch_len == 0 || batch_len != self.verify_last_batch_len {
+            return Err(format!(
+                "Qwen35CpuSession::commit_verify: batch_len {batch_len} != last {}",
+                self.verify_last_batch_len
+            ));
+        }
+        if keep_tokens == 0 || keep_tokens > batch_len {
+            return Err(format!(
+                "Qwen35CpuSession::commit_verify: keep_tokens {keep_tokens} out of 1..={batch_len}"
+            ));
+        }
+        if keep_tokens < batch_len {
+            let model = Arc::clone(&self.model);
+            let cfg = &model.cfg;
+            let qkv_dim = cfg.ssm_qkv_dim();
+            let n_vh = cfg.ssm_num_v_heads;
+            if let Some(scratch) = &mut self.verify_scratch {
+                for l in 0..cfg.num_hidden_layers {
+                    if let (
+                        LayerSpec::DeltaNet {
+                            ssm_conv1d,
+                            ssm_a,
+                            ssm_dt_bias,
+                            ssm_norm,
+                            ..
+                        },
+                        LayerState::DeltaNet(dn),
+                        Some(snap),
+                    ) = (&model.layers[l].spec, &mut self.states[l], &mut scratch.dn_snaps[l])
+                    {
+                        std::mem::swap(&mut dn.conv_hist, &mut snap.conv_t0);
+                        std::mem::swap(&mut dn.s_mat, &mut snap.s_t0);
+                        for t_tail in 0..(keep_tokens - 1) {
+                            deltanet_step_cpu(
+                                cfg,
+                                dn,
+                                ssm_conv1d,
+                                ssm_a,
+                                ssm_dt_bias,
+                                ssm_norm,
+                                &snap.qkv_tail[t_tail * qkv_dim..(t_tail + 1) * qkv_dim],
+                                &snap.alpha_tail[t_tail * n_vh..(t_tail + 1) * n_vh],
+                                &snap.beta_tail[t_tail * n_vh..(t_tail + 1) * n_vh],
+                                None,
+                                &mut self.conv_out,
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.pos = self.verify_start_pos + keep_tokens;
+        self.verify_last_batch_len = 0;
         Ok(())
     }
 }

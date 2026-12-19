@@ -967,16 +967,7 @@ pub fn export_gemma4_kv_from_hexagon_buf(
     Ok(())
 }
 
-/// Extracted KV slots for Gemma 4's last non-shared sliding layer and last non-shared full layer,
-/// laid out as `f32` `[slot, kv_heads, head_dim]` (after k-norm + RoPE for K, and rmsnorm_noscale
-/// for V, matching `Gemma4CpuSession`'s KV cache convention).
-#[derive(Debug, Clone, Default)]
-pub struct MtpKvSlots {
-    pub sliding_k: Vec<f32>,
-    pub sliding_v: Vec<f32>,
-    pub full_k: Vec<f32>,
-    pub full_v: Vec<f32>,
-}
+pub use aegon_core::mtp::MtpKvSlots;
 
 /// Returns `(last_sliding_idx, last_full_idx)` in `layout` (the non-shared KV producer layers).
 pub fn gemma4_mtp_kv_layer_indices(

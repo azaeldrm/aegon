@@ -1427,7 +1427,7 @@ unsafe fn dot_f32_f16_u16_neon(q: &[f32], k_f16: &[u16]) -> f32 {
                 "fcvtl {o0:v}.4s, {inp:v}.4h",
                 "fcvtl2 {o1:v}.4s, {inp:v}.8h",
                 inp = in(vreg) h8,
-                o0 = lateout(vreg) f0,
+                o0 = out(vreg) f0,
                 o1 = lateout(vreg) f1,
                 options(pure, nomem, nostack),
             );
@@ -1527,7 +1527,7 @@ unsafe fn axpy_f32_f16_u16_neon(w: f32, v_f16: &[u16], out: &mut [f32]) {
                 "fcvtl {o0:v}.4s, {inp:v}.4h",
                 "fcvtl2 {o1:v}.4s, {inp:v}.8h",
                 inp = in(vreg) h8,
-                o0 = lateout(vreg) f0,
+                o0 = out(vreg) f0,
                 o1 = lateout(vreg) f1,
                 options(pure, nomem, nostack),
             );
@@ -2301,6 +2301,31 @@ impl FastGemma4MtpDrafter {
         self.kv_len
     }
 
+    /// Compare live sliding + full KV mirror contents against another drafter (used to verify
+    /// state parity after mixed rounds vs a fresh drafter fed the same real history).
+    pub fn state_equals(&self, other: &Self) -> bool {
+        if self.kv_len != other.kv_len {
+            return false;
+        }
+        let sl_start = self.kv_len.saturating_sub(self.cfg.sliding_window);
+        let sl_stride = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        for p in sl_start..self.kv_len {
+            let s1 = p % self.sl_kv.ring_cap;
+            let s2 = p % other.sl_kv.ring_cap;
+            if self.sl_kv.k[s1 * sl_stride..(s1 + 1) * sl_stride]
+                != other.sl_kv.k[s2 * sl_stride..(s2 + 1) * sl_stride]
+                || self.sl_kv.v[s1 * sl_stride..(s1 + 1) * sl_stride]
+                    != other.sl_kv.v[s2 * sl_stride..(s2 + 1) * sl_stride]
+            {
+                return false;
+            }
+        }
+        let fl_stride = self.cfg.num_key_value_heads * self.cfg.global_head_dim;
+        let fl_len = self.kv_len * fl_stride;
+        self.fl_kv.k[..fl_len] == other.fl_kv.k[..fl_len]
+            && self.fl_kv.v[..fl_len] == other.fl_kv.v[..fl_len]
+    }
+
     /// Heap bytes occupied by quantized weights + norms + token_ordering (excludes zero-copy mmap'd embedding table).
     pub fn quantized_weight_bytes(&self) -> usize {
         let mut total = self.pre_projection.byte_len()
@@ -2903,6 +2928,28 @@ mod tests {
             b.extend_from_slice(&v.to_le_bytes());
         }
         b
+    }
+
+    #[test]
+    fn f16_kv_helpers_match_scalar() {
+        for n in [7usize, 8, 16, 33, 128, 256, 512] {
+            let q: Vec<f32> = (0..n).map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.013).collect();
+            // Finite half floats with both signs and a spread of exponents.
+            let k: Vec<u16> = (0..n)
+                .map(|i| ((i as u16 % 2) << 15) | ((8 + (i as u16 % 12)) << 10) | (i as u16 * 73 % 1024))
+                .collect();
+            let want: f64 = q.iter().zip(&k).map(|(a, &b)| *a as f64 * f16_to_f32(b) as f64).sum();
+            let mag: f64 = q.iter().zip(&k).map(|(a, &b)| (*a as f64 * f16_to_f32(b) as f64).abs()).sum();
+            let got = dot_f32_f16_u16(&q, &k) as f64;
+            assert!((got - want).abs() <= 1e-5 * mag.max(1e-6), "n={n}: {got} vs {want}");
+
+            let mut out = q.clone();
+            axpy_f32_f16_u16(0.37, &k, &mut out);
+            for d in 0..n {
+                let want = q[d] + 0.37 * f16_to_f32(k[d]);
+                assert!((out[d] - want).abs() <= 1e-5 * want.abs().max(1.0), "n={n} d={d}");
+            }
+        }
     }
 
     #[test]

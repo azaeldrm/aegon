@@ -16,17 +16,23 @@ pub use hybrid_moe::{
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use aegon_core::config::ModelArch;
-use aegon_core::mtp::{NgramDrafter, verify_draft_with_sampler};
+use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config};
+use aegon_core::mtp::{
+    MtpDrafter, MtpKvSlots, NgramDrafter, verify_draft_ids_eos, verify_draft_with_sampler_eos,
+};
 use aegon_core::pack::{PackError, PackOptions, PackProfile, PackProgress, pack_file};
 use aegon_core::sampler::Sampler;
+use aegon_core::spec_policy::{AdaptiveSpecPolicy, DraftPlan};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
+use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4MtpConfig};
+use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35MtpConfig};
+use aegon_cpu::pool::FastCoreGuard;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
 use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
@@ -118,6 +124,21 @@ pub struct AegonStats {
     pub vtcm_bytes: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AegonSpecStats {
+    pub ngram_rounds: u64,
+    pub ngram_drafted: u64,
+    pub ngram_accepted: u64,
+    pub mtp_rounds: u64,
+    pub mtp_drafted: u64,
+    pub mtp_accepted: u64,
+    pub plain_steps: u64,
+    pub draft_ms: f64,
+    pub verify_ms: f64,
+    pub plain_ms: f64,
+}
+
 pub type AegonTokenCb =
     Option<unsafe extern "C" fn(i32, *const c_char, usize, *mut c_void) -> c_int>;
 
@@ -151,6 +172,22 @@ impl HybridBackendSession for Gemma4VulkanSession {
     fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         Gemma4VulkanSession::commit_verify(self, batch_len, keep_tokens)
     }
+    fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        Gemma4VulkanSession::forward_token_argmax(self, token_id)
+    }
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        Gemma4VulkanSession::forward_verify_argmax(self, tokens, out_ids)
+    }
+    fn verify_hidden(&self, row: usize) -> &[f32] {
+        Gemma4VulkanSession::verify_hidden(self, row)
+    }
+    fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        Gemma4VulkanSession::read_mtp_kv(self, from, to, out)
+    }
 }
 
 impl HybridBackendSession for Gemma4HexagonSession {
@@ -176,6 +213,51 @@ impl HybridBackendSession for Gemma4HexagonSession {
     }
     fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         Gemma4HexagonSession::commit_verify(self, batch_len, keep_tokens)
+    }
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        Gemma4HexagonSession::forward_verify_batch_greedy(self, tokens, out_ids)
+    }
+    fn verify_hidden(&self, row: usize) -> &[f32] {
+        Gemma4HexagonSession::verify_hidden(self, row)
+    }
+    fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        Gemma4HexagonSession::read_mtp_kv(self, from, to, out)
+    }
+}
+
+impl HybridBackendSession for Gemma4CpuSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Gemma4CpuSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Gemma4CpuSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Gemma4CpuSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        Gemma4CpuSession::can_speculative_verify(self, batch_len)
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Gemma4CpuSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Gemma4CpuSession::commit_verify(self, batch_len, keep_tokens)
+    }
+    fn verify_hidden(&self, row: usize) -> &[f32] {
+        Gemma4CpuSession::verify_hidden(self, row)
+    }
+    fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        Gemma4CpuSession::read_mtp_kv(self, from, to, out)
     }
 }
 
@@ -203,6 +285,25 @@ impl HybridBackendSession for Qwen35VulkanSession {
     fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         Qwen35VulkanSession::commit_verify(self, batch_len, keep_tokens)
     }
+    fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        Qwen35VulkanSession::forward_token_argmax(self, token_id)
+    }
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        Qwen35VulkanSession::forward_verify_argmax(self, tokens, out_ids)
+    }
+    fn verify_hidden(&self, row: usize) -> &[f32] {
+        Qwen35VulkanSession::verify_hidden(self, row)
+    }
+    fn set_prefill_hidden_window(&mut self, n: usize) {
+        Qwen35VulkanSession::set_prefill_hidden_window(self, n)
+    }
+    fn prefill_hidden(&self) -> (usize, &[f32]) {
+        Qwen35VulkanSession::prefill_hidden(self)
+    }
 }
 
 impl HybridBackendSession for Qwen35HexagonSession {
@@ -228,6 +329,57 @@ impl HybridBackendSession for Qwen35HexagonSession {
     }
     fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         Qwen35HexagonSession::commit_verify(self, batch_len, keep_tokens)
+    }
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        Qwen35HexagonSession::forward_verify_batch_greedy(self, tokens, out_ids)
+    }
+    fn verify_hidden(&self, row: usize) -> &[f32] {
+        Qwen35HexagonSession::verify_hidden(self, row)
+    }
+    fn set_prefill_hidden_window(&mut self, n: usize) {
+        Qwen35HexagonSession::set_prefill_hidden_window(self, n)
+    }
+    fn prefill_hidden(&self) -> (usize, &[f32]) {
+        Qwen35HexagonSession::prefill_hidden(self)
+    }
+}
+
+impl HybridBackendSession for Qwen35CpuSession {
+    fn max_ctx(&self) -> usize { self.max_ctx }
+    fn pos(&self) -> usize { self.pos }
+    fn reset(&mut self) { Qwen35CpuSession::reset(self); }
+    fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        Qwen35CpuSession::prefill_tokens(self, tokens)
+    }
+    fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
+        Qwen35CpuSession::forward_token(self, token_id, compute_logits)
+    }
+    fn logits(&self) -> &[f32] { &self.logits }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        Qwen35CpuSession::can_speculative_verify(self, batch_len)
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        Qwen35CpuSession::forward_verify_batch(self, tokens, out_logits)
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        Qwen35CpuSession::commit_verify(self, batch_len, keep_tokens)
+    }
+    fn verify_hidden(&self, row: usize) -> &[f32] {
+        Qwen35CpuSession::verify_hidden(self, row)
+    }
+    fn set_prefill_hidden_window(&mut self, n: usize) {
+        Qwen35CpuSession::set_prefill_hidden_window(self, n)
+    }
+    fn prefill_hidden(&self) -> (usize, &[f32]) {
+        Qwen35CpuSession::prefill_hidden(self)
     }
 }
 
@@ -319,8 +471,55 @@ impl ModelInner {
 
 pub struct AegonModel {
     inner: ModelInner,
+    model_path: PathBuf,
     num_threads: usize,
     active_backend: AegonBackend,
+}
+
+enum MtpSessionDrafter {
+    Gemma4(Box<FastGemma4MtpDrafter>),
+    Qwen35(Box<FastQwen35MtpDrafter>),
+}
+
+impl MtpSessionDrafter {
+    fn reset(&mut self) {
+        match self {
+            MtpSessionDrafter::Gemma4(d) => d.reset(),
+            MtpSessionDrafter::Qwen35(d) => d.reset(),
+        }
+    }
+    fn draft(
+        &mut self,
+        last_token: u32,
+        last_hidden: &[f32],
+        k_max: usize,
+        out_tokens: &mut Vec<u32>,
+        out_confidence: &mut Vec<f32>,
+    ) -> Result<(), String> {
+        match self {
+            MtpSessionDrafter::Gemma4(d) => {
+                d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
+            }
+            MtpSessionDrafter::Qwen35(d) => {
+                d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
+            }
+        }
+    }
+    fn is_qwen35(&self) -> bool {
+        matches!(self, MtpSessionDrafter::Qwen35(_))
+    }
+}
+
+/// Optional deterministic test controls for forcing draft lengths and wrong drafts.
+#[derive(Clone, Debug, Default)]
+pub struct SpecTestHooks {
+    /// Repeating sequence of K values (`0..=3`) forced for MTP steps (empty = use adaptive policy).
+    pub forced_k_pattern: Vec<usize>,
+    /// If true, bypass N-gram drafting so MTP + `forced_k_pattern` runs on every step.
+    pub disable_ngram: bool,
+    /// Optional repeating pattern of draft positions to corrupt (`Some(idx)` flips `draft[idx]`,
+    /// forcing a mismatch at `idx`; `None` leaves drafts intact).
+    pub corrupt_pos_pattern: Vec<Option<usize>>,
 }
 
 enum SessionInner {
@@ -328,10 +527,12 @@ enum SessionInner {
     Gemma4Hexagon(Gemma4HexagonSession),
     Gemma4Vulkan(Gemma4VulkanSession),
     Gemma4Hybrid(HybridSession<Gemma4VulkanSession, Gemma4HexagonSession>),
+    Gemma4HybridVk(HybridSession<Gemma4VulkanSession, Gemma4VulkanSession>),
     Qwen35Cpu(Qwen35CpuSession),
     Qwen35Hexagon(Qwen35HexagonSession),
     Qwen35Vulkan(Qwen35VulkanSession),
     Qwen35Hybrid(HybridSession<Qwen35VulkanSession, Qwen35HexagonSession>),
+    Qwen35HybridVk(HybridSession<Qwen35VulkanSession, Qwen35VulkanSession>),
     Qwen4MoeCpu(Qwen4MoeCpuSession),
     Qwen4MoeHexagon(Qwen4MoeHexagonSession),
     Qwen4MoeVulkan(Qwen4MoeVulkanSession),
@@ -339,16 +540,36 @@ enum SessionInner {
 }
 
 impl SessionInner {
+    fn max_ctx(&self) -> usize {
+        match self {
+            SessionInner::Gemma4Cpu(s) => s.max_ctx,
+            SessionInner::Gemma4Hexagon(s) => s.max_ctx,
+            SessionInner::Gemma4Vulkan(s) => s.max_ctx,
+            SessionInner::Gemma4Hybrid(s) => s.max_ctx(),
+            SessionInner::Gemma4HybridVk(s) => s.max_ctx(),
+            SessionInner::Qwen35Cpu(s) => s.max_ctx,
+            SessionInner::Qwen35Hexagon(s) => s.max_ctx,
+            SessionInner::Qwen35Vulkan(s) => s.max_ctx,
+            SessionInner::Qwen35Hybrid(s) => s.max_ctx(),
+            SessionInner::Qwen35HybridVk(s) => s.max_ctx(),
+            SessionInner::Qwen4MoeCpu(s) => s.max_ctx,
+            SessionInner::Qwen4MoeHexagon(s) => s.max_ctx,
+            SessionInner::Qwen4MoeVulkan(s) => s.max_ctx,
+            SessionInner::Qwen4MoeHybrid(s) => s.max_ctx(),
+        }
+    }
     fn pos(&self) -> usize {
         match self {
             SessionInner::Gemma4Cpu(s) => s.pos,
             SessionInner::Gemma4Hexagon(s) => s.pos,
             SessionInner::Gemma4Vulkan(s) => s.pos,
             SessionInner::Gemma4Hybrid(s) => s.pos(),
+            SessionInner::Gemma4HybridVk(s) => s.pos(),
             SessionInner::Qwen35Cpu(s) => s.pos,
             SessionInner::Qwen35Hexagon(s) => s.pos,
             SessionInner::Qwen35Vulkan(s) => s.pos,
             SessionInner::Qwen35Hybrid(s) => s.pos(),
+            SessionInner::Qwen35HybridVk(s) => s.pos(),
             SessionInner::Qwen4MoeCpu(s) => s.pos,
             SessionInner::Qwen4MoeHexagon(s) => s.pos,
             SessionInner::Qwen4MoeVulkan(s) => s.pos,
@@ -361,10 +582,12 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => s.reset(),
             SessionInner::Gemma4Vulkan(s) => s.reset(),
             SessionInner::Gemma4Hybrid(s) => s.reset(),
+            SessionInner::Gemma4HybridVk(s) => s.reset(),
             SessionInner::Qwen35Cpu(s) => s.reset(),
             SessionInner::Qwen35Hexagon(s) => s.reset(),
             SessionInner::Qwen35Vulkan(s) => s.reset(),
             SessionInner::Qwen35Hybrid(s) => s.reset(),
+            SessionInner::Qwen35HybridVk(s) => s.reset(),
             SessionInner::Qwen4MoeCpu(s) => s.reset(),
             SessionInner::Qwen4MoeHexagon(s) => s.reset(),
             SessionInner::Qwen4MoeVulkan(s) => s.reset(),
@@ -377,28 +600,235 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Gemma4Vulkan(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Gemma4Hybrid(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Gemma4HybridVk(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Cpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Hexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Vulkan(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Hybrid(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Qwen35HybridVk(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeCpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeHexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeVulkan(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeHybrid(s) => s.forward_token(token_id, compute_logits),
         }
     }
+    fn supports_greedy_token_fast_path(&self) -> bool {
+        matches!(
+            self,
+            SessionInner::Gemma4Vulkan(_)
+                | SessionInner::Qwen35Vulkan(_)
+                | SessionInner::Gemma4HybridVk(_)
+                | SessionInner::Qwen35HybridVk(_)
+        )
+    }
+    fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        match self {
+            SessionInner::Gemma4Vulkan(s) => s.forward_token_argmax(token_id),
+            SessionInner::Qwen35Vulkan(s) => s.forward_token_argmax(token_id),
+            SessionInner::Gemma4HybridVk(s) => s.forward_token_argmax(token_id),
+            SessionInner::Qwen35HybridVk(s) => s.forward_token_argmax(token_id),
+            _ => unreachable!(),
+        }
+    }
+    fn supports_greedy_verify_fast_path(&self) -> bool {
+        matches!(
+            self,
+            SessionInner::Gemma4Vulkan(_)
+                | SessionInner::Qwen35Vulkan(_)
+                | SessionInner::Gemma4Hexagon(_)
+                | SessionInner::Qwen35Hexagon(_)
+                | SessionInner::Gemma4Hybrid(_)
+                | SessionInner::Qwen35Hybrid(_)
+                | SessionInner::Gemma4HybridVk(_)
+                | SessionInner::Qwen35HybridVk(_)
+        )
+    }
+    fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        match self {
+            SessionInner::Gemma4Vulkan(s) => s.forward_verify_argmax(tokens, out_ids),
+            SessionInner::Qwen35Vulkan(s) => s.forward_verify_argmax(tokens, out_ids),
+            SessionInner::Gemma4Hexagon(s) => s.forward_verify_batch_greedy(tokens, out_ids),
+            SessionInner::Qwen35Hexagon(s) => s.forward_verify_batch_greedy(tokens, out_ids),
+            SessionInner::Gemma4Hybrid(s) => s.forward_verify_argmax(tokens, out_ids),
+            SessionInner::Qwen35Hybrid(s) => s.forward_verify_argmax(tokens, out_ids),
+            SessionInner::Gemma4HybridVk(s) => s.forward_verify_argmax(tokens, out_ids),
+            SessionInner::Qwen35HybridVk(s) => s.forward_verify_argmax(tokens, out_ids),
+            _ => unreachable!(),
+        }
+    }
+    fn speculative_room(&self) -> usize {
+        match self {
+            SessionInner::Gemma4Cpu(s) => {
+                let r = s.max_ctx.saturating_sub(s.pos + 1).min(3);
+                if r >= 1 && s.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Qwen35Cpu(s) => {
+                let r = s.max_ctx.saturating_sub(s.pos + 1).min(3);
+                if r >= 1 && s.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Qwen35Vulkan(vs) => vs.max_ctx.saturating_sub(vs.pos + 1).min(3),
+            SessionInner::Gemma4Vulkan(gs) => {
+                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
+                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Qwen35Hexagon(qs) => {
+                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
+                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Qwen4MoeHexagon(qs) => {
+                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
+                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Qwen4MoeVulkan(qs) => {
+                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
+                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Gemma4Hexagon(gs) => {
+                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
+                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
+            }
+            SessionInner::Gemma4Hybrid(hs) => hs.speculative_room(),
+            SessionInner::Gemma4HybridVk(hs) => hs.speculative_room(),
+            SessionInner::Qwen35Hybrid(hs) => hs.speculative_room(),
+            SessionInner::Qwen35HybridVk(hs) => hs.speculative_room(),
+            SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room(),
+            SessionInner::Qwen4MoeCpu(_) => 0,
+        }
+    }
+    fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        match self {
+            SessionInner::Gemma4Cpu(s) => s.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen35Cpu(s) => s.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen35Vulkan(vs) => vs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Gemma4Vulkan(gs) => gs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen35Hexagon(qs) => qs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen4MoeHexagon(qs) => qs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen4MoeVulkan(qs) => qs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Gemma4Hexagon(gs) => gs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Gemma4Hybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Gemma4HybridVk(hs) => hs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen35Hybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen35HybridVk(hs) => hs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen4MoeHybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen4MoeCpu(_) => Err("speculative verify unsupported on Qwen4Moe CPU".into()),
+        }
+    }
+    fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        match self {
+            SessionInner::Gemma4Cpu(s) => s.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen35Cpu(s) => s.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen35Vulkan(vs) => vs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Gemma4Vulkan(gs) => gs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen35Hexagon(qs) => qs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen4MoeHexagon(qs) => qs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen4MoeVulkan(qs) => qs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Gemma4Hexagon(gs) => gs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Gemma4Hybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Gemma4HybridVk(hs) => hs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen35Hybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen35HybridVk(hs) => hs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen4MoeHybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen4MoeCpu(_) => Err("speculative verify unsupported on Qwen4Moe CPU".into()),
+        }
+    }
+    fn verify_hidden(&self, row: usize) -> &[f32] {
+        match self {
+            SessionInner::Gemma4Cpu(s) => s.verify_hidden(row),
+            SessionInner::Gemma4Vulkan(s) => s.verify_hidden(row),
+            SessionInner::Gemma4Hexagon(s) => s.verify_hidden(row),
+            SessionInner::Gemma4Hybrid(s) => s.verify_hidden(row),
+            SessionInner::Gemma4HybridVk(s) => s.verify_hidden(row),
+            SessionInner::Qwen35Cpu(s) => s.verify_hidden(row),
+            SessionInner::Qwen35Vulkan(s) => s.verify_hidden(row),
+            SessionInner::Qwen35Hexagon(s) => s.verify_hidden(row),
+            SessionInner::Qwen35Hybrid(s) => s.verify_hidden(row),
+            SessionInner::Qwen35HybridVk(s) => s.verify_hidden(row),
+            _ => &[],
+        }
+    }
+    fn set_prefill_hidden_window(&mut self, n: usize) {
+        match self {
+            SessionInner::Qwen35Cpu(s) => s.set_prefill_hidden_window(n),
+            SessionInner::Qwen35Vulkan(s) => s.set_prefill_hidden_window(n),
+            SessionInner::Qwen35Hexagon(s) => s.set_prefill_hidden_window(n),
+            SessionInner::Qwen35Hybrid(s) => s.set_prefill_hidden_window(n),
+            SessionInner::Qwen35HybridVk(s) => s.set_prefill_hidden_window(n),
+            _ => {}
+        }
+    }
+    fn prefill_hidden(&self) -> (usize, &[f32]) {
+        match self {
+            SessionInner::Qwen35Cpu(s) => s.prefill_hidden(),
+            SessionInner::Qwen35Vulkan(s) => s.prefill_hidden(),
+            SessionInner::Qwen35Hexagon(s) => s.prefill_hidden(),
+            SessionInner::Qwen35Hybrid(s) => s.prefill_hidden(),
+            SessionInner::Qwen35HybridVk(s) => s.prefill_hidden(),
+            _ => (0, &[]),
+        }
+    }
+    fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        match self {
+            SessionInner::Gemma4Cpu(s) => s.read_mtp_kv(from, to, out),
+            SessionInner::Gemma4Vulkan(s) => s.read_mtp_kv(from, to, out),
+            SessionInner::Gemma4Hexagon(s) => s.read_mtp_kv(from, to, out),
+            SessionInner::Gemma4Hybrid(s) => s.read_mtp_kv(from, to, out),
+            SessionInner::Gemma4HybridVk(s) => s.read_mtp_kv(from, to, out),
+            _ => Err("read_mtp_kv is only supported for Gemma 4 sessions".into()),
+        }
+    }
+    fn gemma4_cfg(&self) -> Option<&Gemma4Config> {
+        match self {
+            SessionInner::Gemma4Cpu(s) => Some(&s.model.cfg),
+            SessionInner::Gemma4Vulkan(s) => Some(&s.model.cfg),
+            SessionInner::Gemma4Hexagon(s) => Some(&s.model.cfg),
+            SessionInner::Gemma4Hybrid(s) => Some(&s.decode().model.cfg),
+            SessionInner::Gemma4HybridVk(s) => Some(&s.decode().model.cfg),
+            _ => None,
+        }
+    }
+    fn qwen35_cfg(&self) -> Option<&Qwen35Config> {
+        match self {
+            SessionInner::Qwen35Cpu(s) => Some(&s.model.cfg),
+            SessionInner::Qwen35Vulkan(s) => Some(&s.model.cfg),
+            SessionInner::Qwen35Hexagon(s) => Some(&s.model.cfg),
+            SessionInner::Qwen35Hybrid(s) => Some(&s.decode().model.cfg),
+            SessionInner::Qwen35HybridVk(s) => Some(&s.decode().model.cfg),
+            _ => None,
+        }
+    }
+    fn vocab_size(&self) -> usize {
+        if let Some(c) = self.gemma4_cfg() {
+            c.vocab_size
+        } else if let Some(c) = self.qwen35_cfg() {
+            c.vocab_size
+        } else {
+            self.logits().len().max(1)
+        }
+    }
     fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
         match self {
+            SessionInner::Gemma4Cpu(s) => return s.prefill_tokens(tokens),
             SessionInner::Gemma4Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Gemma4Hexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Gemma4Hybrid(s) => return s.prefill_tokens(tokens),
+            SessionInner::Gemma4HybridVk(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen35Cpu(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hybrid(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen35HybridVk(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeVulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHybrid(s) => return s.prefill_tokens(tokens),
-            _ => {}
+            SessionInner::Qwen4MoeCpu(_) => {}
         }
         for (i, &tok) in tokens.iter().enumerate() {
             self.forward_token(tok, i + 1 == tokens.len())?;
@@ -411,10 +841,12 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => &s.logits,
             SessionInner::Gemma4Vulkan(s) => &s.logits,
             SessionInner::Gemma4Hybrid(s) => s.logits(),
+            SessionInner::Gemma4HybridVk(s) => s.logits(),
             SessionInner::Qwen35Cpu(s) => &s.logits,
             SessionInner::Qwen35Hexagon(s) => &s.logits,
             SessionInner::Qwen35Vulkan(s) => &s.logits,
             SessionInner::Qwen35Hybrid(s) => s.logits(),
+            SessionInner::Qwen35HybridVk(s) => s.logits(),
             SessionInner::Qwen4MoeCpu(s) => &s.logits,
             SessionInner::Qwen4MoeHexagon(s) => &s.logits,
             SessionInner::Qwen4MoeVulkan(s) => &s.logits,
@@ -427,10 +859,12 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Gemma4Vulkan(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Gemma4Hybrid(s) => &s.decode().model.cfg.eos_token_ids,
+            SessionInner::Gemma4HybridVk(s) => &s.decode().model.cfg.eos_token_ids,
             SessionInner::Qwen35Cpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Hexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Vulkan(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Hybrid(s) => &s.decode().model.cfg.eos_token_ids,
+            SessionInner::Qwen35HybridVk(s) => &s.decode().model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeCpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.cfg.eos_token_ids,
@@ -443,10 +877,12 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => &s.model.tokenizer,
             SessionInner::Gemma4Vulkan(s) => &s.model.tokenizer,
             SessionInner::Gemma4Hybrid(s) => &s.decode().model.tokenizer,
+            SessionInner::Gemma4HybridVk(s) => &s.decode().model.tokenizer,
             SessionInner::Qwen35Cpu(s) => &s.model.tokenizer,
             SessionInner::Qwen35Hexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen35Vulkan(s) => &s.model.tokenizer,
             SessionInner::Qwen35Hybrid(s) => &s.decode().model.tokenizer,
+            SessionInner::Qwen35HybridVk(s) => &s.decode().model.tokenizer,
             SessionInner::Qwen4MoeCpu(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.tokenizer,
@@ -456,7 +892,9 @@ impl SessionInner {
     fn hybrid_stats(&self) -> Option<HybridHandoffStats> {
         match self {
             SessionInner::Gemma4Hybrid(s) => Some(s.handoff_stats().clone()),
+            SessionInner::Gemma4HybridVk(s) => Some(s.handoff_stats().clone()),
             SessionInner::Qwen35Hybrid(s) => Some(s.handoff_stats().clone()),
+            SessionInner::Qwen35HybridVk(s) => Some(s.handoff_stats().clone()),
             SessionInner::Qwen4MoeHybrid(s) => Some(s.handoff_stats()),
             _ => None,
         }
@@ -477,6 +915,8 @@ impl SessionInner {
 
 pub struct AegonSession {
     inner: SessionInner,
+    model_path: PathBuf,
+    num_threads: usize,
     sampler: Sampler,
     active_backend: AegonBackend,
     prefill_tokens: u32,
@@ -485,13 +925,26 @@ pub struct AegonSession {
     decode_ms: f64,
     vtcm_bytes: u64,
     last_token: Option<u32>,
-    // Milestone 4: Lossless speculative decoding state (prompt/history N-gram drafter + verified queue)
+    last_hidden: Vec<f32>,
+    // Lossless speculative decoding state (N-gram + optional native MTP drafter)
     speculative_enabled: bool,
     drafter: NgramDrafter,
+    mtp_drafter: Option<MtpSessionDrafter>,
+    mtp_kv_slots: MtpKvSlots,
+    mtp_commit_tokens: Vec<u32>,
+    mtp_commit_hiddens: Vec<f32>,
+    qwen_pending_tokens: Vec<u32>,
+    qwen_pending_hiddens: Vec<f32>,
+    spec_policy: AdaptiveSpecPolicy,
+    spec_stats: AegonSpecStats,
     pending_tokens: VecDeque<u32>,
     draft_buf: Vec<u32>,
+    draft_conf_buf: Vec<f32>,
     verify_batch_buf: Vec<u32>,
     verify_logits_buf: Vec<Vec<f32>>,
+    verify_ids_buf: Vec<u32>,
+    test_hooks: Option<SpecTestHooks>,
+    test_step_idx: usize,
 }
 
 #[unsafe(no_mangle)]
@@ -676,6 +1129,7 @@ pub unsafe extern "C" fn aegon_model_load(
 
     let model = Box::new(AegonModel {
         inner,
+        model_path: PathBuf::from(path_str.as_ref()),
         num_threads: eng.num_threads,
         active_backend,
     });
@@ -839,6 +1293,8 @@ pub unsafe extern "C" fn aegon_session_create(
 
     let sess = Box::new(AegonSession {
         inner,
+        model_path: m.model_path.clone(),
+        num_threads: m.num_threads,
         sampler: Sampler::new(temp, top_k, top_p, seed),
         active_backend: m.active_backend,
         prefill_tokens: 0,
@@ -847,14 +1303,233 @@ pub unsafe extern "C" fn aegon_session_create(
         decode_ms: 0.0,
         vtcm_bytes,
         last_token: None,
+        last_hidden: Vec::new(),
         speculative_enabled,
         drafter: NgramDrafter::new(3),
+        mtp_drafter: None,
+        mtp_kv_slots: MtpKvSlots::default(),
+        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_hiddens: Vec::new(),
+        qwen_pending_tokens: Vec::new(),
+        qwen_pending_hiddens: Vec::new(),
+        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_stats: AegonSpecStats::default(),
         pending_tokens: VecDeque::with_capacity(8),
         draft_buf: Vec::with_capacity(4),
+        draft_conf_buf: Vec::with_capacity(4),
         verify_batch_buf: Vec::with_capacity(4),
         verify_logits_buf: Vec::new(),
+        verify_ids_buf: Vec::with_capacity(4),
+        test_hooks: None,
+        test_step_idx: 0,
     });
     unsafe { *out_session = Box::into_raw(sess) };
+    AegonStatus::Ok
+}
+
+fn default_mtp_threads(num_threads: usize) -> usize {
+    if num_threads > 0 {
+        return num_threads;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    #[cfg(target_arch = "aarch64")]
+    {
+        // More threads than fast cores only adds wake-ups between the DSP or GPU steps.
+        avail.clamp(1, 3)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        avail.clamp(1, 8)
+    }
+}
+
+/// Runs one throwaway draft so the first real one does not pay for paging weights in.
+/// The result is discarded, and a failure here would surface again in the first real draft.
+fn warm_up_drafter(drafter: &mut impl MtpDrafter, hidden_size: usize) {
+    let (mut toks, mut conf) = (Vec::new(), Vec::new());
+    let _ = drafter.draft(0, &vec![0.0f32; hidden_size], 1, &mut toks, &mut conf);
+    drafter.reset();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_set_draft_model(
+    session: *mut AegonSession,
+    draft_model_dir: *const c_char,
+) -> AegonStatus {
+    if session.is_null() {
+        set_last_error("null session argument to aegon_session_set_draft_model");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &mut *session };
+    if draft_model_dir.is_null() {
+        s.mtp_drafter = None;
+        s.inner.set_prefill_hidden_window(0);
+        s.last_hidden.clear();
+        s.qwen_pending_tokens.clear();
+        s.qwen_pending_hiddens.clear();
+        return AegonStatus::Ok;
+    }
+    let dir_cstr = unsafe { CStr::from_ptr(draft_model_dir) };
+    let dir_str = dir_cstr.to_string_lossy();
+    if dir_str.is_empty() {
+        s.mtp_drafter = None;
+        s.inner.set_prefill_hidden_window(0);
+        s.last_hidden.clear();
+        s.qwen_pending_tokens.clear();
+        s.qwen_pending_hiddens.clear();
+        return AegonStatus::Ok;
+    }
+    if s.inner.pos() > 0 {
+        set_last_error(
+            "aegon_session_set_draft_model must be called before prefill or after aegon_session_reset",
+        );
+        return AegonStatus::ErrInvalidArg;
+    }
+    let dir = Path::new(dir_str.as_ref());
+    if !dir.is_dir() {
+        set_last_error(format!(
+            "draft model directory does not exist: '{}'",
+            dir.display()
+        ));
+        return AegonStatus::ErrIo;
+    }
+
+    let cfg_path = dir.join("config.json");
+    if !cfg_path.is_file() {
+        set_last_error(format!(
+            "draft model directory '{}' is missing config.json",
+            dir.display()
+        ));
+        return AegonStatus::ErrIo;
+    }
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), (AegonStatus, String)> {
+        let mtp_threads = default_mtp_threads(s.num_threads);
+        // The drafter's worker threads inherit this for their lifetime.
+        let _fast = FastCoreGuard::new();
+        let max_ctx = s.inner.max_ctx();
+
+        if let Some(target_cfg) = s.inner.gemma4_cfg().cloned() {
+            let st_path = dir.join("model.safetensors");
+            let dcfg = Gemma4MtpConfig::from_file(&cfg_path).map_err(|e| {
+                (
+                    AegonStatus::ErrFormat,
+                    format!(
+                        "draft model '{}' is not a valid Gemma 4 Assistant drafter: {e}",
+                        dir.display()
+                    ),
+                )
+            })?;
+            FastGemma4MtpDrafter::validate_against_target(&dcfg, &target_cfg)
+                .map_err(|e| (AegonStatus::ErrFormat, e))?;
+            if !st_path.is_file() {
+                return Err((
+                    AegonStatus::ErrIo,
+                    format!(
+                        "Gemma 4 draft model '{}' is missing model.safetensors",
+                        dir.display()
+                    ),
+                ));
+            }
+            if !s.speculative_enabled {
+                s.mtp_drafter = None;
+                return Ok(());
+            }
+            let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
+            let mut drafter = FastGemma4MtpDrafter::load_for_target(
+                dir,
+                &target_cfg,
+                ws,
+                FastGemma4MtpDrafter::RECOMMENDED_QUANT,
+                max_ctx,
+                mtp_threads,
+            )
+            .map_err(|e| (AegonStatus::ErrFormat, e))?;
+            let h = drafter.cfg.backbone_hidden_size;
+            warm_up_drafter(&mut drafter, h);
+            s.mtp_drafter = Some(MtpSessionDrafter::Gemma4(Box::new(drafter)));
+            s.spec_policy.reset();
+            return Ok(());
+        }
+
+        if let Some(target_cfg) = s.inner.qwen35_cfg().cloned() {
+            let st_path = dir.join("mtp.safetensors");
+            let dcfg = Qwen35MtpConfig::from_file(&cfg_path).map_err(|e| {
+                (
+                    AegonStatus::ErrFormat,
+                    format!(
+                        "draft model '{}' is not a valid Qwen3.5 MTP drafter: {e}",
+                        dir.display()
+                    ),
+                )
+            })?;
+            FastQwen35MtpDrafter::validate_against_target(&dcfg, &target_cfg)
+                .map_err(|e| (AegonStatus::ErrFormat, e))?;
+            if !st_path.is_file() {
+                return Err((
+                    AegonStatus::ErrIo,
+                    format!(
+                        "Qwen3.5 draft model '{}' is missing mtp.safetensors",
+                        dir.display()
+                    ),
+                ));
+            }
+            if !s.speculative_enabled {
+                s.mtp_drafter = None;
+                s.inner.set_prefill_hidden_window(0);
+                return Ok(());
+            }
+            let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
+            let mut drafter = FastQwen35MtpDrafter::load_for_target(
+                dir,
+                &target_cfg,
+                ws,
+                FastQwen35MtpDrafter::RECOMMENDED_QUANT,
+                FastQwen35MtpDrafter::RECOMMENDED_SHORTLIST_N,
+                max_ctx,
+                mtp_threads,
+            )
+            .map_err(|e| (AegonStatus::ErrFormat, e))?;
+            let h = drafter.cfg.hidden_size;
+            warm_up_drafter(&mut drafter, h);
+            s.mtp_drafter = Some(MtpSessionDrafter::Qwen35(Box::new(drafter)));
+            s.inner
+                .set_prefill_hidden_window(FastQwen35MtpDrafter::RECOMMENDED_PROMPT_WINDOW + 1);
+            s.spec_policy.reset();
+            return Ok(());
+        }
+
+        Err((
+            AegonStatus::ErrFormat,
+            "MTP draft models are not supported for this target architecture".to_string(),
+        ))
+    }));
+
+    match result {
+        Ok(Ok(())) => AegonStatus::Ok,
+        Ok(Err((st, msg))) => {
+            set_last_error(msg);
+            st
+        }
+        Err(_) => {
+            set_last_error("internal panic while loading draft model");
+            AegonStatus::ErrFormat
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_get_spec_stats(
+    session: *const AegonSession,
+    out_stats: *mut AegonSpecStats,
+) -> AegonStatus {
+    if session.is_null() || out_stats.is_null() {
+        return AegonStatus::ErrInvalidArg;
+    }
+    let s = unsafe { &*session };
+    unsafe { *out_stats = s.spec_stats };
     AegonStatus::Ok
 }
 
@@ -868,8 +1543,17 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
         s.decode_tokens = 0;
         s.decode_ms = 0.0;
         s.last_token = None;
+        s.last_hidden.clear();
+        s.qwen_pending_tokens.clear();
+        s.qwen_pending_hiddens.clear();
         s.drafter.reset();
+        if let Some(d) = &mut s.mtp_drafter {
+            d.reset();
+        }
+        s.spec_policy.start_conversation();
+        s.spec_stats = AegonSpecStats::default();
         s.pending_tokens.clear();
+        s.test_step_idx = 0;
     }
 }
 
@@ -907,6 +1591,24 @@ pub unsafe extern "C" fn aegon_tokenize(
     AegonStatus::Ok
 }
 
+fn flush_qwen_pending(s: &mut AegonSession) -> Result<f64, String> {
+    if s.qwen_pending_tokens.is_empty() {
+        return Ok(0.0);
+    }
+    let Some(MtpSessionDrafter::Qwen35(drafter)) = s.mtp_drafter.as_mut() else {
+        s.qwen_pending_tokens.clear();
+        s.qwen_pending_hiddens.clear();
+        return Ok(0.0);
+    };
+    let t0 = Instant::now();
+    let _fast = FastCoreGuard::new();
+    let res = drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens);
+    s.qwen_pending_tokens.clear();
+    s.qwen_pending_hiddens.clear();
+    res?;
+    Ok(t0.elapsed().as_secs_f64() * 1e3)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_prefill(
     session: *mut AegonSession,
@@ -919,6 +1621,13 @@ pub unsafe extern "C" fn aegon_prefill(
     let s = unsafe { &mut *session };
     let toks = unsafe { std::slice::from_raw_parts(tokens, count) };
     let toks_u32: Vec<u32> = toks.iter().map(|&t| t as u32).collect();
+    let prev_pos = s.inner.pos();
+    let prev_last_hidden = if s.mtp_drafter.is_some() && prev_pos > 0 && !s.last_hidden.is_empty() {
+        Some(s.last_hidden.clone())
+    } else {
+        None
+    };
+
     let t0 = Instant::now();
     if let Err(e) = s.inner.prefill_tokens(&toks_u32) {
         let is_context_full = e.contains("context full") || e.contains("context length exceeded");
@@ -931,15 +1640,483 @@ pub unsafe extern "C" fn aegon_prefill(
             AegonStatus::ErrContextFull
         };
     }
-    s.prefill_tokens += count as u32;
-    s.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
     s.pending_tokens.clear();
     if count > 0 {
         s.drafter.extend_tokens(&toks_u32);
         let next = s.sampler.sample(s.inner.logits());
         s.last_token = Some(next);
         s.drafter.push_token(next);
+
+        if s.mtp_drafter.is_some() {
+            let new_pos = s.inner.pos();
+            let vh0 = s.inner.verify_hidden(0);
+            s.last_hidden.clear();
+            s.last_hidden.extend_from_slice(vh0);
+
+            if prev_pos > 0 && !s.qwen_pending_tokens.is_empty() {
+                if let Err(e) = flush_qwen_pending(s) {
+                    set_last_error(format!("MTP prefill pending flush failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+            } else if prev_pos == 0 {
+                s.qwen_pending_tokens.clear();
+                s.qwen_pending_hiddens.clear();
+            }
+
+            let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
+                MtpSessionDrafter::Gemma4(drafter) => {
+                    let sw = s
+                        .inner
+                        .gemma4_cfg()
+                        .map(|c| c.sliding_window)
+                        .unwrap_or(512);
+                    let sync_from = prev_pos.max(new_pos.saturating_sub(sw));
+                    if sync_from < new_pos {
+                        s.inner
+                            .read_mtp_kv(sync_from, new_pos, &mut s.mtp_kv_slots)
+                            .and_then(|()| {
+                                drafter.push_kv_range(
+                                    sync_from,
+                                    new_pos,
+                                    &s.mtp_kv_slots.sliding_k,
+                                    &s.mtp_kv_slots.sliding_v,
+                                    &s.mtp_kv_slots.full_k,
+                                    &s.mtp_kv_slots.full_v,
+                                )
+                            })
+                    } else {
+                        Ok(())
+                    }
+                }
+                MtpSessionDrafter::Qwen35(drafter) => {
+                    let hs = drafter.cfg.hidden_size;
+                    let (first_pos, prefill_h) = s.inner.prefill_hidden();
+                    let captured = if hs > 0 { prefill_h.len() / hs } else { 0 };
+                    if prev_pos == 0 {
+                        let offset = first_pos.min(count);
+                        let win_toks = &toks_u32[offset..count];
+                        let win_h = if captured == win_toks.len() {
+                            prefill_h
+                        } else {
+                            &[]
+                        };
+                        if win_h.len() == win_toks.len() * hs {
+                            drafter.prefill_prompt_window(
+                                &toks_u32,
+                                first_pos,
+                                win_toks,
+                                win_h,
+                                true,
+                            )
+                        } else {
+                            // Fallback: no window captured, advance rope_offset cleanly.
+                            drafter.prefill_prompt_window(&toks_u32, new_pos, &[], &[], true)
+                        }
+                    } else if captured == count
+                        && first_pos == prev_pos
+                        && prev_last_hidden.as_ref().map_or(false, |h| h.len() == hs)
+                    {
+                        // Multi-turn contiguous prefill: commit exact (h_{p-1}, tok_p) pairs
+                        // so drafter KV matches a fresh drafter fed the concatenated history.
+                        let prev_h = prev_last_hidden.as_deref().unwrap();
+                        s.mtp_commit_tokens.clear();
+                        s.mtp_commit_hiddens.clear();
+                        s.mtp_commit_tokens.push(toks_u32[0]);
+                        s.mtp_commit_hiddens.extend_from_slice(prev_h);
+                        if count > 1 {
+                            s.mtp_commit_tokens.extend_from_slice(&toks_u32[1..count]);
+                            s.mtp_commit_hiddens
+                                .extend_from_slice(&prefill_h[..(count - 1) * hs]);
+                        }
+                        drafter.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                    } else {
+                        // Long follow-up turn exceeding the capture window: re-anchor on suffix.
+                        let offset = first_pos.saturating_sub(prev_pos).min(count);
+                        let win_toks = &toks_u32[offset..count];
+                        if captured == win_toks.len() {
+                            drafter.prefill_prompt_window(
+                                &toks_u32,
+                                first_pos,
+                                win_toks,
+                                prefill_h,
+                                false,
+                            )
+                        } else {
+                            drafter.prefill_prompt_window(&toks_u32, new_pos, &[], &[], false)
+                        }
+                    }
+                }
+            };
+            if let Err(e) = sync_res {
+                set_last_error(format!("MTP prefill sync failed: {e}"));
+                return AegonStatus::ErrBackend;
+            }
+        }
     }
+    s.prefill_tokens += count as u32;
+    s.prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
+    AegonStatus::Ok
+}
+
+enum DraftSource {
+    None,
+    Ngram,
+    Mtp {
+        drafted_k: usize,
+        draft_ms: f64,
+    },
+}
+
+fn decode_step_inner(
+    s: &mut AegonSession,
+    out_next_token: &mut i32,
+    max_emit_budget: usize,
+) -> AegonStatus {
+    // Fast path: emit an already verified speculative token from the queue.
+    if let Some(tok) = s.pending_tokens.pop_front() {
+        s.decode_tokens += 1;
+        *out_next_token = tok as i32;
+        return AegonStatus::Ok;
+    }
+
+    // Drafting, sampling and waking up for DSP/GPU results are all slower on the little cores.
+    let _fast = FastCoreGuard::new();
+
+    let tok = match s.last_token {
+        Some(t) => t,
+        None => {
+            set_last_error("aegon_decode_step called before prefill");
+            return AegonStatus::ErrInvalidArg;
+        }
+    };
+
+    let room = if s.speculative_enabled && max_emit_budget > 1 {
+        s.inner
+            .speculative_room()
+            .min(max_emit_budget.saturating_sub(1))
+    } else {
+        0
+    };
+
+    s.draft_buf.clear();
+    s.draft_conf_buf.clear();
+    let mut source = DraftSource::None;
+    let mut qwen_step0_committed = false;
+    let mut post_draft_plain: Option<(usize, f64)> = None;
+
+    if room >= 1 {
+        let disable_ngram = s
+            .test_hooks
+            .as_ref()
+            .map(|h| h.disable_ngram)
+            .unwrap_or(false);
+
+        // 1. N-gram match first (free).
+        if !disable_ngram {
+            s.drafter.draft_adaptive(&mut s.draft_buf);
+            if s.draft_buf.len() > room {
+                s.draft_buf.truncate(room);
+            }
+            if !s.draft_buf.is_empty() {
+                source = DraftSource::Ngram;
+            }
+        }
+
+        // 2. Otherwise MTP drafter (if attached) using AdaptiveSpecPolicy (or test forced K).
+        if s.draft_buf.is_empty() && s.mtp_drafter.is_some() {
+            let forced_k = s.test_hooks.as_ref().and_then(|h| {
+                if h.forced_k_pattern.is_empty() {
+                    None
+                } else {
+                    Some(h.forced_k_pattern[s.test_step_idx % h.forced_k_pattern.len()].min(room))
+                }
+            });
+            let (plan, is_forced) = match forced_k {
+                Some(k) => (DraftPlan { k, is_probe: true }, true),
+                None => (s.spec_policy.choose_draft_k(room), false),
+            };
+            if plan.k > 0 {
+                if !s.qwen_pending_tokens.is_empty() {
+                    match flush_qwen_pending(s) {
+                        Ok(flush_ms) => {
+                            s.spec_stats.draft_ms += flush_ms;
+                            s.decode_ms += flush_ms;
+                        }
+                        Err(e) => {
+                            set_last_error(format!("MTP pending commit flush failed: {e}"));
+                            return AegonStatus::ErrBackend;
+                        }
+                    }
+                }
+                let t_draft = Instant::now();
+                let draft_res = s.mtp_drafter.as_mut().unwrap().draft(
+                    tok,
+                    &s.last_hidden,
+                    plan.k,
+                    &mut s.draft_buf,
+                    &mut s.draft_conf_buf,
+                );
+                let draft_ms = t_draft.elapsed().as_secs_f64() * 1e3;
+                if let Err(e) = draft_res {
+                    set_last_error(format!("MTP draft failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+                s.spec_stats.draft_ms += draft_ms;
+                s.decode_ms += draft_ms;
+                if s.mtp_drafter.as_ref().unwrap().is_qwen35() {
+                    qwen_step0_committed = true;
+                }
+                let drafted_k = s.draft_buf.len();
+                let vk = if is_forced {
+                    drafted_k
+                } else {
+                    s.spec_policy.select_verify_k(plan, &s.draft_conf_buf)
+                };
+                s.draft_buf.truncate(vk);
+                s.draft_conf_buf.truncate(vk);
+                if vk > 0 {
+                    source = DraftSource::Mtp {
+                        drafted_k,
+                        draft_ms,
+                    };
+                } else {
+                    post_draft_plain = Some((drafted_k, draft_ms));
+                }
+            }
+        }
+
+        // Optional test hook: inject wrong draft token to exercise partial/full rejection paths.
+        if !s.draft_buf.is_empty() {
+            if let Some(ref hooks) = s.test_hooks {
+                if !hooks.corrupt_pos_pattern.is_empty() {
+                    if let Some(pos_c) =
+                        hooks.corrupt_pos_pattern[s.test_step_idx % hooks.corrupt_pos_pattern.len()]
+                    {
+                        if pos_c < s.draft_buf.len() {
+                            let vocab = s.inner.vocab_size() as u32;
+                            s.draft_buf[pos_c] = (s.draft_buf[pos_c].wrapping_add(1)) % vocab;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    s.test_step_idx = s.test_step_idx.wrapping_add(1);
+
+    if !s.draft_buf.is_empty() {
+        let pos_before = s.inner.pos();
+        let k = s.draft_buf.len();
+        s.verify_batch_buf.clear();
+        s.verify_batch_buf.push(tok);
+        s.verify_batch_buf.extend_from_slice(&s.draft_buf);
+
+        let t_ver = Instant::now();
+        let use_greedy_fast =
+            s.sampler.temperature <= 0.0 && s.inner.supports_greedy_verify_fast_path();
+        let outcome = if use_greedy_fast {
+            if let Err(e) = s
+                .inner
+                .forward_verify_argmax(&s.verify_batch_buf, &mut s.verify_ids_buf)
+            {
+                set_last_error(e);
+                return AegonStatus::ErrContextFull;
+            }
+            let eos_ids = s.inner.eos_token_ids();
+            verify_draft_ids_eos(&s.draft_buf, &s.verify_ids_buf[..k + 1], eos_ids)
+        } else {
+            if let Err(e) = s
+                .inner
+                .forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf)
+            {
+                set_last_error(e);
+                return AegonStatus::ErrContextFull;
+            }
+            let eos_ids = s.inner.eos_token_ids().to_vec();
+            let logit_refs: Vec<&[f32]> = s.verify_logits_buf[..k + 1]
+                .iter()
+                .map(|v| v.as_slice())
+                .collect();
+            verify_draft_with_sampler_eos(&s.draft_buf, &logit_refs, &mut s.sampler, &eos_ids)
+        };
+
+        if let Err(e) = s
+            .inner
+            .commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens)
+        {
+            set_last_error(e);
+            return AegonStatus::ErrBackend;
+        }
+        let verify_ms = t_ver.elapsed().as_secs_f64() * 1e3;
+        s.spec_stats.verify_ms += verify_ms;
+        s.decode_ms += verify_ms;
+
+        let hit_eos = s
+            .inner
+            .eos_token_ids()
+            .contains(outcome.emitted.last().unwrap());
+
+        if s.mtp_drafter.is_some() {
+            let t_sync = Instant::now();
+            let acc = outcome.accepted_drafts;
+            let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
+                MtpSessionDrafter::Gemma4(drafter) => {
+                    let pos_after = pos_before + 1 + acc;
+                    s.inner
+                        .read_mtp_kv(pos_before, pos_after, &mut s.mtp_kv_slots)
+                        .and_then(|()| {
+                            drafter.push_kv_range(
+                                pos_before,
+                                pos_after,
+                                &s.mtp_kv_slots.sliding_k,
+                                &s.mtp_kv_slots.sliding_v,
+                                &s.mtp_kv_slots.full_k,
+                                &s.mtp_kv_slots.full_v,
+                            )
+                        })
+                }
+                MtpSessionDrafter::Qwen35(_drafter) => {
+                    // Defer Qwen3.5 commits lazily until the next MTP draft or Turn 2 prefill
+                    // so plain/N-gram/end-of-turn steps pay zero CPU MTP layer cost.
+                    if !qwen_step0_committed {
+                        s.qwen_pending_tokens.push(tok);
+                        s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
+                    }
+                    for j in 0..acc {
+                        s.qwen_pending_tokens.push(s.draft_buf[j]);
+                        s.qwen_pending_hiddens
+                            .extend_from_slice(s.inner.verify_hidden(j));
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(e) = sync_res {
+                set_last_error(format!("MTP verify sync failed: {e}"));
+                return AegonStatus::ErrBackend;
+            }
+            let vh_last = s.inner.verify_hidden(acc);
+            s.last_hidden.clear();
+            s.last_hidden.extend_from_slice(vh_last);
+            let sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            s.spec_stats.draft_ms += sync_ms;
+            s.decode_ms += sync_ms;
+        }
+
+        match source {
+            DraftSource::Ngram => {
+                s.drafter.record_verify_outcome(k, outcome.accepted_drafts);
+                s.spec_stats.ngram_rounds += 1;
+                s.spec_stats.ngram_drafted += k as u64;
+                s.spec_stats.ngram_accepted += outcome.accepted_drafts as u64;
+                if s.mtp_drafter.is_some() {
+                    s.spec_policy.record_verify_time_only(k, verify_ms);
+                }
+            }
+            DraftSource::Mtp {
+                drafted_k,
+                draft_ms,
+            } => {
+                for _ in 0..outcome.emitted.len() {
+                    s.drafter.on_normal_step();
+                }
+                s.spec_stats.mtp_rounds += 1;
+                s.spec_stats.mtp_drafted += k as u64;
+                s.spec_stats.mtp_accepted += outcome.accepted_drafts as u64;
+                s.spec_policy.record_mtp_verify(
+                    drafted_k,
+                    draft_ms,
+                    k,
+                    verify_ms,
+                    outcome.accepted_drafts,
+                    &s.draft_conf_buf[..k],
+                    hit_eos,
+                );
+            }
+            DraftSource::None => unreachable!(),
+        }
+
+        let first = outcome.emitted[0];
+        let last_unfed = *outcome.emitted.last().unwrap();
+        s.drafter.extend_tokens(&outcome.emitted);
+        for &t in &outcome.emitted[1..] {
+            s.pending_tokens.push_back(t);
+        }
+        s.last_token = Some(last_unfed);
+        s.decode_tokens += 1;
+        *out_next_token = first as i32;
+        return AegonStatus::Ok;
+    }
+
+    // Plain decode step (K = 0).
+    let pos_before = s.inner.pos();
+    let t_plain = Instant::now();
+    let next = if s.sampler.temperature <= 0.0 && s.inner.supports_greedy_token_fast_path() {
+        match s.inner.forward_token_argmax(tok) {
+            Ok(id) => id,
+            Err(e) => {
+                set_last_error(e);
+                return AegonStatus::ErrContextFull;
+            }
+        }
+    } else {
+        if let Err(e) = s.inner.forward_token(tok, true) {
+            set_last_error(e);
+            return AegonStatus::ErrContextFull;
+        }
+        s.sampler.sample(s.inner.logits())
+    };
+    let plain_ms = t_plain.elapsed().as_secs_f64() * 1e3;
+    s.spec_stats.plain_steps += 1;
+    s.spec_stats.plain_ms += plain_ms;
+    s.decode_ms += plain_ms;
+
+    if s.mtp_drafter.is_some() {
+        let t_sync = Instant::now();
+        let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
+            MtpSessionDrafter::Gemma4(drafter) => s
+                .inner
+                .read_mtp_kv(pos_before, pos_before + 1, &mut s.mtp_kv_slots)
+                .and_then(|()| {
+                    drafter.push_kv_range(
+                        pos_before,
+                        pos_before + 1,
+                        &s.mtp_kv_slots.sliding_k,
+                        &s.mtp_kv_slots.sliding_v,
+                        &s.mtp_kv_slots.full_k,
+                        &s.mtp_kv_slots.full_v,
+                    )
+                }),
+            MtpSessionDrafter::Qwen35(_drafter) => {
+                if !qwen_step0_committed {
+                    s.qwen_pending_tokens.push(tok);
+                    s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
+                }
+                Ok(())
+            }
+        };
+        if let Err(e) = sync_res {
+            set_last_error(format!("MTP plain sync failed: {e}"));
+            return AegonStatus::ErrBackend;
+        }
+        let vh0 = s.inner.verify_hidden(0);
+        s.last_hidden.clear();
+        s.last_hidden.extend_from_slice(vh0);
+        let sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+        s.spec_stats.draft_ms += sync_ms;
+        s.decode_ms += sync_ms;
+
+        if let Some((drafted_k, draft_ms)) = post_draft_plain {
+            s.spec_policy
+                .record_draft_then_plain(drafted_k, draft_ms, plain_ms);
+        } else {
+            s.spec_policy.record_plain(plain_ms);
+        }
+    }
+
+    s.decode_tokens += 1;
+    s.last_token = Some(next);
+    s.drafter.on_normal_step();
+    s.drafter.push_token(next);
+    *out_next_token = next as i32;
     AegonStatus::Ok
 }
 
@@ -952,140 +2129,12 @@ pub unsafe extern "C" fn aegon_decode_step(
         return AegonStatus::ErrInvalidArg;
     }
     let s = unsafe { &mut *session };
-
-    // Fast path: emit an already GPU-verified speculative token from the queue!
-    if let Some(tok) = s.pending_tokens.pop_front() {
-        s.decode_tokens += 1;
-        unsafe { *out_next_token = tok as i32 };
-        return AegonStatus::Ok;
+    let mut next = 0i32;
+    let st = decode_step_inner(s, &mut next, usize::MAX);
+    if st == AegonStatus::Ok {
+        unsafe { *out_next_token = next };
     }
-
-    let tok = match s.last_token {
-        Some(t) => t,
-        None => {
-            set_last_error("aegon_decode_step called before prefill");
-            return AegonStatus::ErrInvalidArg;
-        }
-    };
-
-    // Deterministic adaptive speculative decode path (Qwen3.5 & Gemma 4 on Vulkan & Hexagon v75):
-    // Zero-overhead cooldown on open-ended prose, full 4-token verify speedup on RAG/code/grounded Q&A!
-    if s.speculative_enabled {
-        let room = match &s.inner {
-            SessionInner::Qwen35Vulkan(vs) => vs.max_ctx.saturating_sub(vs.pos + 1).min(3),
-            SessionInner::Gemma4Vulkan(gs) => {
-                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
-                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Qwen35Hexagon(qs) => {
-                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
-                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Qwen4MoeHexagon(qs) => {
-                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
-                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Qwen4MoeVulkan(qs) => {
-                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
-                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Gemma4Hexagon(gs) => {
-                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
-                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Gemma4Hybrid(hs) => hs.speculative_room(),
-            SessionInner::Qwen35Hybrid(hs) => hs.speculative_room(),
-            SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room(),
-            _ => 0,
-        };
-        if room >= 1 {
-            s.drafter.draft_adaptive(&mut s.draft_buf);
-            if s.draft_buf.len() > room {
-                s.draft_buf.truncate(room);
-            }
-            if !s.draft_buf.is_empty() {
-                let k = s.draft_buf.len();
-                s.verify_batch_buf.clear();
-                s.verify_batch_buf.push(tok);
-                s.verify_batch_buf.extend_from_slice(&s.draft_buf);
-
-                let t0 = Instant::now();
-                let fwd_res = match &mut s.inner {
-                    SessionInner::Qwen35Vulkan(vs) => vs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Gemma4Vulkan(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Qwen35Hexagon(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Qwen4MoeHexagon(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Qwen4MoeVulkan(qs) => qs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Gemma4Hexagon(gs) => gs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Gemma4Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Qwen35Hybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    SessionInner::Qwen4MoeHybrid(hs) => hs.forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf),
-                    _ => unreachable!(),
-                };
-                if let Err(e) = fwd_res {
-                    set_last_error(e);
-                    return AegonStatus::ErrContextFull;
-                }
-                let logit_refs: Vec<&[f32]> = s.verify_logits_buf[..k + 1]
-                    .iter()
-                    .map(|v| v.as_slice())
-                    .collect();
-                let mut outcome = verify_draft_with_sampler(&s.draft_buf, &logit_refs, &mut s.sampler);
-
-                // Stop cleanly if an EOS token appears inside the verified batch so post-EOS never commits
-                let eos_ids = s.inner.eos_token_ids();
-                if let Some(eos_idx) = outcome.emitted.iter().position(|t| eos_ids.contains(t)) {
-                    outcome.emitted.truncate(eos_idx + 1);
-                    outcome.accepted_drafts = outcome.accepted_drafts.min(eos_idx);
-                    outcome.keep_tokens = 1 + outcome.accepted_drafts;
-                }
-
-                let commit_res = match &mut s.inner {
-                    SessionInner::Qwen35Vulkan(vs) => vs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Gemma4Vulkan(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Qwen35Hexagon(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Qwen4MoeHexagon(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Qwen4MoeVulkan(qs) => qs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Gemma4Hexagon(gs) => gs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Gemma4Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Qwen35Hybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    SessionInner::Qwen4MoeHybrid(hs) => hs.commit_verify(s.verify_batch_buf.len(), outcome.keep_tokens),
-                    _ => unreachable!(),
-                };
-                if let Err(e) = commit_res {
-                    set_last_error(e);
-                    return AegonStatus::ErrBackend;
-                }
-                s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
-                s.drafter.record_verify_outcome(k, outcome.accepted_drafts);
-
-                let first = outcome.emitted[0];
-                let last_unfed = *outcome.emitted.last().unwrap();
-                s.drafter.extend_tokens(&outcome.emitted);
-                for &t in &outcome.emitted[1..] {
-                    s.pending_tokens.push_back(t);
-                }
-                s.last_token = Some(last_unfed);
-                s.decode_tokens += 1;
-                unsafe { *out_next_token = first as i32 };
-                return AegonStatus::Ok;
-            }
-        }
-    }
-
-    let t0 = Instant::now();
-    if let Err(e) = s.inner.forward_token(tok, true) {
-        set_last_error(e);
-        return AegonStatus::ErrContextFull;
-    }
-    let next = s.sampler.sample(s.inner.logits());
-    s.decode_tokens += 1;
-    s.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
-    s.last_token = Some(next);
-    s.drafter.on_normal_step();
-    s.drafter.push_token(next);
-    unsafe { *out_next_token = next as i32 };
-    AegonStatus::Ok
+    st
 }
 
 #[unsafe(no_mangle)]
@@ -1131,19 +2180,28 @@ pub unsafe extern "C" fn aegon_generate(
         if step + 1 == max_new_tokens {
             break;
         }
+        let remaining_calls = (max_new_tokens as usize - 1) - (step as usize);
         let mut next_i32 = 0i32;
-        let st = unsafe { aegon_decode_step(session, &mut next_i32) };
+        let st = decode_step_inner(s, &mut next_i32, remaining_calls);
         if st != AegonStatus::Ok {
             return st;
         }
         cur = next_i32 as u32;
     }
-    if s.drafter.total_drafted > 0 && std::env::var("AEGON_DEBUG_SPEC").is_ok() {
+    if (s.spec_stats.ngram_drafted > 0 || s.spec_stats.mtp_drafted > 0)
+        && std::env::var("AEGON_DEBUG_SPEC").is_ok()
+    {
         eprintln!(
-            "[aegon:spec] drafted={} accepted={} rate={:.1}%",
-            s.drafter.total_drafted,
-            s.drafter.total_accepted,
-            s.drafter.acceptance_rate() * 100.0
+            "[aegon:spec] ngram={}/{} ({} r) mtp={}/{} ({} r) plain={} draft_ms={:.1} verify_ms={:.1}",
+            s.spec_stats.ngram_accepted,
+            s.spec_stats.ngram_drafted,
+            s.spec_stats.ngram_rounds,
+            s.spec_stats.mtp_accepted,
+            s.spec_stats.mtp_drafted,
+            s.spec_stats.mtp_rounds,
+            s.spec_stats.plain_steps,
+            s.spec_stats.draft_ms,
+            s.spec_stats.verify_ms,
         );
     }
     AegonStatus::Ok
@@ -1189,6 +2247,289 @@ pub unsafe fn session_staged_hybrid_stats(session: *const AegonSession) -> Optio
     }
     let s = unsafe { &*session };
     s.inner.staged_hybrid_stats()
+}
+
+/// Rust-only test helper: configure forced K patterns and/or draft corruption on a session.
+pub unsafe fn session_set_spec_test_hooks(
+    session: *mut AegonSession,
+    hooks: Option<SpecTestHooks>,
+) {
+    if !session.is_null() {
+        let s = unsafe { &mut *session };
+        s.test_hooks = hooks;
+        s.test_step_idx = 0;
+    }
+}
+
+/// Rust-only test helper: override `speculative_enabled` on an existing session without mutating env.
+pub unsafe fn session_set_speculative_enabled(session: *mut AegonSession, enabled: bool) {
+    if !session.is_null() {
+        let s = unsafe { &mut *session };
+        s.speculative_enabled = enabled;
+    }
+}
+
+/// Rust-only test helper: current target token position of the session.
+pub unsafe fn session_pos(session: *const AegonSession) -> usize {
+    if session.is_null() {
+        return 0;
+    }
+    unsafe { &*session }.inner.pos()
+}
+
+/// Rust-only test helper: copy post-final-norm hidden state for `row`.
+pub unsafe fn session_verify_hidden(session: *const AegonSession, row: usize) -> Vec<f32> {
+    if session.is_null() {
+        return Vec::new();
+    }
+    unsafe { &*session }.inner.verify_hidden(row).to_vec()
+}
+
+/// Rust-only test helper: configure trailing prefill hidden window.
+pub unsafe fn session_set_prefill_hidden_window(session: *mut AegonSession, n: usize) {
+    if !session.is_null() {
+        unsafe { &mut *session }.inner.set_prefill_hidden_window(n);
+    }
+}
+
+/// Rust-only test helper: copy trailing prefill hidden window `(first_pos, flat_hiddens)`.
+pub unsafe fn session_prefill_hidden(session: *const AegonSession) -> (usize, Vec<f32>) {
+    if session.is_null() {
+        return (0, Vec::new());
+    }
+    let (fp, sl) = unsafe { &*session }.inner.prefill_hidden();
+    (fp, sl.to_vec())
+}
+
+/// Rust-only test helper: read Gemma 4 MTP KV slots `[from, to)` from the session.
+pub unsafe fn session_read_mtp_kv(
+    session: *mut AegonSession,
+    from: usize,
+    to: usize,
+    out: &mut MtpKvSlots,
+) -> Result<(), String> {
+    if session.is_null() {
+        return Err("null session".into());
+    }
+    unsafe { &mut *session }.inner.read_mtp_kv(from, to, out)
+}
+
+/// Rust-only test helper: wrap an existing `Gemma4VulkanSession` in an `AegonSession`
+/// (allows tests to reuse one loaded Vulkan model across Vulkan + Hybrid tests without
+/// exceeding driver VkInstance limits).
+pub fn session_create_vk_gemma4(
+    model_path: PathBuf,
+    vk: Gemma4VulkanSession,
+    num_threads: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    speculative_enabled: bool,
+) -> *mut AegonSession {
+    Box::into_raw(Box::new(AegonSession {
+        inner: SessionInner::Gemma4Vulkan(vk),
+        model_path,
+        num_threads,
+        sampler: Sampler::new(temperature, top_k, top_p, seed),
+        active_backend: AegonBackend::Vulkan,
+        prefill_tokens: 0,
+        prefill_ms: 0.0,
+        decode_tokens: 0,
+        decode_ms: 0.0,
+        vtcm_bytes: 0,
+        last_token: None,
+        last_hidden: Vec::new(),
+        speculative_enabled,
+        drafter: NgramDrafter::new(3),
+        mtp_drafter: None,
+        mtp_kv_slots: MtpKvSlots::default(),
+        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_hiddens: Vec::new(),
+        qwen_pending_tokens: Vec::new(),
+        qwen_pending_hiddens: Vec::new(),
+        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_stats: AegonSpecStats::default(),
+        pending_tokens: VecDeque::with_capacity(8),
+        draft_buf: Vec::with_capacity(4),
+        draft_conf_buf: Vec::with_capacity(4),
+        verify_batch_buf: Vec::with_capacity(4),
+        verify_logits_buf: Vec::new(),
+        verify_ids_buf: Vec::with_capacity(4),
+        test_hooks: None,
+        test_step_idx: 0,
+    }))
+}
+
+/// Rust-only test helper: wrap an existing `Qwen35VulkanSession` in an `AegonSession`.
+pub fn session_create_vk_qwen35(
+    model_path: PathBuf,
+    vk: Qwen35VulkanSession,
+    num_threads: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    speculative_enabled: bool,
+) -> *mut AegonSession {
+    Box::into_raw(Box::new(AegonSession {
+        inner: SessionInner::Qwen35Vulkan(vk),
+        model_path,
+        num_threads,
+        sampler: Sampler::new(temperature, top_k, top_p, seed),
+        active_backend: AegonBackend::Vulkan,
+        prefill_tokens: 0,
+        prefill_ms: 0.0,
+        decode_tokens: 0,
+        decode_ms: 0.0,
+        vtcm_bytes: 0,
+        last_token: None,
+        last_hidden: Vec::new(),
+        speculative_enabled,
+        drafter: NgramDrafter::new(3),
+        mtp_drafter: None,
+        mtp_kv_slots: MtpKvSlots::default(),
+        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_hiddens: Vec::new(),
+        qwen_pending_tokens: Vec::new(),
+        qwen_pending_hiddens: Vec::new(),
+        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_stats: AegonSpecStats::default(),
+        pending_tokens: VecDeque::with_capacity(8),
+        draft_buf: Vec::with_capacity(4),
+        draft_conf_buf: Vec::with_capacity(4),
+        verify_batch_buf: Vec::with_capacity(4),
+        verify_logits_buf: Vec::new(),
+        verify_ids_buf: Vec::with_capacity(4),
+        test_hooks: None,
+        test_step_idx: 0,
+    }))
+}
+
+/// Rust-only test helper: compare the session's live Gemma 4 MTP drafter state against a fresh drafter.
+pub unsafe fn session_gemma4_drafter_state_equals(
+    session: *const AegonSession,
+    fresh: &FastGemma4MtpDrafter,
+) -> bool {
+    if session.is_null() {
+        return false;
+    }
+    match &unsafe { &*session }.mtp_drafter {
+        Some(MtpSessionDrafter::Gemma4(d)) => d.state_equals(fresh),
+        _ => false,
+    }
+}
+
+/// Rust-only test helper: compare the session's live Qwen3.5 MTP drafter state against a fresh drafter.
+pub unsafe fn session_qwen35_drafter_state_equals(
+    session: *mut AegonSession,
+    fresh: &FastQwen35MtpDrafter,
+) -> bool {
+    if session.is_null() {
+        return false;
+    }
+    let s = unsafe { &mut *session };
+    if flush_qwen_pending(s).is_err() {
+        return false;
+    }
+    match &s.mtp_drafter {
+        Some(MtpSessionDrafter::Qwen35(d)) => d.state_equals(fresh),
+        _ => false,
+    }
+}
+
+/// Rust-only test helper: wrap a GPU-visible `HybridSession<Gemma4VulkanSession, Gemma4VulkanSession>`
+/// in an `AegonSession` so host tests exercise the full `aegon_prefill`/`aegon_decode_step`/MTP pipeline
+/// through `HybridSession` without Hexagon hardware.
+pub fn session_create_hybrid_vk_gemma4(
+    model_path: PathBuf,
+    hybrid: HybridSession<Gemma4VulkanSession, Gemma4VulkanSession>,
+    num_threads: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    speculative_enabled: bool,
+) -> *mut AegonSession {
+    Box::into_raw(Box::new(AegonSession {
+        inner: SessionInner::Gemma4HybridVk(hybrid),
+        model_path,
+        num_threads,
+        sampler: Sampler::new(temperature, top_k, top_p, seed),
+        active_backend: AegonBackend::Hybrid,
+        prefill_tokens: 0,
+        prefill_ms: 0.0,
+        decode_tokens: 0,
+        decode_ms: 0.0,
+        vtcm_bytes: 0,
+        last_token: None,
+        last_hidden: Vec::new(),
+        speculative_enabled,
+        drafter: NgramDrafter::new(3),
+        mtp_drafter: None,
+        mtp_kv_slots: MtpKvSlots::default(),
+        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_hiddens: Vec::new(),
+        qwen_pending_tokens: Vec::new(),
+        qwen_pending_hiddens: Vec::new(),
+        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_stats: AegonSpecStats::default(),
+        pending_tokens: VecDeque::with_capacity(8),
+        draft_buf: Vec::with_capacity(4),
+        draft_conf_buf: Vec::with_capacity(4),
+        verify_batch_buf: Vec::with_capacity(4),
+        verify_logits_buf: Vec::new(),
+        verify_ids_buf: Vec::with_capacity(4),
+        test_hooks: None,
+        test_step_idx: 0,
+    }))
+}
+
+/// Rust-only test helper: wrap a GPU-visible `HybridSession<Qwen35VulkanSession, Qwen35VulkanSession>`
+/// in an `AegonSession` so host tests exercise the full `aegon_prefill`/`aegon_decode_step`/MTP pipeline
+/// through `HybridSession` without Hexagon hardware.
+pub fn session_create_hybrid_vk_qwen35(
+    model_path: PathBuf,
+    hybrid: HybridSession<Qwen35VulkanSession, Qwen35VulkanSession>,
+    num_threads: usize,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
+    seed: u64,
+    speculative_enabled: bool,
+) -> *mut AegonSession {
+    Box::into_raw(Box::new(AegonSession {
+        inner: SessionInner::Qwen35HybridVk(hybrid),
+        model_path,
+        num_threads,
+        sampler: Sampler::new(temperature, top_k, top_p, seed),
+        active_backend: AegonBackend::Hybrid,
+        prefill_tokens: 0,
+        prefill_ms: 0.0,
+        decode_tokens: 0,
+        decode_ms: 0.0,
+        vtcm_bytes: 0,
+        last_token: None,
+        last_hidden: Vec::new(),
+        speculative_enabled,
+        drafter: NgramDrafter::new(3),
+        mtp_drafter: None,
+        mtp_kv_slots: MtpKvSlots::default(),
+        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_hiddens: Vec::new(),
+        qwen_pending_tokens: Vec::new(),
+        qwen_pending_hiddens: Vec::new(),
+        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_stats: AegonSpecStats::default(),
+        pending_tokens: VecDeque::with_capacity(8),
+        draft_buf: Vec::with_capacity(4),
+        draft_conf_buf: Vec::with_capacity(4),
+        verify_batch_buf: Vec::with_capacity(4),
+        verify_logits_buf: Vec::new(),
+        verify_ids_buf: Vec::with_capacity(4),
+        test_hooks: None,
+        test_step_idx: 0,
+    }))
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use aegon_core::config::{Gemma4Config, LayerType};
 use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState, f32_to_f16_fast,
 };
-use aegon_core::mtp::KvCacheView;
+use aegon_core::mtp::{KvCacheView, MtpKvSlots};
 use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -32,8 +32,43 @@ fn prep_act_rot(
     }
 }
 
+#[inline]
+fn prep_act_rot_batch(
+    src: &[f32],
+    b: usize,
+    n: usize,
+    had_log2: u32,
+    rot_buf: &mut [f32],
+    act_q: &mut [i8],
+    act_sc: &mut [f32],
+    act_sum: &mut [i32],
+) {
+    let ng = n / 32;
+    for t in 0..b {
+        let s = &src[t * n..(t + 1) * n];
+        if had_log2 > 0 {
+            let r = &mut rot_buf[t * n..(t + 1) * n];
+            r.copy_from_slice(s);
+            fwht_inplace(r, had_log2);
+            quantize_act_q8_g32(
+                r,
+                &mut act_q[t * n..(t + 1) * n],
+                &mut act_sc[t * ng..(t + 1) * ng],
+                &mut act_sum[t * ng..(t + 1) * ng],
+            );
+        } else {
+            quantize_act_q8_g32(
+                s,
+                &mut act_q[t * n..(t + 1) * n],
+                &mut act_sc[t * ng..(t + 1) * ng],
+                &mut act_sum[t * ng..(t + 1) * ng],
+            );
+        }
+    }
+}
+
 use crate::kernels::{
-    apply_rope_head, gelu_pytorch_tanh, gemv_view_pool, rmsnorm, rmsnorm_noscale,
+    apply_rope_head, gelu_pytorch_tanh, gemm_view_pool, gemv_view_pool, rmsnorm, rmsnorm_noscale,
 };
 use crate::pool::CpuPool;
 
@@ -275,6 +310,86 @@ impl LayerKvCache {
     }
 }
 
+const GEMMA4_CPU_VERIFY_MAX_B: usize = 4;
+
+/// Lazily allocated scratch buffers for batched speculative verification (`B = 2..=4`).
+struct Gemma4VerifyScratch {
+    h: Vec<f32>,
+    norm: Vec<f32>,
+    ple_all: Vec<f32>,
+    ple_tok: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    o: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    down: Vec<f32>,
+    ple_gate: Vec<f32>,
+    ple_proj: Vec<f32>,
+    rot: Vec<f32>,
+    act_q: Vec<i8>,
+    act_sc: Vec<f32>,
+    act_sum: Vec<i32>,
+    logits: Vec<f32>,
+    /// Per non-shared layer backup of overwritten sliding-window KV slots for `t = 1..B`.
+    /// Empty for full-attention layers. For sliding layers: `[(k_slot, v_slot); GEMMA4_CPU_VERIFY_MAX_B - 1]`.
+    kv_backup_k: Vec<Vec<f32>>,
+    kv_backup_v: Vec<Vec<f32>>,
+}
+
+impl Gemma4VerifyScratch {
+    fn new(cfg: &Gemma4Config, kv_caches: &[LayerKvCache]) -> Self {
+        let bmax = GEMMA4_CPU_VERIFY_MAX_B;
+        let hs = cfg.hidden_size;
+        let max_hd = cfg.head_dim.max(cfg.global_head_dim);
+        let max_inter = cfg.max_intermediate_size();
+        let max_q = cfg.num_attention_heads * max_hd;
+        let max_kv = cfg.num_key_value_heads * max_hd;
+        let max_k = hs.max(max_inter).max(max_q);
+        let ple_total = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+        let ple_dim = cfg.hidden_size_per_layer_input.max(1);
+
+        let mut kv_backup_k = Vec::with_capacity(kv_caches.len());
+        let mut kv_backup_v = Vec::with_capacity(kv_caches.len());
+        for kv in kv_caches {
+            if kv.is_sliding {
+                let sz = (bmax - 1) * kv.n_kv_heads * kv.head_dim;
+                kv_backup_k.push(vec![0.0f32; sz]);
+                kv_backup_v.push(vec![0.0f32; sz]);
+            } else {
+                kv_backup_k.push(Vec::new());
+                kv_backup_v.push(Vec::new());
+            }
+        }
+
+        Self {
+            h: vec![0.0f32; bmax * hs],
+            norm: vec![0.0f32; bmax * hs],
+            ple_all: vec![0.0f32; bmax * ple_total],
+            ple_tok: vec![0.0f32; bmax * ple_total],
+            q: vec![0.0f32; bmax * max_q],
+            k: vec![0.0f32; bmax * max_kv],
+            v: vec![0.0f32; bmax * max_kv],
+            attn_out: vec![0.0f32; bmax * max_q],
+            o: vec![0.0f32; bmax * hs],
+            gate: vec![0.0f32; bmax * max_inter],
+            up: vec![0.0f32; bmax * max_inter],
+            down: vec![0.0f32; bmax * hs],
+            ple_gate: vec![0.0f32; bmax * ple_dim],
+            ple_proj: vec![0.0f32; bmax * hs],
+            rot: vec![0.0f32; bmax * max_k],
+            act_q: vec![0i8; bmax * max_k],
+            act_sc: vec![0.0f32; bmax * (max_k / 32)],
+            act_sum: vec![0i32; bmax * (max_k / 32)],
+            logits: vec![0.0f32; bmax * cfg.vocab_size],
+            kv_backup_k,
+            kv_backup_v,
+        }
+    }
+}
+
 pub struct Gemma4CpuSession {
     pub model: Arc<Gemma4CpuModel>,
     pub max_ctx: usize,
@@ -308,6 +423,11 @@ pub struct Gemma4CpuSession {
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
     act_sum: Vec<i32>,
+    verify_hidden_buf: Vec<f32>,
+    verify_hidden_rows: usize,
+    verify_start_pos: usize,
+    verify_last_batch_len: usize,
+    verify_scratch: Option<Box<Gemma4VerifyScratch>>,
     pub logits: Vec<f32>,
 }
 
@@ -371,6 +491,11 @@ impl Gemma4CpuSession {
             act_q: vec![0i8; max_k],
             act_sc: vec![0.0f32; max_k / 32],
             act_sum: vec![0i32; max_k / 32],
+            verify_hidden_buf: vec![0.0f32; GEMMA4_CPU_VERIFY_MAX_B * cfg.hidden_size],
+            verify_hidden_rows: 0,
+            verify_start_pos: 0,
+            verify_last_batch_len: 0,
+            verify_scratch: None,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         }
@@ -378,6 +503,91 @@ impl Gemma4CpuSession {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        self.verify_hidden_rows = 0;
+        self.verify_last_batch_len = 0;
+    }
+
+    /// Post-`final_norm` hidden state for row `row` of the last `forward_verify_batch`, or
+    /// `row == 0` after `forward_token(_, true)` / `prefill_tokens`.
+    pub fn verify_hidden(&self, row: usize) -> &[f32] {
+        let hs = self.model.cfg.hidden_size;
+        assert!(
+            row < self.verify_hidden_rows,
+            "Gemma4CpuSession::verify_hidden row {row} out of range (last step had {} rows)",
+            self.verify_hidden_rows
+        );
+        &self.verify_hidden_buf[row * hs..(row + 1) * hs]
+    }
+
+    /// Read K and V of the last non-shared sliding layer and last non-shared full layer for
+    /// positions `[from, to)`, laid out as f32 `[slot, kv_heads, head_dim]`.
+    pub fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        if from > to {
+            return Err(format!("read_mtp_kv: invalid range [{from}, {to})"));
+        }
+        if to > self.pos {
+            return Err(format!(
+                "read_mtp_kv: end position {to} exceeds current session pos {}",
+                self.pos
+            ));
+        }
+        if from == to {
+            out.sliding_k.clear();
+            out.sliding_v.clear();
+            out.full_k.clear();
+            out.full_v.clear();
+            return Ok(());
+        }
+        let sl_idx = self
+            .model
+            .last_sliding_kv_layer()
+            .ok_or("read_mtp_kv: target Gemma 4 model has no non-shared sliding KV layer")?;
+        let fl_idx = self
+            .model
+            .last_full_kv_layer()
+            .ok_or("read_mtp_kv: target Gemma 4 model has no non-shared full KV layer")?;
+        let sl = &self.kv_caches[sl_idx];
+        let fl = &self.kv_caches[fl_idx];
+        let eff_win = self.model.cfg.sliding_window.min(sl.capacity);
+        if self.pos > eff_win && from < self.pos - eff_win {
+            return Err(format!(
+                "read_mtp_kv: position {from} evicted from sliding window (pos={}, sliding_window={}, cap={})",
+                self.pos, self.model.cfg.sliding_window, sl.capacity
+            ));
+        }
+        let n_slots = to - from;
+        let sl_stride = sl.n_kv_heads * sl.head_dim;
+        let fl_stride = fl.n_kv_heads * fl.head_dim;
+        out.sliding_k.resize(n_slots * sl_stride, 0.0);
+        out.sliding_v.resize(n_slots * sl_stride, 0.0);
+        out.full_k.resize(n_slots * fl_stride, 0.0);
+        out.full_v.resize(n_slots * fl_stride, 0.0);
+        for (i, abs_p) in (from..to).enumerate() {
+            let s_slot = if sl.is_sliding { abs_p % sl.capacity } else { abs_p };
+            let f_slot = if fl.is_sliding { abs_p % fl.capacity } else { abs_p };
+            out.sliding_k[i * sl_stride..(i + 1) * sl_stride]
+                .copy_from_slice(&sl.k[s_slot * sl_stride..(s_slot + 1) * sl_stride]);
+            out.sliding_v[i * sl_stride..(i + 1) * sl_stride]
+                .copy_from_slice(&sl.v[s_slot * sl_stride..(s_slot + 1) * sl_stride]);
+            out.full_k[i * fl_stride..(i + 1) * fl_stride]
+                .copy_from_slice(&fl.k[f_slot * fl_stride..(f_slot + 1) * fl_stride]);
+            out.full_v[i * fl_stride..(i + 1) * fl_stride]
+                .copy_from_slice(&fl.v[f_slot * fl_stride..(f_slot + 1) * fl_stride]);
+        }
+        Ok(())
+    }
+
+    pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
+        for (i, &tok) in tokens.iter().enumerate() {
+            self.forward_token(tok, i + 1 == tokens.len())?;
+        }
+        Ok(())
+    }
+
+    pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        batch_len >= 1
+            && batch_len <= GEMMA4_CPU_VERIFY_MAX_B
+            && self.pos + batch_len <= self.max_ctx
     }
 
     /// Roll back the session position to `new_pos` (must be `<= self.pos`).
@@ -833,6 +1043,8 @@ impl Gemma4CpuSession {
         // 5. Final RMSNorm + tied LM head + logit softcapping
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
+            self.verify_hidden_buf[..hs].copy_from_slice(&self.norm_buf);
+            self.verify_hidden_rows = 1;
             quantize_act_q8_g32(
                 &self.norm_buf,
                 &mut self.act_q[..hs],
@@ -856,9 +1068,641 @@ impl Gemma4CpuSession {
                     *v = cap * (*v * inv_cap).tanh();
                 }
             }
+        } else {
+            self.verify_hidden_rows = 0;
         }
 
         self.pos += 1;
+        Ok(())
+    }
+
+    /// Batched speculative verification for `B = 1..=4` tokens, reading each weight matrix once
+    /// across all `B` tokens and producing bit-for-bit identical logits, hidden states, and KV
+    /// cache to sequential `forward_token` calls.
+    pub fn forward_verify_batch(
+        &mut self,
+        tokens: &[u32],
+        out_logits: &mut Vec<Vec<f32>>,
+    ) -> Result<(), String> {
+        let b = tokens.len();
+        if b == 0 || b > GEMMA4_CPU_VERIFY_MAX_B {
+            return Err(format!(
+                "Gemma4CpuSession::forward_verify_batch: invalid batch len {b}"
+            ));
+        }
+        let start_pos = self.pos;
+        if start_pos + b > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let vocab = self.model.cfg.vocab_size;
+        if out_logits.len() < b {
+            out_logits.resize_with(b, || vec![0.0f32; vocab]);
+        }
+        for row in &mut out_logits[..b] {
+            if row.len() != vocab {
+                row.resize(vocab, 0.0);
+            }
+        }
+        if b == 1 {
+            self.forward_token(tokens[0], true)?;
+            out_logits[0].copy_from_slice(&self.logits);
+            self.verify_start_pos = start_pos;
+            self.verify_last_batch_len = 1;
+            return Ok(());
+        }
+
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        let ple_total = cfg.num_hidden_layers * ple_dim;
+
+        let mut scratch = self
+            .verify_scratch
+            .take()
+            .unwrap_or_else(|| Box::new(Gemma4VerifyScratch::new(cfg, &self.kv_caches)));
+
+        let res = (|| -> Result<(), String> {
+            // 1. Token embeddings * sqrt(hidden_size)
+            let embed_scale = (hs as f32).sqrt();
+            for (t, &tok) in tokens.iter().enumerate() {
+                let ht = &mut scratch.h[t * hs..(t + 1) * hs];
+                model.weights.lookup_row_f32("embed", tok as usize, ht)?;
+                for v in ht.iter_mut() {
+                    *v *= embed_scale;
+                }
+            }
+
+            // 2. Per-Layer Embeddings (PLE)
+            if ple_dim > 0 {
+                let tok_scale = (ple_dim as f32).sqrt();
+                for (t, &tok) in tokens.iter().enumerate() {
+                    let pt = &mut scratch.ple_tok[t * ple_total..(t + 1) * ple_total];
+                    model.weights.lookup_row_f32("ple", tok as usize, pt)?;
+                    for v in pt.iter_mut() {
+                        *v *= tok_scale;
+                    }
+                }
+                prep_act_rot_batch(
+                    &scratch.h[..b * hs],
+                    b,
+                    hs,
+                    model.ple_model_proj_had,
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                );
+                let ple_mp_x = if model.ple_model_proj_had > 0 {
+                    &scratch.rot[..b * hs]
+                } else {
+                    &scratch.h[..b * hs]
+                };
+                let ple_mp_view = model.weights.matrix("ple_model_proj")?;
+                gemm_view_pool(
+                    &self.pool,
+                    ple_mp_view,
+                    b,
+                    ple_mp_x,
+                    &scratch.act_q[..b * hs],
+                    &scratch.act_sc[..b * (hs / 32)],
+                    &scratch.act_sum[..b * (hs / 32)],
+                    &mut scratch.ple_all[..b * ple_total],
+                );
+                let mp_scale = (hs as f32).powf(-0.5);
+                let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+                let mut tmp_norm = vec![0.0f32; ple_dim];
+                for t in 0..b {
+                    let base = t * ple_total;
+                    for l in 0..cfg.num_hidden_layers {
+                        let sl = &mut scratch.ple_all[base + l * ple_dim..base + (l + 1) * ple_dim];
+                        for v in sl.iter_mut() {
+                            *v *= mp_scale;
+                        }
+                        rmsnorm(sl, &model.ple_proj_norm, cfg.rms_norm_eps, &mut tmp_norm);
+                        let tok_s = &scratch.ple_tok[base + l * ple_dim..base + (l + 1) * ple_dim];
+                        for i in 0..ple_dim {
+                            sl[i] = (tmp_norm[i] + tok_s[i]) * inv_sqrt2;
+                        }
+                    }
+                }
+            }
+
+            // 3. Precompute RoPE cos/sin for positions start_pos..start_pos + b
+            let half_s = cfg.head_dim / 2;
+            let half_f = cfg.global_head_dim / 2;
+            let mut cos_s_b = vec![0.0f32; b * half_s];
+            let mut sin_s_b = vec![0.0f32; b * half_s];
+            let mut cos_f_b = vec![0.0f32; b * half_f];
+            let mut sin_f_b = vec![0.0f32; b * half_f];
+            for t in 0..b {
+                let pos_f = (start_pos + t) as f32;
+                for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
+                    let ang = pos_f * inv_f;
+                    cos_s_b[t * half_s + i] = ang.cos();
+                    sin_s_b[t * half_s + i] = ang.sin();
+                }
+                for (i, &inv_f) in model.inv_freq_full.iter().enumerate() {
+                    let ang = pos_f * inv_f;
+                    cos_f_b[t * half_f + i] = ang.cos();
+                    sin_f_b[t * half_f + i] = ang.sin();
+                }
+            }
+
+            let max_hd = cfg.head_dim.max(cfg.global_head_dim);
+            let mut head_tmp = vec![0.0f32; max_hd];
+
+            // 4. Transformer layers
+            for l in 0..cfg.num_hidden_layers {
+                let lw = &model.layers[l];
+                let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
+                let hd = cfg.layer_head_dim(l);
+                let n_heads = cfg.num_attention_heads;
+                let n_kv = cfg.num_key_value_heads;
+                let q_dim = n_heads * hd;
+                let kv_dim = n_kv * hd;
+                let shared = cfg.is_kv_shared(l);
+                let kv_idx = cfg.kv_cache_layer(l);
+
+                for t in 0..b {
+                    rmsnorm(
+                        &scratch.h[t * hs..(t + 1) * hs],
+                        &lw.in_norm,
+                        cfg.rms_norm_eps,
+                        &mut scratch.norm[t * hs..(t + 1) * hs],
+                    );
+                }
+                prep_act_rot_batch(
+                    &scratch.norm[..b * hs],
+                    b,
+                    hs,
+                    lw.qkv_had,
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                );
+                let qkv_x = if lw.qkv_had > 0 {
+                    &scratch.rot[..b * hs]
+                } else {
+                    &scratch.norm[..b * hs]
+                };
+
+                let q_view = model.weights.matrix(&lw.q_name)?;
+                gemm_view_pool(
+                    &self.pool,
+                    q_view,
+                    b,
+                    qkv_x,
+                    &scratch.act_q[..b * hs],
+                    &scratch.act_sc[..b * (hs / 32)],
+                    &scratch.act_sum[..b * (hs / 32)],
+                    &mut scratch.q[..b * q_dim],
+                );
+                if !shared {
+                    let k_view = model.weights.matrix(lw.k_name.as_ref().unwrap())?;
+                    let v_view = model.weights.matrix(lw.v_name.as_ref().unwrap())?;
+                    gemm_view_pool(
+                        &self.pool,
+                        k_view,
+                        b,
+                        qkv_x,
+                        &scratch.act_q[..b * hs],
+                        &scratch.act_sc[..b * (hs / 32)],
+                        &scratch.act_sum[..b * (hs / 32)],
+                        &mut scratch.k[..b * kv_dim],
+                    );
+                    gemm_view_pool(
+                        &self.pool,
+                        v_view,
+                        b,
+                        qkv_x,
+                        &scratch.act_q[..b * hs],
+                        &scratch.act_sc[..b * (hs / 32)],
+                        &scratch.act_sum[..b * (hs / 32)],
+                        &mut scratch.v[..b * kv_dim],
+                    );
+                }
+
+                // Per-token Q/K norm + RoPE + KV write (with sliding backup) + causal GQA
+                let gqa_group = n_heads / n_kv;
+                let kv_stride = n_kv * hd;
+                for t in 0..b {
+                    let pos = start_pos + t;
+                    let (cos, sin) = if is_sliding {
+                        (
+                            &cos_s_b[t * half_s..t * half_s + hd / 2],
+                            &sin_s_b[t * half_s..t * half_s + hd / 2],
+                        )
+                    } else {
+                        (
+                            &cos_f_b[t * half_f..t * half_f + hd / 2],
+                            &sin_f_b[t * half_f..t * half_f + hd / 2],
+                        )
+                    };
+                    for head in 0..n_heads {
+                        let sl = &mut scratch.q[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
+                        rmsnorm(sl, &lw.q_norm, cfg.rms_norm_eps, &mut head_tmp[..hd]);
+                        apply_rope_head(&mut head_tmp[..hd], cos, sin);
+                        sl.copy_from_slice(&head_tmp[..hd]);
+                    }
+                    if !shared {
+                        let k_norm = lw.k_norm.as_ref().unwrap();
+                        for head in 0..n_kv {
+                            let ksl = &mut scratch.k[t * kv_dim + head * hd..t * kv_dim + (head + 1) * hd];
+                            rmsnorm(ksl, k_norm, cfg.rms_norm_eps, &mut head_tmp[..hd]);
+                            apply_rope_head(&mut head_tmp[..hd], cos, sin);
+                            ksl.copy_from_slice(&head_tmp[..hd]);
+
+                            let vsl = &mut scratch.v[t * kv_dim + head * hd..t * kv_dim + (head + 1) * hd];
+                            rmsnorm_noscale(vsl, cfg.rms_norm_eps, &mut head_tmp[..hd]);
+                            vsl.copy_from_slice(&head_tmp[..hd]);
+                        }
+                        let kv_cache = &mut self.kv_caches[kv_idx];
+                        if kv_cache.is_sliding && t > 0 && pos >= kv_cache.capacity {
+                            let slot = pos % kv_cache.capacity;
+                            let off = slot * kv_stride;
+                            let b_off = (t - 1) * kv_stride;
+                            scratch.kv_backup_k[kv_idx][b_off..b_off + kv_stride]
+                                .copy_from_slice(&kv_cache.k[off..off + kv_stride]);
+                            scratch.kv_backup_v[kv_idx][b_off..b_off + kv_stride]
+                                .copy_from_slice(&kv_cache.v[off..off + kv_stride]);
+                        }
+                        kv_cache.write_pos(
+                            pos,
+                            &scratch.k[t * kv_dim..(t + 1) * kv_dim],
+                            &scratch.v[t * kv_dim..(t + 1) * kv_dim],
+                        );
+                    }
+
+                    let kv_cache = &self.kv_caches[kv_idx];
+                    let cap = kv_cache.capacity;
+                    let written_count = if shared { b } else { t + 1 };
+                    let last_written = start_pos + written_count - 1;
+                    let win_start = if is_sliding && pos + 1 > cap {
+                        pos + 1 - cap
+                    } else {
+                        0
+                    };
+                    let seq_len = pos + 1 - win_start;
+
+                    for head in 0..n_heads {
+                        let kvh = head / gqa_group;
+                        let qh = &scratch.q[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
+                        let mut max_s = f32::NEG_INFINITY;
+                        for s_i in 0..seq_len {
+                            let abs_p = win_start + s_i;
+                            let kh = if kv_cache.is_sliding && abs_p + cap <= last_written {
+                                let t_ov = abs_p + cap - start_pos;
+                                let b_off = (t_ov - 1) * kv_stride + kvh * hd;
+                                &scratch.kv_backup_k[kv_idx][b_off..b_off + hd]
+                            } else {
+                                let slot = if kv_cache.is_sliding { abs_p % cap } else { abs_p };
+                                &kv_cache.k[slot * kv_stride + kvh * hd..slot * kv_stride + (kvh + 1) * hd]
+                            };
+                            let mut dot = 0.0f32;
+                            for d in 0..hd {
+                                dot += qh[d] * kh[d];
+                            }
+                            self.scores_buf[s_i] = dot;
+                            if dot > max_s {
+                                max_s = dot;
+                            }
+                        }
+                        let mut sum_exp = 0.0f32;
+                        for s_i in 0..seq_len {
+                            let e = (self.scores_buf[s_i] - max_s).exp();
+                            self.scores_buf[s_i] = e;
+                            sum_exp += e;
+                        }
+                        let inv_sum = 1.0 / sum_exp;
+                        let out_h = &mut scratch.attn_out[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
+                        out_h.fill(0.0);
+                        for s_i in 0..seq_len {
+                            let w = self.scores_buf[s_i] * inv_sum;
+                            let abs_p = win_start + s_i;
+                            let vh = if kv_cache.is_sliding && abs_p + cap <= last_written {
+                                let t_ov = abs_p + cap - start_pos;
+                                let b_off = (t_ov - 1) * kv_stride + kvh * hd;
+                                &scratch.kv_backup_v[kv_idx][b_off..b_off + hd]
+                            } else {
+                                let slot = if kv_cache.is_sliding { abs_p % cap } else { abs_p };
+                                &kv_cache.v[slot * kv_stride + kvh * hd..slot * kv_stride + (kvh + 1) * hd]
+                            };
+                            for d in 0..hd {
+                                out_h[d] += w * vh[d];
+                            }
+                        }
+                    }
+                }
+
+                // O projection + post_attention_layernorm + residual
+                prep_act_rot_batch(
+                    &scratch.attn_out[..b * q_dim],
+                    b,
+                    q_dim,
+                    lw.o_had,
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                );
+                let o_x = if lw.o_had > 0 {
+                    &scratch.rot[..b * q_dim]
+                } else {
+                    &scratch.attn_out[..b * q_dim]
+                };
+                let o_view = model.weights.matrix(&lw.o_name)?;
+                gemm_view_pool(
+                    &self.pool,
+                    o_view,
+                    b,
+                    o_x,
+                    &scratch.act_q[..b * q_dim],
+                    &scratch.act_sc[..b * (q_dim / 32)],
+                    &scratch.act_sum[..b * (q_dim / 32)],
+                    &mut scratch.o[..b * hs],
+                );
+                for t in 0..b {
+                    rmsnorm(
+                        &scratch.o[t * hs..(t + 1) * hs],
+                        &lw.post_attn_norm,
+                        cfg.rms_norm_eps,
+                        &mut scratch.norm[t * hs..(t + 1) * hs],
+                    );
+                    for i in 0..hs {
+                        scratch.h[t * hs + i] += scratch.norm[t * hs + i];
+                    }
+                }
+
+                // MLP (GeGLU)
+                for t in 0..b {
+                    rmsnorm(
+                        &scratch.h[t * hs..(t + 1) * hs],
+                        &lw.pre_ffn_norm,
+                        cfg.rms_norm_eps,
+                        &mut scratch.norm[t * hs..(t + 1) * hs],
+                    );
+                }
+                prep_act_rot_batch(
+                    &scratch.norm[..b * hs],
+                    b,
+                    hs,
+                    lw.gate_up_had,
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                );
+                let mlp_in_x = if lw.gate_up_had > 0 {
+                    &scratch.rot[..b * hs]
+                } else {
+                    &scratch.norm[..b * hs]
+                };
+                let inter = cfg.layer_intermediate_size(l);
+                let gate_view = model.weights.matrix(&lw.gate_name)?;
+                let up_view = model.weights.matrix(&lw.up_name)?;
+                gemm_view_pool(
+                    &self.pool,
+                    gate_view,
+                    b,
+                    mlp_in_x,
+                    &scratch.act_q[..b * hs],
+                    &scratch.act_sc[..b * (hs / 32)],
+                    &scratch.act_sum[..b * (hs / 32)],
+                    &mut scratch.gate[..b * inter],
+                );
+                gemm_view_pool(
+                    &self.pool,
+                    up_view,
+                    b,
+                    mlp_in_x,
+                    &scratch.act_q[..b * hs],
+                    &scratch.act_sc[..b * (hs / 32)],
+                    &scratch.act_sum[..b * (hs / 32)],
+                    &mut scratch.up[..b * inter],
+                );
+                for i in 0..b * inter {
+                    scratch.gate[i] = gelu_pytorch_tanh(scratch.gate[i]) * scratch.up[i];
+                }
+                prep_act_rot_batch(
+                    &scratch.gate[..b * inter],
+                    b,
+                    inter,
+                    lw.down_had,
+                    &mut scratch.rot,
+                    &mut scratch.act_q,
+                    &mut scratch.act_sc,
+                    &mut scratch.act_sum,
+                );
+                let down_x = if lw.down_had > 0 {
+                    &scratch.rot[..b * inter]
+                } else {
+                    &scratch.gate[..b * inter]
+                };
+                let down_view = model.weights.matrix(&lw.down_name)?;
+                gemm_view_pool(
+                    &self.pool,
+                    down_view,
+                    b,
+                    down_x,
+                    &scratch.act_q[..b * inter],
+                    &scratch.act_sc[..b * (inter / 32)],
+                    &scratch.act_sum[..b * (inter / 32)],
+                    &mut scratch.down[..b * hs],
+                );
+                for t in 0..b {
+                    rmsnorm(
+                        &scratch.down[t * hs..(t + 1) * hs],
+                        &lw.post_ffn_norm,
+                        cfg.rms_norm_eps,
+                        &mut scratch.norm[t * hs..(t + 1) * hs],
+                    );
+                    for i in 0..hs {
+                        scratch.h[t * hs + i] += scratch.norm[t * hs + i];
+                    }
+                }
+
+                // PLE residual injection
+                if ple_dim > 0 {
+                    prep_act_rot_batch(
+                        &scratch.h[..b * hs],
+                        b,
+                        hs,
+                        lw.ple_gate_had,
+                        &mut scratch.rot,
+                        &mut scratch.act_q,
+                        &mut scratch.act_sc,
+                        &mut scratch.act_sum,
+                    );
+                    let pg_x = if lw.ple_gate_had > 0 {
+                        &scratch.rot[..b * hs]
+                    } else {
+                        &scratch.h[..b * hs]
+                    };
+                    let pg_view = model.weights.matrix(&lw.ple_gate_name)?;
+                    gemm_view_pool(
+                        &self.pool,
+                        pg_view,
+                        b,
+                        pg_x,
+                        &scratch.act_q[..b * hs],
+                        &scratch.act_sc[..b * (hs / 32)],
+                        &scratch.act_sum[..b * (hs / 32)],
+                        &mut scratch.ple_gate[..b * ple_dim],
+                    );
+                    for t in 0..b {
+                        let ple_l = &scratch.ple_all[t * ple_total + l * ple_dim..t * ple_total + (l + 1) * ple_dim];
+                        let pg_t = &mut scratch.ple_gate[t * ple_dim..(t + 1) * ple_dim];
+                        for i in 0..ple_dim {
+                            pg_t[i] = gelu_pytorch_tanh(pg_t[i]) * ple_l[i];
+                        }
+                    }
+                    prep_act_rot_batch(
+                        &scratch.ple_gate[..b * ple_dim],
+                        b,
+                        ple_dim,
+                        lw.ple_proj_had,
+                        &mut scratch.rot,
+                        &mut scratch.act_q,
+                        &mut scratch.act_sc,
+                        &mut scratch.act_sum,
+                    );
+                    let pp_x = if lw.ple_proj_had > 0 {
+                        &scratch.rot[..b * ple_dim]
+                    } else {
+                        &scratch.ple_gate[..b * ple_dim]
+                    };
+                    let pp_view = model.weights.matrix(&lw.ple_proj_name)?;
+                    gemm_view_pool(
+                        &self.pool,
+                        pp_view,
+                        b,
+                        pp_x,
+                        &scratch.act_q[..b * ple_dim],
+                        &scratch.act_sc[..b * (ple_dim / 32)],
+                        &scratch.act_sum[..b * (ple_dim / 32)],
+                        &mut scratch.ple_proj[..b * hs],
+                    );
+                    for t in 0..b {
+                        rmsnorm(
+                            &scratch.ple_proj[t * hs..(t + 1) * hs],
+                            &lw.post_ple_norm,
+                            cfg.rms_norm_eps,
+                            &mut scratch.norm[t * hs..(t + 1) * hs],
+                        );
+                        for i in 0..hs {
+                            scratch.h[t * hs + i] += scratch.norm[t * hs + i];
+                        }
+                    }
+                }
+
+                // Layer scalar
+                if lw.scalar != 1.0 {
+                    for v in &mut scratch.h[..b * hs] {
+                        *v *= lw.scalar;
+                    }
+                }
+            }
+
+            // 5. Final RMSNorm + tied LM head + logit softcapping
+            for t in 0..b {
+                rmsnorm(
+                    &scratch.h[t * hs..(t + 1) * hs],
+                    &model.final_norm,
+                    cfg.rms_norm_eps,
+                    &mut scratch.norm[t * hs..(t + 1) * hs],
+                );
+            }
+            self.verify_hidden_buf[..b * hs].copy_from_slice(&scratch.norm[..b * hs]);
+            self.verify_hidden_rows = b;
+            self.norm_buf.copy_from_slice(&scratch.norm[(b - 1) * hs..b * hs]);
+            self.h.copy_from_slice(&scratch.h[(b - 1) * hs..b * hs]);
+
+            prep_act_rot_batch(
+                &scratch.norm[..b * hs],
+                b,
+                hs,
+                0,
+                &mut scratch.rot,
+                &mut scratch.act_q,
+                &mut scratch.act_sc,
+                &mut scratch.act_sum,
+            );
+            let embed_view = model.weights.matrix("embed")?;
+            gemm_view_pool(
+                &self.pool,
+                embed_view,
+                b,
+                &scratch.norm[..b * hs],
+                &scratch.act_q[..b * hs],
+                &scratch.act_sc[..b * (hs / 32)],
+                &scratch.act_sum[..b * (hs / 32)],
+                &mut scratch.logits[..b * vocab],
+            );
+            for t in 0..b {
+                let src = &mut scratch.logits[t * vocab..(t + 1) * vocab];
+                if cfg.final_logit_softcapping > 0.0 {
+                    let cap = cfg.final_logit_softcapping;
+                    let inv_cap = 1.0 / cap;
+                    for v in src.iter_mut() {
+                        *v = cap * (*v * inv_cap).tanh();
+                    }
+                }
+                out_logits[t].copy_from_slice(src);
+            }
+            self.logits.copy_from_slice(&out_logits[b - 1]);
+            self.pos = start_pos + b;
+            self.verify_start_pos = start_pos;
+            self.verify_last_batch_len = b;
+            Ok(())
+        })();
+
+        self.verify_scratch = Some(scratch);
+        res
+    }
+
+    /// Commit `keep_tokens` (`1..=batch_len`) from the last `forward_verify_batch`, restoring any
+    /// overwritten sliding-window KV slots for rejected positions `keep_tokens..batch_len`.
+    pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
+        if batch_len == 0 || batch_len != self.verify_last_batch_len {
+            return Err(format!(
+                "Gemma4CpuSession::commit_verify: batch_len {batch_len} != last {}",
+                self.verify_last_batch_len
+            ));
+        }
+        if keep_tokens == 0 || keep_tokens > batch_len {
+            return Err(format!(
+                "Gemma4CpuSession::commit_verify: keep_tokens {keep_tokens} out of 1..={batch_len}"
+            ));
+        }
+        let start_pos = self.verify_start_pos;
+        if keep_tokens < batch_len {
+            if let Some(scratch) = &self.verify_scratch {
+                for (kv_idx, kv_cache) in self.kv_caches.iter_mut().enumerate() {
+                    if !kv_cache.is_sliding {
+                        continue;
+                    }
+                    let kv_stride = kv_cache.n_kv_heads * kv_cache.head_dim;
+                    for t_ov in (keep_tokens..batch_len).rev() {
+                        let pos = start_pos + t_ov;
+                        if pos >= kv_cache.capacity {
+                            let slot = pos % kv_cache.capacity;
+                            let off = slot * kv_stride;
+                            let b_off = (t_ov - 1) * kv_stride;
+                            kv_cache.k[off..off + kv_stride].copy_from_slice(
+                                &scratch.kv_backup_k[kv_idx][b_off..b_off + kv_stride],
+                            );
+                            kv_cache.v[off..off + kv_stride].copy_from_slice(
+                                &scratch.kv_backup_v[kv_idx][b_off..b_off + kv_stride],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        self.pos = start_pos + keep_tokens;
+        self.verify_last_batch_len = 0;
         Ok(())
     }
 }

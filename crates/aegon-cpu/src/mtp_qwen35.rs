@@ -1289,6 +1289,80 @@ impl FastQwen35MtpDrafter {
         self.kv_len
     }
 
+    #[inline]
+    pub fn rope_offset(&self) -> usize {
+        self.rope_offset
+    }
+
+    /// Compare live MTP KV cache state, RoPE offset, and active shortlist history against another
+    /// drafter (used to verify state parity after mixed rounds vs a fresh drafter).
+    pub fn state_equals(&self, other: &Self) -> bool {
+        if self.kv_len != other.kv_len || self.rope_offset != other.rope_offset {
+            return false;
+        }
+        let kv_dim = self.cfg.num_key_value_heads * self.cfg.head_dim;
+        let active = self.kv_len * kv_dim;
+        if self.kv_k[..active] != other.kv_k[..active]
+            || self.kv_v[..active] != other.kv_v[..active]
+        {
+            return false;
+        }
+        let mut a = self.extra_ids.clone();
+        let mut b = other.extra_ids.clone();
+        a.sort_unstable();
+        b.sort_unstable();
+        a == b
+    }
+
+    /// Fill MTP KV from a trailing window `[first_pos, first_pos + window_tokens.len())` of a
+    /// prefill call (matching `prefill_hidden()`'s `(first_pos, slice)` output).
+    ///
+    /// When `reset_history` is true (Turn 1), clears `extra_ids` first; otherwise preserves
+    /// previously recorded shortlist tokens. Always records `all_prompt_tokens` into `extra_ids`.
+    pub fn prefill_prompt_window(
+        &mut self,
+        all_prompt_tokens: &[u32],
+        first_pos: usize,
+        window_tokens: &[u32],
+        window_hiddens: &[f32],
+        reset_history: bool,
+    ) -> Result<(), String> {
+        let l = window_tokens.len();
+        let h = self.cfg.hidden_size;
+        if window_hiddens.len() != l * h {
+            return Err(format!(
+                "prefill_prompt_window: window_hiddens len {} != {} * {h}",
+                window_hiddens.len(),
+                l
+            ));
+        }
+        self.kv_len = 0;
+        if reset_history {
+            self.extra_ids.clear();
+        }
+        for &tok in all_prompt_tokens {
+            self.record_history_token(tok);
+        }
+        if l <= 1 {
+            self.rope_offset = (first_pos + l).max(1);
+            return Ok(());
+        }
+        self.rope_offset = first_pos + 1;
+        let mut embed_buf = std::mem::take(&mut self.embed_scratch);
+        let res = (|| -> Result<(), String> {
+            for i in 0..(l - 1) {
+                let tok = window_tokens[i + 1];
+                let prev_h = &window_hiddens[i * h..(i + 1) * h];
+                self.head_src.lookup_embed(tok, &mut embed_buf)?;
+                let rope_pos = self.rope_offset + self.kv_len;
+                self.append_kv(&embed_buf, prev_h, rope_pos)?;
+            }
+            Ok(())
+        })();
+        self.embed_scratch = embed_buf;
+        res
+    }
+
     /// Heap bytes occupied by quantized drafter linear weights + norms.
     pub fn quantized_weight_bytes(&self) -> usize {
         self.fc.byte_len()
@@ -1368,35 +1442,32 @@ impl FastQwen35MtpDrafter {
         self.rope_offset = start + 1;
 
         let mut embed_buf = std::mem::take(&mut self.embed_scratch);
-        let mut out_h = std::mem::take(&mut self.next_hidden);
         let res = (|| -> Result<(), String> {
             for p in start..n_pairs {
                 let tok = prompt_tokens[p + 1];
                 let prev_h = &prompt_hiddens[p * h..(p + 1) * h];
                 self.head_src.lookup_embed(tok, &mut embed_buf)?;
                 let rope_pos = self.rope_offset + self.kv_len;
-                self.step_embed_internal(&embed_buf, prev_h, rope_pos, &mut out_h)?;
+                self.append_kv(&embed_buf, prev_h, rope_pos)?;
             }
             Ok(())
         })();
         self.embed_scratch = embed_buf;
-        self.next_hidden = out_h;
         res
     }
 
-    fn step_embed_internal(
+    /// Adds one (token, hidden) pair to the KV cache. The drafter has a single layer, so
+    /// its keys and values need neither attention nor the MLP. Leaves the quantized layer
+    /// input in `act_*` and the RoPE tables ready for `step_embed_internal`.
+    fn append_kv(
         &mut self,
         token_embed: &[f32],
         prev_hidden: &[f32],
         rope_pos: usize,
-        out_hidden: &mut [f32],
     ) -> Result<(), String> {
         let h = self.cfg.hidden_size;
-        let inter = self.cfg.intermediate_size;
         let hd = self.cfg.head_dim;
-        let n_heads = self.cfg.num_attention_heads;
         let n_kv = self.cfg.num_key_value_heads;
-        let q_dim = n_heads * hd;
         let kv_dim = n_kv * hd;
         let eps = self.cfg.rms_norm_eps;
 
@@ -1453,14 +1524,6 @@ impl FastQwen35MtpDrafter {
         );
         quant_gemv_pool(
             &self.pool,
-            &self.q_proj,
-            &self.act_q[..h],
-            &self.act_sc[..h / 32],
-            &self.act_sum[..h / 32],
-            &mut self.q_gate_buf,
-        );
-        quant_gemv_pool(
-            &self.pool,
             &self.k_proj,
             &self.act_q[..h],
             &self.act_sc[..h / 32],
@@ -1475,21 +1538,6 @@ impl FastQwen35MtpDrafter {
             &self.act_sum[..h / 32],
             &mut self.v_buf,
         );
-
-        for head in 0..n_heads {
-            let base = head * hd * 2;
-            let q_src = &self.q_gate_buf[base..base + hd];
-            let g_src = &self.q_gate_buf[base + hd..base + 2 * hd];
-            self.gate_attn_buf[head * hd..(head + 1) * hd].copy_from_slice(g_src);
-            rmsnorm(q_src, &self.q_norm, eps, &mut self.head_tmp);
-            apply_partial_rope(
-                &mut self.head_tmp,
-                self.cfg.rotary_dim,
-                &self.cos_buf,
-                &self.sin_buf,
-            );
-            self.q_buf[head * hd..(head + 1) * hd].copy_from_slice(&self.head_tmp);
-        }
 
         for head in 0..n_kv {
             let kh = &mut self.k_buf[head * hd..(head + 1) * hd];
@@ -1511,6 +1559,50 @@ impl FastQwen35MtpDrafter {
             self.kv_v[kv_off + i] = f32_to_f16_fast(self.v_buf[i]);
         }
         self.kv_len += 1;
+        Ok(())
+    }
+
+    fn step_embed_internal(
+        &mut self,
+        token_embed: &[f32],
+        prev_hidden: &[f32],
+        rope_pos: usize,
+        out_hidden: &mut [f32],
+    ) -> Result<(), String> {
+        let h = self.cfg.hidden_size;
+        let inter = self.cfg.intermediate_size;
+        let hd = self.cfg.head_dim;
+        let n_heads = self.cfg.num_attention_heads;
+        let n_kv = self.cfg.num_key_value_heads;
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let eps = self.cfg.rms_norm_eps;
+
+        self.append_kv(token_embed, prev_hidden, rope_pos)?;
+
+        quant_gemv_pool(
+            &self.pool,
+            &self.q_proj,
+            &self.act_q[..h],
+            &self.act_sc[..h / 32],
+            &self.act_sum[..h / 32],
+            &mut self.q_gate_buf,
+        );
+
+        for head in 0..n_heads {
+            let base = head * hd * 2;
+            let q_src = &self.q_gate_buf[base..base + hd];
+            let g_src = &self.q_gate_buf[base + hd..base + 2 * hd];
+            self.gate_attn_buf[head * hd..(head + 1) * hd].copy_from_slice(g_src);
+            rmsnorm(q_src, &self.q_norm, eps, &mut self.head_tmp);
+            apply_partial_rope(
+                &mut self.head_tmp,
+                self.cfg.rotary_dim,
+                &self.cos_buf,
+                &self.sin_buf,
+            );
+            self.q_buf[head * hd..(head + 1) * hd].copy_from_slice(&self.head_tmp);
+        }
 
         let seq_len = self.kv_len;
         let scale = 1.0 / (hd as f32).sqrt();
@@ -1794,19 +1886,17 @@ impl MtpDrafter for FastQwen35MtpDrafter {
             ));
         }
         let mut embed_buf = std::mem::take(&mut self.embed_scratch);
-        let mut out_h = std::mem::take(&mut self.next_hidden);
         let res = (|| -> Result<(), String> {
             for (i, &tok) in accepted_tokens.iter().enumerate() {
                 self.record_history_token(tok);
                 let prev_h = &real_hiddens[i * h..(i + 1) * h];
                 self.head_src.lookup_embed(tok, &mut embed_buf)?;
                 let rope_pos = self.rope_offset + self.kv_len;
-                self.step_embed_internal(&embed_buf, prev_h, rope_pos, &mut out_h)?;
+                self.append_kv(&embed_buf, prev_h, rope_pos)?;
             }
             Ok(())
         })();
         self.embed_scratch = embed_buf;
-        self.next_hidden = out_h;
         res
     }
 
@@ -1952,6 +2042,18 @@ mod tests {
         let prompt_h = fill(4 * h, 30.0);
         fast.prefill_prompt(&prompt_toks, &prompt_h, usize::MAX).unwrap();
         assert_eq!(fast.kv_len(), 3);
+
+        // Filling the KV cache without attention and MLP leaves the same bits as a full step.
+        let filled = (fast.kv_k[..3 * 16].to_vec(), fast.kv_v[..3 * 16].to_vec());
+        fast.rollback(0);
+        let (mut embed, mut out) = (vec![0.0f32; h], vec![0.0f32; h]);
+        for i in 0..3 {
+            fast.head_src.lookup_embed(prompt_toks[i + 1], &mut embed).unwrap();
+            let pos = fast.rope_offset + fast.kv_len;
+            fast.step_embed_internal(&embed, &prompt_h[i * h..(i + 1) * h], pos, &mut out).unwrap();
+        }
+        assert_eq!(filled, (fast.kv_k[..3 * 16].to_vec(), fast.kv_v[..3 * 16].to_vec()));
+        assert!(filled.0.iter().any(|&x| x != 0));
 
         let mut d1 = Vec::new();
         let mut c1 = Vec::new();

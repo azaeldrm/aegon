@@ -31,6 +31,17 @@ pub struct KvCacheView<'a> {
     pub v: &'a [f32],
 }
 
+/// Extracted K and V slices for Gemma 4's last non-shared sliding layer and last non-shared full
+/// layer, laid out as `f32` `[slot, kv_heads, head_dim]` (post k-norm + RoPE for K, post unit
+/// RMSNorm for V, matching `Gemma4CpuSession`'s KV cache convention).
+#[derive(Debug, Clone, Default)]
+pub struct MtpKvSlots {
+    pub sliding_k: Vec<f32>,
+    pub sliding_v: Vec<f32>,
+    pub full_k: Vec<f32>,
+    pub full_v: Vec<f32>,
+}
+
 /// Static resource and compute summary for an MTP drafter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MtpDrafterCost {
@@ -569,17 +580,45 @@ pub fn verify_draft_greedy(draft: &[u32], target_logits: &[&[f32]]) -> VerifyOut
     }
 }
 
-/// Speculative verification supporting both greedy (`temperature <= 1e-6`) and stochastic sampling.
-/// For stochastic sampling with deterministic drafters (`NgramDrafter` where `q(d_i) = 1.0`),
-/// accepts `d_i` with probability `p_target(d_i)` and resamples from `p_target` on rejection.
-pub fn verify_draft_with_sampler(
+/// Exact greedy verification using pre-computed target argmax token IDs (`target_ids.len() == draft.len() + 1`),
+/// stopping immediately if an EOS token is emitted so post-EOS positions are never committed.
+pub fn verify_draft_ids_eos(draft: &[u32], target_ids: &[u32], eos_ids: &[u32]) -> VerifyOutcome {
+    let k = draft.len();
+    debug_assert_eq!(target_ids.len(), k + 1);
+    let mut emitted = Vec::with_capacity(k + 1);
+    let mut accepted = 0usize;
+
+    for i in 0..k {
+        let pred = target_ids[i];
+        emitted.push(pred);
+        if eos_ids.contains(&pred) || pred != draft[i] {
+            return VerifyOutcome {
+                emitted,
+                accepted_drafts: accepted,
+                keep_tokens: 1 + accepted,
+            };
+        }
+        accepted += 1;
+    }
+
+    emitted.push(target_ids[k]);
+    VerifyOutcome {
+        emitted,
+        accepted_drafts: accepted,
+        keep_tokens: 1 + accepted,
+    }
+}
+
+/// Speculative verification supporting both greedy (`temperature <= 0.0`) and stochastic sampling,
+/// stopping immediately if an EOS token is emitted so neither post-EOS positions nor extra RNG draws
+/// are consumed. Uses exactly one `sampler.sample` draw per emitted token, making fixed-seed output
+/// identical to non-speculative decoding.
+pub fn verify_draft_with_sampler_eos(
     draft: &[u32],
     target_logits: &[&[f32]],
     sampler: &mut Sampler,
+    eos_ids: &[u32],
 ) -> VerifyOutcome {
-    if sampler.temperature <= 1e-6 {
-        return verify_draft_greedy(draft, target_logits);
-    }
     let k = draft.len();
     debug_assert_eq!(target_logits.len(), k + 1);
     let mut emitted = Vec::with_capacity(k + 1);
@@ -587,18 +626,17 @@ pub fn verify_draft_with_sampler(
 
     for i in 0..k {
         let pred = sampler.sample(target_logits[i]);
-        if pred == draft[i] {
-            emitted.push(draft[i]);
-            accepted += 1;
-        } else {
-            emitted.push(pred);
+        emitted.push(pred);
+        if eos_ids.contains(&pred) || pred != draft[i] {
             return VerifyOutcome {
                 emitted,
                 accepted_drafts: accepted,
                 keep_tokens: 1 + accepted,
             };
         }
+        accepted += 1;
     }
+
     let bonus = sampler.sample(target_logits[k]);
     emitted.push(bonus);
     VerifyOutcome {
@@ -606,6 +644,17 @@ pub fn verify_draft_with_sampler(
         accepted_drafts: accepted,
         keep_tokens: 1 + accepted,
     }
+}
+
+/// Speculative verification supporting both greedy (`temperature <= 0.0`) and stochastic sampling.
+/// Draws the target's own token with `sampler` and accepts the draft if equal (one random draw per
+/// emitted token, identical to non-speculative decoding with the same seed).
+pub fn verify_draft_with_sampler(
+    draft: &[u32],
+    target_logits: &[&[f32]],
+    sampler: &mut Sampler,
+) -> VerifyOutcome {
+    verify_draft_with_sampler_eos(draft, target_logits, sampler, &[])
 }
 
 #[cfg(test)]

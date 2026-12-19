@@ -250,16 +250,7 @@ enum Gemma4OutMode<'a> {
     Argmax(&'a mut Vec<u32>),
 }
 
-/// K and V slices for the last non-shared sliding layer and last non-shared full layer of Gemma 4,
-/// laid out as f32 `[slot, kv_heads, head_dim]` matching `Gemma4CpuSession`'s KV cache convention
-/// (post q/k norm + RoPE for K, post unit RMSNorm for V).
-#[derive(Default, Clone, Debug)]
-pub struct MtpKvSlots {
-    pub sliding_k: Vec<f32>,
-    pub sliding_v: Vec<f32>,
-    pub full_k: Vec<f32>,
-    pub full_v: Vec<f32>,
-}
+pub use aegon_core::mtp::MtpKvSlots;
 
 pub struct Gemma4VulkanSession {
     pub model: Arc<Gemma4VulkanModel>,

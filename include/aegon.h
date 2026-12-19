@@ -88,6 +88,27 @@ aegon_status_t aegon_generate(aegon_session_t *session, const char *prompt, size
 aegon_status_t aegon_session_get_stats(const aegon_session_t *session, aegon_stats_t *out_stats);
 const char *aegon_last_error(void);
 
+/* Cumulative speculative decoding statistics (additive; does not change aegon_stats_t). */
+typedef struct aegon_spec_stats {
+    uint64_t ngram_rounds;
+    uint64_t ngram_drafted;
+    uint64_t ngram_accepted;
+    uint64_t mtp_rounds;
+    uint64_t mtp_drafted;
+    uint64_t mtp_accepted;
+    uint64_t plain_steps;
+    double draft_ms;
+    double verify_ms;
+    double plain_ms;
+} aegon_spec_stats_t;
+
+/* Attach a native MTP draft model directory (Gemma 4 Assistant or Qwen3.5 MTP) to a session,
+ * or pass NULL / empty string to detach. Must be called before prefill or after aegon_session_reset. */
+aegon_status_t aegon_session_set_draft_model(aegon_session_t *session, const char *draft_model_dir);
+
+/* Retrieve cumulative speculative decoding statistics for a session. */
+aegon_status_t aegon_session_get_spec_stats(const aegon_session_t *session, aegon_spec_stats_t *out_stats);
+
 /* Stream-pack a HuggingFace .gguf file (or HF safetensors model dir) to an .aegon v1 archive.
  * Writes to <output_aegon_path>.tmp and renames atomically on completion.
  * If cb returns non-zero, stops promptly, deletes the partial output, and returns AEGON_ERR_CANCELLED. */
