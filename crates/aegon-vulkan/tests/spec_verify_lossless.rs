@@ -437,20 +437,25 @@ fn run_qwen35_lossless_check(path: &str) {
     assert_bits_eq(&format!("qwen {path} forward_token_argmax hidden"), am_sess.verify_hidden(0), plain.verify_hidden(0));
 }
 
-fn run_gemma4_lossless_check(path: &str) {
+/// Compares batched checking with plain decode for 68 tokens. `prompt_len` 0 uses the short prompt
+/// as is; otherwise it is repeated to that many tokens, to start near a sliding-window boundary.
+fn run_gemma4_lossless_check(path: &str, prompt_len: usize) {
     let file = locate(path);
     if !file.exists() {
         eprintln!("skipping {path} (missing)");
         return;
     }
     let w = WeightSource::open(&file).expect("open weights");
-    let model = Arc::new(Gemma4VulkanModel::load(w, 512).expect("load model"));
+    let model = Arc::new(Gemma4VulkanModel::load(w, 1024).expect("load model"));
     let prompt = "<|turn>user\nExplain how a sailing boat travels upwind.<turn|>\n<|turn>model\n";
-    let prompt_ids = model.tokenizer.encode(prompt, true);
+    let mut prompt_ids = model.tokenizer.encode(prompt, true);
+    if prompt_len > 0 {
+        prompt_ids = prompt_ids.iter().copied().cycle().take(prompt_len).collect();
+    }
 
-    let mut plain = Gemma4VulkanSession::new(Arc::clone(&model), 512, 4).expect("plain sess");
-    let mut verify = Gemma4VulkanSession::new(Arc::clone(&model), 512, 4).expect("verify sess");
-    let mut am_sess = Gemma4VulkanSession::new(Arc::clone(&model), 512, 4).expect("am sess");
+    let mut plain = Gemma4VulkanSession::new(Arc::clone(&model), 1024, 4).expect("plain sess");
+    let mut verify = Gemma4VulkanSession::new(Arc::clone(&model), 1024, 4).expect("verify sess");
+    let mut am_sess = Gemma4VulkanSession::new(Arc::clone(&model), 1024, 4).expect("am sess");
 
     plain.prefill_tokens(&prompt_ids).unwrap();
     verify.prefill_tokens(&prompt_ids).unwrap();
@@ -477,6 +482,7 @@ fn run_gemma4_lossless_check(path: &str) {
             batch_toks.push((rng.next_u64() as u32) % (model.cfg.vocab_size as u32));
         }
 
+        assert!(verify.can_speculative_verify(b), "drafting off at pos {}", verify.pos);
         verify.forward_verify_batch(&batch_toks, &mut out_logits).unwrap();
         am_sess.forward_verify_argmax(&batch_toks, &mut out_ids).unwrap();
         assert_eq!(out_logits.len(), b);
@@ -553,10 +559,31 @@ fn test_qwen35_2b_q3_verify_bit_exact() {
 
 #[test]
 fn test_gemma4_e2b_verify_bit_exact() {
-    run_gemma4_lossless_check(GEMMA_E2B_PATH);
+    run_gemma4_lossless_check(GEMMA_E2B_PATH, 0);
 }
 
 #[test]
 fn test_gemma4_e4b_q4_verify_bit_exact() {
-    run_gemma4_lossless_check(GEMMA_E4B_PATH);
+    run_gemma4_lossless_check(GEMMA_E4B_PATH, 0);
+}
+
+#[test]
+fn test_gemma4_e2b_verify_bit_exact_past_sliding_window() {
+    run_gemma4_lossless_check(GEMMA_E2B_PATH, 480); // crosses the 512-token window
+    run_gemma4_lossless_check(GEMMA_E2B_PATH, 610); // crosses the 640-slot ring wrap
+}
+
+#[test]
+fn test_gemma4_e4b_q4_verify_bit_exact_past_sliding_window() {
+    run_gemma4_lossless_check(GEMMA_E4B_PATH, 610);
+}
+
+/// One process must be able to open the GPU many times (one context per loaded model).
+#[test]
+fn test_repeated_contexts_keep_the_same_gpu() {
+    let first = VkContext::new().expect("first context").device_name.clone();
+    for i in 1..16 {
+        let vk = VkContext::new().unwrap_or_else(|e| panic!("context {i}: {e}"));
+        assert_eq!(vk.device_name, first, "context {i} landed on another device");
+    }
 }

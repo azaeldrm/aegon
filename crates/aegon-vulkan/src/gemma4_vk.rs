@@ -1604,7 +1604,13 @@ impl Gemma4VulkanSession {
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         let sw = self.model.cfg.sliding_window;
-        self.pos + batch_len <= self.max_ctx && (sw == 0 || self.pos + batch_len <= sw)
+        if batch_len < 1 || batch_len > 4 || self.pos + batch_len > self.max_ctx {
+            return false;
+        }
+        // A batch may wrap around the KV ring as long as it only overwrites positions that have
+        // already left the sliding window, so rejected tokens never destroy live entries.
+        let cap = (sw + PREFILL_BATCH).min(self.max_ctx);
+        sw == 0 || self.pos + batch_len <= cap || cap >= sw + batch_len
     }
 
     /// Batched speculative verification for Gemma 4 (`1 <= tokens.len() <= 4`) in ONE Vulkan submission,
