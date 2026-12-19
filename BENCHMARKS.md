@@ -420,6 +420,35 @@ So faster storage alone cannot pass ~10 tok/s on this phone; the rest is compute
 
 **J3. Not worth building on 12 GB.** A RAM tier for evicted experts: free memory already falls to 1.4–1.8 GiB with the default cache. `O_DIRECT` reads: 1.4 ms per expert against 1.8 ms through `mmap`, but they bypass the file cache, which served about 60% of demand loads on the long prompt. Smaller slabs to fill the DSP address window: no extra slots.
 
+### K. Less NPU overhead and faster 2-bit experts for `Qwen4-35B-A3B` (`feature/wave5-35b-compute`, 2026-12-19, S24 Ultra)
+
+Before = `5bfb195`. Hexagon, drafting off, `AEGON_MOE_CACHE_MB=2048`, `--temp 0`. What changed: one long FastRPC call serves the per-layer steps from shared memory; new `Q2_G32` / `Q2_G64` expert kernels and short-row `Q4_G32` kernels; the 2 MB router is read with User DMA; n-gram rows are prepared on a second CPU thread.
+
+**K1. Before / after.** Charging, 37.4–41.6 °C. Prose = 127 tokens, two runs; grounded = 613-token prompt, one run. Measured before the fix in K3.
+
+| tok/s | Prose: before | Prose: after | Grounded: before | Grounded: after | Prefill (613): before | Prefill: after |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Q2_G32` | `5.42`, `5.47` | **`7.36`, `7.19`** | `4.39` | **`6.16`** | `10.76` | **`11.46`** |
+| `Q2_G64` | `6.62`, `5.93` | **`7.98`, `7.99`** | `5.55` | **`7.23`** | `10.51` | **`10.72`** |
+
+| ms per token, experts already in memory | Before | After |
+| :--- | :---: | :---: |
+| `Q2_G32` | `100.9` | **`71.6`** |
+| `Q2_G64` | `105.9` | **`68.8`** |
+| `Q2_G64`, with the K3 fix (phone unplugged and slower) | `131.6` | **`86.7`** |
+
+**K2. Expert kernels, 8 experts.** `Q2_G32` 0.544 → 0.338 ms (1.61x), `Q2_G64` 0.592 → 0.309 ms (1.91x); no output bit differs.
+
+**K3. A thread handoff bug, found and fixed.** The first version changed the scores, and often the text, in some `Q2_G64` prose runs. Merging the hyper-connection norm with quantization made all four NPU threads read the layer input right after the calling thread copied it. LLVM emits no memory barrier for release or sequentially consistent atomics on Hexagon, so one helper thread could read the input before the copy was visible. `barrier` at the handoff was not enough (1 of 4 runs still drifted); `syncht` was.
+
+| `Q2_G64` / `Q2_G32` prose runs whose logits match the reference | |
+| :--- | :---: |
+| Without the fix (diagnostic builds, same session) | `0 of 18` |
+| Merged step switched off | `5 of 5` |
+| With the fix (8 × `Q2_G64`, 2 × `Q2_G32`) | **`10 of 10`** |
+
+The fix has no measurable cost: expert plus layer time on the NPU was 49.9 ms per token before it and 48.8 ms after. The grounded prompt and tok/s tables were not repeated with the fix.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).

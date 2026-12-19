@@ -615,6 +615,9 @@ _Static_assert(VTCM_TOTAL_USED_BYTES <= (4u * 1024u * 1024u),                  "
 #define JOB_KIND_Q2G64_EXPERTS_BATCH     73u
 #define JOB_KIND_Q2G_MOE_ROWS_B          74u
 #define JOB_KIND_Q4_MOE_REDUCE_B         75u
+#define JOB_KIND_STEP_LINK_SYNC          76u
+#define JOB_KIND_F32_GEMV_UDMA           78u
+#define JOB_KIND_HC_NORM_QUANT           79u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -1024,6 +1027,14 @@ typedef struct {
 } memcpy_list_job_t;
 
 typedef struct {
+    const float *h_streams;
+    const float *weight;
+    float *out;
+    uint32_t hs;
+    float eps;
+} hc_norm_quant_job_t;
+
+typedef struct {
     void *vtcm_base;
     uint32_t vtcm_bytes;
     int initialized;
@@ -1084,6 +1095,8 @@ typedef struct {
     q2g_experts_batch_job_t q2g_batch_job;
     q2g_moe_rows_batch_job_t q2g_rows_b_job;
     q4_moe_reduce_batch_job_t q4_red_b_job;
+    const void *step_link_mem;
+    hc_norm_quant_job_t hc_nq_job;
 } dsp_ctx_t;
 
 static dsp_ctx_t g_ctx;
@@ -2852,6 +2865,78 @@ static void run_f32_gemv_slice(uint32_t tid) {
     }
 }
 
+// `n` F32 rows from aligned memory: same operations per row as `run_f32_gemv_slice`, so the same bits.
+static void f32_gemv_rows_aligned(const float *mat, const HVX_Vector *xv, float *out, uint32_t n, uint32_t cols) {
+    uint32_t n_vec = cols >> 5;
+    for (uint32_t r = 0; r < n; r += 2u) {
+        const HVX_Vector *mv0 = (const HVX_Vector *)(mat + (size_t)r * cols);
+        const HVX_Vector *mv1 = (r + 1u < n) ? mv0 + n_vec : mv0;
+        HVX_Vector a0 = Q6_V_vzero(), a1 = Q6_V_vzero();
+        for (uint32_t v = 0; v < n_vec; v++) {
+            HVX_Vector xi = xv[v];
+            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vmpy_VsfVsf(mv0[v], xi));
+            a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vmpy_VsfVsf(mv1[v], xi));
+        }
+        out[r] = hvx_reduce_qf32_scalar(a0);
+        if (r + 1u < n) out[r + 1u] = hvx_reduce_qf32_scalar(a1);
+    }
+}
+
+// F32 GEMV for large matrices (the 2 MB 35B router): rows stream to VTCM by User DMA while the
+// previous block is computed. `dispatch_f32_gemv` only selects it for one aligned matrix.
+__attribute__((noinline))
+static void run_f32_gemv_udma_slice(uint32_t tid) {
+    const f32_gemv_job_t *fj = &g_ctx.f32_gemv_job;
+    uint32_t cols = fj->cols;
+    uint32_t row_bytes = cols << 2;
+    uint32_t chunk = (fj->rows + g_ctx.n_threads - 1u) / g_ctx.n_threads;
+    uint32_t r = tid * chunk;
+    if (r >= fj->rows) return;
+    uint32_t r1 = (r + chunk < fj->rows) ? r + chunk : fj->rows;
+    uint32_t tile = (UDMA_SLOT_BYTES / row_bytes) & ~1u;
+    const HVX_Vector *xv = (const HVX_Vector *)fj->x;
+
+    uint8_t *slot = g_ctx.udma_buf_vtcm + (size_t)tid * UDMA_THR_BUF_BYTES;
+    udma_desc_slot_t *desc = g_ctx.udma_desc_vtcm + (size_t)tid * UDMA_DESC_SLOTS_PER_THR;
+    uint32_t ctrl = udma_mode_ctrl_flags(g_udma_default_mode);
+    uint32_t cur = 0u;
+    uint32_t take = (r1 - r < tile) ? r1 - r : tile;
+    udma_build_1d(&desc[0].d1, NULL, fj->mat0 + (size_t)r * cols, slot, take * row_bytes, ctrl);
+    udma_desc_publish(&desc[0].d1);
+    udma_start(&desc[0].d1);
+    while (r < r1) {
+        uint32_t st = 0u;
+        if (udma_wait_bounded(UDMA_DEFAULT_TIMEOUT_TICKS, &st) != UDMA_OK) {
+            __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
+            f32_gemv_rows_aligned(fj->mat0 + (size_t)r * cols, xv, fj->out0 + r, r1 - r, cols);
+            return;
+        }
+        uint32_t next = r + take;
+        uint32_t take_next = (r1 - next < tile) ? r1 - next : tile;
+        uint32_t other = cur ^ 1u;
+        if (take_next > 0u) {
+            udma_desc_1d_t *d = &desc[other * 4u].d1;
+            udma_build_1d(d, NULL, fj->mat0 + (size_t)next * cols, slot + other * UDMA_SLOT_BYTES, take_next * row_bytes, ctrl);
+            udma_desc_publish(d);
+            udma_start(d);
+        }
+        f32_gemv_rows_aligned((const float *)(slot + cur * UDMA_SLOT_BYTES), xv, fj->out0 + r, take, cols);
+        r = next;
+        take = take_next;
+        cur = other;
+    }
+}
+
+// One Hyper-Connection stream per thread: RMS norm, then quantize the part of the result this thread
+// just wrote. `dsp_hc_mix` only selects it when the quantizer's split matches the streams.
+__attribute__((noinline))
+static void run_hc_norm_quant_slice(uint32_t tid) {
+    const hc_norm_quant_job_t *j = &g_ctx.hc_nq_job;
+    size_t off = (size_t)tid * j->hs;
+    dsp_rmsnorm(j->h_streams + off, j->weight + off, j->hs, j->eps, j->out + off);
+    run_quant_slice(tid);
+}
+
 // 4-thread pure-HVX Hyper-Connection sigmoid mix (eliminates 655,360 scalar expf@plt/tok on Qwen4!)
 __attribute__((noinline))
 static void run_hc_sigmoid_mix_slice(uint32_t tid) {
@@ -4573,7 +4658,7 @@ static void run_q4_gemv_slice(uint32_t tid) {
     }
 
     uint32_t r1_fast = r1;
-    if (rem_hvx > 0 && r1_fast == rows) {
+    if (rem_hvx > 0) {
         uint32_t row_sc_bytes = n_groups * 2u;
         uint32_t tail_safe = (256u + row_sc_bytes - 1u) / row_sc_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
@@ -4589,6 +4674,9 @@ static void run_q4_gemv_slice(uint32_t tid) {
         r = r1_fast;
     } else if (row_stride == 0 && cols == 256u && r1_fast > r0) {
         run_q4_gemv_soa_256(job->qs_all, job->sc_all, job->out, r0, r1_fast, v_tail_mask);
+        r = r1_fast;
+    } else if (row_stride == 0 && cols == 512u && g_q4_short_fast && r1_fast > r0) {
+        q4s_gemv_512_l2fetch(job->qs_all, job->sc_all, job->out, r0, r1_fast, v_tail_mask);
         r = r1_fast;
     } else if (row_stride == 0 && rem_hvx == 4u && r1_fast > r0) {
         run_q4_gemv_soa_tail4(job->qs_all, job->sc_all, job->out, r0, r1_fast, n_blk64, v_tail_mask);
@@ -5811,6 +5899,10 @@ static void run_q4_gemv_vtcm_rem0(
     const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
     uint32_t n_rows, uint32_t cols
 ) {
+    if (g_q4_short_fast && cols == 2048u) {
+        q4s_gemv_2048_vtcm(qs_sub, sc_sub, out_sub, n_rows);
+        return;
+    }
     uint32_t q_stride = cols >> 1;
     uint32_t n_groups = cols >> 5;
     uint32_t n_blk64  = cols >> 11;
@@ -5853,6 +5945,10 @@ static void run_q4_gemv_vtcm_rem2(
     const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
     uint32_t n_rows, uint32_t cols, HVX_Vector v_tail_mask
 ) {
+    if (g_q4_short_fast && cols == 512u) {
+        q4s_gemv_512_vtcm(qs_sub, sc_sub, out_sub, n_rows, v_tail_mask);
+        return;
+    }
     uint32_t q_stride = cols >> 1;
     uint32_t n_groups = cols >> 5;
     uint32_t n_blk64  = cols >> 11;
@@ -5914,6 +6010,10 @@ static void run_q4_gemv_vtcm_rem4(
     const uint8_t * __restrict qs_sub, const uint16_t * __restrict sc_sub, float * __restrict out_sub,
     uint32_t n_rows, uint32_t cols, HVX_Vector v_tail_mask
 ) {
+    if (g_q4_short_fast && cols == 1024u) {
+        q4s_gemv_1024_vtcm(qs_sub, sc_sub, out_sub, n_rows, v_tail_mask);
+        return;
+    }
     uint32_t q_stride = cols >> 1;
     uint32_t n_groups = cols >> 5;
     uint32_t n_blk64  = cols >> 11;
@@ -6110,7 +6210,11 @@ static void run_q4_gemv_subblock_vtcm(
     } else if (cols == 1536u) {
         run_q4_gemv_vtcm_1536(qs_sub, sc_sub, out_sub, n_rows, v_tail_mask);
     } else if (cols == 256u) {
-        run_q4_gemv_soa_256(qs_sub, sc_sub, out_sub, 0u, n_rows, v_tail_mask);
+        if (g_q4_short_fast) {
+            q4s_gemv_256_vtcm(qs_sub, sc_sub, out_sub, n_rows, v_tail_mask);
+        } else {
+            run_q4_gemv_soa_256(qs_sub, sc_sub, out_sub, 0u, n_rows, v_tail_mask);
+        }
     } else {
         run_q4_gemv_vtcm_gen(qs_sub, sc_sub, out_sub, n_rows, cols, v_tail_mask);
     }
@@ -6148,6 +6252,9 @@ static void run_q4_gemv_subblock(
         } else if (cols == 256u) {
             run_q4_gemv_soa_256(qs_sub, sc_sub, out_sub, 0u, n_rows, v_tail_mask);
             return;
+        } else if (cols == 512u && g_q4_short_fast) {
+            q4s_gemv_512_l2fetch(qs_sub, sc_sub, out_sub, 0u, n_rows, v_tail_mask);
+            return;
         } else if (rem_hvx == 4u) {
             run_q4_gemv_soa_tail4(qs_sub, sc_sub, out_sub, 0u, n_rows, n_blk64, v_tail_mask);
             return;
@@ -6160,7 +6267,7 @@ static void run_q4_gemv_subblock(
     const HVX_Vector *x_sum_v = (const HVX_Vector *)g_ctx.x_sum_x8;
     HVX_Vector v_0f = Q6_Vb_vsplat_R(0x0f);
     HVX_Vector v_zero = Q6_V_vzero();
-    for (uint32_t r = 0; r < n_rows; r++) {
+    for (uint32_t r = 0u; r < n_rows; r++) {
         const uint8_t *q_row = qs_sub + (size_t)r * q_stride;
         const HVX_Vector *qv = (const HVX_Vector *)q_row;
         const uint16_t *s_row = sc_sub + (size_t)r * n_groups;
@@ -7583,6 +7690,8 @@ static void run_q2g64_experts_slice(uint32_t tid) {
     }
 }
 
+#include "q2_experts_hvx.inc"
+
 // Canonical cache-invariant & batch-invariant MoE reduction + HC stream injection.
 // Used identically by Method 9, Method 15, and Method 16!
 static __attribute__((always_inline)) inline void hvx_qwen4_moe_reduce_and_inject(
@@ -7772,6 +7881,8 @@ static void run_q2g_moe_rows_batch_slice(uint32_t tid) {
     }
 }
 
+static void run_step_link_sync_slice(uint32_t tid); // step_link.inc
+
 // 4-thread canonical MoE reduction + HC inject across `batch` tokens in ONE dispatch!
 __attribute__((noinline))
 static void run_q4_moe_reduce_batch_slice(uint32_t tid) {
@@ -7814,7 +7925,7 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_ATTN_B:         run_attn_batch_slice(tid); break;
         case JOB_KIND_GEMV_GLU_QUANT: run_q4_gemv_glu_quant_slice(tid); break;
         case JOB_KIND_GEMV_UDMA:      run_q4_gemv_udma_slice(tid); break;
-        case JOB_KIND_Q2G32_EXPERTS:  run_q2g32_experts_slice(tid); break;
+        case JOB_KIND_Q2G32_EXPERTS:  if (g_q2_experts_fast) run_q2g32_experts_slice_fast(tid); else run_q2g32_experts_slice(tid); break;
         case JOB_KIND_NORM_FUSE_B:    run_norm_fuse_batch_slice(tid); break;
         case JOB_KIND_F32_GEMM_AB_B:  run_f32_gemm_ab_batch_slice(tid); break;
         case JOB_KIND_QKV_NORM_ROPE_B:run_qkv_norm_rope_batch_slice(tid); break;
@@ -7860,7 +7971,7 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_GEGLU_QUANT_Q2G32:      run_quant_q2g32_slice(tid, 2u); break;
         case JOB_KIND_SWIGLU_QUANT_Q2G64:     run_quant_q2g64_slice(tid, 1u); break;
         case JOB_KIND_GEGLU_QUANT_Q2G64:      run_quant_q2g64_slice(tid, 2u); break;
-        case JOB_KIND_Q2G64_EXPERTS:          run_q2g64_experts_slice(tid); break;
+        case JOB_KIND_Q2G64_EXPERTS:          if (g_q2_experts_fast) run_q2g64_experts_slice_fast(tid); else run_q2g64_experts_slice(tid); break;
         case JOB_KIND_Q4_GEMM_B_UDMA:         run_q4_gemm_batch_udma_slice(tid); break;
         case JOB_KIND_Q3_GEMM_B_UDMA:         run_q3_gemm_batch_udma_slice(tid); break;
         case JOB_KIND_Q4_GEMM_GLU_QUANT_B:    run_q4_gemm_glu_quant_b_slice(tid); break;
@@ -7872,8 +7983,19 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_Q2G64_EXPERTS_BATCH:    run_q2g_experts_batch_slice(tid); break;
         case JOB_KIND_Q2G_MOE_ROWS_B:         run_q2g_moe_rows_batch_slice(tid); break;
         case JOB_KIND_Q4_MOE_REDUCE_B:        run_q4_moe_reduce_batch_slice(tid); break;
+        case JOB_KIND_STEP_LINK_SYNC:         run_step_link_sync_slice(tid); break;
+        case JOB_KIND_F32_GEMV_UDMA:          run_f32_gemv_udma_slice(tid); break;
+        case JOB_KIND_HC_NORM_QUANT:          run_hc_norm_quant_slice(tid); break;
         default: break;
     }
+}
+
+// Wait until this thread's earlier memory accesses are complete, so the other threads see them.
+// LLVM emits no barrier for release or seq_cst atomics on Hexagon, and HVX reads can still miss another
+// thread's recent stores. On S24 Ultra a worker read `g_q4_h_streams` before the caller's copy had
+// landed, about once in 50 tokens; `barrier` made it rarer, `syncht` stopped it.
+static inline void thread_handoff_sync(void) {
+    __asm__ volatile("syncht" ::: "memory");
 }
 
 static void *persistent_hvx_worker(void *arg) {
@@ -7897,19 +8019,24 @@ static void *persistent_hvx_worker(void *arg) {
             if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
             return NULL;
         }
+        thread_handoff_sync();
         run_worker_job(tid);
+        thread_handoff_sync();
         __atomic_fetch_add(&g_ctx.done_count, 1u, __ATOMIC_RELEASE);
     }
 }
 
 static inline void dispatch_current_job(void) {
     __atomic_store_n(&g_ctx.done_count, 0u, __ATOMIC_RELEASE);
+    thread_handoff_sync();
     __atomic_fetch_add(&g_ctx.job_epoch, 1u, __ATOMIC_SEQ_CST);
     run_worker_job(0);
+    thread_handoff_sync();
     __atomic_fetch_add(&g_ctx.done_count, 1u, __ATOMIC_RELEASE);
     while (__atomic_load_n(&g_ctx.done_count, __ATOMIC_ACQUIRE) < g_ctx.n_threads) {
         __asm__ volatile("pause(#16)");
     }
+    thread_handoff_sync();
 }
 
 // S24 Ultra (2026-12-17): UDMA loses on [512x2048] (0.64-0.87x, setup latency dominates) and wins
@@ -8562,11 +8689,15 @@ static void dispatch_f32_gemm_ab_b(
     dispatch_current_job();
 }
 
+#define UDMA_MIN_F32_BYTES (2048u * 1024u)
 static void dispatch_f32_gemv(
     const float *mat0, const float *mat1, const float *x,
     float *out0, float *out1, uint32_t rows, uint32_t cols
 ) {
-    g_ctx.job_kind = JOB_KIND_F32_GEMV;
+    uint32_t use_udma = mat1 == NULL && rows * cols * 4u >= UDMA_MIN_F32_BYTES && (cols & 31u) == 0u
+        && cols * 8u <= UDMA_SLOT_BYTES && ((((uintptr_t)mat0) | ((uintptr_t)x)) & 127u) == 0u
+        && udma_runtime_ready();
+    g_ctx.job_kind = use_udma ? JOB_KIND_F32_GEMV_UDMA : JOB_KIND_F32_GEMV;
     g_ctx.f32_gemv_job.mat0 = mat0;
     g_ctx.f32_gemv_job.mat1 = mat1;
     g_ctx.f32_gemv_job.x = x;
@@ -9698,6 +9829,20 @@ static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
     return 1;
 }
 
+// Time per step of the single-token trunk, in utimer ticks (19.2 MHz). Read and reset by the host
+// through Method 16 op_code 2, flags 5. Names are in `Q4_TRUNK_STEPS` in qwen4_moe_dsp.rs.
+enum {
+    Q4T_HC_NORM, Q4T_HC_DOWN, Q4T_HC_UP, Q4T_HC_MIX, Q4T_QKV, Q4T_BETA, Q4T_CONV, Q4T_DELTANET, Q4T_SSM_OUT,
+    Q4T_ATTN_QKV, Q4T_ATTN, Q4T_ATTN_OUT, Q4T_INJECT, Q4T_ROUTER, Q4T_TOPK, Q4T_SHEXP, Q4T_LAYERS, Q4T_COUNT
+};
+static uint64_t g_q4_step_ticks[Q4T_COUNT];
+static uint64_t g_q4_step_last;
+static inline void q4_step_done(uint32_t step) {
+    uint64_t now = read_utimer();
+    g_q4_step_ticks[step] += now - g_q4_step_last;
+    g_q4_step_last = now;
+}
+
 static void dsp_hc_mix(
     const float *h_streams,
     const uint8_t *slab,
@@ -9711,11 +9856,29 @@ static void dsp_hc_mix(
     uint32_t hc_hs = hc * hs;
     float inv_hc = 1.0f / (float)hc;
     const float *nw = (const float *)(slab + norm_off);
-    for (uint32_t s = 0; s < hc; s++) {
-        dsp_rmsnorm(h_streams + s * hs, nw + s * hs, hs, eps, hc_norm_buf + s * hs);
+    if (hc == g_ctx.n_threads && (hs & 255u) == 0u && hc_hs > 256u) {
+        g_ctx.job_kind = JOB_KIND_HC_NORM_QUANT;
+        g_ctx.hc_nq_job.h_streams = h_streams;
+        g_ctx.hc_nq_job.weight = nw;
+        g_ctx.hc_nq_job.out = hc_norm_buf;
+        g_ctx.hc_nq_job.hs = hs;
+        g_ctx.hc_nq_job.eps = eps;
+        g_ctx.quant_job.src0 = hc_norm_buf;
+        g_ctx.quant_job.src1 = NULL;
+        g_ctx.quant_job.cols = hc_hs;
+        g_ctx.quant_job.batch = 1u;
+        g_ctx.quant_job.had_log2 = 0u;
+        g_ctx.quant_job.qmask = QMASK_Q4;
+        dispatch_current_job();
+    } else {
+        for (uint32_t s = 0; s < hc; s++) {
+            dsp_rmsnorm(h_streams + s * hs, nw + s * hs, hs, eps, hc_norm_buf + s * hs);
+        }
+        dispatch_quant_act(hc_norm_buf, hc_hs);
     }
-    dispatch_quant_act(hc_norm_buf, hc_hs);
+    q4_step_done(Q4T_HC_NORM);
     dispatch_q4_gemv_maybe_udma(slab + down_qs_off, (const uint16_t *)(slab + down_sc_off), lr + hc, hc_hs, 0, down_buf);
+    q4_step_done(Q4T_HC_DOWN);
 
     for (uint32_t i = 0; i < lr; i++) {
         down_buf[i] = dsp_silu_fast(down_buf[i] * inv_hc);
@@ -9725,9 +9888,11 @@ static void dsp_hc_mix(
     }
     dispatch_quant_act(down_buf, lr);
     dispatch_q4_gemv_maybe_udma(slab + up_qs_off, (const uint16_t *)(slab + up_sc_off), hc_hs, lr, 0, up_buf);
+    q4_step_done(Q4T_HC_UP);
 
     // 4-HVX parallel sigmoid mix (kills 655,360 scalar expf@plt/tok on Qwen4!)
     dispatch_hc_sigmoid_mix(up_buf, hc_norm_buf, mixed_out, hs, hc, inv_hc);
+    q4_step_done(Q4T_HC_MIX);
 }
 
 // Run one Qwen4 dense trunk (HC Attn -> DeltaNet/FullGQA -> Attn Inject -> HC FFN -> Router -> Shared Expert)
@@ -9779,6 +9944,9 @@ static void run_qwen4_trunk_inplace(
     float *scores        = (float *)(vbase + 224u * 1024u); // 256 KB
     float beta_alpha[64], attn_inj[4];
 
+    g_q4_step_last = read_utimer();
+    g_q4_step_ticks[Q4T_LAYERS]++; // A count, not a time.
+
     // 1. Attention Hyper-Connection mix
     dsp_hc_mix(
         g_q4_h_streams, slab,
@@ -9810,10 +9978,12 @@ static void run_qwen4_trunk_inplace(
             slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
             qkv_dim + inner, hs, qkv_gate_buf
         );
+        q4_step_done(Q4T_QKV);
         dispatch_f32_gemv(
             (const float *)(slab + L->beta_alpha_f32_off), NULL,
             g_q4_mixed_in, beta_alpha, NULL, 2u * n_vh, hs
         );
+        q4_step_done(Q4T_BETA);
 
         g_ctx.job_kind = JOB_KIND_CONV_SILU;
         g_ctx.conv_job.qkv_in = qkv_gate_buf;
@@ -9822,6 +9992,7 @@ static void run_qwen4_trunk_inplace(
         g_ctx.conv_job.conv_out = conv_out;
         g_ctx.conv_job.qkv_dim = qkv_dim;
         dispatch_current_job();
+        q4_step_done(Q4T_CONV);
 
         g_ctx.job_kind = JOB_KIND_DELTANET;
         g_ctx.dn_job.q_all = conv_out;
@@ -9842,6 +10013,7 @@ static void run_qwen4_trunk_inplace(
         g_ctx.dn_job.eps = eps;
         g_ctx.dn_job.use_sigmoid_gate = 1u;
         dispatch_current_job();
+        q4_step_done(Q4T_DELTANET);
 
         {
             uint32_t out_dt = mat_dtype_at(md, 3u);
@@ -9852,6 +10024,7 @@ static void run_qwen4_trunk_inplace(
                 hs, inner, sublayer_out
             );
         }
+        q4_step_done(Q4T_SSM_OUT);
     } else {
         float *q_gate_buf = qkv_gate_buf;
         float *q_buf = conv_out;
@@ -9860,6 +10033,7 @@ static void run_qwen4_trunk_inplace(
         dispatch_mat_gemv(mat_dtype_at(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_dim * 2u, hs, q_gate_buf);
         dispatch_mat_gemv(mat_dtype_at(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, k_buf);
         dispatch_mat_gemv(mat_dtype_at(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, v_buf);
+        q4_step_done(Q4T_ATTN_QKV);
 
         const float *q_nw = (const float *)(slab + L->q_norm_off);
         for (uint32_t head = 0; head < n_heads; head++) {
@@ -9900,12 +10074,14 @@ static void run_qwen4_trunk_inplace(
         g_ctx.attn_job.seq_len = pos + 1u;
         g_ctx.attn_job.kv_is_fp16 = 0u;
         dispatch_current_job();
+        q4_step_done(Q4T_ATTN);
 
         {
             uint32_t out_dt = mat_dtype_at(md, 3u);
             dispatch_quant_act_ex(attn_out, q_dim, qmask_for_dtype(out_dt), had_at(hp, 1u));
             dispatch_mat_gemv(out_dt, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, sublayer_out);
         }
+        q4_step_done(Q4T_ATTN_OUT);
     }
 
     // 3. Inject attention output into 4 Hyper-Connection streams (HVX vectorized!)
@@ -9926,6 +10102,8 @@ static void run_qwen4_trunk_inplace(
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 2u, g_q4_h_streams, hc * hs);
     }
+
+    q4_step_done(Q4T_INJECT);
 
     // 4. FFN Hyper-Connection mix
     dsp_hc_mix(
@@ -9948,6 +10126,7 @@ static void run_qwen4_trunk_inplace(
         (const float *)(slab + L->router_f32_off), NULL,
         g_q4_mixed_in, router_logits, NULL, n_exp, hs
     );
+    q4_step_done(Q4T_ROUTER);
     float max_r = -1e30f;
     for (uint32_t e = 0; e < n_exp; e++) {
         if (router_logits[e] > max_r) max_r = router_logits[e];
@@ -9990,6 +10169,8 @@ static void run_qwen4_trunk_inplace(
         }
         q4_dbg_record_u32(g_q4_dbg_layer, g_q4_dbg_tok, 4u, rwords, top_k * 2u);
     }
+
+    q4_step_done(Q4T_TOPK);
 
     // 6. Gated Shared Expert (kept hot in g_q4_shexp_out for Method 9!)
     const float *sh_inp = (const float *)(slab + L->shexp_gate_inp_off);
@@ -10052,6 +10233,7 @@ static void run_qwen4_trunk_inplace(
             dv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sv[v], vsc));
         }
     }
+    q4_step_done(Q4T_SHEXP);
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 5u, g_q4_shexp_out, hs);
     }
@@ -10376,6 +10558,7 @@ static inline void dispatch_glu_quant_xb_ex(
 }
 
 #include "qwen4_moe_async.inc"
+#include "step_link.inc"
 
 // Method 10: Batched Multi-Token Q4_G32 Prefill/SpecVerify GEMM on 4-HVX (up to 32 tokens per call, VTCM-backed!)
 // in[0]: dummy (if dsp_va != 0) or weight_buf
@@ -11933,6 +12116,497 @@ static int op_read_gemma4_mtp_kv(remote_arg *pra, uint32_t n_in, uint32_t n_out)
     return 0;
 }
 
+// Method 26: Q2_G32 / Q2_G64 MoE Experts Old-vs-New Benchmark & Bit-Exact Canary Verifier.
+// in[0]: exp_pool (rpcmem, num_pool_experts * (gate_bytes + up_bytes + down_bytes))
+// in[1]: x[hs] f32
+// in[2]: uint32_t[42] { is_g64, hs, inter, top_k, exps_had_log2, gate_bytes, up_bytes, down_bytes,
+//                       num_pool_experts, iters, exp_slot[0..16], top_w_bits[0..16] }
+// out[0]: optional float[16 * hs] (new kernel verification-pass slot outputs if nLen >= 16*hs*4)
+// out[1]: uint64_t[8] { old_ticks, new_ticks, diff_words, canary_status,
+//                       total_weight_bytes, first_diff_info, old_cycles, new_cycles }
+static uint32_t s_q2e_bench_out[32u + 16u * 2048u + 32u] __attribute__((aligned(128)));
+static uint32_t s_q2e_bench_ref[16u * 2048u] __attribute__((aligned(128)));
+static uint32_t s_q2e_bench_w[32u + 16u + 32u] __attribute__((aligned(128)));
+static uint32_t s_q2e_bench_w_ref[16u] __attribute__((aligned(128)));
+
+static int op_q2_experts_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 3u || n_out < 2u) return -1;
+    if (pra[2].buf.nLen < 42u * sizeof(uint32_t) || pra[n_in + 1u].buf.nLen < 8u * sizeof(uint64_t)) return -2;
+
+    const uint32_t *p = (const uint32_t *)pra[2].buf.pv;
+    uint32_t is_g64           = p[0];
+    uint32_t hs               = p[1];
+    uint32_t inter            = p[2];
+    uint32_t top_k            = p[3];
+    uint32_t exps_had_log2    = p[4];
+    uint32_t gate_bytes       = p[5];
+    uint32_t up_bytes         = p[6];
+    uint32_t down_bytes       = p[7];
+    uint32_t num_pool_experts = p[8];
+    uint32_t iters            = p[9] > 0u ? p[9] : 1u;
+
+    if (hs < 512u || hs > 2048u || (hs & 511u) != 0u) return -3;
+    if (inter < 512u || inter > 1024u || (inter & 511u) != 0u) return -3;
+    if (top_k == 0u || top_k > 16u || num_pool_experts == 0u) return -3;
+    if ((gate_bytes & 127u) != 0u || (up_bytes & 127u) != 0u || (down_bytes & 127u) != 0u) return -3;
+    if (pra[1].buf.nLen < (size_t)hs * sizeof(float)) return -3;
+
+    uint64_t exp_stride = (uint64_t)gate_bytes + (uint64_t)up_bytes + (uint64_t)down_bytes;
+    if (exp_stride == 0u || exp_stride * (uint64_t)num_pool_experts > (uint64_t)pra[0].buf.nLen) return -4;
+
+    uint32_t active_slot_mask = 0u;
+    for (uint32_t k = 0; k < top_k; k++) {
+        uint32_t sl = p[10u + k];
+        if (sl >= 16u || (active_slot_mask & (1u << sl))) return -5;
+        active_slot_mask |= (1u << sl);
+    }
+
+    const uint8_t *pool_base = (const uint8_t *)pra[0].buf.pv;
+    const float *x = (const float *)pra[1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 1u].buf.pv;
+
+    const uint32_t CANARY_OUT = 0xA5C35A3Cu;
+    const uint32_t CANARY_SCR = 0xC0FFEE42u;
+    const uint32_t out_total = 32u + 16u * 2048u + 32u;
+    const uint32_t w_total = 32u + 16u + 32u;
+    uint32_t saved_fast = g_q2_experts_fast;
+    uint64_t canary_status = 0ULL;
+    uint64_t diff_words = 0ULL;
+    uint64_t first_diff_info = ~0ULL;
+
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+
+    // 1. Verification pass: run old (fast=0) then new (fast=1) with output & scratch canaries.
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        for (uint32_t i = 0; i < out_total; i++) s_q2e_bench_out[i] = CANARY_OUT;
+        for (uint32_t i = 0; i < w_total; i++) s_q2e_bench_w[i] = CANARY_OUT;
+        for (uint32_t t = 0; t < g_ctx.n_threads; t++) {
+            uint32_t *gb = (uint32_t *)g_q4_thr_gate[t];
+            uint32_t *ub = (uint32_t *)g_q4_thr_up[t];
+            for (uint32_t i = inter; i < 1024u; i++) {
+                gb[i] = CANARY_SCR;
+                ub[i] = CANARY_SCR;
+            }
+        }
+
+        if (is_g64) {
+            hvx_quantize_act_q2g64_range(
+                x, NULL, 0u, exps_had_log2, 0u, hs >> 9,
+                (HVX_Vector *)g_ctx.x_q2g64[0], (HVX_Vector *)g_ctx.x_q2g64[1],
+                (HVX_Vector *)g_ctx.x_q2g64[2], (HVX_Vector *)g_ctx.x_q2g64[3],
+                g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3
+            );
+            hvx_quantize_act_q2g64_pad_tail(hs, g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3);
+            g_ctx.job_kind = JOB_KIND_Q2G64_EXPERTS;
+        } else {
+            quantize_act_q2g32_had(
+                x, hs, exps_had_log2,
+                g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3], g_x_q2g_sc_hf, g_x_q2g_sum_x3
+            );
+            g_ctx.job_kind = JOB_KIND_Q2G32_EXPERTS;
+        }
+
+        g_ctx.q2k_job.top_k = top_k;
+        g_ctx.q2k_job.hs = hs;
+        g_ctx.q2k_job.inter = inter;
+        g_ctx.q2k_job.gate_bytes = gate_bytes;
+        g_ctx.q2k_job.up_bytes = up_bytes;
+        g_ctx.q2k_job.gate_is_q4k = is_g64 ? 3u : 2u;
+        g_ctx.q2k_job.up_is_q4k = is_g64 ? 3u : 2u;
+        g_ctx.q2k_job.down_is_q4k = is_g64 ? 3u : 2u;
+        g_ctx.q2k_job.exps_had_log2 = exps_had_log2;
+        g_ctx.q2k_job.exp_out_base = (float *)(s_q2e_bench_out + 32u);
+        g_ctx.q2k_job.exp_w_base = (float *)(s_q2e_bench_w + 32u);
+        for (uint32_t k = 0u, e_idx = 0u; k < top_k; k++) {
+            g_ctx.q2k_job.exp_dsp_va[k] = (uint32_t)(uintptr_t)(pool_base + (size_t)e_idx * (size_t)exp_stride);
+            g_ctx.q2k_job.exp_slot[k] = (uint8_t)p[10u + k];
+            union { uint32_t u; float f; } wf;
+            wf.u = p[26u + k];
+            g_ctx.q2k_job.top_w[k] = wf.f;
+            if (++e_idx == num_pool_experts) e_idx = 0u;
+        }
+
+        g_q2_experts_fast = pass;
+        dispatch_current_job();
+
+        uint32_t bit_shift = pass * 4u;
+        for (uint32_t i = 0; i < 32u; i++) {
+            if (s_q2e_bench_out[i] != CANARY_OUT || s_q2e_bench_out[32u + 16u * 2048u + i] != CANARY_OUT) {
+                canary_status |= (1ULL << (bit_shift + 0u));
+            }
+            if (s_q2e_bench_w[i] != CANARY_OUT || s_q2e_bench_w[32u + 16u + i] != CANARY_OUT) {
+                canary_status |= (1ULL << (bit_shift + 2u));
+            }
+        }
+        const uint32_t *out_w = s_q2e_bench_out + 32u;
+        const uint32_t *w_w = s_q2e_bench_w + 32u;
+        for (uint32_t s = 0; s < 16u; s++) {
+            if (!(active_slot_mask & (1u << s))) {
+                for (uint32_t r = 0; r < hs; r++) {
+                    if (out_w[s * hs + r] != CANARY_OUT) canary_status |= (1ULL << (bit_shift + 1u));
+                }
+                if (w_w[s] != CANARY_OUT) canary_status |= (1ULL << (bit_shift + 2u));
+            }
+        }
+        for (uint32_t i = 16u * hs; i < 16u * 2048u; i++) {
+            if (out_w[i] != CANARY_OUT) canary_status |= (1ULL << (bit_shift + 1u));
+        }
+        for (uint32_t t = 0; t < g_ctx.n_threads; t++) {
+            const uint32_t *gb = (const uint32_t *)g_q4_thr_gate[t];
+            const uint32_t *ub = (const uint32_t *)g_q4_thr_up[t];
+            for (uint32_t i = inter; i < 1024u; i++) {
+                if (gb[i] != CANARY_SCR || ub[i] != CANARY_SCR) {
+                    canary_status |= (1ULL << (bit_shift + 3u));
+                }
+            }
+        }
+
+        if (pass == 0u) {
+            for (uint32_t i = 0; i < 16u * hs; i++) s_q2e_bench_ref[i] = out_w[i];
+            for (uint32_t i = 0; i < 16u; i++) s_q2e_bench_w_ref[i] = w_w[i];
+        } else {
+            for (uint32_t s = 0; s < 16u; s++) {
+                if (active_slot_mask & (1u << s)) {
+                    for (uint32_t r = 0; r < hs; r++) {
+                        uint32_t idx = s * hs + r;
+                        if (out_w[idx] != s_q2e_bench_ref[idx]) {
+                            if (diff_words == 0ULL) first_diff_info = ((uint64_t)s << 16) | (uint64_t)r;
+                            diff_words++;
+                        }
+                    }
+                    if (w_w[s] != s_q2e_bench_w_ref[s]) diff_words++;
+                }
+            }
+            if (pra[n_in].buf.nLen >= (size_t)16u * hs * sizeof(float)) {
+                __builtin_memcpy(pra[n_in].buf.pv, out_w, (size_t)16u * hs * sizeof(float));
+            }
+        }
+    }
+
+    // 2. Timed DDR benchmark passes: stream across num_pool_experts for old (fast=0) and new (fast=1).
+    uint64_t old_ticks = 0ULL, new_ticks = 0ULL;
+    uint64_t old_cycles = 0ULL, new_cycles = 0ULL;
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        g_q2_experts_fast = pass;
+        uint32_t e_idx = 0u;
+        uint64_t c0 = read_upcycle();
+        uint64_t t0 = read_utimer();
+        for (uint32_t it = 0; it < iters; it++) {
+            if (is_g64) {
+                hvx_quantize_act_q2g64_range(
+                    x, NULL, 0u, exps_had_log2, 0u, hs >> 9,
+                    (HVX_Vector *)g_ctx.x_q2g64[0], (HVX_Vector *)g_ctx.x_q2g64[1],
+                    (HVX_Vector *)g_ctx.x_q2g64[2], (HVX_Vector *)g_ctx.x_q2g64[3],
+                    g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3
+                );
+                hvx_quantize_act_q2g64_pad_tail(hs, g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3);
+                g_ctx.job_kind = JOB_KIND_Q2G64_EXPERTS;
+            } else {
+                quantize_act_q2g32_had(
+                    x, hs, exps_had_log2,
+                    g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3], g_x_q2g_sc_hf, g_x_q2g_sum_x3
+                );
+                g_ctx.job_kind = JOB_KIND_Q2G32_EXPERTS;
+            }
+            for (uint32_t k = 0; k < top_k; k++) {
+                g_ctx.q2k_job.exp_dsp_va[k] = (uint32_t)(uintptr_t)(pool_base + (size_t)e_idx * (size_t)exp_stride);
+                if (++e_idx == num_pool_experts) e_idx = 0u;
+            }
+            dispatch_current_job();
+        }
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+        if (pass == 0u) {
+            old_ticks = t1 - t0;
+            old_cycles = c1 - c0;
+        } else {
+            new_ticks = t1 - t0;
+            new_cycles = c1 - c0;
+        }
+    }
+
+    g_q2_experts_fast = saved_fast;
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+
+    stats[0] = old_ticks;
+    stats[1] = new_ticks;
+    stats[2] = diff_words;
+    stats[3] = canary_status;
+    stats[4] = exp_stride * (uint64_t)top_k * (uint64_t)iters;
+    stats[5] = first_diff_info;
+    stats[6] = old_cycles;
+    stats[7] = new_cycles;
+    return 0;
+}
+
+static uint32_t s_q4s_bench_out[32u + 8192u + 32u] __attribute__((aligned(128)));
+static uint32_t s_q4s_bench_ref[8192u] __attribute__((aligned(128)));
+
+// Method 28: Q4_G32 short-row DDR benchmark & bit-exactness verification.
+// in[0]:  pool of num_pool distinct matrices (modes 0/1) or (gate, up) pairs (modes 2/3)
+// in[1]:  x[cols] f32 input activation
+// in[2]:  uint32_t[10] { mode, rows, cols, sc_off, mat_bytes, num_pool, iters, udma_mode_req, is_silu, reserved }
+//         mode 0 = plain GEMV l2fetch, 1 = plain GEMV UDMA, 2 = fused GLU l2fetch, 3 = fused GLU UDMA
+// out[0]: y[rows] f32 (new output; dequantized active bank for GLU)
+// out[1]: uint64_t[8] { old_ticks, new_ticks, diff_words, canary_status, total_weight_bytes, first_diff_info, packed_udma_flags, new_cycles }
+static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 3u || n_out < 2u) return -1;
+    if (pra[2].buf.nLen < 10u * sizeof(uint32_t) || pra[n_in + 1u].buf.nLen < 8u * sizeof(uint64_t)) return -2;
+
+    const uint32_t *p = (const uint32_t *)pra[2].buf.pv;
+    uint32_t mode          = p[0];
+    uint32_t rows          = p[1];
+    uint32_t cols          = p[2];
+    uint32_t sc_off        = p[3];
+    uint32_t mat_bytes     = p[4];
+    uint32_t num_pool      = p[5];
+    uint32_t iters         = p[6] > 0u ? p[6] : 1u;
+    uint32_t udma_mode_req = p[7];
+    uint32_t is_silu       = p[8];
+
+    if (mode > 3u || rows == 0u || rows > 8192u) return -3;
+    if (cols < 256u || cols > 16384u || (cols & 255u) != 0u) return -3;
+    if (num_pool == 0u || mat_bytes == 0u || (mat_bytes & 127u) != 0u || sc_off >= mat_bytes) return -3;
+    if ((mode == 2u || mode == 3u) && ((rows & 31u) != 0u || rows > 4096u)) return -3;
+    if (pra[1].buf.nLen < (size_t)cols * sizeof(float)) return -3;
+
+    uint32_t is_glu = (mode == 2u || mode == 3u) ? 1u : 0u;
+    uint32_t is_udma = (mode == 1u || mode == 3u) ? 1u : 0u;
+    uint64_t slot_stride = is_glu ? ((uint64_t)mat_bytes * 2ULL) : (uint64_t)mat_bytes;
+    if (slot_stride * (uint64_t)num_pool > (uint64_t)pra[0].buf.nLen) return -4;
+
+    uint32_t eff_udma_mode = is_udma ? (udma_mode_req ? udma_mode_req : (g_udma_default_mode ? g_udma_default_mode : 1u)) : 0u;
+
+    const uint8_t *pool_base = (const uint8_t *)pra[0].buf.pv;
+    const float *x = (const float *)pra[1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 1u].buf.pv;
+
+    const uint32_t CANARY_OUT = 0xA5C35A3Cu;
+    const uint32_t CANARY_GLU = 0x5A3CA5C3u;
+    const uint8_t  CANARY_B   = 0xA5u;
+    const uint16_t CANARY_H   = 0xA55Au;
+    const uint32_t out_total  = 32u + 8192u + 32u;
+
+    uint32_t saved_fast = g_q4_short_fast;
+    uint64_t canary_status = 0ULL;
+    uint64_t diff_words = 0ULL;
+    uint64_t first_diff_info = ~0ULL;
+    uint32_t udma_flags_old = 0u, udma_flags_new = 0u;
+
+    int locked = 0;
+    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+
+    // 1. Verification pass: old (fast=0) vs new (fast=1) on slot 0 with full canaries.
+    uint32_t n_row_groups = rows >> 5;
+    uint32_t glu_pad_end  = (n_row_groups + 63u) & ~63u;
+    uint32_t glu_half     = rows >> 1;
+
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        uint32_t bit_shift = pass * 4u;
+        uint32_t dm_st = 0u, sw_fl = 0u;
+        g_q4_short_fast = pass;
+
+        if (!is_glu) {
+            for (uint32_t i = 0u; i < out_total; i++) s_q4s_bench_out[i] = CANARY_OUT;
+            dispatch_quant_act(x, cols);
+            const uint8_t *qs0 = pool_base;
+            const uint16_t *sc0 = (const uint16_t *)(pool_base + sc_off);
+            if (is_udma) {
+                dispatch_q4_gemv_udma(qs0, sc0, rows, cols, 0u, (float *)(s_q4s_bench_out + 32u), eff_udma_mode, UDMA_DEFAULT_TILE_CAP, &dm_st, &sw_fl);
+            } else {
+                dispatch_q4_gemv(qs0, sc0, rows, cols, 0u, (float *)(s_q4s_bench_out + 32u));
+            }
+            if (pass == 0u) udma_flags_old |= sw_fl;
+            else            udma_flags_new |= sw_fl;
+
+            for (uint32_t i = 0u; i < 32u; i++) {
+                if (s_q4s_bench_out[i] != CANARY_OUT || s_q4s_bench_out[32u + 8192u + i] != CANARY_OUT) {
+                    canary_status |= (1ULL << (bit_shift + 0u));
+                }
+            }
+            const uint32_t *out_w = s_q4s_bench_out + 32u;
+            for (uint32_t i = rows; i < 8192u; i++) {
+                if (out_w[i] != CANARY_OUT) canary_status |= (1ULL << (bit_shift + 1u));
+            }
+
+            if (pass == 0u) {
+                for (uint32_t i = 0u; i < rows; i++) s_q4s_bench_ref[i] = out_w[i];
+            } else {
+                for (uint32_t i = 0u; i < rows; i++) {
+                    if (out_w[i] != s_q4s_bench_ref[i]) {
+                        if (diff_words == 0ULL) first_diff_info = (uint64_t)i;
+                        diff_words++;
+                    }
+                }
+                if (pra[n_in].buf.nLen >= (size_t)rows * sizeof(float)) {
+                    __builtin_memcpy(pra[n_in].buf.pv, out_w, (size_t)rows * sizeof(float));
+                }
+            }
+        } else {
+            dispatch_quant_act(x, cols);
+            // Plant tail canaries in the destination Q4 bank that prepare_glu_dst_bank will pick.
+            uint32_t nxt = g_ctx.act_bank ^ 1u;
+            for (uint32_t i = 0u; i < 64u; i++) {
+                ((uint8_t *)g_x_lo_l2[nxt])[glu_half + i] = CANARY_B;
+                ((uint8_t *)g_x_hi_l2[nxt])[glu_half + i] = CANARY_B;
+            }
+            for (uint32_t g = 0u; g < 32u; g++) {
+                g_x_sc_hf_l2[nxt][glu_pad_end + g] = CANARY_H;
+                ((uint32_t *)g_x_sc_f32_l2[nxt])[glu_pad_end + g] = CANARY_GLU;
+                ((uint32_t *)g_x_sum_l2[nxt])[glu_pad_end + g] = CANARY_GLU;
+            }
+
+            const uint8_t *g_qs = pool_base;
+            const uint16_t *g_sc = (const uint16_t *)(pool_base + sc_off);
+            const uint8_t *u_qs = pool_base + mat_bytes;
+            const uint16_t *u_sc = (const uint16_t *)(pool_base + mat_bytes + sc_off);
+            dispatch_q4_gemv_glu_quant_common(
+                g_qs, g_sc, u_qs, u_sc, rows, cols, is_silu, MAT_DTYPE_Q4_G32, 0u,
+                eff_udma_mode, &dm_st, &sw_fl
+            );
+            if (pass == 0u) udma_flags_old |= sw_fl;
+            else            udma_flags_new |= sw_fl;
+
+            for (uint32_t i = 0u; i < 64u; i++) {
+                if (((const uint8_t *)g_ctx.x_lo)[glu_half + i] != CANARY_B ||
+                    ((const uint8_t *)g_ctx.x_hi)[glu_half + i] != CANARY_B) {
+                    canary_status |= (1ULL << (bit_shift + 0u));
+                }
+            }
+            for (uint32_t g = 0u; g < 32u; g++) {
+                if (g_ctx.x_sc_hf[glu_pad_end + g] != CANARY_H ||
+                    ((const uint32_t *)g_ctx.x_sc_f32)[glu_pad_end + g] != CANARY_GLU ||
+                    ((const uint32_t *)g_ctx.x_sum_x8)[glu_pad_end + g] != CANARY_GLU) {
+                    canary_status |= (1ULL << (bit_shift + 1u));
+                }
+            }
+
+            // Pack committed bank into word array for bit-exact comparison:
+            // [0 .. rows/8): x_lo words, [rows/8 .. rows/4): x_hi words,
+            // then sc_f32[n_row_groups], sum_x8[n_row_groups], sc_hf[n_row_groups/2]
+            uint32_t w_half = glu_half >> 2;
+            uint32_t w_off = 0u;
+            if (pass == 0u) {
+                const uint32_t *lo_w = (const uint32_t *)g_ctx.x_lo;
+                const uint32_t *hi_w = (const uint32_t *)g_ctx.x_hi;
+                const uint32_t *sf_w = (const uint32_t *)g_ctx.x_sc_f32;
+                const uint32_t *sm_w = (const uint32_t *)g_ctx.x_sum_x8;
+                for (uint32_t i = 0u; i < w_half; i++) s_q4s_bench_ref[w_off++] = lo_w[i];
+                for (uint32_t i = 0u; i < w_half; i++) s_q4s_bench_ref[w_off++] = hi_w[i];
+                for (uint32_t g = 0u; g < n_row_groups; g++) s_q4s_bench_ref[w_off++] = sf_w[g];
+                for (uint32_t g = 0u; g < n_row_groups; g++) s_q4s_bench_ref[w_off++] = sm_w[g];
+                for (uint32_t g = 0u; g < n_row_groups; g++) s_q4s_bench_ref[w_off++] = (uint32_t)g_ctx.x_sc_hf[g];
+            } else {
+                const uint32_t *lo_w = (const uint32_t *)g_ctx.x_lo;
+                const uint32_t *hi_w = (const uint32_t *)g_ctx.x_hi;
+                const uint32_t *sf_w = (const uint32_t *)g_ctx.x_sc_f32;
+                const uint32_t *sm_w = (const uint32_t *)g_ctx.x_sum_x8;
+                for (uint32_t i = 0u; i < w_half; i++, w_off++) {
+                    if (lo_w[i] != s_q4s_bench_ref[w_off]) {
+                        if (diff_words == 0ULL) first_diff_info = (1ULL << 32) | i;
+                        diff_words++;
+                    }
+                }
+                for (uint32_t i = 0u; i < w_half; i++, w_off++) {
+                    if (hi_w[i] != s_q4s_bench_ref[w_off]) {
+                        if (diff_words == 0ULL) first_diff_info = (2ULL << 32) | i;
+                        diff_words++;
+                    }
+                }
+                for (uint32_t g = 0u; g < n_row_groups; g++, w_off++) {
+                    if (sf_w[g] != s_q4s_bench_ref[w_off]) {
+                        if (diff_words == 0ULL) first_diff_info = (3ULL << 32) | g;
+                        diff_words++;
+                    }
+                }
+                for (uint32_t g = 0u; g < n_row_groups; g++, w_off++) {
+                    if (sm_w[g] != s_q4s_bench_ref[w_off]) {
+                        if (diff_words == 0ULL) first_diff_info = (4ULL << 32) | g;
+                        diff_words++;
+                    }
+                }
+                for (uint32_t g = 0u; g < n_row_groups; g++, w_off++) {
+                    if ((uint32_t)g_ctx.x_sc_hf[g] != s_q4s_bench_ref[w_off]) {
+                        if (diff_words == 0ULL) first_diff_info = (5ULL << 32) | g;
+                        diff_words++;
+                    }
+                }
+                if (pra[n_in].buf.nLen >= (size_t)rows * sizeof(float)) {
+                    float *y_deq = (float *)pra[n_in].buf.pv;
+                    for (uint32_t g = 0u; g < n_row_groups; g++) {
+                        float sc = g_ctx.x_sc_f32[g];
+                        const int8_t *lo = g_ctx.x_lo + (g << 4);
+                        const int8_t *hi = g_ctx.x_hi + (g << 4);
+                        for (uint32_t j = 0u; j < 16u; j++) {
+                            y_deq[(g << 5) + j]       = (float)lo[j] * sc;
+                            y_deq[(g << 5) + 16u + j] = (float)hi[j] * sc;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Timed DDR benchmark passes: stream across num_pool copies for old (fast=0) and new (fast=1).
+    uint64_t old_ticks = 0ULL, new_ticks = 0ULL, new_cycles = 0ULL;
+    for (uint32_t pass = 0u; pass < 2u; pass++) {
+        g_q4_short_fast = pass;
+        uint32_t s_idx = 0u;
+        uint32_t dm_st = 0u, sw_fl = 0u;
+        if (!is_glu) {
+            dispatch_quant_act(x, cols);
+        }
+        uint64_t c0 = read_upcycle();
+        uint64_t t0 = read_utimer();
+        for (uint32_t it = 0u; it < iters; it++) {
+            const uint8_t *base = pool_base + (size_t)s_idx * (size_t)slot_stride;
+            if (!is_glu) {
+                const uint16_t *sc = (const uint16_t *)(base + sc_off);
+                if (is_udma) {
+                    dispatch_q4_gemv_udma(base, sc, rows, cols, 0u, (float *)(s_q4s_bench_out + 32u), eff_udma_mode, UDMA_DEFAULT_TILE_CAP, &dm_st, &sw_fl);
+                } else {
+                    dispatch_q4_gemv(base, sc, rows, cols, 0u, (float *)(s_q4s_bench_out + 32u));
+                }
+            } else {
+                dispatch_quant_act(x, cols);
+                const uint8_t *g_qs = base;
+                const uint16_t *g_sc = (const uint16_t *)(base + sc_off);
+                const uint8_t *u_qs = base + mat_bytes;
+                const uint16_t *u_sc = (const uint16_t *)(base + mat_bytes + sc_off);
+                dispatch_q4_gemv_glu_quant_common(
+                    g_qs, g_sc, u_qs, u_sc, rows, cols, is_silu, MAT_DTYPE_Q4_G32, 0u,
+                    eff_udma_mode, &dm_st, &sw_fl
+                );
+            }
+            if (++s_idx == num_pool) s_idx = 0u;
+        }
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+        if (pass == 0u) {
+            old_ticks = t1 - t0;
+            udma_flags_old |= sw_fl;
+        } else {
+            new_ticks = t1 - t0;
+            new_cycles = c1 - c0;
+            udma_flags_new |= sw_fl;
+        }
+    }
+
+    g_q4_short_fast = saved_fast;
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+
+    stats[0] = old_ticks;
+    stats[1] = new_ticks;
+    stats[2] = diff_words;
+    stats[3] = canary_status;
+    stats[4] = slot_stride * (uint64_t)iters;
+    stats[5] = first_diff_info;
+    stats[6] = (uint64_t)udma_flags_old | ((uint64_t)udma_flags_new << 32);
+    stats[7] = new_cycles;
+    return 0;
+}
+
 static int op_shutdown(void) {
     if (!g_ctx.initialized) return 0;
     __atomic_store_n(&g_ctx.stop_flag, 1u, __ATOMIC_SEQ_CST);
@@ -11990,6 +12664,9 @@ int aegon_dsp_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
         case 23: return op_q2_trunk_bench(pra, n_in, n_out);
         case 24: return op_q2_glu_bench(pra, n_in, n_out);
         case 25: return op_read_gemma4_mtp_kv(pra, n_in, n_out);
+        case 26: return op_q2_experts_bench(pra, n_in, n_out);
+        case 27: return op_step_link_serve(pra, n_in, n_out);
+        case 28: return op_q4_short_bench(pra, n_in, n_out);
         default: return -99;
     }
 }
