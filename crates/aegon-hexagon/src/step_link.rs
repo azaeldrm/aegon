@@ -1,0 +1,381 @@
+//! One long FastRPC call that runs many single-token 35B steps from a mailbox in shared memory.
+//!
+//! A FastRPC call costs about 0.2 ms besides the DSP's own work, and a 35B token needs about 43 of them.
+//! Here a background thread sits in one call (Method 27) while the session writes requests to the mailbox
+//! and spins on the answer. The DSP side is `dsp/aegon_dsp/step_link.inc`.
+//!
+//! The CPU and DSP caches are not assumed to be coherent: each side writes back what it wrote and drops
+//! its copy of what it is about to read.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+pub const METHOD_STEP_LINK_SERVE: u32 = 27;
+/// The DSP leaves the call after this long without a request (20 ms at 19.2 MHz), so a pause between
+/// answers costs no power. The next request starts a new call.
+const IDLE_TICKS: u32 = 384_000;
+const STOP: u32 = u32::MAX;
+const MAX_SYNC: usize = 16;
+const TIMEOUT: Duration = Duration::from_secs(5);
+/// What the DSP answers to an unknown method; `StepLink::new` uses it to check that the link works.
+const RC_UNKNOWN_METHOD: i32 = -99;
+
+pub const STEP_BYTES: usize = 484;
+pub const ROUTE_BYTES: usize = 128;
+
+/// Mirrors `step_link_t` in `step_link.inc`.
+#[repr(C, align(128))]
+pub struct StepLinkMem {
+    cmd_seq: AtomicU32,
+    method: u32,
+    n_sync: u32,
+    sync_bytes: u32,
+    sync_va: [u32; MAX_SYNC],
+    _pad0: [u32; 12],
+    aux: [f32; 128],
+    step: [u8; STEP_BYTES],
+    _pad1: [u32; 7],
+    done_seq: AtomicU32,
+    rc: i32,
+    _pad2: [u32; 30],
+    stats: [u64; 4],
+    _pad3: [u32; 24],
+    route: [u8; ROUTE_BYTES],
+    h_out: [f32; 4 * 2048],
+}
+const _: () = {
+    assert!(std::mem::offset_of!(StepLinkMem, aux) == 128);
+    assert!(std::mem::offset_of!(StepLinkMem, done_seq) == 1152);
+    assert!(std::mem::offset_of!(StepLinkMem, stats) == 1280);
+    assert!(std::mem::offset_of!(StepLinkMem, h_out) == 1536);
+};
+
+/// Write the CPU's cached copy of `[ptr, ptr + len)` back to memory.
+pub fn cache_write_back(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: cache maintenance does not change memory contents; the caller owns the range.
+    unsafe {
+        let mut p = ptr as usize & !63; // 64-byte lines on every Armv9 core
+        while p < ptr as usize + len {
+            std::arch::asm!("dc cvac, {}", in(reg) p, options(nostack, preserves_flags));
+            p += 64;
+        }
+        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (ptr, len);
+}
+
+/// Drop the CPU's cached copy of a range the DSP wrote. The CPU must not have unwritten changes in it.
+fn cache_invalidate(ptr: *const u8, len: usize) {
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: as above; user space only has "clean and invalidate", which is safe on clean lines.
+    unsafe {
+        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        let mut p = ptr as usize & !63;
+        while p < ptr as usize + len {
+            std::arch::asm!("dc civac, {}", in(reg) p, options(nostack, preserves_flags));
+            p += 64;
+        }
+        std::arch::asm!("dsb sy", options(nostack, preserves_flags));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (ptr, len);
+}
+
+#[derive(Default)]
+struct Control {
+    /// Start serving, with this as the last finished sequence number.
+    start: Option<u32>,
+    quit: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Shared {
+    control: Mutex<Control>,
+    wake: Condvar,
+    serving: AtomicBool,
+}
+
+/// Runs the serving call. Argument: `{ mailbox DSP address, last finished seq, idle limit }`.
+pub type ServeFn = Box<dyn Fn([u32; 3]) -> Result<(), String> + Send>;
+
+pub struct StepLink {
+    mem: *mut StepLinkMem,
+    seq: u32,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+// SAFETY: `mem` is only accessed through `&mut self`; the DSP follows the mailbox protocol.
+unsafe impl Send for StepLink {}
+
+impl StepLink {
+    /// `mem` must be zeroed memory that outlives the link and is mapped on the DSP at `dsp_va`.
+    /// Checks the link with an empty request.
+    ///
+    /// # Safety
+    /// `mem` must be valid for reads and writes, and nothing else may use it.
+    pub unsafe fn new(mem: *mut StepLinkMem, dsp_va: u32, serve: ServeFn) -> Result<Self, String> {
+        cache_write_back(mem.cast(), std::mem::size_of::<StepLinkMem>());
+        let shared = Arc::new(Shared::default());
+        let sh = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("aegon-step-link".into())
+            .spawn(move || {
+                loop {
+                    let last = {
+                        let mut c = sh.control.lock().unwrap();
+                        loop {
+                            if let Some(last) = c.start.take() {
+                                break last;
+                            }
+                            if c.quit {
+                                return;
+                            }
+                            c = sh.wake.wait(c).unwrap();
+                        }
+                    };
+                    let res = serve([dsp_va, last, IDLE_TICKS]);
+                    if let Err(e) = res {
+                        sh.control.lock().unwrap().error = Some(e);
+                    }
+                    sh.serving.store(false, Ordering::Release);
+                }
+            })
+            .map_err(|e| format!("step link thread: {e}"))?;
+        let mut link = Self { mem, seq: 0, shared, thread: Some(thread) };
+        link.post(0, &[0; STEP_BYTES], &[0.0; 128], &[], 0)?;
+        match link.wait_rc()? {
+            RC_UNKNOWN_METHOD => Ok(link),
+            rc => Err(format!("step link check answered {rc}")),
+        }
+    }
+
+    fn start_serving(&self, last_done: u32) {
+        self.shared.serving.store(true, Ordering::Release);
+        self.shared.control.lock().unwrap().start = Some(last_done);
+        self.shared.wake.notify_one();
+    }
+
+    /// Send a request without waiting. `sync_va` are the DSP addresses of expert slots the CPU has
+    /// refilled; the caller has already written them back with `cache_write_back`.
+    pub fn post(
+        &mut self,
+        method: u32,
+        step: &[u8; STEP_BYTES],
+        aux: &[f32; 128],
+        sync_va: &[u32],
+        sync_bytes: usize,
+    ) -> Result<(), String> {
+        if sync_va.len() > MAX_SYNC {
+            return Err(format!("step link: {} slots to sync, limit {MAX_SYNC}", sync_va.len()));
+        }
+        // SAFETY: we own `mem`, and the DSP reads the request only after `cmd_seq` changes.
+        unsafe {
+            let m = self.mem;
+            (*m).step = *step;
+            (*m).aux = *aux;
+            (&mut (*m).sync_va)[..sync_va.len()].copy_from_slice(sync_va);
+            (*m).n_sync = sync_va.len() as u32;
+            (*m).sync_bytes = sync_bytes as u32;
+            (*m).method = method;
+        }
+        self.publish();
+        if !self.shared.serving.load(Ordering::Acquire) {
+            self.start_serving(self.seq.wrapping_sub(1));
+        }
+        Ok(())
+    }
+
+    /// Make the written request visible, sequence number last.
+    fn publish(&mut self) {
+        self.seq = self.seq.wrapping_add(1);
+        cache_write_back(self.mem.cast(), std::mem::offset_of!(StepLinkMem, done_seq));
+        // SAFETY: valid for the lifetime of the link.
+        unsafe { (*self.mem).cmd_seq.store(self.seq, Ordering::Release) };
+        cache_write_back(self.mem.cast(), 64);
+    }
+
+    fn finished(&self) -> bool {
+        // SAFETY: valid for the lifetime of the link; the CPU never writes this line.
+        unsafe {
+            let done = &raw const (*self.mem).done_seq;
+            cache_invalidate(done.cast(), 8);
+            (*done).load(Ordering::Acquire) == self.seq
+        }
+    }
+
+    fn wait_rc(&mut self) -> Result<i32, String> {
+        let t0 = Instant::now();
+        let mut spins = 0u32;
+        while !self.finished() {
+            spins = spins.wrapping_add(1);
+            std::hint::spin_loop();
+            if spins % 256 != 0 {
+                continue;
+            }
+            if !self.shared.serving.load(Ordering::Acquire) && !self.finished() {
+                // The call ended before it saw this request: it was idle too long, or it failed.
+                if let Some(e) = self.shared.control.lock().unwrap().error.take() {
+                    return Err(format!("step link: {e}"));
+                }
+                self.start_serving(self.seq.wrapping_sub(1));
+            }
+            if t0.elapsed() > TIMEOUT {
+                return Err("step link: no answer from the DSP".into());
+            }
+        }
+        // SAFETY: the DSP has finished writing this answer.
+        Ok(unsafe { (*self.mem).rc })
+    }
+
+    /// Wait for the request sent last. `h_out` gets the first floats of the step's hidden output.
+    pub fn wait(
+        &mut self,
+        stats: &mut [u64; 4],
+        route: Option<&mut [u8; ROUTE_BYTES]>,
+        h_out: &mut [f32],
+    ) -> Result<(), String> {
+        let rc = self.wait_rc()?;
+        if rc != 0 {
+            return Err(format!("step link: DSP step failed: {rc}"));
+        }
+        let out = std::mem::offset_of!(StepLinkMem, stats);
+        let len = std::mem::offset_of!(StepLinkMem, h_out) - out + h_out.len() * 4;
+        // SAFETY: the DSP has finished writing, and `h_out` is bounds-checked by the slice below.
+        unsafe {
+            cache_invalidate(self.mem.cast::<u8>().add(out), len);
+            *stats = (*self.mem).stats;
+            if let Some(r) = route {
+                *r = (*self.mem).route;
+            }
+            h_out.copy_from_slice(&(&(*self.mem).h_out)[..h_out.len()]);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StepLink {
+    fn drop(&mut self) {
+        // SAFETY: as in `post`.
+        unsafe { (*self.mem).method = STOP };
+        self.publish();
+        self.shared.control.lock().unwrap().quit = true;
+        self.shared.wake.notify_one();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A stand-in for `op_step_link_serve`: adds the step's first byte to `aux` and returns it in `h_out`.
+    fn fake_dsp(mem: usize, calls: Arc<AtomicUsize>, idle: Duration) -> ServeFn {
+        Box::new(move |[va, mut last, _]| {
+            assert_eq!(va, 0x1000);
+            calls.fetch_add(1, Ordering::SeqCst);
+            let m = mem as *mut StepLinkMem;
+            let mut t = Instant::now();
+            loop {
+                // SAFETY: the test keeps the mailbox alive and follows the protocol.
+                unsafe {
+                    let seq = (*m).cmd_seq.load(Ordering::Acquire);
+                    if seq == last {
+                        if t.elapsed() > idle {
+                            return Ok(());
+                        }
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let stop = (*m).method == STOP;
+                    if !stop {
+                        (*m).rc = if (*m).method == 9 { 0 } else { RC_UNKNOWN_METHOD };
+                        for i in 0..128 {
+                            (*m).h_out[i] = (*m).aux[i] + (*m).step[0] as f32;
+                        }
+                        (*m).stats = [seq as u64, (*m).n_sync as u64, (*m).sync_va[0] as u64, (*m).sync_bytes as u64];
+                        (*m).route = [(*m).step[1]; ROUTE_BYTES];
+                    }
+                    last = seq;
+                    (*m).done_seq.store(seq, Ordering::Release);
+                    if stop {
+                        return Ok(());
+                    }
+                }
+                t = Instant::now();
+            }
+        })
+    }
+
+    fn mailbox() -> Box<StepLinkMem> {
+        // SAFETY: all fields are plain numbers.
+        unsafe { Box::new(std::mem::zeroed()) }
+    }
+
+    fn run_steps(link: &mut StepLink, n: usize, pause: Duration) {
+        for i in 0..n {
+            let mut step = [0u8; STEP_BYTES];
+            step[0] = i as u8;
+            step[1] = !(i as u8);
+            let aux: [f32; 128] = std::array::from_fn(|k| (k * 1000 + i) as f32);
+            link.post(9, &step, &aux, &[i as u32 + 7], 4096).unwrap();
+            let (mut stats, mut route, mut h) = ([0; 4], [0; ROUTE_BYTES], [0.0; 128]);
+            link.wait(&mut stats, Some(&mut route), &mut h).unwrap();
+            assert_eq!(stats[1..], [1, i as u64 + 7, 4096]);
+            assert!(route.iter().all(|&b| b == !(i as u8)));
+            assert!(h.iter().zip(&aux).all(|(h, a)| *h == a + (i as u8) as f32));
+            std::thread::sleep(pause);
+        }
+    }
+
+    #[test]
+    fn steps_share_one_call() {
+        let mut mem = mailbox();
+        let p: *mut StepLinkMem = &mut *mem;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut link = unsafe { StepLink::new(p, 0x1000, fake_dsp(p as usize, calls.clone(), TIMEOUT)) }.unwrap();
+        run_steps(&mut link, 2000, Duration::ZERO);
+        drop(link);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn idle_call_is_restarted() {
+        let mut mem = mailbox();
+        let p: *mut StepLinkMem = &mut *mem;
+        let calls = Arc::new(AtomicUsize::new(0));
+        // The pause is close to the idle limit, so requests also land while the call is ending.
+        let idle = Duration::from_micros(200);
+        let mut link = unsafe { StepLink::new(p, 0x1000, fake_dsp(p as usize, calls.clone(), idle)) }.unwrap();
+        run_steps(&mut link, 1000, Duration::from_micros(150));
+        std::thread::sleep(Duration::from_millis(5));
+        run_steps(&mut link, 1, Duration::ZERO);
+        drop(link);
+        assert!(calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    fn failures_are_reported() {
+        let mut mem = mailbox();
+        let p: *mut StepLinkMem = &mut *mem;
+        let res = unsafe { StepLink::new(p, 0x1000, Box::new(|_| Err("no such method".into()))) };
+        assert!(res.err().unwrap().contains("no such method"));
+
+        let mut mem = mailbox();
+        let p: *mut StepLinkMem = &mut *mem;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut link = unsafe { StepLink::new(p, 0x1000, fake_dsp(p as usize, calls, TIMEOUT)) }.unwrap();
+        assert!(link.post(9, &[0; STEP_BYTES], &[0.0; 128], &[0; 17], 1).is_err());
+        link.post(3, &[0; STEP_BYTES], &[0.0; 128], &[], 0).unwrap();
+        assert!(link.wait(&mut [0; 4], None, &mut []).unwrap_err().contains("-99"));
+        run_steps(&mut link, 3, Duration::ZERO);
+    }
+}

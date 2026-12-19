@@ -1,0 +1,115 @@
+// ============================================================================
+// Step link: one long FastRPC call (Method 27) that runs single-token Qwen4 steps from a mailbox in
+// shared memory. A separate FastRPC call per step costs ~0.2 ms of waiting, ~43 times per token.
+//
+// The host writes a request, then `cmd_seq`. The DSP runs the same op functions as the normal methods
+// on the mailbox buffers, writes the response back to memory, then `done_seq`. Neither side relies on
+// the CPU and DSP caches being coherent: each cleans what it wrote and invalidates what it reads.
+// ============================================================================
+#define STEP_LINK_STOP 0xFFFFFFFFu
+#define STEP_LINK_MAX_SYNC 16u
+
+typedef struct {
+    // Written by the host.
+    uint32_t cmd_seq;
+    uint32_t method;
+    uint32_t n_sync;                        // expert slots filled by the CPU since the DSP last read them
+    uint32_t sync_bytes;
+    uint32_t sync_va[STEP_LINK_MAX_SYNC];
+    uint32_t _pad0[12];
+    float    aux[128];
+    qwen4_moe_step_desc_t step;
+    uint32_t _pad1[7];
+    // Written by the DSP.
+    uint32_t done_seq;
+    int32_t  rc;
+    uint32_t _pad2[30];
+    uint64_t stats[4];
+    uint32_t _pad3[24];
+    qwen4_route_out_t route;
+    float    h_out[4 * 2048];
+} step_link_t;
+_Static_assert(__builtin_offsetof(step_link_t, aux) == 128u, "step_link_t ABI mismatch with Rust StepLinkMem");
+_Static_assert(__builtin_offsetof(step_link_t, done_seq) == 1152u, "step_link_t ABI mismatch with Rust StepLinkMem");
+_Static_assert(__builtin_offsetof(step_link_t, stats) == 1280u, "step_link_t ABI mismatch with Rust StepLinkMem");
+_Static_assert(__builtin_offsetof(step_link_t, h_out) == 1536u, "step_link_t ABI mismatch with Rust StepLinkMem");
+
+// Drop stale copies of refilled expert slots from the DSP caches, split over the worker threads.
+// The DSP never writes these slots, so "clean and invalidate" only invalidates.
+static void run_step_link_sync_slice(uint32_t tid) {
+    const step_link_t *m = (const step_link_t *)g_ctx.step_link_mem;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t chunk = ((m->sync_bytes + nt - 1u) / nt + 127u) & ~127u;
+    uint32_t b0 = tid * chunk;
+    if (b0 >= m->sync_bytes) return;
+    uint32_t len = m->sync_bytes - b0;
+    if (len > chunk) len = chunk;
+    for (uint32_t i = 0; i < m->n_sync; i++) {
+        udma_dcache_clean_range((const uint8_t *)(uintptr_t)m->sync_va[i] + b0, len);
+    }
+}
+
+static int32_t step_link_run(step_link_t *m) {
+    if (m->method != 9u && m->method != 14u && m->method != 15u) return -99;
+    if (m->n_sync > STEP_LINK_MAX_SYNC) return -2;
+    if (m->n_sync > 0u) {
+        g_ctx.step_link_mem = m;
+        g_ctx.job_kind = JOB_KIND_STEP_LINK_SYNC;
+        dispatch_current_job();
+    }
+    remote_arg pra[5];
+    pra[0].buf.pv = &m->step;
+    pra[0].buf.nLen = sizeof(m->step);
+    if (m->method == 14u) {
+        pra[1].buf.pv = m->stats;
+        pra[1].buf.nLen = sizeof(m->stats);
+        return op_run_qwen4_moe_hits(pra, 1u, 1u);
+    }
+    pra[1].buf.pv = m->aux;
+    pra[1].buf.nLen = sizeof(m->aux);
+    pra[2].buf.pv = &m->route;
+    pra[2].buf.nLen = sizeof(m->route);
+    pra[3].buf.pv = m->h_out;
+    pra[3].buf.nLen = sizeof(m->h_out);
+    pra[4].buf.pv = m->stats;
+    pra[4].buf.nLen = sizeof(m->stats);
+    return (m->method == 9u) ? op_run_qwen4_moe_and_next(pra, 2u, 3u) : op_run_qwen4_moe_finish(pra, 2u, 3u);
+}
+
+// Method 27. in[0]: { mailbox DSP address, last finished seq, idle limit in utimer ticks }.
+// Returns when told to stop or after the idle limit, so a paused or dead host leaves nothing spinning.
+static int op_step_link_serve(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    (void)n_out;
+    if (!g_ctx.initialized || n_in < 1u || pra[0].buf.nLen < 12u) return -1;
+    const uint32_t *p = (const uint32_t *)pra[0].buf.pv;
+    step_link_t *m = (step_link_t *)(uintptr_t)p[0];
+    uint32_t last = p[1];
+    uint32_t idle_limit = p[2];
+    if (m == NULL || (((uintptr_t)m) & 127u) != 0u) return -2;
+
+    uint64_t t_idle = read_utimer();
+    for (;;) {
+        udma_dcache_clean_range(m, 128u);
+        uint32_t seq = __atomic_load_n(&m->cmd_seq, __ATOMIC_ACQUIRE);
+        if (seq == last) {
+            if (read_utimer() - t_idle > idle_limit) return 0;
+            __asm__ volatile("pause(#64)");
+            continue;
+        }
+        // `cmd_seq` was written last, so the rest of the request is complete; read it again.
+        udma_dcache_clean_range(m, 1152u);
+        uint32_t stop = (m->method == STEP_LINK_STOP);
+        m->rc = stop ? 0 : step_link_run(m);
+        if (!stop) {
+            uint32_t out_bytes = 256u;
+            if (m->method != 14u && m->step.return_h_streams == 1u) out_bytes += m->step.hc * m->step.hs * 4u;
+            if (m->method != 14u && m->step.return_h_streams == 2u) out_bytes += m->step.hs * 4u;
+            udma_dcache_clean_range(m->stats, out_bytes);
+        }
+        last = seq;
+        __atomic_store_n(&m->done_seq, seq, __ATOMIC_RELEASE);
+        udma_dcache_clean_range(&m->done_seq, 128u);
+        if (stop) return 0;
+        t_idle = read_utimer();
+    }
+}

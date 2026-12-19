@@ -1125,6 +1125,11 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
             if (dst == NULL || pra[1].buf.nLen < bytes) return -3;
             __builtin_memcpy(dst, pra[1].buf.pv, bytes);
             return 0;
+        } else if (D->flags == 5u) {
+            if (pra[n_in].buf.nLen < sizeof(g_q4_step_ticks)) return -3;
+            __builtin_memcpy(pra[n_in].buf.pv, g_q4_step_ticks, sizeof(g_q4_step_ticks));
+            __builtin_memset(g_q4_step_ticks, 0, sizeof(g_q4_step_ticks));
+            return 0;
         }
         return -4;
     }

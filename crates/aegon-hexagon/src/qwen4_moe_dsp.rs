@@ -35,6 +35,7 @@ use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::step_link::{METHOD_STEP_LINK_SERVE, ROUTE_BYTES, STEP_BYTES, StepLink, StepLinkMem, cache_write_back};
 use crate::{
     MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat, mat_dtype_at, merge_group_had, pack_had_log2,
     pack_mat_dtype, validate_had_log2,
@@ -245,7 +246,22 @@ struct Qwen4MoeStepDesc {
     exp_slot: [u8; 16],
     next_layer: Qwen4LayerDesc,
 }
-const _: () = assert!(std::mem::size_of::<Qwen4MoeStepDesc>() == 484);
+const _: () = assert!(std::mem::size_of::<Qwen4MoeStepDesc>() == STEP_BYTES);
+const _: () = assert!(std::mem::size_of::<Qwen4RouteOut>() == ROUTE_BYTES);
+
+impl Qwen4MoeStepDesc {
+    fn as_bytes(&self) -> &[u8; STEP_BYTES] {
+        // SAFETY: same size (checked above), `repr(C)`, no padding.
+        unsafe { &*(self as *const Self).cast() }
+    }
+}
+
+impl Qwen4RouteOut {
+    fn as_bytes_mut(&mut self) -> &mut [u8; ROUTE_BYTES] {
+        // SAFETY: as above; every bit pattern is a valid u32 or f32.
+        unsafe { &mut *(self as *mut Self).cast() }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -1277,6 +1293,8 @@ struct LayerExpertPlan<'a> {
     hits: Vec<(u32, f32, u8)>,
     miss_exec: Vec<(u32, f32, u8)>,
     miss_ptrs: Vec<usize>,
+    /// DSP addresses of `miss_ptrs`.
+    miss_vas: Vec<u32>,
     miss_jobs: Vec<MissJob<'a>>,
 }
 
@@ -1288,6 +1306,12 @@ struct PrefillExpertPlan<'a> {
     /// background-prefetched slots already in RAM that only need FastRPC cache sync.
     miss_jobs: Vec<Option<MissJob<'a>>>,
 }
+
+/// Names of the DSP's `Q4T_*` trunk step timers, in order.
+const Q4_TRUNK_STEPS: [&str; 16] = [
+    "hc_norm", "hc_down", "hc_up", "hc_mix", "qkv", "beta", "conv", "deltanet", "ssm_out", "attn_qkv", "attn",
+    "attn_out", "inject", "router", "topk", "shexp",
+];
 
 /// Hexagon's 19.2 MHz `utimer` ticks to nanoseconds.
 fn utimer_ns(ticks: u64) -> u64 {
@@ -2057,6 +2081,7 @@ impl MoeExpertStore for HexagonExpertCache {
         let mut hits = Vec::with_capacity(k_len);
         let mut miss_exec = Vec::with_capacity(k_len);
         let mut miss_ptrs = Vec::with_capacity(k_len);
+        let mut miss_vas = Vec::with_capacity(k_len);
         let mut miss_jobs = Vec::with_capacity(k_len);
         let mut synced_slots: Vec<usize> = Vec::with_capacity(k_len);
 
@@ -2074,6 +2099,7 @@ impl MoeExpertStore for HexagonExpertCache {
                         if !synced_slots.contains(&slot) {
                             synced_slots.push(slot);
                             miss_ptrs.push(st.ptr as usize);
+                            miss_vas.push(st.dsp_va);
                         }
                     } else if synced_slots.contains(&slot) {
                         // Duplicate of a slot being synced in this same RPC
@@ -2096,6 +2122,7 @@ impl MoeExpertStore for HexagonExpertCache {
                     synced_slots.push(slot);
                     miss_exec.push((st.dsp_va, w, slot_k));
                     miss_ptrs.push(st.ptr as usize);
+                    miss_vas.push(st.dsp_va);
                     if !ready {
                         let src = build_miss_src(weights, layer, en, eid)?;
                         miss_jobs.push(MissJob {
@@ -2111,6 +2138,7 @@ impl MoeExpertStore for HexagonExpertCache {
                     let src = build_miss_src(weights, layer, en, eid)?;
                     miss_exec.push((st.dsp_va, w, slot_k));
                     miss_ptrs.push(st.ptr as usize);
+                    miss_vas.push(st.dsp_va);
                     miss_jobs.push(MissJob {
                         dst_addr: st.ptr as usize,
                         src,
@@ -2127,6 +2155,7 @@ impl MoeExpertStore for HexagonExpertCache {
             hits,
             miss_exec,
             miss_ptrs,
+            miss_vas,
             miss_jobs,
         })
     }
@@ -2849,6 +2878,54 @@ fn next_prev_tokens(cfg: &Qwen4MoeConfig, token_id: u32, prev: [u32; 2]) -> [u32
 
 type PleState = Qwen4MoePleState;
 
+/// The part of the n-gram step that depends only on the tokens, not on the hidden state.
+struct NgramPrep {
+    key_n: Vec<f32>,
+    val: Vec<f32>,
+}
+
+impl NgramPrep {
+    fn new(
+        model: &Qwen4MoeHexagonModel,
+        pool: &CpuPool,
+        ple_w: &PleLayerWeights,
+        token_id: u32,
+        prev: [u32; 2],
+    ) -> Result<Self, String> {
+        let cfg = &model.cfg;
+        let (hs, hc_hs) = (cfg.hidden_size, cfg.hc_hidden_size());
+        let mut emb = vec![0.0f32; cfg.ple_embed_dim()];
+        for (row, e) in ngram_rows(cfg, token_id, prev).zip(emb.chunks_exact_mut(cfg.ple_head_dim)) {
+            model.weights.lookup_row_f32("per_layer_token_embd.weight", row, e)?;
+        }
+        let n = emb.len();
+        let (mut q, mut sc, mut sum) = (vec![0i8; n], vec![0.0f32; n / 32], vec![0i32; n / 32]);
+        quantize_act_q8_g32(&emb, &mut q, &mut sc, &mut sum);
+        let (mut key, mut key_n, mut val) = (vec![0.0f32; hc_hs], vec![0.0f32; hc_hs], vec![0.0f32; hs]);
+        gemv_view_pool(pool, model.weights.matrix(&ple_w.key_proj)?, &emb, &q, &sc, &sum, &mut key);
+        gemv_view_pool(pool, model.weights.matrix(&ple_w.value_proj)?, &emb, &q, &sc, &sum, &mut val);
+        group_rmsnorm(&key, &ple_w.norm_key, hs, cfg.rms_norm_eps, &mut key_n);
+        Ok(Self { key_n, val })
+    }
+}
+
+/// A running `start_ngram_prep`; dropping it waits for the thread, which uses the CPU pool.
+struct NgramAhead(Option<std::thread::JoinHandle<Result<Vec<NgramPrep>, String>>>);
+
+impl NgramAhead {
+    /// The results, once; `None` if there were none to compute or they were already taken.
+    fn take(&mut self) -> Option<Result<Vec<NgramPrep>, String>> {
+        let t = self.0.take()?;
+        Some(t.join().unwrap_or_else(|_| Err("n-gram thread panicked".into())))
+    }
+}
+
+impl Drop for NgramAhead {
+    fn drop(&mut self) {
+        let _ = self.take();
+    }
+}
+
 impl Qwen4MoePleState {
     pub fn new(eos_token_id: u32, state_len: usize, dilation: usize, hc_hs: usize) -> Self {
         Self {
@@ -2961,7 +3038,7 @@ pub struct Qwen4MoeHexagonSession {
     pub model: Arc<Qwen4MoeHexagonModel>,
     pub max_ctx: usize,
     pub pos: usize,
-    pool: CpuPool,
+    pool: Arc<CpuPool>,
     state_ptr: *mut u8,
     state_size: usize,
     state_dsp_va: u64,
@@ -2969,6 +3046,9 @@ pub struct Qwen4MoeHexagonSession {
     snap_size: usize,
     snap_dsp_va: u64,
     expert_cache: HexagonExpertCache,
+    /// Runs decode steps without a FastRPC call each; `None` falls back to one call per step.
+    step_link: Option<StepLink>,
+    step_link_mem: Option<(*mut u8, u64)>,
     lookahead_enabled: bool,
     /// 8-bit router per layer; empty when lookahead is off.
     lookahead_routers: Vec<RouterI8>,
@@ -2976,6 +3056,8 @@ pub struct Qwen4MoeHexagonSession {
     prefetch_top: usize,
     profile: bool,
     prof_tokens: u64,
+    /// Running FNV-1a hash of every decoded token's logits, to compare two builds bit for bit.
+    logits_hash: u64,
     lookahead_hidden: Vec<f32>,
     lookahead_mixed_b: Vec<f32>,
     lookahead_eids: Vec<u32>,
@@ -2993,11 +3075,7 @@ pub struct Qwen4MoeHexagonSession {
     hc_down_act: Vec<f32>,
     hc_up_buf: Vec<f32>,
     mixed_in: Vec<f32>,
-    ple_emb: Vec<f32>,
-    ple_key: Vec<f32>,
-    ple_key_n: Vec<f32>,
     ple_query_n: Vec<f32>,
-    ple_val: Vec<f32>,
     ple_gv: Vec<f32>,
     ple_gv_n: Vec<f32>,
     act_q: Vec<i8>,
@@ -3009,6 +3087,48 @@ pub struct Qwen4MoeHexagonSession {
 }
 
 unsafe impl Send for Qwen4MoeHexagonSession {}
+
+/// Map a mailbox and start the step link (`AEGON_STEP_LINK=0` turns it off).
+fn open_step_link(model: &Qwen4MoeHexagonModel) -> Result<(StepLink, (*mut u8, u64)), String> {
+    if std::env::var("AEGON_STEP_LINK").is_ok_and(|v| v == "0") {
+        return Err("AEGON_STEP_LINK=0".into());
+    }
+    let size = size_of::<StepLinkMem>();
+    let ptr = model.rpc.alloc_rpcmem(size)?;
+    // SAFETY: freshly allocated, `size` bytes.
+    unsafe { std::ptr::write_bytes(ptr, 0, size) };
+    let mapped = model.rpc.to_fd(ptr).and_then(|fd| model.rpc.map_static(fd, ptr as u64, size));
+    let dsp_va = match mapped {
+        Ok(va) => va,
+        Err(e) => {
+            model.rpc.free_rpcmem(ptr);
+            return Err(e);
+        }
+    };
+    let (rpc, handle) = (Arc::clone(&model.rpc), model.dsp_handle);
+    let serve = Box::new(move |params: [u32; 3]| {
+        let mut args = [RemoteArg {
+            buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: size_of_val(&params) },
+        }];
+        rpc.invoke_untimed(handle, METHOD_STEP_LINK_SERVE, 1, 0, &mut args)
+    });
+    let link = if dsp_va == 0 || dsp_va > u32::MAX as u64 || ptr as usize % align_of::<StepLinkMem>() != 0 {
+        Err("mailbox address unusable".to_string())
+    } else {
+        // SAFETY: zeroed, aligned, mapped, and freed only after the link is dropped.
+        unsafe { StepLink::new(ptr.cast(), dsp_va as u32, serve) }
+    };
+    match link {
+        Ok(link) => Ok((link, (ptr, dsp_va))),
+        Err(e) => {
+            if dsp_va != 0 {
+                model.rpc.unmap_static(dsp_va, size);
+            }
+            model.rpc.free_rpcmem(ptr);
+            Err(e)
+        }
+    }
+}
 
 impl Qwen4MoeHexagonSession {
     pub fn new(model: Arc<Qwen4MoeHexagonModel>, max_ctx: usize, num_threads: usize) -> Result<Self, String> {
@@ -3092,11 +3212,20 @@ impl Qwen4MoeHexagonSession {
         };
         let profile = profile_enabled();
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
+        let (step_link, step_link_mem) = match open_step_link(&model) {
+            Ok((link, mem)) => (Some(link), Some(mem)),
+            Err(e) => {
+                if profile {
+                    eprintln!("[Qwen4-HVX] one call per step: {e}");
+                }
+                (None, None)
+            }
+        };
 
         Ok(Self {
             max_ctx: effective_ctx,
             pos: 0,
-            pool: CpuPool::new(n_thr),
+            pool: Arc::new(CpuPool::new(n_thr)),
             state_ptr,
             state_size,
             state_dsp_va,
@@ -3104,11 +3233,14 @@ impl Qwen4MoeHexagonSession {
             snap_size,
             snap_dsp_va,
             expert_cache,
+            step_link,
+            step_link_mem,
             lookahead_enabled,
             lookahead_routers,
             prefetch_top: std::env::var("AEGON_MOE_PREFETCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             profile,
             prof_tokens: 0,
+            logits_hash: 0xcbf2_9ce4_8422_2325,
             lookahead_hidden: vec![0.0f32; hs],
             lookahead_mixed_b: Vec::new(),
             lookahead_eids: Vec::with_capacity(MAX_BATCH_LOOKAHEAD_EXPERTS),
@@ -3125,11 +3257,7 @@ impl Qwen4MoeHexagonSession {
             hc_down_act: vec![0.0f32; cfg.hc_lowrank],
             hc_up_buf: vec![0.0f32; hc_hs],
             mixed_in: vec![0.0f32; hs],
-            ple_emb: vec![0.0f32; cfg.ple_embed_dim()],
-            ple_key: vec![0.0f32; hc_hs],
-            ple_key_n: vec![0.0f32; hc_hs],
             ple_query_n: vec![0.0f32; hc_hs],
-            ple_val: vec![0.0f32; hs],
             ple_gv: vec![0.0f32; hc_hs],
             ple_gv_n: vec![0.0f32; hc_hs],
             act_q: vec![0i8; hc_hs],
@@ -3200,7 +3328,7 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    fn run_ple_layer(&mut self, token_id: u32, ple_w: &PleLayerWeights) -> Result<(), String> {
+    fn run_ple_layer(&mut self, token_id: u32, ple_w: &PleLayerWeights, prep: &NgramPrep) -> Result<(), String> {
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
@@ -3210,33 +3338,7 @@ impl Qwen4MoeHexagonSession {
 
         let t_prof = moe_prof::start();
         let ple_st = self.ple_state.as_mut().ok_or("missing PLE state")?;
-        let rows = ngram_rows(cfg, token_id, ple_st.prev_tokens);
         ple_st.prev_tokens = next_prev_tokens(cfg, token_id, ple_st.prev_tokens);
-        for (row, emb) in rows.zip(self.ple_emb.chunks_exact_mut(cfg.ple_head_dim)) {
-            model.weights.lookup_row_f32("per_layer_token_embd.weight", row, emb)?;
-        }
-
-        let emb_dim = self.ple_emb.len();
-        quantize_act_q8_g32(
-            &self.ple_emb,
-            &mut self.act_q[..emb_dim],
-            &mut self.act_sc[..emb_dim / 32],
-            &mut self.act_sum[..emb_dim / 32],
-        );
-        let kp_v = model.weights.matrix(&ple_w.key_proj)?;
-        gemv_view_pool(
-            &self.pool, kp_v, &self.ple_emb,
-            &self.act_q[..emb_dim], &self.act_sc[..emb_dim / 32], &self.act_sum[..emb_dim / 32],
-            &mut self.ple_key,
-        );
-        let vp_v = model.weights.matrix(&ple_w.value_proj)?;
-        gemv_view_pool(
-            &self.pool, vp_v, &self.ple_emb,
-            &self.act_q[..emb_dim], &self.act_sc[..emb_dim / 32], &self.act_sum[..emb_dim / 32],
-            &mut self.ple_val,
-        );
-
-        group_rmsnorm(&self.ple_key, &ple_w.norm_key, hs, eps, &mut self.ple_key_n);
         group_rmsnorm(&self.h_streams, &ple_w.norm_query, hs, eps, &mut self.ple_query_n);
 
         let inv_sqrt_hs = 1.0 / (hs as f32).sqrt();
@@ -3244,14 +3346,14 @@ impl Qwen4MoeHexagonSession {
             let off = s * hs;
             let mut dot = 0.0f32;
             for d in 0..hs {
-                dot += self.ple_key_n[off + d] * self.ple_query_n[off + d];
+                dot += prep.key_n[off + d] * self.ple_query_n[off + d];
             }
             let g_raw = dot * inv_sqrt_hs;
             let g_sign = if g_raw > 0.0 { 1.0 } else if g_raw < 0.0 { -1.0 } else { 0.0 };
             let g = g_raw.abs().max(1e-6).sqrt() * g_sign;
             let sig = sigmoid(g);
             for d in 0..hs {
-                self.ple_gv[off + d] = sig * self.ple_val[d];
+                self.ple_gv[off + d] = sig * prep.val[d];
             }
         }
 
@@ -3282,18 +3384,50 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
-    /// Start reading the n-gram rows of the next `tokens` from flash while layer 0 runs. They are
-    /// scattered over gigabytes, and looked up one by one each could wait for its own read.
-    fn hint_ngram_rows(&self, tokens: &[u32]) {
-        let cfg = &self.model.cfg;
-        let Some(ple_st) = &self.ple_state else { return };
-        let mut prev = ple_st.prev_tokens;
-        for &tok in tokens {
-            for row in ngram_rows(cfg, tok, prev) {
-                self.model.weights.hint_row("per_layer_token_embd.weight", row);
+    /// Compute the token-only part of the n-gram step for `tokens` on another thread while layer 0 runs.
+    /// Until the result is taken or dropped, nothing else may use `self.pool`.
+    fn start_ngram_prep(&self, tokens: &[u32]) -> NgramAhead {
+        let first = self.model.ple_weights.iter().position(|w| w.is_some());
+        let (Some(layer), Some(st)) = (first, &self.ple_state) else { return NgramAhead(None) };
+        let (model, pool, tokens, mut prev) = (self.model.clone(), self.pool.clone(), tokens.to_vec(), st.prev_tokens);
+        NgramAhead(Some(std::thread::spawn(move || {
+            let cfg = &model.cfg;
+            let ple_w = model.ple_weights[layer].as_ref().ok_or("missing PLE weights")?;
+            // The rows are scattered over gigabytes. Ask for all of them before waiting for the first.
+            let mut p = prev;
+            for &tok in &tokens {
+                for row in ngram_rows(cfg, tok, p) {
+                    model.weights.hint_row("per_layer_token_embd.weight", row);
+                }
+                p = next_prev_tokens(cfg, tok, p);
             }
-            prev = next_prev_tokens(cfg, tok, prev);
+            let mut out = Vec::with_capacity(tokens.len());
+            for &tok in &tokens {
+                out.push(NgramPrep::new(&model, &pool, ple_w, tok, prev)?);
+                prev = next_prev_tokens(cfg, tok, prev);
+            }
+            Ok(out)
+        })))
+    }
+
+    /// The results of `start_ngram_prep`, or the same work done now for any further n-gram layer.
+    fn ngram_prep(&self, ahead: &mut NgramAhead, tokens: &[u32], ple_w: &PleLayerWeights) -> Result<Vec<NgramPrep>, String> {
+        let t = moe_prof::start();
+        let res = ahead.take().unwrap_or_else(|| {
+            let mut prev = self.ple_state.as_ref().ok_or("missing PLE state")?.prev_tokens;
+            tokens
+                .iter()
+                .map(|&tok| {
+                    let prep = NgramPrep::new(&self.model, &self.pool, ple_w, tok, prev);
+                    prev = next_prev_tokens(&self.model.cfg, tok, prev);
+                    prep
+                })
+                .collect()
+        });
+        if let Some(t) = t {
+            moe_prof::NGRAM_ROWS.add(t);
         }
+        res
     }
 
     fn invoke_layer_start(
@@ -3396,12 +3530,32 @@ impl Qwen4MoeHexagonSession {
         method: u32,
         step: &Qwen4MoeStepDesc,
         miss_ptrs: &[usize],
+        miss_vas: &[u32],
         miss_sync_len: usize,
         next_route: &mut Qwen4RouteOut,
         stats: &mut [u64; 4],
     ) -> Result<(), String> {
         let hs = model.cfg.hidden_size;
         let hc_hs = model.cfg.hc_hidden_size();
+        if let Some(link) = self.step_link.as_mut() {
+            let t = moe_prof::start();
+            for &p in miss_ptrs {
+                cache_write_back(p as *const u8, miss_sync_len);
+            }
+            link.post(method, step.as_bytes(), &self.aux_buf, miss_vas, miss_sync_len)?;
+            let h_out: &mut [f32] = match step.return_h_streams {
+                1 => &mut self.h_streams[..hc_hs],
+                2 => &mut self.lookahead_hidden[..hs],
+                _ => &mut [],
+            };
+            link.wait(stats, Some(next_route.as_bytes_mut()), h_out)?;
+            if let Some(t) = t {
+                moe_prof::RPC.add(t);
+                moe_prof::DSP_EXPERTS.add_ns(utimer_ns(stats[2]));
+                moe_prof::DSP_TRUNK.add_ns(utimer_ns(stats[3]));
+            }
+            return Ok(());
+        }
         let mut dummy_h = [0.0f32; 1];
         let mut args: Vec<RemoteArg> = Vec::with_capacity(5 + miss_ptrs.len());
         args.push(RemoteArg {
@@ -3593,6 +3747,9 @@ impl Qwen4MoeHexagonSession {
                 },
             ];
             model.rpc.invoke(model.dsp_handle, 3, 3, 2, &mut lm_args)?;
+            if moe_prof::on() {
+                moe_prof::DSP_HEAD.add_ns(utimer_ns(lm_stats[1]));
+            }
         } else {
             quantize_act_q8_g32(
                 &self.mixed_in,
@@ -3762,7 +3919,7 @@ impl Qwen4MoeHexagonSession {
         let top_k = cfg.num_experts_per_tok;
         let stats_before = self.expert_cache.stats();
 
-        self.hint_ngram_rows(&[token_id]);
+        let mut ngram = self.start_ngram_prep(&[token_id]);
 
         // 1. Token embedding -> repeat across 4 HC streams
         model
@@ -3790,7 +3947,8 @@ impl Qwen4MoeHexagonSession {
         for l in 0..cfg.num_hidden_layers {
             if !trunk_already_run {
                 if let Some(ple_w) = &model.ple_weights[l] {
-                    self.run_ple_layer(token_id, ple_w)?;
+                    let prep = self.ngram_prep(&mut ngram, &[token_id], ple_w)?;
+                    self.run_ple_layer(token_id, ple_w, &prep[0])?;
                 }
                 let want_la = self.lookahead_enabled && (l + 1 < cfg.num_hidden_layers);
                 self.invoke_layer_start(&model, l, pos, want_la, &mut route)?;
@@ -3892,7 +4050,7 @@ impl Qwen4MoeHexagonSession {
             if plan.miss_exec.is_empty() {
                 // Fast path (100% DSP-coherent cache hit): 1-RPC Method 9!
                 let step = make_base_step(plan.hits.len(), &plan.hits, true);
-                self.invoke_moe_step(&model, 9, &step, &[], miss_sync_len, &mut next_route, &mut stats)?;
+                self.invoke_moe_step(&model, 9, &step, &[], &[], miss_sync_len, &mut next_route, &mut stats)?;
             } else if plan.miss_jobs.is_empty() {
                 // All non-hit experts were already prefetched into RAM: zero UFS copy, 1-RPC Method 9
                 // with FastRPC cache coherence sync via `plan.miss_ptrs`!
@@ -3905,6 +4063,7 @@ impl Qwen4MoeHexagonSession {
                     9,
                     &step,
                     &plan.miss_ptrs,
+                    &plan.miss_vas,
                     miss_sync_len,
                     &mut next_route,
                     &mut stats,
@@ -3925,6 +4084,7 @@ impl Qwen4MoeHexagonSession {
                     9,
                     &step,
                     &plan.miss_ptrs,
+                    &plan.miss_vas,
                     miss_sync_len,
                     &mut next_route,
                     &mut stats,
@@ -3933,37 +4093,47 @@ impl Qwen4MoeHexagonSession {
                 // Partial hit: TRUE concurrent Hexagon v75 (Method 14 hits) + ARM64 UFS (misses)!
                 let hit_step = make_base_step(plan.hits.len(), &plan.hits, false);
                 let t = moe_prof::start();
-                let rpc_res: Result<(), String> = std::thread::scope(|s| {
-                    let rpc_handle = s.spawn(|| {
-                        let mut hit_stats = [0u64; 4];
-                        let mut hit_args = [
-                            RemoteArg {
-                                buf: RemoteBuf {
-                                    pv: (&hit_step as *const Qwen4MoeStepDesc) as *mut c_void,
-                                    n_len: std::mem::size_of::<Qwen4MoeStepDesc>(),
+                if let Some(link) = self.step_link.as_mut() {
+                    link.post(14, hit_step.as_bytes(), &self.aux_buf, &[], 0)?;
+                    std::thread::scope(|s| run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride));
+                    let mut hit_stats = [0u64; 4];
+                    link.wait(&mut hit_stats, None, &mut [])?;
+                    if moe_prof::on() {
+                        moe_prof::DSP_EXPERTS.add_ns(utimer_ns(hit_stats[1]));
+                    }
+                } else {
+                    let rpc_res: Result<(), String> = std::thread::scope(|s| {
+                        let rpc_handle = s.spawn(|| {
+                            let mut hit_stats = [0u64; 4];
+                            let mut hit_args = [
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: (&hit_step as *const Qwen4MoeStepDesc) as *mut c_void,
+                                        n_len: std::mem::size_of::<Qwen4MoeStepDesc>(),
+                                    },
                                 },
-                            },
-                            RemoteArg {
-                                buf: RemoteBuf {
-                                    pv: hit_stats.as_mut_ptr().cast(),
-                                    n_len: std::mem::size_of_val(&hit_stats),
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: hit_stats.as_mut_ptr().cast(),
+                                        n_len: std::mem::size_of_val(&hit_stats),
+                                    },
                                 },
-                            },
-                        ];
-                        let t = moe_prof::start();
-                        let res = model.rpc.invoke(model.dsp_handle, 14, 1, 1, &mut hit_args);
-                        if let Some(t) = t {
-                            moe_prof::RPC_OVERLAP.add(t);
-                            moe_prof::DSP_EXPERTS.add_ns(utimer_ns(hit_stats[1]));
-                        }
-                        res
+                            ];
+                            let t = moe_prof::start();
+                            let res = model.rpc.invoke(model.dsp_handle, 14, 1, 1, &mut hit_args);
+                            if let Some(t) = t {
+                                moe_prof::RPC_OVERLAP.add(t);
+                                moe_prof::DSP_EXPERTS.add_ns(utimer_ns(hit_stats[1]));
+                            }
+                            res
+                        });
+                        run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride);
+                        rpc_handle
+                            .join()
+                            .map_err(|_| "Method 14 worker thread panicked".to_string())?
                     });
-                    run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride);
-                    rpc_handle
-                        .join()
-                        .map_err(|_| "Method 14 worker thread panicked".to_string())?
-                });
-                rpc_res?;
+                    rpc_res?;
+                }
                 if let Some(t) = t {
                     moe_prof::DEMAND_OVERLAP.add(t);
                 }
@@ -3975,6 +4145,7 @@ impl Qwen4MoeHexagonSession {
                     15,
                     &miss_step,
                     &plan.miss_ptrs,
+                    &plan.miss_vas,
                     miss_sync_len,
                     &mut next_route,
                     &mut stats,
@@ -4018,6 +4189,11 @@ impl Qwen4MoeHexagonSession {
 
         let t = moe_prof::start();
         let res = self.compute_final_logits(&model);
+        if self.profile {
+            for v in &self.logits {
+                self.logits_hash = (self.logits_hash ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
         if let (Some(t), Some(t_step)) = (t, t_step) {
             moe_prof::LOGITS.add(t);
             moe_prof::STEP.add(t_step);
@@ -4137,7 +4313,7 @@ impl Qwen4MoeHexagonSession {
         let mut dummy_in = [0.0f32; 1];
         let mut trunk_stats = [0u64; 4];
 
-        self.hint_ngram_rows(chunk_toks);
+        let mut ngram = self.start_ngram_prep(chunk_toks);
 
         // 1. Embeddings + RoPE tables for all `batch` tokens
         for (t, &tok) in chunk_toks.iter().enumerate() {
@@ -4164,11 +4340,12 @@ impl Qwen4MoeHexagonSession {
             if !trunk_already_run {
                 let has_ple = model.ple_weights[l].is_some();
                 if let Some(ple_w) = &model.ple_weights[l] {
+                    let prep = self.ngram_prep(&mut ngram, chunk_toks, ple_w)?;
                     for (t, &tok) in chunk_toks.iter().enumerate() {
                         let base = t * hc_hs;
                         self.h_streams
                             .copy_from_slice(&h_streams_b[base..base + hc_hs]);
-                        self.run_ple_layer(tok, ple_w)?;
+                        self.run_ple_layer(tok, ple_w, &prep[t])?;
                         h_streams_b[base..base + hc_hs].copy_from_slice(&self.h_streams);
                         if capture_snaps && t + 1 < batch {
                             if let Some(ple) = &self.ple_state {
@@ -4615,6 +4792,27 @@ impl Qwen4MoeHexagonSession {
             });
         }
         model.rpc.invoke(model.dsp_handle, 16, n_in, 1, &mut args)
+    }
+
+    /// Print and reset the DSP's own time per trunk step (`AEGON_PROFILE=1`), in ms per 40 layers.
+    fn report_trunk_steps(&self, label: &str) {
+        let mut ticks = [0u64; Q4_TRUNK_STEPS.len() + 1];
+        // SAFETY: plain integers, viewed as bytes for the call.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(ticks.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(&ticks)) };
+        if Self::dbg_probe_ctrl(&self.model, 5, 0, 0, false, 0, 0, None, Some(bytes)).is_err() {
+            return;
+        }
+        let layers = ticks[Q4_TRUNK_STEPS.len()];
+        if layers == 0 {
+            return;
+        }
+        let tokens = layers as f64 / self.model.cfg.num_hidden_layers as f64;
+        let steps: Vec<String> = Q4_TRUNK_STEPS
+            .iter()
+            .zip(&ticks)
+            .map(|(name, &t)| format!("{name} {:.2}", utimer_ns(t) as f64 / 1e6 / tokens))
+            .collect();
+        eprintln!("[moe-prof {label} trunk] tokens={tokens:.0} ms: {}", steps.join(" | "));
     }
 
     fn save_deltanet_state_for_debug(&self, model: &Qwen4MoeHexagonModel) -> Result<Vec<u8>, String> {
@@ -5115,6 +5313,9 @@ impl Qwen4MoeHexagonSession {
             );
         }
         moe_prof::report("prefill"); // Start decode with clean counters.
+        if self.profile {
+            self.report_trunk_steps("prefill");
+        }
         Ok(())
     }
 }
@@ -5202,9 +5403,17 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
 
 impl Drop for Qwen4MoeHexagonSession {
     fn drop(&mut self) {
+        // The DSP must leave the mailbox before any memory it uses goes away.
+        self.step_link = None;
+        if let Some((ptr, dsp_va)) = self.step_link_mem.take() {
+            self.model.rpc.unmap_static(dsp_va, size_of::<StepLinkMem>());
+            self.model.rpc.free_rpcmem(ptr);
+        }
         self.expert_cache.drain_prefetches();
         if self.profile && self.prof_tokens > 0 {
             moe_prof::report("decode");
+            self.report_trunk_steps("decode");
+            eprintln!("[moe-prof] logits hash {:016x}", self.logits_hash);
             let st = self.expert_cache.stats();
             let tot = st.hits + st.misses;
             let cache_mib = self.expert_cache.total_bytes() / (1024 * 1024);

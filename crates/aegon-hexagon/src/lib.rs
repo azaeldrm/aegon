@@ -5,6 +5,7 @@ pub mod fastrpc;
 pub mod gemma4_dsp;
 pub mod qwen35_dsp;
 pub mod qwen4_moe_dsp;
+pub mod step_link;
 
 pub use gemma4_dsp::MtpKvSlots;
 
@@ -226,6 +227,45 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q4_SELF_TEST PASS"));
+    }
+
+    /// Runs the fast Q2_G32 & Q2_G64 MoE expert kernels (`q2_experts_hvx.inc`) against the legacy
+    /// reference kernels across random and extreme inputs, all specialized shapes + odd row tails,
+    /// Hadamard modes 0/6/7, PROT_NONE end-of-mapping blob guards, output/scratch canaries, and
+    /// independent scalar CPU reference (<= 0.0006), verifying strict 0-bit identity.
+    #[test]
+    fn hvx_host_q2_experts_fast_match_legacy_bit_exact() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q2-experts")
+            .output()
+            .expect("run hvx_host_verify --self-test-q2-experts");
+        assert!(
+            out.status.success(),
+            "Q2 experts self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Q2_EXPERTS_SELF_TEST PASS"));
+    }
+
+    /// Runs the fast Q4_G32 short-row kernels (`q4_short_hvx.inc`) against the legacy kernels
+    /// across cols={256, 512, 1024, 2048} (+ non-target 1536, 2560), odd/boundary row counts and
+    /// row sub-ranges [r0..r1), l2fetch + poisoned-tail VTCM paths, PROT_NONE blob-end guards,
+    /// output canaries, random & extreme inputs, and CPU reference (<= 0.0006), verifying strict
+    /// 0-bit identity.
+    #[test]
+    fn hvx_host_q4_short_fast_match_legacy_bit_exact() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q4-short")
+            .output()
+            .expect("run hvx_host_verify --self-test-q4-short");
+        assert!(
+            out.status.success(),
+            "Q4 short self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Q4_SHORT_SELF_TEST PASS"));
     }
 
     fn run_hvx_fwht(x: &[f32], had_log2: u32) -> Vec<f32> {

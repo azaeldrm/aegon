@@ -55,6 +55,7 @@ pub static NGRAM_ROWS: Timer = Timer::new();
 /// DSP-side clock: expert maths, and everything else in a layer (attention, router, shared expert).
 pub static DSP_EXPERTS: Timer = Timer::new();
 pub static DSP_TRUNK: Timer = Timer::new();
+pub static DSP_HEAD: Timer = Timer::new();
 /// One expert load, split by who did it and whether its file pages were already in RAM.
 pub static DEMAND_RAM: Timer = Timer::new();
 pub static DEMAND_FLASH: Timer = Timer::new();
@@ -99,8 +100,8 @@ pub fn report(label: &str) {
             let (n, ms) = x.take(phase);
             (n as f64 / t, ms / t)
         };
-        let [rpc, rpc_ov, experts, trunk, logits, predict, ngram, wait, sync, overlap] = [
-            &RPC, &RPC_OVERLAP, &DSP_EXPERTS, &DSP_TRUNK, &LOGITS, &PREDICT, &NGRAM_ROWS,
+        let [rpc, rpc_ov, experts, trunk, head, logits, predict, ngram, wait, sync, overlap] = [
+            &RPC, &RPC_OVERLAP, &DSP_EXPERTS, &DSP_TRUNK, &DSP_HEAD, &LOGITS, &PREDICT, &NGRAM_ROWS,
             &WAIT_PREFETCH, &DEMAND_SYNC, &DEMAND_OVERLAP,
         ]
         .map(take);
@@ -115,9 +116,9 @@ pub fn report(label: &str) {
         let stall = wait.1 + sync.1 + (overlap.1 - rpc_ov.1);
         let step = total / t;
         eprintln!(
-            "[moe-prof {label} {name}] tokens={steps} step={step:.1} ms = load wait {stall:.1} (prefetch {:.1} in {:.1}x, sync {:.1} in {:.1}x, beyond dsp {:.1} in {:.1}x) + other {:.1} | dsp calls {:.1} ms in {:.1}x: experts {:.1} trunk {:.1} | logits {:.1} predict {:.1} ngram {:.1} | loads: demand ram {} flash {}; prefetch ram {} flash {}",
+            "[moe-prof {label} {name}] tokens={steps} step={step:.1} ms = load wait {stall:.1} (prefetch {:.1} in {:.1}x, sync {:.1} in {:.1}x, beyond dsp {:.1} in {:.1}x) + other {:.1} | dsp calls {:.1} ms in {:.1}x: experts {:.1} trunk {:.1} head {:.1} call overhead {:.1} | logits {:.1} predict {:.1} ngram {:.1} | loads: demand ram {} flash {}; prefetch ram {} flash {}",
             wait.1, wait.0, sync.1, sync.0, overlap.1 - rpc_ov.1, overlap.0,
-            step - stall, rpc.1, rpc.0, experts.1, trunk.1, logits.1, predict.1, ngram.1,
+            step - stall, rpc.1, rpc.0, experts.1, trunk.1, head.1, rpc.1 - experts.1 - trunk.1 - head.1, logits.1, predict.1, ngram.1,
             each[0], each[1], each[2], each[3],
         );
     }

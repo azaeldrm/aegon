@@ -222,6 +222,8 @@ static HVX_Vector hvx_accum_tail_gen(
     return acc_qf32;
 }
 
+#include "q4_short_hvx.inc"
+
 // Fast zero-spill specialized path for cols == 1536 (n_blk64 == 0, rem_hvx == 6 — Gemma 4 E2B!)
 __attribute__((noinline))
 static void run_q4_gemv_soa_1536(
@@ -374,6 +376,10 @@ static void run_q4_gemv_soa_2048(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
     uint32_t r0, uint32_t r1
 ) {
+    if (g_q4_short_fast) {
+        q4s_gemv_2048_l2fetch(qs_all, sc_all, out, r0, r1);
+        return;
+    }
     const HVX_Vector *x_lo_v = (const HVX_Vector *)g_ctx.x_lo;
     const HVX_Vector *x_hi_v = (const HVX_Vector *)g_ctx.x_hi;
     HVX_Vector x_sum0 = ((const HVX_Vector *)g_ctx.x_sum_x8)[0];
@@ -485,6 +491,10 @@ static void run_q4_gemv_soa_tail4(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
     uint32_t r0, uint32_t r1_fast, uint32_t n_blk64, HVX_Vector v_tail_mask
 ) {
+    if (g_q4_short_fast && n_blk64 == 0u) {
+        q4s_gemv_1024_l2fetch(qs_all, sc_all, out, r0, r1_fast, v_tail_mask);
+        return;
+    }
     const HVX_Vector *x_lo_v = (const HVX_Vector *)g_ctx.x_lo;
     const HVX_Vector *x_hi_v = (const HVX_Vector *)g_ctx.x_hi;
     const HVX_Vector *x_sc_hf_v = (const HVX_Vector *)g_ctx.x_sc_hf;
@@ -566,6 +576,10 @@ static void run_q4_gemv_soa_256(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
     uint32_t r0, uint32_t r1_fast, HVX_Vector v_tail_mask
 ) {
+    if (g_q4_short_fast) {
+        q4s_gemv_256_l2fetch(qs_all, sc_all, out, r0, r1_fast, v_tail_mask);
+        return;
+    }
     HVX_Vector x_lo0  = ((const HVX_Vector *)g_ctx.x_lo)[0];
     HVX_Vector x_hi0  = ((const HVX_Vector *)g_ctx.x_hi)[0];
     HVX_Vector x_sum0 = ((const HVX_Vector *)g_ctx.x_sum_x8)[0];
@@ -693,7 +707,7 @@ static void run_q4_gemv_range_core(
     v_tail_mask = *(const HVX_Vector *)sc_pad64;
 
     uint32_t r1_fast = r1;
-    if (r1_fast == rows) {
+    {
         uint32_t row_sc_bytes = n_groups * 2u;
         uint32_t tail_safe = (256u + row_sc_bytes - 1u) / row_sc_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
@@ -709,6 +723,9 @@ static void run_q4_gemv_range_core(
         r = r1_fast;
     } else if (cols == 256u && r1_fast > r0) {
         run_q4_gemv_soa_256(qs_all, sc_all, out, r0, r1_fast, v_tail_mask);
+        r = r1_fast;
+    } else if (cols == 512u && g_q4_short_fast && r1_fast > r0) {
+        q4s_gemv_512_l2fetch(qs_all, sc_all, out, r0, r1_fast, v_tail_mask);
         r = r1_fast;
     } else if (rem_hvx == 4u && r1_fast > r0) {
         run_q4_gemv_soa_tail4(qs_all, sc_all, out, r0, r1_fast, n_blk64, v_tail_mask);
