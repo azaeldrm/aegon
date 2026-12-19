@@ -70,16 +70,6 @@ void main() {
     uint q_stride = n_groups << 1u;
 
     for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {
-        uint r0 = r_base;
-        uint r1 = min(r_base + 1u, pc.rows - 1u);
-        uint r2 = min(r_base + 2u, pc.rows - 1u);
-        uint r3 = min(r_base + 3u, pc.rows - 1u);
-
-        uint s0 = r0 * n_groups;
-        uint s1 = r1 * n_groups;
-        uint s2 = r2 * n_groups;
-        uint s3 = r3 * n_groups;
-
         for (uint t = 0u; t < T_SPEC; t++) {
             s_red[0u + t][lid]  = 0.0;
             s_red[8u + t][lid]  = 0.0;
@@ -89,24 +79,18 @@ void main() {
 
         for (uint g = lid; g < n_groups; g += 64u) {
             uint g2 = g << 1u;
-            uvec4 w0 = slab4[qs_u4_off + s0 + g];
-            uvec4 w1 = slab4[qs_u4_off + s1 + g];
-            uvec4 w2 = slab4[qs_u4_off + s2 + g];
-            uvec4 w3 = slab4[qs_u4_off + s3 + g];
-            float sc0 = read_scale(s0 + g);
-            float sc1 = read_scale(s1 + g);
-            float sc2 = read_scale(s2 + g);
-            float sc3 = read_scale(s3 + g);
-
-            for (uint t = 0u; t < T_SPEC; t++) {
-                uint qb = pc.q_uvec4_off + t * q_stride + g2;
-                uvec4 xl = q_vec[qb];
-                uvec4 xh = q_vec[qb + 1u];
-                vec2 m = meta[pc.meta_vec2_off + t * n_groups + g];
-                s_red[0u + t][lid]  = fma(sc0, fma(dot_q4_q8(w0, xl, xh), m.x, m.y), s_red[0u + t][lid]);
-                s_red[8u + t][lid]  = fma(sc1, fma(dot_q4_q8(w1, xl, xh), m.x, m.y), s_red[8u + t][lid]);
-                s_red[16u + t][lid] = fma(sc2, fma(dot_q4_q8(w2, xl, xh), m.x, m.y), s_red[16u + t][lid]);
-                s_red[24u + t][lid] = fma(sc3, fma(dot_q4_q8(w3, xl, xh), m.x, m.y), s_red[24u + t][lid]);
+            // One running total per token loop. With two or more in the same loop the Adreno 750
+            // compiler returned wrong results for tokens 4.. when T_SPEC is 5, 6 or 7.
+            for (uint rk = 0u; rk < 4u; rk++) {
+                uint idx = min(r_base + rk, pc.rows - 1u) * n_groups + g;
+                uvec4 w = slab4[qs_u4_off + idx];
+                float ws = read_scale(idx);
+                uint slot_base = rk << 3u;
+                for (uint t = 0u; t < T_SPEC; t++) {
+                    uint qb = pc.q_uvec4_off + t * q_stride + g2;
+                    vec2 m = meta[pc.meta_vec2_off + t * n_groups + g];
+                    s_red[slot_base + t][lid] = fma(ws, fma(dot_q4_q8(w, q_vec[qb], q_vec[qb + 1u]), m.x, m.y), s_red[slot_base + t][lid]);
+                }
             }
         }
         barrier();

@@ -109,24 +109,20 @@ void main() {
 
         for (uint g = lid; g < n_groups; g += 64u) {
             uint g2 = g << 1u;
-            for (uint rk = 0u; rk < 2u; rk++) {
-                uint r = min(r_base + rk, pc.rows - 1u);
-                uint idx = r * n_groups + g;
-                uvec4 wgl, wgh, wul, wuh;
-                unpack_row_q3(slab2[g_u2_off + idx], read_u32(pc.g_hi1_word_off + idx), wgl, wgh);
-                float wgs = read_scale(pc.g_sc_word_off, idx);
-                unpack_row_q3(slab2[u_u2_off + idx], read_u32(pc.u_hi1_word_off + idx), wul, wuh);
-                float wus = read_scale(pc.u_sc_word_off, idx);
-                uint g_slot = rk << 3u;
-                uint u_slot = g_slot + 16u;
+            // One running total per token loop. With two or more in the same loop the Adreno 750
+            // compiler returned wrong results for tokens 4.. when T_SPEC is 5, 6 or 7.
+            for (uint k = 0u; k < 4u; k++) {
+                bool up = k >= 2u;
+                uint idx = min(r_base + (k & 1u), pc.rows - 1u) * n_groups + g;
+                uvec4 wl, wh;
+                unpack_row_q3(slab2[(up ? u_u2_off : g_u2_off) + idx],
+                              read_u32((up ? pc.u_hi1_word_off : pc.g_hi1_word_off) + idx), wl, wh);
+                float ws = read_scale(up ? pc.u_sc_word_off : pc.g_sc_word_off, idx);
+                uint slot_base = k << 3u;
                 for (uint t = 0u; t < T_SPEC; t++) {
                     uint qb = pc.q_uvec4_off + t * q_stride + g2;
-                    uvec4 xl = q_vec[qb];
-                    uvec4 xh = q_vec[qb + 1u];
                     vec2 m = meta[pc.meta_vec2_off + t * n_groups + g];
-                    float my = m.y * 0.4375;
-                    s_red[g_slot + t][lid] = fma(wgs, fma(dot_u3_q8(wgl, wgh, xl, xh), m.x, my), s_red[g_slot + t][lid]);
-                    s_red[u_slot + t][lid] = fma(wus, fma(dot_u3_q8(wul, wuh, xl, xh), m.x, my), s_red[u_slot + t][lid]);
+                    s_red[slot_base + t][lid] = fma(ws, fma(dot_u3_q8(wl, wh, q_vec[qb], q_vec[qb + 1u]), m.x, m.y * 0.4375), s_red[slot_base + t][lid]);
                 }
             }
         }

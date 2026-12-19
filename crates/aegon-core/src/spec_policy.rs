@@ -68,6 +68,10 @@ impl AdaptiveSpecPolicy {
     const GAIN_MARGIN: f64 = 1.015;
     /// Draft timings taken before a slow one counts as evidence that drafting is slow.
     const DRAFT_WARM_SAMPLES: u32 = 3;
+    /// Target timings of a batch size of which only the fastest counts.
+    const TARGET_WARM_SAMPLES: u32 = 2;
+    /// Largest single target timing that counts, relative to the running estimate.
+    const SPIKE_LIMIT: f64 = 1.25;
     /// Modest acceptance guess until real acceptance is observed.
     const ACC_PRIOR: [f64; MAX_DRAFT_K] = [0.65, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70];
     /// Weight of the acceptance prior, in observations, so one early miss cannot end drafting.
@@ -492,11 +496,18 @@ impl AdaptiveSpecPolicy {
         }
         let ms = ms.max(1e-4);
         self.last_seen_step[idx] = self.step_count;
-        if self.t_count[idx] == 0 {
-            self.t_ms[idx] = ms;
-        } else {
-            self.t_ms[idx] = (1.0 - Self::TIME_ALPHA) * self.t_ms[idx] + Self::TIME_ALPHA * ms;
-        }
+        let est = self.t_ms[idx];
+        self.t_ms[idx] = match self.t_count[idx] {
+            0 => ms,
+            // The first runs of a batch size can include one-time setup, so keep the fastest.
+            n if n < Self::TARGET_WARM_SAMPLES => est.min(ms),
+            // One stalled step (200 ms instead of 80 on a phone short of memory) must not rule a
+            // length out for the rest of the answer. A lasting slowdown still gets through.
+            _ => {
+                let ms = ms.min(est * Self::SPIKE_LIMIT);
+                (1.0 - Self::TIME_ALPHA) * est + Self::TIME_ALPHA * ms
+            }
+        };
         self.t_count[idx] = self.t_count[idx].saturating_add(1);
     }
 
@@ -1092,5 +1103,27 @@ mod tests {
             "expected steady rate {steady_rate:.5} close to fixed opt K={opt_k} ({fixed_opt_steady:.5}); steady={:?}",
             res.steady_counts
         );
+    }
+
+    /// Timings from Qwen3.5-4B on an S24 Ultra: three stalls must not end 3-token drafts.
+    #[test]
+    fn isolated_stalls_do_not_shorten_drafts_but_lasting_slowdown_counts() {
+        let run = |stall: bool| {
+            let mut p = AdaptiveSpecPolicy::new();
+            let cost = [54.0, 72.0, 80.0, 86.0];
+            let mut ks = Vec::new();
+            for i in 0..40 {
+                let k = p.choose_draft_k(3).k;
+                let ms = if stall && matches!(i, 8 | 11 | 14) { 230.0 } else { cost[k] };
+                if k == 0 { p.record_plain(ms) } else { p.record_mtp_verify(k, 4.0 * k as f64, k, ms, k, &[0.9; 3][..k], false) }
+                ks.push(k);
+            }
+            (p, ks)
+        };
+        let (mut p, ks) = run(true);
+        assert_eq!(ks[15..], run(false).1[15..], "stalls changed the chosen lengths");
+        assert!(ks[15..].iter().filter(|&&k| k == 3).count() >= 20, "{ks:?}");
+        for _ in 0..20 { p.record_verify_time_only(3, 172.0); }
+        assert!(p.target_ms(3) > 160.0, "lasting slowdown ignored: {}", p.target_ms(3));
     }
 }
