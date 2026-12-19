@@ -115,7 +115,7 @@ jobs:
           (
             cd "${RUNNER_TEMP}/release"
             sha256sum \
-              "aegon-chat-${VER}-arm64.apk" \
+              "aegon-bench-${VER}-arm64.apk" \
               "aegon-cli-${VER}-arm64" \
               > SHA256SUMS.txt
             cat SHA256SUMS.txt
@@ -124,9 +124,9 @@ jobs:
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: aegon-chat-${{ steps.version.outputs.tag }}-arm64
+          name: aegon-bench-${{ steps.version.outputs.tag }}-arm64
           path: |
-            ${{ runner.temp }}/release/aegon-chat-${{ steps.version.outputs.tag }}-arm64.apk
+            ${{ runner.temp }}/release/aegon-bench-${{ steps.version.outputs.tag }}-arm64.apk
             ${{ runner.temp }}/release/aegon-cli-${{ steps.version.outputs.tag }}-arm64
             ${{ runner.temp }}/release/SHA256SUMS.txt
           if-no-files-found: error
@@ -137,6 +137,6 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            ${{ runner.temp }}/release/aegon-chat-${{ steps.version.outputs.tag }}-arm64.apk
+            ${{ runner.temp }}/release/aegon-bench-${{ steps.version.outputs.tag }}-arm64.apk
             ${{ runner.temp }}/release/aegon-cli-${{ steps.version.outputs.tag }}-arm64
             ${{ runner.temp }}/release/SHA256SUMS.txt

@@ -1,0 +1,52 @@
+# Publishes site/ to GitHub Pages. Runs only when started by hand, and is
+# skipped while the repository is private. Steps: site/README.md, "Publish".
+name: Publish website
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release whose APK the site offers, such as v0.1.0"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the site with the release APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          APK="aegon-bench-${TAG}-arm64.apk"
+          gh release download "${TAG}" --repo "${GITHUB_REPOSITORY}" --pattern "${APK}" --dir "${RUNNER_TEMP}/apk"
+          node site/tools/release.mjs "${RUNNER_TEMP}/apk/${APK}" "${TAG#v}"
+          sed -i "s|https://github.com/azaeldrm/aegon|https://github.com/${GITHUB_REPOSITORY}|g" site/index.html
+          mkdir "${RUNNER_TEMP}/site"
+          cp -r site/index.html site/css site/js site/assets site/downloads "${RUNNER_TEMP}/site/"
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: ${{ runner.temp }}/site
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v5
