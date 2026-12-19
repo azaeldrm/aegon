@@ -16,7 +16,7 @@ for (const m of models) {
 
 const modesOf = (m) => MODES.filter(([mode]) => m[mode]);
 const KINDS = [["writes", "Writing speed", "How fast the answer appears"], ["reads", "Reading speed", "How fast it takes in your prompt"]];
-const shown = (m) => MODES.find(([mode]) => mode === "hybrid" && m[mode]) ?? modesOf(m)[0]; // the row itself: Hybrid when there is one
+const shown = (m) => MODES.find(([mode]) => mode === (m.row ?? "vulkan")); // the row itself: Vulkan unless the model names another
 const top = (list) => Math.max(...list.map(Number));
 const most = Object.fromEntries(KINDS.map(([k]) => [k, top(models.map((m) => m[shown(m)[0]][k]))]));
 const share = (v, max) => `style="--v:${(v / max).toFixed(4)}"`;

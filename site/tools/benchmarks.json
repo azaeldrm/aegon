@@ -30,6 +30,7 @@
     },
     {
       "name": "Qwen4-35B-A3B",
+      "row": "hexagon",
       "size": "21.67",
       "hexagon": { "load": "1.55", "memory": "2.59", "reads": "12.4", "writes": "7.36" },
       "vulkan": { "load": "4.85", "memory": "6.66", "reads": "10.6", "writes": "5.35" }

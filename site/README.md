@@ -24,7 +24,7 @@ Add it to `site/tools/benchmarks.json` (sizes and memory in GB, load in seconds,
 node site/tools/benchmarks.mjs
 ```
 
-This rewrites the speed list in `index.html`. Each row shows the Hybrid result (or the first mode when there is none) and opens to compare the modes. Sizes, load times and memory stay in the JSON as a record; the page does not show them. Keep the conditions as close as possible; the page leaves them out, and `BENCHMARKS.md` records them. The opening figures and the profile sizes are edited by hand.
+This rewrites the speed list in `index.html`. Each row shows the Vulkan result, or the mode named in the model's `row`, and opens to compare the modes. Sizes, load times and memory stay in the JSON as a record; the page does not show them. Keep the conditions as close as possible; the page leaves them out, and `BENCHMARKS.md` records them. The opening figures and the profile sizes are edited by hand.
 
 ## Check
 
