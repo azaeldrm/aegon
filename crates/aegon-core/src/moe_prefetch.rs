@@ -523,40 +523,35 @@ impl PoolShared {
 
     fn run_worker(&self) {
         loop {
-            let queued = {
+            // Pop and claim under the queue lock. `submit` publishes a slot's next generation under
+            // the same lock, so a stale cancelled entry can never claim a resubmitted slot.
+            let job = {
                 let mut q = self.queue.lock().unwrap();
                 loop {
-                    if let Some(j) = q.jobs.pop_front() {
-                        break Some(j);
+                    if let Some(QueuedJob { job, generation }) = q.jobs.pop_front() {
+                        let sync = &self.slots[job.slot];
+                        if sync.generation.load(Ordering::Acquire) == generation
+                            && sync
+                                .state
+                                .compare_exchange(
+                                    SLOT_QUEUED,
+                                    SLOT_RUNNING,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .is_ok()
+                        {
+                            break job;
+                        }
+                        continue;
                     }
                     if q.shutdown {
-                        break None;
+                        return;
                     }
                     q = self.queue_cv.wait(q).unwrap();
                 }
             };
-            let Some(QueuedJob { job, generation }) = queued else {
-                return;
-            };
-
             let sync = &self.slots[job.slot];
-            // Check generation before claiming so a stale cancelled entry cannot touch a newer job.
-            if sync.generation.load(Ordering::Acquire) != generation {
-                continue;
-            }
-            // Atomically claim SLOT_QUEUED -> SLOT_RUNNING. If consumer cancelled it, skip!
-            if sync
-                .state
-                .compare_exchange(
-                    SLOT_QUEUED,
-                    SLOT_RUNNING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_err()
-            {
-                continue;
-            }
 
             let res = execute_copy(&job);
             match res {
@@ -729,10 +724,7 @@ impl PrefetchPool {
             }
         }
 
-        let generation = sync.generation.fetch_add(1, Ordering::Relaxed) + 1;
         sync.error_code.store(0, Ordering::Relaxed);
-        sync.state.store(SLOT_QUEUED, Ordering::Release);
-
         {
             let mut q = self.shared.queue.lock().unwrap();
             if q.shutdown {
@@ -741,6 +733,8 @@ impl PrefetchPool {
                 self.shared.notify_slot(job.slot);
                 return Err(PrefetchSubmitError::PoolShutdown);
             }
+            let generation = sync.generation.fetch_add(1, Ordering::AcqRel) + 1;
+            sync.state.store(SLOT_QUEUED, Ordering::Release);
             q.jobs.push_back(QueuedJob { job, generation });
         }
         self.shared.queue_cv.notify_one();
