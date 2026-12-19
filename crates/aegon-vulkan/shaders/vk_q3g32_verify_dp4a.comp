@@ -1,0 +1,158 @@
+#version 450
+
+// Candidate `dp4a`: Hardware INT8 DP4A (OpSDotAccSat) Q3_G32 plain verify GEMM (B=1..4)
+// Uses shared vk_quant_act_verify Q8_G32 activations for B=1..4 -> 100% bit-identical across B.
+// Streams 1 unpacked Q3 row + inner token loop into shared slots -> flat low regs for B=1..4.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint T_SPEC = 0u;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MBuf  { vec2 meta[]; };
+layout(std430, set = 0, binding = 3) buffer YBuf           { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint hi1_word_off;
+    uint sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    float alpha;
+    uint ple_off;
+    uint ple_stride;
+} pc;
+
+shared float s_red[16][64];
+shared float s_q[16][4];
+
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+uint read_u32(uint word_idx) {
+    uvec2 pair = slab2[word_idx >> 1u];
+    return ((word_idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1u);
+    uint word = read_u32(widx);
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+uint scatter_hi16(uint h16) {
+    uint h = (h16 | (h16 << 8u)) & 0x00FF00FFu;
+    return (h | (h << 4u)) & 0x0F0F0F0Fu;
+}
+
+float dot_u3_q8(uvec4 wl, uvec4 wh, uvec4 xl, uvec4 xh) {
+    int d = 0;
+    d = aegon_sdot4_acc(wl.x, xl.x, d);
+    d = aegon_sdot4_acc(wl.y, xl.y, d);
+    d = aegon_sdot4_acc(wl.z, xl.z, d);
+    d = aegon_sdot4_acc(wl.w, xl.w, d);
+    d = aegon_sdot4_acc(wh.x, xh.x, d);
+    d = aegon_sdot4_acc(wh.y, xh.y, d);
+    d = aegon_sdot4_acc(wh.z, xh.z, d);
+    d = aegon_sdot4_acc(wh.w, xh.w, d);
+    return float(d);
+}
+
+void unpack_row_q3(uvec2 lo2, uint hi1, out uvec4 wl, out uvec4 wh) {
+    uint ux = lo2.x;
+    uint uy = lo2.y;
+    uint hx = scatter_hi16(hi1 & 0xFFFFu);
+    uint hy = scatter_hi16(hi1 >> 16u);
+    wl = uvec4(
+        (ux & 0x03030303u)         | ((hx << 2u) & 0x04040404u),
+        (uy & 0x03030303u)         | ((hy << 2u) & 0x04040404u),
+        ((ux >> 2u) & 0x03030303u) | ((hx << 1u) & 0x04040404u),
+        ((uy >> 2u) & 0x03030303u) | ((hy << 1u) & 0x04040404u)
+    );
+    wh = uvec4(
+        ((ux >> 4u) & 0x03030303u) | (hx         & 0x04040404u),
+        ((uy >> 4u) & 0x03030303u) | (hy         & 0x04040404u),
+        ((ux >> 6u) & 0x03030303u) | ((hx >> 1u) & 0x04040404u),
+        ((uy >> 6u) & 0x03030303u) | ((hy >> 1u) & 0x04040404u)
+    );
+}
+
+float finish_val(float acc, uint r, uint t_abs) {
+    float v = acc * pc.alpha;
+    if (pc.ple_off != 0u) {
+        float inner = 0.79788456 * (v + 0.044715 * v * v * v);
+        float th = tanh(clamp(inner, -10.0, 10.0));
+        v = (0.5 * v * (1.0 + th)) * y_out[pc.ple_off + t_abs * pc.ple_stride + r];
+    }
+    return v;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint t_base = gl_WorkGroupID.y * 4u;
+    if (t_base >= pc.batch) return;
+
+    uint n_groups = pc.cols >> 5u;
+    uint qs_u2_off = pc.qs_word_off >> 1u;
+    uint q_stride = n_groups << 1u;
+    uint t_cnt = min(4u, pc.batch - t_base);
+
+    for (uint r_base = gl_WorkGroupID.x * 4u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 4u) {
+        for (uint t = 0u; t < t_cnt; t++) {
+            s_red[0u + t][lid]  = 0.0;
+            s_red[4u + t][lid]  = 0.0;
+            s_red[8u + t][lid]  = 0.0;
+            s_red[12u + t][lid] = 0.0;
+        }
+
+        for (uint g = lid; g < n_groups; g += 64u) {
+            uint g2 = g << 1u;
+            for (uint rk = 0u; rk < 4u; rk++) {
+                uint r = min(r_base + rk, pc.rows - 1u);
+                uint idx = r * n_groups + g;
+                uvec4 wl, wh;
+                unpack_row_q3(slab2[qs_u2_off + idx], read_u32(pc.hi1_word_off + idx), wl, wh);
+                float ws = read_scale(idx);
+                uint slot_base = rk << 2u;
+                for (uint t = 0u; t < t_cnt; t++) {
+                    uint t_abs = t_base + t;
+                    uint qb = pc.q_uvec4_off + t_abs * q_stride + g2;
+                    uvec4 xl = q_vec[qb];
+                    uvec4 xh = q_vec[qb + 1u];
+                    vec2 m = meta[pc.meta_vec2_off + t_abs * n_groups + g];
+                    s_red[slot_base + t][lid] = fma(ws, fma(dot_u3_q8(wl, wh, xl, xh), m.x, m.y * 0.4375), s_red[slot_base + t][lid]);
+                }
+            }
+        }
+        barrier();
+
+        uint slot = lid >> 2u;
+        uint q = lid & 3u;
+        uint tk = slot & 3u;
+        if (tk < t_cnt) {
+            uint base = q << 4u;
+            float sum = 0.0;
+            for (uint i = 0u; i < 16u; i++) sum += s_red[slot][base + i];
+            s_q[slot][q] = sum;
+        }
+        barrier();
+
+        if (lid < 16u) {
+            uint rk = lid >> 2u;
+            uint tk2 = lid & 3u;
+            uint r = r_base + rk;
+            if (r < pc.rows && tk2 < t_cnt) {
+                float tot = (s_q[lid][0] + s_q[lid][1]) + (s_q[lid][2] + s_q[lid][3]);
+                uint t_abs = t_base + tk2;
+                y_out[pc.y_f32_off + t_abs * pc.y_row_stride + r] = finish_val(tot, r, t_abs);
+            }
+        }
+        barrier();
+    }
+}

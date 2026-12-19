@@ -1,0 +1,63 @@
+#version 450
+
+// Subgroup-independent FP32 -> Q8_G32 activation quantizer for bit-exact DP4A verify (B=1..4).
+// Processes 8 groups of 32 elements per 64-thread workgroup (8 lanes/group) using 512 B LDS.
+// Every group is independent -> 100% bit-identical across B=1..4 and across all Vulkan GPUs.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer XBuf  { vec4 x_in[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer QBuf { uint q_out[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer MBuf { vec2 meta_out[]; };
+
+layout(push_constant) uniform Push {
+    uint total_groups;  // batch * (cols / 32)
+    uint x_vec4_off;
+    uint q_word_off;
+    uint meta_vec2_off;
+} pc;
+
+shared float s_max[8][8];
+shared int s_sum[8][8];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint sub_g = lid >> 3u;
+    uint lane = lid & 7u;
+    uint grp = gl_WorkGroupID.x * 8u + sub_g;
+    bool valid = (grp < pc.total_groups);
+
+    vec4 v = valid ? x_in[pc.x_vec4_off + grp * 8u + lane] : vec4(0.0);
+    vec4 av = abs(v);
+    float amax = max(max(av.x, av.y), max(av.z, av.w));
+    s_max[sub_g][lane] = amax;
+    barrier();
+
+    float m0 = max(max(s_max[sub_g][0], s_max[sub_g][1]), max(s_max[sub_g][2], s_max[sub_g][3]));
+    float m1 = max(max(s_max[sub_g][4], s_max[sub_g][5]), max(s_max[sub_g][6], s_max[sub_g][7]));
+    amax = max(m0, m1);
+
+    float scale = amax * (1.0 / 127.0);
+    float inv = (amax > 0.0) ? (127.0 / amax) : 0.0;
+
+    int q0 = clamp(int(round(v.x * inv)), -127, 127);
+    int q1 = clamp(int(round(v.y * inv)), -127, 127);
+    int q2 = clamp(int(round(v.z * inv)), -127, 127);
+    int q3 = clamp(int(round(v.w * inv)), -127, 127);
+
+    if (valid) {
+        uint packed = (uint(q0) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        q_out[pc.q_word_off + grp * 8u + lane] = packed;
+    }
+
+    s_sum[sub_g][lane] = q0 + q1 + q2 + q3;
+    barrier();
+
+    if (valid && lane == 0u) {
+        int tot = (s_sum[sub_g][0] + s_sum[sub_g][1]) + (s_sum[sub_g][2] + s_sum[sub_g][3])
+                + (s_sum[sub_g][4] + s_sum[sub_g][5]) + (s_sum[sub_g][6] + s_sum[sub_g][7]);
+        meta_out[pc.meta_vec2_off + grp] = vec2(scale, -8.0 * float(tot) * scale);
+    }
+}

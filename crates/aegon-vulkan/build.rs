@@ -156,6 +156,7 @@ fn main() {
         "vk_softcap",
         "vk_argmax_s1",
         "vk_argmax_s2",
+        "vk_quant_act_verify",
     ] {
         let src = local_shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));
@@ -166,15 +167,72 @@ fn main() {
             .arg("-o")
             .arg(&dst)
             .status()
-            .expect("failed to execute glslc for KV handoff shader");
+            .expect("failed to execute glslc for local shader");
         assert!(status.success(), "glslc failed for {name}.comp");
 
         let val_status = Command::new(&spirv_val)
             .args(["--target-env", "vulkan1.1"])
             .arg(&dst)
             .status()
-            .expect("failed to execute spirv-val for KV handoff shader");
+            .expect("failed to execute spirv-val for local shader");
         assert!(val_status.success(), "spirv-val failed for {name}.spv");
+    }
+
+    // Build crate-local SPIR-V 1.6 hardware INT8 DP4A verify kernels
+    for name in [
+        "vk_q3g32_verify_dp4a",
+        "vk_q3g32_verify_dp4a_glu",
+        "vk_q4_verify_dp4a",
+        "vk_q4_verify_dp4a_glu",
+    ] {
+        let dp4a_src = local_shader_dir.join(format!("{name}.comp"));
+        let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));
+        let dp4a_asm_path = out_dir.join(format!("{name}.spvasm"));
+        let dp4a_patched = out_dir.join(format!("{name}_patched.spv"));
+        let dp4a_dst = out_dir.join(format!("{name}.spv"));
+        println!("cargo:rerun-if-changed={}", dp4a_src.display());
+
+        let st = Command::new(&glslc)
+            .args(["-O0", "--target-env=vulkan1.3"])
+            .arg(&dp4a_src)
+            .arg("-o")
+            .arg(&dp4a_raw)
+            .status()
+            .expect("failed to execute glslc for local DP4A shader");
+        assert!(st.success(), "glslc failed for {name}.comp");
+
+        let dis_out = Command::new(&spirv_dis)
+            .arg(&dp4a_raw)
+            .output()
+            .expect("failed to execute spirv-dis");
+        assert!(dis_out.status.success(), "spirv-dis failed for {name}");
+        let patched_asm = patch_dp4a_spirv_asm(&String::from_utf8(dis_out.stdout).unwrap());
+        fs::write(&dp4a_asm_path, patched_asm).expect("write patched spvasm");
+
+        let st = Command::new(&spirv_as)
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&dp4a_asm_path)
+            .arg("-o")
+            .arg(&dp4a_patched)
+            .status()
+            .expect("failed to execute spirv-as");
+        assert!(st.success(), "spirv-as failed for {name}");
+
+        let st = Command::new(&spirv_opt)
+            .arg("-O")
+            .arg(&dp4a_patched)
+            .arg("-o")
+            .arg(&dp4a_dst)
+            .status()
+            .expect("failed to execute spirv-opt");
+        assert!(st.success(), "spirv-opt failed for {name}");
+
+        let st = Command::new(&spirv_val)
+            .args(["--target-env", "vulkan1.3"])
+            .arg(&dp4a_dst)
+            .status()
+            .expect("failed to execute spirv-val for local DP4A shader");
+        assert!(st.success(), "spirv-val failed for {name}.spv");
     }
 
     // Build Vulkan 1.2 native FP16 (f16vec4) compute shaders

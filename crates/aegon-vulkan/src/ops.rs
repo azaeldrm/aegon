@@ -487,6 +487,77 @@ pub struct Q3VerifyGemmGluPush {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct VerifyDp4aPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub alpha: f32,
+    pub ple_off: u32,
+    pub ple_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VerifyDp4aGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q3VerifyDp4aPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub hi1_word_off: u32,
+    pub sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub alpha: f32,
+    pub ple_off: u32,
+    pub ple_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q3VerifyDp4aGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_hi1_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_hi1_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub q_uvec4_off: u32,
+    pub meta_vec2_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub mode: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct ConvSiluVerifyPush {
     pub qkv_dim: u32,
     pub in_off: u32,

@@ -60,7 +60,17 @@ const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1000059000;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1000082000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR: u32 = 1000269000;
+const VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR: u32 = 1000269001;
+const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR: u32 = 1000269002;
+const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR: u32 = 1000269003;
+const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR: u32 = 1000269004;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 = 1000280000;
+const VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR: VkFlags = 0x0000_0040;
+const VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: u32 = 0;
+const VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: u32 = 1;
+const VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR: u32 = 2;
+const VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR: u32 = 3;
 
 const VK_QUEUE_COMPUTE_BIT: VkFlags = 0x2;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: VkFlags = 0x1;
@@ -117,6 +127,63 @@ struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
     s_type: u32,
     p_next: *mut c_void,
     shader_integer_dot_product: VkBool32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct VkExtensionProperties {
+    extension_name: [c_char; 256],
+    spec_version: u32,
+}
+
+#[repr(C)]
+struct VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR {
+    s_type: u32,
+    p_next: *mut c_void,
+    pipeline_executable_info: VkBool32,
+}
+
+#[repr(C)]
+struct VkPipelineInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    pipeline: VkPipeline,
+}
+
+#[repr(C)]
+struct VkPipelineExecutablePropertiesKHR {
+    s_type: u32,
+    p_next: *mut c_void,
+    stages: VkFlags,
+    name: [c_char; 256],
+    description: [c_char; 256],
+    subgroup_size: u32,
+}
+
+#[repr(C)]
+struct VkPipelineExecutableInfoKHR {
+    s_type: u32,
+    p_next: *const c_void,
+    pipeline: VkPipeline,
+    executable_index: u32,
+}
+
+#[repr(C)]
+union VkPipelineExecutableStatisticValueKHR {
+    b32: VkBool32,
+    i64: i64,
+    u64: u64,
+    f64: f64,
+}
+
+#[repr(C)]
+struct VkPipelineExecutableStatisticKHR {
+    s_type: u32,
+    p_next: *mut c_void,
+    name: [c_char; 256],
+    description: [c_char; 256],
+    format: u32,
+    value: VkPipelineExecutableStatisticValueKHR,
 }
 
 #[repr(C)]
@@ -518,6 +585,10 @@ type PfnCmdWriteTimestamp = unsafe extern "C" fn(VkCommandBuffer, VkFlags, VkQue
 type PfnGetQueryPoolResults = unsafe extern "C" fn(VkDevice, VkQueryPool, u32, u32, usize, *mut c_void, VkDeviceSize, VkFlags) -> VkResult;
 type PfnEnumerateInstanceVersion = unsafe extern "C" fn(*mut u32) -> VkResult;
 type PfnGetPhysicalDeviceFeatures2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
+type PfnEnumerateDeviceExtensionProperties = unsafe extern "C" fn(VkPhysicalDevice, *const c_char, *mut u32, *mut VkExtensionProperties) -> VkResult;
+type PfnGetDeviceProcAddr = unsafe extern "C" fn(VkDevice, *const c_char) -> *mut c_void;
+type PfnGetPipelineExecutablePropertiesKHR = unsafe extern "C" fn(VkDevice, *const VkPipelineInfoKHR, *mut u32, *mut VkPipelineExecutablePropertiesKHR) -> VkResult;
+type PfnGetPipelineExecutableStatisticsKHR = unsafe extern "C" fn(VkDevice, *const VkPipelineExecutableInfoKHR, *mut u32, *mut VkPipelineExecutableStatisticKHR) -> VkResult;
 
 unsafe fn load_vk_proc<T>(get_proc: PfnGetInstanceProcAddr, inst: VkInstance, name: &str) -> Result<T, String> {
     let c = CString::new(name).unwrap();
@@ -593,6 +664,71 @@ const SPV_DELTANET_VERIFY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_
 const SPV_SOFTCAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_softcap.spv"));
 const SPV_ARGMAX_S1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_argmax_s1.spv"));
 const SPV_ARGMAX_S2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_argmax_s2.spv"));
+const SPV_QUANT_ACT_VERIFY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_act_verify.spv"));
+const SPV_Q3G32_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a.spv"));
+const SPV_Q3G32_VERIFY_DP4A_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_glu.spv"));
+const SPV_Q4_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a.spv"));
+const SPV_Q4_VERIFY_DP4A_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu.spv"));
+
+/// Runtime-selectable Q3_G32 & Q4_G32 verify kernel candidate (`AEGON_VK_VERIFY_KERNEL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyKernel {
+    Cur,
+    Dp4a,
+}
+
+impl VerifyKernel {
+    pub const ALL: &'static [VerifyKernel] = &[
+        VerifyKernel::Cur,
+        VerifyKernel::Dp4a,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cur => "cur",
+            Self::Dp4a => "dp4a",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cur" => Some(Self::Cur),
+            "dp4a" => Some(Self::Dp4a),
+            _ => None,
+        }
+    }
+
+    /// The kernel named by `AEGON_VK_VERIFY_KERNEL`, or `None` to choose by device.
+    pub fn from_env() -> Result<Option<Self>, String> {
+        match std::env::var("AEGON_VK_VERIFY_KERNEL") {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v).map(Some).ok_or_else(|| {
+                format!("unknown AEGON_VK_VERIFY_KERNEL='{v}'; expected cur or dp4a")
+            }),
+            _ => Ok(None),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineStat {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PipelineExecReport {
+    pub name: String,
+    pub subgroup_size: u32,
+    pub stats: Vec<PipelineStat>,
+}
+
+pub struct VerifyCandidatePipelines {
+    pub kind: VerifyKernel,
+    pub q4_gemm: [VkPipelineObj; 5],
+    pub q4_glu: [VkPipelineObj; 5],
+    pub q3_gemm: [VkPipelineObj; 5],
+    pub q3_glu: [VkPipelineObj; 5],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1038,6 +1174,8 @@ pub struct VkContext {
     pub is_uma: bool,
     pub has_dp4a: bool,
     pub has_f16: bool,
+    pub has_pipe_exec_props: bool,
+    pub verify_kernel: VerifyKernel,
     pub f16_decode: bool,
     pub use_flat_gemv: bool,
     pub max_storage_buffer_range: u32,
@@ -1054,6 +1192,9 @@ pub struct VkContext {
     desc_pool: VkDescriptorPool,
     mem_props: VkPhysicalDeviceMemoryProperties,
     profiler: Option<VkTsProfiler>,
+    verify_q8_buf: VkBuf,
+    verify_meta_buf: VkBuf,
+    last_verify_quant: std::sync::Mutex<Option<(VkBuffer, u32, u32, u32)>>,
     // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
     pub p_q4_gemv_flat: VkPipelineObj,
@@ -1116,6 +1257,7 @@ pub struct VkContext {
     pub p_softcap: VkPipelineObj,
     pub p_argmax_s1: VkPipelineObj,
     pub p_argmax_s2: VkPipelineObj,
+    pub p_quant_act_verify: VkPipelineObj,
     // Function pointers
     destroy_instance: PfnDestroyInstance,
     destroy_device: PfnDestroyDevice,
@@ -1129,9 +1271,16 @@ pub struct VkContext {
     unmap_memory: PfnUnmapMemory,
     flush_mapped_mem: PfnFlushMappedMemoryRanges,
     invalidate_mapped_mem: PfnInvalidateMappedMemoryRanges,
+    create_shader: PfnCreateShaderModule,
+    destroy_shader: PfnDestroyShaderModule,
+    create_dsl: PfnCreateDescriptorSetLayout,
     destroy_dsl: PfnDestroyDescriptorSetLayout,
+    create_pipe_layout: PfnCreatePipelineLayout,
     destroy_pipe_layout: PfnDestroyPipelineLayout,
+    create_compute_pipes: PfnCreateComputePipelines,
     destroy_pipeline: PfnDestroyPipeline,
+    get_pipe_exec_props: Option<PfnGetPipelineExecutablePropertiesKHR>,
+    get_pipe_exec_stats: Option<PfnGetPipelineExecutableStatisticsKHR>,
     destroy_desc_pool: PfnDestroyDescriptorPool,
     alloc_desc_sets: PfnAllocateDescriptorSets,
     reset_desc_pool: PfnResetDescriptorPool,
@@ -1159,6 +1308,16 @@ unsafe impl Sync for VkContext {}
 
 impl VkContext {
     pub fn new() -> Result<Self, String> {
+        Self::new_inner(false)
+    }
+
+    /// Create a Vulkan context with GPU timestamp queries always enabled (for standalone benchmarking).
+    pub fn new_for_bench() -> Result<Self, String> {
+        Self::new_inner(true)
+    }
+
+    fn new_inner(force_timestamps: bool) -> Result<Self, String> {
+        let verify_kernel_env = VerifyKernel::from_env()?;
         let mut lib = ptr::null_mut();
         for name in ["libvulkan.so", "libvulkan.so.1"] {
             let c = CString::new(name).unwrap();
@@ -1327,13 +1486,38 @@ impl VkContext {
         });
         let is_uma = best_type != 2 && has_unified_mem;
 
-        // Query Vulkan 1.2 FP16 (shaderFloat16) and Vulkan 1.3 INT8 DP4A (shaderIntegerDotProduct)
+        // Query Vulkan 1.2 FP16 (shaderFloat16), Vulkan 1.3 INT8 DP4A (shaderIntegerDotProduct),
+        // and optional VK_KHR_pipeline_executable_properties.
         let dp4a_env_ok = std::env::var("AEGON_VK_DP4A")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
         let f16_env_ok = std::env::var("AEGON_VK_F16")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
+        let mut ext_has_pipe_exec = false;
+        if let Ok(enum_exts) = unsafe {
+            load_vk_proc::<PfnEnumerateDeviceExtensionProperties>(
+                get_proc,
+                instance,
+                "vkEnumerateDeviceExtensionProperties",
+            )
+        } {
+            let mut ext_cnt = 0u32;
+            if unsafe { enum_exts(best_phys, ptr::null(), &mut ext_cnt, ptr::null_mut()) } == VK_SUCCESS
+                && ext_cnt > 0
+            {
+                let mut exts: Vec<VkExtensionProperties> = vec![unsafe { std::mem::zeroed() }; ext_cnt as usize];
+                if unsafe { enum_exts(best_phys, ptr::null(), &mut ext_cnt, exts.as_mut_ptr()) } == VK_SUCCESS {
+                    for e in &exts[..ext_cnt as usize] {
+                        let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }.to_string_lossy();
+                        if name == "VK_KHR_pipeline_executable_properties" {
+                            ext_has_pipe_exec = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut dp_feat = VkPhysicalDeviceShaderIntegerDotProductFeatures {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
             p_next: ptr::null_mut(),
@@ -1345,30 +1529,49 @@ impl VkContext {
             shader_float16: 0,
             shader_int8: 0,
         };
+        let mut pep_feat = VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR,
+            p_next: ptr::null_mut(),
+            pipeline_executable_info: 0,
+        };
         let mut has_dp4a = false;
         let mut has_f16 = false;
+        let mut has_pipe_exec_props = false;
         let can_vk12 = inst_api_ver >= vk_make_api_version(0, 1, 2, 0)
             && best_api_ver >= vk_make_api_version(0, 1, 2, 0);
         let can_vk13 = inst_api_ver >= vk_make_api_version(0, 1, 3, 0)
             && best_api_ver >= vk_make_api_version(0, 1, 3, 0);
-        if can_vk12 {
-            if let Ok(get_feat2) = unsafe {
-                load_vk_proc::<PfnGetPhysicalDeviceFeatures2>(get_proc, instance, "vkGetPhysicalDeviceFeatures2")
-            } {
-                if can_vk13 {
-                    f16_feat.p_next = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
-                }
+        if let Ok(get_feat2) = unsafe {
+            load_vk_proc::<PfnGetPhysicalDeviceFeatures2>(get_proc, instance, "vkGetPhysicalDeviceFeatures2")
+        } {
+            let mut head: *mut c_void = ptr::null_mut();
+            if ext_has_pipe_exec {
+                pep_feat.p_next = head;
+                head = (&mut pep_feat as *mut VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR).cast();
+            }
+            if can_vk13 {
+                dp_feat.p_next = head;
+                head = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
+            }
+            if can_vk12 {
+                f16_feat.p_next = head;
+                head = (&mut f16_feat as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast();
+            }
+            if !head.is_null() {
                 let mut f2 = VkPhysicalDeviceFeatures2 {
                     s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                    p_next: (&mut f16_feat as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast(),
+                    p_next: head,
                     features: [0; 55],
                 };
                 unsafe { get_feat2(best_phys, &mut f2) };
-                if f16_env_ok && f16_feat.shader_float16 != 0 {
+                if can_vk12 && f16_env_ok && f16_feat.shader_float16 != 0 {
                     has_f16 = true;
                 }
                 if dp4a_env_ok && can_vk13 && dp_feat.shader_integer_dot_product != 0 {
                     has_dp4a = true;
+                }
+                if ext_has_pipe_exec && pep_feat.pipeline_executable_info != 0 {
+                    has_pipe_exec_props = true;
                 }
             }
         }
@@ -1378,14 +1581,27 @@ impl VkContext {
         f16_feat.p_next = ptr::null_mut();
         dp_feat.shader_integer_dot_product = if has_dp4a { 1 } else { 0 };
         dp_feat.p_next = ptr::null_mut();
-        let dev_pnext: *const c_void = match (has_f16, has_dp4a) {
-            (true, true) => {
-                f16_feat.p_next = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
-                (&f16_feat as *const VkPhysicalDeviceShaderFloat16Int8Features).cast()
-            }
-            (true, false) => (&f16_feat as *const VkPhysicalDeviceShaderFloat16Int8Features).cast(),
-            (false, true) => (&dp_feat as *const VkPhysicalDeviceShaderIntegerDotProductFeatures).cast(),
-            (false, false) => ptr::null(),
+        pep_feat.pipeline_executable_info = if has_pipe_exec_props { 1 } else { 0 };
+        pep_feat.p_next = ptr::null_mut();
+        let mut dev_pnext_mut: *mut c_void = ptr::null_mut();
+        if has_pipe_exec_props {
+            pep_feat.p_next = dev_pnext_mut;
+            dev_pnext_mut = (&mut pep_feat as *mut VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR).cast();
+        }
+        if has_dp4a {
+            dp_feat.p_next = dev_pnext_mut;
+            dev_pnext_mut = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
+        }
+        if has_f16 {
+            f16_feat.p_next = dev_pnext_mut;
+            dev_pnext_mut = (&mut f16_feat as *mut VkPhysicalDeviceShaderFloat16Int8Features).cast();
+        }
+        let dev_pnext: *const c_void = dev_pnext_mut;
+        let pep_ext_name = CString::new("VK_KHR_pipeline_executable_properties").unwrap();
+        let enabled_exts: Vec<*const c_char> = if has_pipe_exec_props {
+            vec![pep_ext_name.as_ptr()]
+        } else {
+            Vec::new()
         };
 
         let prio = 1.0f32;
@@ -1405,8 +1621,8 @@ impl VkContext {
             p_queue_create_infos: &qci,
             enabled_layer_count: 0,
             pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: 0,
-            pp_enabled_extension_names: ptr::null(),
+            enabled_extension_count: enabled_exts.len() as u32,
+            pp_enabled_extension_names: if enabled_exts.is_empty() { ptr::null() } else { enabled_exts.as_ptr() },
             p_enabled_features: ptr::null(),
         };
         let mut device: VkDevice = ptr::null_mut();
@@ -1463,6 +1679,33 @@ impl VkContext {
         let reset_fences: PfnResetFences = unsafe { load_vk_proc(get_proc, instance, "vkResetFences")? };
         let queue_submit: PfnQueueSubmit = unsafe { load_vk_proc(get_proc, instance, "vkQueueSubmit")? };
         let queue_wait_idle: PfnQueueWaitIdle = unsafe { load_vk_proc(get_proc, instance, "vkQueueWaitIdle")? };
+        let (get_pipe_exec_props, get_pipe_exec_stats) = if has_pipe_exec_props {
+            let load_dev = |name: &str| -> *mut c_void {
+                let c = CString::new(name).unwrap();
+                if let Ok(gdpa) = unsafe { load_vk_proc::<PfnGetDeviceProcAddr>(get_proc, instance, "vkGetDeviceProcAddr") } {
+                    let p = unsafe { gdpa(device, c.as_ptr()) };
+                    if !p.is_null() {
+                        return p;
+                    }
+                }
+                unsafe { get_proc(instance, c.as_ptr()) }
+            };
+            let p1 = load_dev("vkGetPipelineExecutablePropertiesKHR");
+            let p2 = load_dev("vkGetPipelineExecutableStatisticsKHR");
+            if !p1.is_null() && !p2.is_null() {
+                unsafe {
+                    (
+                        Some(std::mem::transmute::<*mut c_void, PfnGetPipelineExecutablePropertiesKHR>(p1)),
+                        Some(std::mem::transmute::<*mut c_void, PfnGetPipelineExecutableStatisticsKHR>(p2)),
+                    )
+                }
+            } else {
+                has_pipe_exec_props = false;
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
 
         let mut queue: VkQueue = ptr::null_mut();
         unsafe { get_device_queue(device, qf_idx, 0, &mut queue) };
@@ -1521,7 +1764,7 @@ impl VkContext {
             return Err(format!("vkCreateDescriptorPool failed: {rc}"));
         }
 
-        let profiler = if std::env::var("AEGON_VK_PROFILE").map(|v| v == "1").unwrap_or(false)
+        let profiler = if (force_timestamps || std::env::var("AEGON_VK_PROFILE").map(|v| v == "1").unwrap_or(false))
             && qfs[qf_idx as usize].timestamp_valid_bits > 0
             && timestamp_period_ns > 0.0
         {
@@ -1564,12 +1807,44 @@ impl VkContext {
             None
         };
 
+        // INT8 dot products make checking 4 tokens about half as expensive on Adreno.
+        let verify_kernel = verify_kernel_env
+            .unwrap_or(if has_dp4a { VerifyKernel::Dp4a } else { VerifyKernel::Cur });
+        let (spv_q4_vg, spv_q4_vg_glu, spv_q3_vg, spv_q3_vg_glu, vg_bindings, vg_q4_push, vg_q4_glu_push, vg_q3_push, vg_q3_glu_push) = match verify_kernel {
+            VerifyKernel::Cur => (
+                SPV_Q4_VERIFY_GEMM,
+                SPV_Q4_VERIFY_GEMM_GLU,
+                SPV_Q3G32_VERIFY_GEMM,
+                SPV_Q3G32_VERIFY_GEMM_GLU,
+                3u32,
+                std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32,
+                std::mem::size_of::<crate::ops::VerifyGemmGluPush>() as u32,
+                std::mem::size_of::<crate::ops::Q3VerifyGemmPush>() as u32,
+                std::mem::size_of::<crate::ops::Q3VerifyGemmGluPush>() as u32,
+            ),
+            VerifyKernel::Dp4a => {
+                if !has_dp4a {
+                    return Err("AEGON_VK_VERIFY_KERNEL=dp4a requires shaderIntegerDotProduct".into());
+                }
+                (
+                    SPV_Q4_VERIFY_DP4A,
+                    SPV_Q4_VERIFY_DP4A_GLU,
+                    SPV_Q3G32_VERIFY_DP4A,
+                    SPV_Q3G32_VERIFY_DP4A_GLU,
+                    4u32,
+                    std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
+                    std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
+                    std::mem::size_of::<crate::ops::Q3VerifyDp4aPush>() as u32,
+                    std::mem::size_of::<crate::ops::Q3VerifyDp4aGluPush>() as u32,
+                )
+            }
+        };
         // Persistent on-disk VkPipelineCache so Adreno/Mali/desktop drivers skip SPIR-V recompile on reload!
         let mut cache_sig: u64 = 0xcbf29ce484222325;
         for spv in [
             SPV_Q4_GEMV, SPV_Q4_GEMV_FLAT, SPV_Q4_GEMV_F16, SPV_Q4_GEMV_GLU, SPV_Q4_GEMV_GLU_FLAT, SPV_Q4_GEMV_GLU_F16,
             SPV_Q4_GEMM, SPV_Q4_GEMM_EXACT, SPV_Q4_GEMM_F16, SPV_Q4_GEMM_DP4A, SPV_Q4_GEMM_DP4A_TILED,
-            SPV_QUANT_ACT, SPV_FWHT, SPV_QUANT_ACT_HAD, SPV_Q2K_GEMV, SPV_Q4K_GEMV,
+            SPV_QUANT_ACT, SPV_QUANT_ACT_VERIFY, SPV_FWHT, SPV_QUANT_ACT_HAD, SPV_Q2K_GEMV, SPV_Q4K_GEMV,
             SPV_Q2G32_GEMV, SPV_Q2G32_GEMV_GLU, SPV_Q2G32_GEMM, SPV_Q2G32_GEMM_GLU,
             SPV_Q2G32_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_GLU, SPV_Q2G32_TRUNK_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_TILED,
             SPV_Q2G64_GEMV, SPV_Q2G64_GEMV_GLU, SPV_Q2G64_GEMM_DP4A, SPV_Q2G64_GEMM_DP4A_TILED,
@@ -1577,8 +1852,8 @@ impl VkContext {
             SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_RMSNORM_BATCH, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QWEN4_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8,
             SPV_HC_OPS, SPV_HC_OPS_BATCH, SPV_MOE_GATHER_Q8, SPV_KV_EXPORT_VHF, SPV_KV_IMPORT_VHF,
-            SPV_Q4_VERIFY_GEMM, SPV_Q4_VERIFY_FLAT8, SPV_Q4_VERIFY_GEMM_GLU,
-            SPV_Q3G32_VERIFY_GEMM, SPV_Q3G32_VERIFY_GEMM_GLU,
+            spv_q4_vg, SPV_Q4_VERIFY_FLAT8, spv_q4_vg_glu,
+            spv_q3_vg, spv_q3_vg_glu,
             SPV_Q2G32_VERIFY_GEMM, SPV_Q2G32_VERIFY_GEMM_GLU,
             SPV_Q2G64_VERIFY_GEMM, SPV_Q2G64_VERIFY_GEMM_GLU,
             SPV_CONV_SILU_VERIFY, SPV_DELTANET_VERIFY, SPV_SOFTCAP, SPV_ARGMAX_S1, SPV_ARGMAX_S2,
@@ -1904,11 +2179,11 @@ impl VkContext {
         let p_moe_gather_q8 = make_pipe(SPV_MOE_GATHER_Q8, 5, 28)?;
         let p_kv_export_vhf = make_pipe(SPV_KV_EXPORT_VHF, 2, std::mem::size_of::<KvExportVhfPush>() as u32).ok();
         let p_kv_import_vhf = make_pipe(SPV_KV_IMPORT_VHF, 2, std::mem::size_of::<KvImportVhfPush>() as u32).ok();
-        let p_q4_verify_gemm = make_pipe_spec5(SPV_Q4_VERIFY_GEMM, 3, std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32)?;
+        let p_q4_verify_gemm = make_pipe_spec5(spv_q4_vg, vg_bindings, vg_q4_push)?;
         let p_q4_verify_flat8 = make_pipe_spec5(SPV_Q4_VERIFY_FLAT8, 3, std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32)?;
-        let p_q4_verify_gemm_glu = make_pipe_spec5(SPV_Q4_VERIFY_GEMM_GLU, 3, std::mem::size_of::<crate::ops::VerifyGemmGluPush>() as u32)?;
-        let p_q3g32_verify_gemm = make_pipe_spec5(SPV_Q3G32_VERIFY_GEMM, 3, std::mem::size_of::<crate::ops::Q3VerifyGemmPush>() as u32)?;
-        let p_q3g32_verify_gemm_glu = make_pipe_spec5(SPV_Q3G32_VERIFY_GEMM_GLU, 3, std::mem::size_of::<crate::ops::Q3VerifyGemmGluPush>() as u32)?;
+        let p_q4_verify_gemm_glu = make_pipe_spec5(spv_q4_vg_glu, vg_bindings, vg_q4_glu_push)?;
+        let p_q3g32_verify_gemm = make_pipe_spec5(spv_q3_vg, vg_bindings, vg_q3_push)?;
+        let p_q3g32_verify_gemm_glu = make_pipe_spec5(spv_q3_vg_glu, vg_bindings, vg_q3_glu_push)?;
         let p_q2g32_verify_gemm = make_pipe(SPV_Q2G32_VERIFY_GEMM, 3, std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32)?;
         let p_q2g32_verify_gemm_glu = make_pipe(SPV_Q2G32_VERIFY_GEMM_GLU, 3, std::mem::size_of::<crate::ops::VerifyGemmGluPush>() as u32)?;
         let p_q2g64_verify_gemm = make_pipe(SPV_Q2G64_VERIFY_GEMM, 3, std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32)?;
@@ -1918,6 +2193,7 @@ impl VkContext {
         let p_softcap = make_pipe(SPV_SOFTCAP, 2, std::mem::size_of::<crate::ops::SoftcapPush>() as u32)?;
         let p_argmax_s1 = make_pipe(SPV_ARGMAX_S1, 3, std::mem::size_of::<crate::ops::ArgmaxS1Push>() as u32)?;
         let p_argmax_s2 = make_pipe(SPV_ARGMAX_S2, 3, std::mem::size_of::<crate::ops::ArgmaxS2Push>() as u32)?;
+        let p_quant_act_verify = make_pipe(SPV_QUANT_ACT_VERIFY, 3, 16)?;
 
         // Persist updated pipeline cache binary to disk (best-effort) and release handle
         if pipe_cache != 0 {
@@ -1932,11 +2208,13 @@ impl VkContext {
             unsafe { destroy_pipe_cache(device, pipe_cache, ptr::null()) };
         }
 
-        Ok(Self {
+        let mut ctx = Self {
             device_name: best_name,
             is_uma,
             has_dp4a,
             has_f16,
+            has_pipe_exec_props,
+            verify_kernel,
             f16_decode: f16_decode_ok,
             use_flat_gemv,
             max_storage_buffer_range,
@@ -1953,6 +2231,9 @@ impl VkContext {
             desc_pool,
             mem_props,
             profiler,
+            verify_q8_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
+            verify_meta_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
+            last_verify_quant: std::sync::Mutex::new(None),
             p_q4_gemv,
             p_q4_gemv_flat,
             p_q4_gemv_glu,
@@ -2014,6 +2295,7 @@ impl VkContext {
             p_softcap,
             p_argmax_s1,
             p_argmax_s2,
+            p_quant_act_verify,
             destroy_instance,
             destroy_device,
             create_buffer,
@@ -2026,9 +2308,16 @@ impl VkContext {
             unmap_memory,
             flush_mapped_mem,
             invalidate_mapped_mem,
+            create_shader,
+            destroy_shader,
+            create_dsl,
             destroy_dsl,
+            create_pipe_layout,
             destroy_pipe_layout,
+            create_compute_pipes,
             destroy_pipeline,
+            get_pipe_exec_props,
+            get_pipe_exec_stats,
             destroy_desc_pool,
             alloc_desc_sets,
             reset_desc_pool,
@@ -2049,7 +2338,253 @@ impl VkContext {
             reset_fences,
             queue_submit,
             queue_wait_idle,
+        };
+        ctx.verify_q8_buf = ctx.alloc_buffer(512 * 1024, false)?;
+        ctx.verify_meta_buf = ctx.alloc_buffer(128 * 1024, false)?;
+        Ok(ctx)
+    }
+
+    /// Build a standalone set of Q3_G32 + Q4_G32 (plain & GLU) verify candidate pipelines.
+    /// Set `capture_stats = true` to request `VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR`
+    /// when `self.has_pipe_exec_props` is true.
+    pub fn build_verify_candidate(
+        &self,
+        kind: VerifyKernel,
+        capture_stats: bool,
+    ) -> Result<VerifyCandidatePipelines, String> {
+        let (spv_q4, spv_q4_glu, spv_q3, spv_q3_glu, bindings, q4_p, q4_gp, q3_p, q3_gp) = match kind {
+            VerifyKernel::Cur => (
+                SPV_Q4_VERIFY_GEMM,
+                SPV_Q4_VERIFY_GEMM_GLU,
+                SPV_Q3G32_VERIFY_GEMM,
+                SPV_Q3G32_VERIFY_GEMM_GLU,
+                3u32,
+                std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32,
+                std::mem::size_of::<crate::ops::VerifyGemmGluPush>() as u32,
+                std::mem::size_of::<crate::ops::Q3VerifyGemmPush>() as u32,
+                std::mem::size_of::<crate::ops::Q3VerifyGemmGluPush>() as u32,
+            ),
+            VerifyKernel::Dp4a => {
+                if !self.has_dp4a {
+                    return Err("dp4a candidate requires shaderIntegerDotProduct".into());
+                }
+                (
+                    SPV_Q4_VERIFY_DP4A,
+                    SPV_Q4_VERIFY_DP4A_GLU,
+                    SPV_Q3G32_VERIFY_DP4A,
+                    SPV_Q3G32_VERIFY_DP4A_GLU,
+                    4u32,
+                    std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
+                    std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
+                    std::mem::size_of::<crate::ops::Q3VerifyDp4aPush>() as u32,
+                    std::mem::size_of::<crate::ops::Q3VerifyDp4aGluPush>() as u32,
+                )
+            }
+        };
+        let pipe_flags = if capture_stats && self.has_pipe_exec_props {
+            VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
+        } else {
+            0
+        };
+        let make_spec5 = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<[VkPipelineObj; 5], String> {
+            let smci = VkShaderModuleCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+                p_next: ptr::null(),
+                flags: 0,
+                code_size: spv.len(),
+                p_code: spv.as_ptr() as *const u32,
+            };
+            let mut sm: VkShaderModule = 0;
+            let rc = unsafe { (self.create_shader)(self.device, &smci, ptr::null(), &mut sm) };
+            if rc != VK_SUCCESS {
+                return Err(format!("vkCreateShaderModule failed: {rc}"));
+            }
+            let mut out = Vec::with_capacity(5);
+            for t_spec in 0u32..5u32 {
+                let dsl_bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
+                    .map(|i| VkDescriptorSetLayoutBinding {
+                        binding: i,
+                        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                        descriptor_count: 1,
+                        stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                        p_immutable_samplers: ptr::null(),
+                    })
+                    .collect();
+                let dslci = VkDescriptorSetLayoutCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    binding_count: num_bindings,
+                    p_bindings: dsl_bindings.as_ptr(),
+                };
+                let mut dsl: VkDescriptorSetLayout = 0;
+                let rc = unsafe { (self.create_dsl)(self.device, &dslci, ptr::null(), &mut dsl) };
+                if rc != VK_SUCCESS {
+                    unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+                    return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
+                }
+                let pcr = VkPushConstantRange {
+                    stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+                    offset: 0,
+                    size: push_bytes,
+                };
+                let plci = VkPipelineLayoutCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: 0,
+                    set_layout_count: 1,
+                    p_set_layouts: &dsl,
+                    push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
+                    p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
+                };
+                let mut layout: VkPipelineLayout = 0;
+                let rc = unsafe { (self.create_pipe_layout)(self.device, &plci, ptr::null(), &mut layout) };
+                if rc != VK_SUCCESS {
+                    unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+                    return Err(format!("vkCreatePipelineLayout failed: {rc}"));
+                }
+                let entry = CString::new("main").unwrap();
+                let map_entry = VkSpecializationMapEntry {
+                    constant_id: 0,
+                    offset: 0,
+                    size: std::mem::size_of::<u32>(),
+                };
+                let spec_info = VkSpecializationInfo {
+                    map_entry_count: 1,
+                    p_map_entries: &map_entry,
+                    data_size: std::mem::size_of::<u32>(),
+                    p_data: &t_spec as *const u32 as *const c_void,
+                };
+                let cpci = VkComputePipelineCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+                    p_next: ptr::null(),
+                    flags: pipe_flags,
+                    stage: VkPipelineShaderStageCreateInfo {
+                        s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                        p_next: ptr::null(),
+                        flags: 0,
+                        stage: VK_SHADER_STAGE_COMPUTE_BIT,
+                        module: sm,
+                        p_name: entry.as_ptr(),
+                        p_specialization_info: &spec_info as *const VkSpecializationInfo as *const c_void,
+                    },
+                    layout,
+                    base_pipeline_handle: 0,
+                    base_pipeline_index: -1,
+                };
+                let mut pipeline: VkPipeline = 0;
+                let rc = unsafe { (self.create_compute_pipes)(self.device, 0, 1, &cpci, ptr::null(), &mut pipeline) };
+                if rc != VK_SUCCESS {
+                    unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+                    return Err(format!("vkCreateComputePipelines(spec={t_spec}) failed: {rc}"));
+                }
+                out.push(VkPipelineObj { dsl, layout, pipeline, num_bindings });
+            }
+            unsafe { (self.destroy_shader)(self.device, sm, ptr::null()) };
+            Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
+        };
+        Ok(VerifyCandidatePipelines {
+            kind,
+            q4_gemm: make_spec5(spv_q4, bindings, q4_p)?,
+            q4_glu: make_spec5(spv_q4_glu, bindings, q4_gp)?,
+            q3_gemm: make_spec5(spv_q3, bindings, q3_p)?,
+            q3_glu: make_spec5(spv_q3_glu, bindings, q3_gp)?,
         })
+    }
+
+    pub fn destroy_verify_candidate(&self, c: VerifyCandidatePipelines) {
+        unsafe {
+            let _ = (self.queue_wait_idle)(self.queue);
+            for arr in [&c.q4_gemm, &c.q4_glu, &c.q3_gemm, &c.q3_glu] {
+                for p in arr {
+                    (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                }
+            }
+        }
+    }
+
+    /// Query `VK_KHR_pipeline_executable_properties` statistics for a pipeline created with
+    /// `capture_stats = true`. Returns `Ok(vec![])` if the driver does not support the extension.
+    pub fn pipeline_stats(&self, pipe: &VkPipelineObj) -> Result<Vec<PipelineExecReport>, String> {
+        let (Some(get_props), Some(get_stats)) = (self.get_pipe_exec_props, self.get_pipe_exec_stats) else {
+            return Ok(Vec::new());
+        };
+        let pinfo = VkPipelineInfoKHR {
+            s_type: VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR,
+            p_next: ptr::null(),
+            pipeline: pipe.pipeline,
+        };
+        let mut count = 0u32;
+        let rc = unsafe { get_props(self.device, &pinfo, &mut count, ptr::null_mut()) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkGetPipelineExecutablePropertiesKHR(count) failed: {rc}"));
+        }
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut props: Vec<VkPipelineExecutablePropertiesKHR> = (0..count)
+            .map(|_| {
+                let mut p: VkPipelineExecutablePropertiesKHR = unsafe { std::mem::zeroed() };
+                p.s_type = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR;
+                p
+            })
+            .collect();
+        let rc = unsafe { get_props(self.device, &pinfo, &mut count, props.as_mut_ptr()) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkGetPipelineExecutablePropertiesKHR failed: {rc}"));
+        }
+        let mut reports = Vec::with_capacity(count as usize);
+        for (idx, ep) in props.iter().take(count as usize).enumerate() {
+            let name = unsafe { CStr::from_ptr(ep.name.as_ptr()) }.to_string_lossy().into_owned();
+            let einfo = VkPipelineExecutableInfoKHR {
+                s_type: VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR,
+                p_next: ptr::null(),
+                pipeline: pipe.pipeline,
+                executable_index: idx as u32,
+            };
+            let mut scount = 0u32;
+            let rc = unsafe { get_stats(self.device, &einfo, &mut scount, ptr::null_mut()) };
+            if rc != VK_SUCCESS {
+                return Err(format!("vkGetPipelineExecutableStatisticsKHR(count) failed: {rc}"));
+            }
+            let mut stats_out = Vec::with_capacity(scount as usize);
+            if scount > 0 {
+                let mut raw: Vec<VkPipelineExecutableStatisticKHR> = (0..scount)
+                    .map(|_| {
+                        let mut s: VkPipelineExecutableStatisticKHR = unsafe { std::mem::zeroed() };
+                        s.s_type = VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR;
+                        s
+                    })
+                    .collect();
+                let rc = unsafe { get_stats(self.device, &einfo, &mut scount, raw.as_mut_ptr()) };
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkGetPipelineExecutableStatisticsKHR failed: {rc}"));
+                }
+                for st in raw.iter().take(scount as usize) {
+                    let sname = unsafe { CStr::from_ptr(st.name.as_ptr()) }.to_string_lossy().into_owned();
+                    let val = unsafe {
+                        match st.format {
+                            VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR => {
+                                if st.value.b32 != 0 { "true".into() } else { "false".into() }
+                            }
+                            VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR => format!("{}", st.value.i64),
+                            VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR => format!("{}", st.value.u64),
+                            VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR => format!("{:.2}", st.value.f64),
+                            _ => "?".into(),
+                        }
+                    };
+                    stats_out.push(PipelineStat { name: sname, value: val });
+                }
+            }
+            reports.push(PipelineExecReport {
+                name,
+                subgroup_size: ep.subgroup_size,
+                stats: stats_out,
+            });
+        }
+        Ok(reports)
     }
 
     fn find_mem_type(&self, type_bits: u32, required: VkFlags, min_size: VkDeviceSize) -> Option<u32> {
@@ -2427,6 +2962,7 @@ impl VkContext {
     }
 
     pub fn begin_batch(&self) -> Result<(), String> {
+        *self.last_verify_quant.lock().unwrap() = None;
         unsafe {
             (self.reset_desc_pool)(self.device, self.desc_pool, 0);
             (self.reset_cmd_buf)(self.cmd_buf, 0);
@@ -3531,9 +4067,298 @@ impl VkContext {
         }
     }
 
+    fn ensure_verify_quant(
+        &self,
+        x_buf: &VkBuf,
+        x_vec4_off: u32,
+        cols: u32,
+        batch: u32,
+    ) -> Result<(), String> {
+        let key = (x_buf.buffer, x_vec4_off, cols, batch);
+        let last = *self.last_verify_quant.lock().unwrap();
+        if last == Some(key) {
+            return Ok(());
+        }
+        let total_groups = batch * (cols >> 5);
+        let q8_bytes = (total_groups as usize) * 32;
+        let meta_bytes = (total_groups as usize) * 8;
+        if q8_bytes > self.verify_q8_buf.size || meta_bytes > self.verify_meta_buf.size {
+            return Err(format!(
+                "dp4a verify scratch too small for batch={batch} cols={cols} (need {q8_bytes}B/{meta_bytes}B)"
+            ));
+        }
+        if last.is_some() {
+            // Kernels since the last barrier may still be reading the previous input.
+            self.barrier_raw();
+        }
+        self.dispatch(
+            &self.p_quant_act_verify,
+            &[x_buf, &self.verify_q8_buf, &self.verify_meta_buf],
+            &crate::ops::QuantActPush {
+                total_groups,
+                x_vec4_off,
+                q_word_off: 0,
+                meta_vec2_off: 0,
+            },
+            (total_groups + 7) / 8,
+            1,
+            1,
+        )?;
+        self.barrier_raw();
+        *self.last_verify_quant.lock().unwrap() = Some(key);
+        Ok(())
+    }
+
+    /// Dispatch a Q4_G32 or Q3_G32 plain verify GEMM using an explicit candidate pipeline set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_verify_mat_with(
+        &self,
+        kind: VerifyKernel,
+        q4_pipes: &[VkPipelineObj; 5],
+        q3_pipes: &[VkPipelineObj; 5],
+        slab: &VkBuf,
+        mat: &MatSlice,
+        rows_override: Option<u32>,
+        x_buf: &VkBuf,
+        y_buf: &VkBuf,
+        x_vec4_off: u32,
+        y_f32_off: u32,
+        batch: u32,
+        y_row_stride: u32,
+        alpha: f32,
+        ple_off: u32,
+        ple_stride: u32,
+    ) -> Result<(), String> {
+        let rows = rows_override.unwrap_or(mat.rows);
+        if rows == 0 || batch == 0 {
+            return Ok(());
+        }
+        let gy = (batch + 3) / 4;
+        let spec_idx = if batch <= 4 { batch as usize } else { 0 };
+        let gx = match kind {
+            _ => ((rows + 3) / 4).min(65535),
+        };
+        if kind == VerifyKernel::Dp4a {
+            self.ensure_verify_quant(x_buf, x_vec4_off, mat.cols, batch)?;
+            return match mat.kind {
+                MatKind::Q4G32 => self.dispatch(
+                    &q4_pipes[spec_idx],
+                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                    &crate::ops::VerifyDp4aPush {
+                        rows,
+                        cols: mat.cols,
+                        qs_word_off: mat.qs_word_off,
+                        sc_word_off: mat.sc_word_off,
+                        q_uvec4_off: 0,
+                        meta_vec2_off: 0,
+                        y_f32_off,
+                        batch,
+                        y_row_stride,
+                        alpha,
+                        ple_off,
+                        ple_stride,
+                    },
+                    gx,
+                    gy,
+                    1,
+                ),
+                MatKind::Q3G32 => self.dispatch(
+                    &q3_pipes[spec_idx],
+                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                    &crate::ops::Q3VerifyDp4aPush {
+                        rows,
+                        cols: mat.cols,
+                        qs_word_off: mat.qs_word_off,
+                        hi1_word_off: mat.hi1_word_off,
+                        sc_word_off: mat.sc_word_off,
+                        q_uvec4_off: 0,
+                        meta_vec2_off: 0,
+                        y_f32_off,
+                        batch,
+                        y_row_stride,
+                        alpha,
+                        ple_off,
+                        ple_stride,
+                    },
+                    gx,
+                    gy,
+                    1,
+                ),
+                _ => Err("dp4a verify only applies to Q4G32/Q3G32".into()),
+            };
+        }
+        match mat.kind {
+            MatKind::Q4G32 => self.dispatch(
+                &q4_pipes[spec_idx],
+                &[slab, x_buf, y_buf],
+                &crate::ops::VerifyGemmPush {
+                    rows,
+                    cols: mat.cols,
+                    qs_word_off: mat.qs_word_off,
+                    sc_word_off: mat.sc_word_off,
+                    x_vec4_off,
+                    y_f32_off,
+                    batch,
+                    y_row_stride,
+                    alpha,
+                    ple_off,
+                    ple_stride,
+                },
+                gx,
+                gy,
+                1,
+            ),
+            MatKind::Q3G32 => self.dispatch(
+                &q3_pipes[spec_idx],
+                &[slab, x_buf, y_buf],
+                &crate::ops::Q3VerifyGemmPush {
+                    rows,
+                    cols: mat.cols,
+                    qs_word_off: mat.qs_word_off,
+                    hi1_word_off: mat.hi1_word_off,
+                    sc_word_off: mat.sc_word_off,
+                    x_vec4_off,
+                    y_f32_off,
+                    batch,
+                    y_row_stride,
+                    alpha,
+                    ple_off,
+                    ple_stride,
+                },
+                gx,
+                gy,
+                1,
+            ),
+            _ => Err("dispatch_verify_mat_with only applies to Q4G32/Q3G32".into()),
+        }
+    }
+
+    /// Dispatch a Q4_G32 or Q3_G32 fused GLU verify GEMM using an explicit candidate pipeline set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_verify_glu_with(
+        &self,
+        kind: VerifyKernel,
+        q4_glu_pipes: &[VkPipelineObj; 5],
+        q3_glu_pipes: &[VkPipelineObj; 5],
+        slab: &VkBuf,
+        gate: &MatSlice,
+        up: &MatSlice,
+        x_buf: &VkBuf,
+        y_buf: &VkBuf,
+        x_vec4_off: u32,
+        y_f32_off: u32,
+        batch: u32,
+        y_row_stride: u32,
+        mode: u32,
+    ) -> Result<(), String> {
+        if gate.rows == 0 || batch == 0 {
+            return Ok(());
+        }
+        let gy = (batch + 3) / 4;
+        let spec_idx = if batch <= 4 { batch as usize } else { 0 };
+        let gx = match kind {
+            _ => ((gate.rows + 1) / 2).min(65535),
+        };
+        if kind == VerifyKernel::Dp4a {
+            self.ensure_verify_quant(x_buf, x_vec4_off, gate.cols, batch)?;
+            return match gate.kind {
+                MatKind::Q4G32 => self.dispatch(
+                    &q4_glu_pipes[spec_idx],
+                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                    &crate::ops::VerifyDp4aGluPush {
+                        rows: gate.rows,
+                        cols: gate.cols,
+                        g_qs_word_off: gate.qs_word_off,
+                        g_sc_word_off: gate.sc_word_off,
+                        u_qs_word_off: up.qs_word_off,
+                        u_sc_word_off: up.sc_word_off,
+                        q_uvec4_off: 0,
+                        meta_vec2_off: 0,
+                        y_f32_off,
+                        batch,
+                        y_row_stride,
+                        mode,
+                    },
+                    gx,
+                    gy,
+                    1,
+                ),
+                MatKind::Q3G32 => self.dispatch(
+                    &q3_glu_pipes[spec_idx],
+                    &[slab, &self.verify_q8_buf, &self.verify_meta_buf, y_buf],
+                    &crate::ops::Q3VerifyDp4aGluPush {
+                        rows: gate.rows,
+                        cols: gate.cols,
+                        g_qs_word_off: gate.qs_word_off,
+                        g_hi1_word_off: gate.hi1_word_off,
+                        g_sc_word_off: gate.sc_word_off,
+                        u_qs_word_off: up.qs_word_off,
+                        u_hi1_word_off: up.hi1_word_off,
+                        u_sc_word_off: up.sc_word_off,
+                        q_uvec4_off: 0,
+                        meta_vec2_off: 0,
+                        y_f32_off,
+                        batch,
+                        y_row_stride,
+                        mode,
+                    },
+                    gx,
+                    gy,
+                    1,
+                ),
+                _ => Err("dp4a verify GLU only applies to Q4G32/Q3G32".into()),
+            };
+        }
+        match gate.kind {
+            MatKind::Q4G32 => self.dispatch(
+                &q4_glu_pipes[spec_idx],
+                &[slab, x_buf, y_buf],
+                &crate::ops::VerifyGemmGluPush {
+                    rows: gate.rows,
+                    cols: gate.cols,
+                    g_qs_word_off: gate.qs_word_off,
+                    g_sc_word_off: gate.sc_word_off,
+                    u_qs_word_off: up.qs_word_off,
+                    u_sc_word_off: up.sc_word_off,
+                    x_vec4_off,
+                    y_f32_off,
+                    batch,
+                    y_row_stride,
+                    mode,
+                },
+                gx,
+                gy,
+                1,
+            ),
+            MatKind::Q3G32 => self.dispatch(
+                &q3_glu_pipes[spec_idx],
+                &[slab, x_buf, y_buf],
+                &crate::ops::Q3VerifyGemmGluPush {
+                    rows: gate.rows,
+                    cols: gate.cols,
+                    g_qs_word_off: gate.qs_word_off,
+                    g_hi1_word_off: gate.hi1_word_off,
+                    g_sc_word_off: gate.sc_word_off,
+                    u_qs_word_off: up.qs_word_off,
+                    u_hi1_word_off: up.hi1_word_off,
+                    u_sc_word_off: up.sc_word_off,
+                    x_vec4_off,
+                    y_f32_off,
+                    batch,
+                    y_row_stride,
+                    mode,
+                },
+                gx,
+                gy,
+                1,
+            ),
+            _ => Err("dispatch_verify_glu_with only applies to Q4G32/Q3G32".into()),
+        }
+    }
+
     /// Unified bit-exact GEMV/GEMM dispatcher for B = 1..4 (and arbitrary batch).
     /// Both `forward_token` (batch=1) and `forward_verify_batch` (batch=1..4) use the exact same
-    /// shader pipeline & FP32 arithmetic so every verified row is bit-identical to plain decode!
+    /// shader pipeline & arithmetic so every verified row is bit-identical to plain decode!
     pub fn dispatch_mat_verify(
         &self,
         slab: &VkBuf,
@@ -3576,21 +4401,21 @@ impl VkContext {
         let spec_idx = if batch <= 4 { batch as usize } else { 0 };
         match mat.kind {
             MatKind::Q4G32 => {
-                let push = crate::ops::VerifyGemmPush {
-                    rows,
-                    cols: mat.cols,
-                    qs_word_off: mat.qs_word_off,
-                    sc_word_off: mat.sc_word_off,
-                    x_vec4_off,
-                    y_f32_off,
-                    batch,
-                    y_row_stride,
-                    alpha,
-                    ple_off,
-                    ple_stride,
-                };
                 let n_groups = mat.cols >> 5;
                 if n_groups == 8 && (rows & 31) == 0 {
+                    let push = crate::ops::VerifyGemmPush {
+                        rows,
+                        cols: mat.cols,
+                        qs_word_off: mat.qs_word_off,
+                        sc_word_off: mat.sc_word_off,
+                        x_vec4_off,
+                        y_f32_off,
+                        batch,
+                        y_row_stride,
+                        alpha,
+                        ple_off,
+                        ple_stride,
+                    };
                     self.dispatch(
                         &self.p_q4_verify_flat8[spec_idx],
                         &[slab, x_buf, y_buf],
@@ -3600,36 +4425,41 @@ impl VkContext {
                         1,
                     )
                 } else {
-                    self.dispatch(
-                        &self.p_q4_verify_gemm[spec_idx],
-                        &[slab, x_buf, y_buf],
-                        &push,
-                        ((rows + 3) / 4).min(65535),
-                        gy,
-                        1,
+                    self.dispatch_verify_mat_with(
+                        self.verify_kernel,
+                        &self.p_q4_verify_gemm,
+                        &self.p_q3g32_verify_gemm,
+                        slab,
+                        mat,
+                        Some(rows),
+                        x_buf,
+                        y_buf,
+                        x_vec4_off,
+                        y_f32_off,
+                        batch,
+                        y_row_stride,
+                        alpha,
+                        ple_off,
+                        ple_stride,
                     )
                 }
             }
-            MatKind::Q3G32 => self.dispatch(
-                &self.p_q3g32_verify_gemm[spec_idx],
-                &[slab, x_buf, y_buf],
-                &crate::ops::Q3VerifyGemmPush {
-                    rows,
-                    cols: mat.cols,
-                    qs_word_off: mat.qs_word_off,
-                    hi1_word_off: mat.hi1_word_off,
-                    sc_word_off: mat.sc_word_off,
-                    x_vec4_off,
-                    y_f32_off,
-                    batch,
-                    y_row_stride,
-                    alpha,
-                    ple_off,
-                    ple_stride,
-                },
-                ((rows + 3) / 4).min(65535),
-                gy,
-                1,
+            MatKind::Q3G32 => self.dispatch_verify_mat_with(
+                self.verify_kernel,
+                &self.p_q4_verify_gemm,
+                &self.p_q3g32_verify_gemm,
+                slab,
+                mat,
+                Some(rows),
+                x_buf,
+                y_buf,
+                x_vec4_off,
+                y_f32_off,
+                batch,
+                y_row_stride,
+                alpha,
+                ple_off,
+                ple_stride,
             ),
             MatKind::Q2G32 => self.dispatch(
                 &self.p_q2g32_verify_gemm,
@@ -3710,50 +4540,22 @@ impl VkContext {
             return Ok(());
         }
         let gy = (batch + 3) / 4;
-        let spec_idx = if batch <= 4 { batch as usize } else { 0 };
         if gate.kind == up.kind {
             match gate.kind {
-                MatKind::Q4G32 => self.dispatch(
-                    &self.p_q4_verify_gemm_glu[spec_idx],
-                    &[slab, x_buf, y_buf],
-                    &crate::ops::VerifyGemmGluPush {
-                        rows: gate.rows,
-                        cols: gate.cols,
-                        g_qs_word_off: gate.qs_word_off,
-                        g_sc_word_off: gate.sc_word_off,
-                        u_qs_word_off: up.qs_word_off,
-                        u_sc_word_off: up.sc_word_off,
-                        x_vec4_off,
-                        y_f32_off,
-                        batch,
-                        y_row_stride,
-                        mode,
-                    },
-                    ((gate.rows + 1) / 2).min(65535),
-                    gy,
-                    1,
-                ),
-                MatKind::Q3G32 => self.dispatch(
-                    &self.p_q3g32_verify_gemm_glu[spec_idx],
-                    &[slab, x_buf, y_buf],
-                    &crate::ops::Q3VerifyGemmGluPush {
-                        rows: gate.rows,
-                        cols: gate.cols,
-                        g_qs_word_off: gate.qs_word_off,
-                        g_hi1_word_off: gate.hi1_word_off,
-                        g_sc_word_off: gate.sc_word_off,
-                        u_qs_word_off: up.qs_word_off,
-                        u_hi1_word_off: up.hi1_word_off,
-                        u_sc_word_off: up.sc_word_off,
-                        x_vec4_off,
-                        y_f32_off,
-                        batch,
-                        y_row_stride,
-                        mode,
-                    },
-                    ((gate.rows + 1) / 2).min(65535),
-                    gy,
-                    1,
+                MatKind::Q4G32 | MatKind::Q3G32 => self.dispatch_verify_glu_with(
+                    self.verify_kernel,
+                    &self.p_q4_verify_gemm_glu,
+                    &self.p_q3g32_verify_gemm_glu,
+                    slab,
+                    gate,
+                    up,
+                    x_buf,
+                    y_buf,
+                    x_vec4_off,
+                    y_f32_off,
+                    batch,
+                    y_row_stride,
+                    mode,
                 ),
                 MatKind::Q2G32 => self.dispatch(
                     &self.p_q2g32_verify_gemm_glu,
@@ -4072,7 +4874,7 @@ impl VkContext {
         }
     }
 
-    pub fn barrier(&self) {
+    fn barrier_raw(&self) {
         let mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -4095,7 +4897,13 @@ impl VkContext {
         }
     }
 
+    pub fn barrier(&self) {
+        *self.last_verify_quant.lock().unwrap() = None;
+        self.barrier_raw();
+    }
+
     pub fn barrier_transfer(&self) {
+        *self.last_verify_quant.lock().unwrap() = None;
         let mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -4323,6 +5131,7 @@ impl Drop for VkContext {
                 &self.p_softcap,
                 &self.p_argmax_s1,
                 &self.p_argmax_s2,
+                &self.p_quant_act_verify,
             ] {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
@@ -4364,6 +5173,14 @@ impl Drop for VkContext {
             }
             if let Some(p) = &self.profiler {
                 (p.destroy_query_pool)(self.device, p.pool, ptr::null());
+            }
+            if self.verify_q8_buf.buffer != 0 {
+                (self.destroy_buffer)(self.device, self.verify_q8_buf.buffer, ptr::null());
+                (self.free_memory)(self.device, self.verify_q8_buf.memory, ptr::null());
+            }
+            if self.verify_meta_buf.buffer != 0 {
+                (self.destroy_buffer)(self.device, self.verify_meta_buf.buffer, ptr::null());
+                (self.free_memory)(self.device, self.verify_meta_buf.memory, ptr::null());
             }
             (self.destroy_desc_pool)(self.device, self.desc_pool, ptr::null());
             (self.destroy_fence)(self.device, self.fence, ptr::null());
