@@ -41,12 +41,12 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-19). Prefi
 | Hexagon v75 | `35.4` (Q4) | `15.9` | `16.1` | `21.5` | — | **`2089 MiB`** |
 | Hybrid | `88.7` | `16.1` | `16.0` | `22.2` | `26.0 ms` | `4271 MiB` |
 
-**Qwen4-35B-A3B** (MoE, `Q2_G32`)
+**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64`)
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`10.6`** | `5.35` | — | `3.3` | — | `6.2–6.7 GB` |
-| Hexagon v75 (recommended) | `10.3` | **`5.73`** | — | **`5.0`** | — | **`2.6–3.0 GB`** |
+| Vulkan (Adreno 750) | `10.6` | `5.35` | — | `3.3` | — | `6.2–6.7 GB` |
+| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`7.36`** (`G32`) / **`7.99`** (`G64`) | — | **`6.16`** (`G32`) / **`7.23`** (`G64`) | — | **`2.6–3.0 GB`** |
 | Hybrid (staged) | `6.5` incl. GPU load and release | — | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
 
 **Gap to the references**
@@ -55,7 +55,7 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-19). Prefi
 | :--- | :--- | :---: | :---: |
 | Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `658` / `1,118–6,176` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `42–51` |
 | Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `658` / `617–715` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `22–33` |
-| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `10.6` / up to `675` | `5.7` / `29–35` (`38.5–51.7` MTP) |
+| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `12.4` / up to `675` | `7.36` (`G32`), `7.99` (`G64`) / `29–35` (`38.5–51.7` MTP) |
 
 ---
 
@@ -390,43 +390,6 @@ Drafter runs in detail (accepted / drafted tokens; ms are totals over the answer
 
 **I4. Open.** Plain Vulkan decode of Gemma slows a lot with a ~600-token prompt (E2B `23.9 → 14.9 tok/s`). The old kernels do it too, so GPU attention cost is the next target. About 90 s of continuous GPU load halves the GPU clock limit; runs whose mean limit fell below 900 MHz are repeated once and marked.
 
-### L. GPU attention split + MTP drafters on the GPU (`feature/vk-speed`, `9782af4`, 2026-12-19, S24 Ultra)
-
-Vulkan only. Three changes: long KV scans are split over several workgroups, with KV reads shared by the query heads (`a54c25f`); the MTP drafters of all four dense models run on the GPU instead of the CPU (`a4e16c3`, `e77f66e`); drafting records fewer Vulkan commands (`a7fb7ea`).
-
-**L1. End to end.** `q3_m` models, `--temp 0`, 96 new tokens, `--max-ctx 2048`. Before = old attention kernel (`AEGON_VK_ATTN=old`) + CPU drafter (`AEGON_MTP_DEVICE=cpu`), in the same build, so it already has the cheaper command recording and the steadier draft policy. Phone on AC power, screen off, 35–38 °C at the start of each run, GPU limit about 900 MHz (not the full 1 GHz). tok/s = net decode including drafting.
-
-| Model | Prose: off | Prose: before | Prose: after | 607 tokens: before → after | 1.4K tokens: before → after | Peak RSS before → after |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Gemma 4 E2B | `23.7` | `27.6`, `31.4` | **`36.4`, `37.8`** | `33.0` → **`50.9`** | `28.5` → **`48.1`** | `2343` → `2366 MiB` |
-| Qwen3.5-2B | `38.9` | `37.6`, `35.6` | **`49.3`, `49.2`** | `44.0` → **`69.0`** † | `52.5` → **`59.4`** † | `2088` → `2068 MiB` |
-| Gemma 4 E4B | `15.2`, `16.0` | `19.0`, `19.3` | **`22.1`** ‡ | `22.0` → **`32.0`** | `20.2` → `23.0` § | `4491` → `4512 MiB` |
-| Qwen3.5-4B | `18.3`, `18.6` | `23.7`, `20.5` | **`28.1`, `28.6`** | `34.0` → `35.4` § | `28.2` → `32.7` § | `4436` → `4339 MiB` |
-
-Two values are two runs. All 607- and 1.4K-token cells are **one run each**. † The two kernels word this answer differently, so acceptance differs too. ‡ The second run was slowed by heat (`17.7` at a mean of 737 MHz) and is left out. § Not settled. Both 1.4K pairs come from an earlier, noisy pass on battery (L4); the later pass lost its connection before them. For Qwen3.5-4B at 607 tokens that earlier pass gave the opposite order (`37.5` before, `33.5` after). n-gram does nearly all the drafting there, so read it as no change.
-
-- **Text:** every run with the GPU drafter is identical to the same kernel with `AEGON_SPECULATIVE=0`, on all four models and all three prompts, and every long-prompt run returns `ORION-9472`. The new attention kernel rounds differently from the old one, so some answers are worded differently from earlier builds (Qwen3.5-2B on all three prompts, Gemma 4 E2B on prose).
-- **Draft time** for the prose answer, CPU → GPU: E2B `490–607` → `165 ms`, E4B `574–722` → `173 ms`, Qwen3.5-4B `1114–1409` → `325–354 ms`. Qwen3.5-2B now gains from drafting; with the CPU drafter it did not.
-- CPU and Hexagon sessions, and hybrid, keep the CPU drafter. Hybrid with the GPU drafter was not tried.
-
-**L2. Plain decode with a long prompt, old → new attention** (`AEGON_SPECULATIVE=0`, 64 tokens, one run each, earlier turn):
-
-| Model | 607 tokens | 1.4K tokens |
-| :--- | :---: | :---: |
-| Gemma 4 E2B | `14.8` → **`25.4`** | `11.1` → **`24.7`** |
-| Gemma 4 E4B | `10.2` → **`15.0`** | — |
-| Qwen3.5-2B | `29.6` → **`34.7`** | — |
-
-E2B attention fell from `29.96` to `2.89 ms` per token. This closes the open point in I4. Short Qwen3.5-2B prompts measured 4% slower in that turn (`39.1` → `37.5`, two runs each), cause unknown and not re-tested as a pair.
-
-**L3. Up to 7 drafts instead of 3** (`AEGON_SPEC_MAX_K=7`): slower in all six comparisons on AC power that were not limited by heat, for example `69.0` → `40.8` (Qwen3.5-2B, 607 tokens) and `50.9` → `40.2` (E2B, 607 tokens). These include compiling the extra kernels on first use. Default stays 3.
-
-**L4. Found on the phone.**
-
-- The new kernels for checking 5–7 tokens were exact on the RTX 3090 but **wrong on Adreno** from the fifth token on (90 failed checks). Keeping one running total per token loop fixed it; all checks pass on the phone. The default setting never used them.
-- Single stalled steps (200 ms instead of 80) made the draft policy avoid longer drafts for the rest of the answer. It now limits how much one slow step counts.
-- On battery with the screen off, identical runs varied up to 3x even with the GPU clock near 900 MHz. On AC power they agreed closely. The phone trying to sleep is the likely cause, not proven. Earlier battery numbers in this file may have been affected too.
-
 ---
 
 ### J. Where a `Qwen4-35B-A3B` token's time goes, and two fixes (`feature/wave4-moe-ufs`, 2026-12-19, S24 Ultra)
@@ -485,6 +448,43 @@ Before = `5bfb195`. Hexagon, drafting off, `AEGON_MOE_CACHE_MB=2048`, `--temp 0`
 | With the fix (8 × `Q2_G64`, 2 × `Q2_G32`) | **`10 of 10`** |
 
 The fix has no measurable cost: expert plus layer time on the NPU was 49.9 ms per token before it and 48.8 ms after. The grounded prompt and tok/s tables were not repeated with the fix.
+
+### L. GPU attention split + MTP drafters on the GPU (`feature/vk-speed`, `9782af4`, 2026-12-19, S24 Ultra)
+
+Vulkan only. Three changes: long KV scans are split over several workgroups, with KV reads shared by the query heads (`a54c25f`); the MTP drafters of all four dense models run on the GPU instead of the CPU (`a4e16c3`, `e77f66e`); drafting records fewer Vulkan commands (`a7fb7ea`).
+
+**L1. End to end.** `q3_m` models, `--temp 0`, 96 new tokens, `--max-ctx 2048`. Before = old attention kernel (`AEGON_VK_ATTN=old`) + CPU drafter (`AEGON_MTP_DEVICE=cpu`), in the same build, so it already has the cheaper command recording and the steadier draft policy. Phone on AC power, screen off, 35–38 °C at the start of each run, GPU limit about 900 MHz (not the full 1 GHz). tok/s = net decode including drafting.
+
+| Model | Prose: off | Prose: before | Prose: after | 607 tokens: before → after | 1.4K tokens: before → after | Peak RSS before → after |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Gemma 4 E2B | `23.7` | `27.6`, `31.4` | **`36.4`, `37.8`** | `33.0` → **`50.9`** | `28.5` → **`48.1`** | `2343` → `2366 MiB` |
+| Qwen3.5-2B | `38.9` | `37.6`, `35.6` | **`49.3`, `49.2`** | `44.0` → **`69.0`** † | `52.5` → **`59.4`** † | `2088` → `2068 MiB` |
+| Gemma 4 E4B | `15.2`, `16.0` | `19.0`, `19.3` | **`22.1`** ‡ | `22.0` → **`32.0`** | `20.2` → `23.0` § | `4491` → `4512 MiB` |
+| Qwen3.5-4B | `18.3`, `18.6` | `23.7`, `20.5` | **`28.1`, `28.6`** | `34.0` → `35.4` § | `28.2` → `32.7` § | `4436` → `4339 MiB` |
+
+Two values are two runs. All 607- and 1.4K-token cells are **one run each**. † The two kernels word this answer differently, so acceptance differs too. ‡ The second run was slowed by heat (`17.7` at a mean of 737 MHz) and is left out. § Not settled. Both 1.4K pairs come from an earlier, noisy pass on battery (L4); the later pass lost its connection before them. For Qwen3.5-4B at 607 tokens that earlier pass gave the opposite order (`37.5` before, `33.5` after). n-gram does nearly all the drafting there, so read it as no change.
+
+- **Text:** every run with the GPU drafter is identical to the same kernel with `AEGON_SPECULATIVE=0`, on all four models and all three prompts, and every long-prompt run returns `ORION-9472`. The new attention kernel rounds differently from the old one, so some answers are worded differently from earlier builds (Qwen3.5-2B on all three prompts, Gemma 4 E2B on prose).
+- **Draft time** for the prose answer, CPU → GPU: E2B `490–607` → `165 ms`, E4B `574–722` → `173 ms`, Qwen3.5-4B `1114–1409` → `325–354 ms`. Qwen3.5-2B now gains from drafting; with the CPU drafter it did not.
+- CPU and Hexagon sessions, and hybrid, keep the CPU drafter. Hybrid with the GPU drafter was not tried.
+
+**L2. Plain decode with a long prompt, old → new attention** (`AEGON_SPECULATIVE=0`, 64 tokens, one run each, earlier turn):
+
+| Model | 607 tokens | 1.4K tokens |
+| :--- | :---: | :---: |
+| Gemma 4 E2B | `14.8` → **`25.4`** | `11.1` → **`24.7`** |
+| Gemma 4 E4B | `10.2` → **`15.0`** | — |
+| Qwen3.5-2B | `29.6` → **`34.7`** | — |
+
+E2B attention fell from `29.96` to `2.89 ms` per token. This closes the open point in I4. Short Qwen3.5-2B prompts measured 4% slower in that turn (`39.1` → `37.5`, two runs each), cause unknown and not re-tested as a pair.
+
+**L3. Up to 7 drafts instead of 3** (`AEGON_SPEC_MAX_K=7`): slower in all six comparisons on AC power that were not limited by heat, for example `69.0` → `40.8` (Qwen3.5-2B, 607 tokens) and `50.9` → `40.2` (E2B, 607 tokens). These include compiling the extra kernels on first use. Default stays 3.
+
+**L4. Found on the phone.**
+
+- The new kernels for checking 5–7 tokens were exact on the RTX 3090 but **wrong on Adreno** from the fifth token on (90 failed checks). Keeping one running total per token loop fixed it; all checks pass on the phone. The default setting never used them.
+- Single stalled steps (200 ms instead of 80) made the draft policy avoid longer drafts for the rest of the answer. It now limits how much one slow step counts.
+- On battery with the screen off, identical runs varied up to 3x even with the GPU clock near 900 MHz. On AC power they agreed closely. The phone trying to sleep is the likely cause, not proven. Earlier battery numbers in this file may have been affected too.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
