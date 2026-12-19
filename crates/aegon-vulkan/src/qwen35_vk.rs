@@ -748,9 +748,11 @@ impl Qwen35VulkanSession {
                     vk.barrier();
                     if prof { vk.prof_mark("rope"); }
 
-                    vk.dispatch(
-                        &vk.p_attn_q8,
-                        &[&self.act_buf, kvb, &self.act_buf, &self.act_buf],
+                    vk.dispatch_attn_q8(
+                        &self.act_buf,
+                        kvb,
+                        &self.act_buf,
+                        &self.act_buf,
                         &AttnQ8Push {
                             n_heads: cfg.num_attention_heads as u32,
                             n_kv: cfg.num_key_value_heads as u32,
@@ -769,7 +771,8 @@ impl Qwen35VulkanSession {
                             out_off: self.off_attn_out,
                             scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                         },
-                        cfg.num_attention_heads as u32, b_u, 1,
+                        b_u,
+                        None,
                     )?;
                     vk.barrier();
                     if prof { vk.prof_mark("attn"); }
@@ -1463,9 +1466,11 @@ impl Qwen35VulkanSession {
                             )?;
                             vk.barrier();
 
-                            vk.dispatch(
-                                &vk.p_attn_q8,
-                                &[&batch_act, kvb, &batch_act, &batch_act],
+                            vk.dispatch_attn_q8(
+                                &batch_act,
+                                kvb,
+                                &batch_act,
+                                &batch_act,
                                 &AttnQ8Push {
                                     n_heads: cfg.num_attention_heads as u32,
                                     n_kv: cfg.num_key_value_heads as u32,
@@ -1484,7 +1489,8 @@ impl Qwen35VulkanSession {
                                     out_off: b_attn,
                                     scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                                 },
-                                cfg.num_attention_heads as u32, b_u, 1,
+                                b_u,
+                                Some(1),
                             )?;
                             vk.barrier();
 

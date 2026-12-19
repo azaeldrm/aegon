@@ -1,0 +1,103 @@
+#version 450
+
+// Split-K combine pass for Q8_G32 FlashDecoding attention (no subgroup ops).
+// Merges S > 1 chunk partials (m, l, partial_out) for one (head, tok) and applies optional gate.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ScrBuf  { vec4 scratch_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer GateBuf { vec4 gate_in[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer OutBuf { vec4 attn_out[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint hd;
+    uint kv_cap;
+    uint is_sliding;
+    uint start_pos;
+    uint seq_len;
+    uint gate_off;         // f32 offset (0xFFFFFFFF = no gate)
+    uint out_off;          // f32 offset
+    uint split_min;
+    uint max_split;
+    uint scratch_s_stride; // split slots per (tok, head) in scratch_in
+} pc;
+
+shared float s_m[32];
+shared float s_l[32];
+shared float s_w[32];
+shared float s_inv_l;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (head >= pc.n_heads) return;
+
+    uint p_cur = pc.start_pos + pc.seq_len - 1u + tok;
+    uint win = (pc.is_sliding == 1u) ? pc.kv_cap : pc.is_sliding;
+    uint cur_start = (win != 0u && (p_cur + 1u) > win) ? (p_cur + 1u - win) : pc.start_pos;
+    uint cur_seq_len = (p_cur + 1u) - cur_start;
+
+    uint n_blocks = (cur_seq_len + 63u) >> 6u;
+    uint S = (cur_seq_len <= pc.split_min || pc.max_split <= 1u || n_blocks <= 1u)
+        ? 1u
+        : min(pc.max_split, n_blocks);
+    if (S <= 1u) return;
+
+    uint hd4 = pc.hd >> 2u;
+    uint rec_v4 = hd4 + 1u;
+    uint head_base = (tok * pc.n_heads + head) * pc.scratch_s_stride * rec_v4;
+
+    if (lid < S) {
+        vec4 hdr = scratch_in[head_base + lid * rec_v4];
+        s_m[lid] = hdr.x;
+        s_l[lid] = hdr.y;
+    }
+    barrier();
+
+    if (lid == 0u) {
+        float m_all = s_m[0];
+        for (uint c = 1u; c < S; c++) {
+            m_all = max(m_all, s_m[c]);
+        }
+        float l_all = 0.0;
+        for (uint c = 0u; c < S; c++) {
+            float w = exp(s_m[c] - m_all);
+            s_w[c] = w;
+            l_all += s_l[c] * w;
+        }
+        s_inv_l = 1.0 / l_all;
+    }
+    barrier();
+
+    bool has0 = (lid < hd4);
+    bool has1 = (lid + 64u < hd4);
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    for (uint c = 0u; c < S; c++) {
+        float w = s_w[c];
+        uint rbase = head_base + c * rec_v4 + 1u;
+        if (has0) acc0 = fma(scratch_in[rbase + lid], vec4(w), acc0);
+        if (has1) acc1 = fma(scratch_in[rbase + lid + 64u], vec4(w), acc1);
+    }
+
+    float inv_l = s_inv_l;
+    uint q_tok4 = pc.n_heads * hd4;
+    uint out_base = (pc.out_off >> 2u) + tok * q_tok4 + head * hd4;
+    if (pc.gate_off != 0xFFFFFFFFu) {
+        uint g_base = (pc.gate_off >> 2u) + tok * q_tok4 + head * hd4;
+        if (has0) {
+            vec4 gv = gate_in[g_base + lid];
+            vec4 sig = 1.0 / (1.0 + exp(-clamp(gv, vec4(-20.0), vec4(20.0))));
+            attn_out[out_base + lid] = (acc0 * inv_l) * sig;
+        }
+        if (has1) {
+            vec4 gv = gate_in[g_base + lid + 64u];
+            vec4 sig = 1.0 / (1.0 + exp(-clamp(gv, vec4(-20.0), vec4(20.0))));
+            attn_out[out_base + lid + 64u] = (acc1 * inv_l) * sig;
+        }
+    } else {
+        if (has0) attn_out[out_base + lid] = acc0 * inv_l;
+        if (has1) attn_out[out_base + lid + 64u] = acc1 * inv_l;
+    }
+}

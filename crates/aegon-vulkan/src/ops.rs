@@ -249,6 +249,7 @@ pub struct AttnPush {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct AttnQ8Push {
     pub n_heads: u32,
     pub n_kv: u32,
@@ -266,6 +267,47 @@ pub struct AttnQ8Push {
     pub gate_off: u32,
     pub out_off: u32,
     pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AttnQ8NewPush {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub kv_stride: u32,
+    pub kv_cap: u32,
+    pub is_sliding: u32,
+    pub start_pos: u32,
+    pub seq_len: u32,
+    pub q_off: u32,
+    pub k_q8_off: u32,
+    pub k_sc_off: u32,
+    pub v_q8_off: u32,
+    pub v_sc_off: u32,
+    pub gate_off: u32,
+    pub out_off: u32,
+    pub scale: f32,
+    pub split_min: u32,
+    pub max_split: u32,
+    pub scratch_s_stride: u32,
+    pub n_hg: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AttnQ8CombinePush {
+    pub n_heads: u32,
+    pub hd: u32,
+    pub kv_cap: u32,
+    pub is_sliding: u32,
+    pub start_pos: u32,
+    pub seq_len: u32,
+    pub gate_off: u32,
+    pub out_off: u32,
+    pub split_min: u32,
+    pub max_split: u32,
+    pub scratch_s_stride: u32,
 }
 
 #[repr(C)]

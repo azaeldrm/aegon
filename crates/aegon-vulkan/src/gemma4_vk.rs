@@ -862,9 +862,11 @@ impl Gemma4VulkanSession {
                 0
             };
             let seq_len = (pos0 as u32 + 1) - start_pos;
-            vk.dispatch(
-                &vk.p_attn_q8,
-                &[&self.act_buf, &self.kv_buf, &self.act_buf, &self.act_buf],
+            vk.dispatch_attn_q8(
+                &self.act_buf,
+                &self.kv_buf,
+                &self.act_buf,
+                &self.act_buf,
                 &AttnQ8Push {
                     n_heads,
                     n_kv,
@@ -883,7 +885,8 @@ impl Gemma4VulkanSession {
                     out_off: self.off_attn_out,
                     scale: 1.0,
                 },
-                n_heads, b_u, 1,
+                b_u,
+                None,
             )?;
             vk.barrier();
             if prof { vk.prof_mark("attn"); }
@@ -1480,9 +1483,11 @@ impl Gemma4VulkanSession {
                         n_heads + n_kv, b_u, 1,
                     )?;
                     vk.barrier();
-                    vk.dispatch(
-                        &vk.p_attn_q8,
-                        &[&batch_act, &self.kv_buf, &batch_act, &batch_act],
+                    vk.dispatch_attn_q8(
+                        &batch_act,
+                        &self.kv_buf,
+                        &batch_act,
+                        &batch_act,
                         &AttnQ8Push {
                             n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
                             is_sliding: if layer.is_sliding { sw } else { 0 },
@@ -1494,7 +1499,8 @@ impl Gemma4VulkanSession {
                             out_off: b_attn,
                             scale: 1.0,
                         },
-                        n_heads, b_u, 1,
+                        b_u,
+                        Some(1),
                     )?;
                     vk.barrier();
 

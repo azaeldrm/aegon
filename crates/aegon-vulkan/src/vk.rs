@@ -639,6 +639,8 @@ const SPV_RMSNORM_FUSE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_rms
 const SPV_ACT_MUL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_act_mul.spv"));
 const SPV_ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn.spv"));
 const SPV_ATTN_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn_q8.spv"));
+const SPV_ATTN_Q8_OLD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn_q8_old.spv"));
+const SPV_ATTN_Q8_COMBINE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_attn_q8_combine.spv"));
 const SPV_DELTANET: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_deltanet.spv"));
 const SPV_CONV_SILU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_conv_silu.spv"));
 const SPV_QKNORM_ROPE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_qknorm_rope.spv"));
@@ -1132,6 +1134,70 @@ pub struct VkPipelineObj {
     pub num_bindings: u32,
 }
 
+pub const ATTN_Q8_SPLIT_MIN: u32 = 64;
+pub const ATTN_Q8_MAX_SPLIT: u32 = 16;
+pub const ATTN_Q8_HEADS_PER_WG: u32 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttnQ8Config {
+    pub use_old: bool,
+    pub split_min: u32,
+    pub max_split: u32,
+    pub heads_per_wg: u32,
+}
+
+impl AttnQ8Config {
+    pub fn from_env() -> Result<Self, String> {
+        let use_old = match std::env::var("AEGON_VK_ATTN") {
+            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+                "old" => true,
+                "new" | "" => false,
+                other => return Err(format!("invalid AEGON_VK_ATTN={other:?} (expected old|new)")),
+            },
+            Err(_) => false,
+        };
+        Ok(Self {
+            use_old,
+            split_min: ATTN_Q8_SPLIT_MIN,
+            max_split: ATTN_Q8_MAX_SPLIT,
+            heads_per_wg: ATTN_Q8_HEADS_PER_WG,
+        })
+    }
+}
+
+#[inline]
+pub fn attn_q8_splits(n: u32, split_min: u32, max_split: u32) -> u32 {
+    let n_blocks = (n + 63) >> 6;
+    if n <= split_min || max_split <= 1 || n_blocks <= 1 {
+        1
+    } else {
+        max_split.min(n_blocks)
+    }
+}
+
+#[inline]
+pub fn attn_q8_spec_gh(g: u32, heads_per_wg: u32) -> (usize, u32) {
+    // Never 8: on Adreno 750 that variant gives wrong sums and is 2x slower.
+    let target = g.min(heads_per_wg.clamp(1, 4));
+    if target <= 1 {
+        (0, 1)
+    } else if target <= 2 {
+        (1, 2)
+    } else {
+        (2, 4)
+    }
+}
+
+#[inline]
+pub fn attn_q8_spec_hd(hd: u32) -> Option<usize> {
+    match hd {
+        128 => Some(0),
+        256 => Some(1),
+        512 => Some(2),
+        _ => None,
+    }
+}
+
 pub struct VkBuf {
     pub buffer: VkBuffer,
     pub memory: VkDeviceMemory,
@@ -1176,6 +1242,7 @@ pub struct VkContext {
     pub has_f16: bool,
     pub has_pipe_exec_props: bool,
     pub verify_kernel: VerifyKernel,
+    pub attn_cfg: AttnQ8Config,
     pub f16_decode: bool,
     pub use_flat_gemv: bool,
     pub max_storage_buffer_range: u32,
@@ -1194,6 +1261,7 @@ pub struct VkContext {
     profiler: Option<VkTsProfiler>,
     verify_q8_buf: VkBuf,
     verify_meta_buf: VkBuf,
+    attn_scratch_buf: VkBuf,
     last_verify_quant: std::sync::Mutex<Option<(VkBuffer, u32, u32, u32)>>,
     // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
@@ -1231,7 +1299,9 @@ pub struct VkContext {
     pub p_rmsnorm_fuse: VkPipelineObj,
     pub p_act_mul: VkPipelineObj,
     pub p_attn: VkPipelineObj,
-    pub p_attn_q8: VkPipelineObj,
+    pub p_attn_q8_old: VkPipelineObj,
+    pub p_attn_q8_new: [[VkPipelineObj; 3]; 3],
+    pub p_attn_q8_combine: VkPipelineObj,
     pub p_deltanet: VkPipelineObj,
     pub p_conv_silu: VkPipelineObj,
     pub p_qknorm_rope: VkPipelineObj,
@@ -1318,6 +1388,7 @@ impl VkContext {
 
     fn new_inner(force_timestamps: bool) -> Result<Self, String> {
         let verify_kernel_env = VerifyKernel::from_env()?;
+        let attn_cfg = AttnQ8Config::from_env()?;
         let mut lib = ptr::null_mut();
         for name in ["libvulkan.so", "libvulkan.so.1"] {
             let c = CString::new(name).unwrap();
@@ -1863,7 +1934,8 @@ impl VkContext {
             SPV_Q2G32_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_GLU, SPV_Q2G32_TRUNK_GEMM_DP4A, SPV_Q2G32_GEMM_DP4A_TILED,
             SPV_Q2G64_GEMV, SPV_Q2G64_GEMV_GLU, SPV_Q2G64_GEMM_DP4A, SPV_Q2G64_GEMM_DP4A_TILED,
             SPV_Q3G32_GEMV, SPV_Q3G32_GEMV_GLU, SPV_Q3G32_GEMM_DP4A, SPV_Q3G32_GEMM_DP4A_TILED,
-            SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_RMSNORM_BATCH, SPV_ACT_MUL, SPV_ATTN, SPV_ATTN_Q8,
+            SPV_F32_GEMV, SPV_RMSNORM, SPV_RMSNORM_FUSE, SPV_RMSNORM_BATCH, SPV_ACT_MUL, SPV_ATTN,
+            SPV_ATTN_Q8, SPV_ATTN_Q8_OLD, SPV_ATTN_Q8_COMBINE,
             SPV_DELTANET, SPV_CONV_SILU, SPV_QWEN4_CONV_SILU, SPV_QKNORM_ROPE, SPV_QKNORM_ROPE_Q8,
             SPV_HC_OPS, SPV_HC_OPS_BATCH, SPV_MOE_GATHER_Q8, SPV_KV_EXPORT_VHF, SPV_KV_IMPORT_VHF,
             spv_q4_vg, SPV_Q4_VERIFY_FLAT8, spv_q4_vg_glu,
@@ -1892,19 +1964,13 @@ impl VkContext {
         let mut pipe_cache: VkPipelineCache = 0;
         let _ = unsafe { create_pipe_cache(device, &pcci, ptr::null(), &mut pipe_cache) };
 
-        let make_pipe = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<VkPipelineObj, String> {
-            let smci = VkShaderModuleCreateInfo {
-                s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-                p_next: ptr::null(),
-                flags: 0,
-                code_size: spv.len(),
-                p_code: spv.as_ptr() as *const u32,
-            };
-            let mut sm: VkShaderModule = 0;
-            let rc = unsafe { create_shader(device, &smci, ptr::null(), &mut sm) };
-            if rc != VK_SUCCESS {
-                return Err(format!("vkCreateShaderModule failed: {rc}"));
-            }
+        let make_pipe_from_sm = |sm: VkShaderModule,
+                                 num_bindings: u32,
+                                 push_bytes: u32,
+                                 flags: VkFlags,
+                                 cache: VkPipelineCache,
+                                 spec_u32s: &[u32]|
+         -> Result<VkPipelineObj, String> {
             let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
                 .map(|b| VkDescriptorSetLayoutBinding {
                     binding: b,
@@ -1924,7 +1990,6 @@ impl VkContext {
             let mut dsl: VkDescriptorSetLayout = 0;
             let rc = unsafe { create_dsl(device, &dslci, ptr::null(), &mut dsl) };
             if rc != VK_SUCCESS {
-                unsafe { destroy_shader(device, sm, ptr::null()) };
                 return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
             }
             let pcr = VkPushConstantRange {
@@ -1944,14 +2009,31 @@ impl VkContext {
             let mut layout: VkPipelineLayout = 0;
             let rc = unsafe { create_pipe_layout(device, &plci, ptr::null(), &mut layout) };
             if rc != VK_SUCCESS {
-                unsafe { destroy_shader(device, sm, ptr::null()) };
                 return Err(format!("vkCreatePipelineLayout failed: {rc}"));
             }
             let entry = CString::new("main").unwrap();
+            let map_entries: Vec<VkSpecializationMapEntry> = (0..spec_u32s.len())
+                .map(|i| VkSpecializationMapEntry {
+                    constant_id: i as u32,
+                    offset: (i * std::mem::size_of::<u32>()) as u32,
+                    size: std::mem::size_of::<u32>(),
+                })
+                .collect();
+            let spec_info = VkSpecializationInfo {
+                map_entry_count: map_entries.len() as u32,
+                p_map_entries: map_entries.as_ptr(),
+                data_size: spec_u32s.len() * std::mem::size_of::<u32>(),
+                p_data: spec_u32s.as_ptr() as *const c_void,
+            };
+            let p_spec = if spec_u32s.is_empty() {
+                ptr::null()
+            } else {
+                &spec_info as *const VkSpecializationInfo as *const c_void
+            };
             let cpci = VkComputePipelineCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 p_next: ptr::null(),
-                flags: 0,
+                flags,
                 stage: VkPipelineShaderStageCreateInfo {
                     s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                     p_next: ptr::null(),
@@ -1959,22 +2041,21 @@ impl VkContext {
                     stage: VK_SHADER_STAGE_COMPUTE_BIT,
                     module: sm,
                     p_name: entry.as_ptr(),
-                    p_specialization_info: ptr::null(),
+                    p_specialization_info: p_spec,
                 },
                 layout,
                 base_pipeline_handle: 0,
                 base_pipeline_index: -1,
             };
             let mut pipeline: VkPipeline = 0;
-            let rc = unsafe { create_compute_pipes(device, pipe_cache, 1, &cpci, ptr::null(), &mut pipeline) };
-            unsafe { destroy_shader(device, sm, ptr::null()) };
+            let rc = unsafe { create_compute_pipes(device, cache, 1, &cpci, ptr::null(), &mut pipeline) };
             if rc != VK_SUCCESS {
                 return Err(format!("vkCreateComputePipelines failed: {rc}"));
             }
             Ok(VkPipelineObj { dsl, layout, pipeline, num_bindings })
         };
 
-        let make_pipe_spec5 = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<[VkPipelineObj; 5], String> {
+        let make_shader = |spv: &[u8]| -> Result<VkShaderModule, String> {
             let smci = VkShaderModuleCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
                 p_next: ptr::null(),
@@ -1987,86 +2068,36 @@ impl VkContext {
             if rc != VK_SUCCESS {
                 return Err(format!("vkCreateShaderModule failed: {rc}"));
             }
+            Ok(sm)
+        };
+
+        let make_pipe_ex = |spv: &[u8],
+                            num_bindings: u32,
+                            push_bytes: u32,
+                            flags: VkFlags,
+                            cache: VkPipelineCache|
+         -> Result<VkPipelineObj, String> {
+            let sm = make_shader(spv)?;
+            let res = make_pipe_from_sm(sm, num_bindings, push_bytes, flags, cache, &[]);
+            unsafe { destroy_shader(device, sm, ptr::null()) };
+            res
+        };
+
+        let make_pipe = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<VkPipelineObj, String> {
+            make_pipe_ex(spv, num_bindings, push_bytes, 0, pipe_cache)
+        };
+
+        let make_pipe_spec5 = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<[VkPipelineObj; 5], String> {
+            let sm = make_shader(spv)?;
             let mut out = Vec::with_capacity(5);
             for t_spec in 0u32..5u32 {
-                let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_bindings)
-                    .map(|i| VkDescriptorSetLayoutBinding {
-                        binding: i,
-                        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        descriptor_count: 1,
-                        stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                        p_immutable_samplers: ptr::null(),
-                    })
-                    .collect();
-                let dslci = VkDescriptorSetLayoutCreateInfo {
-                    s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-                    p_next: ptr::null(),
-                    flags: 0,
-                    binding_count: num_bindings,
-                    p_bindings: bindings.as_ptr(),
-                };
-                let mut dsl: VkDescriptorSetLayout = 0;
-                let rc = unsafe { create_dsl(device, &dslci, ptr::null(), &mut dsl) };
-                if rc != VK_SUCCESS {
-                    unsafe { destroy_shader(device, sm, ptr::null()) };
-                    return Err(format!("vkCreateDescriptorSetLayout failed: {rc}"));
+                match make_pipe_from_sm(sm, num_bindings, push_bytes, 0, pipe_cache, &[t_spec]) {
+                    Ok(p) => out.push(p),
+                    Err(e) => {
+                        unsafe { destroy_shader(device, sm, ptr::null()) };
+                        return Err(e);
+                    }
                 }
-                let pcr = VkPushConstantRange {
-                    stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
-                    offset: 0,
-                    size: push_bytes,
-                };
-                let plci = VkPipelineLayoutCreateInfo {
-                    s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                    p_next: ptr::null(),
-                    flags: 0,
-                    set_layout_count: 1,
-                    p_set_layouts: &dsl,
-                    push_constant_range_count: if push_bytes > 0 { 1 } else { 0 },
-                    p_push_constant_ranges: if push_bytes > 0 { &pcr } else { ptr::null() },
-                };
-                let mut layout: VkPipelineLayout = 0;
-                let rc = unsafe { create_pipe_layout(device, &plci, ptr::null(), &mut layout) };
-                if rc != VK_SUCCESS {
-                    unsafe { destroy_shader(device, sm, ptr::null()) };
-                    return Err(format!("vkCreatePipelineLayout failed: {rc}"));
-                }
-                let entry = CString::new("main").unwrap();
-                let map_entry = VkSpecializationMapEntry {
-                    constant_id: 0,
-                    offset: 0,
-                    size: std::mem::size_of::<u32>(),
-                };
-                let spec_info = VkSpecializationInfo {
-                    map_entry_count: 1,
-                    p_map_entries: &map_entry,
-                    data_size: std::mem::size_of::<u32>(),
-                    p_data: &t_spec as *const u32 as *const c_void,
-                };
-                let cpci = VkComputePipelineCreateInfo {
-                    s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-                    p_next: ptr::null(),
-                    flags: 0,
-                    stage: VkPipelineShaderStageCreateInfo {
-                        s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        p_next: ptr::null(),
-                        flags: 0,
-                        stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                        module: sm,
-                        p_name: entry.as_ptr(),
-                        p_specialization_info: &spec_info as *const VkSpecializationInfo as *const c_void,
-                    },
-                    layout,
-                    base_pipeline_handle: 0,
-                    base_pipeline_index: -1,
-                };
-                let mut pipeline: VkPipeline = 0;
-                let rc = unsafe { create_compute_pipes(device, pipe_cache, 1, &cpci, ptr::null(), &mut pipeline) };
-                if rc != VK_SUCCESS {
-                    unsafe { destroy_shader(device, sm, ptr::null()) };
-                    return Err(format!("vkCreateComputePipelines(spec={t_spec}) failed: {rc}"));
-                }
-                out.push(VkPipelineObj { dsl, layout, pipeline, num_bindings });
             }
             unsafe { destroy_shader(device, sm, ptr::null()) };
             Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
@@ -2181,7 +2212,46 @@ impl VkContext {
         let p_rmsnorm_fuse = make_pipe(SPV_RMSNORM_FUSE, 3, 36)?;
         let p_act_mul = make_pipe(SPV_ACT_MUL, 3, 28)?;
         let p_attn = make_pipe(SPV_ATTN, 5, 56)?;
-        let p_attn_q8 = make_pipe(SPV_ATTN_Q8, 4, 64)?;
+        let attn_pipe_flags = if force_timestamps && has_pipe_exec_props {
+            VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
+        } else {
+            0
+        };
+        let attn_pipe_cache = if attn_pipe_flags != 0 { 0 } else { pipe_cache };
+        let p_attn_q8_old = make_pipe_ex(
+            SPV_ATTN_Q8_OLD,
+            4,
+            std::mem::size_of::<crate::ops::AttnQ8Push>() as u32,
+            attn_pipe_flags,
+            attn_pipe_cache,
+        )?;
+        let p_attn_q8_combine = make_pipe_ex(
+            SPV_ATTN_Q8_COMBINE,
+            3,
+            std::mem::size_of::<crate::ops::AttnQ8CombinePush>() as u32,
+            attn_pipe_flags,
+            attn_pipe_cache,
+        )?;
+        let p_attn_q8_new: [[VkPipelineObj; 3]; 3] = {
+            let push_bytes = std::mem::size_of::<crate::ops::AttnQ8NewPush>() as u32;
+            let sm = make_shader(SPV_ATTN_Q8)?;
+            let mut rows_out: Vec<[VkPipelineObj; 3]> = Vec::with_capacity(3);
+            for &spec_gh in &[1u32, 2, 4] {
+                let mut row: Vec<VkPipelineObj> = Vec::with_capacity(3);
+                for &spec_hd in &[128u32, 256, 512] {
+                    match make_pipe_from_sm(sm, 6, push_bytes, attn_pipe_flags, attn_pipe_cache, &[spec_gh, spec_hd]) {
+                        Ok(p) => row.push(p),
+                        Err(e) => {
+                            unsafe { destroy_shader(device, sm, ptr::null()) };
+                            return Err(e);
+                        }
+                    }
+                }
+                rows_out.push(row.try_into().unwrap_or_else(|_| unreachable!()));
+            }
+            unsafe { destroy_shader(device, sm, ptr::null()) };
+            rows_out.try_into().unwrap_or_else(|_| unreachable!())
+        };
         let p_deltanet = make_pipe(SPV_DELTANET, 4, 84)?;
         let p_conv_silu = make_pipe(SPV_CONV_SILU, 4, 24)?;
         let p_qknorm_rope = make_pipe(SPV_QKNORM_ROPE, 4, 84)?;
@@ -2229,6 +2299,7 @@ impl VkContext {
             has_f16,
             has_pipe_exec_props,
             verify_kernel,
+            attn_cfg,
             f16_decode: f16_decode_ok,
             use_flat_gemv,
             max_storage_buffer_range,
@@ -2247,6 +2318,7 @@ impl VkContext {
             profiler,
             verify_q8_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
             verify_meta_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
+            attn_scratch_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
             last_verify_quant: std::sync::Mutex::new(None),
             p_q4_gemv,
             p_q4_gemv_flat,
@@ -2283,7 +2355,9 @@ impl VkContext {
             p_rmsnorm_fuse,
             p_act_mul,
             p_attn,
-            p_attn_q8,
+            p_attn_q8_old,
+            p_attn_q8_new,
+            p_attn_q8_combine,
             p_deltanet,
             p_conv_silu,
             p_qknorm_rope,
@@ -2355,6 +2429,10 @@ impl VkContext {
         };
         ctx.verify_q8_buf = ctx.alloc_buffer(512 * 1024, false)?;
         ctx.verify_meta_buf = ctx.alloc_buffer(128 * 1024, false)?;
+        // Split-K attention scratch: 16 splits * 8 tokens * 16 heads * (512 + 4 header) * 4B (~4.03 MiB)
+        let attn_scratch_bytes = (16usize * 8 * 16 * (512 + 4) * 4)
+            .min(ctx.max_storage_buffer_range as usize);
+        ctx.attn_scratch_buf = ctx.alloc_buffer(attn_scratch_bytes, false)?;
         Ok(ctx)
     }
 
@@ -4635,6 +4713,211 @@ impl VkContext {
         }
     }
 
+    /// Dispatch Q8_G32 attention with device policy (`AEGON_VK_ATTN`, split/head settings)
+    /// and optional per-call split cap (e.g. `Some(1)` for prefill batches).
+    pub fn dispatch_attn_q8(
+        &self,
+        q_buf: &VkBuf,
+        kv_buf: &VkBuf,
+        gate_buf: &VkBuf,
+        out_buf: &VkBuf,
+        pc: &crate::ops::AttnQ8Push,
+        batch: u32,
+        max_split_cap: Option<u32>,
+    ) -> Result<(), String> {
+        let mut cfg = self.attn_cfg;
+        if let Some(cap) = max_split_cap {
+            cfg.max_split = cfg.max_split.min(cap).max(1);
+        }
+        self.dispatch_attn_q8_with(q_buf, kv_buf, gate_buf, out_buf, pc, batch, cfg)
+    }
+
+    /// Dispatch Q8_G32 attention with an explicit `AttnQ8Config` (used by tests & benchmarks).
+    pub fn dispatch_attn_q8_with(
+        &self,
+        q_buf: &VkBuf,
+        kv_buf: &VkBuf,
+        gate_buf: &VkBuf,
+        out_buf: &VkBuf,
+        pc: &crate::ops::AttnQ8Push,
+        batch: u32,
+        cfg: AttnQ8Config,
+    ) -> Result<(), String> {
+        if batch == 0 || pc.n_heads == 0 {
+            return Ok(());
+        }
+        let hd_idx = attn_q8_spec_hd(pc.hd);
+        if cfg.use_old || hd_idx.is_none() || pc.n_kv == 0 || (pc.n_heads % pc.n_kv) != 0 {
+            return self.dispatch(
+                &self.p_attn_q8_old,
+                &[q_buf, kv_buf, gate_buf, out_buf],
+                pc,
+                pc.n_heads,
+                batch,
+                1,
+            );
+        }
+        let hd_idx = hd_idx.unwrap();
+        let max_split = cfg.max_split.clamp(1, 32);
+        let g = pc.n_heads / pc.n_kv;
+        let (gh_idx, spec_gh) = attn_q8_spec_gh(g, cfg.heads_per_wg);
+        let n_hg = (g + spec_gh - 1) / spec_gh;
+        let pipe = &self.p_attn_q8_new[gh_idx][hd_idx];
+
+        let mut dispatch_s = 1u32;
+        if max_split > 1 {
+            let win = if pc.is_sliding == 1 { pc.kv_cap } else { pc.is_sliding };
+            for tok in 0..batch {
+                let p_cur = pc.start_pos + pc.seq_len - 1 + tok;
+                let cur_start = if win != 0 && (p_cur + 1) > win {
+                    (p_cur + 1) - win
+                } else {
+                    pc.start_pos
+                };
+                let n = (p_cur + 1) - cur_start;
+                let s = attn_q8_splits(n, cfg.split_min, max_split);
+                if s > dispatch_s {
+                    dispatch_s = s;
+                }
+            }
+        }
+
+        if dispatch_s == 1 {
+            let new_pc = crate::ops::AttnQ8NewPush {
+                n_heads: pc.n_heads,
+                n_kv: pc.n_kv,
+                hd: pc.hd,
+                kv_stride: pc.kv_stride,
+                kv_cap: pc.kv_cap,
+                is_sliding: pc.is_sliding,
+                start_pos: pc.start_pos,
+                seq_len: pc.seq_len,
+                q_off: pc.q_off,
+                k_q8_off: pc.k_q8_off,
+                k_sc_off: pc.k_sc_off,
+                v_q8_off: pc.v_q8_off,
+                v_sc_off: pc.v_sc_off,
+                gate_off: pc.gate_off,
+                out_off: pc.out_off,
+                scale: pc.scale,
+                split_min: cfg.split_min,
+                max_split,
+                scratch_s_stride: 1,
+                n_hg,
+            };
+            return self.dispatch(
+                pipe,
+                &[q_buf, kv_buf, kv_buf, gate_buf, out_buf, &self.attn_scratch_buf],
+                &new_pc,
+                pc.n_kv * n_hg,
+                batch,
+                1,
+            );
+        }
+
+        let rec_floats = (pc.hd as usize) + 4;
+        let per_tok_floats = (pc.n_heads as usize) * (dispatch_s as usize) * rec_floats;
+        let scratch_floats = self.attn_scratch_buf.size / 4;
+        if per_tok_floats > scratch_floats {
+            return Err(format!(
+                "attn_scratch_buf too small: need {} bytes for 1 token (n_heads={}, S={}, hd={}), have {} bytes",
+                per_tok_floats * 4,
+                pc.n_heads,
+                dispatch_s,
+                pc.hd,
+                self.attn_scratch_buf.size
+            ));
+        }
+        let max_sub_b = (scratch_floats / per_tok_floats).min(batch as usize) as u32;
+        let q_tok_f32 = pc.n_heads * pc.hd;
+        let win = if pc.is_sliding == 1 { pc.kv_cap } else { pc.is_sliding };
+        let mut tok_off = 0u32;
+        while tok_off < batch {
+            if tok_off > 0 {
+                self.barrier();
+            }
+            let sub_b = (batch - tok_off).min(max_sub_b);
+            let sub_seq_len = pc.seq_len + tok_off;
+            let sub_q_off = pc.q_off + tok_off * q_tok_f32;
+            let sub_out_off = pc.out_off + tok_off * q_tok_f32;
+            let sub_gate_off = if pc.gate_off != u32::MAX {
+                pc.gate_off + tok_off * q_tok_f32
+            } else {
+                u32::MAX
+            };
+            let mut sub_s = 1u32;
+            for t in 0..sub_b {
+                let p_cur = pc.start_pos + sub_seq_len - 1 + t;
+                let cur_start = if win != 0 && (p_cur + 1) > win {
+                    (p_cur + 1) - win
+                } else {
+                    pc.start_pos
+                };
+                let n = (p_cur + 1) - cur_start;
+                let s = attn_q8_splits(n, cfg.split_min, max_split);
+                if s > sub_s {
+                    sub_s = s;
+                }
+            }
+            let new_pc = crate::ops::AttnQ8NewPush {
+                n_heads: pc.n_heads,
+                n_kv: pc.n_kv,
+                hd: pc.hd,
+                kv_stride: pc.kv_stride,
+                kv_cap: pc.kv_cap,
+                is_sliding: pc.is_sliding,
+                start_pos: pc.start_pos,
+                seq_len: sub_seq_len,
+                q_off: sub_q_off,
+                k_q8_off: pc.k_q8_off,
+                k_sc_off: pc.k_sc_off,
+                v_q8_off: pc.v_q8_off,
+                v_sc_off: pc.v_sc_off,
+                gate_off: sub_gate_off,
+                out_off: sub_out_off,
+                scale: pc.scale,
+                split_min: cfg.split_min,
+                max_split,
+                scratch_s_stride: sub_s,
+                n_hg,
+            };
+            self.dispatch(
+                pipe,
+                &[q_buf, kv_buf, kv_buf, gate_buf, out_buf, &self.attn_scratch_buf],
+                &new_pc,
+                pc.n_kv * n_hg,
+                sub_b,
+                sub_s,
+            )?;
+            if sub_s > 1 {
+                self.barrier();
+                let comb_pc = crate::ops::AttnQ8CombinePush {
+                    n_heads: pc.n_heads,
+                    hd: pc.hd,
+                    kv_cap: pc.kv_cap,
+                    is_sliding: pc.is_sliding,
+                    start_pos: pc.start_pos,
+                    seq_len: sub_seq_len,
+                    gate_off: sub_gate_off,
+                    out_off: sub_out_off,
+                    split_min: cfg.split_min,
+                    max_split,
+                    scratch_s_stride: sub_s,
+                };
+                self.dispatch(
+                    &self.p_attn_q8_combine,
+                    &[&self.attn_scratch_buf, gate_buf, out_buf],
+                    &comb_pc,
+                    pc.n_heads,
+                    sub_b,
+                    1,
+                )?;
+            }
+            tok_off += sub_b;
+        }
+        Ok(())
+    }
+
     /// Dispatch GPU softcap (`tanh(clamp(v * inv_cap, -20, 20)) * cap`), in-place or out-of-place.
     pub fn cmd_softcap(
         &self,
@@ -5237,7 +5520,8 @@ impl Drop for VkContext {
                 &self.p_rmsnorm_fuse,
                 &self.p_act_mul,
                 &self.p_attn,
-                &self.p_attn_q8,
+                &self.p_attn_q8_old,
+                &self.p_attn_q8_combine,
                 &self.p_deltanet,
                 &self.p_conv_silu,
                 &self.p_qknorm_rope,
@@ -5261,6 +5545,13 @@ impl Drop for VkContext {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
                 (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+            }
+            for row in &self.p_attn_q8_new {
+                for p in row {
+                    (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                    (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                    (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                }
             }
             for arr in [
                 &self.p_q4_verify_gemm,
@@ -5306,6 +5597,10 @@ impl Drop for VkContext {
             if self.verify_meta_buf.buffer != 0 {
                 (self.destroy_buffer)(self.device, self.verify_meta_buf.buffer, ptr::null());
                 (self.free_memory)(self.device, self.verify_meta_buf.memory, ptr::null());
+            }
+            if self.attn_scratch_buf.buffer != 0 {
+                (self.destroy_buffer)(self.device, self.attn_scratch_buf.buffer, ptr::null());
+                (self.free_memory)(self.device, self.attn_scratch_buf.memory, ptr::null());
             }
             (self.destroy_desc_pool)(self.device, self.desc_pool, ptr::null());
             (self.destroy_fence)(self.device, self.fence, ptr::null());
@@ -5966,16 +6261,19 @@ mod tests {
                     },
                     n_heads, 1, 1,
                 ).unwrap();
-                vk.dispatch(
-                    &vk.p_attn_q8,
-                    &[&out_q8, &kv_q8, &out_q8, &out_q8],
+                vk.dispatch_attn_q8(
+                    &out_q8,
+                    &kv_q8,
+                    &out_q8,
+                    &out_q8,
                     &crate::ops::AttnQ8Push {
                         n_heads, n_kv, hd, kv_stride, kv_cap, is_sliding: 0,
                         start_pos: 0, seq_len, q_off: 0,
                         k_q8_off, k_sc_off, v_q8_off, v_sc_off,
                         gate_off: u32::MAX, out_off: q_dim as u32, scale: 1.0 / (hd as f32).sqrt(),
                     },
-                    n_heads, 1, 1,
+                    1,
+                    None,
                 ).unwrap();
             }
             vk.submit_and_wait().unwrap();

@@ -1949,9 +1949,11 @@ impl Qwen4MoeVulkanSession {
                 )?;
                 vk.barrier();
 
-                vk.dispatch(
-                    &vk.p_attn_q8,
-                    &[&self.act_buf, kvb, &self.act_buf, &self.act_buf],
+                vk.dispatch_attn_q8(
+                    &self.act_buf,
+                    kvb,
+                    &self.act_buf,
+                    &self.act_buf,
                     &AttnQ8Push {
                         n_heads: cfg.num_attention_heads as u32,
                         n_kv: cfg.num_key_value_heads as u32,
@@ -1970,7 +1972,8 @@ impl Qwen4MoeVulkanSession {
                         out_off: self.off_attn_out,
                         scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                     },
-                    cfg.num_attention_heads as u32, 1, 1,
+                    1,
+                    None,
                 )?;
                 vk.barrier();
 
@@ -3416,9 +3419,11 @@ impl Qwen4MoeVulkanSession {
                 )?;
                 vk.barrier();
 
-                vk.dispatch(
-                    &vk.p_attn_q8,
-                    &[&ws.act_buf, kvb, &ws.act_buf, &ws.act_buf],
+                vk.dispatch_attn_q8(
+                    &ws.act_buf,
+                    kvb,
+                    &ws.act_buf,
+                    &ws.act_buf,
                     &AttnQ8Push {
                         n_heads: cfg.num_attention_heads as u32,
                         n_kv: cfg.num_key_value_heads as u32,
@@ -3437,9 +3442,10 @@ impl Qwen4MoeVulkanSession {
                         out_off: ws.off_attn_out,
                         scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                     },
-                    cfg.num_attention_heads as u32,
                     b_u,
-                    1,
+                    // Same split as plain decode, also for prefill: batched and
+                    // token-by-token prompts must give identical results.
+                    None,
                 )?;
                 vk.barrier();
 

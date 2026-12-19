@@ -102,6 +102,8 @@ fn main() {
         "vk_act_mul",
         "vk_attn",
         "vk_attn_q8",
+        "vk_attn_q8_old",
+        "vk_attn_q8_combine",
         "vk_deltanet",
         "vk_conv_silu",
         "vk_qknorm_rope",
