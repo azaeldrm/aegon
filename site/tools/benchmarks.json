@@ -4,34 +4,34 @@
       "name": "Gemma 4 E2B",
       "size": "2.27",
       "hexagon": { "load": "0.42", "memory": "1.13", "reads": "155.9", "writes": "25.6" },
-      "vulkan": { "load": "1.42", "memory": "2.30", "reads": "626.0", "writes": "22.8" },
+      "vulkan": { "load": "1.42", "memory": "2.30", "reads": "658.3", "writes": "23.7" },
       "hybrid": { "load": "2.55", "memory": "2.36", "reads": "594.0", "writes": "23.3" }
     },
     {
       "name": "Gemma 4 E4B",
       "size": "3.56",
       "hexagon": { "load": "0.71", "memory": "2.20", "reads": "50.6", "writes": "13.8" },
-      "vulkan": { "load": "4.01", "memory": "4.07", "reads": "216.3", "writes": "14.0" },
+      "vulkan": { "load": "4.01", "memory": "4.07", "reads": "216.3", "writes": "16.0" },
       "hybrid": { "load": "8.30", "memory": "3.68", "reads": "186.8", "writes": "14.5" }
     },
     {
       "name": "Qwen3.5-2B",
       "size": "0.91",
       "hexagon": { "load": "0.45", "memory": "0.98", "reads": "85.4", "writes": "33.6" },
-      "vulkan": { "load": "1.17", "memory": "2.01", "reads": "239.5", "writes": "37.3" },
+      "vulkan": { "load": "1.17", "memory": "2.01", "reads": "239.5", "writes": "38.9" },
       "hybrid": { "load": "2.25", "memory": "2.05", "reads": "221.6", "writes": "33.0" }
     },
     {
       "name": "Qwen3.5-4B",
       "size": "1.99",
       "hexagon": { "load": "0.68", "memory": "2.09", "reads": "35.4", "writes": "15.9" },
-      "vulkan": { "load": "3.18", "reads": "99.1", "writes": "17.2" },
+      "vulkan": { "load": "3.18", "reads": "99.1", "writes": "18.6" },
       "hybrid": { "load": "7.07", "memory": "3.91", "reads": "88.7", "writes": "16.1" }
     },
     {
       "name": "Qwen4-35B-A3B",
       "size": "21.67",
-      "hexagon": { "load": "1.55", "memory": "2.59", "reads": "10.3", "writes": "5.73" },
+      "hexagon": { "load": "1.55", "memory": "2.59", "reads": "12.4", "writes": "7.36" },
       "vulkan": { "load": "4.85", "memory": "6.66", "reads": "10.6", "writes": "5.35" }
     }
   ]
