@@ -131,6 +131,8 @@ fun ChatScreen(
   onOpenBackends: () -> Unit,
   modifier: Modifier = Modifier,
   noModelContent: (@Composable (Modifier) -> Unit)? = null,
+  /** Asked before a message leaves the input, so it is not lost while something else uses the model. */
+  canSendNow: () -> Boolean = { true },
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
   val isBusy = engineStatus is ChatEngineStatus.Loading || engineStatus is ChatEngineStatus.Generating
@@ -346,7 +348,7 @@ fun ChatScreen(
       EmptyChatPane(
         canSend = activeModel != null && !isBusy,
         modifier = Modifier.weight(1f),
-        onSuggestion = { prompt -> if (!isBusy) onSend(prompt) },
+        onSuggestion = { prompt -> if (!isBusy && canSendNow()) onSend(prompt) },
       )
     } else {
       Box(
@@ -410,7 +412,7 @@ fun ChatScreen(
         onNewChat = onNewChat.takeIf { messages.isNotEmpty() },
         onSend = {
           val text = draft.trim()
-          if (text.isNotEmpty() && !isBusy && activeModel != null) {
+          if (text.isNotEmpty() && !isBusy && activeModel != null && canSendNow()) {
             draft = ""
             onSend(text)
           }
