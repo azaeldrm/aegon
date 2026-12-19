@@ -47,5 +47,5 @@ The workflow downloads the APK from the release, writes its version, size and SH
 
 ## Content rules
 
-- Every number comes from `BENCHMARKS.md`. The charts are section 2c, except the Vulkan rows for Gemma and Qwen3.5: those are the `q3_m` Vulkan runs in 2.A–2.D, with peak memory from 2b. Leave test conditions and before-and-after engine results off the page.
+- Every number comes from `BENCHMARKS.md`. The speeds are the prefill and plain decode columns of its section 0, the best verified run per processor; some Vulkan rows there (and Hexagon prefill on Qwen3.5-4B) were measured with the q4 file. Load times and memory in the JSON are from older runs. Leave test conditions and before-and-after engine results off the page.
 - Marks, icons, backdrops and fonts are copied unchanged from the design deck. The marks and icons are also inlined at the top of `index.html`; update both together.
