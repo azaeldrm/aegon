@@ -24,7 +24,7 @@ Add it to `site/tools/benchmarks.json` (sizes and memory in GB, load in seconds,
 node site/tools/benchmarks.mjs
 ```
 
-This rewrites the two speed charts and the full table in `index.html`. Keep the conditions as close as possible, and say in the note under the table where they differ. The opening figures, the speculative decoding table and the profile sizes are edited by hand.
+This rewrites the two speed charts and the full table in `index.html`. Keep the conditions as close as possible; the page leaves them out, and `BENCHMARKS.md` records them. The opening figures, the speculative decoding table and the profile sizes are edited by hand.
 
 ## Check
 

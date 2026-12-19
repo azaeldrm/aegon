@@ -68,7 +68,7 @@
         <div><dt>tok/s reading<br>Gemma 4 E2B</dt><dd>536.2</dd></div>
         <div><dt>tok/s writing<br>Gemma 4 E2B</dt><dd>22.28</dd></div>
       </dl>
-      <p class="fine muted">tok/s is tokens per second. A token is a word or a piece of one. Measured on a Samsung S24 Ultra; <a href="#benchmarks">conditions below</a>.</p>
+      <p class="fine muted">tok/s is tokens per second. A token is a word or a piece of one. Measured on a Samsung S24 Ultra; <a href="#benchmarks">see all the numbers</a>.</p>
     </div>
   </div>
 </div>
@@ -179,7 +179,6 @@
         </tbody>
       </table>
       <!-- /benchmarks -->
-      <p class="note">Measured on 17 December 2026, ordinary writing without speculative decoding. The Gemma and Qwen3.5 models use the q3_m profile. Hexagon, Hybrid and the Qwen4 rows come from one combined run (commit 6ca1b88), with the phone charging at 37.8–40.9 °C; heat was slowing the GPU during the Qwen4 test. The other Vulkan rows come from separate runs at 37.0–39.8 °C, so small differences between modes don’t mean much. Hybrid and Vulkan read prompts of about 1,260 tokens (Gemma) and 1,400 tokens (Qwen3.5), except Qwen3.5-2B on Vulkan, which read 148.</p>
 
       <table class="tbl spec">
         <caption><strong>When the answer repeats the prompt</strong>Copying out of a note or a document, Aegon guesses several tokens ahead and checks them in one pass. This is speculative decoding. A wrong guess is thrown away, so the text stays the same. Writing speed in tok/s, before and after these checks moved to user DMA, the faster memory path described under <a href="#how">How it works</a>.</caption>
@@ -205,7 +204,7 @@
           <tr><th scope="row">Hybrid</th><td>14.40</td><td class="w">17.98</td><td>+25%</td></tr>
         </tbody>
       </table>
-      <p class="note">Measured on 18 December 2026 (commit c50d14a, before: 1d04725), on battery at 33.3–42.3 °C, q3_m profile, with a prompt of about 610 tokens that the answer copies from. Mean of two runs. Ordinary prose showed no measured gain. The conditions differ from the first table, so the two can’t be compared.</p>
+      <p class="note">Ordinary prose showed no measured gain. These speeds were measured separately, so they can’t be compared with the table above.</p>
     </div>
   </section>
 
@@ -259,7 +258,7 @@
         <li><div class="st mid">Hands over its state<b>11.3–33.4 ms</b></div><span class="ar"></span></li>
         <li><div class="st live">Writes the answer<b>NPU 22.28 tok/s</b></div></li>
       </ol>
-      <p class="note">Hybrid with Gemma 4 E2B, from the combined run in the first table.</p>
+      <p class="note">Hybrid with Gemma 4 E2B.</p>
       <dl class="rows">
         <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg>Hexagon NPU</dt><dd>The AI processor in Snapdragon chips. Its user DMA engine copies model weights from main memory straight into the NPU’s fast on-chip memory, while the NPU works on the previous block.</dd></div>
         <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models tested so far, it reads a long prompt faster than the NPU does.</dd></div>
