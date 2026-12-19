@@ -222,6 +222,69 @@ impl Gemma4VulkanModel {
             max_ctx,
         })
     }
+
+    /// Borrow the target's tied embedding / `lm_head` GPU chunks (`[vocab_size, hidden_size]`).
+    pub fn lm_chunks(&self) -> &[MixedLmHeadChunk] {
+        &self.lm_chunks
+    }
+
+    /// Return the GPU KV buffer offsets and capacities for the last non-shared sliding layer
+    /// and last non-shared full layer, used directly by the GPU Gemma 4 MTP drafter.
+    pub fn mtp_kv_layout(&self) -> Result<Gemma4MtpKvLayout, String> {
+        let cfg = &self.cfg;
+        let first_shared = cfg.first_kv_shared_layer();
+        let sl_idx = self.layers[..first_shared]
+            .iter()
+            .rposition(|l| l.is_sliding)
+            .ok_or("Gemma4VulkanModel::mtp_kv_layout: no non-shared sliding KV layer")?;
+        let fl_idx = self.layers[..first_shared]
+            .iter()
+            .rposition(|l| !l.is_sliding)
+            .ok_or("Gemma4VulkanModel::mtp_kv_layout: no non-shared full KV layer")?;
+        let sl = &self.layers[sl_idx];
+        let fl = &self.layers[fl_idx];
+        Ok(Gemma4MtpKvLayout {
+            sliding: Gemma4MtpKvLayerLayout {
+                k_q8_off: sl.kv_k_q8,
+                k_sc_off: sl.kv_k_sc,
+                v_q8_off: sl.kv_v_q8,
+                v_sc_off: sl.kv_v_sc,
+                kv_cap: sl.kv_cap,
+                head_dim: cfg.head_dim as u32,
+                n_kv_heads: cfg.num_key_value_heads as u32,
+            },
+            full: Gemma4MtpKvLayerLayout {
+                k_q8_off: fl.kv_k_q8,
+                k_sc_off: fl.kv_k_sc,
+                v_q8_off: fl.kv_v_q8,
+                v_sc_off: fl.kv_v_sc,
+                kv_cap: fl.kv_cap,
+                head_dim: cfg.global_head_dim as u32,
+                n_kv_heads: cfg.num_key_value_heads as u32,
+            },
+            sliding_window: cfg.sliding_window as u32,
+        })
+    }
+}
+
+/// GPU Q8_G32 KV cache layout for one target Gemma 4 layer bound directly by the GPU MTP drafter.
+#[derive(Clone, Copy, Debug)]
+pub struct Gemma4MtpKvLayerLayout {
+    pub k_q8_off: u32,
+    pub k_sc_off: u32,
+    pub v_q8_off: u32,
+    pub v_sc_off: u32,
+    pub kv_cap: u32,
+    pub head_dim: u32,
+    pub n_kv_heads: u32,
+}
+
+/// Paired sliding + full target KV cache layout for the GPU Gemma 4 MTP drafter.
+#[derive(Clone, Copy, Debug)]
+pub struct Gemma4MtpKvLayout {
+    pub sliding: Gemma4MtpKvLayerLayout,
+    pub full: Gemma4MtpKvLayerLayout,
+    pub sliding_window: u32,
 }
 
 impl Drop for Gemma4VulkanModel {
@@ -242,7 +305,7 @@ impl Drop for Gemma4VulkanModel {
     }
 }
 
-const VMAX: usize = 4;
+const VMAX: usize = 8;
 
 enum Gemma4OutMode<'a> {
     NoLogits,
@@ -385,6 +448,26 @@ impl Gemma4VulkanSession {
         self.verify_hidden_rows = 0;
     }
 
+    /// Borrow the session's device-local Q8_G32 KV cache buffer directly (used by GPU MTP drafter).
+    pub fn kv_buf(&self) -> &VkBuf {
+        &self.kv_buf
+    }
+
+    /// Read-only variant of `read_mtp_kv` using a temporary staging buffer (used by test helpers).
+    pub fn read_mtp_kv_readonly(
+        &self,
+        from: usize,
+        to: usize,
+        out: &mut MtpKvSlots,
+    ) -> Result<(), String> {
+        let mut tmp_staging: Option<VkHostBuf> = None;
+        let res = self.read_mtp_kv_with_staging(from, to, out, &mut tmp_staging);
+        if let Some(buf) = tmp_staging {
+            self.model.vk.free_host_buffer(buf);
+        }
+        res
+    }
+
     /// Post-final-norm hidden state (`len == hidden_size`) for `row` of the last
     /// `forward_verify_batch` / `forward_verify_argmax`, or `row == 0` after `forward_token` /
     /// `forward_token_argmax` / `prefill_tokens`.
@@ -403,6 +486,19 @@ impl Gemma4VulkanSession {
     /// `Gemma4CpuSession`. Returns `Err` if `[from, to)` is invalid or includes positions already
     /// evicted from the sliding window.
     pub fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
+        let mut staging = self.mtp_kv_staging.take();
+        let res = self.read_mtp_kv_with_staging(from, to, out, &mut staging);
+        self.mtp_kv_staging = staging;
+        res
+    }
+
+    fn read_mtp_kv_with_staging(
+        &self,
+        from: usize,
+        to: usize,
+        out: &mut MtpKvSlots,
+        staging_slot: &mut Option<VkHostBuf>,
+    ) -> Result<(), String> {
         if from > to {
             return Err(format!("read_mtp_kv: invalid range [{from}, {to})"));
         }
@@ -501,19 +597,19 @@ impl Gemma4VulkanSession {
             return Ok(());
         }
 
-        let need_alloc = match &self.mtp_kv_staging {
+        let need_alloc = match staging_slot {
             Some(b) => b.buf.size < total_bytes,
             None => true,
         };
         if need_alloc {
-            if let Some(old) = self.mtp_kv_staging.take() {
+            if let Some(old) = staging_slot.take() {
                 self.model.vk.free_host_buffer(old);
             }
             let alloc_bytes = total_bytes.max(64 * 1024);
-            self.mtp_kv_staging = Some(self.model.vk.alloc_host_cached_buffer(alloc_bytes)?);
+            *staging_slot = Some(self.model.vk.alloc_host_cached_buffer(alloc_bytes)?);
         }
 
-        let staging = self.mtp_kv_staging.as_ref().unwrap();
+        let staging = staging_slot.as_ref().unwrap();
         let vk = &self.model.vk;
         vk.begin_batch()?;
         let copy_plan = |p: &LayerPlan| {
@@ -617,13 +713,13 @@ impl Gemma4VulkanSession {
         Ok(())
     }
 
-    /// Unified bit-exact Gemma 4 forward pass for `tokens.len() in 1..=4`.
-    /// Both plain decode (`B=1`) and speculative verify (`B=1..4`) execute the exact same shaders,
+    /// Unified bit-exact Gemma 4 forward pass for `tokens.len() in 1..=8`.
+    /// Both plain decode (`B=1`) and speculative verify (`B=1..8`) execute the exact same shaders,
     /// fusion schedule, and GPU softcapping/argmax so every verified row is bit-identical to plain decode!
     fn run_forward_batch(&mut self, tokens: &[u32], out_mode: Gemma4OutMode<'_>) -> Result<(), String> {
         let b = tokens.len();
         if b == 0 || b > VMAX {
-            return Err("Gemma4 forward batch expects 1..=4 tokens".into());
+            return Err("Gemma4 forward batch expects 1..=8 tokens".into());
         }
         let mut rows = [PrefillRow::Token(0); VMAX];
         for (row, &tok) in rows.iter_mut().zip(tokens) {
@@ -862,9 +958,11 @@ impl Gemma4VulkanSession {
                 0
             };
             let seq_len = (pos0 as u32 + 1) - start_pos;
-            vk.dispatch(
-                &vk.p_attn_q8,
-                &[&self.act_buf, &self.kv_buf, &self.act_buf, &self.act_buf],
+            vk.dispatch_attn_q8(
+                &self.act_buf,
+                &self.kv_buf,
+                &self.act_buf,
+                &self.act_buf,
                 &AttnQ8Push {
                     n_heads,
                     n_kv,
@@ -883,7 +981,8 @@ impl Gemma4VulkanSession {
                     out_off: self.off_attn_out,
                     scale: 1.0,
                 },
-                n_heads, b_u, 1,
+                b_u,
+                None,
             )?;
             vk.barrier();
             if prof { vk.prof_mark("attn"); }
@@ -1480,9 +1579,11 @@ impl Gemma4VulkanSession {
                         n_heads + n_kv, b_u, 1,
                     )?;
                     vk.barrier();
-                    vk.dispatch(
-                        &vk.p_attn_q8,
-                        &[&batch_act, &self.kv_buf, &batch_act, &batch_act],
+                    vk.dispatch_attn_q8(
+                        &batch_act,
+                        &self.kv_buf,
+                        &batch_act,
+                        &batch_act,
                         &AttnQ8Push {
                             n_heads, n_kv, hd, kv_stride, kv_cap: layer.kv_cap,
                             is_sliding: if layer.is_sliding { sw } else { 0 },
@@ -1494,7 +1595,8 @@ impl Gemma4VulkanSession {
                             out_off: b_attn,
                             scale: 1.0,
                         },
-                        n_heads, b_u, 1,
+                        b_u,
+                        Some(1),
                     )?;
                     vk.barrier();
 
@@ -1646,21 +1748,21 @@ impl Gemma4VulkanSession {
         self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
     }
 
-    /// Returns whether speculative verification of `batch_len` tokens can roll back cleanly in O(1)
-    /// without overwriting live sliding-window KV slots.
+    /// Returns whether speculative verification of `batch_len` tokens (`1..=8`) can roll back cleanly
+    /// in O(1) without overwriting live sliding-window KV slots.
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         let sw = self.model.cfg.sliding_window;
-        if batch_len < 1 || batch_len > 4 || self.pos + batch_len > self.max_ctx {
+        if batch_len < 1 || batch_len > VMAX || self.pos + batch_len > self.max_ctx {
             return false;
         }
         // A batch may wrap around the KV ring as long as it only overwrites positions that have
         // already left the sliding window, so rejected tokens never destroy live entries.
-        let cap = (sw + PREFILL_BATCH).min(self.max_ctx);
+        let cap = (sw + PREFILL_BATCH).min(self.model.max_ctx);
         sw == 0 || self.pos + batch_len <= cap || cap >= sw + batch_len
     }
 
-    /// Batched speculative verification for Gemma 4 (`1 <= tokens.len() <= 4`) in ONE Vulkan submission,
+    /// Batched speculative verification for Gemma 4 (`1 <= tokens.len() <= 8`) in ONE Vulkan submission,
     /// returning full GPU-softcapped FP32 logits bit-identical to `forward_token` (for sampled `temp > 0`).
     pub fn forward_verify_batch(
         &mut self,
@@ -1670,7 +1772,7 @@ impl Gemma4VulkanSession {
         self.run_forward_batch(tokens, Gemma4OutMode::FullLogitsBatch(out_logits))
     }
 
-    /// Batched greedy speculative verification (`1 <= tokens.len() <= 4`): runs the exact same forward
+    /// Batched greedy speculative verification (`1 <= tokens.len() <= 8`): runs the exact same forward
     /// pass + 2-stage GPU softcap & argmax (first-index-wins), reading back only `B` u32 token IDs!
     pub fn forward_verify_argmax(
         &mut self,

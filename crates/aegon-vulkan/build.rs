@@ -102,6 +102,8 @@ fn main() {
         "vk_act_mul",
         "vk_attn",
         "vk_attn_q8",
+        "vk_attn_q8_old",
+        "vk_attn_q8_combine",
         "vk_deltanet",
         "vk_conv_silu",
         "vk_qknorm_rope",
@@ -120,6 +122,16 @@ fn main() {
         "vk_vis_gemma4_qkv_norm_rope",
         "vk_vis_qwen_rope",
         "vk_vis_elem",
+        "vk_mtp_embed_fetch",
+        "vk_mtp_q8_gemv",
+        "vk_mtp_q8_gemm",
+        "vk_mtp_q8_gemv_glu",
+        "vk_mtp_topk",
+        "vk_mtp_cand_head",
+        "vk_mtp_cand_argmax_prob",
+        "vk_mtp_extra_head",
+        "vk_mtp_shortlist_s1",
+        "vk_mtp_shortlist_s2",
     ];
 
     for name in shaders {
@@ -190,6 +202,10 @@ fn main() {
         "vk_q3g32_verify_dp4a_glu",
         "vk_q4_verify_dp4a",
         "vk_q4_verify_dp4a_glu",
+        "vk_q3g32_verify_dp4a_b8",
+        "vk_q3g32_verify_dp4a_glu_b8",
+        "vk_q4_verify_dp4a_b8",
+        "vk_q4_verify_dp4a_glu_b8",
     ] {
         let dp4a_src = local_shader_dir.join(format!("{name}.comp"));
         let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));

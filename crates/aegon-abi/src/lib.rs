@@ -24,9 +24,11 @@ use std::time::Instant;
 
 use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config};
 use aegon_core::mtp::{
-    MtpDrafter, MtpKvSlots, NgramDrafter, verify_draft_ids_eos, verify_draft_with_sampler_eos,
+    MtpDrafter, MtpKvSlots, MtpQuantFormat, NgramDrafter, verify_draft_ids_eos,
+    verify_draft_with_sampler_eos,
 };
 use aegon_core::pack::{PackError, PackOptions, PackProfile, PackProgress, pack_file_with_vision};
+use aegon_core::quant::f16_to_f32;
 use aegon_core::sampler::Sampler;
 use aegon_core::spec_policy::{AdaptiveSpecPolicy, DraftPlan};
 use aegon_core::tokenizer::AegonTokenizer;
@@ -35,7 +37,7 @@ use aegon_core::vision_image::RgbImage;
 use aegon_core::vision_model::VisionWeights;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
-use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4MtpConfig};
+use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4EmbedSource, Gemma4MtpConfig};
 use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35MtpConfig};
 use aegon_cpu::pool::FastCoreGuard;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
@@ -45,7 +47,8 @@ use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
 use aegon_vulkan::{
-    Gemma4VulkanModel, Gemma4VulkanSession, Qwen35VulkanModel, Qwen35VulkanSession,
+    Gemma4MtpVulkanDrafter, Gemma4VulkanModel, Gemma4VulkanSession, MtpHeadFormat,
+    Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter, Qwen35VulkanModel, Qwen35VulkanSession,
     Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
 
@@ -297,7 +300,7 @@ impl HybridBackendSession for Qwen35VulkanSession {
     }
     fn logits(&self) -> &[f32] { &self.logits }
     fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        batch_len >= 1 && batch_len <= 4 && self.pos + batch_len <= self.max_ctx
+        Qwen35VulkanSession::can_speculative_verify(self, batch_len)
     }
     fn forward_verify_batch(
         &mut self,
@@ -526,18 +529,23 @@ pub struct AegonModel {
 
 enum MtpSessionDrafter {
     Gemma4(Box<FastGemma4MtpDrafter>),
+    Gemma4Gpu(Box<Gemma4MtpVulkanDrafter>),
     Qwen35(Box<FastQwen35MtpDrafter>),
+    Qwen35Gpu(Box<Qwen35MtpVulkanDrafter>),
 }
 
 impl MtpSessionDrafter {
     fn reset(&mut self) {
         match self {
             MtpSessionDrafter::Gemma4(d) => d.reset(),
+            MtpSessionDrafter::Gemma4Gpu(d) => d.reset(),
             MtpSessionDrafter::Qwen35(d) => d.reset(),
+            MtpSessionDrafter::Qwen35Gpu(d) => d.reset(),
         }
     }
-    fn draft(
+    fn draft_with_session(
         &mut self,
+        inner: &SessionInner,
         last_token: u32,
         last_hidden: &[f32],
         k_max: usize,
@@ -548,13 +556,50 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Gemma4(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
             }
+            MtpSessionDrafter::Gemma4Gpu(d) => match inner {
+                SessionInner::Gemma4Vulkan(vk_sess) => {
+                    debug_assert_eq!(d.kv_len(), vk_sess.pos);
+                    d.draft_with_kv(
+                        last_token,
+                        last_hidden,
+                        k_max,
+                        vk_sess.kv_buf(),
+                        vk_sess.pos,
+                        out_tokens,
+                        out_confidence,
+                    )
+                }
+                _ => Err("Gemma4MtpVulkanDrafter requires Gemma4VulkanSession".into()),
+            },
             MtpSessionDrafter::Qwen35(d) => {
+                d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
+            }
+            MtpSessionDrafter::Qwen35Gpu(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
             }
         }
     }
     fn is_qwen35(&self) -> bool {
-        matches!(self, MtpSessionDrafter::Qwen35(_))
+        matches!(
+            self,
+            MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_)
+        )
+    }
+}
+
+fn mtp_prefer_gpu() -> bool {
+    match std::env::var("AEGON_MTP_DEVICE") {
+        Err(_) => true,
+        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" | "gpu" => true,
+            "cpu" => false,
+            other => {
+                eprintln!(
+                    "aegon: unrecognized AEGON_MTP_DEVICE='{other}' (expected 'cpu' or 'gpu'); using CPU drafter"
+                );
+                false
+            }
+        },
     }
 }
 
@@ -708,7 +753,7 @@ impl SessionInner {
             _ => unreachable!(),
         }
     }
-    fn speculative_room(&self) -> usize {
+    fn speculative_room(&self, max_k: usize) -> usize {
         match self {
             SessionInner::Gemma4Cpu(s) => {
                 let r = s.max_ctx.saturating_sub(s.pos + 1).min(3);
@@ -718,10 +763,19 @@ impl SessionInner {
                 let r = s.max_ctx.saturating_sub(s.pos + 1).min(3);
                 if r >= 1 && s.can_speculative_verify(1 + r) { r } else { 0 }
             }
-            SessionInner::Qwen35Vulkan(vs) => vs.max_ctx.saturating_sub(vs.pos + 1).min(3),
+            SessionInner::Qwen35Vulkan(vs) => {
+                let mut r = vs.max_ctx.saturating_sub(vs.pos + 1).min(max_k);
+                while r >= 1 && !vs.can_speculative_verify(1 + r) {
+                    r -= 1;
+                }
+                r
+            }
             SessionInner::Gemma4Vulkan(gs) => {
-                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
-                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
+                let mut r = gs.max_ctx.saturating_sub(gs.pos + 1).min(max_k);
+                while r >= 1 && !gs.can_speculative_verify(1 + r) {
+                    r -= 1;
+                }
+                r
             }
             SessionInner::Qwen35Hexagon(qs) => {
                 let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
@@ -979,6 +1033,23 @@ impl SessionInner {
     }
 }
 
+/// Parse `AEGON_SPEC_MAX_K` (`1..=7`, default `3`), used only for dense Gemma 4 / Qwen3.5 Vulkan sessions.
+fn parse_spec_max_k_str(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|k| k.clamp(1, aegon_core::spec_policy::MAX_DRAFT_K))
+        .unwrap_or(aegon_core::spec_policy::DEFAULT_MAX_DRAFT_K)
+}
+
+fn session_spec_max_k(inner: &SessionInner) -> usize {
+    match inner {
+        SessionInner::Gemma4Vulkan(_) | SessionInner::Qwen35Vulkan(_) => {
+            let env_v = std::env::var("AEGON_SPEC_MAX_K").ok();
+            parse_spec_max_k_str(env_v.as_deref())
+        }
+        _ => aegon_core::spec_policy::DEFAULT_MAX_DRAFT_K,
+    }
+}
+
 pub struct AegonSession {
     inner: SessionInner,
     model_path: PathBuf,
@@ -996,6 +1067,7 @@ pub struct AegonSession {
     last_hidden: Vec<f32>,
     // Lossless speculative decoding state (N-gram + optional native MTP drafter)
     speculative_enabled: bool,
+    spec_max_k: usize,
     drafter: NgramDrafter,
     mtp_drafter: Option<MtpSessionDrafter>,
     mtp_kv_slots: MtpKvSlots,
@@ -1368,6 +1440,8 @@ pub unsafe extern "C" fn aegon_session_create(
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
 
+    let spec_max_k = session_spec_max_k(&inner);
+    let cap = spec_max_k + 1;
     let sess = Box::new(AegonSession {
         inner,
         model_path: m.model_path.clone(),
@@ -1384,21 +1458,22 @@ pub unsafe extern "C" fn aegon_session_create(
         last_token: None,
         last_hidden: Vec::new(),
         speculative_enabled,
-        drafter: NgramDrafter::new(3),
+        spec_max_k,
+        drafter: NgramDrafter::new(spec_max_k),
         mtp_drafter: None,
         mtp_kv_slots: MtpKvSlots::default(),
-        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
         qwen_pending_tokens: Vec::new(),
         qwen_pending_hiddens: Vec::new(),
-        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_policy: AdaptiveSpecPolicy::with_max_k(spec_max_k),
         spec_stats: AegonSpecStats::default(),
-        pending_tokens: VecDeque::with_capacity(8),
-        draft_buf: Vec::with_capacity(4),
-        draft_conf_buf: Vec::with_capacity(4),
-        verify_batch_buf: Vec::with_capacity(4),
+        pending_tokens: VecDeque::with_capacity(cap.max(8)),
+        draft_buf: Vec::with_capacity(cap),
+        draft_conf_buf: Vec::with_capacity(cap),
+        verify_batch_buf: Vec::with_capacity(cap),
         verify_logits_buf: Vec::new(),
-        verify_ids_buf: Vec::with_capacity(4),
+        verify_ids_buf: Vec::with_capacity(cap),
         test_hooks: None,
         test_step_idx: 0,
     });
@@ -1516,6 +1591,33 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 s.mtp_drafter = None;
                 return Ok(());
             }
+            if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner {
+                if mtp_prefer_gpu() {
+                    let gpu_res = MtpHeadFormat::from_env().and_then(|head_fmt| {
+                        Gemma4MtpVulkanDrafter::load_for_target(
+                            dir,
+                            Arc::clone(&vk_sess.model),
+                            head_fmt,
+                            mtp_threads,
+                        )
+                    });
+                    match gpu_res {
+                        Ok(mut drafter) => {
+                            drafter.bind_target_kv(vk_sess.kv_buf());
+                            let h = drafter.cfg.backbone_hidden_size;
+                            warm_up_drafter(&mut drafter, h);
+                            s.mtp_drafter = Some(MtpSessionDrafter::Gemma4Gpu(Box::new(drafter)));
+                            s.spec_policy.reset();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "aegon: GPU Gemma 4 MTP drafter setup failed ({e}); falling back to CPU drafter"
+                            );
+                        }
+                    }
+                }
+            }
             let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
             let mut drafter = FastGemma4MtpDrafter::load_for_target(
                 dir,
@@ -1559,6 +1661,38 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 s.mtp_drafter = None;
                 s.inner.set_prefill_hidden_window(0);
                 return Ok(());
+            }
+            if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
+                if mtp_prefer_gpu() {
+                    let gpu_res =
+                        Qwen35MtpGpuConfig::from_env_for_hidden(vk_sess.model.cfg.hidden_size)
+                            .and_then(|gpu_cfg| {
+                                Qwen35MtpVulkanDrafter::load_for_target(
+                                    dir,
+                                    Arc::clone(&vk_sess.model),
+                                    gpu_cfg,
+                                    max_ctx,
+                                    mtp_threads,
+                                )
+                            });
+                    match gpu_res {
+                        Ok(mut drafter) => {
+                            let h = drafter.cfg.hidden_size;
+                            warm_up_drafter(&mut drafter, h);
+                            s.mtp_drafter = Some(MtpSessionDrafter::Qwen35Gpu(Box::new(drafter)));
+                            s.inner.set_prefill_hidden_window(
+                                FastQwen35MtpDrafter::RECOMMENDED_PROMPT_WINDOW + 1,
+                            );
+                            s.spec_policy.reset();
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "aegon: GPU Qwen3.5 MTP drafter setup failed ({e}); falling back to CPU drafter"
+                            );
+                        }
+                    }
+                }
             }
             let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
             let mut drafter = FastQwen35MtpDrafter::load_for_target(
@@ -1675,14 +1809,22 @@ fn flush_qwen_pending(s: &mut AegonSession) -> Result<f64, String> {
     if s.qwen_pending_tokens.is_empty() {
         return Ok(0.0);
     }
-    let Some(MtpSessionDrafter::Qwen35(drafter)) = s.mtp_drafter.as_mut() else {
-        s.qwen_pending_tokens.clear();
-        s.qwen_pending_hiddens.clear();
-        return Ok(0.0);
-    };
     let t0 = Instant::now();
-    let _fast = FastCoreGuard::new();
-    let res = drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens);
+    let res = match s.mtp_drafter.as_mut() {
+        Some(MtpSessionDrafter::Qwen35(drafter)) => {
+            let _fast = FastCoreGuard::new();
+            drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
+        }
+        Some(MtpSessionDrafter::Qwen35Gpu(drafter)) => {
+            // Queued inside the GPU drafter and batched into the next draft() submit.
+            drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
+        }
+        _ => {
+            s.qwen_pending_tokens.clear();
+            s.qwen_pending_hiddens.clear();
+            return Ok(0.0);
+        }
+    };
     s.qwen_pending_tokens.clear();
     s.qwen_pending_hiddens.clear();
     res?;
@@ -1768,8 +1910,17 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                         Ok(())
                     }
                 }
-                MtpSessionDrafter::Qwen35(drafter) => {
-                    let hs = drafter.cfg.hidden_size;
+                MtpSessionDrafter::Gemma4Gpu(drafter) => {
+                    // GPU drafter reads target session's kv_buf directly; no readback or mirror sync.
+                    drafter.set_kv_len(new_pos);
+                    Ok(())
+                }
+                MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
+                    let hs = match s.mtp_drafter.as_ref().unwrap() {
+                        MtpSessionDrafter::Qwen35(d) => d.cfg.hidden_size,
+                        MtpSessionDrafter::Qwen35Gpu(d) => d.cfg.hidden_size,
+                        _ => unreachable!(),
+                    };
                     let (first_pos, prefill_h) = s.inner.prefill_hidden();
                     let captured = if hs > 0 { prefill_h.len() / hs } else { 0 };
                     let has_image = spans.iter().any(|sp| matches!(sp, PrefillSpan::Image(_)));
@@ -1782,6 +1933,24 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                         .flatten()
                         .copied()
                         .collect();
+                    let do_prefill_window = |d: &mut MtpSessionDrafter,
+                                             all_toks: &[u32],
+                                             fp: usize,
+                                             win_t: &[u32],
+                                             win_h: &[f32],
+                                             reset_hist: bool|
+                     -> Result<(), String> {
+                        match d {
+                            MtpSessionDrafter::Qwen35(cpu_d) => {
+                                cpu_d.prefill_prompt_window(all_toks, fp, win_t, win_h, reset_hist)
+                            }
+                            MtpSessionDrafter::Qwen35Gpu(gpu_d) => {
+                                gpu_d.prefill_prompt_window(all_toks, fp, win_t, win_h, reset_hist)
+                            }
+                            _ => unreachable!(),
+                        }
+                    };
+                    let drafter = s.mtp_drafter.as_mut().unwrap();
                     if has_image {
                         // The drafter only takes token ids, so anchor it on the text after the
                         // last image. It attends by relative position, which is contiguous there.
@@ -1791,7 +1960,8 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                         };
                         let captured = if first_pos + captured == new_pos { captured } else { 0 };
                         let n = captured.min(tail.len());
-                        drafter.prefill_prompt_window(
+                        do_prefill_window(
+                            drafter,
                             &toks_u32,
                             new_pos - n,
                             &tail[tail.len() - n..],
@@ -1807,16 +1977,10 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                             &[]
                         };
                         if win_h.len() == win_toks.len() * hs {
-                            drafter.prefill_prompt_window(
-                                &toks_u32,
-                                first_pos,
-                                win_toks,
-                                win_h,
-                                true,
-                            )
+                            do_prefill_window(drafter, &toks_u32, first_pos, win_toks, win_h, true)
                         } else {
                             // Fallback: no window captured, advance rope_offset cleanly.
-                            drafter.prefill_prompt_window(&toks_u32, new_pos, &[], &[], true)
+                            do_prefill_window(drafter, &toks_u32, new_pos, &[], &[], true)
                         }
                     } else if captured == count
                         && first_pos == prev_pos
@@ -1834,21 +1998,25 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                             s.mtp_commit_hiddens
                                 .extend_from_slice(&prefill_h[..(count - 1) * hs]);
                         }
-                        drafter.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                        match drafter {
+                            MtpSessionDrafter::Qwen35(cpu_d) => {
+                                cpu_d.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                            }
+                            MtpSessionDrafter::Qwen35Gpu(gpu_d) => {
+                                gpu_d.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                            }
+                            _ => unreachable!(),
+                        }
                     } else {
                         // Long follow-up turn exceeding the capture window: re-anchor on suffix.
                         let offset = first_pos.saturating_sub(prev_pos).min(count);
                         let win_toks = &toks_u32[offset..count];
                         if captured == win_toks.len() {
-                            drafter.prefill_prompt_window(
-                                &toks_u32,
-                                first_pos,
-                                win_toks,
-                                prefill_h,
-                                false,
+                            do_prefill_window(
+                                drafter, &toks_u32, first_pos, win_toks, prefill_h, false,
                             )
                         } else {
-                            drafter.prefill_prompt_window(&toks_u32, new_pos, &[], &[], false)
+                            do_prefill_window(drafter, &toks_u32, new_pos, &[], &[], false)
                         }
                     }
                 }
@@ -1898,7 +2066,7 @@ fn decode_step_inner(
 
     let room = if s.speculative_enabled && max_emit_budget > 1 {
         s.inner
-            .speculative_room()
+            .speculative_room(s.spec_max_k)
             .min(max_emit_budget.saturating_sub(1))
     } else {
         0
@@ -1955,7 +2123,8 @@ fn decode_step_inner(
                     }
                 }
                 let t_draft = Instant::now();
-                let draft_res = s.mtp_drafter.as_mut().unwrap().draft(
+                let draft_res = s.mtp_drafter.as_mut().unwrap().draft_with_session(
+                    &s.inner,
                     tok,
                     &s.last_hidden,
                     plan.k,
@@ -2080,9 +2249,13 @@ fn decode_step_inner(
                             )
                         })
                 }
-                MtpSessionDrafter::Qwen35(_drafter) => {
+                MtpSessionDrafter::Gemma4Gpu(drafter) => {
+                    drafter.set_kv_len(pos_before + 1 + acc);
+                    Ok(())
+                }
+                MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
                     // Defer Qwen3.5 commits lazily until the next MTP draft or Turn 2 prefill
-                    // so plain/N-gram/end-of-turn steps pay zero CPU MTP layer cost.
+                    // so plain/N-gram/end-of-turn steps pay zero CPU/GPU MTP layer cost.
                     if !qwen_step0_committed {
                         s.qwen_pending_tokens.push(tok);
                         s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
@@ -2191,7 +2364,11 @@ fn decode_step_inner(
                         &s.mtp_kv_slots.full_v,
                     )
                 }),
-            MtpSessionDrafter::Qwen35(_drafter) => {
+            MtpSessionDrafter::Gemma4Gpu(drafter) => {
+                drafter.set_kv_len(pos_before + 1);
+                Ok(())
+            }
+            MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
                 if !qwen_step0_committed {
                     s.qwen_pending_tokens.push(tok);
                     s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
@@ -2572,8 +2749,11 @@ pub fn session_create_vk_gemma4(
     seed: u64,
     speculative_enabled: bool,
 ) -> *mut AegonSession {
+    let inner = SessionInner::Gemma4Vulkan(vk);
+    let spec_max_k = session_spec_max_k(&inner);
+    let cap = spec_max_k + 1;
     Box::into_raw(Box::new(AegonSession {
-        inner: SessionInner::Gemma4Vulkan(vk),
+        inner,
         model_path,
         num_threads,
         vision: None,
@@ -2588,21 +2768,22 @@ pub fn session_create_vk_gemma4(
         last_token: None,
         last_hidden: Vec::new(),
         speculative_enabled,
-        drafter: NgramDrafter::new(3),
+        spec_max_k,
+        drafter: NgramDrafter::new(spec_max_k),
         mtp_drafter: None,
         mtp_kv_slots: MtpKvSlots::default(),
-        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
         qwen_pending_tokens: Vec::new(),
         qwen_pending_hiddens: Vec::new(),
-        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_policy: AdaptiveSpecPolicy::with_max_k(spec_max_k),
         spec_stats: AegonSpecStats::default(),
-        pending_tokens: VecDeque::with_capacity(8),
-        draft_buf: Vec::with_capacity(4),
-        draft_conf_buf: Vec::with_capacity(4),
-        verify_batch_buf: Vec::with_capacity(4),
+        pending_tokens: VecDeque::with_capacity(cap.max(8)),
+        draft_buf: Vec::with_capacity(cap),
+        draft_conf_buf: Vec::with_capacity(cap),
+        verify_batch_buf: Vec::with_capacity(cap),
         verify_logits_buf: Vec::new(),
-        verify_ids_buf: Vec::with_capacity(4),
+        verify_ids_buf: Vec::with_capacity(cap),
         test_hooks: None,
         test_step_idx: 0,
     }))
@@ -2619,8 +2800,11 @@ pub fn session_create_vk_qwen35(
     seed: u64,
     speculative_enabled: bool,
 ) -> *mut AegonSession {
+    let inner = SessionInner::Qwen35Vulkan(vk);
+    let spec_max_k = session_spec_max_k(&inner);
+    let cap = spec_max_k + 1;
     Box::into_raw(Box::new(AegonSession {
-        inner: SessionInner::Qwen35Vulkan(vk),
+        inner,
         model_path,
         num_threads,
         vision: None,
@@ -2635,21 +2819,22 @@ pub fn session_create_vk_qwen35(
         last_token: None,
         last_hidden: Vec::new(),
         speculative_enabled,
-        drafter: NgramDrafter::new(3),
+        spec_max_k,
+        drafter: NgramDrafter::new(spec_max_k),
         mtp_drafter: None,
         mtp_kv_slots: MtpKvSlots::default(),
-        mtp_commit_tokens: Vec::with_capacity(4),
+        mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
         qwen_pending_tokens: Vec::new(),
         qwen_pending_hiddens: Vec::new(),
-        spec_policy: AdaptiveSpecPolicy::new(),
+        spec_policy: AdaptiveSpecPolicy::with_max_k(spec_max_k),
         spec_stats: AegonSpecStats::default(),
-        pending_tokens: VecDeque::with_capacity(8),
-        draft_buf: Vec::with_capacity(4),
-        draft_conf_buf: Vec::with_capacity(4),
-        verify_batch_buf: Vec::with_capacity(4),
+        pending_tokens: VecDeque::with_capacity(cap.max(8)),
+        draft_buf: Vec::with_capacity(cap),
+        draft_conf_buf: Vec::with_capacity(cap),
+        verify_batch_buf: Vec::with_capacity(cap),
         verify_logits_buf: Vec::new(),
-        verify_ids_buf: Vec::with_capacity(4),
+        verify_ids_buf: Vec::with_capacity(cap),
         test_hooks: None,
         test_step_idx: 0,
     }))
@@ -2663,9 +2848,207 @@ pub unsafe fn session_gemma4_drafter_state_equals(
     if session.is_null() {
         return false;
     }
-    match &unsafe { &*session }.mtp_drafter {
+    let s = unsafe { &*session };
+    match &s.mtp_drafter {
         Some(MtpSessionDrafter::Gemma4(d)) => d.state_equals(fresh),
+        Some(MtpSessionDrafter::Gemma4Gpu(d)) => {
+            let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner else {
+                return false;
+            };
+            if d.kv_len() != fresh.kv_len() || d.kv_len() != vk_sess.pos {
+                return false;
+            }
+            if d.kv_len() == 0 {
+                return true;
+            }
+            let Some(dir) = d.draft_dir() else {
+                return false;
+            };
+            let bh = d.cfg.backbone_hidden_size;
+            let embed_src = Gemma4EmbedSource::Table {
+                hidden_size: bh,
+                entries: std::collections::HashMap::new(),
+                fallback: vec![0.0f32; bh],
+            };
+            let Ok(mut tmp) = FastGemma4MtpDrafter::load_standalone(
+                dir,
+                embed_src,
+                FastGemma4MtpDrafter::RECOMMENDED_QUANT,
+                vk_sess.max_ctx,
+                1,
+            ) else {
+                return false;
+            };
+            let mut kv = MtpKvSlots::default();
+            if vk_sess.read_mtp_kv_readonly(0, vk_sess.pos, &mut kv).is_err() {
+                return false;
+            }
+            if tmp
+                .push_kv_range(
+                    0,
+                    vk_sess.pos,
+                    &kv.sliding_k,
+                    &kv.sliding_v,
+                    &kv.full_k,
+                    &kv.full_v,
+                )
+                .is_err()
+            {
+                return false;
+            }
+            tmp.state_equals(fresh)
+        }
         _ => false,
+    }
+}
+
+/// Per-position K/V relative L2 comparison result between GPU and CPU Qwen3.5 MTP drafters.
+#[derive(Debug, Clone, Copy)]
+pub struct Qwen35KvDiffStats {
+    pub positions: usize,
+    pub max_k_rel_l2: f64,
+    pub max_v_rel_l2: f64,
+    pub mean_k_rel_l2: f64,
+    pub mean_v_rel_l2: f64,
+    pub k_tol: f64,
+    pub v_tol: f64,
+    pub passed: bool,
+}
+
+/// Compare two flat `[kv_len, kv_dim]` K/V caches position-by-position using relative L2 error.
+pub fn qwen35_compare_kv_per_position(
+    k_a: &[f32],
+    v_a: &[f32],
+    k_b: &[f32],
+    v_b: &[f32],
+    kv_dim: usize,
+    k_tol: f64,
+    v_tol: f64,
+) -> Qwen35KvDiffStats {
+    if kv_dim == 0
+        || k_a.len() != k_b.len()
+        || v_a.len() != v_b.len()
+        || k_a.len() != v_a.len()
+        || k_a.len() % kv_dim != 0
+    {
+        return Qwen35KvDiffStats {
+            positions: 0,
+            max_k_rel_l2: f64::INFINITY,
+            max_v_rel_l2: f64::INFINITY,
+            mean_k_rel_l2: f64::INFINITY,
+            mean_v_rel_l2: f64::INFINITY,
+            k_tol,
+            v_tol,
+            passed: false,
+        };
+    }
+    let positions = k_a.len() / kv_dim;
+    let mut max_k = 0.0f64;
+    let mut max_v = 0.0f64;
+    let mut sum_k = 0.0f64;
+    let mut sum_v = 0.0f64;
+    let mut ok = true;
+
+    for p in 0..positions {
+        let base = p * kv_dim;
+        let (mut nk, mut dk, mut nv, mut dv) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for d in 0..kv_dim {
+            let ka = k_a[base + d];
+            let kb = k_b[base + d];
+            let va = v_a[base + d];
+            let vb = v_b[base + d];
+            if !ka.is_finite() || !kb.is_finite() || !va.is_finite() || !vb.is_finite() {
+                ok = false;
+            }
+            let diff_k = (ka - kb) as f64;
+            let diff_v = (va - vb) as f64;
+            nk += diff_k * diff_k;
+            dk += (kb as f64) * (kb as f64);
+            nv += diff_v * diff_v;
+            dv += (vb as f64) * (vb as f64);
+        }
+        let rk = (nk / dk.max(1e-12)).sqrt();
+        let rv = (nv / dv.max(1e-12)).sqrt();
+        max_k = max_k.max(rk);
+        max_v = max_v.max(rv);
+        sum_k += rk;
+        sum_v += rv;
+        if rk > k_tol || rv > v_tol {
+            ok = false;
+        }
+    }
+
+    let denom = positions.max(1) as f64;
+    Qwen35KvDiffStats {
+        positions,
+        max_k_rel_l2: max_k,
+        max_v_rel_l2: max_v,
+        mean_k_rel_l2: sum_k / denom,
+        mean_v_rel_l2: sum_v / denom,
+        k_tol,
+        v_tol,
+        passed: ok,
+    }
+}
+
+/// Per-position K/V tolerance between GPU Q8_G32 KV and CPU f16 KV (`FastQwen35MtpDrafter`).
+/// Calibrated just above measured real-model activation/weight quantization noise (see `s2-finish-report.md`):
+/// - Q8 GPU vs Q8 CPU: measured max K=0.0353, V=0.0437 across 224 slots -> tol (0.06, 0.06).
+/// - Q4 GPU vs Q8 CPU: measured max K=0.2323, V=0.1497 across 224 slots -> tol (0.28, 0.20).
+/// Swapped/neighbour-replaced/shifted KV corruptions measure 0.41-2.34 (2.4-39x above tol).
+pub fn qwen35_gpu_vs_cpu_kv_tol(quant_fmt: MtpQuantFormat) -> (f64, f64) {
+    match quant_fmt {
+        MtpQuantFormat::Q8G32 => (0.06, 0.06),
+        MtpQuantFormat::Q4G32 | MtpQuantFormat::Q4G32Mse => (0.28, 0.20),
+    }
+}
+
+/// Rust-only test helper: compare the session's live Qwen3.5 MTP drafter state against a fresh
+/// CPU drafter (`kv_len`, `rope_offset`, `extra_ids`, and every KV position of K and V).
+/// Returns `(matched, Some(kv_diff_stats))` for GPU drafter or `(matched, None)` for CPU drafter.
+pub unsafe fn session_qwen35_drafter_state_diff(
+    session: *mut AegonSession,
+    fresh: &FastQwen35MtpDrafter,
+) -> (bool, Option<Qwen35KvDiffStats>) {
+    if session.is_null() {
+        return (false, None);
+    }
+    let s = unsafe { &mut *session };
+    if flush_qwen_pending(s).is_err() {
+        return (false, None);
+    }
+    match &mut s.mtp_drafter {
+        Some(MtpSessionDrafter::Qwen35(d)) => (d.state_equals(fresh), None),
+        Some(MtpSessionDrafter::Qwen35Gpu(d)) => {
+            if d.flush_pending().is_err() {
+                return (false, None);
+            }
+            if d.kv_len() != fresh.kv_len() || d.rope_offset() != fresh.rope_offset() {
+                return (false, None);
+            }
+            if d.use_extra_shortlist && d.shortlist_n == fresh.shortlist_n {
+                let mut a = d.extra_ids().to_vec();
+                let mut b = fresh.extra_ids().to_vec();
+                a.sort_unstable();
+                b.sort_unstable();
+                if a != b {
+                    return (false, None);
+                }
+            }
+            let (mut k_gpu, mut v_gpu) = (Vec::new(), Vec::new());
+            if d.read_kv_f32(&mut k_gpu, &mut v_gpu).is_err() {
+                return (false, None);
+            }
+            let k_cpu: Vec<f32> = fresh.kv_k_f16().iter().map(|&h| f16_to_f32(h)).collect();
+            let v_cpu: Vec<f32> = fresh.kv_v_f16().iter().map(|&h| f16_to_f32(h)).collect();
+            let kv_dim = d.cfg.num_key_value_heads * d.cfg.head_dim;
+            let (k_tol, v_tol) = qwen35_gpu_vs_cpu_kv_tol(d.quant_fmt);
+            let stats = qwen35_compare_kv_per_position(
+                &k_gpu, &v_gpu, &k_cpu, &v_cpu, kv_dim, k_tol, v_tol,
+            );
+            (stats.passed, Some(stats))
+        }
+        _ => (false, None),
     }
 }
 
@@ -2674,6 +3057,15 @@ pub unsafe fn session_qwen35_drafter_state_equals(
     session: *mut AegonSession,
     fresh: &FastQwen35MtpDrafter,
 ) -> bool {
+    unsafe { session_qwen35_drafter_state_diff(session, fresh).0 }
+}
+
+/// Rust-only test helper: exact bit-for-bit state parity between a session's live GPU Qwen3.5 MTP
+/// drafter and a fresh `Qwen35MtpVulkanDrafter` fed the same history.
+pub unsafe fn session_qwen35_gpu_drafter_state_equals(
+    session: *mut AegonSession,
+    fresh_gpu: &mut Qwen35MtpVulkanDrafter,
+) -> bool {
     if session.is_null() {
         return false;
     }
@@ -2681,8 +3073,28 @@ pub unsafe fn session_qwen35_drafter_state_equals(
     if flush_qwen_pending(s).is_err() {
         return false;
     }
-    match &s.mtp_drafter {
-        Some(MtpSessionDrafter::Qwen35(d)) => d.state_equals(fresh),
+    match &mut s.mtp_drafter {
+        Some(MtpSessionDrafter::Qwen35Gpu(d)) => d.state_equals(fresh_gpu).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// Rust-only test helper: read back the active GPU KV cache `[0..kv_len * kv_dim]` of a Qwen3.5
+/// session (for corruption/bite tests).
+pub unsafe fn session_qwen35_gpu_read_kv(
+    session: *mut AegonSession,
+    out_k: &mut Vec<f32>,
+    out_v: &mut Vec<f32>,
+) -> bool {
+    if session.is_null() {
+        return false;
+    }
+    let s = unsafe { &mut *session };
+    if flush_qwen_pending(s).is_err() {
+        return false;
+    }
+    match &mut s.mtp_drafter {
+        Some(MtpSessionDrafter::Qwen35Gpu(d)) => d.read_kv_f32(out_k, out_v).is_ok(),
         _ => false,
     }
 }
@@ -2716,6 +3128,7 @@ pub fn session_create_hybrid_vk_gemma4(
         last_token: None,
         last_hidden: Vec::new(),
         speculative_enabled,
+        spec_max_k: aegon_core::spec_policy::DEFAULT_MAX_DRAFT_K,
         drafter: NgramDrafter::new(3),
         mtp_drafter: None,
         mtp_kv_slots: MtpKvSlots::default(),
@@ -2765,6 +3178,7 @@ pub fn session_create_hybrid_vk_qwen35(
         last_token: None,
         last_hidden: Vec::new(),
         speculative_enabled,
+        spec_max_k: aegon_core::spec_policy::DEFAULT_MAX_DRAFT_K,
         drafter: NgramDrafter::new(3),
         mtp_drafter: None,
         mtp_kv_slots: MtpKvSlots::default(),
@@ -3179,5 +3593,17 @@ mod tests {
 
         let _ = std::fs::remove_file(&bad_file);
         let _ = std::fs::remove_file(&gguf);
+    }
+
+    #[test]
+    fn parse_spec_max_k_defaults_and_clamps() {
+        assert_eq!(parse_spec_max_k_str(None), 3);
+        assert_eq!(parse_spec_max_k_str(Some("")), 3);
+        assert_eq!(parse_spec_max_k_str(Some("bad")), 3);
+        assert_eq!(parse_spec_max_k_str(Some("0")), 1);
+        assert_eq!(parse_spec_max_k_str(Some("1")), 1);
+        assert_eq!(parse_spec_max_k_str(Some("3")), 3);
+        assert_eq!(parse_spec_max_k_str(Some("7")), 7);
+        assert_eq!(parse_spec_max_k_str(Some("99")), 7);
     }
 }

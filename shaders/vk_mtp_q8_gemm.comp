@@ -1,0 +1,106 @@
+#version 450
+
+// Adreno-safe batched Q8_G32 SoA GEMM (2 rows/WG x up to 4 tokens/WG, 64 threads, no subgroup ops).
+// Used for batched Qwen3.5 MTP commit and prompt KV fill (fc, k_proj, v_proj).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;  // 16B aligned (multiple of 4)
+    uint sc_word_off;  // 4B aligned
+    uint x_vec4_off;   // float_off / 4
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+} pc;
+
+shared float s_red[8][64];
+shared float s_part[8][8]; // separate array to avoid read/write race during reduction
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1u);
+    uint word = slab4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint t_base = gl_WorkGroupID.y * 4u;
+    if (t_base >= pc.batch) return;
+    uint r0 = gl_WorkGroupID.x * 2u;
+    if (r0 >= pc.rows) return;
+    uint r1 = min(r0 + 1u, pc.rows - 1u);
+    uint t_cnt = min(4u, pc.batch - t_base);
+
+    uint n_groups = pc.cols >> 5u;
+    uint n_half = n_groups << 1u;
+    uint qs_u4_off = pc.qs_word_off >> 2u;
+    uint row0_u4 = qs_u4_off + r0 * n_half;
+    uint row1_u4 = qs_u4_off + r1 * n_half;
+    uint sc0_base = r0 * n_groups;
+    uint sc1_base = r1 * n_groups;
+    uint x_tok_v4 = pc.cols >> 2u;
+
+    vec4 a0 = vec4(0.0);
+    vec4 a1 = vec4(0.0);
+
+    for (uint hg = lid; hg < n_half; hg += 64u) {
+        uint g = hg >> 1u;
+        float sc0 = read_scale(sc0_base + g);
+        float sc1 = read_scale(sc1_base + g);
+        uvec4 w0 = slab4[row0_u4 + hg];
+        uvec4 w1 = slab4[row1_u4 + hg];
+        uint hg4 = hg << 2u;
+
+        for (uint t = 0u; t < t_cnt; t++) {
+            uint xb = pc.x_vec4_off + (t_base + t) * x_tok_v4 + hg4;
+            vec4 x0 = x_vec[xb + 0u];
+            vec4 x1 = x_vec[xb + 1u];
+            vec4 x2 = x_vec[xb + 2u];
+            vec4 x3 = x_vec[xb + 3u];
+
+            float d0 = (dot(unpackSnorm4x8(w0.x), x0) + dot(unpackSnorm4x8(w0.y), x1))
+                     + (dot(unpackSnorm4x8(w0.z), x2) + dot(unpackSnorm4x8(w0.w), x3));
+            float d1 = (dot(unpackSnorm4x8(w1.x), x0) + dot(unpackSnorm4x8(w1.y), x1))
+                     + (dot(unpackSnorm4x8(w1.z), x2) + dot(unpackSnorm4x8(w1.w), x3));
+            a0[t] = fma(d0, sc0, a0[t]);
+            a1[t] = fma(d1, sc1, a1[t]);
+        }
+    }
+
+    s_red[0][lid] = a0.x;
+    s_red[1][lid] = a0.y;
+    s_red[2][lid] = a0.z;
+    s_red[3][lid] = a0.w;
+    s_red[4][lid] = a1.x;
+    s_red[5][lid] = a1.y;
+    s_red[6][lid] = a1.z;
+    s_red[7][lid] = a1.w;
+    barrier();
+
+    uint slot = lid >> 3u;
+    uint chunk = lid & 7u;
+    uint b = chunk << 3u;
+    s_part[slot][chunk] = ((s_red[slot][b + 0u] + s_red[slot][b + 1u])
+                         + (s_red[slot][b + 2u] + s_red[slot][b + 3u]))
+                        + ((s_red[slot][b + 4u] + s_red[slot][b + 5u])
+                         + (s_red[slot][b + 6u] + s_red[slot][b + 7u]));
+    barrier();
+
+    if (lid < 8u) {
+        uint rk = lid >> 2u;
+        uint tk = lid & 3u;
+        uint r = r0 + rk;
+        if (r < pc.rows && tk < t_cnt) {
+            float tot = ((s_part[lid][0u] + s_part[lid][1u]) + (s_part[lid][2u] + s_part[lid][3u]))
+                      + ((s_part[lid][4u] + s_part[lid][5u]) + (s_part[lid][6u] + s_part[lid][7u]));
+            y_out[pc.y_f32_off + (t_base + tk) * pc.y_row_stride + r] = tot * 127.0;
+        }
+    }
+}

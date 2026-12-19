@@ -1,0 +1,86 @@
+#version 450
+
+// Deterministic argmax + top-1 softmax probability over candidate scores.
+// Single 64-thread workgroup, no subgroup ops, full f32.
+// Writes next token to tok_buf[step + 1], plus out_ids[step] and out_probs[step].
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer CandBuf { uint cand_buf[]; };
+layout(std430, set = 0, binding = 1) buffer OutBuf           { uint out_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint n_cands;
+    uint scores_off;
+    uint ids_off;
+    uint tok_buf_off;
+    uint out_ids_off;
+    uint out_probs_off;
+    uint step;
+} pc;
+
+shared float s_max[64];
+shared uint s_tok[64];
+shared float s_sum[64];
+
+bool is_better(float va, uint ta, float vb, uint tb) {
+    return (va > vb) || (va == vb && ta < tb);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+
+    float my_max = -3.4028234e38;
+    uint my_tok = 0xFFFFFFFFu;
+    for (uint i = lid; i < pc.n_cands; i += 64u) {
+        float v = uintBitsToFloat(cand_buf[pc.scores_off + i]);
+        uint tok = cand_buf[pc.ids_off + i];
+        if (my_tok == 0xFFFFFFFFu || is_better(v, tok, my_max, my_tok)) {
+            my_max = v;
+            my_tok = tok;
+        }
+    }
+    s_max[lid] = my_max;
+    s_tok[lid] = my_tok;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            float vb = s_max[lid + stride];
+            uint tb = s_tok[lid + stride];
+            if (tb != 0xFFFFFFFFu && (s_tok[lid] == 0xFFFFFFFFu || is_better(vb, tb, s_max[lid], s_tok[lid]))) {
+                s_max[lid] = vb;
+                s_tok[lid] = tb;
+            }
+        }
+        barrier();
+    }
+
+    float best_v = s_max[0u];
+    uint best_tok = (s_tok[0u] == 0xFFFFFFFFu) ? 0u : s_tok[0u];
+
+    float my_sum = 0.0;
+    for (uint i = lid; i < pc.n_cands; i += 64u) {
+        float v = uintBitsToFloat(cand_buf[pc.scores_off + i]);
+        float d = v - best_v;
+        if (d > -20.0) {
+            my_sum += exp(d);
+        }
+    }
+    s_sum[lid] = my_sum;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_sum[lid] += s_sum[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        float sum_exp = s_sum[0u];
+        float prob = (sum_exp > 0.0) ? (1.0 / sum_exp) : 0.0;
+        out_buf[pc.tok_buf_off + pc.step + 1u] = best_tok;
+        out_buf[pc.out_ids_off + pc.step] = best_tok;
+        out_buf[pc.out_probs_off + pc.step] = floatBitsToUint(prob);
+    }
+}

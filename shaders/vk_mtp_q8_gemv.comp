@@ -1,0 +1,139 @@
+#version 450
+
+// Adreno-safe Q8_G32 SoA GEMV for Gemma 4 MTP drafter (no subgroup ops, <= 64 threads, full f32).
+// IS_WIDE == 0: 8 rows/WG x 8 lanes/row (for cols <= 512, shares x in LDS across 8 rows).
+// IS_WIDE == 1: 2 rows/WG x 64 lanes (half-group = 16 elems/lane, for cols > 512).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint IS_WIDE = 0u;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off; // 16B aligned (multiple of 4)
+    uint sc_word_off; // 4B aligned
+    uint x_vec4_off;
+    uint y_f32_off;
+} pc;
+
+shared vec4 s_x[128];
+shared float s_red[2][64];
+shared float s_part[2][8]; // separate array: writing partial sums into s_red would race with other threads reading it
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1u);
+    uint word = slab4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint n_groups = pc.cols >> 5u;
+    uint qs_u4_off = pc.qs_word_off >> 2u;
+
+    if (IS_WIDE == 0u) {
+        uint x_v4_cnt = pc.cols >> 2u;
+        for (uint i = lid; i < x_v4_cnt; i += 64u) {
+            s_x[i] = x_vec[pc.x_vec4_off + i];
+        }
+        barrier();
+
+        uint r_local = lid >> 3u;
+        uint lane = lid & 7u;
+        uint r = gl_WorkGroupID.x * 8u + r_local;
+
+        float acc = 0.0;
+        if (r < pc.rows) {
+            uint row_u4 = qs_u4_off + r * (n_groups << 1u);
+            uint row_sc = r * n_groups;
+            for (uint g = lane; g < n_groups; g += 8u) {
+                float sc = read_scale(row_sc + g);
+                uvec4 w0 = slab4[row_u4 + (g << 1u)];
+                uvec4 w1 = slab4[row_u4 + (g << 1u) + 1u];
+                uint xb = g << 3u;
+                float d0 = (dot(unpackSnorm4x8(w0.x), s_x[xb + 0u])
+                          + dot(unpackSnorm4x8(w0.y), s_x[xb + 1u]))
+                         + (dot(unpackSnorm4x8(w0.z), s_x[xb + 2u])
+                          + dot(unpackSnorm4x8(w0.w), s_x[xb + 3u]));
+                float d1 = (dot(unpackSnorm4x8(w1.x), s_x[xb + 4u])
+                          + dot(unpackSnorm4x8(w1.y), s_x[xb + 5u]))
+                         + (dot(unpackSnorm4x8(w1.z), s_x[xb + 6u])
+                          + dot(unpackSnorm4x8(w1.w), s_x[xb + 7u]));
+                acc = fma(d0 + d1, sc, acc);
+            }
+        }
+
+        s_red[0][lid] = acc;
+        barrier();
+
+        if (lid < 8u) {
+            uint out_r = gl_WorkGroupID.x * 8u + lid;
+            if (out_r < pc.rows) {
+                uint b = lid << 3u;
+                float s = ((s_red[0][b + 0u] + s_red[0][b + 1u]) + (s_red[0][b + 2u] + s_red[0][b + 3u]))
+                        + ((s_red[0][b + 4u] + s_red[0][b + 5u]) + (s_red[0][b + 6u] + s_red[0][b + 7u]));
+                y_out[pc.y_f32_off + out_r] = s * 127.0;
+            }
+        }
+    } else {
+        uint r0 = gl_WorkGroupID.x * 2u;
+        if (r0 >= pc.rows) return;
+        uint r1 = min(r0 + 1u, pc.rows - 1u);
+        uint n_half = n_groups << 1u;
+        uint row0_u4 = qs_u4_off + r0 * n_half;
+        uint row1_u4 = qs_u4_off + r1 * n_half;
+        uint sc0_base = r0 * n_groups;
+        uint sc1_base = r1 * n_groups;
+
+        float a0 = 0.0;
+        float a1 = 0.0;
+        for (uint hg = lid; hg < n_half; hg += 64u) {
+            uint g = hg >> 1u;
+            uint xb = pc.x_vec4_off + (hg << 2u);
+            vec4 x0 = x_vec[xb + 0u];
+            vec4 x1 = x_vec[xb + 1u];
+            vec4 x2 = x_vec[xb + 2u];
+            vec4 x3 = x_vec[xb + 3u];
+
+            float sc0 = read_scale(sc0_base + g);
+            uvec4 w0 = slab4[row0_u4 + hg];
+            float d0 = (dot(unpackSnorm4x8(w0.x), x0) + dot(unpackSnorm4x8(w0.y), x1))
+                     + (dot(unpackSnorm4x8(w0.z), x2) + dot(unpackSnorm4x8(w0.w), x3));
+            a0 = fma(d0, sc0, a0);
+
+            float sc1 = read_scale(sc1_base + g);
+            uvec4 w1 = slab4[row1_u4 + hg];
+            float d1 = (dot(unpackSnorm4x8(w1.x), x0) + dot(unpackSnorm4x8(w1.y), x1))
+                     + (dot(unpackSnorm4x8(w1.z), x2) + dot(unpackSnorm4x8(w1.w), x3));
+            a1 = fma(d1, sc1, a1);
+        }
+
+        s_red[0][lid] = a0;
+        s_red[1][lid] = a1;
+        barrier();
+
+        if (lid < 8u) {
+            uint b = lid << 3u;
+            s_part[0][lid] = ((s_red[0][b + 0u] + s_red[0][b + 1u]) + (s_red[0][b + 2u] + s_red[0][b + 3u]))
+                          + ((s_red[0][b + 4u] + s_red[0][b + 5u]) + (s_red[0][b + 6u] + s_red[0][b + 7u]));
+            s_part[1][lid] = ((s_red[1][b + 0u] + s_red[1][b + 1u]) + (s_red[1][b + 2u] + s_red[1][b + 3u]))
+                          + ((s_red[1][b + 4u] + s_red[1][b + 5u]) + (s_red[1][b + 6u] + s_red[1][b + 7u]));
+        }
+        barrier();
+
+        if (lid == 0u) {
+            float t0 = ((s_part[0][0u] + s_part[0][1u]) + (s_part[0][2u] + s_part[0][3u]))
+                     + ((s_part[0][4u] + s_part[0][5u]) + (s_part[0][6u] + s_part[0][7u]));
+            y_out[pc.y_f32_off + r0] = t0 * 127.0;
+            if (r0 + 1u < pc.rows) {
+                float t1 = ((s_part[1][0u] + s_part[1][1u]) + (s_part[1][2u] + s_part[1][3u]))
+                         + ((s_part[1][4u] + s_part[1][5u]) + (s_part[1][6u] + s_part[1][7u]));
+                y_out[pc.y_f32_off + r0 + 1u] = t1 * 127.0;
+            }
+        }
+    }
+}

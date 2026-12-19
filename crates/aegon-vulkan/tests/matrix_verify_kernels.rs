@@ -410,7 +410,14 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         vk.free_buffer(y_buf);
     }
 
-    // 2. Test ALL Q3_G32 and Q4_G32 candidates across real dense-model widths + odd rows + B=1..5
+    // 1. Ensure lazy B=5..8 dp4a pipelines are NOT compiled after startup or B<=4 dispatches.
+    assert_eq!(
+        vk.dp4a_b8_compiled_count(),
+        0,
+        "B=5..8 dp4a pipelines must stay uncompiled when only B<=4 has been dispatched"
+    );
+
+    // 2. Test ALL Q3_G32 and Q4_G32 candidates across real dense-model widths + odd rows + B=1..8
     let mut cands = Vec::new();
     for &k in VerifyKernel::ALL {
         match vk.build_verify_candidate(k, false) {
@@ -440,7 +447,7 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         slab_bytes.resize(aligned, 0);
         let slab = vk.upload_device_buffer(&slab_bytes).unwrap();
 
-        let max_b = 5usize; // includes B=5 dynamic T_SPEC=0 fallback!
+        let max_b = 8usize; // covers B=1..4 + specialized B=5..8 dp4a verify pipelines!
         let x_data: Vec<f32> = (0..max_b * cols).map(|_| rng.f32(1.2)).collect();
         let ple_data: Vec<f32> = (0..max_b * rows).map(|_| rng.f32(1.0)).collect();
         let x_buf = vk.alloc_buffer(x_data.len() * 4, true).unwrap();
@@ -598,6 +605,14 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         vk.free_buffer(slab);
         vk.free_buffer(x_buf);
         vk.free_buffer(y_buf);
+    }
+
+    if vk.has_dp4a {
+        assert_eq!(
+            vk.dp4a_b8_compiled_count(),
+            16,
+            "expected all 16 lazy B=5..8 dp4a pipelines (Q4/Q3 x plain/GLU x B=5..8) to be compiled"
+        );
     }
 
     for c in cands {

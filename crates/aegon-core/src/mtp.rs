@@ -454,7 +454,10 @@ impl NgramDrafter {
     /// - Skips drafting completely during consecutive-miss cooldown (zero overhead on open-ended prose!).
     /// - Requires `n >= 3` by default so generic English bigrams ("of the", ", and") don't trigger wasted verifies;
     ///   unlocks `n = 2` only when rolling acceptance is already high (`>= 60%`).
-    /// - Scales draft length dynamically (`max_draft` / `2` / `1`) from rolling integer EWMA acceptance.
+    /// - Scales draft length dynamically from rolling integer EWMA acceptance.
+    /// - Lengths above 3 are gated behind proven high recent acceptance (`>= 65%` for up to 5,
+    ///   `>= 75%` for up to `max_draft`) and require an `n >= 3` match so a noisy short match never
+    ///   pays for an expensive long verification batch. When `max_draft <= 3`, behavior is unchanged.
     pub fn draft_adaptive(&self, out: &mut Vec<u32>) {
         out.clear();
         if self.cooldown_remaining > 0 {
@@ -465,8 +468,18 @@ impl NgramDrafter {
         } else {
             3
         };
-        let eff_max = if self.ewma_accept_x1000 >= 450 {
+        let eff_max = if self.max_draft > 3
+            && self.ewma_accept_x1000 >= 750
+            && self.total_accepted >= 6
+        {
             self.max_draft
+        } else if self.max_draft > 3
+            && self.ewma_accept_x1000 >= 650
+            && self.total_accepted >= 3
+        {
+            self.max_draft.min(5)
+        } else if self.ewma_accept_x1000 >= 450 {
+            self.max_draft.min(3)
         } else if self.ewma_accept_x1000 >= 250 {
             self.max_draft.min(2)
         } else {
@@ -488,6 +501,8 @@ impl NgramDrafter {
             if n < min_n || len <= n {
                 continue;
             }
+            // Bigram matches never justify >3 speculative tokens.
+            let eff_limit = if n == 2 { limit.min(3) } else { limit };
             let needle = &self.history[len - n..len];
             let max_i = len - n;
             let mut i = max_i;
@@ -495,7 +510,7 @@ impl NgramDrafter {
                 i -= 1;
                 if &self.history[i..i + n] == needle {
                     let cont_start = i + n;
-                    let avail = (len - cont_start).min(limit);
+                    let avail = (len - cont_start).min(eff_limit);
                     if avail > 0 {
                         out.extend_from_slice(&self.history[cont_start..cont_start + avail]);
                         return;
@@ -905,5 +920,51 @@ mod tests {
                 "local Qwen4 .aegon has no native MTP head"
             );
         }
+    }
+
+    #[test]
+    fn ngram_adaptive_gates_long_drafts_above_3() {
+        // History with a 4-gram match followed by 10 continuation tokens.
+        let hist: Vec<u32> = vec![
+            10, 11, 12, 13, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 99, 10, 11, 12, 13,
+        ];
+        let mut d = NgramDrafter::new(7);
+        d.extend_tokens(&hist);
+        let mut out = Vec::new();
+
+        // Initially (ewma=500, total_accepted=0): never jump straight to 7; cap at 3.
+        d.draft_adaptive(&mut out);
+        assert_eq!(out, vec![20, 21, 22]);
+
+        // After 1st grounded 3/3 hit (ewma=750, total_accepted=3): ramp to 5.
+        d.record_verify_outcome(3, 3);
+        d.draft_adaptive(&mut out);
+        assert_eq!(out, vec![20, 21, 22, 23, 24]);
+
+        // After 2nd grounded 5/5 hit (ewma=875, total_accepted=8): unlock full 7.
+        d.record_verify_outcome(5, 5);
+        d.draft_adaptive(&mut out);
+        assert_eq!(out, vec![20, 21, 22, 23, 24, 25, 26]);
+
+        // Bigram-only match must remain capped at 3 even at high acceptance.
+        let mut d_bi = NgramDrafter::new(7);
+        d_bi.extend_tokens(&[100, 101, 200, 201, 202, 203, 204, 205, 206, 999, 100, 101]);
+        d_bi.record_verify_outcome(3, 3);
+        d_bi.record_verify_outcome(5, 5);
+        d_bi.draft_adaptive(&mut out);
+        assert_eq!(out, vec![200, 201, 202]);
+
+        // One miss on a long draft immediately drops back to <= 3.
+        d.record_verify_outcome(7, 1);
+        d.draft_adaptive(&mut out);
+        assert_eq!(out, vec![20, 21, 22]);
+
+        // Default max_draft=3 stays capped at 3 regardless of high acceptance.
+        let mut d3 = NgramDrafter::new(3);
+        d3.extend_tokens(&hist);
+        d3.record_verify_outcome(3, 3);
+        d3.record_verify_outcome(3, 3);
+        d3.draft_adaptive(&mut out);
+        assert_eq!(out, vec![20, 21, 22]);
     }
 }

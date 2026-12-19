@@ -1,11 +1,15 @@
-//! Adaptive speculative draft-length policy (`K in 0..=3`) driven by measured latency and acceptance.
+//! Adaptive speculative draft-length policy (`K in 0..=7`, default cap `3`) driven by measured
+//! latency and acceptance.
 //!
 //! Chooses `K` per step to maximize expected tokens per millisecond from running measurements of
-//! plain (`B=1`), verify (`B=2, 3, 4`), and per-token draft time, combined with recent per-position
+//! plain (`B=1`), verify (`B=2..=8`), and per-token draft time, combined with recent per-position
 //! acceptance and per-step drafter confidence. Never hard-codes hardware timings.
 
-/// Maximum number of drafted tokens supported per verification batch (`B = K + 1 <= 4`).
-pub const MAX_DRAFT_K: usize = 3;
+/// Maximum number of drafted tokens supported per verification batch (`B = K + 1 <= 8`).
+pub const MAX_DRAFT_K: usize = 7;
+
+/// Default maximum draft length for `AdaptiveSpecPolicy::new()` (`B = K + 1 <= 4`).
+pub const DEFAULT_MAX_DRAFT_K: usize = 3;
 
 /// Planned draft action returned before invoking the MTP drafter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,18 +24,20 @@ pub struct DraftPlan {
 /// Pure, deterministic adaptive speculative-length policy.
 #[derive(Debug, Clone)]
 pub struct AdaptiveSpecPolicy {
-    /// EWMA latency in ms for target batch sizes `B = 1, 2, 3, 4` (`index = B - 1 = K`).
-    t_ms: [f64; 4],
-    /// Number of timing observations recorded for each `B = 1..=4`.
-    t_count: [u32; 4],
+    /// Configured upper bound on drafted tokens (`<= MAX_DRAFT_K`, defaults to `DEFAULT_MAX_DRAFT_K`).
+    max_k: usize,
+    /// EWMA latency in ms for target batch sizes `B = 1..=8` (`index = B - 1 = K`).
+    t_ms: [f64; MAX_DRAFT_K + 1],
+    /// Number of timing observations recorded for each `B = 1..=8`.
+    t_count: [u32; MAX_DRAFT_K + 1],
     /// EWMA per-token drafting latency in ms.
     t_draft_ms: f64,
     /// Number of draft timing observations.
     t_draft_count: u32,
-    /// Conditional acceptance probability `P(accept j | accepted 0..j)` for `j in 0..3`.
-    q_acc: [f64; 3],
+    /// Conditional acceptance probability `P(accept j | accepted 0..j)` for `j in 0..7`.
+    q_acc: [f64; MAX_DRAFT_K],
     /// Observations per conditional slot `j`.
-    q_count: [u32; 3],
+    q_count: [u32; MAX_DRAFT_K],
     /// Running calibration between drafter `top1_prob` and actual acceptance.
     ewma_conf_pred: f64,
     ewma_conf_obs: f64,
@@ -39,7 +45,7 @@ pub struct AdaptiveSpecPolicy {
     /// Total decode steps accounted for by this policy.
     step_count: u64,
     /// Last `step_count` at which `B = idx + 1` was measured.
-    last_seen_step: [u64; 4],
+    last_seen_step: [u64; MAX_DRAFT_K + 1],
     /// Consecutive plain steps while settled at `K = 0`.
     plain_streak: u32,
     /// Steps between cheap probes while settled at `K = 0` (`16 -> 32 -> 64`, or `64 -> 128` when clearly unprofitable).
@@ -62,8 +68,12 @@ impl AdaptiveSpecPolicy {
     const GAIN_MARGIN: f64 = 1.015;
     /// Draft timings taken before a slow one counts as evidence that drafting is slow.
     const DRAFT_WARM_SAMPLES: u32 = 3;
+    /// Target timings of a batch size of which only the fastest counts.
+    const TARGET_WARM_SAMPLES: u32 = 2;
+    /// Largest single target timing that counts, relative to the running estimate.
+    const SPIKE_LIMIT: f64 = 1.25;
     /// Modest acceptance guess until real acceptance is observed.
-    const ACC_PRIOR: [f64; 3] = [0.65, 0.70, 0.70];
+    const ACC_PRIOR: [f64; MAX_DRAFT_K] = [0.65, 0.70, 0.70, 0.70, 0.70, 0.70, 0.70];
     /// Weight of the acceptance prior, in observations, so one early miss cannot end drafting.
     const ACC_PRIOR_WEIGHT: f64 = 3.0;
     const INITIAL_PROBE_INTERVAL: u32 = 16;
@@ -72,28 +82,46 @@ impl AdaptiveSpecPolicy {
     const COST_IMPOSSIBLE_PROBE_INTERVAL: u32 = 256;
     const PLAIN_REFRESH_STEPS: u64 = 32;
     const NEIGHBOR_REFRESH_STEPS: u64 = 48;
+    /// Refresh interval for lengths `> 3` already measured to be clearly slower than `best_k`.
+    const FAR_EXTENDED_REFRESH_STEPS: u64 = 512;
+    /// Minimum observations at position `k` before probing an unmeasured `k + 1` above 3.
+    const EXTEND_MIN_SAMPLES: u32 = 4;
+    /// Minimum accepted share `P(accept all k)` needed to justify probing an unmeasured `k + 1` above 3.
+    const EXTEND_MIN_ACCEPT_SHARE: f64 = 0.25;
 
     pub fn new() -> Self {
+        Self::with_max_k(DEFAULT_MAX_DRAFT_K)
+    }
+
+    /// Construct a policy allowing up to `max_k` drafted tokens (clamped to `0..=MAX_DRAFT_K`).
+    pub fn with_max_k(max_k: usize) -> Self {
         Self {
-            t_ms: [0.0; 4],
-            t_count: [0; 4],
+            max_k: max_k.min(MAX_DRAFT_K),
+            t_ms: [0.0; MAX_DRAFT_K + 1],
+            t_count: [0; MAX_DRAFT_K + 1],
             t_draft_ms: 0.0,
             t_draft_count: 0,
             q_acc: Self::ACC_PRIOR,
-            q_count: [0; 3],
+            q_count: [0; MAX_DRAFT_K],
             ewma_conf_pred: 0.70,
             ewma_conf_obs: 0.70,
             conf_samples: 0,
             step_count: 0,
-            last_seen_step: [0; 4],
+            last_seen_step: [0; MAX_DRAFT_K + 1],
             plain_streak: 0,
             probe_interval: Self::INITIAL_PROBE_INTERVAL,
             settled_plain_ms: 0.0,
         }
     }
 
+    /// Configured upper bound on drafted tokens.
+    #[inline]
+    pub fn max_k(&self) -> usize {
+        self.max_k
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::new();
+        *self = Self::with_max_k(self.max_k);
     }
 
     /// Start an unrelated conversation on the same model and device.
@@ -122,16 +150,19 @@ impl AdaptiveSpecPolicy {
         self.t_draft_ms
     }
 
-    /// Unconditional acceptance probabilities `[P1, P2, P3]` derived from conditional `q_acc`.
+    /// Unconditional acceptance probabilities `[P1..P7]` derived from conditional `q_acc`.
     #[inline]
-    pub fn unconditional_probs(&self) -> [f64; 3] {
-        let p1 = self.q_acc[0];
-        let p2 = p1 * self.q_acc[1];
-        let p3 = p2 * self.q_acc[2];
-        [p1, p2, p3]
+    pub fn unconditional_probs(&self) -> [f64; MAX_DRAFT_K] {
+        let mut p = [0.0f64; MAX_DRAFT_K];
+        let mut acc = 1.0;
+        for j in 0..MAX_DRAFT_K {
+            acc *= self.q_acc[j];
+            p[j] = acc;
+        }
+        p
     }
 
-    /// Expected tokens per ms for `k in 0..=3` given current timing & acceptance estimates.
+    /// Expected tokens per ms for `k in 0..=7` given current timing & acceptance estimates.
     pub fn expected_rate(&self, k: usize) -> f64 {
         let k = k.min(MAX_DRAFT_K);
         let t_target = self.t_ms[k];
@@ -150,18 +181,46 @@ impl AdaptiveSpecPolicy {
         e_tok / cost.max(1e-4)
     }
 
+    /// True when probing an unmeasured `best_k + 1` (for `best_k >= 3`) is plausibly worthwhile
+    /// based on observed acceptance at position `best_k` and flat-verify optimistic cost.
+    fn should_try_longer(&self, best_k: usize, best_rate: f64) -> bool {
+        if best_k == 0 || best_k >= self.max_k {
+            return false;
+        }
+        let pos = best_k - 1;
+        if self.q_count[pos] < Self::EXTEND_MIN_SAMPLES {
+            return false;
+        }
+        let p = self.unconditional_probs();
+        let p_k = p[pos];
+        if p_k < Self::EXTEND_MIN_ACCEPT_SHARE {
+            return false;
+        }
+        let mut e_best = 1.0;
+        for &pj in &p[..best_k] {
+            e_best += pj;
+        }
+        let dp = p_k * self.q_acc[pos];
+        let c_opt = self.t_ms[best_k] + ((best_k + 1) as f64) * self.t_draft_ms;
+        let opt_rate = (e_best + dp) / c_opt.max(1e-4);
+        opt_rate > best_rate * Self::GAIN_MARGIN
+    }
+
     /// Choose how many tokens (`0..=max_k`) to draft on the upcoming step.
     pub fn choose_draft_k(&mut self, max_k: usize) -> DraftPlan {
-        let cap = max_k.min(MAX_DRAFT_K);
+        let cap = max_k.min(self.max_k);
         if cap == 0 {
             return DraftPlan { k: 0, is_probe: false };
         }
 
         // 1. Warmup: measure B=1 (plain), then B=2, B=3, B=4 once each so we never rely on
         //    hard-coded timings and can discover concave verify cost curves.
+        //    Lengths above 3 pay no fixed warmup; they are probed lazily from Step 4 only when
+        //    their predecessor is best and its accepted share makes extending plausibly worthwhile.
         //    Skip warming up K >= 2 when per-token draft time alone already exceeds plain decode
         //    time, because (1+k)/(t_plain + k*t_draft) <= 1/t_plain for every k >= 1.
-        for k in 0..=cap {
+        let warmup_cap = cap.min(DEFAULT_MAX_DRAFT_K);
+        for k in 0..=warmup_cap {
             if self.t_count[k] == 0 {
                 if k >= 2
                     && self.t_count[0] > 0
@@ -262,16 +321,33 @@ impl AdaptiveSpecPolicy {
         if self.step_count.saturating_sub(self.last_seen_step[0]) >= Self::PLAIN_REFRESH_STEPS {
             return DraftPlan { k: 0, is_probe: true };
         }
-        if best_k < cap
-            && self.step_count.saturating_sub(self.last_seen_step[best_k + 1])
-                >= Self::NEIGHBOR_REFRESH_STEPS
-        {
-            return DraftPlan {
-                k: best_k + 1,
-                is_probe: true,
-            };
+        if best_k < cap {
+            let next_k = best_k + 1;
+            if self.t_count[next_k] == 0 {
+                if self.should_try_longer(best_k, best_rate) {
+                    return DraftPlan {
+                        k: next_k,
+                        is_probe: true,
+                    };
+                }
+            } else {
+                let refresh_steps = if next_k > DEFAULT_MAX_DRAFT_K
+                    && self.expected_rate(next_k) < best_rate * 0.90
+                {
+                    Self::FAR_EXTENDED_REFRESH_STEPS
+                } else {
+                    Self::NEIGHBOR_REFRESH_STEPS
+                };
+                if self.step_count.saturating_sub(self.last_seen_step[next_k]) >= refresh_steps {
+                    return DraftPlan {
+                        k: next_k,
+                        is_probe: true,
+                    };
+                }
+            }
         }
         if best_k > 1
+            && self.t_count[best_k - 1] > 0
             && self.step_count.saturating_sub(self.last_seen_step[best_k - 1])
                 >= Self::NEIGHBOR_REFRESH_STEPS
         {
@@ -293,7 +369,7 @@ impl AdaptiveSpecPolicy {
     /// Returns `0` if even `B=2` loses to a plain step on this low-confidence position.
     /// Preserves `confidences.len()` on warmup/probe steps so the target timing is measured.
     pub fn select_verify_k(&self, plan: DraftPlan, confidences: &[f32]) -> usize {
-        let m = confidences.len().min(MAX_DRAFT_K);
+        let m = confidences.len().min(self.max_k);
         if m == 0 {
             return 0;
         }
@@ -348,7 +424,7 @@ impl AdaptiveSpecPolicy {
         self.update_target_time(0, plain_ms);
     }
 
-    /// Record target verify timing for `k in 1..=3` (`B = k + 1`) without updating MTP acceptance
+    /// Record target verify timing for `k in 1..=7` (`B = k + 1`) without updating MTP acceptance
     /// (used for N-gram verify rounds so verify timings stay fresh).
     pub fn record_verify_time_only(&mut self, k: usize, verify_ms: f64) {
         let k = k.clamp(1, MAX_DRAFT_K);
@@ -360,7 +436,7 @@ impl AdaptiveSpecPolicy {
     ///
     /// - `drafted_for_timing`: number of tokens drafted by `MtpDrafter::draft` (for `t_draft_ms`).
     /// - `draft_ms`: elapsed drafting time in ms.
-    /// - `verified_k`: number of drafts actually verified (`1..=3`, `B = verified_k + 1`).
+    /// - `verified_k`: number of drafts actually verified (`1..=7`, `B = verified_k + 1`).
     /// - `verify_ms`: elapsed target verify+commit time in ms.
     /// - `accepted`: number of drafts accepted (`0..=verified_k`).
     /// - `confidences`: per-token confidences returned by the drafter for the verified drafts.
@@ -420,11 +496,18 @@ impl AdaptiveSpecPolicy {
         }
         let ms = ms.max(1e-4);
         self.last_seen_step[idx] = self.step_count;
-        if self.t_count[idx] == 0 {
-            self.t_ms[idx] = ms;
-        } else {
-            self.t_ms[idx] = (1.0 - Self::TIME_ALPHA) * self.t_ms[idx] + Self::TIME_ALPHA * ms;
-        }
+        let est = self.t_ms[idx];
+        self.t_ms[idx] = match self.t_count[idx] {
+            0 => ms,
+            // The first runs of a batch size can include one-time setup, so keep the fastest.
+            n if n < Self::TARGET_WARM_SAMPLES => est.min(ms),
+            // One stalled step (200 ms instead of 80 on a phone short of memory) must not rule a
+            // length out for the rest of the answer. A lasting slowdown still gets through.
+            _ => {
+                let ms = ms.min(est * Self::SPIKE_LIMIT);
+                (1.0 - Self::TIME_ALPHA) * est + Self::TIME_ALPHA * ms
+            }
+        };
         self.t_count[idx] = self.t_count[idx].saturating_add(1);
     }
 
@@ -717,5 +800,330 @@ mod tests {
         // Probe step -> never trim away the probed K.
         let probe = DraftPlan { k: 3, is_probe: true };
         assert_eq!(pol.select_verify_k(probe, &[0.05, 0.05, 0.05]), 3);
+    }
+
+    struct SimResult {
+        counts: [usize; MAX_DRAFT_K + 1],
+        steady_counts: [usize; MAX_DRAFT_K + 1],
+        total_toks: usize,
+        total_ms: f64,
+        steady_toks: usize,
+        steady_ms: f64,
+    }
+
+    fn simulate_k8(
+        policy: &mut AdaptiveSpecPolicy,
+        max_k_arg: usize,
+        table_ms: [f64; MAX_DRAFT_K + 1],
+        draft_ms_per_tok: f64,
+        q_true: [f64; MAX_DRAFT_K],
+        informative_conf: bool,
+        steps: usize,
+        seed: u64,
+    ) -> SimResult {
+        let mut rng = Rng::new(seed);
+        let mut counts = [0usize; MAX_DRAFT_K + 1];
+        let mut steady_counts = [0usize; MAX_DRAFT_K + 1];
+        let mut total_toks = 0usize;
+        let mut total_ms = 0.0f64;
+        let mut steady_toks = 0usize;
+        let mut steady_ms = 0.0f64;
+        let half = steps / 2;
+
+        for step in 0..steps {
+            // Draw MAX_DRAFT_K uniforms per step so different policies/fixed-K share identical draws.
+            let mut draws = [0.0f64; MAX_DRAFT_K];
+            for d in &mut draws {
+                *d = rng.next_f64();
+            }
+            let plan = policy.choose_draft_k(max_k_arg);
+            if plan.k == 0 {
+                policy.record_plain(table_ms[0]);
+                counts[0] += 1;
+                total_toks += 1;
+                total_ms += table_ms[0];
+                if step >= half {
+                    steady_counts[0] += 1;
+                    steady_toks += 1;
+                    steady_ms += table_ms[0];
+                }
+                continue;
+            }
+            let mut confs = Vec::with_capacity(plan.k);
+            let mut accepted = 0usize;
+            let mut still_ok = true;
+            for j in 0..plan.k {
+                let pass = draws[j] < q_true[j];
+                let c = if informative_conf {
+                    if pass {
+                        (q_true[j] + 0.15).min(0.95)
+                    } else {
+                        (q_true[j] - 0.15).max(0.15)
+                    }
+                } else {
+                    q_true[j]
+                };
+                confs.push(c as f32);
+                if still_ok && pass {
+                    accepted += 1;
+                } else {
+                    still_ok = false;
+                }
+            }
+            let vk = policy.select_verify_k(plan, &confs);
+            let d_ms = (plan.k as f64) * draft_ms_per_tok;
+            if vk == 0 {
+                policy.record_draft_then_plain(plan.k, d_ms, table_ms[0]);
+                counts[0] += 1;
+                total_toks += 1;
+                total_ms += d_ms + table_ms[0];
+                if step >= half {
+                    steady_counts[0] += 1;
+                    steady_toks += 1;
+                    steady_ms += d_ms + table_ms[0];
+                }
+            } else {
+                let acc_v = accepted.min(vk);
+                policy.record_mtp_verify(
+                    plan.k,
+                    d_ms,
+                    vk,
+                    table_ms[vk],
+                    acc_v,
+                    &confs[..vk],
+                    false,
+                );
+                counts[vk] += 1;
+                let emitted = 1 + acc_v;
+                let step_ms = d_ms + table_ms[vk];
+                total_toks += emitted;
+                total_ms += step_ms;
+                if step >= half {
+                    steady_counts[vk] += 1;
+                    steady_toks += emitted;
+                    steady_ms += step_ms;
+                }
+            }
+        }
+        SimResult {
+            counts,
+            steady_counts,
+            total_toks,
+            total_ms,
+            steady_toks,
+            steady_ms,
+        }
+    }
+
+    fn best_fixed_rate(
+        table_ms: [f64; MAX_DRAFT_K + 1],
+        draft_ms_per_tok: f64,
+        q_true: [f64; MAX_DRAFT_K],
+    ) -> (usize, f64) {
+        let mut best_k = 0usize;
+        let mut best_r = 1.0 / table_ms[0];
+        let mut p_joint = 1.0f64;
+        let mut e_tok = 1.0f64;
+        for k in 1..=MAX_DRAFT_K {
+            p_joint *= q_true[k - 1];
+            e_tok += p_joint;
+            let r = e_tok / (table_ms[k] + (k as f64) * draft_ms_per_tok);
+            if r > best_r {
+                best_r = r;
+                best_k = k;
+            }
+        }
+        (best_k, best_r)
+    }
+
+    #[test]
+    fn default_max_k_stays_three_even_when_caller_passes_seven() {
+        let mut pol = AdaptiveSpecPolicy::new();
+        assert_eq!(pol.max_k(), DEFAULT_MAX_DRAFT_K);
+        let flat = [20.0, 21.0, 22.0, 23.0, 24.0, 25.0, 26.0, 27.0];
+        let res = simulate_k8(&mut pol, 7, flat, 0.5, [0.90; 7], true, 240, 701);
+        assert_eq!(res.counts[4..].iter().sum::<usize>(), 0, "default policy must never exceed K=3: {:?}", res.counts);
+        assert!(res.steady_counts[3] > res.steady_counts[2], "expected K=3 to dominate: {:?}", res.steady_counts);
+    }
+
+    #[test]
+    fn no_fixed_warmup_above_three_when_acceptance_too_low() {
+        // Low acceptance where K=3 barely wins over K=2 on flat cost, but P(accept all 3) = 0.5^3 = 0.125
+        // is far too low to justify probing K=4..7.
+        let mut pol = AdaptiveSpecPolicy::with_max_k(7);
+        let flat = [20.0, 20.5, 21.0, 21.5, 22.0, 22.5, 23.0, 23.5];
+        let res = simulate_k8(&mut pol, 7, flat, 0.4, [0.50; 7], false, 200, 702);
+        assert_eq!(
+            res.counts[4..].iter().sum::<usize>(),
+            0,
+            "should not pay fixed warmup for K>3 when acceptance share is low: {:?}",
+            res.counts
+        );
+    }
+
+    fn simulate_fixed_k(
+        k: usize,
+        table_ms: [f64; MAX_DRAFT_K + 1],
+        draft_ms_per_tok: f64,
+        q_true: [f64; MAX_DRAFT_K],
+        steps: usize,
+        seed: u64,
+    ) -> (f64, f64) {
+        let mut rng = Rng::new(seed);
+        let half = steps / 2;
+        let mut total_toks = 0usize;
+        let mut total_ms = 0.0f64;
+        let mut steady_toks = 0usize;
+        let mut steady_ms = 0.0f64;
+        for step in 0..steps {
+            let mut draws = [0.0f64; MAX_DRAFT_K];
+            for d in &mut draws {
+                *d = rng.next_f64();
+            }
+            let mut accepted = 0usize;
+            for j in 0..k {
+                if draws[j] < q_true[j] {
+                    accepted += 1;
+                } else {
+                    break;
+                }
+            }
+            let emitted = 1 + accepted;
+            let step_ms = table_ms[k] + (k as f64) * draft_ms_per_tok;
+            total_toks += emitted;
+            total_ms += step_ms;
+            if step >= half {
+                steady_toks += emitted;
+                steady_ms += step_ms;
+            }
+        }
+        ((total_toks as f64) / total_ms, (steady_toks as f64) / steady_ms)
+    }
+
+    #[test]
+    fn steep_verify_cost_above_4_settles_at_3_or_less_within_2pct() {
+        // Case A: B=5..8 jumps sharply above B=4, so K=3 is the true optimum.
+        // Test with uninformative confidences so the <2% bound cannot hide behind confidence trimming.
+        let steep_k3 = [20.0, 22.0, 24.0, 26.0, 56.0, 90.0, 125.0, 160.0];
+        let q_a = [0.85; 7];
+        let draft_a = 0.5;
+        let (opt_k_a, _) = best_fixed_rate(steep_k3, draft_a, q_a);
+        assert_eq!(opt_k_a, 3);
+        let (fixed_all_a, fixed_steady_a) = simulate_fixed_k(opt_k_a, steep_k3, draft_a, q_a, 600, 801);
+
+        let mut pol_a = AdaptiveSpecPolicy::with_max_k(7);
+        let res_a = simulate_k8(&mut pol_a, 7, steep_k3, draft_a, q_a, false, 600, 801);
+        let steady_total_a: usize = res_a.steady_counts.iter().sum();
+        let steady_le3_a: usize = res_a.steady_counts[..=3].iter().sum();
+        assert!(
+            steady_le3_a * 100 >= steady_total_a * 98,
+            "expected policy to settle at K<=3 on steep curve A, got steady={:?} all={:?}",
+            res_a.steady_counts,
+            res_a.counts
+        );
+        assert_eq!(
+            res_a.counts[5..].iter().sum::<usize>(),
+            0,
+            "must never probe K>=5 once K=4 fails: {:?}",
+            res_a.counts
+        );
+        let pol_rate_a = (res_a.total_toks as f64) / res_a.total_ms;
+        let steady_rate_a = (res_a.steady_toks as f64) / res_a.steady_ms;
+        assert!(
+            pol_rate_a >= fixed_all_a * 0.98,
+            "full-run rate {pol_rate_a:.5} lost >2% vs best fixed K={opt_k_a} ({fixed_all_a:.5}); counts={:?}",
+            res_a.counts
+        );
+        assert!(
+            steady_rate_a >= fixed_steady_a * 0.98,
+            "steady-state rate {steady_rate_a:.5} lost >2% vs best fixed K={opt_k_a} ({fixed_steady_a:.5}); steady={:?}",
+            res_a.steady_counts
+        );
+
+        // Case B: real Hexagon E4B curve up to B=4 with steep growth above 4, where K=2 is best.
+        // Must never even probe K=4..7 because K=3 is not the winner!
+        let steep_k2 = [69.0, 95.0, 116.0, 150.0, 240.0, 340.0, 440.0, 540.0];
+        let q_b = [0.739, 0.747, 0.792, 0.75, 0.75, 0.75, 0.75];
+        let draft_b = 0.7;
+        let (opt_k_b, _) = best_fixed_rate(steep_k2, draft_b, q_b);
+        assert_eq!(opt_k_b, 2);
+        let (fixed_all_b, fixed_steady_b) = simulate_fixed_k(opt_k_b, steep_k2, draft_b, q_b, 600, 802);
+
+        let mut pol_b = AdaptiveSpecPolicy::with_max_k(7);
+        let res_b = simulate_k8(&mut pol_b, 7, steep_k2, draft_b, q_b, true, 600, 802);
+        assert_eq!(
+            res_b.counts[4..].iter().sum::<usize>(),
+            0,
+            "must never probe K>=4 when K=2 is best: {:?}",
+            res_b.counts
+        );
+        let pol_rate_b = (res_b.total_toks as f64) / res_b.total_ms;
+        let steady_rate_b = (res_b.steady_toks as f64) / res_b.steady_ms;
+        assert!(
+            pol_rate_b >= fixed_all_b * 0.98,
+            "full-run rate {pol_rate_b:.5} lost >2% vs best fixed K={opt_k_b} ({fixed_all_b:.5}); counts={:?}",
+            res_b.counts
+        );
+        assert!(
+            steady_rate_b >= fixed_steady_b * 0.98,
+            "steady-state rate {steady_rate_b:.5} lost >2% vs best fixed K={opt_k_b} ({fixed_steady_b:.5}); steady={:?}",
+            res_b.steady_counts
+        );
+    }
+
+    #[test]
+    fn nearly_flat_cost_high_acceptance_reaches_5_or_more() {
+        // Nearly flat verify curve with cheap GPU drafting and high acceptance -> optimal K >= 5.
+        let flat = [20.0, 20.8, 21.6, 22.3, 23.0, 23.6, 24.2, 24.8];
+        let q_high = [0.88; 7];
+        let draft_ms = 0.4;
+        let (opt_k, _) = best_fixed_rate(flat, draft_ms, q_high);
+        assert!(opt_k >= 5, "test fixture should have optimal K>=5, got {opt_k}");
+        let (_, fixed_k3_steady) = simulate_fixed_k(3, flat, draft_ms, q_high, 400, 901);
+        let (_, fixed_opt_steady) = simulate_fixed_k(opt_k, flat, draft_ms, q_high, 400, 901);
+
+        let mut pol = AdaptiveSpecPolicy::with_max_k(7);
+        let res = simulate_k8(&mut pol, 7, flat, draft_ms, q_high, true, 400, 901);
+        let steady_total: usize = res.steady_counts.iter().sum();
+        let steady_ge5: usize = res.steady_counts[5..].iter().sum();
+        assert!(
+            steady_ge5 * 100 >= steady_total * 70,
+            "expected K>=5 to dominate steady state on nearly-flat high-acceptance curve, got steady={:?} all={:?} (rates: {:?})",
+            res.steady_counts,
+            res.counts,
+            (0..=MAX_DRAFT_K).map(|k| pol.expected_rate(k)).collect::<Vec<_>>()
+        );
+        let steady_rate = (res.steady_toks as f64) / res.steady_ms;
+        assert!(
+            steady_rate > fixed_k3_steady,
+            "expected K>=5 steady rate {steady_rate:.5} to beat fixed K=3 ({fixed_k3_steady:.5})"
+        );
+        assert!(
+            steady_rate >= fixed_opt_steady * 0.96,
+            "expected steady rate {steady_rate:.5} close to fixed opt K={opt_k} ({fixed_opt_steady:.5}); steady={:?}",
+            res.steady_counts
+        );
+    }
+
+    /// Timings from Qwen3.5-4B on an S24 Ultra: three stalls must not end 3-token drafts.
+    #[test]
+    fn isolated_stalls_do_not_shorten_drafts_but_lasting_slowdown_counts() {
+        let run = |stall: bool| {
+            let mut p = AdaptiveSpecPolicy::new();
+            let cost = [54.0, 72.0, 80.0, 86.0];
+            let mut ks = Vec::new();
+            for i in 0..40 {
+                let k = p.choose_draft_k(3).k;
+                let ms = if stall && matches!(i, 8 | 11 | 14) { 230.0 } else { cost[k] };
+                if k == 0 { p.record_plain(ms) } else { p.record_mtp_verify(k, 4.0 * k as f64, k, ms, k, &[0.9; 3][..k], false) }
+                ks.push(k);
+            }
+            (p, ks)
+        };
+        let (mut p, ks) = run(true);
+        assert_eq!(ks[15..], run(false).1[15..], "stalls changed the chosen lengths");
+        assert!(ks[15..].iter().filter(|&&k| k == 3).count() >= 20, "{ks:?}");
+        for _ in 0..20 { p.record_verify_time_only(3, 172.0); }
+        assert!(p.target_ms(3) > 160.0, "lasting slowdown ignored: {}", p.target_ms(3));
     }
 }
