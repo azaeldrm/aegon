@@ -5,15 +5,16 @@ import fs from "node:fs";
 
 const page = new URL("../index.html", import.meta.url);
 const { models } = JSON.parse(fs.readFileSync(new URL("benchmarks.json", import.meta.url), "utf8"));
-const MODES = [["hexagon", "Hexagon", "hx"], ["hybrid", "Hybrid", "hy"]];
+const MODES = [["hexagon", "Hexagon", "hx"], ["vulkan", "Vulkan", "vk"], ["hybrid", "Hybrid", "hy"]];
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 
 for (const m of models) {
   if (!m.name || !MODES.some(([mode]) => m[mode])) throw new Error(`A model needs a name and at least one mode: ${JSON.stringify(m)}`);
-  for (const v of [m.size, ...MODES.flatMap(([mode]) => (m[mode] ? ["load", "memory", "reads", "writes"].map((k) => m[mode][k]) : []))])
+  for (const v of [m.size, ...MODES.flatMap(([mode]) => (m[mode] ? ["reads", "writes", ...["load", "memory"].filter((k) => k in m[mode])].map((k) => m[mode][k]) : []))])
     if (!/^\d+(\.\d+)?$/.test(v ?? "")) throw new Error(`${m.name}: every value must be a number in quotes, got ${JSON.stringify(v)}`);
 }
 
+const cell = (v, unit) => (v ? `<td>${v} ${unit}</td>` : `<td class="none">–</td>`);
 const modesOf = (m) => MODES.filter(([mode]) => m[mode]);
 const chart = (title, text, key) => {
   const max = models.flatMap((m) => modesOf(m).map(([mode]) => m[mode][key])).reduce((a, b) => (+b > +a ? b : a));
@@ -29,7 +30,7 @@ ${rows.join("\n")}
 };
 const table = models.map((m) => `        <tbody>
           <tr class="grp"><th colspan="5" scope="rowgroup">${esc(m.name)}<span>${m.size} GB</span></th></tr>
-${modesOf(m).map(([mode, label]) => `          <tr><th scope="row">${label}</th><td>${m[mode].load} s</td><td>${m[mode].memory} GB</td><td>${m[mode].reads}</td><td class="w">${m[mode].writes}</td></tr>`).join("\n")}
+${modesOf(m).map(([mode, label]) => `          <tr><th scope="row">${label}</th>${cell(m[mode].load, "s")}${cell(m[mode].memory, "GB")}<td>${m[mode].reads}</td><td class="w">${m[mode].writes}</td></tr>`).join("\n")}
         </tbody>`);
 
 const START = "<!-- benchmarks: written by tools/benchmarks.mjs -->", END = "<!-- /benchmarks -->";
@@ -42,7 +43,7 @@ ${chart("Writing speed", "How fast the answer appears, in tok/s. Longer is faste
 ${chart("Reading speed", "How fast it takes in your prompt, in tok/s. Longer is faster. The scale differs from the writing chart.", "reads")}
       </div>
       <table class="tbl full">
-        <caption><strong>The full run</strong>The same speeds, with how long each model takes to load and the most memory it uses.</caption>
+        <caption><strong>All the numbers</strong>The same speeds, with how long each model takes to load and the most memory it uses. A dash means it wasn’t measured.</caption>
         <thead><tr><th scope="col">Mode</th><th scope="col">Load</th><th scope="col">Memory</th><th scope="col">Reads</th><th scope="col">Writes</th></tr></thead>
 ${table.join("\n")}
       </table>

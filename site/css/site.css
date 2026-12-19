@@ -7,7 +7,7 @@
   color-scheme: only dark;
   --bg: #101113; --surface: #1A1C1F; --surface-2: #232629; --line: #2C2F33;
   --text: #F2F1EB; --text-muted: #A3A5A7;
-  --signal: #F4D438; --signal-text: #F4D438; --on-signal: #101113; --mark-sig: #F4D438; --bar-2: #85888B;
+  --signal: #F4D438; --signal-text: #F4D438; --on-signal: #101113; --mark-sig: #F4D438; --bar-2: #F2F1EB; --bar-3: #85888B;
   --plate-web: url("../assets/backdrop/plate-web-dark.svg"); --plate-rel: url("../assets/backdrop/plate-rel-dark.svg");
   --font-ui: "Inter", system-ui, sans-serif; --font-mono: "JetBrains Mono", ui-monospace, monospace;
   --hexp: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
@@ -17,7 +17,7 @@
   color-scheme: only light;
   --bg: #F2F1EB; --surface: #E8E7E0; --surface-2: #DEDDD5; --line: #CFCDC4;
   --text: #101113; --text-muted: #5D5F62;
-  --signal-text: #8A7200; --mark-sig: #8A7200; --bar-2: #3A3C40;
+  --signal-text: #8A7200; --mark-sig: #8A7200; --bar-2: #101113; --bar-3: #85867F;
   --plate-web: url("../assets/backdrop/plate-web-light.svg"); --plate-rel: url("../assets/backdrop/plate-rel-light.svg");
 }
 
@@ -107,7 +107,8 @@ h3 { font: 600 20px/1.3 var(--font-ui); letter-spacing: -.01em; }
 .key span { display: flex; align-items: center; gap: 10px; }
 .key i { flex: none; width: 14px; height: 14px; border-radius: 3px; }
 .key .hx, .chart .hx i { background: var(--signal-text); }
-.key .hy, .chart .hy i { background: var(--bar-2); }
+.key .vk, .chart .vk i { background: var(--bar-2); }
+.key .hy, .chart .hy i { background: var(--bar-3); }
 .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 56px clamp(32px, 5vw, 80px); margin-top: 32px; }
 .chart { min-width: 0; }
 .chart figcaption { min-height: 5.4em; color: var(--text-muted); }

@@ -18,13 +18,13 @@ This copies the APK to `site/downloads/aegon-chat-<version>.apk` and writes the 
 
 ## Add a model to the charts
 
-Add it to `site/tools/benchmarks.json` (sizes and memory in GB, load in seconds, speeds in tok/s; leave out a mode that wasn't measured), then run:
+Add it to `site/tools/benchmarks.json` (sizes and memory in GB, load in seconds, speeds in tok/s; leave out a mode, a load time or a memory figure that wasn't measured), then run:
 
 ```bash
 node site/tools/benchmarks.mjs
 ```
 
-This rewrites the two speed charts and the full table in `index.html`. Only put models in the same file if they were measured under the same conditions, and update the note under the table to match. The opening figures, the speculative decoding table and the profile sizes are edited by hand.
+This rewrites the two speed charts and the full table in `index.html`. Keep the conditions as close as possible, and say in the note under the table where they differ. The opening figures, the speculative decoding table and the profile sizes are edited by hand.
 
 ## Check
 
@@ -47,5 +47,5 @@ The workflow downloads the APK from the release, writes its version, size and SH
 
 ## Content rules
 
-- Every number comes from `BENCHMARKS.md`. The first table is section 2c, the second is section 2.G. They were measured under different conditions, so don't merge them.
+- Every number comes from `BENCHMARKS.md`. The charts and first table are section 2c, except the Vulkan rows for Gemma and Qwen3.5: those are the `q3_m` Vulkan runs in 2.A–2.D, with peak memory from 2b. The speculative decoding table is section 2.G. They were measured under different conditions, so don't merge them.
 - Marks, icons, backdrops and fonts are copied unchanged from the design deck. The marks and icons are also inlined at the top of `index.html`; update both together.
