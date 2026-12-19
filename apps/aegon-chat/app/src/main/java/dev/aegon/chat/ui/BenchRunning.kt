@@ -91,16 +91,20 @@ internal fun BenchRunning(
       topPadding = 14,
       gap = 12,
       footer = {
-        if (cooling != null && !live.stopping) {
-          AegonButton("Skip cooling", actions.onSkipCooling, Modifier.fillMaxWidth().heightIn(min = 48.dp))
+        val canSkip = cooling != null && !live.stopping
+        TwoColumns(if (canSkip) 2 else 1, minWidth = 290.dp) { i ->
+          if (canSkip && i == 0) {
+            AegonButton("Skip cooling", actions.onSkipCooling, Modifier.fillMaxWidth().heightIn(min = 48.dp))
+          } else {
+            AegonButton(
+              if (live.stopping) "Stopping after this step" else "Stop",
+              actions.onStop,
+              Modifier.fillMaxWidth().heightIn(min = 48.dp),
+              icon = R.drawable.ic_stop,
+              enabled = !live.stopping,
+            )
+          }
         }
-        AegonButton(
-          if (live.stopping) "Stopping after this step" else "Stop",
-          actions.onStop,
-          Modifier.fillMaxWidth().heightIn(min = 48.dp),
-          icon = R.drawable.ic_stop,
-          enabled = !live.stopping,
-        )
       },
     ) {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
