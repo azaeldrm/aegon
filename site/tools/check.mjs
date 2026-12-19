@@ -140,7 +140,7 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   const bad = [];
   if (await page.locator(".toggle").isVisible()) bad.push("theme toggle shows but cannot work");
   if (await page.locator(".copy").first().isVisible()) bad.push("copy button shows but cannot work");
-  for (const s of await page.locator("section, h1, h2, h3, .tbl, pre, .card, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
+  for (const s of await page.locator("section, h1, h2, h3, .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
   if (await page.locator("body").evaluate((b) => getComputedStyle(b).backgroundColor) !== DARK) bad.push("not dark");
   await context.close();
   return bad;
