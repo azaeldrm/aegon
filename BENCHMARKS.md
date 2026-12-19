@@ -392,6 +392,34 @@ Drafter runs in detail (accepted / drafted tokens; ms are totals over the answer
 
 ---
 
+### J. Where a `Qwen4-35B-A3B` token's time goes, and two fixes (`feature/wave4-moe-ufs`, 2026-12-19, S24 Ultra)
+
+**J1. Time per decoded token.** Hexagon, drafting off, 36-token prose prompt, screen on, `AEGON_PROFILE=1`. "In memory" comes from `AEGON_MOE_REPLAY=1`: run a token, rewind the state, run it again with all its experts loaded (bit-identical logits).
+
+| ms per token | `Q2_G32` (2439 slots) | `Q2_G64` (2718 slots) |
+| :--- | :---: | :---: |
+| Whole token | `184–195` | `160` |
+| Waiting for experts to load | `53–58` | `31` |
+| Same token, experts in memory | `97` | `102` |
+| of which DSP expert maths / rest of the layers | `23 / 49` | `25 / 50` |
+| Predicting the next experts | `17–19` | `16` |
+
+So faster storage alone cannot pass ~10 tok/s on this phone; the rest is compute.
+
+**J2. Before / after.** Predictions now use an 8-bit copy of the router (20 MB instead of reading 80 MB of `f32` per token), and the n-gram embedding rows are requested from flash when the token starts. `AEGON_MOE_CACHE_MB=2048` in every run so both sides hold the same number of experts, 38.6–42.0 °C, `--temp 0`. Prose = 127 tokens, mean of 2 runs in mirrored order; grounded = 613-token prompt, 1 run.
+
+| | Prose: before | Prose: after | Grounded: before | Grounded: after | Prefill (613): before | Prefill: after |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `Q2_G32` | `5.28` (4.77, 5.79) | **`6.00`** (5.57, 6.42) | `5.21` | **`5.87`** | `10.71` | **`12.41`** |
+| `Q2_G64` | `5.74` (5.93, 5.55) | **`6.20`** (6.20, 6.20) | `5.82` | **`6.25`** | `8.50` | **`11.06`** |
+
+- Text is identical before and after in every pair, and all grounded runs return `ORION-9472`.
+- Prediction fell from 14–21 to 4–7 ms per token. Load waits did not change beyond noise.
+- `AEGON_MOE_PREFETCH_TOP=5` (load only the five likeliest guesses early) gave `6.56` (6.71, 6.40) on G64 and `5.91` (5.79, 6.03) on G32 prose. Not the default: mixed result, two runs each, not tried on the long prompt.
+- Compare only within this table: cache size, heat and screen state differ from section I.
+
+**J3. Not worth building on 12 GB.** A RAM tier for evicted experts: free memory already falls to 1.4–1.8 GiB with the default cache. `O_DIRECT` reads: 1.4 ms per expert against 1.8 ms through `mmap`, but they bypass the file cache, which served about 60% of demand loads on the long prompt. Smaller slabs to fill the DSP address window: no extra slots.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
