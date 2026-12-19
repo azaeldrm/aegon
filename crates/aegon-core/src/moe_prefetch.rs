@@ -33,6 +33,8 @@
 //! 5. **Teardown**: Drop `PrefetchPool` (or call `pool.drain_all()`) BEFORE freeing any backend
 //!    slabs or unmapping source weight files.
 
+use crate::moe_prof;
+use std::time::Instant;
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -146,6 +148,21 @@ pub fn predict_router_topk_with_scores(
         hidden
     };
 
+    top_k_by_score(
+        (0..num_experts).map(|e| dot_f32_chunked(x, &router_weight[e * hidden_size..(e + 1) * hidden_size])),
+        &mut out_experts[..k],
+        out_scores.as_deref_mut(),
+    );
+    k
+}
+
+/// The `out_experts.len()` highest-scoring experts, best first; ties go to the smaller expert ID.
+fn top_k_by_score(
+    scores: impl Iterator<Item = f32>,
+    out_experts: &mut [u32],
+    mut out_scores: Option<&mut [f32]>,
+) {
+    let k = out_experts.len();
     // Maintain a descending-sorted top-K buffer. Fast stack path for k <= 32.
     let mut top_stack = [(u32::MAX, f32::NEG_INFINITY); 32];
     let mut top_heap: Vec<(u32, f32)> = if k > 32 {
@@ -159,9 +176,7 @@ pub fn predict_router_topk_with_scores(
         &mut top_heap[..k]
     };
 
-    for eid in 0..num_experts {
-        let row = &router_weight[eid * hidden_size..(eid + 1) * hidden_size];
-        let score = dot_f32_chunked(x, row);
+    for (eid, score) in scores.enumerate() {
         let last = top[k - 1];
         // Strictly higher score wins; ties break deterministically toward smaller expert ID.
         if score > last.1 || (score == last.1 && (eid as u32) < last.0) {
@@ -187,7 +202,56 @@ pub fn predict_router_topk_with_scores(
             }
         }
     }
-    k
+}
+
+/// A layer's router in 8-bit, for predictions only. The `f32` router of one layer is 2 MB, so reading
+/// it for every layer costs more time than the arithmetic; this is a quarter of the size.
+/// A slightly different guess only changes which experts are loaded early, never the output.
+pub struct RouterI8 {
+    weights: Vec<i8>,
+    scales: Vec<f32>,
+    hidden_size: usize,
+}
+
+impl RouterI8 {
+    /// Quantize `[num_experts, hidden_size]` weights, one scale per expert.
+    pub fn new(router_weight: &[f32], num_experts: usize) -> Self {
+        let hidden_size = router_weight.len() / num_experts.max(1);
+        let mut weights = Vec::with_capacity(num_experts * hidden_size);
+        let mut scales = Vec::with_capacity(num_experts);
+        for row in router_weight.chunks_exact(hidden_size.max(1)).take(num_experts) {
+            let scale = row.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30) / 127.0;
+            weights.extend(row.iter().map(|v| (v / scale).round() as i8));
+            scales.push(scale);
+        }
+        Self { weights, scales, hidden_size }
+    }
+
+    /// Predict the top experts for `hidden`, best first. `scratch` is reused between calls.
+    pub fn predict(
+        &self,
+        hidden: &[f32],
+        out_experts: &mut [u32],
+        out_scores: Option<&mut [f32]>,
+        scratch: &mut Vec<i16>,
+    ) -> usize {
+        assert_eq!(hidden.len(), self.hidden_size);
+        let k = out_experts.len().min(self.scales.len());
+        if k == 0 {
+            return 0;
+        }
+        // Largest range that cannot overflow the 32-bit sum, whatever the weights are.
+        let range = (i32::MAX as f32 / 128.0 / self.hidden_size as f32).min(32767.0).floor();
+        let x_scale = hidden.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30) / range;
+        scratch.clear();
+        scratch.extend(hidden.iter().map(|v| (v / x_scale) as i16));
+        let scores = self.weights.chunks_exact(self.hidden_size).zip(&self.scales).map(|(row, scale)| {
+            let sum: i32 = row.iter().zip(scratch.iter()).map(|(&w, &x)| w as i32 * x as i32).sum();
+            sum as f32 * scale * x_scale
+        });
+        top_k_by_score(scores, &mut out_experts[..k], out_scores);
+        k
+    }
 }
 
 /// Convenience wrapper over [`predict_router_topk_with_scores`] when caller does not need scores
@@ -577,9 +641,13 @@ fn execute_copy(job: &PrefetchJob) -> io::Result<()> {
                 return Ok(());
             }
             let src_ptr = *src_addr as *const u8;
+            let prof = moe_prof::on().then(|| (moe_prof::in_ram(src_ptr, *len), Instant::now()));
             madvise_willneed(src_ptr, *len);
             unsafe {
                 ptr::copy_nonoverlapping(src_ptr, job.dst, *len);
+            }
+            if let Some((ram, t)) = prof {
+                if ram { &moe_prof::PREFETCH_RAM } else { &moe_prof::PREFETCH_FLASH }.add(t);
             }
             Ok(())
         }
@@ -948,6 +1016,33 @@ mod tests {
         });
         scores.truncate(k);
         scores
+    }
+
+    #[test]
+    fn eight_bit_router_predicts_the_same_experts() {
+        let (experts, hs) = (256usize, 2048usize);
+        let mut seed = 1u32;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / (1 << 24) as f32 - 0.5
+        };
+        let router: Vec<f32> = (0..experts * hs).map(|_| rnd()).collect();
+        let small = RouterI8::new(&router, experts);
+        let (mut same, mut scratch, mut scratch_i) = (0, Vec::new(), Vec::new());
+        for t in 0..50 {
+            let mut hidden: Vec<f32> = (0..hs).map(|_| rnd()).collect();
+            hidden[t] = 40.0; // Real hidden states have a few very large values.
+            let (mut a, mut b) = ([0u32; 8], [0u32; 8]);
+            predict_router_topk_with_scores(&hidden, None, 1e-6, &router, experts, &mut a, None, &mut scratch);
+            assert_eq!(small.predict(&hidden, &mut b, None, &mut scratch_i), 8);
+            same += b.iter().filter(|e| a.contains(e)).count();
+        }
+        assert!(same >= 390, "only {same} of 400 predictions agree");
+        // The largest possible sum must not overflow.
+        let ones = RouterI8::new(&vec![-1.0; 4 * hs], 4);
+        let mut score = [0.0f32; 1];
+        ones.predict(&vec![-3.0; hs], &mut [0], Some(&mut score), &mut scratch_i);
+        assert!((score[0] - 3.0 * hs as f32).abs() < 1.0, "{}", score[0]);
     }
 
     #[test]

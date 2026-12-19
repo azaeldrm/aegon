@@ -219,6 +219,31 @@ impl GroupedPlan {
     }
 }
 
+/// Optional access trace (`AEGON_MOE_TRACE=<path>`): one line per planned layer (`S`/`G`, layer,
+/// unique experts) and per predicted expert (`P`, layer, expert). Replayed by `examples/moe_sim.rs`.
+fn trace(kind: char, layer: usize, experts: impl Iterator<Item = u32>) {
+    use std::io::Write;
+    static OUT: std::sync::OnceLock<Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>>> =
+        std::sync::OnceLock::new();
+    let Some(out) = OUT.get_or_init(|| {
+        let path = std::env::var_os("AEGON_MOE_TRACE")?;
+        let file = std::fs::File::create(path).ok()?;
+        Some(std::sync::Mutex::new(std::io::BufWriter::new(file)))
+    }) else {
+        return;
+    };
+    let mut w = out.lock().unwrap();
+    let _ = write!(w, "{kind} {layer}");
+    for e in experts {
+        let _ = write!(w, " {e}");
+    }
+    let _ = writeln!(w);
+    // Statics are never dropped, so flush once per token.
+    if layer + 1 == 40 {
+        let _ = w.flush();
+    }
+}
+
 /// Cumulative cache statistics.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheStats {
@@ -923,6 +948,7 @@ impl ExpertCache {
             });
         }
 
+        trace('S', layer, experts.iter().copied());
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.epoch = 1;
@@ -1016,6 +1042,8 @@ impl ExpertCache {
         if assignments.is_empty() {
             return Ok(());
         }
+
+        trace('G', layer, assignments.iter().map(|a| a.expert));
 
         // Build CSR groups: O(N) counting sort when num_experts <= DIRECT_KEY_LIMIT,
         // else sort-by-expert fallback using reusable scratch.
@@ -1184,6 +1212,7 @@ impl ExpertCache {
         if layer >= self.num_layers || (expert as usize) >= self.num_experts || self.capacity == 0 {
             return None;
         }
+        trace('P', layer, std::iter::once(expert));
         let key = ExpertKey::new(layer, expert);
         if self.key_index.get(key).is_some() {
             return None;

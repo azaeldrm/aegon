@@ -7,6 +7,7 @@ pub mod json;
 pub mod kv_cache;
 pub mod moe_cache;
 pub mod moe_prefetch;
+pub mod moe_prof;
 pub mod mtp;
 pub mod mtp_weights;
 pub mod pack;
