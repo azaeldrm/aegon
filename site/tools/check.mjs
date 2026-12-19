@@ -140,7 +140,11 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   const bad = [];
   if (await page.locator(".toggle").isVisible()) bad.push("theme toggle shows but cannot work");
   if (await page.locator(".copy").first().isVisible()) bad.push("copy button shows but cannot work");
-  for (const s of await page.locator("section, h1, h2, h3, .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
+  for (const s of await page.locator("section, h1, h2, h3:not(details *), .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
+  for (const d of await page.locator("details").all()) { // these must open without JavaScript
+    await d.locator("summary").click();
+    if (!await d.locator(".modes").isVisible()) bad.push("a model does not open");
+  }
   if (await page.locator("body").evaluate((b) => getComputedStyle(b).backgroundColor) !== DARK) bad.push("not dark");
   await context.close();
   return bad;
@@ -168,6 +172,22 @@ for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${bas
 cases.push(["charts match benchmarks.json", async () => {
   const run = spawnSync(process.execPath, [path.join(site, "tools/benchmarks.mjs"), "--check"], { encoding: "utf8" });
   return run.status === 0 ? [] : [run.stderr.trim()];
+}]);
+
+for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`speeds opened ${theme} ${width}x${height}`, async () => {
+  const phone = width < 600;
+  const { context, page, bad } = await open({ theme, viewport: { width, height }, reducedMotion: "reduce" });
+  await settle(page);
+  const rows = page.locator(".speeds summary"), count = await rows.count();
+  if (!count) bad.push("no models");
+  for (let i = 0; i < count; i++) {
+    await rows.nth(i).click();
+    if (await page.locator(".speeds [open]").count() !== 1) bad.push(`row ${i}: not exactly one model open`);
+    bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone }));
+    if (shots && i === 2) await page.locator("#benchmarks").screenshot({ path: path.join(shots, `speeds-${theme}-${width}.png`) });
+  }
+  await context.close();
+  return bad;
 }]);
 
 for (const [width, height] of [[390, 844], [1440, 900]]) for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`ripple ${width}x${height}, motion ${reducedMotion}`, async () => {
