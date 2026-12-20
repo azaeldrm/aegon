@@ -540,6 +540,33 @@ Logits are bit-identical in both layouts. Loading takes 35–96 ms longer. `Qwen
 - RMSNorm now uses `1/sqrt` instead of `powf(-0.5)`. Last bits can differ, and 1 of 24 comparison texts changed against `945272a` (Gemma 4 E2B, Hybrid, prose).
 - **Open: GPU prefill failures on a hot phone.** Five Hybrid runs at about 42 °C, charging, lost the Vulkan device (`vkQueueSubmit` `-4`) and continued on Hexagon; four finished with the right text, one was cut off by its time limit. 18 of 18 runs at 30–31 °C worked, at the same speed as `945272a`. The GPU was limited to 500 MHz shortly after the failures, so heat is the likely cause, but this was not tested.
 
+### N. Smooth screen while the GPU computes (`feature/vk-ui-smooth`, 2026-12-20, S24 Ultra)
+
+The phone draws its screen with the GPU that runs the model. At the normal queue priority Adreno does not interrupt a running submit, so one 128-token prefill batch (about 0.57 s) froze every app. The Vulkan queue now asks for `VK_QUEUE_GLOBAL_PRIORITY_LOW` (`VK_KHR_global_priority`, or the `EXT` version). Adreno 750 accepts it and then interrupts the model for each frame. If a driver refuses, the queue falls back to normal priority. `AEGON_VK_GLOBAL_PRIORITY=low|medium|default`; default `low` on Android, unchanged elsewhere.
+
+**N1. Scrolling in the app during a Bench run.** Qwen3.5-2B `q3_m` + drafter, 512 + 128 tokens, 120 Hz, on battery, screen recording on, one run per cell. Time between frames on screen, from the system's frame timeline.
+
+| Backend | Phase | Frames/s before → after | p95 ms | p99 ms | Longest ms |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| Vulkan | prefill | 2.8 → **118.9** | 587.0 → 13.6 | 587.0 → 15.9 | 587.0 → **21.4** |
+| Vulkan | decode | 74.5 → **118.4** | 37.4 → 10.1 | 48.4 → 16.3 | 573.7 → **17.0** |
+| Hybrid | prefill | 11.1 → **118.4** | 566.4 → 14.6 | 566.9 → 19.0 | 566.9 → **21.2** |
+| Hybrid | decode (NPU) | 117.2 → 118.6 | 9.7 → 9.8 | 18.0 → 14.5 | 27.6 → 16.3 |
+| Hexagon (no change) | prefill | 118.4 → 118.8 | 9.8 → 9.6 | 15.5 → 14.6 | 17.4 → 17.1 |
+
+**N2. Speed, normal → low.** The model now gives way to the screen, so it costs speed only while the screen moves.
+
+| Situation | Prefill tok/s | Decode tok/s |
+| :--- | :---: | :---: |
+| Screen still (CLI, 1,446 tokens, Vulkan, 2 runs each, no drafts) | 209.8 → 209.9 | 32.8 → 33.0 |
+| Watching the Bench screen, no recording (Vulkan, 2 runs each) | 214.3 → 208.1 (−2.9%) | 42.7 → 42.9 |
+| Scrolling without pause at 120 Hz + recording (Vulkan) | 215.5 → 180.8 (−16%) | 44.1 → 32.2 (−27%) |
+| Scrolling without pause at 120 Hz + recording (Hybrid) | 211.0 → 177.9 (−16%) | 44.7 → 45.3 |
+
+Text is identical at both priorities, with and without drafts.
+
+**N3. Splitting a batch into many short submits was not needed.** At normal priority, submits of about 5 ms only cut the longest prefill gap from 594 to 86 ms (30 frames/s). On top of low priority they changed nothing, so the code was left out.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
