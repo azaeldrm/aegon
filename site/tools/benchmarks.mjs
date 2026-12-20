@@ -5,7 +5,7 @@ import fs from "node:fs";
 
 const page = new URL("../index.html", import.meta.url);
 const { models } = JSON.parse(fs.readFileSync(new URL("benchmarks.json", import.meta.url), "utf8"));
-const MODES = [["hexagon", "Hexagon", "hx"], ["vulkan", "Vulkan", "vk"], ["hybrid", "Hybrid", "hy"]];
+const MODES = [["hybrid", "Hybrid", "hy"], ["vulkan", "Vulkan", "vk"], ["hexagon", "Hexagon", "hx"]];
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 
 for (const m of models) {
@@ -15,9 +15,9 @@ for (const m of models) {
 }
 
 const modesOf = (m) => MODES.filter(([mode]) => m[mode]);
-const KINDS = [["writes", "Writing speed", "How fast the answer appears"], ["reads", "Reading speed", "How fast it takes in your prompt"]];
+const KINDS = [["writes", "Writing speed", "How fast the answer appears"], ["reads", "Prefill speed", "How fast it reads your prompt"]];
 const OPENED = [...KINDS, ["copies", "Copying speed", "When the answer repeats your text"]]; // only inside an opened model
-const shown = (m) => MODES.find(([mode]) => mode === (m.row ?? "vulkan")); // the row itself: Vulkan unless the model names another
+const shown = (m) => MODES.find(([mode]) => mode === (m.row ?? "hybrid")); // the row itself: Hybrid unless the model names another
 const top = (list) => Math.max(...list.map(Number));
 const most = Object.fromEntries(KINDS.map(([k]) => [k, top(models.map((m) => m[shown(m)[0]][k]))]));
 const share = (v, max) => `style="--v:${(v / max).toFixed(4)}"`;
@@ -45,7 +45,7 @@ const from = html.indexOf(START), to = html.indexOf(END);
 if (from < 0 || to < from) throw new Error("index.html has lost its benchmarks markers");
 const next = `${html.slice(0, from)}${START}
       <div class="speeds">
-        <div class="hd" aria-hidden="true"><span>In tok/s</span><span>Writes</span><span>Reads</span></div>
+        <div class="hd" aria-hidden="true"><span>In tok/s</span><span>Writes</span><span>Prefill</span></div>
 ${models.map(row).join("\n")}
       </div>
       ${html.slice(to)}`;

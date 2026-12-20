@@ -98,9 +98,9 @@ h3 { font: 600 20px/1.3 var(--font-ui); letter-spacing: -.01em; }
 :root:not([data-theme="light"]) .l-only, :root[data-theme="light"] .d-only { display: none; }
 
 /* speeds: one row per model, which opens to compare its modes */
-.hx { --c: var(--signal-text); }
+.hy { --c: var(--signal-text); }
 .vk { --c: var(--bar-2); }
-.hy { --c: var(--bar-3); }
+.hx { --c: var(--bar-3); }
 .speeds { margin-top: 48px; border-bottom: 1px solid var(--line); }
 .speeds .hd, .speeds summary { display: grid; grid-template-columns: 3fr 4fr 4fr 14px; gap: 0 clamp(12px, 4vw, 56px); align-items: center; }
 .speeds .hd { padding-bottom: 10px; font: 400 13px/1.3 var(--font-mono); color: var(--text-muted); }
@@ -121,7 +121,6 @@ h3 { font: 600 20px/1.3 var(--font-ui); letter-spacing: -.01em; }
 .modes .r span { flex: none; width: 5.6em; }
 .modes .r i { flex: none; width: calc(var(--v) * (100% - 10.5em)); height: 16px; border-radius: 0 4px 4px 0; }
 .modes .r b { margin-left: 10px; font: 500 16px/1 var(--font-mono); color: var(--text); }
-.speeds + .note { margin-top: 20px; }
 
 /* tables: real tables at every width, sized to fit a 360 px phone */
 .tbl { width: 100%; border-collapse: collapse; margin-top: 48px; font: 400 15px/1.4 var(--font-mono); font-variant-numeric: tabular-nums; }
