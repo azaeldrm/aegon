@@ -565,6 +565,68 @@ pub struct HeadGatePush {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct AuxTapPush {
+    pub hs_vec4: u32,
+    pub n_aux: u32,
+    pub slot: u32,
+    pub src_vec4_off: u32,
+    pub dst_vec4_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DSparkAttnPush {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub kv_stride: u32,
+    pub total_kv: u32,
+    pub q_off: u32,
+    pub k_q8_off: u32,
+    pub k_sc_off: u32,
+    pub v_q8_off: u32,
+    pub v_sc_off: u32,
+    pub out_off: u32,
+    pub scale: f32,
+    pub n_hg: u32,
+    pub n_splits: u32,
+    pub gh: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DSparkMarkovS1Push {
+    pub vocab: u32,
+    pub hs: u32,
+    pub rank: u32,
+    pub step: u32,
+    pub anchor_tok: u32,
+    pub base_off: u32,
+    pub h_f32_off: u32,
+    pub w1_qs_word_off: u32,
+    pub w1_sc_word_off: u32,
+    pub w2_qs_word_off: u32,
+    pub w2_sc_word_off: u32,
+    pub conf_w_f32_off: u32,
+    pub conf_b_f32_off: u32,
+    pub s1_val_off: u32,
+    pub s1_idx_off: u32,
+    pub tok_off: u32,
+    pub conf_logit_off: u32,
+    pub conf_prob_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DSparkMarkovS2Push {
+    pub n_blocks: u32,
+    pub s1_val_off: u32,
+    pub s1_idx_off: u32,
+    pub out_tok_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VerifyGemmPush {
     pub rows: u32,
     pub cols: u32,

@@ -6,6 +6,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use aegon_core::config::{DenseLayerKind, Qwen35Config};
+use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink};
 use aegon_core::format::{DATA_ALIGN, DType, align_up};
 use aegon_core::handoff::{
     HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
@@ -20,17 +21,19 @@ use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, spans_
 use aegon_core::weights::{TensorView, WeightSource};
 
 use crate::ops::{
-    ActMulPush, AttnQ8Push, ConvSiluPush, ConvSiluVerifyPush, DeltaNetPush, DeltaNetVerifyPush,
-    F32GemvPush, HeadGatePush, MoeDownPush, MoeGluPush, MoeGroupPush, MoeReducePush, MoeTopkPush,
-    QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, ShortConvPush, SlabBuilder,
+    ActMulPush, AttnQ8Push, AuxTapPush, ConvSiluPush, ConvSiluVerifyPush, DeltaNetPush,
+    DeltaNetVerifyPush, F32GemvPush, HeadGatePush, MoeDownPush, MoeGluPush, MoeGroupPush,
+    MoeReducePush, MoeTopkPush, QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, ShortConvPush,
+    SlabBuilder,
 };
 use crate::vk::{
     KvExportVhfPush, KvImportVhfPush, MatKind, MatSlice, MixedLmHeadChunk, PendingHostBuf, VkBuf,
-    VkContext, VkHostBuf, build_lm_head_chunks_auto, join_host_staging, push_matrix_auto,
-    spawn_host_staging,
+    VkContext, VkHostBuf, VkPipelineObj, build_lm_head_chunks_auto, join_host_staging,
+    push_matrix_auto, spawn_host_staging,
 };
 
 const PREFILL_BATCH: usize = 128;
+const SPV_AUX_TAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_aux_tap.spv"));
 
 enum VkLayerSpec {
     DeltaNet {
@@ -946,6 +949,15 @@ pub struct Qwen35VulkanSession {
     prefill_hidden_window: usize,
     prefill_hidden_first_pos: usize,
     prefill_hidden_buf: Vec<f32>,
+    // Optional DSpark aux-hidden tap (zero allocations & zero cost when aux_layers is empty)
+    aux_layers: Vec<usize>,
+    aux_layer_slot: Vec<Option<u32>>,
+    aux_host_readback: bool,
+    p_aux_tap: Option<VkPipelineObj>,
+    aux_verify_dev: Option<VkBuf>,
+    aux_verify_host_buf: Option<VkBuf>,
+    aux_verify_host: Vec<f32>,
+    aux_verify_rows: usize,
     handoff_staging: Option<VkHostBuf>,
     pending_staging: Option<PendingHostBuf>,
     last_handoff_phases: HandoffPhaseTimings,
@@ -1143,6 +1155,14 @@ impl Qwen35VulkanSession {
             prefill_hidden_window: 0,
             prefill_hidden_first_pos: 0,
             prefill_hidden_buf: Vec::new(),
+            aux_layers: Vec::new(),
+            aux_layer_slot: Vec::new(),
+            aux_host_readback: true,
+            p_aux_tap: None,
+            aux_verify_dev: None,
+            aux_verify_host_buf: None,
+            aux_verify_host: Vec::new(),
+            aux_verify_rows: 0,
             handoff_staging: None,
             pending_staging: None,
             last_handoff_phases: HandoffPhaseTimings::default(),
@@ -1157,6 +1177,7 @@ impl Qwen35VulkanSession {
         self.rope_delta = 0;
         self.verify_pending_batch = 0;
         self.verify_hidden_rows = 0;
+        self.aux_verify_rows = 0;
         self.prefill_hidden_first_pos = 0;
         self.prefill_hidden_buf.clear();
         self.logits_valid = false;
@@ -1223,6 +1244,17 @@ impl Qwen35VulkanSession {
         rope: RopePos,
         out_mode: Qwen35OutMode<'_>,
         set_pending_verify: bool,
+    ) -> Result<(), String> {
+        self.run_forward_rows_impl(rows, rope, out_mode, set_pending_verify, false)
+    }
+
+    fn run_forward_rows_impl(
+        &mut self,
+        rows: &[PrefillRow<'_>],
+        rope: RopePos,
+        out_mode: Qwen35OutMode<'_>,
+        set_pending_verify: bool,
+        force_aux_host_readback: bool,
     ) -> Result<(), String> {
         let b = rows.len();
         debug_assert!((1..=VMAX).contains(&b));
@@ -1905,6 +1937,28 @@ impl Qwen35VulkanSession {
             )?;
             vk.barrier();
             if prof { vk.prof_mark("norm"); }
+
+            // Optional DSpark aux-hidden tap: runs right after post-FFN residual add (in parallel
+            // with next layer's projections, zero extra barriers!).
+            if let Some(slot) = self.aux_layer_slot.get(l_idx).copied().flatten() {
+                let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+                let aux_dev = self.aux_verify_dev.as_ref().expect("aux verify dev buffer");
+                let hs_v4 = hs_u / 4;
+                vk.dispatch(
+                    p_tap,
+                    &[&self.act_buf, aux_dev],
+                    &AuxTapPush {
+                        hs_vec4: hs_v4,
+                        n_aux: self.aux_layers.len() as u32,
+                        slot,
+                        src_vec4_off: self.off_h / 4,
+                        dst_vec4_off: 0,
+                    },
+                    (hs_v4 + 63) / 64,
+                    b_u,
+                    1,
+                )?;
+            }
         }
 
         if compute_logits {
@@ -1998,6 +2052,20 @@ impl Qwen35VulkanSession {
                 b * hs * 4,
             );
         }
+        let do_aux_host = !self.aux_layers.is_empty() && (self.aux_host_readback || force_aux_host_readback);
+        if do_aux_host {
+            let aux_elems = VMAX * self.aux_layers.len() * hs;
+            if self.aux_verify_host_buf.is_none() {
+                self.aux_verify_host_buf = Some(vk.alloc_buffer(aux_elems * 4, true)?);
+            }
+            if self.aux_verify_host.len() < aux_elems {
+                self.aux_verify_host.resize(aux_elems, 0.0);
+            }
+            let aux_dev = self.aux_verify_dev.as_ref().unwrap();
+            let aux_host = self.aux_verify_host_buf.as_ref().unwrap();
+            vk.barrier_transfer();
+            vk.cmd_copy(aux_dev, 0, aux_host, 0, b * self.aux_layers.len() * hs * 4);
+        }
         let _ = q_u;
         let t_cpu2 = if prof { Some(std::time::Instant::now()) } else { None };
 
@@ -2005,6 +2073,22 @@ impl Qwen35VulkanSession {
         let t_cpu3 = if prof { Some(std::time::Instant::now()) } else { None };
         self.pos += b;
         self.verify_pending_batch = if set_pending_verify { b } else { 0 };
+        if !self.aux_layers.is_empty() {
+            self.aux_verify_rows = b;
+            if do_aux_host {
+                let n_f32 = b * self.aux_layers.len() * hs;
+                let aux_host = self.aux_verify_host_buf.as_ref().unwrap();
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        aux_host.mapped as *const f32,
+                        self.aux_verify_host.as_mut_ptr(),
+                        n_f32,
+                    );
+                }
+            }
+        } else {
+            self.aux_verify_rows = 0;
+        }
         if compute_logits {
             unsafe {
                 let src = (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize);
@@ -2241,6 +2325,22 @@ impl Qwen35VulkanSession {
     /// Batched multi-token GPU prefill supporting mixed token and image spans (interleaved M-RoPE).
     /// Uses `vk_q4_gemm.comp`, which reads each Q4_G32 weight matrix only once per 4-token register tile.
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        self.prefill_spans_with_aux(spans, None)
+    }
+
+    pub fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        self.prefill_spans_with_aux(&[PrefillSpan::Tokens(tokens)], aux_sink)
+    }
+
+    pub fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        mut aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
         let hs = self.model.cfg.hidden_size;
         for span in spans {
             if let PrefillSpan::Image(embeds) = *span {
@@ -2254,6 +2354,11 @@ impl Qwen35VulkanSession {
         if self.pos.saturating_add(total) > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let n_aux = self.aux_layers.len();
+        if aux_sink.is_some() && n_aux == 0 {
+            return Err("prefill_spans_with_aux called without set_aux_hidden_layers".into());
+        }
+        let sink_prefers_dev = aux_sink.as_ref().is_some_and(|s| s.prefers_device_buffer());
         let rope0 = self.next_rope_pos()?;
         let (rows, next_rope) = flatten_spans(spans, rope0, true);
         let keep_n = self.prefill_hidden_window.min(rows.len());
@@ -2267,8 +2372,37 @@ impl Qwen35VulkanSession {
         }
         if rows.len() <= 2 {
             for (i, inp) in rows.iter().enumerate() {
+                let pos_before = self.pos;
                 let in_win = i >= win_start_idx;
-                self.forward_row(inp.row, inp.rope, i + 1 == rows.len() || in_win)?;
+                let mode = if i + 1 == rows.len() || in_win {
+                    Qwen35OutMode::FullLogitsSingle
+                } else {
+                    Qwen35OutMode::NoLogits
+                };
+                self.run_forward_rows_impl(
+                    &[inp.row],
+                    inp.rope,
+                    mode,
+                    false,
+                    aux_sink.is_some() && !sink_prefers_dev,
+                )?;
+                if let Some(sink) = aux_sink.as_deref_mut() {
+                    if sink_prefers_dev {
+                        let dev = self.aux_verify_dev.as_ref().expect("aux verify dev buffer");
+                        sink.on_aux_chunk(
+                            pos_before,
+                            1,
+                            AuxHiddenChunk::DeviceBuffer {
+                                handle: dev.buffer,
+                                byte_offset: 0,
+                                dtype: AuxHiddenDtype::F32,
+                            },
+                        )?;
+                    } else {
+                        let aux_slice = &self.aux_verify_host[..n_aux * hs];
+                        sink.on_aux_chunk(pos_before, 1, AuxHiddenChunk::HostF32(aux_slice))?;
+                    }
+                }
                 if in_win {
                     let dst_idx = i - win_start_idx;
                     self.prefill_hidden_buf[dst_idx * hs..(dst_idx + 1) * hs]
@@ -2294,14 +2428,21 @@ impl Qwen35VulkanSession {
         let kv_u = kv_dim as u32;
         let eps = cfg.rms_norm_eps;
 
-        // Allocate temporary batched activation buffer (cap 4B and MoE models to 64 tok/submit so
-        // thermally clamped mobile GPUs never trip Android's ~3.5s KGSL watchdog)
-        let default_batch = if cfg.hidden_size >= 2560 || cfg.moe.is_some() { 64 } else { PREFILL_BATCH };
-        let batch_cap = std::env::var("AEGON_VK_PREFILL_BATCH")
+        // Allocate temporary batched activation buffer (cap 4B, MoE, and aux-tapped prefill to 64 tok/submit
+        // so thermally clamped mobile GPUs never trip Android's watchdog and aux scratch stays <= 2.5 MiB)
+        let default_batch = if cfg.hidden_size >= 2560 || cfg.moe.is_some() || aux_sink.is_some() {
+            64
+        } else {
+            PREFILL_BATCH
+        };
+        let mut batch_cap = std::env::var("AEGON_VK_PREFILL_BATCH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(16, PREFILL_BATCH))
             .unwrap_or(default_batch);
+        if aux_sink.is_some() {
+            batch_cap = batch_cap.min(64);
+        }
         let bmax = rows.len().min(batch_cap);
         let moe_shared_inter = cfg.moe.as_ref().map(|x| x.shared_intermediate).unwrap_or(0);
         let mlp_inter = inter.max(moe_shared_inter);
@@ -2355,6 +2496,16 @@ impl Qwen35VulkanSession {
         let batch_m = vk.alloc_buffer(bmax * (max_q_cols / 32) * 8, false)?;
         let batch_moe_meta = if bm_total > 0 {
             Some(vk.alloc_buffer(bm_total as usize * 4, false)?)
+        } else {
+            None
+        };
+        let batch_aux_dev = if aux_sink.is_some() {
+            Some(vk.alloc_buffer(bmax * n_aux * hs * 4, false)?)
+        } else {
+            None
+        };
+        let batch_aux_host = if aux_sink.is_some() && !sink_prefers_dev {
+            Some(vk.alloc_buffer(bmax * n_aux * hs * 4, true)?)
         } else {
             None
         };
@@ -2926,6 +3077,28 @@ impl Qwen35VulkanSession {
                         b_u, 1, 1,
                     )?;
                     vk.barrier();
+
+                    if let (Some(aux_dev), Some(slot)) = (
+                        batch_aux_dev.as_ref(),
+                        self.aux_layer_slot.get(l_idx).copied().flatten(),
+                    ) {
+                        let p_tap = self.p_aux_tap.as_ref().expect("aux tap pipeline");
+                        let hs_v4 = hs_u / 4;
+                        vk.dispatch(
+                            p_tap,
+                            &[&batch_act, aux_dev],
+                            &AuxTapPush {
+                                hs_vec4: hs_v4,
+                                n_aux: n_aux as u32,
+                                slot,
+                                src_vec4_off: b_h / 4,
+                                dst_vec4_off: 0,
+                            },
+                            (hs_v4 + 63) / 64,
+                            b_u,
+                            1,
+                        )?;
+                    }
                 }
 
                 let logits_io_f32 = self.io_logits_f32;
@@ -3019,10 +3192,37 @@ impl Qwen35VulkanSession {
                     );
                 }
 
+                if let (Some(aux_dev), Some(aux_host)) = (batch_aux_dev.as_ref(), batch_aux_host.as_ref()) {
+                    vk.barrier_transfer();
+                    vk.cmd_copy(aux_dev, 0, aux_host, 0, b * n_aux * hs * 4);
+                }
+
                 vk.submit_and_wait()?;
                 self.pos += b;
                 self.verify_pending_batch = 0;
+                self.aux_verify_rows = 0;
                 offset += b;
+
+                if let Some(sink) = aux_sink.as_deref_mut() {
+                    if sink_prefers_dev {
+                        let aux_dev = batch_aux_dev.as_ref().unwrap();
+                        sink.on_aux_chunk(
+                            pos0,
+                            b,
+                            AuxHiddenChunk::DeviceBuffer {
+                                handle: aux_dev.buffer,
+                                byte_offset: 0,
+                                dtype: AuxHiddenDtype::F32,
+                            },
+                        )?;
+                    } else {
+                        let aux_host = batch_aux_host.as_ref().unwrap();
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(aux_host.mapped as *const f32, b * n_aux * hs)
+                        };
+                        sink.on_aux_chunk(pos0, b, AuxHiddenChunk::HostF32(slice))?;
+                    }
+                }
 
                 if ov_cnt > 0 {
                     let dst_base = (ov_start - win_start_idx) * hs;
@@ -3069,7 +3269,118 @@ impl Qwen35VulkanSession {
         if let Some(b) = batch_moe_meta {
             vk.free_buffer(b);
         }
+        if let Some(b) = batch_aux_dev {
+            vk.free_buffer(b);
+        }
+        if let Some(b) = batch_aux_host {
+            vk.free_buffer(b);
+        }
         res
+    }
+
+    /// True: this Vulkan session implements the DSpark aux-hidden tap.
+    #[inline]
+    pub fn supports_aux_hidden(&self) -> bool {
+        true
+    }
+
+    /// Control whether `verify_aux_hidden` host readback is performed on each decode/verify step.
+    /// Defaults to `true` (so CPU drafters work out of the box); set to `false` when using a
+    /// same-device GPU drafter (`DSparkVulkanDrafter`) for zero-readback operation.
+    pub fn set_aux_host_readback(&mut self, enable: bool) {
+        self.aux_host_readback = enable;
+        if !enable {
+            if let Some(b) = self.aux_verify_host_buf.take() {
+                self.model.vk.free_buffer(b);
+            }
+            self.aux_verify_host.clear();
+        }
+    }
+
+    /// Configure target layer indices tapped for DSpark (`&[]` disables capture with zero cost).
+    pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        let vk = &self.model.vk;
+        let cfg = &self.model.cfg;
+        if layers.is_empty() {
+            self.aux_layers.clear();
+            self.aux_layer_slot.clear();
+            self.aux_verify_rows = 0;
+            self.aux_verify_host.clear();
+            if let Some(b) = self.aux_verify_dev.take() {
+                vk.free_buffer(b);
+            }
+            if let Some(b) = self.aux_verify_host_buf.take() {
+                vk.free_buffer(b);
+            }
+            if let Some(p) = self.p_aux_tap.take() {
+                vk.destroy_compute_pipeline(p);
+            }
+            return Ok(());
+        }
+        let mut slots = vec![None; cfg.num_hidden_layers];
+        for (slot, &l) in layers.iter().enumerate() {
+            if l >= cfg.num_hidden_layers {
+                return Err(format!(
+                    "aux hidden layer {l} out of range (num_hidden_layers={})",
+                    cfg.num_hidden_layers
+                ));
+            }
+            if slots[l].is_some() {
+                return Err(format!("duplicate aux hidden layer index {l}"));
+            }
+            slots[l] = Some(slot as u32);
+        }
+        let need_bytes = VMAX * layers.len() * cfg.hidden_size * 4;
+        if self.p_aux_tap.is_none() {
+            self.p_aux_tap = Some(vk.create_compute_pipeline(
+                SPV_AUX_TAP,
+                2,
+                std::mem::size_of::<AuxTapPush>() as u32,
+            )?);
+        }
+        if self.aux_verify_dev.as_ref().map_or(true, |b| b.size < need_bytes) {
+            if let Some(old) = self.aux_verify_dev.take() {
+                vk.free_buffer(old);
+            }
+            self.aux_verify_dev = Some(vk.alloc_buffer(need_bytes, false)?);
+        }
+        if self.aux_verify_host_buf.as_ref().is_some_and(|b| b.size < need_bytes) {
+            if let Some(old) = self.aux_verify_host_buf.take() {
+                vk.free_buffer(old);
+            }
+        }
+        self.aux_layers = layers.to_vec();
+        self.aux_layer_slot = slots;
+        self.aux_verify_rows = 0;
+        Ok(())
+    }
+
+    /// Tapped aux-hidden vector (`len == aux_layers.len() * hidden_size`) for `row in 0..B` of the
+    /// last `forward_token` / `forward_verify_batch` / `forward_verify_argmax` (requires host readback enabled).
+    pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        let stride = self.aux_layers.len() * self.model.cfg.hidden_size;
+        if self.aux_layers.is_empty()
+            || row >= self.aux_verify_rows
+            || self.aux_verify_host.len() < (row + 1) * stride
+        {
+            return &[];
+        }
+        &self.aux_verify_host[row * stride..(row + 1) * stride]
+    }
+
+    /// Zero-readback on-device view of the last decode/verify step's `B` aux-hidden rows.
+    pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        if self.aux_layers.is_empty() || self.aux_verify_rows == 0 {
+            return None;
+        }
+        let dev = self.aux_verify_dev.as_ref()?;
+        Some(AuxHiddenDeviceView {
+            handle: dev.buffer,
+            byte_offset: 0,
+            row_stride_bytes: self.aux_layers.len() * self.model.cfg.hidden_size * 4,
+            rows: self.aux_verify_rows,
+            dtype: AuxHiddenDtype::F32,
+        })
     }
 
     /// Post-final-norm hidden state (`len == hidden_size`) for `row` of the last
@@ -4589,6 +4900,9 @@ impl Drop for Qwen35VulkanSession {
         if let Some(b) = self.moe_meta_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_snap_buf.take() { vk.free_buffer(b); }
+        if let Some(b) = self.aux_verify_dev.take() { vk.free_buffer(b); }
+        if let Some(b) = self.aux_verify_host_buf.take() { vk.free_buffer(b); }
+        if let Some(p) = self.p_aux_tap.take() { vk.destroy_compute_pipeline(p); }
         if let Some(b) = join_host_staging(&mut self.pending_staging) { vk.free_host_buffer(b); }
         if let Some(b) = self.handoff_staging.take() { vk.free_host_buffer(b); }
     }

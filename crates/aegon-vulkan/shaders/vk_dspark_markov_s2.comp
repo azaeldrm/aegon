@@ -1,0 +1,57 @@
+#version 450
+
+// Stage-2 argmax reduction for DSpark Markov step (1 workgroup, strict lower-index tie-break).
+// Dispatch: gx = 1, gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer ActBuf { uint act_u32[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer IoBuf { uint io_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint n_blocks;
+    uint s1_val_off;
+    uint s1_idx_off;
+    uint out_tok_off;
+} pc;
+
+shared float s_red_v[64];
+shared uint s_red_i[64];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float best_v = -3.402823466e38;
+    uint best_i = 0xFFFFFFFFu;
+
+    for (uint i = lid; i < pc.n_blocks; i += 64u) {
+        uint idx = act_u32[pc.s1_idx_off + i];
+        if (idx != 0xFFFFFFFFu) {
+            float v = uintBitsToFloat(act_u32[pc.s1_val_off + i]);
+            if (best_i == 0xFFFFFFFFu || v > best_v || (v == best_v && idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+    }
+
+    s_red_v[lid] = best_v;
+    s_red_i[lid] = best_i;
+    barrier();
+
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (lid < st) {
+            float rv = s_red_v[lid + st];
+            uint ri = s_red_i[lid + st];
+            float lv = s_red_v[lid];
+            uint li = s_red_i[lid];
+            if (ri != 0xFFFFFFFFu && (li == 0xFFFFFFFFu || rv > lv || (rv == lv && ri < li))) {
+                s_red_v[lid] = rv;
+                s_red_i[lid] = ri;
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        io_u32[pc.out_tok_off] = s_red_i[0];
+    }
+}

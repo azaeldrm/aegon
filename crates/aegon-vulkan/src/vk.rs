@@ -5491,6 +5491,12 @@ impl VkContext {
         }
     }
 
+    /// Shared split-K attention scratch buffer (~4 MiB) owned by `VkContext`.
+    #[inline]
+    pub fn attn_scratch_buf(&self) -> &VkBuf {
+        &self.attn_scratch_buf
+    }
+
     /// Dispatch Q8_G32 attention with device policy (`AEGON_VK_ATTN`, split/head settings)
     /// and optional per-call split cap (e.g. `Some(1)` for prefill batches).
     pub fn dispatch_attn_q8(

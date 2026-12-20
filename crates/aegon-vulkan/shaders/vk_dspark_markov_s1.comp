@@ -1,0 +1,196 @@
+#version 450
+
+// Fused DSpark Markov step + confidence head + Stage-1 argmax (pure Vulkan 1.1, 5 SSBOs, no subgroup ops).
+// Computes:
+//   e = dequant_q8(markov_w1[prev])  (prev = anchor_tok when step==0, else io_u32[tok_off + step - 1])
+//   WG 0: conf_logit = dot([h[step], e], conf_w) + conf_bias -> io_u32[conf_logit_off + step], sigmoid -> conf_prob
+//   All WGs: scan vocab rows v (1 thread/row, zero loop barriers, paired f16 scale loads, coalesced base_logits),
+//            score = base_logits[base_off + v] + dot(dequant_q8(markov_w2[v]), e),
+//            reduce to per-WG (max_val, min_idx) in act_u32[s1_val_off + wg], act_u32[s1_idx_off + wg].
+// Dispatch: gx = n_blocks (e.g. 256), gy = 1, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BaseBuf { float base_logits[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W1Buf   { uvec4 w1_u4[]; };
+layout(std430, set = 0, binding = 2) readonly buffer W2Buf   { uvec4 w2_u4[]; };
+layout(std430, set = 0, binding = 3) buffer ActBuf           { uint act_u32[]; };
+layout(std430, set = 0, binding = 4) buffer IoBuf            { uint io_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint vocab;
+    uint hs;
+    uint rank;            // multiple of 32, <= 512
+    uint step;
+    uint anchor_tok;
+    uint base_off;        // f32 offset into base_logits for this step
+    uint h_f32_off;       // f32 offset into act_u32 for h[step]
+    uint w1_qs_word_off;  // 16B aligned (multiple of 4)
+    uint w1_sc_word_off;  // 4B aligned
+    uint w2_qs_word_off;  // 16B aligned (multiple of 4)
+    uint w2_sc_word_off;  // 4B aligned
+    uint conf_w_f32_off;  // f32 offset inside W1Buf ([hs + rank])
+    uint conf_b_f32_off;  // f32 offset inside W1Buf ([1])
+    uint s1_val_off;      // u32 offset inside act_u32 (f32 bits)
+    uint s1_idx_off;      // u32 offset inside act_u32
+    uint tok_off;         // u32 offset inside io_u32
+    uint conf_logit_off;  // u32 offset inside io_u32 (f32 bits)
+    uint conf_prob_off;   // u32 offset inside io_u32 (f32 bits)
+} pc;
+
+shared vec4 s_e[128]; // up to rank = 512
+shared float s_red_v[64];
+shared uint s_red_i[64];
+
+float read_w1_scale(uint sh_idx) {
+    uint widx = pc.w1_sc_word_off + (sh_idx >> 1u);
+    uint word = w1_u4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float read_w2_scale(uint sh_idx) {
+    uint widx = pc.w2_sc_word_off + (sh_idx >> 1u);
+    uint word = w2_u4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+vec2 read_w2_scale_pair(uint sh_idx_even) {
+    uint widx = pc.w2_sc_word_off + (sh_idx_even >> 1u);
+    return unpackHalf2x16(w2_u4[widx >> 2u][widx & 3u]);
+}
+
+float read_w1_f32(uint fidx) {
+    return uintBitsToFloat(w1_u4[fidx >> 2u][fidx & 3u]);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint n_blocks = gl_NumWorkGroups.x;
+
+    uint prev = (pc.step == 0u) ? pc.anchor_tok : io_u32[pc.tok_off + pc.step - 1u];
+    uint n_groups = pc.rank >> 5u;
+    uint n_u4 = n_groups << 1u; // 2 uvec4 (32 i8) per group
+
+    // 1. Dequantize e = markov_w1[prev] into shared s_e
+    uint w1_row_u4 = (pc.w1_qs_word_off >> 2u) + prev * n_u4;
+    uint w1_sc_base = prev * n_groups;
+    for (uint i = lid; i < n_u4; i += 64u) {
+        uvec4 q = w1_u4[w1_row_u4 + i];
+        float sc = read_w1_scale(w1_sc_base + (i >> 1u)) * 127.0;
+        uint eb = i << 2u;
+        s_e[eb + 0u] = unpackSnorm4x8(q.x) * sc;
+        s_e[eb + 1u] = unpackSnorm4x8(q.y) * sc;
+        s_e[eb + 2u] = unpackSnorm4x8(q.z) * sc;
+        s_e[eb + 3u] = unpackSnorm4x8(q.w) * sc;
+    }
+    barrier();
+
+    // 2. WG 0 computes confidence logit and probability for this step
+    if (wg == 0u) {
+        float acc = 0.0;
+        for (uint i = lid; i < pc.hs; i += 64u) {
+            float hv = uintBitsToFloat(act_u32[pc.h_f32_off + i]);
+            acc = fma(hv, read_w1_f32(pc.conf_w_f32_off + i), acc);
+        }
+        uint rank4 = pc.rank >> 2u;
+        uint cw_e_base = pc.conf_w_f32_off + pc.hs;
+        for (uint i = lid; i < rank4; i += 64u) {
+            vec4 ev = s_e[i];
+            uint b = cw_e_base + (i << 2u);
+            vec4 cw = vec4(read_w1_f32(b + 0u), read_w1_f32(b + 1u), read_w1_f32(b + 2u), read_w1_f32(b + 3u));
+            acc += dot(ev, cw);
+        }
+        s_red_v[lid] = acc;
+        barrier();
+        for (uint st = 32u; st > 0u; st >>= 1u) {
+            if (lid < st) {
+                s_red_v[lid] += s_red_v[lid + st];
+            }
+            barrier();
+        }
+        if (lid == 0u) {
+            float logit = s_red_v[0] + read_w1_f32(pc.conf_b_f32_off);
+            float prob = 1.0 / (1.0 + exp(-clamp(logit, -88.0, 88.0)));
+            io_u32[pc.conf_logit_off + pc.step] = floatBitsToUint(logit);
+            io_u32[pc.conf_prob_off + pc.step] = floatBitsToUint(prob);
+        }
+        barrier();
+    }
+
+    // 3. Fused base_logits[v] + dot(markov_w2[v], e) + Stage-1 argmax
+    float best_v = -3.402823466e38;
+    uint best_i = 0xFFFFFFFFu;
+    uint w2_qs_base = pc.w2_qs_word_off >> 2u;
+    uint stride = n_blocks * 64u;
+    bool even_groups = ((n_groups & 1u) == 0u);
+
+    for (uint v = wg * 64u + lid; v < pc.vocab; v += stride) {
+        uint row_u4 = w2_qs_base + v * n_u4;
+        uint sc_base = v * n_groups;
+        float md = 0.0;
+        if (even_groups) {
+            for (uint g = 0u; g < n_groups; g += 2u) {
+                vec2 sp = read_w2_scale_pair(sc_base + g);
+                uvec4 q0 = w2_u4[row_u4 + (g << 1u) + 0u];
+                uvec4 q1 = w2_u4[row_u4 + (g << 1u) + 1u];
+                uint eb0 = g << 3u;
+                float d0 = (dot(unpackSnorm4x8(q0.x), s_e[eb0 + 0u]) + dot(unpackSnorm4x8(q0.y), s_e[eb0 + 1u]))
+                         + (dot(unpackSnorm4x8(q0.z), s_e[eb0 + 2u]) + dot(unpackSnorm4x8(q0.w), s_e[eb0 + 3u]));
+                float d1 = (dot(unpackSnorm4x8(q1.x), s_e[eb0 + 4u]) + dot(unpackSnorm4x8(q1.y), s_e[eb0 + 5u]))
+                         + (dot(unpackSnorm4x8(q1.z), s_e[eb0 + 6u]) + dot(unpackSnorm4x8(q1.w), s_e[eb0 + 7u]));
+                md = fma(d0 + d1, sp.x, md);
+
+                uvec4 q2 = w2_u4[row_u4 + (g << 1u) + 2u];
+                uvec4 q3 = w2_u4[row_u4 + (g << 1u) + 3u];
+                uint eb1 = eb0 + 8u;
+                float d2 = (dot(unpackSnorm4x8(q2.x), s_e[eb1 + 0u]) + dot(unpackSnorm4x8(q2.y), s_e[eb1 + 1u]))
+                         + (dot(unpackSnorm4x8(q2.z), s_e[eb1 + 2u]) + dot(unpackSnorm4x8(q2.w), s_e[eb1 + 3u]));
+                float d3 = (dot(unpackSnorm4x8(q3.x), s_e[eb1 + 4u]) + dot(unpackSnorm4x8(q3.y), s_e[eb1 + 5u]))
+                         + (dot(unpackSnorm4x8(q3.z), s_e[eb1 + 6u]) + dot(unpackSnorm4x8(q3.w), s_e[eb1 + 7u]));
+                md = fma(d2 + d3, sp.y, md);
+            }
+        } else {
+            for (uint g = 0u; g < n_groups; g++) {
+                float sc = read_w2_scale(sc_base + g);
+                uvec4 q0 = w2_u4[row_u4 + (g << 1u)];
+                uvec4 q1 = w2_u4[row_u4 + (g << 1u) + 1u];
+                uint eb = g << 3u;
+                float d0 = (dot(unpackSnorm4x8(q0.x), s_e[eb + 0u]) + dot(unpackSnorm4x8(q0.y), s_e[eb + 1u]))
+                         + (dot(unpackSnorm4x8(q0.z), s_e[eb + 2u]) + dot(unpackSnorm4x8(q0.w), s_e[eb + 3u]));
+                float d1 = (dot(unpackSnorm4x8(q1.x), s_e[eb + 4u]) + dot(unpackSnorm4x8(q1.y), s_e[eb + 5u]))
+                         + (dot(unpackSnorm4x8(q1.z), s_e[eb + 6u]) + dot(unpackSnorm4x8(q1.w), s_e[eb + 7u]));
+                md = fma(d0 + d1, sc, md);
+            }
+        }
+        float score = base_logits[pc.base_off + v] + md * 127.0;
+        if (best_i == 0xFFFFFFFFu || score > best_v || (score == best_v && v < best_i)) {
+            best_v = score;
+            best_i = v;
+        }
+    }
+
+    s_red_v[lid] = best_v;
+    s_red_i[lid] = best_i;
+    barrier();
+
+    for (uint st = 32u; st > 0u; st >>= 1u) {
+        if (lid < st) {
+            float rv = s_red_v[lid + st];
+            uint ri = s_red_i[lid + st];
+            float lv = s_red_v[lid];
+            uint li = s_red_i[lid];
+            if (ri != 0xFFFFFFFFu && (li == 0xFFFFFFFFu || rv > lv || (rv == lv && ri < li))) {
+                s_red_v[lid] = rv;
+                s_red_i[lid] = ri;
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        act_u32[pc.s1_val_off + wg] = floatBitsToUint(s_red_v[0]);
+        act_u32[pc.s1_idx_off + wg] = s_red_i[0];
+    }
+}

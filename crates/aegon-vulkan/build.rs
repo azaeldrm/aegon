@@ -186,6 +186,10 @@ fn main() {
         "vk_moe_q2g32_down",
         "vk_shortconv",
         "vk_head_gate",
+        "vk_aux_tap",
+        "vk_dspark_attn",
+        "vk_dspark_markov_s1",
+        "vk_dspark_markov_s2",
     ] {
         let src = local_shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));
