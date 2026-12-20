@@ -885,6 +885,22 @@ enum Qwen35OutMode<'a> {
     Argmax(&'a mut Vec<u32>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateElemKind {
+    F32,
+    F16,
+    I8,
+}
+
+#[derive(Clone, Debug)]
+pub struct LayerBufferSlice {
+    pub layer: usize,
+    pub kind: &'static str,
+    pub byte_offset: usize,
+    pub byte_len: usize,
+    pub elem_kind: StateElemKind,
+}
+
 pub struct Qwen35VulkanSession {
     pub model: Arc<Qwen35VulkanModel>,
     pub max_ctx: usize,
@@ -3428,6 +3444,118 @@ impl Qwen35VulkanSession {
             Qwen35OutMode::NoLogits
         };
         self.run_forward_rows(&[row], rope, mode, false)
+    }
+
+    /// Read back the exact live GPU `state_buf` and per-layer live KV cache ranges (`0..self.pos`)
+    /// into `out_bytes` via a single batched GPU copy to a cached host staging buffer, returning
+    /// the per-layer slice descriptors inside `out_bytes` ordered by layer index.
+    pub fn read_live_state_and_kv(
+        &mut self,
+        out_bytes: &mut Vec<u8>,
+    ) -> Result<Vec<LayerBufferSlice>, String> {
+        let cfg = &self.model.cfg;
+        let pos = self.pos;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let q8_live_bytes = pos * kv_dim;
+        let sc_live_bytes = pos * (kv_dim / 32) * 2;
+        let conv_bytes = cfg.ssm_conv_kernel.saturating_sub(1) * cfg.ssm_qkv_dim() * 4;
+        let s_bytes = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim() * 4;
+        let sc_conv_bytes = cfg
+            .conv_mix
+            .as_ref()
+            .map_or(0, |m| m.conv_kernel.saturating_sub(1) * cfg.hidden_size * 4);
+        let state_bytes = self.model.state_total_f32 * 4;
+
+        let mut slices = Vec::with_capacity(cfg.num_hidden_layers * 4);
+        let mut cursor = 0usize;
+        let state_dst_base = 0usize;
+        if state_bytes > 0 {
+            cursor += state_bytes;
+        }
+        let mut kv_copies: Vec<(usize, usize, usize, usize)> = Vec::new(); // (kv_buf_idx, src_off, dst_off, len)
+        for (l, layer) in self.model.layers.iter().enumerate() {
+            match &layer.spec {
+                VkLayerSpec::FullAttn { kv_buf_idx, .. } => {
+                    if pos > 0 {
+                        let pairs = [
+                            ("kv_k_q8", self.kv_k_q8 as usize * 4, q8_live_bytes, StateElemKind::I8),
+                            ("kv_k_sc", self.kv_k_sc as usize * 4, sc_live_bytes, StateElemKind::F16),
+                            ("kv_v_q8", self.kv_v_q8 as usize * 4, q8_live_bytes, StateElemKind::I8),
+                            ("kv_v_sc", self.kv_v_sc as usize * 4, sc_live_bytes, StateElemKind::F16),
+                        ];
+                        for (kind, src_off, len, elem_kind) in pairs {
+                            if len > 0 {
+                                let dst_off = cursor;
+                                cursor += len;
+                                kv_copies.push((*kv_buf_idx, src_off, dst_off, len));
+                                slices.push(LayerBufferSlice {
+                                    layer: l,
+                                    kind,
+                                    byte_offset: dst_off,
+                                    byte_len: len,
+                                    elem_kind,
+                                });
+                            }
+                        }
+                    }
+                }
+                VkLayerSpec::DeltaNet { state_conv_f32, state_s_f32, .. } => {
+                    if conv_bytes > 0 {
+                        slices.push(LayerBufferSlice {
+                            layer: l,
+                            kind: "dn_conv",
+                            byte_offset: state_dst_base + (*state_conv_f32 as usize) * 4,
+                            byte_len: conv_bytes,
+                            elem_kind: StateElemKind::F32,
+                        });
+                    }
+                    if s_bytes > 0 {
+                        slices.push(LayerBufferSlice {
+                            layer: l,
+                            kind: "dn_s",
+                            byte_offset: state_dst_base + (*state_s_f32 as usize) * 4,
+                            byte_len: s_bytes,
+                            elem_kind: StateElemKind::F32,
+                        });
+                    }
+                }
+                VkLayerSpec::ShortConv { state_conv_f32, .. } => {
+                    if sc_conv_bytes > 0 {
+                        slices.push(LayerBufferSlice {
+                            layer: l,
+                            kind: "sc_conv",
+                            byte_offset: state_dst_base + (*state_conv_f32 as usize) * 4,
+                            byte_len: sc_conv_bytes,
+                            elem_kind: StateElemKind::F32,
+                        });
+                    }
+                }
+            }
+        }
+
+        out_bytes.resize(cursor, 0);
+        if cursor == 0 {
+            return Ok(slices);
+        }
+
+        self.ensure_handoff_staging(cursor.max(256))?;
+        let staging = self.handoff_staging.as_ref().unwrap();
+        let vk = &self.model.vk;
+        vk.begin_batch()?;
+        if state_bytes > 0 {
+            if let Some(sb) = &self.state_buf {
+                vk.cmd_copy(sb, 0, &staging.buf, state_dst_base, state_bytes);
+            }
+        }
+        for &(kv_buf_idx, src_off, dst_off, len) in &kv_copies {
+            vk.cmd_copy(&self.kv_bufs[kv_buf_idx], src_off, &staging.buf, dst_off, len);
+        }
+        vk.submit_and_wait()?;
+        vk.invalidate_host_buf(staging, 0, cursor)?;
+        unsafe {
+            ptr::copy_nonoverlapping(staging.buf.mapped, out_bytes.as_mut_ptr(), cursor);
+        }
+        Ok(slices)
     }
 
     fn ensure_handoff_staging(&mut self, bytes: usize) -> Result<(), String> {
