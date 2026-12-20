@@ -102,7 +102,7 @@ h3 { font: 600 20px/1.3 var(--font-ui); letter-spacing: -.01em; }
 .vk { --c: var(--bar-2); }
 .hx { --c: var(--bar-3); }
 .speeds { margin-top: 48px; border-bottom: 1px solid var(--line); }
-.speeds .hd, .speeds summary { display: grid; grid-template-columns: 3fr 4fr 4fr 14px; gap: 0 clamp(12px, 4vw, 56px); align-items: center; }
+.speeds .hd, .speeds summary, .modes { display: grid; grid-template-columns: 3fr 4fr 4fr 14px; gap: 0 clamp(12px, 4vw, 56px); align-items: center; }
 .speeds .hd { padding-bottom: 10px; font: 400 13px/1.3 var(--font-mono); color: var(--text-muted); }
 .speeds details { border-top: 1px solid var(--line); }
 .speeds summary { min-height: 68px; padding: 10px 0; cursor: pointer; list-style: none; }
@@ -114,12 +114,19 @@ h3 { font: 600 20px/1.3 var(--font-ui); letter-spacing: -.01em; }
 .speeds .v b { display: block; font: 500 20px/1.2 var(--font-mono); }
 .speeds i { display: block; min-width: 3px; background: var(--c); }
 .speeds .v i { width: calc(var(--v) * 100%); height: 5px; margin-top: 7px; border-radius: 0 2px 2px 0; }
-.modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px clamp(32px, 5vw, 80px); margin-bottom: 24px; padding: 24px; background: var(--surface); border-radius: 12px; }
+.speeds b { white-space: nowrap; }
+.speeds b small { font-size: 13px; font-weight: 400; color: var(--text-muted); }
+/* the opened part keeps the columns of the list; its panel starts just left of the second one */
+.modes { --pad: 24px; align-items: start; padding: var(--pad) 0; margin-bottom: 24px; }
+.modes::before { content: ""; grid-area: 1 / 2 / 2 / -1; align-self: stretch; margin: calc(-1 * var(--pad)) 0 calc(-1 * var(--pad)) calc(-1 * var(--pad)); background: var(--surface); border-radius: 12px; }
+.modes > div { grid-row: 1; position: relative; }
+.modes > :first-child { grid-column: 2; }
+.modes > :last-child { grid-column: 3; }
 .modes h3 { font-size: 17px; }
 .modes p { margin-bottom: 10px; font-size: 15px; color: var(--text-muted); }
 .modes .r { display: flex; align-items: center; font: 400 14px/32px var(--font-mono); color: var(--text-muted); }
 .modes .r span { flex: none; width: 5.6em; }
-.modes .r i { flex: none; width: calc(var(--v) * (100% - 10.5em)); height: 16px; border-radius: 0 4px 4px 0; }
+.modes .r i { flex: none; width: calc(var(--v) * (100% - 13.2em)); height: 16px; border-radius: 0 4px 4px 0; }
 .modes .r b { margin-left: 10px; font: 500 16px/1 var(--font-mono); color: var(--text); }
 
 /* tables: real tables at every width, sized to fit a 360 px phone */
@@ -199,7 +206,10 @@ footer p { max-width: 34em; font-size: 15px; color: var(--text-muted); }
 }
 @media (max-width: 860px) {
   .about, .intro { grid-template-columns: minmax(0, 1fr); }
-  .modes { grid-template-columns: minmax(0, 1fr); }
+  .modes .r { flex-direction: column; align-items: flex-start; margin-top: 14px; line-height: 1.3; }
+  .modes .r span { width: auto; }
+  .modes .r b { margin: 4px 0 0; }
+  .modes .r i { order: 1; width: calc(var(--v) * 100%); height: 5px; margin-top: 6px; border-radius: 0 2px 2px 0; }
   .hand { flex-direction: column; }
   .hand .ar { flex: none; width: 1px; min-width: 0; height: 24px; align-self: flex-start; margin-left: 24px; }
   .hand .ar::after { right: auto; top: auto; bottom: 0; left: -4px; border: 4.5px solid transparent; border-top: 6px solid var(--text-muted); border-bottom: 0; }
@@ -221,14 +231,22 @@ footer p { max-width: 34em; font-size: 15px; color: var(--text-muted); }
   .shots .screen { max-width: none; aspect-ratio: 4 / 5; border-radius: 16px; }
   .shots .screen.end { display: flex; align-items: flex-end; }
   .speeds { margin-top: 32px; }
-  .speeds .hd, .speeds summary { grid-template-columns: 5fr 4fr 4fr 12px; }
+  .speeds .hd, .speeds summary, .modes { grid-template-columns: minmax(0, 5fr) minmax(94px, 4fr) minmax(94px, 4fr) 10px; column-gap: 8px; }
   .speeds .hd { font-size: 12px; }
   .speeds .n strong { font-size: 15px; }
-  .speeds .v b { font-size: 17px; }
-  .modes { padding: 16px; }
+  .speeds .v b { font-size: 16px; }
+  .speeds b small { font-size: 12px; }
+  .modes { --pad: 10px; }
+  .modes h3 { font-size: 15px; }
+  .modes p { font-size: 13px; }
+  .modes .r { font-size: 12px; }
   .tbl { font-size: 13px; }
   .tbl thead th { font-size: 12px; }
   .tbl th, .tbl td { padding-left: 8px; }
     .facts div { grid-template-columns: minmax(0, 1fr); gap: 0; }
+}
+@media (max-width: 350px) {
+  .speeds .hd, .speeds summary, .modes { grid-template-columns: minmax(0, 8fr) minmax(0, 5fr) minmax(0, 5fr) 10px; }
+  .speeds b small { display: block; }
 }
 @media print { .nav, .toggle, .copy { display: none !important; } }

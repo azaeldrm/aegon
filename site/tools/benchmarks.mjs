@@ -15,7 +15,7 @@ for (const m of models) {
 }
 
 const modesOf = (m) => MODES.filter(([mode]) => m[mode]);
-const KINDS = [["writes", "Decode speed", "How fast it writes the answer"], ["reads", "Prefill speed", "How fast it reads your prompt"]];
+const KINDS = [["writes", "Decode", "How fast it writes the answer"], ["reads", "Prefill", "How fast it reads your prompt"]];
 const shown = (m) => MODES.find(([mode]) => mode === (m.row ?? "hybrid")); // the row itself: Hybrid unless the model names another
 const top = (list) => Math.max(...list.map(Number));
 const most = Object.fromEntries(KINDS.map(([k]) => [k, top(models.map((m) => m[shown(m)[0]][k]))]));
@@ -23,11 +23,11 @@ const share = (v, max) => `style="--v:${(v / max).toFixed(4)}"`;
 
 const row = (m) => {
   const [mode, label, cls] = shown(m);
-  const figure = ([k]) => `<span class="v ${cls}"><b>${m[mode][k]}</b><i ${share(m[mode][k], most[k])}></i></span>`;
+  const figure = ([k]) => `<span class="v ${cls}"><b>${m[mode][k]}<small> tok/s</small></b><i ${share(m[mode][k], most[k])}></i></span>`;
   const bars = ([k, title, text]) => {
     const max = top(modesOf(m).map(([o]) => m[o][k])); // inside a model the bars compare its own modes
     return `          <div><h3>${title}</h3><p>${text}</p>
-${modesOf(m).map(([o, name, c]) => `            <div class="r ${c}"><span>${name}</span><i ${share(m[o][k], max)}></i><b>${m[o][k]}</b></div>`).join("\n")}
+${modesOf(m).map(([o, name, c]) => `            <div class="r ${c}"><span>${name}</span><i ${share(m[o][k], max)}></i><b>${m[o][k]}<small> tok/s</small></b></div>`).join("\n")}
           </div>`;
   };
   return `        <details name="model">
@@ -44,7 +44,7 @@ const from = html.indexOf(START), to = html.indexOf(END);
 if (from < 0 || to < from) throw new Error("index.html has lost its benchmarks markers");
 const next = `${html.slice(0, from)}${START}
       <div class="speeds">
-        <div class="hd" aria-hidden="true"><span>In tok/s</span><span>Decode</span><span>Prefill</span></div>
+        <div class="hd" aria-hidden="true"><span></span><span>Decode</span><span>Prefill</span></div>
 ${models.map(row).join("\n")}
       </div>
       ${html.slice(to)}`;
