@@ -15,7 +15,7 @@ for (const m of models) {
 }
 
 const modesOf = (m) => MODES.filter(([mode]) => m[mode]);
-const KINDS = [["writes", "Decode", "How fast it writes the answer"], ["reads", "Prefill", "How fast it reads your prompt"]];
+const KINDS = [["reads", "Prefill", "How fast it reads your prompt"], ["writes", "Decode", "How fast it writes the answer"]];
 const shown = (m) => MODES.find(([mode]) => mode === (m.row ?? "hybrid")); // the row itself: Hybrid unless the model names another
 const top = (list) => Math.max(...list.map(Number));
 const most = Object.fromEntries(KINDS.map(([k]) => [k, top(models.map((m) => m[shown(m)[0]][k]))]));
@@ -44,7 +44,7 @@ const from = html.indexOf(START), to = html.indexOf(END);
 if (from < 0 || to < from) throw new Error("index.html has lost its benchmarks markers");
 const next = `${html.slice(0, from)}${START}
       <div class="speeds">
-        <div class="hd" aria-hidden="true"><span></span><span>Decode</span><span>Prefill</span></div>
+        <div class="hd" aria-hidden="true"><span></span><span>Prefill</span><span>Decode</span></div>
 ${models.map(row).join("\n")}
       </div>
       ${html.slice(to)}`;
