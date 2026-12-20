@@ -6,7 +6,7 @@
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(constant_id = 0) const uint SPEC_GH = 4u;   // 1, 2, or 4 heads per workgroup
-layout(constant_id = 1) const uint SPEC_HD = 256u; // 128, 256, or 512
+layout(constant_id = 1) const uint SPEC_HD = 256u; // 64, 128, 256, or 512
 
 layout(std430, set = 0, binding = 0) readonly buffer QBuf     { vec4 q_in[]; };
 layout(std430, set = 0, binding = 1) readonly buffer KvBufU32 { uint kv_u32[]; };
@@ -168,7 +168,7 @@ void main() {
 
     bool k_u4_aligned = ((pc.k_q8_off & 3u) == 0u);
 
-    bool has0 = (SPEC_HD >= 256u) || (lid < 32u);
+    bool has0 = (SPEC_HD >= 256u) || (lid < hd4);
     bool has1 = (SPEC_HD == 512u);
 
     uint g0 = lid >> 3u;
@@ -191,7 +191,7 @@ void main() {
         uint valid_cnt = min(64u, cur_seq_len - t_base);
 
         // Phase 1: Score. For small/tail blocks (<=32 or <=16 tokens), split hd across idle threads.
-        uint k_split = (valid_cnt <= 16u && hd_sc >= 4u) ? 4u : ((valid_cnt <= 32u) ? 2u : 1u);
+        uint k_split = (valid_cnt <= 16u && hd_sc >= 4u) ? 4u : ((valid_cnt <= 32u && hd_sc >= 2u) ? 2u : 1u);
         uint t_mask = (64u / k_split) - 1u;
         uint t_mine = lid & t_mask;
         uint part_id = lid / (64u / k_split);

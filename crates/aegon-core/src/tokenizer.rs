@@ -1,10 +1,57 @@
 //! Compact binary BPE tokenizer (`AEGTOK1`) compiled from HuggingFace `tokenizer.json`.
 //! Loads in ~5 ms on mobile with zero JSON parsing overhead.
 
-use std::collections::HashMap;
-use crate::json::parse_json;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+
+use crate::json::{JsonValue, parse_json};
 
 const TOK_MAGIC: [u8; 8] = *b"AEGTOK1\0";
+
+/// Known HuggingFace ByteLevel regex strings.
+const REGEX_NUM_1_3: &str = r"\p{N}{1,3}";
+const REGEX_CL100K_QWEN: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Pre-tokenizer variant encoded in bits `[4:2]` of the trailing `AEGTOK1` flags byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreTokenizer {
+    /// Legacy SentencePiece (`' '` -> `'▁'`), used by Gemma 4.
+    SentencePiece = 0,
+    /// Legacy GGUF Qwen GPT-2 pre-tokenizer (preserved verbatim for existing GGUF & `.aegon` files).
+    LegacyQwenGpt2 = 0x10,
+    /// Standard GPT-2 ByteLevel (`ByteLevel { use_regex: true }`, e.g. Granite 4.2).
+    ByteLevelGpt2 = 1,
+    /// MiniCPM5 sequence: `Split(\p{N}{1,3})` -> `Split(cl100k/Qwen)` -> `ByteLevel(use_regex=false)`.
+    ByteLevelCl100kNum3 = 2,
+    /// `Split(cl100k/Qwen)` -> `ByteLevel(use_regex=false)`.
+    ByteLevelCl100k = 3,
+}
+
+impl PreTokenizer {
+    #[inline]
+    fn flag_bits(self) -> u8 {
+        match self {
+            Self::SentencePiece | Self::LegacyQwenGpt2 => 0,
+            Self::ByteLevelGpt2 => 1,
+            Self::ByteLevelCl100kNum3 => 2,
+            Self::ByteLevelCl100k => 3,
+        }
+    }
+
+    #[inline]
+    fn from_flag_bits(is_gpt2: bool, bits: u8) -> Self {
+        if !is_gpt2 {
+            return Self::SentencePiece;
+        }
+        match bits {
+            1 => Self::ByteLevelGpt2,
+            2 => Self::ByteLevelCl100kNum3,
+            3 => Self::ByteLevelCl100k,
+            _ => Self::LegacyQwenGpt2,
+        }
+    }
+}
 
 pub struct AegonTokenizer {
     pub vocab: Vec<String>,
@@ -19,24 +66,58 @@ pub struct AegonTokenizer {
     pub is_gpt2_byte_bpe: bool,
     /// Whether BOS should be prepended by default for this model family.
     pub add_bos_default: bool,
+    /// Pre-tokenizer variant used to split text segments before BPE merging.
+    pub pre_tokenizer: PreTokenizer,
 }
+
+/// Precomputed GPT-2 `bytes_to_unicode()` table.
+const GPT2_BYTE_TO_CHAR: [char; 256] = {
+    let mut table = ['\0'; 256];
+    let mut extra = 0u32;
+    let mut b = 0usize;
+    while b < 256 {
+        let printable = (b >= b'!' as usize && b <= b'~' as usize)
+            || (b >= 0xA1 && b <= 0xAC)
+            || (b >= 0xAE && b <= 0xFF);
+        if printable {
+            table[b] = b as u8 as char;
+        } else {
+            table[b] = match char::from_u32(256 + extra) {
+                Some(c) => c,
+                None => '\0',
+            };
+            extra += 1;
+        }
+        b += 1;
+    }
+    table
+};
+
+/// Precomputed inverse for U+0100..U+0144 (68 non-printable bytes).
+const GPT2_EXTRA_TO_BYTE: [u8; 68] = {
+    let mut table = [0u8; 68];
+    let mut extra = 0usize;
+    let mut b = 0usize;
+    while b < 256 {
+        let printable = (b >= b'!' as usize && b <= b'~' as usize)
+            || (b >= 0xA1 && b <= 0xAC)
+            || (b >= 0xAE && b <= 0xFF);
+        if !printable {
+            table[extra] = b as u8;
+            extra += 1;
+        }
+        b += 1;
+    }
+    table
+};
 
 /// Standard GPT-2 `bytes_to_unicode()` bijective mapping (256 bytes -> printable Unicode chars).
+#[inline]
 fn gpt2_byte_to_char(b: u8) -> char {
-    match b {
-        b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => b as char,
-        _ => {
-            let mut n = 0u32;
-            for x in 0..b {
-                if !matches!(x, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
-                    n += 1;
-                }
-            }
-            char::from_u32(256 + n).unwrap()
-        }
-    }
+    GPT2_BYTE_TO_CHAR[b as usize]
 }
 
+#[inline]
 fn gpt2_char_to_byte(c: char) -> Option<u8> {
     let cp = c as u32;
     if cp < 256 {
@@ -47,31 +128,577 @@ fn gpt2_char_to_byte(c: char) -> Option<u8> {
         return None;
     }
     if (256..256 + 68).contains(&cp) {
-        let target = cp - 256;
-        let mut n = 0u32;
-        for x in 0u8..=255 {
-            if !matches!(x, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
-                if n == target {
-                    return Some(x);
-                }
-                n += 1;
+        return Some(GPT2_EXTRA_TO_BYTE[(cp - 256) as usize]);
+    }
+    None
+}
+
+/// Code points that have Unicode `Alphabetic` (and not `Number`) but are NOT in General Category
+/// `L` (`\p{L}`), e.g., combining vowel signs (`Mc`/`Mn`) and enclosed letters (`So`).
+const NON_LETTER_ALPHABETIC: &[(u32, u32)] = &[
+    (0x0345, 0x0345), (0x0363, 0x036F), (0x05B0, 0x05BD), (0x05BF, 0x05BF), (0x05C1, 0x05C2), (0x05C4, 0x05C5), (0x05C7, 0x05C9), (0x0610, 0x061A),
+    (0x064B, 0x0657), (0x0659, 0x065F), (0x0670, 0x0670), (0x06D6, 0x06DC), (0x06E1, 0x06E4), (0x06E7, 0x06E8), (0x06ED, 0x06ED), (0x0711, 0x0711),
+    (0x0730, 0x073F), (0x07A6, 0x07B0), (0x0816, 0x0817), (0x081B, 0x0823), (0x0825, 0x0827), (0x0829, 0x082C), (0x0897, 0x0897), (0x08D4, 0x08DF),
+    (0x08E3, 0x08E9), (0x08F0, 0x0903), (0x093A, 0x093B), (0x093E, 0x094C), (0x094E, 0x094F), (0x0955, 0x0957), (0x0962, 0x0963), (0x0981, 0x0983),
+    (0x09BE, 0x09C4), (0x09C7, 0x09C8), (0x09CB, 0x09CC), (0x09D7, 0x09D7), (0x09E2, 0x09E3), (0x0A01, 0x0A03), (0x0A3E, 0x0A42), (0x0A47, 0x0A48),
+    (0x0A4B, 0x0A4C), (0x0A51, 0x0A51), (0x0A70, 0x0A71), (0x0A75, 0x0A75), (0x0A81, 0x0A83), (0x0ABE, 0x0AC5), (0x0AC7, 0x0AC9), (0x0ACB, 0x0ACC),
+    (0x0AE2, 0x0AE3), (0x0AFA, 0x0AFC), (0x0B01, 0x0B03), (0x0B3E, 0x0B44), (0x0B47, 0x0B48), (0x0B4B, 0x0B4C), (0x0B56, 0x0B57), (0x0B62, 0x0B63),
+    (0x0B82, 0x0B82), (0x0BBE, 0x0BC2), (0x0BC6, 0x0BC8), (0x0BCA, 0x0BCC), (0x0BD7, 0x0BD7), (0x0C00, 0x0C04), (0x0C3E, 0x0C44), (0x0C46, 0x0C48),
+    (0x0C4A, 0x0C4C), (0x0C55, 0x0C56), (0x0C62, 0x0C63), (0x0C81, 0x0C83), (0x0CBE, 0x0CC4), (0x0CC6, 0x0CC8), (0x0CCA, 0x0CCC), (0x0CD5, 0x0CD6),
+    (0x0CE2, 0x0CE3), (0x0CF3, 0x0CF3), (0x0D00, 0x0D03), (0x0D3E, 0x0D44), (0x0D46, 0x0D48), (0x0D4A, 0x0D4C), (0x0D57, 0x0D57), (0x0D62, 0x0D63),
+    (0x0D81, 0x0D83), (0x0DCF, 0x0DD4), (0x0DD6, 0x0DD6), (0x0DD8, 0x0DDF), (0x0DF2, 0x0DF3), (0x0E31, 0x0E31), (0x0E34, 0x0E3A), (0x0E4D, 0x0E4D),
+    (0x0EB1, 0x0EB1), (0x0EB4, 0x0EB9), (0x0EBB, 0x0EBC), (0x0ECD, 0x0ECD), (0x0F71, 0x0F83), (0x0F8D, 0x0F97), (0x0F99, 0x0FBC), (0x102B, 0x1036),
+    (0x1038, 0x1038), (0x103B, 0x103E), (0x1056, 0x1059), (0x105E, 0x1060), (0x1062, 0x1064), (0x1067, 0x106D), (0x1071, 0x1074), (0x1082, 0x108D),
+    (0x108F, 0x108F), (0x109A, 0x109D), (0x1712, 0x1713), (0x1732, 0x1733), (0x1752, 0x1753), (0x1772, 0x1773), (0x17B6, 0x17C8), (0x1885, 0x1886),
+    (0x18A9, 0x18A9), (0x1920, 0x192B), (0x1930, 0x1938), (0x1A17, 0x1A1B), (0x1A55, 0x1A5E), (0x1A61, 0x1A74), (0x1ABF, 0x1AC0), (0x1ACC, 0x1ACE),
+    (0x1B00, 0x1B04), (0x1B35, 0x1B43), (0x1B80, 0x1B82), (0x1BA1, 0x1BA9), (0x1BAC, 0x1BAD), (0x1BE7, 0x1BF1), (0x1C24, 0x1C36), (0x1DD3, 0x1DF4),
+    (0x24B6, 0x24E9), (0x2DE0, 0x2DFF), (0xA674, 0xA67B), (0xA69E, 0xA69F), (0xA802, 0xA802), (0xA80B, 0xA80B), (0xA823, 0xA827), (0xA880, 0xA881),
+    (0xA8B4, 0xA8C3), (0xA8C5, 0xA8C5), (0xA8FF, 0xA8FF), (0xA926, 0xA92A), (0xA947, 0xA952), (0xA980, 0xA983), (0xA9B4, 0xA9BF), (0xA9E5, 0xA9E5),
+    (0xAA29, 0xAA36), (0xAA43, 0xAA43), (0xAA4C, 0xAA4D), (0xAA7B, 0xAA7D), (0xAAB0, 0xAAB0), (0xAAB2, 0xAAB4), (0xAAB7, 0xAAB8), (0xAABE, 0xAABE),
+    (0xAAEB, 0xAAEF), (0xAAF5, 0xAAF5), (0xABE3, 0xABEA), (0xFB1E, 0xFB1E), (0x10376, 0x1037A), (0x10A01, 0x10A03), (0x10A05, 0x10A06), (0x10A0C, 0x10A0F),
+    (0x10D24, 0x10D27), (0x10D69, 0x10D69), (0x10EAB, 0x10EAC), (0x10ECB, 0x10ECD), (0x10EF3, 0x10EF3), (0x10EF5, 0x10EF5), (0x10EF7, 0x10EF8), (0x10EFA, 0x10EFC),
+    (0x11000, 0x11002), (0x11038, 0x11045), (0x11073, 0x11074), (0x11080, 0x11082), (0x110B0, 0x110B8), (0x110C2, 0x110C2), (0x11100, 0x11102), (0x11127, 0x11132),
+    (0x11145, 0x11146), (0x11180, 0x11182), (0x111B3, 0x111BF), (0x111CE, 0x111CF), (0x1122C, 0x11234), (0x11237, 0x11237), (0x1123E, 0x1123E), (0x11241, 0x11241),
+    (0x112DF, 0x112E8), (0x11300, 0x11303), (0x1133E, 0x11344), (0x11347, 0x11348), (0x1134B, 0x1134C), (0x11357, 0x11357), (0x11362, 0x11363), (0x113B8, 0x113C0),
+    (0x113C2, 0x113C2), (0x113C5, 0x113C5), (0x113C7, 0x113CA), (0x113CC, 0x113CD), (0x11435, 0x11441), (0x11443, 0x11445), (0x114B0, 0x114C1), (0x115AF, 0x115B5),
+    (0x115B8, 0x115BE), (0x115DC, 0x115DD), (0x11630, 0x1163E), (0x11640, 0x11640), (0x116AB, 0x116B5), (0x1171D, 0x1172A), (0x1182C, 0x11838), (0x11930, 0x11935),
+    (0x11937, 0x11938), (0x1193B, 0x1193C), (0x11940, 0x11940), (0x11942, 0x11942), (0x119D1, 0x119D7), (0x119DA, 0x119DF), (0x119E4, 0x119E4), (0x11A01, 0x11A0A),
+    (0x11A35, 0x11A39), (0x11A3B, 0x11A3E), (0x11A51, 0x11A5B), (0x11A8A, 0x11A97), (0x11B60, 0x11B67), (0x11C2F, 0x11C36), (0x11C38, 0x11C3E), (0x11C92, 0x11CA7),
+    (0x11CA9, 0x11CB6), (0x11D31, 0x11D36), (0x11D3A, 0x11D3A), (0x11D3C, 0x11D3D), (0x11D3F, 0x11D41), (0x11D43, 0x11D43), (0x11D47, 0x11D47), (0x11D8A, 0x11D8E),
+    (0x11D90, 0x11D91), (0x11D93, 0x11D96), (0x11DF0, 0x11DF0), (0x11EF3, 0x11EF6), (0x11F00, 0x11F01), (0x11F03, 0x11F03), (0x11F34, 0x11F3A), (0x11F3E, 0x11F40),
+    (0x1611E, 0x1612E), (0x16F4F, 0x16F4F), (0x16F51, 0x16F87), (0x16F8F, 0x16F92), (0x16FF0, 0x16FF1), (0x1BC9E, 0x1BC9E), (0x1E000, 0x1E006), (0x1E008, 0x1E018),
+    (0x1E01B, 0x1E021), (0x1E023, 0x1E024), (0x1E026, 0x1E02A), (0x1E08F, 0x1E08F), (0x1E6E3, 0x1E6E3), (0x1E6E6, 0x1E6E6), (0x1E6EE, 0x1E6EF), (0x1E6F5, 0x1E6F5),
+    (0x1E947, 0x1E947), (0x1F130, 0x1F149), (0x1F150, 0x1F169), (0x1F170, 0x1F189),
+];
+
+/// Exact Unicode General Category `Letter` (`\p{L}`): `Lu | Ll | Lt | Lm | Lo`.
+#[inline]
+fn is_unicode_letter(c: char) -> bool {
+    let cp = c as u32;
+    if cp < 0x80 {
+        return c.is_ascii_alphabetic();
+    }
+    if !c.is_alphabetic() || c.is_numeric() {
+        return false;
+    }
+    if cp < 0x0345 {
+        return true;
+    }
+    NON_LETTER_ALPHABETIC
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
             }
+        })
+        .is_err()
+}
+
+/// Exact Unicode General Category `Number` (`\p{N}`): `Nd | Nl | No`.
+#[inline]
+fn is_unicode_number(c: char) -> bool {
+    c.is_numeric()
+}
+
+/// Exact regex `\s` (Unicode `White_Space`).
+#[inline]
+fn is_unicode_ws(c: char) -> bool {
+    c.is_whitespace()
+}
+
+fn check_byte_level_node(v: &JsonValue, expect_use_regex: bool) -> Result<(), String> {
+    if v.get("type").and_then(JsonValue::as_str) != Some("ByteLevel") {
+        return Err("expected ByteLevel pre_tokenizer node".into());
+    }
+    if v.get("add_prefix_space").and_then(JsonValue::as_bool).unwrap_or(false) {
+        return Err("unsupported ByteLevel pre_tokenizer with add_prefix_space=true".into());
+    }
+    let use_regex = v.get("use_regex").and_then(JsonValue::as_bool).unwrap_or(true);
+    if use_regex != expect_use_regex {
+        return Err(format!(
+            "unsupported ByteLevel pre_tokenizer with use_regex={use_regex}"
+        ));
+    }
+    Ok(())
+}
+
+fn extract_isolated_split_regex(v: &JsonValue) -> Result<&str, String> {
+    if v.get("type").and_then(JsonValue::as_str) != Some("Split") {
+        return Err("expected Split pre_tokenizer node".into());
+    }
+    let behavior = v.get("behavior").and_then(JsonValue::as_str).unwrap_or("");
+    if behavior != "Isolated" {
+        return Err(format!("unsupported Split pre_tokenizer behavior '{behavior}'"));
+    }
+    if v.get("invert").and_then(JsonValue::as_bool).unwrap_or(false) {
+        return Err("unsupported Split pre_tokenizer with invert=true".into());
+    }
+    v.get("pattern")
+        .and_then(|p| p.get("Regex"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "unsupported Split pre_tokenizer pattern (expected Regex)".into())
+}
+
+fn detect_hf_pre_tokenizer(root: &JsonValue) -> Result<PreTokenizer, String> {
+    let pre = match root.get("pre_tokenizer") {
+        None | Some(JsonValue::Null) => return Ok(PreTokenizer::SentencePiece),
+        Some(v) => v,
+    };
+    let ptype = pre
+        .get("type")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "pre_tokenizer missing 'type'".to_string())?;
+
+    match ptype {
+        "ByteLevel" => {
+            check_byte_level_node(pre, true)?;
+            if !matches!(root.get("normalizer"), None | Some(JsonValue::Null)) {
+                return Err("unsupported non-null normalizer with ByteLevel pre_tokenizer".into());
+            }
+            Ok(PreTokenizer::ByteLevelGpt2)
+        }
+        "Sequence" => {
+            let items = pre
+                .get("pretokenizers")
+                .and_then(JsonValue::as_arr)
+                .ok_or_else(|| "Sequence pre_tokenizer missing 'pretokenizers'".to_string())?;
+            if items.len() == 3 {
+                let r0 = extract_isolated_split_regex(&items[0])?;
+                let r1 = extract_isolated_split_regex(&items[1])?;
+                check_byte_level_node(&items[2], false)?;
+                if r0 == REGEX_NUM_1_3 && r1 == REGEX_CL100K_QWEN {
+                    if !matches!(root.get("normalizer"), None | Some(JsonValue::Null)) {
+                        return Err(
+                            "unsupported non-null normalizer with ByteLevel pre_tokenizer".into(),
+                        );
+                    }
+                    return Ok(PreTokenizer::ByteLevelCl100kNum3);
+                }
+                return Err(format!(
+                    "unsupported Sequence Split regexes: [{r0:?}, {r1:?}]"
+                ));
+            }
+            if items.len() == 2 {
+                let r0 = extract_isolated_split_regex(&items[0])?;
+                check_byte_level_node(&items[1], false)?;
+                if r0 == REGEX_CL100K_QWEN {
+                    if !matches!(root.get("normalizer"), None | Some(JsonValue::Null)) {
+                        return Err(
+                            "unsupported non-null normalizer with ByteLevel pre_tokenizer".into(),
+                        );
+                    }
+                    return Ok(PreTokenizer::ByteLevelCl100k);
+                }
+                return Err(format!("unsupported Sequence Split regex: {r0:?}"));
+            }
+            Err(format!(
+                "unsupported Sequence pre_tokenizer with {} stages",
+                items.len()
+            ))
+        }
+        // Gemma 4 SentencePiece-style pre_tokenizer: Split on literal " "
+        "Split" => {
+            let is_space_split = pre
+                .get("pattern")
+                .and_then(|p| p.get("String"))
+                .and_then(JsonValue::as_str)
+                == Some(" ");
+            if is_space_split {
+                Ok(PreTokenizer::SentencePiece)
+            } else {
+                Err("unsupported Split pre_tokenizer in tokenizer.json".into())
+            }
+        }
+        other => Err(format!("unsupported tokenizer pre_tokenizer type '{other}'")),
+    }
+}
+
+/// Match `'s|'t|'re|'ve|'m|'ll|'d` at byte index `i` (case-sensitive if `!ci`, ASCII case-insensitive if `ci`).
+#[inline]
+fn match_contraction(bytes: &[u8], i: usize, ci: bool) -> Option<usize> {
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let b1 = *bytes.get(i + 1)?;
+    let l1 = if ci { b1.to_ascii_lowercase() } else { b1 };
+    if matches!(l1, b's' | b't' | b'm' | b'd') {
+        return Some(2);
+    }
+    if let Some(&b2) = bytes.get(i + 2) {
+        let l2 = if ci { b2.to_ascii_lowercase() } else { b2 };
+        if matches!((l1, l2), (b'r', b'e') | (b'v', b'e') | (b'l', b'l')) {
+            return Some(3);
         }
     }
     None
 }
 
+/// Split `seg` using GPT-2 regex:
+/// `'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`
+fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // 1. Case-sensitive English contractions
+        if let Some(m) = match_contraction(bytes, i, false) {
+            emit(&seg[i..i + m]);
+            i += m;
+            continue;
+        }
+        let start = i;
+        let ch = seg[i..].chars().next().unwrap();
+        let after_first = i + ch.len_utf8();
+
+        // 2. ` ?\p{L}+`
+        if is_unicode_letter(ch) {
+            let mut j = after_first;
+            while j < len {
+                let c = seg[j..].chars().next().unwrap();
+                if is_unicode_letter(c) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            emit(&seg[start..j]);
+            i = j;
+            continue;
+        }
+        if ch == ' ' && after_first < len {
+            let next_c = seg[after_first..].chars().next().unwrap();
+            if is_unicode_letter(next_c) {
+                let mut j = after_first + next_c.len_utf8();
+                while j < len {
+                    let c = seg[j..].chars().next().unwrap();
+                    if is_unicode_letter(c) {
+                        j += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                emit(&seg[start..j]);
+                i = j;
+                continue;
+            }
+            // 3. ` ?\p{N}+` (with leading space)
+            if is_unicode_number(next_c) {
+                let mut j = after_first + next_c.len_utf8();
+                while j < len {
+                    let c = seg[j..].chars().next().unwrap();
+                    if is_unicode_number(c) {
+                        j += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                emit(&seg[start..j]);
+                i = j;
+                continue;
+            }
+            // 4. ` ?[^\s\p{L}\p{N}]+` (with leading space)
+            if !is_unicode_ws(next_c) {
+                let mut j = after_first + next_c.len_utf8();
+                while j < len {
+                    let c = seg[j..].chars().next().unwrap();
+                    if !is_unicode_ws(c) && !is_unicode_letter(c) && !is_unicode_number(c) {
+                        j += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                emit(&seg[start..j]);
+                i = j;
+                continue;
+            }
+        }
+
+        // 3. `\p{N}+` (no leading space)
+        if is_unicode_number(ch) {
+            let mut j = after_first;
+            while j < len {
+                let c = seg[j..].chars().next().unwrap();
+                if is_unicode_number(c) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            emit(&seg[start..j]);
+            i = j;
+            continue;
+        }
+
+        // 4. `[^\s\p{L}\p{N}]+` (no leading space)
+        if !is_unicode_ws(ch) {
+            let mut j = after_first;
+            while j < len {
+                let c = seg[j..].chars().next().unwrap();
+                if !is_unicode_ws(c) && !is_unicode_letter(c) && !is_unicode_number(c) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            emit(&seg[start..j]);
+            i = j;
+            continue;
+        }
+
+        // 5 & 6. `\s+(?!\S)|\s+`
+        let mut j = after_first;
+        let mut prev_j = start;
+        while j < len {
+            let c = seg[j..].chars().next().unwrap();
+            if is_unicode_ws(c) {
+                prev_j = j;
+                j += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let end = if j == len {
+            // Reached EOF: `\s+(?!\S)` matches entire whitespace run
+            j
+        } else if prev_j > start {
+            // 2+ whitespace chars followed by `\S`: `\s+(?!\S)` backtracks 1 char
+            prev_j
+        } else {
+            // Single whitespace char followed by `\S`: falls through to `\s+`
+            j
+        };
+        emit(&seg[start..end]);
+        i = end;
+    }
+}
+
+/// Split `seg` using cl100k/Qwen regex:
+/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn split_cl100k_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        // 1. Case-insensitive English contractions
+        if let Some(m) = match_contraction(bytes, i, true) {
+            emit(&seg[i..i + m]);
+            i += m;
+            continue;
+        }
+        let start = i;
+        let ch = seg[i..].chars().next().unwrap();
+        let after_first = i + ch.len_utf8();
+
+        // 2. `[^\r\n\p{L}\p{N}]?\p{L}+`
+        if is_unicode_letter(ch) {
+            let mut j = after_first;
+            while j < len {
+                let c = seg[j..].chars().next().unwrap();
+                if is_unicode_letter(c) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            emit(&seg[start..j]);
+            i = j;
+            continue;
+        }
+        if ch != '\r' && ch != '\n' && !is_unicode_number(ch) && after_first < len {
+            let next_c = seg[after_first..].chars().next().unwrap();
+            if is_unicode_letter(next_c) {
+                let mut j = after_first + next_c.len_utf8();
+                while j < len {
+                    let c = seg[j..].chars().next().unwrap();
+                    if is_unicode_letter(c) {
+                        j += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                emit(&seg[start..j]);
+                i = j;
+                continue;
+            }
+        }
+
+        // 3. `\p{N}+`
+        if is_unicode_number(ch) {
+            let mut j = after_first;
+            while j < len {
+                let c = seg[j..].chars().next().unwrap();
+                if is_unicode_number(c) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            emit(&seg[start..j]);
+            i = j;
+            continue;
+        }
+
+        // 4. ` ?[^\s\p{L}\p{N}]+[\r\n]*`
+        let match_punct = if !is_unicode_ws(ch) {
+            Some(after_first)
+        } else if ch == ' ' && after_first < len {
+            let nc = seg[after_first..].chars().next().unwrap();
+            if !is_unicode_ws(nc) && !is_unicode_letter(nc) && !is_unicode_number(nc) {
+                Some(after_first + nc.len_utf8())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(mut j) = match_punct {
+            while j < len {
+                let c = seg[j..].chars().next().unwrap();
+                if !is_unicode_ws(c) && !is_unicode_letter(c) && !is_unicode_number(c) {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            while j < len && (bytes[j] == b'\r' || bytes[j] == b'\n') {
+                j += 1;
+            }
+            emit(&seg[start..j]);
+            i = j;
+            continue;
+        }
+
+        // 5, 6, 7. `\s*[\r\n]+|\s+(?!\S)|\s+`
+        // Scan maximal whitespace run and track last `\r`/`\n` position and penultimate ws start.
+        let mut j = after_first;
+        let mut prev_j = start;
+        let mut last_nl_end = if ch == '\r' || ch == '\n' {
+            Some(after_first)
+        } else {
+            None
+        };
+        while j < len {
+            let c = seg[j..].chars().next().unwrap();
+            if is_unicode_ws(c) {
+                prev_j = j;
+                let nj = j + c.len_utf8();
+                if c == '\r' || c == '\n' {
+                    last_nl_end = Some(nj);
+                }
+                j = nj;
+            } else {
+                break;
+            }
+        }
+        let end = if let Some(nl_end) = last_nl_end {
+            // 5. `\s*[\r\n]+`
+            nl_end
+        } else if j == len {
+            // 6. `\s+(?!\S)` at EOF
+            j
+        } else if prev_j > start {
+            // 6. `\s+(?!\S)` with 2+ ws chars before `\S`
+            prev_j
+        } else {
+            // 7. `\s+`
+            j
+        };
+        emit(&seg[start..end]);
+        i = end;
+    }
+}
+
+/// First-stage isolated split on `\p{N}{1,3}`, then second-stage `split_cl100k_regex`.
+fn split_num3_then_cl100k<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
+    let len = seg.len();
+    let mut i = 0usize;
+    let mut non_num_start = 0usize;
+    while i < len {
+        let ch = seg[i..].chars().next().unwrap();
+        if is_unicode_number(ch) {
+            if i > non_num_start {
+                split_cl100k_regex(&seg[non_num_start..i], &mut emit);
+            }
+            let num_start = i;
+            let mut count = 0usize;
+            while i < len && count < 3 {
+                let c = seg[i..].chars().next().unwrap();
+                if is_unicode_number(c) {
+                    i += c.len_utf8();
+                    count += 1;
+                } else {
+                    break;
+                }
+            }
+            emit(&seg[num_start..i]);
+            non_num_start = i;
+        } else {
+            i += ch.len_utf8();
+        }
+    }
+    if non_num_start < len {
+        split_cl100k_regex(&seg[non_num_start..], &mut emit);
+    }
+}
+
 impl AegonTokenizer {
     /// Compile a HuggingFace `tokenizer.json` into our compact `AEGTOK1` binary blob.
+    /// Keeps exact legacy output for Gemma 4 SentencePiece tokenizers.
     pub fn compile_hf_json(json_bytes: &[u8]) -> Result<Vec<u8>, String> {
+        Self::compile_hf_json_with_config(json_bytes, None, None, None)
+    }
+
+    /// Compile a HuggingFace `tokenizer.json` with optional `bos_id`, `eos_id`, and
+    /// `add_bos_default` overrides sourced from `config.json` / chat template metadata.
+    pub fn compile_hf_json_with_config(
+        json_bytes: &[u8],
+        bos_override: Option<u32>,
+        eos_override: Option<u32>,
+        add_bos_override: Option<bool>,
+    ) -> Result<Vec<u8>, String> {
         let root = parse_json(json_bytes)?;
+        let pretok = detect_hf_pre_tokenizer(&root)?;
+        let is_byte_level = pretok != PreTokenizer::SentencePiece;
+
         let model = root.get("model").ok_or("missing model in tokenizer.json")?;
         let vocab_obj = model
             .get("vocab")
             .and_then(|v| v.as_obj())
             .ok_or("missing model.vocab")?;
 
-        let vocab_size = vocab_obj.len();
+        // Special / added tokens (must be scanned first so vocab covers IDs beyond model.vocab)
+        let mut special_tokens: Vec<(String, u32)> = Vec::new();
+        let mut max_added_id = 0usize;
+        if let Some(arr) = root.get("added_tokens").and_then(|v| v.as_arr()) {
+            for item in arr {
+                if let (Some(content), Some(id)) = (
+                    item.get("content").and_then(|v| v.as_str()),
+                    item.get("id").and_then(|v| v.as_u64()),
+                ) {
+                    if !content.is_empty() {
+                        special_tokens.push((content.to_string(), id as u32));
+                    }
+                    let idu = id as usize;
+                    if idu + 1 > max_added_id {
+                        max_added_id = idu + 1;
+                    }
+                }
+            }
+        }
+        // Longest-first for greedy matching
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let mut max_vocab_id = vocab_obj.len();
+        for id_val in vocab_obj.values() {
+            let id = id_val.as_usize().ok_or("bad vocab id")?;
+            if id + 1 > max_vocab_id {
+                max_vocab_id = id + 1;
+            }
+        }
+        let vocab_size = max_vocab_id.max(max_added_id);
         let mut vocab = vec![String::new(); vocab_size];
         let mut tok_to_id: HashMap<&str, u32> = HashMap::with_capacity(vocab_size);
         for (tok, id_val) in vocab_obj {
@@ -81,30 +708,23 @@ impl AegonTokenizer {
                 tok_to_id.insert(tok.as_str(), id as u32);
             }
         }
-
-        // Byte fallback tokens <0x00>..<0xFF>
-        let mut byte_tokens = [0u32; 256];
-        for b in 0..256usize {
-            let name = format!("<0x{b:02X}>");
-            if let Some(&id) = tok_to_id.get(name.as_str()) {
-                byte_tokens[b] = id;
+        for (content, id) in &special_tokens {
+            let idu = *id as usize;
+            if idu < vocab_size && vocab[idu].is_empty() {
+                vocab[idu] = content.clone();
             }
         }
 
-        // Special / added tokens
-        let mut special_tokens: Vec<(String, u32)> = Vec::new();
-        if let Some(arr) = root.get("added_tokens").and_then(|v| v.as_arr()) {
-            for item in arr {
-                if let (Some(content), Some(id)) = (
-                    item.get("content").and_then(|v| v.as_str()),
-                    item.get("id").and_then(|v| v.as_u64()),
-                ) {
-                    special_tokens.push((content.to_string(), id as u32));
+        // Byte fallback tokens <0x00>..<0xFF> (SentencePiece only)
+        let mut byte_tokens = [0u32; 256];
+        if !is_byte_level {
+            for b in 0..256usize {
+                let name = format!("<0x{b:02X}>");
+                if let Some(&id) = tok_to_id.get(name.as_str()) {
+                    byte_tokens[b] = id;
                 }
             }
         }
-        // Longest-first for greedy matching
-        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
         // BPE merges
         let merges_arr = model
@@ -140,14 +760,28 @@ impl AegonTokenizer {
             }
         }
 
+        let lookup_special = |name: &str| -> Option<u32> {
+            tok_to_id
+                .get(name)
+                .copied()
+                .or_else(|| special_tokens.iter().find(|(s, _)| s == name).map(|(_, id)| *id))
+        };
+        let bos_id = bos_override
+            .or_else(|| lookup_special("<bos>"))
+            .or_else(|| lookup_special("<s>"))
+            .unwrap_or(2);
+        let eos_id = eos_override
+            .or_else(|| lookup_special("<eos>"))
+            .or_else(|| lookup_special("</s>"))
+            .or_else(|| lookup_special("<|im_end|>"))
+            .unwrap_or(1);
+
         // Serialize AEGTOK1 binary
         let mut out = Vec::with_capacity(10 * 1024 * 1024);
         out.extend_from_slice(&TOK_MAGIC);
         out.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
         out.extend_from_slice(&(merges.len() as u32).to_le_bytes());
         out.extend_from_slice(&(special_tokens.len() as u32).to_le_bytes());
-        let bos_id = tok_to_id.get("<bos>").copied().unwrap_or(2);
-        let eos_id = tok_to_id.get("<eos>").copied().unwrap_or(1);
         out.extend_from_slice(&bos_id.to_le_bytes());
         out.extend_from_slice(&eos_id.to_le_bytes());
         for &bt in &byte_tokens {
@@ -168,6 +802,14 @@ impl AegonTokenizer {
             out.extend_from_slice(&id.to_le_bytes());
             out.extend_from_slice(&(b.len() as u16).to_le_bytes());
             out.extend_from_slice(b);
+        }
+        // Only emit the trailing flags byte when needed so legacy Gemma 4 blobs stay byte-identical.
+        if is_byte_level || add_bos_override.is_some() {
+            let add_bos_def = add_bos_override.unwrap_or(!is_byte_level);
+            let flags: u8 = (is_byte_level as u8)
+                | ((add_bos_def as u8) << 1)
+                | ((pretok.flag_bits() & 0x07) << 2);
+            out.push(flags);
         }
         Ok(out)
     }
@@ -209,7 +851,9 @@ impl AegonTokenizer {
             out.extend_from_slice(&(len as u16).to_le_bytes());
             out.extend_from_slice(&b[..len]);
         }
-        let flags: u8 = (self.is_gpt2_byte_bpe as u8) | ((self.add_bos_default as u8) << 1);
+        let flags: u8 = (self.is_gpt2_byte_bpe as u8)
+            | ((self.add_bos_default as u8) << 1)
+            | ((self.pre_tokenizer.flag_bits() & 0x07) << 2);
         out.push(flags);
         out
     }
@@ -272,12 +916,13 @@ impl AegonTokenizer {
             special_tokens.push((s, id));
         }
 
-        let (is_gpt2_byte_bpe, add_bos_default) = if p < buf.len() {
+        let (is_gpt2_byte_bpe, add_bos_default, pretok_bits) = if p < buf.len() {
             let f = buf[p];
-            ((f & 1) != 0, (f & 2) != 0)
+            ((f & 1) != 0, (f & 2) != 0, (f >> 2) & 0x07)
         } else {
-            (false, true)
+            (false, true, 0)
         };
+        let pre_tokenizer = PreTokenizer::from_flag_bits(is_gpt2_byte_bpe, pretok_bits);
 
         Ok(Self {
             vocab,
@@ -289,6 +934,7 @@ impl AegonTokenizer {
             eos_id,
             is_gpt2_byte_bpe,
             add_bos_default,
+            pre_tokenizer,
         })
     }
 
@@ -297,54 +943,198 @@ impl AegonTokenizer {
         if add_bos && self.add_bos_default {
             out.push(self.bos_id);
         }
-        // Split around special tokens verbatim
-        let mut rest = text;
-        while !rest.is_empty() {
-            let mut best_pos: Option<(usize, usize, u32)> = None;
-            for (sp, id) in &self.special_tokens {
-                if let Some(idx) = rest.find(sp.as_str()) {
-                    let take = match best_pos {
-                        None => true,
-                        Some((bp, blen, _)) => idx < bp || (idx == bp && sp.len() > blen),
-                    };
-                    if take {
-                        best_pos = Some((idx, sp.len(), *id));
+        if text.is_empty() {
+            return out;
+        }
+        if self.special_tokens.is_empty() {
+            self.encode_bpe_segment(text, &mut out);
+            return out;
+        }
+
+        // Single-pass O(N) special-token splitter indexed by 1-byte / 2-byte prefix.
+        let mut first_byte = [false; 256];
+        let mut has_len1 = false;
+        let mut prefix2: Vec<(u16, u32)> = Vec::new();
+        let mut len1_tokens: Vec<(u8, u32)> = Vec::new();
+        let use_prefix2 = self.special_tokens.len() > 16;
+
+        for (idx, (sp, id)) in self.special_tokens.iter().enumerate() {
+            let b = sp.as_bytes();
+            if b.is_empty() {
+                continue;
+            }
+            first_byte[b[0] as usize] = true;
+            if b.len() == 1 {
+                has_len1 = true;
+                len1_tokens.push((b[0], *id));
+            } else if use_prefix2 {
+                let key = u16::from_le_bytes([b[0], b[1]]);
+                prefix2.push((key, idx as u32));
+            }
+        }
+        if use_prefix2 {
+            // Sort by (2-byte prefix, longest-first descending length, original index).
+            prefix2.sort_unstable_by(|&(k1, i1), &(k2, i2)| {
+                k1.cmp(&k2)
+                    .then_with(|| {
+                        self.special_tokens[i2 as usize]
+                            .0
+                            .len()
+                            .cmp(&self.special_tokens[i1 as usize].0.len())
+                    })
+                    .then_with(|| i1.cmp(&i2))
+            });
+        }
+
+        let bytes = text.as_bytes();
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b0 = bytes[i];
+            if !first_byte[b0 as usize] {
+                i += 1;
+                continue;
+            }
+            let rem = &bytes[i..];
+            let mut matched: Option<(usize, u32)> = None;
+
+            if use_prefix2 {
+                if rem.len() >= 2 {
+                    let key = u16::from_le_bytes([b0, rem[1]]);
+                    let pos = prefix2.partition_point(|&(k, _)| k < key);
+                    for &(k, idx) in &prefix2[pos..] {
+                        if k != key {
+                            break;
+                        }
+                        let (ref sp, id) = self.special_tokens[idx as usize];
+                        let sb = sp.as_bytes();
+                        if sb.len() <= rem.len() && rem.starts_with(sb) {
+                            matched = Some((sb.len(), id));
+                            break;
+                        }
+                    }
+                }
+                if matched.is_none() && has_len1 {
+                    for &(b, id) in &len1_tokens {
+                        if b == b0 {
+                            matched = Some((1, id));
+                            break;
+                        }
+                    }
+                }
+            } else {
+                for (sp, id) in &self.special_tokens {
+                    let sb = sp.as_bytes();
+                    if !sb.is_empty() && sb[0] == b0 && sb.len() <= rem.len() && rem.starts_with(sb) {
+                        if matched.map_or(true, |(mlen, _)| sb.len() > mlen) {
+                            matched = Some((sb.len(), *id));
+                        }
                     }
                 }
             }
-            if let Some((idx, len, id)) = best_pos {
-                if idx > 0 {
-                    self.encode_bpe_segment(&rest[..idx], &mut out);
+
+            if let Some((mlen, id)) = matched {
+                if i > seg_start {
+                    self.encode_bpe_segment(&text[seg_start..i], &mut out);
                 }
                 out.push(id);
-                rest = &rest[idx + len..];
+                i += mlen;
+                seg_start = i;
             } else {
-                self.encode_bpe_segment(rest, &mut out);
-                break;
+                i += 1;
             }
+        }
+        if seg_start < bytes.len() {
+            self.encode_bpe_segment(&text[seg_start..], &mut out);
         }
         out
     }
 
     fn run_bpe_merges(&self, ids: &mut Vec<u32>) {
-        while ids.len() >= 2 {
-            let mut best_rank = u32::MAX;
-            let mut best_idx = usize::MAX;
-            let mut best_merged = 0u32;
-            for i in 0..ids.len() - 1 {
-                if let Some(&(rank, merged)) = self.merges.get(&(ids[i], ids[i + 1])) {
-                    if rank < best_rank {
-                        best_rank = rank;
-                        best_idx = i;
-                        best_merged = merged;
+        if ids.len() < 2 {
+            return;
+        }
+        // Small-piece fast path: zero heap allocations for typical word pieces.
+        if ids.len() <= 32 {
+            while ids.len() >= 2 {
+                let mut best_rank = u32::MAX;
+                let mut best_idx = usize::MAX;
+                let mut best_merged = 0u32;
+                for i in 0..ids.len() - 1 {
+                    if let Some(&(rank, merged)) = self.merges.get(&(ids[i], ids[i + 1])) {
+                        if rank < best_rank {
+                            best_rank = rank;
+                            best_idx = i;
+                            best_merged = merged;
+                        }
                     }
                 }
+                if best_idx == usize::MAX {
+                    break;
+                }
+                ids[best_idx] = best_merged;
+                ids.remove(best_idx + 1);
             }
-            if best_idx == usize::MAX {
-                break;
+            return;
+        }
+
+        // O(L log L) doubly-linked list + min-heap on (rank, left_idx) for exact leftmost tie-breaking.
+        let n = ids.len();
+        let mut tok = std::mem::take(ids);
+        let mut prev: Vec<usize> = (0..n)
+            .map(|i| if i == 0 { usize::MAX } else { i - 1 })
+            .collect();
+        let mut next: Vec<usize> = (0..n)
+            .map(|i| if i + 1 == n { usize::MAX } else { i + 1 })
+            .collect();
+        let mut alive = vec![true; n];
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::with_capacity(n);
+
+        for i in 0..n - 1 {
+            if let Some(&(rank, _)) = self.merges.get(&(tok[i], tok[i + 1])) {
+                heap.push(Reverse((rank, i)));
             }
-            ids[best_idx] = best_merged;
-            ids.remove(best_idx + 1);
+        }
+
+        while let Some(Reverse((rank, i))) = heap.pop() {
+            if !alive[i] {
+                continue;
+            }
+            let j = next[i];
+            if j == usize::MAX || !alive[j] {
+                continue;
+            }
+            let Some(&(cur_rank, merged)) = self.merges.get(&(tok[i], tok[j])) else {
+                continue;
+            };
+            if cur_rank != rank {
+                continue;
+            }
+            tok[i] = merged;
+            alive[j] = false;
+            let nj = next[j];
+            next[i] = nj;
+            if nj != usize::MAX {
+                prev[nj] = i;
+            }
+            let pi = prev[i];
+            if pi != usize::MAX {
+                if let Some(&(pr, _)) = self.merges.get(&(tok[pi], tok[i])) {
+                    heap.push(Reverse((pr, pi)));
+                }
+            }
+            if nj != usize::MAX {
+                if let Some(&(nr, _)) = self.merges.get(&(tok[i], tok[nj])) {
+                    heap.push(Reverse((nr, i)));
+                }
+            }
+        }
+
+        ids.clear();
+        let mut cur = 0usize;
+        while cur != usize::MAX {
+            ids.push(tok[cur]);
+            cur = next[cur];
         }
     }
 
@@ -366,55 +1156,87 @@ impl AegonTokenizer {
     }
 
     fn encode_bpe_segment(&self, seg: &str, out: &mut Vec<u32>) {
-        if self.is_gpt2_byte_bpe {
-            // Qwen/GPT-2 pre-tokenization: split into word/number/punct/newline chunks (leading space attaches to word)
-            let bytes = seg.as_bytes();
-            let mut i = 0usize;
-            while i < bytes.len() {
-                let start = i;
-                let ch = seg[i..].chars().next().unwrap();
-                if ch == '\n' || ch == '\r' {
-                    i += ch.len_utf8();
-                    while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+        match self.pre_tokenizer {
+            PreTokenizer::ByteLevelGpt2 => {
+                split_gpt2_regex(seg, |chunk| self.encode_gpt2_chunk(chunk, out));
+                return;
+            }
+            PreTokenizer::ByteLevelCl100kNum3 => {
+                split_num3_then_cl100k(seg, |chunk| self.encode_gpt2_chunk(chunk, out));
+                return;
+            }
+            PreTokenizer::ByteLevelCl100k => {
+                split_cl100k_regex(seg, |chunk| self.encode_gpt2_chunk(chunk, out));
+                return;
+            }
+            PreTokenizer::LegacyQwenGpt2 => {
+                // Qwen/GPT-2 legacy pre-tokenization (unchanged for existing GGUF & .aegon files)
+                let bytes = seg.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    let start = i;
+                    let ch = seg[i..].chars().next().unwrap();
+                    if ch == '\n' || ch == '\r' {
+                        i += ch.len_utf8();
+                        while i < bytes.len() && (bytes[i] == b'\n' || bytes[i] == b'\r') {
+                            i += 1;
+                        }
+                    } else if ch == ' ' {
                         i += 1;
-                    }
-                } else if ch == ' ' {
-                    i += 1;
-                    if i < bytes.len() {
-                        let next = seg[i..].chars().next().unwrap();
-                        if next.is_alphabetic() {
-                            while i < bytes.len() {
-                                let c = seg[i..].chars().next().unwrap();
-                                if c.is_alphabetic() { i += c.len_utf8(); } else { break; }
+                        if i < bytes.len() {
+                            let next = seg[i..].chars().next().unwrap();
+                            if next.is_alphabetic() {
+                                while i < bytes.len() {
+                                    let c = seg[i..].chars().next().unwrap();
+                                    if c.is_alphabetic() {
+                                        i += c.len_utf8();
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            } else if next.is_ascii_digit() {
+                                i += 1;
+                            } else if !next.is_whitespace() {
+                                while i < bytes.len() {
+                                    let c = seg[i..].chars().next().unwrap();
+                                    if !c.is_whitespace() && !c.is_alphanumeric() {
+                                        i += c.len_utf8();
+                                    } else {
+                                        break;
+                                    }
+                                }
                             }
-                        } else if next.is_ascii_digit() {
-                            i += 1; // Qwen splits digits individually!
-                        } else if !next.is_whitespace() {
-                            while i < bytes.len() {
-                                let c = seg[i..].chars().next().unwrap();
-                                if !c.is_whitespace() && !c.is_alphanumeric() { i += c.len_utf8(); } else { break; }
+                        }
+                    } else if ch.is_alphabetic() {
+                        while i < bytes.len() {
+                            let c = seg[i..].chars().next().unwrap();
+                            if c.is_alphabetic() {
+                                i += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                    } else if ch.is_ascii_digit() {
+                        i += 1;
+                    } else if ch.is_whitespace() {
+                        i += ch.len_utf8();
+                    } else {
+                        while i < bytes.len() {
+                            let c = seg[i..].chars().next().unwrap();
+                            if !c.is_whitespace() && !c.is_alphanumeric() {
+                                i += c.len_utf8();
+                            } else {
+                                break;
                             }
                         }
                     }
-                } else if ch.is_alphabetic() {
-                    while i < bytes.len() {
-                        let c = seg[i..].chars().next().unwrap();
-                        if c.is_alphabetic() { i += c.len_utf8(); } else { break; }
-                    }
-                } else if ch.is_ascii_digit() {
-                    i += 1;
-                } else if ch.is_whitespace() {
-                    i += ch.len_utf8();
-                } else {
-                    while i < bytes.len() {
-                        let c = seg[i..].chars().next().unwrap();
-                        if !c.is_whitespace() && !c.is_alphanumeric() { i += c.len_utf8(); } else { break; }
-                    }
+                    self.encode_gpt2_chunk(&seg[start..i], out);
                 }
-                self.encode_gpt2_chunk(&seg[start..i], out);
+                return;
             }
-            return;
+            PreTokenizer::SentencePiece => {}
         }
+
         // Gemma 4 normalizer: replace ' ' with '▁' (U+2581)
         let norm = seg.replace(' ', "▁");
         if norm.is_empty() {
@@ -466,12 +1288,22 @@ impl AegonTokenizer {
 
     pub fn decode(&self, ids: &[u32]) -> String {
         let mut raw_bytes = Vec::new();
+        let special_set: Option<HashSet<u32>> =
+            if self.is_gpt2_byte_bpe && ids.len() > 16 && self.special_tokens.len() > 16 {
+                Some(self.special_tokens.iter().map(|(_, id)| *id).collect())
+            } else {
+                None
+            };
         for &id in ids {
             let Some(piece) = self.vocab.get(id as usize) else {
                 continue;
             };
             if self.is_gpt2_byte_bpe {
-                if self.special_tokens.iter().any(|(_, sid)| *sid == id) {
+                let is_special = match &special_set {
+                    Some(set) => set.contains(&id),
+                    None => self.special_tokens.iter().any(|(_, sid)| *sid == id),
+                };
+                if is_special {
                     raw_bytes.extend_from_slice(piece.as_bytes());
                     continue;
                 }
@@ -495,5 +1327,229 @@ impl AegonTokenizer {
             raw_bytes.extend_from_slice(replaced.as_bytes());
         }
         String::from_utf8_lossy(&raw_bytes).into_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_byte_vocab_json(extra: &[(&str, u32)]) -> String {
+        let mut entries = Vec::new();
+        for b in 0u8..=255 {
+            let ch = gpt2_byte_to_char(b);
+            let mut s = String::new();
+            match ch {
+                '"' => s.push_str("\\\""),
+                '\\' => s.push_str("\\\\"),
+                c => s.push(c),
+            }
+            entries.push(format!("\"{s}\":{b}"));
+        }
+        for (tok, id) in extra {
+            entries.push(format!("\"{tok}\":{id}"));
+        }
+        format!("{{{}}}", entries.join(","))
+    }
+
+    #[test]
+    fn gpt2_byte_table_bijection() {
+        for b in 0u8..=255 {
+            let c = gpt2_byte_to_char(b);
+            assert_eq!(gpt2_char_to_byte(c), Some(b));
+        }
+    }
+
+    #[test]
+    fn split_patterns_edge_cases() {
+        fn collect_gpt2(s: &str) -> Vec<&str> {
+            let mut v = Vec::new();
+            split_gpt2_regex(s, |p| v.push(p));
+            v
+        }
+        fn collect_minicpm(s: &str) -> Vec<&str> {
+            let mut v = Vec::new();
+            split_num3_then_cl100k(s, |p| v.push(p));
+            v
+        }
+
+        assert_eq!(
+            collect_gpt2("I'm you'RE they'll"),
+            vec!["I", "'m", " you", "'", "RE", " they", "'ll"]
+        );
+        assert_eq!(
+            collect_minicpm("I'm you'RE they'll"),
+            vec!["I", "'m", " you", "'RE", " they", "'ll"]
+        );
+        assert_eq!(
+            collect_minicpm("1234567 12"),
+            vec!["123", "456", "7", " ", "12"]
+        );
+        assert_eq!(collect_gpt2("1234567 12"), vec!["1234567", " 12"]);
+        assert_eq!(
+            collect_minicpm("tabs\t\tand\n\nnew\r\nlines \n x"),
+            vec!["tabs", "\t", "\tand", "\n\n", "new", "\r\n", "lines", " \n", " x"]
+        );
+        assert_eq!(
+            collect_gpt2("tabs\t\tand\n\nnew\r\nlines \n x"),
+            vec!["tabs", "\t", "\t", "and", "\n", "\n", "new", "\r", "\n", "lines", " \n", " x"]
+        );
+        assert_eq!(collect_minicpm("x²+½=Ⅷ"), vec!["x", "²", "+", "½", "=", "Ⅷ"]);
+        assert_eq!(collect_gpt2("x²+½=Ⅷ"), vec!["x", "²", "+", "½", "=", "Ⅷ"]);
+        assert_eq!(
+            collect_minicpm("हिन्दी"),
+            vec!["ह", "िन", "्द", "ी"]
+        );
+        assert_eq!(
+            collect_gpt2("हिन्दी"),
+            vec!["ह", "ि", "न", "्", "द", "ी"]
+        );
+    }
+
+    #[test]
+    fn compile_and_roundtrip_byte_level_with_added_tokens() {
+        let vocab_json = build_byte_vocab_json(&[("hi", 256), ("Ġhi", 257), ("12", 258)]);
+        let tok_json = format!(
+            r#"{{
+                "normalizer": null,
+                "pre_tokenizer": {{
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {{"type": "Split", "pattern": {{"Regex": "\\p{{N}}{{1,3}}"}}, "behavior": "Isolated", "invert": false}},
+                        {{"type": "Split", "pattern": {{"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{{L}}\\p{{N}}]?\\p{{L}}+|\\p{{N}}+| ?[^\\s\\p{{L}}\\p{{N}}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}, "behavior": "Isolated", "invert": false}},
+                        {{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}}
+                    ]
+                }},
+                "added_tokens": [
+                    {{"id": 300, "content": "<|im_start|>", "special": true}},
+                    {{"id": 301, "content": "<|im_end|>", "special": true}}
+                ],
+                "model": {{
+                    "type": "BPE",
+                    "vocab": {vocab_json},
+                    "merges": ["h i", "Ġ hi", "1 2"]
+                }}
+            }}"#
+        );
+
+        let bin = AegonTokenizer::compile_hf_json_with_config(
+            tok_json.as_bytes(),
+            Some(0),
+            Some(301),
+            Some(false),
+        )
+        .unwrap();
+        let tok = AegonTokenizer::from_bytes(&bin).unwrap();
+        assert_eq!(tok.pre_tokenizer, PreTokenizer::ByteLevelCl100kNum3);
+        assert_eq!(tok.vocab.len(), 302);
+        assert_eq!(tok.vocab[300], "<|im_start|>");
+        assert_eq!(tok.bos_id, 0);
+        assert_eq!(tok.eos_id, 301);
+        assert!(!tok.add_bos_default);
+
+        // add_bos=true must NOT prepend BOS when add_bos_default=false
+        let ids = tok.encode("<|im_start|>hi hi 1234<|im_end|>", true);
+        assert_eq!(ids, vec![300, 256, 257, 242_u32.min(b' ' as u32), 258, b'3' as u32, b'4' as u32, 301]);
+        assert_eq!(tok.decode(&ids), "<|im_start|>hi hi 1234<|im_end|>");
+
+        // Round-trip through to_bytes -> from_bytes preserves pre_tokenizer
+        let bin2 = tok.to_bytes();
+        let tok2 = AegonTokenizer::from_bytes(&bin2).unwrap();
+        assert_eq!(tok2.pre_tokenizer, PreTokenizer::ByteLevelCl100kNum3);
+        assert_eq!(tok2.encode("<|im_start|>hi hi 1234<|im_end|>", true), ids);
+    }
+
+    #[test]
+    fn reject_unknown_pre_tokenizer_pattern() {
+        let vocab_json = build_byte_vocab_json(&[]);
+        let bad_json = format!(
+            r#"{{
+                "normalizer": null,
+                "pre_tokenizer": {{
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {{"type": "Split", "pattern": {{"Regex": "[a-z]+"}}, "behavior": "Isolated", "invert": false}},
+                        {{"type": "ByteLevel", "add_prefix_space": false, "use_regex": false}}
+                    ]
+                }},
+                "model": {{"type": "BPE", "vocab": {vocab_json}, "merges": []}}
+            }}"#
+        );
+        assert!(AegonTokenizer::compile_hf_json(bad_json.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn heap_bpe_merges_match_quadratic_exactly() {
+        let vocab_json = build_byte_vocab_json(&[("aa", 256), ("aaaa", 257), ("ab", 258)]);
+        let tok_json = format!(
+            r#"{{
+                "normalizer": null,
+                "pre_tokenizer": {{"type": "ByteLevel", "add_prefix_space": false, "use_regex": true}},
+                "model": {{"type": "BPE", "vocab": {vocab_json}, "merges": ["a a", "aa aa", "a b"]}}
+            }}"#
+        );
+        let bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+        let tok = AegonTokenizer::from_bytes(&bin).unwrap();
+        // 65 'a's + 'b' (> 32 so hits O(L log L) heap path): 16 * "aaaa" (257) + "ab" (258)
+        let mut s = "a".repeat(65);
+        s.push('b');
+        let ids = tok.encode(&s, false);
+        let mut expected = vec![257u32; 16];
+        expected.push(258);
+        assert_eq!(ids, expected);
+        assert_eq!(tok.decode(&ids), s);
+    }
+
+    #[test]
+    fn hf_fixture_exact_match_if_configured() {
+        let Ok(tok_path) = std::env::var("AEGON_TEST_HF_TOKENIZER") else {
+            return;
+        };
+        let raw = std::fs::read(&tok_path).expect("read tokenizer.json");
+        let bin = AegonTokenizer::compile_hf_json(&raw).expect("compile_hf_json");
+        let tok = AegonTokenizer::from_bytes(&bin).expect("from_bytes");
+
+        if let Ok(fix_path) = std::env::var("AEGON_TEST_TOK_FIXTURE") {
+            let root = parse_json(&std::fs::read(&fix_path).expect("read fixture")).unwrap();
+            let arr = root.as_arr().expect("fixture array");
+            for (idx, item) in arr.iter().enumerate() {
+                let text = item.get("text").and_then(JsonValue::as_str).unwrap();
+                let want: Vec<u32> = item
+                    .get("ids")
+                    .and_then(JsonValue::as_arr)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u32)
+                    .collect();
+                let got = tok.encode(text, false);
+                assert_eq!(got, want, "fixture case {idx} mismatch for {text:?}");
+                assert_eq!(tok.decode(&got), text, "decode mismatch for case {idx}");
+            }
+        }
+        if let Ok(ref_path) = std::env::var("AEGON_TEST_REF_JSON") {
+            let root = parse_json(&std::fs::read(&ref_path).expect("read ref json")).unwrap();
+            for (name, item) in root.as_obj().expect("ref object") {
+                let text = item.get("text").and_then(JsonValue::as_str).unwrap();
+                let want: Vec<u32> = item
+                    .get("ids")
+                    .and_then(JsonValue::as_arr)
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_u64().unwrap() as u32)
+                    .collect();
+                let got = tok.encode(text, false);
+                assert_eq!(got, want, "ref case '{name}' mismatch");
+                let got_bos = tok.encode(text, true);
+                assert_eq!(got_bos, want, "ref case '{name}' add_bos=true should not prepend BOS");
+            }
+        }
+
+        // 8K-token prompt speed sanity check
+        let big = "The quick brown fox jumps over 12345 lazy dogs in 2026! <not_special> foo_bar(x) \n".repeat(450);
+        let t0 = std::time::Instant::now();
+        let ids = tok.encode(&big, false);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+        assert!(ids.len() >= 8000, "expected >= 8000 tokens, got {}", ids.len());
+        eprintln!("8K-token encode ({} tokens): {:.2} ms", ids.len(), elapsed_ms);
     }
 }

@@ -1207,9 +1207,10 @@ pub fn attn_q8_spec_gh(g: u32, heads_per_wg: u32) -> (usize, u32) {
 #[inline]
 pub fn attn_q8_spec_hd(hd: u32) -> Option<usize> {
     match hd {
-        128 => Some(0),
-        256 => Some(1),
-        512 => Some(2),
+        64 => Some(0),
+        128 => Some(1),
+        256 => Some(2),
+        512 => Some(3),
         _ => None,
     }
 }
@@ -1402,7 +1403,7 @@ pub struct VkContext {
     pub p_act_mul: VkPipelineObj,
     pub p_attn: VkPipelineObj,
     pub p_attn_q8_old: VkPipelineObj,
-    pub p_attn_q8_new: [[VkPipelineObj; 3]; 3],
+    pub p_attn_q8_new: [[VkPipelineObj; 4]; 3],
     pub p_attn_q8_combine: VkPipelineObj,
     pub p_deltanet: VkPipelineObj,
     pub p_conv_silu: VkPipelineObj,
@@ -2488,13 +2489,13 @@ impl VkContext {
             attn_pipe_flags,
             attn_pipe_cache,
         )?;
-        let p_attn_q8_new: [[VkPipelineObj; 3]; 3] = {
+        let p_attn_q8_new: [[VkPipelineObj; 4]; 3] = {
             let push_bytes = std::mem::size_of::<crate::ops::AttnQ8NewPush>() as u32;
             let sm = make_shader(SPV_ATTN_Q8)?;
-            let mut rows_out: Vec<[VkPipelineObj; 3]> = Vec::with_capacity(3);
+            let mut rows_out: Vec<[VkPipelineObj; 4]> = Vec::with_capacity(3);
             for &spec_gh in &[1u32, 2, 4] {
-                let mut row: Vec<VkPipelineObj> = Vec::with_capacity(3);
-                for &spec_hd in &[128u32, 256, 512] {
+                let mut row: Vec<VkPipelineObj> = Vec::with_capacity(4);
+                for &spec_hd in &[64u32, 128, 256, 512] {
                     match make_pipe_from_sm(sm, 6, push_bytes, attn_pipe_flags, attn_pipe_cache, &[spec_gh, spec_hd]) {
                         Ok(p) => row.push(p),
                         Err(e) => {

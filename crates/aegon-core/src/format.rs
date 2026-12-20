@@ -22,6 +22,8 @@ pub enum ArchId {
     Gemma4Text = 1,
     QwenDense = 2,
     QwenMoE = 3,
+    /// Generic GQA + SwiGLU decoder (Llama, Granite); config is a `Qwen35Config` JSON.
+    GqaDense = 4,
 }
 
 impl ArchId {
@@ -30,6 +32,7 @@ impl ArchId {
             1 => Ok(Self::Gemma4Text),
             2 => Ok(Self::QwenDense),
             3 => Ok(Self::QwenMoE),
+            4 => Ok(Self::GqaDense),
             _ => Err(format!("unknown ArchId {v}")),
         }
     }

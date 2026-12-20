@@ -33,7 +33,102 @@ use crate::{
 };
 
 const MAX_SLAB_LAYERS: usize = 16;
-const LAYERS_PER_SLAB: usize = 6; // 24 -> 4 slabs (~240 MB), 32 -> 6 slabs (~330 MB)
+const LAYERS_PER_SLAB: usize = 6; // 24 -> 4 slabs (~240 MB), 32 -> 6 slabs (~330 MB), 42 -> 7 slabs
+
+/// Conservative usable 32-bit CDSP SMMU VA window for statically mapped rpcmem (~2.3 GiB).
+pub const HEXAGON_MAX_MAPPED_RPCMEM_BYTES: u64 = 2355 * 1024 * 1024;
+
+pub const QWEN35_SLAB_FLAG_QK_NORM: u32 = 1 << 0;
+pub const QWEN35_SLAB_FLAG_GATED_ATTN: u32 = 1 << 1;
+
+/// Validate that `cfg` fits the Hexagon v75 Qwen3.5 / GqaDense DSP kernel limits.
+pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> {
+    if cfg.num_hidden_layers == 0 {
+        return Err("Hexagon Qwen3.5/GqaDense requires num_hidden_layers > 0".into());
+    }
+    if cfg.full_attention_interval == 0 {
+        return Err("Hexagon Qwen3.5/GqaDense requires full_attention_interval > 0".into());
+    }
+    if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || cfg.hidden_size % 256 != 0 {
+        return Err(format!(
+            "Hexagon Qwen3.5/GqaDense requires hidden_size in 256..=4096 (multiple of 256), got {}",
+            cfg.hidden_size
+        ));
+    }
+    if cfg.intermediate_size == 0 || cfg.intermediate_size > 16384 || cfg.intermediate_size % 256 != 0 {
+        return Err(format!(
+            "Hexagon Qwen3.5/GqaDense requires intermediate_size in 256..=16384 (multiple of 256), got {}",
+            cfg.intermediate_size
+        ));
+    }
+    if cfg.head_dim == 0 || cfg.head_dim > 512 || cfg.head_dim % 64 != 0 {
+        return Err(format!(
+            "Hexagon Vhf KV requires head_dim in 64..=512 (multiple of 64), got {}",
+            cfg.head_dim
+        ));
+    }
+    if cfg.rotary_dim > cfg.head_dim || cfg.rotary_dim > 128 || cfg.rotary_dim % 2 != 0 {
+        return Err(format!(
+            "Hexagon Qwen3.5/GqaDense requires even rotary_dim <= min(head_dim, 128), got rotary_dim={} head_dim={}",
+            cfg.rotary_dim, cfg.head_dim
+        ));
+    }
+    if cfg.num_key_value_heads == 0
+        || cfg.num_attention_heads < cfg.num_key_value_heads
+        || cfg.num_attention_heads % cfg.num_key_value_heads != 0
+    {
+        return Err(format!(
+            "Hexagon GQA requires num_attention_heads ({}) divisible by num_key_value_heads ({}) > 0",
+            cfg.num_attention_heads, cfg.num_key_value_heads
+        ));
+    }
+    let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
+    let kv_dim = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
+    if q_dim == 0 || q_dim > 8192 || q_dim % 256 != 0 {
+        return Err(format!(
+            "Hexagon Qwen3.5/GqaDense requires q_dim=n_heads*head_dim in 256..=8192 (multiple of 256), got {q_dim}"
+        ));
+    }
+    if kv_dim == 0 || kv_dim > 4096 {
+        return Err(format!(
+            "Hexagon Qwen3.5/GqaDense requires kv_dim=n_kv*head_dim in 1..=4096, got {kv_dim}"
+        ));
+    }
+    let has_deltanet = (0..cfg.num_hidden_layers).any(|l| !cfg.is_full_attention(l));
+    if has_deltanet
+        && (cfg.ssm_num_v_heads == 0 || cfg.ssm_num_k_heads == 0 || cfg.ssm_conv_kernel < 1)
+    {
+        return Err(format!(
+            "Hexagon DeltaNet layers require ssm_num_v_heads>0, ssm_num_k_heads>0, ssm_conv_kernel>=1 (got v={} k={} conv={})",
+            cfg.ssm_num_v_heads, cfg.ssm_num_k_heads, cfg.ssm_conv_kernel
+        ));
+    }
+    Ok(())
+}
+
+/// Fail early before allocating gigabytes of rpcmem when mandatory mapped DSP memory
+/// (weight slabs + KV/DeltaNet state + verify snapshots) exceeds the 32-bit CDSP VA window.
+pub fn check_qwen35_hexagon_memory_budget(
+    total_slab_bytes: u64,
+    state_total_bytes: u64,
+    snap_bytes: u64,
+) -> Result<(), String> {
+    let required = total_slab_bytes
+        .saturating_add(state_total_bytes)
+        .saturating_add(snap_bytes);
+    if required > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        return Err(format!(
+            "model requires {:.2} GiB of Hexagon mapped rpcmem ({:.2} GiB weight slabs + {:.2} GiB state), \
+             exceeding the ~{:.2} GiB 32-bit CDSP address window; use the Vulkan or CPU backend for this model",
+            required as f64 / gib,
+            total_slab_bytes as f64 / gib,
+            state_total_bytes.saturating_add(snap_bytes) as f64 / gib,
+            HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / gib,
+        ));
+    }
+    Ok(())
+}
 
 /// Byte offsets of one decoder layer's persistent state inside Hexagon's `state_ptr` rpcmem buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +162,7 @@ impl Qwen35HexStateLayout {
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-        let conv_len = (cfg.ssm_conv_kernel - 1) * qkv_dim;
+        let conv_len = cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim;
         let s_len = cfg.ssm_num_v_heads * d_k * d_v;
 
         let mut st_cursor = 0u64;
@@ -874,8 +969,11 @@ struct Qwen35SlabDesc {
     state_dsp_va: u32,
     snap_dsp_va: u32,
     snap_step_stride: u32,
+    attention_scale: f32,
+    flags: u32,
     layers: [Qwen35LayerDesc; MAX_SLAB_LAYERS],
 }
+const _: () = assert!(std::mem::size_of::<Qwen35SlabDesc>() == 80 + MAX_SLAB_LAYERS * 204);
 
 const MAX_RESTORE_ENTRIES: usize = 64;
 
@@ -943,6 +1041,7 @@ unsafe impl Sync for Qwen35HexagonModel {}
 impl Qwen35HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let cfg = weights.load_qwen35_config()?;
+        validate_qwen35_hexagon_config(&cfg)?;
         let tokenizer = weights.load_tokenizer()?;
         let lm_head_name = if cfg.tie_word_embeddings {
             "token_embd.weight".to_string()
@@ -950,29 +1049,13 @@ impl Qwen35HexagonModel {
             "output.weight".to_string()
         };
 
-        let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
-        rpc.enable_unsigned_pd()?;
-        let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
-        let dsp_handle = rpc.open(uri)?;
-
-        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA self-probe, ON by default; AEGON_HVX_UDMA=0 opts out)
-        let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
-            Ok(out) => out,
-            Err(e) => {
-                rpc.close(dsp_handle);
-                return Err(e);
-            }
-        };
-        let stripe_on = hvx_stripe_enabled(init_out[1]);
-        let mut stripe_rearrange_dur = std::time::Duration::ZERO;
-        let mut stripe_mat_count = 0usize;
-
         // Compute persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn K/V)
         let qkv_dim = cfg.ssm_qkv_dim();
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let q_rows = cfg.attn_q_rows();
 
         let state_layout = Qwen35HexStateLayout::from_config(&cfg, max_ctx);
         let mut snap_cursor = 0u64;
@@ -1013,10 +1096,23 @@ impl Qwen35HexagonModel {
         }
         let state_total_bytes = state_layout.total_bytes;
         let snap_step_stride = align_up(snap_cursor, DATA_ALIGN) as usize;
+        let snap_total_bytes = if snap_step_stride > 0 {
+            align_up((3 * snap_step_stride) as u64, 4096)
+        } else {
+            0
+        };
         let _ = (d_k, d_v);
 
-        // Pack layers into contiguous statically-mapped rpcmem slabs
-        let mut slabs = Vec::new();
+        // Phase 1: lay out all slab descriptors and check total mapped rpcmem budget BEFORE
+        // opening FastRPC or allocating any rpcmem buffers.
+        struct SlabPlan {
+            start: usize,
+            end: usize,
+            slab_size: usize,
+            descs: [Qwen35LayerDesc; MAX_SLAB_LAYERS],
+        }
+        let mut slab_plans = Vec::new();
+        let mut total_slab_bytes = 0u64;
         let mut start = 0usize;
         while start < cfg.num_hidden_layers {
             let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
@@ -1055,7 +1151,6 @@ impl Qwen35HexagonModel {
                     d.qkv_qs_off = o; d.qkv_hi_off = h; d.qkv_sc_off = s;
                     if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
                     pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
-                    pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(dt, qkv_dim, cfg.hidden_size));
 
                     let gdn_name = format!("{p}.attn_gate.weight");
                     let (o, h, s, dt, gdn_had) =
@@ -1063,7 +1158,6 @@ impl Qwen35HexagonModel {
                     d.gate_dn_qs_off = o; d.gate_dn_hi_off = h; d.gate_dn_sc_off = s;
                     if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
                     pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
-                    pack_mat_striped(&mut d.mat_dtypes, 1, stripe_on && should_stripe_mat(dt, cfg.ssm_inner_size, cfg.hidden_size));
                     let in_had = merge_group_had(&format!("{p}.dn_in"), &qkv_name, qkv_had, &gdn_name, gdn_had)?;
                     pack_had_log2(&mut d.had_log2_pack, 0, in_had);
 
@@ -1077,7 +1171,6 @@ impl Qwen35HexagonModel {
                     d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
                     if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
                     pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
-                    pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(dt, cfg.hidden_size, cfg.ssm_inner_size));
                     pack_had_log2(&mut d.had_log2_pack, 1, out_had);
 
                     d.ssm_alpha_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
@@ -1090,16 +1183,17 @@ impl Qwen35HexagonModel {
                     let (k_off, v_off) = layer_state_offs[l];
                     d.kv_k_off = k_off;
                     d.kv_v_off = v_off;
-                    d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
-                    d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                    if cfg.qk_norm {
+                        d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                        d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                    }
 
                     let q_name = format!("{p}.attn_q.weight");
                     let (o, h, s, dt, q_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim * 2, cfg.hidden_size)?;
+                        alloc_dsp_mat(&weights, &mut cursor, &q_name, q_rows, cfg.hidden_size)?;
                     d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
                     if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
                     pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
-                    pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(dt, q_dim * 2, cfg.hidden_size));
 
                     let k_name = format!("{p}.attn_k.weight");
                     let (o, h, s, dt, k_had) =
@@ -1107,7 +1201,6 @@ impl Qwen35HexagonModel {
                     d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
                     if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
                     pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
-                    pack_mat_striped(&mut d.mat_dtypes, 1, stripe_on && should_stripe_mat(dt, kv_dim, cfg.hidden_size));
                     let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
 
                     let v_name = format!("{p}.attn_v.weight");
@@ -1116,7 +1209,6 @@ impl Qwen35HexagonModel {
                     d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
                     if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 2; }
                     pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
-                    pack_mat_striped(&mut d.mat_dtypes, 2, stripe_on && should_stripe_mat(dt, kv_dim, cfg.hidden_size));
                     let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
                     pack_had_log2(&mut d.had_log2_pack, 0, in_had);
 
@@ -1130,7 +1222,6 @@ impl Qwen35HexagonModel {
                     d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
                     if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
                     pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
-                    pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(dt, cfg.hidden_size, q_dim));
                     pack_had_log2(&mut d.had_log2_pack, 1, out_had);
                 }
 
@@ -1140,7 +1231,6 @@ impl Qwen35HexagonModel {
                 d.ffn_gate_qs_off = o; d.ffn_gate_hi_off = h; d.ffn_gate_sc_off = s;
                 if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 4; }
                 pack_mat_dtype(&mut d.mat_dtypes, 4, dt);
-                pack_mat_striped(&mut d.mat_dtypes, 4, stripe_on && should_stripe_mat(dt, cfg.intermediate_size, cfg.hidden_size));
 
                 let fu_name = format!("{p}.ffn_up.weight");
                 let (o, h, s, dt, fu_had) =
@@ -1148,7 +1238,6 @@ impl Qwen35HexagonModel {
                 d.ffn_up_qs_off = o; d.ffn_up_hi_off = h; d.ffn_up_sc_off = s;
                 if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 5; }
                 pack_mat_dtype(&mut d.mat_dtypes, 5, dt);
-                pack_mat_striped(&mut d.mat_dtypes, 5, stripe_on && should_stripe_mat(dt, cfg.intermediate_size, cfg.hidden_size));
                 let gu_had = merge_group_had(&format!("{p}.ffn_gu"), &fg_name, fg_had, &fu_name, fu_had)?;
                 pack_had_log2(&mut d.had_log2_pack, 2, gu_had);
 
@@ -1162,13 +1251,66 @@ impl Qwen35HexagonModel {
                 d.ffn_down_qs_off = o; d.ffn_down_hi_off = h; d.ffn_down_sc_off = s;
                 if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 6; }
                 pack_mat_dtype(&mut d.mat_dtypes, 6, dt);
-                pack_mat_striped(&mut d.mat_dtypes, 6, stripe_on && should_stripe_mat(dt, cfg.hidden_size, cfg.intermediate_size));
                 pack_had_log2(&mut d.had_log2_pack, 3, fd_had);
 
                 descs[li] = d;
             }
 
             let slab_size = align_up(cursor, 4096) as usize;
+            total_slab_bytes = total_slab_bytes.saturating_add(slab_size as u64);
+            slab_plans.push(SlabPlan { start, end, slab_size, descs });
+            start = end;
+        }
+        check_qwen35_hexagon_memory_budget(
+            total_slab_bytes,
+            state_total_bytes as u64,
+            snap_total_bytes,
+        )?;
+
+        // Phase 2: open FastRPC, init persistent HVX pool + VTCM, then allocate & populate slabs.
+        let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
+        rpc.enable_unsigned_pd()?;
+        let uri = "file:///libaegon_dsp_skel.so?aegon_dsp_skel_handle_invoke&_modver=1.0&_dom=cdsp";
+        let dsp_handle = rpc.open(uri)?;
+
+        // Init persistent 4-HVX pool + 8 MB VTCM + Turbo power vote (+ UDMA self-probe, ON by default; AEGON_HVX_UDMA=0 opts out)
+        let init_out = match rpc.dsp_init_with_udma(dsp_handle, 4, 8 * 1024 * 1024) {
+            Ok(out) => out,
+            Err(e) => {
+                rpc.close(dsp_handle);
+                return Err(e);
+            }
+        };
+        let stripe_on = hvx_stripe_enabled(init_out[1]);
+        let mut stripe_rearrange_dur = std::time::Duration::ZERO;
+        let mut stripe_mat_count = 0usize;
+        let slab_flags = (if cfg.qk_norm { QWEN35_SLAB_FLAG_QK_NORM } else { 0 })
+            | (if cfg.gated_attention { QWEN35_SLAB_FLAG_GATED_ATTN } else { 0 });
+
+        let mut slabs = Vec::with_capacity(slab_plans.len());
+        for mut plan in slab_plans {
+            let start = plan.start;
+            let end = plan.end;
+            let slab_size = plan.slab_size;
+            for li in 0..(end - start) {
+                let d = &mut plan.descs[li];
+                let dtypes = d.mat_dtypes;
+                if d.is_full_attn == 0 {
+                    pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 0), qkv_dim, cfg.hidden_size));
+                    pack_mat_striped(&mut d.mat_dtypes, 1, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 1), cfg.ssm_inner_size, cfg.hidden_size));
+                    pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 3), cfg.hidden_size, cfg.ssm_inner_size));
+                } else {
+                    pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 0), q_rows, cfg.hidden_size));
+                    pack_mat_striped(&mut d.mat_dtypes, 1, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 1), kv_dim, cfg.hidden_size));
+                    pack_mat_striped(&mut d.mat_dtypes, 2, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 2), kv_dim, cfg.hidden_size));
+                    pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 3), cfg.hidden_size, q_dim));
+                }
+                pack_mat_striped(&mut d.mat_dtypes, 4, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 4), cfg.intermediate_size, cfg.hidden_size));
+                pack_mat_striped(&mut d.mat_dtypes, 5, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 5), cfg.intermediate_size, cfg.hidden_size));
+                pack_mat_striped(&mut d.mat_dtypes, 6, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 6), cfg.hidden_size, cfg.intermediate_size));
+            }
+            let descs = plan.descs;
+
             let ptr = rpc.alloc_rpcmem(slab_size)?;
             let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
 
@@ -1208,9 +1350,11 @@ impl Qwen35HexagonModel {
                     copy_f32(slab_slice, &format!("{p}.ssm_dt.bias"), d.ssm_dt_bias_off)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_norm.weight"), d.ssm_norm_off)?;
                 } else {
-                    copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
-                    copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
-                    copy_slot(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, 0, q_dim * 2, cfg.hidden_size)?;
+                    if cfg.qk_norm {
+                        copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
+                        copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
+                    }
+                    copy_slot(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, 0, q_rows, cfg.hidden_size)?;
                     copy_slot(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, 1, kv_dim, cfg.hidden_size)?;
                     copy_slot(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, 2, kv_dim, cfg.hidden_size)?;
                     copy_slot(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, 3, cfg.hidden_size, q_dim)?;
@@ -1252,6 +1396,8 @@ impl Qwen35HexagonModel {
                 state_dsp_va: 0,
                 snap_dsp_va: 0,
                 snap_step_stride: 0,
+                attention_scale: cfg.attention_scale,
+                flags: slab_flags,
                 layers: descs,
             };
             slabs.push(Qwen35RpcSlab {
@@ -1260,7 +1406,6 @@ impl Qwen35HexagonModel {
                 dsp_va,
                 desc_template,
             });
-            start = end;
         }
 
         // Statically map lm_head on Hexagon (~285 MB for 2B, ~357 MB for 4B) for 25 GB/s logit projection

@@ -10,6 +10,9 @@ pub enum ModelArch {
     Gemma4,
     Qwen35,
     Qwen4Moe,
+    /// Generic pre-norm GQA + SwiGLU decoders (Llama, Granite). Runs on the Qwen3.5 dense engines
+    /// with every layer set to full attention; see the attention flags on [`Qwen35Config`].
+    GqaDense,
 }
 
 #[derive(Debug, Clone)]
@@ -218,9 +221,26 @@ pub struct Qwen35Config {
     pub ssm_inner_size: usize,
     pub tie_word_embeddings: bool,
     pub eos_token_ids: Vec<u32>,
+    /// RMSNorm on each Q and K head before RoPE (`attn_q_norm` / `attn_k_norm` tensors exist).
+    pub qk_norm: bool,
+    /// `attn_q` outputs per-head `[q, gate]` pairs and `sigmoid(gate)` scales the attention output.
+    pub gated_attention: bool,
+    /// Factor applied to `q . k` before softmax (`1 / sqrt(head_dim)` unless the model overrides it).
+    pub attention_scale: f32,
 }
 
 impl Qwen35Config {
+    /// Row count of `attn_q.weight`: doubled when the sigmoid output gate is packed with Q.
+    #[inline]
+    pub fn attn_q_rows(&self) -> usize {
+        self.num_attention_heads * self.head_dim * if self.gated_attention { 2 } else { 1 }
+    }
+
+    #[inline]
+    pub fn default_attention_scale(head_dim: usize) -> f32 {
+        1.0 / (head_dim as f32).sqrt()
+    }
+
     #[inline]
     pub fn is_full_attention(&self, layer: usize) -> bool {
         (layer + 1) % self.full_attention_interval == 0
@@ -233,7 +253,7 @@ impl Qwen35Config {
 
     #[inline]
     pub fn ssm_v_head_dim(&self) -> usize {
-        self.ssm_inner_size / self.ssm_num_v_heads
+        self.ssm_inner_size / self.ssm_num_v_heads.max(1)
     }
 
     #[inline]
@@ -250,6 +270,17 @@ impl Qwen35Config {
 
     pub fn to_json_bytes(&self) -> Vec<u8> {
         let eos: Vec<String> = self.eos_token_ids.iter().map(|x| x.to_string()).collect();
+        // Written only when they differ from Qwen3.5, so Qwen3.5 archives stay byte-identical.
+        let mut attn = String::new();
+        if !self.qk_norm {
+            attn.push_str(",\"qk_norm\":false");
+        }
+        if !self.gated_attention {
+            attn.push_str(",\"gated_attention\":false");
+        }
+        if self.attention_scale != Self::default_attention_scale(self.head_dim) {
+            attn.push_str(&format!(",\"attention_scale\":{}", self.attention_scale));
+        }
         format!(
             concat!(
                 "{{\"vocab_size\":{},\"hidden_size\":{},\"intermediate_size\":{},",
@@ -258,7 +289,7 @@ impl Qwen35Config {
                 "\"rotary_dim\":{},\"mrope_sections\":[{},{},{}],\"rope_theta\":{},\"rms_norm_eps\":{},",
                 "\"ssm_conv_kernel\":{},\"ssm_state_size\":{},\"ssm_num_k_heads\":{},",
                 "\"ssm_num_v_heads\":{},\"ssm_inner_size\":{},\"tie_word_embeddings\":{},",
-                "\"eos_token_ids\":[{}]}}"
+                "\"eos_token_ids\":[{}]{}}}"
             ),
             self.vocab_size,
             self.hidden_size,
@@ -280,7 +311,8 @@ impl Qwen35Config {
             self.ssm_num_v_heads,
             self.ssm_inner_size,
             self.tie_word_embeddings,
-            eos.join(",")
+            eos.join(","),
+            attn
         )
         .into_bytes()
     }
@@ -299,7 +331,11 @@ impl Qwen35Config {
             .map(|a| a.iter().filter_map(|x| x.as_u64().map(|u| u as u32)).collect())
             .filter(|v: &Vec<u32>| !v.is_empty())
             .unwrap_or_else(|| vec![248044, 248046]);
+        let get_b = |k: &str, def: bool| -> bool {
+            root.get(k).and_then(|v| v.as_bool()).unwrap_or(def)
+        };
         let rotary_dim = get_u("rotary_dim", 64);
+        let head_dim = get_u("head_dim", 256);
         let mrope_sections = root
             .get("mrope_sections")
             .and_then(|v| v.as_arr())
@@ -319,7 +355,7 @@ impl Qwen35Config {
             full_attention_interval: get_u("full_attention_interval", 4),
             num_attention_heads: get_u("num_attention_heads", 8),
             num_key_value_heads: get_u("num_key_value_heads", 2),
-            head_dim: get_u("head_dim", 256),
+            head_dim,
             rotary_dim,
             mrope_sections,
             rope_theta: get_f("rope_theta", 10_000_000.0),
@@ -334,6 +370,9 @@ impl Qwen35Config {
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
             eos_token_ids,
+            qk_norm: get_b("qk_norm", true),
+            gated_attention: get_b("gated_attention", true),
+            attention_scale: get_f("attention_scale", Self::default_attention_scale(head_dim)),
         })
     }
 }

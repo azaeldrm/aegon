@@ -403,6 +403,7 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
             eos_id: 63,
             is_gpt2_byte_bpe: false,
             add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::SentencePiece,
         },
         vec![63],
         128,

@@ -1,10 +1,13 @@
 //! `aegon-cli`: Command-line runner & benchmark for `.aegon` / `.gguf` models
 //! (CPU, Hexagon v75, Vulkan Compute, and Hybrid Vulkan-prefill + Hexagon-decode).
-//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...
+//! Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::io::Write;
+use std::path::Path;
 use std::time::Instant;
+
+use aegon_core::chat::ChatTemplate;
 
 use aegon::{
     AegonBackend, AegonEngineOpts, AegonImage, AegonSessionOpts, AegonSpecStats, AegonStats, AegonStatus,
@@ -40,7 +43,7 @@ fn last_err() -> String {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
         std::process::exit(1);
     }
     let model_path = args[1].clone();
@@ -54,6 +57,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut temp = 0.0f32;
     let mut seed = 42u64;
     let mut raw_prompt = false;
+    let mut think = false;
     let mut followups: Vec<String> = Vec::new();
     let mut extended_stats = false;
     let mut image_paths: Vec<String> = Vec::new();
@@ -101,6 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 seed = args[i].parse()?;
             }
             "--raw" => raw_prompt = true,
+            "--think" => think = true,
             "--image" => {
                 i += 1;
                 image_paths.push(args.get(i).ok_or("--image needs a PPM file")?.clone());
@@ -197,12 +202,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    let full_prompt = if raw_prompt {
-        prompt.clone()
-    } else if model_path.to_ascii_lowercase().contains("qwen") {
-        format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
+    let chat_tmpl = if raw_prompt {
+        None
     } else {
-        format!("<|turn>user\n{prompt}<turn|>\n<|turn>model\n")
+        Some(ChatTemplate::from_path(Path::new(&model_path))?)
+    };
+
+    let full_prompt = match chat_tmpl {
+        None => prompt.clone(),
+        Some(tmpl) => tmpl.format_user_turn(&prompt, think),
     };
 
     let st = unsafe {
@@ -222,12 +230,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Generation error: {}", last_err());
     }
     // Multi-turn: each --followup continues the same session with a new user turn.
-    let is_qwen = model_path.to_ascii_lowercase().contains("qwen");
     for (ti, f) in followups.iter().enumerate() {
-        let turn = if is_qwen {
-            format!("<|im_end|>\n<|im_start|>user\n{f}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
-        } else {
-            format!("<turn|>\n<|turn>user\n{f}<turn|>\n<|turn>model\n")
+        let turn = match chat_tmpl {
+            None => f.clone(),
+            Some(tmpl) => tmpl.format_followup_turn(f, think),
         };
         eprintln!("\n--- Turn {} ---", ti + 2);
         let st = unsafe {

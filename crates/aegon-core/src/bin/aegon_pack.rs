@@ -1,18 +1,19 @@
 //! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer & packer CLI.
-//! Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>
+//! Usage: aegon-pack [--profile <q4|q3_m|q3_s|bf16>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>
 
 use std::path::PathBuf;
 
 use aegon_core::pack::{PackOptions, PackProfile, pack_file_with_vision};
 
-const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>";
+const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s|bf16>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>";
 
 fn parse_cli_profile(val: &str) -> Result<PackProfile, String> {
     match val {
         "q4" => Ok(PackProfile::Q4),
         "q3_m" => Ok(PackProfile::Q3M),
         "q3_s" => Ok(PackProfile::Q3S),
-        other => Err(format!("unknown --profile '{other}' (expected q4, q3_m, or q3_s)")),
+        "bf16" => Ok(PackProfile::Bf16),
+        other => Err(format!("unknown --profile '{other}' (expected q4, q3_m, q3_s, or bf16)")),
     }
 }
 
@@ -29,7 +30,7 @@ fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), Strin
         if a == "--profile" {
             i += 1;
             if i >= args.len() {
-                return Err("--profile requires a value (q4 | q3_m | q3_s)".into());
+                return Err("--profile requires a value (q4 | q3_m | q3_s | bf16)".into());
             }
             profile = parse_cli_profile(&args[i])?;
         } else if let Some(val) = a.strip_prefix("--profile=") {
@@ -63,7 +64,7 @@ fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), Strin
     }
     let opts = PackOptions {
         profile,
-        mse_q4: explicit_mse || profile != PackProfile::Q4,
+        mse_q4: explicit_mse || !matches!(profile, PackProfile::Q4 | PackProfile::Bf16),
         moe_q2_g64: explicit_moe_g64 || matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
         had_log2: 0,
         verbose_stderr: true,

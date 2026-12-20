@@ -49,6 +49,9 @@ fn synthetic_qwen35_config(num_layers: usize) -> Qwen35Config {
         ssm_inner_size: 1024,
         tie_word_embeddings: true,
         eos_token_ids: vec![],
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: 1.0 / 16.0,
     }
 }
 
@@ -73,6 +76,9 @@ fn qwen35_2b_like_config() -> Qwen35Config {
         ssm_inner_size: 2048,
         tie_word_embeddings: true,
         eos_token_ids: vec![],
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: 1.0 / 16.0,
     }
 }
 

@@ -1305,6 +1305,7 @@ mod tests {
             eos_id: 0,
             is_gpt2_byte_bpe: false,
             add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::SentencePiece,
         }
     }
 

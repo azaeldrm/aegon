@@ -167,6 +167,7 @@ impl WeightSource {
                 ArchId::QwenDense => ModelArch::Qwen35,
                 ArchId::QwenMoE => ModelArch::Qwen4Moe,
                 ArchId::Gemma4Text => ModelArch::Gemma4,
+                ArchId::GqaDense => ModelArch::GqaDense,
             },
             Self::Gguf(g) => match g.arch() {
                 Some("qwen35") => ModelArch::Qwen35,
@@ -313,6 +314,12 @@ impl WeightSource {
                 let rows = e.shape[0] as usize;
                 let cols = e.shape[1] as usize;
                 match e.dtype {
+                    DType::BF16 => Ok(TensorView::Gguf {
+                        ggml_type: GgmlType::BF16,
+                        bytes,
+                        rows,
+                        cols,
+                    }),
                     DType::Q3G32 => Ok(TensorView::AegonQ3Soa { bytes, rows, cols }),
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
@@ -1430,6 +1437,9 @@ fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
         ssm_inner_size,
         tie_word_embeddings,
         eos_token_ids,
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: Qwen35Config::default_attention_scale(head_dim),
     })
 }
 

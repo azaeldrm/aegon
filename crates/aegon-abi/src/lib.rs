@@ -1283,7 +1283,7 @@ pub unsafe extern "C" fn aegon_model_load(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
             },
         },
-        ModelArch::Qwen35 => match eng.backend {
+        ModelArch::Qwen35 | ModelArch::GqaDense => match eng.backend {
             AegonBackend::Hexagon => match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
                 Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }

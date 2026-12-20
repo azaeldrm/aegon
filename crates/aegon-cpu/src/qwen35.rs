@@ -122,14 +122,14 @@ enum LayerSpec {
         ssm_norm: Vec<f32>,   // [v_head_dim]
     },
     FullAttn {
-        attn_q: String, // outputs [n_heads * head_dim * 2] = per-head [q, gate]
+        attn_q: String, // outputs [cfg.attn_q_rows()]: per-head [q, gate] if gated_attention, else [q]
         attn_k: String,
         attn_v: String,
         in_had: u32,
         attn_o: String,
         out_had: u32,
-        q_norm: Vec<f32>,
-        k_norm: Vec<f32>,
+        q_norm: Option<Vec<f32>>,
+        k_norm: Option<Vec<f32>>,
     },
 }
 
@@ -180,6 +180,16 @@ impl Qwen35CpuModel {
                     return Err(format!("mismatched had_log2 among {attn_q}/{attn_k}/{attn_v}"));
                 }
                 let out_had = weights.hadamard_log2(&attn_o);
+                let q_norm = if cfg.qk_norm {
+                    Some(weights.read_f32_vec(&format!("{p}.attn_q_norm.weight"))?)
+                } else {
+                    None
+                };
+                let k_norm = if cfg.qk_norm {
+                    Some(weights.read_f32_vec(&format!("{p}.attn_k_norm.weight"))?)
+                } else {
+                    None
+                };
                 LayerSpec::FullAttn {
                     attn_q,
                     attn_k,
@@ -187,8 +197,8 @@ impl Qwen35CpuModel {
                     in_had,
                     attn_o,
                     out_had,
-                    q_norm: weights.read_f32_vec(&format!("{p}.attn_q_norm.weight"))?,
-                    k_norm: weights.read_f32_vec(&format!("{p}.attn_k_norm.weight"))?,
+                    q_norm,
+                    k_norm,
                 }
             } else {
                 let attn_qkv = format!("{p}.attn_qkv.weight");
@@ -357,9 +367,10 @@ impl Qwen35VerifyScratch {
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let q_rows = cfg.attn_q_rows();
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let max_act = hs.max(inter).max(q_dim).max(cfg.ssm_inner_size);
-        let hist_len = cfg.ssm_conv_kernel - 1;
+        let hist_len = cfg.ssm_conv_kernel.saturating_sub(1);
         let s_len = cfg.ssm_num_v_heads * d_k * d_v;
 
         let mut dn_snaps = Vec::with_capacity(cfg.num_hidden_layers);
@@ -385,9 +396,9 @@ impl Qwen35VerifyScratch {
             alpha: vec![0.0f32; bmax * cfg.ssm_num_v_heads],
             beta: vec![0.0f32; bmax * cfg.ssm_num_v_heads],
             ssm_y: vec![0.0f32; bmax * cfg.ssm_inner_size],
-            q_gate: vec![0.0f32; bmax * q_dim * 2],
+            q_gate: vec![0.0f32; bmax * q_rows],
             q: vec![0.0f32; bmax * q_dim],
-            gate_attn: vec![0.0f32; bmax * q_dim],
+            gate_attn: vec![0.0f32; if cfg.gated_attention { bmax * q_dim } else { 0 }],
             k: vec![0.0f32; bmax * kv_dim],
             v: vec![0.0f32; bmax * kv_dim],
             attn_out: vec![0.0f32; bmax * q_dim],
@@ -588,7 +599,7 @@ impl Qwen35CpuSession {
                 }));
             } else {
                 states.push(LayerState::DeltaNet(DeltaNetState {
-                    conv_hist: vec![0.0f32; (cfg.ssm_conv_kernel - 1) * qkv_dim],
+                    conv_hist: vec![0.0f32; cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim],
                     s_mat: vec![0.0f32; cfg.ssm_num_v_heads * d_k * d_v],
                 }));
             }
@@ -615,9 +626,9 @@ impl Qwen35CpuSession {
             alpha_buf: vec![0.0f32; cfg.ssm_num_v_heads],
             beta_buf: vec![0.0f32; cfg.ssm_num_v_heads],
             ssm_y: vec![0.0f32; cfg.ssm_inner_size],
-            q_gate_buf: vec![0.0f32; q_dim * 2],
+            q_gate_buf: vec![0.0f32; cfg.attn_q_rows()],
             q_buf: vec![0.0f32; q_dim],
-            gate_attn_buf: vec![0.0f32; q_dim],
+            gate_attn_buf: vec![0.0f32; if cfg.gated_attention { q_dim } else { 0 }],
             k_buf: vec![0.0f32; kv_dim],
             v_buf: vec![0.0f32; kv_dim],
             attn_out: vec![0.0f32; q_dim],
@@ -1108,31 +1119,43 @@ impl Qwen35CpuSession {
                         &mut self.v_buf,
                     );
 
-                    // Split per-head [q(hd), gate(hd)], apply q_norm + partial RoPE
+                    // Extract Q (and optional sigmoid output gate), apply optional q_norm + RoPE
                     let mut tmp = vec![0.0f32; hd];
                     for head in 0..n_heads {
-                        let base = head * hd * 2;
-                        let q_src = &self.q_gate_buf[base..base + hd];
-                        let g_src = &self.q_gate_buf[base + hd..base + 2 * hd];
-                        self.gate_attn_buf[head * hd..(head + 1) * hd].copy_from_slice(g_src);
-                        rmsnorm(q_src, q_norm, eps, &mut tmp);
+                        let q_src = if cfg.gated_attention {
+                            let base = head * hd * 2;
+                            let g_src = &self.q_gate_buf[base + hd..base + 2 * hd];
+                            self.gate_attn_buf[head * hd..(head + 1) * hd].copy_from_slice(g_src);
+                            &self.q_gate_buf[base..base + hd]
+                        } else {
+                            &self.q_gate_buf[head * hd..(head + 1) * hd]
+                        };
+                        if let Some(qn) = q_norm.as_deref() {
+                            rmsnorm(q_src, qn, eps, &mut tmp);
+                        } else {
+                            tmp.copy_from_slice(q_src);
+                        }
                         apply_partial_rope(&mut tmp, cfg.rotary_dim, &self.cos_buf, &self.sin_buf);
                         self.q_buf[head * hd..(head + 1) * hd].copy_from_slice(&tmp);
                     }
 
-                    // K norm + partial RoPE + write KV cache
+                    // Optional K norm + RoPE + write KV cache
                     for head in 0..n_kv {
                         let kh = &mut self.k_buf[head * hd..(head + 1) * hd];
-                        rmsnorm(kh, k_norm, eps, &mut tmp);
-                        apply_partial_rope(&mut tmp, cfg.rotary_dim, &self.cos_buf, &self.sin_buf);
-                        kh.copy_from_slice(&tmp);
+                        if let Some(kn) = k_norm.as_deref() {
+                            rmsnorm(kh, kn, eps, &mut tmp);
+                            apply_partial_rope(&mut tmp, cfg.rotary_dim, &self.cos_buf, &self.sin_buf);
+                            kh.copy_from_slice(&tmp);
+                        } else {
+                            apply_partial_rope(kh, cfg.rotary_dim, &self.cos_buf, &self.sin_buf);
+                        }
                     }
                     let kv_off = pos * kv.kv_dim;
                     kv.k[kv_off..kv_off + kv.kv_dim].copy_from_slice(&self.k_buf);
                     kv.v[kv_off..kv_off + kv.kv_dim].copy_from_slice(&self.v_buf);
 
-                    // Standard GQA with 1 / sqrt(head_dim) scaling
-                    let scale = 1.0 / (hd as f32).sqrt();
+                    // GQA attention with configured attention_scale
+                    let scale = cfg.attention_scale;
                     let seq_len = pos + 1;
                     let gqa = n_heads / n_kv;
                     for head in 0..n_heads {
@@ -1167,10 +1190,11 @@ impl Qwen35CpuSession {
                                 oh[d] += w * vh[d];
                             }
                         }
-                        // Qwen3.5 sigmoid output gate!
-                        let gh = &self.gate_attn_buf[head * hd..(head + 1) * hd];
-                        for d in 0..hd {
-                            oh[d] *= sigmoid(gh[d]);
+                        if cfg.gated_attention {
+                            let gh = &self.gate_attn_buf[head * hd..(head + 1) * hd];
+                            for d in 0..hd {
+                                oh[d] *= sigmoid(gh[d]);
+                            }
                         }
                     }
 
@@ -1516,6 +1540,7 @@ impl Qwen35CpuSession {
                         } else {
                             &scratch.norm[..b * hs]
                         };
+                        let q_rows = cfg.attn_q_rows();
                         let q_v = model.weights.matrix(attn_q)?;
                         gemm_view_pool(
                             &self.pool,
@@ -1525,7 +1550,7 @@ impl Qwen35CpuSession {
                             &scratch.act_q[..b * hs],
                             &scratch.act_sc[..b * (hs / 32)],
                             &scratch.act_sum[..b * (hs / 32)],
-                            &mut scratch.q_gate[..b * q_dim * 2],
+                            &mut scratch.q_gate[..b * q_rows],
                         );
                         let k_v = model.weights.matrix(attn_k)?;
                         gemm_view_pool(
@@ -1550,28 +1575,40 @@ impl Qwen35CpuSession {
                             &mut scratch.v[..b * kv_dim],
                         );
 
-                        let scale = 1.0 / (hd as f32).sqrt();
+                        let scale = cfg.attention_scale;
                         let gqa = n_heads / n_kv;
                         for t in 0..b {
                             let pos = start_pos + t;
                             let cos = &cos_b[t * half_r..(t + 1) * half_r];
                             let sin = &sin_b[t * half_r..(t + 1) * half_r];
                             for head in 0..n_heads {
-                                let base = t * q_dim * 2 + head * hd * 2;
-                                let q_src = &scratch.q_gate[base..base + hd];
-                                let g_src = &scratch.q_gate[base + hd..base + 2 * hd];
-                                scratch.gate_attn[t * q_dim + head * hd..t * q_dim + (head + 1) * hd]
-                                    .copy_from_slice(g_src);
-                                rmsnorm(q_src, q_norm, eps, &mut head_tmp);
+                                let q_src = if cfg.gated_attention {
+                                    let base = t * q_rows + head * hd * 2;
+                                    let g_src = &scratch.q_gate[base + hd..base + 2 * hd];
+                                    scratch.gate_attn[t * q_dim + head * hd..t * q_dim + (head + 1) * hd]
+                                        .copy_from_slice(g_src);
+                                    &scratch.q_gate[base..base + hd]
+                                } else {
+                                    &scratch.q_gate[t * q_rows + head * hd..t * q_rows + (head + 1) * hd]
+                                };
+                                if let Some(qn) = q_norm.as_deref() {
+                                    rmsnorm(q_src, qn, eps, &mut head_tmp);
+                                } else {
+                                    head_tmp.copy_from_slice(q_src);
+                                }
                                 apply_partial_rope(&mut head_tmp, cfg.rotary_dim, cos, sin);
                                 scratch.q[t * q_dim + head * hd..t * q_dim + (head + 1) * hd]
                                     .copy_from_slice(&head_tmp);
                             }
                             for head in 0..n_kv {
                                 let kh = &mut scratch.k[t * kv_dim + head * hd..t * kv_dim + (head + 1) * hd];
-                                rmsnorm(kh, k_norm, eps, &mut head_tmp);
-                                apply_partial_rope(&mut head_tmp, cfg.rotary_dim, cos, sin);
-                                kh.copy_from_slice(&head_tmp);
+                                if let Some(kn) = k_norm.as_deref() {
+                                    rmsnorm(kh, kn, eps, &mut head_tmp);
+                                    apply_partial_rope(&mut head_tmp, cfg.rotary_dim, cos, sin);
+                                    kh.copy_from_slice(&head_tmp);
+                                } else {
+                                    apply_partial_rope(kh, cfg.rotary_dim, cos, sin);
+                                }
                             }
                             let kv_off = pos * kv.kv_dim;
                             kv.k[kv_off..kv_off + kv.kv_dim]
@@ -1612,9 +1649,11 @@ impl Qwen35CpuSession {
                                         oh[d] += w * vh[d];
                                     }
                                 }
-                                let gh = &scratch.gate_attn[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
-                                for d in 0..hd {
-                                    oh[d] *= sigmoid(gh[d]);
+                                if cfg.gated_attention {
+                                    let gh = &scratch.gate_attn[t * q_dim + head * hd..t * q_dim + (head + 1) * hd];
+                                    for d in 0..hd {
+                                        oh[d] *= sigmoid(gh[d]);
+                                    }
                                 }
                             }
                         }
@@ -1854,7 +1893,7 @@ impl KvStateHandoff for Qwen35CpuSession {
         let n_kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
         let kv_dim = n_kv * hd;
-        let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
+        let conv_len = cfg.ssm_conv_kernel.saturating_sub(1) * cfg.ssm_qkv_dim();
         let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
         let pos = self.pos;
 
@@ -1934,7 +1973,7 @@ impl KvStateHandoff for Qwen35CpuSession {
         let n_kv = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
         let kv_dim = n_kv * hd;
-        let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
+        let conv_len = cfg.ssm_conv_kernel.saturating_sub(1) * cfg.ssm_qkv_dim();
         let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
 
         for (l, ls) in st.layers.iter().enumerate() {
@@ -1996,5 +2035,240 @@ impl KvStateHandoff for Qwen35CpuSession {
             self.logits_valid = true;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::quant::{q4_g32_scales_offset, q4_g32_total_bytes, q4_row_stride_bytes, quantize_row_packed_q4_g32, quantize_row_q4_g32};
+
+    fn make_q4_soa(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let sc_off = q4_g32_scales_offset(rows, cols);
+        let total = q4_g32_total_bytes(rows, cols);
+        let mut out = vec![0u8; total];
+        let q_stride = cols / 2;
+        let ng = cols / 32;
+        let s_stride = ng * 2;
+        let mut f32_row = vec![0.0f32; cols];
+        let mut sc = vec![0u16; ng];
+        for r in 0..rows {
+            for c in 0..cols {
+                f32_row[c] = ((((r * 31 + c * 17 + seed) % 29) as f32) - 14.0) * 0.03;
+            }
+            quantize_row_q4_g32(
+                &f32_row,
+                &mut out[r * q_stride..(r + 1) * q_stride],
+                &mut sc,
+            );
+            let dst_sc = &mut out[sc_off + r * s_stride..sc_off + (r + 1) * s_stride];
+            for (g, &h) in sc.iter().enumerate() {
+                dst_sc[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    fn make_q4_rowpacked(rows: usize, cols: usize, seed: usize) -> Vec<u8> {
+        let stride = q4_row_stride_bytes(cols);
+        let mut out = vec![0u8; rows * stride];
+        let mut f32_row = vec![0.0f32; cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                f32_row[c] = ((((r * 13 + c * 7 + seed) % 23) as f32) - 11.0) * 0.04;
+            }
+            quantize_row_packed_q4_g32(&f32_row, &mut out[r * stride..(r + 1) * stride]);
+        }
+        out
+    }
+
+    fn make_f32_vec(n: usize, val: f32) -> Vec<u8> {
+        (0..n).flat_map(|_| val.to_le_bytes()).collect()
+    }
+
+    fn write_tiny_gqa_aegon(
+        path: &std::path::Path,
+        qk_norm: bool,
+        gated_attention: bool,
+        attention_scale: f32,
+        tie_word_embeddings: bool,
+    ) {
+        let vocab = 32usize;
+        let hs = 64usize;
+        let inter = 128usize;
+        let n_layers = 2usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let hd = 16usize;
+        let cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: n_layers,
+            full_attention_interval: 1,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: hd,
+            mrope_sections: Qwen35Config::default_mrope_sections(hd),
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings,
+            eos_token_ids: vec![1],
+            qk_norm,
+            gated_attention,
+            attention_scale,
+        };
+        let dummy_tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: std::collections::HashMap::new(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelGpt2,
+        };
+        let mut wr = AegonWriter::create(
+            path,
+            ArchId::GqaDense,
+            &cfg.to_json_bytes(),
+            &dummy_tok.to_bytes(),
+        )
+        .unwrap();
+        wr.add_tensor(
+            "token_embd.weight",
+            DType::Q4G32,
+            &[vocab as u64, hs as u64],
+            &make_q4_rowpacked(vocab, hs, 1),
+        )
+        .unwrap();
+        if !tie_word_embeddings {
+            wr.add_tensor(
+                "output.weight",
+                DType::Q4G32,
+                &[vocab as u64, hs as u64],
+                &make_q4_soa(vocab, hs, 2),
+            )
+            .unwrap();
+        }
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+            .unwrap();
+
+        let q_rows = cfg.attn_q_rows();
+        let kv_dim = n_kv * hd;
+        let q_dim = n_heads * hd;
+        for l in 0..n_layers {
+            let p = format!("blk.{l}");
+            wr.add_tensor(&format!("{p}.attn_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.post_attention_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.attn_q.weight"), DType::Q4G32, &[q_rows as u64, hs as u64], &make_q4_soa(q_rows, hs, 10 + l))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.attn_k.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], &make_q4_soa(kv_dim, hs, 20 + l))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.attn_v.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], &make_q4_soa(kv_dim, hs, 30 + l))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, q_dim as u64], &make_q4_soa(hs, q_dim, 40 + l))
+                .unwrap();
+            if qk_norm {
+                wr.add_tensor(&format!("{p}.attn_q_norm.weight"), DType::F32, &[hd as u64], &make_f32_vec(hd, 1.0))
+                    .unwrap();
+                wr.add_tensor(&format!("{p}.attn_k_norm.weight"), DType::F32, &[hd as u64], &make_f32_vec(hd, 1.0))
+                    .unwrap();
+            }
+            wr.add_tensor(&format!("{p}.ffn_gate.weight"), DType::Q4G32, &[inter as u64, hs as u64], &make_q4_soa(inter, hs, 50 + l))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.ffn_up.weight"), DType::Q4G32, &[inter as u64, hs as u64], &make_q4_soa(inter, hs, 60 + l))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.ffn_down.weight"), DType::Q4G32, &[hs as u64, inter as u64], &make_q4_soa(hs, inter, 70 + l))
+                .unwrap();
+        }
+        wr.finish().unwrap();
+    }
+
+    #[test]
+    fn gqa_dense_all_flag_combos_verify_batch_and_handoff() {
+        let combos = [
+            (false, false, 1.0 / 16.0, false),
+            (false, true, 0.25, false),
+            (true, false, 1.0 / 16.0, true),
+            (true, true, 0.25, false),
+        ];
+        for (idx, &(qk_norm, gated, scale, tie)) in combos.iter().enumerate() {
+            let path = std::env::temp_dir().join(format!(
+                "aegon_cpu_gqa_combo_{idx}_{}.aegon",
+                std::process::id()
+            ));
+            write_tiny_gqa_aegon(&path, qk_norm, gated, scale, tie);
+            let ws = WeightSource::open(&path).unwrap();
+            let model = Arc::new(Qwen35CpuModel::load(ws).unwrap());
+            let _ = std::fs::remove_file(&path);
+
+            let prefix = [3u32, 7, 11];
+            let batch = [5u32, 9, 13, 17];
+
+            for b in 1..=4 {
+                let mut seq = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+                let mut bat = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+                seq.prefill_tokens(&prefix).unwrap();
+                bat.prefill_tokens(&prefix).unwrap();
+
+                let mut seq_logits = Vec::new();
+                for &tok in &batch[..b] {
+                    seq.forward_token(tok, true).unwrap();
+                    seq_logits.push(seq.logits.clone());
+                }
+
+                let mut bat_logits = Vec::new();
+                bat.forward_verify_batch(&batch[..b], &mut bat_logits).unwrap();
+                for t in 0..b {
+                    let a: Vec<u32> = seq_logits[t].iter().map(|v| v.to_bits()).collect();
+                    let c: Vec<u32> = bat_logits[t].iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(a, c, "combo={idx} B={b} row={t} logits mismatch");
+                }
+
+                // KV layer views exist for every layer
+                for l in 0..model.cfg.num_hidden_layers {
+                    let kv = bat.kv_layer_view(l).expect("full attn layer must expose KV view");
+                    assert_eq!(kv.kv_len, prefix.len() + b);
+                }
+
+                // Handoff export -> import works with ssm_* == 0
+                let mut hs = HandoffState::default();
+                bat.export_state(&mut hs).unwrap();
+                let mut dst = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+                dst.import_state(&hs).unwrap();
+                assert_eq!(dst.pos, bat.pos);
+                dst.forward_token(2, true).unwrap();
+                bat.forward_token(2, true).unwrap();
+                // f16 KV handoff preserves logit direction and argmax
+                let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                for (&x, &y) in dst.logits.iter().zip(bat.logits.iter()) {
+                    dot += (x as f64) * (y as f64);
+                    na += (x as f64) * (x as f64);
+                    nb += (y as f64) * (y as f64);
+                }
+                let cos = dot / (na * nb).sqrt();
+                assert!(cos > 0.999, "combo={idx} handoff cos={cos}");
+                let argmax = |v: &[f32]| {
+                    v.iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .unwrap()
+                        .0
+                };
+                assert_eq!(argmax(&dst.logits), argmax(&bat.logits), "combo={idx} handoff argmax");
+            }
+        }
     }
 }
