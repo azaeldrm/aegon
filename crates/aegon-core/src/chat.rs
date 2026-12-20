@@ -1,4 +1,4 @@
-//! Chat prompt templates for supported model families (Gemma 4, Qwen, MiniCPM5, Granite 4.2).
+//! Chat prompt templates for supported model families (Gemma 4, Qwen, MiniCPM5, Granite 4.2, LFM2.5, LFM3).
 
 use std::path::Path;
 
@@ -12,6 +12,8 @@ pub enum ChatTemplate {
     Qwen,
     MiniCpm5,
     Granite,
+    Lfm2,
+    Lfm3,
 }
 
 impl ChatTemplate {
@@ -22,7 +24,13 @@ impl ChatTemplate {
             ModelArch::Qwen35 | ModelArch::Qwen4Moe => Self::Qwen,
             ModelArch::GqaDense => {
                 let has_special = |s: &str| tok.special_tokens.iter().any(|(t, _)| t == s);
-                if has_special("[AVAILABLE_TOOLS]")
+                if has_special("<|startoftext|>") {
+                    if has_special("<function=") || has_special("<|vision_start|>") {
+                        Self::Lfm3
+                    } else {
+                        Self::Lfm2
+                    }
+                } else if has_special("[AVAILABLE_TOOLS]")
                     || has_special("[INST]")
                     || tok.pre_tokenizer == PreTokenizer::ByteLevelGpt2
                 {
@@ -91,6 +99,17 @@ impl ChatTemplate {
                     format!("<|im_start|>system\n<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think></think>")
                 }
             }
+            Self::Lfm2 => {
+                let _ = think;
+                format!("<|startoftext|><|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n")
+            }
+            Self::Lfm3 => {
+                if think {
+                    format!("<|startoftext|><|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>")
+                } else {
+                    format!("<|startoftext|><|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think></think>")
+                }
+            }
         }
     }
 
@@ -115,6 +134,17 @@ impl ChatTemplate {
             Self::Granite => {
                 if think {
                     format!("<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>\n")
+                } else {
+                    format!("<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think></think>")
+                }
+            }
+            Self::Lfm2 => {
+                let _ = think;
+                format!("<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n")
+            }
+            Self::Lfm3 => {
+                if think {
+                    format!("<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think>")
                 } else {
                     format!("<|im_end|>\n<|im_start|>user\n{user}<|im_end|>\n<|im_start|>assistant\n<think></think>")
                 }
@@ -198,10 +228,43 @@ mod tests {
         };
         let mc = mk_tok(vec![("<|im_start|>", 130072), ("<|im_sep|>", 4)]);
         let gr = mk_tok(vec![("<|im_start|>", 100256), ("[AVAILABLE_TOOLS]", 100278)]);
+        let lfm2 = mk_tok(vec![("<|startoftext|>", 124894), ("<|im_start|>", 124899), ("<|tool_list_start|>", 124903)]);
+        let lfm3 = mk_tok(vec![("<|startoftext|>", 124894), ("<|im_start|>", 124899), ("<function=", 124999)]);
         assert_eq!(ChatTemplate::detect(ModelArch::GqaDense, &mc), ChatTemplate::MiniCpm5);
         assert_eq!(ChatTemplate::detect(ModelArch::GqaDense, &gr), ChatTemplate::Granite);
+        assert_eq!(ChatTemplate::detect(ModelArch::GqaDense, &lfm2), ChatTemplate::Lfm2);
+        assert_eq!(ChatTemplate::detect(ModelArch::GqaDense, &lfm3), ChatTemplate::Lfm3);
         assert_eq!(ChatTemplate::detect(ModelArch::Gemma4, &mc), ChatTemplate::Gemma4);
         assert_eq!(ChatTemplate::detect(ModelArch::Qwen35, &mc), ChatTemplate::Qwen);
         assert_eq!(ChatTemplate::detect(ModelArch::Qwen4Moe, &mc), ChatTemplate::Qwen);
+
+        assert_eq!(
+            ChatTemplate::Lfm3.format_user_turn("What is 17 * 23? Answer with just the number.", false),
+            "<|startoftext|><|im_start|>user\nWhat is 17 * 23? Answer with just the number.<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        assert_eq!(
+            ChatTemplate::Lfm3.format_user_turn("What is 17 * 23?", true),
+            "<|startoftext|><|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            ChatTemplate::Lfm3.format_followup_turn("Next", false),
+            "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think></think>"
+        );
+        assert_eq!(
+            ChatTemplate::Lfm3.format_followup_turn("Next", true),
+            "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think>"
+        );
+        assert_eq!(
+            ChatTemplate::Lfm2.format_user_turn("What is 17 * 23? Answer with just the number.", false),
+            "<|startoftext|><|im_start|>user\nWhat is 17 * 23? Answer with just the number.<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(
+            ChatTemplate::Lfm2.format_user_turn("What is 17 * 23?", true),
+            "<|startoftext|><|im_start|>user\nWhat is 17 * 23?<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(
+            ChatTemplate::Lfm2.format_followup_turn("Next", false),
+            "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n"
+        );
     }
 }

@@ -12,6 +12,8 @@ const TOK_MAGIC: [u8; 8] = *b"AEGTOK1\0";
 const REGEX_NUM_1_3: &str = r"\p{N}{1,3}";
 const REGEX_CL100K_QWEN: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const REGEX_CL100K_BASE: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Pre-tokenizer variant encoded in bits `[4:2]` of the trailing `AEGTOK1` flags byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +28,8 @@ pub enum PreTokenizer {
     ByteLevelCl100kNum3 = 2,
     /// `Split(cl100k/Qwen)` -> `ByteLevel(use_regex=false)`.
     ByteLevelCl100k = 3,
+    /// Standard tiktoken `cl100k_base` (`\p{N}{1,3}` inline) -> `ByteLevel(use_regex=false)` (e.g. LFM2.5, LFM3).
+    ByteLevelCl100kBase = 4,
 }
 
 impl PreTokenizer {
@@ -36,6 +40,7 @@ impl PreTokenizer {
             Self::ByteLevelGpt2 => 1,
             Self::ByteLevelCl100kNum3 => 2,
             Self::ByteLevelCl100k => 3,
+            Self::ByteLevelCl100kBase => 4,
         }
     }
 
@@ -48,6 +53,7 @@ impl PreTokenizer {
             1 => Self::ByteLevelGpt2,
             2 => Self::ByteLevelCl100kNum3,
             3 => Self::ByteLevelCl100k,
+            4 => Self::ByteLevelCl100kBase,
             _ => Self::LegacyQwenGpt2,
         }
     }
@@ -284,13 +290,17 @@ fn detect_hf_pre_tokenizer(root: &JsonValue) -> Result<PreTokenizer, String> {
             if items.len() == 2 {
                 let r0 = extract_isolated_split_regex(&items[0])?;
                 check_byte_level_node(&items[1], false)?;
-                if r0 == REGEX_CL100K_QWEN {
+                if r0 == REGEX_CL100K_QWEN || r0 == REGEX_CL100K_BASE {
                     if !matches!(root.get("normalizer"), None | Some(JsonValue::Null)) {
                         return Err(
                             "unsupported non-null normalizer with ByteLevel pre_tokenizer".into(),
                         );
                     }
-                    return Ok(PreTokenizer::ByteLevelCl100k);
+                    return Ok(if r0 == REGEX_CL100K_BASE {
+                        PreTokenizer::ByteLevelCl100kBase
+                    } else {
+                        PreTokenizer::ByteLevelCl100k
+                    });
                 }
                 return Err(format!("unsupported Sequence Split regex: {r0:?}"));
             }
@@ -475,9 +485,8 @@ fn split_gpt2_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
     }
 }
 
-/// Split `seg` using cl100k/Qwen regex:
-/// `(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+`
-fn split_cl100k_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
+/// Split `seg` using cl100k/Qwen regex (`max_digits = usize::MAX` for `\p{N}+`, `3` for `\p{N}{1,3}`).
+fn split_cl100k_regex<'a>(seg: &'a str, max_digits: usize, mut emit: impl FnMut(&'a str)) {
     let bytes = seg.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -525,13 +534,15 @@ fn split_cl100k_regex<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
             }
         }
 
-        // 3. `\p{N}+`
+        // 3. `\p{N}+` or `\p{N}{1,3}`
         if is_unicode_number(ch) {
             let mut j = after_first;
-            while j < len {
+            let mut count = 1usize;
+            while j < len && count < max_digits {
                 let c = seg[j..].chars().next().unwrap();
                 if is_unicode_number(c) {
                     j += c.len_utf8();
+                    count += 1;
                 } else {
                     break;
                 }
@@ -620,7 +631,7 @@ fn split_num3_then_cl100k<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
         let ch = seg[i..].chars().next().unwrap();
         if is_unicode_number(ch) {
             if i > non_num_start {
-                split_cl100k_regex(&seg[non_num_start..i], &mut emit);
+                split_cl100k_regex(&seg[non_num_start..i], usize::MAX, &mut emit);
             }
             let num_start = i;
             let mut count = 0usize;
@@ -640,7 +651,7 @@ fn split_num3_then_cl100k<'a>(seg: &'a str, mut emit: impl FnMut(&'a str)) {
         }
     }
     if non_num_start < len {
-        split_cl100k_regex(&seg[non_num_start..], &mut emit);
+        split_cl100k_regex(&seg[non_num_start..], usize::MAX, &mut emit);
     }
 }
 
@@ -1166,7 +1177,11 @@ impl AegonTokenizer {
                 return;
             }
             PreTokenizer::ByteLevelCl100k => {
-                split_cl100k_regex(seg, |chunk| self.encode_gpt2_chunk(chunk, out));
+                split_cl100k_regex(seg, usize::MAX, |chunk| self.encode_gpt2_chunk(chunk, out));
+                return;
+            }
+            PreTokenizer::ByteLevelCl100kBase => {
+                split_cl100k_regex(seg, 3, |chunk| self.encode_gpt2_chunk(chunk, out));
                 return;
             }
             PreTokenizer::LegacyQwenGpt2 => {
@@ -1498,6 +1513,55 @@ mod tests {
         expected.push(258);
         assert_eq!(ids, expected);
         assert_eq!(tok.decode(&ids), s);
+    }
+
+    #[test]
+    fn compile_and_roundtrip_cl100k_base_inline_num3() {
+        let vocab_json = build_byte_vocab_json(&[
+            ("12", 256),
+            ("123", 257),
+            ("45", 258),
+            ("1234", 259),
+            ("Ġhi", 260),
+        ]);
+        let tok_json = format!(
+            r#"{{
+                "normalizer": null,
+                "pre_tokenizer": {{
+                    "type": "Sequence",
+                    "pretokenizers": [
+                        {{"type": "Split", "pattern": {{"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{{L}}\\p{{N}}]?\\p{{L}}+|\\p{{N}}{{1,3}}| ?[^\\s\\p{{L}}\\p{{N}}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}}, "behavior": "Isolated", "invert": false}},
+                        {{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false}}
+                    ]
+                }},
+                "added_tokens": [
+                    {{"id": 300, "content": "<|startoftext|>", "special": true}},
+                    {{"id": 301, "content": "<think>", "special": false}},
+                    {{"id": 302, "content": "</think>", "special": false}}
+                ],
+                "model": {{
+                    "type": "BPE",
+                    "vocab": {vocab_json},
+                    "merges": ["1 2", "12 3", "4 5", "123 4", "Ġ h", "Ġh i"]
+                }}
+            }}"#
+        );
+        let bin = AegonTokenizer::compile_hf_json_with_config(
+            tok_json.as_bytes(),
+            Some(300),
+            Some(302),
+            Some(false),
+        )
+        .unwrap();
+        let tok = AegonTokenizer::from_bytes(&bin).unwrap();
+        assert_eq!(tok.pre_tokenizer, PreTokenizer::ByteLevelCl100kBase);
+        // "12345" must split as "123" + "45" (NOT "1234" + "5") because inline \p{N}{1,3}.
+        let ids = tok.encode("<|startoftext|><think></think>12345", false);
+        assert_eq!(ids, vec![300, 301, 302, 257, 258]);
+        assert_eq!(tok.decode(&ids), "<|startoftext|><think></think>12345");
+        let rt = AegonTokenizer::from_bytes(&tok.to_bytes()).unwrap();
+        assert_eq!(rt.pre_tokenizer, PreTokenizer::ByteLevelCl100kBase);
+        assert_eq!(rt.encode("<|startoftext|><think></think>12345", false), ids);
     }
 
     #[test]

@@ -53,6 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model_path = args[0].clone();
     let ref_json_path = args[1].clone();
     let mut num_threads = 0usize;
+    let mut free_max_tokens_opt: Option<usize> = None;
     let mut selected_cases: Vec<String> = Vec::new();
     let mut i = 2usize;
     while i < args.len() {
@@ -62,6 +63,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .get(i)
                 .ok_or("--threads requires a value")?
                 .parse()?;
+        } else if args[i] == "--free-max-tokens" {
+            i += 1;
+            free_max_tokens_opt = Some(
+                args.get(i)
+                    .ok_or("--free-max-tokens requires a value")?
+                    .parse()?,
+            );
         } else {
             selected_cases.push(args[i].clone());
         }
@@ -144,7 +152,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect();
 
-        let max_ctx = (ids.len() + n_gen + 16).max(64);
+        let free_limit = free_max_tokens_opt.unwrap_or(n_gen).max(n_gen);
+        let max_ctx = (ids.len() + free_limit + 16).max(64);
         let mut session = Qwen35CpuSession::new(Arc::clone(&model), max_ctx, num_threads);
 
         let t0 = Instant::now();
@@ -191,24 +200,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let cos_mean = cos_sum / (n_gen.max(1) as f64);
 
-        // 2. Free-running greedy pass (exact skip when all teacher-forced argmax match;
-        // otherwise O(1) rollback_pos for full-attention models to avoid re-prefilling).
-        let free_gen: Vec<u32> = if argmax_ok == n_gen {
+        // 2. Free-running greedy pass (exact skip when all teacher-forced argmax match and no extended free_limit;
+        // otherwise O(1) rollback_pos for stateless full-attention models to avoid re-prefilling).
+        let free_gen: Vec<u32> = if argmax_ok == n_gen && free_limit == n_gen {
             greedy.clone()
         } else {
-            if model.cfg.full_attention_interval == 1 {
+            if model.cfg.full_attention_interval == 1 && model.cfg.conv_mix.is_none() {
                 session.rollback_pos(ids.len());
                 session.logits.copy_from_slice(&step0_logits);
             } else {
                 session.reset();
                 session.prefill_tokens(&ids)?;
             }
-            let mut fg: Vec<u32> = Vec::with_capacity(n_gen);
-            for step in 0..n_gen {
+            let mut fg: Vec<u32> = Vec::with_capacity(free_limit);
+            for step in 0..free_limit {
                 let (tok_i, _, _, _) = top2(&session.logits);
                 let tok = tok_i as u32;
                 fg.push(tok);
-                if model.cfg.eos_token_ids.contains(&tok) || step + 1 == n_gen {
+                if model.cfg.eos_token_ids.contains(&tok) || step + 1 == free_limit {
                     break;
                 }
                 session.forward_token(tok, true)?;
