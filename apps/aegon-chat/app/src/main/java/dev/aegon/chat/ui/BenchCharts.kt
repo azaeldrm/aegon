@@ -83,12 +83,12 @@ import java.util.Locale
 
 private val GrowEase = CubicBezierEasing(0.2f, 0.7f, 0.2f, 1f)
 
-/** Chart colour of a processor. Yellow is the NPU on every chart, also on the website. */
+/** Chart colour of a processor, the same as on the website: hybrid yellow, Vulkan in the text colour, Hexagon grey. */
 val BenchProcessor.color: Color
   @Composable get() = when (this) {
-    BenchProcessor.HEXAGON -> Aegon.colors.signalText
+    BenchProcessor.HYBRID -> Aegon.colors.signalText
     BenchProcessor.VULKAN -> Aegon.colors.text
-    BenchProcessor.HYBRID -> if (Aegon.colors.isDark) Color(0xFF85888B) else Color(0xFF85867F)
+    BenchProcessor.HEXAGON -> if (Aegon.colors.isDark) Color(0xFF85888B) else Color(0xFF85867F)
     BenchProcessor.CPU -> if (Aegon.colors.isDark) Color(0xFF5FA8E0) else Color(0xFF2468A0)
   }
 
@@ -312,8 +312,8 @@ internal fun SpeedChart(lines: List<SpeedLine>, height: Dp, modifier: Modifier =
 private fun describe(lines: List<SpeedLine>): String {
   // The line being drawn is left out, so the description does not change with every token.
   val done = lines.filter { !it.live && it.points.isNotEmpty() }
-  if (done.isEmpty()) return "Chart of writing speed by tokens written. No finished processor yet."
-  return "Chart of writing speed by tokens written. " + done.joinToString(" ") { line ->
+  if (done.isEmpty()) return "Chart of decode speed by tokens written. No finished processor yet."
+  return "Chart of decode speed by tokens written. " + done.joinToString(" ") { line ->
     val low = BenchText.reading(line.points.minOf { it.rate })
     val high = BenchText.reading(line.points.maxOf { it.rate })
     "${line.processor.spoken}: between $low and $high tokens per second."
@@ -369,7 +369,7 @@ internal fun waitRow(entry: BenchEntry, notRun: String): WaitRow = when (val res
   BenchResult.NotRun -> WaitRow(entry.processor, null, note = notRun)
 }
 
-/** Load (pale), then reading the prompt (solid), for every processor on one scale that ends at [scaleSeconds]. */
+/** Load (pale), then prefill (solid), for every processor on one scale that ends at [scaleSeconds]. */
 @Composable
 internal fun WaitBars(
   rows: List<WaitRow>,
@@ -474,8 +474,8 @@ internal enum class BenchMetric(
   val value: (BenchMeasurement) -> Double?,
   val format: (Double) -> String,
 ) {
-  WRITING("Writing", "tok/s", "tokens per second", { it.writingRate }, BenchText::writing),
-  READING("Reading", "tok/s", "tokens per second", { it.readingRate }, BenchText::reading),
+  PREFILL("Prefill", "tok/s", "tokens per second", { it.readingRate }, BenchText::reading),
+  DECODE("Decode", "tok/s", "tokens per second", { it.writingRate }, BenchText::writing),
   LOAD("Load", "seconds", "seconds", { it.loadSeconds }, BenchText::seconds),
   MEMORY("Memory", "GB peak", "gigabytes at most", { it.peakMemoryBytes?.div(1e9) }, { BenchText.gigabytes((it * 1e9).toLong()) }),
 }

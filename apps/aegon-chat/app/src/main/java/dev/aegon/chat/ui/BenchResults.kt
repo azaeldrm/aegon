@@ -86,12 +86,12 @@ internal fun ColumnScope.BenchResults(
   }
   if (done.isNotEmpty()) {
     BenchSection {
-      ChartTitle("Writing speed", "tok/s, by tokens written")
+      ChartTitle("Decode speed", "tok/s, by tokens written")
       SpeedChart(remember(run) { speedLines(run.entries) }, height = 124.dp)
     }
   }
   BenchSection {
-    ChartTitle("Time to first token", "pale: load · solid: read prompt")
+    ChartTitle("Time to first token", "pale: load · solid: prefill")
     WaitBars(
       rows = run.entries.map { waitRow(it, notRun = "not run") },
       scaleSeconds = done.maxOfOrNull { it.measurement?.firstTokenSeconds ?: 0.0 } ?: 1.0,
@@ -188,7 +188,7 @@ internal fun BenchDetailSheet(
     verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
     if (measured != null) {
-      ChartTitle("Writing speed", "while it wrote ${BenchPlan.OUTPUT_TOKENS} tokens", style = AegonType.sheetTitle.copy(fontSize = 14.sp))
+      ChartTitle("Decode speed", "while it wrote ${BenchPlan.OUTPUT_TOKENS} tokens", style = AegonType.sheetTitle.copy(fontSize = 14.sp))
       val points = remember(measured) { measured.speedLine }
       Box(
         Modifier.clearAndSetSemantics {
@@ -249,8 +249,8 @@ internal fun BenchDetailSheet(
 private fun DetailNumbers(m: BenchMeasurement) {
   val c = Aegon.colors
   val cells = listOf(
-    Triple("Writing", BenchText.writing(m.writingRate), "tok/s"),
-    Triple("Reading", BenchText.reading(m.readingRate), "tok/s"),
+    Triple("Prefill", BenchText.reading(m.readingRate), "tok/s"),
+    Triple("Decode", BenchText.writing(m.writingRate), "tok/s"),
     Triple("Load", BenchText.seconds(m.loadSeconds), "s"),
     Triple("Peak memory", m.peakMemoryBytes?.let(BenchText::gigabytes) ?: NO_VALUE, "GB"),
   )

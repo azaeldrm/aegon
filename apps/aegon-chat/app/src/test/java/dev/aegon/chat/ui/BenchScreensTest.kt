@@ -11,12 +11,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -43,7 +46,9 @@ import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
+import dev.aegon.chat.ui.theme.AegonTheme
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
@@ -272,7 +277,7 @@ class BenchScreensTest {
       rule.onNodeWithText("Run benchmark").assertIsDisplayed()
       state = BenchState(runs = listOf(full, older), freshRunId = full.id)
       rule.onNodeWithText("Today 21:04 · q3_m").assertIsDisplayed()
-      rule.onNodeWithContentDescription("Vulkan, writing: 15.42 tokens per second").performScrollTo().performClick()
+      rule.onNodeWithContentDescription("Vulkan, decode: 15.42 tokens per second").performScrollTo().performClick()
       rule.onNodeWithText("Copy numbers").assertIsDisplayed()
       rule.onNodeWithText("Run again").performClick()
       rule.runOnIdle { assertEquals(setOf(BenchProcessor.VULKAN), again) }
@@ -294,10 +299,58 @@ class BenchScreensTest {
     harness.interact({
       Bench(running(live(waiting(), BenchProcessor.HEXAGON, hexagon, 0)), now = start + 1_642_000_000L)
     }) {
-      rule.onNodeWithContentDescription("Hexagon, reading the prompt").assertExists()
+      rule.onNodeWithContentDescription("Hexagon, prefill").assertExists()
       rule.onNodeWithContentDescription("Hexagon: being tested").assertExists()
       rule.onNodeWithContentDescription("Vulkan: waiting for its turn").assertExists()
       rule.onAllNodes(hasContentDescription("1.642", substring = true)).fetchSemanticsNodes().let { assertEquals(0, it.size) }
+    }
+  }
+
+  @Test
+  fun processorsHaveTheColoursOfTheWebsite() {
+    var seen = emptyMap<BenchProcessor, Color>()
+    @Composable fun Look(dark: Boolean) = AegonTheme(darkTheme = dark) {
+      seen = BenchProcessor.entries.associateWith { it.color }
+    }
+    var dark by mutableStateOf(true)
+    harness.interact({ Look(dark) }) {
+      rule.runOnIdle {
+        // site.css: --signal-text, --bar-2, --bar-3
+        assertEquals(Color(0xFFF4D438), seen[BenchProcessor.HYBRID])
+        assertEquals(Color(0xFFF2F1EB), seen[BenchProcessor.VULKAN])
+        assertEquals(Color(0xFF85888B), seen[BenchProcessor.HEXAGON])
+        dark = false
+      }
+      rule.runOnIdle {
+        assertEquals(Color(0xFF8A7200), seen[BenchProcessor.HYBRID])
+        assertEquals(Color(0xFF101113), seen[BenchProcessor.VULKAN])
+        assertEquals(Color(0xFF85867F), seen[BenchProcessor.HEXAGON])
+      }
+    }
+  }
+
+  @Test
+  fun prefillIsLeftOfDecode() {
+    fun left(matcher: SemanticsMatcher) = rule.onNode(matcher).fetchSemanticsNode().boundsInRoot
+    fun inOrder(prefill: SemanticsMatcher, decode: SemanticsMatcher, sameRow: Boolean = true) {
+      val (a, b) = left(prefill) to left(decode)
+      assertTrue("$a $b", a.left < b.left && (!sameRow || a.top == b.top))
+    }
+    harness.interact({ Bench(BenchState(runs = listOf(full), freshRunId = full.id)) }) {
+      inOrder(
+        hasContentDescription("Hybrid, prefill:", substring = true),
+        hasContentDescription("Hybrid, decode:", substring = true),
+      )
+    }
+    harness.interact({ Bench(running(live(waiting(), BenchProcessor.HYBRID, hybrid, 74)), now = start + 7 * second) }) {
+      inOrder(
+        hasContentDescription("Prefill ", substring = true),
+        hasContentDescription("Hybrid, decode"),
+        sameRow = false,
+      )
+    }
+    harness.interact({ Sheet { BenchDetailSheet(full, full.entries[2], "", "") {} } }) {
+      inOrder(hasText("Prefill"), hasText("Decode"))
     }
   }
 

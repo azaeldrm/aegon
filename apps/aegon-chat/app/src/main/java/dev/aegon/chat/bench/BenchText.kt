@@ -18,8 +18,8 @@ object BenchText {
   const val MEMORY_NOTE =
     "Memory is what the app itself used. Memory that only the GPU or the NPU can see is not included."
   const val HYBRID_LOAD_NOTE =
-    "This model is too large for both processors at once, so hybrid loads them while it reads the prompt. " +
-      "That time counts as reading, not as load."
+    "This model is too large for both processors at once, so hybrid loads them during prefill. " +
+      "That time counts as prefill, not as load."
 
   fun writing(rate: Double): String = number(rate, 2)
   fun reading(rate: Double): String = number(rate, 1)
@@ -61,8 +61,8 @@ object BenchText {
       said.contains("context full") || said.contains("context length exceeded") ->
         "This model has no room for the ${BenchPlan.NEEDED_TOKENS} tokens of the test"
       trace.loadedNs == 0L -> "Could not load this model"
-      trace.tokenCount == 0 -> "Failed while reading the prompt"
-      else -> "Failed while writing"
+      trace.tokenCount == 0 -> "Failed during prefill"
+      else -> "Failed during decode"
     }
     return BenchResult.Failed(message, UserText.plain(said).trim().takeIf { it.isNotEmpty() })
   }
@@ -71,8 +71,8 @@ object BenchText {
   fun copy(run: BenchRun, processor: BenchProcessor, m: BenchMeasurement, device: String, date: String): String =
     buildString {
       appendLine("${run.modelName} · ${run.profile} on ${processor.label}")
-      appendLine("Writing: ${writing(m.writingRate)} tok/s (${BenchPlan.OUTPUT_TOKENS} tokens)")
-      appendLine("Reading: ${reading(m.readingRate)} tok/s (${BenchPlan.PROMPT_TOKENS} tokens)")
+      appendLine("Prefill: ${reading(m.readingRate)} tok/s (${BenchPlan.PROMPT_TOKENS} tokens)")
+      appendLine("Decode: ${writing(m.writingRate)} tok/s (${BenchPlan.OUTPUT_TOKENS} tokens)")
       appendLine("Load: ${seconds(m.loadSeconds)} s")
       appendLine("Time to first token: ${seconds(m.firstTokenSeconds)} s")
       m.peakMemoryBytes?.let { appendLine("Peak memory: ${gigabytes(it)} GB (app only, without GPU and NPU memory)") }

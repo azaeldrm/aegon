@@ -46,6 +46,25 @@ class BenchMathTest {
   }
 
   @Test
+  fun tokensThatArriveTogetherShareTheirTime() {
+    // A draft model: groups of 4, 1, 3, 2 tokens, 20 ms per token, microseconds apart within a group.
+    val times = mutableListOf(0L)
+    var ready = 0L
+    repeat(8) {
+      for (group in listOf(4, 1, 3, 2)) {
+        ready += group * 20 * ms
+        repeat(group) { i -> times += ready + i * 5_000L }
+      }
+    }
+    val line = BenchMath.speedLine(times)
+    assertEquals(times.size - 1, line.size)
+    assertTrue("$line", line.all { it.rate in 49.9..50.1 })
+    assertEquals(50.0, BenchMath.trailingRate(times.size) { times[it] }!!, 0.1)
+    // Live, a group can be seen before all of it is there. It must not look endlessly fast.
+    for (n in 2..times.size) assertTrue(BenchMath.trailingRate(n) { times[it] }!! <= 50.1)
+  }
+
+  @Test
   fun noTimeOrNoTokensGiveNoSpeed() {
     assertNull(BenchMath.rate(0, 10))
     assertNull(BenchMath.rate(10, 0))

@@ -2,7 +2,6 @@ package dev.aegon.chat.bench
 
 import dev.aegon.chat.engine.AegonNative
 import dev.aegon.chat.engine.AegonNativeException
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
@@ -33,8 +32,8 @@ class BenchTextTest {
     fun said(e: Throwable, trace: BenchTrace) = BenchText.failure(e, trace).message
     val engine = AegonNativeException(-99, "dsp says no")
     assertEquals("Could not load this model", said(engine, notLoaded))
-    assertEquals("Failed while reading the prompt", said(engine, loaded))
-    assertEquals("Failed while writing", said(engine, writing))
+    assertEquals("Failed during prefill", said(engine, loaded))
+    assertEquals("Failed during decode", said(engine, writing))
     assertEquals("The model could not be read", said(FileNotFoundException("x"), notLoaded))
     assertEquals("Not enough memory for this model", said(AegonNativeException(AegonNative.STATUS_ERR_OOM, ""), loaded))
     assertNull(BenchText.failure(AegonNativeException(AegonNative.STATUS_ERR_OOM, ""), loaded).detail)
@@ -43,7 +42,7 @@ class BenchTextTest {
       said(AegonNativeException(-6, "prefill failed: context length exceeded"), loaded),
     )
     // The same status code is also used for other trouble, which must not be blamed on the context.
-    assertEquals("Failed while reading the prompt", said(AegonNativeException(-6, "device lost"), loaded))
+    assertEquals("Failed during prefill", said(AegonNativeException(-6, "device lost"), loaded))
   }
 
   @Test
@@ -54,8 +53,8 @@ class BenchTextTest {
     assertEquals(
       """
       gemma-4-e2b · q3_m on HEXAGON
-      Writing: 19.07 tok/s (128 tokens)
-      Reading: 420.4 tok/s (512 tokens)
+      Prefill: 420.4 tok/s (512 tokens)
+      Decode: 19.07 tok/s (128 tokens)
       Load: 0.91 s
       Time to first token: 2.13 s
       Peak memory: 2.10 GB (app only, without GPU and NPU memory)
@@ -79,10 +78,29 @@ class BenchTextTest {
   @Test
   fun thePromptIsAlwaysExactlyAsLong() {
     val words: (String) -> IntArray = { text -> text.split(" ").indices.toList().toIntArray() }
-    assertArrayEquals((0 until 512).toList().toIntArray(), BenchPrompt.tokens(words))
+    val prompt = BenchPrompt.tokens(words)
+    assertEquals(512, prompt.size)
+    assertEquals("the start marker stays", 0, prompt.first())
     // A tokenizer with very long tokens gets more text.
     assertEquals(512, BenchPrompt.tokens { IntArray(it.length / 60) }.size)
     assertThrows(IllegalStateException::class.java) { BenchPrompt.tokens { IntArray(1) } }
+  }
+
+  @Test
+  fun thePromptKeepsItsQuestionAndDoesNotRepeatItself() {
+    // About four tokens for three words, like the supported models.
+    val pieces = mutableListOf<String>()
+    val prompt = BenchPrompt.tokens { text ->
+      pieces.clear()
+      text.split(" ").forEachIndexed { i, word -> pieces += word; if (i % 3 == 0) pieces += "" }
+      pieces.indices.toList().toIntArray()
+    }
+    assertEquals(512, prompt.size)
+    val read = prompt.map { pieces[it] }.filter { it.isNotEmpty() }
+    assertEquals("Answer:", read.last().substringAfterLast('\n'))
+    // Text that comes back word for word could be copied instead of written.
+    val runs = read.windowed(6)
+    assertEquals(runs.size, runs.toSet().size)
   }
 
   @Test

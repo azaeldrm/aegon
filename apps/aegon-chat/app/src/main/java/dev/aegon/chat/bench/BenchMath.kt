@@ -25,6 +25,9 @@ object BenchMath {
   /** The line shows the average over this many tokens up to each point (fewer at the very start). */
   const val WINDOW = 8
 
+  /** Tokens closer than this were ready together: handing one over takes microseconds, making one milliseconds. */
+  private const val TOGETHER_NS = 500_000L
+
   private const val MIN_SPAN = 0.2
   private val STEPS = listOf(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0)
   private val SECONDS = listOf(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 8.0)
@@ -32,15 +35,38 @@ object BenchMath {
   fun rate(tokens: Int, ns: Long): Double? = if (tokens > 0 && ns > 0L) tokens * 1e9 / ns else null
 
   /** Average speed over the last [WINDOW] tokens, once [count] tokens are there. */
-  fun trailingRate(count: Int, timeOf: (Int) -> Long): Double? {
+  fun trailingRate(count: Int, timeOf: (Int) -> Long): Double? = trailingRate(count, spread(count, timeOf))
+
+  private fun trailingRate(count: Int, times: LongArray): Double? {
     val span = minOf(WINDOW, count - 1)
-    return if (span < 1) null else rate(span, timeOf(count - 1) - timeOf(count - 1 - span))
+    return if (span < 1) null else rate(span, times[count - 1] - times[count - 1 - span])
+  }
+
+  /**
+   * With a draft model several tokens are ready at once. Each of them gets an equal share of the time they
+   * took together, or the line would jump up and down with the size of the groups. Averages do not change.
+   */
+  private fun spread(count: Int, timeOf: (Int) -> Long): LongArray {
+    val raw = LongArray(count, timeOf)
+    val times = raw.copyOf()
+    var before = 0
+    while (before < count - 1) {
+      var last = before + 1
+      while (last < count - 1 && raw[last + 1] - raw[last] < TOGETHER_NS) last++
+      for (i in before + 1 until last) {
+        times[i] = raw[before] + (raw[last] - raw[before]) * (i - before) / (last - before)
+      }
+      before = last
+    }
+    return times
   }
 
   fun speedLine(tokenNs: List<Long>): List<SpeedPoint> = speedLine(tokenNs.size) { tokenNs[it] }
 
-  fun speedLine(count: Int, timeOf: (Int) -> Long): List<SpeedPoint> =
-    (2..count).mapNotNull { n -> trailingRate(n, timeOf)?.let { SpeedPoint(n, it) } }
+  fun speedLine(count: Int, timeOf: (Int) -> Long): List<SpeedPoint> {
+    val times = spread(count, timeOf)
+    return (2..count).mapNotNull { n -> trailingRate(n, times)?.let { SpeedPoint(n, it) } }
+  }
 
   /**
    * The tightest axis with round labels around [lines]; null while there is nothing to draw. It always

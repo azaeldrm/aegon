@@ -22,6 +22,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -35,6 +36,7 @@ import dev.aegon.chat.R
 import dev.aegon.chat.bench.BenchMath
 import dev.aegon.chat.bench.BenchMoment
 import dev.aegon.chat.bench.BenchPlan
+import dev.aegon.chat.bench.BenchProcessor
 import dev.aegon.chat.bench.BenchStage
 import dev.aegon.chat.bench.BenchStep
 import dev.aegon.chat.bench.BenchText
@@ -85,7 +87,7 @@ internal fun BenchRunning(
 
   Column(modifier.fillMaxSize()) {
     AegonTopBar(title = "Running", subtitle = "same prompt for every test") {
-      ProcessorPill(live.processor.label, active = cooling == null)
+      ProcessorPill(live.processor, active = cooling == null)
     }
     BenchPane(
       topPadding = 14,
@@ -112,11 +114,11 @@ internal fun BenchRunning(
         LiveMetrics(live, trace, moment)
       }
       BenchSection {
-        ChartTitle("Writing speed", "tok/s, by tokens written")
+        ChartTitle("Decode speed", "tok/s, by tokens written")
         LiveSpeedChart(live, trace, moment, if (short) 60.dp else 79.dp)
       }
       BenchSection {
-        ChartTitle("Time to first token", "pale: load · solid: read prompt")
+        ChartTitle("Time to first token", "pale: load · solid: prefill")
         LiveWaitBars(live, trace, moment)
       }
     }
@@ -126,15 +128,15 @@ internal fun BenchRunning(
 private fun holdNs(reduced: Boolean) = if (reduced) 0L else BenchMoment.HOLD_NS
 
 @Composable
-private fun ProcessorPill(text: String, active: Boolean) {
+private fun ProcessorPill(processor: BenchProcessor, active: Boolean) {
   val c = Aegon.colors
   Row(
     Modifier.border(1.dp, c.line, PillShape).padding(horizontal = 10.dp, vertical = 6.dp),
     horizontalArrangement = Arrangement.spacedBy(7.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    HexDot(if (active) c.signalText else c.textMuted)
-    Text(text, style = AegonType.pill, color = c.text, maxLines = 1, softWrap = false)
+    HexDot(if (active) processor.color else c.textMuted)
+    Text(processor.label, style = AegonType.pill, color = c.text, maxLines = 1, softWrap = false)
   }
 }
 
@@ -167,7 +169,7 @@ private fun LiveCard(
       CoolingClock(cooling, clockNs)
     } else {
       TwoColumns(2, gap = 12.dp) { i -> if (i == 0) Clock(live, moment) else Rate(live, moment) }
-      LiveSpark(trace, moment, if (short) 26.dp else 38.dp)
+      LiveSpark(live.processor.color, trace, moment, if (short) 26.dp else 38.dp)
     }
   }
 }
@@ -196,7 +198,7 @@ private fun Clock(live: LiveBench, moment: State<BenchMoment>) {
   val label = when {
     stage == BenchStage.STARTING -> "getting ready"
     stage == BenchStage.LOADING -> "loading the model"
-    stage == BenchStage.READING -> "reading the prompt"
+    stage == BenchStage.READING -> "prefill"
     else -> "to first token"
   }
   BigNumber(
@@ -217,9 +219,9 @@ private fun Rate(live: LiveBench, moment: State<BenchMoment>) {
   BigNumber(
     value = now.writingRate?.takeIf { writing }?.let(BenchText::writing) ?: NO_VALUE,
     unit = "tok/s",
-    label = if (writing) "writing" else "waiting",
+    label = "decode",
     active = writing,
-    spoken = "${live.processor.spoken}, ${if (writing) "writing" else "waiting for the first token"}",
+    spoken = "${live.processor.spoken}, ${if (writing) "decode" else "waiting for the first token"}",
   )
 }
 
@@ -253,7 +255,7 @@ private fun rememberLivePoints(trace: BenchTrace?, moment: State<BenchMoment>) =
 }
 
 @Composable
-private fun LiveSpark(trace: BenchTrace?, moment: State<BenchMoment>, height: Dp) {
+private fun LiveSpark(color: Color, trace: BenchTrace?, moment: State<BenchMoment>, height: Dp) {
   val points by rememberLivePoints(trace, moment)
   val count = points.lastOrNull()?.token ?: 0
   val average = if (trace != null && count > 1) {
@@ -261,8 +263,7 @@ private fun LiveSpark(trace: BenchTrace?, moment: State<BenchMoment>, height: Dp
   } else {
     null
   }
-  // Yellow like the running number above it: this is what is live right now.
-  SparkLine(points, average, Aegon.colors.signalText, height = height)
+  SparkLine(points, average, color, height = height)
 }
 
 @Composable
@@ -270,7 +271,16 @@ private fun LiveMetrics(live: LiveBench, trace: BenchTrace?, moment: State<Bench
   val stage by remember { derivedStateOf { moment.value.stage } }
   TwoColumns(4, minWidth = 230.dp) { i ->
     when (i) {
-      0 -> {
+      // Left, because decode runs on the right.
+      0 -> MetricCard(
+        icon = R.drawable.ic_speed,
+        label = "Prefill",
+        value = moment.value.readingRate?.let(BenchText::reading) ?: NO_VALUE,
+        unit = "tok/s",
+        note = "${BenchPlan.PROMPT_TOKENS}-token prompt",
+        active = stage == BenchStage.READING,
+      )
+      1 -> {
         val now = moment.value
         MetricCard(
           icon = R.drawable.ic_pack,
@@ -282,14 +292,6 @@ private fun LiveMetrics(live: LiveBench, trace: BenchTrace?, moment: State<Bench
           readValue = stage != BenchStage.LOADING,
         )
       }
-      1 -> MetricCard(
-        icon = R.drawable.ic_speed,
-        label = "Reading",
-        value = moment.value.readingRate?.let(BenchText::reading) ?: NO_VALUE,
-        unit = "tok/s",
-        note = "${BenchPlan.PROMPT_TOKENS}-token prompt",
-        active = stage == BenchStage.READING,
-      )
       2 -> {
         // Looked up whenever the moment changes, which it does while a test runs.
         moment.value
