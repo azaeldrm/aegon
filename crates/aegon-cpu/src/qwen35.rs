@@ -3,7 +3,8 @@
 
 use std::sync::Arc;
 
-use aegon_core::config::Qwen35Config;
+use aegon_core::config::{MoeFfnConfig, Qwen35Config};
+use aegon_core::gguf::GgmlType;
 use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState as HandoffLayerState, RecurrentLayerState,
     f32_to_f16_fast,
@@ -12,9 +13,9 @@ use aegon_core::mtp::KvCacheView;
 use aegon_core::quant::{f16_to_f32, fwht_inplace, quantize_act_q8_g32};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, mrope_axis, spans_len};
-use aegon_core::weights::WeightSource;
+use aegon_core::weights::{TensorView, WeightSource};
 
-use crate::kernels::{f32_gemv, gemm_view_pool, gemv_view_pool, rmsnorm};
+use crate::kernels::{dot_view_row, f32_gemv, gemm_view_pool, gemv_view_pool, rmsnorm};
 use crate::pool::CpuPool;
 
 #[inline]
@@ -133,15 +134,201 @@ enum LayerSpec {
     },
 }
 
+/// Route a single token's normalized hidden state `x` (`[hs]`) via sigmoid logits + additive
+/// choice bias (`bias` affects ONLY expert selection; exact ties go to the lower expert index)
+/// and return the `top_k` `(expert_idx, weight)` pairs in deterministic choice order.
+pub fn route_moe_sigmoid_topk(
+    router_w: &[f32],
+    router_bias: &[f32],
+    moe: &MoeFfnConfig,
+    x: &[f32],
+    router_logits: &mut [f32],
+    selected_out: &mut Vec<(usize, f32)>,
+) {
+    let n_exp = moe.num_experts;
+    let hs = x.len();
+    f32_gemv(router_w, n_exp, hs, x, &mut router_logits[..n_exp]);
+
+    let mut scored: Vec<(usize, f32, f32)> = Vec::with_capacity(n_exp);
+    for e in 0..n_exp {
+        let s = sigmoid(router_logits[e]);
+        let choice = s + router_bias[e];
+        scored.push((e, choice, s));
+    }
+    scored.sort_by(|a, b| {
+        if a.1 == b.1 {
+            a.0.cmp(&b.0)
+        } else if a.1 > b.1 {
+            std::cmp::Ordering::Less
+        } else if a.1 < b.1 {
+            std::cmp::Ordering::Greater
+        } else {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        }
+    });
+
+    let top_k = moe.top_k;
+    let mut sum_s = 0.0f32;
+    for &(_, _, s) in &scored[..top_k] {
+        sum_s += s;
+    }
+    let denom = sum_s + moe.norm_eps;
+    selected_out.clear();
+    for &(e, _, s) in &scored[..top_k] {
+        selected_out.push((e, (s / denom) * moe.routed_scaling));
+    }
+}
+
+/// Execute `selected` routed SwiGLU experts in parallel over `pool` for any `.aegon` / BF16 3D
+/// expert tensor format, then accumulate weighted outputs into `out_sum[..hs]` in deterministic
+/// `selected` order.
+#[allow(clippy::too_many_arguments)]
+fn run_moe_experts_view_parallel(
+    pool: &CpuPool,
+    weights: &WeightSource,
+    gate_name: &str,
+    up_name: &str,
+    down_name: &str,
+    down_had: u32,
+    selected: &[(usize, f32)],
+    x_f32: &[f32],
+    xq: &[i8],
+    xsc: &[f32],
+    xsum: &[i32],
+    inter: usize,
+    hs: usize,
+    expert_outs: &mut [f32],
+    out_sum: &mut [f32],
+) -> Result<(), String> {
+    let top_k = selected.len();
+    let mut gate_views = Vec::with_capacity(top_k);
+    let mut up_views = Vec::with_capacity(top_k);
+    let mut down_views = Vec::with_capacity(top_k);
+    for &(eid, _) in selected {
+        gate_views.push(weights.expert_matrix(gate_name, eid)?);
+        up_views.push(weights.expert_matrix(up_name, eid)?);
+        down_views.push(weights.expert_matrix(down_name, eid)?);
+    }
+
+    struct MoeViewJob<'a> {
+        gate_views: &'a [TensorView<'a>],
+        up_views: &'a [TensorView<'a>],
+        down_views: &'a [TensorView<'a>],
+        down_had: u32,
+        x_f32: &'a [f32],
+        xq: &'a [i8],
+        xsc: &'a [f32],
+        xsum: &'a [i32],
+        inter: usize,
+        hs: usize,
+        outs_ptr: usize,
+        top_k: usize,
+    }
+
+    fn moe_view_worker(tid: usize, n_threads: usize, ctx_ptr: usize) {
+        let c = unsafe { &*(ctx_ptr as *const MoeViewJob) };
+        let inter = c.inter;
+        let hs = c.hs;
+        let mut gate_buf = vec![0.0f32; inter];
+        let mut act_q = vec![0i8; inter];
+        let mut act_sc = vec![0.0f32; inter / 32];
+        let mut act_sum = vec![0i32; inter / 32];
+
+        let mut k = tid;
+        while k < c.top_k {
+            let gv = c.gate_views[k];
+            let uv = c.up_views[k];
+            let dv = c.down_views[k];
+            for r in 0..inter {
+                let g = dot_view_row(gv, r, c.x_f32, c.xq, c.xsc, c.xsum);
+                let u = dot_view_row(uv, r, c.x_f32, c.xq, c.xsc, c.xsum);
+                gate_buf[r] = silu(g) * u;
+            }
+            if c.down_had > 0 {
+                fwht_inplace(&mut gate_buf, c.down_had);
+            }
+            let needs_q8 = !matches!(
+                dv,
+                TensorView::Gguf {
+                    ggml_type: GgmlType::BF16 | GgmlType::F32 | GgmlType::F16,
+                    ..
+                }
+            );
+            if needs_q8 {
+                quantize_act_q8_g32(&gate_buf, &mut act_q, &mut act_sc, &mut act_sum);
+            }
+            let out_slice = unsafe {
+                core::slice::from_raw_parts_mut((c.outs_ptr as *mut f32).add(k * hs), hs)
+            };
+            for r in 0..hs {
+                out_slice[r] = dot_view_row(dv, r, &gate_buf, &act_q, &act_sc, &act_sum);
+            }
+            k += n_threads;
+        }
+    }
+
+    let job = MoeViewJob {
+        gate_views: &gate_views,
+        up_views: &up_views,
+        down_views: &down_views,
+        down_had,
+        x_f32,
+        xq,
+        xsc,
+        xsum,
+        inter,
+        hs,
+        outs_ptr: expert_outs.as_mut_ptr() as usize,
+        top_k,
+    };
+    if pool.num_threads() <= 1 || top_k <= 1 {
+        moe_view_worker(0, 1, (&job as *const MoeViewJob) as usize);
+    } else {
+        pool.dispatch(&job, moe_view_worker);
+    }
+
+    for (k, &(_, weight)) in selected.iter().enumerate() {
+        let eo = &expert_outs[k * hs..(k + 1) * hs];
+        for i in 0..hs {
+            out_sum[i] += weight * eo[i];
+        }
+    }
+    Ok(())
+}
+
+struct SharedExpertSpec {
+    gate: String,
+    up: String,
+    gate_up_had: u32,
+    down: String,
+    down_had: u32,
+}
+
+enum FfnSpec {
+    Dense {
+        ffn_gate: String,
+        ffn_up: String,
+        gate_up_had: u32,
+        ffn_down: String,
+        down_had: u32,
+    },
+    Moe {
+        router_w: Vec<f32>,
+        router_bias: Vec<f32>,
+        gate_exps: String,
+        up_exps: String,
+        exps_gate_up_had: u32,
+        down_exps: String,
+        exps_down_had: u32,
+        shared: Option<SharedExpertSpec>,
+    },
+}
+
 struct Qwen35Layer {
     attn_norm: Vec<f32>,
     post_attn_norm: Vec<f32>,
     spec: LayerSpec,
-    ffn_gate: String,
-    ffn_up: String,
-    gate_up_had: u32,
-    ffn_down: String,
-    down_had: u32,
+    ffn: FfnSpec,
 }
 
 pub struct Qwen35CpuModel {
@@ -223,23 +410,110 @@ impl Qwen35CpuModel {
                     ssm_norm: weights.read_f32_vec(&format!("{p}.ssm_norm.weight"))?,
                 }
             };
-            let ffn_gate = format!("{p}.ffn_gate.weight");
-            let ffn_up = format!("{p}.ffn_up.weight");
-            let ffn_down = format!("{p}.ffn_down.weight");
-            let gate_up_had = weights.hadamard_log2(&ffn_gate);
-            if weights.hadamard_log2(&ffn_up) != gate_up_had {
-                return Err(format!("mismatched had_log2 between {ffn_gate} and {ffn_up}"));
-            }
-            let down_had = weights.hadamard_log2(&ffn_down);
+            let ffn = if let Some(moe) = cfg.moe.as_ref().filter(|_| cfg.is_moe_layer(l)) {
+                let router_name = format!("{p}.ffn_gate_inp.weight");
+                let router_w = weights.read_f32_vec(&router_name)?;
+                if router_w.len() != moe.num_experts * cfg.hidden_size {
+                    return Err(format!(
+                        "{router_name}: len {} != num_experts({}) * hidden_size({})",
+                        router_w.len(),
+                        moe.num_experts,
+                        cfg.hidden_size
+                    ));
+                }
+                let bias_name = format!("{p}.exp_probs_b.bias");
+                let router_bias = if weights.has_tensor(&bias_name) {
+                    let b = weights.read_f32_vec(&bias_name)?;
+                    if b.len() != moe.num_experts {
+                        return Err(format!(
+                            "{bias_name}: len {} != num_experts({})",
+                            b.len(),
+                            moe.num_experts
+                        ));
+                    }
+                    b
+                } else {
+                    vec![0.0f32; moe.num_experts]
+                };
+                let gate_exps = format!("{p}.ffn_gate_exps.weight");
+                let up_exps = format!("{p}.ffn_up_exps.weight");
+                let down_exps = format!("{p}.ffn_down_exps.weight");
+                let check_exp = |name: &str, exp_rows: usize, exp_cols: usize| -> Result<(), String> {
+                    let v = weights.expert_matrix(name, 0)?;
+                    let (r, c) = match v {
+                        TensorView::AegonQ4Soa { rows, cols, .. }
+                        | TensorView::AegonQ4RowPacked { rows, cols, .. }
+                        | TensorView::AegonQ3Soa { rows, cols, .. }
+                        | TensorView::AegonQ2G32Soa { rows, cols, .. }
+                        | TensorView::AegonQ2G64Soa { rows, cols, .. }
+                        | TensorView::Gguf { rows, cols, .. } => (rows, cols),
+                    };
+                    if r != exp_rows || c != exp_cols {
+                        return Err(format!(
+                            "{name}: expert shape [{r}, {c}] != [{exp_rows}, {exp_cols}]"
+                        ));
+                    }
+                    Ok(())
+                };
+                check_exp(&gate_exps, moe.expert_intermediate, cfg.hidden_size)?;
+                check_exp(&up_exps, moe.expert_intermediate, cfg.hidden_size)?;
+                check_exp(&down_exps, cfg.hidden_size, moe.expert_intermediate)?;
+                let exps_gate_up_had = weights.hadamard_log2(&gate_exps);
+                if weights.hadamard_log2(&up_exps) != exps_gate_up_had {
+                    return Err(format!("mismatched had_log2 between {gate_exps} and {up_exps}"));
+                }
+                let exps_down_had = weights.hadamard_log2(&down_exps);
+                let shared = if moe.shared_intermediate > 0 {
+                    let gate = format!("{p}.ffn_gate_shexp.weight");
+                    let up = format!("{p}.ffn_up_shexp.weight");
+                    let down = format!("{p}.ffn_down_shexp.weight");
+                    let gate_up_had = weights.hadamard_log2(&gate);
+                    if weights.hadamard_log2(&up) != gate_up_had {
+                        return Err(format!("mismatched had_log2 between {gate} and {up}"));
+                    }
+                    let down_had = weights.hadamard_log2(&down);
+                    Some(SharedExpertSpec {
+                        gate,
+                        up,
+                        gate_up_had,
+                        down,
+                        down_had,
+                    })
+                } else {
+                    None
+                };
+                FfnSpec::Moe {
+                    router_w,
+                    router_bias,
+                    gate_exps,
+                    up_exps,
+                    exps_gate_up_had,
+                    down_exps,
+                    exps_down_had,
+                    shared,
+                }
+            } else {
+                let ffn_gate = format!("{p}.ffn_gate.weight");
+                let ffn_up = format!("{p}.ffn_up.weight");
+                let ffn_down = format!("{p}.ffn_down.weight");
+                let gate_up_had = weights.hadamard_log2(&ffn_gate);
+                if weights.hadamard_log2(&ffn_up) != gate_up_had {
+                    return Err(format!("mismatched had_log2 between {ffn_gate} and {ffn_up}"));
+                }
+                let down_had = weights.hadamard_log2(&ffn_down);
+                FfnSpec::Dense {
+                    ffn_gate,
+                    ffn_up,
+                    gate_up_had,
+                    ffn_down,
+                    down_had,
+                }
+            };
             layers.push(Qwen35Layer {
                 attn_norm,
                 post_attn_norm,
                 spec,
-                ffn_gate,
-                ffn_up,
-                gate_up_had,
-                ffn_down,
-                down_had,
+                ffn,
             });
         }
 
@@ -349,6 +623,10 @@ struct Qwen35VerifyScratch {
     mlp_gate: Vec<f32>,
     mlp_up: Vec<f32>,
     mlp_down: Vec<f32>,
+    router_logits: Vec<f32>,
+    expert_outs: Vec<f32>,
+    moe_out: Vec<f32>,
+    selected: Vec<(usize, f32)>,
     rot: Vec<f32>,
     act_q: Vec<i8>,
     act_sc: Vec<f32>,
@@ -363,13 +641,18 @@ impl Qwen35VerifyScratch {
         let bmax = QWEN35_CPU_VERIFY_MAX_B;
         let hs = cfg.hidden_size;
         let inter = cfg.intermediate_size;
+        let moe_sh_inter = cfg.moe.as_ref().map_or(0, |m| m.shared_intermediate);
+        let moe_exp_inter = cfg.moe.as_ref().map_or(0, |m| m.expert_intermediate);
+        let moe_num_exp = cfg.moe.as_ref().map_or(0, |m| m.num_experts);
+        let moe_top_k = cfg.moe.as_ref().map_or(0, |m| m.top_k);
+        let max_inter = inter.max(moe_sh_inter);
         let qkv_dim = cfg.ssm_qkv_dim();
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let q_rows = cfg.attn_q_rows();
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
-        let max_act = hs.max(inter).max(q_dim).max(cfg.ssm_inner_size);
+        let max_act = hs.max(max_inter).max(moe_exp_inter).max(q_dim).max(cfg.ssm_inner_size);
         let hist_len = cfg.ssm_conv_kernel.saturating_sub(1);
         let s_len = cfg.ssm_num_v_heads * d_k * d_v;
 
@@ -403,9 +686,13 @@ impl Qwen35VerifyScratch {
             v: vec![0.0f32; bmax * kv_dim],
             attn_out: vec![0.0f32; bmax * q_dim],
             o: vec![0.0f32; bmax * hs],
-            mlp_gate: vec![0.0f32; bmax * inter],
-            mlp_up: vec![0.0f32; bmax * inter],
+            mlp_gate: vec![0.0f32; bmax * max_inter],
+            mlp_up: vec![0.0f32; bmax * max_inter],
             mlp_down: vec![0.0f32; bmax * hs],
+            router_logits: vec![0.0f32; moe_num_exp],
+            expert_outs: vec![0.0f32; moe_top_k * hs],
+            moe_out: vec![0.0f32; bmax * hs],
+            selected: Vec::with_capacity(moe_top_k),
             rot: vec![0.0f32; bmax * max_act],
             act_q: vec![0i8; bmax * max_act],
             act_sc: vec![0.0f32; bmax * (max_act / 32)],
@@ -559,6 +846,10 @@ pub struct Qwen35CpuSession {
     mlp_gate: Vec<f32>,
     mlp_up: Vec<f32>,
     mlp_down: Vec<f32>,
+    router_logits: Vec<f32>,
+    expert_outs: Vec<f32>,
+    moe_out: Vec<f32>,
+    selected: Vec<(usize, f32)>,
     scores: Vec<f32>,
     rot_buf: Vec<f32>,
     act_q: Vec<i8>,
@@ -583,6 +874,11 @@ impl Qwen35CpuSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         let inter = cfg.intermediate_size;
+        let moe_sh_inter = cfg.moe.as_ref().map_or(0, |m| m.shared_intermediate);
+        let moe_exp_inter = cfg.moe.as_ref().map_or(0, |m| m.expert_intermediate);
+        let moe_num_exp = cfg.moe.as_ref().map_or(0, |m| m.num_experts);
+        let moe_top_k = cfg.moe.as_ref().map_or(0, |m| m.top_k);
+        let max_inter = inter.max(moe_sh_inter);
         let qkv_dim = cfg.ssm_qkv_dim();
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
@@ -605,7 +901,7 @@ impl Qwen35CpuSession {
             }
         }
 
-        let max_act = hs.max(inter).max(q_dim).max(cfg.ssm_inner_size);
+        let max_act = hs.max(max_inter).max(moe_exp_inter).max(q_dim).max(cfg.ssm_inner_size);
         let n_thr = if num_threads == 0 {
             std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8)
         } else {
@@ -633,9 +929,13 @@ impl Qwen35CpuSession {
             v_buf: vec![0.0f32; kv_dim],
             attn_out: vec![0.0f32; q_dim],
             o_buf: vec![0.0f32; hs],
-            mlp_gate: vec![0.0f32; inter],
-            mlp_up: vec![0.0f32; inter],
+            mlp_gate: vec![0.0f32; max_inter],
+            mlp_up: vec![0.0f32; max_inter],
             mlp_down: vec![0.0f32; hs],
+            router_logits: vec![0.0f32; moe_num_exp],
+            expert_outs: vec![0.0f32; moe_top_k * hs],
+            moe_out: vec![0.0f32; hs],
+            selected: Vec::with_capacity(moe_top_k),
             scores: vec![0.0f32; max_ctx],
             rot_buf: vec![0.0f32; max_act],
             act_q: vec![0i8; max_act],
@@ -1221,50 +1521,169 @@ impl Qwen35CpuSession {
                 _ => unreachable!(),
             }
 
-            // 3. SwiGLU MLP + residual
+            // 3. FFN (Dense SwiGLU or MoE) + residual
             rmsnorm(&self.h, &layer.post_attn_norm, eps, &mut self.norm_buf);
-            prep_act_rot(
-                &self.norm_buf[..hs],
-                layer.gate_up_had,
-                &mut self.rot_buf,
-                &mut self.act_q,
-                &mut self.act_sc,
-                &mut self.act_sum,
-            );
-            let mlp_in_x = if layer.gate_up_had > 0 { &self.rot_buf[..hs] } else { &self.norm_buf[..hs] };
-            let gate_v = model.weights.matrix(&layer.ffn_gate)?;
-            gemv_view_pool(
-                &self.pool, gate_v, mlp_in_x,
-                &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
-                &mut self.mlp_gate,
-            );
-            let up_v = model.weights.matrix(&layer.ffn_up)?;
-            gemv_view_pool(
-                &self.pool, up_v, mlp_in_x,
-                &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
-                &mut self.mlp_up,
-            );
-            let inter = cfg.intermediate_size;
-            for i in 0..inter {
-                self.mlp_gate[i] = silu(self.mlp_gate[i]) * self.mlp_up[i];
-            }
-            prep_act_rot(
-                &self.mlp_gate[..inter],
-                layer.down_had,
-                &mut self.rot_buf,
-                &mut self.act_q,
-                &mut self.act_sc,
-                &mut self.act_sum,
-            );
-            let down_x = if layer.down_had > 0 { &self.rot_buf[..inter] } else { &self.mlp_gate[..inter] };
-            let down_v = model.weights.matrix(&layer.ffn_down)?;
-            gemv_view_pool(
-                &self.pool, down_v, down_x,
-                &self.act_q[..inter], &self.act_sc[..inter / 32], &self.act_sum[..inter / 32],
-                &mut self.mlp_down,
-            );
-            for i in 0..hs {
-                self.h[i] += self.mlp_down[i];
+            match &layer.ffn {
+                FfnSpec::Dense {
+                    ffn_gate,
+                    ffn_up,
+                    gate_up_had,
+                    ffn_down,
+                    down_had,
+                } => {
+                    let inter = cfg.intermediate_size;
+                    prep_act_rot(
+                        &self.norm_buf[..hs],
+                        *gate_up_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let mlp_in_x = if *gate_up_had > 0 { &self.rot_buf[..hs] } else { &self.norm_buf[..hs] };
+                    let gate_v = model.weights.matrix(ffn_gate)?;
+                    gemv_view_pool(
+                        &self.pool, gate_v, mlp_in_x,
+                        &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
+                        &mut self.mlp_gate[..inter],
+                    );
+                    let up_v = model.weights.matrix(ffn_up)?;
+                    gemv_view_pool(
+                        &self.pool, up_v, mlp_in_x,
+                        &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
+                        &mut self.mlp_up[..inter],
+                    );
+                    for i in 0..inter {
+                        self.mlp_gate[i] = silu(self.mlp_gate[i]) * self.mlp_up[i];
+                    }
+                    prep_act_rot(
+                        &self.mlp_gate[..inter],
+                        *down_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let down_x = if *down_had > 0 { &self.rot_buf[..inter] } else { &self.mlp_gate[..inter] };
+                    let down_v = model.weights.matrix(ffn_down)?;
+                    gemv_view_pool(
+                        &self.pool, down_v, down_x,
+                        &self.act_q[..inter], &self.act_sc[..inter / 32], &self.act_sum[..inter / 32],
+                        &mut self.mlp_down[..hs],
+                    );
+                    for i in 0..hs {
+                        self.h[i] += self.mlp_down[i];
+                    }
+                }
+                FfnSpec::Moe {
+                    router_w,
+                    router_bias,
+                    gate_exps,
+                    up_exps,
+                    exps_gate_up_had,
+                    down_exps,
+                    exps_down_had,
+                    shared,
+                } => {
+                    let moe = cfg.moe.as_ref().expect("MoE layer requires cfg.moe");
+                    route_moe_sigmoid_topk(
+                        router_w,
+                        router_bias,
+                        moe,
+                        &self.norm_buf[..hs],
+                        &mut self.router_logits,
+                        &mut self.selected,
+                    );
+                    prep_act_rot(
+                        &self.norm_buf[..hs],
+                        *exps_gate_up_had,
+                        &mut self.rot_buf,
+                        &mut self.act_q,
+                        &mut self.act_sc,
+                        &mut self.act_sum,
+                    );
+                    let exp_in_x = if *exps_gate_up_had > 0 {
+                        &self.rot_buf[..hs]
+                    } else {
+                        &self.norm_buf[..hs]
+                    };
+                    self.moe_out[..hs].fill(0.0);
+                    run_moe_experts_view_parallel(
+                        &self.pool,
+                        &model.weights,
+                        gate_exps,
+                        up_exps,
+                        down_exps,
+                        *exps_down_had,
+                        &self.selected,
+                        exp_in_x,
+                        &self.act_q[..hs],
+                        &self.act_sc[..hs / 32],
+                        &self.act_sum[..hs / 32],
+                        moe.expert_intermediate,
+                        hs,
+                        &mut self.expert_outs,
+                        &mut self.moe_out[..hs],
+                    )?;
+                    if let Some(sh) = shared {
+                        let sh_inter = moe.shared_intermediate;
+                        if sh.gate_up_had != *exps_gate_up_had {
+                            prep_act_rot(
+                                &self.norm_buf[..hs],
+                                sh.gate_up_had,
+                                &mut self.rot_buf,
+                                &mut self.act_q,
+                                &mut self.act_sc,
+                                &mut self.act_sum,
+                            );
+                        }
+                        let sh_in_x = if sh.gate_up_had > 0 {
+                            &self.rot_buf[..hs]
+                        } else {
+                            &self.norm_buf[..hs]
+                        };
+                        let sg_v = model.weights.matrix(&sh.gate)?;
+                        gemv_view_pool(
+                            &self.pool, sg_v, sh_in_x,
+                            &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
+                            &mut self.mlp_gate[..sh_inter],
+                        );
+                        let su_v = model.weights.matrix(&sh.up)?;
+                        gemv_view_pool(
+                            &self.pool, su_v, sh_in_x,
+                            &self.act_q[..hs], &self.act_sc[..hs / 32], &self.act_sum[..hs / 32],
+                            &mut self.mlp_up[..sh_inter],
+                        );
+                        for i in 0..sh_inter {
+                            self.mlp_gate[i] = silu(self.mlp_gate[i]) * self.mlp_up[i];
+                        }
+                        prep_act_rot(
+                            &self.mlp_gate[..sh_inter],
+                            sh.down_had,
+                            &mut self.rot_buf,
+                            &mut self.act_q,
+                            &mut self.act_sc,
+                            &mut self.act_sum,
+                        );
+                        let sh_down_x = if sh.down_had > 0 {
+                            &self.rot_buf[..sh_inter]
+                        } else {
+                            &self.mlp_gate[..sh_inter]
+                        };
+                        let sd_v = model.weights.matrix(&sh.down)?;
+                        gemv_view_pool(
+                            &self.pool, sd_v, sh_down_x,
+                            &self.act_q[..sh_inter], &self.act_sc[..sh_inter / 32], &self.act_sum[..sh_inter / 32],
+                            &mut self.mlp_down[..hs],
+                        );
+                        for i in 0..hs {
+                            self.moe_out[i] += self.mlp_down[i];
+                        }
+                    }
+                    for i in 0..hs {
+                        self.h[i] += self.moe_out[i];
+                    }
+                }
             }
         }
 
@@ -1691,7 +2110,7 @@ impl Qwen35CpuSession {
                     _ => unreachable!(),
                 }
 
-                // 3. SwiGLU MLP + residual
+                // 3. FFN (Dense SwiGLU or MoE) + residual
                 for t in 0..b {
                     rmsnorm(
                         &scratch.h[t * hs..(t + 1) * hs],
@@ -1700,74 +2119,219 @@ impl Qwen35CpuSession {
                         &mut scratch.norm[t * hs..(t + 1) * hs],
                     );
                 }
-                prep_act_rot_batch(
-                    &scratch.norm[..b * hs],
-                    b,
-                    hs,
-                    layer.gate_up_had,
-                    &mut scratch.rot,
-                    &mut scratch.act_q,
-                    &mut scratch.act_sc,
-                    &mut scratch.act_sum,
-                );
-                let mlp_in_x = if layer.gate_up_had > 0 {
-                    &scratch.rot[..b * hs]
-                } else {
-                    &scratch.norm[..b * hs]
-                };
-                let gate_v = model.weights.matrix(&layer.ffn_gate)?;
-                gemm_view_pool(
-                    &self.pool,
-                    gate_v,
-                    b,
-                    mlp_in_x,
-                    &scratch.act_q[..b * hs],
-                    &scratch.act_sc[..b * (hs / 32)],
-                    &scratch.act_sum[..b * (hs / 32)],
-                    &mut scratch.mlp_gate[..b * inter],
-                );
-                let up_v = model.weights.matrix(&layer.ffn_up)?;
-                gemm_view_pool(
-                    &self.pool,
-                    up_v,
-                    b,
-                    mlp_in_x,
-                    &scratch.act_q[..b * hs],
-                    &scratch.act_sc[..b * (hs / 32)],
-                    &scratch.act_sum[..b * (hs / 32)],
-                    &mut scratch.mlp_up[..b * inter],
-                );
-                for i in 0..b * inter {
-                    scratch.mlp_gate[i] = silu(scratch.mlp_gate[i]) * scratch.mlp_up[i];
-                }
-                prep_act_rot_batch(
-                    &scratch.mlp_gate[..b * inter],
-                    b,
-                    inter,
-                    layer.down_had,
-                    &mut scratch.rot,
-                    &mut scratch.act_q,
-                    &mut scratch.act_sc,
-                    &mut scratch.act_sum,
-                );
-                let down_x = if layer.down_had > 0 {
-                    &scratch.rot[..b * inter]
-                } else {
-                    &scratch.mlp_gate[..b * inter]
-                };
-                let down_v = model.weights.matrix(&layer.ffn_down)?;
-                gemm_view_pool(
-                    &self.pool,
-                    down_v,
-                    b,
-                    down_x,
-                    &scratch.act_q[..b * inter],
-                    &scratch.act_sc[..b * (inter / 32)],
-                    &scratch.act_sum[..b * (inter / 32)],
-                    &mut scratch.mlp_down[..b * hs],
-                );
-                for i in 0..b * hs {
-                    scratch.h[i] += scratch.mlp_down[i];
+                match &layer.ffn {
+                    FfnSpec::Dense {
+                        ffn_gate,
+                        ffn_up,
+                        gate_up_had,
+                        ffn_down,
+                        down_had,
+                    } => {
+                        prep_act_rot_batch(
+                            &scratch.norm[..b * hs],
+                            b,
+                            hs,
+                            *gate_up_had,
+                            &mut scratch.rot,
+                            &mut scratch.act_q,
+                            &mut scratch.act_sc,
+                            &mut scratch.act_sum,
+                        );
+                        let mlp_in_x = if *gate_up_had > 0 {
+                            &scratch.rot[..b * hs]
+                        } else {
+                            &scratch.norm[..b * hs]
+                        };
+                        let gate_v = model.weights.matrix(ffn_gate)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            gate_v,
+                            b,
+                            mlp_in_x,
+                            &scratch.act_q[..b * hs],
+                            &scratch.act_sc[..b * (hs / 32)],
+                            &scratch.act_sum[..b * (hs / 32)],
+                            &mut scratch.mlp_gate[..b * inter],
+                        );
+                        let up_v = model.weights.matrix(ffn_up)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            up_v,
+                            b,
+                            mlp_in_x,
+                            &scratch.act_q[..b * hs],
+                            &scratch.act_sc[..b * (hs / 32)],
+                            &scratch.act_sum[..b * (hs / 32)],
+                            &mut scratch.mlp_up[..b * inter],
+                        );
+                        for i in 0..b * inter {
+                            scratch.mlp_gate[i] = silu(scratch.mlp_gate[i]) * scratch.mlp_up[i];
+                        }
+                        prep_act_rot_batch(
+                            &scratch.mlp_gate[..b * inter],
+                            b,
+                            inter,
+                            *down_had,
+                            &mut scratch.rot,
+                            &mut scratch.act_q,
+                            &mut scratch.act_sc,
+                            &mut scratch.act_sum,
+                        );
+                        let down_x = if *down_had > 0 {
+                            &scratch.rot[..b * inter]
+                        } else {
+                            &scratch.mlp_gate[..b * inter]
+                        };
+                        let down_v = model.weights.matrix(ffn_down)?;
+                        gemm_view_pool(
+                            &self.pool,
+                            down_v,
+                            b,
+                            down_x,
+                            &scratch.act_q[..b * inter],
+                            &scratch.act_sc[..b * (inter / 32)],
+                            &scratch.act_sum[..b * (inter / 32)],
+                            &mut scratch.mlp_down[..b * hs],
+                        );
+                        for i in 0..b * hs {
+                            scratch.h[i] += scratch.mlp_down[i];
+                        }
+                    }
+                    FfnSpec::Moe {
+                        router_w,
+                        router_bias,
+                        gate_exps,
+                        up_exps,
+                        exps_gate_up_had,
+                        down_exps,
+                        exps_down_had,
+                        shared,
+                    } => {
+                        let moe = cfg.moe.as_ref().expect("MoE layer requires cfg.moe");
+                        prep_act_rot_batch(
+                            &scratch.norm[..b * hs],
+                            b,
+                            hs,
+                            *exps_gate_up_had,
+                            &mut scratch.rot,
+                            &mut scratch.act_q,
+                            &mut scratch.act_sc,
+                            &mut scratch.act_sum,
+                        );
+                        let ng_hs = hs / 32;
+                        for t in 0..b {
+                            let x_norm = &scratch.norm[t * hs..(t + 1) * hs];
+                            route_moe_sigmoid_topk(
+                                router_w,
+                                router_bias,
+                                moe,
+                                x_norm,
+                                &mut scratch.router_logits,
+                                &mut scratch.selected,
+                            );
+                            let exp_in_x = if *exps_gate_up_had > 0 {
+                                &scratch.rot[t * hs..(t + 1) * hs]
+                            } else {
+                                x_norm
+                            };
+                            let out_t = &mut scratch.moe_out[t * hs..(t + 1) * hs];
+                            out_t.fill(0.0);
+                            run_moe_experts_view_parallel(
+                                &self.pool,
+                                &model.weights,
+                                gate_exps,
+                                up_exps,
+                                down_exps,
+                                *exps_down_had,
+                                &scratch.selected,
+                                exp_in_x,
+                                &scratch.act_q[t * hs..(t + 1) * hs],
+                                &scratch.act_sc[t * ng_hs..(t + 1) * ng_hs],
+                                &scratch.act_sum[t * ng_hs..(t + 1) * ng_hs],
+                                moe.expert_intermediate,
+                                hs,
+                                &mut scratch.expert_outs,
+                                out_t,
+                            )?;
+                        }
+                        if let Some(sh) = shared {
+                            let sh_inter = moe.shared_intermediate;
+                            if sh.gate_up_had != *exps_gate_up_had {
+                                prep_act_rot_batch(
+                                    &scratch.norm[..b * hs],
+                                    b,
+                                    hs,
+                                    sh.gate_up_had,
+                                    &mut scratch.rot,
+                                    &mut scratch.act_q,
+                                    &mut scratch.act_sc,
+                                    &mut scratch.act_sum,
+                                );
+                            }
+                            let sh_in_x = if sh.gate_up_had > 0 {
+                                &scratch.rot[..b * hs]
+                            } else {
+                                &scratch.norm[..b * hs]
+                            };
+                            let sg_v = model.weights.matrix(&sh.gate)?;
+                            gemm_view_pool(
+                                &self.pool,
+                                sg_v,
+                                b,
+                                sh_in_x,
+                                &scratch.act_q[..b * hs],
+                                &scratch.act_sc[..b * ng_hs],
+                                &scratch.act_sum[..b * ng_hs],
+                                &mut scratch.mlp_gate[..b * sh_inter],
+                            );
+                            let su_v = model.weights.matrix(&sh.up)?;
+                            gemm_view_pool(
+                                &self.pool,
+                                su_v,
+                                b,
+                                sh_in_x,
+                                &scratch.act_q[..b * hs],
+                                &scratch.act_sc[..b * ng_hs],
+                                &scratch.act_sum[..b * ng_hs],
+                                &mut scratch.mlp_up[..b * sh_inter],
+                            );
+                            for i in 0..b * sh_inter {
+                                scratch.mlp_gate[i] = silu(scratch.mlp_gate[i]) * scratch.mlp_up[i];
+                            }
+                            prep_act_rot_batch(
+                                &scratch.mlp_gate[..b * sh_inter],
+                                b,
+                                sh_inter,
+                                sh.down_had,
+                                &mut scratch.rot,
+                                &mut scratch.act_q,
+                                &mut scratch.act_sc,
+                                &mut scratch.act_sum,
+                            );
+                            let sh_down_x = if sh.down_had > 0 {
+                                &scratch.rot[..b * sh_inter]
+                            } else {
+                                &scratch.mlp_gate[..b * sh_inter]
+                            };
+                            let sd_v = model.weights.matrix(&sh.down)?;
+                            gemm_view_pool(
+                                &self.pool,
+                                sd_v,
+                                b,
+                                sh_down_x,
+                                &scratch.act_q[..b * sh_inter],
+                                &scratch.act_sc[..b * (sh_inter / 32)],
+                                &scratch.act_sum[..b * (sh_inter / 32)],
+                                &mut scratch.mlp_down[..b * hs],
+                            );
+                            for i in 0..b * hs {
+                                scratch.moe_out[i] += scratch.mlp_down[i];
+                            }
+                        }
+                        for i in 0..b * hs {
+                            scratch.h[i] += scratch.moe_out[i];
+                        }
+                    }
                 }
             }
 
@@ -2269,6 +2833,383 @@ mod tests {
                         .0
                 };
                 assert_eq!(argmax(&dst.logits), argmax(&bat.logits), "combo={idx} handoff argmax");
+            }
+        }
+    }
+
+    #[test]
+    fn moe_router_bias_only_for_choice_and_lower_index_ties() {
+        let moe = MoeFfnConfig {
+            num_experts: 5,
+            top_k: 2,
+            expert_intermediate: 32,
+            shared_intermediate: 0,
+            first_moe_layer: 0,
+            routed_scaling: 3.66,
+            norm_eps: 1e-20,
+        };
+        let hs = 4usize;
+        let x = [1.0f32, 0.0, 0.0, 0.0];
+        // Logits = first column of router_w: [-1.0, 1.0, 0.5, 0.0, -2.0]
+        // Sigmoids: s0=0.2689, s1=0.7311, s2=0.6225, s3=0.5, s4=0.1192
+        // Without bias, top-2 would be (1, 2). Give expert 4 a huge bias (+2.0) so choice picks (4, 1),
+        // while weights MUST still use raw sigmoids s4 and s1 (NOT s4 + bias!).
+        let mut router_w = vec![0.0f32; 5 * hs];
+        let logits_col = [-1.0f32, 1.0, 0.5, 0.0, -2.0];
+        for (e, &v) in logits_col.iter().enumerate() {
+            router_w[e * hs] = v;
+        }
+        let bias = [0.0f32, 0.0, 0.0, 0.0, 2.0];
+        let mut logits_buf = vec![0.0f32; 5];
+        let mut sel = Vec::new();
+        route_moe_sigmoid_topk(&router_w, &bias, &moe, &x, &mut logits_buf, &mut sel);
+        assert_eq!(sel.len(), 2);
+        assert_eq!(sel[0].0, 4);
+        assert_eq!(sel[1].0, 1);
+        let s4 = sigmoid(-2.0);
+        let s1 = sigmoid(1.0);
+        let denom = s4 + s1 + 1e-20;
+        let exp_w4 = (s4 / denom) * 3.66;
+        let exp_w1 = (s1 / denom) * 3.66;
+        assert!((sel[0].1 - exp_w4).abs() < 1e-6, "got {} expected {}", sel[0].1, exp_w4);
+        assert!((sel[1].1 - exp_w1).abs() < 1e-6, "got {} expected {}", sel[1].1, exp_w1);
+        // Crucial: even though expert 4 had higher choice score, its weight is strictly smaller than expert 1!
+        assert!(sel[0].1 < sel[1].1);
+
+        // Exact ties: all logits identical (0.0) and biases identical (including -0.0 vs +0.0)
+        // Lower indices (0, 1, 2) must win in ascending index order.
+        let moe_tie = MoeFfnConfig {
+            num_experts: 6,
+            top_k: 3,
+            expert_intermediate: 32,
+            shared_intermediate: 0,
+            first_moe_layer: 0,
+            routed_scaling: 2.0,
+            norm_eps: 1e-20,
+        };
+        let zero_w = vec![0.0f32; 6 * hs];
+        let tie_bias = [-0.0f32, 0.0, -0.0, 0.0, 0.0, 0.0];
+        let mut tie_logits = vec![0.0f32; 6];
+        route_moe_sigmoid_topk(&zero_w, &tie_bias, &moe_tie, &x, &mut tie_logits, &mut sel);
+        assert_eq!(sel.iter().map(|&(e, _)| e).collect::<Vec<_>>(), vec![0, 1, 2]);
+        for &(_, w) in &sel {
+            assert!((w - 2.0 / 3.0).abs() < 1e-6);
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    enum SynthExpFmt {
+        MixedQ4Q3,
+        RotatedQ2,
+        Bf16,
+    }
+
+    fn write_tiny_moe_aegon(
+        path: &std::path::Path,
+        fmt: SynthExpFmt,
+        num_experts: usize,
+        top_k: usize,
+        exp_inter: usize,
+        shared_inter: usize,
+        first_moe_layer: usize,
+        num_layers: usize,
+    ) {
+        use aegon_core::quant::{
+            fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes, q3_g32_hi1_offset,
+            q3_g32_scales_offset, q3_g32_total_bytes, quantize_row_q2_g32_mse, quantize_row_q3_g32,
+        };
+        use aegon_core::weights::aegon_expert_matrix_stride;
+
+        let hs = 64usize;
+        let dense_inter = 128usize;
+        let vocab = 32usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let hd = 16usize;
+        let moe = MoeFfnConfig {
+            num_experts,
+            top_k,
+            expert_intermediate: exp_inter,
+            shared_intermediate: shared_inter,
+            first_moe_layer,
+            routed_scaling: 3.66,
+            norm_eps: 1e-20,
+        };
+        let cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: dense_inter,
+            num_hidden_layers: num_layers,
+            full_attention_interval: 1,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: hd,
+            mrope_sections: Qwen35Config::default_mrope_sections(hd),
+            rope_theta: 5_000_000.0,
+            rms_norm_eps: 1e-6,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+            qk_norm: false,
+            gated_attention: true,
+            attention_scale: Qwen35Config::default_attention_scale(hd),
+            moe: Some(moe),
+        };
+        let dummy_tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: std::collections::HashMap::new(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelGpt2,
+        };
+        let mut wr = AegonWriter::create(
+            path,
+            ArchId::GqaDense,
+            &cfg.to_json_bytes(),
+            &dummy_tok.to_bytes(),
+        )
+        .unwrap();
+
+        let make_bf16_mat = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * cols * 2);
+            for r in 0..rows {
+                for c in 0..cols {
+                    let v = (((r * 13 + c * 7 + seed * 19) % 31) as f32 - 15.0) * 0.015;
+                    let bf = (v.to_bits() >> 16) as u16;
+                    out.extend_from_slice(&bf.to_le_bytes());
+                }
+            }
+            out
+        };
+        let make_q3_soa = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let total = q3_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let mut row = vec![0.0f32; cols];
+            let mut sc = vec![0u16; cols / 32];
+            for r in 0..rows {
+                for c in 0..cols {
+                    row[c] = (((r * 13 + c * 7 + seed * 19) % 31) as f32 - 15.0) * 0.015;
+                }
+                let lo2_s = cols / 4;
+                let hi1_s = cols / 8;
+                let sc_s = (cols / 32) * 2;
+                let (lo2_p, rest) = out.split_at_mut(hi1_off);
+                let (hi1_p, sc_p) = rest.split_at_mut(sc_off - hi1_off);
+                quantize_row_q3_g32(
+                    &row,
+                    &mut lo2_p[r * lo2_s..(r + 1) * lo2_s],
+                    &mut hi1_p[r * hi1_s..(r + 1) * hi1_s],
+                    &mut sc,
+                );
+                for (g, &h) in sc.iter().enumerate() {
+                    sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+            out
+        };
+        let make_q2_rot = |rows: usize, cols: usize, seed: usize, had: u32| -> Vec<u8> {
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let total = q2_g32_total_bytes(rows, cols);
+            let mut out = vec![0u8; total];
+            let mut row = vec![0.0f32; cols];
+            let mut sc = vec![0u16; cols / 32];
+            let q_s = cols / 4;
+            let sc_s = (cols / 32) * 2;
+            for r in 0..rows {
+                for c in 0..cols {
+                    row[c] = (((r * 13 + c * 7 + seed * 19) % 31) as f32 - 15.0) * 0.015;
+                }
+                if had > 0 {
+                    fwht_inplace(&mut row, had);
+                }
+                let (q_p, sc_p) = out.split_at_mut(sc_off);
+                quantize_row_q2_g32_mse(&row, &mut q_p[r * q_s..(r + 1) * q_s], &mut sc);
+                for (g, &h) in sc.iter().enumerate() {
+                    sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let is_bf16 = matches!(fmt, SynthExpFmt::Bf16);
+        let add_2d = |wr: &mut AegonWriter, name: &str, rows: usize, cols: usize, seed: usize| {
+            if is_bf16 {
+                wr.add_tensor(name, DType::BF16, &[rows as u64, cols as u64], &make_bf16_mat(rows, cols, seed))
+                    .unwrap();
+            } else {
+                wr.add_tensor(name, DType::Q4G32, &[rows as u64, cols as u64], &make_q4_soa(rows, cols, seed))
+                    .unwrap();
+            }
+        };
+
+        if is_bf16 {
+            wr.add_tensor("token_embd.weight", DType::BF16, &[vocab as u64, hs as u64], &make_bf16_mat(vocab, hs, 1))
+                .unwrap();
+        } else {
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &make_q4_rowpacked(vocab, hs, 1))
+                .unwrap();
+        }
+        add_2d(&mut wr, "output.weight", vocab, hs, 2);
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+            .unwrap();
+
+        let q_rows = cfg.attn_q_rows();
+        let kv_dim = n_kv * hd;
+        let q_dim = n_heads * hd;
+        for l in 0..num_layers {
+            let p = format!("blk.{l}");
+            wr.add_tensor(&format!("{p}.attn_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+                .unwrap();
+            wr.add_tensor(&format!("{p}.post_attention_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0))
+                .unwrap();
+            add_2d(&mut wr, &format!("{p}.attn_q.weight"), q_rows, hs, 10 + l);
+            add_2d(&mut wr, &format!("{p}.attn_k.weight"), kv_dim, hs, 20 + l);
+            add_2d(&mut wr, &format!("{p}.attn_v.weight"), kv_dim, hs, 30 + l);
+            add_2d(&mut wr, &format!("{p}.attn_output.weight"), hs, q_dim, 40 + l);
+
+            if !cfg.is_moe_layer(l) {
+                add_2d(&mut wr, &format!("{p}.ffn_gate.weight"), dense_inter, hs, 50 + l);
+                add_2d(&mut wr, &format!("{p}.ffn_up.weight"), dense_inter, hs, 60 + l);
+                add_2d(&mut wr, &format!("{p}.ffn_down.weight"), hs, dense_inter, 70 + l);
+            } else {
+                let mut rw = Vec::with_capacity(num_experts * hs * 4);
+                for i in 0..num_experts * hs {
+                    let v = (((i * 11 + l * 29) % 23) as f32 - 11.0) * 0.02;
+                    rw.extend_from_slice(&v.to_le_bytes());
+                }
+                wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[num_experts as u64, hs as u64], &rw)
+                    .unwrap();
+                let mut rb = Vec::with_capacity(num_experts * 4);
+                for e in 0..num_experts {
+                    let v = ((e as f32) - (num_experts as f32) * 0.5) * 0.03;
+                    rb.extend_from_slice(&v.to_le_bytes());
+                }
+                wr.add_tensor(&format!("{p}.exp_probs_b.bias"), DType::F32, &[num_experts as u64], &rb)
+                    .unwrap();
+                if shared_inter > 0 {
+                    add_2d(&mut wr, &format!("{p}.ffn_gate_shexp.weight"), shared_inter, hs, 80 + l);
+                    add_2d(&mut wr, &format!("{p}.ffn_up_shexp.weight"), shared_inter, hs, 90 + l);
+                    add_2d(&mut wr, &format!("{p}.ffn_down_shexp.weight"), hs, shared_inter, 100 + l);
+                }
+
+                let (edt, had) = match fmt {
+                    SynthExpFmt::Bf16 => (DType::BF16, 0u32),
+                    SynthExpFmt::RotatedQ2 => (DType::Q2G32, 6u32),
+                    SynthExpFmt::MixedQ4Q3 => {
+                        if l == first_moe_layer {
+                            (DType::Q4G32, 0u32)
+                        } else {
+                            (DType::Q3G32, 0u32)
+                        }
+                    }
+                };
+                for (suffix, rows, cols, base_seed) in [
+                    ("ffn_gate_exps.weight", exp_inter, hs, 200usize),
+                    ("ffn_up_exps.weight", exp_inter, hs, 400usize),
+                    ("ffn_down_exps.weight", hs, exp_inter, 600usize),
+                ] {
+                    let stride = aegon_expert_matrix_stride(edt, rows, cols).unwrap();
+                    let mut blob = vec![0u8; num_experts * stride];
+                    for e in 0..num_experts {
+                        let mat = match edt {
+                            DType::BF16 => make_bf16_mat(rows, cols, base_seed + l * 32 + e),
+                            DType::Q4G32 => make_q4_soa(rows, cols, base_seed + l * 32 + e),
+                            DType::Q3G32 => make_q3_soa(rows, cols, base_seed + l * 32 + e),
+                            DType::Q2G32 => make_q2_rot(rows, cols, base_seed + l * 32 + e, had),
+                            _ => unreachable!(),
+                        };
+                        blob[e * stride..e * stride + mat.len()].copy_from_slice(&mat);
+                    }
+                    wr.add_tensor_with_flags(
+                        &format!("{p}.{suffix}"),
+                        edt,
+                        &[num_experts as u64, rows as u64, cols as u64],
+                        had,
+                        &blob,
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        wr.finish().unwrap();
+    }
+
+    #[test]
+    fn moe_ffn_verify_batch_bit_exact_across_formats_and_shapes() {
+        // 1) Mixed Q4+Q3 experts with shared expert (MiniCPM5-like: layer 0 dense, layer 1 Q4 MoE, layer 2 Q3 MoE)
+        // 2) Rotated Q2_G32 experts with NO shared expert (LFM2.5-like: 8 experts, top-4, shared=0)
+        // 3) BF16 MoE with shared expert
+        let cases = [
+            ("mixed_q4q3", SynthExpFmt::MixedQ4Q3, 6usize, 2usize, 64usize, 64usize, 1usize, 3usize),
+            ("rot_q2_noshared", SynthExpFmt::RotatedQ2, 8usize, 4usize, 64usize, 0usize, 0usize, 2usize),
+            ("bf16_moe", SynthExpFmt::Bf16, 6usize, 2usize, 64usize, 64usize, 1usize, 3usize),
+        ];
+
+        let prefix = [3u32, 7, 11];
+        let batch = [5u32, 9, 13, 17];
+        for (tag, fmt, n_exp, top_k, exp_inter, sh_inter, first_moe, n_layers) in cases {
+            let path = std::env::temp_dir().join(format!(
+                "aegon_cpu_moe_{tag}_{}.aegon",
+                std::process::id()
+            ));
+            write_tiny_moe_aegon(&path, fmt, n_exp, top_k, exp_inter, sh_inter, first_moe, n_layers);
+            let ws = WeightSource::open(&path).unwrap();
+            let model = Arc::new(Qwen35CpuModel::load(ws).unwrap());
+            let _ = std::fs::remove_file(&path);
+
+            // Thread-count invariance (1 vs 4 threads)
+            let mut s1 = Qwen35CpuSession::new(Arc::clone(&model), 32, 1);
+            let mut s4 = Qwen35CpuSession::new(Arc::clone(&model), 32, 4);
+            s1.prefill_tokens(&prefix).unwrap();
+            s4.prefill_tokens(&prefix).unwrap();
+            let b1: Vec<u32> = s1.logits.iter().map(|v| v.to_bits()).collect();
+            let b4: Vec<u32> = s4.logits.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(b1, b4, "{tag}: 1-thread vs 4-thread logits must be bit-identical");
+
+            // Verify B=1..=4 bit-exact against sequential forward_token + commit_verify rollback
+            for b in 1..=4 {
+                let mut seq = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+                let mut bat = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+                seq.prefill_tokens(&prefix).unwrap();
+                bat.prefill_tokens(&prefix).unwrap();
+
+                let mut seq_logits = Vec::new();
+                for &tok in &batch[..b] {
+                    seq.forward_token(tok, true).unwrap();
+                    seq_logits.push(seq.logits.clone());
+                }
+
+                let mut bat_logits = Vec::new();
+                bat.forward_verify_batch(&batch[..b], &mut bat_logits).unwrap();
+                for t in 0..b {
+                    let a: Vec<u32> = seq_logits[t].iter().map(|v| v.to_bits()).collect();
+                    let c: Vec<u32> = bat_logits[t].iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(a, c, "{tag}: B={b} row={t} verify logits mismatch");
+                }
+                if b >= 2 {
+                    bat.commit_verify(b, 1).unwrap();
+                    assert_eq!(bat.pos, prefix.len() + 1);
+                    let mut seq_after = Qwen35CpuSession::new(Arc::clone(&model), 32, 2);
+                    seq_after.prefill_tokens(&prefix).unwrap();
+                    seq_after.forward_token(batch[0], false).unwrap();
+                    seq_after.forward_token(2, true).unwrap();
+                    bat.forward_token(2, true).unwrap();
+                    let a: Vec<u32> = seq_after.logits.iter().map(|v| v.to_bits()).collect();
+                    let c: Vec<u32> = bat.logits.iter().map(|v| v.to_bits()).collect();
+                    assert_eq!(a, c, "{tag}: B={b} post-commit_verify(keep=1) mismatch");
+                }
             }
         }
     }

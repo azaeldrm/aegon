@@ -3,17 +3,18 @@
 
 use std::path::PathBuf;
 
-use aegon_core::pack::{PackOptions, PackProfile, pack_file_with_vision};
+use aegon_core::pack::{DEFAULT_HADAMARD_BLOCK, PackOptions, PackProfile, pack_file_with_vision};
 
-const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s|bf16>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>";
+const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] <hf_model_dir | model.gguf> <output.aegon>";
 
 fn parse_cli_profile(val: &str) -> Result<PackProfile, String> {
     match val {
         "q4" => Ok(PackProfile::Q4),
-        "q3_m" => Ok(PackProfile::Q3M),
-        "q3_s" => Ok(PackProfile::Q3S),
+        "q3_m" | "q3m" => Ok(PackProfile::Q3M),
+        "q3_s" | "q3s" => Ok(PackProfile::Q3S),
+        "q2_m" | "q2m" => Ok(PackProfile::Q2M),
         "bf16" => Ok(PackProfile::Bf16),
-        other => Err(format!("unknown --profile '{other}' (expected q4, q3_m, q3_s, or bf16)")),
+        other => Err(format!("unknown --profile '{other}' (expected q4, q3_m, q3_s, q2_m, or bf16)")),
     }
 }
 
@@ -66,7 +67,11 @@ fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), Strin
         profile,
         mse_q4: explicit_mse || !matches!(profile, PackProfile::Q4 | PackProfile::Bf16),
         moe_q2_g64: explicit_moe_g64 || matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
-        had_log2: 0,
+        had_log2: if profile == PackProfile::Q2M {
+            DEFAULT_HADAMARD_BLOCK.trailing_zeros()
+        } else {
+            0
+        },
         verbose_stderr: true,
     };
     Ok((PathBuf::from(&positional[0]), mmproj, PathBuf::from(&positional[1]), opts))
