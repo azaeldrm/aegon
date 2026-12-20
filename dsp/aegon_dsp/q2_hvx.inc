@@ -1392,17 +1392,23 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
         ? ((((uintptr_t)qj->src0) & 127u) == 0u)
         : ((((uintptr_t)qj->src0 | (uintptr_t)qj->src1) & 127u) == 0u);
     uint32_t need_q4    = (qmask & QMASK_Q4) != 0u;
+    uint32_t need_q4_st = (qmask & QMASK_Q4_STRIPE) != 0u;
+    uint32_t need_q4a   = need_q4 || need_q4_st;
     uint32_t need_q3    = (qmask & QMASK_Q3) != 0u;
+    uint32_t need_q3_st = (qmask & QMASK_Q3_STRIPE) != 0u;
     uint32_t need_q2g32 = (qmask & QMASK_Q2_G32) != 0u;
     uint32_t need_q3q2  = need_q3 || need_q2g32;
+    uint32_t need_q3a   = need_q3q2 || need_q3_st;
     uint32_t need_q2g64 = (qmask & QMASK_Q2_G64) != 0u;
 
     HVX_Vector *vlo_dst = (HVX_Vector *)g_ctx.x_lo;
     HVX_Vector *vhi_dst = (HVX_Vector *)g_ctx.x_hi;
+    HVX_Vector *vq4_st  = g_ctx.xb_lohi_st_vtcm ? (HVX_Vector *)g_ctx.xb_lohi_st_vtcm : NULL;
     HVX_Vector *vq3_0 = (HVX_Vector *)g_ctx.x_q3[0];
     HVX_Vector *vq3_1 = (HVX_Vector *)g_ctx.x_q3[1];
     HVX_Vector *vq3_2 = (HVX_Vector *)g_ctx.x_q3[2];
     HVX_Vector *vq3_3 = (HVX_Vector *)g_ctx.x_q3[3];
+    HVX_Vector *vq3_st = g_ctx.xb_q3_st_vtcm ? (HVX_Vector *)g_ctx.xb_q3_st_vtcm : NULL;
     HVX_Vector *vg64_0 = (HVX_Vector *)g_ctx.x_q2g64[0];
     HVX_Vector *vg64_1 = (HVX_Vector *)g_ctx.x_q2g64[1];
     HVX_Vector *vg64_2 = (HVX_Vector *)g_ctx.x_q2g64[2];
@@ -1410,7 +1416,7 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
     HVX_Vector v_zero = Q6_V_vzero();
 
     // Handle trailing 256-el (8-group) half-chunk for Q4-only cols % 512 == 256 (e.g. ple_proj)
-    if (tid == 0 && need_q4 && !need_q3q2 && !need_q2g64 && (n_groups & 15u) == 8u) {
+    if (tid == 0 && need_q4 && !need_q4_st && !need_q3a && !need_q2g64 && (n_groups & 15u) == 8u) {
         uint32_t g_base = n_g16 << 4;
         HVX_Vector acc_lo = v_zero, acc_hi = v_zero;
         for (uint32_t q4 = 0; q4 < 8u; q4 += 4u) {
@@ -1449,6 +1455,7 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
     for (uint32_t g16 = b0; g16 < b1; g16++) {
         uint32_t g_base = g16 << 4;
         HVX_Vector acc_lo = v_zero, acc_hi = v_zero;
+        HVX_Vector lo0_st = v_zero, hi0_st = v_zero, lo1_st = v_zero, hi1_st = v_zero;
         HVX_Vector q3_0 = v_zero, q3_1 = v_zero, q3_2 = v_zero, q3_3 = v_zero;
         HVX_Vector g64_0 = v_zero, g64_1 = v_zero, g64_2 = v_zero, g64_3 = v_zero;
 
@@ -1475,28 +1482,47 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
                 float scale;
                 int32_t s;
                 HVX_Vector vb = hvx_quant_group32_core(v[j], &scale, &s);
-                uint16_t sc_half = (need_q3q2 || need_q2g64) ? f32_to_f16_bits(scale * 0.5f) : 0u;
-                if (need_q4) {
-                    g_ctx.x_sc_f32[g] = scale;
-                    g_ctx.x_sc_hf[g] = f32_to_f16_bits(scale);
-                    g_ctx.x_sum_x8[g] = s * 8;
+                uint16_t sc_hf   = need_q4a ? f32_to_f16_bits(scale) : 0u;
+                uint16_t sc_half = (need_q3a || need_q2g64) ? f32_to_f16_bits(scale * 0.5f) : 0u;
+                if (need_q4a) {
+                    if (need_q4) {
+                        g_ctx.x_sc_f32[g] = scale;
+                        g_ctx.x_sc_hf[g] = sc_hf;
+                        g_ctx.x_sum_x8[g] = s * 8;
+                    }
+                    if (need_q4_st) {
+                        g_xb_sc[0][g] = sc_hf;
+                        g_xb_sum[0][g] = s * 8;
+                    }
                     acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
                     acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
                     if (k == 7u) {
-                        uint32_t g8 = g16 << 1;
-                        vlo_dst[g8] = acc_lo;
-                        vhi_dst[g8] = acc_hi;
+                        if (need_q4) {
+                            uint32_t g8 = g16 << 1;
+                            vlo_dst[g8] = acc_lo;
+                            vhi_dst[g8] = acc_hi;
+                        }
+                        lo0_st = acc_lo; hi0_st = acc_hi;
                         acc_lo = v_zero; acc_hi = v_zero;
                     } else if (k == 15u) {
-                        uint32_t g8 = (g16 << 1) + 1u;
-                        vlo_dst[g8] = acc_lo;
-                        vhi_dst[g8] = acc_hi;
+                        if (need_q4) {
+                            uint32_t g8 = (g16 << 1) + 1u;
+                            vlo_dst[g8] = acc_lo;
+                            vhi_dst[g8] = acc_hi;
+                        }
+                        lo1_st = acc_lo; hi1_st = acc_hi;
                     }
                 }
-                if (need_q3q2) {
-                    g_ctx.x_q3_sc_hf[g] = sc_half;
-                    if (need_q3) g_ctx.x_q3_sum_x7[g] = s * 7;
-                    if (need_q2g32) g_ctx.x_q2_sum_x3[g] = s * 3;
+                if (need_q3a) {
+                    if (need_q3q2) {
+                        g_ctx.x_q3_sc_hf[g] = sc_half;
+                        if (need_q3) g_ctx.x_q3_sum_x7[g] = s * 7;
+                        if (need_q2g32) g_ctx.x_q2_sum_x3[g] = s * 3;
+                    }
+                    if (need_q3_st) {
+                        g_xb_q3_sc[0][g] = sc_half;
+                        g_xb_q3_sum_x7[0][g] = s * 7;
+                    }
                     q3_0 = Q6_V_valign_VVR(vb, q3_0, 8);
                     q3_1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), q3_1, 8);
                     q3_2 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), q3_2, 8);
@@ -1516,8 +1542,14 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
                 }
             }
         }
+        if (need_q4_st && vq4_st) {
+            q4st_store_g16(vq4_st, g16, n_g16, lo0_st, hi0_st, lo1_st, hi1_st);
+        }
         if (need_q3q2) {
             vq3_0[g16] = q3_0; vq3_1[g16] = q3_1; vq3_2[g16] = q3_2; vq3_3[g16] = q3_3;
+        }
+        if (need_q3_st && vq3_st) {
+            q3st_store_g16(vq3_st, g16, n_g16, q3_0, q3_1, q3_2, q3_3);
         }
         if (need_q2g64) {
             vg64_0[g16] = g64_0; vg64_1[g16] = g64_1; vg64_2[g16] = g64_2; vg64_3[g16] = g64_3;
@@ -1528,11 +1560,13 @@ static void run_quant_multi_slice(uint32_t tid, uint32_t mode) {
         uint32_t pad_end = (n_groups + 63u) & ~63u;
         for (uint32_t g = n_groups; g < pad_end; g++) {
             if (need_q4) { g_ctx.x_sc_f32[g] = 0.0f; g_ctx.x_sc_hf[g] = 0; g_ctx.x_sum_x8[g] = 0; }
+            if (need_q4_st) { g_xb_sc[0][g] = 0; g_xb_sum[0][g] = 0; }
             if (need_q3q2) {
                 g_ctx.x_q3_sc_hf[g] = 0;
                 if (need_q3) g_ctx.x_q3_sum_x7[g] = 0;
                 if (need_q2g32) g_ctx.x_q2_sum_x3[g] = 0;
             }
+            if (need_q3_st) { g_xb_q3_sc[0][g] = 0; g_xb_q3_sum_x7[0][g] = 0; }
             if (need_q2g64) { g_ctx.x_q2g64_sc_hf[g] = 0; }
         }
         if (need_q2g64) {
@@ -2971,9 +3005,13 @@ static void run_quant_multi_batch_slice(uint32_t tid, uint32_t mode) {
         ? ((((uintptr_t)qj->src0) & 127u) == 0u)
         : ((((uintptr_t)qj->src0 | (uintptr_t)qj->src1) & 127u) == 0u);
     uint32_t need_q4    = (qmask & QMASK_Q4) != 0u;
+    uint32_t need_q4_st = (qmask & QMASK_Q4_STRIPE) != 0u;
+    uint32_t need_q4a   = need_q4 || need_q4_st;
     uint32_t need_q3    = (qmask & QMASK_Q3) != 0u;
+    uint32_t need_q3_st = (qmask & QMASK_Q3_STRIPE) != 0u;
     uint32_t need_q2g32 = (qmask & QMASK_Q2_G32) != 0u;
     uint32_t need_q3q2  = need_q3 || need_q2g32;
+    uint32_t need_q3a   = need_q3q2 || need_q3_st;
     uint32_t need_q2g64 = (qmask & QMASK_Q2_G64) != 0u;
 
     uint32_t t = (n_g16 > 0u) ? (idx0 / n_g16) : 0u;
@@ -2984,11 +3022,14 @@ static void run_quant_multi_batch_slice(uint32_t tid, uint32_t mode) {
         uint32_t g_base = g16 << 4;
         const float *p0 = qj->src0 + (size_t)t * cols + (g_base << 5);
         const float *p1 = (mode != 0u) ? (qj->src1 + (size_t)t * cols + (g_base << 5)) : NULL;
-        HVX_Vector *vq4 = (HVX_Vector *)(g_ctx.xb_lohi_vtcm + (size_t)t * XB_LOHI_STRIDE_BYTES);
-        HVX_Vector *vq3 = (HVX_Vector *)(g_ctx.xb_q3_vtcm + (size_t)t * XB_Q3_STRIDE_BYTES) + (g16 << 2);
-        HVX_Vector *vg64 = (HVX_Vector *)(g_ctx.xb_q2g64_vtcm + (size_t)t * XB_Q2G64_STRIDE_BYTES) + (g16 << 2);
+        HVX_Vector *vq4    = (HVX_Vector *)(g_ctx.xb_lohi_vtcm + (size_t)t * XB_LOHI_STRIDE_BYTES);
+        HVX_Vector *vq4_st = g_ctx.xb_lohi_st_vtcm ? (HVX_Vector *)(g_ctx.xb_lohi_st_vtcm + (size_t)t * XB_LOHI_STRIDE_BYTES) : NULL;
+        HVX_Vector *vq3    = (HVX_Vector *)(g_ctx.xb_q3_vtcm + (size_t)t * XB_Q3_STRIDE_BYTES) + (g16 << 2);
+        HVX_Vector *vq3_st = g_ctx.xb_q3_st_vtcm ? (HVX_Vector *)(g_ctx.xb_q3_st_vtcm + (size_t)t * XB_Q3_STRIDE_BYTES) : NULL;
+        HVX_Vector *vg64   = (HVX_Vector *)(g_ctx.xb_q2g64_vtcm + (size_t)t * XB_Q2G64_STRIDE_BYTES) + (g16 << 2);
 
         HVX_Vector acc_lo = v_zero, acc_hi = v_zero;
+        HVX_Vector lo0_st = v_zero, hi0_st = v_zero, lo1_st = v_zero, hi1_st = v_zero;
         HVX_Vector q3_0 = v_zero, q3_1 = v_zero, q3_2 = v_zero, q3_3 = v_zero;
         HVX_Vector g64_0 = v_zero, g64_1 = v_zero, g64_2 = v_zero, g64_3 = v_zero;
 
@@ -3013,26 +3054,32 @@ static void run_quant_multi_batch_slice(uint32_t tid, uint32_t mode) {
                 float scale;
                 int32_t s;
                 HVX_Vector vb = hvx_quant_group32_core(v[j], &scale, &s);
-                uint16_t sc_half = (need_q3q2 || need_q2g64) ? f32_to_f16_bits(scale * 0.5f) : 0u;
-                if (need_q4) {
+                uint16_t sc_half = (need_q3a || need_q2g64) ? f32_to_f16_bits(scale * 0.5f) : 0u;
+                if (need_q4a) {
                     g_xb_sc[t][g] = f32_to_f16_bits(scale);
                     g_xb_sum[t][g] = s * 8;
                     acc_lo = Q6_V_valign_VVR(vb, acc_lo, 16);
                     acc_hi = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 16), acc_hi, 16);
                     if (k == 7u) {
-                        uint32_t g8 = g16 << 1;
-                        vq4[(g8 << 1) + 0u] = acc_lo;
-                        vq4[(g8 << 1) + 1u] = acc_hi;
+                        if (need_q4) {
+                            uint32_t g8 = g16 << 1;
+                            vq4[(g8 << 1) + 0u] = acc_lo;
+                            vq4[(g8 << 1) + 1u] = acc_hi;
+                        }
+                        lo0_st = acc_lo; hi0_st = acc_hi;
                         acc_lo = v_zero; acc_hi = v_zero;
                     } else if (k == 15u) {
-                        uint32_t g8 = (g16 << 1) + 1u;
-                        vq4[(g8 << 1) + 0u] = acc_lo;
-                        vq4[(g8 << 1) + 1u] = acc_hi;
+                        if (need_q4) {
+                            uint32_t g8 = (g16 << 1) + 1u;
+                            vq4[(g8 << 1) + 0u] = acc_lo;
+                            vq4[(g8 << 1) + 1u] = acc_hi;
+                        }
+                        lo1_st = acc_lo; hi1_st = acc_hi;
                     }
                 }
-                if (need_q3q2) {
+                if (need_q3a) {
                     g_xb_q3_sc[t][g] = sc_half;
-                    if (need_q3) g_xb_q3_sum_x7[t][g] = s * 7;
+                    if (need_q3 || need_q3_st) g_xb_q3_sum_x7[t][g] = s * 7;
                     if (need_q2g32) g_xb_q2_sum_x3[t][g] = s * 3;
                     q3_0 = Q6_V_valign_VVR(vb, q3_0, 8);
                     q3_1 = Q6_V_valign_VVR(Q6_V_vror_VR(vb, 8), q3_1, 8);
@@ -3053,11 +3100,17 @@ static void run_quant_multi_batch_slice(uint32_t tid, uint32_t mode) {
                 }
             }
         }
+        if (need_q4_st && vq4_st) {
+            q4st_store_g16(vq4_st, g16, n_g16, lo0_st, hi0_st, lo1_st, hi1_st);
+        }
         if (need_q3q2) { vq3[0] = q3_0; vq3[1] = q3_1; vq3[2] = q3_2; vq3[3] = q3_3; }
+        if (need_q3_st && vq3_st) {
+            q3st_store_g16(vq3_st, g16, n_g16, q3_0, q3_1, q3_2, q3_3);
+        }
         if (need_q2g64) { vg64[0] = g64_0; vg64[1] = g64_1; vg64[2] = g64_2; vg64[3] = g64_3; }
         if (++g16 == n_g16) { g16 = 0; t++; }
     }
-    if (tid == 0 && need_q4 && !need_q3q2 && !need_q2g64 && (n_groups & 15u) == 8u) {
+    if (tid == 0 && need_q4 && !need_q4_st && !need_q3a && !need_q2g64 && (n_groups & 15u) == 8u) {
         uint32_t g_base = n_g16 << 4;
         uint32_t g8_tail = n_g16 << 1;
         for (uint32_t bt = 0; bt < batch; bt++) {
@@ -3101,10 +3154,10 @@ static void run_quant_multi_batch_slice(uint32_t tid, uint32_t mode) {
         uint32_t pad_w = (n_w + 31u) & ~31u;
         for (uint32_t bt = 0; bt < batch; bt++) {
             for (uint32_t pg = n_groups; pg < pad_groups; pg++) {
-                if (need_q4) { g_xb_sc[bt][pg] = 0; g_xb_sum[bt][pg] = 0; }
-                if (need_q3q2) {
+                if (need_q4a) { g_xb_sc[bt][pg] = 0; g_xb_sum[bt][pg] = 0; }
+                if (need_q3a) {
                     g_xb_q3_sc[bt][pg] = 0;
-                    if (need_q3) g_xb_q3_sum_x7[bt][pg] = 0;
+                    if (need_q3 || need_q3_st) g_xb_q3_sum_x7[bt][pg] = 0;
                     if (need_q2g32) g_xb_q2_sum_x3[bt][pg] = 0;
                 }
                 if (need_q2g64) { g_xb_q2g64_sc[bt][pg] = 0; }

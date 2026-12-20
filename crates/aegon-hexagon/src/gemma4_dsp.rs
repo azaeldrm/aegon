@@ -29,8 +29,9 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::{
-    MAT_DTYPE_Q3_G32, alloc_dsp_mat, copy_dsp_mat, mat_dtype_at, merge_group_had, pack_had_log2,
-    pack_mat_dtype,
+    MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hvx_stripe_enabled,
+    mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2, pack_mat_dtype,
+    pack_mat_striped, should_stripe_mat,
 };
 
 const MAX_SLAB_LAYERS: usize = 16;
@@ -135,12 +136,14 @@ pub struct Gemma4HexagonModel {
     lm_head_sc_off: u32,
     lm_head_hi_off: u32,
     lm_head_is_q3: bool,
+    pub(crate) lm_head_striped: bool,
     ple_mp_ptr: *mut u8,
     ple_mp_size: usize,
     ple_mp_dsp_va: u64,
     ple_mp_sc_off: u32,
     ple_mp_hi_off: u32,
     ple_mp_is_q3: bool,
+    ple_mp_striped: bool,
     meta_ptr: *mut u8,
     meta_size: usize,
     meta_dsp_va: u64,
@@ -1175,6 +1178,9 @@ impl Gemma4HexagonModel {
                 return Err(e);
             }
         };
+        let stripe_on = hvx_stripe_enabled(init_out[1]);
+        let mut stripe_rearrange_dur = std::time::Duration::ZERO;
+        let mut stripe_mat_count = 0usize;
 
         // Compute KV cache byte layout for all non-shared producer layers (0..first_kv_shared_layer)
         let first_shared = cfg.first_kv_shared_layer();
@@ -1240,6 +1246,7 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim, cfg.hidden_size)?;
                 if q_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 0; }
                 pack_mat_dtype(&mut mat_dtypes, 0, q_dt);
+                pack_mat_striped(&mut mat_dtypes, 0, stripe_on && should_stripe_mat(q_dt, q_dim, cfg.hidden_size));
                 let mut qkv_had = q_had;
 
                 let (k_qs_off, k_hi_off, k_sc_off, v_qs_off, v_hi_off, v_sc_off) = if !shared {
@@ -1248,6 +1255,7 @@ impl Gemma4HexagonModel {
                         alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
                     if k_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 1; }
                     pack_mat_dtype(&mut mat_dtypes, 1, k_dt);
+                    pack_mat_striped(&mut mat_dtypes, 1, stripe_on && should_stripe_mat(k_dt, kv_dim, cfg.hidden_size));
                     qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &k_name, k_had)?;
 
                     let v_name = format!("{p}.v");
@@ -1255,6 +1263,7 @@ impl Gemma4HexagonModel {
                         alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
                     if v_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 2; }
                     pack_mat_dtype(&mut mat_dtypes, 2, v_dt);
+                    pack_mat_striped(&mut mat_dtypes, 2, stripe_on && should_stripe_mat(v_dt, kv_dim, cfg.hidden_size));
                     qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &v_name, v_had)?;
                     (ko, kh, ks, vo, vh, vs)
                 } else {
@@ -1266,6 +1275,7 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
                 if o_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 3; }
                 pack_mat_dtype(&mut mat_dtypes, 3, o_dt);
+                pack_mat_striped(&mut mat_dtypes, 3, stripe_on && should_stripe_mat(o_dt, cfg.hidden_size, q_dim));
                 pack_had_log2(&mut had_log2_pack, 1, o_had);
 
                 let layer_inter = cfg.layer_intermediate_size(l);
@@ -1274,12 +1284,14 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &gate_name, layer_inter, cfg.hidden_size)?;
                 if gate_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 4; }
                 pack_mat_dtype(&mut mat_dtypes, 4, gate_dt);
+                pack_mat_striped(&mut mat_dtypes, 4, stripe_on && should_stripe_mat(gate_dt, layer_inter, cfg.hidden_size));
 
                 let up_name = format!("{p}.up");
                 let (up_qs_off, up_hi_off, up_sc_off, up_dt, up_had) =
                     alloc_dsp_mat(&weights, &mut cursor, &up_name, layer_inter, cfg.hidden_size)?;
                 if up_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 5; }
                 pack_mat_dtype(&mut mat_dtypes, 5, up_dt);
+                pack_mat_striped(&mut mat_dtypes, 5, stripe_on && should_stripe_mat(up_dt, layer_inter, cfg.hidden_size));
                 let gu_had = merge_group_had(&format!("{p}.gu"), &gate_name, gate_had, &up_name, up_had)?;
                 pack_had_log2(&mut had_log2_pack, 2, gu_had);
 
@@ -1287,6 +1299,7 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
                 if down_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 6; }
                 pack_mat_dtype(&mut mat_dtypes, 6, down_dt);
+                pack_mat_striped(&mut mat_dtypes, 6, stripe_on && should_stripe_mat(down_dt, cfg.hidden_size, layer_inter));
                 pack_had_log2(&mut had_log2_pack, 3, down_had);
 
                 let (ple_gate_qs_off, ple_gate_hi_off, ple_gate_sc_off, ple_proj_qs_off, ple_proj_hi_off, ple_proj_sc_off) =
@@ -1300,6 +1313,7 @@ impl Gemma4HexagonModel {
                         )?;
                         if pg_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 7; }
                         pack_mat_dtype(&mut mat_dtypes, 7, pg_dt);
+                        pack_mat_striped(&mut mat_dtypes, 7, stripe_on && should_stripe_mat(pg_dt, cfg.hidden_size_per_layer_input, cfg.hidden_size));
                         pack_had_log2(&mut had_log2_pack, 4, pg_had);
 
                         let (ppo, pph, pps, pp_dt, pp_had) = alloc_dsp_mat(
@@ -1311,6 +1325,7 @@ impl Gemma4HexagonModel {
                         )?;
                         if pp_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 8; }
                         pack_mat_dtype(&mut mat_dtypes, 8, pp_dt);
+                        pack_mat_striped(&mut mat_dtypes, 8, stripe_on && should_stripe_mat(pp_dt, cfg.hidden_size, cfg.hidden_size_per_layer_input));
                         pack_had_log2(&mut had_log2_pack, 5, pp_had);
                         (pgo, pgh, pgs, ppo, pph, pps)
                     } else {
@@ -1386,26 +1401,37 @@ impl Gemma4HexagonModel {
                 let p = format!("l{l}");
                 let d = &descs[li];
                 let md = d.mat_dtypes;
+                let layer_inter = cfg.layer_intermediate_size(l);
+                let mut copy_slot = |buf: &mut [u8], name: &str, off: u32, slot: u32, rows: usize, cols: usize| -> Result<(), String> {
+                    let st = mat_is_striped(md, slot);
+                    let dt = mat_dtype_at(md, slot);
+                    let dur = copy_dsp_mat_striped(&weights, buf, name, off, dt, rows, cols, st)?;
+                    if st {
+                        stripe_rearrange_dur += dur;
+                        stripe_mat_count += 1;
+                    }
+                    Ok(())
+                };
                 copy_norm(slab_slice, &format!("{p}.in_norm"), d.in_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.post_attn_norm"), d.post_attn_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.pre_ffn_norm"), d.pre_ffn_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.post_ffn_norm"), d.post_ffn_norm_off)?;
                 if cfg.hidden_size_per_layer_input > 0 {
                     copy_norm(slab_slice, &format!("{p}.post_ple_norm"), d.post_ple_norm_off)?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ple_gate"), d.ple_gate_qs_off, mat_dtype_at(md, 7))?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ple_proj"), d.ple_proj_qs_off, mat_dtype_at(md, 8))?;
+                    copy_slot(slab_slice, &format!("{p}.ple_gate"), d.ple_gate_qs_off, 7, cfg.hidden_size_per_layer_input, cfg.hidden_size)?;
+                    copy_slot(slab_slice, &format!("{p}.ple_proj"), d.ple_proj_qs_off, 8, cfg.hidden_size, cfg.hidden_size_per_layer_input)?;
                 }
                 copy_norm(slab_slice, &format!("{p}.q_norm"), d.q_norm_off)?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.q"), d.q_qs_off, mat_dtype_at(md, 0))?;
+                copy_slot(slab_slice, &format!("{p}.q"), d.q_qs_off, 0, d.q_dim as usize, cfg.hidden_size)?;
                 if d.is_kv_shared == 0 {
                     copy_norm(slab_slice, &format!("{p}.k_norm"), d.k_norm_off)?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.k"), d.k_qs_off, mat_dtype_at(md, 1))?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.v"), d.v_qs_off, mat_dtype_at(md, 2))?;
+                    copy_slot(slab_slice, &format!("{p}.k"), d.k_qs_off, 1, d.kv_dim as usize, cfg.hidden_size)?;
+                    copy_slot(slab_slice, &format!("{p}.v"), d.v_qs_off, 2, d.kv_dim as usize, cfg.hidden_size)?;
                 }
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.o"), d.o_qs_off, mat_dtype_at(md, 3))?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.gate"), d.gate_qs_off, mat_dtype_at(md, 4))?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.up"), d.up_qs_off, mat_dtype_at(md, 5))?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.down"), d.down_qs_off, mat_dtype_at(md, 6))?;
+                copy_slot(slab_slice, &format!("{p}.o"), d.o_qs_off, 3, cfg.hidden_size, d.q_dim as usize)?;
+                copy_slot(slab_slice, &format!("{p}.gate"), d.gate_qs_off, 4, layer_inter, cfg.hidden_size)?;
+                copy_slot(slab_slice, &format!("{p}.up"), d.up_qs_off, 5, layer_inter, cfg.hidden_size)?;
+                copy_slot(slab_slice, &format!("{p}.down"), d.down_qs_off, 6, cfg.hidden_size, layer_inter)?;
             }
 
             // Flush CPU writes once into DDR and statically map slab into DSP VA space (0 per-token cache flush!)
@@ -1452,8 +1478,11 @@ impl Gemma4HexagonModel {
         let mut lm_head_ptr = std::ptr::null_mut();
         let mut lm_head_size = 0usize;
         let mut lm_head_dsp_va = 0u64;
+        let mut lm_head_striped = false;
         let lm_head_is_q3 =
             cfg.hidden_size >= 512 && cfg.hidden_size % 512 == 0 && weights.is_q3_g32("embed");
+        let lm_head_dt = if lm_head_is_q3 { MAT_DTYPE_Q3_G32 } else { MAT_DTYPE_Q4_G32 };
+        let want_lm_head_stripe = stripe_on && should_stripe_mat(lm_head_dt, cfg.vocab_size, cfg.hidden_size);
         let (lm_head_hi_off, lm_head_sc_off) = if lm_head_is_q3 {
             (
                 q3_g32_hi1_offset(cfg.vocab_size, cfg.hidden_size) as u32,
@@ -1482,6 +1511,16 @@ impl Gemma4HexagonModel {
                         weights.write_matrix_as_q4_soa("embed", slice).is_ok()
                     };
                     if ok {
+                        if want_lm_head_stripe {
+                            let t0 = std::time::Instant::now();
+                            if lm_head_is_q3 {
+                                crate::q3_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
+                            } else {
+                                crate::q4_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
+                            }
+                            stripe_rearrange_dur += t0.elapsed();
+                            stripe_mat_count += 1;
+                        }
                         if let Ok(fd) = rpc.to_fd(ptr) {
                             let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
@@ -1490,6 +1529,7 @@ impl Gemma4HexagonModel {
                                     lm_head_ptr = ptr;
                                     lm_head_size = alloc_sz;
                                     lm_head_dsp_va = rva;
+                                    lm_head_striped = want_lm_head_stripe;
                                 } else if rva != 0 {
                                     rpc.unmap_static(rva, alloc_sz);
                                     rpc.free_rpcmem(ptr);
@@ -1513,11 +1553,15 @@ impl Gemma4HexagonModel {
         let mut ple_mp_ptr = std::ptr::null_mut();
         let mut ple_mp_size = 0usize;
         let mut ple_mp_dsp_va = 0u64;
+        let mut ple_mp_striped = false;
         let ple_total_rows = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
         let ple_mp_is_q3 = ple_total_rows > 0
             && cfg.hidden_size >= 512
             && cfg.hidden_size % 512 == 0
             && weights.is_q3_g32("ple_model_proj");
+        let ple_mp_dt = if ple_mp_is_q3 { MAT_DTYPE_Q3_G32 } else { MAT_DTYPE_Q4_G32 };
+        let want_ple_mp_stripe =
+            ple_total_rows > 0 && stripe_on && should_stripe_mat(ple_mp_dt, ple_total_rows, cfg.hidden_size);
         let (ple_mp_hi_off, ple_mp_sc_off) = if ple_total_rows > 0 {
             if ple_mp_is_q3 {
                 (
@@ -1550,6 +1594,16 @@ impl Gemma4HexagonModel {
                         weights.write_matrix_as_q4_soa("ple_model_proj", slice).is_ok()
                     };
                     if ok {
+                        if want_ple_mp_stripe {
+                            let t0 = std::time::Instant::now();
+                            if ple_mp_is_q3 {
+                                crate::q3_stripe_rearrange_in_place(slice, ple_total_rows, cfg.hidden_size);
+                            } else {
+                                crate::q4_stripe_rearrange_in_place(slice, ple_total_rows, cfg.hidden_size);
+                            }
+                            stripe_rearrange_dur += t0.elapsed();
+                            stripe_mat_count += 1;
+                        }
                         if let Ok(fd) = rpc.to_fd(ptr) {
                             let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
@@ -1558,6 +1612,7 @@ impl Gemma4HexagonModel {
                                     ple_mp_ptr = ptr;
                                     ple_mp_size = alloc_sz;
                                     ple_mp_dsp_va = rva;
+                                    ple_mp_striped = want_ple_mp_stripe;
                                 } else {
                                     if rva != 0 {
                                         rpc.unmap_static(rva, alloc_sz);
@@ -1575,6 +1630,12 @@ impl Gemma4HexagonModel {
                     }
                 }
             }
+        }
+        if crate::dense_profile_enabled() {
+            eprintln!(
+                "[gemma4-hex] stripe_on={stripe_on} striped_mats={stripe_mat_count} lm_head_striped={lm_head_striped} ple_mp_striped={ple_mp_striped} rearrange_ms={:.2}",
+                stripe_rearrange_dur.as_secs_f64() * 1e3
+            );
         }
 
         let final_norm = weights.read_f32_vec("final_norm")?;
@@ -1683,12 +1744,14 @@ impl Gemma4HexagonModel {
             lm_head_sc_off,
             lm_head_hi_off,
             lm_head_is_q3,
+            lm_head_striped,
             ple_mp_ptr,
             ple_mp_size,
             ple_mp_dsp_va,
             ple_mp_sc_off,
             ple_mp_hi_off,
             ple_mp_is_q3,
+            ple_mp_striped,
             meta_ptr,
             meta_size,
             meta_dsp_va,
@@ -1705,10 +1768,17 @@ impl Gemma4HexagonModel {
         })
     }
 
+    /// Whether the statically mapped DSP `lm_head` uses the word-striped layout.
+    #[inline]
+    pub fn lm_head_striped(&self) -> bool {
+        self.lm_head_striped
+    }
+
     fn invoke_dsp_mat(
         &self,
         dsp_va: u64,
         is_q3: bool,
+        striped: bool,
         hi_off: u32,
         sc_off: u32,
         rows: usize,
@@ -1719,6 +1789,7 @@ impl Gemma4HexagonModel {
     ) -> Result<u64, String> {
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
+        let stripe_flag = if striped { crate::AEGON_GEMV_FLAG_STRIPE } else { 0u32 };
         if is_q3 {
             let params = [
                 rows as u32,
@@ -1728,6 +1799,9 @@ impl Gemma4HexagonModel {
                 batch as u32,
                 1u32,
                 dsp_va as u32,
+                u32::MAX,
+                0u32,
+                stripe_flag,
             ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
@@ -1739,7 +1813,16 @@ impl Gemma4HexagonModel {
             self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)?;
             Ok(stats[1])
         } else if batch == 1 {
-            let params = [rows as u32, cols as u32, sc_off, 1u32, dsp_va as u32];
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                1u32,
+                dsp_va as u32,
+                u32::MAX,
+                0u32,
+                stripe_flag,
+            ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
                 RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: cols * 4 } },
@@ -1750,7 +1833,16 @@ impl Gemma4HexagonModel {
             self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)?;
             Ok(stats[1])
         } else {
-            let params = [rows as u32, cols as u32, sc_off, batch as u32, dsp_va as u32, 0u32];
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                batch as u32,
+                dsp_va as u32,
+                0u32,
+                0u32,
+                stripe_flag,
+            ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
                 RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: batch * cols * 4 } },
@@ -1766,6 +1858,7 @@ impl Gemma4HexagonModel {
     fn invoke_dsp_mat_top2(
         &self,
         dsp_va: u64,
+        striped: bool,
         sc_off: u32,
         rows: usize,
         cols: usize,
@@ -1776,6 +1869,8 @@ impl Gemma4HexagonModel {
         debug_assert!(batch >= 1 && batch <= 4 && out_top2.len() >= batch);
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
+        let flags = crate::AEGON_GEMV_FLAG_TOP2
+            | if striped { crate::AEGON_GEMV_FLAG_STRIPE } else { 0u32 };
         if batch == 1 {
             let params = [
                 rows as u32,
@@ -1785,7 +1880,7 @@ impl Gemma4HexagonModel {
                 dsp_va as u32,
                 u32::MAX,
                 0u32,
-                crate::AEGON_GEMV_FLAG_TOP2,
+                flags,
             ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
@@ -1805,7 +1900,7 @@ impl Gemma4HexagonModel {
                 dsp_va as u32,
                 0u32,
                 0u32,
-                crate::AEGON_GEMV_FLAG_TOP2,
+                flags,
             ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
@@ -2260,7 +2355,8 @@ impl Gemma4HexagonSession {
             ple_mp_sc_off: model.ple_mp_sc_off,
             lm_head_dsp_va: model.lm_head_dsp_va as u32,
             lm_head_sc_off: model.lm_head_sc_off,
-            reserved: 0,
+            flags: (if model.lm_head_striped { crate::DENSE_STEP_FLAG_LM_HEAD_STRIPED } else { 0 })
+                | (if model.ple_mp_striped { crate::DENSE_STEP_FLAG_PLE_MP_STRIPED } else { 0 }),
         };
         let mut stats = [0u64; 16];
         let mut args = [
@@ -2314,6 +2410,7 @@ impl Gemma4HexagonSession {
                     model.invoke_dsp_mat(
                         model.lm_head_dsp_va,
                         model.lm_head_is_q3,
+                        model.lm_head_striped,
                         model.lm_head_hi_off,
                         model.lm_head_sc_off,
                         vocab,
@@ -2430,6 +2527,7 @@ impl Gemma4HexagonSession {
                 ple_dsp_ticks = model.invoke_dsp_mat(
                     model.ple_mp_dsp_va,
                     model.ple_mp_is_q3,
+                    model.ple_mp_striped,
                     model.ple_mp_hi_off,
                     model.ple_mp_sc_off,
                     ple_total,
@@ -2576,6 +2674,7 @@ impl Gemma4HexagonSession {
         if use_top2 {
             lm_dsp_ticks = model.invoke_dsp_mat_top2(
                 model.lm_head_dsp_va,
+                model.lm_head_striped,
                 model.lm_head_sc_off,
                 vocab,
                 hs,
@@ -2587,6 +2686,7 @@ impl Gemma4HexagonSession {
             lm_dsp_ticks = model.invoke_dsp_mat(
                 model.lm_head_dsp_va,
                 model.lm_head_is_q3,
+                model.lm_head_striped,
                 model.lm_head_hi_off,
                 model.lm_head_sc_off,
                 vocab,
@@ -2702,6 +2802,7 @@ impl Gemma4HexagonSession {
                         model.invoke_dsp_mat(
                             model.lm_head_dsp_va,
                             model.lm_head_is_q3,
+                            model.lm_head_striped,
                             model.lm_head_hi_off,
                             model.lm_head_sc_off,
                             vocab,
@@ -2843,6 +2944,7 @@ impl Gemma4HexagonSession {
                     model.invoke_dsp_mat(
                         model.ple_mp_dsp_va,
                         model.ple_mp_is_q3,
+                        model.ple_mp_striped,
                         model.ple_mp_hi_off,
                         model.ple_mp_sc_off,
                         ple_total,
@@ -3019,6 +3121,7 @@ impl Gemma4HexagonSession {
                     model.invoke_dsp_mat(
                         model.lm_head_dsp_va,
                         model.lm_head_is_q3,
+                        model.lm_head_striped,
                         model.lm_head_hi_off,
                         model.lm_head_sc_off,
                         cfg.vocab_size,
@@ -3137,6 +3240,7 @@ impl Gemma4HexagonSession {
                 ple_dsp_ticks = model.invoke_dsp_mat(
                     model.ple_mp_dsp_va,
                     model.ple_mp_is_q3,
+                    model.ple_mp_striped,
                     model.ple_mp_hi_off,
                     model.ple_mp_sc_off,
                     ple_total,
@@ -3297,6 +3401,7 @@ impl Gemma4HexagonSession {
                 let mut t2 = [crate::DspTop2::default(); 1];
                 lm_dsp_ticks = model.invoke_dsp_mat_top2(
                     model.lm_head_dsp_va,
+                    model.lm_head_striped,
                     model.lm_head_sc_off,
                     cfg.vocab_size,
                     hs,
@@ -3313,6 +3418,7 @@ impl Gemma4HexagonSession {
                         model.invoke_dsp_mat(
                             model.lm_head_dsp_va,
                             model.lm_head_is_q3,
+                            model.lm_head_striped,
                             model.lm_head_hi_off,
                             model.lm_head_sc_off,
                             cfg.vocab_size,
@@ -3329,6 +3435,7 @@ impl Gemma4HexagonSession {
                 lm_dsp_ticks = model.invoke_dsp_mat(
                     model.lm_head_dsp_va,
                     model.lm_head_is_q3,
+                    model.lm_head_striped,
                     model.lm_head_hi_off,
                     model.lm_head_sc_off,
                     cfg.vocab_size,

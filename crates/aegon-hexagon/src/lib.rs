@@ -27,8 +27,13 @@ pub(crate) const DENSE_LOGITS_HASH_INIT: u64 = 0xcbf2_9ce4_8422_2325;
 const DENSE_LOGITS_HASH_PRIME: u64 = 0x100_0000_01b3;
 
 pub(crate) const AEGON_GEMV_FLAG_TOP2: u32 = 1;
+pub(crate) const AEGON_GEMV_FLAG_STRIPE: u32 = 2;
 pub(crate) const DENSE_ARCH_GEMMA4: u32 = 0;
 pub(crate) const DENSE_ARCH_QWEN35: u32 = 1;
+pub(crate) const DENSE_STEP_FLAG_LM_HEAD_STRIPED: u32 = 1;
+pub(crate) const DENSE_STEP_FLAG_PLE_MP_STRIPED: u32 = 2;
+pub(crate) const VTCM_STRIPE_END_BYTES: u64 = 3840 * 1024 + 32 * 16512;
+pub(crate) const MAT_STRIPE_BIT_BASE: u32 = 20;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,7 +74,7 @@ pub(crate) struct DenseStepDesc {
     pub ple_mp_sc_off: u32,
     pub lm_head_dsp_va: u32,
     pub lm_head_sc_off: u32,
-    pub reserved: u32,
+    pub flags: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<DenseStepDesc>() == 96);
@@ -88,6 +93,33 @@ pub(crate) fn hex_onecall_enabled() -> bool {
         .ok()
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn hvx_stripe_enabled(vtcm_bytes: u64) -> bool {
+    if vtcm_bytes < VTCM_STRIPE_END_BYTES {
+        return false;
+    }
+    std::env::var("AEGON_HVX_NO_STRIPE")
+        .ok()
+        .map(|v| v == "0" || v.eq_ignore_ascii_case("false") || v.is_empty())
+        .unwrap_or(true)
+}
+
+/// Returns whether a weight matrix of `(dtype, rows, cols)` should be rearranged into the
+/// word-striped HVX layout in its rpcmem copy.
+#[inline]
+pub(crate) fn should_stripe_mat(dtype: u32, rows: usize, cols: usize) -> bool {
+    if rows < 1536 {
+        return false;
+    }
+    match dtype {
+        MAT_DTYPE_Q4_G32 => {
+            matches!(cols, 1536 | 2048 | 2560) || (cols >= 4096 && cols % 1024 == 0)
+        }
+        MAT_DTYPE_Q3_G32 => matches!(cols, 1536 | 2048 | 2560),
+        _ => false,
+    }
 }
 
 /// Sequential IEEE-754 `f32` RMSNorm (`1.0 / sqrt(ss / n + eps)`) matching the DSP skeleton's
@@ -215,13 +247,29 @@ pub(crate) fn elapsed_ms(t: Option<std::time::Instant>) -> f64 {
 
 #[inline]
 pub(crate) fn pack_mat_dtype(mask: &mut u32, slot: u32, dtype: u32) {
-    debug_assert!(dtype <= 3 && slot < 16);
+    debug_assert!(dtype <= 3 && slot < 10);
     *mask = (*mask & !(3u32 << (slot * 2))) | ((dtype & 3u32) << (slot * 2));
 }
 
 #[inline]
 pub(crate) fn mat_dtype_at(mask: u32, slot: u32) -> u32 {
     (mask >> (slot * 2)) & 3u32
+}
+
+#[inline]
+pub(crate) fn pack_mat_striped(mask: &mut u32, slot: u32, striped: bool) {
+    debug_assert!(slot < 9);
+    let bit = 1u32 << (MAT_STRIPE_BIT_BASE + slot);
+    if striped {
+        *mask |= bit;
+    } else {
+        *mask &= !bit;
+    }
+}
+
+#[inline]
+pub(crate) fn mat_is_striped(mask: u32, slot: u32) -> bool {
+    ((mask >> (MAT_STRIPE_BIT_BASE + slot)) & 1u32) != 0
 }
 
 #[inline]
@@ -313,6 +361,112 @@ pub(crate) fn alloc_dsp_mat(
     Ok((off, hi, sc, dtype, had_log2))
 }
 
+/// Rearrange a Q4_G32 SoA weight matrix in-place inside its rpcmem copy into the 4-way
+/// word-striped layout expected by the striped HVX Q4 kernels (scales remain untouched).
+pub fn q4_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
+    debug_assert!(cols >= 256 && cols % 256 == 0);
+    let q_stride = cols / 2;
+    let n_hvx = cols / 256;
+    let n_blk32 = n_hvx / 4;
+    let mut tmp = [0u32; 128];
+
+    for r in 0..rows {
+        let row_base = r * q_stride;
+        let mut off = 0usize;
+        for _ in 0..n_blk32 {
+            let blk = &mut mat[row_base + off..row_base + off + 512];
+            for g in 0..32 {
+                for w in 0..4 {
+                    let bi = (g * 4 + w) * 4;
+                    tmp[w * 32 + g] =
+                        u32::from_le_bytes([blk[bi], blk[bi + 1], blk[bi + 2], blk[bi + 3]]);
+                }
+            }
+            for i in 0..128 {
+                blk[i * 4..i * 4 + 4].copy_from_slice(&tmp[i].to_le_bytes());
+            }
+            off += 512;
+        }
+        if (n_hvx & 2) != 0 {
+            let blk = &mut mat[row_base + off..row_base + off + 256];
+            for g in 0..16 {
+                for w in 0..4 {
+                    let bi = (g * 4 + w) * 4;
+                    tmp[w * 16 + g] =
+                        u32::from_le_bytes([blk[bi], blk[bi + 1], blk[bi + 2], blk[bi + 3]]);
+                }
+            }
+            for i in 0..64 {
+                blk[i * 4..i * 4 + 4].copy_from_slice(&tmp[i].to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Rearrange a Q3_G32 SoA weight matrix (`lo2` and `hi1` planes) in-place inside its rpcmem copy
+/// into the 2-way word-striped layout expected by the striped HVX Q3 kernels (scales unchanged).
+pub fn q3_stripe_rearrange_in_place(mat: &mut [u8], rows: usize, cols: usize) {
+    debug_assert!(cols >= 512 && cols % 512 == 0);
+    let lo_stride = cols / 4;
+    let hi_stride = cols / 8;
+    let hi1_off = q3_g32_hi1_offset(rows, cols);
+    let n_g16 = cols / 512;
+    let n_blk32 = n_g16 / 2;
+    let mut tmp_lo = [0u32; 64];
+    let mut tmp_hi = [0u16; 64];
+
+    for r in 0..rows {
+        let lo_base = r * lo_stride;
+        let hi_base = hi1_off + r * hi_stride;
+        for b in 0..n_blk32 {
+            let bl = &mut mat[lo_base + b * 256..lo_base + (b + 1) * 256];
+            for g in 0..32 {
+                for w in 0..2 {
+                    let li = (g * 2 + w) * 4;
+                    tmp_lo[w * 32 + g] =
+                        u32::from_le_bytes([bl[li], bl[li + 1], bl[li + 2], bl[li + 3]]);
+                }
+            }
+            for i in 0..64 {
+                bl[i * 4..i * 4 + 4].copy_from_slice(&tmp_lo[i].to_le_bytes());
+            }
+            let bh = &mut mat[hi_base + b * 128..hi_base + (b + 1) * 128];
+            for g in 0..32 {
+                for w in 0..2 {
+                    let hi = (g * 2 + w) * 2;
+                    tmp_hi[w * 32 + g] = u16::from_le_bytes([bh[hi], bh[hi + 1]]);
+                }
+            }
+            for i in 0..64 {
+                bh[i * 2..i * 2 + 2].copy_from_slice(&tmp_hi[i].to_le_bytes());
+            }
+        }
+        if (n_g16 & 1) != 0 {
+            let bl = &mut mat[lo_base + n_blk32 * 256..lo_base + n_blk32 * 256 + 128];
+            for g in 0..16 {
+                for w in 0..2 {
+                    let li = (g * 2 + w) * 4;
+                    tmp_lo[w * 16 + g] =
+                        u32::from_le_bytes([bl[li], bl[li + 1], bl[li + 2], bl[li + 3]]);
+                }
+            }
+            for i in 0..32 {
+                bl[i * 4..i * 4 + 4].copy_from_slice(&tmp_lo[i].to_le_bytes());
+            }
+            let bh = &mut mat[hi_base + n_blk32 * 128..hi_base + n_blk32 * 128 + 64];
+            for g in 0..16 {
+                for w in 0..2 {
+                    let hi = (g * 2 + w) * 2;
+                    tmp_hi[w * 16 + g] = u16::from_le_bytes([bh[hi], bh[hi + 1]]);
+                }
+            }
+            for i in 0..32 {
+                bh[i * 2..i * 2 + 2].copy_from_slice(&tmp_hi[i].to_le_bytes());
+            }
+        }
+    }
+}
+
 /// Copy / repack a quantized weight matrix into its reserved rpcmem slab slot.
 pub(crate) fn copy_dsp_mat(
     weights: &WeightSource,
@@ -340,6 +494,53 @@ pub(crate) fn copy_dsp_mat(
         }
     }
     Ok(())
+}
+
+/// Copy a quantized weight matrix into its rpcmem slot and optionally rearrange it in-place
+/// (never mutating the underlying model file mmap). Returns the elapsed rearrangement time.
+pub(crate) fn copy_dsp_mat_striped(
+    weights: &WeightSource,
+    buf: &mut [u8],
+    name: &str,
+    off: u32,
+    dtype: u32,
+    rows: usize,
+    cols: usize,
+    striped: bool,
+) -> Result<std::time::Duration, String> {
+    let sz = match dtype {
+        MAT_DTYPE_Q2_G64 => {
+            let sz = weights.q2_g64_soa_size_bytes(name)?;
+            weights.write_matrix_as_q2_g64_soa(name, &mut buf[off as usize..off as usize + sz])?;
+            sz
+        }
+        MAT_DTYPE_Q2_G32 => {
+            let sz = weights.q2_g32_soa_size_bytes(name)?;
+            weights.write_matrix_as_q2_g32_soa(name, &mut buf[off as usize..off as usize + sz])?;
+            sz
+        }
+        MAT_DTYPE_Q3_G32 => {
+            let sz = weights.q3_soa_size_bytes(name)?;
+            weights.write_matrix_as_q3_soa(name, &mut buf[off as usize..off as usize + sz])?;
+            sz
+        }
+        _ => {
+            let sz = weights.q4_soa_size_bytes(name)?;
+            weights.write_matrix_as_q4_soa(name, &mut buf[off as usize..off as usize + sz])?;
+            sz
+        }
+    };
+    if !striped {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let t0 = std::time::Instant::now();
+    let dst = &mut buf[off as usize..off as usize + sz];
+    match dtype {
+        MAT_DTYPE_Q4_G32 => q4_stripe_rearrange_in_place(dst, rows, cols),
+        MAT_DTYPE_Q3_G32 => q3_stripe_rearrange_in_place(dst, rows, cols),
+        _ => {}
+    }
+    Ok(t0.elapsed())
 }
 
 #[cfg(test)]
@@ -1137,6 +1338,41 @@ mod tests {
         assert_eq!(mat_dtype_at(md, 2), MAT_DTYPE_Q2_G32);
         assert_eq!(mat_dtype_at(md, 3), MAT_DTYPE_Q2_G64);
 
+        pack_mat_striped(&mut md, 0, true);
+        pack_mat_striped(&mut md, 4, true);
+        pack_mat_striped(&mut md, 8, true);
+        assert!(mat_is_striped(md, 0));
+        assert!(!mat_is_striped(md, 1));
+        assert!(mat_is_striped(md, 4));
+        assert!(mat_is_striped(md, 8));
+        assert_eq!(mat_dtype_at(md, 0), MAT_DTYPE_Q4_G32);
+        assert_eq!(mat_dtype_at(md, 3), MAT_DTYPE_Q2_G64);
+        pack_mat_striped(&mut md, 4, false);
+        assert!(!mat_is_striped(md, 4));
+
+        // Striping eligibility matrix
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2048, 1536));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 6144, 2048));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 10240, 2560));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 1536, 6144));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2048, 4096));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 9216));
+        assert!(should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 10240));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 1024, 2048)); // rows < 1536
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 256, 2560));  // PLE gate
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 2560, 256));  // PLE proj
+        assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 2048, 1536));
+        assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 6144, 2048));
+        assert!(should_stripe_mat(MAT_DTYPE_Q3_G32, 10240, 2560));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2560, 4096)); // Q3 cols >= 4096 stays plain
+        assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2560, 10240));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q2_G32, 6144, 2048));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q2_G64, 6144, 2048));
+
+        // VTCM guard below VTCM_STRIPE_END_BYTES disables striping regardless of env
+        assert!(!hvx_stripe_enabled(VTCM_STRIPE_END_BYTES - 1));
+        assert!(!hvx_stripe_enabled(4 * 1024 * 1024));
+
         let mut hp = 0u32;
         pack_had_log2(&mut hp, 0, 6);
         pack_had_log2(&mut hp, 3, 7);
@@ -1150,5 +1386,35 @@ mod tests {
         assert!(validate_had_log2("bad_cols", 7, 64).is_err());
         assert_eq!(merge_group_had("g", "a", 6, "b", 6).unwrap(), 6);
         assert!(merge_group_had("g", "a", 6, "b", 7).is_err());
+    }
+
+    #[test]
+    fn hvx_host_q4_stripe_kernels_match_legacy_bit_exact() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q4-stripe")
+            .output()
+            .expect("run hvx_host_verify --self-test-q4-stripe");
+        assert!(
+            out.status.success(),
+            "Q4 stripe self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PASS: q4_stripe_hvx self-test"));
+    }
+
+    #[test]
+    fn hvx_host_q3_stripe_kernels_match_legacy_bit_exact() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q3-stripe")
+            .output()
+            .expect("run hvx_host_verify --self-test-q3-stripe");
+        assert!(
+            out.status.success(),
+            "Q3 stripe self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PASS: q3_stripe_hvx self-test"));
     }
 }
