@@ -3400,6 +3400,7 @@ fn parse_hf_gqa_dense_config(
         qk_norm: false,
         gated_attention: false,
         attention_scale,
+        moe: None,
     };
     Ok((cfg, bos_id))
 }

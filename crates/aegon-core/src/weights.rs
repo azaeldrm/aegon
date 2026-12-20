@@ -1440,6 +1440,7 @@ fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
         qk_norm: true,
         gated_attention: true,
         attention_scale: Qwen35Config::default_attention_scale(head_dim),
+        moe: None,
     })
 }
 

@@ -199,6 +199,24 @@ impl Qwen4MoeConfig {
     }
 }
 
+/// Mixture-of-experts FFN: sigmoid router, top-k choice on `score + bias`, normalized weights,
+/// SwiGLU experts and an optional always-on shared expert.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoeFfnConfig {
+    pub num_experts: usize,
+    /// Experts run per token.
+    pub top_k: usize,
+    pub expert_intermediate: usize,
+    /// Intermediate size of the shared expert; 0 when the model has none.
+    pub shared_intermediate: usize,
+    /// Layers before this one keep the dense `intermediate_size` FFN.
+    pub first_moe_layer: usize,
+    /// Multiplier on the normalized expert weights.
+    pub routed_scaling: f32,
+    /// Added to the sum of the chosen scores before dividing.
+    pub norm_eps: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Qwen35Config {
     pub vocab_size: usize,
@@ -227,9 +245,16 @@ pub struct Qwen35Config {
     pub gated_attention: bool,
     /// Factor applied to `q . k` before softmax (`1 / sqrt(head_dim)` unless the model overrides it).
     pub attention_scale: f32,
+    /// Experts replace the dense FFN from `first_moe_layer` on.
+    pub moe: Option<MoeFfnConfig>,
 }
 
 impl Qwen35Config {
+    #[inline]
+    pub fn is_moe_layer(&self, layer: usize) -> bool {
+        self.moe.as_ref().is_some_and(|m| layer >= m.first_moe_layer)
+    }
+
     /// Row count of `attn_q.weight`: doubled when the sigmoid output gate is packed with Q.
     #[inline]
     pub fn attn_q_rows(&self) -> usize {
@@ -280,6 +305,16 @@ impl Qwen35Config {
         }
         if self.attention_scale != Self::default_attention_scale(self.head_dim) {
             attn.push_str(&format!(",\"attention_scale\":{}", self.attention_scale));
+        }
+        if let Some(m) = &self.moe {
+            attn.push_str(&format!(
+                concat!(
+                    ",\"moe\":{{\"num_experts\":{},\"top_k\":{},\"expert_intermediate\":{},",
+                    "\"shared_intermediate\":{},\"first_moe_layer\":{},\"routed_scaling\":{},\"norm_eps\":{}}}"
+                ),
+                m.num_experts, m.top_k, m.expert_intermediate,
+                m.shared_intermediate, m.first_moe_layer, m.routed_scaling, m.norm_eps
+            ));
         }
         format!(
             concat!(
@@ -336,6 +371,30 @@ impl Qwen35Config {
         };
         let rotary_dim = get_u("rotary_dim", 64);
         let head_dim = get_u("head_dim", 256);
+        let moe = match root.get("moe") {
+            None => None,
+            Some(m) => {
+                let int = |k: &str| -> Result<usize, String> {
+                    m.get(k).and_then(|v| v.as_usize()).ok_or_else(|| format!("config moe.{k} missing"))
+                };
+                let num = |k: &str| -> Result<f32, String> {
+                    m.get(k).and_then(|v| v.as_f64()).map(|x| x as f32).ok_or_else(|| format!("config moe.{k} missing"))
+                };
+                let cfg = MoeFfnConfig {
+                    num_experts: int("num_experts")?,
+                    top_k: int("top_k")?,
+                    expert_intermediate: int("expert_intermediate")?,
+                    shared_intermediate: int("shared_intermediate")?,
+                    first_moe_layer: int("first_moe_layer")?,
+                    routed_scaling: num("routed_scaling")?,
+                    norm_eps: num("norm_eps")?,
+                };
+                if cfg.top_k == 0 || cfg.top_k > cfg.num_experts || cfg.expert_intermediate == 0 {
+                    return Err(format!("invalid moe config: {cfg:?}"));
+                }
+                Some(cfg)
+            }
+        };
         let mrope_sections = root
             .get("mrope_sections")
             .and_then(|v| v.as_arr())
@@ -373,6 +432,7 @@ impl Qwen35Config {
             qk_norm: get_b("qk_norm", true),
             gated_attention: get_b("gated_attention", true),
             attention_scale: get_f("attention_scale", Self::default_attention_scale(head_dim)),
+            moe,
         })
     }
 }
@@ -703,5 +763,25 @@ mod tests {
         custom.mrope_sections = [12, 10, 10];
         let rt = Qwen35Config::from_json_bytes(&custom.to_json_bytes()).unwrap();
         assert_eq!(rt.mrope_sections, [12, 10, 10]);
+    }
+}
+
+#[cfg(test)]
+mod moe_config_tests {
+    use super::*;
+
+    #[test]
+    fn moe_json_round_trips_and_is_absent_by_default() {
+        let base = Qwen35Config::from_json_bytes(b"{}").unwrap();
+        assert!(base.moe.is_none() && !base.is_moe_layer(27));
+        assert!(!String::from_utf8(base.to_json_bytes()).unwrap().contains("moe"));
+        let moe = MoeFfnConfig {
+            num_experts: 160, top_k: 16, expert_intermediate: 512, shared_intermediate: 512,
+            first_moe_layer: 1, routed_scaling: 3.66, norm_eps: 1e-20,
+        };
+        let cfg = Qwen35Config { moe: Some(moe.clone()), ..base };
+        let back = Qwen35Config::from_json_bytes(&cfg.to_json_bytes()).unwrap();
+        assert_eq!(back.moe, Some(moe));
+        assert!(!back.is_moe_layer(0) && back.is_moe_layer(1));
     }
 }

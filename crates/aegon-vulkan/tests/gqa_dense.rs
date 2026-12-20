@@ -206,6 +206,7 @@ fn write_synth_gqa_dense(spec: &SynthSpec) -> PathBuf {
         qk_norm: spec.qk_norm,
         gated_attention: spec.gated_attention,
         attention_scale: spec.attention_scale,
+        moe: None,
     };
 
     let path = std::env::temp_dir().join(format!(
@@ -602,6 +603,7 @@ fn report_kv_mib_at_8192_context() {
             qk_norm: false,
             gated_attention: false,
             attention_scale: Qwen35Config::default_attention_scale(hd),
+            moe: None,
         };
         let per_layer = Qwen35VulkanModel::kv_bytes_per_layer(&cfg, 8192);
         let total = layers * per_layer;

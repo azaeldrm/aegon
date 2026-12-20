@@ -50,6 +50,7 @@ fn minicpm5_2b_config() -> Qwen35Config {
         qk_norm: false,
         gated_attention: false,
         attention_scale: 1.0 / 128.0f32.sqrt(),
+        moe: None,
     }
 }
 
@@ -77,6 +78,7 @@ fn granite_3b_config() -> Qwen35Config {
         qk_norm: false,
         gated_attention: false,
         attention_scale: 1.0 / 64.0,
+        moe: None,
     }
 }
 
@@ -104,6 +106,7 @@ fn granite_8b_config() -> Qwen35Config {
         qk_norm: false,
         gated_attention: false,
         attention_scale: 1.0 / 128.0,
+        moe: None,
     }
 }
 
@@ -131,6 +134,7 @@ fn minicpm5_15b_attn_config() -> Qwen35Config {
         qk_norm: false,
         gated_attention: true,
         attention_scale: 1.0 / 128.0f32.sqrt(),
+        moe: None,
     }
 }
 

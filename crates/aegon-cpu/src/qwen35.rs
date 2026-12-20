@@ -2124,6 +2124,7 @@ mod tests {
             qk_norm,
             gated_attention,
             attention_scale,
+            moe: None,
         };
         let dummy_tok = AegonTokenizer {
             vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
