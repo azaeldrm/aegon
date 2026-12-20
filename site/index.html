@@ -200,28 +200,27 @@
       </div>
       <ol class="shots">
         <li>
-          <div class="txt"><span class="n">1</span><h3>Pick a model</h3><p>Browse shows what fits in your phone’s memory and how big each model is. You can also add a supported model from a link or a file.</p></div>
+          <div class="txt"><span class="n">1</span><h3>Set up a test</h3><p>Pick a model and the processors to compare: the NPU, the GPU, both together, or the CPU.</p></div>
           <div class="screen">
-            <img class="d-only" src="assets/app/browse-dark.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
-            <img class="l-only" src="assets/app/browse-light.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
+            <img class="d-only" src="assets/app/setup-dark.webp" width="640" height="1387" loading="lazy" alt="New test screen: Qwen3.5-2B is chosen, with Hexagon, Vulkan and Hybrid ticked, above a Run benchmark button.">
+            <img class="l-only" src="assets/app/setup-light.webp" width="640" height="1387" loading="lazy" alt="New test screen: Qwen3.5-2B is chosen, with Hexagon, Vulkan and Hybrid ticked, above a Run benchmark button.">
           </div>
         </li>
         <li>
-          <div class="txt"><span class="n">2</span><h3>Choose the processor</h3><p>Run the same model on the NPU, the GPU, both together or the CPU, and see what changes.</p></div>
-          <div class="screen end">
-            <img class="d-only" src="assets/app/backend-dark.webp" width="640" height="1388" loading="lazy" alt="The Backend sheet with five choices: Auto, Hybrid, Hexagon, Vulkan and CPU. Hexagon is selected.">
-            <img class="l-only" src="assets/app/backend-light.webp" width="640" height="1388" loading="lazy" alt="The Backend sheet with five choices: Auto, Hybrid, Hexagon, Vulkan and CPU. Hexagon is selected.">
+          <div class="txt"><span class="n">2</span><h3>Watch it run</h3><p>Every processor gets the same prompt. You see the wait for the first word and the speed as the answer is written.</p></div>
+          <div class="screen">
+            <img class="d-only" src="assets/app/live-dark.webp" width="640" height="1387" loading="lazy" alt="A test running on Hybrid: first token after about 3.7 seconds, writing at about 44 tokens per second, with a speed chart below.">
+            <img class="l-only" src="assets/app/live-light.webp" width="640" height="1387" loading="lazy" alt="A test running on Hybrid: first token after about 3.7 seconds, writing at about 44 tokens per second, with a speed chart below.">
           </div>
         </li>
         <li>
-          <div class="txt"><span class="n">3</span><h3>Read the speed</h3><p>Ask it anything. Each answer shows its writing speed and the processor used. Tap that line to add the reading speed and the wait for the first token.</p></div>
-          <div class="screen end">
-            <img class="d-only" src="assets/app/chat-done-dark.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
-            <img class="l-only" src="assets/app/chat-done-light.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
+          <div class="txt"><span class="n">3</span><h3>Compare the results</h3><p>Speed, waiting time and memory for each processor, side by side. Past runs are kept, so you can compare later.</p></div>
+          <div class="screen">
+            <img class="d-only" src="assets/app/results-dark.webp" width="640" height="1387" loading="lazy" alt="Results for Qwen3.5-2B: Hybrid writes at about 44 tokens per second, Vulkan and Hexagon at about 37.">
+            <img class="l-only" src="assets/app/results-light.webp" width="640" height="1387" loading="lazy" alt="Results for Qwen3.5-2B: Hybrid writes at about 44 tokens per second, Vulkan and Hexagon at about 37.">
           </div>
         </li>
       </ol>
-      <p class="note" style="margin-top:28px">Screens from the app, with sample data. For a fair comparison, use the same prompt in a new chat each time and let the phone cool down between runs.</p>
       <div class="about">
         <div>
           <h3>Try it on your phone</h3>
