@@ -53,6 +53,7 @@ fn synthetic_qwen35_config(num_layers: usize) -> Qwen35Config {
         gated_attention: true,
         attention_scale: 1.0 / 16.0,
         moe: None,
+        conv_mix: None,
     }
 }
 
@@ -81,6 +82,7 @@ fn qwen35_2b_like_config() -> Qwen35Config {
         gated_attention: true,
         attention_scale: 1.0 / 16.0,
         moe: None,
+        conv_mix: None,
     }
 }
 

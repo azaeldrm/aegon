@@ -2689,6 +2689,7 @@ mod tests {
             gated_attention,
             attention_scale,
             moe: None,
+            conv_mix: None,
         };
         let dummy_tok = AegonTokenizer {
             vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
@@ -2959,6 +2960,7 @@ mod tests {
             gated_attention: true,
             attention_scale: Qwen35Config::default_attention_scale(hd),
             moe: Some(moe),
+            conv_mix: None,
         };
         let dummy_tok = AegonTokenizer {
             vocab: (0..vocab).map(|i| format!("t{i}")).collect(),

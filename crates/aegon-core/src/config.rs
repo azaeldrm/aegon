@@ -217,6 +217,50 @@ pub struct MoeFfnConfig {
     pub norm_eps: f32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenseLayerKind {
+    DeltaNet,
+    FullAttn,
+    /// Full attention limited to the last `ConvMixConfig::sliding_window` tokens.
+    SlidingAttn,
+    ShortConv,
+}
+
+impl DenseLayerKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::DeltaNet => "deltanet",
+            Self::FullAttn => "full_attention",
+            Self::SlidingAttn => "sliding_attention",
+            Self::ShortConv => "conv",
+        }
+    }
+
+    fn parse(s: &str) -> Result<Self, String> {
+        [Self::DeltaNet, Self::FullAttn, Self::SlidingAttn, Self::ShortConv]
+            .into_iter()
+            .find(|k| k.as_str() == s)
+            .ok_or_else(|| format!("unknown layer kind '{s}'"))
+    }
+}
+
+/// Decoders that mix gated short convolutions with attention (LFM2.5, LFM3).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConvMixConfig {
+    /// One entry per layer; replaces the `full_attention_interval` rule.
+    pub layer_kinds: Vec<DenseLayerKind>,
+    /// Width of the causal depthwise convolution.
+    pub conv_kernel: usize,
+    /// RMSNorm on each branch output before the residual add.
+    pub sandwich_norm: bool,
+    /// One sigmoid gate per attention head (`attn_head_gate.weight`).
+    pub head_gate: bool,
+    /// Tokens a sliding layer sees, the current one included; 0 when there are no sliding layers.
+    pub sliding_window: usize,
+    /// RoPE base of sliding layers, which rotate the whole head.
+    pub sliding_rope_theta: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct Qwen35Config {
     pub vocab_size: usize,
@@ -247,6 +291,8 @@ pub struct Qwen35Config {
     pub attention_scale: f32,
     /// Experts replace the dense FFN from `first_moe_layer` on.
     pub moe: Option<MoeFfnConfig>,
+    /// Short-convolution and sliding-attention layers.
+    pub conv_mix: Option<ConvMixConfig>,
 }
 
 impl Qwen35Config {
@@ -267,8 +313,26 @@ impl Qwen35Config {
     }
 
     #[inline]
+    pub fn layer_kind(&self, layer: usize) -> DenseLayerKind {
+        match &self.conv_mix {
+            Some(m) => m.layer_kinds[layer],
+            None if (layer + 1) % self.full_attention_interval == 0 => DenseLayerKind::FullAttn,
+            None => DenseLayerKind::DeltaNet,
+        }
+    }
+
+    #[inline]
     pub fn is_full_attention(&self, layer: usize) -> bool {
-        (layer + 1) % self.full_attention_interval == 0
+        self.layer_kind(layer) == DenseLayerKind::FullAttn
+    }
+
+    /// `(rotary_dim, rope_theta)` of an attention layer.
+    #[inline]
+    pub fn rope_for_layer(&self, layer: usize) -> (usize, f32) {
+        match &self.conv_mix {
+            Some(m) if m.layer_kinds[layer] == DenseLayerKind::SlidingAttn => (self.head_dim, m.sliding_rope_theta),
+            _ => (self.rotary_dim, self.rope_theta),
+        }
     }
 
     #[inline]
@@ -314,6 +378,16 @@ impl Qwen35Config {
                 ),
                 m.num_experts, m.top_k, m.expert_intermediate,
                 m.shared_intermediate, m.first_moe_layer, m.routed_scaling, m.norm_eps
+            ));
+        }
+        if let Some(m) = &self.conv_mix {
+            let kinds: Vec<String> = m.layer_kinds.iter().map(|k| format!("\"{}\"", k.as_str())).collect();
+            attn.push_str(&format!(
+                concat!(
+                    ",\"conv_mix\":{{\"layer_kinds\":[{}],\"conv_kernel\":{},\"sandwich_norm\":{},",
+                    "\"head_gate\":{},\"sliding_window\":{},\"sliding_rope_theta\":{}}}"
+                ),
+                kinds.join(","), m.conv_kernel, m.sandwich_norm, m.head_gate, m.sliding_window, m.sliding_rope_theta
             ));
         }
         format!(
@@ -395,6 +469,38 @@ impl Qwen35Config {
                 Some(cfg)
             }
         };
+        let conv_mix = match root.get("conv_mix") {
+            None => None,
+            Some(m) => {
+                let miss = |k: &str| format!("config conv_mix.{k} missing");
+                let int = |k: &str| m.get(k).and_then(|v| v.as_usize()).ok_or_else(|| miss(k));
+                let flag = |k: &str| m.get(k).and_then(|v| v.as_bool()).ok_or_else(|| miss(k));
+                let kinds = m.get("layer_kinds").and_then(|v| v.as_arr()).ok_or_else(|| miss("layer_kinds"))?;
+                let cfg = ConvMixConfig {
+                    layer_kinds: kinds
+                        .iter()
+                        .map(|k| DenseLayerKind::parse(k.as_str().unwrap_or("")))
+                        .collect::<Result<_, _>>()?,
+                    conv_kernel: int("conv_kernel")?,
+                    sandwich_norm: flag("sandwich_norm")?,
+                    head_gate: flag("head_gate")?,
+                    sliding_window: int("sliding_window")?,
+                    sliding_rope_theta: m
+                        .get("sliding_rope_theta")
+                        .and_then(|v| v.as_f64())
+                        .ok_or_else(|| miss("sliding_rope_theta"))? as f32,
+                };
+                let layers = get_u("num_hidden_layers", 24);
+                let has = |k: DenseLayerKind| cfg.layer_kinds.contains(&k);
+                if cfg.layer_kinds.len() != layers
+                    || (has(DenseLayerKind::ShortConv) && cfg.conv_kernel < 2)
+                    || (has(DenseLayerKind::SlidingAttn) && cfg.sliding_window == 0)
+                {
+                    return Err(format!("invalid conv_mix config for {layers} layers: {cfg:?}"));
+                }
+                Some(cfg)
+            }
+        };
         let mrope_sections = root
             .get("mrope_sections")
             .and_then(|v| v.as_arr())
@@ -433,6 +539,7 @@ impl Qwen35Config {
             gated_attention: get_b("gated_attention", true),
             attention_scale: get_f("attention_scale", Self::default_attention_scale(head_dim)),
             moe,
+            conv_mix,
         })
     }
 }
@@ -783,5 +890,26 @@ mod moe_config_tests {
         let back = Qwen35Config::from_json_bytes(&cfg.to_json_bytes()).unwrap();
         assert_eq!(back.moe, Some(moe));
         assert!(!back.is_moe_layer(0) && back.is_moe_layer(1));
+    }
+
+    #[test]
+    fn conv_mix_json_round_trips_and_is_absent_by_default() {
+        use DenseLayerKind::*;
+        let base = Qwen35Config::from_json_bytes(b"{}").unwrap();
+        assert!(!String::from_utf8(base.to_json_bytes()).unwrap().contains("conv_mix"));
+        assert_eq!((base.layer_kind(0), base.layer_kind(3)), (DeltaNet, FullAttn));
+        let mix = ConvMixConfig {
+            layer_kinds: vec![ShortConv, FullAttn, SlidingAttn],
+            conv_kernel: 7, sandwich_norm: true, head_gate: true, sliding_window: 256, sliding_rope_theta: 1e4,
+        };
+        let cfg = Qwen35Config {
+            num_hidden_layers: 3, head_dim: 128, rotary_dim: 64, rope_theta: 1000.0,
+            conv_mix: Some(mix.clone()), ..base
+        };
+        let back = Qwen35Config::from_json_bytes(&cfg.to_json_bytes()).unwrap();
+        assert_eq!(back.conv_mix, Some(mix));
+        assert_eq!(back.rope_for_layer(1), (64, 1000.0));
+        assert_eq!(back.rope_for_layer(2), (128, 1e4));
+        assert!(back.is_full_attention(1) && !back.is_full_attention(2));
     }
 }

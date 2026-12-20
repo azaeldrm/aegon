@@ -3544,6 +3544,7 @@ fn parse_hf_gqa_dense_config(
         gated_attention,
         attention_scale,
         moe,
+        conv_mix: None,
     };
     Ok((cfg, bos_id))
 }
