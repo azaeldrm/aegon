@@ -38,6 +38,7 @@ const VK_SUCCESS: VkResult = 0;
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
 const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
+const VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO: u32 = 1000174000;
 const VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO: u32 = 3;
 const VK_STRUCTURE_TYPE_SUBMIT_INFO: u32 = 4;
 const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO: u32 = 5;
@@ -270,6 +271,14 @@ struct VkDeviceQueueCreateInfo {
     queue_family_index: u32,
     queue_count: u32,
     p_queue_priorities: *const f32,
+}
+
+/// Same layout, sType and values in `VK_KHR_global_priority` and `VK_EXT_global_priority`.
+#[repr(C)]
+struct VkDeviceQueueGlobalPriorityCreateInfo {
+    s_type: u32,
+    p_next: *const c_void,
+    global_priority: u32,
 }
 
 #[repr(C)]
@@ -1338,6 +1347,8 @@ pub struct VkContext {
     instance: VkInstance,
     device: VkDevice,
     queue: VkQueue,
+    /// System-wide queue priority the driver accepted; `None` is the driver's normal priority.
+    pub global_priority: Option<GlobalPriority>,
     cmd_pool: VkCommandPool,
     cmd_buf: VkCommandBuffer,
     fence: VkFence,
@@ -1469,6 +1480,35 @@ pub struct VkContext {
 unsafe impl Send for VkContext {}
 unsafe impl Sync for VkContext {}
 
+/// System-wide GPU queue priority (`VK_QUEUE_GLOBAL_PRIORITY_*`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalPriority {
+    Low,
+    Medium,
+}
+
+impl GlobalPriority {
+    fn vk_value(self) -> u32 {
+        match self {
+            Self::Low => 128,
+            Self::Medium => 256,
+        }
+    }
+
+    /// `AEGON_VK_GLOBAL_PRIORITY=low|medium|default`. Android defaults to `low`: the
+    /// phone draws its screen with the same GPU, and at normal priority a running batch (0.6 s in
+    /// prefill) blocks every frame. At `low` the driver interrupts it for them.
+    fn from_env() -> Result<Option<Self>, String> {
+        match std::env::var("AEGON_VK_GLOBAL_PRIORITY").as_deref() {
+            Err(_) | Ok("") => Ok(cfg!(target_os = "android").then_some(Self::Low)),
+            Ok("low") => Ok(Some(Self::Low)),
+            Ok("medium") => Ok(Some(Self::Medium)),
+            Ok("default") => Ok(None),
+            Ok(v) => Err(format!("AEGON_VK_GLOBAL_PRIORITY='{v}': expected low, medium or default")),
+        }
+    }
+}
+
 impl VkContext {
     pub fn new() -> Result<Self, String> {
         Self::new_inner(false)
@@ -1482,6 +1522,7 @@ impl VkContext {
     fn new_inner(force_timestamps: bool) -> Result<Self, String> {
         let verify_kernel_env = VerifyKernel::from_env()?;
         let attn_cfg = AttnQ8Config::from_env()?;
+        let want_priority = GlobalPriority::from_env()?;
         let mut lib = ptr::null_mut();
         for name in ["libvulkan.so", "libvulkan.so.1"] {
             let c = CString::new(name).unwrap();
@@ -1673,6 +1714,7 @@ impl VkContext {
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
         let mut ext_has_pipe_exec = false;
+        let mut ext_priority: Option<&CStr> = None;
         if let Ok(enum_exts) = unsafe {
             load_vk_proc::<PfnEnumerateDeviceExtensionProperties>(
                 get_proc,
@@ -1690,7 +1732,10 @@ impl VkContext {
                         let name = unsafe { CStr::from_ptr(e.extension_name.as_ptr()) }.to_string_lossy();
                         if name == "VK_KHR_pipeline_executable_properties" {
                             ext_has_pipe_exec = true;
-                            break;
+                        } else if name == "VK_KHR_global_priority" {
+                            ext_priority = Some(c"VK_KHR_global_priority");
+                        } else if name == "VK_EXT_global_priority" && ext_priority.is_none() {
+                            ext_priority = Some(c"VK_EXT_global_priority");
                         }
                     }
                 }
@@ -1776,39 +1821,74 @@ impl VkContext {
         }
         let dev_pnext: *const c_void = dev_pnext_mut;
         let pep_ext_name = CString::new("VK_KHR_pipeline_executable_properties").unwrap();
-        let enabled_exts: Vec<*const c_char> = if has_pipe_exec_props {
+        let mut enabled_exts: Vec<*const c_char> = if has_pipe_exec_props {
             vec![pep_ext_name.as_ptr()]
         } else {
             Vec::new()
         };
 
-        let prio = 1.0f32;
-        let qci = VkDeviceQueueCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-            p_next: ptr::null(),
-            flags: 0,
-            queue_family_index: qf_idx,
-            queue_count: 1,
-            p_queue_priorities: &prio,
+        let create = |exts: &[*const c_char], queue_pnext: *const c_void| {
+            let prio = 1.0f32;
+            let qci = VkDeviceQueueCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                p_next: queue_pnext,
+                flags: 0,
+                queue_family_index: qf_idx,
+                queue_count: 1,
+                p_queue_priorities: &prio,
+            };
+            let dci = VkDeviceCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                p_next: dev_pnext,
+                flags: 0,
+                queue_create_info_count: 1,
+                p_queue_create_infos: &qci,
+                enabled_layer_count: 0,
+                pp_enabled_layer_names: ptr::null(),
+                enabled_extension_count: exts.len() as u32,
+                pp_enabled_extension_names: if exts.is_empty() { ptr::null() } else { exts.as_ptr() },
+                p_enabled_features: ptr::null(),
+            };
+            let mut device: VkDevice = ptr::null_mut();
+            let rc = unsafe { create_device(best_phys, &dci, ptr::null(), &mut device) };
+            if rc != VK_SUCCESS || device.is_null() { Err(rc) } else { Ok(device) }
         };
-        let dci = VkDeviceCreateInfo {
-            s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-            p_next: dev_pnext,
-            flags: 0,
-            queue_create_info_count: 1,
-            p_queue_create_infos: &qci,
-            enabled_layer_count: 0,
-            pp_enabled_layer_names: ptr::null(),
-            enabled_extension_count: enabled_exts.len() as u32,
-            pp_enabled_extension_names: if enabled_exts.is_empty() { ptr::null() } else { enabled_exts.as_ptr() },
-            p_enabled_features: ptr::null(),
-        };
-        let mut device: VkDevice = ptr::null_mut();
-        let rc = unsafe { create_device(best_phys, &dci, ptr::null(), &mut device) };
-        if rc != VK_SUCCESS || device.is_null() {
-            unsafe { destroy_instance(instance, ptr::null()) };
-            return Err(format!("vkCreateDevice failed: {rc}"));
+        let log_init = std::env::var("AEGON_VK_PROFILE").map(|v| v == "1").unwrap_or(false);
+        let mut global_priority = None;
+        let mut created = None;
+        if let (Some(want), Some(ext)) = (want_priority, ext_priority) {
+            let gp = VkDeviceQueueGlobalPriorityCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO,
+                p_next: ptr::null(),
+                global_priority: want.vk_value(),
+            };
+            enabled_exts.push(ext.as_ptr());
+            match create(&enabled_exts, (&gp as *const VkDeviceQueueGlobalPriorityCreateInfo).cast()) {
+                Ok(d) => {
+                    global_priority = Some(want);
+                    created = Some(d);
+                }
+                // The system may refuse it (VK_ERROR_NOT_PERMITTED); run at normal priority then.
+                Err(rc) => {
+                    enabled_exts.pop();
+                    if log_init {
+                        eprintln!("[vk] queue priority {want:?} refused: {rc}");
+                    }
+                }
+            }
         }
+        if log_init {
+            eprintln!(
+                "[vk] queue priority: wanted {want_priority:?}, extension {ext_priority:?}, got {global_priority:?}"
+            );
+        }
+        let device = match created.map_or_else(|| create(&enabled_exts, ptr::null()), Ok) {
+            Ok(d) => d,
+            Err(rc) => {
+                unsafe { destroy_instance(instance, ptr::null()) };
+                return Err(format!("vkCreateDevice failed: {rc}"));
+            }
+        };
 
         let destroy_device: PfnDestroyDevice = unsafe { load_vk_proc(get_proc, instance, "vkDestroyDevice")? };
         let get_device_queue: PfnGetDeviceQueue = unsafe { load_vk_proc(get_proc, instance, "vkGetDeviceQueue")? };
@@ -2486,6 +2566,7 @@ impl VkContext {
             instance,
             device,
             queue,
+            global_priority,
             cmd_pool,
             cmd_buf,
             fence,
