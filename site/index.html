@@ -64,11 +64,11 @@
         <a class="btn" href="#app">Try it on Android</a>
       </div>
       <dl class="stats">
-        <div><dt>tok/s writing<br>Qwen3.5-2B</dt><dd class="on">38.9</dd></div>
+        <div><dt>tok/s writing<br>Qwen3.5-2B</dt><dd class="on">49.3</dd></div>
         <div><dt>tok/s reading<br>Gemma 4 E2B</dt><dd>658.3</dd></div>
-        <div><dt>tok/s writing<br>Gemma 4 E2B</dt><dd>23.7</dd></div>
+        <div><dt>tok/s writing<br>Gemma 4 E2B</dt><dd>37.8</dd></div>
       </dl>
-      <p class="fine muted">tok/s is tokens per second. A token is a word or a piece of one. Measured on a Samsung S24 Ultra; <a href="#benchmarks">see every model</a>.</p>
+      <p class="fine muted">tok/s is tokens per second. A token is a word or a piece of one. Measured on a Samsung S24 Ultra, writing with a draft model; <a href="#benchmarks">see every model</a>.</p>
     </div>
   </div>
 </div>
@@ -80,74 +80,94 @@
         <h2>How fast each model runs</h2>
         <div>
           <p class="lede">Aegon is made to run many open models, especially small ones. More will join as the engine supports them.</p>
-          <p class="muted">These are our best results on a Samsung S24 Ultra, using Vulkan on the GPU. Open a model to compare it with Hexagon, the NPU, and Hybrid, which uses both.</p>
+          <p class="muted">Measured on a Samsung S24 Ultra, using Vulkan on the GPU and a small draft model that speeds up writing. Open a model to compare it with Hexagon, the NPU, and Hybrid, which uses both.</p>
         </div>
       </div>
       <!-- benchmarks: written by tools/benchmarks.mjs -->
       <div class="speeds">
         <div class="hd" aria-hidden="true"><span>In tok/s</span><span>Writes</span><span>Reads</span></div>
         <details name="model">
-          <summary><span class="n"><strong>Gemma 4 E2B</strong><small>Vulkan</small></span><span class="v vk"><b>23.7</b><i style="--v:0.6093"></i></span><span class="v vk"><b>658.3</b><i style="--v:1.0000"></i></span></summary>
+          <summary><span class="n"><strong>Gemma 4 E2B</strong><small>Vulkan</small></span><span class="v vk"><b>37.8</b><i style="--v:0.7667"></i></span><span class="v vk"><b>658.3</b><i style="--v:1.0000"></i></span></summary>
           <div class="modes">
           <div><h3>Writing speed</h3><p>How fast the answer appears</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>25.6</b></div>
-            <div class="r vk"><span>Vulkan</span><i style="--v:0.9258"></i><b>23.7</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.9102"></i><b>23.3</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.9683"></i><b>36.6</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>37.8</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9048"></i><b>34.2</b></div>
           </div>
           <div><h3>Reading speed</h3><p>How fast it takes in your prompt</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.2368"></i><b>155.9</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.2955"></i><b>194.5</b></div>
             <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>658.3</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.9023"></i><b>594.0</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9139"></i><b>601.6</b></div>
+          </div>
+          <div><h3>Copying speed</h3><p>When the answer repeats your text</p>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.7898"></i><b>40.2</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>50.9</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8723"></i><b>44.4</b></div>
           </div>
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Gemma 4 E4B</strong><small>Vulkan</small></span><span class="v vk"><b>16.0</b><i style="--v:0.4113"></i></span><span class="v vk"><b>216.3</b><i style="--v:0.3286"></i></span></summary>
+          <summary><span class="n"><strong>Gemma 4 E4B</strong><small>Vulkan</small></span><span class="v vk"><b>22.1</b><i style="--v:0.4483"></i></span><span class="v vk"><b>216.3</b><i style="--v:0.3286"></i></span></summary>
           <div class="modes">
           <div><h3>Writing speed</h3><p>How fast the answer appears</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.8625"></i><b>13.8</b></div>
-            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>16.0</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.9063"></i><b>14.5</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>23.5</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.9404"></i><b>22.1</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9787"></i><b>23.0</b></div>
           </div>
           <div><h3>Reading speed</h3><p>How fast it takes in your prompt</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.2339"></i><b>50.6</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.3135"></i><b>67.8</b></div>
             <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>216.3</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.8636"></i><b>186.8</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9519"></i><b>205.9</b></div>
+          </div>
+          <div><h3>Copying speed</h3><p>When the answer repeats your text</p>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.8000"></i><b>25.6</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>32.0</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8500"></i><b>27.2</b></div>
           </div>
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Qwen3.5-2B</strong><small>Vulkan</small></span><span class="v vk"><b>38.9</b><i style="--v:1.0000"></i></span><span class="v vk"><b>239.5</b><i style="--v:0.3638"></i></span></summary>
+          <summary><span class="n"><strong>Qwen3.5-2B</strong><small>Vulkan</small></span><span class="v vk"><b>49.3</b><i style="--v:1.0000"></i></span><span class="v vk"><b>239.5</b><i style="--v:0.3638"></i></span></summary>
           <div class="modes">
           <div><h3>Writing speed</h3><p>How fast the answer appears</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.8638"></i><b>33.6</b></div>
-            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>38.9</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.8483"></i><b>33.0</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.7951"></i><b>39.2</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>49.3</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8682"></i><b>42.8</b></div>
           </div>
           <div><h3>Reading speed</h3><p>How fast it takes in your prompt</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.3566"></i><b>85.4</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.4848"></i><b>116.1</b></div>
             <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>239.5</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.9253"></i><b>221.6</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8998"></i><b>215.5</b></div>
+          </div>
+          <div><h3>Copying speed</h3><p>When the answer repeats your text</p>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.8203"></i><b>56.6</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>69.0</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8681"></i><b>59.9</b></div>
           </div>
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Qwen3.5-4B</strong><small>Vulkan</small></span><span class="v vk"><b>18.6</b><i style="--v:0.4781"></i></span><span class="v vk"><b>99.1</b><i style="--v:0.1505"></i></span></summary>
+          <summary><span class="n"><strong>Qwen3.5-4B</strong><small>Vulkan</small></span><span class="v vk"><b>28.6</b><i style="--v:0.5801"></i></span><span class="v vk"><b>99.1</b><i style="--v:0.1505"></i></span></summary>
           <div class="modes">
           <div><h3>Writing speed</h3><p>How fast the answer appears</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.8548"></i><b>15.9</b></div>
-            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>18.6</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.8656"></i><b>16.1</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.8217"></i><b>23.5</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>28.6</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8322"></i><b>23.8</b></div>
           </div>
           <div><h3>Reading speed</h3><p>How fast it takes in your prompt</p>
-            <div class="r hx"><span>Hexagon</span><i style="--v:0.3572"></i><b>35.4</b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.4551"></i><b>45.1</b></div>
             <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>99.1</b></div>
-            <div class="r hy"><span>Hybrid</span><i style="--v:0.8951"></i><b>88.7</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9031"></i><b>89.5</b></div>
+          </div>
+          <div><h3>Copying speed</h3><p>When the answer repeats your text</p>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.7910"></i><b>28.0</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>35.4</b></div>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8531"></i><b>30.2</b></div>
           </div>
           </div>
         </details>
         <details name="model">
-          <summary><span class="n"><strong>Qwen4-35B-A3B</strong><small>Hexagon</small></span><span class="v hx"><b>7.36</b><i style="--v:0.1892"></i></span><span class="v hx"><b>12.4</b><i style="--v:0.0188"></i></span></summary>
+          <summary><span class="n"><strong>Qwen4-35B-A3B</strong><small>Hexagon</small></span><span class="v hx"><b>7.36</b><i style="--v:0.1493"></i></span><span class="v hx"><b>12.4</b><i style="--v:0.0188"></i></span></summary>
           <div class="modes">
           <div><h3>Writing speed</h3><p>How fast the answer appears</p>
             <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>7.36</b></div>
@@ -157,11 +177,15 @@
             <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>12.4</b></div>
             <div class="r vk"><span>Vulkan</span><i style="--v:0.8548"></i><b>10.6</b></div>
           </div>
+          <div><h3>Copying speed</h3><p>When the answer repeats your text</p>
+            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>6.16</b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.5357"></i><b>3.3</b></div>
+          </div>
           </div>
         </details>
       </div>
       <!-- /benchmarks -->
-      <p class="note">Qwen4-35B-A3B is shown on Hexagon, which suits it better.</p>
+      <p class="note">A draft model is an extra download of 0.12 to 0.23 GB. Qwen4-35B-A3B runs without one, and is shown on Hexagon, which suits it better.</p>
     </div>
   </section>
 
@@ -175,11 +199,11 @@
         </div>
       </div>
       <ol class="hand" aria-label="Hybrid, from prompt to answer">
-        <li><div class="st">Reads the prompt<b>GPU 594.0 tok/s</b></div><span class="ar"></span></li>
+        <li><div class="st">Reads the prompt<b>GPU 601.6 tok/s</b></div><span class="ar"></span></li>
         <li><div class="st mid">Hands over its state<b>6.5 ms</b></div><span class="ar"></span></li>
-        <li><div class="st live">Writes the answer<b>NPU 23.3 tok/s</b></div></li>
+        <li><div class="st live">Writes the answer<b>NPU 34.2 tok/s</b></div></li>
       </ol>
-      <p class="note">Hybrid with Gemma 4 E2B.</p>
+      <p class="note">Hybrid with Gemma 4 E2B and its draft model.</p>
       <ul class="five">
         <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg><h3>Hexagon NPU</h3><p>The phone’s AI processor. Needs the least memory.</p></li>
         <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg><h3>Adreno GPU</h3><p>The graphics chip. Reads long prompts quickly.</p></li>
