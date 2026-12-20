@@ -7,39 +7,39 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ## 0. Current Best Verified Runs & North Star Scoreboard
 
-Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-19). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I and L); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
+Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-20). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I, L and M); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
 
 **Gemma 4 E2B**
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | **`658.3`** | `23.7` | **`37.8`** | **`50.9`** | — | `2366 MiB` |
-| Hexagon v75 | `155.9` | **`25.6`** | `24.7` | `29.0` | — | **`1133 MiB`** |
-| Hybrid | `594.0` | `23.3` | `25.0` | `30.6` | `6.5 ms` | `2356 MiB` |
+| Hexagon v75 | `194.5` | `25.8` | `36.6` | `40.2` | — | **`1258 MiB`** |
+| Hybrid | `601.6` | **`26.6`** | `34.2` | `44.4` | `6.5 ms` | `2388 MiB` |
 
 **Qwen3.5-2B**
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | **`239.5`** (Q4) | **`38.9`** | **`49.3`** | **`69.0`** | — | `2068 MiB` |
-| Hexagon v75 | `85.4` | `33.6` | `32.8` | `41.6` | — | **`982 MiB`** |
-| Hybrid | `221.6` | `33.0` | `32.0` | `40.3` | `12.7 ms` | `2044 MiB` |
+| Hexagon v75 | `116.1` | `34.3` | `39.2` | `56.6` | — | **`1000 MiB`** |
+| Hybrid | `215.5` | `34.5` | `42.8` | `59.9` | `12.7 ms` | `2034 MiB` |
 
 **Gemma 4 E4B**
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`216.3`** (Q4) | **`16.0`** | **`22.1`** | **`32.0`** | — | `4512 MiB` |
-| Hexagon v75 | `50.6` | `13.8` | `16.3` | `20.8` | — | **`2206 MiB`** |
-| Hybrid | `186.8` | `14.5` | `15.2` | `21.4` | `15.4 ms` | `4145 MiB` |
+| Vulkan (Adreno 750) | **`216.3`** (Q4) | **`16.0`** | `22.1` | **`32.0`** | — | `4512 MiB` |
+| Hexagon v75 | `67.8` | `15.9` | **`23.5`** | `25.6` | — | **`2330 MiB`** |
+| Hybrid | `205.9` | `15.1` | `23.0` | `27.2` | `15.4 ms` | `4532 MiB` |
 
 **Qwen3.5-4B**
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | **`99.1`** (Q4) | **`18.6`** | **`28.6`** | **`35.4`** | — | `4339 MiB` |
-| Hexagon v75 | `35.4` (Q4) | `15.9` | `16.1` | `21.5` | — | **`2089 MiB`** |
-| Hybrid | `88.7` | `16.1` | `16.0` | `22.2` | `26.0 ms` | `4271 MiB` |
+| Hexagon v75 | `45.1` | `16.5` | `23.5` | `28.0` | — | **`2105 MiB`** |
+| Hybrid | `89.5` | `16.2` | `23.8` | `30.2` | `26.0 ms` | `4344 MiB` |
 
 **Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64`)
 
@@ -485,6 +485,60 @@ E2B attention fell from `29.96` to `2.89 ms` per token. This closes the open poi
 - The new kernels for checking 5–7 tokens were exact on the RTX 3090 but **wrong on Adreno** from the fifth token on (90 failed checks). Keeping one running total per token loop fixed it; all checks pass on the phone. The default setting never used them.
 - Single stalled steps (200 ms instead of 80) made the draft policy avoid longer drafts for the rest of the answer. It now limits how much one slow step counts.
 - On battery with the screen off, identical runs varied up to 3x even with the GPU clock near 900 MHz. On AC power they agreed closely. The phone trying to sleep is the likely cause, not proven. Earlier battery numbers in this file may have been affected too.
+
+### M. Dense models on the NPU: drafters, striped kernels, one-call steps (`feature/hex-dense-parity`, 2026-12-20, S24 Ultra)
+
+Hexagon and Hybrid backends, all four dense models. Four changes: one DSP call per step with the argmax on the DSP (`fed3b14`); word-striped `Q4_G32`/`Q3_G32` kernels that serve 2–4 tokens per memory pass (`d7fcebf`); the MTP drafters run on the NPU instead of the CPU (`6bac0aa`, `ce84ef5`); a fix for a rare wrong result after an idle HVX unit (M4).
+
+**M1. End to end.** `q3_m` models, `--temp 0`, `--max-ctx 2048`, final build. Each cell is plain (`AEGON_SPECULATIVE=0`) → drafted (`--draft-model`), net tok/s including draft time. Prose: 96 tokens, median of 3 runs (lowest–highest). 607 tokens: 64 new tokens, 2 runs. 1.4K tokens: 64 new tokens, 1 run. Phone on battery, screen off, **in front of a fan**, 30.7–32.6 °C at the start of each run.
+
+| Model, backend | Prose | 607-token prompt | 1.4K-token prompt | Prefill at 607 (tok/s) | Peak RSS, plain → drafted |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Gemma 4 E2B, Hexagon | `25.8` (24.5–26.6) → **`36.6` (33.9–37.0)** | `23.8` (23.6–23.9) → **`40.2` (37.9–42.6)** | `21.8` → **`34.6`** | `194.5` | `1131` → `1258 MiB` |
+| Qwen3.5-2B, Hexagon | `34.3` (34.1–37.1) → **`39.2` (35.0–46.1)** | `34.2` (33.3–35.2) → **`56.6` (53.9–59.3)** | `32.2` → **`45.2`** | `116.1` | `982` → `1000 MiB` |
+| Gemma 4 E4B, Hexagon | `15.9` (15.7–16.1) → **`23.5` (22.8–23.6)** | `14.1` (13.7–14.4) → **`25.6` (25.6–25.7)** | `13.1` → **`21.2`** | `67.8` | `2204` → `2330 MiB` |
+| Qwen3.5-4B, Hexagon | `16.5` (16.0–16.5) → **`23.5` (23.5–26.1)** | `15.2` (15.1–15.3) → **`28.0` (27.1–28.9)** | `14.7` → **`25.7`** | `45.1` | `2089` → `2105 MiB` |
+| Gemma 4 E2B, Hybrid | `26.6` (26.0–26.7) → **`34.2` (32.2–36.2)** | `24.2` (23.5–24.8) → **`44.4` (44.2–44.5)** | `23.3` → **`38.8`** | `601.6` | `2360` → `2388 MiB` |
+| Qwen3.5-2B, Hybrid | `34.5` (34.3–37.0) → **`42.8` (41.6–43.0)** | `37.0` (36.8–37.1) → **`59.9` (59.8–60.0)** | `36.1` → **`46.5`** | `215.5` | `2030` → `2034 MiB` |
+| Gemma 4 E4B, Hybrid | `15.1` (15.1–15.9) → **`23.0` (22.5–23.4)** | `14.1` (14.0–14.1) → **`27.2` (27.1–27.4)** | `14.3` → **`25.1`** | `205.9` | `4489` → `4532 MiB` |
+| Qwen3.5-4B, Hybrid | `16.2` (15.6–16.4) → **`23.8` (22.9–23.9)** | `16.0` (15.6–16.4) → **`30.2` (30.1–30.3)** | `16.1` → **`25.8`** | `89.5` | `4338` → `4344 MiB` |
+
+- **Text:** every drafted run is identical to the plain run on the same backend, and every long-prompt run returns `ORION-9472`.
+- On the 607- and 1.4K-token prompts most accepted drafts come from the n-gram lookup, not from the MTP model.
+- Qwen3.5-2B gains least on prose and varies most; in one earlier pair of runs the drafter gave nothing (`35.4` plain, `34.9` drafted).
+- `AEGON_MTP_DEVICE=cpu` keeps the CPU drafter.
+
+**M2. Cost of one step, old layout → striped** (`spec_cost`, median ms; `AEGON_HVX_NO_STRIPE=1` is the old layout):
+
+| Model | 1 token | 2 tokens | 3 tokens | 4 tokens |
+| :--- | :---: | :---: | :---: | :---: |
+| Gemma 4 E2B | `35.0` → `34.2` | `48.6` → `38.3` | `62.1` → `49.3` | `77.2` → **`53.8`** |
+| Qwen3.5-2B | `27.6` → `26.6` | `45.8` → `32.7` | `55.7` → `39.0` | `70.8` → **`43.1`** |
+| Gemma 4 E4B | `63.5` → `62.7` | `86.3` → `75.0` | `107.4` → `94.8` | `137.8` → **`104.1`** |
+| Qwen3.5-4B | `59.0` → `58.6` | `82.2` → `68.0` | `103.6` → `86.9` | `137.0` → **`98.4`** |
+
+Logits are bit-identical in both layouts. Loading takes 35–96 ms longer. `Qwen4-35B-A3B` keeps the old layout.
+
+**M3. Sustained load, Hexagon vs Vulkan.** Qwen3.5-4B with its drafter, 512-token prose answers back to back, phone on battery **in front of a fan**.
+
+| | Hexagon | Vulkan |
+| :--- | :---: | :---: |
+| Duration, runs | 10 min, 21 | 17 min, 29 (one short break after 7 min) |
+| Mean (lowest–highest) tok/s | `23.4` (21.7–24.6) | `23.6` (21.5–26.8) |
+| First five → last five runs | `23.9` → `23.2` | `22.5` → `24.5` |
+| Battery temperature | `28.7` → `32.5 °C` | `29.7` → `32.2 °C` at most |
+| GPU clock limit | 903 MHz | 903 MHz (one sample at 834) |
+| Battery used | 7 points | 9 points |
+| Tokens per battery point | about 1,530 | about 1,650 |
+
+**No thermal or battery advantage of the NPU was measured.** Neither backend was limited by heat with the fan on, so this does not say which one lasts longer without a fan. Battery is read in whole points, so that difference is within the error.
+
+**M4. Found on the phone.**
+
+- **First HVX job after a pause.** On the S24 Ultra, one vector instruction on a worker thread could lose its result in the first HVX job after the unit had been idle, leaving 32 wrong floats. On `Qwen4-35B-A3B` this changed the logits in up to 1 of 50 tokens in stress tests. Waiting does not help (16 of 1,679 first jobs wrong after a 20 µs wait); a 10 µs throwaway HVX job does (0 of 1,725). Every op now does this after 100 µs idle. The fault also exists in builds before this section, at a lower rate.
+- **`Qwen4-35B-A3B` is unchanged:** logits hash equal to the known-good value in 7 of 7 runs of the final build (4 × 16 and 3 × 64 tokens). Speed in three alternating pairs of 64 tokens: `945272a` `9.13`, `9.06`, `9.45`; final `9.32`, `9.07`, `9.04` tok/s.
+- RMSNorm now uses `1/sqrt` instead of `powf(-0.5)`. Last bits can differ, and 1 of 24 comparison texts changed against `945272a` (Gemma 4 E2B, Hybrid, prose).
+- **Open: GPU prefill failures on a hot phone.** Five Hybrid runs at about 42 °C, charging, lost the Vulkan device (`vkQueueSubmit` `-4`) and continued on Hexagon; four finished with the right text, one was cut off by its time limit. 18 of 18 runs at 30–31 °C worked, at the same speed as `945272a`. The GPU was limited to 500 MHz shortly after the failures, so heat is the likely cause, but this was not tested.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
