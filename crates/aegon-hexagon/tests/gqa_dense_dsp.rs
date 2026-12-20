@@ -221,8 +221,8 @@ fn gqa_dense_state_layout_and_vhf_roundtrip_all_four_shapes() {
                     assert_eq!(k_off % DATA_ALIGN as usize, 0, "{name} l={l} k_off alignment");
                     assert_eq!(v_off % DATA_ALIGN as usize, 0, "{name} l={l} v_off alignment");
                 }
-                Qwen35HexLayerOff::DeltaNet { .. } => {
-                    panic!("{name}: unexpected DeltaNet layer at {l}");
+                other => {
+                    panic!("{name}: unexpected non-FullAttn layer at {l}: {other:?}");
                 }
             }
             let mut kv = KvLayerF16::new(cfg.num_key_value_heads, cfg.head_dim, kv_cap, false);

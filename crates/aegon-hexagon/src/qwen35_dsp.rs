@@ -6,10 +6,13 @@
 //!   per-head recurrent matrices, and Full-Attention KV caches.
 //! - Statically-mapped `lm_head` slab for 25 GB/s HVX logit projection.
 
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use aegon_core::config::{MoeFfnConfig, Qwen35Config};
+use aegon_core::config::{DenseLayerKind, MoeFfnConfig, Qwen35Config};
+use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink};
 use aegon_core::format::{DATA_ALIGN, DType, align_up};
 use aegon_core::handoff::{
     HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
@@ -30,14 +33,14 @@ use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::qwen4_moe_dsp::{
     EXP_FMT_Q3_STRIPE, EXP_FMT_Q4_STRIPE, ExpertNames, HexagonExpertCache,
     MAX_BATCH_LOOKAHEAD_EXPERTS, MoeExpertStore, Q4_LAYER_FLAG_KV_FP16, Q4_LAYER_FLAG_NO_QK_NORM,
-    Q4_LAYER_FLAG_NO_SHEXP_GATE, Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS, Q4_LAYER_FLAG_STD_RESIDUAL,
-    Q4_LAYER_FLAG_UNGATED_ATTN, Q4_PREFILL_MAX_B, Q4_PREFILL_MISS_CHUNK,
-    Q4P_FLAG_EXP_DN_Q4_STRIPE, Q4P_FLAG_EXP_Q3_STRIPE, Q4P_FLAG_EXP_Q4_STRIPE, Qwen4ExpGroup,
-    Qwen4LayerDesc, Qwen4MoeStepDesc, Qwen4PrefillDesc, Qwen4RouteOut, open_step_link_raw,
-    run_miss_jobs, run_miss_jobs_in_scope, run_miss_jobs_opt, run_miss_jobs_opt_in_scope,
-    sync_miss_ptrs_fastrpc,
+    Q4_LAYER_FLAG_NO_SHEXP_GATE, Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS, Q4_LAYER_FLAG_SHORTCONV,
+    Q4_LAYER_FLAG_STD_RESIDUAL, Q4_LAYER_FLAG_UNGATED_ATTN, Q4_PREFILL_MAX_B,
+    Q4_PREFILL_MISS_CHUNK, Q4P_FLAG_EXP_DN_Q4_STRIPE, Q4P_FLAG_EXP_Q3_STRIPE,
+    Q4P_FLAG_EXP_Q4_STRIPE, Qwen4ExpGroup, Qwen4LayerDesc, Qwen4MoeStepDesc, Qwen4PrefillDesc,
+    Qwen4RouteOut, open_step_link_raw, run_miss_jobs, run_miss_jobs_in_scope, run_miss_jobs_opt,
+    run_miss_jobs_opt_in_scope, sync_miss_ptrs_fastrpc,
 };
-use crate::step_link::{StepLink, StepLinkMem};
+use crate::step_link::{METHOD_STEP_LINK_SERVE, StepLink, StepLinkMem};
 use crate::{
     MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hvx_stripe_enabled,
     mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2, pack_mat_dtype,
@@ -46,19 +49,107 @@ use crate::{
 
 const MAX_SLAB_LAYERS: usize = 16;
 const LAYERS_PER_SLAB: usize = 6; // 24 -> 4 slabs (~240 MB), 32 -> 6 slabs (~330 MB), 42 -> 7 slabs
+pub const MAX_VERIFY_BATCH_DELTANET: usize = 4; // 3 snapshot slots (exact 634fa44 budget for Qwen3.5)
+pub const MAX_VERIFY_BATCH_NO_DELTANET: usize = 8; // 7 snapshot slots (DSpark K <= 7 for non-DeltaNet)
+const MAX_VERIFY_BATCH: usize = MAX_VERIFY_BATCH_NO_DELTANET;
+const AEGON_AUX_TAP_MAX_LAYERS: usize = 8;
+
+/// Maximum speculative verify batch size for `cfg`:
+/// - Any DeltaNet layer => `4` (3 snapshot slots, matching commit `634fa44` so Qwen3.5 2B/4B/9B
+///   do not lose tens/hundreds of MiB of DSP VA & RAM to unused DeltaNet snapshot slots).
+/// - No DeltaNet layers (GqaDense, MiniCPM5, LFM3, LFM2.5) => `8` (7 snapshot slots, DSpark `K <= 7`).
+#[inline]
+pub fn max_verify_batch_for_config(cfg: &Qwen35Config) -> usize {
+    let has_deltanet = (0..cfg.num_hidden_layers)
+        .any(|l| cfg.layer_kind(l) == DenseLayerKind::DeltaNet);
+    if has_deltanet {
+        MAX_VERIFY_BATCH_DELTANET
+    } else {
+        MAX_VERIFY_BATCH_NO_DELTANET
+    }
+}
+
+/// Compute `(max_verify_batch, snap_step_stride, snap_total_bytes)` for `cfg` and `kv_capacity`.
+pub fn qwen35_snap_budget_bytes(cfg: &Qwen35Config, kv_capacity: usize) -> (usize, usize, u64) {
+    let state_layout = Qwen35HexStateLayout::from_config(cfg, kv_capacity);
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let mut snap_cursor = 0u64;
+    for off in &state_layout.layers {
+        match *off {
+            Qwen35HexLayerOff::FullAttn { .. } => {}
+            Qwen35HexLayerOff::SlidingAttn { .. } => {
+                let slot_kv_bytes = (kv_dim * 2) as u64;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                snap_cursor += slot_kv_bytes;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                snap_cursor += slot_kv_bytes;
+            }
+            Qwen35HexLayerOff::DeltaNet { .. } => {
+                let conv_bytes = (state_layout.conv_len * 4) as u64;
+                let s_bytes = (state_layout.s_len * 4) as u64;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                snap_cursor += conv_bytes;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                snap_cursor += s_bytes;
+            }
+            Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
+                let conv_bytes = (conv_len * 4) as u64;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                snap_cursor += conv_bytes;
+            }
+        }
+    }
+    let max_b = max_verify_batch_for_config(cfg);
+    let snap_step_stride = align_up(snap_cursor, DATA_ALIGN) as usize;
+    let snap_total_bytes = if snap_step_stride > 0 {
+        align_up(((max_b - 1) * snap_step_stride) as u64, 4096)
+    } else {
+        0
+    };
+    (max_b, snap_step_stride, snap_total_bytes)
+}
+
+/// Exact static CDSP mapped-VA footprint (`static_mapped_bytes`) accounted by `Qwen35HexagonModel::load`.
+pub fn qwen35_static_mapped_bytes(
+    total_slab_bytes: u64,
+    lm_head_size: usize,
+    meta_size: usize,
+    state_total_bytes: usize,
+    snap_total_bytes: u64,
+    has_moe: bool,
+) -> u64 {
+    total_slab_bytes
+        .saturating_add(lm_head_size as u64)
+        .saturating_add(meta_size as u64)
+        .saturating_add(state_total_bytes as u64)
+        .saturating_add(snap_total_bytes)
+        .saturating_add(if has_moe {
+            align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096)
+        } else {
+            0
+        })
+}
 
 /// Conservative usable 32-bit CDSP SMMU VA window for statically mapped rpcmem (~2.3 GiB).
 pub const HEXAGON_MAX_MAPPED_RPCMEM_BYTES: u64 = 2355 * 1024 * 1024;
 
+pub const QWEN35_LAYER_DELTANET: u32 = 0;
+pub const QWEN35_LAYER_FULL_ATTN: u32 = 1;
+pub const QWEN35_LAYER_SLIDING_ATTN: u32 = 2;
+pub const QWEN35_LAYER_SHORTCONV: u32 = 3;
+
 pub const QWEN35_SLAB_FLAG_QK_NORM: u32 = 1 << 0;
 pub const QWEN35_SLAB_FLAG_GATED_ATTN: u32 = 1 << 1;
+pub const QWEN35_SLAB_FLAG_SANDWICH_NORM: u32 = 1 << 2;
+pub const QWEN35_SLAB_FLAG_HEAD_GATE: u32 = 1 << 3;
+pub const QWEN35_SLAB_FLAG_DUAL_ROPE: u32 = 1 << 4;
 
-/// Validate that `cfg` fits the Hexagon v75 Qwen3.5 / GqaDense (dense or MoE) DSP kernel limits.
+/// Validate that `cfg` fits the Hexagon v75 Qwen3.5 / GqaDense / LFM (dense or MoE) DSP kernel limits.
 pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> {
     if cfg.num_hidden_layers == 0 {
         return Err("Hexagon Qwen3.5/GqaDense requires num_hidden_layers > 0".into());
     }
-    if cfg.full_attention_interval == 0 {
+    if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
         return Err("Hexagon Qwen3.5/GqaDense requires full_attention_interval > 0".into());
     }
     if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || cfg.hidden_size % 256 != 0 {
@@ -115,7 +206,7 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
             "Hexagon Qwen3.5/GqaDense requires kv_dim=n_kv*head_dim in 1..=4096, got {kv_dim}"
         ));
     }
-    let has_deltanet = (0..cfg.num_hidden_layers).any(|l| !cfg.is_full_attention(l));
+    let has_deltanet = (0..cfg.num_hidden_layers).any(|l| cfg.layer_kind(l) == DenseLayerKind::DeltaNet);
     if has_deltanet
         && (cfg.ssm_num_v_heads == 0 || cfg.ssm_num_k_heads == 0 || cfg.ssm_conv_kernel < 1)
     {
@@ -123,6 +214,40 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
             "Hexagon DeltaNet layers require ssm_num_v_heads>0, ssm_num_k_heads>0, ssm_conv_kernel>=1 (got v={} k={} conv={})",
             cfg.ssm_num_v_heads, cfg.ssm_num_k_heads, cfg.ssm_conv_kernel
         ));
+    }
+    if let Some(cm) = &cfg.conv_mix {
+        if cm.layer_kinds.len() != cfg.num_hidden_layers {
+            return Err(format!(
+                "Hexagon conv_mix.layer_kinds len ({}) != num_hidden_layers ({})",
+                cm.layer_kinds.len(),
+                cfg.num_hidden_layers
+            ));
+        }
+        let has_sc = cm.layer_kinds.contains(&DenseLayerKind::ShortConv);
+        if has_sc && (cm.conv_kernel < 2 || cm.conv_kernel > 8) {
+            return Err(format!(
+                "Hexagon ShortConv requires conv_kernel in 2..=8, got {}",
+                cm.conv_kernel
+            ));
+        }
+        let has_sw = cm.layer_kinds.contains(&DenseLayerKind::SlidingAttn);
+        if has_sw {
+            if cm.sliding_window == 0 {
+                return Err("Hexagon SlidingAttn requires sliding_window > 0".into());
+            }
+            if cfg.head_dim > 128 {
+                return Err(format!(
+                    "Hexagon SlidingAttn dual-RoPE requires head_dim <= 128, got {}",
+                    cfg.head_dim
+                ));
+            }
+        }
+        if cm.head_gate && cfg.num_attention_heads > 64 {
+            return Err(format!(
+                "Hexagon head_gate requires num_attention_heads <= 64, got {}",
+                cfg.num_attention_heads
+            ));
+        }
     }
     if let Some(moe) = &cfg.moe {
         if moe.first_moe_layer > cfg.num_hidden_layers {
@@ -168,10 +293,13 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
                 ));
             }
             for l in moe.first_moe_layer..cfg.num_hidden_layers {
-                if !cfg.is_full_attention(l) {
-                    return Err(format!(
-                        "Hexagon GqaDense+MoE requires full-attention on MoE layer {l}"
-                    ));
+                match cfg.layer_kind(l) {
+                    DenseLayerKind::FullAttn | DenseLayerKind::ShortConv => {}
+                    other => {
+                        return Err(format!(
+                            "Hexagon GqaDense+MoE supports FullAttn or ShortConv on MoE layer {l}, got {other:?}"
+                        ));
+                    }
                 }
             }
         }
@@ -211,12 +339,18 @@ pub enum Qwen35HexLayerOff {
     /// (`2*j`) and elements `32..64` occupy odd halfword lanes (`2*j + 1`), matching
     /// `hvx_store_f32_as_vhf` and `Q6_Wqf32_vmpy_VhfVhf` in `dsp/aegon_dsp/aegon_dsp_skel.c`.
     FullAttn { k_off: usize, v_off: usize },
+    /// Sliding-window zero-shuffle HVX `Vhf` FP16 head-major ring `[n_kv][cap][head_dim]`
+    /// (`cap == sliding_window`, token `p` stored at ring slot `p % cap`).
+    SlidingAttn { k_off: usize, v_off: usize, cap: usize },
     /// Gated DeltaNet f32 state: `conv` (`[(ssm_conv_kernel - 1)][qkv_dim]`, oldest row first) and
     /// `s` (`[ssm_num_v_heads][d_k][d_v]`, row-major) — identical to canonical layout.
     DeltaNet { conv_off: usize, s_off: usize },
+    /// Causal gated ShortConv f32 state: `conv` (`[(conv_kernel - 1)][hidden_size]`, oldest row
+    /// first; canonical `RecurrentLayerState.s` is empty).
+    ShortConv { conv_off: usize, conv_len: usize },
 }
 
-/// Exact byte layout of Hexagon's persistent Qwen3.5 rpcmem state buffer (`state_ptr`).
+/// Exact byte layout of Hexagon's persistent Qwen3.5 / LFM rpcmem state buffer (`state_ptr`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Qwen35HexStateLayout {
     pub vocab_size: usize,
@@ -237,29 +371,57 @@ impl Qwen35HexStateLayout {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let conv_len = cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim;
         let s_len = cfg.ssm_num_v_heads * d_k * d_v;
+        let sc_conv_len = cfg
+            .conv_mix
+            .as_ref()
+            .map_or(0, |m| m.conv_kernel.saturating_sub(1) * cfg.hidden_size);
+        let sw = cfg.conv_mix.as_ref().map_or(0, |m| m.sliding_window);
 
         let mut st_cursor = 0u64;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for l in 0..cfg.num_hidden_layers {
-            if cfg.is_full_attention(l) {
-                let bytes = (kv_capacity * kv_dim * 2) as u64;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let k_off = st_cursor as usize;
-                st_cursor += bytes;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let v_off = st_cursor as usize;
-                st_cursor += bytes;
-                layers.push(Qwen35HexLayerOff::FullAttn { k_off, v_off });
-            } else {
-                let conv_bytes = (conv_len * 4) as u64;
-                let s_bytes = (s_len * 4) as u64;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let conv_off = st_cursor as usize;
-                st_cursor += conv_bytes;
-                st_cursor = align_up(st_cursor, DATA_ALIGN);
-                let s_off = st_cursor as usize;
-                st_cursor += s_bytes;
-                layers.push(Qwen35HexLayerOff::DeltaNet { conv_off, s_off });
+            match cfg.layer_kind(l) {
+                DenseLayerKind::FullAttn => {
+                    let bytes = (kv_capacity * kv_dim * 2) as u64;
+                    st_cursor = align_up(st_cursor, DATA_ALIGN);
+                    let k_off = st_cursor as usize;
+                    st_cursor += bytes;
+                    st_cursor = align_up(st_cursor, DATA_ALIGN);
+                    let v_off = st_cursor as usize;
+                    st_cursor += bytes;
+                    layers.push(Qwen35HexLayerOff::FullAttn { k_off, v_off });
+                }
+                DenseLayerKind::SlidingAttn => {
+                    let bytes = (sw * kv_dim * 2) as u64;
+                    st_cursor = align_up(st_cursor, DATA_ALIGN);
+                    let k_off = st_cursor as usize;
+                    st_cursor += bytes;
+                    st_cursor = align_up(st_cursor, DATA_ALIGN);
+                    let v_off = st_cursor as usize;
+                    st_cursor += bytes;
+                    layers.push(Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap: sw });
+                }
+                DenseLayerKind::DeltaNet => {
+                    let conv_bytes = (conv_len * 4) as u64;
+                    let s_bytes = (s_len * 4) as u64;
+                    st_cursor = align_up(st_cursor, DATA_ALIGN);
+                    let conv_off = st_cursor as usize;
+                    st_cursor += conv_bytes;
+                    st_cursor = align_up(st_cursor, DATA_ALIGN);
+                    let s_off = st_cursor as usize;
+                    st_cursor += s_bytes;
+                    layers.push(Qwen35HexLayerOff::DeltaNet { conv_off, s_off });
+                }
+                DenseLayerKind::ShortConv => {
+                    let conv_bytes = (sc_conv_len * 4) as u64;
+                    st_cursor = align_up(st_cursor, DATA_ALIGN);
+                    let conv_off = st_cursor as usize;
+                    st_cursor += conv_bytes;
+                    layers.push(Qwen35HexLayerOff::ShortConv {
+                        conv_off,
+                        conv_len: sc_conv_len,
+                    });
+                }
             }
         }
         let total_bytes = align_up(st_cursor, 4096) as usize;
@@ -278,6 +440,11 @@ impl Qwen35HexStateLayout {
     #[inline]
     pub fn kv_tensor_bytes(&self) -> usize {
         self.n_kv * self.kv_capacity * self.head_dim * 2
+    }
+
+    #[inline]
+    pub fn kv_tensor_bytes_for_cap(&self, cap: usize) -> usize {
+        self.n_kv * cap * self.head_dim * 2
     }
 }
 
@@ -424,6 +591,28 @@ pub fn import_qwen35_state_into_bytes(
                     ));
                 }
             }
+            (Qwen35HexLayerOff::SlidingAttn { cap: exp_cap, .. }, LayerState::Kv(kv)) => {
+                if kv.n_kv != layout.n_kv || kv.head_dim != layout.head_dim {
+                    return Err(format!(
+                        "handoff layer {l}: sliding kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
+                        kv.n_kv, kv.head_dim, layout.n_kv, layout.head_dim
+                    ));
+                }
+                if !kv.sliding || kv.cap != *exp_cap {
+                    return Err(format!(
+                        "handoff layer {l}: sliding layer expects sliding=true cap={exp_cap}, got sliding={} cap={}",
+                        kv.sliding, kv.cap
+                    ));
+                }
+                let expected = kv.n_kv * kv.cap * kv.head_dim;
+                if kv.k.len() != expected || kv.v.len() != expected {
+                    return Err(format!(
+                        "handoff layer {l}: sliding kv buffer len mismatch (k={}, v={}, expected={expected})",
+                        kv.k.len(),
+                        kv.v.len()
+                    ));
+                }
+            }
             (Qwen35HexLayerOff::DeltaNet { .. }, LayerState::Recurrent(r)) => {
                 if r.conv.len() != layout.conv_len || r.s.len() != layout.s_len {
                     return Err(format!(
@@ -435,11 +624,20 @@ pub fn import_qwen35_state_into_bytes(
                     ));
                 }
             }
-            (Qwen35HexLayerOff::FullAttn { .. }, _) => {
-                return Err(format!("handoff layer {l}: expected LayerState::Kv for full attention"));
+            (Qwen35HexLayerOff::ShortConv { conv_len, .. }, LayerState::Recurrent(r)) => {
+                if r.conv.len() != *conv_len || !r.s.is_empty() {
+                    return Err(format!(
+                        "handoff layer {l}: ShortConv len mismatch (conv={}, s={}, expected conv={conv_len}, s=0)",
+                        r.conv.len(),
+                        r.s.len()
+                    ));
+                }
             }
-            (Qwen35HexLayerOff::DeltaNet { .. }, _) => {
-                return Err(format!("handoff layer {l}: expected LayerState::Recurrent for DeltaNet"));
+            (Qwen35HexLayerOff::FullAttn { .. } | Qwen35HexLayerOff::SlidingAttn { .. }, _) => {
+                return Err(format!("handoff layer {l}: expected LayerState::Kv for attention"));
+            }
+            (Qwen35HexLayerOff::DeltaNet { .. } | Qwen35HexLayerOff::ShortConv { .. }, _) => {
+                return Err(format!("handoff layer {l}: expected LayerState::Recurrent for recurrent layer"));
             }
         }
     }
@@ -453,8 +651,9 @@ pub fn import_qwen35_state_into_bytes(
     let pos = st.pos;
 
     enum Job<'a> {
-        KvHalf { src: &'a [u16], src_cap: usize, dst_bytes: &'a mut [u8] },
+        KvHalf { src: &'a [u16], src_cap: usize, dst_cap: usize, live_slots: usize, dst_bytes: &'a mut [u8] },
         DeltaNet { conv_src: &'a [f32], s_src: &'a [f32], conv_dst: &'a mut [u8], s_dst: &'a mut [u8] },
+        ShortConv { conv_src: &'a [f32], conv_dst: &'a mut [u8] },
     }
 
     let mut rest = &mut state_bytes[..layout.total_bytes];
@@ -471,8 +670,22 @@ pub fn import_qwen35_state_into_bytes(
                 rest = tail;
                 cursor = *v_off + kv_bytes;
                 if pos > 0 {
-                    jobs.push(Job::KvHalf { src: &kv.k, src_cap: kv.cap, dst_bytes: k_dst });
-                    jobs.push(Job::KvHalf { src: &kv.v, src_cap: kv.cap, dst_bytes: v_dst });
+                    jobs.push(Job::KvHalf { src: &kv.k, src_cap: kv.cap, dst_cap, live_slots: pos, dst_bytes: k_dst });
+                    jobs.push(Job::KvHalf { src: &kv.v, src_cap: kv.cap, dst_cap, live_slots: pos, dst_bytes: v_dst });
+                }
+            }
+            (Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap }, LayerState::Kv(kv)) => {
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(*cap);
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(sw_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + sw_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(sw_bytes);
+                rest = tail;
+                cursor = *v_off + sw_bytes;
+                let live = pos.min(*cap);
+                if live > 0 {
+                    jobs.push(Job::KvHalf { src: &kv.k, src_cap: kv.cap, dst_cap: *cap, live_slots: live, dst_bytes: k_dst });
+                    jobs.push(Job::KvHalf { src: &kv.v, src_cap: kv.cap, dst_cap: *cap, live_slots: live, dst_bytes: v_dst });
                 }
             }
             (Qwen35HexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
@@ -489,17 +702,28 @@ pub fn import_qwen35_state_into_bytes(
                     s_dst,
                 });
             }
+            (Qwen35HexLayerOff::ShortConv { conv_off, conv_len }, LayerState::Recurrent(r)) => {
+                let sc_bytes = *conv_len * 4;
+                let (_, after_pad) = rest.split_at_mut(*conv_off - cursor);
+                let (conv_dst, tail) = after_pad.split_at_mut(sc_bytes);
+                rest = tail;
+                cursor = *conv_off + sc_bytes;
+                jobs.push(Job::ShortConv {
+                    conv_src: &r.conv,
+                    conv_dst,
+                });
+            }
             _ => unreachable!(),
         }
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf { src, src_cap, dst_bytes } => {
+        Job::KvHalf { src, src_cap, dst_cap: layer_dst_cap, live_slots, dst_bytes } => {
             let row_bytes = hd * 2;
             for h in 0..n_kv {
                 let src_head = h * src_cap * hd;
-                let dst_head = h * dst_cap * row_bytes;
-                for p in 0..pos {
+                let dst_head = h * layer_dst_cap * row_bytes;
+                for p in 0..live_slots {
                     let s_off = src_head + p * hd;
                     let d_off = dst_head + p * row_bytes;
                     vhf_pack_f16_row_to_le_bytes(
@@ -512,6 +736,9 @@ pub fn import_qwen35_state_into_bytes(
         Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             copy_f32_to_le_bytes(conv_src, conv_dst);
             copy_f32_to_le_bytes(s_src, s_dst);
+        }
+        Job::ShortConv { conv_src, conv_dst } => {
+            copy_f32_to_le_bytes(conv_src, conv_dst);
         }
     };
 
@@ -584,9 +811,12 @@ pub fn export_qwen35_state_from_bytes(
         out.layers.clear();
         out.layers.reserve(layout.layers.len());
         for off in &layout.layers {
-            match off {
+            match *off {
                 Qwen35HexLayerOff::FullAttn { .. } => {
                     out.layers.push(LayerState::Kv(KvLayerF16::new(n_kv, hd, cap, false)));
+                }
+                Qwen35HexLayerOff::SlidingAttn { cap: sw_cap, .. } => {
+                    out.layers.push(LayerState::Kv(KvLayerF16::new(n_kv, hd, sw_cap, true)));
                 }
                 Qwen35HexLayerOff::DeltaNet { .. } => {
                     out.layers.push(LayerState::Recurrent(RecurrentLayerState {
@@ -594,14 +824,24 @@ pub fn export_qwen35_state_from_bytes(
                         s: vec![0.0; layout.s_len],
                     }));
                 }
+                Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
+                    out.layers.push(LayerState::Recurrent(RecurrentLayerState {
+                        conv: vec![0.0; conv_len],
+                        s: Vec::new(),
+                    }));
+                }
             }
         }
     } else {
         for (off, slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
-            match off {
+            match *off {
                 Qwen35HexLayerOff::FullAttn { .. } => match slot {
                     LayerState::Kv(kv) => kv.reshape(n_kv, hd, cap, false),
                     _ => *slot = LayerState::Kv(KvLayerF16::new(n_kv, hd, cap, false)),
+                },
+                Qwen35HexLayerOff::SlidingAttn { cap: sw_cap, .. } => match slot {
+                    LayerState::Kv(kv) => kv.reshape(n_kv, hd, sw_cap, true),
+                    _ => *slot = LayerState::Kv(KvLayerF16::new(n_kv, hd, sw_cap, true)),
                 },
                 Qwen35HexLayerOff::DeltaNet { .. } => match slot {
                     LayerState::Recurrent(r) => {
@@ -615,13 +855,26 @@ pub fn export_qwen35_state_from_bytes(
                         });
                     }
                 },
+                Qwen35HexLayerOff::ShortConv { conv_len, .. } => match slot {
+                    LayerState::Recurrent(r) => {
+                        r.conv.resize(conv_len, 0.0);
+                        r.s.clear();
+                    }
+                    _ => {
+                        *slot = LayerState::Recurrent(RecurrentLayerState {
+                            conv: vec![0.0; conv_len],
+                            s: Vec::new(),
+                        });
+                    }
+                },
             }
         }
     }
 
     enum Job<'a> {
-        KvHalf { src_bytes: &'a [u8], dst: &'a mut [u16] },
+        KvHalf { src_bytes: &'a [u8], layer_cap: usize, live_slots: usize, dst: &'a mut [u16] },
         DeltaNet { conv_src: &'a [u8], s_src: &'a [u8], conv_dst: &'a mut [f32], s_dst: &'a mut [f32] },
+        ShortConv { conv_src: &'a [u8], conv_dst: &'a mut [f32] },
     }
 
     let mut jobs: Vec<Job<'_>> = Vec::with_capacity(layout.layers.len() * 2);
@@ -631,10 +884,32 @@ pub fn export_qwen35_state_from_bytes(
                 if pos > 0 {
                     jobs.push(Job::KvHalf {
                         src_bytes: &state_bytes[*k_off..*k_off + kv_bytes],
+                        layer_cap: cap,
+                        live_slots: pos,
                         dst: &mut kv.k,
                     });
                     jobs.push(Job::KvHalf {
                         src_bytes: &state_bytes[*v_off..*v_off + kv_bytes],
+                        layer_cap: cap,
+                        live_slots: pos,
+                        dst: &mut kv.v,
+                    });
+                }
+            }
+            (Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap: sw_cap }, LayerState::Kv(kv)) => {
+                let live = pos.min(*sw_cap);
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(*sw_cap);
+                if live > 0 {
+                    jobs.push(Job::KvHalf {
+                        src_bytes: &state_bytes[*k_off..*k_off + sw_bytes],
+                        layer_cap: *sw_cap,
+                        live_slots: live,
+                        dst: &mut kv.k,
+                    });
+                    jobs.push(Job::KvHalf {
+                        src_bytes: &state_bytes[*v_off..*v_off + sw_bytes],
+                        layer_cap: *sw_cap,
+                        live_slots: live,
                         dst: &mut kv.v,
                     });
                 }
@@ -647,17 +922,24 @@ pub fn export_qwen35_state_from_bytes(
                     s_dst: &mut r.s,
                 });
             }
+            (Qwen35HexLayerOff::ShortConv { conv_off, conv_len }, LayerState::Recurrent(r)) => {
+                let sc_bytes = *conv_len * 4;
+                jobs.push(Job::ShortConv {
+                    conv_src: &state_bytes[*conv_off..*conv_off + sc_bytes],
+                    conv_dst: &mut r.conv,
+                });
+            }
             _ => unreachable!(),
         }
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf { src_bytes, dst } => {
+        Job::KvHalf { src_bytes, layer_cap, live_slots, dst } => {
             let row_bytes = hd * 2;
             for h in 0..n_kv {
-                let src_head = h * cap * row_bytes;
-                let dst_head = h * cap * hd;
-                for p in 0..pos {
+                let src_head = h * layer_cap * row_bytes;
+                let dst_head = h * layer_cap * hd;
+                for p in 0..live_slots {
                     let s_off = src_head + p * row_bytes;
                     let d_off = dst_head + p * hd;
                     vhf_unpack_le_bytes_to_f16_row(
@@ -670,6 +952,9 @@ pub fn export_qwen35_state_from_bytes(
         Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             copy_le_bytes_to_f32(conv_src, conv_dst);
             copy_le_bytes_to_f32(s_src, s_dst);
+        }
+        Job::ShortConv { conv_src, conv_dst } => {
+            copy_le_bytes_to_f32(conv_src, conv_dst);
         }
     };
 
@@ -800,6 +1085,45 @@ pub fn import_qwen35_vhf_into_bytes(
                 }
             }
             (
+                Qwen35HexLayerOff::SlidingAttn { cap: exp_cap, .. },
+                VhfLayerRef::Kv {
+                    n_kv,
+                    head_dim,
+                    cap,
+                    head_stride_slots,
+                    live_slots,
+                    sliding,
+                    k,
+                    v,
+                },
+            ) => {
+                if *n_kv != layout.n_kv || *head_dim != layout.head_dim {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding kv shape mismatch ({n_kv},{head_dim}) != ({},{})",
+                        layout.n_kv, layout.head_dim
+                    ));
+                }
+                if !*sliding || *cap != *exp_cap {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding expects sliding=true cap={exp_cap}, got sliding={sliding} cap={cap}"
+                    ));
+                }
+                let need = pos.min(*exp_cap);
+                if *live_slots < need || *head_stride_slots < need {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding live={live_slots}/stride={head_stride_slots} < {need}"
+                    ));
+                }
+                let min_bytes = (*n_kv) * (*head_stride_slots) * (*head_dim) * 2;
+                if k.len() < min_bytes || v.len() < min_bytes {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding kv bytes ({},{}) < expected {min_bytes}",
+                        k.len(),
+                        v.len()
+                    ));
+                }
+            }
+            (
                 Qwen35HexLayerOff::DeltaNet { .. },
                 VhfLayerRef::Recurrent { conv_bytes: cb, s_bytes: sb },
             ) => {
@@ -811,10 +1135,23 @@ pub fn import_qwen35_vhf_into_bytes(
                     ));
                 }
             }
-            (Qwen35HexLayerOff::FullAttn { .. }, _) => {
+            (
+                Qwen35HexLayerOff::ShortConv { conv_len, .. },
+                VhfLayerRef::Recurrent { conv_bytes: cb, s_bytes: sb },
+            ) => {
+                let sc_bytes = *conv_len * 4;
+                if cb.len() != sc_bytes || !sb.is_empty() {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} ShortConv bytes (conv={}, s={}) != ({sc_bytes}, 0)",
+                        cb.len(),
+                        sb.len()
+                    ));
+                }
+            }
+            (Qwen35HexLayerOff::FullAttn { .. } | Qwen35HexLayerOff::SlidingAttn { .. }, _) => {
                 return Err(format!("qwen35 hexagon vhf import: layer {l} expected VhfLayerRef::Kv"));
             }
-            (Qwen35HexLayerOff::DeltaNet { .. }, _) => {
+            (Qwen35HexLayerOff::DeltaNet { .. } | Qwen35HexLayerOff::ShortConv { .. }, _) => {
                 return Err(format!("qwen35 hexagon vhf import: layer {l} expected VhfLayerRef::Recurrent"));
             }
         }
@@ -827,8 +1164,9 @@ pub fn import_qwen35_vhf_into_bytes(
     let row_bytes = hd * 2;
 
     enum Job<'a> {
-        KvHalf { src: &'a [u8], src_stride: usize, dst: &'a mut [u8] },
+        KvHalf { src: &'a [u8], src_stride: usize, dst_cap: usize, live_slots: usize, dst: &'a mut [u8] },
         DeltaNet { conv_src: &'a [u8], s_src: &'a [u8], conv_dst: &'a mut [u8], s_dst: &'a mut [u8] },
+        ShortConv { conv_src: &'a [u8], conv_dst: &'a mut [u8] },
     }
 
     let mut rest = &mut state_bytes[..layout.total_bytes];
@@ -848,8 +1186,25 @@ pub fn import_qwen35_vhf_into_bytes(
                 rest = tail;
                 cursor = *v_off + kv_bytes;
                 if pos > 0 {
-                    jobs.push(Job::KvHalf { src: k, src_stride: *head_stride_slots, dst: k_dst });
-                    jobs.push(Job::KvHalf { src: v, src_stride: *head_stride_slots, dst: v_dst });
+                    jobs.push(Job::KvHalf { src: k, src_stride: *head_stride_slots, dst_cap, live_slots: pos, dst: k_dst });
+                    jobs.push(Job::KvHalf { src: v, src_stride: *head_stride_slots, dst_cap, live_slots: pos, dst: v_dst });
+                }
+            }
+            (
+                Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap },
+                VhfLayerRef::Kv { head_stride_slots, k, v, .. },
+            ) => {
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(*cap);
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(sw_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + sw_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(sw_bytes);
+                rest = tail;
+                cursor = *v_off + sw_bytes;
+                let live = pos.min(*cap);
+                if live > 0 {
+                    jobs.push(Job::KvHalf { src: k, src_stride: *head_stride_slots, dst_cap: *cap, live_slots: live, dst: k_dst });
+                    jobs.push(Job::KvHalf { src: v, src_stride: *head_stride_slots, dst_cap: *cap, live_slots: live, dst: v_dst });
                 }
             }
             (
@@ -864,20 +1219,31 @@ pub fn import_qwen35_vhf_into_bytes(
                 cursor = *s_off + s_bytes;
                 jobs.push(Job::DeltaNet { conv_src: cb, s_src: sb, conv_dst, s_dst });
             }
+            (
+                Qwen35HexLayerOff::ShortConv { conv_off, conv_len },
+                VhfLayerRef::Recurrent { conv_bytes: cb, .. },
+            ) => {
+                let sc_bytes = *conv_len * 4;
+                let (_, after_pad) = rest.split_at_mut(*conv_off - cursor);
+                let (conv_dst, tail) = after_pad.split_at_mut(sc_bytes);
+                rest = tail;
+                cursor = *conv_off + sc_bytes;
+                jobs.push(Job::ShortConv { conv_src: cb, conv_dst });
+            }
             _ => unreachable!(),
         }
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf { src, src_stride, dst } => {
-            if n_kv == 1 || (pos == dst_cap && src_stride == dst_cap) {
-                let bytes = n_kv * pos * row_bytes;
+        Job::KvHalf { src, src_stride, dst_cap: layer_dst_cap, live_slots, dst } => {
+            if n_kv == 1 || (live_slots == layer_dst_cap && src_stride == layer_dst_cap) {
+                let bytes = n_kv * live_slots * row_bytes;
                 dst[..bytes].copy_from_slice(&src[..bytes]);
             } else {
-                let copy_bytes = pos * row_bytes;
+                let copy_bytes = live_slots * row_bytes;
                 for h in 0..n_kv {
                     let so = h * src_stride * row_bytes;
-                    let d_o = h * dst_cap * row_bytes;
+                    let d_o = h * layer_dst_cap * row_bytes;
                     dst[d_o..d_o + copy_bytes].copy_from_slice(&src[so..so + copy_bytes]);
                 }
             }
@@ -885,6 +1251,9 @@ pub fn import_qwen35_vhf_into_bytes(
         Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             conv_dst.copy_from_slice(conv_src);
             s_dst.copy_from_slice(s_src);
+        }
+        Job::ShortConv { conv_src, conv_dst } => {
+            conv_dst.copy_from_slice(conv_src);
         }
     };
 
@@ -950,15 +1319,139 @@ pub fn build_qwen35_hexagon_vhf_layers<'a>(
                     v: &state_bytes[v_off..v_off + kv_bytes],
                 });
             }
+            Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap } => {
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(cap);
+                layers.push(VhfLayerRef::Kv {
+                    n_kv: layout.n_kv,
+                    head_dim: layout.head_dim,
+                    cap,
+                    head_stride_slots: cap,
+                    live_slots: pos.min(cap),
+                    sliding: true,
+                    k: &state_bytes[k_off..k_off + sw_bytes],
+                    v: &state_bytes[v_off..v_off + sw_bytes],
+                });
+            }
             Qwen35HexLayerOff::DeltaNet { conv_off, s_off } => {
                 layers.push(VhfLayerRef::Recurrent {
                     conv_bytes: &state_bytes[conv_off..conv_off + conv_bytes],
                     s_bytes: &state_bytes[s_off..s_off + s_bytes],
                 });
             }
+            Qwen35HexLayerOff::ShortConv { conv_off, conv_len } => {
+                let sc_bytes = conv_len * 4;
+                layers.push(VhfLayerRef::Recurrent {
+                    conv_bytes: &state_bytes[conv_off..conv_off + sc_bytes],
+                    s_bytes: &[],
+                });
+            }
         }
     }
     Ok(layers)
+}
+
+#[doc(hidden)]
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct AegonAuxTapCfg {
+    pub tap_buf_dsp_va: u32,
+    pub row_stride_f32: u32,
+    pub hs: u32,
+    pub num_taps: u32,
+    pub tap_layers: [u32; AEGON_AUX_TAP_MAX_LAYERS],
+}
+const _: () = assert!(std::mem::size_of::<AegonAuxTapCfg>() == 48);
+
+/// Tracks which session (`session_id >= 1`, or `0` when DSP `g_aux_tap` is disabled) owns the
+/// global DSP `g_aux_tap` register on a shared [`Qwen35HexagonModel`] handle.
+///
+/// In the normal single-session case (with or without taps), `ensure_active` executes a single
+/// `AtomicU64::load(Acquire)` and performs zero mutex or FastRPC calls.
+#[doc(hidden)]
+pub struct AuxTapOwnerTracker {
+    next_id: AtomicU64,
+    owner: AtomicU64,
+    lock: Mutex<()>,
+}
+
+impl AuxTapOwnerTracker {
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            owner: AtomicU64::new(0),
+            lock: Mutex::new(()),
+        }
+    }
+
+    pub fn alloc_session_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn current_owner(&self) -> u64 {
+        self.owner.load(Ordering::Acquire)
+    }
+
+    /// Ensure DSP `g_aux_tap` reflects `session_id`'s desired config (`Some(cfg)` or `None` for
+    /// disabled) before running a DSP forward/verify/prefill step.
+    pub fn ensure_active<F>(
+        &self,
+        session_id: u64,
+        desired: Option<&AegonAuxTapCfg>,
+        mut send: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&AegonAuxTapCfg) -> Result<(), String>,
+    {
+        let want_owner = if desired.is_some() { session_id } else { 0 };
+        if self.owner.load(Ordering::Acquire) == want_owner {
+            return Ok(());
+        }
+        let _guard = self.lock.lock().unwrap();
+        if self.owner.load(Ordering::Acquire) == want_owner {
+            return Ok(());
+        }
+        let zero = AegonAuxTapCfg::default();
+        let cfg = desired.unwrap_or(&zero);
+        send(cfg)?;
+        self.owner.store(want_owner, Ordering::Release);
+        Ok(())
+    }
+
+    /// Disable DSP `g_aux_tap` only if `session_id` currently owns it (called before freeing a
+    /// session's tap rpcmem on `set_aux_hidden_layers` or `Drop`). Leaves another session's active
+    /// tap completely untouched.
+    pub fn release_if_owner<F>(&self, session_id: u64, mut send: F) -> Result<(), String>
+    where
+        F: FnMut(&AegonAuxTapCfg) -> Result<(), String>,
+    {
+        if self.owner.load(Ordering::Acquire) != session_id {
+            return Ok(());
+        }
+        let _guard = self.lock.lock().unwrap();
+        if self.owner.load(Ordering::Acquire) != session_id {
+            return Ok(());
+        }
+        let zero = AegonAuxTapCfg::default();
+        send(&zero)?;
+        self.owner.store(0, Ordering::Release);
+        Ok(())
+    }
+
+    /// Install a newly configured tap for `session_id` and mark it as current owner.
+    pub fn install<F>(
+        &self,
+        session_id: u64,
+        cfg: &AegonAuxTapCfg,
+        mut send: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(&AegonAuxTapCfg) -> Result<(), String>,
+    {
+        let _guard = self.lock.lock().unwrap();
+        send(cfg)?;
+        self.owner.store(session_id, Ordering::Release);
+        Ok(())
+    }
 }
 
 #[repr(C)]
@@ -968,7 +1461,7 @@ struct Qwen35LayerDesc {
     is_full_attn: u32,
     attn_norm_off: u32,
     post_attn_norm_off: u32,
-    // DeltaNet offsets
+    // DeltaNet / ShortConv offsets
     qkv_qs_off: u32,
     qkv_sc_off: u32,
     gate_dn_qs_off: u32,
@@ -985,7 +1478,7 @@ struct Qwen35LayerDesc {
     state_s_off: u32,
     snap_conv_off: u32,
     snap_s_off: u32,
-    // Full Attention offsets
+    // Full / Sliding Attention offsets
     q_qs_off: u32,
     q_sc_off: u32,
     k_qs_off: u32,
@@ -1018,8 +1511,11 @@ struct Qwen35LayerDesc {
     ffn_down_hi_off: u32,
     mat_dtypes: u32,
     had_log2_pack: u32,
+    post_op_norm_off: u32,
+    post_ffn_norm_off: u32,
+    head_gate_f32_off: u32,
 }
-const _: () = assert!(std::mem::size_of::<Qwen35LayerDesc>() == 204);
+const _: () = assert!(std::mem::size_of::<Qwen35LayerDesc>() == 216);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1044,9 +1540,11 @@ struct Qwen35SlabDesc {
     snap_step_stride: u32,
     attention_scale: f32,
     flags: u32,
+    conv_kernel: u32,
+    sliding_window: u32,
     layers: [Qwen35LayerDesc; MAX_SLAB_LAYERS],
 }
-const _: () = assert!(std::mem::size_of::<Qwen35SlabDesc>() == 80 + MAX_SLAB_LAYERS * 204);
+const _: () = assert!(std::mem::size_of::<Qwen35SlabDesc>() == 88 + MAX_SLAB_LAYERS * 216);
 
 const MAX_RESTORE_ENTRIES: usize = 64;
 
@@ -1246,6 +1744,13 @@ pub(crate) fn q35_moe_batch_fits_l2(cfg: &Qwen35Config, moe: &MoeFfnConfig, batc
         }
     }
 
+    if cfg.conv_mix.as_ref().is_some_and(|m| m.layer_kinds.contains(&DenseLayerKind::ShortConv)) {
+        let sc_end = OFF_SCRATCH + q35_moe_align128(batch * 3 * hs * 4) + hs_bytes;
+        if sc_end > L2_BYTES {
+            return false;
+        }
+    }
+
     let r_end = OFF_SCRATCH
         + q35_moe_align128(batch * moe.num_experts * 4)
         + 2 * q35_moe_align128(batch * moe.shared_intermediate * 4);
@@ -1266,6 +1771,15 @@ pub(crate) fn compute_q35_moe_max_prefill_batch(
         }
     }
     1
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SlidingRestoreLayer {
+    kv_k_off: u32,
+    kv_v_off: u32,
+    snap_k_off: u32,
+    snap_v_off: u32,
+    cap: usize,
 }
 
 pub struct Qwen35HexagonModel {
@@ -1293,10 +1807,16 @@ pub struct Qwen35HexagonModel {
     meta_final_norm_off: u32,
     state_layout: Qwen35HexStateLayout,
     state_total_bytes: usize,
+    max_verify_batch: usize,
     snap_step_stride: usize,
+    layer_snap_offs: Vec<(u32, u32)>,
     restore_entries: Vec<Qwen35RestoreEntry>,
+    sliding_restore_layers: Vec<SlidingRestoreLayer>,
+    static_mapped_bytes: u64,
+    aux_tap_tracker: AuxTapOwnerTracker,
     final_norm: Vec<f32>,
     inv_freq: Vec<f32>,
+    sliding_inv_freq: Option<Vec<f32>>,
 }
 
 unsafe impl Send for Qwen35HexagonModel {}
@@ -1326,11 +1846,30 @@ impl Qwen35HexagonModel {
         let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
         let mut layer_snap_offs = Vec::with_capacity(cfg.num_hidden_layers);
         let mut restore_entries = Vec::new();
+        let mut sliding_restore_layers = Vec::new();
         for off in &state_layout.layers {
             match *off {
                 Qwen35HexLayerOff::FullAttn { k_off, v_off } => {
                     layer_state_offs.push((k_off as u32, v_off as u32));
                     layer_snap_offs.push((0u32, 0u32));
+                }
+                Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap } => {
+                    layer_state_offs.push((k_off as u32, v_off as u32));
+                    let slot_kv_bytes = (kv_dim * 2) as u64;
+                    snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                    let snap_k_off = snap_cursor as u32;
+                    snap_cursor += slot_kv_bytes;
+                    snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                    let snap_v_off = snap_cursor as u32;
+                    snap_cursor += slot_kv_bytes;
+                    layer_snap_offs.push((snap_k_off, snap_v_off));
+                    sliding_restore_layers.push(SlidingRestoreLayer {
+                        kv_k_off: k_off as u32,
+                        kv_v_off: v_off as u32,
+                        snap_k_off,
+                        snap_v_off,
+                        cap,
+                    });
                 }
                 Qwen35HexLayerOff::DeltaNet { conv_off, s_off } => {
                     let conv_bytes = (state_layout.conv_len * 4) as u64;
@@ -1356,16 +1895,52 @@ impl Qwen35HexagonModel {
                         n_bytes: s_bytes as u32,
                     });
                 }
+                Qwen35HexLayerOff::ShortConv { conv_off, conv_len } => {
+                    let conv_bytes = (conv_len * 4) as u64;
+                    layer_state_offs.push((conv_off as u32, 0u32));
+
+                    snap_cursor = align_up(snap_cursor, DATA_ALIGN);
+                    let snap_conv_off = snap_cursor as u32;
+                    snap_cursor += conv_bytes;
+                    layer_snap_offs.push((snap_conv_off, 0u32));
+
+                    restore_entries.push(Qwen35RestoreEntry {
+                        dst_off: conv_off as u32,
+                        src_off: snap_conv_off,
+                        n_bytes: conv_bytes as u32,
+                    });
+                }
             }
         }
         let state_total_bytes = state_layout.total_bytes;
+        let max_verify_batch = max_verify_batch_for_config(&cfg);
         let snap_step_stride = align_up(snap_cursor, DATA_ALIGN) as usize;
         let snap_total_bytes = if snap_step_stride > 0 {
-            align_up((3 * snap_step_stride) as u64, 4096)
+            align_up(((max_verify_batch - 1) * snap_step_stride) as u64, 4096)
         } else {
             0
         };
         let _ = (d_k, d_v);
+
+        let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
+        let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
+        let conv_kernel = cfg.conv_mix.as_ref().map_or(0, |m| m.conv_kernel);
+        let sliding_window = cfg.conv_mix.as_ref().map_or(0, |m| m.sliding_window);
+        let has_sliding = (0..cfg.num_hidden_layers).any(|l| cfg.layer_kind(l) == DenseLayerKind::SlidingAttn);
+        let sliding_inv_freq: Option<Vec<f32>> = if has_sliding {
+            let sl = (0..cfg.num_hidden_layers)
+                .find(|&l| cfg.layer_kind(l) == DenseLayerKind::SlidingAttn)
+                .unwrap();
+            let (s_rot, s_theta) = cfg.rope_for_layer(sl);
+            let half_s = s_rot / 2;
+            Some(
+                (0..half_s)
+                    .map(|k| 1.0 / s_theta.powf((2 * k) as f32 / s_rot as f32))
+                    .collect(),
+            )
+        } else {
+            None
+        };
 
         // Phase 1: lay out all dense & MoE trunk slab descriptors and check total mapped rpcmem
         // budget BEFORE opening FastRPC or allocating any rpcmem buffers.
@@ -1403,100 +1978,152 @@ impl Qwen35HexagonModel {
             };
             for (li, l) in (start..end).enumerate() {
                 let p = format!("blk.{l}");
-                let is_full = cfg.is_full_attention(l);
+                let kind = cfg.layer_kind(l);
+                let kind_u32 = match kind {
+                    DenseLayerKind::DeltaNet => QWEN35_LAYER_DELTANET,
+                    DenseLayerKind::FullAttn => QWEN35_LAYER_FULL_ATTN,
+                    DenseLayerKind::SlidingAttn => QWEN35_LAYER_SLIDING_ATTN,
+                    DenseLayerKind::ShortConv => QWEN35_LAYER_SHORTCONV,
+                };
                 let mut d = Qwen35LayerDesc {
                     layer_idx: l as u32,
-                    is_full_attn: is_full as u32,
+                    is_full_attn: kind_u32,
                     attn_norm_off: alloc_f32(&mut cursor, &format!("{p}.attn_norm.weight"))?,
                     post_attn_norm_off: alloc_f32(&mut cursor, &format!("{p}.post_attention_norm.weight"))?,
                     ..Default::default()
                 };
+                if sandwich_norm {
+                    d.post_op_norm_off = alloc_f32(&mut cursor, &format!("{p}.post_op_norm.weight"))?;
+                    d.post_ffn_norm_off = alloc_f32(&mut cursor, &format!("{p}.post_ffn_norm.weight"))?;
+                }
 
-                if !is_full {
-                    let (conv_off, s_off) = layer_state_offs[l];
-                    let (snap_conv_off, snap_s_off) = layer_snap_offs[l];
-                    d.state_conv_off = conv_off;
-                    d.state_s_off = s_off;
-                    d.snap_conv_off = snap_conv_off;
-                    d.snap_s_off = snap_s_off;
-                    let qkv_name = format!("{p}.attn_qkv.weight");
-                    let (o, h, s, dt, qkv_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &qkv_name, qkv_dim, cfg.hidden_size)?;
-                    d.qkv_qs_off = o; d.qkv_hi_off = h; d.qkv_sc_off = s;
-                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
-                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+                match kind {
+                    DenseLayerKind::DeltaNet => {
+                        let (conv_off, s_off) = layer_state_offs[l];
+                        let (snap_conv_off, snap_s_off) = layer_snap_offs[l];
+                        d.state_conv_off = conv_off;
+                        d.state_s_off = s_off;
+                        d.snap_conv_off = snap_conv_off;
+                        d.snap_s_off = snap_s_off;
+                        let qkv_name = format!("{p}.attn_qkv.weight");
+                        let (o, h, s, dt, qkv_had) =
+                            alloc_dsp_mat(&weights, &mut cursor, &qkv_name, qkv_dim, cfg.hidden_size)?;
+                        d.qkv_qs_off = o; d.qkv_hi_off = h; d.qkv_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
 
-                    let gdn_name = format!("{p}.attn_gate.weight");
-                    let (o, h, s, dt, gdn_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &gdn_name, cfg.ssm_inner_size, cfg.hidden_size)?;
-                    d.gate_dn_qs_off = o; d.gate_dn_hi_off = h; d.gate_dn_sc_off = s;
-                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
-                    pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
-                    let in_had = merge_group_had(&format!("{p}.dn_in"), &qkv_name, qkv_had, &gdn_name, gdn_had)?;
-                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+                        let gdn_name = format!("{p}.attn_gate.weight");
+                        let (o, h, s, dt, gdn_had) =
+                            alloc_dsp_mat(&weights, &mut cursor, &gdn_name, cfg.ssm_inner_size, cfg.hidden_size)?;
+                        d.gate_dn_qs_off = o; d.gate_dn_hi_off = h; d.gate_dn_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
+                        let in_had = merge_group_had(&format!("{p}.dn_in"), &qkv_name, qkv_had, &gdn_name, gdn_had)?;
+                        pack_had_log2(&mut d.had_log2_pack, 0, in_had);
 
-                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
-                        &weights,
-                        &mut cursor,
-                        &format!("{p}.ssm_out.weight"),
-                        cfg.hidden_size,
-                        cfg.ssm_inner_size,
-                    )?;
-                    d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
-                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
-                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
-                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                            &weights,
+                            &mut cursor,
+                            &format!("{p}.ssm_out.weight"),
+                            cfg.hidden_size,
+                            cfg.ssm_inner_size,
+                        )?;
+                        d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 1, out_had);
 
-                    d.ssm_alpha_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
-                    d.ssm_beta_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_beta.weight"))?;
-                    d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
-                    d.ssm_a_off = alloc_f32(&mut cursor, &format!("{p}.ssm_a"))?;
-                    d.ssm_dt_bias_off = alloc_f32(&mut cursor, &format!("{p}.ssm_dt.bias"))?;
-                    d.ssm_norm_off = alloc_f32(&mut cursor, &format!("{p}.ssm_norm.weight"))?;
-                } else {
-                    let (k_off, v_off) = layer_state_offs[l];
-                    d.kv_k_off = k_off;
-                    d.kv_v_off = v_off;
-                    if cfg.qk_norm {
-                        d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
-                        d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                        d.ssm_alpha_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
+                        d.ssm_beta_f32_off = alloc_f32(&mut cursor, &format!("{p}.ssm_beta.weight"))?;
+                        d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
+                        d.ssm_a_off = alloc_f32(&mut cursor, &format!("{p}.ssm_a"))?;
+                        d.ssm_dt_bias_off = alloc_f32(&mut cursor, &format!("{p}.ssm_dt.bias"))?;
+                        d.ssm_norm_off = alloc_f32(&mut cursor, &format!("{p}.ssm_norm.weight"))?;
                     }
+                    DenseLayerKind::ShortConv => {
+                        let (conv_off, _) = layer_state_offs[l];
+                        let (snap_conv_off, _) = layer_snap_offs[l];
+                        d.state_conv_off = conv_off;
+                        d.snap_conv_off = snap_conv_off;
+                        let in_name = format!("{p}.shortconv.in_proj.weight");
+                        let (o, h, s, dt, in_had) = alloc_dsp_mat(
+                            &weights,
+                            &mut cursor,
+                            &in_name,
+                            3 * cfg.hidden_size,
+                            cfg.hidden_size,
+                        )?;
+                        d.qkv_qs_off = o; d.qkv_hi_off = h; d.qkv_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 0, in_had);
 
-                    let q_name = format!("{p}.attn_q.weight");
-                    let (o, h, s, dt, q_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &q_name, q_rows, cfg.hidden_size)?;
-                    d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
-                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
-                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                            &weights,
+                            &mut cursor,
+                            &format!("{p}.shortconv.out_proj.weight"),
+                            cfg.hidden_size,
+                            cfg.hidden_size,
+                        )?;
+                        d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 1, out_had);
 
-                    let k_name = format!("{p}.attn_k.weight");
-                    let (o, h, s, dt, k_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
-                    d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
-                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
-                    pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
-                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
+                        d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.shortconv.conv.weight"))?;
+                    }
+                    DenseLayerKind::FullAttn | DenseLayerKind::SlidingAttn => {
+                        let (k_off, v_off) = layer_state_offs[l];
+                        let (snap_k_off, snap_v_off) = layer_snap_offs[l];
+                        d.kv_k_off = k_off;
+                        d.kv_v_off = v_off;
+                        d.snap_conv_off = snap_k_off;
+                        d.snap_s_off = snap_v_off;
+                        if cfg.qk_norm {
+                            d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                            d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                        }
+                        if head_gate_enabled {
+                            d.head_gate_f32_off =
+                                alloc_f32(&mut cursor, &format!("{p}.attn_head_gate.weight"))?;
+                        }
 
-                    let v_name = format!("{p}.attn_v.weight");
-                    let (o, h, s, dt, v_had) =
-                        alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
-                    d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
-                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 2; }
-                    pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
-                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
-                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+                        let q_name = format!("{p}.attn_q.weight");
+                        let (o, h, s, dt, q_had) =
+                            alloc_dsp_mat(&weights, &mut cursor, &q_name, q_rows, cfg.hidden_size)?;
+                        d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 0; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
 
-                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
-                        &weights,
-                        &mut cursor,
-                        &format!("{p}.attn_output.weight"),
-                        cfg.hidden_size,
-                        q_dim,
-                    )?;
-                    d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
-                    if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
-                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
-                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+                        let k_name = format!("{p}.attn_k.weight");
+                        let (o, h, s, dt, k_had) =
+                            alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
+                        d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 1; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
+                        let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
+
+                        let v_name = format!("{p}.attn_v.weight");
+                        let (o, h, s, dt, v_had) =
+                            alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
+                        d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 2; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
+                        let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
+                        pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                            &weights,
+                            &mut cursor,
+                            &format!("{p}.attn_output.weight"),
+                            cfg.hidden_size,
+                            q_dim,
+                        )?;
+                        d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
+                        if dt == MAT_DTYPE_Q3_G32 { d.q3_mask |= 1u32 << 3; }
+                        pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+                    }
                 }
 
                 let fg_name = format!("{p}.ffn_gate.weight");
@@ -1575,7 +2202,8 @@ impl Qwen35HexagonModel {
 
                 for l in mstart..mend {
                     let p = format!("blk.{l}");
-                    let (k_off, v_off) = layer_state_offs[l];
+                    let is_sc = cfg.layer_kind(l) == DenseLayerKind::ShortConv;
+                    let (st0, st1) = layer_state_offs[l];
                     let has_shexp_gate = sh_inter > 0
                         && weights
                             .read_f32_vec(&format!("{p}.ffn_gate_inp_shexp.weight"))
@@ -1585,10 +2213,11 @@ impl Qwen35HexagonModel {
                         | Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS
                         | if !cfg.qk_norm { Q4_LAYER_FLAG_NO_QK_NORM } else { 0 }
                         | if !cfg.gated_attention { Q4_LAYER_FLAG_UNGATED_ATTN } else { 0 }
-                        | if !has_shexp_gate { Q4_LAYER_FLAG_NO_SHEXP_GATE } else { 0 };
+                        | if !has_shexp_gate { Q4_LAYER_FLAG_NO_SHEXP_GATE } else { 0 }
+                        | if is_sc { Q4_LAYER_FLAG_SHORTCONV } else { 0 };
 
                     let mut d = Qwen4LayerDesc {
-                        is_full_attn: 1,
+                        is_full_attn: if is_sc { 0 } else { 1 },
                         pos: 0,
                         hidden_size: hs as u32,
                         hc_count: 1,
@@ -1599,58 +2228,81 @@ impl Qwen35HexagonModel {
                         rotary_dim: cfg.rotary_dim as u32,
                         ssm_num_k_heads: 0,
                         ssm_num_v_heads: 0,
-                        ssm_state_size: 0,
+                        ssm_state_size: if is_sc { conv_kernel as u32 } else { 0 },
                         ssm_inner_size: 0,
                         num_experts: moe.num_experts as u32,
                         top_k: moe.top_k as u32,
                         shexp_inter: sh_inter as u32,
                         kv_capacity: max_ctx as u32,
                         rms_norm_eps: cfg.rms_norm_eps,
-                        kv_k_off: k_off,
-                        kv_v_off: v_off,
+                        state_conv_off: if is_sc { st0 } else { 0 },
+                        kv_k_off: if is_sc { 0 } else { st0 },
+                        kv_v_off: if is_sc { 0 } else { st1 },
                         layer_flags,
                         attention_scale: cfg.attention_scale,
                         routed_scaling: moe.routed_scaling,
                         router_norm_eps: moe.norm_eps,
+                        layer_idx: l as u32,
                         ..Default::default()
                     };
 
                     // Always allocate attn_norm first so every subsequent optional offset is > 0.
                     d.hc_attn_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_norm.weight"))?;
                     d.hc_ffn_norm_off = alloc_f32(&mut cursor, &format!("{p}.post_attention_norm.weight"))?;
-                    if cfg.qk_norm {
-                        d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
-                        d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                    if is_sc {
+                        let in_name = format!("{p}.shortconv.in_proj.weight");
+                        let (o, h, s, dt, in_had) = alloc_dsp_mat(&weights, &mut cursor, &in_name, 3 * hs, hs)?;
+                        d.qkv_gate_qs_off = o; d.qkv_gate_hi_off = h; d.qkv_gate_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                            &weights,
+                            &mut cursor,
+                            &format!("{p}.shortconv.out_proj.weight"),
+                            hs,
+                            hs,
+                        )?;
+                        d.ssm_out_qs_off = o; d.ssm_out_hi_off = h; d.ssm_out_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+
+                        d.ssm_conv1d_off = alloc_f32(&mut cursor, &format!("{p}.shortconv.conv.weight"))?;
+                    } else {
+                        if cfg.qk_norm {
+                            d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                            d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                        }
+
+                        let q_name = format!("{p}.attn_q.weight");
+                        let (o, h, s, dt, q_had) = alloc_dsp_mat(&weights, &mut cursor, &q_name, q_rows, hs)?;
+                        d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+
+                        let k_name = format!("{p}.attn_k.weight");
+                        let (o, h, s, dt, k_had) = alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, hs)?;
+                        d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
+                        let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
+
+                        let v_name = format!("{p}.attn_v.weight");
+                        let (o, h, s, dt, v_had) = alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, hs)?;
+                        d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
+                        let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
+                        pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                        let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                            &weights,
+                            &mut cursor,
+                            &format!("{p}.attn_output.weight"),
+                            hs,
+                            q_dim,
+                        )?;
+                        d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 1, out_had);
                     }
-
-                    let q_name = format!("{p}.attn_q.weight");
-                    let (o, h, s, dt, q_had) = alloc_dsp_mat(&weights, &mut cursor, &q_name, q_rows, hs)?;
-                    d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
-                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
-
-                    let k_name = format!("{p}.attn_k.weight");
-                    let (o, h, s, dt, k_had) = alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, hs)?;
-                    d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
-                    pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
-                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
-
-                    let v_name = format!("{p}.attn_v.weight");
-                    let (o, h, s, dt, v_had) = alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, hs)?;
-                    d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
-                    pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
-                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
-                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
-
-                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
-                        &weights,
-                        &mut cursor,
-                        &format!("{p}.attn_output.weight"),
-                        hs,
-                        q_dim,
-                    )?;
-                    d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
-                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
-                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
 
                     let router_w = weights.read_f32_vec(&format!("{p}.ffn_gate_inp.weight"))?;
                     if router_w.len() != moe.num_experts * hs {
@@ -1825,7 +2477,25 @@ impl Qwen35HexagonModel {
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;
         let slab_flags = (if cfg.qk_norm { QWEN35_SLAB_FLAG_QK_NORM } else { 0 })
-            | (if cfg.gated_attention { QWEN35_SLAB_FLAG_GATED_ATTN } else { 0 });
+            | (if cfg.gated_attention { QWEN35_SLAB_FLAG_GATED_ATTN } else { 0 })
+            | (if sandwich_norm { QWEN35_SLAB_FLAG_SANDWICH_NORM } else { 0 })
+            | (if head_gate_enabled { QWEN35_SLAB_FLAG_HEAD_GATE } else { 0 })
+            | (if sliding_inv_freq.is_some() { QWEN35_SLAB_FLAG_DUAL_ROPE } else { 0 });
+
+        let copy_shortconv_w_transposed = |buf: &mut [u8], name: &str, off: u32, hs: usize, k: usize| -> Result<(), String> {
+            let v = weights.read_f32_vec(name)?;
+            if v.len() != hs * k {
+                return Err(format!("{name}: len {} != hs({hs}) * kernel({k})", v.len()));
+            }
+            let dst = &mut buf[off as usize..off as usize + v.len() * 4];
+            for j in 0..k {
+                for d in 0..hs {
+                    let out_idx = j * hs + d;
+                    dst[out_idx * 4..out_idx * 4 + 4].copy_from_slice(&v[d * k + j].to_le_bytes());
+                }
+            }
+            Ok(())
+        };
 
         let mut slabs = Vec::with_capacity(slab_plans.len());
         for mut plan in slab_plans {
@@ -1835,10 +2505,13 @@ impl Qwen35HexagonModel {
             for li in 0..(end - start) {
                 let d = &mut plan.descs[li];
                 let dtypes = d.mat_dtypes;
-                if d.is_full_attn == 0 {
+                if d.is_full_attn == QWEN35_LAYER_DELTANET {
                     pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 0), qkv_dim, cfg.hidden_size));
                     pack_mat_striped(&mut d.mat_dtypes, 1, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 1), cfg.ssm_inner_size, cfg.hidden_size));
                     pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 3), cfg.hidden_size, cfg.ssm_inner_size));
+                } else if d.is_full_attn == QWEN35_LAYER_SHORTCONV {
+                    pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 0), 3 * cfg.hidden_size, cfg.hidden_size));
+                    pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 3), cfg.hidden_size, cfg.hidden_size));
                 } else {
                     pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 0), q_rows, cfg.hidden_size));
                     pack_mat_striped(&mut d.mat_dtypes, 1, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 1), kv_dim, cfg.hidden_size));
@@ -1879,7 +2552,11 @@ impl Qwen35HexagonModel {
                 };
                 copy_f32(slab_slice, &format!("{p}.attn_norm.weight"), d.attn_norm_off)?;
                 copy_f32(slab_slice, &format!("{p}.post_attention_norm.weight"), d.post_attn_norm_off)?;
-                if d.is_full_attn == 0 {
+                if sandwich_norm {
+                    copy_f32(slab_slice, &format!("{p}.post_op_norm.weight"), d.post_op_norm_off)?;
+                    copy_f32(slab_slice, &format!("{p}.post_ffn_norm.weight"), d.post_ffn_norm_off)?;
+                }
+                if d.is_full_attn == QWEN35_LAYER_DELTANET {
                     copy_slot(slab_slice, &format!("{p}.attn_qkv.weight"), d.qkv_qs_off, 0, qkv_dim, cfg.hidden_size)?;
                     copy_slot(slab_slice, &format!("{p}.attn_gate.weight"), d.gate_dn_qs_off, 1, cfg.ssm_inner_size, cfg.hidden_size)?;
                     copy_slot(slab_slice, &format!("{p}.ssm_out.weight"), d.ssm_out_qs_off, 3, cfg.hidden_size, cfg.ssm_inner_size)?;
@@ -1889,10 +2566,17 @@ impl Qwen35HexagonModel {
                     copy_f32(slab_slice, &format!("{p}.ssm_a"), d.ssm_a_off)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_dt.bias"), d.ssm_dt_bias_off)?;
                     copy_f32(slab_slice, &format!("{p}.ssm_norm.weight"), d.ssm_norm_off)?;
+                } else if d.is_full_attn == QWEN35_LAYER_SHORTCONV {
+                    copy_slot(slab_slice, &format!("{p}.shortconv.in_proj.weight"), d.qkv_qs_off, 0, 3 * cfg.hidden_size, cfg.hidden_size)?;
+                    copy_slot(slab_slice, &format!("{p}.shortconv.out_proj.weight"), d.ssm_out_qs_off, 3, cfg.hidden_size, cfg.hidden_size)?;
+                    copy_shortconv_w_transposed(slab_slice, &format!("{p}.shortconv.conv.weight"), d.ssm_conv1d_off, cfg.hidden_size, conv_kernel)?;
                 } else {
                     if cfg.qk_norm {
                         copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
                         copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
+                    }
+                    if head_gate_enabled {
+                        copy_f32(slab_slice, &format!("{p}.attn_head_gate.weight"), d.head_gate_f32_off)?;
                     }
                     copy_slot(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, 0, q_rows, cfg.hidden_size)?;
                     copy_slot(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, 1, kv_dim, cfg.hidden_size)?;
@@ -1938,6 +2622,8 @@ impl Qwen35HexagonModel {
                 snap_step_stride: 0,
                 attention_scale: cfg.attention_scale,
                 flags: slab_flags,
+                conv_kernel: conv_kernel as u32,
+                sliding_window: sliding_window as u32,
                 layers: descs,
             };
             slabs.push(Qwen35RpcSlab {
@@ -1973,11 +2659,17 @@ impl Qwen35HexagonModel {
                 for (li, l) in (plan.start..plan.end).enumerate() {
                     let p = format!("blk.{l}");
                     let d = &mut plan.descs[li];
+                    let is_sc = (d.layer_flags & Q4_LAYER_FLAG_SHORTCONV) != 0;
                     let dtypes = d.mat_dtypes;
-                    pack_mat_striped(&mut d.mat_dtypes, 0, should_stripe_mat(mat_dtype_at(dtypes, 0), q_rows, hs));
-                    pack_mat_striped(&mut d.mat_dtypes, 1, should_stripe_mat(mat_dtype_at(dtypes, 1), kv_dim, hs));
-                    pack_mat_striped(&mut d.mat_dtypes, 2, should_stripe_mat(mat_dtype_at(dtypes, 2), kv_dim, hs));
-                    pack_mat_striped(&mut d.mat_dtypes, 3, should_stripe_mat(mat_dtype_at(dtypes, 3), hs, q_dim));
+                    if is_sc {
+                        pack_mat_striped(&mut d.mat_dtypes, 0, should_stripe_mat(mat_dtype_at(dtypes, 0), 3 * hs, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 3, should_stripe_mat(mat_dtype_at(dtypes, 3), hs, hs));
+                    } else {
+                        pack_mat_striped(&mut d.mat_dtypes, 0, should_stripe_mat(mat_dtype_at(dtypes, 0), q_rows, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 1, should_stripe_mat(mat_dtype_at(dtypes, 1), kv_dim, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 2, should_stripe_mat(mat_dtype_at(dtypes, 2), kv_dim, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 3, should_stripe_mat(mat_dtype_at(dtypes, 3), hs, q_dim));
+                    }
                     if sh_inter > 0 {
                         pack_mat_striped(&mut d.mat_dtypes, 4, should_stripe_mat(mat_dtype_at(dtypes, 4), sh_inter, hs));
                         pack_mat_striped(&mut d.mat_dtypes, 5, should_stripe_mat(mat_dtype_at(dtypes, 5), sh_inter, hs));
@@ -1998,14 +2690,20 @@ impl Qwen35HexagonModel {
 
                     copy_f32(slab_slice, &format!("{p}.attn_norm.weight"), d.hc_attn_norm_off)?;
                     copy_f32(slab_slice, &format!("{p}.post_attention_norm.weight"), d.hc_ffn_norm_off)?;
-                    if cfg.qk_norm {
-                        copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
-                        copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
+                    if is_sc {
+                        copy_slot(slab_slice, &format!("{p}.shortconv.in_proj.weight"), d.qkv_gate_qs_off, 0, 3 * hs, hs)?;
+                        copy_slot(slab_slice, &format!("{p}.shortconv.out_proj.weight"), d.ssm_out_qs_off, 3, hs, hs)?;
+                        copy_shortconv_w_transposed(slab_slice, &format!("{p}.shortconv.conv.weight"), d.ssm_conv1d_off, hs, conv_kernel)?;
+                    } else {
+                        if cfg.qk_norm {
+                            copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
+                            copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
+                        }
+                        copy_slot(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, 0, q_rows, hs)?;
+                        copy_slot(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, 1, kv_dim, hs)?;
+                        copy_slot(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, 2, kv_dim, hs)?;
+                        copy_slot(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, 3, hs, q_dim)?;
                     }
-                    copy_slot(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, 0, q_rows, hs)?;
-                    copy_slot(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, 1, kv_dim, hs)?;
-                    copy_slot(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, 2, kv_dim, hs)?;
-                    copy_slot(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, 3, hs, q_dim)?;
                     copy_f32(slab_slice, &format!("{p}.ffn_gate_inp.weight"), d.router_f32_off)?;
                     if d.router_bias_f32_off != 0 {
                         copy_f32(slab_slice, &format!("{p}.exp_probs_b.bias"), d.router_bias_f32_off)?;
@@ -2198,6 +2896,15 @@ impl Qwen35HexagonModel {
             }
         }
 
+        let static_mapped_bytes = qwen35_static_mapped_bytes(
+            total_slab_bytes,
+            lm_head_size,
+            meta_size,
+            state_total_bytes,
+            snap_total_bytes,
+            has_moe,
+        );
+
         Ok(Self {
             weights,
             cfg,
@@ -2223,10 +2930,16 @@ impl Qwen35HexagonModel {
             meta_final_norm_off,
             state_layout,
             state_total_bytes,
+            max_verify_batch,
             snap_step_stride,
+            layer_snap_offs,
             restore_entries,
+            sliding_restore_layers,
+            static_mapped_bytes,
+            aux_tap_tracker: AuxTapOwnerTracker::new(),
             final_norm,
             inv_freq,
+            sliding_inv_freq,
         })
     }
 
@@ -2328,7 +3041,7 @@ impl Qwen35HexagonModel {
         x: &[f32],
         out_top2: &mut [crate::DspTop2],
     ) -> Result<u64, String> {
-        debug_assert!(batch >= 1 && batch <= 4 && out_top2.len() >= batch);
+        debug_assert!(batch >= 1 && batch <= MAX_VERIFY_BATCH && out_top2.len() >= batch);
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
         let flags = crate::AEGON_GEMV_FLAG_TOP2
@@ -2390,6 +3103,24 @@ impl Qwen35HexagonModel {
             None
         }
     }
+
+    /// Returns `(lm_head_dsp_va, lm_head_sc_off, lm_head_striped)` for any Q4_G32 `lm_head`
+    /// statically mapped in 32-bit Hexagon DSP VA (works for both tied and untied targets).
+    #[inline]
+    pub(crate) fn lm_head_dsp_info_any(&self) -> Option<(u32, u32, bool)> {
+        if !self.lm_head_is_q3
+            && self.lm_head_dsp_va != 0
+            && self.lm_head_dsp_va <= u32::MAX as u64
+        {
+            Some((
+                self.lm_head_dsp_va as u32,
+                self.lm_head_sc_off,
+                self.lm_head_striped,
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 impl Drop for Qwen35HexagonModel {
@@ -2440,6 +3171,41 @@ pub fn fill_qwen35_mrope_aux(
     }
 }
 
+fn fill_qwen35_sliding_rope_aux(inv_freq: &[f32], rope: RopePos, aux_128: &mut [f32]) {
+    let p = rope[0] as f32;
+    for (i, &inv_f) in inv_freq.iter().enumerate() {
+        let ang = p * inv_f;
+        aux_128[i] = ang.cos();
+        aux_128[64 + i] = ang.sin();
+    }
+}
+
+/// Fill `[full: b * 128 | optional sliding: b * 128]` into `aux_buf`, returning total floats written.
+fn fill_qwen35_aux_batch(
+    model: &Qwen35HexagonModel,
+    ropes: &[RopePos],
+    aux_buf: &mut [f32],
+) -> usize {
+    let b = ropes.len();
+    let sections = model.cfg.mrope_sections;
+    for (t, &rp) in ropes.iter().enumerate() {
+        fill_qwen35_mrope_aux(&model.inv_freq, sections, rp, &mut aux_buf[t * 128..(t + 1) * 128]);
+    }
+    if let Some(ref s_inv) = model.sliding_inv_freq {
+        let base = b * 128;
+        for (t, &rp) in ropes.iter().enumerate() {
+            fill_qwen35_sliding_rope_aux(
+                s_inv,
+                rp,
+                &mut aux_buf[base + t * 128..base + (t + 1) * 128],
+            );
+        }
+        b * 256
+    } else {
+        b * 128
+    }
+}
+
 struct Qwen35MoeSessionState {
     expert_cache: HexagonExpertCache,
     step_link: Option<StepLink>,
@@ -2450,6 +3216,7 @@ struct Qwen35MoeSessionState {
     lookahead_mixed_b: Vec<f32>,
     lookahead_eids: Vec<u32>,
     lookahead_scratch: Vec<i16>,
+    requested_prefill_b: usize,
     max_prefill_batch: usize,
 }
 
@@ -2459,14 +3226,37 @@ impl Qwen35MoeSessionState {
     fn new(model: &Qwen35HexagonModel, moe_data: &Qwen35MoeModelData) -> Result<Self, String> {
         let cfg = &model.cfg;
         let moe = &moe_data.moe_cfg;
-        let expert_cache = HexagonExpertCache::new(
+        let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
+        let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
+        // Reserve 16 MiB headroom above static mapped buffers for aux_tap / runtime RPC buffers,
+        // and fill the remaining 32-bit CDSP VA window (including the final remainder slab).
+        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
+        let free_va_bytes = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM))
+            as usize;
+        let expert_cache = HexagonExpertCache::new_with_max_va(
             Arc::clone(&model.rpc),
             model.dsp_handle,
             cfg.num_hidden_layers,
             moe.num_experts,
             moe.top_k,
             moe_data.max_expert_bytes,
+            Some(free_va_bytes),
+            total_model_experts,
         )?;
+        if crate::dense_profile_enabled() {
+            let slots = expert_cache.slot_count();
+            let pct = if total_model_experts > 0 {
+                100.0 * (slots as f64) / (total_model_experts as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[qwen35-moe] expert_cache: {slots}/{total_model_experts} slots ({pct:.1}%, {:.1} MiB / {:.1} MiB free VA)",
+                (slots * expert_cache.slot_stride()) as f64 / (1024.0 * 1024.0),
+                free_va_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
         let (step_link, step_link_mem) = match open_step_link_raw(&model.rpc, model.dsp_handle) {
             Ok((link, mem)) => (Some(link), Some(mem)),
             Err(_) => (None, None),
@@ -2500,8 +3290,112 @@ impl Qwen35MoeSessionState {
             lookahead_mixed_b: Vec::new(),
             lookahead_eids: Vec::with_capacity(MAX_BATCH_LOOKAHEAD_EXPERTS.max(moe.top_k)),
             lookahead_scratch: vec![0i16; cfg.hidden_size],
+            requested_prefill_b: requested_b,
             max_prefill_batch,
         })
+    }
+
+    fn reopen_step_link(&mut self, model: &Qwen35HexagonModel) {
+        if self.step_link.is_some() {
+            return;
+        }
+        let Some((ptr, dsp_va)) = self.step_link_mem else {
+            return;
+        };
+        if dsp_va == 0
+            || dsp_va > u32::MAX as u64
+            || (ptr as usize) % std::mem::align_of::<StepLinkMem>() != 0
+        {
+            return;
+        }
+        unsafe { std::ptr::write_bytes(ptr, 0, std::mem::size_of::<StepLinkMem>()) };
+        let (rpc_c, handle) = (Arc::clone(&model.rpc), model.dsp_handle);
+        let serve = Box::new(move |params: [u32; 3]| {
+            let mut args = [RemoteArg {
+                buf: RemoteBuf {
+                    pv: params.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(&params),
+                },
+            }];
+            rpc_c.invoke_untimed(handle, METHOD_STEP_LINK_SERVE, 1, 0, &mut args)
+        });
+        if let Ok(link) = unsafe { StepLink::new(ptr.cast(), dsp_va as u32, serve) } {
+            self.step_link = Some(link);
+        }
+    }
+
+    /// Release enough statically mapped expert-cache VA so `drafter_va_bytes` fits inside
+    /// `HEXAGON_MAX_MAPPED_RPCMEM_BYTES` while preserving the 16 MiB runtime VA headroom
+    /// (for `aux_tap` + transient RPC buffers) and the minimum required expert slot count.
+    fn reserve_va_for_drafter(
+        &mut self,
+        model: &Qwen35HexagonModel,
+        moe_data: &Qwen35MoeModelData,
+        drafter_va_bytes: usize,
+    ) -> Result<usize, String> {
+        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
+        let cfg = &model.cfg;
+        let moe = &moe_data.moe_cfg;
+        let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
+        let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
+        let max_cache_and_drafter = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM))
+            as usize;
+        let current_free = max_cache_and_drafter.saturating_sub(self.expert_cache.total_bytes());
+        let release_needed = drafter_va_bytes.saturating_sub(current_free);
+        if release_needed == 0 {
+            return Ok(0);
+        }
+
+        let min_slots = (moe.top_k * 2).max(32);
+        let had_step_link = self.step_link.take().is_some();
+        let res = self.expert_cache.release_va(
+            model.dsp_handle,
+            release_needed,
+            min_slots,
+            total_model_experts,
+        );
+        self.max_prefill_batch = compute_q35_moe_max_prefill_batch(
+            cfg,
+            moe,
+            self.expert_cache.slot_count(),
+            self.requested_prefill_b,
+        );
+        if had_step_link {
+            self.reopen_step_link(model);
+        }
+        res
+    }
+
+    /// Restore expert-cache VA up to the full `HEXAGON_MAX_MAPPED_RPCMEM_BYTES - static - 16 MiB`
+    /// budget (e.g. after a drafter fails to load or is detached).
+    fn restore_drafter_va(
+        &mut self,
+        model: &Qwen35HexagonModel,
+        moe_data: &Qwen35MoeModelData,
+    ) -> usize {
+        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
+        let cfg = &model.cfg;
+        let moe = &moe_data.moe_cfg;
+        let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
+        let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
+        let target_max_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM))
+            as usize;
+        let had_step_link = self.step_link.take().is_some();
+        let added =
+            self.expert_cache
+                .restore_va(model.dsp_handle, target_max_va, total_model_experts);
+        self.max_prefill_batch = compute_q35_moe_max_prefill_batch(
+            cfg,
+            moe,
+            self.expert_cache.slot_count(),
+            self.requested_prefill_b,
+        );
+        if had_step_link {
+            self.reopen_step_link(model);
+        }
+        added
     }
 
     fn shutdown(&mut self, rpc: &FastRpc) {
@@ -2990,6 +3884,8 @@ impl Qwen35MoeSessionState {
         pos0: usize,
         batch: usize,
         state_dsp_va: u64,
+        snap_dsp_va: u64,
+        snap_step_stride: usize,
         aux_batch: &[f32],
         h_buf: &mut [f32],
         need_final_h: bool,
@@ -3017,6 +3913,7 @@ impl Qwen35MoeSessionState {
                 if want_la && self.lookahead_mixed_b.len() < batch * hs {
                     self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
                 }
+                let (snap_conv_off, snap_s_off) = model.layer_snap_offs[l];
                 let trunk_flags = 1u32 | if want_la { 2u32 } else { 0u32 };
                 let trunk_desc = Qwen4PrefillDesc {
                     op_code: 0,
@@ -3028,10 +3925,10 @@ impl Qwen35MoeSessionState {
                     gate_bytes: 0,
                     up_bytes: 0,
                     n_groups: 0,
-                    snap_dsp_va: 0,
-                    snap_step_stride: 0,
-                    snap_conv_off: 0,
-                    snap_s_off: 0,
+                    snap_dsp_va: snap_dsp_va as u32,
+                    snap_step_stride: snap_step_stride as u32,
+                    snap_conv_off,
+                    snap_s_off,
                     exps_had_log2: 0,
                     top_k: top_k as u32,
                     layer: ldesc,
@@ -3184,6 +4081,11 @@ impl Qwen35MoeSessionState {
                     let mut nldesc = moe_data.layer_descs[rel + 1];
                     nldesc.pos = pos0 as u32;
                     nldesc.state_dsp_va = state_dsp_va as u32;
+                    let (ns_conv, ns_s) = model.layer_snap_offs[l + 1];
+                    desc.snap_dsp_va = snap_dsp_va as u32;
+                    desc.snap_step_stride = snap_step_stride as u32;
+                    desc.snap_conv_off = ns_conv;
+                    desc.snap_s_off = ns_s;
                     desc.layer = nldesc;
                 }
                 desc
@@ -3352,7 +4254,15 @@ pub struct Qwen35HexagonSession {
     last_handoff_phases: HandoffPhaseTimings,
     hex_argmax: bool,
     hex_onecall: bool,
-    verify_top2: [crate::DspTop2; 4],
+    verify_top2: [crate::DspTop2; MAX_VERIFY_BATCH],
+    session_id: u64,
+    aux_hidden_layers: Vec<usize>,
+    aux_tap_cfg: AegonAuxTapCfg,
+    aux_tap_ptr: *mut u8,
+    aux_tap_size: usize,
+    aux_tap_dsp_va: u64,
+    aux_tap_rows: usize,
+    aux_tap_host_synced: Cell<bool>,
     profile: bool,
     logits_hash: u64,
     prof_steps: u64,
@@ -3439,6 +4349,9 @@ impl Qwen35HexagonSession {
             None
         };
 
+        let aux_floats = if model.sliding_inv_freq.is_some() { 256 } else { 128 };
+        let session_id = model.aux_tap_tracker.alloc_session_id();
+        let max_verify_b = model.max_verify_batch;
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
         Ok(Self {
             max_ctx: effective_ctx,
@@ -3456,13 +4369,13 @@ impl Qwen35HexagonSession {
             h: vec![0.0f32; hs],
             h_out: vec![0.0f32; hs],
             norm_buf: vec![0.0f32; hs],
-            aux_buf: vec![0.0f32; 128],
+            aux_buf: vec![0.0f32; aux_floats],
             act_q: vec![0i8; hs],
             act_sc: vec![0.0f32; hs / 32],
             act_sum: vec![0i32; hs / 32],
             verify_h_in: Vec::new(),
             verify_h_out: Vec::new(),
-            verify_norm: vec![0.0f32; 4 * hs],
+            verify_norm: vec![0.0f32; max_verify_b * hs],
             verify_aux: Vec::new(),
             logits_batch: Vec::new(),
             logits_valid: false,
@@ -3472,7 +4385,15 @@ impl Qwen35HexagonSession {
             last_handoff_phases: HandoffPhaseTimings::default(),
             hex_argmax: crate::hex_argmax_enabled(),
             hex_onecall: crate::hex_onecall_enabled(),
-            verify_top2: [crate::DspTop2::default(); 4],
+            verify_top2: [crate::DspTop2::default(); MAX_VERIFY_BATCH],
+            session_id,
+            aux_hidden_layers: Vec::new(),
+            aux_tap_cfg: AegonAuxTapCfg::default(),
+            aux_tap_ptr: std::ptr::null_mut(),
+            aux_tap_size: 0,
+            aux_tap_dsp_va: 0,
+            aux_tap_rows: 0,
+            aux_tap_host_synced: Cell::new(false),
             profile: crate::dense_profile_enabled(),
             logits_hash: crate::DENSE_LOGITS_HASH_INIT,
             prof_steps: 0,
@@ -3488,6 +4409,8 @@ impl Qwen35HexagonSession {
         self.pos = 0;
         self.rope_delta = 0;
         self.verify_pending_batch = 0;
+        self.aux_tap_rows = 0;
+        self.aux_tap_host_synced.set(false);
         self.logits_valid = false;
         self.logits.fill(0.0);
         self.verify_norm.fill(0.0);
@@ -3535,10 +4458,259 @@ impl Qwen35HexagonSession {
         (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
     }
 
+    /// True: Hexagon target sessions support tapping intermediate layer residuals for DSpark
+    /// across both dense (Methods 7/12/29) and MoE (Methods 9/15/16/`step_link`) layers.
+    #[inline]
+    pub fn supports_aux_hidden(&self) -> bool {
+        true
+    }
+
+    /// Configured tapped layer indices (empty when disabled).
+    #[inline]
+    pub fn aux_hidden_layers(&self) -> &[usize] {
+        &self.aux_hidden_layers
+    }
+
+    fn send_aux_tap_cfg(&self, cfg: &AegonAuxTapCfg) -> Result<(), String> {
+        let mut pdesc = Qwen4PrefillDesc::default();
+        pdesc.op_code = 2;
+        pdesc.flags = 6;
+        let mut dummy_out = 0u32;
+        let mut args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&pdesc as *const Qwen4PrefillDesc) as *mut c_void,
+                    n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (cfg as *const AegonAuxTapCfg) as *mut c_void,
+                    n_len: std::mem::size_of::<AegonAuxTapCfg>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&mut dummy_out as *mut u32).cast(),
+                    n_len: 4,
+                },
+            },
+        ];
+        self.model.rpc.invoke(self.model.dsp_handle, 16, 2, 1, &mut args)
+    }
+
+    fn free_aux_tap_buf(&mut self) {
+        if self.aux_tap_dsp_va != 0 {
+            self.model.rpc.unmap_static(self.aux_tap_dsp_va, self.aux_tap_size);
+            self.aux_tap_dsp_va = 0;
+        }
+        if !self.aux_tap_ptr.is_null() {
+            self.model.rpc.free_rpcmem(self.aux_tap_ptr);
+            self.aux_tap_ptr = std::ptr::null_mut();
+        }
+        self.aux_tap_size = 0;
+    }
+
+    #[inline]
+    fn ensure_aux_tap_active(&self) -> Result<(), String> {
+        let desired = if self.aux_hidden_layers.is_empty() {
+            None
+        } else {
+            Some(&self.aux_tap_cfg)
+        };
+        self.model
+            .aux_tap_tracker
+            .ensure_active(self.session_id, desired, |cfg| self.send_aux_tap_cfg(cfg))
+    }
+
+    /// Configure target layer indices whose post-FFN-residual hidden states are tapped into a
+    /// statically mapped DSP rpcmem buffer (`[B, num_taps, hs]` F32). Passing `&[]` disables
+    /// capture on the DSP (only if this session owns it) and frees the buffer with zero runtime overhead.
+    pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        let n_layers = self.model.cfg.num_hidden_layers;
+        if layers.len() > AEGON_AUX_TAP_MAX_LAYERS {
+            return Err(format!(
+                "set_aux_hidden_layers: {} layers exceeds Hexagon max {AEGON_AUX_TAP_MAX_LAYERS}",
+                layers.len()
+            ));
+        }
+        let mut seen = Vec::with_capacity(layers.len());
+        for &l in layers {
+            if l >= n_layers {
+                return Err(format!(
+                    "set_aux_hidden_layers: layer {l} >= num_hidden_layers {n_layers}"
+                ));
+            }
+            if seen.contains(&l) {
+                return Err(format!("set_aux_hidden_layers: duplicate layer {l}"));
+            }
+            seen.push(l);
+        }
+
+        // Disable first on DSP ONLY if this session currently owns g_aux_tap, before freeing rpcmem.
+        self.model
+            .aux_tap_tracker
+            .release_if_owner(self.session_id, |cfg| self.send_aux_tap_cfg(cfg))?;
+        self.free_aux_tap_buf();
+        self.aux_hidden_layers.clear();
+        self.aux_tap_cfg = AegonAuxTapCfg::default();
+        self.aux_tap_rows = 0;
+        self.aux_tap_host_synced.set(false);
+
+        if seen.is_empty() {
+            return Ok(());
+        }
+
+        let hs = self.model.cfg.hidden_size;
+        let aux_dim = seen.len() * hs;
+        let max_b = Q4_PREFILL_MAX_B.max(self.model.max_verify_batch);
+        let tap_bytes = align_up((max_b * aux_dim * 4) as u64, 4096) as usize;
+        let ptr = self.model.rpc.alloc_rpcmem(tap_bytes)?;
+        unsafe { std::ptr::write_bytes(ptr, 0, tap_bytes) };
+        let fd = match self.model.rpc.to_fd(ptr) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.model.rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: tap_bytes } }];
+        let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 1, 0, &mut sync_args);
+        let rva = match self.model.rpc.map_static(fd, ptr as u64, tap_bytes) {
+            Ok(rva) if rva != 0 && rva.saturating_add(tap_bytes as u64) <= u32::MAX as u64 => rva,
+            Ok(rva) => {
+                if rva != 0 {
+                    self.model.rpc.unmap_static(rva, tap_bytes);
+                }
+                self.model.rpc.free_rpcmem(ptr);
+                return Err("failed to map Hexagon aux-hidden tap buffer into 32-bit DSP VA".into());
+            }
+            Err(e) => {
+                self.model.rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+
+        let mut dsp_cfg = AegonAuxTapCfg {
+            tap_buf_dsp_va: rva as u32,
+            row_stride_f32: aux_dim as u32,
+            hs: hs as u32,
+            num_taps: seen.len() as u32,
+            tap_layers: [0u32; AEGON_AUX_TAP_MAX_LAYERS],
+        };
+        for (i, &l) in seen.iter().enumerate() {
+            dsp_cfg.tap_layers[i] = l as u32;
+        }
+        if let Err(e) = self
+            .model
+            .aux_tap_tracker
+            .install(self.session_id, &dsp_cfg, |cfg| self.send_aux_tap_cfg(cfg))
+        {
+            self.model.rpc.unmap_static(rva, tap_bytes);
+            self.model.rpc.free_rpcmem(ptr);
+            return Err(e);
+        }
+
+        self.aux_hidden_layers = seen;
+        self.aux_tap_cfg = dsp_cfg;
+        self.aux_tap_ptr = ptr;
+        self.aux_tap_size = tap_bytes;
+        self.aux_tap_dsp_va = rva;
+        Ok(())
+    }
+
+    fn sync_aux_tap_to_host(&self, rows: usize) -> Result<(), String> {
+        if rows == 0 || self.aux_tap_ptr.is_null() || self.aux_hidden_layers.is_empty() {
+            return Ok(());
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        let bytes = (rows * aux_dim * 4).min(self.aux_tap_size);
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.aux_tap_ptr.cast(), n_len: bytes },
+        }];
+        self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)
+    }
+
+    /// Concatenated post-layer residual stream `[num_tap_layers * hidden_size]` for `row` of the
+    /// last `forward_token` (`row == 0`) or `forward_verify_batch` (`row < B`).
+    pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        if self.aux_hidden_layers.is_empty()
+            || self.aux_tap_ptr.is_null()
+            || row >= self.aux_tap_rows
+        {
+            return &[];
+        }
+        if !self.aux_tap_host_synced.get() {
+            if self.sync_aux_tap_to_host(self.aux_tap_rows).is_ok() {
+                self.aux_tap_host_synced.set(true);
+            }
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        let all = unsafe {
+            std::slice::from_raw_parts(self.aux_tap_ptr as *const f32, self.aux_tap_rows * aux_dim)
+        };
+        &all[row * aux_dim..(row + 1) * aux_dim]
+    }
+
+    /// Zero-readback DSP device view of the verify/decode aux-hidden rows (`1..=8`) for an
+    /// on-DSP DSpark drafter (`DSparkHexagonDrafter`).
+    pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        if self.aux_hidden_layers.is_empty() || self.aux_tap_dsp_va == 0 || self.aux_tap_rows == 0
+        {
+            return None;
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        Some(AuxHiddenDeviceView {
+            handle: self.aux_tap_dsp_va,
+            byte_offset: 0,
+            row_stride_bytes: aux_dim * 4,
+            rows: self.aux_tap_rows,
+            dtype: AuxHiddenDtype::F32,
+        })
+    }
+
+    /// Reserve `drafter_va_bytes` inside the 32-bit CDSP VA window (`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`)
+    /// while preserving the 16 MiB runtime VA headroom (for `aux_tap` + transient RPC buffers).
+    /// On MoE sessions, releases expert-cache slabs from the tail (re-allocating a smaller
+    /// remainder slab when over-freed) and recomputes `max_prefill_batch`. On dense sessions,
+    /// validates that `static_mapped_bytes + drafter_va_bytes + 16 MiB` fits.
+    pub fn reserve_va_for_drafter(&mut self, drafter_va_bytes: usize) -> Result<(), String> {
+        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
+        if let (Some(moe_sess), Some(moe_data)) = (self.moe.as_mut(), self.model.moe.as_ref()) {
+            moe_sess
+                .reserve_va_for_drafter(&self.model, moe_data, drafter_va_bytes)
+                .map(|_| ())
+        } else {
+            let needed = self
+                .model
+                .static_mapped_bytes
+                .saturating_add(drafter_va_bytes as u64)
+                .saturating_add(RUNTIME_VA_HEADROOM);
+            if needed > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
+                return Err(format!(
+                    "insufficient Hexagon CDSP VA for drafter: target static {:.1} MiB + drafter {:.1} MiB + 16 MiB headroom = {:.1} MiB > {:.1} MiB limit",
+                    self.model.static_mapped_bytes as f64 / 1048576.0,
+                    drafter_va_bytes as f64 / 1048576.0,
+                    needed as f64 / 1048576.0,
+                    HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / 1048576.0,
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// Restore any expert-cache VA previously released for a drafter (e.g. if drafter load
+    /// failed or after detaching the draft model).
+    pub fn restore_drafter_va(&mut self) {
+        if let (Some(moe_sess), Some(moe_data)) = (self.moe.as_mut(), self.model.moe.as_ref()) {
+            moe_sess.restore_drafter_va(&self.model, moe_data);
+        }
+    }
+
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
         batch_len >= 1
-            && batch_len <= 4
+            && batch_len <= self.model.max_verify_batch
             && self.pos + batch_len <= self.max_ctx
             && self.state_dsp_va != 0
             && self.model.restore_entries.len() <= MAX_RESTORE_ENTRIES
@@ -3563,28 +4735,30 @@ impl Qwen35HexagonSession {
             && self.model.meta_dsp_va != 0
     }
 
-    /// Single-FastRPC whole-model greedy step (`B=1..=4`) via Method 29 (`op_run_dense_step`).
+    /// Single-FastRPC whole-model greedy step (`B=1..=8`) via Method 29 (`op_run_dense_step`).
     /// Writes post-final-RMSNorm hidden states into `self.verify_norm[0..b * hs]` (for MTP
     /// `verify_hidden`) and greedy token IDs into `out_tokens`.
     fn run_onecall_step(&mut self, tokens: &[u32], out_tokens: &mut [u32], is_verify: bool) -> Result<(), String> {
         let b = tokens.len();
-        debug_assert!(b >= 1 && b <= 4 && out_tokens.len() >= b);
+        let max_b = self.model.max_verify_batch;
+        if b < 1 || b > max_b {
+            return Err(format!("Qwen35 run_onecall_step expects 1..={max_b} tokens"));
+        }
+        debug_assert!(out_tokens.len() >= b);
         let pos0 = self.pos;
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
         }
         let rope0 = self.next_rope_pos()?;
         let hs = self.model.cfg.hidden_size;
+        let aux_per_tok = if self.model.sliding_inv_freq.is_some() { 256 } else { 128 };
         if b >= 2 {
             self.ensure_verify_bufs(false)?;
         } else {
-            if self.verify_h_in.len() < 4 * hs {
-                self.verify_h_in.resize(4 * hs, 0.0f32);
-            }
-            if self.verify_aux.len() < 4 * 128 {
-                self.verify_aux.resize(4 * 128, 0.0f32);
-            }
+            grow_zeroed(&mut self.verify_h_in, max_b * hs);
+            grow_zeroed(&mut self.verify_aux, max_b * aux_per_tok);
         }
+        self.ensure_aux_tap_active()?;
 
         let prof = self.profile;
         let model = Arc::clone(&self.model);
@@ -3592,6 +4766,7 @@ impl Qwen35HexagonSession {
         let vocab = cfg.vocab_size;
 
         let t_emb0 = prof.then(std::time::Instant::now);
+        let mut ropes = [[0u32; 3]; MAX_VERIFY_BATCH];
         for t in 0..b {
             model.weights.lookup_row_f32(
                 "token_embd.weight",
@@ -3599,9 +4774,9 @@ impl Qwen35HexagonSession {
                 &mut self.verify_h_in[t * hs..(t + 1) * hs],
             )?;
             let r_cur = rope0 + t as u32;
-            let a = &mut self.verify_aux[t * 128..(t + 1) * 128];
-            fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, [r_cur; 3], a);
+            ropes[t] = [r_cur; 3];
         }
+        let aux_len = fill_qwen35_aux_batch(&model, &ropes[..b], &mut self.verify_aux);
         let emb_ms = crate::elapsed_ms(t_emb0);
 
         let desc = crate::DenseStepDesc {
@@ -3641,7 +4816,7 @@ impl Qwen35HexagonSession {
             RemoteArg {
                 buf: RemoteBuf {
                     pv: self.verify_aux.as_ptr() as *mut c_void,
-                    n_len: b * 128 * 4,
+                    n_len: aux_len * 4,
                 },
             },
             RemoteArg {
@@ -3678,6 +4853,10 @@ impl Qwen35HexagonSession {
         }
         self.pos += b;
         self.verify_pending_batch = if is_verify { b } else { 0 };
+        if !self.aux_hidden_layers.is_empty() {
+            self.aux_tap_rows = b;
+            self.aux_tap_host_synced.set(false);
+        }
         self.logits_valid = false;
 
         if prof {
@@ -3708,16 +4887,21 @@ impl Qwen35HexagonSession {
     fn ensure_verify_bufs(&mut self, need_logits_batch: bool) -> Result<(), String> {
         let hs = self.model.cfg.hidden_size;
         let vocab = self.model.cfg.vocab_size;
+        let max_b = self.model.max_verify_batch;
+        let aux_per_tok = if self.model.sliding_inv_freq.is_some() { 256 } else { 128 };
         // `run_onecall_step` sizes only the buffers it uses, so check each one.
-        grow_zeroed(&mut self.verify_h_in, 4 * hs);
-        grow_zeroed(&mut self.verify_h_out, 4 * hs);
-        grow_zeroed(&mut self.verify_norm, 4 * hs);
-        grow_zeroed(&mut self.verify_aux, 4 * 128);
-        if need_logits_batch && self.logits_batch.len() < 4 * vocab {
-            self.logits_batch.resize(4 * vocab, 0.0f32);
+        grow_zeroed(&mut self.verify_h_in, max_b * hs);
+        grow_zeroed(&mut self.verify_h_out, max_b * hs);
+        grow_zeroed(&mut self.verify_norm, max_b * hs);
+        grow_zeroed(&mut self.verify_aux, max_b * aux_per_tok);
+        if need_logits_batch && self.logits_batch.len() < max_b * vocab {
+            self.logits_batch.resize(max_b * vocab, 0.0f32);
         }
         if self.snap_ptr.is_null() && self.model.snap_step_stride > 0 {
-            let snap_size = align_up((3 * self.model.snap_step_stride) as u64, 4096) as usize;
+            let snap_size = align_up(
+                ((max_b - 1) * self.model.snap_step_stride) as u64,
+                4096,
+            ) as usize;
             let ptr = self.model.rpc.alloc_rpcmem(snap_size)?;
             let fd = match self.model.rpc.to_fd(ptr) {
                 Ok(fd) => fd,
@@ -3763,8 +4947,9 @@ impl Qwen35HexagonSession {
     /// populates `self.verify_top2[0..b]` without allocating or reading back `B * vocab` scores.
     fn forward_verify_batch_raw(&mut self, tokens: &[u32], want_full_logits: bool) -> Result<Option<Qwen35VerifyProf>, String> {
         let b = tokens.len();
-        if b < 1 || b > 4 {
-            return Err("Qwen35 forward_verify_batch expects 1..=4 tokens".into());
+        let max_b = self.model.max_verify_batch;
+        if b < 1 || b > max_b {
+            return Err(format!("Qwen35 forward_verify_batch expects 1..={max_b} tokens"));
         }
         let pos0 = self.pos;
         if pos0 + b > self.max_ctx {
@@ -3773,6 +4958,7 @@ impl Qwen35HexagonSession {
         let rope0 = self.next_rope_pos()?;
         let use_top2 = !want_full_logits && self.can_dsp_lm_top2();
         self.ensure_verify_bufs(!use_top2)?;
+        self.ensure_aux_tap_active()?;
 
         let prof = self.profile;
         let model = Arc::clone(&self.model);
@@ -3781,6 +4967,7 @@ impl Qwen35HexagonSession {
         let vocab = cfg.vocab_size;
 
         let t_emb0 = prof.then(std::time::Instant::now);
+        let mut ropes = [[0u32; 3]; MAX_VERIFY_BATCH];
         for t in 0..b {
             model.weights.lookup_row_f32(
                 "token_embd.weight",
@@ -3788,9 +4975,9 @@ impl Qwen35HexagonSession {
                 &mut self.verify_h_in[t * hs..(t + 1) * hs],
             )?;
             let r_cur = rope0 + t as u32;
-            let a = &mut self.verify_aux[t * 128..(t + 1) * 128];
-            fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, [r_cur; 3], a);
+            ropes[t] = [r_cur; 3];
         }
+        let aux_len = fill_qwen35_aux_batch(&model, &ropes[..b], &mut self.verify_aux);
         let emb_ms = crate::elapsed_ms(t_emb0);
 
         let t_dsp0 = prof.then(std::time::Instant::now);
@@ -3831,7 +5018,7 @@ impl Qwen35HexagonSession {
                 RemoteArg {
                     buf: RemoteBuf {
                         pv: self.verify_aux.as_ptr() as *mut c_void,
-                        n_len: b * 128 * 4,
+                        n_len: aux_len * 4,
                     },
                 },
                 RemoteArg {
@@ -3865,12 +5052,19 @@ impl Qwen35HexagonSession {
             self.verify_h_in[..b * hs].copy_from_slice(&self.verify_h_out[..b * hs]);
         }
         if let (Some(moe_data), Some(moe_sess)) = (model.moe.as_ref(), self.moe.as_mut()) {
+            let (sva, sstride) = if b >= 2 && self.snap_dsp_va != 0 {
+                (self.snap_dsp_va, model.snap_step_stride)
+            } else {
+                (0u64, 0usize)
+            };
             moe_sess.run_batch(
                 &model,
                 moe_data,
                 pos0,
                 b,
                 self.state_dsp_va,
+                sva,
+                sstride,
                 &self.verify_aux[..b * 128],
                 &mut self.verify_h_in[..b * hs],
                 true,
@@ -3933,6 +5127,10 @@ impl Qwen35HexagonSession {
 
         self.pos += b;
         self.verify_pending_batch = b;
+        if !self.aux_hidden_layers.is_empty() {
+            self.aux_tap_rows = b;
+            self.aux_tap_host_synced.set(false);
+        }
         self.logits_valid = false;
         Ok(prof.then(|| Qwen35VerifyProf {
             pos0,
@@ -3989,8 +5187,9 @@ impl Qwen35HexagonSession {
         out_tokens: &mut Vec<u32>,
     ) -> Result<(), String> {
         let b = tokens.len();
-        if b < 1 || b > 4 {
-            return Err("Qwen35 forward_verify_batch expects 1..=4 tokens".into());
+        let max_b = self.model.max_verify_batch;
+        if b < 1 || b > max_b {
+            return Err(format!("Qwen35 forward_verify_batch expects 1..={max_b} tokens"));
         }
         if self.can_dsp_onecall() {
             out_tokens.resize(b, 0);
@@ -4059,44 +5258,115 @@ impl Qwen35HexagonSession {
         let pos0 = self.pos - batch_len;
         // Text verification advances KV slots and rotary positions 1:1, so `rope_delta` stays valid after rollback.
         self.pos = pos0 + keep_tokens;
-        if keep_tokens == batch_len || self.model.restore_entries.is_empty() {
+        if keep_tokens == batch_len {
+            return Ok(());
+        }
+        let need_rec_restore = !self.model.restore_entries.is_empty();
+        let need_sliding_restore = self
+            .model
+            .sliding_restore_layers
+            .iter()
+            .any(|sl| pos0 + batch_len > sl.cap);
+        if !need_rec_restore && !need_sliding_restore {
             return Ok(());
         }
         if self.state_dsp_va == 0 || self.snap_dsp_va == 0 {
-            return Err("Qwen3.5 DeltaNet restore requires statically mapped DSP VA".into());
+            return Err("Qwen3.5 verify rollback requires statically mapped DSP VA".into());
         }
-        let slot_off = (keep_tokens - 1) * self.model.snap_step_stride;
-        let mut desc = Qwen35RestoreDesc {
-            state_dsp_va: self.state_dsp_va as u32,
-            snap_slot_dsp_va: (self.snap_dsp_va as u32) + slot_off as u32,
-            num_entries: self.model.restore_entries.len() as u32,
-            _pad: 0,
-            entries: [Qwen35RestoreEntry::default(); MAX_RESTORE_ENTRIES],
+
+        let invoke_restore = |slot_idx: usize, entries: &[Qwen35RestoreEntry]| -> Result<(), String> {
+            let slot_off = slot_idx * self.model.snap_step_stride;
+            for chunk in entries.chunks(MAX_RESTORE_ENTRIES) {
+                let mut desc = Qwen35RestoreDesc {
+                    state_dsp_va: self.state_dsp_va as u32,
+                    snap_slot_dsp_va: (self.snap_dsp_va as u32) + slot_off as u32,
+                    num_entries: chunk.len() as u32,
+                    _pad: 0,
+                    entries: [Qwen35RestoreEntry::default(); MAX_RESTORE_ENTRIES],
+                };
+                desc.entries[..chunk.len()].copy_from_slice(chunk);
+                let mut stats = [0u64; 2];
+                let mut args = [
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: (&desc as *const Qwen35RestoreDesc as *mut Qwen35RestoreDesc).cast(),
+                            n_len: std::mem::size_of::<Qwen35RestoreDesc>(),
+                        },
+                    },
+                    RemoteArg {
+                        buf: RemoteBuf {
+                            pv: stats.as_mut_ptr().cast(),
+                            n_len: std::mem::size_of_val(&stats),
+                        },
+                    },
+                ];
+                self.model.rpc.invoke(self.model.dsp_handle, 18, 1, 1, &mut args)?;
+            }
+            Ok(())
         };
-        for (i, &e) in self.model.restore_entries.iter().enumerate() {
-            desc.entries[i] = e;
+
+        if need_rec_restore {
+            invoke_restore(keep_tokens - 1, &self.model.restore_entries)?;
         }
-        let mut stats = [0u64; 2];
-        let mut args = [
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: (&desc as *const Qwen35RestoreDesc as *mut Qwen35RestoreDesc).cast(),
-                    n_len: std::mem::size_of::<Qwen35RestoreDesc>(),
-                },
-            },
-            RemoteArg {
-                buf: RemoteBuf {
-                    pv: stats.as_mut_ptr().cast(),
-                    n_len: std::mem::size_of_val(&stats),
-                },
-            },
-        ];
-        self.model.rpc.invoke(self.model.dsp_handle, 18, 1, 1, &mut args)?;
+
+        if need_sliding_restore {
+            let n_kv = self.model.cfg.num_key_value_heads;
+            let hd = self.model.cfg.head_dim;
+            let row_bytes = (hd * 2) as u32;
+            let mut sw_entries = Vec::with_capacity(self.model.sliding_restore_layers.len() * n_kv * 2);
+            for t in keep_tokens..batch_len {
+                let abs_pos = pos0 + t;
+                sw_entries.clear();
+                for sl in &self.model.sliding_restore_layers {
+                    if abs_pos >= sl.cap {
+                        let ring_slot = abs_pos % sl.cap;
+                        for head in 0..n_kv {
+                            let kv_off_bytes = ((head * sl.cap + ring_slot) * hd * 2) as u32;
+                            let sn_off_bytes = (head * hd * 2) as u32;
+                            sw_entries.push(Qwen35RestoreEntry {
+                                dst_off: sl.kv_k_off + kv_off_bytes,
+                                src_off: sl.snap_k_off + sn_off_bytes,
+                                n_bytes: row_bytes,
+                            });
+                            sw_entries.push(Qwen35RestoreEntry {
+                                dst_off: sl.kv_v_off + kv_off_bytes,
+                                src_off: sl.snap_v_off + sn_off_bytes,
+                                n_bytes: row_bytes,
+                            });
+                        }
+                    }
+                }
+                if !sw_entries.is_empty() {
+                    invoke_restore(t - 1, &sw_entries)?;
+                }
+            }
+        }
         Ok(())
     }
 
     /// Batched 4-HVX INT8 `vrmpybusv` prefill supporting mixed token and image spans (interleaved M-RoPE).
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        self.prefill_spans_with_aux(spans, None)
+    }
+
+    /// Prefill tokens while streaming tapped aux-hidden chunks (`<= 32` tokens per chunk) to `aux_sink`.
+    pub fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        self.prefill_spans_with_aux(&[PrefillSpan::Tokens(tokens)], aux_sink)
+    }
+
+    /// Prefill spans while streaming tapped aux-hidden chunks (`<= 32` tokens per chunk) to `aux_sink`.
+    /// When `sink.prefers_device_buffer()` is true and aux layers are configured, delivers a zero-readback
+    /// `AuxHiddenChunk::DeviceBuffer` pointing directly at `self.aux_tap_dsp_va`; otherwise syncs the
+    /// chunk to host and delivers `AuxHiddenChunk::HostF32`. Calls `sink.rollback(start_pos)` on error.
+    pub fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        mut aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
         let hs = self.model.cfg.hidden_size;
         for span in spans {
             if let PrefillSpan::Image(embeds) = *span {
@@ -4112,6 +5382,12 @@ impl Qwen35HexagonSession {
         if self.pos.saturating_add(total) > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let initial_pos = self.pos;
+        let stream_aux = aux_sink.is_some()
+            && !self.aux_hidden_layers.is_empty()
+            && self.aux_tap_dsp_va != 0;
+        let aux_dim = self.aux_hidden_layers.len() * hs;
+
         let rope0 = self.next_rope_pos()?;
         let (rows, next_rope) = flatten_spans(spans, rope0, true);
         let keep_count = self.prefill_hidden_window.min(rows.len());
@@ -4124,7 +5400,39 @@ impl Qwen35HexagonSession {
             self.prefill_hidden_buf.clear();
         }
         if rows.len() <= 1 {
-            self.forward_row(rows[0].row, rows[0].rope, true)?;
+            if let Err(e) = self.forward_row(rows[0].row, rows[0].rope, true) {
+                if let Some(sink) = aux_sink.as_mut() {
+                    sink.rollback(initial_pos);
+                }
+                return Err(e);
+            }
+            if stream_aux {
+                if let Some(sink) = aux_sink.as_mut() {
+                    let res = if sink.prefers_device_buffer() {
+                        sink.on_aux_chunk(
+                            initial_pos,
+                            1,
+                            AuxHiddenChunk::DeviceBuffer {
+                                handle: self.aux_tap_dsp_va,
+                                byte_offset: 0,
+                                dtype: AuxHiddenDtype::F32,
+                            },
+                        )
+                    } else {
+                        self.sync_aux_tap_to_host(1).and_then(|()| {
+                            self.aux_tap_host_synced.set(true);
+                            let sl = unsafe {
+                                std::slice::from_raw_parts(self.aux_tap_ptr as *const f32, aux_dim)
+                            };
+                            sink.on_aux_chunk(initial_pos, 1, AuxHiddenChunk::HostF32(sl))
+                        })
+                    };
+                    if let Err(e) = res {
+                        sink.rollback(initial_pos);
+                        return Err(e);
+                    }
+                }
+            }
             if keep_count > 0 {
                 self.prefill_hidden_buf.copy_from_slice(&self.verify_norm[..hs]);
             }
@@ -4142,18 +5450,29 @@ impl Qwen35HexagonSession {
             prefill_b = prefill_b.min(moe_sess.max_prefill_batch).max(1);
         }
 
+        let aux_per_tok = if model.sliding_inv_freq.is_some() { 256 } else { 128 };
         let mut h_in_b = vec![0.0f32; prefill_b * hs];
         let mut h_out_b = vec![0.0f32; prefill_b * hs];
-        let mut aux_b = vec![0.0f32; prefill_b * 128];
+        let mut aux_b = vec![0.0f32; prefill_b * aux_per_tok];
+        let mut chunk_ropes = vec![[0u32; 3]; prefill_b];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
         let mut stats = [0u64; 8];
 
         let mut offset = 0usize;
         while offset < rows.len() {
+            if let Err(e) = self.ensure_aux_tap_active() {
+                if let Some(sink) = aux_sink.as_mut() {
+                    sink.rollback(initial_pos);
+                }
+                return Err(e);
+            }
             let b = (rows.len() - offset).min(prefill_b);
             let pos0 = self.pos;
             if pos0 + b > self.max_ctx {
+                if let Some(sink) = aux_sink.as_mut() {
+                    sink.rollback(initial_pos);
+                }
                 return Err("context length exceeded".into());
             }
             let is_final = offset + b == rows.len();
@@ -4162,15 +5481,20 @@ impl Qwen35HexagonSession {
                 let dst = &mut h_in_b[t * hs..(t + 1) * hs];
                 match rows[offset + t].row {
                     PrefillRow::Token(tok) => {
-                        model.weights.lookup_row_f32("token_embd.weight", tok as usize, dst)?;
+                        if let Err(e) = model.weights.lookup_row_f32("token_embd.weight", tok as usize, dst) {
+                            if let Some(sink) = aux_sink.as_mut() {
+                                sink.rollback(initial_pos);
+                            }
+                            return Err(e);
+                        }
                     }
                     PrefillRow::Embed(embed) => {
                         dst.copy_from_slice(embed);
                     }
                 }
-                let a = &mut aux_b[t * 128..(t + 1) * 128];
-                fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, rows[offset + t].rope, a);
+                chunk_ropes[t] = rows[offset + t].rope;
             }
+            let aux_len = fill_qwen35_aux_batch(&model, &chunk_ropes[..b], &mut aux_b);
 
             for slab in &model.slabs {
                 let mut sd = slab.desc_template;
@@ -4199,7 +5523,7 @@ impl Qwen35HexagonSession {
                     RemoteArg {
                         buf: RemoteBuf {
                             pv: aux_b.as_ptr() as *mut c_void,
-                            n_len: b * 128 * 4,
+                            n_len: aux_len * 4,
                         },
                     },
                     RemoteArg {
@@ -4222,21 +5546,66 @@ impl Qwen35HexagonSession {
                         },
                     },
                 ];
-                model.rpc.invoke(model.dsp_handle, 12, 4, 3, &mut args)?;
+                if let Err(e) = model.rpc.invoke(model.dsp_handle, 12, 4, 3, &mut args) {
+                    if let Some(sink) = aux_sink.as_mut() {
+                        sink.rollback(initial_pos);
+                    }
+                    return Err(e);
+                }
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
             }
             if let (Some(moe_data), Some(moe_sess)) = (model.moe.as_ref(), self.moe.as_mut()) {
                 let need_h_out = is_final || (keep_count > 0 && offset + b > keep_start);
-                moe_sess.run_batch(
+                if let Err(e) = moe_sess.run_batch(
                     &model,
                     moe_data,
                     pos0,
                     b,
                     self.state_dsp_va,
+                    0,
+                    0,
                     &aux_b[..b * 128],
                     &mut h_in_b[..b * hs],
                     need_h_out,
-                )?;
+                ) {
+                    if let Some(sink) = aux_sink.as_mut() {
+                        sink.rollback(initial_pos);
+                    }
+                    return Err(e);
+                }
+            }
+
+            if stream_aux {
+                self.aux_tap_rows = b;
+                self.aux_tap_host_synced.set(false);
+                if let Some(sink) = aux_sink.as_mut() {
+                    let res = if sink.prefers_device_buffer() {
+                        sink.on_aux_chunk(
+                            pos0,
+                            b,
+                            AuxHiddenChunk::DeviceBuffer {
+                                handle: self.aux_tap_dsp_va,
+                                byte_offset: 0,
+                                dtype: AuxHiddenDtype::F32,
+                            },
+                        )
+                    } else {
+                        self.sync_aux_tap_to_host(b).and_then(|()| {
+                            self.aux_tap_host_synced.set(true);
+                            let sl = unsafe {
+                                std::slice::from_raw_parts(
+                                    self.aux_tap_ptr as *const f32,
+                                    b * aux_dim,
+                                )
+                            };
+                            sink.on_aux_chunk(pos0, b, AuxHiddenChunk::HostF32(sl))
+                        })
+                    };
+                    if let Err(e) = res {
+                        sink.rollback(initial_pos);
+                        return Err(e);
+                    }
+                }
             }
 
             if keep_count > 0 && offset + b > keep_start {
@@ -4335,6 +5704,7 @@ impl Qwen35HexagonSession {
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.ensure_aux_tap_active()?;
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
@@ -4352,7 +5722,7 @@ impl Qwen35HexagonSession {
             }
         }
 
-        fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, rope, &mut self.aux_buf);
+        let aux_len = fill_qwen35_aux_batch(&model, &[rope], &mut self.aux_buf);
         let emb_ms = crate::elapsed_ms(t_emb0);
 
         let t_dsp0 = prof.then(std::time::Instant::now);
@@ -4390,7 +5760,7 @@ impl Qwen35HexagonSession {
                 RemoteArg {
                     buf: RemoteBuf {
                         pv: self.aux_buf.as_ptr() as *mut c_void,
-                        n_len: self.aux_buf.len() * 4,
+                        n_len: aux_len * 4,
                     },
                 },
                 RemoteArg {
@@ -4510,6 +5880,10 @@ impl Qwen35HexagonSession {
 
         self.pos += 1;
         self.verify_pending_batch = 0;
+        if !self.aux_hidden_layers.is_empty() {
+            self.aux_tap_rows = 1;
+            self.aux_tap_host_synced.set(false);
+        }
         self.logits_valid = compute_logits && !use_top2;
         Ok(argmax_id)
     }
@@ -4582,6 +5956,8 @@ impl KvStateHandoff for Qwen35HexagonSession {
         self.pos = st.pos;
         self.rope_delta = st.rope_delta;
         self.verify_pending_batch = 0;
+        self.aux_tap_rows = 0;
+        self.aux_tap_host_synced.set(false);
         if st.logits.is_empty() {
             self.logits.fill(0.0);
             self.logits_valid = false;
@@ -4603,14 +5979,20 @@ impl KvStateHandoff for Qwen35HexagonSession {
             layout
                 .layers
                 .iter()
-                .map(|off| match off {
+                .map(|off| match *off {
                     Qwen35HexLayerOff::FullAttn { .. } => Some(VhfLayerSpec {
                         n_kv: layout.n_kv,
                         head_dim: layout.head_dim,
                         cap: self.max_ctx.min(layout.kv_capacity),
                         sliding: false,
                     }),
-                    Qwen35HexLayerOff::DeltaNet { .. } => None,
+                    Qwen35HexLayerOff::SlidingAttn { cap, .. } => Some(VhfLayerSpec {
+                        n_kv: layout.n_kv,
+                        head_dim: layout.head_dim,
+                        cap,
+                        sliding: true,
+                    }),
+                    Qwen35HexLayerOff::DeltaNet { .. } | Qwen35HexLayerOff::ShortConv { .. } => None,
                 })
                 .collect(),
         )
@@ -4679,6 +6061,8 @@ impl KvStateHandoff for Qwen35HexagonSession {
         self.pos = view.pos;
         self.rope_delta = view.rope_delta;
         self.verify_pending_batch = 0;
+        self.aux_tap_rows = 0;
+        self.aux_tap_host_synced.set(false);
         if view.logits.is_empty() {
             self.logits.fill(0.0);
             self.logits_valid = false;
@@ -4704,6 +6088,13 @@ impl Drop for Qwen35HexagonSession {
             moe.shutdown(&self.model.rpc);
         }
         self.moe.take();
+        if !self.aux_hidden_layers.is_empty() {
+            let _ = self
+                .model
+                .aux_tap_tracker
+                .release_if_owner(self.session_id, |cfg| self.send_aux_tap_cfg(cfg));
+        }
+        self.free_aux_tap_buf();
         if self.snap_dsp_va != 0 {
             self.model.rpc.unmap_static(self.snap_dsp_va, self.snap_size);
         }
@@ -4814,5 +6205,303 @@ mod tests {
         let lm = lfm.moe.as_ref().unwrap();
         assert!(q35_moe_batch_fits_l2(&lfm, lm, 32));
         assert_eq!(compute_q35_moe_max_prefill_batch(&lfm, lm, 64, 32), 32);
+    }
+
+    #[test]
+    fn qwen35_deltanet_snap_and_static_budget_matches_634fa44() {
+        use aegon_core::config::ConvMixConfig;
+
+        let make_qwen35 = |hs: usize, inter: usize, layers: usize, n_h: usize, n_kv: usize, n_vh: usize| {
+            Qwen35Config {
+                vocab_size: 248_320,
+                hidden_size: hs,
+                intermediate_size: inter,
+                num_hidden_layers: layers,
+                full_attention_interval: 4,
+                num_attention_heads: n_h,
+                num_key_value_heads: n_kv,
+                head_dim: 256,
+                rotary_dim: 64,
+                mrope_sections: [11, 11, 10],
+                rope_theta: 10_000_000.0,
+                rms_norm_eps: 1e-6,
+                ssm_conv_kernel: 4,
+                ssm_state_size: 128,
+                ssm_num_k_heads: 16,
+                ssm_num_v_heads: n_vh,
+                ssm_inner_size: n_vh * 128,
+                tie_word_embeddings: true,
+                eos_token_ids: vec![248_044],
+                qk_norm: true,
+                gated_attention: true,
+                attention_scale: 1.0 / 256.0f32.sqrt(),
+                conv_mix: None,
+                moe: None,
+            }
+        };
+
+        let cases = [
+            ("Qwen3.5-2B", make_qwen35(2048, 6144, 24, 8, 2, 16), 1_000_000_000u64, 260_000_000usize, 8192usize),
+            ("Qwen3.5-4B", make_qwen35(2560, 9216, 32, 16, 4, 32), 1_800_000_000u64, 320_000_000usize, 12288usize),
+            ("Qwen3.5-9B", make_qwen35(4096, 12288, 32, 16, 4, 32), 2_000_000_000u64, 512_000_000usize, 16384usize),
+        ];
+
+        let kv_cap = 4096usize;
+        for (name, cfg, total_slab_bytes, lm_head_size, meta_size) in &cases {
+            let (max_b, stride, snap_bytes) = qwen35_snap_budget_bytes(cfg, kv_cap);
+            assert_eq!(max_b, MAX_VERIFY_BATCH_DELTANET, "{name} must keep B<=4 (3 snapshot slots)");
+
+            // Exact commit 634fa44 formula: 128B-aligned conv_hist + s_mat per DeltaNet layer, 3 slots rounded to 4096B.
+            let state_layout = Qwen35HexStateLayout::from_config(cfg, kv_cap);
+            let mut cursor_634 = 0u64;
+            for off in &state_layout.layers {
+                if let Qwen35HexLayerOff::DeltaNet { .. } = *off {
+                    cursor_634 = align_up(cursor_634, DATA_ALIGN);
+                    cursor_634 += (state_layout.conv_len * 4) as u64;
+                    cursor_634 = align_up(cursor_634, DATA_ALIGN);
+                    cursor_634 += (state_layout.s_len * 4) as u64;
+                }
+            }
+            let stride_634 = align_up(cursor_634, DATA_ALIGN) as usize;
+            let snap_634 = align_up((3 * stride_634) as u64, 4096);
+            let static_634 = total_slab_bytes
+                + (*lm_head_size as u64)
+                + (*meta_size as u64)
+                + (state_layout.total_bytes as u64)
+                + snap_634;
+
+            assert_eq!(stride, stride_634, "{name} snap_step_stride diverged from 634fa44");
+            assert_eq!(snap_bytes, snap_634, "{name} snap_total_bytes diverged from 634fa44");
+
+            let static_now = qwen35_static_mapped_bytes(
+                *total_slab_bytes,
+                *lm_head_size,
+                *meta_size,
+                state_layout.total_bytes,
+                snap_bytes,
+                false,
+            );
+            assert_eq!(static_now, static_634, "{name} static_mapped_bytes diverged from 634fa44");
+
+            let mb_per_slot = stride as f64 / (1024.0 * 1024.0);
+            let saved_mb = (align_up((7 * stride) as u64, 4096) - snap_bytes) as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "[snap-budget] {name}: max_b={max_b} slots=3 stride={stride} B ({mb_per_slot:.2} MiB/slot) \
+                 snap={:.2} MiB (saved {:.2} MiB vs 7 slots)",
+                snap_bytes as f64 / (1024.0 * 1024.0),
+                saved_mb
+            );
+        }
+
+        // Non-DeltaNet models (LFM3 ShortConv+SlidingAttn, MiniCPM5 FullAttn) keep max_verify_batch = 8 (7 slots).
+        let lfm3 = Qwen35Config {
+            vocab_size: 65536,
+            hidden_size: 2048,
+            intermediate_size: 7168,
+            num_hidden_layers: 20,
+            full_attention_interval: 4,
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 64,
+            rotary_dim: 64,
+            mrope_sections: [0, 0, 0],
+            rope_theta: 1_000_000.0,
+            rms_norm_eps: 1e-5,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: true,
+            eos_token_ids: vec![7],
+            qk_norm: true,
+            gated_attention: false,
+            attention_scale: 1.0 / 8.0,
+            conv_mix: Some(ConvMixConfig {
+                layer_kinds: (0..20)
+                    .map(|l| match l % 4 {
+                        0 | 1 => DenseLayerKind::ShortConv,
+                        2 => DenseLayerKind::SlidingAttn,
+                        _ => DenseLayerKind::FullAttn,
+                    })
+                    .collect(),
+                conv_kernel: 7,
+                sliding_window: 256,
+                sliding_rope_theta: 10_000.0,
+                sandwich_norm: true,
+                head_gate: true,
+            }),
+            moe: None,
+        };
+        let (lfm3_b, lfm3_stride, lfm3_snap) = qwen35_snap_budget_bytes(&lfm3, kv_cap);
+        assert_eq!(lfm3_b, MAX_VERIFY_BATCH_NO_DELTANET);
+        assert!(lfm3_stride > 0 && lfm3_snap == align_up((7 * lfm3_stride) as u64, 4096));
+    }
+
+    #[test]
+    fn aux_tap_owner_tracker_multi_session_and_zero_overhead() {
+        let tracker = AuxTapOwnerTracker::new();
+        let mut dsp_cfg = AegonAuxTapCfg::default();
+        let mut rpc_calls = 0usize;
+
+        let make_cfg = |va: u32, layers: &[u32]| -> AegonAuxTapCfg {
+            let mut c = AegonAuxTapCfg::default();
+            c.tap_buf_dsp_va = va;
+            c.hs = 256;
+            c.num_taps = layers.len() as u32;
+            c.row_stride_f32 = c.num_taps * c.hs;
+            for (i, &l) in layers.iter().enumerate() {
+                c.tap_layers[i] = l;
+            }
+            c
+        };
+
+        // 1. Single untapped session: zero RPCs across 10 steps.
+        let s_plain = tracker.alloc_session_id();
+        for _ in 0..10 {
+            tracker
+                .ensure_active(s_plain, None, |c| {
+                    rpc_calls += 1;
+                    dsp_cfg = *c;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(rpc_calls, 0);
+        assert_eq!(tracker.current_owner(), 0);
+        assert_eq!(dsp_cfg.num_taps, 0);
+
+        // 2. Single tapped session: 1 install RPC, 0 extra RPCs across 10 steps.
+        let s_a = tracker.alloc_session_id();
+        let cfg_a = make_cfg(0x1000_0000, &[0, 2, 3]);
+        tracker
+            .install(s_a, &cfg_a, |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 1);
+        assert_eq!(tracker.current_owner(), s_a);
+        assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x1000_0000);
+        for _ in 0..10 {
+            tracker
+                .ensure_active(s_a, Some(&cfg_a), |c| {
+                    rpc_calls += 1;
+                    dsp_cfg = *c;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        assert_eq!(rpc_calls, 1, "single tapped session must incur 0 extra RPCs per step");
+
+        // 3. Untapped session runs after tapped A -> disables global tap so it never writes into A's buffer!
+        tracker
+            .ensure_active(s_plain, None, |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 2);
+        assert_eq!(tracker.current_owner(), 0);
+        assert_eq!(dsp_cfg.num_taps, 0);
+        assert_eq!(dsp_cfg.tap_buf_dsp_va, 0);
+
+        // Second step on untapped session -> 0 extra RPCs.
+        tracker
+            .ensure_active(s_plain, None, |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 2);
+
+        // Session A runs again -> re-installs its tap config once.
+        tracker
+            .ensure_active(s_a, Some(&cfg_a), |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 3);
+        assert_eq!(tracker.current_owner(), s_a);
+        assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x1000_0000);
+
+        // 4. Session B (tapped) installs its own tap; dropping session A must NOT touch B!
+        let s_b = tracker.alloc_session_id();
+        let cfg_b = make_cfg(0x2000_0000, &[1, 3, 5]);
+        tracker
+            .install(s_b, &cfg_b, |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 4);
+        assert_eq!(tracker.current_owner(), s_b);
+        assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x2000_0000);
+
+        // Drop A (not current owner) -> 0 RPCs, B's tap stays live.
+        tracker
+            .release_if_owner(s_a, |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 4, "dropping non-owner session A must not clear B's tap");
+        assert_eq!(tracker.current_owner(), s_b);
+        assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x2000_0000);
+
+        // B's next step incurs 0 RPCs because B still owns the DSP tap.
+        tracker
+            .ensure_active(s_b, Some(&cfg_b), |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 4);
+
+        // 5. Session C installs (taking ownership), then drops (owner -> must send zero-cfg before freeing VA).
+        let s_c = tracker.alloc_session_id();
+        let cfg_c = make_cfg(0x3000_0000, &[0, 1]);
+        tracker
+            .install(s_c, &cfg_c, |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 5);
+        assert_eq!(tracker.current_owner(), s_c);
+
+        tracker
+            .release_if_owner(s_c, |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 6, "dropping owner session C must clear global tap before freeing its VA");
+        assert_eq!(tracker.current_owner(), 0);
+        assert_eq!(dsp_cfg.num_taps, 0);
+        assert_eq!(dsp_cfg.tap_buf_dsp_va, 0);
+
+        // B runs next -> re-installs its own tap cleanly (never sees stale rows!).
+        tracker
+            .ensure_active(s_b, Some(&cfg_b), |c| {
+                rpc_calls += 1;
+                dsp_cfg = *c;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(rpc_calls, 7);
+        assert_eq!(tracker.current_owner(), s_b);
+        assert_eq!(dsp_cfg.tap_buf_dsp_va, 0x2000_0000);
+        assert_eq!(dsp_cfg.tap_layers[..3], [1, 3, 5]);
     }
 }

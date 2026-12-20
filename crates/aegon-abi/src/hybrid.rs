@@ -409,6 +409,11 @@ where
     }
 
     #[inline]
+    pub fn decode_session_mut(&mut self) -> &mut D {
+        &mut self.decode
+    }
+
+    #[inline]
     pub fn pos(&self) -> usize {
         self.decode.pos()
     }

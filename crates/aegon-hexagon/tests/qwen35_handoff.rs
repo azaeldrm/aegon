@@ -208,6 +208,13 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
                 assert_eq!(conv_off % DATA_ALIGN as usize, 0);
                 assert_eq!(s_off % DATA_ALIGN as usize, 0);
             }
+            Qwen35HexLayerOff::SlidingAttn { k_off, v_off, .. } => {
+                assert_eq!(k_off % DATA_ALIGN as usize, 0);
+                assert_eq!(v_off % DATA_ALIGN as usize, 0);
+            }
+            Qwen35HexLayerOff::ShortConv { conv_off, .. } => {
+                assert_eq!(conv_off % DATA_ALIGN as usize, 0);
+            }
         }
     }
 

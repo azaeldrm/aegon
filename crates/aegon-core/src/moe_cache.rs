@@ -865,6 +865,124 @@ impl ExpertCache {
         self.epoch = self.epoch.wrapping_add(1).max(1);
     }
 
+    /// Resize the cache slot table to `new_capacity`, preserving resident `Ready` experts in
+    /// kept slots `0..new_capacity` (maintaining MRU->LRU order and frequency history) while
+    /// marking any experts in dropped slots `>= new_capacity` absent and putting any newly
+    /// added slots `old_capacity..new_capacity` onto the `Free` list.
+    ///
+    /// Caller must cancel/drain all in-flight prefetches before calling `resize_capacity`.
+    /// Returns the number of previously `Ready` experts dropped because their slot was `>= new_capacity`.
+    pub fn resize_capacity(&mut self, new_capacity: usize) -> usize {
+        debug_assert_eq!(
+            self.inflight_prefetches, 0,
+            "ExpertCache::resize_capacity requires all in-flight prefetches to be drained first"
+        );
+        let mut surv_prot: Vec<(usize, ExpertKey)> = Vec::new();
+        let mut surv_prob: Vec<(usize, ExpertKey)> = Vec::new();
+        let mut dropped = 0usize;
+
+        let mut cur = self.protected.head;
+        while cur != NONE_IDX {
+            let idx = cur as usize;
+            let node = self.slots[idx];
+            cur = node.next;
+            if node.state == SlotState::Ready {
+                if idx < new_capacity {
+                    surv_prot.push((idx, node.key));
+                } else {
+                    dropped += 1;
+                }
+            }
+        }
+        let mut cur = self.probation.head;
+        while cur != NONE_IDX {
+            let idx = cur as usize;
+            let node = self.slots[idx];
+            cur = node.next;
+            if node.state == SlotState::Ready {
+                if idx < new_capacity {
+                    surv_prob.push((idx, node.key));
+                } else {
+                    dropped += 1;
+                }
+            }
+        }
+
+        let prob_cap = if new_capacity == 0 {
+            0
+        } else if new_capacity <= 4 {
+            new_capacity
+        } else {
+            let min_prob = self.top_k.saturating_mul(2).max(16);
+            let frac_prob = new_capacity / 8;
+            frac_prob.max(min_prob).min(new_capacity)
+        };
+        let prot_cap = new_capacity.saturating_sub(prob_cap);
+
+        self.capacity = new_capacity;
+        self.prob_cap = prob_cap;
+        self.prot_cap = prot_cap;
+        self.probation = SegmentList::empty();
+        self.protected = SegmentList::empty();
+        self.free = SegmentList::empty();
+        self.inflight_prefetches = 0;
+        self.key_index = KeyIndex::new(self.num_layers, self.num_experts, new_capacity);
+        self.slots = vec![
+            SlotNode {
+                key: ExpertKey { layer: 0, expert: 0 },
+                state: SlotState::Empty,
+                segment: Segment::Free,
+                prev: NONE_IDX,
+                next: NONE_IDX,
+                pin_epoch: 0,
+                prefetched_unused: false,
+            };
+            new_capacity
+        ];
+
+        let mut occupied = vec![false; new_capacity];
+        let keep_prot = surv_prot.len().min(prot_cap);
+        for &(slot, key) in surv_prot[..keep_prot].iter().rev() {
+            let s = &mut self.slots[slot];
+            s.key = key;
+            s.state = SlotState::Ready;
+            s.pin_epoch = 0;
+            s.prefetched_unused = false;
+            self.key_index.insert(key, slot);
+            self.push_front(Segment::Protected, slot);
+            occupied[slot] = true;
+        }
+        // Surviving probation entries stay in MRU->LRU order; any overflow from protected
+        // goes ahead of them at the MRU end of probation so hot experts aren't evicted first.
+        for &(slot, key) in surv_prob.iter().rev() {
+            let s = &mut self.slots[slot];
+            s.key = key;
+            s.state = SlotState::Ready;
+            s.pin_epoch = 0;
+            s.prefetched_unused = false;
+            self.key_index.insert(key, slot);
+            self.push_front(Segment::Probation, slot);
+            occupied[slot] = true;
+        }
+        for &(slot, key) in surv_prot[keep_prot..].iter().rev() {
+            let s = &mut self.slots[slot];
+            s.key = key;
+            s.state = SlotState::Ready;
+            s.pin_epoch = 0;
+            s.prefetched_unused = false;
+            self.key_index.insert(key, slot);
+            self.push_front(Segment::Probation, slot);
+            occupied[slot] = true;
+        }
+        for slot in (0..new_capacity).rev() {
+            if !occupied[slot] {
+                self.push_front(Segment::Free, slot);
+            }
+        }
+        self.epoch = self.epoch.wrapping_add(1).max(1);
+        dropped
+    }
+
     /// Check whether `(layer, expert)` is currently cached (either `Ready` or `Prefetching`).
     #[inline]
     pub fn peek(&self, layer: usize, expert: u32) -> Option<(usize, SlotState)> {

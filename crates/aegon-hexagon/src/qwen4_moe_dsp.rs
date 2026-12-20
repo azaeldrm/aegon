@@ -58,6 +58,7 @@ pub(crate) const Q4_LAYER_FLAG_NO_QK_NORM: u32 = 1 << 2;
 pub(crate) const Q4_LAYER_FLAG_UNGATED_ATTN: u32 = 1 << 3;
 pub(crate) const Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS: u32 = 1 << 4;
 pub(crate) const Q4_LAYER_FLAG_NO_SHEXP_GATE: u32 = 1 << 5;
+pub(crate) const Q4_LAYER_FLAG_SHORTCONV: u32 = 1 << 6;
 
 pub(crate) const EXP_FMT_Q4_STRIPE: u32 = 6;
 pub(crate) const EXP_FMT_Q3_STRIPE: u32 = 7;
@@ -235,7 +236,7 @@ pub(crate) struct Qwen4LayerDesc {
     pub(crate) router_bias_f32_off: u32,
     pub(crate) routed_scaling: f32,
     pub(crate) router_norm_eps: f32,
-    pub(crate) _pad_moe: u32,
+    pub(crate) layer_idx: u32,
 }
 const _: () = assert!(std::mem::size_of::<Qwen4LayerDesc>() == 312);
 
@@ -1932,6 +1933,22 @@ impl HexagonCacheEngine {
         self.cancel_all_inflight();
         self.prefetch_pool.drain_all();
     }
+
+    /// Rebuild slot policy & prefetch pool after shrinking (`kept_slots < old_cap`) and/or
+    /// appending fresh empty slots (`kept_slots..new_cap`). Preserves surviving resident
+    /// experts in `0..kept_slots` and marks all dropped slots absent.
+    pub(crate) fn resize_slots(&mut self, kept_slots: usize, new_cap: usize) {
+        debug_assert!(self.inflight_slots.is_empty());
+        if kept_slots < self.cache.capacity() {
+            self.cache.resize_capacity(kept_slots);
+            self.needs_dsp_sync.truncate(kept_slots);
+        }
+        if new_cap != self.cache.capacity() {
+            self.cache.resize_capacity(new_cap);
+            self.needs_dsp_sync.resize(new_cap, false);
+        }
+        self.prefetch_pool = PrefetchPool::new(new_cap, PREFETCH_POOL_WORKERS);
+    }
 }
 
 struct Qwen4RpcSlab {
@@ -2101,6 +2118,25 @@ pub(crate) struct HexagonExpertCache {
 
 unsafe impl Send for HexagonExpertCache {}
 
+/// Compute the exact `(full_slabs, slots_per_full_slab, rem_slots)` slab layout for a bounded
+/// CDSP VA budget `max_va_bytes`, filling the trailing remainder slab instead of wasting up to
+/// `EXPERT_CACHE_SLAB_BYTES - 1` of free VA, and capping total slots at `total_model_experts`.
+pub fn plan_expert_cache_slabs_for_va(
+    max_va_bytes: usize,
+    slot_stride: usize,
+    total_model_experts: usize,
+) -> (usize, usize, usize) {
+    if slot_stride == 0 || max_va_bytes < slot_stride || total_model_experts == 0 {
+        return (0, 0, 0);
+    }
+    let max_slots_by_va = max_va_bytes / slot_stride;
+    let target_slots = max_slots_by_va.min(total_model_experts);
+    let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / slot_stride).max(1);
+    let full_slabs = target_slots / slots_per_slab;
+    let rem_slots = target_slots % slots_per_slab;
+    (full_slabs, slots_per_slab, rem_slots)
+}
+
 impl HexagonExpertCache {
     pub(crate) fn new(
         rpc: Arc<FastRpc>,
@@ -2110,15 +2146,53 @@ impl HexagonExpertCache {
         top_k: usize,
         max_expert_bytes: usize,
     ) -> Result<Self, String> {
+        Self::new_with_max_va(
+            rpc,
+            dsp_handle,
+            num_layers,
+            num_experts,
+            top_k,
+            max_expert_bytes,
+            None,
+            num_layers.saturating_mul(num_experts),
+        )
+    }
+
+    pub(crate) fn new_with_max_va(
+        rpc: Arc<FastRpc>,
+        dsp_handle: u64,
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        max_expert_bytes: usize,
+        max_va_bytes: Option<usize>,
+        total_model_experts: usize,
+    ) -> Result<Self, String> {
         let slot_stride = align_up((max_expert_bytes + 128) as u64, 4096) as usize;
         let slab_plan = plan_slabs(slot_stride, EXPERT_CACHE_SLAB_BYTES);
+
+        let mut slab_slot_counts: Vec<usize> = Vec::new();
+        if let Some(budget) = max_va_bytes {
+            let (full_slabs, per_slab, rem_slots) =
+                plan_expert_cache_slabs_for_va(budget, slot_stride, total_model_experts);
+            for _ in 0..full_slabs {
+                slab_slot_counts.push(per_slab);
+            }
+            if rem_slots > 0 {
+                slab_slot_counts.push(rem_slots);
+            }
+        } else {
+            for _ in 0..slab_plan.max_slabs {
+                slab_slot_counts.push(slab_plan.slots_per_slab);
+            }
+        }
 
         let mut slabs = Vec::new();
         let mut storage = Vec::new();
         let mut total_bytes = 0usize;
 
-        for _ in 0..slab_plan.max_slabs {
-            let slab_bytes = slab_plan.slab_bytes;
+        for slots_this_slab in slab_slot_counts {
+            let slab_bytes = slots_this_slab * slot_stride;
             let Ok(ptr) = rpc.alloc_rpcmem(slab_bytes) else {
                 break;
             };
@@ -2146,7 +2220,7 @@ impl HexagonExpertCache {
                 break;
             }
             let slab_idx = slabs.len();
-            for i in 0..slab_plan.slots_per_slab {
+            for i in 0..slots_this_slab {
                 let off = i * slot_stride;
                 storage.push(ExpertSlotStorage {
                     slab_idx,
@@ -2219,6 +2293,197 @@ impl HexagonExpertCache {
             engine,
             total_bytes,
         })
+    }
+
+    fn alloc_and_map_slab(
+        rpc: &FastRpc,
+        dsp_handle: u64,
+        slots: usize,
+        slot_stride: usize,
+    ) -> Result<Qwen4RpcSlab, String> {
+        let slab_bytes = slots.saturating_mul(slot_stride);
+        if slab_bytes == 0 {
+            return Err("cannot allocate zero-sized expert cache slab".into());
+        }
+        let ptr = rpc.alloc_rpcmem(slab_bytes)?;
+        unsafe { std::ptr::write_bytes(ptr, 0, slab_bytes) };
+        let fd = match rpc.to_fd(ptr) {
+            Ok(fd) => fd,
+            Err(e) => {
+                rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf {
+                pv: ptr.cast(),
+                n_len: slab_bytes,
+            },
+        }];
+        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+        let rva = match rpc.map_static(fd, ptr as u64, slab_bytes) {
+            Ok(rva) if rva != 0 && rva.saturating_add(slab_bytes as u64) <= u32::MAX as u64 => rva,
+            Ok(rva) => {
+                if rva != 0 {
+                    rpc.unmap_static(rva, slab_bytes);
+                }
+                rpc.free_rpcmem(ptr);
+                return Err(format!(
+                    "failed to statically map {slab_bytes}-byte Hexagon expert cache slab in 32-bit VA"
+                ));
+            }
+            Err(e) => {
+                rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+        Ok(Qwen4RpcSlab {
+            ptr,
+            size: slab_bytes,
+            dsp_va: rva,
+        })
+    }
+
+    /// Release at least `release_bytes` of statically mapped CDSP VA from the tail of the
+    /// expert cache so a drafter can map into the 32-bit CDSP window.
+    ///
+    /// Drains all in-flight prefetches first, drops whole slabs, re-allocates a smaller
+    /// remainder slab when dropping whole slabs over-frees by at least one slot, preserves all
+    /// surviving hot experts in kept slabs, and marks dropped-slab experts absent.
+    /// Returns an error without modifying the cache if keeping `min_slots` is impossible.
+    pub(crate) fn release_va(
+        &mut self,
+        dsp_handle: u64,
+        release_bytes: usize,
+        min_slots: usize,
+        total_model_experts: usize,
+    ) -> Result<usize, String> {
+        if release_bytes == 0 {
+            return Ok(0);
+        }
+        let slot_stride = self.engine.slot_stride;
+        let cur_slots = self.storage.len();
+        let release_slots = release_bytes.div_ceil(slot_stride);
+        if cur_slots.saturating_sub(release_slots) < min_slots {
+            return Err(format!(
+                "cannot release {:.2} MiB ({} slots) from Hexagon expert cache: have {} slots ({:.2} MiB), need >= {} slots ({:.2} MiB)",
+                release_bytes as f64 / 1048576.0,
+                release_slots,
+                cur_slots,
+                self.total_bytes as f64 / 1048576.0,
+                min_slots,
+                (min_slots * slot_stride) as f64 / 1048576.0,
+            ));
+        }
+
+        // Stop all background prefetch workers before unmapping any slab.
+        self.engine.drain_prefetches();
+
+        let mut freed_bytes = 0usize;
+        while freed_bytes < release_bytes {
+            let Some(slab) = self.slabs.pop() else {
+                break;
+            };
+            let slab_slots = slab.size / slot_stride;
+            self.rpc.unmap_static(slab.dsp_va, slab.size);
+            self.rpc.free_rpcmem(slab.ptr);
+            self.total_bytes = self.total_bytes.saturating_sub(slab.size);
+            let new_len = self.storage.len().saturating_sub(slab_slots);
+            self.storage.truncate(new_len);
+            freed_bytes = freed_bytes.saturating_add(slab.size);
+        }
+
+        let kept_slots = self.storage.len();
+
+        // If dropping whole slabs freed more than needed, re-allocate a smaller remainder slab
+        // so we waste < 1 slot instead of up to a whole EXPERT_CACHE_SLAB_BYTES slab.
+        let over_freed = freed_bytes.saturating_sub(release_bytes);
+        let mut rem_slots = (over_freed / slot_stride)
+            .min(total_model_experts.saturating_sub(kept_slots));
+        let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / slot_stride).max(1);
+        while rem_slots > 0 {
+            let take = rem_slots.min(slots_per_slab);
+            match Self::alloc_and_map_slab(&self.rpc, dsp_handle, take, slot_stride) {
+                Ok(slab) => {
+                    let slab_idx = self.slabs.len();
+                    for i in 0..take {
+                        let off = i * slot_stride;
+                        self.storage.push(ExpertSlotStorage {
+                            slab_idx,
+                            offset: off,
+                            ptr: unsafe { slab.ptr.add(off) },
+                            dsp_va: (slab.dsp_va + off as u64) as u32,
+                        });
+                    }
+                    self.total_bytes = self.total_bytes.saturating_add(slab.size);
+                    freed_bytes = freed_bytes.saturating_sub(slab.size);
+                    self.slabs.push(slab);
+                    rem_slots -= take;
+                }
+                Err(_) => break,
+            }
+        }
+
+        self.engine.resize_slots(kept_slots, self.storage.len());
+        if self.storage.len() < min_slots {
+            return Err(format!(
+                "Hexagon expert cache fell below minimum {min_slots} slots after remainder allocation (have {})",
+                self.storage.len()
+            ));
+        }
+        Ok(freed_bytes)
+    }
+
+    /// Re-grow expert cache slabs up to `target_max_va_bytes` (capped at `total_model_experts`)
+    /// when a drafter fails to load or is detached. Preserves all currently cached experts.
+    pub(crate) fn restore_va(
+        &mut self,
+        dsp_handle: u64,
+        target_max_va_bytes: usize,
+        total_model_experts: usize,
+    ) -> usize {
+        let slot_stride = self.engine.slot_stride;
+        if slot_stride == 0 {
+            return 0;
+        }
+        let target_slots = (target_max_va_bytes / slot_stride).min(total_model_experts);
+        if self.storage.len() >= target_slots {
+            return 0;
+        }
+
+        self.engine.drain_prefetches();
+        let kept_slots = self.storage.len();
+        let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / slot_stride).max(1);
+        let mut need_slots = target_slots - kept_slots;
+        let mut added_bytes = 0usize;
+
+        while need_slots > 0 {
+            let take = need_slots.min(slots_per_slab);
+            match Self::alloc_and_map_slab(&self.rpc, dsp_handle, take, slot_stride) {
+                Ok(slab) => {
+                    let slab_idx = self.slabs.len();
+                    for i in 0..take {
+                        let off = i * slot_stride;
+                        self.storage.push(ExpertSlotStorage {
+                            slab_idx,
+                            offset: off,
+                            ptr: unsafe { slab.ptr.add(off) },
+                            dsp_va: (slab.dsp_va + off as u64) as u32,
+                        });
+                    }
+                    self.total_bytes = self.total_bytes.saturating_add(slab.size);
+                    added_bytes = added_bytes.saturating_add(slab.size);
+                    self.slabs.push(slab);
+                    need_slots -= take;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if self.storage.len() != kept_slots {
+            self.engine.resize_slots(kept_slots, self.storage.len());
+        }
+        added_bytes
     }
 }
 

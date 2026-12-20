@@ -235,6 +235,7 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
         g_q4_shexp_out, g_q4_exp_out[0], g_q4_exp_w, total_top_k,
         g_q4_ffn_inj, g_q4_h_streams, hs, hc
     );
+    aegon_aux_tap_record_b1(g_q4_cur_layer_idx, g_q4_h_streams, hs);
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 6u, g_q4_h_streams, hc * hs);
         g_q4_dbg_layer++;
@@ -410,10 +411,19 @@ static int q4p_run_trunk_batch(
     uint32_t gated_attn = (lflags & Q4_LAYER_FLAG_UNGATED_ATTN) == 0u;
     uint32_t sig_bias_router = (lflags & Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS) != 0u;
     uint32_t no_shexp_gate = (lflags & Q4_LAYER_FLAG_NO_SHEXP_GATE) != 0u;
+    uint32_t is_shortconv = (lflags & Q4_LAYER_FLAG_SHORTCONV) != 0u;
+    g_q4_cur_layer_idx = L->layer_idx;
     float eps = L->rms_norm_eps;
     float attn_scale = (L->attention_scale > 0.0f) ? L->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
     if (hs > 2048u || hc > 4u || (hs & 255u) != 0u || (!std_res && (lr & 255u) != 0u)) return -2;
+    if (D->snap_dsp_va != 0u && batch >= 2u) {
+        if (is_shortconv) {
+            if (batch > AEGON_TOP2_MAX_B) return -2;
+        } else if (!L->is_full_attn) {
+            if (batch > 4u) return -2;
+        }
+    }
 
     float *h_streams_b = (float *)(g_prefill_l2 + Q4P_OFF_H_STREAMS);
     float *mixed_in_b  = (float *)(g_prefill_l2 + Q4P_OFF_MIXED_IN);
@@ -455,11 +465,51 @@ static int q4p_run_trunk_batch(
         for (uint32_t t = 0; t < nb; t++) q4_dbg_record_f32(g_q4_dbg_layer, t, 0u, mixed_in_b + (size_t)t * hs, hs);
     }
 
-    // 2. Batched DeltaNet or Full GQA (phase-overlaid inside 2480 KB scratch -> fits B=32!)
+    // 2. Batched DeltaNet, ShortConv, or Full GQA (phase-overlaid inside 2480 KB scratch -> fits B=32!)
     uint32_t md = L->mat_dtypes;
     uint32_t hp = L->had_log2_pack;
     float *sublayer_b = NULL;
-    if (!L->is_full_attn) {
+    if (is_shortconv) {
+        size_t bcx_bytes = q4p_align128((size_t)batch * 3u * hs * 4u);
+        size_t hs_bytes  = q4p_align128((size_t)batch * hs * 4u);
+        if (Q4P_OFF_SCRATCH + bcx_bytes + hs_bytes > sizeof(g_prefill_l2)) return -3;
+        float *bcx_b = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH);
+        float *y_b   = (float *)(g_prefill_l2 + Q4P_OFF_SCRATCH + bcx_bytes);
+        sublayer_b   = bcx_b; // overlaid after JOB_KIND_SHORTCONV finishes and y_b is quantized into VTCM
+
+        uint32_t in_dt = mat_dtype_at(md, 0u), in_st = mat_is_striped(md, 0u);
+        dispatch_quant_xb_ex(mixed_in_b, batch, hs, qmask_for_mat(in_dt, in_st), had_at(hp, 0u));
+        dispatch_mat_gemm_b_ex(
+            in_dt, in_st,
+            slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
+            3u * hs, hs, batch, bcx_b
+        );
+
+        uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u)
+            ? (uint8_t *)(uintptr_t)D->snap_dsp_va
+            : NULL;
+        uint32_t snap_stride_f32 = D->snap_step_stride >> 2;
+
+        g_ctx.job_kind = JOB_KIND_SHORTCONV;
+        g_ctx.shortconv_job.bcx_in = bcx_b;
+        g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
+        g_ctx.shortconv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+        g_ctx.shortconv_job.y_out = y_b;
+        g_ctx.shortconv_job.hs = hs;
+        g_ctx.shortconv_job.kernel = L->ssm_state_size;
+        g_ctx.shortconv_job.batch = batch;
+        g_ctx.shortconv_job.snap_conv_base = snap_buf ? (float *)(snap_buf + D->snap_conv_off) : NULL;
+        g_ctx.shortconv_job.snap_stride_f32 = snap_stride_f32;
+        dispatch_current_job();
+
+        uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+        dispatch_quant_xb_ex(y_b, batch, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+        dispatch_mat_gemm_b_ex(
+            out_dt, out_st,
+            slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+            hs, hs, batch, sublayer_b
+        );
+    } else if (!L->is_full_attn) {
         size_t qkv_gate_bytes = q4p_align128((size_t)batch * (qkv_dim + inner) * 4u);
         size_t qkv_bytes      = q4p_align128((size_t)batch * qkv_dim * 4u);
         size_t inner_bytes    = q4p_align128((size_t)batch * inner * 4u);
@@ -517,7 +567,7 @@ static int q4p_run_trunk_batch(
             }
         }
 
-        uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u && batch <= 4u)
+        uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u)
             ? (uint8_t *)(uintptr_t)D->snap_dsp_va
             : NULL;
         uint32_t snap_stride_f32 = D->snap_step_stride >> 2;
@@ -653,6 +703,7 @@ static int q4p_run_trunk_batch(
         g_ctx.attn_job.pos0 = pos0;
         g_ctx.attn_job.sliding_window = 0u;
         g_ctx.attn_job.kv_is_fp16 = kv_fp16;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
 
         uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
@@ -1017,6 +1068,7 @@ static int q4p_run_moe_group_batch(
                     }
                 }
             }
+            aegon_aux_tap_record_batch(g_q4_cur_layer_idx, h_streams_b, batch, hs, hc * hs);
         }
         *out_total_pairs = total_pairs;
         return 0;
@@ -1280,6 +1332,7 @@ static int q4p_run_moe_group_batch(
                 }
             }
         }
+        aegon_aux_tap_record_batch(g_q4_cur_layer_idx, h_streams_b, batch, hs, hc * hs);
         if (__builtin_expect(g_q4_dbg_enabled, 0)) {
             uint32_t nb = batch < Q4_DBG_MAX_TOKS ? batch : Q4_DBG_MAX_TOKS;
             uint32_t hc_hs = hc * hs;
@@ -1331,6 +1384,16 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
             if (pra[n_in].buf.nLen < sizeof(g_q4_step_ticks)) return -3;
             __builtin_memcpy(pra[n_in].buf.pv, g_q4_step_ticks, sizeof(g_q4_step_ticks));
             __builtin_memset(g_q4_step_ticks, 0, sizeof(g_q4_step_ticks));
+            return 0;
+        } else if (D->flags == 6u) {
+            if (n_in < 2u || pra[1].buf.nLen < sizeof(aegon_aux_tap_cfg_t)) return -3;
+            const aegon_aux_tap_cfg_t *cfg = (const aegon_aux_tap_cfg_t *)pra[1].buf.pv;
+            if (cfg->num_taps > AEGON_AUX_TAP_MAX_LAYERS) return -2;
+            if (cfg->num_taps == 0u || cfg->tap_buf_dsp_va == 0u) {
+                __builtin_memset(&g_aux_tap, 0, sizeof(g_aux_tap));
+            } else {
+                g_aux_tap = *cfg;
+            }
             return 0;
         }
         return -4;

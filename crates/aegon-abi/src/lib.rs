@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config};
-use aegon_core::dspark::{AuxHiddenSink, DSparkConfig};
+use aegon_core::dspark::{AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink, DSparkConfig};
 use aegon_core::mtp::{
     MtpDrafter, MtpKvSlots, MtpQuantFormat, NgramDrafter, verify_draft_ids_eos,
     verify_draft_with_sampler_eos,
@@ -45,15 +45,18 @@ use aegon_cpu::pool::FastCoreGuard;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
 use multimodal::{VisionDevice, VisionRuntime, VisionTotals, interleave};
+use aegon_hexagon::dspark_dsp::{
+    DSparkHexagonConfig, DSparkHexagonDrafter, estimate_dspark_dsp_memory,
+};
 use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
 use aegon_hexagon::mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 use aegon_hexagon::mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
 use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
 use aegon_vulkan::{
-    Gemma4MtpVulkanDrafter, Gemma4VulkanModel, Gemma4VulkanSession, MtpHeadFormat,
-    Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter, Qwen35VulkanModel, Qwen35VulkanSession,
-    Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
+    DSparkGpuQuant, DSparkVulkanDrafter, Gemma4MtpVulkanDrafter, Gemma4VulkanModel,
+    Gemma4VulkanSession, MtpHeadFormat, Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter,
+    Qwen35VulkanModel, Qwen35VulkanSession, Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
 
 thread_local! {
@@ -341,6 +344,32 @@ impl HybridBackendSession for Qwen35VulkanSession {
     fn prefill_hidden(&self) -> (usize, &[f32]) {
         Qwen35VulkanSession::prefill_hidden(self)
     }
+    fn supports_aux_hidden(&self) -> bool {
+        Qwen35VulkanSession::supports_aux_hidden(self)
+    }
+    fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        Qwen35VulkanSession::set_aux_hidden_layers(self, layers)
+    }
+    fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        Qwen35VulkanSession::verify_aux_hidden(self, row)
+    }
+    fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        Qwen35VulkanSession::verify_aux_hidden_device(self)
+    }
+    fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        Qwen35VulkanSession::prefill_tokens_with_aux(self, tokens, aux_sink)
+    }
+    fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        Qwen35VulkanSession::prefill_spans_with_aux(self, spans, aux_sink)
+    }
 }
 
 impl HybridBackendSession for Qwen35HexagonSession {
@@ -391,6 +420,32 @@ impl HybridBackendSession for Qwen35HexagonSession {
     }
     fn prefill_hidden(&self) -> (usize, &[f32]) {
         Qwen35HexagonSession::prefill_hidden(self)
+    }
+    fn supports_aux_hidden(&self) -> bool {
+        Qwen35HexagonSession::supports_aux_hidden(self)
+    }
+    fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        Qwen35HexagonSession::set_aux_hidden_layers(self, layers)
+    }
+    fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        Qwen35HexagonSession::verify_aux_hidden(self, row)
+    }
+    fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        Qwen35HexagonSession::verify_aux_hidden_device(self)
+    }
+    fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        Qwen35HexagonSession::prefill_tokens_with_aux(self, tokens, aux_sink)
+    }
+    fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        Qwen35HexagonSession::prefill_spans_with_aux(self, spans, aux_sink)
     }
 }
 
@@ -571,6 +626,8 @@ enum MtpSessionDrafter {
     Qwen35Gpu(Box<Qwen35MtpVulkanDrafter>),
     Qwen35Npu(Box<Qwen35MtpDspDrafter>),
     DSpark(Box<DSparkCpuDrafter>),
+    DSparkGpu(Box<DSparkVulkanDrafter>),
+    DSparkNpu(Box<DSparkHexagonDrafter>),
 }
 
 impl MtpSessionDrafter {
@@ -583,6 +640,8 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Qwen35Gpu(d) => d.reset(),
             MtpSessionDrafter::Qwen35Npu(d) => d.reset(),
             MtpSessionDrafter::DSpark(d) => d.reset(),
+            MtpSessionDrafter::DSparkGpu(d) => d.reset(),
+            MtpSessionDrafter::DSparkNpu(d) => d.reset(),
         }
     }
     fn draft_with_session(
@@ -651,6 +710,12 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::DSpark(d) => {
                 d.draft(last_token, k_max, out_tokens, out_confidence)
             }
+            MtpSessionDrafter::DSparkGpu(d) => {
+                d.draft(last_token, k_max, out_tokens, out_confidence)
+            }
+            MtpSessionDrafter::DSparkNpu(d) => {
+                d.draft(last_token, k_max, out_tokens, out_confidence)
+            }
         }
     }
     fn is_qwen35(&self) -> bool {
@@ -662,7 +727,12 @@ impl MtpSessionDrafter {
         )
     }
     fn is_dspark(&self) -> bool {
-        matches!(self, MtpSessionDrafter::DSpark(_))
+        matches!(
+            self,
+            MtpSessionDrafter::DSpark(_)
+                | MtpSessionDrafter::DSparkGpu(_)
+                | MtpSessionDrafter::DSparkNpu(_)
+        )
     }
 }
 
@@ -1012,6 +1082,8 @@ impl SessionInner {
     fn supports_aux_hidden(&self) -> bool {
         match self {
             SessionInner::Qwen35Cpu(s) => s.supports_aux_hidden(),
+            SessionInner::Qwen35Vulkan(s) => s.supports_aux_hidden(),
+            SessionInner::Qwen35Hexagon(s) => s.supports_aux_hidden(),
             SessionInner::Qwen35Hybrid(s) => s.supports_aux_hidden(),
             SessionInner::Qwen35HybridVk(s) => s.supports_aux_hidden(),
             _ => false,
@@ -1020,6 +1092,8 @@ impl SessionInner {
     fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
         match self {
             SessionInner::Qwen35Cpu(s) => s.set_aux_hidden_layers(layers),
+            SessionInner::Qwen35Vulkan(s) => s.set_aux_hidden_layers(layers),
+            SessionInner::Qwen35Hexagon(s) => s.set_aux_hidden_layers(layers),
             SessionInner::Qwen35Hybrid(s) => s.set_aux_hidden_layers(layers),
             SessionInner::Qwen35HybridVk(s) => s.set_aux_hidden_layers(layers),
             _ => {
@@ -1031,12 +1105,44 @@ impl SessionInner {
             }
         }
     }
+    fn set_aux_host_readback(&mut self, enable: bool) {
+        if let SessionInner::Qwen35Vulkan(s) = self {
+            s.set_aux_host_readback(enable);
+        }
+    }
     fn verify_aux_hidden(&self, row: usize) -> &[f32] {
         match self {
             SessionInner::Qwen35Cpu(s) => s.verify_aux_hidden(row),
+            SessionInner::Qwen35Vulkan(s) => s.verify_aux_hidden(row),
+            SessionInner::Qwen35Hexagon(s) => s.verify_aux_hidden(row),
             SessionInner::Qwen35Hybrid(s) => s.verify_aux_hidden(row),
             SessionInner::Qwen35HybridVk(s) => s.verify_aux_hidden(row),
             _ => &[],
+        }
+    }
+    fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        match self {
+            SessionInner::Qwen35Vulkan(s) => s.verify_aux_hidden_device(),
+            SessionInner::Qwen35Hexagon(s) => s.verify_aux_hidden_device(),
+            SessionInner::Qwen35Hybrid(s) => s.verify_aux_hidden_device(),
+            SessionInner::Qwen35HybridVk(s) => s.verify_aux_hidden_device(),
+            _ => None,
+        }
+    }
+    fn reserve_va_for_drafter(&mut self, drafter_va_bytes: usize) -> Result<(), String> {
+        match self {
+            SessionInner::Qwen35Hexagon(s) => s.reserve_va_for_drafter(drafter_va_bytes),
+            SessionInner::Qwen35Hybrid(s) => {
+                s.decode_session_mut().reserve_va_for_drafter(drafter_va_bytes)
+            }
+            _ => Ok(()),
+        }
+    }
+    fn restore_drafter_va(&mut self) {
+        match self {
+            SessionInner::Qwen35Hexagon(s) => s.restore_drafter_va(),
+            SessionInner::Qwen35Hybrid(s) => s.decode_session_mut().restore_drafter_va(),
+            _ => {}
         }
     }
     fn prefill_tokens_with_aux(
@@ -1046,6 +1152,8 @@ impl SessionInner {
     ) -> Result<(), String> {
         match self {
             SessionInner::Qwen35Cpu(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            SessionInner::Qwen35Vulkan(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            SessionInner::Qwen35Hexagon(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
             SessionInner::Qwen35Hybrid(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
             SessionInner::Qwen35HybridVk(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
             _ => {
@@ -1064,6 +1172,8 @@ impl SessionInner {
     ) -> Result<(), String> {
         match self {
             SessionInner::Qwen35Cpu(s) => s.prefill_spans_with_aux(spans, aux_sink),
+            SessionInner::Qwen35Vulkan(s) => s.prefill_spans_with_aux(spans, aux_sink),
+            SessionInner::Qwen35Hexagon(s) => s.prefill_spans_with_aux(spans, aux_sink),
             SessionInner::Qwen35Hybrid(s) => s.prefill_spans_with_aux(spans, aux_sink),
             SessionInner::Qwen35HybridVk(s) => s.prefill_spans_with_aux(spans, aux_sink),
             _ => {
@@ -1719,7 +1829,9 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
     if draft_model_dir.is_null() {
         s.mtp_drafter = None;
         s.inner.set_prefill_hidden_window(0);
+        s.inner.set_aux_host_readback(true);
         let _ = s.inner.set_aux_hidden_layers(&[]);
+        s.inner.restore_drafter_va();
         let base_k = session_spec_max_k(&s.inner);
         s.spec_max_k = base_k;
         s.drafter = NgramDrafter::new(base_k);
@@ -1734,7 +1846,9 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
     if dir_str.is_empty() {
         s.mtp_drafter = None;
         s.inner.set_prefill_hidden_window(0);
+        s.inner.set_aux_host_readback(true);
         let _ = s.inner.set_aux_hidden_layers(&[]);
+        s.inner.restore_drafter_va();
         let base_k = session_spec_max_k(&s.inner);
         s.spec_max_k = base_k;
         s.drafter = NgramDrafter::new(base_k);
@@ -1930,21 +2044,6 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 }
 
                 s.mtp_drafter = None;
-                let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
-                let target_head = DSparkTargetHead::from_weight_source(ws);
-                let fmt = DSparkQuantFormat::from_env_or(DSparkCpuDrafter::RECOMMENDED_QUANT);
-                let mut drafter = DSparkCpuDrafter::load(dir, target_head, fmt, max_ctx, mtp_threads)
-                    .map_err(|e| (AegonStatus::ErrFormat, e))?;
-
-                // Warm up one throwaway pass so weight paging happens up front, then reset.
-                let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
-                let _ = drafter.draft(0, 1, &mut warm_t, &mut warm_c);
-                drafter.reset();
-
-                s.inner.set_prefill_hidden_window(0);
-                s.inner
-                    .set_aux_hidden_layers(&dcfg.target_layer_ids)
-                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
 
                 // Allow k up to 7 (bounded by block_size and backend verify batch capacity).
                 let max_wanted = match std::env::var("AEGON_SPEC_MAX_K").ok() {
@@ -1957,6 +2056,155 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 while eff_max_k > 1 && !s.inner.can_speculative_verify(1 + eff_max_k) {
                     eff_max_k -= 1;
                 }
+
+                // Prefer GPU DSpark drafter on Qwen35Vulkan unless AEGON_MTP_DEVICE=cpu.
+                let dev_pref = mtp_device_pref();
+                if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu) {
+                    if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
+                        let gpu_fmt =
+                            DSparkGpuQuant::from_env_or(DSparkVulkanDrafter::RECOMMENDED_QUANT);
+                        match DSparkVulkanDrafter::load_for_target(
+                            dir,
+                            Arc::clone(&vk_sess.model),
+                            gpu_fmt,
+                            max_ctx,
+                            mtp_threads,
+                        ) {
+                            Ok(mut gpu_d) => {
+                                let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
+                                let _ = gpu_d.draft(0, 1, &mut warm_t, &mut warm_c);
+                                gpu_d.reset();
+
+                                s.inner.set_prefill_hidden_window(0);
+                                s.inner.set_aux_host_readback(false);
+                                s.inner
+                                    .set_aux_hidden_layers(&dcfg.target_layer_ids)
+                                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
+
+                                s.spec_max_k = eff_max_k;
+                                s.drafter = NgramDrafter::new(eff_max_k);
+                                s.spec_policy
+                                    .reconfigure(eff_max_k, DraftCostModel::FixedPass);
+                                s.mtp_drafter =
+                                    Some(MtpSessionDrafter::DSparkGpu(Box::new(gpu_d)));
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                if dev_pref == MtpDevicePref::Gpu {
+                                    return Err((
+                                        AegonStatus::ErrBackend,
+                                        format!("GPU DSpark draft load failed: {e}"),
+                                    ));
+                                }
+                                eprintln!(
+                                    "aegon: GPU DSpark draft load failed ({e}), falling back to CPU"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Prefer NPU DSpark drafter on Qwen35Hexagon / Qwen35Hybrid unless AEGON_MTP_DEVICE=cpu|gpu.
+                if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Npu) {
+                    let hex_info = match &s.inner {
+                        SessionInner::Qwen35Hexagon(hex_sess) => {
+                            Some((Arc::clone(&hex_sess.model), true))
+                        }
+                        SessionInner::Qwen35Hybrid(hyb_sess) => {
+                            Some((Arc::clone(&hyb_sess.decode_session().model), false))
+                        }
+                        _ => None,
+                    };
+                    if let Some((hex_model, is_pure_hexagon)) = hex_info {
+                        let npu_res: Result<DSparkHexagonDrafter, String> = (|| {
+                            let dsp_cfg = DSparkHexagonConfig::from_env()?;
+                            let mem = estimate_dspark_dsp_memory(
+                                &dcfg,
+                                dsp_cfg.kv_window,
+                                dcfg.block_size,
+                            )?;
+                            s.inner.reserve_va_for_drafter(mem.total_dsp_va_bytes)?;
+                            match DSparkHexagonDrafter::load_for_target(
+                                dir,
+                                hex_model,
+                                dsp_cfg,
+                                mtp_threads,
+                            ) {
+                                Ok(d) => Ok(d),
+                                Err(e) => {
+                                    s.inner.restore_drafter_va();
+                                    Err(e)
+                                }
+                            }
+                        })();
+                        match npu_res {
+                            Ok(mut npu_d) => {
+                                // Pure Hexagon prefill passes a DSP VA directly; Hybrid prefills on
+                                // Vulkan (a different device), so request host f32 prefill chunks there.
+                                npu_d.set_prefers_device_prefill(is_pure_hexagon);
+                                let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
+                                let _ = npu_d.draft(0, 1, &mut warm_t, &mut warm_c);
+                                npu_d.reset();
+
+                                s.inner.set_prefill_hidden_window(0);
+                                s.inner.set_aux_host_readback(!is_pure_hexagon);
+                                if let Err(e) = s.inner.set_aux_hidden_layers(&dcfg.target_layer_ids)
+                                {
+                                    drop(npu_d);
+                                    s.inner.restore_drafter_va();
+                                    return Err((AegonStatus::ErrBackend, e));
+                                }
+
+                                // Re-clamp eff_max_k against the post-release expert cache batch cap.
+                                let mut npu_eff_max_k = max_wanted;
+                                while npu_eff_max_k > 1
+                                    && !s.inner.can_speculative_verify(1 + npu_eff_max_k)
+                                {
+                                    npu_eff_max_k -= 1;
+                                }
+
+                                s.spec_max_k = npu_eff_max_k;
+                                s.drafter = NgramDrafter::new(npu_eff_max_k);
+                                s.spec_policy
+                                    .reconfigure(npu_eff_max_k, DraftCostModel::FixedPass);
+                                s.mtp_drafter =
+                                    Some(MtpSessionDrafter::DSparkNpu(Box::new(npu_d)));
+                                return Ok(());
+                            }
+                            Err(e) => {
+                                if dev_pref == MtpDevicePref::Npu {
+                                    return Err((
+                                        AegonStatus::ErrBackend,
+                                        format!("NPU DSpark draft load failed: {e}"),
+                                    ));
+                                }
+                                eprintln!(
+                                    "aegon: NPU DSpark draft load failed ({e}), falling back to CPU"
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Ensure any VA released for a previous NPU drafter is restored on CPU fallback.
+                s.inner.restore_drafter_va();
+                let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
+                let target_head = DSparkTargetHead::from_weight_source(ws);
+                let fmt = DSparkQuantFormat::from_env_or(DSparkCpuDrafter::RECOMMENDED_QUANT);
+                let mut drafter = DSparkCpuDrafter::load(dir, target_head, fmt, max_ctx, mtp_threads)
+                    .map_err(|e| (AegonStatus::ErrFormat, e))?;
+
+                // Warm up one throwaway pass so weight paging happens up front, then reset.
+                let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
+                let _ = drafter.draft(0, 1, &mut warm_t, &mut warm_c);
+                drafter.reset();
+
+                s.inner.set_prefill_hidden_window(0);
+                s.inner.set_aux_host_readback(true);
+                s.inner
+                    .set_aux_hidden_layers(&dcfg.target_layer_ids)
+                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
+
                 s.spec_max_k = eff_max_k;
                 s.drafter = NgramDrafter::new(eff_max_k);
                 s.spec_policy
@@ -1965,6 +2213,7 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 return Ok(());
             }
 
+            s.inner.set_aux_host_readback(true);
             let _ = s.inner.set_aux_hidden_layers(&[]);
             let st_path = dir.join("mtp.safetensors");
             let dcfg = Qwen35MtpConfig::from_file(&cfg_path).map_err(|e| {
@@ -2236,22 +2485,55 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
     };
 
     let t0 = Instant::now();
-    let result = if let Some(MtpSessionDrafter::DSpark(d)) = s.mtp_drafter.as_mut() {
-        let r = match spans {
-            [] => Ok(()),
-            [PrefillSpan::Tokens(tokens)] => s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut())),
-            _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
-        };
-        if r.is_err() {
-            d.rollback(prev_pos);
+    let result = match s.mtp_drafter.as_mut() {
+        Some(MtpSessionDrafter::DSpark(d)) => {
+            let r = match spans {
+                [] => Ok(()),
+                [PrefillSpan::Tokens(tokens)] => {
+                    s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut()))
+                }
+                _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
+            };
+            if r.is_err() {
+                d.rollback(prev_pos);
+            }
+            r
         }
-        r
-    } else {
-        match spans {
+        Some(MtpSessionDrafter::DSparkGpu(d)) => {
+            if let Err(e) = d.flush_pending_aux() {
+                set_last_error(format!("DSpark GPU prefill pending flush failed: {e}"));
+                return AegonStatus::ErrBackend;
+            }
+            let r = match spans {
+                [] => Ok(()),
+                [PrefillSpan::Tokens(tokens)] => {
+                    s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut()))
+                }
+                _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
+            };
+            if r.is_err() {
+                d.rollback(prev_pos);
+            }
+            r
+        }
+        Some(MtpSessionDrafter::DSparkNpu(d)) => {
+            let r = match spans {
+                [] => Ok(()),
+                [PrefillSpan::Tokens(tokens)] => {
+                    s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut()))
+                }
+                _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
+            };
+            if r.is_err() {
+                d.rollback(prev_pos);
+            }
+            r
+        }
+        _ => match spans {
             [] => Ok(()),
             [PrefillSpan::Tokens(tokens)] => s.inner.prefill_tokens(tokens),
             _ => s.inner.prefill_spans(spans),
-        }
+        },
     };
     if let Err(e) = result {
         let is_context_full = e.contains("context full") || e.contains("context length exceeded");
@@ -2332,6 +2614,26 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                     if drafter.ctx_len() != new_pos {
                         Err(format!(
                             "DSpark prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
+                            drafter.ctx_len()
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                MtpSessionDrafter::DSparkGpu(drafter) => {
+                    if drafter.ctx_len() != new_pos {
+                        Err(format!(
+                            "DSpark GPU prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
+                            drafter.ctx_len()
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                MtpSessionDrafter::DSparkNpu(drafter) => {
+                    if drafter.ctx_len() != new_pos {
+                        Err(format!(
+                            "DSpark NPU prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
                             drafter.ctx_len()
                         ))
                     } else {
@@ -2628,6 +2930,16 @@ fn decode_step_inner(
     s.test_step_idx = s.test_step_idx.wrapping_add(1);
 
     if !s.draft_buf.is_empty() {
+        if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
+            let t_fl = Instant::now();
+            if let Err(e) = d.flush_pending_aux() {
+                set_last_error(format!("DSpark GPU pending flush failed: {e}"));
+                return AegonStatus::ErrBackend;
+            }
+            let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+            s.spec_stats.draft_ms += fl_ms;
+            s.decode_ms += fl_ms;
+        }
         s.inner.hint_draft_tokens(&s.draft_buf);
         let pos_before = s.inner.pos();
         let k = s.draft_buf.len();
@@ -2716,6 +3028,37 @@ fn decode_step_inner(
                     }
                     drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
                 }
+                MtpSessionDrafter::DSparkGpu(drafter) => s
+                    .inner
+                    .verify_aux_hidden_device()
+                    .ok_or_else(|| {
+                        "DSpark GPU drafter requires verify_aux_hidden_device()".to_string()
+                    })
+                    .and_then(|view| {
+                        drafter.defer_device_aux(pos_before, outcome.keep_tokens, view)
+                    }),
+                MtpSessionDrafter::DSparkNpu(drafter) => {
+                    let keep = outcome.keep_tokens;
+                    if let Some(view) = s.inner.verify_aux_hidden_device()
+                        && view.dtype == AuxHiddenDtype::F32
+                        && view.rows >= keep
+                        && view.handle != 0
+                        && view.handle.saturating_add(view.byte_offset) <= u32::MAX as u64
+                    {
+                        drafter.ingest_aux_device(
+                            pos_before,
+                            keep,
+                            view.handle + view.byte_offset,
+                        )
+                    } else {
+                        s.mtp_commit_hiddens.clear();
+                        for j in 0..keep {
+                            s.mtp_commit_hiddens
+                                .extend_from_slice(s.inner.verify_aux_hidden(j));
+                        }
+                        drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
+                    }
+                }
                 MtpSessionDrafter::Qwen35(_)
                 | MtpSessionDrafter::Qwen35Gpu(_)
                 | MtpSessionDrafter::Qwen35Npu(_) => {
@@ -2793,6 +3136,16 @@ fn decode_step_inner(
     }
 
     // Plain decode step (K = 0).
+    if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
+        let t_fl = Instant::now();
+        if let Err(e) = d.flush_pending_aux() {
+            set_last_error(format!("DSpark GPU pending flush failed: {e}"));
+            return AegonStatus::ErrBackend;
+        }
+        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+        s.spec_stats.draft_ms += fl_ms;
+        s.decode_ms += fl_ms;
+    }
     let pos_before = s.inner.pos();
     let t_plain = Instant::now();
     let next = if s.sampler.temperature <= 0.0 && s.inner.supports_greedy_token_fast_path() {
@@ -2842,6 +3195,26 @@ fn decode_step_inner(
             MtpSessionDrafter::DSpark(drafter) => {
                 let aux0 = s.inner.verify_aux_hidden(0);
                 drafter.ingest_aux_context(pos_before, 1, aux0)
+            }
+            MtpSessionDrafter::DSparkGpu(drafter) => s
+                .inner
+                .verify_aux_hidden_device()
+                .ok_or_else(|| {
+                    "DSpark GPU drafter requires verify_aux_hidden_device()".to_string()
+                })
+                .and_then(|view| drafter.defer_device_aux(pos_before, 1, view)),
+            MtpSessionDrafter::DSparkNpu(drafter) => {
+                if let Some(view) = s.inner.verify_aux_hidden_device()
+                    && view.dtype == AuxHiddenDtype::F32
+                    && view.rows >= 1
+                    && view.handle != 0
+                    && view.handle.saturating_add(view.byte_offset) <= u32::MAX as u64
+                {
+                    drafter.ingest_aux_device(pos_before, 1, view.handle + view.byte_offset)
+                } else {
+                    let aux0 = s.inner.verify_aux_hidden(0);
+                    drafter.ingest_aux_context(pos_before, 1, aux0)
+                }
             }
             MtpSessionDrafter::Qwen35(_)
             | MtpSessionDrafter::Qwen35Gpu(_)

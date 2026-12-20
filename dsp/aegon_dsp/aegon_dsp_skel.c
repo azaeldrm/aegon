@@ -692,6 +692,7 @@ _Static_assert(VTCM_STRIPE_END_BYTES <  (7u * 1024u * 1024u + 512u * 1024u),    
 #define JOB_KIND_Q34_EXPERTS_BATCH       98u
 #define JOB_KIND_Q34_MOE_ROWS_B          99u
 #define JOB_KIND_HVX_SETTLE              100u
+#define JOB_KIND_SHORTCONV               101u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -864,7 +865,21 @@ typedef struct {
     uint32_t pos0;           // starting token position for JOB_KIND_ATTN_B
     uint32_t sliding_window; // attention window for sliding layers (0 => full causal)
     uint32_t kv_is_fp16;     // 0 = FP32 token-major (Qwen4); 1 = Zero-Shuffle FP16 head-major (Gemma4/Qwen3.5)
+    const float *head_gate_buf; // optional [batch, head_gate_stride] raw gate logits (per-head sigmoid)
+    uint32_t head_gate_stride;  // stride in floats between tokens (e.g. 64u)
 } attn_job_t;
+
+typedef struct {
+    const float *bcx_in;          // [batch, 3 * hs] (B[hs], C[hs], x[hs])
+    const float *conv_w_t;        // [kernel, hs] transposed conv weight (oldest j=0 .. current j=k-1)
+    float       *conv_hist;       // [(kernel - 1), hs] history (oldest first), updated in place
+    float       *y_out;           // [batch, hs]
+    uint32_t     hs;              // hidden_size (multiple of 32, <= 4096)
+    uint32_t     kernel;          // 2..=8 (LFM2.5 = 3, LFM3 = 7)
+    uint32_t     batch;           // 1..=32
+    float       *snap_conv_base;  // NULL or snap_buf + L->snap_conv_off
+    uint32_t     snap_stride_f32; // snap_step_stride / 4
+} shortconv_job_t;
 
 typedef struct {
     const float *src0;       // gate_buf (or x for JOB_KIND_QUANT / QUANT_B)
@@ -945,7 +960,7 @@ typedef struct {
 } q4_gemm_batch_job_t;
 
 /* AEGON_TOP2_BEGIN */
-#define AEGON_TOP2_MAX_B       4u
+#define AEGON_TOP2_MAX_B       8u
 #define AEGON_TOP2_TILE_ROWS   256u
 #define AEGON_GEMV_FLAG_TOP2   1u
 #define AEGON_GEMV_FLAG_STRIPE 2u
@@ -1603,6 +1618,7 @@ typedef struct {
     attn_job_t attn_job;
     quant_job_t quant_job;
     conv_job_t conv_job;
+    shortconv_job_t shortconv_job;
     deltanet_job_t dn_job;
     q2k_experts_job_t q2k_job;
     q4_gemm_batch_job_t gemm_b_job;
@@ -2960,7 +2976,7 @@ __attribute__((noinline))
 static void run_f32_gemm_ab_batch_slice(uint32_t tid) {
     const f32_gemm_ab_job_t *aj = &g_ctx.f32_ab_job;
     uint32_t n_vh = aj->n_vh;
-    uint32_t total_rows = n_vh << 1; // [0..n_vh) = alpha, [n_vh..2*n_vh) = beta
+    uint32_t total_rows = (aj->w_beta != NULL) ? (n_vh << 1) : n_vh; // [0..n_vh) = alpha, [n_vh..2*n_vh) = beta (optional)
     uint32_t nt = g_ctx.n_threads;
     uint32_t chunk = (total_rows + nt - 1u) / nt;
     uint32_t r0 = tid * chunk;
@@ -3136,7 +3152,14 @@ static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
             }
             float *kt = rj->k_src + (size_t)t * kv_dim;
             float *vt = rj->v_src + (size_t)t * kv_dim;
-            if (rj->kv_is_fp16) {
+            if (rj->kv_k_base == NULL) {
+                // Deferred ring-buffer write (sliding window wrap hazard): norm + RoPE K in place!
+                for (uint32_t head = 0; head < n_kv; head++) {
+                    float *kh = kt + (size_t)head * hd;
+                    if (rj->k_nw) dsp_rmsnorm(kh, rj->k_nw, hd, eps, kh);
+                    hvx_rope_head(kh, rot, cos_t, sin_t);
+                }
+            } else if (rj->kv_is_fp16) {
                 uint16_t *kv_k_hf = (uint16_t *)rj->kv_k_base;
                 uint16_t *kv_v_hf = (uint16_t *)rj->kv_v_base;
                 for (uint32_t head = 0; head < n_kv; head++) {
@@ -5609,6 +5632,16 @@ static void run_attn_slice(uint32_t tid) {
                 aj->start_pos,
                 seq_len
             );
+            if (aj->head_gate_buf != NULL) {
+                uint32_t hd_v = hd >> 5;
+                for (uint32_t g = 0u; g < g_sz; g++) {
+                    HVX_Vector vg = hvx_splat_f32(dsp_sigmoid(aj->head_gate_buf[head0 + g]));
+                    HVX_Vector *ov = (HVX_Vector *)(aj->attn_out + (size_t)(head0 + g) * hd);
+                    for (uint32_t v = 0u; v < hd_v; v++) {
+                        ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(ov[v], vg));
+                    }
+                }
+            }
             if (++sub == sub_per_kv) { sub = 0u; kvh++; }
         }
         return;
@@ -5708,6 +5741,17 @@ static void run_attn_batch_slice(uint32_t tid) {
                 start_pos,
                 seq_len
             );
+            if (aj->head_gate_buf != NULL) {
+                uint32_t hd_v = hd >> 5;
+                const float *hg_t = aj->head_gate_buf + (size_t)bt * aj->head_gate_stride;
+                for (uint32_t g = 0u; g < g_sz; g++) {
+                    HVX_Vector vg = hvx_splat_f32(dsp_sigmoid(hg_t[head0 + g]));
+                    HVX_Vector *ov = (HVX_Vector *)(aj->attn_out + (size_t)bt * q_dim + (size_t)(head0 + g) * hd);
+                    for (uint32_t v = 0u; v < hd_v; v++) {
+                        ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(ov[v], vg));
+                    }
+                }
+            }
             g_in_tok += nt;
             while (g_in_tok >= groups_per_tok) {
                 g_in_tok -= groups_per_tok;
@@ -5752,6 +5796,78 @@ static void run_attn_batch_slice(uint32_t tid) {
             seq_len
         );
         if (++head == n_heads) { head = 0u; bt++; }
+    }
+}
+
+// 4-HVX causal gated ShortConv (LFM3 k=7, LFM2.5 k=3; supports k in 2..=8, B in 1..=32).
+// Single codepath for B=1 decode and B>=2 verify/prefill -> 0-bit identical!
+// Input bcx_in[t] = [B[hs], C[hs], x[hs]]; conv_w_t[j * hs + d] (j=0 oldest .. j=k-1 current);
+// conv_hist[j * hs + d] holds last (k-1) rows of u = B * x, oldest first, updated in place.
+// When snap_conv_base != NULL and batch >= 2, captures post-token state for t = 0..batch-2.
+__attribute__((noinline))
+static void run_shortconv_slice(uint32_t tid) {
+    const shortconv_job_t *sj = &g_ctx.shortconv_job;
+    uint32_t hs = sj->hs;
+    uint32_t k = sj->kernel;
+    if (k < 2u || k > 8u) return;
+    uint32_t hist_len = k - 1u;
+    uint32_t batch = sj->batch;
+    uint32_t n_vec = hs >> 5;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t chunk = (n_vec + nt - 1u) / nt;
+    uint32_t v0 = tid * chunk;
+    uint32_t v1 = v0 + chunk;
+    if (v0 >= n_vec) return;
+    if (v1 > n_vec) v1 = n_vec;
+
+    const float *bcx_in = sj->bcx_in;
+    const float *conv_w_t = sj->conv_w_t;
+    float *conv_hist = sj->conv_hist;
+    float *y_out = sj->y_out;
+    float *snap_base = sj->snap_conv_base;
+    uint32_t snap_stride = sj->snap_stride_f32;
+    size_t bcx_stride = (size_t)hs * 3u;
+
+    for (uint32_t v = v0; v < v1; v++) {
+        uint32_t d = v << 5;
+        HVX_Vector h_reg[7];
+        HVX_Vector w_reg[8];
+        for (uint32_t j = 0u; j < hist_len; j++) {
+            h_reg[j] = hvx_load_unaligned(conv_hist + (size_t)j * hs + d);
+        }
+        for (uint32_t j = 0u; j < k; j++) {
+            w_reg[j] = hvx_load_unaligned(conv_w_t + (size_t)j * hs + d);
+        }
+
+        for (uint32_t t = 0u; t < batch; t++) {
+            const float *tok = bcx_in + (size_t)t * bcx_stride + d;
+            HVX_Vector vB = hvx_load_unaligned(tok);
+            HVX_Vector vC = hvx_load_unaligned(tok + hs);
+            HVX_Vector vX = hvx_load_unaligned(tok + ((size_t)hs << 1));
+            HVX_Vector vU = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vB, vX));
+            HVX_Vector acc = Q6_Vqf32_vmpy_VsfVsf(h_reg[0], w_reg[0]);
+            for (uint32_t j = 1u; j < hist_len; j++) {
+                acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(h_reg[j], w_reg[j]));
+            }
+            acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(vU, w_reg[hist_len]));
+            HVX_Vector vAcc = Q6_Vsf_equals_Vqf32(acc);
+            HVX_Vector vY = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vC, vAcc));
+            hvx_store_unaligned(y_out + (size_t)t * hs + d, vY);
+            for (uint32_t j = 0u; j + 1u < hist_len; j++) {
+                h_reg[j] = h_reg[j + 1u];
+            }
+            h_reg[hist_len - 1u] = vU;
+            if (snap_base != NULL && (t + 1u) < batch) {
+                float *sn = snap_base + (size_t)t * snap_stride + d;
+                for (uint32_t j = 0u; j < hist_len; j++) {
+                    hvx_store_unaligned(sn + (size_t)j * hs, h_reg[j]);
+                }
+            }
+        }
+
+        for (uint32_t j = 0u; j < hist_len; j++) {
+            hvx_store_unaligned(conv_hist + (size_t)j * hs + d, h_reg[j]);
+        }
     }
 }
 
@@ -11160,6 +11276,7 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_Q34_EXPERTS_BATCH:      run_q34_experts_batch_slice(tid); break;
         case JOB_KIND_Q34_MOE_ROWS_B:         run_q34_moe_rows_batch_slice(tid); break;
         case JOB_KIND_HVX_SETTLE:             run_hvx_settle_slice(tid); break;
+        case JOB_KIND_SHORTCONV:              run_shortconv_slice(tid); break;
         default: break;
     }
 }
@@ -12830,6 +12947,7 @@ static void run_gemma4_slab_b1_body(
         g_ctx.attn_job.start_pos = start_pos;
         g_ctx.attn_job.seq_len = seq_len;
         g_ctx.attn_job.kv_is_fp16 = 1u;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
         uint64_t ts2 = read_utimer(); acc_attn += ts2 - ts1;
 
@@ -13016,29 +13134,94 @@ static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 }
 
 // ============================================================================
-// Method 7: Run a contiguous slab of Qwen3.5 layers (3:1 Gated DeltaNet + Full GQA)
-// inside ONE FastRPC call! Uses 4-HVX GEMV, 4-HVX DeltaNet, 4-HVX GQA, 4T SwiGLU.
+// Target-side auxiliary hidden-state tap (for DSpark / EAGLE-3 speculative drafting).
+// Configured via Method 16 (op_code == 2, flags == 6). Zero overhead when num_taps == 0.
+// Layout in tap_buf: [B, num_taps, hs] row-major FP32 (row_stride_f32 == num_taps * hs).
 // ============================================================================
+#define AEGON_AUX_TAP_MAX_LAYERS 8u
+typedef struct {
+    uint32_t tap_buf_dsp_va;                       // 0 => disabled
+    uint32_t row_stride_f32;                       // num_taps * hs
+    uint32_t hs;                                   // hidden_size
+    uint32_t num_taps;                             // 0..=AEGON_AUX_TAP_MAX_LAYERS
+    uint32_t tap_layers[AEGON_AUX_TAP_MAX_LAYERS]; // ordered layer indices
+} aegon_aux_tap_cfg_t;
+_Static_assert(sizeof(aegon_aux_tap_cfg_t) == 48u, "aegon_aux_tap_cfg_t ABI size mismatch");
+
+static aegon_aux_tap_cfg_t g_aux_tap;
+static uint32_t g_q4_cur_layer_idx = 0u;
+
+static inline uint32_t dsp_mod_u32(uint32_t x, uint32_t cap) {
+    if ((cap & (cap - 1u)) == 0u) return x & (cap - 1u);
+    while (x >= cap) x -= cap;
+    return x;
+}
+
+static inline void aegon_aux_tap_record_b1(uint32_t layer_idx, const float *h, uint32_t hs) {
+    if (__builtin_expect(g_aux_tap.num_taps == 0u, 1)) return;
+    uint32_t n = g_aux_tap.num_taps;
+    for (uint32_t k = 0u; k < n; k++) {
+        if (g_aux_tap.tap_layers[k] == layer_idx) {
+            float *dst = (float *)(uintptr_t)g_aux_tap.tap_buf_dsp_va + (size_t)k * hs;
+            __builtin_memcpy(dst, h, (size_t)hs * sizeof(float));
+            udma_dcache_clean_range(dst, (size_t)hs * sizeof(float));
+            return;
+        }
+    }
+}
+
+static inline void aegon_aux_tap_record_batch(
+    uint32_t layer_idx, const float *h_b, uint32_t batch, uint32_t hs, uint32_t h_stride_f32
+) {
+    if (__builtin_expect(g_aux_tap.num_taps == 0u, 1)) return;
+    uint32_t n = g_aux_tap.num_taps;
+    for (uint32_t k = 0u; k < n; k++) {
+        if (g_aux_tap.tap_layers[k] == layer_idx) {
+            float *base = (float *)(uintptr_t)g_aux_tap.tap_buf_dsp_va;
+            uint32_t rstride = g_aux_tap.row_stride_f32;
+            for (uint32_t t = 0u; t < batch; t++) {
+                float *dst = base + (size_t)t * rstride + (size_t)k * hs;
+                __builtin_memcpy(dst, h_b + (size_t)t * h_stride_f32, (size_t)hs * sizeof(float));
+                udma_dcache_clean_range(dst, (size_t)hs * sizeof(float));
+            }
+            return;
+        }
+    }
+}
+
+// ============================================================================
+// Method 7: Run a contiguous slab of Qwen3.5 / LFM3 / LFM2.5 dense layers
+// inside ONE FastRPC call! Supports DeltaNet, Full GQA, Sliding GQA, ShortConv.
+// ============================================================================
+#define QWEN35_LAYER_DELTANET     0u
+#define QWEN35_LAYER_FULL_ATTN    1u
+#define QWEN35_LAYER_SLIDING_ATTN 2u
+#define QWEN35_LAYER_SHORTCONV    3u
+
 typedef struct {
     uint32_t layer_idx;
-    uint32_t is_full_attn;
+    uint32_t is_full_attn;       // QWEN35_LAYER_* (0=DeltaNet, 1=FullAttn, 2=SlidingAttn, 3=ShortConv)
     uint32_t attn_norm_off;
     uint32_t post_attn_norm_off;
-    // DeltaNet offsets (when is_full_attn == 0)
+    // DeltaNet / ShortConv offsets (when is_full_attn == 0 or 3)
+    // ShortConv reuses: qkv_* = in_proj [3*hs, hs], ssm_out_* = out_proj [hs, hs],
+    //                   ssm_conv1d_off = transposed [k, hs] F32 conv weight,
+    //                   state_conv_off = [(k-1)*hs] F32 history, snap_conv_off = snapshot.
+    // SlidingAttn also uses snap_conv_off / snap_s_off for saved overwritten K / V ring slots.
     uint32_t qkv_qs_off, qkv_sc_off;
     uint32_t gate_dn_qs_off, gate_dn_sc_off;
     uint32_t ssm_out_qs_off, ssm_out_sc_off;
     uint32_t ssm_alpha_f32_off;  // [n_v_heads * hs] exact F32
     uint32_t ssm_beta_f32_off;   // [n_v_heads * hs] exact F32
-    uint32_t ssm_conv1d_off;     // [qkv_dim * 4] F32
+    uint32_t ssm_conv1d_off;     // DeltaNet: [qkv_dim * 4] F32; ShortConv: [k * hs] transposed F32
     uint32_t ssm_a_off;          // [n_v_heads] F32
     uint32_t ssm_dt_bias_off;    // [n_v_heads] F32
     uint32_t ssm_norm_off;       // [d_v] F32
-    uint32_t state_conv_off;     // in state_buf: [3 * qkv_dim] F32
+    uint32_t state_conv_off;     // in state_buf: DeltaNet [3 * qkv_dim], ShortConv [(k-1) * hs] F32
     uint32_t state_s_off;        // in state_buf: [n_v_heads * d_k * d_v] F32 (128B aligned)
-    uint32_t snap_conv_off;      // in snap_buf slot: [3 * qkv_dim] F32 (128B aligned)
-    uint32_t snap_s_off;         // in snap_buf slot: [n_v_heads * d_k * d_v] F32 (128B aligned)
-    // Full Attention offsets (when is_full_attn == 1)
+    uint32_t snap_conv_off;      // in snap_buf slot (128B aligned)
+    uint32_t snap_s_off;         // in snap_buf slot (128B aligned)
+    // Full / Sliding Attention offsets (when is_full_attn == 1 or 2)
     uint32_t q_qs_off, q_sc_off;
     uint32_t k_qs_off, k_sc_off;
     uint32_t v_qs_off, v_sc_off;
@@ -13068,11 +13251,18 @@ typedef struct {
     // had_log2_pack: 4 bits/group: [3:0]=in, [7:4]=out, [11:8]=gu, [15:12]=down
     uint32_t mat_dtypes;
     uint32_t had_log2_pack;
+    // LFM3 sandwich norms + per-head sigmoid attention gate (0 when unused):
+    uint32_t post_op_norm_off;   // [hs] F32 when QWEN35_SLAB_FLAG_SANDWICH_NORM
+    uint32_t post_ffn_norm_off;  // [hs] F32 when QWEN35_SLAB_FLAG_SANDWICH_NORM
+    uint32_t head_gate_f32_off;  // [n_heads * hs] F32 when QWEN35_SLAB_FLAG_HEAD_GATE
 } qwen35_layer_desc_t;
-_Static_assert(sizeof(qwen35_layer_desc_t) == 204, "qwen35_layer_desc_t ABI size mismatch with Rust Qwen35LayerDesc");
+_Static_assert(sizeof(qwen35_layer_desc_t) == 216, "qwen35_layer_desc_t ABI size mismatch with Rust Qwen35LayerDesc");
 
-#define QWEN35_SLAB_FLAG_QK_NORM    (1u << 0)
-#define QWEN35_SLAB_FLAG_GATED_ATTN (1u << 1)
+#define QWEN35_SLAB_FLAG_QK_NORM       (1u << 0)
+#define QWEN35_SLAB_FLAG_GATED_ATTN    (1u << 1)
+#define QWEN35_SLAB_FLAG_SANDWICH_NORM (1u << 2)
+#define QWEN35_SLAB_FLAG_HEAD_GATE     (1u << 3)
+#define QWEN35_SLAB_FLAG_DUAL_ROPE     (1u << 4)
 
 typedef struct {
     uint32_t num_layers;
@@ -13091,13 +13281,15 @@ typedef struct {
     float    rms_norm_eps;
     uint32_t slab_dsp_va;
     uint32_t state_dsp_va;
-    uint32_t snap_dsp_va;        // 0 during normal prefill; non-zero for speculative verify (B=2..4)
+    uint32_t snap_dsp_va;        // 0 during normal prefill; non-zero for speculative verify (B=2..8)
     uint32_t snap_step_stride;   // byte stride between snapshot slots (128B aligned)
     float    attention_scale;    // multiplier on q.k before softmax (0 -> fallback 1/sqrt(head_dim))
-    uint32_t flags;              // QWEN35_SLAB_FLAG_QK_NORM | QWEN35_SLAB_FLAG_GATED_ATTN
+    uint32_t flags;              // QWEN35_SLAB_FLAG_*
+    uint32_t conv_kernel;        // ShortConv kernel size (0 if none, 2..=8)
+    uint32_t sliding_window;     // SlidingAttn window / ring capacity (0 if none, e.g. 256)
     qwen35_layer_desc_t layers[MAX_SLAB_LAYERS];
 } qwen35_slab_desc_t;
-_Static_assert(sizeof(qwen35_slab_desc_t) == 80u + MAX_SLAB_LAYERS * 204u,
+_Static_assert(sizeof(qwen35_slab_desc_t) == 88u + MAX_SLAB_LAYERS * 216u,
                "qwen35_slab_desc_t ABI size mismatch with Rust Qwen35SlabDesc");
 
 static void hvx_f32_gemv_small(const float *mat, const float *x, uint32_t rows, uint32_t cols, float *out) {
@@ -13133,22 +13325,50 @@ static inline int qwen35_slab_check_striped(const qwen35_slab_desc_t *sd) {
     if (q_dim == 0u || q_dim > 8192u || (q_dim & 255u) != 0u) return -2;
     if (kv_dim == 0u || kv_dim > 4096u) return -2;
     for (uint32_t li = 0u; li < sd->num_layers; li++) {
+        uint32_t lk = sd->layers[li].is_full_attn;
+        if (lk > QWEN35_LAYER_SHORTCONV) return -2;
         if ((sd->layers[li].mat_dtypes & MAT_STRIPE_MASK_ALL) != 0u && !striped_vtcm_ready()) {
             return -2;
         }
-        if (!sd->layers[li].is_full_attn && (sd->ssm_num_v_heads == 0u || sd->ssm_num_k_heads == 0u)) {
+        if (lk == QWEN35_LAYER_DELTANET && (sd->ssm_num_v_heads == 0u || sd->ssm_num_k_heads == 0u)) {
+            return -2;
+        }
+        if (lk == QWEN35_LAYER_SLIDING_ATTN && sd->sliding_window == 0u) {
+            return -2;
+        }
+        if (lk == QWEN35_LAYER_SHORTCONV && (sd->conv_kernel < 2u || sd->conv_kernel > 8u)) {
             return -2;
         }
     }
+    if ((sd->flags & QWEN35_SLAB_FLAG_HEAD_GATE) != 0u && sd->num_heads > 64u) return -2;
     return 0;
+}
+
+static inline uint32_t qwen35_layer_in_qmask(const qwen35_layer_desc_t *L) {
+    uint32_t md = L->mat_dtypes;
+    uint32_t lk = L->is_full_attn;
+    uint32_t qm = qmask_for_mat(mat_dtype_at(md, 0u), mat_is_striped(md, 0u));
+    if (lk == QWEN35_LAYER_DELTANET) {
+        qm |= qmask_for_mat(mat_dtype_at(md, 1u), mat_is_striped(md, 1u));
+    } else if (lk == QWEN35_LAYER_FULL_ATTN || lk == QWEN35_LAYER_SLIDING_ATTN) {
+        qm |= qmask_for_mat(mat_dtype_at(md, 1u), mat_is_striped(md, 1u))
+            | qmask_for_mat(mat_dtype_at(md, 2u), mat_is_striped(md, 2u));
+    }
+    return qm;
+}
+
+static inline uint32_t qwen35_layer_needs_norm(const qwen35_layer_desc_t *L, uint32_t head_gate) {
+    uint32_t lk = L->is_full_attn;
+    if (lk == QWEN35_LAYER_DELTANET) return 1u;
+    if ((lk == QWEN35_LAYER_FULL_ATTN || lk == QWEN35_LAYER_SLIDING_ATTN) && head_gate != 0u) return 1u;
+    return 0u;
 }
 
 static void run_qwen35_slab_b1_body(
     const uint8_t *slab,
     const qwen35_slab_desc_t *sd,
     uint32_t pos,
-    const float *cos_t,
-    const float *sin_t,
+    const float *aux,
     uint8_t *state_buf,
     uint64_t sub_ticks[3]
 ) {
@@ -13169,6 +13389,13 @@ static void run_qwen35_slab_b1_body(
     uint32_t qkv_dim = 2u * qk_dim + inner;
     uint32_t qk_norm = (sd->flags & QWEN35_SLAB_FLAG_QK_NORM) != 0u;
     uint32_t gated_attn = (sd->flags & QWEN35_SLAB_FLAG_GATED_ATTN) != 0u;
+    uint32_t sandwich = (sd->flags & QWEN35_SLAB_FLAG_SANDWICH_NORM) != 0u;
+    uint32_t head_gate = (sd->flags & QWEN35_SLAB_FLAG_HEAD_GATE) != 0u;
+    uint32_t dual_rope = (sd->flags & QWEN35_SLAB_FLAG_DUAL_ROPE) != 0u;
+    const float *cos_t = aux + 0;
+    const float *sin_t = aux + 64;
+    const float *cos_s = dual_rope ? (aux + 128) : cos_t;
+    const float *sin_s = dual_rope ? (aux + 192) : sin_t;
     float eps = sd->rms_norm_eps;
     float attn_scale = (sd->attention_scale > 0.0f) ? sd->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
@@ -13176,12 +13403,12 @@ static void run_qwen35_slab_b1_body(
     uint8_t *vbase = g_l2_scratch;
     float *h             = (float *)(vbase +   0u * 1024u); // 16 KB
     float *norm_buf      = (float *)(vbase +  16u * 1024u); // 16 KB
-    float *qkv_buf       = (float *)(vbase +  32u * 1024u); // 64 KB (shared with q_gate_buf)
+    float *qkv_buf       = (float *)(vbase +  32u * 1024u); // 64 KB (shared with q_gate_buf & shortconv bcx)
     float *conv_out      = (float *)(vbase +  96u * 1024u); // 64 KB (shared with q_buf)
     float *z_buf         = (float *)(vbase + 160u * 1024u); // 32 KB (shared with gate_attn_buf)
     float *k_buf         = (float *)(vbase + 192u * 1024u); // 16 KB
     float *v_buf         = (float *)(vbase + 208u * 1024u); // 16 KB
-    float *attn_out      = (float *)(vbase + 224u * 1024u); // 32 KB (shared with ssm_y)
+    float *attn_out      = (float *)(vbase + 224u * 1024u); // 32 KB (shared with ssm_y & shortconv y)
     float *o_buf         = (float *)(vbase + 256u * 1024u); // 16 KB
     float *mlp_gate      = (float *)(vbase + 272u * 1024u); // 64 KB
     float *mlp_up        = (float *)(vbase + 336u * 1024u); // 64 KB
@@ -13194,23 +13421,21 @@ static void run_qwen35_slab_b1_body(
 
     if (sd->num_layers > 0u) {
         const qwen35_layer_desc_t *L0 = &sd->layers[0];
-        uint32_t md0 = L0->mat_dtypes;
-        uint32_t qm0 = qmask_for_mat(mat_dtype_at(md0, 0u), mat_is_striped(md0, 0u))
-                     | qmask_for_mat(mat_dtype_at(md0, 1u), mat_is_striped(md0, 1u));
-        if (L0->is_full_attn) qm0 |= qmask_for_mat(mat_dtype_at(md0, 2u), mat_is_striped(md0, 2u));
         dispatch_norm_res_quant_ex(
             h, NULL, NULL, (const float *)(slab + L0->attn_norm_off),
-            !L0->is_full_attn ? norm_buf : NULL, eps, 1.0f, hs, qm0, had_at(L0->had_log2_pack, 0u)
+            qwen35_layer_needs_norm(L0, head_gate) ? norm_buf : NULL,
+            eps, 1.0f, hs, qwen35_layer_in_qmask(L0), had_at(L0->had_log2_pack, 0u)
         );
     }
 
     for (uint32_t li = 0; li < sd->num_layers; li++) {
         const qwen35_layer_desc_t *L = &sd->layers[li];
+        uint32_t lk = L->is_full_attn;
         uint32_t md = L->mat_dtypes;
         uint32_t hp = L->had_log2_pack;
         uint64_t ts0 = read_utimer();
 
-        if (!L->is_full_attn) {
+        if (lk == QWEN35_LAYER_DELTANET) {
             // === Gated DeltaNet Layer ===
             dispatch_mat_gemv_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), qkv_dim, hs, qkv_buf);
             dispatch_mat_gemv_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), inner, hs, z_buf);
@@ -13256,8 +13481,45 @@ static void run_qwen35_slab_b1_body(
                 dispatch_mat_gemv_ex(out_dt, out_st, slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off), hs, inner, o_buf);
             }
             acc_dn += read_utimer() - ts0;
+        } else if (lk == QWEN35_LAYER_SHORTCONV) {
+            // === Causal Gated ShortConv Layer (k=3 or k=7) ===
+            dispatch_mat_gemv_ex(
+                mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+                slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off),
+                3u * hs, hs, qkv_buf
+            );
+            g_ctx.job_kind = JOB_KIND_SHORTCONV;
+            g_ctx.shortconv_job.bcx_in = qkv_buf;
+            g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
+            g_ctx.shortconv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+            g_ctx.shortconv_job.y_out = attn_out;
+            g_ctx.shortconv_job.hs = hs;
+            g_ctx.shortconv_job.kernel = sd->conv_kernel;
+            g_ctx.shortconv_job.batch = 1u;
+            g_ctx.shortconv_job.snap_conv_base = NULL;
+            g_ctx.shortconv_job.snap_stride_f32 = 0u;
+            dispatch_current_job();
+            {
+                uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+                dispatch_quant_act_ex(attn_out, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+                dispatch_mat_gemv_ex(
+                    out_dt, out_st,
+                    slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                    hs, hs, o_buf
+                );
+            }
+            acc_dn += read_utimer() - ts0;
         } else {
-            // === Full GQA Attention Layer (Zero-Shuffle Native FP16 Head-Major KV + Optional QK-Norm & Sigmoid Gate) ===
+            // === Full or Sliding GQA Attention Layer (Zero-Shuffle Native FP16 Head-Major KV) ===
+            uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
+            uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
+            uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
+            const float *layer_cos = (is_sliding && dual_rope) ? cos_s : cos_t;
+            const float *layer_sin = (is_sliding && dual_rope) ? sin_s : sin_t;
+            uint32_t kv_slot = is_sliding ? dsp_mod_u32(pos, layer_kv_cap) : pos;
+            uint32_t start_pos = (is_sliding && (pos + 1u) > layer_kv_cap) ? (pos + 1u - layer_kv_cap) : 0u;
+            uint32_t seq_len = (pos + 1u) - start_pos;
+
             float *q_gate_buf = qkv_buf;
             float *q_buf = conv_out;
             float *gate_attn_buf = z_buf;
@@ -13271,6 +13533,12 @@ static void run_qwen35_slab_b1_body(
             );
             dispatch_mat_gemv_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, k_buf);
             dispatch_mat_gemv_ex(mat_dtype_at(md, 2u), mat_is_striped(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, v_buf);
+            if (head_gate) {
+                dispatch_f32_gemv(
+                    (const float *)(slab + L->head_gate_f32_off), NULL,
+                    norm_buf, alpha_buf, NULL, n_heads, hs
+                );
+            }
 
             if (gated_attn) {
                 for (uint32_t head = 0; head < n_heads; head++) {
@@ -13283,13 +13551,13 @@ static void run_qwen35_slab_b1_body(
                     } else {
                         __builtin_memcpy(qd, q_src, hd * sizeof(float));
                     }
-                    hvx_rope_head(qd, rotary_dim, cos_t, sin_t);
+                    hvx_rope_head(qd, layer_rot, layer_cos, layer_sin);
                 }
             } else {
                 for (uint32_t head = 0; head < n_heads; head++) {
                     float *qd = q_buf + head * hd;
                     if (q_nw) dsp_rmsnorm(qd, q_nw, hd, eps, qd);
-                    hvx_rope_head(qd, rotary_dim, cos_t, sin_t);
+                    hvx_rope_head(qd, layer_rot, layer_cos, layer_sin);
                 }
             }
             uint16_t *kv_k_hf = (uint16_t *)(state_buf + L->kv_k_off);
@@ -13297,9 +13565,9 @@ static void run_qwen35_slab_b1_body(
             for (uint32_t head = 0; head < n_kv; head++) {
                 float *kh = k_buf + head * hd;
                 if (k_nw) dsp_rmsnorm(kh, k_nw, hd, eps, kh);
-                hvx_rope_head(kh, rotary_dim, cos_t, sin_t);
-                hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * sd->kv_capacity + pos) * hd, hd);
-                hvx_store_f32_as_vhf(v_buf + head * hd, kv_v_hf + ((size_t)head * sd->kv_capacity + pos) * hd, hd);
+                hvx_rope_head(kh, layer_rot, layer_cos, layer_sin);
+                hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * layer_kv_cap + kv_slot) * hd, hd);
+                hvx_store_f32_as_vhf(v_buf + head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + kv_slot) * hd, hd);
             }
             (void)head_tmp;
 
@@ -13308,6 +13576,8 @@ static void run_qwen35_slab_b1_body(
             g_ctx.attn_job.kv_k_base = (const float *)kv_k_hf;
             g_ctx.attn_job.kv_v_base = (const float *)kv_v_hf;
             g_ctx.attn_job.gate_buf = gated_attn ? gate_attn_buf : NULL;
+            g_ctx.attn_job.head_gate_buf = head_gate ? alpha_buf : NULL;
+            g_ctx.attn_job.head_gate_stride = 64u;
             g_ctx.attn_job.attn_out = attn_out;
             g_ctx.attn_job.scores_base = scores;
             g_ctx.attn_job.attn_scale = attn_scale;
@@ -13315,12 +13585,13 @@ static void run_qwen35_slab_b1_body(
             g_ctx.attn_job.n_kv = n_kv;
             g_ctx.attn_job.hd = hd;
             g_ctx.attn_job.kv_stride = kv_dim;
-            g_ctx.attn_job.kv_capacity = sd->kv_capacity;
-            g_ctx.attn_job.is_sliding = 0;
-            g_ctx.attn_job.start_pos = 0;
-            g_ctx.attn_job.seq_len = pos + 1u;
+            g_ctx.attn_job.kv_capacity = layer_kv_cap;
+            g_ctx.attn_job.is_sliding = is_sliding;
+            g_ctx.attn_job.start_pos = start_pos;
+            g_ctx.attn_job.seq_len = seq_len;
             g_ctx.attn_job.kv_is_fp16 = 1u;
             dispatch_current_job();
+            g_ctx.attn_job.head_gate_buf = NULL;
 
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
@@ -13336,8 +13607,9 @@ static void run_qwen35_slab_b1_body(
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
         uint32_t down_dt = mat_dtype_at(md, 6u), down_st = mat_is_striped(md, 6u);
         uint32_t gu_qmask = qmask_for_mat(gate_dt, gate_st) | qmask_for_mat(up_dt, up_st);
+        const float *post_op_nw = sandwich ? (const float *)(slab + L->post_op_norm_off) : NULL;
         dispatch_norm_res_quant_ex(
-            h, o_buf, NULL, (const float *)(slab + L->post_attn_norm_off), NULL, eps, 1.0f, hs, gu_qmask, had_at(hp, 2u)
+            h, o_buf, post_op_nw, (const float *)(slab + L->post_attn_norm_off), NULL, eps, 1.0f, hs, gu_qmask, had_at(hp, 2u)
         );
         uint32_t down_had = had_at(hp, 3u);
         if (gate_dt == up_dt && gate_st == up_st && gate_st != 0u
@@ -13384,18 +13656,21 @@ static void run_qwen35_slab_b1_body(
             dispatch_glu_quant_ex_st(mlp_gate, mlp_up, inter, 1u, down_dt, down_had, down_st);
         }
         dispatch_mat_gemv_ex(down_dt, down_st, slab + L->ffn_down_qs_off, slab + L->ffn_down_hi_off, (const uint16_t *)(slab + L->ffn_down_sc_off), hs, inter, mlp_down);
-        if (li + 1u < sd->num_layers) {
-            const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
-            uint32_t mdn = Ln->mat_dtypes;
-            uint32_t next_qmask = qmask_for_mat(mat_dtype_at(mdn, 0u), mat_is_striped(mdn, 0u))
-                                | qmask_for_mat(mat_dtype_at(mdn, 1u), mat_is_striped(mdn, 1u));
-            if (Ln->is_full_attn) next_qmask |= qmask_for_mat(mat_dtype_at(mdn, 2u), mat_is_striped(mdn, 2u));
-            dispatch_norm_res_quant_ex(
-                h, mlp_down, NULL, (const float *)(slab + Ln->attn_norm_off),
-                !Ln->is_full_attn ? norm_buf : NULL, eps, 1.0f, hs, next_qmask, had_at(Ln->had_log2_pack, 0u)
-            );
-        } else {
-            hvx_vec_add_inplace(h, mlp_down, hs);
+        {
+            const float *post_ffn_nw = sandwich ? (const float *)(slab + L->post_ffn_norm_off) : NULL;
+            if (li + 1u < sd->num_layers) {
+                const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
+                dispatch_norm_res_quant_ex(
+                    h, mlp_down, post_ffn_nw, (const float *)(slab + Ln->attn_norm_off),
+                    qwen35_layer_needs_norm(Ln, head_gate) ? norm_buf : NULL,
+                    eps, 1.0f, hs, qwen35_layer_in_qmask(Ln), had_at(Ln->had_log2_pack, 0u)
+                );
+            } else if (post_ffn_nw != NULL) {
+                hvx_norm_res_scale_l1(h, mlp_down, post_ffn_nw, eps, 1.0f, hs, 0u);
+            } else {
+                hvx_vec_add_inplace(h, mlp_down, hs);
+            }
+            aegon_aux_tap_record_b1(L->layer_idx, h, hs);
         }
         acc_mlp += read_utimer() - ts1;
     }
@@ -13430,7 +13705,7 @@ static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
-    run_qwen35_slab_b1_body(slab, sd, sd->pos, aux + 0, aux + 64, state_buf, sub_ticks);
+    run_qwen35_slab_b1_body(slab, sd, sd->pos, aux, state_buf, sub_ticks);
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
     hvx_leave(locked);
@@ -13529,7 +13804,7 @@ typedef struct {
     uint32_t router_bias_f32_off;// offset of f32[num_experts] bias (0 if none)
     float    routed_scaling;     // multiplier on normalized chosen weights (0 -> 1.0)
     float    router_norm_eps;    // epsilon added to chosen weight sum before dividing
-    uint32_t _pad_moe;
+    uint32_t layer_idx;          // global layer index (for aux-hidden tap; formerly _pad_moe)
 } qwen4_layer_desc_t;
 _Static_assert(sizeof(qwen4_layer_desc_t) == 312, "qwen4_layer_desc_t ABI size mismatch with Rust Qwen4LayerDesc");
 
@@ -13539,6 +13814,7 @@ _Static_assert(sizeof(qwen4_layer_desc_t) == 312, "qwen4_layer_desc_t ABI size m
 #define Q4_LAYER_FLAG_UNGATED_ATTN        (1u << 3)
 #define Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS (1u << 4)
 #define Q4_LAYER_FLAG_NO_SHEXP_GATE       (1u << 5)
+#define Q4_LAYER_FLAG_SHORTCONV           (1u << 6)
 
 typedef struct {
     uint32_t top_idx[16];
@@ -13755,6 +14031,8 @@ static void run_qwen4_trunk_inplace(
     uint32_t gated_attn = (lflags & Q4_LAYER_FLAG_UNGATED_ATTN) == 0u;
     uint32_t sig_bias_router = (lflags & Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS) != 0u;
     uint32_t no_shexp_gate = (lflags & Q4_LAYER_FLAG_NO_SHEXP_GATE) != 0u;
+    uint32_t is_shortconv = (lflags & Q4_LAYER_FLAG_SHORTCONV) != 0u;
+    g_q4_cur_layer_idx = L->layer_idx;
     float eps = L->rms_norm_eps;
     float attn_scale = (L->attention_scale > 0.0f) ? L->attention_scale : (1.0f / dsp_sqrtf((float)hd));
     const float *cos_t = aux + 0;
@@ -13810,8 +14088,39 @@ static void run_qwen4_trunk_inplace(
         dispatch_quant_act_ex(g_q4_mixed_in, hs, in_qmask, had_at(hp, 0u));
     }
 
-    // 2. DeltaNet or Full GQA
-    if (!L->is_full_attn) {
+    // 2. DeltaNet, ShortConv, or Full GQA
+    if (is_shortconv) {
+        dispatch_mat_gemv_ex(
+            mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+            slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
+            3u * hs, hs, qkv_gate_buf
+        );
+        q4_step_done(Q4T_QKV);
+
+        g_ctx.job_kind = JOB_KIND_SHORTCONV;
+        g_ctx.shortconv_job.bcx_in = qkv_gate_buf;
+        g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
+        g_ctx.shortconv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+        g_ctx.shortconv_job.y_out = attn_out;
+        g_ctx.shortconv_job.hs = hs;
+        g_ctx.shortconv_job.kernel = L->ssm_state_size;
+        g_ctx.shortconv_job.batch = 1u;
+        g_ctx.shortconv_job.snap_conv_base = NULL;
+        g_ctx.shortconv_job.snap_stride_f32 = 0u;
+        dispatch_current_job();
+        q4_step_done(Q4T_CONV);
+
+        {
+            uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+            dispatch_quant_act_ex(attn_out, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+            dispatch_mat_gemv_ex(
+                out_dt, out_st,
+                slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                hs, hs, sublayer_out
+            );
+        }
+        q4_step_done(Q4T_SSM_OUT);
+    } else if (!L->is_full_attn) {
         dispatch_mat_gemv(
             mat_dtype_at(md, 0u),
             slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
@@ -13951,6 +14260,7 @@ static void run_qwen4_trunk_inplace(
         g_ctx.attn_job.start_pos = 0;
         g_ctx.attn_job.seq_len = pos + 1u;
         g_ctx.attn_job.kv_is_fp16 = kv_fp16;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
         q4_step_done(Q4T_ATTN);
 
@@ -14220,6 +14530,7 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
         g_q4_shexp_out, g_q4_exp_out[0], g_q4_exp_w, total_top_k,
         g_q4_ffn_inj, g_q4_h_streams, hs, hc
     );
+    aegon_aux_tap_record_b1(g_q4_cur_layer_idx, g_q4_h_streams, hs);
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 6u, g_q4_h_streams, hc * hs);
         g_q4_dbg_layer++;
@@ -14958,33 +15269,43 @@ static int run_qwen35_slab_batch_body(
     uint32_t qkv_dim = 2u * qk_dim + inner;
     uint32_t qk_norm = (sd->flags & QWEN35_SLAB_FLAG_QK_NORM) != 0u;
     uint32_t gated_attn = (sd->flags & QWEN35_SLAB_FLAG_GATED_ATTN) != 0u;
+    uint32_t sandwich = (sd->flags & QWEN35_SLAB_FLAG_SANDWICH_NORM) != 0u;
+    uint32_t head_gate = (sd->flags & QWEN35_SLAB_FLAG_HEAD_GATE) != 0u;
+    uint32_t dual_rope = (sd->flags & QWEN35_SLAB_FLAG_DUAL_ROPE) != 0u;
     float eps = sd->rms_norm_eps;
     float attn_scale = (sd->attention_scale > 0.0f) ? sd->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
-    uint32_t has_dn = 0u;
+    uint32_t has_dn = 0u, has_sc = 0u, has_attn = 0u;
     for (uint32_t li = 0u; li < sd->num_layers; li++) {
-        if (!sd->layers[li].is_full_attn) { has_dn = 1u; break; }
+        uint32_t lk = sd->layers[li].is_full_attn;
+        if (lk == QWEN35_LAYER_DELTANET) has_dn = 1u;
+        else if (lk == QWEN35_LAYER_SHORTCONV) has_sc = 1u;
+        else has_attn = 1u;
     }
+    uint32_t need_norm_b = (has_dn || (has_attn && head_gate)) ? 1u : 0u;
 
     // Phase-overlaid scratchpad in 4 MB g_prefill_l2 (supports B=32 up to hs=4096, inter=12800!).
     size_t off = 0;
     #define ALLOC_B(n_f32) ({ float *_p = (float *)(g_prefill_l2 + off); off += (((size_t)(n_f32) * 4u) + 127u) & ~127u; _p; })
     float *h_b    = ALLOC_B(batch * hs);
-    float *norm_b = has_dn ? ALLOC_B(batch * hs) : NULL;
+    float *norm_b = need_norm_b ? ALLOC_B(batch * hs) : NULL;
     size_t off_phase = off;
 
-    // Phase A: Attention / DeltaNet overlay (o_b is only written after attn_b is quantized into VTCM)
+    // Phase A: Attention / DeltaNet / ShortConv overlay (o_b is only written after attn_b is quantized into VTCM)
     uint32_t qkv_max = has_dn ? qkv_dim : 0u;
-    if (gated_attn && (q_dim * 2u) > qkv_max) qkv_max = q_dim * 2u;
+    if (has_sc && (3u * hs) > qkv_max) qkv_max = 3u * hs;
+    if (has_attn && gated_attn && (q_dim * 2u) > qkv_max) qkv_max = q_dim * 2u;
     uint32_t z_max = has_dn ? inner : 0u;
-    if (gated_attn && q_dim > z_max) z_max = q_dim;
-    uint32_t attn_max = (has_dn && inner > q_dim) ? inner : q_dim;
-    float *qkv_b   = qkv_max ? ALLOC_B(batch * qkv_max) : NULL;
-    float *z_b     = z_max   ? ALLOC_B(batch * z_max)   : NULL;
+    if (has_attn && gated_attn && q_dim > z_max) z_max = q_dim;
+    uint32_t attn_max = hs;
+    if (has_dn && inner > attn_max) attn_max = inner;
+    if (has_attn && q_dim > attn_max) attn_max = q_dim;
+    float *qkv_b   = qkv_max  ? ALLOC_B(batch * qkv_max) : NULL;
+    float *z_b     = z_max    ? ALLOC_B(batch * z_max)   : NULL;
     float *attn_b  = ALLOC_B(batch * attn_max);
-    float *k_b     = ALLOC_B(batch * kv_dim);
-    float *v_b     = ALLOC_B(batch * kv_dim);
-    float *q_buf_b = ALLOC_B(batch * q_dim);
+    float *k_b     = has_attn ? ALLOC_B(batch * kv_dim)  : NULL;
+    float *v_b     = has_attn ? ALLOC_B(batch * kv_dim)  : NULL;
+    float *q_buf_b = has_attn ? ALLOC_B(batch * q_dim)   : NULL;
     size_t max_off = off;
 
     off = off_phase;
@@ -15012,24 +15333,21 @@ static int run_qwen35_slab_batch_body(
 
     if (sd->num_layers > 0u) {
         const qwen35_layer_desc_t *L0 = &sd->layers[0];
-        uint32_t md0 = L0->mat_dtypes;
-        uint32_t qm0 = qmask_for_mat(mat_dtype_at(md0, 0u), mat_is_striped(md0, 0u))
-                     | qmask_for_mat(mat_dtype_at(md0, 1u), mat_is_striped(md0, 1u));
-        if (L0->is_full_attn) qm0 |= qmask_for_mat(mat_dtype_at(md0, 2u), mat_is_striped(md0, 2u));
         dispatch_norm_fuse_b_ex(
             h_b, NULL, NULL, (const float *)(slab + L0->attn_norm_off),
-            !L0->is_full_attn ? norm_b : NULL,
-            eps, 1.0f, batch, hs, qm0, had_at(L0->had_log2_pack, 0u)
+            qwen35_layer_needs_norm(L0, head_gate) ? norm_b : NULL,
+            eps, 1.0f, batch, hs, qwen35_layer_in_qmask(L0), had_at(L0->had_log2_pack, 0u)
         );
     }
 
     for (uint32_t li = 0; li < sd->num_layers; li++) {
         const qwen35_layer_desc_t *L = &sd->layers[li];
+        uint32_t lk = L->is_full_attn;
         uint32_t md = L->mat_dtypes;
         uint32_t hp = L->had_log2_pack;
         uint64_t ts0 = read_utimer();
 
-        if (!L->is_full_attn) {
+        if (lk == QWEN35_LAYER_DELTANET) {
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), qkv_dim, hs, batch, qkv_b);
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), inner, hs, batch, z_b);
             // 4-thread row-outer x4 F32 GEMM for alpha + beta (32x less L2 weight traffic!)
@@ -15081,7 +15399,39 @@ static int run_qwen35_slab_batch_body(
                 dispatch_mat_gemm_b_ex(out_dt, out_st, slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off), hs, inner, batch, o_b);
             }
             acc_dn += read_utimer() - ts0;
+        } else if (lk == QWEN35_LAYER_SHORTCONV) {
+            dispatch_mat_gemm_b_ex(
+                mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+                slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off),
+                3u * hs, hs, batch, qkv_b
+            );
+            g_ctx.job_kind = JOB_KIND_SHORTCONV;
+            g_ctx.shortconv_job.bcx_in = qkv_b;
+            g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
+            g_ctx.shortconv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+            g_ctx.shortconv_job.y_out = attn_b;
+            g_ctx.shortconv_job.hs = hs;
+            g_ctx.shortconv_job.kernel = sd->conv_kernel;
+            g_ctx.shortconv_job.batch = batch;
+            g_ctx.shortconv_job.snap_conv_base = snap_buf ? (float *)(snap_buf + L->snap_conv_off) : NULL;
+            g_ctx.shortconv_job.snap_stride_f32 = snap_stride_f32;
+            dispatch_current_job();
+            {
+                uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+                dispatch_quant_xb_ex(attn_b, batch, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+                dispatch_mat_gemm_b_ex(
+                    out_dt, out_st,
+                    slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                    hs, hs, batch, o_b
+                );
+            }
+            acc_dn += read_utimer() - ts0;
         } else {
+            uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
+            uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
+            uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
+            const float *layer_aux = (is_sliding && dual_rope) ? (aux_all + (size_t)batch * 128u) : aux_all;
+
             dispatch_mat_gemm_b_ex(
                 mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
                 slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off),
@@ -15089,9 +15439,37 @@ static int run_qwen35_slab_batch_body(
             );
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, batch, k_b);
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 2u), mat_is_striped(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, batch, v_b);
+            if (head_gate) {
+                dispatch_f32_gemm_ab_b(
+                    (const float *)(slab + L->head_gate_f32_off), NULL,
+                    norm_b, alpha_buf, NULL, n_heads, hs, batch, 64u
+                );
+            }
 
             float *kv_k_base = (float *)(state_buf + L->kv_k_off);
             float *kv_v_base = (float *)(state_buf + L->kv_v_off);
+
+            // Save ring slots (pos0 + 1..B-1) % sw before overwriting so verify rollback past sw is 0-bit lossless!
+            if (snap_buf != NULL && is_sliding && layer_kv_cap > 0u && batch >= 2u) {
+                const uint16_t *kv_k_hf = (const uint16_t *)kv_k_base;
+                const uint16_t *kv_v_hf = (const uint16_t *)kv_v_base;
+                size_t snap_step_bytes = (size_t)snap_stride_f32 * 4u;
+                for (uint32_t t = 1u; t < batch; t++) {
+                    uint32_t s = dsp_mod_u32(pos0 + t, layer_kv_cap);
+                    uint16_t *dst_k = (uint16_t *)(snap_buf + (size_t)(t - 1u) * snap_step_bytes + L->snap_conv_off);
+                    uint16_t *dst_v = (uint16_t *)(snap_buf + (size_t)(t - 1u) * snap_step_bytes + L->snap_s_off);
+                    for (uint32_t head = 0u; head < n_kv; head++) {
+                        __builtin_memcpy(dst_k + (size_t)head * hd, kv_k_hf + ((size_t)head * layer_kv_cap + s) * hd, (size_t)hd * 2u);
+                        __builtin_memcpy(dst_v + (size_t)head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + s) * hd, (size_t)hd * 2u);
+                    }
+                }
+            }
+
+            // When a sliding-window batch crosses pos0 + batch > sw, writing all B tokens into
+            // the sw-slot ring before attention would overwrite slots still needed by earlier
+            // tokens in the same batch! Defer the ring write and step (write slot -> ATTN) per
+            // token in order -> 0-bit identical to sequential B=1 with exact cap=sw ring layout!
+            uint32_t sw_wrap_hazard = (is_sliding && layer_kv_cap > 0u && (pos0 + batch) > layer_kv_cap) ? 1u : 0u;
 
             // 4-thread HVX optional Q/K norm + vectorized RoPE + direct KV write!
             g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
@@ -15103,45 +15481,86 @@ static int run_qwen35_slab_batch_body(
             g_ctx.qkv_rope_job.v_src = v_b;
             g_ctx.qkv_rope_job.q_nw = qk_norm ? (const float *)(slab + L->q_norm_off) : NULL;
             g_ctx.qkv_rope_job.k_nw = qk_norm ? (const float *)(slab + L->k_norm_off) : NULL;
-            g_ctx.qkv_rope_job.cos_base = aux_all;
+            g_ctx.qkv_rope_job.cos_base = layer_aux;
             g_ctx.qkv_rope_job.sin_base = NULL;
-            g_ctx.qkv_rope_job.kv_k_base = kv_k_base;
-            g_ctx.qkv_rope_job.kv_v_base = kv_v_base;
+            g_ctx.qkv_rope_job.kv_k_base = sw_wrap_hazard ? NULL : kv_k_base;
+            g_ctx.qkv_rope_job.kv_v_base = sw_wrap_hazard ? NULL : kv_v_base;
             g_ctx.qkv_rope_job.eps = eps;
             g_ctx.qkv_rope_job.batch = batch;
             g_ctx.qkv_rope_job.n_heads = n_heads;
             g_ctx.qkv_rope_job.n_kv = n_kv;
             g_ctx.qkv_rope_job.hd = hd;
-            g_ctx.qkv_rope_job.rotary_dim = rotary_dim;
+            g_ctx.qkv_rope_job.rotary_dim = layer_rot;
             g_ctx.qkv_rope_job.rope_stride = 128u;
             g_ctx.qkv_rope_job.kv_stride = kv_dim;
-            g_ctx.qkv_rope_job.kv_capacity = sd->kv_capacity;
-            g_ctx.qkv_rope_job.is_sliding = 0u;
+            g_ctx.qkv_rope_job.kv_capacity = layer_kv_cap;
+            g_ctx.qkv_rope_job.is_sliding = is_sliding;
             g_ctx.qkv_rope_job.pos0 = pos0;
             g_ctx.qkv_rope_job.kv_is_fp16 = 1u;
             dispatch_current_job();
             (void)head_tmp;
 
-            // ONE batched 4-HVX Zero-Shuffle FP16 GQA attention dispatch across all (batch * n_heads)!
-            g_ctx.job_kind = JOB_KIND_ATTN_B;
-            g_ctx.attn_job.q_buf = q_buf_b;
-            g_ctx.attn_job.kv_k_base = kv_k_base;
-            g_ctx.attn_job.kv_v_base = kv_v_base;
-            g_ctx.attn_job.gate_buf = gated_attn ? z_b : NULL;
-            g_ctx.attn_job.attn_out = attn_b;
-            g_ctx.attn_job.scores_base = scores;
-            g_ctx.attn_job.attn_scale = attn_scale;
-            g_ctx.attn_job.n_heads = n_heads;
-            g_ctx.attn_job.n_kv = n_kv;
-            g_ctx.attn_job.hd = hd;
-            g_ctx.attn_job.kv_stride = kv_dim;
-            g_ctx.attn_job.kv_capacity = sd->kv_capacity;
-            g_ctx.attn_job.is_sliding = 0;
-            g_ctx.attn_job.batch = batch;
-            g_ctx.attn_job.pos0 = pos0;
-            g_ctx.attn_job.sliding_window = 0;
-            g_ctx.attn_job.kv_is_fp16 = 1u;
-            dispatch_current_job();
+            if (sw_wrap_hazard) {
+                uint16_t *kv_k_hf = (uint16_t *)kv_k_base;
+                uint16_t *kv_v_hf = (uint16_t *)kv_v_base;
+                for (uint32_t t = 0u; t < batch; t++) {
+                    uint32_t p_cur = pos0 + t;
+                    uint32_t s = dsp_mod_u32(p_cur, layer_kv_cap);
+                    const float *kt = k_b + (size_t)t * kv_dim;
+                    const float *vt = v_b + (size_t)t * kv_dim;
+                    for (uint32_t head = 0u; head < n_kv; head++) {
+                        hvx_store_f32_as_vhf(kt + (size_t)head * hd, kv_k_hf + ((size_t)head * layer_kv_cap + s) * hd, hd);
+                        hvx_store_f32_as_vhf(vt + (size_t)head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + s) * hd, hd);
+                    }
+                    uint32_t st_p = (p_cur + 1u > layer_kv_cap) ? (p_cur + 1u - layer_kv_cap) : 0u;
+                    uint32_t slen = (p_cur + 1u) - st_p;
+                    g_ctx.job_kind = JOB_KIND_ATTN;
+                    g_ctx.attn_job.q_buf = q_buf_b + (size_t)t * q_dim;
+                    g_ctx.attn_job.kv_k_base = kv_k_base;
+                    g_ctx.attn_job.kv_v_base = kv_v_base;
+                    g_ctx.attn_job.gate_buf = gated_attn ? (z_b + (size_t)t * q_dim) : NULL;
+                    g_ctx.attn_job.head_gate_buf = head_gate ? (alpha_buf + (size_t)t * 64u) : NULL;
+                    g_ctx.attn_job.head_gate_stride = 64u;
+                    g_ctx.attn_job.attn_out = attn_b + (size_t)t * q_dim;
+                    g_ctx.attn_job.scores_base = scores;
+                    g_ctx.attn_job.attn_scale = attn_scale;
+                    g_ctx.attn_job.n_heads = n_heads;
+                    g_ctx.attn_job.n_kv = n_kv;
+                    g_ctx.attn_job.hd = hd;
+                    g_ctx.attn_job.kv_stride = kv_dim;
+                    g_ctx.attn_job.kv_capacity = layer_kv_cap;
+                    g_ctx.attn_job.is_sliding = 1u;
+                    g_ctx.attn_job.start_pos = st_p;
+                    g_ctx.attn_job.seq_len = slen;
+                    g_ctx.attn_job.kv_is_fp16 = 1u;
+                    dispatch_current_job();
+                }
+                g_ctx.attn_job.head_gate_buf = NULL;
+            } else {
+                // ONE batched 4-HVX Zero-Shuffle FP16 GQA attention dispatch across all (batch * n_heads)!
+                g_ctx.job_kind = JOB_KIND_ATTN_B;
+                g_ctx.attn_job.q_buf = q_buf_b;
+                g_ctx.attn_job.kv_k_base = kv_k_base;
+                g_ctx.attn_job.kv_v_base = kv_v_base;
+                g_ctx.attn_job.gate_buf = gated_attn ? z_b : NULL;
+                g_ctx.attn_job.head_gate_buf = head_gate ? alpha_buf : NULL;
+                g_ctx.attn_job.head_gate_stride = 64u;
+                g_ctx.attn_job.attn_out = attn_b;
+                g_ctx.attn_job.scores_base = scores;
+                g_ctx.attn_job.attn_scale = attn_scale;
+                g_ctx.attn_job.n_heads = n_heads;
+                g_ctx.attn_job.n_kv = n_kv;
+                g_ctx.attn_job.hd = hd;
+                g_ctx.attn_job.kv_stride = kv_dim;
+                g_ctx.attn_job.kv_capacity = layer_kv_cap;
+                g_ctx.attn_job.is_sliding = is_sliding;
+                g_ctx.attn_job.batch = batch;
+                g_ctx.attn_job.pos0 = pos0;
+                g_ctx.attn_job.sliding_window = is_sliding ? layer_kv_cap : 0u;
+                g_ctx.attn_job.kv_is_fp16 = 1u;
+                dispatch_current_job();
+                g_ctx.attn_job.head_gate_buf = NULL;
+            }
 
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
@@ -15157,8 +15576,9 @@ static int run_qwen35_slab_batch_body(
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
         uint32_t down_dt = mat_dtype_at(md, 6u), down_st = mat_is_striped(md, 6u);
         uint32_t gu_qmask = qmask_for_mat(gate_dt, gate_st) | qmask_for_mat(up_dt, up_st);
+        const float *post_op_nw = sandwich ? (const float *)(slab + L->post_op_norm_off) : NULL;
         dispatch_norm_fuse_b_ex(
-            h_b, o_b, NULL, (const float *)(slab + L->post_attn_norm_off), NULL,
+            h_b, o_b, post_op_nw, (const float *)(slab + L->post_attn_norm_off), NULL,
             eps, 1.0f, batch, hs, gu_qmask, had_at(hp, 2u)
         );
         if (batch >= 2u && batch <= 4u && gate_dt == up_dt && gate_st == up_st && (inter & 511u) == 0u
@@ -15199,19 +15619,19 @@ static int run_qwen35_slab_batch_body(
             dispatch_glu_quant_xb_ex_st(mlp_gate_b, mlp_up_b, batch, inter, 1u, down_dt, had_at(hp, 3u), down_st);
         }
         dispatch_mat_gemm_b_ex(down_dt, down_st, slab + L->ffn_down_qs_off, slab + L->ffn_down_hi_off, (const uint16_t *)(slab + L->ffn_down_sc_off), hs, inter, batch, mlp_o_b);
-        if (li + 1u < sd->num_layers) {
-            const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
-            uint32_t mdn = Ln->mat_dtypes;
-            uint32_t next_qmask = qmask_for_mat(mat_dtype_at(mdn, 0u), mat_is_striped(mdn, 0u))
-                                | qmask_for_mat(mat_dtype_at(mdn, 1u), mat_is_striped(mdn, 1u));
-            if (Ln->is_full_attn) next_qmask |= qmask_for_mat(mat_dtype_at(mdn, 2u), mat_is_striped(mdn, 2u));
-            dispatch_norm_fuse_b_ex(
-                h_b, mlp_o_b, NULL, (const float *)(slab + Ln->attn_norm_off),
-                !Ln->is_full_attn ? norm_b : NULL,
-                eps, 1.0f, batch, hs, next_qmask, had_at(Ln->had_log2_pack, 0u)
-            );
-        } else {
-            dispatch_norm_fuse_b_ex(h_b, mlp_o_b, NULL, NULL, NULL, eps, 1.0f, batch, hs, 0u, 0u);
+        {
+            const float *post_ffn_nw = sandwich ? (const float *)(slab + L->post_ffn_norm_off) : NULL;
+            if (li + 1u < sd->num_layers) {
+                const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
+                dispatch_norm_fuse_b_ex(
+                    h_b, mlp_o_b, post_ffn_nw, (const float *)(slab + Ln->attn_norm_off),
+                    qwen35_layer_needs_norm(Ln, head_gate) ? norm_b : NULL,
+                    eps, 1.0f, batch, hs, qwen35_layer_in_qmask(Ln), had_at(Ln->had_log2_pack, 0u)
+                );
+            } else {
+                dispatch_norm_fuse_b_ex(h_b, mlp_o_b, post_ffn_nw, NULL, NULL, eps, 1.0f, batch, hs, 0u, 0u);
+            }
+            aegon_aux_tap_record_batch(L->layer_idx, h_b, batch, hs, hs);
         }
         acc_mlp += read_utimer() - ts1;
     }
@@ -15240,9 +15660,16 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     uint32_t hs = sd->hidden_size;
     uint32_t batch = pra[3].buf.nLen / (hs * (uint32_t)sizeof(float));
     if (batch == 0u || batch > MAX_PREFILL_B) return -2;
-    uint8_t *snap_buf = (sd->snap_dsp_va != 0u && batch >= 2u && batch <= 4u)
-        ? (uint8_t *)(uintptr_t)sd->snap_dsp_va
-        : NULL;
+    uint8_t *snap_buf = NULL;
+    if (sd->snap_dsp_va != 0u && batch >= 2u) {
+        uint32_t has_dn = 0u;
+        for (uint32_t li = 0u; li < sd->num_layers; li++) {
+            if (sd->layers[li].is_full_attn == QWEN35_LAYER_DELTANET) { has_dn = 1u; break; }
+        }
+        uint32_t max_snap_b = has_dn ? 4u : AEGON_TOP2_MAX_B;
+        if (batch > max_snap_b) return -2;
+        snap_buf = (uint8_t *)(uintptr_t)sd->snap_dsp_va;
+    }
     uint32_t snap_stride_f32 = sd->snap_step_stride >> 2;
     float *h_b = (float *)(g_prefill_l2 + 0u);
     uint64_t sub_ticks[3] = {0};
@@ -15430,6 +15857,7 @@ static int run_gemma4_slab_batch_body(
         g_ctx.attn_job.pos0 = pos0;
         g_ctx.attn_job.sliding_window = sw ? sw : L->kv_capacity;
         g_ctx.attn_job.kv_is_fp16 = 1u;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
         uint64_t ts2 = read_utimer(); acc_attn += ts2 - ts1;
 
@@ -15719,9 +16147,14 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     } else if (D->arch == DENSE_ARCH_QWEN35) {
         const qwen35_slab_desc_t *slabs_chk = (const qwen35_slab_desc_t *)(uintptr_t)D->slab_descs_dsp_va;
+        uint32_t any_dn = 0u;
         for (uint32_t si = 0u; si < D->num_slabs; si++) {
             if (qwen35_slab_check_striped(&slabs_chk[si]) != 0) return -2;
+            for (uint32_t li = 0u; li < slabs_chk[si].num_layers; li++) {
+                if (slabs_chk[si].layers[li].is_full_attn == QWEN35_LAYER_DELTANET) any_dn = 1u;
+            }
         }
+        if (D->snap_dsp_va != 0u && batch >= 2u && any_dn && batch > 4u) return -2;
     } else {
         return -2;
     }
@@ -15865,7 +16298,7 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             for (uint32_t si = 0u; si < D->num_slabs; si++) {
                 const qwen35_slab_desc_t *sd = &slabs[si];
                 const uint8_t *slab = (const uint8_t *)(uintptr_t)sd->slab_dsp_va;
-                run_qwen35_slab_b1_body(slab, sd, D->pos0, aux + 0, aux + 64, kv_state_buf, sub_ticks);
+                run_qwen35_slab_b1_body(slab, sd, D->pos0, aux, kv_state_buf, sub_ticks);
             }
             slabs_ticks = read_utimer() - ts0;
             uint64_t tl0 = read_utimer();
@@ -15880,7 +16313,7 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             }
             lm_ticks = read_utimer() - tl0;
         } else {
-            uint8_t *snap_buf = (D->snap_dsp_va != 0u) ? (uint8_t *)(uintptr_t)D->snap_dsp_va : NULL;
+            uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u) ? (uint8_t *)(uintptr_t)D->snap_dsp_va : NULL;
             uint32_t snap_stride_f32 = D->snap_step_stride >> 2;
             float *h_b = (float *)(g_prefill_l2 + 0u);
             __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
@@ -16304,6 +16737,7 @@ static int mtp_qwen35_draft_steps(
         g_ctx.attn_job.start_pos   = 0u;
         g_ctx.attn_job.seq_len     = kv_len;
         g_ctx.attn_job.kv_is_fp16  = 1u;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
 
         // 5. O projection + residual + post_attn_ln + quant
@@ -16925,6 +17359,7 @@ static int mtp_gemma4_draft_steps(
                 g_ctx.attn_job.start_pos   = start_pos;
                 g_ctx.attn_job.seq_len     = seq_len;
                 g_ctx.attn_job.kv_is_fp16  = 1u;
+                g_ctx.attn_job.head_gate_buf = NULL;
                 dispatch_current_job();
             }
             attn_ticks += read_utimer() - ta0;
@@ -17127,6 +17562,8 @@ static int op_mtp_gemma4(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
+#include "dspark_hvx.inc"
+
 static int op_mtp_dispatch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1u || pra[0].buf.nLen < sizeof(uint32_t)) return -2;
     uint32_t subop = *(const uint32_t *)pra[0].buf.pv;
@@ -17138,6 +17575,9 @@ static int op_mtp_dispatch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             return op_mtp_q8_bench(pra, n_in, n_out);
         case MTP_SUBOP_GEMMA4_DRAFT:
             return op_mtp_gemma4(pra, n_in, n_out);
+        case DSPARK_SUBOP_INGEST:
+        case DSPARK_SUBOP_DRAFT:
+            return op_dspark(pra, n_in, n_out);
         default:
             return -2;
     }
@@ -17212,6 +17652,7 @@ static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     g_ctx.attn_job.start_pos = start_pos;
     g_ctx.attn_job.seq_len = seq_len;
     g_ctx.attn_job.kv_is_fp16 = 1u;
+    g_ctx.attn_job.head_gate_buf = NULL;
 
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();

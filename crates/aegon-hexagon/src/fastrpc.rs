@@ -339,6 +339,185 @@ pub(crate) fn parse_hvx_udma_env(val: Option<&str>) -> u32 {
 }
 
 #[cfg(test)]
+pub(crate) mod test_va_rpc {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+    const PROT_READ_WRITE: c_int = 3;
+    const MAP_PRIVATE_ANON: c_int = 0x22;
+
+    unsafe extern "C" {
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: isize,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    }
+
+    struct State {
+        va_limit: usize,
+        mapped_bytes: usize,
+        next_rva: u64,
+        allocs: HashMap<usize, usize>,
+        mappings: HashMap<u64, usize>,
+    }
+
+    impl State {
+        fn new() -> Self {
+            Self {
+                va_limit: usize::MAX,
+                mapped_bytes: 0,
+                next_rva: 0x0100_0000,
+                allocs: HashMap::new(),
+                mappings: HashMap::new(),
+            }
+        }
+    }
+
+    fn test_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    fn state() -> &'static Mutex<State> {
+        static STATE: OnceLock<Mutex<State>> = OnceLock::new();
+        STATE.get_or_init(|| Mutex::new(State::new()))
+    }
+
+    unsafe extern "C" fn mock_session_control(_: u32, _: *mut c_void, _: u32) -> c_int {
+        0
+    }
+    unsafe extern "C" fn mock_open(_: *const c_char, h: *mut u64) -> c_int {
+        unsafe { *h = 1 };
+        0
+    }
+    unsafe extern "C" fn mock_invoke(_: u64, _: u32, _: *mut RemoteArg) -> c_int {
+        0
+    }
+    unsafe extern "C" fn mock_close(_: u64) -> c_int {
+        0
+    }
+    unsafe extern "C" fn mock_alloc2(_: c_int, _: u32, size: usize) -> *mut c_void {
+        let sz = size.max(4096).next_multiple_of(4096);
+        let p = unsafe { mmap(std::ptr::null_mut(), sz, PROT_READ_WRITE, MAP_PRIVATE_ANON, -1, 0) };
+        if p as usize == usize::MAX {
+            return std::ptr::null_mut();
+        }
+        state().lock().unwrap().allocs.insert(p as usize, sz);
+        p
+    }
+    unsafe extern "C" fn mock_alloc(h: c_int, f: u32, size: c_int) -> *mut c_void {
+        if size < 0 {
+            return std::ptr::null_mut();
+        }
+        unsafe { mock_alloc2(h, f, size as usize) }
+    }
+    unsafe extern "C" fn mock_free(ptr: *mut c_void) {
+        if ptr.is_null() {
+            return;
+        }
+        if let Some(sz) = state().lock().unwrap().allocs.remove(&(ptr as usize)) {
+            unsafe {
+                munmap(ptr, sz);
+            }
+        }
+    }
+    unsafe extern "C" fn mock_to_fd(_: *mut c_void) -> c_int {
+        1
+    }
+    unsafe extern "C" fn mock_map(
+        _: c_int,
+        _: c_int,
+        _: c_int,
+        _: u64,
+        size: usize,
+        out_rva: *mut u64,
+    ) -> c_int {
+        let mut st = state().lock().unwrap();
+        let aligned = size.max(4096).next_multiple_of(4096);
+        if st.mapped_bytes.saturating_add(aligned) > st.va_limit {
+            return -12; // ENOMEM / CDSP 32-bit VA exhausted
+        }
+        let rva = st.next_rva;
+        let next = rva.saturating_add(aligned as u64);
+        if next > u32::MAX as u64 {
+            // Wrap around only when mapped_bytes fits (test recycling of VA window).
+            st.next_rva = 0x0100_0000;
+        }
+        let rva = st.next_rva;
+        st.next_rva = rva.saturating_add(aligned as u64);
+        st.mapped_bytes = st.mapped_bytes.saturating_add(aligned);
+        st.mappings.insert(rva, aligned);
+        unsafe { *out_rva = rva };
+        0
+    }
+    unsafe extern "C" fn mock_unmap(_: c_int, rva: u64, size: usize) -> c_int {
+        let mut st = state().lock().unwrap();
+        let aligned = st
+            .mappings
+            .remove(&rva)
+            .unwrap_or_else(|| size.max(4096).next_multiple_of(4096));
+        st.mapped_bytes = st.mapped_bytes.saturating_sub(aligned);
+        0
+    }
+
+    pub(crate) struct TestVaGuard {
+        _guard: MutexGuard<'static, ()>,
+        pub rpc: Arc<FastRpc>,
+    }
+
+    impl TestVaGuard {
+        pub(crate) fn new(va_limit_bytes: usize) -> Self {
+            let guard = test_lock().lock().unwrap_or_else(|e| e.into_inner());
+            {
+                let mut st = state().lock().unwrap();
+                st.va_limit = va_limit_bytes;
+                st.mapped_bytes = 0;
+                st.next_rva = 0x0100_0000;
+                st.mappings.clear();
+            }
+            let rpc = Arc::new(FastRpc {
+                remote_session_control: mock_session_control,
+                remote_handle64_open: mock_open,
+                remote_handle64_invoke: mock_invoke,
+                remote_handle64_close: mock_close,
+                remote_handle64_control: None,
+                rpcmem_alloc2: Some(mock_alloc2),
+                rpcmem_alloc: mock_alloc,
+                rpcmem_free: mock_free,
+                rpcmem_to_fd: Some(mock_to_fd),
+                remote_mem_map: Some(mock_map),
+                remote_mem_unmap: Some(mock_unmap),
+            });
+            Self { _guard: guard, rpc }
+        }
+
+        pub(crate) fn mapped_bytes(&self) -> usize {
+            state().lock().unwrap().mapped_bytes
+        }
+
+        pub(crate) fn va_limit(&self) -> usize {
+            state().lock().unwrap().va_limit
+        }
+
+        pub(crate) fn reserve_static_mapped(&self, bytes: usize) {
+            let mut st = state().lock().unwrap();
+            let aligned = bytes.next_multiple_of(4096);
+            assert!(
+                st.mapped_bytes + aligned <= st.va_limit,
+                "static reservation exceeds test VA limit"
+            );
+            st.mapped_bytes += aligned;
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::parse_hvx_udma_env;
 
