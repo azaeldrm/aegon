@@ -3,36 +3,37 @@
     {
       "name": "Gemma 4 E2B",
       "size": "2.27",
-      "hexagon": { "load": "0.42", "memory": "1.13", "reads": "132.8", "writes": "19.07" },
-      "vulkan": { "load": "1.42", "memory": "2.30", "reads": "525.7", "writes": "19.81" },
-      "hybrid": { "load": "2.55", "memory": "2.36", "reads": "536.2", "writes": "22.28" }
+      "hexagon": { "load": "0.42", "memory": "1.13", "reads": "194.5", "writes": "36.6" },
+      "vulkan": { "load": "1.42", "memory": "2.30", "reads": "658.3", "writes": "37.8" },
+      "hybrid": { "load": "2.55", "memory": "2.36", "reads": "601.6", "writes": "34.2" }
     },
     {
       "name": "Gemma 4 E4B",
       "size": "3.56",
-      "hexagon": { "load": "0.71", "memory": "2.20", "reads": "42.0", "writes": "11.91" },
-      "vulkan": { "load": "4.01", "memory": "4.07", "reads": "181.2", "writes": "11.40" },
-      "hybrid": { "load": "8.30", "memory": "3.68", "reads": "109.8", "writes": "12.58" }
+      "hexagon": { "load": "0.71", "memory": "2.20", "reads": "67.8", "writes": "23.5" },
+      "vulkan": { "load": "4.01", "memory": "4.07", "reads": "216.3", "writes": "22.1" },
+      "hybrid": { "load": "8.30", "memory": "3.68", "reads": "205.9", "writes": "23.0" }
     },
     {
       "name": "Qwen3.5-2B",
       "size": "0.91",
-      "hexagon": { "load": "0.45", "memory": "0.98", "reads": "74.4", "writes": "30.47" },
-      "vulkan": { "load": "1.17", "memory": "2.01", "reads": "194.0", "writes": "33.70" },
-      "hybrid": { "load": "2.25", "memory": "2.05", "reads": "126.7", "writes": "28.06" }
+      "hexagon": { "load": "0.45", "memory": "0.98", "reads": "116.1", "writes": "39.2" },
+      "vulkan": { "load": "1.17", "memory": "2.01", "reads": "239.5", "writes": "49.3" },
+      "hybrid": { "load": "2.25", "memory": "2.05", "reads": "215.5", "writes": "42.8" }
     },
     {
       "name": "Qwen3.5-4B",
       "size": "1.99",
-      "hexagon": { "load": "0.68", "memory": "2.09", "reads": "28.0", "writes": "13.81" },
-      "vulkan": { "load": "3.18", "reads": "58.8", "writes": "11.39" },
-      "hybrid": { "load": "7.07", "memory": "3.91", "reads": "50.8", "writes": "13.09" }
+      "hexagon": { "load": "0.68", "memory": "2.09", "reads": "45.1", "writes": "23.5" },
+      "vulkan": { "load": "3.18", "reads": "99.1", "writes": "28.6" },
+      "hybrid": { "load": "7.07", "memory": "3.91", "reads": "89.5", "writes": "23.8" }
     },
     {
       "name": "Qwen4-35B-A3B",
+      "row": "hexagon",
       "size": "21.67",
-      "hexagon": { "load": "1.55", "memory": "2.59", "reads": "8.79", "writes": "5.40" },
-      "vulkan": { "load": "4.85", "memory": "6.66", "reads": "6.10", "writes": "3.80" }
+      "hexagon": { "load": "1.55", "memory": "2.59", "reads": "12.4", "writes": "7.36" },
+      "vulkan": { "load": "4.85", "memory": "6.66", "reads": "10.6", "writes": "5.35" }
     }
   ]
 }

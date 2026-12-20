@@ -140,7 +140,11 @@ for (const [width, height] of [[390, 844], [1280, 800]]) cases.push([`no JavaScr
   const bad = [];
   if (await page.locator(".toggle").isVisible()) bad.push("theme toggle shows but cannot work");
   if (await page.locator(".copy").first().isVisible()) bad.push("copy button shows but cannot work");
-  for (const s of await page.locator("section, h1, h2, h3, .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
+  for (const s of await page.locator("section, h1, h2, h3:not(details *), .tbl, pre, footer").all()) if (!await s.isVisible()) bad.push("hidden content");
+  for (const d of await page.locator("details").all()) { // these must open without JavaScript
+    await d.locator("summary").click();
+    if (!await d.locator(".modes").isVisible()) bad.push("a model does not open");
+  }
   if (await page.locator("body").evaluate((b) => getComputedStyle(b).backgroundColor) !== DARK) bad.push("not dark");
   await context.close();
   return bad;
@@ -168,6 +172,76 @@ for (const base of ["/", "/aegon/"]) cases.push([`links and download under ${bas
 cases.push(["charts match benchmarks.json", async () => {
   const run = spawnSync(process.execPath, [path.join(site, "tools/benchmarks.mjs"), "--check"], { encoding: "utf8" });
   return run.status === 0 ? [] : [run.stderr.trim()];
+}]);
+
+for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const theme of ["dark", "light"]) cases.push([`speeds opened ${theme} ${width}x${height}`, async () => {
+  const phone = width < 600;
+  const { context, page, bad } = await open({ theme, viewport: { width, height }, reducedMotion: "reduce" });
+  await settle(page);
+  const rows = page.locator(".speeds summary"), count = await rows.count();
+  if (!count) bad.push("no models");
+  bad.push(...await page.evaluate(() => [...document.querySelectorAll(".stats div")].flatMap((d) => {
+    const text = document.createRange(); text.selectNodeContents(d.querySelector("dd"));
+    const v = text.getBoundingClientRect(), l = d.querySelector("dt").getBoundingClientRect();
+    return v.right > l.left && v.left < l.right && v.bottom > l.top + 1 && v.top < l.bottom - 1 ? [`headline number runs into its label: ${d.querySelector("dd").textContent}`] : [];
+  })));
+  for (let i = 0; i < count; i++) {
+    await rows.nth(i).click();
+    if (await page.locator(".speeds [open]").count() !== 1) bad.push(`row ${i}: not exactly one model open`);
+    bad.push(...await page.evaluate(audit, { banned: BANNED.source, phone }));
+    if (shots && i === 2) await page.locator("#benchmarks").screenshot({ path: path.join(shots, `speeds-${theme}-${width}.png`) });
+  }
+  await context.close();
+  return bad;
+}]);
+
+for (const [width, height] of [[390, 844], [1440, 900]]) for (const reducedMotion of ["no-preference", "reduce"]) cases.push([`ripple ${width}x${height}, motion ${reducedMotion}`, async () => {
+  const { context, page, bad } = await open({ theme: "dark", viewport: { width, height }, reducedMotion });
+  const lit = () => page.evaluate(() => document.querySelector(".ripple")?.toDataURL() ?? null);
+  await page.waitForTimeout(1200);
+  const first = await lit();
+  await page.waitForTimeout(500);
+  const second = await lit();
+  if (reducedMotion === "reduce") { if (first !== null) bad.push("the ripple runs with reduced motion"); }
+  else {
+    if (!first || first === second) bad.push("the ripple does not move");
+    await page.locator("#developers").scrollIntoViewIfNeeded();
+    await page.waitForTimeout(900);
+    const away = await lit();
+    await page.waitForTimeout(300);
+    if (away !== await lit()) bad.push("the ripple keeps drawing off screen");
+  }
+  await context.close();
+  return bad;
+}]);
+
+cases.push(["ripple ends before the next one", async () => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  await page.addInitScript(() => { // step the clock by hand
+    let t = 0, queue = [];
+    performance.now = () => t;
+    window.requestAnimationFrame = (f) => queue.push(f);
+    window.cancelAnimationFrame = () => { queue = []; };
+    window.stepTo = (ms) => { while (t < ms) { t += 20; const run = queue; queue = []; run.forEach((f) => f(t)); } };
+  });
+  await page.goto(origin + "/");
+  await page.waitForSelector(".ripple");
+  await page.waitForTimeout(200);
+  const bad = await page.evaluate(() => {
+    const c = document.querySelector(".ripple"), still = [];
+    const copy = new OffscreenCanvas(c.width, c.height).getContext("2d", { willReadFrequently: true });
+    for (let ms = 100; ms <= 9200; ms += 100) {
+      stepTo(ms);
+      copy.clearRect(0, 0, c.width, c.height); copy.drawImage(c, 0, 0);
+      if (!copy.getImageData(0, 0, c.width, c.height).data.some((v) => v)) still.push(ms);
+    }
+    const quiet = still.filter((ms) => ms < 4500).length * 100;
+    const moves = !still.includes(500) && !still.includes(5100);
+    return [...(moves ? [] : ["no ripple at 0.5 s or 5.1 s"]), ...(quiet >= 2000 ? [] : [`only ${quiet} ms still between ripples`])];
+  });
+  await context.close();
+  return bad;
 }]);
 
 cases.push(["theme toggle", async () => {

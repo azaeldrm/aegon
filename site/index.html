@@ -22,6 +22,7 @@
 <link rel="preload" href="assets/fonts/JetBrainsMono-Regular.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="css/site.css">
 <script src="js/site.js" defer></script>
+<script src="js/ripple.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -63,11 +64,11 @@
         <a class="btn" href="#app">Try it on Android</a>
       </div>
       <dl class="stats">
-        <div><dt>tok/s writing<br>Qwen3.5-2B</dt><dd class="on">30.47</dd></div>
-        <div><dt>tok/s reading<br>Gemma 4 E2B</dt><dd>536.2</dd></div>
-        <div><dt>tok/s writing<br>Gemma 4 E2B</dt><dd>22.28</dd></div>
+        <div><dt>tok/s prefill<br>Gemma 4 E2B</dt><dd class="on">601.6</dd></div>
+        <div><dt>tok/s decode<br>Qwen3.5-2B</dt><dd>42.8</dd></div>
+        <div><dt>GPU → NPU handoff<br>Gemma 4 E2B</dt><dd>6.5 ms</dd></div>
       </dl>
-      <p class="fine muted">tok/s is tokens per second. A token is a word or a piece of one. Measured on a Samsung S24 Ultra; <a href="#benchmarks">see all the numbers</a>.</p>
+      <p class="fine muted">As measured on a Samsung S24 Ultra.</p>
     </div>
   </div>
 </div>
@@ -78,105 +79,87 @@
       <div class="intro">
         <h2>How fast each model runs</h2>
         <div>
-          <p class="lede">Aegon is made to run many open models, especially small ones. Gemma and Qwen are the first we have measured; more model families will join these charts as the engine supports them.</p>
-          <p class="muted">Every number here comes from a Samsung S24 Ultra with a Snapdragon 8 Gen 3 chip. A model does two jobs. It reads your prompt, then it writes the answer one token at a time. Reading speed decides how long you wait for the first word; writing speed is what you see on screen. Hexagon runs both on the NPU, the phone’s AI processor. Vulkan runs both on the GPU, the graphics chip. Hybrid reads on the GPU and writes on the NPU.</p>
+          <p class="lede">Aegon is made to run many open models, especially small ones. More will join as the engine supports them.</p>
+          <p class="muted">Measured on a Samsung S24 Ultra, with a draft model where there is one. Hybrid reads on the GPU and writes on the NPU. Open a model to compare modes.</p>
         </div>
       </div>
-      <p class="key"><span><i class="hx"></i>Hexagon: the NPU does everything</span><span><i class="vk"></i>Vulkan: the GPU does everything</span><span><i class="hy"></i>Hybrid: the GPU reads, the NPU writes</span></p>
       <!-- benchmarks: written by tools/benchmarks.mjs -->
-      <div class="charts">
-        <figure class="chart" style="--max:33.70">
-          <figcaption><strong>Writing speed</strong>How fast the answer appears, in tok/s. Longer is faster.</figcaption>
-          <ul>
-            <li><p>Gemma 4 E2B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:19.07"></i><b>19.07</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:19.81"></i><b>19.81</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:22.28"></i><b>22.28</b></span></div>
-            </li>
-            <li><p>Gemma 4 E4B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:11.91"></i><b>11.91</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:11.40"></i><b>11.40</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:12.58"></i><b>12.58</b></span></div>
-            </li>
-            <li><p>Qwen3.5-2B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:30.47"></i><b>30.47</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:33.70"></i><b>33.70</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:28.06"></i><b>28.06</b></span></div>
-            </li>
-            <li><p>Qwen3.5-4B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:13.81"></i><b>13.81</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:11.39"></i><b>11.39</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:13.09"></i><b>13.09</b></span></div>
-            </li>
-            <li><p>Qwen4-35B-A3B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:5.40"></i><b>5.40</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:3.80"></i><b>3.80</b></span></div>
-            </li>
-          </ul>
-        </figure>
-        <figure class="chart" style="--max:536.2">
-          <figcaption><strong>Reading speed</strong>How fast it takes in your prompt, in tok/s. Longer is faster. The scale differs from the writing chart.</figcaption>
-          <ul>
-            <li><p>Gemma 4 E2B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:132.8"></i><b>132.8</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:525.7"></i><b>525.7</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:536.2"></i><b>536.2</b></span></div>
-            </li>
-            <li><p>Gemma 4 E4B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:42.0"></i><b>42.0</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:181.2"></i><b>181.2</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:109.8"></i><b>109.8</b></span></div>
-            </li>
-            <li><p>Qwen3.5-2B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:74.4"></i><b>74.4</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:194.0"></i><b>194.0</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:126.7"></i><b>126.7</b></span></div>
-            </li>
-            <li><p>Qwen3.5-4B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:28.0"></i><b>28.0</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:58.8"></i><b>58.8</b></span></div>
-              <div class="r hy"><span>Hybrid</span><span class="bar"><i style="--v:50.8"></i><b>50.8</b></span></div>
-            </li>
-            <li><p>Qwen4-35B-A3B</p>
-              <div class="r hx"><span>Hexagon</span><span class="bar"><i style="--v:8.79"></i><b>8.79</b></span></div>
-              <div class="r vk"><span>Vulkan</span><span class="bar"><i style="--v:6.10"></i><b>6.10</b></span></div>
-            </li>
-          </ul>
-        </figure>
+      <div class="speeds">
+        <div class="hd" aria-hidden="true"><span></span><span>Prefill</span><span>Decode</span></div>
+        <details name="model">
+          <summary><span class="n"><strong>Gemma 4 E2B</strong><small>Hybrid</small></span><span class="v hy"><b>601.6<small> tok/s</small></b><i style="--v:1.0000"></i></span><span class="v hy"><b>34.2<small> tok/s</small></b><i style="--v:0.7991"></i></span></summary>
+          <div class="modes">
+          <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9139"></i><b>601.6<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>658.3<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.2955"></i><b>194.5<small> tok/s</small></b></div>
+          </div>
+          <div><h3>Decode</h3><p>How fast it writes the answer</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9048"></i><b>34.2<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>37.8<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.9683"></i><b>36.6<small> tok/s</small></b></div>
+          </div>
+          </div>
+        </details>
+        <details name="model">
+          <summary><span class="n"><strong>Gemma 4 E4B</strong><small>Hybrid</small></span><span class="v hy"><b>205.9<small> tok/s</small></b><i style="--v:0.3423"></i></span><span class="v hy"><b>23.0<small> tok/s</small></b><i style="--v:0.5374"></i></span></summary>
+          <div class="modes">
+          <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9519"></i><b>205.9<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>216.3<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.3135"></i><b>67.8<small> tok/s</small></b></div>
+          </div>
+          <div><h3>Decode</h3><p>How fast it writes the answer</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9787"></i><b>23.0<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.9404"></i><b>22.1<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>23.5<small> tok/s</small></b></div>
+          </div>
+          </div>
+        </details>
+        <details name="model">
+          <summary><span class="n"><strong>Qwen3.5-2B</strong><small>Hybrid</small></span><span class="v hy"><b>215.5<small> tok/s</small></b><i style="--v:0.3582"></i></span><span class="v hy"><b>42.8<small> tok/s</small></b><i style="--v:1.0000"></i></span></summary>
+          <div class="modes">
+          <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8998"></i><b>215.5<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>239.5<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.4848"></i><b>116.1<small> tok/s</small></b></div>
+          </div>
+          <div><h3>Decode</h3><p>How fast it writes the answer</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8682"></i><b>42.8<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>49.3<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.7951"></i><b>39.2<small> tok/s</small></b></div>
+          </div>
+          </div>
+        </details>
+        <details name="model">
+          <summary><span class="n"><strong>Qwen3.5-4B</strong><small>Hybrid</small></span><span class="v hy"><b>89.5<small> tok/s</small></b><i style="--v:0.1488"></i></span><span class="v hy"><b>23.8<small> tok/s</small></b><i style="--v:0.5561"></i></span></summary>
+          <div class="modes">
+          <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.9031"></i><b>89.5<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>99.1<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.4551"></i><b>45.1<small> tok/s</small></b></div>
+          </div>
+          <div><h3>Decode</h3><p>How fast it writes the answer</p>
+            <div class="r hy"><span>Hybrid</span><i style="--v:0.8322"></i><b>23.8<small> tok/s</small></b></div>
+            <div class="r vk"><span>Vulkan</span><i style="--v:1.0000"></i><b>28.6<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:0.8217"></i><b>23.5<small> tok/s</small></b></div>
+          </div>
+          </div>
+        </details>
+        <details name="model">
+          <summary><span class="n"><strong>Qwen4-35B-A3B</strong><small>Hexagon</small></span><span class="v hx"><b>12.4<small> tok/s</small></b><i style="--v:0.0206"></i></span><span class="v hx"><b>7.36<small> tok/s</small></b><i style="--v:0.1720"></i></span></summary>
+          <div class="modes">
+          <div><h3>Prefill</h3><p>How fast it reads your prompt</p>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.8548"></i><b>10.6<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>12.4<small> tok/s</small></b></div>
+          </div>
+          <div><h3>Decode</h3><p>How fast it writes the answer</p>
+            <div class="r vk"><span>Vulkan</span><i style="--v:0.7269"></i><b>5.35<small> tok/s</small></b></div>
+            <div class="r hx"><span>Hexagon</span><i style="--v:1.0000"></i><b>7.36<small> tok/s</small></b></div>
+          </div>
+          </div>
+        </details>
       </div>
-      <table class="tbl full">
-        <caption><strong>All the numbers</strong>The same speeds, with how long each model takes to load and the most memory it uses. A dash means it wasn’t measured.</caption>
-        <thead><tr><th scope="col">Mode</th><th scope="col">Load</th><th scope="col">Memory</th><th scope="col">Reads</th><th scope="col">Writes</th></tr></thead>
-        <tbody>
-          <tr class="grp"><th colspan="5" scope="rowgroup">Gemma 4 E2B<span>2.27 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.42 s</td><td>1.13 GB</td><td>132.8</td><td class="w">19.07</td></tr>
-          <tr><th scope="row">Vulkan</th><td>1.42 s</td><td>2.30 GB</td><td>525.7</td><td class="w">19.81</td></tr>
-          <tr><th scope="row">Hybrid</th><td>2.55 s</td><td>2.36 GB</td><td>536.2</td><td class="w">22.28</td></tr>
-        </tbody>
-        <tbody>
-          <tr class="grp"><th colspan="5" scope="rowgroup">Gemma 4 E4B<span>3.56 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.71 s</td><td>2.20 GB</td><td>42.0</td><td class="w">11.91</td></tr>
-          <tr><th scope="row">Vulkan</th><td>4.01 s</td><td>4.07 GB</td><td>181.2</td><td class="w">11.40</td></tr>
-          <tr><th scope="row">Hybrid</th><td>8.30 s</td><td>3.68 GB</td><td>109.8</td><td class="w">12.58</td></tr>
-        </tbody>
-        <tbody>
-          <tr class="grp"><th colspan="5" scope="rowgroup">Qwen3.5-2B<span>0.91 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.45 s</td><td>0.98 GB</td><td>74.4</td><td class="w">30.47</td></tr>
-          <tr><th scope="row">Vulkan</th><td>1.17 s</td><td>2.01 GB</td><td>194.0</td><td class="w">33.70</td></tr>
-          <tr><th scope="row">Hybrid</th><td>2.25 s</td><td>2.05 GB</td><td>126.7</td><td class="w">28.06</td></tr>
-        </tbody>
-        <tbody>
-          <tr class="grp"><th colspan="5" scope="rowgroup">Qwen3.5-4B<span>1.99 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>0.68 s</td><td>2.09 GB</td><td>28.0</td><td class="w">13.81</td></tr>
-          <tr><th scope="row">Vulkan</th><td>3.18 s</td><td class="none">–</td><td>58.8</td><td class="w">11.39</td></tr>
-          <tr><th scope="row">Hybrid</th><td>7.07 s</td><td>3.91 GB</td><td>50.8</td><td class="w">13.09</td></tr>
-        </tbody>
-        <tbody>
-          <tr class="grp"><th colspan="5" scope="rowgroup">Qwen4-35B-A3B<span>21.67 GB</span></th></tr>
-          <tr><th scope="row">Hexagon</th><td>1.55 s</td><td>2.59 GB</td><td>8.79</td><td class="w">5.40</td></tr>
-          <tr><th scope="row">Vulkan</th><td>4.85 s</td><td>6.66 GB</td><td>6.10</td><td class="w">3.80</td></tr>
-        </tbody>
-      </table>
       <!-- /benchmarks -->
     </div>
   </section>
@@ -191,18 +174,18 @@
         </div>
       </div>
       <ol class="hand" aria-label="Hybrid, from prompt to answer">
-        <li><div class="st">Reads the prompt<b>GPU 536.2 tok/s</b></div><span class="ar"></span></li>
-        <li><div class="st mid">Hands over its state<b>11.3–33.4 ms</b></div><span class="ar"></span></li>
-        <li><div class="st live">Writes the answer<b>NPU 22.28 tok/s</b></div></li>
+        <li><div class="st">Reads the prompt<b>GPU 601.6 tok/s</b></div><span class="ar"></span></li>
+        <li><div class="st mid">Hands over its state<b>6.5 ms</b></div><span class="ar"></span></li>
+        <li><div class="st live">Writes the answer<b>NPU 34.2 tok/s</b></div></li>
       </ol>
-      <p class="note">Hybrid with Gemma 4 E2B.</p>
-      <dl class="rows">
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg>Hexagon NPU</dt><dd>The AI processor in Snapdragon chips. Its user DMA engine copies model weights from main memory straight into the NPU’s fast on-chip memory, while the NPU works on the previous block.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg>Adreno GPU</dt><dd>The graphics chip, programmed through Vulkan, Android’s standard graphics interface. With the Gemma and Qwen3.5 models tested so far, it reads a long prompt faster than the NPU does.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg>Hybrid</dt><dd>Uses each for what it does best: the GPU reads, the NPU writes. It takes longer to load and needs more memory, because both hold the model.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg>CPU fallback</dt><dd>The default setting, Auto, tries the NPU first, then the GPU, then the CPU. The CPU is the slowest of the three.</dd></div>
-        <div><dt><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg>Speculative decoding</dt><dd>On by default. It drafts from text already in the conversation, so it needs no second model. When the guesses keep missing, it stops guessing for a while.</dd></div>
-      </dl>
+      <p class="note">Hybrid with Gemma 4 E2B and its draft model.</p>
+      <ul class="five">
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hexagon"/></svg><h3>Hexagon NPU</h3><p>The phone’s AI processor. Needs the least memory.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-vulkan"/></svg><h3>Adreno GPU</h3><p>The graphics chip. Reads long prompts quickly.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-hybrid"/></svg><h3>Hybrid</h3><p>Both together: the GPU reads, the NPU writes.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-backend-cpu"/></svg><h3>CPU fallback</h3><p>Takes over when neither of them can run.</p></li>
+        <li><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><use href="#i-speed"/></svg><h3>Speculative decoding</h3><p>Guesses a few words ahead, keeps the right ones.</p></li>
+      </ul>
     </div>
   </section>
 
@@ -217,28 +200,27 @@
       </div>
       <ol class="shots">
         <li>
-          <div class="txt"><span class="n">1</span><h3>Pick a model</h3><p>Browse shows what fits in your phone’s memory and how big each model is. You can also add a supported model from a link or a file.</p></div>
+          <div class="txt"><span class="n">1</span><h3>Set up a test</h3><p>Pick a model and the processors to compare: the NPU, the GPU, both together, or the CPU.</p></div>
           <div class="screen">
-            <img class="d-only" src="assets/app/browse-dark.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
-            <img class="l-only" src="assets/app/browse-light.webp" width="640" height="1388" loading="lazy" alt="Browse screen listing four models, Qwen3.5-2B and 4B and Gemma 4 E2B and E4B, each with its size and a Fits in RAM label.">
+            <img class="d-only" src="assets/app/setup-dark.webp" width="640" height="1387" loading="lazy" alt="New test screen: Qwen3.5-2B is chosen, with Hexagon, Vulkan and Hybrid ticked, above a Run benchmark button.">
+            <img class="l-only" src="assets/app/setup-light.webp" width="640" height="1387" loading="lazy" alt="New test screen: Qwen3.5-2B is chosen, with Hexagon, Vulkan and Hybrid ticked, above a Run benchmark button.">
           </div>
         </li>
         <li>
-          <div class="txt"><span class="n">2</span><h3>Choose the processor</h3><p>Run the same model on the NPU, the GPU, both together or the CPU, and see what changes.</p></div>
-          <div class="screen end">
-            <img class="d-only" src="assets/app/backend-dark.webp" width="640" height="1388" loading="lazy" alt="The Backend sheet with five choices: Auto, Hybrid, Hexagon, Vulkan and CPU. Hexagon is selected.">
-            <img class="l-only" src="assets/app/backend-light.webp" width="640" height="1388" loading="lazy" alt="The Backend sheet with five choices: Auto, Hybrid, Hexagon, Vulkan and CPU. Hexagon is selected.">
+          <div class="txt"><span class="n">2</span><h3>Watch it run</h3><p>Every processor gets the same prompt. You see the wait for the first word and the speed as the answer is written.</p></div>
+          <div class="screen">
+            <img class="d-only" src="assets/app/live-dark.webp" width="640" height="1387" loading="lazy" alt="A test running on Hybrid: first token after about 3.7 seconds, writing at about 44 tokens per second, with a speed chart below.">
+            <img class="l-only" src="assets/app/live-light.webp" width="640" height="1387" loading="lazy" alt="A test running on Hybrid: first token after about 3.7 seconds, writing at about 44 tokens per second, with a speed chart below.">
           </div>
         </li>
         <li>
-          <div class="txt"><span class="n">3</span><h3>Read the speed</h3><p>Ask it anything. Each answer shows its writing speed and the processor used. Tap that line to add the reading speed and the wait for the first token.</p></div>
-          <div class="screen end">
-            <img class="d-only" src="assets/app/chat-done-dark.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
-            <img class="l-only" src="assets/app/chat-done-light.webp" width="640" height="1388" loading="lazy" alt="A chat about the KV cache. Below the answer: 61 tokens, 19.07 tokens per second, Hexagon.">
+          <div class="txt"><span class="n">3</span><h3>Compare the results</h3><p>Speed, waiting time and memory for each processor, side by side. Past runs are kept, so you can compare later.</p></div>
+          <div class="screen">
+            <img class="d-only" src="assets/app/results-dark.webp" width="640" height="1387" loading="lazy" alt="Results for Qwen3.5-2B: Hybrid writes at about 44 tokens per second, Vulkan and Hexagon at about 37.">
+            <img class="l-only" src="assets/app/results-light.webp" width="640" height="1387" loading="lazy" alt="Results for Qwen3.5-2B: Hybrid writes at about 44 tokens per second, Vulkan and Hexagon at about 37.">
           </div>
         </li>
       </ol>
-      <p class="note" style="margin-top:28px">Screens from the app, with sample data. For a fair comparison, use the same prompt in a new chat each time and let the phone cool down between runs.</p>
       <div class="about">
         <div>
           <h3>Try it on your phone</h3>
@@ -247,14 +229,15 @@
         </div>
         <dl class="facts">
             <div><dt>Version</dt><dd data-release="version">0.1.0</dd></div>
-            <div><dt>Size</dt><dd><span data-release="size">7.6 MB</span> (<span data-release="bytes">7,606,310</span> bytes)</dd></div>
+            <div><dt>Size</dt><dd><span data-release="size">8.9 MB</span> (<span data-release="bytes">8,883,426</span> bytes)</dd></div>
             <div><dt>Needs</dt><dd>Android 12 or later, 64-bit Arm (arm64)</dd></div>
-            <div><dt>SHA-256</dt><dd class="sha" data-release="sha256">0745c2e59115c2c0378197128cf14598b047b20cb1f0f07634403574423f3e88</dd></div>
+            <div><dt>SHA-256</dt><dd class="sha" data-release="sha256">85b1ea8ba177ebd9edf292c7f8a4f8ecb18ba33ea93b9d7a3dcc72a2cd25b0fb</dd></div>
         </dl>
       </div>
     </div>
   </section>
 
+  <!-- Model sizes: hidden until the size names are decided.
   <section id="profiles">
     <div class="col">
       <div class="intro">
@@ -276,6 +259,7 @@
       </table>
     </div>
   </section>
+  -->
 
   <section id="developers">
     <div class="col">
