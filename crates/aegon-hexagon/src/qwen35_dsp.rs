@@ -9,14 +9,15 @@
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
-use aegon_core::config::Qwen35Config;
-use aegon_core::format::{DATA_ALIGN, align_up};
+use aegon_core::config::{MoeFfnConfig, Qwen35Config};
+use aegon_core::format::{DATA_ALIGN, DType, align_up};
 use aegon_core::handoff::{
     HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
     VhfLayerRef, VhfLayerSpec, VhfTransferView,
 };
 use aegon_core::quant::{
-    q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
+    q3_g32_hi1_offset, q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset,
+    q4_g32_total_bytes, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, mrope_axis, spans_len};
@@ -26,6 +27,17 @@ use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::qwen4_moe_dsp::{
+    EXP_FMT_Q3_STRIPE, EXP_FMT_Q4_STRIPE, ExpertNames, HexagonExpertCache,
+    MAX_BATCH_LOOKAHEAD_EXPERTS, MoeExpertStore, Q4_LAYER_FLAG_KV_FP16, Q4_LAYER_FLAG_NO_QK_NORM,
+    Q4_LAYER_FLAG_NO_SHEXP_GATE, Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS, Q4_LAYER_FLAG_STD_RESIDUAL,
+    Q4_LAYER_FLAG_UNGATED_ATTN, Q4_PREFILL_MAX_B, Q4_PREFILL_MISS_CHUNK,
+    Q4P_FLAG_EXP_DN_Q4_STRIPE, Q4P_FLAG_EXP_Q3_STRIPE, Q4P_FLAG_EXP_Q4_STRIPE, Qwen4ExpGroup,
+    Qwen4LayerDesc, Qwen4MoeStepDesc, Qwen4PrefillDesc, Qwen4RouteOut, open_step_link_raw,
+    run_miss_jobs, run_miss_jobs_in_scope, run_miss_jobs_opt, run_miss_jobs_opt_in_scope,
+    sync_miss_ptrs_fastrpc,
+};
+use crate::step_link::{StepLink, StepLinkMem};
 use crate::{
     MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hvx_stripe_enabled,
     mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2, pack_mat_dtype,
@@ -41,7 +53,7 @@ pub const HEXAGON_MAX_MAPPED_RPCMEM_BYTES: u64 = 2355 * 1024 * 1024;
 pub const QWEN35_SLAB_FLAG_QK_NORM: u32 = 1 << 0;
 pub const QWEN35_SLAB_FLAG_GATED_ATTN: u32 = 1 << 1;
 
-/// Validate that `cfg` fits the Hexagon v75 Qwen3.5 / GqaDense DSP kernel limits.
+/// Validate that `cfg` fits the Hexagon v75 Qwen3.5 / GqaDense (dense or MoE) DSP kernel limits.
 pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> {
     if cfg.num_hidden_layers == 0 {
         return Err("Hexagon Qwen3.5/GqaDense requires num_hidden_layers > 0".into());
@@ -55,7 +67,16 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
             cfg.hidden_size
         ));
     }
-    if cfg.intermediate_size == 0 || cfg.intermediate_size > 16384 || cfg.intermediate_size % 256 != 0 {
+    let dense_layers = cfg
+        .moe
+        .as_ref()
+        .map(|m| m.first_moe_layer.min(cfg.num_hidden_layers))
+        .unwrap_or(cfg.num_hidden_layers);
+    if dense_layers > 0
+        && (cfg.intermediate_size == 0
+            || cfg.intermediate_size > 16384
+            || cfg.intermediate_size % 256 != 0)
+    {
         return Err(format!(
             "Hexagon Qwen3.5/GqaDense requires intermediate_size in 256..=16384 (multiple of 256), got {}",
             cfg.intermediate_size
@@ -102,6 +123,58 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
             "Hexagon DeltaNet layers require ssm_num_v_heads>0, ssm_num_k_heads>0, ssm_conv_kernel>=1 (got v={} k={} conv={})",
             cfg.ssm_num_v_heads, cfg.ssm_num_k_heads, cfg.ssm_conv_kernel
         ));
+    }
+    if let Some(moe) = &cfg.moe {
+        if moe.first_moe_layer > cfg.num_hidden_layers {
+            return Err(format!(
+                "Hexagon MoE first_moe_layer ({}) exceeds num_hidden_layers ({})",
+                moe.first_moe_layer, cfg.num_hidden_layers
+            ));
+        }
+        if moe.first_moe_layer < cfg.num_hidden_layers {
+            if cfg.hidden_size > 2048 {
+                return Err(format!(
+                    "Hexagon Q3/Q4 MoE requires hidden_size <= 2048, got {}",
+                    cfg.hidden_size
+                ));
+            }
+            if moe.num_experts == 0 || moe.num_experts > 512 {
+                return Err(format!(
+                    "Hexagon MoE requires num_experts in 1..=512, got {}",
+                    moe.num_experts
+                ));
+            }
+            if moe.top_k == 0 || moe.top_k > 16 || moe.top_k > moe.num_experts {
+                return Err(format!(
+                    "Hexagon MoE requires top_k in 1..=min(16, num_experts={}), got {}",
+                    moe.num_experts, moe.top_k
+                ));
+            }
+            if moe.expert_intermediate < 256
+                || moe.expert_intermediate > 2048
+                || moe.expert_intermediate % 256 != 0
+            {
+                return Err(format!(
+                    "Hexagon MoE requires expert_intermediate in 256..=2048 (multiple of 256), got {}",
+                    moe.expert_intermediate
+                ));
+            }
+            if moe.shared_intermediate != 0
+                && (moe.shared_intermediate > 8192 || moe.shared_intermediate % 256 != 0)
+            {
+                return Err(format!(
+                    "Hexagon MoE requires shared_intermediate == 0 or multiple of 256 <= 8192, got {}",
+                    moe.shared_intermediate
+                ));
+            }
+            for l in moe.first_moe_layer..cfg.num_hidden_layers {
+                if !cfg.is_full_attention(l) {
+                    return Err(format!(
+                        "Hexagon GqaDense+MoE requires full-attention on MoE layer {l}"
+                    ));
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -1005,6 +1078,196 @@ struct Qwen35RpcSlab {
 unsafe impl Send for Qwen35RpcSlab {}
 unsafe impl Sync for Qwen35RpcSlab {}
 
+struct MoeTrunkSlab {
+    ptr: *mut u8,
+    size: usize,
+    dsp_va: u64,
+}
+
+unsafe impl Send for MoeTrunkSlab {}
+unsafe impl Sync for MoeTrunkSlab {}
+
+/// Compact 8-bit sigmoid+bias router for L+1 lookahead prefetch on GqaDense+MoE models.
+/// Predictions only influence early expert prefetching, never the DSP-computed routing.
+pub(crate) struct BiasRouterI8 {
+    weights: Vec<i8>,
+    scales: Vec<f32>,
+    bias: Vec<f32>,
+    hidden_size: usize,
+    num_experts: usize,
+}
+
+impl BiasRouterI8 {
+    pub(crate) fn new(router_w: &[f32], bias: Option<&[f32]>, num_experts: usize) -> Self {
+        let hidden_size = router_w.len() / num_experts.max(1);
+        let mut weights = Vec::with_capacity(num_experts * hidden_size);
+        let mut scales = Vec::with_capacity(num_experts);
+        for row in router_w.chunks_exact(hidden_size.max(1)).take(num_experts) {
+            let scale = row.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30) / 127.0;
+            weights.extend(row.iter().map(|v| (v / scale).round() as i8));
+            scales.push(scale);
+        }
+        let bias = bias
+            .filter(|b| b.len() >= num_experts)
+            .map(|b| b[..num_experts].to_vec())
+            .unwrap_or_default();
+        Self {
+            weights,
+            scales,
+            bias,
+            hidden_size,
+            num_experts,
+        }
+    }
+
+    pub(crate) fn predict_batch(
+        &self,
+        hidden_b: &[f32],
+        batch: usize,
+        top_k: usize,
+        max_candidates: usize,
+        out_eids: &mut Vec<u32>,
+        scratch: &mut Vec<i16>,
+    ) {
+        out_eids.clear();
+        let n_exp = self.num_experts;
+        let hs = self.hidden_size;
+        if batch == 0 || top_k == 0 || max_candidates == 0 || n_exp == 0 || hs == 0 {
+            return;
+        }
+        let k = top_k.min(n_exp).min(16);
+        scratch.resize(hs, 0);
+        let mut vote_cnt = vec![0u16; n_exp];
+        let mut vote_sum = vec![0.0f32; n_exp];
+        let mut top: [(u32, f32); 16] = [(0, f32::NEG_INFINITY); 16];
+
+        for t in 0..batch {
+            let h = &hidden_b[t * hs..(t + 1) * hs];
+            let max_abs = h.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
+            let x_scale = max_abs / 127.0;
+            let inv_x = 127.0 / max_abs;
+            for (dst, &v) in scratch.iter_mut().zip(h.iter()) {
+                *dst = (v * inv_x).round() as i16;
+            }
+
+            top[..k].fill((u32::MAX, f32::NEG_INFINITY));
+            for e in 0..n_exp {
+                let row = &self.weights[e * hs..(e + 1) * hs];
+                let mut acc = 0i32;
+                for (&w, &x) in row.iter().zip(scratch.iter()) {
+                    acc += (w as i32) * (x as i32);
+                }
+                let logit = (acc as f32) * self.scales[e] * x_scale;
+                let mut score = 1.0f32 / (1.0f32 + (-logit).exp());
+                if !self.bias.is_empty() {
+                    score += self.bias[e];
+                }
+                let last = top[k - 1];
+                if score > last.1 || (score == last.1 && (e as u32) < last.0) {
+                    let mut pos = k - 1;
+                    while pos > 0 {
+                        let prev = top[pos - 1];
+                        if score > prev.1 || (score == prev.1 && (e as u32) < prev.0) {
+                            top[pos] = prev;
+                            pos -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    top[pos] = (e as u32, score);
+                }
+            }
+            for &(eid, sc) in &top[..k] {
+                let idx = eid as usize;
+                if idx < n_exp {
+                    vote_cnt[idx] = vote_cnt[idx].saturating_add(1);
+                    vote_sum[idx] += sc;
+                }
+            }
+        }
+
+        let mut ranked: Vec<(u32, u16, f32)> = (0..n_exp)
+            .filter_map(|e| (vote_cnt[e] > 0).then_some((e as u32, vote_cnt[e], vote_sum[e])))
+            .collect();
+        ranked.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for &(eid, _, _) in ranked.iter().take(max_candidates) {
+            out_eids.push(eid);
+        }
+    }
+}
+
+struct Qwen35MoeModelData {
+    moe_cfg: MoeFfnConfig,
+    trunk_slabs: Vec<MoeTrunkSlab>,
+    /// Indexed by `layer - moe_cfg.first_moe_layer`.
+    layer_descs: Vec<Qwen4LayerDesc>,
+    /// Indexed by `layer - moe_cfg.first_moe_layer`.
+    expert_names: Vec<ExpertNames>,
+    max_expert_bytes: usize,
+    /// Indexed by `layer - moe_cfg.first_moe_layer`.
+    lookahead_routers: Vec<BiasRouterI8>,
+}
+
+#[inline]
+fn q35_moe_align128(x: usize) -> usize {
+    (x + 127) & !127
+}
+
+/// Checks whether a batched Method 16 pass of `batch` tokens fits inside the DSP's
+/// 4 MB `g_prefill_l2` scratch buffer (`Q4P_OFF_SCRATCH = 1616 KB`).
+pub(crate) fn q35_moe_batch_fits_l2(cfg: &Qwen35Config, moe: &MoeFfnConfig, batch: usize) -> bool {
+    const L2_BYTES: usize = 4096 * 1024;
+    const OFF_SCRATCH: usize = 1616 * 1024;
+    if batch == 0 || batch > Q4_PREFILL_MAX_B {
+        return false;
+    }
+    let hs = cfg.hidden_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let q_bytes = q35_moe_align128(batch * q_dim * 4);
+    let kv_bytes = q35_moe_align128(batch * kv_dim * 4);
+    let hs_bytes = q35_moe_align128(batch * hs * 4);
+
+    if cfg.gated_attention {
+        let q_gate_bytes = q35_moe_align128(batch * q_dim * 2 * 4);
+        let rope_end = OFF_SCRATCH + q_gate_bytes + 2 * kv_bytes + 2 * q_bytes;
+        let out_end = OFF_SCRATCH + q_bytes + hs_bytes;
+        if rope_end > L2_BYTES || out_end > L2_BYTES {
+            return false;
+        }
+    } else {
+        let attn_end = OFF_SCRATCH + 2 * q_bytes + 2 * kv_bytes;
+        if attn_end > L2_BYTES || OFF_SCRATCH + hs_bytes > L2_BYTES {
+            return false;
+        }
+    }
+
+    let r_end = OFF_SCRATCH
+        + q35_moe_align128(batch * moe.num_experts * 4)
+        + 2 * q35_moe_align128(batch * moe.shared_intermediate * 4);
+    r_end <= L2_BYTES
+}
+
+pub(crate) fn compute_q35_moe_max_prefill_batch(
+    cfg: &Qwen35Config,
+    moe: &MoeFfnConfig,
+    cache_slots: usize,
+    requested_b: usize,
+) -> usize {
+    let cap_b = requested_b.clamp(1, Q4_PREFILL_MAX_B);
+    for b in (1..=cap_b).rev() {
+        let max_uniq = (b * moe.top_k).min(moe.num_experts);
+        if max_uniq + 16 <= cache_slots && q35_moe_batch_fits_l2(cfg, moe, b) {
+            return b;
+        }
+    }
+    1
+}
+
 pub struct Qwen35HexagonModel {
     pub weights: WeightSource,
     pub cfg: Qwen35Config,
@@ -1015,6 +1278,7 @@ pub struct Qwen35HexagonModel {
     pub dsp_threads: u32,
     pub power_vote_mask: u32,
     slabs: Vec<Qwen35RpcSlab>,
+    moe: Option<Qwen35MoeModelData>,
     lm_head_name: String,
     lm_head_ptr: *mut u8,
     lm_head_size: usize,
@@ -1103,8 +1367,18 @@ impl Qwen35HexagonModel {
         };
         let _ = (d_k, d_v);
 
-        // Phase 1: lay out all slab descriptors and check total mapped rpcmem budget BEFORE
-        // opening FastRPC or allocating any rpcmem buffers.
+        // Phase 1: lay out all dense & MoE trunk slab descriptors and check total mapped rpcmem
+        // budget BEFORE opening FastRPC or allocating any rpcmem buffers.
+        let dense_layer_end = cfg
+            .moe
+            .as_ref()
+            .map(|m| m.first_moe_layer.min(cfg.num_hidden_layers))
+            .unwrap_or(cfg.num_hidden_layers);
+        let has_moe = cfg
+            .moe
+            .as_ref()
+            .is_some_and(|m| m.first_moe_layer < cfg.num_hidden_layers);
+
         struct SlabPlan {
             start: usize,
             end: usize,
@@ -1114,8 +1388,8 @@ impl Qwen35HexagonModel {
         let mut slab_plans = Vec::new();
         let mut total_slab_bytes = 0u64;
         let mut start = 0usize;
-        while start < cfg.num_hidden_layers {
-            let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+        while start < dense_layer_end {
+            let end = (start + LAYERS_PER_SLAB).min(dense_layer_end);
             let mut cursor = 0u64;
             let mut descs = [Qwen35LayerDesc::default(); MAX_SLAB_LAYERS];
 
@@ -1261,8 +1535,267 @@ impl Qwen35HexagonModel {
             slab_plans.push(SlabPlan { start, end, slab_size, descs });
             start = end;
         }
+
+        // Phase 1b: lay out MoE trunk slabs (layers `first_moe_layer..num_hidden_layers`)
+        // and inspect per-layer 3D expert formats (Q3_G32 and/or Q4_G32 mixed in one model).
+        struct MoeTrunkSlabPlan {
+            start: usize,
+            end: usize,
+            slab_size: usize,
+            descs: Vec<Qwen4LayerDesc>,
+        }
+        let mut moe_slab_plans: Vec<MoeTrunkSlabPlan> = Vec::new();
+        let mut moe_expert_names: Vec<ExpertNames> = Vec::new();
+        let mut moe_max_expert_bytes = 0usize;
+        let mut moe_lookahead_routers: Vec<BiasRouterI8> = Vec::new();
+        let mut moe_min_cache_bytes = 0u64;
+
+        if has_moe {
+            let moe = cfg.moe.as_ref().unwrap();
+            let hs = cfg.hidden_size;
+            let sh_inter = moe.shared_intermediate;
+            let exp_inter = moe.expert_intermediate;
+            let mut mstart = dense_layer_end;
+            while mstart < cfg.num_hidden_layers {
+                let mend = (mstart + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+                let mut cursor = 0u64;
+                let mut mdescs = Vec::with_capacity(mend - mstart);
+
+                let alloc_f32_len = |cur: &mut u64, n_f32: usize| -> u32 {
+                    let len = (n_f32 * 4) as u64;
+                    *cur = align_up(*cur, DATA_ALIGN);
+                    let off = *cur as u32;
+                    *cur += len;
+                    off
+                };
+                let alloc_f32 = |cur: &mut u64, name: &str| -> Result<u32, String> {
+                    let v = weights.read_f32_vec(name)?;
+                    Ok(alloc_f32_len(cur, v.len()))
+                };
+
+                for l in mstart..mend {
+                    let p = format!("blk.{l}");
+                    let (k_off, v_off) = layer_state_offs[l];
+                    let has_shexp_gate = sh_inter > 0
+                        && weights
+                            .read_f32_vec(&format!("{p}.ffn_gate_inp_shexp.weight"))
+                            .is_ok();
+                    let layer_flags = Q4_LAYER_FLAG_STD_RESIDUAL
+                        | Q4_LAYER_FLAG_KV_FP16
+                        | Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS
+                        | if !cfg.qk_norm { Q4_LAYER_FLAG_NO_QK_NORM } else { 0 }
+                        | if !cfg.gated_attention { Q4_LAYER_FLAG_UNGATED_ATTN } else { 0 }
+                        | if !has_shexp_gate { Q4_LAYER_FLAG_NO_SHEXP_GATE } else { 0 };
+
+                    let mut d = Qwen4LayerDesc {
+                        is_full_attn: 1,
+                        pos: 0,
+                        hidden_size: hs as u32,
+                        hc_count: 1,
+                        hc_lowrank: 0,
+                        num_heads: cfg.num_attention_heads as u32,
+                        num_kv_heads: cfg.num_key_value_heads as u32,
+                        head_dim: cfg.head_dim as u32,
+                        rotary_dim: cfg.rotary_dim as u32,
+                        ssm_num_k_heads: 0,
+                        ssm_num_v_heads: 0,
+                        ssm_state_size: 0,
+                        ssm_inner_size: 0,
+                        num_experts: moe.num_experts as u32,
+                        top_k: moe.top_k as u32,
+                        shexp_inter: sh_inter as u32,
+                        kv_capacity: max_ctx as u32,
+                        rms_norm_eps: cfg.rms_norm_eps,
+                        kv_k_off: k_off,
+                        kv_v_off: v_off,
+                        layer_flags,
+                        attention_scale: cfg.attention_scale,
+                        routed_scaling: moe.routed_scaling,
+                        router_norm_eps: moe.norm_eps,
+                        ..Default::default()
+                    };
+
+                    // Always allocate attn_norm first so every subsequent optional offset is > 0.
+                    d.hc_attn_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_norm.weight"))?;
+                    d.hc_ffn_norm_off = alloc_f32(&mut cursor, &format!("{p}.post_attention_norm.weight"))?;
+                    if cfg.qk_norm {
+                        d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                        d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                    }
+
+                    let q_name = format!("{p}.attn_q.weight");
+                    let (o, h, s, dt, q_had) = alloc_dsp_mat(&weights, &mut cursor, &q_name, q_rows, hs)?;
+                    d.q_qs_off = o; d.q_hi_off = h; d.q_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 0, dt);
+
+                    let k_name = format!("{p}.attn_k.weight");
+                    let (o, h, s, dt, k_had) = alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, hs)?;
+                    d.k_qs_off = o; d.k_hi_off = h; d.k_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 1, dt);
+                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, q_had, &k_name, k_had)?;
+
+                    let v_name = format!("{p}.attn_v.weight");
+                    let (o, h, s, dt, v_had) = alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, hs)?;
+                    d.v_qs_off = o; d.v_hi_off = h; d.v_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 2, dt);
+                    let in_had = merge_group_had(&format!("{p}.qkv"), &q_name, in_had, &v_name, v_had)?;
+                    pack_had_log2(&mut d.had_log2_pack, 0, in_had);
+
+                    let (o, h, s, dt, out_had) = alloc_dsp_mat(
+                        &weights,
+                        &mut cursor,
+                        &format!("{p}.attn_output.weight"),
+                        hs,
+                        q_dim,
+                    )?;
+                    d.o_qs_off = o; d.o_hi_off = h; d.o_sc_off = s;
+                    pack_mat_dtype(&mut d.mat_dtypes, 3, dt);
+                    pack_had_log2(&mut d.had_log2_pack, 1, out_had);
+
+                    let router_w = weights.read_f32_vec(&format!("{p}.ffn_gate_inp.weight"))?;
+                    if router_w.len() != moe.num_experts * hs {
+                        return Err(format!(
+                            "layer {l} router len {} != num_experts*hs ({})",
+                            router_w.len(),
+                            moe.num_experts * hs
+                        ));
+                    }
+                    d.router_f32_off = alloc_f32_len(&mut cursor, router_w.len());
+
+                    let bias_opt = weights.read_f32_vec(&format!("{p}.exp_probs_b.bias")).ok();
+                    if let Some(ref b) = bias_opt {
+                        if b.len() != moe.num_experts {
+                            return Err(format!(
+                                "layer {l} router bias len {} != num_experts ({})",
+                                b.len(),
+                                moe.num_experts
+                            ));
+                        }
+                        d.router_bias_f32_off = alloc_f32_len(&mut cursor, b.len());
+                    }
+                    moe_lookahead_routers.push(BiasRouterI8::new(
+                        &router_w,
+                        bias_opt.as_deref(),
+                        moe.num_experts,
+                    ));
+
+                    if sh_inter > 0 {
+                        if has_shexp_gate {
+                            d.shexp_gate_inp_off =
+                                alloc_f32(&mut cursor, &format!("{p}.ffn_gate_inp_shexp.weight"))?;
+                        }
+                        let sg_name = format!("{p}.ffn_gate_shexp.weight");
+                        let (o, h, s, dt, sg_had) =
+                            alloc_dsp_mat(&weights, &mut cursor, &sg_name, sh_inter, hs)?;
+                        d.shexp_gate_qs_off = o; d.shexp_gate_hi_off = h; d.shexp_gate_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 4, dt);
+
+                        let su_name = format!("{p}.ffn_up_shexp.weight");
+                        let (o, h, s, dt, su_had) =
+                            alloc_dsp_mat(&weights, &mut cursor, &su_name, sh_inter, hs)?;
+                        d.shexp_up_qs_off = o; d.shexp_up_hi_off = h; d.shexp_up_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 5, dt);
+                        let sgu_had =
+                            merge_group_had(&format!("{p}.shexp_gu"), &sg_name, sg_had, &su_name, su_had)?;
+                        pack_had_log2(&mut d.had_log2_pack, 2, sgu_had);
+
+                        let (o, h, s, dt, sd_had) = alloc_dsp_mat(
+                            &weights,
+                            &mut cursor,
+                            &format!("{p}.ffn_down_shexp.weight"),
+                            hs,
+                            sh_inter,
+                        )?;
+                        d.shexp_down_qs_off = o; d.shexp_down_hi_off = h; d.shexp_down_sc_off = s;
+                        pack_mat_dtype(&mut d.mat_dtypes, 6, dt);
+                        pack_had_log2(&mut d.had_log2_pack, 3, sd_had);
+                    }
+
+                    // Inspect 3D .aegon routed experts (supports mixed Q3_G32 & Q4_G32 per layer).
+                    let gate_name = format!("{p}.ffn_gate_exps.weight");
+                    let up_name = format!("{p}.ffn_up_exps.weight");
+                    let down_name = format!("{p}.ffn_down_exps.weight");
+                    let gt = weights.aegon_expert_tensor(&gate_name)?;
+                    let ut = weights.aegon_expert_tensor(&up_name)?;
+                    let dt_exp = weights.aegon_expert_tensor(&down_name)?;
+
+                    let inspect_exp = |name: &str, t: &aegon_core::weights::AegonExpertTensor<'_>, rows: usize, cols: usize| -> Result<(u32, usize), String> {
+                        if t.num_experts != moe.num_experts || t.rows != rows || t.cols != cols {
+                            return Err(format!(
+                                "Hexagon MoE expert '{name}' shape [{}, {}, {}] != [{}, {}, {}]",
+                                t.num_experts, t.rows, t.cols, moe.num_experts, rows, cols
+                            ));
+                        }
+                        if t.had_log2 != 0 {
+                            return Err(format!(
+                                "Hexagon Q3/Q4 MoE expert '{name}' does not support Hadamard rotation (had_log2={})",
+                                t.had_log2
+                            ));
+                        }
+                        match t.dtype {
+                            DType::Q4G32 => Ok((EXP_FMT_Q4_STRIPE, q4_g32_total_bytes(rows, cols))),
+                            DType::Q3G32 => {
+                                if cols % 512 != 0 {
+                                    return Err(format!(
+                                        "Hexagon Q3_G32 MoE expert '{name}' requires cols % 512 == 0, got {cols}"
+                                    ));
+                                }
+                                Ok((EXP_FMT_Q3_STRIPE, q3_g32_total_bytes(rows, cols)))
+                            }
+                            other => Err(format!(
+                                "Hexagon GqaDense+MoE supports Q3_G32 and Q4_G32 experts, got {other:?} in '{name}'"
+                            )),
+                        }
+                    };
+                    let (g_fmt, gate_bytes) = inspect_exp(&gate_name, &gt, exp_inter, hs)?;
+                    let (u_fmt, up_bytes) = inspect_exp(&up_name, &ut, exp_inter, hs)?;
+                    let (d_fmt, down_bytes) = inspect_exp(&down_name, &dt_exp, hs, exp_inter)?;
+                    if g_fmt != u_fmt {
+                        return Err(format!(
+                            "Hexagon MoE layer {l}: gate ({g_fmt}) and up ({u_fmt}) expert dtypes must match"
+                        ));
+                    }
+                    moe_max_expert_bytes = moe_max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
+                    moe_expert_names.push(ExpertNames {
+                        is_aegon_q2g32: false,
+                        is_aegon_q2g64: false,
+                        is_aegon_3d: true,
+                        exp_fmt: g_fmt,
+                        down_fmt: d_fmt,
+                        hs,
+                        inter: exp_inter,
+                        exps_had_log2: 0,
+                        gate: gate_name,
+                        up: up_name,
+                        down: down_name,
+                        gate_is_q4k: false,
+                        up_is_q4k: false,
+                        down_is_q4k: false,
+                        gate_bytes,
+                        up_bytes,
+                        down_bytes,
+                    });
+
+                    mdescs.push(d);
+                }
+
+                let slab_size = align_up(cursor, 4096) as usize;
+                total_slab_bytes = total_slab_bytes.saturating_add(slab_size as u64);
+                moe_slab_plans.push(MoeTrunkSlabPlan {
+                    start: mstart,
+                    end: mend,
+                    slab_size,
+                    descs: mdescs,
+                });
+                mstart = mend;
+            }
+            let min_slots = (moe.top_k * 2).max(32) as u64;
+            let slot_stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
+            moe_min_cache_bytes = min_slots.saturating_mul(slot_stride);
+        }
+
         check_qwen35_hexagon_memory_budget(
-            total_slab_bytes,
+            total_slab_bytes.saturating_add(moe_min_cache_bytes),
             state_total_bytes as u64,
             snap_total_bytes,
         )?;
@@ -1282,6 +1815,13 @@ impl Qwen35HexagonModel {
             }
         };
         let stripe_on = hvx_stripe_enabled(init_out[1]);
+        if has_moe && !stripe_on {
+            rpc.close(dsp_handle);
+            return Err(
+                "Hexagon Q3/Q4 MoE requires VTCM striped HVX kernels (VTCM >= 6.5 MB and AEGON_HVX_NO_STRIPE unset)"
+                    .into(),
+            );
+        }
         let mut stripe_rearrange_dur = std::time::Duration::ZERO;
         let mut stripe_mat_count = 0usize;
         let slab_flags = (if cfg.qk_norm { QWEN35_SLAB_FLAG_QK_NORM } else { 0 })
@@ -1408,6 +1948,118 @@ impl Qwen35HexagonModel {
             });
         }
 
+        // Phase 2b: allocate, populate, stripe, and statically map MoE trunk slabs.
+        let moe = if has_moe {
+            let moe_cfg = cfg.moe.clone().unwrap();
+            let hs = cfg.hidden_size;
+            let sh_inter = moe_cfg.shared_intermediate;
+            let mut trunk_slabs = Vec::with_capacity(moe_slab_plans.len());
+            let mut layer_descs = Vec::with_capacity(cfg.num_hidden_layers - dense_layer_end);
+
+            let copy_f32 = |buf: &mut [u8], name: &str, off: u32| -> Result<(), String> {
+                let v = weights.read_f32_vec(name)?;
+                let dst = &mut buf[off as usize..off as usize + v.len() * 4];
+                for (i, &val) in v.iter().enumerate() {
+                    dst[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                Ok(())
+            };
+
+            for mut plan in moe_slab_plans {
+                let ptr = rpc.alloc_rpcmem(plan.slab_size)?;
+                let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, plan.slab_size) };
+                slab_slice.fill(0);
+
+                for (li, l) in (plan.start..plan.end).enumerate() {
+                    let p = format!("blk.{l}");
+                    let d = &mut plan.descs[li];
+                    let dtypes = d.mat_dtypes;
+                    pack_mat_striped(&mut d.mat_dtypes, 0, should_stripe_mat(mat_dtype_at(dtypes, 0), q_rows, hs));
+                    pack_mat_striped(&mut d.mat_dtypes, 1, should_stripe_mat(mat_dtype_at(dtypes, 1), kv_dim, hs));
+                    pack_mat_striped(&mut d.mat_dtypes, 2, should_stripe_mat(mat_dtype_at(dtypes, 2), kv_dim, hs));
+                    pack_mat_striped(&mut d.mat_dtypes, 3, should_stripe_mat(mat_dtype_at(dtypes, 3), hs, q_dim));
+                    if sh_inter > 0 {
+                        pack_mat_striped(&mut d.mat_dtypes, 4, should_stripe_mat(mat_dtype_at(dtypes, 4), sh_inter, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 5, should_stripe_mat(mat_dtype_at(dtypes, 5), sh_inter, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 6, should_stripe_mat(mat_dtype_at(dtypes, 6), hs, sh_inter));
+                    }
+
+                    let md = d.mat_dtypes;
+                    let mut copy_slot = |buf: &mut [u8], name: &str, off: u32, slot: u32, rows: usize, cols: usize| -> Result<(), String> {
+                        let st = mat_is_striped(md, slot);
+                        let dt = mat_dtype_at(md, slot);
+                        let dur = copy_dsp_mat_striped(&weights, buf, name, off, dt, rows, cols, st)?;
+                        if st {
+                            stripe_rearrange_dur += dur;
+                            stripe_mat_count += 1;
+                        }
+                        Ok(())
+                    };
+
+                    copy_f32(slab_slice, &format!("{p}.attn_norm.weight"), d.hc_attn_norm_off)?;
+                    copy_f32(slab_slice, &format!("{p}.post_attention_norm.weight"), d.hc_ffn_norm_off)?;
+                    if cfg.qk_norm {
+                        copy_f32(slab_slice, &format!("{p}.attn_q_norm.weight"), d.q_norm_off)?;
+                        copy_f32(slab_slice, &format!("{p}.attn_k_norm.weight"), d.k_norm_off)?;
+                    }
+                    copy_slot(slab_slice, &format!("{p}.attn_q.weight"), d.q_qs_off, 0, q_rows, hs)?;
+                    copy_slot(slab_slice, &format!("{p}.attn_k.weight"), d.k_qs_off, 1, kv_dim, hs)?;
+                    copy_slot(slab_slice, &format!("{p}.attn_v.weight"), d.v_qs_off, 2, kv_dim, hs)?;
+                    copy_slot(slab_slice, &format!("{p}.attn_output.weight"), d.o_qs_off, 3, hs, q_dim)?;
+                    copy_f32(slab_slice, &format!("{p}.ffn_gate_inp.weight"), d.router_f32_off)?;
+                    if d.router_bias_f32_off != 0 {
+                        copy_f32(slab_slice, &format!("{p}.exp_probs_b.bias"), d.router_bias_f32_off)?;
+                    }
+                    if sh_inter > 0 {
+                        if d.shexp_gate_inp_off != 0 {
+                            copy_f32(slab_slice, &format!("{p}.ffn_gate_inp_shexp.weight"), d.shexp_gate_inp_off)?;
+                        }
+                        copy_slot(slab_slice, &format!("{p}.ffn_gate_shexp.weight"), d.shexp_gate_qs_off, 4, sh_inter, hs)?;
+                        copy_slot(slab_slice, &format!("{p}.ffn_up_shexp.weight"), d.shexp_up_qs_off, 5, sh_inter, hs)?;
+                        copy_slot(slab_slice, &format!("{p}.ffn_down_shexp.weight"), d.shexp_down_qs_off, 6, hs, sh_inter)?;
+                    }
+                }
+
+                let fd = rpc.to_fd(ptr).inspect_err(|_| rpc.free_rpcmem(ptr))?;
+                let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: plan.slab_size } }];
+                let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                let dsp_va = match rpc.map_static(fd, ptr as u64, plan.slab_size) {
+                    Ok(rva) if rva != 0 && rva.saturating_add(plan.slab_size as u64) <= u32::MAX as u64 => rva,
+                    Ok(rva) => {
+                        if rva != 0 {
+                            rpc.unmap_static(rva, plan.slab_size);
+                        }
+                        rpc.free_rpcmem(ptr);
+                        return Err("failed to map MoE trunk slab into 32-bit Hexagon DSP VA".into());
+                    }
+                    Err(e) => {
+                        rpc.free_rpcmem(ptr);
+                        return Err(e);
+                    }
+                };
+                for mut d in plan.descs {
+                    d.slab_dsp_va = dsp_va as u32;
+                    layer_descs.push(d);
+                }
+                trunk_slabs.push(MoeTrunkSlab {
+                    ptr,
+                    size: plan.slab_size,
+                    dsp_va,
+                });
+            }
+
+            Some(Qwen35MoeModelData {
+                moe_cfg,
+                trunk_slabs,
+                layer_descs,
+                expert_names: moe_expert_names,
+                max_expert_bytes: moe_max_expert_bytes,
+                lookahead_routers: moe_lookahead_routers,
+            })
+        } else {
+            None
+        };
+
         // Statically map lm_head on Hexagon (~285 MB for 2B, ~357 MB for 4B) for 25 GB/s logit projection
         let mut lm_head_ptr = std::ptr::null_mut();
         let mut lm_head_size = 0usize;
@@ -1502,7 +2154,7 @@ impl Qwen35HexagonModel {
         let mut meta_size: usize = 0;
         let mut meta_dsp_va: u64 = 0;
         let mut meta_final_norm_off: u32 = 0;
-        if !slabs.is_empty() && slabs.iter().all(|s| s.dsp_va != 0) {
+        if !has_moe && !slabs.is_empty() && slabs.iter().all(|s| s.dsp_va != 0) {
             let descs_bytes = slabs.len() * std::mem::size_of::<Qwen35SlabDesc>();
             let fn_off = align_up(descs_bytes as u64, 128) as usize;
             let fn_bytes = final_norm.len() * std::mem::size_of::<f32>();
@@ -1556,6 +2208,7 @@ impl Qwen35HexagonModel {
             dsp_threads: init_out[2] as u32,
             power_vote_mask: init_out[3] as u32,
             slabs,
+            moe,
             lm_head_name,
             lm_head_ptr,
             lm_head_size,
@@ -1759,6 +2412,14 @@ impl Drop for Qwen35HexagonModel {
             }
             self.rpc.free_rpcmem(slab.ptr);
         }
+        if let Some(ref moe) = self.moe {
+            for slab in &moe.trunk_slabs {
+                if slab.dsp_va != 0 {
+                    self.rpc.unmap_static(slab.dsp_va, slab.size);
+                }
+                self.rpc.free_rpcmem(slab.ptr);
+            }
+        }
         self.rpc.close(self.dsp_handle);
     }
 }
@@ -1779,6 +2440,885 @@ pub fn fill_qwen35_mrope_aux(
     }
 }
 
+struct Qwen35MoeSessionState {
+    expert_cache: HexagonExpertCache,
+    step_link: Option<StepLink>,
+    step_link_mem: Option<(*mut u8, u64)>,
+    lookahead_enabled: bool,
+    prefetch_top: usize,
+    lookahead_hidden: Vec<f32>,
+    lookahead_mixed_b: Vec<f32>,
+    lookahead_eids: Vec<u32>,
+    lookahead_scratch: Vec<i16>,
+    max_prefill_batch: usize,
+}
+
+unsafe impl Send for Qwen35MoeSessionState {}
+
+impl Qwen35MoeSessionState {
+    fn new(model: &Qwen35HexagonModel, moe_data: &Qwen35MoeModelData) -> Result<Self, String> {
+        let cfg = &model.cfg;
+        let moe = &moe_data.moe_cfg;
+        let expert_cache = HexagonExpertCache::new(
+            Arc::clone(&model.rpc),
+            model.dsp_handle,
+            cfg.num_hidden_layers,
+            moe.num_experts,
+            moe.top_k,
+            moe_data.max_expert_bytes,
+        )?;
+        let (step_link, step_link_mem) = match open_step_link_raw(&model.rpc, model.dsp_handle) {
+            Ok((link, mem)) => (Some(link), Some(mem)),
+            Err(_) => (None, None),
+        };
+        let lookahead_enabled = std::env::var("AEGON_MOE_LOOKAHEAD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let prefetch_top: usize = std::env::var("AEGON_MOE_PREFETCH_TOP")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(moe.top_k)
+            .clamp(1, moe.top_k);
+        let requested_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(Q4_PREFILL_MAX_B)
+            .clamp(1, Q4_PREFILL_MAX_B);
+        let max_prefill_batch = compute_q35_moe_max_prefill_batch(
+            cfg,
+            moe,
+            expert_cache.slot_count(),
+            requested_b,
+        );
+        Ok(Self {
+            expert_cache,
+            step_link,
+            step_link_mem,
+            lookahead_enabled,
+            prefetch_top,
+            lookahead_hidden: vec![0.0f32; cfg.hidden_size],
+            lookahead_mixed_b: Vec::new(),
+            lookahead_eids: Vec::with_capacity(MAX_BATCH_LOOKAHEAD_EXPERTS.max(moe.top_k)),
+            lookahead_scratch: vec![0i16; cfg.hidden_size],
+            max_prefill_batch,
+        })
+    }
+
+    fn shutdown(&mut self, rpc: &FastRpc) {
+        self.expert_cache.drain_prefetches();
+        // Stop DSP step_link worker before unmapping the mailbox rpcmem.
+        self.step_link.take();
+        if let Some((ptr, va)) = self.step_link_mem.take() {
+            let sz = std::mem::size_of::<StepLinkMem>();
+            if va != 0 {
+                rpc.unmap_static(va, sz);
+            }
+            rpc.free_rpcmem(ptr);
+        }
+    }
+
+    fn invoke_layer_start(
+        &mut self,
+        model: &Qwen35HexagonModel,
+        moe_data: &Qwen35MoeModelData,
+        rel_layer: usize,
+        pos: usize,
+        state_dsp_va: u64,
+        aux_buf: &[f32],
+        h: &[f32],
+        want_lookahead: bool,
+        route_out: &mut Qwen4RouteOut,
+    ) -> Result<(), String> {
+        let mut desc = moe_data.layer_descs[rel_layer];
+        desc.pos = pos as u32;
+        desc.state_dsp_va = state_dsp_va as u32;
+        let mut stats = [0u64; 4];
+        if want_lookahead {
+            let mut args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&desc as *const Qwen4LayerDesc) as *mut c_void,
+                        n_len: std::mem::size_of::<Qwen4LayerDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: aux_buf.as_ptr() as *mut c_void,
+                        n_len: 128 * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: h.as_ptr() as *mut c_void,
+                        n_len: h.len() * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (route_out as *mut Qwen4RouteOut).cast(),
+                        n_len: std::mem::size_of::<Qwen4RouteOut>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&stats),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: self.lookahead_hidden.as_mut_ptr().cast(),
+                        n_len: h.len() * 4,
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 8, 3, 3, &mut args)
+        } else {
+            let mut args = [
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (&desc as *const Qwen4LayerDesc) as *mut c_void,
+                        n_len: std::mem::size_of::<Qwen4LayerDesc>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: aux_buf.as_ptr() as *mut c_void,
+                        n_len: 128 * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: h.as_ptr() as *mut c_void,
+                        n_len: h.len() * 4,
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: (route_out as *mut Qwen4RouteOut).cast(),
+                        n_len: std::mem::size_of::<Qwen4RouteOut>(),
+                    },
+                },
+                RemoteArg {
+                    buf: RemoteBuf {
+                        pv: stats.as_mut_ptr().cast(),
+                        n_len: std::mem::size_of_val(&stats),
+                    },
+                },
+            ];
+            model.rpc.invoke(model.dsp_handle, 8, 3, 2, &mut args)
+        }
+    }
+
+    fn invoke_moe_step(
+        &mut self,
+        model: &Qwen35HexagonModel,
+        method: u32,
+        step: &Qwen4MoeStepDesc,
+        aux_buf: &[f32],
+        h_out: &mut [f32],
+        miss_ptrs: &[usize],
+        miss_vas: &[u32],
+        miss_sync_len: usize,
+        next_route: &mut Qwen4RouteOut,
+        stats: &mut [u64; 4],
+    ) -> Result<(), String> {
+        let hs = model.cfg.hidden_size;
+        if let Some(link) = self.step_link.as_mut() {
+            let aux_arr: &[f32; 128] = aux_buf[..128]
+                .try_into()
+                .map_err(|_| "aux_buf shorter than 128 floats")?;
+            link.post(method, step.as_bytes(), aux_arr, miss_vas, miss_sync_len)?;
+            let h_dst = match step.return_h_streams {
+                1 => &mut h_out[..hs],
+                2 => &mut self.lookahead_hidden[..hs],
+                _ => &mut [][..],
+            };
+            link.wait(stats, Some(next_route.as_bytes_mut()), h_dst)?;
+            return Ok(());
+        }
+
+        // FastRPC fallback: enforce n_in + n_out <= 16 (n_out = 3, base n_in = 2 => <= 11 inline syncs).
+        let inline_ptrs = if miss_ptrs.len() > 11 {
+            sync_miss_ptrs_fastrpc(&model.rpc, model.dsp_handle, miss_ptrs, miss_sync_len)?;
+            &[][..]
+        } else {
+            miss_ptrs
+        };
+
+        let mut dummy_h = [0.0f32; 1];
+        let mut args: Vec<RemoteArg> = Vec::with_capacity(5 + inline_ptrs.len());
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: (step as *const Qwen4MoeStepDesc) as *mut c_void,
+                n_len: std::mem::size_of::<Qwen4MoeStepDesc>(),
+            },
+        });
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: aux_buf.as_ptr() as *mut c_void,
+                n_len: 128 * 4,
+            },
+        });
+        for &mp in inline_ptrs {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: mp as *mut c_void,
+                    n_len: miss_sync_len,
+                },
+            });
+        }
+        let n_in = args.len() as u32;
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: (next_route as *mut Qwen4RouteOut).cast(),
+                n_len: std::mem::size_of::<Qwen4RouteOut>(),
+            },
+        });
+        if step.return_h_streams == 1 {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: h_out.as_mut_ptr().cast(),
+                    n_len: hs * 4,
+                },
+            });
+        } else if step.return_h_streams == 2 {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.lookahead_hidden.as_mut_ptr().cast(),
+                    n_len: hs * 4,
+                },
+            });
+        } else {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: dummy_h.as_mut_ptr().cast(),
+                    n_len: 4,
+                },
+            });
+        }
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: stats.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(stats),
+            },
+        });
+        model.rpc.invoke(model.dsp_handle, method, n_in, 3, &mut args)
+    }
+
+    fn run_single(
+        &mut self,
+        model: &Qwen35HexagonModel,
+        moe_data: &Qwen35MoeModelData,
+        pos: usize,
+        state_dsp_va: u64,
+        aux_buf: &[f32],
+        h: &mut [f32],
+    ) -> Result<(), String> {
+        let cfg = &model.cfg;
+        let moe = &moe_data.moe_cfg;
+        let hs = cfg.hidden_size;
+        let top_k = moe.top_k;
+        let first_moe = moe.first_moe_layer;
+        let n_moe = cfg.num_hidden_layers - first_moe;
+
+        let mut route = Qwen4RouteOut::default();
+        let mut next_route = Qwen4RouteOut::default();
+        let mut stats = [0u64; 4];
+
+        let mut trunk_already_run = false;
+        let mut have_lookahead_hidden = false;
+        for rel in 0..n_moe {
+            let l = first_moe + rel;
+            if !trunk_already_run {
+                let want_la = self.lookahead_enabled && (rel + 1 < n_moe);
+                self.invoke_layer_start(
+                    model,
+                    moe_data,
+                    rel,
+                    pos,
+                    state_dsp_va,
+                    aux_buf,
+                    h,
+                    want_la,
+                    &mut route,
+                )?;
+                have_lookahead_hidden = want_la;
+            }
+
+            let en = &moe_data.expert_names[rel];
+            let slot_stride = self.expert_cache.slot_stride();
+            let miss_sync_len = (en.gate_bytes + en.up_bytes + en.down_bytes + 128).min(slot_stride);
+
+            let plan = self.expert_cache.plan_decode_layer(
+                &model.weights,
+                l,
+                en,
+                &route.top_idx[..top_k],
+                &route.top_w[..top_k],
+            )?;
+
+            if self.lookahead_enabled && have_lookahead_hidden && rel + 1 < n_moe {
+                moe_data.lookahead_routers[rel + 1].predict_batch(
+                    &self.lookahead_hidden,
+                    1,
+                    top_k,
+                    top_k.min(self.prefetch_top),
+                    &mut self.lookahead_eids,
+                    &mut self.lookahead_scratch,
+                );
+                let _ = self.expert_cache.hint_next_layer_experts(
+                    &model.weights,
+                    l + 1,
+                    &moe_data.expert_names[rel + 1],
+                    &self.lookahead_eids,
+                );
+            }
+
+            let can_fuse_next = rel + 1 < n_moe;
+            let want_next_lookahead = can_fuse_next && self.lookahead_enabled && (rel + 2 < n_moe);
+            let make_base_step = |k_len: usize, items: &[(u32, f32, u8)], with_next: bool| {
+                let mut s = Qwen4MoeStepDesc {
+                    top_k: k_len as u32,
+                    hs: hs as u32,
+                    hc: 1,
+                    inter: moe.expert_intermediate as u32,
+                    gate_bytes: en.gate_bytes as u32,
+                    up_bytes: en.up_bytes as u32,
+                    gate_is_q4k: en.exp_fmt,
+                    up_is_q4k: en.exp_fmt,
+                    down_is_q4k: en.down_fmt,
+                    has_next_layer: 0,
+                    return_h_streams: 0,
+                    exps_had_log2: 0,
+                    total_top_k: top_k as u32,
+                    exp_dsp_va: [0; 16],
+                    top_w: [0.0; 16],
+                    exp_slot: [0; 16],
+                    next_layer: Qwen4LayerDesc::default(),
+                };
+                for (i, &(va, w, slot_k)) in items.iter().enumerate() {
+                    s.exp_dsp_va[i] = va;
+                    s.top_w[i] = w;
+                    s.exp_slot[i] = slot_k;
+                }
+                if with_next {
+                    if can_fuse_next {
+                        s.has_next_layer = 1;
+                        s.next_layer = moe_data.layer_descs[rel + 1];
+                        s.next_layer.pos = pos as u32;
+                        s.next_layer.state_dsp_va = state_dsp_va as u32;
+                        if want_next_lookahead {
+                            s.return_h_streams = 2;
+                        }
+                    } else {
+                        s.return_h_streams = 1;
+                    }
+                }
+                s
+            };
+
+            if plan.miss_exec.is_empty() {
+                let step = make_base_step(plan.hits.len(), &plan.hits, true);
+                self.invoke_moe_step(
+                    model, 9, &step, aux_buf, h, &[], &[], miss_sync_len, &mut next_route, &mut stats,
+                )?;
+            } else if plan.miss_jobs.is_empty() {
+                let mut all_exec = Vec::with_capacity(plan.hits.len() + plan.miss_exec.len());
+                all_exec.extend_from_slice(&plan.hits);
+                all_exec.extend_from_slice(&plan.miss_exec);
+                let step = make_base_step(all_exec.len(), &all_exec, true);
+                self.invoke_moe_step(
+                    model, 9, &step, aux_buf, h, &plan.miss_ptrs, &plan.miss_vas, miss_sync_len, &mut next_route, &mut stats,
+                )?;
+            } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
+                run_miss_jobs(&plan.miss_jobs, en, slot_stride);
+                let mut all_exec = Vec::with_capacity(plan.hits.len() + plan.miss_exec.len());
+                all_exec.extend_from_slice(&plan.hits);
+                all_exec.extend_from_slice(&plan.miss_exec);
+                let step = make_base_step(all_exec.len(), &all_exec, true);
+                self.invoke_moe_step(
+                    model, 9, &step, aux_buf, h, &plan.miss_ptrs, &plan.miss_vas, miss_sync_len, &mut next_route, &mut stats,
+                )?;
+            } else {
+                let hit_step = make_base_step(plan.hits.len(), &plan.hits, false);
+                if let Some(link) = self.step_link.as_mut() {
+                    let aux_arr: &[f32; 128] = aux_buf[..128]
+                        .try_into()
+                        .map_err(|_| "aux_buf shorter than 128 floats")?;
+                    link.post(14, hit_step.as_bytes(), aux_arr, &[], 0)?;
+                    std::thread::scope(|s| run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride));
+                    let mut hit_stats = [0u64; 4];
+                    link.wait(&mut hit_stats, None, &mut [])?;
+                } else {
+                    let rpc_res: Result<(), String> = std::thread::scope(|s| {
+                        let rpc_handle = s.spawn(|| {
+                            let mut hit_stats = [0u64; 4];
+                            let mut hit_args = [
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: (&hit_step as *const Qwen4MoeStepDesc) as *mut c_void,
+                                        n_len: std::mem::size_of::<Qwen4MoeStepDesc>(),
+                                    },
+                                },
+                                RemoteArg {
+                                    buf: RemoteBuf {
+                                        pv: hit_stats.as_mut_ptr().cast(),
+                                        n_len: std::mem::size_of_val(&hit_stats),
+                                    },
+                                },
+                            ];
+                            model.rpc.invoke(model.dsp_handle, 14, 1, 1, &mut hit_args)
+                        });
+                        run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride);
+                        rpc_handle
+                            .join()
+                            .map_err(|_| "Method 14 worker thread panicked".to_string())?
+                    });
+                    rpc_res?;
+                }
+
+                let miss_step = make_base_step(plan.miss_exec.len(), &plan.miss_exec, true);
+                self.invoke_moe_step(
+                    model, 15, &miss_step, aux_buf, h, &plan.miss_ptrs, &plan.miss_vas, miss_sync_len, &mut next_route, &mut stats,
+                )?;
+            }
+
+            if can_fuse_next {
+                route = next_route;
+                trunk_already_run = true;
+                have_lookahead_hidden = want_next_lookahead;
+            } else {
+                trunk_already_run = false;
+                have_lookahead_hidden = false;
+            }
+        }
+        Ok(())
+    }
+
+    fn invoke_prefill_moe_chunk(
+        model: &Qwen35HexagonModel,
+        desc: &Qwen4PrefillDesc,
+        groups: &[Qwen4ExpGroup],
+        miss_ptrs: &[usize],
+        miss_sync_len: usize,
+        h_out: Option<&mut [f32]>,
+        next_routes: Option<&mut [Qwen4RouteOut]>,
+        next_la_out: Option<&mut [f32]>,
+    ) -> Result<(), String> {
+        let mut dummy_grp = Qwen4ExpGroup::default();
+        let mut dummy_h = [0.0f32; 1];
+        let mut stats = [0u64; 4];
+
+        let mut args: Vec<RemoteArg> = Vec::with_capacity(5 + miss_ptrs.len());
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: (desc as *const Qwen4PrefillDesc) as *mut c_void,
+                n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+            },
+        });
+        if groups.is_empty() {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&mut dummy_grp as *mut Qwen4ExpGroup).cast(),
+                    n_len: std::mem::size_of::<Qwen4ExpGroup>(),
+                },
+            });
+        } else {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: groups.as_ptr() as *mut c_void,
+                    n_len: std::mem::size_of_val(groups),
+                },
+            });
+        }
+        for &mp in miss_ptrs {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: mp as *mut c_void,
+                    n_len: miss_sync_len,
+                },
+            });
+        }
+        let n_in = args.len() as u32;
+
+        if let Some(ro) = next_routes {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: ro.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(ro),
+                },
+            });
+        } else if let Some(ho) = h_out {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: ho.as_mut_ptr().cast(),
+                    n_len: ho.len() * 4,
+                },
+            });
+        } else {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: dummy_h.as_mut_ptr().cast(),
+                    n_len: 4,
+                },
+            });
+        }
+        args.push(RemoteArg {
+            buf: RemoteBuf {
+                pv: stats.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(&stats),
+            },
+        });
+        let mut n_out = 2u32;
+        if let Some(la) = next_la_out {
+            args.push(RemoteArg {
+                buf: RemoteBuf {
+                    pv: la.as_mut_ptr().cast(),
+                    n_len: la.len() * 4,
+                },
+            });
+            n_out = 3u32;
+        }
+        model.rpc.invoke(model.dsp_handle, 16, n_in, n_out, &mut args)
+    }
+
+    fn run_batch(
+        &mut self,
+        model: &Qwen35HexagonModel,
+        moe_data: &Qwen35MoeModelData,
+        pos0: usize,
+        batch: usize,
+        state_dsp_va: u64,
+        aux_batch: &[f32],
+        h_buf: &mut [f32],
+        need_final_h: bool,
+    ) -> Result<(), String> {
+        let cfg = &model.cfg;
+        let moe = &moe_data.moe_cfg;
+        let hs = cfg.hidden_size;
+        let top_k = moe.top_k;
+        let first_moe = moe.first_moe_layer;
+        let n_moe = cfg.num_hidden_layers - first_moe;
+
+        let mut routes = vec![Qwen4RouteOut::default(); batch];
+        let mut trunk_stats = [0u64; 4];
+        let mut trunk_already_run = false;
+        let mut have_la_mixed = false;
+
+        for rel in 0..n_moe {
+            let l = first_moe + rel;
+            if !trunk_already_run {
+                let mut ldesc = moe_data.layer_descs[rel];
+                ldesc.pos = pos0 as u32;
+                ldesc.state_dsp_va = state_dsp_va as u32;
+
+                let want_la = self.lookahead_enabled && (rel + 1 < n_moe);
+                if want_la && self.lookahead_mixed_b.len() < batch * hs {
+                    self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
+                }
+                let trunk_flags = 1u32 | if want_la { 2u32 } else { 0u32 };
+                let trunk_desc = Qwen4PrefillDesc {
+                    op_code: 0,
+                    batch: batch as u32,
+                    flags: trunk_flags,
+                    hs: hs as u32,
+                    hc: 1,
+                    inter: moe.expert_intermediate as u32,
+                    gate_bytes: 0,
+                    up_bytes: 0,
+                    n_groups: 0,
+                    snap_dsp_va: 0,
+                    snap_step_stride: 0,
+                    snap_conv_off: 0,
+                    snap_s_off: 0,
+                    exps_had_log2: 0,
+                    top_k: top_k as u32,
+                    layer: ldesc,
+                };
+                if want_la {
+                    let mut args = [
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: aux_batch.as_ptr() as *mut c_void,
+                                n_len: batch * 128 * 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: h_buf.as_ptr() as *mut c_void,
+                                n_len: batch * hs * 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: routes.as_mut_ptr().cast(),
+                                n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: trunk_stats.as_mut_ptr().cast(),
+                                n_len: std::mem::size_of_val(&trunk_stats),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: self.lookahead_mixed_b.as_mut_ptr().cast(),
+                                n_len: batch * hs * 4,
+                            },
+                        },
+                    ];
+                    model.rpc.invoke(model.dsp_handle, 16, 3, 3, &mut args)?;
+                } else {
+                    let mut args = [
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: (&trunk_desc as *const Qwen4PrefillDesc) as *mut c_void,
+                                n_len: std::mem::size_of::<Qwen4PrefillDesc>(),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: aux_batch.as_ptr() as *mut c_void,
+                                n_len: batch * 128 * 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: h_buf.as_ptr() as *mut c_void,
+                                n_len: batch * hs * 4,
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: routes.as_mut_ptr().cast(),
+                                n_len: batch * std::mem::size_of::<Qwen4RouteOut>(),
+                            },
+                        },
+                        RemoteArg {
+                            buf: RemoteBuf {
+                                pv: trunk_stats.as_mut_ptr().cast(),
+                                n_len: std::mem::size_of_val(&trunk_stats),
+                            },
+                        },
+                    ];
+                    model.rpc.invoke(model.dsp_handle, 16, 3, 2, &mut args)?;
+                }
+                have_la_mixed = want_la;
+            }
+
+            let en = &moe_data.expert_names[rel];
+            let slot_stride = self.expert_cache.slot_stride();
+            let miss_sync_len = (en.gate_bytes + en.up_bytes + en.down_bytes + 128).min(slot_stride);
+            let plan = self.expert_cache.plan_grouped_batch(
+                &model.weights,
+                l,
+                en,
+                &routes[..batch],
+                top_k,
+            )?;
+
+            if self.lookahead_enabled && have_la_mixed && rel + 1 < n_moe {
+                let max_cand = MAX_BATCH_LOOKAHEAD_EXPERTS
+                    .min(batch * top_k)
+                    .min(moe.num_experts);
+                moe_data.lookahead_routers[rel + 1].predict_batch(
+                    &self.lookahead_mixed_b[..batch * hs],
+                    batch,
+                    top_k,
+                    max_cand,
+                    &mut self.lookahead_eids,
+                    &mut self.lookahead_scratch,
+                );
+                let _ = self.expert_cache.hint_next_layer_experts(
+                    &model.weights,
+                    l + 1,
+                    &moe_data.expert_names[rel + 1],
+                    &self.lookahead_eids,
+                );
+            }
+
+            let can_fuse_next = rel + 1 < n_moe;
+            let want_next_la = can_fuse_next && self.lookahead_enabled && (rel + 2 < n_moe);
+            if want_next_la && self.lookahead_mixed_b.len() < batch * hs {
+                self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
+            }
+            let fmt_flags = (if en.exp_fmt == EXP_FMT_Q3_STRIPE {
+                Q4P_FLAG_EXP_Q3_STRIPE
+            } else {
+                Q4P_FLAG_EXP_Q4_STRIPE
+            }) | if en.down_fmt != en.exp_fmt && en.down_fmt == EXP_FMT_Q4_STRIPE {
+                Q4P_FLAG_EXP_DN_Q4_STRIPE
+            } else {
+                0
+            };
+
+            let make_moe_desc = |n_groups: usize, extra_flags: u32, fuse_next: bool| {
+                let mut desc = Qwen4PrefillDesc {
+                    op_code: 1,
+                    batch: batch as u32,
+                    flags: fmt_flags | extra_flags,
+                    hs: hs as u32,
+                    hc: 1,
+                    inter: moe.expert_intermediate as u32,
+                    gate_bytes: en.gate_bytes as u32,
+                    up_bytes: en.up_bytes as u32,
+                    n_groups: n_groups as u32,
+                    snap_dsp_va: 0,
+                    snap_step_stride: 0,
+                    snap_conv_off: 0,
+                    snap_s_off: 0,
+                    exps_had_log2: 0,
+                    top_k: top_k as u32,
+                    layer: Qwen4LayerDesc::default(),
+                };
+                if fuse_next {
+                    desc.flags |= 16u32 | if want_next_la { 32u32 } else { 0u32 };
+                    let mut nldesc = moe_data.layer_descs[rel + 1];
+                    nldesc.pos = pos0 as u32;
+                    nldesc.state_dsp_va = state_dsp_va as u32;
+                    desc.layer = nldesc;
+                }
+                desc
+            };
+
+            let n_miss_uniq = plan.miss_groups.len();
+            let mut miss_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            let mut ms = 0usize;
+            while ms < n_miss_uniq {
+                let me = (ms + Q4_PREFILL_MISS_CHUNK).min(n_miss_uniq);
+                miss_ranges.push(ms..me);
+                ms = me;
+            }
+
+            if miss_ranges.is_empty() {
+                let flags = 1u32 | 2u32 | if !can_fuse_next && need_final_h { 4u32 } else { 0u32 };
+                let desc = make_moe_desc(plan.hit_groups.len(), flags, can_fuse_next);
+                let h_out_opt = (!can_fuse_next && need_final_h).then_some(&mut h_buf[..batch * hs]);
+                let next_ro_opt = can_fuse_next.then_some(&mut routes[..batch]);
+                let next_la_opt =
+                    want_next_la.then_some(&mut self.lookahead_mixed_b[..batch * hs]);
+                Self::invoke_prefill_moe_chunk(
+                    model,
+                    &desc,
+                    &plan.hit_groups,
+                    &[],
+                    miss_sync_len,
+                    h_out_opt,
+                    next_ro_opt,
+                    next_la_opt,
+                )?;
+            } else {
+                let first_miss_range = miss_ranges[0].clone();
+                let did_prequant = if !plan.hit_groups.is_empty() {
+                    let hit_desc = make_moe_desc(plan.hit_groups.len(), 1u32, false);
+                    let rpc_res: Result<(), String> = std::thread::scope(|s| {
+                        let rpc_handle = s.spawn(|| {
+                            Self::invoke_prefill_moe_chunk(
+                                model,
+                                &hit_desc,
+                                &plan.hit_groups,
+                                &[],
+                                miss_sync_len,
+                                None,
+                                None,
+                                None,
+                            )
+                        });
+                        run_miss_jobs_opt_in_scope(
+                            s,
+                            &plan.miss_jobs[first_miss_range],
+                            en,
+                            slot_stride,
+                        );
+                        rpc_handle
+                            .join()
+                            .map_err(|_| "Method 16 hit thread panicked".to_string())?
+                    });
+                    rpc_res?;
+                    true
+                } else {
+                    run_miss_jobs_opt(&plan.miss_jobs[first_miss_range], en, slot_stride);
+                    false
+                };
+
+                for ci in 0..miss_ranges.len() {
+                    let r_cur = miss_ranges[ci].clone();
+                    let is_last = ci + 1 == miss_ranges.len();
+                    let fuse_this = is_last && can_fuse_next;
+                    let flags = (if ci == 0 && !did_prequant { 1u32 } else { 0u32 })
+                        | if is_last {
+                            2u32 | if !fuse_this && need_final_h { 4u32 } else { 0u32 }
+                        } else {
+                            0u32
+                        };
+                    let desc = make_moe_desc(r_cur.len(), flags, fuse_this);
+
+                    if !is_last {
+                        let r_next = miss_ranges[ci + 1].clone();
+                        let rpc_res: Result<(), String> = std::thread::scope(|s| {
+                            let rpc_handle = s.spawn(|| {
+                                Self::invoke_prefill_moe_chunk(
+                                    model,
+                                    &desc,
+                                    &plan.miss_groups[r_cur.clone()],
+                                    &plan.miss_ptrs[r_cur.clone()],
+                                    miss_sync_len,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            });
+                            run_miss_jobs_opt_in_scope(
+                                s,
+                                &plan.miss_jobs[r_next],
+                                en,
+                                slot_stride,
+                            );
+                            rpc_handle
+                                .join()
+                                .map_err(|_| "Method 16 miss thread panicked".to_string())?
+                        });
+                        rpc_res?;
+                    } else {
+                        let h_out_opt =
+                            (!fuse_this && need_final_h).then_some(&mut h_buf[..batch * hs]);
+                        let next_ro_opt = fuse_this.then_some(&mut routes[..batch]);
+                        let next_la_opt = (fuse_this && want_next_la)
+                            .then_some(&mut self.lookahead_mixed_b[..batch * hs]);
+                        Self::invoke_prefill_moe_chunk(
+                            model,
+                            &desc,
+                            &plan.miss_groups[r_cur.clone()],
+                            &plan.miss_ptrs[r_cur],
+                            miss_sync_len,
+                            h_out_opt,
+                            next_ro_opt,
+                            next_la_opt,
+                        )?;
+                    }
+                }
+            }
+
+            if can_fuse_next {
+                trunk_already_run = true;
+                have_la_mixed = want_next_la;
+            } else {
+                trunk_already_run = false;
+                have_la_mixed = false;
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct Qwen35HexagonSession {
     pub model: Arc<Qwen35HexagonModel>,
     pub max_ctx: usize,
@@ -1790,6 +3330,7 @@ pub struct Qwen35HexagonSession {
     snap_ptr: *mut u8,
     snap_size: usize,
     snap_dsp_va: u64,
+    moe: Option<Qwen35MoeSessionState>,
     verify_pending_batch: usize,
     cpu_pool: CpuPool,
     h: Vec<f32>,
@@ -1883,6 +3424,21 @@ impl Qwen35HexagonSession {
         };
         let hs = cfg.hidden_size;
 
+        let moe = if let Some(ref moe_data) = model.moe {
+            match Qwen35MoeSessionState::new(&model, moe_data) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    if state_dsp_va != 0 {
+                        model.rpc.unmap_static(state_dsp_va, state_size);
+                    }
+                    model.rpc.free_rpcmem(state_ptr);
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
         Ok(Self {
             max_ctx: effective_ctx,
@@ -1894,6 +3450,7 @@ impl Qwen35HexagonSession {
             snap_ptr: std::ptr::null_mut(),
             snap_size: 0,
             snap_dsp_va: 0,
+            moe,
             verify_pending_batch: 0,
             cpu_pool: CpuPool::new(n_thr),
             h: vec![0.0f32; hs],
@@ -1925,6 +3482,9 @@ impl Qwen35HexagonSession {
     }
 
     pub fn reset(&mut self) {
+        if let Some(ref mut moe) = self.moe {
+            moe.expert_cache.drain_prefetches();
+        }
         self.pos = 0;
         self.rope_delta = 0;
         self.verify_pending_batch = 0;
@@ -1982,6 +3542,11 @@ impl Qwen35HexagonSession {
             && self.pos + batch_len <= self.max_ctx
             && self.state_dsp_va != 0
             && self.model.restore_entries.len() <= MAX_RESTORE_ENTRIES
+            && self
+                .moe
+                .as_ref()
+                .map(|m| batch_len <= m.max_prefill_batch)
+                .unwrap_or(true)
     }
 
     #[inline]
@@ -1991,7 +3556,8 @@ impl Qwen35HexagonSession {
 
     #[inline]
     fn can_dsp_onecall(&self) -> bool {
-        self.hex_onecall
+        self.moe.is_none()
+            && self.hex_onecall
             && self.can_dsp_lm_top2()
             && self.state_dsp_va != 0
             && self.model.meta_dsp_va != 0
@@ -2298,6 +3864,18 @@ impl Qwen35HexagonSession {
             }
             self.verify_h_in[..b * hs].copy_from_slice(&self.verify_h_out[..b * hs]);
         }
+        if let (Some(moe_data), Some(moe_sess)) = (model.moe.as_ref(), self.moe.as_mut()) {
+            moe_sess.run_batch(
+                &model,
+                moe_data,
+                pos0,
+                b,
+                self.state_dsp_va,
+                &self.verify_aux[..b * 128],
+                &mut self.verify_h_in[..b * hs],
+                true,
+            )?;
+        }
         let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
         let t_lm0 = prof.then(std::time::Instant::now);
@@ -2555,11 +4133,14 @@ impl Qwen35HexagonSession {
         }
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
-        let prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
+        let mut prefill_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(32usize)
             .clamp(1, 32);
+        if let Some(ref moe_sess) = self.moe {
+            prefill_b = prefill_b.min(moe_sess.max_prefill_batch).max(1);
+        }
 
         let mut h_in_b = vec![0.0f32; prefill_b * hs];
         let mut h_out_b = vec![0.0f32; prefill_b * hs];
@@ -2643,6 +4224,19 @@ impl Qwen35HexagonSession {
                 ];
                 model.rpc.invoke(model.dsp_handle, 12, 4, 3, &mut args)?;
                 h_in_b[..b * hs].copy_from_slice(&h_out_b[..b * hs]);
+            }
+            if let (Some(moe_data), Some(moe_sess)) = (model.moe.as_ref(), self.moe.as_mut()) {
+                let need_h_out = is_final || (keep_count > 0 && offset + b > keep_start);
+                moe_sess.run_batch(
+                    &model,
+                    moe_data,
+                    pos0,
+                    b,
+                    self.state_dsp_va,
+                    &aux_b[..b * 128],
+                    &mut h_in_b[..b * hs],
+                    need_h_out,
+                )?;
             }
 
             if keep_count > 0 && offset + b > keep_start {
@@ -2828,6 +4422,16 @@ impl Qwen35HexagonSession {
                 sub_ticks[2] += stats[6];
             }
             self.h.copy_from_slice(&self.h_out);
+        }
+        if let (Some(moe_data), Some(moe_sess)) = (model.moe.as_ref(), self.moe.as_mut()) {
+            moe_sess.run_single(
+                &model,
+                moe_data,
+                pos,
+                self.state_dsp_va,
+                &self.aux_buf,
+                &mut self.h,
+            )?;
         }
         let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
@@ -3096,6 +4700,10 @@ impl Drop for Qwen35HexagonSession {
         if self.profile && self.prof_steps > 0 {
             eprintln!("[dense-prof] logits hash {:016x}", self.logits_hash);
         }
+        if let Some(ref mut moe) = self.moe {
+            moe.shutdown(&self.model.rpc);
+        }
+        self.moe.take();
         if self.snap_dsp_va != 0 {
             self.model.rpc.unmap_static(self.snap_dsp_va, self.snap_size);
         }
@@ -3106,5 +4714,104 @@ impl Drop for Qwen35HexagonSession {
             self.model.rpc.unmap_static(self.state_dsp_va, self.state_size);
         }
         self.model.rpc.free_rpcmem(self.state_ptr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bias_router_i8_respects_sigmoid_bias_and_batch_voting() {
+        let hs = 4usize;
+        let num_experts = 8usize;
+        let mut router = vec![0.0f32; num_experts * hs];
+        for e in 0..4 {
+            router[e * hs + e] = 1.5;
+        }
+        // Expert 7 has zero weights (sigmoid(0)=0.5) but large positive bias (+0.6 -> score 1.1),
+        // so bias MUST lift expert 7 into #1 ahead of any unweighted expert!
+        let mut bias = vec![0.0f32; num_experts];
+        bias[7] = 0.6;
+        let r8 = BiasRouterI8::new(&router, Some(&bias), num_experts);
+
+        let h1 = [1.0f32, 0.2, 0.0, 0.0];
+        let mut out = Vec::new();
+        let mut scratch = Vec::new();
+        r8.predict_batch(&h1, 1, 2, 2, &mut out, &mut scratch);
+        assert_eq!(out, vec![7, 0]);
+
+        // Batch voting across 3 tokens: expert 7 wins all 3, expert 1 wins 2, expert 2 wins 1
+        let h3 = [
+            0.0f32, 1.0, 0.0, 0.0, // top-2: 7, 1
+            0.0f32, 1.0, 0.0, 0.0, // top-2: 7, 1
+            0.0f32, 0.0, 1.0, 0.0, // top-2: 7, 2
+        ];
+        r8.predict_batch(&h3, 3, 2, 3, &mut out, &mut scratch);
+        assert_eq!(out, vec![7, 1, 2]);
+    }
+
+    #[test]
+    fn q35_moe_l2_and_cache_batch_sizing_minicpm5_and_lfm25() {
+        let minicpm = Qwen35Config {
+            vocab_size: 130_560,
+            hidden_size: 2048,
+            intermediate_size: 8192,
+            num_hidden_layers: 28,
+            full_attention_interval: 1,
+            num_attention_heads: 32,
+            num_key_value_heads: 2,
+            head_dim: 128,
+            rotary_dim: 128,
+            mrope_sections: [0, 0, 0],
+            rope_theta: 5_000_000.0,
+            rms_norm_eps: 1e-6,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: false,
+            eos_token_ids: vec![2],
+            qk_norm: false,
+            gated_attention: true,
+            attention_scale: 1.0 / 128.0f32.sqrt(),
+            moe: Some(MoeFfnConfig {
+                num_experts: 160,
+                top_k: 16,
+                expert_intermediate: 512,
+                shared_intermediate: 512,
+                first_moe_layer: 1,
+                routed_scaling: 3.66,
+                norm_eps: 1e-20,
+            }),
+        };
+        let m = minicpm.moe.as_ref().unwrap();
+        assert!(q35_moe_batch_fits_l2(&minicpm, m, 32));
+        // With ~950 cache slots (~1.62 GiB VA), full B=32 prefill fits comfortably (160 + 16 <= 950).
+        assert_eq!(compute_q35_moe_max_prefill_batch(&minicpm, m, 950, 32), 32);
+        // Tight cache (80 slots): B=4 needs <= 64 + 16 = 80 slots -> caps cleanly at B=4!
+        assert_eq!(compute_q35_moe_max_prefill_batch(&minicpm, m, 80, 32), 4);
+
+        let lfm = Qwen35Config {
+            num_attention_heads: 32,
+            num_key_value_heads: 8,
+            head_dim: 64,
+            rotary_dim: 64,
+            gated_attention: false,
+            moe: Some(MoeFfnConfig {
+                num_experts: 32,
+                top_k: 4,
+                expert_intermediate: 1792,
+                shared_intermediate: 0,
+                first_moe_layer: 0,
+                routed_scaling: 1.0,
+                norm_eps: 1e-20,
+            }),
+            ..minicpm
+        };
+        let lm = lfm.moe.as_ref().unwrap();
+        assert!(q35_moe_batch_fits_l2(&lfm, lm, 32));
+        assert_eq!(compute_q35_moe_max_prefill_batch(&lfm, lm, 64, 32), 32);
     }
 }
