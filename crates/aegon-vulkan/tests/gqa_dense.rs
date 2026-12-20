@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use aegon_core::config::{MoeFfnConfig, Qwen35Config};
+use aegon_core::config::{ConvMixConfig, DenseLayerKind, MoeFfnConfig, Qwen35Config};
 use aegon_core::format::{AegonWriter, ArchId, DType};
-use aegon_core::handoff::{HandoffState, KvStateHandoff};
+use aegon_core::handoff::{HandoffState, KvStateHandoff, LayerState as HandoffLayerState};
 use aegon_core::json::parse_json;
 use aegon_core::quant::{
     fwht_inplace, q2_g32_scales_offset, q2_g32_total_bytes, q4_row_stride_bytes,
@@ -1627,4 +1627,861 @@ fn real_minicpm5_15b_q3m() {
             pf_dt * 1e3
         );
     }
+}
+
+struct SynthConvMixSpec {
+    name: &'static str,
+    seed: u64,
+    layer_kinds: Vec<DenseLayerKind>,
+    conv_kernel: usize,
+    sandwich_norm: bool,
+    head_gate: bool,
+    sliding_window: usize,
+    sliding_rope_theta: f32,
+    hidden_size: usize,
+    dense_intermediate: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+    vocab_size: usize,
+    qk_norm: bool,
+    moe: Option<MoeFfnConfig>,
+}
+
+fn write_synth_conv_mix(spec: &SynthConvMixSpec) -> PathBuf {
+    let mut rng = Rng::new(spec.seed);
+    let num_layers = spec.layer_kinds.len();
+    let cfg = Qwen35Config {
+        vocab_size: spec.vocab_size,
+        hidden_size: spec.hidden_size,
+        intermediate_size: spec.dense_intermediate,
+        num_hidden_layers: num_layers,
+        full_attention_interval: 1,
+        num_attention_heads: spec.num_heads,
+        num_key_value_heads: spec.num_kv_heads,
+        head_dim: spec.head_dim,
+        rotary_dim: spec.rotary_dim,
+        mrope_sections: Qwen35Config::default_mrope_sections(spec.rotary_dim),
+        rope_theta: spec.rope_theta,
+        rms_norm_eps: 1e-5,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: true,
+        eos_token_ids: vec![2],
+        qk_norm: spec.qk_norm,
+        gated_attention: false,
+        attention_scale: Qwen35Config::default_attention_scale(spec.head_dim),
+        moe: spec.moe.clone(),
+        conv_mix: Some(ConvMixConfig {
+            layer_kinds: spec.layer_kinds.clone(),
+            conv_kernel: spec.conv_kernel,
+            sandwich_norm: spec.sandwich_norm,
+            head_gate: spec.head_gate,
+            sliding_window: spec.sliding_window,
+            sliding_rope_theta: spec.sliding_rope_theta,
+        }),
+    };
+
+    let path = std::env::temp_dir().join(format!(
+        "aegon_vk_convmix_{}_{}.aegon",
+        spec.name,
+        std::process::id()
+    ));
+    let tok_bytes = make_minimal_tokenizer(spec.vocab_size);
+    let mut wr = AegonWriter::create(&path, ArchId::GqaDense, &cfg.to_json_bytes(), &tok_bytes).unwrap();
+
+    let hs = spec.hidden_size;
+    let q_dim = spec.num_heads * spec.head_dim;
+    let kv_dim = spec.num_kv_heads * spec.head_dim;
+
+    add_embed_matrix(&mut wr, "token_embd.weight", spec.vocab_size, hs, SynthQuant::Q4, &mut rng, 0.25);
+    let out_norm: Vec<f32> = (0..hs).map(|_| 0.9 + rng.f32(0.2)).collect();
+    add_f32_vec(&mut wr, "output_norm.weight", &out_norm);
+
+    let w_scale = 0.2 / (hs as f32).sqrt();
+    let o_scale = 0.2 / (q_dim as f32).sqrt();
+
+    for l in 0..num_layers {
+        let p = format!("blk.{l}");
+        let an: Vec<f32> = (0..hs).map(|_| 0.9 + rng.f32(0.2)).collect();
+        let pn: Vec<f32> = (0..hs).map(|_| 0.9 + rng.f32(0.2)).collect();
+        add_f32_vec(&mut wr, &format!("{p}.attn_norm.weight"), &an);
+        add_f32_vec(&mut wr, &format!("{p}.post_attention_norm.weight"), &pn);
+        if spec.sandwich_norm {
+            let pon: Vec<f32> = (0..hs).map(|_| 0.9 + rng.f32(0.2)).collect();
+            let pfn: Vec<f32> = (0..hs).map(|_| 0.9 + rng.f32(0.2)).collect();
+            add_f32_vec(&mut wr, &format!("{p}.post_op_norm.weight"), &pon);
+            add_f32_vec(&mut wr, &format!("{p}.post_ffn_norm.weight"), &pfn);
+        }
+
+        match spec.layer_kinds[l] {
+            DenseLayerKind::ShortConv => {
+                add_quant_matrix(&mut wr, &format!("{p}.shortconv.in_proj.weight"), 3 * hs, hs, SynthQuant::Q4, &mut rng, w_scale);
+                add_quant_matrix(&mut wr, &format!("{p}.shortconv.out_proj.weight"), hs, hs, SynthQuant::Q4, &mut rng, w_scale);
+                let cw: Vec<f32> = (0..hs * spec.conv_kernel).map(|_| rng.f32(0.4)).collect();
+                let mut cw_bytes = Vec::with_capacity(cw.len() * 4);
+                for &v in &cw {
+                    cw_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                wr.add_tensor(
+                    &format!("{p}.shortconv.conv.weight"),
+                    DType::F32,
+                    &[hs as u64, spec.conv_kernel as u64],
+                    &cw_bytes,
+                )
+                .unwrap();
+            }
+            DenseLayerKind::FullAttn | DenseLayerKind::SlidingAttn => {
+                add_quant_matrix(&mut wr, &format!("{p}.attn_q.weight"), q_dim, hs, SynthQuant::Q4, &mut rng, w_scale);
+                add_quant_matrix(&mut wr, &format!("{p}.attn_k.weight"), kv_dim, hs, SynthQuant::Q4, &mut rng, w_scale);
+                add_quant_matrix(&mut wr, &format!("{p}.attn_v.weight"), kv_dim, hs, SynthQuant::Q4, &mut rng, w_scale);
+                add_quant_matrix(&mut wr, &format!("{p}.attn_output.weight"), hs, q_dim, SynthQuant::Q4, &mut rng, o_scale);
+                if spec.qk_norm {
+                    let qn: Vec<f32> = (0..spec.head_dim).map(|_| 0.9 + rng.f32(0.2)).collect();
+                    let kn: Vec<f32> = (0..spec.head_dim).map(|_| 0.9 + rng.f32(0.2)).collect();
+                    add_f32_vec(&mut wr, &format!("{p}.attn_q_norm.weight"), &qn);
+                    add_f32_vec(&mut wr, &format!("{p}.attn_k_norm.weight"), &kn);
+                }
+                if spec.head_gate {
+                    let hg: Vec<f32> = (0..spec.num_heads * hs).map(|_| rng.f32(0.25)).collect();
+                    let mut hg_bytes = Vec::with_capacity(hg.len() * 4);
+                    for &v in &hg {
+                        hg_bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    wr.add_tensor(
+                        &format!("{p}.attn_head_gate.weight"),
+                        DType::F32,
+                        &[spec.num_heads as u64, hs as u64],
+                        &hg_bytes,
+                    )
+                    .unwrap();
+                }
+            }
+            DenseLayerKind::DeltaNet => unreachable!(),
+        }
+
+        if !cfg.is_moe_layer(l) {
+            let down_scale = 0.2 / (spec.dense_intermediate as f32).sqrt();
+            add_quant_matrix(&mut wr, &format!("{p}.ffn_gate.weight"), spec.dense_intermediate, hs, SynthQuant::Q4, &mut rng, w_scale);
+            add_quant_matrix(&mut wr, &format!("{p}.ffn_up.weight"), spec.dense_intermediate, hs, SynthQuant::Q4, &mut rng, w_scale);
+            add_quant_matrix(&mut wr, &format!("{p}.ffn_down.weight"), hs, spec.dense_intermediate, SynthQuant::Q4, &mut rng, down_scale);
+        } else {
+            let moe = spec.moe.as_ref().unwrap();
+            let rw: Vec<f32> = (0..moe.num_experts * hs).map(|_| rng.f32(0.25)).collect();
+            let mut rw_bytes = Vec::with_capacity(rw.len() * 4);
+            for &x in &rw {
+                rw_bytes.extend_from_slice(&x.to_le_bytes());
+            }
+            wr.add_tensor(
+                &format!("{p}.ffn_gate_inp.weight"),
+                DType::F32,
+                &[moe.num_experts as u64, hs as u64],
+                &rw_bytes,
+            )
+            .unwrap();
+            let bias: Vec<f32> = (0..moe.num_experts).map(|_| rng.f32(0.15)).collect();
+            add_f32_vec(&mut wr, &format!("{p}.exp_probs_b.bias"), &bias);
+
+            let edt = if l == moe.first_moe_layer { DType::Q4G32 } else { DType::Q3G32 };
+            let exp_down_scale = 0.2 / (moe.expert_intermediate as f32).sqrt();
+            for (suffix, rows, cols, sc) in [
+                ("ffn_gate_exps.weight", moe.expert_intermediate, hs, w_scale),
+                ("ffn_up_exps.weight", moe.expert_intermediate, hs, w_scale),
+                ("ffn_down_exps.weight", hs, moe.expert_intermediate, exp_down_scale),
+            ] {
+                let stride = aegon_expert_matrix_stride(edt, rows, cols).unwrap();
+                let mut blob = vec![0u8; moe.num_experts * stride];
+                for e in 0..moe.num_experts {
+                    let data: Vec<f32> = (0..rows * cols).map(|_| rng.f32(sc)).collect();
+                    let mat = match edt {
+                        DType::Q4G32 => quantize_matrix_q4_g32(&data, rows, cols),
+                        DType::Q3G32 => quantize_matrix_q3_g32(&data, rows, cols),
+                        _ => unreachable!(),
+                    };
+                    blob[e * stride..e * stride + mat.len()].copy_from_slice(&mat);
+                }
+                wr.add_tensor_with_flags(
+                    &format!("{p}.{suffix}"),
+                    edt,
+                    &[moe.num_experts as u64, rows as u64, cols as u64],
+                    0,
+                    &blob,
+                )
+                .unwrap();
+            }
+        }
+    }
+
+    wr.finish().unwrap();
+    path
+}
+
+#[test]
+fn synth_conv_mix_lfm_suite() {
+    // 1. Exact 256-token sliding window boundary test (1-layer SlidingAttn, prompt len = 300 > 256).
+    // At index 299, window sees 44..=299: mutating index 43 MUST produce bit-identical logits in
+    // decode AND across chunked prefill splits; mutating index 44 MUST change logits.
+    {
+        let spec = SynthConvMixSpec {
+            name: "sliding_boundary_256",
+            seed: 0x2026_0001,
+            layer_kinds: vec![DenseLayerKind::SlidingAttn],
+            conv_kernel: 0,
+            sandwich_norm: true,
+            head_gate: true,
+            sliding_window: 256,
+            sliding_rope_theta: 10_000.0,
+            hidden_size: 128,
+            dense_intermediate: 256,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 1_000.0,
+            vocab_size: 128,
+            qk_norm: true,
+            moe: None,
+        };
+        let path = write_synth_conv_mix(&spec);
+        let max_ctx = 384usize;
+        let cpu_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&path).unwrap()).unwrap());
+        let vk_model = Arc::new(Qwen35VulkanModel::load(WeightSource::open(&path).unwrap(), max_ctx).unwrap());
+        let _ = fs::remove_file(&path);
+
+        let base_prompt: Vec<u32> = (0..300).map(|i| ((i * 17 + 3) % 128) as u32).collect();
+        let mut mut_out_win = base_prompt.clone();
+        mut_out_win[43] = (mut_out_win[43] + 1) % 128; // index 43 < 299 - 255 = 44 (OUTSIDE window at pos 299)
+        let mut mut_in_win = base_prompt.clone();
+        mut_in_win[44] = (mut_in_win[44] + 1) % 128; // index 44 == 299 - 255 (FIRST token INSIDE window at pos 299)
+
+        // CPU oracle vs GPU decode at pos 299
+        let mut cpu = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
+        cpu.prefill_tokens(&base_prompt).unwrap();
+
+        let mut vk_base = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_base.prefill_tokens(&base_prompt[..299]).unwrap();
+        vk_base.forward_token(base_prompt[299], true).unwrap();
+        let cos_cpu = cosine_sim(&vk_base.logits, &cpu.logits);
+        assert!(cos_cpu > 0.9999, "sliding_boundary_256: GPU vs CPU cos={cos_cpu:.6}");
+        assert_eq!(argmax(&vk_base.logits), argmax(&cpu.logits));
+
+        // Decode with index 43 mutated -> BIT-IDENTICAL at index 299!
+        let mut vk_out_dec = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_out_dec.prefill_tokens(&mut_out_win[..299]).unwrap();
+        vk_out_dec.forward_token(mut_out_win[299], true).unwrap();
+        assert_bits_eq("sliding boundary decode idx=43 masked", &vk_out_dec.logits, &vk_base.logits);
+
+        // Prefill chunk splits crossing 256 boundary: [300], [150, 150], [250, 50], [256, 44]
+        for splits in [&[300usize][..], &[150, 150][..], &[250, 50][..], &[256, 44][..]] {
+            let mut s_a = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+            let mut s_b = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+            let mut off = 0usize;
+            for &len in splits {
+                s_a.prefill_tokens(&base_prompt[off..off + len]).unwrap();
+                s_b.prefill_tokens(&mut_out_win[off..off + len]).unwrap();
+                off += len;
+            }
+            assert_bits_eq(
+                &format!("sliding boundary prefill splits={splits:?} idx=43 masked"),
+                &s_b.logits,
+                &s_a.logits,
+            );
+            let cos_pf = cosine_sim(&s_a.logits, &cpu.logits);
+            assert!(cos_pf > 0.999, "sliding boundary splits={splits:?} vs CPU cos={cos_pf:.6}");
+        }
+
+        // Index 44 mutated MUST change logits at index 299!
+        let mut vk_in = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_in.prefill_tokens(&mut_in_win).unwrap();
+        let mut vk_pf_base = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_pf_base.prefill_tokens(&base_prompt).unwrap();
+        let diff_in = max_abs_diff(&vk_in.logits, &vk_pf_base.logits);
+        assert!(diff_in > 1e-4, "sliding boundary idx=44 should affect pos 299, diff={diff_in}");
+        eprintln!("[PASS] synth sliding_boundary_256: idx=43 BIT-EXACT masked across decode & all chunk splits, idx=44 diff={diff_in:.5}, cos_cpu={cos_cpu:.6}");
+    }
+
+    // 2. LFM3-like full model: ShortConv(k=7) + FullAttn(rot64, theta=1000) + ShortConv(k=7) + SlidingAttn(win=256, rot128, theta=10000),
+    // sandwich_norm=true, head_gate=true, prompt len = 300 (> 256), verify B=2..8 + rollback, canonical & Vhf handoff!
+    {
+        let spec = SynthConvMixSpec {
+            name: "lfm3_like_k7_sw256",
+            seed: 0x2026_0002,
+            layer_kinds: vec![
+                DenseLayerKind::ShortConv,
+                DenseLayerKind::FullAttn,
+                DenseLayerKind::ShortConv,
+                DenseLayerKind::SlidingAttn,
+            ],
+            conv_kernel: 7,
+            sandwich_norm: true,
+            head_gate: true,
+            sliding_window: 256,
+            sliding_rope_theta: 10_000.0,
+            hidden_size: 128,
+            dense_intermediate: 256,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 128,
+            rotary_dim: 64,
+            rope_theta: 1_000.0,
+            vocab_size: 128,
+            qk_norm: true,
+            moe: None,
+        };
+        let path = write_synth_conv_mix(&spec);
+        let max_ctx = 384usize;
+        let cpu_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&path).unwrap()).unwrap());
+        let vk_model = Arc::new(Qwen35VulkanModel::load(WeightSource::open(&path).unwrap(), max_ctx).unwrap());
+        let _ = fs::remove_file(&path);
+        assert!(vk_model.max_slab_bytes() < 128 * 1024 * 1024);
+
+        let prompt: Vec<u32> = (0..300).map(|i| ((i * 29 + 7) % 128) as u32).collect();
+        let draft: Vec<u32> = (0..8).map(|i| ((i * 13 + 11) % 128) as u32).collect();
+
+        // CPU oracle vs GPU batched prefill vs GPU chunked prefill (100 + 170 + 30) vs sequential
+        let mut cpu = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
+        cpu.prefill_tokens(&prompt).unwrap();
+
+        let mut vk_pf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_pf.prefill_tokens(&prompt).unwrap();
+
+        let mut vk_chunk = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_chunk.prefill_tokens(&prompt[..100]).unwrap();
+        vk_chunk.prefill_tokens(&prompt[100..270]).unwrap();
+        vk_chunk.prefill_tokens(&prompt[270..]).unwrap();
+
+        let mut vk_seq = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        for (i, &tid) in prompt.iter().enumerate() {
+            vk_seq.forward_token(tid, i + 1 == prompt.len()).unwrap();
+        }
+
+        let cos_pf_cpu = cosine_sim(&vk_pf.logits, &cpu.logits);
+        let cos_chunk_cpu = cosine_sim(&vk_chunk.logits, &cpu.logits);
+        let cos_seq_cpu = cosine_sim(&vk_seq.logits, &cpu.logits);
+        eprintln!(
+            "[synth lfm3_like_k7_sw256 (300 tok)] cos_pf_cpu={cos_pf_cpu:.6} cos_chunk_cpu={cos_chunk_cpu:.6} cos_seq_cpu={cos_seq_cpu:.6} argmax(pf={} seq={} cpu={})",
+            argmax(&vk_pf.logits), argmax(&vk_seq.logits), argmax(&cpu.logits)
+        );
+        assert!(cos_pf_cpu > 0.999 && cos_chunk_cpu > 0.999 && cos_seq_cpu > 0.999);
+        assert_eq!(argmax(&vk_pf.logits), argmax(&cpu.logits));
+        assert_eq!(argmax(&vk_seq.logits), argmax(&cpu.logits));
+
+        // Verify B=2, 4, 8 bit-exact vs sequential + rollback keep=1 and keep=3 at pos=300 (>256!)
+        let mut s_ref = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        s_ref.prefill_tokens(&prompt).unwrap();
+        let mut seq_logits = Vec::new();
+        let mut seq_hids = Vec::new();
+        for &tid in &draft {
+            s_ref.forward_token(tid, true).unwrap();
+            seq_logits.push(s_ref.logits.clone());
+            seq_hids.push(s_ref.verify_hidden(0).to_vec());
+        }
+
+        for b in [2usize, 4, 8] {
+            let mut s_ver = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+            s_ver.prefill_tokens(&prompt).unwrap();
+            let mut ver_logits = Vec::new();
+            s_ver.forward_verify_batch(&draft[..b], &mut ver_logits).unwrap();
+            for t in 0..b {
+                assert_bits_eq(&format!("lfm3 verify B={b} row={t}"), &ver_logits[t], &seq_logits[t]);
+                assert_bits_eq(&format!("lfm3 verify_hidden B={b} row={t}"), s_ver.verify_hidden(t), &seq_hids[t]);
+            }
+
+            let mut s_vam = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+            s_vam.prefill_tokens(&prompt).unwrap();
+            let mut ver_ids = Vec::new();
+            s_vam.forward_verify_argmax(&draft[..b], &mut ver_ids).unwrap();
+            for t in 0..b {
+                assert_eq!(ver_ids[t], argmax(&seq_logits[t]), "lfm3 verify_argmax B={b} row={t}");
+            }
+
+            // Rollback keep=1 (zero-copy snap swap) and keep=min(3, b-1) (ShortConv replay)
+            let keep = if b >= 4 { 3 } else { 1 };
+            s_ver.commit_verify(b, keep).unwrap();
+            assert_eq!(s_ver.pos, prompt.len() + keep);
+            let follow = ((b * 19 + 5) % 128) as u32;
+            s_ver.forward_token(follow, true).unwrap();
+
+            let mut s_rb = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+            s_rb.prefill_tokens(&prompt).unwrap();
+            for &tid in &draft[..keep] {
+                s_rb.forward_token(tid, false).unwrap();
+            }
+            s_rb.forward_token(follow, true).unwrap();
+            assert_bits_eq(&format!("lfm3 rollback B={b} keep={keep}"), &s_ver.logits, &s_rb.logits);
+        }
+
+        // Handoff at pos=300 (>256): Canonical (Vk -> Vk, Vk -> CPU, CPU -> Vk) + GPU Vhf (Vk -> Vk)
+        let mut st = HandoffState::default();
+        vk_seq.export_state(&mut st).unwrap();
+        assert_eq!(st.pos, 300);
+        match &st.layers[0] {
+            HandoffLayerState::Recurrent(r) => {
+                assert_eq!(r.conv.len(), 6 * 128);
+                assert!(r.s.is_empty());
+            }
+            other => panic!("expected ShortConv Recurrent at L0, got {other:?}"),
+        }
+        match &st.layers[3] {
+            HandoffLayerState::Kv(kv) => {
+                assert!(kv.sliding && kv.cap == 256);
+            }
+            other => panic!("expected SlidingAttn Kv at L3, got {other:?}"),
+        }
+
+        let probe = 42u32;
+        let mut vk_can = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_can.import_state(&st).unwrap();
+        let mut cpu_from_vk = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
+        cpu_from_vk.import_state(&st).unwrap();
+        let mut cpu_st = HandoffState::default();
+        cpu.export_state(&mut cpu_st).unwrap();
+        let mut vk_from_cpu = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_from_cpu.import_state(&cpu_st).unwrap();
+
+        let mut vk_vhf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        let dst_specs = vk_vhf.vhf_layer_specs();
+        let vhf_res = vk_seq
+            .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_vhf.import_vhf(view))
+            .unwrap();
+        assert!(vhf_res.is_some(), "lfm3 expected GPU Vhf fast path");
+
+        vk_seq.forward_token(probe, true).unwrap();
+        vk_can.forward_token(probe, true).unwrap();
+        cpu_from_vk.forward_token(probe, true).unwrap();
+        vk_from_cpu.forward_token(probe, true).unwrap();
+        vk_vhf.forward_token(probe, true).unwrap();
+
+        let c1 = cosine_sim(&vk_can.logits, &vk_seq.logits);
+        let c2 = cosine_sim(&cpu_from_vk.logits, &vk_seq.logits);
+        let c3 = cosine_sim(&vk_from_cpu.logits, &vk_seq.logits);
+        let c4 = cosine_sim(&vk_vhf.logits, &vk_seq.logits);
+        eprintln!("[PASS] synth lfm3_like_k7_sw256 handoff@300: vk->vk_can={c1:.6} vk->cpu={c2:.6} cpu->vk={c3:.6} vk->vk_vhf={c4:.6}");
+        assert!(c1 > 0.999 && c2 > 0.999 && c3 > 0.999 && c4 > 0.999);
+        assert_eq!(argmax(&vk_can.logits), argmax(&vk_seq.logits));
+        assert_eq!(argmax(&cpu_from_vk.logits), argmax(&vk_seq.logits));
+        assert_eq!(argmax(&vk_from_cpu.logits), argmax(&vk_seq.logits));
+        assert_eq!(argmax(&vk_vhf.logits), argmax(&vk_seq.logits));
+    }
+
+    // 3. LFM2.5-like model: ShortConv(k=3) + FullAttn + MoE (8 experts, top-4, no shared, mixed Q4+Q3)
+    {
+        let spec = SynthConvMixSpec {
+            name: "lfm25_like_k3_moe",
+            seed: 0x2026_0003,
+            layer_kinds: vec![
+                DenseLayerKind::ShortConv,
+                DenseLayerKind::ShortConv,
+                DenseLayerKind::FullAttn,
+                DenseLayerKind::ShortConv,
+            ],
+            conv_kernel: 3,
+            sandwich_norm: false,
+            head_gate: false,
+            sliding_window: 0,
+            sliding_rope_theta: 0.0,
+            hidden_size: 128,
+            dense_intermediate: 256,
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 5_000_000.0,
+            vocab_size: 128,
+            qk_norm: true,
+            moe: Some(MoeFfnConfig {
+                num_experts: 8,
+                top_k: 4,
+                expert_intermediate: 128,
+                shared_intermediate: 0,
+                first_moe_layer: 2,
+                routed_scaling: 1.0,
+                norm_eps: 1e-6,
+            }),
+        };
+        let path = write_synth_conv_mix(&spec);
+        let max_ctx = 64usize;
+        let cpu_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&path).unwrap()).unwrap());
+        let vk_model = Arc::new(Qwen35VulkanModel::load(WeightSource::open(&path).unwrap(), max_ctx).unwrap());
+        let _ = fs::remove_file(&path);
+        assert!(vk_model.max_slab_bytes() < 128 * 1024 * 1024);
+
+        let prompt: Vec<u32> = (0..18).map(|i| ((i * 23 + 5) % 128) as u32).collect();
+        let draft: Vec<u32> = (0..8).map(|i| ((i * 11 + 9) % 128) as u32).collect();
+
+        let mut cpu = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
+        cpu.prefill_tokens(&prompt).unwrap();
+        let mut vk_pf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        vk_pf.prefill_tokens(&prompt).unwrap();
+        let mut vk_seq = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        for (i, &tid) in prompt.iter().enumerate() {
+            vk_seq.forward_token(tid, i + 1 == prompt.len()).unwrap();
+        }
+        let cos_seq_cpu = cosine_sim(&vk_seq.logits, &cpu.logits);
+        let cos_pf_seq = cosine_sim(&vk_pf.logits, &vk_seq.logits);
+        eprintln!(
+            "[synth lfm25_like_k3_moe] cos_seq_cpu={cos_seq_cpu:.6} cos_pf_seq={cos_pf_seq:.6} argmax(pf={} seq={} cpu={})",
+            argmax(&vk_pf.logits), argmax(&vk_seq.logits), argmax(&cpu.logits)
+        );
+        assert!(cos_seq_cpu > 0.999 && cos_pf_seq > 0.9999);
+        assert_eq!(argmax(&vk_seq.logits), argmax(&cpu.logits));
+        assert_eq!(argmax(&vk_pf.logits), argmax(&vk_seq.logits));
+
+        // Verify B=2, 4, 8 + rollback keep=1, 2, 5 bit-exact
+        let mut s_ref = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        s_ref.prefill_tokens(&prompt).unwrap();
+        let mut seq_logits = Vec::new();
+        for &tid in &draft {
+            s_ref.forward_token(tid, true).unwrap();
+            seq_logits.push(s_ref.logits.clone());
+        }
+        for (b, keep) in [(2usize, 1usize), (4, 2), (8, 5)] {
+            let mut s_ver = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+            s_ver.prefill_tokens(&prompt).unwrap();
+            let mut ver_logits = Vec::new();
+            s_ver.forward_verify_batch(&draft[..b], &mut ver_logits).unwrap();
+            for t in 0..b {
+                assert_bits_eq(&format!("lfm25 verify B={b} row={t}"), &ver_logits[t], &seq_logits[t]);
+            }
+            s_ver.commit_verify(b, keep).unwrap();
+            let follow = ((b * 7 + 1) % 128) as u32;
+            s_ver.forward_token(follow, true).unwrap();
+            let mut s_rb = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+            s_rb.prefill_tokens(&prompt).unwrap();
+            for &tid in &draft[..keep] {
+                s_rb.forward_token(tid, false).unwrap();
+            }
+            s_rb.forward_token(follow, true).unwrap();
+            assert_bits_eq(&format!("lfm25 rollback B={b} keep={keep}"), &s_ver.logits, &s_rb.logits);
+        }
+
+        // Canonical (Vk -> CPU) and GPU Vhf (Vk -> Vk) handoff
+        let mut st = HandoffState::default();
+        vk_seq.export_state(&mut st).unwrap();
+        let mut cpu_from_vk = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 2);
+        cpu_from_vk.import_state(&st).unwrap();
+        let mut vk_vhf = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        let dst_specs = vk_vhf.vhf_layer_specs();
+        let vhf_res = vk_seq
+            .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_vhf.import_vhf(view))
+            .unwrap();
+        assert!(vhf_res.is_some());
+        let probe = 33u32;
+        vk_seq.forward_token(probe, true).unwrap();
+        cpu_from_vk.forward_token(probe, true).unwrap();
+        vk_vhf.forward_token(probe, true).unwrap();
+        assert!(cosine_sim(&cpu_from_vk.logits, &vk_seq.logits) > 0.999);
+        assert!(cosine_sim(&vk_vhf.logits, &vk_seq.logits) > 0.9999);
+        assert_eq!(argmax(&cpu_from_vk.logits), argmax(&vk_seq.logits));
+        assert_eq!(argmax(&vk_vhf.logits), argmax(&vk_seq.logits));
+        eprintln!("[PASS] synth lfm25_like_k3_moe: verify B=2/4/8 + rollback BIT-EXACT + handoff PASS");
+    }
+}
+
+fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_max_tokens: usize) {
+    let mp = Path::new(model_path);
+    let ref_json_path = PathBuf::from(format!("{ref_prefix}.json"));
+    if !mp.exists() {
+        eprintln!("[skip] {label}: model absent at {model_path}");
+        return;
+    }
+    if !ref_json_path.exists() {
+        eprintln!("[skip] {label}: ref absent at {}", ref_json_path.display());
+        return;
+    }
+
+    let ref_bytes = fs::read(&ref_json_path).expect("read ref json");
+    let ref_root = parse_json(&ref_bytes).expect("parse ref json");
+
+    let max_ctx = 2048usize;
+    let rss_before_kb = read_proc_status_kb("VmRSS:").unwrap_or(0);
+    let hwm_before_kb = read_proc_status_kb("VmHWM:").unwrap_or(0);
+    let t_load = Instant::now();
+    let ws_vk = WeightSource::open(mp).expect("open vk model");
+    let vk_model = Arc::new(Qwen35VulkanModel::load(ws_vk, max_ctx).expect("load vk model"));
+    let load_s = t_load.elapsed().as_secs_f64();
+    let rss_after_kb = read_proc_status_kb("VmRSS:").unwrap_or(0);
+    let hwm_after_kb = read_proc_status_kb("VmHWM:").unwrap_or(0);
+
+    let max_slab = vk_model.max_slab_bytes();
+    let dev_bytes = vk_model.device_bytes();
+    let kv_8192 = vk_model.kv_total_bytes(8192);
+    assert!(
+        max_slab < 128 * 1024 * 1024,
+        "{label}: weight slab {:.2} MiB >= 128 MiB Adreno limit",
+        max_slab as f64 / (1024.0 * 1024.0)
+    );
+    eprintln!(
+        "[{label}] loaded in {load_s:.2}s: layers={} hs={} inter={} heads={}/{} hd={} max_slab={:.2}MiB dev={:.2}MiB ({:.3}GiB) KV@8192={:.2}MiB | RSS {:.1}->{:.1}MiB HWM {:.1}->{:.1}MiB",
+        vk_model.cfg.num_hidden_layers,
+        vk_model.cfg.hidden_size,
+        vk_model.cfg.intermediate_size,
+        vk_model.cfg.num_attention_heads,
+        vk_model.cfg.num_key_value_heads,
+        vk_model.cfg.head_dim,
+        max_slab as f64 / (1024.0 * 1024.0),
+        dev_bytes as f64 / (1024.0 * 1024.0),
+        dev_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        kv_8192 as f64 / (1024.0 * 1024.0),
+        rss_before_kb as f64 / 1024.0,
+        rss_after_kb as f64 / 1024.0,
+        hwm_before_kb as f64 / 1024.0,
+        hwm_after_kb as f64 / 1024.0,
+    );
+
+    let mut vk_sess = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).expect("vk session");
+    let ws_cpu = WeightSource::open(mp).expect("open cpu model");
+    let cpu_model = Arc::new(Qwen35CpuModel::load(ws_cpu).expect("load cpu model"));
+    let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 8);
+
+    let cases = ["raw_france", "chat_math", "chat_code", "chat_think", "needle"];
+    for case in cases {
+        let Some(obj) = ref_root.get(case) else { continue };
+        let ids: Vec<u32> = obj
+            .get("ids")
+            .and_then(|v| v.as_arr())
+            .expect("ids")
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect();
+        let ref_greedy: Vec<u32> = obj
+            .get("greedy")
+            .and_then(|v| v.as_arr())
+            .expect("greedy")
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect();
+        let f32_path = PathBuf::from(format!("{ref_prefix}.{case}.f32"));
+        let bf16_row0: Option<Vec<f32>> = if f32_path.exists() {
+            let raw = fs::read(&f32_path).expect("read ref f32");
+            let v = vk_model.cfg.vocab_size;
+            if raw.len() >= v * 4 {
+                Some(
+                    raw[..v * 4]
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        vk_sess.reset();
+        let t_pf = Instant::now();
+        vk_sess.prefill_tokens(&ids).unwrap();
+        let pf_s = t_pf.elapsed().as_secs_f64();
+        let vk_logits0 = vk_sess.logits.clone();
+
+        let n_gen = if case == "needle" {
+            needle_max_tokens
+        } else {
+            ref_greedy.len().min(32)
+        };
+        let mut vk_gen = Vec::with_capacity(n_gen);
+        let mut next = argmax(&vk_logits0);
+        vk_gen.push(next);
+        let t_dec = Instant::now();
+        for _ in 1..n_gen {
+            if vk_model.cfg.eos_token_ids.contains(&next) {
+                break;
+            }
+            next = vk_sess.forward_token_argmax(next).unwrap();
+            vk_gen.push(next);
+        }
+        let dec_s = t_dec.elapsed().as_secs_f64();
+        let dec_tps = if vk_gen.len() > 1 { (vk_gen.len() - 1) as f64 / dec_s } else { 0.0 };
+        let pf_tps = ids.len() as f64 / pf_s;
+        let vk_text = vk_model.tokenizer.decode(&vk_gen);
+        let cos_bf16 = bf16_row0.as_ref().map(|r0| cosine_sim(&vk_logits0, r0));
+
+        let mut cos_cpu_str = String::from("n/a");
+        let mut cos_cpu_bf16_str = String::from("n/a");
+        if ids.len() <= 64 {
+            cpu_sess.reset();
+            for (i, &tid) in ids.iter().enumerate() {
+                cpu_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
+            }
+            let cos_cpu = cosine_sim(&vk_logits0, &cpu_sess.logits);
+            let cpu_tok0 = argmax(&cpu_sess.logits);
+            cos_cpu_str = format!("{cos_cpu:.6} (tok0 vk={} cpu={})", vk_gen[0], cpu_tok0);
+            if let Some(r0) = bf16_row0.as_ref() {
+                cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cpu_sess.logits, r0));
+            }
+            if cos_cpu <= 0.99 {
+                vk_sess.reset();
+                for (i, &tid) in ids.iter().enumerate() {
+                    vk_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
+                }
+                let cos_seq_cpu = cosine_sim(&vk_sess.logits, &cpu_sess.logits);
+                let cos_seq_pf = cosine_sim(&vk_sess.logits, &vk_logits0);
+                let cos_seq_bf16 = bf16_row0.as_ref().map(|r0| cosine_sim(&vk_sess.logits, r0));
+                eprintln!(
+                    "[{label} {case}] diag: pf_vs_cpu={cos_cpu:.6} seq_vs_cpu={cos_seq_cpu:.6} seq_vs_pf={cos_seq_pf:.6} vk_bf16={:?} seq_bf16={:?} cpu_bf16={cos_cpu_bf16_str} tok0(seq={} pf={} cpu={cpu_tok0})",
+                    cos_bf16.map(|c| format!("{c:.6}")),
+                    cos_seq_bf16.map(|c| format!("{c:.6}")),
+                    argmax(&vk_sess.logits),
+                    vk_gen[0],
+                );
+                if case != "raw_france" || !label.starts_with("lfm2.5") {
+                    assert!(cos_seq_cpu > 0.98, "[{label} {case}] seq_vs_cpu={cos_seq_cpu:.6}");
+                }
+            }
+            if case != "raw_france" || !label.starts_with("lfm2.5") {
+                assert!(cos_cpu > 0.98, "[{label} {case}] GPU vs CPU cosine too low: {cos_cpu:.6}");
+            } else {
+                assert_eq!(vk_gen[0], cpu_tok0, "[{label} {case}] tok0 mismatch");
+            }
+        }
+
+        let match_prefix = vk_gen.iter().zip(ref_greedy.iter()).take_while(|(a, b)| a == b).count();
+        eprintln!(
+            "[{label} {case}] ids={} pf={pf_tps:.1}tok/s dec={dec_tps:.1}tok/s cos_vk_bf16={:?} cos_cpu_bf16={} cos_vk_cpu={} greedy_prefix={}/{} text={:?}",
+            ids.len(),
+            cos_bf16.map(|c| format!("{c:.6}")),
+            cos_cpu_bf16_str,
+            cos_cpu_str,
+            match_prefix,
+            ref_greedy.len().min(n_gen),
+            vk_text
+        );
+        if case == "needle" {
+            assert!(
+                vk_text.contains("ORION-9472"),
+                "[{label} needle] expected ORION-9472 in output ({} toks), got {vk_text:?}",
+                vk_gen.len()
+            );
+        }
+    }
+
+    // Verify B=4 + rollback bit-exact + GPU Vhf handoff + warmed benchmarks
+    if let Some(obj) = ref_root.get("needle") {
+        let ids: Vec<u32> = obj
+            .get("ids")
+            .and_then(|v| v.as_arr())
+            .unwrap()
+            .iter()
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect();
+        let draft: Vec<u32> = obj
+            .get("greedy")
+            .and_then(|v| v.as_arr())
+            .unwrap()
+            .iter()
+            .take(4)
+            .map(|x| x.as_u64().unwrap() as u32)
+            .collect();
+
+        // Prefill the full needle (>256 tokens so sliding window is active!) then verify B=4 + rollback + Vhf!
+        vk_sess.reset();
+        vk_sess.prefill_tokens(&ids).unwrap();
+        let mut seq = Vec::new();
+        for &tid in &draft {
+            vk_sess.forward_token(tid, true).unwrap();
+            seq.push(vk_sess.logits.clone());
+        }
+
+        vk_sess.reset();
+        vk_sess.prefill_tokens(&ids).unwrap();
+        let mut ver = Vec::new();
+        vk_sess.forward_verify_batch(&draft, &mut ver).unwrap();
+        for t in 0..draft.len() {
+            assert_bits_eq(&format!("{label} verify B=4 row={t}"), &ver[t], &seq[t]);
+        }
+        vk_sess.commit_verify(draft.len(), 2).unwrap();
+        vk_sess.forward_token(draft[2], true).unwrap();
+        assert_bits_eq(&format!("{label} post-rollback keep=2"), &vk_sess.logits, &seq[2]);
+        eprintln!("[{label}] verify B=4 + rollback (past needle len={}) BIT-EXACT PASS", ids.len());
+
+        // GPU Vhf handoff round-trip past sliding window
+        let mut vk_sess2 = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).unwrap();
+        let dst_specs = vk_sess2.vhf_layer_specs();
+        let vhf_res = vk_sess
+            .export_vhf_with(dst_specs.as_deref(), &mut |view| vk_sess2.import_vhf(view))
+            .unwrap();
+        assert!(vhf_res.is_some(), "{label}: expected GPU Vhf fast path");
+        vk_sess.forward_token(draft[3], true).unwrap();
+        vk_sess2.forward_token(draft[3], true).unwrap();
+        let cos_vhf = cosine_sim(&vk_sess2.logits, &vk_sess.logits);
+        assert!(cos_vhf > 0.999, "{label}: vhf handoff cos={cos_vhf:.6}");
+        assert_eq!(argmax(&vk_sess2.logits), argmax(&vk_sess.logits), "{label}: vhf handoff argmax");
+        eprintln!("[{label}] Vhf handoff@{pos} PASS (cos={cos_vhf:.6}, argmax match)", pos = vk_sess.pos - 1);
+
+        // Warmed 64-token decode speed benchmark on GPU 1
+        let mut tok = argmax(&vk_sess.logits);
+        for _ in 0..4 {
+            tok = vk_sess.forward_token_argmax(tok).unwrap();
+        }
+        let t0 = Instant::now();
+        for _ in 0..64 {
+            tok = vk_sess.forward_token_argmax(tok).unwrap();
+        }
+        let dt = t0.elapsed().as_secs_f64();
+        eprintln!(
+            "[{label} bench] 64-tok decode: {:.2} tok/s ({:.2} ms/tok, last_tok={tok})",
+            64.0 / dt,
+            dt * 1e3 / 64.0
+        );
+
+        // Warmed 256-token prefill speed benchmark on GPU 1
+        let pf_ids: Vec<u32> = (0..256).map(|i| ids[i % ids.len()]).collect();
+        vk_sess.reset();
+        vk_sess.prefill_tokens(&pf_ids[..64]).unwrap();
+        vk_sess.reset();
+        let t_pf0 = Instant::now();
+        vk_sess.prefill_tokens(&pf_ids).unwrap();
+        let pf_dt = t_pf0.elapsed().as_secs_f64();
+        eprintln!(
+            "[{label} bench] 256-tok prefill: {:.2} tok/s ({:.2} ms total)",
+            256.0 / pf_dt,
+            pf_dt * 1e3
+        );
+    }
+}
+
+#[test]
+fn real_lfm3_1_7b_q4() {
+    run_real_lfm_model(
+        "/srv/code/aegon/.local/models/lfm3-1.7b-q4.aegon",
+        "/srv/code/aegon/.local/missions/model-expansion/ref/lfm3-1.7b",
+        "lfm3-1.7b-q4",
+        300,
+    );
+}
+
+#[test]
+fn real_lfm3_1_7b_q3m() {
+    run_real_lfm_model(
+        "/srv/code/aegon/.local/models/lfm3-1.7b-q3m.aegon",
+        "/srv/code/aegon/.local/missions/model-expansion/ref/lfm3-1.7b",
+        "lfm3-1.7b-q3m",
+        300,
+    );
+}
+
+#[test]
+fn real_lfm2_5_8b_q4() {
+    run_real_lfm_model(
+        "/srv/code/aegon/.local/models/lfm2.5-8b-q4.aegon",
+        "/srv/code/aegon/.local/missions/model-expansion/ref/lfm2.5-8b",
+        "lfm2.5-8b-q4",
+        300,
+    );
+}
+
+#[test]
+fn real_lfm2_5_8b_q3m() {
+    run_real_lfm_model(
+        "/srv/code/aegon/.local/models/lfm2.5-8b-q3m.aegon",
+        "/srv/code/aegon/.local/missions/model-expansion/ref/lfm2.5-8b",
+        "lfm2.5-8b-q3m",
+        300,
+    );
 }

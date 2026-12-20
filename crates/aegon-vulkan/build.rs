@@ -184,6 +184,8 @@ fn main() {
         "vk_moe_q3_down",
         "vk_moe_q2g32_glu",
         "vk_moe_q2g32_down",
+        "vk_shortconv",
+        "vk_head_gate",
     ] {
         let src = local_shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));

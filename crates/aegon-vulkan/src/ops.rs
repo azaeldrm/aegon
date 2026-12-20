@@ -542,6 +542,29 @@ pub struct MoeReducePush {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct ShortConvPush {
+    pub hs: u32,
+    pub kernel: u32,
+    pub in_off: u32,
+    pub w_off: u32,
+    pub hist_off: u32,
+    pub out_off: u32,
+    pub u_save_off: u32,
+    pub batch: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HeadGatePush {
+    pub n_heads: u32,
+    pub hd: u32,
+    pub gate_off: u32,
+    pub out_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct VerifyGemmPush {
     pub rows: u32,
     pub cols: u32,

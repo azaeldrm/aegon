@@ -680,6 +680,8 @@ const SPV_QUANT_ACT_VERIFY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk
 const SPV_MOE_TOPK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_topk.spv"));
 const SPV_MOE_GROUP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_group.spv"));
 const SPV_MOE_REDUCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_reduce.spv"));
+const SPV_SHORTCONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_shortconv.spv"));
+const SPV_HEAD_GATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_head_gate.spv"));
 const SPV_MOE_Q4_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q4_glu.spv"));
 const SPV_MOE_Q4_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q4_down.spv"));
 const SPV_MOE_Q3_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q3_glu.spv"));
@@ -1444,6 +1446,8 @@ pub struct VkContext {
     pub p_moe_topk: VkPipelineObj,
     pub p_moe_group: VkPipelineObj,
     pub p_moe_reduce: VkPipelineObj,
+    pub p_shortconv: VkPipelineObj,
+    pub p_head_gate: VkPipelineObj,
     pub p_moe_q4_glu: [VkPipelineObj; 2],
     pub p_moe_q4_down: [VkPipelineObj; 2],
     pub p_moe_q3_glu: [VkPipelineObj; 2],
@@ -2156,6 +2160,7 @@ impl VkContext {
             SPV_Q2G64_VERIFY_GEMM, SPV_Q2G64_VERIFY_GEMM_GLU,
             SPV_CONV_SILU_VERIFY, SPV_DELTANET_VERIFY, SPV_SOFTCAP, SPV_ARGMAX_S1, SPV_ARGMAX_S2,
             SPV_MOE_TOPK, SPV_MOE_GROUP, SPV_MOE_REDUCE,
+            SPV_SHORTCONV, SPV_HEAD_GATE,
             SPV_MOE_Q4_GLU, SPV_MOE_Q4_DOWN, SPV_MOE_Q3_GLU, SPV_MOE_Q3_DOWN,
             SPV_MOE_Q2G32_GLU, SPV_MOE_Q2G32_DOWN,
         ] {
@@ -2574,6 +2579,8 @@ impl VkContext {
         let p_moe_topk = make_pipe(SPV_MOE_TOPK, 4, std::mem::size_of::<crate::ops::MoeTopkPush>() as u32)?;
         let p_moe_group = make_pipe(SPV_MOE_GROUP, 2, std::mem::size_of::<crate::ops::MoeGroupPush>() as u32)?;
         let p_moe_reduce = make_pipe(SPV_MOE_REDUCE, 2, std::mem::size_of::<crate::ops::MoeReducePush>() as u32)?;
+        let p_shortconv = make_pipe(SPV_SHORTCONV, 5, std::mem::size_of::<crate::ops::ShortConvPush>() as u32)?;
+        let p_head_gate = make_pipe(SPV_HEAD_GATE, 2, std::mem::size_of::<crate::ops::HeadGatePush>() as u32)?;
         let moe_glu_push = std::mem::size_of::<crate::ops::MoeGluPush>() as u32;
         let moe_down_push = std::mem::size_of::<crate::ops::MoeDownPush>() as u32;
         let p_moe_q4_glu = make_pipe_spec2(SPV_MOE_Q4_GLU, 4, moe_glu_push)?;
@@ -2699,6 +2706,8 @@ impl VkContext {
             p_moe_topk,
             p_moe_group,
             p_moe_reduce,
+            p_shortconv,
+            p_head_gate,
             p_moe_q4_glu,
             p_moe_q4_down,
             p_moe_q3_glu,
@@ -6228,6 +6237,8 @@ impl Drop for VkContext {
                 &self.p_moe_topk,
                 &self.p_moe_group,
                 &self.p_moe_reduce,
+                &self.p_shortconv,
+                &self.p_head_gate,
             ] {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 if p.owns_layout {
