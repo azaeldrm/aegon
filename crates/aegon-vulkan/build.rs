@@ -221,6 +221,7 @@ fn main() {
         "vk_q3g32_verify_dp4a_glu_b8",
         "vk_q4_verify_dp4a_b8",
         "vk_q4_verify_dp4a_glu_b8",
+        "vk_dspark_markov_s1_dp4a",
     ] {
         let dp4a_src = local_shader_dir.join(format!("{name}.comp"));
         let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));

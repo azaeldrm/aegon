@@ -34,6 +34,11 @@ pub type VkFence = u64;
 pub type VkQueryPool = u64;
 
 const VK_SUCCESS: VkResult = 0;
+const VK_ERROR_DEVICE_LOST: VkResult = -4;
+
+/// Target maximum MACs per single Vulkan queue submission (~80-100 ms at full Adreno 750 clock,
+/// staying well below mobile GPU watchdog / KGSL `ft_long_ib_detect` limits even at 1/5 clock).
+pub const VK_MAX_SUBMIT_MACS: u64 = 40_000_000_000;
 
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
@@ -1402,8 +1407,24 @@ impl SyncRangeTracker {
         self.writes.clear();
     }
 
+    fn on_split_submit(&mut self) {
+        assert!(
+            self.recording,
+            "SyncRangeTracker: split_submit() called without active begin_batch()"
+        );
+        self.reads.clear();
+        self.writes.clear();
+    }
+
     fn on_wait_fence(&mut self) {
         self.in_flight = false;
+    }
+
+    fn on_abort_recording(&mut self) {
+        self.recording = false;
+        self.in_flight = false;
+        self.reads.clear();
+        self.writes.clear();
     }
 
     fn on_free_buffer(&mut self, buf: VkBuffer) {
@@ -1552,7 +1573,13 @@ pub struct VkContext {
     /// System-wide queue priority the driver accepted; `None` is the driver's normal priority.
     pub global_priority: Option<GlobalPriority>,
     cmd_pool: VkCommandPool,
-    cmd_buf: VkCommandBuffer,
+    cmd_bufs: std::sync::Mutex<Vec<VkCommandBuffer>>,
+    active_cmd_buf: std::sync::atomic::AtomicPtr<c_void>,
+    active_cmd_idx: std::sync::atomic::AtomicUsize,
+    device_lost: std::sync::atomic::AtomicBool,
+    has_unwaited_submits: std::sync::atomic::AtomicBool,
+    split_submits: std::sync::atomic::AtomicU64,
+    max_submit_macs_limit: u64,
     fence: VkFence,
     desc_pool: VkDescriptorPool,
     cache_desc_pool: VkDescriptorPool,
@@ -1675,6 +1702,7 @@ pub struct VkContext {
     reset_desc_pool: PfnResetDescriptorPool,
     update_desc_sets: PfnUpdateDescriptorSets,
     destroy_cmd_pool: PfnDestroyCommandPool,
+    alloc_cmd_bufs: PfnAllocateCommandBuffers,
     reset_cmd_buf: PfnResetCommandBuffer,
     begin_cmd_buf: PfnBeginCommandBuffer,
     end_cmd_buf: PfnEndCommandBuffer,
@@ -2832,7 +2860,17 @@ impl VkContext {
             queue,
             global_priority,
             cmd_pool,
-            cmd_buf,
+            cmd_bufs: std::sync::Mutex::new(vec![cmd_buf]),
+            active_cmd_buf: std::sync::atomic::AtomicPtr::new(cmd_buf),
+            active_cmd_idx: std::sync::atomic::AtomicUsize::new(0),
+            device_lost: std::sync::atomic::AtomicBool::new(false),
+            has_unwaited_submits: std::sync::atomic::AtomicBool::new(false),
+            split_submits: std::sync::atomic::AtomicU64::new(0),
+            max_submit_macs_limit: std::env::var("AEGON_VK_MAX_SUBMIT_MACS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(VK_MAX_SUBMIT_MACS),
             fence,
             desc_pool,
             cache_desc_pool,
@@ -2953,6 +2991,7 @@ impl VkContext {
             reset_desc_pool,
             update_desc_sets,
             destroy_cmd_pool,
+            alloc_cmd_bufs,
             reset_cmd_buf,
             begin_cmd_buf,
             end_cmd_buf,
@@ -3379,6 +3418,7 @@ impl VkContext {
     /// on integrated/mobile GPUs; on discrete GPUs uses pure `DEVICE_LOCAL` VRAM for GPU buffers
     /// and system-RAM `HOST_VISIBLE | HOST_COHERENT` for host-visible buffers (never saturating 256 MB BAR!).
     pub fn alloc_buffer(&self, size: usize, host_visible: bool) -> Result<VkBuf, String> {
+        self.check_not_lost()?;
         let alloc_sz = size.max(16);
         let bci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -3395,7 +3435,7 @@ impl VkContext {
         let mut buffer: VkBuffer = 0;
         let rc = unsafe { (self.create_buffer)(self.device, &bci, ptr::null(), &mut buffer) };
         if rc != VK_SUCCESS {
-            return Err(format!("vkCreateBuffer({alloc_sz}) failed: {rc}"));
+            self.check_vk(rc, &format!("vkCreateBuffer({alloc_sz})"))?;
         }
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
@@ -3478,7 +3518,7 @@ impl VkContext {
         }
         if rc != VK_SUCCESS {
             unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
-            return Err(format!("vkAllocateMemory({}) failed: {rc}", reqs.size));
+            self.check_vk(rc, &format!("vkAllocateMemory({})", reqs.size))?;
         }
         let rc = unsafe { (self.bind_buf_mem)(self.device, buffer, memory, 0) };
         if rc != VK_SUCCESS {
@@ -3486,7 +3526,7 @@ impl VkContext {
                 (self.free_memory)(self.device, memory, ptr::null());
                 (self.destroy_buffer)(self.device, buffer, ptr::null());
             }
-            return Err(format!("vkBindBufferMemory failed: {rc}"));
+            self.check_vk(rc, "vkBindBufferMemory")?;
         }
 
         let mapped = if host_visible {
@@ -3497,7 +3537,7 @@ impl VkContext {
                     (self.free_memory)(self.device, memory, ptr::null());
                     (self.destroy_buffer)(self.device, buffer, ptr::null());
                 }
-                return Err(format!("vkMapMemory failed: {rc}"));
+                self.check_vk(rc, "vkMapMemory")?;
             }
             p.cast()
         } else {
@@ -3512,6 +3552,7 @@ impl VkContext {
     /// instead of uncached write-combining speed. Tracks `is_coherent` so callers invalidate
     /// before CPU reads and flush after CPU writes when non-coherent.
     pub fn alloc_host_cached_buffer(&self, size: usize) -> Result<VkHostBuf, String> {
+        self.check_not_lost()?;
         let alloc_sz = size.max(16);
         let bci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -3528,7 +3569,7 @@ impl VkContext {
         let mut buffer: VkBuffer = 0;
         let rc = unsafe { (self.create_buffer)(self.device, &bci, ptr::null(), &mut buffer) };
         if rc != VK_SUCCESS {
-            return Err(format!("vkCreateBuffer({alloc_sz}) failed: {rc}"));
+            self.check_vk(rc, &format!("vkCreateBuffer({alloc_sz})"))?;
         }
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
@@ -3589,7 +3630,7 @@ impl VkContext {
         let rc = unsafe { (self.alloc_memory)(self.device, &mai, ptr::null(), &mut memory) };
         if rc != VK_SUCCESS {
             unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
-            return Err(format!("vkAllocateMemory({}) failed: {rc}", reqs.size));
+            self.check_vk(rc, &format!("vkAllocateMemory({})", reqs.size))?;
         }
         let rc = unsafe { (self.bind_buf_mem)(self.device, buffer, memory, 0) };
         if rc != VK_SUCCESS {
@@ -3597,7 +3638,7 @@ impl VkContext {
                 (self.free_memory)(self.device, memory, ptr::null());
                 (self.destroy_buffer)(self.device, buffer, ptr::null());
             }
-            return Err(format!("vkBindBufferMemory failed: {rc}"));
+            self.check_vk(rc, "vkBindBufferMemory")?;
         }
         let mut p: *mut c_void = ptr::null_mut();
         let rc = unsafe { (self.map_memory)(self.device, memory, 0, VK_WHOLE_SIZE, 0, &mut p) };
@@ -3606,7 +3647,7 @@ impl VkContext {
                 (self.free_memory)(self.device, memory, ptr::null());
                 (self.destroy_buffer)(self.device, buffer, ptr::null());
             }
-            return Err(format!("vkMapMemory failed: {rc}"));
+            self.check_vk(rc, "vkMapMemory")?;
         }
         Ok(VkHostBuf {
             buf: VkBuf { buffer, memory, size: alloc_sz, mapped: p.cast() },
@@ -3622,6 +3663,7 @@ impl VkContext {
 
     /// Invalidate CPU caches for a GPU-written host buffer range (no-op if `HOST_COHERENT`).
     pub fn invalidate_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
+        self.check_not_lost()?;
         if hbuf.is_coherent || len == 0 {
             return Ok(());
         }
@@ -3641,14 +3683,12 @@ impl VkContext {
             size,
         };
         let rc = unsafe { (self.invalidate_mapped_mem)(self.device, 1, &range) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkInvalidateMappedMemoryRanges failed: {rc}"));
-        }
-        Ok(())
+        self.check_vk(rc, "vkInvalidateMappedMemoryRanges")
     }
 
     /// Flush CPU writes for a host buffer range before GPU reads (no-op if `HOST_COHERENT`).
     pub fn flush_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
+        self.check_not_lost()?;
         if hbuf.is_coherent || len == 0 {
             return Ok(());
         }
@@ -3668,10 +3708,7 @@ impl VkContext {
             size,
         };
         let rc = unsafe { (self.flush_mapped_mem)(self.device, 1, &range) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkFlushMappedMemoryRanges failed: {rc}"));
-        }
-        Ok(())
+        self.check_vk(rc, "vkFlushMappedMemoryRanges")
     }
 
     /// Upload host bytes into a `DEVICE_LOCAL` buffer (zero-copy memcpy on UMA; fast staging copy on dGPU).
@@ -3687,6 +3724,52 @@ impl VkContext {
         self.copy_buffer_sync(&staging, &dev, bytes.len())?;
         self.free_buffer(staging);
         Ok(dev)
+    }
+
+    #[inline]
+    fn cur_cmd_buf(&self) -> VkCommandBuffer {
+        self.active_cmd_buf.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn max_submit_macs(&self) -> u64 {
+        self.max_submit_macs_limit
+    }
+
+    #[inline]
+    pub fn split_submit_count(&self) -> u64 {
+        self.split_submits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn check_not_lost(&self) -> Result<(), String> {
+        if self.is_device_lost() {
+            Err("Vulkan device lost (VK_ERROR_DEVICE_LOST)".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn check_vk(&self, rc: VkResult, op: &str) -> Result<(), String> {
+        if rc == VK_SUCCESS {
+            return Ok(());
+        }
+        if rc == VK_ERROR_DEVICE_LOST {
+            self.device_lost.store(true, std::sync::atomic::Ordering::Release);
+            return Err(format!("{op} failed: VK_ERROR_DEVICE_LOST ({rc})"));
+        }
+        Err(format!("{op} failed: {rc}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_device_lost_for_test(&self) {
+        self.device_lost.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Copy a sub-range from host-visible `src` to `dst` inside the active command batch.
@@ -3705,7 +3788,7 @@ impl VkContext {
             dst_offset: dst_off as VkDeviceSize,
             size: len as VkDeviceSize,
         };
-        unsafe { (self.cmd_copy_buffer)(self.cmd_buf, src.buffer, dst.buffer, 1, &region) };
+        unsafe { (self.cmd_copy_buffer)(self.cur_cmd_buf(), src.buffer, dst.buffer, 1, &region) };
     }
 
     pub fn copy_buffer_sync(&self, src: &VkBuf, dst: &VkBuf, len: usize) -> Result<(), String> {
@@ -3728,7 +3811,7 @@ impl VkContext {
                 &[(dst.buffer, dst.size as u64, dst_off as u64, len as u64, None)],
             );
         }
-        unsafe { (self.cmd_fill_buffer)(self.cmd_buf, dst.buffer, dst_off as VkDeviceSize, len as VkDeviceSize, 0) };
+        unsafe { (self.cmd_fill_buffer)(self.cur_cmd_buf(), dst.buffer, dst_off as VkDeviceSize, len as VkDeviceSize, 0) };
     }
 
     /// Synchronously zero-fill one or more GPU buffers (used for DEVICE_LOCAL state/KV reset).
@@ -3848,6 +3931,14 @@ impl VkContext {
     }
 
     pub fn free_buffer(&self, buf: VkBuf) {
+        if self.has_unwaited_submits.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            if !self.is_device_lost() {
+                let rc = unsafe { (self.queue_wait_idle)(self.queue) };
+                let _ = self.check_vk(rc, "vkQueueWaitIdle(free_buffer)");
+            }
+            #[cfg(debug_assertions)]
+            self.sync_tracker.lock().unwrap().on_abort_recording();
+        }
         if buf.buffer != 0 {
             #[cfg(debug_assertions)]
             self.sync_tracker.lock().unwrap().on_free_buffer(buf.buffer);
@@ -3870,6 +3961,13 @@ impl VkContext {
     }
 
     pub fn begin_batch(&self) -> Result<(), String> {
+        self.check_not_lost()?;
+        if self.has_unwaited_submits.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let rc = unsafe { (self.queue_wait_idle)(self.queue) };
+            self.check_vk(rc, "vkQueueWaitIdle(begin_batch)")?;
+            #[cfg(debug_assertions)]
+            self.sync_tracker.lock().unwrap().on_abort_recording();
+        }
         #[cfg(debug_assertions)]
         self.sync_tracker.lock().unwrap().on_begin();
         if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
@@ -3882,22 +3980,23 @@ impl VkContext {
             st.last_desc_set = 0;
             std::mem::replace(&mut st.transient_desc_used, false)
         };
-        unsafe {
-            if reset_transient {
-                (self.reset_desc_pool)(self.device, self.desc_pool, 0);
-            }
-            (self.reset_cmd_buf)(self.cmd_buf, 0);
+        let cb0 = self.cmd_bufs.lock().unwrap()[0];
+        self.active_cmd_idx.store(0, std::sync::atomic::Ordering::Release);
+        self.active_cmd_buf.store(cb0, std::sync::atomic::Ordering::Release);
+        if reset_transient {
+            let rc = unsafe { (self.reset_desc_pool)(self.device, self.desc_pool, 0) };
+            self.check_vk(rc, "vkResetDescriptorPool")?;
         }
+        let rc = unsafe { (self.reset_cmd_buf)(cb0, 0) };
+        self.check_vk(rc, "vkResetCommandBuffer")?;
         let bi = VkCommandBufferBeginInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             p_next: ptr::null(),
             flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             p_inheritance_info: ptr::null(),
         };
-        let rc = unsafe { (self.begin_cmd_buf)(self.cmd_buf, &bi) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkBeginCommandBuffer failed: {rc}"));
-        }
+        let rc = unsafe { (self.begin_cmd_buf)(cb0, &bi) };
+        self.check_vk(rc, "vkBeginCommandBuffer")?;
         // Invalidate GPU L2 cache lines for any HOST_VISIBLE buffers written by CPU before this batch!
         let host_in_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -3910,7 +4009,7 @@ impl VkContext {
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                cb0,
                 VK_PIPELINE_STAGE_HOST_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0,
@@ -3925,7 +4024,107 @@ impl VkContext {
         Ok(())
     }
 
+    /// Submit the current command buffer without waiting for a fence, then begin recording
+    /// into the next command buffer on the same queue. Keeps per-submission GPU time bounded
+    /// (avoiding mobile KGSL long-IB hangs when thermally throttled) without CPU stalls.
+    pub fn split_submit(&self) -> Result<(), String> {
+        self.check_not_lost()?;
+        let cur_cb = self.cur_cmd_buf();
+        let split_mb = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT
+                | VK_ACCESS_TRANSFER_READ_BIT
+                | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        unsafe {
+            (self.cmd_pipeline_barrier)(
+                cur_cb,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                1,
+                &split_mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        let rc = unsafe { (self.end_cmd_buf)(cur_cb) };
+        self.check_vk(rc, "vkEndCommandBuffer(split)")?;
+
+        let si = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cur_cb,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let rc = unsafe { (self.queue_submit)(self.queue, 1, &si, 0) };
+        self.check_vk(rc, "vkQueueSubmit(split)")?;
+        self.has_unwaited_submits.store(true, std::sync::atomic::Ordering::Release);
+        self.split_submits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let next_idx = self.active_cmd_idx.load(std::sync::atomic::Ordering::Acquire) + 1;
+        let next_cb = {
+            let mut bufs = self.cmd_bufs.lock().unwrap();
+            if next_idx < bufs.len() {
+                bufs[next_idx]
+            } else {
+                let cbai = VkCommandBufferAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    p_next: ptr::null(),
+                    command_pool: self.cmd_pool,
+                    level: 0,
+                    command_buffer_count: 1,
+                };
+                let mut new_cb: VkCommandBuffer = ptr::null_mut();
+                let rc = unsafe { (self.alloc_cmd_bufs)(self.device, &cbai, &mut new_cb) };
+                self.check_vk(rc, "vkAllocateCommandBuffers(split)")?;
+                bufs.push(new_cb);
+                new_cb
+            }
+        };
+        let rc = unsafe { (self.reset_cmd_buf)(next_cb, 0) };
+        self.check_vk(rc, "vkResetCommandBuffer(split)")?;
+        let bi = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        let rc = unsafe { (self.begin_cmd_buf)(next_cb, &bi) };
+        self.check_vk(rc, "vkBeginCommandBuffer(split)")?;
+
+        self.active_cmd_idx.store(next_idx, std::sync::atomic::Ordering::Release);
+        self.active_cmd_buf.store(next_cb, std::sync::atomic::Ordering::Release);
+
+        // Pipeline and descriptor bindings are scoped per command buffer in Vulkan;
+        // do NOT reset `desc_pool` here because earlier split CBs may still be in flight.
+        {
+            let mut st = self.desc_cache.lock().unwrap();
+            st.last_pipeline = 0;
+            st.last_desc_layout = 0;
+            st.last_desc_set = 0;
+        }
+        if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            *self.last_verify_quant.lock().unwrap() = None;
+        }
+        #[cfg(debug_assertions)]
+        self.sync_tracker.lock().unwrap().on_split_submit();
+        Ok(())
+    }
+
     pub fn dispatch<T>(&self, pipe: &VkPipelineObj, bufs: &[&VkBuf], push: &T, gx: u32, gy: u32, gz: u32) -> Result<(), String> {
+        self.check_not_lost()?;
         #[cfg(debug_assertions)]
         self.debug_track_dispatch(pipe, bufs, push, gx, gy, gz);
         let n = bufs.len();
@@ -3974,9 +4173,7 @@ impl VkContext {
                         p_set_layouts: &pipe.dsl,
                     };
                     let rc = unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut allocated) };
-                    if rc != VK_SUCCESS {
-                        return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
-                    }
+                    self.check_vk(rc, "vkAllocateDescriptorSets")?;
                     st.transient_desc_used = true;
                 }
 
@@ -4043,17 +4240,18 @@ impl VkContext {
             (ds, need_bind_pipe, need_bind_desc)
         };
 
+        let cb = self.cur_cmd_buf();
         unsafe {
             if need_bind_pipe {
                 (self.cmd_bind_pipeline)(
-                    self.cmd_buf,
+                    cb,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     pipe.pipeline,
                 );
             }
             if need_bind_desc {
                 (self.cmd_bind_desc_sets)(
-                    self.cmd_buf,
+                    cb,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     pipe.layout,
                     0,
@@ -4064,14 +4262,14 @@ impl VkContext {
                 );
             }
             (self.cmd_push_constants)(
-                self.cmd_buf,
+                cb,
                 pipe.layout,
                 VK_SHADER_STAGE_COMPUTE_BIT,
                 0,
                 std::mem::size_of::<T>() as u32,
                 (push as *const T).cast(),
             );
-            (self.cmd_dispatch)(self.cmd_buf, gx, gy, gz);
+            (self.cmd_dispatch)(cb, gx, gy, gz);
         }
         Ok(())
     }
@@ -4088,6 +4286,7 @@ impl VkContext {
         gy: u32,
         gz: u32,
     ) -> Result<(), String> {
+        self.check_not_lost()?;
         let push_sz = std::mem::size_of::<T>() as u32;
         if push_sz > self.max_push_constants_size {
             return Err(format!(
@@ -4135,9 +4334,7 @@ impl VkContext {
         };
         let mut ds: VkDescriptorSet = 0;
         let rc = unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut ds) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
-        }
+        self.check_vk(rc, "vkAllocateDescriptorSets")?;
 
         let mut infos = [VkDescriptorBufferInfo { buffer: 0, offset: 0, range: VK_WHOLE_SIZE }; 8];
         let mut writes = [VkWriteDescriptorSet {
@@ -4173,17 +4370,18 @@ impl VkContext {
             st.last_desc_set = 0;
             bind_pipe
         };
+        let cb = self.cur_cmd_buf();
         unsafe {
             (self.update_desc_sets)(self.device, n as u32, writes.as_ptr(), 0, ptr::null());
             if need_bind_pipe {
                 (self.cmd_bind_pipeline)(
-                    self.cmd_buf,
+                    cb,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     pipe.pipeline,
                 );
             }
             (self.cmd_bind_desc_sets)(
-                self.cmd_buf,
+                cb,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 pipe.layout,
                 0,
@@ -4193,14 +4391,14 @@ impl VkContext {
                 ptr::null(),
             );
             (self.cmd_push_constants)(
-                self.cmd_buf,
+                cb,
                 pipe.layout,
                 VK_SHADER_STAGE_COMPUTE_BIT,
                 0,
                 push_sz,
                 (push as *const T).cast(),
             );
-            (self.cmd_dispatch)(self.cmd_buf, gx, gy, gz);
+            (self.cmd_dispatch)(cb, gx, gy, gz);
         }
         Ok(())
     }
@@ -6202,7 +6400,7 @@ impl VkContext {
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                self.cur_cmd_buf(),
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
@@ -6240,7 +6438,7 @@ impl VkContext {
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                self.cur_cmd_buf(),
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0,
@@ -6255,6 +6453,8 @@ impl VkContext {
     }
 
     pub fn submit_async(&self) -> Result<(), String> {
+        self.check_not_lost()?;
+        let cb = self.cur_cmd_buf();
         let host_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -6268,7 +6468,7 @@ impl VkContext {
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                cb,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                     | VK_PIPELINE_STAGE_TRANSFER_BIT
@@ -6282,11 +6482,10 @@ impl VkContext {
                 ptr::null(),
             );
         }
-        let rc = unsafe { (self.end_cmd_buf)(self.cmd_buf) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkEndCommandBuffer failed: {rc}"));
-        }
-        unsafe { (self.reset_fences)(self.device, 1, &self.fence) };
+        let rc = unsafe { (self.end_cmd_buf)(cb) };
+        self.check_vk(rc, "vkEndCommandBuffer")?;
+        let rc = unsafe { (self.reset_fences)(self.device, 1, &self.fence) };
+        self.check_vk(rc, "vkResetFences")?;
         let si = VkSubmitInfo {
             s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
             p_next: ptr::null(),
@@ -6294,25 +6493,24 @@ impl VkContext {
             p_wait_semaphores: ptr::null(),
             p_wait_dst_stage_mask: ptr::null(),
             command_buffer_count: 1,
-            p_command_buffers: &self.cmd_buf,
+            p_command_buffers: &cb,
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let rc = unsafe { (self.queue_submit)(self.queue, 1, &si, self.fence) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkQueueSubmit failed: {rc}"));
-        }
+        self.check_vk(rc, "vkQueueSubmit")?;
+        self.has_unwaited_submits.store(true, std::sync::atomic::Ordering::Release);
         #[cfg(debug_assertions)]
         self.sync_tracker.lock().unwrap().on_submit();
         Ok(())
     }
 
     pub fn wait_fence(&self) -> Result<(), String> {
+        self.check_not_lost()?;
         let rc = unsafe { (self.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkWaitForFences failed: {rc}"));
-        }
+        self.has_unwaited_submits.store(false, std::sync::atomic::Ordering::Release);
+        self.check_vk(rc, "vkWaitForFences")?;
         #[cfg(debug_assertions)]
         self.sync_tracker.lock().unwrap().on_wait_fence();
         Ok(())
@@ -6853,9 +7051,10 @@ impl VkContext {
         if let Some(p) = &self.profiler {
             let mut m = p.marks.lock().unwrap();
             m.clear();
+            let cb = self.cur_cmd_buf();
             unsafe {
-                (p.cmd_reset_query_pool)(self.cmd_buf, p.pool, 0, p.cap);
-                (p.cmd_write_timestamp)(self.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p.pool, 0);
+                (p.cmd_reset_query_pool)(cb, p.pool, 0, p.cap);
+                (p.cmd_write_timestamp)(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p.pool, 0);
             }
             m.push("_start");
         }
@@ -6867,8 +7066,9 @@ impl VkContext {
             let mut m = p.marks.lock().unwrap();
             let idx = m.len() as u32;
             if idx < p.cap {
+                let cb = self.cur_cmd_buf();
                 unsafe {
-                    (p.cmd_write_timestamp)(self.cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.pool, idx);
+                    (p.cmd_write_timestamp)(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.pool, idx);
                 }
                 m.push(label);
             }
@@ -10205,5 +10405,92 @@ mod tests {
         assert_eq!(live_after_free, 0);
         vk.free_buffer(w_buf);
         vk.free_buffer(y_buf);
+    }
+
+    #[test]
+    fn split_submit_bit_exact() {
+        let vk = VkContext::new().expect("VkContext::new");
+        let n = 128usize;
+        let rounds = 8usize;
+        let w_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        let a_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        let b_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        let mut init_x = vec![0.0f32; n];
+        unsafe {
+            let wp = std::slice::from_raw_parts_mut(w_buf.mapped as *mut f32, n);
+            for i in 0..n {
+                wp[i] = 0.75 + ((i % 13) as f32) * 0.04;
+                init_x[i] = ((i as f32) - 41.5) * 0.17;
+            }
+        }
+        let push = crate::ops::RmsNormPush {
+            group_size: n as u32,
+            x_off: 0,
+            w_off: 0,
+            y_off: 0,
+            eps: 1e-6,
+        };
+
+        // 1. Reference: single submission
+        unsafe { ptr::copy_nonoverlapping(init_x.as_ptr(), a_buf.mapped as *mut f32, n); }
+        vk.begin_batch().unwrap();
+        for r in 0..rounds {
+            let (src, dst) = if (r & 1) == 0 { (&a_buf, &b_buf) } else { (&b_buf, &a_buf) };
+            vk.dispatch(&vk.p_rmsnorm, &[src, &w_buf, dst], &push, 1, 1, 1).unwrap();
+            if r + 1 < rounds {
+                vk.barrier();
+            }
+        }
+        vk.submit_and_wait().unwrap();
+        let ref_out = unsafe { std::slice::from_raw_parts(a_buf.mapped as *const f32, n) }.to_vec();
+
+        // 2. Multi-submit: split_submit() between every dispatch without fence waits
+        let splits_before = vk.split_submit_count();
+        unsafe { ptr::copy_nonoverlapping(init_x.as_ptr(), a_buf.mapped as *mut f32, n); }
+        vk.begin_batch().unwrap();
+        for r in 0..rounds {
+            if r > 0 {
+                vk.split_submit().unwrap();
+            }
+            let (src, dst) = if (r & 1) == 0 { (&a_buf, &b_buf) } else { (&b_buf, &a_buf) };
+            vk.dispatch(&vk.p_rmsnorm, &[src, &w_buf, dst], &push, 1, 1, 1).unwrap();
+        }
+        vk.submit_and_wait().unwrap();
+        let got_out = unsafe { std::slice::from_raw_parts(a_buf.mapped as *const f32, n) }.to_vec();
+        let splits_after = vk.split_submit_count();
+        assert_eq!(splits_after - splits_before, (rounds - 1) as u64);
+
+        for i in 0..n {
+            assert_eq!(
+                got_out[i].to_bits(),
+                ref_out[i].to_bits(),
+                "split_submit mismatch at idx {i}: got={} ref={}",
+                got_out[i],
+                ref_out[i]
+            );
+        }
+
+        vk.free_buffer(a_buf);
+        vk.free_buffer(b_buf);
+        vk.free_buffer(w_buf);
+    }
+
+    #[test]
+    fn device_lost_gates_subsequent_ops() {
+        let vk = VkContext::new().expect("VkContext::new");
+        assert!(!vk.is_device_lost());
+        vk.force_device_lost_for_test();
+        assert!(vk.is_device_lost());
+
+        let e1 = vk.begin_batch().unwrap_err();
+        assert!(e1.contains("VK_ERROR_DEVICE_LOST"), "unexpected begin_batch err: {e1}");
+        let e2 = vk.alloc_buffer(64, false).err().expect("alloc_buffer must fail on lost device");
+        assert!(e2.contains("VK_ERROR_DEVICE_LOST"), "unexpected alloc_buffer err: {e2}");
+        let e3 = vk.split_submit().unwrap_err();
+        assert!(e3.contains("VK_ERROR_DEVICE_LOST"), "unexpected split_submit err: {e3}");
+        let e4 = vk.submit_async().unwrap_err();
+        assert!(e4.contains("VK_ERROR_DEVICE_LOST"), "unexpected submit_async err: {e4}");
+        let e5 = vk.wait_fence().unwrap_err();
+        assert!(e5.contains("VK_ERROR_DEVICE_LOST"), "unexpected wait_fence err: {e5}");
     }
 }

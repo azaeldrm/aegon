@@ -33,6 +33,8 @@ use crate::vk::{MatKind, MatSlice, VkBuf, VkContext, VkPipelineObj};
 const SPV_DSPARK_ATTN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_dspark_attn.spv"));
 const SPV_DSPARK_MARKOV_S1: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vk_dspark_markov_s1.spv"));
+const SPV_DSPARK_MARKOV_S1_DP4A: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/vk_dspark_markov_s1_dp4a.spv"));
 const SPV_DSPARK_MARKOV_S2: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/vk_dspark_markov_s2.spv"));
 const SPV_MTP_Q8_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_mtp_q8_gemm.spv"));
@@ -115,17 +117,33 @@ struct DSparkPipelines {
 
 impl DSparkPipelines {
     fn create(vk: &VkContext) -> Result<Self, String> {
+        let markov_s1 = if vk.has_dp4a {
+            vk.create_compute_pipeline(
+                SPV_DSPARK_MARKOV_S1_DP4A,
+                5,
+                std::mem::size_of::<DSparkMarkovS1Push>() as u32,
+            )
+            .or_else(|_| {
+                vk.create_compute_pipeline(
+                    SPV_DSPARK_MARKOV_S1,
+                    5,
+                    std::mem::size_of::<DSparkMarkovS1Push>() as u32,
+                )
+            })?
+        } else {
+            vk.create_compute_pipeline(
+                SPV_DSPARK_MARKOV_S1,
+                5,
+                std::mem::size_of::<DSparkMarkovS1Push>() as u32,
+            )?
+        };
         Ok(Self {
             attn: vk.create_compute_pipeline(
                 SPV_DSPARK_ATTN,
                 5,
                 std::mem::size_of::<DSparkAttnPush>() as u32,
             )?,
-            markov_s1: vk.create_compute_pipeline(
-                SPV_DSPARK_MARKOV_S1,
-                5,
-                std::mem::size_of::<DSparkMarkovS1Push>() as u32,
-            )?,
+            markov_s1,
             markov_s2: vk.create_compute_pipeline(
                 SPV_DSPARK_MARKOV_S2,
                 2,

@@ -230,6 +230,75 @@ fn packed_f32_bytes(elems: usize) -> usize {
     align_up((elems * 4) as u64, DATA_ALIGN) as usize
 }
 
+/// Deterministic MAC estimate for one Qwen3.5/GqaDense/LFM/Granite layer at batch `b`
+/// and starting KV position `pos0`, used to split long GPU submissions at layer boundaries.
+fn qwen35_layer_macs(cfg: &Qwen35Config, layer: &VkQwen35Layer, b: usize, pos0: usize) -> u64 {
+    let b64 = b as u64;
+    let hs = cfg.hidden_size as u64;
+    let mat = |m: &MatSlice| (m.rows as u64).saturating_mul(m.cols as u64).saturating_mul(b64);
+    let op_macs = match &layer.spec {
+        VkLayerSpec::DeltaNet { qkv, gate, ssm_out, .. } => {
+            let n_vh = cfg.ssm_num_v_heads as u64;
+            let d_k = cfg.ssm_state_size as u64;
+            let d_v = cfg.ssm_v_head_dim() as u64;
+            mat(qkv)
+                .saturating_add(mat(gate))
+                .saturating_add(mat(ssm_out))
+                .saturating_add(2u64.saturating_mul(b64).saturating_mul(n_vh).saturating_mul(hs))
+                .saturating_add(2u64.saturating_mul(b64).saturating_mul(n_vh).saturating_mul(d_k).saturating_mul(d_v))
+        }
+        VkLayerSpec::FullAttn { q, k, v, o, head_gate_vec4, sliding_window, .. } => {
+            let n_heads = cfg.num_attention_heads as u64;
+            let hd = cfg.head_dim as u64;
+            let eff_seq = if *sliding_window > 0 {
+                ((pos0 + b) as u64).min(*sliding_window as u64)
+            } else {
+                (pos0 + b) as u64
+            };
+            let gate_macs = if *head_gate_vec4 != u32::MAX {
+                b64.saturating_mul(n_heads).saturating_mul(hs)
+            } else {
+                0
+            };
+            mat(q)
+                .saturating_add(mat(k))
+                .saturating_add(mat(v))
+                .saturating_add(mat(o))
+                .saturating_add(gate_macs)
+                .saturating_add(2u64.saturating_mul(b64).saturating_mul(n_heads).saturating_mul(eff_seq).saturating_mul(hd))
+        }
+        VkLayerSpec::ShortConv { in_proj, out_proj, kernel, .. } => {
+            mat(in_proj)
+                .saturating_add(mat(out_proj))
+                .saturating_add(b64.saturating_mul(hs).saturating_mul(*kernel as u64))
+        }
+    };
+    let ffn_macs = match &layer.ffn {
+        VkFfnSpec::Dense { gate, up, down, .. } => {
+            mat(gate).saturating_add(mat(up)).saturating_add(mat(down))
+        }
+        VkFfnSpec::Moe { shared, .. } => {
+            let mut acc = 0u64;
+            if let Some(moe_cfg) = &cfg.moe {
+                let ne = moe_cfg.num_experts as u64;
+                let tk = moe_cfg.top_k as u64;
+                let ei = moe_cfg.expert_intermediate as u64;
+                acc = acc
+                    .saturating_add(b64.saturating_mul(ne).saturating_mul(hs))
+                    .saturating_add(3u64.saturating_mul(b64).saturating_mul(tk).saturating_mul(hs).saturating_mul(ei));
+            }
+            if let Some(sh) = shared {
+                acc = acc
+                    .saturating_add(mat(&sh.gate))
+                    .saturating_add(mat(&sh.up))
+                    .saturating_add(mat(&sh.down));
+            }
+            acc
+        }
+    };
+    op_macs.saturating_add(ffn_macs)
+}
+
 pub struct Qwen35VulkanModel {
     pub weights: WeightSource,
     pub cfg: Qwen35Config,
@@ -1375,7 +1444,15 @@ impl Qwen35VulkanSession {
 
         let mut dn_idx = 0u32;
         let mut sc_idx = 0u32;
+        let max_submit_macs = vk.max_submit_macs();
+        let mut accum_macs = 0u64;
         for (l_idx, layer) in m.layers.iter().enumerate() {
+            let l_macs = qwen35_layer_macs(cfg, layer, b, pos0);
+            if accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
+                vk.split_submit()?;
+                accum_macs = 0;
+            }
+            accum_macs = accum_macs.saturating_add(l_macs);
             let attn_slab = &m.slabs[layer.attn_slab_idx];
             let post_op_norm_slab = &m.slabs[layer.post_op_norm_slab_idx];
             let post_attn_norm_slab = &m.slabs[layer.post_attn_norm_slab_idx];
@@ -1978,6 +2055,12 @@ impl Qwen35VulkanSession {
         }
 
         if compute_logits {
+            let lm_macs = (cfg.vocab_size as u64)
+                .saturating_mul(hs as u64)
+                .saturating_mul(b as u64);
+            if accum_macs > 0 && accum_macs.saturating_add(lm_macs) > max_submit_macs {
+                vk.split_submit()?;
+            }
             if m.layers.is_empty() {
                 vk.dispatch(
                     &vk.p_rmsnorm,
@@ -2604,7 +2687,15 @@ impl Qwen35VulkanSession {
                     vk.barrier();
                 }
 
+                let max_submit_macs = vk.max_submit_macs();
+                let mut accum_macs = 0u64;
                 for (l_idx, layer) in m.layers.iter().enumerate() {
+                    let l_macs = qwen35_layer_macs(cfg, layer, b, pos0);
+                    if accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
+                        vk.split_submit()?;
+                        accum_macs = 0;
+                    }
+                    accum_macs = accum_macs.saturating_add(l_macs);
                     let attn_slab = &m.slabs[layer.attn_slab_idx];
                     let post_op_norm_slab = &m.slabs[layer.post_op_norm_slab_idx];
                     let post_attn_norm_slab = &m.slabs[layer.post_attn_norm_slab_idx];
@@ -3114,6 +3205,13 @@ impl Qwen35VulkanSession {
                             b_u,
                             1,
                         )?;
+                    }
+                }
+
+                if is_final_chunk {
+                    let lm_macs = (cfg.vocab_size as u64).saturating_mul(hs as u64);
+                    if accum_macs > 0 && accum_macs.saturating_add(lm_macs) > max_submit_macs {
+                        vk.split_submit()?;
                     }
                 }
 

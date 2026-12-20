@@ -1379,6 +1379,8 @@ pub struct AegonSession {
     spec_max_k: usize,
     drafter: NgramDrafter,
     mtp_drafter: Option<MtpSessionDrafter>,
+    dspark_tap_layers: Vec<usize>,
+    dspark_paused_for_session: bool,
     mtp_kv_slots: MtpKvSlots,
     mtp_commit_tokens: Vec<u32>,
     mtp_commit_hiddens: Vec<f32>,
@@ -1770,6 +1772,8 @@ pub unsafe extern "C" fn aegon_session_create(
         spec_max_k,
         drafter: NgramDrafter::new(spec_max_k),
         mtp_drafter: None,
+        dspark_tap_layers: Vec::new(),
+        dspark_paused_for_session: false,
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -1912,12 +1916,16 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
             }
             if !s.speculative_enabled {
                 s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
                 return Ok(());
             }
             let dev_pref = mtp_device_pref();
             if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner {
                 if mtp_prefer_gpu() {
                     s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
                     let gpu_res = MtpHeadFormat::from_env().and_then(|head_fmt| {
                         Gemma4MtpVulkanDrafter::load_for_target(
                             dir,
@@ -1957,6 +1965,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Npu) {
                     // Free any previously attached drafter before mapping new DSP buffers.
                     s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
                     let npu_res = kv_va
                         .ok_or_else(|| {
                             "target Gemma 4 session has no statically mapped kv_dsp_va".to_string()
@@ -2031,6 +2041,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 }
                 if !s.speculative_enabled {
                     s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
                     s.inner.set_prefill_hidden_window(0);
                     let _ = s.inner.set_aux_hidden_layers(&[]);
                     return Ok(());
@@ -2044,6 +2056,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 }
 
                 s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
 
                 // Allow k up to 7 (bounded by block_size and backend verify batch capacity).
                 let max_wanted = match std::env::var("AEGON_SPEC_MAX_K").ok() {
@@ -2085,6 +2099,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                                 s.drafter = NgramDrafter::new(eff_max_k);
                                 s.spec_policy
                                     .reconfigure(eff_max_k, DraftCostModel::FixedPass);
+                                s.dspark_tap_layers = dcfg.target_layer_ids.clone();
+                                s.dspark_paused_for_session = false;
                                 s.mtp_drafter =
                                     Some(MtpSessionDrafter::DSparkGpu(Box::new(gpu_d)));
                                 return Ok(());
@@ -2167,6 +2183,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                                 s.drafter = NgramDrafter::new(npu_eff_max_k);
                                 s.spec_policy
                                     .reconfigure(npu_eff_max_k, DraftCostModel::FixedPass);
+                                s.dspark_tap_layers = dcfg.target_layer_ids.clone();
+                                s.dspark_paused_for_session = false;
                                 s.mtp_drafter =
                                     Some(MtpSessionDrafter::DSparkNpu(Box::new(npu_d)));
                                 return Ok(());
@@ -2209,6 +2227,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 s.drafter = NgramDrafter::new(eff_max_k);
                 s.spec_policy
                     .reconfigure(eff_max_k, DraftCostModel::FixedPass);
+                s.dspark_tap_layers = dcfg.target_layer_ids.clone();
+                s.dspark_paused_for_session = false;
                 s.mtp_drafter = Some(MtpSessionDrafter::DSpark(Box::new(drafter)));
                 return Ok(());
             }
@@ -2238,6 +2258,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
             }
             if !s.speculative_enabled {
                 s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
                 s.inner.set_prefill_hidden_window(0);
                 return Ok(());
             }
@@ -2245,6 +2267,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
             if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
                 if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu) {
                     s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
                     let gpu_res =
                         Qwen35MtpGpuConfig::from_env_for_hidden(vk_sess.model.cfg.hidden_size)
                             .and_then(|gpu_cfg| {
@@ -2293,6 +2317,8 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                         if try_npu {
                             // Free any previously attached drafter before mapping new DSP buffers.
                             s.mtp_drafter = None;
+                s.dspark_tap_layers.clear();
+                s.dspark_paused_for_session = false;
                             match Qwen35MtpDspDrafter::load_for_target(
                                 dir,
                                 hex_model,
@@ -2403,6 +2429,12 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
         if let Some(d) = &mut s.mtp_drafter {
             d.reset();
         }
+        if s.dspark_paused_for_session {
+            s.dspark_paused_for_session = false;
+            if !s.dspark_tap_layers.is_empty() {
+                let _ = s.inner.set_aux_hidden_layers(&s.dspark_tap_layers);
+            }
+        }
         s.spec_policy.start_conversation();
         s.spec_stats = AegonSpecStats::default();
         s.pending_tokens.clear();
@@ -2442,6 +2474,15 @@ pub unsafe extern "C" fn aegon_tokenize(
         }
     }
     AegonStatus::Ok
+}
+
+#[inline]
+fn backend_err_status(e: &str) -> AegonStatus {
+    if e.contains("context full") || e.contains("context length exceeded") {
+        AegonStatus::ErrContextFull
+    } else {
+        AegonStatus::ErrBackend
+    }
 }
 
 fn flush_qwen_pending(s: &mut AegonSession) -> Result<f64, String> {
@@ -2485,8 +2526,9 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
     };
 
     let t0 = Instant::now();
+    let dspark_active = !s.dspark_paused_for_session;
     let result = match s.mtp_drafter.as_mut() {
-        Some(MtpSessionDrafter::DSpark(d)) => {
+        Some(MtpSessionDrafter::DSpark(d)) if dspark_active => {
             let r = match spans {
                 [] => Ok(()),
                 [PrefillSpan::Tokens(tokens)] => {
@@ -2499,7 +2541,7 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
             }
             r
         }
-        Some(MtpSessionDrafter::DSparkGpu(d)) => {
+        Some(MtpSessionDrafter::DSparkGpu(d)) if dspark_active => {
             if let Err(e) = d.flush_pending_aux() {
                 set_last_error(format!("DSpark GPU prefill pending flush failed: {e}"));
                 return AegonStatus::ErrBackend;
@@ -2516,7 +2558,7 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
             }
             r
         }
-        Some(MtpSessionDrafter::DSparkNpu(d)) => {
+        Some(MtpSessionDrafter::DSparkNpu(d)) if dspark_active => {
             let r = match spans {
                 [] => Ok(()),
                 [PrefillSpan::Tokens(tokens)] => {
@@ -2536,15 +2578,9 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
         },
     };
     if let Err(e) = result {
-        let is_context_full = e.contains("context full") || e.contains("context length exceeded");
-        let is_backend =
-            !is_context_full && (e.contains("hybrid handoff") || e.contains("hybrid moe"));
+        let status = backend_err_status(&e);
         set_last_error(e);
-        return if is_backend {
-            AegonStatus::ErrBackend
-        } else {
-            AegonStatus::ErrContextFull
-        };
+        return status;
     }
     s.pending_tokens.clear();
     if count > 0 {
@@ -2819,19 +2855,30 @@ fn decode_step_inner(
             .map(|h| h.disable_ngram)
             .unwrap_or(false);
 
-        // 1. N-gram match first (free).
+        // 1. N-gram match first (free). Cap length with verify-cost-aware policy limit so
+        //    attaching a K=7 drafter never pushes N-gram into slow B=5..8 verify kernels.
         if !disable_ngram {
             s.drafter.draft_adaptive(&mut s.draft_buf);
-            if s.draft_buf.len() > room {
-                s.draft_buf.truncate(room);
+            let ngram_cap = if s.mtp_drafter.is_some() {
+                s.spec_policy.ngram_max_k(room)
+            } else {
+                room
+            };
+            if s.draft_buf.len() > ngram_cap {
+                s.draft_buf.truncate(ngram_cap);
             }
             if !s.draft_buf.is_empty() {
                 source = DraftSource::Ngram;
             }
         }
 
-        // 2. Otherwise MTP drafter (if attached) using AdaptiveSpecPolicy (or test forced K).
-        if s.draft_buf.is_empty() && s.mtp_drafter.is_some() {
+        // 2. Otherwise MTP drafter (if attached and not paused) using AdaptiveSpecPolicy (or test forced K).
+        let mtp_active = s.mtp_drafter.is_some()
+            && (!s.dspark_paused_for_session
+                || s.test_hooks
+                    .as_ref()
+                    .is_some_and(|h| !h.forced_k_pattern.is_empty()));
+        if s.draft_buf.is_empty() && mtp_active {
             let forced_k = s.test_hooks.as_ref().and_then(|h| {
                 if h.forced_k_pattern.is_empty() {
                     None
@@ -2843,6 +2890,17 @@ fn decode_step_inner(
                 Some(k) => (DraftPlan { k, is_probe: true }, true),
                 None => (s.spec_policy.choose_draft_k(room), false),
             };
+            if !is_forced
+                && s.spec_policy.is_drafting_stopped()
+                && !s.dspark_paused_for_session
+                && s.mtp_drafter.as_ref().is_some_and(|d| d.is_dspark())
+            {
+                s.dspark_paused_for_session = true;
+                let _ = s.inner.set_aux_hidden_layers(&[]);
+                if let Some(d) = s.mtp_drafter.as_mut() {
+                    d.reset();
+                }
+            }
             if plan.k > 0 {
                 let mut flush_ms = 0.0;
                 if !s.qwen_pending_tokens.is_empty() {
@@ -2903,10 +2961,10 @@ fn decode_step_inner(
                 if vk > 0 {
                     source = DraftSource::Mtp {
                         drafted_k,
-                        draft_ms,
+                        draft_ms: draft_ms + flush_ms,
                     };
                 } else {
-                    post_draft_plain = Some((drafted_k, draft_ms));
+                    post_draft_plain = Some((drafted_k, draft_ms + flush_ms));
                 }
             }
         }
@@ -2930,15 +2988,19 @@ fn decode_step_inner(
     s.test_step_idx = s.test_step_idx.wrapping_add(1);
 
     if !s.draft_buf.is_empty() {
-        if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
-            let t_fl = Instant::now();
-            if let Err(e) = d.flush_pending_aux() {
-                set_last_error(format!("DSpark GPU pending flush failed: {e}"));
-                return AegonStatus::ErrBackend;
+        let mut pre_verify_flush_ms = 0.0;
+        if !s.dspark_paused_for_session {
+            if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
+                let t_fl = Instant::now();
+                if let Err(e) = d.flush_pending_aux() {
+                    set_last_error(format!("DSpark GPU pending flush failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+                let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                pre_verify_flush_ms = fl_ms;
+                s.spec_stats.draft_ms += fl_ms;
+                s.decode_ms += fl_ms;
             }
-            let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-            s.spec_stats.draft_ms += fl_ms;
-            s.decode_ms += fl_ms;
         }
         s.inner.hint_draft_tokens(&s.draft_buf);
         let pos_before = s.inner.pos();
@@ -2955,8 +3017,9 @@ fn decode_step_inner(
                 .inner
                 .forward_verify_argmax(&s.verify_batch_buf, &mut s.verify_ids_buf)
             {
+                let status = backend_err_status(&e);
                 set_last_error(e);
-                return AegonStatus::ErrContextFull;
+                return status;
             }
             let eos_ids = s.inner.eos_token_ids();
             verify_draft_ids_eos(&s.draft_buf, &s.verify_ids_buf[..k + 1], eos_ids)
@@ -2965,8 +3028,9 @@ fn decode_step_inner(
                 .inner
                 .forward_verify_batch(&s.verify_batch_buf, &mut s.verify_logits_buf)
             {
+                let status = backend_err_status(&e);
                 set_last_error(e);
-                return AegonStatus::ErrContextFull;
+                return status;
             }
             let eos_ids = s.inner.eos_token_ids().to_vec();
             let logit_refs: Vec<&[f32]> = s.verify_logits_buf[..k + 1]
@@ -2992,7 +3056,11 @@ fn decode_step_inner(
             .eos_token_ids()
             .contains(outcome.emitted.last().unwrap());
 
-        if s.mtp_drafter.is_some() {
+        let mut verify_sync_ms = 0.0;
+        if s.mtp_drafter.is_some()
+            && !(s.dspark_paused_for_session
+                && s.mtp_drafter.as_ref().is_some_and(|d| d.is_dspark()))
+        {
             let t_sync = Instant::now();
             let acc = outcome.accepted_drafts;
             let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
@@ -3086,6 +3154,7 @@ fn decode_step_inner(
                 s.last_hidden.extend_from_slice(vh_last);
             }
             let sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            verify_sync_ms = sync_ms;
             s.spec_stats.draft_ms += sync_ms;
             s.decode_ms += sync_ms;
         }
@@ -3112,7 +3181,7 @@ fn decode_step_inner(
                 s.spec_stats.mtp_accepted += outcome.accepted_drafts as u64;
                 s.spec_policy.record_mtp_verify(
                     drafted_k,
-                    draft_ms,
+                    draft_ms + pre_verify_flush_ms + verify_sync_ms,
                     k,
                     verify_ms,
                     outcome.accepted_drafts,
@@ -3136,15 +3205,19 @@ fn decode_step_inner(
     }
 
     // Plain decode step (K = 0).
-    if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
-        let t_fl = Instant::now();
-        if let Err(e) = d.flush_pending_aux() {
-            set_last_error(format!("DSpark GPU pending flush failed: {e}"));
-            return AegonStatus::ErrBackend;
+    let mut plain_flush_ms = 0.0;
+    if !s.dspark_paused_for_session {
+        if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
+            let t_fl = Instant::now();
+            if let Err(e) = d.flush_pending_aux() {
+                set_last_error(format!("DSpark GPU pending flush failed: {e}"));
+                return AegonStatus::ErrBackend;
+            }
+            let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+            plain_flush_ms = fl_ms;
+            s.spec_stats.draft_ms += fl_ms;
+            s.decode_ms += fl_ms;
         }
-        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
-        s.spec_stats.draft_ms += fl_ms;
-        s.decode_ms += fl_ms;
     }
     let pos_before = s.inner.pos();
     let t_plain = Instant::now();
@@ -3152,14 +3225,16 @@ fn decode_step_inner(
         match s.inner.forward_token_argmax(tok) {
             Ok(id) => id,
             Err(e) => {
+                let status = backend_err_status(&e);
                 set_last_error(e);
-                return AegonStatus::ErrContextFull;
+                return status;
             }
         }
     } else {
         if let Err(e) = s.inner.forward_token(tok, true) {
+            let status = backend_err_status(&e);
             set_last_error(e);
-            return AegonStatus::ErrContextFull;
+            return status;
         }
         s.sampler.sample(s.inner.logits())
     };
@@ -3169,79 +3244,84 @@ fn decode_step_inner(
     s.decode_ms += plain_ms;
 
     if s.mtp_drafter.is_some() {
-        let t_sync = Instant::now();
-        let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
-            MtpSessionDrafter::Gemma4(drafter) => s
-                .inner
-                .read_mtp_kv(pos_before, pos_before + 1, &mut s.mtp_kv_slots)
-                .and_then(|()| {
-                    drafter.push_kv_range(
-                        pos_before,
-                        pos_before + 1,
-                        &s.mtp_kv_slots.sliding_k,
-                        &s.mtp_kv_slots.sliding_v,
-                        &s.mtp_kv_slots.full_k,
-                        &s.mtp_kv_slots.full_v,
-                    )
-                }),
-            MtpSessionDrafter::Gemma4Gpu(drafter) => {
-                drafter.set_kv_len(pos_before + 1);
-                Ok(())
-            }
-            MtpSessionDrafter::Gemma4Npu(drafter) => {
-                drafter.set_kv_len(pos_before + 1);
-                Ok(())
-            }
-            MtpSessionDrafter::DSpark(drafter) => {
-                let aux0 = s.inner.verify_aux_hidden(0);
-                drafter.ingest_aux_context(pos_before, 1, aux0)
-            }
-            MtpSessionDrafter::DSparkGpu(drafter) => s
-                .inner
-                .verify_aux_hidden_device()
-                .ok_or_else(|| {
-                    "DSpark GPU drafter requires verify_aux_hidden_device()".to_string()
-                })
-                .and_then(|view| drafter.defer_device_aux(pos_before, 1, view)),
-            MtpSessionDrafter::DSparkNpu(drafter) => {
-                if let Some(view) = s.inner.verify_aux_hidden_device()
-                    && view.dtype == AuxHiddenDtype::F32
-                    && view.rows >= 1
-                    && view.handle != 0
-                    && view.handle.saturating_add(view.byte_offset) <= u32::MAX as u64
-                {
-                    drafter.ingest_aux_device(pos_before, 1, view.handle + view.byte_offset)
-                } else {
+        let mut sync_ms = 0.0;
+        let skip_dspark_sync = s.dspark_paused_for_session
+            && s.mtp_drafter.as_ref().is_some_and(|d| d.is_dspark());
+        if !skip_dspark_sync {
+            let t_sync = Instant::now();
+            let sync_res: Result<(), String> = match s.mtp_drafter.as_mut().unwrap() {
+                MtpSessionDrafter::Gemma4(drafter) => s
+                    .inner
+                    .read_mtp_kv(pos_before, pos_before + 1, &mut s.mtp_kv_slots)
+                    .and_then(|()| {
+                        drafter.push_kv_range(
+                            pos_before,
+                            pos_before + 1,
+                            &s.mtp_kv_slots.sliding_k,
+                            &s.mtp_kv_slots.sliding_v,
+                            &s.mtp_kv_slots.full_k,
+                            &s.mtp_kv_slots.full_v,
+                        )
+                    }),
+                MtpSessionDrafter::Gemma4Gpu(drafter) => {
+                    drafter.set_kv_len(pos_before + 1);
+                    Ok(())
+                }
+                MtpSessionDrafter::Gemma4Npu(drafter) => {
+                    drafter.set_kv_len(pos_before + 1);
+                    Ok(())
+                }
+                MtpSessionDrafter::DSpark(drafter) => {
                     let aux0 = s.inner.verify_aux_hidden(0);
                     drafter.ingest_aux_context(pos_before, 1, aux0)
                 }
-            }
-            MtpSessionDrafter::Qwen35(_)
-            | MtpSessionDrafter::Qwen35Gpu(_)
-            | MtpSessionDrafter::Qwen35Npu(_) => {
-                if !qwen_step0_committed {
-                    s.qwen_pending_tokens.push(tok);
-                    s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
+                MtpSessionDrafter::DSparkGpu(drafter) => s
+                    .inner
+                    .verify_aux_hidden_device()
+                    .ok_or_else(|| {
+                        "DSpark GPU drafter requires verify_aux_hidden_device()".to_string()
+                    })
+                    .and_then(|view| drafter.defer_device_aux(pos_before, 1, view)),
+                MtpSessionDrafter::DSparkNpu(drafter) => {
+                    if let Some(view) = s.inner.verify_aux_hidden_device()
+                        && view.dtype == AuxHiddenDtype::F32
+                        && view.rows >= 1
+                        && view.handle != 0
+                        && view.handle.saturating_add(view.byte_offset) <= u32::MAX as u64
+                    {
+                        drafter.ingest_aux_device(pos_before, 1, view.handle + view.byte_offset)
+                    } else {
+                        let aux0 = s.inner.verify_aux_hidden(0);
+                        drafter.ingest_aux_context(pos_before, 1, aux0)
+                    }
                 }
-                Ok(())
+                MtpSessionDrafter::Qwen35(_)
+                | MtpSessionDrafter::Qwen35Gpu(_)
+                | MtpSessionDrafter::Qwen35Npu(_) => {
+                    if !qwen_step0_committed {
+                        s.qwen_pending_tokens.push(tok);
+                        s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
+                    }
+                    Ok(())
+                }
+            };
+            if let Err(e) = sync_res {
+                set_last_error(format!("MTP plain sync failed: {e}"));
+                return AegonStatus::ErrBackend;
             }
-        };
-        if let Err(e) = sync_res {
-            set_last_error(format!("MTP plain sync failed: {e}"));
-            return AegonStatus::ErrBackend;
+            if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
+                let vh0 = s.inner.verify_hidden(0);
+                s.last_hidden.clear();
+                s.last_hidden.extend_from_slice(vh0);
+            }
+            sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            s.spec_stats.draft_ms += sync_ms;
+            s.decode_ms += sync_ms;
         }
-        if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
-            let vh0 = s.inner.verify_hidden(0);
-            s.last_hidden.clear();
-            s.last_hidden.extend_from_slice(vh0);
-        }
-        let sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
-        s.spec_stats.draft_ms += sync_ms;
-        s.decode_ms += sync_ms;
 
         if let Some((drafted_k, draft_ms)) = post_draft_plain {
             s.spec_policy
-                .record_draft_then_plain(drafted_k, draft_ms, plain_ms);
+                .record_draft_then_plain(drafted_k, draft_ms + plain_flush_ms + sync_ms, plain_ms);
         } else {
             s.spec_policy.record_plain(plain_ms);
         }
@@ -3623,6 +3703,8 @@ pub fn session_create_vk_gemma4(
         spec_max_k,
         drafter: NgramDrafter::new(spec_max_k),
         mtp_drafter: None,
+        dspark_tap_layers: Vec::new(),
+        dspark_paused_for_session: false,
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -3674,6 +3756,8 @@ pub fn session_create_vk_qwen35(
         spec_max_k,
         drafter: NgramDrafter::new(spec_max_k),
         mtp_drafter: None,
+        dspark_tap_layers: Vec::new(),
+        dspark_paused_for_session: false,
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -4012,6 +4096,8 @@ pub fn session_create_hybrid_vk_gemma4(
         spec_max_k: aegon_core::spec_policy::DEFAULT_MAX_DRAFT_K,
         drafter: NgramDrafter::new(3),
         mtp_drafter: None,
+        dspark_tap_layers: Vec::new(),
+        dspark_paused_for_session: false,
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(4),
         mtp_commit_hiddens: Vec::new(),
@@ -4062,6 +4148,8 @@ pub fn session_create_hybrid_vk_qwen35(
         spec_max_k: aegon_core::spec_policy::DEFAULT_MAX_DRAFT_K,
         drafter: NgramDrafter::new(3),
         mtp_drafter: None,
+        dspark_tap_layers: Vec::new(),
+        dspark_paused_for_session: false,
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(4),
         mtp_commit_hiddens: Vec::new(),

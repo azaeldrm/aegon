@@ -213,6 +213,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(tmpl) => tmpl.format_user_turn(&prompt, think),
     };
 
+    let mut gen_err = false;
     let st = unsafe {
         aegon_generate_multimodal(
             session,
@@ -228,21 +229,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     if st != AegonStatus::Ok {
         eprintln!("Generation error: {}", last_err());
+        gen_err = true;
     }
     // Multi-turn: each --followup continues the same session with a new user turn.
-    for (ti, f) in followups.iter().enumerate() {
-        let turn = match chat_tmpl {
-            None => f.clone(),
-            Some(tmpl) => tmpl.format_followup_turn(f, think),
-        };
-        eprintln!("\n--- Turn {} ---", ti + 2);
-        let st = unsafe {
-            aegon_generate(session, turn.as_ptr().cast(), turn.len(), max_tokens, Some(print_cb), std::ptr::null_mut())
-        };
-        println!();
-        if st != AegonStatus::Ok {
-            eprintln!("Generation error (turn {}): {}", ti + 2, last_err());
-            break;
+    if !gen_err {
+        for (ti, f) in followups.iter().enumerate() {
+            let turn = match chat_tmpl {
+                None => f.clone(),
+                Some(tmpl) => tmpl.format_followup_turn(f, think),
+            };
+            eprintln!("\n--- Turn {} ---", ti + 2);
+            let st = unsafe {
+                aegon_generate(session, turn.as_ptr().cast(), turn.len(), max_tokens, Some(print_cb), std::ptr::null_mut())
+            };
+            println!();
+            if st != AegonStatus::Ok {
+                eprintln!("Generation error (turn {}): {}", ti + 2, last_err());
+                gen_err = true;
+                break;
+            }
         }
     }
 
@@ -366,6 +371,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         aegon_session_destroy(session);
         aegon_model_free(model);
         aegon_engine_destroy(engine);
+    }
+    if gen_err {
+        std::process::exit(1);
     }
     Ok(())
 }

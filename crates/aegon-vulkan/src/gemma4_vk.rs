@@ -53,6 +53,35 @@ struct VkGemma4Layer {
     ple_proj: Option<MatSlice>,
 }
 
+/// Deterministic MAC estimate for one Gemma 4 layer at batch `b` and starting KV position `pos0`,
+/// used to split long GPU submissions at layer boundaries without wall-clock checks.
+fn gemma4_layer_macs(cfg: &Gemma4Config, layer: &VkGemma4Layer, l: usize, b: usize, pos0: usize) -> u64 {
+    let b64 = b as u64;
+    let mat = |m: &MatSlice| (m.rows as u64).saturating_mul(m.cols as u64).saturating_mul(b64);
+    let n_heads = cfg.num_attention_heads as u64;
+    let hd = cfg.layer_head_dim(l) as u64;
+    let eff_seq = if layer.is_sliding {
+        ((pos0 + b) as u64).min(cfg.sliding_window as u64)
+    } else {
+        (pos0 + b) as u64
+    };
+    let mut acc = mat(&layer.q)
+        .saturating_add(layer.k.as_ref().map_or(0, mat))
+        .saturating_add(layer.v.as_ref().map_or(0, mat))
+        .saturating_add(mat(&layer.o))
+        .saturating_add(2u64.saturating_mul(b64).saturating_mul(n_heads).saturating_mul(eff_seq).saturating_mul(hd))
+        .saturating_add(mat(&layer.gate))
+        .saturating_add(mat(&layer.up))
+        .saturating_add(mat(&layer.down));
+    if let Some(pg) = &layer.ple_gate {
+        acc = acc.saturating_add(mat(pg));
+    }
+    if let Some(pp) = &layer.ple_proj {
+        acc = acc.saturating_add(mat(pp));
+    }
+    acc
+}
+
 pub struct Gemma4VulkanModel {
     pub weights: WeightSource,
     pub cfg: Gemma4Config,
@@ -882,8 +911,16 @@ impl Gemma4VulkanSession {
         }
 
         let sw = cfg.sliding_window as u32;
+        let max_submit_macs = vk.max_submit_macs();
+        let mut accum_macs = 0u64;
         for l in 0..max_layers {
             let layer = &m.layers[l];
+            let l_macs = gemma4_layer_macs(cfg, layer, l, b, pos0);
+            if accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
+                vk.split_submit()?;
+                accum_macs = 0;
+            }
+            accum_macs = accum_macs.saturating_add(l_macs);
             let slab = &m.slabs[layer.slab_idx];
             let hd = cfg.layer_head_dim(l) as u32;
             let n_heads = cfg.num_attention_heads as u32;
@@ -1155,6 +1192,12 @@ impl Gemma4VulkanSession {
         }
 
         if compute_logits {
+            let lm_macs = (cfg.vocab_size as u64)
+                .saturating_mul(hs as u64)
+                .saturating_mul(b as u64);
+            if accum_macs > 0 && accum_macs.saturating_add(lm_macs) > max_submit_macs {
+                vk.split_submit()?;
+            }
             if max_layers == 0 {
                 vk.dispatch(
                     &vk.p_rmsnorm,
@@ -1525,8 +1568,16 @@ impl Gemma4VulkanSession {
                     vk.barrier();
                 }
 
+                let max_submit_macs = vk.max_submit_macs();
+                let mut accum_macs = 0u64;
                 for l in 0..first_shared {
                     let layer = &m.layers[l];
+                    let l_macs = gemma4_layer_macs(cfg, layer, l, b, pos0);
+                    if accum_macs > 0 && accum_macs.saturating_add(l_macs) > max_submit_macs {
+                        vk.split_submit()?;
+                        accum_macs = 0;
+                    }
+                    accum_macs = accum_macs.saturating_add(l_macs);
                     let slab = &m.slabs[layer.slab_idx];
                     let hd = cfg.layer_head_dim(l) as u32;
                     let n_heads = cfg.num_attention_heads as u32;
