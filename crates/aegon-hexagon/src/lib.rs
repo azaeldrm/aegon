@@ -23,6 +23,196 @@ pub(crate) const MAT_DTYPE_Q3_G32: u32 = 1;
 pub(crate) const MAT_DTYPE_Q2_G32: u32 = 2;
 pub(crate) const MAT_DTYPE_Q2_G64: u32 = 3;
 
+pub(crate) const DENSE_LOGITS_HASH_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+const DENSE_LOGITS_HASH_PRIME: u64 = 0x100_0000_01b3;
+
+pub(crate) const AEGON_GEMV_FLAG_TOP2: u32 = 1;
+pub(crate) const DENSE_ARCH_GEMMA4: u32 = 0;
+pub(crate) const DENSE_ARCH_QWEN35: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DspTop2 {
+    pub best_id: u32,
+    pub best_bits: u32,
+    pub second_id: u32,
+    pub second_bits: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DspTop2>() == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DenseStepDesc {
+    pub arch: u32,
+    pub batch: u32,
+    pub pos0: u32,
+    pub num_slabs: u32,
+    pub hidden_size: u32,
+    pub vocab_size: u32,
+    pub num_layers: u32,
+    pub ple_dim: u32,
+    pub rms_norm_eps: f32,
+    pub mp_scale: f32,
+    pub inv_sqrt2: f32,
+    pub slab_descs_dsp_va: u32,
+    pub kv_state_dsp_va: u32,
+    pub snap_dsp_va: u32,
+    pub snap_step_stride: u32,
+    pub final_norm_dsp_va: u32,
+    pub ple_norm_dsp_va: u32,
+    pub ple_mp_dsp_va: u32,
+    pub ple_mp_is_q3: u32,
+    pub ple_mp_hi_off: u32,
+    pub ple_mp_sc_off: u32,
+    pub lm_head_dsp_va: u32,
+    pub lm_head_sc_off: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DenseStepDesc>() == 96);
+
+#[inline]
+pub(crate) fn hex_argmax_enabled() -> bool {
+    std::env::var("AEGON_HEX_ARGMAX")
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+#[inline]
+pub(crate) fn hex_onecall_enabled() -> bool {
+    std::env::var("AEGON_HEX_ONECALL")
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// Sequential IEEE-754 `f32` RMSNorm (`1.0 / sqrt(ss / n + eps)`) matching the DSP skeleton's
+/// `dsp_rmsnorm_exact` bit-for-bit across ARM64 and Hexagon v75.
+/// `aegon_cpu::kernels::rmsnorm` uses `powf(-0.5)`, which the DSP cannot reproduce: the two differ in the
+/// last bit for about a quarter of inputs, enough to flip a near-tied token now and then.
+#[inline]
+pub(crate) fn rmsnorm_exact(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let n = x.len();
+    let mut ss = 0.0f32;
+    for &v in x {
+        ss += v * v;
+    }
+    let inv = 1.0f32 / (ss / (n as f32) + eps).sqrt();
+    for i in 0..n {
+        out[i] = (x[i] * inv) * weight[i];
+    }
+}
+
+#[inline]
+pub(crate) fn ple_random_enabled() -> bool {
+    std::env::var("AEGON_PLE_RANDOM")
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// Process minor and major page fault counts from `getrusage(RUSAGE_SELF)`.
+/// Only invoked when `AEGON_PROFILE=1`.
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[inline]
+pub(crate) fn process_page_faults() -> (u64, u64) {
+    unsafe extern "C" {
+        fn getrusage(who: i32, usage: *mut i64) -> i32;
+    }
+    let mut ru = [0i64; 18];
+    if unsafe { getrusage(0, ru.as_mut_ptr()) } == 0 {
+        (ru[8].max(0) as u64, ru[9].max(0) as u64)
+    } else {
+        (0, 0)
+    }
+}
+
+#[cfg(not(all(unix, target_pointer_width = "64")))]
+#[inline]
+pub(crate) fn process_page_faults() -> (u64, u64) {
+    (0, 0)
+}
+
+/// Certify a DSP top-2 summary under Gemma 4's exact Padé [7/6] logit softcapping.
+/// Returns `Some(best_id)` when provably identical to `argmax_softcap_exact` on the full scores,
+/// or `None` when the caller must fall back to scanning full scores (non-finite values, saturation
+/// tie, or near-tie inside the Padé rounding envelope).
+#[inline]
+pub fn resolve_top2_softcap(top2: DspTop2, cap: f32) -> Option<u32> {
+    if cap <= 0.0 {
+        return Some(top2.best_id);
+    }
+    if (top2.flags & 1) != 0 || top2.best_bits == 0xff80_0000 {
+        return None;
+    }
+    if top2.second_bits == 0xff80_0000 {
+        return Some(top2.best_id);
+    }
+    let inv_cap = 1.0 / cap;
+    let best_raw = f32::from_bits(top2.best_bits);
+    let second_raw = f32::from_bits(top2.second_bits);
+    let sc_best = crate::gemma4_dsp::softcap_logit(best_raw, cap, inv_cap);
+    let sc_second = crate::gemma4_dsp::softcap_logit(second_raw, cap, inv_cap);
+    if sc_second + 1e-5 * cap < sc_best {
+        Some(top2.best_id)
+    } else {
+        None
+    }
+}
+
+#[inline]
+pub(crate) fn dense_profile_enabled() -> bool {
+    std::env::var("AEGON_PROFILE")
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.is_empty())
+        .unwrap_or(false)
+}
+
+#[inline]
+pub(crate) fn hash_logits_slice(mut h: u64, logits: &[f32]) -> u64 {
+    for &v in logits {
+        h = (h ^ v.to_bits() as u64).wrapping_mul(DENSE_LOGITS_HASH_PRIME);
+    }
+    h
+}
+
+#[inline]
+pub(crate) fn hash_top2_entry(mut h: u64, argmax_id: u32, top2: DspTop2) -> u64 {
+    for w in [
+        argmax_id,
+        top2.best_id,
+        top2.best_bits,
+        top2.second_id,
+        top2.second_bits,
+        top2.flags,
+    ] {
+        h = (h ^ w as u64).wrapping_mul(DENSE_LOGITS_HASH_PRIME);
+    }
+    h
+}
+
+/// Grow `v` to at least `len` zero-filled entries; never shrinks.
+#[inline]
+pub(crate) fn grow_zeroed(v: &mut Vec<f32>, len: usize) {
+    if v.len() < len {
+        v.resize(len, 0.0);
+    }
+}
+
+#[inline]
+pub(crate) fn ticks_to_ms(ticks: u64) -> f64 {
+    (ticks as f64 / 19_200_000.0) * 1e3
+}
+
+#[inline]
+pub(crate) fn elapsed_ms(t: Option<std::time::Instant>) -> f64 {
+    t.map_or(0.0, |t0| t0.elapsed().as_secs_f64() * 1e3)
+}
+
 #[inline]
 pub(crate) fn pack_mat_dtype(mask: &mut u32, slot: u32, dtype: u32) {
     debug_assert!(dtype <= 3 && slot < 16);

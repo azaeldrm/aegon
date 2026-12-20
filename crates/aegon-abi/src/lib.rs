@@ -221,6 +221,9 @@ impl HybridBackendSession for Gemma4HexagonSession {
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         Gemma4HexagonSession::forward_token(self, token_id, compute_logits)
     }
+    fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        Gemma4HexagonSession::forward_token_argmax(self, token_id)
+    }
     fn logits(&self) -> &[f32] { &self.logits }
     fn can_speculative_verify(&self, batch_len: usize) -> bool {
         Gemma4HexagonSession::can_speculative_verify(self, batch_len)
@@ -247,6 +250,9 @@ impl HybridBackendSession for Gemma4HexagonSession {
     }
     fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
         Gemma4HexagonSession::read_mtp_kv(self, from, to, out)
+    }
+    fn hint_draft_tokens(&self, tokens: &[u32]) {
+        Gemma4HexagonSession::hint_ple_tokens(self, tokens);
     }
 }
 
@@ -348,6 +354,9 @@ impl HybridBackendSession for Qwen35HexagonSession {
     }
     fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
         Qwen35HexagonSession::forward_token(self, token_id, compute_logits)
+    }
+    fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        Qwen35HexagonSession::forward_token_argmax(self, token_id)
     }
     fn logits(&self) -> &[f32] { &self.logits }
     fn can_speculative_verify(&self, batch_len: usize) -> bool {
@@ -710,6 +719,10 @@ impl SessionInner {
             self,
             SessionInner::Gemma4Vulkan(_)
                 | SessionInner::Qwen35Vulkan(_)
+                | SessionInner::Gemma4Hexagon(_)
+                | SessionInner::Qwen35Hexagon(_)
+                | SessionInner::Gemma4Hybrid(_)
+                | SessionInner::Qwen35Hybrid(_)
                 | SessionInner::Gemma4HybridVk(_)
                 | SessionInner::Qwen35HybridVk(_)
         )
@@ -718,6 +731,10 @@ impl SessionInner {
         match self {
             SessionInner::Gemma4Vulkan(s) => s.forward_token_argmax(token_id),
             SessionInner::Qwen35Vulkan(s) => s.forward_token_argmax(token_id),
+            SessionInner::Gemma4Hexagon(s) => s.forward_token_argmax(token_id),
+            SessionInner::Qwen35Hexagon(s) => s.forward_token_argmax(token_id),
+            SessionInner::Gemma4Hybrid(s) => s.forward_token_argmax(token_id),
+            SessionInner::Qwen35Hybrid(s) => s.forward_token_argmax(token_id),
             SessionInner::Gemma4HybridVk(s) => s.forward_token_argmax(token_id),
             SessionInner::Qwen35HybridVk(s) => s.forward_token_argmax(token_id),
             _ => unreachable!(),
@@ -751,6 +768,13 @@ impl SessionInner {
             SessionInner::Gemma4HybridVk(s) => s.forward_verify_argmax(tokens, out_ids),
             SessionInner::Qwen35HybridVk(s) => s.forward_verify_argmax(tokens, out_ids),
             _ => unreachable!(),
+        }
+    }
+    fn hint_draft_tokens(&self, tokens: &[u32]) {
+        match self {
+            SessionInner::Gemma4Hexagon(s) => s.hint_ple_tokens(tokens),
+            SessionInner::Gemma4Hybrid(s) => s.hint_draft_tokens(tokens),
+            _ => {}
         }
     }
     fn speculative_room(&self, max_k: usize) -> usize {
@@ -2179,6 +2203,7 @@ fn decode_step_inner(
     s.test_step_idx = s.test_step_idx.wrapping_add(1);
 
     if !s.draft_buf.is_empty() {
+        s.inner.hint_draft_tokens(&s.draft_buf);
         let pos_before = s.inner.pos();
         let k = s.draft_buf.len();
         s.verify_batch_buf.clear();

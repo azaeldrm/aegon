@@ -618,6 +618,7 @@ _Static_assert(VTCM_TOTAL_USED_BYTES <= (4u * 1024u * 1024u),                  "
 #define JOB_KIND_STEP_LINK_SYNC          76u
 #define JOB_KIND_F32_GEMV_UDMA           78u
 #define JOB_KIND_HC_NORM_QUANT           79u
+#define JOB_KIND_HVX_SETTLE              100u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -664,6 +665,7 @@ typedef struct {
     uint32_t row_stride;
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
     uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
+    uint32_t top2_mode;      // 0=write out[rows], 1=reduce top-2 into g_ctx.thr_top2[tid][0]
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } gemv_job_t;
@@ -842,9 +844,195 @@ typedef struct {
     float *out;              // [batch * rows]
     uint32_t udma_mode;      // 0=l2fetch, 1=UDMA src_bypass=1, 2=UDMA src_bypass=0
     uint32_t udma_tile_cap;  // 0 => UDMA_DEFAULT_TILE_CAP (64)
+    uint32_t top2_mode;      // 0=write out[batch*rows], 1=reduce top-2 into g_ctx.thr_top2[tid][0..batch]
     volatile uint32_t udma_status;
     volatile uint32_t udma_flags;
 } q4_gemm_batch_job_t;
+
+/* AEGON_TOP2_BEGIN */
+#define AEGON_TOP2_MAX_B     4u
+#define AEGON_TOP2_TILE_ROWS 256u
+#define AEGON_GEMV_FLAG_TOP2 1u
+
+typedef struct {
+    uint32_t best_id;      // lowest index achieving best_bits (0 if all entries are -Inf/NaN)
+    uint32_t best_bits;    // IEEE-754 f32 bits of max value (0xff800000 = -Inf if none > -Inf)
+    uint32_t second_id;    // lowest index achieving second_bits (0xffffffff if none strictly < best)
+    uint32_t second_bits;  // IEEE-754 f32 bits of max value strictly < best (0xff800000 = -Inf if none)
+    uint32_t flags;        // bit 0: has_non_finite (any NaN or +/-Inf encountered)
+    uint32_t reserved;
+} aegon_top2_t;
+_Static_assert(sizeof(aegon_top2_t) == 24u, "aegon_top2_t ABI size mismatch");
+
+static inline int aegon_f32_bits_is_non_finite(uint32_t u) {
+    return (u & 0x7f800000u) == 0x7f800000u;
+}
+
+static inline int aegon_f32_bits_is_nan(uint32_t u) {
+    return (u & 0x7fffffffu) > 0x7f800000u;
+}
+
+// Total order key for non-NaN IEEE-754 binary32 values, normalizing -0.0 to +0.0.
+// Safe under -ffinite-math-only because all comparisons happen on uint32_t bits.
+static inline uint32_t aegon_f32_bits_order_key(uint32_t u) {
+    if (u == 0x80000000u) u = 0u;
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+static inline void aegon_top2_init(aegon_top2_t *st) {
+    st->best_id     = 0u;
+    st->best_bits   = 0xff800000u;
+    st->second_id   = 0xffffffffu;
+    st->second_bits = 0xff800000u;
+    st->flags       = 0u;
+    st->reserved    = 0u;
+}
+
+static inline int32_t aegon_top2_hvx_thresh(uint32_t sec_bits) {
+    if (sec_bits == 0xff800000u) return (int32_t)0x80000000u; // -Inf: every finite lane passes
+    if (sec_bits == 0x00000000u || sec_bits == 0x80000000u) return -2; // conservative for -0.0 / +0.0
+    return (sec_bits & 0x80000000u) ? (int32_t)(sec_bits ^ 0x7fffffffu) : (int32_t)sec_bits;
+}
+
+static inline void aegon_top2_update_slice(
+    aegon_top2_t *st, const float *vals, uint32_t base_idx, uint32_t count
+) {
+    uint32_t best_id   = st->best_id;
+    uint32_t best_bits = st->best_bits;
+    uint32_t kb        = aegon_f32_bits_order_key(best_bits);
+    uint32_t sec_id    = st->second_id;
+    uint32_t sec_bits  = st->second_bits;
+    uint32_t ks        = aegon_f32_bits_order_key(sec_bits);
+    uint32_t flags     = st->flags;
+    int32_t  thresh    = aegon_top2_hvx_thresh(sec_bits);
+
+    uint32_t i = 0u;
+    if (count >= 32u) {
+        const uint32_t aligned = (((uintptr_t)vals) & 127u) == 0u;
+        const HVX_Vector v_zero     = Q6_V_vzero();
+        const HVX_Vector v_7fffffff = Q6_V_vsplat_R(0x7fffffff);
+        const HVX_Vector v_7f800000 = Q6_V_vsplat_R(0x7f800000);
+        const HVX_Vector v_7f7fffff = Q6_V_vsplat_R(0x7f7fffff);
+        const HVX_Vector v_sign_bit = Q6_V_vsplat_R((int32_t)0x80000000u);
+
+        for (; i + 32u <= count; i += 32u) {
+            HVX_Vector v = aligned
+                ? *(const HVX_Vector *)(vals + i)
+                : hvx_load_unaligned(vals + i);
+
+            // Signed-ordered int32 map for all finite lanes; any NaN/Inf maps to INT32_MAX (0x7fffffff).
+            HVX_Vector v_pos     = Q6_Vw_vmax_VwVw(v, v_zero);
+            HVX_Vector v_neg     = Q6_Vw_vmin_VwVw(v, v_zero);
+            HVX_Vector v_neg_ord = Q6_Vw_vmin_VwVw(Q6_V_vxor_VV(v_neg, v_7fffffff), v_zero);
+            HVX_Vector v_ord     = Q6_V_vor_VV(v_pos, v_neg_ord);
+            HVX_Vector v_exp     = Q6_V_vand_VV(v, v_7f800000);
+            HVX_Vector v_nf_mask = Q6_Vw_vmin_VwVw(Q6_Vw_vsub_VwVw(v_7f7fffff, v_exp), v_zero);
+            HVX_Vector v_key     = Q6_Vw_vmax_VwVw(v_ord, Q6_V_vxor_VV(v_nf_mask, v_sign_bit));
+
+            v_key = Q6_Vw_vmax_VwVw(v_key, Q6_V_vror_VR(v_key, 64));
+            v_key = Q6_Vw_vmax_VwVw(v_key, Q6_V_vror_VR(v_key, 32));
+            v_key = Q6_Vw_vmax_VwVw(v_key, Q6_V_vror_VR(v_key, 16));
+            v_key = Q6_Vw_vmax_VwVw(v_key, Q6_V_vror_VR(v_key, 8));
+            v_key = Q6_Vw_vmax_VwVw(v_key, Q6_V_vror_VR(v_key, 4));
+            int32_t vmax_key = Q6_R_vextract_VR(v_key, 0);
+
+            if (__builtin_expect(vmax_key == 0x7fffffff || vmax_key > thresh, 0)) {
+                for (uint32_t j = 0u; j < 32u; j++) {
+                    uint32_t u;
+                    __builtin_memcpy(&u, vals + i + j, sizeof(u));
+                    if (__builtin_expect(aegon_f32_bits_is_non_finite(u), 0)) {
+                        flags |= 1u;
+                        if (aegon_f32_bits_is_nan(u)) continue;
+                    }
+                    uint32_t k = aegon_f32_bits_order_key(u);
+                    if (k > ks) {
+                        if (k > kb) {
+                            if (best_bits != 0xff800000u) {
+                                sec_id   = best_id;
+                                sec_bits = best_bits;
+                                ks       = kb;
+                                thresh   = aegon_top2_hvx_thresh(sec_bits);
+                            }
+                            best_id   = base_idx + i + j;
+                            best_bits = u;
+                            kb        = k;
+                        } else if (k < kb) {
+                            sec_id   = base_idx + i + j;
+                            sec_bits = u;
+                            ks       = k;
+                            thresh   = aegon_top2_hvx_thresh(sec_bits);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (; i < count; i++) {
+        uint32_t u;
+        __builtin_memcpy(&u, vals + i, sizeof(u));
+        if (__builtin_expect(aegon_f32_bits_is_non_finite(u), 0)) {
+            flags |= 1u;
+            if (aegon_f32_bits_is_nan(u)) continue;
+        }
+        uint32_t k = aegon_f32_bits_order_key(u);
+        if (__builtin_expect(k > ks, 0)) {
+            if (k > kb) {
+                if (best_bits != 0xff800000u) {
+                    sec_id   = best_id;
+                    sec_bits = best_bits;
+                    ks       = kb;
+                }
+                best_id   = base_idx + i;
+                best_bits = u;
+                kb        = k;
+            } else if (k < kb) {
+                sec_id   = base_idx + i;
+                sec_bits = u;
+                ks       = k;
+            }
+        }
+    }
+
+    st->best_id     = best_id;
+    st->best_bits   = best_bits;
+    st->second_id   = sec_id;
+    st->second_bits = sec_bits;
+    st->flags       = flags;
+}
+
+static inline void aegon_top2_update_second(
+    aegon_top2_t *st, uint32_t cand_id, uint32_t cand_bits
+) {
+    if (cand_bits == 0xff800000u) return;
+    uint32_t kc = aegon_f32_bits_order_key(cand_bits);
+    uint32_t ks = aegon_f32_bits_order_key(st->second_bits);
+    if (kc > ks || (kc == ks && st->second_bits != 0xff800000u && cand_id < st->second_id)) {
+        st->second_id   = cand_id;
+        st->second_bits = cand_bits;
+    }
+}
+
+// Merge rhs into acc, where all row indices in rhs are strictly greater than all in acc.
+static inline void aegon_top2_merge(aegon_top2_t *acc, const aegon_top2_t *rhs) {
+    acc->flags |= rhs->flags;
+    uint32_t ka = aegon_f32_bits_order_key(acc->best_bits);
+    uint32_t kr = aegon_f32_bits_order_key(rhs->best_bits);
+    if (kr > ka) {
+        uint32_t prev_id   = acc->best_id;
+        uint32_t prev_bits = acc->best_bits;
+        acc->best_id     = rhs->best_id;
+        acc->best_bits   = rhs->best_bits;
+        acc->second_id   = rhs->second_id;
+        acc->second_bits = rhs->second_bits;
+        aegon_top2_update_second(acc, prev_id, prev_bits);
+    } else if (kr < ka) {
+        aegon_top2_update_second(acc, rhs->best_id, rhs->best_bits);
+    } else {
+        aegon_top2_update_second(acc, rhs->second_id, rhs->second_bits);
+    }
+}
+/* AEGON_TOP2_END */
 
 typedef struct {
     const uint8_t *qs_all;
@@ -1097,7 +1285,10 @@ typedef struct {
     q4_moe_reduce_batch_job_t q4_red_b_job;
     const void *step_link_mem;
     hc_norm_quant_job_t hc_nq_job;
+    aegon_top2_t thr_top2[MAX_WORKERS][AEGON_TOP2_MAX_B];
 } dsp_ctx_t;
+
+static float g_top2_tile_out[MAX_WORKERS][AEGON_TOP2_MAX_B * AEGON_TOP2_TILE_ROWS] __attribute__((aligned(128)));
 
 static dsp_ctx_t g_ctx;
 // 32-token batched prefill activation buffers: interleaved [lo_0, hi_0, ...] with odd 129*128B stride (bank-staggered!)
@@ -2937,6 +3128,17 @@ static void run_hc_norm_quant_slice(uint32_t tid) {
     run_quant_slice(tid);
 }
 
+// Throwaway loads, multiplies and stores; the results are never used. See hvx_enter().
+static HVX_Vector g_hvx_settle_buf[MAX_WORKERS][16];
+static void run_hvx_settle_slice(uint32_t tid) {
+    volatile HVX_Vector *b = g_hvx_settle_buf[tid];
+    HVX_Vector one = hvx_splat_f32(1.0f);
+    for (uint32_t i = 0; i < 512u; i++) {
+        HVX_Vector v = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(b[i & 15u], one));
+        b[i & 15u] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(v, one));
+    }
+}
+
 // 4-thread pure-HVX Hyper-Connection sigmoid mix (eliminates 655,360 scalar expf@plt/tok on Qwen4!)
 __attribute__((noinline))
 static void run_hc_sigmoid_mix_slice(uint32_t tid) {
@@ -4611,6 +4813,12 @@ static void run_deltanet_batch_slice(uint32_t tid) {
     }
 }
 
+static void run_q4_gemv_fallback_top2(
+    const gemv_job_t *job, uint32_t r_start, uint32_t r_end,
+    HVX_Vector v_tail_mask, uint64_t *sc_pad64,
+    aegon_top2_t *st, float *tile_out
+);
+
 // Pure-HVX Q4_G32 GEMV dispatcher: ZERO stack spills, ZERO memcpy, ZERO store-load stalls!
 static void run_q4_gemv_slice(uint32_t tid) {
     const gemv_job_t *job = &g_ctx.job;
@@ -4640,6 +4848,17 @@ static void run_q4_gemv_slice(uint32_t tid) {
     uint32_t rem_u64 = rem_hvx << 1;
     uint32_t row_stride = job->row_stride;
     uint32_t aligned_q = (row_stride == 0) ? 1u : 0u;
+
+    if (job->top2_mode != 0u) {
+        HVX_Vector v_tm = v_zero;
+        if (rem_hvx > 0u) {
+            *(HVX_Vector *)sc_pad64 = v_zero;
+            for (uint32_t k = 0; k < rem_u64; k++) sc_pad64[k] = ~0ULL;
+            v_tm = *(const HVX_Vector *)sc_pad64;
+        }
+        run_q4_gemv_fallback_top2(job, r0, r1, v_tm, sc_pad64, &g_ctx.thr_top2[tid][0], g_top2_tile_out[tid]);
+        return;
+    }
 
     if (row_stride == 0 && rem_hvx == 0u) {
         if (n_blk64 == 1u) {
@@ -5082,6 +5301,47 @@ static void run_q2k_experts_slice(uint32_t tid) {
 
 // 4-HVX Batched Multi-Token Q4_G32 GEMM (2x4 peak-GOPS + bank-staggered VTCM + tid-staggered tiles!)
 __attribute__((noinline))
+static void run_q4_gemm_batch_fallback_top2(
+    const q4_gemm_batch_job_t *jb, uint32_t r_start, uint32_t r_end,
+    HVX_Vector v_tail_mask, uint64_t *sc_pad64, uint32_t tid,
+    aegon_top2_t *thr_top2, float *tile_out
+) {
+    uint32_t rows = jb->rows;
+    uint32_t cols = jb->cols;
+    uint32_t batch = jb->batch;
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    uint32_t rem_hvx = (cols >> 8) & 7u;
+
+    uint32_t r1_fast_global = r_end;
+    if (rem_hvx > 0u && r1_fast_global == rows) {
+        uint32_t row_sc_bytes = n_groups << 1;
+        uint32_t tail_safe = (256u + row_sc_bytes - 1u) / row_sc_bytes;
+        uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
+        if (r1_fast_global > limit) r1_fast_global = (limit > r_start) ? limit : r_start;
+    }
+
+    for (uint32_t r_cur = r_start; r_cur < r_end; ) {
+        uint32_t take = r_end - r_cur;
+        if (take > AEGON_TOP2_TILE_ROWS) take = AEGON_TOP2_TILE_ROWS;
+        uint32_t fast_take = 0u;
+        if (r_cur < r1_fast_global) {
+            fast_take = r1_fast_global - r_cur;
+            if (fast_take > take) fast_take = take;
+        }
+        run_q4_gemm_batch_range_core(
+            jb->qs_all + (size_t)r_cur * q_stride,
+            jb->sc_all + (size_t)r_cur * n_groups,
+            tile_out, AEGON_TOP2_TILE_ROWS, 0u, take, fast_take,
+            cols, batch, v_tail_mask, sc_pad64, tid, 1u
+        );
+        for (uint32_t t = 0u; t < batch; t++) {
+            aegon_top2_update_slice(&thr_top2[t], tile_out + (size_t)t * AEGON_TOP2_TILE_ROWS, r_cur, take);
+        }
+        r_cur += take;
+    }
+}
+
 static void run_q4_gemm_batch_slice(uint32_t tid) {
     const q4_gemm_batch_job_t *jb = &g_ctx.gemm_b_job;
     uint32_t nt = g_ctx.n_threads;
@@ -5104,6 +5364,11 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
         *(HVX_Vector *)sc_pad64 = v_zero;
         for (uint32_t k = 0; k < rem_u64; k++) sc_pad64[k] = ~0ULL;
         v_tail_mask = *(const HVX_Vector *)sc_pad64;
+    }
+
+    if (jb->top2_mode != 0u) {
+        run_q4_gemm_batch_fallback_top2(jb, r0, r1, v_tail_mask, sc_pad64, tid, g_ctx.thr_top2[tid], g_top2_tile_out[tid]);
+        return;
     }
 
     uint32_t r1_fast = r1;
@@ -5145,6 +5410,7 @@ static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     uint32_t tile_cap = jb->udma_tile_cap ? jb->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
     if (tile_rows > tile_cap) tile_rows = tile_cap;
+    if (jb->top2_mode != 0u && tile_rows > AEGON_TOP2_TILE_ROWS) tile_rows = AEGON_TOP2_TILE_ROWS;
     tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
@@ -5198,16 +5464,20 @@ static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
         if (rc != UDMA_OK) {
             sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
             __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
-            uint32_t r1_fast_fb = r1;
-            if (rem_hvx > 0u && r1_fast_fb == rows) {
-                uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
-                uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
-                if (r1_fast_fb > limit) r1_fast_fb = (limit > r_cur) ? limit : r_cur;
+            if (jb->top2_mode != 0u) {
+                run_q4_gemm_batch_fallback_top2(jb, r_cur, r1, v_tail_mask, sc_pad64, tid, g_ctx.thr_top2[tid], g_top2_tile_out[tid]);
+            } else {
+                uint32_t r1_fast_fb = r1;
+                if (rem_hvx > 0u && r1_fast_fb == rows) {
+                    uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
+                    uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
+                    if (r1_fast_fb > limit) r1_fast_fb = (limit > r_cur) ? limit : r_cur;
+                }
+                run_q4_gemm_batch_range_core(
+                    jb->qs_all, jb->sc_all, jb->out, rows, r_cur, r1, r1_fast_fb,
+                    cols, batch, v_tail_mask, sc_pad64, tid, 1u
+                );
             }
-            run_q4_gemm_batch_range_core(
-                jb->qs_all, jb->sc_all, jb->out, rows, r_cur, r1, r1_fast_fb,
-                cols, batch, v_tail_mask, sc_pad64, tid, 1u
-            );
             break;
         }
 
@@ -5227,10 +5497,21 @@ static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
 
         const uint8_t *qs_tile = slot_buf[cur];
         const uint16_t *sc_tile = (const uint16_t *)(slot_buf[cur] + 96u * 1024u);
-        run_q4_gemm_batch_range_core(
-            qs_tile, sc_tile, jb->out + r_cur, rows, 0u, take_cur, take_cur,
-            cols, batch, v_tail_mask, sc_pad64, tid, 0u
-        );
+        if (jb->top2_mode != 0u) {
+            float *tile_out = g_top2_tile_out[tid];
+            run_q4_gemm_batch_range_core(
+                qs_tile, sc_tile, tile_out, AEGON_TOP2_TILE_ROWS, 0u, take_cur, take_cur,
+                cols, batch, v_tail_mask, sc_pad64, tid, 0u
+            );
+            for (uint32_t t = 0u; t < batch; t++) {
+                aegon_top2_update_slice(&g_ctx.thr_top2[tid][t], tile_out + (size_t)t * AEGON_TOP2_TILE_ROWS, r_cur, take_cur);
+            }
+        } else {
+            run_q4_gemm_batch_range_core(
+                qs_tile, sc_tile, jb->out + r_cur, rows, 0u, take_cur, take_cur,
+                cols, batch, v_tail_mask, sc_pad64, tid, 0u
+            );
+        }
 
         r_cur = r_next;
         take_cur = take_next;
@@ -6576,6 +6857,50 @@ static void run_q4_gemv_fallback_range(
     }
 }
 
+static void run_q4_gemv_fallback_top2(
+    const gemv_job_t *job, uint32_t r_start, uint32_t r_end,
+    HVX_Vector v_tail_mask, uint64_t *sc_pad64,
+    aegon_top2_t *st, float *tile_out
+) {
+    if (r_start >= r_end) return;
+    uint32_t rows = job->rows;
+    uint32_t cols = job->cols;
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    uint32_t sc_row_bytes = n_groups << 1;
+    uint32_t rem_hvx = (cols >> 8) & 7u;
+
+    uint32_t r_fast_end = r_end;
+    if (rem_hvx > 0u && r_fast_end == rows) {
+        uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
+        uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
+        if (r_fast_end > limit) r_fast_end = (limit > r_start) ? limit : r_start;
+    }
+
+    for (uint32_t r_cur = r_start; r_cur < r_fast_end; ) {
+        uint32_t take = r_fast_end - r_cur;
+        if (take > AEGON_TOP2_TILE_ROWS) take = AEGON_TOP2_TILE_ROWS;
+        run_q4_gemv_subblock(
+            job->qs_all + (size_t)r_cur * q_stride,
+            job->sc_all + (size_t)r_cur * n_groups,
+            tile_out, take, cols, 1u, v_tail_mask, sc_pad64
+        );
+        aegon_top2_update_slice(st, tile_out, r_cur, take);
+        r_cur += take;
+    }
+    for (uint32_t r_cur = r_fast_end; r_cur < r_end; ) {
+        uint32_t take = r_end - r_cur;
+        if (take > AEGON_TOP2_TILE_ROWS) take = AEGON_TOP2_TILE_ROWS;
+        run_q4_gemv_subblock(
+            job->qs_all + (size_t)r_cur * q_stride,
+            job->sc_all + (size_t)r_cur * n_groups,
+            tile_out, take, cols, 0u, v_tail_mask, sc_pad64
+        );
+        aegon_top2_update_slice(st, tile_out, r_cur, take);
+        r_cur += take;
+    }
+}
+
 // Hardware User DMA (hvx_udma.inc) double-buffered LPDDR5X -> 8 MB VTCM Q4_G32 GEMV!
 // Each HVX thread ping-pongs 128 KB tiles (qs + sc chained in 1 DMA launch) straight into 318 GB/s VTCM!
 // Uses bounded dmpoll wait + sticky g_udma_disabled + seamless l2fetch fallback on timeout/error.
@@ -6600,6 +6925,7 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
     uint32_t tile_rows = max_q_rows < max_s_rows ? max_q_rows : max_s_rows;
     uint32_t tile_cap = job->udma_tile_cap ? job->udma_tile_cap : UDMA_DEFAULT_TILE_CAP;
     if (tile_rows > tile_cap) tile_rows = tile_cap;
+    if (job->top2_mode != 0u && tile_rows > AEGON_TOP2_TILE_ROWS) tile_rows = AEGON_TOP2_TILE_ROWS;
     tile_rows &= ~1u;
 
     if (__atomic_load_n(&g_udma_disabled, __ATOMIC_ACQUIRE) != 0u
@@ -6656,7 +6982,11 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
         if (rc != UDMA_OK) {
             sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
             __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
-            run_q4_gemv_fallback_range(job, r_cur, r1, v_tail_mask, sc_pad64);
+            if (job->top2_mode != 0u) {
+                run_q4_gemv_fallback_top2(job, r_cur, r1, v_tail_mask, sc_pad64, &g_ctx.thr_top2[tid][0], g_top2_tile_out[tid]);
+            } else {
+                run_q4_gemv_fallback_range(job, r_cur, r1, v_tail_mask, sc_pad64);
+            }
             break;
         }
 
@@ -6677,7 +7007,13 @@ static void run_q4_gemv_udma_slice(uint32_t tid) {
         // Compute current tile directly from 318 GB/s VTCM (ZERO l2fetch!) while next tile streams!
         const uint8_t *qs_tile = slot_buf[cur];
         const uint16_t *sc_tile = (const uint16_t *)(slot_buf[cur] + 96u * 1024u);
-        run_q4_gemv_subblock_vtcm(qs_tile, sc_tile, job->out + r_cur, take_cur, cols, v_tail_mask);
+        if (job->top2_mode != 0u) {
+            float *tile_out = g_top2_tile_out[tid];
+            run_q4_gemv_subblock_vtcm(qs_tile, sc_tile, tile_out, take_cur, cols, v_tail_mask);
+            aegon_top2_update_slice(&g_ctx.thr_top2[tid][0], tile_out, r_cur, take_cur);
+        } else {
+            run_q4_gemv_subblock_vtcm(qs_tile, sc_tile, job->out + r_cur, take_cur, cols, v_tail_mask);
+        }
 
         r_cur = r_next;
         take_cur = take_next;
@@ -7986,6 +8322,7 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_STEP_LINK_SYNC:         run_step_link_sync_slice(tid); break;
         case JOB_KIND_F32_GEMV_UDMA:          run_f32_gemv_udma_slice(tid); break;
         case JOB_KIND_HC_NORM_QUANT:          run_hc_norm_quant_slice(tid); break;
+        case JOB_KIND_HVX_SETTLE:             run_hvx_settle_slice(tid); break;
         default: break;
     }
 }
@@ -7993,7 +8330,7 @@ static inline void run_worker_job(uint32_t tid) {
 // Wait until this thread's earlier memory accesses are complete, so the other threads see them.
 // LLVM emits no barrier for release or seq_cst atomics on Hexagon, and HVX reads can still miss another
 // thread's recent stores. On S24 Ultra a worker read `g_q4_h_streams` before the caller's copy had
-// landed, about once in 50 tokens; `barrier` made it rarer, `syncht` stopped it.
+// landed; `barrier` made it rarer, `syncht` stopped it. (For wrong first jobs after a pause see hvx_enter().)
 static inline void thread_handoff_sync(void) {
     __asm__ volatile("syncht" ::: "memory");
 }
@@ -8039,6 +8376,28 @@ static inline void dispatch_current_job(void) {
     thread_handoff_sync();
 }
 
+// Lock HVX for an op. Returns 1 if the caller must unlock.
+//
+// The first HVX work after a pause can go wrong on S24 Ultra: one vector instruction on a worker thread
+// loses its result, so 32 floats come out as whatever the register held before. On the 35B this hit
+// up to 1 in 50 tokens and changed the text. Waiting does not help (16 of 1679 first jobs wrong after a
+// 20 us wait); doing HVX work does (0 of 1725 after this job, which takes 10 us).
+#define HVX_IDLE_TICKS 1920u // 100 us at 19.2 MHz
+static uint64_t g_hvx_last_op_end; // utimer at the end of the last op, 0 before the first one
+__attribute__((noinline)) static int hvx_enter(void) {
+    int locked = (qurt_hvx_lock && qurt_hvx_lock(1) == 0) ? 1 : 0;
+    if (g_hvx_last_op_end == 0u || read_utimer() - g_hvx_last_op_end > HVX_IDLE_TICKS) {
+        g_ctx.job_kind = JOB_KIND_HVX_SETTLE;
+        dispatch_current_job();
+    }
+    return locked;
+}
+
+static void hvx_leave(int locked) {
+    g_hvx_last_op_end = read_utimer();
+    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+}
+
 // S24 Ultra (2026-12-17): UDMA loses on [512x2048] (0.64-0.87x, setup latency dominates) and wins
 // from [1024x2048] fused GLU / [6144x1536] GEMV up. Plain GEMVs below 1.5 M weights stay on l2fetch.
 #define UDMA_MIN_GEMV_ELEMS (1536u * 1024u)
@@ -8065,6 +8424,7 @@ static void dispatch_q4_gemv(const uint8_t *qs_all, const uint16_t *sc_all, uint
     g_ctx.job.row_stride = row_stride;
     g_ctx.job.udma_mode = 0u;
     g_ctx.job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
+    g_ctx.job.top2_mode = 0u;
     g_ctx.job.udma_status = 0u;
     g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = out;
@@ -8084,12 +8444,52 @@ static void dispatch_q4_gemv_udma(
     g_ctx.job.row_stride = row_stride;
     g_ctx.job.udma_mode = udma_mode;
     g_ctx.job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
+    g_ctx.job.top2_mode = 0u;
     g_ctx.job.udma_status = 0u;
     g_ctx.job.udma_flags = 0u;
     g_ctx.job.out = out;
     dispatch_current_job();
     if (out_dm_status) *out_dm_status |= g_ctx.job.udma_status;
     if (out_sw_flags)  *out_sw_flags  |= g_ctx.job.udma_flags;
+}
+
+static void dispatch_q4_gemv_top2_mode(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
+    aegon_top2_t *out_top2, uint32_t udma_mode, uint32_t tile_cap,
+    uint32_t *out_dm_status, uint32_t *out_sw_flags
+) {
+    for (uint32_t t = 0u; t < MAX_WORKERS; t++) aegon_top2_init(&g_ctx.thr_top2[t][0]);
+    g_ctx.job_kind = (udma_mode != 0u) ? JOB_KIND_GEMV_UDMA : JOB_KIND_GEMV;
+    g_ctx.job.qs_all = qs_all;
+    g_ctx.job.sc_all = sc_all;
+    g_ctx.job.rows = rows;
+    g_ctx.job.cols = cols;
+    g_ctx.job.row_stride = 0u;
+    g_ctx.job.udma_mode = udma_mode;
+    g_ctx.job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
+    g_ctx.job.top2_mode = 1u;
+    g_ctx.job.udma_status = 0u;
+    g_ctx.job.udma_flags = 0u;
+    g_ctx.job.out = NULL;
+    dispatch_current_job();
+    if (out_dm_status) *out_dm_status |= g_ctx.job.udma_status;
+    if (out_sw_flags)  *out_sw_flags  |= g_ctx.job.udma_flags;
+    aegon_top2_t merged = g_ctx.thr_top2[0][0];
+    for (uint32_t tid = 1u; tid < g_ctx.n_threads; tid++) {
+        aegon_top2_merge(&merged, &g_ctx.thr_top2[tid][0]);
+    }
+    *out_top2 = merged;
+}
+
+static void dispatch_q4_gemv_top2_maybe_udma(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
+    aegon_top2_t *out_top2
+) {
+    uint32_t mode = (udma_runtime_ready()
+        && udma_gemv_big_enough(rows, cols)
+        && cols >= 256u
+        && (cols & 255u) == 0u) ? g_udma_default_mode : 0u;
+    dispatch_q4_gemv_top2_mode(qs_all, sc_all, rows, cols, out_top2, mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
 }
 
 // Reusable Phase B entry point: automatically selects UDMA when globally enabled, probed OK, and not tripped.
@@ -8855,9 +9255,9 @@ static uint64_t udma_apply_init_flags(uint32_t udma_flags) {
     g_ctx.job_kind    = JOB_KIND_UDMA_PROBE;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     dispatch_current_job();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     uint32_t dm_st = pj->dm_status_acc;
     uint32_t out_flags = 0u;
@@ -8987,17 +9387,21 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t sc_off = p[2];
     uint32_t iters = p[3] ? p[3] : 1u;
     uint32_t mat_dsp_va = (pra[2].buf.nLen >= 20u) ? p[4] : 0u;
-    uint32_t has_udma_mode = (pra[2].buf.nLen >= 24u) ? 1u : 0u;
+    uint32_t has_udma_mode = (pra[2].buf.nLen >= 24u && p[5] != 0xffffffffu) ? 1u : 0u;
     uint32_t udma_mode     = has_udma_mode ? p[5] : 0u;
     uint32_t udma_tile_cap = (pra[2].buf.nLen >= 28u && p[6] > 0u) ? p[6] : UDMA_DEFAULT_TILE_CAP;
+    uint32_t flags         = (pra[2].buf.nLen >= 32u) ? p[7] : 0u;
+    uint32_t top2_mode     = (flags & AEGON_GEMV_FLAG_TOP2) ? 1u : 0u;
+    if (top2_mode && (rows == 0u || (cols & 255u) != 0u || pra[n_in].buf.nLen < sizeof(aegon_top2_t))) return -2;
     const uint8_t *mat = mat_dsp_va ? (const uint8_t *)(uintptr_t)mat_dsp_va : (const uint8_t *)pra[0].buf.pv;
     const float *x = (const float *)pra[1].buf.pv;
 
     float *y = (float *)pra[n_in].buf.pv;
+    aegon_top2_t *y_top2 = (aegon_top2_t *)pra[n_in].buf.pv;
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
 
     uint32_t udma_status_acc = 0u;
     uint32_t udma_flags_acc  = 0u;
@@ -9005,7 +9409,17 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t t0 = read_utimer();
     for (uint32_t it = 0; it < iters; it++) {
         dispatch_quant_act(x, cols);
-        if (has_udma_mode) {
+        if (top2_mode) {
+            if (has_udma_mode) {
+                uint32_t eff_mode = (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) ? udma_mode : 0u;
+                dispatch_q4_gemv_top2_mode(
+                    mat, (const uint16_t *)(mat + sc_off), rows, cols, y_top2,
+                    eff_mode, udma_tile_cap, &udma_status_acc, &udma_flags_acc
+                );
+            } else {
+                dispatch_q4_gemv_top2_maybe_udma(mat, (const uint16_t *)(mat + sc_off), rows, cols, y_top2);
+            }
+        } else if (has_udma_mode) {
             if (udma_mode != 0u && g_ctx.vtcm_bytes >= UDMA_VTCM_MIN_BYTES) {
                 dispatch_q4_gemv_udma(
                     mat, (const uint16_t *)(mat + sc_off), rows, cols, 0u, y,
@@ -9022,7 +9436,7 @@ static int op_q4_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
 
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     uint64_t mat_bytes = (uint64_t)rows * (uint64_t)(cols / 2 + (cols / 32) * 2);
     stats[0] = c1 - c0;
@@ -9107,33 +9521,24 @@ typedef struct {
 // out[0]: h_out[hidden_size] (float)
 // out[1]: kv_buf (or 4-byte dummy when sd->kv_dsp_va != 0 via remote_mem_map)
 // out[2]: uint64_t[11] { cycles, utimer_ticks, layers_run, status, sub-op ticks[7] }
-static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
-    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
-    const slab_desc_t *sd = (const slab_desc_t *)pra[1].buf.pv;
-    const uint8_t *slab = sd->slab_dsp_va
-        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
-        : (const uint8_t *)pra[0].buf.pv;
-    const float *aux = (const float *)pra[2].buf.pv;
-    const float *h_in = (const float *)pra[3].buf.pv;
-    float *h_out = (float *)pra[n_in].buf.pv;
-    uint8_t *kv_buf = sd->kv_dsp_va
-        ? (uint8_t *)(uintptr_t)sd->kv_dsp_va
-        : (uint8_t *)pra[n_in + 1].buf.pv;
-    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
-
+static void run_gemma4_slab_b1_body(
+    const uint8_t *slab,
+    const slab_desc_t *sd,
+    uint32_t pos,
+    const float *cos_s,
+    const float *sin_s,
+    const float *cos_f,
+    const float *sin_f,
+    const float *ple_slab,
+    uint8_t *kv_buf,
+    uint64_t sub_ticks[7]
+) {
     uint32_t hs = sd->hidden_size;
     uint32_t inter = sd->intermediate_size;
     uint32_t n_heads = sd->num_heads;
     uint32_t n_kv = sd->num_kv_heads;
     uint32_t ple_dim = sd->ple_dim;
-    uint32_t pos = sd->pos;
     float eps = sd->rms_norm_eps;
-
-    const float *cos_s = aux + 0;
-    const float *sin_s = aux + 128;
-    const float *cos_f = aux + 256;
-    const float *sin_f = aux + 512;
-    const float *ple_slab = aux + 768;
 
     // L1D+L2-cached activation buffers (576 KB total, fits 100% inside Hexagon 1 MB L2 + 32 KB L1D!)
     // Avoids scalar->VTCM uncached stalls on rmsnorm, GeGLU, RoPE, residual adds, and GEMV out[r] stores!
@@ -9153,13 +9558,6 @@ static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     float *head_tmp = (float *)(vbase + 308u * 1024u); //  4 KB
     float *scores   = (float *)(vbase + 320u * 1024u); // 4 * 64 KB (256 KB per-thread scores in VTCM!)
 
-    __builtin_memcpy(h, h_in, hs * sizeof(float));
-
-    int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
-
-    uint64_t c0 = read_upcycle();
-    uint64_t t0 = read_utimer();
     uint64_t acc_qkv = 0, acc_attn = 0, acc_o = 0, acc_gu = 0, acc_geglu = 0, acc_down = 0, acc_ple = 0;
 
     (void)norm_buf;
@@ -9352,9 +9750,46 @@ static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     }
 
+    sub_ticks[0] += acc_qkv;
+    sub_ticks[1] += acc_attn;
+    sub_ticks[2] += acc_o;
+    sub_ticks[3] += acc_gu;
+    sub_ticks[4] += acc_geglu;
+    sub_ticks[5] += acc_down;
+    sub_ticks[6] += acc_ple;
+}
+
+static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
+    const slab_desc_t *sd = (const slab_desc_t *)pra[1].buf.pv;
+    const uint8_t *slab = sd->slab_dsp_va
+        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
+        : (const uint8_t *)pra[0].buf.pv;
+    const float *aux = (const float *)pra[2].buf.pv;
+    const float *h_in = (const float *)pra[3].buf.pv;
+    float *h_out = (float *)pra[n_in].buf.pv;
+    uint8_t *kv_buf = sd->kv_dsp_va
+        ? (uint8_t *)(uintptr_t)sd->kv_dsp_va
+        : (uint8_t *)pra[n_in + 1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
+    uint32_t hs = sd->hidden_size;
+    float *h = (float *)(g_l2_scratch + 0u);
+    uint64_t sub_ticks[7] = {0};
+
+    __builtin_memcpy(h, h_in, hs * sizeof(float));
+
+    int locked = 0;
+    locked = hvx_enter();
+
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+    run_gemma4_slab_b1_body(
+        slab, sd, sd->pos, aux + 0, aux + 128, aux + 256, aux + 512, aux + 768,
+        kv_buf, sub_ticks
+    );
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     __builtin_memcpy(h_out, h, hs * sizeof(float));
     stats[0] = c1 - c0;
@@ -9362,13 +9797,7 @@ static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[2] = sd->num_layers;
     stats[3] = 0;
     if (pra[n_in + 2].buf.nLen >= 11u * sizeof(uint64_t)) {
-        stats[4] = acc_qkv;
-        stats[5] = acc_attn;
-        stats[6] = acc_o;
-        stats[7] = acc_gu;
-        stats[8] = acc_geglu;
-        stats[9] = acc_down;
-        stats[10] = acc_ple;
+        for (uint32_t k = 0u; k < 7u; k++) stats[4u + k] = sub_ticks[k];
     }
     return 0;
 }
@@ -9472,20 +9901,15 @@ static void hvx_f32_gemv_small(const float *mat, const float *x, uint32_t rows, 
 // out[0]: h_out[hidden_size]
 // out[1]: state_buf (or 4B dummy if state_dsp_va != 0)
 // out[2]: uint64_t[8] { cycles, utimer_ticks, layers_run, status, t_dn, t_attn, t_mlp, t_misc }
-static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
-    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
-    const qwen35_slab_desc_t *sd = (const qwen35_slab_desc_t *)pra[1].buf.pv;
-    const uint8_t *slab = sd->slab_dsp_va
-        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
-        : (const uint8_t *)pra[0].buf.pv;
-    const float *aux = (const float *)pra[2].buf.pv;
-    const float *h_in = (const float *)pra[3].buf.pv;
-    float *h_out = (float *)pra[n_in].buf.pv;
-    uint8_t *state_buf = sd->state_dsp_va
-        ? (uint8_t *)(uintptr_t)sd->state_dsp_va
-        : (uint8_t *)pra[n_in + 1].buf.pv;
-    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
-
+static void run_qwen35_slab_b1_body(
+    const uint8_t *slab,
+    const qwen35_slab_desc_t *sd,
+    uint32_t pos,
+    const float *cos_t,
+    const float *sin_t,
+    uint8_t *state_buf,
+    uint64_t sub_ticks[3]
+) {
     uint32_t hs = sd->hidden_size;
     uint32_t inter = sd->intermediate_size;
     uint32_t n_heads = sd->num_heads;
@@ -9501,12 +9925,8 @@ static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t d_v = inner / n_vh;
     uint32_t qk_dim = n_kh * d_k;
     uint32_t qkv_dim = 2u * qk_dim + inner;
-    uint32_t pos = sd->pos;
     float eps = sd->rms_norm_eps;
     float attn_scale = 1.0f / dsp_sqrtf((float)hd);
-
-    const float *cos_t = aux + 0;
-    const float *sin_t = aux + 64;
 
     // L1D+L2-cached activation scratchpad (676 KB <= 768 KB g_l2_scratch!)
     uint8_t *vbase = g_l2_scratch;
@@ -9526,13 +9946,6 @@ static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     float *scores        = (float *)(vbase + 420u * 1024u); // 256 KB (4 * 64 KB)
     float alpha_buf[64], beta_buf[64];
 
-    __builtin_memcpy(h, h_in, hs * sizeof(float));
-
-    int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
-
-    uint64_t c0 = read_upcycle();
-    uint64_t t0 = read_utimer();
     uint64_t acc_dn = 0, acc_attn = 0, acc_mlp = 0;
 
     if (sd->num_layers > 0u) {
@@ -9707,9 +10120,39 @@ static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         acc_mlp += read_utimer() - ts1;
     }
 
+    sub_ticks[0] += acc_dn;
+    sub_ticks[1] += acc_attn;
+    sub_ticks[2] += acc_mlp;
+}
+
+static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
+    const qwen35_slab_desc_t *sd = (const qwen35_slab_desc_t *)pra[1].buf.pv;
+    const uint8_t *slab = sd->slab_dsp_va
+        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
+        : (const uint8_t *)pra[0].buf.pv;
+    const float *aux = (const float *)pra[2].buf.pv;
+    const float *h_in = (const float *)pra[3].buf.pv;
+    float *h_out = (float *)pra[n_in].buf.pv;
+    uint8_t *state_buf = sd->state_dsp_va
+        ? (uint8_t *)(uintptr_t)sd->state_dsp_va
+        : (uint8_t *)pra[n_in + 1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
+    uint32_t hs = sd->hidden_size;
+    float *h = (float *)(g_l2_scratch + 0u);
+    uint64_t sub_ticks[3] = {0};
+
+    __builtin_memcpy(h, h_in, hs * sizeof(float));
+
+    int locked = 0;
+    locked = hvx_enter();
+
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+    run_qwen35_slab_b1_body(slab, sd, sd->pos, aux + 0, aux + 64, state_buf, sub_ticks);
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     __builtin_memcpy(h_out, h, hs * sizeof(float));
     stats[0] = c1 - c0;
@@ -9717,9 +10160,9 @@ static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     stats[2] = sd->num_layers;
     stats[3] = 0;
     if (pra[n_in + 2].buf.nLen >= 7u * sizeof(uint64_t)) {
-        stats[4] = acc_dn;
-        stats[5] = acc_attn;
-        stats[6] = acc_mlp;
+        stats[4] = sub_ticks[0];
+        stats[5] = sub_ticks[1];
+        stats[6] = sub_ticks[2];
     }
     return 0;
 }
@@ -10257,7 +10700,7 @@ static int op_run_qwen4_layer_start(remote_arg *pra, uint32_t n_in, uint32_t n_o
     __builtin_memcpy(g_q4_h_streams, h_in, (size_t)L->hc_count * L->hidden_size * sizeof(float));
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
@@ -10265,7 +10708,7 @@ static int op_run_qwen4_layer_start(remote_arg *pra, uint32_t n_in, uint32_t n_o
 
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     if (n_out >= 3u && pra[n_in + 2u].buf.nLen >= (size_t)L->hidden_size * sizeof(float)) {
         __builtin_memcpy(pra[n_in + 2u].buf.pv, g_q4_mixed_in, (size_t)L->hidden_size * sizeof(float));
@@ -10299,7 +10742,7 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
     uint32_t hc = D->hc;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
@@ -10363,7 +10806,7 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     if (D->return_h_streams == 1u) {
         __builtin_memcpy(h_out, g_q4_h_streams, (size_t)hc * hs * sizeof(float));
@@ -10402,11 +10845,56 @@ static inline void dispatch_q4_gemm_b_mode(
     g_ctx.gemm_b_job.out = out;
     g_ctx.gemm_b_job.udma_mode = udma_mode;
     g_ctx.gemm_b_job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
+    g_ctx.gemm_b_job.top2_mode = 0u;
     g_ctx.gemm_b_job.udma_status = 0u;
     g_ctx.gemm_b_job.udma_flags = 0u;
     dispatch_current_job();
     if (out_dm_status) *out_dm_status |= g_ctx.gemm_b_job.udma_status;
     if (out_sw_flags)  *out_sw_flags  |= g_ctx.gemm_b_job.udma_flags;
+}
+
+static inline void dispatch_q4_gemm_b_top2_mode(
+    const uint8_t *qs_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, aegon_top2_t *out_top2,
+    uint32_t udma_mode, uint32_t tile_cap, uint32_t *out_dm_status, uint32_t *out_sw_flags
+) {
+    for (uint32_t tid = 0u; tid < MAX_WORKERS; tid++) {
+        for (uint32_t t = 0u; t < batch; t++) aegon_top2_init(&g_ctx.thr_top2[tid][t]);
+    }
+    g_ctx.job_kind = (udma_mode != 0u) ? JOB_KIND_Q4_GEMM_B_UDMA : JOB_KIND_Q4_GEMM_B;
+    g_ctx.gemm_b_job.qs_all = qs_all;
+    g_ctx.gemm_b_job.sc_all = sc_all;
+    g_ctx.gemm_b_job.rows = rows;
+    g_ctx.gemm_b_job.cols = cols;
+    g_ctx.gemm_b_job.batch = batch;
+    g_ctx.gemm_b_job.out = NULL;
+    g_ctx.gemm_b_job.udma_mode = udma_mode;
+    g_ctx.gemm_b_job.udma_tile_cap = tile_cap ? tile_cap : UDMA_DEFAULT_TILE_CAP;
+    g_ctx.gemm_b_job.top2_mode = 1u;
+    g_ctx.gemm_b_job.udma_status = 0u;
+    g_ctx.gemm_b_job.udma_flags = 0u;
+    dispatch_current_job();
+    if (out_dm_status) *out_dm_status |= g_ctx.gemm_b_job.udma_status;
+    if (out_sw_flags)  *out_sw_flags  |= g_ctx.gemm_b_job.udma_flags;
+    for (uint32_t t = 0u; t < batch; t++) {
+        aegon_top2_t merged = g_ctx.thr_top2[0][t];
+        for (uint32_t tid = 1u; tid < g_ctx.n_threads; tid++) {
+            aegon_top2_merge(&merged, &g_ctx.thr_top2[tid][t]);
+        }
+        out_top2[t] = merged;
+    }
+}
+
+static inline void dispatch_q4_gemm_b_top2(
+    const uint8_t *qs_all, const uint16_t *sc_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, aegon_top2_t *out_top2
+) {
+    uint32_t mode = (udma_runtime_ready()
+        && udma_gemv_big_enough(rows, cols)
+        && batch <= UDMA_MAX_GEMM_B
+        && cols >= 256u
+        && (cols & 255u) == 0u) ? g_udma_default_mode : 0u;
+    dispatch_q4_gemm_b_top2_mode(qs_all, sc_all, rows, cols, batch, out_top2, mode, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
 }
 
 static inline void dispatch_q4_gemm_b(
@@ -10578,22 +11066,40 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t dsp_va = params[4];
     uint32_t udma_req = (pra[2].buf.nLen >= 24u) ? params[5] : 0u;
     uint32_t udma_tile_cap = (pra[2].buf.nLen >= 28u && params[6] > 0u) ? params[6] : UDMA_DEFAULT_TILE_CAP;
+    uint32_t flags = (pra[2].buf.nLen >= 32u) ? params[7] : 0u;
+    uint32_t top2_mode = (flags & AEGON_GEMV_FLAG_TOP2) ? 1u : 0u;
     if (batch == 0u || batch > MAX_PREFILL_B || cols > 16384u || (cols & 255u) != 0u) return -2;
+    if (top2_mode && (rows == 0u || batch > AEGON_TOP2_MAX_B || pra[n_in].buf.nLen < (size_t)batch * sizeof(aegon_top2_t))) return -2;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
     const float *x_all = (const float *)pra[1].buf.pv;
     float *y_all = (float *)pra[n_in].buf.pv;
+    aegon_top2_t *y_top2 = (aegon_top2_t *)pra[n_in].buf.pv;
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint32_t udma_status_acc = 0u;
     uint32_t udma_flags_acc = 0u;
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
     dispatch_quant_xb(x_all, batch, cols);
-    if (udma_req == 1u || udma_req == 2u) {
+    if (top2_mode) {
+        if (udma_req == 1u || udma_req == 2u) {
+            dispatch_q4_gemm_b_top2_mode(
+                w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2,
+                udma_req, udma_tile_cap, &udma_status_acc, &udma_flags_acc
+            );
+        } else if (udma_req == 3u) {
+            dispatch_q4_gemm_b_top2_mode(
+                w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2,
+                0u, UDMA_DEFAULT_TILE_CAP, NULL, NULL
+            );
+        } else {
+            dispatch_q4_gemm_b_top2(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2);
+        }
+    } else if (udma_req == 1u || udma_req == 2u) {
         dispatch_q4_gemm_b_mode(
             w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
             udma_req, udma_tile_cap, &udma_status_acc, &udma_flags_acc
@@ -10609,7 +11115,7 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
@@ -10648,7 +11154,7 @@ static int op_q2_g32_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint32_t udma_status_acc = 0u;
     uint32_t udma_flags_acc  = 0u;
 
@@ -10667,7 +11173,7 @@ static int op_q2_g32_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
@@ -10691,20 +11197,17 @@ static int op_q2_g32_gemv(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 // out[0]: h_out_batch[B * hidden_size]
 // out[1]: state_buf (or 4B dummy if state_dsp_va != 0)
 // out[2]: uint64_t[8] stats
-static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
-    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
-    const qwen35_slab_desc_t *sd = (const qwen35_slab_desc_t *)pra[1].buf.pv;
-    const uint8_t *slab = sd->slab_dsp_va
-        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
-        : (const uint8_t *)pra[0].buf.pv;
-    const float *aux_all = (const float *)pra[2].buf.pv;
-    const float *h_in = (const float *)pra[3].buf.pv;
-    float *h_out = (float *)pra[n_in].buf.pv;
-    uint8_t *state_buf = sd->state_dsp_va
-        ? (uint8_t *)(uintptr_t)sd->state_dsp_va
-        : (uint8_t *)pra[n_in + 1].buf.pv;
-    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
-
+static int run_qwen35_slab_batch_body(
+    const uint8_t *slab,
+    const qwen35_slab_desc_t *sd,
+    uint32_t pos0,
+    uint32_t batch,
+    const float *aux_all,
+    uint8_t *state_buf,
+    uint8_t *snap_buf,
+    uint32_t snap_stride_f32,
+    uint64_t sub_ticks[3]
+) {
     uint32_t hs = sd->hidden_size;
     uint32_t inter = sd->intermediate_size;
     uint32_t n_heads = sd->num_heads;
@@ -10720,16 +11223,8 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     uint32_t d_v = inner / n_vh;
     uint32_t qk_dim = n_kh * d_k;
     uint32_t qkv_dim = 2u * qk_dim + inner;
-    uint32_t pos0 = sd->pos;
     float eps = sd->rms_norm_eps;
     float attn_scale = 1.0f / dsp_sqrtf((float)hd);
-
-    uint32_t batch = pra[3].buf.nLen / (hs * (uint32_t)sizeof(float));
-    if (batch == 0u || batch > MAX_PREFILL_B) return -2;
-    uint8_t *snap_buf = (sd->snap_dsp_va != 0u && batch >= 2u && batch <= 4u)
-        ? (uint8_t *)(uintptr_t)sd->snap_dsp_va
-        : NULL;
-    uint32_t snap_stride_f32 = sd->snap_step_stride >> 2;
 
     // Phase-overlaid scratchpad in 4 MB g_prefill_l2 (supports B=32 on Qwen3.5-4B!)
     size_t off = 0;
@@ -10764,13 +11259,6 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     float *alpha_buf = (float *)(g_l2_scratch + 420u * 1024u); //   8 KB (32 * 64 f32, off stack!)
     float *beta_buf  = (float *)(g_l2_scratch + 428u * 1024u); //   8 KB (32 * 64 f32, off stack!)
 
-    __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
-
-    int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
-
-    uint64_t c0 = read_upcycle();
-    uint64_t t0 = read_utimer();
     uint64_t acc_dn = 0, acc_attn = 0, acc_mlp = 0;
 
     if (sd->num_layers > 0u) {
@@ -10957,9 +11445,49 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
         acc_mlp += read_utimer() - ts1;
     }
 
+    sub_ticks[0] += acc_dn;
+    sub_ticks[1] += acc_attn;
+    sub_ticks[2] += acc_mlp;
+    return 0;
+}
+
+static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
+    const qwen35_slab_desc_t *sd = (const qwen35_slab_desc_t *)pra[1].buf.pv;
+    const uint8_t *slab = sd->slab_dsp_va
+        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
+        : (const uint8_t *)pra[0].buf.pv;
+    const float *aux_all = (const float *)pra[2].buf.pv;
+    const float *h_in = (const float *)pra[3].buf.pv;
+    float *h_out = (float *)pra[n_in].buf.pv;
+    uint8_t *state_buf = sd->state_dsp_va
+        ? (uint8_t *)(uintptr_t)sd->state_dsp_va
+        : (uint8_t *)pra[n_in + 1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
+
+    uint32_t hs = sd->hidden_size;
+    uint32_t batch = pra[3].buf.nLen / (hs * (uint32_t)sizeof(float));
+    if (batch == 0u || batch > MAX_PREFILL_B) return -2;
+    uint8_t *snap_buf = (sd->snap_dsp_va != 0u && batch >= 2u && batch <= 4u)
+        ? (uint8_t *)(uintptr_t)sd->snap_dsp_va
+        : NULL;
+    uint32_t snap_stride_f32 = sd->snap_step_stride >> 2;
+    float *h_b = (float *)(g_prefill_l2 + 0u);
+    uint64_t sub_ticks[3] = {0};
+
+    __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
+
+    int locked = 0;
+    locked = hvx_enter();
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+    int rc = run_qwen35_slab_batch_body(
+        slab, sd, sd->pos, batch, aux_all, state_buf, snap_buf, snap_stride_f32, sub_ticks
+    );
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
+    if (rc != 0) return rc;
 
     __builtin_memcpy(h_out, h_b, (size_t)batch * hs * sizeof(float));
     stats[0] = c1 - c0;
@@ -10967,9 +11495,9 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     stats[2] = sd->num_layers;
     stats[3] = batch;
     if (pra[n_in + 2].buf.nLen >= 7u * sizeof(uint64_t)) {
-        stats[4] = acc_dn;
-        stats[5] = acc_attn;
-        stats[6] = acc_mlp;
+        stats[4] = sub_ticks[0];
+        stats[5] = sub_ticks[1];
+        stats[6] = sub_ticks[2];
     }
     return 0;
 }
@@ -10982,31 +11510,26 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
 // out[0]: h_out_batch[B * hidden_size]
 // out[1]: kv_buf (or 4B dummy if kv_dsp_va != 0)
 // out[2]: uint64_t[11] stats
-static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
-    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
-    const slab_desc_t *sd = (const slab_desc_t *)pra[1].buf.pv;
-    const uint8_t *slab = sd->slab_dsp_va
-        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
-        : (const uint8_t *)pra[0].buf.pv;
-    const float *aux = (const float *)pra[2].buf.pv;
-    const float *h_in = (const float *)pra[3].buf.pv;
-    float *h_out = (float *)pra[n_in].buf.pv;
-    uint8_t *kv_buf = sd->kv_dsp_va
-        ? (uint8_t *)(uintptr_t)sd->kv_dsp_va
-        : (uint8_t *)pra[n_in + 1].buf.pv;
-    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
-
+static int run_gemma4_slab_batch_body(
+    const uint8_t *slab,
+    const slab_desc_t *sd,
+    uint32_t pos0,
+    uint32_t batch,
+    const float *cos_s_b,
+    const float *sin_s_b,
+    const float *cos_f_b,
+    const float *sin_f_b,
+    const float *ple_slab,
+    uint8_t *kv_buf,
+    uint64_t sub_ticks[7]
+) {
     uint32_t hs = sd->hidden_size;
     uint32_t inter = sd->intermediate_size;
     uint32_t n_heads = sd->num_heads;
     uint32_t n_kv = sd->num_kv_heads;
     uint32_t ple_dim = sd->ple_dim;
-    uint32_t pos0 = sd->pos;
     float eps = sd->rms_norm_eps;
     uint32_t sw = sd->sliding_window;
-
-    uint32_t batch = pra[3].buf.nLen / (hs * (uint32_t)sizeof(float));
-    if (batch == 0u || batch > MAX_PREFILL_B) return -2;
 
     uint32_t max_q_dim = 0, max_kv_dim = 0;
     for (uint32_t li = 0; li < sd->num_layers; li++) {
@@ -11043,22 +11566,9 @@ static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     #undef ALLOC_B
     if (max_off > sizeof(g_prefill_l2)) return -3;
 
-    const float *cos_s_b = aux;
-    const float *sin_s_b = cos_s_b + (size_t)batch * 128u;
-    const float *cos_f_b = sin_s_b + (size_t)batch * 128u;
-    const float *sin_f_b = cos_f_b + (size_t)batch * 256u;
-    const float *ple_slab = sin_f_b + (size_t)batch * 256u;
-
     float *head_tmp = (float *)(g_l2_scratch + 308u * 1024u); //   4 KB
     float *scores   = (float *)(g_l2_scratch + 320u * 1024u); // 256 KB
 
-    __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
-
-    int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
-
-    uint64_t c0 = read_upcycle();
-    uint64_t t0 = read_utimer();
     uint64_t acc_qkv = 0, acc_attn = 0, acc_o = 0, acc_gu = 0, acc_geglu = 0, acc_down = 0, acc_ple = 0;
 
     (void)norm_b;
@@ -11236,9 +11746,55 @@ static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
         }
     }
 
+    sub_ticks[0] += acc_qkv;
+    sub_ticks[1] += acc_attn;
+    sub_ticks[2] += acc_o;
+    sub_ticks[3] += acc_gu;
+    sub_ticks[4] += acc_geglu;
+    sub_ticks[5] += acc_down;
+    sub_ticks[6] += acc_ple;
+    return 0;
+}
+
+static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 4 || n_out < 3) return -1;
+    const slab_desc_t *sd = (const slab_desc_t *)pra[1].buf.pv;
+    const uint8_t *slab = sd->slab_dsp_va
+        ? (const uint8_t *)(uintptr_t)sd->slab_dsp_va
+        : (const uint8_t *)pra[0].buf.pv;
+    const float *aux = (const float *)pra[2].buf.pv;
+    const float *h_in = (const float *)pra[3].buf.pv;
+    float *h_out = (float *)pra[n_in].buf.pv;
+    uint8_t *kv_buf = sd->kv_dsp_va
+        ? (uint8_t *)(uintptr_t)sd->kv_dsp_va
+        : (uint8_t *)pra[n_in + 1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
+
+    uint32_t hs = sd->hidden_size;
+    uint32_t batch = pra[3].buf.nLen / (hs * (uint32_t)sizeof(float));
+    if (batch == 0u || batch > MAX_PREFILL_B) return -2;
+
+    const float *cos_s_b = aux;
+    const float *sin_s_b = cos_s_b + (size_t)batch * 128u;
+    const float *cos_f_b = sin_s_b + (size_t)batch * 128u;
+    const float *sin_f_b = cos_f_b + (size_t)batch * 256u;
+    const float *ple_slab = sin_f_b + (size_t)batch * 256u;
+    float *h_b = (float *)(g_prefill_l2 + 0u);
+    uint64_t sub_ticks[7] = {0};
+
+    __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
+
+    int locked = 0;
+    locked = hvx_enter();
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+    int rc = run_gemma4_slab_batch_body(
+        slab, sd, sd->pos, batch, cos_s_b, sin_s_b, cos_f_b, sin_f_b, ple_slab, kv_buf, sub_ticks
+    );
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
+    if (rc != 0) return rc;
 
     __builtin_memcpy(h_out, h_b, (size_t)batch * hs * sizeof(float));
     stats[0] = c1 - c0;
@@ -11246,13 +11802,284 @@ static int op_run_gemma4_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     stats[2] = sd->num_layers;
     stats[3] = batch;
     if (pra[n_in + 2].buf.nLen >= 11u * sizeof(uint64_t)) {
-        stats[4] = acc_qkv;
-        stats[5] = acc_attn;
-        stats[6] = acc_o;
-        stats[7] = acc_gu;
-        stats[8] = acc_geglu;
-        stats[9] = acc_down;
-        stats[10] = acc_ple;
+        for (uint32_t k = 0u; k < 7u; k++) stats[4u + k] = sub_ticks[k];
+    }
+    return 0;
+}
+
+// ============================================================================
+// Method 29: Single-call whole-model dense decode/verify step (B=1..4)
+// Executes optional Gemma4 PLE projection + norm, all slabs, final RMSNorm,
+// and Q4_G32 lm_head top-2 under a single qurt_hvx_lock(1) by invoking the
+// existing slab/GEMV/GEMM op bodies directly.
+// ============================================================================
+#define DENSE_ARCH_GEMMA4 0u
+#define DENSE_ARCH_QWEN35 1u
+#define DENSE_PLE_MAX_FLOATS 65536u
+#define DENSE_NORM_MAX_HS    4096u
+
+typedef struct {
+    uint32_t arch;              // 0 = Gemma4, 1 = Qwen35
+    uint32_t batch;             // 1..4
+    uint32_t pos0;              // starting token position
+    uint32_t num_slabs;         // number of slabs in slab_descs_dsp_va
+    uint32_t hidden_size;       // hs
+    uint32_t vocab_size;        // lm_head rows
+    uint32_t num_layers;        // total model layers (for Gemma4 PLE)
+    uint32_t ple_dim;           // Gemma4 ple_dim (0 if none)
+    float    rms_norm_eps;      // eps
+    float    mp_scale;          // Gemma4 hs^-0.5
+    float    inv_sqrt2;         // Gemma4 1/sqrt(2)
+    uint32_t slab_descs_dsp_va; // static rpcmem VA of slab_desc_t[num_slabs] or qwen35_slab_desc_t[num_slabs]
+    uint32_t kv_state_dsp_va;   // kv_dsp_va (Gemma4) or state_dsp_va (Qwen35)
+    uint32_t snap_dsp_va;       // Qwen35 snap_dsp_va (0 for Gemma4 or B==1)
+    uint32_t snap_step_stride;  // Qwen35 snap_step_stride
+    uint32_t final_norm_dsp_va; // static rpcmem VA of float[hs]
+    uint32_t ple_norm_dsp_va;   // static rpcmem VA of float[ple_dim] (0 if none)
+    uint32_t ple_mp_dsp_va;     // static rpcmem VA of ple_model_proj weights (0 if none)
+    uint32_t ple_mp_is_q3;      // 0=Q4, 1=Q3
+    uint32_t ple_mp_hi_off;
+    uint32_t ple_mp_sc_off;
+    uint32_t lm_head_dsp_va;    // static rpcmem VA of lm_head weights (Q4_G32)
+    uint32_t lm_head_sc_off;
+    uint32_t reserved;
+} dense_step_desc_t;
+_Static_assert(sizeof(dense_step_desc_t) == 96u, "dense_step_desc_t ABI size mismatch");
+
+static float g_dense_ple_all[DENSE_PLE_MAX_FLOATS] __attribute__((aligned(128)));
+static float g_dense_norm_tmp[AEGON_TOP2_MAX_B * DENSE_NORM_MAX_HS] __attribute__((aligned(128)));
+
+// Sequential IEEE-754 f32 RMSNorm (no FMA contraction) matching host rmsnorm_exact bit-for-bit.
+static void dsp_rmsnorm_exact(const float *x, const float *w, float eps, uint32_t n, float *out) {
+#pragma clang fp contract(off)
+    float ss = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) {
+        float v = x[i];
+        ss = ss + (v * v);
+    }
+    float inv = 1.0f / dsp_sqrtf(ss / (float)n + eps);
+    for (uint32_t i = 0u; i < n; i++) {
+        out[i] = (x[i] * inv) * w[i];
+    }
+}
+
+static void dsp_ple_combine_exact(
+    const float *ple_raw, const float *ple_tok, const float *ple_norm_w,
+    float mp_scale, float inv_sqrt2, float eps,
+    uint32_t batch, uint32_t num_layers, uint32_t ple_dim,
+    float *ple_out_lbt
+) {
+#pragma clang fp contract(off)
+    uint32_t ple_total = num_layers * ple_dim;
+    float tmp_scaled[512];
+    float tmp_norm[512];
+    for (uint32_t t = 0u; t < batch; t++) {
+        uint32_t base = t * ple_total;
+        for (uint32_t l = 0u; l < num_layers; l++) {
+            const float *src = ple_raw + base + l * ple_dim;
+            const float *tok = ple_tok + base + l * ple_dim;
+            for (uint32_t i = 0u; i < ple_dim; i++) {
+                tmp_scaled[i] = src[i] * mp_scale;
+            }
+            dsp_rmsnorm_exact(tmp_scaled, ple_norm_w, eps, ple_dim, tmp_norm);
+            float *dst = ple_out_lbt + ((size_t)l * batch + t) * ple_dim;
+            for (uint32_t i = 0u; i < ple_dim; i++) {
+                dst[i] = (tmp_norm[i] + tok[i]) * inv_sqrt2;
+            }
+        }
+    }
+}
+
+// in[0]: dense_step_desc_t (96B)
+// in[1]: aux (Gemma4: cos/sin + ple_tok[B*num_layers*ple_dim]; Qwen3.5: cos/sin[B*128])
+// in[2]: h_in[B * hs]
+// out[0]: norm_out[B * hs] (post-final-RMSNorm hidden states for MTP & softcap fallback)
+// out[1]: top2_out[B] (aegon_top2_t[B])
+// out[2]: stats[16] { cycles, total_ticks, ple_ticks, lm_ticks, sub_ticks[7], slabs_ticks, ... }
+static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
+    if (!g_ctx.initialized || n_in < 3 || n_out < 3) return -1;
+    if (pra[0].buf.nLen < sizeof(dense_step_desc_t)) return -2;
+    const dense_step_desc_t *D = (const dense_step_desc_t *)pra[0].buf.pv;
+    uint32_t batch = D->batch;
+    uint32_t hs = D->hidden_size;
+    uint32_t vocab = D->vocab_size;
+    if (batch == 0u || batch > AEGON_TOP2_MAX_B || hs == 0u || hs > DENSE_NORM_MAX_HS || (hs & 255u) != 0u) return -2;
+    if (vocab == 0u || D->num_slabs == 0u || D->slab_descs_dsp_va == 0u || D->kv_state_dsp_va == 0u
+        || D->final_norm_dsp_va == 0u || D->lm_head_dsp_va == 0u) return -2;
+    if (pra[2].buf.nLen < (size_t)batch * hs * sizeof(float)) return -2;
+    if (pra[n_in].buf.nLen < (size_t)batch * hs * sizeof(float)) return -2;
+    if (pra[n_in + 1].buf.nLen < (size_t)batch * sizeof(aegon_top2_t)) return -2;
+    if (pra[n_in + 2].buf.nLen < 12u * sizeof(uint64_t)) return -2;
+
+    const float *aux = (const float *)pra[1].buf.pv;
+    const float *h_in = (const float *)pra[2].buf.pv;
+    float *norm_out = (float *)pra[n_in].buf.pv;
+    aegon_top2_t *top2_out = (aegon_top2_t *)pra[n_in + 1].buf.pv;
+    uint64_t *stats = (uint64_t *)pra[n_in + 2].buf.pv;
+    uint8_t *kv_state_buf = (uint8_t *)(uintptr_t)D->kv_state_dsp_va;
+    const float *final_norm_w = (const float *)(uintptr_t)D->final_norm_dsp_va;
+    const uint8_t *lm_base = (const uint8_t *)(uintptr_t)D->lm_head_dsp_va;
+
+    uint64_t sub_ticks[7] = {0};
+    uint64_t ple_ticks = 0u;
+    uint64_t slabs_ticks = 0u;
+    uint64_t lm_ticks = 0u;
+    int rc = 0;
+
+    int locked = 0;
+    locked = hvx_enter();
+    uint64_t c0 = read_upcycle();
+    uint64_t t0 = read_utimer();
+
+    if (D->arch == DENSE_ARCH_GEMMA4) {
+        const slab_desc_t *slabs = (const slab_desc_t *)(uintptr_t)D->slab_descs_dsp_va;
+        uint32_t ple_dim = D->ple_dim;
+        uint32_t ple_total = D->num_layers * ple_dim;
+        const float *cos_s = aux;
+        const float *sin_s = cos_s + (size_t)batch * 128u;
+        const float *cos_f = sin_s + (size_t)batch * 128u;
+        const float *sin_f = cos_f + (size_t)batch * 256u;
+        const float *ple_tok = sin_f + (size_t)batch * 256u;
+
+        // 1. Optional PLE model projection + norm + combine (into [layer][batch][ple_dim])
+        if (ple_dim > 0u) {
+            if (ple_dim > 512u || (size_t)batch * ple_total > DENSE_PLE_MAX_FLOATS
+                || D->ple_mp_dsp_va == 0u || D->ple_norm_dsp_va == 0u) {
+                rc = -2;
+                goto done;
+            }
+            uint64_t tp0 = read_utimer();
+            __builtin_memcpy(g_dense_norm_tmp, h_in, (size_t)batch * hs * sizeof(float));
+            const uint8_t *pm_base = (const uint8_t *)(uintptr_t)D->ple_mp_dsp_va;
+            float *ple_raw = (float *)(g_prefill_l2 + 0u);
+            if (batch == 1u) {
+                if (D->ple_mp_is_q3) {
+                    dispatch_quant_q3_act(g_dense_norm_tmp, hs);
+                    dispatch_q3_gemv_maybe_udma(pm_base, pm_base + D->ple_mp_hi_off, (const uint16_t *)(pm_base + D->ple_mp_sc_off), ple_total, hs, ple_raw);
+                } else {
+                    dispatch_quant_act(g_dense_norm_tmp, hs);
+                    dispatch_q4_gemv_maybe_udma(pm_base, (const uint16_t *)(pm_base + D->ple_mp_sc_off), ple_total, hs, 0u, ple_raw);
+                }
+            } else {
+                if (D->ple_mp_is_q3) {
+                    dispatch_quant_q3_xb(g_dense_norm_tmp, batch, hs);
+                    dispatch_q3_gemm_b(pm_base, pm_base + D->ple_mp_hi_off, (const uint16_t *)(pm_base + D->ple_mp_sc_off), ple_total, hs, batch, ple_raw);
+                } else {
+                    dispatch_quant_xb(g_dense_norm_tmp, batch, hs);
+                    dispatch_q4_gemm_b(pm_base, (const uint16_t *)(pm_base + D->ple_mp_sc_off), ple_total, hs, batch, ple_raw);
+                }
+            }
+            dsp_ple_combine_exact(
+                ple_raw, ple_tok, (const float *)(uintptr_t)D->ple_norm_dsp_va,
+                D->mp_scale, D->inv_sqrt2, D->rms_norm_eps,
+                batch, D->num_layers, ple_dim, g_dense_ple_all
+            );
+            ple_ticks = read_utimer() - tp0;
+        }
+
+        // 2. All slabs in place (zero inter-slab h copies!)
+        uint64_t ts0 = read_utimer();
+        uint32_t layer_cursor = 0u;
+        if (batch == 1u) {
+            float *h = (float *)(g_l2_scratch + 0u);
+            __builtin_memcpy(h, h_in, (size_t)hs * sizeof(float));
+            for (uint32_t si = 0u; si < D->num_slabs; si++) {
+                const slab_desc_t *sd = &slabs[si];
+                const uint8_t *slab = (const uint8_t *)(uintptr_t)sd->slab_dsp_va;
+                const float *ple_slab = g_dense_ple_all + (size_t)layer_cursor * ple_dim;
+                run_gemma4_slab_b1_body(
+                    slab, sd, D->pos0, cos_s, sin_s, cos_f, sin_f, ple_slab, kv_state_buf, sub_ticks
+                );
+                layer_cursor += sd->num_layers;
+            }
+            slabs_ticks = read_utimer() - ts0;
+            // 3. Final RMSNorm + Q4 lm_head top-2
+            uint64_t tl0 = read_utimer();
+            dsp_rmsnorm_exact(h, final_norm_w, D->rms_norm_eps, hs, g_dense_norm_tmp);
+            __builtin_memcpy(norm_out, g_dense_norm_tmp, (size_t)hs * sizeof(float));
+            dispatch_quant_act(g_dense_norm_tmp, hs);
+            dispatch_q4_gemv_top2_maybe_udma(lm_base, (const uint16_t *)(lm_base + D->lm_head_sc_off), vocab, hs, &top2_out[0]);
+            lm_ticks = read_utimer() - tl0;
+        } else {
+            float *h_b = (float *)(g_prefill_l2 + 0u);
+            __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
+            for (uint32_t si = 0u; si < D->num_slabs; si++) {
+                const slab_desc_t *sd = &slabs[si];
+                const uint8_t *slab = (const uint8_t *)(uintptr_t)sd->slab_dsp_va;
+                const float *ple_slab = g_dense_ple_all + (size_t)layer_cursor * batch * ple_dim;
+                rc = run_gemma4_slab_batch_body(
+                    slab, sd, D->pos0, batch, cos_s, sin_s, cos_f, sin_f, ple_slab, kv_state_buf, sub_ticks
+                );
+                if (rc != 0) goto done;
+                layer_cursor += sd->num_layers;
+            }
+            slabs_ticks = read_utimer() - ts0;
+            uint64_t tl0 = read_utimer();
+            for (uint32_t t = 0u; t < batch; t++) {
+                dsp_rmsnorm_exact(h_b + (size_t)t * hs, final_norm_w, D->rms_norm_eps, hs, g_dense_norm_tmp + (size_t)t * hs);
+            }
+            __builtin_memcpy(norm_out, g_dense_norm_tmp, (size_t)batch * hs * sizeof(float));
+            dispatch_quant_xb(g_dense_norm_tmp, batch, hs);
+            dispatch_q4_gemm_b_top2(lm_base, (const uint16_t *)(lm_base + D->lm_head_sc_off), vocab, hs, batch, top2_out);
+            lm_ticks = read_utimer() - tl0;
+        }
+    } else if (D->arch == DENSE_ARCH_QWEN35) {
+        const qwen35_slab_desc_t *slabs = (const qwen35_slab_desc_t *)(uintptr_t)D->slab_descs_dsp_va;
+        uint64_t ts0 = read_utimer();
+        if (batch == 1u) {
+            float *h = (float *)(g_l2_scratch + 0u);
+            __builtin_memcpy(h, h_in, (size_t)hs * sizeof(float));
+            for (uint32_t si = 0u; si < D->num_slabs; si++) {
+                const qwen35_slab_desc_t *sd = &slabs[si];
+                const uint8_t *slab = (const uint8_t *)(uintptr_t)sd->slab_dsp_va;
+                run_qwen35_slab_b1_body(slab, sd, D->pos0, aux + 0, aux + 64, kv_state_buf, sub_ticks);
+            }
+            slabs_ticks = read_utimer() - ts0;
+            uint64_t tl0 = read_utimer();
+            dsp_rmsnorm_exact(h, final_norm_w, D->rms_norm_eps, hs, g_dense_norm_tmp);
+            __builtin_memcpy(norm_out, g_dense_norm_tmp, (size_t)hs * sizeof(float));
+            dispatch_quant_act(g_dense_norm_tmp, hs);
+            dispatch_q4_gemv_top2_maybe_udma(lm_base, (const uint16_t *)(lm_base + D->lm_head_sc_off), vocab, hs, &top2_out[0]);
+            lm_ticks = read_utimer() - tl0;
+        } else {
+            uint8_t *snap_buf = (D->snap_dsp_va != 0u) ? (uint8_t *)(uintptr_t)D->snap_dsp_va : NULL;
+            uint32_t snap_stride_f32 = D->snap_step_stride >> 2;
+            float *h_b = (float *)(g_prefill_l2 + 0u);
+            __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
+            for (uint32_t si = 0u; si < D->num_slabs; si++) {
+                const qwen35_slab_desc_t *sd = &slabs[si];
+                const uint8_t *slab = (const uint8_t *)(uintptr_t)sd->slab_dsp_va;
+                rc = run_qwen35_slab_batch_body(
+                    slab, sd, D->pos0, batch, aux, kv_state_buf, snap_buf, snap_stride_f32, sub_ticks
+                );
+                if (rc != 0) goto done;
+            }
+            slabs_ticks = read_utimer() - ts0;
+            uint64_t tl0 = read_utimer();
+            for (uint32_t t = 0u; t < batch; t++) {
+                dsp_rmsnorm_exact(h_b + (size_t)t * hs, final_norm_w, D->rms_norm_eps, hs, g_dense_norm_tmp + (size_t)t * hs);
+            }
+            __builtin_memcpy(norm_out, g_dense_norm_tmp, (size_t)batch * hs * sizeof(float));
+            dispatch_quant_xb(g_dense_norm_tmp, batch, hs);
+            dispatch_q4_gemm_b_top2(lm_base, (const uint16_t *)(lm_base + D->lm_head_sc_off), vocab, hs, batch, top2_out);
+            lm_ticks = read_utimer() - tl0;
+        }
+    } else {
+        rc = -2;
+    }
+
+done:
+    {
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+        hvx_leave(locked);
+        if (rc != 0) return rc;
+        stats[0] = c1 - c0;
+        stats[1] = t1 - t0;
+        stats[2] = ple_ticks;
+        stats[3] = lm_ticks;
+        for (uint32_t k = 0u; k < 7u; k++) stats[4u + k] = sub_ticks[k];
+        stats[11] = slabs_ticks;
     }
     return 0;
 }
@@ -11297,7 +12124,7 @@ static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     __builtin_memcpy(q_buf, q_in, (size_t)n_heads * hd * sizeof(float));
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
 
     // Pack K and V into Zero-Shuffle Native FP16 using the exact production hvx_store_f32_as_vhf!
     for (uint32_t h = 0; h < n_kv; h++) {
@@ -11335,7 +12162,7 @@ static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
 
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     __builtin_memcpy(out, attn_out, (size_t)n_heads * hd * sizeof(float));
 
@@ -11365,7 +12192,7 @@ static int op_qwen35_restore_deltanet_snap(remote_arg *pra, uint32_t n_in, uint3
     }
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
@@ -11380,7 +12207,7 @@ static int op_qwen35_restore_deltanet_snap(remote_arg *pra, uint32_t n_in, uint3
 
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
@@ -11415,7 +12242,7 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
 
     uint32_t udma_status_acc = 0u;
     uint32_t udma_flags_acc  = 0u;
@@ -11458,7 +12285,7 @@ static int op_q3_g32_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
 
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     uint64_t mat_bytes = (uint64_t)rows * (uint64_t)((cols >> 2) + (cols >> 3) + ((cols >> 5) << 1));
     stats[0] = c1 - c0;
@@ -11550,7 +12377,7 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t run_dmlink = (flags & (1u << 2)) ? 1u : 0u;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
 
     uint32_t nt = g_ctx.n_threads;
     uint32_t fatal_trip = 0u;
@@ -11728,7 +12555,7 @@ static int op_udma_probe(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         tr->pass = (pj->timeout_acc == 0u && pj->err_acc == 0u && bad == 0u && chunk_len > 0u) ? 1u : 0u;
     }
 
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     // Mark DSP-side g_udma_ok if the core 1D chained + 1 MB throughput checks passed without tripping g_udma_disabled.
     uint32_t ok = (rep->tests[0].pass == 1u && rep->tests[3].pass == 1u
@@ -11773,7 +12600,7 @@ static int op_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t *stats          = (uint64_t *)pra[n_in + 1].buf.pv;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
 
     uint32_t udma_status_acc = 0u;
     uint32_t udma_flags_acc  = 0u;
@@ -11799,7 +12626,7 @@ static int op_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     // Unpack active quantized bank to f32 for exact verification outside timing window!
     uint32_t n_groups = rows >> 5;
@@ -11857,7 +12684,7 @@ static int op_fwht_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
     for (uint32_t it = 0; it < iters; it++) {
@@ -11865,7 +12692,7 @@ static int op_fwht_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
@@ -11905,7 +12732,7 @@ static int op_q2_trunk_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t qmask = qmask_for_dtype(dtype);
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
     for (uint32_t it = 0; it < iters; it++) {
@@ -11980,7 +12807,7 @@ static int op_q2_trunk_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     uint64_t sc_bytes_row = is_g64 ? ((cols >> 6) << 1) : ((cols >> 5) << 1);
     uint64_t mat_bytes = (uint64_t)rows * ((uint64_t)(cols >> 2) + sc_bytes_row);
@@ -12022,7 +12849,7 @@ static int op_q2_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t qmask = qmask_for_dtype(dtype);
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
     for (uint32_t it = 0; it < iters; it++) {
@@ -12036,7 +12863,7 @@ static int op_q2_glu_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     uint64_t b_gu = (uint64_t)inter * ((uint64_t)(hs >> 2) + (is_g64 ? ((hs >> 6) << 1) : ((hs >> 5) << 1)));
     uint64_t b_dn = (uint64_t)hs * ((uint64_t)(inter >> 2) + (is_g64 ? ((inter >> 6) << 1) : ((inter >> 5) << 1)));
@@ -12175,7 +13002,7 @@ static int op_q2_experts_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint64_t first_diff_info = ~0ULL;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
 
     // 1. Verification pass: run old (fast=0) then new (fast=1) with output & scratch canaries.
     for (uint32_t pass = 0u; pass < 2u; pass++) {
@@ -12327,7 +13154,7 @@ static int op_q2_experts_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
 
     g_q2_experts_fast = saved_fast;
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     stats[0] = old_ticks;
     stats[1] = new_ticks;
@@ -12395,7 +13222,7 @@ static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t udma_flags_old = 0u, udma_flags_new = 0u;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
 
     // 1. Verification pass: old (fast=0) vs new (fast=1) on slot 0 with full canaries.
     uint32_t n_row_groups = rows >> 5;
@@ -12594,7 +13421,7 @@ static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     }
 
     g_q4_short_fast = saved_fast;
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     stats[0] = old_ticks;
     stats[1] = new_ticks;
@@ -12667,6 +13494,7 @@ int aegon_dsp_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra) {
         case 26: return op_q2_experts_bench(pra, n_in, n_out);
         case 27: return op_step_link_serve(pra, n_in, n_out);
         case 28: return op_q4_short_bench(pra, n_in, n_out);
+        case 29: return op_run_dense_step(pra, n_in, n_out);
         default: return -99;
     }
 }

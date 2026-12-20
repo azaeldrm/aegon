@@ -53,6 +53,7 @@ static inline void q4p_dispatch_q4_gemm_b(
     g_ctx.gemm_b_job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
     g_ctx.gemm_b_job.udma_status = 0u;
     g_ctx.gemm_b_job.udma_flags = 0u;
+    g_ctx.gemm_b_job.top2_mode = 0u;
     dispatch_current_job();
 }
 
@@ -75,7 +76,7 @@ static int op_run_qwen4_moe_hits(remote_arg *pra, uint32_t n_in, uint32_t n_out)
     if (!qwen4_moe_step_desc_ok(D)) return -2;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
@@ -126,7 +127,7 @@ static int op_run_qwen4_moe_hits(remote_arg *pra, uint32_t n_in, uint32_t n_out)
 
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     stats[0] = c1 - c0;
     stats[1] = t1 - t0;
@@ -161,7 +162,7 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
     if (!qwen4_moe_step_desc_ok(D)) return -2;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
@@ -227,7 +228,7 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
     }
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     if (D->return_h_streams == 1u) {
         __builtin_memcpy(h_out, g_q4_h_streams, (size_t)hc * hs * sizeof(float));
@@ -1139,7 +1140,7 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
     if (batch == 0u || batch > Q4_PREFILL_MAX_B) return -2;
 
     int locked = 0;
-    if (qurt_hvx_lock && qurt_hvx_lock(1) == 0) locked = 1;
+    locked = hvx_enter();
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
@@ -1149,7 +1150,7 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
 
     if (D->op_code == 0u) {
         if (n_in < 3) {
-            if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+            hvx_leave(locked);
             return -1;
         }
         const float *aux_all = (const float *)pra[1].buf.pv;
@@ -1190,7 +1191,7 @@ static int op_run_qwen4_prefill_step(remote_arg *pra, uint32_t n_in, uint32_t n_
 
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
-    if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+    hvx_leave(locked);
 
     uint64_t *stats = (uint64_t *)pra[n_in + 1].buf.pv;
     stats[0] = c1 - c0;

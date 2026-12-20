@@ -21,7 +21,8 @@ use aegon_core::quant::{
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, mrope_axis, spans_len};
 use aegon_core::weights::WeightSource;
-use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
+use aegon_cpu::kernels::gemv_view_pool;
+use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
@@ -922,6 +923,10 @@ pub struct Qwen35HexagonModel {
     lm_head_sc_off: u32,
     lm_head_hi_off: u32,
     lm_head_is_q3: bool,
+    meta_ptr: *mut u8,
+    meta_size: usize,
+    meta_dsp_va: u64,
+    meta_final_norm_off: u32,
     state_layout: Qwen35HexStateLayout,
     state_total_bytes: usize,
     snap_step_stride: usize,
@@ -1300,6 +1305,57 @@ impl Qwen35HexagonModel {
             .map(|k| 1.0 / cfg.rope_theta.powf((2 * k) as f32 / cfg.rotary_dim as f32))
             .collect();
 
+        // Static read-only metadata rpcmem for Method 29 (one-call step):
+        // [Qwen35SlabDesc; num_slabs] | final_norm[hs]
+        // Synced ONCE at model load via Method 6 (n_in=1, n_out=0), read-only forever.
+        let mut meta_ptr: *mut u8 = std::ptr::null_mut();
+        let mut meta_size: usize = 0;
+        let mut meta_dsp_va: u64 = 0;
+        let mut meta_final_norm_off: u32 = 0;
+        if !slabs.is_empty() && slabs.iter().all(|s| s.dsp_va != 0) {
+            let descs_bytes = slabs.len() * std::mem::size_of::<Qwen35SlabDesc>();
+            let fn_off = align_up(descs_bytes as u64, 128) as usize;
+            let fn_bytes = final_norm.len() * std::mem::size_of::<f32>();
+            let alloc_sz = align_up((fn_off + fn_bytes) as u64, 4096) as usize;
+            if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
+                unsafe {
+                    std::ptr::write_bytes(ptr, 0, alloc_sz);
+                    let dst_slabs = ptr as *mut Qwen35SlabDesc;
+                    for (i, s) in slabs.iter().enumerate() {
+                        std::ptr::write(dst_slabs.add(i), s.desc_template);
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        final_norm.as_ptr() as *const u8,
+                        ptr.add(fn_off),
+                        fn_bytes,
+                    );
+                }
+                let mut mapped_va = 0u64;
+                if let Ok(fd) = rpc.to_fd(ptr) {
+                    let mut sync_args = [RemoteArg {
+                        buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz },
+                    }];
+                    if rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args).is_ok() {
+                        if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
+                            if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
+                                mapped_va = rva;
+                            } else if rva != 0 {
+                                rpc.unmap_static(rva, alloc_sz);
+                            }
+                        }
+                    }
+                }
+                if mapped_va != 0 {
+                    meta_ptr = ptr;
+                    meta_size = alloc_sz;
+                    meta_dsp_va = mapped_va;
+                    meta_final_norm_off = fn_off as u32;
+                } else {
+                    rpc.free_rpcmem(ptr);
+                }
+            }
+        }
+
         Ok(Self {
             weights,
             cfg,
@@ -1317,6 +1373,10 @@ impl Qwen35HexagonModel {
             lm_head_sc_off,
             lm_head_hi_off,
             lm_head_is_q3,
+            meta_ptr,
+            meta_size,
+            meta_dsp_va,
+            meta_final_norm_off,
             state_layout,
             state_total_bytes,
             snap_step_stride,
@@ -1337,7 +1397,7 @@ impl Qwen35HexagonModel {
         batch: usize,
         x: &[f32],
         y: &mut [f32],
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
         if is_q3 {
@@ -1357,7 +1417,8 @@ impl Qwen35HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: batch * rows * 4 } },
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
-            self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)
+            self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)?;
+            Ok(stats[1])
         } else if batch == 1 {
             let params = [rows as u32, cols as u32, sc_off, 1u32, dsp_va as u32];
             let mut args = [
@@ -1367,7 +1428,8 @@ impl Qwen35HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: rows * 4 } },
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
-            self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)
+            self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)?;
+            Ok(stats[1])
         } else {
             let params = [rows as u32, cols as u32, sc_off, batch as u32, dsp_va as u32, 0u32];
             let mut args = [
@@ -1377,13 +1439,76 @@ impl Qwen35HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: batch * rows * 4 } },
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
-            self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)
+            self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)?;
+            Ok(stats[1])
+        }
+    }
+
+    fn invoke_dsp_mat_top2(
+        &self,
+        dsp_va: u64,
+        sc_off: u32,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        x: &[f32],
+        out_top2: &mut [crate::DspTop2],
+    ) -> Result<u64, String> {
+        debug_assert!(batch >= 1 && batch <= 4 && out_top2.len() >= batch);
+        let mut dummy_mat = 0u32;
+        let mut stats = [0u64; 4];
+        if batch == 1 {
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                1u32,
+                dsp_va as u32,
+                u32::MAX,
+                0u32,
+                crate::AEGON_GEMV_FLAG_TOP2,
+            ];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: out_top2.as_mut_ptr().cast(), n_len: std::mem::size_of::<crate::DspTop2>() } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)?;
+            Ok(stats[1])
+        } else {
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                batch as u32,
+                dsp_va as u32,
+                0u32,
+                0u32,
+                crate::AEGON_GEMV_FLAG_TOP2,
+            ];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: batch * cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: out_top2.as_mut_ptr().cast(), n_len: batch * std::mem::size_of::<crate::DspTop2>() } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)?;
+            Ok(stats[1])
         }
     }
 }
 
 impl Drop for Qwen35HexagonModel {
     fn drop(&mut self) {
+        if self.meta_dsp_va != 0 {
+            self.rpc.unmap_static(self.meta_dsp_va, self.meta_size);
+        }
+        if !self.meta_ptr.is_null() {
+            self.rpc.free_rpcmem(self.meta_ptr);
+        }
         if self.lm_head_dsp_va != 0 {
             self.rpc.unmap_static(self.lm_head_dsp_va, self.lm_head_size);
         }
@@ -1446,7 +1571,51 @@ pub struct Qwen35HexagonSession {
     prefill_hidden_first_pos: usize,
     prefill_hidden_buf: Vec<f32>,
     last_handoff_phases: HandoffPhaseTimings,
+    hex_argmax: bool,
+    hex_onecall: bool,
+    verify_top2: [crate::DspTop2; 4],
+    profile: bool,
+    logits_hash: u64,
+    prof_steps: u64,
     pub logits: Vec<f32>,
+}
+
+struct Qwen35VerifyProf {
+    pos0: usize,
+    b: usize,
+    emb_ms: f64,
+    dsp_wall_ms: f64,
+    dsp_ticks: u64,
+    dsp_cycles: u64,
+    sub_ticks: [u64; 3],
+    lm_ms: f64,
+    lm_dsp_ms: f64,
+}
+
+impl Qwen35VerifyProf {
+    fn emit(&self, extra_lm_ms: f64, argmax_ms: f64) {
+        let dsp_kern_ms = crate::ticks_to_ms(self.dsp_ticks);
+        let dsp_mhz = if self.dsp_ticks > 0 {
+            (self.dsp_cycles as f64 / (self.dsp_ticks as f64 / 19_200_000.0)) / 1e6
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[qwen35 B={} pos={}] emb={:.1} dsp={:.1}({:.0}MHz) [dn={:.1} attn={:.1} mlp={:.1}] rpc={:.1} lm={:.1}(dsp={:.1}) argmax={:.2}",
+            self.b,
+            self.pos0,
+            self.emb_ms,
+            dsp_kern_ms,
+            dsp_mhz,
+            crate::ticks_to_ms(self.sub_ticks[0]),
+            crate::ticks_to_ms(self.sub_ticks[1]),
+            crate::ticks_to_ms(self.sub_ticks[2]),
+            self.dsp_wall_ms - dsp_kern_ms,
+            self.lm_ms + extra_lm_ms,
+            self.lm_dsp_ms,
+            argmax_ms,
+        );
+    }
 }
 
 impl Qwen35HexagonSession {
@@ -1506,6 +1675,12 @@ impl Qwen35HexagonSession {
             prefill_hidden_first_pos: 0,
             prefill_hidden_buf: Vec::new(),
             last_handoff_phases: HandoffPhaseTimings::default(),
+            hex_argmax: crate::hex_argmax_enabled(),
+            hex_onecall: crate::hex_onecall_enabled(),
+            verify_top2: [crate::DspTop2::default(); 4],
+            profile: crate::dense_profile_enabled(),
+            logits_hash: crate::DENSE_LOGITS_HASH_INIT,
+            prof_steps: 0,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -1520,6 +1695,14 @@ impl Qwen35HexagonSession {
         self.verify_norm.fill(0.0);
         self.prefill_hidden_first_pos = 0;
         self.prefill_hidden_buf.clear();
+        // Drain any dirty Hexagon L2 lines of `state_ptr` before CPU zeroes it; otherwise
+        // the subsequent Method 6 (in=1) cache clean-invalidate can flush stale DSP L2
+        // DeltaNet state on top of the CPU-written zeros (exposed when DSP top-2 skips
+        // the 1-4 MB logits output write that previously evicted L2).
+        let mut drain_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+        }];
+        let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut drain_args);
         unsafe { std::ptr::write_bytes(self.state_ptr, 0, self.state_size) };
         let mut sync_args = [RemoteArg {
             buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
@@ -1563,14 +1746,170 @@ impl Qwen35HexagonSession {
             && self.model.restore_entries.len() <= MAX_RESTORE_ENTRIES
     }
 
-    fn ensure_verify_bufs(&mut self) -> Result<(), String> {
+    #[inline]
+    fn can_dsp_lm_top2(&self) -> bool {
+        self.hex_argmax && !self.model.lm_head_is_q3 && self.model.lm_head_dsp_va != 0
+    }
+
+    #[inline]
+    fn can_dsp_onecall(&self) -> bool {
+        self.hex_onecall
+            && self.can_dsp_lm_top2()
+            && self.state_dsp_va != 0
+            && self.model.meta_dsp_va != 0
+    }
+
+    /// Single-FastRPC whole-model greedy step (`B=1..=4`) via Method 29 (`op_run_dense_step`).
+    /// Writes post-final-RMSNorm hidden states into `self.verify_norm[0..b * hs]` (for MTP
+    /// `verify_hidden`) and greedy token IDs into `out_tokens`.
+    fn run_onecall_step(&mut self, tokens: &[u32], out_tokens: &mut [u32], is_verify: bool) -> Result<(), String> {
+        let b = tokens.len();
+        debug_assert!(b >= 1 && b <= 4 && out_tokens.len() >= b);
+        let pos0 = self.pos;
+        if pos0 + b > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let rope0 = self.next_rope_pos()?;
+        let hs = self.model.cfg.hidden_size;
+        if b >= 2 {
+            self.ensure_verify_bufs(false)?;
+        } else {
+            if self.verify_h_in.len() < 4 * hs {
+                self.verify_h_in.resize(4 * hs, 0.0f32);
+            }
+            if self.verify_aux.len() < 4 * 128 {
+                self.verify_aux.resize(4 * 128, 0.0f32);
+            }
+        }
+
+        let prof = self.profile;
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let vocab = cfg.vocab_size;
+
+        let t_emb0 = prof.then(std::time::Instant::now);
+        for t in 0..b {
+            model.weights.lookup_row_f32(
+                "token_embd.weight",
+                tokens[t] as usize,
+                &mut self.verify_h_in[t * hs..(t + 1) * hs],
+            )?;
+            let r_cur = rope0 + t as u32;
+            let a = &mut self.verify_aux[t * 128..(t + 1) * 128];
+            fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, [r_cur; 3], a);
+        }
+        let emb_ms = crate::elapsed_ms(t_emb0);
+
+        let desc = crate::DenseStepDesc {
+            arch: crate::DENSE_ARCH_QWEN35,
+            batch: b as u32,
+            pos0: pos0 as u32,
+            num_slabs: model.slabs.len() as u32,
+            hidden_size: hs as u32,
+            vocab_size: vocab as u32,
+            num_layers: cfg.num_hidden_layers as u32,
+            ple_dim: 0,
+            rms_norm_eps: cfg.rms_norm_eps,
+            mp_scale: 0.0,
+            inv_sqrt2: 0.0,
+            slab_descs_dsp_va: model.meta_dsp_va as u32,
+            kv_state_dsp_va: self.state_dsp_va as u32,
+            snap_dsp_va: if b >= 2 { self.snap_dsp_va as u32 } else { 0 },
+            snap_step_stride: if b >= 2 { model.snap_step_stride as u32 } else { 0 },
+            final_norm_dsp_va: (model.meta_dsp_va + model.meta_final_norm_off as u64) as u32,
+            ple_norm_dsp_va: 0,
+            ple_mp_dsp_va: 0,
+            ple_mp_is_q3: 0,
+            ple_mp_hi_off: 0,
+            ple_mp_sc_off: 0,
+            lm_head_dsp_va: model.lm_head_dsp_va as u32,
+            lm_head_sc_off: model.lm_head_sc_off,
+            reserved: 0,
+        };
+        let mut stats = [0u64; 16];
+        let mut args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&desc as *const crate::DenseStepDesc as *mut crate::DenseStepDesc).cast(),
+                    n_len: std::mem::size_of::<crate::DenseStepDesc>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_aux.as_ptr() as *mut c_void,
+                    n_len: b * 128 * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_h_in.as_ptr() as *mut c_void,
+                    n_len: b * hs * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_norm.as_mut_ptr().cast(),
+                    n_len: b * hs * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_top2.as_mut_ptr().cast(),
+                    n_len: b * std::mem::size_of::<crate::DspTop2>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: stats.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&stats),
+                },
+            },
+        ];
+        let t_call0 = prof.then(std::time::Instant::now);
+        model.rpc.invoke(model.dsp_handle, 29, 3, 3, &mut args)?;
+        let call_wall_ms = crate::elapsed_ms(t_call0);
+
+        for t in 0..b {
+            out_tokens[t] = self.verify_top2[t].best_id;
+        }
+        self.pos += b;
+        self.verify_pending_batch = if is_verify { b } else { 0 };
+        self.logits_valid = false;
+
+        if prof {
+            for t in 0..b {
+                self.logits_hash =
+                    crate::hash_top2_entry(self.logits_hash, out_tokens[t], self.verify_top2[t]);
+            }
+            self.prof_steps += 1;
+            let total_dsp_ms = crate::ticks_to_ms(stats[1]);
+            let lm_dsp_ms = crate::ticks_to_ms(stats[3]);
+            let slabs_dsp_ms = crate::ticks_to_ms(stats[11]);
+            let dsp_mhz = if stats[1] > 0 {
+                (stats[0] as f64 / (stats[1] as f64 / 19_200_000.0)) / 1e6
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[qwen35 B={b} pos={pos0}] emb={emb_ms:.1} dsp={slabs_dsp_ms:.1}({dsp_mhz:.0}MHz) [dn={:.1} attn={:.1} mlp={:.1}] rpc={:.1} lm={lm_dsp_ms:.1}(dsp={lm_dsp_ms:.1}) argmax=0.00",
+                crate::ticks_to_ms(stats[4]),
+                crate::ticks_to_ms(stats[5]),
+                crate::ticks_to_ms(stats[6]),
+                call_wall_ms - total_dsp_ms,
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_verify_bufs(&mut self, need_logits_batch: bool) -> Result<(), String> {
         let hs = self.model.cfg.hidden_size;
         let vocab = self.model.cfg.vocab_size;
-        if self.verify_h_in.len() < 4 * hs {
-            self.verify_h_in.resize(4 * hs, 0.0f32);
-            self.verify_h_out.resize(4 * hs, 0.0f32);
-            self.verify_norm.resize(4 * hs, 0.0f32);
-            self.verify_aux.resize(4 * 128, 0.0f32);
+        // `run_onecall_step` sizes only the buffers it uses, so check each one.
+        grow_zeroed(&mut self.verify_h_in, 4 * hs);
+        grow_zeroed(&mut self.verify_h_out, 4 * hs);
+        grow_zeroed(&mut self.verify_norm, 4 * hs);
+        grow_zeroed(&mut self.verify_aux, 4 * 128);
+        if need_logits_batch && self.logits_batch.len() < 4 * vocab {
             self.logits_batch.resize(4 * vocab, 0.0f32);
         }
         if self.snap_ptr.is_null() && self.model.snap_step_stride > 0 {
@@ -1616,8 +1955,9 @@ impl Qwen35HexagonSession {
         Ok(p as u32)
     }
 
-    /// Shared internal raw-logit verify batch execution (populates `self.logits_batch[0..b * vocab]`).
-    fn forward_verify_batch_raw(&mut self, tokens: &[u32]) -> Result<(), String> {
+    /// Shared internal verify batch execution. When `want_full_logits` is false and DSP top-2 is enabled,
+    /// populates `self.verify_top2[0..b]` without allocating or reading back `B * vocab` scores.
+    fn forward_verify_batch_raw(&mut self, tokens: &[u32], want_full_logits: bool) -> Result<Option<Qwen35VerifyProf>, String> {
         let b = tokens.len();
         if b < 1 || b > 4 {
             return Err("Qwen35 forward_verify_batch expects 1..=4 tokens".into());
@@ -1627,13 +1967,16 @@ impl Qwen35HexagonSession {
             return Err("context length exceeded".into());
         }
         let rope0 = self.next_rope_pos()?;
-        self.ensure_verify_bufs()?;
+        let use_top2 = !want_full_logits && self.can_dsp_lm_top2();
+        self.ensure_verify_bufs(!use_top2)?;
 
+        let prof = self.profile;
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         let vocab = cfg.vocab_size;
 
+        let t_emb0 = prof.then(std::time::Instant::now);
         for t in 0..b {
             model.weights.lookup_row_f32(
                 "token_embd.weight",
@@ -1644,7 +1987,12 @@ impl Qwen35HexagonSession {
             let a = &mut self.verify_aux[t * 128..(t + 1) * 128];
             fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, [r_cur; 3], a);
         }
+        let emb_ms = crate::elapsed_ms(t_emb0);
 
+        let t_dsp0 = prof.then(std::time::Instant::now);
+        let mut dsp_ticks = 0u64;
+        let mut dsp_cycles = 0u64;
+        let mut sub_ticks = [0u64; 3];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
         let mut stats = [0u64; 8];
@@ -1703,9 +2051,19 @@ impl Qwen35HexagonSession {
                 },
             ];
             model.rpc.invoke(model.dsp_handle, 12, 4, 3, &mut args)?;
+            if prof {
+                dsp_cycles += stats[0];
+                dsp_ticks += stats[1];
+                sub_ticks[0] += stats[4];
+                sub_ticks[1] += stats[5];
+                sub_ticks[2] += stats[6];
+            }
             self.verify_h_in[..b * hs].copy_from_slice(&self.verify_h_out[..b * hs]);
         }
+        let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
+        let t_lm0 = prof.then(std::time::Instant::now);
+        let mut lm_dsp_ticks = 0u64;
         for t in 0..b {
             rmsnorm(
                 &self.verify_h_in[t * hs..(t + 1) * hs],
@@ -1715,8 +2073,18 @@ impl Qwen35HexagonSession {
             );
         }
 
-        if model.lm_head_dsp_va != 0 {
-            model.invoke_dsp_mat(
+        if use_top2 {
+            lm_dsp_ticks = model.invoke_dsp_mat_top2(
+                model.lm_head_dsp_va,
+                model.lm_head_sc_off,
+                vocab,
+                hs,
+                b,
+                &self.verify_norm,
+                &mut self.verify_top2[..b],
+            )?;
+        } else if model.lm_head_dsp_va != 0 {
+            lm_dsp_ticks = model.invoke_dsp_mat(
                 model.lm_head_dsp_va,
                 model.lm_head_is_q3,
                 model.lm_head_hi_off,
@@ -1743,11 +2111,22 @@ impl Qwen35HexagonSession {
                 );
             }
         }
+        let lm_ms = crate::elapsed_ms(t_lm0);
 
         self.pos += b;
         self.verify_pending_batch = b;
         self.logits_valid = false;
-        Ok(())
+        Ok(prof.then(|| Qwen35VerifyProf {
+            pos0,
+            b,
+            emb_ms,
+            dsp_wall_ms,
+            dsp_ticks,
+            dsp_cycles,
+            sub_ticks,
+            lm_ms,
+            lm_dsp_ms: crate::ticks_to_ms(lm_dsp_ticks),
+        }))
     }
 
     /// Batched speculative verification for Qwen3.5 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
@@ -1758,10 +2137,11 @@ impl Qwen35HexagonSession {
         tokens: &[u32],
         out_logits: &mut Vec<Vec<f32>>,
     ) -> Result<(), String> {
-        self.forward_verify_batch_raw(tokens)?;
+        let vp = self.forward_verify_batch_raw(tokens, true)?;
         let b = tokens.len();
         let vocab = self.model.cfg.vocab_size;
 
+        let t_post0 = vp.as_ref().map(|_| std::time::Instant::now());
         if out_logits.len() < b {
             out_logits.resize_with(b, || vec![0.0f32; vocab]);
         }
@@ -1771,27 +2151,73 @@ impl Qwen35HexagonSession {
             }
             out_logits[t].copy_from_slice(&self.logits_batch[t * vocab..(t + 1) * vocab]);
         }
+        if let Some(vp) = vp {
+            let post_ms = crate::elapsed_ms(t_post0);
+            for t in 0..b {
+                self.logits_hash = crate::hash_logits_slice(self.logits_hash, &out_logits[t]);
+            }
+            self.prof_steps += 1;
+            vp.emit(post_ms, 0.0);
+        }
         Ok(())
     }
 
     /// Additive greedy-verify batch API: executes the exact same DSP verify pass as
-    /// `forward_verify_batch`, skips the `B * vocab` logit copy, and writes exact
-    /// first-wins greedy argmax token IDs into `out_tokens` (length `tokens.len()`).
+    /// `forward_verify_batch`, returning DSP top-2 argmax IDs without copying 4 MB of scores
+    /// when `AEGON_HEX_ARGMAX != 0`.
     pub fn forward_verify_batch_greedy(
         &mut self,
         tokens: &[u32],
         out_tokens: &mut Vec<u32>,
     ) -> Result<(), String> {
-        self.forward_verify_batch_raw(tokens)?;
         let b = tokens.len();
+        if b < 1 || b > 4 {
+            return Err("Qwen35 forward_verify_batch expects 1..=4 tokens".into());
+        }
+        if self.can_dsp_onecall() {
+            out_tokens.resize(b, 0);
+            return self.run_onecall_step(tokens, out_tokens, true);
+        }
+        let use_top2 = self.can_dsp_lm_top2();
+        let vp = self.forward_verify_batch_raw(tokens, !use_top2)?;
         let vocab = self.model.cfg.vocab_size;
+        let t_am0 = vp.as_ref().map(|_| std::time::Instant::now());
         out_tokens.clear();
         out_tokens.reserve(b);
-        for t in 0..b {
-            let row = &self.logits_batch[t * vocab..(t + 1) * vocab];
-            out_tokens.push(crate::gemma4_dsp::argmax_raw(row));
+        if use_top2 {
+            for t in 0..b {
+                out_tokens.push(self.verify_top2[t].best_id);
+            }
+            if let Some(vp) = vp {
+                let am_ms = crate::elapsed_ms(t_am0);
+                for t in 0..b {
+                    self.logits_hash =
+                        crate::hash_top2_entry(self.logits_hash, out_tokens[t], self.verify_top2[t]);
+                }
+                self.prof_steps += 1;
+                vp.emit(0.0, am_ms);
+            }
+        } else {
+            for t in 0..b {
+                let row = &self.logits_batch[t * vocab..(t + 1) * vocab];
+                out_tokens.push(crate::gemma4_dsp::argmax_raw(row));
+            }
+            if let Some(vp) = vp {
+                let am_ms = crate::elapsed_ms(t_am0);
+                self.logits_hash = crate::hash_logits_slice(self.logits_hash, &self.logits_batch[..b * vocab]);
+                self.prof_steps += 1;
+                vp.emit(0.0, am_ms);
+            }
         }
         Ok(())
+    }
+
+    pub fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        self.forward_verify_batch_greedy(tokens, out_tokens)
     }
 
     /// Commit `keep_tokens` (`1..=batch_len`) from the just-completed `forward_verify_batch`.
@@ -2048,7 +2474,28 @@ impl Qwen35HexagonSession {
         self.forward_row(PrefillRow::Token(token_id), [rp; 3], compute_logits)
     }
 
+    /// Greedy plain-decode fast path: computes top-2 on the DSP for `lm_head` (skipping the 1 MB
+    /// logits transfer and CPU scan) when `AEGON_HEX_ARGMAX != 0`.
+    pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        if self.can_dsp_onecall() {
+            let mut out = [0u32; 1];
+            self.run_onecall_step(&[token_id], &mut out, false)?;
+            return Ok(out[0]);
+        }
+        let rp = self.next_rope_pos()?;
+        if !self.can_dsp_lm_top2() {
+            self.forward_row(PrefillRow::Token(token_id), [rp; 3], true)?;
+            return Ok(crate::gemma4_dsp::argmax_raw(&self.logits));
+        }
+        self.forward_row_impl(PrefillRow::Token(token_id), [rp; 3], true, true)
+    }
+
     fn forward_row(&mut self, row: PrefillRow<'_>, rope: RopePos, compute_logits: bool) -> Result<(), String> {
+        let _ = self.forward_row_impl(row, rope, compute_logits, false)?;
+        Ok(())
+    }
+
+    fn forward_row_impl(&mut self, row: PrefillRow<'_>, rope: RopePos, compute_logits: bool, top2_only: bool) -> Result<u32, String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -2057,6 +2504,8 @@ impl Qwen35HexagonSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
 
+        let prof = self.profile && compute_logits;
+        let t_emb0 = prof.then(std::time::Instant::now);
         match row {
             PrefillRow::Token(token_id) => {
                 model
@@ -2069,8 +2518,9 @@ impl Qwen35HexagonSession {
         }
 
         fill_qwen35_mrope_aux(&model.inv_freq, cfg.mrope_sections, rope, &mut self.aux_buf);
+        let emb_ms = crate::elapsed_ms(t_emb0);
 
-        let t_dsp0 = std::time::Instant::now();
+        let t_dsp0 = prof.then(std::time::Instant::now);
         let mut dsp_ticks = 0u64;
         let mut dsp_cycles = 0u64;
         let mut sub_ticks = [0u64; 3];
@@ -2129,27 +2579,40 @@ impl Qwen35HexagonSession {
                 },
             ];
             model.rpc.invoke(model.dsp_handle, 7, 4, 3, &mut args)?;
-            dsp_cycles += stats[0];
-            dsp_ticks += stats[1];
-            sub_ticks[0] += stats[4];
-            sub_ticks[1] += stats[5];
-            sub_ticks[2] += stats[6];
+            if prof {
+                dsp_cycles += stats[0];
+                dsp_ticks += stats[1];
+                sub_ticks[0] += stats[4];
+                sub_ticks[1] += stats[5];
+                sub_ticks[2] += stats[6];
+            }
             self.h.copy_from_slice(&self.h_out);
         }
-        let dsp_wall_ms = t_dsp0.elapsed().as_secs_f64() * 1e3;
-        let dsp_kern_ms = (dsp_ticks as f64 / 19_200_000.0) * 1e3;
-        let dsp_mhz = if dsp_ticks > 0 {
-            (dsp_cycles as f64 / (dsp_ticks as f64 / 19_200_000.0)) / 1e6
-        } else {
-            0.0
-        };
+        let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
-        let t_lm0 = std::time::Instant::now();
+        let t_lm0 = prof.then(std::time::Instant::now);
+        let mut lm_dsp_ticks = 0u64;
+        let mut argmax_id = 0u32;
+        let mut top2_res = crate::DspTop2::default();
+        let use_top2 = top2_only && self.can_dsp_lm_top2();
         rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
         self.verify_norm[..hs].copy_from_slice(&self.norm_buf);
         if compute_logits {
-            if model.lm_head_dsp_va != 0 {
-                model.invoke_dsp_mat(
+            if use_top2 {
+                let mut t2 = [crate::DspTop2::default(); 1];
+                lm_dsp_ticks = model.invoke_dsp_mat_top2(
+                    model.lm_head_dsp_va,
+                    model.lm_head_sc_off,
+                    cfg.vocab_size,
+                    hs,
+                    1,
+                    &self.norm_buf,
+                    &mut t2,
+                )?;
+                top2_res = t2[0];
+                argmax_id = top2_res.best_id;
+            } else if model.lm_head_dsp_va != 0 {
+                lm_dsp_ticks = model.invoke_dsp_mat(
                     model.lm_head_dsp_va,
                     model.lm_head_is_q3,
                     model.lm_head_hi_off,
@@ -2174,20 +2637,34 @@ impl Qwen35HexagonSession {
                 );
             }
         }
-        let lm_ms = t_lm0.elapsed().as_secs_f64() * 1e3;
-        if compute_logits && std::env::var_os("AEGON_PROFILE").is_some() {
-            let ms = |t: u64| (t as f64 / 19_200_000.0) * 1e3;
+        let lm_ms = crate::elapsed_ms(t_lm0);
+        if prof {
+            if use_top2 {
+                self.logits_hash = crate::hash_top2_entry(self.logits_hash, argmax_id, top2_res);
+            } else {
+                self.logits_hash = crate::hash_logits_slice(self.logits_hash, &self.logits);
+            }
+            self.prof_steps += 1;
+            let dsp_kern_ms = crate::ticks_to_ms(dsp_ticks);
+            let dsp_mhz = if dsp_ticks > 0 {
+                (dsp_cycles as f64 / (dsp_ticks as f64 / 19_200_000.0)) / 1e6
+            } else {
+                0.0
+            };
             eprintln!(
-                "[qwen35 pos={pos}] dsp={dsp_kern_ms:.1}({dsp_mhz:.0}MHz) [dn={:.1} attn={:.1} mlp={:.1}] rpc={:.1} lm={lm_ms:.1}",
-                ms(sub_ticks[0]), ms(sub_ticks[1]), ms(sub_ticks[2]),
-                dsp_wall_ms - dsp_kern_ms
+                "[qwen35 B=1 pos={pos}] emb={emb_ms:.1} dsp={dsp_kern_ms:.1}({dsp_mhz:.0}MHz) [dn={:.1} attn={:.1} mlp={:.1}] rpc={:.1} lm={lm_ms:.1}(dsp={:.1}) argmax=0.00",
+                crate::ticks_to_ms(sub_ticks[0]),
+                crate::ticks_to_ms(sub_ticks[1]),
+                crate::ticks_to_ms(sub_ticks[2]),
+                dsp_wall_ms - dsp_kern_ms,
+                crate::ticks_to_ms(lm_dsp_ticks),
             );
         }
 
         self.pos += 1;
         self.verify_pending_batch = 0;
-        self.logits_valid = compute_logits;
-        Ok(())
+        self.logits_valid = compute_logits && !use_top2;
+        Ok(argmax_id)
     }
 }
 
@@ -2232,6 +2709,14 @@ impl KvStateHandoff for Qwen35HexagonSession {
     ///   Method 18 DeltaNet restore can never restore pre-import state.
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
         let mut phases = HandoffPhaseTimings::default();
+        if self.pos > 0 {
+            let t_drain = std::time::Instant::now();
+            let mut drain_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+            }];
+            let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut drain_args);
+            phases.sync_ms += t_drain.elapsed().as_secs_f64() * 1e3;
+        }
         let t_cp = std::time::Instant::now();
         let state_slice = unsafe { std::slice::from_raw_parts_mut(self.state_ptr, self.state_size) };
         import_qwen35_state_into_bytes(&self.model.state_layout, state_slice, self.max_ctx, st)?;
@@ -2245,7 +2730,7 @@ impl KvStateHandoff for Qwen35HexagonSession {
             self.reset();
             return Err(format!("Hexagon state cache sync failed during import_state: {e}"));
         }
-        phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+        phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
 
         self.pos = st.pos;
         self.rope_delta = st.rope_delta;
@@ -2321,6 +2806,14 @@ impl KvStateHandoff for Qwen35HexagonSession {
         view: &VhfTransferView<'_>,
     ) -> Result<Option<HandoffPhaseTimings>, String> {
         let mut phases = HandoffPhaseTimings { used_gpu: true, ..Default::default() };
+        if self.pos > 0 {
+            let t_drain = std::time::Instant::now();
+            let mut drain_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+            }];
+            let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut drain_args);
+            phases.sync_ms += t_drain.elapsed().as_secs_f64() * 1e3;
+        }
         let t_cp = std::time::Instant::now();
         let state_slice = unsafe { std::slice::from_raw_parts_mut(self.state_ptr, self.state_size) };
         import_qwen35_vhf_into_bytes(&self.model.state_layout, state_slice, self.max_ctx, view)?;
@@ -2334,7 +2827,7 @@ impl KvStateHandoff for Qwen35HexagonSession {
             self.reset();
             return Err(format!("Hexagon state cache sync failed during import_vhf: {e}"));
         }
-        phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+        phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
 
         self.pos = view.pos;
         self.rope_delta = view.rope_delta;
@@ -2357,6 +2850,9 @@ impl KvStateHandoff for Qwen35HexagonSession {
 
 impl Drop for Qwen35HexagonSession {
     fn drop(&mut self) {
+        if self.profile && self.prof_steps > 0 {
+            eprintln!("[dense-prof] logits hash {:016x}", self.logits_hash);
+        }
         if self.snap_dsp_va != 0 {
             self.model.rpc.unmap_static(self.snap_dsp_va, self.snap_size);
         }

@@ -260,6 +260,8 @@ pub trait HybridBackendSession: KvStateHandoff {
     ) -> Result<(), String> {
         Err("read_mtp_kv not supported on this backend".into())
     }
+
+    fn hint_draft_tokens(&self, _tokens: &[u32]) {}
 }
 
 /// Generic hybrid session pairing a fast prefill backend `P` (e.g. Adreno Vulkan)
@@ -759,6 +761,11 @@ where
         self.prefill_in_sync = false;
         self.last_step_from_prefill = false;
         self.decode.commit_verify(batch_len, keep_tokens)
+    }
+
+    #[inline]
+    pub fn hint_draft_tokens(&self, tokens: &[u32]) {
+        self.decode.hint_draft_tokens(tokens);
     }
 
     /// Post-final-norm hidden state for `row` of the last verify batch, or `row == 0` after
