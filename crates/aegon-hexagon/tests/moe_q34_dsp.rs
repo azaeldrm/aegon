@@ -34,6 +34,7 @@ fn minicpm5_15b_moe_config() -> Qwen35Config {
         qk_norm: false,
         gated_attention: true,
         attention_scale: 1.0 / 128.0f32.sqrt(),
+        conv_mix: None,
         moe: Some(MoeFfnConfig {
             num_experts: 160,
             top_k: 16,
@@ -70,6 +71,7 @@ fn lfm25_8b_moe_config() -> Qwen35Config {
         qk_norm: false,
         gated_attention: false,
         attention_scale: 1.0 / 64.0f32.sqrt(),
+        conv_mix: None,
         moe: Some(MoeFfnConfig {
             num_experts: 32,
             top_k: 4,

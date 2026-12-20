@@ -4776,6 +4776,7 @@ mod tests {
             qk_norm: false,
             gated_attention: true,
             attention_scale: 1.0 / 128.0f32.sqrt(),
+            conv_mix: None,
             moe: Some(MoeFfnConfig {
                 num_experts: 160,
                 top_k: 16,
