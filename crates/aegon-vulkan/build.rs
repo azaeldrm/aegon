@@ -175,6 +175,15 @@ fn main() {
         "vk_argmax_s1",
         "vk_argmax_s2",
         "vk_quant_act_verify",
+        "vk_moe_topk",
+        "vk_moe_group",
+        "vk_moe_reduce",
+        "vk_moe_q4_glu",
+        "vk_moe_q4_down",
+        "vk_moe_q3_glu",
+        "vk_moe_q3_down",
+        "vk_moe_q2g32_glu",
+        "vk_moe_q2g32_down",
     ] {
         let src = local_shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));
