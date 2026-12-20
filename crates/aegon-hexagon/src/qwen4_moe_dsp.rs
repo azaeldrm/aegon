@@ -3270,10 +3270,20 @@ impl Qwen4MoeHexagonSession {
         })
     }
 
+    /// Write the DSP's dirty L2 lines of `state_ptr` back to memory. Call it before the CPU overwrites the
+    /// state: otherwise a later write-back can land old recurrent state on top of the new contents.
+    fn drain_dsp_state(&mut self) {
+        let mut args = [RemoteArg {
+            buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+        }];
+        let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut args);
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0;
         self.last_verify_batch = 0;
         self.logits_valid = false;
+        self.drain_dsp_state();
         unsafe { std::ptr::write_bytes(self.state_ptr, 0, self.state_size) };
         let mut sync_args = [RemoteArg {
             buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
@@ -5361,6 +5371,9 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
     /// - Flushes CPU->DSP cache via Method 6 `(n_in = 1, n_out = 0)` (same path as `reset()`).
     /// - Invalidates any pending speculative verify state (`last_verify_batch = 0`).
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        if self.pos > 0 {
+            self.drain_dsp_state();
+        }
         let state_slice =
             unsafe { std::slice::from_raw_parts_mut(self.state_ptr, self.state_size) };
         import_qwen4_moe_state_into_bytes(

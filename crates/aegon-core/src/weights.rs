@@ -26,6 +26,52 @@ pub enum WeightSource {
     Gguf(Arc<GgufFile>),
 }
 
+/// Compute the maximal page-aligned `[start, end)` address range wholly contained inside
+/// `[addr, addr + len)`. Partial leading and trailing pages are excluded so `madvise` never
+/// alters access advice on pages shared with a neighbouring tensor.
+#[inline]
+pub fn interior_page_range(addr: usize, len: usize, page_size: usize) -> Option<(usize, usize)> {
+    if len == 0 || page_size == 0 || !page_size.is_power_of_two() {
+        return None;
+    }
+    let end = addr.checked_add(len)?;
+    let mask = page_size - 1;
+    let aligned_start = addr.checked_add(mask)? & !mask;
+    let aligned_end = end & !mask;
+    if aligned_end > aligned_start {
+        Some((aligned_start, aligned_end))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn madvise_random_interior(ptr: *const u8, len: usize) -> bool {
+    unsafe extern "C" {
+        fn getpagesize() -> i32;
+        fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    }
+    const MADV_RANDOM: i32 = 1;
+    if ptr.is_null() || len == 0 {
+        return false;
+    }
+    let ps = unsafe { getpagesize() };
+    let page_size = if ps > 0 && (ps as usize).is_power_of_two() {
+        ps as usize
+    } else {
+        4096usize
+    };
+    let Some((start, end)) = interior_page_range(ptr as usize, len, page_size) else {
+        return false;
+    };
+    unsafe { madvise(start as *mut std::ffi::c_void, end - start, MADV_RANDOM) == 0 }
+}
+
+#[cfg(not(unix))]
+fn madvise_random_interior(_ptr: *const u8, _len: usize) -> bool {
+    false
+}
+
 #[derive(Clone, Copy)]
 pub enum TensorView<'a> {
     AegonQ4Soa { bytes: &'a [u8], rows: usize, cols: usize },
@@ -384,6 +430,28 @@ impl WeightSource {
         if let Some(row) = bytes.get(r * stride..(r + 1) * stride) {
             crate::moe_prefetch::madvise_willneed(row.as_ptr(), row.len());
         }
+    }
+
+    /// Issue `MADV_WILLNEED` for a batch of scattered row indices of `logical_name`.
+    pub fn hint_rows(&self, logical_name: &str, row_indices: &[u32]) {
+        for &idx in row_indices {
+            self.hint_row(logical_name, idx as usize);
+        }
+    }
+
+    /// Apply `MADV_RANDOM` strictly to the full pages wholly contained inside `logical_name`,
+    /// never touching any partial leading/trailing page shared with a neighbouring tensor.
+    pub fn advise_tensor_random(&self, logical_name: &str) -> bool {
+        let bytes = match self.matrix(logical_name) {
+            Ok(TensorView::AegonQ4Soa { bytes, .. })
+            | Ok(TensorView::AegonQ4RowPacked { bytes, .. })
+            | Ok(TensorView::AegonQ3Soa { bytes, .. })
+            | Ok(TensorView::AegonQ2G32Soa { bytes, .. })
+            | Ok(TensorView::AegonQ2G64Soa { bytes, .. })
+            | Ok(TensorView::Gguf { bytes, .. }) => bytes,
+            Err(_) => return false,
+        };
+        madvise_random_interior(bytes.as_ptr(), bytes.len())
     }
 
     /// Dequantize a single row `row_idx` of a 2D embedding/PLE table into `dst[0..cols]`.

@@ -23,13 +23,15 @@ use aegon_core::quant::{
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, flatten_spans, spans_len};
 use aegon_core::weights::WeightSource;
-use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
+use aegon_cpu::kernels::gemv_view_pool;
+use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::{
-    MAT_DTYPE_Q3_G32, alloc_dsp_mat, copy_dsp_mat, mat_dtype_at, merge_group_had, pack_had_log2,
-    pack_mat_dtype,
+    MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hvx_stripe_enabled,
+    mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2, pack_mat_dtype,
+    pack_mat_striped, should_stripe_mat,
 };
 
 const MAX_SLAB_LAYERS: usize = 16;
@@ -134,12 +136,19 @@ pub struct Gemma4HexagonModel {
     lm_head_sc_off: u32,
     lm_head_hi_off: u32,
     lm_head_is_q3: bool,
+    pub(crate) lm_head_striped: bool,
     ple_mp_ptr: *mut u8,
     ple_mp_size: usize,
     ple_mp_dsp_va: u64,
     ple_mp_sc_off: u32,
     ple_mp_hi_off: u32,
     ple_mp_is_q3: bool,
+    ple_mp_striped: bool,
+    meta_ptr: *mut u8,
+    meta_size: usize,
+    meta_dsp_va: u64,
+    meta_final_norm_off: u32,
+    meta_ple_norm_off: u32,
     kv_layout: Vec<HexagonKvLayerDesc>,
     kv_total_bytes: usize,
     max_ctx: usize,
@@ -147,6 +156,7 @@ pub struct Gemma4HexagonModel {
     ple_proj_norm: Vec<f32>,
     inv_freq_sliding: Vec<f32>,
     inv_freq_full: Vec<f32>,
+    ple_random: bool,
 }
 
 /// Per-producer-layer KV cache byte layout inside Hexagon `rpcmem` (`kv_ptr`).
@@ -1168,6 +1178,9 @@ impl Gemma4HexagonModel {
                 return Err(e);
             }
         };
+        let stripe_on = hvx_stripe_enabled(init_out[1]);
+        let mut stripe_rearrange_dur = std::time::Duration::ZERO;
+        let mut stripe_mat_count = 0usize;
 
         // Compute KV cache byte layout for all non-shared producer layers (0..first_kv_shared_layer)
         let first_shared = cfg.first_kv_shared_layer();
@@ -1233,6 +1246,7 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &q_name, q_dim, cfg.hidden_size)?;
                 if q_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 0; }
                 pack_mat_dtype(&mut mat_dtypes, 0, q_dt);
+                pack_mat_striped(&mut mat_dtypes, 0, stripe_on && should_stripe_mat(q_dt, q_dim, cfg.hidden_size));
                 let mut qkv_had = q_had;
 
                 let (k_qs_off, k_hi_off, k_sc_off, v_qs_off, v_hi_off, v_sc_off) = if !shared {
@@ -1241,6 +1255,7 @@ impl Gemma4HexagonModel {
                         alloc_dsp_mat(&weights, &mut cursor, &k_name, kv_dim, cfg.hidden_size)?;
                     if k_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 1; }
                     pack_mat_dtype(&mut mat_dtypes, 1, k_dt);
+                    pack_mat_striped(&mut mat_dtypes, 1, stripe_on && should_stripe_mat(k_dt, kv_dim, cfg.hidden_size));
                     qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &k_name, k_had)?;
 
                     let v_name = format!("{p}.v");
@@ -1248,6 +1263,7 @@ impl Gemma4HexagonModel {
                         alloc_dsp_mat(&weights, &mut cursor, &v_name, kv_dim, cfg.hidden_size)?;
                     if v_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 2; }
                     pack_mat_dtype(&mut mat_dtypes, 2, v_dt);
+                    pack_mat_striped(&mut mat_dtypes, 2, stripe_on && should_stripe_mat(v_dt, kv_dim, cfg.hidden_size));
                     qkv_had = merge_group_had(&format!("{p}.qkv"), &q_name, qkv_had, &v_name, v_had)?;
                     (ko, kh, ks, vo, vh, vs)
                 } else {
@@ -1259,6 +1275,7 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
                 if o_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 3; }
                 pack_mat_dtype(&mut mat_dtypes, 3, o_dt);
+                pack_mat_striped(&mut mat_dtypes, 3, stripe_on && should_stripe_mat(o_dt, cfg.hidden_size, q_dim));
                 pack_had_log2(&mut had_log2_pack, 1, o_had);
 
                 let layer_inter = cfg.layer_intermediate_size(l);
@@ -1267,12 +1284,14 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &gate_name, layer_inter, cfg.hidden_size)?;
                 if gate_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 4; }
                 pack_mat_dtype(&mut mat_dtypes, 4, gate_dt);
+                pack_mat_striped(&mut mat_dtypes, 4, stripe_on && should_stripe_mat(gate_dt, layer_inter, cfg.hidden_size));
 
                 let up_name = format!("{p}.up");
                 let (up_qs_off, up_hi_off, up_sc_off, up_dt, up_had) =
                     alloc_dsp_mat(&weights, &mut cursor, &up_name, layer_inter, cfg.hidden_size)?;
                 if up_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 5; }
                 pack_mat_dtype(&mut mat_dtypes, 5, up_dt);
+                pack_mat_striped(&mut mat_dtypes, 5, stripe_on && should_stripe_mat(up_dt, layer_inter, cfg.hidden_size));
                 let gu_had = merge_group_had(&format!("{p}.gu"), &gate_name, gate_had, &up_name, up_had)?;
                 pack_had_log2(&mut had_log2_pack, 2, gu_had);
 
@@ -1280,6 +1299,7 @@ impl Gemma4HexagonModel {
                     alloc_dsp_mat(&weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
                 if down_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 6; }
                 pack_mat_dtype(&mut mat_dtypes, 6, down_dt);
+                pack_mat_striped(&mut mat_dtypes, 6, stripe_on && should_stripe_mat(down_dt, cfg.hidden_size, layer_inter));
                 pack_had_log2(&mut had_log2_pack, 3, down_had);
 
                 let (ple_gate_qs_off, ple_gate_hi_off, ple_gate_sc_off, ple_proj_qs_off, ple_proj_hi_off, ple_proj_sc_off) =
@@ -1293,6 +1313,7 @@ impl Gemma4HexagonModel {
                         )?;
                         if pg_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 7; }
                         pack_mat_dtype(&mut mat_dtypes, 7, pg_dt);
+                        pack_mat_striped(&mut mat_dtypes, 7, stripe_on && should_stripe_mat(pg_dt, cfg.hidden_size_per_layer_input, cfg.hidden_size));
                         pack_had_log2(&mut had_log2_pack, 4, pg_had);
 
                         let (ppo, pph, pps, pp_dt, pp_had) = alloc_dsp_mat(
@@ -1304,6 +1325,7 @@ impl Gemma4HexagonModel {
                         )?;
                         if pp_dt == MAT_DTYPE_Q3_G32 { q3_mask |= 1u32 << 8; }
                         pack_mat_dtype(&mut mat_dtypes, 8, pp_dt);
+                        pack_mat_striped(&mut mat_dtypes, 8, stripe_on && should_stripe_mat(pp_dt, cfg.hidden_size, cfg.hidden_size_per_layer_input));
                         pack_had_log2(&mut had_log2_pack, 5, pp_had);
                         (pgo, pgh, pgs, ppo, pph, pps)
                     } else {
@@ -1379,26 +1401,37 @@ impl Gemma4HexagonModel {
                 let p = format!("l{l}");
                 let d = &descs[li];
                 let md = d.mat_dtypes;
+                let layer_inter = cfg.layer_intermediate_size(l);
+                let mut copy_slot = |buf: &mut [u8], name: &str, off: u32, slot: u32, rows: usize, cols: usize| -> Result<(), String> {
+                    let st = mat_is_striped(md, slot);
+                    let dt = mat_dtype_at(md, slot);
+                    let dur = copy_dsp_mat_striped(&weights, buf, name, off, dt, rows, cols, st)?;
+                    if st {
+                        stripe_rearrange_dur += dur;
+                        stripe_mat_count += 1;
+                    }
+                    Ok(())
+                };
                 copy_norm(slab_slice, &format!("{p}.in_norm"), d.in_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.post_attn_norm"), d.post_attn_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.pre_ffn_norm"), d.pre_ffn_norm_off)?;
                 copy_norm(slab_slice, &format!("{p}.post_ffn_norm"), d.post_ffn_norm_off)?;
                 if cfg.hidden_size_per_layer_input > 0 {
                     copy_norm(slab_slice, &format!("{p}.post_ple_norm"), d.post_ple_norm_off)?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ple_gate"), d.ple_gate_qs_off, mat_dtype_at(md, 7))?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.ple_proj"), d.ple_proj_qs_off, mat_dtype_at(md, 8))?;
+                    copy_slot(slab_slice, &format!("{p}.ple_gate"), d.ple_gate_qs_off, 7, cfg.hidden_size_per_layer_input, cfg.hidden_size)?;
+                    copy_slot(slab_slice, &format!("{p}.ple_proj"), d.ple_proj_qs_off, 8, cfg.hidden_size, cfg.hidden_size_per_layer_input)?;
                 }
                 copy_norm(slab_slice, &format!("{p}.q_norm"), d.q_norm_off)?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.q"), d.q_qs_off, mat_dtype_at(md, 0))?;
+                copy_slot(slab_slice, &format!("{p}.q"), d.q_qs_off, 0, d.q_dim as usize, cfg.hidden_size)?;
                 if d.is_kv_shared == 0 {
                     copy_norm(slab_slice, &format!("{p}.k_norm"), d.k_norm_off)?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.k"), d.k_qs_off, mat_dtype_at(md, 1))?;
-                    copy_dsp_mat(&weights, slab_slice, &format!("{p}.v"), d.v_qs_off, mat_dtype_at(md, 2))?;
+                    copy_slot(slab_slice, &format!("{p}.k"), d.k_qs_off, 1, d.kv_dim as usize, cfg.hidden_size)?;
+                    copy_slot(slab_slice, &format!("{p}.v"), d.v_qs_off, 2, d.kv_dim as usize, cfg.hidden_size)?;
                 }
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.o"), d.o_qs_off, mat_dtype_at(md, 3))?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.gate"), d.gate_qs_off, mat_dtype_at(md, 4))?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.up"), d.up_qs_off, mat_dtype_at(md, 5))?;
-                copy_dsp_mat(&weights, slab_slice, &format!("{p}.down"), d.down_qs_off, mat_dtype_at(md, 6))?;
+                copy_slot(slab_slice, &format!("{p}.o"), d.o_qs_off, 3, cfg.hidden_size, d.q_dim as usize)?;
+                copy_slot(slab_slice, &format!("{p}.gate"), d.gate_qs_off, 4, layer_inter, cfg.hidden_size)?;
+                copy_slot(slab_slice, &format!("{p}.up"), d.up_qs_off, 5, layer_inter, cfg.hidden_size)?;
+                copy_slot(slab_slice, &format!("{p}.down"), d.down_qs_off, 6, cfg.hidden_size, layer_inter)?;
             }
 
             // Flush CPU writes once into DDR and statically map slab into DSP VA space (0 per-token cache flush!)
@@ -1445,8 +1478,11 @@ impl Gemma4HexagonModel {
         let mut lm_head_ptr = std::ptr::null_mut();
         let mut lm_head_size = 0usize;
         let mut lm_head_dsp_va = 0u64;
+        let mut lm_head_striped = false;
         let lm_head_is_q3 =
             cfg.hidden_size >= 512 && cfg.hidden_size % 512 == 0 && weights.is_q3_g32("embed");
+        let lm_head_dt = if lm_head_is_q3 { MAT_DTYPE_Q3_G32 } else { MAT_DTYPE_Q4_G32 };
+        let want_lm_head_stripe = stripe_on && should_stripe_mat(lm_head_dt, cfg.vocab_size, cfg.hidden_size);
         let (lm_head_hi_off, lm_head_sc_off) = if lm_head_is_q3 {
             (
                 q3_g32_hi1_offset(cfg.vocab_size, cfg.hidden_size) as u32,
@@ -1475,6 +1511,16 @@ impl Gemma4HexagonModel {
                         weights.write_matrix_as_q4_soa("embed", slice).is_ok()
                     };
                     if ok {
+                        if want_lm_head_stripe {
+                            let t0 = std::time::Instant::now();
+                            if lm_head_is_q3 {
+                                crate::q3_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
+                            } else {
+                                crate::q4_stripe_rearrange_in_place(slice, cfg.vocab_size, cfg.hidden_size);
+                            }
+                            stripe_rearrange_dur += t0.elapsed();
+                            stripe_mat_count += 1;
+                        }
                         if let Ok(fd) = rpc.to_fd(ptr) {
                             let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
@@ -1483,6 +1529,7 @@ impl Gemma4HexagonModel {
                                     lm_head_ptr = ptr;
                                     lm_head_size = alloc_sz;
                                     lm_head_dsp_va = rva;
+                                    lm_head_striped = want_lm_head_stripe;
                                 } else if rva != 0 {
                                     rpc.unmap_static(rva, alloc_sz);
                                     rpc.free_rpcmem(ptr);
@@ -1506,11 +1553,15 @@ impl Gemma4HexagonModel {
         let mut ple_mp_ptr = std::ptr::null_mut();
         let mut ple_mp_size = 0usize;
         let mut ple_mp_dsp_va = 0u64;
+        let mut ple_mp_striped = false;
         let ple_total_rows = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
         let ple_mp_is_q3 = ple_total_rows > 0
             && cfg.hidden_size >= 512
             && cfg.hidden_size % 512 == 0
             && weights.is_q3_g32("ple_model_proj");
+        let ple_mp_dt = if ple_mp_is_q3 { MAT_DTYPE_Q3_G32 } else { MAT_DTYPE_Q4_G32 };
+        let want_ple_mp_stripe =
+            ple_total_rows > 0 && stripe_on && should_stripe_mat(ple_mp_dt, ple_total_rows, cfg.hidden_size);
         let (ple_mp_hi_off, ple_mp_sc_off) = if ple_total_rows > 0 {
             if ple_mp_is_q3 {
                 (
@@ -1543,6 +1594,16 @@ impl Gemma4HexagonModel {
                         weights.write_matrix_as_q4_soa("ple_model_proj", slice).is_ok()
                     };
                     if ok {
+                        if want_ple_mp_stripe {
+                            let t0 = std::time::Instant::now();
+                            if ple_mp_is_q3 {
+                                crate::q3_stripe_rearrange_in_place(slice, ple_total_rows, cfg.hidden_size);
+                            } else {
+                                crate::q4_stripe_rearrange_in_place(slice, ple_total_rows, cfg.hidden_size);
+                            }
+                            stripe_rearrange_dur += t0.elapsed();
+                            stripe_mat_count += 1;
+                        }
                         if let Ok(fd) = rpc.to_fd(ptr) {
                             let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz } }];
                             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
@@ -1551,6 +1612,7 @@ impl Gemma4HexagonModel {
                                     ple_mp_ptr = ptr;
                                     ple_mp_size = alloc_sz;
                                     ple_mp_dsp_va = rva;
+                                    ple_mp_striped = want_ple_mp_stripe;
                                 } else {
                                     if rva != 0 {
                                         rpc.unmap_static(rva, alloc_sz);
@@ -1568,6 +1630,12 @@ impl Gemma4HexagonModel {
                     }
                 }
             }
+        }
+        if crate::dense_profile_enabled() {
+            eprintln!(
+                "[gemma4-hex] stripe_on={stripe_on} striped_mats={stripe_mat_count} lm_head_striped={lm_head_striped} ple_mp_striped={ple_mp_striped} rearrange_ms={:.2}",
+                stripe_rearrange_dur.as_secs_f64() * 1e3
+            );
         }
 
         let final_norm = weights.read_f32_vec("final_norm")?;
@@ -1593,6 +1661,73 @@ impl Gemma4HexagonModel {
             })
             .collect();
 
+        let ple_random = cfg.hidden_size_per_layer_input > 0 && crate::ple_random_enabled();
+        if ple_random {
+            let _ = weights.advise_tensor_random("ple");
+        }
+
+        // Static read-only metadata rpcmem for Method 29 (one-call step):
+        // [SlabDesc; num_slabs] | final_norm[hs] | ple_proj_norm[ple_dim]
+        // Synced ONCE at model load via Method 6 (n_in=1, n_out=0), read-only forever.
+        let mut meta_ptr: *mut u8 = std::ptr::null_mut();
+        let mut meta_size: usize = 0;
+        let mut meta_dsp_va: u64 = 0;
+        let mut meta_final_norm_off: u32 = 0;
+        let mut meta_ple_norm_off: u32 = 0;
+        if !slabs.is_empty() && slabs.iter().all(|s| s.dsp_va != 0) {
+            let descs_bytes = slabs.len() * std::mem::size_of::<SlabDesc>();
+            let fn_off = align_up(descs_bytes as u64, 128) as usize;
+            let fn_bytes = final_norm.len() * std::mem::size_of::<f32>();
+            let pn_off = align_up((fn_off + fn_bytes) as u64, 128) as usize;
+            let pn_bytes = ple_proj_norm.len() * std::mem::size_of::<f32>();
+            let alloc_sz = align_up((pn_off + pn_bytes) as u64, 4096) as usize;
+            if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
+                unsafe {
+                    std::ptr::write_bytes(ptr, 0, alloc_sz);
+                    let dst_slabs = ptr as *mut SlabDesc;
+                    for (i, s) in slabs.iter().enumerate() {
+                        std::ptr::write(dst_slabs.add(i), s.desc_template);
+                    }
+                    std::ptr::copy_nonoverlapping(
+                        final_norm.as_ptr() as *const u8,
+                        ptr.add(fn_off),
+                        fn_bytes,
+                    );
+                    if pn_bytes > 0 {
+                        std::ptr::copy_nonoverlapping(
+                            ple_proj_norm.as_ptr() as *const u8,
+                            ptr.add(pn_off),
+                            pn_bytes,
+                        );
+                    }
+                }
+                let mut mapped_va = 0u64;
+                if let Ok(fd) = rpc.to_fd(ptr) {
+                    let mut sync_args = [RemoteArg {
+                        buf: RemoteBuf { pv: ptr.cast(), n_len: alloc_sz },
+                    }];
+                    if rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args).is_ok() {
+                        if let Ok(rva) = rpc.map_static(fd, ptr as u64, alloc_sz) {
+                            if rva != 0 && rva.saturating_add(alloc_sz as u64) <= u32::MAX as u64 {
+                                mapped_va = rva;
+                            } else if rva != 0 {
+                                rpc.unmap_static(rva, alloc_sz);
+                            }
+                        }
+                    }
+                }
+                if mapped_va != 0 {
+                    meta_ptr = ptr;
+                    meta_size = alloc_sz;
+                    meta_dsp_va = mapped_va;
+                    meta_final_norm_off = fn_off as u32;
+                    meta_ple_norm_off = if pn_bytes > 0 { pn_off as u32 } else { 0 };
+                } else {
+                    rpc.free_rpcmem(ptr);
+                }
+            }
+        }
+
         Ok(Self {
             weights,
             cfg,
@@ -1609,12 +1744,19 @@ impl Gemma4HexagonModel {
             lm_head_sc_off,
             lm_head_hi_off,
             lm_head_is_q3,
+            lm_head_striped,
             ple_mp_ptr,
             ple_mp_size,
             ple_mp_dsp_va,
             ple_mp_sc_off,
             ple_mp_hi_off,
             ple_mp_is_q3,
+            ple_mp_striped,
+            meta_ptr,
+            meta_size,
+            meta_dsp_va,
+            meta_final_norm_off,
+            meta_ple_norm_off,
             kv_layout,
             kv_total_bytes,
             max_ctx,
@@ -1622,13 +1764,21 @@ impl Gemma4HexagonModel {
             ple_proj_norm,
             inv_freq_sliding,
             inv_freq_full,
+            ple_random,
         })
+    }
+
+    /// Whether the statically mapped DSP `lm_head` uses the word-striped layout.
+    #[inline]
+    pub fn lm_head_striped(&self) -> bool {
+        self.lm_head_striped
     }
 
     fn invoke_dsp_mat(
         &self,
         dsp_va: u64,
         is_q3: bool,
+        striped: bool,
         hi_off: u32,
         sc_off: u32,
         rows: usize,
@@ -1636,9 +1786,10 @@ impl Gemma4HexagonModel {
         batch: usize,
         x: &[f32],
         y: &mut [f32],
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let mut dummy_mat = 0u32;
         let mut stats = [0u64; 4];
+        let stripe_flag = if striped { crate::AEGON_GEMV_FLAG_STRIPE } else { 0u32 };
         if is_q3 {
             let params = [
                 rows as u32,
@@ -1648,6 +1799,9 @@ impl Gemma4HexagonModel {
                 batch as u32,
                 1u32,
                 dsp_va as u32,
+                u32::MAX,
+                0u32,
+                stripe_flag,
             ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
@@ -1656,9 +1810,19 @@ impl Gemma4HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: batch * rows * 4 } },
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
-            self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)
+            self.rpc.invoke(self.dsp_handle, 19, 3, 2, &mut args)?;
+            Ok(stats[1])
         } else if batch == 1 {
-            let params = [rows as u32, cols as u32, sc_off, 1u32, dsp_va as u32];
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                1u32,
+                dsp_va as u32,
+                u32::MAX,
+                0u32,
+                stripe_flag,
+            ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
                 RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: cols * 4 } },
@@ -1666,9 +1830,19 @@ impl Gemma4HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: rows * 4 } },
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
-            self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)
+            self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)?;
+            Ok(stats[1])
         } else {
-            let params = [rows as u32, cols as u32, sc_off, batch as u32, dsp_va as u32, 0u32];
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                batch as u32,
+                dsp_va as u32,
+                0u32,
+                0u32,
+                stripe_flag,
+            ];
             let mut args = [
                 RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
                 RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: batch * cols * 4 } },
@@ -1676,13 +1850,93 @@ impl Gemma4HexagonModel {
                 RemoteArg { buf: RemoteBuf { pv: y.as_mut_ptr().cast(), n_len: batch * rows * 4 } },
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
-            self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)
+            self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)?;
+            Ok(stats[1])
         }
+    }
+
+    fn invoke_dsp_mat_top2(
+        &self,
+        dsp_va: u64,
+        striped: bool,
+        sc_off: u32,
+        rows: usize,
+        cols: usize,
+        batch: usize,
+        x: &[f32],
+        out_top2: &mut [crate::DspTop2],
+    ) -> Result<u64, String> {
+        debug_assert!(batch >= 1 && batch <= 4 && out_top2.len() >= batch);
+        let mut dummy_mat = 0u32;
+        let mut stats = [0u64; 4];
+        let flags = crate::AEGON_GEMV_FLAG_TOP2
+            | if striped { crate::AEGON_GEMV_FLAG_STRIPE } else { 0u32 };
+        if batch == 1 {
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                1u32,
+                dsp_va as u32,
+                u32::MAX,
+                0u32,
+                flags,
+            ];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: out_top2.as_mut_ptr().cast(), n_len: std::mem::size_of::<crate::DspTop2>() } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            self.rpc.invoke(self.dsp_handle, 3, 3, 2, &mut args)?;
+            Ok(stats[1])
+        } else {
+            let params = [
+                rows as u32,
+                cols as u32,
+                sc_off,
+                batch as u32,
+                dsp_va as u32,
+                0u32,
+                0u32,
+                flags,
+            ];
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: (&mut dummy_mat as *mut u32).cast(), n_len: 4 } },
+                RemoteArg { buf: RemoteBuf { pv: x.as_ptr() as *mut c_void, n_len: batch * cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: params.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&params) } },
+                RemoteArg { buf: RemoteBuf { pv: out_top2.as_mut_ptr().cast(), n_len: batch * std::mem::size_of::<crate::DspTop2>() } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            self.rpc.invoke(self.dsp_handle, 10, 3, 2, &mut args)?;
+            Ok(stats[1])
+        }
+    }
+    pub(crate) fn lm_head_dsp_info(&self) -> Option<(u32, u32)> {
+        if !self.lm_head_is_q3
+            && self.lm_head_dsp_va != 0
+            && self.lm_head_dsp_va <= u32::MAX as u64
+        {
+            Some((self.lm_head_dsp_va as u32, self.lm_head_sc_off))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn kv_layout(&self) -> &[HexagonKvLayerDesc] {
+        &self.kv_layout
     }
 }
 
 impl Drop for Gemma4HexagonModel {
     fn drop(&mut self) {
+        if self.meta_dsp_va != 0 {
+            self.rpc.unmap_static(self.meta_dsp_va, self.meta_size);
+        }
+        if !self.meta_ptr.is_null() {
+            self.rpc.free_rpcmem(self.meta_ptr);
+        }
         if self.ple_mp_dsp_va != 0 {
             self.rpc.unmap_static(self.ple_mp_dsp_va, self.ple_mp_size);
         }
@@ -1729,10 +1983,67 @@ pub struct Gemma4HexagonSession {
     verify_ple_tok: Vec<f32>,
     verify_ple_all: Vec<f32>,
     verify_aux: Vec<f32>,
+    onecall_aux: Vec<f32>,
     logits_batch: Vec<f32>,
     mtp_kv_raw: Vec<u8>,
     last_handoff_phases: HandoffPhaseTimings,
+    hex_argmax: bool,
+    hex_onecall: bool,
+    verify_top2: [crate::DspTop2; 4],
+    profile: bool,
+    logits_hash: u64,
+    prof_steps: u64,
+    prof_minflt: u64,
+    prof_majflt: u64,
     pub logits: Vec<f32>,
+}
+
+struct Gemma4VerifyProf {
+    pos0: usize,
+    b: usize,
+    ple_ms: f64,
+    ple_dsp_ms: f64,
+    minflt: u64,
+    majflt: u64,
+    dsp_wall_ms: f64,
+    dsp_ticks: u64,
+    dsp_cycles: u64,
+    sub_ticks: [u64; 7],
+    lm_ms: f64,
+    lm_dsp_ms: f64,
+}
+
+impl Gemma4VerifyProf {
+    fn emit(&self, extra_lm_ms: f64, argmax_ms: f64) {
+        let dsp_kern_ms = crate::ticks_to_ms(self.dsp_ticks);
+        let dsp_mhz = if self.dsp_ticks > 0 {
+            (self.dsp_cycles as f64 / (self.dsp_ticks as f64 / 19_200_000.0)) / 1e6
+        } else {
+            0.0
+        };
+        eprintln!(
+            "[prof B={} pos={}] ple={:.1}(dsp={:.1} flt={}/{}) dsp={:.1}({:.0}MHz) [qkv={:.1} attn={:.1} o={:.1} gu={:.1} geglu={:.1} dn={:.1} ple_d={:.1}] rpc={:.1} lm={:.1}(dsp={:.1}) argmax={:.2}",
+            self.b,
+            self.pos0,
+            self.ple_ms,
+            self.ple_dsp_ms,
+            self.minflt,
+            self.majflt,
+            dsp_kern_ms,
+            dsp_mhz,
+            crate::ticks_to_ms(self.sub_ticks[0]),
+            crate::ticks_to_ms(self.sub_ticks[1]),
+            crate::ticks_to_ms(self.sub_ticks[2]),
+            crate::ticks_to_ms(self.sub_ticks[3]),
+            crate::ticks_to_ms(self.sub_ticks[4]),
+            crate::ticks_to_ms(self.sub_ticks[5]),
+            crate::ticks_to_ms(self.sub_ticks[6]),
+            self.dsp_wall_ms - dsp_kern_ms,
+            self.lm_ms + extra_lm_ms,
+            self.lm_dsp_ms,
+            argmax_ms,
+        );
+    }
 }
 
 impl Gemma4HexagonSession {
@@ -1786,9 +2097,18 @@ impl Gemma4HexagonSession {
             verify_ple_tok: Vec::new(),
             verify_ple_all: Vec::new(),
             verify_aux: Vec::new(),
+            onecall_aux: Vec::new(),
             logits_batch: Vec::new(),
             mtp_kv_raw: Vec::new(),
             last_handoff_phases: HandoffPhaseTimings::default(),
+            hex_argmax: crate::hex_argmax_enabled(),
+            hex_onecall: crate::hex_onecall_enabled(),
+            verify_top2: [crate::DspTop2::default(); 4],
+            profile: crate::dense_profile_enabled(),
+            logits_hash: crate::DENSE_LOGITS_HASH_INIT,
+            prof_steps: 0,
+            prof_minflt: 0,
+            prof_majflt: 0,
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
@@ -1797,6 +2117,15 @@ impl Gemma4HexagonSession {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.verify_norm.fill(0.0);
+    }
+
+    #[inline]
+    pub fn kv_dsp_va(&self) -> Option<u32> {
+        if self.kv_dsp_va != 0 && self.kv_dsp_va <= u32::MAX as u64 {
+            Some(self.kv_dsp_va as u32)
+        } else {
+            None
+        }
     }
 
     /// Final hidden state AFTER the target's final RMSNorm, length `hidden_size`, for row `row`
@@ -1915,9 +2244,246 @@ impl Gemma4HexagonSession {
         self.pos + batch_len <= cap || cap >= sw + batch_len
     }
 
+    /// Hint the OS (`MADV_WILLNEED`) to begin fetching PLE rows for drafted tokens early.
+    #[inline]
+    pub fn hint_ple_tokens(&self, tokens: &[u32]) {
+        if self.model.ple_random && !tokens.is_empty() {
+            self.model.weights.hint_rows("ple", tokens);
+        }
+    }
+
+    #[inline]
+    fn can_dsp_lm_top2(&self) -> bool {
+        self.hex_argmax && !self.model.lm_head_is_q3 && self.model.lm_head_dsp_va != 0
+    }
+
+    #[inline]
+    fn can_dsp_onecall(&self) -> bool {
+        let m = &self.model;
+        let ple_dim = m.cfg.hidden_size_per_layer_input;
+        self.hex_onecall
+            && self.can_dsp_lm_top2()
+            && self.kv_dsp_va != 0
+            && m.meta_dsp_va != 0
+            && (ple_dim == 0
+                || (m.ple_mp_dsp_va != 0
+                    && m.meta_ple_norm_off != 0
+                    && ple_dim <= 512
+                    && 4 * m.cfg.num_hidden_layers * ple_dim <= 65536))
+    }
+
+    /// Single-FastRPC whole-model greedy step (`B=1..=4`) via Method 29 (`op_run_dense_step`).
+    /// Writes post-final-RMSNorm hidden states into `self.verify_norm[0..b * hs]` (for MTP
+    /// `verify_hidden` and rare Gemma softcap fallback) and greedy token IDs into `out_tokens`.
+    fn run_onecall_step(&mut self, tokens: &[u32], out_tokens: &mut [u32]) -> Result<(), String> {
+        let b = tokens.len();
+        debug_assert!(b >= 1 && b <= 4 && out_tokens.len() >= b);
+        let pos0 = self.pos;
+        if pos0 + b > self.max_ctx {
+            return Err("context length exceeded".into());
+        }
+        let prof = self.profile;
+        let model = Arc::clone(&self.model);
+        let cfg = &model.cfg;
+        let hs = cfg.hidden_size;
+        let vocab = cfg.vocab_size;
+        let ple_dim = cfg.hidden_size_per_layer_input;
+        let ple_total = cfg.num_hidden_layers * ple_dim;
+
+        if self.verify_h_in.len() < 4 * hs {
+            self.verify_h_in.resize(4 * hs, 0.0f32);
+        }
+        let aux_f32_len = b * 768 + b * ple_total;
+        if self.onecall_aux.len() < 4 * (768 + ple_total) {
+            self.onecall_aux.resize(4 * (768 + ple_total), 0.0f32);
+        }
+
+        let t_ple0 = prof.then(std::time::Instant::now);
+        let flt0 = if prof { crate::process_page_faults() } else { (0, 0) };
+        if ple_dim > 0 && model.ple_random && b > 1 {
+            model.weights.hint_rows("ple", tokens);
+        }
+
+        let embed_scale = (hs as f32).sqrt();
+        let tok_scale = (ple_dim as f32).sqrt();
+        let off_cos_s = 0usize;
+        let off_sin_s = b * 128;
+        let off_cos_f = b * 256;
+        let off_sin_f = b * 512;
+        let off_ple_tok = b * 768;
+
+        for t in 0..b {
+            let tok = tokens[t] as usize;
+            let ht = &mut self.verify_h_in[t * hs..(t + 1) * hs];
+            model.weights.lookup_row_f32("embed", tok, ht)?;
+            for v in ht.iter_mut() {
+                *v *= embed_scale;
+            }
+            if ple_dim > 0 {
+                let pt = &mut self.onecall_aux[off_ple_tok + t * ple_total..off_ple_tok + (t + 1) * ple_total];
+                model.weights.lookup_row_f32("ple", tok, pt)?;
+                for v in pt.iter_mut() {
+                    *v *= tok_scale;
+                }
+            }
+            let pos_f = (pos0 + t) as f32;
+            for (i, &inv_f) in model.inv_freq_sliding.iter().enumerate() {
+                let ang = pos_f * inv_f;
+                self.onecall_aux[off_cos_s + t * 128 + i] = ang.cos();
+                self.onecall_aux[off_sin_s + t * 128 + i] = ang.sin();
+            }
+            for (i, &inv_f) in model.inv_freq_full.iter().enumerate() {
+                let ang = pos_f * inv_f;
+                self.onecall_aux[off_cos_f + t * 256 + i] = ang.cos();
+                self.onecall_aux[off_sin_f + t * 256 + i] = ang.sin();
+            }
+        }
+        let cpu_ple_ms = crate::elapsed_ms(t_ple0);
+        let (dmin, dmaj) = if prof {
+            let flt1 = crate::process_page_faults();
+            let dmin = flt1.0.saturating_sub(flt0.0);
+            let dmaj = flt1.1.saturating_sub(flt0.1);
+            self.prof_minflt += dmin;
+            self.prof_majflt += dmaj;
+            (dmin, dmaj)
+        } else {
+            (0, 0)
+        };
+
+        let desc = crate::DenseStepDesc {
+            arch: crate::DENSE_ARCH_GEMMA4,
+            batch: b as u32,
+            pos0: pos0 as u32,
+            num_slabs: model.slabs.len() as u32,
+            hidden_size: hs as u32,
+            vocab_size: vocab as u32,
+            num_layers: cfg.num_hidden_layers as u32,
+            ple_dim: ple_dim as u32,
+            rms_norm_eps: cfg.rms_norm_eps,
+            mp_scale: (hs as f32).powf(-0.5),
+            inv_sqrt2: std::f32::consts::FRAC_1_SQRT_2,
+            slab_descs_dsp_va: model.meta_dsp_va as u32,
+            kv_state_dsp_va: self.kv_dsp_va as u32,
+            snap_dsp_va: 0,
+            snap_step_stride: 0,
+            final_norm_dsp_va: (model.meta_dsp_va + model.meta_final_norm_off as u64) as u32,
+            ple_norm_dsp_va: if ple_dim > 0 {
+                (model.meta_dsp_va + model.meta_ple_norm_off as u64) as u32
+            } else {
+                0
+            },
+            ple_mp_dsp_va: model.ple_mp_dsp_va as u32,
+            ple_mp_is_q3: u32::from(model.ple_mp_is_q3),
+            ple_mp_hi_off: model.ple_mp_hi_off,
+            ple_mp_sc_off: model.ple_mp_sc_off,
+            lm_head_dsp_va: model.lm_head_dsp_va as u32,
+            lm_head_sc_off: model.lm_head_sc_off,
+            flags: (if model.lm_head_striped { crate::DENSE_STEP_FLAG_LM_HEAD_STRIPED } else { 0 })
+                | (if model.ple_mp_striped { crate::DENSE_STEP_FLAG_PLE_MP_STRIPED } else { 0 }),
+        };
+        let mut stats = [0u64; 16];
+        let mut args = [
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: (&desc as *const crate::DenseStepDesc as *mut crate::DenseStepDesc).cast(),
+                    n_len: std::mem::size_of::<crate::DenseStepDesc>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.onecall_aux.as_ptr() as *mut c_void,
+                    n_len: aux_f32_len * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_h_in.as_ptr() as *mut c_void,
+                    n_len: b * hs * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_norm.as_mut_ptr().cast(),
+                    n_len: b * hs * 4,
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: self.verify_top2.as_mut_ptr().cast(),
+                    n_len: b * std::mem::size_of::<crate::DspTop2>(),
+                },
+            },
+            RemoteArg {
+                buf: RemoteBuf {
+                    pv: stats.as_mut_ptr().cast(),
+                    n_len: std::mem::size_of_val(&stats),
+                },
+            },
+        ];
+        let t_call0 = prof.then(std::time::Instant::now);
+        model.rpc.invoke(model.dsp_handle, 29, 3, 3, &mut args)?;
+        let call_wall_ms = crate::elapsed_ms(t_call0);
+
+        let t_am0 = prof.then(std::time::Instant::now);
+        let cap = cfg.final_logit_softcapping;
+        for t in 0..b {
+            out_tokens[t] = match crate::resolve_top2_softcap(self.verify_top2[t], cap) {
+                Some(id) => id,
+                None => {
+                    model.invoke_dsp_mat(
+                        model.lm_head_dsp_va,
+                        model.lm_head_is_q3,
+                        model.lm_head_striped,
+                        model.lm_head_hi_off,
+                        model.lm_head_sc_off,
+                        vocab,
+                        hs,
+                        1,
+                        &self.verify_norm[t * hs..(t + 1) * hs],
+                        &mut self.logits,
+                    )?;
+                    argmax_softcap_exact(&self.logits, cap)
+                }
+            };
+        }
+        let am_ms = crate::elapsed_ms(t_am0);
+
+        self.pos += b;
+        if prof {
+            for t in 0..b {
+                self.logits_hash =
+                    crate::hash_top2_entry(self.logits_hash, out_tokens[t], self.verify_top2[t]);
+            }
+            self.prof_steps += 1;
+            let total_dsp_ms = crate::ticks_to_ms(stats[1]);
+            let ple_dsp_ms = crate::ticks_to_ms(stats[2]);
+            let lm_dsp_ms = crate::ticks_to_ms(stats[3]);
+            let slabs_dsp_ms = crate::ticks_to_ms(stats[11]);
+            let dsp_mhz = if stats[1] > 0 {
+                (stats[0] as f64 / (stats[1] as f64 / 19_200_000.0)) / 1e6
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[prof B={b} pos={pos0}] ple={:.1}(dsp={ple_dsp_ms:.1} flt={dmin}/{dmaj}) dsp={slabs_dsp_ms:.1}({dsp_mhz:.0}MHz) [qkv={:.1} attn={:.1} o={:.1} gu={:.1} geglu={:.1} dn={:.1} ple_d={:.1}] rpc={:.1} lm={lm_dsp_ms:.1}(dsp={lm_dsp_ms:.1}) argmax={am_ms:.2}",
+                cpu_ple_ms + ple_dsp_ms,
+                crate::ticks_to_ms(stats[4]),
+                crate::ticks_to_ms(stats[5]),
+                crate::ticks_to_ms(stats[6]),
+                crate::ticks_to_ms(stats[7]),
+                crate::ticks_to_ms(stats[8]),
+                crate::ticks_to_ms(stats[9]),
+                crate::ticks_to_ms(stats[10]),
+                call_wall_ms - total_dsp_ms,
+            );
+        }
+        Ok(())
+    }
+
     /// Batched speculative verification for Gemma 4 (`1..=4` tokens) on Hexagon v75 4-HVX + 8 MB VTCM!
-    /// Shared internal raw-logit verify batch execution (populates `self.logits_batch[0..b * vocab]`).
-    fn forward_verify_batch_raw(&mut self, tokens: &[u32]) -> Result<(), String> {
+    /// Shared internal verify batch execution. When `want_full_logits` is false and DSP top-2 is enabled,
+    /// populates `self.verify_top2[0..b]` without allocating or reading back `B * vocab` scores.
+    fn forward_verify_batch_raw(&mut self, tokens: &[u32], want_full_logits: bool) -> Result<Option<Gemma4VerifyProf>, String> {
         let b = tokens.len();
         if b < 1 || b > 4 {
             return Err("Gemma4 forward_verify_batch expects 1..=4 tokens".into());
@@ -1927,6 +2493,8 @@ impl Gemma4HexagonSession {
             return Err("context length exceeded".into());
         }
 
+        let prof = self.profile;
+        let use_top2 = !want_full_logits && self.can_dsp_lm_top2();
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
@@ -1935,22 +2503,29 @@ impl Gemma4HexagonSession {
         let ple_total = cfg.num_hidden_layers * ple_dim;
 
         // Lazily allocate reusable verify buffers once (0 extra RAM when AEGON_SPECULATIVE=0, 0 per-step allocs!)
-        if self.verify_h_in.len() < 4 * hs {
-            self.verify_h_in.resize(4 * hs, 0.0f32);
-            self.verify_h_out.resize(4 * hs, 0.0f32);
-            self.verify_norm.resize(4 * hs, 0.0f32);
-            self.verify_aux.resize(4 * (768 + MAX_SLAB_LAYERS * ple_dim), 0.0f32);
+        // `run_onecall_step` sizes only the buffers it uses, so check each one.
+        grow_zeroed(&mut self.verify_h_in, 4 * hs);
+        grow_zeroed(&mut self.verify_h_out, 4 * hs);
+        grow_zeroed(&mut self.verify_norm, 4 * hs);
+        grow_zeroed(&mut self.verify_aux, 4 * (768 + MAX_SLAB_LAYERS * ple_dim));
+        grow_zeroed(&mut self.verify_ple_tok, 4 * ple_total);
+        grow_zeroed(&mut self.verify_ple_all, 4 * ple_total);
+        if !use_top2 && self.logits_batch.len() < 4 * vocab {
             self.logits_batch.resize(4 * vocab, 0.0f32);
-            if ple_dim > 0 {
-                self.verify_ple_tok.resize(4 * ple_total, 0.0f32);
-                self.verify_ple_all.resize(4 * ple_total, 0.0f32);
-            }
         }
 
+        let t_ple0 = prof.then(std::time::Instant::now);
+        let flt0 = if prof { crate::process_page_faults() } else { (0, 0) };
+        let mut ple_dsp_ticks = 0u64;
         let embed_scale = (hs as f32).sqrt();
         let tok_scale = (ple_dim as f32).sqrt();
         let mp_scale = (hs as f32).powf(-0.5);
         let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+
+        // Issue concurrent MADV_WILLNEED for all batch PLE rows before the first lookup.
+        if ple_dim > 0 && model.ple_random && b > 1 {
+            model.weights.hint_rows("ple", tokens);
+        }
 
         // 1. Token embeddings + PLE token lookups for all `b` tokens
         for t in 0..b {
@@ -1972,9 +2547,10 @@ impl Gemma4HexagonSession {
         // 2. Batched `ple_model_proj` across all `b` tokens (1 DSP Method 10 call when mapped!)
         if ple_dim > 0 {
             if model.ple_mp_dsp_va != 0 {
-                model.invoke_dsp_mat(
+                ple_dsp_ticks = model.invoke_dsp_mat(
                     model.ple_mp_dsp_va,
                     model.ple_mp_is_q3,
+                    model.ple_mp_striped,
                     model.ple_mp_hi_off,
                     model.ple_mp_sc_off,
                     ple_total,
@@ -2014,6 +2590,17 @@ impl Gemma4HexagonSession {
                 }
             }
         }
+        let ple_ms = crate::elapsed_ms(t_ple0);
+        let (dmin, dmaj) = if prof {
+            let flt1 = crate::process_page_faults();
+            let dmin = flt1.0.saturating_sub(flt0.0);
+            let dmaj = flt1.1.saturating_sub(flt0.1);
+            self.prof_minflt += dmin;
+            self.prof_majflt += dmaj;
+            (dmin, dmaj)
+        } else {
+            (0, 0)
+        };
 
         // 3. Pack RoPE cos/sin for all `b` tokens: [cos_s(b*128), sin_s(b*128), cos_f(b*256), sin_f(b*256)]
         let off_cos_s = 0usize;
@@ -2036,6 +2623,10 @@ impl Gemma4HexagonSession {
         }
 
         // 4. Execute ALL slabs (producer + KV-shared!) via Method 13 so EVERY token 0..b has exact final hidden state!
+        let t_dsp0 = prof.then(std::time::Instant::now);
+        let mut dsp_ticks = 0u64;
+        let mut dsp_cycles = 0u64;
+        let mut sub_ticks = [0u64; 7];
         let mut dummy_in = 0u32;
         let mut dummy_out = 0u32;
         let mut stats = [0u64; 11];
@@ -2080,10 +2671,20 @@ impl Gemma4HexagonSession {
                 RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
             ];
             model.rpc.invoke(model.dsp_handle, 13, 4, 3, &mut args)?;
+            if prof {
+                dsp_cycles += stats[0];
+                dsp_ticks += stats[1];
+                for k in 0..7 {
+                    sub_ticks[k] += stats[4 + k];
+                }
+            }
             self.verify_h_in[..b * hs].copy_from_slice(&self.verify_h_out[..b * hs]);
         }
+        let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
         // 5. Final RMSNorm on all `b` tokens + ONE batched `lm_head` Method 10 call + logit softcapping
+        let t_lm0 = prof.then(std::time::Instant::now);
+        let mut lm_dsp_ticks = 0u64;
         for t in 0..b {
             rmsnorm(
                 &self.verify_h_in[t * hs..(t + 1) * hs],
@@ -2093,10 +2694,22 @@ impl Gemma4HexagonSession {
             );
         }
 
-        if model.lm_head_dsp_va != 0 {
-            model.invoke_dsp_mat(
+        if use_top2 {
+            lm_dsp_ticks = model.invoke_dsp_mat_top2(
+                model.lm_head_dsp_va,
+                model.lm_head_striped,
+                model.lm_head_sc_off,
+                vocab,
+                hs,
+                b,
+                &self.verify_norm,
+                &mut self.verify_top2[..b],
+            )?;
+        } else if model.lm_head_dsp_va != 0 {
+            lm_dsp_ticks = model.invoke_dsp_mat(
                 model.lm_head_dsp_va,
                 model.lm_head_is_q3,
+                model.lm_head_striped,
                 model.lm_head_hi_off,
                 model.lm_head_sc_off,
                 vocab,
@@ -2121,9 +2734,23 @@ impl Gemma4HexagonSession {
                 );
             }
         }
+        let lm_ms = crate::elapsed_ms(t_lm0);
 
         self.pos += b;
-        Ok(())
+        Ok(prof.then(|| Gemma4VerifyProf {
+            pos0,
+            b,
+            ple_ms,
+            ple_dsp_ms: crate::ticks_to_ms(ple_dsp_ticks),
+            minflt: dmin,
+            majflt: dmaj,
+            dsp_wall_ms,
+            dsp_ticks,
+            dsp_cycles,
+            sub_ticks,
+            lm_ms,
+            lm_dsp_ms: crate::ticks_to_ms(lm_dsp_ticks),
+        }))
     }
 
     /// Evaluates ALL slabs (including KV-shared layers) via Method 13 + batched `ple_model_proj` & `lm_head`
@@ -2133,11 +2760,12 @@ impl Gemma4HexagonSession {
         tokens: &[u32],
         out_logits: &mut Vec<Vec<f32>>,
     ) -> Result<(), String> {
-        self.forward_verify_batch_raw(tokens)?;
+        let vp = self.forward_verify_batch_raw(tokens, true)?;
         let b = tokens.len();
         let vocab = self.model.cfg.vocab_size;
         let cap = self.model.cfg.final_logit_softcapping;
 
+        let t_post0 = vp.as_ref().map(|_| std::time::Instant::now());
         if out_logits.len() < b {
             out_logits.resize_with(b, || vec![0.0f32; vocab]);
         }
@@ -2153,28 +2781,94 @@ impl Gemma4HexagonSession {
                 }
             }
         }
+        if let Some(vp) = vp {
+            let post_ms = crate::elapsed_ms(t_post0);
+            for t in 0..b {
+                self.logits_hash = crate::hash_logits_slice(self.logits_hash, &out_logits[t]);
+            }
+            self.prof_steps += 1;
+            vp.emit(post_ms, 0.0);
+        }
         Ok(())
     }
 
     /// Additive greedy-verify batch API: executes the exact same DSP verify pass as
-    /// `forward_verify_batch`, skips the `B * vocab` logit copy and full-vocab softcap loop,
-    /// and writes the provably exact greedy argmax token IDs into `out_tokens` (length `tokens.len()`).
+    /// `forward_verify_batch`, returning DSP top-2 certificates (no 4 MB logits copy)
+    /// with exact full-score fallback whenever Gemma softcap requires it.
     pub fn forward_verify_batch_greedy(
         &mut self,
         tokens: &[u32],
         out_tokens: &mut Vec<u32>,
     ) -> Result<(), String> {
-        self.forward_verify_batch_raw(tokens)?;
         let b = tokens.len();
+        if b < 1 || b > 4 {
+            return Err("Gemma4 forward_verify_batch expects 1..=4 tokens".into());
+        }
+        if self.can_dsp_onecall() {
+            out_tokens.resize(b, 0);
+            return self.run_onecall_step(tokens, out_tokens);
+        }
+        let use_top2 = self.can_dsp_lm_top2();
+        let vp = self.forward_verify_batch_raw(tokens, !use_top2)?;
+        let hs = self.model.cfg.hidden_size;
         let vocab = self.model.cfg.vocab_size;
         let cap = self.model.cfg.final_logit_softcapping;
+        let t_am0 = vp.as_ref().map(|_| std::time::Instant::now());
         out_tokens.clear();
         out_tokens.reserve(b);
-        for t in 0..b {
-            let row = &self.logits_batch[t * vocab..(t + 1) * vocab];
-            out_tokens.push(argmax_softcap_exact(row, cap));
+        if use_top2 {
+            for t in 0..b {
+                let id = match crate::resolve_top2_softcap(self.verify_top2[t], cap) {
+                    Some(id) => id,
+                    None => {
+                        let model = Arc::clone(&self.model);
+                        model.invoke_dsp_mat(
+                            model.lm_head_dsp_va,
+                            model.lm_head_is_q3,
+                            model.lm_head_striped,
+                            model.lm_head_hi_off,
+                            model.lm_head_sc_off,
+                            vocab,
+                            hs,
+                            1,
+                            &self.verify_norm[t * hs..(t + 1) * hs],
+                            &mut self.logits,
+                        )?;
+                        argmax_softcap_exact(&self.logits, cap)
+                    }
+                };
+                out_tokens.push(id);
+            }
+            if let Some(vp) = vp {
+                let am_ms = crate::elapsed_ms(t_am0);
+                for t in 0..b {
+                    self.logits_hash =
+                        crate::hash_top2_entry(self.logits_hash, out_tokens[t], self.verify_top2[t]);
+                }
+                self.prof_steps += 1;
+                vp.emit(0.0, am_ms);
+            }
+        } else {
+            for t in 0..b {
+                let row = &self.logits_batch[t * vocab..(t + 1) * vocab];
+                out_tokens.push(argmax_softcap_exact(row, cap));
+            }
+            if let Some(vp) = vp {
+                let am_ms = crate::elapsed_ms(t_am0);
+                self.logits_hash = crate::hash_logits_slice(self.logits_hash, &self.logits_batch[..b * vocab]);
+                self.prof_steps += 1;
+                vp.emit(0.0, am_ms);
+            }
         }
         Ok(())
+    }
+
+    pub fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_tokens: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        self.forward_verify_batch_greedy(tokens, out_tokens)
     }
 
     /// O(1) zero-copy rollback for Gemma 4 Hexagon speculative verification!
@@ -2273,6 +2967,7 @@ impl Gemma4HexagonSession {
                     model.invoke_dsp_mat(
                         model.ple_mp_dsp_va,
                         model.ple_mp_is_q3,
+                        model.ple_mp_striped,
                         model.ple_mp_hi_off,
                         model.ple_mp_sc_off,
                         ple_total,
@@ -2449,6 +3144,7 @@ impl Gemma4HexagonSession {
                     model.invoke_dsp_mat(
                         model.lm_head_dsp_va,
                         model.lm_head_is_q3,
+                        model.lm_head_striped,
                         model.lm_head_hi_off,
                         model.lm_head_sc_off,
                         cfg.vocab_size,
@@ -2503,7 +3199,28 @@ impl Gemma4HexagonSession {
         self.forward_row(PrefillRow::Token(token_id), compute_logits)
     }
 
+    /// Greedy plain-decode fast path: computes top-2 on the DSP for `lm_head` (skipping the 1 MB
+    /// logits transfer and CPU softcap/scan), falling back to full scores if the Gemma softcap
+    /// certificate is inconclusive or if `AEGON_HEX_ARGMAX=0`.
+    pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        if self.can_dsp_onecall() {
+            let mut out = [0u32; 1];
+            self.run_onecall_step(&[token_id], &mut out)?;
+            return Ok(out[0]);
+        }
+        if !self.can_dsp_lm_top2() {
+            self.forward_row(PrefillRow::Token(token_id), true)?;
+            return Ok(argmax_raw(&self.logits));
+        }
+        self.forward_row_impl(PrefillRow::Token(token_id), true, true)
+    }
+
     fn forward_row(&mut self, row: PrefillRow<'_>, compute_logits: bool) -> Result<(), String> {
+        let _ = self.forward_row_impl(row, compute_logits, false)?;
+        Ok(())
+    }
+
+    fn forward_row_impl(&mut self, row: PrefillRow<'_>, compute_logits: bool, top2_only: bool) -> Result<u32, String> {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
@@ -2512,7 +3229,10 @@ impl Gemma4HexagonSession {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
 
-        let t_tok0 = std::time::Instant::now();
+        let prof = self.profile && compute_logits;
+        let t_tok0 = prof.then(std::time::Instant::now);
+        let flt0 = if prof { crate::process_page_faults() } else { (0, 0) };
+        let mut ple_dsp_ticks = 0u64;
         // 1. Token embedding lookup (zero-copy mmap) or ready image row
         let ple_tid = match row {
             PrefillRow::Token(token_id) => {
@@ -2540,9 +3260,10 @@ impl Gemma4HexagonSession {
             }
 
             if model.ple_mp_dsp_va != 0 {
-                model.invoke_dsp_mat(
+                ple_dsp_ticks = model.invoke_dsp_mat(
                     model.ple_mp_dsp_va,
                     model.ple_mp_is_q3,
+                    model.ple_mp_striped,
                     model.ple_mp_hi_off,
                     model.ple_mp_sc_off,
                     ple_total,
@@ -2578,7 +3299,17 @@ impl Gemma4HexagonSession {
                 }
             }
         }
-        let ple_ms = t_tok0.elapsed().as_secs_f64() * 1e3;
+        let ple_ms = crate::elapsed_ms(t_tok0);
+        let (dmin, dmaj) = if prof {
+            let flt1 = crate::process_page_faults();
+            let dmin = flt1.0.saturating_sub(flt0.0);
+            let dmaj = flt1.1.saturating_sub(flt0.1);
+            self.prof_minflt += dmin;
+            self.prof_majflt += dmaj;
+            (dmin, dmaj)
+        } else {
+            (0, 0)
+        };
 
         // 3. RoPE cos/sin into aux_buf[0..768]
         let pos_f = pos as f32;
@@ -2594,7 +3325,7 @@ impl Gemma4HexagonSession {
         }
 
         // 4. Execute layer slabs on Hexagon v75 (4 HVX threads + 8 MB VTCM!)
-        let t_dsp0 = std::time::Instant::now();
+        let t_dsp0 = prof.then(std::time::Instant::now);
         let mut dsp_ticks = 0u64;
         let mut dsp_cycles = 0u64;
         let mut sub_ticks = [0u64; 7];
@@ -2669,30 +3400,65 @@ impl Gemma4HexagonSession {
                 },
             ];
             model.rpc.invoke(model.dsp_handle, 4, 4, 3, &mut args)?;
-            dsp_cycles += stats[0];
-            dsp_ticks += stats[1];
-            for k in 0..7 {
-                sub_ticks[k] += stats[4 + k];
+            if prof {
+                dsp_cycles += stats[0];
+                dsp_ticks += stats[1];
+                for k in 0..7 {
+                    sub_ticks[k] += stats[4 + k];
+                }
             }
             self.h.copy_from_slice(&self.h_out);
         }
-        let dsp_wall_ms = t_dsp0.elapsed().as_secs_f64() * 1e3;
-        let dsp_kern_ms = (dsp_ticks as f64 / 19_200_000.0) * 1e3;
-        let dsp_mhz = if dsp_ticks > 0 {
-            (dsp_cycles as f64 / (dsp_ticks as f64 / 19_200_000.0)) / 1e6
-        } else {
-            0.0
-        };
+        let dsp_wall_ms = crate::elapsed_ms(t_dsp0);
 
         // 5. Final RMSNorm + tied LM head (Hexagon HVX slab when mapped, else ARM64 sdot pool) + logit softcapping
-        let t_lm0 = std::time::Instant::now();
+        let t_lm0 = prof.then(std::time::Instant::now);
+        let mut lm_dsp_ticks = 0u64;
+        let mut argmax_id = 0u32;
+        let mut argmax_ms = 0.0f64;
+        let mut top2_res = crate::DspTop2::default();
         if compute_logits {
             rmsnorm(&self.h, &model.final_norm, cfg.rms_norm_eps, &mut self.norm_buf);
             self.verify_norm[..hs].copy_from_slice(&self.norm_buf);
-            if model.lm_head_dsp_va != 0 {
-                model.invoke_dsp_mat(
+            if top2_only && self.can_dsp_lm_top2() {
+                let mut t2 = [crate::DspTop2::default(); 1];
+                lm_dsp_ticks = model.invoke_dsp_mat_top2(
+                    model.lm_head_dsp_va,
+                    model.lm_head_striped,
+                    model.lm_head_sc_off,
+                    cfg.vocab_size,
+                    hs,
+                    1,
+                    &self.norm_buf,
+                    &mut t2,
+                )?;
+                top2_res = t2[0];
+                let t_am0 = prof.then(std::time::Instant::now);
+                let cap = cfg.final_logit_softcapping;
+                argmax_id = match crate::resolve_top2_softcap(top2_res, cap) {
+                    Some(id) => id,
+                    None => {
+                        model.invoke_dsp_mat(
+                            model.lm_head_dsp_va,
+                            model.lm_head_is_q3,
+                            model.lm_head_striped,
+                            model.lm_head_hi_off,
+                            model.lm_head_sc_off,
+                            cfg.vocab_size,
+                            hs,
+                            1,
+                            &self.norm_buf,
+                            &mut self.logits,
+                        )?;
+                        argmax_softcap_exact(&self.logits, cap)
+                    }
+                };
+                argmax_ms = crate::elapsed_ms(t_am0);
+            } else if model.lm_head_dsp_va != 0 {
+                lm_dsp_ticks = model.invoke_dsp_mat(
                     model.lm_head_dsp_va,
                     model.lm_head_is_q3,
+                    model.lm_head_striped,
                     model.lm_head_hi_off,
                     model.lm_head_sc_off,
                     cfg.vocab_size,
@@ -2714,7 +3480,7 @@ impl Gemma4HexagonSession {
                     &mut self.logits,
                 );
             }
-            if cfg.final_logit_softcapping > 0.0 {
+            if !(top2_only && self.can_dsp_lm_top2()) && cfg.final_logit_softcapping > 0.0 {
                 let cap = cfg.final_logit_softcapping;
                 let inv_cap = 1.0 / cap;
                 for v in &mut self.logits {
@@ -2732,19 +3498,32 @@ impl Gemma4HexagonSession {
                 }
             }
         }
-        let lm_ms = t_lm0.elapsed().as_secs_f64() * 1e3;
-        if compute_logits && std::env::var_os("AEGON_PROFILE").is_some() {
-            let ms = |t: u64| (t as f64 / 19_200_000.0) * 1e3;
+        let lm_ms = crate::elapsed_ms(t_lm0);
+        if prof {
+            if top2_only && self.can_dsp_lm_top2() {
+                self.logits_hash = crate::hash_top2_entry(self.logits_hash, argmax_id, top2_res);
+            } else {
+                self.logits_hash = crate::hash_logits_slice(self.logits_hash, &self.logits);
+            }
+            self.prof_steps += 1;
+            let dsp_kern_ms = crate::ticks_to_ms(dsp_ticks);
+            let dsp_mhz = if dsp_ticks > 0 {
+                (dsp_cycles as f64 / (dsp_ticks as f64 / 19_200_000.0)) / 1e6
+            } else {
+                0.0
+            };
             eprintln!(
-                "[prof pos={pos}] ple={ple_ms:.1} dsp={dsp_kern_ms:.1}({dsp_mhz:.0}MHz) [qkv={:.1} attn={:.1} o={:.1} gu={:.1} geglu={:.1} dn={:.1} ple_d={:.1}] rpc={:.1} lm={lm_ms:.1}",
-                ms(sub_ticks[0]), ms(sub_ticks[1]), ms(sub_ticks[2]),
-                ms(sub_ticks[3]), ms(sub_ticks[4]), ms(sub_ticks[5]), ms(sub_ticks[6]),
-                dsp_wall_ms - dsp_kern_ms
+                "[prof B=1 pos={pos}] ple={ple_ms:.1}(dsp={:.1} flt={dmin}/{dmaj}) dsp={dsp_kern_ms:.1}({dsp_mhz:.0}MHz) [qkv={:.1} attn={:.1} o={:.1} gu={:.1} geglu={:.1} dn={:.1} ple_d={:.1}] rpc={:.1} lm={lm_ms:.1}(dsp={:.1}) argmax={argmax_ms:.2}",
+                crate::ticks_to_ms(ple_dsp_ticks),
+                crate::ticks_to_ms(sub_ticks[0]), crate::ticks_to_ms(sub_ticks[1]), crate::ticks_to_ms(sub_ticks[2]),
+                crate::ticks_to_ms(sub_ticks[3]), crate::ticks_to_ms(sub_ticks[4]), crate::ticks_to_ms(sub_ticks[5]), crate::ticks_to_ms(sub_ticks[6]),
+                dsp_wall_ms - dsp_kern_ms,
+                crate::ticks_to_ms(lm_dsp_ticks),
             );
         }
 
         self.pos += 1;
-        Ok(())
+        Ok(argmax_id)
     }
 }
 
@@ -2780,6 +3559,14 @@ impl KvStateHandoff for Gemma4HexagonSession {
 
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
         let mut phases = HandoffPhaseTimings::default();
+        if self.pos > 0 {
+            let t_drain = std::time::Instant::now();
+            let mut drain_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
+            }];
+            let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut drain_args);
+            phases.sync_ms += t_drain.elapsed().as_secs_f64() * 1e3;
+        }
         let t_cp = std::time::Instant::now();
         let kv_slice = unsafe { std::slice::from_raw_parts_mut(self.kv_ptr, self.kv_size) };
         import_gemma4_kv_to_hexagon_buf(
@@ -2801,7 +3588,7 @@ impl KvStateHandoff for Gemma4HexagonSession {
                 self.reset();
                 return Err(format!("gemma4 hexagon cache sync failed during import_state: {e}"));
             }
-            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
         }
         self.pos = st.pos;
         if !st.logits.is_empty() {
@@ -2872,6 +3659,14 @@ impl KvStateHandoff for Gemma4HexagonSession {
         view: &VhfTransferView<'_>,
     ) -> Result<Option<HandoffPhaseTimings>, String> {
         let mut phases = HandoffPhaseTimings { used_gpu: true, ..Default::default() };
+        if self.pos > 0 {
+            let t_drain = std::time::Instant::now();
+            let mut drain_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
+            }];
+            let _ = self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut drain_args);
+            phases.sync_ms += t_drain.elapsed().as_secs_f64() * 1e3;
+        }
         let t_cp = std::time::Instant::now();
         let kv_slice = unsafe { std::slice::from_raw_parts_mut(self.kv_ptr, self.kv_size) };
         import_gemma4_vhf_to_hexagon_buf(
@@ -2892,7 +3687,7 @@ impl KvStateHandoff for Gemma4HexagonSession {
                 self.reset();
                 return Err(format!("gemma4 hexagon cache sync failed during import_vhf: {e}"));
             }
-            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+            phases.sync_ms += t_sync.elapsed().as_secs_f64() * 1e3;
         }
         self.pos = view.pos;
         if !view.logits.is_empty() {
@@ -2911,6 +3706,10 @@ impl KvStateHandoff for Gemma4HexagonSession {
 
 impl Drop for Gemma4HexagonSession {
     fn drop(&mut self) {
+        if self.profile && self.prof_steps > 0 {
+            eprintln!("[dense-prof] logits hash {:016x}", self.logits_hash);
+            eprintln!("[dense-prof] faults min={} maj={}", self.prof_minflt, self.prof_majflt);
+        }
         if self.kv_dsp_va != 0 {
             self.model.rpc.unmap_static(self.kv_dsp_va, self.kv_size);
         }

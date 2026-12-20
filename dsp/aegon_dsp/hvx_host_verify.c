@@ -36,6 +36,7 @@ typedef struct {
     int8_t   *xb_q3_vtcm;
     int8_t   *x_lo;
     int8_t   *x_hi;
+    int8_t   *x_q8;
     uint16_t *x_sc_hf;
     int32_t  *x_sum_x8;
     int8_t   *xb_lohi_vtcm;
@@ -72,6 +73,16 @@ static __attribute__((always_inline)) inline HVX_Vector hvx_pack32_dots_raw(
 }
 
 #include "q4_g32_hvx.inc"
+#include "q4_stripe_hvx.inc"
+#include "q3_stripe_hvx.inc"
+#include "q8_g32_hvx.inc"
+
+static q4st_thr_scratch_t g_host_q4st_scratch __attribute__((aligned(128)));
+static q3st_thr_scratch_t g_host_q3st_scratch __attribute__((aligned(128)));
+static inline float f16_bits_to_f32(uint16_t h) {
+    return emu_f16_to_f32(h);
+}
+#include "mtp_target_q4.inc"
 
 // Exact production HVX single-group Q4 activation quantizer (matches `aegon_dsp_skel.c`)
 static inline HVX_Vector host_quant_group32_q4_vec(
@@ -888,7 +899,7 @@ static int run_q4_self_test(void) {
     // Covers ALL rem_hvx 0..7 + every dense model column width (including PLE 256!)
     const uint32_t cols_list[] = { 256u, 512u, 768u, 1024u, 1280u, 1536u, 1792u, 2048u, 2560u, 3072u, 4096u, 6144u, 9216u, 10240u };
     const uint32_t n_cols = (uint32_t)(sizeof(cols_list) / sizeof(cols_list[0]));
-    const uint32_t batches[] = { 1u, 2u, 3u, 4u, 5u, 8u };
+    const uint32_t batches[] = { 1u, 2u, 3u, 4u, 5u, 7u, 8u };
     const uint32_t n_batches = (uint32_t)(sizeof(batches) / sizeof(batches[0]));
 
     g_ctx.x_lo = (int8_t *)xaligned_alloc(128, 16384u);
@@ -2788,6 +2799,1324 @@ static int run_q4_short_self_test(void) {
     return 0;
 }
 
+static int run_q4_stripe_self_test(void) {
+    uint32_t saved_fast = g_q4_short_fast;
+    g_ctx.x_lo         = (int8_t *)xaligned_alloc(128, 16384u);
+    g_ctx.x_hi         = (int8_t *)xaligned_alloc(128, 16384u);
+    g_ctx.x_sc_hf      = (uint16_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * 2u);
+    g_ctx.x_sum_x8     = (int32_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * 4u);
+    g_ctx.xb_lohi_vtcm = (int8_t *)xaligned_alloc(128, (size_t)HOST_MAX_PREFILL_B * XB_LOHI_STRIDE_BYTES);
+
+    uint64_t __attribute__((aligned(128))) sc_pad64[16];
+    uint32_t total_checks = 0u;
+    uint64_t total_values = 0ULL;
+
+    // 1. Unit test q4_stripe_rearrange_weights (in-place vs out-of-place & exact layout)
+    {
+        const uint32_t u_cols[] = { 256u, 512u, 1024u, 1536u, 2048u, 2560u, 4096u };
+        for (size_t ci = 0; ci < sizeof(u_cols) / sizeof(u_cols[0]); ci++) {
+            uint32_t cols = u_cols[ci];
+            uint32_t rows = 5u;
+            size_t q_stride = (size_t)(cols >> 1);
+            size_t q_bytes = (size_t)rows * q_stride;
+            uint8_t *src = (uint8_t *)xaligned_alloc(128, q_bytes);
+            uint8_t *out_oop = (uint8_t *)xaligned_alloc(128, q_bytes);
+            uint8_t *out_ip  = (uint8_t *)xaligned_alloc(128, q_bytes);
+            for (size_t i = 0; i < q_bytes; i++) {
+                src[i] = (uint8_t)(((i * 73u + ci * 19u + 7u) ^ (i >> 3)) & 0xFFu);
+            }
+            memcpy(out_ip, src, q_bytes);
+            q4_stripe_rearrange_weights(out_oop, src, rows, cols);
+            q4_stripe_rearrange_weights(out_ip, out_ip, rows, cols);
+            if (memcmp(out_oop, out_ip, q_bytes) != 0) {
+                fprintf(stderr, "Q4_STRIPE rearrange in-place != out-of-place for cols=%u\n", cols);
+                return 1;
+            }
+            // Spot-check word mapping for block 0 and tail2
+            uint32_t n_hvx = cols >> 8;
+            uint32_t n_blk32 = n_hvx >> 2;
+            for (uint32_t r = 0u; r < rows; r++) {
+                const uint32_t *su = (const uint32_t *)(src + (size_t)r * q_stride);
+                const uint32_t *du = (const uint32_t *)(out_oop + (size_t)r * q_stride);
+                for (uint32_t b = 0u; b < n_blk32; b++) {
+                    for (uint32_t g = 0u; g < 32u; g++) {
+                        for (uint32_t w = 0u; w < 4u; w++) {
+                            if (du[b * 128u + w * 32u + g] != su[b * 128u + g * 4u + w]) {
+                                fprintf(stderr, "Q4_STRIPE rearrange blk32 mismatch cols=%u r=%u b=%u g=%u w=%u\n", cols, r, b, g, w);
+                                return 2;
+                            }
+                        }
+                    }
+                }
+                if ((n_hvx & 2u) != 0u) {
+                    size_t off_u = (size_t)n_blk32 * 128u;
+                    for (uint32_t g = 0u; g < 16u; g++) {
+                        for (uint32_t w = 0u; w < 4u; w++) {
+                            if (du[off_u + w * 16u + g] != su[off_u + g * 4u + w]) {
+                                fprintf(stderr, "Q4_STRIPE rearrange tail2 mismatch cols=%u r=%u g=%u w=%u\n", cols, r, g, w);
+                                return 3;
+                            }
+                        }
+                    }
+                }
+            }
+            free(src); free(out_oop); free(out_ip);
+        }
+    }
+
+    // 2. Bit-exact kernel checks vs legacy B=1 across target shapes, odd rows, extreme inputs,
+    //    4-thread unaligned slices, VTCM-style 64-row tiles, PROT_NONE guard pages, and canaries.
+    typedef struct {
+        uint32_t rows;
+        uint32_t cols;
+        uint32_t n_modes;
+        uint32_t test_4thr;
+    } stripe_case_t;
+
+    const stripe_case_t cases[] = {
+        // Primary gate shapes (full sizes!)
+        { 10240u, 2560u, 2u, 1u },
+        {  6144u, 2048u, 2u, 1u },
+        // Odd & boundary row counts on cols=2560 and cols=2048 (all 4 extreme/random modes!)
+        {     1u, 2560u, 4u, 1u },
+        {     2u, 2560u, 4u, 1u },
+        {     5u, 2560u, 4u, 1u },
+        {    17u, 2560u, 4u, 1u },
+        {    31u, 2560u, 4u, 1u },
+        {    32u, 2560u, 4u, 1u },
+        {    33u, 2560u, 4u, 1u },
+        {    63u, 2560u, 4u, 1u },
+        {    64u, 2560u, 4u, 1u },
+        {    65u, 2560u, 4u, 1u },
+        {    97u, 2560u, 4u, 1u },
+        {     1u, 2048u, 4u, 1u },
+        {     2u, 2048u, 4u, 1u },
+        {    17u, 2048u, 4u, 1u },
+        {    31u, 2048u, 4u, 1u },
+        {    32u, 2048u, 4u, 1u },
+        {    33u, 2048u, 4u, 1u },
+        {    63u, 2048u, 4u, 1u },
+        {    64u, 2048u, 4u, 1u },
+        {    65u, 2048u, 4u, 1u },
+        {    97u, 2048u, 4u, 1u },
+        // Dedicated cols == 1536 (Gemma 4 E2B)
+        {     1u, 1536u, 4u, 1u },
+        {    17u, 1536u, 4u, 1u },
+        {    32u, 1536u, 4u, 1u },
+        {    33u, 1536u, 4u, 1u },
+        {    64u, 1536u, 4u, 1u },
+        {    65u, 1536u, 4u, 1u },
+        {    97u, 1536u, 4u, 1u },
+        // Dedicated wide sb64 (+ optional rem32 for 9216) down-proj & o_proj widths
+        {    17u, 4096u, 2u, 1u },
+        {    48u, 4096u, 2u, 1u },
+        {    65u, 4096u, 2u, 1u },
+        {    17u, 6144u, 2u, 1u },
+        {    33u, 6144u, 2u, 1u },
+        {    17u, 9216u, 2u, 1u },
+        {    20u, 9216u, 2u, 1u },
+        {    33u, 9216u, 2u, 1u },
+        {    18u, 10240u, 2u, 1u },
+        {    33u, 10240u, 2u, 1u },
+        {    16u, 12288u, 2u, 1u },
+        {    33u, 12288u, 2u, 1u },
+        // Extensibility widths via generic striped fallback
+        {    17u,  256u, 2u, 1u },
+        {    33u,  512u, 2u, 1u },
+        {    33u, 1024u, 2u, 1u },
+    };
+
+    const uint32_t max_b = 8u;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+        uint32_t rows = cases[ci].rows;
+        uint32_t cols = cases[ci].cols;
+        uint32_t n_modes = cases[ci].n_modes;
+        size_t q_stride = (size_t)(cols >> 1);
+        uint32_t n_groups = cols >> 5;
+        size_t sc_row_bytes = (size_t)n_groups * 2u;
+        size_t q_bytes = (size_t)rows * q_stride;
+        size_t sc_bytes = (size_t)rows * sc_row_bytes;
+
+        // Separate PROT_NONE-guarded allocations for BOTH qs and sc (catches any 1B over-read!)
+        host_guard_buf_t g_qs_leg = host_alloc_guarded_blob(q_bytes);
+        host_guard_buf_t g_sc     = host_alloc_guarded_blob(sc_bytes);
+        host_guard_buf_t g_qs_str = host_alloc_guarded_blob(q_bytes);
+        uint8_t  *qs_leg = g_qs_leg.ptr;
+        uint16_t *sc_all = (uint16_t *)g_sc.ptr;
+        uint8_t  *qs_str = g_qs_str.ptr;
+
+        float *x_all = (float *)xaligned_alloc(128, (size_t)max_b * cols * sizeof(float));
+        float *y_ref = (float *)malloc((size_t)max_b * rows * sizeof(float));
+        uint32_t *y_out_buf = (uint32_t *)malloc(((size_t)max_b * rows + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
+
+        for (uint32_t mode = 0u; mode < n_modes; mode++) {
+            uint32_t seed = 101u * (uint32_t)ci + 17u * mode + 3u;
+            if (mode == 0u) {
+                // Random weights & activations
+                host_fill_q4_matrix_mode(qs_leg, sc_all, rows, cols, 0u, seed);
+                for (uint32_t t = 0u; t < max_b; t++) {
+                    host_fill_act_mode(x_all + (size_t)t * cols, cols, 0u, seed + 13u * t + 1u);
+                }
+            } else if (mode == 1u) {
+                // Extreme: nibbles 0, x = +127 (all positive saturation), large & small scales
+                memset(qs_leg, 0x00, q_bytes);
+                for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
+                    float s = ((i & 3u) == 0u) ? 0.0f : ((((i + seed) & 1u) ? 1.0f : -1.0f) * (0.01f * (float)((i % 7u) + 1u)));
+                    sc_all[i] = f32_to_f16_bits(s);
+                }
+                for (uint32_t t = 0u; t < max_b; t++) {
+                    for (uint32_t c = 0u; c < cols; c++) {
+                        x_all[(size_t)t * cols + c] = 127.0f * (float)(t + 1u);
+                    }
+                }
+            } else if (mode == 2u) {
+                // Extreme: nibbles 15, x = -127 (all negative saturation), mixed + zero scales
+                memset(qs_leg, 0xFF, q_bytes);
+                for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
+                    float s = ((i % 5u) == 0u) ? 0.0f : (((i & 1u) ? -0.25f : 0.125f));
+                    sc_all[i] = f32_to_f16_bits(s);
+                }
+                for (uint32_t t = 0u; t < max_b; t++) {
+                    for (uint32_t c = 0u; c < cols; c++) {
+                        x_all[(size_t)t * cols + c] = -127.0f * (float)(t + 1u);
+                    }
+                }
+            } else {
+                // Extreme alternating: nibbles 0/15, x = +-127 alternating, some zero activation groups & zero scales
+                for (size_t i = 0; i < q_bytes; i++) {
+                    qs_leg[i] = ((i ^ (i >> 4) ^ seed) & 1u) ? 0x0Fu : 0xF0u;
+                }
+                for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
+                    float s = ((i % 11u) == 0u) ? 0.0f : (((i & 2u) ? 0.5f : -0.375f));
+                    sc_all[i] = f32_to_f16_bits(s);
+                }
+                for (uint32_t t = 0u; t < max_b; t++) {
+                    for (uint32_t c = 0u; c < cols; c++) {
+                        uint32_t g = c >> 5;
+                        if (((g + t) % 7u) == 0u) {
+                            x_all[(size_t)t * cols + c] = 0.0f;
+                        } else {
+                            x_all[(size_t)t * cols + c] = (((c + t) & 1u) ? 127.0f : -127.0f);
+                        }
+                    }
+                }
+            }
+
+            q4_stripe_rearrange_weights(qs_str, qs_leg, rows, cols);
+
+            // Poison xb_lohi_vtcm with canary byte 0xA5 before filling each token
+            memset(g_ctx.xb_lohi_vtcm, 0xA5, (size_t)max_b * XB_LOHI_STRIDE_BYTES);
+            uint32_t pad_g = (n_groups + 63u) & ~63u;
+            for (uint32_t t = 0u; t < max_b; t++) {
+                host_quantize_act_q4_single(x_all + (size_t)t * cols, cols);
+                // Legacy B=1 reference (g_q4_short_fast = 0)
+                g_q4_short_fast = 0u;
+                run_q4_gemv_range_core(qs_leg, sc_all, y_ref + (size_t)t * rows, rows, 0u, rows, cols, sc_pad64);
+                // Copy exact scales/sums & transpose activations into striped xb_lohi_vtcm
+                memcpy(g_xb_sc[t], g_ctx.x_sc_hf, (size_t)pad_g * sizeof(uint16_t));
+                memcpy(g_xb_sum[t], g_ctx.x_sum_x8, (size_t)pad_g * sizeof(int32_t));
+                HVX_Vector *vout = (HVX_Vector *)(g_ctx.xb_lohi_vtcm + (size_t)t * XB_LOHI_STRIDE_BYTES);
+                q4st_transpose_token_from_lohi(vout, (const HVX_Vector *)g_ctx.x_lo, (const HVX_Vector *)g_ctx.x_hi, cols);
+            }
+
+            // Test batches B = 1, 2, 3, 4 (plus B = 5, 8 prefill loop on key widths)
+            const uint32_t q4_batches[] = { 1u, 2u, 3u, 4u, 5u, 8u };
+            for (size_t bi = 0; bi < sizeof(q4_batches) / sizeof(q4_batches[0]); bi++) {
+                uint32_t batch = q4_batches[bi];
+                if (batch > 4u && (rows > 65u || (cols != 2560u && cols != 2048u && cols != 1536u && cols != 4096u && cols != 9216u))) {
+                    continue;
+                }
+                size_t n_out = (size_t)batch * rows;
+                // (a) Full-range guarded DDR call
+                host_fill_canary(y_out_buf, n_out);
+                float *y_out = (float *)(y_out_buf + HOST_CANARY_FLOATS);
+                run_q4_stripe_gemm_batch_range_core(
+                    qs_str, sc_all,
+                    (const uint8_t *)g_ctx.xb_lohi_vtcm, XB_LOHI_STRIDE_BYTES,
+                    g_xb_sc, g_xb_sum,
+                    y_out, rows, 0u, rows, cols, batch, &g_host_q4st_scratch
+                );
+                char lbl[128];
+                snprintf(lbl, sizeof(lbl), "Q4_STRIPE_FULL [%ux%u] m=%u B=%u", rows, cols, mode, batch);
+                if (host_check_canary(y_out_buf, n_out, lbl) != 0) {
+                    g_q4_short_fast = saved_fast;
+                    return 10;
+                }
+                for (size_t i = 0; i < n_out; i++) {
+                    uint32_t b_ref, b_got;
+                    memcpy(&b_ref, &y_ref[i], 4u);
+                    memcpy(&b_got, &y_out[i], 4u);
+                    if (b_ref != b_got) {
+                        fprintf(stderr, "%s BIT MISMATCH idx=%zu (t=%zu r=%zu): ref=%.8g (0x%08x) got=%.8g (0x%08x)\n",
+                            lbl, i, i / rows, i % rows, y_ref[i], b_ref, y_out[i], b_got);
+                        g_q4_short_fast = saved_fast;
+                        return 11;
+                    }
+                }
+                total_checks++;
+                total_values += (uint64_t)n_out;
+
+                // (b) 4-thread slice + 64-row VTCM tile simulation (exercises unaligned r0 & UDMA tiles!)
+                if (cases[ci].test_4thr) {
+                    host_fill_canary(y_out_buf, n_out);
+                    uint32_t nt = 4u;
+                    uint32_t chunk = (rows + nt - 1u) / nt;
+                    for (uint32_t tid = 0u; tid < nt; tid++) {
+                        uint32_t r0 = tid * chunk;
+                        uint32_t r1 = r0 + chunk;
+                        if (r0 >= rows) continue;
+                        if (r1 > rows) r1 = rows;
+                        // Alternate: mode even -> direct DDR unaligned slice; mode odd -> 64-row VTCM tile copy
+                        if ((mode & 1u) == 0u) {
+                            run_q4_stripe_gemm_batch_range_core(
+                                qs_str, sc_all,
+                                (const uint8_t *)g_ctx.xb_lohi_vtcm, XB_LOHI_STRIDE_BYTES,
+                                g_xb_sc, g_xb_sum,
+                                y_out, rows, r0, r1, cols, batch, &g_host_q4st_scratch
+                            );
+                        } else {
+                            uint32_t r_cur = r0;
+                            while (r_cur < r1) {
+                                uint32_t take = (r1 - r_cur) < 64u ? (r1 - r_cur) : 64u;
+                                host_guard_buf_t g_tq = host_alloc_guarded_blob((size_t)take * q_stride);
+                                host_guard_buf_t g_ts = host_alloc_guarded_blob((size_t)take * sc_row_bytes);
+                                memcpy(g_tq.ptr, qs_str + (size_t)r_cur * q_stride, (size_t)take * q_stride);
+                                memcpy(g_ts.ptr, sc_all + (size_t)r_cur * n_groups, (size_t)take * sc_row_bytes);
+                                run_q4_stripe_gemm_batch_range_core(
+                                    g_tq.ptr, (const uint16_t *)g_ts.ptr,
+                                    (const uint8_t *)g_ctx.xb_lohi_vtcm, XB_LOHI_STRIDE_BYTES,
+                                    g_xb_sc, g_xb_sum,
+                                    y_out + r_cur, rows, 0u, take, cols, batch, &g_host_q4st_scratch
+                                );
+                                host_free_guarded_blob(g_tq);
+                                host_free_guarded_blob(g_ts);
+                                r_cur += take;
+                            }
+                        }
+                    }
+                    snprintf(lbl, sizeof(lbl), "Q4_STRIPE_4THR [%ux%u] m=%u B=%u", rows, cols, mode, batch);
+                    if (host_check_canary(y_out_buf, n_out, lbl) != 0) {
+                        g_q4_short_fast = saved_fast;
+                        return 12;
+                    }
+                    for (size_t i = 0; i < n_out; i++) {
+                        uint32_t b_ref, b_got;
+                        memcpy(&b_ref, &y_ref[i], 4u);
+                        memcpy(&b_got, &y_out[i], 4u);
+                        if (b_ref != b_got) {
+                            fprintf(stderr, "%s BIT MISMATCH idx=%zu (t=%zu r=%zu): ref=%.8g (0x%08x) got=%.8g (0x%08x)\n",
+                                lbl, i, i / rows, i % rows, y_ref[i], b_ref, y_out[i], b_got);
+                            g_q4_short_fast = saved_fast;
+                            return 13;
+                        }
+                    }
+                    total_checks++;
+                    total_values += (uint64_t)n_out;
+                }
+            }
+
+            // Verify activation VTCM padding canaries were never overwritten
+            size_t used_act_bytes = (size_t)(cols >> 8) * 256u;
+            for (uint32_t t = 0u; t < max_b; t++) {
+                const uint8_t *tok_buf = (const uint8_t *)(g_ctx.xb_lohi_vtcm + (size_t)t * XB_LOHI_STRIDE_BYTES);
+                for (size_t b = used_act_bytes; b < XB_LOHI_STRIDE_BYTES; b++) {
+                    if (tok_buf[b] != 0xA5u) {
+                        fprintf(stderr, "Q4_STRIPE ACT CANARY CORRUPT [%ux%u] t=%u byte=%zu: 0x%02x\n",
+                            rows, cols, t, b, tok_buf[b]);
+                        g_q4_short_fast = saved_fast;
+                        return 14;
+                    }
+                }
+            }
+        }
+
+        host_free_guarded_blob(g_qs_leg);
+        host_free_guarded_blob(g_sc);
+        host_free_guarded_blob(g_qs_str);
+        free(x_all);
+        free(y_ref);
+        free(y_out_buf);
+    }
+
+    g_q4_short_fast = saved_fast;
+    free(g_ctx.x_lo);
+    free(g_ctx.x_hi);
+    free(g_ctx.x_sc_hf);
+    free(g_ctx.x_sum_x8);
+    free(g_ctx.xb_lohi_vtcm);
+    printf("PASS: q4_stripe_hvx self-test (%u checks, %llu outputs verified, 0 differing bits, PROT_NONE & canaries clean)\n",
+        total_checks, (unsigned long long)total_values);
+    return 0;
+}
+
+static uint64_t q3st_rng_next(uint64_t *s) {
+    uint64_t x = *s;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *s = x;
+    return x;
+}
+
+static int run_q3_stripe_self_test(void) {
+    uint64_t rng = 0x51a3f29c84d7e013ULL;
+    uint32_t total_checks = 0u;
+    uint64_t total_values = 0u;
+
+    // 1. Unit test q3_stripe_rearrange_weights (in-place vs out-of-place & exact layout)
+    {
+        const uint32_t test_cols[] = { 512u, 1024u, 1536u, 2048u, 2560u, 4096u, 6144u, 9216u, 10240u };
+        for (size_t ci = 0; ci < sizeof(test_cols) / sizeof(test_cols[0]); ci++) {
+            uint32_t cols = test_cols[ci];
+            uint32_t rows = 5u;
+            size_t lo_s = (size_t)(cols >> 2), hi_s = (size_t)(cols >> 3);
+            uint8_t *src_lo = (uint8_t *)xaligned_alloc(128, rows * lo_s);
+            uint8_t *src_hi = (uint8_t *)xaligned_alloc(128, rows * hi_s);
+            uint8_t *oop_lo = (uint8_t *)xaligned_alloc(128, rows * lo_s);
+            uint8_t *oop_hi = (uint8_t *)xaligned_alloc(128, rows * hi_s);
+            uint8_t *ip_lo  = (uint8_t *)xaligned_alloc(128, rows * lo_s);
+            uint8_t *ip_hi  = (uint8_t *)xaligned_alloc(128, rows * hi_s);
+            for (size_t i = 0; i < rows * lo_s; i++) src_lo[i] = (uint8_t)q3st_rng_next(&rng);
+            for (size_t i = 0; i < rows * hi_s; i++) src_hi[i] = (uint8_t)q3st_rng_next(&rng);
+            memcpy(ip_lo, src_lo, rows * lo_s);
+            memcpy(ip_hi, src_hi, rows * hi_s);
+            q3_stripe_rearrange_weights(oop_lo, oop_hi, src_lo, src_hi, rows, cols);
+            q3_stripe_rearrange_weights(ip_lo, ip_hi, ip_lo, ip_hi, rows, cols);
+            if (memcmp(oop_lo, ip_lo, rows * lo_s) != 0 || memcmp(oop_hi, ip_hi, rows * hi_s) != 0) {
+                fprintf(stderr, "Q3_STRIPE REARRANGE IN-PLACE MISMATCH cols=%u\n", cols);
+                return 1;
+            }
+            uint32_t n_g16 = cols >> 9, n_blk32 = n_g16 >> 1;
+            for (uint32_t r = 0u; r < rows; r++) {
+                const uint32_t *sl = (const uint32_t *)(src_lo + r * lo_s);
+                const uint32_t *dl = (const uint32_t *)(oop_lo + r * lo_s);
+                const uint16_t *sh = (const uint16_t *)(src_hi + r * hi_s);
+                const uint16_t *dh = (const uint16_t *)(oop_hi + r * hi_s);
+                for (uint32_t b = 0u; b < n_blk32; b++) {
+                    for (uint32_t g = 0u; g < 32u; g++) {
+                        for (uint32_t w = 0u; w < 2u; w++) {
+                            if (dl[b * 64u + w * 32u + g] != sl[b * 64u + g * 2u + w]
+                                || dh[b * 64u + w * 32u + g] != sh[b * 64u + g * 2u + w]) {
+                                fprintf(stderr, "Q3_STRIPE LAYOUT MISMATCH cols=%u r=%u b=%u g=%u w=%u\n", cols, r, b, g, w);
+                                return 2;
+                            }
+                        }
+                    }
+                }
+                if (n_g16 & 1u) {
+                    for (uint32_t g = 0u; g < 16u; g++) {
+                        for (uint32_t w = 0u; w < 2u; w++) {
+                            if (dl[n_blk32 * 64u + w * 16u + g] != sl[n_blk32 * 64u + g * 2u + w]
+                                || dh[n_blk32 * 64u + w * 16u + g] != sh[n_blk32 * 64u + g * 2u + w]) {
+                                fprintf(stderr, "Q3_STRIPE TAIL16 MISMATCH cols=%u r=%u g=%u w=%u\n", cols, r, g, w);
+                                return 3;
+                            }
+                        }
+                    }
+                }
+            }
+            free(src_lo); free(src_hi); free(oop_lo); free(oop_hi); free(ip_lo); free(ip_hi);
+            total_checks++;
+        }
+    }
+
+    // 2. Allocate Q3 host context buffers (matching production layout)
+    for (int q = 0; q < 4; q++) g_ctx.x_q3[q] = (int8_t *)xaligned_alloc(128, 32u * 128u);
+    g_ctx.x_q3_sc_hf  = (uint16_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * sizeof(uint16_t));
+    g_ctx.x_q3_sum_x7 = (int32_t *)xaligned_alloc(128, HOST_MAX_Q3_GROUPS * sizeof(int32_t));
+    g_ctx.xb_q3_vtcm  = (int8_t *)xaligned_alloc(128, (size_t)HOST_MAX_PREFILL_B * XB_Q3_STRIDE_BYTES);
+    uint8_t *xb_st_vtcm = (uint8_t *)xaligned_alloc(128, (size_t)HOST_MAX_PREFILL_B * XB_Q3_STRIDE_BYTES);
+    uint64_t pad64[16] __attribute__((aligned(128)));
+
+    // 3. Exhaustive shape + batch + mode + PROT_NONE guard-page + canary verification
+    typedef struct { uint32_t rows, cols; } q3st_shape_t;
+    const q3st_shape_t shapes[] = {
+        {   1u, 2560u }, {  17u, 2560u }, {  32u, 2560u }, {  33u, 2560u }, {  64u, 2560u }, {  65u, 2560u }, {  97u, 2560u }, { 128u, 2560u },
+        {   1u, 2048u }, {  17u, 2048u }, {  32u, 2048u }, {  33u, 2048u }, {  64u, 2048u }, {  65u, 2048u }, {  97u, 2048u }, { 128u, 2048u },
+        {   1u, 1536u }, {  17u, 1536u }, {  32u, 1536u }, {  33u, 1536u }, {  64u, 1536u }, {  65u, 1536u }, {  97u, 1536u }, { 128u, 1536u },
+        {  17u,  512u }, {  65u,  512u },
+        {  17u, 1024u }, {  65u, 1024u },
+        {  17u, 3072u }, {  48u, 4096u }, {  65u, 4096u },
+        {  33u, 6144u }, {  40u, 6144u },
+        {  17u, 9216u }, {  28u, 9216u }, {  33u, 9216u },
+        {  24u, 10240u }, {  33u, 10240u },
+        {  20u, 12288u }, {  33u, 12288u },
+    };
+    const uint32_t batches[] = { 1u, 2u, 3u, 4u, 5u, 7u, 8u };
+
+    for (size_t si = 0; si < sizeof(shapes) / sizeof(shapes[0]); si++) {
+        uint32_t rows = shapes[si].rows;
+        uint32_t cols = shapes[si].cols;
+        uint32_t lo_s = cols >> 2, hi_s = cols >> 3, n_g = cols >> 5;
+        size_t lo_bytes = (size_t)rows * lo_s;
+        size_t hi_bytes = (size_t)rows * hi_s;
+        size_t sc_bytes = (size_t)rows * n_g * sizeof(uint16_t);
+
+        host_guard_buf_t g_lo_leg = host_alloc_guarded_blob(lo_bytes);
+        host_guard_buf_t g_hi_leg = host_alloc_guarded_blob(hi_bytes);
+        host_guard_buf_t g_sc     = host_alloc_guarded_blob(sc_bytes);
+        host_guard_buf_t g_lo_str = host_alloc_guarded_blob(lo_bytes);
+        host_guard_buf_t g_hi_str = host_alloc_guarded_blob(hi_bytes);
+
+        uint8_t  *lo_leg = g_lo_leg.ptr;
+        uint8_t  *hi_leg = g_hi_leg.ptr;
+        uint16_t *sc_w   = (uint16_t *)g_sc.ptr;
+        uint8_t  *lo_str = g_lo_str.ptr;
+        uint8_t  *hi_str = g_hi_str.ptr;
+
+        uint32_t max_b = 8u;
+        float *x_all = (float *)xaligned_alloc(128, (size_t)max_b * cols * sizeof(float));
+        float *y_ref = (float *)xaligned_alloc(128, (size_t)max_b * rows * sizeof(float));
+        size_t n_out_max = (size_t)max_b * rows;
+        uint32_t *y_out_buf = (uint32_t *)xaligned_alloc(128, (n_out_max + 64u) * sizeof(uint32_t));
+        float *y_out = (float *)(y_out_buf + 32u);
+
+        uint32_t n_patterns = (rows <= 65u && (cols == 2560u || cols == 2048u || cols == 1536u)) ? 2u : 1u;
+        for (uint32_t pat = 0u; pat < n_patterns; pat++) {
+            if (pat == 0u) {
+                for (size_t i = 0; i < lo_bytes; i++) lo_leg[i] = (uint8_t)q3st_rng_next(&rng);
+                for (size_t i = 0; i < hi_bytes; i++) hi_leg[i] = (uint8_t)q3st_rng_next(&rng);
+                for (size_t i = 0; i < (size_t)rows * n_g; i++) {
+                    float s = (((float)(q3st_rng_next(&rng) % 2001u) / 1000.0f) - 1.0f) * 0.25f;
+                    sc_w[i] = f32_to_f16_bits(s);
+                }
+                for (size_t i = 0; i < (size_t)max_b * cols; i++) {
+                    x_all[i] = (((float)(q3st_rng_next(&rng) % 4001u) / 2000.0f) - 1.0f) * 3.5f;
+                }
+            } else {
+                // Extreme pattern: alternating 0x00 / 0xFF weights, 0 / large scales, +/- extreme activations
+                for (size_t i = 0; i < lo_bytes; i++) lo_leg[i] = (i & 1u) ? 0xFFu : 0x00u;
+                for (size_t i = 0; i < hi_bytes; i++) hi_leg[i] = (i & 2u) ? 0xFFu : 0x00u;
+                for (size_t i = 0; i < (size_t)rows * n_g; i++) {
+                    sc_w[i] = ((i % 7u) == 0u) ? 0u : f32_to_f16_bits(((i & 1u) ? -1.5f : 1.5f));
+                }
+                for (size_t i = 0; i < (size_t)max_b * cols; i++) {
+                    x_all[i] = ((i % 11u) == 0u) ? 0.0f : ((i & 1u) ? 127.0f : -127.0f);
+                }
+            }
+
+            q3_stripe_rearrange_weights(lo_str, hi_str, lo_leg, hi_leg, rows, cols);
+
+            // Compute legacy B=1 reference for every token
+            for (uint32_t t = 0u; t < max_b; t++) {
+                host_quantize_act_q3_single(x_all + (size_t)t * cols, cols);
+                host_run_q3_gemv_ddr(lo_leg, hi_leg, sc_w, y_ref + (size_t)t * rows, rows, cols, pad64);
+            }
+
+            // Quantize batched Q3 activations + transpose into striped xb_st_vtcm with 0xA5 canaries
+            memset(g_ctx.xb_q3_vtcm, 0xA5, (size_t)max_b * XB_Q3_STRIDE_BYTES);
+            memset(xb_st_vtcm,       0xA5, (size_t)max_b * XB_Q3_STRIDE_BYTES);
+            host_quantize_act_q3_batch(x_all, max_b, cols);
+            for (uint32_t t = 0u; t < max_b; t++) {
+                q3st_transpose_token_from_q3(
+                    (const uint8_t *)(g_ctx.xb_q3_vtcm + (size_t)t * XB_Q3_STRIDE_BYTES),
+                    xb_st_vtcm + (size_t)t * XB_Q3_STRIDE_BYTES,
+                    cols
+                );
+            }
+            // Also verify in-place transpose equivalence on token 0
+            {
+                uint8_t *ip_chk = (uint8_t *)xaligned_alloc(128, XB_Q3_STRIDE_BYTES);
+                memcpy(ip_chk, g_ctx.xb_q3_vtcm, XB_Q3_STRIDE_BYTES);
+                q3st_transpose_token_from_q3(ip_chk, ip_chk, cols);
+                size_t used_b = (size_t)(cols >> 9) * 512u;
+                if (memcmp(ip_chk, xb_st_vtcm, used_b) != 0) {
+                    fprintf(stderr, "Q3_STRIPE ACT IN-PLACE TRANSPOSE MISMATCH cols=%u\n", cols);
+                    return 4;
+                }
+                free(ip_chk);
+            }
+
+            for (size_t bi = 0; bi < sizeof(batches) / sizeof(batches[0]); bi++) {
+                uint32_t batch = batches[bi];
+                if (cols >= 4096u && batch > 4u) continue;
+                size_t n_out = (size_t)batch * rows;
+
+                // Mode 0: full range [0, rows)
+                // Mode 1: 4-thread unaligned slices (chunk = (rows+3)/4)
+                // Mode 2: 64-row VTCM tile loop
+                for (uint32_t mode = 0u; mode < 3u; mode++) {
+                    for (uint32_t c = 0u; c < 32u; c++) {
+                        y_out_buf[c] = 0xDEADBEEFu;
+                        y_out_buf[32u + n_out + c] = 0xDEADBEEFu;
+                    }
+                    memset(y_out, 0xCC, n_out * sizeof(float));
+
+                    if (mode == 0u) {
+                        run_q3_stripe_gemm_batch_range_core(
+                            lo_str, hi_str, sc_w, xb_st_vtcm, XB_Q3_STRIDE_BYTES,
+                            g_xb_q3_sc, g_xb_q3_sum_x7, &g_host_q3st_scratch,
+                            y_out, rows, 0u, rows, cols, batch
+                        );
+                    } else if (mode == 1u) {
+                        uint32_t chunk = (rows + 3u) / 4u;
+                        for (uint32_t tid = 0u; tid < 4u; tid++) {
+                            uint32_t r0 = tid * chunk;
+                            uint32_t r1 = r0 + chunk;
+                            if (r0 >= rows) continue;
+                            if (r1 > rows) r1 = rows;
+                            run_q3_stripe_gemm_batch_range_core(
+                                lo_str, hi_str, sc_w, xb_st_vtcm, XB_Q3_STRIDE_BYTES,
+                                g_xb_q3_sc, g_xb_q3_sum_x7, &g_host_q3st_scratch,
+                                y_out, rows, r0, r1, cols, batch
+                            );
+                        }
+                    } else {
+                        uint32_t tile = 64u;
+                        uint8_t  *t_lo = (uint8_t *)xaligned_alloc(128, (size_t)tile * lo_s);
+                        uint8_t  *t_hi = (uint8_t *)xaligned_alloc(128, (size_t)tile * hi_s);
+                        uint16_t *t_sc = (uint16_t *)xaligned_alloc(128, (size_t)tile * n_g * sizeof(uint16_t));
+                        for (uint32_t r = 0u; r < rows; r += tile) {
+                            uint32_t take = (rows - r) < tile ? (rows - r) : tile;
+                            memcpy(t_lo, lo_str + (size_t)r * lo_s, (size_t)take * lo_s);
+                            memcpy(t_hi, hi_str + (size_t)r * hi_s, (size_t)take * hi_s);
+                            memcpy(t_sc, sc_w   + (size_t)r * n_g,  (size_t)take * n_g * sizeof(uint16_t));
+                            run_q3_stripe_gemm_batch_range_core(
+                                t_lo, t_hi, t_sc, xb_st_vtcm, XB_Q3_STRIDE_BYTES,
+                                g_xb_q3_sc, g_xb_q3_sum_x7, &g_host_q3st_scratch,
+                                y_out + r, rows, 0u, take, cols, batch
+                            );
+                        }
+                        free(t_lo); free(t_hi); free(t_sc);
+                    }
+
+                    for (uint32_t c = 0u; c < 32u; c++) {
+                        if (y_out_buf[c] != 0xDEADBEEFu || y_out_buf[32u + n_out + c] != 0xDEADBEEFu) {
+                            fprintf(stderr, "Q3_STRIPE OUT CANARY CORRUPT [%ux%u] B=%u mode=%u pat=%u\n",
+                                rows, cols, batch, mode, pat);
+                            return 10;
+                        }
+                    }
+
+                    for (uint32_t t = 0u; t < batch; t++) {
+                        for (uint32_t r = 0u; r < rows; r++) {
+                            uint32_t b_ref, b_got;
+                            memcpy(&b_ref, &y_ref[(size_t)t * rows + r], 4);
+                            memcpy(&b_got, &y_out[(size_t)t * rows + r], 4);
+                            if (b_ref != b_got) {
+                                fprintf(stderr,
+                                    "Q3_STRIPE BIT MISMATCH [%ux%u] B=%u mode=%u pat=%u tok=%u row=%u: ref=%.8f (0x%08x) got=%.8f (0x%08x)\n",
+                                    rows, cols, batch, mode, pat, t, r,
+                                    y_ref[(size_t)t * rows + r], b_ref, y_out[(size_t)t * rows + r], b_got);
+                                return 11;
+                            }
+                        }
+                    }
+                    total_checks++;
+                    total_values += (uint64_t)n_out;
+                }
+            }
+
+            size_t used_act_bytes = (size_t)(cols >> 9) * 512u;
+            for (uint32_t t = 0u; t < max_b; t++) {
+                const uint8_t *tok_buf = xb_st_vtcm + (size_t)t * XB_Q3_STRIDE_BYTES;
+                for (size_t b = used_act_bytes; b < XB_Q3_STRIDE_BYTES; b++) {
+                    if (tok_buf[b] != 0xA5u) {
+                        fprintf(stderr, "Q3_STRIPE ACT CANARY CORRUPT [%ux%u] t=%u byte=%zu: 0x%02x\n",
+                            rows, cols, t, b, tok_buf[b]);
+                        return 12;
+                    }
+                }
+            }
+        }
+
+        host_free_guarded_blob(g_lo_leg);
+        host_free_guarded_blob(g_hi_leg);
+        host_free_guarded_blob(g_sc);
+        host_free_guarded_blob(g_lo_str);
+        host_free_guarded_blob(g_hi_str);
+        free(x_all);
+        free(y_ref);
+        free(y_out_buf);
+    }
+
+    for (int q = 0; q < 4; q++) free(g_ctx.x_q3[q]);
+    free(g_ctx.x_q3_sc_hf);
+    free(g_ctx.x_q3_sum_x7);
+    free(g_ctx.xb_q3_vtcm);
+    free(xb_st_vtcm);
+    printf("PASS: q3_stripe_hvx self-test (%u checks, %llu outputs verified, 0 differing bits, PROT_NONE & canaries clean)\n",
+        total_checks, (unsigned long long)total_values);
+    return 0;
+}
+
+static void host_quantize_act_q8_single(const float *x, uint32_t cols) {
+    uint32_t n_groups = cols >> 5;
+    uint32_t n_g4 = n_groups >> 2;
+    uint32_t pad_g = (n_groups + 63u) & ~63u;
+    HVX_Vector *vq8 = (HVX_Vector *)g_ctx.x_q8;
+    for (uint32_t g4 = 0u; g4 < n_g4; g4++) {
+        uint32_t gb = g4 << 2;
+        HVX_Vector acc_q8 = Q6_V_vzero();
+        for (uint32_t k = 0u; k < 4u; k++) {
+            uint32_t g = gb + k;
+            HVX_Vector v = hvx_load_unaligned(x + (g << 5));
+            HVX_Vector vb = host_quant_group32_q4_vec(v, &g_ctx.x_sc_hf[g], &g_ctx.x_sum_x8[g]);
+            acc_q8 = Q6_V_valign_VVR(vb, acc_q8, 32);
+        }
+        vq8[g4] = acc_q8;
+    }
+    for (uint32_t g = n_groups; g < pad_g; g++) {
+        g_ctx.x_sc_hf[g] = 0u;
+        g_ctx.x_sum_x8[g] = 0;
+    }
+}
+
+static void cpu_q8_g32_gemv_ref_from_quant(
+    const int8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols,
+    const int8_t *xq, const float *xsc_f32, float *y_out, float *l1_out
+) {
+    uint32_t n_groups = cols >> 5;
+    for (uint32_t r = 0u; r < rows; r++) {
+        const int8_t *wq = qs + (size_t)r * cols;
+        const uint16_t *ws = sc + (size_t)r * n_groups;
+        float acc = 0.0f;
+        float l1  = 0.0f;
+        for (uint32_t g = 0u; g < n_groups; g++) {
+            int32_t dot = 0;
+            const int8_t *wg = wq + (g << 5);
+            const int8_t *xg = xq + (g << 5);
+            for (uint32_t j = 0u; j < 32u; j++) {
+                dot += (int32_t)wg[j] * (int32_t)xg[j];
+            }
+            float term = (float)dot * (emu_f16_to_f32(ws[g]) * xsc_f32[g]);
+            acc += term;
+            l1  += fabsf(term);
+        }
+        y_out[r] = acc;
+        if (l1_out) l1_out[r] = l1;
+    }
+}
+
+static int run_q8_self_test(void) {
+    g_ctx.x_q8 = (int8_t *)xaligned_alloc(128, 16384u);
+    g_ctx.x_sc_hf = (uint16_t *)xaligned_alloc(128, 1024u * sizeof(uint16_t));
+    g_ctx.x_sum_x8 = (int32_t *)xaligned_alloc(128, 1024u * sizeof(int32_t));
+    uint64_t __attribute__((aligned(128))) sc_pad64[16];
+
+    const uint32_t widths[] = { 256u, 512u, 1024u, 2048u, 3072u, 4096u, 5120u, 6144u };
+    const uint32_t row_counts[] = { 1u, 2u, 3u, 7u, 8u, 9u, 15u, 31u, 32u, 33u, 39u, 65u };
+    uint32_t total_cases = 0u;
+    float worst_cpu_diff = 0.0f;
+
+    // Part 1: Exhaustive width x odd/even row count x normal/extreme (-128/127) modes + PROT_NONE guards
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        uint32_t cols = widths[wi];
+        uint32_t n_groups = cols >> 5;
+        uint32_t rem_g8 = (cols >> 8) & 7u;
+        HVX_Vector v_tail_mask = Q6_V_vzero();
+        if (rem_g8 > 0u) {
+            *(HVX_Vector *)sc_pad64 = Q6_V_vzero();
+            for (uint32_t k = 0u; k < (rem_g8 << 1); k++) sc_pad64[k] = ~0ULL;
+            v_tail_mask = *(const HVX_Vector *)sc_pad64;
+        }
+
+        float *x = (float *)xaligned_alloc(128, (size_t)cols * sizeof(float));
+        float *xsc_f32 = (float *)malloc((size_t)n_groups * sizeof(float));
+
+        for (size_t ri = 0; ri < sizeof(row_counts) / sizeof(row_counts[0]); ri++) {
+            uint32_t rows = row_counts[ri];
+            size_t qs_bytes = (size_t)rows * cols;
+            size_t sc_off = (qs_bytes + 127u) & ~(size_t)127u;
+            size_t sc_bytes = (size_t)rows * n_groups * sizeof(uint16_t);
+            size_t mat_bytes = sc_off + sc_bytes;
+
+            host_guard_buf_t g_mat = host_alloc_guarded_blob(mat_bytes);
+            uint8_t *qs = g_mat.ptr;
+            uint16_t *sc = (uint16_t *)(g_mat.ptr + sc_off);
+
+            uint8_t *qs_vtcm = (uint8_t *)xaligned_alloc(128, (qs_bytes + 127u) & ~(size_t)127u);
+            uint16_t *sc_vtcm = (uint16_t *)xaligned_alloc(128, sc_bytes + 1024u);
+
+            uint32_t *y_ref_buf  = (uint32_t *)malloc((rows + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
+            uint32_t *y_l2_buf   = (uint32_t *)malloc((rows + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
+            uint32_t *y_vtcm_buf = (uint32_t *)malloc((rows + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
+            float *y_cpu         = (float *)malloc((size_t)rows * sizeof(float));
+            float *y_l1          = (float *)malloc((size_t)rows * sizeof(float));
+
+            // mode 0 = normal random, mode 1 = extreme -128 weights x -128/+127 acts, mode 2 = alternating -128/+127
+            for (uint32_t mode = 0u; mode < 3u; mode++) {
+                uint64_t rng = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)cols << 20) ^ ((uint64_t)rows << 8) ^ mode;
+                for (size_t i = 0; i < qs_bytes; i++) {
+                    if (mode == 0u) {
+                        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                        qs[i] = (uint8_t)((int8_t)((int)(rng % 255u) - 127));
+                    } else if (mode == 1u) {
+                        qs[i] = (uint8_t)(int8_t)-128;
+                    } else {
+                        qs[i] = ((i & 1u) == 0u) ? (uint8_t)(int8_t)-128 : (uint8_t)(int8_t)127;
+                    }
+                }
+                for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
+                    if (mode == 0u) {
+                        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+                        float s = (((rng & 1u) ? -1.0f : 1.0f) * (0.002f + (float)((rng >> 8) & 255u) * 0.0004f));
+                        sc[i] = f32_to_f16_bits(s);
+                    } else if (mode == 1u) {
+                        // Exact power-of-2 scales -> exact integer dot check (even at -128 * -128)!
+                        sc[i] = f32_to_f16_bits(((i & 3u) == 0u) ? -0.0078125f : 0.0078125f);
+                    } else {
+                        sc[i] = f32_to_f16_bits(((i & 1u) == 0u) ? 0.015625f : -0.00390625f);
+                    }
+                }
+                memcpy(qs_vtcm, qs, qs_bytes);
+                memset(sc_vtcm, 0, sc_bytes + 1024u);
+                memcpy(sc_vtcm, sc, sc_bytes);
+
+                if (mode == 0u) {
+                    for (uint32_t c = 0u; c < cols; c++) {
+                        x[c] = sinf((float)c * 0.13f + (float)wi) * 0.8f + cosf((float)c * 0.037f) * 0.35f;
+                    }
+                    host_quantize_act_q8_single(x, cols);
+                    for (uint32_t g = 0u; g < n_groups; g++) {
+                        float amax = 0.0f;
+                        for (uint32_t j = 0u; j < 32u; j++) {
+                            float a = fabsf(x[(g << 5) + j]);
+                            if (a > amax) amax = a;
+                        }
+                        xsc_f32[g] = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+                    }
+                } else {
+                    // Direct extreme int8 activations including -128 to prove zero vrmpy overflow!
+                    for (uint32_t c = 0u; c < cols; c++) {
+                        g_ctx.x_q8[c] = (mode == 1u) ? (int8_t)-128 : (((c & 2u) == 0u) ? (int8_t)-128 : (int8_t)127);
+                    }
+                    uint32_t pad_g = (n_groups + 63u) & ~63u;
+                    for (uint32_t g = 0u; g < n_groups; g++) {
+                        float s = (mode == 1u) ? 0.0078125f : (((g & 1u) == 0u) ? 0.0078125f : -0.0078125f);
+                        g_ctx.x_sc_hf[g] = f32_to_f16_bits(s);
+                        xsc_f32[g] = s;
+                    }
+                    for (uint32_t g = n_groups; g < pad_g; g++) g_ctx.x_sc_hf[g] = 0u;
+                }
+
+                // Reference single-row HVX oracle
+                host_fill_canary(y_ref_buf, rows);
+                float *y_ref = (float *)(y_ref_buf + HOST_CANARY_FLOATS);
+                for (uint32_t r = 0u; r < rows; r++) {
+                    y_ref[r] = q8_gemv_ref_row(
+                        qs + (size_t)r * cols, sc + (size_t)r * n_groups, cols,
+                        (const HVX_Vector *)g_ctx.x_q8, (const HVX_Vector *)g_ctx.x_sc_hf, sc_pad64
+                    );
+                }
+                if (host_check_canary(y_ref_buf, rows, "q8_ref") != 0) return 1;
+
+                // Test slices [0..rows) and non-zero sub-slice [r0..r1)
+                uint32_t ranges[2][2] = { { 0u, rows }, { rows / 3u, rows } };
+                uint32_t n_ranges = (rows >= 3u) ? 2u : 1u;
+                for (uint32_t rgi = 0u; rgi < n_ranges; rgi++) {
+                    uint32_t r0 = ranges[rgi][0], r1 = ranges[rgi][1];
+                    host_fill_canary(y_l2_buf, rows);
+                    for (uint32_t k = 0u; k < rows; k++) y_l2_buf[HOST_CANARY_FLOATS + k] = HOST_CANARY_BITS;
+                    float *y_l2 = (float *)(y_l2_buf + HOST_CANARY_FLOATS);
+
+                    run_q8_gemv_range_core(qs, sc, y_l2, rows, r0, r1, cols, 1u, v_tail_mask, sc_pad64);
+                    if (host_check_canary(y_l2_buf, rows, "q8_l2") != 0) return 2;
+                    for (uint32_t k = 0u; k < rows; k++) {
+                        if (k < r0 || k >= r1) {
+                            if (y_l2_buf[HOST_CANARY_FLOATS + k] != HOST_CANARY_BITS) {
+                                fprintf(stderr, "Q8 OOB SLICE WRITE [%ux%u] [%u..%u) row=%u\n", rows, cols, r0, r1, k);
+                                return 3;
+                            }
+                            continue;
+                        }
+                        if (y_l2_buf[HOST_CANARY_FLOATS + k] != y_ref_buf[HOST_CANARY_FLOATS + k]) {
+                            fprintf(stderr, "Q8 L2 BIT MISMATCH [%ux%u] mode=%u r=%u: ref=0x%08x (%g) l2=0x%08x (%g)\n",
+                                rows, cols, mode, k,
+                                y_ref_buf[HOST_CANARY_FLOATS + k], y_ref[k],
+                                y_l2_buf[HOST_CANARY_FLOATS + k], y_l2[k]);
+                            return 4;
+                        }
+                    }
+                    total_cases++;
+                }
+
+                // VTCM path (0-bit exact vs ref)
+                host_fill_canary(y_vtcm_buf, rows);
+                float *y_vtcm = (float *)(y_vtcm_buf + HOST_CANARY_FLOATS);
+                run_q8_gemv_range_core(qs_vtcm, sc_vtcm, y_vtcm, rows, 0u, rows, cols, 0u, v_tail_mask, sc_pad64);
+                if (host_check_canary(y_vtcm_buf, rows, "q8_vtcm") != 0) return 5;
+                for (uint32_t r = 0u; r < rows; r++) {
+                    if (y_vtcm_buf[HOST_CANARY_FLOATS + r] != y_ref_buf[HOST_CANARY_FLOATS + r]) {
+                        fprintf(stderr, "Q8 VTCM BIT MISMATCH [%ux%u] mode=%u r=%u: ref=0x%08x (%g) vtcm=0x%08x (%g)\n",
+                            rows, cols, mode, r,
+                            y_ref_buf[HOST_CANARY_FLOATS + r], y_ref[r],
+                            y_vtcm_buf[HOST_CANARY_FLOATS + r], y_vtcm[r]);
+                        return 6;
+                    }
+                }
+
+                // CPU scalar reference check:
+                // - mode 1/2 (power-of-2 scales + extreme -128/127): 0 differing bits vs CPU scalar!
+                // - mode 0 (random): exact f16(x_sc) within 1e-5 of L1 norm, and f32(x_sc) within 0.00055 of L1 norm
+                cpu_q8_g32_gemv_ref_from_quant((const int8_t *)qs, sc, rows, cols, g_ctx.x_q8, xsc_f32, y_cpu, y_l1);
+                for (uint32_t r = 0u; r < rows; r++) {
+                    float d = fabsf(y_vtcm[r] - y_cpu[r]);
+                    if (mode == 0u) {
+                        float rel = d / (1.0f + y_l1[r]);
+                        if (rel > worst_cpu_diff) worst_cpu_diff = rel;
+                        if (rel > 0.00055f) {
+                            fprintf(stderr, "Q8 CPU TOL FAIL [%ux%u] r=%u: hvx=%g cpu=%g diff=%g l1=%g rel=%g\n",
+                                rows, cols, r, y_vtcm[r], y_cpu[r], d, y_l1[r], rel);
+                            return 7;
+                        }
+                    } else {
+                        // Power-of-2 scales and exact integer dots: must match CPU scalar bit-for-bit!
+                        uint32_t b_cpu, b_hvx;
+                        memcpy(&b_cpu, &y_cpu[r], 4u);
+                        memcpy(&b_hvx, &y_vtcm[r], 4u);
+                        if (b_cpu != b_hvx) {
+                            fprintf(stderr, "Q8 EXTREME EXACT FAIL [%ux%u] mode=%u r=%u: hvx=0x%08x (%g) cpu=0x%08x (%g)\n",
+                                rows, cols, mode, r, b_hvx, y_vtcm[r], b_cpu, y_cpu[r]);
+                            return 8;
+                        }
+                    }
+                }
+                if (mode == 0u) {
+                    // Exact f16(x_sc) used by HVX Q6_Wqf32_vmpy_VhfVhf -> pure float associativity (< 1e-5 of L1 norm)
+                    float xsc_hf_as_f32[256];
+                    for (uint32_t g = 0u; g < n_groups; g++) xsc_hf_as_f32[g] = emu_f16_to_f32(g_ctx.x_sc_hf[g]);
+                    cpu_q8_g32_gemv_ref_from_quant((const int8_t *)qs, sc, rows, cols, g_ctx.x_q8, xsc_hf_as_f32, y_cpu, NULL);
+                    for (uint32_t r = 0u; r < rows; r++) {
+                        float rel = fabsf(y_vtcm[r] - y_cpu[r]) / (1.0f + y_l1[r]);
+                        if (rel > 1e-5f) {
+                            fprintf(stderr, "Q8 CPU F16SC TOL FAIL [%ux%u] r=%u: hvx=%g cpu_f16sc=%g l1=%g rel=%g\n",
+                                rows, cols, r, y_vtcm[r], y_cpu[r], y_l1[r], rel);
+                            return 7;
+                        }
+                    }
+                }
+                total_cases++;
+            }
+
+            free(y_ref_buf); free(y_l2_buf); free(y_vtcm_buf); free(y_cpu); free(y_l1);
+            free(qs_vtcm); free(sc_vtcm);
+            host_free_guarded_blob(g_mat);
+        }
+        free(x);
+        free(xsc_f32);
+    }
+
+    // Part 2: All 14 production Gemma 4 E2B/E4B & Qwen3.5-2B drafter shapes with 4-thread slice simulation
+    const struct { uint32_t rows; uint32_t cols; } prod_shapes[] = {
+        {  128u,  256u }, { 1024u,  256u }, { 1536u,  256u }, { 2048u,  256u },
+        { 2560u,  256u }, { 4096u,  256u }, {  256u, 1024u }, {  256u, 2048u },
+        {  512u, 2048u }, { 2048u, 2048u }, { 4096u, 2048u }, { 6144u, 2048u },
+        {  256u, 3072u }, { 2048u, 4096u }, {  256u, 5120u }, { 2048u, 6144u },
+    };
+    for (size_t si = 0; si < sizeof(prod_shapes) / sizeof(prod_shapes[0]); si++) {
+        uint32_t rows = prod_shapes[si].rows;
+        uint32_t cols = prod_shapes[si].cols;
+        uint32_t n_groups = cols >> 5;
+        uint32_t rem_g8 = (cols >> 8) & 7u;
+        HVX_Vector v_tail_mask = Q6_V_vzero();
+        if (rem_g8 > 0u) {
+            *(HVX_Vector *)sc_pad64 = Q6_V_vzero();
+            for (uint32_t k = 0u; k < (rem_g8 << 1); k++) sc_pad64[k] = ~0ULL;
+            v_tail_mask = *(const HVX_Vector *)sc_pad64;
+        }
+        size_t qs_bytes = (size_t)rows * cols;
+        size_t sc_off = (qs_bytes + 127u) & ~(size_t)127u;
+        size_t sc_bytes = (size_t)rows * n_groups * sizeof(uint16_t);
+        host_guard_buf_t g_mat = host_alloc_guarded_blob(sc_off + sc_bytes);
+        uint8_t *qs = g_mat.ptr;
+        uint16_t *sc = (uint16_t *)(g_mat.ptr + sc_off);
+
+        uint64_t rng = 0x517CC1B727220A95ULL ^ ((uint64_t)si << 32);
+        for (size_t i = 0; i < qs_bytes; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            qs[i] = (uint8_t)(int8_t)((int)(rng % 256u) - 128);
+        }
+        for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            sc[i] = f32_to_f16_bits(((rng & 1u) ? -1.0f : 1.0f) * (0.001f + (float)((rng >> 8) & 255u) * 0.0002f));
+        }
+
+        float *x = (float *)xaligned_alloc(128, (size_t)cols * sizeof(float));
+        for (uint32_t c = 0u; c < cols; c++) x[c] = sinf((float)c * 0.11f + (float)si) * 0.7f;
+        host_quantize_act_q8_single(x, cols);
+
+        uint32_t *y_ref_buf = (uint32_t *)malloc((rows + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
+        uint32_t *y_4t_buf  = (uint32_t *)malloc((rows + 2u * HOST_CANARY_FLOATS) * sizeof(uint32_t));
+        host_fill_canary(y_ref_buf, rows);
+        host_fill_canary(y_4t_buf, rows);
+        float *y_ref = (float *)(y_ref_buf + HOST_CANARY_FLOATS);
+        float *y_4t  = (float *)(y_4t_buf + HOST_CANARY_FLOATS);
+
+        for (uint32_t r = 0u; r < rows; r++) {
+            y_ref[r] = q8_gemv_ref_row(
+                qs + (size_t)r * cols, sc + (size_t)r * n_groups, cols,
+                (const HVX_Vector *)g_ctx.x_q8, (const HVX_Vector *)g_ctx.x_sc_hf, sc_pad64
+            );
+        }
+        uint32_t chunk = (rows + 3u) / 4u;
+        for (uint32_t tid = 0u; tid < 4u; tid++) {
+            uint32_t r0 = tid * chunk;
+            uint32_t r1 = r0 + chunk;
+            if (r0 >= rows) continue;
+            if (r1 > rows) r1 = rows;
+            run_q8_gemv_range_core(qs, sc, y_4t, rows, r0, r1, cols, 1u, v_tail_mask, sc_pad64);
+        }
+        if (host_check_canary(y_4t_buf, rows, "q8_prod_4t") != 0) return 9;
+        for (uint32_t r = 0u; r < rows; r++) {
+            if (y_4t_buf[HOST_CANARY_FLOATS + r] != y_ref_buf[HOST_CANARY_FLOATS + r]) {
+                fprintf(stderr, "Q8 PROD 4T MISMATCH [%ux%u] r=%u\n", rows, cols, r);
+                return 10;
+            }
+        }
+        total_cases++;
+        free(x); free(y_ref_buf); free(y_4t_buf);
+        host_free_guarded_blob(g_mat);
+    }
+
+    free(g_ctx.x_q8);
+    free(g_ctx.x_sc_hf);
+    free(g_ctx.x_sum_x8);
+
+    printf("Q8_G32_SELF_TEST PASS: %u cases (0-BIT EXACT l2fetch & VTCM vs HVX ref + exact -128/127 int8 dots + PROT_NONE guards + canaries | worst_cpu_f32_diff=%.6f)\n",
+        total_cases, worst_cpu_diff);
+    return 0;
+}
+
+// Verbatim Stage 1C striped row rearrange (matching trees/wire/dsp/aegon_dsp/q4_stripe_hvx.inc)
+static void host_q4_stripe_rearrange_row(uint8_t *dst_row, const uint8_t *src_row, uint32_t cols) {
+    uint32_t n_hvx   = cols >> 8;
+    uint32_t n_blk32 = n_hvx >> 2;
+    size_t off = 0u;
+    for (uint32_t b = 0u; b < n_blk32; b++) {
+        uint32_t s[128], tmp[128];
+        memcpy(s, src_row + off, 512u);
+        for (uint32_t g = 0u; g < 32u; g++) {
+            tmp[0u * 32u + g] = s[g * 4u + 0u];
+            tmp[1u * 32u + g] = s[g * 4u + 1u];
+            tmp[2u * 32u + g] = s[g * 4u + 2u];
+            tmp[3u * 32u + g] = s[g * 4u + 3u];
+        }
+        memcpy(dst_row + off, tmp, 512u);
+        off += 512u;
+    }
+    if ((n_hvx & 2u) != 0u) {
+        uint32_t s[64], tmp[64];
+        memcpy(s, src_row + off, 256u);
+        for (uint32_t g = 0u; g < 16u; g++) {
+            tmp[0u * 16u + g] = s[g * 4u + 0u];
+            tmp[1u * 16u + g] = s[g * 4u + 1u];
+            tmp[2u * 16u + g] = s[g * 4u + 2u];
+            tmp[3u * 16u + g] = s[g * 4u + 3u];
+        }
+        memcpy(dst_row + off, tmp, 256u);
+        off += 256u;
+    }
+    if ((n_hvx & 1u) != 0u) {
+        memcpy(dst_row + off, src_row + off, 128u);
+    }
+}
+
+static int run_mtp_target_q4_self_test(void) {
+    g_ctx.x_lo = (int8_t *)xaligned_alloc(128, 8192u);
+    g_ctx.x_hi = (int8_t *)xaligned_alloc(128, 8192u);
+    g_ctx.x_sc_hf = (uint16_t *)xaligned_alloc(128, 1024u * sizeof(uint16_t));
+    g_ctx.x_sum_x8 = (int32_t *)xaligned_alloc(128, 1024u * sizeof(int32_t));
+    uint64_t __attribute__((aligned(128))) sc_pad64[16];
+    uint8_t __attribute__((aligned(128))) unstripe_buf[2048];
+
+    // All real target lm_head widths (1536=E2B, 2048=Qwen2B, 2560=E4B/Qwen4B) + 8-group tail widths
+    const uint32_t widths[] = { 256u, 512u, 768u, 1536u, 2048u, 2560u, 3072u };
+    const uint32_t rows = 19u;
+    uint32_t checks = 0u;
+
+    for (size_t wi = 0; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+        uint32_t cols = widths[wi];
+        uint32_t q_stride = cols >> 1;
+        uint32_t n_groups = cols >> 5;
+        uint8_t  *qs_leg = (uint8_t  *)xaligned_alloc(128, (size_t)rows * q_stride);
+        uint8_t  *qs_str = (uint8_t  *)xaligned_alloc(128, (size_t)rows * q_stride);
+        uint16_t *sc_all = (uint16_t *)xaligned_alloc(128, (size_t)rows * n_groups * sizeof(uint16_t) + 256u);
+        memset(sc_all, 0, (size_t)rows * n_groups * sizeof(uint16_t) + 256u);
+
+        uint64_t rng = 0xD1B54A32D192ED03ULL ^ ((uint64_t)cols << 16);
+        for (size_t i = 0; i < (size_t)rows * q_stride; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            qs_leg[i] = (uint8_t)(rng & 0xffu);
+        }
+        for (size_t i = 0; i < (size_t)rows * n_groups; i++) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            float s = (((rng & 1u) ? -1.0f : 1.0f) * (0.002f + (float)((rng >> 8) & 255u) * 0.0003f));
+            sc_all[i] = f32_to_f16_bits(s);
+        }
+        for (uint32_t r = 0u; r < rows; r++) {
+            host_q4_stripe_rearrange_row(qs_str + (size_t)r * q_stride, qs_leg + (size_t)r * q_stride, cols);
+        }
+
+        // 1. Dequantize row (both scale_mult = 1.0 and sqrt(cols)) -> 0 differing bits
+        float *e_leg = (float *)malloc((size_t)cols * sizeof(float));
+        float *e_str = (float *)malloc((size_t)cols * sizeof(float));
+        float scales[2] = { 1.0f, sqrtf((float)cols) };
+        for (int si = 0; si < 2; si++) {
+            for (uint32_t r = 0u; r < rows; r++) {
+                mtp_dequant_q4_target_row(qs_leg, sc_all, r, cols, MTP_Q4_LAYOUT_LEGACY,  scales[si], e_leg);
+                mtp_dequant_q4_target_row(qs_str, sc_all, r, cols, MTP_Q4_LAYOUT_STRIPED, scales[si], e_str);
+                for (uint32_t c = 0u; c < cols; c++) {
+                    uint32_t b0, b1;
+                    memcpy(&b0, &e_leg[c], 4u);
+                    memcpy(&b1, &e_str[c], 4u);
+                    if (b0 != b1) {
+                        fprintf(stderr, "MTP TARGET DEQUANT MISMATCH cols=%u r=%u c=%u: leg=0x%08x str=0x%08x\n",
+                            cols, r, c, b0, b1);
+                        return 1;
+                    }
+                }
+                checks++;
+            }
+        }
+
+        // 2. Shortlist / gather dot product (JOB_KIND_Q4_GATHER_ROWS path) -> 0 differing bits
+        float *x = (float *)xaligned_alloc(128, (size_t)cols * sizeof(float));
+        for (uint32_t c = 0u; c < cols; c++) x[c] = sinf((float)c * 0.13f + (float)wi) * 0.7f;
+        host_quantize_act_q4_single(x, cols);
+
+        for (uint32_t r = 0u; r < rows; r++) {
+            float y_leg = 0.0f, y_str = 0.0f;
+            run_q4_gemv_range_core(qs_leg + (size_t)r * q_stride, sc_all + (size_t)r * n_groups, &y_leg, 1u, 0u, 1u, cols, sc_pad64);
+            mtp_q4_unstripe_row(unstripe_buf, qs_str + (size_t)r * q_stride, cols);
+            run_q4_gemv_range_core(unstripe_buf, sc_all + (size_t)r * n_groups, &y_str, 1u, 0u, 1u, cols, sc_pad64);
+            uint32_t b0, b1;
+            memcpy(&b0, &y_leg, 4u);
+            memcpy(&b1, &y_str, 4u);
+            if (b0 != b1) {
+                fprintf(stderr, "MTP TARGET DOT MISMATCH cols=%u r=%u: leg=0x%08x str=0x%08x\n",
+                    cols, r, b0, b1);
+                return 2;
+            }
+            checks++;
+        }
+
+        free(x); free(e_leg); free(e_str);
+        free(qs_leg); free(qs_str); free(sc_all);
+    }
+
+    free(g_ctx.x_lo); free(g_ctx.x_hi); free(g_ctx.x_sc_hf); free(g_ctx.x_sum_x8);
+    printf("MTP_TARGET_Q4_SELF_TEST PASS: %u checks across 7 widths (256..3072), 0 differing bits (legacy == striped)\n", checks);
+    return 0;
+}
+
+static void host_rmsnorm_f32(const float *x, const float *w, uint32_t n, float eps, float *out) {
+    float ss = 0.0f;
+    for (uint32_t i = 0u; i < n; i++) ss += x[i] * x[i];
+    float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    for (uint32_t i = 0u; i < n; i++) out[i] = x[i] * inv * (w ? w[i] : 1.0f);
+}
+
+static void host_rope_head_f32(float *q, uint32_t rot, const float *cos_t, const float *sin_t) {
+    uint32_t half = rot >> 1;
+    for (uint32_t i = 0u; i < half; i++) {
+        float x0 = q[i];
+        float x1 = q[i + half];
+        q[i]        = x0 * cos_t[i] - x1 * sin_t[i];
+        q[i + half] = x1 * cos_t[i] + x0 * sin_t[i];
+    }
+}
+
+static void host_unpack_vhf_row(const uint8_t *vhf, uint32_t hd, float *dst) {
+    for (uint32_t b = 0u; b < (hd >> 6); b++) {
+        const uint8_t *s128 = vhf + (size_t)b * 128u;
+        float *d64 = dst + (size_t)b * 64u;
+        for (uint32_t k = 0u; k < 32u; k++) {
+            uint32_t w;
+            memcpy(&w, s128 + (k << 2), 4u);
+            d64[k]       = emu_f16_to_f32((uint16_t)(w & 0xffffu));
+            d64[32u + k] = emu_f16_to_f32((uint16_t)(w >> 16));
+        }
+    }
+}
+
+static void host_pack_vhf_row(const float *src, uint32_t hd, uint8_t *vhf) {
+    for (uint32_t b = 0u; b < (hd >> 6); b++) {
+        const float *s64 = src + (size_t)b * 64u;
+        uint8_t *d128 = vhf + (size_t)b * 128u;
+        for (uint32_t k = 0u; k < 32u; k++) {
+            uint16_t lo = f32_to_f16_bits(s64[k]);
+            uint16_t hi = f32_to_f16_bits(s64[32u + k]);
+            uint32_t w = (uint32_t)lo | ((uint32_t)hi << 16);
+            memcpy(d128 + (k << 2), &w, 4u);
+        }
+    }
+}
+
+static void host_run_q8_gemv_hvx(
+    const uint8_t *qs, const uint16_t *sc, uint32_t rows, uint32_t cols, float *out, uint64_t *sc_pad64
+) {
+    uint32_t rem_g8 = (cols >> 8) & 7u;
+    HVX_Vector v_tail_mask = Q6_V_vzero();
+    if (rem_g8 > 0u) {
+        *(HVX_Vector *)sc_pad64 = Q6_V_vzero();
+        for (uint32_t k = 0u; k < (rem_g8 << 1); k++) sc_pad64[k] = ~0ULL;
+        v_tail_mask = *(const HVX_Vector *)sc_pad64;
+    }
+    run_q8_gemv_range_core(qs, sc, out, rows, 0u, rows, cols, 1u, v_tail_mask, sc_pad64);
+}
+
+static void host_run_q4_target_rows(
+    const uint8_t *qs_all, const uint16_t *sc_all, uint32_t rows, uint32_t cols,
+    uint32_t layout, const uint32_t *row_ids, uint32_t n_ids, float *out, uint64_t *sc_pad64
+) {
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    if (layout == MTP_Q4_LAYOUT_STRIPED) {
+        uint32_t pad_g = (n_groups + 63u) & ~63u;
+        memcpy(g_xb_sc[0], g_ctx.x_sc_hf, (size_t)pad_g * sizeof(uint16_t));
+        memcpy(g_xb_sum[0], g_ctx.x_sum_x8, (size_t)pad_g * sizeof(int32_t));
+        q4st_transpose_token_from_lohi(
+            (HVX_Vector *)g_ctx.xb_lohi_vtcm,
+            (const HVX_Vector *)g_ctx.x_lo,
+            (const HVX_Vector *)g_ctx.x_hi,
+            cols
+        );
+        if (!row_ids) {
+            run_q4_stripe_gemm_batch_range_core(
+                qs_all, sc_all,
+                (const uint8_t *)g_ctx.xb_lohi_vtcm, XB_LOHI_STRIDE_BYTES,
+                (const uint16_t (*)[512])g_xb_sc, (const int32_t (*)[512])g_xb_sum,
+                out, rows, 0u, rows, cols, 1u, &g_host_q4st_scratch
+            );
+        } else {
+            for (uint32_t i = 0u; i < n_ids; i++) {
+                uint32_t r = row_ids[i];
+                if (r >= rows) { out[i] = -INFINITY; continue; }
+                q4st_generic_range(
+                    qs_all + (size_t)r * q_stride, sc_all + (size_t)r * n_groups,
+                    (const uint8_t *)g_ctx.xb_lohi_vtcm, XB_LOHI_STRIDE_BYTES,
+                    (const uint16_t (*)[512])g_xb_sc, (const int32_t (*)[512])g_xb_sum,
+                    &out[i], 1u, 0u, 1u, cols, 1u
+                );
+            }
+        }
+        return;
+    }
+    uint32_t count = row_ids ? n_ids : rows;
+    for (uint32_t i = 0u; i < count; i++) {
+        uint32_t r = row_ids ? row_ids[i] : i;
+        if (r >= rows) { out[i] = -INFINITY; continue; }
+        run_q4_gemv_range_core(
+            qs_all + (size_t)r * q_stride,
+            sc_all + (size_t)r * n_groups,
+            &out[i], 1u, 0u, 1u, cols, sc_pad64
+        );
+    }
+}
+
+typedef struct {
+    uint32_t is_sliding;
+    uint32_t head_dim;
+    float    layer_scalar;
+    uint32_t in_ln_off;
+    uint32_t q_qs_off;
+    uint32_t q_sc_off;
+    uint32_t q_norm_off;
+    uint32_t o_qs_off;
+    uint32_t o_sc_off;
+    uint32_t post_attn_ln_off;
+    uint32_t pre_ffn_ln_off;
+    uint32_t gate_qs_off;
+    uint32_t gate_sc_off;
+    uint32_t up_qs_off;
+    uint32_t up_sc_off;
+    uint32_t down_qs_off;
+    uint32_t down_sc_off;
+    uint32_t post_ffn_ln_off;
+} host_g4_layer_t;
+
+typedef struct {
+    uint32_t lm_head_layout;
+    uint32_t use_ordered_embeddings;
+    uint32_t bh;
+    uint32_t h;
+    uint32_t inter;
+    uint32_t num_layers;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t global_head_dim;
+    uint32_t sliding_window;
+    uint32_t vocab_size;
+    uint32_t num_centroids;
+    uint32_t top_k;
+    uint32_t per_centroid;
+    uint32_t k_max;
+    uint32_t last_token;
+    uint32_t kv_len;
+    uint32_t sw_kv_cap;
+    uint32_t fl_kv_cap;
+    uint32_t sw_k_off;
+    uint32_t sw_v_off;
+    uint32_t fl_k_off;
+    uint32_t fl_v_off;
+    float    rms_norm_eps;
+    float    embed_scale;
+    uint32_t slab_bytes;
+    uint32_t head_bytes;
+    uint32_t head_sc_off;
+    uint32_t token_ordering_off;
+    uint32_t lm_bytes;
+    uint32_t lm_sc_off;
+    uint32_t kv_bytes;
+    uint32_t pre_qs_off;
+    uint32_t pre_sc_off;
+    uint32_t post_qs_off;
+    uint32_t post_sc_off;
+    uint32_t final_norm_off;
+    uint32_t centroids_qs_off;
+    uint32_t centroids_sc_off;
+    host_g4_layer_t layers[8];
+} host_g4_op7_hdr_t;
+
+typedef struct {
+    uint32_t lm_head_layout;
+    uint32_t hs;
+    uint32_t inter;
+    uint32_t num_heads;
+    uint32_t num_kv_heads;
+    uint32_t head_dim;
+    uint32_t rotary_dim;
+    uint32_t vocab_size;
+    uint32_t shortlist_n;
+    uint32_t kv_capacity;
+    uint32_t kv_len0;
+    uint32_t n_commit;
+    uint32_t k_max;
+    uint32_t n_extra;
+    uint32_t last_token;
+    float    rms_norm_eps;
+    uint32_t slab_bytes;
+    uint32_t lm_bytes;
+    uint32_t lm_sc_off;
+    uint32_t kv_bytes;
+    uint32_t kv_v_off;
+    uint32_t pre_fc_norm_e_off;
+    uint32_t pre_fc_norm_h_off;
+    uint32_t input_ln_off;
+    uint32_t q_norm_off;
+    uint32_t k_norm_off;
+    uint32_t post_attn_ln_off;
+    uint32_t final_norm_off;
+    uint32_t fc_qs_off;
+    uint32_t fc_sc_off;
+    uint32_t q_qs_off;
+    uint32_t q_sc_off;
+    uint32_t k_qs_off;
+    uint32_t k_sc_off;
+    uint32_t v_qs_off;
+    uint32_t v_sc_off;
+    uint32_t o_qs_off;
+    uint32_t o_sc_off;
+    uint32_t gate_qs_off;
+    uint32_t gate_sc_off;
+    uint32_t up_qs_off;
+    uint32_t up_sc_off;
+    uint32_t down_qs_off;
+    uint32_t down_sc_off;
+} host_q35_op8_hdr_t;
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--self-test-q3") == 0) {
         return run_q3_self_test();
@@ -2803,6 +4132,18 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && strcmp(argv[1], "--self-test-q4-short") == 0) {
         return run_q4_short_self_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--self-test-q4-stripe") == 0) {
+        return run_q4_stripe_self_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--self-test-q3-stripe") == 0) {
+        return run_q3_stripe_self_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--self-test-q8") == 0) {
+        return run_q8_self_test();
+    }
+    if (argc > 1 && strcmp(argv[1], "--self-test-mtp-target") == 0) {
+        return run_mtp_target_q4_self_test();
     }
     uint32_t op = 0;
     if (fread(&op, 4, 1, stdin) != 1) return 1;
@@ -3363,6 +4704,430 @@ int main(int argc, char **argv) {
         free(g_ctx.xb_q3_vtcm);
         free(mat); free(x); free(y_buf);
         return ok == 0 ? 0 : 7;
+    }
+
+    // op == 7: Full Gemma 4 Assistant NPU drafter round on host HVX emulator
+    // (real Q8_G32 HVX kernels + cluster-ordered head + mtp_target_q4.inc + Vhf FP16 KV)
+    if (op == 7u) {
+        host_g4_op7_hdr_t H;
+        read_exact(&H, sizeof(H));
+        uint8_t *slab = (uint8_t *)xaligned_alloc(128, H.slab_bytes);
+        uint8_t *head = (uint8_t *)xaligned_alloc(128, H.head_bytes);
+        uint8_t *lm   = (uint8_t *)xaligned_alloc(128, H.lm_bytes);
+        uint8_t *kv   = (uint8_t *)xaligned_alloc(128, H.kv_bytes ? H.kv_bytes : 128u);
+        float *cur_h  = (float *)xaligned_alloc(128, (size_t)H.bh * 4u);
+        float *rope   = (float *)xaligned_alloc(128, (size_t)(H.head_dim + H.global_head_dim) * 4u);
+        read_exact(slab, H.slab_bytes);
+        read_exact(head, H.head_bytes);
+        read_exact(lm, H.lm_bytes);
+        if (H.kv_bytes > 0u) read_exact(kv, H.kv_bytes);
+        read_exact(cur_h, (size_t)H.bh * 4u);
+        read_exact(rope, (size_t)(H.head_dim + H.global_head_dim) * 4u);
+
+        g_ctx.x_q8 = (int8_t *)xaligned_alloc(128, 16384u);
+        g_ctx.x_sc_hf = (uint16_t *)xaligned_alloc(128, 1024u * 2u);
+        g_ctx.x_sum_x8 = (int32_t *)xaligned_alloc(128, 1024u * 4u);
+        uint64_t __attribute__((aligned(128))) sc_pad64[16];
+
+        uint32_t max_hd = H.head_dim > H.global_head_dim ? H.head_dim : H.global_head_dim;
+        float *concat_buf = (float *)xaligned_alloc(128, (size_t)H.bh * 8u);
+        float *h_buf      = (float *)xaligned_alloc(128, (size_t)H.h * 4u);
+        float *norm_buf   = (float *)xaligned_alloc(128, (size_t)H.h * 4u);
+        float *q_buf      = (float *)xaligned_alloc(128, (size_t)H.num_heads * max_hd * 4u);
+        float *attn_out   = (float *)xaligned_alloc(128, (size_t)H.num_heads * max_hd * 4u);
+        float *o_buf      = (float *)xaligned_alloc(128, (size_t)H.h * 4u);
+        float *gate_buf   = (float *)xaligned_alloc(128, (size_t)H.inter * 4u);
+        float *up_buf     = (float *)xaligned_alloc(128, (size_t)H.inter * 4u);
+        float *down_buf   = (float *)xaligned_alloc(128, (size_t)H.h * 4u);
+        float *k_tmp      = (float *)xaligned_alloc(128, (size_t)max_hd * 4u);
+        float *v_tmp      = (float *)xaligned_alloc(128, (size_t)max_hd * 4u);
+        float *scores     = (float *)malloc((size_t)(H.kv_len + 1u) * 4u);
+        float *cent_sc    = (float *)malloc((size_t)(H.num_centroids + 1u) * 4u);
+        uint32_t *c_ids   = (uint32_t *)malloc((size_t)(H.top_k + 1u) * 4u);
+        uint32_t max_cand = H.use_ordered_embeddings ? (H.top_k * H.per_centroid) : H.vocab_size;
+        float *cand_log   = (float *)malloc((size_t)max_cand * 4u);
+
+        const uint16_t *lm_sc   = (const uint16_t *)(lm + H.lm_sc_off);
+        const uint16_t *head_sc = (const uint16_t *)(head + H.head_sc_off);
+        const uint32_t *tok_ord = (const uint32_t *)(slab + H.token_ordering_off);
+        const float *cos_s = rope;
+        const float *sin_s = cos_s + (H.head_dim >> 1);
+        const float *cos_f = sin_s + (H.head_dim >> 1);
+        const float *sin_f = cos_f + (H.global_head_dim >> 1);
+
+        uint32_t eff_win = (H.sliding_window > 0u && H.sliding_window < H.sw_kv_cap) ? H.sliding_window : H.sw_kv_cap;
+        uint32_t sw_start = (H.kv_len > eff_win) ? (H.kv_len - eff_win) : 0u;
+        uint32_t sw_seq   = H.kv_len - sw_start;
+
+        uint32_t out_toks[16] = {0};
+        float    out_probs[16] = {0};
+        uint32_t tok = H.last_token;
+
+        for (uint32_t step = 0u; step < H.k_max; step++) {
+            mtp_dequant_q4_target_row(lm, lm_sc, tok, H.bh, H.lm_head_layout, H.embed_scale, concat_buf);
+            memcpy(concat_buf + H.bh, cur_h, (size_t)H.bh * 4u);
+            host_quantize_act_q8_single(concat_buf, 2u * H.bh);
+            host_run_q8_gemv_hvx(slab + H.pre_qs_off, (const uint16_t *)(slab + H.pre_sc_off), H.h, 2u * H.bh, h_buf, sc_pad64);
+
+            for (uint32_t li = 0u; li < H.num_layers; li++) {
+                const host_g4_layer_t *L = &H.layers[li];
+                uint32_t hd = L->head_dim;
+                uint32_t q_dim = H.num_heads * hd;
+
+                host_rmsnorm_f32(h_buf, (const float *)(slab + L->in_ln_off), H.h, H.rms_norm_eps, norm_buf);
+                host_quantize_act_q8_single(norm_buf, H.h);
+                host_run_q8_gemv_hvx(slab + L->q_qs_off, (const uint16_t *)(slab + L->q_sc_off), q_dim, H.h, q_buf, sc_pad64);
+
+                const float *q_nw  = (const float *)(slab + L->q_norm_off);
+                const float *cos_t = L->is_sliding ? cos_s : cos_f;
+                const float *sin_t = L->is_sliding ? sin_s : sin_f;
+                for (uint32_t head_i = 0u; head_i < H.num_heads; head_i++) {
+                    float *qh = q_buf + (size_t)head_i * hd;
+                    host_rmsnorm_f32(qh, q_nw, hd, H.rms_norm_eps, qh);
+                    host_rope_head_f32(qh, hd, cos_t, sin_t);
+                }
+
+                uint32_t seq_len   = L->is_sliding ? sw_seq   : H.kv_len;
+                uint32_t start_pos = L->is_sliding ? sw_start : 0u;
+                uint32_t kv_cap    = L->is_sliding ? H.sw_kv_cap : H.fl_kv_cap;
+                const uint8_t *kk  = kv + (L->is_sliding ? H.sw_k_off : H.fl_k_off);
+                const uint8_t *kvv = kv + (L->is_sliding ? H.sw_v_off : H.fl_v_off);
+                uint32_t gqa = H.num_heads / H.num_kv_heads;
+
+                memset(attn_out, 0, (size_t)q_dim * 4u);
+                if (seq_len > 0u) {
+                    for (uint32_t head_i = 0u; head_i < H.num_heads; head_i++) {
+                        uint32_t kvh = head_i / gqa;
+                        const float *qh = q_buf + (size_t)head_i * hd;
+                        float *oh = attn_out + (size_t)head_i * hd;
+                        float max_s = -INFINITY;
+                        for (uint32_t t = 0u; t < seq_len; t++) {
+                            uint32_t abs_p = start_pos + t;
+                            uint32_t slot = L->is_sliding ? (abs_p % kv_cap) : abs_p;
+                            host_unpack_vhf_row(kk + ((size_t)kvh * kv_cap + slot) * hd * 2u, hd, k_tmp);
+                            float dot = 0.0f;
+                            for (uint32_t d = 0u; d < hd; d++) dot += qh[d] * k_tmp[d];
+                            scores[t] = dot;
+                            if (dot > max_s) max_s = dot;
+                        }
+                        float sum_e = 0.0f;
+                        for (uint32_t t = 0u; t < seq_len; t++) {
+                            scores[t] = expf(scores[t] - max_s);
+                            sum_e += scores[t];
+                        }
+                        float inv_s = 1.0f / sum_e;
+                        for (uint32_t t = 0u; t < seq_len; t++) {
+                            float w = scores[t] * inv_s;
+                            uint32_t abs_p = start_pos + t;
+                            uint32_t slot = L->is_sliding ? (abs_p % kv_cap) : abs_p;
+                            host_unpack_vhf_row(kvv + ((size_t)kvh * kv_cap + slot) * hd * 2u, hd, v_tmp);
+                            for (uint32_t d = 0u; d < hd; d++) oh[d] += w * v_tmp[d];
+                        }
+                    }
+                }
+
+                host_quantize_act_q8_single(attn_out, q_dim);
+                host_run_q8_gemv_hvx(slab + L->o_qs_off, (const uint16_t *)(slab + L->o_sc_off), H.h, q_dim, o_buf, sc_pad64);
+                host_rmsnorm_f32(o_buf, (const float *)(slab + L->post_attn_ln_off), H.h, H.rms_norm_eps, norm_buf);
+                for (uint32_t i = 0u; i < H.h; i++) h_buf[i] += norm_buf[i];
+
+                host_rmsnorm_f32(h_buf, (const float *)(slab + L->pre_ffn_ln_off), H.h, H.rms_norm_eps, norm_buf);
+                host_quantize_act_q8_single(norm_buf, H.h);
+                host_run_q8_gemv_hvx(slab + L->gate_qs_off, (const uint16_t *)(slab + L->gate_sc_off), H.inter, H.h, gate_buf, sc_pad64);
+                host_run_q8_gemv_hvx(slab + L->up_qs_off,   (const uint16_t *)(slab + L->up_sc_off),   H.inter, H.h, up_buf,   sc_pad64);
+                for (uint32_t i = 0u; i < H.inter; i++) {
+                    float g = gate_buf[i];
+                    float inner = 0.7978845608f * (g + 0.044715f * g * g * g);
+                    gate_buf[i] = 0.5f * g * (1.0f + tanhf(inner)) * up_buf[i];
+                }
+                host_quantize_act_q8_single(gate_buf, H.inter);
+                host_run_q8_gemv_hvx(slab + L->down_qs_off, (const uint16_t *)(slab + L->down_sc_off), H.h, H.inter, down_buf, sc_pad64);
+                host_rmsnorm_f32(down_buf, (const float *)(slab + L->post_ffn_ln_off), H.h, H.rms_norm_eps, norm_buf);
+                for (uint32_t i = 0u; i < H.h; i++) h_buf[i] += norm_buf[i];
+                if (L->layer_scalar != 1.0f) {
+                    for (uint32_t i = 0u; i < H.h; i++) h_buf[i] *= L->layer_scalar;
+                }
+            }
+
+            host_rmsnorm_f32(h_buf, (const float *)(slab + H.final_norm_off), H.h, H.rms_norm_eps, norm_buf);
+            host_quantize_act_q8_single(norm_buf, H.h);
+
+            uint32_t best_tok = 0u;
+            float best_val = -INFINITY;
+            uint32_t n_cand = 0u;
+            if (H.use_ordered_embeddings) {
+                uint32_t k_cent = H.top_k < H.num_centroids ? H.top_k : H.num_centroids;
+                host_run_q8_gemv_hvx(slab + H.centroids_qs_off, (const uint16_t *)(slab + H.centroids_sc_off), H.num_centroids, H.h, cent_sc, sc_pad64);
+                // Top-k centroid selection
+                for (uint32_t i = 0u; i < k_cent; i++) c_ids[i] = i;
+                for (uint32_t c = k_cent; c < H.num_centroids; c++) {
+                    uint32_t mp = 0u;
+                    for (uint32_t j = 1u; j < k_cent; j++) {
+                        if (cent_sc[c_ids[j]] < cent_sc[c_ids[mp]] || (cent_sc[c_ids[j]] == cent_sc[c_ids[mp]] && c_ids[j] > c_ids[mp])) mp = j;
+                    }
+                    if (cent_sc[c] > cent_sc[c_ids[mp]] || (cent_sc[c] == cent_sc[c_ids[mp]] && c < c_ids[mp])) c_ids[mp] = c;
+                }
+                for (uint32_t ci = 0u; ci < k_cent; ci++) {
+                    uint32_t cid = c_ids[ci];
+                    size_t r_off = (size_t)cid * H.per_centroid;
+                    host_run_q8_gemv_hvx(
+                        head + (r_off << 8), head_sc + (r_off << 3),
+                        H.per_centroid, 256u, cand_log + (size_t)ci * H.per_centroid, sc_pad64
+                    );
+                    for (uint32_t j = 0u; j < H.per_centroid; j++) {
+                        float v = cand_log[(size_t)ci * H.per_centroid + j];
+                        uint32_t tid_tok = tok_ord[r_off + j];
+                        if (v > best_val || (v == best_val && tid_tok < best_tok)) {
+                            best_val = v;
+                            best_tok = tid_tok;
+                        }
+                    }
+                }
+                n_cand = k_cent * H.per_centroid;
+            } else {
+                host_run_q8_gemv_hvx(head, head_sc, H.vocab_size, H.h, cand_log, sc_pad64);
+                n_cand = H.vocab_size;
+                for (uint32_t i = 0u; i < n_cand; i++) {
+                    if (cand_log[i] > best_val) { best_val = cand_log[i]; best_tok = i; }
+                }
+            }
+            float sum_e = 0.0f;
+            for (uint32_t i = 0u; i < n_cand; i++) {
+                float d = cand_log[i] - best_val;
+                if (d > -20.0f) sum_e += expf(d);
+            }
+            out_toks[step]  = best_tok;
+            out_probs[step] = sum_e > 0.0f ? (1.0f / sum_e) : 0.0f;
+            if (step + 1u < H.k_max) {
+                host_run_q8_gemv_hvx(slab + H.post_qs_off, (const uint16_t *)(slab + H.post_sc_off), H.bh, H.h, cur_h, sc_pad64);
+                tok = best_tok;
+            }
+        }
+
+        write_exact(&H.k_max, 4u);
+        write_exact(out_toks, (size_t)H.k_max * 4u);
+        write_exact(out_probs, (size_t)H.k_max * 4u);
+
+        free(slab); free(head); free(lm); free(kv); free(cur_h); free(rope);
+        free(g_ctx.x_q8); free(g_ctx.x_sc_hf); free(g_ctx.x_sum_x8);
+        free(concat_buf); free(h_buf); free(norm_buf); free(q_buf); free(attn_out);
+        free(o_buf); free(gate_buf); free(up_buf); free(down_buf); free(k_tmp); free(v_tmp);
+        free(scores); free(cent_sc); free(c_ids); free(cand_log);
+        return 0;
+    }
+
+    // op == 8: Full Qwen3.5 Q8_G32 NPU commit + draft round on host HVX emulator
+    if (op == 8u) {
+        host_q35_op8_hdr_t H;
+        read_exact(&H, sizeof(H));
+        uint8_t *slab = (uint8_t *)xaligned_alloc(128, H.slab_bytes);
+        uint8_t *lm   = (uint8_t *)xaligned_alloc(128, H.lm_bytes);
+        uint8_t *kv   = (uint8_t *)xaligned_alloc(128, H.kv_bytes);
+        uint32_t need_h  = H.n_commit + (H.k_max > 0u ? 1u : 0u);
+        uint32_t need_cs = H.n_commit + H.k_max;
+        uint32_t *ctoks  = (uint32_t *)malloc((size_t)(H.n_commit ? H.n_commit : 1u) * 4u);
+        float *hiddens   = (float *)xaligned_alloc(128, (size_t)(need_h ? need_h : 1u) * H.hs * 4u);
+        float *rope_cs   = (float *)xaligned_alloc(128, (size_t)(need_cs ? need_cs : 1u) * 128u * 4u);
+        uint32_t *eids   = (uint32_t *)malloc((size_t)(H.n_extra ? H.n_extra : 1u) * 4u);
+
+        read_exact(slab, H.slab_bytes);
+        read_exact(lm, H.lm_bytes);
+        read_exact(kv, H.kv_bytes);
+        if (H.n_commit > 0u) read_exact(ctoks, (size_t)H.n_commit * 4u);
+        if (need_h > 0u)     read_exact(hiddens, (size_t)need_h * H.hs * 4u);
+        if (need_cs > 0u)    read_exact(rope_cs, (size_t)need_cs * 128u * 4u);
+        if (H.n_extra > 0u)  read_exact(eids, (size_t)H.n_extra * 4u);
+
+        g_ctx.x_q8         = (int8_t *)xaligned_alloc(128, 16384u);
+        g_ctx.x_lo         = (int8_t *)xaligned_alloc(128, 8192u);
+        g_ctx.x_hi         = (int8_t *)xaligned_alloc(128, 8192u);
+        g_ctx.x_sc_hf      = (uint16_t *)xaligned_alloc(128, 1024u * 2u);
+        g_ctx.x_sum_x8     = (int32_t *)xaligned_alloc(128, 1024u * 4u);
+        g_ctx.xb_lohi_vtcm = (int8_t *)xaligned_alloc(128, XB_LOHI_STRIDE_BYTES);
+        uint64_t __attribute__((aligned(128))) sc_pad64[16];
+
+        uint32_t q_dim  = H.num_heads * H.head_dim;
+        uint32_t kv_dim = H.num_kv_heads * H.head_dim;
+        const uint16_t *lm_sc = (const uint16_t *)(lm + H.lm_sc_off);
+        uint8_t *kv_k = kv;
+        uint8_t *kv_v = kv + H.kv_v_off;
+
+        float *cur_h      = (float *)xaligned_alloc(128, (size_t)H.hs * 4u);
+        float *nxt_h      = (float *)xaligned_alloc(128, (size_t)H.hs * 4u);
+        float *embed_buf  = (float *)xaligned_alloc(128, (size_t)H.hs * 4u);
+        float *concat_buf = (float *)xaligned_alloc(128, (size_t)H.hs * 8u);
+        float *x_buf      = (float *)xaligned_alloc(128, (size_t)H.hs * 4u);
+        float *norm_tmp   = (float *)xaligned_alloc(128, (size_t)H.hs * 4u);
+        float *qg_buf     = (float *)xaligned_alloc(128, (size_t)q_dim * 8u);
+        float *q_buf      = (float *)xaligned_alloc(128, (size_t)q_dim * 4u);
+        float *g_attn     = (float *)xaligned_alloc(128, (size_t)q_dim * 4u);
+        float *k_buf      = (float *)xaligned_alloc(128, (size_t)kv_dim * 4u);
+        float *v_buf      = (float *)xaligned_alloc(128, (size_t)kv_dim * 4u);
+        float *attn_out   = (float *)xaligned_alloc(128, (size_t)q_dim * 4u);
+        float *o_buf      = (float *)xaligned_alloc(128, (size_t)H.hs * 4u);
+        float *mlp_gate   = (float *)xaligned_alloc(128, (size_t)H.inter * 4u);
+        float *mlp_up     = (float *)xaligned_alloc(128, (size_t)H.inter * 4u);
+        float *mlp_down   = (float *)xaligned_alloc(128, (size_t)H.hs * 4u);
+        float *k_tmp      = (float *)xaligned_alloc(128, (size_t)H.head_dim * 4u);
+        float *v_tmp      = (float *)xaligned_alloc(128, (size_t)H.head_dim * 4u);
+        float *scores     = (float *)malloc((size_t)(H.kv_capacity + 1u) * 4u);
+        float *pre_log    = (float *)malloc((size_t)H.shortlist_n * 4u);
+        float *ext_log    = (float *)malloc((size_t)(H.n_extra ? H.n_extra : 1u) * 4u);
+
+        uint32_t kv_len = H.kv_len0;
+        for (uint32_t c = 0u; c < H.n_commit; c++) {
+            mtp_dequant_q4_target_row(lm, lm_sc, ctoks[c], H.hs, H.lm_head_layout, 1.0f, embed_buf);
+            host_rmsnorm_f32(embed_buf, (const float *)(slab + H.pre_fc_norm_e_off), H.hs, H.rms_norm_eps, concat_buf);
+            host_rmsnorm_f32(hiddens + (size_t)c * H.hs, (const float *)(slab + H.pre_fc_norm_h_off), H.hs, H.rms_norm_eps, concat_buf + H.hs);
+            host_quantize_act_q8_single(concat_buf, 2u * H.hs);
+            host_run_q8_gemv_hvx(slab + H.fc_qs_off, (const uint16_t *)(slab + H.fc_sc_off), H.hs, 2u * H.hs, x_buf, sc_pad64);
+            host_rmsnorm_f32(x_buf, (const float *)(slab + H.input_ln_off), H.hs, H.rms_norm_eps, norm_tmp);
+            host_quantize_act_q8_single(norm_tmp, H.hs);
+            host_run_q8_gemv_hvx(slab + H.k_qs_off, (const uint16_t *)(slab + H.k_sc_off), kv_dim, H.hs, k_buf, sc_pad64);
+            host_run_q8_gemv_hvx(slab + H.v_qs_off, (const uint16_t *)(slab + H.v_sc_off), kv_dim, H.hs, v_buf, sc_pad64);
+            const float *cos_t = rope_cs + (size_t)c * 128u;
+            const float *sin_t = cos_t + 64u;
+            for (uint32_t head_i = 0u; head_i < H.num_kv_heads; head_i++) {
+                float *kh = k_buf + (size_t)head_i * H.head_dim;
+                host_rmsnorm_f32(kh, (const float *)(slab + H.k_norm_off), H.head_dim, H.rms_norm_eps, kh);
+                host_rope_head_f32(kh, H.rotary_dim, cos_t, sin_t);
+                host_pack_vhf_row(kh, H.head_dim, kv_k + ((size_t)head_i * H.kv_capacity + kv_len) * H.head_dim * 2u);
+                host_pack_vhf_row(v_buf + (size_t)head_i * H.head_dim, H.head_dim, kv_v + ((size_t)head_i * H.kv_capacity + kv_len) * H.head_dim * 2u);
+            }
+            kv_len += 1u;
+        }
+
+        uint32_t out_toks[16] = {0};
+        float out_probs[16] = {0};
+        uint32_t committed_kv = kv_len;
+        if (H.k_max > 0u) {
+            memcpy(cur_h, hiddens + (size_t)H.n_commit * H.hs, (size_t)H.hs * 4u);
+            uint32_t tok = H.last_token;
+            committed_kv = kv_len + 1u;
+            float attn_scale = 1.0f / sqrtf((float)H.head_dim);
+            uint32_t gqa = H.num_heads / H.num_kv_heads;
+
+            for (uint32_t step = 0u; step < H.k_max; step++) {
+                mtp_dequant_q4_target_row(lm, lm_sc, tok, H.hs, H.lm_head_layout, 1.0f, embed_buf);
+                host_rmsnorm_f32(embed_buf, (const float *)(slab + H.pre_fc_norm_e_off), H.hs, H.rms_norm_eps, concat_buf);
+                host_rmsnorm_f32(cur_h, (const float *)(slab + H.pre_fc_norm_h_off), H.hs, H.rms_norm_eps, concat_buf + H.hs);
+                host_quantize_act_q8_single(concat_buf, 2u * H.hs);
+                host_run_q8_gemv_hvx(slab + H.fc_qs_off, (const uint16_t *)(slab + H.fc_sc_off), H.hs, 2u * H.hs, x_buf, sc_pad64);
+
+                host_rmsnorm_f32(x_buf, (const float *)(slab + H.input_ln_off), H.hs, H.rms_norm_eps, norm_tmp);
+                host_quantize_act_q8_single(norm_tmp, H.hs);
+                host_run_q8_gemv_hvx(slab + H.q_qs_off, (const uint16_t *)(slab + H.q_sc_off), q_dim * 2u, H.hs, qg_buf, sc_pad64);
+                host_run_q8_gemv_hvx(slab + H.k_qs_off, (const uint16_t *)(slab + H.k_sc_off), kv_dim, H.hs, k_buf, sc_pad64);
+                host_run_q8_gemv_hvx(slab + H.v_qs_off, (const uint16_t *)(slab + H.v_sc_off), kv_dim, H.hs, v_buf, sc_pad64);
+
+                const float *cos_t = rope_cs + (size_t)(H.n_commit + step) * 128u;
+                const float *sin_t = cos_t + 64u;
+                for (uint32_t head_i = 0u; head_i < H.num_heads; head_i++) {
+                    const float *qs = qg_buf + (size_t)head_i * (H.head_dim * 2u);
+                    memcpy(g_attn + (size_t)head_i * H.head_dim, qs + H.head_dim, (size_t)H.head_dim * 4u);
+                    float *qd = q_buf + (size_t)head_i * H.head_dim;
+                    host_rmsnorm_f32(qs, (const float *)(slab + H.q_norm_off), H.head_dim, H.rms_norm_eps, qd);
+                    host_rope_head_f32(qd, H.rotary_dim, cos_t, sin_t);
+                }
+                for (uint32_t head_i = 0u; head_i < H.num_kv_heads; head_i++) {
+                    float *kh = k_buf + (size_t)head_i * H.head_dim;
+                    host_rmsnorm_f32(kh, (const float *)(slab + H.k_norm_off), H.head_dim, H.rms_norm_eps, kh);
+                    host_rope_head_f32(kh, H.rotary_dim, cos_t, sin_t);
+                    host_pack_vhf_row(kh, H.head_dim, kv_k + ((size_t)head_i * H.kv_capacity + kv_len) * H.head_dim * 2u);
+                    host_pack_vhf_row(v_buf + (size_t)head_i * H.head_dim, H.head_dim, kv_v + ((size_t)head_i * H.kv_capacity + kv_len) * H.head_dim * 2u);
+                }
+                kv_len += 1u;
+
+                memset(attn_out, 0, (size_t)q_dim * 4u);
+                for (uint32_t head_i = 0u; head_i < H.num_heads; head_i++) {
+                    uint32_t kvh = head_i / gqa;
+                    const float *qh = q_buf + (size_t)head_i * H.head_dim;
+                    float *oh = attn_out + (size_t)head_i * H.head_dim;
+                    float max_s = -INFINITY;
+                    for (uint32_t t = 0u; t < kv_len; t++) {
+                        host_unpack_vhf_row(kv_k + ((size_t)kvh * H.kv_capacity + t) * H.head_dim * 2u, H.head_dim, k_tmp);
+                        float dot = 0.0f;
+                        for (uint32_t d = 0u; d < H.head_dim; d++) dot += qh[d] * k_tmp[d];
+                        scores[t] = dot * attn_scale;
+                        if (scores[t] > max_s) max_s = scores[t];
+                    }
+                    float sum_e = 0.0f;
+                    for (uint32_t t = 0u; t < kv_len; t++) {
+                        scores[t] = expf(scores[t] - max_s);
+                        sum_e += scores[t];
+                    }
+                    float inv_s = 1.0f / sum_e;
+                    for (uint32_t t = 0u; t < kv_len; t++) {
+                        float w = scores[t] * inv_s;
+                        host_unpack_vhf_row(kv_v + ((size_t)kvh * H.kv_capacity + t) * H.head_dim * 2u, H.head_dim, v_tmp);
+                        for (uint32_t d = 0u; d < H.head_dim; d++) oh[d] += w * v_tmp[d];
+                    }
+                    const float *gh = g_attn + (size_t)head_i * H.head_dim;
+                    for (uint32_t d = 0u; d < H.head_dim; d++) oh[d] *= 1.0f / (1.0f + expf(-gh[d]));
+                }
+
+                host_quantize_act_q8_single(attn_out, q_dim);
+                host_run_q8_gemv_hvx(slab + H.o_qs_off, (const uint16_t *)(slab + H.o_sc_off), H.hs, q_dim, o_buf, sc_pad64);
+                for (uint32_t i = 0u; i < H.hs; i++) x_buf[i] += o_buf[i];
+                host_rmsnorm_f32(x_buf, (const float *)(slab + H.post_attn_ln_off), H.hs, H.rms_norm_eps, norm_tmp);
+                host_quantize_act_q8_single(norm_tmp, H.hs);
+                host_run_q8_gemv_hvx(slab + H.gate_qs_off, (const uint16_t *)(slab + H.gate_sc_off), H.inter, H.hs, mlp_gate, sc_pad64);
+                host_run_q8_gemv_hvx(slab + H.up_qs_off,   (const uint16_t *)(slab + H.up_sc_off),   H.inter, H.hs, mlp_up,   sc_pad64);
+                for (uint32_t i = 0u; i < H.inter; i++) mlp_gate[i] = (mlp_gate[i] / (1.0f + expf(-mlp_gate[i]))) * mlp_up[i];
+                host_quantize_act_q8_single(mlp_gate, H.inter);
+                host_run_q8_gemv_hvx(slab + H.down_qs_off, (const uint16_t *)(slab + H.down_sc_off), H.hs, H.inter, mlp_down, sc_pad64);
+                for (uint32_t i = 0u; i < H.hs; i++) x_buf[i] += mlp_down[i];
+                host_rmsnorm_f32(x_buf, (const float *)(slab + H.final_norm_off), H.hs, H.rms_norm_eps, nxt_h);
+
+                // Target Q4_G32 shortlist [0..shortlist_n) + extra_ids (legacy or striped!)
+                host_quantize_act_q4_single(nxt_h, H.hs);
+                host_run_q4_target_rows(lm, lm_sc, H.shortlist_n, H.hs, H.lm_head_layout, NULL, 0u, pre_log, sc_pad64);
+                if (H.n_extra > 0u) {
+                    host_run_q4_target_rows(lm, lm_sc, H.vocab_size, H.hs, H.lm_head_layout, eids, H.n_extra, ext_log, sc_pad64);
+                }
+                uint32_t best_tok = 0u;
+                float best_val = -INFINITY;
+                for (uint32_t i = 0u; i < H.shortlist_n; i++) {
+                    if (pre_log[i] > best_val) { best_val = pre_log[i]; best_tok = i; }
+                }
+                for (uint32_t i = 0u; i < H.n_extra; i++) {
+                    uint32_t r = eids[i];
+                    if (r < H.shortlist_n || r >= H.vocab_size) continue;
+                    if (ext_log[i] > best_val || (ext_log[i] == best_val && r < best_tok)) { best_val = ext_log[i]; best_tok = r; }
+                }
+                float sum_e = 0.0f;
+                for (uint32_t i = 0u; i < H.shortlist_n; i++) {
+                    float d = pre_log[i] - best_val;
+                    if (d > -20.0f) sum_e += expf(d);
+                }
+                for (uint32_t i = 0u; i < H.n_extra; i++) {
+                    uint32_t r = eids[i];
+                    if (r < H.shortlist_n || r >= H.vocab_size) continue;
+                    float d = ext_log[i] - best_val;
+                    if (d > -20.0f) sum_e += expf(d);
+                }
+                out_toks[step]  = best_tok;
+                out_probs[step] = sum_e > 0.0f ? (1.0f / sum_e) : 0.0f;
+                tok = best_tok;
+                float *tmp = cur_h; cur_h = nxt_h; nxt_h = tmp;
+            }
+        }
+
+        write_exact(&H.k_max, 4u);
+        write_exact(&committed_kv, 4u);
+        if (H.k_max > 0u) {
+            write_exact(out_toks, (size_t)H.k_max * 4u);
+            write_exact(out_probs, (size_t)H.k_max * 4u);
+        }
+        write_exact(kv, H.kv_bytes);
+
+        free(slab); free(lm); free(kv); free(ctoks); free(hiddens); free(rope_cs); free(eids);
+        free(g_ctx.x_q8); free(g_ctx.x_lo); free(g_ctx.x_hi); free(g_ctx.x_sc_hf); free(g_ctx.x_sum_x8); free(g_ctx.xb_lohi_vtcm);
+        free(cur_h); free(nxt_h); free(embed_buf); free(concat_buf); free(x_buf); free(norm_tmp);
+        free(qg_buf); free(q_buf); free(g_attn); free(k_buf); free(v_buf); free(attn_out);
+        free(o_buf); free(mlp_gate); free(mlp_up); free(mlp_down); free(k_tmp); free(v_tmp);
+        free(scores); free(pre_log); free(ext_log);
+        return 0;
     }
 
     return 5;

@@ -2265,6 +2265,945 @@ fn run_q4_short_bench_suite(
     Ok(())
 }
 
+/// Rearrange Q4_G32 nibble payload into the striped word layout expected by Method 30
+/// (matches `q4_stripe_rearrange_weights` in `q4_stripe_hvx.inc`; scales unchanged).
+fn q4_stripe_rearrange_matrix(legacy_mat: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let mut striped = legacy_mat.to_vec();
+    aegon_hexagon::q4_stripe_rearrange_in_place(&mut striped, rows, cols);
+    striped
+}
+
+/// Rearrange Q3_G32 `lo2` and `hi1` payloads into the 2-way striped word layout
+/// expected by Method 30 subop=1/2 (matches `q3_stripe_rearrange_weights` in `q3_stripe_hvx.inc`; scales unchanged).
+fn q3_stripe_rearrange_matrix(legacy_mat: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let mut striped = legacy_mat.to_vec();
+    aegon_hexagon::q3_stripe_rearrange_in_place(&mut striped, rows, cols);
+    striped
+}
+
+fn run_q4_stripe_bench_suite(
+    rpc: &FastRpc,
+    handle: u64,
+    wide_mode: bool,
+    shape_filter: Option<&str>,
+    use_l2fetch: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let shapes_core: &[(&str, usize, usize)] = &[
+        ("10240x2560", 10240, 2560),
+        ("9216x2560",   9216, 2560),
+        ("6144x2048",   6144, 2048),
+        ("4096x2560",   4096, 2560),
+        ("2048x2560",   2048, 2560),
+        ("2560x2048",   2560, 2048),
+        ("17x2560",       17, 2560),
+        ("17x2048",       17, 2048),
+    ];
+    let shapes_wide: &[(&str, usize, usize)] = &[
+        ("6144x1536",   6144,  1536),
+        ("12288x1536", 12288,  1536),
+        ("2560x4096",   2560,  4096),
+        ("1536x4096",   1536,  4096),
+        ("2048x6144",   2048,  6144),
+        ("1536x6144",   1536,  6144),
+        ("2560x9216",   2560,  9216),
+        ("2560x10240",  2560, 10240),
+        ("1536x12288",  1536, 12288),
+        ("17x1536",       17,  1536),
+    ];
+    let shapes = if wide_mode { shapes_wide } else { shapes_core };
+    let suite_flag = if wide_mode { "--q4wide" } else { "--q4stripe" };
+    let max_b = 4usize;
+    let warmup = 2usize;
+    let repeats = 51usize;
+    let udma_req = if use_l2fetch { 3u32 } else { 1u32 };
+    let mode_tag = if use_l2fetch { "l2fetch" } else { "UDMA" };
+    let dummy_rpc = rpc.alloc_rpcmem(128)?;
+    let mut keep_mapped: Vec<*mut u8> = Vec::new();
+    let mut any_fail = false;
+
+    println!("\n=== Method 30: Striped-Weight Q4_G32 {mode_tag} Benchmark & Bit-Exact Verification ({suite_flag}) ===");
+    println!("  (interleaved old vs new {mode_tag}, median of {repeats} repeats, bit-exact vs old B=1)");
+
+    for &(label, rows, cols) in shapes {
+        if let Some(flt) = shape_filter {
+            if !label.contains(flt) {
+                continue;
+            }
+        }
+        let sc_off = q4_g32_scales_offset(rows, cols);
+        let total = q4_g32_total_bytes(rows, cols);
+
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for (i, w) in w_f32.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            *w = v * 0.09;
+        }
+        let mut x_all = vec![0.0f32; max_b * cols];
+        for t in 0..max_b {
+            for c in 0..cols {
+                x_all[t * cols + c] =
+                    (((c as f32) * (0.11 + 0.03 * t as f32) + (t as f32) * 0.73).sin()) * 0.75
+                        + (((c as f32) * 0.05 - (t as f32) * 0.29).cos()) * 0.25;
+            }
+        }
+
+        let mat_old = quantize_matrix_q4_g32(&w_f32, rows, cols);
+        let mat_new = q4_stripe_rearrange_matrix(&mat_old, rows, cols);
+
+        let mat_old_rpc = rpc.alloc_rpcmem(total)?;
+        let mat_new_rpc = rpc.alloc_rpcmem(total)?;
+        let x_rpc = rpc.alloc_rpcmem(max_b * cols * 4)?;
+        let y_old_rpc = rpc.alloc_rpcmem((max_b * rows + UDMA_CANARY_FLOATS) * 4)?;
+        let y_new_rpc = rpc.alloc_rpcmem((max_b * rows + UDMA_CANARY_FLOATS) * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_old.as_ptr(), mat_old_rpc, total);
+            std::ptr::copy_nonoverlapping(mat_new.as_ptr(), mat_new_rpc, total);
+            std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_rpc, max_b * cols * 4);
+        }
+
+        let va_old = rpc.map_static(rpc.to_fd(mat_old_rpc)?, mat_old_rpc as u64, total)? as u32;
+        let va_new = rpc.map_static(rpc.to_fd(mat_new_rpc)?, mat_new_rpc as u64, total)? as u32;
+        keep_mapped.push(mat_old_rpc);
+        keep_mapped.push(mat_new_rpc);
+        let mut sync_old = [RemoteArg { buf: RemoteBuf { pv: mat_old_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_old)?;
+        let mut sync_new = [RemoteArg { buf: RemoteBuf { pv: mat_new_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_new)?;
+
+        let mut stats = [0u64; 4];
+
+        // Collect exact B=1 reference outputs (Method 3 UDMA) for every token 0..max_b
+        let mut y_ref_b1 = vec![0.0f32; max_b * rows];
+        for t in 0..max_b {
+            fill_output_with_canary(y_old_rpc, rows);
+            let p = [rows as u32, cols as u32, sc_off as u32, 1u32, va_old, 1u32];
+            let x_ptr = unsafe { x_rpc.add(t * cols * 4) };
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                RemoteArg { buf: RemoteBuf { pv: x_ptr.cast(), n_len: cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            rpc.invoke(handle, 3, 3, 2, &mut args)?;
+            check_canary(y_old_rpc, rows, &format!("Q4_STRIPE ref B=1 [{label}] t={t}"))?;
+            let slice = unsafe { std::slice::from_raw_parts(y_old_rpc as *const f32, rows) };
+            y_ref_b1[t * rows..(t + 1) * rows].copy_from_slice(slice);
+        }
+
+        for batch in 1..=max_b {
+            let n_out = batch * rows;
+            let mut old_ticks = Vec::with_capacity(repeats);
+            let mut new_ticks = Vec::with_capacity(repeats);
+            let mut fl_old_acc = 0u32;
+            let mut fl_new_acc = 0u32;
+
+            let run_old = |check: bool| -> Result<(u64, u32), Box<dyn std::error::Error>> {
+                if check {
+                    fill_output_with_canary(y_old_rpc, n_out);
+                }
+                let mut st = [0u64; 4];
+                if batch == 1 {
+                    let old_mode = if use_l2fetch { 0u32 } else { 1u32 };
+                    let p = [rows as u32, cols as u32, sc_off as u32, 1u32, va_old, old_mode];
+                    let mut args = [
+                        RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                        RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: cols * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                        RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: rows * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                    ];
+                    rpc.invoke(handle, 3, 3, 2, &mut args)?;
+                } else {
+                    let p = [rows as u32, cols as u32, sc_off as u32, batch as u32, va_old, udma_req];
+                    let mut args = [
+                        RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                        RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                        RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: n_out * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                    ];
+                    rpc.invoke(handle, 10, 3, 2, &mut args)?;
+                }
+                if check {
+                    check_canary(y_old_rpc, n_out, &format!("Q4_STRIPE old [{label}] B={batch}"))?;
+                }
+                Ok((st[1], (st[3] >> 32) as u32))
+            };
+
+            let run_new = |check: bool| -> Result<(u64, u32), Box<dyn std::error::Error>> {
+                if check {
+                    fill_output_with_canary(y_new_rpc, n_out);
+                }
+                let mut st = [0u64; 4];
+                let p = [rows as u32, cols as u32, sc_off as u32, batch as u32, va_new, udma_req];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                    RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_new_rpc.cast(), n_len: n_out * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                ];
+                rpc.invoke(handle, 30, 3, 2, &mut args)?;
+                if check {
+                    check_canary(y_new_rpc, n_out, &format!("Q4_STRIPE new [{label}] B={batch}"))?;
+                }
+                Ok((st[1], (st[3] >> 32) as u32))
+            };
+
+            // Warmup + initial canary check
+            for _ in 0..warmup {
+                let _ = run_old(true)?;
+                let _ = run_new(true)?;
+            }
+
+            // Interleaved timed repeats (alternate old-first vs new-first)
+            for rep in 0..repeats {
+                let check = rep + 1 == repeats;
+                if (rep & 1) == 0 {
+                    let (t_old, fl_o) = run_old(check)?;
+                    let (t_new, fl_n) = run_new(check)?;
+                    old_ticks.push(t_old);
+                    new_ticks.push(t_new);
+                    fl_old_acc |= fl_o;
+                    fl_new_acc |= fl_n;
+                } else {
+                    let (t_new, fl_n) = run_new(check)?;
+                    let (t_old, fl_o) = run_old(check)?;
+                    old_ticks.push(t_old);
+                    new_ticks.push(t_new);
+                    fl_old_acc |= fl_o;
+                    fl_new_acc |= fl_n;
+                }
+            }
+
+            old_ticks.sort_unstable();
+            new_ticks.sort_unstable();
+            let old_ms = (old_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let new_ms = (new_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let ratio = if new_ms > 0.0 { old_ms / new_ms } else { 0.0 };
+
+            let y_new = unsafe { std::slice::from_raw_parts(y_new_rpc as *const f32, n_out) };
+            let (diff_words, first_idx, first_got, first_exp, max_abs) =
+                compare_bits_exact(y_new, &y_ref_b1[..n_out]);
+            let mut diff_bits = 0usize;
+            for (&g, &e) in y_new.iter().zip(y_ref_b1[..n_out].iter()) {
+                diff_bits += (g.to_bits() ^ e.to_bits()).count_ones() as usize;
+            }
+
+            let udma_ok = if use_l2fetch {
+                true
+            } else {
+                (fl_old_acc & 0x7) == 0
+                    && (fl_old_acc & 0x8) != 0
+                    && (fl_new_acc & 0x7) == 0
+                    && (fl_new_acc & 0x8) != 0
+            };
+            println!(
+                "Q4_STRIPE [{label:<10}] B={batch}: old={old_ms:.3}ms new={new_ms:.3}ms ratio={ratio:.2}x diff_bits={diff_bits} (words={diff_words}) fl_old=0x{fl_old_acc:x} fl_new=0x{fl_new_acc:x}"
+            );
+            if diff_bits != 0 || !udma_ok {
+                println!(
+                    "  FAIL [{label}] B={batch}: diff_bits={diff_bits} diff_words={diff_words} first_idx={first_idx} got=0x{first_got:08x} exp=0x{first_exp:08x} max_abs={max_abs:.6} fl_old=0x{fl_old_acc:x} fl_new=0x{fl_new_acc:x}"
+                );
+                any_fail = true;
+            }
+        }
+
+        rpc.free_rpcmem(x_rpc);
+        rpc.free_rpcmem(y_old_rpc);
+        rpc.free_rpcmem(y_new_rpc);
+    }
+
+    rpc.free_rpcmem(dummy_rpc);
+    for p in keep_mapped {
+        rpc.free_rpcmem(p);
+    }
+    if any_fail {
+        return Err("Q4 striped-weight benchmark/verification FAILED".into());
+    }
+    println!("\nALL Q4_G32 striped-weight benchmarks passed (0 differing bits, 0 canary errors, UDMA clean).");
+    Ok(())
+}
+
+fn run_q3_stripe_bench_suite(
+    rpc: &FastRpc,
+    handle: u64,
+    wide_mode: bool,
+    shape_filter: Option<&str>,
+    use_l2fetch: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let shapes_core: &[(&str, usize, usize)] = &[
+        ("10240x2560", 10240, 2560),
+        ("9216x2560",   9216, 2560),
+        ("6144x2048",   6144, 2048),
+        ("6144x1536",   6144, 1536),
+        ("12288x1536", 12288, 1536),
+        ("17x2560",       17, 2560),
+        ("17x2048",       17, 2048),
+        ("17x1536",       17, 1536),
+    ];
+    let shapes_wide: &[(&str, usize, usize)] = &[
+        ("2560x4096",   2560,  4096),
+        ("2048x6144",   2048,  6144),
+        ("1536x6144",   1536,  6144),
+        ("2560x9216",   2560,  9216),
+        ("2560x10240",  2560, 10240),
+        ("1536x12288",  1536, 12288),
+        ("17x9216",       17,  9216),
+    ];
+    let shapes = if wide_mode { shapes_wide } else { shapes_core };
+    let suite_flag = if wide_mode { "--q3wide" } else { "--q3stripe" };
+    let max_b = 4usize;
+    let warmup = 2usize;
+    let repeats = 51usize;
+    let udma_req = if use_l2fetch { 3u32 } else { 1u32 };
+    let old_udma = if use_l2fetch { 0u32 } else { 1u32 };
+    let mode_tag = if use_l2fetch { "l2fetch" } else { "UDMA" };
+    let dummy_rpc = rpc.alloc_rpcmem(128)?;
+    let mut keep_mapped: Vec<*mut u8> = Vec::new();
+    let mut any_fail = false;
+
+    println!("\n=== Method 30 subop=1: Striped-Weight Q3_G32 {mode_tag} Benchmark & Bit-Exact Verification ({suite_flag}) ===");
+    println!("  (interleaved old Method 19 vs new Method 30 subop=1, median of {repeats} repeats, bit-exact vs old B=1)");
+
+    for &(label, rows, cols) in shapes {
+        if let Some(flt) = shape_filter {
+            if !label.contains(flt) {
+                continue;
+            }
+        }
+        let hi1_off = q3_g32_hi1_offset(rows, cols);
+        let sc_off = q3_g32_scales_offset(rows, cols);
+        let total = q3_g32_total_bytes(rows, cols);
+
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for (i, w) in w_f32.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            *w = v * 0.09;
+        }
+        let mut x_all = vec![0.0f32; max_b * cols];
+        for t in 0..max_b {
+            for c in 0..cols {
+                x_all[t * cols + c] =
+                    (((c as f32) * (0.11 + 0.03 * t as f32) + (t as f32) * 0.73).sin()) * 0.75
+                        + (((c as f32) * 0.05 - (t as f32) * 0.29).cos()) * 0.25;
+            }
+        }
+
+        let mat_old = quantize_matrix_q3_g32(&w_f32, rows, cols);
+        let mat_new = q3_stripe_rearrange_matrix(&mat_old, rows, cols);
+
+        let mat_old_rpc = rpc.alloc_rpcmem(total)?;
+        let mat_new_rpc = rpc.alloc_rpcmem(total)?;
+        let x_rpc = rpc.alloc_rpcmem(max_b * cols * 4)?;
+        let y_old_rpc = rpc.alloc_rpcmem((max_b * rows + UDMA_CANARY_FLOATS) * 4)?;
+        let y_new_rpc = rpc.alloc_rpcmem((max_b * rows + UDMA_CANARY_FLOATS) * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_old.as_ptr(), mat_old_rpc, total);
+            std::ptr::copy_nonoverlapping(mat_new.as_ptr(), mat_new_rpc, total);
+            std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_rpc, max_b * cols * 4);
+        }
+
+        let va_old = rpc.map_static(rpc.to_fd(mat_old_rpc)?, mat_old_rpc as u64, total)? as u32;
+        let va_new = rpc.map_static(rpc.to_fd(mat_new_rpc)?, mat_new_rpc as u64, total)? as u32;
+        keep_mapped.push(mat_old_rpc);
+        keep_mapped.push(mat_new_rpc);
+        let mut sync_old = [RemoteArg { buf: RemoteBuf { pv: mat_old_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_old)?;
+        let mut sync_new = [RemoteArg { buf: RemoteBuf { pv: mat_new_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_new)?;
+
+        let mut stats = [0u64; 4];
+
+        // Exact B=1 reference (Method 19) for every token 0..max_b
+        let mut y_ref_b1 = vec![0.0f32; max_b * rows];
+        for t in 0..max_b {
+            fill_output_with_canary(y_old_rpc, rows);
+            let p = [rows as u32, cols as u32, hi1_off as u32, sc_off as u32, 1u32, 1u32, va_old, old_udma];
+            let x_ptr = unsafe { x_rpc.add(t * cols * 4) };
+            let mut args = [
+                RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                RemoteArg { buf: RemoteBuf { pv: x_ptr.cast(), n_len: cols * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: rows * 4 } },
+                RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+            ];
+            rpc.invoke(handle, 19, 3, 2, &mut args)?;
+            check_canary(y_old_rpc, rows, &format!("Q3_STRIPE ref B=1 [{label}] t={t}"))?;
+            let slice = unsafe { std::slice::from_raw_parts(y_old_rpc as *const f32, rows) };
+            y_ref_b1[t * rows..(t + 1) * rows].copy_from_slice(slice);
+        }
+
+        for batch in 1..=max_b {
+            let n_out = batch * rows;
+            let mut old_ticks = Vec::with_capacity(repeats);
+            let mut new_ticks = Vec::with_capacity(repeats);
+            let mut fl_old_acc = 0u32;
+            let mut fl_new_acc = 0u32;
+
+            let run_old = |check: bool| -> Result<(u64, u32), Box<dyn std::error::Error>> {
+                if check {
+                    fill_output_with_canary(y_old_rpc, n_out);
+                }
+                let mut st = [0u64; 4];
+                let p = [rows as u32, cols as u32, hi1_off as u32, sc_off as u32, batch as u32, 1u32, va_old, old_udma];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                    RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: n_out * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                ];
+                rpc.invoke(handle, 19, 3, 2, &mut args)?;
+                if check {
+                    check_canary(y_old_rpc, n_out, &format!("Q3_STRIPE old [{label}] B={batch}"))?;
+                }
+                Ok((st[1], (st[3] >> 32) as u32))
+            };
+
+            let run_new = |check: bool| -> Result<(u64, u32), Box<dyn std::error::Error>> {
+                if check {
+                    fill_output_with_canary(y_new_rpc, n_out);
+                }
+                let mut st = [0u64; 4];
+                let p = [rows as u32, cols as u32, sc_off as u32, batch as u32, va_new, udma_req, 64u32, 1u32, hi1_off as u32];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                    RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_new_rpc.cast(), n_len: n_out * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                ];
+                rpc.invoke(handle, 30, 3, 2, &mut args)?;
+                if check {
+                    check_canary(y_new_rpc, n_out, &format!("Q3_STRIPE new [{label}] B={batch}"))?;
+                }
+                Ok((st[1], (st[3] >> 32) as u32))
+            };
+
+            for _ in 0..warmup {
+                let _ = run_old(true)?;
+                let _ = run_new(true)?;
+            }
+            for rep in 0..repeats {
+                let check = rep + 1 == repeats;
+                if (rep & 1) == 0 {
+                    let (t_old, fl_o) = run_old(check)?;
+                    let (t_new, fl_n) = run_new(check)?;
+                    old_ticks.push(t_old);
+                    new_ticks.push(t_new);
+                    fl_old_acc |= fl_o;
+                    fl_new_acc |= fl_n;
+                } else {
+                    let (t_new, fl_n) = run_new(check)?;
+                    let (t_old, fl_o) = run_old(check)?;
+                    old_ticks.push(t_old);
+                    new_ticks.push(t_new);
+                    fl_old_acc |= fl_o;
+                    fl_new_acc |= fl_n;
+                }
+            }
+
+            old_ticks.sort_unstable();
+            new_ticks.sort_unstable();
+            let old_ms = (old_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let new_ms = (new_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let ratio = if new_ms > 0.0 { old_ms / new_ms } else { 0.0 };
+
+            let y_new = unsafe { std::slice::from_raw_parts(y_new_rpc as *const f32, n_out) };
+            let (diff_words, first_idx, first_got, first_exp, max_abs) =
+                compare_bits_exact(y_new, &y_ref_b1[..n_out]);
+            let mut diff_bits = 0usize;
+            for (&g, &e) in y_new.iter().zip(y_ref_b1[..n_out].iter()) {
+                diff_bits += (g.to_bits() ^ e.to_bits()).count_ones() as usize;
+            }
+
+            let udma_ok = if use_l2fetch {
+                true
+            } else {
+                (fl_old_acc & 0x7) == 0
+                    && (fl_old_acc & 0x8) != 0
+                    && (fl_new_acc & 0x7) == 0
+                    && (fl_new_acc & 0x8) != 0
+            };
+            println!(
+                "Q3_STRIPE [{label:<10}] B={batch}: old={old_ms:.3}ms new={new_ms:.3}ms ratio={ratio:.2}x diff_bits={diff_bits} (words={diff_words}) fl_old=0x{fl_old_acc:x} fl_new=0x{fl_new_acc:x}"
+            );
+            if diff_bits != 0 || !udma_ok {
+                println!(
+                    "  FAIL [{label}] B={batch}: diff_bits={diff_bits} diff_words={diff_words} first_idx={first_idx} got=0x{first_got:08x} exp=0x{first_exp:08x} max_abs={max_abs:.6} fl_old=0x{fl_old_acc:x} fl_new=0x{fl_new_acc:x}"
+                );
+                any_fail = true;
+            }
+        }
+
+        rpc.free_rpcmem(x_rpc);
+        rpc.free_rpcmem(y_old_rpc);
+        rpc.free_rpcmem(y_new_rpc);
+    }
+
+    rpc.free_rpcmem(dummy_rpc);
+    for p in keep_mapped {
+        rpc.free_rpcmem(p);
+    }
+    if any_fail {
+        return Err("Q3 striped-weight benchmark/verification FAILED".into());
+    }
+    println!("\nALL Q3_G32 striped-weight benchmarks passed (0 differing bits, 0 canary errors, UDMA clean).");
+    Ok(())
+}
+
+fn run_glu_stripe_bench_suite(
+    rpc: &FastRpc,
+    handle: u64,
+    is_q3: bool,
+    shape_filter: Option<&str>,
+    use_l2fetch: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // (label, rows=inter, cols=hs, is_silu, dst_dtype: 0=Q4, 1=Q3, dst_had_log2)
+    let shapes_q3: &[(&str, usize, usize, u32, u32, u32)] = &[
+        ("10240x2560", 10240, 2560, 0, 1, 0), // Gemma 4 E4B GeGLU
+        ("9216x2560",   9216, 2560, 1, 1, 0), // Qwen3.5-4B SwiGLU
+        ("6144x2048",   6144, 2048, 1, 1, 0), // Qwen3.5-2B SwiGLU
+        ("6144x1536",   6144, 1536, 0, 1, 0), // Gemma 4 E2B L1..14 GeGLU
+        ("12288x1536", 12288, 1536, 0, 1, 0), // Gemma 4 E2B L15..32 GeGLU
+    ];
+    let shapes_q4: &[(&str, usize, usize, u32, u32, u32)] = &[
+        ("10240x2560", 10240, 2560, 0, 0, 0), // Gemma 4 E4B edge L0/L40/L41
+        ("9216x2560",   9216, 2560, 1, 0, 0), // Qwen3.5-4B edge L0/L30/L31
+        ("6144x2048",   6144, 2048, 1, 0, 0), // Qwen3.5-2B edge L0/L22/L23
+        ("6144x1536",   6144, 1536, 0, 0, 0), // Gemma 4 E2B edge L0
+        ("12288x1536", 12288, 1536, 0, 0, 0), // Gemma 4 E2B edge L33/L34
+    ];
+    let shapes = if is_q3 { shapes_q3 } else { shapes_q4 };
+    let tag = if is_q3 { "Q3_GLU" } else { "Q4_GLU" };
+    let subop_new = if is_q3 { 2u32 } else { 3u32 };
+    let subop_old = if is_q3 { 4u32 } else { 5u32 };
+    let max_b = 4usize;
+    let warmup = 2usize;
+    let repeats = 31usize;
+    let udma_req = if use_l2fetch { 3u32 } else { 1u32 };
+    let mode_tag = if use_l2fetch { "l2fetch" } else { "UDMA" };
+    let dummy_rpc = rpc.alloc_rpcmem(128)?;
+    let mut keep_mapped: Vec<*mut u8> = Vec::new();
+    let mut any_fail = false;
+
+    println!("\n=== Method 30 subop={subop_new}/{subop_old}: Striped Fused {tag} {mode_tag} Benchmark & Bit-Exact Verification ===");
+    println!("  (interleaved legacy vs striped fused gate+up+GLU+quant, median of {repeats} repeats, 0-bit exact on quantized dst)");
+
+    for &(label, rows, cols, is_silu, dst_dtype, dst_had) in shapes {
+        if let Some(flt) = shape_filter {
+            if !label.contains(flt) {
+                continue;
+            }
+        }
+        let hi1_off = if is_q3 { q3_g32_hi1_offset(rows, cols) } else { 0 };
+        let sc_off = if is_q3 { q3_g32_scales_offset(rows, cols) } else { q4_g32_scales_offset(rows, cols) };
+        let one_bytes = if is_q3 { q3_g32_total_bytes(rows, cols) } else { q4_g32_total_bytes(rows, cols) };
+        let up_off = (one_bytes + 127) & !127;
+        let total = up_off + one_bytes;
+
+        let mut wg_f32 = vec![0.0f32; rows * cols];
+        let mut wu_f32 = vec![0.0f32; rows * cols];
+        for (i, w) in wg_f32.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            *w = v * 0.08;
+        }
+        for (i, w) in wu_f32.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(22695477).wrapping_add(1) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            *w = v * 0.08;
+        }
+        let mut x_all = vec![0.0f32; max_b * cols];
+        for t in 0..max_b {
+            for c in 0..cols {
+                x_all[t * cols + c] =
+                    (((c as f32) * (0.11 + 0.03 * t as f32) + (t as f32) * 0.73).sin()) * 0.75
+                        + (((c as f32) * 0.05 - (t as f32) * 0.29).cos()) * 0.25;
+            }
+        }
+
+        let (g_old, u_old, g_new, u_new) = if is_q3 {
+            let go = quantize_matrix_q3_g32(&wg_f32, rows, cols);
+            let uo = quantize_matrix_q3_g32(&wu_f32, rows, cols);
+            let gn = q3_stripe_rearrange_matrix(&go, rows, cols);
+            let un = q3_stripe_rearrange_matrix(&uo, rows, cols);
+            (go, uo, gn, un)
+        } else {
+            let go = quantize_matrix_q4_g32(&wg_f32, rows, cols);
+            let uo = quantize_matrix_q4_g32(&wu_f32, rows, cols);
+            let gn = q4_stripe_rearrange_matrix(&go, rows, cols);
+            let un = q4_stripe_rearrange_matrix(&uo, rows, cols);
+            (go, uo, gn, un)
+        };
+
+        let mat_old_rpc = rpc.alloc_rpcmem(total)?;
+        let mat_new_rpc = rpc.alloc_rpcmem(total)?;
+        let x_rpc = rpc.alloc_rpcmem(max_b * cols * 4)?;
+        let tok_out_bytes = rows + (rows / 16) + (rows / 8);
+        let max_out_bytes = max_b * tok_out_bytes;
+        let out_old_rpc = rpc.alloc_rpcmem(max_out_bytes + 256)?;
+        let out_new_rpc = rpc.alloc_rpcmem(max_out_bytes + 256)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(g_old.as_ptr(), mat_old_rpc, one_bytes);
+            std::ptr::copy_nonoverlapping(u_old.as_ptr(), mat_old_rpc.add(up_off), one_bytes);
+            std::ptr::copy_nonoverlapping(g_new.as_ptr(), mat_new_rpc, one_bytes);
+            std::ptr::copy_nonoverlapping(u_new.as_ptr(), mat_new_rpc.add(up_off), one_bytes);
+            std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_rpc, max_b * cols * 4);
+        }
+
+        let va_old = rpc.map_static(rpc.to_fd(mat_old_rpc)?, mat_old_rpc as u64, total)? as u32;
+        let va_new = rpc.map_static(rpc.to_fd(mat_new_rpc)?, mat_new_rpc as u64, total)? as u32;
+        keep_mapped.push(mat_old_rpc);
+        keep_mapped.push(mat_new_rpc);
+        let mut sync_old = [RemoteArg { buf: RemoteBuf { pv: mat_old_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_old)?;
+        let mut sync_new = [RemoteArg { buf: RemoteBuf { pv: mat_new_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_new)?;
+
+        for batch in 1..=max_b {
+            let out_bytes = batch * tok_out_bytes;
+            let mut old_ticks = Vec::with_capacity(repeats);
+            let mut new_ticks = Vec::with_capacity(repeats);
+            let mut fl_old_acc = 0u32;
+            let mut fl_new_acc = 0u32;
+
+            let run_one = |subop: u32, va: u32, out_ptr: *mut u8| -> Result<(u64, u32), Box<dyn std::error::Error>> {
+                let mut st = [0u64; 4];
+                let p = [
+                    rows as u32, cols as u32, sc_off as u32, batch as u32, va, udma_req, 64u32,
+                    subop, hi1_off as u32, up_off as u32, is_silu, dst_dtype, dst_had, 0u32,
+                ];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                    RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: out_ptr.cast(), n_len: out_bytes } },
+                    RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                ];
+                rpc.invoke(handle, 30, 3, 2, &mut args)?;
+                Ok((st[1], (st[3] >> 32) as u32))
+            };
+
+            for _ in 0..warmup {
+                let _ = run_one(subop_old, va_old, out_old_rpc)?;
+                let _ = run_one(subop_new, va_new, out_new_rpc)?;
+            }
+            for rep in 0..repeats {
+                if (rep & 1) == 0 {
+                    let (to, fo) = run_one(subop_old, va_old, out_old_rpc)?;
+                    let (tn, fn_) = run_one(subop_new, va_new, out_new_rpc)?;
+                    old_ticks.push(to); new_ticks.push(tn);
+                    fl_old_acc |= fo; fl_new_acc |= fn_;
+                } else {
+                    let (tn, fn_) = run_one(subop_new, va_new, out_new_rpc)?;
+                    let (to, fo) = run_one(subop_old, va_old, out_old_rpc)?;
+                    old_ticks.push(to); new_ticks.push(tn);
+                    fl_old_acc |= fo; fl_new_acc |= fn_;
+                }
+            }
+
+            old_ticks.sort_unstable();
+            new_ticks.sort_unstable();
+            let old_ms = (old_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let new_ms = (new_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let ratio = if new_ms > 0.0 { old_ms / new_ms } else { 0.0 };
+
+            let got = unsafe { std::slice::from_raw_parts(out_new_rpc as *const u8, out_bytes) };
+            let exp = unsafe { std::slice::from_raw_parts(out_old_rpc as *const u8, out_bytes) };
+            let mut diff_bits = 0usize;
+            let mut diff_bytes = 0usize;
+            let mut first_off = 0usize;
+            for (i, (&g, &e)) in got.iter().zip(exp.iter()).enumerate() {
+                if g != e {
+                    if diff_bytes == 0 { first_off = i; }
+                    diff_bytes += 1;
+                    diff_bits += (g ^ e).count_ones() as usize;
+                }
+            }
+
+            let udma_ok = if use_l2fetch {
+                true
+            } else {
+                (fl_old_acc & 0x7) == 0
+                    && (fl_old_acc & 0x8) != 0
+                    && (fl_new_acc & 0x7) == 0
+                    && (fl_new_acc & 0x8) != 0
+            };
+            let act_name = if is_silu != 0 { "SwiGLU" } else { "GeGLU" };
+            println!(
+                "{tag} [{label:<10} {act_name:<6}] B={batch}: old={old_ms:.3}ms new={new_ms:.3}ms ratio={ratio:.2}x diff_bits={diff_bits} (bytes={diff_bytes}/{out_bytes}) fl_old=0x{fl_old_acc:x} fl_new=0x{fl_new_acc:x}"
+            );
+            if diff_bits != 0 || !udma_ok {
+                println!(
+                    "  FAIL {tag} [{label}] B={batch}: first_off={first_off} got=0x{:02x} exp=0x{:02x} fl_old=0x{fl_old_acc:x} fl_new=0x{fl_new_acc:x}",
+                    got[first_off], exp[first_off]
+                );
+                any_fail = true;
+            }
+        }
+
+        rpc.free_rpcmem(x_rpc);
+        rpc.free_rpcmem(out_old_rpc);
+        rpc.free_rpcmem(out_new_rpc);
+    }
+
+    rpc.free_rpcmem(dummy_rpc);
+    for p in keep_mapped {
+        rpc.free_rpcmem(p);
+    }
+    if any_fail {
+        return Err(format!("{tag} striped-weight benchmark/verification FAILED").into());
+    }
+    println!("\nALL {tag} striped-weight benchmarks passed (0 differing bits, UDMA clean).");
+    Ok(())
+}
+
+fn run_prefill_stripe_bench_suite(
+    rpc: &FastRpc,
+    handle: u64,
+    is_q3: bool,
+    shape_filter: Option<&str>,
+    use_l2fetch: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let shapes: &[(&str, usize, usize)] = if is_q3 {
+        &[
+            ("10240x2560", 10240,  2560),
+            ("6144x2048",   6144,  2048),
+            ("6144x1536",   6144,  1536),
+        ]
+    } else {
+        &[
+            ("10240x2560", 10240,  2560),
+            ("6144x2048",   6144,  2048),
+            ("6144x1536",   6144,  1536),
+            ("2560x4096",   2560,  4096),
+            ("2560x9216",   2560,  9216),
+            ("2560x10240",  2560, 10240),
+        ]
+    };
+    let batches: &[usize] = if is_q3 { &[7, 8, 16, 32] } else { &[8, 16, 32] };
+    let max_b = 32usize;
+    let warmup = 1usize;
+    let repeats = 15usize;
+    let udma_req = if use_l2fetch { 3u32 } else { 1u32 };
+    let old_q3_udma = if use_l2fetch { 0u32 } else { 1u32 };
+    let mode_tag = if use_l2fetch { "l2fetch" } else { "UDMA" };
+    let tag = if is_q3 { "Q3_PREFILL" } else { "Q4_PREFILL" };
+    let dummy_rpc = rpc.alloc_rpcmem(128)?;
+    let mut keep_mapped: Vec<*mut u8> = Vec::new();
+    let mut any_fail = false;
+
+    println!("\n=== Striped {tag} B=8/16/32 {mode_tag} Benchmark & Bit-Exact Verification ===");
+    println!("  (interleaved legacy vs striped, median of {repeats} repeats, 0-bit exact vs old B=1)");
+
+    for &(label, rows, cols) in shapes {
+        if let Some(flt) = shape_filter {
+            if !label.contains(flt) {
+                continue;
+            }
+        }
+        let hi1_off = if is_q3 { q3_g32_hi1_offset(rows, cols) } else { 0 };
+        let sc_off = if is_q3 { q3_g32_scales_offset(rows, cols) } else { q4_g32_scales_offset(rows, cols) };
+        let total = if is_q3 { q3_g32_total_bytes(rows, cols) } else { q4_g32_total_bytes(rows, cols) };
+
+        let mut w_f32 = vec![0.0f32; rows * cols];
+        for (i, w) in w_f32.iter_mut().enumerate() {
+            let v = ((i.wrapping_mul(1664525).wrapping_add(1013904223) >> 16) & 0xff) as f32 / 128.0 - 1.0;
+            *w = v * 0.09;
+        }
+        let mut x_all = vec![0.0f32; max_b * cols];
+        for t in 0..max_b {
+            for c in 0..cols {
+                x_all[t * cols + c] =
+                    (((c as f32) * (0.11 + 0.01 * t as f32) + (t as f32) * 0.53).sin()) * 0.75
+                        + (((c as f32) * 0.05 - (t as f32) * 0.19).cos()) * 0.25;
+            }
+        }
+
+        let (mat_old, mat_new) = if is_q3 {
+            let mo = quantize_matrix_q3_g32(&w_f32, rows, cols);
+            let mn = q3_stripe_rearrange_matrix(&mo, rows, cols);
+            (mo, mn)
+        } else {
+            let mo = quantize_matrix_q4_g32(&w_f32, rows, cols);
+            let mn = q4_stripe_rearrange_matrix(&mo, rows, cols);
+            (mo, mn)
+        };
+
+        let mat_old_rpc = rpc.alloc_rpcmem(total)?;
+        let mat_new_rpc = rpc.alloc_rpcmem(total)?;
+        let x_rpc = rpc.alloc_rpcmem(max_b * cols * 4)?;
+        let y_old_rpc = rpc.alloc_rpcmem((max_b * rows + UDMA_CANARY_FLOATS) * 4)?;
+        let y_new_rpc = rpc.alloc_rpcmem((max_b * rows + UDMA_CANARY_FLOATS) * 4)?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(mat_old.as_ptr(), mat_old_rpc, total);
+            std::ptr::copy_nonoverlapping(mat_new.as_ptr(), mat_new_rpc, total);
+            std::ptr::copy_nonoverlapping(x_all.as_ptr() as *const u8, x_rpc, max_b * cols * 4);
+        }
+
+        let va_old = rpc.map_static(rpc.to_fd(mat_old_rpc)?, mat_old_rpc as u64, total)? as u32;
+        let va_new = rpc.map_static(rpc.to_fd(mat_new_rpc)?, mat_new_rpc as u64, total)? as u32;
+        keep_mapped.push(mat_old_rpc);
+        keep_mapped.push(mat_new_rpc);
+        let mut sync_old = [RemoteArg { buf: RemoteBuf { pv: mat_old_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_old)?;
+        let mut sync_new = [RemoteArg { buf: RemoteBuf { pv: mat_new_rpc.cast(), n_len: total } }];
+        rpc.invoke(handle, 6, 1, 0, &mut sync_new)?;
+
+        // Collect B=1 exact ref for every token 0..max_b
+        let mut y_ref_b1 = vec![0.0f32; max_b * rows];
+        let mut stats = [0u64; 4];
+        for t in 0..max_b {
+            let x_ptr = unsafe { x_rpc.add(t * cols * 4) };
+            if is_q3 {
+                let p = [rows as u32, cols as u32, hi1_off as u32, sc_off as u32, 1u32, 1u32, va_old, old_q3_udma];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                    RemoteArg { buf: RemoteBuf { pv: x_ptr.cast(), n_len: cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: rows * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+                ];
+                rpc.invoke(handle, 19, 3, 2, &mut args)?;
+            } else {
+                let old_m = if use_l2fetch { 0u32 } else { 1u32 };
+                let p = [rows as u32, cols as u32, sc_off as u32, 1u32, va_old, old_m];
+                let mut args = [
+                    RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                    RemoteArg { buf: RemoteBuf { pv: x_ptr.cast(), n_len: cols * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                    RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: rows * 4 } },
+                    RemoteArg { buf: RemoteBuf { pv: stats.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&stats) } },
+                ];
+                rpc.invoke(handle, 3, 3, 2, &mut args)?;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(y_old_rpc as *const f32, rows) };
+            y_ref_b1[t * rows..(t + 1) * rows].copy_from_slice(slice);
+        }
+
+        for &batch in batches {
+            let n_out = batch * rows;
+            let mut old_ticks = Vec::with_capacity(repeats);
+            let mut new_ticks = Vec::with_capacity(repeats);
+            let mut fl_old_acc = 0u32;
+            let mut fl_new_acc = 0u32;
+
+            let run_old = |check: bool| -> Result<(u64, u32), Box<dyn std::error::Error>> {
+                if check { fill_output_with_canary(y_old_rpc, n_out); }
+                let mut st = [0u64; 4];
+                if is_q3 {
+                    let p = [rows as u32, cols as u32, hi1_off as u32, sc_off as u32, batch as u32, 1u32, va_old, old_q3_udma];
+                    let mut args = [
+                        RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                        RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                        RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: n_out * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                    ];
+                    rpc.invoke(handle, 19, 3, 2, &mut args)?;
+                } else {
+                    let p = [rows as u32, cols as u32, sc_off as u32, batch as u32, va_old, udma_req];
+                    let mut args = [
+                        RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                        RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                        RemoteArg { buf: RemoteBuf { pv: y_old_rpc.cast(), n_len: n_out * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                    ];
+                    rpc.invoke(handle, 10, 3, 2, &mut args)?;
+                }
+                if check { check_canary(y_old_rpc, n_out, &format!("{tag} old [{label}] B={batch}"))?; }
+                Ok((st[1], (st[3] >> 32) as u32))
+            };
+
+            let run_new = |check: bool| -> Result<(u64, u32), Box<dyn std::error::Error>> {
+                if check { fill_output_with_canary(y_new_rpc, n_out); }
+                let mut st = [0u64; 4];
+                if is_q3 {
+                    let p = [rows as u32, cols as u32, sc_off as u32, batch as u32, va_new, udma_req, 64u32, 1u32, hi1_off as u32];
+                    let mut args = [
+                        RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                        RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                        RemoteArg { buf: RemoteBuf { pv: y_new_rpc.cast(), n_len: n_out * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                    ];
+                    rpc.invoke(handle, 30, 3, 2, &mut args)?;
+                } else {
+                    let p = [rows as u32, cols as u32, sc_off as u32, batch as u32, va_new, udma_req, 64u32, 0u32];
+                    let mut args = [
+                        RemoteArg { buf: RemoteBuf { pv: dummy_rpc.cast(), n_len: 128 } },
+                        RemoteArg { buf: RemoteBuf { pv: x_rpc.cast(), n_len: batch * cols * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: p.as_ptr() as *mut c_void, n_len: std::mem::size_of_val(&p) } },
+                        RemoteArg { buf: RemoteBuf { pv: y_new_rpc.cast(), n_len: n_out * 4 } },
+                        RemoteArg { buf: RemoteBuf { pv: st.as_mut_ptr().cast(), n_len: std::mem::size_of_val(&st) } },
+                    ];
+                    rpc.invoke(handle, 30, 3, 2, &mut args)?;
+                }
+                if check { check_canary(y_new_rpc, n_out, &format!("{tag} new [{label}] B={batch}"))?; }
+                Ok((st[1], (st[3] >> 32) as u32))
+            };
+
+            for _ in 0..warmup {
+                let _ = run_old(true)?;
+                let _ = run_new(true)?;
+            }
+            for rep in 0..repeats {
+                let check = rep + 1 == repeats;
+                if (rep & 1) == 0 {
+                    let (to, fo) = run_old(check)?;
+                    let (tn, fn_) = run_new(check)?;
+                    old_ticks.push(to); new_ticks.push(tn);
+                    fl_old_acc |= fo; fl_new_acc |= fn_;
+                } else {
+                    let (tn, fn_) = run_new(check)?;
+                    let (to, fo) = run_old(check)?;
+                    old_ticks.push(to); new_ticks.push(tn);
+                    fl_old_acc |= fo; fl_new_acc |= fn_;
+                }
+            }
+
+            old_ticks.sort_unstable();
+            new_ticks.sort_unstable();
+            let old_ms = (old_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let new_ms = (new_ticks[repeats / 2] as f64 / UTIMER_HZ) * 1e3;
+            let ratio = if new_ms > 0.0 { old_ms / new_ms } else { 0.0 };
+
+            let y_new = unsafe { std::slice::from_raw_parts(y_new_rpc as *const f32, n_out) };
+            let (diff_words, first_idx, first_got, first_exp, max_abs) =
+                compare_bits_exact(y_new, &y_ref_b1[..n_out]);
+            let mut diff_bits = 0usize;
+            for (&g, &e) in y_new.iter().zip(y_ref_b1[..n_out].iter()) {
+                diff_bits += (g.to_bits() ^ e.to_bits()).count_ones() as usize;
+            }
+            println!(
+                "{tag} [{label:<10}] B={batch:<2}: old={old_ms:.3}ms new={new_ms:.3}ms ratio={ratio:.2}x diff_bits={diff_bits} (words={diff_words}) fl_old=0x{fl_old_acc:x} fl_new=0x{fl_new_acc:x}"
+            );
+            if diff_bits != 0 {
+                println!(
+                    "  FAIL {tag} [{label}] B={batch}: first_idx={first_idx} got=0x{first_got:08x} exp=0x{first_exp:08x} max_abs={max_abs:.6}"
+                );
+                any_fail = true;
+            }
+        }
+
+        rpc.free_rpcmem(x_rpc);
+        rpc.free_rpcmem(y_old_rpc);
+        rpc.free_rpcmem(y_new_rpc);
+    }
+
+    rpc.free_rpcmem(dummy_rpc);
+    for p in keep_mapped {
+        rpc.free_rpcmem(p);
+    }
+    if any_fail {
+        return Err(format!("{tag} benchmark/verification FAILED").into());
+    }
+    println!("\nALL {tag} benchmarks passed (0 differing bits, 0 canary errors).");
+    Ok(())
+}
+
 /// Repeat one large Q4 GEMV and compare every result bit for bit, with and without an idle step-link call
 /// spinning on another DSP thread. Catches results that depend on how the DSP schedules its threads.
 fn run_link_stress(rpc: &FastRpc, handle: u64) -> Result<(), Box<dyn std::error::Error>> {
@@ -2350,6 +3289,703 @@ fn run_link_stress(rpc: &FastRpc, handle: u64) -> Result<(), Box<dyn std::error:
         return Err(format!("{bad_total} wrong results").into());
     }
     println!("link stress passed");
+    Ok(())
+}
+
+struct MappedRpcBuf<'a> {
+    rpc: &'a FastRpc,
+    ptr: *mut u8,
+    va: u64,
+    size: usize,
+}
+
+impl<'a> MappedRpcBuf<'a> {
+    fn alloc(rpc: &'a FastRpc, handle: u64, size: usize) -> Result<Self, Box<dyn std::error::Error>> {
+        let ptr = rpc.alloc_rpcmem(size)?;
+        let fd = match rpc.to_fd(ptr) {
+            Ok(fd) => fd,
+            Err(e) => {
+                rpc.free_rpcmem(ptr);
+                return Err(e.into());
+            }
+        };
+        let va = match rpc.map_static(fd, ptr as u64, size) {
+            Ok(va) => va,
+            Err(e) => {
+                rpc.free_rpcmem(ptr);
+                return Err(e.into());
+            }
+        };
+        let mut me = Self { rpc, ptr, va, size };
+        me.sync_to_dsp(handle)?;
+        Ok(me)
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `self.ptr` was allocated with `self.size` bytes via rpcmem.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` was allocated with `self.size` bytes via rpcmem.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
+    }
+
+    fn sync_to_dsp(&mut self, handle: u64) -> Result<(), Box<dyn std::error::Error>> {
+        let mut sync = [RemoteArg {
+            buf: RemoteBuf {
+                pv: self.ptr.cast(),
+                n_len: self.size,
+            },
+        }];
+        self.rpc.invoke(handle, 6, 1, 0, &mut sync)?;
+        Ok(())
+    }
+
+    fn va_u32(&self) -> u32 {
+        self.va as u32
+    }
+}
+
+impl Drop for MappedRpcBuf<'_> {
+    fn drop(&mut self) {
+        self.rpc.unmap_static(self.va, self.size);
+        self.rpc.free_rpcmem(self.ptr);
+    }
+}
+
+#[inline]
+fn q8_g32_layout(rows: usize, cols: usize) -> (usize, usize, usize, usize) {
+    let qs_bytes = rows * cols;
+    let sc_off = (qs_bytes + 127) & !127;
+    let sc_bytes = rows * (cols / 32) * 2;
+    let total_bytes = sc_off + sc_bytes;
+    let stride_128 = (total_bytes + 127) & !127;
+    let weight_bytes = qs_bytes + sc_bytes;
+    (sc_off, total_bytes, stride_128, weight_bytes)
+}
+
+fn fill_q8_matrix_blob(
+    dst: &mut [u8],
+    rows: usize,
+    cols: usize,
+    seed: u64,
+    scale_lut: &[u16; 256],
+    extreme: bool,
+) {
+    let qs_bytes = rows * cols;
+    let (sc_off, total_bytes, _, _) = q8_g32_layout(rows, cols);
+    let n_sc = rows * (cols / 32);
+    if extreme {
+        for (i, b) in dst[..qs_bytes].iter_mut().enumerate() {
+            *b = if (i & 3) == 0 {
+                (-128i8) as u8
+            } else if (i & 3) == 1 {
+                127u8
+            } else if (i & 3) == 2 {
+                (-128i8) as u8
+            } else {
+                (-127i8) as u8
+            };
+        }
+        dst[qs_bytes..sc_off].fill(0);
+        let sc_bytes = &mut dst[sc_off..sc_off + n_sc * 2];
+        let p_sc = f32_to_f16(0.0078125f32).to_le_bytes();
+        let n_sc_b = f32_to_f16(-0.0078125f32).to_le_bytes();
+        for g in 0..n_sc {
+            let b = if (g & 3) == 0 { n_sc_b } else { p_sc };
+            sc_bytes[g * 2..g * 2 + 2].copy_from_slice(&b);
+        }
+    } else {
+        let mut s = seed ^ 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || -> u64 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut i = 0usize;
+        while i + 8 <= qs_bytes {
+            dst[i..i + 8].copy_from_slice(&next_u64().to_le_bytes());
+            i += 8;
+        }
+        while i < qs_bytes {
+            dst[i] = (next_u64() & 0xFF) as u8;
+            i += 1;
+        }
+        dst[qs_bytes..sc_off].fill(0);
+        let sc_bytes = &mut dst[sc_off..sc_off + n_sc * 2];
+        for g in 0..n_sc {
+            let h = scale_lut[(next_u64() & 0xFF) as usize];
+            sc_bytes[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    }
+    dst[total_bytes..].fill(0);
+}
+
+fn cpu_q8_g32_gemv_ref(
+    mat: &[u8],
+    sc_off: usize,
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+) -> (Vec<f32>, Vec<f32>) {
+    let n_groups = cols / 32;
+    let mut xq = vec![0i8; cols];
+    let mut xsc = vec![0.0f32; n_groups];
+    let mut xsum = vec![0i32; n_groups];
+    quantize_act_q8_g32(x, &mut xq, &mut xsc, &mut xsum);
+
+    let mut y = vec![0.0f32; rows];
+    let mut l1 = vec![0.0f32; rows];
+    let sc_bytes = &mat[sc_off..];
+    for r in 0..rows {
+        let wq = &mat[r * cols..(r + 1) * cols];
+        let ws_off = r * n_groups * 2;
+        let mut acc = 0.0f32;
+        let mut norm1 = 0.0f32;
+        for g in 0..n_groups {
+            let mut dot = 0i32;
+            let base = g * 32;
+            for j in 0..32 {
+                dot += (wq[base + j] as i8 as i32) * (xq[base + j] as i32);
+            }
+            let ws_bits = u16::from_le_bytes([sc_bytes[ws_off + g * 2], sc_bytes[ws_off + g * 2 + 1]]);
+            let term = (dot as f32) * (f16_to_f32(ws_bits) * xsc[g]);
+            acc += term;
+            norm1 += term.abs();
+        }
+        y[r] = acc;
+        l1[r] = norm1;
+    }
+    (y, l1)
+}
+
+fn invoke_q8_bench_call(
+    rpc: &FastRpc,
+    handle: u64,
+    mode: u32,
+    rows: usize,
+    cols: usize,
+    pool_va: u32,
+    sc_off: usize,
+    mat_stride: usize,
+    num_pool: usize,
+    iters: u32,
+    udma_mode: u32,
+    n_clusters: usize,
+    total_clusters: usize,
+    slot0: usize,
+    quant_each: u32,
+    x: &[f32],
+    cluster_ids: &[u32],
+    y_out: &mut [f32],
+) -> Result<[u64; 8], Box<dyn std::error::Error>> {
+    let params: [u32; 14] = [
+        3u32, // MTP_SUBOP_Q8_BENCH
+        mode,
+        rows as u32,
+        cols as u32,
+        pool_va,
+        sc_off as u32,
+        mat_stride as u32,
+        num_pool as u32,
+        iters,
+        udma_mode,
+        n_clusters as u32,
+        total_clusters as u32,
+        slot0 as u32,
+        quant_each,
+    ];
+    let dummy_cids = [0u32; 1];
+    let cids = if cluster_ids.is_empty() { &dummy_cids[..] } else { cluster_ids };
+    let mut stats = [0u64; 8];
+    let mut args = [
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: params.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(&params),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: x.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(x),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: cids.as_ptr() as *mut c_void,
+                n_len: std::mem::size_of_val(cids),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: y_out.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(y_out),
+            },
+        },
+        RemoteArg {
+            buf: RemoteBuf {
+                pv: stats.as_mut_ptr().cast(),
+                n_len: std::mem::size_of_val(&stats),
+            },
+        },
+    ];
+    rpc.invoke(handle, 31, 3, 2, &mut args)?;
+    Ok(stats)
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let n = vals.len();
+    if n == 0 {
+        0.0
+    } else if (n & 1) == 1 {
+        vals[n / 2]
+    } else {
+        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+    }
+}
+
+fn count_diff_bits(a: &[f32], b: &[f32]) -> usize {
+    a.iter().zip(b.iter()).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+}
+
+fn run_q8_gate_bench_suite(
+    rpc: &FastRpc,
+    handle: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
+    println!("\n=== Method 31 Sub-op 3: Q8_G32 HVX Kernel Gate Verification & Interleaved DDR Benchmark (--q8-gate) ===");
+    run_udma_probe_pair(rpc, handle)?;
+
+    let mut scale_lut = [0u16; 256];
+    for i in 0..256usize {
+        let sign = if (i & 1) == 0 { 1.0f32 } else { -1.0f32 };
+        let mag = 0.002f32 + ((i as f32) / 255.0) * 0.08f32;
+        scale_lut[i] = f32_to_f16(sign * mag);
+    }
+
+    // Part 1: On-device odd-row & extreme (-128/127) verification (UDMA == l2fetch == ref oracle, 0 diff bits)
+    println!("\n--- Part 1: On-Device Odd-Row & Extreme (-128/127) Verification ---");
+    let edge_cases: &[(&str, usize, usize, bool)] = &[
+        ("odd_ext_259x256",  259,  256, true),
+        ("odd_rnd_259x256",  259,  256, false),
+        ("odd_ext_65x512",    65,  512, true),
+        ("odd_rnd_65x1024",   65, 1024, false),
+        ("odd_ext_39x2048",   39, 2048, true),
+        ("odd_rnd_33x3072",   33, 3072, false),
+        ("odd_rnd_33x5120",   33, 5120, false),
+        ("odd_ext_35x6144",   35, 6144, true),
+    ];
+    let mut any_fail = false;
+    for (ei, &(label, rows, cols, extreme)) in edge_cases.iter().enumerate() {
+        let (sc_off, _total, stride, _wbytes) = q8_g32_layout(rows, cols);
+        let mut buf = MappedRpcBuf::alloc(rpc, handle, stride)?;
+        fill_q8_matrix_blob(buf.as_mut_slice(), rows, cols, 0xA100_0000 + ei as u64, &scale_lut, extreme);
+        buf.sync_to_dsp(handle)?;
+
+        let x: Vec<f32> = if extreme {
+            (0..cols).map(|i| if (i & 1) == 0 { -1.0f32 } else { 1.0f32 }).collect()
+        } else {
+            (0..cols)
+                .map(|i| (i as f32 * 0.13 + ei as f32).sin() * 0.75 + (i as f32 * 0.041).cos() * 0.35)
+                .collect()
+        };
+
+        let mut y_ref = vec![0.0f32; rows];
+        let mut y_l2 = vec![0.0f32; rows];
+        let mut y_udma = vec![0.0f32; rows];
+        let st_ref = invoke_q8_bench_call(rpc, handle, 2, rows, cols, buf.va_u32(), sc_off, stride, 1, 1, 0, 0, 0, 0, 0, &x, &[], &mut y_ref)?;
+        let st_l2 = invoke_q8_bench_call(rpc, handle, 0, rows, cols, buf.va_u32(), sc_off, stride, 1, 1, 0, 0, 0, 0, 0, &x, &[], &mut y_l2)?;
+        let st_udma = invoke_q8_bench_call(rpc, handle, 1, rows, cols, buf.va_u32(), sc_off, stride, 1, 1, 1, 0, 0, 0, 0, &x, &[], &mut y_udma)?;
+
+        let diff_l2 = count_diff_bits(&y_l2, &y_ref);
+        let diff_udma = count_diff_bits(&y_udma, &y_ref);
+        let canary = st_ref[4] + st_l2[4] + st_udma[4];
+        let uflags = (st_udma[3] >> 32) as u32;
+        let (y_cpu, y_l1) = cpu_q8_g32_gemv_ref(buf.as_slice(), sc_off, rows, cols, &x);
+        let max_cpu_rel = y_udma
+            .iter()
+            .zip(y_cpu.iter().zip(y_l1.iter()))
+            .map(|(&h, (&c, &l1))| (h - c).abs() / (1.0f32 + l1))
+            .fold(0.0f32, f32::max);
+
+        println!(
+            "  {:<18} [{:4}x{:<4}] diff_l2={} diff_udma={} canary={} uflags=0x{:x} cpu_rel_l1={:.6}",
+            label, rows, cols, diff_l2, diff_udma, canary, uflags, max_cpu_rel
+        );
+        if diff_l2 != 0 || diff_udma != 0 || canary != 0 || (uflags & 0x7) != 0 || (uflags & 0x8) == 0 || max_cpu_rel > 0.00055 {
+            println!("    FAIL on {label}!");
+            any_fail = true;
+        }
+    }
+
+    // Part 2: Interleaved DDR-streaming benchmark (median of 35 samples per shape, UDMA vs l2fetch)
+    const SAMPLES: usize = 35;
+    const MIN_POOL_BYTES: usize = 36 * 1024 * 1024;
+    println!("\n--- Part 2: Interleaved DDR-Streaming Per-Shape Benchmark (median of {SAMPLES}, pool >= 36 MB) ---");
+
+    struct ShapeDef {
+        label: &'static str,
+        rows: usize,
+        cols: usize,
+    }
+    let shapes: &[ShapeDef] = &[
+        ShapeDef { label: "g4_q_slid",     rows: 1024, cols:  256 },
+        ShapeDef { label: "g4_e2b_post",   rows: 1536, cols:  256 },
+        ShapeDef { label: "g4_gu_qfull",   rows: 2048, cols:  256 },
+        ShapeDef { label: "g4_e4b_post",   rows: 2560, cols:  256 },
+        ShapeDef { label: "g4_head_4096",  rows: 4096, cols:  256 },
+        ShapeDef { label: "g4_o_slid",     rows:  256, cols: 1024 },
+        ShapeDef { label: "g4_down_ofull", rows:  256, cols: 2048 },
+        ShapeDef { label: "q2b_kv",        rows:  512, cols: 2048 },
+        ShapeDef { label: "q2b_o",         rows: 2048, cols: 2048 },
+        ShapeDef { label: "q2b_q",         rows: 4096, cols: 2048 },
+        ShapeDef { label: "q2b_gu",        rows: 6144, cols: 2048 },
+        ShapeDef { label: "g4_e2b_pre",    rows:  256, cols: 3072 },
+        ShapeDef { label: "q2b_fc",        rows: 2048, cols: 4096 },
+        ShapeDef { label: "g4_e4b_pre",    rows:  256, cols: 5120 },
+        ShapeDef { label: "q2b_down",      rows: 2048, cols: 6144 },
+    ];
+
+    struct ShapeRes {
+        udma_ms: f64,
+        l2_ms: f64,
+    }
+    let mut res_map: std::collections::HashMap<(usize, usize), ShapeRes> = std::collections::HashMap::new();
+
+    for (si, sh) in shapes.iter().enumerate() {
+        let (sc_off, _total, stride, wbytes) = q8_g32_layout(sh.rows, sh.cols);
+        let mut num_pool = (MIN_POOL_BYTES + stride - 1) / stride;
+        if num_pool < 4 {
+            num_pool = 4;
+        }
+        // Keep num_pool even so disjoint slot_u / slot_l pairs walk the full >= 36 MB pool cleanly
+        if (num_pool & 1) == 1 {
+            num_pool += 1;
+        }
+        let pool_bytes = num_pool * stride;
+
+        let mut pool = MappedRpcBuf::alloc(rpc, handle, pool_bytes)?;
+        {
+            let slice = pool.as_mut_slice();
+            // Fill slot 0 with full pseudo-random Q8 matrix, then copy with distinct salt per slot for fast setup
+            fill_q8_matrix_blob(&mut slice[0..stride], sh.rows, sh.cols, 0xB200_0000 + si as u64, &scale_lut, false);
+            for s in 1..num_pool {
+                let dst_off = s * stride;
+                slice.copy_within(0..stride, dst_off);
+                // Mutate first/last byte so every slot is unique
+                slice[dst_off] = slice[dst_off].wrapping_add(s as u8);
+            }
+        }
+        pool.sync_to_dsp(handle)?;
+
+        let x: Vec<f32> = (0..sh.cols)
+            .map(|i| (i as f32 * 0.17 + si as f32).sin() * 0.65 + (i as f32 * 0.053).cos() * 0.35)
+            .collect();
+
+        // Exactness check on slot 0: UDMA == l2fetch == ref_oracle (0 differing bits) + CPU scalar tolerance
+        let mut y_ref = vec![0.0f32; sh.rows];
+        let mut y_l2 = vec![0.0f32; sh.rows];
+        let mut y_udma = vec![0.0f32; sh.rows];
+        let st_ref = invoke_q8_bench_call(rpc, handle, 2, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 0, 0, 0, 0, 0, &x, &[], &mut y_ref)?;
+        let st_l2 = invoke_q8_bench_call(rpc, handle, 0, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 0, 0, 0, 0, 0, &x, &[], &mut y_l2)?;
+        let st_udma = invoke_q8_bench_call(rpc, handle, 1, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 1, 0, 0, 0, 0, &x, &[], &mut y_udma)?;
+
+        let diff_l2 = count_diff_bits(&y_l2, &y_ref);
+        let diff_udma = count_diff_bits(&y_udma, &y_ref);
+        let mut canary_bad = st_ref[4] + st_l2[4] + st_udma[4];
+        let mut uflags = (st_udma[3] >> 32) as u32;
+        let (y_cpu, y_l1) = cpu_q8_g32_gemv_ref(&pool.as_slice()[0..stride], sc_off, sh.rows, sh.cols, &x);
+        let max_cpu_rel = y_udma
+            .iter()
+            .zip(y_cpu.iter().zip(y_l1.iter()))
+            .map(|(&h, (&c, &l1))| (h - c).abs() / (1.0f32 + l1))
+            .fold(0.0f32, f32::max);
+
+        // 2 warmup interleaved pairs
+        for w in 0..2usize {
+            let su = (2 * w) % num_pool;
+            let sl = (2 * w + 1) % num_pool;
+            let _ = invoke_q8_bench_call(rpc, handle, 1, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 1, 0, 0, su, 0, &x, &[], &mut y_udma)?;
+            let _ = invoke_q8_bench_call(rpc, handle, 0, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 0, 0, 0, sl, 0, &x, &[], &mut y_l2)?;
+        }
+
+        // 35 interleaved DDR samples (disjoint slots + alternating order per sample)
+        let mut udma_ms_samples = Vec::with_capacity(SAMPLES);
+        let mut l2_ms_samples = Vec::with_capacity(SAMPLES);
+        for k in 0..SAMPLES {
+            let su = (2 * (k + 2)) % num_pool;
+            let sl = (2 * (k + 2) + 1) % num_pool;
+            let (st_u, st_l) = if (k & 1) == 0 {
+                let u = invoke_q8_bench_call(rpc, handle, 1, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 1, 0, 0, su, 0, &x, &[], &mut y_udma)?;
+                let l = invoke_q8_bench_call(rpc, handle, 0, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 0, 0, 0, sl, 0, &x, &[], &mut y_l2)?;
+                (u, l)
+            } else {
+                let l = invoke_q8_bench_call(rpc, handle, 0, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 0, 0, 0, sl, 0, &x, &[], &mut y_l2)?;
+                let u = invoke_q8_bench_call(rpc, handle, 1, sh.rows, sh.cols, pool.va_u32(), sc_off, stride, num_pool, 1, 1, 0, 0, su, 0, &x, &[], &mut y_udma)?;
+                (u, l)
+            };
+            canary_bad += st_u[4] + st_l[4];
+            uflags |= (st_u[3] >> 32) as u32;
+            udma_ms_samples.push(st_u[1] as f64 / UTIMER_HZ * 1e3);
+            l2_ms_samples.push(st_l[1] as f64 / UTIMER_HZ * 1e3);
+        }
+
+        let udma_med = median_f64(&mut udma_ms_samples);
+        let l2_med = median_f64(&mut l2_ms_samples);
+        let udma_gbps = (wbytes as f64) / (udma_med * 1e-3) / 1e9;
+        let l2_gbps = (wbytes as f64) / (l2_med * 1e-3) / 1e9;
+        res_map.insert((sh.rows, sh.cols), ShapeRes { udma_ms: udma_med, l2_ms: l2_med });
+
+        println!(
+            "  {:<14} [{:4}x{:<4}] {:6.1}KB pool={:4.0}MB | UDMA={:6.4}ms ({:5.2} GB/s) | l2={:6.4}ms ({:5.2} GB/s) | diff={}/{} can={} ufl=0x{:x} cpu={:.5}",
+            sh.label,
+            sh.rows,
+            sh.cols,
+            wbytes as f64 / 1024.0,
+            pool_bytes as f64 / (1024.0 * 1024.0),
+            udma_med,
+            udma_gbps,
+            l2_med,
+            l2_gbps,
+            diff_udma,
+            diff_l2,
+            canary_bad,
+            uflags,
+            max_cpu_rel
+        );
+        if diff_udma != 0 || diff_l2 != 0 || canary_bad != 0 || (uflags & 0x7) != 0 || (uflags & 0x8) == 0 || max_cpu_rel > 0.00055 {
+            println!("    FAIL on {}!", sh.label);
+            any_fail = true;
+        }
+    }
+
+    // Part 2b: Gemma 4 Clustered Embedding Head: 32 x [128, 256] gathered from real 2048-cluster (262144 x 256 = 71.3 MB) table
+    let (cl_udma_med, cl_l2_med) = {
+        let total_clusters = 2048usize;
+        let rows_per_cl = 128usize;
+        let n_clusters = 32usize;
+        let total_rows = total_clusters * rows_per_cl;
+        let cols = 256usize;
+        let (sc_off, _total, stride, _full_wbytes) = q8_g32_layout(total_rows, cols);
+        let active_wbytes = n_clusters * rows_per_cl * (cols + cols / 16);
+
+        let mut emb = MappedRpcBuf::alloc(rpc, handle, stride)?;
+        {
+            // Fill first 16 clusters with random bytes, tile across 2048 clusters (~0.1s setup)
+            let slice = emb.as_mut_slice();
+            let block_rows = 16 * rows_per_cl;
+            let block_q = block_rows * cols;
+            let block_s = block_rows * (cols / 32) * 2;
+            let mut s = 0xC300_1234_5678_9ABCu64;
+            let mut next_u64 = || -> u64 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s
+            };
+            let mut i = 0usize;
+            while i + 8 <= block_q {
+                slice[i..i + 8].copy_from_slice(&next_u64().to_le_bytes());
+                i += 8;
+            }
+            for g in 0..(block_s / 2) {
+                let h = scale_lut[(next_u64() & 0xFF) as usize];
+                slice[sc_off + g * 2..sc_off + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+            }
+            for b in 1..(total_clusters / 16) {
+                let q_dst = b * block_q;
+                slice.copy_within(0..block_q, q_dst);
+                slice[q_dst] = slice[q_dst].wrapping_add(b as u8);
+                let s_dst = sc_off + b * block_s;
+                slice.copy_within(sc_off..sc_off + block_s, s_dst);
+            }
+        }
+        emb.sync_to_dsp(handle)?;
+
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.19).sin() * 0.72 + (i as f32 * 0.043).cos() * 0.31).collect();
+        let make_cids = |seed: usize| -> Vec<u32> {
+            (0..n_clusters)
+                .map(|j| ((seed * 37 + j * 61 + 13) % total_clusters) as u32)
+                .collect()
+        };
+
+        let cids0 = make_cids(0);
+        let out_rows = n_clusters * rows_per_cl;
+        let mut y_ref = vec![0.0f32; out_rows];
+        let mut y_l2 = vec![0.0f32; out_rows];
+        let mut y_udma = vec![0.0f32; out_rows];
+        let st_ref = invoke_q8_bench_call(rpc, handle, 5, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 0, n_clusters, total_clusters, 0, 0, &x, &cids0, &mut y_ref)?;
+        let st_l2 = invoke_q8_bench_call(rpc, handle, 3, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 0, n_clusters, total_clusters, 0, 0, &x, &cids0, &mut y_l2)?;
+        let st_udma = invoke_q8_bench_call(rpc, handle, 4, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 1, n_clusters, total_clusters, 0, 0, &x, &cids0, &mut y_udma)?;
+
+        let diff_l2 = count_diff_bits(&y_l2, &y_ref);
+        let diff_udma = count_diff_bits(&y_udma, &y_ref);
+        let mut canary_bad = st_ref[4] + st_l2[4] + st_udma[4];
+        let mut uflags = (st_udma[3] >> 32) as u32;
+
+        // Warmup
+        for w in 0..2usize {
+            let cu = make_cids(100 + 2 * w);
+            let cl = make_cids(100 + 2 * w + 1);
+            let _ = invoke_q8_bench_call(rpc, handle, 4, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 1, n_clusters, total_clusters, 0, 0, &x, &cu, &mut y_udma)?;
+            let _ = invoke_q8_bench_call(rpc, handle, 3, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 0, n_clusters, total_clusters, 0, 0, &x, &cl, &mut y_l2)?;
+        }
+
+        let mut udma_ms_samples = Vec::with_capacity(SAMPLES);
+        let mut l2_ms_samples = Vec::with_capacity(SAMPLES);
+        for k in 0..SAMPLES {
+            let cu = make_cids(200 + 2 * k);
+            let cl = make_cids(200 + 2 * k + 1);
+            let (st_u, st_l) = if (k & 1) == 0 {
+                let u = invoke_q8_bench_call(rpc, handle, 4, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 1, n_clusters, total_clusters, 0, 0, &x, &cu, &mut y_udma)?;
+                let l = invoke_q8_bench_call(rpc, handle, 3, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 0, n_clusters, total_clusters, 0, 0, &x, &cl, &mut y_l2)?;
+                (u, l)
+            } else {
+                let l = invoke_q8_bench_call(rpc, handle, 3, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 0, n_clusters, total_clusters, 0, 0, &x, &cl, &mut y_l2)?;
+                let u = invoke_q8_bench_call(rpc, handle, 4, rows_per_cl, cols, emb.va_u32(), sc_off, stride, 1, 1, 1, n_clusters, total_clusters, 0, 0, &x, &cu, &mut y_udma)?;
+                (u, l)
+            };
+            canary_bad += st_u[4] + st_l[4];
+            uflags |= (st_u[3] >> 32) as u32;
+            udma_ms_samples.push(st_u[1] as f64 / UTIMER_HZ * 1e3);
+            l2_ms_samples.push(st_l[1] as f64 / UTIMER_HZ * 1e3);
+        }
+
+        let u_med = median_f64(&mut udma_ms_samples);
+        let l_med = median_f64(&mut l2_ms_samples);
+        let u_gbps = (active_wbytes as f64) / (u_med * 1e-3) / 1e9;
+        let l_gbps = (active_wbytes as f64) / (l_med * 1e-3) / 1e9;
+        println!(
+            "  {:<14} [32x128x256] {:6.1}KB tbl={:4.0}MB | UDMA={:6.4}ms ({:5.2} GB/s) | l2={:6.4}ms ({:5.2} GB/s) | diff={}/{} can={} ufl=0x{:x}",
+            "g4_clust_head",
+            active_wbytes as f64 / 1024.0,
+            stride as f64 / (1024.0 * 1024.0),
+            u_med,
+            u_gbps,
+            l_med,
+            l_gbps,
+            diff_udma,
+            diff_l2,
+            canary_bad,
+            uflags
+        );
+        if diff_udma != 0 || diff_l2 != 0 || canary_bad != 0 || (uflags & 0x7) != 0 || (uflags & 0x8) == 0 {
+            println!("    FAIL on g4_clust_head!");
+            any_fail = true;
+        }
+        (u_med, l_med)
+    };
+
+    // Part 2c: Activation quantization overhead probe (quant_each=1 vs quant_each=0 on [2048, 256] and [2048, 2048])
+    println!("\n--- Part 2c: Activation Q8 Quantization Overhead Probe (quant_each=1 - quant_each=0) ---");
+    for &(label, rows, cols) in &[("quant_256", 2048usize, 256usize), ("quant_2048", 2048usize, 2048usize)] {
+        let (sc_off, _t, stride, _) = q8_g32_layout(rows, cols);
+        let num_pool = ((MIN_POOL_BYTES + stride - 1) / stride).max(4);
+        let mut pool = MappedRpcBuf::alloc(rpc, handle, num_pool * stride)?;
+        fill_q8_matrix_blob(&mut pool.as_mut_slice()[0..stride], rows, cols, 0xD400, &scale_lut, false);
+        pool.sync_to_dsp(handle)?;
+        let x: Vec<f32> = (0..cols).map(|i| (i as f32 * 0.11).sin() * 0.7).collect();
+        let mut y = vec![0.0f32; rows];
+        let mut q0_ms = Vec::with_capacity(SAMPLES);
+        let mut q1_ms = Vec::with_capacity(SAMPLES);
+        for k in 0..SAMPLES {
+            let s0 = (2 * k) % num_pool;
+            let s1 = (2 * k + 1) % num_pool;
+            let st0 = invoke_q8_bench_call(rpc, handle, 1, rows, cols, pool.va_u32(), sc_off, stride, num_pool, 1, 1, 0, 0, s0, 0, &x, &[], &mut y)?;
+            let st1 = invoke_q8_bench_call(rpc, handle, 1, rows, cols, pool.va_u32(), sc_off, stride, num_pool, 1, 1, 0, 0, s1, 1, &x, &[], &mut y)?;
+            q0_ms.push(st0[1] as f64 / UTIMER_HZ * 1e3);
+            q1_ms.push(st1[1] as f64 / UTIMER_HZ * 1e3);
+        }
+        let m0 = median_f64(&mut q0_ms);
+        let m1 = median_f64(&mut q1_ms);
+        println!("  {:<14} [{:4}x{:<4}] q0={:.4}ms q1={:.4}ms -> quant_delta={:+.4}ms ({:+.1} us)", label, rows, cols, m0, m1, m1 - m0, (m1 - m0) * 1e3);
+    }
+
+    // Part 3: Summed 3-token draft matrix time estimates for all 3 real drafters
+    println!("\n--- Part 3: Summed 3-Token Draft Matrix Estimates (from measured medians) ---");
+    let get = |r: usize, c: usize| -> (f64, f64, f64) {
+        let v = &res_map[&(r, c)];
+        (v.udma_ms, v.l2_ms, v.udma_ms.min(v.l2_ms))
+    };
+
+    // Gemma 4 E2B (per token: pre[256x3072], 3x q[1024x256], 3x o[256x1024], 1x q[2048x256],
+    // 1x o[256x2048], 8x gu[2048x256], 4x down[256x2048], centroids[2048x256], head[32x128x256];
+    // post_proj[1536x256] runs on steps 0..K-2 => 2x for K=3, 3x if full)
+    let sum_g4 = |name: &str, pre_cols: usize, post_rows: usize| {
+        let (pre_u, pre_l, pre_b) = get(256, pre_cols);
+        let (qs_u, qs_l, qs_b) = get(1024, 256);
+        let (os_u, os_l, os_b) = get(256, 1024);
+        let (qf_u, qf_l, qf_b) = get(2048, 256);
+        let (of_u, of_l, of_b) = get(256, 2048);
+        let (post_u, post_l, post_b) = get(post_rows, 256);
+        let (h4k_u, h4k_l, h4k_b) = get(4096, 256);
+        let cl_b = cl_udma_med.min(cl_l2_med);
+
+        // Per token without post_proj:
+        // 1*pre + 3*q_slid + 3*o_slid + 10*(2048x256: 1 q_full + 8 gate/up + 1 centroids) + 5*(256x2048: 1 o_full + 4 down) + head
+        let tok_u = pre_u + 3.0 * qs_u + 3.0 * os_u + 10.0 * qf_u + 5.0 * of_u + cl_udma_med;
+        let tok_l = pre_l + 3.0 * qs_l + 3.0 * os_l + 10.0 * qf_l + 5.0 * of_l + cl_l2_med;
+        let tok_b = pre_b + 3.0 * qs_b + 3.0 * os_b + 10.0 * qf_b + 5.0 * of_b + cl_b;
+
+        let k3_exact_u = 3.0 * tok_u + 2.0 * post_u;
+        let k3_exact_l = 3.0 * tok_l + 2.0 * post_l;
+        let k3_exact_b = 3.0 * tok_b + 2.0 * post_b;
+
+        let k3_full_u = 3.0 * (tok_u + post_u);
+        let k3_full_l = 3.0 * (tok_l + post_l);
+        let k3_full_b = 3.0 * (tok_b + post_b);
+
+        let k3_contig_u = k3_exact_u + 3.0 * (h4k_u - cl_udma_med);
+        let k3_contig_l = k3_exact_l + 3.0 * (h4k_l - cl_l2_med);
+        let k3_contig_b = k3_exact_b + 3.0 * (h4k_b - cl_b);
+
+        println!(
+            "  {name:<16} 3-tok (2x post, clustered head): UDMA={k3_exact_u:.3}ms | l2={k3_exact_l:.3}ms | best={k3_exact_b:.3}ms"
+        );
+        println!(
+            "  {name:<16} 3-tok (3x post, clustered head): UDMA={k3_full_u:.3}ms | l2={k3_full_l:.3}ms | best={k3_full_b:.3}ms"
+        );
+        println!(
+            "  {name:<16} 3-tok (2x post, contig 4096 head): UDMA={k3_contig_u:.3}ms | l2={k3_contig_l:.3}ms | best={k3_contig_b:.3}ms"
+        );
+    };
+    sum_g4("Gemma4-E2B", 3072, 1536);
+    sum_g4("Gemma4-E4B", 5120, 2560);
+
+    // Qwen3.5-2B Q8_G32 trunk (1L): fc[2048x4096] + q[4096x2048] + 2*kv[512x2048] + o[2048x2048] + 2*gu[6144x2048] + down[2048x6144]
+    {
+        let (fc_u, fc_l, fc_b) = get(2048, 4096);
+        let (q_u, q_l, q_b) = get(4096, 2048);
+        let (kv_u, kv_l, kv_b) = get(512, 2048);
+        let (o_u, o_l, o_b) = get(2048, 2048);
+        let (gu_u, gu_l, gu_b) = get(6144, 2048);
+        let (dn_u, dn_l, dn_b) = get(2048, 6144);
+        let tok_u = fc_u + q_u + 2.0 * kv_u + o_u + 2.0 * gu_u + dn_u;
+        let tok_l = fc_l + q_l + 2.0 * kv_l + o_l + 2.0 * gu_l + dn_l;
+        let tok_b = fc_b + q_b + 2.0 * kv_b + o_b + 2.0 * gu_b + dn_b;
+        let cmt_u = fc_u + 2.0 * kv_u;
+        let cmt_l = fc_l + 2.0 * kv_l;
+        let cmt_b = fc_b + 2.0 * kv_b;
+        println!(
+            "  {:<16} 3-tok Q8 trunk (excl Q4 64K head): UDMA={:.3}ms | l2={:.3}ms | best={:.3}ms (1-tok={:.3}ms, 1-pair commit fc+kv={:.3}/{:.3}/{:.3}ms)",
+            "Qwen3.5-2B",
+            3.0 * tok_u,
+            3.0 * tok_l,
+            3.0 * tok_b,
+            tok_b,
+            cmt_u,
+            cmt_l,
+            cmt_b
+        );
+    }
+
+    if any_fail {
+        return Err("Q8_G32 gate verification FAILED".into());
+    }
+    println!("\nALL Q8_G32 gate checks passed (0 diff_bits, 0 canary errors, UDMA clean).");
     Ok(())
 }
 
@@ -2442,6 +4078,69 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .is_some();
     if bench_q4short {
         let res = run_q4_short_bench_suite(&rpc, handle);
+        rpc.close(handle);
+        return res;
+    }
+    let shape_filter_owned: Option<String> = args_cli
+        .iter()
+        .find_map(|a| a.strip_prefix("--shape=").map(|s| s.to_string()));
+    let shape_filter = shape_filter_owned.as_deref();
+    let bench_l2fetch = args_cli.iter().any(|a| a == "--l2fetch");
+    let bench_q4stripe = args_cli.iter().any(|a| a == "--q4stripe")
+        || std::env::var("AEGON_BENCH_Q4STRIPE")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    if bench_q4stripe {
+        let res = run_q4_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q4wide") {
+        let res = run_q4_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q3stripe = args_cli.iter().any(|a| a == "--q3stripe");
+    if bench_q3stripe {
+        let res = run_q3_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q3wide") {
+        let res = run_q3_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q3glu = args_cli.iter().any(|a| a == "--q3glu");
+    if bench_q3glu {
+        let res = run_glu_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q4glu = args_cli.iter().any(|a| a == "--q4glu");
+    if bench_q4glu {
+        let res = run_glu_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q4prefill") {
+        let res = run_prefill_stripe_bench_suite(&rpc, handle, false, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    if args_cli.iter().any(|a| a == "--q3prefill") {
+        let res = run_prefill_stripe_bench_suite(&rpc, handle, true, shape_filter, bench_l2fetch);
+        rpc.close(handle);
+        return res;
+    }
+    let bench_q8gate = args_cli.iter().any(|a| a == "--q8-gate")
+        || std::env::var("AEGON_BENCH_Q8_GATE")
+            .ok()
+            .filter(|v| !v.is_empty() && v != "0")
+            .is_some();
+    if bench_q8gate {
+        let res = run_q8_gate_bench_suite(&rpc, handle);
         rpc.close(handle);
         return res;
     }

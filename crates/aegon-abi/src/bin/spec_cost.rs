@@ -4,7 +4,8 @@
 //! them all, checking every verified row still predicts the recorded token.
 //!
 //! Usage: spec_cost <model> <vulkan|hexagon> [dsp_dir] [tokens] [prompt]
-//! Environment: optional SPEC_ARGMAX=1 to also benchmark GPU argmax API on Vulkan dense sessions.
+//! Environment: SPEC_ARGMAX=1 also benchmarks the greedy (argmax) API on dense sessions; SPEC_ARGMAX=2 adds a fresh
+//! session that runs the greedy path first and the full-score path second.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -118,13 +119,19 @@ macro_rules! measure_argmax {
             if b == 1 {
                 let next = s.forward_token_argmax(toks[at])?;
                 ms[1].push(t.elapsed().as_secs_f64() * 1e3);
-                bad += usize::from(next != toks[at + 1]);
+                if next != toks[at + 1] {
+                    bad += 1;
+                    println!("[argmax] B=1 step {at}: got {next}, plain decode gave {}", toks[at + 1]);
+                }
             } else {
                 s.forward_verify_argmax(&toks[at..at + b], &mut out)?;
                 s.commit_verify(b, b)?;
                 ms[b].push(t.elapsed().as_secs_f64() * 1e3);
                 for j in 0..b {
-                    bad += usize::from(out[j] != toks[at + j + 1]);
+                    if out[j] != toks[at + j + 1] {
+                        bad += 1;
+                        println!("[argmax] B={b} step {at}+{j}: got {}, plain decode gave {}", out[j], toks[at + j + 1]);
+                    }
                 }
             }
             at += b;
@@ -140,6 +147,7 @@ macro_rules! measure_argmax {
             let m = summary(&mut ms[b]);
             println!("[argmax] B={b}     median {:7.1} ms  p10 {:7.1} ms  = {:.2}x plain  ({count} steps)", m.0, m.1, m.0 / p.0);
         }
+        println!("[argmax] text: {}", s.model.tokenizer.decode(&toks).replace('\n', " "));
         println!("[argmax] differences vs plain decode: {bad} of {at}");
     }};
 }
@@ -165,7 +173,9 @@ fn run() -> Result<(), String> {
         format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
     };
     println!("== {} {}", a[1], a[2]);
-    let bench_argmax = std::env::var("SPEC_ARGMAX").ok().as_deref() == Some("1");
+    // SPEC_ARGMAX=2 also runs the greedy path first on a fresh session, then the full-score path on it.
+    let bench_argmax_first = std::env::var("SPEC_ARGMAX").ok().as_deref() == Some("2");
+    let bench_argmax = bench_argmax_first || std::env::var("SPEC_ARGMAX").ok().as_deref() == Some("1");
     macro_rules! go {
         ($m:expr, $s:ident $(, $thr:expr)?) => {{
             let m = Arc::new($m);
@@ -184,12 +194,19 @@ fn run() -> Result<(), String> {
                 s.reset();
                 measure_argmax!(s, ids, n);
             }
+            if bench_argmax_first {
+                let m2 = Arc::clone(&s.model);
+                let mut s = $s::new(m2, MAX_CTX $(, $thr)?)?;
+                measure_argmax!(s, ids, n);
+                s.reset();
+                measure!(s, ids, n);
+            }
         }};
     }
     match (w.arch(), hex) {
-        (ModelArch::Gemma4, true) => go!(Gemma4HexagonModel::load(w, dsp, MAX_CTX)?, Gemma4HexagonSession, 4),
+        (ModelArch::Gemma4, true) => go_vk_dense!(Gemma4HexagonModel::load(w, dsp, MAX_CTX)?, Gemma4HexagonSession, 4),
         (ModelArch::Gemma4, false) => go_vk_dense!(Gemma4VulkanModel::load(w, MAX_CTX)?, Gemma4VulkanSession, 4),
-        (ModelArch::Qwen35, true) => go!(Qwen35HexagonModel::load(w, dsp, MAX_CTX)?, Qwen35HexagonSession, 4),
+        (ModelArch::Qwen35, true) => go_vk_dense!(Qwen35HexagonModel::load(w, dsp, MAX_CTX)?, Qwen35HexagonSession, 4),
         (ModelArch::Qwen35, false) => go_vk_dense!(Qwen35VulkanModel::load(w, MAX_CTX)?, Qwen35VulkanSession),
         (ModelArch::Qwen4Moe, true) => go!(Qwen4MoeHexagonModel::load(w, dsp, MAX_CTX)?, Qwen4MoeHexagonSession, 4),
         (ModelArch::Qwen4Moe, false) => go!(Qwen4MoeVulkanModel::load(w, MAX_CTX)?, Qwen4MoeVulkanSession, 4),
