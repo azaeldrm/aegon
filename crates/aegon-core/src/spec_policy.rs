@@ -21,16 +21,29 @@ pub struct DraftPlan {
     pub is_probe: bool,
 }
 
+/// How drafting latency scales with the number of drafted tokens `k`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftCostModel {
+    /// Autoregressive drafter (Qwen3.5 MTP / Gemma 4 Assistant): drafting `k` tokens costs
+    /// `k * t_draft_ms`.
+    PerToken,
+    /// Parallel block drafter (DSpark): drafting any `k >= 1` tokens pays one fixed block pass
+    /// of `t_draft_ms` (`0.0` when `k == 0`).
+    FixedPass,
+}
+
 /// Pure, deterministic adaptive speculative-length policy.
 #[derive(Debug, Clone)]
 pub struct AdaptiveSpecPolicy {
     /// Configured upper bound on drafted tokens (`<= MAX_DRAFT_K`, defaults to `DEFAULT_MAX_DRAFT_K`).
     max_k: usize,
+    /// Draft latency cost model (`PerToken` by default, `FixedPass` for parallel DSpark drafters).
+    cost_model: DraftCostModel,
     /// EWMA latency in ms for target batch sizes `B = 1..=8` (`index = B - 1 = K`).
     t_ms: [f64; MAX_DRAFT_K + 1],
     /// Number of timing observations recorded for each `B = 1..=8`.
     t_count: [u32; MAX_DRAFT_K + 1],
-    /// EWMA per-token drafting latency in ms.
+    /// EWMA drafting latency in ms (per token for `PerToken`, per block pass for `FixedPass`).
     t_draft_ms: f64,
     /// Number of draft timing observations.
     t_draft_count: u32,
@@ -95,8 +108,14 @@ impl AdaptiveSpecPolicy {
 
     /// Construct a policy allowing up to `max_k` drafted tokens (clamped to `0..=MAX_DRAFT_K`).
     pub fn with_max_k(max_k: usize) -> Self {
+        Self::with_max_k_and_cost_model(max_k, DraftCostModel::PerToken)
+    }
+
+    /// Construct a policy with an explicit `max_k` and [`DraftCostModel`].
+    pub fn with_max_k_and_cost_model(max_k: usize, cost_model: DraftCostModel) -> Self {
         Self {
             max_k: max_k.min(MAX_DRAFT_K),
+            cost_model,
             t_ms: [0.0; MAX_DRAFT_K + 1],
             t_count: [0; MAX_DRAFT_K + 1],
             t_draft_ms: 0.0,
@@ -120,8 +139,31 @@ impl AdaptiveSpecPolicy {
         self.max_k
     }
 
+    /// Configured draft cost model.
+    #[inline]
+    pub fn cost_model(&self) -> DraftCostModel {
+        self.cost_model
+    }
+
+    /// Update `max_k` and `cost_model` and reset all learned timing/acceptance state.
+    pub fn reconfigure(&mut self, max_k: usize, cost_model: DraftCostModel) {
+        *self = Self::with_max_k_and_cost_model(max_k, cost_model);
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::with_max_k(self.max_k);
+        *self = Self::with_max_k_and_cost_model(self.max_k, self.cost_model);
+    }
+
+    #[inline]
+    fn draft_cost_ms(&self, k: usize) -> f64 {
+        if k == 0 {
+            0.0
+        } else {
+            match self.cost_model {
+                DraftCostModel::PerToken => (k as f64) * self.t_draft_ms,
+                DraftCostModel::FixedPass => self.t_draft_ms,
+            }
+        }
     }
 
     /// Start an unrelated conversation on the same model and device.
@@ -177,7 +219,7 @@ impl AdaptiveSpecPolicy {
         for &pj in &p[..k] {
             e_tok += pj;
         }
-        let cost = t_target + (k as f64) * self.t_draft_ms;
+        let cost = t_target + self.draft_cost_ms(k);
         e_tok / cost.max(1e-4)
     }
 
@@ -201,7 +243,7 @@ impl AdaptiveSpecPolicy {
             e_best += pj;
         }
         let dp = p_k * self.q_acc[pos];
-        let c_opt = self.t_ms[best_k] + ((best_k + 1) as f64) * self.t_draft_ms;
+        let c_opt = self.t_ms[best_k] + self.draft_cost_ms(best_k + 1);
         let opt_rate = (e_best + dp) / c_opt.max(1e-4);
         opt_rate > best_rate * Self::GAIN_MARGIN
     }
@@ -217,15 +259,19 @@ impl AdaptiveSpecPolicy {
         //    hard-coded timings and can discover concave verify cost curves.
         //    Lengths above 3 pay no fixed warmup; they are probed lazily from Step 4 only when
         //    their predecessor is best and its accepted share makes extending plausibly worthwhile.
-        //    Skip warming up K >= 2 when per-token draft time alone already exceeds plain decode
-        //    time, because (1+k)/(t_plain + k*t_draft) <= 1/t_plain for every k >= 1.
+        //    Skip warming up K >= 2 when draft time alone makes every k >= 1 mathematically
+        //    unable to beat plain decode.
         let warmup_cap = cap.min(DEFAULT_MAX_DRAFT_K);
         for k in 0..=warmup_cap {
             if self.t_count[k] == 0 {
+                let draft_too_slow = match self.cost_model {
+                    DraftCostModel::PerToken => self.t_draft_ms >= self.t_ms[0],
+                    DraftCostModel::FixedPass => self.t_draft_ms >= (cap as f64) * self.t_ms[0],
+                };
                 if k >= 2
                     && self.t_count[0] > 0
                     && self.t_draft_count >= Self::DRAFT_WARM_SAMPLES
-                    && self.t_draft_ms >= self.t_ms[0]
+                    && draft_too_slow
                 {
                     break;
                 }
@@ -247,7 +293,7 @@ impl AdaptiveSpecPolicy {
             }
             let rk = self.expected_rate(k);
             let max_rk = ((1 + k) as f64)
-                / (self.t_ms[k] + (k as f64) * self.t_draft_ms).max(1e-4);
+                / (self.t_ms[k] + self.draft_cost_ms(k)).max(1e-4);
             if max_rk > best_max_possible {
                 best_max_possible = max_rk;
             }
@@ -453,8 +499,11 @@ impl AdaptiveSpecPolicy {
     ) {
         self.step_count += 1;
         if drafted_for_timing > 0 && draft_ms >= 0.0 {
-            let per_tok = draft_ms / (drafted_for_timing as f64);
-            self.update_draft_time(per_tok);
+            let sample = match self.cost_model {
+                DraftCostModel::PerToken => draft_ms / (drafted_for_timing as f64),
+                DraftCostModel::FixedPass => draft_ms,
+            };
+            self.update_draft_time(sample);
         }
         let k = verified_k.clamp(1, MAX_DRAFT_K);
         self.update_target_time(k, verify_ms);
@@ -485,7 +534,11 @@ impl AdaptiveSpecPolicy {
     pub fn record_draft_then_plain(&mut self, drafted_for_timing: usize, draft_ms: f64, plain_ms: f64) {
         self.step_count += 1;
         if drafted_for_timing > 0 && draft_ms >= 0.0 {
-            self.update_draft_time(draft_ms / (drafted_for_timing as f64));
+            let sample = match self.cost_model {
+                DraftCostModel::PerToken => draft_ms / (drafted_for_timing as f64),
+                DraftCostModel::FixedPass => draft_ms,
+            };
+            self.update_draft_time(sample);
         }
         self.update_target_time(0, plain_ms);
     }
@@ -1125,5 +1178,90 @@ mod tests {
         assert!(ks[15..].iter().filter(|&&k| k == 3).count() >= 20, "{ks:?}");
         for _ in 0..20 { p.record_verify_time_only(3, 172.0); }
         assert!(p.target_ms(3) > 160.0, "lasting slowdown ignored: {}", p.target_ms(3));
+    }
+
+    #[test]
+    fn fixed_pass_cost_model_reaches_high_k_and_falls_back_when_unprofitable() {
+        // Case A: Fixed draft pass costs 12 ms (> plain 10 ms!) which would make PerToken settle
+        // to K=0, but with FixedPass + flat verify curve + high acceptance, K=5..7 wins easily!
+        let flat = [10.0, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0];
+        let fixed_draft_ms = 12.0;
+        let q_high = [0.90; 7];
+        let mut pol = AdaptiveSpecPolicy::with_max_k_and_cost_model(7, DraftCostModel::FixedPass);
+        let mut rng = Rng::new(12345);
+        let mut steady_counts = [0usize; 8];
+        for step in 0..300 {
+            let plan = pol.choose_draft_k(7);
+            if plan.k == 0 {
+                pol.record_plain(flat[0]);
+                if step >= 150 {
+                    steady_counts[0] += 1;
+                }
+                continue;
+            }
+            let mut acc = 0usize;
+            let mut confs = Vec::with_capacity(plan.k);
+            let mut ok = true;
+            for j in 0..plan.k {
+                let pass = rng.next_f64() < q_high[j];
+                confs.push(if pass { 0.92 } else { 0.20 });
+                if ok && pass {
+                    acc += 1;
+                } else {
+                    ok = false;
+                }
+            }
+            let vk = pol.select_verify_k(plan, &confs);
+            if vk == 0 {
+                pol.record_draft_then_plain(plan.k, fixed_draft_ms, flat[0]);
+                if step >= 150 {
+                    steady_counts[0] += 1;
+                }
+            } else {
+                let a = acc.min(vk);
+                pol.record_mtp_verify(plan.k, fixed_draft_ms, vk, flat[vk], a, &confs[..vk], false);
+                if step >= 150 {
+                    steady_counts[vk] += 1;
+                }
+            }
+        }
+        let steady_ge5: usize = steady_counts[5..].iter().sum();
+        assert!(
+            steady_ge5 >= 100,
+            "FixedPass should climb to K>=5 even with fixed_draft_ms > t_plain; steady={steady_counts:?}"
+        );
+
+        // Case B: Fixed draft pass too expensive for observed acceptance -> settles to K=0 plain.
+        let mut pol_bad =
+            AdaptiveSpecPolicy::with_max_k_and_cost_model(7, DraftCostModel::FixedPass);
+        let mut rng_b = Rng::new(67890);
+        let mut plain_steady = 0usize;
+        for step in 0..300 {
+            let plan = pol_bad.choose_draft_k(7);
+            if plan.k == 0 {
+                pol_bad.record_plain(10.0);
+                if step >= 100 {
+                    plain_steady += 1;
+                }
+                continue;
+            }
+            let mut acc = 0usize;
+            let mut confs = Vec::with_capacity(plan.k);
+            let mut ok = true;
+            for _ in 0..plan.k {
+                let pass = rng_b.next_f64() < 0.25;
+                confs.push(0.25);
+                if ok && pass {
+                    acc += 1;
+                } else {
+                    ok = false;
+                }
+            }
+            pol_bad.record_mtp_verify(plan.k, 35.0, plan.k, 14.0, acc, &confs, false);
+        }
+        assert!(
+            plain_steady >= 190,
+            "Unprofitable FixedPass must settle to plain decoding (got {plain_steady}/200 plain steps)"
+        );
     }
 }

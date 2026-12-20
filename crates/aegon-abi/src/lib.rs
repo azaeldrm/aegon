@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config};
+use aegon_core::dspark::{AuxHiddenSink, DSparkConfig};
 use aegon_core::mtp::{
     MtpDrafter, MtpKvSlots, MtpQuantFormat, NgramDrafter, verify_draft_ids_eos,
     verify_draft_with_sampler_eos,
@@ -30,12 +31,13 @@ use aegon_core::mtp::{
 use aegon_core::pack::{PackError, PackOptions, PackProfile, PackProgress, pack_file_with_vision};
 use aegon_core::quant::f16_to_f32;
 use aegon_core::sampler::Sampler;
-use aegon_core::spec_policy::{AdaptiveSpecPolicy, DraftPlan};
+use aegon_core::spec_policy::{AdaptiveSpecPolicy, DraftCostModel, DraftPlan, MAX_DRAFT_K};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillSpan, spans_len};
 use aegon_core::vision_image::RgbImage;
 use aegon_core::vision_model::VisionWeights;
 use aegon_core::weights::WeightSource;
+use aegon_cpu::dspark::{DSparkCpuDrafter, DSparkQuantFormat, DSparkTargetHead};
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
 use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4EmbedSource, Gemma4MtpConfig};
 use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35MtpConfig};
@@ -425,6 +427,29 @@ impl HybridBackendSession for Qwen35CpuSession {
     fn prefill_hidden(&self) -> (usize, &[f32]) {
         Qwen35CpuSession::prefill_hidden(self)
     }
+    fn supports_aux_hidden(&self) -> bool {
+        Qwen35CpuSession::supports_aux_hidden(self)
+    }
+    fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        Qwen35CpuSession::set_aux_hidden_layers(self, layers)
+    }
+    fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        Qwen35CpuSession::verify_aux_hidden(self, row)
+    }
+    fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        Qwen35CpuSession::prefill_tokens_with_aux(self, tokens, aux_sink)
+    }
+    fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        Qwen35CpuSession::prefill_spans_with_aux(self, spans, aux_sink)
+    }
 }
 
 impl HybridBackendSession for Qwen4MoeVulkanSession {
@@ -545,6 +570,7 @@ enum MtpSessionDrafter {
     Qwen35(Box<FastQwen35MtpDrafter>),
     Qwen35Gpu(Box<Qwen35MtpVulkanDrafter>),
     Qwen35Npu(Box<Qwen35MtpDspDrafter>),
+    DSpark(Box<DSparkCpuDrafter>),
 }
 
 impl MtpSessionDrafter {
@@ -556,6 +582,7 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Qwen35(d) => d.reset(),
             MtpSessionDrafter::Qwen35Gpu(d) => d.reset(),
             MtpSessionDrafter::Qwen35Npu(d) => d.reset(),
+            MtpSessionDrafter::DSpark(d) => d.reset(),
         }
     }
     fn draft_with_session(
@@ -621,6 +648,9 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Qwen35Npu(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
             }
+            MtpSessionDrafter::DSpark(d) => {
+                d.draft(last_token, k_max, out_tokens, out_confidence)
+            }
         }
     }
     fn is_qwen35(&self) -> bool {
@@ -630,6 +660,9 @@ impl MtpSessionDrafter {
                 | MtpSessionDrafter::Qwen35Gpu(_)
                 | MtpSessionDrafter::Qwen35Npu(_)
         )
+    }
+    fn is_dspark(&self) -> bool {
+        matches!(self, MtpSessionDrafter::DSpark(_))
     }
 }
 
@@ -840,8 +873,11 @@ impl SessionInner {
                 if r >= 1 && s.can_speculative_verify(1 + r) { r } else { 0 }
             }
             SessionInner::Qwen35Cpu(s) => {
-                let r = s.max_ctx.saturating_sub(s.pos + 1).min(3);
-                if r >= 1 && s.can_speculative_verify(1 + r) { r } else { 0 }
+                let mut r = s.max_ctx.saturating_sub(s.pos + 1).min(max_k);
+                while r >= 1 && !s.can_speculative_verify(1 + r) {
+                    r -= 1;
+                }
+                r
             }
             SessionInner::Qwen35Vulkan(vs) => {
                 let mut r = vs.max_ctx.saturating_sub(vs.pos + 1).min(max_k);
@@ -875,8 +911,8 @@ impl SessionInner {
             }
             SessionInner::Gemma4Hybrid(hs) => hs.speculative_room(),
             SessionInner::Gemma4HybridVk(hs) => hs.speculative_room(),
-            SessionInner::Qwen35Hybrid(hs) => hs.speculative_room(),
-            SessionInner::Qwen35HybridVk(hs) => hs.speculative_room(),
+            SessionInner::Qwen35Hybrid(hs) => hs.speculative_room_up_to(max_k),
+            SessionInner::Qwen35HybridVk(hs) => hs.speculative_room_up_to(max_k),
             SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room(),
             SessionInner::Qwen4MoeCpu(_) => 0,
         }
@@ -954,6 +990,89 @@ impl SessionInner {
             SessionInner::Qwen35Hybrid(s) => s.prefill_hidden(),
             SessionInner::Qwen35HybridVk(s) => s.prefill_hidden(),
             _ => (0, &[]),
+        }
+    }
+    fn can_speculative_verify(&self, batch_len: usize) -> bool {
+        match self {
+            SessionInner::Gemma4Cpu(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Qwen35Cpu(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Qwen35Vulkan(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Gemma4Vulkan(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Qwen35Hexagon(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Qwen4MoeHexagon(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Qwen4MoeVulkan(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Gemma4Hexagon(s) => s.can_speculative_verify(batch_len),
+            SessionInner::Gemma4Hybrid(hs) => hs.decode().can_speculative_verify(batch_len),
+            SessionInner::Gemma4HybridVk(hs) => hs.decode().can_speculative_verify(batch_len),
+            SessionInner::Qwen35Hybrid(hs) => hs.decode().can_speculative_verify(batch_len),
+            SessionInner::Qwen35HybridVk(hs) => hs.decode().can_speculative_verify(batch_len),
+            SessionInner::Qwen4MoeHybrid(_) | SessionInner::Qwen4MoeCpu(_) => false,
+        }
+    }
+    fn supports_aux_hidden(&self) -> bool {
+        match self {
+            SessionInner::Qwen35Cpu(s) => s.supports_aux_hidden(),
+            SessionInner::Qwen35Hybrid(s) => s.supports_aux_hidden(),
+            SessionInner::Qwen35HybridVk(s) => s.supports_aux_hidden(),
+            _ => false,
+        }
+    }
+    fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        match self {
+            SessionInner::Qwen35Cpu(s) => s.set_aux_hidden_layers(layers),
+            SessionInner::Qwen35Hybrid(s) => s.set_aux_hidden_layers(layers),
+            SessionInner::Qwen35HybridVk(s) => s.set_aux_hidden_layers(layers),
+            _ => {
+                if layers.is_empty() {
+                    Ok(())
+                } else {
+                    Err("aux hidden tap not supported on this backend".into())
+                }
+            }
+        }
+    }
+    fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        match self {
+            SessionInner::Qwen35Cpu(s) => s.verify_aux_hidden(row),
+            SessionInner::Qwen35Hybrid(s) => s.verify_aux_hidden(row),
+            SessionInner::Qwen35HybridVk(s) => s.verify_aux_hidden(row),
+            _ => &[],
+        }
+    }
+    fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        match self {
+            SessionInner::Qwen35Cpu(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            SessionInner::Qwen35Hybrid(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            SessionInner::Qwen35HybridVk(s) => s.prefill_tokens_with_aux(tokens, aux_sink),
+            _ => {
+                if aux_sink.is_some() {
+                    Err("aux hidden prefill tap not supported on this backend".into())
+                } else {
+                    self.prefill_tokens(tokens)
+                }
+            }
+        }
+    }
+    fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        match self {
+            SessionInner::Qwen35Cpu(s) => s.prefill_spans_with_aux(spans, aux_sink),
+            SessionInner::Qwen35Hybrid(s) => s.prefill_spans_with_aux(spans, aux_sink),
+            SessionInner::Qwen35HybridVk(s) => s.prefill_spans_with_aux(spans, aux_sink),
+            _ => {
+                if aux_sink.is_some() {
+                    Err("aux hidden prefill tap not supported on this backend".into())
+                } else {
+                    self.prefill_spans(spans)
+                }
+            }
         }
     }
     fn read_mtp_kv(&mut self, from: usize, to: usize, out: &mut MtpKvSlots) -> Result<(), String> {
@@ -1600,6 +1719,11 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
     if draft_model_dir.is_null() {
         s.mtp_drafter = None;
         s.inner.set_prefill_hidden_window(0);
+        let _ = s.inner.set_aux_hidden_layers(&[]);
+        let base_k = session_spec_max_k(&s.inner);
+        s.spec_max_k = base_k;
+        s.drafter = NgramDrafter::new(base_k);
+        s.spec_policy.reconfigure(base_k, DraftCostModel::PerToken);
         s.last_hidden.clear();
         s.qwen_pending_tokens.clear();
         s.qwen_pending_hiddens.clear();
@@ -1610,6 +1734,11 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
     if dir_str.is_empty() {
         s.mtp_drafter = None;
         s.inner.set_prefill_hidden_window(0);
+        let _ = s.inner.set_aux_hidden_layers(&[]);
+        let base_k = session_spec_max_k(&s.inner);
+        s.spec_max_k = base_k;
+        s.drafter = NgramDrafter::new(base_k);
+        s.spec_policy.reconfigure(base_k, DraftCostModel::PerToken);
         s.last_hidden.clear();
         s.qwen_pending_tokens.clear();
         s.qwen_pending_hiddens.clear();
@@ -1764,6 +1893,79 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
         }
 
         if let Some(target_cfg) = s.inner.qwen35_cfg().cloned() {
+            if DSparkConfig::is_dspark_dir(dir) {
+                let st_path = dir.join("model.safetensors");
+                let dcfg = DSparkConfig::from_file(&cfg_path).map_err(|e| {
+                    (
+                        AegonStatus::ErrFormat,
+                        format!(
+                            "draft model '{}' is not a valid DSpark drafter: {e}",
+                            dir.display()
+                        ),
+                    )
+                })?;
+                dcfg.validate_against_target(&target_cfg)
+                    .map_err(|e| (AegonStatus::ErrFormat, e))?;
+                if !st_path.is_file() {
+                    return Err((
+                        AegonStatus::ErrIo,
+                        format!(
+                            "DSpark draft model '{}' is missing model.safetensors",
+                            dir.display()
+                        ),
+                    ));
+                }
+                if !s.speculative_enabled {
+                    s.mtp_drafter = None;
+                    s.inner.set_prefill_hidden_window(0);
+                    let _ = s.inner.set_aux_hidden_layers(&[]);
+                    return Ok(());
+                }
+                if !s.inner.supports_aux_hidden() {
+                    return Err((
+                        AegonStatus::ErrBackend,
+                        "DSpark draft model requires a target backend with aux-hidden tap support"
+                            .to_string(),
+                    ));
+                }
+
+                s.mtp_drafter = None;
+                let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
+                let target_head = DSparkTargetHead::from_weight_source(ws);
+                let fmt = DSparkQuantFormat::from_env_or(DSparkCpuDrafter::RECOMMENDED_QUANT);
+                let mut drafter = DSparkCpuDrafter::load(dir, target_head, fmt, max_ctx, mtp_threads)
+                    .map_err(|e| (AegonStatus::ErrFormat, e))?;
+
+                // Warm up one throwaway pass so weight paging happens up front, then reset.
+                let (mut warm_t, mut warm_c) = (Vec::new(), Vec::new());
+                let _ = drafter.draft(0, 1, &mut warm_t, &mut warm_c);
+                drafter.reset();
+
+                s.inner.set_prefill_hidden_window(0);
+                s.inner
+                    .set_aux_hidden_layers(&dcfg.target_layer_ids)
+                    .map_err(|e| (AegonStatus::ErrBackend, e))?;
+
+                // Allow k up to 7 (bounded by block_size and backend verify batch capacity).
+                let max_wanted = match std::env::var("AEGON_SPEC_MAX_K").ok() {
+                    Some(v) => parse_spec_max_k_str(Some(&v)),
+                    None => dcfg.block_size.min(MAX_DRAFT_K),
+                }
+                .min(dcfg.block_size)
+                .min(MAX_DRAFT_K);
+                let mut eff_max_k = max_wanted;
+                while eff_max_k > 1 && !s.inner.can_speculative_verify(1 + eff_max_k) {
+                    eff_max_k -= 1;
+                }
+                s.spec_max_k = eff_max_k;
+                s.drafter = NgramDrafter::new(eff_max_k);
+                s.spec_policy
+                    .reconfigure(eff_max_k, DraftCostModel::FixedPass);
+                s.mtp_drafter = Some(MtpSessionDrafter::DSpark(Box::new(drafter)));
+                return Ok(());
+            }
+
+            let _ = s.inner.set_aux_hidden_layers(&[]);
             let st_path = dir.join("mtp.safetensors");
             let dcfg = Qwen35MtpConfig::from_file(&cfg_path).map_err(|e| {
                 (
@@ -2034,10 +2236,22 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
     };
 
     let t0 = Instant::now();
-    let result = match spans {
-        [] => Ok(()),
-        [PrefillSpan::Tokens(tokens)] => s.inner.prefill_tokens(tokens),
-        _ => s.inner.prefill_spans(spans),
+    let result = if let Some(MtpSessionDrafter::DSpark(d)) = s.mtp_drafter.as_mut() {
+        let r = match spans {
+            [] => Ok(()),
+            [PrefillSpan::Tokens(tokens)] => s.inner.prefill_tokens_with_aux(tokens, Some(d.as_mut())),
+            _ => s.inner.prefill_spans_with_aux(spans, Some(d.as_mut())),
+        };
+        if r.is_err() {
+            d.rollback(prev_pos);
+        }
+        r
+    } else {
+        match spans {
+            [] => Ok(()),
+            [PrefillSpan::Tokens(tokens)] => s.inner.prefill_tokens(tokens),
+            _ => s.inner.prefill_spans(spans),
+        }
     };
     if let Err(e) = result {
         let is_context_full = e.contains("context full") || e.contains("context length exceeded");
@@ -2063,9 +2277,11 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
 
         if s.mtp_drafter.is_some() {
             let new_pos = s.inner.pos();
-            let vh0 = s.inner.verify_hidden(0);
-            s.last_hidden.clear();
-            s.last_hidden.extend_from_slice(vh0);
+            if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
+                let vh0 = s.inner.verify_hidden(0);
+                s.last_hidden.clear();
+                s.last_hidden.extend_from_slice(vh0);
+            }
 
             if prev_pos > 0 && !s.qwen_pending_tokens.is_empty() {
                 if let Err(e) = flush_qwen_pending(s) {
@@ -2111,6 +2327,16 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                     // NPU drafter reads target session's kv_dsp_va directly; no readback or mirror sync.
                     drafter.set_kv_len(new_pos);
                     Ok(())
+                }
+                MtpSessionDrafter::DSpark(drafter) => {
+                    if drafter.ctx_len() != new_pos {
+                        Err(format!(
+                            "DSpark prefill aux sync mismatch: drafter ctx_len={} != target pos={new_pos}",
+                            drafter.ctx_len()
+                        ))
+                    } else {
+                        Ok(())
+                    }
                 }
                 MtpSessionDrafter::Qwen35(_)
                 | MtpSessionDrafter::Qwen35Gpu(_)
@@ -2481,6 +2707,15 @@ fn decode_step_inner(
                     drafter.set_kv_len(pos_before + 1 + acc);
                     Ok(())
                 }
+                MtpSessionDrafter::DSpark(drafter) => {
+                    let keep = outcome.keep_tokens;
+                    s.mtp_commit_hiddens.clear();
+                    for j in 0..keep {
+                        s.mtp_commit_hiddens
+                            .extend_from_slice(s.inner.verify_aux_hidden(j));
+                    }
+                    drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
+                }
                 MtpSessionDrafter::Qwen35(_)
                 | MtpSessionDrafter::Qwen35Gpu(_)
                 | MtpSessionDrafter::Qwen35Npu(_) => {
@@ -2502,9 +2737,11 @@ fn decode_step_inner(
                 set_last_error(format!("MTP verify sync failed: {e}"));
                 return AegonStatus::ErrBackend;
             }
-            let vh_last = s.inner.verify_hidden(acc);
-            s.last_hidden.clear();
-            s.last_hidden.extend_from_slice(vh_last);
+            if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
+                let vh_last = s.inner.verify_hidden(acc);
+                s.last_hidden.clear();
+                s.last_hidden.extend_from_slice(vh_last);
+            }
             let sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
             s.spec_stats.draft_ms += sync_ms;
             s.decode_ms += sync_ms;
@@ -2602,6 +2839,10 @@ fn decode_step_inner(
                 drafter.set_kv_len(pos_before + 1);
                 Ok(())
             }
+            MtpSessionDrafter::DSpark(drafter) => {
+                let aux0 = s.inner.verify_aux_hidden(0);
+                drafter.ingest_aux_context(pos_before, 1, aux0)
+            }
             MtpSessionDrafter::Qwen35(_)
             | MtpSessionDrafter::Qwen35Gpu(_)
             | MtpSessionDrafter::Qwen35Npu(_) => {
@@ -2616,9 +2857,11 @@ fn decode_step_inner(
             set_last_error(format!("MTP plain sync failed: {e}"));
             return AegonStatus::ErrBackend;
         }
-        let vh0 = s.inner.verify_hidden(0);
-        s.last_hidden.clear();
-        s.last_hidden.extend_from_slice(vh0);
+        if !s.mtp_drafter.as_ref().unwrap().is_dspark() {
+            let vh0 = s.inner.verify_hidden(0);
+            s.last_hidden.clear();
+            s.last_hidden.extend_from_slice(vh0);
+        }
         let sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
         s.spec_stats.draft_ms += sync_ms;
         s.decode_ms += sync_ms;
@@ -3884,5 +4127,273 @@ mod tests {
         assert_eq!(parse_mtp_device_pref(Some("npu")), MtpDevicePref::Npu);
         assert_eq!(parse_mtp_device_pref(Some(" NPU ")), MtpDevicePref::Npu);
         assert_eq!(parse_mtp_device_pref(Some("bogus")), MtpDevicePref::Cpu);
+    }
+
+    #[test]
+    fn dspark_abi_spec_parity_followup_rollback_and_reset() {
+        use aegon_core::config::{ConvMixConfig, DenseLayerKind, Qwen35Config};
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+
+        let (hs, inter, nh, nkv, hd, vocab, conv_k) = (32, 64, 2, 1, 16, 32, 3);
+        let layer_kinds = vec![
+            DenseLayerKind::ShortConv,
+            DenseLayerKind::FullAttn,
+            DenseLayerKind::ShortConv,
+            DenseLayerKind::FullAttn,
+        ];
+        let target_cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: layer_kinds.len(),
+            num_attention_heads: nh,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            rotary_dim: hd,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_v_heads: 0,
+            ssm_num_k_heads: 0,
+            ssm_inner_size: 0,
+            eos_token_ids: vec![0],
+            mrope_sections: [0, 0, 0],
+            tie_word_embeddings: true,
+            gated_attention: false,
+            qk_norm: true,
+            attention_scale: 1.0 / (hd as f32).sqrt(),
+            moe: None,
+            conv_mix: Some(ConvMixConfig {
+                layer_kinds: layer_kinds.clone(),
+                conv_kernel: conv_k,
+                sandwich_norm: false,
+                head_gate: false,
+                sliding_window: 0,
+                sliding_rope_theta: 0.0,
+            }),
+        };
+
+        let mut seed = 0xAB10_D59Au64;
+        let mut nf = || -> f32 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / ((1u32 << 24) as f32) - 0.5) * 0.3
+        };
+        let mut mk_f32_bytes = |n: usize| -> Vec<u8> {
+            (0..n).flat_map(|_| nf().to_le_bytes()).collect()
+        };
+        let ones_bytes = |n: usize| -> Vec<u8> {
+            (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect()
+        };
+
+        let dummy_tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 1,
+            eos_id: 0,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelCl100kBase,
+        };
+        let target_path = tmp_file("dspark_target.aegon");
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let mut wr = AegonWriter::create(
+            &target_path,
+            ArchId::GqaDense,
+            &target_cfg.to_json_bytes(),
+            &dummy_tok.to_bytes(),
+        )
+        .unwrap();
+        wr.add_tensor("token_embd.weight", DType::F32, &[vocab as u64, hs as u64], &mk_f32_bytes(vocab * hs)).unwrap();
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &ones_bytes(hs)).unwrap();
+        for (l, &k) in layer_kinds.iter().enumerate() {
+            wr.add_tensor(&format!("blk.{l}.attn_norm.weight"), DType::F32, &[hs as u64], &ones_bytes(hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.post_attention_norm.weight"), DType::F32, &[hs as u64], &ones_bytes(hs)).unwrap();
+            if k == DenseLayerKind::ShortConv {
+                wr.add_tensor(&format!("blk.{l}.shortconv.in_proj.weight"), DType::F32, &[(3 * hs) as u64, hs as u64], &mk_f32_bytes(3 * hs * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.shortconv.out_proj.weight"), DType::F32, &[hs as u64, hs as u64], &mk_f32_bytes(hs * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.shortconv.conv.weight"), DType::F32, &[hs as u64, conv_k as u64], &mk_f32_bytes(hs * conv_k)).unwrap();
+            } else {
+                wr.add_tensor(&format!("blk.{l}.attn_q.weight"), DType::F32, &[q_dim as u64, hs as u64], &mk_f32_bytes(q_dim * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_k.weight"), DType::F32, &[kv_dim as u64, hs as u64], &mk_f32_bytes(kv_dim * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_v.weight"), DType::F32, &[kv_dim as u64, hs as u64], &mk_f32_bytes(kv_dim * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_output.weight"), DType::F32, &[hs as u64, q_dim as u64], &mk_f32_bytes(hs * q_dim)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_q_norm.weight"), DType::F32, &[hd as u64], &ones_bytes(hd)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_k_norm.weight"), DType::F32, &[hd as u64], &ones_bytes(hd)).unwrap();
+            }
+            wr.add_tensor(&format!("blk.{l}.ffn_gate.weight"), DType::F32, &[inter as u64, hs as u64], &mk_f32_bytes(inter * hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.ffn_up.weight"), DType::F32, &[inter as u64, hs as u64], &mk_f32_bytes(inter * hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.ffn_down.weight"), DType::F32, &[hs as u64, inter as u64], &mk_f32_bytes(hs * inter)).unwrap();
+        }
+        wr.finish().unwrap();
+
+        // Build matching synthetic DSpark directory
+        let draft_dir = tmp_file("dspark_draft_dir");
+        let bad_dir = tmp_file("dspark_bad_dir");
+        std::fs::create_dir_all(&draft_dir).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+
+        let rank = 32usize;
+        let d_cfg_json = format!(
+            "{{\"architectures\":[\"Lfm2DSparkDraftModel\"],\"hidden_size\":{hs},\"num_hidden_layers\":2,\"num_attention_heads\":{nh},\"num_key_value_heads\":{nkv},\"head_dim\":{hd},\"intermediate_size\":{inter},\"rms_norm_eps\":1e-5,\"vocab_size\":{vocab},\"rope_theta\":10000.0,\"block_size\":7,\"dflash_config\":{{\"mask_token_id\":31,\"target_layer_ids\":[0,2,3],\"num_target_layers\":4}},\"markov_rank\":{rank},\"rope_is_neox_style\":false,\"enable_confidence_head\":true,\"markov_head_type\":\"vanilla\"}}"
+        );
+        std::fs::write(draft_dir.join("config.json"), &d_cfg_json).unwrap();
+        let bad_cfg_json = d_cfg_json.replace("\"num_target_layers\":4", "\"num_target_layers\":99");
+        std::fs::write(bad_dir.join("config.json"), &bad_cfg_json).unwrap();
+
+        let aux_dim = 3 * hs;
+        let mut st_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = vec![
+            ("fc.weight".into(), vec![hs, aux_dim], mk_f32_bytes(hs * aux_dim)),
+            ("hidden_norm.weight".into(), vec![hs], ones_bytes(hs)),
+            ("norm.weight".into(), vec![hs], ones_bytes(hs)),
+            ("markov_head.markov_w1.weight".into(), vec![vocab, rank], mk_f32_bytes(vocab * rank)),
+            ("markov_head.markov_w2.weight".into(), vec![vocab, rank], mk_f32_bytes(vocab * rank)),
+            ("confidence_head.proj.weight".into(), vec![1, hs + rank], mk_f32_bytes(hs + rank)),
+            ("confidence_head.proj.bias".into(), vec![1], 0.5f32.to_le_bytes().to_vec()),
+        ];
+        for l in 0..2 {
+            st_tensors.push((format!("layers.{l}.input_layernorm.weight"), vec![hs], ones_bytes(hs)));
+            st_tensors.push((format!("layers.{l}.post_attention_layernorm.weight"), vec![hs], ones_bytes(hs)));
+            st_tensors.push((format!("layers.{l}.self_attn.q_proj.weight"), vec![q_dim, hs], mk_f32_bytes(q_dim * hs)));
+            st_tensors.push((format!("layers.{l}.self_attn.k_proj.weight"), vec![kv_dim, hs], mk_f32_bytes(kv_dim * hs)));
+            st_tensors.push((format!("layers.{l}.self_attn.v_proj.weight"), vec![kv_dim, hs], mk_f32_bytes(kv_dim * hs)));
+            st_tensors.push((format!("layers.{l}.self_attn.o_proj.weight"), vec![hs, q_dim], mk_f32_bytes(hs * q_dim)));
+            st_tensors.push((format!("layers.{l}.self_attn.q_norm.weight"), vec![hd], ones_bytes(hd)));
+            st_tensors.push((format!("layers.{l}.self_attn.k_norm.weight"), vec![hd], ones_bytes(hd)));
+            st_tensors.push((format!("layers.{l}.mlp.gate_proj.weight"), vec![inter, hs], mk_f32_bytes(inter * hs)));
+            st_tensors.push((format!("layers.{l}.mlp.up_proj.weight"), vec![inter, hs], mk_f32_bytes(inter * hs)));
+            st_tensors.push((format!("layers.{l}.mlp.down_proj.weight"), vec![hs, inter], mk_f32_bytes(hs * inter)));
+        }
+        let mut hdr_entries = Vec::new();
+        let mut payload = Vec::new();
+        for (name, shape, data) in &st_tensors {
+            let s = payload.len();
+            payload.extend_from_slice(data);
+            let e = payload.len();
+            let ss = shape.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+            hdr_entries.push(format!("\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{ss}],\"data_offsets\":[{s},{e}]}}"));
+        }
+        let hdr = format!("{{{}}}", hdr_entries.join(","));
+        let mut st_bytes = Vec::with_capacity(8 + hdr.len() + payload.len());
+        st_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        st_bytes.extend_from_slice(hdr.as_bytes());
+        st_bytes.extend_from_slice(&payload);
+        std::fs::write(draft_dir.join("model.safetensors"), &st_bytes).unwrap();
+        std::fs::write(bad_dir.join("model.safetensors"), &st_bytes).unwrap();
+
+        let mut engine: *mut AegonEngine = std::ptr::null_mut();
+        let opts = AegonEngineOpts {
+            backend: AegonBackend::Cpu,
+            num_threads: 2,
+            dsp_lib_dir: std::ptr::null(),
+        };
+        assert_eq!(unsafe { aegon_engine_create(&opts, &mut engine) }, AegonStatus::Ok);
+
+        let mut model: *mut AegonModel = std::ptr::null_mut();
+        let c_target = CString::new(target_path.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(
+            unsafe { aegon_model_load(engine, c_target.as_ptr(), &mut model) },
+            AegonStatus::Ok
+        );
+
+        let s_opts = AegonSessionOpts {
+            max_context_len: 128,
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            seed: 42,
+        };
+        let mut base_s: *mut AegonSession = std::ptr::null_mut();
+        let mut spec_s: *mut AegonSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut base_s) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut spec_s) }, AegonStatus::Ok);
+        unsafe { (*base_s).speculative_enabled = false };
+        unsafe { (*spec_s).speculative_enabled = true };
+
+        // 1. Mismatched DSpark target must fail clearly
+        let c_bad = CString::new(bad_dir.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(
+            unsafe { aegon_session_set_draft_model(spec_s, c_bad.as_ptr()) },
+            AegonStatus::ErrFormat
+        );
+
+        // 2. Valid DSpark dir attaches with max_k=7 and FixedPass cost model
+        let c_draft = CString::new(draft_dir.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(
+            unsafe { aegon_session_set_draft_model(spec_s, c_draft.as_ptr()) },
+            AegonStatus::Ok
+        );
+        unsafe {
+            assert_eq!((*spec_s).spec_max_k, 7);
+            assert_eq!((*spec_s).spec_policy.cost_model(), DraftCostModel::FixedPass);
+            // Force K=7, 5, 3 and inject corruptions at pos 0 (full reject), pos 2 (partial reject), and None
+            (*spec_s).test_hooks = Some(SpecTestHooks {
+                disable_ngram: true,
+                forced_k_pattern: vec![7, 5, 3],
+                corrupt_pos_pattern: vec![Some(0), Some(2), None],
+            });
+        }
+
+        let run_turn = |s: *mut AegonSession, prompt: &[i32], steps: usize| -> Vec<i32> {
+            assert_eq!(
+                unsafe { aegon_prefill(s, prompt.as_ptr(), prompt.len()) },
+                AegonStatus::Ok
+            );
+            let mut out = Vec::with_capacity(steps);
+            for _ in 0..steps {
+                let mut tok = -1i32;
+                assert_eq!(unsafe { aegon_decode_step(s, &mut tok) }, AegonStatus::Ok);
+                out.push(tok);
+            }
+            out
+        };
+
+        let p1 = [1i32, 2, 3, 4, 5, 6, 7, 8];
+        let p2 = [9i32, 10, 11, 12];
+        let b1 = run_turn(base_s, &p1, 20);
+        let s1 = run_turn(spec_s, &p1, 20);
+        assert_eq!(b1, s1, "Turn 1 SPEC on != SPEC off");
+        let b2 = run_turn(base_s, &p2, 16);
+        let s2 = run_turn(spec_s, &p2, 16);
+        assert_eq!(b2, s2, "Follow-up turn SPEC on != SPEC off");
+
+        let mut stats = AegonSpecStats::default();
+        assert_eq!(unsafe { aegon_session_get_spec_stats(spec_s, &mut stats) }, AegonStatus::Ok);
+        assert!(stats.mtp_rounds >= 3, "expected DSpark verify rounds, got {stats:?}");
+
+        // 3. Reset and rerun Turn 1 -> must match Turn 1 bit-for-bit
+        unsafe {
+            aegon_session_reset(base_s);
+            aegon_session_reset(spec_s);
+        }
+        let b1_after = run_turn(base_s, &p1, 20);
+        let s1_after = run_turn(spec_s, &p1, 20);
+        assert_eq!(b1, b1_after);
+        assert_eq!(b1, s1_after, "Post-reset Turn 1 SPEC on != SPEC off");
+
+        // 4. Detach draft model restores PerToken and clears aux layers
+        unsafe {
+            aegon_session_reset(spec_s);
+            assert_eq!(aegon_session_set_draft_model(spec_s, std::ptr::null()), AegonStatus::Ok);
+            assert_eq!((*spec_s).spec_policy.cost_model(), DraftCostModel::PerToken);
+            assert_eq!((*spec_s).spec_max_k, 3);
+        }
+
+        unsafe {
+            aegon_session_destroy(base_s);
+            aegon_session_destroy(spec_s);
+            aegon_model_free(model);
+            aegon_engine_destroy(engine);
+        }
+        let _ = std::fs::remove_file(&target_path);
+        let _ = std::fs::remove_dir_all(&draft_dir);
+        let _ = std::fs::remove_dir_all(&bad_dir);
     }
 }

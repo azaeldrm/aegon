@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use aegon_core::config::{DenseLayerKind, MoeFfnConfig, Qwen35Config};
+use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenSink};
 use aegon_core::gguf::GgmlType;
 use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState as HandoffLayerState, RecurrentLayerState,
@@ -692,7 +693,8 @@ enum LayerState {
     ShortConv(ShortConvState),
 }
 
-const QWEN35_CPU_VERIFY_MAX_B: usize = 4;
+const QWEN35_CPU_VERIFY_MAX_B: usize = 8;
+const QWEN35_AUX_PREFILL_CHUNK: usize = 64;
 
 struct ShortConvVerifySnap {
     /// History snapshot right before token 0 of the batch.
@@ -1046,6 +1048,11 @@ pub struct Qwen35CpuSession {
     prefill_hidden_window: usize,
     prefill_hidden_first_pos: usize,
     prefill_hidden_buf: Vec<f32>,
+    aux_hidden_layers: Vec<usize>,
+    aux_layer_slot: Vec<Option<usize>>,
+    verify_aux_hidden_buf: Vec<f32>,
+    verify_aux_hidden_rows: usize,
+    prefill_aux_buf: Vec<f32>,
     verify_start_pos: usize,
     verify_last_batch_len: usize,
     verify_scratch: Option<Box<Qwen35VerifyScratch>>,
@@ -1157,6 +1164,11 @@ impl Qwen35CpuSession {
             prefill_hidden_window: 0,
             prefill_hidden_first_pos: 0,
             prefill_hidden_buf: Vec::new(),
+            aux_hidden_layers: Vec::new(),
+            aux_layer_slot: vec![None; cfg.num_hidden_layers],
+            verify_aux_hidden_buf: Vec::new(),
+            verify_aux_hidden_rows: 0,
+            prefill_aux_buf: Vec::new(),
             verify_start_pos: 0,
             verify_last_batch_len: 0,
             verify_scratch: None,
@@ -1174,6 +1186,7 @@ impl Qwen35CpuSession {
         self.verify_hidden_rows = 0;
         self.prefill_hidden_first_pos = 0;
         self.prefill_hidden_buf.clear();
+        self.verify_aux_hidden_rows = 0;
         self.verify_last_batch_len = 0;
         for st in &mut self.states {
             match st {
@@ -1215,6 +1228,65 @@ impl Qwen35CpuSession {
     /// `(first_pos, flat_slice)` with length `count * hidden_size`.
     pub fn prefill_hidden(&self) -> (usize, &[f32]) {
         (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
+    }
+
+    /// True: `Qwen35CpuSession` supports tapping intermediate layer residual streams for DSpark.
+    pub fn supports_aux_hidden(&self) -> bool {
+        true
+    }
+
+    /// Configure target layers whose post-block residual stream (`h` after FFN residual add) is
+    /// tapped during prefill (`prefill_*_with_aux`) and decode/verify (`verify_aux_hidden`).
+    /// Passing `&[]` disables capture and frees scratch memory (zero overhead).
+    pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        let n_layers = self.model.cfg.num_hidden_layers;
+        let hs = self.model.cfg.hidden_size;
+        self.aux_hidden_layers.clear();
+        self.aux_layer_slot.fill(None);
+        self.verify_aux_hidden_rows = 0;
+        if layers.is_empty() {
+            self.verify_aux_hidden_buf.clear();
+            self.verify_aux_hidden_buf.shrink_to_fit();
+            self.prefill_aux_buf.clear();
+            self.prefill_aux_buf.shrink_to_fit();
+            return Ok(());
+        }
+        for (slot, &l) in layers.iter().enumerate() {
+            if l >= n_layers {
+                self.aux_hidden_layers.clear();
+                self.aux_layer_slot.fill(None);
+                return Err(format!(
+                    "set_aux_hidden_layers: layer {l} >= num_hidden_layers {n_layers}"
+                ));
+            }
+            if self.aux_layer_slot[l].is_some() {
+                self.aux_hidden_layers.clear();
+                self.aux_layer_slot.fill(None);
+                return Err(format!("set_aux_hidden_layers: duplicate layer {l}"));
+            }
+            self.aux_layer_slot[l] = Some(slot);
+            self.aux_hidden_layers.push(l);
+        }
+        let aux_dim = self.aux_hidden_layers.len() * hs;
+        self.verify_aux_hidden_buf
+            .resize(QWEN35_CPU_VERIFY_MAX_B * aux_dim, 0.0);
+        Ok(())
+    }
+
+    /// Currently configured aux-hidden tap layers (empty when disabled).
+    pub fn aux_hidden_layers(&self) -> &[usize] {
+        &self.aux_hidden_layers
+    }
+
+    /// Concatenated post-layer residual stream `[num_tap_layers * hidden_size]` for `row` of the
+    /// last `forward_token` (`row == 0`) or `forward_verify_batch` (`row < B`).
+    /// Returns `&[]` when aux capture is disabled or `row` is out of range.
+    pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        if self.aux_hidden_layers.is_empty() || row >= self.verify_aux_hidden_rows {
+            return &[];
+        }
+        let aux_dim = self.aux_hidden_layers.len() * self.model.cfg.hidden_size;
+        &self.verify_aux_hidden_buf[row * aux_dim..(row + 1) * aux_dim]
     }
 
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
@@ -1332,6 +1404,14 @@ impl Qwen35CpuSession {
     }
 
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        self.prefill_spans_with_aux(spans, None)
+    }
+
+    pub fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        mut aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
         let hs = self.model.cfg.hidden_size;
         for span in spans {
             if let PrefillSpan::Image(embeds) = *span {
@@ -1359,25 +1439,74 @@ impl Qwen35CpuSession {
             self.prefill_hidden_first_pos = 0;
             self.prefill_hidden_buf.clear();
         }
-        for (i, inp) in rows.iter().enumerate() {
-            let is_last = i + 1 == rows.len();
-            self.forward_row(inp.row, inp.rope, is_last)?;
-            if i >= capture_from {
-                let slot = i - capture_from;
-                let dst = &mut self.prefill_hidden_buf[slot * hs..(slot + 1) * hs];
-                if is_last {
-                    dst.copy_from_slice(&self.norm_buf);
-                } else {
-                    rmsnorm(&self.h, &self.model.final_norm, eps, dst);
+
+        let stream_aux = aux_sink.is_some() && !self.aux_hidden_layers.is_empty();
+        let aux_dim = self.aux_hidden_layers.len() * hs;
+        let chunk_cap = if stream_aux {
+            QWEN35_AUX_PREFILL_CHUNK.min(rows.len())
+        } else {
+            0
+        };
+        let mut chunk_buf = if stream_aux {
+            let mut b = std::mem::take(&mut self.prefill_aux_buf);
+            b.resize(chunk_cap * aux_dim, 0.0);
+            b
+        } else {
+            Vec::new()
+        };
+        let mut chunk_start_pos = self.pos;
+        let mut in_chunk = 0usize;
+
+        let loop_res: Result<(), String> = (|| {
+            for (i, inp) in rows.iter().enumerate() {
+                let is_last = i + 1 == rows.len();
+                self.forward_row(inp.row, inp.rope, is_last)?;
+                if i >= capture_from {
+                    let slot = i - capture_from;
+                    let dst = &mut self.prefill_hidden_buf[slot * hs..(slot + 1) * hs];
+                    if is_last {
+                        dst.copy_from_slice(&self.norm_buf);
+                    } else {
+                        rmsnorm(&self.h, &self.model.final_norm, eps, dst);
+                    }
+                }
+                if stream_aux {
+                    chunk_buf[in_chunk * aux_dim..(in_chunk + 1) * aux_dim]
+                        .copy_from_slice(&self.verify_aux_hidden_buf[..aux_dim]);
+                    in_chunk += 1;
+                    if in_chunk == chunk_cap || is_last {
+                        if let Some(sink) = aux_sink.as_deref_mut() {
+                            sink.on_aux_chunk(
+                                chunk_start_pos,
+                                in_chunk,
+                                AuxHiddenChunk::HostF32(&chunk_buf[..in_chunk * aux_dim]),
+                            )?;
+                        }
+                        chunk_start_pos += in_chunk;
+                        in_chunk = 0;
+                    }
                 }
             }
+            Ok(())
+        })();
+        if stream_aux {
+            self.prefill_aux_buf = chunk_buf;
         }
+        loop_res?;
         self.rope_delta = next_rope as i64 - self.pos as i64;
         Ok(())
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+        self.prefill_spans_with_aux(&[PrefillSpan::Tokens(tokens)], None)
+    }
+
+    pub fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        self.prefill_spans_with_aux(&[PrefillSpan::Tokens(tokens)], aux_sink)
     }
 
     pub fn forward_token(&mut self, token_id: u32, compute_logits: bool) -> Result<(), String> {
@@ -2011,7 +2140,11 @@ impl Qwen35CpuSession {
                 }
             }
 
+            if let Some(slot) = self.aux_layer_slot[l] {
+                self.verify_aux_hidden_buf[slot * hs..(slot + 1) * hs].copy_from_slice(&self.h);
+            }
         }
+        self.verify_aux_hidden_rows = if self.aux_hidden_layers.is_empty() { 0 } else { 1 };
 
         // 4. Final RMSNorm + LM Head
         if compute_logits {
@@ -2814,7 +2947,17 @@ impl Qwen35CpuSession {
                         }
                     }
                 }
+
+                if let Some(slot) = self.aux_layer_slot[l] {
+                    let aux_dim = self.aux_hidden_layers.len() * hs;
+                    for t in 0..b {
+                        self.verify_aux_hidden_buf
+                            [t * aux_dim + slot * hs..t * aux_dim + (slot + 1) * hs]
+                            .copy_from_slice(&scratch.h[t * hs..(t + 1) * hs]);
+                    }
+                }
             }
+            self.verify_aux_hidden_rows = if self.aux_hidden_layers.is_empty() { 0 } else { b };
 
             // 4. Final RMSNorm + LM Head
             for t in 0..b {
@@ -4038,5 +4181,192 @@ mod tests {
         }
         let cos = dot / (na * nb).sqrt();
         assert!(cos > 0.999, "LFM3 handoff cos={cos}");
+    }
+
+    #[test]
+    fn aux_hidden_tap_chunked_prefill_and_verify_b8_match_sequential() {
+        use aegon_core::config::ConvMixConfig;
+        use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenSink};
+
+        struct RecordingSink {
+            chunks: Vec<(usize, usize)>,
+            aux: Vec<f32>,
+        }
+        impl AuxHiddenSink for RecordingSink {
+            fn on_aux_chunk(
+                &mut self,
+                start_pos: usize,
+                count: usize,
+                chunk: AuxHiddenChunk<'_>,
+            ) -> Result<(), String> {
+                self.chunks.push((start_pos, count));
+                match chunk {
+                    AuxHiddenChunk::HostF32(sl) => {
+                        self.aux.extend_from_slice(sl);
+                        Ok(())
+                    }
+                    AuxHiddenChunk::DeviceBuffer { .. } => {
+                        Err("CPU test expected HostF32".into())
+                    }
+                }
+            }
+        }
+
+        let (hs, inter, nh, nkv, hd, vocab, conv_k) = (32, 64, 2, 1, 16, 16, 3);
+        let layer_kinds = vec![
+            DenseLayerKind::ShortConv,
+            DenseLayerKind::FullAttn,
+            DenseLayerKind::ShortConv,
+            DenseLayerKind::FullAttn,
+        ];
+        let cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: layer_kinds.len(),
+            num_attention_heads: nh,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            rotary_dim: hd,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_v_heads: 0,
+            ssm_num_k_heads: 0,
+            ssm_inner_size: 0,
+            eos_token_ids: vec![0],
+            mrope_sections: [0, 0, 0],
+            tie_word_embeddings: true,
+            gated_attention: false,
+            qk_norm: true,
+            attention_scale: 1.0 / (hd as f32).sqrt(),
+            moe: None,
+            conv_mix: Some(ConvMixConfig {
+                layer_kinds: layer_kinds.clone(),
+                conv_kernel: conv_k,
+                sandwich_norm: false,
+                head_gate: false,
+                sliding_window: 0,
+                sliding_rope_theta: 0.0,
+            }),
+        };
+
+        let mut seed = 0x5151_7777u64;
+        let mut next_f = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32 / ((1u32 << 24) as f32) - 0.5) * 0.25
+        };
+        let mut mk = |n: usize| -> Vec<f32> { (0..n).map(|_| next_f()).collect() };
+        let ones = |n: usize| -> Vec<f32> { vec![1.0f32; n] };
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+        tensors.push(("token_embd.weight".into(), vec![vocab, hs], mk(vocab * hs)));
+        tensors.push(("output_norm.weight".into(), vec![hs], ones(hs)));
+        for (l, &k) in layer_kinds.iter().enumerate() {
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![hs], ones(hs)));
+            tensors.push((format!("blk.{l}.post_attention_norm.weight"), vec![hs], ones(hs)));
+            if k == DenseLayerKind::ShortConv {
+                tensors.push((format!("blk.{l}.shortconv.in_proj.weight"), vec![3 * hs, hs], mk(3 * hs * hs)));
+                tensors.push((format!("blk.{l}.shortconv.out_proj.weight"), vec![hs, hs], mk(hs * hs)));
+                tensors.push((format!("blk.{l}.shortconv.conv.weight"), vec![hs, conv_k], mk(hs * conv_k)));
+            } else {
+                tensors.push((format!("blk.{l}.attn_q.weight"), vec![q_dim, hs], mk(q_dim * hs)));
+                tensors.push((format!("blk.{l}.attn_k.weight"), vec![kv_dim, hs], mk(kv_dim * hs)));
+                tensors.push((format!("blk.{l}.attn_v.weight"), vec![kv_dim, hs], mk(kv_dim * hs)));
+                tensors.push((format!("blk.{l}.attn_output.weight"), vec![hs, q_dim], mk(hs * q_dim)));
+                tensors.push((format!("blk.{l}.attn_q_norm.weight"), vec![hd], ones(hd)));
+                tensors.push((format!("blk.{l}.attn_k_norm.weight"), vec![hd], ones(hd)));
+            }
+            tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![inter, hs], mk(inter * hs)));
+            tensors.push((format!("blk.{l}.ffn_up.weight"), vec![inter, hs], mk(inter * hs)));
+            tensors.push((format!("blk.{l}.ffn_down.weight"), vec![hs, inter], mk(hs * inter)));
+        }
+
+        let dummy_tok = aegon_core::tokenizer::AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 0,
+            eos_id: 0,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelCl100kBase,
+        };
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_test_aux_tap_b8_{}.aegon",
+            std::process::id()
+        ));
+        let mut w = aegon_core::format::AegonWriter::create(
+            &tmp_path,
+            aegon_core::format::ArchId::GqaDense,
+            &cfg.to_json_bytes(),
+            &dummy_tok.to_bytes(),
+        )
+        .unwrap();
+        for (name, shape, data) in &tensors {
+            let raw: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let shape_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+            w.add_tensor(name, aegon_core::format::DType::F32, &shape_u64, &raw)
+                .unwrap();
+        }
+        w.finish().unwrap();
+        let ws = WeightSource::open(&tmp_path).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        let model = Arc::new(Qwen35CpuModel::load(ws).unwrap());
+
+        let tap_layers = [0usize, 2, 3];
+        let aux_dim = tap_layers.len() * hs;
+        let prompt: Vec<u32> = (0..140).map(|i| ((i * 7 + 3) % vocab) as u32).collect();
+
+        // 1. Chunked prefill across 140 tokens (64 + 64 + 12) matches token-by-token aux tap bit-for-bit
+        let mut pre = Qwen35CpuSession::new(Arc::clone(&model), 200, 2);
+        pre.set_aux_hidden_layers(&tap_layers).unwrap();
+        let mut sink = RecordingSink { chunks: Vec::new(), aux: Vec::new() };
+        pre.prefill_tokens_with_aux(&prompt, Some(&mut sink)).unwrap();
+        assert_eq!(sink.chunks, vec![(0, 64), (64, 64), (128, 12)]);
+        assert_eq!(sink.aux.len(), prompt.len() * aux_dim);
+
+        let mut seq = Qwen35CpuSession::new(Arc::clone(&model), 200, 2);
+        seq.set_aux_hidden_layers(&tap_layers).unwrap();
+        let mut seq_aux = Vec::with_capacity(prompt.len() * aux_dim);
+        for (i, &t) in prompt.iter().enumerate() {
+            seq.forward_token(t, i + 1 == prompt.len()).unwrap();
+            seq_aux.extend_from_slice(seq.verify_aux_hidden(0));
+        }
+        assert_eq!(
+            sink.aux.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            seq_aux.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "chunked prefill aux tap must match sequential bit-for-bit"
+        );
+
+        // 2. Verify B=1..=8 logits and verify_aux_hidden match sequential bit-for-bit
+        let batch_toks: [u32; 8] = [1, 5, 2, 9, 3, 11, 4, 7];
+        assert!(pre.can_speculative_verify(8));
+        let mut bat_logits = Vec::new();
+        pre.forward_verify_batch(&batch_toks, &mut bat_logits).unwrap();
+        for (r, &t) in batch_toks.iter().enumerate() {
+            seq.forward_token(t, true).unwrap();
+            assert_eq!(
+                bat_logits[r].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                seq.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "B=8 verify logits row {r} mismatch"
+            );
+            assert_eq!(
+                pre.verify_aux_hidden(r).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                seq.verify_aux_hidden(0).iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "B=8 verify aux hidden row {r} mismatch"
+            );
+        }
+
+        // 3. Disabling aux tap clears buffers and returns empty slice
+        pre.set_aux_hidden_layers(&[]).unwrap();
+        assert!(pre.verify_aux_hidden(0).is_empty());
+        assert!(pre.set_aux_hidden_layers(&[99]).is_err());
+        assert!(pre.set_aux_hidden_layers(&[1, 1]).is_err());
     }
 }

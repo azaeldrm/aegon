@@ -27,6 +27,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use aegon_core::dspark::{AuxHiddenDeviceView, AuxHiddenSink};
 use aegon_core::handoff::{HandoffPhaseTimings, HandoffState, KvStateHandoff};
 use aegon_core::mtp::MtpKvSlots;
 use aegon_core::vision::{PrefillSpan, spans_len};
@@ -252,6 +253,54 @@ pub trait HybridBackendSession: KvStateHandoff {
         (0, &[])
     }
 
+    /// True if this backend can tap intermediate layer residuals for DSpark (`set_aux_hidden_layers`,
+    /// `prefill_*_with_aux`, `verify_aux_hidden`).
+    fn supports_aux_hidden(&self) -> bool {
+        false
+    }
+
+    /// Configure tapped target layer indices for DSpark (`&[]` disables capture with zero overhead).
+    fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        if layers.is_empty() {
+            Ok(())
+        } else {
+            Err("aux hidden tap not supported on this backend".into())
+        }
+    }
+
+    /// Concatenated post-layer residual stream `[num_tap_layers * hidden_size]` for `row` of the
+    /// last `forward_token` (`row == 0`) or `forward_verify_batch` (`row < B`).
+    fn verify_aux_hidden(&self, _row: usize) -> &[f32] {
+        &[]
+    }
+
+    /// Optional zero-readback device view of verify/decode aux-hidden rows (GPU/NPU drafters).
+    fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        None
+    }
+
+    fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        if aux_sink.is_some() {
+            return Err("aux hidden prefill tap not supported on this backend".into());
+        }
+        self.prefill_tokens(tokens)
+    }
+
+    fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        if aux_sink.is_some() {
+            return Err("aux hidden prefill tap not supported on this backend".into());
+        }
+        self.prefill_spans(spans)
+    }
+
     fn read_mtp_kv(
         &mut self,
         _from: usize,
@@ -428,10 +477,26 @@ where
     }
 
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
-        self.prefill_spans(&[PrefillSpan::Tokens(tokens)])
+        self.prefill_spans_with_aux(&[PrefillSpan::Tokens(tokens)], None)
+    }
+
+    pub fn prefill_tokens_with_aux(
+        &mut self,
+        tokens: &[u32],
+        aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
+        self.prefill_spans_with_aux(&[PrefillSpan::Tokens(tokens)], aux_sink)
     }
 
     pub fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
+        self.prefill_spans_with_aux(spans, None)
+    }
+
+    pub fn prefill_spans_with_aux(
+        &mut self,
+        spans: &[PrefillSpan<'_>],
+        mut aux_sink: Option<&mut dyn AuxHiddenSink>,
+    ) -> Result<(), String> {
         // Validate all image spans before mutating state, resyncing, or falling back on errors.
         let expected_dim = self.decode.hidden_size();
         for span in spans {
@@ -479,7 +544,7 @@ where
                     );
                 }
             }
-            self.decode.prefill_spans(spans)?;
+            self.decode.prefill_spans_with_aux(spans, aux_sink)?;
             self.prefill_in_sync = false;
             self.last_step_from_prefill = false;
             self.last_prefill_on_prefill = false;
@@ -560,15 +625,22 @@ where
             if self.gpu_handoff && p.supports_vhf_handoff() && self.decode.supports_vhf_handoff() {
                 p.prepare_vhf_export(end_pos, self.decode.vhf_layer_specs().as_deref());
             }
-            if let Err(e) = p.prefill_spans(spans) {
+            let pre_res = match aux_sink.as_mut() {
+                Some(sink) => p.prefill_spans_with_aux(spans, Some(&mut **sink)),
+                None => p.prefill_spans_with_aux(spans, None),
+            };
+            if let Err(e) = pre_res {
                 // `decode` has not been touched and still holds the state at `start_pos`, so it can
                 // take the whole chunk. A lost Vulkan device never recovers: stop using the session.
+                if let Some(sink) = aux_sink.as_mut() {
+                    sink.rollback(start_pos);
+                }
                 eprintln!(
                     "[aegon:hybrid] {} prefill failed ({e}); continuing on {}",
                     self.config.prefill_label, self.config.decode_label
                 );
                 self.release_prefill();
-                self.decode.prefill_spans(spans)?;
+                self.decode.prefill_spans_with_aux(spans, aux_sink)?;
                 self.last_step_from_prefill = false;
                 self.last_prefill_on_prefill = false;
                 self.stats.prefill_on_decode_tokens += total as u64;
@@ -716,12 +788,16 @@ where
     /// Maximum draft tokens (`0..=3`) that can be verified on the decode backend
     /// without exceeding the hybrid session's consistent `max_ctx`.
     pub fn speculative_room(&self) -> usize {
-        let r = self.max_ctx.saturating_sub(self.decode.pos() + 1).min(3);
-        if r >= 1 && self.decode.can_speculative_verify(1 + r) {
-            r
-        } else {
-            0
+        self.speculative_room_up_to(3)
+    }
+
+    /// Maximum draft tokens (`0..=max_k`) supported by the decode backend within `max_ctx`.
+    pub fn speculative_room_up_to(&self, max_k: usize) -> usize {
+        let mut r = self.max_ctx.saturating_sub(self.decode.pos() + 1).min(max_k);
+        while r >= 1 && !self.decode.can_speculative_verify(1 + r) {
+            r -= 1;
         }
+        r
     }
 
     pub fn forward_verify_batch(
@@ -807,6 +883,34 @@ where
         } else {
             self.decode.prefill_hidden()
         }
+    }
+
+    /// True if all active sides of this hybrid session support the DSpark aux-hidden tap.
+    pub fn supports_aux_hidden(&self) -> bool {
+        self.decode.supports_aux_hidden()
+            && self.prefill.as_ref().map_or(true, |p| p.supports_aux_hidden())
+    }
+
+    /// Configure DSpark aux-hidden tap layers on both decode and prefill sides.
+    pub fn set_aux_hidden_layers(&mut self, layers: &[usize]) -> Result<(), String> {
+        self.decode.set_aux_hidden_layers(layers)?;
+        if let Some(p) = &mut self.prefill {
+            if let Err(e) = p.set_aux_hidden_layers(layers) {
+                let _ = self.decode.set_aux_hidden_layers(&[]);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify/decode aux-hidden row from the decode backend (prefill streams via `prefill_*_with_aux`).
+    pub fn verify_aux_hidden(&self, row: usize) -> &[f32] {
+        self.decode.verify_aux_hidden(row)
+    }
+
+    /// Optional zero-readback device view of verify/decode aux-hidden rows from the decode backend.
+    pub fn verify_aux_hidden_device(&self) -> Option<AuxHiddenDeviceView> {
+        self.decode.verify_aux_hidden_device()
     }
 
     /// Read Gemma 4 MTP KV slots `[from, to)` from whichever side processed the prompt (when still

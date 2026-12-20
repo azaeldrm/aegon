@@ -1,5 +1,6 @@
 pub mod chat;
 pub mod config;
+pub mod dspark;
 pub mod format;
 pub mod gguf;
 pub mod gguf_quant;

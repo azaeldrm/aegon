@@ -1,3 +1,4 @@
+pub mod dspark;
 pub mod gemma4;
 pub mod kernels;
 pub mod mtp_gemma4;
