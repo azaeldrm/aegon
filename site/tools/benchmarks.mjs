@@ -10,13 +10,12 @@ const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 
 for (const m of models) {
   if (!m.name || !MODES.some(([mode]) => m[mode])) throw new Error(`A model needs a name and at least one mode: ${JSON.stringify(m)}`);
-  for (const v of [m.size, ...MODES.flatMap(([mode]) => (m[mode] ? ["reads", "writes", "copies", ...["load", "memory"].filter((k) => k in m[mode])].map((k) => m[mode][k]) : []))])
+  for (const v of [m.size, ...MODES.flatMap(([mode]) => (m[mode] ? ["reads", "writes", ...["load", "memory"].filter((k) => k in m[mode])].map((k) => m[mode][k]) : []))])
     if (!/^\d+(\.\d+)?$/.test(v ?? "")) throw new Error(`${m.name}: every value must be a number in quotes, got ${JSON.stringify(v)}`);
 }
 
 const modesOf = (m) => MODES.filter(([mode]) => m[mode]);
-const KINDS = [["writes", "Writing speed", "How fast the answer appears"], ["reads", "Prefill speed", "How fast it reads your prompt"]];
-const OPENED = [...KINDS, ["copies", "Copying speed", "When the answer repeats your text"]]; // only inside an opened model
+const KINDS = [["writes", "Decode speed", "How fast it writes the answer"], ["reads", "Prefill speed", "How fast it reads your prompt"]];
 const shown = (m) => MODES.find(([mode]) => mode === (m.row ?? "hybrid")); // the row itself: Hybrid unless the model names another
 const top = (list) => Math.max(...list.map(Number));
 const most = Object.fromEntries(KINDS.map(([k]) => [k, top(models.map((m) => m[shown(m)[0]][k]))]));
@@ -34,7 +33,7 @@ ${modesOf(m).map(([o, name, c]) => `            <div class="r ${c}"><span>${name
   return `        <details name="model">
           <summary><span class="n"><strong>${esc(m.name)}</strong><small>${label}</small></span>${KINDS.map(figure).join("")}</summary>
           <div class="modes">
-${OPENED.map(bars).join("\n")}
+${KINDS.map(bars).join("\n")}
           </div>
         </details>`;
 };
@@ -45,7 +44,7 @@ const from = html.indexOf(START), to = html.indexOf(END);
 if (from < 0 || to < from) throw new Error("index.html has lost its benchmarks markers");
 const next = `${html.slice(0, from)}${START}
       <div class="speeds">
-        <div class="hd" aria-hidden="true"><span>In tok/s</span><span>Writes</span><span>Prefill</span></div>
+        <div class="hd" aria-hidden="true"><span>In tok/s</span><span>Decode</span><span>Prefill</span></div>
 ${models.map(row).join("\n")}
       </div>
       ${html.slice(to)}`;

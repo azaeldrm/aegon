@@ -114,7 +114,7 @@ h3 { font: 600 20px/1.3 var(--font-ui); letter-spacing: -.01em; }
 .speeds .v b { display: block; font: 500 20px/1.2 var(--font-mono); }
 .speeds i { display: block; min-width: 3px; background: var(--c); }
 .speeds .v i { width: calc(var(--v) * 100%); height: 5px; margin-top: 7px; border-radius: 0 2px 2px 0; }
-.modes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px clamp(24px, 3vw, 48px); margin-bottom: 24px; padding: 24px; background: var(--surface); border-radius: 12px; }
+.modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px clamp(32px, 5vw, 80px); margin-bottom: 24px; padding: 24px; background: var(--surface); border-radius: 12px; }
 .modes h3 { font-size: 17px; }
 .modes p { margin-bottom: 10px; font-size: 15px; color: var(--text-muted); }
 .modes .r { display: flex; align-items: center; font: 400 14px/32px var(--font-mono); color: var(--text-muted); }

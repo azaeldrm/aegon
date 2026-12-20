@@ -47,5 +47,5 @@ The workflow downloads the APK from the release, writes its version, size and SH
 
 ## Content rules
 
-- Every number comes from `BENCHMARKS.md`. The speeds come from its section 0: `reads` is prefill, `writes` is prose + drafter (plain decode for Qwen4-35B-A3B, which has no drafter) and `copies` is grounded decode; some Vulkan rows there (and Hexagon prefill on Qwen3.5-4B) were measured with the q4 file. Qwen4-35B-A3B on Hexagon uses the `Q2_G32` file. Load times and memory in the JSON are from older runs. Leave test conditions and before-and-after engine results off the page.
+- Every number comes from `BENCHMARKS.md`. The speeds come from its section 0: `reads` is prefill, `writes` is prose + drafter (plain decode for Qwen4-35B-A3B, which has no drafter). Grounded decode is left out; some Vulkan rows there (and Hexagon prefill on Qwen3.5-4B) were measured with the q4 file. Qwen4-35B-A3B on Hexagon uses the `Q2_G32` file. Load times and memory in the JSON are from older runs. Leave test conditions and before-and-after engine results off the page.
 - Marks, icons, backdrops and fonts are copied unchanged from the design deck. The marks and icons are also inlined at the top of `index.html`; update both together.
