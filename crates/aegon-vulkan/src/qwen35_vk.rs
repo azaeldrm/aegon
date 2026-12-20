@@ -6,21 +6,28 @@ use std::ptr;
 use std::sync::{Arc, Mutex};
 
 use aegon_core::config::Qwen35Config;
+use aegon_core::format::{DATA_ALIGN, DType, align_up};
 use aegon_core::handoff::{
     HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
     VhfLayerRef, VhfLayerSpec, VhfTransferView, f16_head_major_to_q8g32, q8g32_to_f16_head_major,
 };
+use aegon_core::quant::{
+    q2_g32_scales_offset, q2_g32_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
+    q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
+};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, spans_len};
-use aegon_core::weights::WeightSource;
+use aegon_core::weights::{TensorView, WeightSource};
 
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, ConvSiluVerifyPush, DeltaNetPush, DeltaNetVerifyPush,
-    F32GemvPush, QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, SlabBuilder,
+    F32GemvPush, MoeDownPush, MoeGluPush, MoeGroupPush, MoeReducePush, MoeTopkPush,
+    QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
-    KvExportVhfPush, KvImportVhfPush, MatSlice, MixedLmHeadChunk, VkBuf, VkContext, VkHostBuf, PendingHostBuf, join_host_staging, spawn_host_staging,
-    build_lm_head_chunks_auto, push_matrix_auto,
+    KvExportVhfPush, KvImportVhfPush, MatKind, MatSlice, MixedLmHeadChunk, PendingHostBuf, VkBuf,
+    VkContext, VkHostBuf, build_lm_head_chunks_auto, join_host_staging, push_matrix_auto,
+    spawn_host_staging,
 };
 
 const PREFILL_BATCH: usize = 128;
@@ -50,16 +57,141 @@ enum VkLayerSpec {
     },
 }
 
+struct VkExpertSlabRange {
+    moe_slab_idx: usize,
+    e_start: u32,
+    e_end: u32,
+}
+
+struct VkSharedExpert {
+    gu_slab_idx: usize,
+    down_slab_idx: usize,
+    gate: MatSlice,
+    up: MatSlice,
+    down: MatSlice,
+}
+
+enum VkFfnSpec {
+    Dense {
+        gu_slab_idx: usize,
+        down_slab_idx: usize,
+        gate: MatSlice,
+        up: MatSlice,
+        down: MatSlice,
+    },
+    Moe {
+        router_slab_idx: usize,
+        router_vec4: u32,
+        bias_f32: u32, // u32::MAX when absent
+        gu_kind: MatKind,
+        down_kind: MatKind,
+        gu_had_log2: u32,
+        down_had_log2: u32,
+        expert_stride_words: u32,
+        g_qs_rel: u32,
+        g_hi1_rel: u32,
+        g_sc_rel: u32,
+        u_qs_rel: u32,
+        u_hi1_rel: u32,
+        u_sc_rel: u32,
+        d_qs_rel: u32,
+        d_hi1_rel: u32,
+        d_sc_rel: u32,
+        expert_slabs: Vec<VkExpertSlabRange>,
+        shared: Option<VkSharedExpert>,
+    },
+}
+
 struct VkQwen35Layer {
     attn_slab_idx: usize,
-    ffn_gu_slab_idx: usize,
-    ffn_down_slab_idx: usize,
+    post_attn_norm_slab_idx: usize,
     attn_norm_f32: u32,
     post_attn_norm_f32: u32,
     spec: VkLayerSpec,
-    ffn_gate: MatSlice,
-    ffn_up: MatSlice,
-    ffn_down: MatSlice,
+    ffn: VkFfnSpec,
+}
+
+#[cfg(unix)]
+fn madvise_dontneed_slice(bytes: &[u8]) {
+    unsafe extern "C" {
+        fn getpagesize() -> i32;
+        fn madvise(addr: *mut std::ffi::c_void, length: usize, advice: i32) -> i32;
+    }
+    const MADV_DONTNEED: i32 = 4;
+    if bytes.is_empty() {
+        return;
+    }
+    let ps = unsafe { getpagesize() };
+    let page_size = if ps > 0 && (ps as usize).is_power_of_two() {
+        ps as usize
+    } else {
+        4096
+    };
+    if let Some((start, end)) =
+        aegon_core::weights::interior_page_range(bytes.as_ptr() as usize, bytes.len(), page_size)
+    {
+        unsafe {
+            madvise(start as *mut std::ffi::c_void, end - start, MADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn madvise_dontneed_slice(_bytes: &[u8]) {}
+
+fn release_matrix_pages(weights: &WeightSource, name: &str) {
+    if name == "token_embd.weight" {
+        return;
+    }
+    if let Ok(view) = weights.matrix(name) {
+        let bytes = match view {
+            TensorView::AegonQ4Soa { bytes, .. }
+            | TensorView::AegonQ4RowPacked { bytes, .. }
+            | TensorView::AegonQ3Soa { bytes, .. }
+            | TensorView::AegonQ2G32Soa { bytes, .. }
+            | TensorView::AegonQ2G64Soa { bytes, .. }
+            | TensorView::Gguf { bytes, .. } => bytes,
+        };
+        madvise_dontneed_slice(bytes);
+    }
+}
+
+fn expert_mat_layout(dtype: DType, rows: usize, cols: usize) -> Result<(MatKind, usize, usize, usize), String> {
+    match dtype {
+        DType::Q4G32 => Ok((
+            MatKind::Q4G32,
+            q4_g32_total_bytes(rows, cols),
+            0,
+            q4_g32_scales_offset(rows, cols),
+        )),
+        DType::Q3G32 => Ok((
+            MatKind::Q3G32,
+            q3_g32_total_bytes(rows, cols),
+            q3_g32_hi1_offset(rows, cols),
+            q3_g32_scales_offset(rows, cols),
+        )),
+        DType::Q2G32 => Ok((
+            MatKind::Q2G32,
+            q2_g32_total_bytes(rows, cols),
+            0,
+            q2_g32_scales_offset(rows, cols),
+        )),
+        other => Err(format!("unsupported Vulkan resident MoE expert dtype {other:?} (expected Q4G32/Q3G32/Q2G32)")),
+    }
+}
+
+fn validate_moe_had(name: &str, had_log2: u32, cols: usize) -> Result<(), String> {
+    if had_log2 == 0 {
+        return Ok(());
+    }
+    if had_log2 != 6 && had_log2 != 7 {
+        return Err(format!("unsupported had_log2={had_log2} on {name} (expected 0, 6, or 7)"));
+    }
+    let blk = 1usize << had_log2;
+    if cols % blk != 0 {
+        return Err(format!("had_log2={had_log2} on {name} requires cols ({cols}) % {blk} == 0"));
+    }
+    Ok(())
 }
 
 fn packed_matrix_bytes(weights: &WeightSource, name: &str) -> Result<usize, String> {
@@ -72,12 +204,12 @@ fn packed_matrix_bytes(weights: &WeightSource, name: &str) -> Result<usize, Stri
     } else {
         weights.q4_soa_size_bytes(name)?
     };
-    Ok(aegon_core::format::align_up(sz as u64, aegon_core::format::DATA_ALIGN) as usize)
+    Ok(align_up(sz as u64, DATA_ALIGN) as usize)
 }
 
 #[inline]
 fn packed_f32_bytes(elems: usize) -> usize {
-    aegon_core::format::align_up((elems * 4) as u64, aegon_core::format::DATA_ALIGN) as usize
+    align_up((elems * 4) as u64, DATA_ALIGN) as usize
 }
 
 pub struct Qwen35VulkanModel {
@@ -86,12 +218,14 @@ pub struct Qwen35VulkanModel {
     pub tokenizer: AegonTokenizer,
     pub vk: Arc<VkContext>,
     slabs: Vec<VkBuf>,
+    moe_slabs: Vec<VkBuf>,
     layers: Vec<VkQwen35Layer>,
     final_norm_slab: VkBuf,
     final_norm_f32: u32,
     lm_chunks: Vec<MixedLmHeadChunk>,
     state_total_f32: usize, // DeltaNet state only (0 for pure full-attention GqaDense)
     num_kv_bufs: usize,     // One Q8_G32 KV buffer per FullAttn layer
+    any_moe_down_had: bool,
     max_ctx: usize,
 }
 
@@ -112,11 +246,20 @@ impl Qwen35VulkanModel {
         self.num_kv_bufs * Self::kv_bytes_per_layer(&self.cfg, ctx)
     }
 
+    /// Total device memory bytes allocated for resident model weights (trunk + MoE experts + lm_head).
+    pub fn device_bytes(&self) -> usize {
+        self.slabs.iter().map(|s| s.size).sum::<usize>()
+            + self.moe_slabs.iter().map(|s| s.size).sum::<usize>()
+            + self.lm_chunks.iter().map(|c| c.slab.size).sum::<usize>()
+            + self.final_norm_slab.size
+    }
+
     /// Maximum storage buffer size across all weight slabs and lm_head chunks.
     pub fn max_slab_bytes(&self) -> usize {
         self.slabs
             .iter()
             .map(|s| s.size)
+            .chain(self.moe_slabs.iter().map(|s| s.size))
             .chain(self.lm_chunks.iter().map(|c| c.slab.size))
             .chain(std::iter::once(self.final_norm_slab.size))
             .max()
@@ -130,6 +273,20 @@ impl Qwen35VulkanModel {
         }
         if cfg.head_dim < 64 || cfg.head_dim % 64 != 0 || cfg.head_dim > 512 {
             return Err(format!("unsupported head_dim={} (expected multiple of 64 in 64..=512)", cfg.head_dim));
+        }
+        if let Some(moe) = &cfg.moe {
+            if moe.num_experts == 0 || moe.num_experts > 512 {
+                return Err(format!("unsupported moe.num_experts={} (expected 1..=512)", moe.num_experts));
+            }
+            if moe.top_k == 0 || moe.top_k > moe.num_experts || moe.top_k > 64 {
+                return Err(format!("unsupported moe.top_k={} for num_experts={}", moe.top_k, moe.num_experts));
+            }
+            if moe.expert_intermediate == 0 || moe.expert_intermediate % 32 != 0 {
+                return Err(format!("unsupported moe.expert_intermediate={} (expected positive multiple of 32)", moe.expert_intermediate));
+            }
+            if moe.shared_intermediate % 32 != 0 {
+                return Err(format!("unsupported moe.shared_intermediate={} (expected multiple of 32)", moe.shared_intermediate));
+            }
         }
         let tokenizer = weights.load_tokenizer()?;
         let vk = Arc::new(VkContext::new()?);
@@ -155,18 +312,29 @@ impl Qwen35VulkanModel {
         }
 
         // Pack layers into DEVICE_LOCAL Vulkan slabs strictly <= 112 MiB (< 128 MiB Adreno/Mali SSBO limit),
-        // computing exact tensor sizes and splitting a layer between attn / ffn_gu / ffn_down if needed.
+        // computing exact tensor sizes and releasing source mmap pages after each slab upload.
         let max_slab_bytes = (vk.max_storage_buffer_range as usize).min(112 * 1024 * 1024);
-        let align_slack = aegon_core::format::DATA_ALIGN as usize;
+        let align_slack = DATA_ALIGN as usize;
         let mut slabs: Vec<VkBuf> = Vec::new();
+        let mut moe_slabs: Vec<VkBuf> = Vec::new();
+        let mut exp_stage: Vec<u8> = Vec::new();
         let mut sb = SlabBuilder::new();
+        let mut pending_release: Vec<String> = Vec::new();
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut any_moe_down_had = false;
 
-        let flush_if_needed = |slabs: &mut Vec<VkBuf>, sb: &mut SlabBuilder, needed: usize| -> Result<usize, String> {
-            let projected = aegon_core::format::align_up((sb.data.len() + needed + align_slack) as u64, 256) as usize;
+        let flush_if_needed = |slabs: &mut Vec<VkBuf>,
+                               sb: &mut SlabBuilder,
+                               pending_release: &mut Vec<String>,
+                               needed: usize|
+         -> Result<usize, String> {
+            let projected = align_up((sb.data.len() + needed + align_slack) as u64, 256) as usize;
             if !sb.data.is_empty() && projected > max_slab_bytes {
                 let finished = std::mem::replace(sb, SlabBuilder::new());
                 slabs.push(finished.upload(&vk)?);
+                for name in pending_release.drain(..) {
+                    release_matrix_pages(&weights, &name);
+                }
             }
             Ok(slabs.len())
         };
@@ -193,24 +361,29 @@ impl Qwen35VulkanModel {
                     + 2 * packed_f32_bytes(cfg.ssm_num_v_heads)
                     + packed_f32_bytes(d_v)
             };
-            let attn_slab_idx = flush_if_needed(&mut slabs, &mut sb, attn_group_bytes)?;
+            let attn_slab_idx = flush_if_needed(&mut slabs, &mut sb, &mut pending_release, attn_group_bytes)?;
             let attn_norm_f32 = sb.push_f32_vec(&weights, &format!("{p}.attn_norm.weight"))?;
             let spec = if cfg.is_full_attention(l) {
                 let (kv_buf_idx, _, _) = layer_state_offs[l];
-                let q = push_matrix_auto(&mut sb, &weights, &format!("{p}.attn_q.weight"))?;
+                let q_name = format!("{p}.attn_q.weight");
+                let k_name = format!("{p}.attn_k.weight");
+                let v_name = format!("{p}.attn_v.weight");
+                let o_name = format!("{p}.attn_output.weight");
+                let q = push_matrix_auto(&mut sb, &weights, &q_name)?;
                 if q.rows as usize != cfg.attn_q_rows() {
                     return Err(format!(
-                        "{p}.attn_q.weight rows={} != expected attn_q_rows={}",
+                        "{q_name} rows={} != expected attn_q_rows={}",
                         q.rows,
                         cfg.attn_q_rows()
                     ));
                 }
-                let k = push_matrix_auto(&mut sb, &weights, &format!("{p}.attn_k.weight"))?;
-                let v = push_matrix_auto(&mut sb, &weights, &format!("{p}.attn_v.weight"))?;
+                let k = push_matrix_auto(&mut sb, &weights, &k_name)?;
+                let v = push_matrix_auto(&mut sb, &weights, &v_name)?;
                 if k.had_log2 != q.had_log2 || v.had_log2 != q.had_log2 {
                     return Err(format!("mismatched had_log2 among {p}.attn_q/k/v.weight"));
                 }
-                let o = push_matrix_auto(&mut sb, &weights, &format!("{p}.attn_output.weight"))?;
+                let o = push_matrix_auto(&mut sb, &weights, &o_name)?;
+                pending_release.extend([q_name, k_name, v_name, o_name]);
                 let (q_norm_f32, k_norm_f32) = if cfg.qk_norm {
                     (
                         sb.push_f32_vec(&weights, &format!("{p}.attn_q_norm.weight"))?,
@@ -232,12 +405,16 @@ impl Qwen35VulkanModel {
                 let (_, state_conv_f32, state_s_f32) = layer_state_offs[l];
                 let alpha_f32 = sb.push_f32_vec(&weights, &format!("{p}.ssm_alpha.weight"))?;
                 let beta_f32 = sb.push_f32_vec(&weights, &format!("{p}.ssm_beta.weight"))?;
-                let qkv = push_matrix_auto(&mut sb, &weights, &format!("{p}.attn_qkv.weight"))?;
-                let gate = push_matrix_auto(&mut sb, &weights, &format!("{p}.attn_gate.weight"))?;
+                let qkv_name = format!("{p}.attn_qkv.weight");
+                let gate_name = format!("{p}.attn_gate.weight");
+                let out_name = format!("{p}.ssm_out.weight");
+                let qkv = push_matrix_auto(&mut sb, &weights, &qkv_name)?;
+                let gate = push_matrix_auto(&mut sb, &weights, &gate_name)?;
                 if gate.had_log2 != qkv.had_log2 {
-                    return Err(format!("mismatched had_log2 between {p}.attn_qkv.weight and {p}.attn_gate.weight"));
+                    return Err(format!("mismatched had_log2 between {qkv_name} and {gate_name}"));
                 }
-                let ssm_out = push_matrix_auto(&mut sb, &weights, &format!("{p}.ssm_out.weight"))?;
+                let ssm_out = push_matrix_auto(&mut sb, &weights, &out_name)?;
+                pending_release.extend([qkv_name, gate_name, out_name]);
                 VkLayerSpec::DeltaNet {
                     qkv,
                     gate,
@@ -253,38 +430,231 @@ impl Qwen35VulkanModel {
                 }
             };
 
-            let ffn_gu_bytes = packed_f32_bytes(cfg.hidden_size)
-                + packed_matrix_bytes(&weights, &format!("{p}.ffn_gate.weight"))?
-                + packed_matrix_bytes(&weights, &format!("{p}.ffn_up.weight"))?;
-            let ffn_gu_slab_idx = flush_if_needed(&mut slabs, &mut sb, ffn_gu_bytes)?;
-            let post_attn_norm_f32 =
-                sb.push_f32_vec(&weights, &format!("{p}.post_attention_norm.weight"))?;
-            let ffn_gate = push_matrix_auto(&mut sb, &weights, &format!("{p}.ffn_gate.weight"))?;
-            let ffn_up = push_matrix_auto(&mut sb, &weights, &format!("{p}.ffn_up.weight"))?;
-            if ffn_up.had_log2 != ffn_gate.had_log2 {
-                return Err(format!("mismatched had_log2 between {p}.ffn_gate.weight and {p}.ffn_up.weight"));
-            }
+            let (post_attn_norm_slab_idx, post_attn_norm_f32, ffn) = if cfg.is_moe_layer(l) {
+                let moe = cfg.moe.as_ref().unwrap();
+                let bias_name = format!("{p}.exp_probs_b.bias");
+                let has_bias = weights.has_tensor(&bias_name);
+                let router_group_bytes = packed_f32_bytes(cfg.hidden_size)
+                    + packed_f32_bytes(moe.num_experts * cfg.hidden_size)
+                    + if has_bias { packed_f32_bytes(moe.num_experts) } else { 0 };
+                let router_slab_idx =
+                    flush_if_needed(&mut slabs, &mut sb, &mut pending_release, router_group_bytes)?;
+                let post_attn_norm_f32 =
+                    sb.push_f32_vec(&weights, &format!("{p}.post_attention_norm.weight"))?;
+                let router_name = format!("{p}.ffn_gate_inp.weight");
+                let router_f32 = sb.push_f32_vec(&weights, &router_name)?;
+                pending_release.push(router_name);
+                let bias_f32 = if has_bias {
+                    let b = sb.push_f32_vec(&weights, &bias_name)?;
+                    pending_release.push(bias_name);
+                    b
+                } else {
+                    u32::MAX
+                };
 
-            let ffn_down_bytes = packed_matrix_bytes(&weights, &format!("{p}.ffn_down.weight"))?;
-            let ffn_down_slab_idx = flush_if_needed(&mut slabs, &mut sb, ffn_down_bytes)?;
-            let ffn_down = push_matrix_auto(&mut sb, &weights, &format!("{p}.ffn_down.weight"))?;
+                let shared = if moe.shared_intermediate > 0 {
+                    let sg_name = format!("{p}.ffn_gate_shexp.weight");
+                    let su_name = format!("{p}.ffn_up_shexp.weight");
+                    let sd_name = format!("{p}.ffn_down_shexp.weight");
+                    let sh_gu_bytes = packed_matrix_bytes(&weights, &sg_name)?
+                        + packed_matrix_bytes(&weights, &su_name)?;
+                    let gu_slab_idx =
+                        flush_if_needed(&mut slabs, &mut sb, &mut pending_release, sh_gu_bytes)?;
+                    let gate = push_matrix_auto(&mut sb, &weights, &sg_name)?;
+                    let up = push_matrix_auto(&mut sb, &weights, &su_name)?;
+                    if up.had_log2 != gate.had_log2 {
+                        return Err(format!("mismatched had_log2 between {sg_name} and {su_name}"));
+                    }
+                    let sh_down_bytes = packed_matrix_bytes(&weights, &sd_name)?;
+                    let down_slab_idx =
+                        flush_if_needed(&mut slabs, &mut sb, &mut pending_release, sh_down_bytes)?;
+                    let down = push_matrix_auto(&mut sb, &weights, &sd_name)?;
+                    pending_release.extend([sg_name, su_name, sd_name]);
+                    Some(VkSharedExpert {
+                        gu_slab_idx,
+                        down_slab_idx,
+                        gate,
+                        up,
+                        down,
+                    })
+                } else {
+                    None
+                };
+
+                // Pack all routed experts for this layer into <= 112 MiB resident device slabs,
+                // releasing source mmap pages immediately after each slab upload.
+                let g_name = format!("{p}.ffn_gate_exps.weight");
+                let u_name = format!("{p}.ffn_up_exps.weight");
+                let d_name = format!("{p}.ffn_down_exps.weight");
+                let gt = weights.aegon_expert_tensor(&g_name)?;
+                let ut = weights.aegon_expert_tensor(&u_name)?;
+                let dt = weights.aegon_expert_tensor(&d_name)?;
+                if gt.num_experts != moe.num_experts
+                    || ut.num_experts != moe.num_experts
+                    || dt.num_experts != moe.num_experts
+                {
+                    return Err(format!(
+                        "{p} expert count mismatch (gate={}, up={}, down={}, cfg={})",
+                        gt.num_experts, ut.num_experts, dt.num_experts, moe.num_experts
+                    ));
+                }
+                if gt.rows != moe.expert_intermediate
+                    || gt.cols != cfg.hidden_size
+                    || ut.rows != moe.expert_intermediate
+                    || ut.cols != cfg.hidden_size
+                    || dt.rows != cfg.hidden_size
+                    || dt.cols != moe.expert_intermediate
+                {
+                    return Err(format!(
+                        "{p} expert shape mismatch: gate={}x{} up={}x{} down={}x{} expected inter={} hs={}",
+                        gt.rows, gt.cols, ut.rows, ut.cols, dt.rows, dt.cols, moe.expert_intermediate, cfg.hidden_size
+                    ));
+                }
+                if gt.dtype != ut.dtype {
+                    return Err(format!("{p} gate/up expert dtype mismatch: {:?} vs {:?}", gt.dtype, ut.dtype));
+                }
+                if gt.had_log2 != ut.had_log2 {
+                    return Err(format!("{p} gate/up expert had_log2 mismatch: {} vs {}", gt.had_log2, ut.had_log2));
+                }
+                validate_moe_had(&g_name, gt.had_log2, cfg.hidden_size)?;
+                validate_moe_had(&d_name, dt.had_log2, moe.expert_intermediate)?;
+                if dt.had_log2 > 0 {
+                    any_moe_down_had = true;
+                }
+
+                let (gu_kind, g_bytes, g_hi1_off, g_sc_off) =
+                    expert_mat_layout(gt.dtype, gt.rows, gt.cols)?;
+                let (_, u_bytes, u_hi1_off, u_sc_off) =
+                    expert_mat_layout(ut.dtype, ut.rows, ut.cols)?;
+                let (down_kind, d_bytes, d_hi1_off, d_sc_off) =
+                    expert_mat_layout(dt.dtype, dt.rows, dt.cols)?;
+
+                let g_base = 0usize;
+                let u_base = align_up(g_bytes as u64, DATA_ALIGN) as usize;
+                let d_base = align_up((u_base + u_bytes) as u64, DATA_ALIGN) as usize;
+                let expert_stride_bytes = align_up((d_base + d_bytes) as u64, DATA_ALIGN) as usize;
+                let max_per_slab = max_slab_bytes / expert_stride_bytes;
+                if max_per_slab == 0 {
+                    return Err(format!(
+                        "{p} single expert size {expert_stride_bytes}B exceeds max slab {max_slab_bytes}B"
+                    ));
+                }
+                let n_slabs = (moe.num_experts + max_per_slab - 1) / max_per_slab;
+                let per_slab = (moe.num_experts + n_slabs - 1) / n_slabs;
+
+                let mut expert_slabs = Vec::with_capacity(n_slabs);
+                let mut e_start = 0usize;
+                while e_start < moe.num_experts {
+                    let e_end = (e_start + per_slab).min(moe.num_experts);
+                    let cnt = e_end - e_start;
+                    let raw_bytes = cnt * expert_stride_bytes;
+                    let upload_bytes = align_up(raw_bytes as u64, 256).max(256) as usize;
+                    exp_stage.resize(upload_bytes, 0);
+                    if upload_bytes > raw_bytes {
+                        exp_stage[raw_bytes..upload_bytes].fill(0);
+                    }
+                    for local_e in 0..cnt {
+                        let eid = e_start + local_e;
+                        let dst = &mut exp_stage[local_e * expert_stride_bytes..(local_e + 1) * expert_stride_bytes];
+                        let g_src = &gt.bytes[eid * gt.expert_stride..eid * gt.expert_stride + g_bytes];
+                        let u_src = &ut.bytes[eid * ut.expert_stride..eid * ut.expert_stride + u_bytes];
+                        let d_src = &dt.bytes[eid * dt.expert_stride..eid * dt.expert_stride + d_bytes];
+                        dst[g_base..g_base + g_bytes].copy_from_slice(g_src);
+                        dst[u_base..u_base + u_bytes].copy_from_slice(u_src);
+                        dst[d_base..d_base + d_bytes].copy_from_slice(d_src);
+                    }
+                    let buf = vk.upload_device_buffer(&exp_stage[..upload_bytes])?;
+                    let moe_slab_idx = moe_slabs.len();
+                    moe_slabs.push(buf);
+                    expert_slabs.push(VkExpertSlabRange {
+                        moe_slab_idx,
+                        e_start: e_start as u32,
+                        e_end: e_end as u32,
+                    });
+                    // Release source mmap pages immediately so peak RSS stays near archive size.
+                    madvise_dontneed_slice(&gt.bytes[e_start * gt.expert_stride..e_end * gt.expert_stride]);
+                    madvise_dontneed_slice(&ut.bytes[e_start * ut.expert_stride..e_end * ut.expert_stride]);
+                    madvise_dontneed_slice(&dt.bytes[e_start * dt.expert_stride..e_end * dt.expert_stride]);
+                    e_start = e_end;
+                }
+
+                (
+                    router_slab_idx,
+                    post_attn_norm_f32,
+                    VkFfnSpec::Moe {
+                        router_slab_idx,
+                        router_vec4: router_f32 / 4,
+                        bias_f32,
+                        gu_kind,
+                        down_kind,
+                        gu_had_log2: gt.had_log2,
+                        down_had_log2: dt.had_log2,
+                        expert_stride_words: (expert_stride_bytes / 4) as u32,
+                        g_qs_rel: (g_base / 4) as u32,
+                        g_hi1_rel: ((g_base + g_hi1_off) / 4) as u32,
+                        g_sc_rel: ((g_base + g_sc_off) / 4) as u32,
+                        u_qs_rel: (u_base / 4) as u32,
+                        u_hi1_rel: ((u_base + u_hi1_off) / 4) as u32,
+                        u_sc_rel: ((u_base + u_sc_off) / 4) as u32,
+                        d_qs_rel: (d_base / 4) as u32,
+                        d_hi1_rel: ((d_base + d_hi1_off) / 4) as u32,
+                        d_sc_rel: ((d_base + d_sc_off) / 4) as u32,
+                        expert_slabs,
+                        shared,
+                    },
+                )
+            } else {
+                let g_name = format!("{p}.ffn_gate.weight");
+                let u_name = format!("{p}.ffn_up.weight");
+                let d_name = format!("{p}.ffn_down.weight");
+                let ffn_gu_bytes = packed_f32_bytes(cfg.hidden_size)
+                    + packed_matrix_bytes(&weights, &g_name)?
+                    + packed_matrix_bytes(&weights, &u_name)?;
+                let gu_slab_idx =
+                    flush_if_needed(&mut slabs, &mut sb, &mut pending_release, ffn_gu_bytes)?;
+                let post_attn_norm_f32 =
+                    sb.push_f32_vec(&weights, &format!("{p}.post_attention_norm.weight"))?;
+                let gate = push_matrix_auto(&mut sb, &weights, &g_name)?;
+                let up = push_matrix_auto(&mut sb, &weights, &u_name)?;
+                if up.had_log2 != gate.had_log2 {
+                    return Err(format!("mismatched had_log2 between {g_name} and {u_name}"));
+                }
+
+                let ffn_down_bytes = packed_matrix_bytes(&weights, &d_name)?;
+                let down_slab_idx =
+                    flush_if_needed(&mut slabs, &mut sb, &mut pending_release, ffn_down_bytes)?;
+                let down = push_matrix_auto(&mut sb, &weights, &d_name)?;
+                pending_release.extend([g_name, u_name, d_name]);
+                (
+                    gu_slab_idx,
+                    post_attn_norm_f32,
+                    VkFfnSpec::Dense {
+                        gu_slab_idx,
+                        down_slab_idx,
+                        gate,
+                        up,
+                        down,
+                    },
+                )
+            };
 
             layers.push(VkQwen35Layer {
                 attn_slab_idx,
-                ffn_gu_slab_idx,
-                ffn_down_slab_idx,
+                post_attn_norm_slab_idx,
                 attn_norm_f32,
                 post_attn_norm_f32,
                 spec,
-                ffn_gate,
-                ffn_up,
-                ffn_down,
+                ffn,
             });
         }
+        drop(exp_stage);
         if !sb.data.is_empty() {
             slabs.push(sb.upload(&vk)?);
+            for name in pending_release.drain(..) {
+                release_matrix_pages(&weights, &name);
+            }
         }
-        for (i, s) in slabs.iter().enumerate() {
+        for (i, s) in slabs.iter().chain(moe_slabs.iter()).enumerate() {
             if s.size > vk.max_storage_buffer_range as usize {
                 return Err(format!(
                     "weight slab {i} size {} exceeds maxStorageBufferRange {}",
@@ -303,6 +673,7 @@ impl Qwen35VulkanModel {
             "output.weight"
         };
         let lm_chunks = build_lm_head_chunks_auto(&vk, &weights, lm_name)?;
+        release_matrix_pages(&weights, lm_name);
 
         Ok(Self {
             weights,
@@ -310,12 +681,14 @@ impl Qwen35VulkanModel {
             tokenizer,
             vk,
             slabs,
+            moe_slabs,
             layers,
             final_norm_slab,
             final_norm_f32,
             lm_chunks,
             state_total_f32: st_f32,
             num_kv_bufs,
+            any_moe_down_had,
             max_ctx,
         })
     }
@@ -331,6 +704,9 @@ impl Qwen35VulkanModel {
 impl Drop for Qwen35VulkanModel {
     fn drop(&mut self) {
         for s in self.slabs.drain(..) {
+            self.vk.free_buffer(s);
+        }
+        for s in self.moe_slabs.drain(..) {
             self.vk.free_buffer(s);
         }
         for c in self.lm_chunks.drain(..) {
@@ -387,6 +763,14 @@ pub struct Qwen35VulkanSession {
     off_mlp_act: u32,
     off_mlp_up: u32,
     off_rot: u32,
+    // MoE decode/verify scratch regions inside act_buf and metadata buffer
+    moe_meta_buf: Option<VkBuf>,
+    off_router_logits: u32,
+    off_moe_mid: u32,
+    off_moe_mid_rot: u32,
+    off_moe_out: u32,
+    moe_ids_u32: u32,
+    moe_w_f32: u32,
     // Per-DeltaNet-layer replay region inside act_buf: [qkv(VMAX*qkv_dim), alpha(VMAX*n_vh), beta(VMAX*n_vh)]
     off_dn_replay: u32,
     dn_replay_qkv_stride: u32,
@@ -490,10 +874,36 @@ impl Qwen35VulkanSession {
         let off_v = cur; cur = align16(cur + (VMAX * kv_dim) as u32);
         let off_attn_out = cur; cur = align16(cur + (VMAX * q_dim.max(inner)) as u32);
         let off_o = cur; cur = align16(cur + (VMAX * hs) as u32);
-        let off_mlp_act = cur; cur = align16(cur + (VMAX * inter) as u32);
-        let off_mlp_up = cur; cur = align16(cur + (VMAX * inter) as u32);
-        let max_rot = hs.max(inter).max(q_dim).max(inner).max(16);
+        let moe_shared_inter = cfg.moe.as_ref().map(|m| m.shared_intermediate).unwrap_or(0);
+        let mlp_inter = inter.max(moe_shared_inter);
+        let off_mlp_act = cur; cur = align16(cur + (VMAX * mlp_inter) as u32);
+        let off_mlp_up = cur; cur = align16(cur + (VMAX * mlp_inter) as u32);
+        let max_rot = hs.max(mlp_inter).max(q_dim).max(inner).max(16);
         let off_rot = cur; cur = align16(cur + (VMAX * max_rot) as u32);
+
+        let (moe_meta_buf, off_router_logits, off_moe_mid, off_moe_mid_rot, off_moe_out, moe_ids_u32, moe_w_f32) =
+            if let Some(moe) = &cfg.moe {
+                let r_off = cur;
+                cur = align16(cur + (VMAX * moe.num_experts) as u32);
+                let mid_off = cur;
+                cur = align16(cur + (VMAX * moe.top_k * moe.expert_intermediate) as u32);
+                let mid_rot_off = if model.any_moe_down_had {
+                    let o = cur;
+                    cur = align16(cur + (VMAX * moe.top_k * moe.expert_intermediate) as u32);
+                    o
+                } else {
+                    mid_off
+                };
+                let out_off = cur;
+                cur = align16(cur + (VMAX * moe.top_k * hs) as u32);
+                let ids_off = 0u32;
+                let w_off = align16((VMAX * moe.top_k) as u32);
+                let meta_words = align16(w_off + (VMAX * moe.top_k) as u32).max(64);
+                let buf = model.vk.alloc_buffer(meta_words as usize * 4, false)?;
+                (Some(buf), r_off, mid_off, mid_rot_off, out_off, ids_off, w_off)
+            } else {
+                (None, 0, 0, 0, 0, 0, 0)
+            };
 
         let dn_layers = model.layers.iter().filter(|l| matches!(l.spec, VkLayerSpec::DeltaNet { .. })).count();
         let dn_replay_qkv_stride = align16((VMAX * qkv_dim) as u32);
@@ -545,6 +955,13 @@ impl Qwen35VulkanSession {
             off_mlp_act,
             off_mlp_up,
             off_rot,
+            moe_meta_buf,
+            off_router_logits,
+            off_moe_mid,
+            off_moe_mid_rot,
+            off_moe_out,
+            moe_ids_u32,
+            moe_w_f32,
             off_dn_replay,
             dn_replay_qkv_stride,
             dn_replay_ab_stride,
@@ -749,8 +1166,7 @@ impl Qwen35VulkanSession {
         let mut dn_idx = 0u32;
         for (l_idx, layer) in m.layers.iter().enumerate() {
             let attn_slab = &m.slabs[layer.attn_slab_idx];
-            let ffn_gu_slab = &m.slabs[layer.ffn_gu_slab_idx];
-            let ffn_down_slab = &m.slabs[layer.ffn_down_slab_idx];
+            let post_attn_norm_slab = &m.slabs[layer.post_attn_norm_slab_idx];
 
             match &layer.spec {
                 VkLayerSpec::DeltaNet {
@@ -950,7 +1366,7 @@ impl Qwen35VulkanSession {
             // Fused residual add (h += o) + post-attention RMSNorm
             vk.dispatch(
                 &vk.p_rmsnorm_fuse,
-                &[&self.act_buf, attn_slab, ffn_gu_slab],
+                &[&self.act_buf, attn_slab, post_attn_norm_slab],
                 &RmsNormFusePush {
                     group_size: hs_u,
                     x_off: self.off_o,
@@ -967,39 +1383,252 @@ impl Qwen35VulkanSession {
             vk.barrier();
             if prof { vk.prof_mark("norm"); }
 
-            let mlp_x = if layer.ffn_gate.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, layer.ffn_gate.had_log2)?;
-                vk.barrier();
-                self.off_rot
-            } else {
-                self.off_norm
-            };
-            vk.dispatch_mat_verify_glu(
-                ffn_gu_slab,
-                &layer.ffn_gate,
-                &layer.ffn_up,
-                &self.act_buf,
-                &self.act_buf,
-                mlp_x / 4,
-                self.off_mlp_act,
-                self.off_mlp_up,
-                b_u,
-                layer.ffn_gate.rows,
-                0,
-            )?;
-            vk.barrier();
-            if prof { vk.prof_mark("ffn_gu"); }
+            match &layer.ffn {
+                VkFfnSpec::Dense { gu_slab_idx, down_slab_idx, gate, up, down } => {
+                    let ffn_gu_slab = &m.slabs[*gu_slab_idx];
+                    let ffn_down_slab = &m.slabs[*down_slab_idx];
+                    let mlp_x = if gate.had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, gate.had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_norm
+                    };
+                    vk.dispatch_mat_verify_glu(
+                        ffn_gu_slab,
+                        gate,
+                        up,
+                        &self.act_buf,
+                        &self.act_buf,
+                        mlp_x / 4,
+                        self.off_mlp_act,
+                        self.off_mlp_up,
+                        b_u,
+                        gate.rows,
+                        0,
+                    )?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("ffn_gu"); }
 
-            let down_x = if layer.ffn_down.had_log2 > 0 {
-                vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * layer.ffn_down.cols, layer.ffn_down.had_log2)?;
-                vk.barrier();
-                self.off_rot
-            } else {
-                self.off_mlp_act
-            };
-            vk.dispatch_mat_verify(ffn_down_slab, &layer.ffn_down, None, &self.act_buf, &self.act_buf, down_x / 4, self.off_o, b_u, layer.ffn_down.rows, 1.0, 0, 0)?;
-            vk.barrier();
-            if prof { vk.prof_mark("ffn_down"); }
+                    let down_x = if down.had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * down.cols, down.had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_mlp_act
+                    };
+                    vk.dispatch_mat_verify(ffn_down_slab, down, None, &self.act_buf, &self.act_buf, down_x / 4, self.off_o, b_u, down.rows, 1.0, 0, 0)?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("ffn_down"); }
+                }
+                VkFfnSpec::Moe {
+                    router_slab_idx,
+                    router_vec4,
+                    bias_f32,
+                    gu_kind,
+                    down_kind,
+                    gu_had_log2,
+                    down_had_log2,
+                    expert_stride_words,
+                    g_qs_rel,
+                    g_hi1_rel,
+                    g_sc_rel,
+                    u_qs_rel,
+                    u_hi1_rel,
+                    u_sc_rel,
+                    d_qs_rel,
+                    d_hi1_rel,
+                    d_sc_rel,
+                    expert_slabs,
+                    shared,
+                } => {
+                    let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                    let moe_meta = self.moe_meta_buf.as_ref().expect("MoE layer requires moe_meta_buf");
+                    let router_slab = &m.slabs[*router_slab_idx];
+                    let num_exp_u = moe_cfg.num_experts as u32;
+                    let top_k_u = moe_cfg.top_k as u32;
+                    let exp_inter_u = moe_cfg.expert_intermediate as u32;
+
+                    if let Some(sh) = shared {
+                        let sh_in = if sh.gate.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, sh.gate.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_norm
+                        };
+                        vk.dispatch_mat_verify_glu(
+                            &m.slabs[sh.gu_slab_idx],
+                            &sh.gate,
+                            &sh.up,
+                            &self.act_buf,
+                            &self.act_buf,
+                            sh_in / 4,
+                            self.off_mlp_act,
+                            self.off_mlp_up,
+                            b_u,
+                            sh.gate.rows,
+                            0,
+                        )?;
+                    }
+                    vk.dispatch(
+                        &vk.p_f32_gemv,
+                        &[router_slab, &self.act_buf, &self.act_buf],
+                        &F32GemvPush {
+                            rows: num_exp_u,
+                            cols: hs_u,
+                            w_vec4_off: *router_vec4,
+                            x_vec4_off: self.off_norm / 4,
+                            y_f32_off: self.off_router_logits,
+                        },
+                        num_exp_u, b_u, 1,
+                    )?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("moe_route"); }
+
+                    vk.dispatch(
+                        &vk.p_moe_topk,
+                        &[&self.act_buf, router_slab, moe_meta, moe_meta],
+                        &MoeTopkPush {
+                            num_experts: num_exp_u,
+                            top_k: top_k_u,
+                            logits_off: self.off_router_logits,
+                            bias_off: *bias_f32,
+                            ids_off: self.moe_ids_u32,
+                            weights_off: self.moe_w_f32,
+                            routed_scaling: moe_cfg.routed_scaling,
+                            norm_eps: moe_cfg.norm_eps,
+                        },
+                        b_u, 1, 1,
+                    )?;
+                    if let Some(sh) = shared {
+                        let sh_down_x = if sh.down.had_log2 > 0 {
+                            vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mlp_act, self.off_rot, b_u * sh.down.cols, sh.down.had_log2)?;
+                            vk.barrier();
+                            self.off_rot
+                        } else {
+                            self.off_mlp_act
+                        };
+                        vk.dispatch_mat_verify(
+                            &m.slabs[sh.down_slab_idx],
+                            &sh.down,
+                            None,
+                            &self.act_buf,
+                            &self.act_buf,
+                            sh_down_x / 4,
+                            self.off_o,
+                            b_u,
+                            sh.down.rows,
+                            1.0,
+                            0,
+                            0,
+                        )?;
+                    }
+                    vk.barrier();
+
+                    let routed_in = if *gu_had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_norm, self.off_rot, b_u * hs_u, *gu_had_log2)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_norm
+                    };
+                    let glu_pipe = match gu_kind {
+                        MatKind::Q4G32 => &vk.p_moe_q4_glu[0],
+                        MatKind::Q3G32 => &vk.p_moe_q3_glu[0],
+                        MatKind::Q2G32 => &vk.p_moe_q2g32_glu[0],
+                        other => return Err(format!("unsupported MoE gate/up expert kind {other:?}")),
+                    };
+                    let glu_gx = (exp_inter_u + 3) / 4;
+                    for es in expert_slabs {
+                        vk.dispatch(
+                            glu_pipe,
+                            &[&m.moe_slabs[es.moe_slab_idx], &self.act_buf, &self.act_buf, moe_meta],
+                            &MoeGluPush {
+                                rows: exp_inter_u,
+                                cols: hs_u,
+                                e_start: es.e_start,
+                                e_end: es.e_end,
+                                expert_stride_words: *expert_stride_words,
+                                g_qs_rel: *g_qs_rel,
+                                g_hi1_rel: *g_hi1_rel,
+                                g_sc_rel: *g_sc_rel,
+                                u_qs_rel: *u_qs_rel,
+                                u_hi1_rel: *u_hi1_rel,
+                                u_sc_rel: *u_sc_rel,
+                                x_vec4_off: routed_in / 4,
+                                y_f32_off: self.off_moe_mid,
+                                route_ids_off: self.moe_ids_u32,
+                                counts_off: 0,
+                                slots_off: 0,
+                                batch: b_u,
+                                top_k: top_k_u,
+                            },
+                            glu_gx, top_k_u, b_u,
+                        )?;
+                    }
+                    vk.barrier();
+                    if prof { vk.prof_mark("moe_glu"); }
+
+                    let routed_mid = if *down_had_log2 > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_moe_mid, self.off_moe_mid_rot, b_u * top_k_u * exp_inter_u, *down_had_log2)?;
+                        vk.barrier();
+                        self.off_moe_mid_rot
+                    } else {
+                        self.off_moe_mid
+                    };
+                    let down_pipe = match down_kind {
+                        MatKind::Q4G32 => &vk.p_moe_q4_down[0],
+                        MatKind::Q3G32 => &vk.p_moe_q3_down[0],
+                        MatKind::Q2G32 => &vk.p_moe_q2g32_down[0],
+                        other => return Err(format!("unsupported MoE down expert kind {other:?}")),
+                    };
+                    let down_gx = (hs_u + 3) / 4;
+                    for es in expert_slabs {
+                        vk.dispatch(
+                            down_pipe,
+                            &[&m.moe_slabs[es.moe_slab_idx], &self.act_buf, &self.act_buf, moe_meta, moe_meta],
+                            &MoeDownPush {
+                                rows: hs_u,
+                                cols: exp_inter_u,
+                                e_start: es.e_start,
+                                e_end: es.e_end,
+                                expert_stride_words: *expert_stride_words,
+                                d_qs_rel: *d_qs_rel,
+                                d_hi1_rel: *d_hi1_rel,
+                                d_sc_rel: *d_sc_rel,
+                                x_vec4_off: routed_mid / 4,
+                                y_f32_off: self.off_moe_out,
+                                route_ids_off: self.moe_ids_u32,
+                                route_w_off: self.moe_w_f32,
+                                counts_off: 0,
+                                slots_off: 0,
+                                batch: b_u,
+                                top_k: top_k_u,
+                            },
+                            down_gx, top_k_u, b_u,
+                        )?;
+                    }
+                    vk.barrier();
+                    if prof { vk.prof_mark("moe_down"); }
+
+                    vk.dispatch(
+                        &vk.p_moe_reduce,
+                        &[&self.act_buf, &self.act_buf],
+                        &MoeReducePush {
+                            hs: hs_u,
+                            top_k: top_k_u,
+                            moe_out_off: self.off_moe_out,
+                            shared_off: if shared.is_some() { self.off_o } else { u32::MAX },
+                            dst_off: self.off_o,
+                            batch: b_u,
+                        },
+                        (hs_u + 63) / 64, b_u, 1,
+                    )?;
+                    vk.barrier();
+                    if prof { vk.prof_mark("moe_red"); }
+                }
+            }
 
             // Fused residual add (h += o) + next layer's attn_norm (or final_norm on last layer)!
             let (next_w2_slab, next_w2_off) = if l_idx + 1 < m.layers.len() {
@@ -1008,11 +1637,11 @@ impl Qwen35VulkanSession {
             } else if compute_logits {
                 (&m.final_norm_slab, m.final_norm_f32)
             } else {
-                (ffn_down_slab, u32::MAX)
+                (attn_slab, u32::MAX)
             };
             vk.dispatch(
                 &vk.p_rmsnorm_fuse,
-                &[&self.act_buf, ffn_down_slab, next_w2_slab],
+                &[&self.act_buf, attn_slab, next_w2_slab],
                 &RmsNormFusePush {
                     group_size: hs_u,
                     x_off: self.off_o,
@@ -1392,15 +2021,17 @@ impl Qwen35VulkanSession {
         let kv_u = kv_dim as u32;
         let eps = cfg.rms_norm_eps;
 
-        // Allocate temporary batched activation buffer (cap 4B models to 64 tok/submit so thermally
-        // clamped mobile GPUs never trip Android's ~3.5s KGSL watchdog on 32-layer DeltaNet prefill)
-        let default_batch = if cfg.hidden_size >= 2560 { 64 } else { PREFILL_BATCH };
+        // Allocate temporary batched activation buffer (cap 4B and MoE models to 64 tok/submit so
+        // thermally clamped mobile GPUs never trip Android's ~3.5s KGSL watchdog)
+        let default_batch = if cfg.hidden_size >= 2560 || cfg.moe.is_some() { 64 } else { PREFILL_BATCH };
         let batch_cap = std::env::var("AEGON_VK_PREFILL_BATCH")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|v| v.clamp(16, PREFILL_BATCH))
             .unwrap_or(default_batch);
         let bmax = rows.len().min(batch_cap);
+        let moe_shared_inter = cfg.moe.as_ref().map(|x| x.shared_intermediate).unwrap_or(0);
+        let mlp_inter = inter.max(moe_shared_inter);
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
         let b_h = cur; cur = align16(cur + (bmax * hs) as u32);
@@ -1414,11 +2045,31 @@ impl Qwen35VulkanSession {
         let b_v = cur; cur = align16(cur + (bmax * kv_dim) as u32);
         let b_attn = cur; cur = align16(cur + (bmax * q_dim.max(inner)) as u32);
         let b_o = cur; cur = align16(cur + (bmax * hs) as u32);
-        let b_gate = cur; cur = align16(cur + (bmax * inter) as u32);
-        let b_up = cur; cur = align16(cur + (bmax * inter) as u32);
-        let b_act = cur; cur = align16(cur + (bmax * inter) as u32);
-        let max_q_cols = hs.max(inter).max(inner).max(q_dim);
+        let b_gate = cur; cur = align16(cur + (bmax * mlp_inter) as u32);
+        let b_up = cur; cur = align16(cur + (bmax * mlp_inter) as u32);
+        let b_act = cur; cur = align16(cur + (bmax * mlp_inter) as u32);
+        let max_q_cols = hs.max(mlp_inter).max(inner).max(q_dim);
         let b_rot = cur; cur = align16(cur + (bmax * max_q_cols) as u32);
+        let (b_router_logits, b_moe_mid, b_moe_mid_rot, b_moe_out, bm_ids_u32, bm_w_f32, bm_counts_u32, bm_slots_u32, bm_total) =
+            if let Some(moe) = &cfg.moe {
+                let rl = cur; cur = align16(cur + (bmax * moe.num_experts) as u32);
+                let mid = cur; cur = align16(cur + (bmax * moe.top_k * moe.expert_intermediate) as u32);
+                let mid_rot = if m.any_moe_down_had {
+                    let o = cur; cur = align16(cur + (bmax * moe.top_k * moe.expert_intermediate) as u32);
+                    o
+                } else {
+                    mid
+                };
+                let mout = cur; cur = align16(cur + (bmax * moe.top_k * hs) as u32);
+                let ids = 0u32;
+                let w = align16((bmax * moe.top_k) as u32);
+                let cnts = align16(w + (bmax * moe.top_k) as u32);
+                let sls = align16(cnts + moe.num_experts as u32);
+                let tot = align16(sls + (moe.num_experts * bmax) as u32).max(64);
+                (rl, mid, mid_rot, mout, ids, w, cnts, sls, tot)
+            } else {
+                (0, 0, 0, 0, 0, 0, 0, 0, 0)
+            };
         let rope_words = align16((2 + 3 * bmax) as u32);
         let b_rope = cur; cur = align16(cur + rope_words);
 
@@ -1427,6 +2078,11 @@ impl Qwen35VulkanSession {
         let batch_in = vk.alloc_buffer((in_rope_f32 + rope_words) as usize * 4, true)?;
         let batch_q = vk.alloc_buffer(bmax * max_q_cols, false)?;
         let batch_m = vk.alloc_buffer(bmax * (max_q_cols / 32) * 8, false)?;
+        let batch_moe_meta = if bm_total > 0 {
+            Some(vk.alloc_buffer(bm_total as usize * 4, false)?)
+        } else {
+            None
+        };
         let mut h_batch = vec![0.0f32; bmax * hs];
         let mut rope_batch = vec![0.0f32; 2 + 3 * bmax];
 
@@ -1508,8 +2164,7 @@ impl Qwen35VulkanSession {
 
                 for (l_idx, layer) in m.layers.iter().enumerate() {
                     let attn_slab = &m.slabs[layer.attn_slab_idx];
-                    let ffn_gu_slab = &m.slabs[layer.ffn_gu_slab_idx];
-                    let ffn_down_slab = &m.slabs[layer.ffn_down_slab_idx];
+                    let post_attn_norm_slab = &m.slabs[layer.post_attn_norm_slab_idx];
 
                     // b_norm already holds rmsnorm(b_h, layer.attn_norm)!
                     match &layer.spec {
@@ -1675,7 +2330,7 @@ impl Qwen35VulkanSession {
                     // Fused residual add + post-attention RMSNorm (1 barrier instead of 2!)
                     vk.dispatch(
                         &vk.p_rmsnorm_fuse,
-                        &[&batch_act, attn_slab, ffn_gu_slab],
+                        &[&batch_act, attn_slab, post_attn_norm_slab],
                         &RmsNormFusePush {
                             group_size: hs_u,
                             x_off: b_o,
@@ -1690,33 +2345,236 @@ impl Qwen35VulkanSession {
                         b_u, 1, 1,
                     )?;
                     vk.barrier();
-                    let mlp_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, layer.ffn_gate.had_log2, &[&layer.ffn_gate, &layer.ffn_up])?;
 
-                    vk.dispatch_mat_gemm(ffn_gu_slab, &layer.ffn_gate, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_gate, b_u, layer.ffn_gate.rows)?;
-                    vk.dispatch_mat_gemm(ffn_gu_slab, &layer.ffn_up, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_up, b_u, layer.ffn_up.rows)?;
-                    vk.barrier();
+                    match &layer.ffn {
+                        VkFfnSpec::Dense { gu_slab_idx, down_slab_idx, gate, up, down } => {
+                            let ffn_gu_slab = &m.slabs[*gu_slab_idx];
+                            let ffn_down_slab = &m.slabs[*down_slab_idx];
+                            let mlp_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, gate.had_log2, &[gate, up])?;
 
-                    vk.dispatch(
-                        &vk.p_act_mul,
-                        &[&batch_act, &batch_act, &batch_act],
-                        &ActMulPush { count: b_u * inter_u, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
-                        (b_u * inter_u + 63) / 64, 1, 1,
-                    )?;
-                    vk.barrier();
-                    let down_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_act, b_rot, inter_u, b_u, layer.ffn_down.had_log2, &[&layer.ffn_down])?;
+                            vk.dispatch_mat_gemm(ffn_gu_slab, gate, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_gate, b_u, gate.rows)?;
+                            vk.dispatch_mat_gemm(ffn_gu_slab, up, None, &batch_act, &batch_q, &batch_m, &batch_act, mlp_x, b_up, b_u, up.rows)?;
+                            vk.barrier();
 
-                    vk.dispatch_mat_gemm(ffn_down_slab, &layer.ffn_down, None, &batch_act, &batch_q, &batch_m, &batch_act, down_x, b_o, b_u, layer.ffn_down.rows)?;
-                    vk.barrier();
+                            vk.dispatch(
+                                &vk.p_act_mul,
+                                &[&batch_act, &batch_act, &batch_act],
+                                &ActMulPush { count: b_u * inter_u, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
+                                (b_u * inter_u + 63) / 64, 1, 1,
+                            )?;
+                            vk.barrier();
+                            let down_x = vk.prepare_batch_input(&batch_act, &batch_q, &batch_m, b_act, b_rot, inter_u, b_u, down.had_log2, &[down])?;
+
+                            vk.dispatch_mat_gemm(ffn_down_slab, down, None, &batch_act, &batch_q, &batch_m, &batch_act, down_x, b_o, b_u, down.rows)?;
+                            vk.barrier();
+                        }
+                        VkFfnSpec::Moe {
+                            router_slab_idx,
+                            router_vec4,
+                            bias_f32,
+                            gu_kind,
+                            down_kind,
+                            gu_had_log2,
+                            down_had_log2,
+                            expert_stride_words,
+                            g_qs_rel,
+                            g_hi1_rel,
+                            g_sc_rel,
+                            u_qs_rel,
+                            u_hi1_rel,
+                            u_sc_rel,
+                            d_qs_rel,
+                            d_hi1_rel,
+                            d_sc_rel,
+                            expert_slabs,
+                            shared,
+                        } => {
+                            let moe_cfg = cfg.moe.as_ref().expect("MoE layer requires moe config");
+                            let moe_meta = batch_moe_meta.as_ref().expect("MoE layer requires batch_moe_meta");
+                            let router_slab = &m.slabs[*router_slab_idx];
+                            let num_exp_u = moe_cfg.num_experts as u32;
+                            let top_k_u = moe_cfg.top_k as u32;
+                            let exp_inter_u = moe_cfg.expert_intermediate as u32;
+
+                            if let Some(sh) = shared {
+                                let sh_in = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_norm, b_rot, hs_u, b_u, sh.gate.had_log2, &[&sh.gate, &sh.up],
+                                )?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.gate, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_gate, b_u, sh.gate.rows)?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.gu_slab_idx], &sh.up, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_in, b_up, b_u, sh.up.rows)?;
+                            }
+                            vk.dispatch(
+                                &vk.p_f32_gemv,
+                                &[router_slab, &batch_act, &batch_act],
+                                &F32GemvPush {
+                                    rows: num_exp_u,
+                                    cols: hs_u,
+                                    w_vec4_off: *router_vec4,
+                                    x_vec4_off: b_norm / 4,
+                                    y_f32_off: b_router_logits,
+                                },
+                                num_exp_u, b_u, 1,
+                            )?;
+                            vk.barrier();
+
+                            vk.dispatch(
+                                &vk.p_moe_topk,
+                                &[&batch_act, router_slab, moe_meta, moe_meta],
+                                &MoeTopkPush {
+                                    num_experts: num_exp_u,
+                                    top_k: top_k_u,
+                                    logits_off: b_router_logits,
+                                    bias_off: *bias_f32,
+                                    ids_off: bm_ids_u32,
+                                    weights_off: bm_w_f32,
+                                    routed_scaling: moe_cfg.routed_scaling,
+                                    norm_eps: moe_cfg.norm_eps,
+                                },
+                                b_u, 1, 1,
+                            )?;
+                            if let Some(sh) = shared {
+                                let sh_cnt = b_u * sh.gate.rows;
+                                vk.dispatch(
+                                    &vk.p_act_mul,
+                                    &[&batch_act, &batch_act, &batch_act],
+                                    &ActMulPush { count: sh_cnt, a_off: b_gate, b_off: b_up, d_off: b_act, mode: 0, alpha: 1.0, b_stride: 0 },
+                                    (sh_cnt + 63) / 64, 1, 1,
+                                )?;
+                            }
+                            vk.barrier();
+
+                            vk.dispatch(
+                                &vk.p_moe_group,
+                                &[moe_meta, moe_meta],
+                                &MoeGroupPush {
+                                    num_experts: num_exp_u,
+                                    batch: b_u,
+                                    top_k: top_k_u,
+                                    ids_off: bm_ids_u32,
+                                    counts_off: bm_counts_u32,
+                                    slots_off: bm_slots_u32,
+                                },
+                                num_exp_u, 1, 1,
+                            )?;
+                            if let Some(sh) = shared {
+                                let sh_down_x = vk.prepare_batch_input(
+                                    &batch_act, &batch_q, &batch_m, b_act, b_rot, sh.down.cols, b_u, sh.down.had_log2, &[&sh.down],
+                                )?;
+                                vk.dispatch_mat_gemm(&m.slabs[sh.down_slab_idx], &sh.down, None, &batch_act, &batch_q, &batch_m, &batch_act, sh_down_x, b_o, b_u, sh.down.rows)?;
+                            }
+                            vk.barrier();
+
+                            let routed_in = if *gu_had_log2 > 0 {
+                                vk.cmd_fwht(&batch_act, &batch_act, b_norm, b_rot, b_u * hs_u, *gu_had_log2)?;
+                                vk.barrier();
+                                b_rot
+                            } else {
+                                b_norm
+                            };
+                            let glu_pipe = match gu_kind {
+                                MatKind::Q4G32 => &vk.p_moe_q4_glu[1],
+                                MatKind::Q3G32 => &vk.p_moe_q3_glu[1],
+                                MatKind::Q2G32 => &vk.p_moe_q2g32_glu[1],
+                                other => return Err(format!("unsupported MoE gate/up expert kind {other:?}")),
+                            };
+                            let glu_gx = (exp_inter_u + 3) / 4;
+                            let gz = (b_u + 7) / 8;
+                            for es in expert_slabs {
+                                vk.dispatch(
+                                    glu_pipe,
+                                    &[&m.moe_slabs[es.moe_slab_idx], &batch_act, &batch_act, moe_meta],
+                                    &MoeGluPush {
+                                        rows: exp_inter_u,
+                                        cols: hs_u,
+                                        e_start: es.e_start,
+                                        e_end: es.e_end,
+                                        expert_stride_words: *expert_stride_words,
+                                        g_qs_rel: *g_qs_rel,
+                                        g_hi1_rel: *g_hi1_rel,
+                                        g_sc_rel: *g_sc_rel,
+                                        u_qs_rel: *u_qs_rel,
+                                        u_hi1_rel: *u_hi1_rel,
+                                        u_sc_rel: *u_sc_rel,
+                                        x_vec4_off: routed_in / 4,
+                                        y_f32_off: b_moe_mid,
+                                        route_ids_off: bm_ids_u32,
+                                        counts_off: bm_counts_u32,
+                                        slots_off: bm_slots_u32,
+                                        batch: b_u,
+                                        top_k: top_k_u,
+                                    },
+                                    glu_gx, es.e_end - es.e_start, gz,
+                                )?;
+                            }
+                            vk.barrier();
+
+                            let routed_mid = if *down_had_log2 > 0 {
+                                vk.cmd_fwht(&batch_act, &batch_act, b_moe_mid, b_moe_mid_rot, b_u * top_k_u * exp_inter_u, *down_had_log2)?;
+                                vk.barrier();
+                                b_moe_mid_rot
+                            } else {
+                                b_moe_mid
+                            };
+                            let down_pipe = match down_kind {
+                                MatKind::Q4G32 => &vk.p_moe_q4_down[1],
+                                MatKind::Q3G32 => &vk.p_moe_q3_down[1],
+                                MatKind::Q2G32 => &vk.p_moe_q2g32_down[1],
+                                other => return Err(format!("unsupported MoE down expert kind {other:?}")),
+                            };
+                            let down_gx = (hs_u + 3) / 4;
+                            for es in expert_slabs {
+                                vk.dispatch(
+                                    down_pipe,
+                                    &[&m.moe_slabs[es.moe_slab_idx], &batch_act, &batch_act, moe_meta, moe_meta],
+                                    &MoeDownPush {
+                                        rows: hs_u,
+                                        cols: exp_inter_u,
+                                        e_start: es.e_start,
+                                        e_end: es.e_end,
+                                        expert_stride_words: *expert_stride_words,
+                                        d_qs_rel: *d_qs_rel,
+                                        d_hi1_rel: *d_hi1_rel,
+                                        d_sc_rel: *d_sc_rel,
+                                        x_vec4_off: routed_mid / 4,
+                                        y_f32_off: b_moe_out,
+                                        route_ids_off: bm_ids_u32,
+                                        route_w_off: bm_w_f32,
+                                        counts_off: bm_counts_u32,
+                                        slots_off: bm_slots_u32,
+                                        batch: b_u,
+                                        top_k: top_k_u,
+                                    },
+                                    down_gx, es.e_end - es.e_start, gz,
+                                )?;
+                            }
+                            vk.barrier();
+
+                            vk.dispatch(
+                                &vk.p_moe_reduce,
+                                &[&batch_act, &batch_act],
+                                &MoeReducePush {
+                                    hs: hs_u,
+                                    top_k: top_k_u,
+                                    moe_out_off: b_moe_out,
+                                    shared_off: if shared.is_some() { b_o } else { u32::MAX },
+                                    dst_off: b_o,
+                                    batch: b_u,
+                                },
+                                (hs_u + 63) / 64, b_u, 1,
+                            )?;
+                            vk.barrier();
+                        }
+                    }
 
                     let (next_w2_slab, next_w2_off) = if l_idx + 1 < m.layers.len() {
                         let nl = &m.layers[l_idx + 1];
                         (&m.slabs[nl.attn_slab_idx], nl.attn_norm_f32)
                     } else {
-                        (ffn_down_slab, u32::MAX)
+                        (attn_slab, u32::MAX)
                     };
                     vk.dispatch(
                         &vk.p_rmsnorm_fuse,
-                        &[&batch_act, ffn_down_slab, next_w2_slab],
+                        &[&batch_act, attn_slab, next_w2_slab],
                         &RmsNormFusePush {
                             group_size: hs_u,
                             x_off: b_o,
@@ -1871,6 +2729,9 @@ impl Qwen35VulkanSession {
         vk.free_buffer(batch_in);
         vk.free_buffer(batch_q);
         vk.free_buffer(batch_m);
+        if let Some(b) = batch_moe_meta {
+            vk.free_buffer(b);
+        }
         res
     }
 
@@ -3129,6 +3990,7 @@ impl Drop for Qwen35VulkanSession {
         if b4.buffer != 0 { vk.free_buffer(b4); }
         if b5.buffer != 0 { vk.free_buffer(b5); }
         if b6.buffer != 0 { vk.free_buffer(b6); }
+        if let Some(b) = self.moe_meta_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_io_buf.take() { vk.free_buffer(b); }
         if let Some(b) = self.verify_snap_buf.take() { vk.free_buffer(b); }
         if let Some(b) = join_host_staging(&mut self.pending_staging) { vk.free_host_buffer(b); }

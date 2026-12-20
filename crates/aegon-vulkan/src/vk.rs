@@ -677,6 +677,15 @@ const SPV_SOFTCAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_softcap.
 const SPV_ARGMAX_S1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_argmax_s1.spv"));
 const SPV_ARGMAX_S2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_argmax_s2.spv"));
 const SPV_QUANT_ACT_VERIFY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_act_verify.spv"));
+const SPV_MOE_TOPK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_topk.spv"));
+const SPV_MOE_GROUP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_group.spv"));
+const SPV_MOE_REDUCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_reduce.spv"));
+const SPV_MOE_Q4_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q4_glu.spv"));
+const SPV_MOE_Q4_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q4_down.spv"));
+const SPV_MOE_Q3_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q3_glu.spv"));
+const SPV_MOE_Q3_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q3_down.spv"));
+const SPV_MOE_Q2G32_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q2g32_glu.spv"));
+const SPV_MOE_Q2G32_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q2g32_down.spv"));
 const SPV_Q3G32_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a.spv"));
 const SPV_Q3G32_VERIFY_DP4A_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_glu.spv"));
 const SPV_Q4_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a.spv"));
@@ -1432,6 +1441,15 @@ pub struct VkContext {
     pub p_argmax_s1: VkPipelineObj,
     pub p_argmax_s2: VkPipelineObj,
     pub p_quant_act_verify: VkPipelineObj,
+    pub p_moe_topk: VkPipelineObj,
+    pub p_moe_group: VkPipelineObj,
+    pub p_moe_reduce: VkPipelineObj,
+    pub p_moe_q4_glu: [VkPipelineObj; 2],
+    pub p_moe_q4_down: [VkPipelineObj; 2],
+    pub p_moe_q3_glu: [VkPipelineObj; 2],
+    pub p_moe_q3_down: [VkPipelineObj; 2],
+    pub p_moe_q2g32_glu: [VkPipelineObj; 2],
+    pub p_moe_q2g32_down: [VkPipelineObj; 2],
     // Function pointers
     destroy_instance: PfnDestroyInstance,
     destroy_device: PfnDestroyDevice,
@@ -2137,6 +2155,9 @@ impl VkContext {
             SPV_Q2G32_VERIFY_GEMM, SPV_Q2G32_VERIFY_GEMM_GLU,
             SPV_Q2G64_VERIFY_GEMM, SPV_Q2G64_VERIFY_GEMM_GLU,
             SPV_CONV_SILU_VERIFY, SPV_DELTANET_VERIFY, SPV_SOFTCAP, SPV_ARGMAX_S1, SPV_ARGMAX_S2,
+            SPV_MOE_TOPK, SPV_MOE_GROUP, SPV_MOE_REDUCE,
+            SPV_MOE_Q4_GLU, SPV_MOE_Q4_DOWN, SPV_MOE_Q3_GLU, SPV_MOE_Q3_DOWN,
+            SPV_MOE_Q2G32_GLU, SPV_MOE_Q2G32_DOWN,
         ] {
             for &b in spv {
                 cache_sig = (cache_sig ^ b as u64).wrapping_mul(0x100000001b3);
@@ -2535,6 +2556,32 @@ impl VkContext {
         let p_argmax_s1 = make_pipe(SPV_ARGMAX_S1, 3, std::mem::size_of::<crate::ops::ArgmaxS1Push>() as u32)?;
         let p_argmax_s2 = make_pipe(SPV_ARGMAX_S2, 3, std::mem::size_of::<crate::ops::ArgmaxS2Push>() as u32)?;
         let p_quant_act_verify = make_pipe(SPV_QUANT_ACT_VERIFY, 3, 16)?;
+        let make_pipe_spec2 = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<[VkPipelineObj; 2], String> {
+            let sm = make_shader(spv)?;
+            let mut out = Vec::with_capacity(2);
+            for spec in [0u32, 1u32] {
+                match make_pipe_from_sm(sm, num_bindings, push_bytes, 0, pipe_cache, &[spec]) {
+                    Ok(p) => out.push(p),
+                    Err(e) => {
+                        unsafe { destroy_shader(device, sm, ptr::null()) };
+                        return Err(e);
+                    }
+                }
+            }
+            unsafe { destroy_shader(device, sm, ptr::null()) };
+            Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
+        };
+        let p_moe_topk = make_pipe(SPV_MOE_TOPK, 4, std::mem::size_of::<crate::ops::MoeTopkPush>() as u32)?;
+        let p_moe_group = make_pipe(SPV_MOE_GROUP, 2, std::mem::size_of::<crate::ops::MoeGroupPush>() as u32)?;
+        let p_moe_reduce = make_pipe(SPV_MOE_REDUCE, 2, std::mem::size_of::<crate::ops::MoeReducePush>() as u32)?;
+        let moe_glu_push = std::mem::size_of::<crate::ops::MoeGluPush>() as u32;
+        let moe_down_push = std::mem::size_of::<crate::ops::MoeDownPush>() as u32;
+        let p_moe_q4_glu = make_pipe_spec2(SPV_MOE_Q4_GLU, 4, moe_glu_push)?;
+        let p_moe_q4_down = make_pipe_spec2(SPV_MOE_Q4_DOWN, 5, moe_down_push)?;
+        let p_moe_q3_glu = make_pipe_spec2(SPV_MOE_Q3_GLU, 4, moe_glu_push)?;
+        let p_moe_q3_down = make_pipe_spec2(SPV_MOE_Q3_DOWN, 5, moe_down_push)?;
+        let p_moe_q2g32_glu = make_pipe_spec2(SPV_MOE_Q2G32_GLU, 4, moe_glu_push)?;
+        let p_moe_q2g32_down = make_pipe_spec2(SPV_MOE_Q2G32_DOWN, 5, moe_down_push)?;
 
         // Persist updated pipeline cache binary to disk (best-effort) and release handle
         if pipe_cache != 0 {
@@ -2649,6 +2696,15 @@ impl VkContext {
             p_argmax_s1,
             p_argmax_s2,
             p_quant_act_verify,
+            p_moe_topk,
+            p_moe_group,
+            p_moe_reduce,
+            p_moe_q4_glu,
+            p_moe_q4_down,
+            p_moe_q3_glu,
+            p_moe_q3_down,
+            p_moe_q2g32_glu,
+            p_moe_q2g32_down,
             destroy_instance,
             destroy_device,
             create_buffer,
@@ -6169,6 +6225,9 @@ impl Drop for VkContext {
                 &self.p_argmax_s1,
                 &self.p_argmax_s2,
                 &self.p_quant_act_verify,
+                &self.p_moe_topk,
+                &self.p_moe_group,
+                &self.p_moe_reduce,
             ] {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 if p.owns_layout {
@@ -6178,6 +6237,22 @@ impl Drop for VkContext {
             }
             for row in &self.p_attn_q8_new {
                 for p in row {
+                    (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                    if p.owns_layout {
+                        (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                        (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    }
+                }
+            }
+            for arr in [
+                &self.p_moe_q4_glu,
+                &self.p_moe_q4_down,
+                &self.p_moe_q3_glu,
+                &self.p_moe_q3_down,
+                &self.p_moe_q2g32_glu,
+                &self.p_moe_q2g32_down,
+            ] {
+                for p in arr {
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                     if p.owns_layout {
                         (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
