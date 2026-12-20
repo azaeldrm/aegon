@@ -71,7 +71,7 @@ h1 { margin: 20px 0; max-width: 13.5em; font: 600 clamp(38px, 4.8vw, 68px)/1.05 
 .stats { display: grid; grid-template-columns: repeat(3, auto); justify-content: start; gap: 16px 56px; margin-top: 48px; padding-top: 24px; border-top: 1px solid var(--line); }
 .stats div { display: flex; flex-direction: column-reverse; justify-content: flex-end; }
 .stats dt { font: 400 14px/1.45 var(--font-mono); color: var(--text-muted); }
-.stats dd { font: 500 30px/1.25 var(--font-mono); }
+.stats dd { font: 500 30px/1.25 var(--font-mono); white-space: nowrap; }
 .stats dd.on { color: var(--signal-text); }
 .hero > .fine { margin-top: 16px; max-width: none; font-size: 14px; }
 
@@ -223,7 +223,7 @@ footer p { max-width: 34em; font-size: 15px; color: var(--text-muted); }
   .ctas .btn { flex: 1 1 100%; }
   .about .btn { width: 100%; }
   .stats { grid-template-columns: minmax(0, 1fr); gap: 14px; }
-  .stats div { display: grid; grid-template-columns: 5.2em 1fr; align-items: center; }
+  .stats div { display: grid; grid-template-columns: 6.5em 1fr; align-items: center; }
   .stats dd { order: -1; font-size: 25px; }
   .shots { grid-template-columns: minmax(0, 1fr); gap: 56px; margin-top: 48px; }
   .shots .txt { flex: none; }

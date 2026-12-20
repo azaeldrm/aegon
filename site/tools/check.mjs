@@ -180,6 +180,11 @@ for (const [width, height] of [[360, 780], [768, 1024], [1280, 800]]) for (const
   await settle(page);
   const rows = page.locator(".speeds summary"), count = await rows.count();
   if (!count) bad.push("no models");
+  bad.push(...await page.evaluate(() => [...document.querySelectorAll(".stats div")].flatMap((d) => {
+    const text = document.createRange(); text.selectNodeContents(d.querySelector("dd"));
+    const v = text.getBoundingClientRect(), l = d.querySelector("dt").getBoundingClientRect();
+    return v.right > l.left && v.left < l.right && v.bottom > l.top + 1 && v.top < l.bottom - 1 ? [`headline number runs into its label: ${d.querySelector("dd").textContent}`] : [];
+  })));
   for (let i = 0; i < count; i++) {
     await rows.nth(i).click();
     if (await page.locator(".speeds [open]").count() !== 1) bad.push(`row ${i}: not exactly one model open`);
