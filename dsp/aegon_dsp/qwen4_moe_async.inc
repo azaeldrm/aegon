@@ -51,9 +51,9 @@ static inline void q4p_dispatch_q4_gemm_b(
     g_ctx.gemm_b_job.out = out;
     g_ctx.gemm_b_job.udma_mode = mode;
     g_ctx.gemm_b_job.udma_tile_cap = UDMA_DEFAULT_TILE_CAP;
+    g_ctx.gemm_b_job.top2_mode = 0u;
     g_ctx.gemm_b_job.udma_status = 0u;
     g_ctx.gemm_b_job.udma_flags = 0u;
-    g_ctx.gemm_b_job.top2_mode = 0u;
     dispatch_current_job();
 }
 

@@ -44,6 +44,7 @@ use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
 use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
 use multimodal::{VisionDevice, VisionRuntime, VisionTotals, interleave};
 use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+use aegon_hexagon::mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
 use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
 use aegon_vulkan::{
@@ -541,6 +542,7 @@ enum MtpSessionDrafter {
     Gemma4Gpu(Box<Gemma4MtpVulkanDrafter>),
     Qwen35(Box<FastQwen35MtpDrafter>),
     Qwen35Gpu(Box<Qwen35MtpVulkanDrafter>),
+    Qwen35Npu(Box<Qwen35MtpDspDrafter>),
 }
 
 impl MtpSessionDrafter {
@@ -550,6 +552,7 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Gemma4Gpu(d) => d.reset(),
             MtpSessionDrafter::Qwen35(d) => d.reset(),
             MtpSessionDrafter::Qwen35Gpu(d) => d.reset(),
+            MtpSessionDrafter::Qwen35Npu(d) => d.reset(),
         }
     }
     fn draft_with_session(
@@ -586,30 +589,54 @@ impl MtpSessionDrafter {
             MtpSessionDrafter::Qwen35Gpu(d) => {
                 d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
             }
+            MtpSessionDrafter::Qwen35Npu(d) => {
+                d.draft(last_token, last_hidden, k_max, out_tokens, out_confidence)
+            }
         }
     }
     fn is_qwen35(&self) -> bool {
         matches!(
             self,
-            MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_)
+            MtpSessionDrafter::Qwen35(_)
+                | MtpSessionDrafter::Qwen35Gpu(_)
+                | MtpSessionDrafter::Qwen35Npu(_)
         )
     }
 }
 
-fn mtp_prefer_gpu() -> bool {
-    match std::env::var("AEGON_MTP_DEVICE") {
-        Err(_) => true,
-        Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "" | "gpu" => true,
-            "cpu" => false,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MtpDevicePref {
+    Auto,
+    Cpu,
+    Gpu,
+    Npu,
+}
+
+fn parse_mtp_device_pref(val: Option<&str>) -> MtpDevicePref {
+    match val {
+        None => MtpDevicePref::Auto,
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "" => MtpDevicePref::Auto,
+            "cpu" => MtpDevicePref::Cpu,
+            "gpu" => MtpDevicePref::Gpu,
+            "npu" => MtpDevicePref::Npu,
             other => {
                 eprintln!(
-                    "aegon: unrecognized AEGON_MTP_DEVICE='{other}' (expected 'cpu' or 'gpu'); using CPU drafter"
+                    "aegon: unrecognized AEGON_MTP_DEVICE='{other}' (expected 'cpu', 'gpu', or 'npu'); using CPU drafter"
                 );
-                false
+                MtpDevicePref::Cpu
             }
         },
     }
+}
+
+fn mtp_device_pref() -> MtpDevicePref {
+    let v = std::env::var("AEGON_MTP_DEVICE").ok();
+    parse_mtp_device_pref(v.as_deref())
+}
+
+fn mtp_prefer_gpu() -> bool {
+    matches!(mtp_device_pref(), MtpDevicePref::Auto | MtpDevicePref::Gpu)
 }
 
 /// Optional deterministic test controls for forcing draft lengths and wrong drafts.
@@ -1615,6 +1642,16 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 s.mtp_drafter = None;
                 return Ok(());
             }
+            if mtp_device_pref() == MtpDevicePref::Npu
+                && matches!(
+                    &s.inner,
+                    SessionInner::Gemma4Hexagon(_) | SessionInner::Gemma4Hybrid(_)
+                )
+            {
+                eprintln!(
+                    "aegon: NPU Gemma 4 MTP drafter is not yet enabled; falling back to CPU drafter"
+                );
+            }
             if let SessionInner::Gemma4Vulkan(vk_sess) = &s.inner {
                 if mtp_prefer_gpu() {
                     let gpu_res = MtpHeadFormat::from_env().and_then(|head_fmt| {
@@ -1686,8 +1723,10 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                 s.inner.set_prefill_hidden_window(0);
                 return Ok(());
             }
+            let dev_pref = mtp_device_pref();
             if let SessionInner::Qwen35Vulkan(vk_sess) = &s.inner {
-                if mtp_prefer_gpu() {
+                if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Gpu) {
+                    s.mtp_drafter = None;
                     let gpu_res =
                         Qwen35MtpGpuConfig::from_env_for_hidden(vk_sess.model.cfg.hidden_size)
                             .and_then(|gpu_cfg| {
@@ -1718,6 +1757,64 @@ pub unsafe extern "C" fn aegon_session_set_draft_model(
                     }
                 }
             }
+            let hex_model = match &s.inner {
+                SessionInner::Qwen35Hexagon(hex_sess) => Some(Arc::clone(&hex_sess.model)),
+                SessionInner::Qwen35Hybrid(hyb_sess) => {
+                    Some(Arc::clone(&hyb_sess.decode_session().model))
+                }
+                _ => None,
+            };
+            if let Some(hex_model) = hex_model {
+                match Qwen35MtpDspConfig::from_env_for_hidden(hex_model.cfg.hidden_size) {
+                    Ok(dsp_cfg) => {
+                        let try_npu = match dev_pref {
+                            MtpDevicePref::Npu => true,
+                            MtpDevicePref::Auto => dsp_cfg.is_supported_on_dsp(),
+                            MtpDevicePref::Cpu | MtpDevicePref::Gpu => false,
+                        };
+                        if try_npu {
+                            // Free any previously attached drafter before mapping new DSP buffers.
+                            s.mtp_drafter = None;
+                            match Qwen35MtpDspDrafter::load_for_target(
+                                dir,
+                                hex_model,
+                                dsp_cfg,
+                                max_ctx,
+                                mtp_threads,
+                            ) {
+                                Ok(mut drafter) => {
+                                    let h = drafter.cfg.hidden_size;
+                                    warm_up_drafter(&mut drafter, h);
+                                    s.mtp_drafter =
+                                        Some(MtpSessionDrafter::Qwen35Npu(Box::new(drafter)));
+                                    s.inner.set_prefill_hidden_window(
+                                        FastQwen35MtpDrafter::RECOMMENDED_PROMPT_WINDOW + 1,
+                                    );
+                                    s.spec_policy.reset();
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "aegon: NPU Qwen3.5 MTP drafter setup failed ({e}); falling back to CPU drafter"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if matches!(dev_pref, MtpDevicePref::Auto | MtpDevicePref::Npu) {
+                            eprintln!(
+                                "aegon: NPU Qwen3.5 MTP drafter config invalid ({e}); falling back to CPU drafter"
+                            );
+                        }
+                    }
+                }
+            } else if dev_pref == MtpDevicePref::Npu {
+                eprintln!(
+                    "aegon: AEGON_MTP_DEVICE=npu requested on non-Hexagon session; falling back to CPU drafter"
+                );
+            }
+            s.mtp_drafter = None;
             let ws = WeightSource::open(&s.model_path).map_err(|e| (AegonStatus::ErrIo, e))?;
             let mut drafter = FastQwen35MtpDrafter::load_for_target(
                 dir,
@@ -1843,6 +1940,10 @@ fn flush_qwen_pending(s: &mut AegonSession) -> Result<f64, String> {
             // Queued inside the GPU drafter and batched into the next draft() submit.
             drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
         }
+        Some(MtpSessionDrafter::Qwen35Npu(drafter)) => {
+            // Queued inside the NPU drafter and batched into the next Method 31 draft() call.
+            drafter.commit(&s.qwen_pending_tokens, &s.qwen_pending_hiddens)
+        }
         _ => {
             s.qwen_pending_tokens.clear();
             s.qwen_pending_hiddens.clear();
@@ -1939,10 +2040,13 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                     drafter.set_kv_len(new_pos);
                     Ok(())
                 }
-                MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
+                MtpSessionDrafter::Qwen35(_)
+                | MtpSessionDrafter::Qwen35Gpu(_)
+                | MtpSessionDrafter::Qwen35Npu(_) => {
                     let hs = match s.mtp_drafter.as_ref().unwrap() {
                         MtpSessionDrafter::Qwen35(d) => d.cfg.hidden_size,
                         MtpSessionDrafter::Qwen35Gpu(d) => d.cfg.hidden_size,
+                        MtpSessionDrafter::Qwen35Npu(d) => d.cfg.hidden_size,
                         _ => unreachable!(),
                     };
                     let (first_pos, prefill_h) = s.inner.prefill_hidden();
@@ -1970,6 +2074,9 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                             }
                             MtpSessionDrafter::Qwen35Gpu(gpu_d) => {
                                 gpu_d.prefill_prompt_window(all_toks, fp, win_t, win_h, reset_hist)
+                            }
+                            MtpSessionDrafter::Qwen35Npu(npu_d) => {
+                                npu_d.prefill_prompt_window(all_toks, fp, win_t, win_h, reset_hist)
                             }
                             _ => unreachable!(),
                         }
@@ -2028,6 +2135,9 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
                             }
                             MtpSessionDrafter::Qwen35Gpu(gpu_d) => {
                                 gpu_d.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
+                            }
+                            MtpSessionDrafter::Qwen35Npu(npu_d) => {
+                                npu_d.commit(&s.mtp_commit_tokens, &s.mtp_commit_hiddens)
                             }
                             _ => unreachable!(),
                         }
@@ -2134,11 +2244,13 @@ fn decode_step_inner(
                 None => (s.spec_policy.choose_draft_k(room), false),
             };
             if plan.k > 0 {
+                let mut flush_ms = 0.0;
                 if !s.qwen_pending_tokens.is_empty() {
                     match flush_qwen_pending(s) {
-                        Ok(flush_ms) => {
-                            s.spec_stats.draft_ms += flush_ms;
-                            s.decode_ms += flush_ms;
+                        Ok(ms) => {
+                            flush_ms = ms;
+                            s.spec_stats.draft_ms += ms;
+                            s.decode_ms += ms;
                         }
                         Err(e) => {
                             set_last_error(format!("MTP pending commit flush failed: {e}"));
@@ -2166,6 +2278,21 @@ fn decode_step_inner(
                     qwen_step0_committed = true;
                 }
                 let drafted_k = s.draft_buf.len();
+                static MTP_TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *MTP_TRACE.get_or_init(|| {
+                    std::env::var("AEGON_MTP_TRACE").ok().as_deref() == Some("1")
+                }) {
+                    eprintln!(
+                        "[mtp-trace] pos={} tok={} req={} k={} ms={:.2} flush={:.2} draft={:?}",
+                        s.inner.pos(),
+                        tok,
+                        plan.k,
+                        drafted_k,
+                        draft_ms,
+                        flush_ms,
+                        &s.draft_buf[..drafted_k],
+                    );
+                }
                 let vk = if is_forced {
                     drafted_k
                 } else {
@@ -2278,9 +2405,11 @@ fn decode_step_inner(
                     drafter.set_kv_len(pos_before + 1 + acc);
                     Ok(())
                 }
-                MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
+                MtpSessionDrafter::Qwen35(_)
+                | MtpSessionDrafter::Qwen35Gpu(_)
+                | MtpSessionDrafter::Qwen35Npu(_) => {
                     // Defer Qwen3.5 commits lazily until the next MTP draft or Turn 2 prefill
-                    // so plain/N-gram/end-of-turn steps pay zero CPU/GPU MTP layer cost.
+                    // so plain/N-gram/end-of-turn steps pay zero CPU/GPU/NPU MTP layer cost.
                     if !qwen_step0_committed {
                         s.qwen_pending_tokens.push(tok);
                         s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
@@ -2393,7 +2522,9 @@ fn decode_step_inner(
                 drafter.set_kv_len(pos_before + 1);
                 Ok(())
             }
-            MtpSessionDrafter::Qwen35(_) | MtpSessionDrafter::Qwen35Gpu(_) => {
+            MtpSessionDrafter::Qwen35(_)
+            | MtpSessionDrafter::Qwen35Gpu(_)
+            | MtpSessionDrafter::Qwen35Npu(_) => {
                 if !qwen_step0_committed {
                     s.qwen_pending_tokens.push(tok);
                     s.qwen_pending_hiddens.extend_from_slice(&s.last_hidden);
@@ -3073,6 +3204,35 @@ pub unsafe fn session_qwen35_drafter_state_diff(
             );
             (stats.passed, Some(stats))
         }
+        Some(MtpSessionDrafter::Qwen35Npu(d)) => {
+            if d.flush_pending().is_err() {
+                return (false, None);
+            }
+            if d.kv_len() != fresh.kv_len() || d.rope_offset() != fresh.rope_offset() {
+                return (false, None);
+            }
+            if d.use_extra_shortlist && d.shortlist_n == fresh.shortlist_n {
+                let mut a = d.extra_ids().to_vec();
+                let mut b = fresh.extra_ids().to_vec();
+                a.sort_unstable();
+                b.sort_unstable();
+                if a != b {
+                    return (false, None);
+                }
+            }
+            let (mut k_npu, mut v_npu) = (Vec::new(), Vec::new());
+            if d.read_kv_f32(&mut k_npu, &mut v_npu).is_err() {
+                return (false, None);
+            }
+            let k_cpu: Vec<f32> = fresh.kv_k_f16().iter().map(|&h| f16_to_f32(h)).collect();
+            let v_cpu: Vec<f32> = fresh.kv_v_f16().iter().map(|&h| f16_to_f32(h)).collect();
+            let kv_dim = d.cfg.num_key_value_heads * d.cfg.head_dim;
+            let (k_tol, v_tol) = qwen35_gpu_vs_cpu_kv_tol(d.quant_fmt);
+            let stats = qwen35_compare_kv_per_position(
+                &k_npu, &v_npu, &k_cpu, &v_cpu, kv_dim, k_tol, v_tol,
+            );
+            (stats.passed, Some(stats))
+        }
         _ => (false, None),
     }
 }
@@ -3630,5 +3790,19 @@ mod tests {
         assert_eq!(parse_spec_max_k_str(Some("3")), 3);
         assert_eq!(parse_spec_max_k_str(Some("7")), 7);
         assert_eq!(parse_spec_max_k_str(Some("99")), 7);
+    }
+
+    #[test]
+    fn parse_mtp_device_pref_accepts_cpu_gpu_npu_and_auto() {
+        assert_eq!(parse_mtp_device_pref(None), MtpDevicePref::Auto);
+        assert_eq!(parse_mtp_device_pref(Some("")), MtpDevicePref::Auto);
+        assert_eq!(parse_mtp_device_pref(Some("   ")), MtpDevicePref::Auto);
+        assert_eq!(parse_mtp_device_pref(Some("cpu")), MtpDevicePref::Cpu);
+        assert_eq!(parse_mtp_device_pref(Some("CPU")), MtpDevicePref::Cpu);
+        assert_eq!(parse_mtp_device_pref(Some("gpu")), MtpDevicePref::Gpu);
+        assert_eq!(parse_mtp_device_pref(Some("Gpu")), MtpDevicePref::Gpu);
+        assert_eq!(parse_mtp_device_pref(Some("npu")), MtpDevicePref::Npu);
+        assert_eq!(parse_mtp_device_pref(Some(" NPU ")), MtpDevicePref::Npu);
+        assert_eq!(parse_mtp_device_pref(Some("bogus")), MtpDevicePref::Cpu);
     }
 }

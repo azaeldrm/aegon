@@ -355,6 +355,11 @@ where
     }
 
     #[inline]
+    pub fn decode_session(&self) -> &D {
+        &self.decode
+    }
+
+    #[inline]
     pub fn pos(&self) -> usize {
         self.decode.pos()
     }

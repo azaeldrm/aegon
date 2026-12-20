@@ -3,6 +3,7 @@
 
 pub mod fastrpc;
 pub mod gemma4_dsp;
+pub mod mtp_qwen35_dsp;
 pub mod qwen35_dsp;
 pub mod qwen4_moe_dsp;
 pub mod step_link;
@@ -10,6 +11,7 @@ pub mod step_link;
 pub use gemma4_dsp::MtpKvSlots;
 
 pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
 
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::quant::{
@@ -657,6 +659,24 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q4_SHORT_SELF_TEST PASS"));
+    }
+
+    /// Runs the Q8_G32 HVX kernels (`q8_g32_hvx.inc`) across all 8 column widths (256..=6144),
+    /// odd/even row counts and sub-ranges, extreme -128/127 int8 values, PROT_NONE guard pages,
+    /// output canaries, and all 14 drafter shapes with 4-thread slicing, verifying 0-bit identity.
+    #[test]
+    fn hvx_host_q8_g32_kernels_match_reference() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q8")
+            .output()
+            .expect("run hvx_host_verify --self-test-q8");
+        assert!(
+            out.status.success(),
+            "Q8_G32 self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Q8_G32_SELF_TEST PASS"));
     }
 
     fn run_hvx_fwht(x: &[f32], had_log2: u32) -> Vec<f32> {
