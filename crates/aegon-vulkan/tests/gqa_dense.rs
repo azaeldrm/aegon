@@ -966,6 +966,7 @@ fn write_synth_moe(spec: &SynthMoeSpec) -> PathBuf {
             routed_scaling: spec.routed_scaling,
             norm_eps: spec.norm_eps,
         }),
+        conv_mix: None,
     };
 
     let path = std::env::temp_dir().join(format!(
