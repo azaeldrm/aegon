@@ -22,7 +22,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// What the DSP answers to an unknown method; `StepLink::new` uses it to check that the link works.
 const RC_UNKNOWN_METHOD: i32 = -99;
 
-pub const STEP_BYTES: usize = 484;
+pub const STEP_BYTES: usize = 508;
 pub const ROUTE_BYTES: usize = 128;
 
 /// Mirrors `step_link_t` in `step_link.inc`.
@@ -36,7 +36,7 @@ pub struct StepLinkMem {
     _pad0: [u32; 12],
     aux: [f32; 128],
     step: [u8; STEP_BYTES],
-    _pad1: [u32; 7],
+    _pad1: [u32; 1],
     done_seq: AtomicU32,
     rc: i32,
     _pad2: [u32; 30],

@@ -19,7 +19,7 @@ typedef struct {
     uint32_t _pad0[12];
     float    aux[128];
     qwen4_moe_step_desc_t step;
-    uint32_t _pad1[7];
+    uint32_t _pad1[1];
     // Written by the DSP.
     uint32_t done_seq;
     int32_t  rc;
