@@ -1913,6 +1913,20 @@ impl Gemma4HexagonModel {
             Ok(stats[1])
         }
     }
+    pub(crate) fn lm_head_dsp_info(&self) -> Option<(u32, u32)> {
+        if !self.lm_head_is_q3
+            && self.lm_head_dsp_va != 0
+            && self.lm_head_dsp_va <= u32::MAX as u64
+        {
+            Some((self.lm_head_dsp_va as u32, self.lm_head_sc_off))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn kv_layout(&self) -> &[HexagonKvLayerDesc] {
+        &self.kv_layout
+    }
 }
 
 impl Drop for Gemma4HexagonModel {
@@ -2103,6 +2117,15 @@ impl Gemma4HexagonSession {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.verify_norm.fill(0.0);
+    }
+
+    #[inline]
+    pub fn kv_dsp_va(&self) -> Option<u32> {
+        if self.kv_dsp_va != 0 && self.kv_dsp_va <= u32::MAX as u64 {
+            Some(self.kv_dsp_va as u32)
+        } else {
+            None
+        }
     }
 
     /// Final hidden state AFTER the target's final RMSNorm, length `hidden_size`, for row `row`

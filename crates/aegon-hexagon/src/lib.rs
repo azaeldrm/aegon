@@ -3,6 +3,7 @@
 
 pub mod fastrpc;
 pub mod gemma4_dsp;
+pub mod mtp_gemma4_dsp;
 pub mod mtp_qwen35_dsp;
 pub mod qwen35_dsp;
 pub mod qwen4_moe_dsp;
@@ -11,6 +12,7 @@ pub mod step_link;
 pub use gemma4_dsp::MtpKvSlots;
 
 pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+pub use mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
 
 use aegon_core::format::{DATA_ALIGN, align_up};
@@ -1436,5 +1438,898 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(String::from_utf8_lossy(&out.stdout).contains("PASS: q3_stripe_hvx self-test"));
+    }
+
+    #[test]
+    fn hvx_host_mtp_target_q4_legacy_and_striped_match_bit_exact() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-mtp-target")
+            .output()
+            .expect("run hvx_host_verify --self-test-mtp-target");
+        assert!(
+            out.status.success(),
+            "MTP target Q4 self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("MTP_TARGET_Q4_SELF_TEST PASS"));
+    }
+
+    fn stripe_q4_matrix_rows(src: &[u8], sc_off: usize, rows: usize, cols: usize) -> Vec<u8> {
+        let mut dst = src.to_vec();
+        let q_stride = cols / 2;
+        let n_hvx = cols / 256;
+        let n_blk32 = n_hvx / 4;
+        for r in 0..rows {
+            let s_row = &src[r * q_stride..(r + 1) * q_stride];
+            let d_row = &mut dst[r * q_stride..(r + 1) * q_stride];
+            let mut off = 0usize;
+            for _ in 0..n_blk32 {
+                let mut s_u32 = [0u32; 128];
+                for i in 0..128 {
+                    s_u32[i] = u32::from_le_bytes([
+                        s_row[off + i * 4],
+                        s_row[off + i * 4 + 1],
+                        s_row[off + i * 4 + 2],
+                        s_row[off + i * 4 + 3],
+                    ]);
+                }
+                for g in 0..32 {
+                    for w in 0..4 {
+                        let di = w * 32 + g;
+                        d_row[off + di * 4..off + di * 4 + 4]
+                            .copy_from_slice(&s_u32[g * 4 + w].to_le_bytes());
+                    }
+                }
+                off += 512;
+            }
+            if (n_hvx & 2) != 0 {
+                let mut s_u32 = [0u32; 64];
+                for i in 0..64 {
+                    s_u32[i] = u32::from_le_bytes([
+                        s_row[off + i * 4],
+                        s_row[off + i * 4 + 1],
+                        s_row[off + i * 4 + 2],
+                        s_row[off + i * 4 + 3],
+                    ]);
+                }
+                for g in 0..16 {
+                    for w in 0..4 {
+                        let di = w * 16 + g;
+                        d_row[off + di * 4..off + di * 4 + 4]
+                            .copy_from_slice(&s_u32[g * 4 + w].to_le_bytes());
+                    }
+                }
+            }
+        }
+        // Scales untouched
+        debug_assert_eq!(&src[sc_off..], &dst[sc_off..]);
+        dst
+    }
+
+    fn dequant_q4_row_cpu(mat: &[u8], sc_off: usize, row: usize, cols: usize, scale_mult: f32) -> Vec<f32> {
+        let n_g = cols / 32;
+        let q_stride = cols / 2;
+        let q_row = &mat[row * q_stride..(row + 1) * q_stride];
+        let s_row = &mat[sc_off + row * n_g * 2..sc_off + (row + 1) * n_g * 2];
+        let mut out = vec![0.0f32; cols];
+        for g in 0..n_g {
+            let sc = aegon_core::quant::f16_to_f32(u16::from_le_bytes([s_row[g * 2], s_row[g * 2 + 1]]));
+            let q = &q_row[g * 16..(g + 1) * 16];
+            for j in 0..16 {
+                let q0 = (q[j] & 0x0f) as i32 - 8;
+                let q1 = (q[j] >> 4) as i32 - 8;
+                out[g * 32 + j] = (q0 as f32 * sc) * scale_mult;
+                out[g * 32 + j + 16] = (q1 as f32 * sc) * scale_mult;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hvx_host_gemma4_npu_drafter_matches_cpu_over_200_tokens_all_scenarios() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use aegon_core::config::LayerType;
+        use aegon_core::handoff::f32_to_f16_fast;
+        use aegon_core::mtp::{MtpDrafter, MtpQuantFormat};
+        use aegon_core::mtp_weights::{
+            SafetensorDtype, SafetensorsFile, encode_safetensors, q8_g32_total_bytes,
+        };
+        use aegon_core::quant::{q4_g32_scales_offset, quantize_matrix_q4_g32};
+        use aegon_cpu::mtp_gemma4::{FastGemma4MtpDrafter, Gemma4EmbedSource, Gemma4MtpConfig};
+        use crate::gemma4_dsp::pack_linear_f16_to_hvx_vhf;
+        use crate::mtp_gemma4_dsp::{
+            Gemma4MtpSlabLayout, compute_gemma4_mtp_inv_freq, fill_gemma4_mtp_rope_cs,
+            pack_gemma4_mtp_head_q8_into, pack_gemma4_mtp_trunk_into,
+        };
+
+        let bh = 512usize;
+        let h = 256usize;
+        let inter = 512usize;
+        let nh = 4usize;
+        let n_kv = 2usize;
+        let hd_s = 64usize;
+        let hd_f = 128usize;
+        let vocab = 512usize;
+        let num_centroids = 16usize;
+        let per_c = vocab / num_centroids;
+        let top_k = 4usize;
+        let sliding_window = 16usize;
+        let sw_cap = 20usize; // sliding_window + 4 => room for rollback + wrap!
+        let fl_cap = 96usize;
+
+        let cfg = Gemma4MtpConfig {
+            backbone_hidden_size: bh,
+            hidden_size: h,
+            intermediate_size: inter,
+            vocab_size: vocab,
+            num_hidden_layers: 4,
+            num_attention_heads: nh,
+            num_key_value_heads: n_kv,
+            head_dim: hd_s,
+            global_head_dim: hd_f,
+            sliding_window,
+            rms_norm_eps: 1e-6,
+            rope_theta_sliding: 10_000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 0.25,
+            layer_types: vec![
+                LayerType::Sliding,
+                LayerType::Sliding,
+                LayerType::Sliding,
+                LayerType::Full,
+            ],
+            use_ordered_embeddings: true,
+            num_centroids,
+            centroid_intermediate_top_k: top_k,
+        };
+
+        let mut rng = 0x1234_5678_9ABC_DEF1u64;
+        let mut next_f = |scale: f32| -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let u = ((rng >> 11) as f32) / ((1u64 << 53) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+        let mut gen_f32_bytes = |n: usize, scale: f32, bias: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                out.extend_from_slice(&(next_f(scale) + bias).to_le_bytes());
+            }
+            out
+        };
+
+        // Synthetic Gemma 4 safetensors with non-trivial token_ordering permutation
+        let mut owned_tensors: Vec<(String, SafetensorDtype, Vec<usize>, Vec<u8>)> = Vec::new();
+        owned_tensors.push(("pre_projection.weight".into(), SafetensorDtype::F32, vec![h, 2 * bh], gen_f32_bytes(h * 2 * bh, 0.08, 0.0)));
+        owned_tensors.push(("post_projection.weight".into(), SafetensorDtype::F32, vec![bh, h], gen_f32_bytes(bh * h, 0.08, 0.0)));
+        owned_tensors.push(("model.norm.weight".into(), SafetensorDtype::F32, vec![h], gen_f32_bytes(h, 0.1, 1.0)));
+        owned_tensors.push(("model.embed_tokens.weight".into(), SafetensorDtype::F32, vec![vocab, h], gen_f32_bytes(vocab * h, 0.22, 0.0)));
+        owned_tensors.push(("masked_embedding.centroids.weight".into(), SafetensorDtype::F32, vec![num_centroids, h], gen_f32_bytes(num_centroids * h, 0.18, 0.0)));
+        let ord: Vec<u32> = (0..vocab as u32).map(|i| (i * 37 + 11) % vocab as u32).collect();
+        let ord_bytes: Vec<u8> = ord.iter().flat_map(|v| (*v as i64).to_le_bytes()).collect();
+        owned_tensors.push(("masked_embedding.token_ordering".into(), SafetensorDtype::I64, vec![vocab], ord_bytes));
+
+        for l in 0..4usize {
+            let p = format!("model.layers.{l}");
+            let hd = cfg.layer_head_dim(l);
+            let q_dim = nh * hd;
+            let lsc = if l == 3 { 0.85f32 } else { 1.0f32 };
+            owned_tensors.push((format!("{p}.layer_scalar"), SafetensorDtype::F32, vec![1], lsc.to_le_bytes().to_vec()));
+            owned_tensors.push((format!("{p}.input_layernorm.weight"), SafetensorDtype::F32, vec![h], gen_f32_bytes(h, 0.1, 1.0)));
+            owned_tensors.push((format!("{p}.self_attn.q_proj.weight"), SafetensorDtype::F32, vec![q_dim, h], gen_f32_bytes(q_dim * h, 0.08, 0.0)));
+            owned_tensors.push((format!("{p}.self_attn.q_norm.weight"), SafetensorDtype::F32, vec![hd], gen_f32_bytes(hd, 0.1, 1.0)));
+            owned_tensors.push((format!("{p}.self_attn.o_proj.weight"), SafetensorDtype::F32, vec![h, q_dim], gen_f32_bytes(h * q_dim, 0.08, 0.0)));
+            owned_tensors.push((format!("{p}.post_attention_layernorm.weight"), SafetensorDtype::F32, vec![h], gen_f32_bytes(h, 0.1, 1.0)));
+            owned_tensors.push((format!("{p}.pre_feedforward_layernorm.weight"), SafetensorDtype::F32, vec![h], gen_f32_bytes(h, 0.1, 1.0)));
+            owned_tensors.push((format!("{p}.mlp.gate_proj.weight"), SafetensorDtype::F32, vec![inter, h], gen_f32_bytes(inter * h, 0.08, 0.0)));
+            owned_tensors.push((format!("{p}.mlp.up_proj.weight"), SafetensorDtype::F32, vec![inter, h], gen_f32_bytes(inter * h, 0.08, 0.0)));
+            owned_tensors.push((format!("{p}.mlp.down_proj.weight"), SafetensorDtype::F32, vec![h, inter], gen_f32_bytes(h * inter, 0.08, 0.0)));
+            owned_tensors.push((format!("{p}.post_feedforward_layernorm.weight"), SafetensorDtype::F32, vec![h], gen_f32_bytes(h, 0.1, 1.0)));
+        }
+
+        let refs: Vec<(&str, SafetensorDtype, &[usize], &[u8])> = owned_tensors
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), *dt, sh.as_slice(), b.as_slice()))
+            .collect();
+        let st = Arc::new(SafetensorsFile::from_bytes(encode_safetensors(&refs)).unwrap());
+
+        // Target Q4_G32 lm_head (both legacy and striped layouts!)
+        let mut lm_f32 = vec![0.0f32; vocab * bh];
+        for v in &mut lm_f32 {
+            *v = next_f(0.12);
+        }
+        let lm_legacy = quantize_matrix_q4_g32(&lm_f32, vocab, bh);
+        let lm_sc_off = q4_g32_scales_offset(vocab, bh);
+        let lm_striped = stripe_q4_matrix_rows(&lm_legacy, lm_sc_off, vocab, bh);
+        let embed_scale = (bh as f32).sqrt();
+
+        // CPU embed table matches exact Q4-dequantized target rows * sqrt(bh)
+        let mut embed_map = HashMap::with_capacity(vocab);
+        for tok in 0..vocab {
+            embed_map.insert(tok as u32, dequant_q4_row_cpu(&lm_legacy, lm_sc_off, tok, bh, embed_scale));
+        }
+
+        // Pack NPU trunk slab + cluster-ordered Q8 head once (shared across 2 independent sessions!)
+        let layout = Gemma4MtpSlabLayout::compute(&cfg).unwrap();
+        let mut slab = vec![0u8; layout.total_bytes];
+        let (layer_scalars, token_ordering) =
+            pack_gemma4_mtp_trunk_into(&st, &cfg, &layout, 2, &mut slab).unwrap();
+        let mut head = vec![0u8; q8_g32_total_bytes(vocab, h)];
+        let head_sc_off =
+            pack_gemma4_mtp_head_q8_into(&st, vocab, h, &token_ordering, 2, &mut head).unwrap();
+        let (inv_s, inv_f) = compute_gemma4_mtp_inv_freq(&cfg);
+
+        // Build 2 independent CPU drafters + 2 independent Vhf target KV caches (Session A & Session B)
+        let mk_cpu = || {
+            FastGemma4MtpDrafter::from_parts(
+                cfg.clone(),
+                Arc::clone(&st),
+                Gemma4EmbedSource::Table {
+                    hidden_size: bh,
+                    entries: embed_map.clone(),
+                    fallback: vec![0.0f32; bh],
+                },
+                MtpQuantFormat::Q8G32,
+                fl_cap,
+                1,
+            )
+            .unwrap()
+        };
+        let mut cpu_a = mk_cpu();
+        let mut cpu_b = mk_cpu();
+
+        let sw_plane = n_kv * sw_cap * hd_s * 2;
+        let fl_plane = n_kv * fl_cap * hd_f * 2;
+        let sw_k_off = 0usize;
+        let sw_v_off = sw_plane;
+        let fl_k_off = sw_plane * 2;
+        let fl_v_off = sw_plane * 2 + fl_plane;
+        let kv_total = fl_v_off + fl_plane;
+        let mut kv_a = vec![0u8; kv_total];
+        let mut kv_b = vec![0u8; kv_total];
+
+        let push_kv = |cpu: &mut FastGemma4MtpDrafter, kv_buf: &mut [u8], pos0: usize, n: usize, salt: u64| {
+            let mut sk = vec![0.0f32; n * n_kv * hd_s];
+            let mut sv = vec![0.0f32; n * n_kv * hd_s];
+            let mut fk = vec![0.0f32; n * n_kv * hd_f];
+            let mut fv = vec![0.0f32; n * n_kv * hd_f];
+            for t in 0..n {
+                let p = pos0 + t;
+                let s_slot = p % sw_cap;
+                for kh in 0..n_kv {
+                    let mut sk_f16 = vec![0u16; hd_s];
+                    let mut sv_f16 = vec![0u16; hd_s];
+                    for d in 0..hd_s {
+                        let a = ((p * 17 + kh * 31 + d * 7 + salt as usize) as f32 * 0.13).sin() * 0.6;
+                        let b = ((p * 23 + kh * 19 + d * 11 + salt as usize) as f32 * 0.17).cos() * 0.6;
+                        let ah = f32_to_f16_fast(a);
+                        let bh_v = f32_to_f16_fast(b);
+                        sk_f16[d] = ah;
+                        sv_f16[d] = bh_v;
+                        sk[(t * n_kv + kh) * hd_s + d] = aegon_core::quant::f16_to_f32(ah);
+                        sv[(t * n_kv + kh) * hd_s + d] = aegon_core::quant::f16_to_f32(bh_v);
+                    }
+                    let k_off = sw_k_off + (kh * sw_cap + s_slot) * hd_s * 2;
+                    let v_off = sw_v_off + (kh * sw_cap + s_slot) * hd_s * 2;
+                    pack_linear_f16_to_hvx_vhf(&sk_f16, &mut kv_buf[k_off..k_off + hd_s * 2]);
+                    pack_linear_f16_to_hvx_vhf(&sv_f16, &mut kv_buf[v_off..v_off + hd_s * 2]);
+
+                    let mut fk_f16 = vec![0u16; hd_f];
+                    let mut fv_f16 = vec![0u16; hd_f];
+                    for d in 0..hd_f {
+                        let a = ((p * 13 + kh * 29 + d * 5 + salt as usize) as f32 * 0.11).sin() * 0.55;
+                        let b = ((p * 19 + kh * 37 + d * 3 + salt as usize) as f32 * 0.19).cos() * 0.55;
+                        let ah = f32_to_f16_fast(a);
+                        let bh_v = f32_to_f16_fast(b);
+                        fk_f16[d] = ah;
+                        fv_f16[d] = bh_v;
+                        fk[(t * n_kv + kh) * hd_f + d] = aegon_core::quant::f16_to_f32(ah);
+                        fv[(t * n_kv + kh) * hd_f + d] = aegon_core::quant::f16_to_f32(bh_v);
+                    }
+                    let fk_b = fl_k_off + (kh * fl_cap + p) * hd_f * 2;
+                    let fv_b = fl_v_off + (kh * fl_cap + p) * hd_f * 2;
+                    pack_linear_f16_to_hvx_vhf(&fk_f16, &mut kv_buf[fk_b..fk_b + hd_f * 2]);
+                    pack_linear_f16_to_hvx_vhf(&fv_f16, &mut kv_buf[fv_b..fv_b + hd_f * 2]);
+                }
+            }
+            cpu.push_kv_range(pos0, pos0 + n, &sk, &sv, &fk, &fv).unwrap();
+        };
+
+        // Poison rolled-back slots [kv_len .. kv_len + 3) with f16 NaN (0x7E00) so reading them explodes!
+        let poison_rollback = |kv_buf: &mut [u8], kv_len: usize| {
+            let nan_s = vec![0x7E00u16; hd_s];
+            let nan_f = vec![0x7E00u16; hd_f];
+            for off in 0..3usize {
+                let p = kv_len + off;
+                if p >= fl_cap {
+                    continue;
+                }
+                let s_slot = p % sw_cap;
+                for kh in 0..n_kv {
+                    let k_off = sw_k_off + (kh * sw_cap + s_slot) * hd_s * 2;
+                    let v_off = sw_v_off + (kh * sw_cap + s_slot) * hd_s * 2;
+                    pack_linear_f16_to_hvx_vhf(&nan_s, &mut kv_buf[k_off..k_off + hd_s * 2]);
+                    pack_linear_f16_to_hvx_vhf(&nan_s, &mut kv_buf[v_off..v_off + hd_s * 2]);
+                    let fk_b = fl_k_off + (kh * fl_cap + p) * hd_f * 2;
+                    let fv_b = fl_v_off + (kh * fl_cap + p) * hd_f * 2;
+                    pack_linear_f16_to_hvx_vhf(&nan_f, &mut kv_buf[fk_b..fk_b + hd_f * 2]);
+                    pack_linear_f16_to_hvx_vhf(&nan_f, &mut kv_buf[fv_b..fv_b + hd_f * 2]);
+                }
+            }
+        };
+
+        let bin = build_hvx_host_verify();
+        let run_npu_emu = |kv_buf: &[u8], kv_len: usize, tok: u32, hidden: &[f32], k_max: usize, lm_layout: u32| -> (Vec<u32>, Vec<f32>) {
+            let lm_buf = if lm_layout == 1 { &lm_striped } else { &lm_legacy };
+            let mut rope = vec![0.0f32; hd_s + hd_f];
+            fill_gemma4_mtp_rope_cs(kv_len, &inv_s, &inv_f, &mut rope);
+
+            let mut hdr_u32: Vec<u32> = Vec::new();
+            hdr_u32.extend_from_slice(&[
+                lm_layout,
+                1u32,
+                bh as u32,
+                h as u32,
+                inter as u32,
+                4u32,
+                nh as u32,
+                n_kv as u32,
+                hd_s as u32,
+                hd_f as u32,
+                sliding_window as u32,
+                vocab as u32,
+                num_centroids as u32,
+                top_k as u32,
+                per_c as u32,
+                k_max as u32,
+                tok,
+                kv_len as u32,
+                sw_cap as u32,
+                fl_cap as u32,
+                sw_k_off as u32,
+                sw_v_off as u32,
+                fl_k_off as u32,
+                fl_v_off as u32,
+                cfg.rms_norm_eps.to_bits(),
+                embed_scale.to_bits(),
+                slab.len() as u32,
+                head.len() as u32,
+                head_sc_off as u32,
+                layout.token_ordering_off,
+                lm_buf.len() as u32,
+                lm_sc_off as u32,
+                kv_buf.len() as u32,
+                layout.pre_qs_off,
+                layout.pre_sc_off,
+                layout.post_qs_off,
+                layout.post_sc_off,
+                layout.final_norm_off,
+                layout.centroids_qs_off,
+                layout.centroids_sc_off,
+            ]);
+            for l in 0..8usize {
+                if l < layout.layers.len() {
+                    let lo = &layout.layers[l];
+                    hdr_u32.extend_from_slice(&[
+                        u32::from(lo.is_sliding),
+                        lo.head_dim as u32,
+                        layer_scalars[l].to_bits(),
+                        lo.in_ln_off,
+                        lo.q_qs_off,
+                        lo.q_sc_off,
+                        lo.q_norm_off,
+                        lo.o_qs_off,
+                        lo.o_sc_off,
+                        lo.post_attn_ln_off,
+                        lo.pre_ffn_ln_off,
+                        lo.gate_qs_off,
+                        lo.gate_sc_off,
+                        lo.up_qs_off,
+                        lo.up_sc_off,
+                        lo.down_qs_off,
+                        lo.down_sc_off,
+                        lo.post_ffn_ln_off,
+                    ]);
+                } else {
+                    hdr_u32.extend_from_slice(&[0u32; 18]);
+                }
+            }
+
+            let mut child = Command::new(bin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn hvx_host_verify op7");
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(&7u32.to_le_bytes()).unwrap();
+                for w in &hdr_u32 {
+                    stdin.write_all(&w.to_le_bytes()).unwrap();
+                }
+                stdin.write_all(&slab).unwrap();
+                stdin.write_all(&head).unwrap();
+                stdin.write_all(lm_buf).unwrap();
+                stdin.write_all(kv_buf).unwrap();
+                for f in hidden {
+                    stdin.write_all(&f.to_le_bytes()).unwrap();
+                }
+                for f in &rope {
+                    stdin.write_all(&f.to_le_bytes()).unwrap();
+                }
+            }
+            let out = child.wait_with_output().expect("wait op7");
+            assert!(out.status.success(), "op7 failed: {}", String::from_utf8_lossy(&out.stderr));
+            let b = &out.stdout;
+            let prod = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            let mut toks = Vec::with_capacity(prod);
+            let mut probs = Vec::with_capacity(prod);
+            for i in 0..prod {
+                let o = 4 + i * 4;
+                toks.push(u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]));
+            }
+            for i in 0..prod {
+                let o = 4 + prod * 4 + i * 4;
+                probs.push(f32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]));
+            }
+            (toks, probs)
+        };
+
+        // Drive 75 rounds x K=3 = 225 drafted tokens across:
+        // short ctx, window wrap (pos up to 52 > sw_cap=20), poisoned rollback, reset, 2 sessions, legacy & striped!
+        let mut total_toks = 0usize;
+        let mut matched_toks = 0usize;
+        let mut step0_matched = 0usize;
+        let mut mismatch_prob_max = 0.0f32;
+        let mut pos_a = 0usize;
+        let mut pos_b = 0usize;
+
+        for round in 0..75usize {
+            // Reset Session A at round 45 and re-grow from 0
+            if round == 45 {
+                cpu_a.reset();
+                kv_a.fill(0);
+                pos_a = 0;
+            }
+            // Interleave Session A (grows through short -> window wrap -> rollback) and Session B (separate context)
+            let use_b = (round % 3) == 2;
+            let (cpu, kv_buf, pos, salt) = if use_b {
+                if pos_b < 24 {
+                    let add = 1 + (round % 2);
+                    push_kv(&mut cpu_b, &mut kv_b, pos_b, add, 777);
+                    pos_b += add;
+                }
+                (&mut cpu_b, &mut kv_b, pos_b, 777u64)
+            } else {
+                if pos_a < 54 {
+                    let add = if pos_a == 0 { 1 } else { 1 + (round % 3) };
+                    let add = add.min(54 - pos_a);
+                    push_kv(&mut cpu_a, &mut kv_a, pos_a, add, 101);
+                    pos_a += add;
+                }
+                (&mut cpu_a, &mut kv_a, pos_a, 101u64)
+            };
+            // Always poison rolled-back slots [pos .. pos+3) to prove zero OOB / rollback reads!
+            poison_rollback(kv_buf, pos);
+
+            let hidden: Vec<f32> = (0..bh)
+                .map(|d| ((round * 29 + d * 7 + salt as usize) as f32 * 0.09).sin() * 0.9)
+                .collect();
+            let last_tok = ((round * 19 + 5) % vocab) as u32;
+
+            let (mut cpu_toks, mut cpu_probs) = (Vec::new(), Vec::new());
+            cpu.draft(last_tok, &hidden, 3, &mut cpu_toks, &mut cpu_probs).unwrap();
+            let (npu_toks, npu_probs) = run_npu_emu(kv_buf, pos, last_tok, &hidden, 3, 0);
+
+            // Verify legacy == striped bit-for-bit on every 5th round!
+            if round % 5 == 0 {
+                let (str_toks, str_probs) = run_npu_emu(kv_buf, pos, last_tok, &hidden, 3, 1);
+                assert_eq!(npu_toks, str_toks, "Gemma4 striped vs legacy token mismatch at round {round}");
+                for (a, b) in npu_probs.iter().zip(&str_probs) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "Gemma4 striped vs legacy prob mismatch at round {round}");
+                }
+            }
+
+            assert_eq!(npu_toks.len(), 3);
+            if npu_toks[0] == cpu_toks[0] {
+                step0_matched += 1;
+            } else {
+                mismatch_prob_max = mismatch_prob_max.max((npu_probs[0] - cpu_probs[0]).abs());
+            }
+            for i in 0..3 {
+                assert!(npu_probs[i].is_finite() && npu_probs[i] > 0.0 && npu_probs[i] <= 1.0);
+                total_toks += 1;
+                if npu_toks[i] == cpu_toks[i] {
+                    matched_toks += 1;
+                }
+            }
+        }
+
+        let rate = 100.0 * matched_toks as f64 / total_toks as f64;
+        eprintln!(
+            "GEMMA4 NPU-EMU vs CPU PARITY: {matched_toks}/{total_toks} ({rate:.2}%), step0={step0_matched}/75, max_prob_diff_on_step0_tie={mismatch_prob_max:.5}"
+        );
+        assert!(total_toks >= 200);
+        assert!(
+            rate >= 90.0 && mismatch_prob_max < 0.01,
+            "Gemma4 NPU-emu vs CPU mismatch: {matched_toks}/{total_toks} ({rate:.2}%), prob_diff={mismatch_prob_max}"
+        );
+    }
+
+    #[test]
+    fn hvx_host_qwen35_q8_npu_drafter_matches_cpu_over_200_tokens_all_scenarios() {
+        use std::collections::HashMap;
+        use aegon_core::mtp::{MtpDrafter, MtpQuantFormat};
+        use aegon_core::mtp_weights::{SafetensorDtype, SafetensorsFile, encode_safetensors};
+        use aegon_core::quant::{q4_g32_scales_offset, quantize_matrix_q4_g32};
+        use aegon_cpu::mtp_gemma4::QuantMatrix;
+        use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35HeadSource, Qwen35MtpConfig};
+        use crate::mtp_qwen35_dsp::{MtpSlabLayout, fill_mtp_rope_cs, pack_mtp_weight_slab_into};
+
+        let hs = 256usize;
+        let inter = 512usize;
+        let nh = 4usize;
+        let n_kv = 2usize;
+        let hd = 64usize;
+        let rot = 32usize;
+        let q_dim = nh * hd;
+        let kv_dim = n_kv * hd;
+        let vocab = 512usize;
+        // FastQwen35MtpDrafter::Standalone evaluates full head_mat.rows; match shortlist_n = vocab here,
+        // and separately verify shortlist_n < vocab + extra_ids legacy==striped equivalence below.
+        let shortlist_n = vocab;
+        let kv_cap = 96usize;
+        let extra_ids: Vec<u32> = Vec::new();
+
+        let cfg = Qwen35MtpConfig {
+            hidden_size: hs,
+            intermediate_size: inter,
+            vocab_size: vocab,
+            num_attention_heads: nh,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: rot,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000_000.0,
+        };
+
+        let mut rng = 0xCAFE_BABE_1357_2469u64;
+        let mut next_f = |scale: f32| -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let u = ((rng >> 11) as f32) / ((1u64 << 53) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+        let mut gen_f32_bytes = |n: usize, scale: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                out.extend_from_slice(&next_f(scale).to_le_bytes());
+            }
+            out
+        };
+
+        let owned_tensors: Vec<(&str, SafetensorDtype, Vec<usize>, Vec<u8>)> = vec![
+            ("mtp.pre_fc_norm_embedding.weight", SafetensorDtype::F32, vec![hs], gen_f32_bytes(hs, 0.1)),
+            ("mtp.pre_fc_norm_hidden.weight", SafetensorDtype::F32, vec![hs], gen_f32_bytes(hs, 0.1)),
+            ("mtp.layers.0.input_layernorm.weight", SafetensorDtype::F32, vec![hs], gen_f32_bytes(hs, 0.1)),
+            ("mtp.layers.0.self_attn.q_norm.weight", SafetensorDtype::F32, vec![hd], gen_f32_bytes(hd, 0.1)),
+            ("mtp.layers.0.self_attn.k_norm.weight", SafetensorDtype::F32, vec![hd], gen_f32_bytes(hd, 0.1)),
+            ("mtp.layers.0.post_attention_layernorm.weight", SafetensorDtype::F32, vec![hs], gen_f32_bytes(hs, 0.1)),
+            ("mtp.norm.weight", SafetensorDtype::F32, vec![hs], gen_f32_bytes(hs, 0.1)),
+            ("mtp.fc.weight", SafetensorDtype::F32, vec![hs, 2 * hs], gen_f32_bytes(hs * 2 * hs, 0.08)),
+            ("mtp.layers.0.self_attn.q_proj.weight", SafetensorDtype::F32, vec![q_dim * 2, hs], gen_f32_bytes(q_dim * 2 * hs, 0.08)),
+            ("mtp.layers.0.self_attn.k_proj.weight", SafetensorDtype::F32, vec![kv_dim, hs], gen_f32_bytes(kv_dim * hs, 0.08)),
+            ("mtp.layers.0.self_attn.v_proj.weight", SafetensorDtype::F32, vec![kv_dim, hs], gen_f32_bytes(kv_dim * hs, 0.08)),
+            ("mtp.layers.0.self_attn.o_proj.weight", SafetensorDtype::F32, vec![hs, q_dim], gen_f32_bytes(hs * q_dim, 0.08)),
+            ("mtp.layers.0.mlp.gate_proj.weight", SafetensorDtype::F32, vec![inter, hs], gen_f32_bytes(inter * hs, 0.08)),
+            ("mtp.layers.0.mlp.up_proj.weight", SafetensorDtype::F32, vec![inter, hs], gen_f32_bytes(inter * hs, 0.08)),
+            ("mtp.layers.0.mlp.down_proj.weight", SafetensorDtype::F32, vec![hs, inter], gen_f32_bytes(hs * inter, 0.08)),
+        ];
+        let refs: Vec<(&str, SafetensorDtype, &[usize], &[u8])> = owned_tensors
+            .iter()
+            .map(|(n, dt, sh, b)| (*n, *dt, sh.as_slice(), b.as_slice()))
+            .collect();
+        let st = SafetensorsFile::from_bytes(encode_safetensors(&refs)).unwrap();
+
+        // Target Q4_G32 lm_head (legacy + striped)
+        let mut lm_f32 = vec![0.0f32; vocab * hs];
+        for v in &mut lm_f32 {
+            *v = next_f(0.18);
+        }
+        let lm_legacy = quantize_matrix_q4_g32(&lm_f32, vocab, hs);
+        let lm_sc_off = q4_g32_scales_offset(vocab, hs);
+        let lm_striped = stripe_q4_matrix_rows(&lm_legacy, lm_sc_off, vocab, hs);
+
+        let lm_bytes_f32: Vec<u8> = lm_f32.iter().flat_map(|f| f.to_le_bytes()).collect();
+        let lm_st = SafetensorsFile::from_bytes(encode_safetensors(&[(
+            "lm_head.weight",
+            SafetensorDtype::F32,
+            &[vocab, hs],
+            &lm_bytes_f32,
+        )]))
+        .unwrap();
+
+        let mut embed_map = HashMap::with_capacity(vocab);
+        for tok in 0..vocab {
+            embed_map.insert(tok as u32, dequant_q4_row_cpu(&lm_legacy, lm_sc_off, tok, hs, 1.0));
+        }
+
+        let mk_cpu = || {
+            let head_mat = QuantMatrix::from_safetensors(
+                &lm_st,
+                "lm_head.weight",
+                vocab,
+                hs,
+                MtpQuantFormat::Q4G32,
+                1,
+            )
+            .unwrap();
+            let mut d = FastQwen35MtpDrafter::from_parts(
+                cfg.clone(),
+                &st,
+                Qwen35HeadSource::Standalone {
+                    hidden_size: hs,
+                    entries: embed_map.clone(),
+                    fallback: vec![0.0f32; hs],
+                    head_mat,
+                },
+                MtpQuantFormat::Q8G32,
+                shortlist_n,
+                kv_cap,
+                1,
+            )
+            .unwrap();
+            for &t in &extra_ids {
+                d.record_history_token(t);
+            }
+            d
+        };
+        let mut cpu_a = mk_cpu();
+        let mut cpu_b = mk_cpu();
+
+        // Pack REAL NPU Q8_G32 weight slab
+        let layout = MtpSlabLayout::compute(&cfg, MtpQuantFormat::Q8G32).unwrap();
+        let mut slab = vec![0u8; layout.total_bytes];
+        pack_mtp_weight_slab_into(&st, &cfg, MtpQuantFormat::Q8G32, &layout, 2, &mut slab).unwrap();
+
+        let kv_v_off = n_kv * kv_cap * hd * 2;
+        let kv_bytes = kv_v_off * 2;
+        let mut kv_a = vec![0u8; kv_bytes];
+        let mut kv_b = vec![0u8; kv_bytes];
+        let half_rot = rot / 2;
+        let inv_freq: Vec<f32> = (0..half_rot)
+            .map(|i| 1.0 / cfg.rope_theta.powf((2 * i) as f32 / rot as f32))
+            .collect();
+
+        let bin = build_hvx_host_verify();
+        let run_q35_npu = |kv_buf: &mut Vec<u8>,
+                           kv_len0: usize,
+                           ctoks: &[u32],
+                           chiddens: &[f32],
+                           last_tok: u32,
+                           last_hidden: &[f32],
+                           k_max: usize,
+                           cur_extra_ids: &[u32],
+                           lm_layout: u32|
+         -> (Vec<u32>, Vec<f32>, usize) {
+            let lm_buf = if lm_layout == 1 { &lm_striped } else { &lm_legacy };
+            let n_commit = ctoks.len();
+            let need_cs = n_commit + k_max;
+            let mut rope_cs = vec![0.0f32; need_cs * 128];
+            for i in 0..need_cs {
+                fill_mtp_rope_cs(&inv_freq, kv_len0 + i, &mut rope_cs[i * 128..(i + 1) * 128]);
+            }
+            let hdr: [u32; 44] = [
+                lm_layout,
+                hs as u32,
+                inter as u32,
+                nh as u32,
+                n_kv as u32,
+                hd as u32,
+                rot as u32,
+                vocab as u32,
+                shortlist_n as u32,
+                kv_cap as u32,
+                kv_len0 as u32,
+                n_commit as u32,
+                k_max as u32,
+                cur_extra_ids.len() as u32,
+                last_tok,
+                cfg.rms_norm_eps.to_bits(),
+                slab.len() as u32,
+                lm_buf.len() as u32,
+                lm_sc_off as u32,
+                kv_buf.len() as u32,
+                kv_v_off as u32,
+                layout.pre_fc_norm_e_off,
+                layout.pre_fc_norm_h_off,
+                layout.input_ln_off,
+                layout.q_norm_off,
+                layout.k_norm_off,
+                layout.post_attn_ln_off,
+                layout.final_norm_off,
+                layout.fc_qs_off,
+                layout.fc_sc_off,
+                layout.q_qs_off,
+                layout.q_sc_off,
+                layout.k_qs_off,
+                layout.k_sc_off,
+                layout.v_qs_off,
+                layout.v_sc_off,
+                layout.o_qs_off,
+                layout.o_sc_off,
+                layout.gate_qs_off,
+                layout.gate_sc_off,
+                layout.up_qs_off,
+                layout.up_sc_off,
+                layout.down_qs_off,
+                layout.down_sc_off,
+            ];
+
+            let mut child = Command::new(bin)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn hvx_host_verify op8");
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                stdin.write_all(&8u32.to_le_bytes()).unwrap();
+                for w in &hdr {
+                    stdin.write_all(&w.to_le_bytes()).unwrap();
+                }
+                stdin.write_all(&slab).unwrap();
+                stdin.write_all(lm_buf).unwrap();
+                stdin.write_all(kv_buf).unwrap();
+                for t in ctoks {
+                    stdin.write_all(&t.to_le_bytes()).unwrap();
+                }
+                for f in chiddens {
+                    stdin.write_all(&f.to_le_bytes()).unwrap();
+                }
+                if k_max > 0 {
+                    for f in last_hidden {
+                        stdin.write_all(&f.to_le_bytes()).unwrap();
+                    }
+                }
+                for f in &rope_cs {
+                    stdin.write_all(&f.to_le_bytes()).unwrap();
+                }
+                for e in cur_extra_ids {
+                    stdin.write_all(&e.to_le_bytes()).unwrap();
+                }
+            }
+            let out = child.wait_with_output().expect("wait op8");
+            assert!(out.status.success(), "op8 failed: {}", String::from_utf8_lossy(&out.stderr));
+            let b = &out.stdout;
+            let prod = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            let ckv = u32::from_le_bytes([b[4], b[5], b[6], b[7]]) as usize;
+            let mut toks = Vec::with_capacity(prod);
+            let mut probs = Vec::with_capacity(prod);
+            let mut off = 8usize;
+            for _ in 0..prod {
+                toks.push(u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]));
+                off += 4;
+            }
+            for _ in 0..prod {
+                probs.push(f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]));
+                off += 4;
+            }
+            kv_buf.copy_from_slice(&b[off..off + kv_bytes]);
+            (toks, probs, ckv)
+        };
+
+        let mut total_toks = 0usize;
+        let mut matched_toks = 0usize;
+        let mut step0_matched = 0usize;
+        let mut mismatch_prob_max = 0.0f32;
+        let mut kv_len_a = 0usize;
+        let mut kv_len_b = 0usize;
+
+        // 70 rounds x K=3 = 210 drafted tokens across commits, rollback, reset, 2 sessions, legacy & striped
+        for round in 0..70usize {
+            if round == 40 {
+                cpu_a.reset();
+                for &t in &extra_ids {
+                    cpu_a.record_history_token(t);
+                }
+                kv_a.fill(0);
+                kv_len_a = 0;
+            }
+            let use_b = (round % 3) == 2;
+            let (cpu, kv_buf, kv_len, salt) = if use_b {
+                (&mut cpu_b, &mut kv_b, &mut kv_len_b, 999usize)
+            } else {
+                (&mut cpu_a, &mut kv_a, &mut kv_len_a, 111usize)
+            };
+
+            let mut ctoks = Vec::new();
+            let mut chid = Vec::new();
+            if *kv_len + 6 < kv_cap {
+                let nc = if *kv_len == 0 { 3 } else { 1 };
+                for c in 0..nc {
+                    ctoks.push(((round * 13 + c * 7 + salt) % vocab) as u32);
+                    for d in 0..hs {
+                        chid.push(((round * 17 + c * 23 + d * 5 + salt) as f32 * 0.11).sin() * 0.8);
+                    }
+                }
+                cpu.commit(&ctoks, &chid).unwrap();
+            }
+
+            let last_tok = ((round * 31 + 3 + salt) % vocab) as u32;
+            let last_h: Vec<f32> = (0..hs)
+                .map(|d| ((round * 23 + d * 13 + salt) as f32 * 0.07).cos() * 0.85)
+                .collect();
+
+            let (mut cpu_toks, mut cpu_probs) = (Vec::new(), Vec::new());
+            cpu.draft(last_tok, &last_h, 3, &mut cpu_toks, &mut cpu_probs).unwrap();
+            let cur_extra = cpu.extra_ids().to_vec();
+            // Rollback both CPU and NPU KV back to committed slot (ignoring speculative draft slots 1..2!)
+            let kv_before = *kv_len;
+            let mut kv_snap_for_stripe = kv_buf.clone();
+            let (npu_toks, npu_probs, committed_kv) =
+                run_q35_npu(kv_buf, kv_before, &ctoks, &chid, last_tok, &last_h, 3, &cur_extra, 0);
+            assert_eq!(committed_kv, kv_before + ctoks.len() + 1);
+
+            if round % 5 == 0 {
+                let (str_toks, str_probs, str_ckv) = run_q35_npu(
+                    &mut kv_snap_for_stripe,
+                    kv_before,
+                    &ctoks,
+                    &chid,
+                    last_tok,
+                    &last_h,
+                    3,
+                    &cur_extra,
+                    1,
+                );
+                assert_eq!(str_ckv, committed_kv);
+                assert_eq!(npu_toks, str_toks, "Qwen3.5 Q8 striped vs legacy token mismatch at round {round}");
+                for (a, b) in npu_probs.iter().zip(&str_probs) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "Qwen3.5 Q8 striped vs legacy prob mismatch at round {round}");
+                }
+            }
+
+            // Simulate verify rollback: keep only `committed_kv - 1` (discard draft slots & poison them with NaN!)
+            let keep = kv_before + ctoks.len();
+            cpu.rollback(keep);
+            *kv_len = keep;
+            for off in 0..3usize {
+                let p = keep + off;
+                if p < kv_cap {
+                    for kh in 0..n_kv {
+                        let o = (kh * kv_cap + p) * hd * 2;
+                        kv_buf[o..o + hd * 2].fill(0x7E);
+                        kv_buf[kv_v_off + o..kv_v_off + o + hd * 2].fill(0x7E);
+                    }
+                }
+            }
+
+            assert_eq!(npu_toks.len(), 3);
+            if npu_toks[0] == cpu_toks[0] {
+                step0_matched += 1;
+            } else {
+                mismatch_prob_max = mismatch_prob_max.max((npu_probs[0] - cpu_probs[0]).abs());
+            }
+            for i in 0..3 {
+                assert!(npu_probs[i].is_finite() && npu_probs[i] > 0.0 && npu_probs[i] <= 1.0);
+                total_toks += 1;
+                if npu_toks[i] == cpu_toks[i] {
+                    matched_toks += 1;
+                }
+            }
+        }
+
+        let rate = 100.0 * matched_toks as f64 / total_toks as f64;
+        eprintln!(
+            "QWEN35-Q8 NPU-EMU vs CPU PARITY: {matched_toks}/{total_toks} ({rate:.2}%), step0={step0_matched}/70, max_prob_diff_on_step0_tie={mismatch_prob_max:.5}"
+        );
+        assert!(total_toks >= 200);
+        assert!(
+            rate >= 95.0 && mismatch_prob_max < 0.01,
+            "Qwen3.5 Q8 NPU-emu vs CPU mismatch: {matched_toks}/{total_toks} ({rate:.2}%), prob_diff={mismatch_prob_max}"
+        );
     }
 }

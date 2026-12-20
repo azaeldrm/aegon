@@ -201,6 +201,8 @@ int main(void) {{
                 "-fno-trapping-math",
                 "-ffinite-math-only",
                 "-std=c11",
+                "-I",
+                dsp_dir.to_str().unwrap(),
                 src_path.to_str().unwrap(),
                 "-o",
                 bin_path.to_str().unwrap(),

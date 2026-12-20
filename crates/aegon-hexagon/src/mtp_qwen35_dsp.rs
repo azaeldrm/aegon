@@ -112,10 +112,13 @@ impl Qwen35MtpDspConfig {
         Ok(cfg)
     }
 
-    /// True if this quantization format is currently supported on the Hexagon NPU.
+    /// True if this quantization format is supported on the Hexagon NPU.
     #[inline]
     pub fn is_supported_on_dsp(&self) -> bool {
-        matches!(self.quant_fmt, MtpQuantFormat::Q4G32 | MtpQuantFormat::Q4G32Mse)
+        matches!(
+            self.quant_fmt,
+            MtpQuantFormat::Q4G32 | MtpQuantFormat::Q4G32Mse | MtpQuantFormat::Q8G32
+        )
     }
 }
 
@@ -316,7 +319,7 @@ impl MtpSlabLayout {
 
 /// RAII wrapper for an rpcmem buffer statically mapped into 32-bit Hexagon DSP VA.
 /// Guarantees cleanup on any failure path during load as well as on drop/replacement.
-struct RpcmemMapping {
+pub(crate) struct RpcmemMapping {
     rpc: Arc<FastRpc>,
     ptr: *mut u8,
     size: usize,
@@ -326,7 +329,7 @@ struct RpcmemMapping {
 unsafe impl Send for RpcmemMapping {}
 
 impl RpcmemMapping {
-    fn alloc_zeroed(rpc: Arc<FastRpc>, size: usize) -> Result<Self, String> {
+    pub(crate) fn alloc_zeroed(rpc: Arc<FastRpc>, size: usize) -> Result<Self, String> {
         let alloc_sz = align_up(size.max(4096) as u64, 4096) as usize;
         let ptr = rpc.alloc_rpcmem(alloc_sz)?;
         unsafe { std::ptr::write_bytes(ptr, 0, alloc_sz) };
@@ -338,16 +341,16 @@ impl RpcmemMapping {
         })
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.size) }
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.size) }
     }
 
     /// Flush CPU writes via Method 6 `(in=1, out=0)` and map statically into 32-bit DSP VA.
-    fn sync_and_map(&mut self, dsp_handle: u64, label: &str) -> Result<u32, String> {
+    pub(crate) fn sync_and_map(&mut self, dsp_handle: u64, label: &str) -> Result<u32, String> {
         let fd = self
             .rpc
             .to_fd(self.ptr)
@@ -1297,7 +1300,7 @@ mod tests {
 
         let c2 = Qwen35MtpDspConfig::default_for_hidden(2048);
         assert_eq!(c2.quant_fmt, MtpQuantFormat::Q8G32);
-        assert!(!c2.is_supported_on_dsp());
+        assert!(c2.is_supported_on_dsp());
     }
 
     #[test]
