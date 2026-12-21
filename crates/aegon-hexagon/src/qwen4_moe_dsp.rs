@@ -19,10 +19,11 @@ use aegon_core::handoff::{
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
-    ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision,
-    TURN_HEADROOM_MIN_BYTES, cache_budget_bytes_with, check_mandatory_pinned_for_mem,
-    effective_mem_at_load, plan_slabs, plan_slabs_pinned_for_mem, read_system_memory,
-    recheck_pinned_headroom,
+    ExpertCachePolicy, ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus, PinnedBudgetPlan,
+    SlotDecision, TURN_HEADROOM_MIN_BYTES, TwoPoolBudgetPlan, TwoPoolClassInfo,
+    TwoPoolExpertCache, cache_budget_bytes_with, check_mandatory_pinned_for_mem,
+    effective_mem_at_load, plan_slabs, plan_slabs_pinned_for_mem, plan_two_pool_budget,
+    read_q3_pool_pct_env, read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
@@ -1207,6 +1208,29 @@ fn compute_max_prefill_batch(cfg: &Qwen4MoeConfig, cache_slots: usize, requested
     0
 }
 
+/// Two-pool variant of [`compute_max_prefill_batch`]: guarantees that for BOTH size classes,
+/// the worst-case unique experts a single layer can demand in batch `b` (`min(b * top_k, max_layer_experts[c])`)
+/// fits inside `class_caps[c]` with 16 slots of headroom so `plan_grouped` can never overflow either pool.
+fn compute_max_prefill_batch_two_pool(
+    cfg: &Qwen4MoeConfig,
+    class_caps: [usize; 2],
+    max_layer_experts: [usize; 2],
+    requested_b: usize,
+) -> usize {
+    let cap_b = requested_b.clamp(1, Q4_PREFILL_MAX_B);
+    for b in (1..=cap_b).rev() {
+        let need0 = (b * cfg.num_experts_per_tok).min(max_layer_experts[0]);
+        let need1 = (b * cfg.num_experts_per_tok).min(max_layer_experts[1]);
+        if need0 + 16 <= class_caps[0]
+            && need1 + 16 <= class_caps[1]
+            && q4p_batch_fits_l2(cfg, b)
+        {
+            return b;
+        }
+    }
+    0
+}
+
 fn supports_method16_batch(cfg: &Qwen4MoeConfig, all_aegon_experts: bool) -> bool {
     let hs = cfg.hidden_size;
     let hc = cfg.hc_count;
@@ -1331,6 +1355,7 @@ pub(crate) enum MissSrc<'a> {
 
 pub(crate) struct MissJob<'a> {
     pub(crate) dst_addr: usize,
+    pub(crate) slot_stride: usize,
     pub(crate) src: MissSrc<'a>,
 }
 
@@ -1352,6 +1377,8 @@ pub(crate) struct LayerExpertPlan<'a> {
     pub(crate) miss_vas: Vec<u32>,
     /// Per-miss cache-coherence sync length (`(payload_bytes + 128).min(slot_stride)`), 1-to-1 with `miss_ptrs`.
     pub(crate) miss_sync_lens: Vec<usize>,
+    /// Per-miss destination slot stride (bytes), 1-to-1 with `miss_ptrs`.
+    pub(crate) miss_slot_strides: Vec<usize>,
     pub(crate) miss_jobs: Vec<MissJob<'a>>,
 }
 
@@ -1435,6 +1462,25 @@ pub(crate) fn stripe_expert_slot_in_place(dst: &mut [u8], spec: ExpertStripeSpec
     }
 }
 
+/// Guard every load site against writing an oversized expert into a smaller size-class slot.
+#[inline]
+fn validate_slot_payload_fits(
+    payload_bytes: usize,
+    slot_stride: usize,
+    ctx: &str,
+) -> Result<(), String> {
+    debug_assert!(
+        payload_bytes <= slot_stride,
+        "{ctx}: expert payload ({payload_bytes} B) exceeds destination slot stride ({slot_stride} B)"
+    );
+    if payload_bytes > slot_stride {
+        return Err(format!(
+            "{ctx}: expert payload ({payload_bytes} B) exceeds destination slot stride ({slot_stride} B)"
+        ));
+    }
+    Ok(())
+}
+
 /// Flush newly filled miss slots through FastRPC Method 6 in chunks of <= 16 buffers
 /// (respecting the FastRPC `n_in + n_out <= 16` limit when `top_k == 16` overflows Method 9/15).
 pub(crate) fn sync_miss_ptrs_fastrpc(
@@ -1454,6 +1500,41 @@ pub(crate) fn sync_miss_ptrs_fastrpc(
             })
             .collect();
         rpc.invoke(dsp_handle, 6, args.len() as u32, 0, &mut args)?;
+    }
+    Ok(())
+}
+
+/// Per-slot variant of [`sync_miss_ptrs_fastrpc`] so Method 6 never passes an oversized
+/// `n_len` for a small-pool slot when mixed with a large-pool miss in the same layer.
+fn sync_miss_ptrs_fastrpc_per_slot(
+    rpc: &FastRpc,
+    dsp_handle: u64,
+    miss_ptrs: &[usize],
+    miss_sync_lens: &[usize],
+) -> Result<(), String> {
+    debug_assert_eq!(miss_ptrs.len(), miss_sync_lens.len());
+    if miss_ptrs.len() != miss_sync_lens.len() {
+        return Err(format!(
+            "sync_miss_ptrs_fastrpc_per_slot length mismatch: {} ptrs vs {} lens",
+            miss_ptrs.len(),
+            miss_sync_lens.len()
+        ));
+    }
+    let mut off = 0usize;
+    while off < miss_ptrs.len() {
+        let end = (off + 16).min(miss_ptrs.len());
+        let mut args: Vec<RemoteArg> = miss_ptrs[off..end]
+            .iter()
+            .zip(&miss_sync_lens[off..end])
+            .map(|(&p, &len)| RemoteArg {
+                buf: RemoteBuf {
+                    pv: p as *mut c_void,
+                    n_len: len,
+                },
+            })
+            .collect();
+        rpc.invoke(dsp_handle, 6, args.len() as u32, 0, &mut args)?;
+        off = end;
     }
     Ok(())
 }
@@ -1498,7 +1579,7 @@ fn run_direct_miss_jobs(
     pool: &PrefetchPool,
     jobs: &[MissJob<'_>],
     stripe: ExpertStripeSpec,
-    slot_stride: usize,
+    default_slot_stride: usize,
 ) -> Result<(), String> {
     let mut reqs = Vec::with_capacity(jobs.len());
     for job in jobs {
@@ -1509,13 +1590,19 @@ fn run_direct_miss_jobs(
             padded_len,
         } = &job.src
         {
+            let stride = if job.slot_stride > 0 {
+                job.slot_stride
+            } else {
+                default_slot_stride
+            };
+            validate_slot_payload_fits(*payload_len, stride, "direct demand miss")?;
             reqs.push(DirectReadReq {
                 file: file.clone(),
                 offset: *offset,
                 payload_len: *payload_len,
                 padded_len: *padded_len,
                 dst: job.dst_addr as *mut u8,
-                dst_cap: slot_stride,
+                dst_cap: stride,
             });
         }
     }
@@ -1524,11 +1611,16 @@ fn run_direct_miss_jobs(
             .map_err(|e| format!("Hexagon direct demand miss read failed: {e}"))?;
         for job in jobs {
             if let MissSrc::AegonDirect { payload_len, .. } = &job.src {
+                let stride = if job.slot_stride > 0 {
+                    job.slot_stride
+                } else {
+                    default_slot_stride
+                };
                 let dst = unsafe {
-                    std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, slot_stride)
+                    std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, stride)
                 };
                 stripe_expert_slot_in_place(dst, stripe);
-                zero_hvx_tail_addr(job.dst_addr, *payload_len, slot_stride);
+                zero_hvx_tail_addr(job.dst_addr, *payload_len, stride);
             }
         }
     }
@@ -1539,7 +1631,7 @@ fn run_direct_miss_jobs_opt(
     pool: &PrefetchPool,
     jobs: &[Option<MissJob<'_>>],
     stripe: ExpertStripeSpec,
-    slot_stride: usize,
+    default_slot_stride: usize,
 ) -> Result<(), String> {
     let mut reqs = Vec::with_capacity(jobs.len());
     for job in jobs.iter().flatten() {
@@ -1550,13 +1642,19 @@ fn run_direct_miss_jobs_opt(
             padded_len,
         } = &job.src
         {
+            let stride = if job.slot_stride > 0 {
+                job.slot_stride
+            } else {
+                default_slot_stride
+            };
+            validate_slot_payload_fits(*payload_len, stride, "direct batch miss")?;
             reqs.push(DirectReadReq {
                 file: file.clone(),
                 offset: *offset,
                 payload_len: *payload_len,
                 padded_len: *padded_len,
                 dst: job.dst_addr as *mut u8,
-                dst_cap: slot_stride,
+                dst_cap: stride,
             });
         }
     }
@@ -1565,11 +1663,16 @@ fn run_direct_miss_jobs_opt(
             .map_err(|e| format!("Hexagon direct batch miss read failed: {e}"))?;
         for job in jobs.iter().flatten() {
             if let MissSrc::AegonDirect { payload_len, .. } = &job.src {
+                let stride = if job.slot_stride > 0 {
+                    job.slot_stride
+                } else {
+                    default_slot_stride
+                };
                 let dst = unsafe {
-                    std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, slot_stride)
+                    std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, stride)
                 };
                 stripe_expert_slot_in_place(dst, stripe);
-                zero_hvx_tail_addr(job.dst_addr, *payload_len, slot_stride);
+                zero_hvx_tail_addr(job.dst_addr, *payload_len, stride);
             }
         }
     }
@@ -1700,7 +1803,11 @@ fn build_prefill_moe_desc(
 }
 
 #[inline]
-fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
+fn run_miss_chunk(
+    slice: &[MissJob<'_>],
+    en: &ExpertNames,
+    default_slot_stride: usize,
+) -> Result<(), String> {
     let g_len = en.gate_bytes;
     let u_len = en.up_bytes;
     let d_len = en.down_bytes;
@@ -1732,11 +1839,17 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
         }
     }
     for job in slice {
-        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, slot_stride) };
+        let stride = if job.slot_stride > 0 {
+            job.slot_stride
+        } else {
+            default_slot_stride
+        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, stride) };
         match job.src {
             MissSrc::Aegon(blob) => {
                 let tot = blob.len();
-                let tail_end = (tot + 128).min(slot_stride);
+                validate_slot_payload_fits(tot, stride, "mmap demand miss")?;
+                let tail_end = (tot + 128).min(stride);
                 let t = moe_prof::start();
                 dst[0..tot].copy_from_slice(blob);
                 stripe_expert_slot_in_place(dst, stripe);
@@ -1757,7 +1870,8 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
                 let u_o = if g_len > 0 { u_off } else { eg };
                 let d_o = if g_len > 0 { d_off } else { eg + eu };
                 let tot = d_o + ed;
-                let tail_end = (tot + 128).min(slot_stride);
+                validate_slot_payload_fits(tot, stride, "gguf demand miss")?;
+                let tail_end = (tot + 128).min(stride);
                 dst[0..gl].copy_from_slice(&gate[..gl]);
                 if gl < eg { dst[gl..eg].fill(0); }
                 dst[u_o..u_o + ul].copy_from_slice(&up[..ul]);
@@ -1769,11 +1883,12 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn run_miss_jobs(jobs: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     run_miss_jobs_dio(jobs, en, slot_stride, None)
-        .expect("run_miss_jobs called with AegonDirect job without a DirectIO PrefetchPool");
+        .expect("run_miss_jobs failed");
 }
 
 fn run_miss_jobs_dio(
@@ -1803,16 +1918,25 @@ fn run_miss_jobs_dio(
     if non_direct_cnt >= 2 {
         let n_thr = non_direct_cnt.min(4);
         let chunk = (n_misses + n_thr - 1) / n_thr;
-        std::thread::scope(|s| {
+        std::thread::scope(|s| -> Result<(), String> {
             let mut chunks = jobs.chunks(chunk);
             let first = chunks.next().unwrap();
-            for slice in chunks {
-                s.spawn(move || run_miss_chunk(slice, en, slot_stride));
+            let handles: Vec<_> = chunks
+                .map(|slice| s.spawn(move || run_miss_chunk(slice, en, slot_stride)))
+                .collect();
+            let mut res = run_miss_chunk(first, en, slot_stride);
+            for h in handles {
+                let r = h
+                    .join()
+                    .map_err(|_| "miss loader worker thread panicked".to_string())?;
+                if res.is_ok() {
+                    res = r;
+                }
             }
-            run_miss_chunk(first, en, slot_stride);
-        });
+            res
+        })?;
     } else {
-        run_miss_chunk(jobs, en, slot_stride);
+        run_miss_chunk(jobs, en, slot_stride)?;
     }
     Ok(())
 }
@@ -1824,7 +1948,7 @@ pub(crate) fn run_miss_jobs_in_scope<'scope, 'a>(
     slot_stride: usize,
 ) {
     run_miss_jobs_in_scope_dio(s, jobs, en, slot_stride, None)
-        .expect("run_miss_jobs_in_scope called with AegonDirect job without a DirectIO PrefetchPool");
+        .expect("run_miss_jobs_in_scope failed");
 }
 
 fn run_miss_jobs_in_scope_dio<'scope, 'a>(
@@ -1857,17 +1981,30 @@ fn run_miss_jobs_in_scope_dio<'scope, 'a>(
         let chunk = (n_misses + n_thr - 1) / n_thr;
         let mut chunks = jobs.chunks(chunk);
         let first = chunks.next().unwrap();
-        for slice in chunks {
-            s.spawn(move || run_miss_chunk(slice, en, slot_stride));
+        let handles: Vec<_> = chunks
+            .map(|slice| s.spawn(move || run_miss_chunk(slice, en, slot_stride)))
+            .collect();
+        let mut res = run_miss_chunk(first, en, slot_stride);
+        for h in handles {
+            let r = h
+                .join()
+                .map_err(|_| "miss loader worker thread panicked".to_string())?;
+            if res.is_ok() {
+                res = r;
+            }
         }
-        run_miss_chunk(first, en, slot_stride);
+        res?;
     } else {
-        run_miss_chunk(jobs, en, slot_stride);
+        run_miss_chunk(jobs, en, slot_stride)?;
     }
     Ok(())
 }
 
-fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
+fn run_miss_chunk_opt(
+    slice: &[Option<MissJob<'_>>],
+    en: &ExpertNames,
+    default_slot_stride: usize,
+) -> Result<(), String> {
     let g_len = en.gate_bytes;
     let u_len = en.up_bytes;
     let d_len = en.down_bytes;
@@ -1890,11 +2027,17 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
         }
     }
     for job in slice.iter().flatten() {
-        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, slot_stride) };
+        let stride = if job.slot_stride > 0 {
+            job.slot_stride
+        } else {
+            default_slot_stride
+        };
+        let dst = unsafe { std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, stride) };
         match job.src {
             MissSrc::Aegon(blob) => {
                 let tot = blob.len();
-                let tail_end = (tot + 128).min(slot_stride);
+                validate_slot_payload_fits(tot, stride, "mmap batch miss")?;
+                let tail_end = (tot + 128).min(stride);
                 dst[0..tot].copy_from_slice(blob);
                 stripe_expert_slot_in_place(dst, stripe);
                 dst[tot..tail_end].fill(0);
@@ -1910,7 +2053,8 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
                 let u_o = if g_len > 0 { u_off } else { eg };
                 let d_o = if g_len > 0 { d_off } else { eg + eu };
                 let tot = d_o + ed;
-                let tail_end = (tot + 128).min(slot_stride);
+                validate_slot_payload_fits(tot, stride, "gguf batch miss")?;
+                let tail_end = (tot + 128).min(stride);
                 dst[0..gl].copy_from_slice(&gate[..gl]);
                 if gl < eg { dst[gl..eg].fill(0); }
                 dst[u_o..u_o + ul].copy_from_slice(&up[..ul]);
@@ -1922,11 +2066,12 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
             }
         }
     }
+    Ok(())
 }
 
 pub(crate) fn run_miss_jobs_opt(jobs: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
     run_miss_jobs_opt_dio(jobs, en, slot_stride, None)
-        .expect("run_miss_jobs_opt called with AegonDirect job without a DirectIO PrefetchPool");
+        .expect("run_miss_jobs_opt failed");
 }
 
 fn run_miss_jobs_opt_dio(
@@ -1957,16 +2102,25 @@ fn run_miss_jobs_opt_dio(
     if non_direct_cnt >= 2 {
         let n_thr = non_direct_cnt.min(4);
         let chunk = (jobs.len() + n_thr - 1) / n_thr;
-        std::thread::scope(|s| {
+        std::thread::scope(|s| -> Result<(), String> {
             let mut chunks = jobs.chunks(chunk);
             let first = chunks.next().unwrap();
-            for slice in chunks {
-                s.spawn(move || run_miss_chunk_opt(slice, en, slot_stride));
+            let handles: Vec<_> = chunks
+                .map(|slice| s.spawn(move || run_miss_chunk_opt(slice, en, slot_stride)))
+                .collect();
+            let mut res = run_miss_chunk_opt(first, en, slot_stride);
+            for h in handles {
+                let r = h
+                    .join()
+                    .map_err(|_| "batch miss loader worker thread panicked".to_string())?;
+                if res.is_ok() {
+                    res = r;
+                }
             }
-            run_miss_chunk_opt(first, en, slot_stride);
-        });
+            res
+        })?;
     } else {
-        run_miss_chunk_opt(jobs, en, slot_stride);
+        run_miss_chunk_opt(jobs, en, slot_stride)?;
     }
     Ok(())
 }
@@ -1978,7 +2132,7 @@ pub(crate) fn run_miss_jobs_opt_in_scope<'scope, 'a>(
     slot_stride: usize,
 ) {
     run_miss_jobs_opt_in_scope_dio(s, jobs, en, slot_stride, None)
-        .expect("run_miss_jobs_opt_in_scope called with AegonDirect job without a DirectIO PrefetchPool");
+        .expect("run_miss_jobs_opt_in_scope failed");
 }
 
 fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
@@ -2012,12 +2166,21 @@ fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
         let chunk = (jobs.len() + n_thr - 1) / n_thr;
         let mut chunks = jobs.chunks(chunk);
         let first = chunks.next().unwrap();
-        for slice in chunks {
-            s.spawn(move || run_miss_chunk_opt(slice, en, slot_stride));
+        let handles: Vec<_> = chunks
+            .map(|slice| s.spawn(move || run_miss_chunk_opt(slice, en, slot_stride)))
+            .collect();
+        let mut res = run_miss_chunk_opt(first, en, slot_stride);
+        for h in handles {
+            let r = h
+                .join()
+                .map_err(|_| "batch miss loader worker thread panicked".to_string())?;
+            if res.is_ok() {
+                res = r;
+            }
         }
-        run_miss_chunk_opt(first, en, slot_stride);
+        res?;
     } else {
-        run_miss_chunk_opt(jobs, en, slot_stride);
+        run_miss_chunk_opt(jobs, en, slot_stride)?;
     }
     Ok(())
 }
@@ -2165,6 +2328,8 @@ pub(crate) struct ExpertSlotStorage {
     pub(crate) slab_idx: usize,
     #[allow(dead_code)]
     pub(crate) offset: usize,
+    /// Aligned byte capacity of this slot (equals the class stride in two-pool mode).
+    pub(crate) stride: usize,
     pub(crate) ptr: *mut u8,
     pub(crate) dsp_va: u32,
 }
@@ -2172,17 +2337,20 @@ pub(crate) struct ExpertSlotStorage {
 unsafe impl Send for ExpertSlotStorage {}
 unsafe impl Sync for ExpertSlotStorage {}
 
-/// Pure-Rust Hexagon MoE cache engine combining `aegon_core::moe_cache::ExpertCache`
-/// (TinyLFU-SLRU) + `aegon_core::moe_prefetch::PrefetchPool` + per-slot Hexagon FastRPC
-/// cache-coherence tracking (`needs_dsp_sync`). Decoupled from `FastRpc` for full host testing.
+/// Pure-Rust Hexagon MoE cache engine combining `aegon_core::moe_cache::ExpertCachePolicy`
+/// (single-pool or two-size-class TinyLFU-SLRU) + `aegon_core::moe_prefetch::PrefetchPool` +
+/// per-slot Hexagon FastRPC cache-coherence tracking (`needs_dsp_sync`). Decoupled from `FastRpc`
+/// for full host testing.
 pub(crate) struct HexagonCacheEngine {
-    pub(crate) cache: ExpertCache,
+    pub(crate) cache: ExpertCachePolicy,
     direct_file: Option<DirectExpertFile>,
     ram_tier: Option<Arc<MoeRamTier>>,
     dtype_record_bytes: [usize; 4],
     layer_expert_dtypes: Vec<Option<Vec<ExpertDType>>>,
     layer_payload_bytes: Vec<usize>,
     pub(crate) prefetch_pool: PrefetchPool,
+    /// Nominal slot stride (exact stride in single-pool mode; max class stride in two-pool mode).
+    /// All per-slot operations use `storage[slot].stride` so small-class slots are never overrun.
     pub(crate) slot_stride: usize,
     /// `true` whenever ARM64 (or background `PrefetchPool`) wrote new bytes into `slot`
     /// that have not yet been passed in `miss_ptrs` to FastRPC for CDSP L2 invalidation.
@@ -2261,7 +2429,7 @@ impl HexagonCacheEngine {
             PrefetchPool::new(capacity, prefetch_workers)
         };
         Self {
-            cache: ExpertCache::new(cfg),
+            cache: ExpertCachePolicy::Single(ExpertCache::new(cfg)),
             direct_file,
             ram_tier,
             dtype_record_bytes: [0; 4],
@@ -2270,6 +2438,52 @@ impl HexagonCacheEngine {
             prefetch_pool,
             slot_stride,
             needs_dsp_sync: vec![false; capacity],
+            inflight_slots: Vec::with_capacity(64),
+            gate: PrefetchGate::from_env(),
+            les_stats: PrefetchLesStats::default(),
+            last_la_submit: None,
+            grouped_plan: GroupedPlan::with_capacity(num_experts, Q4_PREFILL_MAX_B * top_k),
+            assignments_buf: Vec::with_capacity(Q4_PREFILL_MAX_B * top_k),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_two_pool(
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        capacities: [usize; 2],
+        key_classes: Vec<u8>,
+        max_slot_stride: usize,
+        prefetch_workers: usize,
+        direct_file: Option<DirectExpertFile>,
+        ram_tier: Option<Arc<MoeRamTier>>,
+        layer_payload_bytes: Vec<usize>,
+    ) -> Self {
+        let total_cap = capacities[0].saturating_add(capacities[1]);
+        let prefetch_pool = if direct_file.is_some() {
+            PrefetchPool::new_direct(total_cap)
+        } else {
+            PrefetchPool::new(total_cap, prefetch_workers)
+        };
+        let tp = TwoPoolExpertCache::new(
+            num_layers,
+            num_experts,
+            top_k,
+            capacities,
+            key_classes,
+            Q4_PREFILL_MAX_B * top_k,
+        );
+        Self {
+            cache: ExpertCachePolicy::TwoPool(tp),
+            direct_file,
+            ram_tier,
+            dtype_record_bytes: [0; 4],
+            layer_expert_dtypes: vec![None; num_layers],
+            layer_payload_bytes,
+            prefetch_pool,
+            slot_stride: max_slot_stride,
+            needs_dsp_sync: vec![false; total_cap],
             inflight_slots: Vec::with_capacity(64),
             gate: PrefetchGate::from_env(),
             les_stats: PrefetchLesStats::default(),
@@ -2366,19 +2580,34 @@ impl HexagonCacheEngine {
                 continue;
             }
             let new_len = len_for_new(new_key);
-            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+            let slot_stride = storage[slot].stride;
+            debug_assert!(new_len <= slot_stride, "T2 promote new_len {new_len} > slot stride {slot_stride}");
+            if new_len > slot_stride {
+                continue;
+            }
+            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, slot_stride) };
             let hit = if let Some(ev) = find_ev(slot) {
                 let old_len = self.payload_len_for_key(ev.key);
-                swap_or_demote_ram_tier(
-                    Some(t2.as_ref()),
-                    ev.key,
-                    ev.freq,
-                    old_len,
-                    new_key,
-                    new_len,
-                    slot_buf,
-                    false,
-                )
+                debug_assert!(old_len <= slot_stride, "T2 demote old_len {old_len} > slot stride {slot_stride}");
+                if old_len > slot_stride {
+                    try_promote_from_ram_tier(
+                        Some(t2.as_ref()),
+                        new_key,
+                        &mut slot_buf[..new_len],
+                        false,
+                    )
+                } else {
+                    swap_or_demote_ram_tier(
+                        Some(t2.as_ref()),
+                        ev.key,
+                        ev.freq,
+                        old_len,
+                        new_key,
+                        new_len,
+                        slot_buf,
+                        false,
+                    )
+                }
             } else {
                 try_promote_from_ram_tier(
                     Some(t2.as_ref()),
@@ -2400,19 +2629,34 @@ impl HexagonCacheEngine {
             }
             let new_key = ExpertKey::new(layer, eid);
             let new_len = len_for_new(new_key);
-            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+            let slot_stride = storage[slot].stride;
+            debug_assert!(new_len <= slot_stride, "T2 promote new_len {new_len} > slot stride {slot_stride}");
+            if new_len > slot_stride {
+                continue;
+            }
+            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, slot_stride) };
             let hit = if let Some(ev) = find_ev(slot) {
                 let old_len = self.payload_len_for_key(ev.key);
-                swap_or_demote_ram_tier(
-                    Some(t2.as_ref()),
-                    ev.key,
-                    ev.freq,
-                    old_len,
-                    new_key,
-                    new_len,
-                    slot_buf,
-                    false,
-                )
+                debug_assert!(old_len <= slot_stride, "T2 demote old_len {old_len} > slot stride {slot_stride}");
+                if old_len > slot_stride {
+                    try_promote_from_ram_tier(
+                        Some(t2.as_ref()),
+                        new_key,
+                        &mut slot_buf[..new_len],
+                        false,
+                    )
+                } else {
+                    swap_or_demote_ram_tier(
+                        Some(t2.as_ref()),
+                        ev.key,
+                        ev.freq,
+                        old_len,
+                        new_key,
+                        new_len,
+                        slot_buf,
+                        false,
+                    )
+                }
             } else {
                 try_promote_from_ram_tier(
                     Some(t2.as_ref()),
@@ -2452,8 +2696,13 @@ impl HexagonCacheEngine {
 
     #[inline]
     fn zero_hvx_tail(&self, storage: &[ExpertSlotStorage], slot: usize, payload_bytes: usize) {
-        let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
-        let tail_end = (payload_bytes + 128).min(self.slot_stride);
+        let stride = storage[slot].stride;
+        debug_assert!(
+            payload_bytes <= stride,
+            "zero_hvx_tail: payload_bytes {payload_bytes} > slot stride {stride}"
+        );
+        let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, stride) };
+        let tail_end = (payload_bytes + 128).min(stride);
         if payload_bytes < tail_end {
             dst[payload_bytes..tail_end].fill(0);
         }
@@ -2467,7 +2716,8 @@ impl HexagonCacheEngine {
         payload_bytes: usize,
         stripe: ExpertStripeSpec,
     ) {
-        let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+        let stride = storage[slot].stride;
+        let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, stride) };
         stripe_expert_slot_in_place(dst, stripe);
         self.zero_hvx_tail(storage, slot, payload_bytes);
     }
@@ -2706,22 +2956,30 @@ impl HexagonCacheEngine {
         else {
             return false;
         };
+        let slot_stride = storage[slot].stride;
         if let Some(ref t2) = self.ram_tier
             && let Some(ev) = ev_opt
         {
             let old_len = self.payload_len_for_key(ev.key);
-            let slot_buf = unsafe { std::slice::from_raw_parts(storage[slot].ptr, old_len) };
-            let _ = t2.demote(ev.key, slot_buf, ev.freq);
+            debug_assert!(old_len <= slot_stride, "prefetch demote old_len {old_len} > slot stride {slot_stride}");
+            if old_len <= slot_stride {
+                let slot_buf = unsafe { std::slice::from_raw_parts(storage[slot].ptr, old_len) };
+                let _ = t2.demote(ev.key, slot_buf, ev.freq);
+            }
         }
         let Some((src, payload_bytes)) = build_src(eid) else {
             self.cache.prefetch_cancel_queued(slot);
             return false;
         };
+        if validate_slot_payload_fits(payload_bytes, slot_stride, "flash prefetch").is_err() {
+            self.cache.prefetch_cancel_queued(slot);
+            return false;
+        }
         let job = PrefetchJob {
             slot,
             src,
             dst: storage[slot].ptr,
-            len: self.slot_stride,
+            len: slot_stride,
         };
         // Safety: `cache.prefetch_reserve` exclusively pins `slot` in `SlotState::Prefetching`
         // so no demand reader or writer aliases `storage[slot].ptr` until `wait_slot`/`cancel_and_wait`.
@@ -2989,7 +3247,6 @@ impl HexagonCacheEngine {
             }
         }
 
-        let slot_stride = self.slot_stride;
         let stripe = en.stripe_spec();
         let mut hits = Vec::with_capacity(k_len);
         let mut miss_exec = Vec::with_capacity(k_len);
@@ -2998,6 +3255,7 @@ impl HexagonCacheEngine {
         let mut miss_ptrs = Vec::with_capacity(k_len);
         let mut miss_vas = Vec::with_capacity(k_len);
         let mut miss_sync_lens = Vec::with_capacity(k_len);
+        let mut miss_slot_strides = Vec::with_capacity(k_len);
         let mut miss_jobs = Vec::with_capacity(k_len);
         let mut synced_slots: Vec<usize> = Vec::with_capacity(k_len);
 
@@ -3011,7 +3269,8 @@ impl HexagonCacheEngine {
                     let st = &storage[slot];
                     if self.needs_dsp_sync[slot] {
                         let payload_bytes = expert_payload_bytes(weights, layer, en, eid)?;
-                        let sync_len = (payload_bytes + 128).min(slot_stride);
+                        validate_slot_payload_fits(payload_bytes, st.stride, "decode hit sync")?;
+                        let sync_len = (payload_bytes + 128).min(st.stride);
                         self.needs_dsp_sync[slot] = false;
                         miss_exec.push((st.dsp_va, w, slot_k));
                         miss_dtypes.push(dtype);
@@ -3020,6 +3279,7 @@ impl HexagonCacheEngine {
                             miss_ptrs.push(st.ptr as usize);
                             miss_vas.push(st.dsp_va);
                             miss_sync_lens.push(sync_len);
+                            miss_slot_strides.push(st.stride);
                         }
                     } else if synced_slots.contains(&slot) {
                         miss_exec.push((st.dsp_va, w, slot_k));
@@ -3037,7 +3297,8 @@ impl HexagonCacheEngine {
                         continue;
                     }
                     let payload_bytes = expert_payload_bytes(weights, layer, en, eid)?;
-                    let sync_len = (payload_bytes + 128).min(slot_stride);
+                    validate_slot_payload_fits(payload_bytes, st.stride, "decode prefetch pending")?;
+                    let sync_len = (payload_bytes + 128).min(st.stride);
                     let ready =
                         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, stripe);
                     self.needs_dsp_sync[slot] = false;
@@ -3047,6 +3308,7 @@ impl HexagonCacheEngine {
                     miss_ptrs.push(st.ptr as usize);
                     miss_vas.push(st.dsp_va);
                     miss_sync_lens.push(sync_len);
+                    miss_slot_strides.push(st.stride);
                     if !ready {
                         let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, payload_bytes) };
                         if try_promote_from_ram_tier(
@@ -3066,6 +3328,7 @@ impl HexagonCacheEngine {
                             )?;
                             miss_jobs.push(MissJob {
                                 dst_addr: st.ptr as usize,
+                                slot_stride: st.stride,
                                 src,
                             });
                             self.les_stats.demand_flash_reads += 1;
@@ -3075,7 +3338,8 @@ impl HexagonCacheEngine {
                 SlotDecision::Miss(slot) => {
                     let st = &storage[slot];
                     let payload_bytes = expert_payload_bytes(weights, layer, en, eid)?;
-                    let sync_len = (payload_bytes + 128).min(slot_stride);
+                    validate_slot_payload_fits(payload_bytes, st.stride, "decode miss")?;
+                    let sync_len = (payload_bytes + 128).min(st.stride);
                     self.needs_dsp_sync[slot] = false;
                     synced_slots.push(slot);
                     miss_exec.push((st.dsp_va, w, slot_k));
@@ -3083,6 +3347,7 @@ impl HexagonCacheEngine {
                     miss_ptrs.push(st.ptr as usize);
                     miss_vas.push(st.dsp_va);
                     miss_sync_lens.push(sync_len);
+                    miss_slot_strides.push(st.stride);
                     if !filled_from_t2[k] {
                         let src = build_miss_src(
                             weights,
@@ -3093,6 +3358,7 @@ impl HexagonCacheEngine {
                         )?;
                         miss_jobs.push(MissJob {
                             dst_addr: st.ptr as usize,
+                            slot_stride: st.stride,
                             src,
                         });
                         self.les_stats.demand_flash_reads += 1;
@@ -3114,6 +3380,7 @@ impl HexagonCacheEngine {
             miss_ptrs,
             miss_vas,
             miss_sync_lens,
+            miss_slot_strides,
             miss_jobs,
         })
     }
@@ -3140,7 +3407,6 @@ impl HexagonCacheEngine {
 
         self.plan_grouped_with_retry(storage, layer)?;
 
-        let slot_stride = self.slot_stride;
         let stripe = en.stripe_spec();
         let n_groups = self.grouped_plan.groups.len();
         let mut filled_from_t2 = vec![false; n_groups];
@@ -3199,7 +3465,8 @@ impl HexagonCacheEngine {
                 GroupStatus::Hit => {
                     if self.needs_dsp_sync[slot] {
                         let payload_bytes = expert_payload_bytes(weights, layer, en, eg.expert)?;
-                        let sync_len = (payload_bytes + 128).min(slot_stride);
+                        validate_slot_payload_fits(payload_bytes, st.stride, "grouped hit sync")?;
+                        let sync_len = (payload_bytes + 128).min(st.stride);
                         self.needs_dsp_sync[slot] = false;
                         miss_groups.push(grp);
                         miss_ptrs.push(st.ptr as usize);
@@ -3211,7 +3478,8 @@ impl HexagonCacheEngine {
                 }
                 GroupStatus::PrefetchPending => {
                     let payload_bytes = expert_payload_bytes(weights, layer, en, eg.expert)?;
-                    let sync_len = (payload_bytes + 128).min(slot_stride);
+                    validate_slot_payload_fits(payload_bytes, st.stride, "grouped prefetch pending")?;
+                    let sync_len = (payload_bytes + 128).min(st.stride);
                     let ready =
                         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, stripe);
                     self.needs_dsp_sync[slot] = false;
@@ -3240,6 +3508,7 @@ impl HexagonCacheEngine {
                             )?;
                             miss_jobs.push(Some(MissJob {
                                 dst_addr: st.ptr as usize,
+                                slot_stride: st.stride,
                                 src,
                             }));
                             self.les_stats.demand_flash_reads += 1;
@@ -3248,7 +3517,8 @@ impl HexagonCacheEngine {
                 }
                 GroupStatus::Miss => {
                     let payload_bytes = expert_payload_bytes(weights, layer, en, eg.expert)?;
-                    let sync_len = (payload_bytes + 128).min(slot_stride);
+                    validate_slot_payload_fits(payload_bytes, st.stride, "grouped miss")?;
+                    let sync_len = (payload_bytes + 128).min(st.stride);
                     self.needs_dsp_sync[slot] = false;
                     miss_groups.push(grp);
                     miss_ptrs.push(st.ptr as usize);
@@ -3265,6 +3535,7 @@ impl HexagonCacheEngine {
                         )?;
                         miss_jobs.push(Some(MissJob {
                             dst_addr: st.ptr as usize,
+                            slot_stride: st.stride,
                             src,
                         }));
                         self.les_stats.demand_flash_reads += 1;
@@ -3382,6 +3653,39 @@ impl HexagonCacheEngine {
             PrefetchPool::new_direct(new_cap)
         } else {
             PrefetchPool::new(new_cap, PREFETCH_POOL_WORKERS)
+        };
+    }
+
+    /// Two-pool counterpart to [`Self::resize_slots`]: shrinks each pool to `kept_caps[c]`
+    /// (preserving surviving residents in `0..kept_caps[c]`), then grows to `new_caps[c]`
+    /// while preserving per-slot `needs_dsp_sync` flags across pool-0 offset shifts.
+    pub(crate) fn resize_two_pool_slots(
+        &mut self,
+        old_caps: [usize; 2],
+        kept_caps: [usize; 2],
+        new_caps: [usize; 2],
+    ) {
+        debug_assert!(self.inflight_slots.is_empty());
+        debug_assert_eq!(self.needs_dsp_sync.len(), old_caps[0] + old_caps[1]);
+        let mut new_sync = Vec::with_capacity(new_caps[0] + new_caps[1]);
+        new_sync.extend_from_slice(&self.needs_dsp_sync[..kept_caps[0]]);
+        new_sync.resize(new_caps[0], false);
+        new_sync.extend_from_slice(&self.needs_dsp_sync[old_caps[0]..old_caps[0] + kept_caps[1]]);
+        new_sync.resize(new_caps[0] + new_caps[1], false);
+        self.needs_dsp_sync = new_sync;
+
+        if kept_caps != old_caps {
+            self.cache.resize_two_pool_capacities(kept_caps);
+        }
+        if new_caps != kept_caps {
+            self.cache.resize_two_pool_capacities(new_caps);
+        }
+        let total_cap = new_caps[0] + new_caps[1];
+        self.last_la_submit = None;
+        self.prefetch_pool = if self.direct_file.is_some() {
+            PrefetchPool::new_direct(total_cap)
+        } else {
+            PrefetchPool::new(total_cap, PREFETCH_POOL_WORKERS)
         };
     }
 }
@@ -3607,13 +3911,100 @@ fn build_prefetch_src(
     }
 }
 
+fn expert_dtype_label(dt: ExpertDType) -> &'static str {
+    match dt {
+        ExpertDType::Q2G64 => "Q2_G64",
+        ExpertDType::Q2G32 => "Q2_G32",
+        ExpertDType::Q3G32 => "Q3_G32",
+        ExpertDType::Q4G32 => "Q4_G32",
+    }
+}
+
+/// Inspect `expert_names` across all layers and return two-pool metadata if, and ONLY if,
+/// the file's experts have exactly two distinct aligned slot strides.
+/// Uniform files (1 stride) and 3+-stride/GGUF files return `None` and stay on single-pool.
+fn analyze_expert_size_classes(
+    cfg: &Qwen4MoeConfig,
+    expert_names: &[ExpertNames],
+) -> Option<(TwoPoolClassInfo, [ExpertDType; 2], Vec<u8>)> {
+    if expert_names.len() != cfg.num_hidden_layers || expert_names.is_empty() || cfg.num_experts == 0 {
+        return None;
+    }
+    if !expert_names.iter().all(|en| en.is_aegon()) {
+        return None;
+    }
+    let hs = cfg.hidden_size;
+    let inter = cfg.moe_intermediate_size;
+    let mut distinct: Vec<(usize, ExpertDType)> = Vec::new();
+    for en in expert_names {
+        for eid in 0..cfg.num_experts {
+            let dt = en.expert_dtype(eid as u32)?;
+            let stride = HexagonExpertCache::slot_stride_for(dt.record_bytes(hs, inter));
+            if !distinct.iter().any(|&(s, _)| s == stride) {
+                distinct.push((stride, dt));
+                if distinct.len() > 2 {
+                    return None;
+                }
+            }
+        }
+    }
+    if distinct.len() != 2 {
+        return None;
+    }
+    distinct.sort_by_key(|&(s, _)| s);
+    let strides = [distinct[0].0, distinct[1].0];
+    let dtypes = [distinct[0].1, distinct[1].1];
+
+    let mut key_classes = vec![0u8; cfg.num_hidden_layers * cfg.num_experts];
+    let mut total_experts = [0usize; 2];
+    let mut max_layer_experts = [0usize; 2];
+    for (l, en) in expert_names.iter().enumerate() {
+        let mut lc = [0usize; 2];
+        for eid in 0..cfg.num_experts {
+            let dt = en.expert_dtype(eid as u32)?;
+            let stride = HexagonExpertCache::slot_stride_for(dt.record_bytes(hs, inter));
+            let c = usize::from(stride == strides[1]);
+            key_classes[l * cfg.num_experts + eid] = c as u8;
+            lc[c] += 1;
+            total_experts[c] += 1;
+        }
+        max_layer_experts[0] = max_layer_experts[0].max(lc[0]);
+        max_layer_experts[1] = max_layer_experts[1].max(lc[1]);
+    }
+    if total_experts[0] == 0 || total_experts[1] == 0 {
+        return None;
+    }
+    Some((
+        TwoPoolClassInfo {
+            slot_strides: strides,
+            total_experts,
+            max_layer_experts,
+        },
+        dtypes,
+        key_classes,
+    ))
+}
+
+struct TwoPoolMeta {
+    info: TwoPoolClassInfo,
+    dtypes: [ExpertDType; 2],
+    floor_slots: [usize; 2],
+    pool_slabs: [Vec<(Qwen4RpcSlab, usize)>; 2],
+    pool_storage: [Vec<ExpertSlotStorage>; 2],
+    pool_bytes: [usize; 2],
+    top_k: usize,
+    large_pct_override: Option<f64>,
+}
+
 /// Bounded statically-mapped `rpcmem` expert cache holding raw `Q2_K`/`Q2_G32`/`Q3_G32`/`Q4_G32`
 /// experts (`gate + up + down`) directly addressable by Hexagon v75 4-HVX, backed by
-/// `aegon_core::moe_cache::ExpertCache` (TinyLFU-SLRU) + `PrefetchPool`.
+/// `aegon_core::moe_cache::ExpertCachePolicy` (TinyLFU-SLRU, single-pool or two-size-class) +
+/// `PrefetchPool`.
 pub(crate) struct HexagonExpertCache {
     rpc: Arc<FastRpc>,
     slabs: Vec<Qwen4RpcSlab>,
     storage: Vec<ExpertSlotStorage>,
+    two_pool: Option<TwoPoolMeta>,
     engine: HexagonCacheEngine,
     total_bytes: usize,
 }
@@ -3849,6 +4240,124 @@ fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
     Ok(allocated)
 }
 
+/// Interleaved two-pool slab allocator holding the same temporary contiguous `va_reserve_bytes`
+/// 32-bit CDSP VA guard as [`allocate_slabs_with_va_reserve`].
+///
+/// Allocates slabs proportionally between class 0 (small) and class 1 (large) according to
+/// `plan.pool_bytes`, stepping down slab size (down to 8 slots) when approaching the VA ceiling
+/// so both pools stay near the target split even when 32-bit VA is tighter than the RAM budget,
+/// and falling back to guaranteed per-class floors while still holding the VA guard.
+fn allocate_two_pool_slabs_with_va_reserve<M: DspSlabMapper>(
+    mapper: &mut M,
+    plan: TwoPoolBudgetPlan,
+    hard_floor: [usize; 2],
+    va_reserve_bytes: usize,
+) -> Result<[Vec<(M::Handle, usize)>; 2], String> {
+    const MIN_STEP_SLOTS: usize = 8;
+
+    let mut guard = if va_reserve_bytes > 0 {
+        Some(mapper.map_region(va_reserve_bytes, false).map_err(|e| {
+            format!(
+                "failed to reserve {:.1} MiB 32-bit Hexagon DSP VA headroom before two-pool expert cache: {e}",
+                va_reserve_bytes as f64 / (1024.0 * 1024.0)
+            )
+        })?)
+    } else {
+        None
+    };
+
+    let mut allocated: [Vec<(M::Handle, usize)>; 2] = [Vec::new(), Vec::new()];
+    let mut alloc_slots = [0usize; 2];
+    let mut alloc_bytes = [0usize; 2];
+    let mut rem_slots = plan.target_slots;
+    let mut step_slots = [plan.slots_per_slab[0].max(1), plan.slots_per_slab[1].max(1)];
+    let mut exhausted = [false; 2];
+    let target_bytes = [plan.pool_bytes[0].max(1), plan.pool_bytes[1].max(1)];
+
+    loop {
+        let can0 = rem_slots[0] > 0 && !exhausted[0];
+        let can1 = rem_slots[1] > 0 && !exhausted[1];
+        if !can0 && !can1 {
+            break;
+        }
+        let c = if can0 && can1 {
+            // Prioritize whichever pool is below its floor first, then whichever is further
+            // behind its target byte share.
+            if alloc_slots[0] < plan.floor_slots[0] && alloc_slots[1] >= plan.floor_slots[1] {
+                0
+            } else if alloc_slots[1] < plan.floor_slots[1] && alloc_slots[0] >= plan.floor_slots[0] {
+                1
+            } else {
+                let r0 = (alloc_bytes[0] as f64) / (target_bytes[0] as f64);
+                let r1 = (alloc_bytes[1] as f64) / (target_bytes[1] as f64);
+                usize::from(r1 < r0)
+            }
+        } else if can0 {
+            0
+        } else {
+            1
+        };
+
+        let take = rem_slots[c].min(step_slots[c]);
+        let slab_bytes = take.saturating_mul(plan.slot_strides[c]);
+        match mapper.map_region(slab_bytes, true) {
+            Ok(handle) => {
+                allocated[c].push((handle, take));
+                alloc_slots[c] = alloc_slots[c].saturating_add(take);
+                alloc_bytes[c] = alloc_bytes[c].saturating_add(slab_bytes);
+                rem_slots[c] -= take;
+            }
+            Err(_) => {
+                if take <= MIN_STEP_SLOTS {
+                    exhausted[c] = true;
+                } else {
+                    step_slots[c] = (take / 2).max(MIN_STEP_SLOTS);
+                }
+            }
+        }
+    }
+
+    // Tight VA fallback: if either pool fell below its floor (e.g. a stepped-down slab in one
+    // pool consumed VA needed by the other pool's floor), release and map guaranteed floor slabs
+    // for BOTH pools (trying preferred verify floors first, then hard decode floors) while still
+    // holding the VA guard.
+    if alloc_slots[0] < plan.floor_slots[0] || alloc_slots[1] < plan.floor_slots[1] {
+        for c in 0..2 {
+            for (h, _) in allocated[c].drain(..) {
+                mapper.unmap_region(h);
+            }
+        }
+        let mut fallback_ok = false;
+        for &floors in &[plan.floor_slots, hard_floor] {
+            let b0 = floors[0].saturating_mul(plan.slot_strides[0]);
+            let b1 = floors[1].saturating_mul(plan.slot_strides[1]);
+            if let Ok(h0) = mapper.map_region(b0, true) {
+                if let Ok(h1) = mapper.map_region(b1, true) {
+                    allocated[0].push((h0, floors[0]));
+                    allocated[1].push((h1, floors[1]));
+                    fallback_ok = true;
+                    break;
+                }
+                mapper.unmap_region(h0);
+            }
+        }
+        if !fallback_ok {
+            if let Some(g) = guard.take() {
+                mapper.unmap_region(g);
+            }
+            return Err(format!(
+                "failed to statically map fallback two-pool Hexagon expert cache (floors {}x{} + {}x{})",
+                hard_floor[0], plan.slot_strides[0], hard_floor[1], plan.slot_strides[1]
+            ));
+        }
+    }
+
+    if let Some(g) = guard.take() {
+        mapper.unmap_region(g);
+    }
+    Ok(allocated)
+}
+
 impl HexagonExpertCache {
     #[inline]
     fn slot_stride_for(max_expert_bytes: usize) -> usize {
@@ -3931,6 +4440,7 @@ impl HexagonExpertCache {
                 storage.push(ExpertSlotStorage {
                     slab_idx,
                     offset: off,
+                    stride: slot_stride,
                     ptr: unsafe { slab.ptr.add(off) },
                     dsp_va: (slab.dsp_va + off as u64) as u32,
                 });
@@ -3957,6 +4467,7 @@ impl HexagonExpertCache {
                 storage.push(ExpertSlotStorage {
                     slab_idx: 0,
                     offset: off,
+                    stride: slot_stride,
                     ptr: unsafe { slab.ptr.add(off) },
                     dsp_va: (slab.dsp_va + off as u64) as u32,
                 });
@@ -3978,6 +4489,7 @@ impl HexagonExpertCache {
             rpc,
             slabs,
             storage,
+            two_pool: None,
             engine,
             total_bytes,
         })
@@ -4037,6 +4549,143 @@ impl HexagonExpertCache {
             aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
         }
 
+        let effective_budget_bytes = clamped.budget_bytes.min(desired) as usize;
+
+        if let Some((info, dtypes, key_classes)) = analyze_expert_size_classes(cfg, expert_names) {
+            let large_pct_override = read_q3_pool_pct_env();
+            let tp_plan = plan_two_pool_budget(
+                info,
+                effective_budget_bytes,
+                EXPERT_CACHE_SLAB_BYTES,
+                cfg.num_experts_per_tok,
+                MAX_VERIFY_BATCH,
+                large_pct_override,
+            )?;
+            let hard_floor = [
+                cfg.num_experts_per_tok
+                    .max(1)
+                    .min(info.max_layer_experts[0].max(1))
+                    .min(info.total_experts[0]),
+                cfg.num_experts_per_tok
+                    .max(1)
+                    .min(info.max_layer_experts[1].max(1))
+                    .min(info.total_experts[1]),
+            ];
+            let mut mapper = FastRpcSlabMapper {
+                rpc: &rpc,
+                dsp_handle,
+            };
+            let mapped = allocate_two_pool_slabs_with_va_reserve(
+                &mut mapper,
+                tp_plan,
+                hard_floor,
+                va_reserve_bytes,
+            )?;
+
+            let [mapped0, mapped1] = mapped;
+            let mut pool_slabs: [Vec<(Qwen4RpcSlab, usize)>; 2] = [Vec::new(), Vec::new()];
+            let mut pool_storage: [Vec<ExpertSlotStorage>; 2] = [Vec::new(), Vec::new()];
+            let mut pool_bytes = [0usize; 2];
+            for (c, slabs_c) in [mapped0, mapped1].into_iter().enumerate() {
+                let s_stride = info.slot_strides[c];
+                for (slab, n_slots) in slabs_c {
+                    let slab_idx = pool_slabs[c].len();
+                    for i in 0..n_slots {
+                        let off = i * s_stride;
+                        pool_storage[c].push(ExpertSlotStorage {
+                            slab_idx,
+                            offset: off,
+                            stride: s_stride,
+                            ptr: unsafe { slab.ptr.add(off) },
+                            dsp_va: (slab.dsp_va + off as u64) as u32,
+                        });
+                    }
+                    pool_bytes[c] = pool_bytes[c].saturating_add(slab.size);
+                    pool_slabs[c].push((slab, n_slots));
+                }
+            }
+            let caps = [pool_storage[0].len(), pool_storage[1].len()];
+            let total_bytes = pool_bytes[0].saturating_add(pool_bytes[1]);
+            let mut storage = Vec::with_capacity(caps[0] + caps[1]);
+            storage.extend_from_slice(&pool_storage[0]);
+            storage.extend_from_slice(&pool_storage[1]);
+
+            let cap = storage.len();
+            let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
+            let layer_payload_bytes: Vec<usize> = expert_names
+                .iter()
+                .map(|en| en.max_payload_bytes())
+                .collect();
+            let t2_slot_stride = layer_payload_bytes
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(slot_stride)
+                .next_multiple_of(4096)
+                .min(slot_stride);
+            let ram_tier = MoeRamTier::from_env(
+                cfg.num_hidden_layers,
+                cfg.num_experts,
+                t2_slot_stride,
+                experts_not_in_t1,
+                direct_file.is_some(),
+            );
+            let mut engine = HexagonCacheEngine::new_two_pool(
+                cfg.num_hidden_layers,
+                cfg.num_experts,
+                cfg.num_experts_per_tok,
+                caps,
+                key_classes,
+                info.slot_strides[1],
+                PREFETCH_POOL_WORKERS,
+                direct_file,
+                ram_tier,
+                layer_payload_bytes,
+            );
+            engine.set_mixed_expert_payloads(cfg.hidden_size, cfg.moe_intermediate_size, expert_names);
+            let actual_large_pct = if total_bytes > 0 {
+                100.0 * (pool_bytes[1] as f64) / (total_bytes as f64)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "[Qwen4-HVX] expert_cache two-pool: {}={} slots ({:.1} MiB @ {} KiB) + {}={} slots ({:.1} MiB @ {} KiB) = {} slots ({:.1} MiB, {}_pct={:.1}%)",
+                expert_dtype_label(dtypes[0]),
+                caps[0],
+                pool_bytes[0] as f64 / (1024.0 * 1024.0),
+                info.slot_strides[0] / 1024,
+                expert_dtype_label(dtypes[1]),
+                caps[1],
+                pool_bytes[1] as f64 / (1024.0 * 1024.0),
+                info.slot_strides[1] / 1024,
+                cap,
+                total_bytes as f64 / (1024.0 * 1024.0),
+                expert_dtype_label(dtypes[1]),
+                actual_large_pct,
+            );
+            let eff_floors = [
+                tp_plan.floor_slots[0].min(caps[0]),
+                tp_plan.floor_slots[1].min(caps[1]),
+            ];
+            return Ok(Self {
+                rpc,
+                slabs: Vec::new(),
+                storage,
+                two_pool: Some(TwoPoolMeta {
+                    info,
+                    dtypes,
+                    floor_slots: eff_floors,
+                    pool_slabs,
+                    pool_storage,
+                    pool_bytes,
+                    top_k: cfg.num_experts_per_tok,
+                    large_pct_override,
+                }),
+                engine,
+                total_bytes,
+            });
+        }
+
         let (target_slots, slots_per_slab) = if clamped.budget_bytes < desired {
             let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
                 clamped.budget_bytes as usize,
@@ -4086,6 +4735,7 @@ impl HexagonExpertCache {
                 storage.push(ExpertSlotStorage {
                     slab_idx,
                     offset: off,
+                    stride: slot_stride,
                     ptr: unsafe { slab.ptr.add(off) },
                     dsp_va: (slab.dsp_va + off as u64) as u32,
                 });
@@ -4130,6 +4780,7 @@ impl HexagonExpertCache {
             rpc,
             slabs,
             storage,
+            two_pool: None,
             engine,
             total_bytes,
         })
@@ -4184,13 +4835,35 @@ impl HexagonExpertCache {
         })
     }
 
+    pub(crate) fn two_pool_info(&self) -> Option<([ExpertDType; 2], [usize; 2], [usize; 2], [usize; 2])> {
+        let meta = self.two_pool.as_ref()?;
+        Some((
+            meta.dtypes,
+            [meta.pool_storage[0].len(), meta.pool_storage[1].len()],
+            meta.pool_bytes,
+            meta.info.max_layer_experts,
+        ))
+    }
+
+    pub(crate) fn two_pool_stats(&self) -> Option<([ExpertDType; 2], [usize; 2], [usize; 2], [CacheStats; 2])> {
+        let meta = self.two_pool.as_ref()?;
+        let cs = self.engine.cache.class_stats()?;
+        Some((
+            meta.dtypes,
+            [meta.pool_storage[0].len(), meta.pool_storage[1].len()],
+            meta.pool_bytes,
+            cs,
+        ))
+    }
+
     /// Release at least `release_bytes` of statically mapped CDSP VA from the tail of the
     /// expert cache so a drafter can map into the 32-bit CDSP window.
     ///
     /// Drains all in-flight prefetches first, drops whole slabs, re-allocates a smaller
     /// remainder slab when dropping whole slabs over-frees by at least one slot, preserves all
     /// surviving hot experts in kept slabs, and marks dropped-slab experts absent.
-    /// Returns an error without modifying the cache if keeping `min_slots` is impossible.
+    /// Returns an error without modifying the cache if keeping `min_slots` (or per-class floors
+    /// in two-pool mode) is impossible.
     pub(crate) fn release_va(
         &mut self,
         dsp_handle: u64,
@@ -4200,6 +4873,9 @@ impl HexagonExpertCache {
     ) -> Result<usize, String> {
         if release_bytes == 0 {
             return Ok(0);
+        }
+        if self.two_pool.is_some() {
+            return self.release_va_two_pool(dsp_handle, release_bytes, min_slots);
         }
         let slot_stride = self.engine.slot_stride;
         let cur_slots = self.storage.len();
@@ -4251,6 +4927,7 @@ impl HexagonExpertCache {
                         self.storage.push(ExpertSlotStorage {
                             slab_idx,
                             offset: off,
+                            stride: slot_stride,
                             ptr: unsafe { slab.ptr.add(off) },
                             dsp_va: (slab.dsp_va + off as u64) as u32,
                         });
@@ -4274,6 +4951,130 @@ impl HexagonExpertCache {
         Ok(freed_bytes)
     }
 
+    fn release_va_two_pool(
+        &mut self,
+        dsp_handle: u64,
+        release_bytes: usize,
+        min_slots: usize,
+    ) -> Result<usize, String> {
+        let meta = self.two_pool.as_mut().unwrap();
+        let strides = meta.info.slot_strides;
+        let floors = meta.floor_slots;
+        let old_caps = [meta.pool_storage[0].len(), meta.pool_storage[1].len()];
+        let surplus_slots = [
+            old_caps[0].saturating_sub(floors[0]),
+            old_caps[1].saturating_sub(floors[1]),
+        ];
+        let surplus_bytes = [
+            surplus_slots[0].saturating_mul(strides[0]),
+            surplus_slots[1].saturating_mul(strides[1]),
+        ];
+        let max_releasable = surplus_bytes[0].saturating_add(surplus_bytes[1]);
+        if release_bytes > max_releasable {
+            return Err(format!(
+                "cannot release {:.2} MiB from two-pool Hexagon expert cache: max releasable above per-class floors ({}+{}) is {:.2} MiB",
+                release_bytes as f64 / 1048576.0,
+                floors[0],
+                floors[1],
+                max_releasable as f64 / 1048576.0,
+            ));
+        }
+
+        // Partition the byte reduction across both pools proportionally to their surplus above floor.
+        let mut target_drop_bytes = [0usize; 2];
+        if max_releasable > 0 {
+            let d1 = ((release_bytes as f64) * (surplus_bytes[1] as f64) / (max_releasable as f64))
+                .round() as usize;
+            target_drop_bytes[1] = d1.min(surplus_bytes[1]);
+            target_drop_bytes[0] = release_bytes.saturating_sub(target_drop_bytes[1]).min(surplus_bytes[0]);
+            if target_drop_bytes[0] + target_drop_bytes[1] < release_bytes {
+                let rem = release_bytes - (target_drop_bytes[0] + target_drop_bytes[1]);
+                target_drop_bytes[1] = (target_drop_bytes[1] + rem).min(surplus_bytes[1]);
+            }
+        }
+        let target_drop_slots = [
+            target_drop_bytes[0].div_ceil(strides[0]).min(surplus_slots[0]),
+            target_drop_bytes[1].div_ceil(strides[1]).min(surplus_slots[1]),
+        ];
+        let target_keep_slots = [
+            old_caps[0].saturating_sub(target_drop_slots[0]),
+            old_caps[1].saturating_sub(target_drop_slots[1]),
+        ];
+        if target_keep_slots[0] + target_keep_slots[1] < min_slots {
+            return Err(format!(
+                "cannot release {:.2} MiB from two-pool Hexagon expert cache: would leave {} slots < min_slots {}",
+                release_bytes as f64 / 1048576.0,
+                target_keep_slots[0] + target_keep_slots[1],
+                min_slots,
+            ));
+        }
+
+        self.engine.drain_prefetches();
+        let meta = self.two_pool.as_mut().unwrap();
+        let mut kept_caps = old_caps;
+        let mut freed_bytes = 0usize;
+
+        for c in 0..2 {
+            let stride = strides[c];
+            let target_keep = target_keep_slots[c];
+            while meta.pool_storage[c].len() > target_keep {
+                let Some((slab, n_slots)) = meta.pool_slabs[c].pop() else {
+                    break;
+                };
+                self.rpc.unmap_static(slab.dsp_va, slab.size);
+                self.rpc.free_rpcmem(slab.ptr);
+                meta.pool_bytes[c] = meta.pool_bytes[c].saturating_sub(slab.size);
+                self.total_bytes = self.total_bytes.saturating_sub(slab.size);
+                let new_len = meta.pool_storage[c].len().saturating_sub(n_slots);
+                meta.pool_storage[c].truncate(new_len);
+                freed_bytes = freed_bytes.saturating_add(slab.size);
+            }
+            kept_caps[c] = meta.pool_storage[c].len();
+
+            // Re-allocate a smaller remainder slab if popping a whole slab over-freed below target_keep.
+            let mut rem_slots = target_keep.saturating_sub(kept_caps[c]);
+            let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / stride).max(1);
+            while rem_slots > 0 {
+                let take = rem_slots.min(slots_per_slab);
+                match Self::alloc_and_map_slab(&self.rpc, dsp_handle, take, stride) {
+                    Ok(slab) => {
+                        let slab_idx = meta.pool_slabs[c].len();
+                        for i in 0..take {
+                            let off = i * stride;
+                            meta.pool_storage[c].push(ExpertSlotStorage {
+                                slab_idx,
+                                offset: off,
+                                stride,
+                                ptr: unsafe { slab.ptr.add(off) },
+                                dsp_va: (slab.dsp_va + off as u64) as u32,
+                            });
+                        }
+                        meta.pool_bytes[c] = meta.pool_bytes[c].saturating_add(slab.size);
+                        self.total_bytes = self.total_bytes.saturating_add(slab.size);
+                        freed_bytes = freed_bytes.saturating_sub(slab.size);
+                        meta.pool_slabs[c].push((slab, take));
+                        rem_slots -= take;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let new_caps = [meta.pool_storage[0].len(), meta.pool_storage[1].len()];
+        self.storage.clear();
+        self.storage.extend_from_slice(&meta.pool_storage[0]);
+        self.storage.extend_from_slice(&meta.pool_storage[1]);
+        self.engine.resize_two_pool_slots(old_caps, kept_caps, new_caps);
+
+        if new_caps[0] < floors[0] || new_caps[1] < floors[1] || self.storage.len() < min_slots {
+            return Err(format!(
+                "two-pool Hexagon expert cache fell below floor after remainder allocation (have {}+{}, floors {}+{})",
+                new_caps[0], new_caps[1], floors[0], floors[1]
+            ));
+        }
+        Ok(freed_bytes)
+    }
+
     /// Re-grow expert cache slabs up to `target_max_va_bytes` (capped at `total_model_experts`)
     /// when a drafter fails to load or is detached. Preserves all currently cached experts.
     pub(crate) fn restore_va(
@@ -4282,6 +5083,9 @@ impl HexagonExpertCache {
         target_max_va_bytes: usize,
         total_model_experts: usize,
     ) -> usize {
+        if self.two_pool.is_some() {
+            return self.restore_va_two_pool(dsp_handle, target_max_va_bytes);
+        }
         let slot_stride = self.engine.slot_stride;
         if slot_stride == 0 {
             return 0;
@@ -4307,6 +5111,7 @@ impl HexagonExpertCache {
                         self.storage.push(ExpertSlotStorage {
                             slab_idx,
                             offset: off,
+                            stride: slot_stride,
                             ptr: unsafe { slab.ptr.add(off) },
                             dsp_va: (slab.dsp_va + off as u64) as u32,
                         });
@@ -4322,6 +5127,77 @@ impl HexagonExpertCache {
 
         if self.storage.len() != kept_slots {
             self.engine.resize_slots(kept_slots, self.storage.len());
+        }
+        added_bytes
+    }
+
+    fn restore_va_two_pool(&mut self, dsp_handle: u64, target_max_va_bytes: usize) -> usize {
+        let (info, top_k, pct_override, old_caps) = {
+            let meta = self.two_pool.as_ref().unwrap();
+            (
+                meta.info,
+                meta.top_k,
+                meta.large_pct_override,
+                [meta.pool_storage[0].len(), meta.pool_storage[1].len()],
+            )
+        };
+        let Ok(plan) = plan_two_pool_budget(
+            info,
+            target_max_va_bytes,
+            EXPERT_CACHE_SLAB_BYTES,
+            top_k,
+            MAX_VERIFY_BATCH,
+            pct_override,
+        ) else {
+            return 0;
+        };
+        let target_caps = [
+            plan.target_slots[0].max(old_caps[0]),
+            plan.target_slots[1].max(old_caps[1]),
+        ];
+        if target_caps == old_caps {
+            return 0;
+        }
+
+        self.engine.drain_prefetches();
+        let meta = self.two_pool.as_mut().unwrap();
+        let mut added_bytes = 0usize;
+        for c in 0..2 {
+            let stride = info.slot_strides[c];
+            let slots_per_slab = (EXPERT_CACHE_SLAB_BYTES / stride).max(1);
+            let mut need = target_caps[c].saturating_sub(meta.pool_storage[c].len());
+            while need > 0 {
+                let take = need.min(slots_per_slab);
+                match Self::alloc_and_map_slab(&self.rpc, dsp_handle, take, stride) {
+                    Ok(slab) => {
+                        let slab_idx = meta.pool_slabs[c].len();
+                        for i in 0..take {
+                            let off = i * stride;
+                            meta.pool_storage[c].push(ExpertSlotStorage {
+                                slab_idx,
+                                offset: off,
+                                stride,
+                                ptr: unsafe { slab.ptr.add(off) },
+                                dsp_va: (slab.dsp_va + off as u64) as u32,
+                            });
+                        }
+                        meta.pool_bytes[c] = meta.pool_bytes[c].saturating_add(slab.size);
+                        self.total_bytes = self.total_bytes.saturating_add(slab.size);
+                        added_bytes = added_bytes.saturating_add(slab.size);
+                        meta.pool_slabs[c].push((slab, take));
+                        need -= take;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
+        let new_caps = [meta.pool_storage[0].len(), meta.pool_storage[1].len()];
+        if new_caps != old_caps {
+            self.storage.clear();
+            self.storage.extend_from_slice(&meta.pool_storage[0]);
+            self.storage.extend_from_slice(&meta.pool_storage[1]);
+            self.engine.resize_two_pool_slots(old_caps, old_caps, new_caps);
         }
         added_bytes
     }
@@ -4473,6 +5349,16 @@ impl Drop for HexagonExpertCache {
                 self.rpc.unmap_static(s.dsp_va, s.size);
             }
             self.rpc.free_rpcmem(s.ptr);
+        }
+        if let Some(meta) = self.two_pool.take() {
+            for slabs_c in meta.pool_slabs {
+                for (s, _) in slabs_c {
+                    if s.dsp_va != 0 {
+                        self.rpc.unmap_static(s.dsp_va, s.size);
+                    }
+                    self.rpc.free_rpcmem(s.ptr);
+                }
+            }
         }
     }
 }
@@ -6107,10 +6993,17 @@ impl Qwen4MoeHexagonSession {
             return self.state_dsp_va != 0;
         }
         let cfg = &self.model.cfg;
-        let max_uniq = (batch_len * cfg.num_experts_per_tok).min(cfg.num_experts);
+        let cache_ok = if let Some((_, caps, _, max_layer)) = self.expert_cache.two_pool_info() {
+            let need0 = (batch_len * cfg.num_experts_per_tok).min(max_layer[0]);
+            let need1 = (batch_len * cfg.num_experts_per_tok).min(max_layer[1]);
+            caps[0] >= need0 + 16 && caps[1] >= need1 + 16
+        } else {
+            let max_uniq = (batch_len * cfg.num_experts_per_tok).min(cfg.num_experts);
+            self.expert_cache.slot_count() >= max_uniq + 16
+        };
         self.state_dsp_va != 0
             && self.model.can_batch_method16
-            && self.expert_cache.slot_count() >= max_uniq + 16
+            && cache_ok
             && q4p_batch_fits_l2(cfg, batch_len)
             && (self.model.restore_entries.is_empty() || self.snap_dsp_va != 0)
     }
@@ -6343,6 +7236,7 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_moe_step(
         &mut self,
         model: &Qwen4MoeHexagonModel,
@@ -6351,11 +7245,13 @@ impl Qwen4MoeHexagonSession {
         miss_ptrs: &[usize],
         miss_vas: &[u32],
         miss_sync_lens: &[usize],
+        miss_slot_strides: &[usize],
         next_route: &mut Qwen4RouteOut,
         stats: &mut [u64; 4],
     ) -> Result<(), String> {
         debug_assert_eq!(miss_ptrs.len(), miss_sync_lens.len());
         debug_assert_eq!(miss_vas.len(), miss_sync_lens.len());
+        debug_assert_eq!(miss_slot_strides.len(), miss_sync_lens.len());
         let hs = model.cfg.hidden_size;
         let hc_hs = model.cfg.hc_hidden_size();
         if let Some(link) = self.step_link.as_mut() {
@@ -6363,8 +7259,14 @@ impl Qwen4MoeHexagonSession {
             for (&p, &sync_len) in miss_ptrs.iter().zip(miss_sync_lens) {
                 cache_write_back(p as *const u8, sync_len);
             }
-            let sync_bytes = miss_sync_lens.iter().copied().max().unwrap_or(0);
-            link.post(method, step.as_bytes(), &self.aux_buf, miss_vas, sync_bytes)?;
+            link.post_with_sync_lens(
+                method,
+                step.as_bytes(),
+                &self.aux_buf,
+                miss_vas,
+                miss_sync_lens,
+                miss_slot_strides,
+            )?;
             let h_out: &mut [f32] = match step.return_h_streams {
                 1 => &mut self.h_streams[..hc_hs],
                 2 => &mut self.lookahead_hidden[..hs],
@@ -6380,8 +7282,12 @@ impl Qwen4MoeHexagonSession {
         }
         // Respect FastRPC n_in + n_out <= 16 limit (2 fixed in + 3 fixed out = 5 -> max 11 inline misses).
         let (inline_miss_ptrs, inline_miss_lens): (&[usize], &[usize]) = if miss_ptrs.len() > 11 {
-            let max_sync = miss_sync_lens.iter().copied().max().unwrap_or(0);
-            sync_miss_ptrs_fastrpc(&model.rpc, model.dsp_handle, miss_ptrs, max_sync)?;
+            sync_miss_ptrs_fastrpc_per_slot(
+                &model.rpc,
+                model.dsp_handle,
+                miss_ptrs,
+                miss_sync_lens,
+            )?;
             (&[], &[])
         } else {
             (miss_ptrs, miss_sync_lens)
@@ -6875,7 +7781,17 @@ impl Qwen4MoeHexagonSession {
                 // Fast path (100% DSP-coherent cache hit): 1-RPC Method 9!
                 let hit_items = plan.hit_items();
                 let step = make_base_step(&hit_items, true);
-                self.invoke_moe_step(&model, 9, &step, &[], &[], &[], &mut next_route, &mut stats)?;
+                self.invoke_moe_step(
+                    &model,
+                    9,
+                    &step,
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &mut next_route,
+                    &mut stats,
+                )?;
             } else if plan.miss_jobs.is_empty() {
                 // All non-hit experts were already prefetched into RAM: zero UFS copy, 1-RPC Method 9
                 // with FastRPC cache coherence sync via `plan.miss_ptrs`!
@@ -6888,6 +7804,7 @@ impl Qwen4MoeHexagonSession {
                     &plan.miss_ptrs,
                     &plan.miss_vas,
                     &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
                     &mut next_route,
                     &mut stats,
                 )?;
@@ -6912,6 +7829,7 @@ impl Qwen4MoeHexagonSession {
                     &plan.miss_ptrs,
                     &plan.miss_vas,
                     &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
                     &mut next_route,
                     &mut stats,
                 )?;
@@ -6986,6 +7904,7 @@ impl Qwen4MoeHexagonSession {
                     &plan.miss_ptrs,
                     &plan.miss_vas,
                     &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
                     &mut next_route,
                     &mut stats,
                 )?;
@@ -8169,7 +9088,11 @@ impl Qwen4MoeHexagonSession {
             .and_then(|s| s.parse().ok())
             .unwrap_or(Q4_PREFILL_MAX_B)
             .clamp(1, Q4_PREFILL_MAX_B);
-        let prefill_b = compute_max_prefill_batch(cfg, self.expert_cache.slot_count(), requested_b);
+        let prefill_b = if let Some((_, caps, _, max_layer)) = self.expert_cache.two_pool_info() {
+            compute_max_prefill_batch_two_pool(cfg, caps, max_layer, requested_b)
+        } else {
+            compute_max_prefill_batch(cfg, self.expert_cache.slot_count(), requested_b)
+        };
         let can_batch = model.can_batch_method16 && tokens.len() >= 4 && prefill_b >= 4;
 
         if !can_batch {
@@ -8373,6 +9296,7 @@ impl Drop for Qwen4MoeHexagonSession {
         }
         // Snapshot live stats before teardown drain so Drop doesn't distort counters.
         let st = self.expert_cache.stats();
+        let tp_stats = self.expert_cache.two_pool_stats();
         let (les, t1_prot, t2_prot, gate_cfg) = self.expert_cache.les_stats();
         self.expert_cache.drain_prefetches();
         if self.profile && self.prof_tokens > 0 {
@@ -8397,6 +9321,25 @@ impl Drop for Qwen4MoeHexagonSession {
                 st.prefetch_hit_rate() * 100.0,
                 st.prefetch_wasted,
             );
+            if let Some((dts, caps, pbytes, cs)) = tp_stats {
+                eprintln!(
+                    "[Qwen4-HVX Profile] two-pool: {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={}) | {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={})",
+                    expert_dtype_label(dts[0]),
+                    cs[0].hit_rate() * 100.0,
+                    cs[0].hits,
+                    cs[0].hits + cs[0].misses,
+                    caps[0],
+                    pbytes[0] as f64 / (1024.0 * 1024.0),
+                    cs[0].evictions,
+                    expert_dtype_label(dts[1]),
+                    cs[1].hit_rate() * 100.0,
+                    cs[1].hits,
+                    cs[1].hits + cs[1].misses,
+                    caps[1],
+                    pbytes[1] as f64 / (1024.0 * 1024.0),
+                    cs[1].evictions,
+                );
+            }
             if let Some((path_label, dio)) = self.expert_cache.direct_io_stats() {
                 eprintln!(
                     "[aegon-dio dsp] path={} direct_reads={} bounce_reads={} buffered_reads={} bytes={} ({:.1} MiB)",
@@ -8703,6 +9646,7 @@ mod tests {
             storage.push(ExpertSlotStorage {
                 slab_idx: 0,
                 offset: off,
+                stride: slot_stride,
                 ptr: unsafe { slab0.as_mut_ptr().add(off) },
                 dsp_va: 0x1000_0000 + off as u32,
             });
@@ -8712,6 +9656,7 @@ mod tests {
             storage.push(ExpertSlotStorage {
                 slab_idx: 1,
                 offset: off,
+                stride: slot_stride,
                 ptr: unsafe { slab1.as_mut_ptr().add(off) },
                 dsp_va: 0x2000_0000 + off as u32,
             });
@@ -8830,6 +9775,7 @@ mod tests {
             .map(|i| ExpertSlotStorage {
                 slab_idx: 0,
                 offset: i * slot_stride,
+                stride: slot_stride,
                 ptr: unsafe { slab.as_mut_ptr().add(i * slot_stride) },
                 dsp_va: 0x3000_0000 + (i * slot_stride) as u32,
             })
@@ -9328,6 +10274,7 @@ mod tests {
             .map(|i| ExpertSlotStorage {
                 slab_idx: 0,
                 offset: i * slot_stride,
+                stride: slot_stride,
                 ptr: unsafe { slab.as_mut_ptr().add(i * slot_stride) },
                 dsp_va: 0x4000_0000 + (i * slot_stride) as u32,
             })
@@ -9634,6 +10581,7 @@ mod tests {
             .map(|i| ExpertSlotStorage {
                 slab_idx: 0,
                 offset: i * slot_stride,
+                stride: slot_stride,
                 ptr: unsafe { slab.as_mut_ptr().add(i * slot_stride) },
                 dsp_va: 0x7000_0000 + (i * slot_stride) as u32,
             })
@@ -9671,8 +10619,15 @@ mod tests {
         }
         let miss1 = plan1.miss_items();
         let step1 = build_moe_step_desc(&en0, hs, hc, inter, 2, &miss1);
-        let sync1 = plan1.miss_sync_lens.iter().copied().max().unwrap_or(0);
-        link.post(9, step1.as_bytes(), &aux, &plan1.miss_vas, sync1).unwrap();
+        link.post_with_sync_lens(
+            9,
+            step1.as_bytes(),
+            &aux,
+            &plan1.miss_vas,
+            &plan1.miss_sync_lens,
+            &plan1.miss_slot_strides,
+        )
+        .unwrap();
         link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
         // Step 2: hit Q2_G64 (eid 0) + miss Q2_G32 (eid 2) -> sync_bytes == len_q2g32 + 128.
@@ -9684,11 +10639,18 @@ mod tests {
         run_miss_jobs(&plan2.miss_jobs, &en0, slot_stride);
         let all2 = plan2.all_items();
         let step2 = build_moe_step_desc(&en0, hs, hc, inter, 2, &all2);
-        let sync2 = plan2.miss_sync_lens.iter().copied().max().unwrap_or(0);
-        link.post(9, step2.as_bytes(), &aux, &plan2.miss_vas, sync2).unwrap();
+        link.post_with_sync_lens(
+            9,
+            step2.as_bytes(),
+            &aux,
+            &plan2.miss_vas,
+            &plan2.miss_sync_lens,
+            &plan2.miss_slot_strides,
+        )
+        .unwrap();
         link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-        // Step 3: miss Q2_G32 (eid 3) + miss Q3_G32 (eid 4) -> sync_bytes == len_q3g32 + 128.
+        // Step 3: miss Q2_G32 (eid 3) + miss Q3_G32 (eid 4) -> per-slot sync_len_128 differs!
         let plan3 = engine
             .plan_decode_layer(&storage, &weights, 0, &en0, &[3, 4], &[0.3, 0.7])
             .unwrap();
@@ -9702,18 +10664,26 @@ mod tests {
         assert!(dst_q3[len_q3g32..len_q3g32 + 128].iter().all(|&b| b == 0));
         let miss3 = plan3.miss_items();
         let step3 = build_moe_step_desc(&en0, hs, hc, inter, 2, &miss3);
-        let sync3 = plan3.miss_sync_lens.iter().copied().max().unwrap_or(0);
-        link.post(9, step3.as_bytes(), &aux, &plan3.miss_vas, sync3).unwrap();
+        link.post_with_sync_lens(
+            9,
+            step3.as_bytes(),
+            &aux,
+            &plan3.miss_vas,
+            &plan3.miss_sync_lens,
+            &plan3.miss_slot_strides,
+        )
+        .unwrap();
         link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
-        // Step 4: 100% cache hit (eids 0, 4) -> n_sync == 0, sync_bytes == 0.
+        // Step 4: 100% cache hit (eids 0, 4) -> n_sync == 0, sync_bytes == 0, all sync_len_128 == 0!
         let plan4 = engine
             .plan_decode_layer(&storage, &weights, 0, &en0, &[0, 4], &[0.4, 0.6])
             .unwrap();
         assert!(plan4.miss_exec.is_empty() && plan4.miss_vas.is_empty());
         let hit4 = plan4.hit_items();
         let step4 = build_moe_step_desc(&en0, hs, hc, inter, 2, &hit4);
-        link.post(9, step4.as_bytes(), &aux, &[], 0).unwrap();
+        link.post_with_sync_lens(9, step4.as_bytes(), &aux, &[], &[], &[])
+            .unwrap();
         link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
         // Step 5: Async lookahead prefetch of mixed layer 1 [eid 0 (Q2_G64), eid 5 (Q3_G32)]!
@@ -9737,28 +10707,86 @@ mod tests {
         assert!(dst_pf_q3[len_q3g32..len_q3g32 + 128].iter().all(|&b| b == 0));
         let miss5 = plan5.miss_items();
         let step5 = build_moe_step_desc(&en1, hs, hc, inter, 2, &miss5);
-        let sync5 = plan5.miss_sync_lens.iter().copied().max().unwrap_or(0);
-        link.post(9, step5.as_bytes(), &aux, &plan5.miss_vas, sync5).unwrap();
+        link.post_with_sync_lens(
+            9,
+            step5.as_bytes(),
+            &aux,
+            &plan5.miss_vas,
+            &plan5.miss_sync_lens,
+            &plan5.miss_slot_strides,
+        )
+        .unwrap();
         link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
 
+        // Step 6 (long-then-short staleness check): after Step 5 (2 slots: Q2_G64 + Q3_G32),
+        // post a 1-slot short Q2_G64 sync and verify entry [1..16] are all cleared to 0!
+        link.post_with_sync_lens(
+            9,
+            step1.as_bytes(),
+            &aux,
+            &[plan5.miss_vas[0]],
+            &[len_q2g64 + 128],
+            &[align_up((len_q2g64 + 128) as u64, 4096) as usize],
+        )
+        .unwrap();
+        link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
+
+        // Step 7 (legacy wrapper `post()` zeroes all 16 sync_len_128 entries for fallback).
+        link.post(9, step1.as_bytes(), &aux, &[plan5.miss_vas[0]], len_q2g64 + 128)
+            .unwrap();
+        link.wait(&mut stats, Some(route_out.as_bytes_mut()), &mut []).unwrap();
+
+        // Hard error on u16 overflow (> 65535 * 128 B) without modifying mailbox.
+        let overflow_len = (u16::MAX as usize + 1) * 128;
+        assert!(
+            link.post_with_sync_lens(
+                9,
+                step1.as_bytes(),
+                &aux,
+                &[plan5.miss_vas[0]],
+                &[overflow_len],
+                &[overflow_len + 4096],
+            )
+            .is_err()
+        );
+
         drop(link);
+        let u_q2g64 = (len_q2g64 + 128).div_ceil(128) as u16;
+        let u_q2g32 = (len_q2g32 + 128).div_ceil(128) as u16;
+        let u_q3g32 = (len_q3g32 + 128).div_ceil(128) as u16;
         let log = recorded.lock().unwrap();
-        assert_eq!(log.len(), 5);
+        assert_eq!(log.len(), 7);
         assert_eq!((log[0].method, log[0].n_sync, log[0].sync_bytes), (9, 2, (len_q2g64 + 128) as u32));
         assert_eq!(log[0].sync_va, plan1.miss_vas);
+        assert_eq!(log[0].sync_len_128[..2], [u_q2g64, u_q2g64]);
+        assert!(log[0].sync_len_128[2..].iter().all(|&v| v == 0));
         assert_eq!(&log[0].step, step1.as_bytes());
         assert_eq!((log[1].method, log[1].n_sync, log[1].sync_bytes), (9, 1, (len_q2g32 + 128) as u32));
         assert_eq!(log[1].sync_va, plan2.miss_vas);
+        assert_eq!(log[1].sync_len_128[0], u_q2g32);
+        assert!(log[1].sync_len_128[1..].iter().all(|&v| v == 0));
         assert_eq!(&log[1].step, step2.as_bytes());
         assert_eq!((log[2].method, log[2].n_sync, log[2].sync_bytes), (9, 2, (len_q3g32 + 128) as u32));
         assert_eq!(log[2].sync_va, plan3.miss_vas);
+        assert_eq!(log[2].sync_len_128[..2], [u_q2g32, u_q3g32]);
+        assert!(log[2].sync_len_128[2..].iter().all(|&v| v == 0));
         assert_eq!(&log[2].step, step3.as_bytes());
         assert_eq!((log[3].method, log[3].n_sync, log[3].sync_bytes), (9, 0, 0));
         assert!(log[3].sync_va.is_empty());
+        assert!(log[3].sync_len_128.iter().all(|&v| v == 0));
         assert_eq!(&log[3].step, step4.as_bytes());
         assert_eq!((log[4].method, log[4].n_sync, log[4].sync_bytes), (9, 2, (len_q3g32 + 128) as u32));
         assert_eq!(log[4].sync_va, plan5.miss_vas);
+        assert_eq!(log[4].sync_len_128[..2], [u_q2g64, u_q3g32]);
+        assert!(log[4].sync_len_128[2..].iter().all(|&v| v == 0));
         assert_eq!(&log[4].step, step5.as_bytes());
+        // Step 6: long-then-short staleness verified (slot 0 = Q2_G64, slot 1..16 = 0!)
+        assert_eq!((log[5].method, log[5].n_sync, log[5].sync_bytes), (9, 1, (len_q2g64 + 128) as u32));
+        assert_eq!(log[5].sync_len_128[0], u_q2g64);
+        assert!(log[5].sync_len_128[1..].iter().all(|&v| v == 0));
+        // Step 7: legacy `post()` cleared all 16 sync_len_128 entries to 0
+        assert_eq!((log[6].method, log[6].n_sync, log[6].sync_bytes), (9, 1, (len_q2g64 + 128) as u32));
+        assert!(log[6].sync_len_128.iter().all(|&v| v == 0));
 
         // Verify Method 16 grouped batch on mixed layer 0 packs per-group dtype bits and sync_lens!
         let mut routes = [Qwen4RouteOut::default(); 2];
@@ -9813,6 +10841,7 @@ mod tests {
             .map(|i| ExpertSlotStorage {
                 slab_idx: 0,
                 offset: i * slot_stride,
+                stride: slot_stride,
                 ptr: unsafe { slab.as_mut_ptr().add(i * slot_stride) },
                 dsp_va: 0x4000_0000 + (i * slot_stride) as u32,
             })
@@ -9985,6 +11014,7 @@ mod tests {
                 ExpertSlotStorage {
                     slab_idx: 0,
                     offset: off,
+                    stride: slot_stride,
                     ptr: unsafe { slab_ptr.add(off) },
                     dsp_va: 0x3000_0000 + off as u32,
                 }
@@ -10063,6 +11093,7 @@ mod tests {
         // Execute demand miss for expert 2 via the single big-core direct I/O thread
         let miss_jobs = [MissJob {
             dst_addr: storage[slot2].ptr as usize,
+            slot_stride,
             src: MissSrc::AegonDirect {
                 file: df_direct.clone(),
                 offset: (2 * padded_len) as u64,
@@ -10096,6 +11127,7 @@ mod tests {
         );
         let miss_b = [MissJob {
             dst_addr: storage[0].ptr as usize,
+            slot_stride,
             src: MissSrc::AegonDirect {
                 file: df_bounce.clone(),
                 offset: (2 * padded_len) as u64,
@@ -10159,6 +11191,7 @@ mod tests {
                 ExpertSlotStorage {
                     slab_idx: 0,
                     offset: off,
+                    stride: slot_stride,
                     ptr: unsafe { slab_ptr.add(off) },
                     dsp_va: 0x3100_0000 + off as u32,
                 }
@@ -10229,6 +11262,7 @@ mod tests {
                 {
                     jobs.push(MissJob {
                         dst_addr: storage[slot].ptr as usize,
+                        slot_stride,
                         src: MissSrc::AegonDirect {
                             file: df.clone(),
                             offset: (pair[i] as usize * padded_len) as u64,
@@ -10329,6 +11363,7 @@ mod tests {
                 ExpertSlotStorage {
                     slab_idx: 0,
                     offset: off,
+                    stride: slot_stride,
                     ptr: unsafe { slab_ptr.add(off) },
                     dsp_va: 0x3200_0000 + off as u32,
                 }
@@ -10706,6 +11741,101 @@ mod tests {
             assert!(va.total_free() >= spec_reserve as u64);
             assert!(va.max_contiguous_free() >= spec_reserve as u64);
         }
+
+        // 6. Two-pool VA reserve (Q2_G64 + Q3_G32): preserves >= 64 MiB spec / >= 16 MiB non-spec
+        //    contiguous VA, steps down cleanly, delivers significantly more total slots than the
+        //    single 1.32 MiB pool in the exact same VA window, and keeps both pools >= floor!
+        let s_q2 = HexagonExpertCache::slot_stride_for(
+            ExpertDType::Q2G64.record_bytes(cfg.hidden_size, cfg.moe_intermediate_size),
+        );
+        let s_q3 = slot_stride;
+        let tp_info = TwoPoolClassInfo {
+            slot_strides: [s_q2, s_q3],
+            total_experts: [8192, 2048],
+            max_layer_experts: [256, 256],
+        };
+        let tp_budget = (target_slots * s_q3) as usize;
+        let tp_plan = plan_two_pool_budget(
+            tp_info,
+            tp_budget,
+            EXPERT_CACHE_SLAB_BYTES,
+            cfg.num_experts_per_tok,
+            MAX_VERIFY_BATCH,
+            None,
+        )
+        .unwrap();
+        let tp_spec_total_slots = {
+            let mut va = FakeDspVaWindow::new(va_window);
+            let _trunk = va.alloc_contiguous(smaller_trunk_bytes).unwrap();
+            let _state = va.alloc_contiguous(state_bytes).unwrap();
+            let _snap = va.alloc_contiguous(snap_bytes).unwrap();
+            let _link = va.alloc_contiguous(step_link_bytes).unwrap();
+            let [s0, s1] = allocate_two_pool_slabs_with_va_reserve(
+                &mut va,
+                tp_plan,
+                [8, 8],
+                spec_reserve,
+            )
+            .unwrap();
+            let n0: usize = s0.iter().map(|&(_, n)| n).sum();
+            let n1: usize = s1.iter().map(|&(_, n)| n).sum();
+            assert!(n0 >= tp_plan.floor_slots[0] && n1 >= tp_plan.floor_slots[1]);
+            assert!(
+                n0 + n1 > spec_slots_smaller_trunk + 400,
+                "two-pool ({n0}+{n1}={}) should fit >> single-pool ({spec_slots_smaller_trunk}) in the same VA window",
+                n0 + n1
+            );
+            assert!(
+                va.max_contiguous_free() >= spec_reserve as u64,
+                "two-pool must leave >= 64 MiB contiguous VA free, got {}",
+                va.max_contiguous_free()
+            );
+            // Method 10 dynamic buffers map cleanly above two-pool slabs!
+            let m10_logits = va.alloc_contiguous(method10_logits_bytes).unwrap();
+            let m10_mixed = va.alloc_contiguous(method10_mixed_bytes).unwrap();
+            va.free_region(m10_mixed);
+            va.free_region(m10_logits);
+            n0 + n1
+        };
+        // Non-speculative 16 MiB reserve keeps more two-pool slots than 64 MiB spec reserve.
+        {
+            let mut va = FakeDspVaWindow::new(va_window);
+            let _trunk = va.alloc_contiguous(smaller_trunk_bytes).unwrap();
+            let _state = va.alloc_contiguous(state_bytes).unwrap();
+            let _snap = va.alloc_contiguous(snap_bytes).unwrap();
+            let _link = va.alloc_contiguous(step_link_bytes).unwrap();
+            let [s0, s1] = allocate_two_pool_slabs_with_va_reserve(
+                &mut va,
+                tp_plan,
+                [8, 8],
+                nonspec_reserve,
+            )
+            .unwrap();
+            let tot: usize = s0.iter().map(|&(_, n)| n).sum::<usize>()
+                + s1.iter().map(|&(_, n)| n).sum::<usize>();
+            assert!(tot > tp_spec_total_slots);
+            assert!(va.max_contiguous_free() >= nonspec_reserve as u64);
+        }
+        // Tight VA fallback keeps BOTH pools >= hard floor while preserving >= 64 MiB reserve!
+        {
+            let tight_tp_window =
+                (tp_plan.floor_slots[0] * s_q2 + tp_plan.floor_slots[1] * s_q3) as u64
+                    + spec_reserve as u64
+                    + 8 * MIB;
+            let mut va = FakeDspVaWindow::new(tight_tp_window);
+            let [s0, s1] = allocate_two_pool_slabs_with_va_reserve(
+                &mut va,
+                tp_plan,
+                [8, 8],
+                spec_reserve,
+            )
+            .unwrap();
+            let n0: usize = s0.iter().map(|&(_, n)| n).sum();
+            let n1: usize = s1.iter().map(|&(_, n)| n).sum();
+            assert!(n0 >= tp_plan.floor_slots[0]);
+            assert!(n1 >= tp_plan.floor_slots[1]);
+            assert!(va.max_contiguous_free() >= spec_reserve as u64);
+        }
     }
 
     #[test]
@@ -10950,6 +12080,7 @@ mod tests {
                 ExpertSlotStorage {
                     slab_idx: 0,
                     offset: off,
+                    stride: slot_stride,
                     ptr: unsafe { slab_ptr.add(off) },
                     dsp_va: 0x3800_0000 + off as u32,
                 }
@@ -10972,6 +12103,7 @@ mod tests {
             vec![
                 MissJob {
                     dst_addr: storage[0].ptr as usize,
+                    slot_stride,
                     src: MissSrc::AegonDirect {
                         file: df.clone(),
                         offset: 0,
@@ -10981,10 +12113,12 @@ mod tests {
                 },
                 MissJob {
                     dst_addr: storage[1].ptr as usize,
+                    slot_stride,
                     src: MissSrc::Aegon(blob1),
                 },
                 MissJob {
                     dst_addr: storage[2].ptr as usize,
+                    slot_stride,
                     src: MissSrc::AegonDirect {
                         file: df.clone(),
                         offset: (2 * padded_len) as u64,
@@ -11248,6 +12382,7 @@ mod tests {
             rpc: Arc::clone(&va.rpc),
             slabs: Vec::new(),
             storage: Vec::new(),
+            two_pool: None,
             engine: HexagonCacheEngine::new(cfg.num_hidden_layers, cfg.num_experts, cfg.num_experts_per_tok, 0, 4096, 1),
             total_bytes: 0,
         };
@@ -11503,5 +12638,486 @@ mod tests {
             drop(sess);
             let _ = std::fs::remove_file(&tmp_path);
         }
+    }
+
+    #[test]
+    fn twopool_hexagon_expert_cache_end_to_end_shrink_regrow_and_uniform_unchanged() {
+        use crate::fastrpc::test_va_rpc::TestVaGuard;
+        use aegon_core::moe_cache::{PinnedBudgetInput, plan_pinned_budget_with};
+
+        let mut cfg = sample_qwen4_35b_cfg();
+        cfg.num_hidden_layers = 4;
+        cfg.hidden_size = 512;
+        cfg.moe_intermediate_size = 512;
+        cfg.num_experts = 16;
+        cfg.num_experts_per_tok = 4;
+        let hs = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let len_q2 = ExpertDType::Q2G64.record_bytes(hs, inter);
+        let len_q3 = ExpertDType::Q3G32.record_bytes(hs, inter);
+        let s_q2 = HexagonExpertCache::slot_stride_for(len_q2);
+        let s_q3 = HexagonExpertCache::slot_stride_for(len_q3);
+        assert!(s_q2 < s_q3);
+
+        // 1. Mixed file (12 Q2_G64 + 4 Q3_G32 per layer across 4 layers => 48 Q2, 16 Q3).
+        let mixed_layer: Vec<ExpertDType> = (0..16)
+            .map(|e| if e < 12 { ExpertDType::Q2G64 } else { ExpertDType::Q3G32 })
+            .collect();
+        let mixed_path = std::env::temp_dir().join(format!(
+            "aegon_hex_twopool_e2e_{}.aegon",
+            std::process::id()
+        ));
+        write_test_aegon_experts_file(
+            &mixed_path,
+            &cfg,
+            &(0..4).map(|l| (l, 6u32, mixed_layer.clone())).collect::<Vec<_>>(),
+        );
+        let ws = WeightSource::open(&mixed_path).unwrap();
+        let ens: Vec<ExpertNames> = (0..4)
+            .map(|l| inspect_layer_experts(&ws, &cfg, l).unwrap())
+            .collect();
+
+        // Budget = 24 Q2 slots + 12 Q3 slots (~9.6 MiB total) so both pools have surplus above floor.
+        let budget_bytes = 24 * s_q2 + 12 * s_q3;
+        let pplan = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes: s_q3,
+            max_slab_bytes: EXPERT_CACHE_SLAB_BYTES,
+            trunk_pinned_bytes: 0,
+            kv_pinned_bytes: 0,
+            t2_min_bytes: 0,
+            min_slots: 8,
+            pinned_ceiling_env_mb: Some(((budget_bytes + 1024 * 1024 - 1) / (1024 * 1024)) as u64),
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: None,
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap();
+        let va_guard = TestVaGuard::new(64 * 1024 * 1024);
+        let mut cache = HexagonExpertCache::new_with_plan(
+            Arc::clone(&va_guard.rpc),
+            1,
+            &ws,
+            &cfg,
+            &ens,
+            s_q3,
+            pplan,
+            4 * 1024 * 1024,
+        )
+        .expect("two-pool HexagonExpertCache::new_with_plan");
+
+        let (dts, caps, pbytes, _) = cache.two_pool_info().expect("mixed file must activate two-pool");
+        assert_eq!(dts, [ExpertDType::Q2G64, ExpertDType::Q3G32]);
+        assert!(caps[0] >= 4 && caps[1] >= 4);
+        assert_eq!(pbytes[0], caps[0] * s_q2);
+        assert_eq!(pbytes[1], caps[1] * s_q3);
+        assert_eq!(cache.total_bytes(), pbytes[0] + pbytes[1]);
+        assert!(cache.total_bytes() <= pplan.slab_plan.total_planned_bytes());
+
+        // Warm experts in BOTH pools and verify class-isolated strides + byte-exact loads.
+        let plan_warm = cache
+            .plan_decode_layer(&ws, 0, &ens[0], &[0, 1, 12, 13], &[0.25; 4])
+            .unwrap();
+        assert_eq!(plan_warm.miss_jobs.len(), 4);
+        assert_eq!(plan_warm.miss_slot_strides, vec![s_q2, s_q2, s_q3, s_q3]);
+        assert_eq!(plan_warm.miss_sync_lens, vec![len_q2 + 128, len_q2 + 128, len_q3 + 128, len_q3 + 128]);
+        run_miss_jobs_dio(&plan_warm.miss_jobs, &ens[0], s_q3, cache.direct_pool()).unwrap();
+        for (i, &eid) in [0usize, 1, 12, 13].iter().enumerate() {
+            let expected = ws.expert_bytes(0, eid).unwrap();
+            let got = unsafe {
+                std::slice::from_raw_parts(plan_warm.miss_ptrs[i] as *const u8, plan_warm.miss_slot_strides[i])
+            };
+            assert_eq!(&got[..expected.len()], expected);
+            assert!(got[expected.len()..expected.len() + 128].iter().all(|&b| b == 0));
+        }
+
+        // Verify hits in both pools & per-class stats.
+        let plan_hit = cache
+            .plan_decode_layer(&ws, 0, &ens[0], &[0, 1, 12, 13], &[0.25; 4])
+            .unwrap();
+        assert_eq!(plan_hit.hits.len(), 4);
+        let (_, _, _, cs) = cache.two_pool_stats().unwrap();
+        assert_eq!((cs[0].hits, cs[0].misses), (2, 2));
+        assert_eq!((cs[1].hits, cs[1].misses), (2, 2));
+
+        // Shrink VA cleanly while keeping both pools usable above floors!
+        let before_bytes = cache.total_bytes();
+        let release_req = 2 * s_q2 + 2 * s_q3;
+        if before_bytes > 8 * s_q2 + 8 * s_q3 + release_req {
+            let freed = cache.release_va(1, release_req, 8, 64).expect("two-pool release_va");
+            assert!(freed >= release_req);
+            let (_, caps_shrunk, _, _) = cache.two_pool_info().unwrap();
+            assert!(caps_shrunk[0] >= 4 && caps_shrunk[1] >= 4);
+            assert!(cache.total_bytes() < before_bytes);
+
+            // Both pools still serve decode cleanly after shrink!
+            let plan_after = cache
+                .plan_decode_layer(&ws, 0, &ens[0], &[0, 2, 12, 14], &[0.25; 4])
+                .unwrap();
+            run_miss_jobs_dio(&plan_after.miss_jobs, &ens[0], s_q3, cache.direct_pool()).unwrap();
+
+            // Regrow VA back to full budget!
+            let added = cache.restore_va(1, before_bytes, 64);
+            assert!(added > 0);
+            let (_, caps_regrown, _, _) = cache.two_pool_info().unwrap();
+            assert!(caps_regrown[0] >= caps_shrunk[0] && caps_regrown[1] >= caps_shrunk[1]);
+        }
+
+        // Refusing to breach per-class floors leaves cache untouched!
+        let snap_total = cache.total_bytes();
+        assert!(cache.release_va(1, snap_total, 8, 64).is_err());
+        assert_eq!(cache.total_bytes(), snap_total);
+        drop(cache);
+        let _ = std::fs::remove_file(&mixed_path);
+
+        // 2. Uniform Q2_G64 file MUST stay on single-pool (`two_pool_info().is_none()`).
+        let unif_path = std::env::temp_dir().join(format!(
+            "aegon_hex_unif_e2e_{}.aegon",
+            std::process::id()
+        ));
+        write_test_aegon_experts_file(
+            &unif_path,
+            &cfg,
+            &(0..4)
+                .map(|l| (l, 6u32, vec![ExpertDType::Q2G64; 16]))
+                .collect::<Vec<_>>(),
+        );
+        let ws_u = WeightSource::open(&unif_path).unwrap();
+        let ens_u: Vec<ExpertNames> = (0..4)
+            .map(|l| inspect_layer_experts(&ws_u, &cfg, l).unwrap())
+            .collect();
+        let pplan_u = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes: s_q2,
+            max_slab_bytes: EXPERT_CACHE_SLAB_BYTES,
+            trunk_pinned_bytes: 0,
+            kv_pinned_bytes: 0,
+            t2_min_bytes: 0,
+            min_slots: 8,
+            pinned_ceiling_env_mb: Some(8),
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: None,
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap();
+        let cache_u = HexagonExpertCache::new_with_plan(
+            Arc::clone(&va_guard.rpc),
+            1,
+            &ws_u,
+            &cfg,
+            &ens_u,
+            s_q2,
+            pplan_u,
+            4 * 1024 * 1024,
+        )
+        .expect("uniform single-pool cache");
+        assert!(cache_u.two_pool_info().is_none(), "uniform Q2_G64 must stay single-pool");
+        assert_eq!(cache_u.slot_stride(), s_q2);
+        drop(cache_u);
+        let _ = std::fs::remove_file(&unif_path);
+    }
+
+    #[test]
+    fn twopool_oversized_load_into_small_slot_is_rejected_without_overrun() {
+        let small_stride = 8192usize;
+        let big_payload = vec![0x5Au8; 12288];
+        // Allocate small slot + 64-byte canary immediately after to prove zero memory corruption!
+        let mut backing = vec![0xA5u8; small_stride + 64];
+        let dst_addr = backing.as_mut_ptr() as usize;
+        let en = ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: false,
+            is_aegon_3d: false,
+            aegon_homo_dtype: None,
+            aegon_mixed_dtypes: Some(vec![ExpertDType::Q2G64, ExpertDType::Q3G32]),
+            exp_fmt: 5,
+            down_fmt: 5,
+            hs: 512,
+            inter: 512,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+            gate_bytes: 0,
+            up_bytes: 0,
+            down_bytes: 0,
+        };
+        let jobs = [MissJob {
+            dst_addr,
+            slot_stride: small_stride,
+            src: MissSrc::Aegon(&big_payload),
+        }];
+        // In debug builds `debug_assert!` fires; in release builds the hard `Err(...)` fires.
+        // Either way, it MUST reject the write and leave the canary untouched!
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_miss_jobs_dio(&jobs, &en, small_stride, None)
+        }));
+        match res {
+            Ok(Ok(())) => panic!("oversized payload into small slot must fail"),
+            Ok(Err(msg)) => assert!(msg.contains("exceeds destination slot stride"), "unexpected: {msg}"),
+            Err(_) => {
+                // Expected in debug builds where debug_assert! trips before returning Err.
+                assert!(cfg!(debug_assertions), "release builds must return Err, not panic");
+            }
+        }
+        assert!(
+            backing[small_stride..].iter().all(|&b| b == 0xA5),
+            "canary after small slot was corrupted!"
+        );
+    }
+
+    #[test]
+    fn twopool_mixed_host_simulation_eviction_parity() {
+        use aegon_core::moe_ram_tier::RamTierConfig;
+
+        // Mixed Q2_G64 + Q3_G32 archive: 4 layers x 16 experts (10 Q2_G64 + 6 Q3_G32 per layer).
+        // Compare a tight two-pool cache (cap0 = 8, cap1 = 6 -> forces heavy evictions in BOTH
+        // classes, plus T2 RAM tier + async prefetch) against an unlimited cache holding all 64
+        // experts: every expert's cached weight bytes & FFN output must match BIT-FOR-BIT!
+        let mut cfg = sample_qwen4_35b_cfg();
+        cfg.num_hidden_layers = 4;
+        cfg.hidden_size = 512;
+        cfg.moe_intermediate_size = 512;
+        cfg.num_experts = 16;
+        cfg.num_experts_per_tok = 4;
+        let hs = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let len_q2 = ExpertDType::Q2G64.record_bytes(hs, inter);
+        let len_q3 = ExpertDType::Q3G32.record_bytes(hs, inter);
+        let s_q2 = HexagonExpertCache::slot_stride_for(len_q2);
+        let s_q3 = HexagonExpertCache::slot_stride_for(len_q3);
+
+        let dtypes_per_layer: Vec<Vec<ExpertDType>> = (0..4)
+            .map(|l| {
+                (0..16)
+                    .map(|e| {
+                        if (e + l * 3) % 16 < 10 {
+                            ExpertDType::Q2G64
+                        } else {
+                            ExpertDType::Q3G32
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let path = std::env::temp_dir().join(format!(
+            "aegon_hex_twopool_parity_{}.aegon",
+            std::process::id()
+        ));
+        write_test_aegon_experts_file(
+            &path,
+            &cfg,
+            &dtypes_per_layer
+                .iter()
+                .enumerate()
+                .map(|(l, dts)| (l, 6u32, dts.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let ws = WeightSource::open(&path).unwrap();
+        let ens: Vec<ExpertNames> = (0..4)
+            .map(|l| inspect_layer_experts(&ws, &cfg, l).unwrap())
+            .collect();
+        let (info, dts, key_classes) =
+            analyze_expert_size_classes(&cfg, &ens).expect("two distinct strides");
+        assert_eq!(dts, [ExpertDType::Q2G64, ExpertDType::Q3G32]);
+        assert_eq!(info.slot_strides, [s_q2, s_q3]);
+
+        // Reference unlimited single-pool cache (holds all 64 experts -> 0 evictions).
+        let ref_cap = 64usize;
+        let mut ref_slab = vec![0u8; ref_cap * s_q3];
+        let ref_storage: Vec<ExpertSlotStorage> = (0..ref_cap)
+            .map(|i| ExpertSlotStorage {
+                slab_idx: 0,
+                offset: i * s_q3,
+                stride: s_q3,
+                ptr: unsafe { ref_slab.as_mut_ptr().add(i * s_q3) },
+                dsp_va: 0x4000_0000 + (i * s_q3) as u32,
+            })
+            .collect();
+        let mut ref_eng = HexagonCacheEngine::new(4, 16, 4, ref_cap, s_q3, 1);
+
+        // Tight two-pool cache: cap0 = 8 (Q2_G64 @ s_q2), cap1 = 6 (Q3_G32 @ s_q3) + T2 RAM tier!
+        let cap0 = 8usize;
+        let cap1 = 6usize;
+        let mut slab0 = vec![0xEEu8; cap0 * s_q2];
+        let mut slab1 = vec![0xDDu8; cap1 * s_q3];
+        let mut tp_storage = Vec::with_capacity(cap0 + cap1);
+        for i in 0..cap0 {
+            let off = i * s_q2;
+            tp_storage.push(ExpertSlotStorage {
+                slab_idx: 0,
+                offset: off,
+                stride: s_q2,
+                ptr: unsafe { slab0.as_mut_ptr().add(off) },
+                dsp_va: 0x5000_0000 + off as u32,
+            });
+        }
+        for i in 0..cap1 {
+            let off = i * s_q3;
+            tp_storage.push(ExpertSlotStorage {
+                slab_idx: 1,
+                offset: off,
+                stride: s_q3,
+                ptr: unsafe { slab1.as_mut_ptr().add(off) },
+                dsp_va: 0x6000_0000 + off as u32,
+            });
+        }
+        let mut t2_cfg = RamTierConfig::new(4, 16, s_q3, (12 * s_q3) as u64);
+        t2_cfg.chunk_bytes = 6 * s_q3;
+        t2_cfg.reserve_bytes = 0;
+        t2_cfg.register_global = false;
+        let t2 = MoeRamTier::new(t2_cfg);
+        let mut tp_eng = HexagonCacheEngine::new_two_pool(
+            4,
+            16,
+            4,
+            [cap0, cap1],
+            key_classes,
+            s_q3,
+            2,
+            None,
+            Some(Arc::clone(&t2)),
+            vec![len_q3; 4],
+        );
+        tp_eng.set_mixed_expert_payloads(hs, inter, &ens);
+
+        // Helper: deterministic weighted accumulation over expert payload bytes (mirrors DSP MoE
+        // logit contribution directly from the cached slot VA -> host ptr).
+        let eval_plan_logits = |storage: &[ExpertSlotStorage],
+                                plan: &LayerExpertPlan<'_>,
+                                layer_idx: usize,
+                                tok_idx: usize|
+         -> [f32; 16] {
+            let mut out = [0.0f32; 16];
+            for item in plan.all_items() {
+                let st = storage
+                    .iter()
+                    .find(|s| s.dsp_va == item.dsp_va)
+                    .expect("dsp_va must map to a valid cache slot");
+                let dt = item.dtype.expect("mixed dtype");
+                let plen = dt.record_bytes(hs, inter);
+                assert!(plen <= st.stride);
+                let bytes = unsafe { std::slice::from_raw_parts(st.ptr, st.stride) };
+                // Check 128-byte HVX zeroed tail on EVERY active expert!
+                assert!(
+                    bytes[plen..(plen + 128).min(st.stride)]
+                        .iter()
+                        .all(|&b| b == 0),
+                    "HVX tail not zeroed at tok={tok_idx} layer={layer_idx} va={:#x}",
+                    item.dsp_va
+                );
+                // Sample deterministic strided bytes across gate, up, and down matrices.
+                let mut acc = 0.0f32;
+                let mut p = 0usize;
+                while p < plen {
+                    acc += (bytes[p] as i8 as f32) * 1e-4;
+                    p += 257;
+                }
+                let idx = (item.slot_k as usize + layer_idx * 4) % out.len();
+                out[idx] += item.weight * acc;
+            }
+            out
+        };
+
+        // Replay 24 decode tokens x 4 layers with deterministic mixed Q2/Q3 routing + L+1 prefetch.
+        let mut rng = 0xD00D_F00D_2026_1221u64;
+        let mut next = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+        for tok in 0..24usize {
+            for l in 0..4usize {
+                let mut top_idx = [0u32; 4];
+                let top_w = [0.40f32, 0.30, 0.20, 0.10];
+                for k in 0..4 {
+                    loop {
+                        let cand = (next() as usize % 16) as u32;
+                        if !top_idx[..k].contains(&cand) {
+                            top_idx[k] = cand;
+                            break;
+                        }
+                    }
+                }
+                let ref_plan = ref_eng
+                    .plan_decode_layer(&ref_storage, &ws, l, &ens[l], &top_idx, &top_w)
+                    .unwrap();
+                run_miss_jobs(&ref_plan.miss_jobs, &ens[l], s_q3);
+
+                let tp_plan = tp_eng
+                    .plan_decode_layer(&tp_storage, &ws, l, &ens[l], &top_idx, &top_w)
+                    .unwrap();
+                run_miss_jobs(&tp_plan.miss_jobs, &ens[l], s_q3);
+
+                // Exercise L+1 prefetch into two-pool cache!
+                if l + 1 < 4 {
+                    let _ = tp_eng.hint_next_layer_experts(
+                        &tp_storage,
+                        &ws,
+                        l + 1,
+                        &ens[l + 1],
+                        &[top_idx[0], top_idx[1]],
+                    );
+                }
+
+                let ref_out = eval_plan_logits(&ref_storage, &ref_plan, l, tok);
+                let tp_out = eval_plan_logits(&tp_storage, &tp_plan, l, tok);
+                for i in 0..ref_out.len() {
+                    assert_eq!(
+                        ref_out[i].to_bits(),
+                        tp_out[i].to_bits(),
+                        "logit mismatch at tok={tok} layer={l} idx={i}: ref={} tp={}",
+                        ref_out[i],
+                        tp_out[i]
+                    );
+                }
+            }
+        }
+
+        // Verify evictions genuinely occurred in BOTH size classes AND T2 hits occurred!
+        let cs = tp_eng.cache.class_stats().expect("two-pool class stats");
+        assert!(cs[0].evictions > 0, "expected class-0 (Q2_G64) evictions, got 0");
+        assert!(cs[1].evictions > 0, "expected class-1 (Q3_G32) evictions, got 0");
+        assert_eq!(ref_eng.stats().evictions, 0);
+        assert!(t2.stats().demotions > 0);
+
+        // Also verify grouped prefill batch B=2 parity under evicting two-pool cache!
+        let mut routes = [Qwen4RouteOut::default(); 2];
+        routes[0].top_idx[..4].copy_from_slice(&[0, 1, 10, 11]);
+        routes[0].top_w[..4].copy_from_slice(&[0.4, 0.3, 0.2, 0.1]);
+        routes[1].top_idx[..4].copy_from_slice(&[1, 2, 11, 12]);
+        routes[1].top_w[..4].copy_from_slice(&[0.35, 0.25, 0.25, 0.15]);
+        let ref_gp = ref_eng
+            .plan_grouped_batch(&ref_storage, &ws, 0, &ens[0], &routes, 4)
+            .unwrap();
+        run_miss_jobs_opt(&ref_gp.miss_jobs, &ens[0], s_q3);
+        let tp_gp = tp_eng
+            .plan_grouped_batch(&tp_storage, &ws, 0, &ens[0], &routes, 4)
+            .unwrap();
+        run_miss_jobs_opt(&tp_gp.miss_jobs, &ens[0], s_q3);
+        assert_eq!(
+            ref_gp.hit_groups.len() + ref_gp.miss_groups.len(),
+            tp_gp.hit_groups.len() + tp_gp.miss_groups.len()
+        );
+        for grp in tp_gp.hit_groups.iter().chain(tp_gp.miss_groups.iter()) {
+            let st = tp_storage
+                .iter()
+                .find(|s| s.dsp_va == grp.exp_dsp_va)
+                .expect("group dsp_va valid");
+            let fmt = dsp_aegon_grp_dtype(grp.n_toks);
+            if fmt == ExpertDType::Q2G64.fmt_id() as u32 {
+                assert_eq!(st.stride, s_q2);
+            } else {
+                assert_eq!(st.stride, s_q3);
+            }
+        }
+
+        ref_eng.drain_prefetches();
+        tp_eng.drain_prefetches();
+        let _ = std::fs::remove_file(&path);
     }
 }
