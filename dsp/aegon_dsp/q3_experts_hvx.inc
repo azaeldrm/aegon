@@ -1140,7 +1140,7 @@ static void hvx_q3g32_moe_rows_m(
     HVX_Vector v_tail_mask = q2e_make_tail_mask_q2g32(rem);
 
     uint32_t r1_fast = r1;
-    if (rem > 0u && r1_fast == rows) {
+    if (rem > 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;

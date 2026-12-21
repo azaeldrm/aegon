@@ -6623,7 +6623,7 @@ static void run_q4_gemm_batch_fallback_top2(
     uint32_t rem_hvx = (cols >> 8) & 7u;
 
     uint32_t r1_fast_global = r_end;
-    if (rem_hvx > 0u && r1_fast_global == rows) {
+    if (rem_hvx > 0u) {
         uint32_t row_sc_bytes = n_groups << 1;
         uint32_t tail_safe = (256u + row_sc_bytes - 1u) / row_sc_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
@@ -6681,7 +6681,7 @@ static void run_q4_gemm_batch_slice(uint32_t tid) {
     }
 
     uint32_t r1_fast = r1;
-    if (rem_hvx > 0u && r1_fast == rows) {
+    if (rem_hvx > 0u) {
         uint32_t row_sc_bytes = n_groups * 2u;
         uint32_t tail_safe = (256u + row_sc_bytes - 1u) / row_sc_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
@@ -6777,7 +6777,7 @@ static void run_q4_gemm_batch_udma_slice(uint32_t tid) {
                 run_q4_gemm_batch_fallback_top2(jb, r_cur, r1, v_tail_mask, sc_pad64, tid, g_ctx.thr_top2[tid], g_top2_tile_out[tid]);
             } else {
                 uint32_t r1_fast_fb = r1;
-                if (rem_hvx > 0u && r1_fast_fb == rows) {
+                if (rem_hvx > 0u) {
                     uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
                     uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
                     if (r1_fast_fb > limit) r1_fast_fb = (limit > r_cur) ? limit : r_cur;
@@ -7454,7 +7454,7 @@ static void run_q2_g32_gemv_range(const q2_g32_job_t *jb, uint32_t r0, uint32_t 
     }
 
     uint32_t r1_fast = r1;
-    if (rem > 0u && r1_fast == rows) {
+    if (rem > 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -8555,7 +8555,7 @@ static void run_q4_gemv_fallback_range(
     uint32_t rem_hvx = (cols >> 8) & 7u;
 
     uint32_t r_fast_end = r_end;
-    if (rem_hvx > 0u && r_fast_end == rows) {
+    if (rem_hvx > 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r_fast_end > limit) r_fast_end = (limit > r_start) ? limit : r_start;
@@ -8592,7 +8592,7 @@ static void run_q4_gemv_fallback_top2(
     uint32_t rem_hvx = (cols >> 8) & 7u;
 
     uint32_t r_fast_end = r_end;
-    if (rem_hvx > 0u && r_fast_end == rows) {
+    if (rem_hvx > 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r_fast_end > limit) r_fast_end = (limit > r_start) ? limit : r_start;
@@ -19304,6 +19304,7 @@ static int op_shutdown(void) {
     if (!g_ctx.initialized) return 0;
 #ifdef __hexagon__
     __atomic_store_n(&g_ctx.stop_flag, 1u, __ATOMIC_SEQ_CST);
+    thread_handoff_sync();
     __atomic_fetch_add(&g_ctx.job_epoch, 1u, __ATOMIC_SEQ_CST);
     for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
         if (pthread_join) pthread_join(g_ctx.worker_tids[t], NULL);
