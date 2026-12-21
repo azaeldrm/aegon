@@ -4,6 +4,8 @@ build/
 app/build/
 local.properties
 *.apk
+*.keystore
+*.jks
 # Synced native artifacts (built by scripts/build-apk.sh)
 app/src/main/jniLibs/
 app/src/main/assets/dsp/

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-APP_DIR="${ROOT_DIR}/apps/aegon-chat"
+APP_DIR="${ROOT_DIR}/apps/aegon-bench"
 
 SKIP_NATIVE=0
 SYNC_ONLY=0
@@ -15,13 +15,13 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Builds libaegon.so + libaegon_dsp_skel.so, syncs them into apps/aegon-chat/,
-builds the arm64-v8a release APK (debug-signed), verifies zero-SDK packaging,
-and writes SHA256SUMS.txt.
+Builds libaegon.so + libaegon_dsp_skel.so, syncs them into apps/aegon-bench/,
+builds the arm64-v8a release APK (debug-signed unless AEGON_KEYSTORE_PATH is set),
+verifies zero-SDK packaging, and writes SHA256SUMS.txt.
 
 Options:
   --skip-native        Reuse existing libaegon.so and libaegon_dsp_skel.so in --dist-dir
-  --sync-only          Build/sync native artifacts into apps/aegon-chat/ and exit before Gradle
+  --sync-only          Build/sync native artifacts into apps/aegon-bench/ and exit before Gradle
   --dist-dir <dir>     Native build output directory (default: /tmp/aegon-dist-android-app)
   --target-dir <dir>   Cargo target directory (default: \$CARGO_TARGET_DIR or /tmp/aegon-target-android-app)
   --out <dir>          Output directory for APK & SHA256SUMS.txt (default: <dist-dir>/apk)
@@ -100,7 +100,7 @@ cp -f "${DIST_DIR}/libaegon_dsp_skel.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so
 # Guardrail: Hexagon ELF32 skeleton must NEVER exist inside jniLibs/.
 rm -f "${JNILIBS_DIR}/libaegon_dsp_skel.so"
 
-echo "=== Synced native artifacts into apps/aegon-chat/ ==="
+echo "=== Synced native artifacts into apps/aegon-bench/ ==="
 ls -lh "${JNILIBS_DIR}/libaegon.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
 if command -v file >/dev/null 2>&1; then
   file "${JNILIBS_DIR}/libaegon.so"

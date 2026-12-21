@@ -13,5 +13,5 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "aegon-chat"
+rootProject.name = "aegon-bench"
 include(":app")

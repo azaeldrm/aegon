@@ -362,7 +362,7 @@ class MainActivity : ComponentActivity() {
 
   companion object {
     /** Name of the [AppTab] to open. */
-    const val EXTRA_TAB = "dev.aegon.chat.extra.TAB"
+    const val EXTRA_TAB = "${BuildConfig.APPLICATION_ID}.extra.TAB"
   }
 }
 

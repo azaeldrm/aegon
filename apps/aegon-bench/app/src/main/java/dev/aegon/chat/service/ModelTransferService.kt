@@ -14,6 +14,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import dev.aegon.chat.AegonChatApp
+import dev.aegon.chat.BuildConfig
 import dev.aegon.chat.MainActivity
 import dev.aegon.chat.R
 import dev.aegon.chat.models.DownloadPhase
@@ -346,9 +347,9 @@ class ModelTransferService : Service() {
     const val CHANNEL_ID = "aegon_model_transfer"
     const val NOTIFICATION_ID = 1001
 
-    const val ACTION_DOWNLOAD = "dev.aegon.chat.action.DOWNLOAD"
-    const val ACTION_PAUSE = "dev.aegon.chat.action.TRANSFER_PAUSE"
-    const val ACTION_CANCEL = "dev.aegon.chat.action.TRANSFER_CANCEL"
+    const val ACTION_DOWNLOAD = "${BuildConfig.APPLICATION_ID}.action.DOWNLOAD"
+    const val ACTION_PAUSE = "${BuildConfig.APPLICATION_ID}.action.TRANSFER_PAUSE"
+    const val ACTION_CANCEL = "${BuildConfig.APPLICATION_ID}.action.TRANSFER_CANCEL"
 
     const val EXTRA_URL = "extra_url"
     const val EXTRA_FILE_NAME = "extra_file_name"
