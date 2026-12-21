@@ -836,27 +836,6 @@ JNIEXPORT void JNICALL JNI_OnUnload(JavaVM* vm, void* /*reserved*/) {
     g_jvm = nullptr;
 }
 
-JNIEXPORT jboolean JNICALL Java_expo_modules_aegon_AegonNative_nativeSetEnv(
-    JNIEnv* env,
-    jclass /*clazz*/,
-    jstring name,
-    jstring value,
-    jboolean overwrite
-) {
-    std::string key_str;
-    if (!copy_jstring_utf8(env, name, key_str) || key_str.empty() || key_str.find('=') != std::string::npos) {
-        return JNI_FALSE;
-    }
-    if (value == nullptr) {
-        return unsetenv(key_str.c_str()) == 0 ? JNI_TRUE : JNI_FALSE;
-    }
-    std::string val_str;
-    if (!copy_jstring_utf8(env, value, val_str)) {
-        return JNI_FALSE;
-    }
-    return setenv(key_str.c_str(), val_str.c_str(), overwrite ? 1 : 0) == 0 ? JNI_TRUE : JNI_FALSE;
-}
-
 JNIEXPORT jstring JNICALL Java_expo_modules_aegon_AegonNative_nativeGetLastError(
     JNIEnv* env,
     jclass /*clazz*/
@@ -873,20 +852,32 @@ JNIEXPORT jlong JNICALL Java_expo_modules_aegon_AegonNative_nativeCreateEngine(
     jclass /*clazz*/,
     jint backend,
     jint num_threads,
-    jstring dsp_lib_dir
+    jstring dsp_lib_dir,
+    jstring vk_cache_path,
+    jint max_context_len,
+    jint speculative_mode
 ) {
     if (backend < AEGON_BACKEND_AUTO || backend > AEGON_BACKEND_HYBRID) {
         throw_invalid_arg(env, "Invalid aegon_backend_t value");
         return 0;
     }
+    if (speculative_mode < AEGON_SPECULATIVE_DEFAULT || speculative_mode > AEGON_SPECULATIVE_OFF) {
+        throw_invalid_arg(env, "Invalid aegon_speculative_mode_t value");
+        return 0;
+    }
 
     std::string dsp_dir_str;
     const bool has_dsp_dir = copy_jstring_utf8(env, dsp_lib_dir, dsp_dir_str) && !dsp_dir_str.empty();
+    std::string vk_cache_str;
+    const bool has_vk_cache = copy_jstring_utf8(env, vk_cache_path, vk_cache_str) && !vk_cache_str.empty();
 
     aegon_engine_opts_t opts{};
     opts.backend = static_cast<aegon_backend_t>(backend);
     opts.num_threads = num_threads > 0 ? static_cast<uint32_t>(num_threads) : 0u;
     opts.dsp_lib_dir = has_dsp_dir ? dsp_dir_str.c_str() : nullptr;
+    opts.vk_cache_path = has_vk_cache ? vk_cache_str.c_str() : nullptr;
+    opts.max_context_len = max_context_len > 0 ? static_cast<uint32_t>(max_context_len) : 0u;
+    opts.speculative_mode = static_cast<uint32_t>(speculative_mode);
 
     aegon_engine_t* engine = nullptr;
     const aegon_status_t status = aegon_engine_create(&opts, &engine);
@@ -970,10 +961,15 @@ JNIEXPORT jlong JNICALL Java_expo_modules_aegon_AegonNative_nativeCreateSession(
     jfloat temperature,
     jfloat top_p,
     jint top_k,
-    jlong seed
+    jlong seed,
+    jint speculative_mode
 ) {
     if (model_ptr == 0) {
         throw_invalid_arg(env, "model_ptr must be non-null");
+        return 0;
+    }
+    if (speculative_mode < AEGON_SPECULATIVE_DEFAULT || speculative_mode > AEGON_SPECULATIVE_OFF) {
+        throw_invalid_arg(env, "Invalid aegon_speculative_mode_t value");
         return 0;
     }
 
@@ -983,6 +979,7 @@ JNIEXPORT jlong JNICALL Java_expo_modules_aegon_AegonNative_nativeCreateSession(
     opts.top_p = top_p;
     opts.top_k = top_k > 0 ? static_cast<uint32_t>(top_k) : 0u;
     opts.seed = static_cast<uint64_t>(seed);
+    opts.speculative_mode = static_cast<uint32_t>(speculative_mode);
 
     aegon_session_t* session = nullptr;
     const aegon_status_t status = aegon_session_create(

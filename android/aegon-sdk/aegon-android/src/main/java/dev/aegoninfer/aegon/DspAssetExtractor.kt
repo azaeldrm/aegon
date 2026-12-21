@@ -22,7 +22,6 @@ internal object DspAssetExtractor {
     const val DSP_DIR_NAME: String = "aegon_dsp"
     const val SKEL_FILENAME: String = "libaegon_dsp_skel.so"
     const val META_FILENAME: String = ".libaegon_dsp_skel.sha256"
-    const val DSP_SEARCH_SUFFIX: String = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
     private const val COPY_BUFFER_BYTES: Int = 16 * 1024
 
     internal data class Fingerprint(

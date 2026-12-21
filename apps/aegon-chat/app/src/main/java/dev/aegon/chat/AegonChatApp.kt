@@ -2,6 +2,7 @@ package dev.aegon.chat
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
@@ -44,8 +45,6 @@ import dev.aegon.chat.models.shortName
 import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
-import dev.aegon.chat.settings.HfAuth
-import dev.aegon.chat.settings.HfTokenStore
 import dev.aegon.chat.settings.SettingsStore
 import dev.aegon.chat.settings.ThemeMode
 import java.io.File
@@ -154,8 +153,6 @@ class AegonChatApp : Application() {
   val device: DeviceProfile by lazy { DeviceProfile.read(this) }
   lateinit var settingsStore: SettingsStore
     private set
-  lateinit var hfTokenStore: HfTokenStore
-    private set
   lateinit var settings: StateFlow<AppSettings>
     private set
   lateinit var activeModelPreference: CachedActiveModelPreference
@@ -195,10 +192,11 @@ class AegonChatApp : Application() {
     appScope.launch(Dispatchers.IO) {
       runCatching { DspAssets.extract(this@AegonChatApp) }
         .onFailure { Log.w(TAG, "DSP asset extraction failed: ${it.message}") }
+      // One-time cleanup of legacy plaintext auth prefs from earlier app versions.
+      deleteLegacyAuthPrefs(this@AegonChatApp)
     }
 
     settingsStore = SettingsStore(this)
-    hfTokenStore = HfTokenStore(this)
     activeModelPreference = CachedActiveModelPreference(
       initialId = null,
       onPersist = { id ->
@@ -212,9 +210,7 @@ class AegonChatApp : Application() {
     )
     downloader = ModelDownloader(
       modelsDir = modelsDir,
-      httpClient = HttpUrlConnectionFetchClient(
-        authTokenProvider = { hfTokenStore.getToken() },
-      ),
+      httpClient = HttpUrlConnectionFetchClient(),
       freeSpaceProvider = ::availableModelsSpaceBytes,
     )
     pipeline = DownloadPackPipeline(
@@ -781,16 +777,6 @@ class AegonChatApp : Application() {
     appScope.launch { settingsStore.setProfile(profile) }
   }
 
-  fun updateHfToken(token: String) {
-    if (HfAuth.validateToken(token) == null) {
-      hfTokenStore.setToken(token)
-    }
-  }
-
-  fun clearHfToken() {
-    hfTokenStore.clear()
-  }
-
   internal fun onTransferStarted(control: PipelineControl, initialProgress: PipelineProgress) {
     activePipelineControl = control
     _modelManagerState.update {
@@ -930,6 +916,11 @@ class AegonChatApp : Application() {
     private const val TAG = "AegonChatApp"
     private const val IDLE_RELEASE_TIMEOUT_MS = 5L * 60L * 1000L
     private const val PAUSE_TIMEOUT_MS = 15_000L
+
+    internal fun deleteLegacyAuthPrefs(context: Context) {
+      val appContext = context.applicationContext ?: context
+      runCatching { appContext.deleteSharedPreferences("aegon_hf_auth") }
+    }
 
     internal suspend fun copyImportStreamToTarget(
       input: InputStream,

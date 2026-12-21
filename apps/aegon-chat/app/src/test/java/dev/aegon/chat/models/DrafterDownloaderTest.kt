@@ -99,6 +99,14 @@ class DrafterDownloaderTest {
     DrafterUrlValidator.validateInternal(raw, allowHttp = true)
   }
 
+  private val loopbackRedirectValidator: (java.net.URL) -> String? = { target ->
+    if (target.host.equals("127.0.0.1", ignoreCase = true) || target.host.equals("localhost", ignoreCase = true)) {
+      null
+    } else {
+      DownloadSource.validateRedirectUrl(target)
+    }
+  }
+
   @Before
   fun setUp() {
     modelsDir = tempFolder.newFolder("models")
@@ -121,7 +129,10 @@ class DrafterDownloaderTest {
     headroomBytes: Long = 10_000L,
   ): DrafterDownloader = DrafterDownloader(
     modelsDir = modelsDir,
-    httpClient = HttpUrlConnectionFetchClient(),
+    httpClient = HttpUrlConnectionFetchClient(
+      requestUrlValidator = loopbackValidator,
+      redirectUrlValidator = loopbackRedirectValidator,
+    ),
     freeSpaceProvider = freeSpaceProvider,
     headroomBytes = headroomBytes,
     progressIntervalNanos = 0L,
@@ -616,22 +627,24 @@ class DrafterDownloaderTest {
   }
 
   @Test
-  fun drafterUrlValidatorRestrictsToHttpsHuggingFaceWhileModelUrlValidatorRejectsDrafterFiles() {
-    assertNull(DrafterUrlValidator.validate("https://huggingface.co/Qwen/Qwen3.5-2B/resolve/abc/config.json"))
-    assertNull(DrafterUrlValidator.validate("https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/abc/model.safetensors"))
+  fun drafterUrlValidatorRestrictsToHttpsAegonInferWhileModelUrlValidatorRejectsDrafterFiles() {
+    assertNull(DrafterUrlValidator.validate("https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/config.json"))
+    assertNull(DrafterUrlValidator.validate("https://huggingface.co/AegonInfer/gemma-4-E2B-it-aegon/resolve/main/drafter/model.safetensors"))
 
-    assertNotNull(DrafterUrlValidator.validate("http://huggingface.co/Qwen/Qwen3.5-2B/resolve/abc/config.json"))
-    assertNotNull(DrafterUrlValidator.validate("https://example.com/Qwen/Qwen3.5-2B/resolve/abc/config.json"))
-    assertNotNull(DrafterUrlValidator.validate("https://evilhuggingface.co/a/b"))
-    assertNotNull(DrafterUrlValidator.validate("https://huggingface.co/Qwen/../etc/passwd"))
+    assertNotNull(DrafterUrlValidator.validate("https://huggingface.co/Qwen/Qwen3.5-2B/resolve/abc/config.json"))
+    assertNotNull(DrafterUrlValidator.validate("https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/abc/model.safetensors"))
+    assertNotNull(DrafterUrlValidator.validate("http://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/config.json"))
+    assertNotNull(DrafterUrlValidator.validate("https://example.com/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/config.json"))
+    assertNotNull(DrafterUrlValidator.validate("https://evilhuggingface.co/AegonInfer/repo/resolve/main/config.json"))
+    assertNotNull(DrafterUrlValidator.validate("https://huggingface.co/AegonInfer/../etc/passwd"))
 
-    // ModelUrlValidator stays restricted to .gguf/.aegon for user-typed links.
+    // ModelUrlValidator stays restricted to .aegon for user-typed links.
     assertTrue(
-      ModelUrlValidator.validate("https://huggingface.co/google/gemma-4-E2B-it-assistant/resolve/abc/model.safetensors")
+      ModelUrlValidator.validate("https://huggingface.co/AegonInfer/gemma-4-E2B-it-aegon/resolve/main/drafter/model.safetensors")
         is UrlValidationResult.Invalid,
     )
     assertTrue(
-      ModelUrlValidator.validate("https://huggingface.co/Qwen/Qwen3.5-2B/resolve/abc/config.json")
+      ModelUrlValidator.validate("https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/config.json")
         is UrlValidationResult.Invalid,
     )
   }

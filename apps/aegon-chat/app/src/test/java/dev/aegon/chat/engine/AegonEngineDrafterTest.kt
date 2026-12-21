@@ -12,20 +12,56 @@ import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
 
+private data class RecordedEngineCreate(
+  val backend: Int,
+  val numThreads: Int,
+  val dspLibDir: String?,
+  val vkCachePath: String?,
+  val maxContextLen: Int,
+  val speculativeMode: Int,
+)
+
+private data class RecordedSessionCreate(
+  val id: Long,
+  val maxContextLen: Int,
+  val temperature: Float,
+  val speculativeMode: Int,
+)
+
 private class FakeNativeBridge(
   var draftStatus: Int = AegonNative.STATUS_OK,
   var draftThrow: Throwable? = null,
   var lastErrorMessage: String = "",
 ) : AegonNativeBridge {
   private val nextSessionId = AtomicLong(100L)
+  val engineCreates = CopyOnWriteArrayList<RecordedEngineCreate>()
+  val sessionCreates = CopyOnWriteArrayList<RecordedSessionCreate>()
   val createdSessions = CopyOnWriteArrayList<Long>()
   val destroyedSessions = CopyOnWriteArrayList<Long>()
   val attachCalls = CopyOnWriteArrayList<Pair<Long, String>>()
   val generateCalls = CopyOnWriteArrayList<Long>()
 
-  override fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean = true
   override fun getLastError(): String = lastErrorMessage
-  override fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long = 1L
+  override fun createEngine(
+    backend: Int,
+    numThreads: Int,
+    dspLibDir: String?,
+    vkCachePath: String?,
+    maxContextLen: Int,
+    speculativeMode: Int,
+  ): Long {
+    engineCreates.add(
+      RecordedEngineCreate(
+        backend = backend,
+        numThreads = numThreads,
+        dspLibDir = dspLibDir,
+        vkCachePath = vkCachePath,
+        maxContextLen = maxContextLen,
+        speculativeMode = speculativeMode,
+      ),
+    )
+    return 1L
+  }
   override fun destroyEngine(enginePtr: Long) {}
   override fun loadModel(enginePtr: Long, modelPath: String): Long = 2L
   override fun freeModel(modelPtr: Long) {}
@@ -38,9 +74,18 @@ private class FakeNativeBridge(
     topP: Float,
     topK: Int,
     seed: Long,
+    speculativeMode: Int,
   ): Long {
     val id = nextSessionId.incrementAndGet()
     createdSessions.add(id)
+    sessionCreates.add(
+      RecordedSessionCreate(
+        id = id,
+        maxContextLen = maxContextLen,
+        temperature = temperature,
+        speculativeMode = speculativeMode,
+      ),
+    )
     return id
   }
 
@@ -253,6 +298,56 @@ class AegonEngineDrafterTest {
       assertEquals(2, bridge.attachCalls.size)
       assertEquals(2, warnings.size)
       assertTrue(warnings[1].contains("native crash"))
+    } finally {
+      engine.close()
+    }
+  }
+
+  @Test
+  fun loadAndSessionCreationPassExplicitOptionsWithoutEnvMutation() = runTest {
+    val cacheDir = tempFolder.newFolder("cache_explicit")
+    val dspDir = tempFolder.newFolder("dsp_explicit")
+    val modelsDir = tempFolder.newFolder("models_explicit")
+    val modelFile = File(modelsDir, "model.aegon").apply { writeBytes(ByteArray(32) { 7 }) }
+    val bridge = FakeNativeBridge()
+    val engine = AegonEngine(
+      cacheDirProvider = { cacheDir },
+      dspExtractor = { dspDir },
+      native = bridge,
+    )
+    try {
+      engine.load(
+        path = modelFile.absolutePath,
+        backend = Backend.HYBRID,
+        contextLen = 2048,
+        speculative = false,
+        numThreads = 4,
+      )
+      assertEquals(1, bridge.engineCreates.size)
+      val eng = bridge.engineCreates.single()
+      assertEquals(Backend.HYBRID.nativeCode, eng.backend)
+      assertEquals(4, eng.numThreads)
+      assertEquals(dspDir.absolutePath, eng.dspLibDir)
+      assertEquals(File(cacheDir, AegonEngine.VK_CACHE_FILENAME).absolutePath, eng.vkCachePath)
+      assertEquals(2048, eng.maxContextLen)
+      assertEquals(AegonNative.SPECULATIVE_OFF, eng.speculativeMode)
+
+      // Initial session inherits speculative = OFF explicitly.
+      assertEquals(1, bridge.sessionCreates.size)
+      assertEquals(AegonNative.SPECULATIVE_OFF, bridge.sessionCreates[0].speculativeMode)
+      assertEquals(2048, bridge.sessionCreates[0].maxContextLen)
+
+      // Recreating session for custom sampling also passes speculativeMode explicitly.
+      engine.generate("hello", temperature = 0.1f).toList()
+      assertEquals(2, bridge.sessionCreates.size)
+      assertEquals(AegonNative.SPECULATIVE_OFF, bridge.sessionCreates[1].speculativeMode)
+      assertEquals(2048, bridge.sessionCreates[1].maxContextLen)
+
+      // Verify neither AegonNative nor AegonNativeBridge exposes any env-mutating method.
+      val nativeMethodNames = AegonNative::class.java.declaredMethods.map { it.name }
+      assertTrue(nativeMethodNames.none { it.contains("SetEnv", ignoreCase = true) })
+      val bridgeMethodNames = AegonNativeBridge::class.java.declaredMethods.map { it.name }
+      assertTrue(bridgeMethodNames.none { it.contains("setEnv", ignoreCase = true) })
     } finally {
       engine.close()
     }

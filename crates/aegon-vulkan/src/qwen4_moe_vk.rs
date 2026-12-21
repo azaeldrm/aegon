@@ -2942,14 +2942,40 @@ unsafe impl Send for Qwen4MoeVulkanSession {}
 
 impl Qwen4MoeVulkanSession {
     pub fn new(model: Arc<Qwen4MoeVulkanModel>, max_ctx: usize, num_threads: usize) -> Result<Self, String> {
-        Self::new_with_lookahead(model, max_ctx, num_threads, lookahead_env_enabled())
+        Self::new_with_speculative(model, max_ctx, num_threads, true)
     }
 
+    pub fn new_with_speculative(
+        model: Arc<Qwen4MoeVulkanModel>,
+        max_ctx: usize,
+        num_threads: usize,
+        speculative: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_lookahead_and_speculative(
+            model,
+            max_ctx,
+            num_threads,
+            lookahead_env_enabled(),
+            speculative,
+        )
+    }
+
+    #[cfg(test)]
     fn new_with_lookahead(
         model: Arc<Qwen4MoeVulkanModel>,
         max_ctx: usize,
         num_threads: usize,
         lookahead: bool,
+    ) -> Result<Self, String> {
+        Self::new_with_lookahead_and_speculative(model, max_ctx, num_threads, lookahead, true)
+    }
+
+    fn new_with_lookahead_and_speculative(
+        model: Arc<Qwen4MoeVulkanModel>,
+        max_ctx: usize,
+        num_threads: usize,
+        lookahead: bool,
+        speculative_wanted: bool,
     ) -> Result<Self, String> {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
@@ -3008,9 +3034,6 @@ impl Qwen4MoeVulkanSession {
         let trunk_pinned = model_trunk_pinned
             .saturating_add(act_bytes as u64)
             .saturating_add(io_bytes as u64);
-        let speculative_wanted = std::env::var("AEGON_SPECULATIVE")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
         // Reserve space for the 3 lazy DeltaNet verify snapshot buffers when speculative verify is on.
         let verify_snap_reserve = if speculative_wanted && model.state_total_f32 > 0 {
             3u64.saturating_mul(state_bytes.max(256) as u64)

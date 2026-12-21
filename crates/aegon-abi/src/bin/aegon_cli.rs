@@ -10,9 +10,10 @@ use std::time::Instant;
 use aegon_core::chat::ChatTemplate;
 
 use aegon::{
-    AegonBackend, AegonEngineOpts, AegonImage, AegonSessionOpts, AegonSpecStats, AegonStats, AegonStatus,
-    AegonVisionStats, aegon_engine_create, aegon_engine_destroy, aegon_generate, aegon_generate_multimodal,
-    aegon_last_error, aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
+    AegonBackend, AegonEngineOpts, AegonImage, AegonSessionOpts, AegonSpecStats,
+    AegonSpeculativeMode, AegonStats, AegonStatus, AegonVisionStats, aegon_engine_create,
+    aegon_engine_destroy, aegon_generate, aegon_generate_multimodal, aegon_last_error,
+    aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
     aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_get_vision_stats,
     aegon_session_set_draft_model, parse_ppm, read_proc_self_memory_kib, session_hybrid_stats,
     session_staged_hybrid_stats,
@@ -199,9 +200,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         prompt = aegon_core::vision::IMAGE_MARKER.repeat(images.len()) + &prompt;
     }
 
-    if max_ctx > 0 {
-        unsafe { std::env::set_var("AEGON_MAX_CTX", max_ctx.to_string()) };
-    }
     let c_dsp = CString::new(dsp_dir)?;
     let c_path = CString::new(model_path.clone())?;
 
@@ -209,6 +207,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         backend,
         num_threads,
         dsp_lib_dir: c_dsp.as_ptr(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: max_ctx,
+        speculative_mode: AegonSpeculativeMode::Default as u32,
     };
     let mut engine = std::ptr::null_mut();
     let st = unsafe { aegon_engine_create(&eng_opts, &mut engine) };
@@ -231,6 +232,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         top_p: 0.95,
         top_k: 64,
         seed,
+        speculative_mode: AegonSpeculativeMode::Default as u32,
     };
     let mut session = std::ptr::null_mut();
     let st = unsafe { aegon_session_create(model, &sess_opts, &mut session) };

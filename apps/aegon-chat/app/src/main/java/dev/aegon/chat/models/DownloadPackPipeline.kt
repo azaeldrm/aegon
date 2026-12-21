@@ -92,6 +92,7 @@ class DownloadPackPipeline(
   private val catalog: List<ModelPreset> = ModelCatalog.presets,
   private val drafterRunner: DrafterDownloadRunner? = null,
   private val warnLog: (String) -> Unit = { msg -> runCatching { Log.w(TAG, msg) } },
+  private val urlValidator: (String) -> String? = DownloadSource::validateRequestUrl,
 ) {
   constructor(
     modelsDir: File,
@@ -132,6 +133,14 @@ class DownloadPackPipeline(
     control: PipelineControl = PipelineControl(),
     onProgress: (PipelineProgress) -> Unit = {},
   ): PipelineResult {
+    urlValidator(spec.url)?.let { reason ->
+      return PipelineResult.Failed(
+        stage = PipelineStage.DOWNLOADING,
+        message = reason,
+        canResumeDownload = false,
+        failedSpec = spec,
+      )
+    }
     if (ModelUrlValidator.isGgufFileName(spec.fileName)) {
       return PipelineResult.Failed(
         stage = PipelineStage.DOWNLOADING,

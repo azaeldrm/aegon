@@ -105,6 +105,19 @@ class ModelDownloaderTest {
     (ModelUrlValidator.validateInternal(raw, allowHttp = true) as? UrlValidationResult.Invalid)?.reason
   }
 
+  private val loopbackRedirectValidator: (URL) -> String? = { target ->
+    if (target.host.equals("127.0.0.1", ignoreCase = true) || target.host.equals("localhost", ignoreCase = true)) {
+      null
+    } else {
+      DownloadSource.validateRedirectUrl(target)
+    }
+  }
+
+  private fun newLoopbackHttpClient(): HttpUrlConnectionFetchClient = HttpUrlConnectionFetchClient(
+    requestUrlValidator = loopbackUrlValidator,
+    redirectUrlValidator = loopbackRedirectValidator,
+  )
+
   @Before
   fun setUp() {
     modelsDir = tempFolder.newFolder("models")
@@ -123,7 +136,7 @@ class ModelDownloaderTest {
   }
 
   private fun newDownloader(
-    httpClient: HttpFetchClient = HttpUrlConnectionFetchClient(),
+    httpClient: HttpFetchClient = newLoopbackHttpClient(),
     freeSpaceProvider: () -> Long = { payload.size.toLong() + 10_000_000L },
     headroomBytes: Long = 1_000_000L,
     progressIntervalNanos: Long = 0L,
@@ -350,7 +363,7 @@ class ModelDownloaderTest {
         object : HttpURLConnection(requestedUrl) {
           override fun getResponseCode(): Int = 302
           override fun getHeaderField(name: String?): String? =
-            if (name.equals("Location", ignoreCase = true)) "http://insecure.example.com/$testFileName" else null
+            if (name.equals("Location", ignoreCase = true)) "http://us.aws.cdn.hf.co/$testFileName" else null
           override fun disconnect() {}
           override fun usingProxy(): Boolean = false
           override fun connect() {}
@@ -362,13 +375,16 @@ class ModelDownloaderTest {
       httpClient = client,
       freeSpaceProvider = { Long.MAX_VALUE / 2 },
     )
-    val spec = DownloadSpec("https://secure.example.com/$testFileName", testFileName)
+    val spec = DownloadSpec(
+      "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/$testFileName",
+      testFileName,
+    )
     val result = downloader.download(spec)
 
     assertTrue("Expected Failed, got $result", result is DownloadResult.Failed)
     val failed = result as DownloadResult.Failed
-    assertEquals(DownloadFailureKind.NETWORK_ERROR, failed.kind)
-    assertTrue(failed.message.contains("https://", ignoreCase = true))
+    assertEquals(DownloadFailureKind.INVALID_URL, failed.kind)
+    assertTrue(failed.message.contains("HTTPS", ignoreCase = true))
   }
 
   @Test
@@ -516,7 +532,7 @@ class ModelDownloaderTest {
         override fun close() {}
       }
     }
-    val url = "https://example.com/$testFileName"
+    val url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/$testFileName"
     val spec = DownloadSpec(url, testFileName, payload.size.toLong(), payloadSha256)
 
     val tooSmall = ModelDownloader(
@@ -570,7 +586,7 @@ class ModelDownloaderTest {
     val defaultDownloader = ModelDownloader(modelsDir = modelsDir)
     val result = defaultDownloader.download(
       DownloadSpec(
-        url = "http://example.com/$testFileName",
+        url = "http://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/$testFileName",
         fileName = testFileName,
       ),
     )
@@ -583,7 +599,7 @@ class ModelDownloaderTest {
     val defaultDownloader = ModelDownloader(modelsDir = modelsDir)
     val result = defaultDownloader.download(
       DownloadSpec(
-        url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+        url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
         fileName = "Qwen3.5-2B-Q4_K_M.gguf",
       ),
     )
@@ -624,7 +640,12 @@ class ModelDownloaderTest {
       clockNanos = { nowNs.get() },
     )
     val result = downloader.download(
-      DownloadSpec("https://example.com/$testFileName", testFileName, payload.size.toLong(), payloadSha256),
+      DownloadSpec(
+        "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/$testFileName",
+        testFileName,
+        payload.size.toLong(),
+        payloadSha256,
+      ),
     ) { progressEvents += it }
 
     assertTrue(result is DownloadResult.Success)

@@ -562,8 +562,8 @@ sealed interface UrlValidationResult {
 
 /**
  * Validates custom model download URLs and local filenames:
- * - HTTPS only (rejects `http://` cleartext and non-HTTPS schemes)
- * - Valid host
+ * - Remote downloads are strictly restricted by [DownloadSource.validateRequestUrl] to
+ *   `https://huggingface.co/AegonInfer/<repo>/resolve/<rev>/<file.aegon>`
  * - Path filename (ignoring query string and fragment) must end in `.aegon`
  * - Rejects `.gguf` links/files with a clear message pointing users to `aegon-pack`
  */
@@ -587,15 +587,23 @@ object ModelUrlValidator {
     val uri = runCatching { URI(trimmed) }.getOrNull()
       ?: return UrlValidationResult.Invalid("This is not a valid link.")
 
-    val scheme = uri.scheme?.lowercase(Locale.US)
-    if (scheme == "http" && !allowHttp) {
-      return UrlValidationResult.Invalid("Plain HTTP is not allowed. Use an https:// link.")
-    }
-    if (scheme != "https" && !(allowHttp && scheme == "http")) {
-      return UrlValidationResult.Invalid("The link must start with https://.")
-    }
-    if (uri.host.isNullOrBlank()) {
-      return UrlValidationResult.Invalid("The link has no website in it.")
+    if (!allowHttp) {
+      DownloadSource.validateRequestUrl(trimmed)?.let { reason ->
+        return UrlValidationResult.Invalid(reason)
+      }
+      val segments = uri.rawPath.orEmpty().removePrefix("/").split('/')
+      if (segments.size < 5) {
+        return UrlValidationResult.Invalid(DownloadSource.DISALLOWED_SOURCE_MESSAGE)
+      }
+    } else {
+      val scheme = uri.scheme?.lowercase(Locale.US)
+      if (scheme != "https" && scheme != "http") {
+        return UrlValidationResult.Invalid("The link must start with https://.")
+      }
+      val host = uri.host?.lowercase(Locale.US)
+      if (host.isNullOrBlank() || (host != "127.0.0.1" && host != "localhost" && host != DownloadSource.ALLOWED_HOST)) {
+        return UrlValidationResult.Invalid(DownloadSource.DISALLOWED_SOURCE_MESSAGE)
+      }
     }
 
     val fileName = deriveFileName(trimmed)

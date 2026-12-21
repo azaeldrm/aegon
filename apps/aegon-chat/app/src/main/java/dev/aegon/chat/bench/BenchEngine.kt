@@ -57,7 +57,8 @@ class NativeBenchEngine(context: Context) : BenchEngine {
     if (!modelFile.isFile) throw FileNotFoundException("Model file not found")
     val backend = processor.backend
     val dspDir = if (DspAssets.isRequiredFor(backend)) DspAssets.extract(appContext) else null
-    AegonEngine.configureNativeEnv(appContext, dspDir, BenchPlan.CONTEXT_TOKENS, speculative = false)
+    val hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile) != null
+    val vkCachePath = AegonEngine.vkCachePath(appContext)
 
     var engine = 0L
     var model = 0L
@@ -65,13 +66,18 @@ class NativeBenchEngine(context: Context) : BenchEngine {
     try {
       if (isStopped()) return false
       trace.onStart(System.nanoTime())
-      engine = AegonNative.nativeCreateEngine(backend.nativeCode, 0, dspDir?.absolutePath)
+      engine = AegonNative.nativeCreateEngine(
+        backend = backend.nativeCode,
+        numThreads = 0,
+        dspLibDir = dspDir?.absolutePath,
+        vkCachePath = vkCachePath,
+        maxContextLen = BenchPlan.CONTEXT_TOKENS,
+        speculativeMode = AegonEngine.speculativeMode(hasDraftModel),
+      )
       model = AegonNative.nativeLoadModel(engine, modelPath)
       val opened = openBenchSession(
-        hasDraftModel = DraftModelAttachment.resolveCompleteDir(modelFile) != null,
+        hasDraftModel = hasDraftModel,
         create = { speculative ->
-          // Read by the engine when it creates a session.
-          AegonNative.nativeSetEnv("AEGON_SPECULATIVE", if (speculative) "1" else "0", true)
           AegonNative.nativeCreateSession(
             modelPtr = model,
             maxContextLen = BenchPlan.CONTEXT_TOKENS,
@@ -79,6 +85,7 @@ class NativeBenchEngine(context: Context) : BenchEngine {
             topP = 1f,
             topK = 0,
             seed = BenchPlan.SEED,
+            speculativeMode = AegonEngine.speculativeMode(speculative),
           )
         },
         attach = { DraftModelAttachment.attachIfAvailable(it, modelFile, speculative = true) },

@@ -294,6 +294,9 @@ fn try_abi_load(path: &PathBuf, backend: AegonBackend) -> (AegonStatus, *mut aeg
         backend,
         num_threads: 1,
         dsp_lib_dir: c_dsp.as_ptr(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: 0,
+        speculative_mode: 0,
     };
     let mut engine = std::ptr::null_mut();
     let st = unsafe { aegon_engine_create(&opts, &mut engine) };
@@ -416,6 +419,7 @@ fn gqa_dense_moe_hybrid_selects_staged_and_never_double_pins() {
         top_p: 0.95,
         top_k: 64,
         seed: 42,
+        speculative_mode: 0,
     };
     let mut sess = std::ptr::null_mut();
     let st = unsafe { aegon_session_create(model, &sess_opts, &mut sess) };

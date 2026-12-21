@@ -28,6 +28,12 @@ export type AegonBackend = 'auto' | 'cpu' | 'hexagon' | 'vulkan' | 'hybrid';
 export type AegonPackProfile = 'q4' | 'q3_m' | 'q3_s';
 
 /**
+ * Speculative decoding mode for engines and sessions.
+ * Matches `aegon_speculative_mode_t` in `include/aegon.h`.
+ */
+export type AegonSpeculativeMode = 'default' | 'on' | 'off';
+
+/**
  * Native C ABI status codes matching `aegon_status_t` in `include/aegon.h`.
  */
 export enum AegonStatusCode {
@@ -153,6 +159,12 @@ export interface EngineOptions {
    * with a size + SHA-256 freshness check.
    */
   dspLibDir?: string;
+  /** Optional explicit Vulkan pipeline cache file path (defaults to app `cacheDir`). */
+  vkCachePath?: string;
+  /** Model-load context cap (`0` or omitted = native default: 8192; Hexagon caps at 2048). */
+  maxContextLen?: number;
+  /** Engine-level speculative decoding mode (`'default'` | `'on'` | `'off'`). */
+  speculativeMode?: AegonSpeculativeMode;
 }
 
 export interface SessionOptions {
@@ -166,6 +178,8 @@ export interface SessionOptions {
   topK?: number;
   /** RNG seed for reproducible sampling. */
   seed?: number;
+  /** Session-level speculative mode (`'default'` inherits engine setting). */
+  speculativeMode?: AegonSpeculativeMode;
 }
 
 /** Minimal `AbortSignal`-compatible interface so callers do not need DOM typings. */
@@ -377,6 +391,9 @@ export async function createEngine(
     backend: options.backend ?? 'auto',
     numThreads: options.numThreads ?? 0,
     dspLibDir: options.dspLibDir,
+    vkCachePath: options.vkCachePath,
+    maxContextLen: options.maxContextLen ?? 0,
+    speculativeMode: options.speculativeMode ?? 'default',
   });
   return handle as EngineHandle;
 }
@@ -427,6 +444,7 @@ export async function createSession(
     topP: options.topP ?? 0.95,
     topK: options.topK ?? 64,
     seed: options.seed ?? 0,
+    speculativeMode: options.speculativeMode ?? 'default',
   });
   return handle as SessionHandle;
 }

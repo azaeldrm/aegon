@@ -14,7 +14,7 @@ class ModelUrlValidatorTest {
   @Test
   fun acceptsHttpsAegonUrlsIgnoringQueryStringAndFragment() {
     val aegon = ModelUrlValidator.validate(
-      "https://example.org/builds/gemma-4-E2B-it-q3_m.AEGON?token=abc123#top",
+      "https://huggingface.co/AegonInfer/gemma-4-E2B-it-aegon/resolve/main/gemma-4-E2B-it-q3_m.AEGON?download=true#top",
     )
     assertTrue("Expected Valid, got $aegon", aegon is UrlValidationResult.Valid)
     aegon as UrlValidationResult.Valid
@@ -22,25 +22,39 @@ class ModelUrlValidatorTest {
     assertEquals(ModelFormat.AEGON, aegon.format)
 
     val resolved = ModelUrlValidator.resolveDownloadSpec(
-      "https://example.org/builds/custom-q4.aegon?download=true",
+      "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon?download=true",
     )
     assertNotNull(resolved)
     assertEquals("custom-q4.aegon", resolved!!.fileName)
-    assertEquals("https://example.org/builds/custom-q4.aegon?download=true", resolved.url)
+    assertEquals(
+      "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon?download=true",
+      resolved.url,
+    )
   }
 
   @Test
-  fun rejectsGgufUrlsWithClearPackOnPcMessage() {
-    val ggufUrls = listOf(
-      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
-      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf?download=true#top",
-      "https://example.org/models/MODEL.GGUF",
+  fun rejectsGgufUrlsWithClearPackOnPcMessageAndThirdPartyUrlsWithSourcePolicyMessage() {
+    val aegonInferGgufUrls = listOf(
+      "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+      "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-Q4_K_M.gguf?download=true#top",
+      "https://huggingface.co/AegonInfer/test-repo/resolve/main/MODEL.GGUF",
     )
-    for (url in ggufUrls) {
+    for (url in aegonInferGgufUrls) {
       val res = ModelUrlValidator.validate(url)
       assertTrue("Expected Invalid for '$url', got $res", res is UrlValidationResult.Invalid)
       assertEquals(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE, (res as UrlValidationResult.Invalid).reason)
       assertNull("resolveDownloadSpec must return null for .gguf URLs", ModelUrlValidator.resolveDownloadSpec(url))
+    }
+
+    val disallowedSourceUrls = listOf(
+      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+      "https://example.org/models/custom-q4.aegon",
+    )
+    for (url in disallowedSourceUrls) {
+      val res = ModelUrlValidator.validate(url)
+      assertTrue("Expected Invalid for '$url', got $res", res is UrlValidationResult.Invalid)
+      assertEquals(DownloadSource.DISALLOWED_SOURCE_MESSAGE, (res as UrlValidationResult.Invalid).reason)
+      assertNull(ModelUrlValidator.resolveDownloadSpec(url))
     }
   }
 
@@ -63,11 +77,11 @@ class ModelUrlValidatorTest {
 
   @Test
   fun rejectsCleartextHttpAndNonHttpsSchemes() {
-    val http = ModelUrlValidator.validate("http://example.com/model.aegon")
+    val http = ModelUrlValidator.validate("http://huggingface.co/AegonInfer/repo/resolve/main/model.aegon")
     assertTrue(http is UrlValidationResult.Invalid)
     assertTrue((http as UrlValidationResult.Invalid).reason.contains("HTTPS", ignoreCase = true))
 
-    val ftp = ModelUrlValidator.validate("ftp://example.com/model.aegon")
+    val ftp = ModelUrlValidator.validate("ftp://huggingface.co/AegonInfer/repo/resolve/main/model.aegon")
     assertTrue(ftp is UrlValidationResult.Invalid)
 
     val file = ModelUrlValidator.validate("file:///sdcard/model.aegon")
@@ -79,12 +93,13 @@ class ModelUrlValidatorTest {
     val badUrls = listOf(
       "",
       "   ",
-      "https://example.com/model.bin",
-      "https://example.com/model.txt",
-      "https://example.com/model.aegon.part",
-      "https://example.com/",
+      "https://huggingface.co/AegonInfer/repo/resolve/main/model.bin",
+      "https://huggingface.co/AegonInfer/repo/resolve/main/model.txt",
+      "https://huggingface.co/AegonInfer/repo/resolve/main/model.aegon.part",
+      "https://huggingface.co/AegonInfer/repo/resolve/main.aegon",
+      "https://huggingface.co/AegonInfer/repo/resolve/",
       "https:///model.aegon",
-      "https://example.com/has space.aegon",
+      "https://huggingface.co/AegonInfer/repo/resolve/main/has space.aegon",
       "not a url",
     )
     for (url in badUrls) {
@@ -210,8 +225,10 @@ class ModelUrlValidatorTest {
     assertEquals(6_100_000_000L, ModelCatalog.GRANITE_42_8B.minFreeRamBytes)
     assertEquals(1, ModelCatalog.presets.count { it.vulkanOnly })
 
-    // Custom .aegon URL fallback resolves with null expectedBytes/sha256
-    val custom = ModelUrlValidator.resolveDownloadSpec("https://example.com/custom-q3_m.aegon?sig=1")
+    // Custom AegonInfer .aegon URL fallback resolves with null expectedBytes/sha256
+    val custom = ModelUrlValidator.resolveDownloadSpec(
+      "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q3_m.aegon?sig=1",
+    )
     assertNotNull(custom)
     assertEquals("custom-q3_m.aegon", custom!!.fileName)
     assertNull(custom.expectedBytes)

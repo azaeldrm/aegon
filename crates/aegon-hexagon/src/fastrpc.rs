@@ -1,9 +1,12 @@
 //! Minimal zero-SDK FastRPC client (`dlopen("libcdsprpc.so")`).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static RPCMEM_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+static FAST_RPC_DSP_DIR: OnceLock<Option<String>> = OnceLock::new();
+const DSP_SEARCH_SUFFIX: &str = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
 
 /// Monotonic count of Hexagon `rpcmem` allocations made in this process (used by tests to verify
 /// that a rejected pre-flight memory check performed zero `rpcmem` allocations).
@@ -99,17 +102,59 @@ unsafe fn load_sym<T>(handle: *mut c_void, name: &str) -> Result<T, String> {
     }
 }
 
+/// Initializes `ADSP_LIBRARY_PATH` and `DSP_LIBRARY_PATH` at most once per process before
+/// `dlopen("libcdsprpc.so")`.
+///
+/// Qualcomm's `libcdsprpc.so` reads these variables from the process environment to locate
+/// unsigned Hexagon DSP skeletons. Because POSIX `setenv()` is not thread-safe against concurrent
+/// `getenv()` calls, we guard it with a process-wide [`OnceLock`] and never mutate the
+/// environment afterwards. Subsequent loads with a different non-empty `dsp_dir` log a warning
+/// and keep the initially configured path.
+fn init_dsp_library_path_once_with(
+    slot: &OnceLock<Option<String>>,
+    dsp_dir: Option<&str>,
+    mut apply_env: impl FnMut(&str),
+) -> Option<String> {
+    let requested = dsp_dir.filter(|d| !d.is_empty()).map(str::to_owned);
+    let mut initialized_now = false;
+    let stored = slot.get_or_init(|| {
+        initialized_now = true;
+        if let Some(ref dir) = requested {
+            let val = format!("{dir}{DSP_SEARCH_SUFFIX}");
+            apply_env(&val);
+        }
+        requested.clone()
+    });
+    if !initialized_now {
+        if let Some(ref req) = requested {
+            if stored.as_deref() != Some(req.as_str()) {
+                return Some(format!(
+                    "[aegon] FastRpc: ignoring dsp_lib_dir '{req}'; ADSP_LIBRARY_PATH was already initialized once as {:?}",
+                    stored.as_deref().unwrap_or("<unset>")
+                ));
+            }
+        }
+    }
+    None
+}
+
 impl FastRpc {
+    /// Load `libcdsprpc.so` and resolve FastRPC symbols.
+    ///
+    /// If `dsp_dir` is provided on the first call in this process, sets `ADSP_LIBRARY_PATH` and
+    /// `DSP_LIBRARY_PATH` once (guarded by [`OnceLock`]) before `dlopen("libcdsprpc.so")`. Later
+    /// calls never call `setenv()` again; passing a different directory logs a warning and is
+    /// ignored.
     pub fn load(dsp_dir: Option<&str>) -> Result<Self, String> {
-        if let Some(dir) = dsp_dir {
-            if !dir.is_empty() {
-                let val = format!("{dir};/vendor/dsp/cdsp;/system/lib/rfsa/adsp");
+        if let Some(warn) = init_dsp_library_path_once_with(&FAST_RPC_DSP_DIR, dsp_dir, |val| {
+            if let Ok(v) = CString::new(val) {
                 for key in ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"] {
                     let k = CString::new(key).unwrap();
-                    let v = CString::new(val.clone()).unwrap();
                     unsafe { setenv(k.as_ptr(), v.as_ptr(), 1) };
                 }
             }
+        }) {
+            eprintln!("{warn}");
         }
         let mut handle = std::ptr::null_mut();
         let mut last_err = String::new();
@@ -638,5 +683,51 @@ mod tests {
         let err = rpc.alloc_rpcmem((c_int::MAX as usize) + 1).unwrap_err();
         assert!(err.contains("c_int::MAX"), "unexpected err: {err}");
         assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), calls_before);
+    }
+
+    #[test]
+    fn dsp_library_path_sets_at_most_once_and_ignores_subsequent_changes() {
+        let slot: OnceLock<Option<String>> = OnceLock::new();
+        let mut applied = Vec::new();
+
+        // First call with non-empty dir applies env once.
+        let warn1 = init_dsp_library_path_once_with(&slot, Some("/app/files/dsp"), |v| {
+            applied.push(v.to_owned());
+        });
+        assert!(warn1.is_none());
+        assert_eq!(
+            applied,
+            vec!["/app/files/dsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"]
+        );
+
+        // Second call with the same dir is a silent no-op.
+        let warn2 = init_dsp_library_path_once_with(&slot, Some("/app/files/dsp"), |v| {
+            applied.push(v.to_owned());
+        });
+        assert!(warn2.is_none());
+        assert_eq!(applied.len(), 1);
+
+        // Third call with a different dir must NOT mutate env and returns a warning.
+        let warn3 = init_dsp_library_path_once_with(&slot, Some("/other/dsp"), |v| {
+            applied.push(v.to_owned());
+        });
+        assert!(warn3.as_deref().is_some_and(|w| w.contains("/other/dsp")));
+        assert_eq!(applied.len(), 1);
+
+        // A slot first initialized with None/empty locks out future env mutation too.
+        let empty_slot: OnceLock<Option<String>> = OnceLock::new();
+        let mut applied_empty = Vec::new();
+        assert!(
+            init_dsp_library_path_once_with(&empty_slot, Some(""), |v| {
+                applied_empty.push(v.to_owned());
+            })
+            .is_none()
+        );
+        assert!(applied_empty.is_empty());
+        let warn_late = init_dsp_library_path_once_with(&empty_slot, Some("/late/dsp"), |v| {
+            applied_empty.push(v.to_owned());
+        });
+        assert!(warn_late.as_deref().is_some_and(|w| w.contains("/late/dsp")));
+        assert!(applied_empty.is_empty());
     }
 }

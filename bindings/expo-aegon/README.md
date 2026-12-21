@@ -9,7 +9,7 @@ Snapdragon devices running Android 14/15 (such as the Samsung Galaxy S24 Ultra) 
 1. **ARM64 Engine Library (`jniLibs/arm64-v8a/libaegon.so`)**
    The Rust-built C ABI shared library (`libaegon.so`, ELF64 AArch64) and the C++17 JNI shim (`libaegon_jni.so`) are packaged as standard `arm64-v8a` native libraries.
 2. **Hexagon ELF32 DSP Skeleton (`assets/dsp/libaegon_dsp_skel.so`)**
-   Android `PackageManager` rejects ELF32 binaries inside `jniLibs/arm64-v8a/`. `libaegon_dsp_skel.so` is therefore packaged under `android/src/main/assets/dsp/libaegon_dsp_skel.so` and extracted lazily at runtime by `DspAssets.kt` into `context.filesDir/aegon_dsp/` using a **size + SHA-256** content freshness check before passing `dsp_lib_dir` to `aegon_engine_create()` and configuring `ADSP_LIBRARY_PATH` / `DSP_LIBRARY_PATH`.
+   Android `PackageManager` rejects ELF32 binaries inside `jniLibs/arm64-v8a/`. `libaegon_dsp_skel.so` is therefore packaged under `android/src/main/assets/dsp/libaegon_dsp_skel.so` and extracted lazily at runtime by `DspAssets.kt` into `context.filesDir/aegon_dsp/` using a **size + SHA-256** content freshness check before passing `dsp_lib_dir` (and `vk_cache_path`) explicitly via `aegon_engine_opts_t` to `aegon_engine_create()`.
 3. **FastRPC Native Library Declaration (`AndroidManifest.xml`)**
    `android/src/main/AndroidManifest.xml` declares:
    ```xml

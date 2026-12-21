@@ -726,7 +726,7 @@ internal fun LinkDialogCard(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit
     onDismiss = onDismiss,
   ) {
     Text(
-      "Paste the direct https link to a prebuilt model file.",
+      "Paste the direct https link to an AegonInfer model file.",
       style = AegonType.row,
       color = Aegon.colors.textMuted,
     )

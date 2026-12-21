@@ -37,6 +37,7 @@
 //!   `handoff_export_ms`, `handoff_import_ms`, `prefill_release_ms`, and `decode_init_ms`
 //!   separately so transition cost is never disguised as a tiny state-copy number.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -50,6 +51,7 @@ use aegon_vulkan::{
     Gemma4VulkanModel, Gemma4VulkanSession, Qwen35VulkanModel, Qwen35VulkanSession,
     Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
+use aegon_vulkan::vk::with_vk_cache_path;
 
 use crate::hybrid::{
     HybridBackendSession, HybridConfig, HybridHandoffStats, read_proc_self_memory_kib,
@@ -66,6 +68,8 @@ pub struct StagedHybridConfig {
     pub verbose: bool,
     pub prefill_label: &'static str,
     pub decode_label: &'static str,
+    /// Whether speculative verification snapshot buffers should be reserved on session creation.
+    pub speculative: bool,
 }
 
 impl Default for StagedHybridConfig {
@@ -75,6 +79,7 @@ impl Default for StagedHybridConfig {
             verbose: false,
             prefill_label: "vulkan",
             decode_label: "hexagon",
+            speculative: true,
         }
     }
 }
@@ -87,6 +92,7 @@ impl StagedHybridConfig {
             verbose: base.verbose,
             prefill_label: base.prefill_label,
             decode_label: base.decode_label,
+            speculative: true,
         }
     }
 }
@@ -172,6 +178,15 @@ pub trait StagedHybridFactory: Send + Sync + 'static {
         max_ctx: usize,
         num_threads: usize,
     ) -> Result<Self::PrefillSession, String>;
+    fn create_prefill_session_with_speculative(
+        &self,
+        model: Arc<Self::PrefillModel>,
+        max_ctx: usize,
+        num_threads: usize,
+        _speculative: bool,
+    ) -> Result<Self::PrefillSession, String> {
+        self.create_prefill_session(model, max_ctx, num_threads)
+    }
 
     fn load_decode_model(&self, max_ctx: usize) -> Result<Arc<Self::DecodeModel>, String>;
     fn create_decode_session(
@@ -180,6 +195,15 @@ pub trait StagedHybridFactory: Send + Sync + 'static {
         max_ctx: usize,
         num_threads: usize,
     ) -> Result<Self::DecodeSession, String>;
+    fn create_decode_session_with_speculative(
+        &self,
+        model: Arc<Self::DecodeModel>,
+        max_ctx: usize,
+        num_threads: usize,
+        _speculative: bool,
+    ) -> Result<Self::DecodeSession, String> {
+        self.create_decode_session(model, max_ctx, num_threads)
+    }
 
     fn decode_vtcm_bytes(_model: &Self::DecodeModel) -> u64 {
         0
@@ -190,13 +214,15 @@ pub trait StagedHybridFactory: Send + Sync + 'static {
 pub struct Qwen4MoeStagedFactory {
     weights: WeightSource,
     dsp_lib_dir: String,
+    vk_cache_path: Option<PathBuf>,
 }
 
 impl Qwen4MoeStagedFactory {
-    pub fn new(weights: WeightSource, dsp_lib_dir: String) -> Self {
+    pub fn new(weights: WeightSource, dsp_lib_dir: String, vk_cache_path: Option<PathBuf>) -> Self {
         Self {
             weights,
             dsp_lib_dir,
+            vk_cache_path,
         }
     }
 }
@@ -208,7 +234,9 @@ impl StagedHybridFactory for Qwen4MoeStagedFactory {
     type DecodeSession = Qwen4MoeHexagonSession;
 
     fn load_prefill_model(&self, max_ctx: usize) -> Result<Arc<Self::PrefillModel>, String> {
-        Qwen4MoeVulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+        with_vk_cache_path(self.vk_cache_path.as_deref(), || {
+            Qwen4MoeVulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+        })
     }
 
     fn create_prefill_session(
@@ -218,6 +246,16 @@ impl StagedHybridFactory for Qwen4MoeStagedFactory {
         num_threads: usize,
     ) -> Result<Self::PrefillSession, String> {
         Qwen4MoeVulkanSession::new(model, max_ctx, num_threads)
+    }
+
+    fn create_prefill_session_with_speculative(
+        &self,
+        model: Arc<Self::PrefillModel>,
+        max_ctx: usize,
+        num_threads: usize,
+        speculative: bool,
+    ) -> Result<Self::PrefillSession, String> {
+        Qwen4MoeVulkanSession::new_with_speculative(model, max_ctx, num_threads, speculative)
     }
 
     fn load_decode_model(&self, max_ctx: usize) -> Result<Arc<Self::DecodeModel>, String> {
@@ -231,6 +269,16 @@ impl StagedHybridFactory for Qwen4MoeStagedFactory {
         num_threads: usize,
     ) -> Result<Self::DecodeSession, String> {
         Qwen4MoeHexagonSession::new(model, max_ctx, num_threads)
+    }
+
+    fn create_decode_session_with_speculative(
+        &self,
+        model: Arc<Self::DecodeModel>,
+        max_ctx: usize,
+        num_threads: usize,
+        speculative: bool,
+    ) -> Result<Self::DecodeSession, String> {
+        Qwen4MoeHexagonSession::new_with_speculative(model, max_ctx, num_threads, speculative)
     }
 
     fn decode_vtcm_bytes(model: &Self::DecodeModel) -> u64 {
@@ -291,10 +339,19 @@ impl Qwen4MoeHybridModel {
         dsp_lib_dir: String,
         max_ctx: usize,
     ) -> Result<Self, String> {
+        Self::load_qwen4_moe_with_vk_cache(weights, dsp_lib_dir, max_ctx, None)
+    }
+
+    pub fn load_qwen4_moe_with_vk_cache(
+        weights: WeightSource,
+        dsp_lib_dir: String,
+        max_ctx: usize,
+        vk_cache_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let cfg = weights.load_qwen4_moe_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let eos_token_ids = cfg.eos_token_ids;
-        let factory = Qwen4MoeStagedFactory::new(weights, dsp_lib_dir);
+        let factory = Qwen4MoeStagedFactory::new(weights, dsp_lib_dir, vk_cache_path);
         Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
     }
 }
@@ -304,13 +361,15 @@ impl Qwen4MoeHybridModel {
 pub struct Qwen35StagedFactory {
     weights: WeightSource,
     dsp_lib_dir: String,
+    vk_cache_path: Option<PathBuf>,
 }
 
 impl Qwen35StagedFactory {
-    pub fn new(weights: WeightSource, dsp_lib_dir: String) -> Self {
+    pub fn new(weights: WeightSource, dsp_lib_dir: String, vk_cache_path: Option<PathBuf>) -> Self {
         Self {
             weights,
             dsp_lib_dir,
+            vk_cache_path,
         }
     }
 }
@@ -322,7 +381,9 @@ impl StagedHybridFactory for Qwen35StagedFactory {
     type DecodeSession = Qwen35HexagonSession;
 
     fn load_prefill_model(&self, max_ctx: usize) -> Result<Arc<Self::PrefillModel>, String> {
-        Qwen35VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+        with_vk_cache_path(self.vk_cache_path.as_deref(), || {
+            Qwen35VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+        })
     }
 
     fn create_prefill_session(
@@ -361,10 +422,19 @@ impl Qwen35StagedHybridModel {
         dsp_lib_dir: String,
         max_ctx: usize,
     ) -> Result<Self, String> {
+        Self::load_qwen35_with_vk_cache(weights, dsp_lib_dir, max_ctx, None)
+    }
+
+    pub fn load_qwen35_with_vk_cache(
+        weights: WeightSource,
+        dsp_lib_dir: String,
+        max_ctx: usize,
+        vk_cache_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let cfg = weights.load_qwen35_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let eos_token_ids = cfg.eos_token_ids;
-        let factory = Qwen35StagedFactory::new(weights, dsp_lib_dir);
+        let factory = Qwen35StagedFactory::new(weights, dsp_lib_dir, vk_cache_path);
         Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
     }
 }
@@ -374,13 +444,15 @@ impl Qwen35StagedHybridModel {
 pub struct Gemma4StagedFactory {
     weights: WeightSource,
     dsp_lib_dir: String,
+    vk_cache_path: Option<PathBuf>,
 }
 
 impl Gemma4StagedFactory {
-    pub fn new(weights: WeightSource, dsp_lib_dir: String) -> Self {
+    pub fn new(weights: WeightSource, dsp_lib_dir: String, vk_cache_path: Option<PathBuf>) -> Self {
         Self {
             weights,
             dsp_lib_dir,
+            vk_cache_path,
         }
     }
 }
@@ -392,7 +464,9 @@ impl StagedHybridFactory for Gemma4StagedFactory {
     type DecodeSession = Gemma4HexagonSession;
 
     fn load_prefill_model(&self, max_ctx: usize) -> Result<Arc<Self::PrefillModel>, String> {
-        Gemma4VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+        with_vk_cache_path(self.vk_cache_path.as_deref(), || {
+            Gemma4VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+        })
     }
 
     fn create_prefill_session(
@@ -431,10 +505,19 @@ impl Gemma4StagedHybridModel {
         dsp_lib_dir: String,
         max_ctx: usize,
     ) -> Result<Self, String> {
+        Self::load_gemma4_with_vk_cache(weights, dsp_lib_dir, max_ctx, None)
+    }
+
+    pub fn load_gemma4_with_vk_cache(
+        weights: WeightSource,
+        dsp_lib_dir: String,
+        max_ctx: usize,
+        vk_cache_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let cfg = weights.load_gemma4_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let eos_token_ids = cfg.eos_token_ids;
-        let factory = Gemma4StagedFactory::new(weights, dsp_lib_dir);
+        let factory = Gemma4StagedFactory::new(weights, dsp_lib_dir, vk_cache_path);
         Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
     }
 }
@@ -482,7 +565,12 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             let t_init = Instant::now();
             let ds = model
                 .factory
-                .create_decode_session(Arc::clone(&dm), effective_ctx, num_threads)
+                .create_decode_session_with_speculative(
+                    Arc::clone(&dm),
+                    effective_ctx,
+                    num_threads,
+                    config.speculative,
+                )
                 .map_err(|e| format!("hybrid moe {} session failed: {e}", config.decode_label))?;
             let init_ms = t_init.elapsed().as_secs_f64() * 1e3;
             let vtcm = F::decode_vtcm_bytes(&dm);
@@ -638,10 +726,11 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         };
         drop(guard);
 
-        let ds = match self.model.factory.create_decode_session(
+        let ds = match self.model.factory.create_decode_session_with_speculative(
             Arc::clone(&dm),
             self.max_ctx,
             self.num_threads,
+            self.config.speculative,
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -745,10 +834,11 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             let dm = Arc::clone(existing);
             drop(guard);
             let t_init = Instant::now();
-            let mut ds = match self.model.factory.create_decode_session(
+            let mut ds = match self.model.factory.create_decode_session_with_speculative(
                 Arc::clone(&dm),
                 self.max_ctx,
                 self.num_threads,
+                self.config.speculative,
             ) {
                 Ok(s) => s,
                 Err(e) => {
@@ -796,10 +886,11 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
                 return Err(msg);
             }
         };
-        let mut ps = match self.model.factory.create_prefill_session(
+        let mut ps = match self.model.factory.create_prefill_session_with_speculative(
             Arc::clone(&pm),
             self.max_ctx,
             self.num_threads,
+            self.config.speculative,
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -910,10 +1001,11 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
                 return Err(msg);
             }
         };
-        let mut ds = match self.model.factory.create_decode_session(
+        let mut ds = match self.model.factory.create_decode_session_with_speculative(
             Arc::clone(&dm),
             self.max_ctx,
             self.num_threads,
+            self.config.speculative,
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -1537,6 +1629,7 @@ mod tests {
             verbose: true,
             prefill_label: "mock_vk",
             decode_label: "mock_hex",
+            speculative: true,
         };
         let mut sess = StagedHybridSession::new(Arc::clone(&model), 256, 0, cfg).unwrap();
 

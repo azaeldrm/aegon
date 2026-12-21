@@ -295,6 +295,16 @@ int main(int argc, char **argv) {
             fflush(stdout);
             continue;
         }
+        if (op == 11u) {
+            // READ_KV_BUF: u64 nbytes -> i32 rc, u8 data[nbytes]
+            uint64_t nbytes = 0u;
+            if (!read_exact(&nbytes, 8u) || nbytes > kv_sz) return 16;
+            int32_t rc = 0;
+            fwrite(&rc, 4u, 1u, stdout);
+            if (nbytes > 0u) fwrite(kv_buf, 1u, (size_t)nbytes, stdout);
+            fflush(stdout);
+            continue;
+        }
         dspark_desc_t desc;
         uint32_t n1 = 0u, n2 = 0u;
         if (!read_exact(&desc, sizeof(desc)) || !read_exact(&n1, 4u) || !read_exact(&n2, 4u)) {
@@ -728,6 +738,49 @@ impl EmuDSpark {
         self.stdin.flush().unwrap();
         let mut z = [0u8; 4];
         self.stdout.read_exact(&mut z).unwrap();
+    }
+
+    fn read_kv_bytes(&mut self) -> Vec<u8> {
+        let n = self.kv_layout.kv_only_bytes;
+        self.stdin.write_all(&11u32.to_le_bytes()).unwrap();
+        self.stdin.write_all(&(n as u64).to_le_bytes()).unwrap();
+        self.stdin.flush().unwrap();
+        let mut rcb = [0u8; 4];
+        self.stdout.read_exact(&mut rcb).unwrap();
+        assert_eq!(i32::from_le_bytes(rcb), 0);
+        let mut out = vec![0u8; n];
+        self.stdout.read_exact(&mut out).unwrap();
+        out
+    }
+
+    /// Extract the live window `[start_pos, ctx_len)` in chronological order across all layers,
+    /// KV heads, and K/V halves, using `slot = pos % kv_slot_cap`.
+    fn read_live_kv_window(&mut self) -> Vec<u8> {
+        let raw = self.read_kv_bytes();
+        let kv_win = self.kv_layout.kv_window;
+        let kv_cap = self.kv_layout.kv_slot_cap;
+        let layer_stride = self.kv_layout.kv_layer_stride as usize;
+        let v_off = self.kv_layout.kv_v_off as usize;
+        let n_kv = self.cfg.num_key_value_heads;
+        let hd = self.cfg.head_dim;
+        let slot_bytes = hd * 2;
+        let n_ctx = self.ctx_len.min(kv_win);
+        let start_pos = self.ctx_len - n_ctx;
+        let mut out = Vec::with_capacity(self.cfg.num_hidden_layers * 2 * n_kv * n_ctx * slot_bytes);
+        for l in 0..self.cfg.num_hidden_layers {
+            let l_base = l * layer_stride;
+            for half_off in [l_base, l_base + v_off] {
+                for h in 0..n_kv {
+                    let h_base = half_off + h * kv_cap * slot_bytes;
+                    for p in start_pos..self.ctx_len {
+                        let slot = p % kv_cap;
+                        let s_off = h_base + slot * slot_bytes;
+                        out.extend_from_slice(&raw[s_off..s_off + slot_bytes]);
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
@@ -1295,6 +1348,244 @@ fn hvx_host_dspark_synthetic_wrap_rollback_reset_device_va_and_layouts() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn hvx_host_dspark_sliding_kv_ring_rollback_past_window_and_wrap() {
+    // Tests both power-of-two and non-power-of-two ring capacities and both head_dim=64/128:
+    //  - (kv_window=16, block_size=5, hd=64)  -> kv_slot_cap = 32 (power-of-two)
+    //  - (kv_window=24, block_size=5, hd=128) -> kv_slot_cap = 48 (non-power-of-two, like 528/544)
+    for (case_idx, &(kv_window, block_size, hd)) in [(16usize, 5usize, 64usize), (24, 5, 128)]
+        .iter()
+        .enumerate()
+    {
+        let hs = 256usize;
+        let inter = 512usize;
+        let nh = 4usize;
+        let n_kv = 2usize;
+        let num_layers = 2usize;
+        let tap_layers = [0usize, 1, 2];
+        let aux_dim = tap_layers.len() * hs;
+        let vocab = 512usize;
+        let rank = 256usize;
+        let mask_id = 3u32;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "aegon_dspark_kvring_rb_{}_{case_idx}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let cfg_json = format!(
+            r#"{{
+  "architectures": ["DSparkDraftModel"],
+  "hidden_size": {hs},
+  "intermediate_size": {inter},
+  "num_hidden_layers": {num_layers},
+  "num_attention_heads": {nh},
+  "num_key_value_heads": {n_kv},
+  "head_dim": {hd},
+  "vocab_size": {vocab},
+  "rms_norm_eps": 1e-6,
+  "rope_theta": 10000.0,
+  "rope_is_neox_style": true,
+  "block_size": {block_size},
+  "markov_rank": {rank},
+  "enable_confidence_head": true,
+  "markov_head_type": "vanilla",
+  "dflash_config": {{
+    "mask_token_id": {mask_id},
+    "num_target_layers": 4,
+    "target_layer_ids": [0, 1, 2]
+  }}
+}}"#
+        );
+        std::fs::write(tmp_dir.join("config.json"), cfg_json).unwrap();
+
+        let mut rng = Rng(0xC308_D59A_1000_0001u64 + case_idx as u64);
+        let mut make_vec = |n: usize, lo: f32, scale: f32| -> Vec<f32> {
+            (0..n).map(|_| lo + rng.f32(scale)).collect()
+        };
+
+        let mut tensors = BTreeMap::<String, (Vec<usize>, Vec<f32>)>::new();
+        tensors.insert("fc.weight".into(), (vec![hs, aux_dim], make_vec(hs * aux_dim, 0.0, 0.08)));
+        tensors.insert("hidden_norm.weight".into(), (vec![hs], make_vec(hs, 1.0, 0.1)));
+        tensors.insert("norm.weight".into(), (vec![hs], make_vec(hs, 1.0, 0.1)));
+        tensors.insert("markov_head.markov_w1.weight".into(), (vec![vocab, rank], make_vec(vocab * rank, 0.0, 0.15)));
+        tensors.insert("markov_head.markov_w2.weight".into(), (vec![vocab, rank], make_vec(vocab * rank, 0.0, 0.15)));
+        tensors.insert("confidence_head.proj.weight".into(), (vec![1, hs + rank], make_vec(hs + rank, 0.0, 0.1)));
+        tensors.insert("confidence_head.proj.bias".into(), (vec![1], vec![0.15]));
+        for l in 0..num_layers {
+            let p = format!("layers.{l}");
+            tensors.insert(format!("{p}.input_layernorm.weight"), (vec![hs], make_vec(hs, 1.0, 0.1)));
+            tensors.insert(format!("{p}.post_attention_layernorm.weight"), (vec![hs], make_vec(hs, 1.0, 0.1)));
+            tensors.insert(format!("{p}.self_attn.q_norm.weight"), (vec![hd], make_vec(hd, 1.0, 0.1)));
+            tensors.insert(format!("{p}.self_attn.k_norm.weight"), (vec![hd], make_vec(hd, 1.0, 0.1)));
+            tensors.insert(format!("{p}.self_attn.q_proj.weight"), (vec![nh * hd, hs], make_vec(nh * hd * hs, 0.0, 0.08)));
+            tensors.insert(format!("{p}.self_attn.k_proj.weight"), (vec![n_kv * hd, hs], make_vec(n_kv * hd * hs, 0.0, 0.08)));
+            tensors.insert(format!("{p}.self_attn.v_proj.weight"), (vec![n_kv * hd, hs], make_vec(n_kv * hd * hs, 0.0, 0.08)));
+            tensors.insert(format!("{p}.self_attn.o_proj.weight"), (vec![hs, nh * hd], make_vec(hs * nh * hd, 0.0, 0.08)));
+            tensors.insert(format!("{p}.mlp.gate_proj.weight"), (vec![inter, hs], make_vec(inter * hs, 0.0, 0.08)));
+            tensors.insert(format!("{p}.mlp.up_proj.weight"), (vec![inter, hs], make_vec(inter * hs, 0.0, 0.08)));
+            tensors.insert(format!("{p}.mlp.down_proj.weight"), (vec![hs, inter], make_vec(hs * inter, 0.0, 0.08)));
+        }
+        write_safetensors_f32(&tmp_dir.join("model.safetensors"), &tensors);
+
+        let embed_f32 = make_vec(vocab * hs, 0.0, 0.2);
+        let lm_f32 = make_vec(vocab * hs, 0.0, 0.2);
+        let mut lm_striped = quantize_matrix_q4_soa(vocab, hs, &lm_f32);
+        stripe_q4_g32_in_place(&mut lm_striped, vocab, hs);
+        let lm_sc_off = q4_g32_scales_offset(vocab, hs) as u32;
+
+        let loader = DSparkLoader::open(&tmp_dir).unwrap();
+        let cfg = loader.cfg().clone();
+        let mask_embed = &embed_f32[mask_id as usize * hs..(mask_id as usize + 1) * hs];
+        let slab_layout = DSparkSlabLayout::compute(&cfg).unwrap();
+        let kv_layout = DSparkKvLayout::compute(&cfg, kv_window).unwrap();
+        let cap = kv_layout.kv_slot_cap;
+        let mut weight_slab = vec![0u8; slab_layout.total_bytes];
+        let conf_bias =
+            pack_dspark_weight_slab_into(&loader, mask_embed, &slab_layout, false, 2, &mut weight_slab)
+                .unwrap();
+
+        let max_len = 2 * cap + 32;
+        let aux_real = make_vec(max_len * aux_dim, 0.0, 0.6);
+        let aux_poison = make_vec(block_size * aux_dim, 2.5, 0.9);
+        let aux_cont = make_vec(8 * aux_dim, -0.4, 0.5);
+        let anchor_tok = 19u32;
+        let anchor_embed = &embed_f32[anchor_tok as usize * hs..(anchor_tok as usize + 1) * hs];
+
+        let mut emu_test = EmuDSpark::spawn(
+            "kvring_test",
+            cfg.clone(),
+            slab_layout,
+            kv_layout,
+            conf_bias,
+            &weight_slab,
+            &lm_striped,
+            lm_sc_off,
+            DSPARK_LM_HEAD_STRIPED,
+            max_len * aux_dim * 4,
+        );
+        let mut emu_ref = EmuDSpark::spawn(
+            "kvring_ref",
+            cfg.clone(),
+            slab_layout,
+            kv_layout,
+            conf_bias,
+            &weight_slab,
+            &lm_striped,
+            lm_sc_off,
+            DSPARK_LM_HEAD_STRIPED,
+            max_len * aux_dim * 4,
+        );
+
+        // Helper: drive both emulators to `base_pos`, then on `emu_test` ingest `block_size`
+        // speculative tokens (first `accept_k` real, rest poison), run `draft()` at the
+        // speculative tip `base_pos + block_size`, roll back to `base_pos + accept_k`,
+        // verify live KV + draft output match fresh `emu_ref` bit-identically, then continue
+        // with 3 more tokens and verify again.
+        let mut check_scenario = |label: &str, base_pos: usize, accept_k: usize| {
+            let kept_pos = base_pos + accept_k;
+            let reject_k = block_size - accept_k;
+
+            emu_test.reset();
+            emu_test.ingest(0, base_pos, &aux_real[..base_pos * aux_dim], false);
+            if accept_k > 0 {
+                emu_test.ingest(
+                    base_pos,
+                    accept_k,
+                    &aux_real[base_pos * aux_dim..kept_pos * aux_dim],
+                    false,
+                );
+            }
+            if reject_k > 0 {
+                emu_test.ingest(kept_pos, reject_k, &aux_poison[..reject_k * aux_dim], true);
+            }
+            // Also run draft() at the speculative tip so ephemeral block slots are written too!
+            let _ = emu_test.draft(anchor_tok, anchor_embed, block_size);
+            emu_test.rollback(kept_pos);
+
+            // Fresh reference that never ingested/drafted the rejected tokens
+            emu_ref.reset();
+            emu_ref.ingest(0, kept_pos, &aux_real[..kept_pos * aux_dim], false);
+
+            let kv_test = emu_test.read_live_kv_window();
+            let kv_ref = emu_ref.read_live_kv_window();
+            assert_eq!(
+                kv_test, kv_ref,
+                "[{label} case={case_idx} win={kv_window} cap={cap}] live KV window diverged after rollback to {kept_pos}"
+            );
+
+            let (t_toks, t_logits, t_probs) = emu_test.draft(anchor_tok, anchor_embed, block_size);
+            let (r_toks, r_logits, r_probs) = emu_ref.draft(anchor_tok, anchor_embed, block_size);
+            assert_eq!(
+                t_toks, r_toks,
+                "[{label} case={case_idx}] draft tokens diverged after rollback to {kept_pos}"
+            );
+            for i in 0..block_size {
+                assert_eq!(
+                    t_logits[i].to_bits(),
+                    r_logits[i].to_bits(),
+                    "[{label} case={case_idx}] conf_logit[{i}] diverged after rollback: {} vs {}",
+                    t_logits[i],
+                    r_logits[i]
+                );
+                assert_eq!(
+                    t_probs[i].to_bits(),
+                    r_probs[i].to_bits(),
+                    "[{label} case={case_idx}] conf_prob[{i}] diverged after rollback: {} vs {}",
+                    t_probs[i],
+                    r_probs[i]
+                );
+            }
+
+            // Continue with 3 real continuation tokens and verify bit-identical outputs again
+            emu_test.ingest(kept_pos, 3, &aux_cont[..3 * aux_dim], false);
+            emu_ref.ingest(kept_pos, 3, &aux_cont[..3 * aux_dim], false);
+            let (t2_toks, t2_logits, _) = emu_test.draft(anchor_tok, anchor_embed, block_size);
+            let (r2_toks, r2_logits, _) = emu_ref.draft(anchor_tok, anchor_embed, block_size);
+            assert_eq!(
+                t2_toks, r2_toks,
+                "[{label} case={case_idx}] continuation tokens diverged after rollback"
+            );
+            for i in 0..block_size {
+                assert_eq!(
+                    t2_logits[i].to_bits(),
+                    r2_logits[i].to_bits(),
+                    "[{label} case={case_idx}] continuation conf_logit[{i}] diverged"
+                );
+            }
+        };
+
+        // 1. Crossing kv_window from just below kv_window (full rejection)
+        check_scenario("cross_window_full_reject", kv_window - 2, 0);
+        // 2. Past kv_window: full rejection and partial rejection
+        check_scenario("past_window_full_reject", kv_window + 5, 0);
+        check_scenario("past_window_partial_reject", kv_window + 5, 2);
+        // 3. Exact wrap-around crossing a multiple of kv_slot_cap during the draft!
+        check_scenario("wrap_cap_full_reject", cap - 2, 0);
+        check_scenario("wrap_cap_partial_land_exact_cap", cap - 2, 2);
+        check_scenario("wrap_cap_partial_past_cap", cap - 2, 3);
+        // 4. Crossing a second multiple (2 * kv_slot_cap)
+        check_scenario("wrap_2x_cap_full_reject", 2 * cap - 3, 0);
+        check_scenario("wrap_2x_cap_partial_reject", 2 * cap - 3, 2);
+
+        // 5. Verify DSP op_dspark rejects an undersized kv_slot_cap (missing guard slots) with -2
+        let mut bad_desc = emu_test.base_desc(DSPARK_SUBOP_INGEST);
+        bad_desc.n_tokens = 1;
+        bad_desc.kv_slot_cap = (kv_window + block_size) as u32;
+        let rope_one = vec![0u8; 128 * 4];
+        let aux_one = vec![0u8; aux_dim * 4];
+        let (bad_rc, _) = emu_test.send_op(1u32, &bad_desc, &aux_one, &rope_one);
+        assert_eq!(
+            bad_rc, -2,
+            "DSP op_dspark must reject kv_slot_cap < kv_window + 2 * block_size"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
 }
 
 #[test]

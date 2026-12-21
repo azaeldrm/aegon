@@ -1,6 +1,10 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::time::Instant;
+
+static PROBE_DSP_DIR: OnceLock<Option<String>> = OnceLock::new();
+const DSP_SEARCH_SUFFIX: &str = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
 
 const RTLD_NOW: c_int = 2;
 
@@ -216,15 +220,39 @@ pub fn run_fastrpc_probe(dsp_dir: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "=== AEGON HEXAGON CDSP PROBE ===");
 
-    // Set both ADSP_LIBRARY_PATH and DSP_LIBRARY_PATH so cdsprpcd finds our unsigned DSP .so
-    if !dsp_dir.is_empty() {
-        let val = format!("{dsp_dir};/vendor/dsp/cdsp;/system/lib/rfsa/adsp");
-        for key in ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"] {
-            let k = CString::new(key).unwrap();
-            let v = CString::new(val.clone()).unwrap();
-            unsafe { setenv(k.as_ptr(), v.as_ptr(), 1) };
+    // Set ADSP_LIBRARY_PATH and DSP_LIBRARY_PATH at most once per process before dlopen(libcdsprpc.so)
+    // so cdsprpcd finds our unsigned DSP .so without risking concurrent setenv/getenv UB.
+    let requested = if dsp_dir.is_empty() {
+        None
+    } else {
+        Some(dsp_dir.to_owned())
+    };
+    let mut initialized_now = false;
+    let stored = PROBE_DSP_DIR.get_or_init(|| {
+        initialized_now = true;
+        if let Some(ref dir) = requested {
+            let val = format!("{dir}{DSP_SEARCH_SUFFIX}");
+            if let Ok(v) = CString::new(val) {
+                for key in ["ADSP_LIBRARY_PATH", "DSP_LIBRARY_PATH"] {
+                    let k = CString::new(key).unwrap();
+                    unsafe { setenv(k.as_ptr(), v.as_ptr(), 1) };
+                }
+            }
         }
-        let _ = writeln!(out, "ADSP_LIBRARY_PATH={val}");
+        requested.clone()
+    });
+    if initialized_now {
+        if let Some(ref dir) = requested {
+            let _ = writeln!(out, "ADSP_LIBRARY_PATH={dir}{DSP_SEARCH_SUFFIX}");
+        }
+    } else if let Some(ref req) = requested {
+        if stored.as_deref() != Some(req.as_str()) {
+            let _ = writeln!(
+                out,
+                "WARN: ignoring dsp_dir '{req}'; ADSP_LIBRARY_PATH was already initialized once as {:?}",
+                stored.as_deref().unwrap_or("<unset>")
+            );
+        }
     }
 
     let (rpc, lib_path) = match Cdsprpc::load() {

@@ -1,5 +1,6 @@
 //! Prompts with images: splitting at markers, running the vision encoder and prefilling the result.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -9,7 +10,7 @@ use aegon_core::vision_image::{RgbImage, preprocess};
 use aegon_core::vision_model::{VisionArch, VisionWeights};
 use aegon_cpu::vision::VisionEncoder;
 use aegon_vulkan::VulkanVisionEncoder;
-use aegon_vulkan::vk::VkContext;
+use aegon_vulkan::vk::{VkContext, with_vk_cache_path};
 
 use crate::AegonBackend;
 
@@ -31,6 +32,7 @@ pub(crate) struct VisionRuntime {
     weights: VisionWeights,
     device: VisionDevice,
     num_threads: usize,
+    vk_cache_path: Option<PathBuf>,
     encoder: Mutex<Option<Encoder>>,
 }
 
@@ -59,8 +61,19 @@ fn encoder_threads(requested: usize) -> usize {
 }
 
 impl VisionRuntime {
-    pub(crate) fn new(weights: VisionWeights, device: VisionDevice, num_threads: usize) -> Self {
-        Self { weights, device, num_threads: encoder_threads(num_threads), encoder: Mutex::new(None) }
+    pub(crate) fn new(
+        weights: VisionWeights,
+        device: VisionDevice,
+        num_threads: usize,
+        vk_cache_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            weights,
+            device,
+            num_threads: encoder_threads(num_threads),
+            vk_cache_path,
+            encoder: Mutex::new(None),
+        }
     }
 
     fn load_cpu(&self) -> Result<Encoder, String> {
@@ -69,7 +82,10 @@ impl VisionRuntime {
 
     fn load_encoder(&self) -> Result<Encoder, String> {
         if let VisionDevice::Vulkan(ctx) = &self.device {
-            match VulkanVisionEncoder::load(&self.weights, ctx.clone()) {
+            let res = with_vk_cache_path(self.vk_cache_path.as_deref(), || {
+                VulkanVisionEncoder::load(&self.weights, ctx.clone())
+            });
+            match res {
                 Ok(e) => return Ok(Encoder::Vulkan(e)),
                 Err(e) => eprintln!("[aegon] vision encoder can't use the GPU, using the CPU: {e}"),
             }
@@ -332,7 +348,7 @@ mod tests {
 
         let ws = WeightSource::open(&path).unwrap();
         let vw = VisionWeights::from_model(&ws).unwrap().expect("vision weights");
-        let mut rt = VisionRuntime::new(vw, VisionDevice::Cpu, 1);
+        let mut rt = VisionRuntime::new(vw, VisionDevice::Cpu, 1, None);
 
         let rgb = vec![128u8; 8 * 8 * 3];
         let img = RgbImage::new(&rgb, 8, 8, 0).unwrap();

@@ -29,6 +29,7 @@ import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.PackProfile
+import dev.aegon.chat.models.DownloadSource
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelUrlValidator
@@ -117,20 +118,26 @@ class InteractionTest {
   }
 
   @Test
-  fun linkDialogRejectsGgufWithPackOnPcMessageAndAcceptsAegon() {
+  fun linkDialogRejectsDisallowedSourcesAndGgufAndAcceptsAegonInfer() {
     var submitted: DownloadSpec? = null
     harness.interact({ LinkDialogCard(onGet = { submitted = it }, onDismiss = {}) }) {
       val field = rule.onNodeWithContentDescription("Link to a model file")
-      field.performTextInput("https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf")
+      field.performTextInput("https://example.org/models/custom-q4.aegon")
+      rule.onNodeWithText(DownloadSource.DISALLOWED_SOURCE_MESSAGE).assertIsDisplayed()
+      rule.onNodeWithText("Get").assertIsNotEnabled()
+
+      field.performTextClearance()
+      field.performTextInput("https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-Q4_K_M.gguf")
       rule.onNodeWithText(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE).assertIsDisplayed()
       rule.onNodeWithText("Get").assertIsNotEnabled()
 
       field.performTextClearance()
-      field.performTextInput("https://example.org/models/custom-q4.aegon")
+      val allowedUrl = "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon"
+      field.performTextInput(allowedUrl)
       rule.onNodeWithText("Get").assertIsEnabled().performClick()
       rule.runOnIdle {
         assertEquals("custom-q4.aegon", submitted?.fileName)
-        assertEquals("https://example.org/models/custom-q4.aegon", submitted?.url)
+        assertEquals(allowedUrl, submitted?.url)
       }
     }
   }
