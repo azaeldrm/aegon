@@ -7,6 +7,9 @@ enum class ChatTemplateFamily {
   GEMMA4,
   QWEN35,
   QWEN4,
+  LFM3,
+  MINICPM5,
+  GRANITE4,
   CHATML,
 }
 
@@ -17,8 +20,8 @@ data class FormatChatOptions(
 )
 
 /**
- * Chat prompt templates for Aegon-supported GGUF and `.aegon` models
- * (Gemma 4, Qwen3.5, Qwen4 MoE, ChatML).
+ * Chat prompt templates for Aegon-supported `.aegon` models
+ * (Gemma 4, Qwen3.5, Qwen4 MoE, LFM3, MiniCPM5, Granite 4.2, ChatML).
  *
  * Ports `bindings/expo-aegon/src/chatTemplate.ts` exactly.
  */
@@ -44,7 +47,7 @@ object ChatTemplate {
   }
 
   /**
-   * Infer the chat template family from a GGUF / `.aegon` model filename or path.
+   * Infer the chat template family from an `.aegon` model filename or path.
    * Always returns a concrete family (never [ChatTemplateFamily.AUTO]).
    */
   fun detect(modelPath: String?): ChatTemplateFamily {
@@ -58,8 +61,30 @@ object ChatTemplate {
     if (lower.contains("qwen3.5") || lower.contains("qwen3_5") || lower.contains("qwen")) {
       return ChatTemplateFamily.QWEN35
     }
+    if (lower.contains("lfm3") || lower.contains("lfm-3") || lower.contains("lfm_3")) {
+      return ChatTemplateFamily.LFM3
+    }
+    if (lower.contains("minicpm5") || lower.contains("minicpm-5") || lower.contains("minicpm_5") || lower.contains("minicpm")) {
+      return ChatTemplateFamily.MINICPM5
+    }
+    if (lower.contains("granite")) {
+      return ChatTemplateFamily.GRANITE4
+    }
     return ChatTemplateFamily.CHATML
   }
+
+  private fun assistantThinkingSuffix(family: ChatTemplateFamily, enableThinking: Boolean): String =
+    when (family) {
+      ChatTemplateFamily.QWEN35, ChatTemplateFamily.QWEN4 ->
+        if (enableThinking) "" else "<think>\n</think>\n"
+      ChatTemplateFamily.LFM3 ->
+        if (enableThinking) "<think>" else "<think></think>"
+      ChatTemplateFamily.MINICPM5 ->
+        if (enableThinking) "<think>\n" else "<think>\n\n</think>\n\n"
+      ChatTemplateFamily.GRANITE4 ->
+        if (enableThinking) "<think>\n" else "<think></think>"
+      ChatTemplateFamily.GEMMA4, ChatTemplateFamily.CHATML, ChatTemplateFamily.AUTO -> ""
+    }
 
   /**
    * Format a conversation into the raw prompt string expected by the model's tokenizer.
@@ -92,7 +117,7 @@ object ChatTemplate {
       }
     }
 
-    // Qwen3.5, Qwen4 MoE, and generic ChatML
+    // Qwen3.5, Qwen4 MoE, LFM3, MiniCPM5, Granite 4.2, and generic ChatML
     return buildString {
       for (msg in messages) {
         val roleTag = when (msg.role) {
@@ -107,9 +132,7 @@ object ChatTemplate {
         append("<|im_end|>\n")
       }
       append("<|im_start|>assistant\n")
-      if ((family == ChatTemplateFamily.QWEN35 || family == ChatTemplateFamily.QWEN4) && !options.enableThinking) {
-        append("<think>\n</think>\n")
-      }
+      append(assistantThinkingSuffix(family, options.enableThinking))
     }
   }
 
@@ -154,9 +177,7 @@ object ChatTemplate {
       append(body)
       append("<|im_end|>\n")
       append("<|im_start|>assistant\n")
-      if ((family == ChatTemplateFamily.QWEN35 || family == ChatTemplateFamily.QWEN4) && !options.enableThinking) {
-        append("<think>\n</think>\n")
-      }
+      append(assistantThinkingSuffix(family, options.enableThinking))
     }
   }
 }

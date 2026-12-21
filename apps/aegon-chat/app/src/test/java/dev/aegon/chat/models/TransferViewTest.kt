@@ -1,69 +1,44 @@
 package dev.aegon.chat.models
 
 import dev.aegon.chat.ModelManagerUiState
-import dev.aegon.chat.engine.PackProfile
-import dev.aegon.chat.ui.SampleData
-import dev.aegon.chat.engine.PackProgress
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
 
 class TransferViewTest {
   private val preset = ModelCatalog.QWEN_35_2B
-  private val source = File("/m/${preset.fileName}")
 
   private fun download(done: Long, total: Long) = PipelineProgress(
     stage = PipelineStage.DOWNLOADING,
     sourceFileName = preset.fileName,
     spec = preset.toDownloadSpec(),
-    packProfile = PackProfile.Q3_M,
     downloadProgress = DownloadProgress(DownloadPhase.DOWNLOADING, done, total, 0L),
   )
 
-  private fun optimize(fraction: Float) = PipelineProgress(
-    stage = PipelineStage.PACKING,
-    sourceFileName = preset.fileName,
-    packProfile = PackProfile.Q3_M,
-    packProgress = PackProgress(fraction, "native stage text"),
-  )
-
   @Test
-  fun bothStagesShareOneBar() {
-    assertEquals(30, TransferView.ofProgress(download(50, 100), TransferOrigin.DOWNLOAD).percent)
-    assertEquals(60, TransferView.ofProgress(optimize(0f), TransferOrigin.DOWNLOAD).percent)
-    assertEquals(80, TransferView.ofProgress(optimize(0.5f), TransferOrigin.IMPORT).percent)
-    assertEquals(100, TransferView.ofProgress(optimize(1f), TransferOrigin.DOWNLOAD).percent)
-  }
-
-  @Test
-  fun aSingleStageUsesTheWholeBar() {
-    assertEquals(50, TransferView.ofProgress(optimize(0.5f), TransferOrigin.EXISTING).percent)
-    val ready = download(50, 100).copy(sourceFileName = "x-2B-q3_m.aegon", packProfile = null)
-    assertEquals(50, TransferView.ofProgress(ready, TransferOrigin.DOWNLOAD).percent)
+  fun singleStageDownloadAndCopyUseTheWholeBar() {
+    assertEquals(50, TransferView.ofProgress(download(50, 100), TransferOrigin.DOWNLOAD).percent)
+    assertEquals(100, TransferView.ofProgress(download(100, 100), TransferOrigin.DOWNLOAD).percent)
+    assertEquals(40, TransferView.ofCopy("x-2B-q3_m.aegon", 0.4f, 40, 100, 0).percent)
   }
 
   @Test
   fun unknownSizeGivesNoPercentage() {
-    val view = TransferView.ofCopy("a.gguf", fraction = null, bytesCopied = 10, totalBytes = null, bytesPerSec = 0)
+    val view = TransferView.ofCopy("a.aegon", fraction = null, bytesCopied = 10, totalBytes = null, bytesPerSec = 0)
     assertNull(view.percent)
   }
 
   @Test
-  fun nothingShownNamesAFileFormat() {
+  fun nothingShownNamesAFileFormatDuringNormalTransfers() {
     val views = listOf(
       TransferView.ofProgress(download(1, 2), TransferOrigin.DOWNLOAD),
-      TransferView.ofProgress(optimize(0.1f), TransferOrigin.EXISTING),
       TransferView.ofCopy(preset.fileName, 0.1f, 1, 10, 1),
-      TransferView.ofPausedDownload(PendingDownload(preset.url, preset.fileName, 1, 2), PackProfile.Q4),
-      TransferView.ofPausedOptimize(PipelineResult.PausedPack(source, PackProfile.Q3_M, true), TransferOrigin.IMPORT),
+      TransferView.ofPausedDownload(PendingDownload(preset.url, preset.fileName, 1, 2)),
       TransferView.ofFailure(
         preset.fileName,
-        "Packing failed for ${preset.fileName}: bad GGUF",
-        true,
-        PackProfile.Q3_M,
+        "Download failed for ${preset.fileName}: connection reset",
         TransferOrigin.DOWNLOAD,
       ),
     )
@@ -85,18 +60,9 @@ class TransferViewTest {
 
   @Test
   fun theNotificationShowsTheSameProgressAsTheApp() {
-    val view = TransferView.ofProgress(optimize(0.5f), TransferOrigin.DOWNLOAD)
-    assertEquals("qwen3.5-2b · 80 %", view.notificationTitle)
-    assertEquals("Optimizing for device · q3_m", view.notificationText)
-  }
-
-  @Test
-  fun anUnfinishedSourceIsHiddenUnlessItWasAlreadyInstalled() {
-    val paused = PipelineResult.PausedPack(source, PackProfile.Q3_M, true)
-    val imported = ModelManagerUiState(pausedPack = paused, transferOrigin = TransferOrigin.IMPORT)
-    assertEquals(source.name, imported.unfinishedSourceName)
-    assertNull(imported.copy(transferOrigin = TransferOrigin.EXISTING).unfinishedSourceName)
-    assertNull(ModelManagerUiState().unfinishedSourceName)
+    val view = TransferView.ofProgress(download(50_000_000L, 100_000_000L), TransferOrigin.DOWNLOAD)
+    assertEquals("qwen3.5-2b · 50 %", view.notificationTitle)
+    assertEquals("Downloading · 50 / 100 MB", view.notificationText)
   }
 
   @Test
@@ -114,26 +80,15 @@ class TransferViewTest {
   }
 
   @Test
-  fun anInstalledModelIsNeverReplacedByADownload() {
-    val spec = preset.toDownloadSpec()
-    val link = spec.copy(url = "https://example.com/${spec.fileName}")
-    assertEquals(DownloadStart.DOWNLOAD, DownloadStart.of(spec, targetExists = false, unfinishedSourceName = null))
-    assertEquals(DownloadStart.OPTIMIZE_EXISTING, DownloadStart.of(spec, targetExists = true, unfinishedSourceName = null))
-    assertEquals(DownloadStart.NAME_TAKEN, DownloadStart.of(link, targetExists = true, unfinishedSourceName = null))
-    assertEquals(DownloadStart.OPTIMIZE_EXISTING, DownloadStart.of(link, true, unfinishedSourceName = link.fileName))
-  }
-
-  @Test
-  fun aDownloadThatNeedsNoOptimizingIsListedWhenItFinishes() {
-    val model = SampleData.qwen
-    val state = ModelManagerUiState(activeTransfer = optimize(0f).copy(sourceFileName = model.file.name))
-    assertTrue(state.finishedModels(listOf(model)).isEmpty())
-    assertEquals(listOf(model), state.finishedModels(listOf(model), justFinished = model.file.name))
+  fun anInstalledModelIsNeverReplacedByADownloadUnlessAllowed() {
+    assertEquals(DownloadStart.DOWNLOAD, DownloadStart.of(targetExists = false))
+    assertEquals(DownloadStart.NAME_TAKEN, DownloadStart.of(targetExists = true))
+    assertEquals(DownloadStart.DOWNLOAD, DownloadStart.of(targetExists = true, allowReplace = true))
   }
 
   @Test
   fun sourceIsTheOwnerOrTheHost() {
-    assertEquals("unsloth", TransferView.sourceOf(preset.url))
-    assertEquals("example.com", TransferView.sourceOf("https://www.example.com/m/a.gguf"))
+    assertEquals("AegonInfer", TransferView.sourceOf(preset.url))
+    assertEquals("example.com", TransferView.sourceOf("https://www.example.com/m/a.aegon"))
   }
 }

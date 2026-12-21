@@ -1,19 +1,14 @@
 package dev.aegon.chat.models
 
-import dev.aegon.chat.engine.PackProfile
 import java.util.Locale
 
 /** Lower-case technical name shown in the UI, e.g. `gemma-4-e2b` or `qwen4-35b-a3b`. Never an extension. */
 val InstalledModel.shortName: String
   get() = ModelNaming.shortName(familyLabel)
 
-/** True once the model has been optimized for this device. */
-val InstalledModel.isOptimized: Boolean
-  get() = format == ModelFormat.AEGON
-
-/** The optimization profile, or a plain note for an older model that was never optimized. */
+/** The quantization profile tag for an installed model. */
 val InstalledModel.profileLabel: String
-  get() = if (isOptimized) quantTag?.lowercase(Locale.US) ?: "optimized" else "not optimized"
+  get() = quantTag?.lowercase(Locale.US) ?: "default"
 
 val InstalledModel.shortLabel: String
   get() = "$shortName · $profileLabel"
@@ -42,34 +37,25 @@ object ModelNaming {
 }
 
 /**
- * Cleans messages that come from the engine, the downloader or the optimizer before a person reads them:
- * file names become model names, and internal words for formats and packing become plain ones.
+ * Cleans messages that come from the engine or the downloader before a person reads them:
+ * file paths become model names, and internal file-extension wording becomes plain text.
+ * Explicit user-facing validation errors (such as [ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE])
+ * are preserved verbatim.
  */
 object UserText {
-  private val FILE_REGEX = Regex("""[^\s"'()<>]*\.(?:gguf|aegon)\b""", RegexOption.IGNORE_CASE)
-  private val FORMAT_REGEX = Regex("""\b(?:gguf|mmproj)\b""", RegexOption.IGNORE_CASE)
-  private val PACK_REGEX = Regex("""\b(pack)(ing|ed|er|s)?\b""", RegexOption.IGNORE_CASE)
+  private val FILE_REGEX = Regex("""[^\s"'()<>]*\.aegon\b""", RegexOption.IGNORE_CASE)
 
-  fun plain(message: String): String = message
-    .replace(FILE_REGEX) { m -> describeFile(m.value) }
-    .replace(FORMAT_REGEX, "model")
-    .replace(PACK_REGEX) { m ->
-      val word = when (m.groupValues[2].lowercase(Locale.US)) {
-        "ing" -> "optimizing"
-        "ed" -> "optimized"
-        "er" -> "optimizer"
-        "s" -> "optimizes"
-        else -> "optimize"
-      }
-      if (m.value.first().isUpperCase()) word.replaceFirstChar { it.uppercase(Locale.US) } else word
-    }
+  fun plain(message: String): String {
+    if (message == ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE) return message
+    return message.replace(FILE_REGEX) { m -> describeFile(m.value) }
+  }
 
   private fun describeFile(path: String): String {
     val name = path.substringAfterLast('/').substringAfterLast('\\')
     if (name.startsWith('.')) return "model file"
     val parsed = ModelLabelParser.parse(name)
     val short = ModelNaming.shortName(parsed.familyLabel)
-    val profile = PackProfile.fromTag(parsed.quantTag)?.tag
-    return if (profile != null && parsed.format == ModelFormat.AEGON) "$short · $profile" else short
+    val profile = parsed.quantTag?.lowercase(Locale.US)?.takeIf { it.startsWith("q") }
+    return if (profile != null) "$short · $profile" else short
   }
 }

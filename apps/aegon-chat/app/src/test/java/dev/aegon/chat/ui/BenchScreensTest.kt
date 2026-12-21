@@ -400,4 +400,23 @@ class BenchScreensTest {
     val state = SampleData.models.copy(benchModelId = SampleData.gemma.id)
     assertEquals(listOf(true, false), listOf(SampleData.gemma, SampleData.qwen).map { state.isInUse(it.id) })
   }
+
+  @Test
+  fun vulkanOnlyModelDisablesHexagonAndHybridInBench() {
+    val granite8b = SampleData.model(
+      family = "Granite 4.2 8B",
+      fileName = "granite-4.2-8b-q4.aegon",
+      size = 4_948_584_448L,
+      quant = "q4",
+    ).copy(vulkanOnly = true)
+    val state = SampleData.noModels.copy(installed = listOf(granite8b), activeModel = granite8b)
+    var ran: Set<BenchProcessor>? = null
+    harness.interact({ Bench(BenchState(), models = state, actions = actions(onRun = { _, p -> ran = p })) }) {
+      rule.onNodeWithText("HEXAGON").assertIsNotEnabled()
+      rule.onNodeWithText("HYBRID").assertIsNotEnabled()
+      rule.onNodeWithText("VULKAN").assertIsEnabled().assertIsOn()
+      rule.onNodeWithText("Run benchmark").assertIsEnabled().performClick()
+      rule.runOnIdle { assertEquals(setOf(BenchProcessor.VULKAN), ran) }
+    }
+  }
 }

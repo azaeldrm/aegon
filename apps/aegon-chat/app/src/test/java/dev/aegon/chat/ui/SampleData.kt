@@ -7,8 +7,6 @@ import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.Backend
-import dev.aegon.chat.engine.PackProfile
-import dev.aegon.chat.engine.PackProgress
 import dev.aegon.chat.models.DownloadPhase
 import dev.aegon.chat.models.DownloadProgress
 import dev.aegon.chat.models.InstalledModel
@@ -47,9 +45,9 @@ internal object SampleData {
     hasVision = hasVision,
   )
 
-  val gemma = model("Gemma 4 E2B", "gemma-4-E2B-it-q3_m.aegon", 2_270_000_000L, hasVision = true)
-  val qwen = model("Qwen3.5-2B", "Qwen3.5-2B-q3_m.aegon", 910_000_000L, hasVision = false)
-  val oldRaw = model("Qwen3.5-4B", "Qwen3.5-4B-Q4_K_M.gguf", 2_740_937_888L, "Q4_K_M", ModelFormat.GGUF)
+  val gemma = model("Gemma 4 E2B", "gemma-4-E2B-it-q3_m.aegon", 2_774_039_296L, hasVision = true)
+  val qwen = model("Qwen3.5-2B", "Qwen3.5-2B-q3_m.aegon", 1_635_290_368L, hasVision = false)
+  val lfm = model("LFM3-1.7B", "LFM3-1.7B-q4.aegon", 979_953_792L, quant = "q4", hasVision = false)
 
   val question = ChatUiMessage(1, ChatRole.USER, "Explain what the KV cache does, briefly.")
   private const val ANSWER = "The KV cache keeps the keys and values already computed for earlier tokens, so each " +
@@ -115,7 +113,7 @@ internal object SampleData {
 
   val noModels = ModelManagerUiState(hasScanned = true, availableFreeBytes = 98_000_000_000L)
   val models = noModels.copy(
-    installed = listOf(gemma, oldRaw, qwen),
+    installed = listOf(gemma, lfm, qwen),
     activeModel = gemma,
     adbPushPath = "/storage/emulated/0/Android/data/dev.aegon.chat/files/models",
   )
@@ -124,26 +122,22 @@ internal object SampleData {
     stage = stage,
     sourceFileName = ModelCatalog.QWEN_35_2B.fileName,
     spec = ModelCatalog.QWEN_35_2B.toDownloadSpec(),
-    packProfile = PackProfile.Q3_M,
-    downloadProgress = DownloadProgress(DownloadPhase.DOWNLOADING, 832_000_000L, 1_280_835_840L, 42_300_000L)
-      .takeIf { stage != PipelineStage.PACKING },
-    packProgress = PackProgress(0.44f, "Quantizing").takeIf { stage == PipelineStage.PACKING },
+    downloadProgress = DownloadProgress(DownloadPhase.DOWNLOADING, 832_000_000L, 1_756_951_308L, 42_300_000L),
   )
 
   val downloading = noModels.copy(activeTransfer = progress(PipelineStage.DOWNLOADING))
-  val optimizing = noModels.copy(activeTransfer = progress(PipelineStage.PACKING))
   val paused = noModels.copy(
     pendingDownloads = listOf(
-      PendingDownload(ModelCatalog.QWEN_35_2B.url, ModelCatalog.QWEN_35_2B.fileName, 832_000_000L, 1_280_835_840L),
+      PendingDownload(ModelCatalog.QWEN_35_2B.url, ModelCatalog.QWEN_35_2B.fileName, 832_000_000L, 1_756_951_308L),
     ),
   )
-  val optimizeFailed = noModels.copy(
-    transferError = "Not enough free storage to optimize this model (need 1.36 GB, 0.80 GB available).",
-    failedSource = File("/data/models/${ModelCatalog.QWEN_35_2B.fileName}"),
+  val downloadFailed = noModels.copy(
+    transferError = "Not enough free storage to download this model (need 1.76 GB, 0.80 GB available).",
+    failedSpec = ModelCatalog.QWEN_35_2B.toDownloadSpec(),
   )
   val justReady = noModels.copy(installed = listOf(qwen), activeModel = qwen, recentlyInstalledModelId = qwen.id)
 
   val modelsActions = ModelsActions(
-    {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
+    {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {},
   )
 }

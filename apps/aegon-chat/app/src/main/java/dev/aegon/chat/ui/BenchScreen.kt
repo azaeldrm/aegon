@@ -35,6 +35,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -143,7 +144,7 @@ fun BenchScreen(
 
   val use24Hours = DateFormat.is24HourFormat(LocalContext.current)
   val dateOf: (BenchRun) -> String = { BenchText.date(it.startedAtMs, wallMs(), zone, use24Hours) }
-  val available = remember(models.installed) { models.installed.mapNotNull(BenchModel::of) }
+  val available = remember(models.installed) { models.installed.map(BenchModel::of) }
   val shownRun = state.runs.firstOrNull { it.id == runId } ?: state.runs.firstOrNull()
 
   Column(modifier.fillMaxSize()) {
@@ -167,15 +168,20 @@ fun BenchScreen(
         val chosenModel = available.firstOrNull { it.id == modelId }
           ?: available.firstOrNull { it.id == models.activeModel?.id }
           ?: available.firstOrNull()
+        val effectiveProcessors = if (chosenModel != null) {
+          processors.filterTo(linkedSetOf()) { chosenModel.supports(it) }
+        } else {
+          processors
+        }
         NewTest(
           head = head,
           models = available,
           scanned = models.hasScanned,
           selected = chosenModel,
           onSelect = { modelId = it.id },
-          processors = processors,
+          processors = effectiveProcessors,
           onToggle = { p, on -> processors = if (on) processors + p else processors - p },
-          onRun = { chosenModel?.let { run(it, processors) } },
+          onRun = { chosenModel?.let { run(it, effectiveProcessors) } },
           onOpenModels = actions.onOpenModels,
         )
       }
@@ -310,13 +316,20 @@ private fun ColumnScope.NewTest(
       BenchLabel("Run on")
       TwoColumns(BenchProcessor.entries.size) { i ->
         val processor = BenchProcessor.entries[i]
-        ProcessorTile(processor, processor in processors) { onToggle(processor, it) }
+        val supported = selected?.supports(processor) != false
+        ProcessorTile(
+          processor = processor,
+          checked = supported && processor in processors,
+          enabled = supported,
+        ) { onToggle(processor, it) }
       }
     }
     Spacer(Modifier.weight(1f))
     Text(
       if (processors.isEmpty()) {
         "Choose at least one processor."
+      } else if (selected?.vulkanOnly == true) {
+        "This model runs on Vulkan GPU only — Hexagon and Hybrid are disabled because its weights do not fit the NPU."
       } else {
         "Same prompt on each processor. Aegon lets the phone cool in between, so the numbers can be compared."
       },
@@ -345,7 +358,12 @@ private fun ModelRow(model: BenchModel, selected: Boolean, onClick: () -> Unit) 
     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
       Text(model.name, style = AegonType.monoName, color = c.text)
       Text(
-        "${ByteFormat.formatModelSize(model.sizeBytes)} · ${model.profile}",
+        buildString {
+          append(ByteFormat.formatModelSize(model.sizeBytes))
+          append(" · ")
+          append(model.profile)
+          if (model.vulkanOnly) append(" · GPU only")
+        },
         style = AegonType.monoMeta,
         color = c.textMuted,
       )
@@ -379,16 +397,22 @@ internal val BenchProcessor.icon: Int
   }
 
 @Composable
-private fun ProcessorTile(processor: BenchProcessor, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun ProcessorTile(
+  processor: BenchProcessor,
+  checked: Boolean,
+  enabled: Boolean = true,
+  onChange: (Boolean) -> Unit,
+) {
   val c = Aegon.colors
-  val ink = if (checked) c.text else c.textMuted
+  val ink = if (checked && enabled) c.text else c.textMuted
   Row(
     modifier = Modifier
       .fillMaxWidth()
+      .alpha(if (enabled) 1f else 0.45f)
       .clip(CardShape)
-      .background(if (checked) c.surface else Color.Transparent)
+      .background(if (checked && enabled) c.surface else Color.Transparent)
       .border(1.dp, c.line, CardShape)
-      .toggleable(value = checked, role = Role.Checkbox, onValueChange = onChange)
+      .toggleable(value = checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange)
       .heightIn(min = 56.dp)
       .padding(horizontal = 11.dp, vertical = 9.dp),
     horizontalArrangement = Arrangement.spacedBy(9.dp),
@@ -397,17 +421,17 @@ private fun ProcessorTile(processor: BenchProcessor, checked: Boolean, onChange:
     AegonIcon(processor.icon, null, size = 18.dp, tint = ink)
     Column(Modifier.weight(1f)) {
       Text(processor.label, style = AegonType.monoValueStrong, color = ink)
-      Text(processor.hint, style = AegonType.monoTag, color = c.textMuted)
+      Text(if (enabled) processor.hint else "GPU only", style = AegonType.monoTag, color = c.textMuted)
     }
     val shape = RoundedCornerShape(5.dp)
     Box(
       Modifier
         .size(22.dp)
-        .background(if (checked) c.signal else Color.Transparent, shape)
-        .then(if (checked) Modifier else Modifier.border(1.dp, c.textMuted, shape)),
+        .background(if (checked && enabled) c.signal else Color.Transparent, shape)
+        .then(if (checked && enabled) Modifier else Modifier.border(1.dp, c.textMuted, shape)),
       contentAlignment = Alignment.Center,
     ) {
-      if (checked) AegonIcon(R.drawable.ic_check, null, size = 14.dp, tint = c.onSignal)
+      if (checked && enabled) AegonIcon(R.drawable.ic_check, null, size = 14.dp, tint = c.onSignal)
     }
   }
 }

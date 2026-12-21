@@ -23,15 +23,14 @@ data class InstalledModel(
   val id: String,
   val file: File,
   val allFiles: List<File>,
-  val format: ModelFormat,
+  val format: ModelFormat = ModelFormat.AEGON,
   val sizeBytes: Long,
   val familyLabel: String,
   val quantTag: String?,
   val templateFamily: ChatTemplateFamily,
-  val shardCount: Int = 1,
-  val completeShards: Boolean = true,
   val presetId: String? = null,
   val hasVision: Boolean = false,
+  val vulkanOnly: Boolean = false,
 ) {
   val fileName: String get() = file.name
 
@@ -79,8 +78,8 @@ sealed interface ModelManagerState {
 }
 
 /**
- * Pure file-system model manager supporting arbitrary `.gguf` (including multi-shard split GGUFs)
- * and `.aegon` models in [modelsDir], plus developer adoption from [externalDevDir].
+ * Pure file-system model manager for pre-packed `.aegon` models in [modelsDir], plus developer
+ * adoption from [externalDevDir]. Any legacy non-`.aegon` files in [modelsDir] are ignored safely.
  */
 class ModelStore(
   val modelsDir: File,
@@ -95,13 +94,31 @@ class ModelStore(
       ?.sortedBy { it.name.lowercase(Locale.US) }
       .orEmpty()
 
-    return groupInstalledModels(candidates)
+    return candidates.map { file ->
+      val label = ModelLabelParser.parse(file.name)
+      val preset = ModelCatalog.byFileName(file.name, catalog)
+      val vision = AegonHeaderReader.hasVision(file)
+      val vulkanOnly = ModelCatalog.isVulkanOnly(file.name, catalog)
+      InstalledModel(
+        id = file.name,
+        file = file,
+        allFiles = listOf(file),
+        format = ModelFormat.AEGON,
+        sizeBytes = file.length(),
+        familyLabel = label.familyLabel,
+        quantTag = label.quantTag,
+        templateFamily = label.templateFamily,
+        presetId = preset?.id,
+        hasVision = vision,
+        vulkanOnly = vulkanOnly,
+      )
+    }
   }
 
   /**
-   * Scans [externalDevDir] (and `<externalDevDir>/models`) for any `.gguf` or `.aegon` files
-   * (ignoring `.part`, `.tmp`, `.meta`), moving them into [modelsDir] so `adb push`ed models
-   * appear immediately.
+   * Scans [externalDevDir] (and `<externalDevDir>/models`) for any `.aegon` files
+   * (ignoring `.part`, `.tmp`, `.meta`, and unsupported formats), moving them into [modelsDir]
+   * so `adb push`ed models appear immediately.
    */
   fun adoptExternalModels(): ExternalAdoptionResult {
     val ext = externalDevDir ?: return ExternalAdoptionResult(emptyList(), emptyList())
@@ -128,21 +145,7 @@ class ModelStore(
     val adopted = mutableListOf<File>()
     val skipped = mutableListOf<File>()
 
-    // Separate split GGUF shard groups from standalone files so shards move under one consistent baseName.
-    val shardGroups = linkedMapOf<Pair<String, Int>, MutableList<Pair<File, ShardInfo>>>()
-    val standalone = mutableListOf<File>()
-
     for (file in externalFiles) {
-      val shard = ModelLabelParser.parseShardInfo(file.name)
-      if (shard != null) {
-        val key = shard.baseName.lowercase(Locale.US) to shard.shardCount
-        shardGroups.getOrPut(key) { mutableListOf() }.add(file to shard)
-      } else {
-        standalone.add(file)
-      }
-    }
-
-    for (file in standalone) {
       val target = uniqueTargetFile(file.name)
       if (moveFile(file, target)) {
         // Never leave an orphaned drafter attached to a freshly adopted model of the same name.
@@ -150,27 +153,6 @@ class ModelStore(
         adopted += target
       } else {
         skipped += file
-      }
-    }
-
-    for ((_, entries) in shardGroups) {
-      val firstShard = entries.first().second
-      val targetBase = uniqueShardBaseName(firstShard.baseName, firstShard.shardCount)
-      for ((file, shard) in entries.sortedBy { it.second.shardIndex }) {
-        val width = if (shard.shardCount >= 10_000 || file.name.contains(Regex("""-\d{5}-of-\d{5}\.gguf$""", RegexOption.IGNORE_CASE))) 5 else 4
-        val shardName = String.format(
-          Locale.US,
-          "%s-%0${width}d-of-%0${width}d.gguf",
-          targetBase,
-          shard.shardIndex,
-          shard.shardCount,
-        )
-        val target = File(modelsDir, shardName)
-        if (moveFile(file, target)) {
-          adopted += target
-        } else {
-          skipped += file
-        }
       }
     }
 
@@ -212,26 +194,7 @@ class ModelStore(
       File(modelsDir, "${file.name}${ModelDownloader.PART_SUFFIX}").delete()
       File(modelsDir, "${file.name}${ModelDownloader.META_SUFFIX}").delete()
     }
-    if (target.format == ModelFormat.AEGON) {
-      DrafterStorage.deleteDrafterForModel(target.file)
-    } else if (target.format == ModelFormat.GGUF) {
-      val preset = catalog.firstOrNull {
-        it.fileName.equals(target.file.name, ignoreCase = true)
-      }
-      preset?.vision?.let { vision ->
-        File(modelsDir, vision.fileName).delete()
-        File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").delete()
-        File(modelsDir, "${vision.fileName}${ModelDownloader.META_SUFFIX}").delete()
-      }
-      preset?.drafter?.let { drafter ->
-        DrafterStorage.deleteStagingIfUnshared(
-          modelsDir = modelsDir,
-          drafterId = drafter.id,
-          excludingFileName = target.file.name,
-          catalog = catalog,
-        )
-      }
-    }
+    DrafterStorage.deleteDrafterForModel(target.file)
 
     if (activePreference.getActiveModelId() == modelId) {
       val remaining = listInstalled()
@@ -274,90 +237,6 @@ class ModelStore(
     )
   }
 
-  private fun uniqueShardBaseName(baseName: String, shardCount: Int): String {
-    val existingNames = modelsDir.listFiles()
-      ?.filter { it.isFile && it.name.lowercase(Locale.US).endsWith(ModelFormat.GGUF.extension) }
-      ?.map { it.name.lowercase(Locale.US) }
-      ?.toSet()
-      .orEmpty()
-
-    fun hasConflict(candidateBase: String): Boolean {
-      val lowerBase = candidateBase.lowercase(Locale.US)
-      return existingNames.any { name ->
-        val shard = ModelLabelParser.parseShardInfo(name)
-        shard != null && shard.baseName.lowercase(Locale.US) == lowerBase && shard.shardCount == shardCount
-      }
-    }
-
-    if (!hasConflict(baseName)) return baseName
-    var suffix = 2
-    while (true) {
-      val candidate = "$baseName-$suffix"
-      if (!hasConflict(candidate)) return candidate
-      suffix++
-    }
-  }
-
-  private fun groupInstalledModels(files: List<File>): List<InstalledModel> {
-    val result = mutableListOf<InstalledModel>()
-    val shardGroups = linkedMapOf<Pair<String, Int>, MutableList<Pair<File, ShardInfo>>>()
-
-    for (file in files) {
-      val shard = ModelLabelParser.parseShardInfo(file.name)
-      if (shard != null) {
-        val key = shard.baseName.lowercase(Locale.US) to shard.shardCount
-        shardGroups.getOrPut(key) { mutableListOf() }.add(file to shard)
-      } else {
-        val label = ModelLabelParser.parse(file.name)
-        val preset = ModelCatalog.byFileName(file.name)
-        val vision = label.format == ModelFormat.AEGON && AegonHeaderReader.hasVision(file)
-        result += InstalledModel(
-          id = file.name,
-          file = file,
-          allFiles = listOf(file),
-          format = label.format,
-          sizeBytes = file.length(),
-          familyLabel = label.familyLabel,
-          quantTag = label.quantTag,
-          templateFamily = label.templateFamily,
-          shardCount = 1,
-          completeShards = true,
-          presetId = preset?.id,
-          hasVision = vision,
-        )
-      }
-    }
-
-    for ((_, entries) in shardGroups) {
-      val ordered = entries.sortedBy { it.second.shardIndex }
-      val primaryEntry = ordered.first()
-      val primaryFile = primaryEntry.first
-      val shardInfo = primaryEntry.second
-      val allFiles = ordered.map { it.first }
-      val totalSize = allFiles.sumOf { it.length() }
-      val expectedIndices = (1..shardInfo.shardCount).toList()
-      val actualIndices = ordered.map { it.second.shardIndex }
-      val complete = actualIndices == expectedIndices
-      val label = ModelLabelParser.parse(primaryFile.name)
-
-      result += InstalledModel(
-        id = primaryFile.name,
-        file = primaryFile,
-        allFiles = allFiles,
-        format = ModelFormat.GGUF,
-        sizeBytes = totalSize,
-        familyLabel = label.familyLabel,
-        quantTag = label.quantTag,
-        templateFamily = label.templateFamily,
-        shardCount = shardInfo.shardCount,
-        completeShards = complete,
-        presetId = null,
-      )
-    }
-
-    return result.sortedBy { it.id.lowercase(Locale.US) }
-  }
-
   private fun moveFile(source: File, target: File): Boolean {
     if (source.canonicalPath == target.canonicalPath) return true
     if (source.renameTo(target)) return true
@@ -388,19 +267,13 @@ class ModelStore(
   }
 
   companion object {
-    fun isVisionSidecarFile(fileName: String): Boolean {
-      val lower = fileName.lowercase(Locale.US)
-      return lower.endsWith(ModelFormat.GGUF.extension) && lower.contains("mmproj")
-    }
-
     fun isSupportedModelFile(fileName: String): Boolean {
       if (fileName.startsWith('.')) return false
       val lower = fileName.lowercase(Locale.US)
       if (lower.endsWith(ModelDownloader.PART_SUFFIX) || lower.endsWith(".tmp") || lower.endsWith(".meta")) {
         return false
       }
-      if (isVisionSidecarFile(fileName)) return false
-      return lower.endsWith(ModelFormat.GGUF.extension) || lower.endsWith(ModelFormat.AEGON.extension)
+      return lower.endsWith(ModelFormat.AEGON.extension)
     }
 
     fun sanitizeFileName(rawName: String): String {
@@ -409,7 +282,7 @@ class ModelStore(
         .substringAfterLast('\\')
         .trim()
         .filter { it.code >= 0x20 && it.code != 0x7F }
-      return if (base.isEmpty() || base == "." || base == "..") "model.gguf" else base
+      return if (base.isEmpty() || base == "." || base == "..") "model.aegon" else base
     }
   }
 }

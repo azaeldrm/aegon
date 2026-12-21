@@ -18,9 +18,15 @@ import dev.aegon.chat.R
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.HfTokenStore
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
+import androidx.test.core.app.ApplicationProvider
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -48,7 +54,43 @@ class SettingsScreensTest {
   fun settings() {
     harness.each("settings", Look.ALL) { Settings() }
     // A tall window shows the part below the fold.
-    harness.each("settings-full", listOf(Look.DARK.copy(tag = "dark", heightDp = 1300))) { Settings() }
+    harness.each("settings-full", listOf(Look.DARK.copy(tag = "dark", heightDp = 1600))) { Settings() }
+    harness.assertClean()
+  }
+
+  @Test
+  fun sharedPrefsHfTokenStorePersistsPrivatelyAndRedactsToString() {
+    val ctx = ApplicationProvider.getApplicationContext<Application>()
+    val store = HfTokenStore(ctx)
+    store.clear()
+    assertFalse(store.hasToken.value)
+    assertNull(store.getToken())
+
+    val secret = "hf_RobolectricToken123456"
+    store.setToken(secret)
+    assertTrue(store.hasToken.value)
+    assertEquals(secret, store.getToken())
+    assertFalse(store.toString().contains(secret))
+
+    // Reloading a second store instance reads the persisted MODE_PRIVATE SharedPreferences value.
+    val reloaded = HfTokenStore(ctx)
+    assertTrue(reloaded.hasToken.value)
+    assertEquals(secret, reloaded.getToken())
+
+    reloaded.clear()
+    assertFalse(reloaded.hasToken.value)
+    assertNull(reloaded.getToken())
+  }
+
+  @Test
+  fun backendSheetVulkanOnlyDisablesHexagonAndHybrid() {
+    harness.each("backend-sheet-gpu-only", listOf(Look.DARK)) {
+      Box(Modifier.fillMaxSize().background(Aegon.colors.bg), contentAlignment = Alignment.BottomCenter) {
+        Box(Modifier.background(Aegon.colors.surface, SheetShape)) {
+          BackendSheetContent(Backend.VULKAN, "granite-4.2-8b · q4", vulkanOnly = true) {}
+        }
+      }
+    }
     harness.assertClean()
   }
 

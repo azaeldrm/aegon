@@ -1,5 +1,6 @@
 package dev.aegon.chat.models
 
+import dev.aegon.chat.settings.HfAuth
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -134,11 +135,11 @@ class DrafterDownloader(
     if (configResult != null) return configResult
 
     // 2) Fetch and verify weights file
-    val weightsResult = when (spec.format) {
-      DrafterFormat.GEMMA_ASSISTANT -> ensureFileWithModelDownloader(
+    val weightsResult = if (spec.isDirectWeightsFile) {
+      ensureFileWithModelDownloader(
         innerDownloader = innerDownloader,
         stageDir = stageDir,
-        fileName = DrafterStorage.GEMMA_WEIGHTS_FILE_NAME,
+        fileName = spec.weightsFileName,
         url = spec.weightsUrl,
         expectedBytes = spec.weightsExpectedBytes,
         expectedSha256 = spec.weightsExpectedSha256,
@@ -147,8 +148,8 @@ class DrafterDownloader(
         control = control,
         onProgress = onProgress,
       )
-
-      DrafterFormat.QWEN_MTP -> downloadQwenMtpWeights(
+    } else {
+      downloadQwenMtpWeights(
         spec = spec,
         stageDir = stageDir,
         control = control,
@@ -722,7 +723,18 @@ class DrafterDownloader(
     control.attach(response)
     try {
       if (response.statusCode != HttpURLConnection.HTTP_OK) {
-        return SmallFetchResult.Failed(DownloadFailureKind.HTTP_ERROR, "Server returned HTTP ${response.statusCode} for $url.")
+        val respondedFromHf = response.finalUrl?.let { HfAuth.isHuggingFaceHost(it) }
+          ?: HfAuth.isHuggingFaceHost(url)
+        val msg = if (
+          (response.statusCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
+            response.statusCode == HttpURLConnection.HTTP_FORBIDDEN) &&
+          respondedFromHf
+        ) {
+          HfAuth.AUTH_ERROR_MESSAGE
+        } else {
+          "Server returned HTTP ${response.statusCode} for $url."
+        }
+        return SmallFetchResult.Failed(DownloadFailureKind.HTTP_ERROR, msg)
       }
       val declaredLen = response.contentLength
       if (declaredLen != null && declaredLen > maxBytes.toLong()) {
@@ -787,9 +799,20 @@ class DrafterDownloader(
     try {
       // Never read a 200 response for a Range request: it would download a multi-GB shard.
       if (response.statusCode != HttpURLConnection.HTTP_PARTIAL) {
+        val respondedFromHf = response.finalUrl?.let { HfAuth.isHuggingFaceHost(it) }
+          ?: HfAuth.isHuggingFaceHost(url)
+        val msg = if (
+          (response.statusCode == HttpURLConnection.HTTP_UNAUTHORIZED ||
+            response.statusCode == HttpURLConnection.HTTP_FORBIDDEN) &&
+          respondedFromHf
+        ) {
+          HfAuth.AUTH_ERROR_MESSAGE
+        } else {
+          "Expected HTTP 206 Partial Content for range $start-$endInclusive, got HTTP ${response.statusCode}."
+        }
         return RangeBytesResult.Failed(
           DownloadFailureKind.HTTP_ERROR,
-          "Expected HTTP 206 Partial Content for range $start-$endInclusive, got HTTP ${response.statusCode}.",
+          msg,
         )
       }
       val cr = response.contentRange as? ContentRange.ByteRange
@@ -1087,13 +1110,13 @@ class DrafterDownloader(
   private fun mapSmallIoException(e: IOException, control: DownloadControl): SmallFetchResult = when {
     control.isCancelled -> SmallFetchResult.Cancelled
     control.isPaused -> SmallFetchResult.Paused
-    else -> SmallFetchResult.Failed(classifyIoKind(e), e.message ?: e.javaClass.simpleName)
+    else -> SmallFetchResult.Failed(classifyIoKind(e), HfAuth.redact(e.message ?: e.javaClass.simpleName))
   }
 
   private fun mapRangeIoException(e: IOException, control: DownloadControl): RangeBytesResult = when {
     control.isCancelled -> RangeBytesResult.Cancelled
     control.isPaused -> RangeBytesResult.Paused
-    else -> RangeBytesResult.Failed(classifyIoKind(e), e.message ?: e.javaClass.simpleName)
+    else -> RangeBytesResult.Failed(classifyIoKind(e), HfAuth.redact(e.message ?: e.javaClass.simpleName))
   }
 
   private fun handleQwenIoException(
@@ -1111,7 +1134,7 @@ class DrafterDownloader(
       (spec.configExpectedBytes + currentLen).coerceAtMost(spec.expectedBytes),
       spec.expectedBytes,
     )
-    else -> DrafterDownloadResult.Failed(classifyIoKind(e), e.message ?: e.javaClass.simpleName)
+    else -> DrafterDownloadResult.Failed(classifyIoKind(e), HfAuth.redact(e.message ?: e.javaClass.simpleName))
   }
 
   private fun classifyIoKind(e: IOException): DownloadFailureKind = when (e) {

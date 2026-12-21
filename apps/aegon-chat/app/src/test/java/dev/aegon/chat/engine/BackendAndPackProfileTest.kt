@@ -47,39 +47,28 @@ class BackendAndPackProfileTest {
   }
 
   @Test
-  fun packProfileNativeCodesTagsAndDefaultMatchCAbi() {
+  fun packProfileExposesOnlyPrebuiltCatalogProfilesAndMigratesLegacyStoredValues() {
+    assertEquals(listOf(PackProfile.Q3_M, PackProfile.Q4), PackProfile.entries)
     assertEquals(PackProfile.Q3_M, PackProfile.DEFAULT)
-    assertEquals(DownloadPackChoice.Q3_M, DownloadPackChoice.DEFAULT)
 
     assertEquals(0, PackProfile.Q4.nativeCode)
     assertEquals(1, PackProfile.Q3_M.nativeCode)
-    assertEquals(2, PackProfile.Q3_S.nativeCode)
 
     assertEquals(PackProfile.Q4, PackProfile.fromNativeCode(0))
     assertEquals(PackProfile.Q3_M, PackProfile.fromNativeCode(1))
-    assertEquals(PackProfile.Q3_S, PackProfile.fromNativeCode(2))
     assertNull(PackProfile.fromNativeCode(-1))
-    assertNull(PackProfile.fromNativeCode(3))
+    assertNull(PackProfile.fromNativeCode(2))
 
     assertEquals(PackProfile.Q3_M, PackProfile.fromTag("q3_m"))
-    assertEquals(PackProfile.Q3_S, PackProfile.fromTag("Q3_S"))
+    assertEquals(PackProfile.Q4, PackProfile.fromTag("Q4"))
+    assertNull(PackProfile.fromTag("q3_s"))
     assertNull(PackProfile.fromTag("q2_m"))
-    assertEquals(DownloadPackChoice.DEFAULT, DownloadPackChoice.fromStored("Q2_M"))
-  }
 
-  @Test
-  fun packNamingAndSizeEstimatesScaleByProfile() {
-    val ggufBytes = 3_000_000_000L
-    val q3sBytes = PackNaming.estimatePackedBytes(ggufBytes, PackProfile.Q3_S)
-    val q3mBytes = PackNaming.estimatePackedBytes(ggufBytes, PackProfile.Q3_M)
-    val q4Bytes = PackNaming.estimatePackedBytes(ggufBytes, PackProfile.Q4)
-
-    assertTrue(q3sBytes in 1L until q3mBytes)
-    assertTrue(q3mBytes < q4Bytes)
-
-    assertEquals(
-      "gemma-4-E4B-it-q3_m.aegon",
-      PackNaming.packedOutputFileName("gemma-4-E4B-it-Q4_K_M.gguf", PackProfile.Q3_M),
-    )
+    assertEquals(PackProfile.Q4, PackProfile.fromStored("Q4"))
+    assertEquals(PackProfile.Q3_M, PackProfile.fromStored("Q3_M"))
+    assertEquals(PackProfile.DEFAULT, PackProfile.fromStored("Q3_S"))
+    assertEquals(PackProfile.DEFAULT, PackProfile.fromStored("KEEP_RAW"))
+    assertEquals(PackProfile.DEFAULT, PackProfile.fromStored("Q2_M"))
+    assertEquals(PackProfile.DEFAULT, PackProfile.fromStored(null))
   }
 }

@@ -4,40 +4,28 @@ import dev.aegon.chat.chat.ChatTemplate
 import dev.aegon.chat.chat.ChatTemplateFamily
 import java.util.Locale
 
-data class ShardInfo(
-  val baseName: String,
-  val shardIndex: Int,
-  val shardCount: Int,
-)
-
 data class ParsedModelLabel(
   val familyLabel: String,
   val quantTag: String?,
   val format: ModelFormat,
   val templateFamily: ChatTemplateFamily,
-  val shardInfo: ShardInfo? = null,
 ) {
   val displayLabel: String
     get() = if (!quantTag.isNullOrBlank()) "$familyLabel · $quantTag" else familyLabel
 }
 
 /**
- * Parses human-readable family, quant/profile tag, format, and split-GGUF shard metadata
- * from any `.gguf` or `.aegon` filename (never assumes a fixed model list).
+ * Parses human-readable family, quant/profile tag, format, and chat template metadata
+ * from any `.aegon` filename (never assumes a fixed model list).
  */
 object ModelLabelParser {
-  private val SHARD_REGEX = Regex(
-    pattern = """^(.+)-(\d{4,5})-of-(\d{4,5})\.gguf$""",
-    option = RegexOption.IGNORE_CASE,
-  )
-
-  // Standard GGUF & Aegon group quant tags (normalized to uppercase).
+  // Standard group quant tags (normalized to uppercase).
   private val STANDARD_QUANT_REGEX = Regex(
     pattern = """(?<![A-Za-z0-9])((?:UD-)?(?:IQ[1-4]_(?:XXS|XS|S|M|NL)|Q[2-8]_K(?:_(?:XXS|XS|S|M|L|XL))?|Q[2-8]_G\d+|Q[2-8]_[01]|MXFP4|BF16|F16|F32|FP16|FP32))(?![A-Za-z0-9])""",
     option = RegexOption.IGNORE_CASE,
   )
 
-  // Aegon packer profile tags: q4, q3_m, q3_s, q2_m, q2_s, q3, q2, etc. (normalized to lowercase).
+  // Aegon profile tags: q4, q3_m, q3_s, q2_m, q2_s, q3, q2, etc. (normalized to lowercase).
   private val AEGON_PROFILE_REGEX = Regex(
     pattern = """(?<![A-Za-z0-9])(q[2-8](?:_?[a-z])?)(?![A-Za-z0-9])""",
     option = RegexOption.IGNORE_CASE,
@@ -58,26 +46,28 @@ object ModelLabelParser {
     option = RegexOption.IGNORE_CASE,
   )
 
-  fun parseShardInfo(fileName: String): ShardInfo? {
-    val match = SHARD_REGEX.matchEntire(fileName) ?: return null
-    val base = match.groupValues[1]
-    val index = match.groupValues[2].toIntOrNull() ?: return null
-    val total = match.groupValues[3].toIntOrNull() ?: return null
-    if (base.isBlank() || index < 1 || total < 2 || index > total) return null
-    return ShardInfo(baseName = base, shardIndex = index, shardCount = total)
-  }
+  private val LFM3_REGEX = Regex(
+    pattern = """(?<![A-Za-z0-9])lfm[-_ .]?3(?:[-_ .]?(\d+(?:\.\d+)?b))?(?![A-Za-z0-9])""",
+    option = RegexOption.IGNORE_CASE,
+  )
+
+  private val MINICPM5_REGEX = Regex(
+    pattern = """(?<![A-Za-z0-9])minicpm[-_ .]?5(?:[-_ .]?(\d+(?:\.\d+)?b)(?:[-_ .]?(a\d+(?:\.\d+)?b))?)?(?![A-Za-z0-9])""",
+    option = RegexOption.IGNORE_CASE,
+  )
+
+  private val GRANITE42_REGEX = Regex(
+    pattern = """(?<![A-Za-z0-9])granite[-_ .]?4[._]2(?:[-_ .]?(\d+(?:\.\d+)?b))?(?![A-Za-z0-9])""",
+    option = RegexOption.IGNORE_CASE,
+  )
 
   fun parse(fileName: String): ParsedModelLabel {
     val trimmed = fileName.trim()
-    val format = ModelUrlValidator.formatForFileName(trimmed) ?: ModelFormat.GGUF
-    val shardInfo = if (format == ModelFormat.GGUF) parseShardInfo(trimmed) else null
-
     val stem = when {
-      shardInfo != null -> shardInfo.baseName
-      trimmed.lowercase(Locale.US).endsWith(ModelFormat.GGUF.extension) ->
-        trimmed.dropLast(ModelFormat.GGUF.extension.length)
       trimmed.lowercase(Locale.US).endsWith(ModelFormat.AEGON.extension) ->
         trimmed.dropLast(ModelFormat.AEGON.extension.length)
+      trimmed.lowercase(Locale.US).endsWith(ModelUrlValidator.GGUF_EXTENSION) ->
+        trimmed.dropLast(ModelUrlValidator.GGUF_EXTENSION.length)
       else -> trimmed
     }
 
@@ -89,9 +79,8 @@ object ModelLabelParser {
     return ParsedModelLabel(
       familyLabel = familyLabel,
       quantTag = quantTag,
-      format = format,
+      format = ModelFormat.AEGON,
       templateFamily = templateFamily,
-      shardInfo = shardInfo,
     )
   }
 
@@ -156,7 +145,41 @@ object ModelLabelParser {
       }
     }
 
-    // Generic fallback for any custom GGUF/.aegon model: strip matched quant token & tidy separators.
+    LFM3_REGEX.find(stem)?.let { m ->
+      val size = m.groupValues[1]
+      return if (size.isNotEmpty()) {
+        "LFM3-${size.uppercase(Locale.US)}"
+      } else {
+        "LFM3"
+      }
+    }
+
+    MINICPM5_REGEX.find(stem)?.let { m ->
+      val size = m.groupValues[1]
+      val active = m.groupValues[2]
+      return buildString {
+        append("MiniCPM5")
+        if (size.isNotEmpty()) {
+          append('-')
+          append(size.uppercase(Locale.US))
+        }
+        if (active.isNotEmpty()) {
+          append('-')
+          append(active.uppercase(Locale.US))
+        }
+      }
+    }
+
+    GRANITE42_REGEX.find(stem)?.let { m ->
+      val size = m.groupValues[1]
+      return if (size.isNotEmpty()) {
+        "Granite 4.2 ${size.uppercase(Locale.US)}"
+      } else {
+        "Granite 4.2"
+      }
+    }
+
+    // Generic fallback for any custom `.aegon` model: strip matched quant token & tidy separators.
     val withoutQuant = if (quantRange != null) {
       val before = stem.substring(0, quantRange.first)
       val after = stem.substring(quantRange.last + 1)

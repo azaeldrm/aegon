@@ -40,10 +40,9 @@ class ModelsScreensTest {
     }
     harness.each("models-installed", Look.ALL) { Models(SampleData.models, ModelsPage.INSTALLED) }
     harness.each("models-none") { Models(SampleData.noModels, ModelsPage.INSTALLED) }
-    harness.each("models-downloading") { Models(SampleData.downloading, ModelsPage.BROWSE) }
-    harness.each("models-optimizing", Look.ALL) { Models(SampleData.optimizing, ModelsPage.BROWSE) }
+    harness.each("models-downloading", Look.ALL) { Models(SampleData.downloading, ModelsPage.BROWSE) }
     harness.each("models-paused") { Models(SampleData.paused, ModelsPage.BROWSE) }
-    harness.each("models-failed") { Models(SampleData.optimizeFailed, ModelsPage.BROWSE) }
+    harness.each("models-failed") { Models(SampleData.downloadFailed, ModelsPage.BROWSE) }
     harness.each("models-ready") { Models(SampleData.justReady, ModelsPage.BROWSE) }
     harness.each("models-link-dialog") { LinkDialog({}, {}) }
     harness.each("profile-sheet") {

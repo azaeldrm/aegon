@@ -30,6 +30,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.semantics.Role
@@ -37,6 +38,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.R
@@ -116,13 +118,15 @@ fun OptionRow(
   modifier: Modifier = Modifier,
   nameStyle: TextStyle = AegonType.backend,
   icon: Int? = null,
+  enabled: Boolean = true,
 ) {
   val c = Aegon.colors
   Row(
     modifier = modifier
       .fillMaxWidth()
       .topHairline(c.line)
-      .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+      .alpha(if (enabled) 1f else 0.45f)
+      .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = onClick)
       .heightIn(min = 52.dp)
       .padding(vertical = 11.dp),
     horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -159,7 +163,7 @@ private fun HexRadio(selected: Boolean) {
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AegonDialog(
   title: String,
@@ -172,26 +176,51 @@ fun AegonDialog(
   confirmKind: ButtonKind = ButtonKind.PRIMARY,
   content: @Composable ColumnScope.() -> Unit,
 ) {
-  val c = Aegon.colors
   BasicAlertDialog(onDismissRequest = onDismiss, modifier = modifier) {
-    Column(
-      modifier = Modifier
-        .fillMaxWidth()
-        .background(c.surface, RoundedCornerShape(12.dp))
-        .border(1.dp, c.line, RoundedCornerShape(12.dp))
-        .verticalScroll(rememberScrollState())
-        .padding(18.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+    AegonDialogCard(
+      title = title,
+      confirmLabel = confirmLabel,
+      onConfirm = onConfirm,
+      onDismiss = onDismiss,
+      dismissLabel = dismissLabel,
+      confirmEnabled = confirmEnabled,
+      confirmKind = confirmKind,
+      content = content,
+    )
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AegonDialogCard(
+  title: String,
+  confirmLabel: String,
+  onConfirm: () -> Unit,
+  onDismiss: () -> Unit,
+  modifier: Modifier = Modifier,
+  dismissLabel: String = "Cancel",
+  confirmEnabled: Boolean = true,
+  confirmKind: ButtonKind = ButtonKind.PRIMARY,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  val c = Aegon.colors
+  Column(
+    modifier = modifier
+      .fillMaxWidth()
+      .background(c.surface, RoundedCornerShape(12.dp))
+      .border(1.dp, c.line, RoundedCornerShape(12.dp))
+      .verticalScroll(rememberScrollState())
+      .padding(18.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    Text(title, style = AegonType.title, color = c.text, modifier = Modifier.semantics { heading() })
+    content()
+    FlowRow(
+      modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
     ) {
-      Text(title, style = AegonType.title, color = c.text, modifier = Modifier.semantics { heading() })
-      content()
-      FlowRow(
-        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-      ) {
-        AegonButton(dismissLabel, onDismiss, kind = ButtonKind.GHOST)
-        AegonButton(confirmLabel, onConfirm, kind = confirmKind, enabled = confirmEnabled)
-      }
+      AegonButton(dismissLabel, onDismiss, kind = ButtonKind.GHOST)
+      AegonButton(confirmLabel, onConfirm, kind = confirmKind, enabled = confirmEnabled)
     }
   }
 }
@@ -212,6 +241,7 @@ fun AegonTextField(
   fill: Color = Aegon.colors.surface,
   keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
   keyboardActions: KeyboardActions = KeyboardActions.Default,
+  visualTransformation: VisualTransformation = VisualTransformation.None,
   trailing: (@Composable () -> Unit)? = null,
 ) {
   val c = Aegon.colors
@@ -226,6 +256,7 @@ fun AegonTextField(
     maxLines = maxLines,
     keyboardOptions = keyboardOptions,
     keyboardActions = keyboardActions,
+    visualTransformation = visualTransformation,
     decorationBox = { field ->
       Row(
         modifier = Modifier

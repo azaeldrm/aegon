@@ -635,4 +635,48 @@ class DrafterDownloaderTest {
         is UrlValidationResult.Invalid,
     )
   }
+
+  @Test
+  fun qwenDirectFileMtpFetchDownloadsConfigAndMtpSafetensorsWithoutIndex() {
+    val configBytes = """{"model_type":"qwen3_5","hidden_size":2048}""".toByteArray(StandardCharsets.UTF_8)
+    val mtpBytes = ByteArray(200_000) { ((it * 19 + 3) and 0xFF).toByte() }
+    val requestedPaths = CopyOnWriteArrayList<String>()
+
+    val baseUrl = startServer { req, out ->
+      requestedPaths.add(req.path)
+      val data = when (req.path) {
+        "/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/config.json" -> configBytes
+        "/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/mtp.safetensors" -> mtpBytes
+        else -> error("Unexpected path: ${req.path}")
+      }
+      serveFile(req, out, data)
+    }
+
+    val spec = DrafterSpec(
+      id = "qwen35-2b-direct-mtp",
+      format = DrafterFormat.QWEN_MTP,
+      repoBaseUrl = "$baseUrl/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter",
+      configUrl = "$baseUrl/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/config.json",
+      configExpectedBytes = configBytes.size.toLong(),
+      configExpectedSha256 = sha256Hex(configBytes),
+      weightsUrl = "$baseUrl/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/mtp.safetensors",
+      weightsExpectedBytes = mtpBytes.size.toLong(),
+      weightsExpectedSha256 = sha256Hex(mtpBytes),
+    )
+    assertTrue(spec.isDirectWeightsFile)
+
+    val result = newDownloader().download(spec, DownloadControl()) {}
+    assertTrue("Expected Success, got $result", result is DrafterDownloadResult.Success)
+    val stageDir = (result as DrafterDownloadResult.Success).stageDir
+    assertTrue(DrafterStorage.isCompleteStagingDir(stageDir, spec))
+    assertArrayEquals(configBytes, File(stageDir, DrafterStorage.CONFIG_FILE_NAME).readBytes())
+    assertArrayEquals(mtpBytes, File(stageDir, DrafterStorage.QWEN_WEIGHTS_FILE_NAME).readBytes())
+    assertEquals(
+      listOf(
+        "/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/config.json",
+        "/AegonInfer/Qwen3.5-2B-aegon/resolve/main/drafter/mtp.safetensors",
+      ),
+      requestedPaths,
+    )
+  }
 }

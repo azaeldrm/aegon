@@ -18,6 +18,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.BasicAlertDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -51,16 +53,16 @@ import dev.aegon.chat.models.ModelPreset
 import dev.aegon.chat.models.ModelUrlValidator
 import dev.aegon.chat.models.OptimizedSizes
 import dev.aegon.chat.models.PendingDownload
-import dev.aegon.chat.models.TransferOrigin
 import dev.aegon.chat.models.TransferStatus
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.UrlValidationResult
-import dev.aegon.chat.models.isOptimized
+import dev.aegon.chat.models.profileLabel
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.models.shortName
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonCard
 import dev.aegon.chat.ui.components.AegonDialog
+import dev.aegon.chat.ui.components.AegonDialogCard
 import dev.aegon.chat.ui.components.AegonIcon
 import dev.aegon.chat.ui.components.AegonIconButton
 import dev.aegon.chat.ui.components.AegonInlineSwitch
@@ -90,13 +92,11 @@ class ModelsActions(
   val onStartChat: () -> Unit,
   val onSelectModel: (String) -> Unit,
   val onDeleteModel: (String) -> Unit,
-  val onOptimizeModel: (InstalledModel) -> Unit,
   val onGetPreset: (ModelPreset) -> Unit,
   val onGetLink: (DownloadSpec) -> Unit,
   val onImportFile: () -> Unit,
   val onPause: () -> Unit,
   val onCancel: () -> Unit,
-  val onResumeOptimize: () -> Unit,
   val onRetry: () -> Unit,
   val onDiscard: () -> Unit,
   val onResumeDownload: (PendingDownload) -> Unit,
@@ -104,12 +104,11 @@ class ModelsActions(
   val onProfileChange: (PackProfile) -> Unit,
   val onRescan: () -> Unit,
   val onDismissNotice: () -> Unit,
-  val onGetImageSupport: (InstalledModel, ModelPreset) -> Unit = { _, _ -> },
 )
 
 private sealed interface Confirm {
   data class Delete(val model: InstalledModel) : Confirm
-  data class StopTransfer(val transfer: TransferView, val keepsModel: Boolean) : Confirm
+  data class StopTransfer(val transfer: TransferView) : Confirm
   data class DiscardDownload(val pending: PendingDownload) : Confirm
 }
 
@@ -132,7 +131,7 @@ fun ModelsScreen(
   Column(modifier.fillMaxSize()) {
     AegonTopBar(
       title = if (page == ModelsPage.BROWSE) "Browse" else "Models",
-      subtitle = "optimized on-device · ${profile.tag}",
+      subtitle = "profile · ${profile.tag}",
     ) {
       if (page == ModelsPage.INSTALLED) {
         AegonIconButton(
@@ -163,7 +162,7 @@ fun ModelsScreen(
           fill = true,
         )
       }
-      activity(state, profile, actions)
+      activity(state, actions)
       when (page) {
         ModelsPage.INSTALLED -> installed(
           state = state,
@@ -213,12 +212,11 @@ fun ModelsScreen(
 /** What is happening right now: transfers, the model that just got ready, messages. */
 private fun LazyListScope.activity(
   state: ModelManagerUiState,
-  profile: PackProfile,
   actions: ModelsActions,
 ) {
   val transfer = state.transfer
   if (transfer != null || state.pausedDownloads.isNotEmpty()) {
-    item(key = "transfer") { TransferSection(state, profile, actions) }
+    item(key = "transfer") { TransferSection(state, actions) }
   }
   state.installed.firstOrNull { it.id == state.recentlyInstalledModelId }?.let { ready ->
     item(key = "ready") {
@@ -239,11 +237,10 @@ private fun LazyListScope.activity(
   }
 }
 
-/** The model being prepared and any paused downloads. Stopping one asks first, wherever this is shown. */
+/** The model being downloaded and any paused downloads. Stopping one asks first, wherever this is shown. */
 @Composable
 internal fun TransferSection(
   state: ModelManagerUiState,
-  profile: PackProfile,
   actions: ModelsActions,
   modifier: Modifier = Modifier,
 ) {
@@ -253,15 +250,13 @@ internal fun TransferSection(
       TransferCard(
         transfer = transfer,
         onPause = actions.onPause,
-        onResume = if (transfer.status == TransferStatus.FAILED) actions.onRetry else actions.onResumeOptimize,
-        onCancel = {
-          confirm = Confirm.StopTransfer(transfer, keepsModel = state.transferOrigin == TransferOrigin.EXISTING)
-        },
+        onResume = actions.onRetry,
+        onCancel = { confirm = Confirm.StopTransfer(transfer) },
       )
     }
     state.pausedDownloads.forEach { pending ->
       TransferCard(
-        transfer = TransferView.ofPausedDownload(pending, profile),
+        transfer = TransferView.ofPausedDownload(pending),
         onPause = {},
         onResume = { actions.onResumeDownload(pending) },
         onCancel = { confirm = Confirm.DiscardDownload(pending) },
@@ -318,19 +313,11 @@ private fun LazyListScope.installed(
     item(key = "empty") { NoModels(onBrowse, actions.onImportFile) }
   }
   items(state.installed, key = { it.id }) { model ->
-    val imageSupportPreset = if (model.isOptimized && !model.hasVision) {
-      ModelCatalog.visionPresetFor(model)
-    } else {
-      null
-    }
     InstalledCard(
       model = model,
       isActive = model.id == state.activeModel?.id,
-      canOptimize = !state.isTransferActive,
       canDelete = !state.isInUse(model.id),
       onMakeActive = { actions.onSelectModel(model.id) },
-      onOptimize = { actions.onOptimizeModel(model) },
-      onGetImageSupport = imageSupportPreset?.let { preset -> { actions.onGetImageSupport(model, preset) } },
       onDelete = { onDelete(model) },
     )
   }
@@ -391,33 +378,26 @@ private fun NoModels(onBrowse: () -> Unit, onImport: () -> Unit) {
 private fun InstalledCard(
   model: InstalledModel,
   isActive: Boolean,
-  canOptimize: Boolean,
   canDelete: Boolean,
   onMakeActive: () -> Unit,
-  onOptimize: () -> Unit,
-  onGetImageSupport: (() -> Unit)?,
   onDelete: () -> Unit,
 ) {
   val c = Aegon.colors
-  val splitInParts = model.shardCount > 1
   AegonCard(selected = isActive) {
     ModelHeading(
       name = model.shortName,
-      detail = "${ByteFormat.formatModelSize(model.sizeBytes)} · ${model.shortLabel.substringAfter(" · ")}",
+      detail = "${ByteFormat.formatModelSize(model.sizeBytes)} · ${model.profileLabel}",
       highlighted = isActive,
     ) {
       if (isActive) StateText("Active", c.signalText)
     }
-    if (!model.isOptimized) {
-      Text(
-        text = when {
-          splitInParts && !model.completeShards -> "Some parts of this model are missing."
-          splitInParts -> "This model is split in ${model.shardCount} parts and runs as it is."
-          else -> "Runs as it is. Optimizing makes it smaller and lets it start faster."
-        },
-        style = AegonType.small,
-        color = c.textMuted,
-      )
+    if (model.vulkanOnly) {
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        AegonTag("GPU only")
+      }
     }
     FlowRow(
       modifier = Modifier.fillMaxWidth(),
@@ -425,12 +405,6 @@ private fun InstalledCard(
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       AegonButton("Delete", onDelete, kind = ButtonKind.GHOST, small = true, enabled = canDelete)
-      if (!model.isOptimized && !splitInParts) {
-        AegonButton("Optimize", onOptimize, small = true, enabled = canOptimize, icon = R.drawable.ic_speed)
-      }
-      if (onGetImageSupport != null) {
-        AegonButton("Get image support", onGetImageSupport, small = true, enabled = canOptimize, icon = R.drawable.ic_attach)
-      }
       if (!isActive) AegonButton("Make active", onMakeActive, small = true)
     }
   }
@@ -492,15 +466,15 @@ private fun LazyListScope.browse(
   val all = browseEntries(device, profile)
   val shown = all.filter { it.matches(query) && (!onlyFitting || it.fits) }
   items(shown, key = { it.preset.id }) { entry ->
-    val original = state.installed.firstOrNull { it.file.name == entry.preset.fileName }
     BrowseCard(
       entry = entry,
+      selectedProfile = profile,
       isInstalled = state.installed.any {
-        it.isOptimized && it.shortName == entry.preset.shortName && it.quantTag.equals(profile.tag, ignoreCase = true)
+        it.shortName == entry.preset.shortName &&
+          it.quantTag.equals(entry.effectiveProfile.tag, ignoreCase = true)
       },
       canGet = !state.isTransferActive,
       onGet = { actions.onGetPreset(entry.preset) },
-      onOptimize = original?.let { { actions.onOptimizeModel(it) } },
     )
   }
   if (shown.isEmpty()) {
@@ -523,8 +497,8 @@ private fun LazyListScope.browse(
   }
   item(key = "profile") {
     AegonNavRow(
-      title = "Optimization profile",
-      subtitle = "Applied when a model is downloaded or imported",
+      title = "Model profile",
+      subtitle = "Chooses which version to download when more than one is available",
       value = profile.tag,
       onClick = onOpenProfiles,
       modifier = Modifier.padding(top = 4.dp),
@@ -569,13 +543,20 @@ private fun SearchField(query: String, onQueryChange: (String) -> Unit, modifier
 
 private data class BrowseEntry(
   val preset: ModelPreset,
+  val effectiveProfile: PackProfile,
   val about: String,
+  val sizeBytes: Long,
   val sizeLabel: String,
+  val downloadBytes: Long,
   val fits: Boolean,
 ) {
   fun matches(query: String): Boolean {
     val words = query.trim().lowercase().split(' ').filter { it.isNotEmpty() }
-    val text = "${preset.shortName} ${preset.displayName} $about".lowercase()
+    val tags = buildString {
+      if (preset.vulkanOnly) append(" gpu only vulkan")
+      if (preset.supportsVision) append(" vision image")
+    }
+    val text = "${preset.shortName} ${preset.displayName} $about$tags".lowercase()
     return words.all { it in text }
   }
 }
@@ -583,17 +564,25 @@ private data class BrowseEntry(
 private fun browseEntries(device: DeviceProfile, profile: PackProfile): List<BrowseEntry> =
   ModelCatalog.presets
     .map { preset ->
-      val size = OptimizedSizes.of(preset, profile)
+      val effectiveProfile = preset.resolveProfile(profile)
+      val size = OptimizedSizes.of(preset, effectiveProfile)
       BrowseEntry(
         preset = preset,
+        effectiveProfile = effectiveProfile,
         about = when (preset.id) {
-          ModelCatalog.QWEN_35_2B.id -> "Qwen 3.5 · quickest replies"
-          ModelCatalog.GEMMA_4_E2B.id -> "Google Gemma 4 · fast everyday chat"
-          ModelCatalog.QWEN_35_4B.id -> "Qwen 3.5 · balanced"
-          ModelCatalog.GEMMA_4_E4B.id -> "Google Gemma 4 · stronger, slower"
+          ModelCatalog.LFM3_1_7B.id -> "Liquid LFM3 · fastest replies"
+          ModelCatalog.MINICPM5_2B.id -> "OpenBMB MiniCPM5 · quick and compact"
+          ModelCatalog.QWEN_35_2B.id -> "Qwen 3.5 · fast · vision"
+          ModelCatalog.GRANITE_42_3B.id -> "IBM Granite 4.2 · crisp and capable"
+          ModelCatalog.GEMMA_4_E2B.id -> "Google Gemma 4 · everyday chat · vision"
+          ModelCatalog.QWEN_35_4B.id -> "Qwen 3.5 · balanced · vision"
+          ModelCatalog.GEMMA_4_E4B.id -> "Google Gemma 4 · stronger · vision"
+          ModelCatalog.GRANITE_42_8B.id -> "IBM Granite 4.2 · largest dense"
           else -> preset.displayName
         },
+        sizeBytes = size.bytes,
         sizeLabel = size.label,
+        downloadBytes = preset.totalDownloadBytes(effectiveProfile),
         fits = DeviceFit.fitsInRam(size.bytes, device.totalRamBytes, drafterBytes = preset.drafter?.expectedBytes ?: 0L),
       )
     }
@@ -625,19 +614,16 @@ private fun DeviceStrip(device: DeviceProfile) {
 @Composable
 private fun BrowseCard(
   entry: BrowseEntry,
+  selectedProfile: PackProfile,
   isInstalled: Boolean,
   canGet: Boolean,
   onGet: () -> Unit,
-  /** Set when the model is already on the device, not optimized, so there is nothing to download. */
-  onOptimize: (() -> Unit)?,
 ) {
   val c = Aegon.colors
   AegonCard {
     ModelHeading(name = entry.preset.shortName, detail = entry.about) {
       if (isInstalled) {
         StateText("On device", c.ok)
-      } else if (onOptimize != null) {
-        AegonButton("Optimize", onOptimize, small = true, enabled = canGet, icon = R.drawable.ic_speed)
       } else {
         AegonButton("Get", onGet, small = true, enabled = canGet, icon = R.drawable.ic_download)
       }
@@ -649,7 +635,14 @@ private fun BrowseCard(
     ) {
       Text(entry.sizeLabel, style = AegonType.monoValue, color = c.text)
       if (entry.fits) AegonTag("Fits in RAM", color = c.ok) else AegonTag("Needs more RAM", color = c.warn)
-      AegonTag("${ByteFormat.formatModelSize(entry.preset.totalDownloadBytes)} download")
+      if (entry.preset.vulkanOnly) AegonTag("GPU only")
+      entry.preset.minFreeRamBytes?.let { minFree ->
+        AegonTag("≥ ${ByteFormat.formatModelSize(minFree)} free", color = c.warn)
+      }
+      if (entry.effectiveProfile != selectedProfile) {
+        AegonTag(entry.effectiveProfile.tag)
+      }
+      AegonTag("${ByteFormat.formatModelSize(entry.downloadBytes)} download")
     }
   }
 }
@@ -675,8 +668,7 @@ private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: (
       )
     }
     is Confirm.StopTransfer -> AegonDialog(
-      title = "Stop getting ${confirm.transfer.name}?".takeUnless { confirm.keepsModel }
-        ?: "Stop optimizing ${confirm.transfer.name}?",
+      title = "Stop getting ${confirm.transfer.name}?",
       confirmLabel = "Stop",
       dismissLabel = "Go back",
       onConfirm = {
@@ -686,11 +678,7 @@ private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: (
       onDismiss = onDismiss,
     ) {
       Text(
-        if (confirm.keepsModel) {
-          "The model you have is kept."
-        } else {
-          "What was fetched so far is removed from this device."
-        },
+        "What was fetched so far is removed from this device.",
         style = AegonType.row,
         color = c.textMuted,
       )
@@ -714,15 +702,23 @@ private fun ConfirmDialog(confirm: Confirm, actions: ModelsActions, onDismiss: (
   }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun LinkDialog(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit) {
+  BasicAlertDialog(onDismissRequest = onDismiss) {
+    LinkDialogCard(onGet = onGet, onDismiss = onDismiss)
+  }
+}
+
+@Composable
+internal fun LinkDialogCard(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit) {
   var url by rememberSaveable { mutableStateOf("") }
   val problem = when (val result = ModelUrlValidator.validate(url)) {
     is UrlValidationResult.Invalid -> result.reason
     is UrlValidationResult.Valid -> null
   }
   val submit = { ModelUrlValidator.resolveDownloadSpec(url)?.let(onGet) ?: Unit }
-  AegonDialog(
+  AegonDialogCard(
     title = "Add from a link",
     confirmLabel = "Get",
     confirmEnabled = problem == null,
@@ -730,7 +726,7 @@ internal fun LinkDialog(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit) {
     onDismiss = onDismiss,
   ) {
     Text(
-      "Paste the direct https link to a model file. It is downloaded and optimized for this device.",
+      "Paste the direct https link to a prebuilt model file.",
       style = AegonType.row,
       color = Aegon.colors.textMuted,
     )
@@ -752,7 +748,7 @@ internal fun LinkDialog(onGet: (DownloadSpec) -> Unit, onDismiss: () -> Unit) {
 
 @Composable
 internal fun ProfileSheetContent(selected: PackProfile, onSelect: (PackProfile) -> Unit) {
-  SheetBody(title = "Optimization profile", subtitle = null) {
+  SheetBody(title = "Model profile", subtitle = null) {
     OptionGroup {
       PackProfile.entries.forEach { option ->
         OptionRow(
@@ -766,7 +762,7 @@ internal fun ProfileSheetContent(selected: PackProfile, onSelect: (PackProfile) 
       }
     }
     Text(
-      "Used for the next model you get. Models already on this device do not change.",
+      "Used for the next model you get. Catalog models that only ship q4 download q4 directly. Models already on this device do not change.",
       style = AegonType.caption,
       color = Aegon.colors.textMuted,
       modifier = Modifier.padding(top = 6.dp),
