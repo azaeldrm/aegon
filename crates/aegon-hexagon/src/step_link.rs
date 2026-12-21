@@ -181,7 +181,7 @@ impl StepLink {
     /// worker thread and mapped mailbox alive for future `post()` calls.
     ///
     /// Prevents concurrent overlapping FastRPC invokes on the same `dsp_handle` when transitioning
-    /// from single-token `step_link` decode to batched Method 10/12/16/31 calls.
+    /// from single-token `step_link` decode to other DSP methods (Method 3/6/8/10/12/16/31).
     pub fn pause(&mut self) -> Result<(), String> {
         {
             let mut c = self.shared.control.lock().unwrap();
