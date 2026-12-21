@@ -129,12 +129,16 @@ jobs:
       - name: Package release artifacts and verify checksums & invariants
         run: |
           VER="${{ steps.version.outputs.tag }}"
+          AAR_VER="${VER}"
+          if [[ "${AAR_VER}" =~ ^v[0-9] ]]; then
+            AAR_VER="${AAR_VER#v}"
+          fi
           ./scripts/package-release.sh \
             --version "${VER}" \
             --dist-dir "${RUNNER_TEMP}/aegon-dist" \
             --apk "${RUNNER_TEMP}/stage-apk/aegon-bench-${VER}-arm64.apk" \
-            --aar "${RUNNER_TEMP}/stage-aar/aegon-android-${VER}.aar" \
-            --maven-zip "${RUNNER_TEMP}/stage-aar/aegon-android-${VER}-maven.zip" \
+            --aar "${RUNNER_TEMP}/stage-aar/aegon-android-${AAR_VER}.aar" \
+            --maven-zip "${RUNNER_TEMP}/stage-aar/aegon-android-${AAR_VER}-maven.zip" \
             --out "${RUNNER_TEMP}/release"
 
       - name: Upload release artifacts
