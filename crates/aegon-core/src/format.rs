@@ -287,6 +287,9 @@ impl TensorEntry {
             .to_string();
         let dtype = DType::from_u32(u32::from_le_bytes(buf[64..68].try_into().unwrap()))?;
         let ndim = u32::from_le_bytes(buf[68..72].try_into().unwrap());
+        if ndim > 4 {
+            return Err(format!("tensor '{name}': invalid ndim {ndim} (max 4)"));
+        }
         let mut shape = [0u64; 4];
         for i in 0..4 {
             let off = 72 + i * 8;
@@ -845,11 +848,23 @@ impl AegonFile {
         let mmap = MmapFile::open(path)?;
         let data = mmap.as_bytes();
         let header = FileHeader::decode(data)?;
-        let tbl_start = header.tensor_table_offset as usize;
-        let tbl_end = tbl_start + (header.tensor_count as usize) * TENSOR_ENTRY_SIZE;
-        if tbl_end > data.len() {
-            return Err("tensor table out of bounds".into());
-        }
+        let check_range = |label: &str, offset: u64, len: u64| -> Result<(usize, usize), String> {
+            let s = usize::try_from(offset).map_err(|_| format!("{label} offset overflow"))?;
+            let l = usize::try_from(len).map_err(|_| format!("{label} length overflow"))?;
+            let e = s
+                .checked_add(l)
+                .ok_or_else(|| format!("{label} range overflow"))?;
+            if e > data.len() {
+                return Err(format!("{label} out of bounds"));
+            }
+            Ok((s, e))
+        };
+        check_range("config", header.config_offset, header.config_len)?;
+        check_range("tokenizer", header.tokenizer_offset, header.tokenizer_len)?;
+        let tbl_bytes = (header.tensor_count as u64)
+            .checked_mul(TENSOR_ENTRY_SIZE as u64)
+            .ok_or_else(|| "tensor table size overflow".to_string())?;
+        let (tbl_start, _) = check_range("tensor table", header.tensor_table_offset, tbl_bytes)?;
         let mut tensors = Vec::with_capacity(header.tensor_count as usize);
         let mut tensor_map = std::collections::HashMap::with_capacity(header.tensor_count as usize);
         for i in 0..header.tensor_count as usize {
@@ -916,8 +931,13 @@ impl AegonFile {
             .get(name)
             .ok_or_else(|| format!("missing tensor '{name}'"))?;
         let entry = &self.tensors[idx];
-        let s = entry.data_offset as usize;
-        let e = s + entry.data_size as usize;
+        let s = usize::try_from(entry.data_offset)
+            .map_err(|_| format!("tensor '{name}' out of bounds"))?;
+        let l = usize::try_from(entry.data_size)
+            .map_err(|_| format!("tensor '{name}' out of bounds"))?;
+        let e = s
+            .checked_add(l)
+            .ok_or_else(|| format!("tensor '{name}' out of bounds"))?;
         let bytes = self.mmap.as_bytes();
         if e > bytes.len() {
             return Err(format!("tensor '{name}' out of bounds"));
@@ -993,6 +1013,18 @@ impl AegonWriter {
         flags: u32,
         data: &[u8],
     ) -> Result<(), String> {
+        if name.len() > 63 {
+            return Err(format!(
+                "tensor name '{name}' length {} exceeds 63-byte limit",
+                name.len()
+            ));
+        }
+        if shape.len() > 4 {
+            return Err(format!(
+                "tensor '{name}' ndim {} exceeds maximum 4",
+                shape.len()
+            ));
+        }
         validate_tensor_flags(flags)?;
         let align = if (flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0 {
             EXPERT_ALIGN
@@ -1032,6 +1064,18 @@ impl AegonWriter {
         shape: &[u64],
         flags: u32,
     ) -> Result<usize, String> {
+        if name.len() > 63 {
+            return Err(format!(
+                "tensor name '{name}' length {} exceeds 63-byte limit",
+                name.len()
+            ));
+        }
+        if shape.len() > 4 {
+            return Err(format!(
+                "tensor '{name}' ndim {} exceeds maximum 4",
+                shape.len()
+            ));
+        }
         validate_tensor_flags(flags)?;
         let align = if (flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0 {
             EXPERT_ALIGN
@@ -1241,5 +1285,85 @@ mod tests {
         assert_eq!(e3.data_offset % EXPERT_ALIGN, 0);
         assert_eq!(e3.data_size, 8192);
         assert_eq!(b3.len(), 8192);
+    }
+
+    #[test]
+    fn writer_rejects_long_tensor_names_and_decoder_rejects_corrupt_archives() {
+        let base = std::env::temp_dir().join(format!(
+            "aegon_format_corrupt_test_{}",
+            std::process::id()
+        ));
+        let payload = vec![0u8; 16];
+
+        // 1. Writer accepts 63-byte name and rejects 64-byte name (both add_tensor & streaming).
+        let p_ok = base.with_extension("ok.aegon");
+        {
+            let mut wr = AegonWriter::create(&p_ok, ArchId::QwenDense, b"{}", b"").unwrap();
+            let name63 = "a".repeat(63);
+            let name64 = "b".repeat(64);
+            wr.add_tensor(&name63, DType::F32, &[4], &payload).unwrap();
+            assert!(wr.add_tensor(&name64, DType::F32, &[4], &payload).is_err());
+            assert!(wr.begin_streaming_tensor(&name64, DType::F32, &[4]).is_err());
+            assert!(wr.add_tensor("too_many_dims", DType::F32, &[1, 1, 1, 1, 1], &payload).is_err());
+            wr.finish().unwrap();
+        }
+        let ok_bytes = std::fs::read(&p_ok).unwrap();
+        let _ = std::fs::remove_file(&p_ok);
+
+        // 2. TensorEntry::decode rejects ndim > 4.
+        let bad_ndim = TensorEntry {
+            name: "x".into(),
+            dtype: DType::F32,
+            ndim: 5,
+            shape: [1, 1, 1, 1],
+            data_offset: 4096,
+            data_size: 4,
+            flags: 0,
+        };
+        assert!(TensorEntry::decode(&bad_ndim.encode()).is_err());
+
+        // Helper to write mutated archive bytes and verify AegonFile::open returns Err.
+        let check_open_err = |tag: &str, bytes: &[u8]| {
+            let p = base.with_extension(format!("{tag}.aegon"));
+            std::fs::write(&p, bytes).unwrap();
+            let res = AegonFile::open(&p);
+            let _ = std::fs::remove_file(&p);
+            assert!(res.is_err(), "expected AegonFile::open error for {tag}");
+        };
+
+        // 3. Overflowing tensor table offset + count.
+        let mut mut_tbl = ok_bytes.clone();
+        mut_tbl[48..56].copy_from_slice(&u64::MAX.to_le_bytes());
+        mut_tbl[56..60].copy_from_slice(&1u32.to_le_bytes());
+        check_open_err("tbl_overflow", &mut_tbl);
+
+        // 4. Out-of-bounds config range.
+        let mut mut_cfg = ok_bytes.clone();
+        mut_cfg[16..24].copy_from_slice(&(ok_bytes.len() as u64).to_le_bytes());
+        mut_cfg[24..32].copy_from_slice(&16u64.to_le_bytes());
+        check_open_err("cfg_oob", &mut_cfg);
+
+        // 5. Overflowing config range.
+        let mut mut_cfg_ovf = ok_bytes.clone();
+        mut_cfg_ovf[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+        mut_cfg_ovf[24..32].copy_from_slice(&4u64.to_le_bytes());
+        check_open_err("cfg_overflow", &mut_cfg_ovf);
+
+        // 6. Out-of-bounds tokenizer range.
+        let mut mut_tok = ok_bytes.clone();
+        mut_tok[32..40].copy_from_slice(&(ok_bytes.len() as u64 - 4).to_le_bytes());
+        mut_tok[40..48].copy_from_slice(&16u64.to_le_bytes());
+        check_open_err("tok_oob", &mut_tok);
+
+        // 7. Tensor with wrapping data_size (u64::MAX) returns Err from AegonFile::tensor (no panic).
+        let mut mut_tsize = ok_bytes.clone();
+        let tbl_off = u64::from_le_bytes(mut_tsize[48..56].try_into().unwrap()) as usize;
+        mut_tsize[tbl_off + 112..tbl_off + 120].copy_from_slice(&u64::MAX.to_le_bytes());
+        let p_tsize = base.with_extension("tsize_ovf.aegon");
+        std::fs::write(&p_tsize, &mut_tsize).unwrap();
+        let af = AegonFile::open(&p_tsize).unwrap();
+        let _ = std::fs::remove_file(&p_tsize);
+        let name63 = "a".repeat(63);
+        assert!(af.tensor(&name63).is_err());
     }
 }
