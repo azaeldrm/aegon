@@ -144,6 +144,60 @@ pub const QWEN35_SLAB_FLAG_SANDWICH_NORM: u32 = 1 << 2;
 pub const QWEN35_SLAB_FLAG_HEAD_GATE: u32 = 1 << 3;
 pub const QWEN35_SLAB_FLAG_DUAL_ROPE: u32 = 1 << 4;
 
+/// The DSP norm/residual/quant kernels only have a 256-element (8-group) tail for plain,
+/// unrotated Q4_G32 activations. Multi-format (Q3/Q2/striped Q4) and FWHT paths process
+/// 512-element blocks, so any activation width with `cols % 512 == 256` would silently drop
+/// its last 256 elements there (review C3-02). Reject those weight/format combinations.
+pub fn validate_qwen35_hexagon_norm_quant_tails(
+    cfg: &Qwen35Config,
+    weights: &WeightSource,
+) -> Result<(), String> {
+    let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
+    let dense_layers = cfg
+        .moe
+        .as_ref()
+        .map(|m| m.first_moe_layer.min(cfg.num_hidden_layers))
+        .unwrap_or(cfg.num_hidden_layers);
+    let dense_inter = if dense_layers > 0 { cfg.intermediate_size } else { 0 };
+    let dims = [
+        ("hidden_size", cfg.hidden_size),
+        ("intermediate_size", dense_inter),
+        ("q_dim", q_dim),
+    ];
+    let odd: Vec<String> = dims
+        .iter()
+        .filter(|(_, v)| *v != 0 && v % 512 == 256)
+        .map(|(n, v)| format!("{n}={v}"))
+        .collect();
+    if odd.is_empty() {
+        return Ok(());
+    }
+    if cfg.moe.is_some() {
+        return Err(format!(
+            "Hexagon GqaDense+MoE requires activation widths that are multiples of 512 (striped expert quant), got {}",
+            odd.join(", ")
+        ));
+    }
+    if let WeightSource::Aegon(f) = weights {
+        for e in &f.tensors {
+            if e.ndim < 2 {
+                continue;
+            }
+            let plain = matches!(e.dtype, DType::Q4G32 | DType::F32 | DType::F16 | DType::BF16 | DType::U16);
+            if !plain || e.had_log2() != 0 {
+                return Err(format!(
+                    "Hexagon multi-format/FWHT norm-quant kernels require multiples of 512, got {} with tensor '{}' ({:?}, had_log2={})",
+                    odd.join(", "),
+                    e.name,
+                    e.dtype,
+                    e.had_log2()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate that `cfg` fits the Hexagon v75 Qwen3.5 / GqaDense / LFM (dense or MoE) DSP kernel limits.
 pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> {
     if cfg.num_hidden_layers == 0 {
@@ -152,9 +206,9 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
         return Err("Hexagon Qwen3.5/GqaDense requires full_attention_interval > 0".into());
     }
-    if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || cfg.hidden_size % 512 != 0 {
+    if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || cfg.hidden_size % 256 != 0 {
         return Err(format!(
-            "Hexagon Qwen3.5/GqaDense requires hidden_size in 512..=4096 (multiple of 512 for multi-format/FWHT norm-quant kernels), got {}",
+            "Hexagon Qwen3.5/GqaDense requires hidden_size in 256..=4096 (multiple of 256), got {}",
             cfg.hidden_size
         ));
     }
@@ -166,10 +220,10 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     if dense_layers > 0
         && (cfg.intermediate_size == 0
             || cfg.intermediate_size > 16384
-            || cfg.intermediate_size % 512 != 0)
+            || cfg.intermediate_size % 256 != 0)
     {
         return Err(format!(
-            "Hexagon Qwen3.5/GqaDense requires intermediate_size in 512..=16384 (multiple of 512 for multi-format/FWHT norm-quant kernels), got {}",
+            "Hexagon Qwen3.5/GqaDense requires intermediate_size in 256..=16384 (multiple of 256), got {}",
             cfg.intermediate_size
         ));
     }
@@ -196,9 +250,9 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     }
     let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
     let kv_dim = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
-    if q_dim == 0 || q_dim > 8192 || q_dim % 512 != 0 {
+    if q_dim == 0 || q_dim > 8192 || q_dim % 256 != 0 {
         return Err(format!(
-            "Hexagon Qwen3.5/GqaDense requires q_dim=n_heads*head_dim in 512..=8192 (multiple of 512 for multi-format/FWHT norm-quant kernels), got {q_dim}"
+            "Hexagon Qwen3.5/GqaDense requires q_dim=n_heads*head_dim in 256..=8192 (multiple of 256), got {q_dim}"
         ));
     }
     if kv_dim == 0 || kv_dim > 4096 {
@@ -1840,6 +1894,7 @@ unsafe impl Sync for Qwen35HexagonModel {}
 pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
     let cfg = weights.load_qwen35_config()?;
     validate_qwen35_hexagon_config(&cfg)?;
+    validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
     let lm_head_name = if cfg.tie_word_embeddings {
         "token_embd.weight"
     } else {

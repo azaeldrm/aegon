@@ -128,11 +128,11 @@ fn add_q4_experts_3d(
 fn build_tiny_gqa_dense_moe_file(tag: &str) -> TempModelFile {
     let cfg = Qwen35Config {
         vocab_size: 64,
-        hidden_size: 256,
-        intermediate_size: 256,
+        hidden_size: 512,
+        intermediate_size: 512,
         num_hidden_layers: 2,
         full_attention_interval: 1,
-        num_attention_heads: 4,
+        num_attention_heads: 8,
         num_key_value_heads: 2,
         head_dim: 64,
         rotary_dim: 64,
@@ -153,8 +153,8 @@ fn build_tiny_gqa_dense_moe_file(tag: &str) -> TempModelFile {
         moe: Some(MoeFfnConfig {
             num_experts: 4,
             top_k: 2,
-            expert_intermediate: 256,
-            shared_intermediate: 256,
+            expert_intermediate: 512,
+            shared_intermediate: 512,
             first_moe_layer: 1,
             routed_scaling: 1.0,
             norm_eps: 1e-20,
@@ -636,11 +636,11 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
     // Build a tiny GqaDense-MoE with 64 experts (> 32-slot floor) so clamping is observable.
     let cfg = Qwen35Config {
         vocab_size: 64,
-        hidden_size: 256,
-        intermediate_size: 256,
+        hidden_size: 512,
+        intermediate_size: 512,
         num_hidden_layers: 2,
         full_attention_interval: 1,
-        num_attention_heads: 4,
+        num_attention_heads: 8,
         num_key_value_heads: 2,
         head_dim: 64,
         rotary_dim: 64,
@@ -661,8 +661,8 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
         moe: Some(MoeFfnConfig {
             num_experts: 64,
             top_k: 2,
-            expert_intermediate: 256,
-            shared_intermediate: 256,
+            expert_intermediate: 512,
+            shared_intermediate: 512,
             first_moe_layer: 1,
             routed_scaling: 1.0,
             norm_eps: 1e-20,
