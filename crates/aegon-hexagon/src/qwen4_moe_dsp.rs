@@ -5720,6 +5720,8 @@ pub struct Qwen4MoeHexagonSession {
     /// Runs decode steps without a FastRPC call each; `None` falls back to one call per step.
     step_link: Option<StepLink>,
     step_link_mem: Option<(*mut u8, u64)>,
+    // TEMP C3-07a A/B: pause Method 27 before Method 3/8 too (`AEGON_Q4_STEPLINK_PAUSE_ALL=1`).
+    step_link_pause_all: bool,
     lookahead_enabled: bool,
     /// 8-bit router per layer; empty when lookahead is off.
     lookahead_routers: Vec<RouterI8>,
@@ -5819,6 +5821,16 @@ pub(crate) fn open_step_link_raw(rpc: &Arc<FastRpc>, dsp_handle: u64) -> Result<
 
 fn open_step_link(model: &Qwen4MoeHexagonModel) -> Result<(StepLink, (*mut u8, u64)), String> {
     open_step_link_raw(&model.rpc, model.dsp_handle)
+}
+
+// TEMP C3-07a A/B: read once at session construction (`1` = also pause before Method 3/8; default `0`).
+fn parse_step_link_pause_all_env(val: Option<&str>) -> bool {
+    val == Some("1")
+}
+
+// TEMP C3-07a A/B
+fn read_step_link_pause_all_env() -> bool {
+    parse_step_link_pause_all_env(std::env::var("AEGON_Q4_STEPLINK_PAUSE_ALL").ok().as_deref())
 }
 
 impl Qwen4MoeHexagonSession {
@@ -5933,6 +5945,8 @@ impl Qwen4MoeHexagonSession {
                 (None, None)
             }
         };
+        // TEMP C3-07a A/B
+        let step_link_pause_all = read_step_link_pause_all_env();
 
         // Reserve 32-bit CDSP VA headroom BEFORE expert cache slabs so dynamic FastRPC mappings
         // (Method 3 single-token logits, Method 16 prefill, and Method 10 speculative verify
@@ -6010,6 +6024,8 @@ impl Qwen4MoeHexagonSession {
             expert_cache,
             step_link,
             step_link_mem,
+            // TEMP C3-07a A/B
+            step_link_pause_all,
             lookahead_enabled,
             lookahead_routers,
             prefetch_top: std::env::var("AEGON_MOE_PREFETCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
@@ -6051,9 +6067,17 @@ impl Qwen4MoeHexagonSession {
         })
     }
 
+    fn pause_step_link(&mut self) -> Result<(), String> {
+        if let Some(link) = self.step_link.as_mut() {
+            link.pause()?;
+        }
+        Ok(())
+    }
+
     /// Write the DSP's dirty L2 lines of `state_ptr` back to memory. Call it before the CPU overwrites the
     /// state: otherwise a later write-back can land old recurrent state on top of the new contents.
     fn drain_dsp_state(&mut self) {
+        let _ = self.pause_step_link();
         let mut args = [RemoteArg {
             buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
         }];
@@ -6062,6 +6086,7 @@ impl Qwen4MoeHexagonSession {
 
     pub fn reset(&mut self) {
         self.expert_cache.drain_prefetches();
+        let _ = self.pause_step_link();
         for v in &mut self.prefill_last_preds {
             v.clear();
         }
@@ -6115,6 +6140,7 @@ impl Qwen4MoeHexagonSession {
             self.verify_ple_snaps.ensure_for(ple);
         }
         if self.snap_ptr.is_null() && self.model.snap_step_stride > 0 {
+            self.pause_step_link()?;
             let (ptr, size, rva) = try_alloc_snap_rpcmem(
                 &self.model.rpc,
                 self.model.dsp_handle,
@@ -6237,6 +6263,10 @@ impl Qwen4MoeHexagonSession {
         want_lookahead_hidden: bool,
         route_out: &mut Qwen4RouteOut,
     ) -> Result<(), String> {
+        // TEMP C3-07a A/B
+        if self.step_link_pause_all {
+            self.pause_step_link()?;
+        }
         let mut desc = model.layer_descs[layer];
         desc.pos = pos as u32;
         desc.state_dsp_va = self.state_dsp_va as u32;
@@ -6515,6 +6545,10 @@ impl Qwen4MoeHexagonSession {
 
         // 4. Static lm_head on Hexagon v75 (~11 ms at 25 GB/s!)
         if model.lm_head_dsp_va != 0 {
+            // TEMP C3-07a A/B
+            if self.step_link_pause_all {
+                self.pause_step_link()?;
+            }
             let gemv_params = [
                 cfg.vocab_size as u32,
                 hs as u32,
@@ -8264,6 +8298,7 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
     /// - Converts FP32 slot-major KV (`kv_is_fp16 == 0u`) -> canonical FP16 head-major and copies
     ///   DeltaNet `conv`/`s` f32 + linearized PLE state + logits.
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        self.pause_step_link()?;
         let mut sync_args = [RemoteArg {
             buf: RemoteBuf {
                 pv: self.state_ptr.cast(),
@@ -8295,6 +8330,7 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
     /// - Flushes CPU->DSP cache via Method 6 `(n_in = 1, n_out = 0)` (same path as `reset()`).
     /// - Invalidates any pending speculative verify state (`last_verify_batch = 0`).
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+        self.pause_step_link()?;
         if self.pos > 0 {
             self.drain_dsp_state();
         }
@@ -11044,5 +11080,482 @@ mod tests {
         drop(eng);
         unsafe { dealloc(slab_ptr, slab_layout) };
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    struct TrackingStepLinkCounters {
+        serve_calls: Arc<std::sync::atomic::AtomicUsize>,
+        stop_count: Arc<std::sync::atomic::AtomicUsize>,
+        in_flight: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    fn make_tracking_step_link_session(
+        tag: &str,
+        step_link_pause_all: bool,
+    ) -> (
+        crate::fastrpc::test_va_rpc::TestVaGuard,
+        Qwen4MoeHexagonSession,
+        TrackingStepLinkCounters,
+        std::path::PathBuf,
+    ) {
+        use crate::fastrpc::test_va_rpc::TestVaGuard;
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+        let va = TestVaGuard::new(64 * 1024 * 1024);
+        let mut cfg = sample_qwen4_35b_cfg();
+        cfg.num_hidden_layers = 4;
+        cfg.recurrent_layers = vec![true, true, true, false];
+        cfg.vocab_size = 64;
+        cfg.hidden_size = 512;
+        cfg.hc_count = 4;
+        cfg.hc_lowrank = 64;
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 64;
+        cfg.rotary_dim = 64;
+        cfg.ssm_num_k_heads = 2;
+        cfg.ssm_num_v_heads = 4;
+        cfg.ssm_state_size = 32;
+        cfg.ssm_inner_size = 128;
+        cfg.num_experts = 8;
+        cfg.num_experts_per_tok = 4;
+        cfg.moe_intermediate_size = 256;
+        cfg.shared_expert_intermediate_size = 256;
+        cfg.ple_layers = vec![1];
+        cfg.ple_head_dim = 32;
+        cfg.ple_head_offsets = vec![0; 16];
+        cfg.ple_head_vocab_sizes = vec![64; 16];
+
+        let hs = cfg.hidden_size;
+        let hc_hs = cfg.hc_hidden_size();
+        let lr = cfg.hc_lowrank;
+
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_q4_steplink_{tag}_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let cfg_json = cfg.to_json_bytes();
+            let mut wr = AegonWriter::create(&tmp_path, ArchId::QwenMoE, &cfg_json, b"").unwrap();
+            let down_bytes = vec![0u8; lr * hc_hs * 4];
+            let up_bytes = vec![0u8; hc_hs * lr * 4];
+            wr.add_tensor(
+                "output_hc_down.weight",
+                DType::F32,
+                &[lr as u64, hc_hs as u64],
+                &down_bytes,
+            )
+            .unwrap();
+            wr.add_tensor(
+                "output_hc_up.weight",
+                DType::F32,
+                &[hc_hs as u64, lr as u64],
+                &up_bytes,
+            )
+            .unwrap();
+            wr.finish().unwrap();
+        }
+        let weights = WeightSource::open(&tmp_path).unwrap();
+        let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+        let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+        let tokenizer = AegonTokenizer::from_bytes(&tok_bin).unwrap();
+
+        let kv_cap = 32usize;
+        let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, kv_cap);
+        let state_total_bytes = state_layout.total_bytes;
+
+        let model = Arc::new(Qwen4MoeHexagonModel {
+            weights,
+            cfg: cfg.clone(),
+            tokenizer,
+            rpc: Arc::clone(&va.rpc),
+            dsp_handle: 1,
+            vtcm_bytes: 0,
+            slabs: Vec::new(),
+            layer_descs: vec![Qwen4LayerDesc::default(); cfg.num_hidden_layers],
+            expert_names: Vec::new(),
+            max_expert_bytes: 0,
+            ple_weights: (0..cfg.num_hidden_layers).map(|_| None).collect(),
+            output_hc_norm: vec![1.0f32; hc_hs],
+            output_hc_down: "output_hc_down.weight".to_string(),
+            output_hc_up: "output_hc_up.weight".to_string(),
+            lm_head_name: "output.weight".to_string(),
+            lm_head_ptr: std::ptr::null_mut(),
+            lm_head_size: 0,
+            lm_head_dsp_va: 0x2000_0000, // non-zero so compute_final_logits hits Method 3 path
+            lm_head_sc_off: 0,
+            state_layout,
+            state_total_bytes,
+            layer_snap_offs: Vec::new(),
+            snap_step_stride: 0,
+            restore_entries: Vec::new(),
+            can_batch_method16: false,
+            inv_freq: vec![1.0f32; cfg.rotary_dim / 2],
+            mem_at_load: None,
+        });
+
+        let state_ptr = va.rpc.alloc_rpcmem(state_total_bytes).unwrap();
+        unsafe { std::ptr::write_bytes(state_ptr, 0, state_total_bytes) };
+        let state_fd = va.rpc.to_fd(state_ptr).unwrap();
+        let state_dsp_va = va
+            .rpc
+            .map_static(state_fd, state_ptr as u64, state_total_bytes)
+            .unwrap();
+
+        let mem_size = size_of::<StepLinkMem>();
+        let mem_ptr = va.rpc.alloc_rpcmem(mem_size).unwrap();
+        unsafe { std::ptr::write_bytes(mem_ptr, 0, mem_size) };
+        let mem_fd = va.rpc.to_fd(mem_ptr).unwrap();
+        let mem_dsp_va = va.rpc.map_static(mem_fd, mem_ptr as u64, mem_size).unwrap();
+
+        let serve_calls = Arc::new(AtomicUsize::new(0));
+        let stop_count = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicBool::new(false));
+        let sc_c = Arc::clone(&serve_calls);
+        let st_c = Arc::clone(&stop_count);
+        let if_c = Arc::clone(&in_flight);
+        let mem_addr = mem_ptr as usize;
+        let serve: crate::step_link::ServeFn = Box::new(move |[_va, mut last, _idle]| {
+            sc_c.fetch_add(1, Ordering::SeqCst);
+            if_c.store(true, Ordering::SeqCst);
+            let m = mem_addr as *mut u8;
+            loop {
+                // SAFETY: mailbox is mapped for the lifetime of `StepLink`, which drops before
+                // `step_link_mem` is freed in `Qwen4MoeHexagonSession::drop`.
+                unsafe {
+                    let cmd_seq = &*(m as *const AtomicU32);
+                    let seq = cmd_seq.load(Ordering::Acquire);
+                    if seq == last {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    let method = *(m as *const u32).add(1);
+                    let done_seq = &*(m.add(1152) as *const AtomicU32);
+                    let rc_ptr = m.add(1156) as *mut i32;
+                    let stop = method == u32::MAX;
+                    if stop {
+                        *rc_ptr = 0;
+                        st_c.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        *rc_ptr = if method == 9 || method == 14 || method == 15 {
+                            0
+                        } else {
+                            -99
+                        };
+                    }
+                    last = seq;
+                    done_seq.store(seq, Ordering::Release);
+                    if stop {
+                        break;
+                    }
+                }
+            }
+            if_c.store(false, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let mut link = unsafe { StepLink::new(mem_ptr.cast(), mem_dsp_va as u32, serve) }.unwrap();
+        link.pause().unwrap();
+
+        let expert_cache = HexagonExpertCache {
+            rpc: Arc::clone(&va.rpc),
+            slabs: Vec::new(),
+            storage: Vec::new(),
+            engine: HexagonCacheEngine::new(cfg.num_hidden_layers, cfg.num_experts, cfg.num_experts_per_tok, 0, 4096, 1),
+            total_bytes: 0,
+        };
+        let dilation = cfg.ple_ngram_size;
+        let state_len = (cfg.ple_conv_kernel - 1) * dilation;
+        let ple_state = Some(PleState::new(cfg.ple_eos_token_id, state_len, dilation, hc_hs));
+
+        let session = Qwen4MoeHexagonSession {
+            max_ctx: kv_cap,
+            pos: 0,
+            pool: Arc::new(CpuPool::new(1)),
+            state_ptr,
+            state_size: state_total_bytes,
+            state_dsp_va,
+            snap_ptr: std::ptr::null_mut(),
+            snap_size: 0,
+            snap_dsp_va: 0,
+            expert_cache,
+            step_link: Some(link),
+            step_link_mem: Some((mem_ptr, mem_dsp_va)),
+            step_link_pause_all,
+            lookahead_enabled: false,
+            lookahead_routers: Vec::new(),
+            prefetch_top: usize::MAX,
+            profile: false,
+            prof_tokens: 0,
+            logits_hash_enabled: false,
+            logits_hash: LOGITS_HASH_INIT,
+            logits_hash_steps: 0,
+            verify_hashes_after: [0u64; 4],
+            verify_hashes_len: 0,
+            lookahead_hidden: vec![0.0f32; hs],
+            lookahead_mixed_b: Vec::new(),
+            lookahead_eids: Vec::new(),
+            lookahead_scratch: Vec::new(),
+            prefill_last_preds: vec![Vec::new(); cfg.num_hidden_layers],
+            recording_prefill_preds: false,
+            ple_state,
+            verify_ple_snaps: PleVerifySnapshots::new(),
+            verify_h_streams_b: Vec::new(),
+            verify_aux_b: Vec::new(),
+            verify_mixed_b: Vec::new(),
+            verify_logits_batch: Vec::new(),
+            last_verify_batch: 0,
+            h_streams: vec![0.0f32; hc_hs],
+            hc_norm_buf: vec![0.0f32; hc_hs],
+            hc_down_act: vec![0.0f32; lr],
+            hc_up_buf: vec![0.0f32; hc_hs],
+            mixed_in: vec![0.0f32; hs],
+            ple_query_n: vec![0.0f32; hc_hs],
+            ple_gv: vec![0.0f32; hc_hs],
+            ple_gv_n: vec![0.0f32; hc_hs],
+            act_q: vec![0i8; hc_hs],
+            act_sc: vec![0.0f32; hc_hs / 32],
+            act_sum: vec![0i32; hc_hs / 32],
+            aux_buf: [0.0f32; 128],
+            logits: vec![0.0f32; cfg.vocab_size],
+            logits_valid: false,
+            model,
+        };
+
+        (
+            va,
+            session,
+            TrackingStepLinkCounters {
+                serve_calls,
+                stop_count,
+                in_flight,
+            },
+            tmp_path,
+        )
+    }
+
+    fn arm_session_step_link(sess: &mut Qwen4MoeHexagonSession) {
+        let link = sess.step_link.as_mut().expect("step_link must be present");
+        link.post(9, &[0u8; STEP_BYTES], &[0.0f32; 128], &[], 0)
+            .unwrap();
+        let mut stats = [0u64; 4];
+        link.wait(&mut stats, None, &mut []).unwrap();
+        assert!(link.is_serving());
+    }
+
+    #[test]
+    fn parse_step_link_pause_all_env_defaults_off_and_accepts_one() {
+        assert!(!parse_step_link_pause_all_env(None));
+        assert!(!parse_step_link_pause_all_env(Some("")));
+        assert!(!parse_step_link_pause_all_env(Some("0")));
+        assert!(!parse_step_link_pause_all_env(Some("false")));
+        assert!(!parse_step_link_pause_all_env(Some("2")));
+        assert!(parse_step_link_pause_all_env(Some("1")));
+    }
+
+    #[test]
+    fn step_link_paused_before_method6_on_reset_export_and_import() {
+        use std::sync::atomic::Ordering;
+
+        let (_va, mut sess, ctr, tmp_path) = make_tracking_step_link_session("m6", false);
+        // Init did 1 self-check serve call and 1 pause STOP.
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 1);
+        assert!(!ctr.in_flight.load(Ordering::SeqCst));
+
+        // 1. reset() unconditionally pauses active StepLink before Method 6 and zeros state.
+        arm_session_step_link(&mut sess);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 2);
+        assert!(ctr.in_flight.load(Ordering::SeqCst));
+        sess.pos = 5;
+        unsafe { *sess.state_ptr = 0x7F };
+        sess.reset();
+        assert!(!ctr.in_flight.load(Ordering::SeqCst));
+        assert!(!sess.step_link.as_ref().unwrap().is_serving());
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 2);
+        assert_eq!(sess.pos, 0);
+        assert_eq!(unsafe { *sess.state_ptr }, 0);
+
+        // Populate patterned state + PLE + logits so export -> import roundtrip verifies exact preservation.
+        sess.pos = 6;
+        let state_slice = unsafe { std::slice::from_raw_parts_mut(sess.state_ptr, sess.state_size) };
+        for (i, chunk) in state_slice.chunks_exact_mut(4).enumerate() {
+            let v = ((i % 97) as f32 - 48.0) * 0.125;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+        if let Some(ple) = sess.ple_state.as_mut() {
+            ple.prev_tokens = [42, 99];
+            for (i, v) in ple.conv_hist.iter_mut().enumerate() {
+                *v = ((i % 31) as f32) * 0.25;
+            }
+            ple.ring_pos = 2;
+        }
+        for (i, l) in sess.logits.iter_mut().enumerate() {
+            *l = (i as f32) * 0.5 - 8.0;
+        }
+        sess.logits_valid = true;
+
+        // 2. export_state() unconditionally pauses active StepLink before Method 6 (0, 1).
+        arm_session_step_link(&mut sess);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 3);
+        assert!(ctr.in_flight.load(Ordering::SeqCst));
+        let mut exported = HandoffState::default();
+        sess.export_state(&mut exported).unwrap();
+        assert!(!ctr.in_flight.load(Ordering::SeqCst));
+        assert!(!sess.step_link.as_ref().unwrap().is_serving());
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 3);
+
+        // Calling export_state() again while already paused must be a no-op on StepLink (no extra STOP).
+        let mut exported_again = HandoffState::default();
+        sess.export_state(&mut exported_again).unwrap();
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 3);
+        assert_eq!(exported.pos, exported_again.pos);
+
+        // 3. import_state() with pos == 0 unconditionally pauses active StepLink before Method 6 (1, 0).
+        sess.reset(); // resets state & pos to 0 (already paused -> no extra STOP)
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 3);
+        arm_session_step_link(&mut sess);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 4);
+        assert!(ctr.in_flight.load(Ordering::SeqCst));
+        sess.import_state(&exported).unwrap();
+        assert!(!ctr.in_flight.load(Ordering::SeqCst));
+        assert!(!sess.step_link.as_ref().unwrap().is_serving());
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 4);
+        assert_eq!(sess.pos, exported.pos);
+
+        // 4. import_state() with pos > 0 (hits drain_dsp_state + Method 6) also pauses active StepLink once.
+        arm_session_step_link(&mut sess);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 5);
+        assert!(ctr.in_flight.load(Ordering::SeqCst));
+        sess.import_state(&exported).unwrap();
+        assert!(!ctr.in_flight.load(Ordering::SeqCst));
+        assert!(!sess.step_link.as_ref().unwrap().is_serving());
+        assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 5);
+
+        // Re-exporting after import must yield bit-identical state and logits.
+        let mut reexported = HandoffState::default();
+        sess.export_state(&mut reexported).unwrap();
+        assert_eq!(reexported.pos, exported.pos);
+        assert_eq!(reexported.layers.len(), exported.layers.len());
+        assert_eq!(reexported.logits.len(), exported.logits.len());
+        for (a, b) in exported.logits.iter().zip(reexported.logits.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+        for (l, (a, b)) in exported.layers.iter().zip(reexported.layers.iter()).enumerate() {
+            match (a, b) {
+                (aegon_core::handoff::LayerState::Kv(akv), aegon_core::handoff::LayerState::Kv(bkv)) => {
+                    assert_eq!(akv.k, bkv.k, "KV K mismatch at layer {l}");
+                    assert_eq!(akv.v, bkv.v, "KV V mismatch at layer {l}");
+                }
+                (
+                    aegon_core::handoff::LayerState::Recurrent(ar),
+                    aegon_core::handoff::LayerState::Recurrent(br),
+                ) => {
+                    assert_eq!(ar.conv.len(), br.conv.len());
+                    assert_eq!(ar.s.len(), br.s.len());
+                    for (x, y) in ar.conv.iter().zip(br.conv.iter()) {
+                        assert_eq!(x.to_bits(), y.to_bits(), "conv mismatch at slot {l}");
+                    }
+                    for (x, y) in ar.s.iter().zip(br.s.iter()) {
+                        assert_eq!(x.to_bits(), y.to_bits(), "s mismatch at slot {l}");
+                    }
+                }
+                _ => panic!("layer variant mismatch at slot {l}"),
+            }
+        }
+
+        // Verify lazy resume still works after import_state pause.
+        arm_session_step_link(&mut sess);
+        assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 6);
+        assert!(ctr.in_flight.load(Ordering::SeqCst));
+
+        drop(sess);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn step_link_pause_all_knob_controls_method3_and_method8() {
+        use std::sync::atomic::Ordering;
+
+        // A. Default (step_link_pause_all == false): Method 8 & Method 3 leave StepLink serving.
+        {
+            let (_va, mut sess, ctr, tmp_path) =
+                make_tracking_step_link_session("knob_off", false);
+            let model = Arc::clone(&sess.model);
+            let mut route = Qwen4RouteOut::default();
+
+            arm_session_step_link(&mut sess);
+            let stops_before = ctr.stop_count.load(Ordering::SeqCst);
+            assert!(ctr.in_flight.load(Ordering::SeqCst));
+
+            sess.invoke_layer_start(&model, 0, 0, false, &mut route)
+                .unwrap();
+            assert!(
+                ctr.in_flight.load(Ordering::SeqCst),
+                "Method 8 must not pause StepLink when AEGON_Q4_STEPLINK_PAUSE_ALL=0"
+            );
+            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before);
+
+            sess.compute_final_logits(&model).unwrap();
+            assert!(
+                ctr.in_flight.load(Ordering::SeqCst),
+                "Method 3 must not pause StepLink when AEGON_Q4_STEPLINK_PAUSE_ALL=0"
+            );
+            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before);
+
+            drop(sess);
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+
+        // B. Enabled (step_link_pause_all == true): Method 8 & Method 3 pause StepLink and
+        // subsequent post() lazily re-arms it; pausing an already-paused link is a no-op.
+        {
+            let (_va, mut sess, ctr, tmp_path) =
+                make_tracking_step_link_session("knob_on", true);
+            let model = Arc::clone(&sess.model);
+            let mut route = Qwen4RouteOut::default();
+
+            // Arm StepLink (Layer 0 MoE), then Layer 1 PLE Method 8 must pause it.
+            arm_session_step_link(&mut sess);
+            let calls_after_l0 = ctr.serve_calls.load(Ordering::SeqCst);
+            let stops_before = ctr.stop_count.load(Ordering::SeqCst);
+            assert!(ctr.in_flight.load(Ordering::SeqCst));
+
+            sess.invoke_layer_start(&model, 1, 0, false, &mut route)
+                .unwrap();
+            assert!(!ctr.in_flight.load(Ordering::SeqCst));
+            assert!(!sess.step_link.as_ref().unwrap().is_serving());
+            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
+
+            // Second Method 8 while already paused is a no-op (no extra STOP).
+            sess.invoke_layer_start(&model, 0, 1, false, &mut route)
+                .unwrap();
+            assert!(!ctr.in_flight.load(Ordering::SeqCst));
+            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 1);
+
+            // Lazy re-arm on next MoE step starts a fresh Method 27 call.
+            arm_session_step_link(&mut sess);
+            assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0 + 1);
+            assert!(ctr.in_flight.load(Ordering::SeqCst));
+
+            // Method 3 (compute_final_logits) must pause StepLink.
+            sess.compute_final_logits(&model).unwrap();
+            assert!(!ctr.in_flight.load(Ordering::SeqCst));
+            assert!(!sess.step_link.as_ref().unwrap().is_serving());
+            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 2);
+
+            // Next token's Layer 0 Method 8 is a no-op (already paused by Method 3).
+            sess.invoke_layer_start(&model, 0, 2, false, &mut route)
+                .unwrap();
+            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before + 2);
+
+            // Re-arming for the next token's MoE layer succeeds cleanly.
+            arm_session_step_link(&mut sess);
+            assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), calls_after_l0 + 2);
+            assert!(ctr.in_flight.load(Ordering::SeqCst));
+
+            drop(sess);
+            let _ = std::fs::remove_file(&tmp_path);
+        }
     }
 }
