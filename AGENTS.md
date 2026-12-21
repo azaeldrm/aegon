@@ -1,0 +1,27 @@
+# AGENTS.md
+
+`aegon`: zero-SDK on-device LLM inference engine. Rust workspace (`crates/aegon-{core,cpu,hexagon,vulkan,abi,probe}`), Hexagon v75 C kernels (`dsp/`), Vulkan compute shaders (`shaders/`), C ABI (`include/aegon.h`), Android benchmark app (`apps/aegon-chat/`), Expo binding (`bindings/expo-aegon/`), and static site (`site/`).
+
+## Build & Verify
+
+- **Host Rust tests (use the dual-GPU runner, not serial `cargo test`):**
+  - **Routine checks (~5–7 min):** `./scripts/test-all.py --quick` — reuses stored CPU-oracle answers in `.local/test-ref-cache/` (shared across worktrees) and skips slow pure-CPU self-tests while the CPU oracle source hash matches the last full pass.
+  - **Pre-commit / pre-merge gate (~29–35 min):** `./scripts/test-all.py --full` — runs all workspace tests (one Vulkan test process per RTX 3090 via `AEGON_VK_DEVICE`, plus core-budgeted CPU/Hexagon-sim pool), fails on any compiler warning, and records the CPU-oracle hash on pass.
+  - **Cache overrides:** `--recompute` (`AEGON_TEST_REF=recompute`) regenerates stored CPU references; `--no-ref-cache` (`AEGON_TEST_REF=off`) bypasses the cache. Never run heavy model work on PC CPU or add tests that recompute a CPU oracle on every run; keep CPU as the source of truth (`crates/aegon-cpu/src/test_ref.rs`) and run at most one Vulkan process per GPU at a time (`AEGON_VK_DEVICE`).
+  - (`crates/aegon-vulkan/build.rs` compiles and `spirv-val`-validates all shaders using NDK shader tools; override paths with `GLSLC` / `SPIRV_*` if needed.)
+- **Android native libs (`libaegon.so`, `libaegon_dsp_skel.so`, `aegon-cli`):** `CARGO_TARGET_DIR=/tmp/aegon-target-<name> ./scripts/build-android.sh /tmp/aegon-android-dist` (needs upstream LLVM in `.toolchain/llvm` via `./scripts/setup-toolchain.sh`). Always pass a private `CARGO_TARGET_DIR` from worktrees or parallel sessions — the default `/tmp/aegon-target` is shared and concurrent builds clobber shader outputs.
+- **Release APK + packaging gate:** `./scripts/build-apk.sh` (builds native libs, syncs into `apps/aegon-chat/`, builds APK, stops Gradle daemon, and runs `./scripts/verify-apk.sh`).
+- **Expo binding:** `npm --prefix bindings/expo-aegon run typecheck` (and `build`).
+- **Website:** see `site/README.md` (`node site/tools/benchmarks.mjs`, `node site/tools/check.mjs`).
+
+## Rules & Invariants
+
+- **Zero proprietary vendor SDKs & zero HMX:** never add Qualcomm Hexagon SDK, QNN, SNPE, LiteRT, `qaic`, vendor AARs, bundled `libcdsprpc.so` (enforced by `scripts/verify-apk.sh`), or HMX ops (HVX + UDMA only).
+- **Zero external Rust dependencies:** keep `Cargo.lock` limited to workspace crates only (`--locked`).
+- **Hexagon ELF32 packaging:** `libaegon_dsp_skel.so` belongs only in `apps/aegon-chat/app/src/main/assets/dsp/`, **never** in `jniLibs/arm64-v8a/`. Keep `android:extractNativeLibs="true"` and `<uses-native-library android:name="libcdsprpc.so" ... />` in `AndroidManifest.xml`.
+- **C ABI (`include/aegon.h`):** keep header signatures, enums, and structs in sync with `crates/aegon-abi`.
+- **Vulkan shaders:** register every new `.comp` shader in `crates/aegon-vulkan/build.rs`. DP4A shaders must keep `aegon_sdot4_acc(uint, uint, int)` so `build.rs` can patch it to `OpSDotAccSat`.
+- **Model packing & disk hygiene:** pack from official first-party BF16 safetensors whenever available (avoid double-quantizing from GGUF); store large multi-GB raw weights under `/srv/data/models/aegon` and symlink into `.local/models/`; keep at most 1–2 scratch packs per mission and remove intermediate packs when done.
+- **Phone benchmarks (S24 Ultra):** single owner at a time; for multi-GB transfers over Tailscale/remote links, pull via resumable rate-limited HTTP (`curl -C - --limit-rate 6M`) rather than unthrottled `adb push`.
+- **Site numbers:** every benchmark figure on `site/` must come from `BENCHMARKS.md` (see `site/README.md`).
+- **Gradle daemons:** direct Gradle commands in `apps/aegon-chat/` must pass `--no-daemon` or run `./gradlew --stop` afterward.
