@@ -37,10 +37,22 @@ typedef enum aegon_pack_profile {
     AEGON_PACK_Q3_S         = 2,
 } aegon_pack_profile_t;
 
+typedef enum aegon_speculative_mode {
+    AEGON_SPECULATIVE_DEFAULT = 0,  /* engine: read-only env AEGON_SPECULATIVE (else ON); session: inherit engine */
+    AEGON_SPECULATIVE_ON      = 1,
+    AEGON_SPECULATIVE_OFF     = 2,
+} aegon_speculative_mode_t;
+
+/* Engine creation options. Zero-initialised structs preserve default behaviour.
+ * Env fallbacks (AEGON_VK_CACHE_PATH, AEGON_MAX_CTX, AEGON_SPECULATIVE) are read-only;
+ * the library never writes these env vars at runtime. */
 typedef struct aegon_engine_opts {
     aegon_backend_t backend;
     uint32_t num_threads;      /* 0 = auto */
-    const char *dsp_lib_dir;   /* directory containing libaegon_dsp_skel.so (optional) */
+    const char *dsp_lib_dir;   /* directory containing libaegon_dsp_skel.so (optional; applied at most once per process before dlopen(libcdsprpc.so)) */
+    const char *vk_cache_path; /* Vulkan pipeline cache file; NULL or "" = default (read-only env AEGON_VK_CACHE_PATH, else temp dir) */
+    uint32_t max_context_len;  /* model-load context cap; 0 = default (read-only env AEGON_MAX_CTX, else 8192; Hexagon caps at 2048) */
+    uint32_t speculative_mode; /* aegon_speculative_mode_t: AEGON_SPECULATIVE_DEFAULT (0), _ON (1), _OFF (2) */
 } aegon_engine_opts_t;
 
 typedef struct aegon_session_opts {
@@ -49,6 +61,10 @@ typedef struct aegon_session_opts {
     float top_p;               /* e.g. 0.95 */
     uint32_t top_k;            /* e.g. 64, 0 = disabled */
     uint64_t seed;
+    uint32_t speculative_mode; /* aegon_speculative_mode_t: 0 = inherit engine setting, 1 = ON, 2 = OFF.
+                                * If a session requests ON when the backend's speculative verification buffers
+                                * cannot be reserved (e.g. under tight memory or when unavailable), decoding
+                                * falls back cleanly to non-speculative steps. */
 } aegon_session_opts_t;
 
 typedef struct aegon_stats {

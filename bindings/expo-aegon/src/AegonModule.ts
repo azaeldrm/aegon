@@ -67,6 +67,9 @@ export interface ExpoAegonNativeModule {
     backend?: string;
     numThreads?: number;
     dspLibDir?: string;
+    vkCachePath?: string;
+    maxContextLen?: number;
+    speculativeMode?: string;
   }): Promise<string>;
   destroyEngine(engineId: string): Promise<void>;
 
@@ -82,6 +85,7 @@ export interface ExpoAegonNativeModule {
       topP?: number;
       topK?: number;
       seed?: number;
+      speculativeMode?: string;
     }
   ): Promise<string>;
   setDraftModel(sessionId: string, draftModelDir: string | null): Promise<void>;
