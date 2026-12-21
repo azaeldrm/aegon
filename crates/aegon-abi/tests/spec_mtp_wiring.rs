@@ -39,6 +39,7 @@ use aegon_core::quant::f16_to_f32;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::mtp_gemma4::FastGemma4MtpDrafter;
 use aegon_cpu::mtp_qwen35::FastQwen35MtpDrafter;
+use aegon_cpu::test_ref::{RefKeyBuilder, get_or_compute};
 use aegon_vulkan::{
     Gemma4VulkanModel, Gemma4VulkanSession, Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter,
     Qwen35VulkanModel, Qwen35VulkanSession,
@@ -429,27 +430,67 @@ fn check_vk_vs_cpu_reference<FNew>(
 ) where
     FNew: FnMut(f32, u64, bool, Option<&str>) -> *mut AegonSession,
 {
-    let Some(cpu_guard) = CpuModelGuard::open(model_path, 12) else {
+    if !Path::new(model_path).is_file() {
+        eprintln!("[skip] model file missing: {model_path}");
+        return;
+    }
+    let prompt = format_turn1(is_qwen, "What is the capital of France? Answer in one short sentence.");
+    let mut kb = RefKeyBuilder::new("spec_mtp_wiring::check_vk_vs_cpu_reference");
+    kb.field_path("model", Path::new(model_path))
+        .field_bool("is_qwen", is_qwen)
+        .field_str("prompt", &prompt)
+        .field_u64("max_ctx", 1024)
+        .field_u64("max_new", 24)
+        .field_f32("temp", 0.0)
+        .field_u64("seed", 42);
+    let key = kb.finish();
+
+    let cpu_out: Option<(Vec<u32>, String)> = get_or_compute(
+        "spec_mtp_wiring",
+        &key,
+        |val: &Option<(Vec<u32>, String)>, w| {
+            w.write_bool(val.is_some());
+            if let Some((toks, text)) = val {
+                w.write_u32_slice(toks);
+                w.write_str(text);
+            }
+        },
+        |r| {
+            let present = r.read_bool()?;
+            if present {
+                Some(Some((r.read_u32_vec()?, r.read_str()?)))
+            } else {
+                Some(None)
+            }
+        },
+        || {
+            let Some(cpu_guard) = CpuModelGuard::open(model_path, 12) else {
+                return None;
+            };
+            let s_cpu = cpu_guard.create_session(1024, 0.0, 42, false, None);
+            let out = run_generate(s_cpu, &prompt, 24);
+            unsafe { aegon_session_destroy(s_cpu) };
+            Some((out.tokens, out.text))
+        },
+    );
+    let Some((cpu_tokens, cpu_text)) = cpu_out else {
         return;
     };
-    let prompt = format_turn1(is_qwen, "What is the capital of France? Answer in one short sentence.");
-    let s_cpu = cpu_guard.create_session(1024, 0.0, 42, false, None);
+
     let s_vk = make_vk_session(0.0, 42, true, Some(draft_dir));
-    let cpu_out = run_generate(s_cpu, &prompt, 24);
     let vk_out = run_generate(s_vk, &prompt, 24);
     unsafe {
-        aegon_session_destroy(s_cpu);
         aegon_session_destroy(s_vk);
     }
     assert!(
-        cpu_out.text.to_ascii_lowercase().contains("paris")
+        cpu_text.to_ascii_lowercase().contains("paris")
             && vk_out.text.to_ascii_lowercase().contains("paris"),
         "[{label}] CPU/Vulkan reference check failed:\n  CPU: {:?}\n  VK:  {:?}",
-        cpu_out.text,
+        cpu_text,
         vk_out.text
     );
-    let n = cpu_out.tokens.len().min(vk_out.tokens.len());
-    let matches = cpu_out.tokens[..n]
+    let n = cpu_tokens.len().min(vk_out.tokens.len());
+    let matches = cpu_tokens[..n]
         .iter()
         .zip(&vk_out.tokens[..n])
         .filter(|(a, b)| a == b)
@@ -457,7 +498,7 @@ fn check_vk_vs_cpu_reference<FNew>(
     assert!(
         matches * 100 >= n * 50,
         "[{label}] Vulkan MTP diverged from CPU reference ({matches}/{n}):\n  CPU: {:?}\n  VK:  {:?}",
-        cpu_out.text,
+        cpu_text,
         vk_out.text
     );
     eprintln!(

@@ -14,7 +14,48 @@ use aegon_core::quant::{
 };
 use aegon_core::weights::{WeightSource, aegon_expert_matrix_stride};
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
+use aegon_cpu::test_ref::{RefKeyBuilder, load_cached, store_cached};
 use aegon_vulkan::qwen35_vk::{Qwen35VulkanModel, Qwen35VulkanSession};
+
+fn get_or_compute_qwen35_cpu_logits(
+    mp: &Path,
+    label: &str,
+    case: &str,
+    max_ctx: usize,
+    ids: &[u32],
+    cpu_sess_slot: &mut Option<Option<Qwen35CpuSession>>,
+    allow_load_skip: bool,
+) -> Option<Vec<f32>> {
+    let mut kb = RefKeyBuilder::new("gqa_dense::qwen35_cpu_logits");
+    kb.field_path("model", mp)
+        .field_str("case", case)
+        .field_u64("max_ctx", max_ctx as u64)
+        .field_u32_slice("ids", ids);
+    let key = kb.finish();
+
+    if let Some(logits) = load_cached("gqa_dense", &key, |r| r.read_f32_vec()) {
+        return Some(logits);
+    }
+
+    let sess_opt = cpu_sess_slot.get_or_insert_with(|| {
+        let ws_cpu = WeightSource::open(mp).expect("open cpu model");
+        match Qwen35CpuModel::load(ws_cpu) {
+            Ok(m) => Some(Qwen35CpuSession::new(Arc::new(m), max_ctx, 8)),
+            Err(e) if allow_load_skip => {
+                eprintln!("[{label}] CPU oracle skipped (not yet updated): {e}");
+                None
+            }
+            Err(e) => panic!("load cpu model {label}: {e}"),
+        }
+    });
+    let cs = sess_opt.as_mut()?;
+    cs.reset();
+    for (i, &tid) in ids.iter().enumerate() {
+        cs.forward_token(tid, i + 1 == ids.len()).unwrap();
+    }
+    store_cached("gqa_dense", &key, &cs.logits, |v, w| w.write_f32_slice(v));
+    Some(cs.logits.clone())
+}
 
 struct Rng(u64);
 impl Rng {
@@ -659,17 +700,8 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
         kv_8192 as f64 / (1024.0 * 1024.0),
     );
 
-    let ws_cpu = WeightSource::open(mp).expect("open cpu model");
-    let cpu_model = match Qwen35CpuModel::load(ws_cpu) {
-        Ok(m) => Some(Arc::new(m)),
-        Err(e) => {
-            eprintln!("[{label}] CPU oracle skipped (not yet updated): {e}");
-            None
-        }
-    };
-
     let mut vk_sess = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).expect("vk session");
-    let mut cpu_sess = cpu_model.as_ref().map(|m| Qwen35CpuSession::new(Arc::clone(m), max_ctx, 8));
+    let mut cpu_sess_slot: Option<Option<Qwen35CpuSession>> = None;
 
     let cases = ["raw_france", "chat_math", "chat_code", "chat_think", "needle"];
     for case in cases {
@@ -726,17 +758,21 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
         let cpu_len_cap = if vk_model.cfg.hidden_size >= 4096 { 16 } else { 64 };
         let mut cos_cpu_str = String::from("n/a");
         let mut cos_cpu_bf16_str = String::from("n/a");
-        if let Some(cs) = cpu_sess.as_mut() {
-            if ids.len() <= cpu_len_cap {
-                cs.reset();
-                for (i, &tid) in ids.iter().enumerate() {
-                    cs.forward_token(tid, i + 1 == ids.len()).unwrap();
-                }
-                let cos_cpu = cosine_sim(&vk_logits0, &cs.logits);
-                let cpu_tok0 = argmax(&cs.logits);
+        if ids.len() <= cpu_len_cap {
+            if let Some(cpu_logits) = get_or_compute_qwen35_cpu_logits(
+                mp,
+                label,
+                case,
+                max_ctx,
+                &ids,
+                &mut cpu_sess_slot,
+                true,
+            ) {
+                let cos_cpu = cosine_sim(&vk_logits0, &cpu_logits);
+                let cpu_tok0 = argmax(&cpu_logits);
                 cos_cpu_str = format!("{cos_cpu:.6} (tok0 vk={} cpu={})", vk_gen[0], cpu_tok0);
                 if let Some(r0) = bf16_row0.as_ref() {
-                    cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cs.logits, r0));
+                    cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cpu_logits, r0));
                 }
                 // If batched DP4A prefill diverges slightly more than 0.99 (e.g. Q3M activation quant),
                 // verify token-by-token Vulkan vs CPU as well.
@@ -745,7 +781,7 @@ fn run_real_model_oracle(model_path: &str, ref_prefix: &str, label: &str) {
                     for (i, &tid) in ids.iter().enumerate() {
                         vk_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
                     }
-                    let cos_seq_cpu = cosine_sim(&vk_sess.logits, &cs.logits);
+                    let cos_seq_cpu = cosine_sim(&vk_sess.logits, &cpu_logits);
                     let seq_tok0 = argmax(&vk_sess.logits);
                     eprintln!(
                         "[{label} {case}] seq_vk_vs_cpu={cos_seq_cpu:.6} (tok0 seq={seq_tok0} pf={} cpu={cpu_tok0})",
@@ -1421,10 +1457,7 @@ fn real_minicpm5_15b_q3m() {
     );
 
     let mut vk_sess = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).expect("vk session");
-
-    let ws_cpu = WeightSource::open(mp).expect("open cpu model");
-    let cpu_model = Arc::new(Qwen35CpuModel::load(ws_cpu).expect("load cpu model"));
-    let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 8);
+    let mut cpu_sess_slot: Option<Option<Qwen35CpuSession>> = None;
 
     let cases = ["raw_france", "chat_math", "chat_code", "chat_think", "needle"];
     for case in cases {
@@ -1485,15 +1518,21 @@ fn real_minicpm5_15b_q3m() {
         let mut cos_cpu_str = String::from("n/a");
         let mut cos_cpu_bf16_str = String::from("n/a");
         if ids.len() <= 48 {
-            cpu_sess.reset();
-            for (i, &tid) in ids.iter().enumerate() {
-                cpu_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
-            }
-            let cos_cpu = cosine_sim(&vk_logits0, &cpu_sess.logits);
-            let cpu_tok0 = argmax(&cpu_sess.logits);
+            let cpu_logits = get_or_compute_qwen35_cpu_logits(
+                mp,
+                label,
+                case,
+                max_ctx,
+                &ids,
+                &mut cpu_sess_slot,
+                false,
+            )
+            .expect("minicpm5-15b cpu logits");
+            let cos_cpu = cosine_sim(&vk_logits0, &cpu_logits);
+            let cpu_tok0 = argmax(&cpu_logits);
             cos_cpu_str = format!("{cos_cpu:.6} (tok0 vk={} cpu={})", vk_gen[0], cpu_tok0);
             if let Some(r0) = bf16_row0.as_ref() {
-                cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cpu_sess.logits, r0));
+                cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cpu_logits, r0));
             }
             if cos_cpu <= 0.99 {
                 vk_sess.reset();
@@ -1501,7 +1540,7 @@ fn real_minicpm5_15b_q3m() {
                     vk_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
                 }
                 let cos_seq_pf = cosine_sim(&vk_sess.logits, &vk_logits0);
-                let cos_seq_cpu = cosine_sim(&vk_sess.logits, &cpu_sess.logits);
+                let cos_seq_cpu = cosine_sim(&vk_sess.logits, &cpu_logits);
                 let cos_seq_bf16 = bf16_row0.as_ref().map(|r0| cosine_sim(&vk_sess.logits, r0));
                 eprintln!(
                     "[{label} {case}] diag: seq_vs_pf={cos_seq_pf:.6} seq_vs_cpu={cos_seq_cpu:.6} seq_vs_bf16={:?} tok0(seq={} pf={} cpu={cpu_tok0})",
@@ -2235,9 +2274,7 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
     );
 
     let mut vk_sess = Qwen35VulkanSession::new(Arc::clone(&vk_model), max_ctx).expect("vk session");
-    let ws_cpu = WeightSource::open(mp).expect("open cpu model");
-    let cpu_model = Arc::new(Qwen35CpuModel::load(ws_cpu).expect("load cpu model"));
-    let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), max_ctx, 8);
+    let mut cpu_sess_slot: Option<Option<Qwen35CpuSession>> = None;
 
     let cases = ["raw_france", "chat_math", "chat_code", "chat_think", "needle"];
     for case in cases {
@@ -2305,22 +2342,28 @@ fn run_real_lfm_model(model_path: &str, ref_prefix: &str, label: &str, needle_ma
         let mut cos_cpu_str = String::from("n/a");
         let mut cos_cpu_bf16_str = String::from("n/a");
         if ids.len() <= 64 {
-            cpu_sess.reset();
-            for (i, &tid) in ids.iter().enumerate() {
-                cpu_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
-            }
-            let cos_cpu = cosine_sim(&vk_logits0, &cpu_sess.logits);
-            let cpu_tok0 = argmax(&cpu_sess.logits);
+            let cpu_logits = get_or_compute_qwen35_cpu_logits(
+                mp,
+                label,
+                case,
+                max_ctx,
+                &ids,
+                &mut cpu_sess_slot,
+                false,
+            )
+            .expect("lfm cpu logits");
+            let cos_cpu = cosine_sim(&vk_logits0, &cpu_logits);
+            let cpu_tok0 = argmax(&cpu_logits);
             cos_cpu_str = format!("{cos_cpu:.6} (tok0 vk={} cpu={})", vk_gen[0], cpu_tok0);
             if let Some(r0) = bf16_row0.as_ref() {
-                cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cpu_sess.logits, r0));
+                cos_cpu_bf16_str = format!("{:.6}", cosine_sim(&cpu_logits, r0));
             }
             if cos_cpu <= 0.99 {
                 vk_sess.reset();
                 for (i, &tid) in ids.iter().enumerate() {
                     vk_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
                 }
-                let cos_seq_cpu = cosine_sim(&vk_sess.logits, &cpu_sess.logits);
+                let cos_seq_cpu = cosine_sim(&vk_sess.logits, &cpu_logits);
                 let cos_seq_pf = cosine_sim(&vk_sess.logits, &vk_logits0);
                 let cos_seq_bf16 = bf16_row0.as_ref().map(|r0| cosine_sim(&vk_sess.logits, r0));
                 eprintln!(

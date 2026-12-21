@@ -17,6 +17,7 @@ use aegon_core::json::parse_json;
 use aegon_core::quant::{q4_g32_scales_offset, q4_g32_total_bytes, quantize_row_q4_g32};
 use aegon_core::weights::WeightSource;
 use aegon_cpu::dspark::{DSparkCpuDrafter, DSparkQuantFormat, DSparkTargetHead};
+use aegon_cpu::test_ref::{RefKeyBuilder, get_or_compute};
 use aegon_hexagon::dspark_dsp::{
     DSPARK_DEFAULT_KV_WINDOW, DSPARK_LM_HEAD_PLAIN, DSPARK_LM_HEAD_STRIPED, DSPARK_SUBOP_DRAFT,
     DSPARK_SUBOP_INGEST, DSparkDesc, DSparkKvLayout, DSparkOut, DSparkSlabLayout,
@@ -36,7 +37,7 @@ fn build_dspark_host_driver() -> &'static PathBuf {
         let tmp = std::env::temp_dir();
         let pid = std::process::id();
         let src_path = tmp.join(format!("aegon_dspark_hvx_driver_{pid}.c"));
-        let bin_path = tmp.join("aegon_dspark_hvx_driver");
+        let bin_path = tmp.join(format!("aegon_dspark_hvx_driver_{pid}"));
 
         let driver = r#"
 #define _GNU_SOURCE
@@ -890,19 +891,6 @@ fn run_real_model_parity(
     assert_eq!((lm_r, lm_c), (cfg.vocab_size, cfg.hidden_size));
     stripe_q4_g32_in_place(&mut lm_striped, cfg.vocab_size, cfg.hidden_size);
 
-    // CPU Q4G32 reference drafter on the exact same target WeightSource
-    let ws_cpu = WeightSource::open(&aegon_path).expect("open target aegon for cpu");
-    let target_head = DSparkTargetHead::from_weight_source(ws_cpu);
-    let mut cpu = DSparkCpuDrafter::load(
-        &dspark_dir,
-        target_head,
-        DSparkQuantFormat::Q4G32,
-        DSPARK_DEFAULT_KV_WINDOW + cfg.block_size,
-        6,
-    )
-    .expect("cpu dspark q4");
-    cpu.set_context_window(Some(DSPARK_DEFAULT_KV_WINDOW));
-
     // Spawn host HVX emulator
     let mut emu = EmuDSpark::spawn(
         tag,
@@ -919,17 +907,52 @@ fn run_real_model_parity(
 
     // Ingest in two chunks to exercise incremental ingestion (host path then device VA path)
     let split = prompt_len / 2;
-    cpu.ingest_aux_context(0, split, &aux_all[..split * cfg.aux_dim()]).unwrap();
-    cpu.ingest_aux_context(split, prompt_len - split, &aux_all[split * cfg.aux_dim()..])
-        .unwrap();
-
     emu.ingest(0, split, &aux_all[..split * cfg.aux_dim()], false);
     emu.ingest(split, prompt_len - split, &aux_all[split * cfg.aux_dim()..], true);
 
     let full_k = *k_values.iter().max().unwrap();
-    let cpu_det = cpu.draft_detailed(anchor_tok, full_k).unwrap();
-    let (cpu_toks, cpu_probs, cpu_logits) =
-        (cpu_det.tokens, cpu_det.conf_probs, cpu_det.conf_logits);
+
+    // CPU Q4G32 reference drafter on the exact same target WeightSource (cached by inputs + CPU oracle hash)
+    let mut kb = RefKeyBuilder::new("dspark_dsp::real_model_parity_cpu_q4");
+    kb.field_path("dspark_dir", &dspark_dir)
+        .field_path("target_aegon", &aegon_path)
+        .field_path("ref_json", &ref_json)
+        .field_path("ref_aux", &ref_aux)
+        .field_u64("kv_window", DSPARK_DEFAULT_KV_WINDOW as u64)
+        .field_u64("prompt_len", prompt_len as u64)
+        .field_u64("split", split as u64)
+        .field_u64("anchor_tok", anchor_tok as u64)
+        .field_u64("full_k", full_k as u64);
+    let key = kb.finish();
+
+    let (cpu_toks, cpu_probs, cpu_logits) = get_or_compute(
+        "dspark_dsp",
+        &key,
+        |(toks, probs, logits): &(Vec<u32>, Vec<f32>, Vec<f32>), w| {
+            w.write_u32_slice(toks);
+            w.write_f32_slice(probs);
+            w.write_f32_slice(logits);
+        },
+        |r| Some((r.read_u32_vec()?, r.read_f32_vec()?, r.read_f32_vec()?)),
+        || {
+            let ws_cpu = WeightSource::open(&aegon_path).expect("open target aegon for cpu");
+            let target_head = DSparkTargetHead::from_weight_source(ws_cpu);
+            let mut cpu = DSparkCpuDrafter::load(
+                &dspark_dir,
+                target_head,
+                DSparkQuantFormat::Q4G32,
+                DSPARK_DEFAULT_KV_WINDOW + cfg.block_size,
+                6,
+            )
+            .expect("cpu dspark q4");
+            cpu.set_context_window(Some(DSPARK_DEFAULT_KV_WINDOW));
+            cpu.ingest_aux_context(0, split, &aux_all[..split * cfg.aux_dim()]).unwrap();
+            cpu.ingest_aux_context(split, prompt_len - split, &aux_all[split * cfg.aux_dim()..])
+                .unwrap();
+            let cpu_det = cpu.draft_detailed(anchor_tok, full_k).unwrap();
+            (cpu_det.tokens, cpu_det.conf_probs, cpu_det.conf_logits)
+        },
+    );
     let (emu_full_toks, emu_full_logits, emu_full_probs) = emu.draft(anchor_tok, &anchor_embed, full_k);
 
     let exact_matches = cpu_toks

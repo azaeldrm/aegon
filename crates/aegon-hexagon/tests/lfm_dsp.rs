@@ -25,6 +25,7 @@ use aegon_core::weights::WeightSource;
 use aegon_cpu::kernels::gemv_view_pool;
 use aegon_cpu::pool::CpuPool;
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
+use aegon_cpu::test_ref::{RefKeyBuilder, get_or_compute};
 use aegon_hexagon::qwen35_dsp::{
     HEXAGON_MAX_MAPPED_RPCMEM_BYTES, QWEN35_LAYER_FULL_ATTN, QWEN35_LAYER_SHORTCONV,
     QWEN35_LAYER_SLIDING_ATTN, QWEN35_SLAB_FLAG_DUAL_ROPE, QWEN35_SLAB_FLAG_HEAD_GATE,
@@ -942,12 +943,31 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     let ws = WeightSource::open(Path::new(LFM3_Q4_PATH)).unwrap();
     let cfg = ws.load_qwen35_config().unwrap();
     let model = std::sync::Arc::new(Qwen35CpuModel::load(ws).unwrap());
-    let mut sess_a = Qwen35CpuSession::new(std::sync::Arc::clone(&model), 320, 4);
-    // Prefill 265 tokens (> sliding window 256!)
+    // Prefill 265 tokens (> sliding window 256!) + 1 follow-up token on CPU (cached by inputs + CPU oracle hash)
     let prompt: Vec<u32> = (0..265u32).map(|i| 100 + (i * 37) % 1000).collect();
-    sess_a.prefill_tokens(&prompt).unwrap();
-    let mut exported = HandoffState::default();
-    sess_a.export_state(&mut exported).unwrap();
+    let mut kb = RefKeyBuilder::new("lfm_dsp::lfm3_handoff_cpu_prefill");
+    kb.field_path("model", Path::new(LFM3_Q4_PATH))
+        .field_u64("max_ctx", 320)
+        .field_u32_slice("prompt", &prompt)
+        .field_u64("followup_tok", 42);
+    let key = kb.finish();
+    let (exported, sess_a_logits_42) = get_or_compute(
+        "lfm_dsp",
+        &key,
+        |(st, logits): &(HandoffState, Vec<f32>), w| {
+            w.write_handoff_state(st);
+            w.write_f32_slice(logits);
+        },
+        |r| Some((r.read_handoff_state()?, r.read_f32_vec()?)),
+        || {
+            let mut sess_a = Qwen35CpuSession::new(std::sync::Arc::clone(&model), 320, 4);
+            sess_a.prefill_tokens(&prompt).unwrap();
+            let mut st = HandoffState::default();
+            sess_a.export_state(&mut st).unwrap();
+            sess_a.forward_token(42, true).unwrap();
+            (st, sess_a.logits.clone())
+        },
+    );
     assert_eq!(exported.pos, 265);
     assert_eq!(exported.layers.len(), 24);
     // Check layer kinds in exported HandoffState
@@ -1017,11 +1037,10 @@ fn test_lfm3_and_lfm25_handoff_roundtrip_with_cpu_oracle() {
     sess_direct.import_state(&exported).unwrap();
     let mut sess_b = Qwen35CpuSession::new(std::sync::Arc::clone(&model), 320, 4);
     sess_b.import_state(&re_exported).unwrap();
-    sess_a.forward_token(42, true).unwrap();
     sess_direct.forward_token(42, true).unwrap();
     sess_b.forward_token(42, true).unwrap();
     assert_exact_f32_bits(&sess_direct.logits, &sess_b.logits, "LFM3 pos=265 CPU->Hex->Vhf->CPU vs CPU->CPU");
-    let c = cos_sim(&sess_a.logits, &sess_b.logits);
+    let c = cos_sim(&sess_a_logits_42, &sess_b.logits);
     eprintln!("[lfm3-handoff pos=265] FP32-KV vs FP16-Vhf-roundtrip cos={c:.6}");
     assert!(c > 0.9995, "LFM3 post-handoff (pos=265) logits cosine too low: {c}");
 
@@ -1474,8 +1493,34 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
     // 2. Compare pos=265 output against independent Rust CPU oracle (real weights, wrapped sliding window!)
     let mut all_cpu_toks = prompt.clone();
     all_cpu_toks.extend_from_slice(&verify_toks[..4]);
-    let cpu_outs = run_lfm3_3layer_cpu_oracle(&ws, &built.cfg, &all_cpu_toks);
-    let c264 = cos_sim(&last_prefill_h, &cpu_outs[264]);
+    let mut kb = RefKeyBuilder::new("lfm_dsp::lfm3_3layer_cpu_oracle");
+    kb.field_path("model", Path::new(LFM3_Q4_PATH))
+        .field_u32_slice("layers", &[0, 2, 4])
+        .field_u32_slice("tokens", &all_cpu_toks);
+    let key = kb.finish();
+    let cpu_tail: Vec<Vec<f32>> = get_or_compute(
+        "lfm_dsp",
+        &key,
+        |vecs: &Vec<Vec<f32>>, w| {
+            w.write_usize(vecs.len());
+            for v in vecs {
+                w.write_f32_slice(v);
+            }
+        },
+        |r| {
+            let n = r.read_usize()?;
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                out.push(r.read_f32_vec()?);
+            }
+            Some(out)
+        },
+        || {
+            let full = run_lfm3_3layer_cpu_oracle(&ws, &built.cfg, &all_cpu_toks);
+            full[264..269].to_vec()
+        },
+    );
+    let c264 = cos_sim(&last_prefill_h, &cpu_tail[0]);
     eprintln!("[lfm3-dsp vs cpu] pos=264 (wrapped sliding window 256) cos={c264:.6}");
     assert!(c264 > 0.999, "LFM3 pos=264 DSP vs CPU cosine too low: {c264}");
 
@@ -1497,7 +1542,7 @@ fn test_lfm3_real_layers_dsp_vs_cpu_and_sliding_wrap_rollback() {
         assert_eq!(rc, 0);
         let h_out = bytes_to_f32_vec(&outs[0]);
         if t < 4 {
-            let ct = cos_sim(&h_out, &cpu_outs[265 + t]);
+            let ct = cos_sim(&h_out, &cpu_tail[1 + t]);
             assert!(ct > 0.999, "LFM3 pos={} DSP vs CPU cos={ct}", 265 + t);
         }
         seq_h.push(h_out);
@@ -1962,156 +2007,194 @@ fn test_lfm25_real_layers_moe_shortconv_fullattn_vs_cpu_and_rollback() {
     l3d.state_dsp_va = state_va;
 
     // Load only the experts actually routed on our 4 test tokens + followup (keeps emulator RAM tiny & fast!)
-    // Pre-compute CPU oracle for layers 0, 2, 3 to get both reference hidden states AND exact active expert set!
+    // Pre-compute CPU oracle for layers 0, 2, 3 (cached by inputs + CPU oracle hash) to get both
+    // reference hidden states AND exact active expert set!
     let toks: [u32; 4] = [101, 202, 303, 404];
     let followup_tok: u32 = 505;
-    let pool = CpuPool::new(4);
-    let mut cpu_l0_sc = vec![0.0f32; (k_len - 1) * hs];
-    let mut cpu_l2_k: Vec<Vec<f32>> = Vec::new();
-    let mut cpu_l2_v: Vec<Vec<f32>> = Vec::new();
-    let mut cpu_l3_sc = vec![0.0f32; (k_len - 1) * hs];
-    let mut cpu_final = Vec::new();
-    let mut active_exps: [std::collections::BTreeSet<usize>; 2] = Default::default();
+    let mut kb = RefKeyBuilder::new("lfm_dsp::lfm25_3layer_cpu_oracle");
+    kb.field_path("model", Path::new(LFM25_Q4_PATH))
+        .field_u32_slice("layers", &[0, 2, 3])
+        .field_u32_slice("toks", &toks)
+        .field_u64("followup_tok", followup_tok as u64);
+    let key = kb.finish();
 
-    for (pos, &tok) in toks.iter().chain(std::iter::once(&followup_tok)).enumerate() {
-        let mut h = vec![0.0f32; hs];
-        ws.lookup_row_f32("token_embd.weight", tok as usize, &mut h).unwrap();
-
-        // Layer 0: Dense ShortConv
-        {
-            let an = ws.read_f32_vec("blk.0.attn_norm.weight").unwrap();
-            let pan = ws.read_f32_vec("blk.0.post_attention_norm.weight").unwrap();
-            let n = rmsnorm_cpu(&h, &an, cfg.rms_norm_eps);
-            let bcx = gemv_cpu_weight(&pool, &ws, "blk.0.shortconv.in_proj.weight", &n, 3 * hs);
-            let cw = ws.read_f32_vec("blk.0.shortconv.conv.weight").unwrap();
-            let mut y = vec![0.0f32; hs];
-            for d in 0..hs {
-                let u = bcx[d] * bcx[2 * hs + d];
-                let mut acc = 0.0f32;
-                for j in 0..(k_len - 1) { acc += cpu_l0_sc[j * hs + d] * cw[d * k_len + j]; }
-                acc += u * cw[d * k_len + (k_len - 1)];
-                y[d] = bcx[hs + d] * acc;
-                for j in 0..(k_len - 2) { cpu_l0_sc[j * hs + d] = cpu_l0_sc[(j + 1) * hs + d]; }
-                cpu_l0_sc[(k_len - 2) * hs + d] = u;
-            }
-            let op = gemv_cpu_weight(&pool, &ws, "blk.0.shortconv.out_proj.weight", &y, hs);
-            for i in 0..hs { h[i] += op[i]; }
-            let mn = rmsnorm_cpu(&h, &pan, cfg.rms_norm_eps);
-            let fg = gemv_cpu_weight(&pool, &ws, "blk.0.ffn_gate.weight", &mn, inter);
-            let fu = gemv_cpu_weight(&pool, &ws, "blk.0.ffn_up.weight", &mn, inter);
-            let act: Vec<f32> = fg.iter().zip(fu.iter()).map(|(&g, &u)| silu_f32(g) * u).collect();
-            let fd = gemv_cpu_weight(&pool, &ws, "blk.0.ffn_down.weight", &act, hs);
-            for i in 0..hs { h[i] += fd[i]; }
-        }
-
-        // Layers 2 (MoE FullAttn) and 3 (MoE ShortConv)
-        for (mi, &l) in [2usize, 3usize].iter().enumerate() {
-            let p = format!("blk.{l}");
-            let an = ws.read_f32_vec(&format!("{p}.attn_norm.weight")).unwrap();
-            let pan = ws.read_f32_vec(&format!("{p}.post_attention_norm.weight")).unwrap();
-            let n = rmsnorm_cpu(&h, &an, cfg.rms_norm_eps);
-            let op = if l == 2 {
-                let qn = ws.read_f32_vec(&format!("{p}.attn_q_norm.weight")).unwrap();
-                let kn = ws.read_f32_vec(&format!("{p}.attn_k_norm.weight")).unwrap();
-                let mut q = gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_q.weight"), &n, q_dim);
-                let mut k = gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_k.weight"), &n, kv_dim);
-                let v = gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_v.weight"), &n, kv_dim);
-                for head in 0..cfg.num_attention_heads {
-                    let sl = &mut q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-                    let nm = rmsnorm_cpu(sl, &qn, cfg.rms_norm_eps);
-                    sl.copy_from_slice(&nm);
-                    apply_rope_cpu(sl, cfg.rotary_dim, pos, cfg.rope_theta);
+    let (cpu_final, active_exps): (Vec<Vec<f32>>, [std::collections::BTreeSet<usize>; 2]) =
+        get_or_compute(
+            "lfm_dsp",
+            &key,
+            |(finals, exps): &(Vec<Vec<f32>>, [std::collections::BTreeSet<usize>; 2]), w| {
+                w.write_usize(finals.len());
+                for v in finals {
+                    w.write_f32_slice(v);
                 }
-                for head in 0..cfg.num_key_value_heads {
-                    let sl = &mut k[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-                    let nm = rmsnorm_cpu(sl, &kn, cfg.rms_norm_eps);
-                    sl.copy_from_slice(&nm);
-                    apply_rope_cpu(sl, cfg.rotary_dim, pos, cfg.rope_theta);
+                for set in exps {
+                    let ids: Vec<u32> = set.iter().map(|&e| e as u32).collect();
+                    w.write_u32_slice(&ids);
                 }
-                cpu_l2_k.push(k);
-                cpu_l2_v.push(v);
-                let gqa = cfg.num_attention_heads / cfg.num_key_value_heads;
-                let mut attn_out = vec![0.0f32; q_dim];
-                for head in 0..cfg.num_attention_heads {
-                    let kvh = head / gqa;
-                    let qh = &q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-                    let mut scs = Vec::with_capacity(pos + 1);
-                    let mut mx = f32::NEG_INFINITY;
-                    for t in 0..=pos {
-                        let kh = &cpu_l2_k[t][kvh * cfg.head_dim..(kvh + 1) * cfg.head_dim];
-                        let s = qh.iter().zip(kh.iter()).map(|(&a, &b)| a * b).sum::<f32>() * cfg.attention_scale;
-                        if s > mx { mx = s; }
-                        scs.push(s);
+            },
+            |r| {
+                let nf = r.read_usize()?;
+                let mut finals = Vec::with_capacity(nf);
+                for _ in 0..nf {
+                    finals.push(r.read_f32_vec()?);
+                }
+                let e0: std::collections::BTreeSet<usize> =
+                    r.read_u32_vec()?.into_iter().map(|x| x as usize).collect();
+                let e1: std::collections::BTreeSet<usize> =
+                    r.read_u32_vec()?.into_iter().map(|x| x as usize).collect();
+                Some((finals, [e0, e1]))
+            },
+            || {
+                let pool = CpuPool::new(4);
+                let mut cpu_l0_sc = vec![0.0f32; (k_len - 1) * hs];
+                let mut cpu_l2_k: Vec<Vec<f32>> = Vec::new();
+                let mut cpu_l2_v: Vec<Vec<f32>> = Vec::new();
+                let mut cpu_l3_sc = vec![0.0f32; (k_len - 1) * hs];
+                let mut cpu_final = Vec::new();
+                let mut active_exps: [std::collections::BTreeSet<usize>; 2] = Default::default();
+
+                for (pos, &tok) in toks.iter().chain(std::iter::once(&followup_tok)).enumerate() {
+                    let mut h = vec![0.0f32; hs];
+                    ws.lookup_row_f32("token_embd.weight", tok as usize, &mut h).unwrap();
+
+                    // Layer 0: Dense ShortConv
+                    {
+                        let an = ws.read_f32_vec("blk.0.attn_norm.weight").unwrap();
+                        let pan = ws.read_f32_vec("blk.0.post_attention_norm.weight").unwrap();
+                        let n = rmsnorm_cpu(&h, &an, cfg.rms_norm_eps);
+                        let bcx = gemv_cpu_weight(&pool, &ws, "blk.0.shortconv.in_proj.weight", &n, 3 * hs);
+                        let cw = ws.read_f32_vec("blk.0.shortconv.conv.weight").unwrap();
+                        let mut y = vec![0.0f32; hs];
+                        for d in 0..hs {
+                            let u = bcx[d] * bcx[2 * hs + d];
+                            let mut acc = 0.0f32;
+                            for j in 0..(k_len - 1) { acc += cpu_l0_sc[j * hs + d] * cw[d * k_len + j]; }
+                            acc += u * cw[d * k_len + (k_len - 1)];
+                            y[d] = bcx[hs + d] * acc;
+                            for j in 0..(k_len - 2) { cpu_l0_sc[j * hs + d] = cpu_l0_sc[(j + 1) * hs + d]; }
+                            cpu_l0_sc[(k_len - 2) * hs + d] = u;
+                        }
+                        let op = gemv_cpu_weight(&pool, &ws, "blk.0.shortconv.out_proj.weight", &y, hs);
+                        for i in 0..hs { h[i] += op[i]; }
+                        let mn = rmsnorm_cpu(&h, &pan, cfg.rms_norm_eps);
+                        let fg = gemv_cpu_weight(&pool, &ws, "blk.0.ffn_gate.weight", &mn, inter);
+                        let fu = gemv_cpu_weight(&pool, &ws, "blk.0.ffn_up.weight", &mn, inter);
+                        let act: Vec<f32> = fg.iter().zip(fu.iter()).map(|(&g, &u)| silu_f32(g) * u).collect();
+                        let fd = gemv_cpu_weight(&pool, &ws, "blk.0.ffn_down.weight", &act, hs);
+                        for i in 0..hs { h[i] += fd[i]; }
                     }
-                    let mut se = 0.0f32;
-                    for s in &mut scs { *s = (*s - mx).exp(); se += *s; }
-                    let oh = &mut attn_out[head * cfg.head_dim..(head + 1) * cfg.head_dim];
-                    for t in 0..=pos {
-                        let w = scs[t] / se;
-                        let vh = &cpu_l2_v[t][kvh * cfg.head_dim..(kvh + 1) * cfg.head_dim];
-                        for d in 0..cfg.head_dim { oh[d] += w * vh[d]; }
+
+                    // Layers 2 (MoE FullAttn) and 3 (MoE ShortConv)
+                    for (mi, &l) in [2usize, 3usize].iter().enumerate() {
+                        let p = format!("blk.{l}");
+                        let an = ws.read_f32_vec(&format!("{p}.attn_norm.weight")).unwrap();
+                        let pan = ws.read_f32_vec(&format!("{p}.post_attention_norm.weight")).unwrap();
+                        let n = rmsnorm_cpu(&h, &an, cfg.rms_norm_eps);
+                        let op = if l == 2 {
+                            let qn = ws.read_f32_vec(&format!("{p}.attn_q_norm.weight")).unwrap();
+                            let kn = ws.read_f32_vec(&format!("{p}.attn_k_norm.weight")).unwrap();
+                            let mut q = gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_q.weight"), &n, q_dim);
+                            let mut k = gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_k.weight"), &n, kv_dim);
+                            let v = gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_v.weight"), &n, kv_dim);
+                            for head in 0..cfg.num_attention_heads {
+                                let sl = &mut q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                                let nm = rmsnorm_cpu(sl, &qn, cfg.rms_norm_eps);
+                                sl.copy_from_slice(&nm);
+                                apply_rope_cpu(sl, cfg.rotary_dim, pos, cfg.rope_theta);
+                            }
+                            for head in 0..cfg.num_key_value_heads {
+                                let sl = &mut k[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                                let nm = rmsnorm_cpu(sl, &kn, cfg.rms_norm_eps);
+                                sl.copy_from_slice(&nm);
+                                apply_rope_cpu(sl, cfg.rotary_dim, pos, cfg.rope_theta);
+                            }
+                            cpu_l2_k.push(k);
+                            cpu_l2_v.push(v);
+                            let gqa = cfg.num_attention_heads / cfg.num_key_value_heads;
+                            let mut attn_out = vec![0.0f32; q_dim];
+                            for head in 0..cfg.num_attention_heads {
+                                let kvh = head / gqa;
+                                let qh = &q[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                                let mut scs = Vec::with_capacity(pos + 1);
+                                let mut mx = f32::NEG_INFINITY;
+                                for t in 0..=pos {
+                                    let kh = &cpu_l2_k[t][kvh * cfg.head_dim..(kvh + 1) * cfg.head_dim];
+                                    let s = qh.iter().zip(kh.iter()).map(|(&a, &b)| a * b).sum::<f32>() * cfg.attention_scale;
+                                    if s > mx { mx = s; }
+                                    scs.push(s);
+                                }
+                                let mut se = 0.0f32;
+                                for s in &mut scs { *s = (*s - mx).exp(); se += *s; }
+                                let oh = &mut attn_out[head * cfg.head_dim..(head + 1) * cfg.head_dim];
+                                for t in 0..=pos {
+                                    let w = scs[t] / se;
+                                    let vh = &cpu_l2_v[t][kvh * cfg.head_dim..(kvh + 1) * cfg.head_dim];
+                                    for d in 0..cfg.head_dim { oh[d] += w * vh[d]; }
+                                }
+                            }
+                            gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_output.weight"), &attn_out, hs)
+                        } else {
+                            let bcx = gemv_cpu_weight(&pool, &ws, &format!("{p}.shortconv.in_proj.weight"), &n, 3 * hs);
+                            let cw = ws.read_f32_vec(&format!("{p}.shortconv.conv.weight")).unwrap();
+                            let mut y = vec![0.0f32; hs];
+                            for d in 0..hs {
+                                let u = bcx[d] * bcx[2 * hs + d];
+                                let mut acc = 0.0f32;
+                                for j in 0..(k_len - 1) { acc += cpu_l3_sc[j * hs + d] * cw[d * k_len + j]; }
+                                acc += u * cw[d * k_len + (k_len - 1)];
+                                y[d] = bcx[hs + d] * acc;
+                                for j in 0..(k_len - 2) { cpu_l3_sc[j * hs + d] = cpu_l3_sc[(j + 1) * hs + d]; }
+                                cpu_l3_sc[(k_len - 2) * hs + d] = u;
+                            }
+                            gemv_cpu_weight(&pool, &ws, &format!("{p}.shortconv.out_proj.weight"), &y, hs)
+                        };
+                        for i in 0..hs { h[i] += op[i]; }
+
+                        let mn = rmsnorm_cpu(&h, &pan, cfg.rms_norm_eps);
+                        let rw = ws.read_f32_vec(&format!("{p}.ffn_gate_inp.weight")).unwrap();
+                        let rb = ws.read_f32_vec(&format!("{p}.exp_probs_b.bias")).unwrap();
+                        let mut scored: Vec<(usize, f32, f32)> = (0..n_exp)
+                            .map(|e| {
+                                let dot: f32 = (0..hs).map(|d| rw[e * hs + d] * mn[d]).sum();
+                                let s = sigmoid_f32(dot);
+                                (e, s + rb[e], s)
+                            })
+                            .collect();
+                        scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        let wsum: f32 = scored[..top_k].iter().map(|x| x.2).sum::<f32>() + moe.norm_eps;
+                        let mut moe_acc = vec![0.0f32; hs];
+                        let mut act_q = vec![0i8; hs];
+                        let mut act_sc = vec![0.0f32; hs / 32];
+                        let mut act_sum = vec![0i32; hs / 32];
+                        quantize_act_q8_g32(&mn, &mut act_q, &mut act_sc, &mut act_sum);
+                        for &(eid, _, raw_w) in &scored[..top_k] {
+                            active_exps[mi].insert(eid);
+                            let w = (raw_w / wsum) * moe.routed_scaling;
+                            let gv = ws.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), eid).unwrap();
+                            let uv = ws.expert_matrix(&format!("{p}.ffn_up_exps.weight"), eid).unwrap();
+                            let dv = ws.expert_matrix(&format!("{p}.ffn_down_exps.weight"), eid).unwrap();
+                            let mut g = vec![0.0f32; exp_inter];
+                            let mut u = vec![0.0f32; exp_inter];
+                            gemv_view_pool(&pool, gv, &mn, &act_q, &act_sc, &act_sum, &mut g);
+                            gemv_view_pool(&pool, uv, &mn, &act_q, &act_sc, &act_sum, &mut u);
+                            let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| silu_f32(a) * b).collect();
+                            let mut dq = vec![0i8; exp_inter];
+                            let mut dsc = vec![0.0f32; exp_inter / 32];
+                            let mut dsum = vec![0i32; exp_inter / 32];
+                            quantize_act_q8_g32(&act, &mut dq, &mut dsc, &mut dsum);
+                            let mut d = vec![0.0f32; hs];
+                            gemv_view_pool(&pool, dv, &act, &dq, &dsc, &dsum, &mut d);
+                            for i in 0..hs { moe_acc[i] += w * d[i]; }
+                        }
+                        for i in 0..hs { h[i] += moe_acc[i]; }
+                    }
+                    if pos < 4 {
+                        cpu_final.push(h);
                     }
                 }
-                gemv_cpu_weight(&pool, &ws, &format!("{p}.attn_output.weight"), &attn_out, hs)
-            } else {
-                let bcx = gemv_cpu_weight(&pool, &ws, &format!("{p}.shortconv.in_proj.weight"), &n, 3 * hs);
-                let cw = ws.read_f32_vec(&format!("{p}.shortconv.conv.weight")).unwrap();
-                let mut y = vec![0.0f32; hs];
-                for d in 0..hs {
-                    let u = bcx[d] * bcx[2 * hs + d];
-                    let mut acc = 0.0f32;
-                    for j in 0..(k_len - 1) { acc += cpu_l3_sc[j * hs + d] * cw[d * k_len + j]; }
-                    acc += u * cw[d * k_len + (k_len - 1)];
-                    y[d] = bcx[hs + d] * acc;
-                    for j in 0..(k_len - 2) { cpu_l3_sc[j * hs + d] = cpu_l3_sc[(j + 1) * hs + d]; }
-                    cpu_l3_sc[(k_len - 2) * hs + d] = u;
-                }
-                gemv_cpu_weight(&pool, &ws, &format!("{p}.shortconv.out_proj.weight"), &y, hs)
-            };
-            for i in 0..hs { h[i] += op[i]; }
-
-            let mn = rmsnorm_cpu(&h, &pan, cfg.rms_norm_eps);
-            let rw = ws.read_f32_vec(&format!("{p}.ffn_gate_inp.weight")).unwrap();
-            let rb = ws.read_f32_vec(&format!("{p}.exp_probs_b.bias")).unwrap();
-            let mut scored: Vec<(usize, f32, f32)> = (0..n_exp)
-                .map(|e| {
-                    let dot: f32 = (0..hs).map(|d| rw[e * hs + d] * mn[d]).sum();
-                    let s = sigmoid_f32(dot);
-                    (e, s + rb[e], s)
-                })
-                .collect();
-            scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            let wsum: f32 = scored[..top_k].iter().map(|x| x.2).sum::<f32>() + moe.norm_eps;
-            let mut moe_acc = vec![0.0f32; hs];
-            let mut act_q = vec![0i8; hs];
-            let mut act_sc = vec![0.0f32; hs / 32];
-            let mut act_sum = vec![0i32; hs / 32];
-            quantize_act_q8_g32(&mn, &mut act_q, &mut act_sc, &mut act_sum);
-            for &(eid, _, raw_w) in &scored[..top_k] {
-                active_exps[mi].insert(eid);
-                let w = (raw_w / wsum) * moe.routed_scaling;
-                let gv = ws.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), eid).unwrap();
-                let uv = ws.expert_matrix(&format!("{p}.ffn_up_exps.weight"), eid).unwrap();
-                let dv = ws.expert_matrix(&format!("{p}.ffn_down_exps.weight"), eid).unwrap();
-                let mut g = vec![0.0f32; exp_inter];
-                let mut u = vec![0.0f32; exp_inter];
-                gemv_view_pool(&pool, gv, &mn, &act_q, &act_sc, &act_sum, &mut g);
-                gemv_view_pool(&pool, uv, &mn, &act_q, &act_sc, &act_sum, &mut u);
-                let act: Vec<f32> = g.iter().zip(u.iter()).map(|(&a, &b)| silu_f32(a) * b).collect();
-                let mut dq = vec![0i8; exp_inter];
-                let mut dsc = vec![0.0f32; exp_inter / 32];
-                let mut dsum = vec![0i32; exp_inter / 32];
-                quantize_act_q8_g32(&act, &mut dq, &mut dsc, &mut dsum);
-                let mut d = vec![0.0f32; hs];
-                gemv_view_pool(&pool, dv, &act, &dq, &dsc, &dsum, &mut d);
-                for i in 0..hs { moe_acc[i] += w * d[i]; }
-            }
-            for i in 0..hs { h[i] += moe_acc[i]; }
-        }
-        if pos < 4 {
-            cpu_final.push(h);
-        }
-    }
+                (cpu_final, active_exps)
+            },
+        );
 
     // Allocate & pack ALL 32 experts for layers 2 and 3 (just in case DSP picks a slightly different tie-break,
     // 64 experts * 6 MB = 384 MB fits comfortably in MAP_32BIT!)
