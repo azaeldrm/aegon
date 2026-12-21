@@ -320,6 +320,7 @@ impl DSparkSlabLayout {
 pub struct DSparkKvLayout {
     pub kv_window: usize,
     pub kv_slot_cap: usize,
+    pub max_rollback_guard: usize,
     pub kv_v_off: u32,
     pub kv_layer_stride: u32,
     pub base_logits_off: u32,
@@ -334,7 +335,21 @@ impl DSparkKvLayout {
                 "DSparkKvLayout: kv_window ({kv_window}) must be in 1..=2048"
             ));
         }
-        let kv_slot_cap = align_up((kv_window + cfg.block_size) as u64, 16) as usize;
+        // Ring capacity must hold:
+        //  1) `kv_window` live context slots `[ctx_len - kv_window, ctx_len)`,
+        //  2) `max_draft_k` (= `cfg.block_size`) guard slots so unverified draft tokens ingested
+        //     before verification/rollback never overwrite a live slot, and
+        //  3) `cfg.block_size` ephemeral draft-block slots written during `DSPARK_SUBOP_DRAFT`.
+        // Aligned to 16 (>= 16) so `hvx_attn_gqa_fp16`'s 16-slot prefetch wrap stays in bounds.
+        let max_draft_k = cfg.block_size;
+        let min_slots = kv_window + max_draft_k + cfg.block_size;
+        let kv_slot_cap = align_up(min_slots as u64, 16).max(16) as usize;
+        assert!(
+            kv_slot_cap >= kv_window + max_draft_k + cfg.block_size,
+            "DSparkKvLayout ring capacity invariant violated: kv_slot_cap={kv_slot_cap} < kv_window({kv_window}) + max_draft_k({max_draft_k}) + block_size({})",
+            cfg.block_size
+        );
+        let max_rollback_guard = kv_slot_cap - kv_window - cfg.block_size;
         let half_bytes =
             align_up((cfg.num_key_value_heads * kv_slot_cap * cfg.head_dim * 2) as u64, DATA_ALIGN);
         let layer_stride = align_up(half_bytes * 2, DATA_ALIGN);
@@ -350,6 +365,7 @@ impl DSparkKvLayout {
         Ok(Self {
             kv_window,
             kv_slot_cap,
+            max_rollback_guard,
             kv_v_off: u32::try_from(half_bytes).map_err(|_| "DSpark KV overflow")?,
             kv_layer_stride: u32::try_from(layer_stride).map_err(|_| "DSpark KV overflow")?,
             base_logits_off: u32::try_from(base_logits_off).map_err(|_| "DSpark KV overflow")?,
@@ -539,6 +555,9 @@ pub struct DSparkHexagonDrafter {
 
     inv_freq: Vec<f32>,
     ctx_len: usize,
+    /// Exclusive upper bound of logical positions written into the KV ring since `reset()`,
+    /// including ephemeral draft-block slots (`ctx_len + block_size`).
+    high_water_written: usize,
 
     // Reusable host staging buffers (zero per-step allocation)
     anchor_embed_buf: Vec<f32>,
@@ -653,6 +672,7 @@ impl DSparkHexagonDrafter {
             model,
             inv_freq,
             ctx_len: 0,
+            high_water_written: 0,
             anchor_embed_buf: vec![0.0f32; hs],
             call_rope_cs: Vec::with_capacity(64 * 128),
             prefers_device_prefill: true,
@@ -668,6 +688,16 @@ impl DSparkHexagonDrafter {
     #[inline]
     pub fn kv_window(&self) -> usize {
         self.kv_layout.kv_window
+    }
+
+    #[inline]
+    pub fn kv_slot_cap(&self) -> usize {
+        self.kv_layout.kv_slot_cap
+    }
+
+    #[inline]
+    pub fn max_rollback_guard(&self) -> usize {
+        self.kv_layout.max_rollback_guard
     }
 
     #[inline]
@@ -697,10 +727,24 @@ impl DSparkHexagonDrafter {
 
     pub fn reset(&mut self) {
         self.ctx_len = 0;
+        self.high_water_written = 0;
     }
 
     pub fn rollback(&mut self, new_pos: usize) {
-        self.ctx_len = new_pos.min(self.ctx_len);
+        let target = new_pos.min(self.ctx_len);
+        if target > 0 {
+            let live_start = target.saturating_sub(self.kv_layout.kv_window);
+            debug_assert!(
+                self.high_water_written <= live_start + self.kv_layout.kv_slot_cap,
+                "DSparkHexagonDrafter::rollback({new_pos}) exceeds KV ring guard: \
+                 high_water_written={} > live_start({live_start}) + kv_slot_cap({})",
+                self.high_water_written,
+                self.kv_layout.kv_slot_cap
+            );
+        } else {
+            self.high_water_written = 0;
+        }
+        self.ctx_len = target;
     }
 
     fn build_desc(
@@ -837,6 +881,7 @@ impl DSparkHexagonDrafter {
             .rpc
             .invoke(self.model.dsp_handle, DSP_METHOD_DSPARK, 3, 2, &mut args)?;
         self.ctx_len = out.ctx_len_after as usize;
+        self.high_water_written = self.high_water_written.max(self.ctx_len);
         if self.profile {
             eprintln!(
                 "[dspark-hex] ingest n={count} pos={start_pos}..{} device={} wall={:.2}ms dsp={:.2}ms (proj={:.2}ms)",
@@ -947,6 +992,7 @@ impl DSparkHexagonDrafter {
         self.model
             .rpc
             .invoke(self.model.dsp_handle, DSP_METHOD_DSPARK, 3, 2, &mut args)?;
+        self.high_water_written = self.high_water_written.max(self.ctx_len + g);
 
         let n = (out.produced as usize).min(k_keep);
         out_tokens.extend_from_slice(&out.tokens[..n]);
@@ -1343,6 +1389,47 @@ mod tests {
                     kv_layout.total_bytes as f64 / 1048576.0,
                     dmem.total_dsp_va_bytes as f64 / 1048576.0,
                     AUX_TAP as f64 / 1048576.0,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dspark_kv_layout_enforces_guard_slot_invariant() {
+        for &block_size in &[2usize, 5, 7, 9] {
+            let cfg = DSparkConfig {
+                architecture: "Qwen3DSparkModel".into(),
+                vocab_size: 130_560,
+                hidden_size: 2048,
+                intermediate_size: 6144,
+                num_hidden_layers: 5,
+                num_attention_heads: 16,
+                num_key_value_heads: 2,
+                head_dim: 128,
+                rms_norm_eps: 1e-6,
+                rope_theta: 5_000_000.0,
+                rope_is_neox_style: true,
+                block_size,
+                mask_token_id: 1,
+                target_layer_ids: vec![1, 10, 20, 30, 39],
+                num_target_layers: Some(42),
+                markov_rank: 256,
+                eos_token_ids: vec![1],
+            };
+            for &kv_window in &[1usize, 16, 24, 512, 2048] {
+                let layout = DSparkKvLayout::compute(&cfg, kv_window).unwrap();
+                assert_eq!(layout.kv_window, kv_window);
+                assert_eq!(layout.kv_slot_cap % 16, 0);
+                assert!(layout.kv_slot_cap >= 16);
+                assert!(
+                    layout.kv_slot_cap >= kv_window + 2 * block_size,
+                    "win={kv_window} block={block_size} cap={}",
+                    layout.kv_slot_cap
+                );
+                assert!(layout.max_rollback_guard >= block_size);
+                assert_eq!(
+                    layout.max_rollback_guard,
+                    layout.kv_slot_cap - kv_window - block_size
                 );
             }
         }
