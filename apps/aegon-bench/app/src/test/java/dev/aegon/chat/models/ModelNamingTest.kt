@@ -25,7 +25,7 @@ class ModelNamingTest {
   fun messagesCleanAegonPathsAndPreserveGgufRejectionMessage() {
     assertEquals(
       "Model file not found: gemma-4-e2b · q3_m",
-      UserText.plain("Model file not found: /data/user/0/dev.aegon.chat/files/models/gemma-4-E2B-it-q3_m.aegon"),
+      UserText.plain("Model file not found: /data/user/0/dev.aegoninfer.bench/files/models/gemma-4-E2B-it-q3_m.aegon"),
     )
     assertEquals("Failed to map model weights", UserText.plain("Failed to map model weights"))
     assertEquals(

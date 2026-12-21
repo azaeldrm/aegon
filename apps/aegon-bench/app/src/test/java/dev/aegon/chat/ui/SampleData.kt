@@ -115,7 +115,7 @@ internal object SampleData {
   val models = noModels.copy(
     installed = listOf(gemma, lfm, qwen),
     activeModel = gemma,
-    adbPushPath = "/storage/emulated/0/Android/data/dev.aegon.chat/files/models",
+    adbPushPath = "/storage/emulated/0/Android/data/dev.aegoninfer.bench/files/models",
   )
 
   private fun progress(stage: PipelineStage) = PipelineProgress(

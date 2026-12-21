@@ -57,7 +57,7 @@ jobs:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('apps/aegon-chat/**/gradle-wrapper.properties', 'apps/aegon-chat/**/*.gradle*', 'android/aegon-sdk/**/gradle-wrapper.properties', 'android/aegon-sdk/**/*.gradle*') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('apps/aegon-bench/**/gradle-wrapper.properties', 'apps/aegon-bench/**/*.gradle*', 'android/aegon-sdk/**/gradle-wrapper.properties', 'android/aegon-sdk/**/*.gradle*') }}
           restore-keys: |
             gradle-${{ runner.os }}-
 

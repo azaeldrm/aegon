@@ -1,3 +1,5 @@
+import org.gradle.api.GradleException
+
 plugins {
   id("com.android.application")
   id("org.jetbrains.kotlin.android")
@@ -10,7 +12,7 @@ android {
   ndkVersion = "27.1.12297006"
 
   defaultConfig {
-    applicationId = "dev.aegon.chat"
+    applicationId = "dev.aegoninfer.bench"
     minSdk = 31
     targetSdk = 36
     versionCode = (project.findProperty("aegonVersionCode") as? String)?.toIntOrNull() ?: 1
@@ -44,6 +46,36 @@ android {
     buildConfig = true
   }
 
+  val keystorePath = System.getenv("AEGON_KEYSTORE_PATH")?.trim().orEmpty()
+  val hasReleaseKeystore = keystorePath.isNotEmpty()
+  if (hasReleaseKeystore) {
+    val keystoreFile = file(keystorePath)
+    if (!keystoreFile.isFile) {
+      throw GradleException(
+        "AEGON_KEYSTORE_PATH points to a missing file: ${keystoreFile.absolutePath}",
+      )
+    }
+    val missingVars = listOf(
+      "AEGON_KEYSTORE_PASSWORD",
+      "AEGON_KEY_ALIAS",
+      "AEGON_KEY_PASSWORD",
+    ).filter { System.getenv(it).isNullOrBlank() }
+    if (missingVars.isNotEmpty()) {
+      throw GradleException(
+        "AEGON_KEYSTORE_PATH is set, but required signing environment variable(s) are missing or blank: " +
+          missingVars.joinToString(", "),
+      )
+    }
+    signingConfigs {
+      create("release") {
+        storeFile = keystoreFile
+        storePassword = System.getenv("AEGON_KEYSTORE_PASSWORD")
+        keyAlias = System.getenv("AEGON_KEY_ALIAS")
+        keyPassword = System.getenv("AEGON_KEY_PASSWORD")
+      }
+    }
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = true
@@ -52,7 +84,7 @@ android {
         getDefaultProguardFile("proguard-android-optimize.txt"),
         "proguard-rules.pro",
       )
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfig = signingConfigs.getByName(if (hasReleaseKeystore) "release" else "debug")
     }
   }
 
