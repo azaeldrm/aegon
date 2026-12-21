@@ -34,7 +34,7 @@
 //!    slabs or unmapping source weight files.
 
 use crate::moe_prof;
-use std::time::Instant;
+use std::alloc::{Layout, alloc, dealloc};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs::{File, OpenOptions};
@@ -44,6 +44,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 // ---------------------------------------------------------------------------
 // 1. L+1 Router Top-K Prediction
@@ -278,8 +279,682 @@ pub fn predict_router_topk(
 }
 
 // ---------------------------------------------------------------------------
-// 2. OS I/O helpers (madvise + optional O_DIRECT with fallback)
+// 2. OS I/O helpers (madvise, big-core pinning, statx DIOALIGN, O_DIRECT + bounce)
 // ---------------------------------------------------------------------------
+
+/// Mode toggle controlled by `AEGON_MOE_DIRECT_IO=auto|1|0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectIoMode {
+    /// Use `O_DIRECT` on one big-core I/O thread when the `.aegon` file has 4 KiB-aligned experts;
+    /// fall back cleanly to legacy mmap / buffered reads otherwise.
+    Auto,
+    /// Force `O_DIRECT` (`AEGON_MOE_DIRECT_IO=1`); return an error if the file is unaligned or
+    /// `open(O_DIRECT)` fails.
+    Force,
+    /// Disable `O_DIRECT` (`AEGON_MOE_DIRECT_IO=0`): keep exact legacy mmap / buffered behaviour.
+    Off,
+}
+
+/// Parse a `AEGON_MOE_DIRECT_IO` value (`auto`, `1`/`true`/`on`/`force`, `0`/`false`/`off`).
+pub fn parse_direct_io_mode(raw: Option<&str>) -> DirectIoMode {
+    let Some(v) = raw else {
+        return DirectIoMode::Auto;
+    };
+    let t = v.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        DirectIoMode::Auto
+    } else if t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off") {
+        DirectIoMode::Off
+    } else if t == "1"
+        || t.eq_ignore_ascii_case("true")
+        || t.eq_ignore_ascii_case("on")
+        || t.eq_ignore_ascii_case("force")
+    {
+        DirectIoMode::Force
+    } else {
+        eprintln!(
+            "[aegon-dio] unrecognized AEGON_MOE_DIRECT_IO='{t}' (expected auto|1|0); defaulting to auto"
+        );
+        DirectIoMode::Auto
+    }
+}
+
+/// Read `AEGON_MOE_DIRECT_IO` from the environment (`auto` by default).
+pub fn direct_io_mode_from_env() -> DirectIoMode {
+    let raw = std::env::var("AEGON_MOE_DIRECT_IO").ok();
+    parse_direct_io_mode(raw.as_deref())
+}
+
+/// Initial FNV-1a 64-bit basis for `AEGON_LOGITS_HASH=1`.
+pub const LOGITS_HASH_INIT: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Fold a step's raw `f32` logits bits into an FNV-1a 64-bit running hash.
+#[inline]
+pub fn logits_hash_fold(mut h: u64, logits: &[f32]) -> u64 {
+    for &v in logits {
+        h = (h ^ (v.to_bits() as u64)).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Returns `true` when `AEGON_LOGITS_HASH=1` (or `true`) is set in the environment.
+#[inline]
+pub fn logits_hash_env_enabled() -> bool {
+    std::env::var("AEGON_LOGITS_HASH")
+        .map(|v| {
+            let t = v.trim();
+            t == "1" || t.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
+/// Pure helper selecting the highest-capacity (then highest-max-freq, then highest-ID) online CPU.
+#[cfg(any(target_os = "android", test))]
+fn pick_big_core_from_entries(entries: &[(usize, u64, u64)]) -> Option<usize> {
+    entries
+        .iter()
+        .copied()
+        .max_by_key(|&(cpu, cap, freq)| (cap, freq, cpu))
+        .map(|(cpu, _, _)| cpu)
+}
+
+/// Discover the highest-capacity online CPU from `/sys/devices/system/cpu/cpu*`.
+#[cfg(any(target_os = "android", test))]
+fn discover_big_core_cpu() -> Option<usize> {
+    let cpu_dir = Path::new("/sys/devices/system/cpu");
+    let rd = std::fs::read_dir(cpu_dir).ok()?;
+    let mut entries: Vec<(usize, u64, u64)> = Vec::new();
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else {
+            continue;
+        };
+        let Some(num_str) = s.strip_prefix("cpu") else {
+            continue;
+        };
+        if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(cpu) = num_str.parse::<usize>() else {
+            continue;
+        };
+        let p = entry.path();
+        if let Ok(online) = std::fs::read_to_string(p.join("online"))
+            && online.trim() == "0"
+        {
+            continue;
+        }
+        let cap = std::fs::read_to_string(p.join("cpu_capacity"))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let freq = std::fs::read_to_string(p.join("cpufreq/cpuinfo_max_freq"))
+            .or_else(|_| std::fs::read_to_string(p.join("cpufreq/scaling_max_freq")))
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        entries.push((cpu, cap, freq));
+    }
+    pick_big_core_from_entries(&entries)
+}
+
+/// Pin the current thread to the highest-capacity big core on Android via raw `sched_setaffinity`.
+/// No-op on non-Android platforms.
+#[cfg(target_os = "android")]
+fn pin_current_thread_to_big_core() -> Option<usize> {
+    use std::ffi::c_long;
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+    #[cfg(target_arch = "aarch64")]
+    const SYS_SCHED_SETAFFINITY: c_long = 122;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_SCHED_SETAFFINITY: c_long = 203;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    return None;
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let cpu = discover_big_core_cpu()?;
+        let bits_per_word = usize::BITS as usize;
+        let mut mask = [0usize; 16]; // 1024 CPUs on 64-bit
+        let word = cpu / bits_per_word;
+        if word >= mask.len() {
+            return None;
+        }
+        mask[word] |= 1usize << (cpu % bits_per_word);
+        let rc = unsafe {
+            syscall(
+                SYS_SCHED_SETAFFINITY,
+                0 as c_long,
+                std::mem::size_of_val(&mask) as c_long,
+                mask.as_ptr() as c_long,
+            )
+        };
+        if rc == 0 { Some(cpu) } else { None }
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn pin_current_thread_to_big_core() -> Option<usize> {
+    None
+}
+
+/// Direct I/O alignment requirements queried via `statx(STATX_DIOALIGN)` (fallback: 4096).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DioAlignInfo {
+    mem_align: usize,
+    offset_align: usize,
+}
+
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn probe_dio_align(path: &Path) -> DioAlignInfo {
+    use std::ffi::{CString, c_int, c_long};
+    const AT_FDCWD: c_int = -100;
+    const STATX_DIOALIGN: u32 = 0x0000_2000;
+    #[cfg(target_arch = "x86_64")]
+    const SYS_STATX: c_long = 332;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_STATX: c_long = 291;
+
+    unsafe extern "C" {
+        fn syscall(number: c_long, ...) -> c_long;
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct StatxTimestamp {
+        tv_sec: i64,
+        tv_nsec: u32,
+        __reserved: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Statx {
+        stx_mask: u32,
+        stx_blksize: u32,
+        stx_attributes: u64,
+        stx_nlink: u32,
+        stx_uid: u32,
+        stx_gid: u32,
+        stx_mode: u16,
+        __spare0: [u16; 1],
+        stx_ino: u64,
+        stx_size: u64,
+        stx_blocks: u64,
+        stx_attributes_mask: u64,
+        stx_atime: StatxTimestamp,
+        stx_btime: StatxTimestamp,
+        stx_ctime: StatxTimestamp,
+        stx_mtime: StatxTimestamp,
+        stx_rdev_major: u32,
+        stx_rdev_minor: u32,
+        stx_dev_major: u32,
+        stx_dev_minor: u32,
+        stx_mnt_id: u64,
+        stx_dio_mem_align: u32,
+        stx_dio_offset_align: u32,
+        stx_subvol: u64,
+        stx_atomic_write_unit_min: u32,
+        stx_atomic_write_unit_max: u32,
+        stx_atomic_write_segments_max: u32,
+        stx_dio_read_offset_align: u32,
+        stx_atomic_write_unit_max_opt: u32,
+        __spare2: [u32; 1],
+        __spare3: [u64; 8],
+    }
+
+    const _: () = assert!(std::mem::size_of::<Statx>() == 256);
+
+    let default = DioAlignInfo {
+        mem_align: 4096,
+        offset_align: 4096,
+    };
+    let Ok(c_path) = CString::new(path.to_string_lossy().as_bytes()) else {
+        return default;
+    };
+    let mut stx: Statx = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        syscall(
+            SYS_STATX,
+            AT_FDCWD as c_long,
+            c_path.as_ptr() as c_long,
+            0 as c_long,
+            STATX_DIOALIGN as c_long,
+            (&mut stx as *mut Statx) as c_long,
+        )
+    };
+    if rc != 0 || (stx.stx_mask & STATX_DIOALIGN) == 0 {
+        return default;
+    }
+    if stx.stx_dio_mem_align == 0 || stx.stx_dio_offset_align == 0 {
+        // Filesystem explicitly reports O_DIRECT is unsupported (e.g., tmpfs).
+        return default;
+    }
+    let mem_align = (stx.stx_dio_mem_align as usize)
+        .max(4096)
+        .next_power_of_two();
+    let offset_align = (stx.stx_dio_offset_align.max(stx.stx_dio_read_offset_align) as usize)
+        .max(4096)
+        .next_power_of_two();
+    DioAlignInfo {
+        mem_align,
+        offset_align,
+    }
+}
+
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn probe_dio_align(_path: &Path) -> DioAlignInfo {
+    DioAlignInfo {
+        mem_align: 4096,
+        offset_align: 4096,
+    }
+}
+
+/// Snapshot of direct-I/O path counters for profiling and verification.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DirectIoStatsSnapshot {
+    pub direct_reads: u64,
+    pub bounce_reads: u64,
+    pub buffered_reads: u64,
+    pub bytes_read: u64,
+}
+
+#[derive(Default)]
+struct DirectIoStats {
+    direct_reads: AtomicU64,
+    bounce_reads: AtomicU64,
+    buffered_reads: AtomicU64,
+    bytes_read: AtomicU64,
+}
+
+struct DirectExpertFileInner {
+    buffered: File,
+    direct: Option<File>,
+    mem_align: usize,
+    offset_align: usize,
+    force_bounce: AtomicBool,
+    bounce_logged: AtomicBool,
+    force_buffered: AtomicBool,
+    buffered_logged: AtomicBool,
+    simulate_direct_errno: AtomicI32,
+    stats: DirectIoStats,
+}
+
+/// Shared file handle for aligned MoE expert `O_DIRECT` reads with permanent per-file fallback
+/// to an aligned bounce buffer (on `EINVAL`/`EFAULT` from direct-to-dst reads) and buffered `pread`.
+#[derive(Clone)]
+pub struct DirectExpertFile {
+    inner: Arc<DirectExpertFileInner>,
+}
+
+impl DirectExpertFile {
+    /// Open `path` according to `mode`:
+    /// - `DirectIoMode::Off`: buffered only (`has_direct() == false`).
+    /// - `DirectIoMode::Auto`: open `O_DIRECT` when supported; log once and fall back to buffered on error.
+    /// - `DirectIoMode::Force`: open `O_DIRECT`; log and return `Err` if `open(O_DIRECT)` fails.
+    pub fn open(path: &Path, mode: DirectIoMode) -> io::Result<Self> {
+        let buffered = File::open(path)?;
+        let align = probe_dio_align(path);
+        let (direct, force_buffered, buffered_logged) = match mode {
+            DirectIoMode::Off => (None, true, true),
+            DirectIoMode::Auto => match open_odirect(path) {
+                Ok(df) => (Some(df), false, false),
+                Err(e) => {
+                    eprintln!(
+                        "[aegon-dio] O_DIRECT open failed for {} ({e}); falling back to buffered/mmap reads",
+                        path.display()
+                    );
+                    (None, true, true)
+                }
+            },
+            DirectIoMode::Force => match open_odirect(path) {
+                Ok(df) => (Some(df), false, false),
+                Err(e) => {
+                    eprintln!(
+                        "[aegon-dio] ERROR: AEGON_MOE_DIRECT_IO=1 requested for {}, but O_DIRECT open failed: {e}",
+                        path.display()
+                    );
+                    return Err(e);
+                }
+            },
+        };
+        Ok(Self {
+            inner: Arc::new(DirectExpertFileInner {
+                buffered,
+                direct,
+                mem_align: align.mem_align,
+                offset_align: align.offset_align,
+                force_bounce: AtomicBool::new(false),
+                bounce_logged: AtomicBool::new(false),
+                force_buffered: AtomicBool::new(force_buffered),
+                buffered_logged: AtomicBool::new(buffered_logged),
+                simulate_direct_errno: AtomicI32::new(0),
+                stats: DirectIoStats::default(),
+            }),
+        })
+    }
+
+    #[inline]
+    pub fn has_direct(&self) -> bool {
+        self.inner.direct.is_some() && !self.inner.force_buffered.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_using_bounce(&self) -> bool {
+        self.inner.force_bounce.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_using_buffered(&self) -> bool {
+        self.inner.direct.is_none() || self.inner.force_buffered.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn alignment(&self) -> (usize, usize) {
+        (self.inner.mem_align, self.inner.offset_align)
+    }
+
+    /// Force the aligned bounce buffer path (useful for A/B benchmarking in `moe_io_bench`).
+    pub fn set_force_bounce(&self, force: bool) {
+        self.inner.force_bounce.store(force, Ordering::Release);
+    }
+
+    /// Force buffered `pread` fallback (useful for A/B benchmarking in `moe_io_bench`).
+    pub fn set_force_buffered(&self, force: bool) {
+        self.inner.force_buffered.store(force, Ordering::Release);
+    }
+
+    /// Simulate an OS errno (e.g. `22` = `EINVAL`, `14` = `EFAULT`) on direct-to-dst `pread`
+    /// to test the permanent bounce-buffer fallback path deterministically. Pass `0` to disable.
+    pub fn set_simulate_direct_errno(&self, errno: i32) {
+        self.inner
+            .simulate_direct_errno
+            .store(errno, Ordering::Release);
+    }
+
+    /// Return a point-in-time snapshot of direct / bounce / buffered read counters.
+    pub fn stats(&self) -> DirectIoStatsSnapshot {
+        DirectIoStatsSnapshot {
+            direct_reads: self.inner.stats.direct_reads.load(Ordering::Relaxed),
+            bounce_reads: self.inner.stats.bounce_reads.load(Ordering::Relaxed),
+            buffered_reads: self.inner.stats.buffered_reads.load(Ordering::Relaxed),
+            bytes_read: self.inner.stats.bytes_read.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Reset all read counters to zero.
+    pub fn reset_stats(&self) {
+        self.inner.stats.direct_reads.store(0, Ordering::Relaxed);
+        self.inner.stats.bounce_reads.store(0, Ordering::Relaxed);
+        self.inner.stats.buffered_reads.store(0, Ordering::Relaxed);
+        self.inner.stats.bytes_read.store(0, Ordering::Relaxed);
+    }
+
+    /// Human-readable active I/O path label for profile logs.
+    pub fn active_path_label(&self) -> &'static str {
+        if self.is_using_buffered() {
+            "buffered"
+        } else if self.is_using_bounce() {
+            "bounce_direct"
+        } else {
+            "direct"
+        }
+    }
+}
+
+/// Open a [`DirectExpertFile`] for `weights` according to `mode`.
+///
+/// - `DirectIoMode::Off`: returns `Ok(None)` (keep exact legacy mmap path).
+/// - `DirectIoMode::Auto`: returns `Ok(Some(df))` when `weights` is a 4 KiB-aligned `.aegon`
+///   archive and `O_DIRECT` open succeeds; otherwise logs once and returns `Ok(None)` for mmap fallback.
+/// - `DirectIoMode::Force`: returns `Ok(Some(df))` or `Err(...)` if the archive is not 4 KiB-aligned
+///   or `open(O_DIRECT)` fails.
+pub fn open_direct_expert_file_for_weights_with_mode(
+    weights: &crate::weights::WeightSource,
+    mode: DirectIoMode,
+) -> Result<Option<DirectExpertFile>, String> {
+    if mode == DirectIoMode::Off {
+        return Ok(None);
+    }
+    let (path, aligned_4k) = match weights {
+        crate::weights::WeightSource::Aegon(af) => (Some(af.path()), af.has_aligned_4k_experts()),
+        crate::weights::WeightSource::Gguf(_) => (None, false),
+    };
+    if !aligned_4k || path.is_none() {
+        if mode == DirectIoMode::Force {
+            let msg = format!(
+                "AEGON_MOE_DIRECT_IO=1 requested, but model {} does not have 4 KiB-aligned .aegon experts (repack with `aegon-pack repack`)",
+                path.map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "<non-aegon>".to_string())
+            );
+            eprintln!("[aegon-dio] ERROR: {msg}");
+            return Err(msg);
+        }
+        return Ok(None);
+    }
+    let path = path.unwrap();
+    match DirectExpertFile::open(path, mode) {
+        Ok(df) => {
+            if df.has_direct() {
+                Ok(Some(df))
+            } else {
+                // Auto mode and O_DIRECT open failed (already logged once): fall back to legacy mmap.
+                Ok(None)
+            }
+        }
+        Err(e) => Err(format!(
+            "AEGON_MOE_DIRECT_IO=1 failed to open {} with O_DIRECT: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Convenience wrapper reading `AEGON_MOE_DIRECT_IO` from the environment.
+pub fn open_direct_expert_file_for_weights(
+    weights: &crate::weights::WeightSource,
+) -> Result<Option<DirectExpertFile>, String> {
+    open_direct_expert_file_for_weights_with_mode(weights, direct_io_mode_from_env())
+}
+
+/// Lazily allocated, page-aligned 4–16 MiB bounce buffer owned exclusively by the I/O thread.
+struct AlignedBounceBuf {
+    ptr: *mut u8,
+    cap: usize,
+    align: usize,
+}
+
+impl AlignedBounceBuf {
+    const MIN_CAP: usize = 4 * 1024 * 1024;
+    const MAX_CAP: usize = 16 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            ptr: ptr::null_mut(),
+            cap: 0,
+            align: 4096,
+        }
+    }
+
+    fn ensure_cap(&mut self, min_bytes: usize, align: usize) -> io::Result<&mut [u8]> {
+        let req_align = align.max(4096).next_power_of_two();
+        let target = min_bytes
+            .clamp(Self::MIN_CAP, Self::MAX_CAP)
+            .next_multiple_of(req_align);
+        if self.ptr.is_null() || self.cap < target || self.align < req_align {
+            if !self.ptr.is_null() {
+                let old_layout = Layout::from_size_align(self.cap, self.align).unwrap();
+                unsafe { dealloc(self.ptr, old_layout) };
+                self.ptr = ptr::null_mut();
+                self.cap = 0;
+            }
+            let layout = Layout::from_size_align(target, req_align)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+            let p = unsafe { alloc(layout) };
+            if p.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "failed to allocate aligned O_DIRECT bounce buffer",
+                ));
+            }
+            self.ptr = p;
+            self.cap = target;
+            self.align = req_align;
+        }
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.cap) })
+    }
+}
+
+impl Drop for AlignedBounceBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let layout = Layout::from_size_align(self.cap, self.align).unwrap();
+            unsafe { dealloc(self.ptr, layout) };
+            self.ptr = ptr::null_mut();
+            self.cap = 0;
+        }
+    }
+}
+
+fn read_via_bounce(
+    df: &File,
+    bounce: &mut AlignedBounceBuf,
+    mem_align: usize,
+    offset: u64,
+    payload_len: usize,
+    padded_len: usize,
+    dst: *mut u8,
+) -> io::Result<()> {
+    let buf = bounce.ensure_cap(padded_len, mem_align)?;
+    let cap = buf.len();
+    let mut done_padded = 0usize;
+    while done_padded < padded_len {
+        let step = (padded_len - done_padded).min(cap);
+        pread_exact(df, offset + done_padded as u64, &mut buf[..step])?;
+        if done_padded < payload_len {
+            let copy_len = (payload_len - done_padded).min(step);
+            unsafe {
+                ptr::copy_nonoverlapping(buf.as_ptr(), dst.add(done_padded), copy_len);
+            }
+        }
+        done_padded += step;
+    }
+    Ok(())
+}
+
+/// Read one MoE expert into `dst` (capacity `dst_cap >= payload_len`):
+/// 1. Direct `O_DIRECT` `pread` straight into `dst[..padded_len]` when `dst`, `offset`, `padded_len`
+///    are aligned and `dst_cap >= padded_len`.
+/// 2. On `EINVAL`/`EFAULT` (e.g. `get_user_pages` refused on `rpcmem`/KGSL/BAR), permanently switch
+///    this file to the 4–16 MiB aligned bounce buffer (`O_DIRECT` -> bounce -> `memcpy` `payload_len`).
+/// 3. If `O_DIRECT` is unavailable or fails even into the bounce buffer (or the offset is unaligned),
+///    fall back cleanly to buffered `pread` of exact `payload_len` bytes.
+fn read_expert_into(
+    file: &DirectExpertFile,
+    bounce: &mut AlignedBounceBuf,
+    offset: u64,
+    payload_len: usize,
+    padded_len: usize,
+    dst: *mut u8,
+    dst_cap: usize,
+) -> io::Result<()> {
+    if payload_len == 0 {
+        return Ok(());
+    }
+    if dst.is_null() || dst_cap < payload_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid direct read dst (cap={dst_cap} < payload_len={payload_len})"),
+        ));
+    }
+    let effective_padded = padded_len.max(payload_len);
+
+    if let Some(ref df) = file.inner.direct
+        && !file.inner.force_buffered.load(Ordering::Acquire)
+    {
+        let mem_align = file.inner.mem_align;
+        let off_align = file.inner.offset_align;
+        let file_aligned = offset.is_multiple_of(off_align as u64)
+            && effective_padded.is_multiple_of(off_align);
+        if file_aligned {
+            let dst_addr = dst as usize;
+            let can_direct_dst = !file.inner.force_bounce.load(Ordering::Acquire)
+                && dst_addr.is_multiple_of(mem_align)
+                && (dst_cap >= effective_padded);
+            if can_direct_dst {
+                let sim_err = file.inner.simulate_direct_errno.load(Ordering::Acquire);
+                let res = if sim_err != 0 {
+                    Err(io::Error::from_raw_os_error(sim_err))
+                } else {
+                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, effective_padded) };
+                    pread_exact(df, offset, dst_slice)
+                };
+                match res {
+                    Ok(()) => {
+                        file.inner.stats.direct_reads.fetch_add(1, Ordering::Relaxed);
+                        file.inner
+                            .stats
+                            .bytes_read
+                            .fetch_add(effective_padded as u64, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(e) if matches!(e.raw_os_error(), Some(14 | 22)) => {
+                        // EFAULT (14) or EINVAL (22): e.g. get_user_pages refused on rpcmem/KGSL/PCIe BAR.
+                        file.inner.force_bounce.store(true, Ordering::Release);
+                        if !file.inner.bounce_logged.swap(true, Ordering::AcqRel) {
+                            eprintln!(
+                                "[aegon-dio] direct O_DIRECT pread into dst (ptr=0x{dst_addr:x}, off={offset}, len={effective_padded}) failed with errno={} ({e}); switching permanently to aligned bounce buffer",
+                                e.raw_os_error().unwrap_or(-1)
+                            );
+                        }
+                        // Immediately retry this read via bounce buffer below.
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            // Aligned bounce buffer O_DIRECT -> memcpy exact payload_len bytes to dst.
+            match read_via_bounce(df, bounce, mem_align, offset, payload_len, effective_padded, dst) {
+                Ok(()) => {
+                    file.inner.stats.bounce_reads.fetch_add(1, Ordering::Relaxed);
+                    file.inner
+                        .stats
+                        .bytes_read
+                        .fetch_add(effective_padded as u64, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(e) if matches!(e.raw_os_error(), Some(1 | 22 | 95)) => {
+                    // EPERM (1) / EINVAL (22) / EOPNOTSUPP (95) even on heap-aligned bounce buffer.
+                    file.inner.force_buffered.store(true, Ordering::Release);
+                    if !file.inner.buffered_logged.swap(true, Ordering::AcqRel) {
+                        eprintln!(
+                            "[aegon-dio] O_DIRECT bounce pread failed with errno={} ({e}); falling back permanently to buffered pread",
+                            e.raw_os_error().unwrap_or(-1)
+                        );
+                    }
+                    // Immediately retry via buffered pread below.
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, payload_len) };
+    pread_exact(&file.inner.buffered, offset, dst_slice)?;
+    file.inner.stats.buffered_reads.fetch_add(1, Ordering::Relaxed);
+    file.inner
+        .stats
+        .bytes_read
+        .fetch_add(payload_len as u64, Ordering::Relaxed);
+    Ok(())
+}
 
 /// Issue non-blocking `madvise(MADV_WILLNEED)` for the page-aligned range covering `[ptr, ptr+len)`.
 #[cfg(unix)]
@@ -498,6 +1173,14 @@ pub enum PrefetchSrc {
         offset: u64,
         len: usize,
     },
+    /// Aligned `.aegon` expert read through [`DirectExpertFile`] (`O_DIRECT` straight into `dst`,
+    /// automatic permanent bounce-buffer fallback on `EINVAL`/`EFAULT`, buffered fallback if needed).
+    DirectRead {
+        file: DirectExpertFile,
+        offset: u64,
+        payload_len: usize,
+        padded_len: usize,
+    },
 }
 
 impl PrefetchSrc {
@@ -514,9 +1197,24 @@ impl PrefetchSrc {
                 sum
             }
             Self::FileRead { len, .. } | Self::FileReadOptDirect { len, .. } => *len,
+            Self::DirectRead { payload_len, .. } => *payload_len,
         }
     }
 }
+
+/// Synchronous demand-miss read request routed through the dedicated big-core direct I/O thread
+/// with strict priority over queued `L+1` prefetches.
+pub struct DirectReadReq {
+    pub file: DirectExpertFile,
+    pub offset: u64,
+    pub payload_len: usize,
+    pub padded_len: usize,
+    pub dst: *mut u8,
+    pub dst_cap: usize,
+}
+
+// Safety: caller guarantees exclusive write access to `dst[..dst_cap]` until `read_demand*` returns.
+unsafe impl Send for DirectReadReq {}
 
 /// Async copy job targeting one reserved cache slot.
 pub struct PrefetchJob {
@@ -564,7 +1262,18 @@ impl WaitStripe {
     }
 }
 
+struct DemandWaiter {
+    done: Mutex<Option<io::Result<()>>>,
+    cv: Condvar,
+}
+
+struct DemandJob {
+    reqs: Vec<DirectReadReq>,
+    waiter: Arc<DemandWaiter>,
+}
+
 struct QueueState {
+    demand_jobs: VecDeque<DemandJob>,
     jobs: VecDeque<QueuedJob>,
     shutdown: bool,
 }
@@ -575,6 +1284,7 @@ struct PoolShared {
     queue: Mutex<QueueState>,
     queue_cv: Condvar,
     shutting_down: AtomicBool,
+    pinned_cpu: AtomicI32,
 }
 
 impl PoolShared {
@@ -585,13 +1295,27 @@ impl PoolShared {
         stripe.cv.notify_all();
     }
 
-    fn run_worker(&self) {
+    fn run_worker(&self, pin_big_core: bool) {
+        if pin_big_core
+            && let Some(cpu) = pin_current_thread_to_big_core()
+        {
+            self.pinned_cpu.store(cpu as i32, Ordering::Release);
+        }
+        let mut bounce = AlignedBounceBuf::new();
         loop {
-            // Pop and claim under the queue lock. `submit` publishes a slot's next generation under
-            // the same lock, so a stale cancelled entry can never claim a resubmitted slot.
-            let job = {
+            enum WorkItem {
+                Demand(DemandJob),
+                Prefetch(PrefetchJob),
+            }
+            // Pop and claim under the queue lock. Demand reads ALWAYS jump ahead of queued
+            // prefetches. `submit` publishes a slot's next generation under the same lock, so a
+            // stale cancelled entry can never claim a resubmitted slot.
+            let item = {
                 let mut q = self.queue.lock().unwrap();
                 loop {
+                    if let Some(d) = q.demand_jobs.pop_front() {
+                        break WorkItem::Demand(d);
+                    }
                     if let Some(QueuedJob { job, generation }) = q.jobs.pop_front() {
                         let sync = &self.slots[job.slot];
                         if sync.generation.load(Ordering::Acquire) == generation
@@ -605,7 +1329,7 @@ impl PoolShared {
                                 )
                                 .is_ok()
                         {
-                            break job;
+                            break WorkItem::Prefetch(job);
                         }
                         continue;
                     }
@@ -615,26 +1339,53 @@ impl PoolShared {
                     q = self.queue_cv.wait(q).unwrap();
                 }
             };
-            let sync = &self.slots[job.slot];
-
-            let res = execute_copy(&job);
-            match res {
-                Ok(()) => {
-                    sync.error_code.store(0, Ordering::Relaxed);
-                    sync.state.store(SLOT_DONE, Ordering::Release);
+            match item {
+                WorkItem::Demand(task) => {
+                    let mut res = Ok(());
+                    for req in &task.reqs {
+                        let prof = moe_prof::on().then(Instant::now);
+                        if let Err(e) = read_expert_into(
+                            &req.file,
+                            &mut bounce,
+                            req.offset,
+                            req.payload_len,
+                            req.padded_len,
+                            req.dst,
+                            req.dst_cap,
+                        ) {
+                            res = Err(e);
+                            break;
+                        }
+                        if let Some(t) = prof {
+                            moe_prof::DEMAND_FLASH.add(t);
+                        }
+                    }
+                    let mut guard = task.waiter.done.lock().unwrap();
+                    *guard = Some(res);
+                    task.waiter.cv.notify_one();
                 }
-                Err(e) => {
-                    let code = e.raw_os_error().unwrap_or(-1);
-                    sync.error_code.store(code, Ordering::Relaxed);
-                    sync.state.store(SLOT_CANCELLED, Ordering::Release);
+                WorkItem::Prefetch(job) => {
+                    let sync = &self.slots[job.slot];
+                    let res = execute_copy(&job, &mut bounce);
+                    match res {
+                        Ok(()) => {
+                            sync.error_code.store(0, Ordering::Relaxed);
+                            sync.state.store(SLOT_DONE, Ordering::Release);
+                        }
+                        Err(e) => {
+                            let code = e.raw_os_error().unwrap_or(-1);
+                            sync.error_code.store(code, Ordering::Relaxed);
+                            sync.state.store(SLOT_CANCELLED, Ordering::Release);
+                        }
+                    }
+                    self.notify_slot(job.slot);
                 }
             }
-            self.notify_slot(job.slot);
         }
     }
 }
 
-fn execute_copy(job: &PrefetchJob) -> io::Result<()> {
+fn execute_copy(job: &PrefetchJob, bounce: &mut AlignedBounceBuf) -> io::Result<()> {
     match &job.src {
         PrefetchSrc::Mmap { ptr: src_addr, len } => {
             if *len == 0 {
@@ -693,19 +1444,53 @@ fn execute_copy(job: &PrefetchJob) -> io::Result<()> {
             }
             pread_exact(&file.buffered, *offset, dst_slice)
         }
+        PrefetchSrc::DirectRead {
+            file,
+            offset,
+            payload_len,
+            padded_len,
+        } => {
+            let prof = moe_prof::on().then(Instant::now);
+            let res = read_expert_into(
+                file,
+                bounce,
+                *offset,
+                *payload_len,
+                *padded_len,
+                job.dst,
+                job.len,
+            );
+            if let Some(t) = prof {
+                moe_prof::PREFETCH_FLASH.add(t);
+            }
+            res
+        }
     }
 }
 
-/// Background worker thread pool for overlapping `L+1` MoE expert loads with GPU/DSP compute.
+/// Background worker thread pool for overlapping `L+1` MoE expert loads with GPU/DSP compute,
+/// or a single big-core-pinned direct I/O thread serving both demand misses and `L+1` prefetches.
 pub struct PrefetchPool {
     shared: Arc<PoolShared>,
     workers: Vec<JoinHandle<()>>,
+    is_direct: bool,
 }
 
 impl PrefetchPool {
-    /// Spawn `num_workers` background I/O threads serving up to `num_slots` cache slots.
+    /// Spawn `num_workers` background I/O threads serving up to `num_slots` cache slots (legacy mmap path).
     pub fn new(num_slots: usize, num_workers: usize) -> Self {
-        let n_workers = num_workers.max(1);
+        Self::new_inner(num_slots, num_workers.max(1), false)
+    }
+
+    /// Spawn **one** dedicated direct-I/O thread (`aegon-dio-io`), pinned to the highest-capacity
+    /// big core on Android (no-op elsewhere). Serves both prioritized demand misses
+    /// ([`Self::read_demand_batch`]) and async `L+1` prefetches ([`Self::submit`]) without
+    /// multi-core UFS queue contention.
+    pub fn new_direct(num_slots: usize) -> Self {
+        Self::new_inner(num_slots, 1, true)
+    }
+
+    fn new_inner(num_slots: usize, n_workers: usize, is_direct: bool) -> Self {
         let mut slots = Vec::with_capacity(num_slots);
         for _ in 0..num_slots {
             slots.push(SlotSync::new());
@@ -718,24 +1503,46 @@ impl PrefetchPool {
             slots,
             stripes,
             queue: Mutex::new(QueueState {
+                demand_jobs: VecDeque::with_capacity(8),
                 jobs: VecDeque::with_capacity(64),
                 shutdown: false,
             }),
             queue_cv: Condvar::new(),
             shutting_down: AtomicBool::new(false),
+            pinned_cpu: AtomicI32::new(-1),
         });
 
         let mut workers = Vec::with_capacity(n_workers);
         for tid in 0..n_workers {
             let sh = Arc::clone(&shared);
+            let name = if is_direct {
+                "aegon-dio-io".to_string()
+            } else {
+                format!("aegon-prefetch-{tid}")
+            };
             let h = thread::Builder::new()
-                .name(format!("aegon-prefetch-{tid}"))
-                .spawn(move || sh.run_worker())
+                .name(name)
+                .spawn(move || sh.run_worker(is_direct))
                 .expect("failed to spawn aegon prefetch worker thread");
             workers.push(h);
         }
 
-        Self { shared, workers }
+        Self {
+            shared,
+            workers,
+            is_direct,
+        }
+    }
+
+    #[inline]
+    pub fn is_direct(&self) -> bool {
+        self.is_direct
+    }
+
+    #[inline]
+    pub fn pinned_cpu(&self) -> Option<usize> {
+        let c = self.shared.pinned_cpu.load(Ordering::Acquire);
+        if c >= 0 { Some(c as usize) } else { None }
     }
 
     #[inline]
@@ -746,6 +1553,58 @@ impl PrefetchPool {
     #[inline]
     pub fn num_workers(&self) -> usize {
         self.workers.len()
+    }
+
+    /// Execute a synchronous demand-miss batch on the dedicated I/O thread with strict priority
+    /// over any queued prefetch jobs. Blocks until all requests complete or the first error occurs.
+    ///
+    /// # Safety
+    /// Every request's `dst[..dst_cap]` must be valid, writable, and exclusively owned by the
+    /// caller for the duration of this call.
+    pub unsafe fn read_demand_batch(&self, reqs: Vec<DirectReadReq>) -> io::Result<()> {
+        if reqs.is_empty() {
+            return Ok(());
+        }
+        if self.shared.shutting_down.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "prefetch pool is shutting down",
+            ));
+        }
+        let waiter = Arc::new(DemandWaiter {
+            done: Mutex::new(None),
+            cv: Condvar::new(),
+        });
+        {
+            let mut q = self.shared.queue.lock().unwrap();
+            if q.shutdown {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "prefetch pool is shutting down",
+                ));
+            }
+            q.demand_jobs.push_back(DemandJob {
+                reqs,
+                waiter: Arc::clone(&waiter),
+            });
+        }
+        self.shared.queue_cv.notify_one();
+
+        let mut guard = waiter.done.lock().unwrap();
+        loop {
+            if let Some(res) = guard.take() {
+                return res;
+            }
+            guard = waiter.cv.wait(guard).unwrap();
+        }
+    }
+
+    /// Convenience wrapper for a single prioritized demand-miss read.
+    ///
+    /// # Safety
+    /// Same safety contract as [`Self::read_demand_batch`].
+    pub unsafe fn read_demand(&self, req: DirectReadReq) -> io::Result<()> {
+        unsafe { self.read_demand_batch(vec![req]) }
     }
 
     /// Submit a prefetch copy job for `job.slot`.
@@ -934,10 +1793,19 @@ impl Drop for PrefetchPool {
     fn drop(&mut self) {
         self.shared.shutting_down.store(true, Ordering::Release);
         self.cancel_all_queued();
-        {
+        let pending_demand: Vec<DemandJob> = {
             let mut q = self.shared.queue.lock().unwrap();
             q.shutdown = true;
             q.jobs.clear();
+            q.demand_jobs.drain(..).collect()
+        };
+        for task in pending_demand {
+            let mut g = task.waiter.done.lock().unwrap();
+            *g = Some(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "prefetch pool shut down",
+            )));
+            task.waiter.cv.notify_one();
         }
         self.shared.queue_cv.notify_all();
         for h in self.workers.drain(..) {
@@ -1125,7 +1993,7 @@ mod tests {
         let pool = PrefetchPool::new(num_slots, 4);
 
         // Slot 0: Mmap contiguous copy
-        let dst0 = unsafe { slabs.as_mut_ptr().add(0 * slot_len) };
+        let dst0 = slabs.as_mut_ptr();
         unsafe {
             pool.submit(PrefetchJob {
                 slot: 0,
@@ -1431,5 +2299,348 @@ mod tests {
         assert_eq!(cache.stats().prefetch_hits, 4);
         assert_eq!(cache.inflight_prefetches(), 0);
         drop(pool);
+    }
+
+    struct AlignedTestBuf {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl AlignedTestBuf {
+        fn new(len: usize, fill: u8) -> Self {
+            let layout = Layout::from_size_align(len, 4096).unwrap();
+            let ptr = unsafe { alloc(layout) };
+            assert!(!ptr.is_null());
+            unsafe { ptr::write_bytes(ptr, fill, len) };
+            Self { ptr, len }
+        }
+
+        fn as_slice(&self) -> &[u8] {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    impl Drop for AlignedTestBuf {
+        fn drop(&mut self) {
+            let layout = Layout::from_size_align(self.len, 4096).unwrap();
+            unsafe { dealloc(self.ptr, layout) };
+        }
+    }
+
+    fn real_fs_temp_path(tag: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        // Place under target/ (real ext4/F2FS filesystem, NOT tmpfs) so O_DIRECT is supported.
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp_dio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("aegon_dio_{tag}_{}_{}.bin", std::process::id(), seq))
+    }
+
+    #[test]
+    fn direct_io_mode_parsing_and_big_core_picker() {
+        assert_eq!(parse_direct_io_mode(None), DirectIoMode::Auto);
+        assert_eq!(parse_direct_io_mode(Some("")), DirectIoMode::Auto);
+        assert_eq!(parse_direct_io_mode(Some("auto")), DirectIoMode::Auto);
+        assert_eq!(parse_direct_io_mode(Some("AUTO")), DirectIoMode::Auto);
+        assert_eq!(parse_direct_io_mode(Some("1")), DirectIoMode::Force);
+        assert_eq!(parse_direct_io_mode(Some("true")), DirectIoMode::Force);
+        assert_eq!(parse_direct_io_mode(Some("force")), DirectIoMode::Force);
+        assert_eq!(parse_direct_io_mode(Some("0")), DirectIoMode::Off);
+        assert_eq!(parse_direct_io_mode(Some("false")), DirectIoMode::Off);
+        assert_eq!(parse_direct_io_mode(Some("off")), DirectIoMode::Off);
+
+        // Snapdragon 8 Gen 3 style capacities: 2 little (300), 5 mid (750), 1 prime (1024)
+        let cpus = [
+            (0, 300, 2265600),
+            (1, 300, 2265600),
+            (2, 750, 2956800),
+            (5, 750, 3148800),
+            (7, 1024, 3398400),
+        ];
+        assert_eq!(pick_big_core_from_entries(&cpus), Some(7));
+
+        // Without cpu_capacity (all 0), tie-break on max freq then CPU ID
+        let no_cap = [(0, 0, 2400000), (3, 0, 3400000), (2, 0, 3400000)];
+        assert_eq!(pick_big_core_from_entries(&no_cap), Some(3));
+        assert_eq!(pick_big_core_from_entries(&[]), None);
+
+        // Host sysfs discovery should not panic
+        let _ = discover_big_core_cpu();
+    }
+
+    #[test]
+    fn direct_io_aligned_bounce_einval_and_legacy_unaligned_byte_identical() {
+        let tmp_path = real_fs_temp_path("all_paths");
+        let padded_len = 16384usize; // 4 * 4096
+        let payload_len = 14000usize; // deliberately < padded_len to verify padding safety
+        let n_experts = 4usize;
+
+        // Build deterministic file:
+        // [0 .. 4 * 16384): 4 aligned experts (offset % 4096 == 0, trailing pad bytes = 0x00)
+        // [65536 + 1920 .. 65536 + 1920 + payload_len): legacy unaligned expert at 1920 mod 4096
+        let legacy_off = (n_experts * padded_len + 1920) as u64;
+        let total_size = legacy_off as usize + padded_len;
+        let mut file_bytes = vec![0u8; total_size];
+        for e in 0..n_experts {
+            let base = e * padded_len;
+            for i in 0..payload_len {
+                file_bytes[base + i] =
+                    (((e + 1).wrapping_mul(73) ^ i.wrapping_mul(31) ^ (i >> 6)) & 0xFF) as u8;
+            }
+            // Trailing [payload_len..padded_len) stays 0x00 (matching 4 KiB-aligned packer)
+        }
+        // Copy expert 2's exact payload to the legacy unaligned offset (1920 mod 4096)
+        let ref_exp2 = file_bytes[2 * padded_len..2 * padded_len + payload_len].to_vec();
+        file_bytes[legacy_off as usize..legacy_off as usize + payload_len]
+            .copy_from_slice(&ref_exp2);
+
+        {
+            let mut f = File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let pool = PrefetchPool::new_direct(8);
+        assert!(pool.is_direct());
+        assert_eq!(pool.num_workers(), 1);
+
+        // (1) Aligned direct O_DIRECT read (both demand + async prefetch) into 4096-aligned slots
+        let df_direct = DirectExpertFile::open(&tmp_path, DirectIoMode::Force)
+            .expect("O_DIRECT must open on real filesystem under target/");
+        assert!(df_direct.has_direct());
+        assert!(!df_direct.is_using_bounce());
+
+        let slot0 = AlignedTestBuf::new(padded_len + 4096, 0xEE); // extra guard page after slot
+        let slot1 = AlignedTestBuf::new(padded_len + 4096, 0xEE);
+        unsafe {
+            pool.read_demand(DirectReadReq {
+                file: df_direct.clone(),
+                offset: (2 * padded_len) as u64,
+                payload_len,
+                padded_len,
+                dst: slot0.ptr,
+                dst_cap: padded_len,
+            })
+            .expect("aligned direct demand read failed");
+
+            pool.submit(PrefetchJob {
+                slot: 1,
+                src: PrefetchSrc::DirectRead {
+                    file: df_direct.clone(),
+                    offset: (3 * padded_len) as u64,
+                    payload_len,
+                    padded_len,
+                },
+                dst: slot1.ptr,
+                len: padded_len,
+            })
+            .unwrap();
+        }
+        assert_eq!(pool.wait_slot(1), PrefetchOutcome::Ready);
+
+        // Verify byte-exact payload AND untouched guard page beyond padded_len
+        assert_eq!(&slot0.as_slice()[..payload_len], ref_exp2.as_slice());
+        assert!(
+            slot0.as_slice()[padded_len..].iter().all(|&b| b == 0xEE),
+            "direct read overran dst_cap!"
+        );
+        let ref_exp3 = &file_bytes[3 * padded_len..3 * padded_len + payload_len];
+        assert_eq!(&slot1.as_slice()[..payload_len], ref_exp3);
+        assert!(
+            slot1.as_slice()[padded_len..].iter().all(|&b| b == 0xEE),
+            "prefetch direct read overran dst_cap!"
+        );
+        let st_dir = df_direct.stats();
+        assert_eq!(st_dir.direct_reads, 2);
+        assert_eq!(st_dir.bounce_reads, 0);
+        assert_eq!(st_dir.buffered_reads, 0);
+        assert_eq!(st_dir.bytes_read, (2 * padded_len) as u64);
+
+        // (2) Forced bounce fallback: simulate EINVAL (22) on direct-to-dst pread
+        let df_bounce = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        df_bounce.set_simulate_direct_errno(22); // EINVAL
+        let slot_b0 = AlignedTestBuf::new(padded_len + 4096, 0xDD);
+        let slot_b1 = AlignedTestBuf::new(padded_len + 4096, 0xDD);
+        unsafe {
+            pool.read_demand(DirectReadReq {
+                file: df_bounce.clone(),
+                offset: (2 * padded_len) as u64,
+                payload_len,
+                padded_len,
+                dst: slot_b0.ptr,
+                dst_cap: padded_len,
+            })
+            .expect("bounce fallback demand read failed");
+        }
+        assert!(
+            df_bounce.is_using_bounce(),
+            "EINVAL must permanently switch file to bounce buffer"
+        );
+        // Disable simulated error; file must STAY in bounce mode permanently!
+        df_bounce.set_simulate_direct_errno(0);
+        unsafe {
+            pool.submit(PrefetchJob {
+                slot: 2,
+                src: PrefetchSrc::DirectRead {
+                    file: df_bounce.clone(),
+                    offset: (2 * padded_len) as u64,
+                    payload_len,
+                    padded_len,
+                },
+                dst: slot_b1.ptr,
+                len: padded_len,
+            })
+            .unwrap();
+        }
+        assert_eq!(pool.wait_slot(2), PrefetchOutcome::Ready);
+
+        // Bounce copies exact payload_len bytes (leaving [payload_len..) untouched!)
+        assert_eq!(&slot_b0.as_slice()[..payload_len], ref_exp2.as_slice());
+        assert_eq!(&slot_b1.as_slice()[..payload_len], ref_exp2.as_slice());
+        assert!(
+            slot_b0.as_slice()[payload_len..].iter().all(|&b| b == 0xDD),
+            "bounce memcpy wrote past payload_len"
+        );
+        let st_b = df_bounce.stats();
+        assert_eq!(st_b.direct_reads, 0);
+        assert_eq!(st_b.bounce_reads, 2);
+        assert_eq!(st_b.buffered_reads, 0);
+        assert_eq!(st_b.bytes_read, (2 * padded_len) as u64);
+
+        // (3) Legacy unaligned offset (1920 mod 4096) falls back cleanly to buffered pread
+        let slot_u = AlignedTestBuf::new(padded_len, 0xCC);
+        unsafe {
+            pool.read_demand(DirectReadReq {
+                file: df_direct.clone(),
+                offset: legacy_off,
+                payload_len,
+                padded_len: payload_len,
+                dst: slot_u.ptr,
+                dst_cap: padded_len,
+            })
+            .expect("unaligned offset buffered fallback failed");
+        }
+        assert_eq!(&slot_u.as_slice()[..payload_len], ref_exp2.as_slice());
+        assert_eq!(df_direct.stats().buffered_reads, 1);
+
+        // (4) DirectIoMode::Off (AEGON_MOE_DIRECT_IO=0) never opens O_DIRECT, stays buffered
+        let df_off = DirectExpertFile::open(&tmp_path, DirectIoMode::Off).unwrap();
+        assert!(!df_off.has_direct());
+        assert!(df_off.is_using_buffered());
+        let slot_off = AlignedTestBuf::new(padded_len, 0xBB);
+        unsafe {
+            pool.read_demand(DirectReadReq {
+                file: df_off.clone(),
+                offset: (2 * padded_len) as u64,
+                payload_len,
+                padded_len,
+                dst: slot_off.ptr,
+                dst_cap: padded_len,
+            })
+            .expect("DirectIoMode::Off read failed");
+        }
+        assert_eq!(&slot_off.as_slice()[..payload_len], ref_exp2.as_slice());
+        let st_off = df_off.stats();
+        assert_eq!(st_off.direct_reads, 0);
+        assert_eq!(st_off.bounce_reads, 0);
+        assert_eq!(st_off.buffered_reads, 1);
+        assert_eq!(st_off.bytes_read, payload_len as u64);
+
+        // Byte-identical across all 4 paths!
+        assert_eq!(
+            fnv1a_64(&slot0.as_slice()[..payload_len]),
+            fnv1a_64(&slot_b0.as_slice()[..payload_len])
+        );
+        assert_eq!(
+            fnv1a_64(&slot0.as_slice()[..payload_len]),
+            fnv1a_64(&slot_u.as_slice()[..payload_len])
+        );
+        assert_eq!(
+            fnv1a_64(&slot0.as_slice()[..payload_len]),
+            fnv1a_64(&slot_off.as_slice()[..payload_len])
+        );
+
+        drop(pool);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn open_direct_expert_file_for_weights_respects_mode_and_alignment() {
+        use crate::format::{AegonWriter, ArchId, DType, TENSOR_FLAG_EXPERT_ALIGN_4K};
+        use crate::weights::WeightSource;
+
+        let aligned_path = real_fs_temp_path("aegon_aligned");
+        let legacy_path = real_fs_temp_path("aegon_legacy");
+
+        // Tiny valid .aegon files: one with EXPERT_ALIGN_4K, one legacy unaligned
+        let cfg_json = b"{}";
+        let tok_json = b"{}";
+        let exp_data = vec![0x42u8; 2 * 4096];
+        {
+            let mut w = AegonWriter::create(&aligned_path, ArchId::QwenMoE, cfg_json, tok_json)
+                .unwrap();
+            w.add_tensor_with_flags(
+                "blk.0.exps_q2g64",
+                DType::Q2G64,
+                &[2, 4096],
+                TENSOR_FLAG_EXPERT_ALIGN_4K,
+                &exp_data,
+            )
+            .unwrap();
+            w.finish().unwrap();
+        }
+        {
+            let mut w =
+                AegonWriter::create(&legacy_path, ArchId::QwenMoE, cfg_json, tok_json).unwrap();
+            // Add a small 128-byte dummy tensor first so experts start unaligned (not % 4096)
+            w.add_tensor("blk.0.dummy", DType::F32, &[32], &[0u8; 128])
+                .unwrap();
+            w.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, 4096], &exp_data)
+                .unwrap();
+            w.finish().unwrap();
+        }
+
+        let ws_aligned = WeightSource::open(&aligned_path).unwrap();
+        let ws_legacy = WeightSource::open(&legacy_path).unwrap();
+
+        // Off (AEGON_MOE_DIRECT_IO=0): both return None -> legacy mmap path unchanged
+        assert!(
+            open_direct_expert_file_for_weights_with_mode(&ws_aligned, DirectIoMode::Off)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            open_direct_expert_file_for_weights_with_mode(&ws_legacy, DirectIoMode::Off)
+                .unwrap()
+                .is_none()
+        );
+
+        // Auto: aligned returns Some(DirectExpertFile with direct), legacy returns None
+        let auto_aligned =
+            open_direct_expert_file_for_weights_with_mode(&ws_aligned, DirectIoMode::Auto)
+                .unwrap()
+                .expect("Auto mode should open DirectExpertFile for aligned .aegon");
+        assert!(auto_aligned.has_direct());
+        assert!(
+            open_direct_expert_file_for_weights_with_mode(&ws_legacy, DirectIoMode::Auto)
+                .unwrap()
+                .is_none()
+        );
+
+        // Force (AEGON_MOE_DIRECT_IO=1): aligned succeeds, legacy returns Err
+        let force_aligned =
+            open_direct_expert_file_for_weights_with_mode(&ws_aligned, DirectIoMode::Force)
+                .unwrap()
+                .expect("Force mode should open DirectExpertFile for aligned .aegon");
+        assert!(force_aligned.has_direct());
+        assert!(
+            open_direct_expert_file_for_weights_with_mode(&ws_legacy, DirectIoMode::Force).is_err()
+        );
+
+        drop(ws_aligned);
+        drop(ws_legacy);
+        let _ = std::fs::remove_file(&aligned_path);
+        let _ = std::fs::remove_file(&legacy_path);
     }
 }

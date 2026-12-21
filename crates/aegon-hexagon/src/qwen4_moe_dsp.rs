@@ -25,8 +25,9 @@ use aegon_core::moe_cache::{
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
-    PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
-    RouterI8,
+    DirectExpertFile, DirectIoStatsSnapshot, DirectReadReq, LOGITS_HASH_INIT, PrefetchJob,
+    PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus, RouterI8, logits_hash_env_enabled,
+    logits_hash_fold, open_direct_expert_file_for_weights,
 };
 use aegon_core::quant::{
     f16_to_f32, q2_g32_total_bytes, q2_g64_total_bytes, q4_g32_scales_offset, quantize_act_q8_g32,
@@ -1279,6 +1280,12 @@ impl Default for Qwen4ExpGroup {
 
 enum MissSrc<'a> {
     AegonQ2G32(&'a [u8]),
+    AegonDirect {
+        file: DirectExpertFile,
+        offset: u64,
+        payload_len: usize,
+        padded_len: usize,
+    },
     Gguf {
         gate: &'a [u8],
         up: &'a [u8],
@@ -1321,6 +1328,93 @@ fn utimer_ns(ticks: u64) -> u64 {
 }
 
 #[inline]
+fn zero_hvx_tail_addr(dst_addr: usize, payload_bytes: usize, slot_stride: usize) {
+    let tail_end = (payload_bytes + 128).min(slot_stride);
+    if payload_bytes < tail_end {
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(dst_addr as *mut u8, slot_stride);
+            dst[payload_bytes..tail_end].fill(0);
+        }
+    }
+}
+
+fn run_direct_miss_jobs(
+    pool: &PrefetchPool,
+    jobs: &[MissJob<'_>],
+    en: &ExpertNames,
+    slot_stride: usize,
+) -> Result<(), String> {
+    let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+    let mut reqs = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if let MissSrc::AegonDirect {
+            file,
+            offset,
+            payload_len,
+            padded_len,
+        } = &job.src
+        {
+            reqs.push(DirectReadReq {
+                file: file.clone(),
+                offset: *offset,
+                payload_len: *payload_len,
+                padded_len: *padded_len,
+                dst: job.dst_addr as *mut u8,
+                dst_cap: slot_stride,
+            });
+        }
+    }
+    if !reqs.is_empty() {
+        unsafe { pool.read_demand_batch(reqs) }
+            .map_err(|e| format!("Hexagon direct demand miss read failed: {e}"))?;
+        for job in jobs {
+            if matches!(job.src, MissSrc::AegonDirect { .. }) {
+                zero_hvx_tail_addr(job.dst_addr, payload_bytes, slot_stride);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_direct_miss_jobs_opt(
+    pool: &PrefetchPool,
+    jobs: &[Option<MissJob<'_>>],
+    en: &ExpertNames,
+    slot_stride: usize,
+) -> Result<(), String> {
+    let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+    let mut reqs = Vec::with_capacity(jobs.len());
+    for job in jobs.iter().flatten() {
+        if let MissSrc::AegonDirect {
+            file,
+            offset,
+            payload_len,
+            padded_len,
+        } = &job.src
+        {
+            reqs.push(DirectReadReq {
+                file: file.clone(),
+                offset: *offset,
+                payload_len: *payload_len,
+                padded_len: *padded_len,
+                dst: job.dst_addr as *mut u8,
+                dst_cap: slot_stride,
+            });
+        }
+    }
+    if !reqs.is_empty() {
+        unsafe { pool.read_demand_batch(reqs) }
+            .map_err(|e| format!("Hexagon direct batch miss read failed: {e}"))?;
+        for job in jobs.iter().flatten() {
+            if matches!(job.src, MissSrc::AegonDirect { .. }) {
+                zero_hvx_tail_addr(job.dst_addr, payload_bytes, slot_stride);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
 fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     let g_len = en.gate_bytes;
     let u_len = en.up_bytes;
@@ -1340,6 +1434,7 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     for job in slice {
         match job.src {
             MissSrc::AegonQ2G32(blob) => madvise_willneed(blob.as_ptr(), blob.len()),
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 madvise_willneed(gate.as_ptr(), g_len);
                 madvise_willneed(up.as_ptr(), u_len);
@@ -1360,6 +1455,7 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
                     ram >>= 1;
                 }
             }
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 dst[0..g_len].copy_from_slice(&gate[..g_len]);
                 dst[u_off..u_off + u_len].copy_from_slice(&up[..u_len]);
@@ -1370,10 +1466,20 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     }
 }
 
-fn run_miss_jobs(jobs: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
+fn run_miss_jobs(
+    jobs: &[MissJob<'_>],
+    en: &ExpertNames,
+    slot_stride: usize,
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let n_misses = jobs.len();
     if n_misses == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs.iter().all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs(pool, jobs, en, slot_stride);
     }
     if n_misses >= 2 {
         let n_thr = n_misses.min(4);
@@ -1389,6 +1495,7 @@ fn run_miss_jobs(jobs: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     } else {
         run_miss_chunk(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 fn run_miss_jobs_in_scope<'scope, 'a>(
@@ -1396,10 +1503,16 @@ fn run_miss_jobs_in_scope<'scope, 'a>(
     jobs: &'a [MissJob<'a>],
     en: &'a ExpertNames,
     slot_stride: usize,
-) {
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let n_misses = jobs.len();
     if n_misses == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs.iter().all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs(pool, jobs, en, slot_stride);
     }
     if n_misses >= 2 {
         let n_thr = n_misses.min(4);
@@ -1413,6 +1526,7 @@ fn run_miss_jobs_in_scope<'scope, 'a>(
     } else {
         run_miss_chunk(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
@@ -1425,6 +1539,7 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
     for job in slice.iter().flatten() {
         match job.src {
             MissSrc::AegonQ2G32(blob) => madvise_willneed(blob.as_ptr(), blob.len()),
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 madvise_willneed(gate.as_ptr(), g_len);
                 madvise_willneed(up.as_ptr(), u_len);
@@ -1440,6 +1555,7 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
                 dst[0..tot].copy_from_slice(&blob[..tot]);
                 dst[tot..tot + 128].fill(0);
             }
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 dst[0..g_len].copy_from_slice(&gate[..g_len]);
                 dst[u_off..u_off + u_len].copy_from_slice(&up[..u_len]);
@@ -1450,10 +1566,23 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
     }
 }
 
-fn run_miss_jobs_opt(jobs: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
+fn run_miss_jobs_opt(
+    jobs: &[Option<MissJob<'_>>],
+    en: &ExpertNames,
+    slot_stride: usize,
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let active = jobs.iter().filter(|j| j.is_some()).count();
     if active == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs
+            .iter()
+            .flatten()
+            .all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs_opt(pool, jobs, en, slot_stride);
     }
     if active >= 2 {
         let n_thr = active.min(4);
@@ -1469,6 +1598,7 @@ fn run_miss_jobs_opt(jobs: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride
     } else {
         run_miss_chunk_opt(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 fn run_miss_jobs_opt_in_scope<'scope, 'a>(
@@ -1476,10 +1606,19 @@ fn run_miss_jobs_opt_in_scope<'scope, 'a>(
     jobs: &'a [Option<MissJob<'a>>],
     en: &'a ExpertNames,
     slot_stride: usize,
-) {
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let active = jobs.iter().filter(|j| j.is_some()).count();
     if active == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs
+            .iter()
+            .flatten()
+            .all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs_opt(pool, jobs, en, slot_stride);
     }
     if active >= 2 {
         let n_thr = active.min(4);
@@ -1493,6 +1632,7 @@ fn run_miss_jobs_opt_in_scope<'scope, 'a>(
     } else {
         run_miss_chunk_opt(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 /// Predict up to `max_candidates` unique `L+1` expert IDs for a batch of `B` residual hidden
@@ -1578,6 +1718,7 @@ unsafe impl Sync for ExpertSlotStorage {}
 /// cache-coherence tracking (`needs_dsp_sync`). Decoupled from `FastRpc` for full host testing.
 struct HexagonCacheEngine {
     cache: ExpertCache,
+    direct_file: Option<DirectExpertFile>,
     prefetch_pool: PrefetchPool,
     slot_stride: usize,
     /// `true` whenever ARM64 (or background `PrefetchPool`) wrote new bytes into `slot`
@@ -1590,6 +1731,7 @@ struct HexagonCacheEngine {
 }
 
 impl HexagonCacheEngine {
+    #[cfg(test)]
     fn new(
         num_layers: usize,
         num_experts: usize,
@@ -1598,16 +1740,55 @@ impl HexagonCacheEngine {
         slot_stride: usize,
         prefetch_workers: usize,
     ) -> Self {
+        Self::new_with_direct(
+            num_layers,
+            num_experts,
+            top_k,
+            capacity,
+            slot_stride,
+            prefetch_workers,
+            None,
+        )
+    }
+
+    fn new_with_direct(
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        capacity: usize,
+        slot_stride: usize,
+        prefetch_workers: usize,
+        direct_file: Option<DirectExpertFile>,
+    ) -> Self {
         let cfg = ExpertCacheConfig::new(num_layers, num_experts, top_k, capacity);
+        let prefetch_pool = if direct_file.is_some() {
+            // Single dedicated big-core I/O thread for aligned O_DIRECT reads (demand + prefetch).
+            PrefetchPool::new_direct(capacity)
+        } else {
+            PrefetchPool::new(capacity, prefetch_workers)
+        };
         Self {
             cache: ExpertCache::new(cfg),
-            prefetch_pool: PrefetchPool::new(capacity, prefetch_workers),
+            direct_file,
+            prefetch_pool,
             slot_stride,
             needs_dsp_sync: vec![false; capacity],
             inflight_slots: Vec::with_capacity(64),
             grouped_plan: GroupedPlan::with_capacity(num_experts, Q4_PREFILL_MAX_B * top_k),
             assignments_buf: Vec::with_capacity(Q4_PREFILL_MAX_B * top_k),
         }
+    }
+
+    #[inline]
+    fn direct_pool(&self) -> Option<&PrefetchPool> {
+        self.direct_file.as_ref().map(|_| &self.prefetch_pool)
+    }
+
+    #[inline]
+    fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)> {
+        self.direct_file
+            .as_ref()
+            .map(|df| (df.active_path_label(), df.stats()))
     }
 
     #[inline]
@@ -1814,6 +1995,8 @@ trait MoeExpertStore {
     fn slot_count(&self) -> usize;
     fn total_bytes(&self) -> usize;
     fn stats(&self) -> CacheStats;
+    fn direct_pool(&self) -> Option<&PrefetchPool>;
+    fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)>;
     fn plan_decode_layer<'a>(
         &mut self,
         weights: &'a WeightSource,
@@ -1845,7 +2028,25 @@ fn build_miss_src<'a>(
     layer: usize,
     en: &ExpertNames,
     eid: u32,
+    direct_file: Option<&DirectExpertFile>,
 ) -> Result<MissSrc<'a>, String> {
+    if let Some(df) = direct_file
+        && (en.is_aegon_q2g64 || en.is_aegon_q2g32)
+    {
+        let loc = if en.is_aegon_q2g64 {
+            weights.aegon_q2g64_expert_location(layer, eid as usize)?
+        } else {
+            weights.aegon_q2g32_expert_location(layer, eid as usize)?
+        };
+        if loc.aligned_4k {
+            return Ok(MissSrc::AegonDirect {
+                file: df.clone(),
+                offset: loc.file_offset,
+                payload_len: loc.payload_len,
+                padded_len: loc.padded_len,
+            });
+        }
+    }
     if en.is_aegon_q2g64 {
         Ok(MissSrc::AegonQ2G32(
             weights.aegon_q2g64_expert(layer, eid as usize)?,
@@ -1874,14 +2075,30 @@ fn build_prefetch_src(
     layer: usize,
     en: &ExpertNames,
     eid: u32,
+    direct_file: Option<&DirectExpertFile>,
 ) -> Option<PrefetchSrc> {
     if en.is_aegon_q2g64 || en.is_aegon_q2g32 {
+        let tot = en.gate_bytes + en.up_bytes + en.down_bytes;
+        if let Some(df) = direct_file {
+            let loc = if en.is_aegon_q2g64 {
+                weights.aegon_q2g64_expert_location(layer, eid as usize).ok()?
+            } else {
+                weights.aegon_q2g32_expert_location(layer, eid as usize).ok()?
+            };
+            if loc.aligned_4k && loc.payload_len >= tot {
+                return Some(PrefetchSrc::DirectRead {
+                    file: df.clone(),
+                    offset: loc.file_offset,
+                    payload_len: loc.payload_len,
+                    padded_len: loc.padded_len,
+                });
+            }
+        }
         let blob = if en.is_aegon_q2g64 {
             weights.aegon_q2g64_expert(layer, eid as usize).ok()?
         } else {
             weights.aegon_q2g32_expert(layer, eid as usize).ok()?
         };
-        let tot = en.gate_bytes + en.up_bytes + en.down_bytes;
         if blob.len() < tot {
             return None;
         }
@@ -1955,10 +2172,12 @@ impl HexagonExpertCache {
     fn new_with_plan(
         rpc: Arc<FastRpc>,
         dsp_handle: u64,
+        weights: &WeightSource,
         cfg: &Qwen4MoeConfig,
         slot_stride: usize,
         budget: PinnedBudgetPlan,
     ) -> Result<Self, String> {
+        let direct_file = open_direct_expert_file_for_weights(weights)?;
         let slab_plan = budget.slab_plan;
 
         let mut slabs = Vec::new();
@@ -2084,13 +2303,14 @@ impl HexagonExpertCache {
         }
 
         let cap = storage.len();
-        let engine = HexagonCacheEngine::new(
+        let engine = HexagonCacheEngine::new_with_direct(
             cfg.num_hidden_layers,
             cfg.num_experts,
             cfg.num_experts_per_tok,
             cap,
             slot_stride,
             PREFETCH_POOL_WORKERS,
+            direct_file,
         );
         Ok(Self {
             rpc,
@@ -2121,6 +2341,16 @@ impl MoeExpertStore for HexagonExpertCache {
     #[inline]
     fn stats(&self) -> CacheStats {
         self.engine.stats()
+    }
+
+    #[inline]
+    fn direct_pool(&self) -> Option<&PrefetchPool> {
+        self.engine.direct_pool()
+    }
+
+    #[inline]
+    fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)> {
+        self.engine.direct_io_stats()
     }
 
     fn plan_decode_layer<'a>(
@@ -2183,7 +2413,13 @@ impl MoeExpertStore for HexagonExpertCache {
                     miss_ptrs.push(st.ptr as usize);
                     miss_vas.push(st.dsp_va);
                     if !ready {
-                        let src = build_miss_src(weights, layer, en, eid)?;
+                        let src = build_miss_src(
+                            weights,
+                            layer,
+                            en,
+                            eid,
+                            self.engine.direct_file.as_ref(),
+                        )?;
                         miss_jobs.push(MissJob {
                             dst_addr: st.ptr as usize,
                             src,
@@ -2194,7 +2430,13 @@ impl MoeExpertStore for HexagonExpertCache {
                     let st = &self.storage[slot];
                     self.engine.needs_dsp_sync[slot] = false;
                     synced_slots.push(slot);
-                    let src = build_miss_src(weights, layer, en, eid)?;
+                    let src = build_miss_src(
+                        weights,
+                        layer,
+                        en,
+                        eid,
+                        self.engine.direct_file.as_ref(),
+                    )?;
                     miss_exec.push((st.dsp_va, w, slot_k));
                     miss_ptrs.push(st.ptr as usize);
                     miss_vas.push(st.dsp_va);
@@ -2293,29 +2535,33 @@ impl MoeExpertStore for HexagonExpertCache {
                     if ready {
                         miss_jobs.push(None);
                     } else {
-                        let blob = if en.is_aegon_q2g64 {
-                            weights.aegon_q2g64_expert(layer, eg.expert as usize)?
-                        } else {
-                            weights.aegon_q2g32_expert(layer, eg.expert as usize)?
-                        };
+                        let src = build_miss_src(
+                            weights,
+                            layer,
+                            en,
+                            eg.expert,
+                            self.engine.direct_file.as_ref(),
+                        )?;
                         miss_jobs.push(Some(MissJob {
                             dst_addr: st.ptr as usize,
-                            src: MissSrc::AegonQ2G32(blob),
+                            src,
                         }));
                     }
                 }
                 GroupStatus::Miss => {
                     self.engine.needs_dsp_sync[slot] = false;
-                    let blob = if en.is_aegon_q2g64 {
-                        weights.aegon_q2g64_expert(layer, eg.expert as usize)?
-                    } else {
-                        weights.aegon_q2g32_expert(layer, eg.expert as usize)?
-                    };
+                    let src = build_miss_src(
+                        weights,
+                        layer,
+                        en,
+                        eg.expert,
+                        self.engine.direct_file.as_ref(),
+                    )?;
                     miss_groups.push(grp);
                     miss_ptrs.push(st.ptr as usize);
                     miss_jobs.push(Some(MissJob {
                         dst_addr: st.ptr as usize,
-                        src: MissSrc::AegonQ2G32(blob),
+                        src,
                     }));
                 }
             }
@@ -2337,12 +2583,13 @@ impl MoeExpertStore for HexagonExpertCache {
         predicted_eids: &[u32],
     ) -> usize {
         let payload_bytes = next_en.gate_bytes + next_en.up_bytes + next_en.down_bytes;
+        let df = self.engine.direct_file.clone();
         self.engine.submit_prefetches(
             &self.storage,
             next_layer,
             predicted_eids,
             payload_bytes,
-            |eid| build_prefetch_src(weights, next_layer, next_en, eid),
+            |eid| build_prefetch_src(weights, next_layer, next_en, eid, df.as_ref()),
         )
     }
 
@@ -3158,7 +3405,11 @@ pub struct Qwen4MoeHexagonSession {
     profile: bool,
     prof_tokens: u64,
     /// Running FNV-1a hash of every decoded token's logits, to compare two builds bit for bit.
+    logits_hash_enabled: bool,
     logits_hash: u64,
+    logits_hash_steps: u64,
+    verify_hashes_after: [u64; 4],
+    verify_hashes_len: usize,
     lookahead_hidden: Vec<f32>,
     lookahead_mixed_b: Vec<f32>,
     lookahead_eids: Vec<u32>,
@@ -3332,6 +3583,7 @@ impl Qwen4MoeHexagonSession {
         let expert_cache = match HexagonExpertCache::new_with_plan(
             Arc::clone(&model.rpc),
             model.dsp_handle,
+            &model.weights,
             cfg,
             slot_stride,
             budget,
@@ -3373,6 +3625,7 @@ impl Qwen4MoeHexagonSession {
             Vec::new()
         };
         let profile = profile_enabled();
+        let logits_hash_enabled = logits_hash_env_enabled();
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
         let (step_link, step_link_mem) = match open_step_link(&model) {
             Ok((link, mem)) => (Some(link), Some(mem)),
@@ -3402,7 +3655,11 @@ impl Qwen4MoeHexagonSession {
             prefetch_top: std::env::var("AEGON_MOE_PREFETCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             profile,
             prof_tokens: 0,
-            logits_hash: 0xcbf2_9ce4_8422_2325,
+            logits_hash_enabled,
+            logits_hash: LOGITS_HASH_INIT,
+            logits_hash_steps: 0,
+            verify_hashes_after: [0u64; 4],
+            verify_hashes_len: 0,
             lookahead_hidden: vec![0.0f32; hs],
             lookahead_mixed_b: Vec::new(),
             lookahead_eids: Vec::with_capacity(MAX_BATCH_LOOKAHEAD_EXPERTS),
@@ -3444,6 +3701,9 @@ impl Qwen4MoeHexagonSession {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.last_verify_batch = 0;
+        self.logits_hash = LOGITS_HASH_INIT;
+        self.logits_hash_steps = 0;
+        self.verify_hashes_len = 0;
         self.logits_valid = false;
         self.drain_dsp_state();
         unsafe { std::ptr::write_bytes(self.state_ptr, 0, self.state_size) };
@@ -4243,7 +4503,12 @@ impl Qwen4MoeHexagonSession {
             } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
                 // Balanced 1-RPC Method 9: avoids second RPC + 4-HVX imbalance on 1-miss or cold layers!
                 let t = moe_prof::start();
-                run_miss_jobs(&plan.miss_jobs, en, slot_stride);
+                run_miss_jobs(
+                    &plan.miss_jobs,
+                    en,
+                    slot_stride,
+                    self.expert_cache.direct_pool(),
+                )?;
                 if let Some(t) = t {
                     moe_prof::DEMAND_SYNC.add(t);
                 }
@@ -4265,9 +4530,12 @@ impl Qwen4MoeHexagonSession {
                 // Partial hit: TRUE concurrent Hexagon v75 (Method 14 hits) + ARM64 UFS (misses)!
                 let hit_step = make_base_step(plan.hits.len(), &plan.hits, false);
                 let t = moe_prof::start();
+                let dio_pool = self.expert_cache.direct_pool();
                 if let Some(link) = self.step_link.as_mut() {
                     link.post(14, hit_step.as_bytes(), &self.aux_buf, &[], 0)?;
-                    std::thread::scope(|s| run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride));
+                    std::thread::scope(|s| {
+                        run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride, dio_pool)
+                    })?;
                     let mut hit_stats = [0u64; 4];
                     link.wait(&mut hit_stats, None, &mut [])?;
                     if moe_prof::on() {
@@ -4299,10 +4567,18 @@ impl Qwen4MoeHexagonSession {
                             }
                             res
                         });
-                        run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride);
-                        rpc_handle
+                        let miss_res = run_miss_jobs_in_scope(
+                            s,
+                            &plan.miss_jobs,
+                            en,
+                            slot_stride,
+                            dio_pool,
+                        );
+                        let rpc_join = rpc_handle
                             .join()
-                            .map_err(|_| "Method 14 worker thread panicked".to_string())?
+                            .map_err(|_| "Method 14 worker thread panicked".to_string())?;
+                        rpc_join?;
+                        miss_res
                     });
                     rpc_res?;
                 }
@@ -4361,10 +4637,9 @@ impl Qwen4MoeHexagonSession {
 
         let t = moe_prof::start();
         let res = self.compute_final_logits(&model);
-        if self.profile {
-            for v in &self.logits {
-                self.logits_hash = (self.logits_hash ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3);
-            }
+        if res.is_ok() && (self.profile || self.logits_hash_enabled) {
+            self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+            self.logits_hash_steps += 1;
         }
         if let (Some(t), Some(t_step)) = (t, t_step) {
             moe_prof::LOGITS.add(t);
@@ -4798,6 +5073,7 @@ impl Qwen4MoeHexagonSession {
                 )?;
             } else {
                 // Double-buffered pipeline: overlap Hexagon DSP chunk execution with ARM64 UFS loads!
+                let dio_pool = self.expert_cache.direct_pool();
                 let first_miss_range = miss_ranges[0].clone();
                 let did_prequant = if !plan.hit_groups.is_empty() {
                     let hit_desc = make_moe_desc(plan.hit_groups.len(), 1u32, false);
@@ -4814,20 +5090,23 @@ impl Qwen4MoeHexagonSession {
                                 None,
                             )
                         });
-                        run_miss_jobs_opt_in_scope(
+                        let miss_res = run_miss_jobs_opt_in_scope(
                             s,
                             &plan.miss_jobs[first_miss_range],
                             en,
                             slot_stride,
+                            dio_pool,
                         );
-                        rpc_handle
+                        let rpc_join = rpc_handle
                             .join()
-                            .map_err(|_| "Method 16 hit thread panicked".to_string())?
+                            .map_err(|_| "Method 16 hit thread panicked".to_string())?;
+                        rpc_join?;
+                        miss_res
                     });
                     rpc_res?;
                     true
                 } else {
-                    run_miss_jobs_opt(&plan.miss_jobs[first_miss_range], en, slot_stride);
+                    run_miss_jobs_opt(&plan.miss_jobs[first_miss_range], en, slot_stride, dio_pool)?;
                     false
                 };
 
@@ -4858,15 +5137,18 @@ impl Qwen4MoeHexagonSession {
                                     None,
                                 )
                             });
-                            run_miss_jobs_opt_in_scope(
+                            let miss_res = run_miss_jobs_opt_in_scope(
                                 s,
                                 &plan.miss_jobs[r_next],
                                 en,
                                 slot_stride,
+                                dio_pool,
                             );
-                            rpc_handle
+                            let rpc_join = rpc_handle
                                 .join()
-                                .map_err(|_| "Method 16 miss thread panicked".to_string())?
+                                .map_err(|_| "Method 16 miss thread panicked".to_string())?;
+                            rpc_join?;
+                            miss_res
                         });
                         rpc_res?;
                     } else {
@@ -5134,11 +5416,19 @@ impl Qwen4MoeHexagonSession {
         if logits_out.len() < b {
             logits_out.resize_with(b, || vec![0.0f32; vocab]);
         }
+        let mut running_h = self.logits_hash;
         for t in 0..b {
             if logits_out[t].len() != vocab {
                 logits_out[t].resize(vocab, 0.0f32);
             }
             logits_out[t].copy_from_slice(&self.verify_logits_batch[t * vocab..(t + 1) * vocab]);
+            if self.logits_hash_enabled && t < 4 {
+                running_h = logits_hash_fold(running_h, &logits_out[t]);
+                self.verify_hashes_after[t] = running_h;
+            }
+        }
+        if self.logits_hash_enabled {
+            self.verify_hashes_len = b.min(4);
         }
 
         let n_layers = model.cfg.num_hidden_layers.min(Q4_DBG_MAX_LAYERS);
@@ -5275,11 +5565,19 @@ impl Qwen4MoeHexagonSession {
         if logits_out.len() < b {
             logits_out.resize_with(b, || vec![0.0f32; vocab]);
         }
+        let mut running_h = self.logits_hash;
         for t in 0..b {
             if logits_out[t].len() != vocab {
                 logits_out[t].resize(vocab, 0.0f32);
             }
             logits_out[t].copy_from_slice(&self.verify_logits_batch[t * vocab..(t + 1) * vocab]);
+            if self.logits_hash_enabled && t < 4 {
+                running_h = logits_hash_fold(running_h, &logits_out[t]);
+                self.verify_hashes_after[t] = running_h;
+            }
+        }
+        if self.logits_hash_enabled {
+            self.verify_hashes_len = b.min(4);
         }
 
         self.pos += b;
@@ -5337,6 +5635,11 @@ impl Qwen4MoeHexagonSession {
                     .copy_from_slice(&self.verify_logits_batch[k_idx * vocab..(k_idx + 1) * vocab]);
                 self.logits_valid = true;
             }
+        }
+        if self.logits_hash_enabled && self.verify_hashes_len == batch_len && keep_tokens <= 4 {
+            self.logits_hash = self.verify_hashes_after[keep_tokens - 1];
+            self.logits_hash_steps += keep_tokens as u64;
+            self.verify_hashes_len = 0;
         }
         self.last_verify_batch = 0;
 
@@ -5503,6 +5806,10 @@ impl Qwen4MoeHexagonSession {
                 self.h_streams
                     .copy_from_slice(&h_streams_b[last_base..last_base + hc_hs]);
                 self.compute_final_logits(&model)?;
+                if self.logits_hash_enabled {
+                    self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+                    self.logits_hash_steps += 1;
+                }
             }
         }
 
@@ -5604,6 +5911,7 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
 
         self.pos = st.pos;
         self.last_verify_batch = 0;
+        self.verify_hashes_len = 0;
         if st.logits.is_empty() {
             self.logits.fill(0.0);
             self.logits_valid = false;
@@ -5646,6 +5954,27 @@ impl Drop for Qwen4MoeHexagonSession {
                 st.prefetch_hits,
                 st.prefetch_hit_rate() * 100.0,
                 st.prefetch_wasted,
+            );
+            if let Some((path_label, dio)) = self.expert_cache.direct_io_stats() {
+                eprintln!(
+                    "[aegon-dio dsp] path={} direct_reads={} bounce_reads={} buffered_reads={} bytes={} ({:.1} MiB)",
+                    path_label,
+                    dio.direct_reads,
+                    dio.bounce_reads,
+                    dio.buffered_reads,
+                    dio.bytes_read,
+                    dio.bytes_read as f64 / (1024.0 * 1024.0),
+                );
+            } else {
+                eprintln!(
+                    "[aegon-dio dsp] path=legacy_mmap direct_reads=0 bounce_reads=0 buffered_reads=0 bytes=0"
+                );
+            }
+        }
+        if self.logits_hash_enabled && self.logits_hash_steps > 0 {
+            eprintln!(
+                "[aegon-logits-hash] steps={} hash={:016x}",
+                self.logits_hash_steps, self.logits_hash
             );
         }
         if !self.snap_ptr.is_null() {
@@ -6117,5 +6446,174 @@ mod tests {
             stdout.contains("MOE_SELF_TEST PASS"),
             "missing MOE_SELF_TEST PASS in stdout: {stdout}"
         );
+    }
+
+    #[test]
+    fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
+        use aegon_core::moe_prefetch::DirectIoMode;
+        use std::alloc::{Layout, alloc, dealloc};
+        use std::io::Write;
+
+        let payload_bytes = 6000usize;
+        let padded_len = 8192usize; // 2 * 4096
+        let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
+        assert_eq!(slot_stride % 4096, 0);
+        assert!(slot_stride >= padded_len);
+        assert!(slot_stride >= payload_bytes + 128);
+
+        let n_slots = 4usize;
+        let n_experts = 4usize;
+
+        // Place temp file under target/ (real fs, not tmpfs) so O_DIRECT works.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp_dio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp_path = dir.join(format!("hex_dio_{}.bin", std::process::id()));
+
+        let mut file_bytes = vec![0u8; n_experts * padded_len];
+        for e in 0..n_experts {
+            let base = e * padded_len;
+            for i in 0..payload_bytes {
+                file_bytes[base + i] =
+                    (((e + 3).wrapping_mul(97) ^ i.wrapping_mul(19) ^ (i >> 5)) & 0xFF) as u8;
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Allocate 4096-aligned fake rpcmem slab
+        let slab_layout = Layout::from_size_align(n_slots * slot_stride, 4096).unwrap();
+        let slab_ptr = unsafe { alloc(slab_layout) };
+        assert!(!slab_ptr.is_null());
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xAA, n_slots * slot_stride) };
+
+        let storage: Vec<ExpertSlotStorage> = (0..n_slots)
+            .map(|i| {
+                let off = i * slot_stride;
+                ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    ptr: unsafe { slab_ptr.add(off) },
+                    dsp_va: 0x3000_0000 + off as u32,
+                }
+            })
+            .collect();
+
+        let en = ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: true,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes: 2000,
+            up_bytes: 2000,
+            down_bytes: 2000,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+
+        // (a) Direct-to-slot path
+        let df_direct = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let mut eng_direct = HexagonCacheEngine::new_with_direct(
+            2,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            2,
+            Some(df_direct.clone()),
+        );
+        assert!(eng_direct.direct_pool().unwrap().is_direct());
+        assert_eq!(eng_direct.direct_pool().unwrap().num_workers(), 1);
+
+        // Prefetch expert 1 via DirectRead
+        let issued = eng_direct.submit_prefetches(&storage, 0, &[1], payload_bytes, |eid| {
+            Some(PrefetchSrc::DirectRead {
+                file: df_direct.clone(),
+                offset: (eid as usize * padded_len) as u64,
+                payload_len: payload_bytes,
+                padded_len,
+            })
+        });
+        assert_eq!(issued, 1);
+
+        let mut decisions = [SlotDecision::Hit(0); 2];
+        eng_direct
+            .plan_single_with_retry(&storage, 0, &[1, 2], &mut decisions)
+            .unwrap();
+        let slot1 = match decisions[0] {
+            SlotDecision::Hit(s) => s,
+            SlotDecision::PrefetchPending(s) => {
+                assert!(eng_direct.await_pending_slot(&storage, s, payload_bytes));
+                s
+            }
+            other => panic!("expected Hit/PrefetchPending for expert 1, got {other:?}"),
+        };
+        let slot2 = match decisions[1] {
+            SlotDecision::Miss(s) => s,
+            other => panic!("expected Miss for expert 2, got {other:?}"),
+        };
+
+        // Execute demand miss for expert 2 via the single big-core direct I/O thread
+        let miss_jobs = [MissJob {
+            dst_addr: storage[slot2].ptr as usize,
+            src: MissSrc::AegonDirect {
+                file: df_direct.clone(),
+                offset: (2 * padded_len) as u64,
+                payload_len: payload_bytes,
+                padded_len,
+            },
+        }];
+        run_miss_jobs(&miss_jobs, &en, slot_stride, eng_direct.direct_pool()).unwrap();
+
+        let got1 = unsafe { std::slice::from_raw_parts(storage[slot1].ptr, slot_stride) };
+        let got2 = unsafe { std::slice::from_raw_parts(storage[slot2].ptr, slot_stride) };
+        assert_eq!(&got1[..payload_bytes], &file_bytes[padded_len..padded_len + payload_bytes]);
+        assert!(got1[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+        assert_eq!(&got2[..payload_bytes], &file_bytes[2 * padded_len..2 * padded_len + payload_bytes]);
+        assert!(got2[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+        assert_eq!(df_direct.stats().direct_reads, 2);
+        assert_eq!(df_direct.stats().bounce_reads, 0);
+
+        // (b) Forced bounce fallback (simulate EFAULT = 14 as if rpcmem refused get_user_pages)
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xBB, n_slots * slot_stride) };
+        let df_bounce = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        df_bounce.set_simulate_direct_errno(14);
+        let mut eng_bounce = HexagonCacheEngine::new_with_direct(
+            2,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            2,
+            Some(df_bounce.clone()),
+        );
+        let miss_b = [MissJob {
+            dst_addr: storage[0].ptr as usize,
+            src: MissSrc::AegonDirect {
+                file: df_bounce.clone(),
+                offset: (2 * padded_len) as u64,
+                payload_len: payload_bytes,
+                padded_len,
+            },
+        }];
+        run_miss_jobs(&miss_b, &en, slot_stride, eng_bounce.direct_pool()).unwrap();
+        assert!(df_bounce.is_using_bounce());
+        assert_eq!(df_bounce.stats().bounce_reads, 1);
+        let got_b = unsafe { std::slice::from_raw_parts(storage[0].ptr, slot_stride) };
+        assert_eq!(&got_b[..payload_bytes], &file_bytes[2 * padded_len..2 * padded_len + payload_bytes]);
+        assert!(got_b[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+
+        eng_direct.drain_prefetches();
+        eng_bounce.drain_prefetches();
+        drop(eng_direct);
+        drop(eng_bounce);
+        unsafe { dealloc(slab_ptr, slab_layout) };
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

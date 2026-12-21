@@ -24,15 +24,17 @@ use aegon_core::moe_cache::{
     read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prefetch::{
-    PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
-    predict_router_topk_with_scores,
+    DirectExpertFile, DirectIoStatsSnapshot, DirectReadReq, LOGITS_HASH_INIT, PrefetchJob,
+    PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus, logits_hash_env_enabled,
+    logits_hash_fold, open_direct_expert_file_for_weights, predict_router_topk_with_scores,
 };
+use aegon_core::moe_prof;
 use aegon_core::quant::{
     q2_g32_scales_offset, q2_g32_total_bytes, q2_g64_scales_offset, q2_g64_total_bytes,
     quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
-use aegon_core::weights::{TensorView, WeightSource};
+use aegon_core::weights::{AegonExpertLocation, TensorView, WeightSource};
 use aegon_cpu::kernels::{gemv_view_pool, rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
@@ -190,6 +192,10 @@ struct MissJob {
     g_src: usize,
     u_src: usize,
     d_src: usize,
+    file_offset: u64,
+    payload_len: usize,
+    padded_len: usize,
+    aligned_4k: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +214,9 @@ struct VkExpertCache {
     miss_chunk_cap: usize,
     slot_stride: usize,
     cache: ExpertCache,
-    // L+1 async lookahead state (None when AEGON_MOE_LOOKAHEAD=0)
+    // L+1 async lookahead + optional single-thread big-core O_DIRECT I/O worker
+    lookahead: bool,
+    direct_file: Option<DirectExpertFile>,
     prefetch_pool: Option<PrefetchPool>,
     prefetch_staging: VkBuf, // Host-visible dGPU prefetch staging ring (256B on UMA or lookahead off)
     slot_to_pf_stg: Vec<u16>,
@@ -235,7 +243,7 @@ impl VkExpertCache {
         t2_min_bytes: u64,
         sys_mem_at_load: Option<(u64, u64)>,
     ) -> Result<VkCacheLayoutPlan, String> {
-        let slot_stride = align_up(max_expert_bytes as u64, 256) as usize;
+        let slot_stride = align_up(max_expert_bytes as u64, 4096) as usize;
         // Ping-pong staging buffer on discrete GPUs: 2 banks x miss_chunk_cap slots (<= 112 MiB).
         // On UMA, CPU writes directly into mapped slabs so staging is a minimal 256B placeholder.
         let miss_chunk_cap = if is_uma {
@@ -276,12 +284,14 @@ impl VkExpertCache {
 
     fn new_with_plan(
         vk: Arc<VkContext>,
+        weights: &WeightSource,
         num_layers: usize,
         num_experts: usize,
         top_k: usize,
         lookahead: bool,
         layout: VkCacheLayoutPlan,
     ) -> Result<Self, String> {
+        let direct_file = open_direct_expert_file_for_weights(weights)?;
         let VkCacheLayoutPlan {
             slot_stride,
             miss_chunk_cap,
@@ -348,7 +358,11 @@ impl VkExpertCache {
                 return Err(e);
             }
         };
-        let prefetch_pool = if lookahead {
+        let prefetch_pool = if direct_file.is_some() {
+            // Single dedicated big-core I/O thread serving both demand misses and L+1 prefetches.
+            Some(PrefetchPool::new_direct(if lookahead { cap } else { 0 }))
+        } else if lookahead {
+            // Legacy mmap / GGUF path unchanged.
             Some(PrefetchPool::new(cap, 2))
         } else {
             None
@@ -362,6 +376,8 @@ impl VkExpertCache {
             miss_chunk_cap,
             slot_stride,
             cache,
+            lookahead,
+            direct_file,
             prefetch_pool,
             prefetch_staging,
             slot_to_pf_stg: vec![u16::MAX; cap],
@@ -369,6 +385,27 @@ impl VkExpertCache {
             pf_stg_to_release: Vec::with_capacity(VK_PREFETCH_STG_SLOTS),
             active_pf_slots: Vec::with_capacity(VK_PREFETCH_STG_SLOTS * 2),
         })
+    }
+
+    #[inline]
+    fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)> {
+        self.direct_file
+            .as_ref()
+            .map(|df| (df.active_path_label(), df.stats()))
+    }
+
+    #[inline]
+    fn expert_aegon_loc(
+        weights: &WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        eid: usize,
+    ) -> Result<AegonExpertLocation, String> {
+        if en.is_aegon_q2g64 {
+            weights.aegon_q2g64_expert_location(layer, eid)
+        } else {
+            weights.aegon_q2g32_expert_location(layer, eid)
+        }
     }
 
     #[inline]
@@ -514,6 +551,9 @@ impl VkExpertCache {
         en: &ExpertNames,
         predicted_eids: &[u32],
     ) {
+        if !self.lookahead {
+            return;
+        }
         let Some(pool) = &self.prefetch_pool else {
             return;
         };
@@ -534,37 +574,56 @@ impl VkExpertCache {
             let Some(slot) = self.cache.prefetch_reserve(target_layer, eid_u32) else {
                 continue;
             };
-            let Ok((g_src, u_src, d_src)) = Self::expert_src_ptrs(weights, target_layer, en, eid)
-            else {
-                self.cache.prefetch_cancel(slot);
-                continue;
-            };
             let (slab_idx, byte_off) = self.slot_locs[slot];
             let dst = if is_uma {
                 unsafe { self.slabs[slab_idx].mapped.add(byte_off) }
             } else {
                 unsafe { self.prefetch_staging.mapped.add(stg_idx * self.slot_stride) }
             };
-            let src = if en.is_aegon_q2() {
-                PrefetchSrc::Mmap {
-                    ptr: g_src,
-                    len: total_len,
-                }
+            let (src, job_len) = if let Some(ref df) = self.direct_file
+                && en.is_aegon_q2()
+                && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, en, eid)
+                && loc.aligned_4k
+                && loc.payload_len >= total_len
+            {
+                (
+                    PrefetchSrc::DirectRead {
+                        file: df.clone(),
+                        offset: loc.file_offset,
+                        payload_len: loc.payload_len,
+                        padded_len: loc.padded_len,
+                    },
+                    self.slot_stride,
+                )
             } else {
-                PrefetchSrc::MmapSegments {
-                    segments: [
-                        (g_src, en.gate_bytes),
-                        (u_src, en.up_bytes),
-                        (d_src, en.down_bytes),
-                    ],
-                    count: 3,
-                }
+                let Ok((g_src, u_src, d_src)) =
+                    Self::expert_src_ptrs(weights, target_layer, en, eid)
+                else {
+                    self.cache.prefetch_cancel(slot);
+                    continue;
+                };
+                let src = if en.is_aegon_q2() {
+                    PrefetchSrc::Mmap {
+                        ptr: g_src,
+                        len: total_len,
+                    }
+                } else {
+                    PrefetchSrc::MmapSegments {
+                        segments: [
+                            (g_src, en.gate_bytes),
+                            (u_src, en.up_bytes),
+                            (d_src, en.down_bytes),
+                        ],
+                        count: 3,
+                    }
+                };
+                (src, total_len)
             };
             let job = PrefetchJob {
                 slot,
                 src,
                 dst,
-                len: total_len,
+                len: job_len,
             };
             let submitted = unsafe { pool.submit(job) };
             if submitted.is_ok() {
@@ -618,7 +677,6 @@ impl VkExpertCache {
             }
         } else {
             // Fallback synchronous copy if prefetch was cancelled or failed.
-            let (g_src, u_src, d_src) = Self::expert_src_ptrs(weights, layer, en, info.eid)?;
             let dst = if is_uma {
                 unsafe { self.slabs[info.slab_idx].mapped.add(info.byte_off) }
             } else if let Some(s) = stg_slot {
@@ -631,22 +689,41 @@ impl VkExpertCache {
                     info.slot
                 ));
             };
-            let total = en.gate_bytes + en.up_bytes + en.down_bytes;
-            unsafe {
-                if en.is_aegon_q2() {
-                    ptr::copy_nonoverlapping(g_src as *const u8, dst, total);
-                } else {
-                    ptr::copy_nonoverlapping(g_src as *const u8, dst, en.gate_bytes);
-                    ptr::copy_nonoverlapping(
-                        u_src as *const u8,
-                        dst.add(en.gate_bytes),
-                        en.up_bytes,
-                    );
-                    ptr::copy_nonoverlapping(
-                        d_src as *const u8,
-                        dst.add(en.gate_bytes + en.up_bytes),
-                        en.down_bytes,
-                    );
+            if let (Some(df), Some(pool)) = (&self.direct_file, &self.prefetch_pool)
+                && en.is_aegon_q2()
+                && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, info.eid)
+                && loc.aligned_4k
+            {
+                unsafe {
+                    pool.read_demand(DirectReadReq {
+                        file: df.clone(),
+                        offset: loc.file_offset,
+                        payload_len: loc.payload_len,
+                        padded_len: loc.padded_len,
+                        dst,
+                        dst_cap: self.slot_stride,
+                    })
+                }
+                .map_err(|e| format!("direct demand fallback read failed: {e}"))?;
+            } else {
+                let (g_src, u_src, d_src) = Self::expert_src_ptrs(weights, layer, en, info.eid)?;
+                let total = en.gate_bytes + en.up_bytes + en.down_bytes;
+                unsafe {
+                    if en.is_aegon_q2() {
+                        ptr::copy_nonoverlapping(g_src as *const u8, dst, total);
+                    } else {
+                        ptr::copy_nonoverlapping(g_src as *const u8, dst, en.gate_bytes);
+                        ptr::copy_nonoverlapping(
+                            u_src as *const u8,
+                            dst.add(en.gate_bytes),
+                            en.up_bytes,
+                        );
+                        ptr::copy_nonoverlapping(
+                            d_src as *const u8,
+                            dst.add(en.gate_bytes + en.up_bytes),
+                            en.down_bytes,
+                        );
+                    }
                 }
             }
         }
@@ -690,6 +767,10 @@ impl VkExpertCache {
             g_src: 0,
             u_src: 0,
             d_src: 0,
+            file_offset: 0,
+            payload_len: 0,
+            padded_len: 0,
+            aligned_4k: false,
         }; 16];
         let mut n_jobs = 0usize;
         let mut stg_slot = 0usize;
@@ -742,13 +823,36 @@ impl VkExpertCache {
                         out_copies.push((soff, dst_slab, dst_off));
                         unsafe { self.staging.mapped.add(soff) }
                     };
-                    let (g_src, u_src, d_src) = Self::expert_src_ptrs(weights, layer, en, eid)?;
-                    jobs[n_jobs] = MissJob {
-                        dst: write_ptr as usize,
-                        g_src,
-                        u_src,
-                        d_src,
+                    let job = if self.direct_file.is_some()
+                        && en.is_aegon_q2()
+                        && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, eid)
+                        && loc.aligned_4k
+                    {
+                        MissJob {
+                            dst: write_ptr as usize,
+                            g_src: 0,
+                            u_src: 0,
+                            d_src: 0,
+                            file_offset: loc.file_offset,
+                            payload_len: loc.payload_len,
+                            padded_len: loc.padded_len,
+                            aligned_4k: true,
+                        }
+                    } else {
+                        let (g_src, u_src, d_src) =
+                            Self::expert_src_ptrs(weights, layer, en, eid)?;
+                        MissJob {
+                            dst: write_ptr as usize,
+                            g_src,
+                            u_src,
+                            d_src,
+                            file_offset: 0,
+                            payload_len: 0,
+                            padded_len: 0,
+                            aligned_4k: false,
+                        }
                     };
+                    jobs[n_jobs] = job;
                     n_jobs += 1;
                 }
             }
@@ -800,30 +904,75 @@ impl VkExpertCache {
                 out_copies.push((soff, dst_slab, dst_off));
                 unsafe { self.staging.mapped.add(soff) as usize }
             };
-            let (g_src, u_src, d_src) =
-                Self::expert_src_ptrs(weights, layer, en, grp.expert as usize)?;
-            out_jobs.push(MissJob {
-                dst,
-                g_src,
-                u_src,
-                d_src,
-            });
+            let job = if self.direct_file.is_some()
+                && en.is_aegon_q2()
+                && let Ok(loc) =
+                    Self::expert_aegon_loc(weights, layer, en, grp.expert as usize)
+                && loc.aligned_4k
+            {
+                MissJob {
+                    dst,
+                    g_src: 0,
+                    u_src: 0,
+                    d_src: 0,
+                    file_offset: loc.file_offset,
+                    payload_len: loc.payload_len,
+                    padded_len: loc.padded_len,
+                    aligned_4k: true,
+                }
+            } else {
+                let (g_src, u_src, d_src) =
+                    Self::expert_src_ptrs(weights, layer, en, grp.expert as usize)?;
+                MissJob {
+                    dst,
+                    g_src,
+                    u_src,
+                    d_src,
+                    file_offset: 0,
+                    payload_len: 0,
+                    padded_len: 0,
+                    aligned_4k: false,
+                }
+            };
+            out_jobs.push(job);
         }
         Ok(())
     }
 
-    /// Phase 2 (runs in parallel with GPU Batch A!): issue per-expert `MADV_WILLNEED` and copy
-    /// missed experts concurrently across CPU worker threads while GPU crunches Batch A!
+    /// Phase 2 (runs in parallel with GPU Batch A!):
+    /// - Aligned `.aegon` with direct I/O enabled: routes all demand misses through the ONE
+    ///   dedicated big-core `O_DIRECT` thread (priority over queued `L+1` prefetches).
+    /// - Legacy unaligned `.aegon` / GGUF / `AEGON_MOE_DIRECT_IO=0`: exact existing `MADV_WILLNEED`
+    ///   + multi-threaded `CpuPool` mmap copy.
     fn execute_miss_jobs(
+        &self,
         pool: &CpuPool,
         jobs: &[MissJob],
         g_len: usize,
         u_len: usize,
         d_len: usize,
         is_contiguous: bool,
-    ) {
+    ) -> Result<(), String> {
         if jobs.is_empty() {
-            return;
+            return Ok(());
+        }
+        if let (Some(df), Some(dio_pool)) = (&self.direct_file, &self.prefetch_pool)
+            && is_contiguous
+            && jobs.iter().all(|j| j.aligned_4k)
+        {
+            let mut reqs = Vec::with_capacity(jobs.len());
+            for j in jobs {
+                reqs.push(DirectReadReq {
+                    file: df.clone(),
+                    offset: j.file_offset,
+                    payload_len: j.payload_len,
+                    padded_len: j.padded_len,
+                    dst: j.dst as *mut u8,
+                    dst_cap: self.slot_stride,
+                });
+            }
+            return unsafe { dio_pool.read_demand_batch(reqs) }
+                .map_err(|e| format!("direct demand miss batch failed: {e}"));
         }
         struct CopyCtx<'a> {
             jobs: &'a [MissJob],
@@ -871,6 +1020,7 @@ impl VkExpertCache {
         } else {
             pool.dispatch(&ctx, copy_worker);
         }
+        Ok(())
     }
 }
 
@@ -1099,7 +1249,13 @@ impl Qwen4MoeVulkanModel {
                     let d_bytes = q2_g64_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
                     let g_sc_off = q2_g64_scales_offset(cfg.moe_intermediate_size, cfg.hidden_size);
                     let d_sc_off = q2_g64_scales_offset(cfg.hidden_size, cfg.moe_intermediate_size);
-                    max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
+                    let pad_bytes = weights
+                        .aegon_q2g64_expert_location(l, 0)
+                        .map(|loc| loc.padded_len)
+                        .unwrap_or(0);
+                    max_expert_bytes = max_expert_bytes
+                        .max(g_bytes + u_bytes + d_bytes)
+                        .max(pad_bytes);
                     expert_names.push(ExpertNames {
                         is_aegon_q2g32: false,
                         is_aegon_q2g64: true,
@@ -1135,7 +1291,13 @@ impl Qwen4MoeVulkanModel {
                     let d_bytes = q2_g32_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
                     let g_sc_off = q2_g32_scales_offset(cfg.moe_intermediate_size, cfg.hidden_size);
                     let d_sc_off = q2_g32_scales_offset(cfg.hidden_size, cfg.moe_intermediate_size);
-                    max_expert_bytes = max_expert_bytes.max(g_bytes + u_bytes + d_bytes);
+                    let pad_bytes = weights
+                        .aegon_q2g32_expert_location(l, 0)
+                        .map(|loc| loc.padded_len)
+                        .unwrap_or(0);
+                    max_expert_bytes = max_expert_bytes
+                        .max(g_bytes + u_bytes + d_bytes)
+                        .max(pad_bytes);
                     expert_names.push(ExpertNames {
                         is_aegon_q2g32: true,
                         is_aegon_q2g64: false,
@@ -1603,6 +1765,11 @@ pub struct Qwen4MoeVulkanSession {
     act_sum: Vec<i32>,
     pub logits: Vec<f32>,
     logits_valid: bool,
+    logits_hash_enabled: bool,
+    logits_hash: u64,
+    logits_hash_steps: u64,
+    verify_hashes_after: [u64; 4],
+    verify_hashes_len: usize,
 }
 
 unsafe impl Send for Qwen4MoeVulkanSession {}
@@ -1725,6 +1892,7 @@ impl Qwen4MoeVulkanSession {
 
         let expert_cache = match VkExpertCache::new_with_plan(
             Arc::clone(&model.vk),
+            &model.weights,
             cfg.num_hidden_layers,
             cfg.num_experts,
             cfg.num_experts_per_tok,
@@ -1764,7 +1932,9 @@ impl Qwen4MoeVulkanSession {
                 return Err(e);
             }
         };
-        let profile = std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false);
+        let profile = std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false)
+            || moe_prof::on();
+        let logits_hash_enabled = logits_hash_env_enabled();
 
         let ple_state = if !cfg.ple_layers.is_empty() {
             let dilation = cfg.ple_ngram_size;
@@ -1856,6 +2026,11 @@ impl Qwen4MoeVulkanSession {
             act_sum: vec![0i32; hc_hs / 32],
             logits: vec![0.0f32; cfg.vocab_size],
             logits_valid: false,
+            logits_hash_enabled,
+            logits_hash: LOGITS_HASH_INIT,
+            logits_hash_steps: 0,
+            verify_hashes_after: [0u64; 4],
+            verify_hashes_len: 0,
             model,
         })
     }
@@ -1865,6 +2040,9 @@ impl Qwen4MoeVulkanSession {
         self.pos = 0;
         self.verify_ple_snaps_valid = false;
         self.logits_valid = false;
+        self.logits_hash = LOGITS_HASH_INIT;
+        self.logits_hash_steps = 0;
+        self.verify_hashes_len = 0;
         unsafe { ptr::write_bytes(self.state_buf.mapped, 0, self.model.state_total_f32 * 4) };
         if let Some(ple) = &mut self.ple_state {
             ple.prev_tokens = [self.model.cfg.ple_eos_token_id; 2];
@@ -2751,14 +2929,14 @@ impl Qwen4MoeVulkanSession {
 
                 let t_miss = std::time::Instant::now();
                 if n_misses > 0 {
-                    VkExpertCache::execute_miss_jobs(
+                    self.expert_cache.execute_miss_jobs(
                         &self.pool,
                         &miss_jobs[..n_misses],
                         en.gate_bytes,
                         en.up_bytes,
                         en.down_bytes,
                         en.is_aegon_q2(),
-                    );
+                    )?;
                 }
                 for info in pending_slots.drain(..) {
                     self.expert_cache.finish_pending_slot(
@@ -2836,14 +3014,14 @@ impl Qwen4MoeVulkanSession {
                 if n_misses > 0 || !pending_slots.is_empty() {
                     let t_miss = std::time::Instant::now();
                     if n_misses > 0 {
-                        VkExpertCache::execute_miss_jobs(
+                        self.expert_cache.execute_miss_jobs(
                             &self.pool,
                             &miss_jobs[..n_misses],
                             en.gate_bytes,
                             en.up_bytes,
                             en.down_bytes,
                             en.is_aegon_q2(),
-                        );
+                        )?;
                     }
                     for info in pending_slots.drain(..) {
                         self.expert_cache.finish_pending_slot(
@@ -2928,6 +3106,10 @@ impl Qwen4MoeVulkanSession {
                 ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
             }
             self.logits_valid = true;
+            if self.logits_hash_enabled {
+                self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+                self.logits_hash_steps += 1;
+            }
         } else {
             self.logits_valid = false;
         }
@@ -4916,14 +5098,14 @@ impl Qwen4MoeVulkanSession {
 
                         let t_miss = std::time::Instant::now();
                         if !miss_jobs_cur.is_empty() {
-                            VkExpertCache::execute_miss_jobs(
+                            self.expert_cache.execute_miss_jobs(
                                 &self.pool,
                                 &miss_jobs_cur,
                                 en.gate_bytes,
                                 en.up_bytes,
                                 en.down_bytes,
                                 en.is_aegon_q2(),
-                            );
+                            )?;
                         }
                         for info in pending_slot_infos.drain(..) {
                             self.expert_cache.finish_pending_slot(
@@ -5021,14 +5203,14 @@ impl Qwen4MoeVulkanSession {
                             if !is_last_chunk {
                                 vk.submit_async()?;
                                 let t_miss = std::time::Instant::now();
-                                VkExpertCache::execute_miss_jobs(
+                                self.expert_cache.execute_miss_jobs(
                                     &self.pool,
                                     &miss_jobs_next,
                                     en.gate_bytes,
                                     en.up_bytes,
                                     en.down_bytes,
                                     en.is_aegon_q2(),
-                                );
+                                )?;
                                 if self.profile {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                                 }
@@ -5108,14 +5290,14 @@ impl Qwen4MoeVulkanSession {
                                     &mut stg_copies_cur,
                                 )?;
                                 let t_miss = std::time::Instant::now();
-                                VkExpertCache::execute_miss_jobs(
+                                self.expert_cache.execute_miss_jobs(
                                     &self.pool,
                                     &miss_jobs_cur,
                                     en.gate_bytes,
                                     en.up_bytes,
                                     en.down_bytes,
                                     en.is_aegon_q2(),
-                                );
+                                )?;
                                 if self.profile {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                                 }
@@ -5207,11 +5389,16 @@ impl Qwen4MoeVulkanSession {
                     ptr::copy_nonoverlapping(src, self.logits.as_mut_ptr(), cfg.vocab_size);
                 }
                 self.logits_valid = true;
+                if self.logits_hash_enabled {
+                    self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+                    self.logits_hash_steps += 1;
+                }
             }
             LogitsMode::All => {
                 self.logits_valid = false;
                 if let Some(out) = logits_out.as_deref_mut() {
                     out.resize_with(b, || vec![0.0f32; cfg.vocab_size]);
+                    let mut running = self.logits_hash;
                     for t in 0..b {
                         out[t].resize(cfg.vocab_size, 0.0);
                         unsafe {
@@ -5219,6 +5406,13 @@ impl Qwen4MoeVulkanSession {
                                 .add(ws.io_logits_f32 as usize + t * cfg.vocab_size);
                             ptr::copy_nonoverlapping(src, out[t].as_mut_ptr(), cfg.vocab_size);
                         }
+                        if self.logits_hash_enabled && t < 4 {
+                            running = logits_hash_fold(running, &out[t]);
+                            self.verify_hashes_after[t] = running;
+                        }
+                    }
+                    if self.logits_hash_enabled {
+                        self.verify_hashes_len = b.min(4);
                     }
                 }
             }
@@ -5380,6 +5574,11 @@ impl Qwen4MoeVulkanSession {
             return Err(format!(
                 "commit_verify invalid keep_tokens={keep_tokens} for batch_len={batch_len}"
             ));
+        }
+        if self.logits_hash_enabled && self.verify_hashes_len == batch_len && keep_tokens <= 4 {
+            self.logits_hash = self.verify_hashes_after[keep_tokens - 1];
+            self.logits_hash_steps += keep_tokens as u64;
+            self.verify_hashes_len = 0;
         }
         if keep_tokens == batch_len {
             return Ok(());
@@ -6108,6 +6307,25 @@ impl Drop for Qwen4MoeVulkanSession {
                 st.prefetch_hits,
                 st.prefetch_wasted,
                 100.0 * st.prefetch_hit_rate(),
+            );
+            if let Some((path_label, dio)) = self.expert_cache.direct_io_stats() {
+                eprintln!(
+                    "[aegon-dio vk] path={} direct_reads={} bounce_reads={} buffered_reads={} bytes={} ({:.1} MiB)",
+                    path_label,
+                    dio.direct_reads,
+                    dio.bounce_reads,
+                    dio.buffered_reads,
+                    dio.bytes_read,
+                    dio.bytes_read as f64 / (1024.0 * 1024.0),
+                );
+            } else {
+                eprintln!("[aegon-dio vk] path=legacy_mmap direct_reads=0 bounce_reads=0 buffered_reads=0 bytes=0");
+            }
+        }
+        if self.logits_hash_enabled && self.logits_hash_steps > 0 {
+            eprintln!(
+                "[aegon-logits-hash] steps={} hash={:016x}",
+                self.logits_hash_steps, self.logits_hash
             );
         }
         let vk = &self.model.vk;
