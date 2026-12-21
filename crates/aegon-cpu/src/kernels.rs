@@ -740,22 +740,41 @@ pub fn gemv_view_pool(
 ) {
     match view {
         TensorView::AegonQ4Soa { bytes, rows, cols } => {
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
             q4_g32_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
         }
         TensorView::AegonQ4RowPacked { bytes, rows, cols } => {
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
             q4_rowpacked_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
         }
         TensorView::AegonQ3Soa { bytes, rows, cols } => {
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
             q3_g32_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
         }
         TensorView::AegonQ2G32Soa { bytes, rows, cols } => {
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
             q2_g32_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
         }
         TensorView::AegonQ2G64Soa { bytes, rows, cols } => {
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(xq.len() >= cols && xsc.len() >= cols / 32 && xsum.len() >= cols / 32);
             q2_g64_gemv_pool(pool, bytes, rows, cols, xq, xsc, xsum, out);
         }
         TensorView::Gguf { ggml_type, bytes, rows, cols } => {
             let row_stride = ggml_type.row_bytes(cols).expect("valid gguf row stride");
+            assert!(out.len() >= rows, "gemv_view_pool out len {} < rows {rows}", out.len());
+            assert!(bytes.len() >= rows * row_stride, "gemv_view_pool gguf bytes too short");
+            assert!(
+                x_f32.len() >= cols
+                    && xq.len() >= cols
+                    && xsc.len() >= cols / 32
+                    && xsum.len() >= cols / 32,
+                "gemv_view_pool gguf activation slice too short for cols={cols}"
+            );
             let ctx = GemvGgufCtx {
                 ty: ggml_type,
                 mat_ptr: bytes.as_ptr(),
@@ -978,18 +997,42 @@ pub fn gemm_view_pool(
                 cols,
             )
         }
-        TensorView::Gguf { ggml_type, bytes, rows, cols } => (
-            GemmKind::Gguf(ggml_type),
-            bytes.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            ggml_type.row_bytes(cols).expect("valid gguf row stride"),
-            0,
-            0,
-            rows,
-            cols,
-        ),
+        TensorView::Gguf { ggml_type, bytes, rows, cols } => {
+            let row_stride = ggml_type.row_bytes(cols).expect("valid gguf row stride");
+            assert!(bytes.len() >= rows * row_stride, "gemm_view_pool gguf bytes too short");
+            (
+                GemmKind::Gguf(ggml_type),
+                bytes.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                row_stride,
+                0,
+                0,
+                rows,
+                cols,
+            )
+        }
     };
+
+    let n_groups = cols / 32;
+    assert!(
+        out.len() >= batch * rows,
+        "gemm_view_pool out len {} < batch({batch}) * rows({rows})",
+        out.len()
+    );
+    assert!(
+        xq.len() >= batch * cols
+            && xsc.len() >= batch * n_groups
+            && xsum.len() >= batch * n_groups,
+        "gemm_view_pool quantized activation slice too short for batch={batch}, cols={cols}"
+    );
+    if matches!(kind, GemmKind::Gguf(_)) {
+        assert!(
+            x_f32.len() >= batch * cols,
+            "gemm_view_pool x_f32 len {} < batch({batch}) * cols({cols})",
+            x_f32.len()
+        );
+    }
 
     let ctx = GemmBatchCtx {
         kind,
