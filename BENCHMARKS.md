@@ -7,7 +7,7 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ## 0. Current Best Verified Runs & North Star Scoreboard
 
-Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-20). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I, L and M); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
+Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I, L and M); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
 
 **Gemma 4 E2B**
 
@@ -16,6 +16,22 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-20). Prefi
 | Vulkan (Adreno 750) | **`658.3`** | `23.7` | **`37.8`** | **`50.9`** | — | `2366 MiB` |
 | Hexagon v75 | `194.5` | `25.8` | `36.6` | `40.2` | — | **`1258 MiB`** |
 | Hybrid | `601.6` | **`26.6`** | `34.2` | `44.4` | `6.5 ms` | `2388 MiB` |
+
+**LFM3-1.7B** (`q4`, section O)
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`373`** | **`42.2`** (`47.5` n-gram) | — | **`68.0`** | — | `1.19 GB` |
+| Hexagon v75 | `109` | `41.0` (`43.4` n-gram) | — | `55.5` | — | **`1.00 GB`** |
+| Hybrid | `372` | `41.1` (`43.9` n-gram) | — | `56.2` | — | `1.24 GB` |
+
+**MiniCPM5-2B** (`q4`, section O)
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`249`** | **`30.1`** (`31.7` n-gram) | `18.2` (DSpark) | **`67.8`** | — | `1.63 GB` |
+| Hexagon v75 | `85` | `29.7` (`31.4` n-gram) | `23.2` (DSpark) | `49.0` | — | **`1.27 GB`** |
+| Hybrid | `239` | `29.9` (`31.6` n-gram) | `18.6` (DSpark) | `49.8` | — | `1.51 GB` |
 
 **Qwen3.5-2B**
 
@@ -33,6 +49,14 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-20). Prefi
 | Hexagon v75 | `67.8` | `15.9` | **`23.5`** | `25.6` | — | **`2330 MiB`** |
 | Hybrid | `205.9` | `15.1` | `23.0` | `27.2` | `15.4 ms` | `4532 MiB` |
 
+**Granite 4.2 3B** (`q4`, section O)
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`146`** | **`22.9`** (`24.3` n-gram) | — | **`45.5`** | — | `2.07 GB` |
+| Hexagon v75 | `51` | `19.3` (`20.5` n-gram) | — | `30.4` | — | **`1.87 GB`** |
+| Hybrid | `144` | `19.2` (`19.6` n-gram) | — | `30.9` | — | `2.11 GB` |
+
 **Qwen3.5-4B**
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
@@ -41,12 +65,18 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-20). Prefi
 | Hexagon v75 | `45.1` | `16.5` | `23.5` | `28.0` | — | **`2105 MiB`** |
 | Hybrid | `89.5` | `16.2` | `23.8` | `30.2` | `26.0 ms` | `4344 MiB` |
 
-**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64`)
+**Granite 4.2 8B** (`q4`, Vulkan-only on 12 GB phone, section O)
+
+| Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | **`69`** | **`8.2–9.7`** (`10.6` n-gram) | — | **`22.3–23.1`** | — | `4.86 GB` |
+
+**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64` aligned `O_DIRECT + RAM tier`, sections K, P & Q)
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | `10.6` | `5.35` | — | `3.3` | — | `6.2–6.7 GB` |
-| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`7.36`** (`G32`) / **`7.99`** (`G64`) | — | **`6.16`** (`G32`) / **`7.23`** (`G64`) | — | **`2.6–3.0 GB`** |
+| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`8.00`** (`G32`) / **`10.18`** (`G64`, Sec P) · `8.08` (Stage 3 GPTQ, Sec Q) | — | **`6.16`** (`G32`) / **`7.67`** (`G64`, Sec P) | — | **`1.42–2.18 GB`** |
 | Hybrid (staged) | `6.5` incl. GPU load and release | — | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
 
 **Gap to the references**
@@ -55,7 +85,7 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-20). Prefi
 | :--- | :--- | :---: | :---: |
 | Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `658` / `1,118–6,176` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `42–51` |
 | Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `658` / `617–715` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `22–33` |
-| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `12.4` / up to `675` | `7.36` (`G32`), `7.99` (`G64`) / `29–35` (`38.5–51.7` MTP) |
+| Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `12.4` / up to `675` | `8.00` (`G32`), **`10.18`** (`G64`) / `29–35` (`38.5–51.7` MTP) |
 
 ---
 
