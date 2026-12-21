@@ -1,0 +1,288 @@
+package dev.aegon.chat.server
+
+import dev.aegon.chat.models.MiniJson
+import dev.aegon.chat.models.MiniJsonValue
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+
+class OpenAiJsonTest {
+  private fun expectBadRequest(expectedParam: String? = null, json: String): ApiException {
+    try {
+      OpenAiJson.decodeChatRequest(json)
+      fail("Expected ApiException(400) for: $json")
+      error("unreachable")
+    } catch (e: ApiException) {
+      assertEquals(400, e.status)
+      assertEquals("invalid_request_error", e.type)
+      if (expectedParam != null) {
+        assertEquals(expectedParam, e.param)
+      }
+      return e
+    }
+  }
+
+  @Test
+  fun decodesMinimalRequestAndIgnoresUnknownFieldsAndExplicitNulls() {
+    val req = OpenAiJson.decodeChatRequest(
+      """
+      {
+        "model": null,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": null,
+        "tool_choice": null,
+        "max_completion_tokens": null,
+        "max_tokens": null,
+        "temperature": null,
+        "top_p": null,
+        "seed": null,
+        "stop": null,
+        "stream": null,
+        "stream_options": null,
+        "n": null,
+        "frequency_penalty": 0.5,
+        "metadata": {"trace": "abc"}
+      }
+      """.trimIndent(),
+    )
+    assertNull(req.model)
+    assertEquals(1, req.messages.size)
+    assertEquals(ApiRole.USER, req.messages[0].role)
+    assertEquals("hi", req.messages[0].content)
+    assertTrue(req.tools.isEmpty())
+    assertEquals(ApiToolChoice.Auto, req.toolChoice)
+    assertNull(req.maxTokens)
+    assertNull(req.temperature)
+    assertNull(req.topP)
+    assertNull(req.seed)
+    assertTrue(req.stop.isEmpty())
+    assertFalse(req.stream)
+    assertFalse(req.includeUsage)
+  }
+
+  @Test
+  fun decodesAllMessageRolesContentPartsAndToolCalls() {
+    val req = OpenAiJson.decodeChatRequest(
+      """
+      {
+        "model": "qwen3",
+        "messages": [
+          {"role": "developer", "content": "Be brief."},
+          {"role": "system", "content": null},
+          {"role": "user", "content": [{"type": "text", "text": "Part 1 "}, {"type": "text", "text": "Part 2"}]},
+          {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [
+              {"id": "call_1", "type": "function", "function": {"name": "search", "arguments": "{\"z\":1,\"a\":2}"}},
+              {"id": "call_2", "type": "function", "function": {"name": "ping", "arguments": ""}},
+              {"id": "call_3", "type": "function", "function": {"name": "obj", "arguments": {"b": true, "a": 3}}},
+              {"id": "call_4", "type": "function", "function": {"name": "no_args"}},
+              {"id": "call_5", "type": "function", "function": {"name": "null_args", "arguments": null}}
+            ]
+          },
+          {"role": "tool", "tool_call_id": "call_1", "name": "search", "content": "result"}
+        ]
+      }
+      """.trimIndent(),
+    )
+    assertEquals("qwen3", req.model)
+    assertEquals(5, req.messages.size)
+    assertEquals(ApiRole.SYSTEM, req.messages[0].role)
+    assertEquals("Be brief.", req.messages[0].content)
+    assertEquals(ApiRole.SYSTEM, req.messages[1].role)
+    assertEquals("", req.messages[1].content)
+    assertEquals("Part 1 Part 2", req.messages[2].content)
+
+    val assistant = req.messages[3]
+    assertEquals(ApiRole.ASSISTANT, assistant.role)
+    assertEquals("", assistant.content)
+    assertEquals(5, assistant.toolCalls.size)
+    assertEquals(listOf("z", "a"), assistant.toolCalls[0].arguments.entries.keys.toList())
+    assertEquals(emptyMap<String, MiniJsonValue>(), assistant.toolCalls[1].arguments.entries)
+    assertEquals(listOf("b", "a"), assistant.toolCalls[2].arguments.entries.keys.toList())
+    assertEquals(emptyMap<String, MiniJsonValue>(), assistant.toolCalls[3].arguments.entries)
+    assertEquals(emptyMap<String, MiniJsonValue>(), assistant.toolCalls[4].arguments.entries)
+
+    val toolMsg = req.messages[4]
+    assertEquals(ApiRole.TOOL, toolMsg.role)
+    assertEquals("call_1", toolMsg.toolCallId)
+    assertEquals("search", toolMsg.name)
+    assertEquals("result", toolMsg.content)
+  }
+
+  @Test
+  fun rejectsNonTextContentPartsWithExactMessage() {
+    val samples = listOf(
+      """{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:..."}}]}]}""",
+      """{"messages":[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"..."}}]}]}""",
+      """{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"f1"}}]}]}""",
+    )
+    for (sample in samples) {
+      val e = expectBadRequest("messages", sample)
+      assertEquals("This server only takes text.", e.message)
+    }
+  }
+
+  @Test
+  fun validatesMessagesAndToolCallArguments() {
+    expectBadRequest("messages", """{}""")
+    expectBadRequest("messages", """{"messages":[]}""")
+    expectBadRequest("messages", """{"messages":[{"role":"unknown","content":"hi"}]}""")
+    expectBadRequest("messages", """{"messages":[{"role":"tool","content":"ok"}]}""")
+    expectBadRequest(
+      "messages",
+      """{"messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"[1,2]"}}]}]}""",
+    )
+    expectBadRequest(
+      "messages",
+      """{"messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{bad"}}]}]}""",
+    )
+    expectBadRequest(
+      "messages",
+      """{"messages":[{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":42}}]}]}""",
+    )
+  }
+
+  @Test
+  fun decodesAndValidatesToolsAndToolChoicePreservingRawKeyOrder() {
+    val req = OpenAiJson.decodeChatRequest(
+      """
+      {
+        "messages": [{"role": "user", "content": "weather?"}],
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "description": "Lookup weather",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            },
+            "strict": true
+          }
+        ],
+        "tool_choice": {"type": "function", "function": {"name": "get_weather"}}
+      }
+      """.trimIndent(),
+    )
+    assertEquals(1, req.tools.size)
+    assertEquals("get_weather", req.tools[0].name)
+    assertEquals("Lookup weather", req.tools[0].description)
+    assertEquals(listOf("type", "function", "strict"), req.tools[0].raw.entries.keys.toList())
+    assertEquals(ApiToolChoice.Named("get_weather"), req.toolChoice)
+
+    expectBadRequest(
+      "tool_choice",
+      """{"messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}""",
+    )
+    expectBadRequest(
+      "tool_choice",
+      """{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"a"}}],"tool_choice":{"type":"function","function":{"name":"b"}}}""",
+    )
+  }
+
+  @Test
+  fun validatesSamplingParametersLimitsAndStreamOptions() {
+    val req = OpenAiJson.decodeChatRequest(
+      """
+      {
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_completion_tokens": 128,
+        "max_tokens": 64,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": -42,
+        "stop": ["END", "STOP"],
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "n": 1
+      }
+      """.trimIndent(),
+    )
+    assertEquals(128, req.maxTokens)
+    assertEquals(0.0f, req.temperature)
+    assertEquals(1.0f, req.topP)
+    assertEquals(-42L, req.seed)
+    assertEquals(listOf("END", "STOP"), req.stop)
+    assertTrue(req.stream)
+    assertTrue(req.includeUsage)
+
+    // max_completion_tokens: null falls back to max_tokens
+    val fallback = OpenAiJson.decodeChatRequest(
+      """{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":null,"max_tokens":55,"stop":"HALT"}""",
+    )
+    assertEquals(55, fallback.maxTokens)
+    assertEquals(listOf("HALT"), fallback.stop)
+
+    expectBadRequest("max_completion_tokens", """{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0}""")
+    expectBadRequest("max_tokens", """{"messages":[{"role":"user","content":"hi"}],"max_tokens":-5}""")
+    expectBadRequest("temperature", """{"messages":[{"role":"user","content":"hi"}],"temperature":2.1}""")
+    expectBadRequest("temperature", """{"messages":[{"role":"user","content":"hi"}],"temperature":-0.1}""")
+    expectBadRequest("top_p", """{"messages":[{"role":"user","content":"hi"}],"top_p":0}""")
+    expectBadRequest("top_p", """{"messages":[{"role":"user","content":"hi"}],"top_p":1.1}""")
+    expectBadRequest("seed", """{"messages":[{"role":"user","content":"hi"}],"seed":1.5}""")
+    expectBadRequest("stop", """{"messages":[{"role":"user","content":"hi"}],"stop":""}""")
+    expectBadRequest("stop", """{"messages":[{"role":"user","content":"hi"}],"stop":["1","2","3","4","5"]}""")
+    expectBadRequest("stop", """{"messages":[{"role":"user","content":"hi"}],"stop":["ok",""]}""")
+    expectBadRequest("n", """{"messages":[{"role":"user","content":"hi"}],"n":2}""")
+    expectBadRequest("stream", """{"messages":[{"role":"user","content":"hi"}],"stream":"yes"}""")
+    expectBadRequest("stream_options", """{"messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":"yes"}}""")
+  }
+
+  @Test
+  fun encodesCompletionWithToolCallsAndNullContentAndReasoning() {
+    val args = MiniJsonValue.Obj(linkedMapOf("b" to MiniJsonValue.Num("2"), "a" to MiniJsonValue.Str("x")))
+    val call = ApiToolCall(id = "call_1", name = "lookup", arguments = args)
+    val json = OpenAiJson.encodeChatCompletion(
+      id = "chatcmpl-1",
+      createdSec = 1700000000L,
+      modelId = "qwen3-4b",
+      content = "",
+      reasoning = "thinking",
+      toolCalls = listOf(call),
+      finishReason = ApiFinishReason.TOOL_CALLS,
+      usage = ApiUsage(promptTokens = 12, completionTokens = 8, cachedTokens = 5),
+    )
+
+    val parsed = MiniJson.parse(json) as MiniJsonValue.Obj
+    assertEquals("chat.completion", (parsed.entries["object"] as MiniJsonValue.Str).value)
+    val choice = ((parsed.entries["choices"] as MiniJsonValue.Arr).items[0] as MiniJsonValue.Obj)
+    assertEquals("tool_calls", (choice.entries["finish_reason"] as MiniJsonValue.Str).value)
+    val msg = choice.entries["message"] as MiniJsonValue.Obj
+    assertEquals(MiniJsonValue.Null, msg.entries["content"])
+    assertEquals("thinking", (msg.entries["reasoning_content"] as MiniJsonValue.Str).value)
+    val tc = ((msg.entries["tool_calls"] as MiniJsonValue.Arr).items[0] as MiniJsonValue.Obj)
+    val fn = tc.entries["function"] as MiniJsonValue.Obj
+    assertEquals("""{"b":2,"a":"x"}""", (fn.entries["arguments"] as MiniJsonValue.Str).value)
+
+    val usage = parsed.entries["usage"] as MiniJsonValue.Obj
+    assertEquals("20", (usage.entries["total_tokens"] as MiniJsonValue.Num).raw)
+    val details = usage.entries["prompt_tokens_details"] as MiniJsonValue.Obj
+    assertEquals("5", (details.entries["cached_tokens"] as MiniJsonValue.Num).raw)
+  }
+
+  @Test
+  fun surrogateBufferJoinsSplitPairsAndReplacesUnpairedSurrogates() {
+    val buf = SurrogateBuffer()
+    val emoji = "\uD83D\uDE00" // U+1F600 grinning face
+    assertEquals("Hi ", buf.push("Hi \uD83D"))
+    assertEquals("", buf.push(""))
+    assertEquals("$emoji!", buf.push("\uDE00!"))
+    assertEquals("", buf.flush())
+
+    // Lone high followed by non-low
+    assertEquals("", buf.push("\uD83D"))
+    assertEquals("\uFFFDx", buf.push("x"))
+
+    // Trailing lone high flushed at end
+    assertEquals("a", buf.push("a\uD83D"))
+    assertEquals("\uFFFD", buf.flush())
+    assertEquals("", buf.flush())
+
+    // Lone low surrogate
+    assertEquals("\uFFFDb", buf.push("\uDE00b"))
+  }
+}

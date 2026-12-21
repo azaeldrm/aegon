@@ -504,7 +504,8 @@ class AegonEngine internal constructor(
                 val msg = t.message?.takeIf { it.isNotBlank() }
                     ?: runCatching { native.getLastError() }.getOrNull()?.takeIf { it.isNotBlank() }
                     ?: t.javaClass.simpleName
-                trySend(GenerationEvent.Error(msg))
+                val statusCode = (t as? AegonNativeException)?.statusCode
+                trySend(GenerationEvent.Error(msg, statusCode = statusCode))
             } finally {
                 currentCancelFlag.compareAndSet(runCancel, null)
                 updateGenerating(false)

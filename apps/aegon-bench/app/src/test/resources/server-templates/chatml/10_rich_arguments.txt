@@ -1,0 +1,25 @@
+<|im_start|>system
+# Tools
+
+You may call one or more functions to assist with the user query.
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "submit_payload", "description": "Submit a structured payload.", "parameters": {"type": "object", "properties": {"nested": {"type": "object", "description": "Nested metadata"}, "items": {"type": "array", "items": {"type": "string"}, "description": "List of text items"}, "count": {"type": "integer", "description": "Item count"}, "ratio": {"type": "number", "description": "Ratio value"}, "flag": {"type": "boolean", "description": "Enable flag"}, "empty": {"type": "string", "description": "Nullable field"}}, "required": ["nested", "items", "count"]}}}
+</tools>
+
+For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
+<tool_call>
+{"name": <function-name>, "arguments": <args-json-object>}
+</tool_call><|im_end|>
+<|im_start|>user
+Submit the structured payload.<|im_end|>
+<|im_start|>assistant
+<tool_call>
+{"name": "submit_payload", "arguments": {"nested": {"a": 1, "b": [true, false, null, "café 日本語"]}, "items": ["quote\"here", "line1\nline2", "a < b & c > d"], "count": 42, "ratio": -3.5, "flag": true, "empty": null, "xml_text": "1 < 2 & 3 > 0\nnext line"}}
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+accepted
+</tool_response><|im_end|>
+<|im_start|>assistant

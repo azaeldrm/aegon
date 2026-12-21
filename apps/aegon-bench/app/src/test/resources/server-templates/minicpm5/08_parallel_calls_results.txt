@@ -1,0 +1,34 @@
+<|im_start|>system
+# Tools
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "Temperature unit"}}, "required": ["city"]}}}
+</tools>
+
+Tool usage guidelines:
+- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.
+- When calling a function, return an XML object within <function ... </function> using:
+<function name="function-name"><param name="param-name">param-value</param></function>
+- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name="param-name"><![CDATA[...multi-line value...]]></param><|im_end|>
+<|im_start|>user
+Compare weather in Paris and Tokyo.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<function name="get_weather"><param name="city">Paris</param></function>
+<function name="get_weather"><param name="city">Tokyo</param></function><|im_end|>
+<|im_start|>user
+<tool_response>
+Sunny, 22C
+</tool_response>
+<tool_response>
+Rainy, 18C
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

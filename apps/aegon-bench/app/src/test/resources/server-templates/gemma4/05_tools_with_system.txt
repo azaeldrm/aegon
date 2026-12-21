@@ -1,0 +1,5 @@
+<|turn>system
+Use tools when needed.<|tool>declaration:get_weather{description:<|"|>Get the current weather for a city.<|"|>,parameters:{properties:{city:{description:<|"|>City name<|"|>,type:<|"|>STRING<|"|>},unit:{description:<|"|>Temperature unit<|"|>,enum:[<|"|>celsius<|"|>,<|"|>fahrenheit<|"|>],type:<|"|>STRING<|"|>}},required:[<|"|>city<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><|tool>declaration:calculate{description:<|"|>Evaluate an arithmetic expression.<|"|>,parameters:{properties:{expression:{description:<|"|>Math expression<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>expression<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+Check Paris weather and compute 6*7.<turn|>
+<|turn>model

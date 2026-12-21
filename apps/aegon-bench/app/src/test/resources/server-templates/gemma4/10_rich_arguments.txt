@@ -1,0 +1,8 @@
+<|turn>system
+<|tool>declaration:submit_payload{description:<|"|>Submit a structured payload.<|"|>,parameters:{properties:{count:{description:<|"|>Item count<|"|>,type:<|"|>INTEGER<|"|>},empty:{description:<|"|>Nullable field<|"|>,type:<|"|>STRING<|"|>},flag:{description:<|"|>Enable flag<|"|>,type:<|"|>BOOLEAN<|"|>},items:{description:<|"|>List of text items<|"|>,items:{type:<|"|>STRING<|"|>},type:<|"|>ARRAY<|"|>},nested:{description:<|"|>Nested metadata<|"|>,properties:{},type:<|"|>OBJECT<|"|>},ratio:{description:<|"|>Ratio value<|"|>,type:<|"|>NUMBER<|"|>}},required:[<|"|>nested<|"|>,<|"|>items<|"|>,<|"|>count<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+Submit the structured payload.<turn|>
+<|turn>model
+<|tool_call>call:submit_payload{count:42,empty:null,flag:true,items:[<|"|>quote"here<|"|>,<|"|>line1
+line2<|"|>,<|"|>a < b & c > d<|"|>],nested:{a:1,b:[true,false,null,<|"|>café 日本語<|"|>]},ratio:-3.5,xml_text:<|"|>1 < 2 & 3 > 0
+next line<|"|>}<tool_call|><|tool_response>response:submit_payload{value:<|"|>accepted<|"|>}<tool_response|>

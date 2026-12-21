@@ -1,0 +1,10 @@
+<|im_start|>system
+<tools>
+{"name": "create_report", "description": "Create an analytics report.", "parameters": {"type": "object", "properties": {"format": {"type": "string", "description": "Output format", "enum": ["pdf", "csv", "json"]}, "filters": {"type": "object", "description": "Filter configuration", "properties": {"region": {"type": "string", "description": "Region code"}, "min_score": {"type": "integer", "description": "Minimum score"}}, "required": ["region"]}, "entries": {"type": "array", "description": "Entries to include", "items": {"type": "object", "properties": {"id": {"type": "string"}, "weight": {"type": "number"}}, "required": ["id"]}}, "include_drafts": {"type": "boolean", "description": "Include draft rows"}}, "required": ["format", "filters"]}}
+{"name": "ping", "description": "Check service health."}
+{"name": "mystery_op", "parameters": {"type": "object", "properties": {"code": {"type": "string"}}, "required": ["code"]}}
+</tools><|im_end|>
+<|im_start|>user
+Generate a report or ping.<|im_end|>
+<|im_start|>assistant
+<think></think>

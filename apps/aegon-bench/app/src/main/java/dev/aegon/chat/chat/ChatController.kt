@@ -7,6 +7,8 @@ import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.shortName
+import dev.aegon.chat.server.EngineGate
+import dev.aegon.chat.server.EngineOwner
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.SettingsMapper
 import kotlinx.coroutines.CancellationException
@@ -62,12 +64,13 @@ sealed interface ChatEngineStatus {
  *   - the previous turn was stopped, hit `maxOutputTokens`, or errored, or
  *   - settings affecting prompt/sampling changed (system prompt, chat template, temperature).
  */
-class ChatController(
+class ChatController internal constructor(
   private val engine: ChatEngine,
   private val scope: CoroutineScope,
   private val clockMs: () -> Long = { System.currentTimeMillis() },
   private val imagePixelLoader: ImagePixelLoader = ImageDecoder.defaultPixelLoader(),
   private val onClearImages: (List<ChatImageAttachment>) -> Unit = { ImageDecoder.deleteAttachmentFiles(it) },
+  private val gate: EngineGate = EngineGate(),
 ) {
   private data class LoadedConfig(
     val modelPath: String,
@@ -132,6 +135,11 @@ class ChatController(
   fun setAttachmentError(message: String?) {
     _attachmentError.value = message
   }
+
+  private val gateStateLock = Any()
+  private var holdsGate: Boolean = false
+  private var waitingForGateJob: Job? = null
+  private var lastChatGateUseCount: Long? = null
 
   private var generationJob: Job? = null
   @Volatile private var activeTurnCancelFlag: AtomicBoolean? = null
@@ -209,197 +217,240 @@ class ChatController(
       }
 
       try {
-        val resolvedBackend = ensureLoaded(model, settings)
-        if (turnCancelled.get()) {
-          finishCancelledBeforeGenerate(resolvedBackend)
-          return@launch
-        }
-        val modelCanSeeImages = engine.hasVision
-        if (images.isNotEmpty() && !modelCanSeeImages) {
-          throw IllegalStateException("${model.shortName} can't read images.")
-        }
-
-        val effectiveFamily = if (settings.chatTemplate == ChatTemplateFamily.AUTO) {
-          ChatTemplate.detect(model.file.name)
-        } else {
-          settings.chatTemplate
-        }
-        val tokensPerImage = HistoryTrimmer.tokensPerImage(effectiveFamily)
-        val maxImageTokens = HistoryTrimmer.maxImageTokensRequest(effectiveFamily)
-        // If the user switched to a text-only model mid-chat, omit older images when rebuilding history.
-        val historyForTrim = if (modelCanSeeImages) {
-          priorHistory
-        } else {
-          priorHistory.map { if (it.images.isEmpty()) it else it.copy(images = emptyList()) }
-        }
-
-        val trimmed = HistoryTrimmer.trimToBudget(
-          systemPrompt = settings.systemPrompt,
-          priorHistory = historyForTrim,
-          nextUserMessage = userText,
-          contextWindowTokens = settings.contextSize,
-          maxOutputTokens = settings.maxOutputTokens,
-          nextUserImageCount = images.size,
-          tokensPerImage = tokensPerImage,
-        )
-
-        val formatOptions = FormatChatOptions(
-          template = settings.chatTemplate,
-          modelPath = model.file.name,
-          enableThinking = false,
-        )
-        val currentKvSnapshot = KvSnapshot(
-          modelPath = model.file.absolutePath,
-          templateFamily = effectiveFamily,
-          systemPrompt = settings.systemPrompt.trim(),
-          temperature = settings.temperature,
-        )
-
-        val canAppendIncrementally = kvSynced &&
-          trimmed.droppedMessages == 0 &&
-          historyForTrim.isNotEmpty() &&
-          lastKvSnapshot == currentKvSnapshot &&
-          engine.isLoaded
-
-        val prompt: String
-        val attachmentsToSend: List<ChatImageAttachment>
-        if (canAppendIncrementally) {
-          prompt = ChatTemplate.formatIncrementalTurn(userText, formatOptions, imageCount = images.size)
-          attachmentsToSend = images
-        } else {
-          if (hasSessionContent) {
-            engine.reset()
-            hasSessionContent = false
-          }
+        val currentJob = coroutineContext[Job]
+        val cancelledBeforeGate = synchronized(gateStateLock) {
           if (turnCancelled.get()) {
-            finishCancelledBeforeGenerate(resolvedBackend)
-            return@launch
+            true
+          } else {
+            waitingForGateJob = currentJob
+            false
           }
-          val promptMessages = trimmed.toPromptMessages(
-            systemPrompt = settings.systemPrompt,
-            nextUserMessage = userText,
-            nextUserImages = images,
-          )
-          prompt = ChatTemplate.format(promptMessages, formatOptions)
-          attachmentsToSend = promptMessages
-            .filter { it.role == ChatRole.USER }
-            .flatMap { it.images }
         }
-
-        val imagePixels = if (attachmentsToSend.isEmpty()) {
-          emptyList()
-        } else {
-          attachmentsToSend.map { imagePixelLoader.load(it, maxImageTokens) }
-        }
-
-        if (turnCancelled.get()) {
-          finishCancelledBeforeGenerate(resolvedBackend)
+        if (cancelledBeforeGate) {
+          finishCancelledBeforeGenerate(engine.activeBackend ?: settings.backend)
           return@launch
         }
 
-        _engineStatus.value = ChatEngineStatus.Generating(
-          modelName = model.displayName,
-          backend = resolvedBackend,
-        )
-
-        if (!canAppendIncrementally) {
-          contextTokens = 0
-          contextEstimated = false
-        }
-
-        var accumulated = StringBuilder()
-        var finished = false
-        var streamedTokens = 0
-        val turnStartMs = clockMs()
-        var firstTokenMs: Long? = null
-
-        engine.generate(
-          prompt = prompt,
-          maxTokens = settings.maxOutputTokens,
-          temperature = settings.temperature.toFloat(),
-          images = imagePixels,
-        ).collect { event ->
-          when (event) {
-            is GenerationEvent.Token -> {
-              val firstMs = firstTokenMs ?: clockMs().also { firstTokenMs = it }
-              accumulated.append(event.text)
-              val currentText = accumulated.toString()
-              updateAssistantMessage(assistantId) { msg ->
-                msg.copy(content = currentText)
-              }
-              streamedTokens += 1
-              _engineStatus.value = ChatEngineStatus.Generating(
-                modelName = model.displayName,
-                backend = resolvedBackend,
-                outputTokens = streamedTokens,
-                tokensPerSec = liveTokensPerSec(streamedTokens, clockMs() - firstMs),
-              )
+        gate.withEngine(EngineOwner.CHAT) {
+          synchronized(gateStateLock) {
+            waitingForGateJob = null
+            holdsGate = true
+          }
+          try {
+            if (turnCancelled.get()) {
+              finishCancelledBeforeGenerate(engine.activeBackend ?: settings.backend)
+              return@withEngine
             }
 
-            is GenerationEvent.Done -> {
-              finished = true
-              hasSessionContent = true
-              val finalBackend = event.stats.activeBackend
-              val turnStats = mapTurnStats(
-                stats = event.stats,
-                fallbackPromptTokens = trimmed.estimatedPromptTokens,
-                turnStartMs = turnStartMs,
-                firstTokenMs = firstTokenMs,
-                endMs = clockMs(),
-              ).let { stats ->
-                contextTokens += (stats.promptTokens ?: 0) + (stats.outputTokens ?: 0)
-                contextEstimated = contextEstimated || stats.promptTokensEstimated
-                stats.copy(contextTokens = contextTokens, contextTokensEstimated = contextEstimated)
-              }
-              updateAssistantMessage(assistantId) { msg ->
-                msg.copy(
-                  content = accumulated.toString(),
-                  isStreaming = false,
-                  stats = turnStats,
-                  error = null,
-                )
-              }
-              val hitTokenLimit = event.stats.outputTokens >= settings.maxOutputTokens
-              kvSynced = !event.stats.cancelled && !hitTokenLimit
-              lastKvSnapshot = if (kvSynced) currentKvSnapshot else null
-              _engineStatus.value = ChatEngineStatus.Ready(
-                modelName = model.displayName,
-                backend = finalBackend,
-                loadMs = lastLoadMs,
-              )
-            }
-
-            is GenerationEvent.Error -> {
-              finished = true
+            val currentUseCount = gate.useCount
+            val foreignEngineUse = (lastChatGateUseCount == null && currentUseCount > 1L) ||
+              (lastChatGateUseCount != null && currentUseCount != lastChatGateUseCount!! + 1L)
+            if (foreignEngineUse) {
               kvSynced = false
-              hasSessionContent = true
+              lastKvSnapshot = null
+              if (engine.isLoaded) {
+                hasSessionContent = true
+              }
+            }
+            lastChatGateUseCount = currentUseCount
+
+            val resolvedBackend = ensureLoaded(model, settings)
+            if (turnCancelled.get()) {
+              finishCancelledBeforeGenerate(resolvedBackend)
+              return@withEngine
+            }
+            val modelCanSeeImages = engine.hasVision
+            if (images.isNotEmpty() && !modelCanSeeImages) {
+              throw IllegalStateException("${model.shortName} can't read images.")
+            }
+
+            val effectiveFamily = if (settings.chatTemplate == ChatTemplateFamily.AUTO) {
+              ChatTemplate.detect(model.file.name)
+            } else {
+              settings.chatTemplate
+            }
+            val tokensPerImage = HistoryTrimmer.tokensPerImage(effectiveFamily)
+            val maxImageTokens = HistoryTrimmer.maxImageTokensRequest(effectiveFamily)
+            // If the user switched to a text-only model mid-chat, omit older images when rebuilding history.
+            val historyForTrim = if (modelCanSeeImages) {
+              priorHistory
+            } else {
+              priorHistory.map { if (it.images.isEmpty()) it else it.copy(images = emptyList()) }
+            }
+
+            val trimmed = HistoryTrimmer.trimToBudget(
+              systemPrompt = settings.systemPrompt,
+              priorHistory = historyForTrim,
+              nextUserMessage = userText,
+              contextWindowTokens = settings.contextSize,
+              maxOutputTokens = settings.maxOutputTokens,
+              nextUserImageCount = images.size,
+              tokensPerImage = tokensPerImage,
+            )
+
+            val formatOptions = FormatChatOptions(
+              template = settings.chatTemplate,
+              modelPath = model.file.name,
+              enableThinking = false,
+            )
+            val currentKvSnapshot = KvSnapshot(
+              modelPath = model.file.absolutePath,
+              templateFamily = effectiveFamily,
+              systemPrompt = settings.systemPrompt.trim(),
+              temperature = settings.temperature,
+            )
+
+            val canAppendIncrementally = kvSynced &&
+              trimmed.droppedMessages == 0 &&
+              historyForTrim.isNotEmpty() &&
+              lastKvSnapshot == currentKvSnapshot &&
+              engine.isLoaded
+
+            val prompt: String
+            val attachmentsToSend: List<ChatImageAttachment>
+            if (canAppendIncrementally) {
+              prompt = ChatTemplate.formatIncrementalTurn(userText, formatOptions, imageCount = images.size)
+              attachmentsToSend = images
+            } else {
+              if (hasSessionContent) {
+                engine.reset()
+                hasSessionContent = false
+              }
+              if (turnCancelled.get()) {
+                finishCancelledBeforeGenerate(resolvedBackend)
+                return@withEngine
+              }
+              val promptMessages = trimmed.toPromptMessages(
+                systemPrompt = settings.systemPrompt,
+                nextUserMessage = userText,
+                nextUserImages = images,
+              )
+              prompt = ChatTemplate.format(promptMessages, formatOptions)
+              attachmentsToSend = promptMessages
+                .filter { it.role == ChatRole.USER }
+                .flatMap { it.images }
+            }
+
+            val imagePixels = if (attachmentsToSend.isEmpty()) {
+              emptyList()
+            } else {
+              attachmentsToSend.map { imagePixelLoader.load(it, maxImageTokens) }
+            }
+
+            if (turnCancelled.get()) {
+              finishCancelledBeforeGenerate(resolvedBackend)
+              return@withEngine
+            }
+
+            _engineStatus.value = ChatEngineStatus.Generating(
+              modelName = model.displayName,
+              backend = resolvedBackend,
+            )
+
+            if (!canAppendIncrementally) {
+              contextTokens = 0
+              contextEstimated = false
+            }
+
+            var accumulated = StringBuilder()
+            var finished = false
+            var streamedTokens = 0
+            val turnStartMs = clockMs()
+            var firstTokenMs: Long? = null
+
+            engine.generate(
+              prompt = prompt,
+              maxTokens = settings.maxOutputTokens,
+              temperature = settings.temperature.toFloat(),
+              images = imagePixels,
+            ).collect { event ->
+              when (event) {
+                is GenerationEvent.Token -> {
+                  val firstMs = firstTokenMs ?: clockMs().also { firstTokenMs = it }
+                  accumulated.append(event.text)
+                  val currentText = accumulated.toString()
+                  updateAssistantMessage(assistantId) { msg ->
+                    msg.copy(content = currentText)
+                  }
+                  streamedTokens += 1
+                  _engineStatus.value = ChatEngineStatus.Generating(
+                    modelName = model.displayName,
+                    backend = resolvedBackend,
+                    outputTokens = streamedTokens,
+                    tokensPerSec = liveTokensPerSec(streamedTokens, clockMs() - firstMs),
+                  )
+                }
+
+                is GenerationEvent.Done -> {
+                  finished = true
+                  hasSessionContent = true
+                  val finalBackend = event.stats.activeBackend
+                  val turnStats = mapTurnStats(
+                    stats = event.stats,
+                    fallbackPromptTokens = trimmed.estimatedPromptTokens,
+                    turnStartMs = turnStartMs,
+                    firstTokenMs = firstTokenMs,
+                    endMs = clockMs(),
+                  ).let { stats ->
+                    contextTokens += (stats.promptTokens ?: 0) + (stats.outputTokens ?: 0)
+                    contextEstimated = contextEstimated || stats.promptTokensEstimated
+                    stats.copy(contextTokens = contextTokens, contextTokensEstimated = contextEstimated)
+                  }
+                  updateAssistantMessage(assistantId) { msg ->
+                    msg.copy(
+                      content = accumulated.toString(),
+                      isStreaming = false,
+                      stats = turnStats,
+                      error = null,
+                    )
+                  }
+                  val hitTokenLimit = event.stats.outputTokens >= settings.maxOutputTokens
+                  kvSynced = !event.stats.cancelled && !hitTokenLimit
+                  lastKvSnapshot = if (kvSynced) currentKvSnapshot else null
+                  _engineStatus.value = ChatEngineStatus.Ready(
+                    modelName = model.displayName,
+                    backend = finalBackend,
+                    loadMs = lastLoadMs,
+                  )
+                }
+
+                is GenerationEvent.Error -> {
+                  finished = true
+                  kvSynced = false
+                  hasSessionContent = true
+                  lastKvSnapshot = null
+                  updateAssistantMessage(assistantId) { msg ->
+                    msg.copy(
+                      content = accumulated.toString(),
+                      isStreaming = false,
+                      error = event.message,
+                    )
+                  }
+                  _engineStatus.value = ChatEngineStatus.Error(event.message)
+                }
+              }
+            }
+
+            if (!finished) {
+              kvSynced = false
               lastKvSnapshot = null
               updateAssistantMessage(assistantId) { msg ->
-                msg.copy(
-                  content = accumulated.toString(),
-                  isStreaming = false,
-                  error = event.message,
-                )
+                msg.copy(isStreaming = false)
               }
-              _engineStatus.value = ChatEngineStatus.Error(event.message)
+              _engineStatus.value = if (engine.isLoaded) {
+                ChatEngineStatus.Ready(
+                  modelName = model.displayName,
+                  backend = engine.activeBackend ?: resolvedBackend,
+                  loadMs = lastLoadMs,
+                )
+              } else {
+                ChatEngineStatus.Idle
+              }
             }
-          }
-        }
-
-        if (!finished) {
-          kvSynced = false
-          lastKvSnapshot = null
-          updateAssistantMessage(assistantId) { msg ->
-            msg.copy(isStreaming = false)
-          }
-          _engineStatus.value = if (engine.isLoaded) {
-            ChatEngineStatus.Ready(
-              modelName = model.displayName,
-              backend = engine.activeBackend ?: resolvedBackend,
-              loadMs = lastLoadMs,
-            )
-          } else {
-            ChatEngineStatus.Idle
+          } finally {
+            synchronized(gateStateLock) {
+              holdsGate = false
+            }
           }
         }
       } catch (ce: CancellationException) {
@@ -421,6 +472,10 @@ class ChatController(
         }
         _engineStatus.value = ChatEngineStatus.Error(errMsg)
       } finally {
+        synchronized(gateStateLock) {
+          waitingForGateJob = null
+          holdsGate = false
+        }
         if (activeTurnCancelFlag === turnCancelled) {
           activeTurnCancelFlag = null
         }
@@ -453,12 +508,21 @@ class ChatController(
 
   fun stopGeneration() {
     activeTurnCancelFlag?.set(true)
-    engine.cancel()
+    val shouldCancelEngine: Boolean
+    val jobToCancel: Job?
+    synchronized(gateStateLock) {
+      shouldCancelEngine = holdsGate
+      jobToCancel = if (holdsGate) null else waitingForGateJob
+    }
+    if (shouldCancelEngine) {
+      engine.cancel()
+    } else {
+      jobToCancel?.cancel()
+    }
   }
 
   fun newChat(): Job = scope.launch {
-    activeTurnCancelFlag?.set(true)
-    engine.cancel()
+    stopGeneration()
     generationJob?.join()
     kvSynced = false
     hasSessionContent = false
@@ -470,15 +534,26 @@ class ChatController(
     if (clearedImages.isNotEmpty()) {
       runCatching { onClearImages(clearedImages) }
     }
-    if (engine.isLoaded) {
-      runCatching { engine.reset() }
+    if (engine.isLoaded && gate.owner.value == null &&
+      (gate.lastUser == null || gate.lastUser == EngineOwner.CHAT)
+    ) {
+      gate.tryWithEngine(
+        owner = EngineOwner.CHAT,
+        maxWaiting = 0,
+        timeoutMs = 0L,
+      ) {
+        if (engine.isLoaded) {
+          runCatching { engine.reset() }
+        }
+        lastChatGateUseCount = gate.useCount
+      }
       val currentStatus = _engineStatus.value
       if (currentStatus is ChatEngineStatus.Error) {
-        val loaded = loadedConfig
+        val loadedPath = engine.state.value.loadedModelPath ?: loadedConfig?.modelPath
         val activeBackend = engine.activeBackend
-        _engineStatus.value = if (loaded != null && activeBackend != null) {
+        _engineStatus.value = if (loadedPath != null && activeBackend != null) {
           ChatEngineStatus.Ready(
-            modelName = java.io.File(loaded.modelPath).name,
+            modelName = java.io.File(loadedPath).name,
             backend = activeBackend,
             loadMs = lastLoadMs,
           )
@@ -496,7 +571,7 @@ class ChatController(
    */
   fun onModelSwitched(newModel: InstalledModel?): Job = scope.launch {
     val newPath = newModel?.file?.absolutePath
-    if (loadedConfig?.modelPath == newPath && newPath != null) {
+    if (engine.state.value.loadedModelPath == newPath && newPath != null) {
       return@launch
     }
     releaseInternal()
@@ -542,6 +617,7 @@ class ChatController(
     kvSynced = false
     hasSessionContent = false
     lastKvSnapshot = null
+    lastChatGateUseCount = null
     _engineStatus.value = ChatEngineStatus.Idle
   }
 
@@ -553,8 +629,16 @@ class ChatController(
       contextSize = settings.contextSize,
       speculative = settings.speculativeDecoding,
     )
-    val existingBackend = engine.activeBackend
-    if (engine.isLoaded && loadedConfig == desired && existingBackend != null) {
+    val state = engine.state.value
+    val existingBackend = state.activeBackend
+    val alreadyLoaded = state.isLoaded &&
+      state.loadedModelPath == desired.modelPath &&
+      state.requestedBackend == desired.backend &&
+      state.contextLen == desired.contextSize &&
+      state.speculative == desired.speculative &&
+      existingBackend != null
+    if (alreadyLoaded) {
+      loadedConfig = desired
       return existingBackend
     }
 

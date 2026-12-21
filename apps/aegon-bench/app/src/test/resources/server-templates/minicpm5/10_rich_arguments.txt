@@ -1,0 +1,31 @@
+<|im_start|>system
+# Tools
+
+You are provided with function signatures within <tools></tools> XML tags:
+<tools>
+{"type": "function", "function": {"name": "submit_payload", "description": "Submit a structured payload.", "parameters": {"type": "object", "properties": {"nested": {"type": "object", "description": "Nested metadata"}, "items": {"type": "array", "items": {"type": "string"}, "description": "List of text items"}, "count": {"type": "integer", "description": "Item count"}, "ratio": {"type": "number", "description": "Ratio value"}, "flag": {"type": "boolean", "description": "Enable flag"}, "empty": {"type": "string", "description": "Nullable field"}}, "required": ["nested", "items", "count"]}}}
+</tools>
+
+Tool usage guidelines:
+- You may call zero or more functions. If no function calls are needed, just answer normally and do not include any <function ... </function>.
+- When calling a function, return an XML object within <function ... </function> using:
+<function name="function-name"><param name="param-name">param-value</param></function>
+- param-value may be multi-line. If it contains <, & or newline characters, wrap it in a CDATA block: <param name="param-name"><![CDATA[...multi-line value...]]></param><|im_end|>
+<|im_start|>user
+Submit the structured payload.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<function name="submit_payload"><param name="nested">{'a': 1, 'b': [True, False, None, 'café 日本語']}</param><param name="items">['quote"here', 'line1\nline2', 'a < b & c > d']</param><param name="count">42</param><param name="ratio">-3.5</param><param name="flag">True</param><param name="empty">None</param><param name="xml_text"><![CDATA[1 < 2 & 3 > 0
+next line]]></param></function><|im_end|>
+<|im_start|>user
+<tool_response>
+accepted
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

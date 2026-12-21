@@ -1,0 +1,39 @@
+<|im_start|>system
+<tools>
+{"name": "submit_payload", "description": "Submit a structured payload.", "parameters": {"type": "object", "properties": {"nested": {"type": "object", "description": "Nested metadata"}, "items": {"type": "array", "items": {"type": "string"}, "description": "List of text items"}, "count": {"type": "integer", "description": "Item count"}, "ratio": {"type": "number", "description": "Ratio value"}, "flag": {"type": "boolean", "description": "Enable flag"}, "empty": {"type": "string", "description": "Nullable field"}}, "required": ["nested", "items", "count"]}}
+</tools><|im_end|>
+<|im_start|>user
+Submit the structured payload.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=submit_payload>
+<parameter=nested>
+{"a": 1, "b": [true, false, null, "café 日本語"]}
+</parameter>
+<parameter=items>
+["quote\"here", "line1\nline2", "a < b & c > d"]
+</parameter>
+<parameter=count>
+42
+</parameter>
+<parameter=ratio>
+-3.5
+</parameter>
+<parameter=flag>
+true
+</parameter>
+<parameter=empty>
+null
+</parameter>
+<parameter=xml_text>
+1 < 2 & 3 > 0
+next line
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+accepted
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think></think>

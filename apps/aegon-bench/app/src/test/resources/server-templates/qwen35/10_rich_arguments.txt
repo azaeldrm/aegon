@@ -1,0 +1,73 @@
+<|im_start|>system
+# Tools
+
+You have access to the following functions:
+
+<tools>
+{"type": "function", "function": {"name": "submit_payload", "description": "Submit a structured payload.", "parameters": {"type": "object", "properties": {"nested": {"type": "object", "description": "Nested metadata"}, "items": {"type": "array", "items": {"type": "string"}, "description": "List of text items"}, "count": {"type": "integer", "description": "Item count"}, "ratio": {"type": "number", "description": "Ratio value"}, "flag": {"type": "boolean", "description": "Enable flag"}, "empty": {"type": "string", "description": "Nullable field"}}, "required": ["nested", "items", "count"]}}}
+</tools>
+
+If you choose to call a function ONLY reply in the following format with NO suffix:
+
+<tool_call>
+<function=example_function_name>
+<parameter=example_parameter_1>
+value_1
+</parameter>
+<parameter=example_parameter_2>
+This is the value for the second parameter
+that can span
+multiple lines
+</parameter>
+</function>
+</tool_call>
+
+<IMPORTANT>
+Reminder:
+- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags
+- Required parameters MUST be specified
+- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after
+- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls
+</IMPORTANT><|im_end|>
+<|im_start|>user
+Submit the structured payload.<|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+
+<tool_call>
+<function=submit_payload>
+<parameter=nested>
+{"a": 1, "b": [true, false, null, "café 日本語"]}
+</parameter>
+<parameter=items>
+["quote\"here", "line1\nline2", "a < b & c > d"]
+</parameter>
+<parameter=count>
+42
+</parameter>
+<parameter=ratio>
+-3.5
+</parameter>
+<parameter=flag>
+True
+</parameter>
+<parameter=empty>
+None
+</parameter>
+<parameter=xml_text>
+1 < 2 & 3 > 0
+next line
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>user
+<tool_response>
+accepted
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

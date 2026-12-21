@@ -1,0 +1,11 @@
+<|im_start|>system
+Use tools when needed.
+
+<tools>
+{"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "Temperature unit"}}, "required": ["city"]}}
+{"name": "calculate", "description": "Evaluate an arithmetic expression.", "parameters": {"type": "object", "properties": {"expression": {"type": "string", "description": "Math expression"}}, "required": ["expression"]}}
+</tools><|im_end|>
+<|im_start|>user
+Check Paris weather and compute 6*7.<|im_end|>
+<|im_start|>assistant
+<think></think>

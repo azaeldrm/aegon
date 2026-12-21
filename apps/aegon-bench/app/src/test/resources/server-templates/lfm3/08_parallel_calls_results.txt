@@ -1,0 +1,32 @@
+<|im_start|>system
+<tools>
+{"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "Temperature unit"}}, "required": ["city"]}}
+</tools><|im_end|>
+<|im_start|>user
+Compare weather in Paris and Tokyo.<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+</function>
+</tool_call>
+
+<tool_call>
+<function=get_weather>
+<parameter=city>
+Tokyo
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+Sunny, 22C
+</tool_response><|im_end|>
+<|im_start|>tool
+<tool_response>
+Rainy, 18C
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think></think>
