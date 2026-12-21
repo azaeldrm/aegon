@@ -5720,8 +5720,6 @@ pub struct Qwen4MoeHexagonSession {
     /// Runs decode steps without a FastRPC call each; `None` falls back to one call per step.
     step_link: Option<StepLink>,
     step_link_mem: Option<(*mut u8, u64)>,
-    // TEMP C3-07a A/B: pause Method 27 before Method 3/8 too (`AEGON_Q4_STEPLINK_PAUSE_ALL=1`).
-    step_link_pause_all: bool,
     lookahead_enabled: bool,
     /// 8-bit router per layer; empty when lookahead is off.
     lookahead_routers: Vec<RouterI8>,
@@ -5821,16 +5819,6 @@ pub(crate) fn open_step_link_raw(rpc: &Arc<FastRpc>, dsp_handle: u64) -> Result<
 
 fn open_step_link(model: &Qwen4MoeHexagonModel) -> Result<(StepLink, (*mut u8, u64)), String> {
     open_step_link_raw(&model.rpc, model.dsp_handle)
-}
-
-// TEMP C3-07a A/B: read once at session construction (`1` = also pause before Method 3/8; default `0`).
-fn parse_step_link_pause_all_env(val: Option<&str>) -> bool {
-    val == Some("1")
-}
-
-// TEMP C3-07a A/B
-fn read_step_link_pause_all_env() -> bool {
-    parse_step_link_pause_all_env(std::env::var("AEGON_Q4_STEPLINK_PAUSE_ALL").ok().as_deref())
 }
 
 impl Qwen4MoeHexagonSession {
@@ -5951,8 +5939,6 @@ impl Qwen4MoeHexagonSession {
                 (None, None)
             }
         };
-        // TEMP C3-07a A/B
-        let step_link_pause_all = read_step_link_pause_all_env();
 
         // Reserve 32-bit CDSP VA headroom BEFORE expert cache slabs so dynamic FastRPC mappings
         // (Method 3 single-token logits, Method 16 prefill, and Method 10 speculative verify
@@ -6030,8 +6016,6 @@ impl Qwen4MoeHexagonSession {
             expert_cache,
             step_link,
             step_link_mem,
-            // TEMP C3-07a A/B
-            step_link_pause_all,
             lookahead_enabled,
             lookahead_routers,
             prefetch_top: std::env::var("AEGON_MOE_PREFETCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
@@ -6269,10 +6253,10 @@ impl Qwen4MoeHexagonSession {
         want_lookahead_hidden: bool,
         route_out: &mut Qwen4RouteOut,
     ) -> Result<(), String> {
-        // TEMP C3-07a A/B
-        if self.step_link_pause_all {
-            self.pause_step_link()?;
-        }
+        // C3-07a: never overlap Method 8 with a serving Method 27 on the same handle. A no-op when
+        // already paused (e.g. by the previous token's Method 3); Method 27 re-arms lazily on the
+        // next MoE step. S24 Ultra A/B: decode change within run-to-run noise (-2%, n=4/arm).
+        self.pause_step_link()?;
         let mut desc = model.layer_descs[layer];
         desc.pos = pos as u32;
         desc.state_dsp_va = self.state_dsp_va as u32;
@@ -6551,10 +6535,8 @@ impl Qwen4MoeHexagonSession {
 
         // 4. Static lm_head on Hexagon v75 (~11 ms at 25 GB/s!)
         if model.lm_head_dsp_va != 0 {
-            // TEMP C3-07a A/B
-            if self.step_link_pause_all {
-                self.pause_step_link()?;
-            }
+            // C3-07a: pause Method 27 before Method 3 (see invoke_layer_start).
+            self.pause_step_link()?;
             let gemv_params = [
                 cfg.vocab_size as u32,
                 hs as u32,
@@ -11096,7 +11078,6 @@ mod tests {
 
     fn make_tracking_step_link_session(
         tag: &str,
-        step_link_pause_all: bool,
     ) -> (
         crate::fastrpc::test_va_rpc::TestVaGuard,
         Qwen4MoeHexagonSession,
@@ -11287,7 +11268,6 @@ mod tests {
             expert_cache,
             step_link: Some(link),
             step_link_mem: Some((mem_ptr, mem_dsp_va)),
-            step_link_pause_all,
             lookahead_enabled: false,
             lookahead_routers: Vec::new(),
             prefetch_top: usize::MAX,
@@ -11350,20 +11330,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_step_link_pause_all_env_defaults_off_and_accepts_one() {
-        assert!(!parse_step_link_pause_all_env(None));
-        assert!(!parse_step_link_pause_all_env(Some("")));
-        assert!(!parse_step_link_pause_all_env(Some("0")));
-        assert!(!parse_step_link_pause_all_env(Some("false")));
-        assert!(!parse_step_link_pause_all_env(Some("2")));
-        assert!(parse_step_link_pause_all_env(Some("1")));
-    }
-
-    #[test]
     fn step_link_paused_before_method6_on_reset_export_and_import() {
         use std::sync::atomic::Ordering;
 
-        let (_va, mut sess, ctr, tmp_path) = make_tracking_step_link_session("m6", false);
+        let (_va, mut sess, ctr, tmp_path) = make_tracking_step_link_session("m6");
         // Init did 1 self-check serve call and 1 pause STOP.
         assert_eq!(ctr.serve_calls.load(Ordering::SeqCst), 1);
         assert_eq!(ctr.stop_count.load(Ordering::SeqCst), 1);
@@ -11480,44 +11450,14 @@ mod tests {
     }
 
     #[test]
-    fn step_link_pause_all_knob_controls_method3_and_method8() {
+    fn step_link_paused_before_method3_and_method8() {
         use std::sync::atomic::Ordering;
 
-        // A. Default (step_link_pause_all == false): Method 8 & Method 3 leave StepLink serving.
-        {
-            let (_va, mut sess, ctr, tmp_path) =
-                make_tracking_step_link_session("knob_off", false);
-            let model = Arc::clone(&sess.model);
-            let mut route = Qwen4RouteOut::default();
-
-            arm_session_step_link(&mut sess);
-            let stops_before = ctr.stop_count.load(Ordering::SeqCst);
-            assert!(ctr.in_flight.load(Ordering::SeqCst));
-
-            sess.invoke_layer_start(&model, 0, 0, false, &mut route)
-                .unwrap();
-            assert!(
-                ctr.in_flight.load(Ordering::SeqCst),
-                "Method 8 must not pause StepLink when AEGON_Q4_STEPLINK_PAUSE_ALL=0"
-            );
-            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before);
-
-            sess.compute_final_logits(&model).unwrap();
-            assert!(
-                ctr.in_flight.load(Ordering::SeqCst),
-                "Method 3 must not pause StepLink when AEGON_Q4_STEPLINK_PAUSE_ALL=0"
-            );
-            assert_eq!(ctr.stop_count.load(Ordering::SeqCst), stops_before);
-
-            drop(sess);
-            let _ = std::fs::remove_file(&tmp_path);
-        }
-
-        // B. Enabled (step_link_pause_all == true): Method 8 & Method 3 pause StepLink and
+        // Method 8 & Method 3 pause StepLink and
         // subsequent post() lazily re-arms it; pausing an already-paused link is a no-op.
         {
             let (_va, mut sess, ctr, tmp_path) =
-                make_tracking_step_link_session("knob_on", true);
+                make_tracking_step_link_session("pause");
             let model = Arc::clone(&sess.model);
             let mut route = Qwen4RouteOut::default();
 

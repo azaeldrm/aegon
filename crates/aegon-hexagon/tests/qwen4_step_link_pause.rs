@@ -1,6 +1,6 @@
 //! Regression tests for C3-07a: `Qwen4MoeHexagonSession` safe `StepLink` (Method 27) pause
-//! before Method 6 (`reset` / `export_state` / `import_state`) and conditional pause before
-//! Method 3 / Method 8 (`AEGON_Q4_STEPLINK_PAUSE_ALL`), plus DSP host-emu verification that
+//! before Method 6 (`reset` / `export_state` / `import_state`) and before Method 3 / Method 8,
+//! plus DSP host-emu verification that
 //! `decode -> StepLink pause -> state export -> reset/clobber -> state import -> StepLink resume -> decode`
 //! and per-Method-8 `StepLink` pause/resume produce 0-bit identical outputs.
 
@@ -10,10 +10,10 @@ use std::sync::OnceLock;
 
 /// Structural guard matching `tests/moe_long_verify.rs`: ensure `Qwen4MoeHexagonSession`
 /// unconditionally pauses `StepLink` before Method 6 in `reset`, `export_state`, and
-/// `import_state`, and gates Method 8 (`invoke_layer_start`) and Method 3
-/// (`compute_final_logits`) behind `step_link_pause_all`.
+/// `import_state`, and before Method 8 (`invoke_layer_start`) and Method 3
+/// (`compute_final_logits`).
 #[test]
-fn qwen4_moe_session_pauses_step_link_before_method6_and_gates_method3_8() {
+fn qwen4_moe_session_pauses_step_link_before_method6_and_method3_8() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let src = std::fs::read_to_string(manifest_dir.join("src/qwen4_moe_dsp.rs"))
         .expect("read src/qwen4_moe_dsp.rs");
@@ -82,7 +82,7 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_gates_method3_8() {
         "import_state() must pause step_link before drain_dsp_state() and Method 6"
     );
 
-    // 4. invoke_layer_start() (Method 8) must check step_link_pause_all before Method 8.
+    // 4. invoke_layer_start() must pause step_link before Method 8.
     let m8_start = src
         .find("fn invoke_layer_start(")
         .expect("find invoke_layer_start");
@@ -92,17 +92,17 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_gates_method3_8() {
         .expect("find end of invoke_layer_start");
     let m8_body = &src[m8_start..m8_end];
     let m8_guard = m8_body
-        .find("if self.step_link_pause_all")
-        .expect("invoke_layer_start must check self.step_link_pause_all");
+        .find("self.pause_step_link()?")
+        .expect("invoke_layer_start must pause step_link");
     let m8_rpc = m8_body
         .find("model.rpc.invoke(model.dsp_handle, 8,")
         .expect("invoke_layer_start invokes Method 8");
     assert!(
-        m8_guard < m8_rpc && m8_body[m8_guard..m8_rpc].contains("self.pause_step_link()?"),
-        "invoke_layer_start must pause step_link behind step_link_pause_all before Method 8"
+        m8_guard < m8_rpc,
+        "invoke_layer_start must pause step_link before Method 8"
     );
 
-    // 5. compute_final_logits() (Method 3) must check step_link_pause_all before Method 3.
+    // 5. compute_final_logits() must pause step_link before Method 3.
     let m3_start = src
         .find("fn compute_final_logits(&mut self,")
         .expect("find compute_final_logits");
@@ -112,14 +112,14 @@ fn qwen4_moe_session_pauses_step_link_before_method6_and_gates_method3_8() {
         .expect("find end of compute_final_logits");
     let m3_body = &src[m3_start..m3_end];
     let m3_guard = m3_body
-        .find("if self.step_link_pause_all")
-        .expect("compute_final_logits must check self.step_link_pause_all");
+        .find("self.pause_step_link()?")
+        .expect("compute_final_logits must pause step_link");
     let m3_rpc = m3_body
         .find("model.rpc.invoke(model.dsp_handle, 3,")
         .expect("compute_final_logits invokes Method 3");
     assert!(
-        m3_guard < m3_rpc && m3_body[m3_guard..m3_rpc].contains("self.pause_step_link()?"),
-        "compute_final_logits must pause step_link behind step_link_pause_all before Method 3"
+        m3_guard < m3_rpc,
+        "compute_final_logits must pause step_link before Method 3"
     );
 }
 
@@ -398,7 +398,7 @@ static int test_step_link_pause_export_import_and_m8_pause_exact(void) {
         return 69;
     }
 
-    // 3. Pause StepLink before every Method 8 + lazy resume on next MoE layer (PAUSE_ALL=1 pattern):
+    // 3. Pause StepLink before every Method 8 + lazy resume on next MoE layer (shipping pattern):
     //    must launch 2*N_TOKS Method 27 calls (Layer 1 MoE + Layer 2 MoE per token) and stay 0-bit exact!
     live_step_link_t link_pa;
     if (live_link_init(&link_pa) != 0) return 70;
@@ -414,7 +414,7 @@ static int test_step_link_pause_export_import_and_m8_pause_exact(void) {
     if (link_pa.serve_calls != 2u * N_TOKS) return 89;
     live_link_destroy(&link_pa);
 
-    if (check_bit_exact_f32(h_ref, h_pause, (size_t)N_TOKS * hs, "StepLink PAUSE_ALL=1 before Method 8") != 0) {
+    if (check_bit_exact_f32(h_ref, h_pause, (size_t)N_TOKS * hs, "StepLink pause before Method 8") != 0) {
         return 90;
     }
 
@@ -425,7 +425,7 @@ static int test_step_link_pause_export_import_and_m8_pause_exact(void) {
     xfree_low32(st_pause, state_bytes);
     free_moe_layer_fixture(&L1);
     free_moe_layer_fixture(&L2);
-    printf("STEP_LINK_PAUSE_EXPORT_IMPORT_PASS (N=%u tokens, 0-bit exact across pause/export/import & PAUSE_ALL)\n", N_TOKS);
+    printf("STEP_LINK_PAUSE_EXPORT_IMPORT_PASS (N=%u tokens, 0-bit exact across pause/export/import & Method 8 pause)\n", N_TOKS);
     return 0;
 }
 
@@ -475,7 +475,7 @@ fn build_step_link_pause_verifier() -> &'static PathBuf {
 }
 
 #[test]
-fn hvx_host_step_link_pause_export_import_and_pause_all_are_bit_exact() {
+fn hvx_host_step_link_pause_export_import_and_method8_pause_are_bit_exact() {
     let bin = build_step_link_pause_verifier();
     let out = Command::new(bin)
         .output()
