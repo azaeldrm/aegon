@@ -284,6 +284,11 @@ impl Gemma4MtpDrafter {
                     token_ordering.len()
                 ));
             }
+            if let Some(&bad) = token_ordering.iter().find(|&&id| (id as usize) >= vocab) {
+                return Err(format!(
+                    "masked_embedding.token_ordering contains out-of-range token id {bad} >= vocab_size {vocab}"
+                ));
+            }
             Some(Gemma4MaskedEmbedder {
                 num_centroids: cfg.num_centroids,
                 top_k: cfg.centroid_intermediate_top_k,
@@ -2190,6 +2195,11 @@ impl FastGemma4MtpDrafter {
                     token_ordering.len()
                 ));
             }
+            if let Some(&bad) = token_ordering.iter().find(|&&id| (id as usize) >= vocab) {
+                return Err(format!(
+                    "masked_embedding.token_ordering contains out-of-range token id {bad} >= vocab_size {vocab}"
+                ));
+            }
             Some(FastMaskedEmbedder {
                 num_centroids: cfg.num_centroids,
                 top_k: cfg.centroid_intermediate_top_k,
@@ -3408,5 +3418,82 @@ mod tests {
             .unwrap()
             .0 as u32;
         assert_eq!(tok_full, argmax_full);
+    }
+
+    #[test]
+    fn reject_out_of_range_token_ordering_in_both_gemma4_mtp_drafters() {
+        let h = 32usize;
+        let bh = 32usize;
+        let inter = 32usize;
+        let vocab = 16usize;
+        let cfg = Gemma4MtpConfig {
+            vocab_size: vocab,
+            hidden_size: h,
+            backbone_hidden_size: bh,
+            intermediate_size: inter,
+            num_hidden_layers: 1,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            head_dim: 32,
+            global_head_dim: 32,
+            sliding_window: 64,
+            rms_norm_eps: 1e-6,
+            rope_theta_sliding: 10_000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 0.25,
+            layer_types: vec![LayerType::Sliding],
+            use_ordered_embeddings: true,
+            num_centroids: 4,
+            centroid_intermediate_top_k: 2,
+        };
+        let zeros = |n: usize| bf16_bytes(&vec![0.0f32; n]);
+        let ones = |n: usize| bf16_bytes(&vec![1.0f32; n]);
+        let mut ordering: Vec<i64> = (0..vocab as i64).collect();
+        ordering[7] = vocab as i64; // out-of-range (>= vocab)
+        let ordering_bytes = i64_bytes(&ordering);
+
+        let blob = encode_safetensors(&[
+            ("pre_projection.weight", SafetensorDtype::BF16, &[h, 2 * bh], &zeros(h * 2 * bh)),
+            ("post_projection.weight", SafetensorDtype::BF16, &[bh, h], &zeros(bh * h)),
+            ("model.norm.weight", SafetensorDtype::BF16, &[h], &ones(h)),
+            ("model.embed_tokens.weight", SafetensorDtype::BF16, &[vocab, h], &zeros(vocab * h)),
+            ("masked_embedding.centroids.weight", SafetensorDtype::BF16, &[4, h], &zeros(4 * h)),
+            ("masked_embedding.token_ordering", SafetensorDtype::I64, &[vocab], &ordering_bytes),
+            ("model.layers.0.input_layernorm.weight", SafetensorDtype::BF16, &[h], &ones(h)),
+            ("model.layers.0.self_attn.q_proj.weight", SafetensorDtype::BF16, &[32, h], &zeros(32 * h)),
+            ("model.layers.0.self_attn.q_norm.weight", SafetensorDtype::BF16, &[32], &ones(32)),
+            ("model.layers.0.self_attn.o_proj.weight", SafetensorDtype::BF16, &[h, 32], &zeros(h * 32)),
+            ("model.layers.0.post_attention_layernorm.weight", SafetensorDtype::BF16, &[h], &ones(h)),
+            ("model.layers.0.pre_feedforward_layernorm.weight", SafetensorDtype::BF16, &[h], &ones(h)),
+            ("model.layers.0.mlp.gate_proj.weight", SafetensorDtype::BF16, &[inter, h], &zeros(inter * h)),
+            ("model.layers.0.mlp.up_proj.weight", SafetensorDtype::BF16, &[inter, h], &zeros(inter * h)),
+            ("model.layers.0.mlp.down_proj.weight", SafetensorDtype::BF16, &[h, inter], &zeros(h * inter)),
+            ("model.layers.0.post_feedforward_layernorm.weight", SafetensorDtype::BF16, &[h], &ones(h)),
+            ("model.layers.0.layer_scalar", SafetensorDtype::BF16, &[1], &ones(1)),
+        ]);
+
+        let mut st_ref = SafetensorsFile::from_bytes(blob.clone()).unwrap();
+        let err_ref = Gemma4MtpDrafter::from_parts(cfg.clone(), &mut st_ref)
+            .err()
+            .expect("Gemma4MtpDrafter must reject out-of-range token_ordering");
+        assert!(err_ref.contains("out-of-range"), "unexpected error: {err_ref}");
+
+        let st_fast = Arc::new(SafetensorsFile::from_bytes(blob).unwrap());
+        let embed_src = Gemma4EmbedSource::Table {
+            hidden_size: bh,
+            entries: HashMap::new(),
+            fallback: vec![0.0f32; bh],
+        };
+        let err_fast = FastGemma4MtpDrafter::from_parts(
+            cfg,
+            st_fast,
+            embed_src,
+            MtpQuantFormat::Q8G32,
+            64,
+            1,
+        )
+        .err()
+        .expect("FastGemma4MtpDrafter must reject out-of-range token_ordering");
+        assert!(err_fast.contains("out-of-range"), "unexpected error: {err_fast}");
     }
 }
