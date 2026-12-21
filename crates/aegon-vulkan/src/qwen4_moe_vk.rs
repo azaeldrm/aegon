@@ -4395,6 +4395,7 @@ impl Qwen4MoeVulkanSession {
                     self.record_layer_trunk(l + 1, pos)?;
                     trunk_already_run = true;
                 } else if l + 1 < cfg.num_hidden_layers {
+                    vk.barrier_transfer();
                     vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
                     trunk_already_run = false;
                 } else if compute_logits {
@@ -4487,6 +4488,7 @@ impl Qwen4MoeVulkanSession {
                     self.record_layer_trunk(l + 1, pos)?;
                     trunk_already_run = true;
                 } else if l + 1 < cfg.num_hidden_layers {
+                    vk.barrier_transfer();
                     vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
                     trunk_already_run = false;
                 } else if compute_logits {
@@ -6402,6 +6404,7 @@ impl Qwen4MoeVulkanSession {
             self.record_layer_trunk_batch(ws, l + 1, pos0, b_u, snap_bufs)?;
             Ok(true)
         } else if l + 1 < cfg.num_hidden_layers {
+            vk.barrier_transfer();
             vk.cmd_copy(
                 &ws.act_buf,
                 ws.off_h_streams as usize * 4,
