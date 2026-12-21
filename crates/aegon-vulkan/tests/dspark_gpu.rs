@@ -647,6 +647,12 @@ const REAL_PAIRS: &[RealPair] = &[
         draft_hf: "/srv/code/aegon/.local/models/hf/LFM2.5-8B-A1B-DSpark",
         ref_stem: "/srv/code/aegon/.local/missions/model-expansion/ref/dspark/ref/lfm2.5-8b",
     },
+    RealPair {
+        name: "LFM3-1.7B",
+        target_aegon: "/srv/code/aegon/.local/models/lfm3-1.7b-q4.aegon",
+        draft_hf: "/srv/code/aegon/.local/models/hf/LFM3-1.7B-DSpark",
+        ref_stem: "/srv/code/aegon/.local/missions/lfm3-dflash2/ref/lfm3-1.7b-dspark",
+    },
 ];
 
 struct RefCase {
@@ -986,6 +992,28 @@ fn run_real_pair(pair: &RealPair) {
             prof_accum.total_ms / pc,
         );
 
+        // Teacher-forced on the reference text, full-block drafts: tokens/round is directly
+        // comparable with the reference (the rollouts above follow the quantized target's own text).
+        for c in &cases {
+            sess_spec.reset();
+            drafter.reset();
+            let (mut done, mut p, mut rounds, mut full, mut full_toks) = (0usize, c.prompt_len, 0usize, 0usize, 0usize);
+            while p + 1 < c.seq.len() {
+                sess_spec.prefill_tokens_with_aux(&c.seq[done..p], Some(&mut drafter)).unwrap();
+                done = p;
+                drafter.draft(c.seq[p], gamma, &mut draft_toks, &mut draft_conf).unwrap();
+                let acc = draft_toks.iter().zip(&c.seq[p + 1..]).take_while(|(a, b)| a == b).count();
+                if p + 1 + gamma < c.seq.len() {
+                    full += 1;
+                    full_toks += acc + 1;
+                }
+                rounds += 1;
+                p += acc + 1;
+            }
+            let tpr = full_toks as f64 / full.max(1) as f64;
+            eprintln!("  [FORCE] {:7} tpr={:.2} (ref={:.2})  rounds={}", c.name, tpr, c.ref_tok_per_round, rounds);
+        }
+
         // 2c. Long-context (P >= 1152), rollback, reset, and Turn-2 follow-up on Q4G32
         if quant == DSparkGpuQuant::Q4G32 {
             // Build 1152-token prompt by repeating math sequence
@@ -1153,4 +1181,10 @@ fn real_dspark_gpu_minicpm5_15b() {
 #[ignore]
 fn real_dspark_gpu_lfm25_8b() {
     run_real_pair(&REAL_PAIRS[2]);
+}
+
+#[test]
+#[ignore]
+fn real_dspark_gpu_lfm3_1_7b() {
+    run_real_pair(&REAL_PAIRS[3]);
 }
