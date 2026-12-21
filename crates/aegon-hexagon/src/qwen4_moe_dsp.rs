@@ -3593,6 +3593,216 @@ pub fn plan_expert_cache_slabs_for_va(
     (full_slabs, slots_per_slab, rem_slots)
 }
 
+/// Compute the 32-bit CDSP VA headroom (bytes) to keep free after `HexagonExpertCache`
+/// maps its slabs, so dynamic FastRPC `RemoteArg` mappings (Method 3 single-token `logits`,
+/// Method 16 batched prefill buffers, and Method 10 speculative verify `verify_logits_batch`
+/// + `verify_mixed_b`) never exhaust 32-bit CDSP VA.
+fn compute_dsp_dynamic_va_reserve_with(
+    cfg: &Qwen4MoeConfig,
+    speculative_enabled: bool,
+    env_override_mb: Option<usize>,
+) -> usize {
+    if let Some(mb) = env_override_mb {
+        return align_up((mb as u64).saturating_mul(1024 * 1024), 4096) as usize;
+    }
+    let single_logits = align_up((cfg.vocab_size.saturating_mul(4)) as u64, 4096);
+    let prefill_args = align_up(
+        (Q4_PREFILL_MAX_B
+            .saturating_mul(cfg.hc_hidden_size() + cfg.hidden_size + 128)
+            .saturating_mul(4)) as u64,
+        4096,
+    );
+    let non_spec = align_up(
+        single_logits.max(prefill_args).saturating_mul(4),
+        4 * 1024 * 1024,
+    )
+    .max(16 * 1024 * 1024);
+    if !speculative_enabled {
+        return non_spec as usize;
+    }
+    let verify_logits = align_up(
+        (MAX_VERIFY_BATCH
+            .saturating_mul(cfg.vocab_size)
+            .saturating_mul(4)) as u64,
+        4096,
+    );
+    let verify_args = align_up(
+        (MAX_VERIFY_BATCH
+            .saturating_mul(cfg.hc_hidden_size() + cfg.hidden_size + 128)
+            .saturating_mul(4)) as u64,
+        4096,
+    );
+    let spec_extra = align_up(
+        verify_logits.saturating_add(verify_args).saturating_mul(4),
+        4 * 1024 * 1024,
+    )
+    .max(48 * 1024 * 1024);
+    non_spec.saturating_add(spec_extra) as usize
+}
+
+fn compute_dsp_dynamic_va_reserve(cfg: &Qwen4MoeConfig, speculative_enabled: bool) -> usize {
+    let env_override_mb = std::env::var("AEGON_DSP_VA_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    compute_dsp_dynamic_va_reserve_with(cfg, speculative_enabled, env_override_mb)
+}
+
+/// Abstract 32-bit CDSP VA region mapper used by [`allocate_slabs_with_va_reserve`] so both
+/// real FastRPC rpcmem slabs and host-side VA exhaustion regression tests run identical logic.
+trait DspSlabMapper {
+    type Handle;
+    fn map_region(&mut self, bytes: usize, sync_for_cache: bool) -> Result<Self::Handle, String>;
+    fn unmap_region(&mut self, handle: Self::Handle);
+}
+
+struct FastRpcSlabMapper<'a> {
+    rpc: &'a FastRpc,
+    dsp_handle: u64,
+}
+
+impl DspSlabMapper for FastRpcSlabMapper<'_> {
+    type Handle = Qwen4RpcSlab;
+
+    fn map_region(&mut self, bytes: usize, sync_for_cache: bool) -> Result<Qwen4RpcSlab, String> {
+        if bytes == 0 {
+            return Err("cannot map zero-sized Hexagon DSP region".into());
+        }
+        let ptr = self.rpc.alloc_rpcmem(bytes)?;
+        if sync_for_cache {
+            unsafe { std::ptr::write_bytes(ptr, 0, bytes) };
+        }
+        let fd = match self.rpc.to_fd(ptr) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+        if sync_for_cache {
+            let mut sync_args = [RemoteArg {
+                buf: RemoteBuf {
+                    pv: ptr.cast(),
+                    n_len: bytes,
+                },
+            }];
+            let _ = self.rpc.invoke(self.dsp_handle, 6, 1, 0, &mut sync_args);
+        }
+        let rva = match self.rpc.map_static(fd, ptr as u64, bytes) {
+            Ok(rva) if rva != 0 && rva.saturating_add(bytes as u64) <= u32::MAX as u64 => rva,
+            Ok(rva) => {
+                if rva != 0 {
+                    self.rpc.unmap_static(rva, bytes);
+                }
+                self.rpc.free_rpcmem(ptr);
+                return Err(format!(
+                    "failed to statically map {bytes}-byte Hexagon region in 32-bit VA"
+                ));
+            }
+            Err(e) => {
+                self.rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+        };
+        Ok(Qwen4RpcSlab {
+            ptr,
+            size: bytes,
+            dsp_va: rva,
+        })
+    }
+
+    fn unmap_region(&mut self, slab: Qwen4RpcSlab) {
+        if slab.dsp_va != 0 {
+            self.rpc.unmap_static(slab.dsp_va, slab.size);
+        }
+        self.rpc.free_rpcmem(slab.ptr);
+    }
+}
+
+/// Allocate expert cache slabs up to `target_slots` while holding a temporary contiguous
+/// `va_reserve_bytes` guard in 32-bit CDSP VA, then release the guard so dynamic FastRPC
+/// invocations (Method 3/10/16) always have >= `va_reserve_bytes` of contiguous 32-bit VA free.
+///
+/// When a full slab fails to map against the VA ceiling, steps down slab size (down to 16 slots)
+/// while still holding the guard so we reclaim usable cache VA without starving dynamic RPCs.
+fn allocate_slabs_with_va_reserve<M: DspSlabMapper>(
+    mapper: &mut M,
+    target_slots: usize,
+    slots_per_slab: usize,
+    slot_stride: usize,
+    fallback_slots: usize,
+    va_reserve_bytes: usize,
+) -> Result<Vec<(M::Handle, usize)>, String> {
+    const MIN_STEP_SLOTS: usize = 8;
+    const MIN_CACHE_SLOTS: usize = 16;
+
+    // 1. Reserve a contiguous VA guard BEFORE taking any expert cache slab.
+    let mut guard = if va_reserve_bytes > 0 {
+        Some(mapper.map_region(va_reserve_bytes, false).map_err(|e| {
+            format!(
+                "failed to reserve {:.1} MiB 32-bit Hexagon DSP VA headroom before expert cache: {e}",
+                va_reserve_bytes as f64 / (1024.0 * 1024.0)
+            )
+        })?)
+    } else {
+        None
+    };
+
+    // 2. Greedily map full slabs, then step down slab size if we hit the VA ceiling with the
+    //    guard held, so a smaller trunk cannot eat the dynamic VA reserve and we don't waste an
+    //    entire 256 MiB slab when e.g. 192 MiB fits above the reserve.
+    let mut allocated: Vec<(M::Handle, usize)> = Vec::new();
+    let mut total_slots = 0usize;
+    let mut rem_slots = target_slots;
+    let mut step_slots = slots_per_slab.max(1);
+
+    while rem_slots > 0 {
+        let take = rem_slots.min(step_slots);
+        let slab_bytes = take.saturating_mul(slot_stride);
+        match mapper.map_region(slab_bytes, true) {
+            Ok(handle) => {
+                allocated.push((handle, take));
+                total_slots = total_slots.saturating_add(take);
+                rem_slots -= take;
+            }
+            Err(_) => {
+                if take <= MIN_STEP_SLOTS {
+                    break;
+                }
+                step_slots = (take / 2).max(MIN_STEP_SLOTS);
+            }
+        }
+    }
+
+    // 3. Graceful fallback slab if device RAM or 32-bit DSP VA is tight (still holding the guard).
+    if total_slots < MIN_CACHE_SLOTS {
+        for (h, _) in allocated.drain(..) {
+            mapper.unmap_region(h);
+        }
+        let fb_slots = fallback_slots.max(1);
+        let fb_bytes = fb_slots.saturating_mul(slot_stride);
+        match mapper.map_region(fb_bytes, true) {
+            Ok(handle) => {
+                allocated.push((handle, fb_slots));
+            }
+            Err(e) => {
+                if let Some(g) = guard.take() {
+                    mapper.unmap_region(g);
+                }
+                return Err(format!(
+                    "failed to statically map fallback Hexagon expert cache ({fb_slots} slots, {fb_bytes} bytes): {e}"
+                ));
+            }
+        }
+    }
+
+    // 4. Release the temporary VA guard so the full contiguous reserve is free for runtime RPCs.
+    if let Some(g) = guard.take() {
+        mapper.unmap_region(g);
+    }
+
+    Ok(allocated)
+}
+
 impl HexagonExpertCache {
     #[inline]
     fn slot_stride_for(max_expert_bytes: usize) -> usize {
@@ -3755,6 +3965,7 @@ impl HexagonExpertCache {
         expert_names: &[ExpertNames],
         slot_stride: usize,
         budget: PinnedBudgetPlan,
+        va_reserve_bytes: usize,
     ) -> Result<Self, String> {
         let direct_file = open_direct_expert_file_for_weights(weights)?;
         let slab_plan = budget.slab_plan;
@@ -3780,144 +3991,61 @@ impl HexagonExpertCache {
             aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
         }
 
-        let mut slabs = Vec::new();
-        let mut storage = Vec::new();
-        let mut total_bytes = 0usize;
+        let (target_slots, slots_per_slab) = if clamped.budget_bytes < desired {
+            let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
+                clamped.budget_bytes as usize,
+                slot_stride,
+                total_model_experts,
+            );
+            (
+                full_slabs
+                    .saturating_mul(per_slab)
+                    .saturating_add(rem_slots)
+                    .min(total_model_experts),
+                per_slab,
+            )
+        } else {
+            (
+                slab_plan
+                    .max_slabs
+                    .saturating_mul(slab_plan.slots_per_slab)
+                    .saturating_add(slab_plan.remainder_slots)
+                    .min(total_model_experts),
+                slab_plan.slots_per_slab,
+            )
+        };
 
-        let mut try_alloc_slab = |slab_bytes: usize, n_slots: usize| -> bool {
-            let Ok(ptr) = rpc.alloc_rpcmem(slab_bytes) else {
-                return false;
-            };
-            unsafe { std::ptr::write_bytes(ptr, 0, slab_bytes) };
-            let Ok(fd) = rpc.to_fd(ptr) else {
-                rpc.free_rpcmem(ptr);
-                return false;
-            };
-            let mut sync_args = [RemoteArg {
-                buf: RemoteBuf {
-                    pv: ptr.cast(),
-                    n_len: slab_bytes,
-                },
-            }];
-            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-            let Ok(rva) = rpc.map_static(fd, ptr as u64, slab_bytes) else {
-                rpc.free_rpcmem(ptr);
-                return false;
-            };
-            if rva == 0 || rva + (slab_bytes as u64) > u32::MAX as u64 {
-                if rva != 0 {
-                    rpc.unmap_static(rva, slab_bytes);
-                }
-                rpc.free_rpcmem(ptr);
-                return false;
-            }
+        let mut mapper = FastRpcSlabMapper {
+            rpc: &rpc,
+            dsp_handle,
+        };
+        let mapped_slabs = allocate_slabs_with_va_reserve(
+            &mut mapper,
+            target_slots,
+            slots_per_slab,
+            slot_stride,
+            slab_plan.fallback_slots,
+            va_reserve_bytes,
+        )?;
+
+        let mut slabs = Vec::with_capacity(mapped_slabs.len());
+        let mut storage = Vec::with_capacity(
+            mapped_slabs.iter().map(|(_, n)| *n).sum(),
+        );
+        let mut total_bytes = 0usize;
+        for (slab, n_slots) in mapped_slabs {
             let slab_idx = slabs.len();
             for i in 0..n_slots {
                 let off = i * slot_stride;
                 storage.push(ExpertSlotStorage {
                     slab_idx,
                     offset: off,
-                    ptr: unsafe { ptr.add(off) },
-                    dsp_va: (rva + off as u64) as u32,
+                    ptr: unsafe { slab.ptr.add(off) },
+                    dsp_va: (slab.dsp_va + off as u64) as u32,
                 });
             }
-            total_bytes += slab_bytes;
-            slabs.push(Qwen4RpcSlab {
-                ptr,
-                size: slab_bytes,
-                dsp_va: rva,
-            });
-            true
-        };
-
-        if clamped.budget_bytes < desired {
-            let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
-                clamped.budget_bytes as usize,
-                slot_stride,
-                total_model_experts,
-            );
-            let mut full_allocated = 0usize;
-            for _ in 0..full_slabs {
-                if !try_alloc_slab(per_slab * slot_stride, per_slab) {
-                    break;
-                }
-                full_allocated += 1;
-            }
-            if full_allocated == full_slabs && rem_slots > 0 {
-                let _ = try_alloc_slab(rem_slots * slot_stride, rem_slots);
-            }
-        } else {
-            let mut full_allocated = 0usize;
-            for _ in 0..slab_plan.max_slabs {
-                if !try_alloc_slab(slab_plan.slab_bytes, slab_plan.slots_per_slab) {
-                    break;
-                }
-                full_allocated += 1;
-            }
-            if full_allocated == slab_plan.max_slabs && slab_plan.remainder_slots > 0 {
-                let _ = try_alloc_slab(slab_plan.remainder_bytes, slab_plan.remainder_slots);
-            }
-        }
-
-        // Graceful fallback slab if device RAM or 32-bit DSP VA is tight (strictly <= slab budget)
-        if storage.len() < 16 {
-            for s in slabs.drain(..) {
-                if s.dsp_va != 0 {
-                    rpc.unmap_static(s.dsp_va, s.size);
-                }
-                rpc.free_rpcmem(s.ptr);
-            }
-            storage.clear();
-            total_bytes = 0;
-
-            let fb_slots = slab_plan.fallback_slots;
-            let fb_bytes = slab_plan.fallback_bytes;
-            let ptr = rpc.alloc_rpcmem(fb_bytes)?;
-            unsafe { std::ptr::write_bytes(ptr, 0, fb_bytes) };
-            let fd = match rpc.to_fd(ptr) {
-                Ok(fd) => fd,
-                Err(e) => {
-                    rpc.free_rpcmem(ptr);
-                    return Err(e);
-                }
-            };
-            let mut sync_args = [RemoteArg {
-                buf: RemoteBuf {
-                    pv: ptr.cast(),
-                    n_len: fb_bytes,
-                },
-            }];
-            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-            let rva = match rpc.map_static(fd, ptr as u64, fb_bytes) {
-                Ok(rva) => rva,
-                Err(e) => {
-                    rpc.free_rpcmem(ptr);
-                    return Err(e);
-                }
-            };
-            if rva == 0 || rva + (fb_bytes as u64) > u32::MAX as u64 {
-                if rva != 0 {
-                    rpc.unmap_static(rva, fb_bytes);
-                }
-                rpc.free_rpcmem(ptr);
-                return Err("failed to statically map fallback Hexagon Q2_K expert cache".into());
-            }
-            let slab_idx = slabs.len();
-            for i in 0..fb_slots {
-                let off = i * slot_stride;
-                storage.push(ExpertSlotStorage {
-                    slab_idx,
-                    offset: off,
-                    ptr: unsafe { ptr.add(off) },
-                    dsp_va: (rva + off as u64) as u32,
-                });
-            }
-            total_bytes += fb_bytes;
-            slabs.push(Qwen4RpcSlab {
-                ptr,
-                size: fb_bytes,
-                dsp_va: rva,
-            });
+            total_bytes = total_bytes.saturating_add(slab.size);
+            slabs.push(slab);
         }
 
         let cap = storage.len();
@@ -5598,6 +5726,30 @@ impl Qwen4MoeHexagonSession {
             (std::ptr::null_mut(), 0, 0)
         };
 
+        let profile = profile_enabled();
+
+        // Map the StepLink mailbox BEFORE expert cache slabs so it is permanently placed in
+        // 32-bit DSP VA before the cache takes slabs (`open_step_link` pauses Method 27 before
+        // returning, so it does not overlap with expert cache Method 6 syncs).
+        let (step_link, step_link_mem) = match open_step_link(&model) {
+            Ok((link, mem)) => (Some(link), Some(mem)),
+            Err(e) => {
+                if profile {
+                    eprintln!("[Qwen4-HVX] one call per step: {e}");
+                }
+                (None, None)
+            }
+        };
+
+        // Reserve 32-bit CDSP VA headroom BEFORE expert cache slabs so dynamic FastRPC mappings
+        // (Method 3 single-token logits, Method 16 prefill, and Method 10 speculative verify
+        // `verify_logits_batch` + `verify_mixed_b`) cannot fail with 0x00000002 when a smaller
+        // trunk lets the cache fit an extra slab.
+        let spec_va_needed = speculative_wanted
+            && model.can_batch_method16
+            && (model.restore_entries.is_empty() || snap_dsp_va != 0);
+        let va_reserve_bytes = compute_dsp_dynamic_va_reserve(cfg, spec_va_needed);
+
         let expert_cache = match HexagonExpertCache::new_with_plan(
             Arc::clone(&model.rpc),
             model.dsp_handle,
@@ -5606,9 +5758,15 @@ impl Qwen4MoeHexagonSession {
             &model.expert_names,
             slot_stride,
             budget,
+            va_reserve_bytes,
         ) {
             Ok(c) => c,
             Err(e) => {
+                drop(step_link);
+                if let Some((ptr, dsp_va)) = step_link_mem {
+                    model.rpc.unmap_static(dsp_va, size_of::<StepLinkMem>());
+                    model.rpc.free_rpcmem(ptr);
+                }
                 if !snap_ptr.is_null() {
                     if snap_dsp_va != 0 {
                         model.rpc.unmap_static(snap_dsp_va, snap_size);
@@ -5643,18 +5801,8 @@ impl Qwen4MoeHexagonSession {
         } else {
             Vec::new()
         };
-        let profile = profile_enabled();
         let logits_hash_enabled = logits_hash_env_enabled();
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
-        let (step_link, step_link_mem) = match open_step_link(&model) {
-            Ok((link, mem)) => (Some(link), Some(mem)),
-            Err(e) => {
-                if profile {
-                    eprintln!("[Qwen4-HVX] one call per step: {e}");
-                }
-                (None, None)
-            }
-        };
 
         Ok(Self {
             max_ctx: effective_ctx,
@@ -9975,5 +10123,268 @@ mod tests {
         drop(eng);
         unsafe { dealloc(slab_ptr, slab_layout) };
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn dsp_va_reserve_prevents_smaller_trunk_method10_exhaustion_and_minimizes_nonspec_loss() {
+        /// Contiguous-free-list simulator of Qualcomm's 32-bit CDSP SMMU VA window.
+        /// Mirrors real `remote_mem_map` / `remote_mem_unmap`: allocations require a single
+        /// contiguous free VA range; unmapping coalesces adjacent free spans.
+        struct FakeDspVaWindow {
+            free: Vec<(u64, u64)>, // sorted, non-overlapping [start, end)
+            live_regions: usize,
+        }
+
+        impl FakeDspVaWindow {
+            fn new(total_bytes: u64) -> Self {
+                Self {
+                    free: vec![(0x1000_0000, 0x1000_0000 + total_bytes)],
+                    live_regions: 0,
+                }
+            }
+
+            fn alloc_contiguous(&mut self, bytes: u64) -> Result<(u64, u64), String> {
+                let len = align_up(bytes, 4096);
+                for i in 0..self.free.len() {
+                    let (s, e) = self.free[i];
+                    if e - s >= len {
+                        let addr = s;
+                        if e - s == len {
+                            self.free.remove(i);
+                        } else {
+                            self.free[i].0 = s + len;
+                        }
+                        self.live_regions += 1;
+                        return Ok((addr, len));
+                    }
+                }
+                Err(format!(
+                    "simulated CDSP VA exhausted (want {len} B, max contiguous free {} B)",
+                    self.max_contiguous_free()
+                ))
+            }
+
+            fn free_region(&mut self, span: (u64, u64)) {
+                let (s, len) = span;
+                let e = s + len;
+                self.live_regions -= 1;
+                self.free.push((s, e));
+                self.free.sort_unstable_by_key(|r| r.0);
+                let mut merged: Vec<(u64, u64)> = Vec::with_capacity(self.free.len());
+                for r in self.free.drain(..) {
+                    if let Some(last) = merged.last_mut()
+                        && last.1 == r.0
+                    {
+                        last.1 = r.1;
+                        continue;
+                    }
+                    merged.push(r);
+                }
+                self.free = merged;
+            }
+
+            fn max_contiguous_free(&self) -> u64 {
+                self.free.iter().map(|&(s, e)| e - s).max().unwrap_or(0)
+            }
+
+            fn total_free(&self) -> u64 {
+                self.free.iter().map(|&(s, e)| e - s).sum()
+            }
+        }
+
+        impl DspSlabMapper for FakeDspVaWindow {
+            type Handle = (u64, u64);
+
+            fn map_region(
+                &mut self,
+                bytes: usize,
+                _sync_for_cache: bool,
+            ) -> Result<Self::Handle, String> {
+                self.alloc_contiguous(bytes as u64)
+            }
+
+            fn unmap_region(&mut self, handle: Self::Handle) {
+                self.free_region(handle);
+            }
+        }
+
+        const MIB: u64 = 1024 * 1024;
+        let cfg = sample_qwen4_35b_cfg();
+        let slot_stride = align_up((ExpertDType::Q3G32.record_bytes(cfg.hidden_size, cfg.moe_intermediate_size) + 128) as u64, 4096) as usize;
+        assert_eq!(slot_stride, 1_380_352);
+        let slots_per_slab = EXPERT_CACHE_SLAB_BYTES / slot_stride; // 194 slots (~255.3 MiB)
+        let slab_bytes = (slots_per_slab * slot_stride) as u64;
+        let target_slots = 11 * slots_per_slab; // pinned RAM budget allows ~2.8 GiB (> VA window)
+        let fallback_slots = 32usize;
+
+        let spec_reserve = compute_dsp_dynamic_va_reserve_with(&cfg, true, None);
+        let nonspec_reserve = compute_dsp_dynamic_va_reserve_with(&cfg, false, None);
+        assert_eq!(spec_reserve, 64 * MIB as usize);
+        assert_eq!(nonspec_reserve, 16 * MIB as usize);
+        assert!(nonspec_reserve < spec_reserve);
+        assert_eq!(
+            compute_dsp_dynamic_va_reserve_with(&cfg, true, Some(96)),
+            96 * MIB as usize
+        );
+
+        // Method 10 dynamic buffers: verify_logits_batch (4 * 248320 * 4 = 3.79 MiB) + verify_mixed_b (32 KiB)
+        let method10_logits_bytes = (MAX_VERIFY_BATCH * cfg.vocab_size * 4) as u64;
+        let method10_mixed_bytes = (MAX_VERIFY_BATCH * cfg.hidden_size * 4) as u64;
+        let step_link_bytes = align_up(size_of::<StepLinkMem>() as u64, 4096);
+        let state_bytes = 100 * MIB;
+        let snap_bytes = 180 * MIB;
+
+        // Realistic S24 Ultra 32-bit CDSP SMMU VA window tuned to the exact failure edge:
+        // - Baseline trunk (1286 MiB) + state + snap + step_link leaves ~2150 MiB -> fits 8 slabs (~2042 MiB), >100 MiB left.
+        // - Stage 1/3 smaller trunk (1136 MiB, 150 MiB smaller) + state + snap + step_link leaves 9*slab + 2 MiB
+        //   -> greedy (0 reserve) fits a 9th 255.3 MiB slab, leaving ONLY 2 MiB (< 3.79 MiB Method 10 logits)!
+        let smaller_trunk_bytes = 1136 * MIB;
+        let baseline_trunk_bytes = 1286 * MIB;
+        let va_window = smaller_trunk_bytes + state_bytes + snap_bytes + step_link_bytes + 9 * slab_bytes + 2 * MIB;
+
+        // 1. Reproduce the S24 Ultra bug when va_reserve == 0 on the smaller Stage 1/3 trunk:
+        {
+            let mut va = FakeDspVaWindow::new(va_window);
+            let _trunk = va.alloc_contiguous(smaller_trunk_bytes).unwrap();
+            let _state = va.alloc_contiguous(state_bytes).unwrap();
+            let _snap = va.alloc_contiguous(snap_bytes).unwrap();
+            let _link = va.alloc_contiguous(step_link_bytes).unwrap();
+            let slabs = allocate_slabs_with_va_reserve(
+                &mut va,
+                target_slots,
+                slots_per_slab,
+                slot_stride,
+                fallback_slots,
+                0,
+            )
+            .unwrap();
+            let slots: usize = slabs.iter().map(|&(_, n)| n).sum();
+            assert_eq!(slots, 9 * slots_per_slab, "greedy 0-reserve eats the 9th slab");
+            assert!(
+                va.max_contiguous_free() < method10_logits_bytes,
+                "expected < Method 10 logits free without reserve, got {}",
+                va.max_contiguous_free()
+            );
+            assert!(
+                va.alloc_contiguous(method10_logits_bytes).is_err(),
+                "Method 10 verify_logits_batch must fail without VA reserve"
+            );
+        }
+
+        // 2. With our fix (spec_reserve = 64 MiB), the smaller Stage 1/3 trunk leaves >= 64 MiB
+        //    contiguous VA free AND reclaims partial slab VA via step-down!
+        let spec_slots_smaller_trunk = {
+            let mut va = FakeDspVaWindow::new(va_window);
+            let _trunk = va.alloc_contiguous(smaller_trunk_bytes).unwrap();
+            let _state = va.alloc_contiguous(state_bytes).unwrap();
+            let _snap = va.alloc_contiguous(snap_bytes).unwrap();
+            let _link = va.alloc_contiguous(step_link_bytes).unwrap();
+            let slabs = allocate_slabs_with_va_reserve(
+                &mut va,
+                target_slots,
+                slots_per_slab,
+                slot_stride,
+                fallback_slots,
+                spec_reserve,
+            )
+            .unwrap();
+            let slots: usize = slabs.iter().map(|&(_, n)| n).sum();
+            assert!(
+                va.max_contiguous_free() >= spec_reserve as u64,
+                "must leave >= {} B contiguous VA free, got {} B",
+                spec_reserve,
+                va.max_contiguous_free()
+            );
+            // Step-down should reclaim most of the 9th slab (> 8.5 slabs instead of dropping to 8.0)!
+            assert!(
+                slots > 8 * slots_per_slab + slots_per_slab / 2,
+                "step-down should reclaim > half a slab above reserve; got {slots} vs 8 slabs = {}",
+                8 * slots_per_slab
+            );
+            // Simulated Method 10 dynamic mapping (verify_logits_batch + verify_mixed_b) succeeds!
+            let m10_logits = va.alloc_contiguous(method10_logits_bytes).unwrap();
+            let m10_mixed = va.alloc_contiguous(method10_mixed_bytes).unwrap();
+            va.free_region(m10_mixed);
+            va.free_region(m10_logits);
+            slots
+        };
+
+        // 3. Baseline larger trunk ALSO leaves >= 64 MiB free cleanly!
+        {
+            let mut va = FakeDspVaWindow::new(va_window);
+            let _trunk = va.alloc_contiguous(baseline_trunk_bytes).unwrap();
+            let _state = va.alloc_contiguous(state_bytes).unwrap();
+            let _snap = va.alloc_contiguous(snap_bytes).unwrap();
+            let _link = va.alloc_contiguous(step_link_bytes).unwrap();
+            let slabs = allocate_slabs_with_va_reserve(
+                &mut va,
+                target_slots,
+                slots_per_slab,
+                slot_stride,
+                fallback_slots,
+                spec_reserve,
+            )
+            .unwrap();
+            assert!(!slabs.is_empty());
+            assert!(va.max_contiguous_free() >= spec_reserve as u64);
+        }
+
+        // 4. Decode WITHOUT speculation (AEGON_SPECULATIVE=0, no snap_ptr): uses only 16 MiB
+        //    non-spec reserve, losing at most ~12 slots (vs 64 MiB spec reserve) while keeping
+        //    >= 16 MiB contiguous VA free for Method 3 single-token logits + Method 16 prefill!
+        {
+            // Compare with the EXACT same pre-cache remaining VA to verify non-spec loses less cache
+            // purely from the smaller reserve (16 MiB vs 64 MiB), AND also without snap_ptr.
+            let mut va_same = FakeDspVaWindow::new(va_window);
+            let _trunk = va_same.alloc_contiguous(smaller_trunk_bytes).unwrap();
+            let _state = va_same.alloc_contiguous(state_bytes).unwrap();
+            let _snap = va_same.alloc_contiguous(snap_bytes).unwrap();
+            let _link = va_same.alloc_contiguous(step_link_bytes).unwrap();
+            let slabs_nonspec = allocate_slabs_with_va_reserve(
+                &mut va_same,
+                target_slots,
+                slots_per_slab,
+                slot_stride,
+                fallback_slots,
+                nonspec_reserve,
+            )
+            .unwrap();
+            let nonspec_slots: usize = slabs_nonspec.iter().map(|&(_, n)| n).sum();
+            assert!(
+                nonspec_slots > spec_slots_smaller_trunk,
+                "non-speculative mode ({nonspec_slots} slots) must retain more cache than speculative ({spec_slots_smaller_trunk} slots)"
+            );
+            assert!(
+                va_same.max_contiguous_free() >= nonspec_reserve as u64,
+                "non-spec must still keep >= 16 MiB free, got {}",
+                va_same.max_contiguous_free()
+            );
+            // Total cache loss vs greedy 9-slab upper bound is bounded by reserve + MIN_STEP_SLOTS.
+            let max_allowed_loss_slots = (nonspec_reserve / slot_stride) + 16;
+            assert!(
+                9 * slots_per_slab - nonspec_slots <= max_allowed_loss_slots,
+                "non-spec lost too many slots: {} > {max_allowed_loss_slots}",
+                9 * slots_per_slab - nonspec_slots
+            );
+        }
+
+        // 5. Tight VA fallback still preserves the full reserve!
+        {
+            let tight_window = (fallback_slots * slot_stride) as u64 + spec_reserve as u64 + 4 * MIB;
+            let mut va = FakeDspVaWindow::new(tight_window);
+            let slabs = allocate_slabs_with_va_reserve(
+                &mut va,
+                target_slots,
+                slots_per_slab,
+                slot_stride,
+                fallback_slots,
+                spec_reserve,
+            )
+            .unwrap();
+            let slots: usize = slabs.iter().map(|&(_, n)| n).sum();
+            assert!(slots >= fallback_slots);
+            assert!(va.total_free() >= spec_reserve as u64);
+            assert!(va.max_contiguous_free() >= spec_reserve as u64);
+        }
     }
 }
