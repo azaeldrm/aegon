@@ -67,6 +67,7 @@ use aegon_vulkan::{
     Gemma4VulkanSession, MtpHeadFormat, Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter,
     Qwen35VulkanModel, Qwen35VulkanSession, Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
 };
+use aegon_vulkan::vk::with_vk_cache_path;
 
 thread_local! {
     static LAST_ERR: RefCell<CString> = RefCell::new(CString::new("").unwrap());
@@ -146,6 +147,26 @@ impl From<AegonPackProfile> for PackProfile {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AegonSpeculativeMode {
+    Default = 0,
+    On = 1,
+    Off = 2,
+}
+
+impl TryFrom<u32> for AegonSpeculativeMode {
+    type Error = ();
+    fn try_from(v: u32) -> Result<Self, ()> {
+        match v {
+            0 => Ok(AegonSpeculativeMode::Default),
+            1 => Ok(AegonSpeculativeMode::On),
+            2 => Ok(AegonSpeculativeMode::Off),
+            _ => Err(()),
+        }
+    }
+}
+
 pub type AegonPackProgressCb =
     Option<unsafe extern "C" fn(f32, *const c_char, *mut c_void) -> c_int>;
 
@@ -154,6 +175,9 @@ pub struct AegonEngineOpts {
     pub backend: AegonBackend,
     pub num_threads: u32,
     pub dsp_lib_dir: *const c_char,
+    pub vk_cache_path: *const c_char,
+    pub max_context_len: u32,
+    pub speculative_mode: u32,
 }
 
 /// ABI-identical mirror of `AegonEngineOpts` with `backend` as a raw `c_int` so
@@ -164,6 +188,9 @@ struct RawAegonEngineOpts {
     backend: c_int,
     num_threads: u32,
     dsp_lib_dir: *const c_char,
+    vk_cache_path: *const c_char,
+    max_context_len: u32,
+    speculative_mode: u32,
 }
 
 const _: () = {
@@ -171,6 +198,8 @@ const _: () = {
     assert!(std::mem::align_of::<AegonBackend>() == std::mem::align_of::<c_int>());
     assert!(std::mem::size_of::<AegonPackProfile>() == std::mem::size_of::<c_int>());
     assert!(std::mem::align_of::<AegonPackProfile>() == std::mem::align_of::<c_int>());
+    assert!(std::mem::size_of::<AegonSpeculativeMode>() == std::mem::size_of::<c_int>());
+    assert!(std::mem::align_of::<AegonSpeculativeMode>() == std::mem::align_of::<c_int>());
     assert!(std::mem::size_of::<RawAegonEngineOpts>() == std::mem::size_of::<AegonEngineOpts>());
     assert!(std::mem::align_of::<RawAegonEngineOpts>() == std::mem::align_of::<AegonEngineOpts>());
     assert!(
@@ -184,6 +213,18 @@ const _: () = {
     assert!(
         std::mem::offset_of!(RawAegonEngineOpts, dsp_lib_dir)
             == std::mem::offset_of!(AegonEngineOpts, dsp_lib_dir)
+    );
+    assert!(
+        std::mem::offset_of!(RawAegonEngineOpts, vk_cache_path)
+            == std::mem::offset_of!(AegonEngineOpts, vk_cache_path)
+    );
+    assert!(
+        std::mem::offset_of!(RawAegonEngineOpts, max_context_len)
+            == std::mem::offset_of!(AegonEngineOpts, max_context_len)
+    );
+    assert!(
+        std::mem::offset_of!(RawAegonEngineOpts, speculative_mode)
+            == std::mem::offset_of!(AegonEngineOpts, speculative_mode)
     );
 };
 
@@ -222,6 +263,7 @@ pub struct AegonSessionOpts {
     pub top_p: f32,
     pub top_k: u32,
     pub seed: u64,
+    pub speculative_mode: u32,
 }
 
 #[repr(C)]
@@ -256,6 +298,9 @@ pub struct AegonEngine {
     backend: AegonBackend,
     num_threads: usize,
     dsp_lib_dir: String,
+    vk_cache_path: Option<PathBuf>,
+    max_context_len: usize,
+    speculative_enabled: bool,
 }
 
 impl HybridBackendSession for Gemma4VulkanSession {
@@ -732,6 +777,7 @@ pub struct AegonModel {
     vision: Option<Arc<VisionRuntime>>,
     num_threads: usize,
     active_backend: AegonBackend,
+    speculative_enabled: bool,
 }
 
 enum MtpSessionDrafter {
@@ -1594,6 +1640,47 @@ pub unsafe extern "C" fn aegon_last_error() -> *const c_char {
     .unwrap_or(c"".as_ptr())
 }
 
+fn resolve_engine_vk_cache_path(opt_path: Option<String>) -> Option<PathBuf> {
+    if let Some(p) = opt_path {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    std::env::var("AEGON_VK_CACHE_PATH")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_engine_max_ctx(opt_max_ctx: u32) -> usize {
+    if opt_max_ctx > 0 {
+        return (opt_max_ctx as usize).max(256);
+    }
+    std::env::var("AEGON_MAX_CTX")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n >= 256)
+        .unwrap_or(8192)
+}
+
+fn resolve_engine_speculative(mode: AegonSpeculativeMode) -> bool {
+    match mode {
+        AegonSpeculativeMode::On => true,
+        AegonSpeculativeMode::Off => false,
+        AegonSpeculativeMode::Default => std::env::var("AEGON_SPECULATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true),
+    }
+}
+
+fn resolve_session_speculative(mode: AegonSpeculativeMode, engine_speculative: bool) -> bool {
+    match mode {
+        AegonSpeculativeMode::Default => engine_speculative,
+        AegonSpeculativeMode::On => true,
+        AegonSpeculativeMode::Off => false,
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_engine_create(
     opts: *const AegonEngineOpts,
@@ -1604,8 +1691,15 @@ pub unsafe extern "C" fn aegon_engine_create(
             set_last_error("out_engine is NULL");
             return AegonStatus::ErrInvalidArg;
         }
-        let (backend, num_threads, dsp_dir) = if opts.is_null() {
-            (AegonBackend::Auto, 0usize, String::new())
+        let (backend, num_threads, dsp_dir, vk_cache_opt, max_ctx_opt, spec_mode) = if opts.is_null() {
+            (
+                AegonBackend::Auto,
+                0usize,
+                String::new(),
+                None,
+                0u32,
+                AegonSpeculativeMode::Default,
+            )
         } else {
             // Read via RawAegonEngineOpts so an invalid C enum value is validated cleanly without UB.
             let raw = unsafe { &*opts.cast::<RawAegonEngineOpts>() };
@@ -1616,6 +1710,16 @@ pub unsafe extern "C" fn aegon_engine_create(
                     return AegonStatus::ErrInvalidArg;
                 }
             };
+            let spec_mode = match AegonSpeculativeMode::try_from(raw.speculative_mode) {
+                Ok(m) => m,
+                Err(()) => {
+                    set_last_error(format!(
+                        "invalid speculative_mode value: {}",
+                        raw.speculative_mode
+                    ));
+                    return AegonStatus::ErrInvalidArg;
+                }
+            };
             let dir = if raw.dsp_lib_dir.is_null() {
                 String::new()
             } else {
@@ -1623,12 +1727,31 @@ pub unsafe extern "C" fn aegon_engine_create(
                     .to_string_lossy()
                     .into_owned()
             };
-            (backend, raw.num_threads as usize, dir)
+            let vk_cache = if raw.vk_cache_path.is_null() {
+                None
+            } else {
+                Some(
+                    unsafe { CStr::from_ptr(raw.vk_cache_path) }
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
+            (
+                backend,
+                raw.num_threads as usize,
+                dir,
+                vk_cache,
+                raw.max_context_len,
+                spec_mode,
+            )
         };
         let eng = Box::new(AegonEngine {
             backend,
             num_threads,
             dsp_lib_dir: dsp_dir,
+            vk_cache_path: resolve_engine_vk_cache_path(vk_cache_opt),
+            max_context_len: resolve_engine_max_ctx(max_ctx_opt),
+            speculative_enabled: resolve_engine_speculative(spec_mode),
         });
         unsafe { *out_engine = Box::into_raw(eng) };
         AegonStatus::Ok
@@ -1683,19 +1806,17 @@ unsafe fn aegon_model_load_inner(
     };
     let arch = weights.arch();
     const HEXAGON_MAX_CTX: usize = 2048;
-    let vk_max_ctx = std::env::var("AEGON_MAX_CTX")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n >= 256)
-        .unwrap_or(8192);
-    let hybrid_max_ctx = vk_max_ctx.min(HEXAGON_MAX_CTX);
+    let vk_max_ctx = eng.max_context_len;
+    let hex_max_ctx = vk_max_ctx.min(HEXAGON_MAX_CTX);
+    let hybrid_max_ctx = hex_max_ctx;
+    let vk_cache = eng.vk_cache_path.as_deref();
     let (inner, active_backend) = match arch {
         ModelArch::Gemma4 => match eng.backend {
-            AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
+            AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
                 Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Vulkan => match Gemma4VulkanModel::load(weights, vk_max_ctx) {
+            AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights, vk_max_ctx)) {
                 Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
@@ -1727,14 +1848,19 @@ unsafe fn aegon_model_load_inner(
                             Ok(m) => Arc::new(m),
                             Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
                         };
-                        let vm = match Gemma4VulkanModel::load(weights, hybrid_max_ctx) {
+                        let vm = match with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights, hybrid_max_ctx)) {
                             Ok(m) => Arc::new(m),
                             Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
                         };
                         (ModelInner::Gemma4Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
                     }
                     HybridMode::Staged => {
-                        match Gemma4StagedHybridModel::load_gemma4(weights, eng.dsp_lib_dir.clone(), hybrid_max_ctx) {
+                        match Gemma4StagedHybridModel::load_gemma4_with_vk_cache(
+                            weights,
+                            eng.dsp_lib_dir.clone(),
+                            hybrid_max_ctx,
+                            eng.vk_cache_path.clone(),
+                        ) {
                             Ok(m) => (ModelInner::Gemma4StagedHybrid(Arc::new(m)), AegonBackend::Hybrid),
                             Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
                         }
@@ -1742,9 +1868,9 @@ unsafe fn aegon_model_load_inner(
                 }
             }
             AegonBackend::Auto => {
-                if let Ok(m) = Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
+                if let Ok(m) = Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_max_ctx) {
                     (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = Gemma4VulkanModel::load(weights.clone(), vk_max_ctx) {
+                } else if let Ok(m) = with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights.clone(), vk_max_ctx)) {
                     (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan)
                 } else {
                     match Gemma4CpuModel::load(weights) {
@@ -1759,11 +1885,11 @@ unsafe fn aegon_model_load_inner(
             },
         },
         ModelArch::Qwen35 | ModelArch::GqaDense => match eng.backend {
-            AegonBackend::Hexagon => match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
+            AegonBackend::Hexagon => match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
                 Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Vulkan => match Qwen35VulkanModel::load(weights, vk_max_ctx) {
+            AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights, vk_max_ctx)) {
                 Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
@@ -1803,14 +1929,19 @@ unsafe fn aegon_model_load_inner(
                             Ok(m) => Arc::new(m),
                             Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
                         };
-                        let vm = match Qwen35VulkanModel::load(weights, hybrid_max_ctx) {
+                        let vm = match with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights, hybrid_max_ctx)) {
                             Ok(m) => Arc::new(m),
                             Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
                         };
                         (ModelInner::Qwen35Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
                     }
                     HybridMode::Staged => {
-                        match Qwen35StagedHybridModel::load_qwen35(weights, eng.dsp_lib_dir.clone(), hybrid_max_ctx) {
+                        match Qwen35StagedHybridModel::load_qwen35_with_vk_cache(
+                            weights,
+                            eng.dsp_lib_dir.clone(),
+                            hybrid_max_ctx,
+                            eng.vk_cache_path.clone(),
+                        ) {
                             Ok(m) => (ModelInner::Qwen35StagedHybrid(Arc::new(m)), AegonBackend::Hybrid),
                             Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
                         }
@@ -1818,9 +1949,9 @@ unsafe fn aegon_model_load_inner(
                 }
             }
             AegonBackend::Auto => {
-                if let Ok(m) = Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
+                if let Ok(m) = Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_max_ctx) {
                     (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = Qwen35VulkanModel::load(weights.clone(), vk_max_ctx) {
+                } else if let Ok(m) = with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights.clone(), vk_max_ctx)) {
                     (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan)
                 } else {
                     match Qwen35CpuModel::load(weights) {
@@ -1835,11 +1966,11 @@ unsafe fn aegon_model_load_inner(
             },
         },
         ModelArch::Qwen4Moe => match eng.backend {
-            AegonBackend::Hexagon => match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
+            AegonBackend::Hexagon => match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
                 Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
-            AegonBackend::Vulkan => match Qwen4MoeVulkanModel::load(weights, vk_max_ctx) {
+            AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Qwen4MoeVulkanModel::load(weights, vk_max_ctx)) {
                 Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
@@ -1865,15 +1996,20 @@ unsafe fn aegon_model_load_inner(
                     set_last_error(e);
                     return AegonStatus::ErrBackend;
                 }
-                match Qwen4MoeHybridModel::load_qwen4_moe(weights, eng.dsp_lib_dir.clone(), hybrid_max_ctx) {
+                match Qwen4MoeHybridModel::load_qwen4_moe_with_vk_cache(
+                    weights,
+                    eng.dsp_lib_dir.clone(),
+                    hybrid_max_ctx,
+                    eng.vk_cache_path.clone(),
+                ) {
                     Ok(m) => (ModelInner::Qwen4MoeHybrid(Arc::new(m)), AegonBackend::Hybrid),
                     Err(e) => { set_last_error(format!("hybrid moe model load failed: {e}")); return AegonStatus::ErrBackend; }
                 }
             }
             AegonBackend::Auto => {
-                if let Ok(m) = Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
+                if let Ok(m) = Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_max_ctx) {
                     (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = Qwen4MoeVulkanModel::load(weights.clone(), vk_max_ctx) {
+                } else if let Ok(m) = with_vk_cache_path(vk_cache, || Qwen4MoeVulkanModel::load(weights.clone(), vk_max_ctx)) {
                     (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan)
                 } else {
                     match Qwen4MoeCpuModel::load(weights) {
@@ -1890,7 +2026,14 @@ unsafe fn aegon_model_load_inner(
     };
 
     let vision = if inner.supports_vision() {
-        vision_weights.map(|w| Arc::new(VisionRuntime::new(w, inner.vision_device(), eng.num_threads)))
+        vision_weights.map(|w| {
+            Arc::new(VisionRuntime::new(
+                w,
+                inner.vision_device(),
+                eng.num_threads,
+                eng.vk_cache_path.clone(),
+            ))
+        })
     } else {
         None
     };
@@ -1900,6 +2043,7 @@ unsafe fn aegon_model_load_inner(
         vision,
         num_threads: eng.num_threads,
         active_backend,
+        speculative_enabled: eng.speculative_enabled,
     });
     unsafe { *out_model = Box::into_raw(model) };
     AegonStatus::Ok
@@ -1935,18 +2079,37 @@ unsafe fn aegon_session_create_inner(
         return AegonStatus::ErrInvalidArg;
     }
     let m = unsafe { &*model };
-    let (max_ctx, temp, top_p, top_k, seed) = if opts.is_null() {
-        (2048usize, 0.0f32, 0.95f32, 64usize, 0u64)
+    let (max_ctx, temp, top_p, top_k, seed, spec_mode) = if opts.is_null() {
+        (
+            2048usize,
+            0.0f32,
+            0.95f32,
+            64usize,
+            0u64,
+            AegonSpeculativeMode::Default,
+        )
     } else {
         let o = unsafe { &*opts };
+        let spec_mode = match AegonSpeculativeMode::try_from(o.speculative_mode) {
+            Ok(m) => m,
+            Err(()) => {
+                set_last_error(format!(
+                    "invalid speculative_mode value: {}",
+                    o.speculative_mode
+                ));
+                return AegonStatus::ErrInvalidArg;
+            }
+        };
         (
             if o.max_context_len == 0 { 2048 } else { o.max_context_len as usize },
             o.temperature,
             o.top_p,
             o.top_k as usize,
             o.seed,
+            spec_mode,
         )
     };
+    let speculative_enabled = resolve_session_speculative(spec_mode, m.speculative_enabled);
 
     let (inner, vtcm_bytes) = match &m.inner {
         ModelInner::Gemma4Cpu(cm) => (
@@ -2071,7 +2234,12 @@ unsafe fn aegon_session_create_inner(
         ),
         ModelInner::Qwen4MoeHexagon(qm) => {
             let vtcm = qm.vtcm_bytes;
-            match Qwen4MoeHexagonSession::new(Arc::clone(qm), max_ctx, m.num_threads) {
+            match Qwen4MoeHexagonSession::new_with_speculative(
+                Arc::clone(qm),
+                max_ctx,
+                m.num_threads,
+                speculative_enabled,
+            ) {
                 Ok(qs) => (SessionInner::Qwen4MoeHexagon(qs), vtcm),
                 Err(e) => {
                     set_last_error(e);
@@ -2079,17 +2247,24 @@ unsafe fn aegon_session_create_inner(
                 }
             }
         }
-        ModelInner::Qwen4MoeVulkan(qm) => match Qwen4MoeVulkanSession::new(Arc::clone(qm), max_ctx, m.num_threads) {
+        ModelInner::Qwen4MoeVulkan(qm) => match Qwen4MoeVulkanSession::new_with_speculative(
+            Arc::clone(qm),
+            max_ctx,
+            m.num_threads,
+            speculative_enabled,
+        ) {
             Ok(qs) => (SessionInner::Qwen4MoeVulkan(qs), 0u64),
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
         ModelInner::Qwen4MoeHybrid(hm) => {
             let effective_ctx = max_ctx.min(hm.max_ctx);
+            let mut staged_cfg = StagedHybridConfig::from_env();
+            staged_cfg.speculative = speculative_enabled;
             match Qwen4MoeHybridSession::new(
                 Arc::clone(hm),
                 effective_ctx,
                 m.num_threads,
-                StagedHybridConfig::from_env(),
+                staged_cfg,
             ) {
                 Ok(hs) => {
                     let vtcm = hs.vtcm_bytes();
@@ -2102,10 +2277,6 @@ unsafe fn aegon_session_create_inner(
             }
         }
     };
-
-    let speculative_enabled = std::env::var("AEGON_SPECULATIVE")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true);
 
     let spec_max_k = session_spec_max_k(&inner);
     let cap = spec_max_k + 1;
@@ -4651,18 +4822,73 @@ mod abi_tests {
     use super::*;
 
     #[test]
-    fn engine_create_accepts_hybrid_backend() {
+    fn opts_struct_c_abi_layout_64bit() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(std::mem::size_of::<AegonEngineOpts>(), 32);
+            assert_eq!(std::mem::align_of::<AegonEngineOpts>(), 8);
+            assert_eq!(std::mem::offset_of!(AegonEngineOpts, backend), 0);
+            assert_eq!(std::mem::offset_of!(AegonEngineOpts, num_threads), 4);
+            assert_eq!(std::mem::offset_of!(AegonEngineOpts, dsp_lib_dir), 8);
+            assert_eq!(std::mem::offset_of!(AegonEngineOpts, vk_cache_path), 16);
+            assert_eq!(std::mem::offset_of!(AegonEngineOpts, max_context_len), 24);
+            assert_eq!(std::mem::offset_of!(AegonEngineOpts, speculative_mode), 28);
+
+            assert_eq!(std::mem::size_of::<AegonSessionOpts>(), 32);
+            assert_eq!(std::mem::align_of::<AegonSessionOpts>(), 8);
+            assert_eq!(std::mem::offset_of!(AegonSessionOpts, max_context_len), 0);
+            assert_eq!(std::mem::offset_of!(AegonSessionOpts, temperature), 4);
+            assert_eq!(std::mem::offset_of!(AegonSessionOpts, top_p), 8);
+            assert_eq!(std::mem::offset_of!(AegonSessionOpts, top_k), 12);
+            assert_eq!(std::mem::offset_of!(AegonSessionOpts, seed), 16);
+            assert_eq!(std::mem::offset_of!(AegonSessionOpts, speculative_mode), 24);
+        }
+        assert_eq!(AegonSpeculativeMode::Default as u32, 0);
+        assert_eq!(AegonSpeculativeMode::On as u32, 1);
+        assert_eq!(AegonSpeculativeMode::Off as u32, 2);
+    }
+
+    #[test]
+    fn engine_create_accepts_hybrid_backend_and_explicit_options() {
+        let c_cache = CString::new("/tmp/aegon_explicit_vk_cache.bin").unwrap();
         let opts = AegonEngineOpts {
             backend: AegonBackend::Hybrid,
-            num_threads: 0,
+            num_threads: 4,
             dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: c_cache.as_ptr(),
+            max_context_len: 4096,
+            speculative_mode: AegonSpeculativeMode::Off as u32,
         };
         let mut engine: *mut AegonEngine = std::ptr::null_mut();
         let st = unsafe { aegon_engine_create(&opts, &mut engine) };
         assert_eq!(st, AegonStatus::Ok);
         assert!(!engine.is_null());
         assert_eq!(AegonBackend::Hybrid as i32, 4);
-        unsafe { aegon_engine_destroy(engine) };
+        unsafe {
+            assert_eq!(
+                (*engine).vk_cache_path.as_deref(),
+                Some(Path::new("/tmp/aegon_explicit_vk_cache.bin"))
+            );
+            assert_eq!((*engine).max_context_len, 4096);
+            assert!(!(*engine).speculative_enabled);
+            aegon_engine_destroy(engine);
+        }
+
+        // Invalid speculative_mode rejected cleanly.
+        for bad_spec in [3u32, 99, u32::MAX] {
+            let bad_opts = AegonEngineOpts {
+                backend: AegonBackend::Cpu,
+                num_threads: 1,
+                dsp_lib_dir: std::ptr::null(),
+                vk_cache_path: std::ptr::null(),
+                max_context_len: 0,
+                speculative_mode: bad_spec,
+            };
+            let mut eng: *mut AegonEngine = std::ptr::null_mut();
+            let st = unsafe { aegon_engine_create(&bad_opts, &mut eng) };
+            assert_eq!(st, AegonStatus::ErrInvalidArg, "bad_spec={bad_spec}");
+            assert!(eng.is_null());
+        }
     }
 }
 
@@ -5275,6 +5501,9 @@ mod tests {
             backend: AegonBackend::Cpu,
             num_threads: 2,
             dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: 0,
+            speculative_mode: AegonSpeculativeMode::Default as u32,
         };
         assert_eq!(unsafe { aegon_engine_create(&opts, &mut engine) }, AegonStatus::Ok);
 
@@ -5291,6 +5520,7 @@ mod tests {
             top_k: 1,
             top_p: 1.0,
             seed: 42,
+            speculative_mode: AegonSpeculativeMode::Default as u32,
         };
         let mut base_s: *mut AegonSession = std::ptr::null_mut();
         let mut spec_s: *mut AegonSession = std::ptr::null_mut();
@@ -5563,7 +5793,7 @@ mod tests {
 
         // Mirror aegon_model_load gating: vision must be None for staged hybrid.
         let vision_for_model = if model_inner.supports_vision() {
-            Some(Arc::new(VisionRuntime::new(vw.clone(), model_inner.vision_device(), 1)))
+            Some(Arc::new(VisionRuntime::new(vw.clone(), model_inner.vision_device(), 1, None)))
         } else {
             None
         };
@@ -5573,17 +5803,18 @@ mod tests {
             vision: vision_for_model,
             num_threads: 1,
             active_backend: AegonBackend::Hybrid,
+            speculative_enabled: true,
         };
         assert_eq!(unsafe { aegon_model_has_vision(&aegon_model) }, 0);
 
         // Even if a non-span session had a VisionRuntime attached, prefill must fail before encoding.
         let mut s_ptr: *mut AegonSession = std::ptr::null_mut();
-        let s_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1 };
+        let s_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1, speculative_mode: 0 };
         assert_eq!(
             unsafe { aegon_session_create(&aegon_model as *const AegonModel as *mut AegonModel, &s_opts, &mut s_ptr) },
             AegonStatus::Ok
         );
-        let rt = Arc::new(VisionRuntime::new(vw, VisionDevice::Cpu, 1));
+        let rt = Arc::new(VisionRuntime::new(vw, VisionDevice::Cpu, 1, None));
         unsafe { (*s_ptr).vision = Some(Arc::clone(&rt)) };
 
         let prompt = format!("t4{}t5", aegon_core::vision::IMAGE_MARKER);
@@ -5623,7 +5854,7 @@ mod tests {
         build_tiny_qwen35_vision_aegon(&path);
 
         let mut engine: *mut AegonEngine = std::ptr::null_mut();
-        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 1, dsp_lib_dir: std::ptr::null() };
+        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 1, dsp_lib_dir: std::ptr::null(), vk_cache_path: std::ptr::null(), max_context_len: 0, speculative_mode: 0 };
         assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
         let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
         let mut model: *mut AegonModel = std::ptr::null_mut();
@@ -5631,7 +5862,7 @@ mod tests {
         assert_eq!(unsafe { aegon_model_has_vision(model) }, 1);
 
         // Tiny max_context_len = 4 so the 8x8 image (4..=9 tokens + boundary tokens) fails run_prefill with ErrContextFull.
-        let small_opts = AegonSessionOpts { max_context_len: 4, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1 };
+        let small_opts = AegonSessionOpts { max_context_len: 4, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1, speculative_mode: 0 };
         let mut small_sess: *mut AegonSession = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_session_create(model, &small_opts, &mut small_sess) }, AegonStatus::Ok);
 
@@ -5666,7 +5897,7 @@ mod tests {
         );
 
         // Larger session succeeds and reuses the already-loaded encoder (load_ms == 0).
-        let ok_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1 };
+        let ok_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1, speculative_mode: 0 };
         let mut ok_sess: *mut AegonSession = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_session_create(model, &ok_opts, &mut ok_sess) }, AegonStatus::Ok);
         let st2 = unsafe {
@@ -5927,13 +6158,13 @@ mod tests {
     fn dspark_paused_for_session_allows_turn2_prefill_and_decode() {
         let fx = SyntheticQwen35DraftFixture::build("c4_01_pause");
         let mut engine: *mut AegonEngine = std::ptr::null_mut();
-        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 2, dsp_lib_dir: std::ptr::null() };
+        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 2, dsp_lib_dir: std::ptr::null(), vk_cache_path: std::ptr::null(), max_context_len: 0, speculative_mode: 0 };
         assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
         let c_target = CString::new(fx.target_path.to_string_lossy().as_ref()).unwrap();
         let mut model: *mut AegonModel = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_model_load(engine, c_target.as_ptr(), &mut model) }, AegonStatus::Ok);
 
-        let s_opts = AegonSessionOpts { max_context_len: 128, temperature: 0.0, top_k: 1, top_p: 1.0, seed: 42 };
+        let s_opts = AegonSessionOpts { max_context_len: 128, temperature: 0.0, top_k: 1, top_p: 1.0, seed: 42, speculative_mode: 0 };
         let mut base_s: *mut AegonSession = std::ptr::null_mut();
         let mut spec_s: *mut AegonSession = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut base_s) }, AegonStatus::Ok);
@@ -6022,13 +6253,13 @@ mod tests {
     fn draft_model_detach_error_isolation_and_dspark_to_qwen35_switch() {
         let fx = SyntheticQwen35DraftFixture::build("c4_05_switch");
         let mut engine: *mut AegonEngine = std::ptr::null_mut();
-        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 2, dsp_lib_dir: std::ptr::null() };
+        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 2, dsp_lib_dir: std::ptr::null(), vk_cache_path: std::ptr::null(), max_context_len: 0, speculative_mode: 0 };
         assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
         let c_target = CString::new(fx.target_path.to_string_lossy().as_ref()).unwrap();
         let mut model: *mut AegonModel = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_model_load(engine, c_target.as_ptr(), &mut model) }, AegonStatus::Ok);
 
-        let s_opts = AegonSessionOpts { max_context_len: 128, temperature: 0.0, top_k: 1, top_p: 1.0, seed: 42 };
+        let s_opts = AegonSessionOpts { max_context_len: 128, temperature: 0.0, top_k: 1, top_p: 1.0, seed: 42, speculative_mode: 0 };
         let mut base_s: *mut AegonSession = std::ptr::null_mut();
         let mut spec_s: *mut AegonSession = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut base_s) }, AegonStatus::Ok);
@@ -6145,6 +6376,9 @@ mod tests {
                 backend: bad_backend,
                 num_threads: 1,
                 dsp_lib_dir: std::ptr::null(),
+                vk_cache_path: std::ptr::null(),
+                max_context_len: 0,
+                speculative_mode: 0,
             };
             let mut engine: *mut AegonEngine = std::ptr::null_mut();
             let st = unsafe {
@@ -6190,12 +6424,12 @@ mod tests {
         let path = tmp_file("ffi_hardening_model.aegon");
         build_tiny_qwen35_vision_aegon(&path);
         let mut engine: *mut AegonEngine = std::ptr::null_mut();
-        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 1, dsp_lib_dir: std::ptr::null() };
+        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 1, dsp_lib_dir: std::ptr::null(), vk_cache_path: std::ptr::null(), max_context_len: 0, speculative_mode: 0 };
         assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
         let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
         let mut model: *mut AegonModel = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) }, AegonStatus::Ok);
-        let s_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1 };
+        let s_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1, speculative_mode: 0 };
         let mut sess: *mut AegonSession = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut sess) }, AegonStatus::Ok);
 
@@ -6312,6 +6546,73 @@ mod tests {
             aegon_session_destroy(sess);
             aegon_model_free(model);
             aegon_engine_destroy(engine);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn session_speculative_mode_inherits_engine_and_allows_explicit_override() {
+        let path = tmp_file("session_spec_mode.aegon");
+        build_tiny_qwen35_vision_aegon(&path);
+        let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
+
+        for (eng_mode, expected_default) in [
+            (AegonSpeculativeMode::Off, false),
+            (AegonSpeculativeMode::On, true),
+        ] {
+            let e_opts = AegonEngineOpts {
+                backend: AegonBackend::Cpu,
+                num_threads: 1,
+                dsp_lib_dir: std::ptr::null(),
+                vk_cache_path: std::ptr::null(),
+                max_context_len: 512,
+                speculative_mode: eng_mode as u32,
+            };
+            let mut engine: *mut AegonEngine = std::ptr::null_mut();
+            assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
+            let mut model: *mut AegonModel = std::ptr::null_mut();
+            assert_eq!(unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) }, AegonStatus::Ok);
+
+            let cases = [
+                (AegonSpeculativeMode::Default as u32, expected_default),
+                (AegonSpeculativeMode::On as u32, true),
+                (AegonSpeculativeMode::Off as u32, false),
+            ];
+            for (sess_mode, expected) in cases {
+                let s_opts = AegonSessionOpts {
+                    max_context_len: 64,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    top_k: 1,
+                    seed: 1,
+                    speculative_mode: sess_mode,
+                };
+                let mut sess: *mut AegonSession = std::ptr::null_mut();
+                assert_eq!(unsafe { aegon_session_create(model, &s_opts, &mut sess) }, AegonStatus::Ok);
+                assert_eq!(unsafe { (*sess).speculative_enabled }, expected);
+                unsafe { aegon_session_destroy(sess) };
+            }
+
+            // Invalid session speculative_mode is rejected.
+            let bad_s_opts = AegonSessionOpts {
+                max_context_len: 64,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 1,
+                seed: 1,
+                speculative_mode: 9,
+            };
+            let mut bad_sess: *mut AegonSession = std::ptr::null_mut();
+            assert_eq!(
+                unsafe { aegon_session_create(model, &bad_s_opts, &mut bad_sess) },
+                AegonStatus::ErrInvalidArg
+            );
+            assert!(bad_sess.is_null());
+
+            unsafe {
+                aegon_model_free(model);
+                aegon_engine_destroy(engine);
+            }
         }
         let _ = std::fs::remove_file(&path);
     }

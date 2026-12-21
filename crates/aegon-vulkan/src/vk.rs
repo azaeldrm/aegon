@@ -1,8 +1,33 @@
 //! Zero-SDK, zero-dependency Vulkan 1.1 Compute runtime via `dlopen("libvulkan.so")` / `libvulkan.so.1`.
 //! Works identically across Qualcomm Adreno 750, MediaTek Mali-G710, and Linux desktop GPUs.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::ptr;
+
+thread_local! {
+    static VK_CACHE_PATH_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with a thread-local Vulkan pipeline cache path override so any [`VkContext::new`]
+/// called synchronously inside `f` uses `path` without touching process environment variables.
+pub fn with_vk_cache_path<R>(path: Option<&Path>, f: impl FnOnce() -> R) -> R {
+    struct RestoreGuard(Option<PathBuf>);
+    impl Drop for RestoreGuard {
+        fn drop(&mut self) {
+            VK_CACHE_PATH_OVERRIDE.with(|cell| {
+                *cell.borrow_mut() = self.0.take();
+            });
+        }
+    }
+    let next = path
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+    let prev = VK_CACHE_PATH_OVERRIDE.with(|cell| cell.replace(next));
+    let _guard = RestoreGuard(prev);
+    f()
+}
 
 const RTLD_NOW: c_int = 2;
 
@@ -2011,15 +2036,21 @@ impl GlobalPriority {
 
 impl VkContext {
     pub fn new() -> Result<Self, String> {
-        Self::new_inner(false)
+        Self::new_inner(false, None)
+    }
+
+    /// Create a Vulkan context with an explicit on-disk pipeline cache path (`None` or empty
+    /// falls back to the thread-local [`with_vk_cache_path`] override, else a hashed temp file).
+    pub fn new_with_cache_path(cache_path: Option<&Path>) -> Result<Self, String> {
+        Self::new_inner(false, cache_path)
     }
 
     /// Create a Vulkan context with GPU timestamp queries always enabled (for standalone benchmarking).
     pub fn new_for_bench() -> Result<Self, String> {
-        Self::new_inner(true)
+        Self::new_inner(true, None)
     }
 
-    fn new_inner(force_timestamps: bool) -> Result<Self, String> {
+    fn new_inner(force_timestamps: bool, explicit_cache_path: Option<&Path>) -> Result<Self, String> {
         let verify_kernel_env = VerifyKernel::from_env()?;
         let attn_cfg = AttnQ8Config::from_env()?;
         let want_priority = GlobalPriority::from_env()?;
@@ -2657,11 +2688,13 @@ impl VkContext {
                 cache_sig = (cache_sig ^ b as u64).wrapping_mul(0x100000001b3);
             }
         }
-        let cache_path = std::env::var("AEGON_VK_CACHE_PATH")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| {
-                std::env::temp_dir().join(format!("aegon_vk_cache_{cache_sig:016x}.bin"))
-            });
+        let configured_cache_path = explicit_cache_path
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .or_else(|| VK_CACHE_PATH_OVERRIDE.with(|cell| cell.borrow().clone()));
+        let cache_path = configured_cache_path.unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("aegon_vk_cache_{cache_sig:016x}.bin"))
+        });
         let init_cache = std::fs::read(&cache_path).unwrap_or_default();
         let pcci = VkPipelineCacheCreateInfo {
             s_type: VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
@@ -11100,5 +11133,46 @@ mod tests {
             t.record_op("r1", SyncStage::Compute, &[(buf, sz, 0, 256, None)], &[]);
         });
         assert!(t2c_res.is_err(), "transfer write -> barrier() -> compute read must be flagged as RAW");
+    }
+
+    #[test]
+    fn vk_pipeline_cache_uses_explicit_and_scoped_paths() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let explicit_path = std::env::temp_dir().join(format!("aegon_vk_cache_explicit_{pid}_{ts}.bin"));
+        let scoped_path = std::env::temp_dir().join(format!("aegon_vk_cache_scoped_{pid}_{ts}.bin"));
+        let _ = std::fs::remove_file(&explicit_path);
+        let _ = std::fs::remove_file(&scoped_path);
+
+        let vk1 = match VkContext::new_with_cache_path(Some(&explicit_path)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("skipping vk_pipeline_cache_uses_explicit_and_scoped_paths: {e}");
+                return;
+            }
+        };
+        drop(vk1);
+        assert!(
+            explicit_path.is_file() && std::fs::metadata(&explicit_path).unwrap().len() > 0,
+            "expected explicit pipeline cache file to be written at {}",
+            explicit_path.display()
+        );
+
+        let vk2 = with_vk_cache_path(Some(&scoped_path), VkContext::new)
+            .expect("VkContext::new inside with_vk_cache_path");
+        drop(vk2);
+        assert!(
+            scoped_path.is_file() && std::fs::metadata(&scoped_path).unwrap().len() > 0,
+            "expected scoped pipeline cache file to be written at {}",
+            scoped_path.display()
+        );
+        // Verify thread-local override was restored to None after with_vk_cache_path exited.
+        assert!(VK_CACHE_PATH_OVERRIDE.with(|cell| cell.borrow().is_none()));
+
+        let _ = std::fs::remove_file(&explicit_path);
+        let _ = std::fs::remove_file(&scoped_path);
     }
 }

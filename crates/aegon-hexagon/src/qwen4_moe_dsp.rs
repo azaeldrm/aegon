@@ -5823,14 +5823,20 @@ fn open_step_link(model: &Qwen4MoeHexagonModel) -> Result<(StepLink, (*mut u8, u
 
 impl Qwen4MoeHexagonSession {
     pub fn new(model: Arc<Qwen4MoeHexagonModel>, max_ctx: usize, num_threads: usize) -> Result<Self, String> {
+        Self::new_with_speculative(model, max_ctx, num_threads, true)
+    }
+
+    pub fn new_with_speculative(
+        model: Arc<Qwen4MoeHexagonModel>,
+        max_ctx: usize,
+        num_threads: usize,
+        speculative_wanted: bool,
+    ) -> Result<Self, String> {
         let cfg = &model.cfg;
         let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
         let state_size = model.state_total_bytes;
 
-        let speculative_wanted = std::env::var("AEGON_SPECULATIVE")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
         let snap_size_est = if speculative_wanted
             && model.can_batch_method16
             && model.snap_step_stride > 0

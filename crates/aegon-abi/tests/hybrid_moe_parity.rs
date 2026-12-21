@@ -417,6 +417,7 @@ fn qwen4_moe_synthetic_staged_parity_and_hexagon_roundtrip() {
             verbose: false,
             prefill_label: "synth_vk",
             decode_label: "synth_hex",
+            speculative: true,
         },
     )
     .unwrap();
@@ -840,6 +841,7 @@ Repeat the exact mission verification code and explain why releasing GPU slabs b
             verbose: true,
             prefill_label: "vk_prefill",
             decode_label: "vk_decode_standin",
+            speculative: true,
         },
     )
     .expect("staged session create");
