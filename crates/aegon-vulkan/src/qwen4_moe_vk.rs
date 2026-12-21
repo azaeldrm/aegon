@@ -7,8 +7,13 @@
 //!   `plan_slabs` up to ~5.4 GiB on 12 GB phones / 8 GiB host) and `L+1` async lookahead
 //!   prefetching via `aegon_core::moe_prefetch::PrefetchPool`.
 
+use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
+
+#[path = "cal_dump.rs"]
+mod cal_dump;
+use cal_dump::CalDumpWriter;
 
 use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::format::align_up;
@@ -1232,7 +1237,12 @@ struct BatchWorkspace {
 }
 
 impl BatchWorkspace {
-    fn new(model: &Qwen4MoeVulkanModel, bmax: usize, has_logits: bool) -> Result<Self, String> {
+    fn new(
+        model: &Qwen4MoeVulkanModel,
+        bmax: usize,
+        has_logits: bool,
+        full_hidden_io: bool,
+    ) -> Result<Self, String> {
         let cfg = &model.cfg;
         let vk = &model.vk;
         let hs = cfg.hidden_size;
@@ -1299,7 +1309,8 @@ impl BatchWorkspace {
         let io_h_streams_f32 = icur; icur = align16(icur + (bmax * hc_hs) as u32);
         let io_router_f32 = icur; icur = align16(icur + (bmax * cfg.num_experts) as u32);
         let io_shdot_f32 = icur; icur = align16(icur + bmax as u32);
-        let io_hidden_f32 = icur; icur = align16(icur + hs as u32);
+        let hidden_slots = if full_hidden_io { bmax } else { 1 };
+        let io_hidden_f32 = icur; icur = align16(icur + (hidden_slots * hs) as u32);
         let io_meta_u32 = icur; icur = align16(icur + (meta_total_bytes / 4) as u32);
         let io_logits_f32 = icur;
         let io_total_f32 = if has_logits {
@@ -1422,6 +1433,7 @@ pub struct Qwen4MoeVulkanSession {
     io_exp_w_f32: u32,
     io_hidden_f32: u32,
     io_logits_f32: u32,
+    cal_dump: Option<Box<CalDumpWriter>>,
     profile: bool,
     prof_tokens: u64,
     prof_gpu_us: u64,
@@ -1530,6 +1542,16 @@ impl Qwen4MoeVulkanSession {
         let io_logits_f32 = align16(io_hidden_f32 + hs as u32);
         let io_buf = model.vk.alloc_buffer((io_logits_f32 as usize + cfg.vocab_size) * 4, true)?;
         let profile = std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false);
+        let cal_dump = match std::env::var("AEGON_CAL_DUMP") {
+            Ok(dir) if !dir.trim().is_empty() => Some(Box::new(CalDumpWriter::create(
+                Path::new(dir.trim()),
+                cfg.num_hidden_layers,
+                hs,
+                top_k,
+                cfg.num_experts,
+            )?)),
+            _ => None,
+        };
 
         let ple_state = if !cfg.ple_layers.is_empty() {
             let dilation = cfg.ple_ngram_size;
@@ -1600,6 +1622,7 @@ impl Qwen4MoeVulkanSession {
             io_exp_w_f32,
             io_hidden_f32,
             io_logits_f32,
+            cal_dump,
             profile,
             prof_tokens: 0,
             prof_gpu_us: 0,
@@ -1635,6 +1658,43 @@ impl Qwen4MoeVulkanSession {
             ple.prev_tokens = [self.model.cfg.ple_eos_token_id; 2];
             ple.conv_hist.fill(0.0);
             ple.ring_pos = 0;
+        }
+    }
+
+    /// Opt-in debug calibration capture into `dir` (equivalent to `AEGON_CAL_DUMP=<dir>`).
+    pub fn enable_cal_dump(&mut self, dir: &Path) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let writer = CalDumpWriter::create(
+            dir,
+            cfg.num_hidden_layers,
+            cfg.hidden_size,
+            cfg.num_experts_per_tok,
+            cfg.num_experts,
+        )?;
+        // Drop any cached verify workspace so it reallocates with full `io_hidden_f32` if used.
+        if let Some(ws) = self.verify_ws.take() {
+            ws.free(&self.model.vk);
+        }
+        self.cal_dump = Some(Box::new(writer));
+        Ok(())
+    }
+
+    /// Flush calibration dump streams and return the captured token count (or 0 if disabled).
+    pub fn flush_cal_dump(&mut self) -> Result<u64, String> {
+        if let Some(cal) = &mut self.cal_dump {
+            cal.flush()?;
+            let counts = cal.tokens_per_layer();
+            let first = counts.first().copied().unwrap_or(0);
+            for (l, &c) in counts.iter().enumerate() {
+                if c != first {
+                    return Err(format!(
+                        "AEGON_CAL_DUMP: layer {l} captured {c} tokens != layer 0 ({first})"
+                    ));
+                }
+            }
+            Ok(first)
+        } else {
+            Ok(0)
         }
     }
 
@@ -2045,7 +2105,7 @@ impl Qwen4MoeVulkanSession {
         if exps_had > 0 && exps_had != shexp_in_had {
             vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mixed, self.off_exp_in_rot, hs, exps_had)?;
         }
-        if self.lookahead && l + 1 < cfg.num_hidden_layers {
+        if self.cal_dump.is_some() || (self.lookahead && l + 1 < cfg.num_hidden_layers) {
             vk.barrier_transfer();
             vk.cmd_copy(
                 &self.act_buf,
@@ -2473,6 +2533,15 @@ impl Qwen4MoeVulkanSession {
             };
 
             // Snapshot layer l's HC-mixed hidden state BEFORE submitting any GPU batch that writes io_buf!
+            if let Some(cal) = &mut self.cal_dump {
+                let x_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize),
+                        hs,
+                    )
+                };
+                cal.record_token(l, x_slice, top_slice, 1.0)?;
+            }
             if self.lookahead && l + 1 < cfg.num_hidden_layers {
                 unsafe {
                     let src = (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize);
@@ -3529,7 +3598,16 @@ impl Qwen4MoeVulkanSession {
             b_u,
             1,
         )?;
-        if self.lookahead && l + 1 < cfg.num_hidden_layers {
+        if self.cal_dump.is_some() {
+            vk.barrier_transfer();
+            vk.cmd_copy(
+                &ws.act_buf,
+                ws.off_mixed as usize * 4,
+                &ws.io_buf,
+                ws.io_hidden_f32 as usize * 4,
+                (b_u as usize) * (hs as usize) * 4,
+            );
+        } else if self.lookahead && l + 1 < cfg.num_hidden_layers {
             vk.barrier_transfer();
             // Copy representative token's HC-mixed hidden state (token 0 for verify B<=4, last token for prefill)
             let rep_tok = if b_u <= 4 { 0 } else { b_u - 1 };
@@ -4385,6 +4463,16 @@ impl Qwen4MoeVulkanSession {
                     let (eid, w_raw) = selected[k];
                     buckets[eid].push((t as u32, k as u32, w_raw * inv_t));
                 }
+                if let Some(cal) = &mut self.cal_dump {
+                    let x_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            (ws.io_buf.mapped as *const f32)
+                                .add(ws.io_hidden_f32 as usize + t * hs),
+                            hs,
+                        )
+                    };
+                    cal.record_token(l, x_slice, &selected[..top_k], inv_t)?;
+                }
             }
             for eid in 0..n_exp {
                 if !buckets[eid].is_empty() {
@@ -4393,8 +4481,15 @@ impl Qwen4MoeVulkanSession {
             }
 
             if self.lookahead && l + 1 < cfg.num_hidden_layers {
+                let rep_off = if self.cal_dump.is_some() {
+                    let rep_tok = if b <= 4 { 0 } else { b - 1 };
+                    rep_tok * hs
+                } else {
+                    0
+                };
                 unsafe {
-                    let src = (ws.io_buf.mapped as *const f32).add(ws.io_hidden_f32 as usize);
+                    let src = (ws.io_buf.mapped as *const f32)
+                        .add(ws.io_hidden_f32 as usize + rep_off);
                     ptr::copy_nonoverlapping(src, self.pred_hidden.as_mut_ptr(), hs);
                 }
             }
@@ -5015,7 +5110,7 @@ impl Qwen4MoeVulkanSession {
 
         let model = Arc::clone(&self.model);
         let bmax = tokens.len().min(batch_cap);
-        let ws = BatchWorkspace::new(&model, bmax, false)?;
+        let ws = BatchWorkspace::new(&model, bmax, false, self.cal_dump.is_some())?;
         let res = (|| -> Result<(), String> {
             let mut offset = 0usize;
             while offset < tokens.len() {
@@ -5072,7 +5167,7 @@ impl Qwen4MoeVulkanSession {
         const VMAX: usize = 4;
         let model = Arc::clone(&self.model);
         if self.verify_ws.is_none() {
-            self.verify_ws = Some(BatchWorkspace::new(&model, VMAX, true)?);
+            self.verify_ws = Some(BatchWorkspace::new(&model, VMAX, true, self.cal_dump.is_some())?);
         }
         if self.verify_snap_bufs.is_empty() && model.state_total_f32 > 0 {
             let state_bytes = (model.state_total_f32 * 4).max(256);
