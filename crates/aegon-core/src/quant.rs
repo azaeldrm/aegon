@@ -404,7 +404,7 @@ pub fn hadamard_rotate_rows(w: &mut [f32], rows: usize, cols: usize, log2_block:
 
 /// Find the f16 scale minimizing symmetric 2-bit (`{-1.5, -0.5, +0.5, +1.5} * s`) group MSE.
 #[inline]
-fn find_q2_mse_scale(blk: &[f32]) -> (u16, f32) {
+pub(crate) fn find_q2_mse_scale(blk: &[f32]) -> (u16, f32) {
     let mut amax = 0.0f32;
     let mut sum_sq = 0.0f32;
     for &v in blk {
