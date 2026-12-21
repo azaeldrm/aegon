@@ -2264,8 +2264,8 @@ impl PrefetchPool {
                 return Err(PrefetchSubmitError::PoolShutdown);
             }
             let generation = sync.generation.fetch_add(1, Ordering::AcqRel) + 1;
-            sync.state.store(SLOT_QUEUED, Ordering::Release);
             self.shared.queued_prefetches.fetch_add(1, Ordering::AcqRel);
+            sync.state.store(SLOT_QUEUED, Ordering::Release);
             q.jobs.push_back(QueuedJob { job, generation });
         }
         self.shared.queue_cv.notify_one();
@@ -3553,5 +3553,60 @@ mod tests {
             planned.iter().map(|c| (c.layer, c.expert)).collect::<Vec<_>>(),
             vec![(0, 2), (0, 3), (1, 5), (1, 6), (2, 8)]
         );
+    }
+
+    #[test]
+    fn concurrent_submit_and_cancel_never_underflows_queued_count() {
+        use std::sync::atomic::AtomicBool;
+        let num_slots = 4usize;
+        let pool = Arc::new(PrefetchPool::new(num_slots, 1));
+        let src = vec![0x5Au8; 64];
+        let mut dsts = vec![vec![0u8; 64]; num_slots];
+        let dst_ptrs: Vec<usize> = dsts.iter_mut().map(|b| b.as_mut_ptr() as usize).collect();
+        let src_ptr = src.as_ptr() as usize;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let p_cancel = Arc::clone(&pool);
+        let s_cancel = Arc::clone(&stop);
+        let canceller = std::thread::spawn(move || {
+            while !s_cancel.load(Ordering::Relaxed) {
+                let q = p_cancel.queued_count();
+                assert!(
+                    q <= num_slots,
+                    "queued_prefetches underflowed or exceeded slots: {q}"
+                );
+                let _ = p_cancel.cancel_all_queued();
+                let q2 = p_cancel.queued_count();
+                assert!(
+                    q2 <= num_slots,
+                    "queued_prefetches underflowed after cancel_all_queued: {q2}"
+                );
+            }
+        });
+
+        for iter in 0..2000usize {
+            let slot = iter % num_slots;
+            let _ = pool.wait_slot(slot);
+            unsafe {
+                pool.submit(PrefetchJob {
+                    slot,
+                    src: PrefetchSrc::Mmap { ptr: src_ptr, len: 64 },
+                    dst: dst_ptrs[slot] as *mut u8,
+                    len: 64,
+                })
+                .unwrap();
+            }
+            let q = pool.queued_count();
+            assert!(
+                q <= num_slots,
+                "queued_prefetches underflowed on submitter thread: {q}"
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        canceller.join().unwrap();
+        pool.drain_all();
+        assert_eq!(pool.queued_count(), 0);
+        drop(dsts);
     }
 }
