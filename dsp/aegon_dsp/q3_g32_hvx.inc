@@ -1231,7 +1231,7 @@ static void run_q3_g32_gemv_range(const q3_g32_job_t *jb, uint32_t r0, uint32_t 
 
     // Reserve safe tail rows at the end of the matrix so 128B scale loads never cross end-of-buffer!
     uint32_t r1_fast = r1;
-    if (r1_fast == rows) {
+    {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -4150,7 +4150,7 @@ static void run_q3_gemm_batch_slice(uint32_t tid) {
     uint64_t *pad64 = (uint64_t *)g_ctx.thr_out_v[tid];
 
     uint32_t r1_fast = r1;
-    if (rem != 0u && r1_fast == rows) {
+    if (rem != 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -4242,7 +4242,7 @@ static void run_q3_gemm_batch_udma_slice(uint32_t tid) {
             sw_flags |= UDMA_STAT_FLAG_FALLBACK | ((rc == UDMA_ERR_TIMEOUT) ? UDMA_STAT_FLAG_TIMEOUT : UDMA_STAT_FLAG_DM_ERROR);
             __atomic_store_n(&g_udma_disabled, 1u, __ATOMIC_RELEASE);
             uint32_t r1_fast_fb = r1;
-            if (((cols >> 9) & 3u) != 0u && r1_fast_fb == rows) {
+            if (((cols >> 9) & 3u) != 0u) {
                 uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
                 uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
                 if (r1_fast_fb > limit) r1_fast_fb = (limit > r_cur) ? limit : r_cur;
