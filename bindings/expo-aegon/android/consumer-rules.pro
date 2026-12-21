@@ -8,9 +8,21 @@
 -keep class expo.modules.aegon.NativeStats {
     <init>(int, int, double, int, double, long);
 }
+-keep class expo.modules.aegon.NativeSpecStats {
+    <init>(long, long, long, long, long, long, long, double, double, double);
+}
+-keep class expo.modules.aegon.NativeVisionStats {
+    <init>(int, int, double, double, int);
+}
 -keep interface expo.modules.aegon.TokenCallback {
-    boolean onToken(int, byte[]);
+    boolean onToken(int, java.lang.String);
 }
 -keep class * implements expo.modules.aegon.TokenCallback {
-    boolean onToken(int, byte[]);
+    boolean onToken(int, java.lang.String);
+}
+-keep interface expo.modules.aegon.PackProgressListener {
+    boolean onProgress(float, java.lang.String);
+}
+-keep class * implements expo.modules.aegon.PackProgressListener {
+    boolean onProgress(float, java.lang.String);
 }

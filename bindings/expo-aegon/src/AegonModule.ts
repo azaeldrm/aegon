@@ -8,6 +8,12 @@ export interface NativeTokenEvent {
   index: number;
 }
 
+export interface NativePackProgressEvent {
+  requestId: string;
+  fraction: number;
+  stage: string;
+}
+
 export interface NativeSessionStats {
   activeBackend: string;
   prefillTokens: number;
@@ -15,6 +21,32 @@ export interface NativeSessionStats {
   decodeTokens: number;
   decodeMs: number;
   vtcmBytes: number;
+}
+
+export interface NativeSpecStats {
+  ngramRounds: number;
+  ngramDrafted: number;
+  ngramAccepted: number;
+  mtpRounds: number;
+  mtpDrafted: number;
+  mtpAccepted: number;
+  plainSteps: number;
+  draftMs: number;
+  verifyMs: number;
+  plainMs: number;
+}
+
+export interface NativeVisionStats {
+  images: number;
+  imageTokens: number;
+  encodeMs: number;
+  loadMs: number;
+  encoderBackend: string;
+}
+
+export interface NativeImageInput {
+  uri: string;
+  maxTokens?: number;
 }
 
 export interface NativeGenerateResult {
@@ -29,6 +61,8 @@ export interface NativeEventSubscription {
 }
 
 export interface ExpoAegonNativeModule {
+  readonly IMAGE_MARKER?: string;
+
   createEngine(options: {
     backend?: string;
     numThreads?: number;
@@ -38,6 +72,7 @@ export interface ExpoAegonNativeModule {
 
   loadModel(engineId: string, modelPath: string): Promise<string>;
   freeModel(modelId: string): Promise<void>;
+  modelHasVision(modelId: string): Promise<boolean>;
 
   createSession(
     modelId: string,
@@ -49,6 +84,7 @@ export interface ExpoAegonNativeModule {
       seed?: number;
     }
   ): Promise<string>;
+  setDraftModel(sessionId: string, draftModelDir: string | null): Promise<void>;
   resetSession(sessionId: string): Promise<void>;
   destroySession(sessionId: string): Promise<void>;
 
@@ -60,13 +96,37 @@ export interface ExpoAegonNativeModule {
     maxNewTokens: number,
     requestId: string
   ): Promise<NativeGenerateResult>;
+  generateMultimodal(
+    sessionId: string,
+    prompt: string,
+    images: NativeImageInput[],
+    maxNewTokens: number,
+    requestId: string
+  ): Promise<NativeGenerateResult>;
   cancelGeneration(sessionId: string): Promise<boolean>;
 
   getStats(sessionId: string): Promise<NativeSessionStats>;
+  getSpecStats(sessionId: string): Promise<NativeSpecStats>;
+  getVisionStats(sessionId: string): Promise<NativeVisionStats>;
+
+  packFile(
+    inputPath: string,
+    outputPath: string,
+    options: {
+      profile?: string;
+      visionGgufPath?: string;
+    },
+    requestId: string
+  ): Promise<void>;
+  cancelPack(requestId: string | null): Promise<boolean>;
 
   addListener(
     eventName: 'onToken',
     listener: (event: NativeTokenEvent) => void
+  ): NativeEventSubscription;
+  addListener(
+    eventName: 'onPackProgress',
+    listener: (event: NativePackProgressEvent) => void
   ): NativeEventSubscription;
 }
 
