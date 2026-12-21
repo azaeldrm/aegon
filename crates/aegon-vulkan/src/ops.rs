@@ -160,6 +160,38 @@ pub struct Q2g32GemmGluPush {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub struct Q3g32GemmPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub qs_word_off: u32,
+    pub hi1_word_off: u32,
+    pub sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Q3g32GemmGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub g_qs_word_off: u32,
+    pub g_hi1_word_off: u32,
+    pub g_sc_word_off: u32,
+    pub u_qs_word_off: u32,
+    pub u_hi1_word_off: u32,
+    pub u_sc_word_off: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub batch: u32,
+    pub y_row_stride: u32,
+    pub idx_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Q2g32GemmDp4aPush {
     pub rows: u32,
     pub cols: u32,

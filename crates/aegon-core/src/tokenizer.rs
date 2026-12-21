@@ -1245,6 +1245,11 @@ impl AegonTokenizer {
                             }
                         }
                     }
+                    if i == start {
+                        // Numeric but not an ASCII digit or letter (e.g. '²', '½', '٣'): its own chunk,
+                        // like Qwen's single-character \p{N} split. Without this the loop never advances.
+                        i += ch.len_utf8();
+                    }
                     self.encode_gpt2_chunk(&seg[start..i], out);
                 }
                 return;
@@ -1348,6 +1353,51 @@ impl AegonTokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Byte-level BPE tokenizer with only the 256 byte tokens and no merges.
+    fn byte_only_gpt2() -> AegonTokenizer {
+        let mut vocab = Vec::with_capacity(256);
+        let mut token_to_id = HashMap::new();
+        let mut byte_tokens = [0u32; 256];
+        for b in 0..256u32 {
+            let s = gpt2_byte_to_char(b as u8).to_string();
+            token_to_id.insert(s.clone(), b);
+            vocab.push(s);
+            byte_tokens[b as usize] = b;
+        }
+        AegonTokenizer {
+            vocab,
+            token_to_id,
+            merges: HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens,
+            bos_id: 0,
+            eos_id: 0,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: PreTokenizer::LegacyQwenGpt2,
+        }
+    }
+
+    #[test]
+    fn gpt2_encode_terminates_on_non_ascii_numerics() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let tok = byte_only_gpt2();
+            let mut out = Vec::new();
+            for text in ["9\u{b2} + 12\u{b2}", "\u{b2}", "x\u{bd}y", " \u{663}\u{664}", "a\u{b2}\n"] {
+                let ids = tok.encode(text, false);
+                out.push((text, tok.decode(&ids)));
+            }
+            tx.send(out).unwrap();
+        });
+        let out = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("encode hung on non-ASCII numeric characters");
+        for (text, decoded) in out {
+            assert_eq!(decoded, text);
+        }
+    }
 
     fn build_byte_vocab_json(extra: &[(&str, u32)]) -> String {
         let mut entries = Vec::new();

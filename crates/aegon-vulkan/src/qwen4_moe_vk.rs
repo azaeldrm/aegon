@@ -7,11 +7,16 @@
 //!   total-pinned ceiling via `plan_slabs_pinned_for_mem`: <= 4.25 GiB on 12 GB phones / 12 GiB
 //!   host) and `L+1` async lookahead prefetching via `aegon_core::moe_prefetch::PrefetchPool`.
 
+use std::path::Path;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
+#[path = "cal_dump.rs"]
+mod cal_dump;
+use cal_dump::CalDumpWriter;
+
 use aegon_core::config::Qwen4MoeConfig;
-use aegon_core::format::align_up;
+use aegon_core::format::{ExpertDType, align_up};
 use aegon_core::gguf::GgmlType;
 use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
@@ -33,8 +38,8 @@ use aegon_core::moe_prefetch::{
 use aegon_core::moe_prof;
 use aegon_core::moe_ram_tier::{MoeRamTier, RamTierStats};
 use aegon_core::quant::{
-    q2_g32_scales_offset, q2_g32_total_bytes, q2_g64_scales_offset, q2_g64_total_bytes,
-    quantize_act_q8_g32,
+    q2_g32_scales_offset, q2_g64_scales_offset, q3_g32_hi1_offset, q3_g32_scales_offset,
+    q4_g32_scales_offset, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::{AegonExpertLocation, TensorView, WeightSource};
@@ -44,14 +49,15 @@ use aegon_cpu::pool::CpuPool;
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsBatchPush, HcOpsPush,
     MoeGatherQ8Push, Q2GemmDp4aPush, Q2g32GemmDp4aGluPush, Q2g32GemmDp4aPush, Q2g32GemmGluPush,
-    Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q4GemmDp4aPush, Q4GemmPush,
-    Q4GemvPush, QkNormRopeQ8Push, QuantActPush, Qwen4ConvSiluPush, RmsNormBatchPush, RmsNormPush,
-    SlabBuilder,
+    Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q3g32GemmGluPush, Q3g32GemmPush,
+    Q4GemmDp4aPush, Q4GemmPush,
+    Q4GemvGluPush, Q4GemvPush, QkNormRopeQ8Push, QuantActPush, Qwen4ConvSiluPush,
+    RmsNormBatchPush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
-    MatKind, MatSlice, MixedLmHeadChunk, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext,
-    build_lm_head_chunks_auto, packed_f32_bytes_u64, packed_matrix_bytes_u64, push_matrix_auto,
-    vk_device_shares_system_ram,
+    MatKind, MatSlice, MixedLmHeadChunk, Q3g32GemmDp4aPush, Q3g32GemvPush,
+    VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, build_lm_head_chunks_auto, packed_f32_bytes_u64,
+    packed_matrix_bytes_u64, push_matrix_auto, vk_device_shares_system_ram,
 };
 
 const LAYERS_PER_SLAB: usize = 3; // Keep every slab <= 85 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
@@ -166,10 +172,65 @@ struct PleLayerWeights {
     conv1d: Vec<f32>,
 }
 
+#[derive(Clone, Copy)]
+struct ExpertFormatLayout {
+    gate_words: u32,
+    up_words: u32,
+    gate_hi1_words: u32,
+    gate_sc_words: u32,
+    down_hi1_words: u32,
+    down_sc_words: u32,
+}
+
+impl ExpertFormatLayout {
+    fn for_dtype(dt: ExpertDType, hs: usize, inter: usize) -> Self {
+        let gate_bytes = dt.gate_bytes(hs, inter);
+        let up_bytes = gate_bytes;
+        let (gate_hi1_off, gate_sc_off, down_hi1_off, down_sc_off) = match dt {
+            ExpertDType::Q2G64 => (
+                0,
+                q2_g64_scales_offset(inter, hs),
+                0,
+                q2_g64_scales_offset(hs, inter),
+            ),
+            ExpertDType::Q2G32 => (
+                0,
+                q2_g32_scales_offset(inter, hs),
+                0,
+                q2_g32_scales_offset(hs, inter),
+            ),
+            ExpertDType::Q3G32 => (
+                q3_g32_hi1_offset(inter, hs),
+                q3_g32_scales_offset(inter, hs),
+                q3_g32_hi1_offset(hs, inter),
+                q3_g32_scales_offset(hs, inter),
+            ),
+            ExpertDType::Q4G32 => (
+                0,
+                q4_g32_scales_offset(inter, hs),
+                0,
+                q4_g32_scales_offset(hs, inter),
+            ),
+        };
+        Self {
+            gate_words: (gate_bytes / 4) as u32,
+            up_words: (up_bytes / 4) as u32,
+            gate_hi1_words: (gate_hi1_off / 4) as u32,
+            gate_sc_words: (gate_sc_off / 4) as u32,
+            down_hi1_words: (down_hi1_off / 4) as u32,
+            down_sc_words: (down_sc_off / 4) as u32,
+        }
+    }
+}
+
 struct ExpertNames {
-    is_aegon_q2g32: bool,
-    is_aegon_q2g64: bool,
+    is_aegon: bool,
     exps_had: u32,
+    /// Per-expert dtype for `.aegon` layers (`len == num_experts`); empty for GGUF layers.
+    expert_dtypes: Vec<ExpertDType>,
+    /// Bitmask of `1u8 << dt.fmt_id()` present in this `.aegon` layer (`0` for GGUF).
+    dtype_mask: u8,
+    // GGUF fallback metadata (unused when `is_aegon == true`):
     gate: String,
     up: String,
     down: String,
@@ -179,27 +240,62 @@ struct ExpertNames {
     gate_bytes: usize,
     up_bytes: usize,
     down_bytes: usize,
-    gate_sc_off: usize,
-    down_sc_off: usize,
 }
 
 impl ExpertNames {
     #[inline]
-    fn is_aegon_q2(&self) -> bool {
-        self.is_aegon_q2g32 || self.is_aegon_q2g64
+    fn is_aegon(&self) -> bool {
+        self.is_aegon
     }
+
+    #[inline]
+    fn dtype_of(&self, eid: usize) -> ExpertDType {
+        self.expert_dtypes[eid]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExpertSrc {
+    g_src: usize,
+    u_src: usize,
+    d_src: usize,
+    g_len: usize,
+    u_len: usize,
+    d_len: usize,
+    total_len: usize,
+    is_contiguous: bool,
+}
+
+impl ExpertSrc {
+    const ZERO: Self = Self {
+        g_src: 0,
+        u_src: 0,
+        d_src: 0,
+        g_len: 0,
+        u_len: 0,
+        d_len: 0,
+        total_len: 0,
+        is_contiguous: false,
+    };
 }
 
 #[derive(Clone, Copy)]
 struct MissJob {
     dst: usize,
-    g_src: usize,
-    u_src: usize,
-    d_src: usize,
+    src: ExpertSrc,
     file_offset: u64,
     payload_len: usize,
     padded_len: usize,
     aligned_4k: bool,
+}
+
+#[derive(Clone, Copy)]
+struct StagingCopy {
+    src_off: usize,
+    dst_slab: usize,
+    dst_off: usize,
+    len: usize,
+    slot: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -222,7 +318,9 @@ struct VkExpertCache {
     lookahead: bool,
     direct_file: Option<DirectExpertFile>,
     ram_tier: Option<Arc<MoeRamTier>>,
-    layer_payload_bytes: Vec<usize>,
+    dtype_record_bytes: [usize; 4],
+    layer_expert_dtypes: Vec<Vec<ExpertDType>>,
+    layer_gguf_payload_bytes: Vec<usize>,
     prefetch_pool: Option<PrefetchPool>,
     prefetch_staging: VkBuf, // Host-visible dGPU prefetch staging ring (256B on UMA or lookahead off)
     slot_to_pf_stg: Vec<u16>,
@@ -303,6 +401,8 @@ impl VkExpertCache {
         vk: Arc<VkContext>,
         weights: &WeightSource,
         expert_names: &[ExpertNames],
+        hs: usize,
+        moe_inter: usize,
         num_layers: usize,
         num_experts: usize,
         top_k: usize,
@@ -411,7 +511,17 @@ impl VkExpertCache {
         let cap = slot_locs.len();
         let cache = ExpertCache::new(ExpertCacheConfig::new(num_layers, num_experts, top_k, cap));
 
-        let layer_payload_bytes: Vec<usize> = expert_names
+        let dtype_record_bytes = [
+            ExpertDType::Q2G64.record_bytes(hs, moe_inter),
+            ExpertDType::Q2G32.record_bytes(hs, moe_inter),
+            ExpertDType::Q3G32.record_bytes(hs, moe_inter),
+            ExpertDType::Q4G32.record_bytes(hs, moe_inter),
+        ];
+        let layer_expert_dtypes: Vec<Vec<ExpertDType>> = expert_names
+            .iter()
+            .map(|en| en.expert_dtypes.clone())
+            .collect();
+        let layer_gguf_payload_bytes: Vec<usize> = expert_names
             .iter()
             .map(|en| en.gate_bytes + en.up_bytes + en.down_bytes)
             .collect();
@@ -473,7 +583,9 @@ impl VkExpertCache {
             lookahead,
             direct_file,
             ram_tier,
-            layer_payload_bytes,
+            dtype_record_bytes,
+            layer_expert_dtypes,
+            layer_gguf_payload_bytes,
             prefetch_pool,
             prefetch_staging,
             slot_to_pf_stg: vec![u16::MAX; cap],
@@ -493,9 +605,15 @@ impl VkExpertCache {
     }
 
     #[inline]
-    fn payload_len_for_layer(&self, layer: usize) -> usize {
-        self.layer_payload_bytes
-            .get(layer)
+    fn payload_len_for_key(&self, key: ExpertKey) -> usize {
+        let l = key.layer as usize;
+        if let Some(dts) = self.layer_expert_dtypes.get(l)
+            && let Some(&dt) = dts.get(key.expert as usize)
+        {
+            return self.dtype_record_bytes[dt.fmt_id() as usize];
+        }
+        self.layer_gguf_payload_bytes
+            .get(l)
             .copied()
             .unwrap_or(self.slot_stride)
     }
@@ -526,8 +644,8 @@ impl VkExpertCache {
     /// barrier so readback completes before the overwrite. No-op on UMA or when T2 is disabled.
     fn record_dgpu_demote_copies(
         &mut self,
-        stg_copies: &[(usize, usize, usize, usize)],
-        pf_stg_copies: &[(usize, usize, usize, usize)],
+        stg_copies: &[StagingCopy],
+        pf_stg_copies: &[StagingCopy],
     ) {
         if self.vk.is_uma || self.ram_tier.is_none() || self.demote_cap == 0 {
             return;
@@ -535,17 +653,18 @@ impl VkExpertCache {
         debug_assert!(self.in_flight_demotes.is_empty());
         let stride = self.slot_stride;
         let mut demote_idx = 0usize;
-        for &(_, dst_slab, dst_off, slot) in stg_copies.iter().chain(pf_stg_copies.iter()) {
-            if let Some((old_key, old_freq)) = self.slot_pending_demote[slot].take()
+        for c in stg_copies.iter().chain(pf_stg_copies.iter()) {
+            if let Some((old_key, old_freq)) = self.slot_pending_demote[c.slot].take()
                 && demote_idx < self.demote_cap
             {
                 let demote_off = demote_idx * stride;
+                let old_len = self.payload_len_for_key(old_key).min(stride);
                 self.vk.cmd_copy(
-                    &self.slabs[dst_slab],
-                    dst_off,
+                    &self.slabs[c.dst_slab],
+                    c.dst_off,
                     &self.demote_staging,
                     demote_off,
-                    stride,
+                    old_len,
                 );
                 self.in_flight_demotes.push((old_key, old_freq, demote_off));
                 demote_idx += 1;
@@ -568,7 +687,10 @@ impl VkExpertCache {
             return;
         };
         let slot_stride = self.slot_stride;
-        for (old_key, old_freq, demote_off) in self.in_flight_demotes.drain(..) {
+        let mut idx = 0usize;
+        while idx < self.in_flight_demotes.len() {
+            let (old_key, old_freq, demote_off) = self.in_flight_demotes[idx];
+            idx += 1;
             if self
                 .cache
                 .peek(old_key.layer as usize, old_key.expert)
@@ -576,16 +698,13 @@ impl VkExpertCache {
             {
                 continue;
             }
-            let old_len = self
-                .layer_payload_bytes
-                .get(old_key.layer as usize)
-                .copied()
-                .unwrap_or(slot_stride);
+            let old_len = self.payload_len_for_key(old_key).min(slot_stride);
             let src = unsafe {
                 std::slice::from_raw_parts(self.demote_staging.mapped.add(demote_off), old_len)
             };
             let _ = t2.demote(old_key, src, old_freq);
         }
+        self.in_flight_demotes.clear();
     }
 
     /// Two-pass UMA T2 resolution for a set of `(caller_idx, slot, eid)` misses:
@@ -594,7 +713,6 @@ impl VkExpertCache {
     fn resolve_uma_misses_against_t2(
         &self,
         layer: usize,
-        payload_bytes: usize,
         misses: &[(usize, usize, u32)],
         evictions: &[EvictedSlot],
         filled: &mut [bool],
@@ -609,6 +727,7 @@ impl VkExpertCache {
             if !t2.contains(new_key) {
                 continue;
             }
+            let new_len = self.payload_len_for_key(new_key);
             let (dst_slab, dst_off) = self.slot_locs[slot];
             let slot_buf = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -617,14 +736,14 @@ impl VkExpertCache {
                 )
             };
             let hit = if let Some(ev) = find_ev(slot) {
-                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                let old_len = self.payload_len_for_key(ev.key);
                 swap_or_demote_ram_tier(
                     Some(t2.as_ref()),
                     ev.key,
                     ev.freq,
                     old_len,
                     new_key,
-                    payload_bytes,
+                    new_len,
                     slot_buf,
                     false,
                 )
@@ -632,7 +751,7 @@ impl VkExpertCache {
                 try_promote_from_ram_tier(
                     Some(t2.as_ref()),
                     new_key,
-                    &mut slot_buf[..payload_bytes],
+                    &mut slot_buf[..new_len],
                     false,
                 )
             };
@@ -646,6 +765,7 @@ impl VkExpertCache {
                 continue;
             }
             let new_key = ExpertKey::new(layer, eid);
+            let new_len = self.payload_len_for_key(new_key);
             let (dst_slab, dst_off) = self.slot_locs[slot];
             let slot_buf = unsafe {
                 std::slice::from_raw_parts_mut(
@@ -654,14 +774,14 @@ impl VkExpertCache {
                 )
             };
             let hit = if let Some(ev) = find_ev(slot) {
-                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                let old_len = self.payload_len_for_key(ev.key);
                 swap_or_demote_ram_tier(
                     Some(t2.as_ref()),
                     ev.key,
                     ev.freq,
                     old_len,
                     new_key,
-                    payload_bytes,
+                    new_len,
                     slot_buf,
                     false,
                 )
@@ -669,7 +789,7 @@ impl VkExpertCache {
                 try_promote_from_ram_tier(
                     Some(t2.as_ref()),
                     new_key,
-                    &mut slot_buf[..payload_bytes],
+                    &mut slot_buf[..new_len],
                     false,
                 )
             };
@@ -690,14 +810,9 @@ impl VkExpertCache {
     fn expert_aegon_loc(
         weights: &WeightSource,
         layer: usize,
-        en: &ExpertNames,
         eid: usize,
     ) -> Result<AegonExpertLocation, String> {
-        if en.is_aegon_q2g64 {
-            weights.aegon_q2g64_expert_location(layer, eid)
-        } else {
-            weights.aegon_q2g32_expert_location(layer, eid)
-        }
+        weights.aegon_expert_location(layer, eid)
     }
 
     #[inline]
@@ -719,26 +834,25 @@ impl VkExpertCache {
     }
 
     #[inline]
-    fn expert_src_ptrs(
+    fn expert_src(
         weights: &WeightSource,
         layer: usize,
         en: &ExpertNames,
         eid: usize,
-    ) -> Result<(usize, usize, usize), String> {
-        if en.is_aegon_q2g64 {
-            let blob = weights.aegon_q2g64_expert(layer, eid)?;
-            Ok((
-                blob.as_ptr() as usize,
-                unsafe { blob.as_ptr().add(en.gate_bytes) as usize },
-                unsafe { blob.as_ptr().add(en.gate_bytes + en.up_bytes) as usize },
-            ))
-        } else if en.is_aegon_q2g32 {
-            let blob = weights.aegon_q2g32_expert(layer, eid)?;
-            Ok((
-                blob.as_ptr() as usize,
-                unsafe { blob.as_ptr().add(en.gate_bytes) as usize },
-                unsafe { blob.as_ptr().add(en.gate_bytes + en.up_bytes) as usize },
-            ))
+    ) -> Result<ExpertSrc, String> {
+        if en.is_aegon() {
+            let blob = weights.expert_bytes(layer, eid)?;
+            let len = blob.len();
+            Ok(ExpertSrc {
+                g_src: blob.as_ptr() as usize,
+                u_src: 0,
+                d_src: 0,
+                g_len: len,
+                u_len: 0,
+                d_len: 0,
+                total_len: len,
+                is_contiguous: true,
+            })
         } else {
             let gs = match weights.expert_matrix(&en.gate, eid)? {
                 TensorView::Gguf { bytes, .. } => bytes.as_ptr() as usize,
@@ -752,7 +866,30 @@ impl VkExpertCache {
                 TensorView::Gguf { bytes, .. } => bytes.as_ptr() as usize,
                 _ => return Err(format!("expected GGUF tensor for {}", en.down)),
             };
-            Ok((gs, us, ds))
+            Ok(ExpertSrc {
+                g_src: gs,
+                u_src: us,
+                d_src: ds,
+                g_len: en.gate_bytes,
+                u_len: en.up_bytes,
+                d_len: en.down_bytes,
+                total_len: en.gate_bytes + en.up_bytes + en.down_bytes,
+                is_contiguous: false,
+            })
+        }
+    }
+
+    #[inline]
+    fn expert_payload_len(
+        weights: &WeightSource,
+        layer: usize,
+        en: &ExpertNames,
+        eid: usize,
+    ) -> Result<usize, String> {
+        if en.is_aegon() {
+            Ok(weights.expert_location(layer, eid)?.2)
+        } else {
+            Ok(en.gate_bytes + en.up_bytes + en.down_bytes)
         }
     }
 
@@ -781,7 +918,7 @@ impl VkExpertCache {
             && let Some(ref t2) = self.ram_tier
             && let Some(key) = self.cache.slot_key(slot)
         {
-            let len = self.payload_len_for_layer(key.layer as usize);
+            let len = self.payload_len_for_key(key);
             let freq = self.cache.freq_estimate(key);
             let src = unsafe {
                 std::slice::from_raw_parts(
@@ -1080,7 +1217,6 @@ impl VkExpertCache {
         eid_u32: u32,
     ) -> bool {
         let is_uma = self.vk.is_uma;
-        let total_len = en.gate_bytes + en.up_bytes + en.down_bytes;
         let eid = eid_u32 as usize;
 
         // On dGPU, ensure a host-visible prefetch staging slot is free before reserving.
@@ -1110,7 +1246,7 @@ impl VkExpertCache {
         if let Some(ref t2) = self.ram_tier {
             if is_uma {
                 if let Some(ev) = ev_opt {
-                    let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                    let old_len = self.payload_len_for_key(ev.key);
                     let slot_buf = unsafe { std::slice::from_raw_parts(dst, old_len) };
                     let _ = t2.demote(ev.key, slot_buf, ev.freq);
                 }
@@ -1120,10 +1256,9 @@ impl VkExpertCache {
         }
 
         let (src, job_len) = if let Some(ref df) = self.direct_file
-            && en.is_aegon_q2()
-            && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, en, eid)
+            && en.is_aegon()
+            && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, eid)
             && loc.aligned_4k
-            && loc.payload_len >= total_len
         {
             (
                 PrefetchSrc::DirectRead {
@@ -1135,27 +1270,26 @@ impl VkExpertCache {
                 self.slot_stride,
             )
         } else {
-            let Ok((g_src, u_src, d_src)) = Self::expert_src_ptrs(weights, target_layer, en, eid)
-            else {
+            let Ok(exp_src) = Self::expert_src(weights, target_layer, en, eid) else {
                 self.cache.prefetch_cancel_queued(slot);
                 return false;
             };
-            let src = if en.is_aegon_q2() {
+            let src = if exp_src.is_contiguous {
                 PrefetchSrc::Mmap {
-                    ptr: g_src,
-                    len: total_len,
+                    ptr: exp_src.g_src,
+                    len: exp_src.total_len,
                 }
             } else {
                 PrefetchSrc::MmapSegments {
                     segments: [
-                        (g_src, en.gate_bytes),
-                        (u_src, en.up_bytes),
-                        (d_src, en.down_bytes),
+                        (exp_src.g_src, exp_src.g_len),
+                        (exp_src.u_src, exp_src.u_len),
+                        (exp_src.d_src, exp_src.d_len),
                     ],
                     count: 3,
                 }
             };
-            (src, total_len)
+            (src, exp_src.total_len)
         };
         let job = PrefetchJob {
             slot,
@@ -1338,7 +1472,7 @@ impl VkExpertCache {
         layer: usize,
         en: &ExpertNames,
         info: PendingSlotInfo,
-        pf_stg_copies: &mut Vec<(usize, usize, usize, usize)>,
+        pf_stg_copies: &mut Vec<StagingCopy>,
     ) -> Result<(), String> {
         let from_t2 = self.slot_pf_from_t2[info.slot];
         self.slot_pf_from_t2[info.slot] = false;
@@ -1379,9 +1513,16 @@ impl VkExpertCache {
             None
         };
 
+        let copy_len = Self::expert_payload_len(weights, layer, en, info.eid)?;
         if outcome == PrefetchOutcome::Ready {
             if let Some(s) = stg_slot {
-                pf_stg_copies.push((s * self.slot_stride, info.slab_idx, info.byte_off, info.slot));
+                pf_stg_copies.push(StagingCopy {
+                    src_off: s * self.slot_stride,
+                    dst_slab: info.slab_idx,
+                    dst_off: info.byte_off,
+                    len: copy_len,
+                    slot: info.slot,
+                });
                 self.pf_stg_to_release.push(s);
             }
         } else {
@@ -1389,7 +1530,13 @@ impl VkExpertCache {
             let dst = if is_uma {
                 unsafe { self.slabs[info.slab_idx].mapped.add(info.byte_off) }
             } else if let Some(s) = stg_slot {
-                pf_stg_copies.push((s * self.slot_stride, info.slab_idx, info.byte_off, info.slot));
+                pf_stg_copies.push(StagingCopy {
+                    src_off: s * self.slot_stride,
+                    dst_slab: info.slab_idx,
+                    dst_off: info.byte_off,
+                    len: copy_len,
+                    slot: info.slot,
+                });
                 self.pf_stg_to_release.push(s);
                 unsafe { self.prefetch_staging.mapped.add(s * self.slot_stride) }
             } else {
@@ -1398,8 +1545,7 @@ impl VkExpertCache {
                     info.slot
                 ));
             };
-            let total = en.gate_bytes + en.up_bytes + en.down_bytes;
-            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, total) };
+            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, copy_len) };
             let t2_hit = try_promote_from_ram_tier(
                 self.ram_tier.as_deref(),
                 ExpertKey::new(layer, info.eid as u32),
@@ -1409,8 +1555,8 @@ impl VkExpertCache {
             if !t2_hit {
                 self.les_stats.demand_flash_reads += 1;
                 if let (Some(df), Some(pool)) = (&self.direct_file, &self.prefetch_pool)
-                    && en.is_aegon_q2()
-                    && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, info.eid)
+                    && en.is_aegon()
+                    && let Ok(loc) = Self::expert_aegon_loc(weights, layer, info.eid)
                     && loc.aligned_4k
                 {
                     unsafe {
@@ -1425,22 +1571,29 @@ impl VkExpertCache {
                     }
                     .map_err(|e| format!("direct demand fallback read failed: {e}"))?;
                 } else {
-                    let (g_src, u_src, d_src) =
-                        Self::expert_src_ptrs(weights, layer, en, info.eid)?;
+                    let exp_src = Self::expert_src(weights, layer, en, info.eid)?;
                     unsafe {
-                        if en.is_aegon_q2() {
-                            ptr::copy_nonoverlapping(g_src as *const u8, dst, total);
-                        } else {
-                            ptr::copy_nonoverlapping(g_src as *const u8, dst, en.gate_bytes);
+                        if exp_src.is_contiguous {
                             ptr::copy_nonoverlapping(
-                                u_src as *const u8,
-                                dst.add(en.gate_bytes),
-                                en.up_bytes,
+                                exp_src.g_src as *const u8,
+                                dst,
+                                exp_src.total_len,
+                            );
+                        } else {
+                            ptr::copy_nonoverlapping(
+                                exp_src.g_src as *const u8,
+                                dst,
+                                exp_src.g_len,
                             );
                             ptr::copy_nonoverlapping(
-                                d_src as *const u8,
-                                dst.add(en.gate_bytes + en.up_bytes),
-                                en.down_bytes,
+                                exp_src.u_src as *const u8,
+                                dst.add(exp_src.g_len),
+                                exp_src.u_len,
+                            );
+                            ptr::copy_nonoverlapping(
+                                exp_src.d_src as *const u8,
+                                dst.add(exp_src.g_len + exp_src.u_len),
+                                exp_src.d_len,
                             );
                         }
                     }
@@ -1462,7 +1615,7 @@ impl VkExpertCache {
         en: &ExpertNames,
         selected: &[(usize, f32)],
         out_locs: &mut [(usize, usize)],
-        out_copies: &mut Vec<(usize, usize, usize, usize)>,
+        out_copies: &mut Vec<StagingCopy>,
         out_pending: &mut Vec<PendingSlotInfo>,
     ) -> Result<(u16, [MissJob; 16], usize), String> {
         let top_k = selected.len();
@@ -1485,7 +1638,6 @@ impl VkExpertCache {
         self.retire_layer_predictions(layer);
 
         let is_uma = self.vk.is_uma;
-        let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
         let mut uma_filled_from_t2 = [false; 16];
         if self.ram_tier.is_some() {
             if is_uma {
@@ -1499,7 +1651,6 @@ impl VkExpertCache {
                     let evictions = self.cache.last_evictions();
                     self.resolve_uma_misses_against_t2(
                         layer,
-                        payload_bytes,
                         &miss_list,
                         evictions,
                         &mut uma_filled_from_t2[..top_k],
@@ -1517,9 +1668,7 @@ impl VkExpertCache {
         let mut hit_mask = 0u16;
         let mut jobs = [MissJob {
             dst: 0,
-            g_src: 0,
-            u_src: 0,
-            d_src: 0,
+            src: ExpertSrc::ZERO,
             file_offset: 0,
             payload_len: 0,
             padded_len: 0,
@@ -1572,17 +1721,24 @@ impl VkExpertCache {
                         hit_mask |= 1u16 << k;
                         continue;
                     }
+                    let exp_len = Self::expert_payload_len(weights, layer, en, eid)?;
                     let write_ptr = if is_uma {
                         unsafe { self.slabs[dst_slab].mapped.add(dst_off) }
                     } else {
                         let soff = stg_slot * self.slot_stride;
                         stg_slot += 1;
-                        out_copies.push((soff, dst_slab, dst_off, slot));
+                        out_copies.push(StagingCopy {
+                            src_off: soff,
+                            dst_slab,
+                            dst_off,
+                            len: exp_len,
+                            slot,
+                        });
                         unsafe { self.staging.mapped.add(soff) }
                     };
                     if !is_uma && self.ram_tier.is_some() {
                         let dst_slice =
-                            unsafe { std::slice::from_raw_parts_mut(write_ptr, payload_bytes) };
+                            unsafe { std::slice::from_raw_parts_mut(write_ptr, exp_len) };
                         if try_promote_from_ram_tier(
                             self.ram_tier.as_deref(),
                             ExpertKey::new(layer, eid as u32),
@@ -1594,28 +1750,23 @@ impl VkExpertCache {
                         }
                     }
                     let job = if self.direct_file.is_some()
-                        && en.is_aegon_q2()
-                        && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, eid)
+                        && en.is_aegon()
+                        && let Ok(loc) = Self::expert_aegon_loc(weights, layer, eid)
                         && loc.aligned_4k
                     {
                         MissJob {
                             dst: write_ptr as usize,
-                            g_src: 0,
-                            u_src: 0,
-                            d_src: 0,
+                            src: ExpertSrc::ZERO,
                             file_offset: loc.file_offset,
                             payload_len: loc.payload_len,
                             padded_len: loc.padded_len,
                             aligned_4k: true,
                         }
                     } else {
-                        let (g_src, u_src, d_src) =
-                            Self::expert_src_ptrs(weights, layer, en, eid)?;
+                        let exp_src = Self::expert_src(weights, layer, en, eid)?;
                         MissJob {
                             dst: write_ptr as usize,
-                            g_src,
-                            u_src,
-                            d_src,
+                            src: exp_src,
                             file_offset: 0,
                             payload_len: 0,
                             padded_len: 0,
@@ -1634,7 +1785,6 @@ impl VkExpertCache {
     fn plan_grouped_wave(
         &mut self,
         layer: usize,
-        payload_bytes: usize,
         assignments: &[ExpertAssignment],
         plan: &mut GroupedPlan,
     ) -> Result<(), String> {
@@ -1659,7 +1809,6 @@ impl VkExpertCache {
                     let evictions = self.cache.last_evictions();
                     self.resolve_uma_misses_against_t2(
                         layer,
-                        payload_bytes,
                         &miss_list,
                         evictions,
                         &mut filled,
@@ -1688,29 +1837,36 @@ impl VkExpertCache {
         miss_group_indices: &[usize],
         bank: usize,
         out_jobs: &mut Vec<MissJob>,
-        out_copies: &mut Vec<(usize, usize, usize, usize)>,
+        out_copies: &mut Vec<StagingCopy>,
     ) -> Result<(), String> {
         out_jobs.clear();
         out_copies.clear();
         let bank_slot_base = (bank & 1) * self.miss_chunk_cap;
-        let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
         for (slot_i, &gi) in miss_group_indices.iter().enumerate() {
             let grp = &plan.groups[gi];
+            let eid = grp.expert as usize;
             let (dst_slab, dst_off) = self.slot_locs[grp.slot];
             if self.vk.is_uma && self.slot_uma_t2_filled[grp.slot] {
                 self.slot_uma_t2_filled[grp.slot] = false;
                 continue;
             }
+            let exp_len = Self::expert_payload_len(weights, layer, en, eid)?;
             let dst = if self.vk.is_uma {
                 unsafe { self.slabs[dst_slab].mapped.add(dst_off) as usize }
             } else {
                 let soff = (bank_slot_base + slot_i) * self.slot_stride;
-                out_copies.push((soff, dst_slab, dst_off, grp.slot));
+                out_copies.push(StagingCopy {
+                    src_off: soff,
+                    dst_slab,
+                    dst_off,
+                    len: exp_len,
+                    slot: grp.slot,
+                });
                 unsafe { self.staging.mapped.add(soff) as usize }
             };
             if !self.vk.is_uma && self.ram_tier.is_some() {
                 let dst_slice =
-                    unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, payload_bytes) };
+                    unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, exp_len) };
                 if try_promote_from_ram_tier(
                     self.ram_tier.as_deref(),
                     ExpertKey::new(layer, grp.expert),
@@ -1721,29 +1877,23 @@ impl VkExpertCache {
                 }
             }
             let job = if self.direct_file.is_some()
-                && en.is_aegon_q2()
-                && let Ok(loc) =
-                    Self::expert_aegon_loc(weights, layer, en, grp.expert as usize)
+                && en.is_aegon()
+                && let Ok(loc) = Self::expert_aegon_loc(weights, layer, eid)
                 && loc.aligned_4k
             {
                 MissJob {
                     dst,
-                    g_src: 0,
-                    u_src: 0,
-                    d_src: 0,
+                    src: ExpertSrc::ZERO,
                     file_offset: loc.file_offset,
                     payload_len: loc.payload_len,
                     padded_len: loc.padded_len,
                     aligned_4k: true,
                 }
             } else {
-                let (g_src, u_src, d_src) =
-                    Self::expert_src_ptrs(weights, layer, en, grp.expert as usize)?;
+                let exp_src = Self::expert_src(weights, layer, en, eid)?;
                 MissJob {
                     dst,
-                    g_src,
-                    u_src,
-                    d_src,
+                    src: exp_src,
                     file_offset: 0,
                     payload_len: 0,
                     padded_len: 0,
@@ -1760,21 +1910,12 @@ impl VkExpertCache {
     ///   dedicated big-core `O_DIRECT` thread (priority over queued `L+1` prefetches).
     /// - Legacy unaligned `.aegon` / GGUF / `AEGON_MOE_DIRECT_IO=0`: exact existing `MADV_WILLNEED`
     ///   + multi-threaded `CpuPool` mmap copy.
-    fn execute_miss_jobs(
-        &mut self,
-        pool: &CpuPool,
-        jobs: &[MissJob],
-        g_len: usize,
-        u_len: usize,
-        d_len: usize,
-        is_contiguous: bool,
-    ) -> Result<(), String> {
+    fn execute_miss_jobs(&mut self, pool: &CpuPool, jobs: &[MissJob]) -> Result<(), String> {
         if jobs.is_empty() {
             return Ok(());
         }
         self.les_stats.demand_flash_reads += jobs.len() as u64;
         if let (Some(df), Some(dio_pool)) = (&self.direct_file, &self.prefetch_pool)
-            && is_contiguous
             && jobs.iter().all(|j| j.aligned_4k)
         {
             let mut reqs = Vec::with_capacity(jobs.len());
@@ -1793,45 +1934,37 @@ impl VkExpertCache {
         }
         struct CopyCtx<'a> {
             jobs: &'a [MissJob],
-            g_len: usize,
-            u_len: usize,
-            d_len: usize,
-            is_contiguous: bool,
         }
         fn copy_worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
             let c = unsafe { &*(ctx_ptr as *const CopyCtx<'_>) };
-            let u_off = c.g_len;
-            let d_off = u_off + c.u_len;
-            let total = d_off + c.d_len;
             let mut i = tid;
             while i < c.jobs.len() {
                 let j = c.jobs[i];
                 let dst = j.dst as *mut u8;
-                if c.is_contiguous {
-                    madvise_willneed(j.g_src as *const u8, total);
+                let s = j.src;
+                if s.is_contiguous {
+                    madvise_willneed(s.g_src as *const u8, s.total_len);
                     unsafe {
-                        ptr::copy_nonoverlapping(j.g_src as *const u8, dst, total);
+                        ptr::copy_nonoverlapping(s.g_src as *const u8, dst, s.total_len);
                     }
                 } else {
-                    madvise_willneed(j.g_src as *const u8, c.g_len);
-                    madvise_willneed(j.u_src as *const u8, c.u_len);
-                    madvise_willneed(j.d_src as *const u8, c.d_len);
+                    madvise_willneed(s.g_src as *const u8, s.g_len);
+                    madvise_willneed(s.u_src as *const u8, s.u_len);
+                    madvise_willneed(s.d_src as *const u8, s.d_len);
                     unsafe {
-                        ptr::copy_nonoverlapping(j.g_src as *const u8, dst, c.g_len);
-                        ptr::copy_nonoverlapping(j.u_src as *const u8, dst.add(u_off), c.u_len);
-                        ptr::copy_nonoverlapping(j.d_src as *const u8, dst.add(d_off), c.d_len);
+                        ptr::copy_nonoverlapping(s.g_src as *const u8, dst, s.g_len);
+                        ptr::copy_nonoverlapping(s.u_src as *const u8, dst.add(s.g_len), s.u_len);
+                        ptr::copy_nonoverlapping(
+                            s.d_src as *const u8,
+                            dst.add(s.g_len + s.u_len),
+                            s.d_len,
+                        );
                     }
                 }
                 i += n_thr;
             }
         }
-        let ctx = CopyCtx {
-            jobs,
-            g_len,
-            u_len,
-            d_len,
-            is_contiguous,
-        };
+        let ctx = CopyCtx { jobs };
         if jobs.len() == 1 || pool.num_threads() <= 1 {
             copy_worker(0, 1, (&ctx as *const CopyCtx<'_>) as usize);
         } else {
@@ -1899,6 +2032,7 @@ pub struct Qwen4MoeVulkanModel {
     layers: Vec<VkQwen4Layer>,
     routers_f32: Vec<Vec<f32>>, // RAM-resident F32 router matrices [num_experts * hidden_size] for L+1 lookahead
     expert_names: Vec<ExpertNames>,
+    expert_layouts: [ExpertFormatLayout; 4],
     max_expert_bytes: usize,
     ple_weights: Vec<Option<PleLayerWeights>>,
     lm_slab: VkBuf,
@@ -1976,16 +2110,10 @@ pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) ->
             .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ffn_up_shexp.weight"))?)
             .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ffn_down_shexp.weight"))?);
 
-        let exps_g64 = format!("{p}.exps_q2g64");
-        let exps_g32 = format!("{p}.exps_q2g32");
-        if weights.has_tensor(&exps_g64) {
-            let gb = q2_g64_total_bytes(moe_inter, hs);
-            let db = q2_g64_total_bytes(hs, moe_inter);
-            max_expert_bytes = max_expert_bytes.max(2 * gb + db);
-        } else if weights.has_tensor(&exps_g32) {
-            let gb = q2_g32_total_bytes(moe_inter, hs);
-            let db = q2_g32_total_bytes(hs, moe_inter);
-            max_expert_bytes = max_expert_bytes.max(2 * gb + db);
+        if weights.has_aegon_experts(l) {
+            max_expert_bytes = max_expert_bytes
+                .max(weights.max_expert_bytes())
+                .max(weights.max_expert_padded_bytes());
         } else {
             let gb = match weights.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), 0)? {
                 TensorView::Gguf { bytes, .. } => bytes.len(),
@@ -2235,91 +2363,65 @@ impl Qwen4MoeVulkanModel {
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
-                let exps_g64_blob = format!("{p}.exps_q2g64");
-                let exps_blob = format!("{p}.exps_q2g32");
-                if weights.has_tensor(&exps_g64_blob) {
-                    let exps_had = weights.hadamard_log2(&exps_g64_blob);
+                if weights.has_aegon_experts(l) {
+                    let exps_had = weights.layer_expert_had_log2(l);
                     if exps_had != 0 && exps_had != 6 && exps_had != 7 {
-                        return Err(format!("unsupported had_log2={exps_had} on '{exps_g64_blob}'"));
+                        return Err(format!(
+                            "unsupported had_log2={exps_had} on layer {l} .aegon experts"
+                        ));
                     }
                     if exps_had > 0 {
                         let blk = 1usize << exps_had;
                         if cfg.hidden_size % blk != 0 || cfg.moe_intermediate_size % blk != 0 {
                             return Err(format!(
-                                "'{exps_g64_blob}' had_log2={exps_had} incompatible with hs={} moe_inter={}",
+                                "layer {l} .aegon experts had_log2={exps_had} incompatible with hs={} moe_inter={}",
                                 cfg.hidden_size, cfg.moe_intermediate_size
                             ));
                         }
                     }
-                    let g_bytes = q2_g64_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
-                    let u_bytes = g_bytes;
-                    let d_bytes = q2_g64_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
-                    let g_sc_off = q2_g64_scales_offset(cfg.moe_intermediate_size, cfg.hidden_size);
-                    let d_sc_off = q2_g64_scales_offset(cfg.hidden_size, cfg.moe_intermediate_size);
-                    let pad_bytes = weights
-                        .aegon_q2g64_expert_location(l, 0)
-                        .map(|loc| loc.padded_len)
-                        .unwrap_or(0);
+                    let expert_dtypes = weights.layer_expert_dtypes(l)?;
+                    if expert_dtypes.len() != cfg.num_experts {
+                        return Err(format!(
+                            "layer {l} .aegon expert_dtypes len {} != num_experts {}",
+                            expert_dtypes.len(),
+                            cfg.num_experts
+                        ));
+                    }
+                    let mut dtype_mask = 0u8;
+                    for &dt in &expert_dtypes {
+                        dtype_mask |= 1u8 << dt.fmt_id();
+                    }
+                    if cfg.hidden_size % 32 != 0 || cfg.moe_intermediate_size % 32 != 0 {
+                        return Err(format!(
+                            "layer {l} .aegon experts require hs/moe_inter multiples of 32 (got hs={} moe_inter={})",
+                            cfg.hidden_size, cfg.moe_intermediate_size
+                        ));
+                    }
+                    if (dtype_mask & (1u8 << ExpertDType::Q2G64.fmt_id())) != 0
+                        && (cfg.hidden_size % 64 != 0 || cfg.moe_intermediate_size % 64 != 0)
+                    {
+                        return Err(format!(
+                            "layer {l} Q2_G64 experts require hs/moe_inter multiples of 64 (got hs={} moe_inter={})",
+                            cfg.hidden_size, cfg.moe_intermediate_size
+                        ));
+                    }
                     max_expert_bytes = max_expert_bytes
-                        .max(g_bytes + u_bytes + d_bytes)
-                        .max(pad_bytes);
+                        .max(weights.max_expert_bytes())
+                        .max(weights.max_expert_padded_bytes());
                     expert_names.push(ExpertNames {
-                        is_aegon_q2g32: false,
-                        is_aegon_q2g64: true,
+                        is_aegon: true,
                         exps_had,
+                        expert_dtypes,
+                        dtype_mask,
                         gate: g_name,
                         up: u_name,
                         down: d_name,
                         gate_ty: GgmlType::Q2K,
                         up_ty: GgmlType::Q2K,
                         down_ty: GgmlType::Q2K,
-                        gate_bytes: g_bytes,
-                        up_bytes: u_bytes,
-                        down_bytes: d_bytes,
-                        gate_sc_off: g_sc_off,
-                        down_sc_off: d_sc_off,
-                    });
-                } else if weights.has_tensor(&exps_blob) {
-                    let exps_had = weights.hadamard_log2(&exps_blob);
-                    if exps_had != 0 && exps_had != 6 && exps_had != 7 {
-                        return Err(format!("unsupported had_log2={exps_had} on '{exps_blob}'"));
-                    }
-                    if exps_had > 0 {
-                        let blk = 1usize << exps_had;
-                        if cfg.hidden_size % blk != 0 || cfg.moe_intermediate_size % blk != 0 {
-                            return Err(format!(
-                                "'{exps_blob}' had_log2={exps_had} incompatible with hs={} moe_inter={}",
-                                cfg.hidden_size, cfg.moe_intermediate_size
-                            ));
-                        }
-                    }
-                    let g_bytes = q2_g32_total_bytes(cfg.moe_intermediate_size, cfg.hidden_size);
-                    let u_bytes = g_bytes;
-                    let d_bytes = q2_g32_total_bytes(cfg.hidden_size, cfg.moe_intermediate_size);
-                    let g_sc_off = q2_g32_scales_offset(cfg.moe_intermediate_size, cfg.hidden_size);
-                    let d_sc_off = q2_g32_scales_offset(cfg.hidden_size, cfg.moe_intermediate_size);
-                    let pad_bytes = weights
-                        .aegon_q2g32_expert_location(l, 0)
-                        .map(|loc| loc.padded_len)
-                        .unwrap_or(0);
-                    max_expert_bytes = max_expert_bytes
-                        .max(g_bytes + u_bytes + d_bytes)
-                        .max(pad_bytes);
-                    expert_names.push(ExpertNames {
-                        is_aegon_q2g32: true,
-                        is_aegon_q2g64: false,
-                        exps_had,
-                        gate: g_name,
-                        up: u_name,
-                        down: d_name,
-                        gate_ty: GgmlType::Q2K,
-                        up_ty: GgmlType::Q2K,
-                        down_ty: GgmlType::Q2K,
-                        gate_bytes: g_bytes,
-                        up_bytes: u_bytes,
-                        down_bytes: d_bytes,
-                        gate_sc_off: g_sc_off,
-                        down_sc_off: d_sc_off,
+                        gate_bytes: 0,
+                        up_bytes: 0,
+                        down_bytes: 0,
                     });
                 } else {
                     let inspect_exp = |name: &str| -> Result<(GgmlType, usize), String> {
@@ -2340,9 +2442,10 @@ impl Qwen4MoeVulkanModel {
                     let (down_ty, down_bytes) = inspect_exp(&d_name)?;
                     max_expert_bytes = max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
                     expert_names.push(ExpertNames {
-                        is_aegon_q2g32: false,
-                        is_aegon_q2g64: false,
+                        is_aegon: false,
                         exps_had: 0,
+                        expert_dtypes: Vec::new(),
+                        dtype_mask: 0,
                         gate: g_name,
                         up: u_name,
                         down: d_name,
@@ -2352,8 +2455,6 @@ impl Qwen4MoeVulkanModel {
                         gate_bytes,
                         up_bytes,
                         down_bytes,
-                        gate_sc_off: 0,
-                        down_sc_off: 0,
                     });
                 }
                 if cfg.has_ple(l) {
@@ -2439,6 +2540,29 @@ impl Qwen4MoeVulkanModel {
             return Err(e.to_string());
         }
 
+        let expert_layouts = [
+            ExpertFormatLayout::for_dtype(
+                ExpertDType::Q2G64,
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+            ),
+            ExpertFormatLayout::for_dtype(
+                ExpertDType::Q2G32,
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+            ),
+            ExpertFormatLayout::for_dtype(
+                ExpertDType::Q3G32,
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+            ),
+            ExpertFormatLayout::for_dtype(
+                ExpertDType::Q4G32,
+                cfg.hidden_size,
+                cfg.moe_intermediate_size,
+            ),
+        ];
+
         Ok(Self {
             weights,
             cfg,
@@ -2448,6 +2572,7 @@ impl Qwen4MoeVulkanModel {
             layers,
             routers_f32,
             expert_names,
+            expert_layouts,
             max_expert_bytes,
             ple_weights,
             lm_slab,
@@ -2502,6 +2627,7 @@ struct VkExpertGroup {
     m: u32,
     slab_idx: usize,
     byte_off: usize,
+    dtype: ExpertDType,
 }
 
 struct BatchWorkspace {
@@ -2560,7 +2686,12 @@ struct BatchWorkspace {
 }
 
 impl BatchWorkspace {
-    fn new(model: &Qwen4MoeVulkanModel, bmax: usize, has_logits: bool) -> Result<Self, String> {
+    fn new(
+        model: &Qwen4MoeVulkanModel,
+        bmax: usize,
+        has_logits: bool,
+        full_hidden_io: bool,
+    ) -> Result<Self, String> {
         let cfg = &model.cfg;
         let vk = &model.vk;
         let hs = cfg.hidden_size;
@@ -2627,7 +2758,8 @@ impl BatchWorkspace {
         let io_h_streams_f32 = icur; icur = align16(icur + (bmax * hc_hs) as u32);
         let io_router_f32 = icur; icur = align16(icur + (bmax * cfg.num_experts) as u32);
         let io_shdot_f32 = icur; icur = align16(icur + bmax as u32);
-        let io_hidden_f32 = icur; icur = align16(icur + hs as u32);
+        let hidden_slots = if full_hidden_io { bmax } else { 1 };
+        let io_hidden_f32 = icur; icur = align16(icur + (hidden_slots * hs) as u32);
         let io_meta_u32 = icur; icur = align16(icur + (meta_total_bytes / 4) as u32);
         let io_logits_f32 = icur;
         let io_total_f32 = if has_logits {
@@ -2753,11 +2885,20 @@ pub struct Qwen4MoeVulkanSession {
     io_exp_w_f32: u32,
     io_hidden_f32: u32,
     io_logits_f32: u32,
+    cal_dump: Option<Box<CalDumpWriter>>,
     profile: bool,
     prof_tokens: u64,
     prof_gpu_us: u64,
     prof_miss_us: u64,
     prof_ple_us: u64,
+    vk_prof_totals: std::collections::BTreeMap<&'static str, f64>,
+    vk_prof_pre_toks: u64,
+    vk_prof_dec_toks: u64,
+    vk_prof_pre_groups: [u64; 4],
+    vk_prof_pre_m2_groups: [u64; 4],
+    vk_prof_pre_assigns: [u64; 4],
+    vk_prof_pre_m2_assigns: [u64; 4],
+    vk_prof_dec_assigns: [u64; 4],
     total_routed_assignments: u64,
     total_unique_expert_reads: u64,
     // PLE CPU scratch
@@ -2904,6 +3045,8 @@ impl Qwen4MoeVulkanSession {
             Arc::clone(&model.vk),
             &model.weights,
             &model.expert_names,
+            hs,
+            moe_inter,
             cfg.num_hidden_layers,
             cfg.num_experts,
             cfg.num_experts_per_tok,
@@ -2946,6 +3089,16 @@ impl Qwen4MoeVulkanSession {
         let profile = std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false)
             || moe_prof::on();
         let logits_hash_enabled = logits_hash_env_enabled();
+        let cal_dump = match std::env::var("AEGON_CAL_DUMP") {
+            Ok(dir) if !dir.trim().is_empty() => Some(Box::new(CalDumpWriter::create(
+                Path::new(dir.trim()),
+                cfg.num_hidden_layers,
+                hs,
+                top_k,
+                cfg.num_experts,
+            )?)),
+            _ => None,
+        };
 
         let ple_state = if !cfg.ple_layers.is_empty() {
             let dilation = cfg.ple_ngram_size;
@@ -3019,11 +3172,20 @@ impl Qwen4MoeVulkanSession {
             io_exp_w_f32,
             io_hidden_f32,
             io_logits_f32,
+            cal_dump,
             profile,
             prof_tokens: 0,
             prof_gpu_us: 0,
             prof_miss_us: 0,
             prof_ple_us: 0,
+            vk_prof_totals: std::collections::BTreeMap::new(),
+            vk_prof_pre_toks: 0,
+            vk_prof_dec_toks: 0,
+            vk_prof_pre_groups: [0; 4],
+            vk_prof_pre_m2_groups: [0; 4],
+            vk_prof_pre_assigns: [0; 4],
+            vk_prof_pre_m2_assigns: [0; 4],
+            vk_prof_dec_assigns: [0; 4],
             total_routed_assignments: 0,
             total_unique_expert_reads: 0,
             h_streams_host: vec![0.0f32; hc_hs],
@@ -3066,6 +3228,43 @@ impl Qwen4MoeVulkanSession {
             ple.prev_tokens = [self.model.cfg.ple_eos_token_id; 2];
             ple.conv_hist.fill(0.0);
             ple.ring_pos = 0;
+        }
+    }
+
+    /// Opt-in debug calibration capture into `dir` (equivalent to `AEGON_CAL_DUMP=<dir>`).
+    pub fn enable_cal_dump(&mut self, dir: &Path) -> Result<(), String> {
+        let cfg = &self.model.cfg;
+        let writer = CalDumpWriter::create(
+            dir,
+            cfg.num_hidden_layers,
+            cfg.hidden_size,
+            cfg.num_experts_per_tok,
+            cfg.num_experts,
+        )?;
+        // Drop any cached verify workspace so it reallocates with full `io_hidden_f32` if used.
+        if let Some(ws) = self.verify_ws.take() {
+            ws.free(&self.model.vk);
+        }
+        self.cal_dump = Some(Box::new(writer));
+        Ok(())
+    }
+
+    /// Flush calibration dump streams and return the captured token count (or 0 if disabled).
+    pub fn flush_cal_dump(&mut self) -> Result<u64, String> {
+        if let Some(cal) = &mut self.cal_dump {
+            cal.flush()?;
+            let counts = cal.tokens_per_layer();
+            let first = counts.first().copied().unwrap_or(0);
+            for (l, &c) in counts.iter().enumerate() {
+                if c != first {
+                    return Err(format!(
+                        "AEGON_CAL_DUMP: layer {l} captured {c} tokens != layer 0 ({first})"
+                    ));
+                }
+            }
+            Ok(first)
+        } else {
+            Ok(0)
         }
     }
 
@@ -3476,7 +3675,7 @@ impl Qwen4MoeVulkanSession {
         if exps_had > 0 && exps_had != shexp_in_had {
             vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mixed, self.off_exp_in_rot, hs, exps_had)?;
         }
-        if self.lookahead && l + 1 < cfg.num_hidden_layers {
+        if self.cal_dump.is_some() || (self.lookahead && l + 1 < cfg.num_hidden_layers) {
             vk.barrier_transfer();
             vk.cmd_copy(
                 &self.act_buf,
@@ -3518,13 +3717,14 @@ impl Qwen4MoeVulkanSession {
     }
 
     /// Record Shared Expert MLP (if `run_shared`) + subset of routed experts selected by `mask`
-    /// (`bit k == 1` runs expert `k`). Uses fused `vk_q2g32_gemv_glu` for `.aegon` Q2_G32 experts
-    /// (cutting 1 full GPU barrier + SwiGLU dispatch + 8 `up` dispatches per layer!).
+    /// (`bit k == 1` runs expert `k`). Uses fused `*_gemv_glu` for `.aegon` experts
+    /// (`Q2_G64` / `Q2_G32` / `Q3_G32` / `Q4_G32`) and separate gate+up+SwiGLU for GGUF experts.
     fn record_experts_subset(
         &self,
         l: usize,
         run_shared: bool,
         mask: u16,
+        selected: &[(usize, f32)],
         exp_locs: &[(usize, usize)],
     ) -> Result<(), String> {
         let model = &self.model;
@@ -3536,8 +3736,8 @@ impl Qwen4MoeVulkanSession {
         let top_k = cfg.num_experts_per_tok;
         let moe_inter = cfg.moe_intermediate_size as u32;
         let en = &model.expert_names[l];
-        let gate_words = (en.gate_bytes / 4) as u32;
-        let up_words = (en.up_bytes / 4) as u32;
+        let gguf_gate_words = (en.gate_bytes / 4) as u32;
+        let gguf_up_words = (en.up_bytes / 4) as u32;
         let p_gate = if en.gate_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
         let p_up = if en.up_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
         let p_down = if en.down_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
@@ -3552,7 +3752,7 @@ impl Qwen4MoeVulkanSession {
             self.off_exp_in_rot
         };
 
-        // Wave 1: Shared Expert fused gate+up+SiLU + selected routed experts (fused Q2_G32 GLU or Q2K/Q4K gate+up)
+        // Wave 1: Shared Expert fused gate+up+SiLU + selected routed experts (fused .aegon GLU or GGUF gate+up)
         if run_shared {
             vk.dispatch_mat_gemv_glu(
                 slab,
@@ -3566,29 +3766,107 @@ impl Qwen4MoeVulkanSession {
                 0,
             )?;
         }
-        for k in 0..top_k {
-            if (mask & (1u16 << k)) == 0 {
-                continue;
-            }
-            let (slab_idx, byte_off) = exp_locs[k];
-            let eslab = &self.expert_cache.slabs[slab_idx];
-            let base_w = (byte_off / 4) as u32;
-            let k_off = (k as u32) * moe_inter;
-            if en.is_aegon_q2() {
-                let g_sc_w = (en.gate_sc_off / 4) as u32;
-                let push = Q2g32GemvGluPush {
-                    rows: moe_inter, cols: hs,
-                    g_qs_word_off: base_w, g_sc_word_off: base_w + g_sc_w,
-                    u_qs_word_off: base_w + gate_words, u_sc_word_off: base_w + gate_words + g_sc_w,
-                    x_vec4_off: exp_in_off / 4, y_f32_off: self.off_exp_act + k_off,
-                    mode: 0,
-                };
-                if en.is_aegon_q2g64 {
-                    vk.cmd_q2g64_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
-                } else {
-                    vk.cmd_q2g32_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+        if en.is_aegon() {
+            for &dt in &ExpertDType::ALL {
+                if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
+                    continue;
                 }
-            } else {
+                let lay = &model.expert_layouts[dt.fmt_id() as usize];
+                for k in 0..top_k {
+                    if (mask & (1u16 << k)) == 0 || en.dtype_of(selected[k].0) != dt {
+                        continue;
+                    }
+                    let (slab_idx, byte_off) = exp_locs[k];
+                    let eslab = &self.expert_cache.slabs[slab_idx];
+                    let base_w = (byte_off / 4) as u32;
+                    let k_off = (k as u32) * moe_inter;
+                    match dt {
+                        ExpertDType::Q2G64 => {
+                            vk.dispatch(
+                                &vk.p_q2g64_moe_gemm_glu,
+                                &[eslab, &self.act_buf, &self.act_buf, &self.act_buf],
+                                &Q2g32GemmGluPush {
+                                    rows: moe_inter,
+                                    cols: hs,
+                                    g_qs_word_off: base_w,
+                                    g_sc_word_off: base_w + lay.gate_sc_words,
+                                    u_qs_word_off: base_w + lay.gate_words,
+                                    u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                    x_vec4_off: exp_in_off / 4,
+                                    y_f32_off: self.off_exp_act + k_off,
+                                    batch: 1,
+                                    y_row_stride: moe_inter,
+                                    idx_off: 0xFFFF_FFFF,
+                                },
+                                ((moe_inter + 3) / 4).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q2G32 => {
+                            let push = Q2g32GemvGluPush {
+                                rows: moe_inter,
+                                cols: hs,
+                                g_qs_word_off: base_w,
+                                g_sc_word_off: base_w + lay.gate_sc_words,
+                                u_qs_word_off: base_w + lay.gate_words,
+                                u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                x_vec4_off: exp_in_off / 4,
+                                y_f32_off: self.off_exp_act + k_off,
+                                mode: 0,
+                            };
+                            vk.cmd_q2g32_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
+                        ExpertDType::Q3G32 => {
+                            vk.dispatch(
+                                &vk.p_q3g32_moe_gemm_glu,
+                                &[eslab, &self.act_buf, &self.act_buf, &self.act_buf],
+                                &Q3g32GemmGluPush {
+                                    rows: moe_inter,
+                                    cols: hs,
+                                    g_qs_word_off: base_w,
+                                    g_hi1_word_off: base_w + lay.gate_hi1_words,
+                                    g_sc_word_off: base_w + lay.gate_sc_words,
+                                    u_qs_word_off: base_w + lay.gate_words,
+                                    u_hi1_word_off: base_w + lay.gate_words + lay.gate_hi1_words,
+                                    u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                    x_vec4_off: exp_in_off / 4,
+                                    y_f32_off: self.off_exp_act + k_off,
+                                    batch: 1,
+                                    y_row_stride: moe_inter,
+                                    idx_off: 0xFFFF_FFFF,
+                                },
+                                ((moe_inter + 3) / 4).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q4G32 => {
+                            let push = Q4GemvGluPush {
+                                rows: moe_inter,
+                                cols: hs,
+                                g_qs_word_off: base_w,
+                                g_sc_word_off: base_w + lay.gate_sc_words,
+                                u_qs_word_off: base_w + lay.gate_words,
+                                u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                x_vec4_off: exp_in_off / 4,
+                                y_f32_off: self.off_exp_act + k_off,
+                                mode: 0,
+                            };
+                            vk.dispatch_q4_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
+                    }
+                }
+            }
+        } else {
+            for k in 0..top_k {
+                if (mask & (1u16 << k)) == 0 {
+                    continue;
+                }
+                let (slab_idx, byte_off) = exp_locs[k];
+                let eslab = &self.expert_cache.slabs[slab_idx];
+                let base_w = (byte_off / 4) as u32;
+                let k_off = (k as u32) * moe_inter;
                 vk.dispatch(
                     p_gate,
                     &[eslab, &self.act_buf, &self.act_buf],
@@ -3603,16 +3881,19 @@ impl Qwen4MoeVulkanSession {
                     &[eslab, &self.act_buf, &self.act_buf],
                     &Q2kGemvPush {
                         rows: moe_inter, cols: hs,
-                        w_word_off: base_w + gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
+                        w_word_off: base_w + gguf_gate_words, x_f32_off: self.off_mixed, y_f32_off: self.off_exp_up + k_off, alpha: 1.0,
                     },
                     (moe_inter + 3) / 4, 1, 1,
                 )?;
             }
         }
         vk.barrier();
+        if vk.is_profiling() {
+            vk.prof_mark(if l < 22 { "dec_w1_lo" } else { "dec_w1_hi" });
+        }
 
-        // Wave 2a: SwiGLU needed ONLY for non-.aegon GGUF Q2_K/Q4_K experts (already fused for Q2_G32/Q2_G64!)
-        if !en.is_aegon_q2() && mask != 0 {
+        // Wave 2a: SwiGLU needed ONLY for non-.aegon GGUF Q2_K/Q4_K experts (already fused for all .aegon formats!)
+        if !en.is_aegon() && mask != 0 {
             for k in 0..top_k {
                 if (mask & (1u16 << k)) == 0 {
                     continue;
@@ -3630,7 +3911,7 @@ impl Qwen4MoeVulkanSession {
 
         // Wave 2b: In-place FWHT rotation for down-projection inputs (concurrently across shared + active experts!)
         let rot_shexp_down = run_shared && layer.shexp_down.had_log2 > 0;
-        let rot_exps_down = en.is_aegon_q2() && en.exps_had > 0 && mask != 0;
+        let rot_exps_down = en.is_aegon() && en.exps_had > 0 && mask != 0;
         if rot_shexp_down || rot_exps_down {
             if rot_shexp_down {
                 vk.cmd_fwht(
@@ -3652,6 +3933,9 @@ impl Qwen4MoeVulkanSession {
                 }
             }
             vk.barrier();
+            if vk.is_profiling() {
+                vk.prof_mark("dec_w2b_fwht");
+            }
         }
 
         // Wave 3: Shared Expert down + selected routed experts down concurrently!
@@ -3668,36 +3952,105 @@ impl Qwen4MoeVulkanSession {
                 0,
             )?;
         }
-        for k in 0..top_k {
-            if (mask & (1u16 << k)) == 0 {
-                continue;
-            }
-            let (slab_idx, byte_off) = exp_locs[k];
-            let eslab = &self.expert_cache.slabs[slab_idx];
-            let base_w = (byte_off / 4) as u32;
-            if en.is_aegon_q2() {
-                let d_sc_w = (en.down_sc_off / 4) as u32;
-                let d_base = base_w + gate_words + up_words;
-                let push = Q2g32GemvPush {
-                    rows: hs, cols: moe_inter,
-                    qs_word_off: d_base, sc_word_off: d_base + d_sc_w,
-                    x_vec4_off: (self.off_exp_act + (k as u32) * moe_inter) / 4,
-                    y_f32_off: self.off_exp_down + (k as u32) * hs,
-                    alpha: 1.0,
-                    add_to_y: 0,
-                };
-                if en.is_aegon_q2g64 {
-                    vk.cmd_q2g64_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
-                } else {
-                    vk.cmd_q2g32_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+        if en.is_aegon() {
+            for &dt in &ExpertDType::ALL {
+                if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
+                    continue;
                 }
-            } else {
+                let lay = &model.expert_layouts[dt.fmt_id() as usize];
+                for k in 0..top_k {
+                    if (mask & (1u16 << k)) == 0 || en.dtype_of(selected[k].0) != dt {
+                        continue;
+                    }
+                    let (slab_idx, byte_off) = exp_locs[k];
+                    let eslab = &self.expert_cache.slabs[slab_idx];
+                    let base_w = (byte_off / 4) as u32;
+                    let d_base = base_w + lay.gate_words + lay.up_words;
+                    let x_vec4_off = (self.off_exp_act + (k as u32) * moe_inter) / 4;
+                    let y_f32_off = self.off_exp_down + (k as u32) * hs;
+                    match dt {
+                        ExpertDType::Q2G64 => {
+                            vk.dispatch(
+                                &vk.p_q2g64_moe_gemv,
+                                &[eslab, &self.act_buf, &self.act_buf],
+                                &Q2g32GemvPush {
+                                    rows: hs,
+                                    cols: moe_inter,
+                                    qs_word_off: d_base,
+                                    sc_word_off: d_base + lay.down_sc_words,
+                                    x_vec4_off,
+                                    y_f32_off,
+                                    alpha: 1.0,
+                                    add_to_y: 0,
+                                },
+                                ((hs + 15) / 16).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q2G32 => {
+                            let push = Q2g32GemvPush {
+                                rows: hs,
+                                cols: moe_inter,
+                                qs_word_off: d_base,
+                                sc_word_off: d_base + lay.down_sc_words,
+                                x_vec4_off,
+                                y_f32_off,
+                                alpha: 1.0,
+                                add_to_y: 0,
+                            };
+                            vk.cmd_q2g32_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
+                        ExpertDType::Q3G32 => {
+                            vk.dispatch(
+                                &vk.p_q3g32_moe_gemv,
+                                &[eslab, &self.act_buf, &self.act_buf],
+                                &Q3g32GemvPush {
+                                    rows: hs,
+                                    cols: moe_inter,
+                                    qs_word_off: d_base,
+                                    hi1_word_off: d_base + lay.down_hi1_words,
+                                    sc_word_off: d_base + lay.down_sc_words,
+                                    x_vec4_off,
+                                    y_f32_off,
+                                    alpha: 1.0,
+                                    add_to_y: 0,
+                                },
+                                ((hs + 15) / 16).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q4G32 => {
+                            let push = Q4GemvPush {
+                                rows: hs,
+                                cols: moe_inter,
+                                qs_word_off: d_base,
+                                sc_word_off: d_base + lay.down_sc_words,
+                                x_vec4_off,
+                                y_f32_off,
+                                alpha: 1.0,
+                                add_to_y: 0,
+                            };
+                            vk.dispatch_q4_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
+                    }
+                }
+            }
+        } else {
+            for k in 0..top_k {
+                if (mask & (1u16 << k)) == 0 {
+                    continue;
+                }
+                let (slab_idx, byte_off) = exp_locs[k];
+                let eslab = &self.expert_cache.slabs[slab_idx];
+                let base_w = (byte_off / 4) as u32;
                 vk.dispatch(
                     p_down,
                     &[eslab, &self.act_buf, &self.act_buf],
                     &Q2kGemvPush {
                         rows: hs, cols: moe_inter,
-                        w_word_off: base_w + gate_words + up_words,
+                        w_word_off: base_w + gguf_gate_words + gguf_up_words,
                         x_f32_off: self.off_exp_act + (k as u32) * moe_inter,
                         y_f32_off: self.off_exp_down + (k as u32) * hs,
                         alpha: 1.0,
@@ -3832,8 +4185,8 @@ impl Qwen4MoeVulkanSession {
 
         let mut selected = [(0usize, 0.0f32); 16];
         let mut exp_locs = [(0usize, 0usize); 16];
-        let mut stg_copies: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(top_k);
-        let mut pf_stg_copies: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(top_k);
+        let mut stg_copies: Vec<StagingCopy> = Vec::with_capacity(top_k);
+        let mut pf_stg_copies: Vec<StagingCopy> = Vec::with_capacity(top_k);
         let mut pending_slots: Vec<PendingSlotInfo> = Vec::with_capacity(top_k);
         let mut trunk_already_run = false;
 
@@ -3857,11 +4210,19 @@ impl Qwen4MoeVulkanSession {
                     if self.profile { self.prof_ple_us += t_ple.elapsed().as_micros() as u64; }
                 }
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h_streams as usize * 4, hc_hs * 4);
                 vk.barrier_transfer();
                 self.record_layer_trunk(l, pos)?;
+                if do_vk_prof { vk.prof_mark("dec_trunk_solo"); }
                 vk.submit_and_wait()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             }
 
@@ -3915,6 +4276,15 @@ impl Qwen4MoeVulkanSession {
             };
 
             // Snapshot layer l's HC-mixed hidden state BEFORE submitting any GPU batch that writes io_buf!
+            if let Some(cal) = &mut self.cal_dump {
+                let x_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize),
+                        hs,
+                    )
+                };
+                cal.record_token(l, x_slice, top_slice, 1.0)?;
+            }
             if self.lookahead && l + 1 < cfg.num_hidden_layers {
                 unsafe {
                     let src = (self.io_buf.mapped as *const f32).add(self.io_hidden_f32 as usize);
@@ -3932,6 +4302,11 @@ impl Qwen4MoeVulkanSession {
 
             // Phase 1 (< 2 us): partition hits / prefetch-pending / misses via ExpertCache::plan_single
             let en = &model.expert_names[l];
+            if vk.is_profiling() && en.is_aegon() {
+                for &(eid, _) in top_slice {
+                    self.vk_prof_dec_assigns[en.dtype_of(eid).fmt_id() as usize] += 1;
+                }
+            }
             self.total_routed_assignments += top_k as u64;
             self.total_unique_expert_reads += top_k as u64;
             let (hit_mask, miss_jobs, n_misses) = self.expert_cache.plan_resolve(
@@ -3950,22 +4325,20 @@ impl Qwen4MoeVulkanSession {
                 // ASYNC OVERLAP: launch GPU Batch A (Shared Expert + all HIT experts) WHILE CPU
                 // reads missed experts + waits on any in-flight PrefetchPending slots in parallel!
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
                 vk.barrier_transfer();
-                self.record_experts_subset(l, true, hit_mask, &exp_locs[..top_k])?;
+                if do_vk_prof { vk.prof_mark("dec_upload"); }
+                self.record_experts_subset(l, true, hit_mask, top_slice, &exp_locs[..top_k])?;
+                if do_vk_prof { vk.prof_mark(if l < 22 { "dec_w3_lo" } else { "dec_w3_hi" }); }
                 vk.submit_async()?;
 
                 let t_miss = std::time::Instant::now();
                 if n_misses > 0 {
-                    self.expert_cache.execute_miss_jobs(
-                        &self.pool,
-                        &miss_jobs[..n_misses],
-                        en.gate_bytes,
-                        en.up_bytes,
-                        en.down_bytes,
-                        en.is_aegon_q2(),
-                    )?;
+                    self.expert_cache
+                        .execute_miss_jobs(&self.pool, &miss_jobs[..n_misses])?;
                 }
                 for info in pending_slots.drain(..) {
                     self.expert_cache.finish_pending_slot(
@@ -3979,23 +4352,30 @@ impl Qwen4MoeVulkanSession {
                 if self.profile { self.prof_miss_us += t_miss.elapsed().as_micros() as u64; }
 
                 vk.wait_fence()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
 
                 // GPU Batch B: readback evicted dGPU slots -> upload staging (dGPU only) + run remaining experts + reduce + inject + next trunk!
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 if !stg_copies.is_empty() || !pf_stg_copies.is_empty() {
                     self.expert_cache
                         .record_dgpu_demote_copies(&stg_copies, &pf_stg_copies);
-                    let stride = self.expert_cache.slot_stride;
-                    for &(soff, dst_slab, dst_off, _) in &stg_copies {
-                        vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
+                    for c in &stg_copies {
+                        vk.cmd_copy(&self.expert_cache.staging, c.src_off, &self.expert_cache.slabs[c.dst_slab], c.dst_off, c.len);
                     }
-                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
-                        vk.cmd_copy(&self.expert_cache.prefetch_staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
+                    for c in &pf_stg_copies {
+                        vk.cmd_copy(&self.expert_cache.prefetch_staging, c.src_off, &self.expert_cache.slabs[c.dst_slab], c.dst_off, c.len);
                     }
                     vk.barrier_transfer();
+                    if do_vk_prof { vk.prof_mark("dec_upload"); }
                 }
-                self.record_experts_subset(l, false, miss_mask, &exp_locs[..top_k])?;
+                self.record_experts_subset(l, false, miss_mask, top_slice, &exp_locs[..top_k])?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark(if l < 22 { "dec_w3_lo" } else { "dec_w3_hi" }); }
 
                 // Wave 4: ONE fused shared-expert scale + top_k MoE reduction + 4-stream HC injection!
                 vk.dispatch(
@@ -4008,6 +4388,7 @@ impl Qwen4MoeVulkanSession {
                     (hs as u32 + 63) / 64, 1, 1,
                 )?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark("dec_reduce"); }
 
                 let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
                 if can_fuse_next {
@@ -4033,11 +4414,17 @@ impl Qwen4MoeVulkanSession {
                     }
                     trunk_already_run = false;
                 }
+                if do_vk_prof { vk.prof_mark(if can_fuse_next { "dec_trunk_fused" } else { "dec_lm_or_copy" }); }
                 vk.submit_async()?;
                 // Overlap L+1 router prediction & async UFS prefetch submission with GPU Batch B + L+1 trunk!
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 self.expert_cache.finish_dgpu_demotes();
                 self.expert_cache.release_pf_staging();
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
@@ -4046,14 +4433,8 @@ impl Qwen4MoeVulkanSession {
                 if n_misses > 0 || !pending_slots.is_empty() {
                     let t_miss = std::time::Instant::now();
                     if n_misses > 0 {
-                        self.expert_cache.execute_miss_jobs(
-                            &self.pool,
-                            &miss_jobs[..n_misses],
-                            en.gate_bytes,
-                            en.up_bytes,
-                            en.down_bytes,
-                            en.is_aegon_q2(),
-                        )?;
+                        self.expert_cache
+                            .execute_miss_jobs(&self.pool, &miss_jobs[..n_misses])?;
                     }
                     for info in pending_slots.drain(..) {
                         self.expert_cache.finish_pending_slot(
@@ -4068,23 +4449,26 @@ impl Qwen4MoeVulkanSession {
                 }
 
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
                 if !stg_copies.is_empty() || !pf_stg_copies.is_empty() {
                     self.expert_cache
                         .record_dgpu_demote_copies(&stg_copies, &pf_stg_copies);
-                    let stride = self.expert_cache.slot_stride;
-                    for &(soff, dst_slab, dst_off, _) in &stg_copies {
-                        vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
+                    for c in &stg_copies {
+                        vk.cmd_copy(&self.expert_cache.staging, c.src_off, &self.expert_cache.slabs[c.dst_slab], c.dst_off, c.len);
                     }
-                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
-                        vk.cmd_copy(&self.expert_cache.prefetch_staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
+                    for c in &pf_stg_copies {
+                        vk.cmd_copy(&self.expert_cache.prefetch_staging, c.src_off, &self.expert_cache.slabs[c.dst_slab], c.dst_off, c.len);
                     }
                 }
                 vk.barrier_transfer();
+                if do_vk_prof { vk.prof_mark("dec_upload"); }
 
-                self.record_experts_subset(l, true, all_mask, &exp_locs[..top_k])?;
+                self.record_experts_subset(l, true, all_mask, top_slice, &exp_locs[..top_k])?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark(if l < 22 { "dec_w3_lo" } else { "dec_w3_hi" }); }
 
                 vk.dispatch(
                     &vk.p_hc_ops,
@@ -4096,6 +4480,7 @@ impl Qwen4MoeVulkanSession {
                     (hs as u32 + 63) / 64, 1, 1,
                 )?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark("dec_reduce"); }
 
                 let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
                 if can_fuse_next {
@@ -4121,10 +4506,16 @@ impl Qwen4MoeVulkanSession {
                     }
                     trunk_already_run = false;
                 }
+                if do_vk_prof { vk.prof_mark(if can_fuse_next { "dec_trunk_fused" } else { "dec_lm_or_copy" }); }
                 vk.submit_async()?;
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 self.expert_cache.finish_dgpu_demotes();
                 self.expert_cache.release_pf_staging();
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
@@ -4132,6 +4523,9 @@ impl Qwen4MoeVulkanSession {
         }
 
         self.pos += 1;
+        if vk.is_profiling() {
+            self.vk_prof_dec_toks += 1;
+        }
         if self.profile {
             self.prof_tokens += 1;
         }
@@ -4981,7 +5375,16 @@ impl Qwen4MoeVulkanSession {
             b_u,
             1,
         )?;
-        if self.lookahead && l + 1 < cfg.num_hidden_layers {
+        if self.cal_dump.is_some() {
+            vk.barrier_transfer();
+            vk.cmd_copy(
+                &ws.act_buf,
+                ws.off_mixed as usize * 4,
+                &ws.io_buf,
+                ws.io_hidden_f32 as usize * 4,
+                (b_u as usize) * (hs as usize) * 4,
+            );
+        } else if self.lookahead && l + 1 < cfg.num_hidden_layers {
             vk.barrier_transfer();
             // Copy representative token's HC-mixed hidden state (token 0 for verify B<=4, last token for prefill)
             let rep_tok = if b_u <= 4 { 0 } else { b_u - 1 };
@@ -4994,6 +5397,68 @@ impl Qwen4MoeVulkanSession {
             );
         }
         Ok(())
+    }
+
+    #[inline]
+    fn dtype_uses_dp4a(vk: &VkContext, b_u: u32, dt: ExpertDType) -> bool {
+        if !Self::use_moe_dp4a(vk, b_u) {
+            return false;
+        }
+        match dt {
+            ExpertDType::Q2G64 => {
+                vk.p_q2g64_gemm_dp4a.is_some() || vk.p_q2g64_gemm_dp4a_tiled.is_some()
+            }
+            ExpertDType::Q2G32 => {
+                vk.p_q2g32_gemm_dp4a.is_some() && vk.p_q2g32_gemm_dp4a_glu.is_some()
+            }
+            ExpertDType::Q3G32 => {
+                vk.p_q3g32_gemm_dp4a.is_some() || vk.p_q3g32_gemm_dp4a_tiled.is_some()
+            }
+            ExpertDType::Q4G32 => {
+                vk.p_q4_gemm_dp4a.is_some() || vk.p_q4_gemm_dp4a_tiled.is_some()
+            }
+        }
+    }
+
+    fn dispatch_q4_expert_dp4a(
+        vk: &VkContext,
+        eslab: &VkBuf,
+        ws: &BatchWorkspace,
+        push: &Q4GemmDp4aPush,
+    ) -> Result<(), String> {
+        if push.batch >= 8 {
+            if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
+                return vk.dispatch(
+                    p_tiled,
+                    &[eslab, &ws.q_buf, &ws.m_buf, &ws.act_buf],
+                    push,
+                    ((push.rows + 31) / 32).min(65535),
+                    (push.batch + 31) / 32,
+                    1,
+                );
+            }
+        }
+        if let Some(p_dp4a) = &vk.p_q4_gemm_dp4a {
+            vk.dispatch(
+                p_dp4a,
+                &[eslab, &ws.q_buf, &ws.m_buf, &ws.act_buf],
+                push,
+                ((push.rows + 3) / 4).min(65535),
+                (push.batch + 3) / 4,
+                1,
+            )
+        } else if let Some(p_tiled) = &vk.p_q4_gemm_dp4a_tiled {
+            vk.dispatch(
+                p_tiled,
+                &[eslab, &ws.q_buf, &ws.m_buf, &ws.act_buf],
+                push,
+                ((push.rows + 31) / 32).min(65535),
+                (push.batch + 31) / 32,
+                1,
+            )
+        } else {
+            Err("Q4_G32 expert DP4A pipeline unavailable".into())
+        }
     }
 
     /// Record Shared Expert (if `run_shared`) + a contiguous wave of grouped routed experts (`groups`).
@@ -5019,23 +5484,28 @@ impl Qwen4MoeVulkanSession {
         let sh_inter = cfg.shared_expert_intermediate_size as u32;
         let moe_inter = cfg.moe_intermediate_size as u32;
         let en = &model.expert_names[l];
-        let gate_words = (en.gate_bytes / 4) as u32;
-        let up_words = (en.up_bytes / 4) as u32;
+        let gguf_gate_words = (en.gate_bytes / 4) as u32;
+        let gguf_up_words = (en.up_bytes / 4) as u32;
         let p_gate = if en.gate_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
         let p_up = if en.up_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
         let p_down = if en.down_ty == GgmlType::Q4K { &vk.p_q4k_gemv } else { &vk.p_q2k_gemv };
 
-        let use_q2_dp4a = Self::use_moe_dp4a(vk, b_u)
-            && ((en.is_aegon_q2g32
-                && vk.p_q2g32_gemm_dp4a.is_some()
-                && vk.p_q2g32_gemm_dp4a_glu.is_some())
-                || (en.is_aegon_q2g64
-                    && (vk.p_q2g64_gemm_dp4a.is_some() || vk.p_q2g64_gemm_dp4a_tiled.is_some())));
-        let exps_had = if en.is_aegon_q2() { en.exps_had } else { 0 };
+        let mut dt_dp4a = [false; 4];
+        let mut layer_any_dp4a = false;
+        if en.is_aegon() {
+            for &dt in &ExpertDType::ALL {
+                if (en.dtype_mask & (1u8 << dt.fmt_id())) != 0 {
+                    let ok = Self::dtype_uses_dp4a(vk, b_u, dt);
+                    dt_dp4a[dt.fmt_id() as usize] = ok;
+                    layer_any_dp4a |= ok;
+                }
+            }
+        }
+        let exps_had = if en.is_aegon() { en.exps_had } else { 0 };
         let exp_in_off = if exps_had > 0 { ws.off_exp_in_rot } else { ws.off_mixed };
 
         // Step 0 (once per layer): rotate routed expert input (if exps_had > 0), quantize & gather Q8
-        // for routed experts (if use_q2_dp4a), and launch Shared Expert gate+up!
+        // for routed experts (if any format in this layer uses DP4A), and launch Shared Expert gate+up!
         if do_quant_and_gather {
             if exps_had > 0 {
                 vk.cmd_fwht(
@@ -5048,7 +5518,7 @@ impl Qwen4MoeVulkanSession {
                 )?;
                 vk.barrier();
             }
-            if use_q2_dp4a && n_total_assigns > 0 {
+            if layer_any_dp4a && n_total_assigns > 0 {
                 let tot_grp = b_u * (hs / 32);
                 vk.dispatch(
                     &vk.p_quant_act,
@@ -5115,26 +5585,35 @@ impl Qwen4MoeVulkanSession {
                 layer.shexp_up.rows,
             )?;
             vk.barrier();
+            if vk.is_profiling() {
+                vk.prof_mark("pre_w0_rot_sh");
+            }
+        } else if do_quant_and_gather && vk.is_profiling() {
+            vk.prof_mark("pre_w0_rot_sh");
         }
 
-        // Compute contiguous assignment span [wave_a_start .. wave_a_end) for this wave
-        let (wave_a_start, wave_a_end, wave_has_multi) = if groups.is_empty() {
-            (0u32, 0u32, false)
+        // Compute contiguous assignment span [wave_a_start .. wave_a_end) and wave dtype flags
+        let (wave_a_start, wave_a_end, wave_needs_act_mul, wave_needs_down_q8) = if groups.is_empty() {
+            (0u32, 0u32, false, false)
         } else {
             let mut a_min = u32::MAX;
             let mut a_max = 0u32;
-            let mut multi = false;
+            let mut need_mul = false;
+            let mut need_q8 = false;
             for g in groups {
                 a_min = a_min.min(g.a_start);
                 a_max = a_max.max(g.a_start + g.m);
-                if g.m >= 2 {
-                    multi = true;
+                if en.is_aegon() && g.m >= 2 && dt_dp4a[g.dtype.fmt_id() as usize] {
+                    need_q8 = true;
+                    if g.dtype != ExpertDType::Q2G32 {
+                        need_mul = true;
+                    }
                 }
             }
-            (a_min, a_max, multi)
+            (a_min, a_max, need_mul, need_q8)
         };
 
-        // Wave 1: Shared Expert SwiGLU + Routed Expert Gate+Up (+ fused SiLU for Q2_G32)
+        // Wave 1: Shared Expert SwiGLU + Routed Expert Gate+Up (+ fused SiLU where available)
         if run_shared {
             vk.dispatch(
                 &vk.p_act_mul,
@@ -5154,138 +5633,281 @@ impl Qwen4MoeVulkanSession {
             )?;
         }
 
-        let g_sc_w = (en.gate_sc_off / 4) as u32;
-        let d_sc_w = (en.down_sc_off / 4) as u32;
-        for g in groups {
-            let eslab = &self.expert_cache.slabs[g.slab_idx];
-            let base_w = (g.byte_off / 4) as u32;
-            if en.is_aegon_q2g64 {
-                if g.m >= 2 && use_q2_dp4a {
-                    vk.cmd_q2g64_gemm_dp4a_tiled(
-                        eslab,
-                        &ws.act_buf,
-                        &ws.q_buf,
-                        &ws.m_buf,
-                        &ws.act_buf,
-                        exp_in_off / 4,
-                        &Q2GemmDp4aPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            qs_word_off: base_w,
-                            sc_word_off: base_w + g_sc_w,
-                            q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
-                            meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
-                            y_f32_off: ws.off_exp_gate + g.a_start * moe_inter,
-                            batch: g.m,
-                            y_row_stride: moe_inter,
-                        },
-                    )?;
-                    vk.cmd_q2g64_gemm_dp4a_tiled(
-                        eslab,
-                        &ws.act_buf,
-                        &ws.q_buf,
-                        &ws.m_buf,
-                        &ws.act_buf,
-                        exp_in_off / 4,
-                        &Q2GemmDp4aPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            qs_word_off: base_w + gate_words,
-                            sc_word_off: base_w + gate_words + g_sc_w,
-                            q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
-                            meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
-                            y_f32_off: ws.off_exp_up + g.a_start * moe_inter,
-                            batch: g.m,
-                            y_row_stride: moe_inter,
-                        },
-                    )?;
-                } else {
-                    for a in g.a_start..g.a_start + g.m {
-                        let tok = assign_tok[a as usize];
-                        vk.cmd_q2g64_gemv_glu(
-                            eslab,
-                            &ws.act_buf,
-                            &ws.act_buf,
-                            &Q2g32GemvGluPush {
-                                rows: moe_inter,
-                                cols: hs,
-                                g_qs_word_off: base_w,
-                                g_sc_word_off: base_w + g_sc_w,
-                                u_qs_word_off: base_w + gate_words,
-                                u_sc_word_off: base_w + gate_words + g_sc_w,
-                                x_vec4_off: (exp_in_off + tok * hs) / 4,
-                                y_f32_off: ws.off_exp_act + a * moe_inter,
-                                mode: 0,
-                            },
-                        )?;
+        if en.is_aegon() {
+            // Group dispatches by ExpertDType so consecutive dispatches share the same VkPipeline.
+            // On homogeneous layers (single bit in dtype_mask) this visits all groups in original order.
+            for &dt in &ExpertDType::ALL {
+                if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
+                    continue;
+                }
+                let lay = &model.expert_layouts[dt.fmt_id() as usize];
+                let use_dp4a = dt_dp4a[dt.fmt_id() as usize];
+                for g in groups {
+                    if g.dtype != dt {
+                        continue;
+                    }
+                    let eslab = &self.expert_cache.slabs[g.slab_idx];
+                    let base_w = (g.byte_off / 4) as u32;
+                    match dt {
+                        ExpertDType::Q2G64 => {
+                            if g.m >= 2 && use_dp4a {
+                                vk.cmd_q2g64_gemm_dp4a_tiled(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    exp_in_off / 4,
+                                    &Q2GemmDp4aPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        qs_word_off: base_w,
+                                        sc_word_off: base_w + lay.gate_sc_words,
+                                        q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                                        meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                                        y_f32_off: ws.off_exp_gate + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                    },
+                                )?;
+                                vk.cmd_q2g64_gemm_dp4a_tiled(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    exp_in_off / 4,
+                                    &Q2GemmDp4aPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        qs_word_off: base_w + lay.gate_words,
+                                        sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                                        meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                                        y_f32_off: ws.off_exp_up + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                    },
+                                )?;
+                            } else {
+                                vk.dispatch(
+                                    &vk.p_q2g64_moe_gemm_glu,
+                                    &[eslab, &ws.act_buf, &ws.act_buf, &ws.meta_buf],
+                                    &Q2g32GemmGluPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        g_qs_word_off: base_w,
+                                        g_sc_word_off: base_w + lay.gate_sc_words,
+                                        u_qs_word_off: base_w + lay.gate_words,
+                                        u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        x_vec4_off: exp_in_off / 4,
+                                        y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                        idx_off: ws.meta_assign_tok_u32 + g.a_start,
+                                    },
+                                    ((moe_inter + 3) / 4).min(65535),
+                                    g.m,
+                                    1,
+                                )?;
+                            }
+                        }
+                        ExpertDType::Q2G32 => {
+                            if g.m >= 2 && use_dp4a {
+                                vk.cmd_q2g32_gemm_dp4a_glu(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    exp_in_off / 4,
+                                    &Q2g32GemmDp4aGluPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        g_qs_word_off: base_w,
+                                        g_sc_word_off: base_w + lay.gate_sc_words,
+                                        u_qs_word_off: base_w + lay.gate_words,
+                                        u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                                        meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                                        y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                    },
+                                )?;
+                            } else if g.m >= 2 {
+                                vk.dispatch(
+                                    &vk.p_q2g32_gemm_glu,
+                                    &[eslab, &ws.act_buf, &ws.act_buf, &ws.meta_buf],
+                                    &Q2g32GemmGluPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        g_qs_word_off: base_w,
+                                        g_sc_word_off: base_w + lay.gate_sc_words,
+                                        u_qs_word_off: base_w + lay.gate_words,
+                                        u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        x_vec4_off: exp_in_off / 4,
+                                        y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                        idx_off: ws.meta_assign_tok_u32 + g.a_start,
+                                    },
+                                    ((moe_inter + 1) / 2).min(65535),
+                                    (g.m + 3) / 4,
+                                    1,
+                                )?;
+                            } else {
+                                for a in g.a_start..g.a_start + g.m {
+                                    let tok = assign_tok[a as usize];
+                                    vk.cmd_q2g32_gemv_glu(
+                                        eslab,
+                                        &ws.act_buf,
+                                        &ws.act_buf,
+                                        &Q2g32GemvGluPush {
+                                            rows: moe_inter,
+                                            cols: hs,
+                                            g_qs_word_off: base_w,
+                                            g_sc_word_off: base_w + lay.gate_sc_words,
+                                            u_qs_word_off: base_w + lay.gate_words,
+                                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                            x_vec4_off: (exp_in_off + tok * hs) / 4,
+                                            y_f32_off: ws.off_exp_act + a * moe_inter,
+                                            mode: 0,
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
+                        ExpertDType::Q3G32 => {
+                            if g.m >= 2 && use_dp4a {
+                                vk.cmd_q3g32_gemm_dp4a_tiled(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    exp_in_off / 4,
+                                    &Q3g32GemmDp4aPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        qs_word_off: base_w,
+                                        hi1_word_off: base_w + lay.gate_hi1_words,
+                                        sc_word_off: base_w + lay.gate_sc_words,
+                                        q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                                        meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                                        y_f32_off: ws.off_exp_gate + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                    },
+                                )?;
+                                vk.cmd_q3g32_gemm_dp4a_tiled(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    exp_in_off / 4,
+                                    &Q3g32GemmDp4aPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        qs_word_off: base_w + lay.gate_words,
+                                        hi1_word_off: base_w + lay.gate_words + lay.gate_hi1_words,
+                                        sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                                        meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                                        y_f32_off: ws.off_exp_up + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                    },
+                                )?;
+                            } else {
+                                vk.dispatch(
+                                    &vk.p_q3g32_moe_gemm_glu,
+                                    &[eslab, &ws.act_buf, &ws.act_buf, &ws.meta_buf],
+                                    &Q3g32GemmGluPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        g_qs_word_off: base_w,
+                                        g_hi1_word_off: base_w + lay.gate_hi1_words,
+                                        g_sc_word_off: base_w + lay.gate_sc_words,
+                                        u_qs_word_off: base_w + lay.gate_words,
+                                        u_hi1_word_off: base_w + lay.gate_words + lay.gate_hi1_words,
+                                        u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        x_vec4_off: exp_in_off / 4,
+                                        y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                        idx_off: ws.meta_assign_tok_u32 + g.a_start,
+                                    },
+                                    ((moe_inter + 3) / 4).min(65535),
+                                    g.m,
+                                    1,
+                                )?;
+                            }
+                        }
+                        ExpertDType::Q4G32 => {
+                            if g.m >= 2 && use_dp4a {
+                                Self::dispatch_q4_expert_dp4a(
+                                    vk,
+                                    eslab,
+                                    ws,
+                                    &Q4GemmDp4aPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        qs_word_off: base_w,
+                                        sc_word_off: base_w + lay.gate_sc_words,
+                                        q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                                        meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                                        y_f32_off: ws.off_exp_gate + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                    },
+                                )?;
+                                Self::dispatch_q4_expert_dp4a(
+                                    vk,
+                                    eslab,
+                                    ws,
+                                    &Q4GemmDp4aPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        qs_word_off: base_w + lay.gate_words,
+                                        sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
+                                        meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
+                                        y_f32_off: ws.off_exp_up + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                    },
+                                )?;
+                            } else {
+                                for a in g.a_start..g.a_start + g.m {
+                                    let tok = assign_tok[a as usize];
+                                    vk.dispatch_q4_gemv_glu(
+                                        eslab,
+                                        &ws.act_buf,
+                                        &ws.act_buf,
+                                        &Q4GemvGluPush {
+                                            rows: moe_inter,
+                                            cols: hs,
+                                            g_qs_word_off: base_w,
+                                            g_sc_word_off: base_w + lay.gate_sc_words,
+                                            u_qs_word_off: base_w + lay.gate_words,
+                                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                            x_vec4_off: (exp_in_off + tok * hs) / 4,
+                                            y_f32_off: ws.off_exp_act + a * moe_inter,
+                                            mode: 0,
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 }
-            } else if en.is_aegon_q2g32 {
-                if g.m >= 2 && use_q2_dp4a {
-                    vk.cmd_q2g32_gemm_dp4a_glu(
-                        eslab,
-                        &ws.act_buf,
-                        &ws.q_buf,
-                        &ws.m_buf,
-                        &ws.act_buf,
-                        exp_in_off / 4,
-                        &Q2g32GemmDp4aGluPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            g_qs_word_off: base_w,
-                            g_sc_word_off: base_w + g_sc_w,
-                            u_qs_word_off: base_w + gate_words,
-                            u_sc_word_off: base_w + gate_words + g_sc_w,
-                            q_uvec4_off: ws.q_exp_in_u4 + g.a_start * (hs / 16),
-                            meta_vec2_off: ws.m_exp_in_v2 + g.a_start * (hs / 32),
-                            y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
-                            batch: g.m,
-                            y_row_stride: moe_inter,
-                        },
-                    )?;
-                } else if g.m >= 2 {
-                    vk.dispatch(
-                        &vk.p_q2g32_gemm_glu,
-                        &[eslab, &ws.act_buf, &ws.act_buf, &ws.meta_buf],
-                        &Q2g32GemmGluPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            g_qs_word_off: base_w,
-                            g_sc_word_off: base_w + g_sc_w,
-                            u_qs_word_off: base_w + gate_words,
-                            u_sc_word_off: base_w + gate_words + g_sc_w,
-                            x_vec4_off: exp_in_off / 4,
-                            y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
-                            batch: g.m,
-                            y_row_stride: moe_inter,
-                            idx_off: ws.meta_assign_tok_u32 + g.a_start,
-                        },
-                        ((moe_inter + 1) / 2).min(65535),
-                        (g.m + 3) / 4,
-                        1,
-                    )?;
-                } else {
-                    for a in g.a_start..g.a_start + g.m {
-                        let tok = assign_tok[a as usize];
-                        vk.cmd_q2g32_gemv_glu(
-                            eslab,
-                            &ws.act_buf,
-                            &ws.act_buf,
-                            &Q2g32GemvGluPush {
-                                rows: moe_inter,
-                                cols: hs,
-                                g_qs_word_off: base_w,
-                                g_sc_word_off: base_w + g_sc_w,
-                                u_qs_word_off: base_w + gate_words,
-                                u_sc_word_off: base_w + gate_words + g_sc_w,
-                                x_vec4_off: (exp_in_off + tok * hs) / 4,
-                                y_f32_off: ws.off_exp_act + a * moe_inter,
-                                mode: 0,
-                            },
-                        )?;
-                    }
-                }
-            } else {
+            }
+        } else {
+            for g in groups {
+                let eslab = &self.expert_cache.slabs[g.slab_idx];
+                let base_w = (g.byte_off / 4) as u32;
                 for a in g.a_start..g.a_start + g.m {
                     let tok = assign_tok[a as usize];
                     vk.dispatch(
@@ -5309,7 +5931,7 @@ impl Qwen4MoeVulkanSession {
                         &Q2kGemvPush {
                             rows: moe_inter,
                             cols: hs,
-                            w_word_off: base_w + gate_words,
+                            w_word_off: base_w + gguf_gate_words,
                             x_f32_off: ws.off_mixed + tok * hs,
                             y_f32_off: ws.off_exp_up + a * moe_inter,
                             alpha: 1.0,
@@ -5323,9 +5945,12 @@ impl Qwen4MoeVulkanSession {
         }
         if run_shared || !groups.is_empty() {
             vk.barrier();
+            if vk.is_profiling() {
+                vk.prof_mark(if l < 22 { "pre_w1_lo" } else { "pre_w1_hi" });
+            }
         }
 
-        // Wave 1.5: Prepare Shared Expert down input + Routed Expert act (FWHT / Q8 quant / SwiGLU)
+        // Wave 1.5: Prepare Shared Expert down input + Routed Expert act (SwiGLU / FWHT / Q8 quant)
         let sh_down_x = if run_shared {
             Self::prepare_trunk_batch_input(
                 vk,
@@ -5339,28 +5964,60 @@ impl Qwen4MoeVulkanSession {
             ws.off_sh_act
         };
         let mut need_mid_barrier = false;
-        if en.is_aegon_q2() {
-            if en.is_aegon_q2g64 && use_q2_dp4a && wave_has_multi {
+        if en.is_aegon() {
+            if wave_needs_act_mul {
+                let mut run_start = 0u32;
+                let mut run_end = 0u32;
                 for g in groups {
-                    if g.m >= 2 {
-                        let cnt = g.m * moe_inter;
-                        vk.dispatch(
-                            &vk.p_act_mul,
-                            &[&ws.act_buf, &ws.act_buf, &ws.act_buf],
-                            &ActMulPush {
-                                count: cnt,
-                                a_off: ws.off_exp_gate + g.a_start * moe_inter,
-                                b_off: ws.off_exp_up + g.a_start * moe_inter,
-                                d_off: ws.off_exp_act + g.a_start * moe_inter,
-                                mode: 0,
-                                alpha: 1.0,
-                                b_stride: 0,
-                            },
-                            (cnt + 63) / 64,
-                            1,
-                            1,
-                        )?;
+                    let needs = g.m >= 2
+                        && dt_dp4a[g.dtype.fmt_id() as usize]
+                        && g.dtype != ExpertDType::Q2G32;
+                    if needs {
+                        if run_end > run_start && g.a_start == run_end {
+                            run_end = g.a_start + g.m;
+                        } else {
+                            if run_end > run_start {
+                                let cnt = (run_end - run_start) * moe_inter;
+                                vk.dispatch(
+                                    &vk.p_act_mul,
+                                    &[&ws.act_buf, &ws.act_buf, &ws.act_buf],
+                                    &ActMulPush {
+                                        count: cnt,
+                                        a_off: ws.off_exp_gate + run_start * moe_inter,
+                                        b_off: ws.off_exp_up + run_start * moe_inter,
+                                        d_off: ws.off_exp_act + run_start * moe_inter,
+                                        mode: 0,
+                                        alpha: 1.0,
+                                        b_stride: 0,
+                                    },
+                                    (cnt + 63) / 64,
+                                    1,
+                                    1,
+                                )?;
+                            }
+                            run_start = g.a_start;
+                            run_end = g.a_start + g.m;
+                        }
                     }
+                }
+                if run_end > run_start {
+                    let cnt = (run_end - run_start) * moe_inter;
+                    vk.dispatch(
+                        &vk.p_act_mul,
+                        &[&ws.act_buf, &ws.act_buf, &ws.act_buf],
+                        &ActMulPush {
+                            count: cnt,
+                            a_off: ws.off_exp_gate + run_start * moe_inter,
+                            b_off: ws.off_exp_up + run_start * moe_inter,
+                            d_off: ws.off_exp_act + run_start * moe_inter,
+                            mode: 0,
+                            alpha: 1.0,
+                            b_stride: 0,
+                        },
+                        (cnt + 63) / 64,
+                        1,
+                        1,
+                    )?;
                 }
                 vk.barrier();
             }
@@ -5370,7 +6027,7 @@ impl Qwen4MoeVulkanSession {
                 vk.cmd_fwht(&ws.act_buf, &ws.act_buf, a_off, a_off, n_wave_a * moe_inter, exps_had)?;
                 vk.barrier();
             }
-            if use_q2_dp4a && wave_has_multi && wave_a_end > wave_a_start {
+            if wave_needs_down_q8 && wave_a_end > wave_a_start {
                 let n_wave_a = wave_a_end - wave_a_start;
                 let tot_grp = n_wave_a * (moe_inter / 32);
                 vk.dispatch(
@@ -5411,6 +6068,9 @@ impl Qwen4MoeVulkanSession {
         if need_mid_barrier {
             vk.barrier();
         }
+        if vk.is_profiling() {
+            vk.prof_mark("pre_w15_fwht");
+        }
 
         // Wave 2: Shared Expert Down + Routed Expert Down
         if run_shared {
@@ -5426,111 +6086,253 @@ impl Qwen4MoeVulkanSession {
                 layer.shexp_down.rows,
             )?;
         }
-        for g in groups {
-            let eslab = &self.expert_cache.slabs[g.slab_idx];
-            let base_w = (g.byte_off / 4) as u32;
-            let d_base = base_w + gate_words + up_words;
-            if en.is_aegon_q2g64 {
-                if g.m >= 2 && use_q2_dp4a {
-                    let rel_a = g.a_start - wave_a_start;
-                    vk.cmd_q2g64_gemm_dp4a_tiled(
-                        eslab,
-                        &ws.act_buf,
-                        &ws.q_buf,
-                        &ws.m_buf,
-                        &ws.act_buf,
-                        (ws.off_exp_act + g.a_start * moe_inter) / 4,
-                        &Q2GemmDp4aPush {
-                            rows: hs,
-                            cols: moe_inter,
-                            qs_word_off: d_base,
-                            sc_word_off: d_base + d_sc_w,
-                            q_uvec4_off: ws.q_exp_act_u4 + rel_a * (moe_inter / 16),
-                            meta_vec2_off: ws.m_exp_act_v2 + rel_a * (moe_inter / 32),
-                            y_f32_off: ws.off_exp_down + g.a_start * hs,
-                            batch: g.m,
-                            y_row_stride: hs,
-                        },
-                    )?;
-                } else {
-                    for a in g.a_start..g.a_start + g.m {
-                        vk.cmd_q2g64_gemv(
-                            eslab,
-                            &ws.act_buf,
-                            &ws.act_buf,
-                            &Q2g32GemvPush {
-                                rows: hs,
-                                cols: moe_inter,
-                                qs_word_off: d_base,
-                                sc_word_off: d_base + d_sc_w,
-                                x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
-                                y_f32_off: ws.off_exp_down + a * hs,
-                                alpha: 1.0,
-                                add_to_y: 0,
-                            },
-                        )?;
+        if en.is_aegon() {
+            for &dt in &ExpertDType::ALL {
+                if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
+                    continue;
+                }
+                let lay = &model.expert_layouts[dt.fmt_id() as usize];
+                let use_dp4a = dt_dp4a[dt.fmt_id() as usize];
+                for g in groups {
+                    if g.dtype != dt {
+                        continue;
+                    }
+                    let eslab = &self.expert_cache.slabs[g.slab_idx];
+                    let base_w = (g.byte_off / 4) as u32;
+                    let d_base = base_w + lay.gate_words + lay.up_words;
+                    match dt {
+                        ExpertDType::Q2G64 => {
+                            if g.m >= 2 && use_dp4a {
+                                let rel_a = g.a_start - wave_a_start;
+                                vk.cmd_q2g64_gemm_dp4a_tiled(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                    &Q2GemmDp4aPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        q_uvec4_off: ws.q_exp_act_u4 + rel_a * (moe_inter / 16),
+                                        meta_vec2_off: ws.m_exp_act_v2 + rel_a * (moe_inter / 32),
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                )?;
+                            } else if g.m >= 2 {
+                                vk.dispatch(
+                                    &vk.p_q2g64_moe_gemm,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q2g32GemmPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    (g.m + 3) / 4,
+                                    1,
+                                )?;
+                            } else {
+                                let a = g.a_start;
+                                vk.dispatch(
+                                    &vk.p_q2g64_moe_gemv,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q2g32GemvPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + a * hs,
+                                        alpha: 1.0,
+                                        add_to_y: 0,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    1,
+                                    1,
+                                )?;
+                            }
+                        }
+                        ExpertDType::Q2G32 => {
+                            if g.m >= 2 && use_dp4a {
+                                let rel_a = g.a_start - wave_a_start;
+                                vk.cmd_q2g32_gemm_dp4a(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                    &Q2g32GemmDp4aPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        q_uvec4_off: ws.q_exp_act_u4 + rel_a * (moe_inter / 16),
+                                        meta_vec2_off: ws.m_exp_act_v2 + rel_a * (moe_inter / 32),
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                )?;
+                            } else if g.m >= 2 {
+                                vk.dispatch(
+                                    &vk.p_q2g32_gemm,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q2g32GemmPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    (g.m + 3) / 4,
+                                    1,
+                                )?;
+                            } else {
+                                for a in g.a_start..g.a_start + g.m {
+                                    vk.cmd_q2g32_gemv(
+                                        eslab,
+                                        &ws.act_buf,
+                                        &ws.act_buf,
+                                        &Q2g32GemvPush {
+                                            rows: hs,
+                                            cols: moe_inter,
+                                            qs_word_off: d_base,
+                                            sc_word_off: d_base + lay.down_sc_words,
+                                            x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
+                                            y_f32_off: ws.off_exp_down + a * hs,
+                                            alpha: 1.0,
+                                            add_to_y: 0,
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
+                        ExpertDType::Q3G32 => {
+                            if g.m >= 2 && use_dp4a {
+                                let rel_a = g.a_start - wave_a_start;
+                                vk.cmd_q3g32_gemm_dp4a_tiled(
+                                    eslab,
+                                    &ws.act_buf,
+                                    &ws.q_buf,
+                                    &ws.m_buf,
+                                    &ws.act_buf,
+                                    (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                    &Q3g32GemmDp4aPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        hi1_word_off: d_base + lay.down_hi1_words,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        q_uvec4_off: ws.q_exp_act_u4 + rel_a * (moe_inter / 16),
+                                        meta_vec2_off: ws.m_exp_act_v2 + rel_a * (moe_inter / 32),
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                )?;
+                            } else if g.m >= 2 {
+                                vk.dispatch(
+                                    &vk.p_q3g32_moe_gemm,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q3g32GemmPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        hi1_word_off: d_base + lay.down_hi1_words,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    (g.m + 3) / 4,
+                                    1,
+                                )?;
+                            } else {
+                                let a = g.a_start;
+                                vk.dispatch(
+                                    &vk.p_q3g32_moe_gemv,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q3g32GemvPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        hi1_word_off: d_base + lay.down_hi1_words,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + a * hs,
+                                        alpha: 1.0,
+                                        add_to_y: 0,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    1,
+                                    1,
+                                )?;
+                            }
+                        }
+                        ExpertDType::Q4G32 => {
+                            if g.m >= 2 && use_dp4a {
+                                let rel_a = g.a_start - wave_a_start;
+                                Self::dispatch_q4_expert_dp4a(
+                                    vk,
+                                    eslab,
+                                    ws,
+                                    &Q4GemmDp4aPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        q_uvec4_off: ws.q_exp_act_u4 + rel_a * (moe_inter / 16),
+                                        meta_vec2_off: ws.m_exp_act_v2 + rel_a * (moe_inter / 32),
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                )?;
+                            } else {
+                                for a in g.a_start..g.a_start + g.m {
+                                    vk.dispatch_q4_gemv(
+                                        eslab,
+                                        &ws.act_buf,
+                                        &ws.act_buf,
+                                        &Q4GemvPush {
+                                            rows: hs,
+                                            cols: moe_inter,
+                                            qs_word_off: d_base,
+                                            sc_word_off: d_base + lay.down_sc_words,
+                                            x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
+                                            y_f32_off: ws.off_exp_down + a * hs,
+                                            alpha: 1.0,
+                                            add_to_y: 0,
+                                        },
+                                    )?;
+                                }
+                            }
+                        }
                     }
                 }
-            } else if en.is_aegon_q2g32 {
-                if g.m >= 2 && use_q2_dp4a {
-                    let rel_a = g.a_start - wave_a_start;
-                    vk.cmd_q2g32_gemm_dp4a(
-                        eslab,
-                        &ws.act_buf,
-                        &ws.q_buf,
-                        &ws.m_buf,
-                        &ws.act_buf,
-                        (ws.off_exp_act + g.a_start * moe_inter) / 4,
-                        &Q2g32GemmDp4aPush {
-                            rows: hs,
-                            cols: moe_inter,
-                            qs_word_off: d_base,
-                            sc_word_off: d_base + d_sc_w,
-                            q_uvec4_off: ws.q_exp_act_u4 + rel_a * (moe_inter / 16),
-                            meta_vec2_off: ws.m_exp_act_v2 + rel_a * (moe_inter / 32),
-                            y_f32_off: ws.off_exp_down + g.a_start * hs,
-                            batch: g.m,
-                            y_row_stride: hs,
-                        },
-                    )?;
-                } else if g.m >= 2 {
-                    vk.dispatch(
-                        &vk.p_q2g32_gemm,
-                        &[eslab, &ws.act_buf, &ws.act_buf],
-                        &Q2g32GemmPush {
-                            rows: hs,
-                            cols: moe_inter,
-                            qs_word_off: d_base,
-                            sc_word_off: d_base + d_sc_w,
-                            x_vec4_off: (ws.off_exp_act + g.a_start * moe_inter) / 4,
-                            y_f32_off: ws.off_exp_down + g.a_start * hs,
-                            batch: g.m,
-                            y_row_stride: hs,
-                        },
-                        ((hs + 15) / 16).min(65535),
-                        (g.m + 3) / 4,
-                        1,
-                    )?;
-                } else {
-                    for a in g.a_start..g.a_start + g.m {
-                        vk.cmd_q2g32_gemv(
-                            eslab,
-                            &ws.act_buf,
-                            &ws.act_buf,
-                            &Q2g32GemvPush {
-                                rows: hs,
-                                cols: moe_inter,
-                                qs_word_off: d_base,
-                                sc_word_off: d_base + d_sc_w,
-                                x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
-                                y_f32_off: ws.off_exp_down + a * hs,
-                                alpha: 1.0,
-                                add_to_y: 0,
-                            },
-                        )?;
-                    }
-                }
-            } else {
+            }
+        } else {
+            for g in groups {
+                let eslab = &self.expert_cache.slabs[g.slab_idx];
+                let base_w = (g.byte_off / 4) as u32;
+                let d_base = base_w + gguf_gate_words + gguf_up_words;
                 for a in g.a_start..g.a_start + g.m {
                     vk.dispatch(
                         p_down,
@@ -5727,9 +6529,9 @@ impl Qwen4MoeVulkanSession {
         let mut tok_assign_w = vec![0.0f32; n_assigns];
         let mut miss_jobs_cur: Vec<MissJob> = Vec::with_capacity(self.expert_cache.miss_chunk_cap);
         let mut miss_jobs_next: Vec<MissJob> = Vec::with_capacity(self.expert_cache.miss_chunk_cap);
-        let mut stg_copies_cur: Vec<(usize, usize, usize, usize)> =
+        let mut stg_copies_cur: Vec<StagingCopy> =
             Vec::with_capacity(self.expert_cache.miss_chunk_cap);
-        let mut stg_copies_next: Vec<(usize, usize, usize, usize)> =
+        let mut stg_copies_next: Vec<StagingCopy> =
             Vec::with_capacity(self.expert_cache.miss_chunk_cap);
         let mut trunk_already_run = false;
 
@@ -5768,12 +6570,14 @@ impl Qwen4MoeVulkanSession {
                     }
                 }
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 let snap_slice = if snapshot_deltanet && !self.verify_snap_bufs.is_empty() {
                     Some(self.verify_snap_bufs.as_slice())
                 } else {
                     None
                 };
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(
                     &ws.io_buf,
                     ws.io_h_streams_f32 as usize * 4,
@@ -5783,7 +6587,13 @@ impl Qwen4MoeVulkanSession {
                 );
                 vk.barrier_transfer();
                 self.record_layer_trunk_batch(ws, l, pos0, b_u, snap_slice)?;
+                if do_vk_prof { vk.prof_mark("pre_trunk_solo"); }
                 vk.submit_and_wait()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 if self.profile {
                     self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64;
                 }
@@ -5844,6 +6654,16 @@ impl Qwen4MoeVulkanSession {
                     let (eid, w_raw) = selected[k];
                     buckets[eid].push((t as u32, k as u32, w_raw * inv_t));
                 }
+                if let Some(cal) = &mut self.cal_dump {
+                    let x_slice = unsafe {
+                        std::slice::from_raw_parts(
+                            (ws.io_buf.mapped as *const f32)
+                                .add(ws.io_hidden_f32 as usize + t * hs),
+                            hs,
+                        )
+                    };
+                    cal.record_token(l, x_slice, &selected[..top_k], inv_t)?;
+                }
             }
             for eid in 0..n_exp {
                 if !buckets[eid].is_empty() {
@@ -5852,8 +6672,15 @@ impl Qwen4MoeVulkanSession {
             }
 
             if self.lookahead && l + 1 < cfg.num_hidden_layers {
+                let rep_off = if self.cal_dump.is_some() {
+                    let rep_tok = if b <= 4 { 0 } else { b - 1 };
+                    rep_tok * hs
+                } else {
+                    0
+                };
                 unsafe {
-                    let src = (ws.io_buf.mapped as *const f32).add(ws.io_hidden_f32 as usize);
+                    let src = (ws.io_buf.mapped as *const f32)
+                        .add(ws.io_hidden_f32 as usize + rep_off);
                     ptr::copy_nonoverlapping(src, self.pred_hidden.as_mut_ptr(), hs);
                 }
             }
@@ -5868,12 +6695,24 @@ impl Qwen4MoeVulkanSession {
             }
 
             let en = &model.expert_names[l];
+            if vk.is_profiling() && en.is_aegon() {
+                for &eid in &unique_eids {
+                    let m = buckets[eid].len() as u64;
+                    let idx = en.dtype_of(eid).fmt_id() as usize;
+                    self.vk_prof_pre_groups[idx] += 1;
+                    self.vk_prof_pre_assigns[idx] += m;
+                    if m >= 2 {
+                        self.vk_prof_pre_m2_groups[idx] += 1;
+                        self.vk_prof_pre_m2_assigns[idx] += m;
+                    }
+                }
+            }
             let max_wave = self.expert_cache.max_resolve_wave();
             let miss_chunk_cap = self.expert_cache.miss_chunk_cap;
             let n_waves = (unique_eids.len() + max_wave - 1) / max_wave;
             let mut global_a_cursor = 0u32;
             let mut wave_assignments: Vec<ExpertAssignment> = Vec::with_capacity(n_assigns);
-            let mut pf_stg_copies: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(top_k);
+            let mut pf_stg_copies: Vec<StagingCopy> = Vec::with_capacity(top_k);
             let mut pending_slot_infos: Vec<PendingSlotInfo> = Vec::with_capacity(top_k);
             let mut grouped_plan = std::mem::take(&mut self.grouped_plan);
 
@@ -5897,10 +6736,8 @@ impl Qwen4MoeVulkanSession {
                     }
 
                     // Resolve this wave via aegon_core::moe_cache::ExpertCache::plan_grouped
-                    let wave_payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
                     self.expert_cache.plan_grouped_wave(
                         l,
-                        wave_payload_bytes,
                         &wave_assignments,
                         &mut grouped_plan,
                     )?;
@@ -5933,6 +6770,11 @@ impl Qwen4MoeVulkanSession {
                             m: global_a_cursor - a_start,
                             slab_idx,
                             byte_off,
+                            dtype: if en.is_aegon() {
+                                en.dtype_of(eid)
+                            } else {
+                                ExpertDType::Q2G32
+                            },
                         });
                     }
 
@@ -5976,6 +6818,11 @@ impl Qwen4MoeVulkanSession {
                                 m: global_a_cursor - a_start,
                                 slab_idx,
                                 byte_off,
+                                dtype: if en.is_aegon() {
+                                    en.dtype_of(eid)
+                                } else {
+                                    ExpertDType::Q2G32
+                                },
                             });
                         } else {
                             remaining_pending_gis.push(gi);
@@ -6006,6 +6853,11 @@ impl Qwen4MoeVulkanSession {
                             m: global_a_cursor - a_start,
                             slab_idx,
                             byte_off,
+                            dtype: if en.is_aegon() {
+                                en.dtype_of(eid)
+                            } else {
+                                ExpertDType::Q2G32
+                            },
                         });
                     }
                     let n_pending = post_hit_groups.len();
@@ -6028,6 +6880,11 @@ impl Qwen4MoeVulkanSession {
                             m: global_a_cursor - a_start,
                             slab_idx,
                             byte_off,
+                            dtype: if en.is_aegon() {
+                                en.dtype_of(eid)
+                            } else {
+                                ExpertDType::Q2G32
+                            },
                         });
                     }
 
@@ -6063,7 +6920,9 @@ impl Qwen4MoeVulkanSession {
                     if miss_ranges.is_empty() && n_pending == 0 {
                         // 100% cache hit wave: ONE GPU submission!
                         let t_gpu = std::time::Instant::now();
+                        let do_vk_prof = vk.is_profiling();
                         vk.begin_batch()?;
+                        if do_vk_prof { vk.prof_begin(); }
                         vk.cmd_copy(
                             &ws.io_buf,
                             ws.io_meta_u32 as usize * 4,
@@ -6072,6 +6931,7 @@ impl Qwen4MoeVulkanSession {
                             ws.meta_total_bytes,
                         );
                         vk.barrier_transfer();
+                        if do_vk_prof { vk.prof_mark("pre_upload"); }
                         self.record_moe_groups_wave(
                             ws,
                             l,
@@ -6082,6 +6942,9 @@ impl Qwen4MoeVulkanSession {
                             &hit_groups,
                             &assign_tok,
                         )?;
+                        if do_vk_prof {
+                            vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
+                        }
                         if is_last_wave {
                             vk.barrier();
                             let snap_slice = if snapshot_deltanet && !self.verify_snap_bufs.is_empty() {
@@ -6097,6 +6960,7 @@ impl Qwen4MoeVulkanSession {
                                 logits_mode,
                                 snap_slice,
                             )?;
+                            if do_vk_prof { vk.prof_mark("pre_epilogue"); }
                         }
                         vk.submit_async()?;
                         if is_last_wave {
@@ -6104,6 +6968,11 @@ impl Qwen4MoeVulkanSession {
                             self.submit_next_layer_lookahead(&model, l);
                         }
                         vk.wait_fence()?;
+                        if do_vk_prof {
+                            if let Some((_, phases)) = vk.prof_collect_ms() {
+                                for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                            }
+                        }
                         self.expert_cache.release_pf_staging();
                         if self.profile {
                             self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64;
@@ -6113,6 +6982,7 @@ impl Qwen4MoeVulkanSession {
                         // Submit A (async): copy meta + quant/gather + Shared Expert (if wave 0) + ALL HIT experts
                         // WHILE CPU completes any PrefetchPending slots AND reads miss_chunk[0] into bank 0!
                         let t_gpu = std::time::Instant::now();
+                        let do_vk_prof = vk.is_profiling();
                         miss_jobs_cur.clear();
                         stg_copies_cur.clear();
                         if !miss_ranges.is_empty() {
@@ -6129,6 +6999,7 @@ impl Qwen4MoeVulkanSession {
                         }
 
                         vk.begin_batch()?;
+                        if do_vk_prof { vk.prof_begin(); }
                         vk.cmd_copy(
                             &ws.io_buf,
                             ws.io_meta_u32 as usize * 4,
@@ -6137,6 +7008,7 @@ impl Qwen4MoeVulkanSession {
                             ws.meta_total_bytes,
                         );
                         vk.barrier_transfer();
+                        if do_vk_prof { vk.prof_mark("pre_upload"); }
                         self.record_moe_groups_wave(
                             ws,
                             l,
@@ -6147,18 +7019,15 @@ impl Qwen4MoeVulkanSession {
                             &hit_groups,
                             &assign_tok,
                         )?;
+                        if do_vk_prof {
+                            vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
+                        }
                         vk.submit_async()?;
 
                         let t_miss = std::time::Instant::now();
                         if !miss_jobs_cur.is_empty() {
-                            self.expert_cache.execute_miss_jobs(
-                                &self.pool,
-                                &miss_jobs_cur,
-                                en.gate_bytes,
-                                en.up_bytes,
-                                en.down_bytes,
-                                en.is_aegon_q2(),
-                            )?;
+                            self.expert_cache
+                                .execute_miss_jobs(&self.pool, &miss_jobs_cur)?;
                         }
                         for info in pending_slot_infos.drain(..) {
                             self.expert_cache.finish_pending_slot(
@@ -6173,6 +7042,11 @@ impl Qwen4MoeVulkanSession {
                             self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                         }
                         vk.wait_fence()?;
+                        if do_vk_prof {
+                            if let Some((_, phases)) = vk.prof_collect_ms() {
+                                for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                            }
+                        }
 
                         let n_post_chunks = miss_ranges.len().max(1);
                         for ci in 0..n_post_chunks {
@@ -6201,34 +7075,35 @@ impl Qwen4MoeVulkanSession {
                             }
 
                             vk.begin_batch()?;
+                            if do_vk_prof { vk.prof_begin(); }
                             let has_pf = ci == 0 && !pf_stg_copies.is_empty();
                             if !stg_copies_cur.is_empty() || has_pf {
                                 self.expert_cache.record_dgpu_demote_copies(
                                     &stg_copies_cur,
                                     if has_pf { &pf_stg_copies } else { &[] },
                                 );
-                                let stride = self.expert_cache.slot_stride;
-                                for &(soff, dst_slab, dst_off, _) in &stg_copies_cur {
+                                for c in &stg_copies_cur {
                                     vk.cmd_copy(
                                         &self.expert_cache.staging,
-                                        soff,
-                                        &self.expert_cache.slabs[dst_slab],
-                                        dst_off,
-                                        stride,
+                                        c.src_off,
+                                        &self.expert_cache.slabs[c.dst_slab],
+                                        c.dst_off,
+                                        c.len,
                                     );
                                 }
                                 if has_pf {
-                                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
+                                    for c in &pf_stg_copies {
                                         vk.cmd_copy(
                                             &self.expert_cache.prefetch_staging,
-                                            soff,
-                                            &self.expert_cache.slabs[dst_slab],
-                                            dst_off,
-                                            stride,
+                                            c.src_off,
+                                            &self.expert_cache.slabs[c.dst_slab],
+                                            c.dst_off,
+                                            c.len,
                                         );
                                     }
                                 }
                                 vk.barrier_transfer();
+                                if do_vk_prof { vk.prof_mark("pre_upload"); }
                             }
                             self.record_moe_groups_wave(
                                 ws,
@@ -6240,6 +7115,9 @@ impl Qwen4MoeVulkanSession {
                                 post_slice,
                                 &assign_tok,
                             )?;
+                            if do_vk_prof {
+                                vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
+                            }
                             if is_final_sub {
                                 vk.barrier();
                                 let snap_slice = if snapshot_deltanet && !self.verify_snap_bufs.is_empty() {
@@ -6255,23 +7133,23 @@ impl Qwen4MoeVulkanSession {
                                     logits_mode,
                                     snap_slice,
                                 )?;
+                                if do_vk_prof { vk.prof_mark("pre_epilogue"); }
                             }
 
                             if !is_last_chunk {
                                 vk.submit_async()?;
                                 let t_miss = std::time::Instant::now();
-                                self.expert_cache.execute_miss_jobs(
-                                    &self.pool,
-                                    &miss_jobs_next,
-                                    en.gate_bytes,
-                                    en.up_bytes,
-                                    en.down_bytes,
-                                    en.is_aegon_q2(),
-                                )?;
+                                self.expert_cache
+                                    .execute_miss_jobs(&self.pool, &miss_jobs_next)?;
                                 if self.profile {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                                 }
                                 vk.wait_fence()?;
+                                if do_vk_prof {
+                                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                                    }
+                                }
                                 self.expert_cache.finish_dgpu_demotes();
                                 if ci == 0 {
                                     self.expert_cache.release_pf_staging();
@@ -6285,6 +7163,11 @@ impl Qwen4MoeVulkanSession {
                                     self.submit_next_layer_lookahead(&model, l);
                                 }
                                 vk.wait_fence()?;
+                                if do_vk_prof {
+                                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                                    }
+                                }
                                 self.expert_cache.finish_dgpu_demotes();
                                 self.expert_cache.release_pf_staging();
                             }
@@ -6349,14 +7232,8 @@ impl Qwen4MoeVulkanSession {
                                     &mut stg_copies_cur,
                                 )?;
                                 let t_miss = std::time::Instant::now();
-                                self.expert_cache.execute_miss_jobs(
-                                    &self.pool,
-                                    &miss_jobs_cur,
-                                    en.gate_bytes,
-                                    en.up_bytes,
-                                    en.down_bytes,
-                                    en.is_aegon_q2(),
-                                )?;
+                                self.expert_cache
+                                    .execute_miss_jobs(&self.pool, &miss_jobs_cur)?;
                                 if self.profile {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                                 }
@@ -6368,24 +7245,23 @@ impl Qwen4MoeVulkanSession {
                                     &stg_copies_cur,
                                     if has_pf { &pf_stg_copies } else { &[] },
                                 );
-                                let stride = self.expert_cache.slot_stride;
-                                for &(soff, dst_slab, dst_off, _) in &stg_copies_cur {
+                                for c in &stg_copies_cur {
                                     vk.cmd_copy(
                                         &self.expert_cache.staging,
-                                        soff,
-                                        &self.expert_cache.slabs[dst_slab],
-                                        dst_off,
-                                        stride,
+                                        c.src_off,
+                                        &self.expert_cache.slabs[c.dst_slab],
+                                        c.dst_off,
+                                        c.len,
                                     );
                                 }
                                 if has_pf {
-                                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
+                                    for c in &pf_stg_copies {
                                         vk.cmd_copy(
                                             &self.expert_cache.prefetch_staging,
-                                            soff,
-                                            &self.expert_cache.slabs[dst_slab],
-                                            dst_off,
-                                            stride,
+                                            c.src_off,
+                                            &self.expert_cache.slabs[c.dst_slab],
+                                            c.dst_off,
+                                            c.len,
                                         );
                                     }
                                 }
@@ -6441,6 +7317,9 @@ impl Qwen4MoeVulkanSession {
         }
 
         self.pos += b;
+        if vk.is_profiling() {
+            self.vk_prof_pre_toks += b as u64;
+        }
         if self.profile {
             self.prof_tokens += b as u64;
         }
@@ -6571,7 +7450,7 @@ impl Qwen4MoeVulkanSession {
 
         let model = Arc::clone(&self.model);
         let bmax = tokens.len().min(batch_cap);
-        let ws = BatchWorkspace::new(&model, bmax, false)?;
+        let ws = BatchWorkspace::new(&model, bmax, false, self.cal_dump.is_some())?;
         let res = (|| -> Result<(), String> {
             let mut offset = 0usize;
             while offset < tokens.len() {
@@ -6638,7 +7517,7 @@ impl Qwen4MoeVulkanSession {
         const VMAX: usize = 4;
         let model = Arc::clone(&self.model);
         if self.verify_ws.is_none() {
-            self.verify_ws = Some(BatchWorkspace::new(&model, VMAX, true)?);
+            self.verify_ws = Some(BatchWorkspace::new(&model, VMAX, true, self.cal_dump.is_some())?);
         }
         if self.verify_snap_bufs.is_empty() && model.state_total_f32 > 0 {
             let state_bytes = (model.state_total_f32 * 4).max(256);
@@ -7477,6 +8356,24 @@ impl Drop for Qwen4MoeVulkanSession {
                 self.logits_hash_steps, self.logits_hash
             );
         }
+        if !self.vk_prof_totals.is_empty() {
+            eprint!(
+                "[Qwen4-VK GPU-TS] pre_toks={} dec_toks={} |",
+                self.vk_prof_pre_toks, self.vk_prof_dec_toks
+            );
+            for (k, v) in &self.vk_prof_totals {
+                eprint!(" {k}={v:.1}ms");
+            }
+            eprintln!();
+            eprintln!(
+                "[Qwen4-VK Dtype] pre_grp={:?} pre_m2_grp={:?} pre_asgn={:?} pre_m2_asgn={:?} dec_asgn={:?}",
+                self.vk_prof_pre_groups,
+                self.vk_prof_pre_m2_groups,
+                self.vk_prof_pre_assigns,
+                self.vk_prof_pre_m2_assigns,
+                self.vk_prof_dec_assigns
+            );
+        }
         let vk = &self.model.vk;
         let z = || VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() };
         let b1 = std::mem::replace(&mut self.state_buf, z());
@@ -7841,5 +8738,391 @@ mod tests {
             assert!(la_diff == 0.0, "expected bit-exact logits for lookahead on vs off, got {la_diff}");
         }
         let _ = (batched_prefill_s, prefill_routed, prefill_unique);
+    }
+
+    #[test]
+    fn synthetic_qwen4_moe_vk_mixed_experts_cpu_and_batch_parity() {
+        use aegon_core::format::{AegonWriter, ArchId, DType, encode_expert_map_entry};
+        use aegon_core::quant::{
+            fwht_inplace, q4_row_stride_bytes, quantize_matrix_q2_g32, quantize_matrix_q2_g64,
+            quantize_matrix_q3_g32, quantize_matrix_q4_g32, quantize_row_packed_q4_g32,
+        };
+        use aegon_cpu::qwen4_moe::{Qwen4MoeCpuModel, Qwen4MoeCpuSession};
+
+        let gen_vec = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = 2.0 * (((s >> 33) as f32) / ((1u64 << 31) as f32)) - 1.0;
+                    u * scale
+                })
+                .collect()
+        };
+        let pack_expert_record = |dt: ExpertDType,
+                                  wg: &[f32],
+                                  wu: &[f32],
+                                  wd: &[f32],
+                                  hs: usize,
+                                  inter: usize|
+         -> Vec<u8> {
+            let mut out = Vec::with_capacity(dt.record_bytes(hs, inter));
+            match dt {
+                ExpertDType::Q2G64 => {
+                    out.extend_from_slice(&quantize_matrix_q2_g64(wg, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q2_g64(wu, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q2_g64(wd, hs, inter));
+                }
+                ExpertDType::Q2G32 => {
+                    out.extend_from_slice(&quantize_matrix_q2_g32(wg, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q2_g32(wu, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q2_g32(wd, hs, inter));
+                }
+                ExpertDType::Q3G32 => {
+                    out.extend_from_slice(&quantize_matrix_q3_g32(wg, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q3_g32(wu, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q3_g32(wd, hs, inter));
+                }
+                ExpertDType::Q4G32 => {
+                    out.extend_from_slice(&quantize_matrix_q4_g32(wg, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q4_g32(wu, inter, hs));
+                    out.extend_from_slice(&quantize_matrix_q4_g32(wd, hs, inter));
+                }
+            }
+            out
+        };
+
+        let hs = 64usize;
+        let hc = 2usize;
+        let hc_hs = hs * hc;
+        let hc_lr = 32usize;
+        let inter = 64usize;
+        let n_layers = 2usize;
+        let n_experts = 6usize;
+        let topk = 4usize;
+        let vocab = 16usize;
+
+        let cfg = Qwen4MoeConfig {
+            vocab_size: vocab,
+            hidden_size: hs,
+            num_hidden_layers: n_layers,
+            hc_count: hc,
+            hc_lowrank: hc_lr,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![false, false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: n_experts,
+            num_experts_per_tok: topk,
+            moe_intermediate_size: inter,
+            shared_expert_intermediate_size: inter,
+            ple_layers: vec![],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 32,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        };
+        let cfg_bytes = cfg.to_json_bytes();
+        let tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![],
+            byte_tokens: [0u32; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+        };
+        let tok_bytes = tok.to_bytes();
+
+        let f32_bytes = |v: &[f32]| -> Vec<u8> {
+            v.iter().flat_map(|x| x.to_le_bytes()).collect()
+        };
+        let q4_mat = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+            quantize_matrix_q4_g32(&gen_vec(r * c, seed, 0.35), r, c)
+        };
+        let rowpacked = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+            let vals = gen_vec(r * c, seed, 1.0);
+            let rs = q4_row_stride_bytes(c);
+            let mut out = vec![0u8; r * rs];
+            for row in 0..r {
+                quantize_row_packed_q4_g32(
+                    &vals[row * c..(row + 1) * c],
+                    &mut out[row * rs..(row + 1) * rs],
+                );
+            }
+            out
+        };
+
+        let layer_hads = [6u32, 0u32];
+        let mut layer_exp_w: Vec<Vec<(Vec<f32>, Vec<f32>, Vec<f32>)>> = Vec::new();
+        for l in 0..n_layers {
+            let had = layer_hads[l];
+            let mut exps = Vec::new();
+            for e in 0..n_experts {
+                let base_seed = 1000 + (l as u64) * 100 + (e as u64) * 3;
+                let mut wg = gen_vec(inter * hs, base_seed, 0.6);
+                let mut wu = gen_vec(inter * hs, base_seed + 1, 0.6);
+                let mut wd = gen_vec(hs * inter, base_seed + 2, 0.6);
+                if had > 0 {
+                    for r in 0..inter {
+                        fwht_inplace(&mut wg[r * hs..(r + 1) * hs], had);
+                        fwht_inplace(&mut wu[r * hs..(r + 1) * hs], had);
+                    }
+                    for r in 0..hs {
+                        fwht_inplace(&mut wd[r * inter..(r + 1) * inter], had);
+                    }
+                }
+                exps.push((wg, wu, wd));
+            }
+            layer_exp_w.push(exps);
+        }
+
+        let write_model = |path: &Path, expert_mode: u8| {
+            let mut wr = AegonWriter::create(path, ArchId::QwenMoE, &cfg_bytes, &tok_bytes).unwrap();
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &rowpacked(vocab, hs, 1)).unwrap();
+            wr.add_tensor("output.weight", DType::Q4G32, &[vocab as u64, hs as u64], &q4_mat(vocab, hs, 2)).unwrap();
+            wr.add_tensor("output_hc_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor("output_hc_down.weight", DType::Q4G32, &[hc_lr as u64, hc_hs as u64], &q4_mat(hc_lr, hc_hs, 3)).unwrap();
+            wr.add_tensor("output_hc_up.weight", DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, 4)).unwrap();
+
+            for l in 0..n_layers {
+                let p = format!("blk.{l}");
+                let s0 = 10 + (l as u64) * 20;
+                wr.add_tensor(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                wr.add_tensor(&format!("{p}.hc_attn_down_inject.weight"), DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &q4_mat(hc_lr + hc, hc_hs, s0)).unwrap();
+                wr.add_tensor(&format!("{p}.hc_attn_up.weight"), DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, s0 + 1)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_q.weight"), DType::Q4G32, &[(2 * 64 * 2) as u64, hs as u64], &q4_mat(2 * 64 * 2, hs, s0 + 2)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_k.weight"), DType::Q4G32, &[64, hs as u64], &q4_mat(64, hs, s0 + 3)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_v.weight"), DType::Q4G32, &[64, hs as u64], &q4_mat(64, hs, s0 + 4)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, 128], &q4_mat(hs, 128, s0 + 5)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_q_norm.weight"), DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+                wr.add_tensor(&format!("{p}.attn_k_norm.weight"), DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+
+                wr.add_tensor(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                wr.add_tensor(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &q4_mat(hc_lr + hc, hc_hs, s0 + 6)).unwrap();
+                wr.add_tensor(&format!("{p}.hc_ffn_up.weight"), DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, s0 + 7)).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[n_experts as u64, hs as u64], &f32_bytes(&gen_vec(n_experts * hs, s0 + 8, 0.35))).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[hs as u64], &f32_bytes(&gen_vec(hs, s0 + 9, 0.2))).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_shexp.weight"), DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(inter, hs, s0 + 10)).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_up_shexp.weight"), DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(inter, hs, s0 + 11)).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, inter as u64], &q4_mat(hs, inter, s0 + 12)).unwrap();
+
+                let had = layer_hads[l];
+                let exps = &layer_exp_w[l];
+                match expert_mode {
+                    0 => {
+                        // Homogeneous Q3_G32 (no map)
+                        let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
+                        let mut blob = Vec::new();
+                        for (wg, wu, wd) in exps {
+                            blob.extend_from_slice(&pack_expert_record(ExpertDType::Q3G32, wg, wu, wd, hs, inter));
+                        }
+                        wr.add_tensor_with_flags(&ExpertDType::Q3G32.tensor_name(l), DType::Q3G32, &[n_experts as u64, stride as u64], had, &blob).unwrap();
+                    }
+                    1 => {
+                        // Permuted Q3_G32 with exps_map -> bit-identical to homogeneous
+                        let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
+                        let perm = [4usize, 1, 5, 0, 3, 2];
+                        let mut blob = Vec::new();
+                        let mut map_u16 = [0u16; 6];
+                        for (local_idx, &eid) in perm.iter().enumerate() {
+                            let (wg, wu, wd) = &exps[eid];
+                            blob.extend_from_slice(&pack_expert_record(ExpertDType::Q3G32, wg, wu, wd, hs, inter));
+                            map_u16[eid] = encode_expert_map_entry(ExpertDType::Q3G32, local_idx).unwrap();
+                        }
+                        let map_bytes: Vec<u8> = map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        wr.add_tensor_with_flags(&ExpertDType::Q3G32.tensor_name(l), DType::Q3G32, &[n_experts as u64, stride as u64], had, &blob).unwrap();
+                        wr.add_tensor(&format!("{p}.exps_map"), DType::U16, &[n_experts as u64], &map_bytes).unwrap();
+                    }
+                    _ => {
+                        // Layer 0: all 4 formats mixed; Layer 1: Q2_G64 + Q3_G32 mixed
+                        let dtypes: [ExpertDType; 6] = if l == 0 {
+                            [
+                                ExpertDType::Q2G64,
+                                ExpertDType::Q2G32,
+                                ExpertDType::Q3G32,
+                                ExpertDType::Q4G32,
+                                ExpertDType::Q2G64,
+                                ExpertDType::Q3G32,
+                            ]
+                        } else {
+                            [
+                                ExpertDType::Q3G32,
+                                ExpertDType::Q2G64,
+                                ExpertDType::Q3G32,
+                                ExpertDType::Q2G64,
+                                ExpertDType::Q3G32,
+                                ExpertDType::Q2G64,
+                            ]
+                        };
+                        let mut buckets: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                        let mut counts = [0usize; 4];
+                        let mut map_u16 = [0u16; 6];
+                        for (eid, &dt) in dtypes.iter().enumerate() {
+                            let fi = dt.fmt_id() as usize;
+                            let local_idx = counts[fi];
+                            counts[fi] += 1;
+                            let (wg, wu, wd) = &exps[eid];
+                            buckets[fi].extend_from_slice(&pack_expert_record(dt, wg, wu, wd, hs, inter));
+                            map_u16[eid] = encode_expert_map_entry(dt, local_idx).unwrap();
+                        }
+                        for &dt in &ExpertDType::ALL {
+                            let fi = dt.fmt_id() as usize;
+                            if counts[fi] > 0 {
+                                let stride = dt.record_bytes(hs, inter);
+                                wr.add_tensor_with_flags(
+                                    &dt.tensor_name(l),
+                                    dt.dtype(),
+                                    &[counts[fi] as u64, stride as u64],
+                                    had,
+                                    &buckets[fi],
+                                )
+                                .unwrap();
+                            }
+                        }
+                        let map_bytes: Vec<u8> = map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        wr.add_tensor(&format!("{p}.exps_map"), DType::U16, &[n_experts as u64], &map_bytes).unwrap();
+                    }
+                }
+            }
+            wr.finish().unwrap();
+        };
+
+        let pid = std::process::id();
+        let p_hom = std::env::temp_dir().join(format!("aegon_vk_q4m_hom_{pid}.aegon"));
+        let p_map = std::env::temp_dir().join(format!("aegon_vk_q4m_map_{pid}.aegon"));
+        let p_mix = std::env::temp_dir().join(format!("aegon_vk_q4m_mix_{pid}.aegon"));
+        write_model(&p_hom, 0);
+        write_model(&p_map, 1);
+        write_model(&p_mix, 2);
+
+        let prompt: [u32; 10] = [2, 5, 7, 3, 11, 4, 9, 6, 13, 8];
+        let verify_toks: [u32; 4] = [10, 12, 3, 14];
+
+        let (cpu_l1, cpu_l10, cpu_l14) = {
+            let ws = WeightSource::open(&p_mix).unwrap();
+            let model = Arc::new(Qwen4MoeCpuModel::load(ws).unwrap());
+            let mut sess = Qwen4MoeCpuSession::new(model, 64, 2);
+            let mut l1 = Vec::new();
+            for (i, &t) in prompt.iter().enumerate() {
+                sess.forward_token(t, i == 0 || i + 1 == prompt.len()).unwrap();
+                if i == 0 { l1 = sess.logits.clone(); }
+            }
+            let l10 = sess.logits.clone();
+            for (i, &t) in verify_toks.iter().enumerate() {
+                sess.forward_token(t, i + 1 == verify_toks.len()).unwrap();
+            }
+            (l1, l10, sess.logits.clone())
+        };
+
+        // 2. Vulkan on mixed model: token-by-token (lookahead ON & OFF), batched prefill, and verify batch
+        let vk_mix_model = Arc::new(
+            Qwen4MoeVulkanModel::load(WeightSource::open(&p_mix).unwrap(), 64).unwrap(),
+        );
+        let (vk_tok_l1, vk_tok_l10, vk_tok_l14) = {
+            let mut sess = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&vk_mix_model), 64, 2, true).unwrap();
+            let mut l1 = Vec::new();
+            for (i, &t) in prompt.iter().enumerate() {
+                sess.forward_token(t, i == 0 || i + 1 == prompt.len()).unwrap();
+                if i == 0 { l1 = sess.logits.clone(); }
+            }
+            let l10 = sess.logits.clone();
+            for (i, &t) in verify_toks.iter().enumerate() {
+                sess.forward_token(t, i + 1 == verify_toks.len()).unwrap();
+            }
+            (l1, l10, sess.logits.clone())
+        };
+        let vk_tok_nola_l10 = {
+            let mut sess = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&vk_mix_model), 64, 2, false).unwrap();
+            for (i, &t) in prompt.iter().enumerate() {
+                sess.forward_token(t, i + 1 == prompt.len()).unwrap();
+            }
+            sess.logits.clone()
+        };
+        let (vk_bat_l10, vk_ver_l14) = {
+            let mut sess = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&vk_mix_model), 64, 2, true).unwrap();
+            sess.prefill_tokens(&prompt).unwrap();
+            let l10 = sess.logits.clone();
+            let mut ver_logits = Vec::new();
+            sess.forward_verify_batch(&verify_toks, &mut ver_logits).unwrap();
+            sess.commit_verify(verify_toks.len(), verify_toks.len()).unwrap();
+            (l10, ver_logits[verify_toks.len() - 1].clone())
+        };
+
+        // 3. Homogeneous Q3_G32 vs permuted exps_map Q3_G32 on Vulkan (decode + batched prefill)
+        let run_vk_both = |p: &Path| -> (Vec<f32>, Vec<f32>) {
+            let m = Arc::new(Qwen4MoeVulkanModel::load(WeightSource::open(p).unwrap(), 64).unwrap());
+            let mut s1 = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&m), 64, 2, true).unwrap();
+            for (i, &t) in prompt.iter().enumerate() {
+                s1.forward_token(t, i + 1 == prompt.len()).unwrap();
+            }
+            let mut s2 = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&m), 64, 2, true).unwrap();
+            s2.prefill_tokens(&prompt).unwrap();
+            (s1.logits.clone(), s2.logits.clone())
+        };
+        let (hom_tok, hom_bat) = run_vk_both(&p_hom);
+        let (map_tok, map_bat) = run_vk_both(&p_map);
+
+        for p in [p_hom, p_map, p_mix] {
+            let _ = std::fs::remove_file(&p);
+        }
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+
+        let d_tok1_cpu = max_diff(&vk_tok_l1, &cpu_l1);
+        let d_tok_cpu = max_diff(&vk_tok_l10, &cpu_l10);
+        let d_bat_tok = max_diff(&vk_bat_l10, &vk_tok_l10);
+        let d_bat_cpu = max_diff(&vk_bat_l10, &cpu_l10);
+        let d_ver_tok = max_diff(&vk_ver_l14, &vk_tok_l14);
+        let d_ver_cpu = max_diff(&vk_ver_l14, &cpu_l14);
+        let d_la = max_diff(&vk_tok_l10, &vk_tok_nola_l10);
+        let l1_scale = cpu_l1.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let l10_scale = cpu_l10.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let l14_scale = cpu_l14.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        eprintln!(
+            "[Synthetic Mixed Qwen4-VK Parity] has_dp4a={} | l1_scale={l1_scale:.3} tok1_vs_cpu={d_tok1_cpu:.6} | l10_scale={l10_scale:.3} tok_vs_cpu={d_tok_cpu:.6} bat_vs_tok={d_bat_tok:.6} bat_vs_cpu={d_bat_cpu:.6} | l14_scale={l14_scale:.3} ver_vs_tok={d_ver_tok:.6} ver_vs_cpu={d_ver_cpu:.6} la_diff={d_la:.6}",
+            vk_mix_model.vk.has_dp4a,
+        );
+
+        assert!(vk_tok_l10.iter().all(|v| v.is_finite()));
+        assert!(vk_bat_l10.iter().all(|v| v.is_finite()));
+        assert!(vk_ver_l14.iter().all(|v| v.is_finite()));
+        let logit_scale = vk_tok_l10.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        assert!(logit_scale > 0.1, "expected non-trivial logit magnitude, got {logit_scale}");
+        let tol = (0.05 * logit_scale).max(5e-2);
+        assert!(d_tok_cpu < tol, "mixed Vulkan decode vs CPU mismatch: max_diff={d_tok_cpu} tol={tol}");
+        assert!(d_bat_tok < tol, "mixed Vulkan batched prefill vs decode mismatch: max_diff={d_bat_tok} tol={tol}");
+        assert!(d_bat_cpu < tol, "mixed Vulkan batched prefill vs CPU mismatch: max_diff={d_bat_cpu} tol={tol}");
+        assert!(d_ver_tok < tol, "mixed Vulkan verify batch vs decode mismatch: max_diff={d_ver_tok} tol={tol}");
+        assert!(d_ver_cpu < tol, "mixed Vulkan verify batch vs CPU mismatch: max_diff={d_ver_cpu} tol={tol}");
+        assert_eq!(argmax(&vk_tok_l10), argmax(&cpu_l10), "decode argmax mismatch vs CPU");
+        assert_eq!(argmax(&vk_bat_l10), argmax(&vk_tok_l10), "batched prefill argmax mismatch vs decode");
+        assert_eq!(argmax(&vk_ver_l14), argmax(&vk_tok_l14), "verify batch argmax mismatch vs decode");
+        assert_eq!(vk_tok_l10, vk_tok_nola_l10, "lookahead ON vs OFF must be bit-identical on mixed model");
+        assert_eq!(hom_tok, map_tok, "permuted Q3_G32 map decode must match homogeneous bit-for-bit");
+        assert_eq!(hom_bat, map_bat, "permuted Q3_G32 map batched prefill must match homogeneous bit-for-bit");
     }
 }

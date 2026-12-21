@@ -4,6 +4,7 @@ pub mod dspark;
 pub mod format;
 pub mod gguf;
 pub mod gguf_quant;
+pub mod gptq;
 pub mod handoff;
 pub mod json;
 pub mod kv_cache;

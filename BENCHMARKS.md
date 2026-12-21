@@ -648,6 +648,52 @@ What changed, all lossless:
 
 **P4. Memory safety.** No low-memory kills during the session; the RAM tier gave back 3 × 128 MiB chunks under pressure during one grounded run, with no errors. Raw logs: `.local/missions/moe-tiered-io/raw/`.
 
+### Q. Better 2-bit `Qwen4-35B-A3B` at the same size: smarter bit allocation, GPTQ and mixed 2/3-bit experts (`feature/packer-quality`, `737e722`, 2026-12-21, RTX 3090 + S24 Ultra)
+
+What changed (packer only, old `.aegon` files still load):
+- **Stage 1, bit allocation (`q2_m`).** Spends the bits where error hurts most (attention, router, shared expert, embeddings) instead of uniform 2-bit. +0.89% size.
+- **Stage 2, GPTQ (`--calib`).** Error-compensating rounding from a 30K-token calibration capture (`AEGON_CAL_DUMP`; 45% chat-formatted text: raw text alone broke end-of-answer behaviour).
+- **Stage 3, mixed experts (`--moe-mixed`).** Each expert is stored as `Q2_G64` (2.25 bpw) or `Q3_G32` (3.5 bpw). The 20 "super experts" per layer are pinned to 3-bit and the rest are chosen by a knapsack on measured error. Total: 2,048 3-bit / 8,192 2-bit experts. Dedicated Vulkan and HVX kernels give the same bits as the general ones. +17 KB over Stage 1.
+- **Hexagon VA fix.** A smaller trunk let the expert cache map one more 256 MiB slab and run out of the NPU's 32-bit address space during speculative verify (`method=10 ... 0x2`). The cache now keeps 64 MiB free (16 MiB without speculation; `AEGON_DSP_VA_RESERVE_MB`) and steps slab size down instead of failing.
+
+**Q1. Quality** (RTX 3090 Vulkan, `--temp 0`; KL = teacher-forced KL against the source GGUF; suite = 82 prompts of math, code and instruction following):
+
+| Pack | Size | KL | Top-1 match | Assistant-turn KL | Suite | Math | Code | Instr. | Answers cut off |
+| :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Base `Q2_G32` | 22.93 GB | 0.672 | 71.6% | — | 64/82 | 47 | 13 | 2 | — |
+| Stage 1 | +0.89% | 0.432 | 75.8% | 0.363 | 79/82 | 49 | 20 | 8 | 13 |
+| Stage 2 (GPTQ) | +0.89% | 0.374 | 78.2% | 0.336 | 78/82 | 50 | 18 | 8 | 4 |
+| **Stage 3 (mixed + GPTQ)** | **+0.89%** | **0.360** | **79.1%** | **0.299** | **79/82** | 50 | 20 | 7 | 4 |
+
+Held-out expert-layer error: Stage 3 −57% vs Stage 1.
+
+**Q2. RTX 3090 speed** (Vulkan, idle host, fixed 255 tokens, 6×2 alternating runs, Stage 3 vs base):
+
+| Prompt | Prefill | Decode | Cache slots | Hit rate |
+| :--- | :---: | :---: | :---: | :---: |
+| Short | 62.41 vs 61.54 (+1.4%) | 38.50 vs 38.79 (−0.8%) | 9,350 vs 13,090 | 95.4% (same) |
+| Long | 121.76 vs 119.62 (+1.8%) | 41.20 vs 41.28 (−0.2%) | — | 96.7% (same) |
+
+After merging the tiered-I/O work (`8cebe2a`): 62.82 / 38.71 short, 121.69 / 41.33 long.
+
+**Q3. S24 Ultra** (Hexagon, `737e722`, default flags with speculative verify on; Stage 3 file 4 KiB-aligned, 23,129,326,592 B):
+- **Crash fixed:** 22 / 22 runs finish with no `method=10` or other DSP errors.
+- **Same text:** speculative on is byte-identical to speculative off and to PC Vulkan on every checked prompt (`ORION-9472` found verbatim).
+- **Speed and memory** vs the phone's existing unaligned `Q2_G32` file:
+
+| Prompt (127 decoded tokens, median of 3) | Prefill | Decode | Peak RSS | Cache slots | Hit rate |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Short (30 tokens), base | 9.40 | 9.34 | 2,903 MiB | 2,235 | 89.0% |
+| Short, **Stage 3** | 8.38 (−11%) | 8.08 (−13.5%) | **1,919 MiB** (−34%) | 1,697 | 85.6% |
+| 600-token prompt, base | 11.31 | 7.20 | 3,375 MiB | 1,779 | 62.0% |
+| 600-token prompt, **Stage 3** | 8.84 (−22%) | 5.67 (−21%) | **1,904 MiB** (−44%) | 1,693 | 62.4% |
+
+Not a like-for-like speed comparison: the phone had only the old unaligned file, which reads through the OS page cache (`legacy_mmap`, RAM tier off). The aligned Stage 3 file uses the bounce-buffer path and RAM tier from P, because `O_DIRECT` into `rpcmem` fails with `EFAULT`. Expert maths on the NPU costs the same (14.7–16.5 ms/token on both). With speculation off, Stage 3 short decode is 8.07 tok/s (9.78 before the tiered-I/O merge, unaligned).
+
+**Open follow-up: one slot size for mixed experts.** The Hexagon expert cache sizes every slot for the largest expert. A 3-bit expert is 1.32 MiB, a 2-bit one 0.84 MiB, so a mixed file gets about 24% fewer slots than a uniform 2-bit file in the same memory (1,697 vs ~2,200) and reads more from flash. The fix is two slot sizes in the cache; uniform `Q2_G32` / `Q2_G64` files are not affected. A fair phone A/B (aligned `Q2_G64` vs aligned Stage 3, same path) belongs with that fix.
+
+Raw logs: `.local/missions/packer-quality/scratch/phone2_eval/`.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).

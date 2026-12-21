@@ -404,7 +404,7 @@ pub fn hadamard_rotate_rows(w: &mut [f32], rows: usize, cols: usize, log2_block:
 
 /// Find the f16 scale minimizing symmetric 2-bit (`{-1.5, -0.5, +0.5, +1.5} * s`) group MSE.
 #[inline]
-fn find_q2_mse_scale(blk: &[f32]) -> (u16, f32) {
+pub(crate) fn find_q2_mse_scale(blk: &[f32]) -> (u16, f32) {
     let mut amax = 0.0f32;
     let mut sum_sq = 0.0f32;
     for &v in blk {
@@ -671,6 +671,48 @@ pub fn q3_g32_total_bytes(rows: usize, cols: usize) -> usize {
     align_up((sc_off + rows * (cols / 32) * 2) as u64, DATA_ALIGN) as usize
 }
 
+/// Find the f16 scale minimizing symmetric 3-bit (`{-3.5, -2.5, ..., +3.5} * s`) group MSE.
+#[inline]
+pub(crate) fn find_q3_mse_scale(blk: &[f32]) -> (u16, f32) {
+    let mut amax = 0.0f32;
+    for &v in blk {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if amax == 0.0 {
+        return (0, 0.0);
+    }
+
+    let base_s = amax / 3.5;
+    let mut best_h = f32_to_f16(base_s);
+    let mut best_s = f16_to_f32(best_h);
+    let mut best_err = f32::INFINITY;
+    for k in 11..=21 {
+        let cand = (k as f32 * 0.05) * base_s;
+        let h = f32_to_f16(cand);
+        let s = f16_to_f32(h);
+        if s <= 0.0 {
+            continue;
+        }
+        let inv_s = 1.0 / s;
+        let mut err = 0.0f32;
+        for &x in blk {
+            let u = (x * inv_s + 3.5).round().clamp(0.0, 7.0);
+            let recon = (u - 3.5) * s;
+            let d = x - recon;
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_h = h;
+            best_s = s;
+        }
+    }
+    (best_h, best_s)
+}
+
 /// Quantize a single row of `cols` f32 values into `Q3_G32` using MSE-optimal scale clipping
 /// (`k ∈ 11..=21` over `0.05 * k * (amax / 3.5)`), storing the rounded f16 scale and quantizing
 /// indices with `f16_to_f32(sc_out[g])` for 100% consistency.
@@ -684,48 +726,9 @@ pub fn quantize_row_q3_g32(src: &[f32], lo2_out: &mut [u8], hi1_out: &mut [u8], 
     let n_groups = cols / 32;
     for g in 0..n_groups {
         let blk = &src[g * 32..(g + 1) * 32];
-        let mut amax = 0.0f32;
-        for &v in blk {
-            let a = v.abs();
-            if a > amax {
-                amax = a;
-            }
-        }
         let lo2 = &mut lo2_out[g * 8..(g + 1) * 8];
         let hi1 = &mut hi1_out[g * 4..(g + 1) * 4];
-        if amax == 0.0 {
-            sc_out[g] = 0;
-            lo2.fill(0);
-            hi1.fill(0);
-            continue;
-        }
-
-        let base_s = amax / 3.5;
-        let mut best_h = f32_to_f16(base_s);
-        let mut best_s = f16_to_f32(best_h);
-        let mut best_err = f32::INFINITY;
-        for k in 11..=21 {
-            let cand = (k as f32 * 0.05) * base_s;
-            let h = f32_to_f16(cand);
-            let s = f16_to_f32(h);
-            if s <= 0.0 {
-                continue;
-            }
-            let inv_s = 1.0 / s;
-            let mut err = 0.0f32;
-            for &x in blk {
-                let u = (x * inv_s + 3.5).round().clamp(0.0, 7.0);
-                let recon = (u - 3.5) * s;
-                let d = x - recon;
-                err += d * d;
-            }
-            if err < best_err {
-                best_err = err;
-                best_h = h;
-                best_s = s;
-            }
-        }
-
+        let (best_h, best_s) = find_q3_mse_scale(blk);
         sc_out[g] = best_h;
         if best_s <= 0.0 {
             lo2.fill(0);

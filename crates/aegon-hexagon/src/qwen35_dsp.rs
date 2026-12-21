@@ -1716,10 +1716,10 @@ fn q35_moe_align128(x: usize) -> usize {
 }
 
 /// Checks whether a batched Method 16 pass of `batch` tokens fits inside the DSP's
-/// 4 MB `g_prefill_l2` scratch buffer (`Q4P_OFF_SCRATCH = 1616 KB`).
+/// 4 MB `g_prefill_l2` scratch buffer (`Q4P_OFF_SCRATCH = 1700 KB`).
 pub(crate) fn q35_moe_batch_fits_l2(cfg: &Qwen35Config, moe: &MoeFfnConfig, batch: usize) -> bool {
     const L2_BYTES: usize = 4096 * 1024;
-    const OFF_SCRATCH: usize = 1616 * 1024;
+    const OFF_SCRATCH: usize = 1700 * 1024;
     if batch == 0 || batch > Q4_PREFILL_MAX_B {
         return false;
     }
@@ -2676,6 +2676,8 @@ impl Qwen35HexagonModel {
                         is_aegon_q2g32: false,
                         is_aegon_q2g64: false,
                         is_aegon_3d: true,
+                        aegon_homo_dtype: None,
+                        aegon_mixed_dtypes: None,
                         exp_fmt: g_fmt,
                         down_fmt: d_fmt,
                         hs,

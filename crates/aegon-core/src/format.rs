@@ -62,6 +62,8 @@ pub enum DType {
     Q3G32 = 6,
     /// Group-64 symmetric 2.25 bpw SoA: qs [rows, cols/4] u8 followed by 128B-aligned scales [rows, cols/64] f16 LE.
     Q2G64 = 7,
+    /// Little-endian unsigned 16-bit integer lookup/index table (e.g. `blk.L.exps_map`).
+    U16 = 8,
 }
 
 impl DType {
@@ -75,9 +77,129 @@ impl DType {
             5 => Ok(Self::Q2G32),
             6 => Ok(Self::Q3G32),
             7 => Ok(Self::Q2G64),
+            8 => Ok(Self::U16),
             _ => Err(format!("unknown DType {v}")),
         }
     }
+}
+
+/// Per-expert quantization format for Qwen4 MoE routed experts in `.aegon` archives.
+///
+/// Discriminants match the 2-bit `fmt_id` in `blk.L.exps_map` entries (`(fmt_id << 14) | local_idx`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExpertDType {
+    Q2G64 = 0,
+    Q2G32 = 1,
+    Q3G32 = 2,
+    Q4G32 = 3,
+}
+
+impl ExpertDType {
+    pub const ALL: [Self; 4] = [Self::Q2G64, Self::Q2G32, Self::Q3G32, Self::Q4G32];
+
+    #[inline]
+    pub const fn from_fmt_id(id: u8) -> Option<Self> {
+        match id {
+            0 => Some(Self::Q2G64),
+            1 => Some(Self::Q2G32),
+            2 => Some(Self::Q3G32),
+            3 => Some(Self::Q4G32),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn fmt_id(self) -> u8 {
+        self as u8
+    }
+
+    #[inline]
+    pub const fn dtype(self) -> DType {
+        match self {
+            Self::Q2G64 => DType::Q2G64,
+            Self::Q2G32 => DType::Q2G32,
+            Self::Q3G32 => DType::Q3G32,
+            Self::Q4G32 => DType::Q4G32,
+        }
+    }
+
+    #[inline]
+    pub const fn tensor_suffix(self) -> &'static str {
+        match self {
+            Self::Q2G64 => "exps_q2g64",
+            Self::Q2G32 => "exps_q2g32",
+            Self::Q3G32 => "exps_q3g32",
+            Self::Q4G32 => "exps_q4g32",
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Q2G64 => "Q2_G64",
+            Self::Q2G32 => "Q2_G32",
+            Self::Q3G32 => "Q3_G32",
+            Self::Q4G32 => "Q4_G32",
+        }
+    }
+
+    #[inline]
+    pub fn tensor_name(self, layer: usize) -> String {
+        format!("blk.{layer}.{}", self.tensor_suffix())
+    }
+
+    /// Byte size of one `[rows, cols]` SoA matrix in this format.
+    #[inline]
+    pub fn matrix_bytes(self, rows: usize, cols: usize) -> usize {
+        match self {
+            Self::Q2G64 => crate::quant::q2_g64_total_bytes(rows, cols),
+            Self::Q2G32 => crate::quant::q2_g32_total_bytes(rows, cols),
+            Self::Q3G32 => crate::quant::q3_g32_total_bytes(rows, cols),
+            Self::Q4G32 => crate::quant::q4_g32_total_bytes(rows, cols),
+        }
+    }
+
+    /// Byte size of the `gate` (`[inter, hs]`) or `up` (`[inter, hs]`) matrix in an expert record.
+    #[inline]
+    pub fn gate_bytes(self, hs: usize, inter: usize) -> usize {
+        self.matrix_bytes(inter, hs)
+    }
+
+    /// Byte size of the `down` (`[hs, inter]`) matrix in an expert record.
+    #[inline]
+    pub fn down_bytes(self, hs: usize, inter: usize) -> usize {
+        self.matrix_bytes(hs, inter)
+    }
+
+    /// Total byte size of one expert record (`gate | up | down`) for `(hs, inter)`.
+    #[inline]
+    pub fn record_bytes(self, hs: usize, inter: usize) -> usize {
+        2 * self.matrix_bytes(inter, hs) + self.matrix_bytes(hs, inter)
+    }
+}
+
+/// Maximum local expert index representable in the 14-bit field of `blk.L.exps_map`.
+pub const EXPS_MAP_MAX_LOCAL_IDX: usize = 0x3FFF;
+
+/// Encode a `blk.L.exps_map` `u16` entry: `(fmt_id << 14) | local_idx`.
+#[inline]
+pub fn encode_expert_map_entry(dtype: ExpertDType, local_idx: usize) -> Result<u16, String> {
+    if local_idx > EXPS_MAP_MAX_LOCAL_IDX {
+        return Err(format!(
+            "expert map local_idx {local_idx} exceeds 14-bit limit {EXPS_MAP_MAX_LOCAL_IDX}"
+        ));
+    }
+    Ok(((dtype.fmt_id() as u16) << 14) | (local_idx as u16))
+}
+
+/// Decode a `blk.L.exps_map` `u16` entry into `(ExpertDType, local_idx)`.
+#[inline]
+pub fn decode_expert_map_entry(entry: u16) -> (ExpertDType, usize) {
+    let fmt_id = (entry >> 14) as u8;
+    let local_idx = (entry & 0x3FFF) as usize;
+    let dtype = ExpertDType::from_fmt_id(fmt_id).expect("2-bit fmt_id is always 0..=3");
+    (dtype, local_idx)
 }
 
 /// Low 4 bits of `TensorEntry::flags` encode the Hadamard rotation `log2(block_size)` (0, 6, or 7).
@@ -186,7 +308,12 @@ impl TensorEntry {
                     "tensor '{name}': EXPERT_ALIGN_4K set but data_size {data_size} is not a 4096-multiple"
                 ));
             }
-            if ndim == 2 && (name.ends_with(".exps_q2g64") || name.ends_with(".exps_q2g32")) {
+            if ndim == 2
+                && (name.ends_with(".exps_q2g64")
+                    || name.ends_with(".exps_q2g32")
+                    || name.ends_with(".exps_q3g32")
+                    || name.ends_with(".exps_q4g32"))
+            {
                 if shape[1] % EXPERT_ALIGN != 0 {
                     return Err(format!(
                         "tensor '{name}': EXPERT_ALIGN_4K set but expert stride {} is not a 4096-multiple",
@@ -381,6 +508,21 @@ impl Drop for MmapFile {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ExpertSlot {
+    pub dtype: ExpertDType,
+    pub file_offset: u64,
+    pub payload_len: usize,
+    pub padded_len: usize,
+    pub aligned_4k: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LayerExpertTable {
+    pub had_log2: u32,
+    pub slots: Vec<ExpertSlot>,
+}
+
 /// Parsed zero-copy `.aegon` archive backed by `mmap`.
 pub struct AegonFile {
     pub mmap: MmapFile,
@@ -388,9 +530,314 @@ pub struct AegonFile {
     pub tensors: Vec<TensorEntry>,
     tensor_map: std::collections::HashMap<String, usize>,
     path: PathBuf,
-    /// Precomputed `(q2g32_payload_bytes, q2g64_payload_bytes)` for `ArchId::QwenMoE`
-    /// (`gate + up + down` unpadded payload size per expert), parsed once at open time.
-    moe_expert_payload: Option<(usize, usize)>,
+    /// Precomputed `(hidden_size, moe_intermediate_size)` for `ArchId::QwenMoE`,
+    /// parsed once at open time.
+    moe_expert_dims: Option<(usize, usize)>,
+    pub(crate) moe_experts: std::collections::HashMap<usize, LayerExpertTable>,
+    pub(crate) max_expert_bytes: usize,
+    pub(crate) max_expert_padded_bytes: usize,
+}
+
+fn parse_blk_exps_name(name: &str) -> Option<(usize, &str)> {
+    let rest = name.strip_prefix("blk.")?;
+    let (layer_str, suffix) = rest.split_once('.')?;
+    let layer = layer_str.parse::<usize>().ok()?;
+    match suffix {
+        "exps_q2g64" | "exps_q2g32" | "exps_q3g32" | "exps_q4g32" | "exps_map" => Some((layer, suffix)),
+        _ => None,
+    }
+}
+
+fn build_moe_expert_index(
+    header: &FileHeader,
+    data: &[u8],
+    tensors: &[TensorEntry],
+) -> Result<
+    (
+        Option<(usize, usize)>,
+        std::collections::HashMap<usize, LayerExpertTable>,
+        usize,
+        usize,
+    ),
+    String,
+> {
+    // If config JSON is a valid Qwen4MoeConfig, parse dimensions once for payload length & validation.
+    let cfg_check: Option<(usize, usize, usize)> = if header.arch_id == ArchId::QwenMoE
+        && header.config_len > 2
+        && (header.config_offset as usize).saturating_add(header.config_len as usize) <= data.len()
+    {
+        let s = header.config_offset as usize;
+        let e = s + header.config_len as usize;
+        crate::config::Qwen4MoeConfig::from_json_bytes(&data[s..e])
+            .ok()
+            .map(|c| (c.num_experts, c.hidden_size, c.moe_intermediate_size))
+    } else {
+        None
+    };
+    let moe_expert_dims = cfg_check.map(|(_, hs, inter)| (hs, inter));
+
+    // Collect all layers that mention any blk.L.exps_* tensor.
+    #[derive(Default)]
+    struct RawLayer {
+        fmts: [Option<usize>; 4],
+        map_idx: Option<usize>,
+    }
+    let mut raw_layers: std::collections::BTreeMap<usize, RawLayer> = std::collections::BTreeMap::new();
+    for (idx, entry) in tensors.iter().enumerate() {
+        let Some((layer, suffix)) = parse_blk_exps_name(&entry.name) else {
+            continue;
+        };
+        let rl = raw_layers.entry(layer).or_default();
+        match suffix {
+            "exps_q2g64" => rl.fmts[ExpertDType::Q2G64 as usize] = Some(idx),
+            "exps_q2g32" => rl.fmts[ExpertDType::Q2G32 as usize] = Some(idx),
+            "exps_q3g32" => rl.fmts[ExpertDType::Q3G32 as usize] = Some(idx),
+            "exps_q4g32" => rl.fmts[ExpertDType::Q4G32 as usize] = Some(idx),
+            "exps_map" => rl.map_idx = Some(idx),
+            _ => {}
+        }
+    }
+    if raw_layers.is_empty() {
+        return Ok((moe_expert_dims, std::collections::HashMap::new(), 0, 0));
+    }
+
+    let file_len = data.len() as u64;
+    let mut result = std::collections::HashMap::with_capacity(raw_layers.len());
+    let mut max_expert_bytes = 0usize;
+    let mut max_expert_padded_bytes = 0usize;
+
+    for (layer, rl) in raw_layers {
+        // (n_rows, payload_len, padded_stride, data_offset)
+        let mut present: [Option<(usize, usize, usize, u64)>; 4] = [None; 4];
+        let mut present_count = 0usize;
+        let mut total_rows = 0usize;
+        let mut layer_had: Option<u32> = None;
+
+        for fmt in ExpertDType::ALL {
+            let Some(tidx) = rl.fmts[fmt as usize] else {
+                continue;
+            };
+            let entry = &tensors[tidx];
+            if entry.dtype != fmt.dtype() {
+                return Err(format!(
+                    "tensor '{}' has dtype {:?}, expected {:?}",
+                    entry.name,
+                    entry.dtype,
+                    fmt.dtype()
+                ));
+            }
+            if entry.ndim != 2 {
+                return Err(format!(
+                    "tensor '{}' must be 2D [n_experts, stride], got ndim={}",
+                    entry.name, entry.ndim
+                ));
+            }
+            let n_rows = usize::try_from(entry.shape[0])
+                .map_err(|_| format!("tensor '{}': row count overflow", entry.name))?;
+            let stride = usize::try_from(entry.shape[1])
+                .map_err(|_| format!("tensor '{}': stride overflow", entry.name))?;
+            if n_rows == 0 || stride == 0 {
+                return Err(format!(
+                    "tensor '{}' has empty shape [{n_rows}, {stride}]",
+                    entry.name
+                ));
+            }
+            let expected_bytes = (n_rows as u64)
+                .checked_mul(stride as u64)
+                .ok_or_else(|| format!("tensor '{}': size overflow", entry.name))?;
+            if entry.data_size != expected_bytes {
+                return Err(format!(
+                    "tensor '{}' data_size {} != shape product {}",
+                    entry.name, entry.data_size, expected_bytes
+                ));
+            }
+            let end = entry
+                .data_offset
+                .checked_add(entry.data_size)
+                .ok_or_else(|| format!("tensor '{}': offset overflow", entry.name))?;
+            if end > file_len {
+                return Err(format!("tensor '{}' out of bounds", entry.name));
+            }
+            let payload_len = if let Some((_, hs, inter)) = cfg_check {
+                let exact = fmt.record_bytes(hs, inter);
+                if stride < exact {
+                    return Err(format!(
+                        "tensor '{}' stride {stride} < required {exact} for hs={hs}, inter={inter}",
+                        entry.name
+                    ));
+                }
+                if entry.is_expert_align_4k() {
+                    exact
+                } else {
+                    stride
+                }
+            } else {
+                stride
+            };
+            let h = entry.had_log2();
+            if let Some(prev_h) = layer_had {
+                if h != prev_h {
+                    return Err(format!(
+                        "layer {layer} expert tensor '{}' had_log2={h} mismatches layer had_log2={prev_h}",
+                        entry.name
+                    ));
+                }
+            } else {
+                layer_had = Some(h);
+            }
+            max_expert_bytes = max_expert_bytes.max(payload_len);
+            max_expert_padded_bytes = max_expert_padded_bytes.max(stride);
+            present[fmt as usize] = Some((n_rows, payload_len, stride, entry.data_offset));
+            present_count += 1;
+            total_rows = total_rows
+                .checked_add(n_rows)
+                .ok_or_else(|| format!("layer {layer}: expert row count overflow"))?;
+        }
+
+        if present_count == 0 {
+            return Err(format!(
+                "layer {layer} has blk.{layer}.exps_map but no expert weight tensors"
+            ));
+        }
+        let had_log2 = layer_had.unwrap_or(0);
+
+        let slots = if let Some(map_tidx) = rl.map_idx {
+            let map_entry = &tensors[map_tidx];
+            if map_entry.dtype != DType::U16 {
+                return Err(format!(
+                    "tensor '{}' must have dtype U16, got {:?}",
+                    map_entry.name, map_entry.dtype
+                ));
+            }
+            if map_entry.flags != 0 {
+                return Err(format!(
+                    "tensor '{}' must have flags == 0, got 0x{:x}",
+                    map_entry.name, map_entry.flags
+                ));
+            }
+            if map_entry.ndim != 1 {
+                return Err(format!(
+                    "tensor '{}' must be 1D [num_experts], got ndim={}",
+                    map_entry.name, map_entry.ndim
+                ));
+            }
+            let map_len = usize::try_from(map_entry.shape[0])
+                .map_err(|_| format!("tensor '{}': length overflow", map_entry.name))?;
+            if map_len == 0 {
+                return Err(format!("tensor '{}' is empty", map_entry.name));
+            }
+            let expected_map_bytes = (map_len as u64)
+                .checked_mul(2)
+                .ok_or_else(|| format!("tensor '{}': byte size overflow", map_entry.name))?;
+            if map_entry.data_size != expected_map_bytes {
+                return Err(format!(
+                    "tensor '{}' data_size {} != expected {}",
+                    map_entry.name, map_entry.data_size, expected_map_bytes
+                ));
+            }
+            let map_end = map_entry
+                .data_offset
+                .checked_add(map_entry.data_size)
+                .ok_or_else(|| format!("tensor '{}': offset overflow", map_entry.name))?;
+            if map_end > file_len {
+                return Err(format!("tensor '{}' out of bounds", map_entry.name));
+            }
+            if let Some((cfg_ne, _, _)) = cfg_check {
+                if map_len != cfg_ne {
+                    return Err(format!(
+                        "tensor '{}' length {map_len} != config num_experts {cfg_ne}",
+                        map_entry.name
+                    ));
+                }
+            }
+            if total_rows != map_len {
+                return Err(format!(
+                    "layer {layer}: blk.{layer}.exps_map length {map_len} != sum of expert tensor rows {total_rows}"
+                ));
+            }
+
+            let map_bytes = &data[map_entry.data_offset as usize..map_end as usize];
+            let mut seen: [Vec<bool>; 4] = std::array::from_fn(|fi| {
+                present[fi].map(|(n, _, _, _)| vec![false; n]).unwrap_or_default()
+            });
+            let mut slots = Vec::with_capacity(map_len);
+            for eid in 0..map_len {
+                let raw = u16::from_le_bytes([map_bytes[eid * 2], map_bytes[eid * 2 + 1]]);
+                let (fmt, local_idx) = decode_expert_map_entry(raw);
+                let Some((n_rows, payload_len, stride, base_off)) = present[fmt as usize] else {
+                    return Err(format!(
+                        "blk.{layer}.exps_map[{eid}] references absent format {:?}",
+                        fmt
+                    ));
+                };
+                if local_idx >= n_rows {
+                    return Err(format!(
+                        "blk.{layer}.exps_map[{eid}] local_idx {local_idx} out of range for {:?} ({n_rows} rows)",
+                        fmt
+                    ));
+                }
+                if seen[fmt as usize][local_idx] {
+                    return Err(format!(
+                        "blk.{layer}.exps_map[{eid}] duplicates ({:?}, local_idx={local_idx})",
+                        fmt
+                    ));
+                }
+                seen[fmt as usize][local_idx] = true;
+                let file_offset = base_off + (local_idx as u64) * (stride as u64);
+                let aligned_4k =
+                    (file_offset % EXPERT_ALIGN == 0) && ((stride as u64) % EXPERT_ALIGN == 0);
+                slots.push(ExpertSlot {
+                    dtype: fmt,
+                    file_offset,
+                    payload_len,
+                    padded_len: stride,
+                    aligned_4k,
+                });
+            }
+            slots
+        } else {
+            if present_count != 1 {
+                return Err(format!(
+                    "layer {layer} has {present_count} expert tensors but is missing blk.{layer}.exps_map"
+                ));
+            }
+            let (fmt, (n_rows, payload_len, stride, base_off)) = ExpertDType::ALL
+                .into_iter()
+                .find_map(|f| present[f as usize].map(|info| (f, info)))
+                .unwrap();
+            if let Some((cfg_ne, _, _)) = cfg_check {
+                if n_rows != cfg_ne {
+                    return Err(format!(
+                        "layer {layer} homogeneous expert tensor '{}' has {n_rows} rows != config num_experts {cfg_ne}",
+                        fmt.tensor_name(layer)
+                    ));
+                }
+            }
+            (0..n_rows)
+                .map(|eid| {
+                    let file_offset = base_off + (eid as u64) * (stride as u64);
+                    let aligned_4k =
+                        (file_offset % EXPERT_ALIGN == 0) && ((stride as u64) % EXPERT_ALIGN == 0);
+                    ExpertSlot {
+                        dtype: fmt,
+                        file_offset,
+                        payload_len,
+                        padded_len: stride,
+                        aligned_4k,
+                    }
+                })
+                .collect()
+        };
+
+        result.insert(layer, LayerExpertTable { had_log2, slots });
+    }
+
+    Ok((
+        moe_expert_dims,
+        result,
+        max_expert_bytes,
+        max_expert_padded_bytes,
+    ))
 }
 
 impl AegonFile {
@@ -412,30 +859,18 @@ impl AegonFile {
             tensor_map.insert(entry.name.clone(), i);
             tensors.push(entry);
         }
-        let cfg_start = header.config_offset as usize;
-        let cfg_end = cfg_start.saturating_add(header.config_len as usize);
-        let moe_expert_payload = if header.arch_id == ArchId::QwenMoE && cfg_end <= data.len() {
-            crate::config::Qwen4MoeConfig::from_json_bytes(&data[cfg_start..cfg_end])
-                .ok()
-                .map(|cfg| {
-                    let hs = cfg.hidden_size;
-                    let inter = cfg.moe_intermediate_size;
-                    let g32 = 2 * crate::quant::q2_g32_total_bytes(inter, hs)
-                        + crate::quant::q2_g32_total_bytes(hs, inter);
-                    let g64 = 2 * crate::quant::q2_g64_total_bytes(inter, hs)
-                        + crate::quant::q2_g64_total_bytes(hs, inter);
-                    (g32, g64)
-                })
-        } else {
-            None
-        };
+        let (moe_expert_dims, moe_experts, max_expert_bytes, max_expert_padded_bytes) =
+            build_moe_expert_index(&header, data, &tensors)?;
         Ok(Self {
             mmap,
             header,
             tensors,
             tensor_map,
             path: path.to_path_buf(),
-            moe_expert_payload,
+            moe_expert_dims,
+            moe_experts,
+            max_expert_bytes,
+            max_expert_padded_bytes,
         })
     }
 
@@ -448,10 +883,12 @@ impl AegonFile {
     /// derived once from the archive's `Qwen4MoeConfig`.
     #[inline]
     pub fn moe_expert_payload_bytes(&self, dtype: DType) -> Option<usize> {
-        let (g32, g64) = self.moe_expert_payload?;
+        let (hs, inter) = self.moe_expert_dims?;
         match dtype {
-            DType::Q2G32 => Some(g32),
-            DType::Q2G64 => Some(g64),
+            DType::Q2G64 => Some(ExpertDType::Q2G64.record_bytes(hs, inter)),
+            DType::Q2G32 => Some(ExpertDType::Q2G32.record_bytes(hs, inter)),
+            DType::Q3G32 => Some(ExpertDType::Q3G32.record_bytes(hs, inter)),
+            DType::Q4G32 => Some(ExpertDType::Q4G32.record_bytes(hs, inter)),
             _ => None,
         }
     }

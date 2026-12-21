@@ -876,6 +876,12 @@ const SPV_Q2G32_VERIFY_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/v
 const SPV_Q2G32_VERIFY_GEMM_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g32_verify_gemm_glu.spv"));
 const SPV_Q2G64_VERIFY_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g64_verify_gemm.spv"));
 const SPV_Q2G64_VERIFY_GEMM_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g64_verify_gemm_glu.spv"));
+const SPV_Q2G64_MOE_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g64_moe_gemv.spv"));
+const SPV_Q2G64_MOE_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g64_moe_gemm.spv"));
+const SPV_Q2G64_MOE_GEMM_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q2g64_moe_gemm_glu.spv"));
+const SPV_Q3G32_MOE_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_moe_gemv.spv"));
+const SPV_Q3G32_MOE_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_moe_gemm.spv"));
+const SPV_Q3G32_MOE_GEMM_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_moe_gemm_glu.spv"));
 const SPV_CONV_SILU_VERIFY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_conv_silu_verify.spv"));
 const SPV_DELTANET_VERIFY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_deltanet_verify.spv"));
 const SPV_SOFTCAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_softcap.spv"));
@@ -1813,10 +1819,16 @@ pub struct VkContext {
     pub p_q2g32_gemm_dp4a_tiled: Option<VkPipelineObj>,
     pub p_q2g64_gemv: VkPipelineObj,
     pub p_q2g64_gemv_glu: VkPipelineObj,
+    pub p_q2g64_moe_gemv: VkPipelineObj,
+    pub p_q2g64_moe_gemm: VkPipelineObj,
+    pub p_q2g64_moe_gemm_glu: VkPipelineObj,
     pub p_q2g64_gemm_dp4a: Option<VkPipelineObj>,
     pub p_q2g64_gemm_dp4a_tiled: Option<VkPipelineObj>,
     pub p_q3g32_gemv: VkPipelineObj,
     pub p_q3g32_gemv_glu: VkPipelineObj,
+    pub p_q3g32_moe_gemv: VkPipelineObj,
+    pub p_q3g32_moe_gemm: VkPipelineObj,
+    pub p_q3g32_moe_gemm_glu: VkPipelineObj,
     pub p_q3g32_gemm_dp4a: Option<VkPipelineObj>,
     pub p_q3g32_gemm_dp4a_tiled: Option<VkPipelineObj>,
     pub p_f32_gemv: VkPipelineObj,
@@ -2580,6 +2592,8 @@ impl VkContext {
             spv_q3_vg, spv_q3_vg_glu,
             SPV_Q2G32_VERIFY_GEMM, SPV_Q2G32_VERIFY_GEMM_GLU,
             SPV_Q2G64_VERIFY_GEMM, SPV_Q2G64_VERIFY_GEMM_GLU,
+            SPV_Q2G64_MOE_GEMV, SPV_Q2G64_MOE_GEMM, SPV_Q2G64_MOE_GEMM_GLU,
+            SPV_Q3G32_MOE_GEMV, SPV_Q3G32_MOE_GEMM, SPV_Q3G32_MOE_GEMM_GLU,
             SPV_CONV_SILU_VERIFY, SPV_DELTANET_VERIFY, SPV_SOFTCAP, SPV_ARGMAX_S1, SPV_ARGMAX_S2,
             SPV_MOE_TOPK, SPV_MOE_GROUP, SPV_MOE_REDUCE,
             SPV_SHORTCONV, SPV_HEAD_GATE,
@@ -2890,6 +2904,9 @@ impl VkContext {
         };
         let p_q2g64_gemv = make_pipe(SPV_Q2G64_GEMV, 3, 32)?;
         let p_q2g64_gemv_glu = make_pipe(SPV_Q2G64_GEMV_GLU, 3, 36)?;
+        let p_q2g64_moe_gemv = make_pipe(SPV_Q2G64_MOE_GEMV, 3, 32)?;
+        let p_q2g64_moe_gemm = make_pipe(SPV_Q2G64_MOE_GEMM, 3, 32)?;
+        let p_q2g64_moe_gemm_glu = make_pipe(SPV_Q2G64_MOE_GEMM_GLU, 4, 44)?;
         let p_q2g64_gemm_dp4a = if has_dp4a {
             make_pipe(SPV_Q2G64_GEMM_DP4A, 4, 36).ok()
         } else {
@@ -2902,6 +2919,9 @@ impl VkContext {
         };
         let p_q3g32_gemv = make_pipe(SPV_Q3G32_GEMV, 3, 36)?;
         let p_q3g32_gemv_glu = make_pipe(SPV_Q3G32_GEMV_GLU, 3, 44)?;
+        let p_q3g32_moe_gemv = make_pipe(SPV_Q3G32_MOE_GEMV, 3, 36)?;
+        let p_q3g32_moe_gemm = make_pipe(SPV_Q3G32_MOE_GEMM, 3, 36)?;
+        let p_q3g32_moe_gemm_glu = make_pipe(SPV_Q3G32_MOE_GEMM_GLU, 4, 52)?;
         let p_q3g32_gemm_dp4a = if has_dp4a {
             make_pipe(SPV_Q3G32_GEMM_DP4A, 4, 40).ok()
         } else {
@@ -3096,10 +3116,16 @@ impl VkContext {
             p_q2g32_gemm_dp4a_tiled,
             p_q2g64_gemv,
             p_q2g64_gemv_glu,
+            p_q2g64_moe_gemv,
+            p_q2g64_moe_gemm,
+            p_q2g64_moe_gemm_glu,
             p_q2g64_gemm_dp4a,
             p_q2g64_gemm_dp4a_tiled,
             p_q3g32_gemv,
             p_q3g32_gemv_glu,
+            p_q3g32_moe_gemv,
+            p_q3g32_moe_gemm,
+            p_q3g32_moe_gemm_glu,
             p_q3g32_gemm_dp4a,
             p_q3g32_gemm_dp4a_tiled,
             p_f32_gemv,
@@ -7376,8 +7402,14 @@ impl Drop for VkContext {
                 &self.p_q2g32_gemm_glu,
                 &self.p_q2g64_gemv,
                 &self.p_q2g64_gemv_glu,
+                &self.p_q2g64_moe_gemv,
+                &self.p_q2g64_moe_gemm,
+                &self.p_q2g64_moe_gemm_glu,
                 &self.p_q3g32_gemv,
                 &self.p_q3g32_gemv_glu,
+                &self.p_q3g32_moe_gemv,
+                &self.p_q3g32_moe_gemm,
+                &self.p_q3g32_moe_gemm_glu,
                 &self.p_f32_gemv,
                 &self.p_rmsnorm,
                 &self.p_rmsnorm_fuse,
@@ -10592,6 +10624,261 @@ mod tests {
         assert_eq!(live_after_free, 0);
         vk.free_buffer(w_buf);
         vk.free_buffer(y_buf);
+    }
+
+    #[test]
+    fn q2g64_and_q3g32_moe_shaders_match_reference() {
+        let vk = match VkContext::new() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("skipping Vulkan test: {e}");
+                return;
+            }
+        };
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        let mut next_f32 = || -> f32 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 40) as f32) / ((1u64 << 24) as f32) * 2.0 - 1.0
+        };
+
+        // Test Q2_G64 and Q3_G32 at exact Qwen4-35B MoE dimensions:
+        // gate/up: (512, 2048), down: (2048, 512)
+        for &(rows, cols) in &[(512usize, 2048usize), (2048usize, 512usize)] {
+            let max_b = 7usize;
+            let x_host: Vec<f32> = (0..max_b * cols).map(|_| next_f32() * 0.5).collect();
+            let x_buf = vk.alloc_buffer(x_host.len() * 4, true).unwrap();
+            unsafe {
+                ptr::copy_nonoverlapping(x_host.as_ptr(), x_buf.mapped as *mut f32, x_host.len());
+            }
+            let y_got_buf = vk.alloc_buffer(max_b * rows * 4, true).unwrap();
+            let y_ref_buf = vk.alloc_buffer(max_b * rows * 4, true).unwrap();
+            let idx_buf = vk.alloc_buffer(64 * 4, true).unwrap();
+            let perm: Vec<u32> = (0..16u32).map(|i| (i * 5 + 1) % (max_b as u32)).collect();
+            unsafe {
+                ptr::copy_nonoverlapping(perm.as_ptr(), idx_buf.mapped as *mut u32, perm.len());
+            }
+
+            // --- Q2_G64 ---
+            let g_f32: Vec<f32> = (0..rows * cols).map(|_| next_f32() * 0.25).collect();
+            let u_f32: Vec<f32> = (0..rows * cols).map(|_| next_f32() * 0.25).collect();
+            let gq = aegon_core::quant::quantize_matrix_q2_g64(&g_f32, rows, cols);
+            let uq = aegon_core::quant::quantize_matrix_q2_g64(&u_f32, rows, cols);
+            let q2_sc_off = aegon_core::quant::q2_g64_scales_offset(rows, cols);
+            let mut raw2 = Vec::new();
+            let g_qs_w = 0u32;
+            let g_sc_w = (q2_sc_off / 4) as u32;
+            raw2.extend_from_slice(&gq);
+            while raw2.len() % 128 != 0 { raw2.push(0); }
+            let u_base = raw2.len();
+            let u_qs_w = (u_base / 4) as u32;
+            let u_sc_w = ((u_base + q2_sc_off) / 4) as u32;
+            raw2.extend_from_slice(&uq);
+            while raw2.len() % 256 != 0 { raw2.push(0); }
+            let w_q2 = vk.upload_device_buffer(&raw2).unwrap();
+
+            // Q2_G64 moe_gemv vs reference gemv
+            vk.begin_batch().unwrap();
+            vk.dispatch(
+                &vk.p_q2g64_moe_gemv,
+                &[&w_q2, &x_buf, &y_got_buf],
+                &crate::ops::Q2g32GemvPush {
+                    rows: rows as u32, cols: cols as u32,
+                    qs_word_off: g_qs_w, sc_word_off: g_sc_w,
+                    x_vec4_off: 0, y_f32_off: 0, alpha: 1.0, add_to_y: 0,
+                },
+                ((rows + 15) / 16) as u32, 1, 1,
+            ).unwrap();
+            vk.cmd_q2g64_gemv(
+                &w_q2, &x_buf, &y_ref_buf,
+                &crate::ops::Q2g32GemvPush {
+                    rows: rows as u32, cols: cols as u32,
+                    qs_word_off: g_qs_w, sc_word_off: g_sc_w,
+                    x_vec4_off: 0, y_f32_off: 0, alpha: 1.0, add_to_y: 0,
+                },
+            ).unwrap();
+            vk.submit_and_wait().unwrap();
+            let got = unsafe { std::slice::from_raw_parts(y_got_buf.mapped as *const f32, rows) };
+            let rref = unsafe { std::slice::from_raw_parts(y_ref_buf.mapped as *const f32, rows) };
+            let diff = got.iter().zip(rref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "q2g64_moe_gemv ({rows}x{cols}) max_diff={diff}");
+
+            // Q2_G64 moe_gemm (batch=1..7) & moe_gemm_glu (batch=1..7, with idx_off=3)
+            for &b in &[1usize, 2, 3, 4, 7] {
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    &vk.p_q2g64_moe_gemm,
+                    &[&w_q2, &x_buf, &y_got_buf],
+                    &crate::ops::Q2g32GemmPush {
+                        rows: rows as u32, cols: cols as u32,
+                        qs_word_off: g_qs_w, sc_word_off: g_sc_w,
+                        x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
+                    },
+                    ((rows + 15) / 16) as u32, ((b + 3) / 4) as u32, 1,
+                ).unwrap();
+                for t in 0..b {
+                    vk.cmd_q2g64_gemv(
+                        &w_q2, &x_buf, &y_ref_buf,
+                        &crate::ops::Q2g32GemvPush {
+                            rows: rows as u32, cols: cols as u32,
+                            qs_word_off: g_qs_w, sc_word_off: g_sc_w,
+                            x_vec4_off: (t * cols / 4) as u32, y_f32_off: (t * rows) as u32,
+                            alpha: 1.0, add_to_y: 0,
+                        },
+                    ).unwrap();
+                }
+                vk.submit_and_wait().unwrap();
+                let got = unsafe { std::slice::from_raw_parts(y_got_buf.mapped as *const f32, b * rows) };
+                let rref = unsafe { std::slice::from_raw_parts(y_ref_buf.mapped as *const f32, b * rows) };
+                let diff = got.iter().zip(rref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(diff < 1e-4, "q2g64_moe_gemm ({rows}x{cols}, b={b}) max_diff={diff}");
+
+                let idx_off = 3usize;
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    &vk.p_q2g64_moe_gemm_glu,
+                    &[&w_q2, &x_buf, &y_got_buf, &idx_buf],
+                    &crate::ops::Q2g32GemmGluPush {
+                        rows: rows as u32, cols: cols as u32,
+                        g_qs_word_off: g_qs_w, g_sc_word_off: g_sc_w,
+                        u_qs_word_off: u_qs_w, u_sc_word_off: u_sc_w,
+                        x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
+                        idx_off: idx_off as u32,
+                    },
+                    ((rows + 3) / 4) as u32, b as u32, 1,
+                ).unwrap();
+                for t in 0..b {
+                    let src_t = perm[idx_off + t] as usize;
+                    vk.cmd_q2g64_gemv_glu(
+                        &w_q2, &x_buf, &y_ref_buf,
+                        &crate::ops::Q2g32GemvGluPush {
+                            rows: rows as u32, cols: cols as u32,
+                            g_qs_word_off: g_qs_w, g_sc_word_off: g_sc_w,
+                            u_qs_word_off: u_qs_w, u_sc_word_off: u_sc_w,
+                            x_vec4_off: (src_t * cols / 4) as u32, y_f32_off: (t * rows) as u32,
+                            mode: 0,
+                        },
+                    ).unwrap();
+                }
+                vk.submit_and_wait().unwrap();
+                let got = unsafe { std::slice::from_raw_parts(y_got_buf.mapped as *const f32, b * rows) };
+                let rref = unsafe { std::slice::from_raw_parts(y_ref_buf.mapped as *const f32, b * rows) };
+                let diff = got.iter().zip(rref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(diff < 1e-4, "q2g64_moe_gemm_glu ({rows}x{cols}, b={b}) max_diff={diff}");
+            }
+            vk.free_buffer(w_q2);
+
+            // --- Q3_G32 ---
+            let gq3 = aegon_core::quant::quantize_matrix_q3_g32(&g_f32, rows, cols);
+            let uq3 = aegon_core::quant::quantize_matrix_q3_g32(&u_f32, rows, cols);
+            let q3_hi_off = aegon_core::quant::q3_g32_hi1_offset(rows, cols);
+            let q3_sc_off = aegon_core::quant::q3_g32_scales_offset(rows, cols);
+            let mut raw3 = Vec::new();
+            let g_qs_w = 0u32;
+            let g_hi_w = (q3_hi_off / 4) as u32;
+            let g_sc_w = (q3_sc_off / 4) as u32;
+            raw3.extend_from_slice(&gq3);
+            while raw3.len() % 128 != 0 { raw3.push(0); }
+            let u_base = raw3.len();
+            let u_qs_w = (u_base / 4) as u32;
+            let u_hi_w = ((u_base + q3_hi_off) / 4) as u32;
+            let u_sc_w = ((u_base + q3_sc_off) / 4) as u32;
+            raw3.extend_from_slice(&uq3);
+            while raw3.len() % 256 != 0 { raw3.push(0); }
+            let w_q3 = vk.upload_device_buffer(&raw3).unwrap();
+
+            vk.begin_batch().unwrap();
+            vk.dispatch(
+                &vk.p_q3g32_moe_gemv,
+                &[&w_q3, &x_buf, &y_got_buf],
+                &Q3g32GemvPush {
+                    rows: rows as u32, cols: cols as u32,
+                    qs_word_off: g_qs_w, hi1_word_off: g_hi_w, sc_word_off: g_sc_w,
+                    x_vec4_off: 0, y_f32_off: 0, alpha: 1.0, add_to_y: 0,
+                },
+                ((rows + 15) / 16) as u32, 1, 1,
+            ).unwrap();
+            vk.cmd_q3g32_gemv(
+                &w_q3, &x_buf, &y_ref_buf,
+                &Q3g32GemvPush {
+                    rows: rows as u32, cols: cols as u32,
+                    qs_word_off: g_qs_w, hi1_word_off: g_hi_w, sc_word_off: g_sc_w,
+                    x_vec4_off: 0, y_f32_off: 0, alpha: 1.0, add_to_y: 0,
+                },
+            ).unwrap();
+            vk.submit_and_wait().unwrap();
+            let got = unsafe { std::slice::from_raw_parts(y_got_buf.mapped as *const f32, rows) };
+            let rref = unsafe { std::slice::from_raw_parts(y_ref_buf.mapped as *const f32, rows) };
+            let diff = got.iter().zip(rref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(diff < 1e-4, "q3g32_moe_gemv ({rows}x{cols}) max_diff={diff}");
+
+            for &b in &[1usize, 2, 3, 4, 7] {
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    &vk.p_q3g32_moe_gemm,
+                    &[&w_q3, &x_buf, &y_got_buf],
+                    &crate::ops::Q3g32GemmPush {
+                        rows: rows as u32, cols: cols as u32,
+                        qs_word_off: g_qs_w, hi1_word_off: g_hi_w, sc_word_off: g_sc_w,
+                        x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
+                    },
+                    ((rows + 15) / 16) as u32, ((b + 3) / 4) as u32, 1,
+                ).unwrap();
+                for t in 0..b {
+                    vk.cmd_q3g32_gemv(
+                        &w_q3, &x_buf, &y_ref_buf,
+                        &Q3g32GemvPush {
+                            rows: rows as u32, cols: cols as u32,
+                            qs_word_off: g_qs_w, hi1_word_off: g_hi_w, sc_word_off: g_sc_w,
+                            x_vec4_off: (t * cols / 4) as u32, y_f32_off: (t * rows) as u32,
+                            alpha: 1.0, add_to_y: 0,
+                        },
+                    ).unwrap();
+                }
+                vk.submit_and_wait().unwrap();
+                let got = unsafe { std::slice::from_raw_parts(y_got_buf.mapped as *const f32, b * rows) };
+                let rref = unsafe { std::slice::from_raw_parts(y_ref_buf.mapped as *const f32, b * rows) };
+                let diff = got.iter().zip(rref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(diff < 1e-4, "q3g32_moe_gemm ({rows}x{cols}, b={b}) max_diff={diff}");
+
+                let idx_off = 3usize;
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    &vk.p_q3g32_moe_gemm_glu,
+                    &[&w_q3, &x_buf, &y_got_buf, &idx_buf],
+                    &crate::ops::Q3g32GemmGluPush {
+                        rows: rows as u32, cols: cols as u32,
+                        g_qs_word_off: g_qs_w, g_hi1_word_off: g_hi_w, g_sc_word_off: g_sc_w,
+                        u_qs_word_off: u_qs_w, u_hi1_word_off: u_hi_w, u_sc_word_off: u_sc_w,
+                        x_vec4_off: 0, y_f32_off: 0, batch: b as u32, y_row_stride: rows as u32,
+                        idx_off: idx_off as u32,
+                    },
+                    ((rows + 3) / 4) as u32, b as u32, 1,
+                ).unwrap();
+                for t in 0..b {
+                    let src_t = perm[idx_off + t] as usize;
+                    vk.cmd_q3g32_gemv_glu(
+                        &w_q3, &x_buf, &y_ref_buf,
+                        &Q3g32GemvGluPush {
+                            rows: rows as u32, cols: cols as u32,
+                            g_qs_word_off: g_qs_w, g_hi1_word_off: g_hi_w, g_sc_word_off: g_sc_w,
+                            u_qs_word_off: u_qs_w, u_hi1_word_off: u_hi_w, u_sc_word_off: u_sc_w,
+                            x_vec4_off: (src_t * cols / 4) as u32, y_f32_off: (t * rows) as u32,
+                            mode: 0,
+                        },
+                    ).unwrap();
+                }
+                vk.submit_and_wait().unwrap();
+                let got = unsafe { std::slice::from_raw_parts(y_got_buf.mapped as *const f32, b * rows) };
+                let rref = unsafe { std::slice::from_raw_parts(y_ref_buf.mapped as *const f32, b * rows) };
+                let diff = got.iter().zip(rref).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                assert!(diff < 1e-4, "q3g32_moe_gemm_glu ({rows}x{cols}, b={b}) max_diff={diff}");
+            }
+            vk.free_buffer(w_q3);
+            vk.free_buffer(x_buf);
+            vk.free_buffer(y_got_buf);
+            vk.free_buffer(y_ref_buf);
+            vk.free_buffer(idx_buf);
+        }
     }
 
     #[test]

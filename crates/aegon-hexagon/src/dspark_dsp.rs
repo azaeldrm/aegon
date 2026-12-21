@@ -1136,6 +1136,8 @@ mod tests {
                 is_aegon_q2g32: false,
                 is_aegon_q2g64: false,
                 is_aegon_3d: true,
+                aegon_homo_dtype: None,
+                aegon_mixed_dtypes: None,
                 exp_fmt: fmt,
                 down_fmt: fmt,
                 hs,
