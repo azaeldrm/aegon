@@ -4399,6 +4399,11 @@ unsafe fn path_arg(p: *const c_char) -> std::path::PathBuf {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_trim_memory(level: i32) -> u64 {
+    aegon_core::moe_ram_tier::trim_all_ram_tiers(level)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_pack_file_with_vision(
     input_gguf_path: *const c_char,
     vision_gguf_path: *const c_char,
@@ -5040,5 +5045,27 @@ mod tests {
         let _ = std::fs::remove_file(&target_path);
         let _ = std::fs::remove_dir_all(&draft_dir);
         let _ = std::fs::remove_dir_all(&bad_dir);
+    }
+
+    #[test]
+    fn aegon_trim_memory_drops_registered_t2_chunks() {
+        use aegon_core::moe_cache::ExpertKey;
+        use aegon_core::moe_ram_tier::{MoeRamTier, RamTierConfig, TRIM_LEVEL_BACKGROUND};
+
+        let mut cfg = RamTierConfig::new(2, 16, 4096, 32 * 4096);
+        cfg.chunk_bytes = 8 * 4096;
+        cfg.reserve_bytes = 0;
+        cfg.register_global = true;
+        let t2 = MoeRamTier::new(cfg);
+
+        assert!(t2.demote(ExpertKey::new(0, 1), &vec![0x42u8; 4096], 2));
+        assert_eq!(t2.chunks_resident(), 1);
+        let expected_bytes = t2.bytes_resident();
+        assert!(expected_bytes > 0);
+
+        let freed = unsafe { aegon_trim_memory(TRIM_LEVEL_BACKGROUND) };
+        assert!(freed >= expected_bytes);
+        assert_eq!(t2.chunks_resident(), 0);
+        assert_eq!(t2.bytes_resident(), 0);
     }
 }

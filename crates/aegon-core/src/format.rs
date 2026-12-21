@@ -4,17 +4,21 @@
 //! - Bytes [0..4096): FileHeader (little-endian, 4KB aligned)
 //! - Tensor table: `tensor_count` * 128-byte `TensorEntry`
 //! - Config JSON + Tokenizer JSON blobs (128-byte aligned)
-//! - Tensor payload region: every tensor starts on a 128-byte boundary for direct HVX/NEON/Vulkan loads.
+//! - Tensor payload region: every tensor starts on a 128-byte boundary for direct HVX/NEON/Vulkan loads
+//!   (4096-byte boundary when `TENSOR_FLAG_EXPERT_ALIGN_4K` is set).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const AEGON_MAGIC: [u8; 8] = *b"AEGON\0\x01\0";
 pub const AEGON_VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 4096;
 pub const TENSOR_ENTRY_SIZE: usize = 128;
 pub const DATA_ALIGN: u64 = 128;
+/// 4 KiB alignment used for MoE expert tensors and per-expert strides so each expert
+/// can be fetched with a single `O_DIRECT` pread.
+pub const EXPERT_ALIGN: u64 = 4096;
 
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,13 +82,20 @@ impl DType {
 
 /// Low 4 bits of `TensorEntry::flags` encode the Hadamard rotation `log2(block_size)` (0, 6, or 7).
 pub const TENSOR_FLAG_HAD_MASK: u32 = 0x0f;
+/// Bit 4 of `TensorEntry::flags`: tensor starts on a 4 KiB (`EXPERT_ALIGN`) file offset and
+/// per-expert stride (`shape[1]` for 2D `exps_q2g*`, or `data_size / shape[0]` for 3D `*_exps.weight`)
+/// is padded up to a 4 KiB multiple with trailing zero bytes so each expert is `O_DIRECT`-ready.
+pub const TENSOR_FLAG_EXPERT_ALIGN_4K: u32 = 1 << 4;
+/// Mask of all currently defined `TensorEntry::flags` bits.
+pub const TENSOR_FLAG_VALID_MASK: u32 = TENSOR_FLAG_HAD_MASK | TENSOR_FLAG_EXPERT_ALIGN_4K;
 
 /// Validate `TensorEntry::flags`:
 /// - bits `[3:0]` = `had_log2` must be `0` (none), `6` (B=64), or `7` (B=128)
-/// - bits `[31:4]` are reserved and must be `0`.
+/// - bit `4` = `TENSOR_FLAG_EXPERT_ALIGN_4K`
+/// - bits `[31:5]` are reserved and must be `0`.
 #[inline]
 pub fn validate_tensor_flags(flags: u32) -> Result<(), String> {
-    if (flags & !TENSOR_FLAG_HAD_MASK) != 0 {
+    if (flags & !TENSOR_FLAG_VALID_MASK) != 0 {
         return Err(format!("invalid reserved TensorEntry flags 0x{flags:08x}"));
     }
     let had_log2 = flags & TENSOR_FLAG_HAD_MASK;
@@ -124,6 +135,12 @@ impl TensorEntry {
         self.flags & TENSOR_FLAG_HAD_MASK
     }
 
+    /// Returns true when this tensor uses 4 KiB-aligned file offsets and per-expert strides.
+    #[inline]
+    pub fn is_expert_align_4k(&self) -> bool {
+        (self.flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0
+    }
+
     pub fn encode(&self) -> [u8; TENSOR_ENTRY_SIZE] {
         let mut buf = [0u8; TENSOR_ENTRY_SIZE];
         let nb = self.name.as_bytes();
@@ -158,6 +175,32 @@ impl TensorEntry {
         let flags = u32::from_le_bytes(buf[120..124].try_into().unwrap());
         validate_tensor_flags(flags)
             .map_err(|e| format!("tensor '{name}': {e}"))?;
+        if (flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0 {
+            if data_offset % EXPERT_ALIGN != 0 {
+                return Err(format!(
+                    "tensor '{name}': EXPERT_ALIGN_4K set but data_offset {data_offset} is not 4096-aligned"
+                ));
+            }
+            if data_size % EXPERT_ALIGN != 0 {
+                return Err(format!(
+                    "tensor '{name}': EXPERT_ALIGN_4K set but data_size {data_size} is not a 4096-multiple"
+                ));
+            }
+            if ndim == 2 && (name.ends_with(".exps_q2g64") || name.ends_with(".exps_q2g32")) {
+                if shape[1] % EXPERT_ALIGN != 0 {
+                    return Err(format!(
+                        "tensor '{name}': EXPERT_ALIGN_4K set but expert stride {} is not a 4096-multiple",
+                        shape[1]
+                    ));
+                }
+                if shape[0].checked_mul(shape[1]) != Some(data_size) {
+                    return Err(format!(
+                        "tensor '{name}': data_size {data_size} != n_experts ({}) * stride ({})",
+                        shape[0], shape[1]
+                    ));
+                }
+            }
+        }
         Ok(Self {
             name,
             dtype,
@@ -175,12 +218,26 @@ pub const fn align_up(v: u64, align: u64) -> u64 {
     (v + align - 1) & !(align - 1)
 }
 
-impl FileHeader {
+/// Parsed header with raw `arch_id` (used by container-level tools like the repacker so
+/// archives from newer branches with additional `ArchId`s can still be streamed safely).
+#[derive(Debug, Clone, Copy)]
+pub struct RawFileHeader {
+    pub version: u32,
+    pub arch_id_raw: u32,
+    pub config_offset: u64,
+    pub config_len: u64,
+    pub tokenizer_offset: u64,
+    pub tokenizer_len: u64,
+    pub tensor_table_offset: u64,
+    pub tensor_count: u32,
+}
+
+impl RawFileHeader {
     pub fn encode(&self) -> [u8; HEADER_SIZE] {
         let mut buf = [0u8; HEADER_SIZE];
         buf[0..8].copy_from_slice(&AEGON_MAGIC);
         buf[8..12].copy_from_slice(&self.version.to_le_bytes());
-        buf[12..16].copy_from_slice(&(self.arch_id as u32).to_le_bytes());
+        buf[12..16].copy_from_slice(&self.arch_id_raw.to_le_bytes());
         buf[16..24].copy_from_slice(&self.config_offset.to_le_bytes());
         buf[24..32].copy_from_slice(&self.config_len.to_le_bytes());
         buf[32..40].copy_from_slice(&self.tokenizer_offset.to_le_bytes());
@@ -201,7 +258,7 @@ impl FileHeader {
         if version != AEGON_VERSION {
             return Err(format!("unsupported .aegon version {version}"));
         }
-        let arch_id = ArchId::from_u32(u32::from_le_bytes(buf[12..16].try_into().unwrap()))?;
+        let arch_id_raw = u32::from_le_bytes(buf[12..16].try_into().unwrap());
         let config_offset = u64::from_le_bytes(buf[16..24].try_into().unwrap());
         let config_len = u64::from_le_bytes(buf[24..32].try_into().unwrap());
         let tokenizer_offset = u64::from_le_bytes(buf[32..40].try_into().unwrap());
@@ -210,13 +267,44 @@ impl FileHeader {
         let tensor_count = u32::from_le_bytes(buf[56..60].try_into().unwrap());
         Ok(Self {
             version,
-            arch_id,
+            arch_id_raw,
             config_offset,
             config_len,
             tokenizer_offset,
             tokenizer_len,
             tensor_table_offset,
             tensor_count,
+        })
+    }
+}
+
+impl FileHeader {
+    pub fn encode(&self) -> [u8; HEADER_SIZE] {
+        RawFileHeader {
+            version: self.version,
+            arch_id_raw: self.arch_id as u32,
+            config_offset: self.config_offset,
+            config_len: self.config_len,
+            tokenizer_offset: self.tokenizer_offset,
+            tokenizer_len: self.tokenizer_len,
+            tensor_table_offset: self.tensor_table_offset,
+            tensor_count: self.tensor_count,
+        }
+        .encode()
+    }
+
+    pub fn decode(buf: &[u8]) -> Result<Self, String> {
+        let raw = RawFileHeader::decode(buf)?;
+        let arch_id = ArchId::from_u32(raw.arch_id_raw)?;
+        Ok(Self {
+            version: raw.version,
+            arch_id,
+            config_offset: raw.config_offset,
+            config_len: raw.config_len,
+            tokenizer_offset: raw.tokenizer_offset,
+            tokenizer_len: raw.tokenizer_len,
+            tensor_table_offset: raw.tensor_table_offset,
+            tensor_count: raw.tensor_count,
         })
     }
 }
@@ -299,6 +387,10 @@ pub struct AegonFile {
     pub header: FileHeader,
     pub tensors: Vec<TensorEntry>,
     tensor_map: std::collections::HashMap<String, usize>,
+    path: PathBuf,
+    /// Precomputed `(q2g32_payload_bytes, q2g64_payload_bytes)` for `ArchId::QwenMoE`
+    /// (`gate + up + down` unpadded payload size per expert), parsed once at open time.
+    moe_expert_payload: Option<(usize, usize)>,
 }
 
 impl AegonFile {
@@ -320,12 +412,53 @@ impl AegonFile {
             tensor_map.insert(entry.name.clone(), i);
             tensors.push(entry);
         }
+        let cfg_start = header.config_offset as usize;
+        let cfg_end = cfg_start.saturating_add(header.config_len as usize);
+        let moe_expert_payload = if header.arch_id == ArchId::QwenMoE && cfg_end <= data.len() {
+            crate::config::Qwen4MoeConfig::from_json_bytes(&data[cfg_start..cfg_end])
+                .ok()
+                .map(|cfg| {
+                    let hs = cfg.hidden_size;
+                    let inter = cfg.moe_intermediate_size;
+                    let g32 = 2 * crate::quant::q2_g32_total_bytes(inter, hs)
+                        + crate::quant::q2_g32_total_bytes(hs, inter);
+                    let g64 = 2 * crate::quant::q2_g64_total_bytes(inter, hs)
+                        + crate::quant::q2_g64_total_bytes(hs, inter);
+                    (g32, g64)
+                })
+        } else {
+            None
+        };
         Ok(Self {
             mmap,
             header,
             tensors,
             tensor_map,
+            path: path.to_path_buf(),
+            moe_expert_payload,
         })
+    }
+
+    #[inline]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Unpadded `gate + up + down` byte length for one Qwen4 MoE expert of `dtype`,
+    /// derived once from the archive's `Qwen4MoeConfig`.
+    #[inline]
+    pub fn moe_expert_payload_bytes(&self, dtype: DType) -> Option<usize> {
+        let (g32, g64) = self.moe_expert_payload?;
+        match dtype {
+            DType::Q2G32 => Some(g32),
+            DType::Q2G64 => Some(g64),
+            _ => None,
+        }
+    }
+
+    /// Returns true if any tensor in the archive carries `TENSOR_FLAG_EXPERT_ALIGN_4K`.
+    pub fn has_aligned_4k_experts(&self) -> bool {
+        self.tensors.iter().any(|t| t.is_expert_align_4k())
     }
 
     pub fn config_bytes(&self) -> &[u8] {
@@ -424,7 +557,12 @@ impl AegonWriter {
         data: &[u8],
     ) -> Result<(), String> {
         validate_tensor_flags(flags)?;
-        self.cursor = Self::pad_to(&mut self.file, self.cursor, DATA_ALIGN)?;
+        let align = if (flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0 {
+            EXPERT_ALIGN
+        } else {
+            DATA_ALIGN
+        };
+        self.cursor = Self::pad_to(&mut self.file, self.cursor, align)?;
         let data_offset = self.cursor;
         self.file.write_all(data).map_err(|e| e.to_string())?;
         self.cursor += data.len() as u64;
@@ -458,7 +596,12 @@ impl AegonWriter {
         flags: u32,
     ) -> Result<usize, String> {
         validate_tensor_flags(flags)?;
-        self.cursor = Self::pad_to(&mut self.file, self.cursor, DATA_ALIGN)?;
+        let align = if (flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0 {
+            EXPERT_ALIGN
+        } else {
+            DATA_ALIGN
+        };
+        self.cursor = Self::pad_to(&mut self.file, self.cursor, align)?;
         let data_offset = self.cursor;
         let mut sh = [0u64; 4];
         for (i, &d) in shape.iter().take(4).enumerate() {
@@ -538,10 +681,17 @@ mod tests {
         assert_eq!(decoded.had_log2(), 0);
         assert_eq!(decoded.encode(), raw);
 
-        // Round-trip valid flags (0, 6, 7) and DType::Q2G64 = 7
+        // Round-trip valid flags (0, 6, 7, and combinations with EXPERT_ALIGN_4K) and DType::Q2G64 = 7
         assert_eq!(DType::Q2G64 as u32, 7);
         assert_eq!(DType::from_u32(7).unwrap(), DType::Q2G64);
-        for &fl in &[0u32, 6u32, 7u32] {
+        for &fl in &[
+            0u32,
+            6u32,
+            7u32,
+            TENSOR_FLAG_EXPERT_ALIGN_4K,
+            TENSOR_FLAG_EXPERT_ALIGN_4K | 6,
+            TENSOR_FLAG_EXPERT_ALIGN_4K | 7,
+        ] {
             let entry = TensorEntry {
                 name: format!("l1.down_{fl}"),
                 dtype: DType::Q2G64,
@@ -556,18 +706,44 @@ mod tests {
             assert_eq!(&enc[124..128], &[0u8; 4]);
             let dec = TensorEntry::decode(&enc).unwrap();
             assert_eq!(dec.flags, fl);
-            assert_eq!(dec.had_log2(), fl);
+            assert_eq!(dec.had_log2(), fl & TENSOR_FLAG_HAD_MASK);
+            assert_eq!(dec.is_expert_align_4k(), (fl & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0);
             assert_eq!(dec.dtype, DType::Q2G64);
         }
 
-        // Reject invalid had_log2 and nonzero reserved bits
-        for &bad in &[1u32, 2, 5, 8, 15, 1 << 4, (1 << 4) | 6, 0x8000_0000] {
+        // Reject invalid had_log2 and nonzero reserved bits (bit 5+)
+        for &bad in &[1u32, 2, 5, 8, 15, 1 << 5, (1 << 5) | 6, 0x8000_0000] {
             let mut bad_raw = raw;
             bad_raw[120..124].copy_from_slice(&bad.to_le_bytes());
             assert!(
                 TensorEntry::decode(&bad_raw).is_err(),
                 "expected decode failure for flags=0x{bad:08x}"
             );
+        }
+
+        // Reject EXPERT_ALIGN_4K with unaligned data_offset or unaligned expert stride
+        {
+            let bad_off = TensorEntry {
+                name: "blk.0.exps_q2g64".into(),
+                dtype: DType::Q2G64,
+                ndim: 2,
+                shape: [2, 4096, 0, 0],
+                data_offset: 4096 + 128,
+                data_size: 8192,
+                flags: TENSOR_FLAG_EXPERT_ALIGN_4K,
+            };
+            assert!(TensorEntry::decode(&bad_off.encode()).is_err());
+
+            let bad_stride = TensorEntry {
+                name: "blk.0.exps_q2g64".into(),
+                dtype: DType::Q2G64,
+                ndim: 2,
+                shape: [2, 2048, 0, 0],
+                data_offset: 8192,
+                data_size: 4096,
+                flags: TENSOR_FLAG_EXPERT_ALIGN_4K,
+            };
+            assert!(TensorEntry::decode(&bad_stride.encode()).is_err());
         }
     }
 
@@ -578,6 +754,7 @@ mod tests {
             std::process::id()
         ));
         let payload = vec![0xABu8; 128];
+        let aligned_exp = vec![0xCDu8; 4096];
         {
             let mut wr = AegonWriter::create(&path, ArchId::QwenDense, b"{}", b"").unwrap();
             wr.add_tensor("unrot", DType::Q4G32, &[4, 64], &payload).unwrap();
@@ -586,14 +763,26 @@ mod tests {
                 .begin_streaming_tensor_with_flags("rot128", DType::Q2G32, &[4, 128], 7)
                 .unwrap();
             wr.write_tensor_chunk(tidx, &payload).unwrap();
+            let aidx = wr
+                .begin_streaming_tensor_with_flags(
+                    "blk.0.exps_q2g64",
+                    DType::Q2G64,
+                    &[2, 4096],
+                    TENSOR_FLAG_EXPERT_ALIGN_4K | 6,
+                )
+                .unwrap();
+            wr.write_tensor_chunk(aidx, &aligned_exp).unwrap();
+            wr.write_tensor_chunk(aidx, &aligned_exp).unwrap();
             assert!(wr.add_tensor_with_flags("bad", DType::Q2G64, &[4, 64], 5, &payload).is_err());
             wr.finish().unwrap();
         }
         let af = AegonFile::open(&path).unwrap();
         let _ = std::fs::remove_file(&path);
+        assert!(af.has_aligned_4k_experts());
         let (e0, b0) = af.tensor("unrot").unwrap();
         assert_eq!(e0.flags, 0);
         assert_eq!(e0.had_log2(), 0);
+        assert!(!e0.is_expert_align_4k());
         assert_eq!(b0, payload.as_slice());
 
         let (e1, b1) = af.tensor("rot64").unwrap();
@@ -607,5 +796,13 @@ mod tests {
         assert_eq!(e2.flags, 7);
         assert_eq!(e2.had_log2(), 7);
         assert_eq!(b2, payload.as_slice());
+
+        let (e3, b3) = af.tensor("blk.0.exps_q2g64").unwrap();
+        assert_eq!(e3.dtype, DType::Q2G64);
+        assert_eq!(e3.had_log2(), 6);
+        assert!(e3.is_expert_align_4k());
+        assert_eq!(e3.data_offset % EXPERT_ALIGN, 0);
+        assert_eq!(e3.data_size, 8192);
+        assert_eq!(b3.len(), 8192);
     }
 }

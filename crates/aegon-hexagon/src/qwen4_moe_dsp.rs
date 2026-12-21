@@ -18,14 +18,20 @@ use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState, f32_to_f16_fast,
 };
 use aegon_core::moe_cache::{
-    CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
-    GroupedPlan, SlotDecision, cache_budget_bytes_with, plan_slabs, read_system_memory,
+    CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
+    ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision,
+    TURN_HEADROOM_MIN_BYTES, cache_budget_bytes_with, check_mandatory_pinned_for_mem,
+    effective_mem_at_load, plan_slabs, plan_slabs_pinned_for_mem, read_system_memory,
+    recheck_pinned_headroom,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
-    PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
-    RouterI8,
+    DirectExpertFile, DirectIoStatsSnapshot, DirectReadReq, LOGITS_HASH_INIT, PrefetchGate,
+    PrefetchJob, PrefetchLesStats, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
+    RouterI8, logits_hash_env_enabled, logits_hash_fold, open_direct_expert_file_for_weights,
+    plan_prefill_warmup, swap_or_demote_ram_tier, try_promote_from_ram_tier,
 };
+use aegon_core::moe_ram_tier::{MoeRamTier, RamTierStats};
 use aegon_core::quant::{
     f16_to_f32, q2_g32_total_bytes, q2_g64_total_bytes, q4_g32_scales_offset, quantize_act_q8_g32,
 };
@@ -1299,6 +1305,12 @@ impl Default for Qwen4ExpGroup {
 
 pub(crate) enum MissSrc<'a> {
     AegonQ2G32(&'a [u8]),
+    AegonDirect {
+        file: DirectExpertFile,
+        offset: u64,
+        payload_len: usize,
+        padded_len: usize,
+    },
     Gguf {
         gate: &'a [u8],
         up: &'a [u8],
@@ -1398,6 +1410,93 @@ pub(crate) fn utimer_ns(ticks: u64) -> u64 {
 }
 
 #[inline]
+fn zero_hvx_tail_addr(dst_addr: usize, payload_bytes: usize, slot_stride: usize) {
+    let tail_end = (payload_bytes + 128).min(slot_stride);
+    if payload_bytes < tail_end {
+        unsafe {
+            let dst = std::slice::from_raw_parts_mut(dst_addr as *mut u8, slot_stride);
+            dst[payload_bytes..tail_end].fill(0);
+        }
+    }
+}
+
+fn run_direct_miss_jobs(
+    pool: &PrefetchPool,
+    jobs: &[MissJob<'_>],
+    en: &ExpertNames,
+    slot_stride: usize,
+) -> Result<(), String> {
+    let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+    let mut reqs = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        if let MissSrc::AegonDirect {
+            file,
+            offset,
+            payload_len,
+            padded_len,
+        } = &job.src
+        {
+            reqs.push(DirectReadReq {
+                file: file.clone(),
+                offset: *offset,
+                payload_len: *payload_len,
+                padded_len: *padded_len,
+                dst: job.dst_addr as *mut u8,
+                dst_cap: slot_stride,
+            });
+        }
+    }
+    if !reqs.is_empty() {
+        unsafe { pool.read_demand_batch(reqs) }
+            .map_err(|e| format!("Hexagon direct demand miss read failed: {e}"))?;
+        for job in jobs {
+            if matches!(job.src, MissSrc::AegonDirect { .. }) {
+                zero_hvx_tail_addr(job.dst_addr, payload_bytes, slot_stride);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_direct_miss_jobs_opt(
+    pool: &PrefetchPool,
+    jobs: &[Option<MissJob<'_>>],
+    en: &ExpertNames,
+    slot_stride: usize,
+) -> Result<(), String> {
+    let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+    let mut reqs = Vec::with_capacity(jobs.len());
+    for job in jobs.iter().flatten() {
+        if let MissSrc::AegonDirect {
+            file,
+            offset,
+            payload_len,
+            padded_len,
+        } = &job.src
+        {
+            reqs.push(DirectReadReq {
+                file: file.clone(),
+                offset: *offset,
+                payload_len: *payload_len,
+                padded_len: *padded_len,
+                dst: job.dst_addr as *mut u8,
+                dst_cap: slot_stride,
+            });
+        }
+    }
+    if !reqs.is_empty() {
+        unsafe { pool.read_demand_batch(reqs) }
+            .map_err(|e| format!("Hexagon direct batch miss read failed: {e}"))?;
+        for job in jobs.iter().flatten() {
+            if matches!(job.src, MissSrc::AegonDirect { .. }) {
+                zero_hvx_tail_addr(job.dst_addr, payload_bytes, slot_stride);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline]
 fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     let g_len = en.gate_bytes;
     let u_len = en.up_bytes;
@@ -1418,6 +1517,7 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
     for job in slice {
         match job.src {
             MissSrc::AegonQ2G32(blob) => madvise_willneed(blob.as_ptr(), blob.len()),
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 madvise_willneed(gate.as_ptr(), gate.len().min(g_len));
                 madvise_willneed(up.as_ptr(), up.len().min(u_len));
@@ -1439,6 +1539,7 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
                     ram >>= 1;
                 }
             }
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 let gl = gate.len().min(g_len);
                 let ul = up.len().min(u_len);
@@ -1457,9 +1558,23 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
 }
 
 pub(crate) fn run_miss_jobs(jobs: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
+    let _ = run_miss_jobs_dio(jobs, en, slot_stride, None);
+}
+
+fn run_miss_jobs_dio(
+    jobs: &[MissJob<'_>],
+    en: &ExpertNames,
+    slot_stride: usize,
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let n_misses = jobs.len();
     if n_misses == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs.iter().all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs(pool, jobs, en, slot_stride);
     }
     if n_misses >= 2 {
         let n_thr = n_misses.min(4);
@@ -1475,6 +1590,7 @@ pub(crate) fn run_miss_jobs(jobs: &[MissJob<'_>], en: &ExpertNames, slot_stride:
     } else {
         run_miss_chunk(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 pub(crate) fn run_miss_jobs_in_scope<'scope, 'a>(
@@ -1483,9 +1599,24 @@ pub(crate) fn run_miss_jobs_in_scope<'scope, 'a>(
     en: &'a ExpertNames,
     slot_stride: usize,
 ) {
+    let _ = run_miss_jobs_in_scope_dio(s, jobs, en, slot_stride, None);
+}
+
+fn run_miss_jobs_in_scope_dio<'scope, 'a>(
+    s: &'scope std::thread::Scope<'scope, 'a>,
+    jobs: &'a [MissJob<'a>],
+    en: &'a ExpertNames,
+    slot_stride: usize,
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let n_misses = jobs.len();
     if n_misses == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs.iter().all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs(pool, jobs, en, slot_stride);
     }
     if n_misses >= 2 {
         let n_thr = n_misses.min(4);
@@ -1499,6 +1630,7 @@ pub(crate) fn run_miss_jobs_in_scope<'scope, 'a>(
     } else {
         run_miss_chunk(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
@@ -1512,6 +1644,7 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
     for job in slice.iter().flatten() {
         match job.src {
             MissSrc::AegonQ2G32(blob) => madvise_willneed(blob.as_ptr(), blob.len()),
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 madvise_willneed(gate.as_ptr(), gate.len().min(g_len));
                 madvise_willneed(up.as_ptr(), up.len().min(u_len));
@@ -1528,6 +1661,7 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
                 stripe_expert_slot_in_place(dst, stripe);
                 dst[tot..tot + 128].fill(0);
             }
+            MissSrc::AegonDirect { .. } => {}
             MissSrc::Gguf { gate, up, down } => {
                 let gl = gate.len().min(g_len);
                 let ul = up.len().min(u_len);
@@ -1546,9 +1680,26 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
 }
 
 pub(crate) fn run_miss_jobs_opt(jobs: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
+    let _ = run_miss_jobs_opt_dio(jobs, en, slot_stride, None);
+}
+
+fn run_miss_jobs_opt_dio(
+    jobs: &[Option<MissJob<'_>>],
+    en: &ExpertNames,
+    slot_stride: usize,
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let active = jobs.iter().filter(|j| j.is_some()).count();
     if active == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs
+            .iter()
+            .flatten()
+            .all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs_opt(pool, jobs, en, slot_stride);
     }
     if active >= 2 {
         let n_thr = active.min(4);
@@ -1564,6 +1715,7 @@ pub(crate) fn run_miss_jobs_opt(jobs: &[Option<MissJob<'_>>], en: &ExpertNames, 
     } else {
         run_miss_chunk_opt(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 pub(crate) fn run_miss_jobs_opt_in_scope<'scope, 'a>(
@@ -1572,9 +1724,27 @@ pub(crate) fn run_miss_jobs_opt_in_scope<'scope, 'a>(
     en: &'a ExpertNames,
     slot_stride: usize,
 ) {
+    let _ = run_miss_jobs_opt_in_scope_dio(s, jobs, en, slot_stride, None);
+}
+
+fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
+    s: &'scope std::thread::Scope<'scope, 'a>,
+    jobs: &'a [Option<MissJob<'a>>],
+    en: &'a ExpertNames,
+    slot_stride: usize,
+    dio_pool: Option<&PrefetchPool>,
+) -> Result<(), String> {
     let active = jobs.iter().filter(|j| j.is_some()).count();
     if active == 0 {
-        return;
+        return Ok(());
+    }
+    if let Some(pool) = dio_pool
+        && jobs
+            .iter()
+            .flatten()
+            .all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+    {
+        return run_direct_miss_jobs_opt(pool, jobs, en, slot_stride);
     }
     if active >= 2 {
         let n_thr = active.min(4);
@@ -1588,10 +1758,12 @@ pub(crate) fn run_miss_jobs_opt_in_scope<'scope, 'a>(
     } else {
         run_miss_chunk_opt(jobs, en, slot_stride);
     }
+    Ok(())
 }
 
 /// Predict up to `max_candidates` unique `L+1` expert IDs for a batch of `B` residual hidden
 /// states (`mixed_in_b: [B * hs]`), prioritizing experts shared across multiple tokens in the batch.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn predict_batch_lookahead_experts(
     mixed_in_b: &[f32],
     batch: usize,
@@ -1655,6 +1827,77 @@ pub(crate) fn predict_batch_lookahead_experts(
     out_candidates.extend_from_slice(&seen[..take]);
 }
 
+/// Predict up to `max_candidates` unique `(eid, softmax_prob)` `L+1` experts for a batch of `B`
+/// residual hidden states using full-vocabulary softmax probabilities from [`RouterI8::predict_with_probs`].
+#[allow(clippy::too_many_arguments)]
+fn predict_batch_lookahead_with_probs(
+    mixed_in_b: &[f32],
+    batch: usize,
+    hs: usize,
+    router: &RouterI8,
+    num_experts: usize,
+    top_k: usize,
+    max_candidates: usize,
+    out_candidates: &mut Vec<(u32, f32)>,
+    scratch: &mut Vec<i16>,
+) {
+    out_candidates.clear();
+    if batch == 0 || hs == 0 || num_experts == 0 || top_k == 0 || max_candidates == 0 {
+        return;
+    }
+    let k = top_k.min(16).min(num_experts);
+    let mut tok_top = [0u32; 16];
+    let mut tok_probs = [0.0f32; 16];
+
+    if batch == 1 {
+        let n = router.predict_with_probs(
+            &mixed_in_b[..hs],
+            &mut tok_top[..k],
+            &mut tok_probs[..k],
+            scratch,
+        );
+        let take = n.min(max_candidates);
+        for i in 0..take {
+            out_candidates.push((tok_top[i], tok_probs[i]));
+        }
+        return;
+    }
+
+    let mut votes: Vec<(u32, f32)> = vec![(0u32, 0.0f32); num_experts];
+    let mut seen: Vec<u32> = Vec::with_capacity(batch * k);
+    for t in 0..batch {
+        let n = router.predict_with_probs(
+            &mixed_in_b[t * hs..(t + 1) * hs],
+            &mut tok_top[..k],
+            &mut tok_probs[..k],
+            scratch,
+        );
+        for i in 0..n {
+            let eid = tok_top[i];
+            let p = tok_probs[i];
+            let entry = &mut votes[eid as usize];
+            if entry.0 == 0 {
+                seen.push(eid);
+            }
+            entry.0 += 1;
+            if p > entry.1 {
+                entry.1 = p;
+            }
+        }
+    }
+    seen.sort_unstable_by(|&a, &b| {
+        let va = votes[a as usize];
+        let vb = votes[b as usize];
+        vb.0.cmp(&va.0)
+            .then_with(|| vb.1.total_cmp(&va.1))
+            .then_with(|| a.cmp(&b))
+    });
+    let take = seen.len().min(max_candidates);
+    for &eid in &seen[..take] {
+        out_candidates.push((eid, votes[eid as usize].1));
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ExpertSlotStorage {
     #[allow(dead_code)]
@@ -1673,13 +1916,19 @@ unsafe impl Sync for ExpertSlotStorage {}
 /// cache-coherence tracking (`needs_dsp_sync`). Decoupled from `FastRpc` for full host testing.
 pub(crate) struct HexagonCacheEngine {
     pub(crate) cache: ExpertCache,
+    direct_file: Option<DirectExpertFile>,
+    ram_tier: Option<Arc<MoeRamTier>>,
+    layer_payload_bytes: Vec<usize>,
     pub(crate) prefetch_pool: PrefetchPool,
     pub(crate) slot_stride: usize,
     /// `true` whenever ARM64 (or background `PrefetchPool`) wrote new bytes into `slot`
     /// that have not yet been passed in `miss_ptrs` to FastRPC for CDSP L2 invalidation.
     pub(crate) needs_dsp_sync: Vec<bool>,
-    /// Active `(slot, payload_bytes, stripe)` tuples currently in `SlotState::Prefetching`.
-    inflight_slots: Vec<(usize, usize, ExpertStripeSpec)>,
+    /// Active `(slot, payload_bytes, target_layer, eid, stripe)` currently in `SlotState::Prefetching`.
+    inflight_slots: Vec<(usize, usize, usize, u32, ExpertStripeSpec)>,
+    gate: PrefetchGate,
+    les_stats: PrefetchLesStats,
+    last_la_submit: Option<(usize, std::time::Instant)>,
     pub(crate) grouped_plan: GroupedPlan,
     pub(crate) assignments_buf: Vec<ExpertAssignment>,
 }
@@ -1693,16 +1942,202 @@ impl HexagonCacheEngine {
         slot_stride: usize,
         prefetch_workers: usize,
     ) -> Self {
+        Self::new_with_tiers(
+            num_layers,
+            num_experts,
+            top_k,
+            capacity,
+            slot_stride,
+            prefetch_workers,
+            None,
+            None,
+            vec![slot_stride; num_layers],
+        )
+    }
+
+    #[cfg(test)]
+    fn new_with_direct(
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        capacity: usize,
+        slot_stride: usize,
+        prefetch_workers: usize,
+        direct_file: Option<DirectExpertFile>,
+    ) -> Self {
+        Self::new_with_tiers(
+            num_layers,
+            num_experts,
+            top_k,
+            capacity,
+            slot_stride,
+            prefetch_workers,
+            direct_file,
+            None,
+            vec![slot_stride; num_layers],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_tiers(
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        capacity: usize,
+        slot_stride: usize,
+        prefetch_workers: usize,
+        direct_file: Option<DirectExpertFile>,
+        ram_tier: Option<Arc<MoeRamTier>>,
+        layer_payload_bytes: Vec<usize>,
+    ) -> Self {
         let cfg = ExpertCacheConfig::new(num_layers, num_experts, top_k, capacity);
+        let prefetch_pool = if direct_file.is_some() {
+            // Single dedicated big-core I/O thread for aligned O_DIRECT reads (demand + prefetch).
+            PrefetchPool::new_direct(capacity)
+        } else {
+            PrefetchPool::new(capacity, prefetch_workers)
+        };
         Self {
             cache: ExpertCache::new(cfg),
-            prefetch_pool: PrefetchPool::new(capacity, prefetch_workers),
+            direct_file,
+            ram_tier,
+            layer_payload_bytes,
+            prefetch_pool,
             slot_stride,
             needs_dsp_sync: vec![false; capacity],
             inflight_slots: Vec::with_capacity(64),
+            gate: PrefetchGate::from_env(),
+            les_stats: PrefetchLesStats::default(),
+            last_la_submit: None,
             grouped_plan: GroupedPlan::with_capacity(num_experts, Q4_PREFILL_MAX_B * top_k),
             assignments_buf: Vec::with_capacity(Q4_PREFILL_MAX_B * top_k),
         }
+    }
+
+    #[inline]
+    fn payload_len_for_layer(&self, layer: usize) -> usize {
+        self.layer_payload_bytes
+            .get(layer)
+            .copied()
+            .unwrap_or(self.slot_stride)
+    }
+
+    #[inline]
+    fn ram_tier_stats(&self) -> Option<RamTierStats> {
+        self.ram_tier.as_ref().map(|t| t.stats())
+    }
+
+    #[inline]
+    fn check_t2_pressure_now(&self, pinned_bytes: u64) -> usize {
+        self.ram_tier
+            .as_ref()
+            .map(|t| t.check_pressure_now(pinned_bytes))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn maybe_check_t2_pressure(&self, pinned_bytes: u64) -> usize {
+        self.ram_tier
+            .as_ref()
+            .map(|t| t.maybe_check_pressure(pinned_bytes))
+            .unwrap_or(0)
+    }
+
+    /// Resolve a T1 miss batch against T2 (two-pass: T2-present keys first via atomic
+    /// swap/take_into so demoting T2-miss victims can never self-evict a sibling T2 hit!).
+    /// Marks `filled[i] = true` for every `(i, slot, new_key)` satisfied from T2 (already copied
+    /// into `storage[slot].ptr` with 128-byte HVX tail zeroed).
+    fn resolve_misses_against_t2(
+        &self,
+        storage: &[ExpertSlotStorage],
+        layer: usize,
+        payload_bytes: usize,
+        misses: &[(usize, usize, u32)], // (caller_idx, slot, eid)
+        evictions: &[EvictedSlot],
+        filled: &mut [bool],
+    ) {
+        let Some(ref t2) = self.ram_tier else {
+            return;
+        };
+        let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
+
+        // Pass A: satisfy all keys currently in T2 first (zero T2 evictions / frees T2 slots).
+        for &(ci, slot, eid) in misses {
+            let new_key = ExpertKey::new(layer, eid);
+            if !t2.contains(new_key) {
+                continue;
+            }
+            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+            let hit = if let Some(ev) = find_ev(slot) {
+                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                swap_or_demote_ram_tier(
+                    Some(t2.as_ref()),
+                    ev.key,
+                    ev.freq,
+                    old_len,
+                    new_key,
+                    payload_bytes,
+                    slot_buf,
+                    false,
+                )
+            } else {
+                try_promote_from_ram_tier(
+                    Some(t2.as_ref()),
+                    new_key,
+                    &mut slot_buf[..payload_bytes],
+                    false,
+                )
+            };
+            if hit {
+                self.zero_hvx_tail(storage, slot, payload_bytes);
+                filled[ci] = true;
+            }
+        }
+
+        // Pass B: remaining misses (demote any displaced T1 victim to T2; record T2 miss).
+        for &(ci, slot, eid) in misses {
+            if filled[ci] {
+                continue;
+            }
+            let new_key = ExpertKey::new(layer, eid);
+            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+            let hit = if let Some(ev) = find_ev(slot) {
+                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                swap_or_demote_ram_tier(
+                    Some(t2.as_ref()),
+                    ev.key,
+                    ev.freq,
+                    old_len,
+                    new_key,
+                    payload_bytes,
+                    slot_buf,
+                    false,
+                )
+            } else {
+                try_promote_from_ram_tier(
+                    Some(t2.as_ref()),
+                    new_key,
+                    &mut slot_buf[..payload_bytes],
+                    false,
+                )
+            };
+            if hit {
+                self.zero_hvx_tail(storage, slot, payload_bytes);
+                filled[ci] = true;
+            }
+        }
+    }
+
+    #[inline]
+    fn direct_pool(&self) -> Option<&PrefetchPool> {
+        self.direct_file.as_ref().map(|_| &self.prefetch_pool)
+    }
+
+    #[inline]
+    fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)> {
+        self.direct_file
+            .as_ref()
+            .map(|df| (df.active_path_label(), df.stats()))
     }
 
     #[inline]
@@ -1716,6 +2151,15 @@ impl HexagonCacheEngine {
     }
 
     #[inline]
+    fn zero_hvx_tail(&self, storage: &[ExpertSlotStorage], slot: usize, payload_bytes: usize) {
+        let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+        let tail_end = (payload_bytes + 128).min(self.slot_stride);
+        if payload_bytes < tail_end {
+            dst[payload_bytes..tail_end].fill(0);
+        }
+    }
+
+    #[inline]
     fn finish_prefetched_slot(
         &self,
         storage: &[ExpertSlotStorage],
@@ -1725,10 +2169,7 @@ impl HexagonCacheEngine {
     ) {
         let dst = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
         stripe_expert_slot_in_place(dst, stripe);
-        let tail_end = (payload_bytes + 128).min(self.slot_stride);
-        if payload_bytes < tail_end {
-            dst[payload_bytes..tail_end].fill(0);
-        }
+        self.zero_hvx_tail(storage, slot, payload_bytes);
     }
 
     /// Non-blocking harvest of completed/failed background prefetches so finished slots
@@ -1737,7 +2178,7 @@ impl HexagonCacheEngine {
     pub(crate) fn reap_completed_prefetches(&mut self, storage: &[ExpertSlotStorage]) {
         let mut i = 0;
         while i < self.inflight_slots.len() {
-            let (slot, payload_bytes, stripe) = self.inflight_slots[i];
+            let (slot, payload_bytes, _, _, stripe) = self.inflight_slots[i];
             match self.prefetch_pool.try_ready(slot) {
                 PrefetchStatus::InFlight => {
                     i += 1;
@@ -1759,16 +2200,143 @@ impl HexagonCacheEngine {
         }
     }
 
-    /// Wait/cancel all remaining in-flight prefetches cleanly per the `PrefetchPool` protocol.
-    pub(crate) fn cancel_all_inflight(&mut self) {
-        while let Some((slot, _, _)) = self.inflight_slots.pop() {
-            let _ = self.prefetch_pool.cancel_and_wait(slot);
-            self.cache.prefetch_cancel(slot);
-            self.needs_dsp_sync[slot] = false;
+    /// LES Rule 1 (start-of-layer prefetch hygiene, **100% non-blocking**):
+    /// - Updates the measured layer compute window EMA if we submitted prefetches for `layer`.
+    /// - Cancels **queued** stale prefetches (`target_layer < layer`, or `target_layer == layer`
+    ///   with `eid` not in `picked_eids`) so they do not clog the single UFS queue.
+    /// - For experts `layer` **did** pick whose prefetch is still **queued** (not started), cancels
+    ///   it immediately so `plan_single`/`plan_grouped` serves it as a prioritized demand read!
+    /// - Reaps already-`Ready` slots into `SlotState::Ready` (0 wait) while preserving
+    ///   `needs_dsp_sync[slot] = true` and future-layer (`target_layer > layer`) protections.
+    /// - Never blocks on any `Running` prefetch!
+    fn prepare_layer_prefetches(
+        &mut self,
+        storage: &[ExpertSlotStorage],
+        layer: usize,
+        picked_eids: &[u32],
+    ) {
+        if let Some((tgt, t0)) = self.last_la_submit
+            && tgt == layer
+        {
+            self.gate.record_window_us(t0.elapsed().as_secs_f64() * 1e6);
+            self.last_la_submit = None;
+        }
+        let mut i = 0usize;
+        while i < self.inflight_slots.len() {
+            let (slot, payload_bytes, target_layer, eid, stripe) = self.inflight_slots[i];
+            if target_layer > layer {
+                match self.prefetch_pool.try_ready(slot) {
+                    PrefetchStatus::Ready => {
+                        self.finish_prefetched_slot(storage, slot, payload_bytes, stripe);
+                        self.cache.prefetch_complete(slot);
+                        self.inflight_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::Cancelled | PrefetchStatus::Failed(_) => {
+                        self.cache.prefetch_cancel(slot);
+                        self.needs_dsp_sync[slot] = false;
+                        self.inflight_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::Idle => {
+                        self.inflight_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::InFlight => {
+                        i += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let is_picked = target_layer == layer && picked_eids.contains(&eid);
+            if !is_picked {
+                // Stale prediction: cancel if queued, reap if ready, NEVER block if Running!
+                if self.prefetch_pool.cancel_slot(slot) {
+                    self.cache.prefetch_cancel_queued(slot);
+                    self.needs_dsp_sync[slot] = false;
+                    self.les_stats.cancelled_stale += 1;
+                    self.inflight_slots.swap_remove(i);
+                    continue;
+                }
+                match self.prefetch_pool.try_ready(slot) {
+                    PrefetchStatus::Ready => {
+                        self.finish_prefetched_slot(storage, slot, payload_bytes, stripe);
+                        self.cache.prefetch_complete(slot);
+                        self.inflight_slots.swap_remove(i);
+                    }
+                    PrefetchStatus::Cancelled | PrefetchStatus::Failed(_) => {
+                        self.cache.prefetch_cancel(slot);
+                        self.needs_dsp_sync[slot] = false;
+                        self.inflight_slots.swap_remove(i);
+                    }
+                    PrefetchStatus::Idle => {
+                        self.inflight_slots.swap_remove(i);
+                    }
+                    PrefetchStatus::InFlight => {
+                        i += 1;
+                    }
+                }
+            } else {
+                // Needed by `layer`!
+                match self.prefetch_pool.try_ready(slot) {
+                    PrefetchStatus::Ready => {
+                        self.finish_prefetched_slot(storage, slot, payload_bytes, stripe);
+                        self.cache.prefetch_complete(slot);
+                        self.inflight_slots.swap_remove(i);
+                    }
+                    PrefetchStatus::InFlight => {
+                        if self.prefetch_pool.cancel_slot(slot) {
+                            // Still queued: cancel and let demand jump ahead!
+                            self.cache.prefetch_cancel_queued(slot);
+                            self.needs_dsp_sync[slot] = false;
+                            self.les_stats.cancelled_for_demand += 1;
+                            self.inflight_slots.swap_remove(i);
+                        } else {
+                            // Actively running right now: wait ONLY for this slot in await_pending_slot.
+                            i += 1;
+                        }
+                    }
+                    PrefetchStatus::Cancelled | PrefetchStatus::Failed(_) | PrefetchStatus::Idle => {
+                        self.cache.prefetch_cancel_queued(slot);
+                        self.needs_dsp_sync[slot] = false;
+                        self.inflight_slots.swap_remove(i);
+                    }
+                }
+            }
         }
     }
 
-    /// Wait for a demanded `PrefetchPending(slot)` and complete the handoff back to caller.
+    /// Release remaining T1 and T2 prediction protections for `layer`.
+    #[inline]
+    fn retire_layer_predictions(&mut self, layer: usize) {
+        let _ = self.cache.retire_predicted_for_layer(layer);
+        if let Some(ref t2) = self.ram_tier {
+            let _ = t2.retire_predicted_for_layer(layer);
+        }
+    }
+
+    /// Wait/cancel all remaining in-flight prefetches cleanly per the `PrefetchPool` protocol.
+    pub(crate) fn cancel_all_inflight(&mut self) {
+        while let Some((slot, _, _, _, _)) = self.inflight_slots.pop() {
+            let was_queued = self.prefetch_pool.cancel_slot(slot);
+            if !was_queued {
+                let _ = self.prefetch_pool.cancel_and_wait(slot);
+                self.cache.prefetch_cancel(slot);
+            } else {
+                self.cache.prefetch_cancel_queued(slot);
+                self.les_stats.cancelled_stale += 1;
+            }
+            self.needs_dsp_sync[slot] = false;
+        }
+        self.cache.retire_all_predicted();
+        if let Some(ref t2) = self.ram_tier {
+            t2.retire_all_predicted();
+        }
+        self.last_la_submit = None;
+    }
+
+    /// Wait ONLY for a demanded `PrefetchPending(slot)` and complete the handoff back to caller.
     /// Returns `true` if `slot` now holds valid weights (zero copy needed), or `false` if the
     /// prefetch failed/cancelled and the caller must populate `slot` synchronously.
     pub(crate) fn await_pending_slot_with_stripe(
@@ -1778,13 +2346,23 @@ impl HexagonCacheEngine {
         payload_bytes: usize,
         stripe: ExpertStripeSpec,
     ) -> bool {
-        let t = moe_prof::start();
-        let outcome = self.prefetch_pool.wait_slot(slot);
-        if let Some(t) = t {
-            moe_prof::WAIT_PREFETCH.add(t);
-        }
-        let eff_stripe = if let Some(pos) = self.inflight_slots.iter().position(|&(s, _, _)| s == slot) {
-            let (_, _, s_meta) = self.inflight_slots.swap_remove(pos);
+        let outcome = match self.prefetch_pool.try_ready(slot) {
+            PrefetchStatus::Ready => PrefetchOutcome::Ready,
+            PrefetchStatus::InFlight => {
+                let t0 = std::time::Instant::now();
+                let out = self.prefetch_pool.wait_slot(slot);
+                let ns = t0.elapsed().as_nanos() as u64;
+                self.les_stats.wait_ns += ns;
+                self.les_stats.wait_events += 1;
+                if moe_prof::on() {
+                    moe_prof::WAIT_PREFETCH.add_ns(ns);
+                }
+                out
+            }
+            _ => self.prefetch_pool.wait_slot(slot),
+        };
+        let eff_stripe = if let Some(pos) = self.inflight_slots.iter().position(|&(s, _, _, _, _)| s == slot) {
+            let (_, _, _, _, s_meta) = self.inflight_slots.swap_remove(pos);
             if s_meta.exp_fmt != 0 { s_meta } else { stripe }
         } else {
             stripe
@@ -1812,8 +2390,130 @@ impl HexagonCacheEngine {
         self.await_pending_slot_with_stripe(storage, slot, payload_bytes, ExpertStripeSpec::default())
     }
 
-    /// Reserve and submit async background prefetches for `(next_layer, predicted_eids)`.
-    /// Never evicts `Protected` slots or slots pinned to `current_epoch`.
+    /// Submit one non-resident flash prefetch into a reserved T1 slot.
+    fn submit_one_flash_prefetch<F>(
+        &mut self,
+        storage: &[ExpertSlotStorage],
+        target_layer: usize,
+        eid: u32,
+        payload_bytes: usize,
+        stripe: ExpertStripeSpec,
+        mut build_src: F,
+    ) -> bool
+    where
+        F: FnMut(u32) -> Option<PrefetchSrc>,
+    {
+        let Some((slot, ev_opt)) = self.cache.prefetch_reserve_with_eviction(target_layer, eid)
+        else {
+            return false;
+        };
+        if let Some(ref t2) = self.ram_tier
+            && let Some(ev) = ev_opt
+        {
+            let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+            let slot_buf = unsafe { std::slice::from_raw_parts(storage[slot].ptr, old_len) };
+            let _ = t2.demote(ev.key, slot_buf, ev.freq);
+        }
+        let Some(src) = build_src(eid) else {
+            self.cache.prefetch_cancel_queued(slot);
+            return false;
+        };
+        let job = PrefetchJob {
+            slot,
+            src,
+            dst: storage[slot].ptr,
+            len: self.slot_stride,
+        };
+        // Safety: `cache.prefetch_reserve` exclusively pins `slot` in `SlotState::Prefetching`
+        // so no demand reader or writer aliases `storage[slot].ptr` until `wait_slot`/`cancel_and_wait`.
+        match unsafe { self.prefetch_pool.submit(job) } {
+            Ok(()) => {
+                self.needs_dsp_sync[slot] = true;
+                self.inflight_slots
+                    .push((slot, payload_bytes, target_layer, eid, stripe));
+                true
+            }
+            Err(_) => {
+                self.cache.prefetch_cancel_queued(slot);
+                self.needs_dsp_sync[slot] = false;
+                false
+            }
+        }
+    }
+
+    /// Reserve and submit confidence-gated async background prefetches for `(next_layer, predicted)`
+    /// (LES Rules 2 & 3). Experts already in T1 or T2 are protected at zero flash I/O cost.
+    fn submit_prefetches_gated<F>(
+        &mut self,
+        storage: &[ExpertSlotStorage],
+        next_layer: usize,
+        predicted: &[(u32, f32)],
+        payload_bytes: usize,
+        stripe: ExpertStripeSpec,
+        use_gate: bool,
+        mut build_src: F,
+    ) -> usize
+    where
+        F: FnMut(u32) -> Option<PrefetchSrc>,
+    {
+        self.reap_completed_prefetches(storage);
+        let ema_read_us = self.prefetch_pool.ema_read_us();
+        let io_depth_base = self.prefetch_pool.pending_io_depth();
+        let window_us = self.gate.layer_window_us();
+        let mut issued = 0usize;
+
+        for &(eid, prob) in predicted {
+            // 1. Already in T1: protect from eviction at 0 I/O cost.
+            if self.cache.peek(next_layer, eid).is_some() {
+                let _ = self.cache.protect_predicted(next_layer, eid);
+                self.les_stats.resident_protected += 1;
+                continue;
+            }
+            // 2. Already in T2: protect in T2 at 0 flash I/O / 0 T1 eviction cost.
+            if let Some(ref t2) = self.ram_tier
+                && t2.contains_and_protect(ExpertKey::new(next_layer, eid))
+            {
+                self.les_stats.resident_protected += 1;
+                continue;
+            }
+            // 3. Needs flash read: apply confidence × timing gate when `use_gate == true`.
+            if use_gate
+                && !self.gate.should_prefetch_flash(
+                    prob,
+                    ema_read_us,
+                    io_depth_base + issued,
+                    window_us,
+                    issued,
+                )
+            {
+                self.les_stats.gated_out += 1;
+                continue;
+            }
+            if self.submit_one_flash_prefetch(
+                storage,
+                next_layer,
+                eid,
+                payload_bytes,
+                stripe,
+                &mut build_src,
+            ) {
+                issued += 1;
+                self.les_stats.submitted += 1;
+            }
+        }
+        let t2_prot = self
+            .ram_tier
+            .as_ref()
+            .map(|t| t.pred_protected_count())
+            .unwrap_or(0);
+        self.les_stats
+            .observe_protected(self.cache.pred_protected_count(), t2_prot);
+        self.last_la_submit = Some((next_layer, std::time::Instant::now()));
+        issued
+    }
+
+    /// Reserve and submit ungated async background prefetches with striping metadata for
+    /// `(next_layer, predicted_eids)` (used by GqaDense+MoE and unit tests).
     pub(crate) fn submit_prefetches_with_stripe<F>(
         &mut self,
         storage: &[ExpertSlotStorage],
@@ -1821,42 +2521,118 @@ impl HexagonCacheEngine {
         predicted_eids: &[u32],
         payload_bytes: usize,
         stripe: ExpertStripeSpec,
-        mut build_src: F,
+        build_src: F,
     ) -> usize
     where
         F: FnMut(u32) -> Option<PrefetchSrc>,
     {
-        self.reap_completed_prefetches(storage);
-        let mut issued = 0usize;
-        for &eid in predicted_eids {
-            let Some(slot) = self.cache.prefetch_reserve(next_layer, eid) else {
-                continue;
-            };
-            let Some(src) = build_src(eid) else {
-                self.cache.prefetch_cancel(slot);
-                continue;
-            };
-            let job = PrefetchJob {
-                slot,
-                src,
-                dst: storage[slot].ptr,
-                len: self.slot_stride,
-            };
-            // Safety: `cache.prefetch_reserve` exclusively pins `slot` in `SlotState::Prefetching`
-            // so no demand reader or writer aliases `storage[slot].ptr` until `wait_slot`/`cancel_and_wait`.
-            match unsafe { self.prefetch_pool.submit(job) } {
-                Ok(()) => {
-                    self.needs_dsp_sync[slot] = true;
-                    self.inflight_slots.push((slot, payload_bytes, stripe));
-                    issued += 1;
+        let pairs: Vec<(u32, f32)> = predicted_eids.iter().map(|&e| (e, 1.0)).collect();
+        self.submit_prefetches_gated(storage, next_layer, &pairs, payload_bytes, stripe, false, build_src)
+    }
+
+    /// LES Rule 4 (prediction-guided warm-up at the end of prefill):
+    /// Protects top already-resident T1/T2 experts and queues top non-resident experts in layer
+    /// order `0, 1, 2, ...` within the gate so decode token 1 does not start cold.
+    fn submit_warmup_prefetches<F>(
+        &mut self,
+        storage: &[ExpertSlotStorage],
+        per_layer_preds: &[Vec<(u32, f32)>],
+        mut build_layer_src: F,
+    ) -> usize
+    where
+        F: FnMut(usize, u32) -> Option<(usize, PrefetchSrc)>,
+    {
+        if per_layer_preds.is_empty() {
+            return 0;
+        }
+        self.cache.retire_all_predicted();
+        if let Some(ref t2) = self.ram_tier {
+            t2.retire_all_predicted();
+        }
+        // Cancel any leftover queued prefetches from prefill (non-blocking).
+        let mut i = 0usize;
+        while i < self.inflight_slots.len() {
+            let (slot, payload_bytes, _, _, stripe) = self.inflight_slots[i];
+            if self.prefetch_pool.cancel_slot(slot) {
+                self.cache.prefetch_cancel_queued(slot);
+                self.needs_dsp_sync[slot] = false;
+                self.les_stats.cancelled_stale += 1;
+                self.inflight_slots.swap_remove(i);
+            } else if self.prefetch_pool.try_ready(slot) == PrefetchStatus::Ready {
+                self.finish_prefetched_slot(storage, slot, payload_bytes, stripe);
+                self.cache.prefetch_complete(slot);
+                self.inflight_slots.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        self.last_la_submit = None;
+
+        // Protect top already-resident T1/T2 experts across layers.
+        let per_layer_prot_cap = self.gate.cfg.warmup_max_per_layer.max(2);
+        for (layer, preds) in per_layer_preds.iter().enumerate() {
+            let mut protected_in_layer = 0usize;
+            for &(eid, _) in preds {
+                if protected_in_layer >= per_layer_prot_cap {
+                    break;
                 }
-                Err(_) => {
-                    self.cache.prefetch_cancel(slot);
-                    self.needs_dsp_sync[slot] = false;
+                if self.cache.peek(layer, eid).is_some() {
+                    if self.cache.protect_predicted(layer, eid) {
+                        self.les_stats.resident_protected += 1;
+                        protected_in_layer += 1;
+                    }
+                } else if let Some(ref t2) = self.ram_tier
+                    && t2.contains_and_protect(ExpertKey::new(layer, eid))
+                {
+                    self.les_stats.resident_protected += 1;
+                    protected_in_layer += 1;
                 }
             }
         }
-        issued
+
+        let ema_read_us = self.prefetch_pool.ema_read_us();
+        let io_depth = self.prefetch_pool.pending_io_depth();
+        let cache_ref = &self.cache;
+        let t2_ref = self.ram_tier.as_deref();
+        let candidates = plan_prefill_warmup(
+            per_layer_preds,
+            &self.gate,
+            ema_read_us,
+            io_depth,
+            self.gate.cfg.warmup_max_total,
+            |l, e| {
+                cache_ref.peek(l, e).is_some()
+                    || t2_ref.is_some_and(|t2| t2.contains(ExpertKey::new(l, e)))
+            },
+        );
+
+        let mut submitted = 0usize;
+        for cand in candidates {
+            let Some((payload_bytes, src)) = build_layer_src(cand.layer, cand.expert) else {
+                continue;
+            };
+            let mut src_opt = Some(src);
+            if self.submit_one_flash_prefetch(
+                storage,
+                cand.layer,
+                cand.expert,
+                payload_bytes,
+                ExpertStripeSpec::default(),
+                |_| src_opt.take(),
+            ) {
+                submitted += 1;
+                self.les_stats.warmup_submitted += 1;
+                self.les_stats.submitted += 1;
+            }
+        }
+        let t2_prot = self
+            .ram_tier
+            .as_ref()
+            .map(|t| t.pred_protected_count())
+            .unwrap_or(0);
+        self.les_stats
+            .observe_protected(self.cache.pred_protected_count(), t2_prot);
+        submitted
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1888,8 +2664,8 @@ impl HexagonCacheEngine {
         experts: &[u32],
         out: &mut [SlotDecision],
     ) -> Result<(), String> {
-        self.reap_completed_prefetches(storage);
-        match self.cache.plan_single(layer, experts, out) {
+        self.prepare_layer_prefetches(storage, layer, experts);
+        let res = match self.cache.plan_single(layer, experts, out) {
             Ok(_) => Ok(()),
             Err(CacheError::InsufficientCapacity {
                 inflight_prefetches,
@@ -1902,7 +2678,11 @@ impl HexagonCacheEngine {
                     .map_err(|e| format!("ExpertCache::plan_single failed: {e}"))
             }
             Err(e) => Err(format!("ExpertCache::plan_single failed: {e}")),
+        };
+        if res.is_ok() {
+            self.retire_layer_predictions(layer);
         }
+        res
     }
 
     pub(crate) fn plan_grouped_with_retry(
@@ -1910,11 +2690,12 @@ impl HexagonCacheEngine {
         storage: &[ExpertSlotStorage],
         layer: usize,
     ) -> Result<(), String> {
-        self.reap_completed_prefetches(storage);
+        let picked_eids: Vec<u32> = self.assignments_buf.iter().map(|a| a.expert).collect();
+        self.prepare_layer_prefetches(storage, layer, &picked_eids);
         let res = self
             .cache
             .plan_grouped(layer, &self.assignments_buf, &mut self.grouped_plan);
-        match res {
+        let out = match res {
             Ok(()) => Ok(()),
             Err(CacheError::InsufficientCapacity {
                 inflight_prefetches,
@@ -1926,7 +2707,11 @@ impl HexagonCacheEngine {
                     .map_err(|e| format!("ExpertCache::plan_grouped failed: {e}"))
             }
             Err(e) => Err(format!("ExpertCache::plan_grouped failed: {e}")),
+        };
+        if out.is_ok() {
+            self.retire_layer_predictions(layer);
         }
+        out
     }
 
     fn drain_prefetches(&mut self) {
@@ -1947,7 +2732,12 @@ impl HexagonCacheEngine {
             self.cache.resize_capacity(new_cap);
             self.needs_dsp_sync.resize(new_cap, false);
         }
-        self.prefetch_pool = PrefetchPool::new(new_cap, PREFETCH_POOL_WORKERS);
+        self.last_la_submit = None;
+        self.prefetch_pool = if self.direct_file.is_some() {
+            PrefetchPool::new_direct(new_cap)
+        } else {
+            PrefetchPool::new(new_cap, PREFETCH_POOL_WORKERS)
+        };
     }
 }
 
@@ -1967,6 +2757,12 @@ pub(crate) trait MoeExpertStore {
     fn slot_count(&self) -> usize;
     fn total_bytes(&self) -> usize;
     fn stats(&self) -> CacheStats;
+    fn direct_pool(&self) -> Option<&PrefetchPool>;
+    fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)>;
+    fn ram_tier_stats(&self) -> Option<RamTierStats>;
+    fn les_stats(&self) -> (PrefetchLesStats, usize, usize, aegon_core::moe_prefetch::PrefetchGateConfig);
+    fn check_t2_pressure_now(&self, pinned_bytes: u64) -> usize;
+    fn maybe_check_t2_pressure(&self, pinned_bytes: u64) -> usize;
     fn plan_decode_layer<'a>(
         &mut self,
         weights: &'a WeightSource,
@@ -1990,6 +2786,19 @@ pub(crate) trait MoeExpertStore {
         next_en: &ExpertNames,
         predicted_eids: &[u32],
     ) -> usize;
+    fn hint_next_layer_experts_gated(
+        &mut self,
+        weights: &WeightSource,
+        next_layer: usize,
+        next_en: &ExpertNames,
+        predicted: &[(u32, f32)],
+    ) -> usize;
+    fn submit_warmup_prefetches(
+        &mut self,
+        weights: &WeightSource,
+        expert_names: &[ExpertNames],
+        per_layer_preds: &[Vec<(u32, f32)>],
+    ) -> usize;
     fn drain_prefetches(&mut self);
 }
 
@@ -1998,7 +2807,25 @@ fn build_miss_src<'a>(
     layer: usize,
     en: &ExpertNames,
     eid: u32,
+    direct_file: Option<&DirectExpertFile>,
 ) -> Result<MissSrc<'a>, String> {
+    if let Some(df) = direct_file
+        && (en.is_aegon_q2g64 || en.is_aegon_q2g32)
+    {
+        let loc = if en.is_aegon_q2g64 {
+            weights.aegon_q2g64_expert_location(layer, eid as usize)?
+        } else {
+            weights.aegon_q2g32_expert_location(layer, eid as usize)?
+        };
+        if loc.aligned_4k {
+            return Ok(MissSrc::AegonDirect {
+                file: df.clone(),
+                offset: loc.file_offset,
+                payload_len: loc.payload_len,
+                padded_len: loc.padded_len,
+            });
+        }
+    }
     if en.is_aegon_q2g64 {
         Ok(MissSrc::AegonQ2G32(
             weights.aegon_q2g64_expert(layer, eid as usize)?,
@@ -2042,14 +2869,30 @@ fn build_prefetch_src(
     layer: usize,
     en: &ExpertNames,
     eid: u32,
+    direct_file: Option<&DirectExpertFile>,
 ) -> Option<PrefetchSrc> {
     if en.is_aegon_q2g64 || en.is_aegon_q2g32 {
+        let tot = en.gate_bytes + en.up_bytes + en.down_bytes;
+        if let Some(df) = direct_file {
+            let loc = if en.is_aegon_q2g64 {
+                weights.aegon_q2g64_expert_location(layer, eid as usize).ok()?
+            } else {
+                weights.aegon_q2g32_expert_location(layer, eid as usize).ok()?
+            };
+            if loc.aligned_4k && loc.payload_len >= tot {
+                return Some(PrefetchSrc::DirectRead {
+                    file: df.clone(),
+                    offset: loc.file_offset,
+                    payload_len: loc.payload_len,
+                    padded_len: loc.padded_len,
+                });
+            }
+        }
         let blob = if en.is_aegon_q2g64 {
             weights.aegon_q2g64_expert(layer, eid as usize).ok()?
         } else {
             weights.aegon_q2g32_expert(layer, eid as usize).ok()?
         };
-        let tot = en.gate_bytes + en.up_bytes + en.down_bytes;
         if blob.len() < tot {
             return None;
         }
@@ -2138,24 +2981,9 @@ pub fn plan_expert_cache_slabs_for_va(
 }
 
 impl HexagonExpertCache {
-    pub(crate) fn new(
-        rpc: Arc<FastRpc>,
-        dsp_handle: u64,
-        num_layers: usize,
-        num_experts: usize,
-        top_k: usize,
-        max_expert_bytes: usize,
-    ) -> Result<Self, String> {
-        Self::new_with_max_va(
-            rpc,
-            dsp_handle,
-            num_layers,
-            num_experts,
-            top_k,
-            max_expert_bytes,
-            None,
-            num_layers.saturating_mul(num_experts),
-        )
+    #[inline]
+    fn slot_stride_for(max_expert_bytes: usize) -> usize {
+        align_up((max_expert_bytes + 128) as u64, 4096) as usize
     }
 
     pub(crate) fn new_with_max_va(
@@ -2168,7 +2996,7 @@ impl HexagonExpertCache {
         max_va_bytes: Option<usize>,
         total_model_experts: usize,
     ) -> Result<Self, String> {
-        let slot_stride = align_up((max_expert_bytes + 128) as u64, 4096) as usize;
+        let slot_stride = Self::slot_stride_for(max_expert_bytes);
         let slab_plan = plan_slabs(slot_stride, EXPERT_CACHE_SLAB_BYTES);
 
         let mut slab_slot_counts: Vec<usize> = Vec::new();
@@ -2224,13 +3052,133 @@ impl HexagonExpertCache {
 
         for slots_this_slab in slab_slot_counts {
             let slab_bytes = slots_this_slab * slot_stride;
-            let Ok(ptr) = rpc.alloc_rpcmem(slab_bytes) else {
+            let Ok(slab) = Self::alloc_and_map_slab(&rpc, dsp_handle, slots_this_slab, slot_stride)
+            else {
                 break;
+            };
+            let slab_idx = slabs.len();
+            for i in 0..slots_this_slab {
+                let off = i * slot_stride;
+                storage.push(ExpertSlotStorage {
+                    slab_idx,
+                    offset: off,
+                    ptr: unsafe { slab.ptr.add(off) },
+                    dsp_va: (slab.dsp_va + off as u64) as u32,
+                });
+            }
+            total_bytes += slab_bytes;
+            slabs.push(slab);
+        }
+
+        if storage.len() < 16 {
+            for s in slabs.drain(..) {
+                if s.dsp_va != 0 {
+                    rpc.unmap_static(s.dsp_va, s.size);
+                }
+                rpc.free_rpcmem(s.ptr);
+            }
+            storage.clear();
+            total_bytes = 0;
+
+            let fb_slots = slab_plan.fallback_slots;
+            let slab = Self::alloc_and_map_slab(&rpc, dsp_handle, fb_slots, slot_stride)
+                .map_err(|_| "failed to statically map fallback Hexagon expert cache".to_string())?;
+            for i in 0..fb_slots {
+                let off = i * slot_stride;
+                storage.push(ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    ptr: unsafe { slab.ptr.add(off) },
+                    dsp_va: (slab.dsp_va + off as u64) as u32,
+                });
+            }
+            total_bytes += slab.size;
+            slabs.push(slab);
+        }
+
+        let cap = storage.len();
+        let engine = HexagonCacheEngine::new(
+            num_layers,
+            num_experts,
+            top_k,
+            cap,
+            slot_stride,
+            PREFETCH_POOL_WORKERS,
+        );
+        Ok(Self {
+            rpc,
+            slabs,
+            storage,
+            engine,
+            total_bytes,
+        })
+    }
+
+    fn plan_budget(
+        max_expert_bytes: usize,
+        trunk_pinned_bytes: u64,
+        kv_pinned_bytes: u64,
+        t2_min_bytes: u64,
+        sys_mem_at_load: Option<(u64, u64)>,
+    ) -> Result<(usize, PinnedBudgetPlan), String> {
+        let slot_stride = Self::slot_stride_for(max_expert_bytes);
+        let budget = plan_slabs_pinned_for_mem(
+            slot_stride,
+            EXPERT_CACHE_SLAB_BYTES,
+            trunk_pinned_bytes,
+            kv_pinned_bytes,
+            t2_min_bytes,
+            sys_mem_at_load,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((slot_stride, budget))
+    }
+
+    fn new_with_plan(
+        rpc: Arc<FastRpc>,
+        dsp_handle: u64,
+        weights: &WeightSource,
+        cfg: &Qwen4MoeConfig,
+        expert_names: &[ExpertNames],
+        slot_stride: usize,
+        budget: PinnedBudgetPlan,
+    ) -> Result<Self, String> {
+        let direct_file = open_direct_expert_file_for_weights(weights)?;
+        let slab_plan = budget.slab_plan;
+        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+
+        // `slab_plan` already enforces the 4.25 GiB / MemAvailable-2.5 GiB pinned ceiling;
+        // only allow `mem_guard` to shrink further (e.g. higher AEGON_MEM_MARGIN_MB), never expand.
+        let floor_slots = (cfg.num_experts_per_tok * 2)
+            .max(64)
+            .min(total_model_experts.max(1));
+        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride as u64);
+        let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
+        let desired = (slab_plan.total_planned_bytes() as u64).max(slot_stride as u64);
+        let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
+            desired,
+            explicit.map(|req| req.min(desired)),
+            0,
+            floor_bytes,
+            aegon_core::mem_guard::read_mem_available_bytes(),
+            aegon_core::mem_guard::mem_margin_bytes(),
+        );
+        if let Some((req, actual)) = clamped.explicit_clamped {
+            aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
+        }
+
+        let mut slabs = Vec::new();
+        let mut storage = Vec::new();
+        let mut total_bytes = 0usize;
+
+        let mut try_alloc_slab = |slab_bytes: usize, n_slots: usize| -> bool {
+            let Ok(ptr) = rpc.alloc_rpcmem(slab_bytes) else {
+                return false;
             };
             unsafe { std::ptr::write_bytes(ptr, 0, slab_bytes) };
             let Ok(fd) = rpc.to_fd(ptr) else {
                 rpc.free_rpcmem(ptr);
-                break;
+                return false;
             };
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf {
@@ -2241,17 +3189,17 @@ impl HexagonExpertCache {
             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
             let Ok(rva) = rpc.map_static(fd, ptr as u64, slab_bytes) else {
                 rpc.free_rpcmem(ptr);
-                break;
+                return false;
             };
             if rva == 0 || rva + (slab_bytes as u64) > u32::MAX as u64 {
                 if rva != 0 {
                     rpc.unmap_static(rva, slab_bytes);
                 }
                 rpc.free_rpcmem(ptr);
-                break;
+                return false;
             }
             let slab_idx = slabs.len();
-            for i in 0..slots_this_slab {
+            for i in 0..n_slots {
                 let off = i * slot_stride;
                 storage.push(ExpertSlotStorage {
                     slab_idx,
@@ -2266,15 +3214,60 @@ impl HexagonExpertCache {
                 size: slab_bytes,
                 dsp_va: rva,
             });
+            true
+        };
+
+        if clamped.budget_bytes < desired {
+            let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
+                clamped.budget_bytes as usize,
+                slot_stride,
+                total_model_experts,
+            );
+            let mut full_allocated = 0usize;
+            for _ in 0..full_slabs {
+                if !try_alloc_slab(per_slab * slot_stride, per_slab) {
+                    break;
+                }
+                full_allocated += 1;
+            }
+            if full_allocated == full_slabs && rem_slots > 0 {
+                let _ = try_alloc_slab(rem_slots * slot_stride, rem_slots);
+            }
+        } else {
+            let mut full_allocated = 0usize;
+            for _ in 0..slab_plan.max_slabs {
+                if !try_alloc_slab(slab_plan.slab_bytes, slab_plan.slots_per_slab) {
+                    break;
+                }
+                full_allocated += 1;
+            }
+            if full_allocated == slab_plan.max_slabs && slab_plan.remainder_slots > 0 {
+                let _ = try_alloc_slab(slab_plan.remainder_bytes, slab_plan.remainder_slots);
+            }
         }
 
-        // Graceful fallback slab if device RAM or 32-bit DSP VA is tight
+        // Graceful fallback slab if device RAM or 32-bit DSP VA is tight (strictly <= slab budget)
         if storage.len() < 16 {
-            let fb_slots = slab_plan.fallback_slots.max(64);
-            let fb_bytes = fb_slots * slot_stride;
+            for s in slabs.drain(..) {
+                if s.dsp_va != 0 {
+                    rpc.unmap_static(s.dsp_va, s.size);
+                }
+                rpc.free_rpcmem(s.ptr);
+            }
+            storage.clear();
+            total_bytes = 0;
+
+            let fb_slots = slab_plan.fallback_slots;
+            let fb_bytes = slab_plan.fallback_bytes;
             let ptr = rpc.alloc_rpcmem(fb_bytes)?;
             unsafe { std::ptr::write_bytes(ptr, 0, fb_bytes) };
-            let fd = rpc.to_fd(ptr)?;
+            let fd = match rpc.to_fd(ptr) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    rpc.free_rpcmem(ptr);
+                    return Err(e);
+                }
+            };
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf {
                     pv: ptr.cast(),
@@ -2282,7 +3275,13 @@ impl HexagonExpertCache {
                 },
             }];
             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-            let rva = rpc.map_static(fd, ptr as u64, fb_bytes)?;
+            let rva = match rpc.map_static(fd, ptr as u64, fb_bytes) {
+                Ok(rva) => rva,
+                Err(e) => {
+                    rpc.free_rpcmem(ptr);
+                    return Err(e);
+                }
+            };
             if rva == 0 || rva + (fb_bytes as u64) > u32::MAX as u64 {
                 if rva != 0 {
                     rpc.unmap_static(rva, fb_bytes);
@@ -2309,13 +3308,35 @@ impl HexagonExpertCache {
         }
 
         let cap = storage.len();
-        let engine = HexagonCacheEngine::new(
-            num_layers,
-            num_experts,
-            top_k,
+        let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
+        let layer_payload_bytes: Vec<usize> = expert_names
+            .iter()
+            .map(|en| en.gate_bytes + en.up_bytes + en.down_bytes)
+            .collect();
+        let t2_slot_stride = layer_payload_bytes
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(slot_stride)
+            .next_multiple_of(4096)
+            .min(slot_stride);
+        let ram_tier = MoeRamTier::from_env(
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            t2_slot_stride,
+            experts_not_in_t1,
+            direct_file.is_some(),
+        );
+        let engine = HexagonCacheEngine::new_with_tiers(
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            cfg.num_experts_per_tok,
             cap,
             slot_stride,
             PREFETCH_POOL_WORKERS,
+            direct_file,
+            ram_tier,
+            layer_payload_bytes,
         );
         Ok(Self {
             rpc,
@@ -2539,6 +3560,43 @@ impl MoeExpertStore for HexagonExpertCache {
         self.engine.stats()
     }
 
+    #[inline]
+    fn direct_pool(&self) -> Option<&PrefetchPool> {
+        self.engine.direct_pool()
+    }
+
+    #[inline]
+    fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)> {
+        self.engine.direct_io_stats()
+    }
+
+    #[inline]
+    fn ram_tier_stats(&self) -> Option<RamTierStats> {
+        self.engine.ram_tier_stats()
+    }
+
+    #[inline]
+    fn les_stats(&self) -> (PrefetchLesStats, usize, usize, aegon_core::moe_prefetch::PrefetchGateConfig) {
+        let t1_prot = self.engine.cache.pred_protected_count();
+        let t2_prot = self
+            .engine
+            .ram_tier
+            .as_ref()
+            .map(|t| t.pred_protected_count())
+            .unwrap_or(0);
+        (self.engine.les_stats, t1_prot, t2_prot, self.engine.gate.cfg)
+    }
+
+    #[inline]
+    fn check_t2_pressure_now(&self, pinned_bytes: u64) -> usize {
+        self.engine.check_t2_pressure_now(pinned_bytes)
+    }
+
+    #[inline]
+    fn maybe_check_t2_pressure(&self, pinned_bytes: u64) -> usize {
+        self.engine.maybe_check_t2_pressure(pinned_bytes)
+    }
+
     fn plan_decode_layer<'a>(
         &mut self,
         weights: &'a WeightSource,
@@ -2553,6 +3611,27 @@ impl MoeExpertStore for HexagonExpertCache {
             .plan_single_with_retry(&self.storage, layer, top_idx, &mut decisions[..k_len])?;
 
         let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+        let mut filled_from_t2 = [false; 16];
+        if self.engine.ram_tier.is_some() {
+            let mut miss_list: Vec<(usize, usize, u32)> = Vec::with_capacity(k_len);
+            for k in 0..k_len {
+                if let SlotDecision::Miss(slot) = decisions[k] {
+                    miss_list.push((k, slot, top_idx[k]));
+                }
+            }
+            if !miss_list.is_empty() {
+                let evictions = self.engine.cache.last_evictions();
+                self.engine.resolve_misses_against_t2(
+                    &self.storage,
+                    layer,
+                    payload_bytes,
+                    &miss_list,
+                    evictions,
+                    &mut filled_from_t2[..k_len],
+                );
+            }
+        }
+
         let mut hits = Vec::with_capacity(k_len);
         let mut miss_exec = Vec::with_capacity(k_len);
         let mut miss_ptrs = Vec::with_capacity(k_len);
@@ -2602,25 +3681,51 @@ impl MoeExpertStore for HexagonExpertCache {
                     miss_ptrs.push(st.ptr as usize);
                     miss_vas.push(st.dsp_va);
                     if !ready {
-                        let src = build_miss_src(weights, layer, en, eid)?;
-                        miss_jobs.push(MissJob {
-                            dst_addr: st.ptr as usize,
-                            src,
-                        });
+                        let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, payload_bytes) };
+                        if try_promote_from_ram_tier(
+                            self.engine.ram_tier.as_deref(),
+                            ExpertKey::new(layer, eid),
+                            dst,
+                            false,
+                        ) {
+                            self.engine.zero_hvx_tail(&self.storage, slot, payload_bytes);
+                        } else {
+                            let src = build_miss_src(
+                                weights,
+                                layer,
+                                en,
+                                eid,
+                                self.engine.direct_file.as_ref(),
+                            )?;
+                            miss_jobs.push(MissJob {
+                                dst_addr: st.ptr as usize,
+                                src,
+                            });
+                            self.engine.les_stats.demand_flash_reads += 1;
+                        }
                     }
                 }
                 SlotDecision::Miss(slot) => {
                     let st = &self.storage[slot];
                     self.engine.needs_dsp_sync[slot] = false;
                     synced_slots.push(slot);
-                    let src = build_miss_src(weights, layer, en, eid)?;
                     miss_exec.push((st.dsp_va, w, slot_k));
                     miss_ptrs.push(st.ptr as usize);
                     miss_vas.push(st.dsp_va);
-                    miss_jobs.push(MissJob {
-                        dst_addr: st.ptr as usize,
-                        src,
-                    });
+                    if !filled_from_t2[k] {
+                        let src = build_miss_src(
+                            weights,
+                            layer,
+                            en,
+                            eid,
+                            self.engine.direct_file.as_ref(),
+                        )?;
+                        miss_jobs.push(MissJob {
+                            dst_addr: st.ptr as usize,
+                            src,
+                        });
+                        self.engine.les_stats.demand_flash_reads += 1;
+                    }
                 }
                 SlotDecision::DuplicateMiss(slot) => {
                     let st = &self.storage[slot];
@@ -2661,6 +3766,26 @@ impl MoeExpertStore for HexagonExpertCache {
 
         let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
         let n_groups = self.engine.grouped_plan.groups.len();
+        let mut filled_from_t2 = vec![false; n_groups];
+        if self.engine.ram_tier.is_some() {
+            let mut miss_list: Vec<(usize, usize, u32)> =
+                Vec::with_capacity(self.engine.grouped_plan.miss_groups.len());
+            for &gi in &self.engine.grouped_plan.miss_groups {
+                let eg = self.engine.grouped_plan.groups[gi];
+                miss_list.push((gi, eg.slot, eg.expert));
+            }
+            if !miss_list.is_empty() {
+                let evictions = self.engine.cache.last_evictions();
+                self.engine.resolve_misses_against_t2(
+                    &self.storage,
+                    layer,
+                    payload_bytes,
+                    &miss_list,
+                    evictions,
+                    &mut filled_from_t2,
+                );
+            }
+        }
         let mut hit_groups = Vec::with_capacity(n_groups);
         let mut miss_groups = Vec::with_capacity(n_groups);
         let mut miss_ptrs = Vec::with_capacity(n_groups);
@@ -2715,22 +3840,51 @@ impl MoeExpertStore for HexagonExpertCache {
                     if ready {
                         miss_jobs.push(None);
                     } else {
-                        let src = build_miss_src(weights, layer, en, eg.expert)?;
-                        miss_jobs.push(Some(MissJob {
-                            dst_addr: st.ptr as usize,
-                            src,
-                        }));
+                        let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, payload_bytes) };
+                        if try_promote_from_ram_tier(
+                            self.engine.ram_tier.as_deref(),
+                            ExpertKey::new(layer, eg.expert),
+                            dst,
+                            false,
+                        ) {
+                            self.engine.zero_hvx_tail(&self.storage, slot, payload_bytes);
+                            miss_jobs.push(None);
+                        } else {
+                            let src = build_miss_src(
+                                weights,
+                                layer,
+                                en,
+                                eg.expert,
+                                self.engine.direct_file.as_ref(),
+                            )?;
+                            miss_jobs.push(Some(MissJob {
+                                dst_addr: st.ptr as usize,
+                                src,
+                            }));
+                            self.engine.les_stats.demand_flash_reads += 1;
+                        }
                     }
                 }
                 GroupStatus::Miss => {
                     self.engine.needs_dsp_sync[slot] = false;
-                    let src = build_miss_src(weights, layer, en, eg.expert)?;
                     miss_groups.push(grp);
                     miss_ptrs.push(st.ptr as usize);
-                    miss_jobs.push(Some(MissJob {
-                        dst_addr: st.ptr as usize,
-                        src,
-                    }));
+                    if filled_from_t2[gi] {
+                        miss_jobs.push(None);
+                    } else {
+                        let src = build_miss_src(
+                            weights,
+                            layer,
+                            en,
+                            eg.expert,
+                            self.engine.direct_file.as_ref(),
+                        )?;
+                        miss_jobs.push(Some(MissJob {
+                            dst_addr: st.ptr as usize,
+                            src,
+                        }));
+                        self.engine.les_stats.demand_flash_reads += 1;
+                    }
                 }
             }
         }
@@ -2751,14 +3905,51 @@ impl MoeExpertStore for HexagonExpertCache {
         predicted_eids: &[u32],
     ) -> usize {
         let payload_bytes = next_en.gate_bytes + next_en.up_bytes + next_en.down_bytes;
+        let df = self.engine.direct_file.clone();
         self.engine.submit_prefetches_with_stripe(
             &self.storage,
             next_layer,
             predicted_eids,
             payload_bytes,
             next_en.stripe_spec(),
-            |eid| build_prefetch_src(weights, next_layer, next_en, eid),
+            |eid| build_prefetch_src(weights, next_layer, next_en, eid, df.as_ref()),
         )
+    }
+
+    fn hint_next_layer_experts_gated(
+        &mut self,
+        weights: &WeightSource,
+        next_layer: usize,
+        next_en: &ExpertNames,
+        predicted: &[(u32, f32)],
+    ) -> usize {
+        let payload_bytes = next_en.gate_bytes + next_en.up_bytes + next_en.down_bytes;
+        let df = self.engine.direct_file.clone();
+        self.engine.submit_prefetches_gated(
+            &self.storage,
+            next_layer,
+            predicted,
+            payload_bytes,
+            next_en.stripe_spec(),
+            true,
+            |eid| build_prefetch_src(weights, next_layer, next_en, eid, df.as_ref()),
+        )
+    }
+
+    fn submit_warmup_prefetches(
+        &mut self,
+        weights: &WeightSource,
+        expert_names: &[ExpertNames],
+        per_layer_preds: &[Vec<(u32, f32)>],
+    ) -> usize {
+        let df = self.engine.direct_file.clone();
+        self.engine
+            .submit_warmup_prefetches(&self.storage, per_layer_preds, |layer, eid| {
+                let en = expert_names.get(layer)?;
+                let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+                let src = build_prefetch_src(weights, layer, en, eid, df.as_ref())?;
+                Some((payload_bytes, src))
+            })
     }
 
     fn drain_prefetches(&mut self) {
@@ -2850,6 +4041,7 @@ pub struct Qwen4MoeHexagonModel {
     restore_entries: Vec<Qwen4RestoreEntry>,
     can_batch_method16: bool,
     inv_freq: Vec<f32>,
+    mem_at_load: Option<(u64, u64)>,
 }
 
 unsafe impl Send for Qwen4MoeHexagonModel {}
@@ -3023,7 +4215,15 @@ pub fn planned_qwen4_moe_hexagon_bytes(
 }
 
 impl Qwen4MoeHexagonModel {
+    /// Total statically-mapped `rpcmem` bytes owned by the model (dense trunk slabs + `lm_head`).
+    #[inline]
+    pub fn pinned_trunk_bytes(&self) -> u64 {
+        let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
+        slabs.saturating_add(self.lm_head_size as u64)
+    }
+
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
         let planned = planned_qwen4_moe_hexagon_bytes(&weights, max_ctx)?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
@@ -3035,6 +4235,21 @@ impl Qwen4MoeHexagonModel {
             "output.weight".to_string()
         };
         let mut max_expert_bytes = 0usize;
+
+        // 1. Persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn KV)
+        //    + per-step DeltaNet snapshot layout for Method 18 rollback in speculative verify
+        let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx);
+        let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, max_ctx);
+        debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
+        let layer_state_offs = state_snap_layout.layer_state_offs;
+        let layer_snap_offs = state_snap_layout.layer_snap_offs;
+        let restore_entries = state_snap_layout.restore_entries;
+        let state_total_bytes = state_snap_layout.state_total_bytes;
+        let snap_step_stride = state_snap_layout.snap_step_stride;
+
+        // Fail cleanly BEFORE opening FastRPC or allocating rpcmem if state/KV alone exceeds ceiling.
+        check_mandatory_pinned_for_mem(0, state_total_bytes as u64, 0, mem_at_load)
+            .map_err(|e| e.to_string())?;
 
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
         rpc.enable_unsigned_pd()?;
@@ -3060,19 +4275,9 @@ impl Qwen4MoeHexagonModel {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let sh_inter = cfg.shared_expert_intermediate_size;
 
-        // 1. Persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn KV)
-        //    + per-step DeltaNet snapshot layout for Method 18 rollback in speculative verify
-        let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx);
-        let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, max_ctx);
-        debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
-        let layer_state_offs = state_snap_layout.layer_state_offs;
-        let layer_snap_offs = state_snap_layout.layer_snap_offs;
-        let restore_entries = state_snap_layout.restore_entries;
-        let state_total_bytes = state_snap_layout.state_total_bytes;
-        let snap_step_stride = state_snap_layout.snap_step_stride;
-
         // 2. Pack 40-layer dense trunk into 5 statically-mapped rpcmem slabs (~216 MB each)
-        let mut slabs = Vec::new();
+        let mut slabs: Vec<Qwen4RpcSlab> = Vec::new();
+        let mut trunk_pinned_so_far = 0u64;
         let mut layer_descs = Vec::with_capacity(cfg.num_hidden_layers);
         let mut expert_names = Vec::with_capacity(cfg.num_hidden_layers);
         let mut ple_weights = Vec::with_capacity(cfg.num_hidden_layers);
@@ -3347,6 +4552,27 @@ impl Qwen4MoeHexagonModel {
             }
 
             let slab_size = align_up(cursor, 4096) as usize;
+            let next_trunk = trunk_pinned_so_far.saturating_add(slab_size as u64);
+            if let Err(e) = check_mandatory_pinned_for_mem(
+                next_trunk,
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            ) {
+                for s in slabs.drain(..) {
+                    if s.dsp_va != 0 {
+                        rpc.unmap_static(s.dsp_va, s.size);
+                    }
+                    rpc.free_rpcmem(s.ptr);
+                }
+                let mut dummy = [0u64; 1];
+                let mut args = [RemoteArg {
+                    buf: RemoteBuf { pv: dummy.as_mut_ptr().cast(), n_len: 8 },
+                }];
+                let _ = rpc.invoke(dsp_handle, 5, 0, 1, &mut args);
+                rpc.close(dsp_handle);
+                return Err(e.to_string());
+            }
             let ptr = rpc.alloc_rpcmem(slab_size)?;
             let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
 
@@ -3407,6 +4633,7 @@ impl Qwen4MoeHexagonModel {
                 d.slab_dsp_va = dsp_va as u32;
                 layer_descs.push(*d);
             }
+            trunk_pinned_so_far = trunk_pinned_so_far.saturating_add(slab_size as u64);
             slabs.push(Qwen4RpcSlab { ptr, size: slab_size, dsp_va });
             start = end;
         }
@@ -3419,27 +4646,30 @@ impl Qwen4MoeHexagonModel {
         let lm_head_dsp_ok = weights.hadamard_log2(&lm_head_name) == 0
             && !weights.is_q2_g32(&lm_head_name)
             && !weights.is_q2_g64(&lm_head_name);
-        if lm_head_dsp_ok {
-            if let Ok(sz) = weights.q4_soa_size_bytes(&lm_head_name) {
-                let alloc_sz = align_up(sz as u64, 4096) as usize;
-                if let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
-                    if weights.write_matrix_as_q4_soa(&lm_head_name, dst).is_ok() {
-                        if let Ok(fd) = rpc.to_fd(p) {
-                            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
-                            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-                            if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
-                                if rva != 0 && rva <= u32::MAX as u64 {
-                                    lm_head_ptr = p;
-                                    lm_head_size = alloc_sz;
-                                    lm_head_dsp_va = rva;
-                                    lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, hs) as u32;
-                                } else if rva != 0 {
-                                    rpc.unmap_static(rva, alloc_sz);
-                                    rpc.free_rpcmem(p);
-                                } else {
-                                    rpc.free_rpcmem(p);
-                                }
+        if lm_head_dsp_ok && let Ok(sz) = weights.q4_soa_size_bytes(&lm_head_name) {
+            let alloc_sz = align_up(sz as u64, 4096) as usize;
+            let lm_fits_ceiling = check_mandatory_pinned_for_mem(
+                trunk_pinned_so_far.saturating_add(alloc_sz as u64),
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            )
+            .is_ok();
+            if lm_fits_ceiling && let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
+                if weights.write_matrix_as_q4_soa(&lm_head_name, dst).is_ok() {
+                    if let Ok(fd) = rpc.to_fd(p) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                lm_head_ptr = p;
+                                lm_head_size = alloc_sz;
+                                lm_head_dsp_va = rva;
+                                lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, hs) as u32;
+                            } else if rva != 0 {
+                                rpc.unmap_static(rva, alloc_sz);
+                                rpc.free_rpcmem(p);
                             } else {
                                 rpc.free_rpcmem(p);
                             }
@@ -3449,6 +4679,8 @@ impl Qwen4MoeHexagonModel {
                     } else {
                         rpc.free_rpcmem(p);
                     }
+                } else {
+                    rpc.free_rpcmem(p);
                 }
             }
         }
@@ -3487,6 +4719,7 @@ impl Qwen4MoeHexagonModel {
             restore_entries,
             can_batch_method16,
             inv_freq,
+            mem_at_load,
         })
     }
 
@@ -3735,11 +4968,17 @@ pub struct Qwen4MoeHexagonSession {
     profile: bool,
     prof_tokens: u64,
     /// Running FNV-1a hash of every decoded token's logits, to compare two builds bit for bit.
+    logits_hash_enabled: bool,
     logits_hash: u64,
+    logits_hash_steps: u64,
+    verify_hashes_after: [u64; 4],
+    verify_hashes_len: usize,
     lookahead_hidden: Vec<f32>,
     lookahead_mixed_b: Vec<f32>,
-    lookahead_eids: Vec<u32>,
+    lookahead_eids: Vec<(u32, f32)>,
     lookahead_scratch: Vec<i16>,
+    prefill_last_preds: Vec<Vec<(u32, f32)>>,
+    recording_prefill_preds: bool,
     ple_state: Option<PleState>,
     verify_ple_snaps: PleVerifySnapshots,
     verify_h_streams_b: Vec<f32>,
@@ -3828,13 +5067,79 @@ impl Qwen4MoeHexagonSession {
         let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
         let state_size = model.state_total_bytes;
+
+        let speculative_wanted = std::env::var("AEGON_SPECULATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let snap_size_est = if speculative_wanted
+            && model.can_batch_method16
+            && model.snap_step_stride > 0
+        {
+            align_up(((MAX_VERIFY_BATCH - 1) * model.snap_step_stride) as u64, 4096)
+        } else {
+            0
+        };
+        let model_trunk_pinned = model.pinned_trunk_bytes();
+        let trunk_pinned = model_trunk_pinned.saturating_add(size_of::<StepLinkMem>() as u64);
+        let eff_mem = effective_mem_at_load(
+            model.mem_at_load,
+            read_system_memory(),
+            model_trunk_pinned,
+        );
+
+        // Plan and validate the hard pinned ceiling BEFORE allocating session rpcmem.
+        // If optional speculative snapshot buffer would push past the ceiling, drop snap_ptr
+        // first before refusing the session outright.
+        let (allow_snap, slot_stride, budget) = if snap_size_est > 0 {
+            match HexagonExpertCache::plan_budget(
+                model.max_expert_bytes,
+                trunk_pinned,
+                (state_size as u64).saturating_add(snap_size_est),
+                0,
+                eff_mem,
+            ) {
+                Ok((stride, plan)) => (true, stride, plan),
+                Err(_) => {
+                    let (stride, plan) = HexagonExpertCache::plan_budget(
+                        model.max_expert_bytes,
+                        trunk_pinned,
+                        state_size as u64,
+                        0,
+                        eff_mem,
+                    )?;
+                    (false, stride, plan)
+                }
+            }
+        } else {
+            let (stride, plan) = HexagonExpertCache::plan_budget(
+                model.max_expert_bytes,
+                trunk_pinned,
+                state_size as u64,
+                0,
+                eff_mem,
+            )?;
+            (false, stride, plan)
+        };
+
         let state_ptr = model.rpc.alloc_rpcmem(state_size)?;
         unsafe { std::ptr::write_bytes(state_ptr, 0, state_size) };
 
-        let fd = model.rpc.to_fd(state_ptr)?;
+        let fd = match model.rpc.to_fd(state_ptr) {
+            Ok(fd) => fd,
+            Err(e) => {
+                model.rpc.free_rpcmem(state_ptr);
+                return Err(e);
+            }
+        };
         let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: state_ptr.cast(), n_len: state_size } }];
         let _ = model.rpc.invoke(model.dsp_handle, 6, 1, 0, &mut sync_args);
-        let state_dsp_va = model.rpc.map_static(fd, state_ptr as u64, state_size)?;
+        let state_dsp_va = match model.rpc.map_static(fd, state_ptr as u64, state_size) {
+            Ok(va) => va,
+            Err(e) => {
+                model.rpc.free_rpcmem(state_ptr);
+                return Err(e);
+            }
+        };
         if state_dsp_va == 0 || state_dsp_va > u32::MAX as u64 {
             if state_dsp_va != 0 {
                 model.rpc.unmap_static(state_dsp_va, state_size);
@@ -3845,13 +5150,7 @@ impl Qwen4MoeHexagonSession {
 
         // Reserve DeltaNet speculative snapshot buffer BEFORE expert cache slabs so the expert
         // cache cannot starve it out of the 32-bit DSP VA window when AEGON_SPECULATIVE != 0.
-        let speculative_wanted = std::env::var("AEGON_SPECULATIVE")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
-        let (snap_ptr, snap_size, snap_dsp_va) = if speculative_wanted
-            && model.can_batch_method16
-            && model.snap_step_stride > 0
-        {
+        let (snap_ptr, snap_size, snap_dsp_va) = if allow_snap {
             match try_alloc_snap_rpcmem(&model.rpc, model.dsp_handle, model.snap_step_stride) {
                 Ok(t) => t,
                 Err(_) => (std::ptr::null_mut(), 0, 0),
@@ -3860,13 +5159,14 @@ impl Qwen4MoeHexagonSession {
             (std::ptr::null_mut(), 0, 0)
         };
 
-        let expert_cache = match HexagonExpertCache::new(
+        let expert_cache = match HexagonExpertCache::new_with_plan(
             Arc::clone(&model.rpc),
             model.dsp_handle,
-            cfg.num_hidden_layers,
-            cfg.num_experts,
-            cfg.num_experts_per_tok,
-            model.max_expert_bytes,
+            &model.weights,
+            cfg,
+            &model.expert_names,
+            slot_stride,
+            budget,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -3905,6 +5205,7 @@ impl Qwen4MoeHexagonSession {
             Vec::new()
         };
         let profile = profile_enabled();
+        let logits_hash_enabled = logits_hash_env_enabled();
         let effective_ctx = max_ctx.min(model.state_layout.kv_capacity);
         let (step_link, step_link_mem) = match open_step_link(&model) {
             Ok((link, mem)) => (Some(link), Some(mem)),
@@ -3934,11 +5235,17 @@ impl Qwen4MoeHexagonSession {
             prefetch_top: std::env::var("AEGON_MOE_PREFETCH_TOP").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX),
             profile,
             prof_tokens: 0,
-            logits_hash: 0xcbf2_9ce4_8422_2325,
+            logits_hash_enabled,
+            logits_hash: LOGITS_HASH_INIT,
+            logits_hash_steps: 0,
+            verify_hashes_after: [0u64; 4],
+            verify_hashes_len: 0,
             lookahead_hidden: vec![0.0f32; hs],
             lookahead_mixed_b: Vec::new(),
             lookahead_eids: Vec::with_capacity(MAX_BATCH_LOOKAHEAD_EXPERTS),
             lookahead_scratch: Vec::new(),
+            prefill_last_preds: vec![Vec::new(); model.cfg.num_hidden_layers],
+            recording_prefill_preds: false,
             ple_state,
             verify_ple_snaps: PleVerifySnapshots::new(),
             verify_h_streams_b: Vec::new(),
@@ -3974,8 +5281,16 @@ impl Qwen4MoeHexagonSession {
     }
 
     pub fn reset(&mut self) {
+        self.expert_cache.drain_prefetches();
+        for v in &mut self.prefill_last_preds {
+            v.clear();
+        }
+        self.recording_prefill_preds = false;
         self.pos = 0;
         self.last_verify_batch = 0;
+        self.logits_hash = LOGITS_HASH_INIT;
+        self.logits_hash_steps = 0;
+        self.verify_hashes_len = 0;
         self.logits_valid = false;
         self.drain_dsp_state();
         unsafe { std::ptr::write_bytes(self.state_ptr, 0, self.state_size) };
@@ -4622,6 +5937,7 @@ impl Qwen4MoeHexagonSession {
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let _ = self.expert_cache.maybe_check_t2_pressure(self.pinned_bytes());
         let t_step = moe_prof::start();
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
@@ -4680,12 +5996,22 @@ impl Qwen4MoeHexagonSession {
                 &route.top_w[..top_k],
             )?;
 
-            // L+1 Lookahead: predict Layer l+1's top-K from Layer l's residual hidden state
-            // (`g_q4_mixed_in`) using Layer l+1's RAM-resident F32 router, and submit background
-            // PrefetchPool jobs to overlap with Layer l's MoE + Layer l+1's fused dense trunk!
+            // Capture last prefill token's layer-0 router choices for post-prefill decode warm-up.
+            if self.recording_prefill_preds && l == 0 {
+                let slot_vec = &mut self.prefill_last_preds[0];
+                slot_vec.clear();
+                for k in 0..top_k {
+                    // top_w is normalized over top-k (~0.6 of full softmax mass on Qwen4-35B).
+                    slot_vec.push((route.top_idx[k], route.top_w[k] * 0.6));
+                }
+            }
+
+            // L+1 Lookahead: predict Layer l+1's top-K + softmax probabilities from Layer l's
+            // residual hidden state (`g_q4_mixed_in`) using Layer l+1's RAM-resident 8-bit router,
+            // and submit confidence-gated PrefetchPool jobs to overlap with Layer l's MoE + Layer l+1's trunk!
             if self.lookahead_enabled && have_lookahead_hidden && l + 1 < cfg.num_hidden_layers {
                 let t = moe_prof::start();
-                predict_batch_lookahead_experts(
+                predict_batch_lookahead_with_probs(
                     &self.lookahead_hidden,
                     1,
                     hs,
@@ -4696,7 +6022,11 @@ impl Qwen4MoeHexagonSession {
                     &mut self.lookahead_eids,
                     &mut self.lookahead_scratch,
                 );
-                let _ = self.expert_cache.hint_next_layer_experts(
+                if self.recording_prefill_preds {
+                    self.prefill_last_preds[l + 1].clear();
+                    self.prefill_last_preds[l + 1].extend_from_slice(&self.lookahead_eids);
+                }
+                let _ = self.expert_cache.hint_next_layer_experts_gated(
                     &model.weights,
                     l + 1,
                     &model.expert_names[l + 1],
@@ -4782,7 +6112,12 @@ impl Qwen4MoeHexagonSession {
             } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
                 // Balanced 1-RPC Method 9: avoids second RPC + 4-HVX imbalance on 1-miss or cold layers!
                 let t = moe_prof::start();
-                run_miss_jobs(&plan.miss_jobs, en, slot_stride);
+                run_miss_jobs_dio(
+                    &plan.miss_jobs,
+                    en,
+                    slot_stride,
+                    self.expert_cache.direct_pool(),
+                )?;
                 if let Some(t) = t {
                     moe_prof::DEMAND_SYNC.add(t);
                 }
@@ -4804,9 +6139,12 @@ impl Qwen4MoeHexagonSession {
                 // Partial hit: TRUE concurrent Hexagon v75 (Method 14 hits) + ARM64 UFS (misses)!
                 let hit_step = make_base_step(plan.hits.len(), &plan.hits, false);
                 let t = moe_prof::start();
+                let dio_pool = self.expert_cache.direct_pool();
                 if let Some(link) = self.step_link.as_mut() {
                     link.post(14, hit_step.as_bytes(), &self.aux_buf, &[], 0)?;
-                    std::thread::scope(|s| run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride));
+                    std::thread::scope(|s| {
+                        run_miss_jobs_in_scope_dio(s, &plan.miss_jobs, en, slot_stride, dio_pool)
+                    })?;
                     let mut hit_stats = [0u64; 4];
                     link.wait(&mut hit_stats, None, &mut [])?;
                     if moe_prof::on() {
@@ -4838,10 +6176,18 @@ impl Qwen4MoeHexagonSession {
                             }
                             res
                         });
-                        run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride);
-                        rpc_handle
+                        let miss_res = run_miss_jobs_in_scope_dio(
+                            s,
+                            &plan.miss_jobs,
+                            en,
+                            slot_stride,
+                            dio_pool,
+                        );
+                        let rpc_join = rpc_handle
                             .join()
-                            .map_err(|_| "Method 14 worker thread panicked".to_string())?
+                            .map_err(|_| "Method 14 worker thread panicked".to_string())?;
+                        rpc_join?;
+                        miss_res
                     });
                     rpc_res?;
                 }
@@ -4900,10 +6246,9 @@ impl Qwen4MoeHexagonSession {
 
         let t = moe_prof::start();
         let res = self.compute_final_logits(&model);
-        if self.profile {
-            for v in &self.logits {
-                self.logits_hash = (self.logits_hash ^ v.to_bits() as u64).wrapping_mul(0x100_0000_01b3);
-            }
+        if res.is_ok() && (self.profile || self.logits_hash_enabled) {
+            self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+            self.logits_hash_steps += 1;
         }
         if let (Some(t), Some(t_step)) = (t, t_step) {
             moe_prof::LOGITS.add(t);
@@ -5225,11 +6570,35 @@ impl Qwen4MoeHexagonSession {
                 top_k,
             )?;
 
-            // L+1 Lookahead: submit consensus predicted experts for Layer l+1 to overlap with
-            // Layer l's Method 16 MoE chunks + Layer l+1's fused dense trunk!
+            // Capture last prefill token's layer-0 router choices for post-prefill warm-up.
+            if need_final_h && !capture_snaps && l == 0 && batch > 0 {
+                let r_last = &routes[batch - 1];
+                let slot_vec = &mut self.prefill_last_preds[0];
+                slot_vec.clear();
+                for k in 0..top_k {
+                    slot_vec.push((r_last.top_idx[k], r_last.top_w[k] * 0.6));
+                }
+            }
+
+            // L+1 Lookahead: submit confidence-gated predicted experts for Layer l+1 to overlap
+            // with Layer l's Method 16 MoE chunks + Layer l+1's fused dense trunk!
             if have_la_mixed && l + 1 < cfg.num_hidden_layers {
+                if need_final_h && !capture_snaps && batch > 0 {
+                    let last_h = &self.lookahead_mixed_b[(batch - 1) * hs..batch * hs];
+                    predict_batch_lookahead_with_probs(
+                        last_h,
+                        1,
+                        hs,
+                        &self.lookahead_routers[l + 1],
+                        cfg.num_experts,
+                        top_k,
+                        top_k,
+                        &mut self.prefill_last_preds[l + 1],
+                        &mut self.lookahead_scratch,
+                    );
+                }
                 let max_cand = (batch * top_k).min(MAX_BATCH_LOOKAHEAD_EXPERTS);
-                predict_batch_lookahead_experts(
+                predict_batch_lookahead_with_probs(
                     &self.lookahead_mixed_b[..batch * hs],
                     batch,
                     hs,
@@ -5240,7 +6609,7 @@ impl Qwen4MoeHexagonSession {
                     &mut self.lookahead_eids,
                     &mut self.lookahead_scratch,
                 );
-                let _ = self.expert_cache.hint_next_layer_experts(
+                let _ = self.expert_cache.hint_next_layer_experts_gated(
                     &model.weights,
                     l + 1,
                     &model.expert_names[l + 1],
@@ -5340,6 +6709,7 @@ impl Qwen4MoeHexagonSession {
                 )?;
             } else {
                 // Double-buffered pipeline: overlap Hexagon DSP chunk execution with ARM64 UFS loads!
+                let dio_pool = self.expert_cache.direct_pool();
                 let first_miss_range = miss_ranges[0].clone();
                 let did_prequant = if !plan.hit_groups.is_empty() {
                     let hit_desc = make_moe_desc(plan.hit_groups.len(), 1u32, false);
@@ -5356,20 +6726,23 @@ impl Qwen4MoeHexagonSession {
                                 None,
                             )
                         });
-                        run_miss_jobs_opt_in_scope(
+                        let miss_res = run_miss_jobs_opt_in_scope_dio(
                             s,
                             &plan.miss_jobs[first_miss_range],
                             en,
                             slot_stride,
+                            dio_pool,
                         );
-                        rpc_handle
+                        let rpc_join = rpc_handle
                             .join()
-                            .map_err(|_| "Method 16 hit thread panicked".to_string())?
+                            .map_err(|_| "Method 16 hit thread panicked".to_string())?;
+                        rpc_join?;
+                        miss_res
                     });
                     rpc_res?;
                     true
                 } else {
-                    run_miss_jobs_opt(&plan.miss_jobs[first_miss_range], en, slot_stride);
+                    run_miss_jobs_opt_dio(&plan.miss_jobs[first_miss_range], en, slot_stride, dio_pool)?;
                     false
                 };
 
@@ -5400,15 +6773,18 @@ impl Qwen4MoeHexagonSession {
                                     None,
                                 )
                             });
-                            run_miss_jobs_opt_in_scope(
+                            let miss_res = run_miss_jobs_opt_in_scope_dio(
                                 s,
                                 &plan.miss_jobs[r_next],
                                 en,
                                 slot_stride,
+                                dio_pool,
                             );
-                            rpc_handle
+                            let rpc_join = rpc_handle
                                 .join()
-                                .map_err(|_| "Method 16 miss thread panicked".to_string())?
+                                .map_err(|_| "Method 16 miss thread panicked".to_string())?;
+                            rpc_join?;
+                            miss_res
                         });
                         rpc_res?;
                     } else {
@@ -5676,11 +7052,19 @@ impl Qwen4MoeHexagonSession {
         if logits_out.len() < b {
             logits_out.resize_with(b, || vec![0.0f32; vocab]);
         }
+        let mut running_h = self.logits_hash;
         for t in 0..b {
             if logits_out[t].len() != vocab {
                 logits_out[t].resize(vocab, 0.0f32);
             }
             logits_out[t].copy_from_slice(&self.verify_logits_batch[t * vocab..(t + 1) * vocab]);
+            if self.logits_hash_enabled && t < 4 {
+                running_h = logits_hash_fold(running_h, &logits_out[t]);
+                self.verify_hashes_after[t] = running_h;
+            }
+        }
+        if self.logits_hash_enabled {
+            self.verify_hashes_len = b.min(4);
         }
 
         let n_layers = model.cfg.num_hidden_layers.min(Q4_DBG_MAX_LAYERS);
@@ -5817,11 +7201,19 @@ impl Qwen4MoeHexagonSession {
         if logits_out.len() < b {
             logits_out.resize_with(b, || vec![0.0f32; vocab]);
         }
+        let mut running_h = self.logits_hash;
         for t in 0..b {
             if logits_out[t].len() != vocab {
                 logits_out[t].resize(vocab, 0.0f32);
             }
             logits_out[t].copy_from_slice(&self.verify_logits_batch[t * vocab..(t + 1) * vocab]);
+            if self.logits_hash_enabled && t < 4 {
+                running_h = logits_hash_fold(running_h, &logits_out[t]);
+                self.verify_hashes_after[t] = running_h;
+            }
+        }
+        if self.logits_hash_enabled {
+            self.verify_hashes_len = b.min(4);
         }
 
         self.pos += b;
@@ -5880,6 +7272,11 @@ impl Qwen4MoeHexagonSession {
                 self.logits_valid = true;
             }
         }
+        if self.logits_hash_enabled && self.verify_hashes_len == batch_len && keep_tokens <= 4 {
+            self.logits_hash = self.verify_hashes_after[keep_tokens - 1];
+            self.logits_hash_steps += keep_tokens as u64;
+            self.verify_hashes_len = 0;
+        }
         self.last_verify_batch = 0;
 
         if keep_tokens == batch_len {
@@ -5932,6 +7329,47 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    /// Total statically-mapped `rpcmem` bytes currently held by this session + its model.
+    #[inline]
+    pub fn pinned_bytes(&self) -> u64 {
+        let step_link_bytes = if self.step_link_mem.is_some() {
+            size_of::<StepLinkMem>() as u64
+        } else {
+            0
+        };
+        self.model
+            .pinned_trunk_bytes()
+            .saturating_add(self.state_size as u64)
+            .saturating_add(self.snap_size as u64)
+            .saturating_add(self.expert_cache.total_bytes() as u64)
+            .saturating_add(step_link_bytes)
+    }
+
+    /// Between-turn headroom re-check (shrinks reclaimable T2 chunks under pressure; never frees
+    /// T1 slabs per token; logs a warning if live `MemAvailable` remains below
+    /// [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
+    fn recheck_turn_headroom(&self) {
+        let pinned = self.pinned_bytes();
+        let _ = self.expert_cache.check_t2_pressure_now(pinned);
+        if let HeadroomStatus::Low {
+            mem_available,
+            pinned_bytes,
+            margin_bytes,
+            deficit_bytes,
+            ..
+        } = recheck_pinned_headroom(pinned, TURN_HEADROOM_MIN_BYTES)
+        {
+            const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
+            eprintln!(
+                "[aegon:hvx-moe] WARNING: low between-turn memory headroom (MemAvailable={:.2} GiB < {:.2} GiB margin, pinned={:.2} GiB, deficit={:.2} GiB)",
+                mem_available as f64 / GIB_F,
+                margin_bytes as f64 / GIB_F,
+                pinned_bytes as f64 / GIB_F,
+                deficit_bytes as f64 / GIB_F,
+            );
+        }
+    }
+
     /// High-throughput batched expert-grouped MoE prefill (Method 16, up to B=32 tokens/pass;
     /// configurable via `AEGON_HEXAGON_PREFILL_B`, automatically clamped to L2 & cache headroom)
     /// for `.aegon` Q2_G32 models with double-buffered DSP + UFS miss pipelining!
@@ -5944,11 +7382,15 @@ impl Qwen4MoeHexagonSession {
         if self.pos + tokens.len() > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.recheck_turn_headroom();
 
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let hc_hs = cfg.hc_hidden_size();
 
+        for v in &mut self.prefill_last_preds {
+            v.clear();
+        }
         let requested_b: usize = std::env::var("AEGON_HEXAGON_PREFILL_B")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -5959,7 +7401,18 @@ impl Qwen4MoeHexagonSession {
 
         if !can_batch {
             for (i, &tok) in tokens.iter().enumerate() {
-                self.forward_token(tok, i + 1 == tokens.len())?;
+                let is_last = i + 1 == tokens.len();
+                self.recording_prefill_preds = is_last;
+                let r = self.forward_token(tok, is_last);
+                self.recording_prefill_preds = false;
+                r?;
+            }
+            if self.lookahead_enabled {
+                let _ = self.expert_cache.submit_warmup_prefetches(
+                    &model.weights,
+                    &model.expert_names,
+                    &self.prefill_last_preds,
+                );
             }
             return Ok(());
         }
@@ -5974,7 +7427,11 @@ impl Qwen4MoeHexagonSession {
             let rem = tokens.len() - offset;
             if rem < 4 {
                 for i in offset..tokens.len() {
-                    self.forward_token(tokens[i], i + 1 == tokens.len())?;
+                    let is_last = i + 1 == tokens.len();
+                    self.recording_prefill_preds = is_last;
+                    let r = self.forward_token(tokens[i], is_last);
+                    self.recording_prefill_preds = false;
+                    r?;
                 }
                 break;
             }
@@ -6006,6 +7463,10 @@ impl Qwen4MoeHexagonSession {
                 self.h_streams
                     .copy_from_slice(&h_streams_b[last_base..last_base + hc_hs]);
                 self.compute_final_logits(&model)?;
+                if self.logits_hash_enabled {
+                    self.logits_hash = logits_hash_fold(self.logits_hash, &self.logits);
+                    self.logits_hash_steps += 1;
+                }
             }
         }
 
@@ -6029,6 +7490,14 @@ impl Qwen4MoeHexagonSession {
         moe_prof::report("prefill"); // Start decode with clean counters.
         if self.profile {
             self.report_trunk_steps("prefill");
+        }
+        // Prediction-guided warm-up for decode token 1 (lossless: only affects what is cached).
+        if self.lookahead_enabled {
+            let _ = self.expert_cache.submit_warmup_prefetches(
+                &model.weights,
+                &model.expert_names,
+                &self.prefill_last_preds,
+            );
         }
         Ok(())
     }
@@ -6107,6 +7576,7 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
 
         self.pos = st.pos;
         self.last_verify_batch = 0;
+        self.verify_hashes_len = 0;
         if st.logits.is_empty() {
             self.logits.fill(0.0);
             self.logits_valid = false;
@@ -6126,12 +7596,14 @@ impl Drop for Qwen4MoeHexagonSession {
             self.model.rpc.unmap_static(dsp_va, size_of::<StepLinkMem>());
             self.model.rpc.free_rpcmem(ptr);
         }
+        // Snapshot live stats before teardown drain so Drop doesn't distort counters.
+        let st = self.expert_cache.stats();
+        let (les, t1_prot, t2_prot, gate_cfg) = self.expert_cache.les_stats();
         self.expert_cache.drain_prefetches();
         if self.profile && self.prof_tokens > 0 {
             moe_prof::report("decode");
             self.report_trunk_steps("decode");
             eprintln!("[moe-prof] logits hash {:016x}", self.logits_hash);
-            let st = self.expert_cache.stats();
             let tot = st.hits + st.misses;
             let cache_mib = self.expert_cache.total_bytes() / (1024 * 1024);
             eprintln!(
@@ -6149,6 +7621,76 @@ impl Drop for Qwen4MoeHexagonSession {
                 st.prefetch_hits,
                 st.prefetch_hit_rate() * 100.0,
                 st.prefetch_wasted,
+            );
+            if let Some((path_label, dio)) = self.expert_cache.direct_io_stats() {
+                eprintln!(
+                    "[aegon-dio dsp] path={} direct_reads={} bounce_reads={} buffered_reads={} bytes={} ({:.1} MiB)",
+                    path_label,
+                    dio.direct_reads,
+                    dio.bounce_reads,
+                    dio.buffered_reads,
+                    dio.bytes_read,
+                    dio.bytes_read as f64 / (1024.0 * 1024.0),
+                );
+            } else {
+                eprintln!(
+                    "[aegon-dio dsp] path=legacy_mmap direct_reads=0 bounce_reads=0 buffered_reads=0 bytes=0"
+                );
+            }
+            if let Some(t2) = self.expert_cache.ram_tier_stats() {
+                eprintln!(
+                    "[aegon-t2 dsp] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={}",
+                    t2.hits,
+                    t2.misses,
+                    t2.hit_rate() * 100.0,
+                    t2.demotions,
+                    t2.evictions,
+                    t2.bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.peak_bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.chunks_resident,
+                    t2.chunks_freed_pressure,
+                    t2.chunks_freed_trim,
+                );
+            } else {
+                eprintln!("[aegon-t2 dsp] disabled");
+            }
+            let n = self.prof_tokens as f64;
+            eprintln!(
+                "[aegon-les dsp] gate={} min_p={:.3} max={} | pf/tok: sub={:.2} used={:.2} waste={:.2} cancel={:.2} gated={:.2} res_prot={:.2} (tot sub={} used={} waste={} cancel={} [stale={} dem={}]) | prot_slots: t1={}(peak={}) t2={}(peak={}) | pf_wait={:.3}ms/tok ({}x) | demand_reads={:.2}/tok (tot={}) | warmup_sub={}",
+                gate_cfg.enabled as u8,
+                gate_cfg.min_expected_prob,
+                if gate_cfg.max_per_layer == usize::MAX {
+                    "unlim".to_string()
+                } else {
+                    gate_cfg.max_per_layer.to_string()
+                },
+                les.submitted as f64 / n,
+                st.prefetch_hits as f64 / n,
+                st.prefetch_wasted as f64 / n,
+                st.prefetch_cancelled as f64 / n,
+                les.gated_out as f64 / n,
+                les.resident_protected as f64 / n,
+                les.submitted,
+                st.prefetch_hits,
+                st.prefetch_wasted,
+                st.prefetch_cancelled,
+                les.cancelled_stale,
+                les.cancelled_for_demand,
+                t1_prot,
+                les.peak_t1_protected,
+                t2_prot,
+                les.peak_t2_protected,
+                (les.wait_ns as f64 / 1e6) / n,
+                les.wait_events,
+                les.demand_flash_reads as f64 / n,
+                les.demand_flash_reads,
+                les.warmup_submitted,
+            );
+        }
+        if self.logits_hash_enabled && self.logits_hash_steps > 0 {
+            eprintln!(
+                "[aegon-logits-hash] steps={} hash={:016x}",
+                self.logits_hash_steps, self.logits_hash
             );
         }
         if !self.snap_ptr.is_null() {
@@ -6420,6 +7962,13 @@ mod tests {
         });
         assert_eq!(issued, 3);
         assert_eq!(engine.stats().prefetch_issued, 3);
+        // Simulate layer L compute overlapping with the background prefetch worker so the
+        // submitted prefetches actually land before layer L+1 plans (otherwise LES Rule 1
+        // intentionally cancels still-queued prefetches to serve them as demand reads).
+        let pf_slots: Vec<usize> = engine.inflight_slots.iter().map(|&(s, _, _, _, _)| s).collect();
+        for s in pf_slots {
+            assert_eq!(engine.prefetch_pool.wait_slot(s), PrefetchOutcome::Ready);
+        }
 
         // 2. Plan layer 1 demanding [3, 7]: both must either be Hit (with needs_dsp_sync) or PrefetchPending
         let mut decisions = [SlotDecision::Hit(0); 2];
@@ -6706,6 +8255,11 @@ mod tests {
             },
         );
         assert_eq!(issued, 8);
+        // Allow background prefetch workers to start/complete before demand planning (LES Rule 1
+        // cancels still-queued prefetches so demand reads jump ahead).
+        while engine.prefetch_pool.queued_count() > 0 {
+            std::thread::yield_now();
+        }
 
         // Demand 16 experts on layer 2: 8 prefetched + 8 cold misses
         let l2_req: [u32; 16] = [5, 17, 29, 41, 53, 65, 77, 89, 1, 2, 3, 4, 6, 8, 9, 10];
@@ -6762,5 +8316,506 @@ mod tests {
         assert!(2 + Q4_PREFILL_MISS_CHUNK + 3 <= 16);
 
         engine.drain_prefetches();
+    }
+
+    #[test]
+    fn hexagon_cache_engine_direct_io_and_bounce_fallback_byte_identical() {
+        use aegon_core::moe_prefetch::DirectIoMode;
+        use std::alloc::{Layout, alloc, dealloc};
+        use std::io::Write;
+
+        let payload_bytes = 6000usize;
+        let padded_len = 8192usize; // 2 * 4096
+        let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
+        assert_eq!(slot_stride % 4096, 0);
+        assert!(slot_stride >= padded_len);
+        assert!(slot_stride >= payload_bytes + 128);
+
+        let n_slots = 4usize;
+        let n_experts = 4usize;
+
+        // Place temp file under target/ (real fs, not tmpfs) so O_DIRECT works.
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp_dio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp_path = dir.join(format!("hex_dio_{}.bin", std::process::id()));
+
+        let mut file_bytes = vec![0u8; n_experts * padded_len];
+        for e in 0..n_experts {
+            let base = e * padded_len;
+            for i in 0..payload_bytes {
+                file_bytes[base + i] =
+                    (((e + 3).wrapping_mul(97) ^ i.wrapping_mul(19) ^ (i >> 5)) & 0xFF) as u8;
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        // Allocate 4096-aligned fake rpcmem slab
+        let slab_layout = Layout::from_size_align(n_slots * slot_stride, 4096).unwrap();
+        let slab_ptr = unsafe { alloc(slab_layout) };
+        assert!(!slab_ptr.is_null());
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xAA, n_slots * slot_stride) };
+
+        let storage: Vec<ExpertSlotStorage> = (0..n_slots)
+            .map(|i| {
+                let off = i * slot_stride;
+                ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    ptr: unsafe { slab_ptr.add(off) },
+                    dsp_va: 0x3000_0000 + off as u32,
+                }
+            })
+            .collect();
+
+        let en = ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: true,
+            is_aegon_3d: false,
+            exp_fmt: 3,
+            down_fmt: 3,
+            hs: 0,
+            inter: 0,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes: 2000,
+            up_bytes: 2000,
+            down_bytes: 2000,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+
+        // (a) Direct-to-slot path
+        let df_direct = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let mut eng_direct = HexagonCacheEngine::new_with_direct(
+            2,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            2,
+            Some(df_direct.clone()),
+        );
+        assert!(eng_direct.direct_pool().unwrap().is_direct());
+        assert_eq!(eng_direct.direct_pool().unwrap().num_workers(), 1);
+
+        // Prefetch expert 1 via DirectRead
+        let issued = eng_direct.submit_prefetches(&storage, 0, &[1], payload_bytes, |eid| {
+            Some(PrefetchSrc::DirectRead {
+                file: df_direct.clone(),
+                offset: (eid as usize * padded_len) as u64,
+                payload_len: payload_bytes,
+                padded_len,
+            })
+        });
+        assert_eq!(issued, 1);
+        // Allow the background I/O thread to start/complete the prefetch (simulating overlap
+        // during layer L compute; LES Rule 1 cancels still-queued prefetches for demand reads).
+        while eng_direct.prefetch_pool.queued_count() > 0 {
+            std::thread::yield_now();
+        }
+
+        let mut decisions = [SlotDecision::Hit(0); 2];
+        eng_direct
+            .plan_single_with_retry(&storage, 0, &[1, 2], &mut decisions)
+            .unwrap();
+        let slot1 = match decisions[0] {
+            SlotDecision::Hit(s) => s,
+            SlotDecision::PrefetchPending(s) => {
+                assert!(eng_direct.await_pending_slot(&storage, s, payload_bytes));
+                s
+            }
+            other => panic!("expected Hit/PrefetchPending for expert 1, got {other:?}"),
+        };
+        let slot2 = match decisions[1] {
+            SlotDecision::Miss(s) => s,
+            other => panic!("expected Miss for expert 2, got {other:?}"),
+        };
+
+        // Execute demand miss for expert 2 via the single big-core direct I/O thread
+        let miss_jobs = [MissJob {
+            dst_addr: storage[slot2].ptr as usize,
+            src: MissSrc::AegonDirect {
+                file: df_direct.clone(),
+                offset: (2 * padded_len) as u64,
+                payload_len: payload_bytes,
+                padded_len,
+            },
+        }];
+        run_miss_jobs_dio(&miss_jobs, &en, slot_stride, eng_direct.direct_pool()).unwrap();
+
+        let got1 = unsafe { std::slice::from_raw_parts(storage[slot1].ptr, slot_stride) };
+        let got2 = unsafe { std::slice::from_raw_parts(storage[slot2].ptr, slot_stride) };
+        assert_eq!(&got1[..payload_bytes], &file_bytes[padded_len..padded_len + payload_bytes]);
+        assert!(got1[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+        assert_eq!(&got2[..payload_bytes], &file_bytes[2 * padded_len..2 * padded_len + payload_bytes]);
+        assert!(got2[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+        assert_eq!(df_direct.stats().direct_reads, 2);
+        assert_eq!(df_direct.stats().bounce_reads, 0);
+
+        // (b) Forced bounce fallback (simulate EFAULT = 14 as if rpcmem refused get_user_pages)
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xBB, n_slots * slot_stride) };
+        let df_bounce = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        df_bounce.set_simulate_direct_errno(14);
+        let mut eng_bounce = HexagonCacheEngine::new_with_direct(
+            2,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            2,
+            Some(df_bounce.clone()),
+        );
+        let miss_b = [MissJob {
+            dst_addr: storage[0].ptr as usize,
+            src: MissSrc::AegonDirect {
+                file: df_bounce.clone(),
+                offset: (2 * padded_len) as u64,
+                payload_len: payload_bytes,
+                padded_len,
+            },
+        }];
+        run_miss_jobs_dio(&miss_b, &en, slot_stride, eng_bounce.direct_pool()).unwrap();
+        assert!(df_bounce.is_using_bounce());
+        assert_eq!(df_bounce.stats().bounce_reads, 1);
+        let got_b = unsafe { std::slice::from_raw_parts(storage[0].ptr, slot_stride) };
+        assert_eq!(&got_b[..payload_bytes], &file_bytes[2 * padded_len..2 * padded_len + payload_bytes]);
+        assert!(got_b[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+
+        eng_direct.drain_prefetches();
+        eng_bounce.drain_prefetches();
+        drop(eng_direct);
+        drop(eng_bounce);
+        unsafe { dealloc(slab_ptr, slab_layout) };
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn hexagon_cache_engine_t2_demote_promote_and_trim_byte_identical() {
+        use aegon_core::moe_prefetch::DirectIoMode;
+        use aegon_core::moe_ram_tier::RamTierConfig;
+        use std::alloc::{Layout, alloc, dealloc};
+        use std::io::Write;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp_hvx_dio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp_path = dir.join(format!("hvx_t2_test_{}.bin", std::process::id()));
+
+        let padded_len = 8192usize;
+        let payload_bytes = 6000usize;
+        let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
+        let n_experts = 6usize;
+        let n_slots = 2usize; // tiny T1 so every miss forces an eviction into T2!
+
+        let mut file_bytes = vec![0u8; n_experts * padded_len];
+        for e in 0..n_experts {
+            for i in 0..payload_bytes {
+                file_bytes[e * padded_len + i] =
+                    (((e + 5).wrapping_mul(89) ^ i.wrapping_mul(17) ^ (i >> 4)) & 0xFF) as u8;
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.flush().unwrap();
+        }
+
+        let slab_layout = Layout::from_size_align(n_slots * slot_stride, 4096).unwrap();
+        let slab_ptr = unsafe { alloc(slab_layout) };
+        assert!(!slab_ptr.is_null());
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xCC, n_slots * slot_stride) };
+        let storage: Vec<ExpertSlotStorage> = (0..n_slots)
+            .map(|i| {
+                let off = i * slot_stride;
+                ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    ptr: unsafe { slab_ptr.add(off) },
+                    dsp_va: 0x3100_0000 + off as u32,
+                }
+            })
+            .collect();
+
+        let en = ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: true,
+            is_aegon_3d: false,
+            exp_fmt: 3,
+            down_fmt: 3,
+            hs: 0,
+            inter: 0,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes: 2000,
+            up_bytes: 2000,
+            down_bytes: 2000,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+
+        let df = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let mut t2_cfg = RamTierConfig::new(2, n_experts, padded_len, (8 * padded_len) as u64);
+        t2_cfg.chunk_bytes = 4 * padded_len;
+        t2_cfg.reserve_bytes = 0;
+        t2_cfg.register_global = false;
+        let t2 = MoeRamTier::new(t2_cfg);
+
+        let mut eng = HexagonCacheEngine::new_with_tiers(
+            2,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            1,
+            Some(df.clone()),
+            Some(Arc::clone(&t2)),
+            vec![payload_bytes; 2],
+        );
+
+        let load_pair = |eng: &mut HexagonCacheEngine, pair: [u32; 2]| {
+            let mut decs = [SlotDecision::Hit(0); 2];
+            eng.plan_single_with_retry(&storage, 0, &pair, &mut decs).unwrap();
+            let mut filled = [false; 2];
+            let misses: Vec<_> = decs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| match *d {
+                    SlotDecision::Miss(slot) => Some((i, slot, pair[i])),
+                    _ => None,
+                })
+                .collect();
+            if !misses.is_empty() {
+                let evs = eng.cache.last_evictions();
+                eng.resolve_misses_against_t2(&storage, 0, payload_bytes, &misses, evs, &mut filled);
+            }
+            let mut jobs = Vec::new();
+            for (i, d) in decs.iter().enumerate() {
+                if let SlotDecision::Miss(slot) = *d
+                    && !filled[i]
+                {
+                    jobs.push(MissJob {
+                        dst_addr: storage[slot].ptr as usize,
+                        src: MissSrc::AegonDirect {
+                            file: df.clone(),
+                            offset: (pair[i] as usize * padded_len) as u64,
+                            payload_len: payload_bytes,
+                            padded_len,
+                        },
+                    });
+                }
+            }
+            run_miss_jobs_dio(&jobs, &en, slot_stride, eng.direct_pool()).unwrap();
+            for (i, d) in decs.iter().enumerate() {
+                let slot = d.slot();
+                let got = unsafe { std::slice::from_raw_parts(storage[slot].ptr, slot_stride) };
+                let eid = pair[i] as usize;
+                assert_eq!(&got[..payload_bytes], &file_bytes[eid * padded_len..eid * padded_len + payload_bytes]);
+                assert!(got[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+            }
+            // No duplicates between T1 and T2!
+            for s in 0..n_slots {
+                if let Some(k) = eng.cache.slot_key(s) {
+                    assert!(!t2.contains(k), "duplicate key {k:?} in T1 and T2");
+                }
+            }
+        };
+
+        // Step 1: cold load [0, 1] from flash (2 direct reads)
+        load_pair(&mut eng, [0, 1]);
+        assert_eq!(df.stats().direct_reads, 2);
+        assert_eq!(t2.stats().demotions, 0);
+
+        // Step 2: load [2, 3] -> evicts [0, 1] into T2, reads [2, 3] from flash (total 4 direct reads)
+        load_pair(&mut eng, [2, 3]);
+        assert_eq!(df.stats().direct_reads, 4);
+        assert!(t2.contains(ExpertKey::new(0, 0)));
+        assert!(t2.contains(ExpertKey::new(0, 1)));
+
+        // Step 3: reload [0, 1] -> MUST hit T2 (0 additional direct reads!) and demote [2, 3] to T2!
+        load_pair(&mut eng, [0, 1]);
+        assert_eq!(df.stats().direct_reads, 4, "T2 hit must skip flash completely");
+        assert_eq!(t2.stats().hits, 2);
+        assert!(t2.contains(ExpertKey::new(0, 2)));
+        assert!(t2.contains(ExpertKey::new(0, 3)));
+        assert!(!t2.contains(ExpertKey::new(0, 0)));
+        assert!(!t2.contains(ExpertKey::new(0, 1)));
+
+        // Trim frees all T2 chunks
+        assert!(t2.trim_all() > 0);
+        assert_eq!(t2.chunks_resident(), 0);
+
+        eng.drain_prefetches();
+        drop(eng);
+        unsafe { dealloc(slab_ptr, slab_layout) };
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn hexagon_cache_engine_les_hygiene_protect_gate_and_warmup() {
+        use aegon_core::moe_prefetch::{DirectIoMode, PrefetchGate, PrefetchGateConfig};
+        use aegon_core::moe_ram_tier::RamTierConfig;
+        use std::alloc::{Layout, alloc, dealloc};
+        use std::io::Write;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp_hvx_dio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp_path = dir.join(format!("hvx_les_test_{}.bin", std::process::id()));
+
+        let padded_len = 8192usize;
+        let payload_bytes = 6000usize;
+        let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
+        let n_layers = 4usize;
+        let n_experts = 16usize;
+        let n_slots = 12usize;
+
+        let mut file_bytes = vec![0u8; n_layers * n_experts * padded_len];
+        for l in 0..n_layers {
+            for e in 0..n_experts {
+                let base = (l * n_experts + e) * padded_len;
+                for i in 0..payload_bytes {
+                    file_bytes[base + i] =
+                        (((l + 1) * 31 + (e + 3) * 71) ^ (i * 13)) as u8;
+                }
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.flush().unwrap();
+        }
+
+        let slab_layout = Layout::from_size_align(n_slots * slot_stride, 4096).unwrap();
+        let slab_ptr = unsafe { alloc(slab_layout) };
+        assert!(!slab_ptr.is_null());
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xCC, n_slots * slot_stride) };
+        let storage: Vec<ExpertSlotStorage> = (0..n_slots)
+            .map(|i| {
+                let off = i * slot_stride;
+                ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    ptr: unsafe { slab_ptr.add(off) },
+                    dsp_va: 0x3200_0000 + off as u32,
+                }
+            })
+            .collect();
+
+        let df = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let mut t2_cfg = RamTierConfig::new(n_layers, n_experts, padded_len, (16 * padded_len) as u64);
+        t2_cfg.chunk_bytes = 8 * padded_len;
+        t2_cfg.reserve_bytes = 0;
+        t2_cfg.register_global = false;
+        let t2 = MoeRamTier::new(t2_cfg);
+
+        let mut eng = HexagonCacheEngine::new_with_tiers(
+            n_layers,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            1,
+            Some(df.clone()),
+            Some(Arc::clone(&t2)),
+            vec![payload_bytes; n_layers],
+        );
+        eng.gate = PrefetchGate::new(PrefetchGateConfig {
+            enabled: true,
+            min_expected_prob: 0.10,
+            max_per_layer: 2,
+            warmup_max_total: 4,
+            warmup_max_per_layer: 2,
+        });
+        eng.gate.record_window_us(5000.0);
+
+        // Seed expert (1, 5) into T2 (not T1) so we verify T2 hits are protected with 0 flash I/O.
+        let base_1_5 = (n_experts + 5) * padded_len;
+        assert!(t2.demote(
+            ExpertKey::new(1, 5),
+            &file_bytes[base_1_5..base_1_5 + payload_bytes],
+            4,
+        ));
+
+        // Submit gated prefetches for layer 1:
+        // - eid 5 (p=0.35): in T2 -> protected in T2, 0 flash reads!
+        // - eid 1 (p=0.30): flash submitted (#1)
+        // - eid 2 (p=0.20): flash submitted (#2, hits max_per_layer=2)
+        // - eid 3 (p=0.15): gated out by max_per_layer=2
+        // - eid 4 (p=0.02): gated out by min_expected_prob=0.10
+        let issued = eng.submit_prefetches_gated(
+            &storage,
+            1,
+            &[(5, 0.35), (1, 0.30), (2, 0.20), (3, 0.15), (4, 0.02)],
+            payload_bytes,
+            ExpertStripeSpec::default(),
+            true,
+            |eid| {
+                Some(PrefetchSrc::DirectRead {
+                    file: df.clone(),
+                    offset: ((n_experts + eid as usize) * padded_len) as u64,
+                    payload_len: payload_bytes,
+                    padded_len,
+                })
+            },
+        );
+        assert_eq!(issued, 2);
+        assert_eq!(eng.les_stats.resident_protected, 1);
+        assert!(t2.is_pred_protected(ExpertKey::new(1, 5)));
+        assert_eq!(eng.les_stats.gated_out, 2);
+
+        // Wait for the 2 flash prefetches to finish (not drain_all, which cancels queued jobs),
+        // then reap them into Ready and verify both are resident and protected.
+        let pf_slots: Vec<usize> = eng.inflight_slots.iter().map(|&(s, _, _, _, _)| s).collect();
+        for s in pf_slots {
+            assert_eq!(eng.prefetch_pool.wait_slot(s), PrefetchOutcome::Ready);
+        }
+        eng.reap_completed_prefetches(&storage);
+        assert!(eng.cache.peek(1, 1).is_some());
+        assert!(eng.cache.peek(1, 2).is_some());
+
+        // Plan layer 1 picking [1, 7] -> consumes (1, 1) and retires layer 1's remaining protections!
+        let mut decs = [SlotDecision::Hit(0); 2];
+        eng.plan_single_with_retry(&storage, 1, &[1, 7], &mut decs)
+            .unwrap();
+        assert!(matches!(decs[0], SlotDecision::Hit(_)));
+        assert!(!t2.is_pred_protected(ExpertKey::new(1, 5)));
+        assert_eq!(eng.cache.pred_protected_count(), 0);
+
+        // Run post-prefill warm-up across layers 0..3.
+        let warmup_preds = vec![
+            vec![(0, 0.40), (1, 0.25), (2, 0.01)], // layer 0: 0 & 1 pass (2)
+            vec![(1, 0.50), (3, 0.30), (4, 0.20)], // layer 1: 1 already in T1 (protected), 3 & 4 pass (2 -> total 4)
+            vec![(9, 0.45)],                        // layer 2: capped by warmup_max_total=4
+        ];
+        let warm_sub = eng.submit_warmup_prefetches(&storage, &warmup_preds, |l, eid| {
+            Some((
+                payload_bytes,
+                PrefetchSrc::DirectRead {
+                    file: df.clone(),
+                    offset: ((l * n_experts + eid as usize) * padded_len) as u64,
+                    payload_len: payload_bytes,
+                    padded_len,
+                },
+            ))
+        });
+        assert_eq!(warm_sub, 4);
+        assert_eq!(eng.les_stats.warmup_submitted, 4);
+        assert!(eng.cache.pred_protected_count() > 0);
+
+        eng.drain_prefetches();
+        drop(eng);
+        unsafe { dealloc(slab_ptr, slab_layout) };
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

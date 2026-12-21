@@ -154,6 +154,23 @@ aegon_status_t aegon_pack_file_with_vision(const char *input_gguf_path, const ch
                                            const char *output_aegon_path, aegon_pack_profile_t profile,
                                            aegon_pack_progress_cb cb, void *user_data);
 
+/* --- Memory pressure / reclaimable T2 RAM tier trim --- */
+
+/* Trim level semantics match Android ComponentCallbacks2 TRIM_MEMORY_* constants:
+ *   - AEGON_TRIM_LEVEL_MODERATE   (10): re-check MemAvailable and shrink T2 if below reserve.
+ *   - AEGON_TRIM_LEVEL_UI_HIDDEN  (20): UI hidden; re-check MemAvailable and shrink T2 if needed.
+ *   - AEGON_TRIM_LEVEL_BACKGROUND (40) or higher (e.g. TRIM_MEMORY_COMPLETE = 80, onLowMemory()):
+ *     immediately release ALL reclaimable T2 RAM chunks across all active sessions via
+ *     MADV_DONTNEED + munmap.
+ * Thread-safe: safe to call from Android's UI thread while inference runs on a worker thread.
+ * Returns total bytes released across active sessions (0 if no T2 chunks were resident). */
+#define AEGON_TRIM_LEVEL_MODERATE    10
+#define AEGON_TRIM_LEVEL_UI_HIDDEN   20
+#define AEGON_TRIM_LEVEL_BACKGROUND  40
+#define AEGON_TRIM_LEVEL_COMPLETE    80
+
+uint64_t aegon_trim_memory(int32_t level);
+
 #ifdef __cplusplus
 }
 #endif
