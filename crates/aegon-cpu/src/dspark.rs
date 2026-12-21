@@ -124,6 +124,37 @@ fn dot_bf16_bytes_f32(bf16_raw: &[u8], x: &[f32]) -> f32 {
 }
 
 #[inline]
+fn dot_f32_bytes_f32(f32_raw: &[u8], x: &[f32]) -> f32 {
+    let mut acc0 = 0.0f32;
+    let mut acc1 = 0.0f32;
+    let mut acc2 = 0.0f32;
+    let mut acc3 = 0.0f32;
+    let n = x.len();
+    let n4 = n & !3;
+    let mut i = 0usize;
+    while i < n4 {
+        let b = &f32_raw[i * 4..(i + 4) * 4];
+        let w0 = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let w1 = f32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+        let w2 = f32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+        let w3 = f32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+        acc0 += w0 * x[i];
+        acc1 += w1 * x[i + 1];
+        acc2 += w2 * x[i + 2];
+        acc3 += w3 * x[i + 3];
+        i += 4;
+    }
+    let mut acc = (acc0 + acc1) + (acc2 + acc3);
+    while i < n {
+        let b = &f32_raw[i * 4..(i + 1) * 4];
+        let w = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        acc += w * x[i];
+        i += 1;
+    }
+    acc
+}
+
+#[inline]
 fn apply_half_split_rope(vec: &mut [f32], cos: &[f32], sin: &[f32]) {
     let half = vec.len() / 2;
     for i in 0..half {
@@ -645,6 +676,68 @@ impl DSparkTargetHead {
         })
     }
 
+    fn validate_dims(&self, vocab_size: usize, hidden_size: usize) -> Result<(), String> {
+        match self {
+            Self::WeightSource { ws, lm_head_name } => {
+                let view = ws.matrix(lm_head_name)?;
+                let (rows, cols) = match view {
+                    TensorView::AegonQ4Soa { rows, cols, .. }
+                    | TensorView::AegonQ4RowPacked { rows, cols, .. }
+                    | TensorView::AegonQ3Soa { rows, cols, .. }
+                    | TensorView::AegonQ2G32Soa { rows, cols, .. }
+                    | TensorView::AegonQ2G64Soa { rows, cols, .. }
+                    | TensorView::Gguf { rows, cols, .. } => (rows, cols),
+                };
+                if rows != vocab_size || cols != hidden_size {
+                    return Err(format!(
+                        "DSpark target lm_head '{lm_head_name}' shape ({rows}, {cols}) != drafter ({vocab_size}, {hidden_size})"
+                    ));
+                }
+                Ok(())
+            }
+            Self::HfSafetensors {
+                embed_file,
+                lm_head_file,
+                lm_head_name,
+                vocab_size: tv,
+                hidden_size: th,
+                ..
+            } => {
+                if *tv != vocab_size || *th != hidden_size {
+                    return Err(format!(
+                        "DSpark HF target dims ({tv}, {th}) != drafter ({vocab_size}, {hidden_size})"
+                    ));
+                }
+                let st = lm_head_file.as_ref().unwrap_or(embed_file);
+                let _ = st.tensor_bytes_checked(lm_head_name, &[vocab_size, hidden_size])?;
+                Ok(())
+            }
+            Self::InMemoryF32 {
+                vocab_size: tv,
+                hidden_size: th,
+                embed,
+                lm_head,
+            } => {
+                if *tv != vocab_size || *th != hidden_size {
+                    return Err(format!(
+                        "DSpark InMemoryF32 target dims ({tv}, {th}) != drafter ({vocab_size}, {hidden_size})"
+                    ));
+                }
+                let expected = vocab_size
+                    .checked_mul(hidden_size)
+                    .ok_or_else(|| "DSpark target lm_head size overflow".to_string())?;
+                if embed.len() != expected || lm_head.len() != expected {
+                    return Err(format!(
+                        "DSpark InMemoryF32 table len mismatch: embed={}, lm_head={}, expected={expected}",
+                        embed.len(),
+                        lm_head.len()
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
     fn lookup_embed(&self, token_id: u32, dst: &mut [f32]) -> Result<(), String> {
         match self {
             Self::WeightSource { ws, .. } => {
@@ -757,24 +850,69 @@ impl DSparkTargetHead {
                         Ok(())
                     }
                     aegon_core::mtp_weights::SafetensorDtype::F32 => {
-                        let f32_slice = unsafe {
-                            std::slice::from_raw_parts(
-                                raw.as_ptr() as *const f32,
-                                *vocab_size * *hidden_size,
-                            )
-                        };
-                        let ctx = F32GemmCtx {
-                            w_ptr: f32_slice.as_ptr(),
-                            x_ptr: h_f32.as_ptr(),
-                            out_ptr: out.as_mut_ptr(),
-                            rows: *vocab_size,
-                            cols: *hidden_size,
-                            batch,
-                        };
-                        if pool.num_threads() > 1 {
-                            pool.dispatch(&ctx, f32_gemm_worker);
+                        if cfg!(target_endian = "little")
+                            && raw.as_ptr().align_offset(std::mem::align_of::<f32>()) == 0
+                        {
+                            let ctx = F32GemmCtx {
+                                w_ptr: raw.as_ptr() as *const f32,
+                                x_ptr: h_f32.as_ptr(),
+                                out_ptr: out.as_mut_ptr(),
+                                rows: *vocab_size,
+                                cols: *hidden_size,
+                                batch,
+                            };
+                            if pool.num_threads() > 1 {
+                                pool.dispatch(&ctx, f32_gemm_worker);
+                            } else {
+                                f32_gemm_worker(0, 1, (&ctx as *const F32GemmCtx) as usize);
+                            }
                         } else {
-                            f32_gemm_worker(0, 1, (&ctx as *const F32GemmCtx) as usize);
+                            struct F32BytesHeadCtx {
+                                raw_ptr: *const u8,
+                                x_ptr: *const f32,
+                                out_ptr: *mut f32,
+                                rows: usize,
+                                cols: usize,
+                                batch: usize,
+                            }
+                            fn worker(tid: usize, n_thr: usize, ctx_ptr: usize) {
+                                let c = unsafe { &*(ctx_ptr as *const F32BytesHeadCtx) };
+                                let chunk = (c.rows + n_thr - 1) / n_thr;
+                                let r0 = tid * chunk;
+                                let r1 = (r0 + chunk).min(c.rows);
+                                let stride = c.cols * 4;
+                                for r in r0..r1 {
+                                    let row_b = unsafe {
+                                        std::slice::from_raw_parts(
+                                            c.raw_ptr.add(r * stride),
+                                            stride,
+                                        )
+                                    };
+                                    for t in 0..c.batch {
+                                        let xt = unsafe {
+                                            std::slice::from_raw_parts(
+                                                c.x_ptr.add(t * c.cols),
+                                                c.cols,
+                                            )
+                                        };
+                                        let acc = dot_f32_bytes_f32(row_b, xt);
+                                        unsafe { *c.out_ptr.add(t * c.rows + r) = acc };
+                                    }
+                                }
+                            }
+                            let ctx = F32BytesHeadCtx {
+                                raw_ptr: raw.as_ptr(),
+                                x_ptr: h_f32.as_ptr(),
+                                out_ptr: out.as_mut_ptr(),
+                                rows: *vocab_size,
+                                cols: *hidden_size,
+                                batch,
+                            };
+                            if pool.num_threads() > 1 {
+                                pool.dispatch(&ctx, worker);
+                            } else {
+                                worker(0, 1, (&ctx as *const F32BytesHeadCtx) as usize);
+                            }
                         }
                         Ok(())
                     }
@@ -915,6 +1053,7 @@ impl DSparkCpuDrafter {
         num_threads: usize,
     ) -> Result<Self, String> {
         let cfg = loader.cfg().clone();
+        target_head.validate_dims(cfg.vocab_size, cfg.hidden_size)?;
         let cost = loader.cost();
         let n_thr = num_threads.max(1);
         let pool = CpuPool::new(n_thr);
@@ -1895,5 +2034,183 @@ mod tests {
                 assert!(cos > min_cos, "neox={neox} fmt={fmt:?} cos={cos:.6}");
             }
         }
+    }
+
+    #[test]
+    fn hf_f32_lm_head_handles_unaligned_safetensors_bytes() {
+        let vocab = 12usize;
+        let hs = 16usize;
+        let batch = 3usize;
+        let weights: Vec<f32> = (0..vocab * hs)
+            .map(|i| ((i as f32) * 0.37 - 1.2).sin())
+            .collect();
+        let x: Vec<f32> = (0..batch * hs)
+            .map(|i| ((i as f32) * 0.23 + 0.4).cos())
+            .collect();
+
+        // Craft a safetensors buffer whose JSON header length is not a multiple of 4 so the
+        // F32 tensor data begins on an unaligned address (addr % 4 != 0).
+        let raw_w: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut header_json = format!(
+            r#"{{"lm_head.weight":{{"dtype":"F32","shape":[{vocab},{hs}],"data_offsets":[0,{}]}}}}"#,
+            raw_w.len()
+        );
+        // Ensure (8 + header_json.len()) % 4 != 0 by padding spaces inside JSON if needed.
+        while (8 + header_json.len()) % 4 == 0 {
+            header_json.push(' ');
+        }
+        let mut buf = Vec::with_capacity(8 + header_json.len() + raw_w.len());
+        buf.extend_from_slice(&(header_json.len() as u64).to_le_bytes());
+        buf.extend_from_slice(header_json.as_bytes());
+        buf.extend_from_slice(&raw_w);
+
+        let st = SafetensorsFile::from_bytes(buf).unwrap();
+        let (_, raw_slice) = st.tensor_bytes_checked("lm_head.weight", &[vocab, hs]).unwrap();
+        assert_ne!(
+            raw_slice.as_ptr().align_offset(std::mem::align_of::<f32>()),
+            0,
+            "test fixture must be unaligned mod 4"
+        );
+
+        let head = DSparkTargetHead::HfSafetensors {
+            embed_file: st,
+            embed_name: "lm_head.weight".into(),
+            lm_head_file: None,
+            lm_head_name: "lm_head.weight".into(),
+            vocab_size: vocab,
+            hidden_size: hs,
+        };
+
+        let mut expected = vec![0.0f32; batch * vocab];
+        for t in 0..batch {
+            for r in 0..vocab {
+                let mut acc = 0.0f32;
+                for c in 0..hs {
+                    acc += weights[r * hs + c] * x[t * hs + c];
+                }
+                expected[t * vocab + r] = acc;
+            }
+        }
+
+        for n_thr in [1usize, 2] {
+            let pool = CpuPool::new(n_thr);
+            let mut out = vec![0.0f32; batch * vocab];
+            head.lm_head_gemm(&pool, batch, &x, &[], &[], &[], &mut out)
+                .unwrap();
+            for (got, want) in out.iter().zip(expected.iter()) {
+                assert!(
+                    (got - want).abs() < 1e-5,
+                    "unaligned HF F32 mismatch (n_thr={n_thr}): got {got} != want {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dspark_from_loader_rejects_mismatched_target_lm_head_shape() {
+        let (loader, embed, lm_head) = make_tiny_dspark(true);
+        let cfg = loader.cfg().clone();
+
+        // 1. InMemoryF32 with wrong vocab_size or wrong hidden_size
+        let res_bad_vocab = DSparkCpuDrafter::from_loader(
+            &loader,
+            DSparkTargetHead::InMemoryF32 {
+                vocab_size: cfg.vocab_size + 4,
+                hidden_size: cfg.hidden_size,
+                embed: vec![0.0; (cfg.vocab_size + 4) * cfg.hidden_size],
+                lm_head: vec![0.0; (cfg.vocab_size + 4) * cfg.hidden_size],
+            },
+            DSparkQuantFormat::F32,
+            32,
+            1,
+        );
+        assert!(res_bad_vocab.is_err());
+
+        let res_bad_hs = DSparkCpuDrafter::from_loader(
+            &loader,
+            DSparkTargetHead::InMemoryF32 {
+                vocab_size: cfg.vocab_size,
+                hidden_size: cfg.hidden_size + 8,
+                embed: vec![0.0; cfg.vocab_size * (cfg.hidden_size + 8)],
+                lm_head: vec![0.0; cfg.vocab_size * (cfg.hidden_size + 8)],
+            },
+            DSparkQuantFormat::F32,
+            32,
+            1,
+        );
+        assert!(res_bad_hs.is_err());
+
+        // 2. WeightSource (.aegon) with padded vocab_size > drafter vocab_size
+        let bad_vocab = cfg.vocab_size + 8;
+        let p = std::env::temp_dir().join(format!(
+            "aegon_test_dspark_bad_head_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = aegon_core::format::AegonWriter::create(
+                &p,
+                aegon_core::format::ArchId::GqaDense,
+                b"{}",
+                b"",
+            )
+            .unwrap();
+            let raw = vec![0u8; bad_vocab * cfg.hidden_size * 4];
+            wr.add_tensor(
+                "token_embd.weight",
+                aegon_core::format::DType::F32,
+                &[bad_vocab as u64, cfg.hidden_size as u64],
+                &raw,
+            )
+            .unwrap();
+            wr.finish().unwrap();
+        }
+        let ws = WeightSource::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        let res_ws = DSparkCpuDrafter::from_loader(
+            &loader,
+            DSparkTargetHead::from_weight_source(ws),
+            DSparkQuantFormat::F32,
+            32,
+            1,
+        );
+        assert!(res_ws.is_err());
+
+        // 3. HfSafetensors with mismatched shape
+        let raw_bad_st = build_synthetic_safetensors(&[(
+            "model.embed_tokens.weight",
+            &[cfg.vocab_size + 2, cfg.hidden_size],
+            &vec![0.0f32; (cfg.vocab_size + 2) * cfg.hidden_size],
+        )]);
+        let st = SafetensorsFile::from_bytes(raw_bad_st).unwrap();
+        let res_hf = DSparkCpuDrafter::from_loader(
+            &loader,
+            DSparkTargetHead::HfSafetensors {
+                embed_file: st,
+                embed_name: "model.embed_tokens.weight".into(),
+                lm_head_file: None,
+                lm_head_name: "model.embed_tokens.weight".into(),
+                vocab_size: cfg.vocab_size + 2,
+                hidden_size: cfg.hidden_size,
+            },
+            DSparkQuantFormat::F32,
+            32,
+            1,
+        );
+        assert!(res_hf.is_err());
+
+        // Sanity: valid shape succeeds
+        let _ok = DSparkCpuDrafter::from_loader(
+            &loader,
+            DSparkTargetHead::InMemoryF32 {
+                vocab_size: cfg.vocab_size,
+                hidden_size: cfg.hidden_size,
+                embed,
+                lm_head,
+            },
+            DSparkQuantFormat::F32,
+            32,
+            1,
+        )
+        .unwrap();
     }
 }

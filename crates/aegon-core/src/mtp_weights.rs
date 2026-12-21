@@ -430,6 +430,14 @@ impl SafetensorsFile {
         }
         let (info, raw) = self.tensor_bytes_checked(name, &[rows, cols])?;
         let dtype = info.dtype;
+        if !matches!(
+            dtype,
+            SafetensorDtype::F32 | SafetensorDtype::BF16 | SafetensorDtype::F16
+        ) {
+            return Err(format!(
+                "Q4_G32 tensor '{name}': unsupported float dtype {dtype:?}"
+            ));
+        }
         let raw_row_bytes = cols * dtype.elem_bytes();
         let scales_off = q4_g32_scales_offset(rows, cols);
         let total = q4_g32_total_bytes(rows, cols);
@@ -476,20 +484,28 @@ impl SafetensorsFile {
             let chunk_rows = (rows + n_thr - 1) / n_thr;
             let qs_chunks = qs_all[..rows * q_stride].chunks_mut(chunk_rows * q_stride);
             let sc_chunks = sc_all.chunks_mut(chunk_rows * s_stride);
+            let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             std::thread::scope(|s| {
                 for (t, (qs_c, sc_c)) in qs_chunks.zip(sc_chunks).enumerate() {
                     let r0 = t * chunk_rows;
                     let r_count = qs_c.len() / q_stride;
+                    let first_err_ref = &first_err;
                     s.spawn(move || {
                         let mut row_f32 = vec![0.0f32; cols];
                         let mut sc_tmp = vec![0u16; n_groups];
                         for lr in 0..r_count {
                             let r = r0 + lr;
-                            let _ = decode_raw_f32_row(
+                            if let Err(e) = decode_raw_f32_row(
                                 dtype,
                                 &raw[r * raw_row_bytes..(r + 1) * raw_row_bytes],
                                 &mut row_f32,
-                            );
+                            ) {
+                                let mut guard = first_err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
                             let qs_row = &mut qs_c[lr * q_stride..(lr + 1) * q_stride];
                             if mse {
                                 quantize_row_q4_g32_mse(&row_f32, qs_row, &mut sc_tmp);
@@ -513,6 +529,9 @@ impl SafetensorsFile {
                     });
                 }
             });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
         }
         if let Some(base) = mmap_base {
             advise_dontneed_slice(base, raw);
@@ -535,6 +554,14 @@ impl SafetensorsFile {
         }
         let (info, raw) = self.tensor_bytes_checked(name, &[rows, cols])?;
         let dtype = info.dtype;
+        if !matches!(
+            dtype,
+            SafetensorDtype::F32 | SafetensorDtype::BF16 | SafetensorDtype::F16
+        ) {
+            return Err(format!(
+                "Q8_G32 tensor '{name}': unsupported float dtype {dtype:?}"
+            ));
+        }
         let raw_row_bytes = cols * dtype.elem_bytes();
         let scales_off = q8_g32_scales_offset(rows, cols);
         let total = q8_g32_total_bytes(rows, cols);
@@ -572,19 +599,27 @@ impl SafetensorsFile {
             let chunk_rows = (rows + n_thr - 1) / n_thr;
             let qs_chunks = qs_all[..rows * q_stride].chunks_mut(chunk_rows * q_stride);
             let sc_chunks = sc_all.chunks_mut(chunk_rows * s_stride);
+            let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
             std::thread::scope(|s| {
                 for (t, (qs_c, sc_c)) in qs_chunks.zip(sc_chunks).enumerate() {
                     let r0 = t * chunk_rows;
                     let r_count = qs_c.len() / q_stride;
+                    let first_err_ref = &first_err;
                     s.spawn(move || {
                         let mut row_f32 = vec![0.0f32; cols];
                         for lr in 0..r_count {
                             let r = r0 + lr;
-                            let _ = decode_raw_f32_row(
+                            if let Err(e) = decode_raw_f32_row(
                                 dtype,
                                 &raw[r * raw_row_bytes..(r + 1) * raw_row_bytes],
                                 &mut row_f32,
-                            );
+                            ) {
+                                let mut guard = first_err_ref.lock().unwrap();
+                                if guard.is_none() {
+                                    *guard = Some(e);
+                                }
+                                return;
+                            }
                             quantize_row_q8_g32(
                                 &row_f32,
                                 &mut qs_c[lr * q_stride..(lr + 1) * q_stride],
@@ -601,6 +636,9 @@ impl SafetensorsFile {
                     });
                 }
             });
+            if let Some(e) = first_err.into_inner().unwrap() {
+                return Err(e);
+            }
         }
         if let Some(base) = mmap_base {
             advise_dontneed_slice(base, raw);
@@ -833,5 +871,22 @@ mod tests {
         assert_eq!(q4.len(), q4_g32_total_bytes(4, 64));
         let q8 = st.quantize_tensor_q8_g32("m_bf16", 4, 64, 2).unwrap();
         assert_eq!(q8.len(), q8_g32_total_bytes(4, 64));
+    }
+
+    #[test]
+    fn mt_quantize_rejects_non_float_dtype() {
+        let rows = 256usize;
+        let cols = 32usize;
+        let raw_i32 = vec![0u8; rows * cols * 4];
+        let raw_u8 = vec![0u8; rows * cols];
+        let buf = encode_safetensors(&[
+            ("bad_i32", SafetensorDtype::I32, &[rows, cols], &raw_i32),
+            ("bad_u8", SafetensorDtype::U8, &[rows, cols], &raw_u8),
+        ]);
+        let st = SafetensorsFile::from_bytes(buf).unwrap();
+        assert!(st.quantize_tensor_q4_g32("bad_i32", rows, cols, false, 2).is_err());
+        assert!(st.quantize_tensor_q4_g32("bad_u8", rows, cols, true, 2).is_err());
+        assert!(st.quantize_tensor_q8_g32("bad_i32", rows, cols, 2).is_err());
+        assert!(st.quantize_tensor_q8_g32("bad_u8", rows, cols, 2).is_err());
     }
 }

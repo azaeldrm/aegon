@@ -770,6 +770,22 @@ impl Qwen35HeadSource {
         }
     }
 
+    fn prefix_logits_len(&self, eff_shortlist: usize) -> Result<usize, String> {
+        match self {
+            Self::TargetWeights {
+                weights,
+                lm_head_name,
+            } => match weights.matrix(lm_head_name)? {
+                TensorView::AegonQ4Soa { rows, .. }
+                | TensorView::AegonQ3Soa { rows, .. }
+                | TensorView::AegonQ2G32Soa { rows, .. }
+                | TensorView::AegonQ2G64Soa { rows, .. } => Ok(rows.max(eff_shortlist)),
+                _ => Ok(eff_shortlist),
+            },
+            Self::Standalone { .. } => Ok(eff_shortlist),
+        }
+    }
+
     fn eval_head_shortlist(
         &self,
         pool: &CpuPool,
@@ -1149,6 +1165,7 @@ impl FastQwen35MtpDrafter {
         let kv_dim = cfg.num_key_value_heads * hd;
         let n_thr = num_threads.max(1);
         let eff_shortlist = shortlist_n.min(cfg.vocab_size).max(1);
+        let prefix_logits_len = head_src.prefix_logits_len(eff_shortlist)?;
 
         let pre_fc_norm_embedding =
             read_zero_centered_norm_ref(st, "mtp.pre_fc_norm_embedding.weight", h)?;
@@ -1257,7 +1274,7 @@ impl FastQwen35MtpDrafter {
             kv_v: vec![0u16; max_ctx * kv_dim],
             extra_ids: Vec::with_capacity(MAX_EXTRA_SHORTLIST),
             extra_logits: vec![0.0f32; MAX_EXTRA_SHORTLIST],
-            prefix_logits: vec![0.0f32; eff_shortlist],
+            prefix_logits: vec![0.0f32; prefix_logits_len],
             concat_buf: vec![0.0f32; 2 * h],
             x_buf: vec![0.0f32; h],
             norm_buf: vec![0.0f32; h],
@@ -2192,5 +2209,128 @@ mod tests {
         let mut d2 = Vec::new();
         drafter.draft(3, &h2, 3, embed_fn, lm_argmax, &mut d2).unwrap();
         assert_eq!(d1, d2);
+    }
+
+    #[test]
+    fn fast_qwen35_mtp_untied_soa_target_shortlist_smaller_than_vocab() {
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        use aegon_core::quant::{q4_row_stride_bytes, quantize_row_packed_q4_g32};
+
+        let h = 32usize;
+        let inter = 32usize;
+        let q_dim = 32usize;
+        let kv_dim = 16usize;
+        let vocab = 16usize;
+        let cfg = Qwen35MtpConfig {
+            vocab_size: vocab,
+            hidden_size: h,
+            intermediate_size: inter,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 16,
+            rotary_dim: 16,
+            rope_theta: 10_000_000.0,
+            rms_norm_eps: 1e-6,
+        };
+        let fill = |n: usize, seed: f32| -> Vec<f32> {
+            (0..n).map(|i| ((i as f32 + seed) * 0.19).sin() * 0.25).collect()
+        };
+        let zeros = |n: usize| vec![0.0f32; n];
+
+        let pre_e = f32_bytes(&zeros(h));
+        let pre_h = f32_bytes(&zeros(h));
+        let fc = f32_bytes(&fill(h * 2 * h, 1.0));
+        let in_n = f32_bytes(&zeros(h));
+        let q = f32_bytes(&fill(q_dim * 2 * h, 2.0));
+        let k = f32_bytes(&fill(kv_dim * h, 3.0));
+        let v = f32_bytes(&fill(kv_dim * h, 4.0));
+        let o = f32_bytes(&fill(h * q_dim, 5.0));
+        let qn = f32_bytes(&zeros(16));
+        let kn = f32_bytes(&zeros(16));
+        let pan = f32_bytes(&zeros(h));
+        let gate = f32_bytes(&fill(inter * h, 6.0));
+        let up = f32_bytes(&fill(inter * h, 7.0));
+        let down = f32_bytes(&fill(h * inter, 8.0));
+        let norm = f32_bytes(&zeros(h));
+
+        let blob = encode_safetensors(&[
+            ("mtp.pre_fc_norm_embedding.weight", SafetensorDtype::F32, &[h], &pre_e),
+            ("mtp.pre_fc_norm_hidden.weight", SafetensorDtype::F32, &[h], &pre_h),
+            ("mtp.fc.weight", SafetensorDtype::F32, &[h, 2 * h], &fc),
+            ("mtp.layers.0.input_layernorm.weight", SafetensorDtype::F32, &[h], &in_n),
+            ("mtp.layers.0.self_attn.q_proj.weight", SafetensorDtype::F32, &[q_dim * 2, h], &q),
+            ("mtp.layers.0.self_attn.k_proj.weight", SafetensorDtype::F32, &[kv_dim, h], &k),
+            ("mtp.layers.0.self_attn.v_proj.weight", SafetensorDtype::F32, &[kv_dim, h], &v),
+            ("mtp.layers.0.self_attn.o_proj.weight", SafetensorDtype::F32, &[h, q_dim], &o),
+            ("mtp.layers.0.self_attn.q_norm.weight", SafetensorDtype::F32, &[16], &qn),
+            ("mtp.layers.0.self_attn.k_norm.weight", SafetensorDtype::F32, &[16], &kn),
+            ("mtp.layers.0.post_attention_layernorm.weight", SafetensorDtype::F32, &[h], &pan),
+            ("mtp.layers.0.mlp.gate_proj.weight", SafetensorDtype::F32, &[inter, h], &gate),
+            ("mtp.layers.0.mlp.up_proj.weight", SafetensorDtype::F32, &[inter, h], &up),
+            ("mtp.layers.0.mlp.down_proj.weight", SafetensorDtype::F32, &[h, inter], &down),
+            ("mtp.norm.weight", SafetensorDtype::F32, &[h], &norm),
+        ]);
+        let st = SafetensorsFile::from_bytes(blob).unwrap();
+
+        // Build an untied .aegon target archive where output.weight is Q4_G32 SoA.
+        let embed_f32 = fill(vocab * h, 10.0);
+        let head_f32 = fill(vocab * h, 20.0);
+        let rs = q4_row_stride_bytes(h);
+        let mut embed_rp = vec![0u8; vocab * rs];
+        for r in 0..vocab {
+            quantize_row_packed_q4_g32(&embed_f32[r * h..(r + 1) * h], &mut embed_rp[r * rs..(r + 1) * rs]);
+        }
+        let head_soa = quantize_matrix_q4_g32(&head_f32, vocab, h);
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aegon_test_mtp_qwen35_soa_head_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let mut wr = AegonWriter::create(&tmp, ArchId::QwenDense, b"{}", b"").unwrap();
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, h as u64], &embed_rp)
+                .unwrap();
+            wr.add_tensor("output.weight", DType::Q4G32, &[vocab as u64, h as u64], &head_soa)
+                .unwrap();
+            wr.finish().unwrap();
+        }
+        let ws_short = WeightSource::open(&tmp).unwrap();
+        let ws_full = WeightSource::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut d_short = FastQwen35MtpDrafter::from_parts(
+            cfg.clone(),
+            &st,
+            Qwen35HeadSource::TargetWeights {
+                weights: ws_short,
+                lm_head_name: "output.weight".into(),
+            },
+            MtpQuantFormat::Q4G32,
+            4, // shortlist_n < vocab_size: previously failed with "prefix_logits buffer too small"
+            64,
+            1,
+        )
+        .unwrap();
+        let mut d_full = FastQwen35MtpDrafter::from_parts(
+            cfg,
+            &st,
+            Qwen35HeadSource::TargetWeights {
+                weights: ws_full,
+                lm_head_name: "output.weight".into(),
+            },
+            MtpQuantFormat::Q4G32,
+            vocab,
+            64,
+            1,
+        )
+        .unwrap();
+
+        let h0 = fill(h, 30.0);
+        let (mut tok_s, mut conf_s) = (Vec::new(), Vec::new());
+        let (mut tok_f, mut conf_f) = (Vec::new(), Vec::new());
+        d_short.draft(3, &h0, 3, &mut tok_s, &mut conf_s).unwrap();
+        d_full.draft(3, &h0, 3, &mut tok_f, &mut conf_f).unwrap();
+        assert_eq!(tok_s, tok_f);
+        assert_eq!(conf_s, conf_f);
     }
 }

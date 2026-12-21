@@ -166,6 +166,13 @@ pub struct Qwen4MoeCpuModel {
 impl Qwen4MoeCpuModel {
     pub fn load(weights: WeightSource) -> Result<Self, String> {
         let cfg = weights.load_qwen4_moe_config()?;
+        if cfg.ple_layers.len() > 1 {
+            return Err(format!(
+                "Qwen4MoeCpuModel supports at most 1 PLE layer, got {} ({:?})",
+                cfg.ple_layers.len(),
+                cfg.ple_layers
+            ));
+        }
         let tokenizer = weights.load_tokenizer()?;
         let output_hc_norm = weights.read_f32_vec("output_hc_norm.weight")?;
         let lm_head_name = if cfg.tie_word_embeddings {
@@ -2005,5 +2012,78 @@ mod tests {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         assert!(max_l < 0.5, "mixed logits diverged too far from Q3_G32 reference: max_diff={max_l}");
+    }
+
+    #[test]
+    fn qwen4_moe_cpu_load_rejects_multiple_ple_layers() {
+        use aegon_core::config::Qwen4MoeConfig;
+        use aegon_core::format::{AegonWriter, ArchId};
+        use aegon_core::tokenizer::AegonTokenizer;
+
+        let cfg = Qwen4MoeConfig {
+            vocab_size: 16,
+            hidden_size: 64,
+            num_hidden_layers: 2,
+            hc_count: 2,
+            hc_lowrank: 32,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 32,
+            rotary_dim: 32,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![false, false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: 2,
+            num_experts_per_tok: 1,
+            moe_intermediate_size: 64,
+            shared_expert_intermediate_size: 64,
+            ple_layers: vec![0, 1],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 32,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        };
+        let tok = AegonTokenizer {
+            vocab: (0..16).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..16).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![],
+            byte_tokens: [0u32; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "aegon_cpu_q4m_multi_ple_{}.aegon",
+            std::process::id()
+        ));
+        {
+            let wr = AegonWriter::create(&tmp, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok.to_bytes())
+                .unwrap();
+            wr.finish().unwrap();
+        }
+        let ws = WeightSource::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        let err = Qwen4MoeCpuModel::load(ws)
+            .err()
+            .expect("multi-PLE config must be rejected");
+        assert!(err.contains("at most 1 PLE layer"), "unexpected error: {err}");
     }
 }
