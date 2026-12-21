@@ -102,23 +102,30 @@ class HttpUrlConnectionFetchClient(
     while (true) {
       val token = authTokenProvider()
       val authHeader = HfAuth.authorizationHeader(currentUrl, token)
-      val conn = connectionFactory(currentUrl).apply {
-        requestMethod = "GET"
-        instanceFollowRedirects = false
-        connectTimeout = connectTimeoutMs
-        readTimeout = readTimeoutMs
-        useCaches = false
-        setRequestProperty("Accept-Encoding", "identity")
-        setRequestProperty("User-Agent", "AegonChat/0.1.0")
-        if (authHeader != null) {
-          setRequestProperty("Authorization", authHeader)
-        }
-        if (rangeHeader != null) {
-          setRequestProperty("Range", rangeHeader)
-          if (!ifRange.isNullOrBlank()) {
-            setRequestProperty("If-Range", ifRange)
+      val conn = connectionFactory(currentUrl)
+      try {
+        conn.apply {
+          requestMethod = "GET"
+          instanceFollowRedirects = false
+          connectTimeout = connectTimeoutMs
+          readTimeout = readTimeoutMs
+          useCaches = false
+          setRequestProperty("Accept-Encoding", "identity")
+          setRequestProperty("User-Agent", "AegonChat/0.1.0")
+          if (authHeader != null) {
+            setRequestProperty("Authorization", authHeader)
+          }
+          if (rangeHeader != null) {
+            setRequestProperty("Range", rangeHeader)
+            if (!ifRange.isNullOrBlank()) {
+              setRequestProperty("If-Range", ifRange)
+            }
           }
         }
+      } catch (e: IllegalArgumentException) {
+        conn.disconnect()
+        val msg = e.message?.let { HfAuth.redact(it, token) } ?: "Invalid HTTP request header."
+        throw IOException(msg)
       }
 
       val status = try {

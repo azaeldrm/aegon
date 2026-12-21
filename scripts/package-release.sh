@@ -237,8 +237,11 @@ Compile and link a native arm64-v8a C/C++ binary or JNI library with NDK clang:
     -o your_app
 
 In an Android APK / CMake project:
-  - Place lib/arm64-v8a/libaegon.so into jniLibs/arm64-v8a/ (or import it as a
-    SHARED IMPORTED target in CMakeLists.txt) and load it via System.loadLibrary("aegon").
+  - Place lib/arm64-v8a/libaegon.so into jniLibs/arm64-v8a/, link your JNI
+    library with target_link_directories(... "${AEGON_PREBUILT_DIR}") and
+    target_link_libraries(... "-l:libaegon.so") so DT_NEEDED always records the
+    bare soname "libaegon.so" (libaegon.so also embeds DT_SONAME=libaegon.so),
+    and load it via System.loadLibrary("aegon").
   - Add include/ to your C/C++ include directories and #include "aegon.h".
 
 Hexagon DSP Skeleton (dsp/libaegon_dsp_skel.so)

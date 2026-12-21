@@ -14,10 +14,8 @@ if(NOT EXISTS "${AEGON_PREBUILT_LIB}")
     )
 endif()
 
-add_library(aegon SHARED IMPORTED)
-set_target_properties(aegon PROPERTIES
-    IMPORTED_LOCATION "${AEGON_PREBUILT_LIB}"
-)
+get_filename_component(AEGON_PREBUILT_DIR "${AEGON_PREBUILT_LIB}" DIRECTORY)
+get_filename_component(AEGON_PREBUILT_NAME "${AEGON_PREBUILT_LIB}" NAME)
 
 add_library(aegon_jni SHARED
     cpp/aegon_jni.cpp
@@ -40,6 +38,12 @@ target_compile_options(aegon_jni PRIVATE
 )
 
 # Android 15+ 16KB page-size alignment compatibility.
+# Link libaegon.so via -L/-l:libaegon.so so DT_NEEDED records the bare soname "libaegon.so"
+# rather than the build host's absolute path.
+target_link_directories(aegon_jni PRIVATE
+    "${AEGON_PREBUILT_DIR}"
+)
+
 target_link_options(aegon_jni PRIVATE
     -Wl,-z,max-page-size=16384
 )
@@ -47,6 +51,8 @@ target_link_options(aegon_jni PRIVATE
 find_library(ANDROID_LOG_LIB log)
 
 target_link_libraries(aegon_jni PRIVATE
-    aegon
+    "-l:${AEGON_PREBUILT_NAME}"
     ${ANDROID_LOG_LIB}
 )
+
+set_property(TARGET aegon_jni APPEND PROPERTY LINK_DEPENDS "${AEGON_PREBUILT_LIB}")

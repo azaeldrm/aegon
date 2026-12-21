@@ -45,8 +45,12 @@ AEGON_VERSION = 1
 HEADER_SIZE = 4096
 TENSOR_ENTRY_SIZE = 128
 DATA_ALIGN = 128
+EXPERT_ALIGN = 4096
 TENSOR_FLAG_HAD_MASK = 0x0F
+TENSOR_FLAG_EXPERT_ALIGN_4K = 1 << 4
+TENSOR_FLAG_VALID_MASK = TENSOR_FLAG_HAD_MASK | TENSOR_FLAG_EXPERT_ALIGN_4K
 VALID_HAD_LOG2 = frozenset({0, 6, 7})
+EXPERT_2D_SUFFIXES = (".exps_q2g64", ".exps_q2g32", ".exps_q3g32", ".exps_q4g32")
 
 ARCH_IDS = {
     1: "Gemma4Text",
@@ -64,6 +68,7 @@ DTYPES = {
     5: "Q2G32",
     6: "Q3G32",
     7: "Q2G64",
+    8: "U16",
 }
 
 SMOKE_PROMPT = "What is the capital of France? Answer in one sentence."
@@ -843,13 +848,36 @@ def validate_aegon_file(
                 raise ValueError(f"{path}: tensor '{name}' has unknown dtype {dtype_id}")
             if ndim > 4:
                 raise ValueError(f"{path}: tensor '{name}' has invalid ndim={ndim}")
+            shape = struct.unpack("<4Q", entry[72:104])
             data_offset, data_size, flags = struct.unpack("<QQI", entry[104:124])
-            if (flags & ~TENSOR_FLAG_HAD_MASK) != 0 or (flags & TENSOR_FLAG_HAD_MASK) not in VALID_HAD_LOG2:
+            if (flags & ~TENSOR_FLAG_VALID_MASK) != 0 or (flags & TENSOR_FLAG_HAD_MASK) not in VALID_HAD_LOG2:
                 raise ValueError(f"{path}: tensor '{name}' has invalid flags 0x{flags:08x}")
             if data_offset < HEADER_SIZE or (data_offset % DATA_ALIGN) != 0:
                 raise ValueError(
                     f"{path}: tensor '{name}' unaligned/invalid data_offset={data_offset}"
                 )
+            if (flags & TENSOR_FLAG_EXPERT_ALIGN_4K) != 0:
+                if (data_offset % EXPERT_ALIGN) != 0:
+                    raise ValueError(
+                        f"{path}: tensor '{name}' EXPERT_ALIGN_4K set but data_offset={data_offset} "
+                        f"is not {EXPERT_ALIGN}-aligned"
+                    )
+                if (data_size % EXPERT_ALIGN) != 0:
+                    raise ValueError(
+                        f"{path}: tensor '{name}' EXPERT_ALIGN_4K set but data_size={data_size} "
+                        f"is not a {EXPERT_ALIGN}-multiple"
+                    )
+                if ndim == 2 and name.endswith(EXPERT_2D_SUFFIXES):
+                    if (shape[1] % EXPERT_ALIGN) != 0:
+                        raise ValueError(
+                            f"{path}: tensor '{name}' EXPERT_ALIGN_4K set but expert stride {shape[1]} "
+                            f"is not a {EXPERT_ALIGN}-multiple"
+                        )
+                    if shape[0] * shape[1] != data_size:
+                        raise ValueError(
+                            f"{path}: tensor '{name}' data_size={data_size} != "
+                            f"n_experts ({shape[0]}) * stride ({shape[1]})"
+                        )
             if data_offset + data_size > file_size:
                 raise ValueError(
                     f"{path}: tensor '{name}' out of bounds offset={data_offset} "
