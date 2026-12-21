@@ -43,7 +43,7 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
@@ -120,7 +120,7 @@ pub fn predict_router_topk_with_scores(
     router_weight: &[f32],
     num_experts: usize,
     out_experts: &mut [u32],
-    mut out_scores: Option<&mut [f32]>,
+    out_scores: Option<&mut [f32]>,
     scratch: &mut Vec<f32>,
 ) -> usize {
     let hidden_size = hidden.len();
@@ -151,19 +151,75 @@ pub fn predict_router_topk_with_scores(
         hidden
     };
 
-    top_k_by_score(
+    top_k_by_score_and_probs(
         (0..num_experts).map(|e| dot_f32_chunked(x, &router_weight[e * hidden_size..(e + 1) * hidden_size])),
         &mut out_experts[..k],
-        out_scores.as_deref_mut(),
+        out_scores,
+        None,
+    );
+    k
+}
+
+/// Predict the top-`K` experts for layer `L+1` and compute their exact full-vocabulary softmax
+/// router probabilities `p_i = exp(s_i - max_s) / sum_j exp(s_j - max_s)` in a single pass
+/// (zero heap allocation). Output is sorted in descending probability order.
+#[allow(clippy::too_many_arguments)]
+pub fn predict_router_topk_with_probs(
+    hidden: &[f32],
+    norm_weight: Option<&[f32]>,
+    rms_norm_eps: f32,
+    router_weight: &[f32],
+    num_experts: usize,
+    out_experts: &mut [u32],
+    out_probs: &mut [f32],
+    out_scores: Option<&mut [f32]>,
+    scratch: &mut Vec<f32>,
+) -> usize {
+    let hidden_size = hidden.len();
+    let k = out_experts.len().min(out_probs.len()).min(num_experts);
+    if k == 0 || hidden_size == 0 {
+        return 0;
+    }
+    assert!(
+        router_weight.len() >= num_experts * hidden_size,
+        "router_weight len {} < num_experts ({}) * hidden_size ({})",
+        router_weight.len(),
+        num_experts,
+        hidden_size
+    );
+
+    let x: &[f32] = if let Some(nw) = norm_weight {
+        assert_eq!(
+            nw.len(),
+            hidden_size,
+            "norm_weight len {} != hidden_size {}",
+            nw.len(),
+            hidden_size
+        );
+        scratch.resize(hidden_size, 0.0);
+        rms_norm_into(hidden, nw, rms_norm_eps, scratch);
+        scratch.as_slice()
+    } else {
+        hidden
+    };
+
+    top_k_by_score_and_probs(
+        (0..num_experts).map(|e| dot_f32_chunked(x, &router_weight[e * hidden_size..(e + 1) * hidden_size])),
+        &mut out_experts[..k],
+        out_scores,
+        Some(&mut out_probs[..k]),
     );
     k
 }
 
 /// The `out_experts.len()` highest-scoring experts, best first; ties go to the smaller expert ID.
-fn top_k_by_score(
+/// When `out_probs` is `Some`, also computes exact full-softmax probabilities in one pass via
+/// online log-sum-exp (`max_s`, `sum_exp`).
+fn top_k_by_score_and_probs(
     scores: impl Iterator<Item = f32>,
     out_experts: &mut [u32],
     mut out_scores: Option<&mut [f32]>,
+    mut out_probs: Option<&mut [f32]>,
 ) {
     let k = out_experts.len();
     // Maintain a descending-sorted top-K buffer. Fast stack path for k <= 32.
@@ -179,7 +235,23 @@ fn top_k_by_score(
         &mut top_heap[..k]
     };
 
+    let want_probs = out_probs.is_some();
+    let mut max_s = f32::NEG_INFINITY;
+    let mut sum_exp = 0.0f64;
+
     for (eid, score) in scores.enumerate() {
+        if want_probs && score.is_finite() {
+            if score > max_s {
+                if max_s.is_finite() {
+                    sum_exp = sum_exp * ((max_s - score) as f64).exp() + 1.0;
+                } else {
+                    sum_exp = 1.0;
+                }
+                max_s = score;
+            } else {
+                sum_exp += ((score - max_s) as f64).exp();
+            }
+        }
         let last = top[k - 1];
         // Strictly higher score wins; ties break deterministically toward smaller expert ID.
         if score > last.1 || (score == last.1 && (eid as u32) < last.0) {
@@ -197,12 +269,26 @@ fn top_k_by_score(
         }
     }
 
+    let inv_sum = if want_probs && sum_exp > 0.0 {
+        1.0 / sum_exp
+    } else {
+        0.0
+    };
     for i in 0..k {
         out_experts[i] = top[i].0;
-        if let Some(ref mut sc) = out_scores {
-            if i < sc.len() {
-                sc[i] = top[i].1;
-            }
+        if let Some(ref mut sc) = out_scores
+            && i < sc.len()
+        {
+            sc[i] = top[i].1;
+        }
+        if let Some(ref mut pr) = out_probs
+            && i < pr.len()
+        {
+            pr[i] = if max_s.is_finite() && top[i].1.is_finite() {
+                (((top[i].1 - max_s) as f64).exp() * inv_sum) as f32
+            } else {
+                0.0
+            };
         }
     }
 }
@@ -252,8 +338,334 @@ impl RouterI8 {
             let sum: i32 = row.iter().zip(scratch.iter()).map(|(&w, &x)| w as i32 * x as i32).sum();
             sum as f32 * scale * x_scale
         });
-        top_k_by_score(scores, &mut out_experts[..k], out_scores);
+        top_k_by_score_and_probs(scores, &mut out_experts[..k], out_scores, None);
         k
+    }
+
+    /// Predict the top experts for `hidden`, best first, along with their full-vocabulary softmax
+    /// router probabilities (`out_probs`).
+    pub fn predict_with_probs(
+        &self,
+        hidden: &[f32],
+        out_experts: &mut [u32],
+        out_probs: &mut [f32],
+        scratch: &mut Vec<i16>,
+    ) -> usize {
+        assert_eq!(hidden.len(), self.hidden_size);
+        let k = out_experts.len().min(out_probs.len()).min(self.scales.len());
+        if k == 0 {
+            return 0;
+        }
+        let range = (i32::MAX as f32 / 128.0 / self.hidden_size as f32).min(32767.0).floor();
+        let x_scale = hidden.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30) / range;
+        scratch.clear();
+        scratch.extend(hidden.iter().map(|v| (v / x_scale) as i16));
+        let scores = self.weights.chunks_exact(self.hidden_size).zip(&self.scales).map(|(row, scale)| {
+            let sum: i32 = row.iter().zip(scratch.iter()).map(|(&w, &x)| w as i32 * x as i32).sum();
+            sum as f32 * scale * x_scale
+        });
+        top_k_by_score_and_probs(scores, &mut out_experts[..k], None, Some(&mut out_probs[..k]));
+        k
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1b. LES-Style Confidence Gate, Prefill Warm-Up Planner & Telemetry
+// ---------------------------------------------------------------------------
+
+/// Default minimum expected value `p_router * p_lands` required to submit a flash prefetch.
+/// Calibrated on 256-expert Qwen4-35B-A3B full-vocabulary softmax probabilities (uniform = 1/256
+/// ≈ 0.0039; 0.009 ≈ 2.3× uniform, cutting wasted prefetches ~3–9× while preserving high hit rate).
+pub const DEFAULT_PREFETCH_MIN_P: f32 = 0.009;
+
+/// Default maximum flash prefetches submitted per layer when confidence gating is enabled.
+pub const DEFAULT_PREFETCH_MAX_PER_LAYER: usize = 4;
+
+/// Default maximum total flash prefetches queued at the end of prefill to warm up decode token 1.
+pub const DEFAULT_PREFETCH_WARMUP_MAX: usize = 16;
+
+/// Default maximum flash warm-up prefetches per layer at the end of prefill.
+pub const DEFAULT_PREFETCH_WARMUP_PER_LAYER: usize = 2;
+
+/// Configuration for the LES-style prefetch confidence gate.
+///
+/// Controlled via environment variables:
+/// - `AEGON_MOE_PREFETCH_GATE=1|0` (default `1`; `0`/`false`/`off` disables gating for A/B).
+/// - `AEGON_MOE_PREFETCH_MIN_P=<f32>` (default [`DEFAULT_PREFETCH_MIN_P`]).
+/// - `AEGON_MOE_PREFETCH_MAX=<usize>` (default [`DEFAULT_PREFETCH_MAX_PER_LAYER`] when gated,
+///   unlimited when gate is off unless explicitly specified).
+/// - `AEGON_MOE_PREFETCH_WARMUP_MAX=<usize>` (default [`DEFAULT_PREFETCH_WARMUP_MAX`]; `0` disables
+///   post-prefill warm-up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrefetchGateConfig {
+    pub enabled: bool,
+    pub min_expected_prob: f32,
+    pub max_per_layer: usize,
+    pub warmup_max_total: usize,
+    pub warmup_max_per_layer: usize,
+}
+
+impl Default for PrefetchGateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            min_expected_prob: DEFAULT_PREFETCH_MIN_P,
+            max_per_layer: DEFAULT_PREFETCH_MAX_PER_LAYER,
+            warmup_max_total: DEFAULT_PREFETCH_WARMUP_MAX,
+            warmup_max_per_layer: DEFAULT_PREFETCH_WARMUP_PER_LAYER,
+        }
+    }
+}
+
+impl PrefetchGateConfig {
+    /// Parse gate configuration from optional raw strings (pure helper for unit tests).
+    pub fn parse_from(
+        gate_raw: Option<&str>,
+        min_p_raw: Option<&str>,
+        max_raw: Option<&str>,
+        warmup_raw: Option<&str>,
+    ) -> Self {
+        let enabled = !matches!(
+            gate_raw.map(str::trim),
+            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+        );
+        let min_expected_prob = min_p_raw
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(DEFAULT_PREFETCH_MIN_P);
+        let explicit_max = max_raw.and_then(|v| v.trim().parse::<usize>().ok());
+        let max_per_layer = match explicit_max {
+            Some(m) => m,
+            None if enabled => DEFAULT_PREFETCH_MAX_PER_LAYER,
+            None => usize::MAX,
+        };
+        let warmup_max_total = warmup_raw
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_PREFETCH_WARMUP_MAX);
+        let warmup_max_per_layer = DEFAULT_PREFETCH_WARMUP_PER_LAYER.min(max_per_layer.max(1));
+        Self {
+            enabled,
+            min_expected_prob,
+            max_per_layer,
+            warmup_max_total,
+            warmup_max_per_layer,
+        }
+    }
+
+    /// Read gate configuration from process environment variables.
+    pub fn from_env() -> Self {
+        let gate = std::env::var("AEGON_MOE_PREFETCH_GATE").ok();
+        let min_p = std::env::var("AEGON_MOE_PREFETCH_MIN_P").ok();
+        let max = std::env::var("AEGON_MOE_PREFETCH_MAX").ok();
+        let warmup = std::env::var("AEGON_MOE_PREFETCH_WARMUP_MAX").ok();
+        Self::parse_from(
+            gate.as_deref(),
+            min_p.as_deref(),
+            max.as_deref(),
+            warmup.as_deref(),
+        )
+    }
+}
+
+/// Stateful LES prefetch confidence gate and layer-window estimator.
+///
+/// # Expected-Value Model (ProMoE "GoodPred" style)
+/// For a predicted expert with full-vocabulary softmax router probability `p` that is not
+/// already resident in T1 or T2:
+///
+/// ```text
+/// t_finish = (io_depth_ahead + 1) * ema_read_us
+/// ratio    = t_finish / layer_window_us
+/// p_lands  = clamp((1.50 - ratio) / 0.75, 0.0, 1.0)
+/// EV       = p * p_lands
+/// ```
+///
+/// - `io_depth_ahead` is the number of I/O jobs already queued or running on the single flash
+///   worker thread plus the number of flash prefetches already accepted in the current submit.
+/// - `ema_read_us` is the worker's measured EWMA flash read latency (alpha = 1/8).
+/// - `layer_window_us` is the measured EWMA time from submitting layer `L+1`'s prefetches until
+///   layer `L+1` needs its experts (layer `L` MoE + layer `L+1` trunk).
+/// - When `t_finish <= 0.75 * layer_window_us`, `p_lands = 1.0` (read lands well ahead of need).
+/// - When `t_finish >= 1.50 * layer_window_us`, `p_lands = 0.0` (unlikely to land in time; skip
+///   so we don't clog the single UFS queue).
+/// - Between `0.75` and `1.50`, `p_lands` decays linearly to model read/compute variance.
+/// - A flash prefetch is submitted iff `submitted_this_layer < max_per_layer` and
+///   `EV >= min_expected_prob` (or unconditionally up to `max_per_layer` when `enabled == false`).
+#[derive(Debug, Clone)]
+pub struct PrefetchGate {
+    pub cfg: PrefetchGateConfig,
+    ema_window_us: f64,
+    window_samples: u64,
+}
+
+impl PrefetchGate {
+    /// Default initial layer compute window before the first measurement (1.5 ms).
+    pub const INITIAL_WINDOW_US: f64 = 1500.0;
+
+    pub fn new(cfg: PrefetchGateConfig) -> Self {
+        Self {
+            cfg,
+            ema_window_us: Self::INITIAL_WINDOW_US,
+            window_samples: 0,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        Self::new(PrefetchGateConfig::from_env())
+    }
+
+    #[inline]
+    pub fn layer_window_us(&self) -> f64 {
+        self.ema_window_us
+    }
+
+    /// Update the EWMA layer-to-layer compute window (`elapsed_us`, clamped to `[50, 50_000]` µs).
+    pub fn record_window_us(&mut self, elapsed_us: f64) {
+        if !elapsed_us.is_finite() || elapsed_us <= 0.0 {
+            return;
+        }
+        let sample = elapsed_us.clamp(50.0, 50_000.0);
+        if self.window_samples == 0 {
+            self.ema_window_us = sample;
+        } else {
+            self.ema_window_us = (self.ema_window_us * 7.0 + sample) * 0.125;
+        }
+        self.window_samples += 1;
+    }
+
+    /// Estimate the probability `p_lands` in `[0.0, 1.0]` that a flash read queued behind
+    /// `io_depth_ahead` pending jobs will land before `window_us` elapses.
+    #[inline]
+    pub fn chance_to_land(ema_read_us: f64, io_depth_ahead: usize, window_us: f64) -> f32 {
+        let t_finish = (io_depth_ahead + 1) as f64 * ema_read_us.max(1.0);
+        let ratio = t_finish / window_us.max(1.0);
+        if ratio <= 0.75 {
+            1.0
+        } else if ratio >= 1.50 {
+            0.0
+        } else {
+            ((1.50 - ratio) / 0.75) as f32
+        }
+    }
+
+    /// Return `true` iff a non-resident predicted expert should be submitted as a flash prefetch.
+    #[inline]
+    pub fn should_prefetch_flash(
+        &self,
+        prob: f32,
+        ema_read_us: f64,
+        io_depth_ahead: usize,
+        window_us: f64,
+        submitted_this_layer: usize,
+    ) -> bool {
+        if submitted_this_layer >= self.cfg.max_per_layer {
+            return false;
+        }
+        if !self.cfg.enabled {
+            return true;
+        }
+        let p_lands = Self::chance_to_land(ema_read_us, io_depth_ahead, window_us);
+        let ev = prob.clamp(0.0, 1.0) * p_lands;
+        ev >= self.cfg.min_expected_prob
+    }
+}
+
+/// Candidate `(layer, expert, prob)` produced by warm-up planning.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrefetchCandidate {
+    pub layer: usize,
+    pub expert: u32,
+    pub prob: f32,
+}
+
+/// Plan prediction-guided post-prefill warm-up flash prefetches in layer order `0..num_layers`.
+///
+/// - `per_layer_preds[l]` contains `(eid, prob)` pairs for layer `l` from the last prefill token,
+///   sorted descending by `prob`.
+/// - `is_resident(layer, eid)` returns `true` if the expert is already in T1 or T2 (callers
+///   protect resident experts directly at zero I/O cost and skip flash queuing).
+/// - Each layer `l` gets an estimated decode-start arrival window of `(l + 1) * layer_window_us`,
+///   so earliest layers (`0, 1, 2, ...`) are prioritized on the FIFO flash thread and bounded by
+///   `max_total_flash` and `gate.cfg.warmup_max_per_layer`.
+pub fn plan_prefill_warmup<F>(
+    per_layer_preds: &[Vec<(u32, f32)>],
+    gate: &PrefetchGate,
+    ema_read_us: f64,
+    initial_io_depth: usize,
+    max_total_flash: usize,
+    mut is_resident: F,
+) -> Vec<PrefetchCandidate>
+where
+    F: FnMut(usize, u32) -> bool,
+{
+    let total_cap = max_total_flash.min(gate.cfg.warmup_max_total);
+    if total_cap == 0 {
+        return Vec::new();
+    }
+    let per_layer_cap = gate.cfg.warmup_max_per_layer.min(gate.cfg.max_per_layer);
+    if per_layer_cap == 0 {
+        return Vec::new();
+    }
+    let window_step = gate.layer_window_us().max(PrefetchGate::INITIAL_WINDOW_US);
+    let mut out = Vec::with_capacity(total_cap);
+    for (layer, preds) in per_layer_preds.iter().enumerate() {
+        if out.len() >= total_cap {
+            break;
+        }
+        let layer_window = (layer + 1) as f64 * window_step;
+        let mut layer_added = 0usize;
+        for &(eid, prob) in preds {
+            if out.len() >= total_cap || layer_added >= per_layer_cap {
+                break;
+            }
+            if is_resident(layer, eid) {
+                continue;
+            }
+            let io_ahead = initial_io_depth + out.len();
+            if gate.should_prefetch_flash(prob, ema_read_us, io_ahead, layer_window, layer_added) {
+                out.push(PrefetchCandidate {
+                    layer,
+                    expert: eid,
+                    prob,
+                });
+                layer_added += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Per-session LES prefetch hygiene telemetry (printed behind `AEGON_PROFILE=1`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefetchLesStats {
+    pub submitted: u64,
+    pub gated_out: u64,
+    pub resident_protected: u64,
+    pub cancelled_stale: u64,
+    pub cancelled_for_demand: u64,
+    pub warmup_submitted: u64,
+    pub wait_ns: u64,
+    pub wait_events: u64,
+    pub demand_flash_reads: u64,
+    pub peak_t1_protected: usize,
+    pub peak_t2_protected: usize,
+}
+
+impl PrefetchLesStats {
+    #[inline]
+    pub fn total_cancelled(&self) -> u64 {
+        self.cancelled_stale + self.cancelled_for_demand
+    }
+
+    #[inline]
+    pub fn observe_protected(&mut self, t1_prot: usize, t2_prot: usize) {
+        if t1_prot > self.peak_t1_protected {
+            self.peak_t1_protected = t1_prot;
+        }
+        if t2_prot > self.peak_t2_protected {
+            self.peak_t2_protected = t2_prot;
+        }
     }
 }
 
@@ -1356,9 +1768,36 @@ struct PoolShared {
     queue_cv: Condvar,
     shutting_down: AtomicBool,
     pinned_cpu: AtomicI32,
+    queued_prefetches: AtomicUsize,
+    running_io: AtomicUsize,
+    /// Measured EWMA per-flash-read latency in 0.01 µs units (alpha = 1/8).
+    ema_read_us_x100: AtomicU64,
 }
 
 impl PoolShared {
+    #[cfg(target_os = "android")]
+    const DEFAULT_EMA_READ_US_X100: u64 = 120_000; // 1.20 ms (S24 Ultra UFS 4.0 O_DIRECT)
+    #[cfg(not(target_os = "android"))]
+    const DEFAULT_EMA_READ_US_X100: u64 = 50_000; // 0.50 ms (desktop NVMe)
+
+    #[inline]
+    fn record_read_duration(&self, elapsed: std::time::Duration) {
+        let sample = ((elapsed.as_nanos() / 10) as u64).clamp(100, 5_000_000); // 1 µs .. 50 ms
+        let mut cur = self.ema_read_us_x100.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            let next = (cur.saturating_mul(7).saturating_add(sample)) / 8;
+            match self.ema_read_us_x100.compare_exchange_weak(
+                cur,
+                next.max(100),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     #[inline]
     fn notify_slot(&self, slot: usize) {
         let stripe = &self.stripes[slot & (NUM_WAIT_STRIPES - 1)];
@@ -1400,6 +1839,7 @@ impl PoolShared {
                                 )
                                 .is_ok()
                         {
+                            self.queued_prefetches.fetch_sub(1, Ordering::AcqRel);
                             break WorkItem::Prefetch(job);
                         }
                         continue;
@@ -1410,11 +1850,13 @@ impl PoolShared {
                     q = self.queue_cv.wait(q).unwrap();
                 }
             };
+            self.running_io.fetch_add(1, Ordering::AcqRel);
             match item {
                 WorkItem::Demand(task) => {
                     let mut res = Ok(());
                     for req in &task.reqs {
-                        let prof = moe_prof::on().then(Instant::now);
+                        let t0 = Instant::now();
+                        let prof = moe_prof::on();
                         if let Err(e) = read_expert_into(
                             &req.file,
                             &mut bounce,
@@ -1427,19 +1869,26 @@ impl PoolShared {
                             res = Err(e);
                             break;
                         }
-                        if let Some(t) = prof {
-                            moe_prof::DEMAND_FLASH.add(t);
+                        let el = t0.elapsed();
+                        self.record_read_duration(el);
+                        if prof {
+                            moe_prof::DEMAND_FLASH.add_ns(el.as_nanos() as u64);
                         }
                     }
+                    self.running_io.fetch_sub(1, Ordering::AcqRel);
                     let mut guard = task.waiter.done.lock().unwrap();
                     *guard = Some(res);
                     task.waiter.cv.notify_one();
                 }
                 WorkItem::Prefetch(job) => {
                     let sync = &self.slots[job.slot];
+                    let t0 = Instant::now();
                     let res = execute_copy(&job, &mut bounce);
+                    let el = t0.elapsed();
+                    self.running_io.fetch_sub(1, Ordering::AcqRel);
                     match res {
                         Ok(()) => {
+                            self.record_read_duration(el);
                             sync.error_code.store(0, Ordering::Relaxed);
                             sync.state.store(SLOT_DONE, Ordering::Release);
                         }
@@ -1610,6 +2059,9 @@ impl PrefetchPool {
             queue_cv: Condvar::new(),
             shutting_down: AtomicBool::new(false),
             pinned_cpu: AtomicI32::new(-1),
+            queued_prefetches: AtomicUsize::new(0),
+            running_io: AtomicUsize::new(0),
+            ema_read_us_x100: AtomicU64::new(PoolShared::DEFAULT_EMA_READ_US_X100),
         });
 
         let mut workers = Vec::with_capacity(n_workers);
@@ -1653,6 +2105,32 @@ impl PrefetchPool {
     #[inline]
     pub fn num_workers(&self) -> usize {
         self.workers.len()
+    }
+
+    /// Number of prefetch jobs currently queued (not yet started by the worker).
+    #[inline]
+    pub fn queued_count(&self) -> usize {
+        self.shared.queued_prefetches.load(Ordering::Acquire)
+    }
+
+    /// Total pending I/O depth (`queued_prefetches + currently_running_io`).
+    #[inline]
+    pub fn pending_io_depth(&self) -> usize {
+        self.shared.queued_prefetches.load(Ordering::Acquire)
+            + self.shared.running_io.load(Ordering::Acquire)
+    }
+
+    /// Measured EWMA per-flash-read duration in microseconds.
+    #[inline]
+    pub fn ema_read_us(&self) -> f64 {
+        self.shared.ema_read_us_x100.load(Ordering::Relaxed) as f64 * 0.01
+    }
+
+    /// Returns `true` if `slot` currently has a queued (not yet started) prefetch job.
+    #[inline]
+    pub fn is_slot_queued(&self, slot: usize) -> bool {
+        slot < self.shared.slots.len()
+            && self.shared.slots[slot].state.load(Ordering::Acquire) == SLOT_QUEUED
     }
 
     /// Execute a synchronous demand-miss batch on the dedicated I/O thread with strict priority
@@ -1762,6 +2240,7 @@ impl PrefetchPool {
             }
             let generation = sync.generation.fetch_add(1, Ordering::AcqRel) + 1;
             sync.state.store(SLOT_QUEUED, Ordering::Release);
+            self.shared.queued_prefetches.fetch_add(1, Ordering::AcqRel);
             q.jobs.push_back(QueuedJob { job, generation });
         }
         self.shared.queue_cv.notify_one();
@@ -1824,6 +2303,7 @@ impl PrefetchPool {
             )
             .is_ok()
         {
+            self.shared.queued_prefetches.fetch_sub(1, Ordering::AcqRel);
             sync.error_code.store(0, Ordering::Relaxed);
             self.shared.notify_slot(slot);
             true
@@ -1871,6 +2351,7 @@ impl PrefetchPool {
                 )
                 .is_ok()
             {
+                self.shared.queued_prefetches.fetch_sub(1, Ordering::AcqRel);
                 sync.error_code.store(0, Ordering::Relaxed);
                 self.shared.notify_slot(slot);
                 cancelled += 1;
@@ -2829,5 +3310,218 @@ mod tests {
 
         drop(pool);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn router_prediction_with_probs_matches_softmax_reference() {
+        let hidden_size = 64;
+        let num_experts = 64;
+        let hidden: Vec<f32> = (0..hidden_size)
+            .map(|i| ((i as f32 * 0.23).sin()) * 1.1)
+            .collect();
+        let mut router_w: Vec<f32> = (0..num_experts * hidden_size)
+            .map(|i| ((i as f32 * 0.041).cos()) * 0.4)
+            .collect();
+        // Give expert 7 a clearly strongest alignment with `hidden` so i8 quantization agrees on rank 0.
+        for d in 0..hidden_size {
+            router_w[7 * hidden_size + d] = hidden[d] * 0.5;
+        }
+
+        // Exact reference softmax over all num_experts.
+        let mut all_scores: Vec<(u32, f32)> = (0..num_experts)
+            .map(|e| {
+                let row = &router_w[e * hidden_size..(e + 1) * hidden_size];
+                let s: f32 = hidden.iter().zip(row.iter()).map(|(&a, &b)| a * b).sum();
+                (e as u32, s)
+            })
+            .collect();
+        let max_s = all_scores.iter().map(|&(_, s)| s).fold(f32::NEG_INFINITY, f32::max);
+        let sum_e: f64 = all_scores.iter().map(|&(_, s)| ((s - max_s) as f64).exp()).sum();
+        all_scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut eids = [0u32; 8];
+        let mut probs = [0.0f32; 8];
+        let mut scratch = Vec::new();
+        let n = predict_router_topk_with_probs(
+            &hidden,
+            None,
+            1e-6,
+            &router_w,
+            num_experts,
+            &mut eids,
+            &mut probs,
+            None,
+            &mut scratch,
+        );
+        assert_eq!(n, 8);
+        for i in 0..8 {
+            assert_eq!(eids[i], all_scores[i].0);
+            let ref_p = (((all_scores[i].1 - max_s) as f64).exp() / sum_e) as f32;
+            assert!(
+                (probs[i] - ref_p).abs() < 1e-5,
+                "prob mismatch at rank {i}: got {}, expected {ref_p}",
+                probs[i]
+            );
+            if i > 0 {
+                assert!(probs[i - 1] >= probs[i]);
+            }
+        }
+
+        // RouterI8::predict_with_probs agrees closely on probabilities too.
+        let ri8 = RouterI8::new(&router_w, num_experts);
+        let mut eids_i8 = [0u32; 8];
+        let mut probs_i8 = [0.0f32; 8];
+        let mut scratch_i8 = Vec::new();
+        assert_eq!(
+            ri8.predict_with_probs(&hidden, &mut eids_i8, &mut probs_i8, &mut scratch_i8),
+            8
+        );
+        assert_eq!(eids_i8[0], all_scores[0].0);
+        assert!((probs_i8[0] - probs[0]).abs() < 0.02);
+    }
+
+    #[test]
+    fn queued_prefetch_cancelled_and_served_as_demand_read() {
+        let tmp_path = real_fs_temp_path("queued_cancel_demand");
+        let padded_len = 8192usize;
+        let payload_len = 7000usize;
+        let n_blobs = 8usize;
+        let mut file_bytes = vec![0u8; n_blobs * padded_len];
+        for b in 0..n_blobs {
+            for i in 0..payload_len {
+                file_bytes[b * padded_len + i] = (((b + 3) * 73) ^ (i * 19)) as u8;
+            }
+        }
+        {
+            let mut f = File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.flush().unwrap();
+        }
+        let df = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let pool = PrefetchPool::new_direct(n_blobs);
+        let bufs: Vec<AlignedTestBuf> = (0..n_blobs)
+            .map(|_| AlignedTestBuf::new(padded_len, 0xEE))
+            .collect();
+
+        // Pause the single worker inside a large burst by queuing 8 slots back-to-back,
+        // then immediately cancel the last slot (which is queued behind earlier slots)
+        // and serve it via prioritized `read_demand`.
+        for s in 0..n_blobs {
+            unsafe {
+                pool.submit(PrefetchJob {
+                    slot: s,
+                    src: PrefetchSrc::DirectRead {
+                        file: df.clone(),
+                        offset: (s * padded_len) as u64,
+                        payload_len,
+                        padded_len,
+                    },
+                    dst: bufs[s].ptr,
+                    len: padded_len,
+                })
+                .unwrap();
+            }
+        }
+        // Cancel whichever slots are still queued (never blocks on running slot).
+        let mut cancelled_slots = Vec::new();
+        for s in (0..n_blobs).rev() {
+            if pool.cancel_slot(s) {
+                cancelled_slots.push(s);
+            }
+        }
+        // Serve every cancelled slot via demand read (jumps ahead on I/O thread).
+        for &s in &cancelled_slots {
+            unsafe {
+                pool.read_demand(DirectReadReq {
+                    file: df.clone(),
+                    offset: (s * padded_len) as u64,
+                    payload_len,
+                    padded_len,
+                    dst: bufs[s].ptr,
+                    dst_cap: padded_len,
+                })
+                .unwrap();
+            }
+        }
+        // Wait for any already-running slots individually.
+        for s in 0..n_blobs {
+            if !cancelled_slots.contains(&s) {
+                assert_eq!(pool.wait_slot(s), PrefetchOutcome::Ready);
+            }
+            assert_eq!(
+                &bufs[s].as_slice()[..payload_len],
+                &file_bytes[s * padded_len..s * padded_len + payload_len]
+            );
+        }
+        assert_eq!(pool.queued_count(), 0);
+        assert!(pool.ema_read_us() > 0.0);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn prefetch_gate_expected_value_and_env_parsing() {
+        // Timing model ramp checks: window = 2000 us, read = 1000 us.
+        // depth 0 -> t_finish = 1000 us -> ratio 0.50 <= 0.75 -> p_lands = 1.0
+        assert!((PrefetchGate::chance_to_land(1000.0, 0, 2000.0) - 1.0).abs() < 1e-6);
+        // depth 1 -> t_finish = 2000 us -> ratio 1.00 -> p_lands = (1.50 - 1.00)/0.75 = 2/3
+        assert!((PrefetchGate::chance_to_land(1000.0, 1, 2000.0) - (2.0 / 3.0)).abs() < 1e-5);
+        // depth 2 -> t_finish = 3000 us -> ratio 1.50 -> p_lands = 0.0
+        assert_eq!(PrefetchGate::chance_to_land(1000.0, 2, 2000.0), 0.0);
+
+        let cfg = PrefetchGateConfig::parse_from(Some("1"), Some("0.10"), Some("3"), Some("12"));
+        assert!(cfg.enabled);
+        assert!((cfg.min_expected_prob - 0.10).abs() < 1e-6);
+        assert_eq!(cfg.max_per_layer, 3);
+        assert_eq!(cfg.warmup_max_total, 12);
+
+        let gate = PrefetchGate::new(cfg);
+        // High prob (0.20) at depth 0 (p_lands=1.0) -> EV 0.20 >= 0.10 -> pass
+        assert!(gate.should_prefetch_flash(0.20, 1000.0, 0, 2000.0, 0));
+        // Marginal prob (0.12) at depth 1 (p_lands=0.667) -> EV 0.08 < 0.10 -> gated out!
+        assert!(!gate.should_prefetch_flash(0.12, 1000.0, 1, 2000.0, 1));
+        // Very high prob (0.25) at depth 1 (p_lands=0.667) -> EV 0.167 >= 0.10 -> pass!
+        assert!(gate.should_prefetch_flash(0.25, 1000.0, 1, 2000.0, 1));
+        // Queue too deep (depth 2 -> p_lands=0.0) -> gated out even at prob=0.99!
+        assert!(!gate.should_prefetch_flash(0.99, 1000.0, 2, 2000.0, 1));
+        // Max per layer cap (submitted=3 == max=3) -> blocked
+        assert!(!gate.should_prefetch_flash(0.99, 100.0, 0, 2000.0, 3));
+
+        // AEGON_MOE_PREFETCH_GATE=0 disables threshold & default max cap.
+        let cfg_off = PrefetchGateConfig::parse_from(Some("0"), None, None, None);
+        assert!(!cfg_off.enabled);
+        assert_eq!(cfg_off.max_per_layer, usize::MAX);
+        let gate_off = PrefetchGate::new(cfg_off);
+        assert!(gate_off.should_prefetch_flash(0.001, 5000.0, 10, 1000.0, 7));
+    }
+
+    #[test]
+    fn prefill_warmup_plans_top_experts_per_layer_within_gate() {
+        let cfg = PrefetchGateConfig {
+            enabled: true,
+            min_expected_prob: 0.10,
+            max_per_layer: 4,
+            warmup_max_total: 5,
+            warmup_max_per_layer: 2,
+        };
+        let mut gate = PrefetchGate::new(cfg);
+        gate.record_window_us(2000.0);
+
+        let preds = vec![
+            // Layer 0: eid 1 is already resident, eid 2 (0.30) & eid 3 (0.15) pass, eid 4 (0.04) gated out
+            vec![(1u32, 0.40f32), (2, 0.30), (3, 0.15), (4, 0.04)],
+            // Layer 1: eid 5 (0.25) & eid 6 (0.20) pass, eid 7 capped by warmup_max_per_layer=2
+            vec![(5, 0.25), (6, 0.20), (7, 0.18)],
+            // Layer 2: eid 8 (0.35) fills total cap=5; eid 9 skipped
+            vec![(8, 0.35), (9, 0.30)],
+        ];
+
+        let planned = plan_prefill_warmup(&preds, &gate, 400.0, 0, 16, |l, e| l == 0 && e == 1);
+        assert_eq!(planned.len(), 5);
+        assert_eq!(
+            planned.iter().map(|c| (c.layer, c.expert)).collect::<Vec<_>>(),
+            vec![(0, 2), (0, 3), (1, 5), (1, 6), (2, 8)]
+        );
     }
 }

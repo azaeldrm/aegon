@@ -261,6 +261,7 @@ pub struct CacheStats {
     pub prefetch_issued: u64,
     pub prefetch_hits: u64,
     pub prefetch_wasted: u64,
+    pub prefetch_cancelled: u64,
     pub evictions: u64,
     pub promotions: u64,
 }
@@ -384,6 +385,8 @@ struct SlotNode {
     next: u32,
     pin_epoch: u64,
     prefetched_unused: bool,
+    /// Layer ID for which this slot is prediction-protected (`NONE_IDX` = not protected).
+    protected_for_layer: u32,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -702,6 +705,8 @@ pub struct ExpertCache {
     freq: FreqTable,
     epoch: u64,
     inflight_prefetches: usize,
+    pred_protected_slots: Vec<usize>,
+    max_pred_protected: usize,
     stats: CacheStats,
     last_evictions: Vec<EvictedSlot>,
 }
@@ -722,6 +727,15 @@ impl ExpertCache {
             frac_prob.max(min_prob).min(cap)
         };
         let prot_cap = cap.saturating_sub(prob_cap);
+        // Bounded prediction-protected slot cap so predicted experts can never exhaust the cache.
+        let max_pred_protected = if cap <= cfg.top_k.max(1) {
+            0
+        } else {
+            (cap / 4)
+                .min(128)
+                .min(cap.saturating_sub(cfg.top_k.max(1)))
+                .max(1)
+        };
 
         let mut slots = Vec::with_capacity(cap);
         for i in 0..cap {
@@ -735,6 +749,7 @@ impl ExpertCache {
                 next,
                 pin_epoch: 0,
                 prefetched_unused: false,
+                protected_for_layer: NONE_IDX,
             });
         }
         let free = if cap == 0 {
@@ -762,6 +777,8 @@ impl ExpertCache {
             freq: FreqTable::new(cfg.num_layers, cfg.num_experts, cap),
             epoch: 1,
             inflight_prefetches: 0,
+            pred_protected_slots: Vec::with_capacity(max_pred_protected),
+            max_pred_protected,
             stats: CacheStats::default(),
             last_evictions: Vec::new(),
         }
@@ -815,6 +832,90 @@ impl ExpertCache {
     #[inline]
     pub const fn inflight_prefetches(&self) -> usize {
         self.inflight_prefetches
+    }
+
+    #[inline]
+    pub fn pred_protected_count(&self) -> usize {
+        self.pred_protected_slots.len()
+    }
+
+    #[inline]
+    pub const fn max_pred_protected(&self) -> usize {
+        self.max_pred_protected
+    }
+
+    #[inline]
+    pub fn is_pred_protected(&self, slot: usize) -> bool {
+        slot < self.capacity && self.slots[slot].protected_for_layer != NONE_IDX
+    }
+
+    /// Protect an already-resident `(layer, expert)` from eviction until `layer` consumes it
+    /// or [`Self::retire_predicted_for_layer`] retires `layer`. Bounded by `max_pred_protected`
+    /// so prediction protection can never exhaust slots. Returns `true` if protected.
+    pub fn protect_predicted(&mut self, layer: usize, expert: u32) -> bool {
+        if layer >= self.num_layers || (expert as usize) >= self.num_experts {
+            return false;
+        }
+        let key = ExpertKey::new(layer, expert);
+        let Some(slot) = self.key_index.get(key) else {
+            return false;
+        };
+        if self.slots[slot].state == SlotState::Empty {
+            return false;
+        }
+        self.set_pred_protected(slot, layer)
+    }
+
+    /// Release eviction protection on all slots protected for `layer`.
+    /// Call right after `layer` finishes planning so unpicked predictions become evictable again.
+    pub fn retire_predicted_for_layer(&mut self, layer: usize) -> usize {
+        let target = layer as u32;
+        let mut retired = 0usize;
+        let mut i = 0usize;
+        while i < self.pred_protected_slots.len() {
+            let slot = self.pred_protected_slots[i];
+            if self.slots[slot].protected_for_layer == target {
+                self.slots[slot].protected_for_layer = NONE_IDX;
+                self.pred_protected_slots.swap_remove(i);
+                retired += 1;
+            } else {
+                i += 1;
+            }
+        }
+        retired
+    }
+
+    /// Release eviction protection on all prediction-protected slots across all layers.
+    pub fn retire_all_predicted(&mut self) -> usize {
+        let retired = self.pred_protected_slots.len();
+        for slot in self.pred_protected_slots.drain(..) {
+            self.slots[slot].protected_for_layer = NONE_IDX;
+        }
+        retired
+    }
+
+    #[inline]
+    fn set_pred_protected(&mut self, slot: usize, layer: usize) -> bool {
+        if self.slots[slot].protected_for_layer != NONE_IDX {
+            self.slots[slot].protected_for_layer = layer as u32;
+            return true;
+        }
+        if self.pred_protected_slots.len() >= self.max_pred_protected {
+            return false;
+        }
+        self.slots[slot].protected_for_layer = layer as u32;
+        self.pred_protected_slots.push(slot);
+        true
+    }
+
+    #[inline]
+    fn clear_pred_protected(&mut self, slot: usize) {
+        if self.slots[slot].protected_for_layer != NONE_IDX {
+            self.slots[slot].protected_for_layer = NONE_IDX;
+            if let Some(pos) = self.pred_protected_slots.iter().position(|&s| s == slot) {
+                self.pred_protected_slots.swap_remove(pos);
+            }
+        }
     }
 
     #[inline]
@@ -872,6 +973,7 @@ impl ExpertCache {
         self.probation = SegmentList::empty();
         self.protected = SegmentList::empty();
         self.inflight_prefetches = 0;
+        self.pred_protected_slots.clear();
         self.last_evictions.clear();
         let cap = self.capacity;
         for (i, s) in self.slots.iter_mut().enumerate() {
@@ -881,6 +983,7 @@ impl ExpertCache {
             s.next = if i + 1 == cap { NONE_IDX } else { (i + 1) as u32 };
             s.pin_epoch = 0;
             s.prefetched_unused = false;
+            s.protected_for_layer = NONE_IDX;
         }
         self.free = if cap == 0 {
             SegmentList::empty()
@@ -1262,13 +1365,15 @@ impl ExpertCache {
             return None;
         }
 
-        // Only allocate from Free or Probation; NEVER evict Protected hot entries.
+        // Only allocate from Free or Probation; NEVER evict Protected hot entries or
+        // prediction-protected slots.
         let slot = if self.free.len > 0 {
             self.pop_free()
         } else {
             // Skip slots pinned to the currently active epoch (so L+1 prefetch never
-            // clobbers a slot that layer L is still reading!) and skip in-flight prefetches.
-            self.find_victim_in_segment(Segment::Probation, self.epoch)?
+            // clobbers a slot that layer L is still reading!), skip in-flight prefetches,
+            // and skip prediction-protected slots.
+            self.find_victim_in_segment(Segment::Probation, self.epoch, false)?
         };
 
         let evicted = if self.slots[slot].state != SlotState::Empty {
@@ -1282,8 +1387,10 @@ impl ExpertCache {
         s.state = SlotState::Prefetching;
         s.pin_epoch = 0;
         s.prefetched_unused = true;
+        s.protected_for_layer = NONE_IDX;
         self.key_index.insert(key, slot);
         self.push_front(Segment::Probation, slot);
+        let _ = self.set_pred_protected(slot, layer);
         self.inflight_prefetches += 1;
         self.stats.prefetch_issued += 1;
         Some((slot, evicted))
@@ -1309,6 +1416,17 @@ impl ExpertCache {
     /// Caller MUST guarantee no background worker thread will write to `slot`'s buffer after
     /// calling this method (e.g., call `PrefetchPool::cancel_and_wait(slot)` first).
     pub fn prefetch_cancel(&mut self, slot: usize) {
+        self.prefetch_cancel_inner(slot, false);
+    }
+
+    /// Cancel a `SlotState::Prefetching` reservation that was aborted **while still queued**
+    /// (before any I/O started, via `PrefetchPool::cancel_slot`). Counts as `prefetch_cancelled`
+    /// rather than `prefetch_wasted` because no flash bandwidth was consumed.
+    pub fn prefetch_cancel_queued(&mut self, slot: usize) {
+        self.prefetch_cancel_inner(slot, true);
+    }
+
+    fn prefetch_cancel_inner(&mut self, slot: usize, cancelled_before_io: bool) {
         if slot >= self.capacity {
             return;
         }
@@ -1317,6 +1435,7 @@ impl ExpertCache {
         }
         let key = self.slots[slot].key;
         self.key_index.remove(key);
+        self.clear_pred_protected(slot);
         self.unlink(slot);
         let was_unused = self.slots[slot].prefetched_unused;
         let s = &mut self.slots[slot];
@@ -1326,7 +1445,11 @@ impl ExpertCache {
         self.push_front(Segment::Free, slot);
         self.inflight_prefetches = self.inflight_prefetches.saturating_sub(1);
         if was_unused {
-            self.stats.prefetch_wasted += 1;
+            if cancelled_before_io {
+                self.stats.prefetch_cancelled += 1;
+            } else {
+                self.stats.prefetch_wasted += 1;
+            }
         }
     }
 
@@ -1337,6 +1460,8 @@ impl ExpertCache {
     fn touch_hit(&mut self, slot: usize, key: ExpertKey, cur_epoch: u64) {
         let f = self.freq.increment(key);
         self.slots[slot].pin_epoch = cur_epoch;
+        // Consumption releases prediction protection immediately.
+        self.clear_pred_protected(slot);
         if self.slots[slot].prefetched_unused {
             self.slots[slot].prefetched_unused = false;
             self.stats.prefetch_hits += 1;
@@ -1383,12 +1508,19 @@ impl ExpertCache {
         let f = self.freq.increment(key);
         self.stats.misses += 1;
 
+        // Two-pass victim selection: protect prediction-protected experts from eviction while
+        // any non-protected unpinned slot exists; fall back cleanly to prediction-protected slots
+        // only if no other evictable slot exists (preventing deadlock / slot exhaustion).
         let slot = if self.free.len > 0 {
             self.pop_free()
-        } else if let Some(v) = self.find_victim_in_segment(Segment::Probation, cur_epoch) {
+        } else if let Some(v) = self.find_victim_in_segment(Segment::Probation, cur_epoch, false) {
+            v
+        } else if let Some(v) = self.find_victim_in_segment(Segment::Protected, cur_epoch, false) {
+            v
+        } else if let Some(v) = self.find_victim_in_segment(Segment::Probation, cur_epoch, true) {
             v
         } else {
-            self.find_victim_in_segment(Segment::Protected, cur_epoch)?
+            self.find_victim_in_segment(Segment::Protected, cur_epoch, true)?
         };
 
         if self.slots[slot].state != SlotState::Empty {
@@ -1431,6 +1563,7 @@ impl ExpertCache {
         let old_key = self.slots[slot].key;
         let old_freq = self.freq.estimate(old_key);
         self.key_index.remove(old_key);
+        self.clear_pred_protected(slot);
         if self.slots[slot].prefetched_unused {
             self.stats.prefetch_wasted += 1;
             self.slots[slot].prefetched_unused = false;
@@ -1447,7 +1580,14 @@ impl ExpertCache {
 
     /// Scan from LRU tail of `seg` for an unpinned `Ready` slot, comparing up to
     /// `VICTIM_SCAN_WINDOW` eligible candidates and returning the lowest-frequency one.
-    fn find_victim_in_segment(&self, seg: Segment, cur_epoch: u64) -> Option<usize> {
+    /// When `allow_pred_protected` is `false`, slots currently protected for an upcoming
+    /// predicted layer are skipped.
+    fn find_victim_in_segment(
+        &self,
+        seg: Segment,
+        cur_epoch: u64,
+        allow_pred_protected: bool,
+    ) -> Option<usize> {
         let list = match seg {
             Segment::Probation => &self.probation,
             Segment::Protected => &self.protected,
@@ -1461,7 +1601,8 @@ impl ExpertCache {
         while cur != NONE_IDX {
             let idx = cur as usize;
             let node = &self.slots[idx];
-            if node.state == SlotState::Ready && node.pin_epoch != cur_epoch {
+            let pred_ok = allow_pred_protected || node.protected_for_layer == NONE_IDX;
+            if node.state == SlotState::Ready && node.pin_epoch != cur_epoch && pred_ok {
                 let f = self.freq.estimate(node.key);
                 if best_slot.is_none() || f < best_freq {
                     best_slot = Some(idx);
@@ -3187,5 +3328,158 @@ Cached:          2000000 kB
         assert_eq!(gplan.group_tokens(pg), &[0, 1]);
         cache.prefetch_complete(pslot);
         assert_eq!(cache.slot_state(pslot), SlotState::Ready);
+    }
+
+    #[test]
+    fn prediction_protection_prevents_eviction_and_releases_on_consume_and_retire() {
+        let mut cache = ExpertCache::new(ExpertCacheConfig {
+            num_layers: 4,
+            num_experts: 64,
+            top_k: 4,
+            capacity: 16,
+            probation_capacity: Some(8),
+        });
+        assert!(cache.max_pred_protected() >= 2 && cache.max_pred_protected() <= 4);
+
+        // Fill cache with layer 0 experts.
+        let mut dec = [SlotDecision::Hit(0); 4];
+        for chunk in 0..4 {
+            let base = (chunk * 4) as u32;
+            cache
+                .plan_single(0, &[base, base + 1, base + 2, base + 3], &mut dec)
+                .unwrap();
+        }
+        assert_eq!(cache.free_len(), 0);
+
+        // Protect existing LRU tail (0, 0) BEFORE prefetching (1, 50), so prefetch_reserve
+        // must skip (0, 0) and evict an unprotected slot instead!
+        assert!(cache.protect_predicted(0, 0));
+        let (slot_00, _) = cache.peek(0, 0).unwrap();
+        assert!(cache.is_pred_protected(slot_00));
+        let pf_slot = cache.prefetch_reserve(1, 50).expect("reserve prefetch");
+        cache.prefetch_complete(pf_slot);
+        assert!(cache.is_pred_protected(pf_slot));
+        assert!(cache.peek(0, 0).is_some(), "prefetch_reserve must not evict protected (0, 0)");
+        assert_eq!(cache.pred_protected_count(), 2);
+
+        // Flood with 20 cold demand misses on layer 2 — neither protected expert may be evicted!
+        for step in 0..5u32 {
+            let base = 20 + step * 4;
+            cache
+                .plan_single(2, &[base, base + 1, base + 2, base + 3], &mut dec)
+                .unwrap();
+            assert!(
+                cache.peek(1, 50).is_some(),
+                "protected prefetched expert (1, 50) evicted at step {step}"
+            );
+            assert!(
+                cache.peek(0, 0).is_some(),
+                "protected resident expert (0, 0) evicted at step {step}"
+            );
+        }
+
+        // Another prefetch also must not evict protected experts.
+        let pf2 = cache.prefetch_reserve(3, 60).expect("reserve second prefetch");
+        cache.prefetch_complete(pf2);
+        assert!(cache.peek(1, 50).is_some());
+        assert!(cache.peek(0, 0).is_some());
+
+        // Consuming (1, 50) releases its protection immediately.
+        cache.plan_single(1, &[50, 51, 52, 53], &mut dec).unwrap();
+        assert!(matches!(dec[0], SlotDecision::Hit(s) if s == pf_slot));
+        assert!(!cache.is_pred_protected(pf_slot));
+        assert_eq!(cache.stats().prefetch_hits, 1);
+
+        // Retiring layer 0 releases (0, 0)'s protection while leaving layer 3's intact.
+        let retired = cache.retire_predicted_for_layer(0);
+        assert_eq!(retired, 1);
+        assert!(!cache.is_pred_protected(slot_00));
+        assert!(cache.is_pred_protected(pf2));
+
+        // Queued cancellation counts as cancelled (not wasted) and clears protection.
+        let pf3 = cache.prefetch_reserve(3, 61).unwrap();
+        assert!(cache.is_pred_protected(pf3));
+        cache.prefetch_cancel_queued(pf3);
+        assert!(!cache.is_pred_protected(pf3));
+        assert_eq!(cache.stats().prefetch_cancelled, 1);
+        assert_eq!(cache.stats().prefetch_wasted, 0);
+    }
+
+    #[test]
+    fn random_trace_with_protection_and_prefetches_never_deadlocks_or_exhausts_slots() {
+        let num_layers = 8usize;
+        let num_experts = 64usize;
+        let top_k = 4usize;
+        let cap = 20usize;
+        let mut cache = ExpertCache::new(ExpertCacheConfig::new(num_layers, num_experts, top_k, cap));
+
+        let mut rng = 0x51a7_cafe_1234_9999u64;
+        let mut next = || {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            rng.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        };
+
+        let mut active_pf: Vec<(usize, usize)> = Vec::new();
+        let mut dec = [SlotDecision::Hit(0); 4];
+        for step in 0..400usize {
+            let layer = step % num_layers;
+            let mut picked = [0u32; 4];
+            for k in 0..top_k {
+                // Mix hot (0..12) and cold (12..64) experts, distinct within layer.
+                loop {
+                    let cand = if (next() % 100) < 60 {
+                        (next() as usize % 12) as u32
+                    } else {
+                        (next() as usize % num_experts) as u32
+                    };
+                    if !picked[..k].contains(&cand) {
+                        picked[k] = cand;
+                        break;
+                    }
+                }
+            }
+
+            // Simulate start-of-layer prefetch hygiene: cancel queued stale or complete finished.
+            let mut i = 0;
+            while i < active_pf.len() {
+                let (slot, tgt_l) = active_pf[i];
+                if tgt_l <= layer {
+                    if (next() & 1) == 0 {
+                        cache.prefetch_cancel_queued(slot);
+                    } else {
+                        cache.prefetch_complete(slot);
+                    }
+                    active_pf.swap_remove(i);
+                } else {
+                    i += 1;
+                }
+            }
+
+            // Demand planning MUST ALWAYS succeed (no deadlock or slot exhaustion).
+            cache.plan_single(layer, &picked, &mut dec).unwrap_or_else(|e| {
+                panic!("plan_single failed at step {step}: {e}");
+            });
+            cache.retire_predicted_for_layer(layer);
+
+            // Submit bounded L+1 predictions + resident protections.
+            let next_l = (layer + 1) % num_layers;
+            for _ in 0..top_k {
+                let eid = (next() as usize % num_experts) as u32;
+                if cache.peek(next_l, eid).is_some() {
+                    let _ = cache.protect_predicted(next_l, eid);
+                } else if let Some(slot) = cache.prefetch_reserve(next_l, eid) {
+                    active_pf.push((slot, next_l));
+                }
+            }
+            assert!(cache.pred_protected_count() <= cache.max_pred_protected());
+        }
+        for (slot, _) in active_pf {
+            cache.prefetch_cancel_queued(slot);
+        }
+        cache.retire_all_predicted();
+        assert_eq!(cache.pred_protected_count(), 0);
+        assert_eq!(cache.inflight_prefetches(), 0);
     }
 }

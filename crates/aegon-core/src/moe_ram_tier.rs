@@ -339,6 +339,8 @@ struct T2SlotNode {
     state: T2SlotState,
     prev: u32,
     next: u32,
+    /// Layer ID for which this slot is prediction-protected (`NONE_IDX` = not protected).
+    protected_for_layer: u32,
 }
 
 impl T2SlotNode {
@@ -350,6 +352,7 @@ impl T2SlotNode {
             state: T2SlotState::Unmapped,
             prev: NONE_IDX,
             next: NONE_IDX,
+            protected_for_layer: NONE_IDX,
         }
     }
 }
@@ -375,6 +378,7 @@ struct AnonChunk {
     ptr: *mut u8,
     byte_len: usize,
     occupied: usize,
+    protected: usize,
     last_touch_seq: u64,
 }
 
@@ -387,6 +391,8 @@ struct RamTierState {
     free: SlotList,
     lru: SlotList,
     key_index: T2KeyIndex,
+    pred_protected_slots: Vec<usize>,
+    max_pred_protected: usize,
     touch_seq: u64,
     bytes_resident: u64,
     peak_bytes_resident: u64,
@@ -403,12 +409,19 @@ struct RamTierState {
 impl RamTierState {
     fn new(num_layers: usize, num_experts: usize, max_chunks: usize, slots_per_chunk: usize) -> Self {
         let total_slots = max_chunks.saturating_mul(slots_per_chunk);
+        let max_pred_protected = if total_slots <= 1 {
+            0
+        } else {
+            (total_slots / 4).clamp(1, 128)
+        };
         Self {
             chunks: (0..max_chunks).map(|_| None).collect(),
             slots: vec![T2SlotNode::unmapped(); total_slots],
             free: SlotList::empty(),
             lru: SlotList::empty(),
             key_index: T2KeyIndex::new(num_layers, num_experts),
+            pred_protected_slots: Vec::with_capacity(max_pred_protected),
+            max_pred_protected,
             touch_seq: 0,
             bytes_resident: 0,
             peak_bytes_resident: 0,
@@ -420,6 +433,42 @@ impl RamTierState {
             misses: 0,
             demotions: 0,
             evictions: 0,
+        }
+    }
+
+    #[inline]
+    fn set_pred_protected(&mut self, slot: usize, layer: usize, slots_per_chunk: usize) -> bool {
+        if self.slots[slot].protected_for_layer != NONE_IDX {
+            self.slots[slot].protected_for_layer = layer as u32;
+            return true;
+        }
+        // Also bound dynamically to at most half the currently resident capacity so small
+        // lazily-grown T2 tiers still keep evictable headroom.
+        let resident_slots = self.chunks_resident.saturating_mul(slots_per_chunk);
+        let dyn_cap = self
+            .max_pred_protected
+            .min(resident_slots.saturating_sub(1));
+        if dyn_cap == 0 || self.pred_protected_slots.len() >= dyn_cap {
+            return false;
+        }
+        self.slots[slot].protected_for_layer = layer as u32;
+        self.pred_protected_slots.push(slot);
+        if let Some(c) = self.chunks[slot / slots_per_chunk].as_mut() {
+            c.protected += 1;
+        }
+        true
+    }
+
+    #[inline]
+    fn clear_pred_protected(&mut self, slot: usize, slots_per_chunk: usize) {
+        if self.slots[slot].protected_for_layer != NONE_IDX {
+            self.slots[slot].protected_for_layer = NONE_IDX;
+            if let Some(pos) = self.pred_protected_slots.iter().position(|&s| s == slot) {
+                self.pred_protected_slots.swap_remove(pos);
+            }
+            if let Some(c) = self.chunks[slot / slots_per_chunk].as_mut() {
+                c.protected = c.protected.saturating_sub(1);
+            }
         }
     }
 
@@ -498,25 +547,37 @@ impl RamTierState {
     }
 
     fn find_lru_victim(&self) -> Option<usize> {
+        // Pass 1: prefer un-protected slots (protect predicted experts until consumed/retired).
+        if let Some(s) = self.find_lru_victim_inner(false) {
+            return Some(s);
+        }
+        // Pass 2: clean fallback if every resident slot is protected (prevents deadlock/exhaustion).
+        self.find_lru_victim_inner(true)
+    }
+
+    fn find_lru_victim_inner(&self, allow_protected: bool) -> Option<usize> {
         let mut cur = self.lru.tail;
         let mut best_slot: Option<usize> = None;
         let mut best_freq = u8::MAX;
         let mut seen = 0usize;
         while cur != NONE_IDX {
             let idx = cur as usize;
-            let f = self.slots[idx].freq;
-            if best_slot.is_none() || f < best_freq {
-                best_slot = Some(idx);
-                best_freq = f;
-                if f == 0 {
+            let node = &self.slots[idx];
+            if allow_protected || node.protected_for_layer == NONE_IDX {
+                let f = node.freq;
+                if best_slot.is_none() || f < best_freq {
+                    best_slot = Some(idx);
+                    best_freq = f;
+                    if f == 0 {
+                        break;
+                    }
+                }
+                seen += 1;
+                if seen >= VICTIM_SCAN_WINDOW {
                     break;
                 }
             }
-            seen += 1;
-            if seen >= VICTIM_SCAN_WINDOW {
-                break;
-            }
-            cur = self.slots[idx].prev;
+            cur = node.prev;
         }
         best_slot
     }
@@ -550,6 +611,7 @@ impl RamTierState {
             ptr,
             byte_len: chunk_mmap_bytes,
             occupied: 0,
+            protected: 0,
             last_touch_seq: seq,
         });
         let base = chunk_idx * slots_per_chunk;
@@ -578,6 +640,14 @@ impl RamTierState {
                 T2SlotState::Occupied => {
                     let k = self.slots[slot_idx].key;
                     self.key_index.remove(k);
+                    if self.slots[slot_idx].protected_for_layer != NONE_IDX {
+                        self.slots[slot_idx].protected_for_layer = NONE_IDX;
+                        if let Some(pos) =
+                            self.pred_protected_slots.iter().position(|&s| s == slot_idx)
+                        {
+                            self.pred_protected_slots.swap_remove(pos);
+                        }
+                    }
                     self.unlink(slot_idx);
                     self.slots[slot_idx].state = T2SlotState::Unmapped;
                     self.slots[slot_idx].payload_len = 0;
@@ -601,24 +671,27 @@ impl RamTierState {
         freed
     }
 
-    /// Pick the coldest allocated chunk: prefer an empty chunk (`occupied == 0`), else the chunk
-    /// with the oldest `last_touch_seq`.
+    /// Pick the coldest allocated chunk: prefer an empty chunk (`occupied == 0`), then chunks
+    /// with fewer prediction-protected slots, then the chunk with the oldest `last_touch_seq`.
     fn pick_coldest_chunk(&self) -> Option<usize> {
-        let mut best: Option<(usize, bool, u64)> = None; // (idx, is_empty, last_touch_seq)
+        let mut best: Option<(usize, bool, bool, u64)> = None; // (idx, is_empty, has_no_prot, last_touch_seq)
         for (idx, c_opt) in self.chunks.iter().enumerate() {
             let Some(c) = c_opt else { continue };
             let is_empty = c.occupied == 0;
+            let no_prot = c.protected == 0;
             let replace = match best {
                 None => true,
-                Some((_, b_empty, b_seq)) => {
-                    (is_empty && !b_empty) || (is_empty == b_empty && c.last_touch_seq < b_seq)
+                Some((_, b_empty, b_no_prot, b_seq)) => {
+                    (is_empty && !b_empty)
+                        || (is_empty == b_empty && no_prot && !b_no_prot)
+                        || (is_empty == b_empty && no_prot == b_no_prot && c.last_touch_seq < b_seq)
                 }
             };
             if replace {
-                best = Some((idx, is_empty, c.last_touch_seq));
+                best = Some((idx, is_empty, no_prot, c.last_touch_seq));
             }
         }
-        best.map(|(idx, _, _)| idx)
+        best.map(|(idx, _, _, _)| idx)
     }
 
     fn trim_all(&mut self, slots_per_chunk: usize) -> u64 {
@@ -636,6 +709,7 @@ impl RamTierState {
             }
         }
         self.key_index.clear();
+        self.pred_protected_slots.clear();
         self.free = SlotList::empty();
         self.lru = SlotList::empty();
         self.chunks_resident = 0;
@@ -686,6 +760,7 @@ impl RamTierState {
         } else if let Some(victim) = self.find_lru_victim() {
             let old_key = self.slots[victim].key;
             self.key_index.remove(old_key);
+            self.clear_pred_protected(victim, slots_per_chunk);
             self.unlink(victim);
             if let Some(c) = self.chunks[victim / slots_per_chunk].as_mut() {
                 c.occupied = c.occupied.saturating_sub(1);
@@ -928,6 +1003,91 @@ impl MoeRamTier {
         st.key_index.get(key).is_some()
     }
 
+    /// Protect `key` in T2 from eviction until its predicted layer consumes or retires it.
+    /// Returns `true` if `key` is resident in T2 AND was successfully protected (within cap).
+    pub fn protect_predicted(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        let Some(slot_idx) = st.key_index.get(key) else {
+            return false;
+        };
+        st.set_pred_protected(slot_idx, key.layer as usize, self.slots_per_chunk)
+    }
+
+    /// Single-lock check: returns `true` if `key` is currently resident in T2, and also marks it
+    /// prediction-protected (if under cap) so it is not evicted before `key.layer` runs.
+    pub fn contains_and_protect(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        let Some(slot_idx) = st.key_index.get(key) else {
+            return false;
+        };
+        let _ = st.set_pred_protected(slot_idx, key.layer as usize, self.slots_per_chunk);
+        true
+    }
+
+    /// Returns `true` if `key` is currently resident in T2 and prediction-protected.
+    pub fn is_pred_protected(&self, key: ExpertKey) -> bool {
+        if (key.layer as usize) >= self.cfg.num_layers
+            || (key.expert as usize) >= self.cfg.num_experts
+        {
+            return false;
+        }
+        let st = self.state.lock().unwrap();
+        st.key_index
+            .get(key)
+            .is_some_and(|s| st.slots[s].protected_for_layer != NONE_IDX)
+    }
+
+    /// Release eviction protection on all T2 slots protected for `layer`.
+    pub fn retire_predicted_for_layer(&self, layer: usize) -> usize {
+        let mut st = self.state.lock().unwrap();
+        let target = layer as u32;
+        let mut retired = 0usize;
+        let mut i = 0usize;
+        while i < st.pred_protected_slots.len() {
+            let slot = st.pred_protected_slots[i];
+            if st.slots[slot].protected_for_layer == target {
+                st.slots[slot].protected_for_layer = NONE_IDX;
+                st.pred_protected_slots.swap_remove(i);
+                if let Some(c) = st.chunks[slot / self.slots_per_chunk].as_mut() {
+                    c.protected = c.protected.saturating_sub(1);
+                }
+                retired += 1;
+            } else {
+                i += 1;
+            }
+        }
+        retired
+    }
+
+    /// Release eviction protection on all prediction-protected T2 slots across all layers.
+    pub fn retire_all_predicted(&self) -> usize {
+        let mut st = self.state.lock().unwrap();
+        let retired = st.pred_protected_slots.len();
+        let slots: Vec<usize> = st.pred_protected_slots.drain(..).collect();
+        for slot in slots {
+            st.slots[slot].protected_for_layer = NONE_IDX;
+            if let Some(c) = st.chunks[slot / self.slots_per_chunk].as_mut() {
+                c.protected = c.protected.saturating_sub(1);
+            }
+        }
+        retired
+    }
+
+    /// Current number of prediction-protected slots in T2.
+    pub fn pred_protected_count(&self) -> usize {
+        self.state.lock().unwrap().pred_protected_slots.len()
+    }
+
     /// Look up `key` in T2: on hit, copy its exact bytes into `dst` AND immediately remove it
     /// from T2 (preserving the Tideway zero-duplicates invariant), returning `Some(payload_len)`.
     /// On miss, increments the miss counter and returns `None`.
@@ -951,6 +1111,7 @@ impl MoeRamTier {
         unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), payload_len) };
 
         st.key_index.remove(key);
+        st.clear_pred_protected(slot_idx, self.slots_per_chunk);
         st.unlink(slot_idx);
         st.slots[slot_idx].payload_len = 0;
         st.push_front(T2SlotState::Free, slot_idx);
@@ -1036,12 +1197,14 @@ impl MoeRamTier {
 
                 // Replace new_key with old_key in the exact same T2 slot.
                 st.key_index.remove(new_key);
+                st.clear_pred_protected(slot_idx, self.slots_per_chunk);
                 let old_in_range = (old_key.layer as usize) < self.cfg.num_layers
                     && (old_key.expert as usize) < self.cfg.num_experts;
                 if old_in_range && old_len > 0 {
                     // Defensive: if old_key was somehow already in T2, remove duplicate first.
                     if let Some(dup) = st.key_index.get(old_key) {
                         st.key_index.remove(old_key);
+                        st.clear_pred_protected(dup, self.slots_per_chunk);
                         st.unlink(dup);
                         st.slots[dup].payload_len = 0;
                         st.push_front(T2SlotState::Free, dup);
@@ -1100,6 +1263,7 @@ impl MoeRamTier {
             return false;
         };
         st.key_index.remove(key);
+        st.clear_pred_protected(slot_idx, self.slots_per_chunk);
         st.unlink(slot_idx);
         st.slots[slot_idx].payload_len = 0;
         st.push_front(T2SlotState::Free, slot_idx);
@@ -1584,5 +1748,59 @@ mod tests {
         assert!(st.hits > 100, "expected many T2 hits on Zipf trace, got {}", st.hits);
         assert!(st.chunks_freed_pressure > 0);
         assert!(st.chunks_freed_trim > 0);
+    }
+
+    #[test]
+    fn t2_prediction_protection_prevents_eviction_and_releases_cleanly() {
+        let slot_stride = 4096usize;
+        let payload = 2048usize;
+        // 1 chunk of 8 slots -> max_pred_protected = 2.
+        let mut cfg = RamTierConfig::new(4, 32, slot_stride, (8 * slot_stride) as u64);
+        cfg.chunk_bytes = 8 * slot_stride;
+        cfg.reserve_bytes = 0;
+        cfg.register_global = false;
+        let t2 = MoeRamTier::new(cfg);
+
+        // Fill all 8 slots on layer 0.
+        for e in 0..8u32 {
+            let blob = vec![(e + 1) as u8; payload];
+            assert!(t2.demote(ExpertKey::new(0, e), &blob, 1));
+        }
+
+        // Protect (0, 0) (oldest LRU tail!) and (0, 1).
+        let k0 = ExpertKey::new(0, 0);
+        let k1 = ExpertKey::new(0, 1);
+        assert!(t2.protect_predicted(k0));
+        assert!(t2.contains_and_protect(k1));
+        assert!(t2.is_pred_protected(k0));
+        assert!(t2.is_pred_protected(k1));
+        assert_eq!(t2.pred_protected_count(), 2);
+
+        // Demote 12 new cold experts on layer 2 -> must NEVER evict protected k0 or k1!
+        for e in 0..12u32 {
+            let blob = vec![(100 + e) as u8; payload];
+            assert!(t2.demote(ExpertKey::new(2, e), &blob, 0));
+            assert!(t2.contains(k0), "protected T2 key k0 evicted at e={e}");
+            assert!(t2.contains(k1), "protected T2 key k1 evicted at e={e}");
+        }
+
+        // Consuming k0 via take_into releases its protection immediately.
+        let mut dst = vec![0u8; payload];
+        assert_eq!(t2.take_into(k0, &mut dst), Some(payload));
+        assert_eq!(dst, vec![1u8; payload]);
+        assert_eq!(t2.pred_protected_count(), 1);
+        assert!(!t2.is_pred_protected(k0));
+
+        // Retiring layer 0 releases k1's protection.
+        assert_eq!(t2.retire_predicted_for_layer(0), 1);
+        assert_eq!(t2.pred_protected_count(), 0);
+        assert!(!t2.is_pred_protected(k1));
+
+        // Once unprotected, further demotions can evict k1 cleanly without deadlock.
+        for e in 12..24u32 {
+            let blob = vec![(150 + e) as u8; payload];
+            assert!(t2.demote(ExpertKey::new(3, e), &blob, 5));
+        }
+        assert!(!t2.contains(k1));
     }
 }

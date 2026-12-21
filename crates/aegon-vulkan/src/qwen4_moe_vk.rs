@@ -24,10 +24,11 @@ use aegon_core::moe_cache::{
     plan_slabs_pinned_for_mem, read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prefetch::{
-    DirectExpertFile, DirectIoStatsSnapshot, DirectReadReq, LOGITS_HASH_INIT, PrefetchJob,
-    PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus, logits_hash_env_enabled,
-    logits_hash_fold, open_direct_expert_file_for_weights, predict_router_topk_with_scores,
-    swap_or_demote_ram_tier, try_promote_from_ram_tier,
+    DirectExpertFile, DirectIoStatsSnapshot, DirectReadReq, LOGITS_HASH_INIT, PrefetchGate,
+    PrefetchJob, PrefetchLesStats, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
+    logits_hash_env_enabled, logits_hash_fold, open_direct_expert_file_for_weights,
+    plan_prefill_warmup, predict_router_topk_with_probs, swap_or_demote_ram_tier,
+    try_promote_from_ram_tier,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_ram_tier::{MoeRamTier, RamTierStats};
@@ -228,7 +229,10 @@ struct VkExpertCache {
     slot_uma_t2_filled: Vec<bool>,
     pf_stg_busy: [bool; VK_PREFETCH_STG_SLOTS],
     pf_stg_to_release: Vec<usize>,
-    active_pf_slots: Vec<(usize, usize)>, // (slot, target_layer)
+    active_pf_slots: Vec<(usize, usize, u32)>, // (slot, target_layer, eid)
+    gate: PrefetchGate,
+    les_stats: PrefetchLesStats,
+    last_la_submit: Option<(usize, std::time::Instant)>,
     // dGPU-only readback staging for demoting evicted VRAM slots into T2 (256B on UMA or T2 off)
     demote_staging: VkBuf,
     demote_cap: usize,
@@ -432,6 +436,9 @@ impl VkExpertCache {
             pf_stg_busy: [false; VK_PREFETCH_STG_SLOTS],
             pf_stg_to_release: Vec::with_capacity(VK_PREFETCH_STG_SLOTS),
             active_pf_slots: Vec::with_capacity(VK_PREFETCH_STG_SLOTS * 2),
+            gate: PrefetchGate::from_env(),
+            les_stats: PrefetchLesStats::default(),
+            last_la_submit: None,
             demote_staging,
             demote_cap,
             slot_pending_demote: vec![None; cap],
@@ -711,65 +718,247 @@ impl VkExpertCache {
         }
     }
 
+    /// Release dGPU staging index associated with `slot` (no-op on UMA).
+    #[inline]
+    fn release_pf_slot_staging(&mut self, slot: usize) {
+        let s = self.slot_to_pf_stg[slot];
+        if s != u16::MAX {
+            self.slot_to_pf_stg[slot] = u16::MAX;
+            self.pf_stg_busy[s as usize] = false;
+        }
+    }
+
+    /// Return a dGPU T2-sourced prefetch sitting in `prefetch_staging` back to T2 before cancelling.
+    fn return_t2_pf_staging(&self, slot: usize) {
+        let s = self.slot_to_pf_stg[slot];
+        if s != u16::MAX
+            && let Some(ref t2) = self.ram_tier
+            && let Some(key) = self.cache.slot_key(slot)
+        {
+            let len = self.payload_len_for_layer(key.layer as usize);
+            let freq = self.cache.freq_estimate(key);
+            let src = unsafe {
+                std::slice::from_raw_parts(
+                    self.prefetch_staging
+                        .mapped
+                        .add((s as usize) * self.slot_stride),
+                    len,
+                )
+            };
+            let _ = t2.demote(key, src, freq);
+        }
+    }
+
     /// Cancel and wait for ALL in-flight prefetches (safe before `reset()`, `Drop`, or capacity recovery).
     fn cancel_all_prefetches(&mut self) {
-        if let Some(pool) = &self.prefetch_pool {
-            for (slot, _) in self.active_pf_slots.drain(..) {
+        if self.prefetch_pool.is_some() {
+            let drained: Vec<(usize, usize, u32)> = self.active_pf_slots.drain(..).collect();
+            for (slot, _, _) in drained {
                 let from_t2 = self.slot_pf_from_t2[slot];
                 self.slot_pf_from_t2[slot] = false;
-                if !from_t2 {
-                    let _ = pool.cancel_and_wait(slot);
-                }
+                let was_queued = if !from_t2 {
+                    let pool = self.prefetch_pool.as_ref().unwrap();
+                    let q = pool.cancel_slot(slot);
+                    if !q {
+                        let _ = pool.cancel_and_wait(slot);
+                    }
+                    q
+                } else {
+                    false
+                };
                 self.slot_pending_demote[slot] = None;
-                let s = self.slot_to_pf_stg[slot];
-                if from_t2
-                    && s != u16::MAX
-                    && let Some(ref t2) = self.ram_tier
-                    && let Some(key) = self.cache.slot_key(slot)
-                {
-                    let len = self
-                        .layer_payload_bytes
-                        .get(key.layer as usize)
-                        .copied()
-                        .unwrap_or(self.slot_stride);
-                    let freq = self.cache.freq_estimate(key);
-                    let src = unsafe {
-                        std::slice::from_raw_parts(
-                            self.prefetch_staging
-                                .mapped
-                                .add((s as usize) * self.slot_stride),
-                            len,
-                        )
-                    };
-                    let _ = t2.demote(key, src, freq);
+                if from_t2 {
+                    self.return_t2_pf_staging(slot);
                 }
-                self.cache.prefetch_cancel(slot);
-                if s != u16::MAX {
-                    self.slot_to_pf_stg[slot] = u16::MAX;
-                    self.pf_stg_busy[s as usize] = false;
+                if was_queued {
+                    self.cache.prefetch_cancel_queued(slot);
+                    self.les_stats.cancelled_stale += 1;
+                } else {
+                    self.cache.prefetch_cancel(slot);
                 }
+                self.release_pf_slot_staging(slot);
             }
-            pool.drain_all();
+            if let Some(pool) = &self.prefetch_pool {
+                pool.drain_all();
+            }
         }
+        self.cache.retire_all_predicted();
+        if let Some(ref t2) = self.ram_tier {
+            t2.retire_all_predicted();
+        }
+        self.last_la_submit = None;
         self.in_flight_demotes.clear();
         self.release_pf_staging();
     }
 
-    /// Retire unconsumed prefetches from layers `<= cur_layer`:
-    /// - On UMA: completed prefetches move to `Ready` in Probation (preserving future-token hits!).
-    /// - On dGPU: unconsumed prefetches for `target_layer <= cur_layer` are cancelled to free
-    ///   staging slots and avoid wasted GPU `cmd_copy` bandwidth (returning T2-sourced experts
-    ///   back to T2 so mispredicted lookaheads do not discard warm T2 entries).
-    fn retire_stale_prefetches(&mut self, cur_layer: usize) {
-        let Some(pool) = &self.prefetch_pool else {
+    /// LES Rule 1 (start-of-layer prefetch hygiene, **100% non-blocking**):
+    /// - Updates the measured layer compute window EMA if we submitted prefetches for `layer`.
+    /// - Cancels **queued** prefetches for stale predictions (`target_layer < layer`, or
+    ///   `target_layer == layer` and `eid` not in `picked_eids`) so they never occupy the single
+    ///   flash queue; never blocks on a stale prefetch that is already `Running`.
+    /// - For experts `layer` **did** pick whose prefetch is still **queued** (not started), cancels
+    ///   it immediately so `plan_single`/`plan_grouped` serves it as a prioritized demand read!
+    /// - Reaps already-`Ready` UMA prefetches into `SlotState::Ready` (0 wait) while keeping
+    ///   future-layer (`target_layer > layer`) warm-up prefetches alive and protected.
+    fn prepare_layer_prefetches(&mut self, layer: usize, picked_eids: &[u32]) {
+        if let Some((tgt, t0)) = self.last_la_submit
+            && tgt == layer
+        {
+            self.gate.record_window_us(t0.elapsed().as_secs_f64() * 1e6);
+            self.last_la_submit = None;
+        }
+        if self.active_pf_slots.is_empty() || self.prefetch_pool.is_none() {
             return;
-        };
+        }
         let is_uma = self.vk.is_uma;
         let mut i = 0usize;
         while i < self.active_pf_slots.len() {
-            let (slot, target_layer) = self.active_pf_slots[i];
-            if is_uma {
+            let (slot, target_layer, eid) = self.active_pf_slots[i];
+            if target_layer > layer {
+                // Future-layer prefetch (e.g. post-prefill warm-up): reap completed UMA slots
+                // into Ready (preserving their prediction protection!) and leave queued/running alone.
+                if is_uma {
+                    let st = self.prefetch_pool.as_ref().unwrap().try_ready(slot);
+                    match st {
+                        PrefetchStatus::Ready => {
+                            self.cache.prefetch_complete(slot);
+                            self.active_pf_slots.swap_remove(i);
+                            continue;
+                        }
+                        PrefetchStatus::Cancelled | PrefetchStatus::Failed(_) => {
+                            self.cache.prefetch_cancel(slot);
+                            self.active_pf_slots.swap_remove(i);
+                            continue;
+                        }
+                        PrefetchStatus::Idle => {
+                            self.active_pf_slots.swap_remove(i);
+                            continue;
+                        }
+                        PrefetchStatus::InFlight => {}
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            let is_picked = target_layer == layer && picked_eids.contains(&eid);
+            let from_t2 = self.slot_pf_from_t2[slot];
+
+            if !is_picked {
+                // Stale prediction for `target_layer <= layer`: cancel if queued, reap if done,
+                // NEVER block if already Running on the I/O thread!
+                if from_t2 {
+                    self.slot_pf_from_t2[slot] = false;
+                    self.return_t2_pf_staging(slot);
+                    self.cache.prefetch_cancel(slot);
+                    self.release_pf_slot_staging(slot);
+                    self.active_pf_slots.swap_remove(i);
+                    continue;
+                }
+                let pool = self.prefetch_pool.as_ref().unwrap();
+                if pool.cancel_slot(slot) {
+                    self.cache.prefetch_cancel_queued(slot);
+                    self.release_pf_slot_staging(slot);
+                    self.les_stats.cancelled_stale += 1;
+                    self.active_pf_slots.swap_remove(i);
+                    continue;
+                }
                 match pool.try_ready(slot) {
+                    PrefetchStatus::Ready => {
+                        if is_uma {
+                            self.cache.prefetch_complete(slot);
+                        } else {
+                            self.cache.prefetch_cancel(slot);
+                            self.release_pf_slot_staging(slot);
+                        }
+                        self.active_pf_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::Cancelled | PrefetchStatus::Failed(_) => {
+                        self.cache.prefetch_cancel(slot);
+                        self.release_pf_slot_staging(slot);
+                        self.active_pf_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::Idle => {
+                        self.release_pf_slot_staging(slot);
+                        self.active_pf_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::InFlight => {
+                        // Actively running on I/O thread: do NOT block; reap on a later layer.
+                        i += 1;
+                        continue;
+                    }
+                }
+            } else {
+                // Needed by `layer`!
+                if from_t2 {
+                    i += 1;
+                    continue;
+                }
+                let pool = self.prefetch_pool.as_ref().unwrap();
+                match pool.try_ready(slot) {
+                    PrefetchStatus::Ready => {
+                        if is_uma {
+                            // Promote to zero-wait Hit before plan_single/plan_grouped!
+                            self.cache.prefetch_complete(slot);
+                            self.active_pf_slots.swap_remove(i);
+                            continue;
+                        }
+                        // On dGPU, keep as PrefetchPending so finish_pending_slot schedules staging->slab copy (0 wait).
+                        i += 1;
+                        continue;
+                    }
+                    PrefetchStatus::InFlight => {
+                        // If still queued (not started), cancel immediately and serve as a
+                        // prioritized demand read (jumps ahead on I/O thread)!
+                        if pool.cancel_slot(slot) {
+                            self.cache.prefetch_cancel_queued(slot);
+                            self.release_pf_slot_staging(slot);
+                            self.les_stats.cancelled_for_demand += 1;
+                            self.active_pf_slots.swap_remove(i);
+                            continue;
+                        }
+                        // Actively running right now: keep as PrefetchPending so finish_pending_slot
+                        // waits ONLY for this single slot!
+                        i += 1;
+                        continue;
+                    }
+                    PrefetchStatus::Cancelled | PrefetchStatus::Failed(_) | PrefetchStatus::Idle => {
+                        self.cache.prefetch_cancel_queued(slot);
+                        self.release_pf_slot_staging(slot);
+                        self.active_pf_slots.swap_remove(i);
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Release remaining T1 and T2 prediction protections for `layer` once `layer` has planned.
+    #[inline]
+    fn retire_layer_predictions(&mut self, layer: usize) {
+        let _ = self.cache.retire_predicted_for_layer(layer);
+        if let Some(ref t2) = self.ram_tier {
+            let _ = t2.retire_predicted_for_layer(layer);
+        }
+    }
+
+    /// Non-blocking harvest of finished or queued-stale prefetches from layers `<= cur_layer`.
+    /// Never calls `cancel_and_wait`: any stale prefetch currently `Running` on the I/O thread
+    /// finishes asynchronously and is reaped on a subsequent layer.
+    fn retire_stale_prefetches(&mut self, cur_layer: usize) {
+        if self.active_pf_slots.is_empty() || self.prefetch_pool.is_none() {
+            return;
+        }
+        let is_uma = self.vk.is_uma;
+        let mut i = 0usize;
+        while i < self.active_pf_slots.len() {
+            let (slot, target_layer, _) = self.active_pf_slots[i];
+            if is_uma {
+                let st = self.prefetch_pool.as_ref().unwrap().try_ready(slot);
+                match st {
                     PrefetchStatus::Ready => {
                         self.cache.prefetch_complete(slot);
                         self.active_pf_slots.swap_remove(i);
@@ -781,9 +970,11 @@ impl VkExpertCache {
                         continue;
                     }
                     PrefetchStatus::InFlight => {
-                        if self.active_pf_slots.len() > VK_PREFETCH_STG_SLOTS {
-                            let _ = pool.cancel_and_wait(slot);
-                            self.cache.prefetch_cancel(slot);
+                        if target_layer <= cur_layer
+                            && self.prefetch_pool.as_ref().unwrap().cancel_slot(slot)
+                        {
+                            self.cache.prefetch_cancel_queued(slot);
+                            self.les_stats.cancelled_stale += 1;
                             self.active_pf_slots.swap_remove(i);
                             continue;
                         }
@@ -795,46 +986,154 @@ impl VkExpertCache {
                 }
             } else if target_layer <= cur_layer {
                 let from_t2 = self.slot_pf_from_t2[slot];
-                self.slot_pf_from_t2[slot] = false;
-                if !from_t2 {
-                    let _ = pool.cancel_and_wait(slot);
+                if from_t2 {
+                    self.slot_pf_from_t2[slot] = false;
+                    self.return_t2_pf_staging(slot);
+                    self.cache.prefetch_cancel(slot);
+                    self.release_pf_slot_staging(slot);
+                    self.active_pf_slots.swap_remove(i);
+                    continue;
                 }
-                self.slot_pending_demote[slot] = None;
-                let s = self.slot_to_pf_stg[slot];
-                if from_t2
-                    && s != u16::MAX
-                    && let Some(ref t2) = self.ram_tier
-                    && let Some(key) = self.cache.slot_key(slot)
-                {
-                    let len = self
-                        .layer_payload_bytes
-                        .get(key.layer as usize)
-                        .copied()
-                        .unwrap_or(self.slot_stride);
-                    let freq = self.cache.freq_estimate(key);
-                    let src = unsafe {
-                        std::slice::from_raw_parts(
-                            self.prefetch_staging
-                                .mapped
-                                .add((s as usize) * self.slot_stride),
-                            len,
-                        )
-                    };
-                    let _ = t2.demote(key, src, freq);
+                let pool = self.prefetch_pool.as_ref().unwrap();
+                if pool.cancel_slot(slot) {
+                    self.cache.prefetch_cancel_queued(slot);
+                    self.release_pf_slot_staging(slot);
+                    self.les_stats.cancelled_stale += 1;
+                    self.active_pf_slots.swap_remove(i);
+                    continue;
                 }
-                self.cache.prefetch_cancel(slot);
-                if s != u16::MAX {
-                    self.slot_to_pf_stg[slot] = u16::MAX;
-                    self.pf_stg_busy[s as usize] = false;
+                match pool.try_ready(slot) {
+                    PrefetchStatus::Ready => {
+                        self.cache.prefetch_cancel(slot);
+                        self.release_pf_slot_staging(slot);
+                        self.active_pf_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::Cancelled | PrefetchStatus::Failed(_) | PrefetchStatus::Idle => {
+                        self.cache.prefetch_cancel(slot);
+                        self.release_pf_slot_staging(slot);
+                        self.active_pf_slots.swap_remove(i);
+                        continue;
+                    }
+                    PrefetchStatus::InFlight => {
+                        // Actively running on I/O thread: never block the main thread!
+                    }
                 }
-                self.active_pf_slots.swap_remove(i);
-                continue;
             }
             i += 1;
         }
     }
 
-    /// Submit `L+1` async prefetches into slots reserved via `ExpertCache::prefetch_reserve`.
+    /// Submit a single non-resident flash prefetch for `(target_layer, eid_u32)`.
+    /// Returns `true` if queued to `PrefetchPool`, `false` if slot/staging/src unavailable.
+    fn submit_one_flash_prefetch(
+        &mut self,
+        weights: &WeightSource,
+        target_layer: usize,
+        en: &ExpertNames,
+        eid_u32: u32,
+    ) -> bool {
+        let is_uma = self.vk.is_uma;
+        let total_len = en.gate_bytes + en.up_bytes + en.down_bytes;
+        let eid = eid_u32 as usize;
+
+        // On dGPU, ensure a host-visible prefetch staging slot is free before reserving.
+        let stg_idx = if !is_uma {
+            match self.pf_stg_busy.iter().position(|&b| !b) {
+                Some(idx) => idx,
+                None => return false,
+            }
+        } else {
+            0
+        };
+
+        let Some((slot, ev_opt)) = self
+            .cache
+            .prefetch_reserve_with_eviction(target_layer, eid_u32)
+        else {
+            return false;
+        };
+        let (slab_idx, byte_off) = self.slot_locs[slot];
+        let dst = if is_uma {
+            unsafe { self.slabs[slab_idx].mapped.add(byte_off) }
+        } else {
+            unsafe { self.prefetch_staging.mapped.add(stg_idx * self.slot_stride) }
+        };
+
+        // Demote any displaced T1 victim to T2 before overwriting (UMA directly; dGPU deferred).
+        if let Some(ref t2) = self.ram_tier {
+            if is_uma {
+                if let Some(ev) = ev_opt {
+                    let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                    let slot_buf = unsafe { std::slice::from_raw_parts(dst, old_len) };
+                    let _ = t2.demote(ev.key, slot_buf, ev.freq);
+                }
+            } else if let Some(ev) = ev_opt {
+                self.slot_pending_demote[slot] = Some((ev.key, ev.freq));
+            }
+        }
+
+        let (src, job_len) = if let Some(ref df) = self.direct_file
+            && en.is_aegon_q2()
+            && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, en, eid)
+            && loc.aligned_4k
+            && loc.payload_len >= total_len
+        {
+            (
+                PrefetchSrc::DirectRead {
+                    file: df.clone(),
+                    offset: loc.file_offset,
+                    payload_len: loc.payload_len,
+                    padded_len: loc.padded_len,
+                },
+                self.slot_stride,
+            )
+        } else {
+            let Ok((g_src, u_src, d_src)) = Self::expert_src_ptrs(weights, target_layer, en, eid)
+            else {
+                self.cache.prefetch_cancel_queued(slot);
+                return false;
+            };
+            let src = if en.is_aegon_q2() {
+                PrefetchSrc::Mmap {
+                    ptr: g_src,
+                    len: total_len,
+                }
+            } else {
+                PrefetchSrc::MmapSegments {
+                    segments: [
+                        (g_src, en.gate_bytes),
+                        (u_src, en.up_bytes),
+                        (d_src, en.down_bytes),
+                    ],
+                    count: 3,
+                }
+            };
+            (src, total_len)
+        };
+        let job = PrefetchJob {
+            slot,
+            src,
+            dst,
+            len: job_len,
+        };
+        let submitted = unsafe { self.prefetch_pool.as_ref().unwrap().submit(job) };
+        if submitted.is_ok() {
+            if !is_uma {
+                self.pf_stg_busy[stg_idx] = true;
+                self.slot_to_pf_stg[slot] = stg_idx as u16;
+            }
+            self.active_pf_slots.push((slot, target_layer, eid_u32));
+            true
+        } else {
+            self.cache.prefetch_cancel_queued(slot);
+            false
+        }
+    }
+
+    /// Submit confidence-gated `L+1` async prefetches (LES Rules 2 & 3).
+    /// - Experts already in T1 or T2 cost 0 flash I/O and are simply protected from eviction.
+    /// - Non-resident experts are gated by `prob * p_lands >= min_expected_prob` and `max_per_layer`.
     /// Must be called AFTER `vk.submit_async()` of layer `L`'s final batch (while layer `L` slots
     /// remain pinned under `current_epoch`, guaranteeing zero clobbering of in-use GPU slots!).
     fn submit_lookahead_prefetches(
@@ -843,147 +1142,150 @@ impl VkExpertCache {
         target_layer: usize,
         en: &ExpertNames,
         predicted_eids: &[u32],
+        predicted_probs: &[f32],
     ) {
-        if !self.lookahead {
+        if !self.lookahead || self.prefetch_pool.is_none() {
             return;
         }
-        let Some(pool) = &self.prefetch_pool else {
-            return;
+        let (ema_read_us, io_depth_base) = {
+            let pool = self.prefetch_pool.as_ref().unwrap();
+            (pool.ema_read_us(), pool.pending_io_depth())
         };
-        let is_uma = self.vk.is_uma;
-        let total_len = en.gate_bytes + en.up_bytes + en.down_bytes;
-        for &eid_u32 in predicted_eids {
-            let eid = eid_u32 as usize;
-            // On dGPU, ensure a host-visible prefetch staging slot is free before reserving.
-            let stg_idx = if !is_uma {
-                match self.pf_stg_busy.iter().position(|&b| !b) {
-                    Some(idx) => idx,
-                    None => break,
-                }
-            } else {
-                0
-            };
+        let window_us = self.gate.layer_window_us();
+        let mut submitted_here = 0usize;
 
-            let Some((slot, ev_opt)) = self
-                .cache
-                .prefetch_reserve_with_eviction(target_layer, eid_u32)
-            else {
+        for (&eid_u32, &prob) in predicted_eids.iter().zip(predicted_probs.iter()) {
+            // 1. Already in T1: protect from eviction at 0 I/O cost.
+            if self.cache.peek(target_layer, eid_u32).is_some() {
+                let _ = self.cache.protect_predicted(target_layer, eid_u32);
+                self.les_stats.resident_protected += 1;
                 continue;
-            };
-            let (slab_idx, byte_off) = self.slot_locs[slot];
-            let dst = if is_uma {
-                unsafe { self.slabs[slab_idx].mapped.add(byte_off) }
-            } else {
-                unsafe { self.prefetch_staging.mapped.add(stg_idx * self.slot_stride) }
-            };
-
-            // Lookup order on a T1 miss: T2 hit -> memcpy (and free T2 copy); else flash.
-            if let Some(ref t2) = self.ram_tier {
-                let new_key = ExpertKey::new(target_layer, eid_u32);
-                if is_uma {
-                    let slot_buf = unsafe { std::slice::from_raw_parts_mut(dst, self.slot_stride) };
-                    let hit = if let Some(ev) = ev_opt {
-                        let old_len = self.payload_len_for_layer(ev.key.layer as usize);
-                        swap_or_demote_ram_tier(
-                            Some(t2.as_ref()),
-                            ev.key,
-                            ev.freq,
-                            old_len,
-                            new_key,
-                            total_len,
-                            slot_buf,
-                            true,
-                        )
-                    } else {
-                        try_promote_from_ram_tier(
-                            Some(t2.as_ref()),
-                            new_key,
-                            &mut slot_buf[..total_len],
-                            true,
-                        )
-                    };
-                    if hit {
-                        self.cache.prefetch_complete(slot);
-                        continue;
-                    }
-                } else {
-                    if let Some(ev) = ev_opt {
-                        self.slot_pending_demote[slot] = Some((ev.key, ev.freq));
-                    }
-                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, total_len) };
-                    if try_promote_from_ram_tier(Some(t2.as_ref()), new_key, dst_slice, true) {
-                        self.pf_stg_busy[stg_idx] = true;
-                        self.slot_to_pf_stg[slot] = stg_idx as u16;
-                        self.slot_pf_from_t2[slot] = true;
-                        self.active_pf_slots.push((slot, target_layer));
-                        continue;
-                    }
-                }
             }
-
-            let (src, job_len) = if let Some(ref df) = self.direct_file
-                && en.is_aegon_q2()
-                && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, en, eid)
-                && loc.aligned_4k
-                && loc.payload_len >= total_len
+            // 2. Already in T2: protect in T2 at 0 flash I/O / 0 T1 eviction cost!
+            if let Some(ref t2) = self.ram_tier
+                && t2.contains_and_protect(ExpertKey::new(target_layer, eid_u32))
             {
-                (
-                    PrefetchSrc::DirectRead {
-                        file: df.clone(),
-                        offset: loc.file_offset,
-                        payload_len: loc.payload_len,
-                        padded_len: loc.padded_len,
-                    },
-                    self.slot_stride,
-                )
-            } else {
-                let Ok((g_src, u_src, d_src)) =
-                    Self::expert_src_ptrs(weights, target_layer, en, eid)
-                else {
-                    self.slot_pending_demote[slot] = None;
-                    self.cache.prefetch_cancel(slot);
-                    continue;
-                };
-                let src = if en.is_aegon_q2() {
-                    PrefetchSrc::Mmap {
-                        ptr: g_src,
-                        len: total_len,
-                    }
-                } else {
-                    PrefetchSrc::MmapSegments {
-                        segments: [
-                            (g_src, en.gate_bytes),
-                            (u_src, en.up_bytes),
-                            (d_src, en.down_bytes),
-                        ],
-                        count: 3,
-                    }
-                };
-                (src, total_len)
-            };
-            let job = PrefetchJob {
-                slot,
-                src,
-                dst,
-                len: job_len,
-            };
-            let submitted = unsafe { pool.submit(job) };
-            if submitted.is_ok() {
-                if !is_uma {
-                    self.pf_stg_busy[stg_idx] = true;
-                    self.slot_to_pf_stg[slot] = stg_idx as u16;
-                }
-                self.active_pf_slots.push((slot, target_layer));
-            } else {
-                self.slot_pending_demote[slot] = None;
-                self.cache.prefetch_cancel(slot);
+                self.les_stats.resident_protected += 1;
+                continue;
+            }
+            // 3. Needs flash read: apply confidence × timing gate.
+            if !self.gate.should_prefetch_flash(
+                prob,
+                ema_read_us,
+                io_depth_base + submitted_here,
+                window_us,
+                submitted_here,
+            ) {
+                self.les_stats.gated_out += 1;
+                continue;
+            }
+            if self.submit_one_flash_prefetch(weights, target_layer, en, eid_u32) {
+                submitted_here += 1;
+                self.les_stats.submitted += 1;
             }
         }
+
+        let t2_prot = self
+            .ram_tier
+            .as_ref()
+            .map(|t| t.pred_protected_count())
+            .unwrap_or(0);
+        self.les_stats
+            .observe_protected(self.cache.pred_protected_count(), t2_prot);
+        self.last_la_submit = Some((target_layer, std::time::Instant::now()));
+    }
+
+    /// LES Rule 4 (prediction-guided warm-up at the end of prefill):
+    /// Uses the last prefill token's per-layer router probabilities to protect already-resident
+    /// experts and queue top non-resident experts (layer 0 first, within the gate) so decode
+    /// token 1 does not start cold. 100% lossless: only affects what is cached.
+    fn submit_warmup_prefetches(
+        &mut self,
+        weights: &WeightSource,
+        expert_names: &[ExpertNames],
+        per_layer_preds: &[Vec<(u32, f32)>],
+    ) {
+        if !self.lookahead || self.prefetch_pool.is_none() || per_layer_preds.is_empty() {
+            return;
+        }
+        // Clear any leftover prefill protections and cancel queued prefill prefetches (non-blocking).
+        self.cache.retire_all_predicted();
+        if let Some(ref t2) = self.ram_tier {
+            t2.retire_all_predicted();
+        }
+        self.retire_stale_prefetches(usize::MAX);
+        self.last_la_submit = None;
+
+        // First protect top already-resident T1/T2 experts across early layers.
+        let per_layer_prot_cap = self.gate.cfg.warmup_max_per_layer.max(2);
+        for (layer, preds) in per_layer_preds.iter().enumerate() {
+            let mut protected_in_layer = 0usize;
+            for &(eid, _prob) in preds {
+                if protected_in_layer >= per_layer_prot_cap {
+                    break;
+                }
+                if self.cache.peek(layer, eid).is_some() {
+                    if self.cache.protect_predicted(layer, eid) {
+                        self.les_stats.resident_protected += 1;
+                        protected_in_layer += 1;
+                    }
+                } else if let Some(ref t2) = self.ram_tier
+                    && t2.contains_and_protect(ExpertKey::new(layer, eid))
+                {
+                    self.les_stats.resident_protected += 1;
+                    protected_in_layer += 1;
+                }
+            }
+        }
+
+        // Plan flash warm-up prefetches in layer order 0, 1, 2, ... within gate & staging budget.
+        let max_flash = if self.vk.is_uma {
+            self.gate.cfg.warmup_max_total
+        } else {
+            let free_stg = self.pf_stg_busy.iter().filter(|&&b| !b).count();
+            free_stg
+                .min(VK_PREFETCH_STG_SLOTS / 2)
+                .min(self.gate.cfg.warmup_max_total)
+        };
+        let (ema_read_us, io_depth) = {
+            let pool = self.prefetch_pool.as_ref().unwrap();
+            (pool.ema_read_us(), pool.pending_io_depth())
+        };
+        let cache_ref = &self.cache;
+        let t2_ref = self.ram_tier.as_deref();
+        let candidates = plan_prefill_warmup(
+            per_layer_preds,
+            &self.gate,
+            ema_read_us,
+            io_depth,
+            max_flash,
+            |l, e| {
+                cache_ref.peek(l, e).is_some()
+                    || t2_ref.is_some_and(|t2| t2.contains(ExpertKey::new(l, e)))
+            },
+        );
+
+        for cand in candidates {
+            if let Some(en) = expert_names.get(cand.layer)
+                && self.submit_one_flash_prefetch(weights, cand.layer, en, cand.expert)
+            {
+                self.les_stats.warmup_submitted += 1;
+                self.les_stats.submitted += 1;
+            }
+        }
+        let t2_prot = self
+            .ram_tier
+            .as_ref()
+            .map(|t| t.pred_protected_count())
+            .unwrap_or(0);
+        self.les_stats
+            .observe_protected(self.cache.pred_protected_count(), t2_prot);
     }
 
     /// Complete a demanded `PrefetchPending(slot)` according to the ownership handoff protocol:
-    /// `pool.wait_slot(slot)` (Acquire sync) -> on `Ready`, schedule dGPU staging copy (if `!is_uma`),
-    /// on `Cancelled`/`Failed`, try T2 then fill synchronously -> `cache.prefetch_complete(slot)`.
+    /// waits ONLY for this single slot (timing any actual main-thread wait) -> on `Ready`,
+    /// schedules dGPU staging copy (if `!is_uma`), on `Cancelled`/`Failed`, tries T2 then fills
+    /// synchronously -> `cache.prefetch_complete(slot)`.
     fn finish_pending_slot(
         &mut self,
         weights: &WeightSource,
@@ -997,11 +1299,25 @@ impl VkExpertCache {
         let outcome = if from_t2 {
             PrefetchOutcome::Ready
         } else if let Some(pool) = &self.prefetch_pool {
-            pool.wait_slot(info.slot)
+            match pool.try_ready(info.slot) {
+                PrefetchStatus::Ready => PrefetchOutcome::Ready,
+                PrefetchStatus::InFlight => {
+                    let t_wait = std::time::Instant::now();
+                    let out = pool.wait_slot(info.slot);
+                    self.les_stats.wait_ns += t_wait.elapsed().as_nanos() as u64;
+                    self.les_stats.wait_events += 1;
+                    out
+                }
+                _ => pool.wait_slot(info.slot),
+            }
         } else {
             PrefetchOutcome::Cancelled
         };
-        if let Some(pos) = self.active_pf_slots.iter().position(|&(s, _)| s == info.slot) {
+        if let Some(pos) = self
+            .active_pf_slots
+            .iter()
+            .position(|&(s, _, _)| s == info.slot)
+        {
             self.active_pf_slots.swap_remove(pos);
         }
         let is_uma = self.vk.is_uma;
@@ -1045,6 +1361,7 @@ impl VkExpertCache {
                 false,
             );
             if !t2_hit {
+                self.les_stats.demand_flash_reads += 1;
                 if let (Some(df), Some(pool)) = (&self.direct_file, &self.prefetch_pool)
                     && en.is_aegon_q2()
                     && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, info.eid)
@@ -1107,6 +1424,9 @@ impl VkExpertCache {
         for (k, &(eid, _)) in selected.iter().enumerate() {
             eids[k] = eid as u32;
         }
+        // Start-of-layer LES prefetch hygiene: cancel queued stale & queued-demanded prefetches
+        // before planning so demand reads jump ahead on the single I/O thread!
+        self.prepare_layer_prefetches(layer, &eids[..top_k]);
         let mut decisions = [SlotDecision::Hit(0); 16];
         if let Err(CacheError::InsufficientCapacity { .. }) =
             self.cache.plan_single(layer, &eids[..top_k], &mut decisions[..top_k])
@@ -1116,6 +1436,7 @@ impl VkExpertCache {
                 .plan_single(layer, &eids[..top_k], &mut decisions[..top_k])
                 .map_err(|e| format!("ExpertCache::plan_single failed: {e:?}"))?;
         }
+        self.retire_layer_predictions(layer);
 
         let is_uma = self.vk.is_uma;
         let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
@@ -1179,7 +1500,7 @@ impl VkExpertCache {
                             .map(|p| p.try_ready(slot) == PrefetchStatus::Ready)
                             .unwrap_or(false);
                     if instant_uma_ready {
-                        if let Some(pos) = self.active_pf_slots.iter().position(|&(s, _)| s == slot)
+                        if let Some(pos) = self.active_pf_slots.iter().position(|&(s, _, _)| s == slot)
                         {
                             self.active_pf_slots.swap_remove(pos);
                         }
@@ -1394,7 +1715,7 @@ impl VkExpertCache {
     /// - Legacy unaligned `.aegon` / GGUF / `AEGON_MOE_DIRECT_IO=0`: exact existing `MADV_WILLNEED`
     ///   + multi-threaded `CpuPool` mmap copy.
     fn execute_miss_jobs(
-        &self,
+        &mut self,
         pool: &CpuPool,
         jobs: &[MissJob],
         g_len: usize,
@@ -1405,6 +1726,7 @@ impl VkExpertCache {
         if jobs.is_empty() {
             return Ok(());
         }
+        self.les_stats.demand_flash_reads += jobs.len() as u64;
         if let (Some(df), Some(dio_pool)) = (&self.direct_file, &self.prefetch_pool)
             && is_contiguous
             && jobs.iter().all(|j| j.aligned_4k)
@@ -2166,7 +2488,10 @@ pub struct Qwen4MoeVulkanSession {
     grouped_plan: GroupedPlan,
     pred_hidden: Vec<f32>,
     pred_eids: Vec<u32>,
+    pred_probs: Vec<f32>,
     pred_scratch: Vec<f32>,
+    prefill_last_preds: Vec<Vec<(u32, f32)>>,
+    recording_prefill_preds: bool,
     ple_state: Option<PleState>,
     // Lazily allocated speculative verify workspace & rollback snapshots (each snap VkBuf <= 63 MiB!)
     verify_ws: Option<BatchWorkspace>,
@@ -2431,7 +2756,10 @@ impl Qwen4MoeVulkanSession {
             grouped_plan: GroupedPlan::with_capacity(cfg.num_experts, 64 * top_k),
             pred_hidden: vec![0.0f32; hs],
             pred_eids: vec![0u32; top_k],
+            pred_probs: vec![0.0f32; top_k],
             pred_scratch: Vec::with_capacity(hs),
+            prefill_last_preds: vec![Vec::new(); cfg.num_hidden_layers],
+            recording_prefill_preds: false,
             ple_state,
             verify_ws: None,
             verify_snap_bufs: Vec::new(),
@@ -2499,6 +2827,10 @@ impl Qwen4MoeVulkanSession {
 
     pub fn reset(&mut self) {
         self.expert_cache.cancel_all_prefetches();
+        for v in &mut self.prefill_last_preds {
+            v.clear();
+        }
+        self.recording_prefill_preds = false;
         self.pos = 0;
         self.verify_ple_snaps_valid = false;
         self.logits_valid = false;
@@ -2933,20 +3265,22 @@ impl Qwen4MoeVulkanSession {
         Ok(())
     }
 
-    /// Predict layer `l + 1`'s top-k experts from `self.pred_hidden` (snapshotted before GPU submit)
-    /// and submit async `PrefetchPool` jobs into reserved slots while GPU runs layer `l`'s final batch.
+    /// Predict layer `l + 1`'s top-k experts + softmax probabilities from `self.pred_hidden`
+    /// (snapshotted before GPU submit) and submit confidence-gated async `PrefetchPool` jobs
+    /// while GPU runs layer `l`'s final batch.
     fn submit_next_layer_lookahead(&mut self, model: &Qwen4MoeVulkanModel, l: usize) {
         if !self.lookahead || l + 1 >= model.cfg.num_hidden_layers {
             return;
         }
         let next_l = l + 1;
-        let n_pred = predict_router_topk_with_scores(
+        let n_pred = predict_router_topk_with_probs(
             &self.pred_hidden,
             None,
             model.cfg.rms_norm_eps,
             &model.routers_f32[next_l],
             model.cfg.num_experts,
             &mut self.pred_eids,
+            &mut self.pred_probs,
             None,
             &mut self.pred_scratch,
         );
@@ -2955,6 +3289,7 @@ impl Qwen4MoeVulkanSession {
             next_l,
             &model.expert_names[next_l],
             &self.pred_eids[..n_pred],
+            &self.pred_probs[..n_pred],
         );
     }
 
@@ -3338,6 +3673,13 @@ impl Qwen4MoeVulkanSession {
                             ins -= 1;
                         }
                         selected[ins] = (eid, p);
+                    }
+                }
+                if self.recording_prefill_preds {
+                    let slot_vec = &mut self.prefill_last_preds[l];
+                    slot_vec.clear();
+                    for &(eid, raw_p) in &selected[..top_k] {
+                        slot_vec.push((eid as u32, raw_p));
                     }
                 }
                 let top_sum: f32 = selected[..top_k].iter().map(|&(_, w)| w).sum();
@@ -5265,6 +5607,13 @@ impl Qwen4MoeVulkanSession {
                         selected[ins] = (eid, p);
                     }
                 }
+                if logits_mode == LogitsMode::LastOnly && t + 1 == b {
+                    let slot_vec = &mut self.prefill_last_preds[l];
+                    slot_vec.clear();
+                    for &(eid, raw_p) in &selected[..top_k] {
+                        slot_vec.push((eid as u32, raw_p));
+                    }
+                }
                 let top_sum: f32 = selected[..top_k].iter().map(|&(_, w)| w).sum();
                 let inv_t = if top_sum > 0.0 { 1.0 / top_sum } else { 1.0 };
                 for k in 0..top_k {
@@ -5287,6 +5636,12 @@ impl Qwen4MoeVulkanSession {
 
             self.total_routed_assignments += n_assigns as u64;
             self.total_unique_expert_reads += unique_eids.len() as u64;
+
+            // Start-of-layer LES prefetch hygiene before grouped waves for layer `l`.
+            {
+                let picked_u32: Vec<u32> = unique_eids.iter().map(|&e| e as u32).collect();
+                self.expert_cache.prepare_layer_prefetches(l, &picked_u32);
+            }
 
             let en = &model.expert_names[l];
             let max_wave = self.expert_cache.max_resolve_wave();
@@ -5376,7 +5731,7 @@ impl Qwen4MoeVulkanSession {
                                 .expert_cache
                                 .active_pf_slots
                                 .iter()
-                                .position(|&(s, _)| s == grp.slot)
+                                .position(|&(s, _, _)| s == grp.slot)
                             {
                                 self.expert_cache.active_pf_slots.swap_remove(pos);
                             }
@@ -5857,6 +6212,7 @@ impl Qwen4MoeVulkanSession {
                 Ok(())
             })();
             self.grouped_plan = grouped_plan;
+            self.expert_cache.retire_layer_predictions(l);
             wave_res?;
         }
 
@@ -5963,6 +6319,9 @@ impl Qwen4MoeVulkanSession {
             return Err("context length exceeded".into());
         }
         self.recheck_turn_headroom();
+        for v in &mut self.prefill_last_preds {
+            v.clear();
+        }
         let batch_cap = std::env::var("AEGON_VK_MOE_PREFILL_B")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -5971,8 +6330,18 @@ impl Qwen4MoeVulkanSession {
 
         if batch_cap == 1 || tokens.len() == 1 {
             for (i, &tok) in tokens.iter().enumerate() {
-                self.forward_token(tok, i + 1 == tokens.len())?;
+                let is_last = i + 1 == tokens.len();
+                self.recording_prefill_preds = is_last;
+                let r = self.forward_token(tok, is_last);
+                self.recording_prefill_preds = false;
+                r?;
             }
+            let model = Arc::clone(&self.model);
+            self.expert_cache.submit_warmup_prefetches(
+                &model.weights,
+                &model.expert_names,
+                &self.prefill_last_preds,
+            );
             return Ok(());
         }
 
@@ -5985,7 +6354,10 @@ impl Qwen4MoeVulkanSession {
                 let b = (tokens.len() - offset).min(bmax);
                 let is_final = offset + b == tokens.len();
                 if b == 1 {
-                    self.forward_token(tokens[offset], is_final)?;
+                    self.recording_prefill_preds = is_final;
+                    let r = self.forward_token(tokens[offset], is_final);
+                    self.recording_prefill_preds = false;
+                    r?;
                 } else {
                     self.run_batch_chunk(
                         &ws,
@@ -6004,6 +6376,13 @@ impl Qwen4MoeVulkanSession {
             Ok(())
         })();
         ws.free(&model.vk);
+        if res.is_ok() {
+            self.expert_cache.submit_warmup_prefetches(
+                &model.weights,
+                &model.expert_names,
+                &self.prefill_last_preds,
+            );
+        }
         res
     }
 
@@ -6772,11 +7151,20 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
 
 impl Drop for Qwen4MoeVulkanSession {
     fn drop(&mut self) {
+        // Snapshot live stats before teardown cancellation so Drop doesn't distort counters.
+        let st = self.expert_cache.stats();
+        let les = self.expert_cache.les_stats;
+        let t1_prot = self.expert_cache.cache.pred_protected_count();
+        let t2_prot = self
+            .expert_cache
+            .ram_tier
+            .as_ref()
+            .map(|t| t.pred_protected_count())
+            .unwrap_or(0);
         // Stop/drain all async prefetch workers BEFORE freeing any buffers or dropping model mmap!
         self.expert_cache.cancel_all_prefetches();
         if self.profile && self.prof_tokens > 0 {
             let n = self.prof_tokens as f64;
-            let st = self.expert_cache.stats();
             eprintln!(
                 "[Qwen4-VK Profile] tokens={} slots={} ({} MiB) | avg/tok: gpu={:.1}ms miss_io={:.1}ms ple={:.1}ms | cache hit={:.1}% ({}/{}) evict={} promo={} | lookahead={} pf_issued={} pf_hits={} pf_wasted={} pf_hit_rate={:.1}%",
                 self.prof_tokens,
@@ -6826,6 +7214,38 @@ impl Drop for Qwen4MoeVulkanSession {
             } else {
                 eprintln!("[aegon-t2 vk] disabled");
             }
+            let gate_cfg = self.expert_cache.gate.cfg;
+            eprintln!(
+                "[aegon-les vk] gate={} min_p={:.3} max={} | pf/tok: sub={:.2} used={:.2} waste={:.2} cancel={:.2} gated={:.2} res_prot={:.2} (tot sub={} used={} waste={} cancel={} [stale={} dem={}]) | prot_slots: t1={}(peak={}) t2={}(peak={}) | pf_wait={:.3}ms/tok ({}x) | demand_reads={:.2}/tok (tot={}) | warmup_sub={}",
+                gate_cfg.enabled as u8,
+                gate_cfg.min_expected_prob,
+                if gate_cfg.max_per_layer == usize::MAX {
+                    "unlim".to_string()
+                } else {
+                    gate_cfg.max_per_layer.to_string()
+                },
+                les.submitted as f64 / n,
+                st.prefetch_hits as f64 / n,
+                st.prefetch_wasted as f64 / n,
+                st.prefetch_cancelled as f64 / n,
+                les.gated_out as f64 / n,
+                les.resident_protected as f64 / n,
+                les.submitted,
+                st.prefetch_hits,
+                st.prefetch_wasted,
+                st.prefetch_cancelled,
+                les.cancelled_stale,
+                les.cancelled_for_demand,
+                t1_prot,
+                les.peak_t1_protected,
+                t2_prot,
+                les.peak_t2_protected,
+                (les.wait_ns as f64 / 1e6) / n,
+                les.wait_events,
+                les.demand_flash_reads as f64 / n,
+                les.demand_flash_reads,
+                les.warmup_submitted,
+            );
         }
         if self.logits_hash_enabled && self.logits_hash_steps > 0 {
             eprintln!(
