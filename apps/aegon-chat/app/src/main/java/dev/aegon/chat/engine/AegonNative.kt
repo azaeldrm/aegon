@@ -86,6 +86,10 @@ object AegonNative {
     const val PACK_PROFILE_Q3_M = 1
     const val PACK_PROFILE_Q3_S = 2
 
+    const val SPECULATIVE_DEFAULT = 0
+    const val SPECULATIVE_ON = 1
+    const val SPECULATIVE_OFF = 2
+
     const val IMAGE_MARKER = "<__aegon_image__>"
 
     const val TRIM_LEVEL_MODERATE = 10
@@ -109,9 +113,6 @@ object AegonNative {
     external fun nativeTrimMemory(level: Int): Long
 
     @JvmStatic
-    external fun nativeSetEnv(name: String, value: String?, overwrite: Boolean): Boolean
-
-    @JvmStatic
     external fun nativeGetLastError(): String
 
     @JvmStatic
@@ -119,6 +120,9 @@ object AegonNative {
         backend: Int,
         numThreads: Int,
         dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
     ): Long
 
     @JvmStatic
@@ -144,6 +148,7 @@ object AegonNative {
         topP: Float,
         topK: Int,
         seed: Long,
+        speculativeMode: Int,
     ): Long
 
     @JvmStatic

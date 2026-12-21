@@ -10,8 +10,8 @@ import java.io.FileOutputStream
 
 /**
  * Extracts the bundled Hexagon v75 ELF32 skeleton (`assets/dsp/libaegon_dsp_skel.so`)
- * into app-private storage (`filesDir/dsp/libaegon_dsp_skel.so`) so FastRPC / `libcdsprpc.so`
- * can discover it via `ADSP_LIBRARY_PATH` / `DSP_LIBRARY_PATH`.
+ * into app-private storage (`filesDir/dsp/libaegon_dsp_skel.so`) so `aegon_engine_create`
+ * can pass `dsp_lib_dir` to FastRPC / `libcdsprpc.so`.
  *
  * Android PackageManager rejects ELF32 binaries inside `jniLibs/arm64-v8a/`, so the DSP
  * skeleton must be packaged under `assets/dsp/` and extracted on demand.

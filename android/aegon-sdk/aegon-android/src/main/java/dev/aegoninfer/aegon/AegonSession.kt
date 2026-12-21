@@ -373,6 +373,7 @@ public class AegonSession internal constructor(
                 topP = options.topP,
                 topK = options.topK,
                 seed = options.seed,
+                speculativeMode = options.speculativeMode.nativeCode,
             )
             return AegonSession(sessionPtr = ptr, options = options, native = model.native)
         }

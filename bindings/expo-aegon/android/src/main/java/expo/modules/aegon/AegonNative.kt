@@ -91,6 +91,10 @@ internal object AegonNative {
   const val PACK_PROFILE_Q3_M = 1
   const val PACK_PROFILE_Q3_S = 2
 
+  const val SPECULATIVE_DEFAULT = 0
+  const val SPECULATIVE_ON = 1
+  const val SPECULATIVE_OFF = 2
+
   const val IMAGE_MARKER = "<__aegon_image__>"
 
   init {
@@ -101,16 +105,16 @@ internal object AegonNative {
   }
 
   @JvmStatic
-  external fun nativeSetEnv(name: String, value: String?, overwrite: Boolean): Boolean
-
-  @JvmStatic
   external fun nativeGetLastError(): String
 
   @JvmStatic
   external fun nativeCreateEngine(
     backend: Int,
     numThreads: Int,
-    dspLibDir: String?
+    dspLibDir: String?,
+    vkCachePath: String?,
+    maxContextLen: Int,
+    speculativeMode: Int
   ): Long
 
   @JvmStatic
@@ -135,7 +139,8 @@ internal object AegonNative {
     temperature: Float,
     topP: Float,
     topK: Int,
-    seed: Long
+    seed: Long,
+    speculativeMode: Int
   ): Long
 
   @JvmStatic

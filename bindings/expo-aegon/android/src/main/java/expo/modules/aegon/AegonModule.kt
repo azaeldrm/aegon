@@ -28,8 +28,25 @@ class AegonModule : Module() {
   companion object {
     private const val INFERENCE_STACK_SIZE_BYTES = 8L * 1024L * 1024L
     private const val PACKER_STACK_SIZE_BYTES = 8L * 1024L * 1024L
-    private const val DSP_SEARCH_SUFFIX = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
     private const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
+
+    private fun parseSpeculativeMode(value: Any?): Int = when (value) {
+      null -> AegonNative.SPECULATIVE_DEFAULT
+      is Boolean -> if (value) AegonNative.SPECULATIVE_ON else AegonNative.SPECULATIVE_OFF
+      is String -> when (value.lowercase()) {
+        "", "default" -> AegonNative.SPECULATIVE_DEFAULT
+        "on", "true", "1" -> AegonNative.SPECULATIVE_ON
+        "off", "false", "0" -> AegonNative.SPECULATIVE_OFF
+        else -> throw IllegalArgumentException("Unsupported Aegon speculativeMode: '$value'")
+      }
+      is Number -> when (value.toInt()) {
+        AegonNative.SPECULATIVE_DEFAULT -> AegonNative.SPECULATIVE_DEFAULT
+        AegonNative.SPECULATIVE_ON -> AegonNative.SPECULATIVE_ON
+        AegonNative.SPECULATIVE_OFF -> AegonNative.SPECULATIVE_OFF
+        else -> throw IllegalArgumentException("Unsupported Aegon speculativeMode: $value")
+      }
+      else -> throw IllegalArgumentException("Unsupported Aegon speculativeMode: '$value'")
+    }
 
     private fun parseBackend(name: String?): Int = when (name?.lowercase()) {
       null, "", "auto" -> AegonNative.BACKEND_AUTO
@@ -181,16 +198,6 @@ class AegonModule : Module() {
     runOnExecutor(inferenceExecutor, promise, block)
   }
 
-  private fun configureNativeEnv(context: Context, dspLibDir: String?) {
-    if (!dspLibDir.isNullOrBlank()) {
-      val searchPath = "$dspLibDir$DSP_SEARCH_SUFFIX"
-      AegonNative.nativeSetEnv("ADSP_LIBRARY_PATH", searchPath, true)
-      AegonNative.nativeSetEnv("DSP_LIBRARY_PATH", searchPath, true)
-    }
-    val vkCacheFile = File(context.cacheDir, VK_CACHE_FILENAME)
-    AegonNative.nativeSetEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, false)
-  }
-
   private fun executeGenerate(
     sessionId: String,
     prompt: String,
@@ -287,11 +294,23 @@ class AegonModule : Module() {
         val explicitDspDir = (options?.get("dspLibDir") as? String)
           ?.takeIf { it.isNotBlank() }
           ?.let(::normalizeLocalPath)
+        val explicitVkCache = (options?.get("vkCachePath") as? String)
+          ?.takeIf { it.isNotBlank() }
+          ?.let(::normalizeLocalPath)
+        val maxContextLen = (options?.get("maxContextLen") as? Number)?.toInt() ?: 0
+        val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
 
         val dspLibDir = explicitDspDir ?: DspAssets.ensureExtracted(context)
-        configureNativeEnv(context, dspLibDir)
+        val vkCachePath = explicitVkCache ?: File(context.cacheDir, VK_CACHE_FILENAME).absolutePath
 
-        val enginePtr = AegonNative.nativeCreateEngine(backend, numThreads, dspLibDir)
+        val enginePtr = AegonNative.nativeCreateEngine(
+          backend,
+          numThreads,
+          dspLibDir,
+          vkCachePath,
+          maxContextLen,
+          speculativeMode
+        )
         val handle = nextHandle("eng")
         engines[handle] = enginePtr
         handle
@@ -346,6 +365,7 @@ class AegonModule : Module() {
         val topP = (options?.get("topP") as? Number)?.toFloat() ?: 0.95f
         val topK = (options?.get("topK") as? Number)?.toInt() ?: 64
         val seed = (options?.get("seed") as? Number)?.toLong() ?: 0L
+        val speculativeMode = parseSpeculativeMode(options?.get("speculativeMode"))
 
         val sessionPtr = AegonNative.nativeCreateSession(
           modelPtr,
@@ -353,7 +373,8 @@ class AegonModule : Module() {
           temperature,
           topP,
           topK,
-          seed
+          seed,
+          speculativeMode
         )
         val handle = nextHandle("ses")
         sessions[handle] = sessionPtr

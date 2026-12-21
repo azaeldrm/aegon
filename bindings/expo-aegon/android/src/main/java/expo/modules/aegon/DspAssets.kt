@@ -11,8 +11,8 @@ import java.security.MessageDigest
 
 /**
  * Extracts the bundled Hexagon v75 ELF32 skeleton (`assets/dsp/libaegon_dsp_skel.so`)
- * into private app storage (`filesDir/aegon_dsp/libaegon_dsp_skel.so`) so FastRPC /
- * `libcdsprpc.so` can discover it via `dsp_lib_dir` and `ADSP_LIBRARY_PATH`.
+ * into private app storage (`filesDir/aegon_dsp/libaegon_dsp_skel.so`) so `aegon_engine_create`
+ * can pass `dsp_lib_dir` to FastRPC / `libcdsprpc.so`.
  *
  * Uses a content-addressed size + SHA-256 freshness check so dev rebuilds, APK updates
  * with unchanged versionCode, or truncated/corrupted files on disk are always refreshed.

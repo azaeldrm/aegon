@@ -40,9 +40,15 @@ data class EngineState(
 }
 
 internal interface AegonNativeBridge {
-    fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean
     fun getLastError(): String
-    fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long
+    fun createEngine(
+        backend: Int,
+        numThreads: Int,
+        dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
+    ): Long
     fun destroyEngine(enginePtr: Long)
     fun loadModel(enginePtr: Long, modelPath: String): Long
     fun freeModel(modelPtr: Long)
@@ -54,6 +60,7 @@ internal interface AegonNativeBridge {
         topP: Float,
         topK: Int,
         seed: Long,
+        speculativeMode: Int,
     ): Long
     fun setDraftModel(sessionPtr: Long, draftDir: String): Int
     fun resetSession(sessionPtr: Long)
@@ -81,11 +88,22 @@ internal interface AegonNativeBridge {
 }
 
 private object DefaultAegonNativeBridge : AegonNativeBridge {
-    override fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean =
-        AegonNative.nativeSetEnv(name, value, overwrite)
     override fun getLastError(): String = AegonNative.nativeGetLastError()
-    override fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long =
-        AegonNative.nativeCreateEngine(backend, numThreads, dspLibDir)
+    override fun createEngine(
+        backend: Int,
+        numThreads: Int,
+        dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
+    ): Long = AegonNative.nativeCreateEngine(
+        backend,
+        numThreads,
+        dspLibDir,
+        vkCachePath,
+        maxContextLen,
+        speculativeMode,
+    )
     override fun destroyEngine(enginePtr: Long) = AegonNative.nativeDestroyEngine(enginePtr)
     override fun loadModel(enginePtr: Long, modelPath: String): Long =
         AegonNative.nativeLoadModel(enginePtr, modelPath)
@@ -98,7 +116,16 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
         topP: Float,
         topK: Int,
         seed: Long,
-    ): Long = AegonNative.nativeCreateSession(modelPtr, maxContextLen, temperature, topP, topK, seed)
+        speculativeMode: Int,
+    ): Long = AegonNative.nativeCreateSession(
+        modelPtr,
+        maxContextLen,
+        temperature,
+        topP,
+        topK,
+        seed,
+        speculativeMode,
+    )
     override fun setDraftModel(sessionPtr: Long, draftDir: String): Int =
         AegonNative.nativeSetDraftModel(sessionPtr, draftDir)
     override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
@@ -167,43 +194,13 @@ class AegonEngine internal constructor(
         const val DEFAULT_TOP_P = 0.95f
         const val DEFAULT_TOP_K = 64
         private const val INFERENCE_STACK_SIZE_BYTES = 8L * 1024L * 1024L
-        private const val DSP_SEARCH_SUFFIX = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
-        private const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
+        internal const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
 
-        /** Settings the native library reads when a model is loaded. Bench uses the same ones as Chat. */
-        internal fun configureNativeEnv(
-            context: Context,
-            dspDir: File?,
-            contextLen: Int,
-            speculative: Boolean,
-        ) {
-            configureNativeEnv(
-                native = DefaultAegonNativeBridge,
-                cacheDir = (context.applicationContext ?: context).cacheDir,
-                dspDir = dspDir,
-                contextLen = contextLen,
-                speculative = speculative,
-            )
-        }
+        internal fun vkCachePath(context: Context): String =
+            File((context.applicationContext ?: context).cacheDir, VK_CACHE_FILENAME).absolutePath
 
-        private fun configureNativeEnv(
-            native: AegonNativeBridge,
-            cacheDir: File,
-            dspDir: File?,
-            contextLen: Int,
-            speculative: Boolean,
-        ) {
-            if (dspDir != null) {
-                val dspSearchPath = "${dspDir.absolutePath}$DSP_SEARCH_SUFFIX"
-                native.setEnv("ADSP_LIBRARY_PATH", dspSearchPath, true)
-                native.setEnv("DSP_LIBRARY_PATH", dspSearchPath, true)
-            }
-            native.setEnv("AEGON_MAX_CTX", contextLen.toString(), true)
-            native.setEnv("AEGON_SPECULATIVE", if (speculative) "1" else "0", true)
-
-            val vkCacheFile = File(cacheDir, VK_CACHE_FILENAME)
-            native.setEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, true)
-        }
+        internal fun speculativeMode(speculative: Boolean): Int =
+            if (speculative) AegonNative.SPECULATIVE_ON else AegonNative.SPECULATIVE_OFF
     }
 
     private data class SamplingConfig(
@@ -282,13 +279,8 @@ class AegonEngine internal constructor(
             }
 
             val dspDir = dspExtractor(backend)
-            configureNativeEnv(
-                native = native,
-                cacheDir = cacheDirProvider(),
-                dspDir = dspDir,
-                contextLen = normalizedCtx,
-                speculative = speculative,
-            )
+            val vkCachePath = File(cacheDirProvider(), VK_CACHE_FILENAME).absolutePath
+            val specMode = speculativeMode(speculative)
 
             var newEngine = 0L
             var newModel = 0L
@@ -298,6 +290,9 @@ class AegonEngine internal constructor(
                     backend = backend.nativeCode,
                     numThreads = numThreads,
                     dspLibDir = dspDir?.absolutePath,
+                    vkCachePath = vkCachePath,
+                    maxContextLen = normalizedCtx,
+                    speculativeMode = specMode,
                 )
                 newModel = native.loadModel(newEngine, modelFile.absolutePath)
 
@@ -314,6 +309,7 @@ class AegonEngine internal constructor(
                     topP = initialSampling.topP,
                     topK = initialSampling.topK,
                     seed = initialSampling.seed,
+                    speculativeMode = specMode,
                 )
 
                 val stats = native.getStats(newSession)
@@ -611,7 +607,6 @@ class AegonEngine internal constructor(
         }
 
         val currentState = _state.value
-        native.setEnv("AEGON_SPECULATIVE", if (currentState.speculative) "1" else "0", true)
         val created = native.createSession(
             modelPtr = m,
             maxContextLen = currentState.contextLen,
@@ -619,6 +614,7 @@ class AegonEngine internal constructor(
             topP = desired.topP,
             topK = desired.topK,
             seed = desired.seed,
+            speculativeMode = speculativeMode(currentState.speculative),
         )
         sessionPtr.set(created)
         currentSampling = desired

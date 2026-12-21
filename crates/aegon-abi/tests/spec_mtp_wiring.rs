@@ -163,6 +163,9 @@ impl CpuModelGuard {
             backend: AegonBackend::Cpu,
             num_threads,
             dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: 0,
+            speculative_mode: 0,
         };
         let mut engine = std::ptr::null_mut();
         let st = unsafe { aegon_engine_create(&eng_opts, &mut engine) };
@@ -195,6 +198,7 @@ impl CpuModelGuard {
             top_p: 0.95,
             top_k: 64,
             seed,
+            speculative_mode: 0,
         };
         let mut session = std::ptr::null_mut();
         let st = unsafe { aegon_session_create(self.model, &opts, &mut session) };

@@ -14,8 +14,8 @@ import java.util.concurrent.atomic.AtomicLong
  * [AegonModel.load]), and call [close] when finished to release native resources.
  *
  * The Hexagon v75 DSP skeleton (`assets/dsp/libaegon_dsp_skel.so`) is extracted automatically
- * to `context.filesDir/aegon_dsp/` with size + SHA-256 freshness checking and configured in
- * `ADSP_LIBRARY_PATH` / `DSP_LIBRARY_PATH` during [create].
+ * to `context.filesDir/aegon_dsp/` with size + SHA-256 freshness checking and passed explicitly
+ * via `aegon_engine_opts_t.dsp_lib_dir` during [create] (no runtime environment mutation).
  */
 public class AegonEngine internal constructor(
     enginePtr: Long,
@@ -121,20 +121,16 @@ public class AegonEngine internal constructor(
             cacheDir: File?,
             native: AegonNativeBridge,
         ): AegonEngine {
-            if (dspDir != null) {
-                val searchPath = "${dspDir.absolutePath}${DspAssetExtractor.DSP_SEARCH_SUFFIX}"
-                native.setEnv("ADSP_LIBRARY_PATH", searchPath, true)
-                native.setEnv("DSP_LIBRARY_PATH", searchPath, true)
-            }
-            if (cacheDir != null) {
-                val vkCacheFile = File(cacheDir, VK_CACHE_FILENAME)
-                native.setEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, false)
-            }
+            val resolvedVkCachePath = options.vkCachePath?.takeIf { it.isNotBlank() }
+                ?: cacheDir?.let { File(it, VK_CACHE_FILENAME).absolutePath }
 
             val ptr = native.createEngine(
                 backend = options.backend.nativeCode,
                 numThreads = options.numThreads,
                 dspLibDir = dspDir?.absolutePath,
+                vkCachePath = resolvedVkCachePath,
+                maxContextLen = options.maxContextLen,
+                speculativeMode = options.speculativeMode.nativeCode,
             )
             return AegonEngine(enginePtr = ptr, options = options, native = native)
         }

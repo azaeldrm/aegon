@@ -52,7 +52,14 @@ fn run(model: &str, draft: &str, backend: AegonBackend) {
         return;
     }
     let is_qwen = model.contains("Qwen");
-    let opts = AegonEngineOpts { backend, num_threads: 8, dsp_lib_dir: std::ptr::null() };
+    let opts = AegonEngineOpts {
+        backend,
+        num_threads: 8,
+        dsp_lib_dir: std::ptr::null(),
+        vk_cache_path: std::ptr::null(),
+        max_context_len: 0,
+        speculative_mode: 0,
+    };
     let mut engine = std::ptr::null_mut();
     if unsafe { aegon_engine_create(&opts, &mut engine) } != AegonStatus::Ok {
         eprintln!("[skip] no {backend:?} engine");
@@ -85,7 +92,14 @@ fn run(model: &str, draft: &str, backend: AegonBackend) {
     let turn3 = format!("{end}{open}{IMAGE_MARKER}Is this the same picture?{close}");
 
     let converse = |drafting: bool| {
-        let opts = AegonSessionOpts { max_context_len: 1024, temperature: 0.0, top_p: 0.95, top_k: 64, seed: 1 };
+        let opts = AegonSessionOpts {
+            max_context_len: 1024,
+            temperature: 0.0,
+            top_p: 0.95,
+            top_k: 64,
+            seed: 1,
+            speculative_mode: 0,
+        };
         let mut s = std::ptr::null_mut();
         assert_eq!(unsafe { aegon_session_create(loaded, &opts, &mut s) }, AegonStatus::Ok);
         unsafe { session_set_speculative_enabled(s, drafting) };

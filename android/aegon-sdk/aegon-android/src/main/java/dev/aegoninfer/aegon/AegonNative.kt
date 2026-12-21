@@ -76,9 +76,15 @@ internal data class NativeVisionStats(
  * Internal abstraction over JNI methods so pure-Kotlin SDK orchestration can be unit tested on JVM.
  */
 internal interface AegonNativeBridge {
-    fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean
     fun getLastError(): String
-    fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long
+    fun createEngine(
+        backend: Int,
+        numThreads: Int,
+        dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
+    ): Long
     fun destroyEngine(enginePtr: Long)
     fun loadModel(enginePtr: Long, modelPath: String): Long
     fun freeModel(modelPtr: Long)
@@ -90,6 +96,7 @@ internal interface AegonNativeBridge {
         topP: Float,
         topK: Int,
         seed: Long,
+        speculativeMode: Int,
     ): Long
     fun resetSession(sessionPtr: Long)
     fun destroySession(sessionPtr: Long)
@@ -153,13 +160,17 @@ internal object AegonNative {
     }
 
     @JvmStatic
-    external fun nativeSetEnv(name: String, value: String?, overwrite: Boolean): Boolean
-
-    @JvmStatic
     external fun nativeGetLastError(): String
 
     @JvmStatic
-    external fun nativeCreateEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long
+    external fun nativeCreateEngine(
+        backend: Int,
+        numThreads: Int,
+        dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
+    ): Long
 
     @JvmStatic
     external fun nativeDestroyEngine(enginePtr: Long)
@@ -181,6 +192,7 @@ internal object AegonNative {
         topP: Float,
         topK: Int,
         seed: Long,
+        speculativeMode: Int,
     ): Long
 
     @JvmStatic
@@ -264,13 +276,23 @@ internal object AegonNative {
 }
 
 internal object JniAegonNativeBridge : AegonNativeBridge {
-    override fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean =
-        AegonNative.nativeSetEnv(name, value, overwrite)
-
     override fun getLastError(): String = AegonNative.nativeGetLastError()
 
-    override fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long =
-        AegonNative.nativeCreateEngine(backend, numThreads, dspLibDir)
+    override fun createEngine(
+        backend: Int,
+        numThreads: Int,
+        dspLibDir: String?,
+        vkCachePath: String?,
+        maxContextLen: Int,
+        speculativeMode: Int,
+    ): Long = AegonNative.nativeCreateEngine(
+        backend,
+        numThreads,
+        dspLibDir,
+        vkCachePath,
+        maxContextLen,
+        speculativeMode,
+    )
 
     override fun destroyEngine(enginePtr: Long) = AegonNative.nativeDestroyEngine(enginePtr)
 
@@ -288,7 +310,16 @@ internal object JniAegonNativeBridge : AegonNativeBridge {
         topP: Float,
         topK: Int,
         seed: Long,
-    ): Long = AegonNative.nativeCreateSession(modelPtr, maxContextLen, temperature, topP, topK, seed)
+        speculativeMode: Int,
+    ): Long = AegonNative.nativeCreateSession(
+        modelPtr,
+        maxContextLen,
+        temperature,
+        topP,
+        topK,
+        seed,
+        speculativeMode,
+    )
 
     override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
 
