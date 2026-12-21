@@ -7000,11 +7000,19 @@ impl VkContext {
         } else if (p == self.p_q4_gemm.pipeline
             || p == self.p_q4_gemm_exact.pipeline
             || is_opt(&self.p_q4_gemm_f16)
-            || p == self.p_q2g32_gemm.pipeline)
+            || p == self.p_q2g32_gemm.pipeline
+            || p == self.p_q2g64_moe_gemm.pipeline)
             && cast_push(std::mem::size_of::<crate::ops::Q4GemmPush>())
         {
             let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q4GemmPush) };
             op = "gemm_f32";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if p == self.p_q3g32_moe_gemm.pipeline
+            && cast_push(std::mem::size_of::<crate::ops::Q3g32GemmPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q3g32GemmPush) };
+            op = "q3_moe_gemm_f32";
             r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
             push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
         } else if (p == self.p_q4_gemv.pipeline
