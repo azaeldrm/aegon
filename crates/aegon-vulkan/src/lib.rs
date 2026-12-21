@@ -14,9 +14,11 @@ pub mod vk;
 pub use dspark_vk::{DSparkGpuDraftDetailed, DSparkGpuQuant, DSparkGpuTiming, DSparkVulkanDrafter};
 pub use gemma4_vk::{
     Gemma4MtpKvLayerLayout, Gemma4MtpKvLayout, Gemma4VulkanModel, Gemma4VulkanSession, MtpKvSlots,
+    planned_gemma4_vulkan_bytes,
 };
 pub use mtp_gemma4_vk::{Gemma4MtpVulkanDrafter, MtpHeadFormat, TargetEmbedGpu};
 pub use mtp_qwen35_vk::{Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter, Qwen35TargetHeadGpu};
-pub use qwen35_vk::{Qwen35VulkanModel, Qwen35VulkanSession};
-pub use qwen4_moe_vk::{Qwen4MoeVulkanModel, Qwen4MoeVulkanSession};
+pub use qwen35_vk::{Qwen35VulkanModel, Qwen35VulkanSession, planned_qwen35_vulkan_bytes};
+pub use qwen4_moe_vk::{Qwen4MoeVulkanModel, Qwen4MoeVulkanSession, planned_qwen4_moe_vulkan_bytes};
 pub use vision::{VisionEncodeProfile, VulkanVisionEncoder};
+pub use vk::{vk_alloc_count, vk_device_shares_system_ram};

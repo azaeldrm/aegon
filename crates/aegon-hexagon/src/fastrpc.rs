@@ -1,6 +1,16 @@
 //! Minimal zero-SDK FastRPC client (`dlopen("libcdsprpc.so")`).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static RPCMEM_ALLOC_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic count of Hexagon `rpcmem` allocations made in this process (used by tests to verify
+/// that a rejected pre-flight memory check performed zero `rpcmem` allocations).
+#[inline]
+pub fn rpcmem_alloc_count() -> u64 {
+    RPCMEM_ALLOC_COUNT.load(Ordering::Relaxed)
+}
 
 const RTLD_NOW: c_int = 2;
 pub const CDSP_DOMAIN_ID: c_int = 3;
@@ -218,6 +228,7 @@ impl FastRpc {
     }
 
     pub fn alloc_rpcmem(&self, size: usize) -> Result<*mut u8, String> {
+        RPCMEM_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         let ptr = if let Some(alloc2) = self.rpcmem_alloc2 {
             unsafe { alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size) }
         } else {

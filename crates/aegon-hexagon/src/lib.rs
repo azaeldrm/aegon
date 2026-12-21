@@ -11,11 +11,14 @@ pub mod qwen4_moe_dsp;
 pub mod step_link;
 
 pub use dspark_dsp::{DSparkHexagonConfig, DSparkHexagonDrafter};
+pub use fastrpc::rpcmem_alloc_count;
 pub use gemma4_dsp::MtpKvSlots;
 
-pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession, planned_gemma4_hexagon_bytes};
 pub use mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
+pub use qwen35_dsp::planned_qwen35_hexagon_bytes;
+pub use qwen4_moe_dsp::planned_qwen4_moe_hexagon_bytes;
 
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::quant::{

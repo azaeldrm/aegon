@@ -19,7 +19,7 @@ use aegon_core::handoff::{
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
-    GroupedPlan, SlotDecision, plan_slabs,
+    GroupedPlan, SlotDecision, cache_budget_bytes_with, plan_slabs, read_system_memory,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
@@ -2182,8 +2182,39 @@ impl HexagonExpertCache {
                 slab_slot_counts.push(rem_slots);
             }
         } else {
-            for _ in 0..slab_plan.max_slabs {
-                slab_slot_counts.push(slab_plan.slots_per_slab);
+            let floor_slots = (top_k * 2).max(64).min(total_model_experts.max(1));
+            let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride as u64);
+            let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
+            let desired = explicit
+                .unwrap_or(slab_plan.budget_bytes as u64)
+                .max(slot_stride as u64);
+            let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
+                desired,
+                explicit,
+                0,
+                floor_bytes,
+                aegon_core::mem_guard::read_mem_available_bytes(),
+                aegon_core::mem_guard::mem_margin_bytes(),
+            );
+            if let Some((req, actual)) = clamped.explicit_clamped {
+                aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
+            }
+            if clamped.budget_bytes < desired {
+                let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
+                    clamped.budget_bytes as usize,
+                    slot_stride,
+                    total_model_experts,
+                );
+                for _ in 0..full_slabs {
+                    slab_slot_counts.push(per_slab);
+                }
+                if rem_slots > 0 {
+                    slab_slot_counts.push(rem_slots);
+                }
+            } else {
+                for _ in 0..slab_plan.max_slabs {
+                    slab_slot_counts.push(slab_plan.slots_per_slab);
+                }
             }
         }
 
@@ -2824,9 +2855,178 @@ pub struct Qwen4MoeHexagonModel {
 unsafe impl Send for Qwen4MoeHexagonModel {}
 unsafe impl Sync for Qwen4MoeHexagonModel {}
 
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Qwen4MoeHexagonModel`] plus its active [`Qwen4MoeHexagonSession`] (40-layer trunk slabs,
+/// optional `lm_head`, KV/DeltaNet state, verify snapshots, `StepLinkMem`, and expert cache).
+/// Performs zero FastRPC or `rpcmem` allocations.
+pub fn planned_qwen4_moe_hexagon_bytes(
+    weights: &WeightSource,
+    max_ctx: usize,
+) -> Result<u64, String> {
+    let cfg = weights.load_qwen4_moe_config()?;
+    let hs = cfg.hidden_size;
+    let qkv_dim = cfg.ssm_qkv_dim();
+    let inner = cfg.ssm_inner_size;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let sh_inter = cfg.shared_expert_intermediate_size;
+    let lm_head_name = if cfg.tie_word_embeddings {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    };
+
+    let state_snap = build_state_and_snap_layout(&cfg, max_ctx);
+    let mut static_total = state_snap.state_total_bytes as u64;
+    if state_snap.snap_step_stride > 0 {
+        static_total = static_total
+            .saturating_add(align_up((3 * state_snap.snap_step_stride) as u64, 4096));
+    }
+    static_total = static_total.saturating_add(align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096));
+
+    let alloc_f32 = |cur: &mut u64, name: &str| -> Result<(), String> {
+        let len = weights.f32_vec_bytes(name)? as u64;
+        *cur = align_up(*cur, DATA_ALIGN);
+        *cur += len;
+        Ok(())
+    };
+    let alloc_q4_hc = |cur: &mut u64, name: &str| -> Result<(), String> {
+        let len = weights.q4_soa_size_bytes(name)? as u64;
+        *cur = align_up(*cur, DATA_ALIGN);
+        *cur += len;
+        Ok(())
+    };
+
+    let mut max_expert_bytes = 0usize;
+    let mut start = 0usize;
+    while start < cfg.num_hidden_layers {
+        let end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+        let mut cursor = 0u64;
+        for l in start..end {
+            let p = format!("blk.{l}");
+            let is_full = !cfg.is_recurrent(l);
+            alloc_f32(&mut cursor, &format!("{p}.hc_attn_norm.weight"))?;
+            alloc_q4_hc(&mut cursor, &format!("{p}.hc_attn_down_inject.weight"))?;
+            alloc_q4_hc(&mut cursor, &format!("{p}.hc_attn_up.weight"))?;
+            if !is_full {
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_qkv_gate.weight"), qkv_dim + inner, hs)?;
+                alloc_f32(&mut cursor, &format!("{p}.ssm_beta_alpha.weight"))?;
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ssm_out.weight"), hs, inner)?;
+                alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
+                alloc_f32(&mut cursor, &format!("{p}.ssm_a"))?;
+                alloc_f32(&mut cursor, &format!("{p}.ssm_dt.bias"))?;
+                alloc_f32(&mut cursor, &format!("{p}.ssm_norm.weight"))?;
+            } else {
+                alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_q.weight"), q_dim * 2, hs)?;
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_k.weight"), kv_dim, hs)?;
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_v.weight"), kv_dim, hs)?;
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_output.weight"), hs, q_dim)?;
+            }
+            alloc_f32(&mut cursor, &format!("{p}.hc_ffn_norm.weight"))?;
+            alloc_q4_hc(&mut cursor, &format!("{p}.hc_ffn_down_inject.weight"))?;
+            alloc_q4_hc(&mut cursor, &format!("{p}.hc_ffn_up.weight"))?;
+            alloc_f32(&mut cursor, &format!("{p}.ffn_gate_inp.weight"))?;
+            alloc_f32(&mut cursor, &format!("{p}.ffn_gate_inp_shexp.weight"))?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_gate_shexp.weight"), sh_inter, hs)?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up_shexp.weight"), sh_inter, hs)?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down_shexp.weight"), hs, sh_inter)?;
+
+            if weights.aegon_q2g64_expert(l, 0).is_ok() {
+                let gb = q2_g64_total_bytes(cfg.moe_intermediate_size, hs);
+                let db = q2_g64_total_bytes(hs, cfg.moe_intermediate_size);
+                max_expert_bytes = max_expert_bytes.max(2 * gb + db);
+            } else if weights.aegon_q2g32_expert(l, 0).is_ok() {
+                let gb = q2_g32_total_bytes(cfg.moe_intermediate_size, hs);
+                let db = q2_g32_total_bytes(hs, cfg.moe_intermediate_size);
+                max_expert_bytes = max_expert_bytes.max(2 * gb + db);
+            } else {
+                let gb = match weights.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), 0)? {
+                    TensorView::Gguf { bytes, .. } => bytes.len(),
+                    _ => 0,
+                };
+                let ub = match weights.expert_matrix(&format!("{p}.ffn_up_exps.weight"), 0)? {
+                    TensorView::Gguf { bytes, .. } => bytes.len(),
+                    _ => 0,
+                };
+                let db = match weights.expert_matrix(&format!("{p}.ffn_down_exps.weight"), 0)? {
+                    TensorView::Gguf { bytes, .. } => bytes.len(),
+                    _ => 0,
+                };
+                max_expert_bytes = max_expert_bytes.max(gb + ub + db);
+            }
+        }
+        static_total = static_total.saturating_add(align_up(cursor, 4096));
+        start = end;
+    }
+
+    let lm_head_dsp_ok = weights.hadamard_log2(lm_head_name) == 0
+        && !weights.is_q2_g32(lm_head_name)
+        && !weights.is_q2_g64(lm_head_name);
+    if lm_head_dsp_ok {
+        if let Ok(sz) = weights.q4_soa_size_bytes(lm_head_name) {
+            static_total = static_total.saturating_add(align_up(sz as u64, 4096));
+        }
+    }
+
+    // Expert cache planned size: bounded by 32-bit CDSP VA window, explicit env budget, and
+    // available system RAM (avail - margin - static), floored at the minimum working slot count.
+    let cache_bytes = if max_expert_bytes > 0 {
+        let slot_stride = align_up((max_expert_bytes + 128) as u64, 4096);
+        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+        let floor_slots = (cfg.num_experts_per_tok * 2)
+            .max(64)
+            .min(total_model_experts.max(1));
+        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
+        let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
+        let va_rem = crate::qwen35_dsp::HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            .saturating_sub(static_total);
+        let mem_avail = aegon_core::mem_guard::read_mem_available_bytes();
+        let margin = aegon_core::mem_guard::mem_margin_bytes();
+        let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
+        let desired = if let Some(req) = explicit {
+            req.max(slot_stride).min(va_rem).min(max_model_bytes)
+        } else {
+            let sys_mem = mem_avail.map(|avail| {
+                let total = read_system_memory()
+                    .map(|(t, _)| t.max(avail))
+                    .unwrap_or(avail);
+                (total, avail)
+            });
+            let auto = cache_budget_bytes_with(slot_stride as usize, None, None, sys_mem) as u64;
+            auto.max(slot_stride).min(va_rem).min(max_model_bytes)
+        };
+        let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
+            desired,
+            explicit,
+            static_total,
+            floor_bytes,
+            mem_avail,
+            margin,
+        );
+        let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
+            clamped.budget_bytes as usize,
+            slot_stride as usize,
+            total_model_experts,
+        );
+        let planned_slots = full_slabs
+            .saturating_mul(per_slab)
+            .saturating_add(rem_slots)
+            .max(1);
+        (planned_slots as u64).saturating_mul(slot_stride)
+    } else {
+        0
+    };
+
+    Ok(static_total.saturating_add(cache_bytes))
+}
+
 impl Qwen4MoeHexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let cfg = weights.load_qwen4_moe_config()?;
+        let planned = planned_qwen4_moe_hexagon_bytes(&weights, max_ctx)?;
+        aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
         let output_hc_norm = weights.read_f32_vec("output_hc_norm.weight")?;
         let lm_head_name = if cfg.tie_word_embeddings {

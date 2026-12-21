@@ -27,9 +27,10 @@ use crate::ops::{
     SlabBuilder,
 };
 use crate::vk::{
-    KvExportVhfPush, KvImportVhfPush, MatKind, MatSlice, MixedLmHeadChunk, PendingHostBuf, VkBuf,
-    VkContext, VkHostBuf, VkPipelineObj, build_lm_head_chunks_auto, join_host_staging,
-    push_matrix_auto, spawn_host_staging,
+    KvExportVhfPush, KvImportVhfPush, MatKind, MatSlice, MixedLmHeadChunk, PendingHostBuf,
+    VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf, VkPipelineObj,
+    build_lm_head_chunks_auto, join_host_staging, push_matrix_auto, spawn_host_staging,
+    vk_device_shares_system_ram,
 };
 
 const PREFILL_BATCH: usize = 128;
@@ -332,7 +333,198 @@ impl Qwen35VulkanModel {
     pub fn kv_total_bytes(&self, ctx: usize) -> usize {
         self.num_kv_bufs * Self::kv_bytes_per_layer(&self.cfg, ctx)
     }
+}
 
+/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Qwen35VulkanModel`]
+/// (covering Qwen3.5, GqaDense, LFM, Granite, and GqaDense-MoE such as MiniCPM5-15B) plus its
+/// active [`Qwen35VulkanSession`] (all resident trunk + MoE expert slabs + `lm_head` + KV/state
+/// + scratch + prefill batch workspace). Allocates zero GPU buffers.
+pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    let cfg = weights.load_qwen35_config()?;
+    if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
+        return Err("invalid full_attention_interval=0".into());
+    }
+    let hs = cfg.hidden_size;
+    let inter = cfg.intermediate_size;
+    let qkv_dim = cfg.ssm_qkv_dim();
+    let d_k = cfg.ssm_state_size;
+    let d_v = cfg.ssm_v_head_dim();
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let inner = cfg.ssm_inner_size;
+    let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
+    let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
+    let sc_kernel = cfg.conv_mix.as_ref().map_or(0, |m| m.conv_kernel);
+
+    let mut total = VK_CONTEXT_SCRATCH_BYTES;
+    let mut st_f32 = 0u64;
+    let mut num_kv_bufs = 0u64;
+    let mut dn_layers = 0u64;
+    let mut sc_layers = 0u64;
+    let mut any_moe_down_had = false;
+
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("blk.{l}");
+        let kind = cfg.layer_kind(l);
+        match kind {
+            DenseLayerKind::FullAttn | DenseLayerKind::SlidingAttn => {
+                num_kv_bufs += 1;
+                total = total
+                    .saturating_add(packed_f32_bytes(hs) as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_q.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_k.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_v.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_output.weight"))? as u64);
+                if cfg.qk_norm {
+                    total = total.saturating_add(2 * packed_f32_bytes(cfg.head_dim) as u64);
+                }
+                if head_gate_enabled {
+                    total = total.saturating_add(packed_f32_bytes(cfg.num_attention_heads * hs) as u64);
+                }
+            }
+            DenseLayerKind::DeltaNet => {
+                dn_layers += 1;
+                st_f32 = st_f32
+                    .saturating_add((cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim) as u64)
+                    .saturating_add((cfg.ssm_num_v_heads * d_k * d_v) as u64);
+                total = total
+                    .saturating_add(packed_f32_bytes(hs) as u64)
+                    .saturating_add(2 * packed_f32_bytes(cfg.ssm_num_v_heads * hs) as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_qkv.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.attn_gate.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ssm_out.weight"))? as u64)
+                    .saturating_add(packed_f32_bytes(cfg.ssm_conv_kernel * qkv_dim) as u64)
+                    .saturating_add(2 * packed_f32_bytes(cfg.ssm_num_v_heads) as u64)
+                    .saturating_add(packed_f32_bytes(d_v) as u64);
+            }
+            DenseLayerKind::ShortConv => {
+                sc_layers += 1;
+                st_f32 = st_f32.saturating_add((sc_kernel.saturating_sub(1) * hs) as u64);
+                total = total
+                    .saturating_add(packed_f32_bytes(hs) as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.shortconv.in_proj.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.shortconv.out_proj.weight"))? as u64)
+                    .saturating_add(packed_f32_bytes(hs * sc_kernel) as u64);
+            }
+        }
+        if sandwich_norm {
+            total = total.saturating_add(2 * packed_f32_bytes(hs) as u64);
+        }
+
+        if cfg.is_moe_layer(l) {
+            let moe = cfg.moe.as_ref().unwrap();
+            let bias_name = format!("{p}.exp_probs_b.bias");
+            total = total
+                .saturating_add(packed_f32_bytes(hs) as u64)
+                .saturating_add(packed_f32_bytes(moe.num_experts * hs) as u64);
+            if weights.has_tensor(&bias_name) {
+                total = total.saturating_add(packed_f32_bytes(moe.num_experts) as u64);
+            }
+            if moe.shared_intermediate > 0 {
+                total = total
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_gate_shexp.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_up_shexp.weight"))? as u64)
+                    .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_down_shexp.weight"))? as u64);
+            }
+            let gt = weights.aegon_expert_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+            let ut = weights.aegon_expert_tensor(&format!("{p}.ffn_up_exps.weight"))?;
+            let dt = weights.aegon_expert_tensor(&format!("{p}.ffn_down_exps.weight"))?;
+            if dt.had_log2 > 0 {
+                any_moe_down_had = true;
+            }
+            let (_, g_bytes, _, _) = expert_mat_layout(gt.dtype, gt.rows, gt.cols)?;
+            let (_, u_bytes, _, _) = expert_mat_layout(ut.dtype, ut.rows, ut.cols)?;
+            let (_, d_bytes, _, _) = expert_mat_layout(dt.dtype, dt.rows, dt.cols)?;
+            let u_base = align_up(g_bytes as u64, DATA_ALIGN);
+            let d_base = align_up(u_base.saturating_add(u_bytes as u64), DATA_ALIGN);
+            let exp_stride = align_up(d_base.saturating_add(d_bytes as u64), DATA_ALIGN);
+            total = total.saturating_add(exp_stride.saturating_mul(moe.num_experts as u64));
+        } else {
+            total = total
+                .saturating_add(packed_f32_bytes(hs) as u64)
+                .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_gate.weight"))? as u64)
+                .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_up.weight"))? as u64)
+                .saturating_add(packed_matrix_bytes(weights, &format!("{p}.ffn_down.weight"))? as u64);
+        }
+    }
+
+    // Final norm + lm_head chunks.
+    let lm_name = if cfg.tie_word_embeddings {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    };
+    total = total
+        .saturating_add(packed_f32_bytes(hs) as u64)
+        .saturating_add(packed_matrix_bytes(weights, lm_name)? as u64);
+
+    // Session state + Q8_G32 KV buffers.
+    let kv_q8_words = (max_ctx as u64).saturating_mul((kv_dim / 4) as u64);
+    let kv_sc_words = (max_ctx as u64).saturating_mul((kv_dim / 64) as u64);
+    let kv_bytes = 2u64
+        .saturating_mul(kv_q8_words.saturating_add(kv_sc_words))
+        .saturating_mul(4);
+    total = total
+        .saturating_add(st_f32.saturating_mul(4))
+        .saturating_add(num_kv_bufs.saturating_mul(kv_bytes));
+
+    // Session decode/verify scratch + logits_dev + io_buf + prefill batch workspace.
+    let moe_shared_inter = cfg.moe.as_ref().map(|m| m.shared_intermediate).unwrap_or(0);
+    let mlp_inter = inter.max(moe_shared_inter);
+    let qkv_span = qkv_dim
+        .max(cfg.attn_q_rows())
+        .max(if sc_layers > 0 { 3 * hs } else { 0 });
+    let z_span = inner
+        .max(if cfg.gated_attention { q_dim } else { 0 })
+        .max(if head_gate_enabled { cfg.num_attention_heads } else { 0 });
+    let attn_out_span = q_dim.max(inner).max(if sc_layers > 0 { hs } else { 0 });
+    let max_rot = hs.max(mlp_inter).max(q_dim).max(inner).max(32);
+    let moe_per_tok = cfg.moe.as_ref().map_or(0usize, |m| {
+        let mid_mult = if any_moe_down_had { 2 } else { 1 };
+        m.num_experts + mid_mult * m.top_k * m.expert_intermediate + m.top_k * hs
+    });
+    let decode_act_f32 = (VMAX as u64)
+        .saturating_mul(
+            (3 * hs
+                + qkv_span
+                + qkv_dim.max(q_dim)
+                + z_span
+                + 2 * kv_dim
+                + attn_out_span
+                + 2 * mlp_inter
+                + max_rot
+                + moe_per_tok) as u64,
+        )
+        .saturating_add(dn_layers.saturating_mul((VMAX * (qkv_dim + 2 * cfg.ssm_num_v_heads)) as u64))
+        .saturating_add(sc_layers.saturating_mul((VMAX * hs) as u64));
+    let io_and_logits_f32 = ((VMAX + 1) as u64)
+        .saturating_mul(cfg.vocab_size as u64)
+        .saturating_add(((2 * VMAX + 1) * hs) as u64);
+    // Prefill batch workspace (default batch_cap is 32 when MoE, else PREFILL_BATCH=128).
+    let prefill_b = if cfg.moe.is_some() { 32u64 } else { PREFILL_BATCH as u64 };
+    let prefill_f32 = prefill_b.saturating_mul(
+        (4 * hs
+            + qkv_span
+            + qkv_dim.max(q_dim)
+            + z_span
+            + 2 * cfg.ssm_num_v_heads
+            + 2 * kv_dim
+            + attn_out_span
+            + 3 * mlp_inter
+            + max_rot
+            + moe_per_tok) as u64,
+    );
+    let prefill_qm_bytes = prefill_b.saturating_mul((max_rot * 5 / 4) as u64);
+    total = total
+        .saturating_add(decode_act_f32.saturating_mul(4))
+        .saturating_add(io_and_logits_f32.saturating_mul(4))
+        .saturating_add(prefill_f32.saturating_mul(4))
+        .saturating_add(prefill_qm_bytes);
+
+    Ok(total)
+}
+
+impl Qwen35VulkanModel {
     /// Total device memory bytes allocated for resident model weights (trunk + MoE experts + lm_head).
     pub fn device_bytes(&self) -> usize {
         self.slabs.iter().map(|s| s.size).sum::<usize>()
@@ -398,6 +590,10 @@ impl Qwen35VulkanModel {
             if cm.head_gate && cfg.gated_attention {
                 return Err("conv_mix.head_gate and gated_attention cannot both be true".into());
             }
+        }
+        if vk_device_shares_system_ram() {
+            let planned = planned_qwen35_vulkan_bytes(&weights, max_ctx)?;
+            aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend hexagon"))?;
         }
         let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
         let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);

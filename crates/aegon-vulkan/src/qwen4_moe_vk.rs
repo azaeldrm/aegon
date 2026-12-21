@@ -19,7 +19,7 @@ use aegon_core::handoff::{
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
-    GroupedPlan, SlotDecision, plan_slabs,
+    GroupedPlan, SlotDecision, cache_budget_bytes_with, plan_slabs, read_system_memory,
 };
 use aegon_core::moe_prefetch::{
     PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
@@ -42,8 +42,9 @@ use crate::ops::{
     SlabBuilder,
 };
 use crate::vk::{
-    MatKind, MatSlice, MixedLmHeadChunk, VkBuf, VkContext, build_lm_head_chunks_auto,
-    push_matrix_auto,
+    MatKind, MatSlice, MixedLmHeadChunk, VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext,
+    build_lm_head_chunks_auto, packed_f32_bytes_u64, packed_matrix_bytes_u64, push_matrix_auto,
+    vk_device_shares_system_ram,
 };
 
 const LAYERS_PER_SLAB: usize = 3; // Keep every slab <= 85 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
@@ -227,14 +228,56 @@ impl VkExpertCache {
         let slot_stride = align_up(max_expert_bytes as u64, 256) as usize;
         let plan = plan_slabs(slot_stride, VK_EXPERT_SLAB_BYTES);
 
+        let mut slab_slot_counts: Vec<usize> = Vec::new();
+        if vk.is_uma {
+            let floor_slots = (top_k * 2).max(64);
+            let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride as u64);
+            let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
+            let desired = explicit
+                .unwrap_or(plan.budget_bytes as u64)
+                .max(slot_stride as u64);
+            let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
+                desired,
+                explicit,
+                0,
+                floor_bytes,
+                aegon_core::mem_guard::read_mem_available_bytes(),
+                aegon_core::mem_guard::mem_margin_bytes(),
+            );
+            if let Some((req, actual)) = clamped.explicit_clamped {
+                aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
+            }
+            if clamped.budget_bytes < desired {
+                let total_slots = (clamped.budget_bytes as usize / slot_stride).max(1);
+                let per_slab = (VK_EXPERT_SLAB_BYTES / slot_stride).max(1);
+                let full_slabs = total_slots / per_slab;
+                let rem_slots = total_slots % per_slab;
+                for _ in 0..full_slabs {
+                    slab_slot_counts.push(per_slab);
+                }
+                if rem_slots > 0 {
+                    slab_slot_counts.push(rem_slots);
+                }
+            } else {
+                for _ in 0..plan.max_slabs {
+                    slab_slot_counts.push(plan.slots_per_slab);
+                }
+            }
+        } else {
+            for _ in 0..plan.max_slabs {
+                slab_slot_counts.push(plan.slots_per_slab);
+            }
+        }
+
         let mut slabs = Vec::new();
         let mut slot_locs = Vec::new();
-        for _ in 0..plan.max_slabs {
-            let Ok(buf) = vk.alloc_buffer(plan.slab_bytes, vk.is_uma) else {
+        for slots_this_slab in slab_slot_counts {
+            let slab_bytes = slots_this_slab * slot_stride;
+            let Ok(buf) = vk.alloc_buffer(slab_bytes, vk.is_uma) else {
                 break;
             };
             let slab_idx = slabs.len();
-            for i in 0..plan.slots_per_slab {
+            for i in 0..slots_this_slab {
                 slot_locs.push((slab_idx, i * slot_stride));
             }
             slabs.push(buf);
@@ -854,9 +897,187 @@ pub struct Qwen4MoeVulkanModel {
 unsafe impl Send for Qwen4MoeVulkanModel {}
 unsafe impl Sync for Qwen4MoeVulkanModel {}
 
+/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Qwen4MoeVulkanModel`]
+/// plus its active [`Qwen4MoeVulkanSession`] (dense trunk slabs, `lm_head`, KV/DeltaNet state,
+/// scratch, and planned expert cache). Allocates zero GPU buffers.
+pub fn planned_qwen4_moe_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    let cfg = weights.load_qwen4_moe_config()?;
+    let hs = cfg.hidden_size;
+    let hc_hs = cfg.hc_hidden_size();
+    let lr = cfg.hc_lowrank;
+    let qkv_dim = cfg.ssm_qkv_dim();
+    let inner = cfg.ssm_inner_size;
+    let d_k = cfg.ssm_state_size;
+    let d_v = cfg.ssm_v_head_dim();
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let sh_inter = cfg.shared_expert_intermediate_size;
+    let moe_inter = cfg.moe_intermediate_size;
+    let top_k = cfg.num_experts_per_tok;
+
+    let mut total = VK_CONTEXT_SCRATCH_BYTES;
+    let mut st_f32 = 0u64;
+    let mut num_full_attn = 0u64;
+    let mut max_expert_bytes = 0usize;
+
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("blk.{l}");
+        total = total
+            .saturating_add(packed_f32_bytes_u64(weights.f32_vec_bytes(&format!("{p}.hc_attn_norm.weight"))? / 4))
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.hc_attn_down_inject.weight"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.hc_attn_up.weight"))?);
+
+        if cfg.is_recurrent(l) {
+            st_f32 = st_f32
+                .saturating_add(((cfg.ssm_conv_kernel.saturating_sub(1)) * qkv_dim) as u64)
+                .saturating_add((cfg.ssm_num_v_heads * d_k * d_v) as u64);
+            total = total
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.attn_qkv_gate.weight"))?)
+                .saturating_add(packed_f32_bytes_u64(2 * cfg.ssm_num_v_heads * hs))
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ssm_out.weight"))?)
+                .saturating_add(packed_f32_bytes_u64(cfg.ssm_conv_kernel * qkv_dim))
+                .saturating_add(2 * packed_f32_bytes_u64(cfg.ssm_num_v_heads))
+                .saturating_add(packed_f32_bytes_u64(d_v));
+        } else {
+            num_full_attn += 1;
+            total = total
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.attn_q.weight"))?)
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.attn_k.weight"))?)
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.attn_v.weight"))?)
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.attn_output.weight"))?)
+                .saturating_add(2 * packed_f32_bytes_u64(cfg.head_dim));
+        }
+
+        total = total
+            .saturating_add(packed_f32_bytes_u64(weights.f32_vec_bytes(&format!("{p}.hc_ffn_norm.weight"))? / 4))
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.hc_ffn_down_inject.weight"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.hc_ffn_up.weight"))?)
+            .saturating_add(packed_f32_bytes_u64(cfg.num_experts * hs))
+            .saturating_add(packed_f32_bytes_u64(hs))
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ffn_gate_shexp.weight"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ffn_up_shexp.weight"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ffn_down_shexp.weight"))?);
+
+        let exps_g64 = format!("{p}.exps_q2g64");
+        let exps_g32 = format!("{p}.exps_q2g32");
+        if weights.has_tensor(&exps_g64) {
+            let gb = q2_g64_total_bytes(moe_inter, hs);
+            let db = q2_g64_total_bytes(hs, moe_inter);
+            max_expert_bytes = max_expert_bytes.max(2 * gb + db);
+        } else if weights.has_tensor(&exps_g32) {
+            let gb = q2_g32_total_bytes(moe_inter, hs);
+            let db = q2_g32_total_bytes(hs, moe_inter);
+            max_expert_bytes = max_expert_bytes.max(2 * gb + db);
+        } else {
+            let gb = match weights.expert_matrix(&format!("{p}.ffn_gate_exps.weight"), 0)? {
+                TensorView::Gguf { bytes, .. } => bytes.len(),
+                _ => 0,
+            };
+            let ub = match weights.expert_matrix(&format!("{p}.ffn_up_exps.weight"), 0)? {
+                TensorView::Gguf { bytes, .. } => bytes.len(),
+                _ => 0,
+            };
+            let db = match weights.expert_matrix(&format!("{p}.ffn_down_exps.weight"), 0)? {
+                TensorView::Gguf { bytes, .. } => bytes.len(),
+                _ => 0,
+            };
+            max_expert_bytes = max_expert_bytes.max(gb + ub + db);
+        }
+    }
+
+    // Output HC + lm_head chunks.
+    let lm_name = if cfg.tie_word_embeddings {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    };
+    total = total
+        .saturating_add(packed_f32_bytes_u64(weights.f32_vec_bytes("output_hc_norm.weight")? / 4))
+        .saturating_add(packed_matrix_bytes_u64(weights, "output_hc_down.weight")?)
+        .saturating_add(packed_matrix_bytes_u64(weights, "output_hc_up.weight")?)
+        .saturating_add(packed_matrix_bytes_u64(weights, lm_name)?);
+
+    // Session state + FullAttn Q8_G32 KV + decode scratch + prefill BatchWorkspace (bmax = 64).
+    let kv_layer_bytes = 2u64
+        .saturating_mul(
+            (max_ctx as u64)
+                .saturating_mul((kv_dim / 4) as u64)
+                .saturating_add((max_ctx as u64).saturating_mul((kv_dim / 64) as u64)),
+        )
+        .saturating_mul(4);
+    let bmax = 64u64;
+    let max_trunk_cols = hc_hs.max(inner).max(q_dim).max(hs).max(sh_inter).max(32);
+    let batch_f32 = bmax.saturating_mul(
+        (4 * hc_hs
+            + 2 * lr
+            + 2 * cfg.hc_count
+            + 3 * hs
+            + (qkv_dim + inner).max(q_dim * 2)
+            + 2 * cfg.ssm_num_v_heads
+            + qkv_dim.max(q_dim)
+            + inner.max(q_dim)
+            + 2 * kv_dim
+            + q_dim.max(inner)
+            + 3 * sh_inter
+            + 3 * top_k * moe_inter
+            + top_k * hs
+            + max_trunk_cols
+            + cfg.num_experts) as u64,
+    );
+    let batch_qm = bmax.saturating_mul(((max_trunk_cols + top_k * (hs + moe_inter)) * 5 / 4) as u64);
+    total = total
+        .saturating_add(st_f32.saturating_mul(4))
+        .saturating_add(num_full_attn.saturating_mul(kv_layer_bytes))
+        .saturating_add((cfg.vocab_size as u64).saturating_mul(4))
+        .saturating_add(batch_f32.saturating_mul(4))
+        .saturating_add(batch_qm);
+
+    // Planned expert cache: clamp both default auto cache and explicit AEGON_MOE_CACHE_MB /
+    // AEGON_EXPERT_CACHE_MB against avail - margin - static (floor at minimum working slot count).
+    if max_expert_bytes > 0 {
+        let slot_stride = align_up(max_expert_bytes as u64, 256);
+        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+        let floor_slots = (cfg.num_experts_per_tok * 2)
+            .max(64)
+            .min(total_model_experts.max(1));
+        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
+        let mem_avail = aegon_core::mem_guard::read_mem_available_bytes();
+        let margin = aegon_core::mem_guard::mem_margin_bytes();
+        let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
+        let desired = if let Some(req) = explicit {
+            req.max(slot_stride)
+        } else {
+            let sys_mem = mem_avail.map(|avail| {
+                let total = read_system_memory()
+                    .map(|(t, _)| t.max(avail))
+                    .unwrap_or(avail);
+                (total, avail)
+            });
+            (cache_budget_bytes_with(slot_stride as usize, None, None, sys_mem) as u64)
+                .max(slot_stride)
+        };
+        let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
+            desired,
+            explicit,
+            total,
+            floor_bytes,
+            mem_avail,
+            margin,
+        );
+        let planned_slots = (clamped.budget_bytes / slot_stride).max(1);
+        total = total.saturating_add(planned_slots.saturating_mul(slot_stride));
+    }
+
+    Ok(total)
+}
+
 impl Qwen4MoeVulkanModel {
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
         let cfg = weights.load_qwen4_moe_config()?;
+        if vk_device_shares_system_ram() {
+            let planned = planned_qwen4_moe_vulkan_bytes(&weights, max_ctx)?;
+            aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend hexagon"))?;
+        }
         let tokenizer = weights.load_tokenizer()?;
         let vk = Arc::new(VkContext::new()?);
         let mut max_expert_bytes = 0usize;

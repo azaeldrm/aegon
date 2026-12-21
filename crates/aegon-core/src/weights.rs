@@ -312,6 +312,22 @@ impl WeightSource {
         }
     }
 
+    /// Exact byte length of a tensor when materialized as `f32` (metadata-only, zero allocation).
+    pub fn f32_vec_bytes(&self, logical_name: &str) -> Result<usize, String> {
+        match self {
+            Self::Aegon(f) => {
+                let (_, bytes) = f.tensor(logical_name)?;
+                Ok(bytes.len())
+            }
+            Self::Gguf(g) => {
+                let gname = Self::map_to_gguf_name(logical_name);
+                let (info, _) = g.tensor(&gname)?;
+                let n: usize = info.dims.iter().map(|&d| d as usize).product();
+                Ok(n.saturating_mul(4))
+            }
+        }
+    }
+
     /// Read a 1D F32 vector (norms, layer_scalar) from either `.aegon` or `.gguf`.
     pub fn read_f32_vec(&self, logical_name: &str) -> Result<Vec<f32>, String> {
         match self {

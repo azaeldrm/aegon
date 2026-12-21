@@ -1160,9 +1160,135 @@ pub fn read_gemma4_mtp_kv_from_buf(
 unsafe impl Send for Gemma4HexagonModel {}
 unsafe impl Sync for Gemma4HexagonModel {}
 
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Gemma4HexagonModel`] plus its active [`Gemma4HexagonSession`] (layer weight slabs,
+/// optional `lm_head` and `ple_model_proj` slabs, metadata slab, and KV cache).
+/// Performs zero FastRPC or `rpcmem` allocations.
+pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    let cfg = weights.load_gemma4_config()?;
+    let first_shared = cfg.first_kv_shared_layer();
+    let (_, kv_total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, max_ctx);
+
+    let mut total = kv_total_bytes as u64;
+    let mut num_slabs = 0usize;
+    let mut start = 0usize;
+    while start < cfg.num_hidden_layers {
+        let mut end = (start + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+        if start < first_shared && end > first_shared {
+            end = first_shared;
+        }
+        let mut cursor = 0u64;
+        let alloc_norm = |cur: &mut u64, name: &str| -> Result<(), String> {
+            let len = weights.f32_vec_bytes(name)? as u64;
+            *cur = align_up(*cur, DATA_ALIGN);
+            *cur += len;
+            Ok(())
+        };
+        for l in start..end {
+            let p = format!("l{l}");
+            let shared = cfg.is_kv_shared(l);
+            let hd = cfg.layer_head_dim(l);
+            let q_dim = cfg.num_attention_heads * hd;
+            let kv_dim = cfg.num_key_value_heads * hd;
+            let layer_inter = cfg.layer_intermediate_size(l);
+
+            alloc_norm(&mut cursor, &format!("{p}.in_norm"))?;
+            alloc_norm(&mut cursor, &format!("{p}.post_attn_norm"))?;
+            alloc_norm(&mut cursor, &format!("{p}.pre_ffn_norm"))?;
+            alloc_norm(&mut cursor, &format!("{p}.post_ffn_norm"))?;
+            if cfg.hidden_size_per_layer_input > 0 {
+                alloc_norm(&mut cursor, &format!("{p}.post_ple_norm"))?;
+            }
+            alloc_norm(&mut cursor, &format!("{p}.q_norm"))?;
+            if !shared {
+                alloc_norm(&mut cursor, &format!("{p}.k_norm"))?;
+            }
+
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.q"), q_dim, cfg.hidden_size)?;
+            if !shared {
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.k"), kv_dim, cfg.hidden_size)?;
+                alloc_dsp_mat(weights, &mut cursor, &format!("{p}.v"), kv_dim, cfg.hidden_size)?;
+            }
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.o"), cfg.hidden_size, q_dim)?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.gate"), layer_inter, cfg.hidden_size)?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.up"), layer_inter, cfg.hidden_size)?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.down"), cfg.hidden_size, layer_inter)?;
+            if cfg.hidden_size_per_layer_input > 0 {
+                alloc_dsp_mat(
+                    weights,
+                    &mut cursor,
+                    &format!("{p}.ple_gate"),
+                    cfg.hidden_size_per_layer_input,
+                    cfg.hidden_size,
+                )?;
+                alloc_dsp_mat(
+                    weights,
+                    &mut cursor,
+                    &format!("{p}.ple_proj"),
+                    cfg.hidden_size,
+                    cfg.hidden_size_per_layer_input,
+                )?;
+            }
+        }
+        total = total.saturating_add(align_up(cursor, 4096));
+        num_slabs += 1;
+        start = end;
+    }
+
+    // Optional statically-mapped lm_head ("embed").
+    if std::env::var_os("AEGON_CPU_LM_HEAD").is_none()
+        && weights.hadamard_log2("embed") == 0
+        && !weights.is_q2_g32("embed")
+        && !weights.is_q2_g64("embed")
+    {
+        let lm_is_q3 =
+            cfg.hidden_size >= 512 && cfg.hidden_size % 512 == 0 && weights.is_q3_g32("embed");
+        let sz_res = if lm_is_q3 {
+            weights.q3_soa_size_bytes("embed")
+        } else {
+            weights.q4_soa_size_bytes("embed")
+        };
+        if let Ok(sz) = sz_res {
+            total = total.saturating_add(align_up(sz as u64, 4096));
+        }
+    }
+
+    // Optional statically-mapped ple_model_proj.
+    let ple_total_rows = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
+    if ple_total_rows > 0
+        && weights.hadamard_log2("ple_model_proj") == 0
+        && !weights.is_q2_g32("ple_model_proj")
+        && !weights.is_q2_g64("ple_model_proj")
+    {
+        let ple_is_q3 = cfg.hidden_size >= 512
+            && cfg.hidden_size % 512 == 0
+            && weights.is_q3_g32("ple_model_proj");
+        let sz_res = if ple_is_q3 {
+            weights.q3_soa_size_bytes("ple_model_proj")
+        } else {
+            weights.q4_soa_size_bytes("ple_model_proj")
+        };
+        if let Ok(sz) = sz_res {
+            total = total.saturating_add(align_up(sz as u64, 4096));
+        }
+    }
+
+    // Static metadata rpcmem slab.
+    let descs_bytes = num_slabs * std::mem::size_of::<SlabDesc>();
+    let fn_off = align_up(descs_bytes as u64, 128);
+    let fn_bytes = (cfg.hidden_size * std::mem::size_of::<f32>()) as u64;
+    let pn_off = align_up(fn_off + fn_bytes, 128);
+    let pn_bytes = (cfg.hidden_size_per_layer_input * std::mem::size_of::<f32>()) as u64;
+    total = total.saturating_add(align_up(pn_off + pn_bytes, 4096));
+
+    Ok(total)
+}
+
 impl Gemma4HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let cfg = weights.load_gemma4_config()?;
+        let planned = planned_gemma4_hexagon_bytes(&weights, max_ctx)?;
+        aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
 
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);

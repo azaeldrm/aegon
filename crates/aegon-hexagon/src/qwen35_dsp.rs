@@ -1822,10 +1822,274 @@ pub struct Qwen35HexagonModel {
 unsafe impl Send for Qwen35HexagonModel {}
 unsafe impl Sync for Qwen35HexagonModel {}
 
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Qwen35HexagonModel`] (Qwen3.5, GqaDense, LFM, Granite, or GqaDense-MoE such as MiniCPM5-15B)
+/// plus its active [`Qwen35HexagonSession`] (dense/MoE trunk slabs, optional `lm_head`, metadata,
+/// KV/recurrent state, verify snapshots, `StepLinkMem`, and MoE expert cache).
+/// Performs zero FastRPC or `rpcmem` allocations.
+pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    let cfg = weights.load_qwen35_config()?;
+    validate_qwen35_hexagon_config(&cfg)?;
+    let lm_head_name = if cfg.tie_word_embeddings {
+        "token_embd.weight"
+    } else {
+        "output.weight"
+    };
+
+    let qkv_dim = cfg.ssm_qkv_dim();
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let q_rows = cfg.attn_q_rows();
+    let hs = cfg.hidden_size;
+    let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
+    let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
+
+    let state_layout = Qwen35HexStateLayout::from_config(&cfg, max_ctx);
+    let mut snap_cursor = 0u64;
+    for off in &state_layout.layers {
+        match *off {
+            Qwen35HexLayerOff::FullAttn { .. } => {}
+            Qwen35HexLayerOff::SlidingAttn { .. } => {
+                let slot_kv_bytes = (kv_dim * 2) as u64;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + slot_kv_bytes;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + slot_kv_bytes;
+            }
+            Qwen35HexLayerOff::DeltaNet { .. } => {
+                let conv_bytes = (state_layout.conv_len * 4) as u64;
+                let s_bytes = (state_layout.s_len * 4) as u64;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + conv_bytes;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + s_bytes;
+            }
+            Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
+                let conv_bytes = (conv_len * 4) as u64;
+                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + conv_bytes;
+            }
+        }
+    }
+    let state_total_bytes = state_layout.total_bytes;
+    let max_verify_batch = max_verify_batch_for_config(&cfg);
+    let snap_step_stride = align_up(snap_cursor, DATA_ALIGN) as usize;
+    let snap_total_bytes = if snap_step_stride > 0 {
+        align_up(((max_verify_batch - 1) * snap_step_stride) as u64, 4096)
+    } else {
+        0
+    };
+
+    let dense_layer_end = cfg
+        .moe
+        .as_ref()
+        .map(|m| m.first_moe_layer.min(cfg.num_hidden_layers))
+        .unwrap_or(cfg.num_hidden_layers);
+    let has_moe = cfg
+        .moe
+        .as_ref()
+        .is_some_and(|m| m.first_moe_layer < cfg.num_hidden_layers);
+
+    let mut total_slab_bytes = 0u64;
+    let mut num_dense_slabs = 0usize;
+    let alloc_f32 = |cur: &mut u64, name: &str| -> Result<(), String> {
+        let len = weights.f32_vec_bytes(name)? as u64;
+        *cur = align_up(*cur, DATA_ALIGN);
+        *cur += len;
+        Ok(())
+    };
+
+    let mut start = 0usize;
+    while start < dense_layer_end {
+        let end = (start + LAYERS_PER_SLAB).min(dense_layer_end);
+        let mut cursor = 0u64;
+        for l in start..end {
+            let p = format!("blk.{l}");
+            let kind = cfg.layer_kind(l);
+            alloc_f32(&mut cursor, &format!("{p}.attn_norm.weight"))?;
+            alloc_f32(&mut cursor, &format!("{p}.post_attention_norm.weight"))?;
+            if sandwich_norm {
+                alloc_f32(&mut cursor, &format!("{p}.post_op_norm.weight"))?;
+                alloc_f32(&mut cursor, &format!("{p}.post_ffn_norm.weight"))?;
+            }
+            match kind {
+                DenseLayerKind::DeltaNet => {
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_qkv.weight"), qkv_dim, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_gate.weight"), cfg.ssm_inner_size, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ssm_out.weight"), hs, cfg.ssm_inner_size)?;
+                    alloc_f32(&mut cursor, &format!("{p}.ssm_alpha.weight"))?;
+                    alloc_f32(&mut cursor, &format!("{p}.ssm_beta.weight"))?;
+                    alloc_f32(&mut cursor, &format!("{p}.ssm_conv1d.weight"))?;
+                    alloc_f32(&mut cursor, &format!("{p}.ssm_a"))?;
+                    alloc_f32(&mut cursor, &format!("{p}.ssm_dt.bias"))?;
+                    alloc_f32(&mut cursor, &format!("{p}.ssm_norm.weight"))?;
+                }
+                DenseLayerKind::ShortConv => {
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.shortconv.in_proj.weight"), 3 * hs, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.shortconv.out_proj.weight"), hs, hs)?;
+                    alloc_f32(&mut cursor, &format!("{p}.shortconv.conv.weight"))?;
+                }
+                DenseLayerKind::FullAttn | DenseLayerKind::SlidingAttn => {
+                    if cfg.qk_norm {
+                        alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                        alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                    }
+                    if head_gate_enabled {
+                        alloc_f32(&mut cursor, &format!("{p}.attn_head_gate.weight"))?;
+                    }
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_q.weight"), q_rows, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_k.weight"), kv_dim, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_v.weight"), kv_dim, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_output.weight"), hs, q_dim)?;
+                }
+            }
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_gate.weight"), cfg.intermediate_size, hs)?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up.weight"), cfg.intermediate_size, hs)?;
+            alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down.weight"), hs, cfg.intermediate_size)?;
+        }
+        total_slab_bytes = total_slab_bytes.saturating_add(align_up(cursor, 4096));
+        num_dense_slabs += 1;
+        start = end;
+    }
+
+    let mut moe_max_expert_bytes = 0usize;
+    if has_moe {
+        let moe = cfg.moe.as_ref().unwrap();
+        let sh_inter = moe.shared_intermediate;
+        let exp_inter = moe.expert_intermediate;
+        let mut mstart = dense_layer_end;
+        while mstart < cfg.num_hidden_layers {
+            let mend = (mstart + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
+            let mut cursor = 0u64;
+            for l in mstart..mend {
+                let p = format!("blk.{l}");
+                let is_sc = cfg.layer_kind(l) == DenseLayerKind::ShortConv;
+                alloc_f32(&mut cursor, &format!("{p}.attn_norm.weight"))?;
+                alloc_f32(&mut cursor, &format!("{p}.post_attention_norm.weight"))?;
+                if is_sc {
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.shortconv.in_proj.weight"), 3 * hs, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.shortconv.out_proj.weight"), hs, hs)?;
+                    alloc_f32(&mut cursor, &format!("{p}.shortconv.conv.weight"))?;
+                } else {
+                    if cfg.qk_norm {
+                        alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
+                        alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
+                    }
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_q.weight"), q_rows, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_k.weight"), kv_dim, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_v.weight"), kv_dim, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.attn_output.weight"), hs, q_dim)?;
+                }
+                alloc_f32(&mut cursor, &format!("{p}.ffn_gate_inp.weight"))?;
+                let bias_name = format!("{p}.exp_probs_b.bias");
+                if weights.has_tensor(&bias_name) {
+                    alloc_f32(&mut cursor, &bias_name)?;
+                }
+                if sh_inter > 0 {
+                    let shg_name = format!("{p}.ffn_gate_inp_shexp.weight");
+                    if weights.has_tensor(&shg_name) {
+                        alloc_f32(&mut cursor, &shg_name)?;
+                    }
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_gate_shexp.weight"), sh_inter, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up_shexp.weight"), sh_inter, hs)?;
+                    alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down_shexp.weight"), hs, sh_inter)?;
+                }
+                let gt = weights.aegon_expert_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
+                let ut = weights.aegon_expert_tensor(&format!("{p}.ffn_up_exps.weight"))?;
+                let dt_exp = weights.aegon_expert_tensor(&format!("{p}.ffn_down_exps.weight"))?;
+                let exp_bytes = |dt: DType, rows: usize, cols: usize| -> Result<usize, String> {
+                    match dt {
+                        DType::Q4G32 => Ok(q4_g32_total_bytes(rows, cols)),
+                        DType::Q3G32 => Ok(q3_g32_total_bytes(rows, cols)),
+                        other => Err(format!(
+                            "Hexagon GqaDense+MoE supports Q3_G32 and Q4_G32 experts, got {other:?}"
+                        )),
+                    }
+                };
+                let gb = exp_bytes(gt.dtype, exp_inter, hs)?;
+                let ub = exp_bytes(ut.dtype, exp_inter, hs)?;
+                let db = exp_bytes(dt_exp.dtype, hs, exp_inter)?;
+                moe_max_expert_bytes = moe_max_expert_bytes.max(gb + ub + db);
+            }
+            total_slab_bytes = total_slab_bytes.saturating_add(align_up(cursor, 4096));
+            mstart = mend;
+        }
+    }
+
+    let lm_head_size = if std::env::var_os("AEGON_CPU_LM_HEAD").is_none()
+        && weights.hadamard_log2(lm_head_name) == 0
+        && !weights.is_q2_g32(lm_head_name)
+        && !weights.is_q2_g64(lm_head_name)
+    {
+        let lm_is_q3 = hs >= 512 && hs % 512 == 0 && weights.is_q3_g32(lm_head_name);
+        let sz_res = if lm_is_q3 {
+            weights.q3_soa_size_bytes(lm_head_name)
+        } else {
+            weights.q4_soa_size_bytes(lm_head_name)
+        };
+        sz_res.map(|sz| align_up(sz as u64, 4096) as usize).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let meta_size = if !has_moe && num_dense_slabs > 0 {
+        let descs_bytes = num_dense_slabs * std::mem::size_of::<Qwen35SlabDesc>();
+        let fn_off = align_up(descs_bytes as u64, 128) as usize;
+        let fn_bytes = hs * std::mem::size_of::<f32>();
+        align_up((fn_off + fn_bytes) as u64, 4096) as usize
+    } else {
+        0
+    };
+
+    let static_mapped = qwen35_static_mapped_bytes(
+        total_slab_bytes,
+        lm_head_size,
+        meta_size,
+        state_total_bytes,
+        snap_total_bytes,
+        has_moe,
+    );
+
+    if has_moe {
+        let moe = cfg.moe.as_ref().unwrap();
+        let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
+        let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
+        let slot_stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
+        let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
+        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
+        let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
+        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
+        let free_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            .saturating_sub(static_mapped.saturating_add(RUNTIME_VA_HEADROOM));
+        let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
+        let desired = explicit
+            .unwrap_or(free_va)
+            .max(slot_stride)
+            .min(free_va)
+            .min(max_model_bytes);
+        let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
+            desired,
+            explicit,
+            static_mapped,
+            floor_bytes,
+            aegon_core::mem_guard::read_mem_available_bytes(),
+            aegon_core::mem_guard::mem_margin_bytes(),
+        );
+        let (full_slabs, per_slab, rem_slots) = crate::qwen4_moe_dsp::plan_expert_cache_slabs_for_va(
+            clamped.budget_bytes as usize,
+            slot_stride as usize,
+            total_model_experts,
+        );
+        let planned_slots = full_slabs.saturating_mul(per_slab).saturating_add(rem_slots);
+        let effective_slots = planned_slots.max(1);
+        let cache_bytes = (effective_slots as u64).saturating_mul(slot_stride);
+        Ok(static_mapped.saturating_add(cache_bytes))
+    } else {
+        Ok(static_mapped)
+    }
+}
+
 impl Qwen35HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let cfg = weights.load_qwen35_config()?;
         validate_qwen35_hexagon_config(&cfg)?;
+        let planned = planned_qwen35_hexagon_bytes(&weights, max_ctx)?;
+        aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
         let lm_head_name = if cfg.tie_word_embeddings {
             "token_embd.weight".to_string()
@@ -3208,6 +3472,7 @@ fn fill_qwen35_aux_batch(
 
 struct Qwen35MoeSessionState {
     expert_cache: HexagonExpertCache,
+    cache_budget_bytes: usize,
     step_link: Option<StepLink>,
     step_link_mem: Option<(*mut u8, u64)>,
     lookahead_enabled: bool,
@@ -3229,11 +3494,39 @@ impl Qwen35MoeSessionState {
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
         // Reserve 16 MiB headroom above static mapped buffers for aux_tap / runtime RPC buffers,
-        // and fill the remaining 32-bit CDSP VA window (including the final remainder slab).
+        // and clamp the expert cache to available system RAM (avail - margin) when memory is tight.
         const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
         let free_va_bytes = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
-            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM))
-            as usize;
+            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM));
+        let slot_stride = align_up((moe_data.max_expert_bytes + 128) as u64, 4096);
+        let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
+        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
+        let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
+        let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
+        let desired = explicit
+            .unwrap_or(free_va_bytes)
+            .max(slot_stride)
+            .min(free_va_bytes)
+            .min(max_model_bytes);
+        let snap_bytes = if model.snap_step_stride > 0 {
+            align_up(((model.max_verify_batch - 1) * model.snap_step_stride) as u64, 4096)
+        } else {
+            0
+        };
+        let unalloc_static = snap_bytes
+            .saturating_add(align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096));
+        let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
+            desired,
+            explicit,
+            unalloc_static,
+            floor_bytes,
+            aegon_core::mem_guard::read_mem_available_bytes(),
+            aegon_core::mem_guard::mem_margin_bytes(),
+        );
+        if let Some((req, actual)) = clamped.explicit_clamped {
+            aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
+        }
+        let cache_budget_bytes = clamped.budget_bytes as usize;
         let expert_cache = HexagonExpertCache::new_with_max_va(
             Arc::clone(&model.rpc),
             model.dsp_handle,
@@ -3241,7 +3534,7 @@ impl Qwen35MoeSessionState {
             moe.num_experts,
             moe.top_k,
             moe_data.max_expert_bytes,
-            Some(free_va_bytes),
+            Some(cache_budget_bytes),
             total_model_experts,
         )?;
         if crate::dense_profile_enabled() {
@@ -3252,9 +3545,9 @@ impl Qwen35MoeSessionState {
                 0.0
             };
             eprintln!(
-                "[qwen35-moe] expert_cache: {slots}/{total_model_experts} slots ({pct:.1}%, {:.1} MiB / {:.1} MiB free VA)",
+                "[qwen35-moe] expert_cache: {slots}/{total_model_experts} slots ({pct:.1}%, {:.1} MiB / {:.1} MiB budget)",
                 (slots * expert_cache.slot_stride()) as f64 / (1024.0 * 1024.0),
-                free_va_bytes as f64 / (1024.0 * 1024.0),
+                cache_budget_bytes as f64 / (1024.0 * 1024.0),
             );
         }
         let (step_link, step_link_mem) = match open_step_link_raw(&model.rpc, model.dsp_handle) {
@@ -3282,6 +3575,7 @@ impl Qwen35MoeSessionState {
         );
         Ok(Self {
             expert_cache,
+            cache_budget_bytes,
             step_link,
             step_link_mem,
             lookahead_enabled,
@@ -3379,9 +3673,10 @@ impl Qwen35MoeSessionState {
         let moe = &moe_data.moe_cfg;
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
-        let target_max_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        let target_max_va = (HEXAGON_MAX_MAPPED_RPCMEM_BYTES
             .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM))
-            as usize;
+            as usize)
+            .min(self.cache_budget_bytes);
         let had_step_link = self.step_link.take().is_some();
         let added =
             self.expert_cache

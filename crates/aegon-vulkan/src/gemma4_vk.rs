@@ -18,8 +18,10 @@ use crate::ops::{
     ActMulPush, AttnQ8Push, QkNormRopeQ8Push, RmsNormFusePush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
-    KvExportVhfPush, KvImportVhfPush, MatSlice, MixedLmHeadChunk, VkBuf, VkContext, VkHostBuf, PendingHostBuf, join_host_staging, spawn_host_staging,
-    build_lm_head_chunks_auto, push_matrix_auto,
+    KvExportVhfPush, KvImportVhfPush, MatSlice, MixedLmHeadChunk, PendingHostBuf,
+    VK_CONTEXT_SCRATCH_BYTES, VkBuf, VkContext, VkHostBuf, build_lm_head_chunks_auto,
+    join_host_staging, packed_f32_bytes_u64, packed_matrix_bytes_u64, push_matrix_auto,
+    spawn_host_staging, vk_device_shares_system_ram,
 };
 
 const LAYERS_PER_SLAB: usize = 2; // Keep every slab < 110 MiB (strictly below Adreno/Mali 128 MiB maxStorageBufferRange)
@@ -101,9 +103,107 @@ pub struct Gemma4VulkanModel {
 unsafe impl Send for Gemma4VulkanModel {}
 unsafe impl Sync for Gemma4VulkanModel {}
 
+/// Metadata-only upper estimate of Vulkan device-local bytes required by a [`Gemma4VulkanModel`]
+/// plus its active [`Gemma4VulkanSession`] (resident weight slabs, `lm_head`, Q8 KV cache,
+/// activation/IO scratch, and prefill batch workspace). Allocates zero GPU buffers.
+pub fn planned_gemma4_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    let cfg = weights.load_gemma4_config()?;
+    let hs = cfg.hidden_size;
+    let ple_dim = cfg.hidden_size_per_layer_input;
+    let first_shared = cfg.first_kv_shared_layer();
+
+    let mut total = VK_CONTEXT_SCRATCH_BYTES;
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("l{l}");
+        let shared = cfg.is_kv_shared(l);
+        let hd = cfg.layer_head_dim(l);
+        total = total
+            .saturating_add(4 * packed_f32_bytes_u64(hs))
+            .saturating_add(packed_f32_bytes_u64(hd))
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.q"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.o"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.gate"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.up"))?)
+            .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.down"))?);
+        if !shared {
+            total = total
+                .saturating_add(packed_f32_bytes_u64(hd))
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.k"))?)
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.v"))?);
+        }
+        if ple_dim > 0 {
+            total = total
+                .saturating_add(packed_f32_bytes_u64(hs))
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ple_gate"))?)
+                .saturating_add(packed_matrix_bytes_u64(weights, &format!("{p}.ple_proj"))?);
+        }
+    }
+
+    // Final norm slab + optional PLE projection + chunked lm_head ("embed").
+    total = total.saturating_add(packed_f32_bytes_u64(hs));
+    if ple_dim > 0 {
+        total = total
+            .saturating_add(packed_f32_bytes_u64(ple_dim))
+            .saturating_add(packed_matrix_bytes_u64(weights, "ple_model_proj")?);
+    }
+    total = total.saturating_add(packed_matrix_bytes_u64(weights, "embed")?);
+
+    // Session Q8_G32 KV cache.
+    let mut kv_u32 = 0u64;
+    for l in 0..first_shared {
+        let is_sliding = cfg.layer_types[l] == LayerType::Sliding;
+        let hd = cfg.layer_head_dim(l);
+        let kv_dim = cfg.num_key_value_heads * hd;
+        let cap = if is_sliding {
+            (cfg.sliding_window + PREFILL_BATCH).min(max_ctx)
+        } else {
+            max_ctx
+        };
+        let q8_w = (cap as u64).saturating_mul((kv_dim / 4) as u64);
+        let sc_w = (cap as u64).saturating_mul((kv_dim / 64) as u64);
+        kv_u32 = kv_u32.saturating_add(2 * (q8_w + sc_w));
+    }
+    total = total.saturating_add(kv_u32.saturating_mul(4));
+
+    // Session decode/verify scratch + logits_dev + io_buf + prefill batch workspace.
+    let inter = cfg.max_intermediate_size();
+    let max_hd = cfg.head_dim.max(cfg.global_head_dim);
+    let max_q = cfg.num_attention_heads * max_hd;
+    let max_kv = cfg.num_key_value_heads * max_hd;
+    let ple_total = cfg.num_hidden_layers * ple_dim;
+    let max_rot = hs.max(inter).max(max_q).max(ple_dim).max(32);
+    let decode_act_f32 = (VMAX as u64)
+        .saturating_mul((3 * hs + 3 * max_q + 2 * max_kv + 2 * inter + 2 * ple_total + ple_dim + max_rot) as u64);
+    let io_and_logits_f32 = ((VMAX + 1) as u64)
+        .saturating_mul(cfg.vocab_size as u64)
+        .saturating_add((VMAX as u64).saturating_mul((2 * hs + ple_total) as u64));
+    let prod_ple = first_shared * ple_dim;
+    let prefill_b = PREFILL_BATCH as u64;
+    let prefill_f32 = prefill_b.saturating_mul(
+        (4 * hs + 3 * max_q + 2 * max_kv + 3 * inter + 3 * prod_ple + ple_dim + max_rot) as u64,
+    );
+    let prefill_qm_bytes = prefill_b.saturating_mul((max_q_cols_gemma(hs, inter, max_q, ple_dim) * 5 / 4) as u64);
+    total = total
+        .saturating_add(decode_act_f32.saturating_mul(4))
+        .saturating_add(io_and_logits_f32.saturating_mul(4))
+        .saturating_add(prefill_f32.saturating_mul(4))
+        .saturating_add(prefill_qm_bytes);
+
+    Ok(total)
+}
+
+#[inline]
+fn max_q_cols_gemma(hs: usize, inter: usize, max_q: usize, ple_dim: usize) -> usize {
+    hs.max(inter).max(max_q).max(ple_dim).max(32)
+}
+
 impl Gemma4VulkanModel {
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
         let cfg = weights.load_gemma4_config()?;
+        if vk_device_shares_system_ram() {
+            let planned = planned_gemma4_vulkan_bytes(&weights, max_ctx)?;
+            aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend hexagon"))?;
+        }
         let tokenizer = weights.load_tokenizer()?;
         let vk = Arc::new(VkContext::new()?);
 

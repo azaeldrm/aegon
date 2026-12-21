@@ -11,8 +11,10 @@ pub use hybrid::{
     ProcMemoryKiB, read_proc_self_memory_kib,
 };
 pub use hybrid_moe::{
-    Qwen4MoeHybridModel, Qwen4MoeHybridSession, Qwen4MoeStagedFactory, StagedHybridConfig,
-    StagedHybridFactory, StagedHybridModel, StagedHybridSession, StagedHybridStats,
+    Gemma4StagedFactory, Gemma4StagedHybridModel, Gemma4StagedHybridSession, Qwen35StagedFactory,
+    Qwen35StagedHybridModel, Qwen35StagedHybridSession, Qwen4MoeHybridModel, Qwen4MoeHybridSession,
+    Qwen4MoeStagedFactory, StagedHybridConfig, StagedHybridFactory, StagedHybridModel,
+    StagedHybridSession, StagedHybridStats,
 };
 
 use std::cell::RefCell;
@@ -24,6 +26,7 @@ use std::time::Instant;
 
 use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config};
 use aegon_core::dspark::{AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink, DSparkConfig};
+use aegon_core::mem_guard::{HybridMode, choose_hybrid_mode_live};
 use aegon_core::mtp::{
     MtpDrafter, MtpKvSlots, MtpQuantFormat, NgramDrafter, verify_draft_ids_eos,
     verify_draft_with_sampler_eos,
@@ -48,11 +51,17 @@ use multimodal::{VisionDevice, VisionRuntime, VisionTotals, interleave};
 use aegon_hexagon::dspark_dsp::{
     DSparkHexagonConfig, DSparkHexagonDrafter, estimate_dspark_dsp_memory,
 };
-use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+use aegon_hexagon::gemma4_dsp::{
+    Gemma4HexagonModel, Gemma4HexagonSession, planned_gemma4_hexagon_bytes,
+};
 use aegon_hexagon::mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 use aegon_hexagon::mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
-use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
-use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
+use aegon_hexagon::qwen35_dsp::{
+    Qwen35HexagonModel, Qwen35HexagonSession, planned_qwen35_hexagon_bytes,
+};
+use aegon_hexagon::qwen4_moe_dsp::{
+    Qwen4MoeHexagonModel, Qwen4MoeHexagonSession, planned_qwen4_moe_hexagon_bytes,
+};
 use aegon_vulkan::{
     DSparkGpuQuant, DSparkVulkanDrafter, Gemma4MtpVulkanDrafter, Gemma4VulkanModel,
     Gemma4VulkanSession, MtpHeadFormat, Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter,
@@ -564,10 +573,12 @@ enum ModelInner {
     Gemma4Hexagon(Arc<Gemma4HexagonModel>),
     Gemma4Vulkan(Arc<Gemma4VulkanModel>),
     Gemma4Hybrid(HybridModelSlot<Gemma4VulkanModel, Gemma4HexagonModel>),
+    Gemma4StagedHybrid(Arc<Gemma4StagedHybridModel>),
     Qwen35Cpu(Arc<Qwen35CpuModel>),
     Qwen35Hexagon(Arc<Qwen35HexagonModel>),
     Qwen35Vulkan(Arc<Qwen35VulkanModel>),
     Qwen35Hybrid(HybridModelSlot<Qwen35VulkanModel, Qwen35HexagonModel>),
+    Qwen35StagedHybrid(Arc<Qwen35StagedHybridModel>),
     Qwen4MoeCpu(Arc<Qwen4MoeCpuModel>),
     Qwen4MoeHexagon(Arc<Qwen4MoeHexagonModel>),
     Qwen4MoeVulkan(Arc<Qwen4MoeVulkanModel>),
@@ -585,7 +596,9 @@ impl ModelInner {
             ModelInner::Gemma4Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
             ModelInner::Qwen35Hybrid(p) => VisionDevice::Vulkan(p.acquire_prefill().map(|m| Arc::clone(&m.vk))),
             ModelInner::Gemma4Hexagon(_)
+            | ModelInner::Gemma4StagedHybrid(_)
             | ModelInner::Qwen35Hexagon(_)
+            | ModelInner::Qwen35StagedHybrid(_)
             | ModelInner::Qwen4MoeHexagon(_)
             | ModelInner::Qwen4MoeVulkan(_)
             | ModelInner::Qwen4MoeHybrid(_) => VisionDevice::Vulkan(None),
@@ -598,10 +611,12 @@ impl ModelInner {
             ModelInner::Gemma4Hexagon(m) => &m.tokenizer,
             ModelInner::Gemma4Vulkan(m) => &m.tokenizer,
             ModelInner::Gemma4Hybrid(p) => &p.decode.tokenizer,
+            ModelInner::Gemma4StagedHybrid(m) => &m.tokenizer,
             ModelInner::Qwen35Cpu(m) => &m.tokenizer,
             ModelInner::Qwen35Hexagon(m) => &m.tokenizer,
             ModelInner::Qwen35Vulkan(m) => &m.tokenizer,
             ModelInner::Qwen35Hybrid(p) => &p.decode.tokenizer,
+            ModelInner::Qwen35StagedHybrid(m) => &m.tokenizer,
             ModelInner::Qwen4MoeCpu(m) => &m.tokenizer,
             ModelInner::Qwen4MoeHexagon(m) => &m.tokenizer,
             ModelInner::Qwen4MoeVulkan(m) => &m.tokenizer,
@@ -789,11 +804,13 @@ enum SessionInner {
     Gemma4Vulkan(Gemma4VulkanSession),
     Gemma4Hybrid(HybridSession<Gemma4VulkanSession, Gemma4HexagonSession>),
     Gemma4HybridVk(HybridSession<Gemma4VulkanSession, Gemma4VulkanSession>),
+    Gemma4StagedHybrid(Gemma4StagedHybridSession),
     Qwen35Cpu(Qwen35CpuSession),
     Qwen35Hexagon(Qwen35HexagonSession),
     Qwen35Vulkan(Qwen35VulkanSession),
     Qwen35Hybrid(HybridSession<Qwen35VulkanSession, Qwen35HexagonSession>),
     Qwen35HybridVk(HybridSession<Qwen35VulkanSession, Qwen35VulkanSession>),
+    Qwen35StagedHybrid(Qwen35StagedHybridSession),
     Qwen4MoeCpu(Qwen4MoeCpuSession),
     Qwen4MoeHexagon(Qwen4MoeHexagonSession),
     Qwen4MoeVulkan(Qwen4MoeVulkanSession),
@@ -808,11 +825,13 @@ impl SessionInner {
             SessionInner::Gemma4Vulkan(s) => s.max_ctx,
             SessionInner::Gemma4Hybrid(s) => s.max_ctx(),
             SessionInner::Gemma4HybridVk(s) => s.max_ctx(),
+            SessionInner::Gemma4StagedHybrid(s) => s.max_ctx(),
             SessionInner::Qwen35Cpu(s) => s.max_ctx,
             SessionInner::Qwen35Hexagon(s) => s.max_ctx,
             SessionInner::Qwen35Vulkan(s) => s.max_ctx,
             SessionInner::Qwen35Hybrid(s) => s.max_ctx(),
             SessionInner::Qwen35HybridVk(s) => s.max_ctx(),
+            SessionInner::Qwen35StagedHybrid(s) => s.max_ctx(),
             SessionInner::Qwen4MoeCpu(s) => s.max_ctx,
             SessionInner::Qwen4MoeHexagon(s) => s.max_ctx,
             SessionInner::Qwen4MoeVulkan(s) => s.max_ctx,
@@ -826,11 +845,13 @@ impl SessionInner {
             SessionInner::Gemma4Vulkan(s) => s.pos,
             SessionInner::Gemma4Hybrid(s) => s.pos(),
             SessionInner::Gemma4HybridVk(s) => s.pos(),
+            SessionInner::Gemma4StagedHybrid(s) => s.pos(),
             SessionInner::Qwen35Cpu(s) => s.pos,
             SessionInner::Qwen35Hexagon(s) => s.pos,
             SessionInner::Qwen35Vulkan(s) => s.pos,
             SessionInner::Qwen35Hybrid(s) => s.pos(),
             SessionInner::Qwen35HybridVk(s) => s.pos(),
+            SessionInner::Qwen35StagedHybrid(s) => s.pos(),
             SessionInner::Qwen4MoeCpu(s) => s.pos,
             SessionInner::Qwen4MoeHexagon(s) => s.pos,
             SessionInner::Qwen4MoeVulkan(s) => s.pos,
@@ -844,11 +865,13 @@ impl SessionInner {
             SessionInner::Gemma4Vulkan(s) => s.reset(),
             SessionInner::Gemma4Hybrid(s) => s.reset(),
             SessionInner::Gemma4HybridVk(s) => s.reset(),
+            SessionInner::Gemma4StagedHybrid(s) => s.reset(),
             SessionInner::Qwen35Cpu(s) => s.reset(),
             SessionInner::Qwen35Hexagon(s) => s.reset(),
             SessionInner::Qwen35Vulkan(s) => s.reset(),
             SessionInner::Qwen35Hybrid(s) => s.reset(),
             SessionInner::Qwen35HybridVk(s) => s.reset(),
+            SessionInner::Qwen35StagedHybrid(s) => s.reset(),
             SessionInner::Qwen4MoeCpu(s) => s.reset(),
             SessionInner::Qwen4MoeHexagon(s) => s.reset(),
             SessionInner::Qwen4MoeVulkan(s) => s.reset(),
@@ -862,11 +885,13 @@ impl SessionInner {
             SessionInner::Gemma4Vulkan(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Gemma4Hybrid(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Gemma4HybridVk(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Gemma4StagedHybrid(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Cpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Hexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Vulkan(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35Hybrid(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen35HybridVk(s) => s.forward_token(token_id, compute_logits),
+            SessionInner::Qwen35StagedHybrid(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeCpu(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeHexagon(s) => s.forward_token(token_id, compute_logits),
             SessionInner::Qwen4MoeVulkan(s) => s.forward_token(token_id, compute_logits),
@@ -884,6 +909,8 @@ impl SessionInner {
                 | SessionInner::Qwen35Hybrid(_)
                 | SessionInner::Gemma4HybridVk(_)
                 | SessionInner::Qwen35HybridVk(_)
+                | SessionInner::Gemma4StagedHybrid(_)
+                | SessionInner::Qwen35StagedHybrid(_)
         )
     }
     fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
@@ -896,6 +923,8 @@ impl SessionInner {
             SessionInner::Qwen35Hybrid(s) => s.forward_token_argmax(token_id),
             SessionInner::Gemma4HybridVk(s) => s.forward_token_argmax(token_id),
             SessionInner::Qwen35HybridVk(s) => s.forward_token_argmax(token_id),
+            SessionInner::Gemma4StagedHybrid(s) => s.forward_token_argmax(token_id),
+            SessionInner::Qwen35StagedHybrid(s) => s.forward_token_argmax(token_id),
             _ => unreachable!(),
         }
     }
@@ -910,6 +939,8 @@ impl SessionInner {
                 | SessionInner::Qwen35Hybrid(_)
                 | SessionInner::Gemma4HybridVk(_)
                 | SessionInner::Qwen35HybridVk(_)
+                | SessionInner::Gemma4StagedHybrid(_)
+                | SessionInner::Qwen35StagedHybrid(_)
         )
     }
     fn forward_verify_argmax(
@@ -926,6 +957,8 @@ impl SessionInner {
             SessionInner::Qwen35Hybrid(s) => s.forward_verify_argmax(tokens, out_ids),
             SessionInner::Gemma4HybridVk(s) => s.forward_verify_argmax(tokens, out_ids),
             SessionInner::Qwen35HybridVk(s) => s.forward_verify_argmax(tokens, out_ids),
+            SessionInner::Gemma4StagedHybrid(s) => s.forward_verify_argmax(tokens, out_ids),
+            SessionInner::Qwen35StagedHybrid(s) => s.forward_verify_argmax(tokens, out_ids),
             _ => unreachable!(),
         }
     }
@@ -981,8 +1014,10 @@ impl SessionInner {
             }
             SessionInner::Gemma4Hybrid(hs) => hs.speculative_room(),
             SessionInner::Gemma4HybridVk(hs) => hs.speculative_room(),
+            SessionInner::Gemma4StagedHybrid(hs) => hs.speculative_room(),
             SessionInner::Qwen35Hybrid(hs) => hs.speculative_room_up_to(max_k),
             SessionInner::Qwen35HybridVk(hs) => hs.speculative_room_up_to(max_k),
+            SessionInner::Qwen35StagedHybrid(hs) => hs.speculative_room(),
             SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room(),
             SessionInner::Qwen4MoeCpu(_) => 0,
         }
@@ -1003,8 +1038,10 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(gs) => gs.forward_verify_batch(tokens, out_logits),
             SessionInner::Gemma4Hybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
             SessionInner::Gemma4HybridVk(hs) => hs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Gemma4StagedHybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
             SessionInner::Qwen35Hybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
             SessionInner::Qwen35HybridVk(hs) => hs.forward_verify_batch(tokens, out_logits),
+            SessionInner::Qwen35StagedHybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
             SessionInner::Qwen4MoeHybrid(hs) => hs.forward_verify_batch(tokens, out_logits),
             SessionInner::Qwen4MoeCpu(_) => Err("speculative verify unsupported on Qwen4Moe CPU".into()),
         }
@@ -1021,8 +1058,10 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(gs) => gs.commit_verify(batch_len, keep_tokens),
             SessionInner::Gemma4Hybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
             SessionInner::Gemma4HybridVk(hs) => hs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Gemma4StagedHybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
             SessionInner::Qwen35Hybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
             SessionInner::Qwen35HybridVk(hs) => hs.commit_verify(batch_len, keep_tokens),
+            SessionInner::Qwen35StagedHybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
             SessionInner::Qwen4MoeHybrid(hs) => hs.commit_verify(batch_len, keep_tokens),
             SessionInner::Qwen4MoeCpu(_) => Err("speculative verify unsupported on Qwen4Moe CPU".into()),
         }
@@ -1074,8 +1113,10 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => s.can_speculative_verify(batch_len),
             SessionInner::Gemma4Hybrid(hs) => hs.decode().can_speculative_verify(batch_len),
             SessionInner::Gemma4HybridVk(hs) => hs.decode().can_speculative_verify(batch_len),
+            SessionInner::Gemma4StagedHybrid(hs) => hs.decode().is_some_and(|d| d.can_speculative_verify(batch_len)),
             SessionInner::Qwen35Hybrid(hs) => hs.decode().can_speculative_verify(batch_len),
             SessionInner::Qwen35HybridVk(hs) => hs.decode().can_speculative_verify(batch_len),
+            SessionInner::Qwen35StagedHybrid(hs) => hs.decode().is_some_and(|d| d.can_speculative_verify(batch_len)),
             SessionInner::Qwen4MoeHybrid(_) | SessionInner::Qwen4MoeCpu(_) => false,
         }
     }
@@ -1231,11 +1272,13 @@ impl SessionInner {
             SessionInner::Gemma4Hexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Gemma4Hybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Gemma4HybridVk(s) => return s.prefill_tokens(tokens),
+            SessionInner::Gemma4StagedHybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Cpu(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Vulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35Hybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen35HybridVk(s) => return s.prefill_tokens(tokens),
+            SessionInner::Qwen35StagedHybrid(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHexagon(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeVulkan(s) => return s.prefill_tokens(tokens),
             SessionInner::Qwen4MoeHybrid(s) => return s.prefill_tokens(tokens),
@@ -1258,7 +1301,9 @@ impl SessionInner {
             SessionInner::Qwen35Vulkan(s) => s.prefill_spans(spans),
             SessionInner::Qwen35Hybrid(s) => s.prefill_spans(spans),
             SessionInner::Qwen35HybridVk(s) => s.prefill_spans(spans),
-            SessionInner::Qwen4MoeCpu(_)
+            SessionInner::Gemma4StagedHybrid(_)
+            | SessionInner::Qwen35StagedHybrid(_)
+            | SessionInner::Qwen4MoeCpu(_)
             | SessionInner::Qwen4MoeHexagon(_)
             | SessionInner::Qwen4MoeVulkan(_)
             | SessionInner::Qwen4MoeHybrid(_) => Err("this model does not accept images".into()),
@@ -1271,11 +1316,13 @@ impl SessionInner {
             SessionInner::Gemma4Vulkan(s) => &s.logits,
             SessionInner::Gemma4Hybrid(s) => s.logits(),
             SessionInner::Gemma4HybridVk(s) => s.logits(),
+            SessionInner::Gemma4StagedHybrid(s) => s.logits(),
             SessionInner::Qwen35Cpu(s) => &s.logits,
             SessionInner::Qwen35Hexagon(s) => &s.logits,
             SessionInner::Qwen35Vulkan(s) => &s.logits,
             SessionInner::Qwen35Hybrid(s) => s.logits(),
             SessionInner::Qwen35HybridVk(s) => s.logits(),
+            SessionInner::Qwen35StagedHybrid(s) => s.logits(),
             SessionInner::Qwen4MoeCpu(s) => &s.logits,
             SessionInner::Qwen4MoeHexagon(s) => &s.logits,
             SessionInner::Qwen4MoeVulkan(s) => &s.logits,
@@ -1289,11 +1336,13 @@ impl SessionInner {
             SessionInner::Gemma4Vulkan(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Gemma4Hybrid(s) => &s.decode().model.cfg.eos_token_ids,
             SessionInner::Gemma4HybridVk(s) => &s.decode().model.cfg.eos_token_ids,
+            SessionInner::Gemma4StagedHybrid(s) => s.eos_token_ids(),
             SessionInner::Qwen35Cpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Hexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Vulkan(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen35Hybrid(s) => &s.decode().model.cfg.eos_token_ids,
             SessionInner::Qwen35HybridVk(s) => &s.decode().model.cfg.eos_token_ids,
+            SessionInner::Qwen35StagedHybrid(s) => s.eos_token_ids(),
             SessionInner::Qwen4MoeCpu(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.cfg.eos_token_ids,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.cfg.eos_token_ids,
@@ -1307,11 +1356,13 @@ impl SessionInner {
             SessionInner::Gemma4Vulkan(s) => &s.model.tokenizer,
             SessionInner::Gemma4Hybrid(s) => &s.decode().model.tokenizer,
             SessionInner::Gemma4HybridVk(s) => &s.decode().model.tokenizer,
+            SessionInner::Gemma4StagedHybrid(s) => s.tokenizer(),
             SessionInner::Qwen35Cpu(s) => &s.model.tokenizer,
             SessionInner::Qwen35Hexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen35Vulkan(s) => &s.model.tokenizer,
             SessionInner::Qwen35Hybrid(s) => &s.decode().model.tokenizer,
             SessionInner::Qwen35HybridVk(s) => &s.decode().model.tokenizer,
+            SessionInner::Qwen35StagedHybrid(s) => s.tokenizer(),
             SessionInner::Qwen4MoeCpu(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeHexagon(s) => &s.model.tokenizer,
             SessionInner::Qwen4MoeVulkan(s) => &s.model.tokenizer,
@@ -1322,20 +1373,26 @@ impl SessionInner {
         match self {
             SessionInner::Gemma4Hybrid(s) => Some(s.handoff_stats().clone()),
             SessionInner::Gemma4HybridVk(s) => Some(s.handoff_stats().clone()),
+            SessionInner::Gemma4StagedHybrid(s) => Some(s.handoff_stats()),
             SessionInner::Qwen35Hybrid(s) => Some(s.handoff_stats().clone()),
             SessionInner::Qwen35HybridVk(s) => Some(s.handoff_stats().clone()),
+            SessionInner::Qwen35StagedHybrid(s) => Some(s.handoff_stats()),
             SessionInner::Qwen4MoeHybrid(s) => Some(s.handoff_stats()),
             _ => None,
         }
     }
     fn staged_hybrid_stats(&self) -> Option<StagedHybridStats> {
         match self {
+            SessionInner::Gemma4StagedHybrid(s) => Some(s.staged_stats().clone()),
+            SessionInner::Qwen35StagedHybrid(s) => Some(s.staged_stats().clone()),
             SessionInner::Qwen4MoeHybrid(s) => Some(s.staged_stats().clone()),
             _ => None,
         }
     }
     fn vtcm_bytes(&self) -> Option<u64> {
         match self {
+            SessionInner::Gemma4StagedHybrid(s) => Some(s.vtcm_bytes()),
+            SessionInner::Qwen35StagedHybrid(s) => Some(s.vtcm_bytes()),
             SessionInner::Qwen4MoeHybrid(s) => Some(s.vtcm_bytes()),
             _ => None,
         }
@@ -1487,15 +1544,46 @@ pub unsafe extern "C" fn aegon_model_load(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
-                let hm = match Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
-                    Ok(m) => Arc::new(m),
-                    Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
+                let hex_pinned = match planned_gemma4_hexagon_bytes(&weights, hybrid_max_ctx) {
+                    Ok(b) => b,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
                 };
-                let vm = match Gemma4VulkanModel::load(weights, hybrid_max_ctx) {
-                    Ok(m) => Arc::new(m),
-                    Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
+                let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
+                    match aegon_vulkan::planned_gemma4_vulkan_bytes(&weights, hybrid_max_ctx) {
+                        Ok(b) => b,
+                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                    }
+                } else {
+                    0
                 };
-                (ModelInner::Gemma4Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+                let mode = match choose_hybrid_mode_live(
+                    false,
+                    vk_pinned,
+                    hex_pinned,
+                    Some("try --backend hexagon"),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
+                match mode {
+                    HybridMode::Simultaneous => {
+                        let hm = match Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
+                            Ok(m) => Arc::new(m),
+                            Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
+                        };
+                        let vm = match Gemma4VulkanModel::load(weights, hybrid_max_ctx) {
+                            Ok(m) => Arc::new(m),
+                            Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
+                        };
+                        (ModelInner::Gemma4Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+                    }
+                    HybridMode::Staged => {
+                        match Gemma4StagedHybridModel::load_gemma4(weights, eng.dsp_lib_dir.clone(), hybrid_max_ctx) {
+                            Ok(m) => (ModelInner::Gemma4StagedHybrid(Arc::new(m)), AegonBackend::Hybrid),
+                            Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
+                        }
+                    }
+                }
             }
             AegonBackend::Auto => {
                 if let Ok(m) = Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
@@ -1524,15 +1612,54 @@ pub unsafe extern "C" fn aegon_model_load(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
-                let hm = match Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
-                    Ok(m) => Arc::new(m),
-                    Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
+                let cfg = match weights.load_qwen35_config() {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
                 };
-                let vm = match Qwen35VulkanModel::load(weights, hybrid_max_ctx) {
-                    Ok(m) => Arc::new(m),
-                    Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
+                let is_moe = cfg
+                    .moe
+                    .as_ref()
+                    .is_some_and(|m| m.first_moe_layer < cfg.num_hidden_layers);
+                let hex_pinned = match planned_qwen35_hexagon_bytes(&weights, hybrid_max_ctx) {
+                    Ok(b) => b,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
                 };
-                (ModelInner::Qwen35Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+                let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
+                    match aegon_vulkan::planned_qwen35_vulkan_bytes(&weights, hybrid_max_ctx) {
+                        Ok(b) => b,
+                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                    }
+                } else {
+                    0
+                };
+                let mode = match choose_hybrid_mode_live(
+                    is_moe,
+                    vk_pinned,
+                    hex_pinned,
+                    Some("try --backend hexagon"),
+                ) {
+                    Ok(m) => m,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
+                match mode {
+                    HybridMode::Simultaneous => {
+                        let hm = match Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hybrid_max_ctx) {
+                            Ok(m) => Arc::new(m),
+                            Err(e) => { set_last_error(format!("hybrid hexagon load failed: {e}")); return AegonStatus::ErrBackend; }
+                        };
+                        let vm = match Qwen35VulkanModel::load(weights, hybrid_max_ctx) {
+                            Ok(m) => Arc::new(m),
+                            Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
+                        };
+                        (ModelInner::Qwen35Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+                    }
+                    HybridMode::Staged => {
+                        match Qwen35StagedHybridModel::load_qwen35(weights, eng.dsp_lib_dir.clone(), hybrid_max_ctx) {
+                            Ok(m) => (ModelInner::Qwen35StagedHybrid(Arc::new(m)), AegonBackend::Hybrid),
+                            Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
+                        }
+                    }
+                }
             }
             AegonBackend::Auto => {
                 if let Ok(m) = Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, HEXAGON_MAX_CTX) {
@@ -1561,6 +1688,27 @@ pub unsafe extern "C" fn aegon_model_load(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
+                let hex_pinned = match planned_qwen4_moe_hexagon_bytes(&weights, hybrid_max_ctx) {
+                    Ok(b) => b,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
+                let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
+                    match aegon_vulkan::planned_qwen4_moe_vulkan_bytes(&weights, hybrid_max_ctx) {
+                        Ok(b) => b,
+                        Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                    }
+                } else {
+                    0
+                };
+                if let Err(e) = choose_hybrid_mode_live(
+                    true,
+                    vk_pinned,
+                    hex_pinned,
+                    Some("try --backend hexagon"),
+                ) {
+                    set_last_error(e);
+                    return AegonStatus::ErrBackend;
+                }
                 match Qwen4MoeHybridModel::load_qwen4_moe(weights, eng.dsp_lib_dir.clone(), hybrid_max_ctx) {
                     Ok(m) => (ModelInner::Qwen4MoeHybrid(Arc::new(m)), AegonBackend::Hybrid),
                     Err(e) => { set_last_error(format!("hybrid moe model load failed: {e}")); return AegonStatus::ErrBackend; }
@@ -1669,6 +1817,24 @@ pub unsafe extern "C" fn aegon_session_create(
             );
             (SessionInner::Gemma4Hybrid(hybrid), vtcm)
         }
+        ModelInner::Gemma4StagedHybrid(hm) => {
+            let effective_ctx = max_ctx.min(hm.max_ctx);
+            match Gemma4StagedHybridSession::new(
+                Arc::clone(hm),
+                effective_ctx,
+                m.num_threads,
+                StagedHybridConfig::from_env(),
+            ) {
+                Ok(hs) => {
+                    let vtcm = hs.vtcm_bytes();
+                    (SessionInner::Gemma4StagedHybrid(hs), vtcm)
+                }
+                Err(e) => {
+                    set_last_error(format!("hybrid staged session failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+            }
+        }
         ModelInner::Qwen35Cpu(qm) => (
             SessionInner::Qwen35Cpu(Qwen35CpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
             0u64,
@@ -1708,6 +1874,24 @@ pub unsafe extern "C" fn aegon_session_create(
                 Some(slot.make_release_hook()),
             );
             (SessionInner::Qwen35Hybrid(hybrid), vtcm)
+        }
+        ModelInner::Qwen35StagedHybrid(hm) => {
+            let effective_ctx = max_ctx.min(hm.max_ctx);
+            match Qwen35StagedHybridSession::new(
+                Arc::clone(hm),
+                effective_ctx,
+                m.num_threads,
+                StagedHybridConfig::from_env(),
+            ) {
+                Ok(hs) => {
+                    let vtcm = hs.vtcm_bytes();
+                    (SessionInner::Qwen35StagedHybrid(hs), vtcm)
+                }
+                Err(e) => {
+                    set_last_error(format!("hybrid staged session failed: {e}"));
+                    return AegonStatus::ErrBackend;
+                }
+            }
         }
         ModelInner::Qwen4MoeCpu(qm) => (
             SessionInner::Qwen4MoeCpu(Qwen4MoeCpuSession::new(Arc::clone(qm), max_ctx, m.num_threads)),
