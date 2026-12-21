@@ -586,6 +586,22 @@ enum ModelInner {
 }
 
 impl ModelInner {
+    /// True iff sessions created from this model support multimodal image-span prefill.
+    /// Must stay in sync with `SessionInner::supports_prefill_spans` / `prefill_spans`.
+    fn supports_vision(&self) -> bool {
+        matches!(
+            self,
+            ModelInner::Gemma4Cpu(_)
+                | ModelInner::Gemma4Hexagon(_)
+                | ModelInner::Gemma4Vulkan(_)
+                | ModelInner::Gemma4Hybrid(_)
+                | ModelInner::Qwen35Cpu(_)
+                | ModelInner::Qwen35Hexagon(_)
+                | ModelInner::Qwen35Vulkan(_)
+                | ModelInner::Qwen35Hybrid(_)
+        )
+    }
+
     /// The vision encoder runs on the GPU for every backend but the CPU one: Hexagon has no
     /// vision kernels, and the GPU is far faster than the CPU cores.
     fn vision_device(&self) -> VisionDevice {
@@ -1290,6 +1306,21 @@ impl SessionInner {
         }
         Ok(())
     }
+    fn supports_prefill_spans(&self) -> bool {
+        matches!(
+            self,
+            SessionInner::Gemma4Cpu(_)
+                | SessionInner::Gemma4Hexagon(_)
+                | SessionInner::Gemma4Vulkan(_)
+                | SessionInner::Gemma4Hybrid(_)
+                | SessionInner::Gemma4HybridVk(_)
+                | SessionInner::Qwen35Cpu(_)
+                | SessionInner::Qwen35Hexagon(_)
+                | SessionInner::Qwen35Vulkan(_)
+                | SessionInner::Qwen35Hybrid(_)
+                | SessionInner::Qwen35HybridVk(_)
+        )
+    }
     fn prefill_spans(&mut self, spans: &[PrefillSpan<'_>]) -> Result<(), String> {
         match self {
             SessionInner::Gemma4Cpu(s) => s.prefill_spans(spans),
@@ -1748,7 +1779,11 @@ pub unsafe extern "C" fn aegon_model_load(
         },
     };
 
-    let vision = vision_weights.map(|w| Arc::new(VisionRuntime::new(w, inner.vision_device(), eng.num_threads)));
+    let vision = if inner.supports_vision() {
+        vision_weights.map(|w| Arc::new(VisionRuntime::new(w, inner.vision_device(), eng.num_threads)))
+    } else {
+        None
+    };
     let model = Box::new(AegonModel {
         inner,
         model_path: PathBuf::from(path_str.as_ref()),
@@ -3603,6 +3638,10 @@ pub unsafe extern "C" fn aegon_session_prefill_multimodal(
         let ids = s.inner.tokenizer().encode(&prompt, add_bos);
         return if ids.is_empty() { AegonStatus::Ok } else { run_prefill(s, &[PrefillSpan::Tokens(&ids)]) };
     }
+    if !s.inner.supports_prefill_spans() {
+        set_last_error("this model does not accept images");
+        return AegonStatus::ErrInvalidArg;
+    }
     let Some(vision) = s.vision.clone() else {
         set_last_error("this model file has no vision encoder");
         return AegonStatus::ErrInvalidArg;
@@ -3634,14 +3673,27 @@ pub unsafe extern "C" fn aegon_session_prefill_multimodal(
             return AegonStatus::ErrInvalidArg;
         }
     };
-    let embeds = match vision.encode(&views, &mut s.vision_totals) {
+    let mut delta = VisionTotals {
+        backend: s.vision_totals.backend,
+        ..VisionTotals::default()
+    };
+    let embeds = match vision.encode(&views, &mut delta) {
         Ok(e) => e,
         Err(e) => {
+            s.vision_totals.load_ms += delta.load_ms;
             set_last_error(e);
             return AegonStatus::ErrBackend;
         }
     };
-    run_prefill(s, &interleave(&text, &embeds))
+    s.vision_totals.load_ms += delta.load_ms;
+    let st = run_prefill(s, &interleave(&text, &embeds));
+    if st == AegonStatus::Ok {
+        s.vision_totals.images += delta.images;
+        s.vision_totals.image_tokens += delta.image_tokens;
+        s.vision_totals.encode_ms += delta.encode_ms;
+        s.vision_totals.backend = delta.backend;
+    }
+    st
 }
 
 #[unsafe(no_mangle)]
@@ -5098,5 +5150,306 @@ mod tests {
         assert!(freed >= expected_bytes);
         assert_eq!(t2.chunks_resident(), 0);
         assert_eq!(t2.bytes_resident(), 0);
+    }
+
+    fn build_tiny_qwen35_vision_aegon(path: &Path) {
+        use aegon_core::config::{ConvMixConfig, DenseLayerKind, Qwen35Config};
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        use aegon_core::vision_model::{VisionArch, VisionConfig};
+
+        let (hs, inter, nh, nkv, hd, vocab, conv_k) = (32, 64, 2, 1, 16, 32, 3);
+        let layer_kinds = vec![DenseLayerKind::ShortConv, DenseLayerKind::FullAttn];
+        let target_cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: inter,
+            num_hidden_layers: layer_kinds.len(),
+            num_attention_heads: nh,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            rotary_dim: hd,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-5,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_v_heads: 0,
+            ssm_num_k_heads: 0,
+            ssm_inner_size: 0,
+            eos_token_ids: vec![0],
+            mrope_sections: [0, 0, 0],
+            tie_word_embeddings: true,
+            gated_attention: false,
+            qk_norm: true,
+            attention_scale: 1.0 / (hd as f32).sqrt(),
+            moe: None,
+            conv_mix: Some(ConvMixConfig {
+                layer_kinds: layer_kinds.clone(),
+                conv_kernel: conv_k,
+                sandwich_norm: false,
+                head_gate: false,
+                sliding_window: 0,
+                sliding_rope_theta: 0.0,
+            }),
+        };
+        let vcfg = VisionConfig {
+            arch: VisionArch::Qwen35,
+            hidden_size: 4,
+            intermediate_size: 4,
+            num_layers: 1,
+            num_heads: 1,
+            patch_size: 2,
+            merge: 2,
+            out_dim: hs,
+            norm_eps: 1e-5,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            min_tokens: 1,
+            max_tokens: 16,
+        };
+        // Inject "vision" key into the config JSON object.
+        let base_json = String::from_utf8(target_cfg.to_json_bytes()).unwrap();
+        let trimmed = base_json.trim_end();
+        let cfg_with_vision = format!(
+            "{},\"vision\":{}}}",
+            &trimmed[..trimmed.len() - 1],
+            vcfg.to_json()
+        );
+
+        let mut vocab_vec: Vec<String> = (0..vocab).map(|i| format!("t{i}")).collect();
+        vocab_vec[2] = "<|vision_start|>".to_string();
+        vocab_vec[3] = "<|vision_end|>".to_string();
+        let token_to_id: std::collections::HashMap<String, u32> = vocab_vec
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.clone(), i as u32))
+            .collect();
+        let dummy_tok = AegonTokenizer {
+            vocab: vocab_vec,
+            token_to_id,
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![
+                ("<|vision_start|>".to_string(), 2),
+                ("<|vision_end|>".to_string(), 3),
+            ],
+            byte_tokens: [0; 256],
+            bos_id: 1,
+            eos_id: 0,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelCl100kBase,
+        };
+
+        let zeros = |n: usize| -> Vec<u8> { vec![0u8; n * 4] };
+        let ones = |n: usize| -> Vec<u8> {
+            (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect()
+        };
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let mut wr = AegonWriter::create(
+            path,
+            ArchId::GqaDense,
+            cfg_with_vision.as_bytes(),
+            &dummy_tok.to_bytes(),
+        )
+        .unwrap();
+        wr.add_tensor("token_embd.weight", DType::F32, &[vocab as u64, hs as u64], &zeros(vocab * hs)).unwrap();
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &ones(hs)).unwrap();
+        for (l, &k) in layer_kinds.iter().enumerate() {
+            wr.add_tensor(&format!("blk.{l}.attn_norm.weight"), DType::F32, &[hs as u64], &ones(hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.post_attention_norm.weight"), DType::F32, &[hs as u64], &ones(hs)).unwrap();
+            if k == DenseLayerKind::ShortConv {
+                wr.add_tensor(&format!("blk.{l}.shortconv.in_proj.weight"), DType::F32, &[(3 * hs) as u64, hs as u64], &zeros(3 * hs * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.shortconv.out_proj.weight"), DType::F32, &[hs as u64, hs as u64], &zeros(hs * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.shortconv.conv.weight"), DType::F32, &[hs as u64, conv_k as u64], &zeros(hs * conv_k)).unwrap();
+            } else {
+                wr.add_tensor(&format!("blk.{l}.attn_q.weight"), DType::F32, &[q_dim as u64, hs as u64], &zeros(q_dim * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_k.weight"), DType::F32, &[kv_dim as u64, hs as u64], &zeros(kv_dim * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_v.weight"), DType::F32, &[kv_dim as u64, hs as u64], &zeros(kv_dim * hs)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_output.weight"), DType::F32, &[hs as u64, q_dim as u64], &zeros(hs * q_dim)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_q_norm.weight"), DType::F32, &[hd as u64], &ones(hd)).unwrap();
+                wr.add_tensor(&format!("blk.{l}.attn_k_norm.weight"), DType::F32, &[hd as u64], &ones(hd)).unwrap();
+            }
+            wr.add_tensor(&format!("blk.{l}.ffn_gate.weight"), DType::F32, &[inter as u64, hs as u64], &zeros(inter * hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.ffn_up.weight"), DType::F32, &[inter as u64, hs as u64], &zeros(inter * hs)).unwrap();
+            wr.add_tensor(&format!("blk.{l}.ffn_down.weight"), DType::F32, &[hs as u64, inter as u64], &zeros(hs * inter)).unwrap();
+        }
+        // Vision tensors (1 ViT layer, patch=2, merge=2, h=4, out_dim=hs).
+        let (vh, vff, vp, merge_dim) = (4usize, 4usize, 2usize, 16usize);
+        wr.add_tensor("v.patch_embd.weight", DType::F32, &[vp as u64, vp as u64, 3, vh as u64], &zeros(vp * vp * 3 * vh)).unwrap();
+        wr.add_tensor("v.patch_embd.weight.1", DType::F32, &[vp as u64, vp as u64, 3, vh as u64], &zeros(vp * vp * 3 * vh)).unwrap();
+        wr.add_tensor("v.patch_embd.bias", DType::F32, &[vh as u64], &zeros(vh)).unwrap();
+        wr.add_tensor("v.position_embd.weight", DType::F32, &[vh as u64, 16], &zeros(vh * 16)).unwrap();
+        wr.add_tensor("v.blk.0.ln1.weight", DType::F32, &[vh as u64], &ones(vh)).unwrap();
+        wr.add_tensor("v.blk.0.ln1.bias", DType::F32, &[vh as u64], &zeros(vh)).unwrap();
+        wr.add_tensor("v.blk.0.attn_qkv.weight", DType::F32, &[vh as u64, (3 * vh) as u64], &zeros(3 * vh * vh)).unwrap();
+        wr.add_tensor("v.blk.0.attn_qkv.bias", DType::F32, &[(3 * vh) as u64], &zeros(3 * vh)).unwrap();
+        wr.add_tensor("v.blk.0.attn_out.weight", DType::F32, &[vh as u64, vh as u64], &zeros(vh * vh)).unwrap();
+        wr.add_tensor("v.blk.0.attn_out.bias", DType::F32, &[vh as u64], &zeros(vh)).unwrap();
+        wr.add_tensor("v.blk.0.ln2.weight", DType::F32, &[vh as u64], &ones(vh)).unwrap();
+        wr.add_tensor("v.blk.0.ln2.bias", DType::F32, &[vh as u64], &zeros(vh)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_up.weight", DType::F32, &[vh as u64, vff as u64], &zeros(vh * vff)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_up.bias", DType::F32, &[vff as u64], &zeros(vff)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_down.weight", DType::F32, &[vff as u64, vh as u64], &zeros(vff * vh)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_down.bias", DType::F32, &[vh as u64], &zeros(vh)).unwrap();
+        wr.add_tensor("v.post_ln.weight", DType::F32, &[vh as u64], &ones(vh)).unwrap();
+        wr.add_tensor("v.post_ln.bias", DType::F32, &[vh as u64], &zeros(vh)).unwrap();
+        wr.add_tensor("mm.0.weight", DType::F32, &[merge_dim as u64, merge_dim as u64], &zeros(merge_dim * merge_dim)).unwrap();
+        wr.add_tensor("mm.0.bias", DType::F32, &[merge_dim as u64], &zeros(merge_dim)).unwrap();
+        wr.add_tensor("mm.2.weight", DType::F32, &[merge_dim as u64, hs as u64], &zeros(merge_dim * hs)).unwrap();
+        wr.add_tensor("mm.2.bias", DType::F32, &[hs as u64], &zeros(hs)).unwrap();
+        wr.finish().unwrap();
+    }
+
+    #[test]
+    fn staged_hybrid_reports_no_vision_and_rejects_multimodal_before_encoding() {
+        let path = tmp_file("staged_vision_gate.aegon");
+        build_tiny_qwen35_vision_aegon(&path);
+
+        let ws = WeightSource::open(&path).unwrap();
+        let vw = VisionWeights::from_model(&ws).unwrap().expect("embedded vision weights");
+        let staged_model = Qwen35StagedHybridModel::load_qwen35(ws, String::new(), 64).unwrap();
+        let model_inner = ModelInner::Qwen35StagedHybrid(Arc::new(staged_model));
+        assert!(!model_inner.supports_vision());
+
+        // Mirror aegon_model_load gating: vision must be None for staged hybrid.
+        let vision_for_model = if model_inner.supports_vision() {
+            Some(Arc::new(VisionRuntime::new(vw.clone(), model_inner.vision_device(), 1)))
+        } else {
+            None
+        };
+        let aegon_model = AegonModel {
+            inner: model_inner,
+            model_path: path.clone(),
+            vision: vision_for_model,
+            num_threads: 1,
+            active_backend: AegonBackend::Hybrid,
+        };
+        assert_eq!(unsafe { aegon_model_has_vision(&aegon_model) }, 0);
+
+        // Even if a non-span session had a VisionRuntime attached, prefill must fail before encoding.
+        let mut s_ptr: *mut AegonSession = std::ptr::null_mut();
+        let s_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1 };
+        assert_eq!(
+            unsafe { aegon_session_create(&aegon_model as *const AegonModel as *mut AegonModel, &s_opts, &mut s_ptr) },
+            AegonStatus::Ok
+        );
+        let rt = Arc::new(VisionRuntime::new(vw, VisionDevice::Cpu, 1));
+        unsafe { (*s_ptr).vision = Some(Arc::clone(&rt)) };
+
+        let prompt = format!("t4{}t5", aegon_core::vision::IMAGE_MARKER);
+        let rgb = vec![100u8; 8 * 8 * 3];
+        let img = AegonImage { rgb: rgb.as_ptr(), width: 8, height: 8, stride: 0, max_tokens: 8 };
+        let st = unsafe {
+            aegon_session_prefill_multimodal(
+                s_ptr,
+                prompt.as_ptr().cast(),
+                prompt.len(),
+                &img,
+                1,
+            )
+        };
+        assert_eq!(st, AegonStatus::ErrInvalidArg);
+        assert!(!rt.is_loaded(), "encoder must not be loaded/run on non-span backend");
+        let mut vs = AegonVisionStats {
+            images: 99,
+            image_tokens: 99,
+            encode_ms: 99.0,
+            load_ms: 99.0,
+            encoder_backend: AegonBackend::Vulkan,
+        };
+        assert_eq!(unsafe { aegon_session_get_vision_stats(s_ptr, &mut vs) }, AegonStatus::Ok);
+        assert_eq!(vs.images, 0);
+        assert_eq!(vs.image_tokens, 0);
+        assert_eq!(vs.encode_ms, 0.0);
+        assert_eq!(vs.load_ms, 0.0);
+
+        unsafe { aegon_session_destroy(s_ptr) };
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn multimodal_prefill_error_does_not_count_vision_encode_stats_but_keeps_load_ms() {
+        let path = tmp_file("vision_stats_commit.aegon");
+        build_tiny_qwen35_vision_aegon(&path);
+
+        let mut engine: *mut AegonEngine = std::ptr::null_mut();
+        let e_opts = AegonEngineOpts { backend: AegonBackend::Cpu, num_threads: 1, dsp_lib_dir: std::ptr::null() };
+        assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
+        let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
+        let mut model: *mut AegonModel = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut model) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_model_has_vision(model) }, 1);
+
+        // Tiny max_context_len = 4 so the 8x8 image (4..=9 tokens + boundary tokens) fails run_prefill with ErrContextFull.
+        let small_opts = AegonSessionOpts { max_context_len: 4, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1 };
+        let mut small_sess: *mut AegonSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_session_create(model, &small_opts, &mut small_sess) }, AegonStatus::Ok);
+
+        let prompt = format!("t4{}t5", aegon_core::vision::IMAGE_MARKER);
+        let rgb = vec![128u8; 8 * 8 * 3];
+        let img = AegonImage { rgb: rgb.as_ptr(), width: 8, height: 8, stride: 0, max_tokens: 8 };
+        let st = unsafe {
+            aegon_session_prefill_multimodal(
+                small_sess,
+                prompt.as_ptr().cast(),
+                prompt.len(),
+                &img,
+                1,
+            )
+        };
+        assert_eq!(st, AegonStatus::ErrContextFull);
+        let mut vs = AegonVisionStats {
+            images: 99,
+            image_tokens: 99,
+            encode_ms: 99.0,
+            load_ms: -1.0,
+            encoder_backend: AegonBackend::Vulkan,
+        };
+        assert_eq!(unsafe { aegon_session_get_vision_stats(small_sess, &mut vs) }, AegonStatus::Ok);
+        assert_eq!(vs.images, 0, "failed prefill must not increment vision images");
+        assert_eq!(vs.image_tokens, 0, "failed prefill must not increment image_tokens");
+        assert_eq!(vs.encode_ms, 0.0, "failed prefill must not add encode_ms");
+        assert!(vs.load_ms >= 0.0, "load_ms must be preserved");
+        assert!(
+            unsafe { (*model).vision.as_ref().unwrap().is_loaded() },
+            "encoder must remain cached after failed prefill"
+        );
+
+        // Larger session succeeds and reuses the already-loaded encoder (load_ms == 0).
+        let ok_opts = AegonSessionOpts { max_context_len: 64, temperature: 0.0, top_p: 1.0, top_k: 1, seed: 1 };
+        let mut ok_sess: *mut AegonSession = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_session_create(model, &ok_opts, &mut ok_sess) }, AegonStatus::Ok);
+        let st2 = unsafe {
+            aegon_session_prefill_multimodal(
+                ok_sess,
+                prompt.as_ptr().cast(),
+                prompt.len(),
+                &img,
+                1,
+            )
+        };
+        assert_eq!(st2, AegonStatus::Ok);
+        let mut vs2 = AegonVisionStats {
+            images: 0,
+            image_tokens: 0,
+            encode_ms: 0.0,
+            load_ms: -1.0,
+            encoder_backend: AegonBackend::Vulkan,
+        };
+        assert_eq!(unsafe { aegon_session_get_vision_stats(ok_sess, &mut vs2) }, AegonStatus::Ok);
+        assert_eq!(vs2.images, 1);
+        assert!(vs2.image_tokens > 0);
+        assert!(vs2.encode_ms >= 0.0);
+        assert_eq!(vs2.load_ms, 0.0, "cached encoder must not reload");
+        assert_eq!(vs2.encoder_backend, AegonBackend::Cpu);
+
+        unsafe {
+            aegon_session_destroy(small_sess);
+            aegon_session_destroy(ok_sess);
+            aegon_model_free(model);
+            aegon_engine_destroy(engine);
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }
