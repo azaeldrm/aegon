@@ -2231,6 +2231,21 @@ impl Qwen4MoeVulkanModel {
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
         let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
+        if cfg.num_experts == 0 || cfg.num_experts > 256 {
+            return Err(format!(
+                "unsupported Qwen4 MoE num_experts={} (expected 1..=256)",
+                cfg.num_experts
+            ));
+        }
+        if cfg.num_experts_per_tok == 0
+            || cfg.num_experts_per_tok > 16
+            || cfg.num_experts_per_tok > cfg.num_experts
+        {
+            return Err(format!(
+                "unsupported Qwen4 MoE num_experts_per_tok={} for num_experts={} (expected 1..=16 and <= num_experts)",
+                cfg.num_experts_per_tok, cfg.num_experts
+            ));
+        }
         if vk_device_shares_system_ram() {
             let planned = planned_qwen4_moe_vulkan_bytes(&weights, max_ctx)?;
             aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend hexagon"))?;
@@ -9593,6 +9608,88 @@ mod tests {
                 argmax(&tok_ver_logits[i]),
                 "verify token {i} argmax mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_vk_load_validates_expert_and_topk_bounds() {
+        use aegon_core::format::{AegonWriter, ArchId};
+
+        let base_cfg = Qwen4MoeConfig {
+            vocab_size: 16,
+            hidden_size: 64,
+            num_hidden_layers: 1,
+            hc_count: 2,
+            hc_lowrank: 32,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: 8,
+            num_experts_per_tok: 2,
+            moe_intermediate_size: 64,
+            shared_expert_intermediate_size: 64,
+            ple_layers: vec![],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 32,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        };
+        let tok = AegonTokenizer {
+            vocab: (0..16).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..16).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![],
+            byte_tokens: [0u32; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+        };
+        let tok_bytes = tok.to_bytes();
+
+        let bad_cases = [
+            (0usize, 1usize, "num_experts=0"),
+            (257, 4, "num_experts=257"),
+            (8, 0, "num_experts_per_tok=0"),
+            (32, 17, "num_experts_per_tok=17"),
+            (4, 5, "num_experts_per_tok=5"),
+        ];
+        for (i, &(ne, tk, needle)) in bad_cases.iter().enumerate() {
+            let mut cfg = base_cfg.clone();
+            cfg.num_experts = ne;
+            cfg.num_experts_per_tok = tk;
+            let p = std::env::temp_dir().join(format!(
+                "aegon_vk_q4m_badcfg_{}_{}.aegon",
+                std::process::id(),
+                i
+            ));
+            let wr = AegonWriter::create(&p, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok_bytes).unwrap();
+            wr.finish().unwrap();
+            let err = Qwen4MoeVulkanModel::load(WeightSource::open(&p).unwrap(), 32)
+                .err()
+                .expect("expected load error for out-of-bounds expert/top_k config");
+            let _ = std::fs::remove_file(&p);
+            assert!(err.contains(needle), "case ({ne}, {tk}): expected '{needle}' in err '{err}'");
         }
     }
 }
