@@ -1,0 +1,344 @@
+package dev.aegon.chat.server
+
+import dev.aegon.chat.engine.ChatEngine
+import dev.aegon.chat.settings.AppSettings
+import java.io.IOException
+import java.net.BindException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+internal sealed interface LocalServerState {
+  data object Stopped : LocalServerState
+  data object Starting : LocalServerState
+  data class Running(val port: Int, val activity: ServerActivity) : LocalServerState
+  data class Failed(val message: String) : LocalServerState
+}
+
+/** Minimal lifecycle seam over [LocalApiServer] so [LocalServerController] stays pure-JVM testable. */
+internal interface ManagedHttpServer {
+  fun start(port: Int): Int
+  fun stop()
+}
+
+private class RealManagedHttpServer(private val server: LocalApiServer) : ManagedHttpServer {
+  override fun start(port: Int): Int = server.start(port)
+  override fun stop() = server.stop()
+}
+
+/**
+ * Pure-JVM controller owning the local HTTP server lifecycle and mirroring [ServerSession.activity]
+ * into [state]. Contains no Android classes.
+ */
+internal class LocalServerController(
+  private val activity: StateFlow<ServerActivity>,
+  private val scope: CoroutineScope,
+  private val serverFactory: () -> ManagedHttpServer,
+  private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  private val allowEphemeralPort: Boolean = false,
+) {
+  constructor(
+    backend: ApiBackend,
+    activity: StateFlow<ServerActivity>,
+    scope: CoroutineScope,
+    ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+  ) : this(
+    activity = activity,
+    scope = scope,
+    serverFactory = { RealManagedHttpServer(LocalApiServer(backend)) },
+    ioDispatcher = ioDispatcher,
+  )
+
+  private val stateLock = Any()
+  private var generation: Long = 0L
+  private var activeServer: ManagedHttpServer? = null
+  private var activePort: Int? = null
+  private var startingPort: Int? = null
+  private var startJob: Job? = null
+  private var activityJob: Job? = null
+
+  private val _state = MutableStateFlow<LocalServerState>(LocalServerState.Stopped)
+  val state: StateFlow<LocalServerState> = _state.asStateFlow()
+
+  val isRunningOrStarting: Boolean
+    get() = _state.value is LocalServerState.Starting || _state.value is LocalServerState.Running
+
+  val isRunning: Boolean
+    get() = _state.value is LocalServerState.Running
+
+  /**
+   * Starts listening on loopback [port]. If already running on the same port, this is a no-op.
+   * Calling while running on another port restarts cleanly on [port].
+   */
+  fun start(port: Int): Job {
+    val valid = (allowEphemeralPort && port == 0) ||
+      port in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT
+    if (!valid) {
+      synchronized(stateLock) {
+        if (!isRunningOrStarting) {
+          _state.value = LocalServerState.Failed(
+            "Choose a port between ${AppSettings.MIN_LOCAL_SERVER_PORT} and ${AppSettings.MAX_LOCAL_SERVER_PORT}.",
+          )
+        }
+      }
+      return completedJob()
+    }
+
+    val prevServer: ManagedHttpServer?
+    val prevStart: Job?
+    val prevActivity: Job?
+    val myGen: Long
+    val job: Job
+
+    synchronized(stateLock) {
+      val current = _state.value
+      if (port != 0 && current is LocalServerState.Running && current.port == port) {
+        return completedJob()
+      }
+      val existingStart = startJob
+      if (port != 0 && current is LocalServerState.Starting && startingPort == port && existingStart?.isActive == true) {
+        return existingStart
+      }
+
+      generation += 1L
+      myGen = generation
+      prevServer = activeServer
+      prevStart = startJob
+      prevActivity = activityJob
+      activeServer = null
+      activePort = null
+      startingPort = port
+      activityJob = null
+      _state.value = LocalServerState.Starting
+
+      job = scope.launch(ioDispatcher, start = CoroutineStart.LAZY) {
+        prevStart?.cancel()
+        prevActivity?.cancel()
+        runCatching { prevServer?.stop() }
+
+        val server = serverFactory()
+        val boundPort = try {
+          server.start(port)
+        } catch (ce: CancellationException) {
+          runCatching { server.stop() }
+          throw ce
+        } catch (t: Throwable) {
+          runCatching { server.stop() }
+          synchronized(stateLock) {
+            if (myGen == generation) {
+              startingPort = null
+              _state.value = LocalServerState.Failed(plainStartError(port, t))
+            }
+          }
+          return@launch
+        }
+
+        val accepted = synchronized(stateLock) {
+          if (myGen != generation) {
+            false
+          } else {
+            activeServer = server
+            activePort = boundPort
+            startingPort = null
+            _state.value = LocalServerState.Running(boundPort, activity.value)
+            activityJob = scope.launch {
+              activity.collect { latest ->
+                synchronized(stateLock) {
+                  if (myGen == generation && activePort == boundPort) {
+                    _state.value = LocalServerState.Running(boundPort, latest)
+                  }
+                }
+              }
+            }
+            true
+          }
+        }
+        if (!accepted) {
+          runCatching { server.stop() }
+        }
+      }
+      startJob = job
+    }
+
+    job.start()
+    return job
+  }
+
+  /** Stops the server and closes active sockets. Idempotent. */
+  fun stop() {
+    val serverToStop: ManagedHttpServer?
+    val startToCancel: Job?
+    val activityToCancel: Job?
+
+    synchronized(stateLock) {
+      generation += 1L
+      serverToStop = activeServer
+      startToCancel = startJob
+      activityToCancel = activityJob
+      activeServer = null
+      activePort = null
+      startingPort = null
+      startJob = null
+      activityJob = null
+      _state.value = LocalServerState.Stopped
+    }
+
+    startToCancel?.cancel()
+    activityToCancel?.cancel()
+    runCatching { serverToStop?.stop() }
+  }
+
+  /**
+   * Transitions to [LocalServerState.Failed] after an external start failure such as Android
+   * refusing foreground service launch.
+   */
+  fun markFailed(message: String) {
+    val serverToStop: ManagedHttpServer?
+    val startToCancel: Job?
+    val activityToCancel: Job?
+
+    synchronized(stateLock) {
+      generation += 1L
+      serverToStop = activeServer
+      startToCancel = startJob
+      activityToCancel = activityJob
+      activeServer = null
+      activePort = null
+      startingPort = null
+      startJob = null
+      activityJob = null
+      _state.value = LocalServerState.Failed(message)
+    }
+
+    startToCancel?.cancel()
+    activityToCancel?.cancel()
+    runCatching { serverToStop?.stop() }
+  }
+
+  companion object {
+    private fun completedJob(): Job = Job().apply { complete() }
+
+    internal fun plainStartError(port: Int, error: Throwable): String = when (error) {
+      is BindException -> "Port $port is already in use. Choose another port."
+      is SecurityException -> "Port $port is not available on this device. Choose another port."
+      is IllegalArgumentException ->
+        "Choose a port between ${AppSettings.MIN_LOCAL_SERVER_PORT} and ${AppSettings.MAX_LOCAL_SERVER_PORT}."
+      is IOException -> {
+        val msg = error.message.orEmpty()
+        if (
+          msg.contains("address already in use", ignoreCase = true) ||
+          msg.contains("EADDRINUSE", ignoreCase = true)
+        ) {
+          "Port $port is already in use. Choose another port."
+        } else {
+          "Could not start the local server on port $port."
+        }
+      }
+      else -> "Could not start the local server on port $port."
+    }
+  }
+}
+
+/**
+ * Pure-JVM lifecycle policies shared by [dev.aegon.chat.AegonChatApp] and tested without Android.
+ */
+internal object LocalServerLifecyclePolicy {
+  enum class OnStopAction {
+    /** Server is off: stop benchmark and free the model as before. */
+    RELEASE_ENGINE,
+    /** Server is on: stop benchmark and any Chat turn, but keep the loaded model for API requests. */
+    KEEP_ENGINE_STOP_CHAT,
+  }
+
+  fun onAppBackground(serverActive: Boolean): OnStopAction =
+    if (serverActive) OnStopAction.KEEP_ENGINE_STOP_CHAT else OnStopAction.RELEASE_ENGINE
+
+  fun shouldReleaseOnIdleTimeout(chatBusy: Boolean, serverActive: Boolean): Boolean =
+    !chatBusy && !serverActive
+
+  fun shouldReleaseOnServerStop(appInForeground: Boolean, chatBusy: Boolean, benchRunning: Boolean): Boolean =
+    !appInForeground && !chatBusy && !benchRunning
+
+  /**
+   * Under severe memory pressure while the server is running and idle, frees the model through
+   * [gate] without waiting or interrupting an active turn. Returns true if the model was freed.
+   */
+  suspend fun releaseIdleServerModelIfFree(
+    serverActive: Boolean,
+    gate: EngineGate,
+    engine: ChatEngine,
+  ): Boolean {
+    if (!serverActive || !engine.isLoaded || gate.owner.value != null) return false
+    val result = gate.tryWithEngine(
+      owner = EngineOwner.SERVER,
+      maxWaiting = 0,
+      timeoutMs = 0L,
+    ) {
+      if (engine.isLoaded && !engine.isGenerating) {
+        engine.release()
+        true
+      } else {
+        false
+      }
+    }
+    return result is EngineAcquireResult.Acquired && result.value
+  }
+}
+
+/** Formats the Local server foreground notification text and decides wake-lock demand. */
+internal object LocalServerNotificationPolicy {
+  const val TITLE = "Local server"
+  const val UPDATE_MIN_INTERVAL_MS = 500L
+
+  fun needsWakeLock(state: LocalServerState): Boolean {
+    val running = state as? LocalServerState.Running ?: return false
+    return running.activity !is ServerActivity.Idle || running.activity.waiting > 0
+  }
+
+  fun formatText(
+    state: LocalServerState,
+    configuredPort: Int,
+    loadedModelName: String?,
+    loadedBackend: String?,
+    fallbackModelName: String?,
+    fallbackBackend: String,
+  ): String = when (state) {
+    LocalServerState.Starting -> "Starting on 127.0.0.1:$configuredPort"
+    LocalServerState.Stopped -> "Stopped"
+    is LocalServerState.Failed -> state.message
+    is LocalServerState.Running -> {
+      val (model, backend, status) = when (val a = state.activity) {
+        is ServerActivity.Idle -> Triple(
+          loadedModelName ?: fallbackModelName,
+          loadedBackend ?: fallbackBackend,
+          "Idle",
+        )
+        is ServerActivity.Loading -> Triple(a.modelName, a.backend, "Loading")
+        is ServerActivity.Generating -> Triple(a.modelName, a.backend, "Answering")
+      }
+      val statusWithQueue = if (state.activity.waiting > 0) {
+        "$status (${state.activity.waiting} waiting)"
+      } else {
+        status
+      }
+      buildString {
+        if (!model.isNullOrBlank()) {
+          append(model)
+          append(" · ")
+        }
+        append(backend)
+        append(" · 127.0.0.1:")
+        append(state.port)
+        append(" · ")
+        append(statusWithQueue)
+      }
+    }
+  }
+}

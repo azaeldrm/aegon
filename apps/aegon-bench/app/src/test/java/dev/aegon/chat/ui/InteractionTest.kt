@@ -204,4 +204,29 @@ class InteractionTest {
       rule.runOnIdle { assertEquals(ChatController.DEFAULT_IMAGE_PROMPT, sentText) }
     }
   }
+
+  @Test
+  fun chatWaitingForLocalServerShowsStatusAndAllowsStop() {
+    var stopped = 0
+    harness.interact({
+      ChatScreen(
+        messages = SampleData.thinking,
+        engineStatus = ChatEngineStatus.Ready("m", Backend.HEXAGON),
+        activeModel = SampleData.gemma,
+        settings = AppSettings(),
+        onSend = {},
+        onStop = { stopped++ },
+        onNewChat = {},
+        onRegenerate = {},
+        onOpenModels = {},
+        onOpenBackends = {},
+        waitingForLocalServer = true,
+      )
+    }) {
+      val waitingNodes = rule.onAllNodesWithText("Waiting for the local server").fetchSemanticsNodes()
+      assertEquals("Waiting message should appear in message row and telemetry line", 2, waitingNodes.size)
+      rule.onNodeWithContentDescription("Stop").assertIsEnabled().performClick()
+      rule.runOnIdle { assertEquals(1, stopped) }
+    }
+  }
 }

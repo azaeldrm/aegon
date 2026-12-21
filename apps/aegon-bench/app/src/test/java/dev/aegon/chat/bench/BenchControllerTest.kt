@@ -3,7 +3,11 @@ package dev.aegon.chat.bench
 import android.app.Application
 import dev.aegon.chat.engine.AegonNative
 import dev.aegon.chat.engine.AegonNativeException
+import dev.aegon.chat.server.EngineGate
+import dev.aegon.chat.server.EngineOwner
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -33,7 +37,12 @@ class BenchControllerTest {
   private val model = BenchModel("m.aegon", "/models/m.aegon", "Gemma 4 E2B", "q3_m", 1L)
   private val three = BenchProcessor.DEFAULT
 
-  private inner class Setup(scope: TestScope, makeRoom: suspend () -> Boolean = { true }) {
+  private inner class Setup(
+    scope: TestScope,
+    val gate: EngineGate = EngineGate(),
+    serverWaitTimeoutMs: Long = BenchController.SERVER_WAIT_TIMEOUT_MS,
+    makeRoom: suspend () -> Boolean = { true },
+  ) {
     val clock = { scope.testScheduler.currentTime * 1_000_000L + 1L }
     val probe = FakeProbe()
     val engine = FakeBenchEngine(clock)
@@ -43,6 +52,8 @@ class BenchControllerTest {
       io = StandardTestDispatcher(scope.testScheduler),
       clockNs = clock,
       wallMs = { 1_000_000L + scope.testScheduler.currentTime },
+      gate = gate,
+      serverWaitTimeoutMs = serverWaitTimeoutMs,
     )
     val state get() = controller.state.value
   }
@@ -235,5 +246,125 @@ class BenchControllerTest {
     advanceUntilIdle()
     assertEquals(9_000_000_000_001L, later.state.runs.first().id)
     assertEquals(2, later.state.runs.size)
+  }
+
+  @Test
+  fun benchHoldsGateFromMakeRoomThroughFinishAndReleasesOnStopAndFailure() = runTest {
+    val gate = EngineGate()
+    val ownersDuringRun = mutableListOf<EngineOwner?>()
+    val s = Setup(this, gate = gate) {
+      ownersDuringRun += gate.owner.value
+      true
+    }
+    s.engine.onTest = { ownersDuringRun += gate.owner.value }
+
+    s.controller.start(model, setOf(BenchProcessor.HEXAGON))
+    advanceUntilIdle()
+    assertEquals(listOf<EngineOwner?>(EngineOwner.BENCH, EngineOwner.BENCH), ownersDuringRun)
+    assertNull("Gate must be released after normal completion", gate.owner.value)
+
+    // Stop mid-run releases the gate.
+    s.engine.onTest = { s.controller.stop() }
+    s.controller.start(model, three)
+    advanceUntilIdle()
+    assertNull("Gate must be released after user stop", gate.owner.value)
+
+    // makeRoom failure releases the gate.
+    val noRoom = Setup(this, gate = gate) {
+      assertEquals(EngineOwner.BENCH, gate.owner.value)
+      false
+    }
+    noRoom.controller.start(model, setOf(BenchProcessor.CPU))
+    advanceUntilIdle()
+    assertEquals(BenchText.NO_ROOM, noRoom.state.notice)
+    assertNull("Gate must be released when makeRoom fails", gate.owner.value)
+  }
+
+  @Test
+  fun benchWaitsForServerAndTimesOutWithPlainMessage() = runTest {
+    val gate = EngineGate()
+    val s = Setup(this, gate = gate, serverWaitTimeoutMs = 5_000L)
+
+    // Server holds the gate longer than the wait timeout -> Bench fails with plain notice.
+    val entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val serverJob = launch {
+      gate.withEngine(EngineOwner.SERVER) {
+        entered.complete(Unit)
+        release.await()
+      }
+    }
+    entered.await()
+
+    s.controller.start(model, setOf(BenchProcessor.CPU))
+    advanceTimeBy(6_000L)
+    runCurrent()
+    assertFalse(s.controller.isRunning)
+    assertEquals(BenchText.SERVER_BUSY, s.state.notice)
+    assertTrue(s.engine.tested.isEmpty())
+    assertEquals("Server still owns gate", EngineOwner.SERVER, gate.owner.value)
+
+    release.complete(Unit)
+    serverJob.join()
+    assertNull(gate.owner.value)
+  }
+
+  @Test
+  fun benchProceedsOnceServerReleasesGateBeforeTimeout() = runTest {
+    val gate = EngineGate()
+    val s = Setup(this, gate = gate, serverWaitTimeoutMs = 30_000L)
+
+    val entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val serverJob = launch {
+      gate.withEngine(EngineOwner.SERVER) {
+        entered.complete(Unit)
+        release.await()
+      }
+    }
+    entered.await()
+
+    s.controller.start(model, setOf(BenchProcessor.CPU))
+    advanceTimeBy(2_000L)
+    assertTrue(s.controller.isRunning)
+    assertTrue(s.engine.tested.isEmpty())
+
+    release.complete(Unit)
+    serverJob.join()
+    advanceUntilIdle()
+
+    assertEquals(listOf(BenchProcessor.CPU), s.engine.tested)
+    assertNull(s.state.notice)
+    assertNull(gate.owner.value)
+  }
+
+  @Test
+  fun stoppingBenchWhileWaitingForServerEndsWaitImmediately() = runTest {
+    val gate = EngineGate()
+    val s = Setup(this, gate = gate, serverWaitTimeoutMs = 30_000L)
+
+    val entered = CompletableDeferred<Unit>()
+    val release = CompletableDeferred<Unit>()
+    val serverJob = launch {
+      gate.withEngine(EngineOwner.SERVER) {
+        entered.complete(Unit)
+        release.await()
+      }
+    }
+    entered.await()
+
+    s.controller.start(model, setOf(BenchProcessor.CPU))
+    advanceTimeBy(500L)
+    assertTrue(s.controller.isRunning)
+
+    s.controller.stop()
+    runCurrent()
+    assertFalse("Stop should end the gate wait immediately", s.controller.isRunning)
+    assertEquals(BenchText.STOPPED_EMPTY, s.state.notice)
+    assertEquals(EngineOwner.SERVER, gate.owner.value)
+
+    release.complete(Unit)
+    serverJob.join()
+    assertNull(gate.owner.value)
   }
 }

@@ -70,6 +70,7 @@ class SettingsActions(
   val onTemperatureChange: (Double) -> Unit,
   val onChatTemplateChange: (ChatTemplateFamily) -> Unit,
   val onSystemPromptChange: (String) -> Unit,
+  val onOpenLocalServer: () -> Unit = {},
 )
 
 @Composable
@@ -79,6 +80,7 @@ fun SettingsScreen(
   deviceName: String,
   actions: SettingsActions,
   modifier: Modifier = Modifier,
+  localServerValue: String = "Off",
 ) {
   var showProfiles by rememberSaveable { mutableStateOf(false) }
   var showTemplates by rememberSaveable { mutableStateOf(false) }
@@ -165,6 +167,14 @@ fun SettingsScreen(
         onClick = { showTemplates = true },
       )
       SystemPromptField(settings.systemPrompt, actions.onSystemPromptChange)
+
+      GroupLabel("Local server")
+      AegonNavRow(
+        title = "Local API server",
+        subtitle = "OpenAI-compatible endpoint for apps on this phone",
+        value = localServerValue,
+        onClick = actions.onOpenLocalServer,
+      )
 
       GroupLabel("Storage")
       AegonNavRow(

@@ -1,0 +1,5 @@
+<|turn>system
+Be concise.<turn|>
+<|turn>user
+What is 2+2?<turn|>
+<|turn>model

@@ -42,6 +42,12 @@ import dev.aegon.chat.models.TransferOrigin
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.UserText
 import dev.aegon.chat.models.shortName
+import dev.aegon.chat.server.EngineGate
+import dev.aegon.chat.server.LocalServerController
+import dev.aegon.chat.server.LocalServerLifecyclePolicy
+import dev.aegon.chat.server.ServerSession
+import dev.aegon.chat.server.ToolTemplates
+import dev.aegon.chat.service.LocalServerService
 import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
@@ -165,9 +171,18 @@ class AegonChatApp : Application() {
     private set
   lateinit var engine: AegonEngine
     private set
+  internal lateinit var engineGate: EngineGate
+    private set
   lateinit var chatController: ChatController
     private set
+  internal lateinit var serverSession: ServerSession
+    private set
+  internal lateinit var localServerController: LocalServerController
+    private set
   lateinit var bench: BenchController
+    private set
+
+  @Volatile internal var isAppInForeground: Boolean = false
     private set
 
   private val _modelManagerState = MutableStateFlow(ModelManagerUiState())
@@ -219,13 +234,32 @@ class AegonChatApp : Application() {
       freeSpaceProvider = ::availableModelsSpaceBytes,
     )
     engine = AegonEngine(this)
-    chatController = ChatController(engine = engine, scope = appScope)
+    engineGate = EngineGate()
+    chatController = ChatController(engine = engine, scope = appScope, gate = engineGate)
+    serverSession = ServerSession(
+      engine = engine,
+      gate = engineGate,
+      templateFor = ToolTemplates::of,
+      installedModels = {
+        val current = _modelManagerState.value
+        if (current.hasScanned) current.installed else withContext(Dispatchers.IO) { modelStore.listInstalled() }
+      },
+      activeModel = { _modelManagerState.value.activeModel },
+      settings = { settings.value },
+    )
+    localServerController = LocalServerController(
+      backend = serverSession,
+      activity = serverSession.activity,
+      scope = appScope,
+    )
     bench = BenchController(
       engine = NativeBenchEngine(this),
       probe = AndroidDeviceProbe(this),
       store = BenchStore(File(filesDir, "bench-runs.json")),
       scope = appScope,
       makeRoom = ::makeRoomForBench,
+      gate = engineGate,
+      stopChatBeforeBench = { if (chatController.isBusy) chatController.stopGeneration() },
     )
     appScope.launch {
       bench.state.map { it.live?.run?.modelId }.distinctUntilChanged().collect { id ->
@@ -268,16 +302,21 @@ class AegonChatApp : Application() {
 
     ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
       override fun onStart(owner: LifecycleOwner) {
+        isAppInForeground = true
         idleReleaseJob?.cancel()
         idleReleaseJob = null
         refreshModels(adoptExternal = true)
       }
 
       override fun onStop(owner: LifecycleOwner) {
+        isAppInForeground = false
         idleReleaseJob?.cancel()
         idleReleaseJob = null
         bench.onBackground()
-        chatController.releaseEngine()
+        when (LocalServerLifecyclePolicy.onAppBackground(localServerController.isRunningOrStarting)) {
+          LocalServerLifecyclePolicy.OnStopAction.RELEASE_ENGINE -> chatController.releaseEngine()
+          LocalServerLifecyclePolicy.OnStopAction.KEEP_ENGINE_STOP_CHAT -> chatController.stopGeneration()
+        }
       }
     })
 
@@ -293,6 +332,15 @@ class AegonChatApp : Application() {
         Log.i(TAG, "onTrimMemory(level=$level): freed ${freed / (1024L * 1024L)} MiB T2 expert RAM")
       }
     }
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_COMPLETE) {
+      appScope.launch {
+        LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(
+          serverActive = localServerController.isRunningOrStarting,
+          gate = engineGate,
+          engine = engine,
+        )
+      }
+    }
   }
 
   @Suppress("DEPRECATION")
@@ -303,6 +351,13 @@ class AegonChatApp : Application() {
     }.getOrDefault(0L)
     if (freed > 0L) {
       Log.i(TAG, "onLowMemory: freed ${freed / (1024L * 1024L)} MiB T2 expert RAM")
+    }
+    appScope.launch {
+      LocalServerLifecyclePolicy.releaseIdleServerModelIfFree(
+        serverActive = localServerController.isRunningOrStarting,
+        gate = engineGate,
+        engine = engine,
+      )
     }
   }
 
@@ -417,7 +472,9 @@ class AegonChatApp : Application() {
     appScope.launch {
       if (_modelManagerState.value.isBeingPrepared(modelId) || bench.modelInUse == modelId) return@launch
       val wasActive = _modelManagerState.value.activeModel?.id == modelId
-      if (wasActive) {
+      val targetPath = _modelManagerState.value.installed.firstOrNull { it.id == modelId }?.file?.absolutePath
+      val isLoadedInEngine = targetPath != null && engine.state.value.loadedModelPath == targetPath
+      if (wasActive || isLoadedInEngine) {
         chatController.releaseEngine().join()
       }
       withContext(Dispatchers.IO) {
@@ -777,6 +834,40 @@ class AegonChatApp : Application() {
     appScope.launch { settingsStore.setProfile(profile) }
   }
 
+  fun updateLocalServerPort(port: Int) {
+    appScope.launch { settingsStore.setLocalServerPort(port) }
+  }
+
+  fun startLocalServer(port: Int = settings.value.localServerPort) {
+    if (_modelManagerState.value.installed.isEmpty()) return
+    idleReleaseJob?.cancel()
+    idleReleaseJob = null
+    updateLocalServerPort(port)
+    val startError = LocalServerService.start(this, port)
+    if (startError != null) {
+      localServerController.markFailed(startError)
+    }
+  }
+
+  fun stopLocalServer() {
+    localServerController.stop()
+    LocalServerService.stop(this)
+    onLocalServerStopped()
+  }
+
+  internal fun onLocalServerStopped() {
+    if (LocalServerLifecyclePolicy.shouldReleaseOnServerStop(
+        appInForeground = isAppInForeground,
+        chatBusy = chatController.isBusy,
+        benchRunning = bench.isRunning,
+      )
+    ) {
+      chatController.releaseEngine()
+    } else if (isAppInForeground && engine.isLoaded && !chatController.isBusy) {
+      scheduleIdleRelease()
+    }
+  }
+
   internal fun onTransferStarted(control: PipelineControl, initialProgress: PipelineProgress) {
     activePipelineControl = control
     _modelManagerState.update {
@@ -865,7 +956,11 @@ class AegonChatApp : Application() {
     idleReleaseJob?.cancel()
     idleReleaseJob = appScope.launch {
       delay(IDLE_RELEASE_TIMEOUT_MS)
-      if (!chatController.isBusy) {
+      if (LocalServerLifecyclePolicy.shouldReleaseOnIdleTimeout(
+          chatBusy = chatController.isBusy,
+          serverActive = localServerController.isRunningOrStarting,
+        )
+      ) {
         chatController.releaseEngine()
       }
     }

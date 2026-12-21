@@ -35,6 +35,7 @@ data class AppSettings(
   val systemPrompt: String = "",
   val profile: PackProfile = PackProfile.DEFAULT,
   val activeModelId: String? = null,
+  val localServerPort: Int = DEFAULT_LOCAL_SERVER_PORT,
 ) {
   companion object {
     const val DEFAULT_TEMPERATURE = 0.7
@@ -52,6 +53,10 @@ data class AppSettings(
     val PRESET_CONTEXT_SIZES = listOf(2048, 4096, 8192)
 
     const val DEFAULT_SPECULATIVE = true
+
+    const val DEFAULT_LOCAL_SERVER_PORT = 8080
+    const val MIN_LOCAL_SERVER_PORT = 1024
+    const val MAX_LOCAL_SERVER_PORT = 65535
   }
 }
 
@@ -66,6 +71,7 @@ object SettingsKeys {
   val SYSTEM_PROMPT = stringPreferencesKey("system_prompt")
   val DOWNLOAD_PACK_CHOICE = stringPreferencesKey("download_pack_choice")
   val ACTIVE_MODEL_ID = stringPreferencesKey("active_model_id")
+  val LOCAL_SERVER_PORT = intPreferencesKey("local_server_port")
 }
 
 /**
@@ -101,6 +107,9 @@ object SettingsMapper {
     val systemPrompt = prefs[SettingsKeys.SYSTEM_PROMPT] ?: ""
     val profile = PackProfile.fromStored(prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE])
     val activeModelId = prefs[SettingsKeys.ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
+    val localServerPort = prefs[SettingsKeys.LOCAL_SERVER_PORT]
+      ?.takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
+      ?: AppSettings.DEFAULT_LOCAL_SERVER_PORT
 
     return AppSettings(
       theme = theme,
@@ -113,6 +122,7 @@ object SettingsMapper {
       systemPrompt = systemPrompt,
       profile = profile,
       activeModelId = activeModelId,
+      localServerPort = localServerPort,
     )
   }
 
@@ -196,6 +206,12 @@ class SettingsStore(
     }
   }
 
+  suspend fun setLocalServerPort(port: Int) {
+    val valid = port.takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
+      ?: AppSettings.DEFAULT_LOCAL_SERVER_PORT
+    dataStore.edit { it[SettingsKeys.LOCAL_SERVER_PORT] = valid }
+  }
+
   suspend fun updateAll(settings: AppSettings) {
     dataStore.edit { prefs ->
       prefs[SettingsKeys.THEME] = settings.theme.name
@@ -221,6 +237,9 @@ class SettingsStore(
       } else {
         prefs[SettingsKeys.ACTIVE_MODEL_ID] = settings.activeModelId
       }
+      prefs[SettingsKeys.LOCAL_SERVER_PORT] = settings.localServerPort
+        .takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
+        ?: AppSettings.DEFAULT_LOCAL_SERVER_PORT
     }
   }
 }

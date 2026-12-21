@@ -1,0 +1,5 @@
+<|turn>system
+<|tool>declaration:create_report{description:<|"|>Create an analytics report.<|"|>,parameters:{properties:{entries:{description:<|"|>Entries to include<|"|>,items:{properties:{id:{type:<|"|>STRING<|"|>},weight:{type:<|"|>NUMBER<|"|>}},required:[<|"|>id<|"|>],type:<|"|>OBJECT<|"|>},type:<|"|>ARRAY<|"|>},filters:{description:<|"|>Filter configuration<|"|>,properties:{min_score:{description:<|"|>Minimum score<|"|>,type:<|"|>INTEGER<|"|>},region:{description:<|"|>Region code<|"|>,type:<|"|>STRING<|"|>}},required:[<|"|>region<|"|>],type:<|"|>OBJECT<|"|>},format:{description:<|"|>Output format<|"|>,enum:[<|"|>pdf<|"|>,<|"|>csv<|"|>,<|"|>json<|"|>],type:<|"|>STRING<|"|>},include_drafts:{description:<|"|>Include draft rows<|"|>,type:<|"|>BOOLEAN<|"|>}},required:[<|"|>format<|"|>,<|"|>filters<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><|tool>declaration:ping{description:<|"|>Check service health.<|"|>}<tool|><|tool>declaration:mystery_op{description:<|"|><|"|>,parameters:{properties:{code:{type:<|"|>STRING<|"|>}},required:[<|"|>code<|"|>],type:<|"|>OBJECT<|"|>}}<tool|><turn|>
+<|turn>user
+Generate a report or ping.<turn|>
+<|turn>model

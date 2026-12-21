@@ -1,0 +1,610 @@
+[
+  {
+    "id": "01_plain_user",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Hello!"
+      }
+    ],
+    "tools": []
+  },
+  {
+    "id": "02_system_user",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be concise."
+      },
+      {
+        "role": "user",
+        "content": "What is 2+2?"
+      }
+    ],
+    "tools": []
+  },
+  {
+    "id": "03_multi_turn",
+    "messages": [
+      {
+        "role": "system",
+        "content": "You are a helpful assistant."
+      },
+      {
+        "role": "user",
+        "content": "Hi"
+      },
+      {
+        "role": "assistant",
+        "content": "Hello! How can I help?"
+      },
+      {
+        "role": "user",
+        "content": "Name a prime number."
+      }
+    ],
+    "tools": []
+  },
+  {
+    "id": "04_one_tool_no_system",
+    "messages": [
+      {
+        "role": "user",
+        "content": "What is the weather in Paris?"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get the current weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ],
+                "description": "Temperature unit"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "05_tools_with_system",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Use tools when needed."
+      },
+      {
+        "role": "user",
+        "content": "Check Paris weather and compute 6*7."
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get the current weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ],
+                "description": "Temperature unit"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "calculate",
+          "description": "Evaluate an arithmetic expression.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "expression": {
+                "type": "string",
+                "description": "Math expression"
+              }
+            },
+            "required": [
+              "expression"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "06_call_no_text_tool_result",
+    "messages": [
+      {
+        "role": "user",
+        "content": "What is the weather in Paris?"
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "Paris",
+                "unit": "celsius"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "get_weather",
+        "content": "{\"temp\": 22, \"condition\": \"sunny\"}"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get the current weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ],
+                "description": "Temperature unit"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "07_call_with_text_tool_result",
+    "messages": [
+      {
+        "role": "user",
+        "content": "What is the weather in Paris?"
+      },
+      {
+        "role": "assistant",
+        "content": "Let me check the forecast.",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "Paris"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "get_weather",
+        "content": "Sunny, 22C"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get the current weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ],
+                "description": "Temperature unit"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "08_parallel_calls_results",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Compare weather in Paris and Tokyo."
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "Paris"
+              }
+            }
+          },
+          {
+            "id": "call_2",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "Tokyo"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "get_weather",
+        "content": "Sunny, 22C"
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_2",
+        "name": "get_weather",
+        "content": "Rainy, 18C"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get the current weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ],
+                "description": "Temperature unit"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "09_tool_answer_new_user",
+    "messages": [
+      {
+        "role": "system",
+        "content": "Be concise."
+      },
+      {
+        "role": "user",
+        "content": "Weather in Paris?"
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_1",
+            "type": "function",
+            "function": {
+              "name": "get_weather",
+              "arguments": {
+                "city": "Paris"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_1",
+        "name": "get_weather",
+        "content": "Sunny, 22C"
+      },
+      {
+        "role": "assistant",
+        "content": "It is sunny and 22C in Paris."
+      },
+      {
+        "role": "user",
+        "content": "What about tomorrow?"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "get_weather",
+          "description": "Get the current weather for a city.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "city": {
+                "type": "string",
+                "description": "City name"
+              },
+              "unit": {
+                "type": "string",
+                "enum": [
+                  "celsius",
+                  "fahrenheit"
+                ],
+                "description": "Temperature unit"
+              }
+            },
+            "required": [
+              "city"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "10_rich_arguments",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Submit the structured payload."
+      },
+      {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+          {
+            "id": "call_rich",
+            "type": "function",
+            "function": {
+              "name": "submit_payload",
+              "arguments": {
+                "nested": {
+                  "a": 1,
+                  "b": [
+                    true,
+                    false,
+                    null,
+                    "café 日本語"
+                  ]
+                },
+                "items": [
+                  "quote\"here",
+                  "line1\nline2",
+                  "a < b & c > d"
+                ],
+                "count": 42,
+                "ratio": -3.5,
+                "flag": true,
+                "empty": null,
+                "xml_text": "1 < 2 & 3 > 0\nnext line"
+              }
+            }
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "tool_call_id": "call_rich",
+        "name": "submit_payload",
+        "content": "accepted"
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "submit_payload",
+          "description": "Submit a structured payload.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "nested": {
+                "type": "object",
+                "description": "Nested metadata"
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "List of text items"
+              },
+              "count": {
+                "type": "integer",
+                "description": "Item count"
+              },
+              "ratio": {
+                "type": "number",
+                "description": "Ratio value"
+              },
+              "flag": {
+                "type": "boolean",
+                "description": "Enable flag"
+              },
+              "empty": {
+                "type": "string",
+                "description": "Nullable field"
+              }
+            },
+            "required": [
+              "nested",
+              "items",
+              "count"
+            ]
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "11_rich_tool_schemas",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Generate a report or ping."
+      }
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "function": {
+          "name": "create_report",
+          "description": "Create an analytics report.",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "format": {
+                "type": "string",
+                "description": "Output format",
+                "enum": [
+                  "pdf",
+                  "csv",
+                  "json"
+                ]
+              },
+              "filters": {
+                "type": "object",
+                "description": "Filter configuration",
+                "properties": {
+                  "region": {
+                    "type": "string",
+                    "description": "Region code"
+                  },
+                  "min_score": {
+                    "type": "integer",
+                    "description": "Minimum score"
+                  }
+                },
+                "required": [
+                  "region"
+                ]
+              },
+              "entries": {
+                "type": "array",
+                "description": "Entries to include",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "weight": {
+                      "type": "number"
+                    }
+                  },
+                  "required": [
+                    "id"
+                  ]
+                }
+              },
+              "include_drafts": {
+                "type": "boolean",
+                "description": "Include draft rows"
+              }
+            },
+            "required": [
+              "format",
+              "filters"
+            ]
+          }
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "ping",
+          "description": "Check service health."
+        }
+      },
+      {
+        "type": "function",
+        "function": {
+          "name": "mystery_op",
+          "parameters": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "code"
+            ]
+          }
+        }
+      }
+    ]
+  }
+]

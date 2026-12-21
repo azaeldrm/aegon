@@ -8,6 +8,8 @@ import dev.aegon.chat.engine.GenerationEvent
 import dev.aegon.chat.engine.ImagePixels
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelFormat
+import dev.aegon.chat.server.EngineGate
+import dev.aegon.chat.server.EngineOwner
 import dev.aegon.chat.settings.AppSettings
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -16,6 +18,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -710,5 +714,109 @@ class ChatControllerTest {
     assertTrue("generate() must not run when Stop was pressed during image decode", engine.generatedPrompts.isEmpty())
     assertFalse(controller.messages.value.last().isStreaming)
     assertFalse(controller.isBusy)
+  }
+
+  @Test
+  fun chatWaitingOnSharedGateCanBeStoppedWithoutCancellingOtherOwner() = runTest {
+    val engine = FakeChatEngine()
+    val gate = EngineGate()
+    val controller = ChatController(engine = engine, scope = this, gate = gate)
+    val model = sampleModel()
+
+    val serverEntered = CompletableDeferred<Unit>()
+    val serverRelease = CompletableDeferred<Unit>()
+    val serverJob = launch {
+      gate.withEngine(EngineOwner.SERVER) {
+        serverEntered.complete(Unit)
+        serverRelease.await()
+      }
+    }
+    serverEntered.await()
+
+    val chatJob = controller.sendMessage("Queued chat", model, AppSettings())!!
+    runCurrent()
+    assertTrue(controller.isBusy)
+    assertEquals(1, gate.waitingCount.value)
+
+    controller.stopGeneration()
+    chatJob.join()
+
+    assertEquals("Stop while waiting on gate must not cancel the server's run", 0, engine.cancelCount)
+    assertTrue(engine.generatedPrompts.isEmpty())
+    assertFalse(controller.isBusy)
+    assertFalse(controller.messages.value.last().isStreaming)
+    assertEquals(0, gate.waitingCount.value)
+
+    serverRelease.complete(Unit)
+    serverJob.join()
+  }
+
+  @Test
+  fun chatResetsKvAndRebuildsHistoryAfterServerUsesSameModelAndReloadsAfterModelSwap() = runTest {
+    val engine = FakeChatEngine(resolvedBackend = Backend.VULKAN)
+    val gate = EngineGate()
+    val controller = ChatController(engine = engine, scope = this, gate = gate)
+    val modelA = sampleModel("gemma-4-E2B-it-q3_m.aegon", ChatTemplateFamily.GEMMA4)
+    val modelB = sampleModel("Qwen3.5-2B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val settings = AppSettings(backend = Backend.VULKAN)
+
+    // Turn 1: Chat loads modelA and warms KV
+    controller.sendMessage("Chat 1", modelA, settings)!!.join()
+    assertEquals(1, engine.loadCalls.size)
+    assertEquals(0, engine.resetCount)
+
+    // Server uses the engine on the same modelA in between
+    gate.withEngine(EngineOwner.SERVER) {
+      engine.generate("server prompt").collect {}
+    }
+
+    // Turn 2: Chat sees modelA is still loaded with matching config (no reload),
+    // but another owner used the gate -> must reset KV and send full history!
+    controller.sendMessage("Chat 2", modelA, settings)!!.join()
+    assertEquals(1, engine.loadCalls.size)
+    assertEquals(1, engine.resetCount)
+    assertEquals(
+      "<|turn>user\nChat 1<turn|>\n<|turn>model\nHello world<turn|>\n<|turn>user\nChat 2<turn|>\n<|turn>model\n",
+      engine.generatedPrompts.last(),
+    )
+
+    // Server swaps to modelB in between
+    gate.withEngine(EngineOwner.SERVER) {
+      engine.load(modelB.file.absolutePath, Backend.VULKAN, settings.contextSize, settings.speculativeDecoding)
+      engine.generate("server prompt B").collect {}
+    }
+
+    // Turn 3: Chat inspects engine.state, sees modelB != modelA -> reloads modelA and sends full history!
+    controller.sendMessage("Chat 3", modelA, settings)!!.join()
+    assertEquals(3, engine.loadCalls.size)
+    assertEquals(modelA.file.absolutePath, engine.loadCalls.last().path)
+    assertTrue(engine.generatedPrompts.last().contains("Chat 1"))
+    assertTrue(engine.generatedPrompts.last().contains("Chat 2"))
+    assertTrue(engine.generatedPrompts.last().contains("Chat 3"))
+  }
+
+  @Test
+  fun releaseEngineDoesNotDeadlockWhenServerHoldsGate() = runTest {
+    val engine = FakeChatEngine()
+    val gate = EngineGate()
+    val controller = ChatController(engine = engine, scope = this, gate = gate)
+
+    val serverEntered = CompletableDeferred<Unit>()
+    val serverRelease = CompletableDeferred<Unit>()
+    val serverJob = launch {
+      gate.withEngine(EngineOwner.SERVER) {
+        engine.load(sampleModel().file.absolutePath, Backend.VULKAN, 4096, true)
+        serverEntered.complete(Unit)
+        serverRelease.await()
+      }
+    }
+    serverEntered.await()
+
+    controller.releaseEngine().join()
+    assertEquals(1, engine.releaseCount)
+    assertFalse(engine.isLoaded)
+
+    serverRelease.complete(Unit)
+    serverJob.join()
   }
 }

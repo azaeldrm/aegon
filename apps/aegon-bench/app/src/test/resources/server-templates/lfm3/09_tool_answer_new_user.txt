@@ -1,0 +1,26 @@
+<|im_start|>system
+Be concise.
+
+<tools>
+{"name": "get_weather", "description": "Get the current weather for a city.", "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name"}, "unit": {"type": "string", "enum": ["celsius", "fahrenheit"], "description": "Temperature unit"}}, "required": ["city"]}}
+</tools><|im_end|>
+<|im_start|>user
+Weather in Paris?<|im_end|>
+<|im_start|>assistant
+<think></think><tool_call>
+<function=get_weather>
+<parameter=city>
+Paris
+</parameter>
+</function>
+</tool_call><|im_end|>
+<|im_start|>tool
+<tool_response>
+Sunny, 22C
+</tool_response><|im_end|>
+<|im_start|>assistant
+<think></think>It is sunny and 22C in Paris.<|im_end|>
+<|im_start|>user
+What about tomorrow?<|im_end|>
+<|im_start|>assistant
+<think></think>
