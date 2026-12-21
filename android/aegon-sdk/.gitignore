@@ -1,0 +1,22 @@
+.gradle/
+.kotlin/
+build/
+local.properties
+*.aar
+*.apk
+*.zip
+.cxx/
+
+# Library module build & synced native inputs (populated by scripts/build-aar.sh)
+aegon-android/build/
+aegon-android/.cxx/
+aegon-android/src/main/jniLibs/
+aegon-android/src/main/assets/dsp/
+aegon-android/src/main/cpp/prebuilt/
+
+# Consumer smoke build outputs
+consumer-smoke/.gradle/
+consumer-smoke/.kotlin/
+consumer-smoke/build/
+consumer-smoke/app/build/
+consumer-smoke/local.properties

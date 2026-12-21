@@ -1,0 +1,9 @@
+node_modules/
+build/
+*.tsbuildinfo
+
+# Synced native binaries (built or fetched via scripts/sync-libs.sh)
+android/src/main/jniLibs/
+android/src/main/assets/dsp/*.so
+android/.cxx/
+android/build/

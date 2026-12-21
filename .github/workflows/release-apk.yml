@@ -1,4 +1,4 @@
-name: Release Android APK
+name: Release Android APK & SDK
 
 on:
   push:
@@ -24,7 +24,7 @@ env:
 
 jobs:
   build-apk:
-    name: Build arm64-v8a APK & Native Artifacts
+    name: Build arm64-v8a APK, Android SDK & Native Artifacts
     runs-on: ubuntu-latest
 
     steps:
@@ -50,6 +50,16 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Cache Gradle dependencies and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('apps/aegon-chat/**/gradle-wrapper.properties', 'apps/aegon-chat/**/*.gradle*', 'android/aegon-sdk/**/gradle-wrapper.properties', 'android/aegon-sdk/**/*.gradle*') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -106,27 +116,36 @@ jobs:
             --version "${{ steps.version.outputs.tag }}" \
             --dist-dir "${RUNNER_TEMP}/aegon-dist" \
             --target-dir "${RUNNER_TEMP}/aegon-target" \
-            --out "${RUNNER_TEMP}/release"
+            --out "${RUNNER_TEMP}/stage-apk"
 
-      - name: Package optional aegon-cli and finalize SHA256SUMS.txt
+      - name: Build Android SDK AAR, local Maven repo, and verify zero-SDK packaging
+        run: |
+          ./scripts/build-aar.sh \
+            --version "${{ steps.version.outputs.tag }}" \
+            --dist-dir "${RUNNER_TEMP}/aegon-dist" \
+            --out "${RUNNER_TEMP}/stage-aar" \
+            --skip-native
+
+      - name: Package release artifacts and verify checksums & invariants
         run: |
           VER="${{ steps.version.outputs.tag }}"
-          cp "${RUNNER_TEMP}/aegon-dist/aegon-cli" "${RUNNER_TEMP}/release/aegon-cli-${VER}-arm64"
-          (
-            cd "${RUNNER_TEMP}/release"
-            sha256sum \
-              "aegon-bench-${VER}-arm64.apk" \
-              "aegon-cli-${VER}-arm64" \
-              > SHA256SUMS.txt
-            cat SHA256SUMS.txt
-          )
+          ./scripts/package-release.sh \
+            --version "${VER}" \
+            --dist-dir "${RUNNER_TEMP}/aegon-dist" \
+            --apk "${RUNNER_TEMP}/stage-apk/aegon-bench-${VER}-arm64.apk" \
+            --aar "${RUNNER_TEMP}/stage-aar/aegon-android-${VER}.aar" \
+            --maven-zip "${RUNNER_TEMP}/stage-aar/aegon-android-${VER}-maven.zip" \
+            --out "${RUNNER_TEMP}/release"
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: aegon-bench-${{ steps.version.outputs.tag }}-arm64
+          name: aegon-release-${{ steps.version.outputs.tag }}-arm64
           path: |
             ${{ runner.temp }}/release/aegon-bench-${{ steps.version.outputs.tag }}-arm64.apk
+            ${{ runner.temp }}/release/aegon-android-${{ steps.version.outputs.tag }}.aar
+            ${{ runner.temp }}/release/aegon-android-${{ steps.version.outputs.tag }}-maven.zip
+            ${{ runner.temp }}/release/aegon-native-android-arm64-${{ steps.version.outputs.tag }}.tar.gz
             ${{ runner.temp }}/release/aegon-cli-${{ steps.version.outputs.tag }}-arm64
             ${{ runner.temp }}/release/SHA256SUMS.txt
           if-no-files-found: error
@@ -138,5 +157,8 @@ jobs:
           generate_release_notes: true
           files: |
             ${{ runner.temp }}/release/aegon-bench-${{ steps.version.outputs.tag }}-arm64.apk
+            ${{ runner.temp }}/release/aegon-android-${{ steps.version.outputs.tag }}.aar
+            ${{ runner.temp }}/release/aegon-android-${{ steps.version.outputs.tag }}-maven.zip
+            ${{ runner.temp }}/release/aegon-native-android-arm64-${{ steps.version.outputs.tag }}.tar.gz
             ${{ runner.temp }}/release/aegon-cli-${{ steps.version.outputs.tag }}-arm64
             ${{ runner.temp }}/release/SHA256SUMS.txt

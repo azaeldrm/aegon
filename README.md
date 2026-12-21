@@ -10,6 +10,15 @@ Standalone, zero-SDK, bare-metal on-edge LLM inference engine written in Rust + 
 - **Direct HuggingFace GGUF & `.aegon` v1 loading**: `aegon_model_load()` natively mmaps and executes HuggingFace `.gguf` files (`unsloth/gemma-4-E2B/E4B-it-GGUF`, `Qwen3.5-2B/4B`, `Qwen4-35B-A3B`, `Q4_K_M`, `Q4_0`, `Q5_K`, `Q6_K`, `Q8_0`, `Q2_K`, `Q3_K`, `BF16`, `F16`, `F32`) directly with zero conversion step, or optional on-device packed `.aegon` v1 archives (`aegon-pack --profile q4|q3_m|q3_s`) for **2–6× faster cold loads**, **17–28% smaller disk footprints** (including MSE-clipped planar `Q3_G32` 3.5 bpw mixed-precision trunks), and **single-seek contiguous `Q2_G32` (2.5 bpw) MoE experts**.
 - **Zero external Rust crate dependencies**: Entire workspace builds offline in ~4 seconds.
 
+## Quickstart
+Want to use Aegon in your own app? **[docs/quickstart.md](docs/quickstart.md)** has copy-paste examples for:
+- **Android (Kotlin/Java):** the `dev.aegoninfer:aegon-android` `.aar` (`android/aegon-sdk/`, built with `./scripts/build-aar.sh`). It extracts the Hexagon DSP skeleton for you.
+- **C/C++:** the `aegon-native-android-arm64-<ver>.tar.gz` bundle (`libaegon.so`, DSP skeleton, `aegon.h`, `aegon-cli`, `aegon-pack`).
+- **Expo / React Native:** [`bindings/expo-aegon`](bindings/expo-aegon/).
+- **CLI:** `aegon-cli` / `aegon-pack` on a phone over adb, or built for Linux.
+
+Tagged releases (`v*`) build all of these with [`.github/workflows/release-apk.yml`](.github/workflows/release-apk.yml) and `./scripts/package-release.sh`.
+
 ## Workspace Layout
 - `crates/aegon-core`: Native GGUF v2/v3 parser (including multi-shard Split-GGUF) & block kernels, `.aegon` v1 container & streaming packer (`aegon_pack`), `Q4_G32` / `Q2_G32` SoA quantization, `PagedQ8KvCache` + `QsaIndexerState`, lossless speculative decoding (`mtp.rs`), BPE tokenizer (`AEGTOK1` & GGUF), sampler.
 - `crates/aegon-cpu`: Persistent thread-pool CPU backend (bit-exact reference oracle + ARM64 `dotprod`/`fp16` fast path).

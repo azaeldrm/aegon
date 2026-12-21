@@ -1,29 +1,35 @@
 package expo.modules.aegon
 
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
-import android.util.Log
+import android.net.Uri
 import expo.modules.kotlin.Promise
+import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.io.File
-import java.io.FileNotFoundException
-import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
+/**
+ * Expo `CodedException` surfacing native `aegon_status_t` codes (e.g. `ERR_CONTEXT_FULL`)
+ * paired with the diagnostic message from `aegon_last_error()`.
+ */
+internal class AegonCodedException(
+  code: String,
+  message: String,
+  cause: Throwable? = null
+) : CodedException(code, message, cause)
+
 class AegonModule : Module() {
   companion object {
-    private const val TAG = "ExpoAegon"
-    private const val DSP_ASSET_PATH = "dsp/libaegon_dsp_skel.so"
-    private const val DSP_EXTRACT_DIR_NAME = "aegon_dsp"
-    private const val DSP_SKEL_FILENAME = "libaegon_dsp_skel.so"
-    private const val DSP_META_FILENAME = ".dsp_skel.meta"
     private const val INFERENCE_STACK_SIZE_BYTES = 8L * 1024L * 1024L
+    private const val PACKER_STACK_SIZE_BYTES = 8L * 1024L * 1024L
+    private const val DSP_SEARCH_SUFFIX = ";/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
+    private const val VK_CACHE_FILENAME = "aegon_vk_pipeline_cache.bin"
 
     private fun parseBackend(name: String?): Int = when (name?.lowercase()) {
       null, "", "auto" -> AegonNative.BACKEND_AUTO
@@ -42,14 +48,30 @@ class AegonModule : Module() {
       else -> "auto"
     }
 
+    private fun parsePackProfile(name: String?): Int = when (name?.lowercase()) {
+      null, "", "q3_m" -> AegonNative.PACK_PROFILE_Q3_M
+      "q4" -> AegonNative.PACK_PROFILE_Q4
+      "q3_s" -> AegonNative.PACK_PROFILE_Q3_S
+      else -> throw IllegalArgumentException("Unsupported Aegon pack profile: '$name'")
+    }
+
     private fun statusErrorCode(status: Int): String = when (status) {
-      -1 -> "ERR_AEGON_INVALID_ARG"
-      -2 -> "ERR_AEGON_IO"
-      -3 -> "ERR_AEGON_FORMAT"
-      -4 -> "ERR_AEGON_BACKEND"
-      -5 -> "ERR_AEGON_OOM"
-      -6 -> "ERR_AEGON_CONTEXT_FULL"
-      else -> "ERR_AEGON_NATIVE_$status"
+      AegonNative.STATUS_ERR_INVALID_ARG -> "ERR_INVALID_ARG"
+      AegonNative.STATUS_ERR_IO -> "ERR_IO"
+      AegonNative.STATUS_ERR_FORMAT -> "ERR_FORMAT"
+      AegonNative.STATUS_ERR_BACKEND -> "ERR_BACKEND"
+      AegonNative.STATUS_ERR_OOM -> "ERR_OOM"
+      AegonNative.STATUS_ERR_CONTEXT_FULL -> "ERR_CONTEXT_FULL"
+      AegonNative.STATUS_ERR_CANCELLED -> "ERR_CANCELLED"
+      else -> "ERR_UNKNOWN"
+    }
+
+    private fun normalizeLocalPath(path: String): String {
+      return if (path.startsWith("file://", ignoreCase = true)) {
+        Uri.parse(path).path ?: path.removePrefix("file://")
+      } else {
+        path
+      }
     }
 
     private fun statsToMap(stats: NativeStats): Map<String, Any> = mapOf(
@@ -60,6 +82,27 @@ class AegonModule : Module() {
       "decodeMs" to stats.decodeMs,
       "vtcmBytes" to stats.vtcmBytes.toDouble()
     )
+
+    private fun specStatsToMap(stats: NativeSpecStats): Map<String, Any> = mapOf(
+      "ngramRounds" to stats.ngramRounds.toDouble(),
+      "ngramDrafted" to stats.ngramDrafted.toDouble(),
+      "ngramAccepted" to stats.ngramAccepted.toDouble(),
+      "mtpRounds" to stats.mtpRounds.toDouble(),
+      "mtpDrafted" to stats.mtpDrafted.toDouble(),
+      "mtpAccepted" to stats.mtpAccepted.toDouble(),
+      "plainSteps" to stats.plainSteps.toDouble(),
+      "draftMs" to stats.draftMs,
+      "verifyMs" to stats.verifyMs,
+      "plainMs" to stats.plainMs
+    )
+
+    private fun visionStatsToMap(stats: NativeVisionStats): Map<String, Any> = mapOf(
+      "images" to stats.images,
+      "imageTokens" to stats.imageTokens,
+      "encodeMs" to stats.encodeMs,
+      "loadMs" to stats.loadMs,
+      "encoderBackend" to backendToString(stats.encoderBackend)
+    )
   }
 
   private val idCounter = AtomicLong(0L)
@@ -67,11 +110,18 @@ class AegonModule : Module() {
   private val models = ConcurrentHashMap<String, Long>()
   private val sessions = ConcurrentHashMap<String, Long>()
   private val activeCancellations = ConcurrentHashMap<String, AtomicBoolean>()
+  private val activePackCancellations = ConcurrentHashMap<String, AtomicBoolean>()
 
-  // Dedicated background executor so inference and model loading never block the UI or JS thread,
-  // and lifecycle operations (reset/destroy) serialize cleanly behind active generation.
+  // Dedicated single-thread background executor for inference and handle lifecycle.
   private val inferenceExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
     Thread(null, runnable, "aegon-inference", INFERENCE_STACK_SIZE_BYTES).apply {
+      isDaemon = true
+    }
+  }
+
+  // Separate single-thread executor for packing so `.gguf` -> `.aegon` conversion never blocks inference.
+  private val packExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+    Thread(null, runnable, "aegon-packer", PACKER_STACK_SIZE_BYTES).apply {
       isDaemon = true
     }
   }
@@ -83,23 +133,38 @@ class AegonModule : Module() {
       ?: throw IllegalStateException("Android ReactContext is unavailable")
   }
 
-  private fun rejectWithError(promise: Promise, err: Throwable) {
-    when (err) {
-      is AegonNativeException -> {
-        promise.reject(statusErrorCode(err.statusCode), err.message ?: "Native Aegon error", err)
-      }
-      is IllegalArgumentException -> {
-        promise.reject("ERR_AEGON_INVALID_ARG", err.message ?: "Invalid argument", err)
-      }
-      else -> {
-        promise.reject("ERR_AEGON_INTERNAL", err.message ?: err.javaClass.simpleName, err)
-      }
+  private fun toCodedException(err: Throwable): CodedException = when (err) {
+    is CodedException -> err
+    is AegonNativeException -> {
+      val msg = err.message?.takeIf { it.isNotBlank() }
+        ?: runCatching { AegonNative.nativeGetLastError() }.getOrNull()?.takeIf { it.isNotBlank() }
+        ?: "Native Aegon error (${err.statusCode})"
+      AegonCodedException(statusErrorCode(err.statusCode), msg, err)
+    }
+    is ImageDecodeException -> {
+      AegonCodedException(err.errorCode, err.message ?: "Image decode failed", err)
+    }
+    is IllegalArgumentException -> {
+      AegonCodedException("ERR_INVALID_ARG", err.message ?: "Invalid argument", err)
+    }
+    is IOException -> {
+      AegonCodedException("ERR_IO", err.message ?: "I/O error", err)
+    }
+    is OutOfMemoryError -> {
+      AegonCodedException("ERR_OOM", err.message ?: "Out of memory", err)
+    }
+    else -> {
+      AegonCodedException("ERR_INTERNAL", err.message ?: err.javaClass.simpleName, err)
     }
   }
 
-  private fun runOnInferenceThread(promise: Promise, block: () -> Any?) {
+  private fun rejectWithError(promise: Promise, err: Throwable) {
+    promise.reject(toCodedException(err))
+  }
+
+  private fun runOnExecutor(executor: ExecutorService, promise: Promise, block: () -> Any?) {
     try {
-      inferenceExecutor.execute {
+      executor.execute {
         try {
           val result = block()
           promise.resolve(result)
@@ -112,122 +177,101 @@ class AegonModule : Module() {
     }
   }
 
-  /**
-   * Extracts `assets/dsp/libaegon_dsp_skel.so` (Hexagon ELF32) into `context.filesDir/aegon_dsp/`.
-   *
-   * Android PackageManager rejects ELF32 binaries placed inside `jniLibs/arm64-v8a/`, so the
-   * Hexagon skeleton is bundled as an APK asset and extracted to private app storage with a
-   * version + install-timestamp + file-size freshness check.
-   */
-  private fun ensureDspSkeletonExtracted(context: Context): String? {
-    val dspDir = File(context.filesDir, DSP_EXTRACT_DIR_NAME)
-    val skelFile = File(dspDir, DSP_SKEL_FILENAME)
-    val metaFile = File(dspDir, DSP_META_FILENAME)
+  private fun runOnInferenceThread(promise: Promise, block: () -> Any?) {
+    runOnExecutor(inferenceExecutor, promise, block)
+  }
 
-    val appVersionStamp = getAppVersionStamp(context)
-    val expectedAssetSize = probeAssetLength(context, DSP_ASSET_PATH)
-
-    if (skelFile.isFile && skelFile.length() > 0L && metaFile.isFile) {
-      val recordedMeta = runCatching { metaFile.readText().trim() }.getOrNull()
-      val actualSize = skelFile.length()
-      val expectedMeta = "$appVersionStamp:$actualSize"
-      val sizeMatchesAsset = expectedAssetSize < 0L || expectedAssetSize == actualSize
-
-      if (recordedMeta == expectedMeta && sizeMatchesAsset) {
-        return dspDir.absolutePath
-      }
+  private fun configureNativeEnv(context: Context, dspLibDir: String?) {
+    if (!dspLibDir.isNullOrBlank()) {
+      val searchPath = "$dspLibDir$DSP_SEARCH_SUFFIX"
+      AegonNative.nativeSetEnv("ADSP_LIBRARY_PATH", searchPath, true)
+      AegonNative.nativeSetEnv("DSP_LIBRARY_PATH", searchPath, true)
     }
+    val vkCacheFile = File(context.cacheDir, VK_CACHE_FILENAME)
+    AegonNative.nativeSetEnv("AEGON_VK_CACHE_PATH", vkCacheFile.absolutePath, false)
+  }
 
-    val assetStream = try {
-      context.assets.open(DSP_ASSET_PATH)
-    } catch (_: FileNotFoundException) {
-      Log.w(
-        TAG,
-        "Bundled Hexagon DSP skeleton '$DSP_ASSET_PATH' not found in assets; " +
-          "continuing without extracted dsp_lib_dir (CPU fallback remains available)."
-      )
-      return null
-    }
+  private fun executeGenerate(
+    sessionId: String,
+    prompt: String,
+    decodedImages: List<DecodedImageRgb>,
+    maxNewTokens: Int,
+    requestId: String,
+    cancelFlag: AtomicBoolean
+  ): Map<String, Any> {
+    val sessionPtr = sessions[sessionId]
+      ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
 
-    if (!dspDir.exists() && !dspDir.mkdirs()) {
-      assetStream.close()
-      throw IllegalStateException("Failed to create DSP extraction directory: ${dspDir.absolutePath}")
-    }
+    val promptBytes = prompt.toByteArray(Charsets.UTF_8)
+    val outputBuilder = StringBuilder()
+    var tokenIndex = 0
+    var nativeCancelled = false
 
-    val tempFile = File(dspDir, "$DSP_SKEL_FILENAME.tmp")
-    var bytesWritten = 0L
-
-    assetStream.use { input ->
-      FileOutputStream(tempFile).use { output ->
-        val buffer = ByteArray(16 * 1024)
-        while (true) {
-          val read = input.read(buffer)
-          if (read <= 0) break
-          output.write(buffer, 0, read)
-          bytesWritten += read
+    if (!cancelFlag.get()) {
+      val callback = TokenCallback { tokenId, piece ->
+        if (cancelFlag.get()) {
+          return@TokenCallback true
         }
-        output.fd.sync()
+
+        if (piece.isNotEmpty()) {
+          outputBuilder.append(piece)
+        }
+
+        val currentIndex = tokenIndex
+        tokenIndex += 1
+
+        sendEvent(
+          "onToken",
+          mapOf(
+            "requestId" to requestId,
+            "sessionId" to sessionId,
+            "tokenId" to tokenId,
+            "piece" to piece,
+            "index" to currentIndex
+          )
+        )
+
+        cancelFlag.get()
+      }
+
+      nativeCancelled = if (decodedImages.isEmpty()) {
+        AegonNative.nativeGenerate(
+          sessionPtr,
+          promptBytes,
+          maxNewTokens,
+          callback
+        )
+      } else {
+        AegonNative.nativeGenerateMultimodal(
+          sessionPtr,
+          promptBytes,
+          Array(decodedImages.size) { decodedImages[it].rgb },
+          IntArray(decodedImages.size) { decodedImages[it].width },
+          IntArray(decodedImages.size) { decodedImages[it].height },
+          IntArray(decodedImages.size) { decodedImages[it].maxTokens },
+          maxNewTokens,
+          callback
+        )
       }
     }
 
-    if (bytesWritten <= 0L) {
-      tempFile.delete()
-      throw IllegalStateException("Extracted DSP skeleton '$DSP_ASSET_PATH' was empty")
-    }
-
-    if (skelFile.exists() && !skelFile.delete()) {
-      Log.w(TAG, "Failed to remove stale DSP skeleton before replace: ${skelFile.absolutePath}")
-    }
-    if (!tempFile.renameTo(skelFile)) {
-      tempFile.delete()
-      throw IllegalStateException("Failed to move DSP skeleton into place: ${skelFile.absolutePath}")
-    }
-
-    // Readable so FastRPC / Hexagon loader can open the skeleton from filesDir.
-    skelFile.setReadable(true, false)
-    metaFile.writeText("$appVersionStamp:$bytesWritten")
-
-    Log.i(
-      TAG,
-      "Extracted $DSP_SKEL_FILENAME ($bytesWritten bytes) to ${dspDir.absolutePath}"
+    val stats = AegonNative.nativeGetStats(sessionPtr)
+    return mapOf(
+      "text" to outputBuilder.toString(),
+      "tokenCount" to tokenIndex,
+      "cancelled" to (nativeCancelled || cancelFlag.get()),
+      "stats" to statsToMap(stats)
     )
-    return dspDir.absolutePath
-  }
-
-  private fun probeAssetLength(context: Context, assetPath: String): Long {
-    return try {
-      context.assets.openFd(assetPath).use { afd -> afd.length }
-    } catch (_: Throwable) {
-      // Compressed APK assets do not support openFd(); fall back to version+timestamp+size stamp.
-      -1L
-    }
-  }
-
-  private fun getAppVersionStamp(context: Context): String {
-    return try {
-      val pm = context.packageManager
-      val pkgInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0))
-      } else {
-        @Suppress("DEPRECATION")
-        pm.getPackageInfo(context.packageName, 0)
-      }
-      val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        pkgInfo.longVersionCode
-      } else {
-        @Suppress("DEPRECATION")
-        pkgInfo.versionCode.toLong()
-      }
-      "$versionCode:${pkgInfo.lastUpdateTime}"
-    } catch (_: Throwable) {
-      "unknown:0"
-    }
   }
 
   override fun definition() = ModuleDefinition {
     Name("ExpoAegon")
 
-    Events("onToken")
+    Constants(
+      "IMAGE_MARKER" to AegonNative.IMAGE_MARKER
+    )
+
+    Events("onToken", "onPackProgress")
 
     AsyncFunction("createEngine") { options: Map<String, Any?>?, promise: Promise ->
       val context = try {
@@ -240,9 +284,12 @@ class AegonModule : Module() {
       runOnInferenceThread(promise) {
         val backend = parseBackend(options?.get("backend") as? String)
         val numThreads = (options?.get("numThreads") as? Number)?.toInt() ?: 0
-        val explicitDspDir = (options?.get("dspLibDir") as? String)?.takeIf { it.isNotBlank() }
+        val explicitDspDir = (options?.get("dspLibDir") as? String)
+          ?.takeIf { it.isNotBlank() }
+          ?.let(::normalizeLocalPath)
 
-        val dspLibDir = explicitDspDir ?: ensureDspSkeletonExtracted(context)
+        val dspLibDir = explicitDspDir ?: DspAssets.ensureExtracted(context)
+        configureNativeEnv(context, dspLibDir)
 
         val enginePtr = AegonNative.nativeCreateEngine(backend, numThreads, dspLibDir)
         val handle = nextHandle("eng")
@@ -265,7 +312,7 @@ class AegonModule : Module() {
       runOnInferenceThread(promise) {
         val enginePtr = engines[engineId]
           ?: throw IllegalArgumentException("Unknown or destroyed engine handle: $engineId")
-        val modelPtr = AegonNative.nativeLoadModel(enginePtr, modelPath)
+        val modelPtr = AegonNative.nativeLoadModel(enginePtr, normalizeLocalPath(modelPath))
         val handle = nextHandle("mdl")
         models[handle] = modelPtr
         handle
@@ -279,6 +326,14 @@ class AegonModule : Module() {
           AegonNative.nativeFreeModel(ptr)
         }
         null
+      }
+    }
+
+    AsyncFunction("modelHasVision") { modelId: String, promise: Promise ->
+      runOnInferenceThread(promise) {
+        val modelPtr = models[modelId]
+          ?: throw IllegalArgumentException("Unknown or freed model handle: $modelId")
+        AegonNative.nativeModelHasVision(modelPtr)
       }
     }
 
@@ -306,6 +361,18 @@ class AegonModule : Module() {
       }
     }
 
+    AsyncFunction("setDraftModel") { sessionId: String, draftModelDir: String?, promise: Promise ->
+      runOnInferenceThread(promise) {
+        val sessionPtr = sessions[sessionId]
+          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
+        val normalizedDir = draftModelDir
+          ?.takeIf { it.isNotBlank() }
+          ?.let(::normalizeLocalPath)
+        AegonNative.nativeSetDraftModel(sessionPtr, normalizedDir)
+        null
+      }
+    }
+
     AsyncFunction("resetSession") { sessionId: String, promise: Promise ->
       runOnInferenceThread(promise) {
         val sessionPtr = sessions[sessionId]
@@ -318,6 +385,7 @@ class AegonModule : Module() {
     AsyncFunction("destroySession") { sessionId: String, promise: Promise ->
       // Signal cancellation immediately if a generation is currently in flight on this session.
       activeCancellations[sessionId]?.set(true)
+      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
       runOnInferenceThread(promise) {
         val ptr = sessions.remove(sessionId)
         if (ptr != null) {
@@ -350,56 +418,59 @@ class AegonModule : Module() {
       val cancelFlag = AtomicBoolean(false)
       val previousFlag = activeCancellations.put(sessionId, cancelFlag)
       previousFlag?.set(true)
+      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
 
       runOnInferenceThread(promise) {
         try {
-          val sessionPtr = sessions[sessionId]
-            ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
+          executeGenerate(
+            sessionId = sessionId,
+            prompt = prompt,
+            decodedImages = emptyList(),
+            maxNewTokens = maxNewTokens,
+            requestId = requestId,
+            cancelFlag = cancelFlag
+          )
+        } finally {
+          activeCancellations.remove(sessionId, cancelFlag)
+        }
+      }
+    }
 
-          val promptBytes = prompt.toByteArray(Charsets.UTF_8)
-          val outputBuilder = StringBuilder()
-          var tokenIndex = 0
+    AsyncFunction("generateMultimodal") {
+      sessionId: String,
+      prompt: String,
+      images: List<Map<String, Any?>>,
+      maxNewTokens: Int,
+      requestId: String,
+      promise: Promise ->
 
-          if (!cancelFlag.get()) {
-            val callback = TokenCallback { tokenId, pieceBytes ->
-              if (cancelFlag.get()) {
-                return@TokenCallback true
-              }
+      val context = try {
+        requireContext()
+      } catch (t: Throwable) {
+        rejectWithError(promise, t)
+        return@AsyncFunction
+      }
 
-              val piece = String(pieceBytes, Charsets.UTF_8)
-              outputBuilder.append(piece)
+      val cancelFlag = AtomicBoolean(false)
+      val previousFlag = activeCancellations.put(sessionId, cancelFlag)
+      previousFlag?.set(true)
+      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
 
-              val currentIndex = tokenIndex
-              tokenIndex += 1
-
-              sendEvent(
-                "onToken",
-                mapOf(
-                  "requestId" to requestId,
-                  "sessionId" to sessionId,
-                  "tokenId" to tokenId,
-                  "piece" to piece,
-                  "index" to currentIndex
-                )
-              )
-
-              cancelFlag.get()
-            }
-
-            AegonNative.nativeGenerate(
-              sessionPtr,
-              promptBytes,
-              maxNewTokens,
-              callback
-            )
+      runOnInferenceThread(promise) {
+        try {
+          val decoded = images.map { entry ->
+            val uri = (entry["uri"] as? String)
+              ?: throw IllegalArgumentException("Each image entry must contain a string 'uri'")
+            val maxTokens = (entry["maxTokens"] as? Number)?.toInt() ?: 0
+            ImageDecoder.decodeToRgb(context, uri, maxTokens)
           }
-
-          val stats = AegonNative.nativeGetStats(sessionPtr)
-          mapOf(
-            "text" to outputBuilder.toString(),
-            "tokenCount" to tokenIndex,
-            "cancelled" to cancelFlag.get(),
-            "stats" to statsToMap(stats)
+          executeGenerate(
+            sessionId = sessionId,
+            prompt = prompt,
+            decodedImages = decoded,
+            maxNewTokens = maxNewTokens,
+            requestId = requestId,
+            cancelFlag = cancelFlag
           )
         } finally {
           activeCancellations.remove(sessionId, cancelFlag)
@@ -410,6 +481,7 @@ class AegonModule : Module() {
     // Runs immediately on the caller thread so in-flight generation stops on the very next token.
     AsyncFunction("cancelGeneration") { sessionId: String ->
       val flag = activeCancellations[sessionId]
+      sessions[sessionId]?.let { AegonNative.nativeCancelGeneration(it) }
       if (flag != null) {
         flag.set(true)
         true
@@ -422,15 +494,108 @@ class AegonModule : Module() {
       runOnInferenceThread(promise) {
         val sessionPtr = sessions[sessionId]
           ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
-        val stats = AegonNative.nativeGetStats(sessionPtr)
-        statsToMap(stats)
+        statsToMap(AegonNative.nativeGetStats(sessionPtr))
+      }
+    }
+
+    AsyncFunction("getSpecStats") { sessionId: String, promise: Promise ->
+      runOnInferenceThread(promise) {
+        val sessionPtr = sessions[sessionId]
+          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
+        specStatsToMap(AegonNative.nativeGetSpecStats(sessionPtr))
+      }
+    }
+
+    AsyncFunction("getVisionStats") { sessionId: String, promise: Promise ->
+      runOnInferenceThread(promise) {
+        val sessionPtr = sessions[sessionId]
+          ?: throw IllegalArgumentException("Unknown or destroyed session handle: $sessionId")
+        visionStatsToMap(AegonNative.nativeGetVisionStats(sessionPtr))
+      }
+    }
+
+    AsyncFunction("packFile") {
+      inputPath: String,
+      outputPath: String,
+      options: Map<String, Any?>?,
+      requestId: String,
+      promise: Promise ->
+
+      val cancelFlag = AtomicBoolean(false)
+      activePackCancellations[requestId] = cancelFlag
+
+      runOnExecutor(packExecutor, promise) {
+        try {
+          if (cancelFlag.get()) {
+            throw AegonCodedException("ERR_CANCELLED", "Packing cancelled before start")
+          }
+
+          val normalizedInput = normalizeLocalPath(inputPath)
+          val normalizedOutput = normalizeLocalPath(outputPath)
+          val profile = parsePackProfile(options?.get("profile") as? String)
+          val visionPath = (options?.get("visionGgufPath") as? String)
+            ?.takeIf { it.isNotBlank() }
+            ?.let(::normalizeLocalPath)
+
+          File(normalizedOutput).parentFile?.mkdirs()
+
+          val listener = PackProgressListener { fraction, stage ->
+            if (cancelFlag.get()) {
+              return@PackProgressListener true
+            }
+            sendEvent(
+              "onPackProgress",
+              mapOf(
+                "requestId" to requestId,
+                "fraction" to fraction.coerceIn(0f, 1f).toDouble(),
+                "stage" to stage
+              )
+            )
+            cancelFlag.get()
+          }
+
+          AegonNative.nativePackFileWithVision(
+            normalizedInput,
+            visionPath,
+            normalizedOutput,
+            profile,
+            listener
+          )
+          null
+        } finally {
+          activePackCancellations.remove(requestId, cancelFlag)
+        }
+      }
+    }
+
+    AsyncFunction("cancelPack") { requestId: String? ->
+      if (!requestId.isNullOrBlank()) {
+        val flag = activePackCancellations[requestId]
+        if (flag != null) {
+          flag.set(true)
+          true
+        } else {
+          false
+        }
+      } else {
+        var signalled = false
+        activePackCancellations.values.forEach { flag ->
+          flag.set(true)
+          signalled = true
+        }
+        signalled
       }
     }
 
     OnDestroy {
-      // Stop any running generation right away, then tear down native objects in dependency order.
+      // Stop any running generation or packing right away, then tear down native objects in dependency order.
       activeCancellations.values.forEach { it.set(true) }
       activeCancellations.clear()
+      sessions.values.forEach { ptr ->
+        runCatching { AegonNative.nativeCancelGeneration(ptr) }
+      }
+      activePackCancellations.values.forEach { it.set(true) }
+      activePackCancellations.clear()
 
       runCatching {
         inferenceExecutor.execute {
@@ -452,6 +617,7 @@ class AegonModule : Module() {
         }
       }
       inferenceExecutor.shutdown()
+      packExecutor.shutdown()
     }
   }
 }
