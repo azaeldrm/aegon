@@ -56,8 +56,8 @@ typedef struct {
     uint32_t markov_rank;        // 256 (multiple of 256)
     uint32_t block_size;         // 7 or 9 (<= 16)
 
-    uint32_t kv_window;          // ring capacity (e.g. 512, <= 2048)
-    uint32_t kv_slot_cap;        // >= kv_window + block_size (aligned to 16)
+    uint32_t kv_window;          // live sliding-window size (e.g. 512, <= 2048)
+    uint32_t kv_slot_cap;        // ring capacity >= kv_window + 2 * block_size (aligned to 16, >= 16)
     uint32_t kv_layer_stride;    // bytes per layer in kv_buf (K + V)
     uint32_t kv_v_off;           // bytes from layer K start to layer V start
 
@@ -229,9 +229,16 @@ static inline uint32_t dspark_add_argmax_f32(const float *base, const float *del
     return best_id;
 }
 
+static inline uint32_t dspark_ring_slot(uint32_t pos, uint32_t cap) {
+    if ((cap & (cap - 1u)) == 0u) return pos & (cap - 1u);
+    while (pos >= cap) pos -= cap;
+    return pos;
+}
+
 // Ingest n_tokens aux rows starting at D->ctx_len into all layers' FP16 Vhf context ring buffers.
 // Context is projected by `RMSNorm(fc * aux)` with `hidden_norm`, then K (with k_norm + RoPE)
-// and V are written to `slot = pos % kv_window` for each draft layer.
+// and V are written to `slot = pos % kv_slot_cap` for each draft layer so unverified tokens
+// within the guard slack never overwrite live slots in `[ctx_len - kv_window, ctx_len)`.
 __attribute__((noinline))
 static int dspark_ingest_aux(
     const dspark_desc_t *D,
@@ -246,7 +253,6 @@ static int dspark_ingest_aux(
     uint32_t n_kv    = D->num_kv_heads;
     uint32_t hd      = D->head_dim;
     uint32_t kv_dim  = n_kv * hd;
-    uint32_t kv_win  = D->kv_window;
     uint32_t kv_cap  = D->kv_slot_cap;
     float    eps     = D->rms_norm_eps;
 
@@ -297,14 +303,8 @@ static int dspark_ingest_aux(
             uint16_t *kv_k_hf = (uint16_t *)(kv_base + (size_t)l * D->kv_layer_stride);
             uint16_t *kv_v_hf = (uint16_t *)(kv_base + (size_t)l * D->kv_layer_stride + D->kv_v_off);
 
+            uint32_t slot = dspark_ring_slot(D->ctx_len + off, kv_cap);
             for (uint32_t t = 0u; t < chunk; t++) {
-                uint32_t pos = D->ctx_len + off + t;
-                uint32_t slot = pos;
-                if ((kv_win & (kv_win - 1u)) == 0u) {
-                    slot &= (kv_win - 1u);
-                } else {
-                    while (slot >= kv_win) slot -= kv_win;
-                }
                 const float *cos_t = rope_cs + (size_t)(off + t) * 128u;
                 const float *sin_t = cos_t + 64u;
                 for (uint32_t h = 0u; h < n_kv; h++) {
@@ -315,6 +315,7 @@ static int dspark_ingest_aux(
                     hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)h * kv_cap + slot) * hd, hd);
                     hvx_store_f32_as_vhf(vh, kv_v_hf + ((size_t)h * kv_cap + slot) * hd, hd);
                 }
+                if (++slot == kv_cap) slot = 0u;
             }
         }
         off += chunk;
@@ -348,10 +349,13 @@ static int dspark_run_draft(
     uint32_t rank    = D->markov_rank;
     uint32_t g       = D->block_size;
     uint32_t k_keep  = D->k_max < g ? D->k_max : g;
-    uint32_t kv_win  = D->kv_window;
-    uint32_t kv_cap  = D->kv_slot_cap;
-    uint32_t n_ctx   = D->ctx_len < kv_win ? D->ctx_len : kv_win;
-    uint32_t total_k = n_ctx + g;
+    uint32_t kv_win     = D->kv_window;
+    uint32_t kv_cap     = D->kv_slot_cap;
+    uint32_t n_ctx      = D->ctx_len < kv_win ? D->ctx_len : kv_win;
+    uint32_t start_pos  = D->ctx_len - n_ctx;
+    uint32_t start_slot = dspark_ring_slot(start_pos, kv_cap);
+    uint32_t blk_slot0  = dspark_ring_slot(D->ctx_len, kv_cap);
+    uint32_t total_k    = n_ctx + g;
     float    eps     = D->rms_norm_eps;
     float    attn_scale = 1.0f / dsp_sqrtf((float)hd);
 
@@ -434,9 +438,10 @@ static int dspark_run_draft(
 
         uint64_t ta0 = read_utimer();
 
-        // Q/K RMSNorm + RoPE; append ephemeral block K/V right after live context at [n_ctx .. n_ctx + g)
+        // Q/K RMSNorm + RoPE; append ephemeral block K/V in ring slots [(ctx_len + t) % kv_cap]
         uint16_t *kv_k_hf = (uint16_t *)(kv_base + (size_t)l * D->kv_layer_stride);
         uint16_t *kv_v_hf = (uint16_t *)(kv_base + (size_t)l * D->kv_layer_stride + D->kv_v_off);
+        uint32_t blk_slot = blk_slot0;
         for (uint32_t t = 0u; t < g; t++) {
             const float *cos_t = rope_cs + (size_t)t * 128u;
             const float *sin_t = cos_t + 64u;
@@ -445,7 +450,6 @@ static int dspark_run_draft(
                 dsp_rmsnorm(qh_ptr, q_nw, hd, eps, qh_ptr);
                 hvx_rope_head(qh_ptr, hd, cos_t, sin_t);
             }
-            uint32_t blk_slot = n_ctx + t;
             for (uint32_t kvh = 0u; kvh < n_kv; kvh++) {
                 float *kh = k_buf + (size_t)t * kv_dim + (size_t)kvh * hd;
                 float *vh = v_buf + (size_t)t * kv_dim + (size_t)kvh * hd;
@@ -454,9 +458,10 @@ static int dspark_run_draft(
                 hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)kvh * kv_cap + blk_slot) * hd, hd);
                 hvx_store_f32_as_vhf(vh, kv_v_hf + ((size_t)kvh * kv_cap + blk_slot) * hd, hd);
             }
+            if (++blk_slot == kv_cap) blk_slot = 0u;
         }
 
-        // Bidirectional FP16 Vhf GQA attention: every block row attends to all [0 .. total_k)
+        // Bidirectional FP16 Vhf GQA attention over live window [start_pos..ctx_len) + ephemeral block [ctx_len..ctx_len+g)
         for (uint32_t t = 0u; t < g; t++) {
             for (uint32_t kvh = 0u; kvh < n_kv; kvh++) {
                 const uint16_t *k_hb = kv_k_hf + (size_t)kvh * kv_cap * hd;
@@ -476,8 +481,8 @@ static int dspark_run_draft(
                         g_sz,
                         hd,
                         kv_cap,
-                        0u,
-                        0u,
+                        1u,
+                        start_slot,
                         total_k
                     );
                 }
@@ -631,7 +636,7 @@ static int op_dspark(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (rank == 0u || (rank & 255u) != 0u || rank > 1024u) return -2;
     if (g < 2u || g > 9u) return -2;
     if (D->kv_window == 0u || D->kv_window > 2048u) return -2;
-    if (D->kv_slot_cap < D->kv_window + g) return -2;
+    if (D->kv_slot_cap < 16u || D->kv_slot_cap < D->kv_window + 2u * g) return -2;
     if (D->weight_slab_va == 0u || D->kv_buf_va == 0u || D->lm_head_va == 0u) return -2;
 
     dspark_out_t *out = (dspark_out_t *)pra[n_in].buf.pv;
