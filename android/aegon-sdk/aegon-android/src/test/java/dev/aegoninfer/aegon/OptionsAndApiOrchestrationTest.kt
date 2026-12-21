@@ -6,8 +6,14 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class OptionsAndApiOrchestrationTest {
     @Test
@@ -230,6 +236,96 @@ class OptionsAndApiOrchestrationTest {
         assertEquals("packWithVision:/mmproj.gguf", fake.lastPackKind)
     }
 
+    @Test
+    fun closeDefersNativeDestroyUntilInFlightGenerateCompletes() {
+        val fake = FakeNativeBridge()
+        val enteredGenerate = CountDownLatch(1)
+        val releaseGenerate = CountDownLatch(1)
+        val destroyedDuringGenerate = AtomicBoolean(false)
+        val cancelledDuringGenerate = AtomicBoolean(false)
+        val workerFailure = AtomicReference<Throwable?>(null)
+
+        fake.onGenerate = { ptr, _ ->
+            enteredGenerate.countDown()
+            assertTrue(releaseGenerate.await(5, TimeUnit.SECONDS))
+            destroyedDuringGenerate.set(fake.destroyedSessionCount.get() > 0)
+            cancelledDuringGenerate.set(fake.cancelledSessionCount.get() > 0)
+            assertFalse("Native handle must stay live while generate() is in flight", fake.isSessionDestroyed(ptr))
+            true
+        }
+
+        val session = AegonSession(sessionPtr = 300L, options = AegonSessionOptions(), native = fake)
+        val worker = Thread {
+            try {
+                val stopped = session.generate("hello", maxNewTokens = 16) { _, _ -> false }
+                assertTrue(stopped)
+            } catch (t: Throwable) {
+                workerFailure.set(t)
+            }
+        }
+        worker.start()
+        assertTrue(enteredGenerate.await(5, TimeUnit.SECONDS))
+
+        // Calling close() while generate() is active must cancel, mark closed, and NOT destroy yet.
+        session.close()
+        session.close()
+        assertTrue(session.isClosed)
+        assertEquals(1, fake.cancelledSessionCount.get())
+        assertEquals(0, fake.destroyedSessionCount.get())
+
+        // Any new native call must be rejected once closed.
+        try {
+            session.decodeStep()
+            fail("Expected IllegalStateException after close()")
+        } catch (_: IllegalStateException) {
+            // expected
+        }
+
+        releaseGenerate.countDown()
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        workerFailure.get()?.let { throw it }
+
+        assertFalse(destroyedDuringGenerate.get())
+        assertTrue(cancelledDuringGenerate.get())
+        assertEquals(1, fake.destroyedSessionCount.get())
+    }
+
+    @Test
+    fun closeDefersNativeDestroyUntilInFlightPrefillCompletes() {
+        val fake = FakeNativeBridge()
+        val enteredPrefill = CountDownLatch(1)
+        val releasePrefill = CountDownLatch(1)
+        val workerFailure = AtomicReference<Throwable?>(null)
+
+        fake.onPrefill = { ptr ->
+            enteredPrefill.countDown()
+            assertTrue(releasePrefill.await(5, TimeUnit.SECONDS))
+            assertFalse("Native handle must stay live while prefill() is in flight", fake.isSessionDestroyed(ptr))
+        }
+
+        val session = AegonSession(sessionPtr = 301L, options = AegonSessionOptions(), native = fake)
+        val worker = Thread {
+            try {
+                session.prefill(intArrayOf(1, 2, 3))
+            } catch (t: Throwable) {
+                workerFailure.set(t)
+            }
+        }
+        worker.start()
+        assertTrue(enteredPrefill.await(5, TimeUnit.SECONDS))
+
+        session.close()
+        assertTrue(session.isClosed)
+        assertEquals(0, fake.destroyedSessionCount.get())
+
+        releasePrefill.countDown()
+        worker.join(5_000)
+        assertFalse(worker.isAlive)
+        workerFailure.get()?.let { throw it }
+        assertEquals(1, fake.destroyedSessionCount.get())
+    }
+
     private class FakeNativeBridge : AegonNativeBridge {
         val env = mutableMapOf<String, String>()
         var lastDspLibDir: String? = null
@@ -237,10 +333,18 @@ class OptionsAndApiOrchestrationTest {
         var lastMultimodalImageCount: Int = -1
         var lastPackKind: String = ""
         var resetCount: Int = 0
-        var destroyedSessions: Int = 0
+        val destroyedSessionCount = AtomicInteger(0)
+        val cancelledSessionCount = AtomicInteger(0)
+        val destroyedSessions: Int
+            get() = destroyedSessionCount.get()
+        private val destroyedSessionPtrs = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
         var freedModels: Int = 0
         var destroyedEngines: Int = 0
         var scriptedTokens: List<Pair<Int, ByteArray>> = emptyList()
+        var onGenerate: ((Long, RawTokenCallback?) -> Boolean)? = null
+        var onPrefill: ((Long) -> Unit)? = null
+
+        fun isSessionDestroyed(ptr: Long): Boolean = destroyedSessionPtrs.contains(ptr)
 
         override fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean {
             if (value == null) {
@@ -284,7 +388,8 @@ class OptionsAndApiOrchestrationTest {
         }
 
         override fun destroySession(sessionPtr: Long) {
-            destroyedSessions += 1
+            destroyedSessionPtrs.add(sessionPtr)
+            destroyedSessionCount.incrementAndGet()
         }
 
         override fun setDraftModel(sessionPtr: Long, draftDir: String?) {
@@ -294,7 +399,9 @@ class OptionsAndApiOrchestrationTest {
         override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
             intArrayOf(1, 2, 3)
 
-        override fun prefill(sessionPtr: Long, tokens: IntArray) {}
+        override fun prefill(sessionPtr: Long, tokens: IntArray) {
+            onPrefill?.invoke(sessionPtr)
+        }
 
         override fun prefillMultimodal(
             sessionPtr: Long,
@@ -316,6 +423,7 @@ class OptionsAndApiOrchestrationTest {
             maxNewTokens: Int,
             callback: RawTokenCallback?,
         ): Boolean {
+            onGenerate?.let { return it(sessionPtr, callback) }
             if (callback == null) return false
             for ((id, bytes) in scriptedTokens) {
                 if (callback.onTokenBytes(id, bytes)) {
@@ -340,7 +448,9 @@ class OptionsAndApiOrchestrationTest {
             return generate(sessionPtr, promptUtf8, maxNewTokens, callback)
         }
 
-        override fun cancelGeneration(sessionPtr: Long) {}
+        override fun cancelGeneration(sessionPtr: Long) {
+            cancelledSessionCount.incrementAndGet()
+        }
 
         override fun getStats(sessionPtr: Long): NativeStats =
             NativeStats(Backend.HYBRID.nativeCode, 16, 10.0, 32, 400.0, 4_000_000L)

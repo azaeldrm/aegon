@@ -2,7 +2,6 @@ package dev.aegoninfer.aegon
 
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -20,17 +19,49 @@ public class AegonSession internal constructor(
     public val options: AegonSessionOptions,
     internal val native: AegonNativeBridge,
 ) : Closeable {
-    private val handle = AtomicLong(sessionPtr)
+    private val stateLock = Any()
+    private var nativeHandle: Long = sessionPtr
+    @Volatile
+    private var closed: Boolean = (sessionPtr == 0L)
+    private var inFlight: Int = 0
     private val activeCancelFlag = AtomicReference<AtomicBoolean?>(null)
 
     /** Returns `true` after [close] has been called. */
     public val isClosed: Boolean
-        get() = handle.get() == 0L
+        get() = closed
 
-    internal fun requireHandle(): Long {
-        val ptr = handle.get()
-        check(ptr != 0L) { "AegonSession is closed" }
-        return ptr
+    internal fun requireHandle(): Long = synchronized(stateLock) {
+        check(!closed && nativeHandle != 0L) { "AegonSession is closed" }
+        nativeHandle
+    }
+
+    private inline fun <T> withSessionHandle(block: (Long) -> T): T {
+        val ptr = synchronized(stateLock) {
+            check(!closed && nativeHandle != 0L) { "AegonSession is closed" }
+            inFlight += 1
+            nativeHandle
+        }
+        return try {
+            block(ptr)
+        } finally {
+            releaseInFlight()
+        }
+    }
+
+    private fun releaseInFlight() {
+        val ptrToDestroy = synchronized(stateLock) {
+            inFlight -= 1
+            if (closed && inFlight == 0 && nativeHandle != 0L) {
+                val ptr = nativeHandle
+                nativeHandle = 0L
+                ptr
+            } else {
+                0L
+            }
+        }
+        if (ptrToDestroy != 0L) {
+            native.destroySession(ptrToDestroy)
+        }
     }
 
     /**
@@ -39,7 +70,9 @@ public class AegonSession internal constructor(
      * @throws IllegalStateException if this session has been closed.
      */
     public fun reset() {
-        native.resetSession(requireHandle())
+        withSessionHandle { ptr ->
+            native.resetSession(ptr)
+        }
     }
 
     /**
@@ -54,7 +87,9 @@ public class AegonSession internal constructor(
      */
     public fun setDraftModel(draftModelDir: String?) {
         val normalized = draftModelDir?.takeIf { it.isNotEmpty() }
-        native.setDraftModel(requireHandle(), normalized)
+        withSessionHandle { ptr ->
+            native.setDraftModel(ptr, normalized)
+        }
     }
 
     /**
@@ -66,7 +101,9 @@ public class AegonSession internal constructor(
      * @throws IllegalStateException if this session has been closed.
      */
     public fun prefill(tokens: IntArray) {
-        native.prefill(requireHandle(), tokens)
+        withSessionHandle { ptr ->
+            native.prefill(ptr, tokens)
+        }
     }
 
     /**
@@ -82,16 +119,17 @@ public class AegonSession internal constructor(
      * @throws IllegalStateException if this session has been closed.
      */
     public fun prefillMultimodal(prompt: String, images: List<AegonImage>) {
-        val ptr = requireHandle()
-        native.prefillMultimodal(
-            sessionPtr = ptr,
-            promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
-            imagesRgb = Array(images.size) { images[it].rgb },
-            widths = IntArray(images.size) { images[it].width },
-            heights = IntArray(images.size) { images[it].height },
-            strides = IntArray(images.size) { images[it].stride },
-            maxTokensPerImage = IntArray(images.size) { images[it].maxTokens },
-        )
+        withSessionHandle { ptr ->
+            native.prefillMultimodal(
+                sessionPtr = ptr,
+                promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
+                imagesRgb = Array(images.size) { images[it].rgb },
+                widths = IntArray(images.size) { images[it].width },
+                heights = IntArray(images.size) { images[it].height },
+                strides = IntArray(images.size) { images[it].stride },
+                maxTokensPerImage = IntArray(images.size) { images[it].maxTokens },
+            )
+        }
     }
 
     /**
@@ -102,7 +140,7 @@ public class AegonSession internal constructor(
      * @throws AegonException on any other native error.
      * @throws IllegalStateException if this session has been closed.
      */
-    public fun decodeStep(): Int = native.decodeStep(requireHandle())
+    public fun decodeStep(): Int = withSessionHandle { ptr -> native.decodeStep(ptr) }
 
     /**
      * Prefills [prompt] and streams up to [maxNewTokens] generated tokens to [callback].
@@ -126,14 +164,15 @@ public class AegonSession internal constructor(
         callback: AegonTokenCallback,
     ): Boolean {
         require(maxNewTokens >= 0) { "maxNewTokens must be >= 0, got $maxNewTokens" }
-        val ptr = requireHandle()
-        return runStreaming(callback) { rawCb ->
-            native.generate(
-                sessionPtr = ptr,
-                promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
-                maxNewTokens = maxNewTokens,
-                callback = rawCb,
-            )
+        return withSessionHandle { ptr ->
+            runStreaming(callback) { rawCb ->
+                native.generate(
+                    sessionPtr = ptr,
+                    promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
+                    maxNewTokens = maxNewTokens,
+                    callback = rawCb,
+                )
+            }
         }
     }
 
@@ -160,19 +199,20 @@ public class AegonSession internal constructor(
         callback: AegonTokenCallback,
     ): Boolean {
         require(maxNewTokens >= 0) { "maxNewTokens must be >= 0, got $maxNewTokens" }
-        val ptr = requireHandle()
-        return runStreaming(callback) { rawCb ->
-            native.generateMultimodal(
-                sessionPtr = ptr,
-                promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
-                imagesRgb = Array(images.size) { images[it].rgb },
-                widths = IntArray(images.size) { images[it].width },
-                heights = IntArray(images.size) { images[it].height },
-                strides = IntArray(images.size) { images[it].stride },
-                maxTokensPerImage = IntArray(images.size) { images[it].maxTokens },
-                maxNewTokens = maxNewTokens,
-                callback = rawCb,
-            )
+        return withSessionHandle { ptr ->
+            runStreaming(callback) { rawCb ->
+                native.generateMultimodal(
+                    sessionPtr = ptr,
+                    promptUtf8 = prompt.toByteArray(Charsets.UTF_8),
+                    imagesRgb = Array(images.size) { images[it].rgb },
+                    widths = IntArray(images.size) { images[it].width },
+                    heights = IntArray(images.size) { images[it].height },
+                    strides = IntArray(images.size) { images[it].stride },
+                    maxTokensPerImage = IntArray(images.size) { images[it].maxTokens },
+                    maxNewTokens = maxNewTokens,
+                    callback = rawCb,
+                )
+            }
         }
     }
 
@@ -184,9 +224,15 @@ public class AegonSession internal constructor(
      */
     public fun cancel() {
         activeCancelFlag.get()?.set(true)
-        val ptr = handle.get()
-        if (ptr != 0L) {
+        val ptr = synchronized(stateLock) {
+            if (nativeHandle == 0L) return
+            inFlight += 1
+            nativeHandle
+        }
+        try {
             native.cancelGeneration(ptr)
+        } finally {
+            releaseInFlight()
         }
     }
 
@@ -196,7 +242,7 @@ public class AegonSession internal constructor(
      * @throws AegonException if the native call fails.
      * @throws IllegalStateException if this session has been closed.
      */
-    public fun getStats(): AegonStats = native.getStats(requireHandle()).toPublic()
+    public fun getStats(): AegonStats = withSessionHandle { ptr -> native.getStats(ptr).toPublic() }
 
     /**
      * Returns cumulative speculative decoding statistics (`aegon_session_get_spec_stats`).
@@ -204,7 +250,8 @@ public class AegonSession internal constructor(
      * @throws AegonException if the native call fails.
      * @throws IllegalStateException if this session has been closed.
      */
-    public fun getSpecStats(): AegonSpecStats = native.getSpecStats(requireHandle()).toPublic()
+    public fun getSpecStats(): AegonSpecStats =
+        withSessionHandle { ptr -> native.getSpecStats(ptr).toPublic() }
 
     /**
      * Returns cumulative vision encoder statistics (`aegon_session_get_vision_stats`).
@@ -212,18 +259,41 @@ public class AegonSession internal constructor(
      * @throws AegonException if the native call fails.
      * @throws IllegalStateException if this session has been closed.
      */
-    public fun getVisionStats(): AegonVisionStats = native.getVisionStats(requireHandle()).toPublic()
+    public fun getVisionStats(): AegonVisionStats =
+        withSessionHandle { ptr -> native.getVisionStats(ptr).toPublic() }
 
     /**
-     * Signals cancellation and destroys the underlying `aegon_session_t` handle.
-     * Safe to call multiple times.
+     * Signals cancellation and destroys the underlying `aegon_session_t` handle once no native
+     * call is in flight. Safe to call multiple times or concurrently with an active call.
      */
     override fun close() {
         activeCancelFlag.get()?.set(true)
-        val ptr = handle.getAndSet(0L)
-        if (ptr != 0L) {
-            native.cancelGeneration(ptr)
-            native.destroySession(ptr)
+        var ptrToCancel = 0L
+        var ptrToDestroy = 0L
+        synchronized(stateLock) {
+            if (closed) return
+            closed = true
+            val ptr = nativeHandle
+            if (ptr == 0L) return
+            if (inFlight == 0) {
+                nativeHandle = 0L
+                ptrToDestroy = ptr
+            } else {
+                // Pin the handle while signaling cancelGeneration so a concurrently finishing call
+                // cannot destroy it until both the active call and cancelGeneration have returned.
+                inFlight += 1
+                ptrToCancel = ptr
+            }
+        }
+        if (ptrToDestroy != 0L) {
+            native.cancelGeneration(ptrToDestroy)
+            native.destroySession(ptrToDestroy)
+        } else if (ptrToCancel != 0L) {
+            try {
+                native.cancelGeneration(ptrToCancel)
+            } finally {
+                releaseInFlight()
+            }
         }
     }
 
@@ -235,6 +305,9 @@ public class AegonSession internal constructor(
         val assembler = Utf8PieceAssembler()
         val previousFlag = activeCancelFlag.getAndSet(runCancel)
         previousFlag?.set(true)
+        if (closed) {
+            runCancel.set(true)
+        }
 
         try {
             val rawCallback = RawTokenCallback { tokenId, pieceBytes ->
