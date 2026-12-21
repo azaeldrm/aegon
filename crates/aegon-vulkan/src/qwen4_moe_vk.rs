@@ -42,12 +42,13 @@ use aegon_cpu::pool::CpuPool;
 use crate::ops::{
     ActMulPush, AttnQ8Push, ConvSiluPush, DeltaNetPush, F32GemvPush, HcOpsBatchPush, HcOpsPush,
     MoeGatherQ8Push, Q2GemmDp4aPush, Q2g32GemmDp4aGluPush, Q2g32GemmDp4aPush, Q2g32GemmGluPush,
-    Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q4GemmDp4aPush, Q4GemmPush,
+    Q2g32GemmPush, Q2g32GemvGluPush, Q2g32GemvPush, Q2kGemvPush, Q3g32GemmGluPush, Q3g32GemmPush,
+    Q4GemmDp4aPush, Q4GemmPush,
     Q4GemvGluPush, Q4GemvPush, QkNormRopeQ8Push, QuantActPush, Qwen4ConvSiluPush,
     RmsNormBatchPush, RmsNormPush, SlabBuilder,
 };
 use crate::vk::{
-    MatKind, MatSlice, MixedLmHeadChunk, Q3g32GemmDp4aPush, Q3g32GemvGluPush, Q3g32GemvPush, VkBuf,
+    MatKind, MatSlice, MixedLmHeadChunk, Q3g32GemmDp4aPush, Q3g32GemvPush, VkBuf,
     VkContext, build_lm_head_chunks_auto, push_matrix_auto,
 };
 
@@ -1552,6 +1553,14 @@ pub struct Qwen4MoeVulkanSession {
     prof_gpu_us: u64,
     prof_miss_us: u64,
     prof_ple_us: u64,
+    vk_prof_totals: std::collections::BTreeMap<&'static str, f64>,
+    vk_prof_pre_toks: u64,
+    vk_prof_dec_toks: u64,
+    vk_prof_pre_groups: [u64; 4],
+    vk_prof_pre_m2_groups: [u64; 4],
+    vk_prof_pre_assigns: [u64; 4],
+    vk_prof_pre_m2_assigns: [u64; 4],
+    vk_prof_dec_assigns: [u64; 4],
     total_routed_assignments: u64,
     total_unique_expert_reads: u64,
     // PLE CPU scratch
@@ -1741,6 +1750,14 @@ impl Qwen4MoeVulkanSession {
             prof_gpu_us: 0,
             prof_miss_us: 0,
             prof_ple_us: 0,
+            vk_prof_totals: std::collections::BTreeMap::new(),
+            vk_prof_pre_toks: 0,
+            vk_prof_dec_toks: 0,
+            vk_prof_pre_groups: [0; 4],
+            vk_prof_pre_m2_groups: [0; 4],
+            vk_prof_pre_assigns: [0; 4],
+            vk_prof_pre_m2_assigns: [0; 4],
+            vk_prof_dec_assigns: [0; 4],
             total_routed_assignments: 0,
             total_unique_expert_reads: 0,
             h_streams_host: vec![0.0f32; hc_hs],
@@ -2306,78 +2323,107 @@ impl Qwen4MoeVulkanSession {
                 0,
             )?;
         }
-        for k in 0..top_k {
-            if (mask & (1u16 << k)) == 0 {
-                continue;
-            }
-            let (slab_idx, byte_off) = exp_locs[k];
-            let eslab = &self.expert_cache.slabs[slab_idx];
-            let base_w = (byte_off / 4) as u32;
-            let k_off = (k as u32) * moe_inter;
-            if en.is_aegon() {
-                let dt = en.dtype_of(selected[k].0);
+        if en.is_aegon() {
+            for &dt in &ExpertDType::ALL {
+                if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
+                    continue;
+                }
                 let lay = &model.expert_layouts[dt.fmt_id() as usize];
-                match dt {
-                    ExpertDType::Q2G64 => {
-                        let push = Q2g32GemvGluPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            g_qs_word_off: base_w,
-                            g_sc_word_off: base_w + lay.gate_sc_words,
-                            u_qs_word_off: base_w + lay.gate_words,
-                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
-                            x_vec4_off: exp_in_off / 4,
-                            y_f32_off: self.off_exp_act + k_off,
-                            mode: 0,
-                        };
-                        vk.cmd_q2g64_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                for k in 0..top_k {
+                    if (mask & (1u16 << k)) == 0 || en.dtype_of(selected[k].0) != dt {
+                        continue;
                     }
-                    ExpertDType::Q2G32 => {
-                        let push = Q2g32GemvGluPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            g_qs_word_off: base_w,
-                            g_sc_word_off: base_w + lay.gate_sc_words,
-                            u_qs_word_off: base_w + lay.gate_words,
-                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
-                            x_vec4_off: exp_in_off / 4,
-                            y_f32_off: self.off_exp_act + k_off,
-                            mode: 0,
-                        };
-                        vk.cmd_q2g32_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
-                    }
-                    ExpertDType::Q3G32 => {
-                        let push = Q3g32GemvGluPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            g_qs_word_off: base_w,
-                            g_hi1_word_off: base_w + lay.gate_hi1_words,
-                            g_sc_word_off: base_w + lay.gate_sc_words,
-                            u_qs_word_off: base_w + lay.gate_words,
-                            u_hi1_word_off: base_w + lay.gate_words + lay.gate_hi1_words,
-                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
-                            x_vec4_off: exp_in_off / 4,
-                            y_f32_off: self.off_exp_act + k_off,
-                            mode: 0,
-                        };
-                        vk.cmd_q3g32_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
-                    }
-                    ExpertDType::Q4G32 => {
-                        let push = Q4GemvGluPush {
-                            rows: moe_inter,
-                            cols: hs,
-                            g_qs_word_off: base_w,
-                            g_sc_word_off: base_w + lay.gate_sc_words,
-                            u_qs_word_off: base_w + lay.gate_words,
-                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
-                            x_vec4_off: exp_in_off / 4,
-                            y_f32_off: self.off_exp_act + k_off,
-                            mode: 0,
-                        };
-                        vk.dispatch_q4_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                    let (slab_idx, byte_off) = exp_locs[k];
+                    let eslab = &self.expert_cache.slabs[slab_idx];
+                    let base_w = (byte_off / 4) as u32;
+                    let k_off = (k as u32) * moe_inter;
+                    match dt {
+                        ExpertDType::Q2G64 => {
+                            vk.dispatch(
+                                &vk.p_q2g64_moe_gemm_glu,
+                                &[eslab, &self.act_buf, &self.act_buf, &self.act_buf],
+                                &Q2g32GemmGluPush {
+                                    rows: moe_inter,
+                                    cols: hs,
+                                    g_qs_word_off: base_w,
+                                    g_sc_word_off: base_w + lay.gate_sc_words,
+                                    u_qs_word_off: base_w + lay.gate_words,
+                                    u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                    x_vec4_off: exp_in_off / 4,
+                                    y_f32_off: self.off_exp_act + k_off,
+                                    batch: 1,
+                                    y_row_stride: moe_inter,
+                                    idx_off: 0xFFFF_FFFF,
+                                },
+                                ((moe_inter + 3) / 4).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q2G32 => {
+                            let push = Q2g32GemvGluPush {
+                                rows: moe_inter,
+                                cols: hs,
+                                g_qs_word_off: base_w,
+                                g_sc_word_off: base_w + lay.gate_sc_words,
+                                u_qs_word_off: base_w + lay.gate_words,
+                                u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                x_vec4_off: exp_in_off / 4,
+                                y_f32_off: self.off_exp_act + k_off,
+                                mode: 0,
+                            };
+                            vk.cmd_q2g32_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
+                        ExpertDType::Q3G32 => {
+                            vk.dispatch(
+                                &vk.p_q3g32_moe_gemm_glu,
+                                &[eslab, &self.act_buf, &self.act_buf, &self.act_buf],
+                                &Q3g32GemmGluPush {
+                                    rows: moe_inter,
+                                    cols: hs,
+                                    g_qs_word_off: base_w,
+                                    g_hi1_word_off: base_w + lay.gate_hi1_words,
+                                    g_sc_word_off: base_w + lay.gate_sc_words,
+                                    u_qs_word_off: base_w + lay.gate_words,
+                                    u_hi1_word_off: base_w + lay.gate_words + lay.gate_hi1_words,
+                                    u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                    x_vec4_off: exp_in_off / 4,
+                                    y_f32_off: self.off_exp_act + k_off,
+                                    batch: 1,
+                                    y_row_stride: moe_inter,
+                                    idx_off: 0xFFFF_FFFF,
+                                },
+                                ((moe_inter + 3) / 4).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q4G32 => {
+                            let push = Q4GemvGluPush {
+                                rows: moe_inter,
+                                cols: hs,
+                                g_qs_word_off: base_w,
+                                g_sc_word_off: base_w + lay.gate_sc_words,
+                                u_qs_word_off: base_w + lay.gate_words,
+                                u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                x_vec4_off: exp_in_off / 4,
+                                y_f32_off: self.off_exp_act + k_off,
+                                mode: 0,
+                            };
+                            vk.dispatch_q4_gemv_glu(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
                     }
                 }
-            } else {
+            }
+        } else {
+            for k in 0..top_k {
+                if (mask & (1u16 << k)) == 0 {
+                    continue;
+                }
+                let (slab_idx, byte_off) = exp_locs[k];
+                let eslab = &self.expert_cache.slabs[slab_idx];
+                let base_w = (byte_off / 4) as u32;
+                let k_off = (k as u32) * moe_inter;
                 vk.dispatch(
                     p_gate,
                     &[eslab, &self.act_buf, &self.act_buf],
@@ -2399,6 +2445,9 @@ impl Qwen4MoeVulkanSession {
             }
         }
         vk.barrier();
+        if vk.is_profiling() {
+            vk.prof_mark(if l < 22 { "dec_w1_lo" } else { "dec_w1_hi" });
+        }
 
         // Wave 2a: SwiGLU needed ONLY for non-.aegon GGUF Q2_K/Q4_K experts (already fused for all .aegon formats!)
         if !en.is_aegon() && mask != 0 {
@@ -2441,6 +2490,9 @@ impl Qwen4MoeVulkanSession {
                 }
             }
             vk.barrier();
+            if vk.is_profiling() {
+                vk.prof_mark("dec_w2b_fwht");
+            }
         }
 
         // Wave 3: Shared Expert down + selected routed experts down concurrently!
@@ -2457,75 +2509,99 @@ impl Qwen4MoeVulkanSession {
                 0,
             )?;
         }
-        for k in 0..top_k {
-            if (mask & (1u16 << k)) == 0 {
-                continue;
-            }
-            let (slab_idx, byte_off) = exp_locs[k];
-            let eslab = &self.expert_cache.slabs[slab_idx];
-            let base_w = (byte_off / 4) as u32;
-            if en.is_aegon() {
-                let dt = en.dtype_of(selected[k].0);
+        if en.is_aegon() {
+            for &dt in &ExpertDType::ALL {
+                if (en.dtype_mask & (1u8 << dt.fmt_id())) == 0 {
+                    continue;
+                }
                 let lay = &model.expert_layouts[dt.fmt_id() as usize];
-                let d_base = base_w + lay.gate_words + lay.up_words;
-                let x_vec4_off = (self.off_exp_act + (k as u32) * moe_inter) / 4;
-                let y_f32_off = self.off_exp_down + (k as u32) * hs;
-                match dt {
-                    ExpertDType::Q2G64 => {
-                        let push = Q2g32GemvPush {
-                            rows: hs,
-                            cols: moe_inter,
-                            qs_word_off: d_base,
-                            sc_word_off: d_base + lay.down_sc_words,
-                            x_vec4_off,
-                            y_f32_off,
-                            alpha: 1.0,
-                            add_to_y: 0,
-                        };
-                        vk.cmd_q2g64_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                for k in 0..top_k {
+                    if (mask & (1u16 << k)) == 0 || en.dtype_of(selected[k].0) != dt {
+                        continue;
                     }
-                    ExpertDType::Q2G32 => {
-                        let push = Q2g32GemvPush {
-                            rows: hs,
-                            cols: moe_inter,
-                            qs_word_off: d_base,
-                            sc_word_off: d_base + lay.down_sc_words,
-                            x_vec4_off,
-                            y_f32_off,
-                            alpha: 1.0,
-                            add_to_y: 0,
-                        };
-                        vk.cmd_q2g32_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
-                    }
-                    ExpertDType::Q3G32 => {
-                        let push = Q3g32GemvPush {
-                            rows: hs,
-                            cols: moe_inter,
-                            qs_word_off: d_base,
-                            hi1_word_off: d_base + lay.down_hi1_words,
-                            sc_word_off: d_base + lay.down_sc_words,
-                            x_vec4_off,
-                            y_f32_off,
-                            alpha: 1.0,
-                            add_to_y: 0,
-                        };
-                        vk.cmd_q3g32_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
-                    }
-                    ExpertDType::Q4G32 => {
-                        let push = Q4GemvPush {
-                            rows: hs,
-                            cols: moe_inter,
-                            qs_word_off: d_base,
-                            sc_word_off: d_base + lay.down_sc_words,
-                            x_vec4_off,
-                            y_f32_off,
-                            alpha: 1.0,
-                            add_to_y: 0,
-                        };
-                        vk.dispatch_q4_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                    let (slab_idx, byte_off) = exp_locs[k];
+                    let eslab = &self.expert_cache.slabs[slab_idx];
+                    let base_w = (byte_off / 4) as u32;
+                    let d_base = base_w + lay.gate_words + lay.up_words;
+                    let x_vec4_off = (self.off_exp_act + (k as u32) * moe_inter) / 4;
+                    let y_f32_off = self.off_exp_down + (k as u32) * hs;
+                    match dt {
+                        ExpertDType::Q2G64 => {
+                            vk.dispatch(
+                                &vk.p_q2g64_moe_gemv,
+                                &[eslab, &self.act_buf, &self.act_buf],
+                                &Q2g32GemvPush {
+                                    rows: hs,
+                                    cols: moe_inter,
+                                    qs_word_off: d_base,
+                                    sc_word_off: d_base + lay.down_sc_words,
+                                    x_vec4_off,
+                                    y_f32_off,
+                                    alpha: 1.0,
+                                    add_to_y: 0,
+                                },
+                                ((hs + 15) / 16).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q2G32 => {
+                            let push = Q2g32GemvPush {
+                                rows: hs,
+                                cols: moe_inter,
+                                qs_word_off: d_base,
+                                sc_word_off: d_base + lay.down_sc_words,
+                                x_vec4_off,
+                                y_f32_off,
+                                alpha: 1.0,
+                                add_to_y: 0,
+                            };
+                            vk.cmd_q2g32_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
+                        ExpertDType::Q3G32 => {
+                            vk.dispatch(
+                                &vk.p_q3g32_moe_gemv,
+                                &[eslab, &self.act_buf, &self.act_buf],
+                                &Q3g32GemvPush {
+                                    rows: hs,
+                                    cols: moe_inter,
+                                    qs_word_off: d_base,
+                                    hi1_word_off: d_base + lay.down_hi1_words,
+                                    sc_word_off: d_base + lay.down_sc_words,
+                                    x_vec4_off,
+                                    y_f32_off,
+                                    alpha: 1.0,
+                                    add_to_y: 0,
+                                },
+                                ((hs + 15) / 16).min(65535),
+                                1,
+                                1,
+                            )?;
+                        }
+                        ExpertDType::Q4G32 => {
+                            let push = Q4GemvPush {
+                                rows: hs,
+                                cols: moe_inter,
+                                qs_word_off: d_base,
+                                sc_word_off: d_base + lay.down_sc_words,
+                                x_vec4_off,
+                                y_f32_off,
+                                alpha: 1.0,
+                                add_to_y: 0,
+                            };
+                            vk.dispatch_q4_gemv(eslab, &self.act_buf, &self.act_buf, &push)?;
+                        }
                     }
                 }
-            } else {
+            }
+        } else {
+            for k in 0..top_k {
+                if (mask & (1u16 << k)) == 0 {
+                    continue;
+                }
+                let (slab_idx, byte_off) = exp_locs[k];
+                let eslab = &self.expert_cache.slabs[slab_idx];
+                let base_w = (byte_off / 4) as u32;
                 vk.dispatch(
                     p_down,
                     &[eslab, &self.act_buf, &self.act_buf],
@@ -2690,11 +2766,19 @@ impl Qwen4MoeVulkanSession {
                     if self.profile { self.prof_ple_us += t_ple.elapsed().as_micros() as u64; }
                 }
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(&self.io_buf, 0, &self.act_buf, self.off_h_streams as usize * 4, hc_hs * 4);
                 vk.barrier_transfer();
                 self.record_layer_trunk(l, pos)?;
+                if do_vk_prof { vk.prof_mark("dec_trunk_solo"); }
                 vk.submit_and_wait()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             }
 
@@ -2767,6 +2851,11 @@ impl Qwen4MoeVulkanSession {
 
             // Phase 1 (< 2 us): partition hits / prefetch-pending / misses via ExpertCache::plan_single
             let en = &model.expert_names[l];
+            if vk.is_profiling() && en.is_aegon() {
+                for &(eid, _) in top_slice {
+                    self.vk_prof_dec_assigns[en.dtype_of(eid).fmt_id() as usize] += 1;
+                }
+            }
             self.total_routed_assignments += top_k as u64;
             self.total_unique_expert_reads += top_k as u64;
             let (hit_mask, miss_jobs, n_misses) = self.expert_cache.plan_resolve(
@@ -2785,10 +2874,14 @@ impl Qwen4MoeVulkanSession {
                 // ASYNC OVERLAP: launch GPU Batch A (Shared Expert + all HIT experts) WHILE CPU
                 // reads missed experts + waits on any in-flight PrefetchPending slots in parallel!
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
                 vk.barrier_transfer();
+                if do_vk_prof { vk.prof_mark("dec_upload"); }
                 self.record_experts_subset(l, true, hit_mask, top_slice, &exp_locs[..top_k])?;
+                if do_vk_prof { vk.prof_mark(if l < 22 { "dec_w3_lo" } else { "dec_w3_hi" }); }
                 vk.submit_async()?;
 
                 let t_miss = std::time::Instant::now();
@@ -2807,9 +2900,15 @@ impl Qwen4MoeVulkanSession {
                 if self.profile { self.prof_miss_us += t_miss.elapsed().as_micros() as u64; }
 
                 vk.wait_fence()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
 
                 // GPU Batch B: upload staging (dGPU only) + run remaining experts + reduce + inject + next trunk!
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 if !stg_copies.is_empty() || !pf_stg_copies.is_empty() {
                     for c in &stg_copies {
                         vk.cmd_copy(&self.expert_cache.staging, c.src_off, &self.expert_cache.slabs[c.dst_slab], c.dst_off, c.len);
@@ -2818,9 +2917,11 @@ impl Qwen4MoeVulkanSession {
                         vk.cmd_copy(&self.expert_cache.prefetch_staging, c.src_off, &self.expert_cache.slabs[c.dst_slab], c.dst_off, c.len);
                     }
                     vk.barrier_transfer();
+                    if do_vk_prof { vk.prof_mark("dec_upload"); }
                 }
                 self.record_experts_subset(l, false, miss_mask, top_slice, &exp_locs[..top_k])?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark(if l < 22 { "dec_w3_lo" } else { "dec_w3_hi" }); }
 
                 // Wave 4: ONE fused shared-expert scale + top_k MoE reduction + 4-stream HC injection!
                 vk.dispatch(
@@ -2833,6 +2934,7 @@ impl Qwen4MoeVulkanSession {
                     (hs as u32 + 63) / 64, 1, 1,
                 )?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark("dec_reduce"); }
 
                 let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
                 if can_fuse_next {
@@ -2858,11 +2960,17 @@ impl Qwen4MoeVulkanSession {
                     }
                     trunk_already_run = false;
                 }
+                if do_vk_prof { vk.prof_mark(if can_fuse_next { "dec_trunk_fused" } else { "dec_lm_or_copy" }); }
                 vk.submit_async()?;
                 // Overlap L+1 router prediction & async UFS prefetch submission with GPU Batch B + L+1 trunk!
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 self.expert_cache.release_pf_staging();
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             } else {
@@ -2885,7 +2993,9 @@ impl Qwen4MoeVulkanSession {
                 }
 
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
                 if !stg_copies.is_empty() || !pf_stg_copies.is_empty() {
                     for c in &stg_copies {
@@ -2896,9 +3006,11 @@ impl Qwen4MoeVulkanSession {
                     }
                 }
                 vk.barrier_transfer();
+                if do_vk_prof { vk.prof_mark("dec_upload"); }
 
                 self.record_experts_subset(l, true, all_mask, top_slice, &exp_locs[..top_k])?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark(if l < 22 { "dec_w3_lo" } else { "dec_w3_hi" }); }
 
                 vk.dispatch(
                     &vk.p_hc_ops,
@@ -2910,6 +3022,7 @@ impl Qwen4MoeVulkanSession {
                     (hs as u32 + 63) / 64, 1, 1,
                 )?;
                 vk.barrier();
+                if do_vk_prof { vk.prof_mark("dec_reduce"); }
 
                 let can_fuse_next = (l + 1 < cfg.num_hidden_layers) && model.ple_weights[l + 1].is_none();
                 if can_fuse_next {
@@ -2935,16 +3048,25 @@ impl Qwen4MoeVulkanSession {
                     }
                     trunk_already_run = false;
                 }
+                if do_vk_prof { vk.prof_mark(if can_fuse_next { "dec_trunk_fused" } else { "dec_lm_or_copy" }); }
                 vk.submit_async()?;
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 self.expert_cache.release_pf_staging();
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             }
         }
 
         self.pos += 1;
+        if vk.is_profiling() {
+            self.vk_prof_dec_toks += 1;
+        }
         if self.profile {
             self.prof_tokens += 1;
         }
@@ -4000,6 +4122,11 @@ impl Qwen4MoeVulkanSession {
                 layer.shexp_up.rows,
             )?;
             vk.barrier();
+            if vk.is_profiling() {
+                vk.prof_mark("pre_w0_rot_sh");
+            }
+        } else if do_quant_and_gather && vk.is_profiling() {
+            vk.prof_mark("pre_w0_rot_sh");
         }
 
         // Compute contiguous assignment span [wave_a_start .. wave_a_end) and wave dtype flags
@@ -4100,25 +4227,26 @@ impl Qwen4MoeVulkanSession {
                                     },
                                 )?;
                             } else {
-                                for a in g.a_start..g.a_start + g.m {
-                                    let tok = assign_tok[a as usize];
-                                    vk.cmd_q2g64_gemv_glu(
-                                        eslab,
-                                        &ws.act_buf,
-                                        &ws.act_buf,
-                                        &Q2g32GemvGluPush {
-                                            rows: moe_inter,
-                                            cols: hs,
-                                            g_qs_word_off: base_w,
-                                            g_sc_word_off: base_w + lay.gate_sc_words,
-                                            u_qs_word_off: base_w + lay.gate_words,
-                                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
-                                            x_vec4_off: (exp_in_off + tok * hs) / 4,
-                                            y_f32_off: ws.off_exp_act + a * moe_inter,
-                                            mode: 0,
-                                        },
-                                    )?;
-                                }
+                                vk.dispatch(
+                                    &vk.p_q2g64_moe_gemm_glu,
+                                    &[eslab, &ws.act_buf, &ws.act_buf, &ws.meta_buf],
+                                    &Q2g32GemmGluPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        g_qs_word_off: base_w,
+                                        g_sc_word_off: base_w + lay.gate_sc_words,
+                                        u_qs_word_off: base_w + lay.gate_words,
+                                        u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        x_vec4_off: exp_in_off / 4,
+                                        y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                        idx_off: ws.meta_assign_tok_u32 + g.a_start,
+                                    },
+                                    ((moe_inter + 3) / 4).min(65535),
+                                    g.m,
+                                    1,
+                                )?;
                             }
                         }
                         ExpertDType::Q2G32 => {
@@ -4230,27 +4358,28 @@ impl Qwen4MoeVulkanSession {
                                     },
                                 )?;
                             } else {
-                                for a in g.a_start..g.a_start + g.m {
-                                    let tok = assign_tok[a as usize];
-                                    vk.cmd_q3g32_gemv_glu(
-                                        eslab,
-                                        &ws.act_buf,
-                                        &ws.act_buf,
-                                        &Q3g32GemvGluPush {
-                                            rows: moe_inter,
-                                            cols: hs,
-                                            g_qs_word_off: base_w,
-                                            g_hi1_word_off: base_w + lay.gate_hi1_words,
-                                            g_sc_word_off: base_w + lay.gate_sc_words,
-                                            u_qs_word_off: base_w + lay.gate_words,
-                                            u_hi1_word_off: base_w + lay.gate_words + lay.gate_hi1_words,
-                                            u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
-                                            x_vec4_off: (exp_in_off + tok * hs) / 4,
-                                            y_f32_off: ws.off_exp_act + a * moe_inter,
-                                            mode: 0,
-                                        },
-                                    )?;
-                                }
+                                vk.dispatch(
+                                    &vk.p_q3g32_moe_gemm_glu,
+                                    &[eslab, &ws.act_buf, &ws.act_buf, &ws.meta_buf],
+                                    &Q3g32GemmGluPush {
+                                        rows: moe_inter,
+                                        cols: hs,
+                                        g_qs_word_off: base_w,
+                                        g_hi1_word_off: base_w + lay.gate_hi1_words,
+                                        g_sc_word_off: base_w + lay.gate_sc_words,
+                                        u_qs_word_off: base_w + lay.gate_words,
+                                        u_hi1_word_off: base_w + lay.gate_words + lay.gate_hi1_words,
+                                        u_sc_word_off: base_w + lay.gate_words + lay.gate_sc_words,
+                                        x_vec4_off: exp_in_off / 4,
+                                        y_f32_off: ws.off_exp_act + g.a_start * moe_inter,
+                                        batch: g.m,
+                                        y_row_stride: moe_inter,
+                                        idx_off: ws.meta_assign_tok_u32 + g.a_start,
+                                    },
+                                    ((moe_inter + 3) / 4).min(65535),
+                                    g.m,
+                                    1,
+                                )?;
                             }
                         }
                         ExpertDType::Q4G32 => {
@@ -4353,6 +4482,9 @@ impl Qwen4MoeVulkanSession {
         }
         if run_shared || !groups.is_empty() {
             vk.barrier();
+            if vk.is_profiling() {
+                vk.prof_mark(if l < 22 { "pre_w1_lo" } else { "pre_w1_hi" });
+            }
         }
 
         // Wave 1.5: Prepare Shared Expert down input + Routed Expert act (SwiGLU / FWHT / Q8 quant)
@@ -4473,6 +4605,9 @@ impl Qwen4MoeVulkanSession {
         if need_mid_barrier {
             vk.barrier();
         }
+        if vk.is_profiling() {
+            vk.prof_mark("pre_w15_fwht");
+        }
 
         // Wave 2: Shared Expert Down + Routed Expert Down
         if run_shared {
@@ -4525,24 +4660,43 @@ impl Qwen4MoeVulkanSession {
                                         y_row_stride: hs,
                                     },
                                 )?;
+                            } else if g.m >= 2 {
+                                vk.dispatch(
+                                    &vk.p_q2g64_moe_gemm,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q2g32GemmPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    (g.m + 3) / 4,
+                                    1,
+                                )?;
                             } else {
-                                for a in g.a_start..g.a_start + g.m {
-                                    vk.cmd_q2g64_gemv(
-                                        eslab,
-                                        &ws.act_buf,
-                                        &ws.act_buf,
-                                        &Q2g32GemvPush {
-                                            rows: hs,
-                                            cols: moe_inter,
-                                            qs_word_off: d_base,
-                                            sc_word_off: d_base + lay.down_sc_words,
-                                            x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
-                                            y_f32_off: ws.off_exp_down + a * hs,
-                                            alpha: 1.0,
-                                            add_to_y: 0,
-                                        },
-                                    )?;
-                                }
+                                let a = g.a_start;
+                                vk.dispatch(
+                                    &vk.p_q2g64_moe_gemv,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q2g32GemvPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + a * hs,
+                                        alpha: 1.0,
+                                        add_to_y: 0,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    1,
+                                    1,
+                                )?;
                             }
                         }
                         ExpertDType::Q2G32 => {
@@ -4628,25 +4782,45 @@ impl Qwen4MoeVulkanSession {
                                         y_row_stride: hs,
                                     },
                                 )?;
+                            } else if g.m >= 2 {
+                                vk.dispatch(
+                                    &vk.p_q3g32_moe_gemm,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q3g32GemmPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        hi1_word_off: d_base + lay.down_hi1_words,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + g.a_start * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + g.a_start * hs,
+                                        batch: g.m,
+                                        y_row_stride: hs,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    (g.m + 3) / 4,
+                                    1,
+                                )?;
                             } else {
-                                for a in g.a_start..g.a_start + g.m {
-                                    vk.cmd_q3g32_gemv(
-                                        eslab,
-                                        &ws.act_buf,
-                                        &ws.act_buf,
-                                        &Q3g32GemvPush {
-                                            rows: hs,
-                                            cols: moe_inter,
-                                            qs_word_off: d_base,
-                                            hi1_word_off: d_base + lay.down_hi1_words,
-                                            sc_word_off: d_base + lay.down_sc_words,
-                                            x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
-                                            y_f32_off: ws.off_exp_down + a * hs,
-                                            alpha: 1.0,
-                                            add_to_y: 0,
-                                        },
-                                    )?;
-                                }
+                                let a = g.a_start;
+                                vk.dispatch(
+                                    &vk.p_q3g32_moe_gemv,
+                                    &[eslab, &ws.act_buf, &ws.act_buf],
+                                    &Q3g32GemvPush {
+                                        rows: hs,
+                                        cols: moe_inter,
+                                        qs_word_off: d_base,
+                                        hi1_word_off: d_base + lay.down_hi1_words,
+                                        sc_word_off: d_base + lay.down_sc_words,
+                                        x_vec4_off: (ws.off_exp_act + a * moe_inter) / 4,
+                                        y_f32_off: ws.off_exp_down + a * hs,
+                                        alpha: 1.0,
+                                        add_to_y: 0,
+                                    },
+                                    ((hs + 15) / 16).min(65535),
+                                    1,
+                                    1,
+                                )?;
                             }
                         }
                         ExpertDType::Q4G32 => {
@@ -4933,12 +5107,14 @@ impl Qwen4MoeVulkanSession {
                     }
                 }
                 let t_gpu = std::time::Instant::now();
+                let do_vk_prof = vk.is_profiling();
                 let snap_slice = if snapshot_deltanet && !self.verify_snap_bufs.is_empty() {
                     Some(self.verify_snap_bufs.as_slice())
                 } else {
                     None
                 };
                 vk.begin_batch()?;
+                if do_vk_prof { vk.prof_begin(); }
                 vk.cmd_copy(
                     &ws.io_buf,
                     ws.io_h_streams_f32 as usize * 4,
@@ -4948,7 +5124,13 @@ impl Qwen4MoeVulkanSession {
                 );
                 vk.barrier_transfer();
                 self.record_layer_trunk_batch(ws, l, pos0, b_u, snap_slice)?;
+                if do_vk_prof { vk.prof_mark("pre_trunk_solo"); }
                 vk.submit_and_wait()?;
+                if do_vk_prof {
+                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                    }
+                }
                 if self.profile {
                     self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64;
                 }
@@ -5035,8 +5217,19 @@ impl Qwen4MoeVulkanSession {
 
             self.total_routed_assignments += n_assigns as u64;
             self.total_unique_expert_reads += unique_eids.len() as u64;
-
             let en = &model.expert_names[l];
+            if vk.is_profiling() && en.is_aegon() {
+                for &eid in &unique_eids {
+                    let m = buckets[eid].len() as u64;
+                    let idx = en.dtype_of(eid).fmt_id() as usize;
+                    self.vk_prof_pre_groups[idx] += 1;
+                    self.vk_prof_pre_assigns[idx] += m;
+                    if m >= 2 {
+                        self.vk_prof_pre_m2_groups[idx] += 1;
+                        self.vk_prof_pre_m2_assigns[idx] += m;
+                    }
+                }
+            }
             let max_wave = self.expert_cache.max_resolve_wave();
             let miss_chunk_cap = self.expert_cache.miss_chunk_cap;
             let n_waves = (unique_eids.len() + max_wave - 1) / max_wave;
@@ -5247,7 +5440,9 @@ impl Qwen4MoeVulkanSession {
                     if miss_ranges.is_empty() && n_pending == 0 {
                         // 100% cache hit wave: ONE GPU submission!
                         let t_gpu = std::time::Instant::now();
+                        let do_vk_prof = vk.is_profiling();
                         vk.begin_batch()?;
+                        if do_vk_prof { vk.prof_begin(); }
                         vk.cmd_copy(
                             &ws.io_buf,
                             ws.io_meta_u32 as usize * 4,
@@ -5256,6 +5451,7 @@ impl Qwen4MoeVulkanSession {
                             ws.meta_total_bytes,
                         );
                         vk.barrier_transfer();
+                        if do_vk_prof { vk.prof_mark("pre_upload"); }
                         self.record_moe_groups_wave(
                             ws,
                             l,
@@ -5266,6 +5462,9 @@ impl Qwen4MoeVulkanSession {
                             &hit_groups,
                             &assign_tok,
                         )?;
+                        if do_vk_prof {
+                            vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
+                        }
                         if is_last_wave {
                             vk.barrier();
                             let snap_slice = if snapshot_deltanet && !self.verify_snap_bufs.is_empty() {
@@ -5281,6 +5480,7 @@ impl Qwen4MoeVulkanSession {
                                 logits_mode,
                                 snap_slice,
                             )?;
+                            if do_vk_prof { vk.prof_mark("pre_epilogue"); }
                         }
                         vk.submit_async()?;
                         if is_last_wave {
@@ -5288,6 +5488,11 @@ impl Qwen4MoeVulkanSession {
                             self.submit_next_layer_lookahead(&model, l);
                         }
                         vk.wait_fence()?;
+                        if do_vk_prof {
+                            if let Some((_, phases)) = vk.prof_collect_ms() {
+                                for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                            }
+                        }
                         self.expert_cache.release_pf_staging();
                         if self.profile {
                             self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64;
@@ -5297,6 +5502,7 @@ impl Qwen4MoeVulkanSession {
                         // Submit A (async): copy meta + quant/gather + Shared Expert (if wave 0) + ALL HIT experts
                         // WHILE CPU completes any PrefetchPending slots AND reads miss_chunk[0] into bank 0!
                         let t_gpu = std::time::Instant::now();
+                        let do_vk_prof = vk.is_profiling();
                         miss_jobs_cur.clear();
                         stg_copies_cur.clear();
                         if !miss_ranges.is_empty() {
@@ -5313,6 +5519,7 @@ impl Qwen4MoeVulkanSession {
                         }
 
                         vk.begin_batch()?;
+                        if do_vk_prof { vk.prof_begin(); }
                         vk.cmd_copy(
                             &ws.io_buf,
                             ws.io_meta_u32 as usize * 4,
@@ -5321,6 +5528,7 @@ impl Qwen4MoeVulkanSession {
                             ws.meta_total_bytes,
                         );
                         vk.barrier_transfer();
+                        if do_vk_prof { vk.prof_mark("pre_upload"); }
                         self.record_moe_groups_wave(
                             ws,
                             l,
@@ -5331,6 +5539,9 @@ impl Qwen4MoeVulkanSession {
                             &hit_groups,
                             &assign_tok,
                         )?;
+                        if do_vk_prof {
+                            vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
+                        }
                         vk.submit_async()?;
 
                         let t_miss = std::time::Instant::now();
@@ -5350,6 +5561,11 @@ impl Qwen4MoeVulkanSession {
                             self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                         }
                         vk.wait_fence()?;
+                        if do_vk_prof {
+                            if let Some((_, phases)) = vk.prof_collect_ms() {
+                                for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                            }
+                        }
 
                         let n_post_chunks = miss_ranges.len().max(1);
                         for ci in 0..n_post_chunks {
@@ -5378,6 +5594,7 @@ impl Qwen4MoeVulkanSession {
                             }
 
                             vk.begin_batch()?;
+                            if do_vk_prof { vk.prof_begin(); }
                             let has_pf = ci == 0 && !pf_stg_copies.is_empty();
                             if !stg_copies_cur.is_empty() || has_pf {
                                 for c in &stg_copies_cur {
@@ -5401,6 +5618,7 @@ impl Qwen4MoeVulkanSession {
                                     }
                                 }
                                 vk.barrier_transfer();
+                                if do_vk_prof { vk.prof_mark("pre_upload"); }
                             }
                             self.record_moe_groups_wave(
                                 ws,
@@ -5412,6 +5630,9 @@ impl Qwen4MoeVulkanSession {
                                 post_slice,
                                 &assign_tok,
                             )?;
+                            if do_vk_prof {
+                                vk.prof_mark(if l < 22 { "pre_w2_lo" } else { "pre_w2_hi" });
+                            }
                             if is_final_sub {
                                 vk.barrier();
                                 let snap_slice = if snapshot_deltanet && !self.verify_snap_bufs.is_empty() {
@@ -5427,6 +5648,7 @@ impl Qwen4MoeVulkanSession {
                                     logits_mode,
                                     snap_slice,
                                 )?;
+                                if do_vk_prof { vk.prof_mark("pre_epilogue"); }
                             }
 
                             if !is_last_chunk {
@@ -5437,6 +5659,11 @@ impl Qwen4MoeVulkanSession {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                                 }
                                 vk.wait_fence()?;
+                                if do_vk_prof {
+                                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                                    }
+                                }
                                 if ci == 0 {
                                     self.expert_cache.release_pf_staging();
                                 }
@@ -5449,6 +5676,11 @@ impl Qwen4MoeVulkanSession {
                                     self.submit_next_layer_lookahead(&model, l);
                                 }
                                 vk.wait_fence()?;
+                                if do_vk_prof {
+                                    if let Some((_, phases)) = vk.prof_collect_ms() {
+                                        for (k, v) in phases { *self.vk_prof_totals.entry(k).or_insert(0.0) += v; }
+                                    }
+                                }
                                 self.expert_cache.release_pf_staging();
                             }
                         }
@@ -5590,6 +5822,9 @@ impl Qwen4MoeVulkanSession {
         }
 
         self.pos += b;
+        if vk.is_profiling() {
+            self.vk_prof_pre_toks += b as u64;
+        }
         if self.profile {
             self.prof_tokens += b as u64;
         }
@@ -6458,6 +6693,24 @@ impl Drop for Qwen4MoeVulkanSession {
                 st.prefetch_hits,
                 st.prefetch_wasted,
                 100.0 * st.prefetch_hit_rate(),
+            );
+        }
+        if !self.vk_prof_totals.is_empty() {
+            eprint!(
+                "[Qwen4-VK GPU-TS] pre_toks={} dec_toks={} |",
+                self.vk_prof_pre_toks, self.vk_prof_dec_toks
+            );
+            for (k, v) in &self.vk_prof_totals {
+                eprint!(" {k}={v:.1}ms");
+            }
+            eprintln!();
+            eprintln!(
+                "[Qwen4-VK Dtype] pre_grp={:?} pre_m2_grp={:?} pre_asgn={:?} pre_m2_asgn={:?} dec_asgn={:?}",
+                self.vk_prof_pre_groups,
+                self.vk_prof_pre_m2_groups,
+                self.vk_prof_pre_assigns,
+                self.vk_prof_pre_m2_assigns,
+                self.vk_prof_dec_assigns
             );
         }
         let vk = &self.model.vk;

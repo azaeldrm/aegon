@@ -1,0 +1,139 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// High-occupancy Q2_G64 (2.250 bpw SoA) MoE GEMV:
+// - 16 rows per 64-thread WG (4 strips x 4 rows x 16 lanes/row):
+//   100% lane utilization on cols=512 (MoE down, n_half=16, 1 pass!) and cols=2048..12288!
+// - Zero barriers on NVIDIA/Adreno/Mali (gl_SubgroupSize >= 16) via width-16 subgroupShuffleXor
+// - 4x activation x reuse across 4 rows per strip
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec2 slab2[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf  { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) buffer YBuf           { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off; // byte_off / 4 (8B aligned)
+    uint sc_word_off; // byte_off / 4 (f16 pairs)
+    uint x_vec4_off;  // float_off / 4
+    uint y_f32_off;   // float_off
+    float alpha;
+    uint add_to_y;    // 0 = store; >0 = fused gelu_tanh(val) * y_out[add_to_y + r]
+} pc;
+
+shared float s_fb[4][64];
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1u);
+    uvec2 pair = slab2[widx >> 1u];
+    uint word = ((widx & 1u) == 0u) ? pair.x : pair.y;
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float dot_q2_half_scaled(uvec2 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3,
+                         vec4 x4, vec4 x5, vec4 x6, vec4 x7, float x_sum15_255) {
+    uint u = w.x;
+    float d = dot(unpackUnorm4x8(u & 0x03030303u), x0);
+    d +=      dot(unpackUnorm4x8((u >> 2u) & 0x03030303u), x2);
+    d +=      dot(unpackUnorm4x8((u >> 4u) & 0x03030303u), x4);
+    d +=      dot(unpackUnorm4x8((u >> 6u) & 0x03030303u), x6);
+
+    u = w.y;
+    d +=      dot(unpackUnorm4x8(u & 0x03030303u), x1);
+    d +=      dot(unpackUnorm4x8((u >> 2u) & 0x03030303u), x3);
+    d +=      dot(unpackUnorm4x8((u >> 4u) & 0x03030303u), x5);
+    d +=      dot(unpackUnorm4x8((u >> 6u) & 0x03030303u), x7);
+    return d - x_sum15_255;
+}
+
+float finish_val(float acc, uint r) {
+    float v = acc * (255.0 * pc.alpha);
+    if (pc.add_to_y != 0u) {
+        float inner = 0.79788456 * (v + 0.044715 * v * v * v);
+        float th = tanh(clamp(inner, -10.0, 10.0));
+        v = (0.5 * v * (1.0 + th)) * y_out[pc.add_to_y + r];
+    }
+    return v;
+}
+
+void main() {
+    uint idx = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint row_local = idx >> 4u; // 0..3
+    uint lane = idx & 15u;      // 0..15
+
+    uint n_groups64 = pc.cols >> 6u; // cols / 64
+    uint n_half = pc.cols >> 5u;     // cols / 32
+    uint q_u2_off = pc.qs_word_off >> 1u;
+
+    for (uint wg_r = gl_WorkGroupID.x * 16u; wg_r < pc.rows; wg_r += gl_NumWorkGroups.x * 16u) {
+        uint r_base = wg_r + row_local;
+        uint r0 = min(r_base + 0u,  pc.rows - 1u);
+        uint r1 = min(r_base + 4u,  pc.rows - 1u);
+        uint r2 = min(r_base + 8u,  pc.rows - 1u);
+        uint r3 = min(r_base + 12u, pc.rows - 1u);
+
+        uint q0 = r0 * n_half;
+        uint q1 = r1 * n_half;
+        uint q2 = r2 * n_half;
+        uint q3 = r3 * n_half;
+
+        uint s0 = r0 * n_groups64;
+        uint s1 = r1 * n_groups64;
+        uint s2 = r2 * n_groups64;
+        uint s3 = r3 * n_groups64;
+
+        float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+        for (uint hg = lane; hg < n_half; hg += 16u) {
+            uint g64 = hg >> 1u;
+            uint hi = hg & 1u;
+            uint xb = pc.x_vec4_off + (g64 << 4u) + (hi << 1u);
+            vec4 x0 = x_vec[xb + 0u];
+            vec4 x1 = x_vec[xb + 1u];
+            vec4 x2 = x_vec[xb + 4u];
+            vec4 x3 = x_vec[xb + 5u];
+            vec4 x4 = x_vec[xb + 8u];
+            vec4 x5 = x_vec[xb + 9u];
+            vec4 x6 = x_vec[xb + 12u];
+            vec4 x7 = x_vec[xb + 13u];
+            float xs = dot((x0 + x1) + (x2 + x3) + (x4 + x5) + (x6 + x7), vec4(1.5 / 255.0));
+
+            a0 = fma(dot_q2_half_scaled(slab2[q_u2_off + q0 + hg], x0, x1, x2, x3, x4, x5, x6, x7, xs), read_scale(s0 + g64), a0);
+            a1 = fma(dot_q2_half_scaled(slab2[q_u2_off + q1 + hg], x0, x1, x2, x3, x4, x5, x6, x7, xs), read_scale(s1 + g64), a1);
+            a2 = fma(dot_q2_half_scaled(slab2[q_u2_off + q2 + hg], x0, x1, x2, x3, x4, x5, x6, x7, xs), read_scale(s2 + g64), a2);
+            a3 = fma(dot_q2_half_scaled(slab2[q_u2_off + q3 + hg], x0, x1, x2, x3, x4, x5, x6, x7, xs), read_scale(s3 + g64), a3);
+        }
+
+        if (gl_SubgroupSize >= 16u) {
+            a0 += subgroupShuffleXor(a0, 1u); a1 += subgroupShuffleXor(a1, 1u);
+            a2 += subgroupShuffleXor(a2, 1u); a3 += subgroupShuffleXor(a3, 1u);
+            a0 += subgroupShuffleXor(a0, 2u); a1 += subgroupShuffleXor(a1, 2u);
+            a2 += subgroupShuffleXor(a2, 2u); a3 += subgroupShuffleXor(a3, 2u);
+            a0 += subgroupShuffleXor(a0, 4u); a1 += subgroupShuffleXor(a1, 4u);
+            a2 += subgroupShuffleXor(a2, 4u); a3 += subgroupShuffleXor(a3, 4u);
+            a0 += subgroupShuffleXor(a0, 8u); a1 += subgroupShuffleXor(a1, 8u);
+            a2 += subgroupShuffleXor(a2, 8u); a3 += subgroupShuffleXor(a3, 8u);
+        } else {
+            s_fb[0][idx] = a0; s_fb[1][idx] = a1; s_fb[2][idx] = a2; s_fb[3][idx] = a3;
+            barrier();
+            if (lane == 0u) {
+                uint base = row_local << 4u;
+                a0 = 0.0; a1 = 0.0; a2 = 0.0; a3 = 0.0;
+                for (uint i = 0u; i < 16u; i++) {
+                    a0 += s_fb[0][base + i]; a1 += s_fb[1][base + i];
+                    a2 += s_fb[2][base + i]; a3 += s_fb[3][base + i];
+                }
+            }
+            barrier();
+        }
+
+        if (lane == 0u) {
+            if (r_base + 0u  < pc.rows) y_out[pc.y_f32_off + r_base + 0u]  = finish_val(a0, r_base + 0u);
+            if (r_base + 4u  < pc.rows) y_out[pc.y_f32_off + r_base + 4u]  = finish_val(a1, r_base + 4u);
+            if (r_base + 8u  < pc.rows) y_out[pc.y_f32_off + r_base + 8u]  = finish_val(a2, r_base + 8u);
+            if (r_base + 12u < pc.rows) y_out[pc.y_f32_off + r_base + 12u] = finish_val(a3, r_base + 12u);
+        }
+    }
+}
