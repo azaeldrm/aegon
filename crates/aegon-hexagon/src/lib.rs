@@ -119,7 +119,7 @@ pub(crate) fn hvx_stripe_enabled(vtcm_bytes: u64) -> bool {
 /// word-striped HVX layout in its rpcmem copy.
 #[inline]
 pub(crate) fn should_stripe_mat(dtype: u32, rows: usize, cols: usize) -> bool {
-    if rows < 1536 {
+    if rows < 1536 || cols % 512 != 0 {
         return false;
     }
     match dtype {
@@ -292,10 +292,11 @@ pub(crate) fn validate_had_log2(name: &str, had_log2: u32, cols: usize) -> Resul
     match had_log2 {
         0 => Ok(0),
         6 | 7 => {
-            let block = 1usize << had_log2;
-            if cols < block || cols % block != 0 {
+            // Fused DSP FWHT/multi-format norm-quant kernels operate in 16-group (512-element)
+            // blocks without an 8-group tail, so cols must be a non-zero multiple of 512.
+            if cols < 512 || cols % 512 != 0 {
                 return Err(format!(
-                    "Hexagon FWHT requires cols % {block} == 0 for tensor '{name}' (got cols={cols}, hadamard_log2={had_log2})"
+                    "Hexagon FWHT requires cols >= 512 and cols % 512 == 0 for tensor '{name}' (got cols={cols}, hadamard_log2={had_log2})"
                 ));
             }
             Ok(had_log2)
@@ -1429,6 +1430,12 @@ mod tests {
         assert_eq!(validate_had_log2("ok7", 7, 2560).unwrap(), 7);
         assert!(validate_had_log2("bad_val", 5, 2560).is_err());
         assert!(validate_had_log2("bad_cols", 7, 64).is_err());
+        // cols % 512 == 256 would truncate the final 256 elements in DSP 16-group FWHT loops
+        assert!(validate_had_log2("bad_cols_256", 6, 256).is_err());
+        assert!(validate_had_log2("bad_cols_768", 7, 768).is_err());
+        assert!(validate_had_log2("bad_cols_1792", 6, 1792).is_err());
+        assert!(!should_stripe_mat(MAT_DTYPE_Q4_G32, 2048, 768));
+        assert!(!should_stripe_mat(MAT_DTYPE_Q3_G32, 2048, 1792));
         assert_eq!(merge_group_had("g", "a", 6, "b", 6).unwrap(), 6);
         assert!(merge_group_had("g", "a", 6, "b", 7).is_err());
     }

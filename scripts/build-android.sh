@@ -21,12 +21,20 @@ echo "=== Building Hexagon v75 DSP skeleton (upstream LLVM) ==="
   "${ROOT_DIR}/dsp/aegon_dsp/aegon_dsp_skel.c" \
   -o "${OUT_DIR}/libaegon_dsp_skel.so"
 
-echo "=== Cross-compiling Rust libaegon.so & tools (aarch64-linux-android) ==="
+echo "=== Cross-compiling Rust tools (aarch64-linux-android) ==="
 "${HOME}/.cargo/bin/cargo" build --locked \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   --target aarch64-linux-android \
-  --release -p aegon-core -p aegon-abi -p aegon-hexagon \
+  --release --bins -p aegon-core -p aegon-abi -p aegon-hexagon \
   --target-dir "${TARGET_DIR}"
+
+echo "=== Cross-compiling Rust libaegon.so with DT_SONAME (aarch64-linux-android) ==="
+"${HOME}/.cargo/bin/cargo" rustc --locked \
+  --manifest-path "${ROOT_DIR}/Cargo.toml" \
+  --target aarch64-linux-android \
+  --release -p aegon-abi --lib \
+  --target-dir "${TARGET_DIR}" \
+  -- -C link-arg=-Wl,-soname,libaegon.so
 
 cp "${TARGET_DIR}/aarch64-linux-android/release/libaegon.so" "${OUT_DIR}/"
 cp "${TARGET_DIR}/aarch64-linux-android/release/aegon-cli" "${OUT_DIR}/"

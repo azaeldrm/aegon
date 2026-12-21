@@ -2650,6 +2650,9 @@ pub fn allocate_mixed_experts(
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         });
         for &(idx, smax) in by_smax.iter().take(config.pin_super) {
+            if used_bytes + delta_bytes > budget_bytes {
+                break;
+            }
             assign[idx] = ExpertDType::Q3G32;
             is_pinned[idx] = true;
             used_bytes += delta_bytes;
@@ -3429,5 +3432,51 @@ mod tests {
             },
         )
         .is_err());
+
+        // 4. Tight budget near all-Q2_G64 floor: pin_super must never exceed budget_bytes.
+        // For hs=2048, inter=512: each Q2->Q3 upgrade adds 0.50/20 = 0.025x of all-Q2G32 budget.
+        // At budget=0.93x (floor 0.90x), only 1 expert upgrade fits even if pin_super=5.
+        let plan_tight = allocate_mixed_experts(
+            &sens,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 0.93,
+                alpha: 0.5,
+                layer_normalized: false,
+                pin_super: 5,
+            },
+        )
+        .unwrap();
+        assert!(
+            plan_tight.total_expert_bytes <= plan_tight.budget_bytes,
+            "pinned super experts exceeded budget: {} > {}",
+            plan_tight.total_expert_bytes,
+            plan_tight.budget_bytes
+        );
+        assert_eq!(plan_tight.total_q3, 1);
+        assert_eq!(plan_tight.pinned_super.len(), 1);
+        assert_eq!(plan_tight.dtypes[0][0], ExpertDType::Q3G32);
+
+        // At exact all-Q2_G64 floor (0.90x), 0 upgrades fit so pin_super pins 0 experts.
+        let plan_floor = allocate_mixed_experts(
+            &sens,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 0.90,
+                alpha: 0.5,
+                layer_normalized: false,
+                pin_super: 5,
+            },
+        )
+        .unwrap();
+        assert!(plan_floor.total_expert_bytes <= plan_floor.budget_bytes);
+        assert_eq!(plan_floor.total_q3, 0);
+        assert_eq!(plan_floor.pinned_super.len(), 0);
     }
 }

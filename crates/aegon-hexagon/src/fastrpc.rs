@@ -212,6 +212,23 @@ impl FastRpc {
         n_out: u32,
         args: &mut [RemoteArg],
     ) -> Result<(), String> {
+        if method > 0x1f {
+            return Err(format!(
+                "remote_handle64_invoke: method {method} exceeds 5-bit field width (max 31)"
+            ));
+        }
+        if n_in > 0xff || n_out > 0xff {
+            return Err(format!(
+                "remote_handle64_invoke: buffer count n_in={n_in}, n_out={n_out} exceeds 8-bit field width (max 255)"
+            ));
+        }
+        let needed = (n_in as usize).saturating_add(n_out as usize);
+        if args.len() < needed {
+            return Err(format!(
+                "remote_handle64_invoke(method={method}): args.len()={} < n_in+n_out={needed}",
+                args.len()
+            ));
+        }
         let sc = remote_scalars_make(method, n_in, n_out);
         let rc = unsafe { (self.remote_handle64_invoke)(handle, sc, args.as_mut_ptr()) };
         if rc == 0 {
@@ -228,11 +245,14 @@ impl FastRpc {
     }
 
     pub fn alloc_rpcmem(&self, size: usize) -> Result<*mut u8, String> {
-        RPCMEM_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         let ptr = if let Some(alloc2) = self.rpcmem_alloc2 {
+            RPCMEM_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
             unsafe { alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size) }
         } else {
-            unsafe { (self.rpcmem_alloc)(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size as c_int) }
+            let size_i32 = c_int::try_from(size)
+                .map_err(|_| format!("rpcmem_alloc({size}) exceeds c_int::MAX without rpcmem_alloc2"))?;
+            RPCMEM_ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            unsafe { (self.rpcmem_alloc)(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size_i32) }
         };
         if ptr.is_null() {
             Err(format!("rpcmem_alloc({size}) returned NULL"))
@@ -530,7 +550,8 @@ pub(crate) mod test_va_rpc {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_hvx_udma_env;
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_parse_hvx_udma_env_defaults_on() {
@@ -539,5 +560,83 @@ mod tests {
         assert_eq!(parse_hvx_udma_env(Some("1")), 1);
         assert_eq!(parse_hvx_udma_env(Some("0")), 0);
         assert_eq!(parse_hvx_udma_env(Some("2")), 2);
+    }
+
+    #[test]
+    fn invoke_validates_arg_slice_len_and_field_widths() {
+        static INVOKE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn counting_invoke(_: u64, _: u32, _: *mut RemoteArg) -> c_int {
+            INVOKE_CALLS.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn dummy_open(_: *const c_char, _: *mut u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void {
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+
+        let rpc = FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle64_open: dummy_open,
+            remote_handle64_invoke: counting_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: None,
+            rpcmem_alloc2: None,
+            rpcmem_alloc: dummy_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: None,
+            remote_mem_map: None,
+            remote_mem_unmap: None,
+        };
+
+        let before = INVOKE_CALLS.load(Ordering::SeqCst);
+        let mut args = [RemoteArg { h: 0 }; 2];
+        // Undersized args slice must fail before touching the C function pointer.
+        assert!(rpc.invoke_untimed(1, 2, 2, 1, &mut args).is_err());
+        assert!(rpc.invoke(1, 2, 1, 2, &mut args).is_err());
+        // Out-of-range method / n_in / n_out must fail.
+        assert!(rpc.invoke_untimed(1, 32, 0, 0, &mut args).is_err());
+        assert!(rpc.invoke_untimed(1, 2, 256, 0, &mut args).is_err());
+        assert!(rpc.invoke_untimed(1, 2, 0, 256, &mut args).is_err());
+        assert_eq!(INVOKE_CALLS.load(Ordering::SeqCst), before);
+
+        // Valid call succeeds.
+        rpc.invoke_untimed(1, 2, 1, 1, &mut args).unwrap();
+        assert_eq!(INVOKE_CALLS.load(Ordering::SeqCst), before + 1);
+    }
+
+    #[test]
+    fn alloc_rpcmem_fallback_rejects_size_over_c_int_max() {
+        static ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn dummy_sc(_: u32, _: *mut c_void, _: u32) -> c_int { 0 }
+        unsafe extern "C" fn dummy_open(_: *const c_char, _: *mut u64) -> c_int { 0 }
+        unsafe extern "C" fn dummy_invoke(_: u64, _: u32, _: *mut RemoteArg) -> c_int { 0 }
+        unsafe extern "C" fn dummy_close(_: u64) -> c_int { 0 }
+        unsafe extern "C" fn counting_alloc(_: c_int, _: u32, _: c_int) -> *mut c_void {
+            ALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn dummy_free(_: *mut c_void) {}
+
+        let rpc = FastRpc {
+            remote_session_control: dummy_sc,
+            remote_handle64_open: dummy_open,
+            remote_handle64_invoke: dummy_invoke,
+            remote_handle64_close: dummy_close,
+            remote_handle64_control: None,
+            rpcmem_alloc2: None,
+            rpcmem_alloc: counting_alloc,
+            rpcmem_free: dummy_free,
+            rpcmem_to_fd: None,
+            remote_mem_map: None,
+            remote_mem_unmap: None,
+        };
+
+        let calls_before = ALLOC_CALLS.load(Ordering::SeqCst);
+        let err = rpc.alloc_rpcmem((c_int::MAX as usize) + 1).unwrap_err();
+        assert!(err.contains("c_int::MAX"), "unexpected err: {err}");
+        assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst), calls_before);
     }
 }

@@ -156,6 +156,19 @@ fn moe_q34_config_validation_accepts_minicpm5_and_lfm25_and_rejects_bad_shapes()
     let mut bad_hs = minicpm5_15b_moe_config();
     bad_hs.hidden_size = 4096;
     assert!(validate_qwen35_hexagon_config(&bad_hs).is_err());
+
+    // C3-01: MoE trunk fixed g_l2_scratch limits (attn_out<=4096, k/v<=2048, shexp<=2048)
+    let mut bad_qdim = minicpm5_15b_moe_config();
+    bad_qdim.num_attention_heads = 64; // q_dim = 64 * 128 = 8192 > 4096
+    assert!(validate_qwen35_hexagon_config(&bad_qdim).is_err());
+
+    let mut bad_kvdim = minicpm5_15b_moe_config();
+    bad_kvdim.num_key_value_heads = 32; // kv_dim = 32 * 128 = 4096 > 2048
+    assert!(validate_qwen35_hexagon_config(&bad_kvdim).is_err());
+
+    let mut bad_shexp = minicpm5_15b_moe_config();
+    bad_shexp.moe.as_mut().unwrap().shared_intermediate = 4096; // > 2048
+    assert!(validate_qwen35_hexagon_config(&bad_shexp).is_err());
 }
 
 #[test]

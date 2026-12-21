@@ -582,27 +582,49 @@ impl WeightSource {
         match self {
             Self::Aegon(f) => {
                 let (e, bytes) = f.tensor(logical_name)?;
+                if e.ndim < 2 {
+                    return Err(format!(
+                        ".aegon tensor '{logical_name}' expected 2D, got ndim={}",
+                        e.ndim
+                    ));
+                }
                 let rows = e.shape[0] as usize;
                 let cols = e.shape[1] as usize;
                 match e.dtype {
+                    DType::F32 => Ok(TensorView::Gguf {
+                        ggml_type: GgmlType::F32,
+                        bytes,
+                        rows,
+                        cols,
+                    }),
+                    DType::F16 => Ok(TensorView::Gguf {
+                        ggml_type: GgmlType::F16,
+                        bytes,
+                        rows,
+                        cols,
+                    }),
                     DType::BF16 => Ok(TensorView::Gguf {
                         ggml_type: GgmlType::BF16,
                         bytes,
                         rows,
                         cols,
                     }),
+                    DType::Q4G32
+                        if matches!(
+                            logical_name,
+                            "embed" | "ple" | "token_embd.weight" | "per_layer_token_embd.weight"
+                        ) =>
+                    {
+                        Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols })
+                    }
+                    DType::Q4G32 => Ok(TensorView::AegonQ4Soa { bytes, rows, cols }),
                     DType::Q3G32 => Ok(TensorView::AegonQ3Soa { bytes, rows, cols }),
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
                     DType::U16 => Err(format!("tensor '{logical_name}' is a U16 map, not a weight matrix")),
-                    _ if matches!(
-                        logical_name,
-                        "embed" | "ple" | "token_embd.weight" | "per_layer_token_embd.weight"
-                    ) =>
-                    {
-                        Ok(TensorView::AegonQ4RowPacked { bytes, rows, cols })
-                    }
-                    _ => Ok(TensorView::AegonQ4Soa { bytes, rows, cols }),
+                    DType::Q8G32 => Err(format!(
+                        "unsupported .aegon matrix dtype Q8G32 for tensor '{logical_name}'"
+                    )),
                 }
             }
             Self::Gguf(g) => {
@@ -2270,5 +2292,59 @@ mod tests {
         check_err("wrong_exp_dtype", &|wr| {
             wr.add_tensor("blk.0.exps_q3g32", DType::Q2G32, &[2, s_q3 as u64], &p_q3).unwrap();
         });
+    }
+
+    #[test]
+    fn aegon_matrix_explicit_dtype_dispatch() {
+        use crate::quant::f32_to_f16;
+        let path = std::env::temp_dir().join(format!(
+            "aegon_weights_dtype_dispatch_{}.aegon",
+            std::process::id()
+        ));
+        let f32_vals = [1.25f32, -2.5, 3.0, 4.5, -0.5, 0.25, 6.0, -7.0];
+        let f32_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f16_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| f32_to_f16(*v).to_le_bytes()).collect();
+        let q4_bytes = vec![0u8; q4_g32_total_bytes(2, 32)];
+        let q4_rp_bytes = vec![0u8; 2 * q4_row_stride_bytes(32)];
+        let q8_bytes = vec![0u8; 2 * 32 + 4];
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenDense, b"{}", b"").unwrap();
+            wr.add_tensor("m_f32", DType::F32, &[2, 4], &f32_bytes).unwrap();
+            wr.add_tensor("m_f16", DType::F16, &[2, 4], &f16_bytes).unwrap();
+            wr.add_tensor("m_q4", DType::Q4G32, &[2, 32], &q4_bytes).unwrap();
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[2, 32], &q4_rp_bytes).unwrap();
+            wr.add_tensor("m_q8", DType::Q8G32, &[2, 32], &q8_bytes).unwrap();
+            wr.add_tensor("m_u16", DType::U16, &[2, 4], &[0u8; 16]).unwrap();
+            wr.add_tensor("vec_1d", DType::F32, &[4], &f32_bytes[..16]).unwrap();
+            wr.finish().unwrap();
+        }
+        let ws = WeightSource::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(matches!(
+            ws.matrix("m_f32").unwrap(),
+            TensorView::Gguf { ggml_type: GgmlType::F32, rows: 2, cols: 4, .. }
+        ));
+        assert!(matches!(
+            ws.matrix("m_f16").unwrap(),
+            TensorView::Gguf { ggml_type: GgmlType::F16, rows: 2, cols: 4, .. }
+        ));
+        assert!(matches!(
+            ws.matrix("m_q4").unwrap(),
+            TensorView::AegonQ4Soa { rows: 2, cols: 32, .. }
+        ));
+        assert!(matches!(
+            ws.matrix("token_embd.weight").unwrap(),
+            TensorView::AegonQ4RowPacked { rows: 2, cols: 32, .. }
+        ));
+        assert!(ws.matrix("m_q8").is_err());
+        assert!(ws.matrix("m_u16").is_err());
+        assert!(ws.matrix("vec_1d").is_err());
+
+        let mut row1 = [0.0f32; 4];
+        ws.lookup_row_f32("m_f32", 1, &mut row1).unwrap();
+        assert_eq!(row1, [-0.5, 0.25, 6.0, -7.0]);
+        ws.lookup_row_f32("m_f16", 1, &mut row1).unwrap();
+        assert_eq!(row1, [-0.5, 0.25, 6.0, -7.0]);
     }
 }

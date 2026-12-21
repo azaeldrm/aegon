@@ -40,11 +40,35 @@ fn last_err() -> String {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<String> = std::env::args().collect();
+struct CliArgs {
+    model_path: String,
+    prompt: String,
+    backend: AegonBackend,
+    dsp_dir: String,
+    draft_model_dir: Option<String>,
+    max_tokens: u32,
+    max_ctx: u32,
+    num_threads: u32,
+    temp: f32,
+    seed: u64,
+    raw_prompt: bool,
+    think: bool,
+    followups: Vec<String>,
+    extended_stats: bool,
+    image_paths: Vec<String>,
+    image_tokens: u32,
+}
+
+fn next_flag_value<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str, String> {
+    *i += 1;
+    args.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliArgs, Box<dyn std::error::Error>> {
     if args.len() < 2 {
-        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
-        std::process::exit(1);
+        return Err("missing model path".into());
     }
     let model_path = args[1].clone();
     let mut prompt = "What is the capital of France? Answer in one short sentence.".to_string();
@@ -65,10 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut i = 2usize;
     while i < args.len() {
-        match args[i].as_str() {
+        let flag = args[i].as_str();
+        match flag {
             "--backend" => {
-                i += 1;
-                backend = match args[i].as_str() {
+                backend = match next_flag_value(args, &mut i, flag)? {
                     "cpu" => AegonBackend::Cpu,
                     "hexagon" | "dsp" | "npu" => AegonBackend::Hexagon,
                     "vulkan" | "gpu" => AegonBackend::Vulkan,
@@ -77,52 +101,87 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 };
             }
             "--dsp-dir" => {
-                i += 1;
-                dsp_dir = args[i].clone();
+                dsp_dir = next_flag_value(args, &mut i, flag)?.to_string();
             }
             "--draft-model" => {
-                i += 1;
-                draft_model_dir = Some(args[i].clone());
+                draft_model_dir = Some(next_flag_value(args, &mut i, flag)?.to_string());
             }
             "--max-tokens" => {
-                i += 1;
-                max_tokens = args[i].parse()?;
+                max_tokens = next_flag_value(args, &mut i, flag)?.parse()?;
             }
             "--max-ctx" => {
-                i += 1;
-                max_ctx = args[i].parse()?;
+                max_ctx = next_flag_value(args, &mut i, flag)?.parse()?;
             }
             "--threads" => {
-                i += 1;
-                num_threads = args[i].parse()?;
+                num_threads = next_flag_value(args, &mut i, flag)?.parse()?;
             }
             "--temp" => {
-                i += 1;
-                temp = args[i].parse()?;
+                temp = next_flag_value(args, &mut i, flag)?.parse()?;
             }
             "--seed" => {
-                i += 1;
-                seed = args[i].parse()?;
+                seed = next_flag_value(args, &mut i, flag)?.parse()?;
             }
             "--raw" => raw_prompt = true,
             "--think" => think = true,
             "--image" => {
-                i += 1;
-                image_paths.push(args.get(i).ok_or("--image needs a PPM file")?.clone());
+                image_paths.push(next_flag_value(args, &mut i, flag)?.to_string());
             }
             "--image-tokens" => {
-                i += 1;
-                image_tokens = args.get(i).ok_or("--image-tokens needs a number")?.parse()?;
+                image_tokens = next_flag_value(args, &mut i, flag)?.parse()?;
             }
             "--followup" => {
-                i += 1;
-                followups.push(args[i].clone());
+                followups.push(next_flag_value(args, &mut i, flag)?.to_string());
             }
             "--stats" => extended_stats = true,
             other => prompt = other.to_string(),
         }
         i += 1;
     }
+
+    Ok(CliArgs {
+        model_path,
+        prompt,
+        backend,
+        dsp_dir,
+        draft_model_dir,
+        max_tokens,
+        max_ctx,
+        num_threads,
+        temp,
+        seed,
+        raw_prompt,
+        think,
+        followups,
+        extended_stats,
+        image_paths,
+        image_tokens,
+    })
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() < 2 {
+        eprintln!("Usage: aegon-cli <model> [prompt] [--backend auto|cpu|hexagon|vulkan|hybrid] [--dsp-dir DIR] [--draft-model DIR] [--max-tokens N] [--max-ctx N] [--threads T] [--temp F] [--seed N] [--raw] [--think] [--stats] [--image FILE.ppm]... [--image-tokens N] [--followup TEXT]...");
+        std::process::exit(1);
+    }
+    let CliArgs {
+        model_path,
+        mut prompt,
+        backend,
+        dsp_dir,
+        draft_model_dir,
+        max_tokens,
+        max_ctx,
+        num_threads,
+        temp,
+        seed,
+        raw_prompt,
+        think,
+        followups,
+        extended_stats,
+        image_paths,
+        image_tokens,
+    } = parse_cli_args(&args)?;
 
     let image_files = image_paths
         .iter()
@@ -376,4 +435,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trailing_value_flags_return_error_instead_of_panicking() {
+        let value_flags = [
+            "--backend",
+            "--dsp-dir",
+            "--draft-model",
+            "--max-tokens",
+            "--max-ctx",
+            "--threads",
+            "--temp",
+            "--seed",
+            "--image",
+            "--image-tokens",
+            "--followup",
+        ];
+        for flag in value_flags {
+            let args = vec![
+                "aegon-cli".to_string(),
+                "model.aegon".to_string(),
+                flag.to_string(),
+            ];
+            let err = match parse_cli_args(&args) {
+                Ok(_) => panic!("expected error for trailing {flag}"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                err.contains(flag) && err.contains("requires a value"),
+                "unexpected error for {flag}: {err}"
+            );
+        }
+    }
 }

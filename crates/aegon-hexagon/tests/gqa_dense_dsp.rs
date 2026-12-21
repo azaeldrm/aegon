@@ -11,7 +11,8 @@ use aegon_hexagon::qwen35_dsp::{
     HEXAGON_MAX_MAPPED_RPCMEM_BYTES, Qwen35HexLayerOff, Qwen35HexStateLayout,
     build_qwen35_hexagon_vhf_layers, check_qwen35_hexagon_memory_budget,
     export_qwen35_state_from_bytes, fill_qwen35_mrope_aux, import_qwen35_state_into_bytes,
-    import_qwen35_vhf_into_bytes, validate_qwen35_hexagon_config, vhf_pack_f16_row_to_le_bytes,
+    import_qwen35_vhf_into_bytes, validate_qwen35_hexagon_config,
+    validate_qwen35_hexagon_norm_quant_tails, vhf_pack_f16_row_to_le_bytes,
     vhf_unpack_le_bytes_to_f16_row,
 };
 
@@ -336,6 +337,21 @@ fn gqa_dense_config_validation_and_memory_budget() {
     bad.full_attention_interval = 4; // DeltaNet present with ssm_* == 0
     assert!(validate_qwen35_hexagon_config(&bad).is_err());
 
+    // C3-02: dims with % 512 == 256 are valid for plain Q4 (8-group tail); they are rejected
+    // only for multi-format / FWHT weights (see c3_02_norm_quant_tails_reject_only_multi_format).
+    let mut bad_hs_256 = minicpm5_2b_config();
+    bad_hs_256.hidden_size = 768;
+    assert!(validate_qwen35_hexagon_config(&bad_hs_256).is_ok());
+
+    let mut bad_inter_256 = minicpm5_2b_config();
+    bad_inter_256.intermediate_size = 1792;
+    assert!(validate_qwen35_hexagon_config(&bad_inter_256).is_ok());
+
+    let mut bad_qdim_256 = granite_3b_config();
+    bad_qdim_256.num_attention_heads = 12; // 12 * 64 = 768 (% 512 == 256), divisible by n_kv=4
+    bad_qdim_256.num_key_value_heads = 4;
+    assert!(validate_qwen35_hexagon_config(&bad_qdim_256).is_ok());
+
     // Memory budget check: MiniCPM5-2B (~1.17 GiB slabs+state) & Granite 3B (~1.89 GiB) fit;
     // Granite 8B Q4 (~4.69 GiB) & Q3 (~3.66 GiB) fail early with a clear message.
     let m2b_slabs = 1_170_000_000u64;
@@ -384,4 +400,37 @@ fn hvx_host_gqa_dense_method29_and_method18_restore_noop() {
 #[test]
 fn hvx_host_qwen35_hybrid_parity_and_method18_restore() {
     run_verifier("--test-hybrid-parity", "QWEN35_HYBRID_PARITY PASS");
+}
+
+#[test]
+fn c3_02_norm_quant_tails_reject_only_multi_format() {
+    use aegon_core::format::{AegonWriter, ArchId, DType};
+    use aegon_core::quant::{q3_g32_total_bytes, q4_g32_total_bytes};
+    use aegon_core::weights::WeightSource;
+
+    let mut cfg = minicpm5_2b_config();
+    cfg.hidden_size = 768; // % 512 == 256
+    let write = |tag: &str, dtype: DType, bytes: usize| -> WeightSource {
+        let p = std::env::temp_dir().join(format!("aegon_c302_{tag}_{}.aegon", std::process::id()));
+        {
+            let mut w = AegonWriter::create(&p, ArchId::GqaDense, b"{}", b"").unwrap();
+            w.add_tensor("blk.0.attn_q.weight", dtype, &[512, 768], &vec![0u8; bytes]).unwrap();
+            w.finish().unwrap();
+        }
+        let ws = WeightSource::open(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        ws
+    };
+    let q4 = write("q4", DType::Q4G32, q4_g32_total_bytes(512, 768));
+    assert!(validate_qwen35_hexagon_norm_quant_tails(&cfg, &q4).is_ok());
+    let q3 = write("q3", DType::Q3G32, q3_g32_total_bytes(512, 768));
+    assert!(validate_qwen35_hexagon_norm_quant_tails(&cfg, &q3).is_err());
+
+    // 512-aligned widths never need the check, whatever the format.
+    let mut aligned = minicpm5_2b_config();
+    aligned.hidden_size = 1024;
+    aligned.intermediate_size = 4096;
+    aligned.num_attention_heads = 16;
+    aligned.head_dim = 64;
+    assert!(validate_qwen35_hexagon_norm_quant_tails(&aligned, &q3).is_ok());
 }

@@ -302,9 +302,17 @@ impl StepLink {
         if rc != 0 {
             return Err(format!("step link: DSP step failed: {rc}"));
         }
+        const MAX_H_OUT: usize = 4 * 2048;
+        if h_out.len() > MAX_H_OUT {
+            return Err(format!(
+                "step link: h_out length {} exceeds mailbox capacity {}",
+                h_out.len(),
+                MAX_H_OUT
+            ));
+        }
         let out = std::mem::offset_of!(StepLinkMem, stats);
         let len = std::mem::offset_of!(StepLinkMem, h_out) - out + h_out.len() * 4;
-        // SAFETY: the DSP has finished writing, and `h_out` is bounds-checked by the slice below.
+        // SAFETY: the DSP has finished writing, and `h_out.len() <= MAX_H_OUT` is checked above.
         unsafe {
             cache_invalidate(self.mem.cast::<u8>().add(out), len);
             *stats = (*self.mem).stats;
@@ -488,5 +496,23 @@ mod tests {
         link.post(3, &[0; STEP_BYTES], &[0.0; 128], &[], 0).unwrap();
         assert!(link.wait(&mut [0; 4], None, &mut []).unwrap_err().contains("-99"));
         run_steps(&mut link, 3, Duration::ZERO);
+    }
+
+    #[test]
+    fn wait_rejects_oversized_h_out_before_invalidate() {
+        let mut mem = mailbox();
+        let p: *mut StepLinkMem = &mut *mem;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut link =
+            unsafe { StepLink::new(p, 0x1000, fake_dsp(p as usize, calls, TIMEOUT)) }.unwrap();
+        let step = [0u8; STEP_BYTES];
+        let aux = [0.0f32; 128];
+        link.post(9, &step, &aux, &[], 0).unwrap();
+        let mut stats = [0u64; 4];
+        let mut oversized = vec![0.0f32; 4 * 2048 + 1];
+        let err = link.wait(&mut stats, None, &mut oversized).unwrap_err();
+        assert!(err.contains("exceeds mailbox capacity"), "unexpected err: {err}");
+        // Link remains healthy for subsequent properly sized waits.
+        run_steps(&mut link, 2, Duration::ZERO);
     }
 }

@@ -87,29 +87,28 @@ impl VisionRuntime {
             return Ok(Vec::new());
         }
         // Held for the whole call: sessions of one model share the encoder.
+        // Keep the loaded encoder inside `slot` so errors in preprocess/encode never drop it.
         let mut slot = self.encoder.lock().unwrap_or_else(|e| e.into_inner());
-        let mut encoder = match slot.take() {
-            Some(e) => e,
-            None => {
-                let t_load = Instant::now();
-                let e = self.load_encoder()?;
-                totals.load_ms += t_load.elapsed().as_secs_f64() * 1e3;
-                e
-            }
-        };
+        if slot.is_none() {
+            let t_load = Instant::now();
+            let e = self.load_encoder()?;
+            totals.load_ms += t_load.elapsed().as_secs_f64() * 1e3;
+            *slot = Some(e);
+        }
+        let encoder = slot.as_mut().unwrap();
         let t0 = Instant::now();
         let mut out = Vec::with_capacity(images.len());
         for (image, max_tokens) in images {
             let input = preprocess(&self.weights.cfg, image, *max_tokens)?;
             let (pixels, w, h) = (&input.pixels, input.width, input.height);
-            let embeds = match &encoder {
+            let embeds = match encoder {
                 Encoder::Cpu(e) => e.encode(pixels, w, h)?,
                 Encoder::Vulkan(e) => match e.encode(pixels, w, h) {
                     Ok(embeds) => embeds,
                     Err(err) => {
                         eprintln!("[aegon] vision encoder failed on the GPU, using the CPU: {err}");
-                        encoder = self.load_cpu()?;
-                        match &encoder {
+                        *encoder = self.load_cpu()?;
+                        match encoder {
                             Encoder::Cpu(e) => e.encode(pixels, w, h)?,
                             Encoder::Vulkan(_) => unreachable!("load_cpu returns a CPU encoder"),
                         }
@@ -118,18 +117,22 @@ impl VisionRuntime {
             };
             out.push(embeds);
         }
-        totals.backend = match &encoder {
+        totals.backend = match encoder {
             Encoder::Cpu(_) => AegonBackend::Cpu,
             Encoder::Vulkan(e) => {
                 e.release_workspace();
                 AegonBackend::Vulkan
             }
         };
-        *slot = Some(encoder);
         totals.images += out.len() as u32;
         totals.image_tokens += out.iter().map(|e| e.n_tokens() as u32).sum::<u32>();
         totals.encode_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(out)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_loaded(&self) -> bool {
+        self.encoder.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     fn boundary_tokens(&self) -> (&'static str, &'static str) {
@@ -269,5 +272,94 @@ mod tests {
         assert!(parse_ppm(&f).is_err());
         assert!(parse_ppm(b"P5\n1 1\n255\n0").is_err());
         assert!(parse_ppm(b"").is_err());
+    }
+
+    #[test]
+    fn vision_runtime_keeps_loaded_encoder_on_encode_error() {
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        use aegon_core::vision_model::VisionConfig;
+        use aegon_core::weights::WeightSource;
+
+        let path = std::env::temp_dir().join(format!(
+            "aegon_vision_keep_encoder_test_{}.aegon",
+            std::process::id()
+        ));
+        let vcfg = VisionConfig {
+            arch: VisionArch::Qwen35,
+            hidden_size: 4,
+            intermediate_size: 4,
+            num_layers: 1,
+            num_heads: 1,
+            patch_size: 2,
+            merge: 2,
+            out_dim: 8,
+            norm_eps: 1e-5,
+            image_mean: [0.5; 3],
+            image_std: [0.5; 3],
+            min_tokens: 1,
+            max_tokens: 16,
+        };
+        let cfg_json = format!("{{\"vision\":{}}}", vcfg.to_json());
+        let zeros = |n: usize| -> Vec<u8> { vec![0u8; n * 4] };
+        let ones = |n: usize| -> Vec<u8> {
+            (0..n).flat_map(|_| 1.0f32.to_le_bytes()).collect()
+        };
+        let (h, ff, p, merge_dim, out_dim) = (4usize, 4usize, 2usize, 16usize, 8usize);
+        let mut wr = AegonWriter::create(&path, ArchId::GqaDense, cfg_json.as_bytes(), &[]).unwrap();
+        wr.add_tensor("v.patch_embd.weight", DType::F32, &[p as u64, p as u64, 3, h as u64], &zeros(p * p * 3 * h)).unwrap();
+        wr.add_tensor("v.patch_embd.weight.1", DType::F32, &[p as u64, p as u64, 3, h as u64], &zeros(p * p * 3 * h)).unwrap();
+        wr.add_tensor("v.patch_embd.bias", DType::F32, &[h as u64], &zeros(h)).unwrap();
+        wr.add_tensor("v.position_embd.weight", DType::F32, &[h as u64, 16], &zeros(h * 16)).unwrap();
+        wr.add_tensor("v.blk.0.ln1.weight", DType::F32, &[h as u64], &ones(h)).unwrap();
+        wr.add_tensor("v.blk.0.ln1.bias", DType::F32, &[h as u64], &zeros(h)).unwrap();
+        wr.add_tensor("v.blk.0.attn_qkv.weight", DType::F32, &[h as u64, (3 * h) as u64], &zeros(3 * h * h)).unwrap();
+        wr.add_tensor("v.blk.0.attn_qkv.bias", DType::F32, &[(3 * h) as u64], &zeros(3 * h)).unwrap();
+        wr.add_tensor("v.blk.0.attn_out.weight", DType::F32, &[h as u64, h as u64], &zeros(h * h)).unwrap();
+        wr.add_tensor("v.blk.0.attn_out.bias", DType::F32, &[h as u64], &zeros(h)).unwrap();
+        wr.add_tensor("v.blk.0.ln2.weight", DType::F32, &[h as u64], &ones(h)).unwrap();
+        wr.add_tensor("v.blk.0.ln2.bias", DType::F32, &[h as u64], &zeros(h)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_up.weight", DType::F32, &[h as u64, ff as u64], &zeros(h * ff)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_up.bias", DType::F32, &[ff as u64], &zeros(ff)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_down.weight", DType::F32, &[ff as u64, h as u64], &zeros(ff * h)).unwrap();
+        wr.add_tensor("v.blk.0.ffn_down.bias", DType::F32, &[h as u64], &zeros(h)).unwrap();
+        wr.add_tensor("v.post_ln.weight", DType::F32, &[h as u64], &ones(h)).unwrap();
+        wr.add_tensor("v.post_ln.bias", DType::F32, &[h as u64], &zeros(h)).unwrap();
+        wr.add_tensor("mm.0.weight", DType::F32, &[merge_dim as u64, merge_dim as u64], &zeros(merge_dim * merge_dim)).unwrap();
+        wr.add_tensor("mm.0.bias", DType::F32, &[merge_dim as u64], &zeros(merge_dim)).unwrap();
+        wr.add_tensor("mm.2.weight", DType::F32, &[merge_dim as u64, out_dim as u64], &zeros(merge_dim * out_dim)).unwrap();
+        wr.add_tensor("mm.2.bias", DType::F32, &[out_dim as u64], &zeros(out_dim)).unwrap();
+        wr.finish().unwrap();
+
+        let ws = WeightSource::open(&path).unwrap();
+        let vw = VisionWeights::from_model(&ws).unwrap().expect("vision weights");
+        let mut rt = VisionRuntime::new(vw, VisionDevice::Cpu, 1);
+
+        let rgb = vec![128u8; 8 * 8 * 3];
+        let img = RgbImage::new(&rgb, 8, 8, 0).unwrap();
+
+        // First call loads the encoder and succeeds.
+        let mut t1 = VisionTotals::default();
+        let embeds = rt.encode(&[(img, Some(8))], &mut t1).unwrap();
+        assert_eq!(embeds.len(), 1);
+        assert!(rt.is_loaded());
+        assert_eq!(t1.images, 1);
+
+        // Trigger a preprocess error while encoder is already loaded.
+        rt.weights.cfg.image_std = [0.0; 3];
+        let mut t2 = VisionTotals::default();
+        assert!(rt.encode(&[(img, Some(8))], &mut t2).is_err());
+        // Encoder must remain cached in `self.encoder`, not dropped!
+        assert!(rt.is_loaded(), "encoder was dropped on preprocess error");
+        assert_eq!(t2.images, 0);
+        assert_eq!(t2.load_ms, 0.0);
+
+        // Restore valid config: subsequent encode reuses cached encoder (load_ms == 0).
+        rt.weights.cfg.image_std = [0.5; 3];
+        let mut t3 = VisionTotals::default();
+        assert!(rt.encode(&[(img, Some(8))], &mut t3).is_ok());
+        assert_eq!(t3.load_ms, 0.0);
+        assert_eq!(t3.images, 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

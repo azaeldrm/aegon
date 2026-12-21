@@ -23,6 +23,8 @@ object HfAuth {
   const val HF_HOST = "huggingface.co"
   const val AUTH_ERROR_MESSAGE =
     "This model is private or gated — add a Hugging Face token in Settings"
+  const val INVALID_TOKEN_MESSAGE =
+    "Invalid token. Use printable ASCII characters with no spaces or line breaks."
   const val REDACTED = "[REDACTED]"
 
   private val BEARER_REGEX = Regex("""Bearer\s+\S+""", RegexOption.IGNORE_CASE)
@@ -63,15 +65,28 @@ object HfAuth {
     return uri.host?.lowercase(Locale.US) == HF_HOST
   }
 
-  fun normalizeToken(rawToken: String?): String? =
-    rawToken?.trim()?.takeIf { it.isNotEmpty() }
+  /** Returns a user-visible validation error for a non-blank malformed token, or `null` if valid or blank. */
+  fun validateToken(rawToken: String?): String? {
+    val trimmed = rawToken?.trim() ?: return null
+    if (trimmed.isEmpty()) return null
+    if (trimmed.any { it.code <= 0x20 || it.code >= 0x7F }) {
+      return INVALID_TOKEN_MESSAGE
+    }
+    return null
+  }
+
+  fun normalizeToken(rawToken: String?): String? {
+    val trimmed = rawToken?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    if (trimmed.any { it.code <= 0x20 || it.code >= 0x7F }) return null
+    return trimmed
+  }
 
   /** Replaces any literal [token], `Bearer ...`, or `hf_...` substring with [REDACTED]. */
   fun redact(text: String, token: String? = null): String {
     var out = text
-    val clean = normalizeToken(token)
-    if (clean != null) {
-      out = out.replace(clean, REDACTED)
+    val trimmed = token?.trim()?.takeIf { it.isNotEmpty() }
+    if (trimmed != null) {
+      out = out.replace(trimmed, REDACTED)
     }
     out = BEARER_REGEX.replace(out, "Bearer $REDACTED")
     out = HF_TOKEN_REGEX.replace(out, REDACTED)
@@ -140,6 +155,10 @@ class HfTokenStore(
   fun getToken(): String? = storage.getToken()
 
   fun setToken(rawToken: String?) {
+    val validationError = HfAuth.validateToken(rawToken)
+    if (validationError != null) {
+      throw IllegalArgumentException(validationError)
+    }
     val clean = HfAuth.normalizeToken(rawToken)
     storage.setToken(clean)
     _hasToken.value = clean != null

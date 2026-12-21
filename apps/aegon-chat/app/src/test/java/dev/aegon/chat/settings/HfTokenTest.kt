@@ -303,6 +303,70 @@ class HfTokenTest {
     assertNotNull(sha256Hex("ok".toByteArray()))
   }
 
+  @Test
+  fun invalidTokenCharactersAreRejectedAndNeverCrashDownloader() {
+    val invalidTokens = listOf(
+      "hf_abc\ndef",
+      "hf_abc\r\nX-Injected: 1",
+      "hf_abc def",
+      "hf_abc\tdef",
+      "hf_abc\u0000def",
+      "hf_abc\u007fdef",
+      "hf_abc\u00e9def",
+    )
+    val storage = InMemoryHfTokenStorage(secretToken)
+    val store = HfTokenStore(storage)
+    val hfUrl = URL("https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon")
+
+    for (bad in invalidTokens) {
+      assertEquals(HfAuth.INVALID_TOKEN_MESSAGE, HfAuth.validateToken(bad))
+      assertNull("normalizeToken must reject '$bad'", HfAuth.normalizeToken(bad))
+      assertNull("authorizationHeader must reject '$bad'", HfAuth.authorizationHeader(hfUrl, bad))
+      try {
+        store.setToken(bad)
+        org.junit.Assert.fail("Expected IllegalArgumentException for malformed token")
+      } catch (e: IllegalArgumentException) {
+        assertEquals(HfAuth.INVALID_TOKEN_MESSAGE, e.message)
+      }
+      // Existing valid token must remain intact after rejected update.
+      assertEquals(secretToken, store.getToken())
+    }
+
+    // Downloader must not crash if connection.setRequestProperty throws IllegalArgumentException
+    // (for example on a bad header value); it must turn into a failed DownloadResult with redaction.
+    val modelsDir = tempFolder.newFolder("bad_header")
+    val headerRejectingClient = HttpUrlConnectionFetchClient(
+      authTokenProvider = { secretToken },
+      connectionFactory = { requestedUrl ->
+        object : HttpURLConnection(requestedUrl) {
+          override fun setRequestProperty(key: String?, value: String?) {
+            if (key == "Authorization") {
+              throw IllegalArgumentException("Unexpected char in header value: $value")
+            }
+          }
+
+          override fun getResponseCode(): Int = 200
+          override fun disconnect() {}
+          override fun usingProxy(): Boolean = false
+          override fun connect() {}
+        }
+      },
+    )
+    val res = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = headerRejectingClient,
+      freeSpaceProvider = { 10_000_000_000L },
+    ).download(
+      DownloadSpec(
+        url = "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
+        fileName = "LFM3-1.7B-q4.aegon",
+      ),
+    )
+    assertTrue("Expected DownloadResult.Failed, got $res", res is DownloadResult.Failed)
+    val failed = res as DownloadResult.Failed
+    assertFalse("Failure message must redact token: ${failed.message}", failed.message.contains(secretToken))
+  }
+
   private fun sha256Hex(bytes: ByteArray): String =
     MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 }

@@ -1560,11 +1560,19 @@ enum SyncStage {
 }
 
 #[cfg(debug_assertions)]
+const SYNC_DST_COMPUTE: u8 = 1 << 0;
+#[cfg(debug_assertions)]
+const SYNC_DST_TRANSFER: u8 = 1 << 1;
+#[cfg(debug_assertions)]
+const SYNC_DST_ALL: u8 = SYNC_DST_COMPUTE | SYNC_DST_TRANSFER;
+
+#[cfg(debug_assertions)]
 #[derive(Clone, Copy, Debug)]
 struct SyncRange {
     start: u64,
     end: u64,
     stage: SyncStage,
+    unsynced_dst: u8,
     op: &'static str,
     /// Optional exclusive partition tag (e.g., MoE expert slab `(e_start, e_end)`):
     /// two writes with disjoint non-empty `[tag_lo, tag_hi)` are guaranteed disjoint slots.
@@ -1635,17 +1643,46 @@ impl SyncRangeTracker {
     }
 
     fn on_barrier_compute(&mut self) {
+        // A COMPUTE -> COMPUTE barrier only synchronizes compute producers with compute consumers;
+        // compute ops remain unsynchronized with respect to subsequent transfer ops until a
+        // transfer barrier is recorded.
         for v in self.reads.values_mut() {
-            v.retain(|r| r.stage != SyncStage::Compute);
+            for r in v.iter_mut() {
+                if r.stage == SyncStage::Compute {
+                    r.unsynced_dst &= !SYNC_DST_COMPUTE;
+                }
+            }
+            v.retain(|r| r.unsynced_dst != 0);
         }
         for v in self.writes.values_mut() {
-            v.retain(|w| w.stage != SyncStage::Compute);
+            for w in v.iter_mut() {
+                if w.stage == SyncStage::Compute {
+                    w.unsynced_dst &= !SYNC_DST_COMPUTE;
+                }
+            }
+            v.retain(|w| w.unsynced_dst != 0);
         }
     }
 
     fn on_barrier_transfer(&mut self) {
         self.reads.clear();
         self.writes.clear();
+    }
+
+    #[inline]
+    fn push_range(map: &mut FastMap<VkBuffer, Vec<SyncRange>>, buf: VkBuffer, range: SyncRange) {
+        let v = map.entry(buf).or_default();
+        if let Some(prev) = v.iter_mut().find(|r| {
+            r.start == range.start
+                && r.end == range.end
+                && r.stage == range.stage
+                && r.part == range.part
+        }) {
+            prev.unsynced_dst |= range.unsynced_dst;
+            prev.op = range.op;
+            return;
+        }
+        v.push(range);
     }
 
     #[inline]
@@ -1672,10 +1709,16 @@ impl SyncRangeTracker {
             self.recording,
             "SyncRangeTracker: {op} recorded outside begin_batch()..submit_async()"
         );
-        match stage {
-            SyncStage::Compute => self.dispatches_checked += 1,
-            SyncStage::Transfer => self.transfers_checked += 1,
-        }
+        let dst_bit = match stage {
+            SyncStage::Compute => {
+                self.dispatches_checked += 1;
+                SYNC_DST_COMPUTE
+            }
+            SyncStage::Transfer => {
+                self.transfers_checked += 1;
+                SYNC_DST_TRANSFER
+            }
+        };
         for &(buf, buf_sz, start, len, part) in reads {
             if len == 0 {
                 continue;
@@ -1685,11 +1728,11 @@ impl SyncRangeTracker {
                 end <= buf_sz,
                 "SyncRangeTracker OOB READ in {op}: buf=0x{buf:x} range=[{start}..{end}) > buf_size={buf_sz}"
             );
-            let cur = SyncRange { start, end, stage, op, part };
+            let cur = SyncRange { start, end, stage, unsynced_dst: SYNC_DST_ALL, op, part };
             if let Some(prev_ws) = self.writes.get(&buf) {
                 for pw in prev_ws {
                     assert!(
-                        !Self::ranges_overlap(&cur, pw),
+                        (pw.unsynced_dst & dst_bit) == 0 || !Self::ranges_overlap(&cur, pw),
                         "SyncRangeTracker REAL RAW HAZARD: {op} ({stage:?}) reads buf=0x{buf:x} [{start}..{end}) after unsynced write by {} ({:?}) [{:?}..{:?})",
                         pw.op, pw.stage, pw.start, pw.end
                     );
@@ -1705,11 +1748,11 @@ impl SyncRangeTracker {
                 end <= buf_sz,
                 "SyncRangeTracker OOB WRITE in {op}: buf=0x{buf:x} range=[{start}..{end}) > buf_size={buf_sz}"
             );
-            let cur = SyncRange { start, end, stage, op, part };
+            let cur = SyncRange { start, end, stage, unsynced_dst: SYNC_DST_ALL, op, part };
             if let Some(prev_rs) = self.reads.get(&buf) {
                 for pr in prev_rs {
                     assert!(
-                        !Self::ranges_overlap(&cur, pr),
+                        (pr.unsynced_dst & dst_bit) == 0 || !Self::ranges_overlap(&cur, pr),
                         "SyncRangeTracker REAL WAR HAZARD: {op} ({stage:?}) writes buf=0x{buf:x} [{start}..{end}) after unsynced read by {} ({:?}) [{:?}..{:?})",
                         pr.op, pr.stage, pr.start, pr.end
                     );
@@ -1718,7 +1761,7 @@ impl SyncRangeTracker {
             if let Some(prev_ws) = self.writes.get(&buf) {
                 for pw in prev_ws {
                     assert!(
-                        !Self::ranges_overlap(&cur, pw),
+                        (pw.unsynced_dst & dst_bit) == 0 || !Self::ranges_overlap(&cur, pw),
                         "SyncRangeTracker REAL WAW HAZARD: {op} ({stage:?}) writes buf=0x{buf:x} [{start}..{end}) after unsynced write by {} ({:?}) [{:?}..{:?})",
                         pw.op, pw.stage, pw.start, pw.end
                     );
@@ -1727,24 +1770,34 @@ impl SyncRangeTracker {
         }
         for &(buf, _, start, len, part) in reads {
             if len > 0 {
-                self.reads.entry(buf).or_default().push(SyncRange {
-                    start,
-                    end: start + len,
-                    stage,
-                    op,
-                    part,
-                });
+                Self::push_range(
+                    &mut self.reads,
+                    buf,
+                    SyncRange {
+                        start,
+                        end: start + len,
+                        stage,
+                        unsynced_dst: SYNC_DST_ALL,
+                        op,
+                        part,
+                    },
+                );
             }
         }
         for &(buf, _, start, len, part) in writes {
             if len > 0 {
-                self.writes.entry(buf).or_default().push(SyncRange {
-                    start,
-                    end: start + len,
-                    stage,
-                    op,
-                    part,
-                });
+                Self::push_range(
+                    &mut self.writes,
+                    buf,
+                    SyncRange {
+                        start,
+                        end: start + len,
+                        stage,
+                        unsynced_dst: SYNC_DST_ALL,
+                        op,
+                        part,
+                    },
+                );
             }
         }
     }
@@ -6947,11 +7000,19 @@ impl VkContext {
         } else if (p == self.p_q4_gemm.pipeline
             || p == self.p_q4_gemm_exact.pipeline
             || is_opt(&self.p_q4_gemm_f16)
-            || p == self.p_q2g32_gemm.pipeline)
+            || p == self.p_q2g32_gemm.pipeline
+            || p == self.p_q2g64_moe_gemm.pipeline)
             && cast_push(std::mem::size_of::<crate::ops::Q4GemmPush>())
         {
             let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q4GemmPush) };
             op = "gemm_f32";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if p == self.p_q3g32_moe_gemm.pipeline
+            && cast_push(std::mem::size_of::<crate::ops::Q3g32GemmPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q3g32GemmPush) };
+            op = "q3_moe_gemm_f32";
             r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
             push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
         } else if (p == self.p_q4_gemv.pipeline
@@ -10966,5 +11027,78 @@ mod tests {
         assert!(e4.contains("VK_ERROR_DEVICE_LOST"), "unexpected submit_async err: {e4}");
         let e5 = vk.wait_fence().unwrap_err();
         assert!(e5.contains("VK_ERROR_DEVICE_LOST"), "unexpected wait_fence err: {e5}");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn sync_range_tracker_compute_barrier_does_not_clear_transfer_hazards() {
+        let buf: VkBuffer = 0x1000;
+        let sz = 1024u64;
+
+        // 1. Compute write -> barrier() -> Transfer read MUST panic (RAW).
+        let raw_res = std::panic::catch_unwind(|| {
+            let mut t = SyncRangeTracker::default();
+            t.on_begin();
+            t.record_op("hc_ops", SyncStage::Compute, &[], &[(buf, sz, 0, 256, None)]);
+            t.on_barrier_compute();
+            t.record_op("cmd_copy", SyncStage::Transfer, &[(buf, sz, 0, 256, None)], &[]);
+        });
+        assert!(raw_res.is_err(), "compute write -> barrier() -> transfer read must be flagged as RAW");
+
+        // 2. Compute write -> barrier_transfer() -> Transfer read MUST succeed.
+        {
+            let mut t = SyncRangeTracker::default();
+            t.on_begin();
+            t.record_op("hc_ops", SyncStage::Compute, &[], &[(buf, sz, 0, 256, None)]);
+            t.on_barrier_transfer();
+            t.record_op("cmd_copy", SyncStage::Transfer, &[(buf, sz, 0, 256, None)], &[]);
+            t.on_submit();
+            t.on_wait_fence();
+        }
+
+        // 3. Compute write -> barrier() -> Compute read -> barrier_transfer() -> Transfer read MUST succeed,
+        //    whereas Compute write -> barrier() -> Compute read -> Transfer read MUST still panic.
+        let chained_res = std::panic::catch_unwind(|| {
+            let mut t = SyncRangeTracker::default();
+            t.on_begin();
+            t.record_op("w1", SyncStage::Compute, &[], &[(buf, sz, 0, 256, None)]);
+            t.on_barrier_compute();
+            t.record_op("r1", SyncStage::Compute, &[(buf, sz, 0, 256, None)], &[]);
+            t.record_op("cmd_copy", SyncStage::Transfer, &[(buf, sz, 0, 256, None)], &[]);
+        });
+        assert!(
+            chained_res.is_err(),
+            "compute write -> barrier() -> compute read -> transfer read must still flag RAW"
+        );
+
+        // 4. Compute read -> barrier() -> Transfer write MUST panic (WAR).
+        let war_res = std::panic::catch_unwind(|| {
+            let mut t = SyncRangeTracker::default();
+            t.on_begin();
+            t.record_op("r1", SyncStage::Compute, &[(buf, sz, 0, 256, None)], &[]);
+            t.on_barrier_compute();
+            t.record_op("cmd_copy", SyncStage::Transfer, &[], &[(buf, sz, 0, 256, None)]);
+        });
+        assert!(war_res.is_err(), "compute read -> barrier() -> transfer write must be flagged as WAR");
+
+        // 5. Compute write -> barrier() -> Transfer write MUST panic (WAW).
+        let waw_res = std::panic::catch_unwind(|| {
+            let mut t = SyncRangeTracker::default();
+            t.on_begin();
+            t.record_op("w1", SyncStage::Compute, &[], &[(buf, sz, 0, 256, None)]);
+            t.on_barrier_compute();
+            t.record_op("cmd_fill_zero", SyncStage::Transfer, &[], &[(buf, sz, 0, 256, None)]);
+        });
+        assert!(waw_res.is_err(), "compute write -> barrier() -> transfer write must be flagged as WAW");
+
+        // 6. Transfer write -> barrier() -> Compute read MUST still panic (RAW).
+        let t2c_res = std::panic::catch_unwind(|| {
+            let mut t = SyncRangeTracker::default();
+            t.on_begin();
+            t.record_op("cmd_copy", SyncStage::Transfer, &[], &[(buf, sz, 0, 256, None)]);
+            t.on_barrier_compute();
+            t.record_op("r1", SyncStage::Compute, &[(buf, sz, 0, 256, None)], &[]);
+        });
+        assert!(t2c_res.is_err(), "transfer write -> barrier() -> compute read must be flagged as RAW");
     }
 }

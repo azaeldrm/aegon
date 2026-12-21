@@ -44,7 +44,7 @@ typedef struct aegon_engine_opts {
 } aegon_engine_opts_t;
 
 typedef struct aegon_session_opts {
-    uint32_t max_context_len;  /* 0 = default (4096) */
+    uint32_t max_context_len;  /* 0 = default (2048) */
     float temperature;         /* 0.0 = greedy */
     float top_p;               /* e.g. 0.95 */
     uint32_t top_k;            /* e.g. 64, 0 = disabled */

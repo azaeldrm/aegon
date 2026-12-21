@@ -53,6 +53,12 @@ const char* status_name(aegon_status_t status) {
     }
 }
 
+inline void clear_pending_exception(JNIEnv* env) {
+    if (env != nullptr && env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+}
+
 // Build a Java String from arbitrary UTF-8 bytes via `new String(byte[], StandardCharsets.UTF_8)`.
 // Never uses JNI `NewStringUTF`, which rejects standard 4-byte UTF-8 (emoji, etc.) and malformed bytes.
 jstring new_jstring_from_utf8(JNIEnv* env, const char* data, size_t len) {
@@ -87,18 +93,31 @@ jstring new_jstring_from_utf8(JNIEnv* env, const char* data, size_t len) {
         if (local_string_cls != nullptr) {
             string_cls = local_string_cls;
             string_ctor = env->GetMethodID(local_string_cls, "<init>", "([BLjava/nio/charset/Charset;)V");
+            if (string_ctor == nullptr) {
+                clear_pending_exception(env);
+            }
+        } else {
+            clear_pending_exception(env);
         }
     }
 
-    if (utf8_charset == nullptr) {
+    if (string_cls != nullptr && string_ctor != nullptr && utf8_charset == nullptr) {
         jclass sc_cls = env->FindClass("java/nio/charset/StandardCharsets");
         if (sc_cls != nullptr) {
             jfieldID utf8_fid = env->GetStaticFieldID(sc_cls, "UTF_8", "Ljava/nio/charset/Charset;");
             if (utf8_fid != nullptr) {
                 local_utf8_charset = env->GetStaticObjectField(sc_cls, utf8_fid);
-                utf8_charset = local_utf8_charset;
+                if (local_utf8_charset != nullptr && !env->ExceptionCheck()) {
+                    utf8_charset = local_utf8_charset;
+                } else {
+                    clear_pending_exception(env);
+                }
+            } else {
+                clear_pending_exception(env);
             }
             env->DeleteLocalRef(sc_cls);
+        } else {
+            clear_pending_exception(env);
         }
     }
 
@@ -295,8 +314,11 @@ void throw_aegon_exception(JNIEnv* env, aegon_status_t status, const char* fallb
         if (local_cls != nullptr) {
             exc_cls = local_cls;
             exc_ctor = env->GetMethodID(local_cls, "<init>", "(ILjava/lang/String;)V");
+            if (exc_ctor == nullptr) {
+                clear_pending_exception(env);
+            }
         } else {
-            env->ExceptionClear();
+            clear_pending_exception(env);
         }
     }
 
@@ -305,7 +327,7 @@ void throw_aegon_exception(JNIEnv* env, aegon_status_t status, const char* fallb
         if (jmsg != nullptr) {
             jobject exc_obj = env->NewObject(exc_cls, exc_ctor, static_cast<jint>(status), jmsg);
             env->DeleteLocalRef(jmsg);
-            if (exc_obj != nullptr) {
+            if (exc_obj != nullptr && !env->ExceptionCheck()) {
                 env->Throw(static_cast<jthrowable>(exc_obj));
                 env->DeleteLocalRef(exc_obj);
                 if (local_cls != nullptr) {
@@ -313,7 +335,11 @@ void throw_aegon_exception(JNIEnv* env, aegon_status_t status, const char* fallb
                 }
                 return;
             }
+            if (exc_obj != nullptr) {
+                env->DeleteLocalRef(exc_obj);
+            }
         }
+        clear_pending_exception(env);
     }
 
     if (local_cls != nullptr) {
@@ -321,21 +347,31 @@ void throw_aegon_exception(JNIEnv* env, aegon_status_t status, const char* fallb
     }
 
     // Fallback to java.lang.RuntimeException constructed from UTF-8 bytes.
+    clear_pending_exception(env);
     jclass runtime_cls = env->FindClass("java/lang/RuntimeException");
     if (runtime_cls != nullptr) {
         jmethodID rt_ctor = env->GetMethodID(runtime_cls, "<init>", "(Ljava/lang/String;)V");
-        jstring jmsg = new_jstring_from_utf8(env, message);
-        if (rt_ctor != nullptr && jmsg != nullptr) {
-            jobject rt_obj = env->NewObject(runtime_cls, rt_ctor, jmsg);
-            if (rt_obj != nullptr) {
-                env->Throw(static_cast<jthrowable>(rt_obj));
-                env->DeleteLocalRef(rt_obj);
+        if (rt_ctor != nullptr) {
+            jstring jmsg = new_jstring_from_utf8(env, message);
+            if (jmsg != nullptr) {
+                jobject rt_obj = env->NewObject(runtime_cls, rt_ctor, jmsg);
+                env->DeleteLocalRef(jmsg);
+                if (rt_obj != nullptr && !env->ExceptionCheck()) {
+                    env->Throw(static_cast<jthrowable>(rt_obj));
+                    env->DeleteLocalRef(rt_obj);
+                    env->DeleteLocalRef(runtime_cls);
+                    return;
+                }
+                if (rt_obj != nullptr) {
+                    env->DeleteLocalRef(rt_obj);
+                }
             }
         }
-        if (jmsg != nullptr) {
-            env->DeleteLocalRef(jmsg);
-        }
+        clear_pending_exception(env);
+        env->ThrowNew(runtime_cls, message.c_str());
         env->DeleteLocalRef(runtime_cls);
+    } else {
+        clear_pending_exception(env);
     }
 }
 
@@ -660,9 +696,8 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
         g_string_class = static_cast<jclass>(env->NewGlobalRef(str_cls));
         g_string_bytes_charset_ctor = env->GetMethodID(str_cls, "<init>", "([BLjava/nio/charset/Charset;)V");
         env->DeleteLocalRef(str_cls);
-    } else {
-        env->ExceptionClear();
     }
+    clear_pending_exception(env);
 
     if (jclass sc_cls = env->FindClass("java/nio/charset/StandardCharsets")) {
         jfieldID utf8_fid = env->GetStaticFieldID(sc_cls, "UTF_8", "Ljava/nio/charset/Charset;");
@@ -673,33 +708,29 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* /*reserved*/) {
             }
         }
         env->DeleteLocalRef(sc_cls);
-    } else {
-        env->ExceptionClear();
     }
+    clear_pending_exception(env);
 
     if (jclass exc_cls = env->FindClass(kExceptionClassName)) {
         g_exception_class = static_cast<jclass>(env->NewGlobalRef(exc_cls));
         g_exception_ctor = env->GetMethodID(exc_cls, "<init>", "(ILjava/lang/String;)V");
         env->DeleteLocalRef(exc_cls);
-    } else {
-        env->ExceptionClear();
     }
+    clear_pending_exception(env);
 
     if (jclass stats_cls = env->FindClass(kStatsClassName)) {
         g_stats_class = static_cast<jclass>(env->NewGlobalRef(stats_cls));
         g_stats_ctor = env->GetMethodID(stats_cls, "<init>", "(IIDIDJ)V");
         env->DeleteLocalRef(stats_cls);
-    } else {
-        env->ExceptionClear();
     }
+    clear_pending_exception(env);
 
     if (jclass vstats_cls = env->FindClass(kVisionStatsClassName)) {
         g_vision_stats_class = static_cast<jclass>(env->NewGlobalRef(vstats_cls));
         g_vision_stats_ctor = env->GetMethodID(vstats_cls, "<init>", "(IIDI)V");
         env->DeleteLocalRef(vstats_cls);
-    } else {
-        env->ExceptionClear();
     }
+    clear_pending_exception(env);
 
     return JNI_VERSION_1_6;
 }

@@ -909,7 +909,7 @@ static void hvx_q2g32_moe_rows_m(
     }
 
     uint32_t r1_fast = r1;
-    if (rem > 0u && r1_fast == rows) {
+    if (rem > 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -1145,7 +1145,7 @@ static void hvx_q2g64_moe_rows_m(
     HVX_Vector v_tail_mask = hvx_make_tail_mask_q2g64(rem);
 
     uint32_t r1_fast = r1;
-    if ((cols & 4095u) != 0u && r1_fast == rows) {
+    if ((cols & 4095u) != 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -1878,7 +1878,7 @@ static void run_q2g32_trunk_gemv_slice(uint32_t tid) {
 
     HVX_Vector v_tail_mask = hvx_make_tail_mask_q3(rem, pad64);
     uint32_t r1_fast = r1;
-    if (r1_fast == rows) {
+    {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -2053,7 +2053,7 @@ static void run_q2g64_gemv_slice(uint32_t tid) {
 
     HVX_Vector v_tail_mask = hvx_make_tail_mask_q2g64(rem);
     uint32_t r1_fast = r1;
-    if (r1_fast == rows) {
+    {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -2501,7 +2501,7 @@ static void run_q2g32_gemm_batch_slice(uint32_t tid) {
     HVX_Vector v_tail_mask = (rem > 0u) ? hvx_make_tail_mask_q3(rem, pad64) : Q6_V_vsplat_R(-1);
 
     uint32_t r1_fast = r1;
-    if (rem > 0u && r1_fast == rows) {
+    if (rem > 0u) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;
@@ -2793,7 +2793,7 @@ static void run_q2g64_gemm_batch_slice(uint32_t tid) {
     HVX_Vector v_tail_mask = hvx_make_tail_mask_q2g64(rem);
 
     uint32_t r1_fast = r1;
-    if (!is_al4096 && r1_fast == rows) {
+    if (!is_al4096) {
         uint32_t tail_safe = (256u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows > tail_safe) ? (rows - tail_safe) : 0u;
         if (r1_fast > limit) r1_fast = (limit > r0) ? limit : r0;

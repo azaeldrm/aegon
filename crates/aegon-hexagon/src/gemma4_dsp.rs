@@ -2122,6 +2122,7 @@ pub struct Gemma4HexagonSession {
     prof_minflt: u64,
     prof_majflt: u64,
     pub logits: Vec<f32>,
+    logits_valid: bool,
 }
 
 struct Gemma4VerifyProf {
@@ -2236,6 +2237,7 @@ impl Gemma4HexagonSession {
             prof_minflt: 0,
             prof_majflt: 0,
             logits: vec![0.0f32; cfg.vocab_size],
+            logits_valid: false,
             model,
         })
     }
@@ -2243,6 +2245,7 @@ impl Gemma4HexagonSession {
     pub fn reset(&mut self) {
         self.pos = 0;
         self.verify_norm.fill(0.0);
+        self.logits_valid = false;
     }
 
     #[inline]
@@ -2575,6 +2578,7 @@ impl Gemma4HexagonSession {
         let am_ms = crate::elapsed_ms(t_am0);
 
         self.pos += b;
+        self.logits_valid = false;
         if prof {
             for t in 0..b {
                 self.logits_hash =
@@ -2863,6 +2867,7 @@ impl Gemma4HexagonSession {
         let lm_ms = crate::elapsed_ms(t_lm0);
 
         self.pos += b;
+        self.logits_valid = false;
         Ok(prof.then(|| Gemma4VerifyProf {
             pos0,
             b,
@@ -3001,6 +3006,7 @@ impl Gemma4HexagonSession {
     pub fn commit_verify(&mut self, batch_len: usize, keep_tokens: usize) -> Result<(), String> {
         debug_assert!(keep_tokens >= 1 && keep_tokens <= batch_len);
         self.pos = self.pos - batch_len + keep_tokens;
+        self.logits_valid = false;
         Ok(())
     }
 
@@ -3309,6 +3315,9 @@ impl Gemma4HexagonSession {
                         *v = cap * t;
                     }
                 }
+                self.logits_valid = true;
+            } else {
+                self.logits_valid = false;
             }
 
             self.pos += b;
@@ -3649,6 +3658,7 @@ impl Gemma4HexagonSession {
         }
 
         self.pos += 1;
+        self.logits_valid = compute_logits && !(top2_only && self.can_dsp_lm_top2());
         Ok(argmax_id)
     }
 }
@@ -3671,11 +3681,12 @@ impl KvStateHandoff for Gemma4HexagonSession {
         }
         let t_cp = std::time::Instant::now();
         let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
+        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
         let res = export_gemma4_kv_from_hexagon_buf(
             kv_slice,
             &self.model.kv_layout,
             self.pos,
-            &self.logits,
+            logits,
             out,
         );
         phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
@@ -3719,8 +3730,10 @@ impl KvStateHandoff for Gemma4HexagonSession {
         self.pos = st.pos;
         if !st.logits.is_empty() {
             self.logits.copy_from_slice(&st.logits);
+            self.logits_valid = true;
         } else {
             self.logits.fill(0.0);
+            self.logits_valid = false;
         }
         self.last_handoff_phases = phases;
         Ok(())
@@ -3763,12 +3776,13 @@ impl KvStateHandoff for Gemma4HexagonSession {
         }
         let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
         let layers = build_gemma4_hexagon_vhf_layers(kv_slice, &self.model.kv_layout, self.pos)?;
+        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
         let view = VhfTransferView {
             arch: "gemma4",
             pos: self.pos,
             rope_delta: 0,
             layers: &layers,
-            logits: &self.logits,
+            logits,
         };
         let bytes = view.live_payload_bytes();
         let Some(mut imp_phases) = consumer(&view)? else {
@@ -3818,8 +3832,10 @@ impl KvStateHandoff for Gemma4HexagonSession {
         self.pos = view.pos;
         if !view.logits.is_empty() {
             self.logits.copy_from_slice(view.logits);
+            self.logits_valid = true;
         } else {
             self.logits.fill(0.0);
+            self.logits_valid = false;
         }
         self.last_handoff_phases = phases;
         Ok(Some(phases))
@@ -4017,5 +4033,143 @@ mod tests {
 
         // 8. Empty slice
         assert_eq!(argmax_softcap_exact(&[], cap), 0);
+    }
+
+    #[test]
+    fn gemma4_session_exports_empty_logits_unless_logits_valid() {
+        use crate::fastrpc::test_va_rpc::TestVaGuard;
+        use aegon_core::config::LayerType;
+        use aegon_core::format::{AegonWriter, ArchId};
+
+        let va = TestVaGuard::new(64 * 1024 * 1024);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_gemma4_logits_valid_{}.aegon",
+            std::process::id()
+        ));
+        let cfg = Gemma4Config {
+            vocab_size: 32,
+            hidden_size: 256,
+            intermediate_size: 512,
+            use_double_wide_mlp: false,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            global_head_dim: 64,
+            sliding_window: 16,
+            num_kv_shared_layers: 0,
+            hidden_size_per_layer_input: 0,
+            vocab_size_per_layer_input: 0,
+            rms_norm_eps: 1e-6,
+            final_logit_softcapping: 30.0,
+            rope_theta_sliding: 10_000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 1.0,
+            tie_word_embeddings: true,
+            bos_token_id: 2,
+            eos_token_ids: vec![1],
+            layer_types: vec![LayerType::Sliding, LayerType::Full],
+        };
+        {
+            let wr = AegonWriter::create(&tmp_path, ArchId::Gemma4Text, b"{}", b"").unwrap();
+            wr.finish().unwrap();
+        }
+        let weights = WeightSource::open(&tmp_path).unwrap();
+        let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+        let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+        let tokenizer = AegonTokenizer::from_bytes(&tok_bin).unwrap();
+        let (kv_layout, kv_total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, 32);
+        let model = Arc::new(Gemma4HexagonModel {
+            weights,
+            cfg: cfg.clone(),
+            tokenizer,
+            rpc: Arc::clone(&va.rpc),
+            dsp_handle: 1,
+            vtcm_bytes: 0,
+            dsp_threads: 4,
+            power_vote_mask: 0,
+            slabs: Vec::new(),
+            lm_head_ptr: std::ptr::null_mut(),
+            lm_head_size: 0,
+            lm_head_dsp_va: 0,
+            lm_head_sc_off: 0,
+            lm_head_hi_off: 0,
+            lm_head_is_q3: false,
+            lm_head_striped: false,
+            ple_mp_ptr: std::ptr::null_mut(),
+            ple_mp_size: 0,
+            ple_mp_dsp_va: 0,
+            ple_mp_sc_off: 0,
+            ple_mp_hi_off: 0,
+            ple_mp_is_q3: false,
+            ple_mp_striped: false,
+            meta_ptr: std::ptr::null_mut(),
+            meta_size: 0,
+            meta_dsp_va: 0,
+            meta_final_norm_off: 0,
+            meta_ple_norm_off: 0,
+            kv_layout,
+            kv_total_bytes,
+            max_ctx: 32,
+            final_norm: vec![1.0; cfg.hidden_size],
+            ple_proj_norm: Vec::new(),
+            inv_freq_sliding: vec![1.0; cfg.head_dim / 2],
+            inv_freq_full: vec![1.0; cfg.global_head_dim / 2],
+            ple_random: false,
+        });
+
+        let mut sess = Gemma4HexagonSession::new(model, 32, 1).unwrap();
+        // 1. Fresh session has logits_valid == false even if self.logits has non-zero data.
+        sess.logits.fill(7.5);
+        let mut exported = HandoffState::default();
+        sess.export_state(&mut exported).unwrap();
+        assert!(exported.logits.is_empty(), "fresh session must export empty logits");
+        let mut vhf_len = usize::MAX;
+        sess.export_vhf_with(None, &mut |view| {
+            vhf_len = view.logits.len();
+            Ok(Some(HandoffPhaseTimings::default()))
+        })
+        .unwrap();
+        assert_eq!(vhf_len, 0, "fresh session VHF export must have empty logits");
+
+        // 2. Importing a state with logits marks logits_valid == true; export returns them.
+        let mut st_with_logits = HandoffState::default();
+        sess.export_state(&mut st_with_logits).unwrap();
+        st_with_logits.logits = (0..cfg.vocab_size).map(|i| i as f32 * 0.25).collect();
+        sess.import_state(&st_with_logits).unwrap();
+        let mut exported2 = HandoffState::default();
+        sess.export_state(&mut exported2).unwrap();
+        assert_eq!(exported2.logits, st_with_logits.logits);
+        sess.export_vhf_with(None, &mut |view| {
+            assert_eq!(view.logits, st_with_logits.logits.as_slice());
+            Ok(Some(HandoffPhaseTimings::default()))
+        })
+        .unwrap();
+
+        // 3. reset() invalidates logits even though self.logits still holds old values.
+        sess.reset();
+        let mut exported3 = HandoffState::default();
+        sess.export_state(&mut exported3).unwrap();
+        assert!(exported3.logits.is_empty(), "reset() must clear logits_valid");
+
+        // 4. Re-import valid logits, then commit_verify() must invalidate them.
+        sess.import_state(&st_with_logits).unwrap();
+        sess.pos = 4;
+        sess.commit_verify(2, 1).unwrap();
+        let mut exported4 = HandoffState::default();
+        sess.export_state(&mut exported4).unwrap();
+        assert!(exported4.logits.is_empty(), "commit_verify() must clear logits_valid");
+
+        // 5. Importing a state with empty logits keeps logits_valid == false.
+        sess.import_state(&st_with_logits).unwrap();
+        let mut st_no_logits = st_with_logits.clone();
+        st_no_logits.logits.clear();
+        sess.import_state(&st_no_logits).unwrap();
+        let mut exported5 = HandoffState::default();
+        sess.export_state(&mut exported5).unwrap();
+        assert!(exported5.logits.is_empty(), "empty-logit import must clear logits_valid");
+
+        drop(sess);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

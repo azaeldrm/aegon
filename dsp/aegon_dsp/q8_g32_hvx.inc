@@ -601,7 +601,7 @@ static __attribute__((always_inline)) inline void q8_gemv_gen_impl(
     // On DDR l2fetch with rem_g8 > 0, guard the last rows where a 128B unaligned scale read
     // could reach past the end of sc_all (VTCM tiles always have >= 1024B tail padding).
     uint32_t r1_fast = r1;
-    if (do_prefetch && rem_g8 > 0u && r1_fast == rows_total) {
+    if (do_prefetch && rem_g8 > 0u) {
         uint32_t sc_row_bytes = n_groups << 1;
         uint32_t tail_safe = (128u + sc_row_bytes - 1u) / sc_row_bytes;
         uint32_t limit = (rows_total > tail_safe) ? (rows_total - tail_safe) : 0u;

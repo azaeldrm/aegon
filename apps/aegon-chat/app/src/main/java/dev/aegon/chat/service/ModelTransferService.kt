@@ -28,6 +28,7 @@ import dev.aegon.chat.models.PipelineStage
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.settings.HfAuth
 import dev.aegon.chat.ui.AppTab
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -43,6 +44,7 @@ class ModelTransferService : Service() {
   private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var transferJob: Job? = null
   @Volatile private var activeControl: PipelineControl? = null
+  @Volatile private var activeStartId: Int = 0
   @Volatile private var currentProgress: PipelineProgress? = null
   private var wakeLock: PowerManager.WakeLock? = null
   private var lastNotifUpdateNs: Long = 0L
@@ -63,6 +65,7 @@ class ModelTransferService : Service() {
       ACTION_PAUSE -> {
         val control = activeControl
         if (control != null) {
+          activeStartId = startId
           control.pause()
         } else {
           stopSelf(startId)
@@ -73,6 +76,7 @@ class ModelTransferService : Service() {
       ACTION_CANCEL -> {
         val control = activeControl
         if (control != null) {
+          activeStartId = startId
           control.cancel()
         } else {
           val fileName = intent.getStringExtra(EXTRA_FILE_NAME)
@@ -155,14 +159,17 @@ class ModelTransferService : Service() {
             bytesPerSec = 0L,
           ),
         )
-        startForegroundNotification(initialProgress)
-
         if (transferJob?.isActive == true) {
+          activeStartId = startId
+          startForegroundNotification(currentProgress ?: initialProgress)
           return START_NOT_STICKY
         }
 
+        startForegroundNotification(initialProgress)
+
         val control = PipelineControl()
         activeControl = control
+        activeStartId = startId
         currentProgress = initialProgress
         lastNotifUpdateNs = 0L
         lastNotifStage = null
@@ -181,6 +188,18 @@ class ModelTransferService : Service() {
                 updateNotificationThrottled(progress)
               },
             )
+          } catch (ce: CancellationException) {
+            result = if (control.isCancelRequested) {
+              PipelineResult.Cancelled
+            } else {
+              val dp = currentProgress?.downloadProgress
+              PipelineResult.PausedDownload(
+                spec = spec,
+                bytesDownloaded = dp?.bytesDone ?: 0L,
+                totalBytes = dp?.totalBytes ?: spec.totalExpectedBytes,
+              )
+            }
+            throw ce
           } catch (t: Throwable) {
             val safeMsg = HfAuth.redact(t.message ?: t.javaClass.simpleName)
             result = PipelineResult.Failed(
@@ -191,13 +210,15 @@ class ModelTransferService : Service() {
             )
           } finally {
             releaseWakeLock()
-            if (activeControl === control) {
+            val isCurrent = activeControl === control
+            val idToStop = if (isCurrent) activeStartId else startId
+            if (isCurrent) {
               activeControl = null
+              currentProgress = null
+              chatApp.onTransferFinished(result)
+              ServiceCompat.stopForeground(this@ModelTransferService, ServiceCompat.STOP_FOREGROUND_REMOVE)
             }
-            currentProgress = null
-            chatApp.onTransferFinished(result)
-            ServiceCompat.stopForeground(this@ModelTransferService, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            stopSelf(idToStop)
           }
         }
         return START_NOT_STICKY

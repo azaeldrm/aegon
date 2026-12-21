@@ -552,6 +552,40 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     let spec_t1_after_reset = run_spec_turn(&mut sess_dev, &mut gpu_dev, &p1, 24);
     assert_eq!(spec_t1_after_reset, plain_t1, "Post-reset Turn 1 SPEC ON != SPEC OFF");
 
+    // --- 5. Q4G32 drafter exercises borrowed aux VkBuf through quant_act/verify in SyncRangeTracker ---
+    let mut gpu_q4_dev = DSparkVulkanDrafter::load_for_target(
+        &draft_dir,
+        Arc::clone(&model),
+        DSparkGpuQuant::Q4G32,
+        512,
+        2,
+    )
+    .expect("load Q4G32 gpu drafter (dev)");
+    let mut gpu_q4_host = DSparkVulkanDrafter::load_for_target(
+        &draft_dir,
+        Arc::clone(&model),
+        DSparkGpuQuant::Q4G32,
+        512,
+        2,
+    )
+    .expect("load Q4G32 gpu drafter (host)");
+    sess_dev.reset();
+    // count > 8 hits prepare_batch_input(&aux_ref) + dispatch_mat_gemm
+    sess_dev.prefill_tokens_with_aux(&prompt, Some(&mut gpu_q4_dev)).unwrap();
+    gpu_q4_host.ingest_aux_host(0, prompt.len(), &host_sink.rows).unwrap();
+    // count <= 8 hits dispatch_mat_verify(&aux_ref) via both deferred and immediate paths
+    let mut q4_ids = Vec::new();
+    sess_dev.forward_verify_argmax(&verify_toks[..4], &mut q4_ids).unwrap();
+    sess_dev.commit_verify(4, 3).unwrap();
+    let q4_view = sess_dev.verify_aux_hidden_device().expect("q4 device view");
+    gpu_q4_dev.defer_device_aux(prompt.len(), 3, q4_view).unwrap();
+    gpu_q4_host
+        .ingest_aux_device(prompt.len(), 3, q4_view.handle, q4_view.byte_offset)
+        .unwrap();
+    let det_q4_dev = gpu_q4_dev.draft_detailed(17, 7).unwrap();
+    let det_q4_host = gpu_q4_host.draft_detailed(17, 7).unwrap();
+    assert_eq!(det_q4_dev.tokens, det_q4_host.tokens);
+
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 

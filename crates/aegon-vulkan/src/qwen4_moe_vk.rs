@@ -2231,6 +2231,21 @@ impl Qwen4MoeVulkanModel {
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
         let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
+        if cfg.num_experts == 0 || cfg.num_experts > 256 {
+            return Err(format!(
+                "unsupported Qwen4 MoE num_experts={} (expected 1..=256)",
+                cfg.num_experts
+            ));
+        }
+        if cfg.num_experts_per_tok == 0
+            || cfg.num_experts_per_tok > 16
+            || cfg.num_experts_per_tok > cfg.num_experts
+        {
+            return Err(format!(
+                "unsupported Qwen4 MoE num_experts_per_tok={} for num_experts={} (expected 1..=16 and <= num_experts)",
+                cfg.num_experts_per_tok, cfg.num_experts
+            ));
+        }
         if vk_device_shares_system_ram() {
             let planned = planned_qwen4_moe_vulkan_bytes(&weights, max_ctx)?;
             aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend hexagon"))?;
@@ -4395,10 +4410,19 @@ impl Qwen4MoeVulkanSession {
                     self.record_layer_trunk(l + 1, pos)?;
                     trunk_already_run = true;
                 } else if l + 1 < cfg.num_hidden_layers {
+                    vk.barrier_transfer();
                     vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
                     trunk_already_run = false;
                 } else if compute_logits {
                     self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
+                    let lm_had = model.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
+                    let lm_x = if lm_had > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mixed, self.off_rot, hs as u32, lm_had)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_mixed
+                    };
                     for chunk in &model.lm_chunks {
                         vk.dispatch_mat_gemv(
                             &chunk.slab,
@@ -4406,7 +4430,7 @@ impl Qwen4MoeVulkanSession {
                             None,
                             &self.act_buf,
                             &self.io_buf,
-                            self.off_mixed / 4,
+                            lm_x / 4,
                             self.io_logits_f32 + chunk.row_start,
                             1.0,
                             0,
@@ -4487,10 +4511,19 @@ impl Qwen4MoeVulkanSession {
                     self.record_layer_trunk(l + 1, pos)?;
                     trunk_already_run = true;
                 } else if l + 1 < cfg.num_hidden_layers {
+                    vk.barrier_transfer();
                     vk.cmd_copy(&self.act_buf, self.off_h_streams as usize * 4, &self.io_buf, 0, hc_hs * 4);
                     trunk_already_run = false;
                 } else if compute_logits {
                     self.record_hc_mix(vk, &model.lm_slab, model.output_hc_norm_f32, model.output_hc_down, model.output_hc_up, false)?;
+                    let lm_had = model.lm_chunks.first().map(|c| c.mat.had_log2).unwrap_or(0);
+                    let lm_x = if lm_had > 0 {
+                        vk.cmd_fwht(&self.act_buf, &self.act_buf, self.off_mixed, self.off_rot, hs as u32, lm_had)?;
+                        vk.barrier();
+                        self.off_rot
+                    } else {
+                        self.off_mixed
+                    };
                     for chunk in &model.lm_chunks {
                         vk.dispatch_mat_gemv(
                             &chunk.slab,
@@ -4498,7 +4531,7 @@ impl Qwen4MoeVulkanSession {
                             None,
                             &self.act_buf,
                             &self.io_buf,
-                            self.off_mixed / 4,
+                            lm_x / 4,
                             self.io_logits_f32 + chunk.row_start,
                             1.0,
                             0,
@@ -4563,6 +4596,16 @@ impl Qwen4MoeVulkanSession {
         Self::use_moe_dp4a(vk, b_u) && !(b_u >= 8 && vk.p_q4_gemm_f16.is_some())
     }
 
+    #[inline]
+    fn mat_uses_dp4a(vk: &VkContext, m: &MatSlice, b_u: u32) -> bool {
+        match m.kind {
+            MatKind::Q4G32 => Self::use_q4_dp4a(vk, b_u),
+            // Keep DP4A for prefill (b_u >= 8) so Q3/Q2-trunk prefill speed is preserved;
+            // speculative verify (b_u < 8) always uses exact FP32 activations.
+            _ => b_u >= 8 && m.needs_dp4a_quant(vk, b_u),
+        }
+    }
+
     fn prepare_trunk_batch_input(
         vk: &VkContext,
         ws: &BatchWorkspace,
@@ -4572,15 +4615,8 @@ impl Qwen4MoeVulkanSession {
         mats: &[&MatSlice],
     ) -> Result<u32, String> {
         let had_log2 = mats.first().map(|m| m.had_log2).unwrap_or(0);
-        let q4_dp4a = Self::use_q4_dp4a(vk, b_u);
-        let any_dp4a = mats.iter().any(|m| match m.kind {
-            MatKind::Q4G32 => q4_dp4a,
-            _ => m.needs_dp4a_quant(vk, b_u),
-        });
-        let any_f32 = mats.iter().any(|m| match m.kind {
-            MatKind::Q4G32 => !q4_dp4a,
-            _ => m.needs_f32_gemm_input(vk, b_u),
-        });
+        let any_dp4a = mats.iter().any(|m| Self::mat_uses_dp4a(vk, m, b_u));
+        let any_f32 = mats.iter().any(|m| !Self::mat_uses_dp4a(vk, m, b_u));
         let total_elems = b_u * cols;
         if had_log2 == 0 {
             if any_dp4a {
@@ -4641,20 +4677,80 @@ impl Qwen4MoeVulkanSession {
         b_u: u32,
         y_row_stride: u32,
     ) -> Result<(), String> {
+        if mat.rows == 0 || b_u == 0 {
+            return Ok(());
+        }
         if mat.kind != MatKind::Q4G32 {
-            return vk.dispatch_mat_gemm(
-                slab,
-                &mat,
-                None,
-                &ws.act_buf,
-                &ws.q_buf,
-                &ws.m_buf,
-                out_buf,
-                x_f32_off,
-                y_f32_off,
-                b_u,
-                y_row_stride,
-            );
+            if b_u >= 8 {
+                return vk.dispatch_mat_gemm(
+                    slab,
+                    &mat,
+                    None,
+                    &ws.act_buf,
+                    &ws.q_buf,
+                    &ws.m_buf,
+                    out_buf,
+                    x_f32_off,
+                    y_f32_off,
+                    b_u,
+                    y_row_stride,
+                );
+            }
+            return match mat.kind {
+                MatKind::Q3G32 => vk.dispatch(
+                    &vk.p_q3g32_moe_gemm,
+                    &[slab, &ws.act_buf, out_buf],
+                    &Q3g32GemmPush {
+                        rows: mat.rows,
+                        cols: mat.cols,
+                        qs_word_off: mat.qs_word_off,
+                        hi1_word_off: mat.hi1_word_off,
+                        sc_word_off: mat.sc_word_off,
+                        x_vec4_off: x_f32_off / 4,
+                        y_f32_off,
+                        batch: b_u,
+                        y_row_stride,
+                    },
+                    ((mat.rows + 15) / 16).min(65535),
+                    (b_u + 3) / 4,
+                    1,
+                ),
+                MatKind::Q2G32 => vk.dispatch(
+                    &vk.p_q2g32_gemm,
+                    &[slab, &ws.act_buf, out_buf],
+                    &Q2g32GemmPush {
+                        rows: mat.rows,
+                        cols: mat.cols,
+                        qs_word_off: mat.qs_word_off,
+                        sc_word_off: mat.sc_word_off,
+                        x_vec4_off: x_f32_off / 4,
+                        y_f32_off,
+                        batch: b_u,
+                        y_row_stride,
+                    },
+                    ((mat.rows + 15) / 16).min(65535),
+                    (b_u + 3) / 4,
+                    1,
+                ),
+                MatKind::Q2G64 => vk.dispatch(
+                    &vk.p_q2g64_moe_gemm,
+                    &[slab, &ws.act_buf, out_buf],
+                    &Q2g32GemmPush {
+                        rows: mat.rows,
+                        cols: mat.cols,
+                        qs_word_off: mat.qs_word_off,
+                        sc_word_off: mat.sc_word_off,
+                        x_vec4_off: x_f32_off / 4,
+                        y_f32_off,
+                        batch: b_u,
+                        y_row_stride,
+                    },
+                    ((mat.rows + 15) / 16).min(65535),
+                    (b_u + 3) / 4,
+                    1,
+                ),
+                MatKind::Q4G32 => unreachable!(),
+            };
         }
         if Self::use_q4_dp4a(vk, b_u) {
             if b_u >= 8 {
@@ -6402,6 +6498,7 @@ impl Qwen4MoeVulkanSession {
             self.record_layer_trunk_batch(ws, l + 1, pos0, b_u, snap_bufs)?;
             Ok(true)
         } else if l + 1 < cfg.num_hidden_layers {
+            vk.barrier_transfer();
             vk.cmd_copy(
                 &ws.act_buf,
                 ws.off_h_streams as usize * 4,
@@ -9124,5 +9221,483 @@ mod tests {
         assert_eq!(vk_tok_l10, vk_tok_nola_l10, "lookahead ON vs OFF must be bit-identical on mixed model");
         assert_eq!(hom_tok, map_tok, "permuted Q3_G32 map decode must match homogeneous bit-for-bit");
         assert_eq!(hom_bat, map_bat, "permuted Q3_G32 map batched prefill must match homogeneous bit-for-bit");
+    }
+
+    #[test]
+    fn synthetic_qwen4_moe_vk_rotated_lm_head_decode_parity() {
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        use aegon_core::quant::{
+            fwht_inplace, q4_row_stride_bytes, quantize_matrix_q4_g32, quantize_row_packed_q4_g32,
+        };
+
+        let gen_vec = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = 2.0 * (((s >> 33) as f32) / ((1u64 << 31) as f32)) - 1.0;
+                    u * scale
+                })
+                .collect()
+        };
+
+        let hs = 64usize;
+        let hc = 2usize;
+        let hc_hs = hs * hc;
+        let hc_lr = 32usize;
+        let inter = 64usize;
+        let n_experts = 4usize;
+        let topk = 2usize;
+        let vocab = 16usize;
+
+        let cfg = Qwen4MoeConfig {
+            vocab_size: vocab,
+            hidden_size: hs,
+            num_hidden_layers: 1,
+            hc_count: hc,
+            hc_lowrank: hc_lr,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: n_experts,
+            num_experts_per_tok: topk,
+            moe_intermediate_size: inter,
+            shared_expert_intermediate_size: inter,
+            ple_layers: vec![],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 32,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        };
+        let tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![],
+            byte_tokens: [0u32; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+        };
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let q4_mat = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+            quantize_matrix_q4_g32(&gen_vec(r * c, seed, 0.35), r, c)
+        };
+        let rowpacked = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+            let vals = gen_vec(r * c, seed, 1.0);
+            let rs = q4_row_stride_bytes(c);
+            let mut out = vec![0u8; r * rs];
+            for row in 0..r {
+                quantize_row_packed_q4_g32(
+                    &vals[row * c..(row + 1) * c],
+                    &mut out[row * rs..(row + 1) * rs],
+                );
+            }
+            out
+        };
+
+        let mut lm_w = gen_vec(vocab * hs, 2, 0.5);
+        for r in 0..vocab {
+            fwht_inplace(&mut lm_w[r * hs..(r + 1) * hs], 6);
+        }
+        let lm_q4 = quantize_matrix_q4_g32(&lm_w, vocab, hs);
+
+        let path = std::env::temp_dir().join(format!("aegon_vk_q4m_rotlm_{}.aegon", std::process::id()));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok.to_bytes()).unwrap();
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &rowpacked(vocab, hs, 1)).unwrap();
+            wr.add_tensor_with_flags("output.weight", DType::Q4G32, &[vocab as u64, hs as u64], 6, &lm_q4).unwrap();
+            wr.add_tensor("output_hc_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor("output_hc_down.weight", DType::Q4G32, &[hc_lr as u64, hc_hs as u64], &q4_mat(hc_lr, hc_hs, 3)).unwrap();
+            wr.add_tensor("output_hc_up.weight", DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, 4)).unwrap();
+
+            wr.add_tensor("blk.0.hc_attn_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor("blk.0.hc_attn_down_inject.weight", DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &q4_mat(hc_lr + hc, hc_hs, 10)).unwrap();
+            wr.add_tensor("blk.0.hc_attn_up.weight", DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, 11)).unwrap();
+            wr.add_tensor("blk.0.attn_q.weight", DType::Q4G32, &[256, hs as u64], &q4_mat(256, hs, 12)).unwrap();
+            wr.add_tensor("blk.0.attn_k.weight", DType::Q4G32, &[64, hs as u64], &q4_mat(64, hs, 13)).unwrap();
+            wr.add_tensor("blk.0.attn_v.weight", DType::Q4G32, &[64, hs as u64], &q4_mat(64, hs, 14)).unwrap();
+            wr.add_tensor("blk.0.attn_output.weight", DType::Q4G32, &[hs as u64, 128], &q4_mat(hs, 128, 15)).unwrap();
+            wr.add_tensor("blk.0.attn_q_norm.weight", DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+            wr.add_tensor("blk.0.attn_k_norm.weight", DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+            wr.add_tensor("blk.0.hc_ffn_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor("blk.0.hc_ffn_down_inject.weight", DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &q4_mat(hc_lr + hc, hc_hs, 16)).unwrap();
+            wr.add_tensor("blk.0.hc_ffn_up.weight", DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &q4_mat(hc_hs, hc_lr, 17)).unwrap();
+            wr.add_tensor("blk.0.ffn_gate_inp.weight", DType::F32, &[n_experts as u64, hs as u64], &f32_bytes(&gen_vec(n_experts * hs, 18, 0.35))).unwrap();
+            wr.add_tensor("blk.0.ffn_gate_inp_shexp.weight", DType::F32, &[hs as u64], &f32_bytes(&gen_vec(hs, 19, 0.2))).unwrap();
+            wr.add_tensor("blk.0.ffn_gate_shexp.weight", DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(inter, hs, 20)).unwrap();
+            wr.add_tensor("blk.0.ffn_up_shexp.weight", DType::Q4G32, &[inter as u64, hs as u64], &q4_mat(inter, hs, 21)).unwrap();
+            wr.add_tensor("blk.0.ffn_down_shexp.weight", DType::Q4G32, &[hs as u64, inter as u64], &q4_mat(hs, inter, 22)).unwrap();
+
+            let stride = ExpertDType::Q4G32.record_bytes(hs, inter);
+            let mut blob = Vec::new();
+            for e in 0..n_experts {
+                let s = 100 + (e as u64) * 3;
+                blob.extend_from_slice(&q4_mat(inter, hs, s));
+                blob.extend_from_slice(&q4_mat(inter, hs, s + 1));
+                blob.extend_from_slice(&q4_mat(hs, inter, s + 2));
+            }
+            wr.add_tensor(&ExpertDType::Q4G32.tensor_name(0), DType::Q4G32, &[n_experts as u64, stride as u64], &blob).unwrap();
+            wr.finish().unwrap();
+        }
+
+        let model = Arc::new(Qwen4MoeVulkanModel::load(WeightSource::open(&path).unwrap(), 32).unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(model.lm_chunks[0].mat.had_log2, 6);
+
+        let prompt = [2u32, 5, 7, 3];
+        // Cold-cache forward_token hits the async-overlap branch on first misses; subsequent warm steps hit the zero-miss branch.
+        let mut s_tok = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 32, 2, false).unwrap();
+        let mut tok_logits = Vec::new();
+        for &t in &prompt {
+            s_tok.forward_token(t, true).unwrap();
+            tok_logits.push(s_tok.logits.clone());
+        }
+        // Reset and run again with warm expert cache so every token takes the zero-miss branch!
+        s_tok.reset();
+        let mut warm_logits = Vec::new();
+        for &t in &prompt {
+            s_tok.forward_token(t, true).unwrap();
+            warm_logits.push(s_tok.logits.clone());
+        }
+
+        // Batched prefill (LogitsMode::LastOnly) + verify batch (LogitsMode::All)
+        let mut s_bat = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 32, 2, false).unwrap();
+        s_bat.prefill_tokens(&prompt).unwrap();
+        let bat_last = s_bat.logits.clone();
+
+        let mut s_ver = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 32, 2, false).unwrap();
+        let mut ver_logits = Vec::new();
+        s_ver.forward_verify_batch(&prompt, &mut ver_logits).unwrap();
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        let d_cold_warm = max_diff(&tok_logits[0], &warm_logits[0]);
+        let d_last_bat = max_diff(&tok_logits[prompt.len() - 1], &bat_last);
+        let d_last_ver = max_diff(&tok_logits[prompt.len() - 1], &ver_logits[prompt.len() - 1]);
+        let d_first_ver = max_diff(&tok_logits[0], &ver_logits[0]);
+        assert!(d_cold_warm < 1e-5, "cold vs warm rotated lm_head mismatch: {d_cold_warm}");
+        assert!(d_first_ver < 1e-4, "tok0 vs verify rotated lm_head mismatch: {d_first_ver}");
+        assert!(d_last_bat < 1e-4, "decode vs prefill rotated lm_head mismatch: {d_last_bat}");
+        assert!(d_last_ver < 1e-4, "decode vs verify rotated lm_head mismatch: {d_last_ver}");
+        assert_eq!(argmax(&tok_logits[0]), argmax(&ver_logits[0]));
+        assert_eq!(argmax(&tok_logits[prompt.len() - 1]), argmax(&bat_last));
+    }
+
+    #[test]
+    fn synthetic_qwen4_moe_vk_q3_q2_trunk_verify_batch_parity() {
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        use aegon_core::quant::{
+            fwht_inplace, q4_row_stride_bytes, quantize_matrix_q2_g32, quantize_matrix_q2_g64,
+            quantize_matrix_q3_g32, quantize_matrix_q4_g32, quantize_row_packed_q4_g32,
+        };
+
+        let gen_vec = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+            let mut s = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    let u = 2.0 * (((s >> 33) as f32) / ((1u64 << 31) as f32)) - 1.0;
+                    u * scale
+                })
+                .collect()
+        };
+
+        let hs = 64usize;
+        let hc = 2usize;
+        let hc_hs = hs * hc;
+        let hc_lr = 64usize;
+        let inter = 64usize;
+        let n_layers = 2usize;
+        let n_experts = 4usize;
+        let topk = 2usize;
+        let vocab = 16usize;
+
+        let cfg = Qwen4MoeConfig {
+            vocab_size: vocab,
+            hidden_size: hs,
+            num_hidden_layers: n_layers,
+            hc_count: hc,
+            hc_lowrank: hc_lr,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![false, false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: n_experts,
+            num_experts_per_tok: topk,
+            moe_intermediate_size: inter,
+            shared_expert_intermediate_size: inter,
+            ple_layers: vec![],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 32,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        };
+        let tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![],
+            byte_tokens: [0u32; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+        };
+        let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let q_mat = |dt: DType, r: usize, c: usize, seed: u64, had: u32| -> Vec<u8> {
+            let mut vals = gen_vec(r * c, seed, 0.45);
+            if had > 0 {
+                for row in 0..r {
+                    fwht_inplace(&mut vals[row * c..(row + 1) * c], had);
+                }
+            }
+            match dt {
+                DType::Q4G32 => quantize_matrix_q4_g32(&vals, r, c),
+                DType::Q3G32 => quantize_matrix_q3_g32(&vals, r, c),
+                DType::Q2G32 => quantize_matrix_q2_g32(&vals, r, c),
+                DType::Q2G64 => quantize_matrix_q2_g64(&vals, r, c),
+                _ => unreachable!(),
+            }
+        };
+        let rowpacked = |r: usize, c: usize, seed: u64| -> Vec<u8> {
+            let vals = gen_vec(r * c, seed, 1.0);
+            let rs = q4_row_stride_bytes(c);
+            let mut out = vec![0u8; r * rs];
+            for row in 0..r {
+                quantize_row_packed_q4_g32(
+                    &vals[row * c..(row + 1) * c],
+                    &mut out[row * rs..(row + 1) * rs],
+                );
+            }
+            out
+        };
+
+        let path = std::env::temp_dir().join(format!("aegon_vk_q4m_q32trunk_{}.aegon", std::process::id()));
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok.to_bytes()).unwrap();
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &rowpacked(vocab, hs, 1)).unwrap();
+            wr.add_tensor("output.weight", DType::Q3G32, &[vocab as u64, hs as u64], &q_mat(DType::Q3G32, vocab, hs, 2, 0)).unwrap();
+            wr.add_tensor("output_hc_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor("output_hc_down.weight", DType::Q2G32, &[hc_lr as u64, hc_hs as u64], &q_mat(DType::Q2G32, hc_lr, hc_hs, 3, 0)).unwrap();
+            wr.add_tensor("output_hc_up.weight", DType::Q2G64, &[hc_hs as u64, hc_lr as u64], &q_mat(DType::Q2G64, hc_hs, hc_lr, 4, 0)).unwrap();
+
+            for l in 0..n_layers {
+                let p = format!("blk.{l}");
+                let s0 = 10 + (l as u64) * 20;
+                // Mix Q3G32, Q2G32, Q2G64 across trunk projections, including FWHT had_log2=6 on layer 0.
+                let had = if l == 0 { 6u32 } else { 0u32 };
+                wr.add_tensor(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.hc_attn_down_inject.weight"), DType::Q3G32, &[(hc_lr + hc) as u64, hc_hs as u64], had, &q_mat(DType::Q3G32, hc_lr + hc, hc_hs, s0, had)).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.hc_attn_up.weight"), DType::Q2G32, &[hc_hs as u64, hc_lr as u64], had, &q_mat(DType::Q2G32, hc_hs, hc_lr, s0 + 1, had)).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.attn_q.weight"), DType::Q3G32, &[256, hs as u64], had, &q_mat(DType::Q3G32, 256, hs, s0 + 2, had)).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.attn_k.weight"), DType::Q2G32, &[64, hs as u64], had, &q_mat(DType::Q2G32, 64, hs, s0 + 3, had)).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.attn_v.weight"), DType::Q2G64, &[64, hs as u64], had, &q_mat(DType::Q2G64, 64, hs, s0 + 4, had)).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.attn_output.weight"), DType::Q2G64, &[hs as u64, 128], had, &q_mat(DType::Q2G64, hs, 128, s0 + 5, had)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_q_norm.weight"), DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+                wr.add_tensor(&format!("{p}.attn_k_norm.weight"), DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+
+                wr.add_tensor(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+                wr.add_tensor(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q2G64, &[(hc_lr + hc) as u64, hc_hs as u64], &q_mat(DType::Q2G64, hc_lr + hc, hc_hs, s0 + 6, 0)).unwrap();
+                wr.add_tensor(&format!("{p}.hc_ffn_up.weight"), DType::Q3G32, &[hc_hs as u64, hc_lr as u64], &q_mat(DType::Q3G32, hc_hs, hc_lr, s0 + 7, 0)).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[n_experts as u64, hs as u64], &f32_bytes(&gen_vec(n_experts * hs, s0 + 8, 0.35))).unwrap();
+                wr.add_tensor(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[hs as u64], &f32_bytes(&gen_vec(hs, s0 + 9, 0.2))).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.ffn_gate_shexp.weight"), DType::Q3G32, &[inter as u64, hs as u64], had, &q_mat(DType::Q3G32, inter, hs, s0 + 10, had)).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.ffn_up_shexp.weight"), DType::Q2G32, &[inter as u64, hs as u64], had, &q_mat(DType::Q2G32, inter, hs, s0 + 11, had)).unwrap();
+                wr.add_tensor_with_flags(&format!("{p}.ffn_down_shexp.weight"), DType::Q2G64, &[hs as u64, inter as u64], had, &q_mat(DType::Q2G64, hs, inter, s0 + 12, had)).unwrap();
+
+                let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
+                let mut blob = Vec::new();
+                for e in 0..n_experts {
+                    let s = 200 + (l as u64) * 50 + (e as u64) * 3;
+                    blob.extend_from_slice(&q_mat(DType::Q3G32, inter, hs, s, 0));
+                    blob.extend_from_slice(&q_mat(DType::Q3G32, inter, hs, s + 1, 0));
+                    blob.extend_from_slice(&q_mat(DType::Q3G32, hs, inter, s + 2, 0));
+                }
+                wr.add_tensor(&ExpertDType::Q3G32.tensor_name(l), DType::Q3G32, &[n_experts as u64, stride as u64], &blob).unwrap();
+            }
+            wr.finish().unwrap();
+        }
+
+        let model = Arc::new(Qwen4MoeVulkanModel::load(WeightSource::open(&path).unwrap(), 64).unwrap());
+        let _ = std::fs::remove_file(&path);
+
+        let prompt = [2u32, 5, 7, 3, 11, 4, 9, 6, 13, 8];
+        let verify_toks = [10u32, 12, 3, 14];
+
+        // Sequential single-token decode (FP32 GEMV) over prompt + verify tokens
+        let mut s_tok = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        for (i, &t) in prompt.iter().enumerate() {
+            s_tok.forward_token(t, i + 1 == prompt.len()).unwrap();
+        }
+        let tok_prefill_last = s_tok.logits.clone();
+        let mut tok_ver_logits = Vec::new();
+        for &t in &verify_toks {
+            s_tok.forward_token(t, true).unwrap();
+            tok_ver_logits.push(s_tok.logits.clone());
+        }
+
+        // Speculative verify batch (B=4 < 8) from identical prompt state — must match FP32 decode tightly!
+        let mut s_ver = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        for (i, &t) in prompt.iter().enumerate() {
+            s_ver.forward_token(t, i + 1 == prompt.len()).unwrap();
+        }
+        let mut bat_ver_logits = Vec::new();
+        s_ver.forward_verify_batch(&verify_toks, &mut bat_ver_logits).unwrap();
+        s_ver.commit_verify(verify_toks.len(), verify_toks.len()).unwrap();
+
+        // Batched prefill (B=10 >= 8) exercises the preserved DP4A prefill path for non-Q4 trunk mats.
+        let mut s_pre = Qwen4MoeVulkanSession::new_with_lookahead(Arc::clone(&model), 64, 2, false).unwrap();
+        s_pre.prefill_tokens(&prompt).unwrap();
+        let bat_prefill_last = s_pre.logits.clone();
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+        };
+        let d_pre = max_diff(&bat_prefill_last, &tok_prefill_last);
+        let d_ver: f32 = bat_ver_logits
+            .iter()
+            .zip(tok_ver_logits.iter())
+            .map(|(a, b)| max_diff(a, b))
+            .fold(0.0f32, f32::max);
+        let logit_scale = tok_prefill_last.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+        let pre_tol = (0.10 * logit_scale).max(0.10);
+        eprintln!(
+            "[Synthetic Q3/Q2 Trunk Parity] has_dp4a={} prefill_diff={d_pre:.7} (tol={pre_tol:.4}) verify_max_diff={d_ver:.7}",
+            model.vk.has_dp4a
+        );
+        assert!(bat_prefill_last.iter().all(|v| v.is_finite()));
+        assert!(d_pre < pre_tol, "Q3/Q2 trunk batched prefill vs decode exceeded tolerance: {d_pre} >= {pre_tol}");
+        assert!(d_ver < 1e-4, "Q3/Q2 trunk verify batch vs decode drifted (Q8 DP4A leak?): {d_ver}");
+        for i in 0..verify_toks.len() {
+            assert_eq!(
+                argmax(&bat_ver_logits[i]),
+                argmax(&tok_ver_logits[i]),
+                "verify token {i} argmax mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn qwen4_moe_vk_load_validates_expert_and_topk_bounds() {
+        use aegon_core::format::{AegonWriter, ArchId};
+
+        let base_cfg = Qwen4MoeConfig {
+            vocab_size: 16,
+            hidden_size: 64,
+            num_hidden_layers: 1,
+            hc_count: 2,
+            hc_lowrank: 32,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 64,
+            rotary_dim: 64,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-6,
+            recurrent_layers: vec![false],
+            indexer_n_heads: 1,
+            indexer_head_dim: 32,
+            indexer_budget: 64,
+            indexer_compress_ratio: 4,
+            ssm_conv_kernel: 4,
+            ssm_state_size: 32,
+            ssm_num_k_heads: 2,
+            ssm_num_v_heads: 2,
+            ssm_inner_size: 64,
+            num_experts: 8,
+            num_experts_per_tok: 2,
+            moe_intermediate_size: 64,
+            shared_expert_intermediate_size: 64,
+            ple_layers: vec![],
+            ple_ngram_size: 3,
+            ple_heads_per_ngram: 2,
+            ple_head_dim: 32,
+            ple_conv_kernel: 4,
+            ple_eos_token_id: 1,
+            ple_layer_multipliers: vec![],
+            ple_head_offsets: vec![],
+            ple_head_vocab_sizes: vec![],
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+        };
+        let tok = AegonTokenizer {
+            vocab: (0..16).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..16).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: vec![],
+            byte_tokens: [0u32; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: true,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+        };
+        let tok_bytes = tok.to_bytes();
+
+        let bad_cases = [
+            (0usize, 1usize, "num_experts=0"),
+            (257, 4, "num_experts=257"),
+            (8, 0, "num_experts_per_tok=0"),
+            (32, 17, "num_experts_per_tok=17"),
+            (4, 5, "num_experts_per_tok=5"),
+        ];
+        for (i, &(ne, tk, needle)) in bad_cases.iter().enumerate() {
+            let mut cfg = base_cfg.clone();
+            cfg.num_experts = ne;
+            cfg.num_experts_per_tok = tk;
+            let p = std::env::temp_dir().join(format!(
+                "aegon_vk_q4m_badcfg_{}_{}.aegon",
+                std::process::id(),
+                i
+            ));
+            let wr = AegonWriter::create(&p, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok_bytes).unwrap();
+            wr.finish().unwrap();
+            let err = Qwen4MoeVulkanModel::load(WeightSource::open(&p).unwrap(), 32)
+                .err()
+                .expect("expected load error for out-of-bounds expert/top_k config");
+            let _ = std::fs::remove_file(&p);
+            assert!(err.contains(needle), "case ({ne}, {tk}): expected '{needle}' in err '{err}'");
+        }
     }
 }

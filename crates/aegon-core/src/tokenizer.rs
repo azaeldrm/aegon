@@ -875,55 +875,102 @@ impl AegonTokenizer {
             return Err("invalid AEGTOK1 magic".into());
         }
         let mut p = 8usize;
-        let read_u32 = |buf: &[u8], p: &mut usize| -> u32 {
-            let v = u32::from_le_bytes(buf[*p..*p + 4].try_into().unwrap());
-            *p += 4;
-            v
+        let read_u32 = |buf: &[u8], p: &mut usize| -> Result<u32, String> {
+            let end = p
+                .checked_add(4)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| "truncated AEGTOK1 buffer".to_string())?;
+            let v = u32::from_le_bytes(buf[*p..end].try_into().unwrap());
+            *p = end;
+            Ok(v)
         };
-        let read_u16 = |buf: &[u8], p: &mut usize| -> u16 {
-            let v = u16::from_le_bytes(buf[*p..*p + 2].try_into().unwrap());
-            *p += 2;
-            v
+        let read_u16 = |buf: &[u8], p: &mut usize| -> Result<u16, String> {
+            let end = p
+                .checked_add(2)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| "truncated AEGTOK1 buffer".to_string())?;
+            let v = u16::from_le_bytes(buf[*p..end].try_into().unwrap());
+            *p = end;
+            Ok(v)
         };
 
-        let vocab_len = read_u32(buf, &mut p) as usize;
-        let merges_len = read_u32(buf, &mut p) as usize;
-        let special_len = read_u32(buf, &mut p) as usize;
-        let bos_id = read_u32(buf, &mut p);
-        let eos_id = read_u32(buf, &mut p);
+        let vocab_len = read_u32(buf, &mut p)? as usize;
+        let merges_len = read_u32(buf, &mut p)? as usize;
+        let special_len = read_u32(buf, &mut p)? as usize;
+        let bos_id = read_u32(buf, &mut p)?;
+        let eos_id = read_u32(buf, &mut p)?;
         let mut byte_tokens = [0u32; 256];
         for bt in &mut byte_tokens {
-            *bt = read_u32(buf, &mut p);
+            *bt = read_u32(buf, &mut p)?;
         }
 
-        let mut vocab = Vec::with_capacity(vocab_len);
-        let mut token_to_id = HashMap::with_capacity(vocab_len);
+        // Validate counts against remaining bytes before allocating to prevent OOM on corrupt blobs.
+        let min_vocab_bytes = vocab_len
+            .checked_mul(2)
+            .ok_or_else(|| "AEGTOK1 vocab_len overflow".to_string())?;
+        let min_merges_bytes = merges_len
+            .checked_mul(12)
+            .ok_or_else(|| "AEGTOK1 merges_len overflow".to_string())?;
+        let min_special_bytes = special_len
+            .checked_mul(6)
+            .ok_or_else(|| "AEGTOK1 special_len overflow".to_string())?;
+        let min_total = min_vocab_bytes
+            .checked_add(min_merges_bytes)
+            .and_then(|v| v.checked_add(min_special_bytes))
+            .ok_or_else(|| "AEGTOK1 section size overflow".to_string())?;
+        if min_total > buf.len().saturating_sub(p) {
+            return Err("truncated AEGTOK1 buffer: section counts exceed payload".into());
+        }
+
+        let cap_bound = 1usize << 20;
+        let mut vocab = Vec::with_capacity(vocab_len.min(cap_bound));
+        let mut token_to_id = HashMap::with_capacity(vocab_len.min(cap_bound));
         for id in 0..vocab_len {
-            let len = read_u16(buf, &mut p) as usize;
-            let s = std::str::from_utf8(&buf[p..p + len])
+            let len = read_u16(buf, &mut p)? as usize;
+            let end = p
+                .checked_add(len)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| "truncated AEGTOK1 vocab entry".to_string())?;
+            let s = std::str::from_utf8(&buf[p..end])
                 .map_err(|e| format!("bad vocab utf8: {e}"))?
                 .to_string();
-            p += len;
+            p = end;
             token_to_id.insert(s.clone(), id as u32);
             vocab.push(s);
         }
 
-        let mut merges = HashMap::with_capacity(merges_len);
+        if merges_len
+            .checked_mul(12)
+            .map_or(true, |need| need > buf.len().saturating_sub(p))
+        {
+            return Err("truncated AEGTOK1 merges section".into());
+        }
+        let mut merges = HashMap::with_capacity(merges_len.min(cap_bound));
         for rank in 0..merges_len {
-            let l = read_u32(buf, &mut p);
-            let r = read_u32(buf, &mut p);
-            let m = read_u32(buf, &mut p);
+            let l = read_u32(buf, &mut p)?;
+            let r = read_u32(buf, &mut p)?;
+            let m = read_u32(buf, &mut p)?;
             merges.entry((l, r)).or_insert((rank as u32, m));
         }
 
-        let mut special_tokens = Vec::with_capacity(special_len);
+        if special_len
+            .checked_mul(6)
+            .map_or(true, |need| need > buf.len().saturating_sub(p))
+        {
+            return Err("truncated AEGTOK1 special_tokens section".into());
+        }
+        let mut special_tokens = Vec::with_capacity(special_len.min(cap_bound));
         for _ in 0..special_len {
-            let id = read_u32(buf, &mut p);
-            let len = read_u16(buf, &mut p) as usize;
-            let s = std::str::from_utf8(&buf[p..p + len])
+            let id = read_u32(buf, &mut p)?;
+            let len = read_u16(buf, &mut p)? as usize;
+            let end = p
+                .checked_add(len)
+                .filter(|&e| e <= buf.len())
+                .ok_or_else(|| "truncated AEGTOK1 special token entry".to_string())?;
+            let s = std::str::from_utf8(&buf[p..end])
                 .map_err(|e| format!("bad special utf8: {e}"))?
                 .to_string();
-            p += len;
+            p = end;
             special_tokens.push((s, id));
         }
 
@@ -1665,5 +1712,49 @@ mod tests {
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
         assert!(ids.len() >= 8000, "expected >= 8000 tokens, got {}", ids.len());
         eprintln!("8K-token encode ({} tokens): {:.2} ms", ids.len(), elapsed_ms);
+    }
+
+    #[test]
+    fn from_bytes_rejects_truncated_and_corrupt_buffers() {
+        let mut tok = AegonTokenizer {
+            vocab: vec!["a".into(), "b".into(), "ab".into()],
+            token_to_id: HashMap::new(),
+            merges: HashMap::new(),
+            special_tokens: vec![("<eos>".into(), 2)],
+            byte_tokens: [0; 256],
+            bos_id: 0,
+            eos_id: 2,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: PreTokenizer::ByteLevelCl100kBase,
+        };
+        tok.merges.insert((0, 1), (0, 2));
+        let valid = tok.to_bytes();
+        assert!(AegonTokenizer::from_bytes(&valid).is_ok());
+
+        // Every truncation strictly before the trailing flags byte must return Err (no panic).
+        for cut in 0..valid.len() - 1 {
+            assert!(
+                AegonTokenizer::from_bytes(&valid[..cut]).is_err(),
+                "expected Err for truncation at {cut}/{}",
+                valid.len()
+            );
+        }
+
+        // Bogus huge vocab_len / merges_len / special_len must fail without OOM or panic.
+        for field_off in [8usize, 12, 16] {
+            let mut corrupt = valid.clone();
+            corrupt[field_off..field_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(
+                AegonTokenizer::from_bytes(&corrupt).is_err(),
+                "expected Err for u32::MAX at offset {field_off}"
+            );
+        }
+
+        // Bogus vocab entry string length extending past EOF.
+        let mut bad_str = valid.clone();
+        let vocab_start = 28 + 256 * 4;
+        bad_str[vocab_start..vocab_start + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(AegonTokenizer::from_bytes(&bad_str).is_err());
     }
 }

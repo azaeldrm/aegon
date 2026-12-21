@@ -171,6 +171,7 @@ struct PendingDevAux {
     count: usize,
     handle: u64,
     byte_offset: u64,
+    buf_size: usize,
 }
 
 /// GPU Vulkan Compute runner for 5-layer DSpark parallel block speculative drafters.
@@ -715,11 +716,14 @@ impl DSparkVulkanDrafter {
                 start_pos, count, self.max_ctx
             ));
         }
+        let buf_size = (view.byte_offset as usize)
+            .saturating_add(view.rows.saturating_mul(view.row_stride_bytes));
         self.pending_dev_aux = Some(PendingDevAux {
             start_pos,
             count,
             handle: view.handle,
             byte_offset: view.byte_offset,
+            buf_size,
         });
         Ok(())
     }
@@ -730,7 +734,7 @@ impl DSparkVulkanDrafter {
         let Some(p) = self.pending_dev_aux.take() else {
             return Ok(());
         };
-        self.ingest_aux_device(p.start_pos, p.count, p.handle, p.byte_offset)
+        self.ingest_aux_device_with_size(p.start_pos, p.count, p.handle, p.byte_offset, p.buf_size)
     }
 
     /// Immediately ingest `count` aux-hidden rows from an on-device F32 buffer (zero readback).
@@ -740,6 +744,19 @@ impl DSparkVulkanDrafter {
         count: usize,
         handle: u64,
         byte_offset: u64,
+    ) -> Result<(), String> {
+        let buf_size = (byte_offset as usize)
+            .saturating_add(count.saturating_mul(self.cfg.aux_dim() * 4));
+        self.ingest_aux_device_with_size(start_pos, count, handle, byte_offset, buf_size)
+    }
+
+    fn ingest_aux_device_with_size(
+        &mut self,
+        start_pos: usize,
+        count: usize,
+        handle: u64,
+        byte_offset: u64,
+        buf_size: usize,
     ) -> Result<(), String> {
         if count == 0 {
             return Ok(());
@@ -761,7 +778,7 @@ impl DSparkVulkanDrafter {
             let chunk = (count - off).min(MAX_AUX_CHUNK);
             let chunk_byte_off = byte_offset + (off * aux_dim * 4) as u64;
             vk.begin_batch()?;
-            self.record_ingest_device_cmds(start_pos + off, chunk, handle, chunk_byte_off)?;
+            self.record_ingest_device_cmds(start_pos + off, chunk, handle, chunk_byte_off, buf_size)?;
             vk.submit_and_wait()?;
             off += chunk;
         }
@@ -803,8 +820,10 @@ impl DSparkVulkanDrafter {
         if self.aux_upload_buf.is_none() {
             self.aux_upload_buf = Some(vk.alloc_buffer(need_bytes, true)?);
         }
-        let up_handle = self.aux_upload_buf.as_ref().unwrap().buffer;
-        let up_mapped = self.aux_upload_buf.as_ref().unwrap().mapped;
+        let up_buf = self.aux_upload_buf.as_ref().unwrap();
+        let up_handle = up_buf.buffer;
+        let up_size = up_buf.size;
+        let up_mapped = up_buf.mapped;
         let mut off = 0usize;
         while off < count {
             let chunk = (count - off).min(MAX_AUX_CHUNK);
@@ -817,7 +836,7 @@ impl DSparkVulkanDrafter {
                 );
             }
             vk.begin_batch()?;
-            self.record_ingest_device_cmds(start_pos + off, chunk, up_handle, 0)?;
+            self.record_ingest_device_cmds(start_pos + off, chunk, up_handle, 0, up_size)?;
             vk.submit_and_wait()?;
             off += chunk;
         }
@@ -900,6 +919,7 @@ impl DSparkVulkanDrafter {
         count: usize,
         handle: u64,
         byte_offset: u64,
+        buf_size: usize,
     ) -> Result<(), String> {
         debug_assert!(count > 0 && count <= MAX_AUX_CHUNK);
         debug_assert_eq!(byte_offset % 16, 0);
@@ -911,12 +931,16 @@ impl DSparkVulkanDrafter {
         let kv_u = (c.num_key_value_heads * c.head_dim) as u32;
         let b_u = count as u32;
         let src_x_f32_off = (byte_offset / 4) as u32;
+        debug_assert!(
+            buf_size >= (byte_offset as usize).saturating_add(count * c.aux_dim() * 4),
+            "DSparkVulkanDrafter borrowed aux buf_size={buf_size} smaller than required range"
+        );
 
         // Borrow target's VkBuffer handle for the duration of this command recording (never freed).
         let aux_ref = VkBuf {
             buffer: handle,
             memory: 0,
-            size: 0,
+            size: buf_size,
             mapped: ptr::null_mut(),
         };
 
@@ -1766,7 +1790,13 @@ impl DSparkVulkanDrafter {
         let rec_res = (|| -> Result<(), String> {
             vk.begin_batch()?;
             if let Some(p) = pending {
-                self.record_ingest_device_cmds(p.start_pos, p.count, p.handle, p.byte_offset)?;
+                self.record_ingest_device_cmds(
+                    p.start_pos,
+                    p.count,
+                    p.handle,
+                    p.byte_offset,
+                    p.buf_size,
+                )?;
             }
             self.record_block_layers_cmds(p_after_pending)?;
             self.record_lm_head_cmds(k_keep)?;
