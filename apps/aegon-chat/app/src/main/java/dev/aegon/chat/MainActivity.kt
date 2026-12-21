@@ -28,7 +28,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.aegon.chat.chat.ChatController
 import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.models.DownloadSpec
-import dev.aegon.chat.engine.DownloadPackChoice
 import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.settings.ThemeMode
@@ -177,25 +176,19 @@ class MainActivity : ComponentActivity() {
             tab = AppTab.CHAT
           },
           onDeleteModel = { chatApp.deleteModel(it) },
-          onOptimizeModel = { model ->
-            runWithNotificationPermissionCheck { chatApp.optimizeExistingModel(model, settings.profile) }
-          },
           onGetPreset = { preset ->
             runWithNotificationPermissionCheck {
-              chatApp.startDownloadAndPack(preset.toDownloadSpec(settings.profile), settings.downloadPackChoice)
+              chatApp.startDownload(preset.toDownloadSpec(settings.profile))
             }
           },
           onGetLink = { spec ->
             runWithNotificationPermissionCheck {
-              chatApp.startDownloadAndPack(spec, settings.downloadPackChoice)
+              chatApp.startDownload(spec)
             }
           },
           onImportFile = importFile,
           onPause = { chatApp.pauseActiveTransfer() },
           onCancel = { chatApp.cancelActiveTransfer() },
-          onResumeOptimize = {
-            runWithNotificationPermissionCheck { chatApp.resumePausedPack() }
-          },
           onRetry = {
             runWithNotificationPermissionCheck { chatApp.retryFailedTransfer() }
           },
@@ -209,18 +202,13 @@ class MainActivity : ComponentActivity() {
                 expectedBytes = pending.expectedBytes,
               )
             runWithNotificationPermissionCheck {
-              chatApp.startDownloadAndPack(spec, settings.downloadPackChoice)
+              chatApp.startDownload(spec)
             }
           },
           onDiscardDownload = { chatApp.clearPendingDownload(it) },
-          onProfileChange = { chatApp.updateDownloadPackChoice(DownloadPackChoice.of(it)) },
+          onProfileChange = { chatApp.updateProfile(it) },
           onRescan = { chatApp.refreshModels(adoptExternal = true) },
           onDismissNotice = { chatApp.dismissBanner() },
-          onGetImageSupport = { model, preset ->
-            runWithNotificationPermissionCheck {
-              chatApp.getImageSupport(model, preset)
-            }
-          },
         )
 
         LaunchedEffect(requestedTab) {
@@ -323,7 +311,7 @@ class MainActivity : ComponentActivity() {
                       modifier = modifier,
                       problem = modelState.errorMessage,
                       progress = if (modelState.transfer != null || modelState.pausedDownloads.isNotEmpty()) {
-                        { TransferSection(modelState, settings.profile, modelsActions) }
+                        { TransferSection(modelState, modelsActions) }
                       } else {
                         null
                       },

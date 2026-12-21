@@ -34,27 +34,22 @@ class ModelStoreTest {
   }
 
   @Test
-  fun listsArbitraryGgufAndAegonFilesWhileIgnoringPartAndSidecars() {
-    File(modelsDir, "gemma-4-E2B-it-Q4_K_M.gguf").writeBytes(ByteArray(1024))
+  fun listsAegonFilesOnlyAndSafelyIgnoresLegacyGgufPartAndSidecars() {
     File(modelsDir, "gemma-4-E2B-it-q3_m.aegon").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen4-35B-A3B-Q2_G32.aegon").writeBytes(ByteArray(2048))
-    // Must be ignored:
-    File(modelsDir, "Qwen3.5-2B-Q4_K_M.gguf.part").writeBytes(ByteArray(256))
-    File(modelsDir, "Qwen3.5-2B-Q4_K_M.gguf.part.meta").writeText("url=https://example.com/a.gguf\n")
-    File(modelsDir, ".hidden.gguf").writeBytes(ByteArray(100))
+    // Legacy GGUF files and sidecars on disk must be silently ignored without crashing:
+    File(modelsDir, "gemma-4-E2B-it-Q4_K_M.gguf").writeBytes(ByteArray(1024))
+    File(modelsDir, "Qwen3.5-2B-mmproj-F16.gguf").writeBytes(ByteArray(512))
+    File(modelsDir, "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf").writeBytes(ByteArray(1000))
+    File(modelsDir, "Qwen3.5-2B-q3_m.aegon.part").writeBytes(ByteArray(256))
+    File(modelsDir, "Qwen3.5-2B-q3_m.aegon.part.meta").writeText("url=https://example.com/a.aegon\n")
+    File(modelsDir, ".hidden.aegon").writeBytes(ByteArray(100))
     File(modelsDir, "notes.txt").writeText("ignore me")
 
     val installed = store.listInstalled()
-    assertEquals(3, installed.size)
+    assertEquals(2, installed.size)
 
     val byName = installed.associateBy { it.fileName }
-    val gguf = byName["gemma-4-E2B-it-Q4_K_M.gguf"]!!
-    assertEquals(ModelFormat.GGUF, gguf.format)
-    assertEquals(1024L, gguf.sizeBytes)
-    assertEquals("Gemma 4 E2B", gguf.familyLabel)
-    assertEquals("Q4_K_M", gguf.quantTag)
-    assertNull(gguf.presetId)
-
     val aegon = byName["gemma-4-E2B-it-q3_m.aegon"]!!
     assertEquals(ModelFormat.AEGON, aegon.format)
     assertEquals(512L, aegon.sizeBytes)
@@ -70,63 +65,23 @@ class ModelStoreTest {
   }
 
   @Test
-  fun groupsSplitGgufShardsAsSingleModelLoadedViaFirstShard() {
-    val s1 = File(modelsDir, "Qwen4-35B-A3B-Q2_K-00001-of-00003.gguf").apply { writeBytes(ByteArray(1000)) }
-    val s2 = File(modelsDir, "Qwen4-35B-A3B-Q2_K-00002-of-00003.gguf").apply { writeBytes(ByteArray(1500)) }
-    val s3 = File(modelsDir, "Qwen4-35B-A3B-Q2_K-00003-of-00003.gguf").apply { writeBytes(ByteArray(700)) }
-
-    val installed = store.listInstalled()
-    assertEquals(1, installed.size)
-    val model = installed.first()
-    assertEquals(s1.name, model.id)
-    assertEquals(s1.canonicalPath, model.file.canonicalPath)
-    assertEquals(listOf(s1, s2, s3).map { it.name }, model.allFiles.map { it.name })
-    assertEquals(3200L, model.sizeBytes)
-    assertEquals(3, model.shardCount)
-    assertTrue(model.completeShards)
-    assertEquals("Qwen4-35B-A3B", model.familyLabel)
-    assertEquals("Q2_K", model.quantTag)
-
-    // Deleting a split model deletes all shards.
-    assertTrue(store.deleteModel(model.id))
-    assertFalse(s1.exists())
-    assertFalse(s2.exists())
-    assertFalse(s3.exists())
-    assertTrue(store.listInstalled().isEmpty())
-  }
-
-  @Test
-  fun marksIncompleteSplitGgufShardsAccurately() {
-    File(modelsDir, "BigModel-Q4_K_M-00001-of-00002.gguf").writeBytes(ByteArray(500))
-    val installed = store.listInstalled()
-    assertEquals(1, installed.size)
-    assertFalse(installed.first().completeShards)
-    assertEquals(2, installed.first().shardCount)
-  }
-
-  @Test
-  fun adoptsExternalModelsFromRootAndModelsSubdirIgnoringParts() {
-    val extRootModel = File(externalDir, "Qwen3.5-2B-q3_s.aegon").apply { writeBytes(ByteArray(300)) }
+  fun adoptsExternalAegonModelsOnlyIgnoringGgufAndParts() {
+    val extRootModel = File(externalDir, "Qwen3.5-2B-q3_m.aegon").apply { writeBytes(ByteArray(300)) }
     val extSubDir = File(externalDir, "models").apply { mkdirs() }
-    val extSubModel = File(extSubDir, "custom-q2_m.aegon").apply { writeBytes(ByteArray(400)) }
-    val extShard1 = File(extSubDir, "MoE-Q2_K-00001-of-00002.gguf").apply { writeBytes(ByteArray(200)) }
-    val extShard2 = File(extSubDir, "MoE-Q2_K-00002-of-00002.gguf").apply { writeBytes(ByteArray(250)) }
-    val extPart = File(externalDir, "in-progress.gguf.part").apply { writeBytes(ByteArray(100)) }
+    val extSubModel = File(extSubDir, "custom-q4.aegon").apply { writeBytes(ByteArray(400)) }
+    val extGguf = File(extSubDir, "legacy-Q4_K_M.gguf").apply { writeBytes(ByteArray(200)) }
+    val extPart = File(externalDir, "in-progress.aegon.part").apply { writeBytes(ByteArray(100)) }
 
     val adoption = store.adoptExternalModels()
-    assertEquals(4, adoption.adoptedFiles.size)
+    assertEquals(2, adoption.adoptedFiles.size)
     assertTrue(adoption.skippedFiles.isEmpty())
     assertFalse(extRootModel.exists())
     assertFalse(extSubModel.exists())
-    assertFalse(extShard1.exists())
-    assertFalse(extShard2.exists())
+    assertTrue("External .gguf file must be ignored", extGguf.exists())
     assertTrue("External .part file must remain untouched", extPart.exists())
 
     val installed = store.listInstalled()
-    assertEquals(3, installed.size)
-    val moe = installed.first { it.shardCount == 2 }
-    assertTrue(moe.completeShards)
-    assertEquals(450L, moe.sizeBytes)
+    assertEquals(listOf("custom-q4.aegon", "Qwen3.5-2B-q3_m.aegon"), installed.map { it.fileName })
   }
 
   @Test
@@ -144,52 +99,40 @@ class ModelStoreTest {
   }
 
   @Test
-  fun persistsAndUpdatesActiveModelSelectionAcrossDeletes() {
-    File(modelsDir, "a-model.gguf").writeBytes(ByteArray(100))
+  fun persistsAndUpdatesActiveModelSelectionAcrossDeletesAndLegacyGgufPref() {
+    File(modelsDir, "legacy-old.gguf").writeBytes(ByteArray(100))
+    File(modelsDir, "a-model.aegon").writeBytes(ByteArray(100))
     File(modelsDir, "b-model.aegon").writeBytes(ByteArray(200))
 
-    // Defaults to first installed when none explicitly persisted yet.
-    assertEquals("a-model.gguf", store.activeModel()?.id)
+    // Stored preference pointing to an old ignored .gguf falls back cleanly to first .aegon.
+    activePref.setActiveModelId("legacy-old.gguf")
+    assertEquals("a-model.aegon", store.activeModel()?.id)
 
     assertTrue(store.setActiveModel("b-model.aegon"))
     assertEquals("b-model.aegon", activePref.getActiveModelId())
     assertEquals("b-model.aegon", store.activeModel()?.id)
 
-    assertFalse(store.setActiveModel("nonexistent.gguf"))
+    assertFalse(store.setActiveModel("nonexistent.aegon"))
+    assertFalse(store.setActiveModel("legacy-old.gguf"))
 
     // Deleting active model falls back cleanly to remaining model.
     assertTrue(store.deleteModel("b-model.aegon"))
-    assertEquals("a-model.gguf", activePref.getActiveModelId())
-    assertEquals("a-model.gguf", store.activeModel()?.id)
+    assertEquals("a-model.aegon", activePref.getActiveModelId())
+    assertEquals("a-model.aegon", store.activeModel()?.id)
 
     val idle = store.idleState()
     assertEquals(1, idle.installed.size)
     assertNotNull(idle.activeModel)
-    assertEquals("a-model.gguf", idle.activeModel!!.id)
+    assertEquals("a-model.aegon", idle.activeModel!!.id)
 
     // Deleting last model clears active selection.
-    assertTrue(store.deleteModel("a-model.gguf"))
+    assertTrue(store.deleteModel("a-model.aegon"))
     assertNull(activePref.getActiveModelId())
     assertNull(store.activeModel())
   }
 
   @Test
-  fun deletingLegacyPresetGgufAlsoDeletesCompanionVisionFile() {
-    val mainName = "Qwen3.5-2B-Q4_K_M.gguf"
-    val visionName = "Qwen3.5-2B-mmproj-F16.gguf"
-    val mainFile = File(modelsDir, mainName).apply { writeBytes(ByteArray(512)) }
-    val visionFile = File(modelsDir, visionName).apply { writeBytes(ByteArray(256)) }
-    val visionPart = File(modelsDir, "$visionName${ModelDownloader.PART_SUFFIX}").apply { writeBytes(ByteArray(64)) }
-
-    assertEquals(listOf(mainName), store.listInstalled().map { it.fileName })
-    assertTrue(store.deleteModel(mainName))
-    assertFalse(mainFile.exists())
-    assertFalse(visionFile.exists())
-    assertFalse(visionPart.exists())
-  }
-
-  @Test
-  fun flagsGranite8BAsVulkanOnlyAndMatchesEmbeddedVisionPresets() {
+  fun flagsGranite8BAsVulkanOnly() {
     File(modelsDir, "granite-4.2-8b-q4.aegon").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen3.5-2B-q3_m.aegon").writeBytes(ByteArray(512))
 
@@ -197,11 +140,9 @@ class ModelStoreTest {
     val granite8b = requireNotNull(byName["granite-4.2-8b-q4.aegon"])
     assertTrue(granite8b.vulkanOnly)
     assertEquals(ModelCatalog.GRANITE_42_8B.id, granite8b.presetId)
-    assertNull(ModelCatalog.visionPresetFor(granite8b))
 
     val qwen2b = requireNotNull(byName["Qwen3.5-2B-q3_m.aegon"])
     assertFalse(qwen2b.vulkanOnly)
-    assertEquals(ModelCatalog.QWEN_35_2B, ModelCatalog.visionPresetFor(qwen2b))
   }
 
   @Test

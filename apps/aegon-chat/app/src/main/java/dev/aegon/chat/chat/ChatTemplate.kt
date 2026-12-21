@@ -20,8 +20,8 @@ data class FormatChatOptions(
 )
 
 /**
- * Chat prompt templates for Aegon-supported GGUF and `.aegon` models
- * (Gemma 4, Qwen3.5, Qwen4 MoE, ChatML).
+ * Chat prompt templates for Aegon-supported `.aegon` models
+ * (Gemma 4, Qwen3.5, Qwen4 MoE, LFM3, MiniCPM5, Granite 4.2, ChatML).
  *
  * Ports `bindings/expo-aegon/src/chatTemplate.ts` exactly.
  */
@@ -47,7 +47,7 @@ object ChatTemplate {
   }
 
   /**
-   * Infer the chat template family from a GGUF / `.aegon` model filename or path.
+   * Infer the chat template family from an `.aegon` model filename or path.
    * Always returns a concrete family (never [ChatTemplateFamily.AUTO]).
    */
   fun detect(modelPath: String?): ChatTemplateFamily {

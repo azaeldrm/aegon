@@ -16,7 +16,6 @@ import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
-import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.theme.Aegon
@@ -83,12 +82,12 @@ class ChatScreensTest {
   @Test
   fun firstRun() {
     harness.each("first-run", Look.ALL) { Chat(model = null) }
-    harness.each("first-run-optimizing") {
+    harness.each("first-run-downloading") {
       FirstRunPane(
         device = SampleData.device,
         onBrowse = {},
         onImport = {},
-        progress = { TransferSection(SampleData.optimizing, PackProfile.Q3_M, SampleData.modelsActions) },
+        progress = { TransferSection(SampleData.downloading, SampleData.modelsActions) },
       )
     }
     harness.assertClean()

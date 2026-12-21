@@ -2,28 +2,12 @@ package dev.aegon.chat.models
 
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.PackProfile
-import java.io.File
 import java.net.URI
 import java.net.URLDecoder
 import java.util.Locale
 
 enum class ModelFormat(val extension: String, val displayName: String) {
-  GGUF(".gguf", "GGUF"),
   AEGON(".aegon", "AEGON"),
-}
-
-data class VisionFileSpec(
-  val url: String,
-  val fileName: String,
-  val expectedBytes: Long,
-  val expectedSha256: String,
-) {
-  fun toDownloadSpec(): DownloadSpec = DownloadSpec(
-    url = url,
-    fileName = fileName,
-    expectedBytes = expectedBytes,
-    expectedSha256 = expectedSha256,
-  )
 }
 
 enum class DrafterFormat(val weightsFileName: String) {
@@ -70,11 +54,10 @@ data class DownloadSpec(
   val fileName: String,
   val expectedBytes: Long? = null,
   val expectedSha256: String? = null,
-  val vision: VisionFileSpec? = null,
   val drafter: DrafterSpec? = null,
 ) {
   val totalExpectedBytes: Long?
-    get() = expectedBytes?.let { it + (vision?.expectedBytes ?: 0L) + (drafter?.expectedBytes ?: 0L) }
+    get() = expectedBytes?.let { it + (drafter?.expectedBytes ?: 0L) }
 }
 
 data class ModelPreset(
@@ -87,7 +70,6 @@ data class ModelPreset(
   val sizeBytes: Long,
   val sha256: String? = null,
   val format: ModelFormat = ModelFormat.AEGON,
-  val vision: VisionFileSpec? = null,
   val hasEmbeddedVision: Boolean = false,
   val drafter: DrafterSpec? = null,
   val artifacts: Map<PackProfile, PrebuiltArtifact> = emptyMap(),
@@ -95,7 +77,7 @@ data class ModelPreset(
   val minFreeRamBytes: Long? = null,
 ) {
   val supportsVision: Boolean
-    get() = hasEmbeddedVision || vision != null
+    get() = hasEmbeddedVision
 
   val availableProfiles: List<PackProfile>
     get() = artifacts.keys.toList()
@@ -116,11 +98,11 @@ data class ModelPreset(
 
   fun totalDownloadBytes(profile: PackProfile): Long {
     val mainBytes = artifactFor(profile)?.sizeBytes ?: sizeBytes
-    return mainBytes + (vision?.expectedBytes ?: 0L) + (drafter?.expectedBytes ?: 0L)
+    return mainBytes + (drafter?.expectedBytes ?: 0L)
   }
 
   val totalDownloadBytes: Long
-    get() = sizeBytes + (vision?.expectedBytes ?: 0L) + (drafter?.expectedBytes ?: 0L)
+    get() = sizeBytes + (drafter?.expectedBytes ?: 0L)
 
   fun toDownloadSpec(profile: PackProfile = PackProfile.DEFAULT): DownloadSpec {
     val art = artifactFor(profile)
@@ -130,7 +112,6 @@ data class ModelPreset(
         fileName = art.fileName,
         expectedBytes = art.sizeBytes,
         expectedSha256 = art.sha256,
-        vision = vision,
         drafter = drafter,
       )
     } else {
@@ -139,7 +120,6 @@ data class ModelPreset(
         fileName = fileName,
         expectedBytes = sizeBytes,
         expectedSha256 = sha256,
-        vision = vision,
         drafter = drafter,
       )
     }
@@ -155,7 +135,6 @@ data class ModelPreset(
  */
 object Wave1Artifacts {
   const val ORG_BASE_URL = "https://huggingface.co/AegonInfer"
-  const val TODO_SHA = "TODO_SHA_FILL_FROM_HFP_PACK"
 
   data class FileDigest(val bytes: Long, val sha256: String)
 
@@ -177,7 +156,7 @@ object Wave1Artifacts {
     sha256 = "fb5409602a4e8d2906842f448a4682003b24f8d419e641d1b75902338179a2a8",
   )
 
-  // --- Qwen3.5 & Gemma 4 BF16+mmproj `.aegon` packs (embedded vision, verified exact digests) ---
+  // --- Qwen3.5 & Gemma 4 BF16 `.aegon` packs (embedded vision, verified exact digests) ---
   val QWEN_35_2B_Q3_M = FileDigest(
     bytes = 1_635_290_368L,
     sha256 = "a735f6281805bb6ccd94c13b0a70ed24629ecbae1ce2616a3ca6979ca83f4351",
@@ -277,20 +256,10 @@ object Wave1Artifacts {
 
 /**
  * Curated Wave 1 dense models published as prebuilt `.aegon` archives under `AegonInfer` on
- * Hugging Face. Qwen3.5 and Gemma 4 archives embed vision (`--mmproj`) and ship direct-file
- * speculative drafters (`drafter/config.json` + `drafter/mtp.safetensors` or `model.safetensors`).
+ * Hugging Face. Qwen3.5 and Gemma 4 archives embed vision and ship direct-file speculative
+ * drafters (`drafter/config.json` + `drafter/mtp.safetensors` or `model.safetensors`).
  */
 object ModelCatalog {
-  private data class LegacyVisionCompanion(val fileName: String, val expectedBytes: Long)
-
-  // Kept so existing GGUF + separate mmproj installs continue to optimize and clean up cleanly.
-  private val legacyVisionCompanions: Map<String, LegacyVisionCompanion> = mapOf(
-    "gemma-4-e2b-it-q4_k_m.gguf" to LegacyVisionCompanion("gemma-4-E2B-it-mmproj-F16.gguf", 985_654_080L),
-    "gemma-4-e4b-it-q4_k_m.gguf" to LegacyVisionCompanion("gemma-4-E4B-it-mmproj-F16.gguf", 990_372_672L),
-    "qwen3.5-2b-q4_k_m.gguf" to LegacyVisionCompanion("Qwen3.5-2B-mmproj-F16.gguf", 668_227_264L),
-    "qwen3.5-4b-q4_k_m.gguf" to LegacyVisionCompanion("Qwen3.5-4B-mmproj-F16.gguf", 672_423_616L),
-  )
-
   private fun presetOf(
     id: String,
     displayName: String,
@@ -316,7 +285,6 @@ object ModelCatalog {
       sizeBytes = defaultArt.sizeBytes,
       sha256 = defaultArt.sha256,
       format = ModelFormat.AEGON,
-      vision = null,
       hasEmbeddedVision = hasEmbeddedVision,
       drafter = drafter,
       artifacts = byProfile,
@@ -518,26 +486,12 @@ object ModelCatalog {
         preset.artifacts.values.any { it.fileName.equals(fileName, ignoreCase = true) }
     }
 
-  fun byVisionFileName(fileName: String, catalog: List<ModelPreset> = presets): ModelPreset? =
-    catalog.firstOrNull { it.vision?.fileName?.equals(fileName, ignoreCase = true) == true }
-
-  fun byAnyFileName(fileName: String, catalog: List<ModelPreset> = presets): ModelPreset? =
-    byFileName(fileName, catalog) ?: byVisionFileName(fileName, catalog)
-
   fun byUrl(url: String, catalog: List<ModelPreset> = presets): ModelPreset? {
     val trimmed = url.trim()
     return catalog.firstOrNull { preset ->
       preset.url == trimmed || preset.artifacts.values.any { it.url == trimmed }
     }
   }
-
-  fun byVisionUrl(url: String, catalog: List<ModelPreset> = presets): ModelPreset? {
-    val trimmed = url.trim()
-    return catalog.firstOrNull { it.vision?.url == trimmed }
-  }
-
-  fun byAnyUrl(url: String, catalog: List<ModelPreset> = presets): ModelPreset? =
-    byUrl(url, catalog) ?: byVisionUrl(url, catalog)
 
   fun artifactByUrl(url: String, catalog: List<ModelPreset> = presets): Pair<ModelPreset, PrebuiltArtifact>? {
     val trimmed = url.trim()
@@ -561,20 +515,14 @@ object ModelCatalog {
     artifactByUrl(trimmed, catalog)?.let { (preset, art) ->
       return preset.toDownloadSpec(art.profile)
     }
-    return byAnyUrl(trimmed, catalog)?.toDownloadSpec()
+    return byUrl(trimmed, catalog)?.toDownloadSpec()
   }
 
   fun downloadSpecByFileName(fileName: String, catalog: List<ModelPreset> = presets): DownloadSpec? {
     artifactByFileName(fileName, catalog)?.let { (preset, art) ->
       return preset.toDownloadSpec(art.profile)
     }
-    return byAnyFileName(fileName, catalog)?.toDownloadSpec()
-  }
-
-  /** Returns the matching vision-capable preset for an installed model, if any. */
-  fun visionPresetFor(model: InstalledModel): ModelPreset? {
-    val short = model.shortName
-    return presets.firstOrNull { it.supportsVision && it.shortName == short }
+    return byFileName(fileName, catalog)?.toDownloadSpec()
   }
 
   /**
@@ -585,41 +533,13 @@ object ModelCatalog {
     val trimmed = fileNameOrShortName.trim()
     if (trimmed.isEmpty()) return false
     byFileName(trimmed, catalog)?.let { return it.vulkanOnly }
-    val normalizedShort = if (
-      trimmed.lowercase(Locale.US).endsWith(ModelFormat.AEGON.extension) ||
-      trimmed.lowercase(Locale.US).endsWith(ModelFormat.GGUF.extension)
-    ) {
+    val normalizedShort = if (trimmed.lowercase(Locale.US).endsWith(ModelFormat.AEGON.extension)) {
       ModelNaming.shortNameForFile(trimmed)
     } else {
       ModelNaming.shortName(trimmed)
     }
     return catalog.any { it.vulkanOnly && it.shortName == normalizedShort }
   }
-
-  /**
-   * Returns a companion vision file in [modelsDir] for [fileName] if one exists at its full
-   * expected byte size. Supports both explicit [ModelPreset.vision] specs and legacy pre-Wave-1
-   * GGUF + separate `mmproj` installs.
-   */
-  fun companionVisionFile(
-    modelsDir: File,
-    fileName: String,
-    catalog: List<ModelPreset> = presets,
-  ): File? {
-    val preset = byFileName(fileName, catalog)
-    val vision = preset?.vision
-    if (vision != null) {
-      val candidate = File(modelsDir, vision.fileName)
-      return candidate.takeIf { it.isFile && it.length() == vision.expectedBytes }
-    }
-    val legacy = legacyVisionCompanions[fileName.lowercase(Locale.US)] ?: return null
-    val candidate = File(modelsDir, legacy.fileName)
-    return candidate.takeIf { it.isFile && it.length() == legacy.expectedBytes }
-  }
-
-  /** Returns the companion vision filename for a legacy GGUF file (for cleanup on delete), if any. */
-  internal fun legacyCompanionVisionFileName(fileName: String): String? =
-    legacyVisionCompanions[fileName.lowercase(Locale.US)]?.fileName
 
   /** Returns the drafter spec associated with [fileName] in [catalog], if any. */
   fun drafterSpecForFileName(
@@ -641,12 +561,17 @@ sealed interface UrlValidationResult {
 }
 
 /**
- * Validates custom model download URLs:
+ * Validates custom model download URLs and local filenames:
  * - HTTPS only (rejects `http://` cleartext and non-HTTPS schemes)
  * - Valid host
- * - Path filename (ignoring query string and fragment) must end in `.gguf` or `.aegon`
+ * - Path filename (ignoring query string and fragment) must end in `.aegon`
+ * - Rejects `.gguf` links/files with a clear message pointing users to `aegon-pack`
  */
 object ModelUrlValidator {
+  const val GGUF_EXTENSION = ".gguf"
+  const val GGUF_NOT_SUPPORTED_MESSAGE =
+    "Aegon Bench installs .aegon models only. Pack GGUF files on a PC with aegon-pack, then use the .aegon link or import the file."
+
   fun validate(rawUrl: String): UrlValidationResult =
     validateInternal(rawUrl = rawUrl, allowHttp = false)
 
@@ -676,6 +601,10 @@ object ModelUrlValidator {
     val fileName = deriveFileName(trimmed)
       ?: return UrlValidationResult.Invalid("The link does not end with a file name.")
 
+    if (isGgufFileName(fileName)) {
+      return UrlValidationResult.Invalid(GGUF_NOT_SUPPORTED_MESSAGE)
+    }
+
     val format = formatForFileName(fileName)
       ?: return UrlValidationResult.Invalid("This link does not point to a supported model file.")
 
@@ -685,6 +614,19 @@ object ModelUrlValidator {
       format = format,
     )
   }
+
+  /**
+   * Validates a local file selected for import. Returns `null` if the file is a supported
+   * `.aegon` model, or an error message if it is a `.gguf` file or unsupported format.
+   */
+  fun validateLocalFileName(fileName: String): String? = when {
+    isGgufFileName(fileName) -> GGUF_NOT_SUPPORTED_MESSAGE
+    formatForFileName(fileName) == ModelFormat.AEGON -> null
+    else -> "This file is not a model Aegon can run."
+  }
+
+  fun isGgufFileName(fileName: String): Boolean =
+    fileName.trim().lowercase(Locale.US).endsWith(GGUF_EXTENSION)
 
   /**
    * Derives the decoded filename from the URL path, ignoring query strings (`?`) and fragments (`#`).
@@ -713,12 +655,8 @@ object ModelUrlValidator {
   }
 
   fun formatForFileName(fileName: String): ModelFormat? {
-    val lower = fileName.lowercase(Locale.US)
-    return when {
-      lower.endsWith(ModelFormat.GGUF.extension) -> ModelFormat.GGUF
-      lower.endsWith(ModelFormat.AEGON.extension) -> ModelFormat.AEGON
-      else -> null
-    }
+    val lower = fileName.trim().lowercase(Locale.US)
+    return if (lower.endsWith(ModelFormat.AEGON.extension)) ModelFormat.AEGON else null
   }
 
   /**

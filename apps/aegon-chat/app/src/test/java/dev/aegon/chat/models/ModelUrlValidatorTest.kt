@@ -12,34 +12,65 @@ class ModelUrlValidatorTest {
   private val hexSha256Regex = Regex("^[0-9a-f]{64}$")
 
   @Test
-  fun acceptsHttpsGgufAndAegonUrlsIgnoringQueryStringAndFragment() {
-    val gguf = ModelUrlValidator.validate(
-      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf?download=true#top",
-    )
-    assertTrue("Expected Valid, got $gguf", gguf is UrlValidationResult.Valid)
-    gguf as UrlValidationResult.Valid
-    assertEquals("Qwen3.5-2B-Q4_K_M.gguf", gguf.fileName)
-    assertEquals(ModelFormat.GGUF, gguf.format)
-
+  fun acceptsHttpsAegonUrlsIgnoringQueryStringAndFragment() {
     val aegon = ModelUrlValidator.validate(
-      "https://example.org/builds/gemma-4-E2B-it-q3_m.AEGON?token=abc123",
+      "https://example.org/builds/gemma-4-E2B-it-q3_m.AEGON?token=abc123#top",
     )
     assertTrue("Expected Valid, got $aegon", aegon is UrlValidationResult.Valid)
     aegon as UrlValidationResult.Valid
     assertEquals("gemma-4-E2B-it-q3_m.AEGON", aegon.fileName)
     assertEquals(ModelFormat.AEGON, aegon.format)
+
+    val resolved = ModelUrlValidator.resolveDownloadSpec(
+      "https://example.org/builds/custom-q4.aegon?download=true",
+    )
+    assertNotNull(resolved)
+    assertEquals("custom-q4.aegon", resolved!!.fileName)
+    assertEquals("https://example.org/builds/custom-q4.aegon?download=true", resolved.url)
+  }
+
+  @Test
+  fun rejectsGgufUrlsWithClearPackOnPcMessage() {
+    val ggufUrls = listOf(
+      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+      "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf?download=true#top",
+      "https://example.org/models/MODEL.GGUF",
+    )
+    for (url in ggufUrls) {
+      val res = ModelUrlValidator.validate(url)
+      assertTrue("Expected Invalid for '$url', got $res", res is UrlValidationResult.Invalid)
+      assertEquals(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE, (res as UrlValidationResult.Invalid).reason)
+      assertNull("resolveDownloadSpec must return null for .gguf URLs", ModelUrlValidator.resolveDownloadSpec(url))
+    }
+  }
+
+  @Test
+  fun localFileValidationAcceptsAegonAndRejectsGgufWithClearMessage() {
+    assertNull(ModelUrlValidator.validateLocalFileName("Qwen3.5-2B-q3_m.aegon"))
+    assertNull(ModelUrlValidator.validateLocalFileName("CUSTOM.AEGON"))
+    assertEquals(
+      ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE,
+      ModelUrlValidator.validateLocalFileName("Qwen3.5-2B-Q4_K_M.gguf"),
+    )
+    assertEquals(
+      ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE,
+      ModelUrlValidator.validateLocalFileName("model.GGUF"),
+    )
+    val other = ModelUrlValidator.validateLocalFileName("notes.txt")
+    assertNotNull(other)
+    assertFalse(other == ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE)
   }
 
   @Test
   fun rejectsCleartextHttpAndNonHttpsSchemes() {
-    val http = ModelUrlValidator.validate("http://example.com/model.gguf")
+    val http = ModelUrlValidator.validate("http://example.com/model.aegon")
     assertTrue(http is UrlValidationResult.Invalid)
     assertTrue((http as UrlValidationResult.Invalid).reason.contains("HTTPS", ignoreCase = true))
 
-    val ftp = ModelUrlValidator.validate("ftp://example.com/model.gguf")
+    val ftp = ModelUrlValidator.validate("ftp://example.com/model.aegon")
     assertTrue(ftp is UrlValidationResult.Invalid)
 
-    val file = ModelUrlValidator.validate("file:///sdcard/model.gguf")
+    val file = ModelUrlValidator.validate("file:///sdcard/model.aegon")
     assertTrue(file is UrlValidationResult.Invalid)
   }
 
@@ -50,10 +81,10 @@ class ModelUrlValidatorTest {
       "   ",
       "https://example.com/model.bin",
       "https://example.com/model.txt",
-      "https://example.com/model.gguf.part",
+      "https://example.com/model.aegon.part",
       "https://example.com/",
-      "https:///model.gguf",
-      "https://example.com/has space.gguf",
+      "https:///model.aegon",
+      "https://example.com/has space.aegon",
       "not a url",
     )
     for (url in badUrls) {
@@ -65,15 +96,15 @@ class ModelUrlValidatorTest {
   @Test
   fun derivesUrlDecodedFileNameSafely() {
     assertEquals(
-      "my model.gguf",
-      ModelUrlValidator.deriveFileName("https://example.com/files/my%20model.gguf?v=1"),
+      "my model.aegon",
+      ModelUrlValidator.deriveFileName("https://example.com/files/my%20model.aegon?v=1"),
     )
     assertNull(ModelUrlValidator.deriveFileName("https://example.com/files/.."))
-    assertNull(ModelUrlValidator.deriveFileName("https://example.com/files/foo%2Fbar.gguf"))
+    assertNull(ModelUrlValidator.deriveFileName("https://example.com/files/foo%2Fbar.aegon"))
   }
 
   @Test
-  fun wave1CatalogInvariantsHoldForAllEightPresets() {
+  fun wave1CatalogInvariantsHoldForAllEightPresetsWithZeroGguf() {
     assertEquals(8, ModelCatalog.presets.size)
 
     val seenIds = mutableSetOf<String>()
@@ -82,7 +113,8 @@ class ModelUrlValidatorTest {
     for (preset in ModelCatalog.presets) {
       assertTrue("Duplicate preset id: ${preset.id}", seenIds.add(preset.id))
       assertEquals("Preset ${preset.id} must be prebuilt AEGON", ModelFormat.AEGON, preset.format)
-      assertNull("Wave 1 presets embed vision; no separate mmproj download", preset.vision)
+      assertFalse("Preset fileName must never be GGUF: ${preset.fileName}", preset.fileName.lowercase().endsWith(".gguf"))
+      assertFalse("Preset URL must never reference GGUF: ${preset.url}", preset.url.lowercase().contains(".gguf"))
       assertTrue("Preset ${preset.id} must have at least one profile artifact", preset.artifacts.isNotEmpty())
 
       for ((profile, art) in preset.artifacts) {
@@ -92,6 +124,8 @@ class ModelUrlValidatorTest {
           art.url.startsWith("${Wave1Artifacts.ORG_BASE_URL}/"),
         )
         assertTrue("Artifact URL must use /resolve/main/: ${art.url}", art.url.contains("/resolve/main/"))
+        assertTrue("Artifact must be .aegon: ${art.fileName}", art.fileName.endsWith(".aegon"))
+        assertFalse("Artifact must not be .gguf: ${art.fileName}", art.fileName.lowercase().endsWith(".gguf"))
         val validated = ModelUrlValidator.validate(art.url)
         assertTrue("Artifact ${art.fileName} URL must validate", validated is UrlValidationResult.Valid)
         validated as UrlValidationResult.Valid
@@ -100,8 +134,8 @@ class ModelUrlValidatorTest {
         assertTrue("Duplicate artifact fileName: ${art.fileName}", seenFileNames.add(art.fileName.lowercase()))
         assertTrue("Artifact ${art.fileName} size must be > 0", art.sizeBytes > 0L)
         assertTrue(
-          "Artifact ${art.fileName} sha256 must be TODO_SHA or 64-char hex, got '${art.sha256}'",
-          art.sha256 == Wave1Artifacts.TODO_SHA || hexSha256Regex.matches(art.sha256),
+          "Artifact ${art.fileName} sha256 must be 64-char hex, got '${art.sha256}'",
+          hexSha256Regex.matches(art.sha256),
         )
 
         val resolved = ModelUrlValidator.resolveDownloadSpec(art.url)
@@ -176,13 +210,12 @@ class ModelUrlValidatorTest {
     assertEquals(6_100_000_000L, ModelCatalog.GRANITE_42_8B.minFreeRamBytes)
     assertEquals(1, ModelCatalog.presets.count { it.vulkanOnly })
 
-    // Custom URL fallback still resolves with null expectedBytes/sha256
+    // Custom .aegon URL fallback resolves with null expectedBytes/sha256
     val custom = ModelUrlValidator.resolveDownloadSpec("https://example.com/custom-q3_m.aegon?sig=1")
     assertNotNull(custom)
     assertEquals("custom-q3_m.aegon", custom!!.fileName)
     assertNull(custom.expectedBytes)
     assertNull(custom.expectedSha256)
-    assertNull(custom.vision)
     assertNull(custom.drafter)
   }
 
@@ -191,11 +224,11 @@ class ModelUrlValidatorTest {
     val missing = mutableListOf<String>()
     for (preset in ModelCatalog.presets) {
       for ((profile, art) in preset.artifacts) {
-        if (art.sha256 == Wave1Artifacts.TODO_SHA || !hexSha256Regex.matches(art.sha256)) {
+        if (!hexSha256Regex.matches(art.sha256)) {
           missing += "${preset.id}/${profile.tag} (${art.fileName})"
         }
       }
     }
-    assertTrue("Placeholder SHA-256s remain: $missing", missing.isEmpty())
+    assertTrue("Missing or invalid SHA-256s remain: $missing", missing.isEmpty())
   }
 }

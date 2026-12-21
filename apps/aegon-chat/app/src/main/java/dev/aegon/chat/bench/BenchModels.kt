@@ -51,10 +51,8 @@ data class BenchModel(
     DeviceFit.supportsBackend(vulkanOnly, processor.backend)
 
   companion object {
-    /** Null when parts of the model are missing, because it cannot run. */
-    fun of(model: InstalledModel): BenchModel? =
-      if (!model.completeShards) null
-      else BenchModel(
+    fun of(model: InstalledModel): BenchModel =
+      BenchModel(
         id = model.id,
         path = model.file.absolutePath,
         name = model.shortName,

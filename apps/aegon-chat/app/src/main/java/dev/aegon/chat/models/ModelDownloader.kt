@@ -311,7 +311,7 @@ class DownloadControl {
 }
 
 /**
- * Resumable HTTP Range downloader for `.gguf` and `.aegon` model files.
+ * Resumable HTTP Range downloader for `.aegon` model files.
  *
  * Uses per-file `<fileName>.part` and `<fileName>.part.meta` sidecars inside [modelsDir],
  * never deletes sibling installed models, preserves Range across redirects, validates ETag/size,
@@ -376,12 +376,11 @@ class ModelDownloader(
   }
 
   /**
-   * Combines partial downloads and completed vision files belonging to the same preset into a
+   * Combines partial downloads and staged companion drafters belonging to the same preset into a
    * single [PendingDownload] entry with the model's name and combined byte progress.
    *
-   * Also surfaces a preset whose vision file finished while the main file has no bytes yet
-   * (e.g. after a crash or network drop between files), unless a main file or pack temp file
-   * already exists.
+   * Also surfaces a preset whose drafter staging has bytes while the main `.aegon` file has no
+   * bytes yet (e.g. after a pause or network drop during drafter download).
    */
   fun listCombinedPendingDownloads(
     catalog: List<ModelPreset> = ModelCatalog.presets,
@@ -393,7 +392,7 @@ class ModelDownloader(
       val mainBytes: Long,
     ) {
       val totalBytes: Long
-        get() = mainBytes + (preset.vision?.expectedBytes ?: 0L) + (preset.drafter?.expectedBytes ?: 0L)
+        get() = mainBytes + (preset.drafter?.expectedBytes ?: 0L)
     }
 
     val candidates = catalog.flatMap { preset ->
@@ -407,29 +406,18 @@ class ModelDownloader(
     val raw = listPendingDownloads()
     val byKey = linkedMapOf<String, PendingDownload>()
     for (entry in raw) {
+      if (ModelUrlValidator.formatForFileName(entry.fileName) != ModelFormat.AEGON) continue
       val matched = candidates.firstOrNull {
         it.url == entry.url.trim() ||
           it.fileName.equals(entry.fileName, ignoreCase = true)
-      } ?: candidates.firstOrNull {
-        it.preset.vision?.url == entry.url.trim() ||
-          it.preset.vision?.fileName?.equals(entry.fileName, ignoreCase = true) == true
       }
-      if (matched != null && (matched.preset.vision != null || matched.preset.drafter != null)) {
-        val preset = matched.preset
-        val visionDone = preset.vision?.let { vision ->
-          val visionFile = File(modelsDir, vision.fileName)
-          if (visionFile.isFile && visionFile.length() == vision.expectedBytes) {
-            vision.expectedBytes
-          } else {
-            readPendingDownload(vision.fileName)?.partBytes ?: 0L
-          }
-        } ?: 0L
-        val drafterDone = preset.drafter?.let { DrafterStorage.stagedBytes(modelsDir, it) } ?: 0L
+      if (matched != null && matched.preset.drafter != null) {
+        val drafterDone = DrafterStorage.stagedBytes(modelsDir, matched.preset.drafter)
         val mainDone = readPendingDownload(matched.fileName)?.partBytes ?: 0L
         byKey[matched.fileName] = PendingDownload(
           url = matched.url,
           fileName = matched.fileName,
-          partBytes = (visionDone + drafterDone + mainDone).coerceAtMost(matched.totalBytes),
+          partBytes = (drafterDone + mainDone).coerceAtMost(matched.totalBytes),
           expectedBytes = matched.totalBytes,
           etag = entry.etag,
         )
@@ -439,28 +427,21 @@ class ModelDownloader(
     }
 
     if (modelsDir.isDirectory) {
-      val existingNames = modelsDir.listFiles()?.map { it.name }.orEmpty()
       for (preset in catalog) {
+        val drafter = preset.drafter ?: continue
         val presetFileNames = if (preset.artifacts.isNotEmpty()) {
           preset.artifacts.values.map { it.fileName }
         } else {
           listOf(preset.fileName)
         }
         if (presetFileNames.any { byKey.containsKey(it) }) continue
-        if (preset.format == ModelFormat.GGUF && File(modelsDir, preset.fileName).exists()) continue
-        if (presetFileNames.any { DrafterStorage.hasPendingPackTempFor(existingNames, it) }) continue
-
-        val visionDone = preset.vision?.let { vision ->
-          val visionFile = File(modelsDir, vision.fileName)
-          if (visionFile.isFile && visionFile.length() == vision.expectedBytes) vision.expectedBytes else 0L
-        } ?: 0L
-        val drafterDone = preset.drafter?.let { DrafterStorage.stagedBytes(modelsDir, it) } ?: 0L
-        if (visionDone + drafterDone <= 0L) continue
+        val drafterDone = DrafterStorage.stagedBytes(modelsDir, drafter)
+        if (drafterDone <= 0L) continue
 
         byKey[preset.fileName] = PendingDownload(
           url = preset.url,
           fileName = preset.fileName,
-          partBytes = (visionDone + drafterDone).coerceAtMost(preset.totalDownloadBytes),
+          partBytes = drafterDone.coerceAtMost(preset.totalDownloadBytes),
           expectedBytes = preset.totalDownloadBytes,
         )
       }
@@ -469,34 +450,22 @@ class ModelDownloader(
   }
 
   /**
-   * Deletes partial files, any companion vision file/parts, and any unshared staged drafter
-   * associated with [fileName]. Never deletes a completed main model file, and never deletes
-   * drafter staging while a completed `.gguf` or another preset still needs it.
+   * Deletes partial files and any unshared staged drafter associated with [fileName].
+   * Never deletes a completed model file.
    */
   fun clearCompanionDownload(
     fileName: String,
     catalog: List<ModelPreset> = ModelCatalog.presets,
   ) {
     clearPartialDownload(fileName)
-    val preset = ModelCatalog.byAnyFileName(fileName, catalog) ?: return
-    if (preset.vision?.fileName?.equals(fileName, ignoreCase = true) == true) {
-      clearPartialDownload(preset.fileName)
-    }
-    preset.vision?.let { vision ->
-      clearPartialDownload(vision.fileName)
-      File(modelsDir, vision.fileName).delete()
-    }
+    val preset = ModelCatalog.byFileName(fileName, catalog) ?: return
     preset.drafter?.let { drafter ->
-      val isExistingGgufWaitingToPack = ModelUrlValidator.formatForFileName(fileName) == ModelFormat.GGUF &&
-        File(modelsDir, fileName).exists()
-      if (!isExistingGgufWaitingToPack) {
-        DrafterStorage.deleteStagingIfUnshared(
-          modelsDir = modelsDir,
-          drafterId = drafter.id,
-          excludingFileName = fileName,
-          catalog = catalog,
-        )
-      }
+      DrafterStorage.deleteStagingIfUnshared(
+        modelsDir = modelsDir,
+        drafterId = drafter.id,
+        excludingFileName = fileName,
+        catalog = catalog,
+      )
     }
   }
 

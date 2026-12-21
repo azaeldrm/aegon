@@ -99,7 +99,7 @@ class ModelDownloaderTest {
 
   private val payload: ByteArray = ByteArray(1_048_576) { i -> ((i * 31 + 17) and 0xFF).toByte() }
   private val payloadSha256: String = sha256Hex(payload)
-  private val testFileName = "Qwen3.5-2B-Q4_K_M.gguf"
+  private val testFileName = "Qwen3.5-2B-q3_m.aegon"
 
   private val loopbackUrlValidator: (String) -> String? = { raw ->
     (ModelUrlValidator.validateInternal(raw, allowHttp = true) as? UrlValidationResult.Invalid)?.reason
@@ -579,6 +579,21 @@ class ModelDownloaderTest {
   }
 
   @Test
+  fun defaultDownloaderRejectsGgufUrlsWithPackOnPcMessage() {
+    val defaultDownloader = ModelDownloader(modelsDir = modelsDir)
+    val result = defaultDownloader.download(
+      DownloadSpec(
+        url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+        fileName = "Qwen3.5-2B-Q4_K_M.gguf",
+      ),
+    )
+    assertTrue(result is DownloadResult.Failed)
+    val failed = result as DownloadResult.Failed
+    assertEquals(DownloadFailureKind.INVALID_URL, failed.kind)
+    assertEquals(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE, failed.message)
+  }
+
+  @Test
   fun reportsSmoothedSpeedAndPercentUsingInjectedClock() {
     val nowNs = AtomicLong(1_000_000_000L)
     val client = HttpFetchClient { _, _, _ ->
@@ -636,56 +651,6 @@ class ModelDownloaderTest {
     assertNull(ContentRange.parse("bytes 200-100/500"))
     assertNull(ContentRange.parse("bytes 0-500/500"))
     assertNull(ContentRange.parse("items 0-10/20"))
-  }
-
-  @Test
-  fun finishedVisionFileWithoutMainFileShowsAsResumableAndDiscardablePausedDownload() {
-    val vision = VisionFileSpec(
-      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/mmproj-F16.gguf",
-      fileName = "Qwen3.5-2B-mmproj-F16.gguf",
-      expectedBytes = 668_227_264L,
-      expectedSha256 = "a".repeat(64),
-    )
-    val preset = ModelPreset(
-      id = "qwen35-2b-gguf-legacy",
-      displayName = "Qwen3.5-2B",
-      family = dev.aegon.chat.chat.ChatTemplateFamily.QWEN35,
-      quant = "Q4_K_M",
-      fileName = "Qwen3.5-2B-Q4_K_M.gguf",
-      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
-      sizeBytes = 1_280_835_840L,
-      format = ModelFormat.GGUF,
-      vision = vision,
-    )
-    val legacyCatalog = listOf(preset)
-    val downloader = newDownloader()
-
-    // Simulate process death or network drop after vision finished and before main wrote any bytes.
-    val visionFile = File(modelsDir, vision.fileName)
-    java.io.RandomAccessFile(visionFile, "rw").use { it.setLength(vision.expectedBytes) }
-
-    val pendingList = downloader.listCombinedPendingDownloads(catalog = legacyCatalog)
-    assertEquals(1, pendingList.size)
-    val pending = pendingList.single()
-    assertEquals(preset.url, pending.url)
-    assertEquals(preset.fileName, pending.fileName)
-    assertEquals(vision.expectedBytes, pending.partBytes)
-    assertEquals(preset.totalDownloadBytes, pending.expectedBytes)
-
-    // If a pack .aegon.tmp is in progress, it must not be reported as a paused download.
-    val packTmp = File(modelsDir, "Qwen3.5-2B-q3_m.aegon.tmp").apply { writeBytes(byteArrayOf(1)) }
-    assertTrue(downloader.listCombinedPendingDownloads(catalog = legacyCatalog).isEmpty())
-    assertTrue(packTmp.delete())
-
-    // If the main .gguf already exists (waiting to be optimized), it must not show as a paused download.
-    val mainFile = File(modelsDir, preset.fileName).apply { writeBytes(byteArrayOf(1, 2, 3)) }
-    assertTrue(downloader.listCombinedPendingDownloads(catalog = legacyCatalog).isEmpty())
-    assertTrue(mainFile.delete())
-
-    // Discarding removes the finished vision file so ~1 GB is never left hidden.
-    downloader.clearCompanionDownload(pending.fileName, catalog = legacyCatalog)
-    assertFalse(visionFile.exists())
-    assertTrue(downloader.listCombinedPendingDownloads(catalog = legacyCatalog).isEmpty())
   }
 
   @Test

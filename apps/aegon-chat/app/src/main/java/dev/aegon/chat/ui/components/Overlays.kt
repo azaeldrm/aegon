@@ -163,7 +163,7 @@ private fun HexRadio(selected: Boolean) {
   }
 }
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AegonDialog(
   title: String,
@@ -176,26 +176,51 @@ fun AegonDialog(
   confirmKind: ButtonKind = ButtonKind.PRIMARY,
   content: @Composable ColumnScope.() -> Unit,
 ) {
-  val c = Aegon.colors
   BasicAlertDialog(onDismissRequest = onDismiss, modifier = modifier) {
-    Column(
-      modifier = Modifier
-        .fillMaxWidth()
-        .background(c.surface, RoundedCornerShape(12.dp))
-        .border(1.dp, c.line, RoundedCornerShape(12.dp))
-        .verticalScroll(rememberScrollState())
-        .padding(18.dp),
-      verticalArrangement = Arrangement.spacedBy(12.dp),
+    AegonDialogCard(
+      title = title,
+      confirmLabel = confirmLabel,
+      onConfirm = onConfirm,
+      onDismiss = onDismiss,
+      dismissLabel = dismissLabel,
+      confirmEnabled = confirmEnabled,
+      confirmKind = confirmKind,
+      content = content,
+    )
+  }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun AegonDialogCard(
+  title: String,
+  confirmLabel: String,
+  onConfirm: () -> Unit,
+  onDismiss: () -> Unit,
+  modifier: Modifier = Modifier,
+  dismissLabel: String = "Cancel",
+  confirmEnabled: Boolean = true,
+  confirmKind: ButtonKind = ButtonKind.PRIMARY,
+  content: @Composable ColumnScope.() -> Unit,
+) {
+  val c = Aegon.colors
+  Column(
+    modifier = modifier
+      .fillMaxWidth()
+      .background(c.surface, RoundedCornerShape(12.dp))
+      .border(1.dp, c.line, RoundedCornerShape(12.dp))
+      .verticalScroll(rememberScrollState())
+      .padding(18.dp),
+    verticalArrangement = Arrangement.spacedBy(12.dp),
+  ) {
+    Text(title, style = AegonType.title, color = c.text, modifier = Modifier.semantics { heading() })
+    content()
+    FlowRow(
+      modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+      horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
     ) {
-      Text(title, style = AegonType.title, color = c.text, modifier = Modifier.semantics { heading() })
-      content()
-      FlowRow(
-        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
-      ) {
-        AegonButton(dismissLabel, onDismiss, kind = ButtonKind.GHOST)
-        AegonButton(confirmLabel, onConfirm, kind = confirmKind, enabled = confirmEnabled)
-      }
+      AegonButton(dismissLabel, onDismiss, kind = ButtonKind.GHOST)
+      AegonButton(confirmLabel, onConfirm, kind = confirmKind, enabled = confirmEnabled)
     }
   }
 }

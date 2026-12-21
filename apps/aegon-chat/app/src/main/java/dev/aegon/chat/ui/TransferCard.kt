@@ -1,18 +1,14 @@
 package dev.aegon.chat.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.progressBarRangeInfo
@@ -27,11 +23,10 @@ import dev.aegon.chat.ui.components.AegonProgressBar
 import dev.aegon.chat.ui.components.ButtonKind
 import dev.aegon.chat.ui.components.HexDot
 import dev.aegon.chat.ui.components.StateText
-import dev.aegon.chat.ui.components.topHairline
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
 
-/** A model on its way to being ready: one progress bar, two stages, and what can be done about it. */
+/** A model on its way to being ready: progress bar, status, and what can be done about it. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TransferCard(
@@ -49,7 +44,7 @@ fun TransferCard(
       transfer.percent?.let { Text("$it %", style = AegonType.monoValueStrong, color = c.text) }
     }
     if (!failed) {
-      Stages(transfer)
+      Stage(name = transfer.firstStage)
       AegonProgressBar(
         fraction = transfer.fraction,
         modifier = Modifier.semantics {
@@ -64,7 +59,7 @@ fun TransferCard(
       StateText(transfer.headline, c.err, style = AegonType.monoValue)
     } else {
       val line = listOfNotNull(
-        transfer.headline.takeIf { transfer.status == TransferStatus.PAUSED || transfer.headline !in stageNames(transfer) },
+        transfer.headline.takeIf { transfer.status == TransferStatus.PAUSED || transfer.headline != transfer.firstStage },
         transfer.detail,
         transfer.source,
       ).joinToString(" · ")
@@ -98,40 +93,15 @@ fun TransferCard(
   }
 }
 
-private const val OPTIMIZE_STAGE = "Optimizing for device"
-
-private fun stageNames(transfer: TransferView): List<String> =
-  listOfNotNull(transfer.firstStage, OPTIMIZE_STAGE.takeIf { transfer.profile != null })
-
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Stages(transfer: TransferView) {
-  FlowRow(
-    horizontalArrangement = Arrangement.spacedBy(8.dp),
-    verticalArrangement = Arrangement.spacedBy(4.dp),
-    itemVerticalAlignment = Alignment.CenterVertically,
-  ) {
-    val first = transfer.firstStage
-    if (first != null) Stage(first, done = transfer.optimizing, live = !transfer.optimizing)
-    if (transfer.profile != null) {
-      if (first != null) Box(Modifier.width(18.dp).height(1.dp).topHairline(Aegon.colors.line))
-      Stage(OPTIMIZE_STAGE, done = false, live = transfer.optimizing, profile = transfer.profile.tag)
-    }
-  }
-}
-
-@Composable
-private fun Stage(name: String, done: Boolean, live: Boolean, profile: String? = null) {
+private fun Stage(name: String) {
   val c = Aegon.colors
   Row(
-    modifier = Modifier
-      .alpha(if (done || live) 1f else 0.5f)
-      .semantics(mergeDescendants = true) {},
+    modifier = Modifier.semantics(mergeDescendants = true) {},
     horizontalArrangement = Arrangement.spacedBy(6.dp),
     verticalAlignment = Alignment.CenterVertically,
   ) {
-    HexDot(if (done) c.ok else if (live) c.signalText else c.textMuted, width = 7.dp, height = 8.dp)
-    Text(name, style = AegonType.monoMeta, color = if (live) c.text else c.textMuted)
-    if (profile != null) Text(profile, style = AegonType.monoMetaStrong, color = c.text)
+    HexDot(c.signalText, width = 7.dp, height = 8.dp)
+    Text(name, style = AegonType.monoMeta, color = c.text)
   }
 }

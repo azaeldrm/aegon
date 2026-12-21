@@ -83,18 +83,18 @@ class DeviceFitTest {
     assertEquals("2.06 GB", OptimizedSizes.of(ModelCatalog.GRANITE_42_3B, PackProfile.Q4).label)
     assertEquals("4.95 GB", OptimizedSizes.of(ModelCatalog.GRANITE_42_8B, PackProfile.Q4).label)
 
-    // Custom GGUF presets without prebuilt artifacts still show ~ estimate.
-    val customGguf = ModelPreset(
-      id = "custom-gguf",
+    // Custom unverified `.aegon` preset without sha256 shows ~ estimate.
+    val customAegon = ModelPreset(
+      id = "custom-aegon",
       displayName = "Custom",
       family = dev.aegon.chat.chat.ChatTemplateFamily.CHATML,
-      quant = "Q4_K_M",
-      fileName = "custom-Q4_K_M.gguf",
-      url = "https://example.com/custom-Q4_K_M.gguf",
+      quant = "q4",
+      fileName = "custom-q4.aegon",
+      url = "https://example.com/custom-q4.aegon",
       sizeBytes = 2_000_000_000L,
-      format = ModelFormat.GGUF,
+      format = ModelFormat.AEGON,
     )
-    assertTrue(OptimizedSizes.of(customGguf, PackProfile.Q3_M).label.startsWith("~"))
+    assertTrue(OptimizedSizes.of(customAegon, PackProfile.Q4).label.startsWith("~"))
   }
 
   @Test

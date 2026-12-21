@@ -1,13 +1,12 @@
 package dev.aegon.chat.models
 
 import dev.aegon.chat.engine.Backend
-import dev.aegon.chat.engine.PackNaming
 import dev.aegon.chat.engine.PackProfile
 
 /**
  * Decides whether a model fits in this phone's RAM and which backends it supports.
  *
- * Rule: estimated runtime memory = optimized file size + 2.0 GB, and it fits when that is at most
+ * Rule: estimated runtime memory = model file size + 2.0 GB, and it fits when that is at most
  * 60 % of the phone's total RAM.
  *
  * The weights are memory-mapped, so at worst the whole file is resident. The extra 2.0 GB covers the
@@ -20,11 +19,11 @@ object DeviceFit {
   const val RUNTIME_OVERHEAD_BYTES = 2_000_000_000L
   const val USABLE_RAM_FRACTION = 0.60
 
-  fun estimatedRuntimeBytes(optimizedBytes: Long, drafterBytes: Long = 0L): Long =
-    optimizedBytes.coerceAtLeast(0L) + drafterBytes.coerceAtLeast(0L) + RUNTIME_OVERHEAD_BYTES
+  fun estimatedRuntimeBytes(modelBytes: Long, drafterBytes: Long = 0L): Long =
+    modelBytes.coerceAtLeast(0L) + drafterBytes.coerceAtLeast(0L) + RUNTIME_OVERHEAD_BYTES
 
-  fun fitsInRam(optimizedBytes: Long, totalRamBytes: Long, drafterBytes: Long = 0L): Boolean =
-    estimatedRuntimeBytes(optimizedBytes, drafterBytes) <= totalRamBytes * USABLE_RAM_FRACTION
+  fun fitsInRam(modelBytes: Long, totalRamBytes: Long, drafterBytes: Long = 0L): Boolean =
+    estimatedRuntimeBytes(modelBytes, drafterBytes) <= totalRamBytes * USABLE_RAM_FRACTION
 
   fun fitsInRam(preset: ModelPreset, profile: PackProfile, totalRamBytes: Long): Boolean {
     val size = OptimizedSizes.of(preset, profile)
@@ -56,9 +55,8 @@ data class OptimizedSize(val bytes: Long, val isMeasured: Boolean) {
 }
 
 /**
- * On-device size of a catalog model. For prebuilt `.aegon` presets this is the artifact's actual
- * `.aegon` byte size (using the preset's resolved profile); for custom/GGUF presets it falls back
- * to the packer's size estimate.
+ * On-device size of a catalog model: returns the prebuilt `.aegon` artifact's exact byte size
+ * for the preset's resolved profile.
  */
 object OptimizedSizes {
   fun of(preset: ModelPreset, profile: PackProfile): OptimizedSize {
@@ -66,18 +64,12 @@ object OptimizedSizes {
     if (artifact != null) {
       return OptimizedSize(
         bytes = artifact.sizeBytes,
-        isMeasured = artifact.sha256 != Wave1Artifacts.TODO_SHA,
-      )
-    }
-    if (preset.format == ModelFormat.AEGON) {
-      return OptimizedSize(
-        bytes = preset.sizeBytes,
-        isMeasured = preset.sha256 != Wave1Artifacts.TODO_SHA,
+        isMeasured = true,
       )
     }
     return OptimizedSize(
-      bytes = PackNaming.estimatePackedBytes(preset.sizeBytes, profile),
-      isMeasured = false,
+      bytes = preset.sizeBytes,
+      isMeasured = preset.sha256 != null,
     )
   }
 }

@@ -144,7 +144,7 @@ fun BenchScreen(
 
   val use24Hours = DateFormat.is24HourFormat(LocalContext.current)
   val dateOf: (BenchRun) -> String = { BenchText.date(it.startedAtMs, wallMs(), zone, use24Hours) }
-  val available = remember(models.installed) { models.installed.mapNotNull(BenchModel::of) }
+  val available = remember(models.installed) { models.installed.map(BenchModel::of) }
   val shownRun = state.runs.firstOrNull { it.id == runId } ?: state.runs.firstOrNull()
 
   Column(modifier.fillMaxSize()) {

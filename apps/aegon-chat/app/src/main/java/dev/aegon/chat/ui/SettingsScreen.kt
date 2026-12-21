@@ -116,8 +116,8 @@ fun SettingsScreen(
 
       GroupLabel("Models")
       AegonNavRow(
-        title = "Optimization profile",
-        subtitle = "Applied when a model is downloaded or imported",
+        title = "Model profile",
+        subtitle = "Chooses which version to download when more than one is available",
         value = settings.profile.tag,
         onClick = { showProfiles = true },
       )

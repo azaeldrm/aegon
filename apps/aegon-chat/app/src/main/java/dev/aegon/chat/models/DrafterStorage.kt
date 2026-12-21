@@ -7,7 +7,7 @@ import java.util.Locale
 
 /**
  * Validates drafter download URLs separately from [ModelUrlValidator] (which stays restricted to
- * user-supplied `.gguf`/`.aegon` links): HTTPS only, host `huggingface.co`, no path traversal.
+ * user-supplied `.aegon` links): HTTPS only, host `huggingface.co`, no path traversal.
  */
 object DrafterUrlValidator {
   private const val ALLOWED_HOST = "huggingface.co"
@@ -60,7 +60,7 @@ object DrafterUrlValidator {
  * On-disk layout and lifecycle helpers for `<modelsDir>/.drafters/`.
  *
  * - Installed drafter for `<modelsDir>/<stem>.aegon`: `<modelsDir>/.drafters/<stem>/`
- * - Staging directory while downloading or waiting to pack: `<modelsDir>/.drafters/.staging-<drafterId>/`
+ * - Staging directory while downloading: `<modelsDir>/.drafters/.staging-<drafterId>/`
  * - A directory is only considered complete when [COMPLETE_MARKER] exists alongside non-empty
  *   `config.json` and weights (`model.safetensors` or `mtp.safetensors`) with no leftover `.part`,
  *   `.tmp`, or `.meta` files.
@@ -187,7 +187,6 @@ object DrafterStorage {
     catalog: List<ModelPreset> = ModelCatalog.presets,
   ): Boolean {
     if (!modelsDir.isDirectory) return false
-    val existingNames = modelsDir.listFiles()?.map { it.name }.orEmpty()
     val sharingPresets = catalog.filter { it.drafter?.id == drafterId }
     for (preset in sharingPresets) {
       val fileNames = if (preset.artifacts.isNotEmpty()) {
@@ -199,17 +198,8 @@ object DrafterStorage {
         if (excludingFileName != null && name.equals(excludingFileName, ignoreCase = true)) {
           continue
         }
-        val isGguf = ModelUrlValidator.formatForFileName(name) == ModelFormat.GGUF
-        if (isGguf && File(modelsDir, name).exists()) return true
         if (File(modelsDir, "$name${ModelDownloader.PART_SUFFIX}").exists()) return true
         if (File(modelsDir, "$name${ModelDownloader.META_SUFFIX}").exists()) return true
-        if (isGguf && hasPendingPackTempFor(existingNames, name)) return true
-      }
-      val vision = preset.vision
-      if (vision != null && (excludingFileName == null || !preset.fileName.equals(excludingFileName, ignoreCase = true))) {
-        if (File(modelsDir, vision.fileName).exists()) return true
-        if (File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").exists()) return true
-        if (File(modelsDir, "${vision.fileName}${ModelDownloader.META_SUFFIX}").exists()) return true
       }
     }
     return false
@@ -240,7 +230,7 @@ object DrafterStorage {
     modelsDir: File,
     spec: DrafterSpec,
     targetAegonFile: File,
-    sourceGgufFileName: String,
+    sourceFileName: String,
     catalog: List<ModelPreset> = ModelCatalog.presets,
   ): Boolean {
     val stageDir = stagingDir(modelsDir, spec.id)
@@ -256,7 +246,7 @@ object DrafterStorage {
     val keepStaging = isStagingNeededByOtherModel(
       modelsDir = modelsDir,
       drafterId = spec.id,
-      excludingFileName = sourceGgufFileName,
+      excludingFileName = sourceFileName,
       catalog = catalog,
     )
     if (!keepStaging && stageDir.renameTo(targetDir)) {
@@ -369,17 +359,5 @@ object DrafterStorage {
     return lower.endsWith(ModelDownloader.PART_SUFFIX) ||
       lower.endsWith(".tmp") ||
       lower.endsWith(".meta")
-  }
-
-  internal fun hasPendingPackTempFor(fileNames: List<String>, mainFileName: String): Boolean {
-    val prefixes = dev.aegon.chat.engine.PackProfile.entries.map { profile ->
-      dev.aegon.chat.engine.PackNaming.packedOutputFileName(mainFileName, profile)
-        .removeSuffix(ModelFormat.AEGON.extension)
-        .lowercase(Locale.US)
-    }
-    return fileNames.any { name ->
-      val lower = name.lowercase(Locale.US)
-      lower.endsWith(".aegon.tmp") && prefixes.any { prefix -> lower.startsWith(prefix) }
-    }
   }
 }
