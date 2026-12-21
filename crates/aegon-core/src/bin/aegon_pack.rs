@@ -1,21 +1,78 @@
-//! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer & packer CLI.
-//! Usage: aegon-pack [--profile <q4|q3_m|q3_s|q2_m>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] <hf_model_dir | model.gguf> <output.aegon>
+//! `aegon-pack`: Streaming Safetensors or GGUF -> `.aegon` v1 quantizer, packer & 4 KiB repacker CLI.
+//! Usage:
+//!   aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] <hf_model_dir | model.gguf> <output.aegon>
+//!   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>
 
 use std::path::PathBuf;
 
 use aegon_core::gptq::{DEFAULT_MOE_MIXED_ALPHA, DEFAULT_MOE_MIXED_PIN_SUPER};
 use aegon_core::pack::{
     DEFAULT_HADAMARD_BLOCK, PackOptions, PackProfile, pack_file_with_vision, parse_hadamard_block,
+    repack_aegon_align_4k,
 };
 
-const USAGE: &str = "Usage: aegon-pack [--profile <q4|q3_m|q3_s|q2_m>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] <hf_model_dir | model.gguf> <output.aegon>";
+const USAGE: &str = "\
+Usage:
+  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] <hf_model_dir | model.gguf> <output.aegon>
+  aegon-pack repack [--no-verify] <input.aegon> <output.aegon>";
 
-fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), String> {
+enum CliCmd {
+    Pack {
+        src_path: PathBuf,
+        mmproj: Option<PathBuf>,
+        out_path: PathBuf,
+        opts: PackOptions,
+    },
+    Repack {
+        src_path: PathBuf,
+        out_path: PathBuf,
+        verify: bool,
+    },
+}
+
+fn parse_cli_profile(val: &str) -> Result<PackProfile, String> {
+    match val {
+        "q4" => Ok(PackProfile::Q4),
+        "q3_m" | "q3m" => Ok(PackProfile::Q3M),
+        "q3_s" | "q3s" => Ok(PackProfile::Q3S),
+        "q2_m" | "q2m" => Ok(PackProfile::Q2M),
+        "bf16" => Ok(PackProfile::Bf16),
+        other => Err(format!(
+            "unknown --profile '{other}' (expected q4, q3_m, q3_s, q2_m, or bf16)"
+        )),
+    }
+}
+
+fn parse_cli() -> Result<CliCmd, String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("repack")
+        || args.first().map(String::as_str) == Some("--repack")
+    {
+        let mut verify = true;
+        let mut positional = Vec::new();
+        for a in args.iter().skip(1) {
+            match a.as_str() {
+                "--no-verify" => verify = false,
+                "-h" | "--help" => return Err(USAGE.into()),
+                s if s.starts_with('-') => return Err(format!("unknown repack option '{s}'")),
+                _ => positional.push(a.clone()),
+            }
+        }
+        if positional.len() != 2 {
+            return Err(USAGE.into());
+        }
+        return Ok(CliCmd::Repack {
+            src_path: PathBuf::from(&positional[0]),
+            out_path: PathBuf::from(&positional[1]),
+            verify,
+        });
+    }
+
     let mut profile = PackProfile::Q4;
     let mut explicit_mse = false;
     let mut explicit_moe_g64 = false;
     let mut had_log2 = DEFAULT_HADAMARD_BLOCK.trailing_zeros(); // 6 (B=64)
+    let mut align_experts_4k = true;
     let mut mmproj: Option<PathBuf> = None;
     let mut calib_dir: Option<PathBuf> = None;
     let mut calib_report: Option<PathBuf> = None;
@@ -31,11 +88,11 @@ fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), Strin
         if a == "--profile" {
             i += 1;
             if i >= args.len() {
-                return Err("--profile requires a value (q4 | q3_m | q3_s | q2_m)".into());
+                return Err("--profile requires a value (q4 | q3_m | q3_s | q2_m | bf16)".into());
             }
-            profile = PackProfile::from_str(&args[i])?;
+            profile = parse_cli_profile(&args[i])?;
         } else if let Some(val) = a.strip_prefix("--profile=") {
-            profile = PackProfile::from_str(val)?;
+            profile = parse_cli_profile(val)?;
         } else if a == "--hadamard-block" {
             i += 1;
             if i >= args.len() {
@@ -135,6 +192,10 @@ fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), Strin
             explicit_moe_g64 = true;
         } else if a == "--mse" {
             explicit_mse = true;
+        } else if a == "--legacy-expert-layout" {
+            align_experts_4k = false;
+        } else if a == "--align-experts-4k" {
+            align_experts_4k = true;
         } else if a == "-h" || a == "--help" {
             return Err(USAGE.into());
         } else if a.starts_with('-') {
@@ -174,9 +235,14 @@ fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), Strin
     }
     let opts = PackOptions {
         profile,
-        mse_q4: explicit_mse || profile != PackProfile::Q4,
+        mse_q4: explicit_mse || !matches!(profile, PackProfile::Q4 | PackProfile::Bf16),
         moe_q2_g64: explicit_moe_g64 || matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
-        had_log2,
+        had_log2: if profile == PackProfile::Q2M {
+            had_log2
+        } else {
+            0
+        },
+        align_experts_4k,
         verbose_stderr: true,
         calib_dir,
         calib_report,
@@ -186,17 +252,35 @@ fn parse_cli() -> Result<(PathBuf, Option<PathBuf>, PathBuf, PackOptions), Strin
         moe_mixed_layer_norm,
         moe_mixed_pin_super: moe_mixed_pin_super.unwrap_or(DEFAULT_MOE_MIXED_PIN_SUPER),
     };
-    Ok((PathBuf::from(&positional[0]), mmproj, PathBuf::from(&positional[1]), opts))
+    Ok(CliCmd::Pack {
+        src_path: PathBuf::from(&positional[0]),
+        mmproj,
+        out_path: PathBuf::from(&positional[1]),
+        opts,
+    })
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let (src_path, mmproj, out_path, opts) = match parse_cli() {
-        Ok(v) => v,
+    match parse_cli() {
+        Ok(CliCmd::Pack {
+            src_path,
+            mmproj,
+            out_path,
+            opts,
+        }) => {
+            pack_file_with_vision(&src_path, mmproj.as_deref(), &out_path, &opts, &mut |_| true)?;
+        }
+        Ok(CliCmd::Repack {
+            src_path,
+            out_path,
+            verify,
+        }) => {
+            repack_aegon_align_4k(&src_path, &out_path, verify, true)?;
+        }
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(1);
         }
-    };
-    pack_file_with_vision(&src_path, mmproj.as_deref(), &out_path, &opts, &mut |_| true)?;
+    }
     Ok(())
 }

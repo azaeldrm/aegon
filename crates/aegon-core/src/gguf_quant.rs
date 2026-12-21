@@ -813,9 +813,34 @@ pub fn dot_gguf_row(
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
-                let mut acc = 0.0f32;
-                for (i, ch) in row_bytes.chunks_exact(2).enumerate() {
-                    acc += bf16_to_f32(u16::from_le_bytes([ch[0], ch[1]])) * x_f32[i];
+                let n = x_f32.len();
+                let mut a0 = 0.0f32;
+                let mut a1 = 0.0f32;
+                let mut a2 = 0.0f32;
+                let mut a3 = 0.0f32;
+                let mut a4 = 0.0f32;
+                let mut a5 = 0.0f32;
+                let mut a6 = 0.0f32;
+                let mut a7 = 0.0f32;
+                let mut i = 0usize;
+                while i + 8 <= n {
+                    let b = &row_bytes[i * 2..(i + 8) * 2];
+                    let x = &x_f32[i..i + 8];
+                    a0 += bf16_to_f32(u16::from_le_bytes([b[0], b[1]])) * x[0];
+                    a1 += bf16_to_f32(u16::from_le_bytes([b[2], b[3]])) * x[1];
+                    a2 += bf16_to_f32(u16::from_le_bytes([b[4], b[5]])) * x[2];
+                    a3 += bf16_to_f32(u16::from_le_bytes([b[6], b[7]])) * x[3];
+                    a4 += bf16_to_f32(u16::from_le_bytes([b[8], b[9]])) * x[4];
+                    a5 += bf16_to_f32(u16::from_le_bytes([b[10], b[11]])) * x[5];
+                    a6 += bf16_to_f32(u16::from_le_bytes([b[12], b[13]])) * x[6];
+                    a7 += bf16_to_f32(u16::from_le_bytes([b[14], b[15]])) * x[7];
+                    i += 8;
+                }
+                let mut acc = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+                while i < n {
+                    acc += bf16_to_f32(u16::from_le_bytes([row_bytes[i * 2], row_bytes[i * 2 + 1]]))
+                        * x_f32[i];
+                    i += 1;
                 }
                 acc
             }

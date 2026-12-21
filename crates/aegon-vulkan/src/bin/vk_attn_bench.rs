@@ -296,9 +296,11 @@ fn print_pipeline_stats(vk: &VkContext) {
     };
     show("attn_q8_old", &vk.p_attn_q8_old);
     show("attn_q8_combine", &vk.p_attn_q8_combine);
-    // p_attn_q8_new rows are [1, 2, 4] heads; cols are [128, 256, 512] hd
-    show("new_gh4_hd256", &vk.p_attn_q8_new[2][1]);
-    show("new_gh4_hd512", &vk.p_attn_q8_new[2][2]);
+    // p_attn_q8_new rows are [1, 2, 4] heads; cols are [64, 128, 256, 512] hd
+    show("new_gh4_hd64", &vk.p_attn_q8_new[2][aegon_vulkan::vk::attn_q8_spec_hd(64).unwrap()]);
+    show("new_gh4_hd128", &vk.p_attn_q8_new[2][aegon_vulkan::vk::attn_q8_spec_hd(128).unwrap()]);
+    show("new_gh4_hd256", &vk.p_attn_q8_new[2][aegon_vulkan::vk::attn_q8_spec_hd(256).unwrap()]);
+    show("new_gh4_hd512", &vk.p_attn_q8_new[2][aegon_vulkan::vk::attn_q8_spec_hd(512).unwrap()]);
 }
 
 fn main() {

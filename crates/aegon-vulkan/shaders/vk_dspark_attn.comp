@@ -1,0 +1,280 @@
+#version 450
+
+// Split-K, GQA-shared bidirectional Q8_G32 FlashDecoding attention for DSpark (pure Vulkan 1.1, no subgroup ops).
+// Every block query row `row in 0..g` attends to ALL `total_kv = P + g` keys/values (no causal mask).
+// Each 64-thread workgroup processes up to 4 query heads sharing one KV head, and supports split-K
+// across `gl_WorkGroupID.z` (writing partials to `scratch_out` for `vk_attn_q8_combine` when `n_splits > 1`).
+// Dispatch: gx = n_kv * n_hg, gy = g (block_size), gz = n_splits.
+// Supports head_dim in {64, 128, 256} (hd / 4 <= 64).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QBuf     { vec4 q_in[]; };
+layout(std430, set = 0, binding = 1) readonly buffer KvBufU32 { uint kv_u32[]; };
+layout(std430, set = 0, binding = 2) readonly buffer KvBufU4  { uvec4 kv_u4[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer OutBuf  { vec4 attn_out[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer ScrBuf  { vec4 scratch_out[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint n_kv;
+    uint hd;
+    uint kv_stride; // n_kv * hd (multiple of 64)
+    uint total_kv;  // P + g
+    uint q_off;     // f32 offset
+    uint k_q8_off;  // u32 word offset
+    uint k_sc_off;  // u32 word offset
+    uint v_q8_off;  // u32 word offset
+    uint v_sc_off;  // u32 word offset
+    uint out_off;   // f32 offset
+    float scale;
+    uint n_hg;      // head-groups per KV head
+    uint n_splits;  // split-K count S >= 1 (<= n_blocks)
+    uint gh;        // heads per WG (1..=4)
+} pc;
+
+shared float s_score[4][64];
+shared float s_red_max[32];
+shared float s_red_sum[32];
+shared float s_m_run[4];
+shared float s_m_next[4];
+shared float s_l_run[4];
+shared float s_alpha[4];
+// Running value totals kept in shared memory across tile barriers (Adreno 750 safe).
+shared vec4 s_acc[4 * 64];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_h = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.y;
+    uint c = gl_WorkGroupID.z;
+
+    uint kvh = wg_h / pc.n_hg;
+    if (kvh >= pc.n_kv) return;
+    uint hg = wg_h - kvh * pc.n_hg;
+
+    uint n_blocks = (pc.total_kv + 63u) >> 6u;
+    uint S = pc.n_splits;
+    if (c >= S || n_blocks == 0u) return;
+
+    uint base_b = n_blocks / S;
+    uint rem_b = n_blocks - base_b * S;
+    uint b_start = c * base_b + min(c, rem_b);
+    uint b_end = b_start + base_b + ((c < rem_b) ? 1u : 0u);
+
+    uint G = pc.n_heads / pc.n_kv;
+    uint head_base = kvh * G + hg * pc.gh;
+    uint head_end = (kvh + 1u) * G;
+    uint gh_cnt = min(pc.gh, head_end - head_base);
+
+    uint hd4 = pc.hd >> 2u;
+    uint hd_sc = pc.hd >> 6u;
+    uint q_tok4 = pc.n_heads * hd4;
+    uint q_tok_base = (pc.q_off >> 2u) + row * q_tok4;
+    uint q8_stride = pc.kv_stride >> 2u;
+    uint sc_stride = pc.kv_stride >> 6u;
+    uint kvh_q8 = kvh * hd4;
+    uint kvh_sc = kvh * hd_sc;
+
+    uint qb0 = q_tok_base + min(head_base + 0u, head_end - 1u) * hd4;
+    uint qb1 = q_tok_base + min(head_base + 1u, head_end - 1u) * hd4;
+    uint qb2 = q_tok_base + min(head_base + 2u, head_end - 1u) * hd4;
+    uint qb3 = q_tok_base + min(head_base + 3u, head_end - 1u) * hd4;
+
+    bool k_u4_aligned = ((pc.k_q8_off & 3u) == 0u);
+    bool has0 = (lid < hd4);
+
+    uint g0 = lid >> 3u;
+    uint sw0 = g0 >> 1u;
+    uint sh0 = g0 & 1u;
+
+    if (lid < 4u) {
+        s_m_run[lid] = -3.402823466e38;
+        s_l_run[lid] = 0.0;
+    }
+
+    uint rh = lid >> 3u;
+    uint rlane = lid & 7u;
+
+    for (uint b = b_start; b < b_end; b++) {
+        uint t_base = b << 6u;
+        uint valid_cnt = min(64u, pc.total_kv - t_base);
+
+        // Phase 1: Q . K^T * scale shared across up to 4 query heads.
+        uint k_split = (valid_cnt <= 16u && hd_sc >= 4u) ? 4u : ((valid_cnt <= 32u && hd_sc >= 2u) ? 2u : 1u);
+        uint t_mask = (64u / k_split) - 1u;
+        uint t_mine = lid & t_mask;
+        uint part_id = lid / (64u / k_split);
+        uint sw_chunk = hd_sc / k_split;
+        uint sw_start = part_id * sw_chunk;
+        uint sw_end = sw_start + sw_chunk;
+
+        if (t_mine < valid_cnt) {
+            uint slot = t_base + t_mine;
+            uint q8_row = pc.k_q8_off + slot * q8_stride + kvh_q8;
+            uint sc_row = pc.k_sc_off + slot * sc_stride + kvh_sc;
+            uint q8_u4 = q8_row >> 2u;
+
+            float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+            for (uint sw = sw_start; sw < sw_end; sw++) {
+                vec2 sp = unpackHalf2x16(kv_u32[sc_row + sw]);
+                float p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0;
+                for (uint sub = 0u; sub < 4u; sub++) {
+                    float sc = (sub < 2u) ? sp.x : sp.y;
+                    uint u4_idx = (sw << 2u) + sub;
+                    uvec4 kw = k_u4_aligned
+                        ? kv_u4[q8_u4 + u4_idx]
+                        : uvec4(kv_u32[q8_row + u4_idx * 4u + 0u],
+                                kv_u32[q8_row + u4_idx * 4u + 1u],
+                                kv_u32[q8_row + u4_idx * 4u + 2u],
+                                kv_u32[q8_row + u4_idx * 4u + 3u]);
+                    vec4 k0 = unpackSnorm4x8(kw.x);
+                    vec4 k1 = unpackSnorm4x8(kw.y);
+                    vec4 k2 = unpackSnorm4x8(kw.z);
+                    vec4 k3 = unpackSnorm4x8(kw.w);
+                    uint qoff = u4_idx * 4u;
+                    p0 = fma((dot(q_in[qb0 + qoff + 0u], k0) + dot(q_in[qb0 + qoff + 1u], k1))
+                           + (dot(q_in[qb0 + qoff + 2u], k2) + dot(q_in[qb0 + qoff + 3u], k3)), sc, p0);
+                    if (gh_cnt > 1u) {
+                        p1 = fma((dot(q_in[qb1 + qoff + 0u], k0) + dot(q_in[qb1 + qoff + 1u], k1))
+                               + (dot(q_in[qb1 + qoff + 2u], k2) + dot(q_in[qb1 + qoff + 3u], k3)), sc, p1);
+                    }
+                    if (gh_cnt > 2u) {
+                        p2 = fma((dot(q_in[qb2 + qoff + 0u], k0) + dot(q_in[qb2 + qoff + 1u], k1))
+                               + (dot(q_in[qb2 + qoff + 2u], k2) + dot(q_in[qb2 + qoff + 3u], k3)), sc, p2);
+                    }
+                    if (gh_cnt > 3u) {
+                        p3 = fma((dot(q_in[qb3 + qoff + 0u], k0) + dot(q_in[qb3 + qoff + 1u], k1))
+                               + (dot(q_in[qb3 + qoff + 2u], k2) + dot(q_in[qb3 + qoff + 3u], k3)), sc, p3);
+                    }
+                }
+                acc0 += p0;
+                if (gh_cnt > 1u) acc1 += p1;
+                if (gh_cnt > 2u) acc2 += p2;
+                if (gh_cnt > 3u) acc3 += p3;
+            }
+
+            float sc_out = (k_split == 1u) ? pc.scale : 1.0;
+            s_score[0][lid] = acc0 * sc_out;
+            if (gh_cnt > 1u) s_score[1][lid] = acc1 * sc_out;
+            if (gh_cnt > 2u) s_score[2][lid] = acc2 * sc_out;
+            if (gh_cnt > 3u) s_score[3][lid] = acc3 * sc_out;
+        }
+        barrier();
+
+        if (k_split == 2u) {
+            if (lid < valid_cnt) {
+                s_score[0][lid] = (s_score[0][lid] + s_score[0][lid + 32u]) * pc.scale;
+                if (gh_cnt > 1u) s_score[1][lid] = (s_score[1][lid] + s_score[1][lid + 32u]) * pc.scale;
+                if (gh_cnt > 2u) s_score[2][lid] = (s_score[2][lid] + s_score[2][lid + 32u]) * pc.scale;
+                if (gh_cnt > 3u) s_score[3][lid] = (s_score[3][lid] + s_score[3][lid + 32u]) * pc.scale;
+            }
+            barrier();
+        } else if (k_split == 4u) {
+            if (lid < valid_cnt) {
+                s_score[0][lid] = ((s_score[0][lid] + s_score[0][lid + 16u]) + (s_score[0][lid + 32u] + s_score[0][lid + 48u])) * pc.scale;
+                if (gh_cnt > 1u) s_score[1][lid] = ((s_score[1][lid] + s_score[1][lid + 16u]) + (s_score[1][lid + 32u] + s_score[1][lid + 48u])) * pc.scale;
+                if (gh_cnt > 2u) s_score[2][lid] = ((s_score[2][lid] + s_score[2][lid + 16u]) + (s_score[2][lid + 32u] + s_score[2][lid + 48u])) * pc.scale;
+                if (gh_cnt > 3u) s_score[3][lid] = ((s_score[3][lid] + s_score[3][lid + 16u]) + (s_score[3][lid + 32u] + s_score[3][lid + 48u])) * pc.scale;
+            }
+            barrier();
+        }
+
+        // Phase 2: Online softmax prep (8 threads per head, 2 barriers total)
+        if (rh < gh_cnt) {
+            float mx = s_score[rh][0];
+            for (uint k = 0u; k < 8u; k++) {
+                uint idx = rlane + (k << 3u);
+                if (idx < valid_cnt) {
+                    mx = max(mx, s_score[rh][idx]);
+                }
+            }
+            s_red_max[lid] = mx;
+        }
+        barrier();
+
+        if (rh < gh_cnt) {
+            uint rb = rh << 3u;
+            float m_b = max(max(max(s_red_max[rb + 0u], s_red_max[rb + 1u]),
+                                max(s_red_max[rb + 2u], s_red_max[rb + 3u])),
+                            max(max(s_red_max[rb + 4u], s_red_max[rb + 5u]),
+                                max(s_red_max[rb + 6u], s_red_max[rb + 7u])));
+            float m_old = s_m_run[rh];
+            float m_new = (b == b_start) ? m_b : max(m_old, m_b);
+            if (rlane == 0u) {
+                s_alpha[rh] = (b == b_start) ? 0.0 : exp(m_old - m_new);
+                s_m_next[rh] = m_new;
+            }
+            float sm = 0.0;
+            for (uint k = 0u; k < 8u; k++) {
+                uint idx = rlane + (k << 3u);
+                float p = (idx < valid_cnt) ? exp(s_score[rh][idx] - m_new) : 0.0;
+                s_score[rh][idx] = p;
+                sm += p;
+            }
+            s_red_sum[lid] = sm;
+        }
+        barrier();
+
+        if (lid < gh_cnt) {
+            uint rb = lid << 3u;
+            float l_b = ((s_red_sum[rb + 0u] + s_red_sum[rb + 1u]) +
+                         (s_red_sum[rb + 2u] + s_red_sum[rb + 3u])) +
+                        ((s_red_sum[rb + 4u] + s_red_sum[rb + 5u]) +
+                         (s_red_sum[rb + 6u] + s_red_sum[rb + 7u]));
+            s_m_run[lid] = s_m_next[lid];
+            s_l_run[lid] = (b == b_start) ? l_b : (s_l_run[lid] * s_alpha[lid] + l_b);
+        }
+
+        // Phase 3: Value accumulation shared across up to 4 query heads
+        vec4 o0 = vec4(0.0), o1 = vec4(0.0), o2 = vec4(0.0), o3 = vec4(0.0);
+        if (has0) {
+            uint q8_row = pc.v_q8_off + t_base * q8_stride + kvh_q8;
+            uint sc_row = pc.v_sc_off + t_base * sc_stride + kvh_sc;
+            for (uint t_loc = 0u; t_loc < valid_cnt; t_loc++) {
+                vec2 sp = unpackHalf2x16(kv_u32[sc_row + sw0]);
+                float sc = (sh0 == 0u) ? sp.x : sp.y;
+                vec4 v0 = unpackSnorm4x8(kv_u32[q8_row + lid]) * sc;
+                o0 = fma(v0, vec4(s_score[0][t_loc]), o0);
+                if (gh_cnt > 1u) o1 = fma(v0, vec4(s_score[1][t_loc]), o1);
+                if (gh_cnt > 2u) o2 = fma(v0, vec4(s_score[2][t_loc]), o2);
+                if (gh_cnt > 3u) o3 = fma(v0, vec4(s_score[3][t_loc]), o3);
+                q8_row += q8_stride;
+                sc_row += sc_stride;
+            }
+            if (b == b_start) {
+                s_acc[0u * 64u + lid] = o0;
+                if (gh_cnt > 1u) s_acc[1u * 64u + lid] = o1;
+                if (gh_cnt > 2u) s_acc[2u * 64u + lid] = o2;
+                if (gh_cnt > 3u) s_acc[3u * 64u + lid] = o3;
+            } else {
+                s_acc[0u * 64u + lid] = s_acc[0u * 64u + lid] * s_alpha[0] + o0;
+                if (gh_cnt > 1u) s_acc[1u * 64u + lid] = s_acc[1u * 64u + lid] * s_alpha[1] + o1;
+                if (gh_cnt > 2u) s_acc[2u * 64u + lid] = s_acc[2u * 64u + lid] * s_alpha[2] + o2;
+                if (gh_cnt > 3u) s_acc[3u * 64u + lid] = s_acc[3u * 64u + lid] * s_alpha[3] + o3;
+            }
+        }
+        barrier();
+    }
+
+    if (S == 1u) {
+        if (has0) {
+            for (uint h = 0u; h < gh_cnt; h++) {
+                uint h_out = head_base + h;
+                uint out_base = (pc.out_off >> 2u) + row * q_tok4 + h_out * hd4;
+                attn_out[out_base + lid] = s_acc[h * 64u + lid] * (1.0 / s_l_run[h]);
+            }
+        }
+    } else {
+        uint rec_v4 = hd4 + 1u;
+        for (uint h = 0u; h < gh_cnt; h++) {
+            uint h_out = head_base + h;
+            uint rec_base = ((row * pc.n_heads + h_out) * S + c) * rec_v4;
+            if (lid == 0u) {
+                scratch_out[rec_base] = vec4(s_m_run[h], s_l_run[h], 0.0, 0.0);
+            }
+            if (has0) {
+                scratch_out[rec_base + 1u + lid] = s_acc[h * 64u + lid];
+            }
+        }
+    }
+}

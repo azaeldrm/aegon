@@ -99,7 +99,7 @@ class ModelDownloaderTest {
 
   private val payload: ByteArray = ByteArray(1_048_576) { i -> ((i * 31 + 17) and 0xFF).toByte() }
   private val payloadSha256: String = sha256Hex(payload)
-  private val testFileName = "Qwen3.5-2B-Q4_K_M.gguf"
+  private val testFileName = "Qwen3.5-2B-q3_m.aegon"
 
   private val loopbackUrlValidator: (String) -> String? = { raw ->
     (ModelUrlValidator.validateInternal(raw, allowHttp = true) as? UrlValidationResult.Invalid)?.reason
@@ -579,6 +579,21 @@ class ModelDownloaderTest {
   }
 
   @Test
+  fun defaultDownloaderRejectsGgufUrlsWithPackOnPcMessage() {
+    val defaultDownloader = ModelDownloader(modelsDir = modelsDir)
+    val result = defaultDownloader.download(
+      DownloadSpec(
+        url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+        fileName = "Qwen3.5-2B-Q4_K_M.gguf",
+      ),
+    )
+    assertTrue(result is DownloadResult.Failed)
+    val failed = result as DownloadResult.Failed
+    assertEquals(DownloadFailureKind.INVALID_URL, failed.kind)
+    assertEquals(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE, failed.message)
+  }
+
+  @Test
   fun reportsSmoothedSpeedAndPercentUsingInjectedClock() {
     val nowNs = AtomicLong(1_000_000_000L)
     val client = HttpFetchClient { _, _, _ ->
@@ -639,40 +654,6 @@ class ModelDownloaderTest {
   }
 
   @Test
-  fun finishedVisionFileWithoutMainFileShowsAsResumableAndDiscardablePausedDownload() {
-    val preset = ModelCatalog.QWEN_35_2B
-    val vision = requireNotNull(preset.vision)
-    val downloader = newDownloader()
-
-    // Simulate process death or network drop after vision finished and before main wrote any bytes.
-    val visionFile = File(modelsDir, vision.fileName)
-    java.io.RandomAccessFile(visionFile, "rw").use { it.setLength(vision.expectedBytes) }
-
-    val pendingList = downloader.listCombinedPendingDownloads()
-    assertEquals(1, pendingList.size)
-    val pending = pendingList.single()
-    assertEquals(preset.url, pending.url)
-    assertEquals(preset.fileName, pending.fileName)
-    assertEquals(vision.expectedBytes, pending.partBytes)
-    assertEquals(preset.totalDownloadBytes, pending.expectedBytes)
-
-    // If a pack .aegon.tmp is in progress, it must not be reported as a paused download.
-    val packTmp = File(modelsDir, "Qwen3.5-2B-q3_m.aegon.tmp").apply { writeBytes(byteArrayOf(1)) }
-    assertTrue(downloader.listCombinedPendingDownloads().isEmpty())
-    assertTrue(packTmp.delete())
-
-    // If the main .gguf already exists (waiting to be optimized), it must not show as a paused download.
-    val mainFile = File(modelsDir, preset.fileName).apply { writeBytes(byteArrayOf(1, 2, 3)) }
-    assertTrue(downloader.listCombinedPendingDownloads().isEmpty())
-    assertTrue(mainFile.delete())
-
-    // Discarding removes the finished vision file so ~1 GB is never left hidden.
-    downloader.clearCompanionDownload(pending.fileName)
-    assertFalse(visionFile.exists())
-    assertTrue(downloader.listCombinedPendingDownloads().isEmpty())
-  }
-
-  @Test
   fun stagedDrafterCountsTowardCombinedPendingAndClearRespectsSharedStaging() {
     val preset = ModelCatalog.QWEN_35_2B
     val drafter = requireNotNull(preset.drafter)
@@ -693,15 +674,18 @@ class ModelDownloaderTest {
     assertEquals(drafter.configExpectedBytes + 50_000L, combined.single().partBytes)
     assertEquals(preset.totalDownloadBytes, combined.single().expectedBytes)
 
-    // If another preset sharing the same drafterId has a file on disk, clearCompanionDownload keeps staging.
-    val siblingPreset = preset.copy(id = "qwen-sibling", fileName = "Qwen3.5-2B-Q8_0.gguf")
-    val siblingFile = File(modelsDir, siblingPreset.fileName).apply { writeBytes(ByteArray(16)) }
-    downloader.clearCompanionDownload(preset.fileName, catalog = listOf(preset, siblingPreset))
-    assertTrue("Shared staging must not be deleted while sibling needs it", stage.exists())
+    // If the sibling profile artifact (q4.aegon) has a .part file in progress sharing the same
+    // drafterId, clearCompanionDownload for q3_m.aegon must keep staging.
+    val q4Artifact = requireNotNull(preset.artifacts[dev.aegon.chat.engine.PackProfile.Q4])
+    val q4Part = File(modelsDir, "${q4Artifact.fileName}${ModelDownloader.PART_SUFFIX}").apply {
+      writeBytes(ByteArray(16))
+    }
+    downloader.clearCompanionDownload(preset.fileName)
+    assertTrue("Shared staging must not be deleted while sibling profile download needs it", stage.exists())
 
-    // Once sibling is gone, clearCompanionDownload cleans up staging completely.
-    assertTrue(siblingFile.delete())
-    downloader.clearCompanionDownload(preset.fileName, catalog = listOf(preset, siblingPreset))
+    // Once sibling download is gone, clearCompanionDownload cleans up staging completely.
+    assertTrue(q4Part.delete())
+    downloader.clearCompanionDownload(preset.fileName)
     assertFalse("Unshared staging must be deleted on discard", stage.exists())
   }
 

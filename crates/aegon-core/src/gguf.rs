@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::format::{MmapFile, align_up};
-use crate::tokenizer::AegonTokenizer;
+use crate::tokenizer::{AegonTokenizer, PreTokenizer};
 
 pub const GGUF_MAGIC: [u8; 4] = *b"GGUF";
 
@@ -609,6 +609,12 @@ impl GgufFile {
             .and_then(GgufValue::as_u64)
             .unwrap_or(1) as u32;
 
+        let pre_tokenizer = if is_gpt2_byte_bpe {
+            PreTokenizer::LegacyQwenGpt2
+        } else {
+            PreTokenizer::SentencePiece
+        };
+
         Ok(AegonTokenizer {
             vocab,
             token_to_id,
@@ -619,6 +625,7 @@ impl GgufFile {
             eos_id,
             is_gpt2_byte_bpe,
             add_bos_default,
+            pre_tokenizer,
         })
     }
 }

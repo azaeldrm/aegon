@@ -66,6 +66,7 @@ type FnRemoteHandle64Invoke = unsafe extern "C" fn(u64, u32, *mut RemoteArg) -> 
 type FnRemoteHandle64Close = unsafe extern "C" fn(u64) -> c_int;
 type FnRemoteHandle64Control = unsafe extern "C" fn(u64, u32, *mut c_void, u32) -> c_int;
 type FnRpcmemInit = unsafe extern "C" fn();
+type FnRpcmemAlloc2 = unsafe extern "C" fn(c_int, u32, usize) -> *mut c_void;
 type FnRpcmemAlloc = unsafe extern "C" fn(c_int, u32, c_int) -> *mut c_void;
 type FnRpcmemFree = unsafe extern "C" fn(*mut c_void);
 
@@ -82,6 +83,7 @@ struct Cdsprpc {
     remote_handle64_close: FnRemoteHandle64Close,
     remote_handle64_control: Option<FnRemoteHandle64Control>,
     rpcmem_init: Option<FnRpcmemInit>,
+    rpcmem_alloc2: Option<FnRpcmemAlloc2>,
     rpcmem_alloc: FnRpcmemAlloc,
     rpcmem_free: FnRpcmemFree,
 }
@@ -130,6 +132,7 @@ impl Cdsprpc {
                 remote_handle64_close: load_sym(handle, "remote_handle64_close")?,
                 remote_handle64_control: load_sym(handle, "remote_handle64_control").ok(),
                 rpcmem_init: load_sym(handle, "rpcmem_init").ok(),
+                rpcmem_alloc2: load_sym(handle, "rpcmem_alloc2").ok(),
                 rpcmem_alloc: load_sym(handle, "rpcmem_alloc")?,
                 rpcmem_free: load_sym(handle, "rpcmem_free")?,
             }
@@ -138,6 +141,19 @@ impl Cdsprpc {
             unsafe { init() };
         }
         Ok((api, loaded_from))
+    }
+
+    fn alloc_rpcmem(&self, size: usize) -> Result<*mut u8, String> {
+        let ptr = if let Some(alloc2) = self.rpcmem_alloc2 {
+            unsafe { alloc2(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size) }
+        } else {
+            unsafe { (self.rpcmem_alloc)(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, size as c_int) }
+        };
+        if ptr.is_null() {
+            Err(format!("rpcmem_alloc({size}) returned NULL"))
+        } else {
+            Ok(ptr.cast())
+        }
     }
 
     fn query_cap(&self, attr_id: u32) -> Result<u32, c_int> {
@@ -154,6 +170,45 @@ impl Cdsprpc {
             )
         };
         if rc == 0 { Ok(cap.capability) } else { Err(rc) }
+    }
+}
+
+/// RAII wrapper around an `rpcmem` system-heap buffer allocated via `libcdsprpc.so`.
+pub struct RpcmemBuf {
+    rpc: Cdsprpc,
+    loaded_from: &'static str,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl RpcmemBuf {
+    pub fn alloc(size: usize) -> Result<Self, String> {
+        let (rpc, loaded_from) = Cdsprpc::load()?;
+        let ptr = rpc.alloc_rpcmem(size)?;
+        Ok(Self {
+            rpc,
+            loaded_from,
+            ptr,
+            len: size,
+        })
+    }
+
+    #[inline]
+    pub fn loaded_from(&self) -> &'static str {
+        self.loaded_from
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for RpcmemBuf {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe { (self.rpc.rpcmem_free)(self.ptr.cast()) };
+        }
     }
 }
 

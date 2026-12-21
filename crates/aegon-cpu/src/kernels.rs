@@ -652,6 +652,82 @@ pub fn q2_g64_gemv_pool(
     }
 }
 
+/// Single-row dot product for any `TensorView` (`.aegon` quantized SoA / row-packed or `.gguf`/BF16).
+#[inline]
+pub fn dot_view_row(
+    view: TensorView<'_>,
+    r: usize,
+    x_f32: &[f32],
+    xq: &[i8],
+    xsc: &[f32],
+    xsum: &[i32],
+) -> f32 {
+    match view {
+        TensorView::AegonQ4Soa { bytes, rows, cols } => {
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            let q_stride = cols / 2;
+            let s_stride = (cols / 32) * 2;
+            dot_q4_g32_row(
+                &bytes[r * q_stride..(r + 1) * q_stride],
+                &bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+                xq,
+                xsc,
+                xsum,
+            )
+        }
+        TensorView::AegonQ4RowPacked { bytes, cols, .. } => {
+            let stride = q4_row_stride_bytes(cols);
+            let q_bytes = cols / 2;
+            let s_bytes = (cols / 32) * 2;
+            let row = &bytes[r * stride..(r + 1) * stride];
+            dot_q4_g32_row(&row[..q_bytes], &row[q_bytes..q_bytes + s_bytes], xq, xsc, xsum)
+        }
+        TensorView::AegonQ3Soa { bytes, rows, cols } => {
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let lo2_stride = cols / 4;
+            let hi1_stride = cols / 8;
+            let s_stride = (cols / 32) * 2;
+            dot_q3_g32_row(
+                &bytes[r * lo2_stride..(r + 1) * lo2_stride],
+                &bytes[hi1_off + r * hi1_stride..hi1_off + (r + 1) * hi1_stride],
+                &bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+                xq,
+                xsc,
+                xsum,
+            )
+        }
+        TensorView::AegonQ2G32Soa { bytes, rows, cols } => {
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let q_stride = cols / 4;
+            let s_stride = (cols / 32) * 2;
+            dot_q2_g32_row(
+                &bytes[r * q_stride..(r + 1) * q_stride],
+                &bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+                xq,
+                xsc,
+                xsum,
+            )
+        }
+        TensorView::AegonQ2G64Soa { bytes, rows, cols } => {
+            let sc_off = q2_g64_scales_offset(rows, cols);
+            let q_stride = cols / 4;
+            let s_stride = (cols / 64) * 2;
+            dot_q2_g64_row(
+                &bytes[r * q_stride..(r + 1) * q_stride],
+                &bytes[sc_off + r * s_stride..sc_off + (r + 1) * s_stride],
+                xq,
+                xsc,
+                xsum,
+            )
+        }
+        TensorView::Gguf { ggml_type, bytes, cols, .. } => {
+            let row_stride = ggml_type.row_bytes(cols).expect("valid gguf row stride");
+            dot_gguf_row(ggml_type, &bytes[r * row_stride..(r + 1) * row_stride], x_f32, xq, xsc, xsum)
+        }
+    }
+}
+
 /// Unified multi-threaded GEMV over `.aegon` (`Q4_G32`, `Q3_G32`, `Q2_G32`, `Q2_G64`) or native `.gguf` (`Q4_K`/`Q6_K`/`Q4_0`/`Q8_0`/`BF16`/`F32`).
 pub fn gemv_view_pool(
     pool: &CpuPool,

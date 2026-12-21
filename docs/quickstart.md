@@ -1,0 +1,147 @@
+# Aegon developer quickstart
+
+Four ways to use Aegon. None of them needs the Hexagon SDK, QNN or any other vendor SDK. Android builds run on arm64-v8a devices: they use the Hexagon v75 NPU through the device's own `libcdsprpc.so` when it is there, and otherwise Vulkan or the CPU.
+
+Release builds come with these files (`<ver>` is the release tag):
+
+| File | For |
+|---|---|
+| `aegon-android-<ver>.aar` / `aegon-android-<ver>-maven.zip` | Android apps (Kotlin/Java) |
+| `aegon-native-android-arm64-<ver>.tar.gz` | C/C++ (`libaegon.so`, DSP skeleton, `aegon.h`, `aegon-cli`, `aegon-pack`) |
+| `aegon-bench-<ver>-arm64.apk` | Benchmark app |
+| `SHA256SUMS.txt` | Checksums (`sha256sum -c SHA256SUMS.txt`) |
+
+A model is a Hugging Face `.gguf` file or a packed `.aegon` file. See [Packing models](#packing-models).
+
+## Android (Kotlin, `.aar`)
+
+Unzip `aegon-android-<ver>-maven.zip` into a folder (here `aegon-maven/`) and add it as a repository. The Maven coordinates are `dev.aegoninfer:aegon-android:<ver>`.
+
+```kotlin
+// settings.gradle.kts
+dependencyResolutionManagement {
+  repositories { google(); mavenCentral(); maven { url = uri("aegon-maven") } }
+}
+
+// app/build.gradle.kts
+android {
+  defaultConfig { ndk { abiFilters += "arm64-v8a" } }
+  packaging { jniLibs { useLegacyPackaging = true } } // native libs must be extracted
+}
+dependencies { implementation("dev.aegoninfer:aegon-android:<ver>") }
+```
+
+```kotlin
+import dev.aegoninfer.aegon.*
+
+// Off the main thread. The Hexagon DSP skeleton is extracted automatically.
+AegonEngine.create(context, AegonEngineOptions(backend = Backend.AUTO)).use { engine ->
+  engine.loadModel(File(context.filesDir, "gemma-4-E2B.aegon")).use { model ->
+    model.createSession(AegonSessionOptions(maxContextLen = 4096)).use { session ->
+      session.generate(prompt, maxNewTokens = 256) { _, piece -> print(piece); false } // true = stop
+      val stats = session.getStats()
+      Log.i("aegon", "${stats.activeBackend} ${stats.decodeTokensPerSec} tok/s")
+    }
+  }
+}
+```
+
+- `prompt` must already use the model's chat template. Aegon doesn't apply it for you.
+- Call `session.cancel()` from any thread to stop generating. Errors are thrown as `AegonException`; its `status` holds the engine's status code and its message the engine's own error text.
+- For images, write `AEGON_IMAGE_MARKER` in the prompt where each image goes, then call `session.generateWithImages(prompt, listOf(AegonImage.fromBitmap(bitmap)), 256) { _, p -> ... }`. Check `model.hasVision` first.
+- For speculative decoding, call `session.setDraftModel(dir)` and read the results with `session.getSpecStats()`. `AegonPacker.packFile(input, output, AegonPackProfile.Q3_M)` packs a model on the device.
+- The library already declares `<uses-native-library android:name="libcdsprpc.so" android:required="false"/>` and ships its R8/ProGuard keep rules, so apps without a Qualcomm NPU still install.
+
+## C / C++ (native tarball)
+
+```bash
+tar xzf aegon-native-android-arm64-<ver>.tar.gz && cd aegon-native-android-arm64-<ver>
+$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
+  -O2 -Iinclude hello.c -Llib/arm64-v8a -laegon -Wl,-rpath,'$ORIGIN' -o hello
+```
+
+```c
+#include <stdio.h>
+#include <string.h>
+#include "aegon.h"
+
+static int on_token(int32_t id, const char *s, size_t n, void *u) { fwrite(s, 1, n, stdout); return 0; }
+
+int main(int argc, char **argv) {
+    aegon_engine_opts_t eo = { AEGON_BACKEND_AUTO, 0, "/data/local/tmp/aegon" }; /* dir holding libaegon_dsp_skel.so */
+    aegon_engine_t *e; aegon_model_t *m; aegon_session_t *s;
+    if (aegon_engine_create(&eo, &e) || aegon_model_load(e, argv[1], &m)) { fprintf(stderr, "%s\n", aegon_last_error()); return 1; }
+    aegon_session_opts_t so = { 4096, 0.0f, 0.95f, 64, 0 };
+    aegon_session_create(m, &so, &s);
+    aegon_status_t st = aegon_generate(s, argv[2], strlen(argv[2]), 128, on_token, NULL);
+    if (st != AEGON_OK) fprintf(stderr, "error %d: %s\n", st, aegon_last_error());
+    aegon_session_destroy(s); aegon_model_free(m); aegon_engine_destroy(e);
+    return st != AEGON_OK;
+}
+```
+
+- `dsp/libaegon_dsp_skel.so` is a Hexagon ELF32 file. Never put it in `jniLibs/arm64-v8a/`: copy it to a readable directory and pass that directory as `dsp_lib_dir`. In an app, ship it under `assets/` and extract it at runtime.
+- Never bundle `libcdsprpc.so`, because it comes from the device. `README-native.txt` in the tarball has the full packaging rules.
+
+## Expo / React Native (`expo-aegon`)
+
+```bash
+npm install /path/to/aegon/bindings/expo-aegon        # not on npm yet
+# Native libs: from a release tarball (no Rust/LLVM needed) or a local build
+npm --prefix node_modules/expo-aegon run sync-libs -- --from-tarball ./aegon-native-android-arm64-<ver>.tar.gz
+```
+
+Add the config plugin to `app.json`: `"plugins": ["./node_modules/expo-aegon/plugin/withAegonAndroid"]`. Then run `npx expo prebuild`.
+
+```ts
+import * as Aegon from 'expo-aegon';
+
+const engine = await Aegon.createEngine({ backend: 'auto' });     // or 'hybrid' | 'vulkan' | 'hexagon' | 'cpu'
+const model = await Aegon.loadModel(engine, `${dir}/gemma-4-E2B.aegon`);
+const session = await Aegon.createSession(model, { maxContextLen: 4096, temperature: 0 });
+try {
+  const res = await Aegon.generate(session, prompt, {
+    maxNewTokens: 256,
+    onToken: (e) => append(e.piece),
+    signal: abortController.signal,                                // cancels generation
+    images: (await Aegon.modelHasVision(model)) ? [photoUri] : [], // put Aegon.IMAGE_MARKER in the prompt for each image
+  });
+  console.log(res.text, res.stats);
+} catch (e) {
+  if (Aegon.getAegonErrorCode(e) === 'ERR_CONTEXT_FULL') await Aegon.resetSession(session);
+}
+await Aegon.destroySession(session); await Aegon.freeModel(model); await Aegon.destroyEngine(engine);
+```
+
+`setDraftModel`, `getSpecStats`, `getVisionStats`, `packFile` and `cancelGeneration` are also available. See [`bindings/expo-aegon/README.md`](../bindings/expo-aegon/README.md).
+
+## CLI: `aegon-cli` and `aegon-pack`
+
+On a phone over adb, using the binaries from the native tarball:
+
+```bash
+adb push bin/aegon-cli bin/aegon-pack dsp/libaegon_dsp_skel.so /data/local/tmp/aegon/
+adb push model.gguf /data/local/tmp/aegon/
+adb shell 'cd /data/local/tmp/aegon && LD_LIBRARY_PATH=. ./aegon-pack --profile q4 model.gguf model.aegon'
+adb shell 'cd /data/local/tmp/aegon && LD_LIBRARY_PATH=. ./aegon-cli model.aegon "Hello" --backend auto --stats'
+```
+
+On Linux (x86_64 or arm64) there are no prebuilt binaries yet. Build them from source with stable Rust; there are no external crates. Building `aegon-vulkan` needs `glslc`/`spirv-*`: set `GLSLC` and `SPIRV_*`, or install the Android NDK.
+
+```bash
+cargo build --release --locked -p aegon-abi --bin aegon-cli -p aegon-core --bin aegon_pack
+./target/release/aegon_pack --profile q4 model.gguf model.aegon
+./target/release/aegon-cli model.aegon "Hello" --backend vulkan --max-tokens 128   # or --backend cpu
+```
+
+Useful flags: `--backend auto|cpu|hexagon|vulkan|hybrid`, `--dsp-dir DIR` (default `/data/local/tmp/aegon`), `--draft-model DIR`, `--max-tokens N`, `--max-ctx N`, `--temp F`, `--image photo.ppm`, `--stats`.
+
+## Packing models
+
+`.gguf` files load as they are. Packing to `.aegon` makes loading 2–6× faster and the files smaller:
+
+```bash
+aegon-pack --profile q4|q3_m|q3_s [--mmproj vision.gguf] <hf_model_dir | model.gguf> <out.aegon>
+```
+
+`--mmproj` adds a vision encoder for image input. Packing works the same on a PC, on the phone (`aegon-pack`), or inside an app (`AegonPacker.packFile` / `Aegon.packFile`).

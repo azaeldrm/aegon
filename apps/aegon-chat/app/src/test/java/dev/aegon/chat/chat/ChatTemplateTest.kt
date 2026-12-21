@@ -15,6 +15,10 @@ class ChatTemplateTest {
     assertEquals(ChatTemplateFamily.QWEN35, ChatTemplate.detect("Qwen3.5-2B-Q4_K_M.gguf"))
     assertEquals(ChatTemplateFamily.QWEN35, ChatTemplate.detect("qwen3_5-4b-q3_m.aegon"))
     assertEquals(ChatTemplateFamily.QWEN35, ChatTemplate.detect("Qwen2.5-3B-Instruct.gguf"))
+    assertEquals(ChatTemplateFamily.LFM3, ChatTemplate.detect("LFM3-1.7B-q4.aegon"))
+    assertEquals(ChatTemplateFamily.MINICPM5, ChatTemplate.detect("MiniCPM5-2B-q4.aegon"))
+    assertEquals(ChatTemplateFamily.GRANITE4, ChatTemplate.detect("granite-4.2-3b-q4.aegon"))
+    assertEquals(ChatTemplateFamily.GRANITE4, ChatTemplate.detect("granite-4.2-8b-q4.aegon"))
     assertEquals(ChatTemplateFamily.CHATML, ChatTemplate.detect("Llama-3.2-3B-Instruct-Q4_K_M.gguf"))
     assertEquals(ChatTemplateFamily.CHATML, ChatTemplate.detect(null))
     assertEquals(ChatTemplateFamily.CHATML, ChatTemplate.detect(""))
@@ -171,5 +175,37 @@ class ChatTemplateTest {
       imageCount = 0,
     )
     assertEquals("<turn|>\n<|turn>user\nNo image  allowed<turn|>\n<|turn>model\n", strippedNoImages)
+  }
+
+  @Test
+  fun formatsLfm3MiniCpm5AndGranite42WithOfficialThinkingTags() {
+    val msgs = listOf(ChatMessage(ChatRole.USER, "Hello"))
+
+    assertEquals(
+      "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      ChatTemplate.format(msgs, modelPath = "LFM3-1.7B-q4.aegon", enableThinking = false),
+    )
+    assertEquals(
+      "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>",
+      ChatTemplate.format(msgs, modelPath = "LFM3-1.7B-q4.aegon", enableThinking = true),
+    )
+
+    assertEquals(
+      "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+      ChatTemplate.format(msgs, modelPath = "MiniCPM5-2B-q4.aegon", enableThinking = false),
+    )
+    assertEquals(
+      "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n",
+      ChatTemplate.format(msgs, modelPath = "MiniCPM5-2B-q4.aegon", enableThinking = true),
+    )
+
+    assertEquals(
+      "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      ChatTemplate.format(msgs, modelPath = "granite-4.2-8b-q4.aegon", enableThinking = false),
+    )
+    assertEquals(
+      "<|im_end|>\n<|im_start|>user\nNext<|im_end|>\n<|im_start|>assistant\n<think></think>",
+      ChatTemplate.formatIncrementalTurn("Next", FormatChatOptions(modelPath = "granite-4.2-3b-q4.aegon")),
+    )
   }
 }

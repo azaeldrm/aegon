@@ -1,5 +1,6 @@
 pub mod cpu_probe;
 pub mod fastrpc;
+pub mod io_probe;
 pub mod vulkan_probe;
 
 use std::ffi::{CStr, CString, c_char, c_void};

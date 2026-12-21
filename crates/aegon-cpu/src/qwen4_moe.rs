@@ -1853,6 +1853,7 @@ mod tests {
             eos_id: 1,
             is_gpt2_byte_bpe: true,
             add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
         };
         let tok_bytes = tok.to_bytes();
 

@@ -206,8 +206,8 @@ fn run() -> Result<(), String> {
     match (w.arch(), hex) {
         (ModelArch::Gemma4, true) => go_vk_dense!(Gemma4HexagonModel::load(w, dsp, MAX_CTX)?, Gemma4HexagonSession, 4),
         (ModelArch::Gemma4, false) => go_vk_dense!(Gemma4VulkanModel::load(w, MAX_CTX)?, Gemma4VulkanSession, 4),
-        (ModelArch::Qwen35, true) => go_vk_dense!(Qwen35HexagonModel::load(w, dsp, MAX_CTX)?, Qwen35HexagonSession, 4),
-        (ModelArch::Qwen35, false) => go_vk_dense!(Qwen35VulkanModel::load(w, MAX_CTX)?, Qwen35VulkanSession),
+        (ModelArch::Qwen35 | ModelArch::GqaDense, true) => go_vk_dense!(Qwen35HexagonModel::load(w, dsp, MAX_CTX)?, Qwen35HexagonSession, 4),
+        (ModelArch::Qwen35 | ModelArch::GqaDense, false) => go_vk_dense!(Qwen35VulkanModel::load(w, MAX_CTX)?, Qwen35VulkanSession),
         (ModelArch::Qwen4Moe, true) => go!(Qwen4MoeHexagonModel::load(w, dsp, MAX_CTX)?, Qwen4MoeHexagonSession, 4),
         (ModelArch::Qwen4Moe, false) => go!(Qwen4MoeVulkanModel::load(w, MAX_CTX)?, Qwen4MoeVulkanSession, 4),
     }

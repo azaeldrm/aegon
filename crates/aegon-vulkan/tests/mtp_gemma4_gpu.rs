@@ -27,6 +27,7 @@ use aegon_core::weights::WeightSource;
 use aegon_cpu::mtp_gemma4::{
     FastGemma4MtpDrafter, Gemma4EmbedSource, Gemma4MtpConfig, Gemma4MtpDrafter,
 };
+use aegon_cpu::test_ref::{RefKeyBuilder, Sha256, get_or_compute};
 use aegon_vulkan::gemma4_vk::{
     Gemma4MtpKvLayerLayout, Gemma4MtpKvLayout, Gemma4VulkanModel, Gemma4VulkanSession, MtpKvSlots,
 };
@@ -957,15 +958,6 @@ fn eval_real_model(label: &str, model_path: &str, draft_dir: &str) {
     let model = Arc::new(Gemma4VulkanModel::load(ws.clone(), max_ctx).unwrap());
     let mut sess = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 4).unwrap();
 
-    let mut cpu = FastGemma4MtpDrafter::load_for_target(
-        draft_dir,
-        &model.cfg,
-        ws,
-        FastGemma4MtpDrafter::RECOMMENDED_QUANT,
-        max_ctx,
-        4,
-    )
-    .unwrap();
     let mut gpu_q8 = Gemma4MtpVulkanDrafter::load_for_target(
         draft_dir,
         Arc::clone(&model),
@@ -988,6 +980,176 @@ fn eval_real_model(label: &str, model_path: &str, draft_dir: &str) {
     ];
     let gen_tokens = 28usize; // 3 prompts * (28 - 3) = 75 evaluated k=3 positions (>= 60)
 
+    struct Gemma4PromptRun {
+        p_init: usize,
+        init_kv: MtpKvSlots,
+        step_kv: Vec<(usize, MtpKvSlots)>,
+        step_inputs: Vec<(u32, Vec<f32>)>,
+        target_toks: Vec<u32>,
+        q8_drafts: Vec<Vec<u32>>,
+        bf_drafts: Vec<Vec<u32>>,
+    }
+
+    let (mut q8_ids, mut q8_p) = (Vec::new(), Vec::new());
+    let (mut bf_ids, mut bf_p) = (Vec::new(), Vec::new());
+    let mut runs = Vec::with_capacity(prompts.len());
+    let mut trace_hasher = Sha256::new();
+
+    let hash_f32s = |h: &mut Sha256, xs: &[f32]| {
+        h.update(&(xs.len() as u64).to_le_bytes());
+        for &v in xs {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+    };
+
+    for prompt in &prompts {
+        sess.reset();
+        gpu_q8.reset();
+        gpu_bf16.reset();
+
+        let formatted = format_gemma4_prompt(prompt);
+        let ids = model.tokenizer.encode(&formatted, false);
+        sess.prefill_tokens(&ids).unwrap();
+        let first_tok = argmax_slice(&sess.logits);
+        let first_h = sess.verify_hidden(0).to_vec();
+
+        let p_init = sess.pos;
+        let mut init_kv = MtpKvSlots::default();
+        sess.read_mtp_kv(0, p_init, &mut init_kv).unwrap();
+        trace_hasher.update(&(p_init as u64).to_le_bytes());
+        hash_f32s(&mut trace_hasher, &init_kv.sliding_k);
+        hash_f32s(&mut trace_hasher, &init_kv.sliding_v);
+        hash_f32s(&mut trace_hasher, &init_kv.full_k);
+        hash_f32s(&mut trace_hasher, &init_kv.full_v);
+
+        let mut target_toks = Vec::with_capacity(gen_tokens);
+        let mut q8_drafts = Vec::with_capacity(gen_tokens);
+        let mut bf_drafts = Vec::with_capacity(gen_tokens);
+        let mut step_inputs = Vec::with_capacity(gen_tokens);
+        let mut step_kv = Vec::with_capacity(gen_tokens);
+
+        let mut cur_tok = first_tok;
+        let mut cur_h = first_h;
+        for _ in 0..gen_tokens {
+            let kv_len = sess.pos;
+            gpu_q8
+                .draft_with_kv(cur_tok, &cur_h, 3, sess.kv_buf(), kv_len, &mut q8_ids, &mut q8_p)
+                .unwrap();
+            gpu_bf16
+                .draft_with_kv(cur_tok, &cur_h, 3, sess.kv_buf(), kv_len, &mut bf_ids, &mut bf_p)
+                .unwrap();
+
+            q8_drafts.push(q8_ids.clone());
+            bf_drafts.push(bf_ids.clone());
+
+            trace_hasher.update(&(kv_len as u64).to_le_bytes());
+            trace_hasher.update(&cur_tok.to_le_bytes());
+            hash_f32s(&mut trace_hasher, &cur_h);
+            step_inputs.push((cur_tok, cur_h));
+
+            let next_tok = sess.forward_token_argmax(cur_tok).unwrap();
+            target_toks.push(next_tok);
+            cur_h = sess.verify_hidden(0).to_vec();
+            let mut kv_step = MtpKvSlots::default();
+            sess.read_mtp_kv(kv_len, kv_len + 1, &mut kv_step).unwrap();
+            hash_f32s(&mut trace_hasher, &kv_step.sliding_k);
+            hash_f32s(&mut trace_hasher, &kv_step.sliding_v);
+            hash_f32s(&mut trace_hasher, &kv_step.full_k);
+            hash_f32s(&mut trace_hasher, &kv_step.full_v);
+            step_kv.push((kv_len, kv_step));
+            cur_tok = next_tok;
+        }
+
+        runs.push(Gemma4PromptRun {
+            p_init,
+            init_kv,
+            step_kv,
+            step_inputs,
+            target_toks,
+            q8_drafts,
+            bf_drafts,
+        });
+    }
+
+    let trace_digest = trace_hasher.finalize();
+    let mut kb = RefKeyBuilder::new("mtp_gemma4_gpu::eval_real_model_cpu");
+    kb.field_path("model", Path::new(model_path))
+        .field_path("draft_dir", Path::new(draft_dir))
+        .field_u64("max_ctx", max_ctx as u64)
+        .field_u64("gen_tokens", gen_tokens as u64)
+        .field_u64("quant", FastGemma4MtpDrafter::RECOMMENDED_QUANT as u64)
+        .field_bytes("traces_sha256", &trace_digest);
+    let key = kb.finish();
+
+    let all_cpu_drafts: Vec<Vec<Vec<u32>>> = get_or_compute(
+        "mtp_gemma4_gpu",
+        &key,
+        |all: &Vec<Vec<Vec<u32>>>, w| {
+            w.write_usize(all.len());
+            for p_drafts in all {
+                w.write_usize(p_drafts.len());
+                for d in p_drafts {
+                    w.write_u32_slice(d);
+                }
+            }
+        },
+        |r| {
+            let np = r.read_usize()?;
+            let mut all = Vec::with_capacity(np);
+            for _ in 0..np {
+                let ns = r.read_usize()?;
+                let mut p_drafts = Vec::with_capacity(ns);
+                for _ in 0..ns {
+                    p_drafts.push(r.read_u32_vec()?);
+                }
+                all.push(p_drafts);
+            }
+            Some(all)
+        },
+        || {
+            let mut cpu = FastGemma4MtpDrafter::load_for_target(
+                draft_dir,
+                &model.cfg,
+                ws,
+                FastGemma4MtpDrafter::RECOMMENDED_QUANT,
+                max_ctx,
+                4,
+            )
+            .unwrap();
+            let (mut c_ids, mut c_p) = (Vec::new(), Vec::new());
+            let mut all = Vec::with_capacity(runs.len());
+            for run in &runs {
+                cpu.reset();
+                cpu.push_kv_range(
+                    0,
+                    run.p_init,
+                    &run.init_kv.sliding_k,
+                    &run.init_kv.sliding_v,
+                    &run.init_kv.full_k,
+                    &run.init_kv.full_v,
+                )
+                .unwrap();
+                let mut cpu_drafts = Vec::with_capacity(run.step_inputs.len());
+                for (step, (tok, hid)) in run.step_inputs.iter().enumerate() {
+                    cpu.draft(*tok, hid, 3, &mut c_ids, &mut c_p).unwrap();
+                    cpu_drafts.push(c_ids.clone());
+                    let (kv_len, ref kv_step) = run.step_kv[step];
+                    cpu.push_kv_range(
+                        kv_len,
+                        kv_len + 1,
+                        &kv_step.sliding_k,
+                        &kv_step.sliding_v,
+                        &kv_step.full_k,
+                        &kv_step.full_v,
+                    )
+                    .unwrap();
+                }
+                all.push(cpu_drafts);
+            }
+            all
+        },
+    );
+
     let mut total_pos = 0usize;
     let mut top1_agree_q8 = 0usize;
     let mut top1_agree_bf16 = 0usize;
@@ -998,89 +1160,21 @@ fn eval_real_model(label: &str, model_path: &str, draft_dir: &str) {
     let mut q8_p1 = 0usize;
     let mut bf16_p1 = 0usize;
 
-    let mut kv_tmp = MtpKvSlots::default();
-    let (mut c_ids, mut c_p) = (Vec::new(), Vec::new());
-    let (mut q8_ids, mut q8_p) = (Vec::new(), Vec::new());
-    let (mut bf_ids, mut bf_p) = (Vec::new(), Vec::new());
-
-    for prompt in &prompts {
-        sess.reset();
-        cpu.reset();
-        gpu_q8.reset();
-        gpu_bf16.reset();
-
-        let formatted = format_gemma4_prompt(prompt);
-        let ids = model.tokenizer.encode(&formatted, false);
-        sess.prefill_tokens(&ids).unwrap();
-        let first_tok = argmax_slice(&sess.logits);
-        let first_h = sess.verify_hidden(0).to_vec();
-
-        // Sync initial KV into CPU mirror once.
-        let p_init = sess.pos;
-        sess.read_mtp_kv(0, p_init, &mut kv_tmp).unwrap();
-        cpu.push_kv_range(
-            0,
-            p_init,
-            &kv_tmp.sliding_k,
-            &kv_tmp.sliding_v,
-            &kv_tmp.full_k,
-            &kv_tmp.full_v,
-        )
-        .unwrap();
-
-        // Collect `gen_tokens` ground-truth target steps while drafting at every step.
-        let mut target_toks = Vec::with_capacity(gen_tokens);
-        let mut cpu_drafts = Vec::with_capacity(gen_tokens);
-        let mut q8_drafts = Vec::with_capacity(gen_tokens);
-        let mut bf_drafts = Vec::with_capacity(gen_tokens);
-
-        let mut cur_tok = first_tok;
-        let mut cur_h = first_h;
-        for _ in 0..gen_tokens {
-            let kv_len = sess.pos;
-            cpu.draft(cur_tok, &cur_h, 3, &mut c_ids, &mut c_p).unwrap();
-            gpu_q8
-                .draft_with_kv(cur_tok, &cur_h, 3, sess.kv_buf(), kv_len, &mut q8_ids, &mut q8_p)
-                .unwrap();
-            gpu_bf16
-                .draft_with_kv(cur_tok, &cur_h, 3, sess.kv_buf(), kv_len, &mut bf_ids, &mut bf_p)
-                .unwrap();
-
-            cpu_drafts.push(c_ids.clone());
-            q8_drafts.push(q8_ids.clone());
-            bf_drafts.push(bf_ids.clone());
-
-            let next_tok = sess.forward_token_argmax(cur_tok).unwrap();
-            target_toks.push(next_tok);
-            cur_h = sess.verify_hidden(0).to_vec();
-            sess.read_mtp_kv(kv_len, kv_len + 1, &mut kv_tmp).unwrap();
-            cpu.push_kv_range(
-                kv_len,
-                kv_len + 1,
-                &kv_tmp.sliding_k,
-                &kv_tmp.sliding_v,
-                &kv_tmp.full_k,
-                &kv_tmp.full_v,
-            )
-            .unwrap();
-            cur_tok = next_tok;
-        }
-
-        // Evaluate all positions with full 3-token future ground truth.
+    for (run, cpu_drafts) in runs.iter().zip(all_cpu_drafts.iter()) {
         let eval_n = gen_tokens - 3;
         for t in 0..eval_n {
             total_pos += 1;
-            if q8_drafts[t][0] == cpu_drafts[t][0] {
+            if run.q8_drafts[t][0] == cpu_drafts[t][0] {
                 top1_agree_q8 += 1;
             }
-            if bf_drafts[t][0] == cpu_drafts[t][0] {
+            if run.bf_drafts[t][0] == cpu_drafts[t][0] {
                 top1_agree_bf16 += 1;
             }
 
             let count_acc = |d: &[u32]| -> usize {
                 let mut acc = 0;
                 for j in 0..3 {
-                    if d[j] == target_toks[t + j] {
+                    if d[j] == run.target_toks[t + j] {
                         acc += 1;
                     } else {
                         break;
@@ -1089,8 +1183,8 @@ fn eval_real_model(label: &str, model_path: &str, draft_dir: &str) {
                 acc
             };
             let ca = count_acc(&cpu_drafts[t]);
-            let qa = count_acc(&q8_drafts[t]);
-            let ba = count_acc(&bf_drafts[t]);
+            let qa = count_acc(&run.q8_drafts[t]);
+            let ba = count_acc(&run.bf_drafts[t]);
             cpu_acc_k3 += ca;
             q8_acc_k3 += qa;
             bf16_acc_k3 += ba;

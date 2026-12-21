@@ -1,0 +1,52 @@
+#version 450
+
+// Build per-expert token-slot lists for grouped batched MoE prefill (pure Vulkan 1.1, zero atomics).
+// One 64-thread workgroup per expert (`gl_WorkGroupID.x = expert_id`).
+// Supports `batch <= 128`, `top_k <= 64`. Each token selects each expert at most once.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer RouteBuf { uint route_ids[]; };
+layout(std430, set = 0, binding = 1) writeonly buffer OutBuf  { uint out_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint num_experts;
+    uint batch;       // <= 128
+    uint top_k;       // <= 64
+    uint ids_off;
+    uint counts_off;
+    uint slots_off;
+} pc;
+
+shared uint s_match[128];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint e = gl_WorkGroupID.x;
+    if (e >= pc.num_experts) return;
+
+    for (uint t = lid; t < pc.batch; t += 64u) {
+        uint found = 0xFFFFFFFFu;
+        uint base = pc.ids_off + t * pc.top_k;
+        for (uint k = 0u; k < pc.top_k; k++) {
+            if (route_ids[base + k] == e) {
+                found = (t << 8u) | k;
+                break;
+            }
+        }
+        s_match[t] = found;
+    }
+    barrier();
+
+    if (lid == 0u) {
+        uint cnt = 0u;
+        uint slot_base = pc.slots_off + e * pc.batch;
+        for (uint t = 0u; t < pc.batch; t++) {
+            uint m = s_match[t];
+            if (m != 0xFFFFFFFFu) {
+                out_u32[slot_base + cnt] = m;
+                cnt++;
+            }
+        }
+        out_u32[pc.counts_off + e] = cnt;
+    }
+}

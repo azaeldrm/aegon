@@ -56,9 +56,15 @@
 //   bits [31:4] : current / faulting descriptor VA [31:4] (16B-aligned)
 // ----------------------------------------------------------------------------
 #define UDMA_DM0_STATUS_MASK      0x00000003u
+#ifdef __hexagon__
 #define UDMA_DM0_STATUS_IDLE      ((uint32_t)HEXAGON_UDMA_DM0_STATUS_IDLE)
 #define UDMA_DM0_STATUS_RUN       ((uint32_t)HEXAGON_UDMA_DM0_STATUS_RUN)
 #define UDMA_DM0_STATUS_ERROR     ((uint32_t)HEXAGON_UDMA_DM0_STATUS_ERROR)
+#else
+#define UDMA_DM0_STATUS_IDLE      0u
+#define UDMA_DM0_STATUS_RUN       1u
+#define UDMA_DM0_STATUS_ERROR     2u
+#endif
 #define UDMA_DM0_DESC_ADDR_MASK   0xFFFFFFF0u
 
 // Return codes for udma_wait_bounded()
@@ -136,6 +142,7 @@ typedef union __attribute__((aligned(32))) {
     udma_desc_2d_t d2;
 } udma_desc_slot_t;
 
+#ifdef __hexagon__
 _Static_assert(sizeof(udma_desc_1d_t) == 16, "udma_desc_1d_t must be 16 bytes");
 _Static_assert(_Alignof(udma_desc_1d_t) == 16, "udma_desc_1d_t must be 16-byte aligned");
 _Static_assert(__builtin_offsetof(udma_desc_1d_t, next) == 0, "1D next offset");
@@ -163,6 +170,7 @@ _Static_assert(sizeof(udma_desc_2d_t) == sizeof(hexagon_udma_descriptor_type1_t)
 
 _Static_assert(sizeof(udma_desc_slot_t) == 32, "udma_desc_slot_t must be 32 bytes");
 _Static_assert(_Alignof(udma_desc_slot_t) == 32, "udma_desc_slot_t must be 32-byte aligned");
+#endif
 
 // ----------------------------------------------------------------------------
 // Control word & DM0 status helpers
@@ -225,6 +233,7 @@ static __attribute__((always_inline)) inline uint64_t udma_pack_init_out(
 // src_bypass=1 DMA read observes freshly written DSP memory. Uses 32B stride
 // (safe for both 32B and 64B Hexagon cache lines) followed by syncht.
 static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
+#ifdef __hexagon__
     uintptr_t p = ((uintptr_t)addr) & ~(uintptr_t)31u;
     uintptr_t end = (uintptr_t)addr + (uintptr_t)len;
     while (p < end) {
@@ -232,50 +241,83 @@ static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
         p += 32u;
     }
     __asm__ volatile("syncht" ::: "memory");
+#else
+    (void)addr;
+    (void)len;
+#endif
 }
 
 // ----------------------------------------------------------------------------
 // Hardware User-DMA instruction wrappers
 // ----------------------------------------------------------------------------
 static __attribute__((always_inline)) inline void udma_desc_publish(const void *desc) {
+#ifdef __hexagon__
     // Descriptors live in cacheable DDR (on S24 Ultra / v75 unsigned PD, dmstart on a
     // VTCM-resident descriptor kills the PD: 0x8000040d, measured 2026-12-17). Write the
     // descriptor line back to memory so the DMA engine reads the fresh contents.
     __asm__ volatile("dccleaninva(%0)" : : "r"(desc) : "memory");
     __asm__ volatile("syncht" ::: "memory");
+#else
+    (void)desc;
+#endif
 }
 
 static __attribute__((always_inline)) inline void udma_start(void *desc) {
+#ifdef __hexagon__
     __asm__ volatile("" ::: "memory");
     Q6_dmstart_A(desc);
+#else
+    (void)desc;
+#endif
 }
 
 static __attribute__((always_inline)) inline void udma_link(void *cur, void *next) {
+#ifdef __hexagon__
     __asm__ volatile("" ::: "memory");
     Q6_dmlink_AA(cur, next);
+#else
+    (void)cur;
+    (void)next;
+#endif
 }
 
 static __attribute__((always_inline)) inline uint32_t udma_poll(void) {
+#ifdef __hexagon__
     return (uint32_t)Q6_R_dmpoll();
+#else
+    return UDMA_DM0_STATUS_IDLE;
+#endif
 }
 
 // Blocking dmwait wrapper. NEVER call on an unverified transfer where a stuck
 // engine could hang the DSP; use udma_wait_bounded() for all production paths.
 static __attribute__((always_inline)) inline uint32_t udma_wait(void) {
+#ifdef __hexagon__
     uint32_t st = (uint32_t)Q6_R_dmwait();
     __asm__ volatile("" ::: "memory");
     return st;
+#else
+    return UDMA_DM0_STATUS_IDLE;
+#endif
 }
 
 static __attribute__((always_inline)) inline void udma_resume(void *desc) {
+#ifdef __hexagon__
     __asm__ volatile("" ::: "memory");
     Q6_dmresume_A(desc);
+#else
+    (void)desc;
+#endif
 }
 
 static __attribute__((always_inline)) inline uint32_t udma_pause(void) {
+#ifdef __hexagon__
     uint32_t st = (uint32_t)Q6_R_dmpause();
     __asm__ volatile("" ::: "memory");
     return st;
+#else
+    return UDMA_DM0_STATUS_IDLE;
+#endif
 }
 
 // ----------------------------------------------------------------------------
@@ -330,7 +372,9 @@ static inline int udma_wait_bounded(uint64_t timeout_ticks, uint32_t *out_status
 
     uint64_t t0 = read_utimer();
     for (uint32_t iter = 0u; iter < UDMA_MAX_POLL_ITERS; iter++) {
+#ifdef __hexagon__
         __asm__ volatile("pause(#8)");
+#endif
         st = udma_poll();
         if (udma_status_is_idle(st)) {
             __asm__ volatile("" ::: "memory");

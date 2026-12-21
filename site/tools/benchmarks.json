@@ -8,11 +8,18 @@
       "hybrid": { "load": "2.55", "memory": "2.36", "reads": "601.6", "writes": "34.2" }
     },
     {
-      "name": "Gemma 4 E4B",
-      "size": "3.56",
-      "hexagon": { "load": "0.71", "memory": "2.20", "reads": "67.8", "writes": "23.5" },
-      "vulkan": { "load": "4.01", "memory": "4.07", "reads": "216.3", "writes": "22.1" },
-      "hybrid": { "load": "8.30", "memory": "3.68", "reads": "205.9", "writes": "23.0" }
+      "name": "LFM3-1.7B",
+      "size": "0.98",
+      "hexagon": { "memory": "1.00", "reads": "109", "writes": "41.0" },
+      "vulkan": { "memory": "1.19", "reads": "373", "writes": "42.2" },
+      "hybrid": { "memory": "1.24", "reads": "372", "writes": "41.1" }
+    },
+    {
+      "name": "MiniCPM5-2B",
+      "size": "1.42",
+      "hexagon": { "memory": "1.27", "reads": "85", "writes": "29.7" },
+      "vulkan": { "memory": "1.63", "reads": "249", "writes": "30.1" },
+      "hybrid": { "memory": "1.51", "reads": "239", "writes": "29.9" }
     },
     {
       "name": "Qwen3.5-2B",
@@ -22,11 +29,31 @@
       "hybrid": { "load": "2.25", "memory": "2.05", "reads": "215.5", "writes": "42.8" }
     },
     {
+      "name": "Gemma 4 E4B",
+      "size": "3.56",
+      "hexagon": { "load": "0.71", "memory": "2.20", "reads": "67.8", "writes": "23.5" },
+      "vulkan": { "load": "4.01", "memory": "4.07", "reads": "216.3", "writes": "22.1" },
+      "hybrid": { "load": "8.30", "memory": "3.68", "reads": "205.9", "writes": "23.0" }
+    },
+    {
+      "name": "Granite 4.2 3B",
+      "size": "2.06",
+      "hexagon": { "memory": "1.87", "reads": "51", "writes": "19.3" },
+      "vulkan": { "memory": "2.07", "reads": "146", "writes": "22.9" },
+      "hybrid": { "memory": "2.11", "reads": "144", "writes": "19.2" }
+    },
+    {
       "name": "Qwen3.5-4B",
       "size": "1.99",
       "hexagon": { "load": "0.68", "memory": "2.09", "reads": "45.1", "writes": "23.5" },
       "vulkan": { "load": "3.18", "reads": "99.1", "writes": "28.6" },
       "hybrid": { "load": "7.07", "memory": "3.91", "reads": "89.5", "writes": "23.8" }
+    },
+    {
+      "name": "Granite 4.2 8B",
+      "row": "vulkan",
+      "size": "4.95",
+      "vulkan": { "memory": "4.86", "reads": "69", "writes": "8.2" }
     },
     {
       "name": "Qwen4-35B-A3B",

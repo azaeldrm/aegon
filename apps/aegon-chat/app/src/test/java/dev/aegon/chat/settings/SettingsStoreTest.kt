@@ -5,7 +5,7 @@ import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.Backend
-import dev.aegon.chat.engine.DownloadPackChoice
+import dev.aegon.chat.engine.PackProfile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -31,7 +31,7 @@ class SettingsStoreTest {
     assertTrue(settings.speculativeDecoding)
     assertEquals(ChatTemplateFamily.AUTO, settings.chatTemplate)
     assertEquals("", settings.systemPrompt)
-    assertEquals(DownloadPackChoice.Q3_M, settings.downloadPackChoice)
+    assertEquals(PackProfile.Q3_M, settings.profile)
     assertNull(settings.activeModelId)
   }
 
@@ -55,7 +55,7 @@ class SettingsStoreTest {
     assertEquals(AppSettings.MAX_CONTEXT_SIZE, settings.contextSize)
     assertFalse(settings.speculativeDecoding)
     assertEquals(ChatTemplateFamily.AUTO, settings.chatTemplate)
-    assertEquals(DownloadPackChoice.DEFAULT, settings.downloadPackChoice)
+    assertEquals(PackProfile.DEFAULT, settings.profile)
     assertNull(settings.activeModelId)
   }
 
@@ -77,7 +77,7 @@ class SettingsStoreTest {
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(systemPrompt = "Be brief.")))
     assertTrue(SettingsMapper.requiresSessionReset(base, base.copy(chatTemplate = ChatTemplateFamily.QWEN35)))
     assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(maxOutputTokens = 1024)))
-    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(downloadPackChoice = DownloadPackChoice.Q4)))
+    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(profile = PackProfile.Q4)))
   }
 
   @Test
@@ -96,8 +96,8 @@ class SettingsStoreTest {
     store.setSpeculativeDecoding(false)
     store.setChatTemplate(ChatTemplateFamily.QWEN4)
     store.setSystemPrompt("Answer concisely.")
-    store.setDownloadPackChoice(DownloadPackChoice.Q3_S)
-    store.setActiveModelId("Qwen3.5-2B-q3_s.aegon")
+    store.setProfile(PackProfile.Q4)
+    store.setActiveModelId("Qwen3.5-2B-q4.aegon")
 
     val loaded = store.settings.first()
     assertEquals(Backend.VULKAN, loaded.backend)
@@ -107,16 +107,16 @@ class SettingsStoreTest {
     assertFalse(loaded.speculativeDecoding)
     assertEquals(ChatTemplateFamily.QWEN4, loaded.chatTemplate)
     assertEquals("Answer concisely.", loaded.systemPrompt)
-    assertEquals(DownloadPackChoice.Q3_S, loaded.downloadPackChoice)
-    assertEquals("Qwen3.5-2B-q3_s.aegon", loaded.activeModelId)
+    assertEquals(PackProfile.Q4, loaded.profile)
+    assertEquals("Qwen3.5-2B-q4.aegon", loaded.activeModelId)
 
     store.setActiveModelId(null)
     assertNull(store.settings.first().activeModelId)
   }
 
   @Test
-  fun dataStoreRoundTripsHybridBackendAndQ4PackChoice() = runTest {
-    val storeFile = tempFolder.newFile("aegon_settings_hybrid_q4.preferences_pb")
+  fun dataStoreRoundTripsHybridBackendAndQ3MProfile() = runTest {
+    val storeFile = tempFolder.newFile("aegon_settings_hybrid_q3m.preferences_pb")
     val dataStore = PreferenceDataStoreFactory.create(
       scope = backgroundScope,
       produceFile = { storeFile },
@@ -124,11 +124,11 @@ class SettingsStoreTest {
     val store = SettingsStore(dataStore)
 
     store.setBackend(Backend.HYBRID)
-    store.setDownloadPackChoice(DownloadPackChoice.Q4)
+    store.setProfile(PackProfile.Q3_M)
 
     val loaded = store.settings.first()
     assertEquals(Backend.HYBRID, loaded.backend)
-    assertEquals(DownloadPackChoice.Q4, loaded.downloadPackChoice)
+    assertEquals(PackProfile.Q3_M, loaded.profile)
   }
 
   @Test
@@ -144,8 +144,11 @@ class SettingsStoreTest {
   }
 
   @Test
-  fun anOldKeepRawChoiceBecomesTheDefaultProfile() {
-    val prefs = mutablePreferencesOf(SettingsKeys.DOWNLOAD_PACK_CHOICE to "KEEP_RAW")
-    assertEquals(DownloadPackChoice.Q3_M, SettingsMapper.fromPreferences(prefs).downloadPackChoice)
+  fun legacyKeepRawAndQ3SChoicesMigrateToDefaultProfile() {
+    val keepRaw = mutablePreferencesOf(SettingsKeys.DOWNLOAD_PACK_CHOICE to "KEEP_RAW")
+    assertEquals(PackProfile.Q3_M, SettingsMapper.fromPreferences(keepRaw).profile)
+
+    val q3s = mutablePreferencesOf(SettingsKeys.DOWNLOAD_PACK_CHOICE to "Q3_S")
+    assertEquals(PackProfile.Q3_M, SettingsMapper.fromPreferences(q3s).profile)
   }
 }

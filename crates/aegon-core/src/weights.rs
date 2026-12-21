@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config, Qwen4MoeConfig};
 pub use crate::format::{ExpertDType, decode_expert_map_entry, encode_expert_map_entry};
-use crate::format::{AEGON_MAGIC, AegonFile, ArchId, DType};
+use crate::format::{AEGON_MAGIC, AegonFile, ArchId, DATA_ALIGN, DType, EXPERT_ALIGN, align_up};
 use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::quant::{
@@ -20,6 +20,68 @@ use crate::quant::{
     quantize_row_q4_g32_mse,
 };
 use crate::tokenizer::AegonTokenizer;
+
+/// On-disk location and sizing metadata for one packed MoE expert (`gate + up + down`) in an `.aegon` archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AegonExpertLocation {
+    /// Absolute byte offset of this expert in the `.aegon` file.
+    pub file_offset: u64,
+    /// Exact unpadded payload length (`gate + up + down`) in bytes.
+    pub payload_len: usize,
+    /// On-disk per-expert stride in bytes (`>= payload_len`; 4 KiB-multiple when `aligned_4k`).
+    pub padded_len: usize,
+    /// True when `file_offset % 4096 == 0 && padded_len % 4096 == 0` (ready for a single `O_DIRECT` pread).
+    pub aligned_4k: bool,
+}
+
+fn aegon_expert_slice_and_loc<'a>(
+    f: &'a AegonFile,
+    name: &str,
+    expert_idx: usize,
+) -> Result<(&'a [u8], AegonExpertLocation), String> {
+    let (e, bytes) = f.tensor(name)?;
+    let n_exp = e.shape[0] as usize;
+    let stride = e.shape[1] as usize;
+    if expert_idx >= n_exp {
+        return Err(format!("expert_idx {expert_idx} out of range for {name} ({n_exp})"));
+    }
+    let rel_start = expert_idx
+        .checked_mul(stride)
+        .ok_or_else(|| format!("expert offset overflow for {name} expert {expert_idx}"))?;
+    let rel_end = rel_start
+        .checked_add(stride)
+        .ok_or_else(|| format!("expert end overflow for {name} expert {expert_idx}"))?;
+    if rel_end > bytes.len() {
+        return Err(format!(
+            "expert {expert_idx} of {name} out of bounds ({rel_end} > {})",
+            bytes.len()
+        ));
+    }
+    let payload_len = if e.is_expert_align_4k() {
+        match f.moe_expert_payload_bytes(e.dtype) {
+            Some(p) => {
+                if p > stride {
+                    return Err(format!(
+                        "{name}: expert payload_len {p} exceeds padded stride {stride}"
+                    ));
+                }
+                p
+            }
+            None => stride,
+        }
+    } else {
+        stride
+    };
+    let file_offset = e.data_offset + (rel_start as u64);
+    let aligned_4k = (file_offset % EXPERT_ALIGN == 0) && ((stride as u64) % EXPERT_ALIGN == 0);
+    let loc = AegonExpertLocation {
+        file_offset,
+        payload_len,
+        padded_len: stride,
+        aligned_4k,
+    };
+    Ok((&bytes[rel_start..rel_start + payload_len], loc))
+}
 
 #[derive(Clone)]
 pub enum WeightSource {
@@ -144,6 +206,33 @@ fn dequantize_view_row(view: TensorView<'_>, r: usize, dst: &mut [f32]) -> Resul
     }
 }
 
+/// Per-expert byte stride inside a 3D `.aegon` MoE expert tensor (`shape = [num_experts, rows, cols]`).
+/// Every expert starts on a `DATA_ALIGN` (128-byte) boundary and has identical stride.
+#[inline]
+pub fn aegon_expert_matrix_stride(dtype: DType, rows: usize, cols: usize) -> Result<usize, String> {
+    let raw = match dtype {
+        DType::BF16 => rows * cols * 2,
+        DType::Q4G32 => q4_g32_total_bytes(rows, cols),
+        DType::Q3G32 => q3_g32_total_bytes(rows, cols),
+        DType::Q2G32 => q2_g32_total_bytes(rows, cols),
+        DType::Q2G64 => q2_g64_total_bytes(rows, cols),
+        other => return Err(format!("unsupported .aegon 3D expert dtype {other:?}")),
+    };
+    Ok(align_up(raw as u64, DATA_ALIGN) as usize)
+}
+
+/// Metadata and zero-copy byte slice for a 3D `.aegon` MoE expert tensor `[num_experts, rows, cols]`.
+#[derive(Clone, Copy)]
+pub struct AegonExpertTensor<'a> {
+    pub dtype: DType,
+    pub num_experts: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub expert_stride: usize,
+    pub had_log2: u32,
+    pub bytes: &'a [u8],
+}
+
 impl WeightSource {
     /// Auto-detect `.gguf` vs `.aegon` by magic bytes and open zero-copy `mmap`.
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -168,6 +257,7 @@ impl WeightSource {
                 ArchId::QwenDense => ModelArch::Qwen35,
                 ArchId::QwenMoE => ModelArch::Qwen4Moe,
                 ArchId::Gemma4Text => ModelArch::Gemma4,
+                ArchId::GqaDense => ModelArch::GqaDense,
             },
             Self::Gguf(g) => match g.arch() {
                 Some("qwen35") => ModelArch::Qwen35,
@@ -205,54 +295,77 @@ impl WeightSource {
         }
     }
 
-    /// Zero-copy slice for a single contiguous Q2_G32 MoE expert (`gate + up + down`) in `.aegon`.
+    /// Path of the underlying `.aegon` file, if this `WeightSource` is backed by an `.aegon` archive.
+    pub fn aegon_file_path(&self) -> Option<&Path> {
+        match self {
+            Self::Aegon(f) => Some(f.path()),
+            Self::Gguf(_) => None,
+        }
+    }
+
+    /// Zero-copy payload slice for a single contiguous Q2_G32 MoE expert (`gate + up + down`) in `.aegon`.
+    /// Uses `shape[1]` (padded stride) strictly for indexing and returns the exact payload bytes.
     pub fn aegon_q2g32_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
                 let name = format!("blk.{layer}.exps_q2g32");
-                let (e, bytes) = f.tensor(&name)?;
-                let n_exp = e.shape[0] as usize;
-                let stride = e.shape[1] as usize;
-                if expert_idx >= n_exp {
-                    return Err(format!("expert_idx {expert_idx} out of range for {name} ({n_exp})"));
-                }
-                Ok(&bytes[expert_idx * stride..(expert_idx + 1) * stride])
+                Ok(aegon_expert_slice_and_loc(f, &name, expert_idx)?.0)
             }
             Self::Gguf(_) => Err("not an .aegon Q2_G32 expert archive".into()),
         }
     }
 
-    /// Zero-copy slice for a single contiguous Q2_G64 MoE expert (`gate + up + down`) in `.aegon`.
+    /// Zero-copy payload slice for a single contiguous Q2_G64 MoE expert (`gate + up + down`) in `.aegon`.
+    /// Uses `shape[1]` (padded stride) strictly for indexing and returns the exact payload bytes.
     pub fn aegon_q2g64_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
                 let name = format!("blk.{layer}.exps_q2g64");
-                let (e, bytes) = f.tensor(&name)?;
-                let n_exp = e.shape[0] as usize;
-                let stride = e.shape[1] as usize;
-                if expert_idx >= n_exp {
-                    return Err(format!("expert_idx {expert_idx} out of range for {name} ({n_exp})"));
-                }
-                Ok(&bytes[expert_idx * stride..(expert_idx + 1) * stride])
+                Ok(aegon_expert_slice_and_loc(f, &name, expert_idx)?.0)
             }
             Self::Gguf(_) => Err("not an .aegon Q2_G64 expert archive".into()),
         }
     }
 
-    /// Zero-copy slice for a single contiguous Q3_G32 MoE expert (`gate + up + down`) in `.aegon`.
+    /// Zero-copy payload slice for a single contiguous Q3_G32 MoE expert (`gate + up + down`) in `.aegon`.
+    /// Uses `shape[1]` (padded stride) strictly for indexing and returns the exact payload bytes.
     pub fn aegon_q3g32_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
                 let name = format!("blk.{layer}.exps_q3g32");
-                let (e, bytes) = f.tensor(&name)?;
-                let n_exp = e.shape[0] as usize;
-                let stride = e.shape[1] as usize;
-                if expert_idx >= n_exp {
-                    return Err(format!("expert_idx {expert_idx} out of range for {name} ({n_exp})"));
-                }
-                Ok(&bytes[expert_idx * stride..(expert_idx + 1) * stride])
+                Ok(aegon_expert_slice_and_loc(f, &name, expert_idx)?.0)
             }
             Self::Gguf(_) => Err("not an .aegon Q3_G32 expert archive".into()),
+        }
+    }
+
+    /// File-offset, payload length, padded length, and 4 KiB-alignment metadata for a Q2_G32 expert.
+    pub fn aegon_q2g32_expert_location(
+        &self,
+        layer: usize,
+        expert_idx: usize,
+    ) -> Result<AegonExpertLocation, String> {
+        match self {
+            Self::Aegon(f) => {
+                let name = format!("blk.{layer}.exps_q2g32");
+                Ok(aegon_expert_slice_and_loc(f, &name, expert_idx)?.1)
+            }
+            Self::Gguf(_) => Err("not an .aegon Q2_G32 expert archive".into()),
+        }
+    }
+
+    /// File-offset, payload length, padded length, and 4 KiB-alignment metadata for a Q2_G64 expert.
+    pub fn aegon_q2g64_expert_location(
+        &self,
+        layer: usize,
+        expert_idx: usize,
+    ) -> Result<AegonExpertLocation, String> {
+        match self {
+            Self::Aegon(f) => {
+                let name = format!("blk.{layer}.exps_q2g64");
+                Ok(aegon_expert_slice_and_loc(f, &name, expert_idx)?.1)
+            }
+            Self::Gguf(_) => Err("not an .aegon Q2_G64 expert archive".into()),
         }
     }
 
@@ -273,14 +386,14 @@ impl WeightSource {
         }
     }
 
-    /// Resolve a routed expert's storage format, absolute file byte offset, record byte length,
-    /// and layer Hadamard `had_log2` in an `.aegon` archive (works for both homogeneous legacy
-    /// files and mixed per-expert `blk.L.exps_map` files).
-    pub fn expert_location(
+    /// Resolve a routed expert's storage format, on-disk location (`file_offset`, `payload_len`,
+    /// `padded_len`, `aligned_4k`), and layer Hadamard `had_log2` in an `.aegon` archive
+    /// (works for both homogeneous legacy/aligned files and mixed per-expert `blk.L.exps_map` files).
+    pub fn expert_io_location(
         &self,
         layer: usize,
         eid: usize,
-    ) -> Result<(ExpertDType, u64, usize, u32), String> {
+    ) -> Result<(ExpertDType, AegonExpertLocation, u32), String> {
         match self {
             Self::Aegon(f) => {
                 let tbl = f
@@ -293,10 +406,41 @@ impl WeightSource {
                         tbl.slots.len()
                     )
                 })?;
-                Ok((slot.dtype, slot.file_offset, slot.len, tbl.had_log2))
+                Ok((
+                    slot.dtype,
+                    AegonExpertLocation {
+                        file_offset: slot.file_offset,
+                        payload_len: slot.payload_len,
+                        padded_len: slot.padded_len,
+                        aligned_4k: slot.aligned_4k,
+                    },
+                    tbl.had_log2,
+                ))
             }
-            Self::Gguf(_) => Err("expert_location is only supported for .aegon archives".into()),
+            Self::Gguf(_) => Err("expert_io_location is only supported for .aegon archives".into()),
         }
+    }
+
+    /// File-offset, payload length, padded length, and 4 KiB-alignment metadata for `(layer, expert_idx)`
+    /// in an `.aegon` MoE archive (works for both homogeneous and mixed per-expert layers).
+    pub fn aegon_expert_location(
+        &self,
+        layer: usize,
+        expert_idx: usize,
+    ) -> Result<AegonExpertLocation, String> {
+        self.expert_io_location(layer, expert_idx).map(|(_, loc, _)| loc)
+    }
+
+    /// Resolve a routed expert's storage format, absolute file byte offset, payload byte length,
+    /// and layer Hadamard `had_log2` in an `.aegon` archive (works for both homogeneous legacy
+    /// files and mixed per-expert `blk.L.exps_map` files).
+    pub fn expert_location(
+        &self,
+        layer: usize,
+        eid: usize,
+    ) -> Result<(ExpertDType, u64, usize, u32), String> {
+        let (dt, loc, had) = self.expert_io_location(layer, eid)?;
+        Ok((dt, loc.file_offset, loc.payload_len, had))
     }
 
     /// Cheap O(1) lookup of a single routed expert's `ExpertDType` in an `.aegon` archive.
@@ -304,8 +448,8 @@ impl WeightSource {
         self.expert_location(layer, eid).map(|(dt, _, _, _)| dt)
     }
 
-    /// Zero-copy slice for a single routed expert record (`gate | up | down`) in an `.aegon`
-    /// archive, supporting both homogeneous and mixed per-expert layers.
+    /// Zero-copy slice for a single routed expert payload (`gate | up | down`) in an `.aegon`
+    /// archive, supporting both homogeneous and mixed per-expert layers (excludes any trailing 4 KiB padding).
     pub fn expert_bytes(&self, layer: usize, eid: usize) -> Result<&[u8], String> {
         match self {
             Self::Aegon(f) => {
@@ -318,11 +462,20 @@ impl WeightSource {
         }
     }
 
-    /// Maximum expert record byte length across all layers and experts in an `.aegon` archive
+    /// Maximum expert payload byte length across all layers and experts in an `.aegon` archive
     /// (`0` if the archive has no `.aegon` MoE experts or is a GGUF file).
     pub fn max_expert_bytes(&self) -> usize {
         match self {
             Self::Aegon(f) => f.max_expert_bytes,
+            Self::Gguf(_) => 0,
+        }
+    }
+
+    /// Maximum on-disk padded expert stride across all layers and experts in an `.aegon` archive
+    /// (`>= max_expert_bytes()`, 4 KiB-multiple when `TENSOR_FLAG_EXPERT_ALIGN_4K` is set).
+    pub fn max_expert_padded_bytes(&self) -> usize {
+        match self {
+            Self::Aegon(f) => f.max_expert_padded_bytes,
             Self::Gguf(_) => 0,
         }
     }
@@ -387,6 +540,22 @@ impl WeightSource {
         }
     }
 
+    /// Exact byte length of a tensor when materialized as `f32` (metadata-only, zero allocation).
+    pub fn f32_vec_bytes(&self, logical_name: &str) -> Result<usize, String> {
+        match self {
+            Self::Aegon(f) => {
+                let (_, bytes) = f.tensor(logical_name)?;
+                Ok(bytes.len())
+            }
+            Self::Gguf(g) => {
+                let gname = Self::map_to_gguf_name(logical_name);
+                let (info, _) = g.tensor(&gname)?;
+                let n: usize = info.dims.iter().map(|&d| d as usize).product();
+                Ok(n.saturating_mul(4))
+            }
+        }
+    }
+
     /// Read a 1D F32 vector (norms, layer_scalar) from either `.aegon` or `.gguf`.
     pub fn read_f32_vec(&self, logical_name: &str) -> Result<Vec<f32>, String> {
         match self {
@@ -416,6 +585,12 @@ impl WeightSource {
                 let rows = e.shape[0] as usize;
                 let cols = e.shape[1] as usize;
                 match e.dtype {
+                    DType::BF16 => Ok(TensorView::Gguf {
+                        ggml_type: GgmlType::BF16,
+                        bytes,
+                        rows,
+                        cols,
+                    }),
                     DType::Q3G32 => Ok(TensorView::AegonQ3Soa { bytes, rows, cols }),
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
@@ -490,7 +665,42 @@ impl WeightSource {
         }
     }
 
-    /// Zero-copy 2D `[rows, cols]` slice of a 3D MoE expert tensor `[cols, rows, num_experts]`.
+    /// Inspect a 3D `.aegon` MoE expert tensor `[num_experts, rows, cols]` with contiguous
+    /// equally-sized experts addressed by `expert_idx * expert_stride`.
+    pub fn aegon_expert_tensor(&self, name: &str) -> Result<AegonExpertTensor<'_>, String> {
+        let Self::Aegon(f) = self else {
+            return Err(format!("'{name}' is not in an .aegon archive"));
+        };
+        let (e, bytes) = f.tensor(name)?;
+        if e.ndim != 3 {
+            return Err(format!(
+                ".aegon tensor '{name}' expected 3D [num_experts, rows, cols], got ndim={}",
+                e.ndim
+            ));
+        }
+        let num_experts = e.shape[0] as usize;
+        let rows = e.shape[1] as usize;
+        let cols = e.shape[2] as usize;
+        let expert_stride = aegon_expert_matrix_stride(e.dtype, rows, cols)?;
+        if num_experts.checked_mul(expert_stride) != Some(bytes.len()) {
+            return Err(format!(
+                ".aegon tensor '{name}' size {} != num_experts({num_experts}) * stride({expert_stride})",
+                bytes.len()
+            ));
+        }
+        Ok(AegonExpertTensor {
+            dtype: e.dtype,
+            num_experts,
+            rows,
+            cols,
+            expert_stride,
+            had_log2: e.had_log2(),
+            bytes,
+        })
+    }
+
+    /// Zero-copy 2D `[rows, cols]` slice of a 3D MoE expert tensor
+    /// (`[cols, rows, num_experts]` in GGUF; `[num_experts, rows, cols]` in `.aegon`).
     pub fn expert_matrix(&self, gguf_name: &str, expert_idx: usize) -> Result<TensorView<'_>, String> {
         match self {
             Self::Gguf(g) => {
@@ -516,7 +726,50 @@ impl WeightSource {
                     cols,
                 })
             }
-            Self::Aegon(_) => Err(format!("3D expert tensors unsupported in .aegon ('{gguf_name}')")),
+            Self::Aegon(_) => {
+                let t = self.aegon_expert_tensor(gguf_name)?;
+                if expert_idx >= t.num_experts {
+                    return Err(format!(
+                        "expert_idx {expert_idx} out of range for '{gguf_name}' ({})",
+                        t.num_experts
+                    ));
+                }
+                let start = expert_idx * t.expert_stride;
+                let slice = &t.bytes[start..start + t.expert_stride];
+                let rows = t.rows;
+                let cols = t.cols;
+                match t.dtype {
+                    DType::BF16 => Ok(TensorView::Gguf {
+                        ggml_type: GgmlType::BF16,
+                        bytes: &slice[..rows * cols * 2],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q4G32 => Ok(TensorView::AegonQ4Soa {
+                        bytes: &slice[..q4_g32_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q3G32 => Ok(TensorView::AegonQ3Soa {
+                        bytes: &slice[..q3_g32_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa {
+                        bytes: &slice[..q2_g32_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa {
+                        bytes: &slice[..q2_g64_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    other => Err(format!(
+                        "unsupported .aegon 3D expert dtype {other:?} in '{gguf_name}'"
+                    )),
+                }
+            }
         }
     }
 
@@ -1534,6 +1787,11 @@ fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
         ssm_inner_size,
         tie_word_embeddings,
         eos_token_ids,
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: Qwen35Config::default_attention_scale(head_dim),
+        moe: None,
+        conv_mix: None,
     })
 }
 

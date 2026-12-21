@@ -1,0 +1,30 @@
+#version 450
+
+// Deterministic MoE output reduction across top_k slots + optional shared expert output.
+// Dispatch: gx = (hs + 63) / 64, gy = batch, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InBuf  { float in_buf[]; };
+layout(std430, set = 0, binding = 1) buffer OutBuf          { float out_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint hs;
+    uint top_k;
+    uint moe_out_off;
+    uint shared_off; // 0xFFFFFFFF = no shared expert (read from out_buf when != 0xFFFFFFFF)
+    uint dst_off;
+    uint batch;
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (d >= pc.hs || tok >= pc.batch) return;
+
+    float sum = (pc.shared_off != 0xFFFFFFFFu) ? out_buf[pc.shared_off + tok * pc.hs + d] : 0.0;
+    uint base = pc.moe_out_off + tok * pc.top_k * pc.hs + d;
+    for (uint k = 0u; k < pc.top_k; k++) {
+        sum += in_buf[base + k * pc.hs];
+    }
+    out_buf[pc.dst_off + tok * pc.hs + d] = sum;
+}

@@ -131,6 +131,13 @@ function stripFileScheme(path: string): string {
   return path.startsWith('file://') ? path.slice('file://'.length) : path;
 }
 
+interface GlobalTimers {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const globalTimers = globalThis as unknown as GlobalTimers;
+
 /**
  * Create a drop-in Murmur `MurmurEdgeLlm` adapter backed by zero-SDK `expo-aegon`.
  */
@@ -156,13 +163,13 @@ export function createMurmurAegonAdapter(
   let activeSession: SessionHandle | null = null;
   const queue: QueuedRequest[] = [];
   let processing = false;
-  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleTimer: unknown = null;
 
   const tokenListeners = new Set<(event: EdgeLlmTokenEvent) => void>();
 
   function clearIdleTimer(): void {
     if (idleTimer !== null) {
-      clearTimeout(idleTimer);
+      globalTimers.clearTimeout(idleTimer);
       idleTimer = null;
     }
   }
@@ -172,7 +179,7 @@ export function createMurmurAegonAdapter(
     if (idleTimeoutMs <= 0 || model === null) {
       return;
     }
-    idleTimer = setTimeout(() => {
+    idleTimer = globalTimers.setTimeout(() => {
       idleTimer = null;
       if (!processing && queue.length === 0 && model !== null) {
         void releaseInternal();

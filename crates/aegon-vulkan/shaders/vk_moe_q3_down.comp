@@ -1,0 +1,236 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+// Fully-resident GPU MoE Q3_G32 weighted down-projection expert kernel.
+// 4 output rows/WG (16 lanes/row -> 100% lane utilization for cols=512..4096, zero barriers on sg>=16).
+// SPEC_GROUPED == 0: decode & bit-exact verify B=1..8 (gy = top_k, gz = batch).
+// SPEC_GROUPED == 1: batched prefill grouped by expert, 8 tokens/tile (gy = e_end-e_start, gz = ceil(B/8)).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_GROUPED = 0u;
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab    { uvec2 slab2[]; };
+layout(std430, set = 0, binding = 1) readonly buffer XBuf     { vec4 x_vec[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer YBuf    { float y_out[]; };
+layout(std430, set = 0, binding = 3) readonly buffer RouteU32 { uint route_u32[]; };
+layout(std430, set = 0, binding = 4) readonly buffer RouteF32 { float route_f32[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint e_start;
+    uint e_end;
+    uint expert_stride_words;
+    uint d_qs_rel;
+    uint d_hi1_rel;
+    uint d_sc_rel;
+    uint x_vec4_off;
+    uint y_f32_off;
+    uint route_ids_off;
+    uint route_w_off;
+    uint counts_off;
+    uint slots_off;
+    uint batch;
+    uint top_k;
+} pc;
+
+shared float s_fb[64];
+
+uint read_u32(uint word_idx) {
+    uvec2 pair = slab2[word_idx >> 1u];
+    return ((word_idx & 1u) == 0u) ? pair.x : pair.y;
+}
+
+float read_scale(uint sc_word_off, uint sh_idx) {
+    uint widx = sc_word_off + (sh_idx >> 1u);
+    uint word = read_u32(widx);
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+uint scatter_hi16(uint h16) {
+    uint h = (h16 | (h16 << 8u)) & 0x00FF00FFu;
+    return (h | (h << 4u)) & 0x0F0F0F0Fu;
+}
+
+float red16(float v, uint idx, uint row_local, uint lane) {
+    if (gl_SubgroupSize >= 16u) {
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        return v;
+    } else {
+        s_fb[idx] = v;
+        barrier();
+        if (lane == 0u) {
+            uint base = row_local << 4u;
+            v = 0.0;
+            for (uint i = 0u; i < 16u; i++) v += s_fb[base + i];
+        }
+        barrier();
+        return v;
+    }
+}
+
+#define ACC_Q3_D_SINGLE(C, WB) { \
+    vec4 xv = x_vec[xb0 + (C)]; \
+    xs0 += dot(xv, vec4(1.0)); \
+    acc0 = fma(dot(unpackUnorm4x8(WB), xv), sc, acc0); \
+}
+
+#define ACC_Q3_D_GRP(C, WB) { \
+    vec4 wd = unpackUnorm4x8(WB); \
+    vec4 x0 = x_vec[xb0 + (C)]; xs0.x += dot(x0, vec4(1.0)); a0.x = fma(dot(wd, x0), sc, a0.x); \
+    if (t_cnt > 1u) { vec4 x = x_vec[xb1 + (C)]; xs0.y += dot(x, vec4(1.0)); a0.y = fma(dot(wd, x), sc, a0.y); } \
+    if (t_cnt > 2u) { vec4 x = x_vec[xb2 + (C)]; xs0.z += dot(x, vec4(1.0)); a0.z = fma(dot(wd, x), sc, a0.z); } \
+    if (t_cnt > 3u) { vec4 x = x_vec[xb3 + (C)]; xs0.w += dot(x, vec4(1.0)); a0.w = fma(dot(wd, x), sc, a0.w); } \
+    if (t_cnt > 4u) { vec4 x = x_vec[xb4 + (C)]; xs1.x += dot(x, vec4(1.0)); a1.x = fma(dot(wd, x), sc, a1.x); } \
+    if (t_cnt > 5u) { vec4 x = x_vec[xb5 + (C)]; xs1.y += dot(x, vec4(1.0)); a1.y = fma(dot(wd, x), sc, a1.y); } \
+    if (t_cnt > 6u) { vec4 x = x_vec[xb6 + (C)]; xs1.z += dot(x, vec4(1.0)); a1.z = fma(dot(wd, x), sc, a1.z); } \
+    if (t_cnt > 7u) { vec4 x = x_vec[xb7 + (C)]; xs1.w += dot(x, vec4(1.0)); a1.w = fma(dot(wd, x), sc, a1.w); } \
+}
+
+void main() {
+    uint idx = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint row_local = idx >> 4u;
+    uint lane = idx & 15u;
+    uint n_groups = pc.cols >> 5u;
+    uint x_tok_vec4 = pc.cols >> 2u;
+
+    uint r = gl_WorkGroupID.x * 4u + row_local;
+    uint r_safe = min(r, pc.rows - 1u);
+    uint rs = r_safe * n_groups;
+
+    if (SPEC_GROUPED == 0u) {
+        uint k = gl_WorkGroupID.y;
+        uint tok = gl_WorkGroupID.z;
+        uint slot_idx = tok * pc.top_k + k;
+        uint eid = route_u32[pc.route_ids_off + slot_idx];
+        if (eid < pc.e_start || eid >= pc.e_end) return;
+
+        uint e_base = (eid - pc.e_start) * pc.expert_stride_words;
+        uint d_u2 = (e_base + pc.d_qs_rel) >> 1u;
+        uint d_hi = e_base + pc.d_hi1_rel;
+        uint d_sc = e_base + pc.d_sc_rel;
+        uint xb0_base = pc.x_vec4_off + slot_idx * x_tok_vec4;
+
+        float acc0 = 0.0;
+        for (uint g = lane; g < n_groups; g += 16u) {
+            uint xb0 = xb0_base + (g << 3u);
+            uint ig = rs + g;
+            uvec2 lo = slab2[d_u2 + ig];
+            uint hi = read_u32(d_hi + ig);
+            float sc = read_scale(d_sc, ig);
+            float xs0 = 0.0;
+            {
+                uint h = scatter_hi16(hi & 0xFFFFu);
+                ACC_Q3_D_SINGLE(0u, (lo.x & 0x03030303u) | ((h << 2u) & 0x04040404u));
+                ACC_Q3_D_SINGLE(2u, ((lo.x >> 2u) & 0x03030303u) | ((h << 1u) & 0x04040404u));
+                ACC_Q3_D_SINGLE(4u, ((lo.x >> 4u) & 0x03030303u) | (h & 0x04040404u));
+                ACC_Q3_D_SINGLE(6u, ((lo.x >> 6u) & 0x03030303u) | ((h >> 1u) & 0x04040404u));
+            }
+            {
+                uint h = scatter_hi16(hi >> 16u);
+                ACC_Q3_D_SINGLE(1u, (lo.y & 0x03030303u) | ((h << 2u) & 0x04040404u));
+                ACC_Q3_D_SINGLE(3u, ((lo.y >> 2u) & 0x03030303u) | ((h << 1u) & 0x04040404u));
+                ACC_Q3_D_SINGLE(5u, ((lo.y >> 4u) & 0x03030303u) | (h & 0x04040404u));
+                ACC_Q3_D_SINGLE(7u, ((lo.y >> 6u) & 0x03030303u) | ((h >> 1u) & 0x04040404u));
+            }
+            acc0 = fma(xs0, (-3.5 / 255.0) * sc, acc0);
+        }
+        acc0 = red16(acc0, idx, row_local, lane);
+        if (lane == 0u && r < pc.rows) {
+            float rw = route_f32[pc.route_w_off + slot_idx];
+            y_out[pc.y_f32_off + slot_idx * pc.rows + r] = (acc0 * 255.0) * rw;
+        }
+    } else {
+        uint local_e = gl_WorkGroupID.y;
+        uint eid = pc.e_start + local_e;
+        if (eid >= pc.e_end) return;
+        uint cnt = route_u32[pc.counts_off + eid];
+        uint t_base = gl_WorkGroupID.z * 8u;
+        if (t_base >= cnt) return;
+        uint t_cnt = min(8u, cnt - t_base);
+
+        uint sbase = pc.slots_off + eid * pc.batch + t_base;
+        uint m0 = route_u32[sbase + 0u];
+        uint m1 = route_u32[sbase + min(1u, t_cnt - 1u)];
+        uint m2 = route_u32[sbase + min(2u, t_cnt - 1u)];
+        uint m3 = route_u32[sbase + min(3u, t_cnt - 1u)];
+        uint m4 = route_u32[sbase + min(4u, t_cnt - 1u)];
+        uint m5 = route_u32[sbase + min(5u, t_cnt - 1u)];
+        uint m6 = route_u32[sbase + min(6u, t_cnt - 1u)];
+        uint m7 = route_u32[sbase + min(7u, t_cnt - 1u)];
+
+        uint sl0 = (m0 >> 8u) * pc.top_k + (m0 & 0xFFu);
+        uint sl1 = (m1 >> 8u) * pc.top_k + (m1 & 0xFFu);
+        uint sl2 = (m2 >> 8u) * pc.top_k + (m2 & 0xFFu);
+        uint sl3 = (m3 >> 8u) * pc.top_k + (m3 & 0xFFu);
+        uint sl4 = (m4 >> 8u) * pc.top_k + (m4 & 0xFFu);
+        uint sl5 = (m5 >> 8u) * pc.top_k + (m5 & 0xFFu);
+        uint sl6 = (m6 >> 8u) * pc.top_k + (m6 & 0xFFu);
+        uint sl7 = (m7 >> 8u) * pc.top_k + (m7 & 0xFFu);
+
+        uint xb0_base = pc.x_vec4_off + sl0 * x_tok_vec4;
+        uint xb1_base = pc.x_vec4_off + sl1 * x_tok_vec4;
+        uint xb2_base = pc.x_vec4_off + sl2 * x_tok_vec4;
+        uint xb3_base = pc.x_vec4_off + sl3 * x_tok_vec4;
+        uint xb4_base = pc.x_vec4_off + sl4 * x_tok_vec4;
+        uint xb5_base = pc.x_vec4_off + sl5 * x_tok_vec4;
+        uint xb6_base = pc.x_vec4_off + sl6 * x_tok_vec4;
+        uint xb7_base = pc.x_vec4_off + sl7 * x_tok_vec4;
+
+        uint e_base = local_e * pc.expert_stride_words;
+        uint d_u2 = (e_base + pc.d_qs_rel) >> 1u;
+        uint d_hi = e_base + pc.d_hi1_rel;
+        uint d_sc = e_base + pc.d_sc_rel;
+
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (uint g = lane; g < n_groups; g += 16u) {
+            uint g8 = g << 3u;
+            uint xb0 = xb0_base + g8, xb1 = xb1_base + g8, xb2 = xb2_base + g8, xb3 = xb3_base + g8;
+            uint xb4 = xb4_base + g8, xb5 = xb5_base + g8, xb6 = xb6_base + g8, xb7 = xb7_base + g8;
+            uint ig = rs + g;
+            uvec2 lo = slab2[d_u2 + ig];
+            uint hi = read_u32(d_hi + ig);
+            float sc = read_scale(d_sc, ig);
+            vec4 xs0 = vec4(0.0), xs1 = vec4(0.0);
+            {
+                uint h = scatter_hi16(hi & 0xFFFFu);
+                ACC_Q3_D_GRP(0u, (lo.x & 0x03030303u) | ((h << 2u) & 0x04040404u));
+                ACC_Q3_D_GRP(2u, ((lo.x >> 2u) & 0x03030303u) | ((h << 1u) & 0x04040404u));
+                ACC_Q3_D_GRP(4u, ((lo.x >> 4u) & 0x03030303u) | (h & 0x04040404u));
+                ACC_Q3_D_GRP(6u, ((lo.x >> 6u) & 0x03030303u) | ((h >> 1u) & 0x04040404u));
+            }
+            {
+                uint h = scatter_hi16(hi >> 16u);
+                ACC_Q3_D_GRP(1u, (lo.y & 0x03030303u) | ((h << 2u) & 0x04040404u));
+                ACC_Q3_D_GRP(3u, ((lo.y >> 2u) & 0x03030303u) | ((h << 1u) & 0x04040404u));
+                ACC_Q3_D_GRP(5u, ((lo.y >> 4u) & 0x03030303u) | (h & 0x04040404u));
+                ACC_Q3_D_GRP(7u, ((lo.y >> 6u) & 0x03030303u) | ((h >> 1u) & 0x04040404u));
+            }
+            a0 = fma(xs0, vec4((-3.5 / 255.0) * sc), a0);
+            if (t_cnt > 4u) a1 = fma(xs1, vec4((-3.5 / 255.0) * sc), a1);
+        }
+
+        a0.x = red16(a0.x, idx, row_local, lane);
+        if (t_cnt > 1u) a0.y = red16(a0.y, idx, row_local, lane);
+        if (t_cnt > 2u) a0.z = red16(a0.z, idx, row_local, lane);
+        if (t_cnt > 3u) a0.w = red16(a0.w, idx, row_local, lane);
+        if (t_cnt > 4u) a1.x = red16(a1.x, idx, row_local, lane);
+        if (t_cnt > 5u) a1.y = red16(a1.y, idx, row_local, lane);
+        if (t_cnt > 6u) a1.z = red16(a1.z, idx, row_local, lane);
+        if (t_cnt > 7u) a1.w = red16(a1.w, idx, row_local, lane);
+
+        if (lane == 0u && r < pc.rows) {
+            y_out[pc.y_f32_off + sl0 * pc.rows + r] = (a0.x * 255.0) * route_f32[pc.route_w_off + sl0];
+            if (t_cnt > 1u) y_out[pc.y_f32_off + sl1 * pc.rows + r] = (a0.y * 255.0) * route_f32[pc.route_w_off + sl1];
+            if (t_cnt > 2u) y_out[pc.y_f32_off + sl2 * pc.rows + r] = (a0.z * 255.0) * route_f32[pc.route_w_off + sl2];
+            if (t_cnt > 3u) y_out[pc.y_f32_off + sl3 * pc.rows + r] = (a0.w * 255.0) * route_f32[pc.route_w_off + sl3];
+            if (t_cnt > 4u) y_out[pc.y_f32_off + sl4 * pc.rows + r] = (a1.x * 255.0) * route_f32[pc.route_w_off + sl4];
+            if (t_cnt > 5u) y_out[pc.y_f32_off + sl5 * pc.rows + r] = (a1.y * 255.0) * route_f32[pc.route_w_off + sl5];
+            if (t_cnt > 6u) y_out[pc.y_f32_off + sl6 * pc.rows + r] = (a1.z * 255.0) * route_f32[pc.route_w_off + sl6];
+            if (t_cnt > 7u) y_out[pc.y_f32_off + sl7 * pc.rows + r] = (a1.w * 255.0) * route_f32[pc.route_w_off + sl7];
+        }
+    }
+}

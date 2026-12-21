@@ -3,9 +3,16 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#ifdef __hexagon__
 #include <hexagon_types.h>
 #include <hexagon_protos.h>
 #include <hvx_hexagon_protos.h>
+#else
+#define AEGON_DSP_SKEL_HOST_EMU 1
+#include <stdlib.h>
+#include <math.h>
+#include "hvx_host_emu.h"
+#endif
 
 // FastRPC 32-bit DSP-side ABI
 typedef struct {
@@ -24,6 +31,7 @@ typedef union {
 #define REMOTE_SCALARS_OUTBUFS(sc)  (((sc) >> 8)  & 0xffu)
 
 // Weak runtime symbols from fastrpc_shell_unsigned_3 / QURT
+#ifdef __hexagon__
 __attribute__((weak)) extern int qurt_hvx_lock(int mode);
 __attribute__((weak)) extern int qurt_hvx_unlock(void);
 __attribute__((weak)) extern int pthread_create(void *tid, const void *attr, void *(*entry)(void *), void *arg);
@@ -37,9 +45,21 @@ __attribute__((weak)) extern float sqrtf(float x);
 __attribute__((weak)) extern float expf(float x);
 __attribute__((weak)) extern float logf(float x);
 __attribute__((weak)) extern float tanhf(float x);
+#else
+static __attribute__((unused)) int (*const qurt_hvx_lock)(int) = NULL;
+static __attribute__((unused)) int (*const qurt_hvx_unlock)(void) = NULL;
+static __attribute__((unused)) void *(*const HAP_request_VTCM)(unsigned int, unsigned int) = NULL;
+static __attribute__((unused)) int (*const HAP_release_VTCM)(void *) = NULL;
+static __attribute__((unused)) int (*const HAP_power_set)(void *, void *) = NULL;
+static __attribute__((unused)) int (*const HAP_power_destroy)(void *) = NULL;
+#endif
 
 static inline float dsp_sqrtf(float x) {
+#ifdef __hexagon__
     if (sqrtf) return sqrtf(x);
+#else
+    return sqrtf(x);
+#endif
     if (x <= 0.0f) return 0.0f;
     union { float f; uint32_t u; } v = { x };
     v.u = 0x5f3759dfu - (v.u >> 1);
@@ -51,7 +71,11 @@ static inline float dsp_sqrtf(float x) {
 }
 
 static inline float dsp_expf(float x) {
+#ifdef __hexagon__
     if (expf) return expf(x);
+#else
+    return expf(x);
+#endif
     if (x < -88.0f) return 0.0f;
     if (x > 88.0f) x = 88.0f;
     float k = x * 1.4426950408889634f;
@@ -64,7 +88,11 @@ static inline float dsp_expf(float x) {
 }
 
 static inline float dsp_logf(float x) {
+#ifdef __hexagon__
     if (logf) return logf(x);
+#else
+    return logf(x);
+#endif
     if (x <= 0.0f) return -88.0f;
     union { float f; uint32_t u; } v = { x };
     int e = (int)((v.u >> 23) & 0xffu) - 127;
@@ -377,23 +405,36 @@ static void dsp_rope_head(float *vec, uint32_t hd, const float *cos_t, const flo
 }
 
 static inline uint64_t read_upcycle(void) {
+#ifdef __hexagon__
     uint64_t val;
     __asm__ volatile("%0 = upcycle" : "=r"(val));
     return val;
+#else
+    return 0u;
+#endif
 }
 
 static inline uint64_t read_utimer(void) {
+#ifdef __hexagon__
     uint64_t val;
     __asm__ volatile("%0 = utimer" : "=r"(val));
     return val;
+#else
+    return 0u;
+#endif
 }
 
 static inline void l2fetch_1d(const void *addr, uint32_t bytes) {
+#ifdef __hexagon__
     uint32_t h = (bytes + 127u) >> 7;
     if (h == 0u) h = 1u;
     if (h > 255u) h = 255u;
     uint32_t cfg = (128u << 16) | (128u << 8) | h;
     __asm__ volatile("l2fetch(%0, %1)" : : "r"(addr), "r"(cfg));
+#else
+    (void)addr;
+    (void)bytes;
+#endif
 }
 
 static inline void l2fetch_2d(const void *addr, uint32_t width, uint32_t stride, uint32_t height) {
@@ -647,11 +688,15 @@ _Static_assert(VTCM_STRIPE_END_BYTES <  (7u * 1024u * 1024u + 512u * 1024u),    
 #define JOB_KIND_Q8_GEMV_UDMA            94u
 #define JOB_KIND_Q8_CLUSTER256           95u
 #define JOB_KIND_Q8_CLUSTER256_UDMA      96u
+#define JOB_KIND_Q34_EXPERTS             97u
+#define JOB_KIND_Q34_EXPERTS_BATCH       98u
+#define JOB_KIND_Q34_MOE_ROWS_B          99u
 #define JOB_KIND_HVX_SETTLE              100u
-#define JOB_KIND_Q3G32_EXPERTS           101u
-#define JOB_KIND_MIXED_AEGON_EXPERTS     102u
-#define JOB_KIND_Q3G32_EXPERTS_BATCH     103u
-#define JOB_KIND_MIXED_AEGON_EXPERTS_BATCH 104u
+#define JOB_KIND_SHORTCONV               101u
+#define JOB_KIND_Q3G32_EXPERTS           102u
+#define JOB_KIND_MIXED_AEGON_EXPERTS     103u
+#define JOB_KIND_Q3G32_EXPERTS_BATCH     104u
+#define JOB_KIND_MIXED_AEGON_EXPERTS_BATCH 105u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -824,7 +869,21 @@ typedef struct {
     uint32_t pos0;           // starting token position for JOB_KIND_ATTN_B
     uint32_t sliding_window; // attention window for sliding layers (0 => full causal)
     uint32_t kv_is_fp16;     // 0 = FP32 token-major (Qwen4); 1 = Zero-Shuffle FP16 head-major (Gemma4/Qwen3.5)
+    const float *head_gate_buf; // optional [batch, head_gate_stride] raw gate logits (per-head sigmoid)
+    uint32_t head_gate_stride;  // stride in floats between tokens (e.g. 64u)
 } attn_job_t;
+
+typedef struct {
+    const float *bcx_in;          // [batch, 3 * hs] (B[hs], C[hs], x[hs])
+    const float *conv_w_t;        // [kernel, hs] transposed conv weight (oldest j=0 .. current j=k-1)
+    float       *conv_hist;       // [(kernel - 1), hs] history (oldest first), updated in place
+    float       *y_out;           // [batch, hs]
+    uint32_t     hs;              // hidden_size (multiple of 32, <= 4096)
+    uint32_t     kernel;          // 2..=8 (LFM2.5 = 3, LFM3 = 7)
+    uint32_t     batch;           // 1..=32
+    float       *snap_conv_base;  // NULL or snap_buf + L->snap_conv_off
+    uint32_t     snap_stride_f32; // snap_step_stride / 4
+} shortconv_job_t;
 
 typedef struct {
     const float *src0;       // gate_buf (or x for JOB_KIND_QUANT / QUANT_B)
@@ -905,7 +964,7 @@ typedef struct {
 } q4_gemm_batch_job_t;
 
 /* AEGON_TOP2_BEGIN */
-#define AEGON_TOP2_MAX_B       4u
+#define AEGON_TOP2_MAX_B       8u
 #define AEGON_TOP2_TILE_ROWS   256u
 #define AEGON_GEMV_FLAG_TOP2   1u
 #define AEGON_GEMV_FLAG_STRIPE 2u
@@ -1565,6 +1624,7 @@ typedef struct {
     attn_job_t attn_job;
     quant_job_t quant_job;
     conv_job_t conv_job;
+    shortconv_job_t shortconv_job;
     deltanet_job_t dn_job;
     q2k_experts_job_t q2k_job;
     q4_gemm_batch_job_t gemm_b_job;
@@ -1674,8 +1734,8 @@ static float   g_q4_h_streams[8192] __attribute__((aligned(128)));
 static float   g_q4_mixed_in[2048]  __attribute__((aligned(128)));
 static float   g_q4_shexp_out[2048] __attribute__((aligned(128)));
 static float   g_q4_ffn_inj[4];
-static float   g_q4_thr_gate[4][1024] __attribute__((aligned(128)));
-static float   g_q4_thr_up[4][1024]   __attribute__((aligned(128)));
+static float   g_q4_thr_gate[4][2048] __attribute__((aligned(128)));
+static float   g_q4_thr_up[4][2048]   __attribute__((aligned(128)));
 static float   g_q4_exp_out[16][2048] __attribute__((aligned(128)));
 static float   g_q4_exp_w[16];
 static float   g_q4p_exp_w[Q4_PREFILL_MAX_B][16];
@@ -2923,7 +2983,7 @@ __attribute__((noinline))
 static void run_f32_gemm_ab_batch_slice(uint32_t tid) {
     const f32_gemm_ab_job_t *aj = &g_ctx.f32_ab_job;
     uint32_t n_vh = aj->n_vh;
-    uint32_t total_rows = n_vh << 1; // [0..n_vh) = alpha, [n_vh..2*n_vh) = beta
+    uint32_t total_rows = (aj->w_beta != NULL) ? (n_vh << 1) : n_vh; // [0..n_vh) = alpha, [n_vh..2*n_vh) = beta (optional)
     uint32_t nt = g_ctx.n_threads;
     uint32_t chunk = (total_rows + nt - 1u) / nt;
     uint32_t r0 = tid * chunk;
@@ -3064,32 +3124,54 @@ static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
             if (is_sliding && slot == kv_cap) slot = 0u;
         }
     } else {
-        // Qwen3.5: split packed [Q, Gate] -> q_dst (norm+RoPE) & gate_dst, K norm+RoPE -> kv_k_base, V -> kv_v_base
+        // Qwen3.5 / GqaDense: optional packed [Q, Gate] split, optional Q/K RMSNorm, RoPE, KV write.
         uint32_t hd_v = hd >> 5;
         uint32_t kv_v = kv_dim >> 5;
+        uint32_t gated = (rj->gate_dst != NULL) ? 1u : 0u;
         for (uint32_t t = t0; t < t1; t++) {
             const float *cos_t = rj->cos_base + (size_t)t * 128u;
             const float *sin_t = cos_t + 64u;
-            const float *qg = rj->q_src + (size_t)t * (q_dim * 2u);
             float *qt = rj->q_dst + (size_t)t * q_dim;
-            float *gt = rj->gate_dst + (size_t)t * q_dim;
-            for (uint32_t head = 0; head < n_heads; head++) {
-                const float *q_s = qg + (size_t)head * (hd * 2u);
-                const HVX_Vector *g_sv = (const HVX_Vector *)(q_s + hd);
-                HVX_Vector *g_dv = (HVX_Vector *)(gt + (size_t)head * hd);
-                for (uint32_t v = 0; v < hd_v; v++) g_dv[v] = g_sv[v];
-                float *qd = qt + (size_t)head * hd;
-                dsp_rmsnorm(q_s, rj->q_nw, hd, eps, qd);
-                hvx_rope_head(qd, rot, cos_t, sin_t);
+            if (gated) {
+                const float *qg = rj->q_src + (size_t)t * (q_dim * 2u);
+                float *gt = rj->gate_dst + (size_t)t * q_dim;
+                for (uint32_t head = 0; head < n_heads; head++) {
+                    const float *q_s = qg + (size_t)head * (hd * 2u);
+                    const HVX_Vector *g_sv = (const HVX_Vector *)(q_s + hd);
+                    HVX_Vector *g_dv = (HVX_Vector *)(gt + (size_t)head * hd);
+                    for (uint32_t v = 0; v < hd_v; v++) g_dv[v] = g_sv[v];
+                    float *qd = qt + (size_t)head * hd;
+                    if (rj->q_nw) {
+                        dsp_rmsnorm(q_s, rj->q_nw, hd, eps, qd);
+                    } else {
+                        const HVX_Vector *q_sv = (const HVX_Vector *)q_s;
+                        HVX_Vector *q_dv = (HVX_Vector *)qd;
+                        for (uint32_t v = 0; v < hd_v; v++) q_dv[v] = q_sv[v];
+                    }
+                    hvx_rope_head(qd, rot, cos_t, sin_t);
+                }
+            } else {
+                for (uint32_t head = 0; head < n_heads; head++) {
+                    float *qd = qt + (size_t)head * hd;
+                    if (rj->q_nw) dsp_rmsnorm(qd, rj->q_nw, hd, eps, qd);
+                    hvx_rope_head(qd, rot, cos_t, sin_t);
+                }
             }
             float *kt = rj->k_src + (size_t)t * kv_dim;
             float *vt = rj->v_src + (size_t)t * kv_dim;
-            if (rj->kv_is_fp16) {
+            if (rj->kv_k_base == NULL) {
+                // Deferred ring-buffer write (sliding window wrap hazard): norm + RoPE K in place!
+                for (uint32_t head = 0; head < n_kv; head++) {
+                    float *kh = kt + (size_t)head * hd;
+                    if (rj->k_nw) dsp_rmsnorm(kh, rj->k_nw, hd, eps, kh);
+                    hvx_rope_head(kh, rot, cos_t, sin_t);
+                }
+            } else if (rj->kv_is_fp16) {
                 uint16_t *kv_k_hf = (uint16_t *)rj->kv_k_base;
                 uint16_t *kv_v_hf = (uint16_t *)rj->kv_v_base;
                 for (uint32_t head = 0; head < n_kv; head++) {
                     float *kh = kt + (size_t)head * hd;
-                    dsp_rmsnorm(kh, rj->k_nw, hd, eps, kh);
+                    if (rj->k_nw) dsp_rmsnorm(kh, rj->k_nw, hd, eps, kh);
                     hvx_rope_head(kh, rot, cos_t, sin_t);
                     hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * kv_cap + slot) * hd, hd);
                     hvx_store_f32_as_vhf(vt + (size_t)head * hd, kv_v_hf + ((size_t)head * kv_cap + slot) * hd, hd);
@@ -3099,7 +3181,11 @@ static void run_qkv_norm_rope_batch_slice(uint32_t tid) {
                 float *v_dst = (float *)rj->kv_v_base + (size_t)slot * kv_stride;
                 for (uint32_t head = 0; head < n_kv; head++) {
                     float *kd = k_dst + (size_t)head * hd;
-                    dsp_rmsnorm(kt + (size_t)head * hd, rj->k_nw, hd, eps, kd);
+                    if (rj->k_nw) {
+                        dsp_rmsnorm(kt + (size_t)head * hd, rj->k_nw, hd, eps, kd);
+                    } else {
+                        __builtin_memcpy(kd, kt + (size_t)head * hd, (size_t)hd * sizeof(float));
+                    }
                     hvx_rope_head(kd, rot, cos_t, sin_t);
                 }
                 if ((((uintptr_t)v_dst | (uintptr_t)vt) & 127u) == 0u && (kv_dim & 31u) == 0u) {
@@ -4037,6 +4123,39 @@ static __attribute__((always_inline)) inline void hvx_attn_single_head(
     }
 }
 
+// Helper: finalize 2 QF32 vectors (hd=64) stored as (oe0, oo0) -> * (1/16384) -> optional sigmoid gate -> oh_v[0..1]
+static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_64(
+    HVX_Vector oe0, HVX_Vector oo0,
+    const float *gh_f, HVX_Vector *oh_v
+) {
+    HVX_Vector v_unscale = hvx_splat_f32(1.0f / 16384.0f);
+    oh_v[0] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(oe0), v_unscale));
+    oh_v[1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(oo0), v_unscale));
+    if (gh_f) {
+        const HVX_Vector *gh_v = (const HVX_Vector *)gh_f;
+        oh_v[0] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(oh_v[0], hvx_sigmoid_fast(gh_v[0])));
+        oh_v[1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(oh_v[1], hvx_sigmoid_fast(gh_v[1])));
+    }
+}
+
+// Helper: finalize 4 QF32 vectors (hd=128) stored as (oe0..oe1, oo0..oo1) -> * (1/16384) -> optional sigmoid gate -> oh_v[0..3]
+static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_128(
+    HVX_Vector oe0, HVX_Vector oo0, HVX_Vector oe1, HVX_Vector oo1,
+    const float *gh_f, HVX_Vector *oh_v
+) {
+    HVX_Vector v_unscale = hvx_splat_f32(1.0f / 16384.0f);
+    oh_v[0] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(oe0), v_unscale));
+    oh_v[1] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(oo0), v_unscale));
+    oh_v[2] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(oe1), v_unscale));
+    oh_v[3] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vqf32(oo1), v_unscale));
+    if (gh_f) {
+        const HVX_Vector *gh_v = (const HVX_Vector *)gh_f;
+        for (uint32_t v = 0; v < 4u; v++) {
+            oh_v[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(oh_v[v], hvx_sigmoid_fast(gh_v[v])));
+        }
+    }
+}
+
 // Helper: finalize 8 QF32 vectors (hd=256) stored as (oe0..oe3, oo0..oo3) -> * (1/16384) -> optional sigmoid gate -> oh_v[0..7]
 static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_256(
     HVX_Vector oe0, HVX_Vector oo0, HVX_Vector oe1, HVX_Vector oo1,
@@ -4091,6 +4210,21 @@ static __attribute__((always_inline)) inline void hvx_attn_fp16_finalize_512(
             oh_v[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(oh_v[v], hvx_sigmoid_fast(gh_v[v])));
         }
     }
+}
+
+// Helper: pack 64-dim FP32 Q head -> 1 zero-shuffle Vhf HVX register
+static __attribute__((always_inline)) inline void hvx_pack_q64_hf(
+    const HVX_Vector *qv, HVX_Vector v_zero, HVX_Vector *q0
+) {
+    *q0 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(qv[1], v_zero), Q6_Vqf32_vadd_VsfVsf(qv[0], v_zero)));
+}
+
+// Helper: pack 128-dim FP32 Q head -> 2 zero-shuffle Vhf HVX registers
+static __attribute__((always_inline)) inline void hvx_pack_q128_hf(
+    const HVX_Vector *qv, HVX_Vector v_zero, HVX_Vector *q0, HVX_Vector *q1
+) {
+    *q0 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(qv[1], v_zero), Q6_Vqf32_vadd_VsfVsf(qv[0], v_zero)));
+    *q1 = Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(Q6_Vqf32_vadd_VsfVsf(qv[3], v_zero), Q6_Vqf32_vadd_VsfVsf(qv[2], v_zero)));
 }
 
 // Helper: pack 256-dim FP32 Q head -> 4 zero-shuffle Vhf HVX registers
@@ -4197,12 +4331,267 @@ static void hvx_attn_gqa_fp16(
     }
     uint32_t slot_bytes = hd << 1;
 
-    float max_s[4] = { -1e30f, -1e30f, -1e30f, -1e30f };
+    float max_s[5] = { -1e30f, -1e30f, -1e30f, -1e30f, -1e30f };
 
     // ========================================================================
     // Phase 1: Q * K^T (Zero-Shuffle Vhf, Lockstep Multi-Head Reuse, 1D l2fetch)
     // ========================================================================
-    if (hd == 256u && g_sz == 4u) {
+    if (hd == 64u && g_sz == 5u) {
+        HVX_Vector q0, q1, q2, q3, q4;
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base +   0u), v_zero, &q0);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base +  64u), v_zero, &q1);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base + 128u), v_zero, &q2);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base + 192u), v_zero, &q3);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base + 256u), v_zero, &q4);
+        float *sc0 = scores;
+        float *sc1 = sc0 + scores_stride;
+        float *sc2 = sc1 + scores_stride;
+        float *sc3 = sc2 + scores_stride;
+        float *sc4 = sc3 + scores_stride;
+        float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f, m4 = -1e30f;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(k_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t t = 0; t < seq_len; t++) {
+            if ((t & 15u) == 0u && t + 16u < seq_len) {
+                uint32_t pf_slot = slot + 16u;
+                if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                uint32_t pf_n = (seq_len - (t + 16u)) < 16u ? (seq_len - (t + 16u)) : 16u;
+                if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                l2fetch_1d(k_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+            }
+            HVX_Vector kv = *(const HVX_Vector *)(k_head_base + (size_t)slot * 64u);
+            HVX_VectorPair p;
+            p = Q6_Wqf32_vmpy_VhfVhf(q0, kv); HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q1, kv); HVX_Vector a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q2, kv); HVX_Vector a2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q3, kv); HVX_Vector a3 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q4, kv); HVX_Vector a4 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            float d0, d1, d2, d3;
+            hvx_reduce4_qf32_scaled(a0, a1, a2, a3, attn_scale, &d0, &d1, &d2, &d3);
+            float d4 = hvx_reduce_qf32_scalar(a4) * attn_scale;
+            sc0[t] = d0; if (d0 > m0) m0 = d0;
+            sc1[t] = d1; if (d1 > m1) m1 = d1;
+            sc2[t] = d2; if (d2 > m2) m2 = d2;
+            sc3[t] = d3; if (d3 > m3) m3 = d3;
+            sc4[t] = d4; if (d4 > m4) m4 = d4;
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        max_s[0] = m0; max_s[1] = m1; max_s[2] = m2; max_s[3] = m3; max_s[4] = m4;
+    } else if (hd == 64u && g_sz == 4u) {
+        HVX_Vector q0, q1, q2, q3;
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base +   0u), v_zero, &q0);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base +  64u), v_zero, &q1);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base + 128u), v_zero, &q2);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base + 192u), v_zero, &q3);
+        float *sc0 = scores;
+        float *sc1 = sc0 + scores_stride;
+        float *sc2 = sc1 + scores_stride;
+        float *sc3 = sc2 + scores_stride;
+        float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(k_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t t = 0; t < seq_len; t++) {
+            if ((t & 15u) == 0u && t + 16u < seq_len) {
+                uint32_t pf_slot = slot + 16u;
+                if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                uint32_t pf_n = (seq_len - (t + 16u)) < 16u ? (seq_len - (t + 16u)) : 16u;
+                if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                l2fetch_1d(k_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+            }
+            HVX_Vector kv = *(const HVX_Vector *)(k_head_base + (size_t)slot * 64u);
+            HVX_VectorPair p;
+            p = Q6_Wqf32_vmpy_VhfVhf(q0, kv); HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q1, kv); HVX_Vector a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q2, kv); HVX_Vector a2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q3, kv); HVX_Vector a3 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            float d0, d1, d2, d3;
+            hvx_reduce4_qf32_scaled(a0, a1, a2, a3, attn_scale, &d0, &d1, &d2, &d3);
+            sc0[t] = d0; if (d0 > m0) m0 = d0;
+            sc1[t] = d1; if (d1 > m1) m1 = d1;
+            sc2[t] = d2; if (d2 > m2) m2 = d2;
+            sc3[t] = d3; if (d3 > m3) m3 = d3;
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        max_s[0] = m0; max_s[1] = m1; max_s[2] = m2; max_s[3] = m3;
+    } else if (hd == 64u && g_sz == 2u) {
+        HVX_Vector q0, q1;
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base +  0u), v_zero, &q0);
+        hvx_pack_q64_hf((const HVX_Vector *)(q_base + 64u), v_zero, &q1);
+        float *sc0 = scores;
+        float *sc1 = sc0 + scores_stride;
+        float m0 = -1e30f, m1 = -1e30f;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(k_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t t = 0; t < seq_len; t++) {
+            if ((t & 15u) == 0u && t + 16u < seq_len) {
+                uint32_t pf_slot = slot + 16u;
+                if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                uint32_t pf_n = (seq_len - (t + 16u)) < 16u ? (seq_len - (t + 16u)) : 16u;
+                if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                l2fetch_1d(k_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+            }
+            HVX_Vector kv = *(const HVX_Vector *)(k_head_base + (size_t)slot * 64u);
+            HVX_VectorPair p;
+            p = Q6_Wqf32_vmpy_VhfVhf(q0, kv); HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q1, kv); HVX_Vector a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            float d0, d1;
+            hvx_reduce2_qf32_scaled(a0, a1, attn_scale, &d0, &d1);
+            sc0[t] = d0; if (d0 > m0) m0 = d0;
+            sc1[t] = d1; if (d1 > m1) m1 = d1;
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        max_s[0] = m0; max_s[1] = m1;
+    } else if (hd == 64u && g_sz == 1u) {
+        HVX_Vector q0;
+        hvx_pack_q64_hf((const HVX_Vector *)q_base, v_zero, &q0);
+        float *sc0 = scores;
+        float m0 = -1e30f;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(k_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t t = 0; t < seq_len; t++) {
+            if ((t & 15u) == 0u && t + 16u < seq_len) {
+                uint32_t pf_slot = slot + 16u;
+                if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                uint32_t pf_n = (seq_len - (t + 16u)) < 16u ? (seq_len - (t + 16u)) : 16u;
+                if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                l2fetch_1d(k_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+            }
+            HVX_Vector kv = *(const HVX_Vector *)(k_head_base + (size_t)slot * 64u);
+            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(q0, kv);
+            HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            float d0 = hvx_reduce_qf32_scalar(a0) * attn_scale;
+            sc0[t] = d0; if (d0 > m0) m0 = d0;
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        max_s[0] = m0;
+    } else if (hd == 128u && g_sz == 4u) {
+        HVX_Vector q00, q01, q10, q11, q20, q21, q30, q31;
+        hvx_pack_q128_hf((const HVX_Vector *)(q_base +   0u), v_zero, &q00, &q01);
+        hvx_pack_q128_hf((const HVX_Vector *)(q_base + 128u), v_zero, &q10, &q11);
+        hvx_pack_q128_hf((const HVX_Vector *)(q_base + 256u), v_zero, &q20, &q21);
+        hvx_pack_q128_hf((const HVX_Vector *)(q_base + 384u), v_zero, &q30, &q31);
+        float *sc0 = scores;
+        float *sc1 = sc0 + scores_stride;
+        float *sc2 = sc1 + scores_stride;
+        float *sc3 = sc2 + scores_stride;
+        float m0 = -1e30f, m1 = -1e30f, m2 = -1e30f, m3 = -1e30f;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 8u ? seq_len : 8u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(k_head_base + (size_t)slot0 * 128u, w0 * 256u);
+        }
+        for (uint32_t t = 0; t < seq_len; t++) {
+            if ((t & 7u) == 0u && t + 8u < seq_len) {
+                uint32_t pf_slot = slot + 8u;
+                if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                uint32_t pf_n = (seq_len - (t + 8u)) < 8u ? (seq_len - (t + 8u)) : 8u;
+                if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                l2fetch_1d(k_head_base + (size_t)pf_slot * 128u, pf_n * 256u);
+            }
+            const HVX_Vector *kh = (const HVX_Vector *)(k_head_base + (size_t)slot * 128u);
+            HVX_Vector kv = kh[0];
+            HVX_VectorPair p;
+            p = Q6_Wqf32_vmpy_VhfVhf(q00, kv); HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q10, kv); HVX_Vector a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q20, kv); HVX_Vector a2 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q30, kv); HVX_Vector a3 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            kv = kh[1];
+            p = Q6_Wqf32_vmpy_VhfVhf(q01, kv); a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p)));
+            p = Q6_Wqf32_vmpy_VhfVhf(q11, kv); a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p)));
+            p = Q6_Wqf32_vmpy_VhfVhf(q21, kv); a2 = Q6_Vqf32_vadd_Vqf32Vqf32(a2, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p)));
+            p = Q6_Wqf32_vmpy_VhfVhf(q31, kv); a3 = Q6_Vqf32_vadd_Vqf32Vqf32(a3, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p)));
+            float d0, d1, d2, d3;
+            hvx_reduce4_qf32_scaled(a0, a1, a2, a3, attn_scale, &d0, &d1, &d2, &d3);
+            sc0[t] = d0; if (d0 > m0) m0 = d0;
+            sc1[t] = d1; if (d1 > m1) m1 = d1;
+            sc2[t] = d2; if (d2 > m2) m2 = d2;
+            sc3[t] = d3; if (d3 > m3) m3 = d3;
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        max_s[0] = m0; max_s[1] = m1; max_s[2] = m2; max_s[3] = m3;
+    } else if (hd == 128u && g_sz == 2u) {
+        HVX_Vector q00, q01, q10, q11;
+        hvx_pack_q128_hf((const HVX_Vector *)(q_base +   0u), v_zero, &q00, &q01);
+        hvx_pack_q128_hf((const HVX_Vector *)(q_base + 128u), v_zero, &q10, &q11);
+        float *sc0 = scores;
+        float *sc1 = sc0 + scores_stride;
+        float m0 = -1e30f, m1 = -1e30f;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 8u ? seq_len : 8u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(k_head_base + (size_t)slot0 * 128u, w0 * 256u);
+        }
+        for (uint32_t t = 0; t < seq_len; t++) {
+            if ((t & 7u) == 0u && t + 8u < seq_len) {
+                uint32_t pf_slot = slot + 8u;
+                if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                uint32_t pf_n = (seq_len - (t + 8u)) < 8u ? (seq_len - (t + 8u)) : 8u;
+                if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                l2fetch_1d(k_head_base + (size_t)pf_slot * 128u, pf_n * 256u);
+            }
+            const HVX_Vector *kh = (const HVX_Vector *)(k_head_base + (size_t)slot * 128u);
+            HVX_Vector kv = kh[0];
+            HVX_VectorPair p;
+            p = Q6_Wqf32_vmpy_VhfVhf(q00, kv); HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q10, kv); HVX_Vector a1 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            kv = kh[1];
+            p = Q6_Wqf32_vmpy_VhfVhf(q01, kv); a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p)));
+            p = Q6_Wqf32_vmpy_VhfVhf(q11, kv); a1 = Q6_Vqf32_vadd_Vqf32Vqf32(a1, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p)));
+            float d0, d1;
+            hvx_reduce2_qf32_scaled(a0, a1, attn_scale, &d0, &d1);
+            sc0[t] = d0; if (d0 > m0) m0 = d0;
+            sc1[t] = d1; if (d1 > m1) m1 = d1;
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        max_s[0] = m0; max_s[1] = m1;
+    } else if (hd == 128u && g_sz == 1u) {
+        HVX_Vector q00, q01;
+        hvx_pack_q128_hf((const HVX_Vector *)q_base, v_zero, &q00, &q01);
+        float *sc0 = scores;
+        float m0 = -1e30f;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 8u ? seq_len : 8u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(k_head_base + (size_t)slot0 * 128u, w0 * 256u);
+        }
+        for (uint32_t t = 0; t < seq_len; t++) {
+            if ((t & 7u) == 0u && t + 8u < seq_len) {
+                uint32_t pf_slot = slot + 8u;
+                if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                uint32_t pf_n = (seq_len - (t + 8u)) < 8u ? (seq_len - (t + 8u)) : 8u;
+                if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                l2fetch_1d(k_head_base + (size_t)pf_slot * 128u, pf_n * 256u);
+            }
+            const HVX_Vector *kh = (const HVX_Vector *)(k_head_base + (size_t)slot * 128u);
+            HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(q00, kh[0]);
+            HVX_Vector a0 = Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p));
+            p = Q6_Wqf32_vmpy_VhfVhf(q01, kh[1]);
+            a0 = Q6_Vqf32_vadd_Vqf32Vqf32(a0, Q6_Vqf32_vadd_Vqf32Vqf32(Q6_V_lo_W(p), Q6_V_hi_W(p)));
+            float d0 = hvx_reduce_qf32_scalar(a0) * attn_scale;
+            sc0[t] = d0; if (d0 > m0) m0 = d0;
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        max_s[0] = m0;
+    } else if (hd == 256u && g_sz == 4u) {
         HVX_Vector q00, q01, q02, q03, q10, q11, q12, q13;
         HVX_Vector q20, q21, q22, q23, q30, q31, q32, q33;
         hvx_pack_q256_hf((const HVX_Vector *)(q_base +   0u), v_zero, &q00, &q01, &q02, &q03);
@@ -4565,7 +4954,313 @@ static void hvx_attn_gqa_fp16(
     // ========================================================================
     // Phase 3: P * V (Zero-Shuffle Vhf, Exact Zero-Skip, L2-Tiled Lockstep)
     // ========================================================================
-    if (hd == 256u && g_sz == 1u) {
+    if (hd == 64u && g_sz == 5u) {
+        const float *sc0 = scores;
+        const float *sc1 = sc0 + scores_stride;
+        const float *sc2 = sc1 + scores_stride;
+        const float *sc3 = sc2 + scores_stride;
+        const float *sc4 = sc3 + scores_stride;
+        HVX_Vector o0_e0 = v_zero, o0_o0 = v_zero;
+        HVX_Vector o1_e0 = v_zero, o1_o0 = v_zero;
+        HVX_Vector o2_e0 = v_zero, o2_o0 = v_zero;
+        HVX_Vector o3_e0 = v_zero, o3_o0 = v_zero;
+        HVX_Vector o4_e0 = v_zero, o4_o0 = v_zero;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(v_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t s = 0; s < seq_len; s++) {
+            if ((s & 15u) == 0u && s + 16u < seq_len) {
+                uint32_t pf_n = (seq_len - (s + 16u)) < 16u ? (seq_len - (s + 16u)) : 16u;
+                float m_pf = 0.0f;
+                for (uint32_t k = 0; k < pf_n; k++) {
+                    m_pf += sc0[s + 16u + k] + sc1[s + 16u + k] + sc2[s + 16u + k] + sc3[s + 16u + k] + sc4[s + 16u + k];
+                }
+                if (m_pf >= 6.1035156e-5f) {
+                    uint32_t pf_slot = slot + 16u;
+                    if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                    if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                    l2fetch_1d(v_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+                }
+            }
+            uint16_t w0 = pv_weight_to_f16_bits(sc0[s]);
+            uint16_t w1 = pv_weight_to_f16_bits(sc1[s]);
+            uint16_t w2 = pv_weight_to_f16_bits(sc2[s]);
+            uint16_t w3 = pv_weight_to_f16_bits(sc3[s]);
+            uint16_t w4 = pv_weight_to_f16_bits(sc4[s]);
+            if ((w0 | w1 | w2 | w3 | w4) != 0u) {
+                HVX_Vector v0 = *(const HVX_Vector *)(v_head_base + (size_t)slot * 64u);
+                HVX_VectorPair p;
+                if (w0 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w0), v0); o0_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_e0, Q6_V_lo_W(p)); o0_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_o0, Q6_V_hi_W(p)); }
+                if (w1 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w1), v0); o1_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_e0, Q6_V_lo_W(p)); o1_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_o0, Q6_V_hi_W(p)); }
+                if (w2 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w2), v0); o2_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_e0, Q6_V_lo_W(p)); o2_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_o0, Q6_V_hi_W(p)); }
+                if (w3 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w3), v0); o3_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_e0, Q6_V_lo_W(p)); o3_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_o0, Q6_V_hi_W(p)); }
+                if (w4 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w4), v0); o4_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o4_e0, Q6_V_lo_W(p)); o4_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o4_o0, Q6_V_hi_W(p)); }
+            }
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        hvx_attn_fp16_finalize_64(o0_e0, o0_o0, gate_base ? (gate_base +   0u) : NULL, (HVX_Vector *)(out_base +   0u));
+        hvx_attn_fp16_finalize_64(o1_e0, o1_o0, gate_base ? (gate_base +  64u) : NULL, (HVX_Vector *)(out_base +  64u));
+        hvx_attn_fp16_finalize_64(o2_e0, o2_o0, gate_base ? (gate_base + 128u) : NULL, (HVX_Vector *)(out_base + 128u));
+        hvx_attn_fp16_finalize_64(o3_e0, o3_o0, gate_base ? (gate_base + 192u) : NULL, (HVX_Vector *)(out_base + 192u));
+        hvx_attn_fp16_finalize_64(o4_e0, o4_o0, gate_base ? (gate_base + 256u) : NULL, (HVX_Vector *)(out_base + 256u));
+    } else if (hd == 64u && g_sz == 4u) {
+        const float *sc0 = scores;
+        const float *sc1 = sc0 + scores_stride;
+        const float *sc2 = sc1 + scores_stride;
+        const float *sc3 = sc2 + scores_stride;
+        HVX_Vector o0_e0 = v_zero, o0_o0 = v_zero;
+        HVX_Vector o1_e0 = v_zero, o1_o0 = v_zero;
+        HVX_Vector o2_e0 = v_zero, o2_o0 = v_zero;
+        HVX_Vector o3_e0 = v_zero, o3_o0 = v_zero;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(v_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t s = 0; s < seq_len; s++) {
+            if ((s & 15u) == 0u && s + 16u < seq_len) {
+                uint32_t pf_n = (seq_len - (s + 16u)) < 16u ? (seq_len - (s + 16u)) : 16u;
+                float m_pf = 0.0f;
+                for (uint32_t k = 0; k < pf_n; k++) {
+                    m_pf += sc0[s + 16u + k] + sc1[s + 16u + k] + sc2[s + 16u + k] + sc3[s + 16u + k];
+                }
+                if (m_pf >= 6.1035156e-5f) {
+                    uint32_t pf_slot = slot + 16u;
+                    if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                    if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                    l2fetch_1d(v_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+                }
+            }
+            uint16_t w0 = pv_weight_to_f16_bits(sc0[s]);
+            uint16_t w1 = pv_weight_to_f16_bits(sc1[s]);
+            uint16_t w2 = pv_weight_to_f16_bits(sc2[s]);
+            uint16_t w3 = pv_weight_to_f16_bits(sc3[s]);
+            if ((w0 | w1 | w2 | w3) != 0u) {
+                HVX_Vector v0 = *(const HVX_Vector *)(v_head_base + (size_t)slot * 64u);
+                HVX_VectorPair p;
+                if (w0 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w0), v0); o0_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_e0, Q6_V_lo_W(p)); o0_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_o0, Q6_V_hi_W(p)); }
+                if (w1 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w1), v0); o1_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_e0, Q6_V_lo_W(p)); o1_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_o0, Q6_V_hi_W(p)); }
+                if (w2 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w2), v0); o2_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_e0, Q6_V_lo_W(p)); o2_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_o0, Q6_V_hi_W(p)); }
+                if (w3 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w3), v0); o3_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_e0, Q6_V_lo_W(p)); o3_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_o0, Q6_V_hi_W(p)); }
+            }
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        hvx_attn_fp16_finalize_64(o0_e0, o0_o0, gate_base ? (gate_base +   0u) : NULL, (HVX_Vector *)(out_base +   0u));
+        hvx_attn_fp16_finalize_64(o1_e0, o1_o0, gate_base ? (gate_base +  64u) : NULL, (HVX_Vector *)(out_base +  64u));
+        hvx_attn_fp16_finalize_64(o2_e0, o2_o0, gate_base ? (gate_base + 128u) : NULL, (HVX_Vector *)(out_base + 128u));
+        hvx_attn_fp16_finalize_64(o3_e0, o3_o0, gate_base ? (gate_base + 192u) : NULL, (HVX_Vector *)(out_base + 192u));
+    } else if (hd == 64u && g_sz == 2u) {
+        const float *sc0 = scores;
+        const float *sc1 = sc0 + scores_stride;
+        HVX_Vector o0_e0 = v_zero, o0_o0 = v_zero;
+        HVX_Vector o1_e0 = v_zero, o1_o0 = v_zero;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(v_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t s = 0; s < seq_len; s++) {
+            if ((s & 15u) == 0u && s + 16u < seq_len) {
+                uint32_t pf_n = (seq_len - (s + 16u)) < 16u ? (seq_len - (s + 16u)) : 16u;
+                float m_pf = 0.0f;
+                for (uint32_t k = 0; k < pf_n; k++) m_pf += sc0[s + 16u + k] + sc1[s + 16u + k];
+                if (m_pf >= 6.1035156e-5f) {
+                    uint32_t pf_slot = slot + 16u;
+                    if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                    if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                    l2fetch_1d(v_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+                }
+            }
+            uint16_t w0 = pv_weight_to_f16_bits(sc0[s]);
+            uint16_t w1 = pv_weight_to_f16_bits(sc1[s]);
+            if ((w0 | w1) != 0u) {
+                HVX_Vector v0 = *(const HVX_Vector *)(v_head_base + (size_t)slot * 64u);
+                HVX_VectorPair p;
+                if (w0 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w0), v0); o0_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_e0, Q6_V_lo_W(p)); o0_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_o0, Q6_V_hi_W(p)); }
+                if (w1 != 0u) { p = Q6_Wqf32_vmpy_VhfVhf(Q6_Vh_vsplat_R((int32_t)(uint32_t)w1), v0); o1_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_e0, Q6_V_lo_W(p)); o1_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_o0, Q6_V_hi_W(p)); }
+            }
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        hvx_attn_fp16_finalize_64(o0_e0, o0_o0, gate_base ? (gate_base +  0u) : NULL, (HVX_Vector *)(out_base +  0u));
+        hvx_attn_fp16_finalize_64(o1_e0, o1_o0, gate_base ? (gate_base + 64u) : NULL, (HVX_Vector *)(out_base + 64u));
+    } else if (hd == 64u && g_sz == 1u) {
+        const float *sc0 = scores;
+        HVX_Vector oe0 = v_zero, oo0 = v_zero;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 16u ? seq_len : 16u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(v_head_base + (size_t)slot0 * 64u, w0 * 128u);
+        }
+        for (uint32_t s = 0; s < seq_len; s++) {
+            if ((s & 15u) == 0u && s + 16u < seq_len) {
+                uint32_t pf_n = (seq_len - (s + 16u)) < 16u ? (seq_len - (s + 16u)) : 16u;
+                float m_pf = 0.0f;
+                for (uint32_t k = 0; k < pf_n; k++) m_pf += sc0[s + 16u + k];
+                if (m_pf >= 6.1035156e-5f) {
+                    uint32_t pf_slot = slot + 16u;
+                    if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                    if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                    l2fetch_1d(v_head_base + (size_t)pf_slot * 64u, pf_n * 128u);
+                }
+            }
+            uint16_t wh = pv_weight_to_f16_bits(sc0[s]);
+            if (wh != 0u) {
+                HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)wh);
+                HVX_Vector v0 = *(const HVX_Vector *)(v_head_base + (size_t)slot * 64u);
+                HVX_VectorPair p = Q6_Wqf32_vmpy_VhfVhf(vw, v0);
+                oe0 = Q6_Vqf32_vadd_Vqf32Vqf32(oe0, Q6_V_lo_W(p));
+                oo0 = Q6_Vqf32_vadd_Vqf32Vqf32(oo0, Q6_V_hi_W(p));
+            }
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        hvx_attn_fp16_finalize_64(oe0, oo0, gate_base, (HVX_Vector *)out_base);
+    } else if (hd == 128u && g_sz == 4u) {
+        const float *sc0 = scores;
+        const float *sc1 = sc0 + scores_stride;
+        const float *sc2 = sc1 + scores_stride;
+        const float *sc3 = sc2 + scores_stride;
+        HVX_Vector o0_e0 = v_zero, o0_o0 = v_zero, o0_e1 = v_zero, o0_o1 = v_zero;
+        HVX_Vector o1_e0 = v_zero, o1_o0 = v_zero, o1_e1 = v_zero, o1_o1 = v_zero;
+        HVX_Vector o2_e0 = v_zero, o2_o0 = v_zero, o2_e1 = v_zero, o2_o1 = v_zero;
+        HVX_Vector o3_e0 = v_zero, o3_o0 = v_zero, o3_e1 = v_zero, o3_o1 = v_zero;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 8u ? seq_len : 8u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(v_head_base + (size_t)slot0 * 128u, w0 * 256u);
+        }
+        for (uint32_t s = 0; s < seq_len; s++) {
+            if ((s & 7u) == 0u && s + 8u < seq_len) {
+                uint32_t pf_n = (seq_len - (s + 8u)) < 8u ? (seq_len - (s + 8u)) : 8u;
+                float m_pf = 0.0f;
+                for (uint32_t k = 0; k < pf_n; k++) {
+                    m_pf += sc0[s + 8u + k] + sc1[s + 8u + k] + sc2[s + 8u + k] + sc3[s + 8u + k];
+                }
+                if (m_pf >= 6.1035156e-5f) {
+                    uint32_t pf_slot = slot + 8u;
+                    if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                    if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                    l2fetch_1d(v_head_base + (size_t)pf_slot * 128u, pf_n * 256u);
+                }
+            }
+            uint16_t w0 = pv_weight_to_f16_bits(sc0[s]);
+            uint16_t w1 = pv_weight_to_f16_bits(sc1[s]);
+            uint16_t w2 = pv_weight_to_f16_bits(sc2[s]);
+            uint16_t w3 = pv_weight_to_f16_bits(sc3[s]);
+            if ((w0 | w1 | w2 | w3) != 0u) {
+                const HVX_Vector *vv = (const HVX_Vector *)(v_head_base + (size_t)slot * 128u);
+                HVX_Vector v0 = vv[0], v1 = vv[1];
+                HVX_VectorPair p;
+                if (w0 != 0u) {
+                    HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)w0);
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v0); o0_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_e0, Q6_V_lo_W(p)); o0_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_o0, Q6_V_hi_W(p));
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v1); o0_e1 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_e1, Q6_V_lo_W(p)); o0_o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_o1, Q6_V_hi_W(p));
+                }
+                if (w1 != 0u) {
+                    HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)w1);
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v0); o1_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_e0, Q6_V_lo_W(p)); o1_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_o0, Q6_V_hi_W(p));
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v1); o1_e1 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_e1, Q6_V_lo_W(p)); o1_o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_o1, Q6_V_hi_W(p));
+                }
+                if (w2 != 0u) {
+                    HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)w2);
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v0); o2_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_e0, Q6_V_lo_W(p)); o2_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_o0, Q6_V_hi_W(p));
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v1); o2_e1 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_e1, Q6_V_lo_W(p)); o2_o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o2_o1, Q6_V_hi_W(p));
+                }
+                if (w3 != 0u) {
+                    HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)w3);
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v0); o3_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_e0, Q6_V_lo_W(p)); o3_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_o0, Q6_V_hi_W(p));
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v1); o3_e1 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_e1, Q6_V_lo_W(p)); o3_o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o3_o1, Q6_V_hi_W(p));
+                }
+            }
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        hvx_attn_fp16_finalize_128(o0_e0, o0_o0, o0_e1, o0_o1, gate_base ? (gate_base +   0u) : NULL, (HVX_Vector *)(out_base +   0u));
+        hvx_attn_fp16_finalize_128(o1_e0, o1_o0, o1_e1, o1_o1, gate_base ? (gate_base + 128u) : NULL, (HVX_Vector *)(out_base + 128u));
+        hvx_attn_fp16_finalize_128(o2_e0, o2_o0, o2_e1, o2_o1, gate_base ? (gate_base + 256u) : NULL, (HVX_Vector *)(out_base + 256u));
+        hvx_attn_fp16_finalize_128(o3_e0, o3_o0, o3_e1, o3_o1, gate_base ? (gate_base + 384u) : NULL, (HVX_Vector *)(out_base + 384u));
+    } else if (hd == 128u && g_sz == 2u) {
+        const float *sc0 = scores;
+        const float *sc1 = sc0 + scores_stride;
+        HVX_Vector o0_e0 = v_zero, o0_o0 = v_zero, o0_e1 = v_zero, o0_o1 = v_zero;
+        HVX_Vector o1_e0 = v_zero, o1_o0 = v_zero, o1_e1 = v_zero, o1_o1 = v_zero;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 8u ? seq_len : 8u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(v_head_base + (size_t)slot0 * 128u, w0 * 256u);
+        }
+        for (uint32_t s = 0; s < seq_len; s++) {
+            if ((s & 7u) == 0u && s + 8u < seq_len) {
+                uint32_t pf_n = (seq_len - (s + 8u)) < 8u ? (seq_len - (s + 8u)) : 8u;
+                float m_pf = 0.0f;
+                for (uint32_t k = 0; k < pf_n; k++) m_pf += sc0[s + 8u + k] + sc1[s + 8u + k];
+                if (m_pf >= 6.1035156e-5f) {
+                    uint32_t pf_slot = slot + 8u;
+                    if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                    if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                    l2fetch_1d(v_head_base + (size_t)pf_slot * 128u, pf_n * 256u);
+                }
+            }
+            uint16_t w0 = pv_weight_to_f16_bits(sc0[s]);
+            uint16_t w1 = pv_weight_to_f16_bits(sc1[s]);
+            if ((w0 | w1) != 0u) {
+                const HVX_Vector *vv = (const HVX_Vector *)(v_head_base + (size_t)slot * 128u);
+                HVX_Vector v0 = vv[0], v1 = vv[1];
+                HVX_VectorPair p;
+                if (w0 != 0u) {
+                    HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)w0);
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v0); o0_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_e0, Q6_V_lo_W(p)); o0_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_o0, Q6_V_hi_W(p));
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v1); o0_e1 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_e1, Q6_V_lo_W(p)); o0_o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o0_o1, Q6_V_hi_W(p));
+                }
+                if (w1 != 0u) {
+                    HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)w1);
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v0); o1_e0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_e0, Q6_V_lo_W(p)); o1_o0 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_o0, Q6_V_hi_W(p));
+                    p = Q6_Wqf32_vmpy_VhfVhf(vw, v1); o1_e1 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_e1, Q6_V_lo_W(p)); o1_o1 = Q6_Vqf32_vadd_Vqf32Vqf32(o1_o1, Q6_V_hi_W(p));
+                }
+            }
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        hvx_attn_fp16_finalize_128(o0_e0, o0_o0, o0_e1, o0_o1, gate_base ? (gate_base +   0u) : NULL, (HVX_Vector *)(out_base +   0u));
+        hvx_attn_fp16_finalize_128(o1_e0, o1_o0, o1_e1, o1_o1, gate_base ? (gate_base + 128u) : NULL, (HVX_Vector *)(out_base + 128u));
+    } else if (hd == 128u && g_sz == 1u) {
+        const float *sc0 = scores;
+        HVX_Vector oe0 = v_zero, oo0 = v_zero, oe1 = v_zero, oo1 = v_zero;
+        uint32_t slot = slot0;
+        if (seq_len > 0u) {
+            uint32_t w0 = seq_len < 8u ? seq_len : 8u;
+            if (is_sliding && slot0 + w0 > kv_cap) w0 = kv_cap - slot0;
+            l2fetch_1d(v_head_base + (size_t)slot0 * 128u, w0 * 256u);
+        }
+        for (uint32_t s = 0; s < seq_len; s++) {
+            if ((s & 7u) == 0u && s + 8u < seq_len) {
+                uint32_t pf_n = (seq_len - (s + 8u)) < 8u ? (seq_len - (s + 8u)) : 8u;
+                float m_pf = 0.0f;
+                for (uint32_t k = 0; k < pf_n; k++) m_pf += sc0[s + 8u + k];
+                if (m_pf >= 6.1035156e-5f) {
+                    uint32_t pf_slot = slot + 8u;
+                    if (is_sliding && pf_slot >= kv_cap) pf_slot -= kv_cap;
+                    if (is_sliding && pf_slot + pf_n > kv_cap) pf_n = kv_cap - pf_slot;
+                    l2fetch_1d(v_head_base + (size_t)pf_slot * 128u, pf_n * 256u);
+                }
+            }
+            uint16_t wh = pv_weight_to_f16_bits(sc0[s]);
+            if (wh != 0u) {
+                HVX_Vector vw = Q6_Vh_vsplat_R((int32_t)(uint32_t)wh);
+                const HVX_Vector *vv = (const HVX_Vector *)(v_head_base + (size_t)slot * 128u);
+                HVX_VectorPair p;
+                p = Q6_Wqf32_vmpy_VhfVhf(vw, vv[0]); oe0 = Q6_Vqf32_vadd_Vqf32Vqf32(oe0, Q6_V_lo_W(p)); oo0 = Q6_Vqf32_vadd_Vqf32Vqf32(oo0, Q6_V_hi_W(p));
+                p = Q6_Wqf32_vmpy_VhfVhf(vw, vv[1]); oe1 = Q6_Vqf32_vadd_Vqf32Vqf32(oe1, Q6_V_lo_W(p)); oo1 = Q6_Vqf32_vadd_Vqf32Vqf32(oo1, Q6_V_hi_W(p));
+            }
+            if (++slot == kv_cap && is_sliding) slot = 0u;
+        }
+        hvx_attn_fp16_finalize_128(oe0, oo0, oe1, oo1, gate_base, (HVX_Vector *)out_base);
+    } else if (hd == 256u && g_sz == 1u) {
         const float *sc0 = scores;
         HVX_Vector oe0 = v_zero, oo0 = v_zero, oe1 = v_zero, oo1 = v_zero;
         HVX_Vector oe2 = v_zero, oo2 = v_zero, oe3 = v_zero, oo3 = v_zero;
@@ -4906,7 +5601,9 @@ static void run_attn_slice(uint32_t tid) {
         if (scores_stride == 0u) scores_stride = 32u;
 
         uint32_t g_sz = 1u;
-        if ((G & 3u) == 0u && (n_heads >> 2) >= nt && (4u * scores_stride <= 16384u)) {
+        if (G == 5u && hd == 64u && (n_heads / 5u) >= nt && (5u * scores_stride <= 16384u)) {
+            g_sz = 5u;
+        } else if ((G & 3u) == 0u && (n_heads >> 2) >= nt && (4u * scores_stride <= 16384u)) {
             g_sz = 4u;
         } else if ((G & 1u) == 0u && (n_heads >> 1) >= nt && (2u * scores_stride <= 16384u)) {
             g_sz = 2u;
@@ -4942,6 +5639,16 @@ static void run_attn_slice(uint32_t tid) {
                 aj->start_pos,
                 seq_len
             );
+            if (aj->head_gate_buf != NULL) {
+                uint32_t hd_v = hd >> 5;
+                for (uint32_t g = 0u; g < g_sz; g++) {
+                    HVX_Vector vg = hvx_splat_f32(dsp_sigmoid(aj->head_gate_buf[head0 + g]));
+                    HVX_Vector *ov = (HVX_Vector *)(aj->attn_out + (size_t)(head0 + g) * hd);
+                    for (uint32_t v = 0u; v < hd_v; v++) {
+                        ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(ov[v], vg));
+                    }
+                }
+            }
             if (++sub == sub_per_kv) { sub = 0u; kvh++; }
         }
         return;
@@ -4999,7 +5706,9 @@ static void run_attn_batch_slice(uint32_t tid) {
         if (max_scores_stride == 0u) max_scores_stride = 32u;
 
         uint32_t g_sz = 1u;
-        if ((G & 3u) == 0u && (batch * (n_heads >> 2)) >= nt && (4u * max_scores_stride <= 16384u)) {
+        if (G == 5u && hd == 64u && (batch * (n_heads / 5u)) >= nt && (5u * max_scores_stride <= 16384u)) {
+            g_sz = 5u;
+        } else if ((G & 3u) == 0u && (batch * (n_heads >> 2)) >= nt && (4u * max_scores_stride <= 16384u)) {
             g_sz = 4u;
         } else if ((G & 1u) == 0u && (batch * (n_heads >> 1)) >= nt && (2u * max_scores_stride <= 16384u)) {
             g_sz = 2u;
@@ -5039,6 +5748,17 @@ static void run_attn_batch_slice(uint32_t tid) {
                 start_pos,
                 seq_len
             );
+            if (aj->head_gate_buf != NULL) {
+                uint32_t hd_v = hd >> 5;
+                const float *hg_t = aj->head_gate_buf + (size_t)bt * aj->head_gate_stride;
+                for (uint32_t g = 0u; g < g_sz; g++) {
+                    HVX_Vector vg = hvx_splat_f32(dsp_sigmoid(hg_t[head0 + g]));
+                    HVX_Vector *ov = (HVX_Vector *)(aj->attn_out + (size_t)bt * q_dim + (size_t)(head0 + g) * hd);
+                    for (uint32_t v = 0u; v < hd_v; v++) {
+                        ov[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(ov[v], vg));
+                    }
+                }
+            }
             g_in_tok += nt;
             while (g_in_tok >= groups_per_tok) {
                 g_in_tok -= groups_per_tok;
@@ -5083,6 +5803,78 @@ static void run_attn_batch_slice(uint32_t tid) {
             seq_len
         );
         if (++head == n_heads) { head = 0u; bt++; }
+    }
+}
+
+// 4-HVX causal gated ShortConv (LFM3 k=7, LFM2.5 k=3; supports k in 2..=8, B in 1..=32).
+// Single codepath for B=1 decode and B>=2 verify/prefill -> 0-bit identical!
+// Input bcx_in[t] = [B[hs], C[hs], x[hs]]; conv_w_t[j * hs + d] (j=0 oldest .. j=k-1 current);
+// conv_hist[j * hs + d] holds last (k-1) rows of u = B * x, oldest first, updated in place.
+// When snap_conv_base != NULL and batch >= 2, captures post-token state for t = 0..batch-2.
+__attribute__((noinline))
+static void run_shortconv_slice(uint32_t tid) {
+    const shortconv_job_t *sj = &g_ctx.shortconv_job;
+    uint32_t hs = sj->hs;
+    uint32_t k = sj->kernel;
+    if (k < 2u || k > 8u) return;
+    uint32_t hist_len = k - 1u;
+    uint32_t batch = sj->batch;
+    uint32_t n_vec = hs >> 5;
+    uint32_t nt = g_ctx.n_threads;
+    uint32_t chunk = (n_vec + nt - 1u) / nt;
+    uint32_t v0 = tid * chunk;
+    uint32_t v1 = v0 + chunk;
+    if (v0 >= n_vec) return;
+    if (v1 > n_vec) v1 = n_vec;
+
+    const float *bcx_in = sj->bcx_in;
+    const float *conv_w_t = sj->conv_w_t;
+    float *conv_hist = sj->conv_hist;
+    float *y_out = sj->y_out;
+    float *snap_base = sj->snap_conv_base;
+    uint32_t snap_stride = sj->snap_stride_f32;
+    size_t bcx_stride = (size_t)hs * 3u;
+
+    for (uint32_t v = v0; v < v1; v++) {
+        uint32_t d = v << 5;
+        HVX_Vector h_reg[7];
+        HVX_Vector w_reg[8];
+        for (uint32_t j = 0u; j < hist_len; j++) {
+            h_reg[j] = hvx_load_unaligned(conv_hist + (size_t)j * hs + d);
+        }
+        for (uint32_t j = 0u; j < k; j++) {
+            w_reg[j] = hvx_load_unaligned(conv_w_t + (size_t)j * hs + d);
+        }
+
+        for (uint32_t t = 0u; t < batch; t++) {
+            const float *tok = bcx_in + (size_t)t * bcx_stride + d;
+            HVX_Vector vB = hvx_load_unaligned(tok);
+            HVX_Vector vC = hvx_load_unaligned(tok + hs);
+            HVX_Vector vX = hvx_load_unaligned(tok + ((size_t)hs << 1));
+            HVX_Vector vU = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vB, vX));
+            HVX_Vector acc = Q6_Vqf32_vmpy_VsfVsf(h_reg[0], w_reg[0]);
+            for (uint32_t j = 1u; j < hist_len; j++) {
+                acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(h_reg[j], w_reg[j]));
+            }
+            acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(vU, w_reg[hist_len]));
+            HVX_Vector vAcc = Q6_Vsf_equals_Vqf32(acc);
+            HVX_Vector vY = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(vC, vAcc));
+            hvx_store_unaligned(y_out + (size_t)t * hs + d, vY);
+            for (uint32_t j = 0u; j + 1u < hist_len; j++) {
+                h_reg[j] = h_reg[j + 1u];
+            }
+            h_reg[hist_len - 1u] = vU;
+            if (snap_base != NULL && (t + 1u) < batch) {
+                float *sn = snap_base + (size_t)t * snap_stride + d;
+                for (uint32_t j = 0u; j < hist_len; j++) {
+                    hvx_store_unaligned(sn + (size_t)j * hs, h_reg[j]);
+                }
+            }
+        }
+
+        for (uint32_t j = 0u; j < hist_len; j++) {
+            hvx_store_unaligned(conv_hist + (size_t)j * hs + d, h_reg[j]);
+        }
     }
 }
 
@@ -6753,7 +7545,9 @@ static void run_q2_g32_gemv_subblock_vtcm(
 
     uint32_t r = 0u;
     for (; r + 1u < n_rows; r += 2u) {
+#ifdef __hexagon__
         __asm__ volatile("" : "+r"(xq0), "+r"(xq1), "+r"(xq2), "+r"(xq3), "+r"(x_sc_hf_v), "+r"(x_sum_x3_v));
+#endif
         HVX_Vector a0 = hvx_q2g32_dot_row_fast_acc(
             (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride),
             sc_sub + (size_t)(r + 0u) * n_groups,
@@ -7162,7 +7956,9 @@ static void run_q4_gemv_vtcm_rem2(
 
     uint32_t r = 0u;
     for (; r + 1u < n_rows; r += 2u) {
+#ifdef __hexagon__
         __asm__ volatile("" : "+r"(x_lo_v), "+r"(x_hi_v), "+r"(x_sc_hf_v), "+r"(x_sum_v));
+#endif
         const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
         const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
         const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
@@ -7227,7 +8023,9 @@ static void run_q4_gemv_vtcm_rem4(
 
     uint32_t r = 0u;
     for (; r + 1u < n_rows; r += 2u) {
+#ifdef __hexagon__
         __asm__ volatile("" : "+r"(x_lo_v), "+r"(x_hi_v), "+r"(x_sc_hf_v), "+r"(x_sum_v));
+#endif
         const HVX_Vector *q0 = (const HVX_Vector *)(qs_sub + (size_t)(r + 0u) * q_stride);
         const HVX_Vector *q1 = (const HVX_Vector *)(qs_sub + (size_t)(r + 1u) * q_stride);
         const uint16_t *s0 = sc_sub + (size_t)(r + 0u) * n_groups;
@@ -7277,7 +8075,9 @@ static void run_q4_gemv_vtcm_1536(
     uint32_t r = 0u;
     for (; r + 1u < n_rows; r += 2u) {
         // Keep row 0 and row 1 live ranges separate so peak HVX reg pressure stays < 16 (ZERO stack spills!).
+#ifdef __hexagon__
         __asm__ volatile("" : "+r"(x_lo_v), "+r"(x_hi_v), "+r"(x_sum_v), "+r"(x_sc_hf_v));
+#endif
         const HVX_Vector *qv0 = (const HVX_Vector *)(qs_sub + (size_t)r * 768u);
         const HVX_Vector *qv1 = qv0 + 6;
         const uint16_t *s0 = sc_sub + (size_t)r * 48u;
@@ -7303,7 +8103,9 @@ static void run_q4_gemv_vtcm_1536(
             Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(Q6_V_hi_W(eo0)), Q6_Vsf_equals_Vqf32(Q6_V_hi_W(sc0)))
         );
 
+#ifdef __hexagon__
         __asm__ volatile("" : "+v"(acc0), "+r"(qv1), "+r"(s1));
+#endif
 
         HVX_Vector d10 = hvx_q4_dot8_raw(qv1[0], x_lo_v[0], x_hi_v[0], v_0f);
         HVX_Vector d11 = hvx_q4_dot8_raw(qv1[1], x_lo_v[1], x_hi_v[1], v_0f);
@@ -9768,6 +10570,7 @@ static void run_q2g64_experts_slice(uint32_t tid) {
 
 #include "q2_experts_hvx.inc"
 #include "q3_experts_hvx.inc"
+#include "q34_experts_hvx.inc"
 
 // Canonical cache-invariant & batch-invariant MoE reduction + HC stream injection.
 // Used identically by Method 9, Method 15, and Method 16!
@@ -10743,7 +11546,11 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_Q8_GEMV_UDMA:           run_q8_gemv_udma_slice(tid); break;
         case JOB_KIND_Q8_CLUSTER256:          run_q8_cluster256_slice(tid); break;
         case JOB_KIND_Q8_CLUSTER256_UDMA:     run_q8_cluster256_udma_slice(tid); break;
+        case JOB_KIND_Q34_EXPERTS:            run_q34_experts_b1_slice(tid); break;
+        case JOB_KIND_Q34_EXPERTS_BATCH:      run_q34_experts_batch_slice(tid); break;
+        case JOB_KIND_Q34_MOE_ROWS_B:         run_q34_moe_rows_batch_slice(tid); break;
         case JOB_KIND_HVX_SETTLE:             run_hvx_settle_slice(tid); break;
+        case JOB_KIND_SHORTCONV:              run_shortconv_slice(tid); break;
         case JOB_KIND_Q3G32_EXPERTS:          run_q3g32_experts_slice(tid); break;
         case JOB_KIND_MIXED_AEGON_EXPERTS:    run_mixed_aegon_experts_slice(tid); break;
         case JOB_KIND_Q3G32_EXPERTS_BATCH:    run_q3g32_experts_batch_slice(tid); break;
@@ -10757,9 +11564,12 @@ static inline void run_worker_job(uint32_t tid) {
 // thread's recent stores. On S24 Ultra a worker read `g_q4_h_streams` before the caller's copy had
 // landed; `barrier` made it rarer, `syncht` stopped it. (For wrong first jobs after a pause see hvx_enter().)
 static inline void thread_handoff_sync(void) {
+#ifdef __hexagon__
     __asm__ volatile("syncht" ::: "memory");
+#endif
 }
 
+#ifdef __hexagon__
 static void *persistent_hvx_worker(void *arg) {
     uint32_t tid = (uint32_t)(uintptr_t)arg;
     int locked = 0;
@@ -10800,6 +11610,13 @@ static inline void dispatch_current_job(void) {
     }
     thread_handoff_sync();
 }
+#else
+static inline void dispatch_current_job(void) {
+    for (uint32_t tid = 0u; tid < g_ctx.n_threads; tid++) {
+        run_worker_job(tid);
+    }
+}
+#endif
 
 // Lock HVX for an op. Returns 1 if the caller must unlock.
 //
@@ -10810,17 +11627,26 @@ static inline void dispatch_current_job(void) {
 #define HVX_IDLE_TICKS 1920u // 100 us at 19.2 MHz
 static uint64_t g_hvx_last_op_end; // utimer at the end of the last op, 0 before the first one
 __attribute__((noinline)) static int hvx_enter(void) {
+#ifdef __hexagon__
     int locked = (qurt_hvx_lock && qurt_hvx_lock(1) == 0) ? 1 : 0;
     if (g_hvx_last_op_end == 0u || read_utimer() - g_hvx_last_op_end > HVX_IDLE_TICKS) {
         g_ctx.job_kind = JOB_KIND_HVX_SETTLE;
         dispatch_current_job();
     }
     return locked;
+#else
+    return 0;
+#endif
 }
 
 static void hvx_leave(int locked) {
+#ifdef __hexagon__
     g_hvx_last_op_end = read_utimer();
     if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
+#else
+    (void)locked;
+    (void)g_hvx_last_op_end;
+#endif
 }
 
 // S24 Ultra (2026-12-17): UDMA loses on [512x2048] (0.64-0.87x, setup latency dominates) and wins
@@ -12004,13 +12830,23 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     uint32_t pmask = vote_turbo_power();
 
+#ifdef __hexagon__
     void *vtcm = HAP_request_VTCM ? HAP_request_VTCM(req_vtcm, 0) : NULL;
     if (!vtcm && HAP_request_VTCM) {
         req_vtcm = 4u * 1024u * 1024u;
         vtcm = HAP_request_VTCM(req_vtcm, 0);
     }
+#else
+    void *vtcm = NULL;
+    if (posix_memalign(&vtcm, 128u, req_vtcm) != 0) vtcm = NULL;
+    if (vtcm) __builtin_memset(vtcm, 0, req_vtcm);
+#endif
     if (!vtcm || req_vtcm < VTCM_TOTAL_USED_BYTES) {
+#ifdef __hexagon__
         if (vtcm && HAP_release_VTCM) HAP_release_VTCM(vtcm);
+#else
+        free(vtcm);
+#endif
         out[0] = 1;
         return 0;
     }
@@ -12064,6 +12900,7 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         g_ctx.f16_lut[h] = f16_bits_to_f32((uint16_t)h);
     }
 
+#ifdef __hexagon__
     g_ctx.n_threads = (pthread_create && pthread_join) ? req_thr : 1u;
     g_ctx.job_epoch = 0;
     g_ctx.stop_flag = 0;
@@ -12075,6 +12912,12 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             break;
         }
     }
+#else
+    g_ctx.n_threads = req_thr;
+    g_ctx.job_epoch = 0;
+    g_ctx.stop_flag = 0;
+    g_ctx.done_count = 0;
+#endif
 
     g_ctx.initialized = 1;
     uint64_t udma_res = has_udma_param ? udma_apply_init_flags(udma_flags) : 0ULL;
@@ -12382,6 +13225,7 @@ static void run_gemma4_slab_b1_body(
         g_ctx.attn_job.start_pos = start_pos;
         g_ctx.attn_job.seq_len = seq_len;
         g_ctx.attn_job.kv_is_fp16 = 1u;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
         uint64_t ts2 = read_utimer(); acc_attn += ts2 - ts1;
 
@@ -12568,29 +13412,94 @@ static int op_run_layer_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 }
 
 // ============================================================================
-// Method 7: Run a contiguous slab of Qwen3.5 layers (3:1 Gated DeltaNet + Full GQA)
-// inside ONE FastRPC call! Uses 4-HVX GEMV, 4-HVX DeltaNet, 4-HVX GQA, 4T SwiGLU.
+// Target-side auxiliary hidden-state tap (for DSpark / EAGLE-3 speculative drafting).
+// Configured via Method 16 (op_code == 2, flags == 6). Zero overhead when num_taps == 0.
+// Layout in tap_buf: [B, num_taps, hs] row-major FP32 (row_stride_f32 == num_taps * hs).
 // ============================================================================
+#define AEGON_AUX_TAP_MAX_LAYERS 8u
+typedef struct {
+    uint32_t tap_buf_dsp_va;                       // 0 => disabled
+    uint32_t row_stride_f32;                       // num_taps * hs
+    uint32_t hs;                                   // hidden_size
+    uint32_t num_taps;                             // 0..=AEGON_AUX_TAP_MAX_LAYERS
+    uint32_t tap_layers[AEGON_AUX_TAP_MAX_LAYERS]; // ordered layer indices
+} aegon_aux_tap_cfg_t;
+_Static_assert(sizeof(aegon_aux_tap_cfg_t) == 48u, "aegon_aux_tap_cfg_t ABI size mismatch");
+
+static aegon_aux_tap_cfg_t g_aux_tap;
+static uint32_t g_q4_cur_layer_idx = 0u;
+
+static inline uint32_t dsp_mod_u32(uint32_t x, uint32_t cap) {
+    if ((cap & (cap - 1u)) == 0u) return x & (cap - 1u);
+    while (x >= cap) x -= cap;
+    return x;
+}
+
+static inline void aegon_aux_tap_record_b1(uint32_t layer_idx, const float *h, uint32_t hs) {
+    if (__builtin_expect(g_aux_tap.num_taps == 0u, 1)) return;
+    uint32_t n = g_aux_tap.num_taps;
+    for (uint32_t k = 0u; k < n; k++) {
+        if (g_aux_tap.tap_layers[k] == layer_idx) {
+            float *dst = (float *)(uintptr_t)g_aux_tap.tap_buf_dsp_va + (size_t)k * hs;
+            __builtin_memcpy(dst, h, (size_t)hs * sizeof(float));
+            udma_dcache_clean_range(dst, (size_t)hs * sizeof(float));
+            return;
+        }
+    }
+}
+
+static inline void aegon_aux_tap_record_batch(
+    uint32_t layer_idx, const float *h_b, uint32_t batch, uint32_t hs, uint32_t h_stride_f32
+) {
+    if (__builtin_expect(g_aux_tap.num_taps == 0u, 1)) return;
+    uint32_t n = g_aux_tap.num_taps;
+    for (uint32_t k = 0u; k < n; k++) {
+        if (g_aux_tap.tap_layers[k] == layer_idx) {
+            float *base = (float *)(uintptr_t)g_aux_tap.tap_buf_dsp_va;
+            uint32_t rstride = g_aux_tap.row_stride_f32;
+            for (uint32_t t = 0u; t < batch; t++) {
+                float *dst = base + (size_t)t * rstride + (size_t)k * hs;
+                __builtin_memcpy(dst, h_b + (size_t)t * h_stride_f32, (size_t)hs * sizeof(float));
+                udma_dcache_clean_range(dst, (size_t)hs * sizeof(float));
+            }
+            return;
+        }
+    }
+}
+
+// ============================================================================
+// Method 7: Run a contiguous slab of Qwen3.5 / LFM3 / LFM2.5 dense layers
+// inside ONE FastRPC call! Supports DeltaNet, Full GQA, Sliding GQA, ShortConv.
+// ============================================================================
+#define QWEN35_LAYER_DELTANET     0u
+#define QWEN35_LAYER_FULL_ATTN    1u
+#define QWEN35_LAYER_SLIDING_ATTN 2u
+#define QWEN35_LAYER_SHORTCONV    3u
+
 typedef struct {
     uint32_t layer_idx;
-    uint32_t is_full_attn;
+    uint32_t is_full_attn;       // QWEN35_LAYER_* (0=DeltaNet, 1=FullAttn, 2=SlidingAttn, 3=ShortConv)
     uint32_t attn_norm_off;
     uint32_t post_attn_norm_off;
-    // DeltaNet offsets (when is_full_attn == 0)
+    // DeltaNet / ShortConv offsets (when is_full_attn == 0 or 3)
+    // ShortConv reuses: qkv_* = in_proj [3*hs, hs], ssm_out_* = out_proj [hs, hs],
+    //                   ssm_conv1d_off = transposed [k, hs] F32 conv weight,
+    //                   state_conv_off = [(k-1)*hs] F32 history, snap_conv_off = snapshot.
+    // SlidingAttn also uses snap_conv_off / snap_s_off for saved overwritten K / V ring slots.
     uint32_t qkv_qs_off, qkv_sc_off;
     uint32_t gate_dn_qs_off, gate_dn_sc_off;
     uint32_t ssm_out_qs_off, ssm_out_sc_off;
     uint32_t ssm_alpha_f32_off;  // [n_v_heads * hs] exact F32
     uint32_t ssm_beta_f32_off;   // [n_v_heads * hs] exact F32
-    uint32_t ssm_conv1d_off;     // [qkv_dim * 4] F32
+    uint32_t ssm_conv1d_off;     // DeltaNet: [qkv_dim * 4] F32; ShortConv: [k * hs] transposed F32
     uint32_t ssm_a_off;          // [n_v_heads] F32
     uint32_t ssm_dt_bias_off;    // [n_v_heads] F32
     uint32_t ssm_norm_off;       // [d_v] F32
-    uint32_t state_conv_off;     // in state_buf: [3 * qkv_dim] F32
+    uint32_t state_conv_off;     // in state_buf: DeltaNet [3 * qkv_dim], ShortConv [(k-1) * hs] F32
     uint32_t state_s_off;        // in state_buf: [n_v_heads * d_k * d_v] F32 (128B aligned)
-    uint32_t snap_conv_off;      // in snap_buf slot: [3 * qkv_dim] F32 (128B aligned)
-    uint32_t snap_s_off;         // in snap_buf slot: [n_v_heads * d_k * d_v] F32 (128B aligned)
-    // Full Attention offsets (when is_full_attn == 1)
+    uint32_t snap_conv_off;      // in snap_buf slot (128B aligned)
+    uint32_t snap_s_off;         // in snap_buf slot (128B aligned)
+    // Full / Sliding Attention offsets (when is_full_attn == 1 or 2)
     uint32_t q_qs_off, q_sc_off;
     uint32_t k_qs_off, k_sc_off;
     uint32_t v_qs_off, v_sc_off;
@@ -12620,8 +13529,18 @@ typedef struct {
     // had_log2_pack: 4 bits/group: [3:0]=in, [7:4]=out, [11:8]=gu, [15:12]=down
     uint32_t mat_dtypes;
     uint32_t had_log2_pack;
+    // LFM3 sandwich norms + per-head sigmoid attention gate (0 when unused):
+    uint32_t post_op_norm_off;   // [hs] F32 when QWEN35_SLAB_FLAG_SANDWICH_NORM
+    uint32_t post_ffn_norm_off;  // [hs] F32 when QWEN35_SLAB_FLAG_SANDWICH_NORM
+    uint32_t head_gate_f32_off;  // [n_heads * hs] F32 when QWEN35_SLAB_FLAG_HEAD_GATE
 } qwen35_layer_desc_t;
-_Static_assert(sizeof(qwen35_layer_desc_t) == 204, "qwen35_layer_desc_t ABI size mismatch with Rust Qwen35LayerDesc");
+_Static_assert(sizeof(qwen35_layer_desc_t) == 216, "qwen35_layer_desc_t ABI size mismatch with Rust Qwen35LayerDesc");
+
+#define QWEN35_SLAB_FLAG_QK_NORM       (1u << 0)
+#define QWEN35_SLAB_FLAG_GATED_ATTN    (1u << 1)
+#define QWEN35_SLAB_FLAG_SANDWICH_NORM (1u << 2)
+#define QWEN35_SLAB_FLAG_HEAD_GATE     (1u << 3)
+#define QWEN35_SLAB_FLAG_DUAL_ROPE     (1u << 4)
 
 typedef struct {
     uint32_t num_layers;
@@ -12640,10 +13559,16 @@ typedef struct {
     float    rms_norm_eps;
     uint32_t slab_dsp_va;
     uint32_t state_dsp_va;
-    uint32_t snap_dsp_va;        // 0 during normal prefill; non-zero for speculative verify (B=2..4)
+    uint32_t snap_dsp_va;        // 0 during normal prefill; non-zero for speculative verify (B=2..8)
     uint32_t snap_step_stride;   // byte stride between snapshot slots (128B aligned)
+    float    attention_scale;    // multiplier on q.k before softmax (0 -> fallback 1/sqrt(head_dim))
+    uint32_t flags;              // QWEN35_SLAB_FLAG_*
+    uint32_t conv_kernel;        // ShortConv kernel size (0 if none, 2..=8)
+    uint32_t sliding_window;     // SlidingAttn window / ring capacity (0 if none, e.g. 256)
     qwen35_layer_desc_t layers[MAX_SLAB_LAYERS];
 } qwen35_slab_desc_t;
+_Static_assert(sizeof(qwen35_slab_desc_t) == 88u + MAX_SLAB_LAYERS * 216u,
+               "qwen35_slab_desc_t ABI size mismatch with Rust Qwen35SlabDesc");
 
 static void hvx_f32_gemv_small(const float *mat, const float *x, uint32_t rows, uint32_t cols, float *out) {
     uint32_t n_vec = cols >> 5;
@@ -12667,20 +13592,61 @@ static void hvx_f32_gemv_small(const float *mat, const float *x, uint32_t rows, 
 // out[1]: state_buf (or 4B dummy if state_dsp_va != 0)
 // out[2]: uint64_t[8] { cycles, utimer_ticks, layers_run, status, t_dn, t_attn, t_mlp, t_misc }
 static inline int qwen35_slab_check_striped(const qwen35_slab_desc_t *sd) {
+    if (sd->num_layers > MAX_SLAB_LAYERS) return -2;
+    if (sd->hidden_size == 0u || sd->hidden_size > 4096u || (sd->hidden_size & 255u) != 0u) return -2;
+    if (sd->intermediate_size == 0u || sd->intermediate_size > 16384u || (sd->intermediate_size & 255u) != 0u) return -2;
+    if (sd->head_dim == 0u || (sd->head_dim & 63u) != 0u || sd->head_dim > 512u) return -2;
+    if (sd->rotary_dim > 128u || sd->rotary_dim > sd->head_dim || (sd->rotary_dim & 1u) != 0u) return -2;
+    if (sd->num_kv_heads == 0u || sd->num_heads < sd->num_kv_heads || (sd->num_heads % sd->num_kv_heads) != 0u) return -2;
+    uint32_t q_dim = sd->num_heads * sd->head_dim;
+    uint32_t kv_dim = sd->num_kv_heads * sd->head_dim;
+    if (q_dim == 0u || q_dim > 8192u || (q_dim & 255u) != 0u) return -2;
+    if (kv_dim == 0u || kv_dim > 4096u) return -2;
     for (uint32_t li = 0u; li < sd->num_layers; li++) {
+        uint32_t lk = sd->layers[li].is_full_attn;
+        if (lk > QWEN35_LAYER_SHORTCONV) return -2;
         if ((sd->layers[li].mat_dtypes & MAT_STRIPE_MASK_ALL) != 0u && !striped_vtcm_ready()) {
             return -2;
         }
+        if (lk == QWEN35_LAYER_DELTANET && (sd->ssm_num_v_heads == 0u || sd->ssm_num_k_heads == 0u)) {
+            return -2;
+        }
+        if (lk == QWEN35_LAYER_SLIDING_ATTN && sd->sliding_window == 0u) {
+            return -2;
+        }
+        if (lk == QWEN35_LAYER_SHORTCONV && (sd->conv_kernel < 2u || sd->conv_kernel > 8u)) {
+            return -2;
+        }
     }
+    if ((sd->flags & QWEN35_SLAB_FLAG_HEAD_GATE) != 0u && sd->num_heads > 64u) return -2;
     return 0;
+}
+
+static inline uint32_t qwen35_layer_in_qmask(const qwen35_layer_desc_t *L) {
+    uint32_t md = L->mat_dtypes;
+    uint32_t lk = L->is_full_attn;
+    uint32_t qm = qmask_for_mat(mat_dtype_at(md, 0u), mat_is_striped(md, 0u));
+    if (lk == QWEN35_LAYER_DELTANET) {
+        qm |= qmask_for_mat(mat_dtype_at(md, 1u), mat_is_striped(md, 1u));
+    } else if (lk == QWEN35_LAYER_FULL_ATTN || lk == QWEN35_LAYER_SLIDING_ATTN) {
+        qm |= qmask_for_mat(mat_dtype_at(md, 1u), mat_is_striped(md, 1u))
+            | qmask_for_mat(mat_dtype_at(md, 2u), mat_is_striped(md, 2u));
+    }
+    return qm;
+}
+
+static inline uint32_t qwen35_layer_needs_norm(const qwen35_layer_desc_t *L, uint32_t head_gate) {
+    uint32_t lk = L->is_full_attn;
+    if (lk == QWEN35_LAYER_DELTANET) return 1u;
+    if ((lk == QWEN35_LAYER_FULL_ATTN || lk == QWEN35_LAYER_SLIDING_ATTN) && head_gate != 0u) return 1u;
+    return 0u;
 }
 
 static void run_qwen35_slab_b1_body(
     const uint8_t *slab,
     const qwen35_slab_desc_t *sd,
     uint32_t pos,
-    const float *cos_t,
-    const float *sin_t,
+    const float *aux,
     uint8_t *state_buf,
     uint64_t sub_ticks[3]
 ) {
@@ -12696,22 +13662,31 @@ static void run_qwen35_slab_b1_body(
     uint32_t n_vh = sd->ssm_num_v_heads;
     uint32_t d_k = sd->ssm_state_size;
     uint32_t inner = sd->ssm_inner_size;
-    uint32_t d_v = inner / n_vh;
+    uint32_t d_v = n_vh ? (inner / n_vh) : 0u;
     uint32_t qk_dim = n_kh * d_k;
     uint32_t qkv_dim = 2u * qk_dim + inner;
+    uint32_t qk_norm = (sd->flags & QWEN35_SLAB_FLAG_QK_NORM) != 0u;
+    uint32_t gated_attn = (sd->flags & QWEN35_SLAB_FLAG_GATED_ATTN) != 0u;
+    uint32_t sandwich = (sd->flags & QWEN35_SLAB_FLAG_SANDWICH_NORM) != 0u;
+    uint32_t head_gate = (sd->flags & QWEN35_SLAB_FLAG_HEAD_GATE) != 0u;
+    uint32_t dual_rope = (sd->flags & QWEN35_SLAB_FLAG_DUAL_ROPE) != 0u;
+    const float *cos_t = aux + 0;
+    const float *sin_t = aux + 64;
+    const float *cos_s = dual_rope ? (aux + 128) : cos_t;
+    const float *sin_s = dual_rope ? (aux + 192) : sin_t;
     float eps = sd->rms_norm_eps;
-    float attn_scale = 1.0f / dsp_sqrtf((float)hd);
+    float attn_scale = (sd->attention_scale > 0.0f) ? sd->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
     // L1D+L2-cached activation scratchpad (676 KB <= 768 KB g_l2_scratch!)
     uint8_t *vbase = g_l2_scratch;
     float *h             = (float *)(vbase +   0u * 1024u); // 16 KB
     float *norm_buf      = (float *)(vbase +  16u * 1024u); // 16 KB
-    float *qkv_buf       = (float *)(vbase +  32u * 1024u); // 64 KB (shared with q_gate_buf)
+    float *qkv_buf       = (float *)(vbase +  32u * 1024u); // 64 KB (shared with q_gate_buf & shortconv bcx)
     float *conv_out      = (float *)(vbase +  96u * 1024u); // 64 KB (shared with q_buf)
     float *z_buf         = (float *)(vbase + 160u * 1024u); // 32 KB (shared with gate_attn_buf)
     float *k_buf         = (float *)(vbase + 192u * 1024u); // 16 KB
     float *v_buf         = (float *)(vbase + 208u * 1024u); // 16 KB
-    float *attn_out      = (float *)(vbase + 224u * 1024u); // 32 KB (shared with ssm_y)
+    float *attn_out      = (float *)(vbase + 224u * 1024u); // 32 KB (shared with ssm_y & shortconv y)
     float *o_buf         = (float *)(vbase + 256u * 1024u); // 16 KB
     float *mlp_gate      = (float *)(vbase + 272u * 1024u); // 64 KB
     float *mlp_up        = (float *)(vbase + 336u * 1024u); // 64 KB
@@ -12724,23 +13699,21 @@ static void run_qwen35_slab_b1_body(
 
     if (sd->num_layers > 0u) {
         const qwen35_layer_desc_t *L0 = &sd->layers[0];
-        uint32_t md0 = L0->mat_dtypes;
-        uint32_t qm0 = qmask_for_mat(mat_dtype_at(md0, 0u), mat_is_striped(md0, 0u))
-                     | qmask_for_mat(mat_dtype_at(md0, 1u), mat_is_striped(md0, 1u));
-        if (L0->is_full_attn) qm0 |= qmask_for_mat(mat_dtype_at(md0, 2u), mat_is_striped(md0, 2u));
         dispatch_norm_res_quant_ex(
             h, NULL, NULL, (const float *)(slab + L0->attn_norm_off),
-            !L0->is_full_attn ? norm_buf : NULL, eps, 1.0f, hs, qm0, had_at(L0->had_log2_pack, 0u)
+            qwen35_layer_needs_norm(L0, head_gate) ? norm_buf : NULL,
+            eps, 1.0f, hs, qwen35_layer_in_qmask(L0), had_at(L0->had_log2_pack, 0u)
         );
     }
 
     for (uint32_t li = 0; li < sd->num_layers; li++) {
         const qwen35_layer_desc_t *L = &sd->layers[li];
+        uint32_t lk = L->is_full_attn;
         uint32_t md = L->mat_dtypes;
         uint32_t hp = L->had_log2_pack;
         uint64_t ts0 = read_utimer();
 
-        if (!L->is_full_attn) {
+        if (lk == QWEN35_LAYER_DELTANET) {
             // === Gated DeltaNet Layer ===
             dispatch_mat_gemv_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), qkv_dim, hs, qkv_buf);
             dispatch_mat_gemv_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), inner, hs, z_buf);
@@ -12786,34 +13759,93 @@ static void run_qwen35_slab_b1_body(
                 dispatch_mat_gemv_ex(out_dt, out_st, slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off), hs, inner, o_buf);
             }
             acc_dn += read_utimer() - ts0;
+        } else if (lk == QWEN35_LAYER_SHORTCONV) {
+            // === Causal Gated ShortConv Layer (k=3 or k=7) ===
+            dispatch_mat_gemv_ex(
+                mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+                slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off),
+                3u * hs, hs, qkv_buf
+            );
+            g_ctx.job_kind = JOB_KIND_SHORTCONV;
+            g_ctx.shortconv_job.bcx_in = qkv_buf;
+            g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
+            g_ctx.shortconv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+            g_ctx.shortconv_job.y_out = attn_out;
+            g_ctx.shortconv_job.hs = hs;
+            g_ctx.shortconv_job.kernel = sd->conv_kernel;
+            g_ctx.shortconv_job.batch = 1u;
+            g_ctx.shortconv_job.snap_conv_base = NULL;
+            g_ctx.shortconv_job.snap_stride_f32 = 0u;
+            dispatch_current_job();
+            {
+                uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+                dispatch_quant_act_ex(attn_out, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+                dispatch_mat_gemv_ex(
+                    out_dt, out_st,
+                    slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                    hs, hs, o_buf
+                );
+            }
+            acc_dn += read_utimer() - ts0;
         } else {
-            // === Full GQA Attention Layer (Zero-Shuffle Native FP16 Head-Major KV + Sigmoid Gate) ===
+            // === Full or Sliding GQA Attention Layer (Zero-Shuffle Native FP16 Head-Major KV) ===
+            uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
+            uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
+            uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
+            const float *layer_cos = (is_sliding && dual_rope) ? cos_s : cos_t;
+            const float *layer_sin = (is_sliding && dual_rope) ? sin_s : sin_t;
+            uint32_t kv_slot = is_sliding ? dsp_mod_u32(pos, layer_kv_cap) : pos;
+            uint32_t start_pos = (is_sliding && (pos + 1u) > layer_kv_cap) ? (pos + 1u - layer_kv_cap) : 0u;
+            uint32_t seq_len = (pos + 1u) - start_pos;
+
             float *q_gate_buf = qkv_buf;
             float *q_buf = conv_out;
             float *gate_attn_buf = z_buf;
+            const float *q_nw = qk_norm ? (const float *)(slab + L->q_norm_off) : NULL;
+            const float *k_nw = qk_norm ? (const float *)(slab + L->k_norm_off) : NULL;
 
-            dispatch_mat_gemv_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_dim * 2u, hs, q_gate_buf);
+            dispatch_mat_gemv_ex(
+                mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+                slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off),
+                gated_attn ? (q_dim * 2u) : q_dim, hs, gated_attn ? q_gate_buf : q_buf
+            );
             dispatch_mat_gemv_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, k_buf);
             dispatch_mat_gemv_ex(mat_dtype_at(md, 2u), mat_is_striped(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, v_buf);
-
-            const float *q_nw = (const float *)(slab + L->q_norm_off);
-            for (uint32_t head = 0; head < n_heads; head++) {
-                const float *q_src = q_gate_buf + head * (hd * 2u);
-                const float *g_src = q_src + hd;
-                __builtin_memcpy(gate_attn_buf + head * hd, g_src, hd * sizeof(float));
-                float *qd = q_buf + head * hd;
-                dsp_rmsnorm(q_src, q_nw, hd, eps, qd);
-                hvx_rope_head(qd, rotary_dim, cos_t, sin_t);
+            if (head_gate) {
+                dispatch_f32_gemv(
+                    (const float *)(slab + L->head_gate_f32_off), NULL,
+                    norm_buf, alpha_buf, NULL, n_heads, hs
+                );
             }
-            const float *k_nw = (const float *)(slab + L->k_norm_off);
+
+            if (gated_attn) {
+                for (uint32_t head = 0; head < n_heads; head++) {
+                    const float *q_src = q_gate_buf + head * (hd * 2u);
+                    const float *g_src = q_src + hd;
+                    __builtin_memcpy(gate_attn_buf + head * hd, g_src, hd * sizeof(float));
+                    float *qd = q_buf + head * hd;
+                    if (q_nw) {
+                        dsp_rmsnorm(q_src, q_nw, hd, eps, qd);
+                    } else {
+                        __builtin_memcpy(qd, q_src, hd * sizeof(float));
+                    }
+                    hvx_rope_head(qd, layer_rot, layer_cos, layer_sin);
+                }
+            } else {
+                for (uint32_t head = 0; head < n_heads; head++) {
+                    float *qd = q_buf + head * hd;
+                    if (q_nw) dsp_rmsnorm(qd, q_nw, hd, eps, qd);
+                    hvx_rope_head(qd, layer_rot, layer_cos, layer_sin);
+                }
+            }
             uint16_t *kv_k_hf = (uint16_t *)(state_buf + L->kv_k_off);
             uint16_t *kv_v_hf = (uint16_t *)(state_buf + L->kv_v_off);
             for (uint32_t head = 0; head < n_kv; head++) {
                 float *kh = k_buf + head * hd;
-                dsp_rmsnorm(kh, k_nw, hd, eps, kh);
-                hvx_rope_head(kh, rotary_dim, cos_t, sin_t);
-                hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * sd->kv_capacity + pos) * hd, hd);
-                hvx_store_f32_as_vhf(v_buf + head * hd, kv_v_hf + ((size_t)head * sd->kv_capacity + pos) * hd, hd);
+                if (k_nw) dsp_rmsnorm(kh, k_nw, hd, eps, kh);
+                hvx_rope_head(kh, layer_rot, layer_cos, layer_sin);
+                hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * layer_kv_cap + kv_slot) * hd, hd);
+                hvx_store_f32_as_vhf(v_buf + head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + kv_slot) * hd, hd);
             }
             (void)head_tmp;
 
@@ -12821,7 +13853,9 @@ static void run_qwen35_slab_b1_body(
             g_ctx.attn_job.q_buf = q_buf;
             g_ctx.attn_job.kv_k_base = (const float *)kv_k_hf;
             g_ctx.attn_job.kv_v_base = (const float *)kv_v_hf;
-            g_ctx.attn_job.gate_buf = gate_attn_buf;
+            g_ctx.attn_job.gate_buf = gated_attn ? gate_attn_buf : NULL;
+            g_ctx.attn_job.head_gate_buf = head_gate ? alpha_buf : NULL;
+            g_ctx.attn_job.head_gate_stride = 64u;
             g_ctx.attn_job.attn_out = attn_out;
             g_ctx.attn_job.scores_base = scores;
             g_ctx.attn_job.attn_scale = attn_scale;
@@ -12829,12 +13863,13 @@ static void run_qwen35_slab_b1_body(
             g_ctx.attn_job.n_kv = n_kv;
             g_ctx.attn_job.hd = hd;
             g_ctx.attn_job.kv_stride = kv_dim;
-            g_ctx.attn_job.kv_capacity = sd->kv_capacity;
-            g_ctx.attn_job.is_sliding = 0;
-            g_ctx.attn_job.start_pos = 0;
-            g_ctx.attn_job.seq_len = pos + 1u;
+            g_ctx.attn_job.kv_capacity = layer_kv_cap;
+            g_ctx.attn_job.is_sliding = is_sliding;
+            g_ctx.attn_job.start_pos = start_pos;
+            g_ctx.attn_job.seq_len = seq_len;
             g_ctx.attn_job.kv_is_fp16 = 1u;
             dispatch_current_job();
+            g_ctx.attn_job.head_gate_buf = NULL;
 
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
@@ -12850,8 +13885,9 @@ static void run_qwen35_slab_b1_body(
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
         uint32_t down_dt = mat_dtype_at(md, 6u), down_st = mat_is_striped(md, 6u);
         uint32_t gu_qmask = qmask_for_mat(gate_dt, gate_st) | qmask_for_mat(up_dt, up_st);
+        const float *post_op_nw = sandwich ? (const float *)(slab + L->post_op_norm_off) : NULL;
         dispatch_norm_res_quant_ex(
-            h, o_buf, NULL, (const float *)(slab + L->post_attn_norm_off), NULL, eps, 1.0f, hs, gu_qmask, had_at(hp, 2u)
+            h, o_buf, post_op_nw, (const float *)(slab + L->post_attn_norm_off), NULL, eps, 1.0f, hs, gu_qmask, had_at(hp, 2u)
         );
         uint32_t down_had = had_at(hp, 3u);
         if (gate_dt == up_dt && gate_st == up_st && gate_st != 0u
@@ -12898,18 +13934,21 @@ static void run_qwen35_slab_b1_body(
             dispatch_glu_quant_ex_st(mlp_gate, mlp_up, inter, 1u, down_dt, down_had, down_st);
         }
         dispatch_mat_gemv_ex(down_dt, down_st, slab + L->ffn_down_qs_off, slab + L->ffn_down_hi_off, (const uint16_t *)(slab + L->ffn_down_sc_off), hs, inter, mlp_down);
-        if (li + 1u < sd->num_layers) {
-            const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
-            uint32_t mdn = Ln->mat_dtypes;
-            uint32_t next_qmask = qmask_for_mat(mat_dtype_at(mdn, 0u), mat_is_striped(mdn, 0u))
-                                | qmask_for_mat(mat_dtype_at(mdn, 1u), mat_is_striped(mdn, 1u));
-            if (Ln->is_full_attn) next_qmask |= qmask_for_mat(mat_dtype_at(mdn, 2u), mat_is_striped(mdn, 2u));
-            dispatch_norm_res_quant_ex(
-                h, mlp_down, NULL, (const float *)(slab + Ln->attn_norm_off),
-                !Ln->is_full_attn ? norm_buf : NULL, eps, 1.0f, hs, next_qmask, had_at(Ln->had_log2_pack, 0u)
-            );
-        } else {
-            hvx_vec_add_inplace(h, mlp_down, hs);
+        {
+            const float *post_ffn_nw = sandwich ? (const float *)(slab + L->post_ffn_norm_off) : NULL;
+            if (li + 1u < sd->num_layers) {
+                const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
+                dispatch_norm_res_quant_ex(
+                    h, mlp_down, post_ffn_nw, (const float *)(slab + Ln->attn_norm_off),
+                    qwen35_layer_needs_norm(Ln, head_gate) ? norm_buf : NULL,
+                    eps, 1.0f, hs, qwen35_layer_in_qmask(Ln), had_at(Ln->had_log2_pack, 0u)
+                );
+            } else if (post_ffn_nw != NULL) {
+                hvx_norm_res_scale_l1(h, mlp_down, post_ffn_nw, eps, 1.0f, hs, 0u);
+            } else {
+                hvx_vec_add_inplace(h, mlp_down, hs);
+            }
+            aegon_aux_tap_record_b1(L->layer_idx, h, hs);
         }
         acc_mlp += read_utimer() - ts1;
     }
@@ -12944,7 +13983,7 @@ static int op_run_qwen35_slab(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
-    run_qwen35_slab_b1_body(slab, sd, sd->pos, aux + 0, aux + 64, state_buf, sub_ticks);
+    run_qwen35_slab_b1_body(slab, sd, sd->pos, aux, state_buf, sub_ticks);
     uint64_t t1 = read_utimer();
     uint64_t c1 = read_upcycle();
     hvx_leave(locked);
@@ -13031,8 +14070,29 @@ typedef struct {
     uint32_t shexp_gate_hi_off;
     uint32_t shexp_up_hi_off;
     uint32_t shexp_down_hi_off;
+    // Generic MoE extensions (0 for Qwen4-35B -> bit-identical legacy behavior):
+    //   bit 0: standard 1-stream residual (hc_count==1, skip HC down/up mix)
+    //   bit 1: Zero-Shuffle Vhf FP16 head-major KV cache
+    //   bit 2: skip Q/K RMSNorm (qk_norm == false)
+    //   bit 3: ungated attention (attn_q rows = q_dim, no sigmoid gate)
+    //   bit 4: sigmoid + bias router with normalized weights * routed_scaling
+    //   bit 5: shared expert has no scalar sigmoid gate (sh_scale = 1.0)
+    uint32_t layer_flags;
+    float    attention_scale;    // 0 -> fallback 1/sqrt(head_dim)
+    uint32_t router_bias_f32_off;// offset of f32[num_experts] bias (0 if none)
+    float    routed_scaling;     // multiplier on normalized chosen weights (0 -> 1.0)
+    float    router_norm_eps;    // epsilon added to chosen weight sum before dividing
+    uint32_t layer_idx;          // global layer index (for aux-hidden tap; formerly _pad_moe)
 } qwen4_layer_desc_t;
-_Static_assert(sizeof(qwen4_layer_desc_t) == 288, "qwen4_layer_desc_t ABI size mismatch with Rust Qwen4LayerDesc");
+_Static_assert(sizeof(qwen4_layer_desc_t) == 312, "qwen4_layer_desc_t ABI size mismatch with Rust Qwen4LayerDesc");
+
+#define Q4_LAYER_FLAG_STD_RESIDUAL        (1u << 0)
+#define Q4_LAYER_FLAG_KV_FP16             (1u << 1)
+#define Q4_LAYER_FLAG_NO_QK_NORM          (1u << 2)
+#define Q4_LAYER_FLAG_UNGATED_ATTN        (1u << 3)
+#define Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS (1u << 4)
+#define Q4_LAYER_FLAG_NO_SHEXP_GATE       (1u << 5)
+#define Q4_LAYER_FLAG_SHORTCONV           (1u << 6)
 
 typedef struct {
     uint32_t top_idx[16];
@@ -13058,11 +14118,11 @@ typedef struct {
     uint8_t  exp_slot[16];   // canonical rank k in 0..total_top_k-1 for each item
     qwen4_layer_desc_t next_layer;
 } qwen4_moe_step_desc_t;
-_Static_assert(sizeof(qwen4_moe_step_desc_t) == 484, "qwen4_moe_step_desc_t ABI size mismatch with Rust Qwen4MoeStepDesc");
+_Static_assert(sizeof(qwen4_moe_step_desc_t) == 508, "qwen4_moe_step_desc_t ABI size mismatch with Rust Qwen4MoeStepDesc");
 
 // Every expert must land inside g_q4_exp_out[16][2048].
 static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
-    if (D->top_k > 16u || D->total_top_k > 16u || D->hs > 2048u || D->hc > 4u) return 0;
+    if (D->top_k > 16u || D->total_top_k > 16u || D->hs > 2048u || D->hc > 4u || D->inter > 2048u) return 0;
     for (uint32_t k = 0; k < D->top_k; k++) if (D->exp_slot[k] >= 16u) return 0;
     if ((D->gate_is_q4k == 4u || D->gate_is_q4k == 5u) && D->top_k > 0u) {
         if (D->hs == 0u || (D->hs & 511u) != 0u) return 0;
@@ -13083,10 +14143,20 @@ static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
 //   3   = homogeneous .aegon Q2_G64 (legacy)
 //   4   = homogeneous .aegon Q3_G32
 //   5   = mixed .aegon (per-item 2-bit dtype packed in `up_is_q4k`: 0=Q2_G64, 1=Q2_G32, 2=Q3_G32)
-static inline void q4_dispatch_single_token_experts(const qwen4_moe_step_desc_t *D) {
+//   6/7 = EXP_FMT_Q4_STRIPE / EXP_FMT_Q3_STRIPE (MiniCPM5 / LFM2.5)
+static inline int q4_dispatch_single_token_experts(const qwen4_moe_step_desc_t *D) {
     uint32_t top_k = D->top_k;
     uint32_t hs = D->hs;
-    if (D->gate_is_q4k == 2u) {
+    if (D->gate_is_q4k == EXP_FMT_Q4_STRIPE || D->gate_is_q4k == EXP_FMT_Q3_STRIPE) {
+        if (!striped_vtcm_ready()) return -2;
+        if (D->gate_is_q4k == EXP_FMT_Q3_STRIPE) {
+            dispatch_q3_stripe_quant_xb(g_q4_mixed_in, 1u, hs, 0u);
+        } else {
+            dispatch_q4_stripe_quant_xb(g_q4_mixed_in, 1u, hs);
+        }
+        __atomic_store_n(&g_ctx.q2g_batch_job.next_group, 0u, __ATOMIC_RELAXED);
+        g_ctx.job_kind = JOB_KIND_Q34_EXPERTS;
+    } else if (D->gate_is_q4k == 2u) {
         quantize_act_q2g32_had(
             g_q4_mixed_in, hs, D->exps_had_log2,
             g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3],
@@ -13162,6 +14232,89 @@ static inline void q4_dispatch_single_token_experts(const qwen4_moe_step_desc_t 
         g_ctx.q2k_job.exp_slot[k] = D->exp_slot[k];
     }
     dispatch_current_job();
+    return 0;
+}
+
+// Deterministic MoE router shared verbatim by B=1 and B=2..32 trunks:
+//   - is_sigmoid_bias == 0: Qwen4-35B softmax -> top-k -> renormalize (bit-identical legacy)
+//   - is_sigmoid_bias == 1: exact f32 sigmoid -> top-k by (s + bias) with lower-index tie-break
+//                           -> w_k = (s_{idx[k]} / (sum + norm_eps)) * routed_scaling
+static void q4_route_select(
+    float *logits,
+    const float *bias,
+    uint32_t n_exp,
+    uint32_t top_k,
+    uint32_t is_sigmoid_bias,
+    float routed_scaling,
+    float norm_eps,
+    qwen4_route_out_t *ro
+) {
+    if (!is_sigmoid_bias) {
+        float max_r = -1e30f;
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            if (logits[e] > max_r) max_r = logits[e];
+        }
+        float sum_r = 0.0f;
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            logits[e] = dsp_expf_fast(logits[e] - max_r);
+            sum_r += logits[e];
+        }
+        float inv_r = 1.0f / sum_r;
+        for (uint32_t e = 0u; e < n_exp; e++) logits[e] *= inv_r;
+
+        for (uint32_t k = 0u; k < top_k; k++) {
+            ro->top_idx[k] = 0u;
+            ro->top_w[k] = -1e30f;
+        }
+        for (uint32_t e = 0u; e < n_exp; e++) {
+            float p = logits[e];
+            if (p > ro->top_w[top_k - 1u]) {
+                uint32_t ins = top_k - 1u;
+                while (ins > 0u && p > ro->top_w[ins - 1u]) {
+                    ro->top_idx[ins] = ro->top_idx[ins - 1u];
+                    ro->top_w[ins] = ro->top_w[ins - 1u];
+                    ins--;
+                }
+                ro->top_idx[ins] = e;
+                ro->top_w[ins] = p;
+            }
+        }
+        float top_sum = 0.0f;
+        for (uint32_t k = 0u; k < top_k; k++) top_sum += ro->top_w[k];
+        float inv_top = top_sum > 0.0f ? (1.0f / top_sum) : 1.0f;
+        for (uint32_t k = 0u; k < top_k; k++) ro->top_w[k] *= inv_top;
+        return;
+    }
+
+    float choice[16];
+    for (uint32_t k = 0u; k < top_k; k++) {
+        ro->top_idx[k] = 0u;
+        ro->top_w[k] = 0.0f;
+        choice[k] = -1e38f;
+    }
+    for (uint32_t e = 0u; e < n_exp; e++) {
+        float s = 1.0f / (1.0f + dsp_expf(-logits[e]));
+        float c = bias ? (s + bias[e]) : s;
+        if (c > choice[top_k - 1u]) {
+            uint32_t ins = top_k - 1u;
+            while (ins > 0u && c > choice[ins - 1u]) {
+                ro->top_idx[ins] = ro->top_idx[ins - 1u];
+                ro->top_w[ins]   = ro->top_w[ins - 1u];
+                choice[ins]      = choice[ins - 1u];
+                ins--;
+            }
+            ro->top_idx[ins] = e;
+            ro->top_w[ins]   = s;
+            choice[ins]      = c;
+        }
+    }
+    float top_sum = 0.0f;
+    for (uint32_t k = 0u; k < top_k; k++) top_sum += ro->top_w[k];
+    float denom = top_sum + norm_eps;
+    float scale = (routed_scaling != 0.0f) ? routed_scaling : 1.0f;
+    for (uint32_t k = 0u; k < top_k; k++) {
+        ro->top_w[k] = (denom > 0.0f) ? ((ro->top_w[k] / denom) * scale) : 0.0f;
+    }
 }
 
 // Time per step of the single-token trunk, in utimer ticks (19.2 MHz). Read and reset by the host
@@ -13253,12 +14406,21 @@ static void run_qwen4_trunk_inplace(
     uint32_t n_vh = L->ssm_num_v_heads;
     uint32_t d_k = L->ssm_state_size;
     uint32_t inner = L->ssm_inner_size;
-    uint32_t d_v = inner / n_vh;
+    uint32_t d_v = n_vh ? (inner / n_vh) : 0u;
     uint32_t qk_dim = n_kh * d_k;
     uint32_t qkv_dim = 2u * qk_dim + inner;
     uint32_t pos = L->pos;
+    uint32_t lflags = L->layer_flags;
+    uint32_t std_res = (lflags & Q4_LAYER_FLAG_STD_RESIDUAL) != 0u;
+    uint32_t kv_fp16 = (lflags & Q4_LAYER_FLAG_KV_FP16) != 0u;
+    uint32_t qk_norm = (lflags & Q4_LAYER_FLAG_NO_QK_NORM) == 0u;
+    uint32_t gated_attn = (lflags & Q4_LAYER_FLAG_UNGATED_ATTN) == 0u;
+    uint32_t sig_bias_router = (lflags & Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS) != 0u;
+    uint32_t no_shexp_gate = (lflags & Q4_LAYER_FLAG_NO_SHEXP_GATE) != 0u;
+    uint32_t is_shortconv = (lflags & Q4_LAYER_FLAG_SHORTCONV) != 0u;
+    g_q4_cur_layer_idx = L->layer_idx;
     float eps = L->rms_norm_eps;
-    float attn_scale = 1.0f / dsp_sqrtf((float)hd);
+    float attn_scale = (L->attention_scale > 0.0f) ? L->attention_scale : (1.0f / dsp_sqrtf((float)hd));
     const float *cos_t = aux + 0;
     const float *sin_t = aux + 64;
 
@@ -13282,32 +14444,69 @@ static void run_qwen4_trunk_inplace(
     g_q4_step_last = read_utimer();
     g_q4_step_ticks[Q4T_LAYERS]++; // A count, not a time.
 
-    // 1. Attention Hyper-Connection mix
-    dsp_hc_mix(
-        g_q4_h_streams, slab,
-        L->hc_attn_norm_off,
-        L->hc_attn_down_qs_off, L->hc_attn_down_sc_off,
-        L->hc_attn_up_qs_off, L->hc_attn_up_sc_off,
-        hs, hc, lr, eps,
-        hc_norm_buf, down_buf, hc_up_buf,
-        g_q4_mixed_in, attn_inj
-    );
+    // 1. Attention Hyper-Connection mix (or standard 1-stream RMSNorm)
+    if (std_res) {
+        dsp_rmsnorm(g_q4_h_streams, (const float *)(slab + L->hc_attn_norm_off), hs, eps, g_q4_mixed_in);
+        attn_inj[0] = 1.0f;
+        q4_step_done(Q4T_HC_MIX);
+    } else {
+        dsp_hc_mix(
+            g_q4_h_streams, slab,
+            L->hc_attn_norm_off,
+            L->hc_attn_down_qs_off, L->hc_attn_down_sc_off,
+            L->hc_attn_up_qs_off, L->hc_attn_up_sc_off,
+            hs, hc, lr, eps,
+            hc_norm_buf, down_buf, hc_up_buf,
+            g_q4_mixed_in, attn_inj
+        );
+    }
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 0u, g_q4_mixed_in, hs);
     }
     uint32_t md = L->mat_dtypes;
     uint32_t hp = L->had_log2_pack;
     {
-        uint32_t in_qmask = qmask_for_dtype(mat_dtype_at(md, 0u));
+        uint32_t in_qmask = qmask_for_mat(mat_dtype_at(md, 0u), mat_is_striped(md, 0u));
         if (L->is_full_attn) {
-            in_qmask |= qmask_for_dtype(mat_dtype_at(md, 1u));
-            in_qmask |= qmask_for_dtype(mat_dtype_at(md, 2u));
+            in_qmask |= qmask_for_mat(mat_dtype_at(md, 1u), mat_is_striped(md, 1u));
+            in_qmask |= qmask_for_mat(mat_dtype_at(md, 2u), mat_is_striped(md, 2u));
         }
         dispatch_quant_act_ex(g_q4_mixed_in, hs, in_qmask, had_at(hp, 0u));
     }
 
-    // 2. DeltaNet or Full GQA
-    if (!L->is_full_attn) {
+    // 2. DeltaNet, ShortConv, or Full GQA
+    if (is_shortconv) {
+        dispatch_mat_gemv_ex(
+            mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+            slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
+            3u * hs, hs, qkv_gate_buf
+        );
+        q4_step_done(Q4T_QKV);
+
+        g_ctx.job_kind = JOB_KIND_SHORTCONV;
+        g_ctx.shortconv_job.bcx_in = qkv_gate_buf;
+        g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
+        g_ctx.shortconv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+        g_ctx.shortconv_job.y_out = attn_out;
+        g_ctx.shortconv_job.hs = hs;
+        g_ctx.shortconv_job.kernel = L->ssm_state_size;
+        g_ctx.shortconv_job.batch = 1u;
+        g_ctx.shortconv_job.snap_conv_base = NULL;
+        g_ctx.shortconv_job.snap_stride_f32 = 0u;
+        dispatch_current_job();
+        q4_step_done(Q4T_CONV);
+
+        {
+            uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+            dispatch_quant_act_ex(attn_out, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+            dispatch_mat_gemv_ex(
+                out_dt, out_st,
+                slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                hs, hs, sublayer_out
+            );
+        }
+        q4_step_done(Q4T_SSM_OUT);
+    } else if (!L->is_full_attn) {
         dispatch_mat_gemv(
             mat_dtype_at(md, 0u),
             slab + L->qkv_gate_qs_off, slab + L->qkv_gate_hi_off, (const uint16_t *)(slab + L->qkv_gate_sc_off),
@@ -13364,38 +14563,77 @@ static void run_qwen4_trunk_inplace(
         float *q_gate_buf = qkv_gate_buf;
         float *q_buf = conv_out;
         float *gate_attn_buf = conv_out + q_dim;
+        const float *q_nw = qk_norm ? (const float *)(slab + L->q_norm_off) : NULL;
+        const float *k_nw = qk_norm ? (const float *)(slab + L->k_norm_off) : NULL;
 
-        dispatch_mat_gemv(mat_dtype_at(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_dim * 2u, hs, q_gate_buf);
-        dispatch_mat_gemv(mat_dtype_at(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, k_buf);
-        dispatch_mat_gemv(mat_dtype_at(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, v_buf);
+        dispatch_mat_gemv_ex(
+            mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+            slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off),
+            gated_attn ? (q_dim * 2u) : q_dim, hs, gated_attn ? q_gate_buf : q_buf
+        );
+        dispatch_mat_gemv_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, k_buf);
+        dispatch_mat_gemv_ex(mat_dtype_at(md, 2u), mat_is_striped(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, v_buf);
         q4_step_done(Q4T_ATTN_QKV);
 
-        const float *q_nw = (const float *)(slab + L->q_norm_off);
-        for (uint32_t head = 0; head < n_heads; head++) {
-            const float *q_src = q_gate_buf + head * (hd * 2u);
-            const float *g_src = q_src + hd;
-            __builtin_memcpy(gate_attn_buf + head * hd, g_src, hd * sizeof(float));
-            float *qd = q_buf + head * hd;
-            dsp_rmsnorm(q_src, q_nw, hd, eps, qd);
-            hvx_rope_head(qd, rotary_dim, cos_t, sin_t);
+        if (gated_attn) {
+            for (uint32_t head = 0; head < n_heads; head++) {
+                const float *q_src = q_gate_buf + head * (hd * 2u);
+                const float *g_src = q_src + hd;
+                __builtin_memcpy(gate_attn_buf + head * hd, g_src, hd * sizeof(float));
+                float *qd = q_buf + head * hd;
+                if (q_nw) {
+                    dsp_rmsnorm(q_src, q_nw, hd, eps, qd);
+                } else {
+                    __builtin_memcpy(qd, q_src, hd * sizeof(float));
+                }
+                hvx_rope_head(qd, rotary_dim, cos_t, sin_t);
+            }
+        } else {
+            for (uint32_t head = 0; head < n_heads; head++) {
+                float *qd = q_buf + head * hd;
+                if (q_nw) dsp_rmsnorm(qd, q_nw, hd, eps, qd);
+                hvx_rope_head(qd, rotary_dim, cos_t, sin_t);
+            }
         }
-        const float *k_nw = (const float *)(slab + L->k_norm_off);
-        float *kv_k_base = (float *)(state_buf + L->kv_k_off);
-        float *kv_v_base = (float *)(state_buf + L->kv_v_off);
-        float *k_dst = kv_k_base + (size_t)pos * kv_dim;
-        for (uint32_t head = 0; head < n_kv; head++) {
-            float *kd = k_dst + head * hd;
-            dsp_rmsnorm(k_buf + head * hd, k_nw, hd, eps, kd);
-            hvx_rope_head(kd, rotary_dim, cos_t, sin_t);
+
+        const float *kv_k_arg = NULL;
+        const float *kv_v_arg = NULL;
+        if (kv_fp16) {
+            uint16_t *kv_k_hf = (uint16_t *)(state_buf + L->kv_k_off);
+            uint16_t *kv_v_hf = (uint16_t *)(state_buf + L->kv_v_off);
+            for (uint32_t head = 0; head < n_kv; head++) {
+                float *kh = k_buf + head * hd;
+                if (k_nw) dsp_rmsnorm(kh, k_nw, hd, eps, kh);
+                hvx_rope_head(kh, rotary_dim, cos_t, sin_t);
+                hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * L->kv_capacity + pos) * hd, hd);
+                hvx_store_f32_as_vhf(v_buf + head * hd, kv_v_hf + ((size_t)head * L->kv_capacity + pos) * hd, hd);
+            }
+            kv_k_arg = (const float *)kv_k_hf;
+            kv_v_arg = (const float *)kv_v_hf;
+        } else {
+            float *kv_k_base = (float *)(state_buf + L->kv_k_off);
+            float *kv_v_base = (float *)(state_buf + L->kv_v_off);
+            float *k_dst = kv_k_base + (size_t)pos * kv_dim;
+            for (uint32_t head = 0; head < n_kv; head++) {
+                float *kd = k_dst + head * hd;
+                if (k_nw) {
+                    dsp_rmsnorm(k_buf + head * hd, k_nw, hd, eps, kd);
+                } else {
+                    __builtin_memcpy(kd, k_buf + head * hd, hd * sizeof(float));
+                }
+                hvx_rope_head(kd, rotary_dim, cos_t, sin_t);
+            }
+            __builtin_memcpy(kv_v_base + (size_t)pos * kv_dim, v_buf, kv_dim * sizeof(float));
+            kv_k_arg = kv_k_base;
+            kv_v_arg = kv_v_base;
         }
-        __builtin_memcpy(kv_v_base + (size_t)pos * kv_dim, v_buf, kv_dim * sizeof(float));
         (void)head_tmp;
 
         g_ctx.job_kind = JOB_KIND_ATTN;
         g_ctx.attn_job.q_buf = q_buf;
-        g_ctx.attn_job.kv_k_base = kv_k_base;
-        g_ctx.attn_job.kv_v_base = kv_v_base;
-        g_ctx.attn_job.gate_buf = gate_attn_buf;
+        g_ctx.attn_job.kv_k_base = kv_k_arg;
+        g_ctx.attn_job.kv_v_base = kv_v_arg;
+        g_ctx.attn_job.gate_buf = gated_attn ? gate_attn_buf : NULL;
         g_ctx.attn_job.attn_out = attn_out;
         g_ctx.attn_job.scores_base = scores;
         g_ctx.attn_job.attn_scale = attn_scale;
@@ -13407,19 +14645,20 @@ static void run_qwen4_trunk_inplace(
         g_ctx.attn_job.is_sliding = 0;
         g_ctx.attn_job.start_pos = 0;
         g_ctx.attn_job.seq_len = pos + 1u;
-        g_ctx.attn_job.kv_is_fp16 = 0u;
+        g_ctx.attn_job.kv_is_fp16 = kv_fp16;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
         q4_step_done(Q4T_ATTN);
 
         {
-            uint32_t out_dt = mat_dtype_at(md, 3u);
-            dispatch_quant_act_ex(attn_out, q_dim, qmask_for_dtype(out_dt), had_at(hp, 1u));
-            dispatch_mat_gemv(out_dt, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, sublayer_out);
+            uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+            dispatch_quant_act_ex(attn_out, q_dim, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+            dispatch_mat_gemv_ex(out_dt, out_st, slab + L->o_qs_off, slab + L->o_hi_off, (const uint16_t *)(slab + L->o_sc_off), hs, q_dim, sublayer_out);
         }
         q4_step_done(Q4T_ATTN_OUT);
     }
 
-    // 3. Inject attention output into 4 Hyper-Connection streams (HVX vectorized!)
+    // 3. Inject attention output into Hyper-Connection / residual stream (HVX vectorized!)
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 1u, sublayer_out, hs);
     }
@@ -13440,21 +14679,26 @@ static void run_qwen4_trunk_inplace(
 
     q4_step_done(Q4T_INJECT);
 
-    // 4. FFN Hyper-Connection mix
-    dsp_hc_mix(
-        g_q4_h_streams, slab,
-        L->hc_ffn_norm_off,
-        L->hc_ffn_down_qs_off, L->hc_ffn_down_sc_off,
-        L->hc_ffn_up_qs_off, L->hc_ffn_up_sc_off,
-        hs, hc, lr, eps,
-        hc_norm_buf, down_buf, hc_up_buf,
-        g_q4_mixed_in, g_q4_ffn_inj
-    );
+    // 4. FFN Hyper-Connection mix (or standard 1-stream post-attn RMSNorm)
+    if (std_res) {
+        dsp_rmsnorm(g_q4_h_streams, (const float *)(slab + L->hc_ffn_norm_off), hs, eps, g_q4_mixed_in);
+        g_q4_ffn_inj[0] = 1.0f;
+    } else {
+        dsp_hc_mix(
+            g_q4_h_streams, slab,
+            L->hc_ffn_norm_off,
+            L->hc_ffn_down_qs_off, L->hc_ffn_down_sc_off,
+            L->hc_ffn_up_qs_off, L->hc_ffn_up_sc_off,
+            hs, hc, lr, eps,
+            hc_norm_buf, down_buf, hc_up_buf,
+            g_q4_mixed_in, g_q4_ffn_inj
+        );
+    }
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 3u, g_q4_mixed_in, hs);
     }
 
-    // 5. Router (4-thread HVX exact F32 GEMV -> fast softmax -> Top-K normalized)
+    // 5. Router (4-thread HVX exact F32 GEMV -> softmax or sigmoid+bias -> Top-K normalized)
     uint32_t n_exp = L->num_experts;
     uint32_t top_k = L->top_k;
     dispatch_f32_gemv(
@@ -13462,39 +14706,11 @@ static void run_qwen4_trunk_inplace(
         g_q4_mixed_in, router_logits, NULL, n_exp, hs
     );
     q4_step_done(Q4T_ROUTER);
-    float max_r = -1e30f;
-    for (uint32_t e = 0; e < n_exp; e++) {
-        if (router_logits[e] > max_r) max_r = router_logits[e];
-    }
-    float sum_r = 0.0f;
-    for (uint32_t e = 0; e < n_exp; e++) {
-        router_logits[e] = dsp_expf_fast(router_logits[e] - max_r);
-        sum_r += router_logits[e];
-    }
-    float inv_r = 1.0f / sum_r;
-    for (uint32_t e = 0; e < n_exp; e++) router_logits[e] *= inv_r;
-
-    for (uint32_t k = 0; k < top_k; k++) {
-        route_out->top_idx[k] = 0u;
-        route_out->top_w[k] = -1e30f;
-    }
-    for (uint32_t e = 0; e < n_exp; e++) {
-        float p = router_logits[e];
-        if (p > route_out->top_w[top_k - 1u]) {
-            uint32_t ins = top_k - 1u;
-            while (ins > 0u && p > route_out->top_w[ins - 1u]) {
-                route_out->top_idx[ins] = route_out->top_idx[ins - 1u];
-                route_out->top_w[ins] = route_out->top_w[ins - 1u];
-                ins--;
-            }
-            route_out->top_idx[ins] = e;
-            route_out->top_w[ins] = p;
-        }
-    }
-    float top_sum = 0.0f;
-    for (uint32_t k = 0; k < top_k; k++) top_sum += route_out->top_w[k];
-    float inv_top = top_sum > 0.0f ? (1.0f / top_sum) : 1.0f;
-    for (uint32_t k = 0; k < top_k; k++) route_out->top_w[k] *= inv_top;
+    const float *r_bias = (L->router_bias_f32_off != 0u) ? (const float *)(slab + L->router_bias_f32_off) : NULL;
+    q4_route_select(
+        router_logits, r_bias, n_exp, top_k,
+        sig_bias_router, L->routed_scaling, L->router_norm_eps, route_out
+    );
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         uint32_t rwords[32];
         for (uint32_t k = 0; k < top_k; k++) {
@@ -13507,65 +14723,70 @@ static void run_qwen4_trunk_inplace(
 
     q4_step_done(Q4T_TOPK);
 
-    // 6. Gated Shared Expert (kept hot in g_q4_shexp_out for Method 9!)
-    const float *sh_inp = (const float *)(slab + L->shexp_gate_inp_off);
-    float sh_dot;
-    {
-        uint32_t hs_v = hs >> 5;
-        const HVX_Vector *mv = (const HVX_Vector *)g_q4_mixed_in;
-        uint32_t sh_al = (((uintptr_t)sh_inp) & 127u) == 0u;
-        HVX_Vector acc = Q6_V_vzero();
-        if (sh_al) {
-            const HVX_Vector *sv = (const HVX_Vector *)sh_inp;
-            for (uint32_t v = 0; v < hs_v; v++) acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(mv[v], sv[v]));
-        } else {
-            for (uint32_t v = 0; v < hs_v; v++) acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(mv[v], hvx_load_unaligned(sh_inp + (v << 5))));
-        }
-        sh_dot = hvx_reduce_qf32_scalar(acc);
-    }
-    float sh_scale = dsp_sigmoid_fast(sh_dot);
-
-    {
-        uint32_t sg_dt = mat_dtype_at(md, 4u);
-        uint32_t su_dt = mat_dtype_at(md, 5u);
-        uint32_t sd_dt = mat_dtype_at(md, 6u);
-        uint32_t s_in_had = had_at(hp, 2u);
-        uint32_t s_dn_had = had_at(hp, 3u);
-        dispatch_quant_act_ex(g_q4_mixed_in, hs, qmask_for_dtype(sg_dt) | qmask_for_dtype(su_dt), s_in_had);
-        if (sg_dt == su_dt) {
-            if (sg_dt == MAT_DTYPE_Q2_G64 || sg_dt == MAT_DTYPE_Q2_G32) {
-                dispatch_q2_gemv_glu_quant(
-                    slab + L->shexp_gate_qs_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
-                    slab + L->shexp_up_qs_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),
-                    L->shexp_inter, hs, (sg_dt == MAT_DTYPE_Q2_G64) ? 1u : 0u, 1u, sd_dt, s_dn_had
-                );
-            } else if (sg_dt == MAT_DTYPE_Q3_G32) {
-                dispatch_q3_gemv_glu_quant_full(
-                    slab + L->shexp_gate_qs_off, slab + L->shexp_gate_hi_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
-                    slab + L->shexp_up_qs_off,   slab + L->shexp_up_hi_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),
-                    L->shexp_inter, hs, 1u, sd_dt, s_dn_had
-                );
+    // 6. Optional Shared Expert (gated, ungated, or absent when shexp_inter == 0)
+    if (L->shexp_inter == 0u) {
+        __builtin_memset(g_q4_shexp_out, 0, (size_t)hs * sizeof(float));
+    } else {
+        float sh_scale = 1.0f;
+        if (!no_shexp_gate) {
+            const float *sh_inp = (const float *)(slab + L->shexp_gate_inp_off);
+            uint32_t hs_v = hs >> 5;
+            const HVX_Vector *mv = (const HVX_Vector *)g_q4_mixed_in;
+            uint32_t sh_al = (((uintptr_t)sh_inp) & 127u) == 0u;
+            HVX_Vector acc = Q6_V_vzero();
+            if (sh_al) {
+                const HVX_Vector *sv = (const HVX_Vector *)sh_inp;
+                for (uint32_t v = 0; v < hs_v; v++) acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(mv[v], sv[v]));
             } else {
-                dispatch_q4_gemv_glu_quant_full(
-                    slab + L->shexp_gate_qs_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
-                    slab + L->shexp_up_qs_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),
-                    L->shexp_inter, hs, 1u, sd_dt, s_dn_had
-                );
+                for (uint32_t v = 0; v < hs_v; v++) acc = Q6_Vqf32_vadd_Vqf32Vqf32(acc, Q6_Vqf32_vmpy_VsfVsf(mv[v], hvx_load_unaligned(sh_inp + (v << 5))));
             }
-        } else {
-            dispatch_mat_gemv(sg_dt, slab + L->shexp_gate_qs_off, slab + L->shexp_gate_hi_off, (const uint16_t *)(slab + L->shexp_gate_sc_off), L->shexp_inter, hs, shexp_gate);
-            dispatch_mat_gemv(su_dt, slab + L->shexp_up_qs_off,   slab + L->shexp_up_hi_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),   L->shexp_inter, hs, shexp_up);
-            dispatch_glu_quant_ex(shexp_gate, shexp_up, L->shexp_inter, 1u, sd_dt, s_dn_had);
+            sh_scale = dsp_sigmoid_fast(hvx_reduce_qf32_scalar(acc));
         }
-        dispatch_mat_gemv(sd_dt, slab + L->shexp_down_qs_off, slab + L->shexp_down_hi_off, (const uint16_t *)(slab + L->shexp_down_sc_off), hs, L->shexp_inter, sublayer_out);
-    }
-    {
-        uint32_t hs_v = hs >> 5;
-        HVX_Vector vsc = hvx_splat_f32(sh_scale);
-        const HVX_Vector *sv = (const HVX_Vector *)sublayer_out;
-        HVX_Vector *dv = (HVX_Vector *)g_q4_shexp_out;
-        for (uint32_t v = 0; v < hs_v; v++) {
-            dv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sv[v], vsc));
+
+        {
+            uint32_t sg_dt = mat_dtype_at(md, 4u), sg_st = mat_is_striped(md, 4u);
+            uint32_t su_dt = mat_dtype_at(md, 5u), su_st = mat_is_striped(md, 5u);
+            uint32_t sd_dt = mat_dtype_at(md, 6u), sd_st = mat_is_striped(md, 6u);
+            uint32_t s_in_had = had_at(hp, 2u);
+            uint32_t s_dn_had = had_at(hp, 3u);
+            dispatch_quant_act_ex(g_q4_mixed_in, hs, qmask_for_mat(sg_dt, sg_st) | qmask_for_mat(su_dt, su_st), s_in_had);
+            if (sg_dt == su_dt && sg_st == 0u && su_st == 0u && sd_st == 0u) {
+                if (sg_dt == MAT_DTYPE_Q2_G64 || sg_dt == MAT_DTYPE_Q2_G32) {
+                    dispatch_q2_gemv_glu_quant(
+                        slab + L->shexp_gate_qs_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
+                        slab + L->shexp_up_qs_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),
+                        L->shexp_inter, hs, (sg_dt == MAT_DTYPE_Q2_G64) ? 1u : 0u, 1u, sd_dt, s_dn_had
+                    );
+                } else if (sg_dt == MAT_DTYPE_Q3_G32) {
+                    dispatch_q3_gemv_glu_quant_full(
+                        slab + L->shexp_gate_qs_off, slab + L->shexp_gate_hi_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
+                        slab + L->shexp_up_qs_off,   slab + L->shexp_up_hi_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),
+                        L->shexp_inter, hs, 1u, sd_dt, s_dn_had
+                    );
+                } else {
+                    dispatch_q4_gemv_glu_quant_full(
+                        slab + L->shexp_gate_qs_off, (const uint16_t *)(slab + L->shexp_gate_sc_off),
+                        slab + L->shexp_up_qs_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),
+                        L->shexp_inter, hs, 1u, sd_dt, s_dn_had
+                    );
+                }
+            } else {
+                dispatch_mat_gemv_ex(sg_dt, sg_st, slab + L->shexp_gate_qs_off, slab + L->shexp_gate_hi_off, (const uint16_t *)(slab + L->shexp_gate_sc_off), L->shexp_inter, hs, shexp_gate);
+                dispatch_mat_gemv_ex(su_dt, su_st, slab + L->shexp_up_qs_off,   slab + L->shexp_up_hi_off,   (const uint16_t *)(slab + L->shexp_up_sc_off),   L->shexp_inter, hs, shexp_up);
+                dispatch_glu_quant_ex_st(shexp_gate, shexp_up, L->shexp_inter, 1u, sd_dt, s_dn_had, sd_st);
+            }
+            dispatch_mat_gemv_ex(sd_dt, sd_st, slab + L->shexp_down_qs_off, slab + L->shexp_down_hi_off, (const uint16_t *)(slab + L->shexp_down_sc_off), hs, L->shexp_inter, sublayer_out);
+        }
+        if (no_shexp_gate) {
+            __builtin_memcpy(g_q4_shexp_out, sublayer_out, (size_t)hs * sizeof(float));
+        } else {
+            uint32_t hs_v = hs >> 5;
+            HVX_Vector vsc = hvx_splat_f32(sh_scale);
+            const HVX_Vector *sv = (const HVX_Vector *)sublayer_out;
+            HVX_Vector *dv = (HVX_Vector *)g_q4_shexp_out;
+            for (uint32_t v = 0; v < hs_v; v++) {
+                dv[v] = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vmpy_VsfVsf(sv[v], vsc));
+            }
         }
     }
     q4_step_done(Q4T_SHEXP);
@@ -13638,10 +14859,11 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
-    // 1. Quantize g_q4_mixed_in[2048] into HVX Q2/Q3/mixed (.aegon, with optional FWHT) OR Q2_K/Q4_K (GGUF) format & run experts!
+    // 1. Quantize g_q4_mixed_in into expert format & run top_k experts in one 4-HVX dispatch!
     uint32_t total_top_k = D->total_top_k ? D->total_top_k : D->top_k;
     if (D->top_k > 0u) {
-        q4_dispatch_single_token_experts(D);
+        int rc = q4_dispatch_single_token_experts(D);
+        if (rc != 0) { hvx_leave(locked); return rc; }
     }
 
     // 2. Canonical rank-order reduction (k = 0..total_top_k-1) + shared expert + HC inject!
@@ -13649,6 +14871,7 @@ static int op_run_qwen4_moe_and_next(remote_arg *pra, uint32_t n_in, uint32_t n_
         g_q4_shexp_out, g_q4_exp_out[0], g_q4_exp_w, total_top_k,
         g_q4_ffn_inj, g_q4_h_streams, hs, hc
     );
+    aegon_aux_tap_record_b1(g_q4_cur_layer_idx, g_q4_h_streams, hs);
     if (__builtin_expect(g_q4_dbg_enabled, 0)) {
         q4_dbg_record_f32(g_q4_dbg_layer, g_q4_dbg_tok, 6u, g_q4_h_streams, hc * hs);
         g_q4_dbg_layer++;
@@ -14382,35 +15605,61 @@ static int run_qwen35_slab_batch_body(
     uint32_t n_vh = sd->ssm_num_v_heads;
     uint32_t d_k = sd->ssm_state_size;
     uint32_t inner = sd->ssm_inner_size;
-    uint32_t d_v = inner / n_vh;
+    uint32_t d_v = n_vh ? (inner / n_vh) : 0u;
     uint32_t qk_dim = n_kh * d_k;
     uint32_t qkv_dim = 2u * qk_dim + inner;
+    uint32_t qk_norm = (sd->flags & QWEN35_SLAB_FLAG_QK_NORM) != 0u;
+    uint32_t gated_attn = (sd->flags & QWEN35_SLAB_FLAG_GATED_ATTN) != 0u;
+    uint32_t sandwich = (sd->flags & QWEN35_SLAB_FLAG_SANDWICH_NORM) != 0u;
+    uint32_t head_gate = (sd->flags & QWEN35_SLAB_FLAG_HEAD_GATE) != 0u;
+    uint32_t dual_rope = (sd->flags & QWEN35_SLAB_FLAG_DUAL_ROPE) != 0u;
     float eps = sd->rms_norm_eps;
-    float attn_scale = 1.0f / dsp_sqrtf((float)hd);
+    float attn_scale = (sd->attention_scale > 0.0f) ? sd->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
-    // Phase-overlaid scratchpad in 4 MB g_prefill_l2 (supports B=32 on Qwen3.5-4B!)
+    uint32_t has_dn = 0u, has_sc = 0u, has_attn = 0u;
+    for (uint32_t li = 0u; li < sd->num_layers; li++) {
+        uint32_t lk = sd->layers[li].is_full_attn;
+        if (lk == QWEN35_LAYER_DELTANET) has_dn = 1u;
+        else if (lk == QWEN35_LAYER_SHORTCONV) has_sc = 1u;
+        else has_attn = 1u;
+    }
+    uint32_t need_norm_b = (has_dn || (has_attn && head_gate)) ? 1u : 0u;
+
+    // Phase-overlaid scratchpad in 4 MB g_prefill_l2 (supports B=32 up to hs=4096, inter=12800!).
     size_t off = 0;
     #define ALLOC_B(n_f32) ({ float *_p = (float *)(g_prefill_l2 + off); off += (((size_t)(n_f32) * 4u) + 127u) & ~127u; _p; })
     float *h_b    = ALLOC_B(batch * hs);
-    float *norm_b = ALLOC_B(batch * hs);
+    float *norm_b = need_norm_b ? ALLOC_B(batch * hs) : NULL;
     size_t off_phase = off;
 
-    // Phase A: Attention / DeltaNet overlay
-    uint32_t qkv_max = qkv_dim > (q_dim * 2u) ? qkv_dim : (q_dim * 2u);
-    uint32_t z_max   = inner > q_dim ? inner : q_dim;
-    float *qkv_b   = ALLOC_B(batch * qkv_max);
-    float *z_b     = ALLOC_B(batch * z_max);
-    float *attn_b  = ALLOC_B(batch * z_max);
-    float *o_b     = ALLOC_B(batch * hs);
-    float *k_b     = ALLOC_B(batch * kv_dim);
-    float *v_b     = ALLOC_B(batch * kv_dim);
-    float *q_buf_b = ALLOC_B(batch * q_dim);
+    // Phase A: Attention / DeltaNet / ShortConv overlay (o_b is only written after attn_b is quantized into VTCM)
+    uint32_t qkv_max = has_dn ? qkv_dim : 0u;
+    if (has_sc && (3u * hs) > qkv_max) qkv_max = 3u * hs;
+    if (has_attn && gated_attn && (q_dim * 2u) > qkv_max) qkv_max = q_dim * 2u;
+    uint32_t z_max = has_dn ? inner : 0u;
+    if (has_attn && gated_attn && q_dim > z_max) z_max = q_dim;
+    uint32_t attn_max = hs;
+    if (has_dn && inner > attn_max) attn_max = inner;
+    if (has_attn && q_dim > attn_max) attn_max = q_dim;
+    float *qkv_b   = qkv_max  ? ALLOC_B(batch * qkv_max) : NULL;
+    float *z_b     = z_max    ? ALLOC_B(batch * z_max)   : NULL;
+    float *attn_b  = ALLOC_B(batch * attn_max);
+    float *k_b     = has_attn ? ALLOC_B(batch * kv_dim)  : NULL;
+    float *v_b     = has_attn ? ALLOC_B(batch * kv_dim)  : NULL;
+    float *q_buf_b = has_attn ? ALLOC_B(batch * q_dim)   : NULL;
     size_t max_off = off;
 
-    // Phase B: MLP overlay (reuses off_phase!)
+    off = off_phase;
+    float *o_b = ALLOC_B(batch * hs);
+    if (off > max_off) max_off = off;
+
+    // Phase B: MLP overlay (reuses off_phase; mlp_o_b is only written after mlp_gate_b/mlp_up_b are quantized)
     off = off_phase;
     float *mlp_gate_b = ALLOC_B(batch * inter);
     float *mlp_up_b   = ALLOC_B(batch * inter);
+    if (off > max_off) max_off = off;
+
+    off = off_phase;
     float *mlp_o_b    = ALLOC_B(batch * hs);
     if (off > max_off) max_off = off;
     #undef ALLOC_B
@@ -14425,24 +15674,21 @@ static int run_qwen35_slab_batch_body(
 
     if (sd->num_layers > 0u) {
         const qwen35_layer_desc_t *L0 = &sd->layers[0];
-        uint32_t md0 = L0->mat_dtypes;
-        uint32_t qm0 = qmask_for_mat(mat_dtype_at(md0, 0u), mat_is_striped(md0, 0u))
-                     | qmask_for_mat(mat_dtype_at(md0, 1u), mat_is_striped(md0, 1u));
-        if (L0->is_full_attn) qm0 |= qmask_for_mat(mat_dtype_at(md0, 2u), mat_is_striped(md0, 2u));
         dispatch_norm_fuse_b_ex(
             h_b, NULL, NULL, (const float *)(slab + L0->attn_norm_off),
-            !L0->is_full_attn ? norm_b : NULL,
-            eps, 1.0f, batch, hs, qm0, had_at(L0->had_log2_pack, 0u)
+            qwen35_layer_needs_norm(L0, head_gate) ? norm_b : NULL,
+            eps, 1.0f, batch, hs, qwen35_layer_in_qmask(L0), had_at(L0->had_log2_pack, 0u)
         );
     }
 
     for (uint32_t li = 0; li < sd->num_layers; li++) {
         const qwen35_layer_desc_t *L = &sd->layers[li];
+        uint32_t lk = L->is_full_attn;
         uint32_t md = L->mat_dtypes;
         uint32_t hp = L->had_log2_pack;
         uint64_t ts0 = read_utimer();
 
-        if (!L->is_full_attn) {
+        if (lk == QWEN35_LAYER_DELTANET) {
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off), qkv_dim, hs, batch, qkv_b);
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->gate_dn_qs_off, slab + L->gate_dn_hi_off, (const uint16_t *)(slab + L->gate_dn_sc_off), inner, hs, batch, z_b);
             // 4-thread row-outer x4 F32 GEMM for alpha + beta (32x less L2 weight traffic!)
@@ -14494,63 +15740,168 @@ static int run_qwen35_slab_batch_body(
                 dispatch_mat_gemm_b_ex(out_dt, out_st, slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off), hs, inner, batch, o_b);
             }
             acc_dn += read_utimer() - ts0;
+        } else if (lk == QWEN35_LAYER_SHORTCONV) {
+            dispatch_mat_gemm_b_ex(
+                mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+                slab + L->qkv_qs_off, slab + L->qkv_hi_off, (const uint16_t *)(slab + L->qkv_sc_off),
+                3u * hs, hs, batch, qkv_b
+            );
+            g_ctx.job_kind = JOB_KIND_SHORTCONV;
+            g_ctx.shortconv_job.bcx_in = qkv_b;
+            g_ctx.shortconv_job.conv_w_t = (const float *)(slab + L->ssm_conv1d_off);
+            g_ctx.shortconv_job.conv_hist = (float *)(state_buf + L->state_conv_off);
+            g_ctx.shortconv_job.y_out = attn_b;
+            g_ctx.shortconv_job.hs = hs;
+            g_ctx.shortconv_job.kernel = sd->conv_kernel;
+            g_ctx.shortconv_job.batch = batch;
+            g_ctx.shortconv_job.snap_conv_base = snap_buf ? (float *)(snap_buf + L->snap_conv_off) : NULL;
+            g_ctx.shortconv_job.snap_stride_f32 = snap_stride_f32;
+            dispatch_current_job();
+            {
+                uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
+                dispatch_quant_xb_ex(attn_b, batch, hs, qmask_for_mat(out_dt, out_st), had_at(hp, 1u));
+                dispatch_mat_gemm_b_ex(
+                    out_dt, out_st,
+                    slab + L->ssm_out_qs_off, slab + L->ssm_out_hi_off, (const uint16_t *)(slab + L->ssm_out_sc_off),
+                    hs, hs, batch, o_b
+                );
+            }
+            acc_dn += read_utimer() - ts0;
         } else {
-            dispatch_mat_gemm_b_ex(mat_dtype_at(md, 0u), mat_is_striped(md, 0u), slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off), q_dim * 2u, hs, batch, qkv_b);
+            uint32_t is_sliding = (lk == QWEN35_LAYER_SLIDING_ATTN) ? 1u : 0u;
+            uint32_t layer_kv_cap = is_sliding ? sd->sliding_window : sd->kv_capacity;
+            uint32_t layer_rot = (is_sliding && dual_rope) ? hd : rotary_dim;
+            const float *layer_aux = (is_sliding && dual_rope) ? (aux_all + (size_t)batch * 128u) : aux_all;
+
+            dispatch_mat_gemm_b_ex(
+                mat_dtype_at(md, 0u), mat_is_striped(md, 0u),
+                slab + L->q_qs_off, slab + L->q_hi_off, (const uint16_t *)(slab + L->q_sc_off),
+                gated_attn ? (q_dim * 2u) : q_dim, hs, batch, gated_attn ? qkv_b : q_buf_b
+            );
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 1u), mat_is_striped(md, 1u), slab + L->k_qs_off, slab + L->k_hi_off, (const uint16_t *)(slab + L->k_sc_off), kv_dim, hs, batch, k_b);
             dispatch_mat_gemm_b_ex(mat_dtype_at(md, 2u), mat_is_striped(md, 2u), slab + L->v_qs_off, slab + L->v_hi_off, (const uint16_t *)(slab + L->v_sc_off), kv_dim, hs, batch, v_b);
+            if (head_gate) {
+                dispatch_f32_gemm_ab_b(
+                    (const float *)(slab + L->head_gate_f32_off), NULL,
+                    norm_b, alpha_buf, NULL, n_heads, hs, batch, 64u
+                );
+            }
 
             float *kv_k_base = (float *)(state_buf + L->kv_k_off);
             float *kv_v_base = (float *)(state_buf + L->kv_v_off);
 
-            // 4-thread HVX Q/K norm + vectorized RoPE + direct KV write!
+            // Save ring slots (pos0 + 1..B-1) % sw before overwriting so verify rollback past sw is 0-bit lossless!
+            if (snap_buf != NULL && is_sliding && layer_kv_cap > 0u && batch >= 2u) {
+                const uint16_t *kv_k_hf = (const uint16_t *)kv_k_base;
+                const uint16_t *kv_v_hf = (const uint16_t *)kv_v_base;
+                size_t snap_step_bytes = (size_t)snap_stride_f32 * 4u;
+                for (uint32_t t = 1u; t < batch; t++) {
+                    uint32_t s = dsp_mod_u32(pos0 + t, layer_kv_cap);
+                    uint16_t *dst_k = (uint16_t *)(snap_buf + (size_t)(t - 1u) * snap_step_bytes + L->snap_conv_off);
+                    uint16_t *dst_v = (uint16_t *)(snap_buf + (size_t)(t - 1u) * snap_step_bytes + L->snap_s_off);
+                    for (uint32_t head = 0u; head < n_kv; head++) {
+                        __builtin_memcpy(dst_k + (size_t)head * hd, kv_k_hf + ((size_t)head * layer_kv_cap + s) * hd, (size_t)hd * 2u);
+                        __builtin_memcpy(dst_v + (size_t)head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + s) * hd, (size_t)hd * 2u);
+                    }
+                }
+            }
+
+            // When a sliding-window batch crosses pos0 + batch > sw, writing all B tokens into
+            // the sw-slot ring before attention would overwrite slots still needed by earlier
+            // tokens in the same batch! Defer the ring write and step (write slot -> ATTN) per
+            // token in order -> 0-bit identical to sequential B=1 with exact cap=sw ring layout!
+            uint32_t sw_wrap_hazard = (is_sliding && layer_kv_cap > 0u && (pos0 + batch) > layer_kv_cap) ? 1u : 0u;
+
+            // 4-thread HVX optional Q/K norm + vectorized RoPE + direct KV write!
             g_ctx.job_kind = JOB_KIND_QKV_NORM_ROPE_B;
             g_ctx.qkv_rope_job.mode = 1u;
-            g_ctx.qkv_rope_job.q_src = qkv_b;
+            g_ctx.qkv_rope_job.q_src = gated_attn ? qkv_b : q_buf_b;
             g_ctx.qkv_rope_job.q_dst = q_buf_b;
-            g_ctx.qkv_rope_job.gate_dst = z_b;
+            g_ctx.qkv_rope_job.gate_dst = gated_attn ? z_b : NULL;
             g_ctx.qkv_rope_job.k_src = k_b;
             g_ctx.qkv_rope_job.v_src = v_b;
-            g_ctx.qkv_rope_job.q_nw = (const float *)(slab + L->q_norm_off);
-            g_ctx.qkv_rope_job.k_nw = (const float *)(slab + L->k_norm_off);
-            g_ctx.qkv_rope_job.cos_base = aux_all;
+            g_ctx.qkv_rope_job.q_nw = qk_norm ? (const float *)(slab + L->q_norm_off) : NULL;
+            g_ctx.qkv_rope_job.k_nw = qk_norm ? (const float *)(slab + L->k_norm_off) : NULL;
+            g_ctx.qkv_rope_job.cos_base = layer_aux;
             g_ctx.qkv_rope_job.sin_base = NULL;
-            g_ctx.qkv_rope_job.kv_k_base = kv_k_base;
-            g_ctx.qkv_rope_job.kv_v_base = kv_v_base;
+            g_ctx.qkv_rope_job.kv_k_base = sw_wrap_hazard ? NULL : kv_k_base;
+            g_ctx.qkv_rope_job.kv_v_base = sw_wrap_hazard ? NULL : kv_v_base;
             g_ctx.qkv_rope_job.eps = eps;
             g_ctx.qkv_rope_job.batch = batch;
             g_ctx.qkv_rope_job.n_heads = n_heads;
             g_ctx.qkv_rope_job.n_kv = n_kv;
             g_ctx.qkv_rope_job.hd = hd;
-            g_ctx.qkv_rope_job.rotary_dim = rotary_dim;
+            g_ctx.qkv_rope_job.rotary_dim = layer_rot;
             g_ctx.qkv_rope_job.rope_stride = 128u;
             g_ctx.qkv_rope_job.kv_stride = kv_dim;
-            g_ctx.qkv_rope_job.kv_capacity = sd->kv_capacity;
-            g_ctx.qkv_rope_job.is_sliding = 0u;
+            g_ctx.qkv_rope_job.kv_capacity = layer_kv_cap;
+            g_ctx.qkv_rope_job.is_sliding = is_sliding;
             g_ctx.qkv_rope_job.pos0 = pos0;
             g_ctx.qkv_rope_job.kv_is_fp16 = 1u;
             dispatch_current_job();
             (void)head_tmp;
 
-            // ONE batched 4-HVX Zero-Shuffle FP16 GQA attention dispatch across all (batch * n_heads)!
-            g_ctx.job_kind = JOB_KIND_ATTN_B;
-            g_ctx.attn_job.q_buf = q_buf_b;
-            g_ctx.attn_job.kv_k_base = kv_k_base;
-            g_ctx.attn_job.kv_v_base = kv_v_base;
-            g_ctx.attn_job.gate_buf = z_b;
-            g_ctx.attn_job.attn_out = attn_b;
-            g_ctx.attn_job.scores_base = scores;
-            g_ctx.attn_job.attn_scale = attn_scale;
-            g_ctx.attn_job.n_heads = n_heads;
-            g_ctx.attn_job.n_kv = n_kv;
-            g_ctx.attn_job.hd = hd;
-            g_ctx.attn_job.kv_stride = kv_dim;
-            g_ctx.attn_job.kv_capacity = sd->kv_capacity;
-            g_ctx.attn_job.is_sliding = 0;
-            g_ctx.attn_job.batch = batch;
-            g_ctx.attn_job.pos0 = pos0;
-            g_ctx.attn_job.sliding_window = 0;
-            g_ctx.attn_job.kv_is_fp16 = 1u;
-            dispatch_current_job();
+            if (sw_wrap_hazard) {
+                uint16_t *kv_k_hf = (uint16_t *)kv_k_base;
+                uint16_t *kv_v_hf = (uint16_t *)kv_v_base;
+                for (uint32_t t = 0u; t < batch; t++) {
+                    uint32_t p_cur = pos0 + t;
+                    uint32_t s = dsp_mod_u32(p_cur, layer_kv_cap);
+                    const float *kt = k_b + (size_t)t * kv_dim;
+                    const float *vt = v_b + (size_t)t * kv_dim;
+                    for (uint32_t head = 0u; head < n_kv; head++) {
+                        hvx_store_f32_as_vhf(kt + (size_t)head * hd, kv_k_hf + ((size_t)head * layer_kv_cap + s) * hd, hd);
+                        hvx_store_f32_as_vhf(vt + (size_t)head * hd, kv_v_hf + ((size_t)head * layer_kv_cap + s) * hd, hd);
+                    }
+                    uint32_t st_p = (p_cur + 1u > layer_kv_cap) ? (p_cur + 1u - layer_kv_cap) : 0u;
+                    uint32_t slen = (p_cur + 1u) - st_p;
+                    g_ctx.job_kind = JOB_KIND_ATTN;
+                    g_ctx.attn_job.q_buf = q_buf_b + (size_t)t * q_dim;
+                    g_ctx.attn_job.kv_k_base = kv_k_base;
+                    g_ctx.attn_job.kv_v_base = kv_v_base;
+                    g_ctx.attn_job.gate_buf = gated_attn ? (z_b + (size_t)t * q_dim) : NULL;
+                    g_ctx.attn_job.head_gate_buf = head_gate ? (alpha_buf + (size_t)t * 64u) : NULL;
+                    g_ctx.attn_job.head_gate_stride = 64u;
+                    g_ctx.attn_job.attn_out = attn_b + (size_t)t * q_dim;
+                    g_ctx.attn_job.scores_base = scores;
+                    g_ctx.attn_job.attn_scale = attn_scale;
+                    g_ctx.attn_job.n_heads = n_heads;
+                    g_ctx.attn_job.n_kv = n_kv;
+                    g_ctx.attn_job.hd = hd;
+                    g_ctx.attn_job.kv_stride = kv_dim;
+                    g_ctx.attn_job.kv_capacity = layer_kv_cap;
+                    g_ctx.attn_job.is_sliding = 1u;
+                    g_ctx.attn_job.start_pos = st_p;
+                    g_ctx.attn_job.seq_len = slen;
+                    g_ctx.attn_job.kv_is_fp16 = 1u;
+                    dispatch_current_job();
+                }
+                g_ctx.attn_job.head_gate_buf = NULL;
+            } else {
+                // ONE batched 4-HVX Zero-Shuffle FP16 GQA attention dispatch across all (batch * n_heads)!
+                g_ctx.job_kind = JOB_KIND_ATTN_B;
+                g_ctx.attn_job.q_buf = q_buf_b;
+                g_ctx.attn_job.kv_k_base = kv_k_base;
+                g_ctx.attn_job.kv_v_base = kv_v_base;
+                g_ctx.attn_job.gate_buf = gated_attn ? z_b : NULL;
+                g_ctx.attn_job.head_gate_buf = head_gate ? alpha_buf : NULL;
+                g_ctx.attn_job.head_gate_stride = 64u;
+                g_ctx.attn_job.attn_out = attn_b;
+                g_ctx.attn_job.scores_base = scores;
+                g_ctx.attn_job.attn_scale = attn_scale;
+                g_ctx.attn_job.n_heads = n_heads;
+                g_ctx.attn_job.n_kv = n_kv;
+                g_ctx.attn_job.hd = hd;
+                g_ctx.attn_job.kv_stride = kv_dim;
+                g_ctx.attn_job.kv_capacity = layer_kv_cap;
+                g_ctx.attn_job.is_sliding = is_sliding;
+                g_ctx.attn_job.batch = batch;
+                g_ctx.attn_job.pos0 = pos0;
+                g_ctx.attn_job.sliding_window = is_sliding ? layer_kv_cap : 0u;
+                g_ctx.attn_job.kv_is_fp16 = 1u;
+                dispatch_current_job();
+                g_ctx.attn_job.head_gate_buf = NULL;
+            }
 
             {
                 uint32_t out_dt = mat_dtype_at(md, 3u), out_st = mat_is_striped(md, 3u);
@@ -14566,8 +15917,9 @@ static int run_qwen35_slab_batch_body(
         uint32_t up_dt   = mat_dtype_at(md, 5u), up_st   = mat_is_striped(md, 5u);
         uint32_t down_dt = mat_dtype_at(md, 6u), down_st = mat_is_striped(md, 6u);
         uint32_t gu_qmask = qmask_for_mat(gate_dt, gate_st) | qmask_for_mat(up_dt, up_st);
+        const float *post_op_nw = sandwich ? (const float *)(slab + L->post_op_norm_off) : NULL;
         dispatch_norm_fuse_b_ex(
-            h_b, o_b, NULL, (const float *)(slab + L->post_attn_norm_off), NULL,
+            h_b, o_b, post_op_nw, (const float *)(slab + L->post_attn_norm_off), NULL,
             eps, 1.0f, batch, hs, gu_qmask, had_at(hp, 2u)
         );
         if (batch >= 2u && batch <= 4u && gate_dt == up_dt && gate_st == up_st && (inter & 511u) == 0u
@@ -14608,19 +15960,19 @@ static int run_qwen35_slab_batch_body(
             dispatch_glu_quant_xb_ex_st(mlp_gate_b, mlp_up_b, batch, inter, 1u, down_dt, had_at(hp, 3u), down_st);
         }
         dispatch_mat_gemm_b_ex(down_dt, down_st, slab + L->ffn_down_qs_off, slab + L->ffn_down_hi_off, (const uint16_t *)(slab + L->ffn_down_sc_off), hs, inter, batch, mlp_o_b);
-        if (li + 1u < sd->num_layers) {
-            const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
-            uint32_t mdn = Ln->mat_dtypes;
-            uint32_t next_qmask = qmask_for_mat(mat_dtype_at(mdn, 0u), mat_is_striped(mdn, 0u))
-                                | qmask_for_mat(mat_dtype_at(mdn, 1u), mat_is_striped(mdn, 1u));
-            if (Ln->is_full_attn) next_qmask |= qmask_for_mat(mat_dtype_at(mdn, 2u), mat_is_striped(mdn, 2u));
-            dispatch_norm_fuse_b_ex(
-                h_b, mlp_o_b, NULL, (const float *)(slab + Ln->attn_norm_off),
-                !Ln->is_full_attn ? norm_b : NULL,
-                eps, 1.0f, batch, hs, next_qmask, had_at(Ln->had_log2_pack, 0u)
-            );
-        } else {
-            dispatch_norm_fuse_b_ex(h_b, mlp_o_b, NULL, NULL, NULL, eps, 1.0f, batch, hs, 0u, 0u);
+        {
+            const float *post_ffn_nw = sandwich ? (const float *)(slab + L->post_ffn_norm_off) : NULL;
+            if (li + 1u < sd->num_layers) {
+                const qwen35_layer_desc_t *Ln = &sd->layers[li + 1u];
+                dispatch_norm_fuse_b_ex(
+                    h_b, mlp_o_b, post_ffn_nw, (const float *)(slab + Ln->attn_norm_off),
+                    qwen35_layer_needs_norm(Ln, head_gate) ? norm_b : NULL,
+                    eps, 1.0f, batch, hs, qwen35_layer_in_qmask(Ln), had_at(Ln->had_log2_pack, 0u)
+                );
+            } else {
+                dispatch_norm_fuse_b_ex(h_b, mlp_o_b, post_ffn_nw, NULL, NULL, eps, 1.0f, batch, hs, 0u, 0u);
+            }
+            aegon_aux_tap_record_batch(L->layer_idx, h_b, batch, hs, hs);
         }
         acc_mlp += read_utimer() - ts1;
     }
@@ -14649,9 +16001,16 @@ static int op_run_qwen35_slab_prefill(remote_arg *pra, uint32_t n_in, uint32_t n
     uint32_t hs = sd->hidden_size;
     uint32_t batch = pra[3].buf.nLen / (hs * (uint32_t)sizeof(float));
     if (batch == 0u || batch > MAX_PREFILL_B) return -2;
-    uint8_t *snap_buf = (sd->snap_dsp_va != 0u && batch >= 2u && batch <= 4u)
-        ? (uint8_t *)(uintptr_t)sd->snap_dsp_va
-        : NULL;
+    uint8_t *snap_buf = NULL;
+    if (sd->snap_dsp_va != 0u && batch >= 2u) {
+        uint32_t has_dn = 0u;
+        for (uint32_t li = 0u; li < sd->num_layers; li++) {
+            if (sd->layers[li].is_full_attn == QWEN35_LAYER_DELTANET) { has_dn = 1u; break; }
+        }
+        uint32_t max_snap_b = has_dn ? 4u : AEGON_TOP2_MAX_B;
+        if (batch > max_snap_b) return -2;
+        snap_buf = (uint8_t *)(uintptr_t)sd->snap_dsp_va;
+    }
     uint32_t snap_stride_f32 = sd->snap_step_stride >> 2;
     float *h_b = (float *)(g_prefill_l2 + 0u);
     uint64_t sub_ticks[3] = {0};
@@ -14839,6 +16198,7 @@ static int run_gemma4_slab_batch_body(
         g_ctx.attn_job.pos0 = pos0;
         g_ctx.attn_job.sliding_window = sw ? sw : L->kv_capacity;
         g_ctx.attn_job.kv_is_fp16 = 1u;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
         uint64_t ts2 = read_utimer(); acc_attn += ts2 - ts1;
 
@@ -15053,7 +16413,9 @@ static float g_dense_norm_tmp[AEGON_TOP2_MAX_B * DENSE_NORM_MAX_HS] __attribute_
 
 // Sequential IEEE-754 f32 RMSNorm (no FMA contraction) matching host rmsnorm_exact bit-for-bit.
 static void dsp_rmsnorm_exact(const float *x, const float *w, float eps, uint32_t n, float *out) {
+#ifdef __clang__
 #pragma clang fp contract(off)
+#endif
     float ss = 0.0f;
     for (uint32_t i = 0u; i < n; i++) {
         float v = x[i];
@@ -15071,7 +16433,9 @@ static void dsp_ple_combine_exact(
     uint32_t batch, uint32_t num_layers, uint32_t ple_dim,
     float *ple_out_lbt
 ) {
+#ifdef __clang__
 #pragma clang fp contract(off)
+#endif
     uint32_t ple_total = num_layers * ple_dim;
     float tmp_scaled[512];
     float tmp_norm[512];
@@ -15124,9 +16488,14 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         }
     } else if (D->arch == DENSE_ARCH_QWEN35) {
         const qwen35_slab_desc_t *slabs_chk = (const qwen35_slab_desc_t *)(uintptr_t)D->slab_descs_dsp_va;
+        uint32_t any_dn = 0u;
         for (uint32_t si = 0u; si < D->num_slabs; si++) {
             if (qwen35_slab_check_striped(&slabs_chk[si]) != 0) return -2;
+            for (uint32_t li = 0u; li < slabs_chk[si].num_layers; li++) {
+                if (slabs_chk[si].layers[li].is_full_attn == QWEN35_LAYER_DELTANET) any_dn = 1u;
+            }
         }
+        if (D->snap_dsp_va != 0u && batch >= 2u && any_dn && batch > 4u) return -2;
     } else {
         return -2;
     }
@@ -15270,7 +16639,7 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             for (uint32_t si = 0u; si < D->num_slabs; si++) {
                 const qwen35_slab_desc_t *sd = &slabs[si];
                 const uint8_t *slab = (const uint8_t *)(uintptr_t)sd->slab_dsp_va;
-                run_qwen35_slab_b1_body(slab, sd, D->pos0, aux + 0, aux + 64, kv_state_buf, sub_ticks);
+                run_qwen35_slab_b1_body(slab, sd, D->pos0, aux, kv_state_buf, sub_ticks);
             }
             slabs_ticks = read_utimer() - ts0;
             uint64_t tl0 = read_utimer();
@@ -15285,7 +16654,7 @@ static int op_run_dense_step(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             }
             lm_ticks = read_utimer() - tl0;
         } else {
-            uint8_t *snap_buf = (D->snap_dsp_va != 0u) ? (uint8_t *)(uintptr_t)D->snap_dsp_va : NULL;
+            uint8_t *snap_buf = (D->snap_dsp_va != 0u && batch >= 2u) ? (uint8_t *)(uintptr_t)D->snap_dsp_va : NULL;
             uint32_t snap_stride_f32 = D->snap_step_stride >> 2;
             float *h_b = (float *)(g_prefill_l2 + 0u);
             __builtin_memcpy(h_b, h_in, (size_t)batch * hs * sizeof(float));
@@ -15709,6 +17078,7 @@ static int mtp_qwen35_draft_steps(
         g_ctx.attn_job.start_pos   = 0u;
         g_ctx.attn_job.seq_len     = kv_len;
         g_ctx.attn_job.kv_is_fp16  = 1u;
+        g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
 
         // 5. O projection + residual + post_attn_ln + quant
@@ -16330,6 +17700,7 @@ static int mtp_gemma4_draft_steps(
                 g_ctx.attn_job.start_pos   = start_pos;
                 g_ctx.attn_job.seq_len     = seq_len;
                 g_ctx.attn_job.kv_is_fp16  = 1u;
+                g_ctx.attn_job.head_gate_buf = NULL;
                 dispatch_current_job();
             }
             attn_ticks += read_utimer() - ta0;
@@ -16532,6 +17903,8 @@ static int op_mtp_gemma4(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
+#include "dspark_hvx.inc"
+
 static int op_mtp_dispatch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (n_in < 1u || pra[0].buf.nLen < sizeof(uint32_t)) return -2;
     uint32_t subop = *(const uint32_t *)pra[0].buf.pv;
@@ -16543,6 +17916,9 @@ static int op_mtp_dispatch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
             return op_mtp_q8_bench(pra, n_in, n_out);
         case MTP_SUBOP_GEMMA4_DRAFT:
             return op_mtp_gemma4(pra, n_in, n_out);
+        case DSPARK_SUBOP_INGEST:
+        case DSPARK_SUBOP_DRAFT:
+            return op_dspark(pra, n_in, n_out);
         default:
             return -2;
     }
@@ -16617,6 +17993,7 @@ static int op_attn_fp16_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     g_ctx.attn_job.start_pos = start_pos;
     g_ctx.attn_job.seq_len = seq_len;
     g_ctx.attn_job.kv_is_fp16 = 1u;
+    g_ctx.attn_job.head_gate_buf = NULL;
 
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
@@ -16651,7 +18028,15 @@ static int op_qwen35_restore_deltanet_snap(remote_arg *pra, uint32_t n_in, uint3
     if (pra[0].buf.nLen < 16u || pra[n_in].buf.nLen < 16u) return -2;
     const qwen35_restore_desc_t *desc = (const qwen35_restore_desc_t *)pra[0].buf.pv;
     uint64_t *stats = (uint64_t *)pra[n_in].buf.pv;
-    if (desc->state_dsp_va == 0u || desc->snap_slot_dsp_va == 0u || desc->num_entries > MAX_RESTORE_ENTRIES) {
+    if (desc->num_entries > MAX_RESTORE_ENTRIES) {
+        return -3;
+    }
+    if (desc->num_entries == 0u) {
+        stats[0] = 0u;
+        stats[1] = 0u;
+        return 0;
+    }
+    if (desc->state_dsp_va == 0u || desc->snap_slot_dsp_va == 0u) {
         return -3;
     }
 
@@ -17917,6 +19302,7 @@ static int op_q4_short_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
 static int op_shutdown(void) {
     if (!g_ctx.initialized) return 0;
+#ifdef __hexagon__
     __atomic_store_n(&g_ctx.stop_flag, 1u, __ATOMIC_SEQ_CST);
     __atomic_fetch_add(&g_ctx.job_epoch, 1u, __ATOMIC_SEQ_CST);
     for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
@@ -17928,6 +19314,9 @@ static int op_shutdown(void) {
     if (HAP_power_destroy) {
         HAP_power_destroy((void *)&g_ctx);
     }
+#else
+    free(g_ctx.vtcm_base);
+#endif
     g_ctx.vtcm_base = NULL;
     g_ctx.initialized = 0;
     return 0;

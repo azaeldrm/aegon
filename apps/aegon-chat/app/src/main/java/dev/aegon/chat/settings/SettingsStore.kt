@@ -12,7 +12,6 @@ import androidx.datastore.preferences.preferencesDataStore
 import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.AegonEngine
 import dev.aegon.chat.engine.Backend
-import dev.aegon.chat.engine.DownloadPackChoice
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ActiveModelPreference
 import kotlinx.coroutines.flow.Flow
@@ -34,13 +33,9 @@ data class AppSettings(
   val speculativeDecoding: Boolean = DEFAULT_SPECULATIVE,
   val chatTemplate: ChatTemplateFamily = ChatTemplateFamily.AUTO,
   val systemPrompt: String = "",
-  val downloadPackChoice: DownloadPackChoice = DownloadPackChoice.DEFAULT,
+  val profile: PackProfile = PackProfile.DEFAULT,
   val activeModelId: String? = null,
 ) {
-  /** The profile every downloaded or imported model is optimized to. */
-  val profile: PackProfile
-    get() = downloadPackChoice.profile ?: PackProfile.DEFAULT
-
   companion object {
     const val DEFAULT_TEMPERATURE = 0.7
     const val MIN_TEMPERATURE = 0.0
@@ -104,9 +99,7 @@ object SettingsMapper {
       ?: ChatTemplateFamily.AUTO
 
     val systemPrompt = prefs[SettingsKeys.SYSTEM_PROMPT] ?: ""
-    val packChoice = DownloadPackChoice.fromStored(prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE])
-      .takeIf { it.profile != null }
-      ?: DownloadPackChoice.DEFAULT
+    val profile = PackProfile.fromStored(prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE])
     val activeModelId = prefs[SettingsKeys.ACTIVE_MODEL_ID]?.takeIf { it.isNotBlank() }
 
     return AppSettings(
@@ -118,7 +111,7 @@ object SettingsMapper {
       speculativeDecoding = speculative,
       chatTemplate = template,
       systemPrompt = systemPrompt,
-      downloadPackChoice = packChoice,
+      profile = profile,
       activeModelId = activeModelId,
     )
   }
@@ -189,8 +182,8 @@ class SettingsStore(
     dataStore.edit { it[SettingsKeys.SYSTEM_PROMPT] = prompt }
   }
 
-  suspend fun setDownloadPackChoice(choice: DownloadPackChoice) {
-    dataStore.edit { it[SettingsKeys.DOWNLOAD_PACK_CHOICE] = choice.name }
+  suspend fun setProfile(profile: PackProfile) {
+    dataStore.edit { it[SettingsKeys.DOWNLOAD_PACK_CHOICE] = profile.name }
   }
 
   suspend fun setActiveModelId(modelId: String?) {
@@ -222,7 +215,7 @@ class SettingsStore(
       prefs[SettingsKeys.SPECULATIVE_DECODING] = settings.speculativeDecoding
       prefs[SettingsKeys.CHAT_TEMPLATE] = settings.chatTemplate.name
       prefs[SettingsKeys.SYSTEM_PROMPT] = settings.systemPrompt
-      prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE] = settings.downloadPackChoice.name
+      prefs[SettingsKeys.DOWNLOAD_PACK_CHOICE] = settings.profile.name
       if (settings.activeModelId.isNullOrBlank()) {
         prefs.remove(SettingsKeys.ACTIVE_MODEL_ID)
       } else {

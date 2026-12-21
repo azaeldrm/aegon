@@ -1640,4 +1640,12 @@ JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativePackFileWith
     return static_cast<jint>(status);
 }
 
+JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeTrimMemory(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jint level
+) {
+    return static_cast<jlong>(aegon_trim_memory(static_cast<int32_t>(level)));
+}
+
 }  // extern "C"

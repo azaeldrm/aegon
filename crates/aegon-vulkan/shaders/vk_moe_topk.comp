@@ -1,0 +1,107 @@
+#version 450
+
+// Deterministic GPU MoE router top-k selection + weight normalization (pure Vulkan 1.1).
+// One 64-thread workgroup per token (`gl_WorkGroupID.x`).
+// Algorithm (matches CPU oracle bit-for-bit):
+//   s[e] = sigmoid(logits[t, e])
+//   choice[e] = s[e] + bias[e]
+//   pick top_k experts by descending choice[e] (ties strictly to lower expert index)
+//   w[k] = (s[id[k]] / (sum(s[id[0..top_k]]) + norm_eps)) * routed_scaling
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer LogitsBuf  { float logits[]; };
+layout(std430, set = 0, binding = 1) readonly buffer BiasBuf    { float bias[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer IdsBuf    { uint route_ids[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer WeightsBuf { float route_weights[]; };
+
+layout(push_constant) uniform Push {
+    uint num_experts;    // <= 512
+    uint top_k;          // <= 64
+    uint logits_off;     // f32 offset
+    uint bias_off;       // f32 offset, or 0xFFFFFFFF = zero bias
+    uint ids_off;        // u32 offset
+    uint weights_off;    // f32 offset
+    float routed_scaling;
+    float norm_eps;
+} pc;
+
+shared float s_score[512];
+shared float s_choice[512];
+shared uint s_used_bits[16];
+shared float s_red_v[64];
+shared uint s_red_i[64];
+shared uint s_top_i[64];
+shared float s_top_s[64];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tok = gl_WorkGroupID.x;
+    uint n_exp = pc.num_experts;
+    uint k_lim = pc.top_k;
+
+    if (lid < 16u) {
+        s_used_bits[lid] = 0u;
+    }
+    uint lbase = pc.logits_off + tok * n_exp;
+    for (uint e = lid; e < n_exp; e += 64u) {
+        float x = logits[lbase + e];
+        float s = 1.0 / (1.0 + exp(-x));
+        float b = (pc.bias_off != 0xFFFFFFFFu) ? bias[pc.bias_off + e] : 0.0;
+        s_score[e] = s;
+        s_choice[e] = s + b;
+    }
+    barrier();
+
+    for (uint k = 0u; k < k_lim; k++) {
+        float best_v = -3.402823466e38;
+        uint best_i = 0xFFFFFFFFu;
+        for (uint e = lid; e < n_exp; e += 64u) {
+            if ((s_used_bits[e >> 5u] & (1u << (e & 31u))) == 0u) {
+                float c = s_choice[e];
+                if (best_i == 0xFFFFFFFFu || c > best_v || (c == best_v && e < best_i)) {
+                    best_v = c;
+                    best_i = e;
+                }
+            }
+        }
+        s_red_v[lid] = best_v;
+        s_red_i[lid] = best_i;
+        barrier();
+
+        for (uint step = 32u; step > 0u; step >>= 1u) {
+            if (lid < step) {
+                float lv = s_red_v[lid];
+                uint li = s_red_i[lid];
+                float rv = s_red_v[lid + step];
+                uint ri = s_red_i[lid + step];
+                if (ri != 0xFFFFFFFFu && (li == 0xFFFFFFFFu || rv > lv || (rv == lv && ri < li))) {
+                    s_red_v[lid] = rv;
+                    s_red_i[lid] = ri;
+                }
+            }
+            barrier();
+        }
+
+        if (lid == 0u) {
+            uint chosen = s_red_i[0];
+            s_top_i[k] = chosen;
+            s_top_s[k] = s_score[chosen];
+            s_used_bits[chosen >> 5u] |= (1u << (chosen & 31u));
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        float sum_s = 0.0;
+        for (uint k = 0u; k < k_lim; k++) {
+            sum_s += s_top_s[k];
+        }
+        float denom = sum_s + pc.norm_eps;
+        uint id_base = pc.ids_off + tok * k_lim;
+        uint w_base = pc.weights_off + tok * k_lim;
+        for (uint k = 0u; k < k_lim; k++) {
+            route_ids[id_base + k] = s_top_i[k];
+            route_weights[w_base + k] = (s_top_s[k] / denom) * pc.routed_scaling;
+        }
+    }
+}

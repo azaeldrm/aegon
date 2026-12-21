@@ -16,6 +16,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
@@ -28,12 +29,11 @@ import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.PackProfile
+import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.InstalledModel
-import dev.aegon.chat.models.PipelineResult
-import dev.aegon.chat.models.TransferOrigin
+import dev.aegon.chat.models.ModelUrlValidator
 import dev.aegon.chat.settings.AppSettings
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -105,44 +105,33 @@ class InteractionTest {
   }
 
   @Test
-  fun aModelAlreadyHereIsOptimizedInsteadOfDownloadedAgain() {
-    val state = SampleData.noModels.copy(installed = listOf(SampleData.oldRaw), activeModel = SampleData.oldRaw)
-    harness.interact({ Models(state, ModelsPage.BROWSE) }) {
-      rule.onNodeWithText("Optimize").assertIsDisplayed()
-      assertEquals(3, rule.onAllNodesWithText("Get").fetchSemanticsNodes().size)
-    }
-  }
-
-  @Test
-  fun aModelCannotBeDeletedWhileItIsOptimized() {
-    val raw = SampleData.oldRaw
-    val busy = SampleData.noModels.copy(
-      installed = listOf(raw),
-      transferOrigin = TransferOrigin.EXISTING,
-      activeTransfer = SampleData.optimizing.activeTransfer?.copy(sourceFileName = raw.file.name),
-    )
-    var state by mutableStateOf(busy)
-    harness.interact({ Models(state, ModelsPage.INSTALLED) }) {
-      rule.onNodeWithText("Delete").assertIsNotEnabled()
-      state = busy.copy(activeTransfer = null)
-      rule.onNodeWithText("Delete").assertIsEnabled()
-    }
-  }
-
-  @Test
-  fun anImportErrorIsShownNextToAPausedOrFailedModel() {
+  fun anImportErrorIsShownNextToAPausedOrFailedDownload() {
     val error = "This file is not a model Aegon can run."
-    val raw = SampleData.oldRaw.file
-    val paused = SampleData.noModels.copy(
-      pausedPack = PipelineResult.PausedPack(raw, PackProfile.Q3_M, true),
-      errorMessage = error,
-    )
-    var state by mutableStateOf(paused)
+    var state by mutableStateOf(SampleData.paused.copy(errorMessage = error))
     harness.interact({ Models(state, ModelsPage.INSTALLED) }) {
       rule.onNodeWithText(error).assertIsDisplayed()
-      state = SampleData.optimizeFailed.copy(errorMessage = error)
+      state = SampleData.downloadFailed.copy(errorMessage = error)
       rule.onNodeWithText(error).assertIsDisplayed()
       rule.onNodeWithText("Not enough free storage", substring = true).assertIsDisplayed()
+    }
+  }
+
+  @Test
+  fun linkDialogRejectsGgufWithPackOnPcMessageAndAcceptsAegon() {
+    var submitted: DownloadSpec? = null
+    harness.interact({ LinkDialogCard(onGet = { submitted = it }, onDismiss = {}) }) {
+      val field = rule.onNodeWithContentDescription("Link to a model file")
+      field.performTextInput("https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf")
+      rule.onNodeWithText(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE).assertIsDisplayed()
+      rule.onNodeWithText("Get").assertIsNotEnabled()
+
+      field.performTextClearance()
+      field.performTextInput("https://example.org/models/custom-q4.aegon")
+      rule.onNodeWithText("Get").assertIsEnabled().performClick()
+      rule.runOnIdle {
+        assertEquals("custom-q4.aegon", submitted?.fileName)
+        assertEquals("https://example.org/models/custom-q4.aegon", submitted?.url)
+      }
     }
   }
 
@@ -206,44 +195,6 @@ class InteractionTest {
     }) {
       rule.onNodeWithContentDescription("Send").assertIsEnabled().performClick()
       rule.runOnIdle { assertEquals(ChatController.DEFAULT_IMAGE_PROMPT, sentText) }
-    }
-  }
-
-  @Test
-  fun installedVisionPresetWithoutVisionOffersGetImageSupportOnlyOnTap() {
-    var tappedModelId: String? = null
-    val actions = ModelsActions(
-      onStartChat = {},
-      onSelectModel = {},
-      onDeleteModel = {},
-      onOptimizeModel = {},
-      onGetPreset = {},
-      onGetLink = {},
-      onImportFile = {},
-      onPause = {},
-      onCancel = {},
-      onResumeOptimize = {},
-      onRetry = {},
-      onDiscard = {},
-      onResumeDownload = {},
-      onDiscardDownload = {},
-      onProfileChange = {},
-      onRescan = {},
-      onDismissNotice = {},
-      onGetImageSupport = { model, _ -> tappedModelId = model.id },
-    )
-    // gemma hasVision = true (no button), qwen hasVision = false (offers "Get image support").
-    val state = SampleData.noModels.copy(
-      installed = listOf(SampleData.gemma, SampleData.qwen),
-      activeModel = SampleData.gemma,
-    )
-    harness.interact({
-      ModelsScreen(state, SampleData.device, PackProfile.Q3_M, ModelsPage.INSTALLED, {}, actions)
-    }) {
-      assertEquals(1, rule.onAllNodesWithText("Get image support").fetchSemanticsNodes().size)
-      assertTrue(tappedModelId == null)
-      rule.onNodeWithText("Get image support").performClick()
-      rule.runOnIdle { assertEquals(SampleData.qwen.id, tappedModelId) }
     }
   }
 }

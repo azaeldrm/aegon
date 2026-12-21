@@ -256,7 +256,7 @@ class AegonEngine internal constructor(
         get() = _state.value.hasVision
 
     /**
-     * Loads a `.gguf` or `.aegon` model onto the requested backend, replacing any previously loaded
+     * Loads an `.aegon` model onto the requested backend, replacing any previously loaded
      * model cleanly. Returns the resolved active [Backend] (for example, `AUTO` resolves to
      * `HEXAGON`, `VULKAN`, or `CPU`; `HYBRID` runs Vulkan GPU prefill + Hexagon NPU decode and
      * requires the extracted DSP skeleton).
