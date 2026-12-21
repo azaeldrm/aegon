@@ -643,6 +643,24 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("Q2_EXPERTS_SELF_TEST PASS"));
     }
 
+    /// Runs the Q3_G32 routed-expert HVX leaves & mixed Q2_G64+Q2_G32+Q3_G32 layer dispatch
+    /// (`q3_experts_hvx.inc`) verifying strict 0-bit parity across M9 == M14+15 == M16,
+    /// scalar CPU reference, PROT_NONE blob-end guards, and output/scratch canaries.
+    #[test]
+    fn hvx_host_q3_experts_and_mixed_dispatch_match_reference() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-q3-experts")
+            .output()
+            .expect("run hvx_host_verify --self-test-q3-experts");
+        assert!(
+            out.status.success(),
+            "Q3 experts self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("Q3_EXPERTS_SELF_TEST PASS"));
+    }
+
     /// Runs the fast Q4_G32 short-row kernels (`q4_short_hvx.inc`) against the legacy kernels
     /// across cols={256, 512, 1024, 2048} (+ non-target 1536, 2560), odd/boundary row counts and
     /// row sub-ranges [r0..r1), l2fetch + poisoned-tail VTCM paths, PROT_NONE blob-end guards,

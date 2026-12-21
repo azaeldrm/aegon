@@ -273,6 +273,61 @@ impl Drop for StepLink {
 }
 
 #[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedStepLinkReq {
+    pub method: u32,
+    pub n_sync: u32,
+    pub sync_bytes: u32,
+    pub sync_va: Vec<u32>,
+    pub step: [u8; STEP_BYTES],
+}
+
+/// Test-only stand-in for `op_step_link_serve` that records every request posted over `StepLink`.
+#[cfg(test)]
+pub(crate) fn fake_dsp_recorder(
+    mem: usize,
+    log: Arc<Mutex<Vec<RecordedStepLinkReq>>>,
+) -> ServeFn {
+    Box::new(move |[_va, mut last, _]| {
+        let m = mem as *mut StepLinkMem;
+        loop {
+            // SAFETY: caller keeps the mailbox alive for the lifetime of `StepLink`.
+            unsafe {
+                let seq = (*m).cmd_seq.load(Ordering::Acquire);
+                if seq == last {
+                    std::thread::yield_now();
+                    continue;
+                }
+                let method = (*m).method;
+                let stop = method == STOP;
+                if !stop {
+                    if method == 9 || method == 14 || method == 15 {
+                        let n_sync = (*m).n_sync;
+                        let n = (n_sync as usize).min(MAX_SYNC);
+                        log.lock().unwrap().push(RecordedStepLinkReq {
+                            method,
+                            n_sync,
+                            sync_bytes: (*m).sync_bytes,
+                            sync_va: (&(*m).sync_va)[..n].to_vec(),
+                            step: (*m).step,
+                        });
+                        (*m).rc = 0;
+                    } else {
+                        (*m).rc = RC_UNKNOWN_METHOD;
+                    }
+                    (*m).stats = [seq as u64, (*m).n_sync as u64, (*m).sync_bytes as u64, 0];
+                }
+                last = seq;
+                (*m).done_seq.store(seq, Ordering::Release);
+                if stop {
+                    return Ok(());
+                }
+            }
+        }
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
