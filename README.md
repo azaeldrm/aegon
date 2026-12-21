@@ -43,6 +43,16 @@ Installs upstream LLVM 23.1.8 (with Hexagon backend) into `.toolchain/llvm` (git
 ```
 Produces `libaegon.so` (~1.9 MB), `libaegon_dsp_skel.so` (~306 KB), `aegon-cli`, `hvx_gemv_bench`, and `aegon.h`.
 
+## Running Workspace Tests
+Run the full workspace suite in parallel across available Vulkan GPUs (one test process per GPU via `AEGON_VK_DEVICE`) and CPU cores, enforcing 0 compiler warnings:
+```bash
+./scripts/test-all.py --full    # default; runs every test (use before commits)
+./scripts/test-all.py --quick   # skips slow pure-CPU self-tests when CPU oracle sources match last --full pass
+```
+- **Stored CPU reference cache**: GPU and Hexagon-sim parity tests cache CPU-oracle reference outputs under `.local/test-ref-cache/` (override with `AEGON_TEST_REF_DIR`), keyed by model identity, inputs, and a build-time hash of `aegon-cpu` + `aegon-core` sources (`crates/aegon-cpu/build.rs`). Any source or input change automatically recomputes on CPU.
+- **Cache controls**: `AEGON_TEST_REF=recompute` (or `--recompute`) forces fresh CPU recomputation and overwrites cached entries; `AEGON_TEST_REF=off` (or `--no-ref-cache`) disables the cache completely.
+- **Options**: `--gpus 0,1`, `--cpu-cores N`, `--log-dir PATH`. Per-binary logs are written under `<target>/test-all-logs/`.
+
 ## Measured Benchmarks (Samsung S24 Ultra — Snapdragon 8 Gen 3, SELinux Enforcing)
 Full commit-by-commit benchmark evolution is tracked in [BENCHMARKS.md](BENCHMARKS.md). All models below run **directly from HuggingFace `.gguf` files** or on-device packed `.aegon` v1 archives with zero proprietary vendor SDKs (`libaegon.so` = 2.1 MB, `libaegon_dsp_skel.so` = 399 KB):
 

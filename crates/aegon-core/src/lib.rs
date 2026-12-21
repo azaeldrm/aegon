@@ -1,10 +1,13 @@
+pub mod chat;
 pub mod config;
+pub mod dspark;
 pub mod format;
 pub mod gguf;
 pub mod gguf_quant;
 pub mod handoff;
 pub mod json;
 pub mod kv_cache;
+pub mod mem_guard;
 pub mod moe_cache;
 pub mod moe_prefetch;
 pub mod moe_prof;

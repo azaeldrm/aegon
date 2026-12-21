@@ -19,7 +19,7 @@ typedef struct {
     uint32_t _pad0[12];
     float    aux[128];
     qwen4_moe_step_desc_t step;
-    uint32_t _pad1[7];
+    uint32_t _pad1[1];
     // Written by the DSP.
     uint32_t done_seq;
     int32_t  rc;
@@ -93,7 +93,9 @@ static int op_step_link_serve(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
         uint32_t seq = __atomic_load_n(&m->cmd_seq, __ATOMIC_ACQUIRE);
         if (seq == last) {
             if (read_utimer() - t_idle > idle_limit) return 0;
+#ifdef __hexagon__
             __asm__ volatile("pause(#64)");
+#endif
             continue;
         }
         // `cmd_seq` was written last, so the rest of the request is complete; read it again.

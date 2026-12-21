@@ -1,0 +1,29 @@
+#version 450
+
+// Per-head sigmoid output gate (LFM3): scales each attention head's output by one scalar sigmoid(g).
+// Dispatch: gx = n_heads, gy = batch, gz = 1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer GateBuf { float gate[]; };
+layout(std430, set = 0, binding = 1) buffer OutBuf           { float out_buf[]; };
+
+layout(push_constant) uniform Push {
+    uint n_heads;
+    uint hd;
+    uint gate_off; // f32 offset (stride = n_heads)
+    uint out_off;  // f32 offset (stride = n_heads * hd), scaled in-place
+} pc;
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint tok = gl_WorkGroupID.y;
+    if (head >= pc.n_heads) return;
+
+    float x = gate[pc.gate_off + tok * pc.n_heads + head];
+    float g = 1.0 / (1.0 + exp(-clamp(x, -88.0, 88.0)));
+    uint base = pc.out_off + (tok * pc.n_heads + head) * pc.hd;
+    for (uint d = lid; d < pc.hd; d += 64u) {
+        out_buf[base + d] *= g;
+    }
+}

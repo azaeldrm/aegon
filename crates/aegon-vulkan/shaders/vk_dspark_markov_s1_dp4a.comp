@@ -1,0 +1,212 @@
+#version 450
+
+// Coalesced hardware INT8 DP4A (OpSDotAccSat) DSpark Markov step + confidence head + Stage-1 argmax.
+// Exact Q8_G32 integer dot product: both markov_w1 and markov_w2 are stored in symmetric Q8_G32
+// (i8 in [-127, 127], f16 scale per 32 elements), so:
+//   dot(dequant_q8(w2[v]), dequant_q8(w1[prev])) == sum_g (sc_w2[v,g] * sc_w1[prev,g]) * int_dot(w2_q, w1_q)
+// Layout: 64 threads/WG = 8 rows/WG x 8 lanes/row, 2-row MLP + ping-pong shared reduction buffer
+// (1 barrier per 16 vocab rows = 32 barriers total for vocab=130560) with 100% coalesced 128B loads.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer BaseBuf { float base_logits[]; };
+layout(std430, set = 0, binding = 1) readonly buffer W1Buf   { uvec4 w1_u4[]; };
+layout(std430, set = 0, binding = 2) readonly buffer W2Buf   { uvec4 w2_u4[]; };
+layout(std430, set = 0, binding = 3) buffer ActBuf           { uint act_u32[]; };
+layout(std430, set = 0, binding = 4) buffer IoBuf            { uint io_u32[]; };
+
+layout(push_constant) uniform Push {
+    uint vocab;
+    uint hs;
+    uint rank;            // multiple of 32, <= 512
+    uint step;
+    uint anchor_tok;
+    uint base_off;        // f32 offset into base_logits for this step
+    uint h_f32_off;       // f32 offset into act_u32 for h[step]
+    uint w1_qs_word_off;  // 16B aligned (multiple of 4)
+    uint w1_sc_word_off;  // 4B aligned
+    uint w2_qs_word_off;  // 16B aligned (multiple of 4)
+    uint w2_sc_word_off;  // 4B aligned
+    uint conf_w_f32_off;  // f32 offset inside W1Buf ([hs + rank])
+    uint conf_b_f32_off;  // f32 offset inside W1Buf ([1])
+    uint s1_val_off;      // u32 offset inside act_u32 (f32 bits)
+    uint s1_idx_off;      // u32 offset inside act_u32
+    uint tok_off;         // u32 offset inside io_u32
+    uint conf_logit_off;  // u32 offset inside io_u32 (f32 bits)
+    uint conf_prob_off;   // u32 offset inside io_u32 (f32 bits)
+} pc;
+
+shared uvec4 s_w1_q[32];  // up to rank = 512 (32 uvec4 = 512 i8)
+shared float s_w1_sc[16]; // up to 16 groups of 32
+shared float s_dot[2][128]; // ping-pong [0..64) for row0, [64..128) for row1
+shared float s_red_v[8];
+shared uint s_red_i[8];
+
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+float read_w1_scale(uint sh_idx) {
+    uint widx = pc.w1_sc_word_off + (sh_idx >> 1u);
+    uint word = w1_u4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float read_w2_scale(uint sh_idx) {
+    uint widx = pc.w2_sc_word_off + (sh_idx >> 1u);
+    uint word = w2_u4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float read_w1_f32(uint fidx) {
+    return uintBitsToFloat(w1_u4[fidx >> 2u][fidx & 3u]);
+}
+
+float dot_row_lane(uint v, uint lane, uint n_groups, uint n_u4, uint w2_qs_base) {
+    uint row_u4 = w2_qs_base + v * n_u4;
+    uint sc_base = v * n_groups;
+    float partial = 0.0;
+    for (uint g = lane; g < n_groups; g += 8u) {
+        uvec4 q0 = w2_u4[row_u4 + (g << 1u)];
+        uvec4 q1 = w2_u4[row_u4 + (g << 1u) + 1u];
+        uvec4 e0 = s_w1_q[g << 1u];
+        uvec4 e1 = s_w1_q[(g << 1u) + 1u];
+        int idot = 0;
+        idot = aegon_sdot4_acc(q0.x, e0.x, idot);
+        idot = aegon_sdot4_acc(q0.y, e0.y, idot);
+        idot = aegon_sdot4_acc(q0.z, e0.z, idot);
+        idot = aegon_sdot4_acc(q0.w, e0.w, idot);
+        idot = aegon_sdot4_acc(q1.x, e1.x, idot);
+        idot = aegon_sdot4_acc(q1.y, e1.y, idot);
+        idot = aegon_sdot4_acc(q1.z, e1.z, idot);
+        idot = aegon_sdot4_acc(q1.w, e1.w, idot);
+        float sc = read_w2_scale(sc_base + g) * s_w1_sc[g];
+        partial = fma(float(idot), sc, partial);
+    }
+    return partial;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    uint n_blocks = gl_NumWorkGroups.x;
+
+    uint prev = (pc.step == 0u) ? pc.anchor_tok : io_u32[pc.tok_off + pc.step - 1u];
+    uint n_groups = pc.rank >> 5u;
+    uint n_u4 = n_groups << 1u;
+
+    // 1. Load raw Q8_G32 markov_w1[prev] (packed i8 + f16 scales) into shared memory
+    uint w1_row_u4 = (pc.w1_qs_word_off >> 2u) + prev * n_u4;
+    uint w1_sc_base = prev * n_groups;
+    if (lid < n_u4) {
+        s_w1_q[lid] = w1_u4[w1_row_u4 + lid];
+    }
+    if (lid < n_groups) {
+        s_w1_sc[lid] = read_w1_scale(w1_sc_base + lid);
+    }
+    barrier();
+
+    // 2. WG 0 computes confidence logit and probability for this step
+    if (wg == 0u) {
+        float acc = 0.0;
+        for (uint i = lid; i < pc.hs; i += 64u) {
+            float hv = uintBitsToFloat(act_u32[pc.h_f32_off + i]);
+            acc = fma(hv, read_w1_f32(pc.conf_w_f32_off + i), acc);
+        }
+        uint cw_e_base = pc.conf_w_f32_off + pc.hs;
+        if (lid < n_u4) {
+            uvec4 q = s_w1_q[lid];
+            float sc = s_w1_sc[lid >> 1u] * 127.0;
+            uint b0 = cw_e_base + (lid << 4u);
+            vec4 e0 = unpackSnorm4x8(q.x) * sc;
+            vec4 e1 = unpackSnorm4x8(q.y) * sc;
+            vec4 e2 = unpackSnorm4x8(q.z) * sc;
+            vec4 e3 = unpackSnorm4x8(q.w) * sc;
+            acc += dot(e0, vec4(read_w1_f32(b0 + 0u), read_w1_f32(b0 + 1u), read_w1_f32(b0 + 2u), read_w1_f32(b0 + 3u)));
+            acc += dot(e1, vec4(read_w1_f32(b0 + 4u), read_w1_f32(b0 + 5u), read_w1_f32(b0 + 6u), read_w1_f32(b0 + 7u)));
+            acc += dot(e2, vec4(read_w1_f32(b0 + 8u), read_w1_f32(b0 + 9u), read_w1_f32(b0 + 10u), read_w1_f32(b0 + 11u)));
+            acc += dot(e3, vec4(read_w1_f32(b0 + 12u), read_w1_f32(b0 + 13u), read_w1_f32(b0 + 14u), read_w1_f32(b0 + 15u)));
+        }
+        s_dot[0][lid] = acc;
+        barrier();
+        for (uint st = 32u; st > 0u; st >>= 1u) {
+            if (lid < st) {
+                s_dot[0][lid] += s_dot[0][lid + st];
+            }
+            barrier();
+        }
+        if (lid == 0u) {
+            float logit = s_dot[0][0] + read_w1_f32(pc.conf_b_f32_off);
+            float prob = 1.0 / (1.0 + exp(-clamp(logit, -88.0, 88.0)));
+            io_u32[pc.conf_logit_off + pc.step] = floatBitsToUint(logit);
+            io_u32[pc.conf_prob_off + pc.step] = floatBitsToUint(prob);
+        }
+        barrier();
+    }
+
+    // 3. Coalesced 8-lanes-per-row DP4A scan with 2-row MLP and ping-pong shared buffers (1 barrier / 16 rows)
+    uint row_in_wg = lid >> 3u; // 0..7
+    uint lane = lid & 7u;       // 0..7
+    uint stride = n_blocks * 16u;
+    uint w2_qs_base = pc.w2_qs_word_off >> 2u;
+
+    float best_v = -3.402823466e38;
+    uint best_i = 0xFFFFFFFFu;
+    uint ping = 0u;
+
+    for (uint v_base = wg * 16u; v_base < pc.vocab; v_base += stride) {
+        uint v0 = v_base + row_in_wg;
+        uint v1 = v_base + 8u + row_in_wg;
+        float p0 = (v0 < pc.vocab) ? dot_row_lane(v0, lane, n_groups, n_u4, w2_qs_base) : 0.0;
+        float p1 = (v1 < pc.vocab) ? dot_row_lane(v1, lane, n_groups, n_u4, w2_qs_base) : 0.0;
+        s_dot[ping][lid] = p0;
+        s_dot[ping][64u + lid] = p1;
+        barrier();
+
+        if (lane == 0u) {
+            uint b0 = row_in_wg << 3u;
+            if (v0 < pc.vocab) {
+                float md0 = ((s_dot[ping][b0 + 0u] + s_dot[ping][b0 + 1u]) + (s_dot[ping][b0 + 2u] + s_dot[ping][b0 + 3u]))
+                          + ((s_dot[ping][b0 + 4u] + s_dot[ping][b0 + 5u]) + (s_dot[ping][b0 + 6u] + s_dot[ping][b0 + 7u]));
+                float sc0 = base_logits[pc.base_off + v0] + md0;
+                if (best_i == 0xFFFFFFFFu || sc0 > best_v || (sc0 == best_v && v0 < best_i)) {
+                    best_v = sc0;
+                    best_i = v0;
+                }
+            }
+            if (v1 < pc.vocab) {
+                uint b1 = 64u + b0;
+                float md1 = ((s_dot[ping][b1 + 0u] + s_dot[ping][b1 + 1u]) + (s_dot[ping][b1 + 2u] + s_dot[ping][b1 + 3u]))
+                          + ((s_dot[ping][b1 + 4u] + s_dot[ping][b1 + 5u]) + (s_dot[ping][b1 + 6u] + s_dot[ping][b1 + 7u]));
+                float sc1 = base_logits[pc.base_off + v1] + md1;
+                if (best_i == 0xFFFFFFFFu || sc1 > best_v || (sc1 == best_v && v1 < best_i)) {
+                    best_v = sc1;
+                    best_i = v1;
+                }
+            }
+        }
+        ping ^= 1u;
+    }
+
+    if (lane == 0u) {
+        s_red_v[row_in_wg] = best_v;
+        s_red_i[row_in_wg] = best_i;
+    }
+    barrier();
+
+    if (lid == 0u) {
+        float bv = s_red_v[0];
+        uint bi = s_red_i[0];
+        for (uint r = 1u; r < 8u; r++) {
+            float rv = s_red_v[r];
+            uint ri = s_red_i[r];
+            if (ri != 0xFFFFFFFFu && (bi == 0xFFFFFFFFu || rv > bv || (rv == bv && ri < bi))) {
+                bv = rv;
+                bi = ri;
+            }
+        }
+        act_u32[pc.s1_val_off + wg] = floatBitsToUint(bv);
+        act_u32[pc.s1_idx_off + wg] = bi;
+    }
+}

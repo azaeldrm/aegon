@@ -1,6 +1,7 @@
 //! Zero-SDK Qualcomm Hexagon v75 CDSP backend (`dlopen("libcdsprpc.so")`).
 //! Full persistent 4-HVX + 8 MB VTCM Gemma 4, Qwen3.5, and Qwen4 MoE DSP kernels.
 
+pub mod dspark_dsp;
 pub mod fastrpc;
 pub mod gemma4_dsp;
 pub mod mtp_gemma4_dsp;
@@ -9,11 +10,15 @@ pub mod qwen35_dsp;
 pub mod qwen4_moe_dsp;
 pub mod step_link;
 
+pub use dspark_dsp::{DSparkHexagonConfig, DSparkHexagonDrafter};
+pub use fastrpc::rpcmem_alloc_count;
 pub use gemma4_dsp::MtpKvSlots;
 
-pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession, planned_gemma4_hexagon_bytes};
 pub use mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
+pub use qwen35_dsp::planned_qwen35_hexagon_bytes;
+pub use qwen4_moe_dsp::planned_qwen4_moe_hexagon_bytes;
 
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::quant::{

@@ -8,6 +8,7 @@ use aegon_core::quant::f16_to_f32;
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
 use aegon_cpu::qwen35::{Qwen35CpuModel, Qwen35CpuSession};
+use aegon_cpu::test_ref::{RefKeyBuilder, get_or_compute};
 use aegon_vulkan::gemma4_vk::{Gemma4VulkanModel, Gemma4VulkanSession, MtpKvSlots};
 use aegon_vulkan::qwen35_vk::{Qwen35VulkanModel, Qwen35VulkanSession};
 
@@ -108,9 +109,8 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
         return;
     }
     let w_vk = WeightSource::open(Path::new(QWEN2B_Q4_PATH)).unwrap();
-    let w_cpu = WeightSource::open(Path::new(QWEN2B_Q4_PATH)).unwrap();
+    let w_head = WeightSource::open(Path::new(QWEN2B_Q4_PATH)).unwrap();
     let vk_model = Arc::new(Qwen35VulkanModel::load(w_vk, 256).unwrap());
-    let cpu_model = Arc::new(Qwen35CpuModel::load(w_cpu).unwrap());
     let hs = vk_model.cfg.hidden_size;
 
     let prompt = "<|im_start|>user\nTell me why the sky is blue.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n";
@@ -118,7 +118,6 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
     assert!(ids.len() >= 10);
 
     let mut vk_sess = Qwen35VulkanSession::new(Arc::clone(&vk_model), 256).unwrap();
-    let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), 256, 4);
 
     // 1. Default window == 0: zero-cost off, prefill_hidden returns empty
     vk_sess.prefill_tokens(&ids).unwrap();
@@ -126,26 +125,14 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
     assert_eq!(fp0, 0);
     assert!(sl0.is_empty());
     let prefill_last_h = vk_sess.verify_hidden(0).to_vec();
+    let prefill_vk_logits = vk_sess.logits.clone();
     assert_eq!(prefill_last_h.len(), hs);
 
-    // Run CPU session on the exact same prompt tokens
-    for (i, &tid) in ids.iter().enumerate() {
-        cpu_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
-    }
-    let lm_name = if cpu_model.weights.has_tensor("output.weight") {
+    let lm_name = if w_head.has_tensor("output.weight") {
         "output.weight"
     } else {
         "token_embd.weight"
     };
-    check_hidden_against_logits_cpu(
-        &cpu_model.weights,
-        lm_name,
-        &prefill_last_h,
-        &vk_sess.logits,
-        &cpu_sess.logits,
-        0.0,
-        "qwen35 prefill last verify_hidden(0)",
-    );
 
     // 2. Test set_prefill_hidden_window(n) with n = 5 and compare each captured hidden state
     //    against sequential forward_token verify_hidden(0)!
@@ -188,31 +175,86 @@ fn test_qwen35_mtp_hooks_vs_cpu() {
     }
     let mut out_logits = Vec::new();
     vk_sess.forward_verify_batch(&draft, &mut out_logits).unwrap();
+    let ver_h0 = vk_sess.verify_hidden(0).to_vec();
+    let ver_h1 = vk_sess.verify_hidden(1).to_vec();
 
-    // Advance CPU on the first 2 tokens (keep = 2) and check verify_hidden(0) and verify_hidden(1)
-    for row in 0..2 {
-        cpu_sess.forward_token(draft[row], true).unwrap();
-        check_hidden_against_logits_cpu(
-            &cpu_model.weights,
-            lm_name,
-            vk_sess.verify_hidden(row),
-            &out_logits[row],
-            &cpu_sess.logits,
-            0.0,
-            &format!("qwen35 verify_hidden({row})"),
-        );
-    }
-    // Partial accept keep=2 of 4, then run another token and verify hidden still matches CPU!
+    // Partial accept keep=2 of 4, then run another token
     vk_sess.commit_verify(4, 2).unwrap();
     cur = argmax(&out_logits[1]);
     vk_sess.forward_token(cur, true).unwrap();
-    cpu_sess.forward_token(cur, true).unwrap();
+    let post_h = vk_sess.verify_hidden(0).to_vec();
+    let post_vk_logits = vk_sess.logits.clone();
+
+    // Load or compute CPU reference logits for prefill, verify[0..2], and post-partial-accept
+    let mut kb = RefKeyBuilder::new("mtp_hooks::qwen35_cpu_ref");
+    kb.field_path("model", Path::new(QWEN2B_Q4_PATH))
+        .field_u64("max_ctx", 256)
+        .field_u32_slice("ids", &ids)
+        .field_u32_slice("draft_keep", &draft[..2])
+        .field_u64("cur", cur as u64);
+    let key = kb.finish();
+
+    let (cpu_prefill_logits, cpu_ver0_logits, cpu_ver1_logits, cpu_post_logits) = get_or_compute(
+        "mtp_hooks",
+        &key,
+        |(a, b, c, d): &(Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>), w| {
+            w.write_f32_slice(a);
+            w.write_f32_slice(b);
+            w.write_f32_slice(c);
+            w.write_f32_slice(d);
+        },
+        |r| Some((r.read_f32_vec()?, r.read_f32_vec()?, r.read_f32_vec()?, r.read_f32_vec()?)),
+        || {
+            let w_cpu = WeightSource::open(Path::new(QWEN2B_Q4_PATH)).unwrap();
+            let cpu_model = Arc::new(Qwen35CpuModel::load(w_cpu).unwrap());
+            let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), 256, 4);
+            for (i, &tid) in ids.iter().enumerate() {
+                cpu_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
+            }
+            let pf_l = cpu_sess.logits.clone();
+            cpu_sess.forward_token(draft[0], true).unwrap();
+            let v0_l = cpu_sess.logits.clone();
+            cpu_sess.forward_token(draft[1], true).unwrap();
+            let v1_l = cpu_sess.logits.clone();
+            cpu_sess.forward_token(cur, true).unwrap();
+            let post_l = cpu_sess.logits.clone();
+            (pf_l, v0_l, v1_l, post_l)
+        },
+    );
+
     check_hidden_against_logits_cpu(
-        &cpu_model.weights,
+        &w_head,
         lm_name,
-        vk_sess.verify_hidden(0),
-        &vk_sess.logits,
-        &cpu_sess.logits,
+        &prefill_last_h,
+        &prefill_vk_logits,
+        &cpu_prefill_logits,
+        0.0,
+        "qwen35 prefill last verify_hidden(0)",
+    );
+    check_hidden_against_logits_cpu(
+        &w_head,
+        lm_name,
+        &ver_h0,
+        &out_logits[0],
+        &cpu_ver0_logits,
+        0.0,
+        "qwen35 verify_hidden(0)",
+    );
+    check_hidden_against_logits_cpu(
+        &w_head,
+        lm_name,
+        &ver_h1,
+        &out_logits[1],
+        &cpu_ver1_logits,
+        0.0,
+        "qwen35 verify_hidden(1)",
+    );
+    check_hidden_against_logits_cpu(
+        &w_head,
+        lm_name,
+        &post_h,
+        &post_vk_logits,
+        &cpu_post_logits,
         0.0,
         "qwen35 post-partial-accept verify_hidden(0)",
     );
@@ -253,10 +295,9 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         return;
     }
     let w_vk = WeightSource::open(Path::new(path)).unwrap();
-    let w_cpu = WeightSource::open(Path::new(path)).unwrap();
+    let w_head = WeightSource::open(Path::new(path)).unwrap();
     let max_ctx = if test_wrap_evict { 640 } else { 256 };
     let vk_model = Arc::new(Gemma4VulkanModel::load(w_vk, max_ctx).unwrap());
-    let cpu_model = Arc::new(Gemma4CpuModel::load(w_cpu).unwrap());
     let cfg = &vk_model.cfg;
     let first_shared = cfg.first_kv_shared_layer();
     let last_sliding = (0..first_shared)
@@ -272,47 +313,166 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
     let ids = vk_model.tokenizer.encode(prompt, true);
 
     let mut vk_sess = Gemma4VulkanSession::new(Arc::clone(&vk_model), max_ctx, 4).unwrap();
-    let mut cpu_sess = Gemma4CpuSession::new(Arc::clone(&cpu_model), max_ctx, 4);
 
     vk_sess.prefill_tokens(&ids).unwrap();
-    for (i, &tid) in ids.iter().enumerate() {
-        cpu_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
+    let pf_vk_hidden = vk_sess.verify_hidden(0).to_vec();
+    let pf_vk_logits = vk_sess.logits.clone();
+
+    let from = ids.len() - 4;
+    let to = ids.len();
+    let mut pf_slots = MtpKvSlots::default();
+    vk_sess.read_mtp_kv(from, to, &mut pf_slots).unwrap();
+
+    let mut vk_state = HandoffState::default();
+    vk_sess.export_state(&mut vk_state).unwrap();
+    let (pf_vk_sk, pf_vk_sv) = extract_cpu_kv_slots(&vk_state, last_sliding, from, to);
+    let (pf_vk_fk, pf_vk_fv) = extract_cpu_kv_slots(&vk_state, last_full, from, to);
+
+    // 3. Verify batch B=4, partial accept keep=2, then continue with 2 more tokens
+    let cur = argmax(&vk_sess.logits);
+    let draft = [
+        cur,
+        (cur + 11) % (cfg.vocab_size as u32),
+        (cur + 23) % (cfg.vocab_size as u32),
+        (cur + 37) % (cfg.vocab_size as u32),
+    ];
+    let mut out_logits = Vec::new();
+    vk_sess.forward_verify_batch(&draft, &mut out_logits).unwrap();
+    let ver_h0 = vk_sess.verify_hidden(0).to_vec();
+    let ver_h1 = vk_sess.verify_hidden(1).to_vec();
+
+    vk_sess.commit_verify(4, 2).unwrap();
+    assert_eq!(vk_sess.pos, ids.len() + 2);
+
+    let next0 = argmax(&out_logits[1]);
+    vk_sess.forward_token(next0, true).unwrap();
+    let next1 = argmax(&vk_sess.logits);
+    vk_sess.forward_token(next1, true).unwrap();
+
+    let p_end = vk_sess.pos;
+    let p_start = p_end - 4;
+    let mut slots = MtpKvSlots::default();
+    vk_sess.read_mtp_kv(p_start, p_end, &mut slots).unwrap();
+    vk_sess.export_state(&mut vk_state).unwrap();
+    let (post_vk_sk, post_vk_sv) = extract_cpu_kv_slots(&vk_state, last_sliding, p_start, p_end);
+    let (post_vk_fk, post_vk_fv) = extract_cpu_kv_slots(&vk_state, last_full, p_start, p_end);
+
+    // Load or compute CPU reference outputs
+    struct Gemma4HooksCpuRef {
+        pf_logits: Vec<f32>,
+        pf_sk: Vec<f32>,
+        pf_sv: Vec<f32>,
+        pf_fk: Vec<f32>,
+        pf_fv: Vec<f32>,
+        ver0_logits: Vec<f32>,
+        ver1_logits: Vec<f32>,
+        post_sk: Vec<f32>,
+        post_sv: Vec<f32>,
+        post_fk: Vec<f32>,
+        post_fv: Vec<f32>,
     }
+
+    let mut kb = RefKeyBuilder::new("mtp_hooks::gemma4_cpu_ref");
+    kb.field_path("model", Path::new(path))
+        .field_u64("max_ctx", max_ctx as u64)
+        .field_u32_slice("ids", &ids)
+        .field_u64("from", from as u64)
+        .field_u64("to", to as u64)
+        .field_u32_slice("draft_keep", &draft[..2])
+        .field_u64("next0", next0 as u64)
+        .field_u64("next1", next1 as u64)
+        .field_u64("p_start", p_start as u64)
+        .field_u64("p_end", p_end as u64);
+    let key = kb.finish();
+
+    let cpu_ref = get_or_compute(
+        "mtp_hooks",
+        &key,
+        |v: &Gemma4HooksCpuRef, w| {
+            w.write_f32_slice(&v.pf_logits);
+            w.write_f32_slice(&v.pf_sk);
+            w.write_f32_slice(&v.pf_sv);
+            w.write_f32_slice(&v.pf_fk);
+            w.write_f32_slice(&v.pf_fv);
+            w.write_f32_slice(&v.ver0_logits);
+            w.write_f32_slice(&v.ver1_logits);
+            w.write_f32_slice(&v.post_sk);
+            w.write_f32_slice(&v.post_sv);
+            w.write_f32_slice(&v.post_fk);
+            w.write_f32_slice(&v.post_fv);
+        },
+        |r| {
+            Some(Gemma4HooksCpuRef {
+                pf_logits: r.read_f32_vec()?,
+                pf_sk: r.read_f32_vec()?,
+                pf_sv: r.read_f32_vec()?,
+                pf_fk: r.read_f32_vec()?,
+                pf_fv: r.read_f32_vec()?,
+                ver0_logits: r.read_f32_vec()?,
+                ver1_logits: r.read_f32_vec()?,
+                post_sk: r.read_f32_vec()?,
+                post_sv: r.read_f32_vec()?,
+                post_fk: r.read_f32_vec()?,
+                post_fv: r.read_f32_vec()?,
+            })
+        },
+        || {
+            let w_cpu = WeightSource::open(Path::new(path)).unwrap();
+            let cpu_model = Arc::new(Gemma4CpuModel::load(w_cpu).unwrap());
+            let mut cpu_sess = Gemma4CpuSession::new(Arc::clone(&cpu_model), max_ctx, 4);
+            for (i, &tid) in ids.iter().enumerate() {
+                cpu_sess.forward_token(tid, i + 1 == ids.len()).unwrap();
+            }
+            let pf_logits = cpu_sess.logits.clone();
+            let mut cpu_state = HandoffState::default();
+            cpu_sess.export_state(&mut cpu_state).unwrap();
+            let (pf_sk, pf_sv) = extract_cpu_kv_slots(&cpu_state, last_sliding, from, to);
+            let (pf_fk, pf_fv) = extract_cpu_kv_slots(&cpu_state, last_full, from, to);
+
+            cpu_sess.forward_token(draft[0], true).unwrap();
+            let ver0_logits = cpu_sess.logits.clone();
+            cpu_sess.forward_token(draft[1], true).unwrap();
+            let ver1_logits = cpu_sess.logits.clone();
+            cpu_sess.forward_token(next0, true).unwrap();
+            cpu_sess.forward_token(next1, true).unwrap();
+            cpu_sess.export_state(&mut cpu_state).unwrap();
+            let (post_sk, post_sv) = extract_cpu_kv_slots(&cpu_state, last_sliding, p_start, p_end);
+            let (post_fk, post_fv) = extract_cpu_kv_slots(&cpu_state, last_full, p_start, p_end);
+            Gemma4HooksCpuRef {
+                pf_logits,
+                pf_sk,
+                pf_sv,
+                pf_fk,
+                pf_fv,
+                ver0_logits,
+                ver1_logits,
+                post_sk,
+                post_sv,
+                post_fk,
+                post_fv,
+            }
+        },
+    );
 
     // 1. Check verify_hidden(0) after prefill
     check_hidden_against_logits_cpu(
-        &cpu_model.weights,
+        &w_head,
         "embed",
-        vk_sess.verify_hidden(0),
-        &vk_sess.logits,
-        &cpu_sess.logits,
+        &pf_vk_hidden,
+        &pf_vk_logits,
+        &cpu_ref.pf_logits,
         cfg.final_logit_softcapping,
         &format!("gemma4 {path} prefill verify_hidden(0)"),
     );
 
     // 2. Check read_mtp_kv on last 4 prefill slots against Gemma4CpuSession
-    let mut cpu_state = HandoffState::default();
-    cpu_sess.export_state(&mut cpu_state).unwrap();
-    let from = ids.len() - 4;
-    let to = ids.len();
-    let mut slots = MtpKvSlots::default();
-    vk_sess.read_mtp_kv(from, to, &mut slots).unwrap();
-
-    let (cpu_sk, cpu_sv) = extract_cpu_kv_slots(&cpu_state, last_sliding, from, to);
-    let (cpu_fk, cpu_fv) = extract_cpu_kv_slots(&cpu_state, last_full, from, to);
-
     let is_aegon = path.ends_with(".aegon");
     let kv_cpu_tol = if is_aegon { 0.995 } else { 0.975 };
-    let mut vk_state = HandoffState::default();
-    vk_sess.export_state(&mut vk_state).unwrap();
-    let (vk_sk, vk_sv) = extract_cpu_kv_slots(&vk_state, last_sliding, from, to);
-    let (vk_fk, vk_fv) = extract_cpu_kv_slots(&vk_state, last_full, from, to);
-
     for (tag, vk_v, cpu_v, self_v) in [
-        ("sliding_k", &slots.sliding_k, &cpu_sk, &vk_sk),
-        ("sliding_v", &slots.sliding_v, &cpu_sv, &vk_sv),
-        ("full_k", &slots.full_k, &cpu_fk, &vk_fk),
-        ("full_v", &slots.full_v, &cpu_fv, &vk_fv),
+        ("sliding_k", &pf_slots.sliding_k, &cpu_ref.pf_sk, &pf_vk_sk),
+        ("sliding_v", &pf_slots.sliding_v, &cpu_ref.pf_sv, &pf_vk_sv),
+        ("full_k", &pf_slots.full_k, &cpu_ref.pf_fk, &pf_vk_fk),
+        ("full_v", &pf_slots.full_v, &cpu_ref.pf_fv, &pf_vk_fv),
     ] {
         let cos_self = cosine_sim(vk_v, self_v);
         assert!(
@@ -327,54 +487,32 @@ fn run_gemma4_mtp_hooks_check(path: &str, test_wrap_evict: bool) {
         );
     }
 
-    // 3. Verify batch B=4, partial accept keep=2, then continue with B=3 (keep=3)
-    let cur = argmax(&vk_sess.logits);
-    let draft = [
-        cur,
-        (cur + 11) % (cfg.vocab_size as u32),
-        (cur + 23) % (cfg.vocab_size as u32),
-        (cur + 37) % (cfg.vocab_size as u32),
-    ];
-    let mut out_logits = Vec::new();
-    vk_sess.forward_verify_batch(&draft, &mut out_logits).unwrap();
-    for row in 0..2 {
-        cpu_sess.forward_token(draft[row], true).unwrap();
-        check_hidden_against_logits_cpu(
-            &cpu_model.weights,
-            "embed",
-            vk_sess.verify_hidden(row),
-            &out_logits[row],
-            &cpu_sess.logits,
-            cfg.final_logit_softcapping,
-            &format!("gemma4 {path} verify_hidden({row})"),
-        );
-    }
-    vk_sess.commit_verify(4, 2).unwrap();
-    assert_eq!(vk_sess.pos, cpu_sess.pos);
-
-    // Continue with 2 more tokens after partial accept so rejected slots (pos, pos+1) get overwritten!
-    let next0 = argmax(&out_logits[1]);
-    vk_sess.forward_token(next0, true).unwrap();
-    cpu_sess.forward_token(next0, true).unwrap();
-    let next1 = argmax(&vk_sess.logits);
-    vk_sess.forward_token(next1, true).unwrap();
-    cpu_sess.forward_token(next1, true).unwrap();
+    // 3b. Check verify_hidden(0..2) against CPU
+    check_hidden_against_logits_cpu(
+        &w_head,
+        "embed",
+        &ver_h0,
+        &out_logits[0],
+        &cpu_ref.ver0_logits,
+        cfg.final_logit_softcapping,
+        &format!("gemma4 {path} verify_hidden(0)"),
+    );
+    check_hidden_against_logits_cpu(
+        &w_head,
+        "embed",
+        &ver_h1,
+        &out_logits[1],
+        &cpu_ref.ver1_logits,
+        cfg.final_logit_softcapping,
+        &format!("gemma4 {path} verify_hidden(1)"),
+    );
 
     // Check read_mtp_kv on the 4 newly committed slots spanning partial accept boundary!
-    let p_end = vk_sess.pos;
-    let p_start = p_end - 4;
-    cpu_sess.export_state(&mut cpu_state).unwrap();
-    vk_sess.read_mtp_kv(p_start, p_end, &mut slots).unwrap();
-    let (cpu_sk, cpu_sv) = extract_cpu_kv_slots(&cpu_state, last_sliding, p_start, p_end);
-    let (cpu_fk, cpu_fv) = extract_cpu_kv_slots(&cpu_state, last_full, p_start, p_end);
-    vk_sess.export_state(&mut vk_state).unwrap();
-    let (vk_sk, vk_sv) = extract_cpu_kv_slots(&vk_state, last_sliding, p_start, p_end);
-    let (vk_fk, vk_fv) = extract_cpu_kv_slots(&vk_state, last_full, p_start, p_end);
     for (tag, vk_v, cpu_v, self_v) in [
-        ("sliding_k", &slots.sliding_k, &cpu_sk, &vk_sk),
-        ("sliding_v", &slots.sliding_v, &cpu_sv, &vk_sv),
-        ("full_k", &slots.full_k, &cpu_fk, &vk_fk),
-        ("full_v", &slots.full_v, &cpu_fv, &vk_fv),
+        ("sliding_k", &slots.sliding_k, &cpu_ref.post_sk, &post_vk_sk),
+        ("sliding_v", &slots.sliding_v, &cpu_ref.post_sv, &post_vk_sv),
+        ("full_k", &slots.full_k, &cpu_ref.post_fk, &post_vk_fk),
+        ("full_v", &slots.full_v, &cpu_ref.post_fv, &post_vk_fv),
     ] {
         let cos_self = cosine_sim(vk_v, self_v);
         assert!(

@@ -112,18 +112,27 @@ void main() {
             ? (q_in_tok + wg * hd * 2u)
             : (q_in_tok + wg * hd);
         uint gate_tok_off = (pc.gate_out_off != 0xFFFFFFFFu) ? (pc.gate_out_off + tok * q_dim) : 0xFFFFFFFFu;
-        float ss = 0.0;
-        for (uint d = lid; d < hd; d += 64u) {
-            float v = in_buf[src_base + d];
-            s_vec[d] = v;
-            ss += v * v;
-            if (gate_tok_off != 0xFFFFFFFFu) {
-                out_buf[gate_tok_off + wg * hd + d] = in_buf[src_base + hd + d];
+        if (pc.q_norm_off != 0xFFFFFFFFu) {
+            float ss = 0.0;
+            for (uint d = lid; d < hd; d += 64u) {
+                float v = in_buf[src_base + d];
+                s_vec[d] = v;
+                ss += v * v;
+                if (gate_tok_off != 0xFFFFFFFFu) {
+                    out_buf[gate_tok_off + wg * hd + d] = in_buf[src_base + hd + d];
+                }
             }
-        }
-        float inv = inversesqrt(wg_sum(ss) / float(hd) + pc.eps);
-        for (uint d = lid; d < hd; d += 64u) {
-            s_vec[d] = s_vec[d] * inv * params[pc.q_norm_off + d];
+            float inv = inversesqrt(wg_sum(ss) / float(hd) + pc.eps);
+            for (uint d = lid; d < hd; d += 64u) {
+                s_vec[d] = s_vec[d] * inv * params[pc.q_norm_off + d];
+            }
+        } else {
+            for (uint d = lid; d < hd; d += 64u) {
+                s_vec[d] = in_buf[src_base + d];
+                if (gate_tok_off != 0xFFFFFFFFu) {
+                    out_buf[gate_tok_off + wg * hd + d] = in_buf[src_base + hd + d];
+                }
+            }
         }
         barrier();
         for (uint i = lid; i < n_ang; i += 64u) {
@@ -150,17 +159,23 @@ void main() {
         uint kh = wg - pc.n_heads;
         if (kh >= pc.n_kv) return;
 
-        // 1. K norm + RoPE -> Q8_G32 kv_k[slot]
+        // 1. Optional K norm + RoPE -> Q8_G32 kv_k[slot]
         uint k_src = pc.k_in_off + tok * pc.kv_stride + kh * hd;
-        float ss = 0.0;
-        for (uint d = lid; d < hd; d += 64u) {
-            float v = in_buf[k_src + d];
-            s_vec[d] = v;
-            ss += v * v;
-        }
-        float inv = inversesqrt(wg_sum(ss) / float(hd) + pc.eps);
-        for (uint d = lid; d < hd; d += 64u) {
-            s_vec[d] = s_vec[d] * inv * params[pc.k_norm_off + d];
+        if (pc.k_norm_off != 0xFFFFFFFFu) {
+            float ss = 0.0;
+            for (uint d = lid; d < hd; d += 64u) {
+                float v = in_buf[k_src + d];
+                s_vec[d] = v;
+                ss += v * v;
+            }
+            float inv = inversesqrt(wg_sum(ss) / float(hd) + pc.eps);
+            for (uint d = lid; d < hd; d += 64u) {
+                s_vec[d] = s_vec[d] * inv * params[pc.k_norm_off + d];
+            }
+        } else {
+            for (uint d = lid; d < hd; d += 64u) {
+                s_vec[d] = in_buf[k_src + d];
+            }
         }
         barrier();
         for (uint i = lid; i < n_ang; i += 64u) {

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config, Qwen4MoeConfig};
-use crate::format::{AEGON_MAGIC, AegonFile, ArchId, DType};
+use crate::format::{AEGON_MAGIC, AegonFile, ArchId, DATA_ALIGN, DType, align_up};
 use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::quant::{
@@ -143,6 +143,33 @@ fn dequantize_view_row(view: TensorView<'_>, r: usize, dst: &mut [f32]) -> Resul
     }
 }
 
+/// Per-expert byte stride inside a 3D `.aegon` MoE expert tensor (`shape = [num_experts, rows, cols]`).
+/// Every expert starts on a `DATA_ALIGN` (128-byte) boundary and has identical stride.
+#[inline]
+pub fn aegon_expert_matrix_stride(dtype: DType, rows: usize, cols: usize) -> Result<usize, String> {
+    let raw = match dtype {
+        DType::BF16 => rows * cols * 2,
+        DType::Q4G32 => q4_g32_total_bytes(rows, cols),
+        DType::Q3G32 => q3_g32_total_bytes(rows, cols),
+        DType::Q2G32 => q2_g32_total_bytes(rows, cols),
+        DType::Q2G64 => q2_g64_total_bytes(rows, cols),
+        other => return Err(format!("unsupported .aegon 3D expert dtype {other:?}")),
+    };
+    Ok(align_up(raw as u64, DATA_ALIGN) as usize)
+}
+
+/// Metadata and zero-copy byte slice for a 3D `.aegon` MoE expert tensor `[num_experts, rows, cols]`.
+#[derive(Clone, Copy)]
+pub struct AegonExpertTensor<'a> {
+    pub dtype: DType,
+    pub num_experts: usize,
+    pub rows: usize,
+    pub cols: usize,
+    pub expert_stride: usize,
+    pub had_log2: u32,
+    pub bytes: &'a [u8],
+}
+
 impl WeightSource {
     /// Auto-detect `.gguf` vs `.aegon` by magic bytes and open zero-copy `mmap`.
     pub fn open(path: &Path) -> Result<Self, String> {
@@ -167,6 +194,7 @@ impl WeightSource {
                 ArchId::QwenDense => ModelArch::Qwen35,
                 ArchId::QwenMoE => ModelArch::Qwen4Moe,
                 ArchId::Gemma4Text => ModelArch::Gemma4,
+                ArchId::GqaDense => ModelArch::GqaDense,
             },
             Self::Gguf(g) => match g.arch() {
                 Some("qwen35") => ModelArch::Qwen35,
@@ -284,6 +312,22 @@ impl WeightSource {
         }
     }
 
+    /// Exact byte length of a tensor when materialized as `f32` (metadata-only, zero allocation).
+    pub fn f32_vec_bytes(&self, logical_name: &str) -> Result<usize, String> {
+        match self {
+            Self::Aegon(f) => {
+                let (_, bytes) = f.tensor(logical_name)?;
+                Ok(bytes.len())
+            }
+            Self::Gguf(g) => {
+                let gname = Self::map_to_gguf_name(logical_name);
+                let (info, _) = g.tensor(&gname)?;
+                let n: usize = info.dims.iter().map(|&d| d as usize).product();
+                Ok(n.saturating_mul(4))
+            }
+        }
+    }
+
     /// Read a 1D F32 vector (norms, layer_scalar) from either `.aegon` or `.gguf`.
     pub fn read_f32_vec(&self, logical_name: &str) -> Result<Vec<f32>, String> {
         match self {
@@ -313,6 +357,12 @@ impl WeightSource {
                 let rows = e.shape[0] as usize;
                 let cols = e.shape[1] as usize;
                 match e.dtype {
+                    DType::BF16 => Ok(TensorView::Gguf {
+                        ggml_type: GgmlType::BF16,
+                        bytes,
+                        rows,
+                        cols,
+                    }),
                     DType::Q3G32 => Ok(TensorView::AegonQ3Soa { bytes, rows, cols }),
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
@@ -386,7 +436,42 @@ impl WeightSource {
         }
     }
 
-    /// Zero-copy 2D `[rows, cols]` slice of a 3D MoE expert tensor `[cols, rows, num_experts]`.
+    /// Inspect a 3D `.aegon` MoE expert tensor `[num_experts, rows, cols]` with contiguous
+    /// equally-sized experts addressed by `expert_idx * expert_stride`.
+    pub fn aegon_expert_tensor(&self, name: &str) -> Result<AegonExpertTensor<'_>, String> {
+        let Self::Aegon(f) = self else {
+            return Err(format!("'{name}' is not in an .aegon archive"));
+        };
+        let (e, bytes) = f.tensor(name)?;
+        if e.ndim != 3 {
+            return Err(format!(
+                ".aegon tensor '{name}' expected 3D [num_experts, rows, cols], got ndim={}",
+                e.ndim
+            ));
+        }
+        let num_experts = e.shape[0] as usize;
+        let rows = e.shape[1] as usize;
+        let cols = e.shape[2] as usize;
+        let expert_stride = aegon_expert_matrix_stride(e.dtype, rows, cols)?;
+        if num_experts.checked_mul(expert_stride) != Some(bytes.len()) {
+            return Err(format!(
+                ".aegon tensor '{name}' size {} != num_experts({num_experts}) * stride({expert_stride})",
+                bytes.len()
+            ));
+        }
+        Ok(AegonExpertTensor {
+            dtype: e.dtype,
+            num_experts,
+            rows,
+            cols,
+            expert_stride,
+            had_log2: e.had_log2(),
+            bytes,
+        })
+    }
+
+    /// Zero-copy 2D `[rows, cols]` slice of a 3D MoE expert tensor
+    /// (`[cols, rows, num_experts]` in GGUF; `[num_experts, rows, cols]` in `.aegon`).
     pub fn expert_matrix(&self, gguf_name: &str, expert_idx: usize) -> Result<TensorView<'_>, String> {
         match self {
             Self::Gguf(g) => {
@@ -412,7 +497,50 @@ impl WeightSource {
                     cols,
                 })
             }
-            Self::Aegon(_) => Err(format!("3D expert tensors unsupported in .aegon ('{gguf_name}')")),
+            Self::Aegon(_) => {
+                let t = self.aegon_expert_tensor(gguf_name)?;
+                if expert_idx >= t.num_experts {
+                    return Err(format!(
+                        "expert_idx {expert_idx} out of range for '{gguf_name}' ({})",
+                        t.num_experts
+                    ));
+                }
+                let start = expert_idx * t.expert_stride;
+                let slice = &t.bytes[start..start + t.expert_stride];
+                let rows = t.rows;
+                let cols = t.cols;
+                match t.dtype {
+                    DType::BF16 => Ok(TensorView::Gguf {
+                        ggml_type: GgmlType::BF16,
+                        bytes: &slice[..rows * cols * 2],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q4G32 => Ok(TensorView::AegonQ4Soa {
+                        bytes: &slice[..q4_g32_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q3G32 => Ok(TensorView::AegonQ3Soa {
+                        bytes: &slice[..q3_g32_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa {
+                        bytes: &slice[..q2_g32_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa {
+                        bytes: &slice[..q2_g64_total_bytes(rows, cols)],
+                        rows,
+                        cols,
+                    }),
+                    other => Err(format!(
+                        "unsupported .aegon 3D expert dtype {other:?} in '{gguf_name}'"
+                    )),
+                }
+            }
         }
     }
 
@@ -1430,6 +1558,11 @@ fn qwen35_config_from_gguf(g: &GgufFile) -> Result<Qwen35Config, String> {
         ssm_inner_size,
         tie_word_embeddings,
         eos_token_ids,
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: Qwen35Config::default_attention_scale(head_dim),
+        moe: None,
+        conv_mix: None,
     })
 }
 

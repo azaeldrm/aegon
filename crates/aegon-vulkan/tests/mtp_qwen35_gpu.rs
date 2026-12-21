@@ -24,6 +24,7 @@ use aegon_core::quant::{
 };
 use aegon_core::weights::WeightSource;
 use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35MtpConfig, Qwen35MtpDrafter};
+use aegon_cpu::test_ref::{RefKeyBuilder, Sha256, get_or_compute};
 use aegon_vulkan::mtp_qwen35_vk::{
     Qwen35MtpGpuConfig, Qwen35MtpVulkanDrafter, Qwen35TargetHeadGpu,
 };
@@ -936,48 +937,111 @@ fn eval_real_model(
     }
     drop(sess);
 
-    // 2. Run CPU reference (FastQwen35MtpDrafter: Q8_G32 + 64K + extra).
-    let mut cpu = FastQwen35MtpDrafter::load_for_target(
-        draft_dir,
-        &model.cfg,
-        ws,
-        FastQwen35MtpDrafter::RECOMMENDED_QUANT,
-        FastQwen35MtpDrafter::RECOMMENDED_SHORTLIST_N,
-        max_ctx,
-        4,
-    )
-    .unwrap();
-
-    let mut cpu_top1_per_pos: Vec<u32> = Vec::new();
-    let mut cpu_eval = EvalResult::default();
-    let (mut d_ids, mut d_conf) = (Vec::new(), Vec::new());
-
+    // 2. Run CPU reference (FastQwen35MtpDrafter: Q8_G32 + 64K + extra), cached by trace + oracle hash.
+    let mut trace_hasher = Sha256::new();
     for tr in &traces {
-        let win_toks = &tr.prompt_ids[tr.first_pos..];
-        cpu.prefill_prompt_window(&tr.prompt_ids, tr.first_pos, win_toks, &tr.prefill_h, true)
-            .unwrap();
-        let eval_steps = gen_steps - 8;
-        for step in 0..eval_steps {
-            cpu.draft(tr.gen_toks[step], &tr.gen_hids[step], 8, &mut d_ids, &mut d_conf)
-                .unwrap();
-            cpu_top1_per_pos.push(d_ids[0]);
-            cpu_eval.n_pos += 1;
-            let mut acc = 0usize;
-            for j in 0..8 {
-                if d_ids[j] == tr.gen_toks[step + 1 + j] {
-                    acc += 1;
-                } else {
-                    break;
-                }
+        trace_hasher.update(&(tr.prompt_ids.len() as u64).to_le_bytes());
+        for &id in &tr.prompt_ids {
+            trace_hasher.update(&id.to_le_bytes());
+        }
+        trace_hasher.update(&(tr.first_pos as u64).to_le_bytes());
+        trace_hasher.update(&(tr.prefill_h.len() as u64).to_le_bytes());
+        for &v in &tr.prefill_h {
+            trace_hasher.update(&v.to_bits().to_le_bytes());
+        }
+        trace_hasher.update(&(tr.gen_toks.len() as u64).to_le_bytes());
+        for &id in &tr.gen_toks {
+            trace_hasher.update(&id.to_le_bytes());
+        }
+        trace_hasher.update(&(tr.gen_hids.len() as u64).to_le_bytes());
+        for hv in &tr.gen_hids {
+            trace_hasher.update(&(hv.len() as u64).to_le_bytes());
+            for &v in hv {
+                trace_hasher.update(&v.to_bits().to_le_bytes());
             }
-            if acc >= 1 {
-                cpu_eval.p1 += 1;
-            }
-            cpu_eval.acc_k3 += acc.min(3);
-            cpu_eval.acc_k5 += acc.min(5);
-            cpu_eval.acc_k8 += acc.min(8);
         }
     }
+    let trace_digest = trace_hasher.finalize();
+    let mut kb = RefKeyBuilder::new("mtp_qwen35_gpu::eval_real_model_cpu");
+    kb.field_path("model", Path::new(model_path))
+        .field_path("draft_dir", Path::new(draft_dir))
+        .field_u64("max_ctx", max_ctx as u64)
+        .field_u64("gen_steps", gen_steps as u64)
+        .field_u64("quant", FastQwen35MtpDrafter::RECOMMENDED_QUANT as u64)
+        .field_u64("shortlist_n", FastQwen35MtpDrafter::RECOMMENDED_SHORTLIST_N as u64)
+        .field_u64("prompt_win", FastQwen35MtpDrafter::RECOMMENDED_PROMPT_WINDOW as u64)
+        .field_bytes("traces_sha256", &trace_digest);
+    let key = kb.finish();
+
+    let (cpu_top1_per_pos, cpu_eval) = get_or_compute(
+        "mtp_qwen35_gpu",
+        &key,
+        |(top1, ev): &(Vec<u32>, EvalResult), w| {
+            w.write_u32_slice(top1);
+            w.write_usize(ev.n_pos);
+            w.write_usize(ev.p1);
+            w.write_usize(ev.acc_k3);
+            w.write_usize(ev.acc_k5);
+            w.write_usize(ev.acc_k8);
+        },
+        |r| {
+            let top1 = r.read_u32_vec()?;
+            let ev = EvalResult {
+                n_pos: r.read_usize()?,
+                top1_agree: 0,
+                p1: r.read_usize()?,
+                acc_k3: r.read_usize()?,
+                acc_k5: r.read_usize()?,
+                acc_k8: r.read_usize()?,
+            };
+            Some((top1, ev))
+        },
+        || {
+            let mut cpu = FastQwen35MtpDrafter::load_for_target(
+                draft_dir,
+                &model.cfg,
+                ws.clone(),
+                FastQwen35MtpDrafter::RECOMMENDED_QUANT,
+                FastQwen35MtpDrafter::RECOMMENDED_SHORTLIST_N,
+                max_ctx,
+                4,
+            )
+            .unwrap();
+
+            let mut top1_per_pos: Vec<u32> = Vec::new();
+            let mut eval = EvalResult::default();
+            let (mut d_ids, mut d_conf) = (Vec::new(), Vec::new());
+
+            for tr in &traces {
+                let win_toks = &tr.prompt_ids[tr.first_pos..];
+                cpu.prefill_prompt_window(&tr.prompt_ids, tr.first_pos, win_toks, &tr.prefill_h, true)
+                    .unwrap();
+                let eval_steps = gen_steps - 8;
+                for step in 0..eval_steps {
+                    cpu.draft(tr.gen_toks[step], &tr.gen_hids[step], 8, &mut d_ids, &mut d_conf)
+                        .unwrap();
+                    top1_per_pos.push(d_ids[0]);
+                    eval.n_pos += 1;
+                    let mut acc = 0usize;
+                    for j in 0..8 {
+                        if d_ids[j] == tr.gen_toks[step + 1 + j] {
+                            acc += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if acc >= 1 {
+                        eval.p1 += 1;
+                    }
+                    eval.acc_k3 += acc.min(3);
+                    eval.acc_k5 += acc.min(5);
+                    eval.acc_k8 += acc.min(8);
+                }
+            }
+            (top1_per_pos, eval)
+        },
+    );
+    let (mut d_ids, mut d_conf) = (Vec::new(), Vec::new());
 
     let n = cpu_eval.n_pos as f64;
     let cpu_p1 = 100.0 * cpu_eval.p1 as f64 / n;

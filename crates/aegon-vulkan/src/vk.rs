@@ -34,6 +34,203 @@ pub type VkFence = u64;
 pub type VkQueryPool = u64;
 
 const VK_SUCCESS: VkResult = 0;
+const VK_ERROR_DEVICE_LOST: VkResult = -4;
+
+/// Target maximum MACs per single Vulkan queue submission (~80-100 ms at full Adreno 750 clock,
+/// staying well below mobile GPU watchdog / KGSL `ft_long_ib_detect` limits even at 1/5 clock).
+pub const VK_MAX_SUBMIT_MACS: u64 = 40_000_000_000;
+
+/// Approximate device-local scratch allocated by [`VkContext::new`] (`verify_q8_buf` +
+/// `verify_meta_buf` + `attn_scratch_buf` ≈ 4.7 MiB).
+pub const VK_CONTEXT_SCRATCH_BYTES: u64 = 5 * 1024 * 1024;
+
+static VK_ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic count of Vulkan buffer allocations made in this process (used by tests to verify
+/// that a rejected pre-flight memory check performed zero GPU allocations).
+#[inline]
+pub fn vk_alloc_count() -> u64 {
+    VK_ALLOC_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(target_os = "android"))]
+static KEEP_VK_DRIVER_LOADED: std::sync::Once = std::sync::Once::new();
+
+#[cfg(not(target_os = "android"))]
+fn keep_vk_driver_loaded(
+    create_instance: PfnCreateInstance,
+    enum_phys: PfnEnumeratePhysicalDevices,
+    ici: &VkInstanceCreateInfo,
+) {
+    KEEP_VK_DRIVER_LOADED.call_once(|| {
+        let mut idle: VkInstance = ptr::null_mut();
+        if unsafe { create_instance(ici, ptr::null(), &mut idle) } == VK_SUCCESS {
+            let mut n = 0u32;
+            unsafe { enum_phys(idle, &mut n, ptr::null_mut()) };
+        }
+    });
+}
+
+/// Returns `true` when the selected Vulkan physical device's `DEVICE_LOCAL` allocations draw
+/// from pinned system RAM (Android KGSL, `VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU`, or UMA /
+/// Lavapipe), and `false` for discrete GPUs with dedicated VRAM (e.g. desktop NVIDIA/AMD dGPU).
+///
+/// Honors [`aegon_core::mem_guard::ScopedVkUmaOverride`] in tests.
+pub fn vk_device_shares_system_ram() -> bool {
+    if let Some(override_uma) = aegon_core::mem_guard::vk_shares_system_ram_override() {
+        return override_uma;
+    }
+    if cfg!(target_os = "android") {
+        return true;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        probe_vk_device_shares_system_ram_desktop().unwrap_or(false)
+    }
+    #[cfg(target_os = "android")]
+    {
+        true
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn probe_vk_device_shares_system_ram_desktop() -> Result<bool, String> {
+    let mut lib = ptr::null_mut();
+    for name in ["libvulkan.so", "libvulkan.so.1"] {
+        let c = CString::new(name).unwrap();
+        let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
+        if !h.is_null() {
+            lib = h;
+            break;
+        }
+    }
+    if lib.is_null() {
+        return Err("dlopen(libvulkan.so / libvulkan.so.1) failed".into());
+    }
+    let gipa_sym = CString::new("vkGetInstanceProcAddr").unwrap();
+    let gipa_ptr = unsafe { dlsym(lib, gipa_sym.as_ptr()) };
+    if gipa_ptr.is_null() {
+        return Err("dlsym(vkGetInstanceProcAddr) failed".into());
+    }
+    let get_proc: PfnGetInstanceProcAddr = unsafe { std::mem::transmute(gipa_ptr) };
+    let create_instance: PfnCreateInstance =
+        unsafe { load_vk_proc(get_proc, ptr::null_mut(), "vkCreateInstance")? };
+    let app_name = CString::new("aegon").unwrap();
+    let app_info = VkApplicationInfo {
+        s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        p_next: ptr::null(),
+        p_application_name: app_name.as_ptr(),
+        application_version: 1,
+        p_engine_name: app_name.as_ptr(),
+        engine_version: 1,
+        api_version: vk_make_api_version(0, 1, 1, 0),
+    };
+    let ici = VkInstanceCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+        p_next: ptr::null(),
+        flags: 0,
+        p_application_info: &app_info,
+        enabled_layer_count: 0,
+        pp_enabled_layer_names: ptr::null(),
+        enabled_extension_count: 0,
+        pp_enabled_extension_names: ptr::null(),
+    };
+    let mut instance: VkInstance = ptr::null_mut();
+    let rc = unsafe { create_instance(&ici, ptr::null(), &mut instance) };
+    if rc != VK_SUCCESS || instance.is_null() {
+        return Err(format!("vkCreateInstance failed: {rc}"));
+    }
+    let destroy_instance: PfnDestroyInstance =
+        unsafe { load_vk_proc(get_proc, instance, "vkDestroyInstance")? };
+    let enum_phys: PfnEnumeratePhysicalDevices =
+        unsafe { load_vk_proc(get_proc, instance, "vkEnumeratePhysicalDevices")? };
+    let get_phys_props: PfnGetPhysicalDeviceProperties =
+        unsafe { load_vk_proc(get_proc, instance, "vkGetPhysicalDeviceProperties")? };
+    let get_phys_mem: PfnGetPhysicalDeviceMemoryProperties =
+        unsafe { load_vk_proc(get_proc, instance, "vkGetPhysicalDeviceMemoryProperties")? };
+
+    keep_vk_driver_loaded(create_instance, enum_phys, &ici);
+
+    let mut dev_cnt = 0u32;
+    unsafe { enum_phys(instance, &mut dev_cnt, ptr::null_mut()) };
+    if dev_cnt == 0 {
+        unsafe { destroy_instance(instance, ptr::null()) };
+        return Err("no Vulkan physical devices found".into());
+    }
+    let mut phys_devs = vec![ptr::null_mut(); dev_cnt as usize];
+    unsafe { enum_phys(instance, &mut dev_cnt, phys_devs.as_mut_ptr()) };
+
+    let mut best_phys = phys_devs[0];
+    let mut best_rank = 0u32;
+    let mut best_type = 0u32;
+    if let Ok(dev_str) = std::env::var("AEGON_VK_DEVICE") {
+        if let Ok(idx) = dev_str.trim().parse::<usize>() {
+            if idx < phys_devs.len() {
+                let pd = phys_devs[idx];
+                let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+                unsafe { get_phys_props(pd, &mut props) };
+                best_phys = pd;
+                best_type = props.device_type;
+                best_rank = 1;
+            }
+        }
+    }
+    if best_rank == 0 {
+        for &pd in &phys_devs {
+            let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+            unsafe { get_phys_props(pd, &mut props) };
+            let rank = match props.device_type {
+                2 => 40,
+                1 => 30,
+                3 => 20,
+                _ => 10,
+            };
+            if rank > best_rank {
+                best_rank = rank;
+                best_type = props.device_type;
+                best_phys = pd;
+            }
+        }
+    }
+    let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
+    unsafe { get_phys_mem(best_phys, &mut mem_props) };
+    let has_unified_mem = (0..mem_props.memory_type_count as usize).any(|i| {
+        let f = mem_props.memory_types[i].property_flags;
+        (f & (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            == (VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+    });
+    unsafe { destroy_instance(instance, ptr::null()) };
+    // Integrated GPU (1) always shares system RAM; Discrete GPU (2) has dedicated VRAM;
+    // Virtual (3) / CPU / Lavapipe (4) share system RAM when unified memory is reported.
+    Ok(best_type == 1 || (best_type != 2 && has_unified_mem))
+}
+
+/// Metadata-only aligned byte size of a quantized weight matrix in Vulkan SoA layout.
+pub(crate) fn packed_matrix_bytes_u64(
+    weights: &aegon_core::weights::WeightSource,
+    name: &str,
+) -> Result<u64, String> {
+    let sz = if weights.is_q2_g64(name) {
+        weights.q2_g64_soa_size_bytes(name)?
+    } else if weights.is_q2_g32(name) {
+        weights.q2_g32_soa_size_bytes(name)?
+    } else if weights.is_q3_g32(name) {
+        weights.q3_soa_size_bytes(name)?
+    } else {
+        weights.q4_soa_size_bytes(name)?
+    };
+    Ok(aegon_core::format::align_up(sz as u64, aegon_core::format::DATA_ALIGN))
+}
+
+/// Metadata-only aligned byte size of an `f32` vector pushed into a Vulkan slab.
+#[inline]
+pub(crate) fn packed_f32_bytes_u64(elems: usize) -> u64 {
+    aegon_core::format::align_up((elems as u64).saturating_mul(4), aegon_core::format::DATA_ALIGN)
+}
 
 const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
@@ -67,6 +264,7 @@ const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR: u32 = 1000269002;
 const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR: u32 = 1000269003;
 const VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR: u32 = 1000269004;
 const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: u32 = 1000280000;
+const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES: u32 = 1000413000;
 const VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR: VkFlags = 0x0000_0040;
 const VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_BOOL32_KHR: u32 = 0;
 const VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR: u32 = 1;
@@ -128,6 +326,13 @@ struct VkPhysicalDeviceShaderIntegerDotProductFeatures {
     s_type: u32,
     p_next: *mut c_void,
     shader_integer_dot_product: VkBool32,
+}
+
+#[repr(C)]
+struct VkPhysicalDeviceMaintenance4Features {
+    s_type: u32,
+    p_next: *mut c_void,
+    maintenance4: VkBool32,
 }
 
 #[repr(C)]
@@ -677,6 +882,17 @@ const SPV_SOFTCAP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_softcap.
 const SPV_ARGMAX_S1: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_argmax_s1.spv"));
 const SPV_ARGMAX_S2: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_argmax_s2.spv"));
 const SPV_QUANT_ACT_VERIFY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_quant_act_verify.spv"));
+const SPV_MOE_TOPK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_topk.spv"));
+const SPV_MOE_GROUP: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_group.spv"));
+const SPV_MOE_REDUCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_reduce.spv"));
+const SPV_SHORTCONV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_shortconv.spv"));
+const SPV_HEAD_GATE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_head_gate.spv"));
+const SPV_MOE_Q4_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q4_glu.spv"));
+const SPV_MOE_Q4_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q4_down.spv"));
+const SPV_MOE_Q3_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q3_glu.spv"));
+const SPV_MOE_Q3_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q3_down.spv"));
+const SPV_MOE_Q2G32_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q2g32_glu.spv"));
+const SPV_MOE_Q2G32_DOWN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_q2g32_down.spv"));
 const SPV_Q3G32_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a.spv"));
 const SPV_Q3G32_VERIFY_DP4A_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_glu.spv"));
 const SPV_Q4_VERIFY_DP4A: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a.spv"));
@@ -1207,9 +1423,10 @@ pub fn attn_q8_spec_gh(g: u32, heads_per_wg: u32) -> (usize, u32) {
 #[inline]
 pub fn attn_q8_spec_hd(hd: u32) -> Option<usize> {
     match hd {
-        128 => Some(0),
-        256 => Some(1),
-        512 => Some(2),
+        64 => Some(0),
+        128 => Some(1),
+        256 => Some(2),
+        512 => Some(3),
         _ => None,
     }
 }
@@ -1329,6 +1546,204 @@ struct Dp4aB8Pipelines {
     q3_glu: [Option<VkPipelineObj>; 4],
 }
 
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncStage {
+    Compute,
+    Transfer,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug)]
+struct SyncRange {
+    start: u64,
+    end: u64,
+    stage: SyncStage,
+    op: &'static str,
+    /// Optional exclusive partition tag (e.g., MoE expert slab `(e_start, e_end)`):
+    /// two writes with disjoint non-empty `[tag_lo, tag_hi)` are guaranteed disjoint slots.
+    part: Option<(u32, u32)>,
+}
+
+#[cfg(debug_assertions)]
+#[derive(Default)]
+struct SyncRangeTracker {
+    recording: bool,
+    in_flight: bool,
+    dispatches_checked: u64,
+    transfers_checked: u64,
+    reads: FastMap<VkBuffer, Vec<SyncRange>>,
+    writes: FastMap<VkBuffer, Vec<SyncRange>>,
+}
+
+#[cfg(debug_assertions)]
+impl SyncRangeTracker {
+    fn on_begin(&mut self) {
+        assert!(
+            !self.in_flight,
+            "SyncRangeTracker: begin_batch() called while previous submit_async() has not finished wait_fence()"
+        );
+        self.recording = true;
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    fn on_submit(&mut self) {
+        assert!(
+            self.recording,
+            "SyncRangeTracker: submit_async() called without active begin_batch()"
+        );
+        self.recording = false;
+        self.in_flight = true;
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    fn on_split_submit(&mut self) {
+        assert!(
+            self.recording,
+            "SyncRangeTracker: split_submit() called without active begin_batch()"
+        );
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    fn on_wait_fence(&mut self) {
+        self.in_flight = false;
+    }
+
+    fn on_abort_recording(&mut self) {
+        self.recording = false;
+        self.in_flight = false;
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    fn on_free_buffer(&mut self, buf: VkBuffer) {
+        assert!(
+            !self.in_flight,
+            "SyncRangeTracker: free_buffer(0x{buf:x}) called while a GPU batch is still in flight"
+        );
+        self.reads.remove(&buf);
+        self.writes.remove(&buf);
+    }
+
+    fn on_barrier_compute(&mut self) {
+        for v in self.reads.values_mut() {
+            v.retain(|r| r.stage != SyncStage::Compute);
+        }
+        for v in self.writes.values_mut() {
+            v.retain(|w| w.stage != SyncStage::Compute);
+        }
+    }
+
+    fn on_barrier_transfer(&mut self) {
+        self.reads.clear();
+        self.writes.clear();
+    }
+
+    #[inline]
+    fn ranges_overlap(a: &SyncRange, b: &SyncRange) -> bool {
+        if a.start >= b.end || b.start >= a.end {
+            return false;
+        }
+        if let (Some((a0, a1)), Some((b0, b1))) = (a.part, b.part) {
+            if a1 <= b0 || b1 <= a0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn record_op(
+        &mut self,
+        op: &'static str,
+        stage: SyncStage,
+        reads: &[(VkBuffer, u64, u64, u64, Option<(u32, u32)>)],
+        writes: &[(VkBuffer, u64, u64, u64, Option<(u32, u32)>)],
+    ) {
+        assert!(
+            self.recording,
+            "SyncRangeTracker: {op} recorded outside begin_batch()..submit_async()"
+        );
+        match stage {
+            SyncStage::Compute => self.dispatches_checked += 1,
+            SyncStage::Transfer => self.transfers_checked += 1,
+        }
+        for &(buf, buf_sz, start, len, part) in reads {
+            if len == 0 {
+                continue;
+            }
+            let end = start.checked_add(len).expect("SyncRangeTracker: read range overflow");
+            assert!(
+                end <= buf_sz,
+                "SyncRangeTracker OOB READ in {op}: buf=0x{buf:x} range=[{start}..{end}) > buf_size={buf_sz}"
+            );
+            let cur = SyncRange { start, end, stage, op, part };
+            if let Some(prev_ws) = self.writes.get(&buf) {
+                for pw in prev_ws {
+                    assert!(
+                        !Self::ranges_overlap(&cur, pw),
+                        "SyncRangeTracker REAL RAW HAZARD: {op} ({stage:?}) reads buf=0x{buf:x} [{start}..{end}) after unsynced write by {} ({:?}) [{:?}..{:?})",
+                        pw.op, pw.stage, pw.start, pw.end
+                    );
+                }
+            }
+        }
+        for &(buf, buf_sz, start, len, part) in writes {
+            if len == 0 {
+                continue;
+            }
+            let end = start.checked_add(len).expect("SyncRangeTracker: write range overflow");
+            assert!(
+                end <= buf_sz,
+                "SyncRangeTracker OOB WRITE in {op}: buf=0x{buf:x} range=[{start}..{end}) > buf_size={buf_sz}"
+            );
+            let cur = SyncRange { start, end, stage, op, part };
+            if let Some(prev_rs) = self.reads.get(&buf) {
+                for pr in prev_rs {
+                    assert!(
+                        !Self::ranges_overlap(&cur, pr),
+                        "SyncRangeTracker REAL WAR HAZARD: {op} ({stage:?}) writes buf=0x{buf:x} [{start}..{end}) after unsynced read by {} ({:?}) [{:?}..{:?})",
+                        pr.op, pr.stage, pr.start, pr.end
+                    );
+                }
+            }
+            if let Some(prev_ws) = self.writes.get(&buf) {
+                for pw in prev_ws {
+                    assert!(
+                        !Self::ranges_overlap(&cur, pw),
+                        "SyncRangeTracker REAL WAW HAZARD: {op} ({stage:?}) writes buf=0x{buf:x} [{start}..{end}) after unsynced write by {} ({:?}) [{:?}..{:?})",
+                        pw.op, pw.stage, pw.start, pw.end
+                    );
+                }
+            }
+        }
+        for &(buf, _, start, len, part) in reads {
+            if len > 0 {
+                self.reads.entry(buf).or_default().push(SyncRange {
+                    start,
+                    end: start + len,
+                    stage,
+                    op,
+                    part,
+                });
+            }
+        }
+        for &(buf, _, start, len, part) in writes {
+            if len > 0 {
+                self.writes.entry(buf).or_default().push(SyncRange {
+                    start,
+                    end: start + len,
+                    stage,
+                    op,
+                    part,
+                });
+            }
+        }
+    }
+}
+
 pub struct VkContext {
     pub device_name: String,
     pub is_uma: bool,
@@ -1350,7 +1765,13 @@ pub struct VkContext {
     /// System-wide queue priority the driver accepted; `None` is the driver's normal priority.
     pub global_priority: Option<GlobalPriority>,
     cmd_pool: VkCommandPool,
-    cmd_buf: VkCommandBuffer,
+    cmd_bufs: std::sync::Mutex<Vec<VkCommandBuffer>>,
+    active_cmd_buf: std::sync::atomic::AtomicPtr<c_void>,
+    active_cmd_idx: std::sync::atomic::AtomicUsize,
+    device_lost: std::sync::atomic::AtomicBool,
+    has_unwaited_submits: std::sync::atomic::AtomicBool,
+    split_submits: std::sync::atomic::AtomicU64,
+    max_submit_macs_limit: u64,
     fence: VkFence,
     desc_pool: VkDescriptorPool,
     cache_desc_pool: VkDescriptorPool,
@@ -1365,6 +1786,8 @@ pub struct VkContext {
     attn_scratch_buf: VkBuf,
     has_verify_quant: std::sync::atomic::AtomicBool,
     last_verify_quant: std::sync::Mutex<Option<(VkBuffer, u32, u32, u32)>>,
+    #[cfg(debug_assertions)]
+    sync_tracker: std::sync::Mutex<SyncRangeTracker>,
     // Built-in compute pipelines
     pub p_q4_gemv: VkPipelineObj,
     pub p_q4_gemv_flat: VkPipelineObj,
@@ -1402,7 +1825,7 @@ pub struct VkContext {
     pub p_act_mul: VkPipelineObj,
     pub p_attn: VkPipelineObj,
     pub p_attn_q8_old: VkPipelineObj,
-    pub p_attn_q8_new: [[VkPipelineObj; 3]; 3],
+    pub p_attn_q8_new: [[VkPipelineObj; 4]; 3],
     pub p_attn_q8_combine: VkPipelineObj,
     pub p_deltanet: VkPipelineObj,
     pub p_conv_silu: VkPipelineObj,
@@ -1431,6 +1854,17 @@ pub struct VkContext {
     pub p_argmax_s1: VkPipelineObj,
     pub p_argmax_s2: VkPipelineObj,
     pub p_quant_act_verify: VkPipelineObj,
+    pub p_moe_topk: VkPipelineObj,
+    pub p_moe_group: VkPipelineObj,
+    pub p_moe_reduce: VkPipelineObj,
+    pub p_shortconv: VkPipelineObj,
+    pub p_head_gate: VkPipelineObj,
+    pub p_moe_q4_glu: [VkPipelineObj; 2],
+    pub p_moe_q4_down: [VkPipelineObj; 2],
+    pub p_moe_q3_glu: [VkPipelineObj; 2],
+    pub p_moe_q3_down: [VkPipelineObj; 2],
+    pub p_moe_q2g32_glu: [VkPipelineObj; 2],
+    pub p_moe_q2g32_down: [VkPipelineObj; 2],
     // Function pointers
     destroy_instance: PfnDestroyInstance,
     destroy_device: PfnDestroyDevice,
@@ -1460,6 +1894,7 @@ pub struct VkContext {
     reset_desc_pool: PfnResetDescriptorPool,
     update_desc_sets: PfnUpdateDescriptorSets,
     destroy_cmd_pool: PfnDestroyCommandPool,
+    alloc_cmd_bufs: PfnAllocateCommandBuffers,
     reset_cmd_buf: PfnResetCommandBuffer,
     begin_cmd_buf: PfnBeginCommandBuffer,
     end_cmd_buf: PfnEndCommandBuffer,
@@ -1592,14 +2027,7 @@ impl VkContext {
         // cycles in one process, so one idle instance is kept open to keep the driver loaded.
         #[cfg(not(target_os = "android"))]
         {
-            static KEEP_DRIVER_LOADED: std::sync::Once = std::sync::Once::new();
-            KEEP_DRIVER_LOADED.call_once(|| {
-                let mut idle: VkInstance = ptr::null_mut();
-                if unsafe { create_instance(&ici, ptr::null(), &mut idle) } == VK_SUCCESS {
-                    let mut n = 0u32;
-                    unsafe { enum_phys(idle, &mut n, ptr::null_mut()) };
-                }
-            });
+            keep_vk_driver_loaded(create_instance, enum_phys, &ici);
         }
 
         let mut dev_cnt = 0u32;
@@ -1746,6 +2174,11 @@ impl VkContext {
             p_next: ptr::null_mut(),
             shader_integer_dot_product: 0,
         };
+        let mut m4_feat = VkPhysicalDeviceMaintenance4Features {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES,
+            p_next: ptr::null_mut(),
+            maintenance4: 0,
+        };
         let mut f16_feat = VkPhysicalDeviceShaderFloat16Int8Features {
             s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
             p_next: ptr::null_mut(),
@@ -1758,6 +2191,7 @@ impl VkContext {
             pipeline_executable_info: 0,
         };
         let mut has_dp4a = false;
+        let mut has_maintenance4 = false;
         let mut has_f16 = false;
         let mut has_pipe_exec_props = false;
         let can_vk12 = inst_api_ver >= vk_make_api_version(0, 1, 2, 0)
@@ -1773,6 +2207,8 @@ impl VkContext {
                 head = (&mut pep_feat as *mut VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR).cast();
             }
             if can_vk13 {
+                m4_feat.p_next = head;
+                head = (&mut m4_feat as *mut VkPhysicalDeviceMaintenance4Features).cast();
                 dp_feat.p_next = head;
                 head = (&mut dp_feat as *mut VkPhysicalDeviceShaderIntegerDotProductFeatures).cast();
             }
@@ -1793,6 +2229,9 @@ impl VkContext {
                 if dp4a_env_ok && can_vk13 && dp_feat.shader_integer_dot_product != 0 {
                     has_dp4a = true;
                 }
+                if can_vk13 && m4_feat.maintenance4 != 0 {
+                    has_maintenance4 = true;
+                }
                 if ext_has_pipe_exec && pep_feat.pipeline_executable_info != 0 {
                     has_pipe_exec_props = true;
                 }
@@ -1804,12 +2243,18 @@ impl VkContext {
         f16_feat.p_next = ptr::null_mut();
         dp_feat.shader_integer_dot_product = if has_dp4a { 1 } else { 0 };
         dp_feat.p_next = ptr::null_mut();
+        m4_feat.maintenance4 = if has_maintenance4 { 1 } else { 0 };
+        m4_feat.p_next = ptr::null_mut();
         pep_feat.pipeline_executable_info = if has_pipe_exec_props { 1 } else { 0 };
         pep_feat.p_next = ptr::null_mut();
         let mut dev_pnext_mut: *mut c_void = ptr::null_mut();
         if has_pipe_exec_props {
             pep_feat.p_next = dev_pnext_mut;
             dev_pnext_mut = (&mut pep_feat as *mut VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR).cast();
+        }
+        if has_maintenance4 {
+            m4_feat.p_next = dev_pnext_mut;
+            dev_pnext_mut = (&mut m4_feat as *mut VkPhysicalDeviceMaintenance4Features).cast();
         }
         if has_dp4a {
             dp_feat.p_next = dev_pnext_mut;
@@ -2136,6 +2581,10 @@ impl VkContext {
             SPV_Q2G32_VERIFY_GEMM, SPV_Q2G32_VERIFY_GEMM_GLU,
             SPV_Q2G64_VERIFY_GEMM, SPV_Q2G64_VERIFY_GEMM_GLU,
             SPV_CONV_SILU_VERIFY, SPV_DELTANET_VERIFY, SPV_SOFTCAP, SPV_ARGMAX_S1, SPV_ARGMAX_S2,
+            SPV_MOE_TOPK, SPV_MOE_GROUP, SPV_MOE_REDUCE,
+            SPV_SHORTCONV, SPV_HEAD_GATE,
+            SPV_MOE_Q4_GLU, SPV_MOE_Q4_DOWN, SPV_MOE_Q3_GLU, SPV_MOE_Q3_DOWN,
+            SPV_MOE_Q2G32_GLU, SPV_MOE_Q2G32_DOWN,
         ] {
             for &b in spv {
                 cache_sig = (cache_sig ^ b as u64).wrapping_mul(0x100000001b3);
@@ -2488,13 +2937,13 @@ impl VkContext {
             attn_pipe_flags,
             attn_pipe_cache,
         )?;
-        let p_attn_q8_new: [[VkPipelineObj; 3]; 3] = {
+        let p_attn_q8_new: [[VkPipelineObj; 4]; 3] = {
             let push_bytes = std::mem::size_of::<crate::ops::AttnQ8NewPush>() as u32;
             let sm = make_shader(SPV_ATTN_Q8)?;
-            let mut rows_out: Vec<[VkPipelineObj; 3]> = Vec::with_capacity(3);
+            let mut rows_out: Vec<[VkPipelineObj; 4]> = Vec::with_capacity(3);
             for &spec_gh in &[1u32, 2, 4] {
-                let mut row: Vec<VkPipelineObj> = Vec::with_capacity(3);
-                for &spec_hd in &[128u32, 256, 512] {
+                let mut row: Vec<VkPipelineObj> = Vec::with_capacity(4);
+                for &spec_hd in &[64u32, 128, 256, 512] {
                     match make_pipe_from_sm(sm, 6, push_bytes, attn_pipe_flags, attn_pipe_cache, &[spec_gh, spec_hd]) {
                         Ok(p) => row.push(p),
                         Err(e) => {
@@ -2534,6 +2983,34 @@ impl VkContext {
         let p_argmax_s1 = make_pipe(SPV_ARGMAX_S1, 3, std::mem::size_of::<crate::ops::ArgmaxS1Push>() as u32)?;
         let p_argmax_s2 = make_pipe(SPV_ARGMAX_S2, 3, std::mem::size_of::<crate::ops::ArgmaxS2Push>() as u32)?;
         let p_quant_act_verify = make_pipe(SPV_QUANT_ACT_VERIFY, 3, 16)?;
+        let make_pipe_spec2 = |spv: &[u8], num_bindings: u32, push_bytes: u32| -> Result<[VkPipelineObj; 2], String> {
+            let sm = make_shader(spv)?;
+            let mut out = Vec::with_capacity(2);
+            for spec in [0u32, 1u32] {
+                match make_pipe_from_sm(sm, num_bindings, push_bytes, 0, pipe_cache, &[spec]) {
+                    Ok(p) => out.push(p),
+                    Err(e) => {
+                        unsafe { destroy_shader(device, sm, ptr::null()) };
+                        return Err(e);
+                    }
+                }
+            }
+            unsafe { destroy_shader(device, sm, ptr::null()) };
+            Ok(out.try_into().unwrap_or_else(|_| unreachable!()))
+        };
+        let p_moe_topk = make_pipe(SPV_MOE_TOPK, 4, std::mem::size_of::<crate::ops::MoeTopkPush>() as u32)?;
+        let p_moe_group = make_pipe(SPV_MOE_GROUP, 2, std::mem::size_of::<crate::ops::MoeGroupPush>() as u32)?;
+        let p_moe_reduce = make_pipe(SPV_MOE_REDUCE, 2, std::mem::size_of::<crate::ops::MoeReducePush>() as u32)?;
+        let p_shortconv = make_pipe(SPV_SHORTCONV, 5, std::mem::size_of::<crate::ops::ShortConvPush>() as u32)?;
+        let p_head_gate = make_pipe(SPV_HEAD_GATE, 2, std::mem::size_of::<crate::ops::HeadGatePush>() as u32)?;
+        let moe_glu_push = std::mem::size_of::<crate::ops::MoeGluPush>() as u32;
+        let moe_down_push = std::mem::size_of::<crate::ops::MoeDownPush>() as u32;
+        let p_moe_q4_glu = make_pipe_spec2(SPV_MOE_Q4_GLU, 4, moe_glu_push)?;
+        let p_moe_q4_down = make_pipe_spec2(SPV_MOE_Q4_DOWN, 5, moe_down_push)?;
+        let p_moe_q3_glu = make_pipe_spec2(SPV_MOE_Q3_GLU, 4, moe_glu_push)?;
+        let p_moe_q3_down = make_pipe_spec2(SPV_MOE_Q3_DOWN, 5, moe_down_push)?;
+        let p_moe_q2g32_glu = make_pipe_spec2(SPV_MOE_Q2G32_GLU, 4, moe_glu_push)?;
+        let p_moe_q2g32_down = make_pipe_spec2(SPV_MOE_Q2G32_DOWN, 5, moe_down_push)?;
 
         // Persist updated pipeline cache binary to disk (best-effort) and release handle
         if pipe_cache != 0 {
@@ -2568,7 +3045,17 @@ impl VkContext {
             queue,
             global_priority,
             cmd_pool,
-            cmd_buf,
+            cmd_bufs: std::sync::Mutex::new(vec![cmd_buf]),
+            active_cmd_buf: std::sync::atomic::AtomicPtr::new(cmd_buf),
+            active_cmd_idx: std::sync::atomic::AtomicUsize::new(0),
+            device_lost: std::sync::atomic::AtomicBool::new(false),
+            has_unwaited_submits: std::sync::atomic::AtomicBool::new(false),
+            split_submits: std::sync::atomic::AtomicU64::new(0),
+            max_submit_macs_limit: std::env::var("AEGON_VK_MAX_SUBMIT_MACS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(VK_MAX_SUBMIT_MACS),
             fence,
             desc_pool,
             cache_desc_pool,
@@ -2583,6 +3070,8 @@ impl VkContext {
             attn_scratch_buf: VkBuf { buffer: 0, memory: 0, size: 0, mapped: ptr::null_mut() },
             has_verify_quant: std::sync::atomic::AtomicBool::new(false),
             last_verify_quant: std::sync::Mutex::new(None),
+            #[cfg(debug_assertions)]
+            sync_tracker: std::sync::Mutex::new(SyncRangeTracker::default()),
             p_q4_gemv,
             p_q4_gemv_flat,
             p_q4_gemv_glu,
@@ -2648,6 +3137,17 @@ impl VkContext {
             p_argmax_s1,
             p_argmax_s2,
             p_quant_act_verify,
+            p_moe_topk,
+            p_moe_group,
+            p_moe_reduce,
+            p_shortconv,
+            p_head_gate,
+            p_moe_q4_glu,
+            p_moe_q4_down,
+            p_moe_q3_glu,
+            p_moe_q3_down,
+            p_moe_q2g32_glu,
+            p_moe_q2g32_down,
             destroy_instance,
             destroy_device,
             create_buffer,
@@ -2676,6 +3176,7 @@ impl VkContext {
             reset_desc_pool,
             update_desc_sets,
             destroy_cmd_pool,
+            alloc_cmd_bufs,
             reset_cmd_buf,
             begin_cmd_buf,
             end_cmd_buf,
@@ -3102,6 +3603,8 @@ impl VkContext {
     /// on integrated/mobile GPUs; on discrete GPUs uses pure `DEVICE_LOCAL` VRAM for GPU buffers
     /// and system-RAM `HOST_VISIBLE | HOST_COHERENT` for host-visible buffers (never saturating 256 MB BAR!).
     pub fn alloc_buffer(&self, size: usize, host_visible: bool) -> Result<VkBuf, String> {
+        self.check_not_lost()?;
+        VK_ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let alloc_sz = size.max(16);
         let bci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -3118,7 +3621,7 @@ impl VkContext {
         let mut buffer: VkBuffer = 0;
         let rc = unsafe { (self.create_buffer)(self.device, &bci, ptr::null(), &mut buffer) };
         if rc != VK_SUCCESS {
-            return Err(format!("vkCreateBuffer({alloc_sz}) failed: {rc}"));
+            self.check_vk(rc, &format!("vkCreateBuffer({alloc_sz})"))?;
         }
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
@@ -3201,7 +3704,7 @@ impl VkContext {
         }
         if rc != VK_SUCCESS {
             unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
-            return Err(format!("vkAllocateMemory({}) failed: {rc}", reqs.size));
+            self.check_vk(rc, &format!("vkAllocateMemory({})", reqs.size))?;
         }
         let rc = unsafe { (self.bind_buf_mem)(self.device, buffer, memory, 0) };
         if rc != VK_SUCCESS {
@@ -3209,7 +3712,7 @@ impl VkContext {
                 (self.free_memory)(self.device, memory, ptr::null());
                 (self.destroy_buffer)(self.device, buffer, ptr::null());
             }
-            return Err(format!("vkBindBufferMemory failed: {rc}"));
+            self.check_vk(rc, "vkBindBufferMemory")?;
         }
 
         let mapped = if host_visible {
@@ -3220,7 +3723,7 @@ impl VkContext {
                     (self.free_memory)(self.device, memory, ptr::null());
                     (self.destroy_buffer)(self.device, buffer, ptr::null());
                 }
-                return Err(format!("vkMapMemory failed: {rc}"));
+                self.check_vk(rc, "vkMapMemory")?;
             }
             p.cast()
         } else {
@@ -3235,6 +3738,8 @@ impl VkContext {
     /// instead of uncached write-combining speed. Tracks `is_coherent` so callers invalidate
     /// before CPU reads and flush after CPU writes when non-coherent.
     pub fn alloc_host_cached_buffer(&self, size: usize) -> Result<VkHostBuf, String> {
+        self.check_not_lost()?;
+        VK_ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let alloc_sz = size.max(16);
         let bci = VkBufferCreateInfo {
             s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -3251,7 +3756,7 @@ impl VkContext {
         let mut buffer: VkBuffer = 0;
         let rc = unsafe { (self.create_buffer)(self.device, &bci, ptr::null(), &mut buffer) };
         if rc != VK_SUCCESS {
-            return Err(format!("vkCreateBuffer({alloc_sz}) failed: {rc}"));
+            self.check_vk(rc, &format!("vkCreateBuffer({alloc_sz})"))?;
         }
         let mut reqs = VkMemoryRequirements::default();
         unsafe { (self.get_buf_mem_reqs)(self.device, buffer, &mut reqs) };
@@ -3312,7 +3817,7 @@ impl VkContext {
         let rc = unsafe { (self.alloc_memory)(self.device, &mai, ptr::null(), &mut memory) };
         if rc != VK_SUCCESS {
             unsafe { (self.destroy_buffer)(self.device, buffer, ptr::null()) };
-            return Err(format!("vkAllocateMemory({}) failed: {rc}", reqs.size));
+            self.check_vk(rc, &format!("vkAllocateMemory({})", reqs.size))?;
         }
         let rc = unsafe { (self.bind_buf_mem)(self.device, buffer, memory, 0) };
         if rc != VK_SUCCESS {
@@ -3320,7 +3825,7 @@ impl VkContext {
                 (self.free_memory)(self.device, memory, ptr::null());
                 (self.destroy_buffer)(self.device, buffer, ptr::null());
             }
-            return Err(format!("vkBindBufferMemory failed: {rc}"));
+            self.check_vk(rc, "vkBindBufferMemory")?;
         }
         let mut p: *mut c_void = ptr::null_mut();
         let rc = unsafe { (self.map_memory)(self.device, memory, 0, VK_WHOLE_SIZE, 0, &mut p) };
@@ -3329,7 +3834,7 @@ impl VkContext {
                 (self.free_memory)(self.device, memory, ptr::null());
                 (self.destroy_buffer)(self.device, buffer, ptr::null());
             }
-            return Err(format!("vkMapMemory failed: {rc}"));
+            self.check_vk(rc, "vkMapMemory")?;
         }
         Ok(VkHostBuf {
             buf: VkBuf { buffer, memory, size: alloc_sz, mapped: p.cast() },
@@ -3345,6 +3850,7 @@ impl VkContext {
 
     /// Invalidate CPU caches for a GPU-written host buffer range (no-op if `HOST_COHERENT`).
     pub fn invalidate_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
+        self.check_not_lost()?;
         if hbuf.is_coherent || len == 0 {
             return Ok(());
         }
@@ -3364,14 +3870,12 @@ impl VkContext {
             size,
         };
         let rc = unsafe { (self.invalidate_mapped_mem)(self.device, 1, &range) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkInvalidateMappedMemoryRanges failed: {rc}"));
-        }
-        Ok(())
+        self.check_vk(rc, "vkInvalidateMappedMemoryRanges")
     }
 
     /// Flush CPU writes for a host buffer range before GPU reads (no-op if `HOST_COHERENT`).
     pub fn flush_host_buf(&self, hbuf: &VkHostBuf, offset: usize, len: usize) -> Result<(), String> {
+        self.check_not_lost()?;
         if hbuf.is_coherent || len == 0 {
             return Ok(());
         }
@@ -3391,10 +3895,7 @@ impl VkContext {
             size,
         };
         let rc = unsafe { (self.flush_mapped_mem)(self.device, 1, &range) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkFlushMappedMemoryRanges failed: {rc}"));
-        }
-        Ok(())
+        self.check_vk(rc, "vkFlushMappedMemoryRanges")
     }
 
     /// Upload host bytes into a `DEVICE_LOCAL` buffer (zero-copy memcpy on UMA; fast staging copy on dGPU).
@@ -3412,20 +3913,74 @@ impl VkContext {
         Ok(dev)
     }
 
+    #[inline]
+    fn cur_cmd_buf(&self) -> VkCommandBuffer {
+        self.active_cmd_buf.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_device_lost(&self) -> bool {
+        self.device_lost.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn max_submit_macs(&self) -> u64 {
+        self.max_submit_macs_limit
+    }
+
+    #[inline]
+    pub fn split_submit_count(&self) -> u64 {
+        self.split_submits.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn check_not_lost(&self) -> Result<(), String> {
+        if self.is_device_lost() {
+            Err("Vulkan device lost (VK_ERROR_DEVICE_LOST)".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    #[inline]
+    fn check_vk(&self, rc: VkResult, op: &str) -> Result<(), String> {
+        if rc == VK_SUCCESS {
+            return Ok(());
+        }
+        if rc == VK_ERROR_DEVICE_LOST {
+            self.device_lost.store(true, std::sync::atomic::Ordering::Release);
+            return Err(format!("{op} failed: VK_ERROR_DEVICE_LOST ({rc})"));
+        }
+        Err(format!("{op} failed: {rc}"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn force_device_lost_for_test(&self) {
+        self.device_lost.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Copy a sub-range from host-visible `src` to `dst` inside the active command batch.
     pub fn cmd_copy(&self, src: &VkBuf, src_off: usize, dst: &VkBuf, dst_off: usize, len: usize) {
+        #[cfg(debug_assertions)]
+        {
+            self.sync_tracker.lock().unwrap().record_op(
+                "cmd_copy",
+                SyncStage::Transfer,
+                &[(src.buffer, src.size as u64, src_off as u64, len as u64, None)],
+                &[(dst.buffer, dst.size as u64, dst_off as u64, len as u64, None)],
+            );
+        }
         let region = VkBufferCopy {
             src_offset: src_off as VkDeviceSize,
             dst_offset: dst_off as VkDeviceSize,
             size: len as VkDeviceSize,
         };
-        unsafe { (self.cmd_copy_buffer)(self.cmd_buf, src.buffer, dst.buffer, 1, &region) };
+        unsafe { (self.cmd_copy_buffer)(self.cur_cmd_buf(), src.buffer, dst.buffer, 1, &region) };
     }
 
     pub fn copy_buffer_sync(&self, src: &VkBuf, dst: &VkBuf, len: usize) -> Result<(), String> {
         self.begin_batch()?;
-        let region = VkBufferCopy { src_offset: 0, dst_offset: 0, size: len as VkDeviceSize };
-        unsafe { (self.cmd_copy_buffer)(self.cmd_buf, src.buffer, dst.buffer, 1, &region) };
+        self.cmd_copy(src, 0, dst, 0, len);
         self.submit_and_wait()
     }
 
@@ -3434,7 +3989,16 @@ impl VkContext {
         if len == 0 {
             return;
         }
-        unsafe { (self.cmd_fill_buffer)(self.cmd_buf, dst.buffer, dst_off as VkDeviceSize, len as VkDeviceSize, 0) };
+        #[cfg(debug_assertions)]
+        {
+            self.sync_tracker.lock().unwrap().record_op(
+                "cmd_fill_zero",
+                SyncStage::Transfer,
+                &[],
+                &[(dst.buffer, dst.size as u64, dst_off as u64, len as u64, None)],
+            );
+        }
+        unsafe { (self.cmd_fill_buffer)(self.cur_cmd_buf(), dst.buffer, dst_off as VkDeviceSize, len as VkDeviceSize, 0) };
     }
 
     /// Synchronously zero-fill one or more GPU buffers (used for DEVICE_LOCAL state/KV reset).
@@ -3554,7 +4118,17 @@ impl VkContext {
     }
 
     pub fn free_buffer(&self, buf: VkBuf) {
+        if self.has_unwaited_submits.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            if !self.is_device_lost() {
+                let rc = unsafe { (self.queue_wait_idle)(self.queue) };
+                let _ = self.check_vk(rc, "vkQueueWaitIdle(free_buffer)");
+            }
+            #[cfg(debug_assertions)]
+            self.sync_tracker.lock().unwrap().on_abort_recording();
+        }
         if buf.buffer != 0 {
+            #[cfg(debug_assertions)]
+            self.sync_tracker.lock().unwrap().on_free_buffer(buf.buffer);
             self.invalidate_desc_cache_buffer(buf.buffer);
             if self.has_verify_quant.load(std::sync::atomic::Ordering::Relaxed) {
                 let mut lvq = self.last_verify_quant.lock().unwrap();
@@ -3574,6 +4148,15 @@ impl VkContext {
     }
 
     pub fn begin_batch(&self) -> Result<(), String> {
+        self.check_not_lost()?;
+        if self.has_unwaited_submits.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            let rc = unsafe { (self.queue_wait_idle)(self.queue) };
+            self.check_vk(rc, "vkQueueWaitIdle(begin_batch)")?;
+            #[cfg(debug_assertions)]
+            self.sync_tracker.lock().unwrap().on_abort_recording();
+        }
+        #[cfg(debug_assertions)]
+        self.sync_tracker.lock().unwrap().on_begin();
         if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
             *self.last_verify_quant.lock().unwrap() = None;
         }
@@ -3584,22 +4167,23 @@ impl VkContext {
             st.last_desc_set = 0;
             std::mem::replace(&mut st.transient_desc_used, false)
         };
-        unsafe {
-            if reset_transient {
-                (self.reset_desc_pool)(self.device, self.desc_pool, 0);
-            }
-            (self.reset_cmd_buf)(self.cmd_buf, 0);
+        let cb0 = self.cmd_bufs.lock().unwrap()[0];
+        self.active_cmd_idx.store(0, std::sync::atomic::Ordering::Release);
+        self.active_cmd_buf.store(cb0, std::sync::atomic::Ordering::Release);
+        if reset_transient {
+            let rc = unsafe { (self.reset_desc_pool)(self.device, self.desc_pool, 0) };
+            self.check_vk(rc, "vkResetDescriptorPool")?;
         }
+        let rc = unsafe { (self.reset_cmd_buf)(cb0, 0) };
+        self.check_vk(rc, "vkResetCommandBuffer")?;
         let bi = VkCommandBufferBeginInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
             p_next: ptr::null(),
             flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
             p_inheritance_info: ptr::null(),
         };
-        let rc = unsafe { (self.begin_cmd_buf)(self.cmd_buf, &bi) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkBeginCommandBuffer failed: {rc}"));
-        }
+        let rc = unsafe { (self.begin_cmd_buf)(cb0, &bi) };
+        self.check_vk(rc, "vkBeginCommandBuffer")?;
         // Invalidate GPU L2 cache lines for any HOST_VISIBLE buffers written by CPU before this batch!
         let host_in_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -3612,7 +4196,7 @@ impl VkContext {
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                cb0,
                 VK_PIPELINE_STAGE_HOST_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0,
@@ -3627,7 +4211,109 @@ impl VkContext {
         Ok(())
     }
 
+    /// Submit the current command buffer without waiting for a fence, then begin recording
+    /// into the next command buffer on the same queue. Keeps per-submission GPU time bounded
+    /// (avoiding mobile KGSL long-IB hangs when thermally throttled) without CPU stalls.
+    pub fn split_submit(&self) -> Result<(), String> {
+        self.check_not_lost()?;
+        let cur_cb = self.cur_cmd_buf();
+        let split_mb = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT
+                | VK_ACCESS_TRANSFER_READ_BIT
+                | VK_ACCESS_TRANSFER_WRITE_BIT,
+        };
+        unsafe {
+            (self.cmd_pipeline_barrier)(
+                cur_cb,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                0,
+                1,
+                &split_mb,
+                0,
+                ptr::null(),
+                0,
+                ptr::null(),
+            );
+        }
+        let rc = unsafe { (self.end_cmd_buf)(cur_cb) };
+        self.check_vk(rc, "vkEndCommandBuffer(split)")?;
+
+        let si = VkSubmitInfo {
+            s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            p_next: ptr::null(),
+            wait_semaphore_count: 0,
+            p_wait_semaphores: ptr::null(),
+            p_wait_dst_stage_mask: ptr::null(),
+            command_buffer_count: 1,
+            p_command_buffers: &cur_cb,
+            signal_semaphore_count: 0,
+            p_signal_semaphores: ptr::null(),
+        };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        let rc = unsafe { (self.queue_submit)(self.queue, 1, &si, 0) };
+        self.check_vk(rc, "vkQueueSubmit(split)")?;
+        self.has_unwaited_submits.store(true, std::sync::atomic::Ordering::Release);
+        self.split_submits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let next_idx = self.active_cmd_idx.load(std::sync::atomic::Ordering::Acquire) + 1;
+        let next_cb = {
+            let mut bufs = self.cmd_bufs.lock().unwrap();
+            if next_idx < bufs.len() {
+                bufs[next_idx]
+            } else {
+                let cbai = VkCommandBufferAllocateInfo {
+                    s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                    p_next: ptr::null(),
+                    command_pool: self.cmd_pool,
+                    level: 0,
+                    command_buffer_count: 1,
+                };
+                let mut new_cb: VkCommandBuffer = ptr::null_mut();
+                let rc = unsafe { (self.alloc_cmd_bufs)(self.device, &cbai, &mut new_cb) };
+                self.check_vk(rc, "vkAllocateCommandBuffers(split)")?;
+                bufs.push(new_cb);
+                new_cb
+            }
+        };
+        let rc = unsafe { (self.reset_cmd_buf)(next_cb, 0) };
+        self.check_vk(rc, "vkResetCommandBuffer(split)")?;
+        let bi = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: ptr::null(),
+        };
+        let rc = unsafe { (self.begin_cmd_buf)(next_cb, &bi) };
+        self.check_vk(rc, "vkBeginCommandBuffer(split)")?;
+
+        self.active_cmd_idx.store(next_idx, std::sync::atomic::Ordering::Release);
+        self.active_cmd_buf.store(next_cb, std::sync::atomic::Ordering::Release);
+
+        // Pipeline and descriptor bindings are scoped per command buffer in Vulkan;
+        // do NOT reset `desc_pool` here because earlier split CBs may still be in flight.
+        {
+            let mut st = self.desc_cache.lock().unwrap();
+            st.last_pipeline = 0;
+            st.last_desc_layout = 0;
+            st.last_desc_set = 0;
+        }
+        if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            *self.last_verify_quant.lock().unwrap() = None;
+        }
+        #[cfg(debug_assertions)]
+        self.sync_tracker.lock().unwrap().on_split_submit();
+        Ok(())
+    }
+
     pub fn dispatch<T>(&self, pipe: &VkPipelineObj, bufs: &[&VkBuf], push: &T, gx: u32, gy: u32, gz: u32) -> Result<(), String> {
+        self.check_not_lost()?;
+        #[cfg(debug_assertions)]
+        self.debug_track_dispatch(pipe, bufs, push, gx, gy, gz);
         let n = bufs.len();
         if n > 8 {
             return Err(format!("dispatch: too many buffers ({n} > 8)"));
@@ -3674,9 +4360,7 @@ impl VkContext {
                         p_set_layouts: &pipe.dsl,
                     };
                     let rc = unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut allocated) };
-                    if rc != VK_SUCCESS {
-                        return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
-                    }
+                    self.check_vk(rc, "vkAllocateDescriptorSets")?;
                     st.transient_desc_used = true;
                 }
 
@@ -3743,17 +4427,18 @@ impl VkContext {
             (ds, need_bind_pipe, need_bind_desc)
         };
 
+        let cb = self.cur_cmd_buf();
         unsafe {
             if need_bind_pipe {
                 (self.cmd_bind_pipeline)(
-                    self.cmd_buf,
+                    cb,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     pipe.pipeline,
                 );
             }
             if need_bind_desc {
                 (self.cmd_bind_desc_sets)(
-                    self.cmd_buf,
+                    cb,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     pipe.layout,
                     0,
@@ -3764,14 +4449,14 @@ impl VkContext {
                 );
             }
             (self.cmd_push_constants)(
-                self.cmd_buf,
+                cb,
                 pipe.layout,
                 VK_SHADER_STAGE_COMPUTE_BIT,
                 0,
                 std::mem::size_of::<T>() as u32,
                 (push as *const T).cast(),
             );
-            (self.cmd_dispatch)(self.cmd_buf, gx, gy, gz);
+            (self.cmd_dispatch)(cb, gx, gy, gz);
         }
         Ok(())
     }
@@ -3788,6 +4473,7 @@ impl VkContext {
         gy: u32,
         gz: u32,
     ) -> Result<(), String> {
+        self.check_not_lost()?;
         let push_sz = std::mem::size_of::<T>() as u32;
         if push_sz > self.max_push_constants_size {
             return Err(format!(
@@ -3806,6 +4492,8 @@ impl VkContext {
         }
         let align = self.min_storage_buffer_offset_alignment.max(1);
         let max_range = self.max_storage_buffer_range as u64;
+        #[cfg(debug_assertions)]
+        self.debug_track_dispatch_ranges(pipe, bufs);
         for &(b, off, rng) in bufs {
             if off % align != 0 {
                 return Err(format!(
@@ -3833,9 +4521,7 @@ impl VkContext {
         };
         let mut ds: VkDescriptorSet = 0;
         let rc = unsafe { (self.alloc_desc_sets)(self.device, &dsai, &mut ds) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkAllocateDescriptorSets failed: {rc}"));
-        }
+        self.check_vk(rc, "vkAllocateDescriptorSets")?;
 
         let mut infos = [VkDescriptorBufferInfo { buffer: 0, offset: 0, range: VK_WHOLE_SIZE }; 8];
         let mut writes = [VkWriteDescriptorSet {
@@ -3871,17 +4557,18 @@ impl VkContext {
             st.last_desc_set = 0;
             bind_pipe
         };
+        let cb = self.cur_cmd_buf();
         unsafe {
             (self.update_desc_sets)(self.device, n as u32, writes.as_ptr(), 0, ptr::null());
             if need_bind_pipe {
                 (self.cmd_bind_pipeline)(
-                    self.cmd_buf,
+                    cb,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
                     pipe.pipeline,
                 );
             }
             (self.cmd_bind_desc_sets)(
-                self.cmd_buf,
+                cb,
                 VK_PIPELINE_BIND_POINT_COMPUTE,
                 pipe.layout,
                 0,
@@ -3891,14 +4578,14 @@ impl VkContext {
                 ptr::null(),
             );
             (self.cmd_push_constants)(
-                self.cmd_buf,
+                cb,
                 pipe.layout,
                 VK_SHADER_STAGE_COMPUTE_BIT,
                 0,
                 push_sz,
                 (push as *const T).cast(),
             );
-            (self.cmd_dispatch)(self.cmd_buf, gx, gy, gz);
+            (self.cmd_dispatch)(cb, gx, gy, gz);
         }
         Ok(())
     }
@@ -5425,6 +6112,12 @@ impl VkContext {
         }
     }
 
+    /// Shared split-K attention scratch buffer (~4 MiB) owned by `VkContext`.
+    #[inline]
+    pub fn attn_scratch_buf(&self) -> &VkBuf {
+        &self.attn_scratch_buf
+    }
+
     /// Dispatch Q8_G32 attention with device policy (`AEGON_VK_ATTN`, split/head settings)
     /// and optional per-call split cap (e.g. `Some(1)` for prefill batches).
     pub fn dispatch_attn_q8(
@@ -5884,6 +6577,8 @@ impl VkContext {
     }
 
     fn barrier_raw(&self) {
+        #[cfg(debug_assertions)]
+        self.sync_tracker.lock().unwrap().on_barrier_compute();
         let mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
@@ -5892,7 +6587,7 @@ impl VkContext {
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                self.cur_cmd_buf(),
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 0,
@@ -5914,6 +6609,8 @@ impl VkContext {
     }
 
     pub fn barrier_transfer(&self) {
+        #[cfg(debug_assertions)]
+        self.sync_tracker.lock().unwrap().on_barrier_transfer();
         if self.has_verify_quant.swap(false, std::sync::atomic::Ordering::Relaxed) {
             *self.last_verify_quant.lock().unwrap() = None;
         }
@@ -5928,7 +6625,7 @@ impl VkContext {
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                self.cur_cmd_buf(),
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0,
@@ -5943,17 +6640,26 @@ impl VkContext {
     }
 
     pub fn submit_async(&self) -> Result<(), String> {
+        self.check_not_lost()?;
+        let cb = self.cur_cmd_buf();
         let host_mb = VkMemoryBarrier {
             s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             p_next: ptr::null(),
             src_access_mask: VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-            dst_access_mask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT
+                | VK_ACCESS_SHADER_WRITE_BIT
+                | VK_ACCESS_TRANSFER_READ_BIT
+                | VK_ACCESS_TRANSFER_WRITE_BIT
+                | VK_ACCESS_HOST_READ_BIT
+                | VK_ACCESS_HOST_WRITE_BIT,
         };
         unsafe {
             (self.cmd_pipeline_barrier)(
-                self.cmd_buf,
+                cb,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_HOST_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                    | VK_PIPELINE_STAGE_TRANSFER_BIT
+                    | VK_PIPELINE_STAGE_HOST_BIT,
                 0,
                 1,
                 &host_mb,
@@ -5963,11 +6669,10 @@ impl VkContext {
                 ptr::null(),
             );
         }
-        let rc = unsafe { (self.end_cmd_buf)(self.cmd_buf) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkEndCommandBuffer failed: {rc}"));
-        }
-        unsafe { (self.reset_fences)(self.device, 1, &self.fence) };
+        let rc = unsafe { (self.end_cmd_buf)(cb) };
+        self.check_vk(rc, "vkEndCommandBuffer")?;
+        let rc = unsafe { (self.reset_fences)(self.device, 1, &self.fence) };
+        self.check_vk(rc, "vkResetFences")?;
         let si = VkSubmitInfo {
             s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
             p_next: ptr::null(),
@@ -5975,24 +6680,553 @@ impl VkContext {
             p_wait_semaphores: ptr::null(),
             p_wait_dst_stage_mask: ptr::null(),
             command_buffer_count: 1,
-            p_command_buffers: &self.cmd_buf,
+            p_command_buffers: &cb,
             signal_semaphore_count: 0,
             p_signal_semaphores: ptr::null(),
         };
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         let rc = unsafe { (self.queue_submit)(self.queue, 1, &si, self.fence) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkQueueSubmit failed: {rc}"));
-        }
+        self.check_vk(rc, "vkQueueSubmit")?;
+        self.has_unwaited_submits.store(true, std::sync::atomic::Ordering::Release);
+        #[cfg(debug_assertions)]
+        self.sync_tracker.lock().unwrap().on_submit();
         Ok(())
     }
 
     pub fn wait_fence(&self) -> Result<(), String> {
+        self.check_not_lost()?;
         let rc = unsafe { (self.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkWaitForFences failed: {rc}"));
-        }
+        self.has_unwaited_submits.store(false, std::sync::atomic::Ordering::Release);
+        self.check_vk(rc, "vkWaitForFences")?;
+        #[cfg(debug_assertions)]
+        self.sync_tracker.lock().unwrap().on_wait_fence();
         Ok(())
+    }
+
+    /// Debug-only tracker counts `(dispatches_checked, transfers_checked)`. Always `(0, 0)` in release.
+    pub fn debug_sync_stats(&self) -> (u64, u64) {
+        #[cfg(debug_assertions)]
+        {
+            let st = self.sync_tracker.lock().unwrap();
+            (st.dispatches_checked, st.transfers_checked)
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            (0, 0)
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_track_dispatch_ranges(&self, pipe: &VkPipelineObj, bufs: &[(&VkBuf, u64, u64)]) {
+        let eff_len = |b: &VkBuf, off: u64, rng: u64| -> u64 {
+            if rng == VK_WHOLE_SIZE {
+                (b.size as u64).saturating_sub(off)
+            } else {
+                rng
+            }
+        };
+        if self.p_kv_export_vhf.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
+            let (kv, ko, kr) = bufs[0];
+            let (out, oo, or_) = bufs[1];
+            self.sync_tracker.lock().unwrap().record_op(
+                "kv_export_vhf",
+                SyncStage::Compute,
+                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
+                &[(out.buffer, out.size as u64, oo, eff_len(out, oo, or_), None)],
+            );
+        } else if self.p_kv_import_vhf.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
+            let (inp, io, ir) = bufs[0];
+            let (kv, ko, kr) = bufs[1];
+            self.sync_tracker.lock().unwrap().record_op(
+                "kv_import_vhf",
+                SyncStage::Compute,
+                &[(inp.buffer, inp.size as u64, io, eff_len(inp, io, ir), None)],
+                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
+            );
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn debug_track_dispatch<T>(
+        &self,
+        pipe: &VkPipelineObj,
+        bufs: &[&VkBuf],
+        push: &T,
+        gx: u32,
+        gy: u32,
+        _gz: u32,
+    ) {
+        type Rec = (VkBuffer, u64, u64, u64, Option<(u32, u32)>);
+        let read_push = |p: &T| -> Option<&[u8]> {
+            Some(unsafe {
+                std::slice::from_raw_parts((p as *const T).cast::<u8>(), std::mem::size_of::<T>())
+            })
+        };
+        let as_struct = |bytes: &[u8]| -> Option<*const u8> { Some(bytes.as_ptr()) };
+        let _ = as_struct;
+        let bytes = read_push(push).unwrap();
+        let cast_push = |sz: usize| -> bool { bytes.len() == sz };
+
+        let b_rec = |b: &VkBuf, start: u64, len: u64, part: Option<(u32, u32)>| -> Rec {
+            (b.buffer, b.size as u64, start, len, part)
+        };
+        let push_y_rows = |dst: &mut Vec<Rec>,
+                           y_buf: &VkBuf,
+                           y_f32_off: u32,
+                           rows: u32,
+                           batch: u32,
+                           y_row_stride: u32| {
+            if batch == 0 || rows == 0 {
+                return;
+            }
+            if batch == 1 || y_row_stride == rows {
+                dst.push(b_rec(
+                    y_buf,
+                    y_f32_off as u64 * 4,
+                    batch as u64 * rows as u64 * 4,
+                    None,
+                ));
+            } else {
+                for t in 0..batch as u64 {
+                    dst.push(b_rec(
+                        y_buf,
+                        (y_f32_off as u64 + t * y_row_stride as u64) * 4,
+                        rows as u64 * 4,
+                        None,
+                    ));
+                }
+            }
+        };
+
+        let p = pipe.pipeline;
+        let mut r: Vec<Rec> = Vec::new();
+        let mut w: Vec<Rec> = Vec::new();
+        let op: &'static str;
+
+        let is_opt = |o: &Option<VkPipelineObj>| o.is_some_and(|x| x.pipeline == p);
+        let in_arr5 = |a: &[VkPipelineObj; 5]| a.iter().any(|x| x.pipeline == p);
+        let in_arr2 = |a: &[VkPipelineObj; 2]| a.iter().any(|x| x.pipeline == p);
+        let in_attn_new = self
+            .p_attn_q8_new
+            .iter()
+            .any(|row| row.iter().any(|x| x.pipeline == p));
+        let b8_kind = {
+            let g = self.dp4a_b8_pipes.lock().unwrap();
+            if g.q4_gemm.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+                1u8
+            } else if g.q4_glu.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+                2u8
+            } else if g.q3_gemm.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+                3u8
+            } else if g.q3_glu.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+                4u8
+            } else {
+                0u8
+            }
+        };
+
+        if p == self.p_rmsnorm.pipeline && cast_push(std::mem::size_of::<crate::ops::RmsNormPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::RmsNormPush) };
+            op = "rmsnorm";
+            let n = gx as u64 * pc.group_size as u64 * 4;
+            r.push(b_rec(bufs[0], pc.x_off as u64 * 4, n, None));
+            if pc.w_off != u32::MAX {
+                if (pc.w_off & 0x8000_0000) != 0 {
+                    r.push(b_rec(bufs[1], (pc.w_off & 0x7FFF_FFFF) as u64 * 4, pc.group_size as u64 * 4, None));
+                } else {
+                    r.push(b_rec(bufs[1], pc.w_off as u64 * 4, n, None));
+                }
+            }
+            w.push(b_rec(bufs[2], pc.y_off as u64 * 4, n, None));
+        } else if p == self.p_rmsnorm_fuse.pipeline && cast_push(std::mem::size_of::<crate::ops::RmsNormFusePush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::RmsNormFusePush) };
+            op = "rmsnorm_fuse";
+            let n = gx as u64 * pc.group_size as u64 * 4;
+            r.push(b_rec(bufs[0], pc.x_off as u64 * 4, n, None));
+            r.push(b_rec(bufs[0], pc.h_off as u64 * 4, n, None));
+            w.push(b_rec(bufs[0], pc.h_off as u64 * 4, n, None));
+            if pc.w1_off != u32::MAX {
+                r.push(b_rec(bufs[1], pc.w1_off as u64 * 4, pc.group_size as u64 * 4, None));
+            }
+            if pc.w2_off != u32::MAX {
+                r.push(b_rec(bufs[2], pc.w2_off as u64 * 4, pc.group_size as u64 * 4, None));
+                w.push(b_rec(bufs[0], pc.y_off as u64 * 4, n, None));
+            }
+        } else if p == self.p_f32_gemv.pipeline && cast_push(std::mem::size_of::<crate::ops::F32GemvPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::F32GemvPush) };
+            op = "f32_gemv";
+            r.push(b_rec(bufs[0], pc.w_vec4_off as u64 * 16, pc.rows as u64 * pc.cols as u64 * 4, None));
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, gy as u64 * pc.cols as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.y_f32_off as u64 * 4, gy as u64 * pc.rows as u64 * 4, None));
+        } else if p == self.p_act_mul.pipeline && cast_push(std::mem::size_of::<crate::ops::ActMulPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::ActMulPush) };
+            op = "act_mul";
+            let n = gy as u64 * pc.count as u64 * 4;
+            r.push(b_rec(bufs[0], pc.a_off as u64 * 4, n, None));
+            if pc.mode <= 2 {
+                let bs = if pc.b_stride != 0 { pc.b_stride } else { pc.count } as u64;
+                if bs == pc.count as u64 || gy <= 1 {
+                    r.push(b_rec(bufs[1], pc.b_off as u64 * 4, n, None));
+                } else {
+                    for t in 0..gy as u64 {
+                        r.push(b_rec(bufs[1], (pc.b_off as u64 + t * bs) * 4, pc.count as u64 * 4, None));
+                    }
+                }
+            }
+            w.push(b_rec(bufs[2], pc.d_off as u64 * 4, n, None));
+        } else if (p == self.p_quant_act.pipeline || p == self.p_quant_act_verify.pipeline)
+            && cast_push(std::mem::size_of::<crate::ops::QuantActPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::QuantActPush) };
+            op = if p == self.p_quant_act.pipeline { "quant_act" } else { "quant_act_verify" };
+            let g = pc.total_groups as u64;
+            r.push(b_rec(bufs[0], pc.x_vec4_off as u64 * 16, g * 32 * 4, None));
+            w.push(b_rec(bufs[1], pc.q_word_off as u64 * 4, g * 32, None));
+            w.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, g * 8, None));
+        } else if p == self.p_fwht.pipeline && cast_push(std::mem::size_of::<crate::ops::FwhtPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::FwhtPush) };
+            op = "fwht";
+            let n = ((pc.total_blocks as u64) << pc.had_log2) * 4;
+            r.push(b_rec(bufs[0], pc.x_f32_off as u64 * 4, n, None));
+            w.push(b_rec(bufs[1], pc.y_f32_off as u64 * 4, n, None));
+        } else if p == self.p_quant_act_had.pipeline && cast_push(std::mem::size_of::<crate::ops::QuantActHadPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::QuantActHadPush) };
+            op = "quant_act_had";
+            let elems = (pc.total_blocks as u64) << pc.had_log2;
+            let groups = elems >> 5;
+            r.push(b_rec(bufs[0], pc.x_f32_off as u64 * 4, elems * 4, None));
+            w.push(b_rec(bufs[1], pc.q_word_off as u64 * 4, groups * 32, None));
+            w.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, groups * 8, None));
+        } else if (is_opt(&self.p_q4_gemm_dp4a)
+            || is_opt(&self.p_q4_gemm_dp4a_tiled)
+            || is_opt(&self.p_q2g32_trunk_gemm_dp4a)
+            || is_opt(&self.p_q2g32_gemm_dp4a_tiled)
+            || is_opt(&self.p_q2g64_gemm_dp4a)
+            || is_opt(&self.p_q2g64_gemm_dp4a_tiled))
+            && cast_push(std::mem::size_of::<crate::ops::Q4GemmDp4aPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q4GemmDp4aPush) };
+            op = "gemm_dp4a";
+            r.push(b_rec(bufs[1], pc.q_uvec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64, None));
+            r.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, pc.batch as u64 * (pc.cols as u64 / 32) * 8, None));
+            push_y_rows(&mut w, bufs[3], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if (is_opt(&self.p_q3g32_gemm_dp4a) || is_opt(&self.p_q3g32_gemm_dp4a_tiled))
+            && cast_push(std::mem::size_of::<Q3g32GemmDp4aPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const Q3g32GemmDp4aPush) };
+            op = "q3_gemm_dp4a";
+            r.push(b_rec(bufs[1], pc.q_uvec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64, None));
+            r.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, pc.batch as u64 * (pc.cols as u64 / 32) * 8, None));
+            push_y_rows(&mut w, bufs[3], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if (p == self.p_q4_gemm.pipeline
+            || p == self.p_q4_gemm_exact.pipeline
+            || is_opt(&self.p_q4_gemm_f16)
+            || p == self.p_q2g32_gemm.pipeline)
+            && cast_push(std::mem::size_of::<crate::ops::Q4GemmPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q4GemmPush) };
+            op = "gemm_f32";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if (p == self.p_q4_gemv.pipeline
+            || p == self.p_q4_gemv_flat.pipeline
+            || p == self.p_q2g32_gemv.pipeline
+            || p == self.p_q2g64_gemv.pipeline)
+            && cast_push(std::mem::size_of::<crate::ops::Q4GemvPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q4GemvPush) };
+            op = "gemv";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.cols as u64 * 4, None));
+            if pc.add_to_y != 0 {
+                r.push(b_rec(bufs[2], pc.add_to_y as u64 * 4, pc.rows as u64 * 4, None));
+            }
+            w.push(b_rec(bufs[2], pc.y_f32_off as u64 * 4, pc.rows as u64 * 4, None));
+        } else if p == self.p_q3g32_gemv.pipeline && cast_push(std::mem::size_of::<Q3g32GemvPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const Q3g32GemvPush) };
+            op = "q3_gemv";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.cols as u64 * 4, None));
+            if pc.add_to_y != 0 {
+                r.push(b_rec(bufs[2], pc.add_to_y as u64 * 4, pc.rows as u64 * 4, None));
+            }
+            w.push(b_rec(bufs[2], pc.y_f32_off as u64 * 4, pc.rows as u64 * 4, None));
+        } else if (p == self.p_q4_gemv_glu.pipeline
+            || p == self.p_q4_gemv_glu_flat.pipeline
+            || p == self.p_q2g32_gemv_glu.pipeline
+            || p == self.p_q2g64_gemv_glu.pipeline)
+            && cast_push(std::mem::size_of::<crate::ops::Q4GemvGluPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q4GemvGluPush) };
+            op = "gemv_glu";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.cols as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.y_f32_off as u64 * 4, pc.rows as u64 * 4, None));
+        } else if p == self.p_q3g32_gemv_glu.pipeline && cast_push(std::mem::size_of::<Q3g32GemvGluPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const Q3g32GemvGluPush) };
+            op = "q3_gemv_glu";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.cols as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.y_f32_off as u64 * 4, pc.rows as u64 * 4, None));
+        } else if ((in_arr5(&self.p_q4_verify_gemm) && self.verify_kernel == VerifyKernel::Dp4a) || b8_kind == 1)
+            && cast_push(std::mem::size_of::<crate::ops::VerifyDp4aPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::VerifyDp4aPush) };
+            op = "q4_verify_dp4a";
+            r.push(b_rec(bufs[1], pc.q_uvec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64, None));
+            r.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, pc.batch as u64 * (pc.cols as u64 / 32) * 8, None));
+            if pc.ple_off != 0 {
+                push_y_rows(&mut r, bufs[3], pc.ple_off, pc.rows, pc.batch, pc.ple_stride);
+            }
+            push_y_rows(&mut w, bufs[3], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if ((in_arr5(&self.p_q3g32_verify_gemm) && self.verify_kernel == VerifyKernel::Dp4a) || b8_kind == 3)
+            && cast_push(std::mem::size_of::<crate::ops::Q3VerifyDp4aPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q3VerifyDp4aPush) };
+            op = "q3_verify_dp4a";
+            r.push(b_rec(bufs[1], pc.q_uvec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64, None));
+            r.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, pc.batch as u64 * (pc.cols as u64 / 32) * 8, None));
+            if pc.ple_off != 0 {
+                push_y_rows(&mut r, bufs[3], pc.ple_off, pc.rows, pc.batch, pc.ple_stride);
+            }
+            push_y_rows(&mut w, bufs[3], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if ((in_arr5(&self.p_q4_verify_gemm_glu) && self.verify_kernel == VerifyKernel::Dp4a) || b8_kind == 2)
+            && cast_push(std::mem::size_of::<crate::ops::VerifyDp4aGluPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::VerifyDp4aGluPush) };
+            op = "q4_verify_dp4a_glu";
+            r.push(b_rec(bufs[1], pc.q_uvec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64, None));
+            r.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, pc.batch as u64 * (pc.cols as u64 / 32) * 8, None));
+            push_y_rows(&mut w, bufs[3], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if ((in_arr5(&self.p_q3g32_verify_gemm_glu) && self.verify_kernel == VerifyKernel::Dp4a) || b8_kind == 4)
+            && cast_push(std::mem::size_of::<crate::ops::Q3VerifyDp4aGluPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::Q3VerifyDp4aGluPush) };
+            op = "q3_verify_dp4a_glu";
+            r.push(b_rec(bufs[1], pc.q_uvec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64, None));
+            r.push(b_rec(bufs[2], pc.meta_vec2_off as u64 * 8, pc.batch as u64 * (pc.cols as u64 / 32) * 8, None));
+            push_y_rows(&mut w, bufs[3], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if ((in_arr5(&self.p_q4_verify_gemm) && self.verify_kernel == VerifyKernel::Cur)
+            || in_arr5(&self.p_q4_verify_flat8)
+            || p == self.p_q2g32_verify_gemm.pipeline
+            || p == self.p_q2g64_verify_gemm.pipeline)
+            && cast_push(std::mem::size_of::<crate::ops::VerifyGemmPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::VerifyGemmPush) };
+            op = "verify_gemm";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
+            if pc.ple_off != 0 {
+                push_y_rows(&mut r, bufs[2], pc.ple_off, pc.rows, pc.batch, pc.ple_stride);
+            }
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if ((in_arr5(&self.p_q4_verify_gemm_glu) && self.verify_kernel == VerifyKernel::Cur)
+            || p == self.p_q2g32_verify_gemm_glu.pipeline
+            || p == self.p_q2g64_verify_gemm_glu.pipeline)
+            && cast_push(std::mem::size_of::<crate::ops::VerifyGemmGluPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::VerifyGemmGluPush) };
+            op = "verify_gemm_glu";
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, pc.batch as u64 * pc.cols as u64 * 4, None));
+            push_y_rows(&mut w, bufs[2], pc.y_f32_off, pc.rows, pc.batch, pc.y_row_stride);
+        } else if p == self.p_qknorm_rope_q8.pipeline && cast_push(std::mem::size_of::<crate::ops::QkNormRopeQ8Push>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::QkNormRopeQ8Push) };
+            op = "qknorm_rope_q8";
+            let b = gy as u64;
+            let q_dim = pc.n_heads as u64 * pc.hd as u64;
+            let q_in_mult = if pc.gate_out_off != u32::MAX { 2 } else { 1 };
+            r.push(b_rec(bufs[0], pc.q_in_off as u64 * 4, b * q_dim * q_in_mult * 4, None));
+            r.push(b_rec(bufs[0], pc.k_in_off as u64 * 4, b * pc.kv_stride as u64 * 4, None));
+            r.push(b_rec(bufs[0], pc.v_in_off as u64 * 4, b * pc.kv_stride as u64 * 4, None));
+            if (pc.pos & 0x8000_0000) != 0 {
+                r.push(b_rec(bufs[0], (pc.pos & 0x7FFF_FFFF) as u64 * 4, (2 + 3 * b) * 4, None));
+            }
+            w.push(b_rec(bufs[2], pc.q_out_off as u64 * 4, b * q_dim * 4, None));
+            if pc.gate_out_off != u32::MAX {
+                w.push(b_rec(bufs[2], pc.gate_out_off as u64 * 4, b * q_dim * 4, None));
+            }
+            let kv_cap = (pc.norm_v >> 1) as u64;
+            let q8_row_b = pc.kv_stride as u64;
+            let sc_row_b = (pc.kv_stride as u64 / 64) * 4;
+            if kv_cap == 0 {
+                let s0 = pc.kv_slot as u64;
+                w.push(b_rec(bufs[3], pc.kv_k_q8_off as u64 * 4 + s0 * q8_row_b, b * q8_row_b, None));
+                w.push(b_rec(bufs[3], pc.kv_k_sc_off as u64 * 4 + s0 * sc_row_b, b * sc_row_b, None));
+                w.push(b_rec(bufs[3], pc.kv_v_q8_off as u64 * 4 + s0 * q8_row_b, b * q8_row_b, None));
+                w.push(b_rec(bufs[3], pc.kv_v_sc_off as u64 * 4 + s0 * sc_row_b, b * sc_row_b, None));
+            } else {
+                w.push(b_rec(bufs[3], 0, bufs[3].size as u64, None));
+            }
+        } else if in_attn_new && cast_push(std::mem::size_of::<crate::ops::AttnQ8NewPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::AttnQ8NewPush) };
+            op = "attn_q8_new";
+            let b = gy as u64;
+            let q_dim = pc.n_heads as u64 * pc.hd as u64;
+            r.push(b_rec(bufs[0], pc.q_off as u64 * 4, b * q_dim * 4, None));
+            r.push(b_rec(bufs[1], 0, bufs[1].size as u64, None));
+            if pc.gate_off != u32::MAX && pc.scratch_s_stride == 1 {
+                r.push(b_rec(bufs[3], pc.gate_off as u64 * 4, b * q_dim * 4, None));
+            }
+            if pc.scratch_s_stride == 1 {
+                w.push(b_rec(bufs[4], pc.out_off as u64 * 4, b * q_dim * 4, None));
+            } else {
+                let rec_b = (pc.hd as u64 + 4) * 4;
+                w.push(b_rec(bufs[5], 0, b * pc.n_heads as u64 * pc.scratch_s_stride as u64 * rec_b, None));
+                // Some tokens in a mixed batch may have S==1 and write out_buf directly
+                w.push(b_rec(bufs[4], pc.out_off as u64 * 4, b * q_dim * 4, None));
+            }
+        } else if p == self.p_attn_q8_combine.pipeline && cast_push(std::mem::size_of::<crate::ops::AttnQ8CombinePush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::AttnQ8CombinePush) };
+            op = "attn_q8_combine";
+            let b = gy as u64;
+            let q_dim = pc.n_heads as u64 * pc.hd as u64;
+            let rec_b = (pc.hd as u64 + 4) * 4;
+            r.push(b_rec(bufs[0], 0, b * pc.n_heads as u64 * pc.scratch_s_stride as u64 * rec_b, None));
+            if pc.gate_off != u32::MAX {
+                r.push(b_rec(bufs[1], pc.gate_off as u64 * 4, b * q_dim * 4, None));
+            }
+            w.push(b_rec(bufs[2], pc.out_off as u64 * 4, b * q_dim * 4, None));
+        } else if p == self.p_head_gate.pipeline && cast_push(std::mem::size_of::<crate::ops::HeadGatePush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::HeadGatePush) };
+            op = "head_gate";
+            let b = gy as u64;
+            r.push(b_rec(bufs[0], pc.gate_off as u64 * 4, b * pc.n_heads as u64 * 4, None));
+            let out_b = b * pc.n_heads as u64 * pc.hd as u64 * 4;
+            r.push(b_rec(bufs[1], pc.out_off as u64 * 4, out_b, None));
+            w.push(b_rec(bufs[1], pc.out_off as u64 * 4, out_b, None));
+        } else if p == self.p_shortconv.pipeline && cast_push(std::mem::size_of::<crate::ops::ShortConvPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::ShortConvPush) };
+            op = "shortconv";
+            let hl = pc.kernel.saturating_sub(1) as u64;
+            let hs = pc.hs as u64;
+            let b = pc.batch as u64;
+            let hist_b = hl * hs * 4;
+            r.push(b_rec(bufs[2], pc.hist_off as u64 * 4, hist_b, None));
+            w.push(b_rec(bufs[2], pc.hist_off as u64 * 4, hist_b, None));
+            if (pc.flags & 2) != 0 {
+                r.push(b_rec(bufs[0], pc.in_off as u64 * 4, b * hs * 4, None));
+            } else {
+                r.push(b_rec(bufs[0], pc.in_off as u64 * 4, b * 3 * hs * 4, None));
+                r.push(b_rec(bufs[1], pc.w_off as u64 * 4, hs * pc.kernel as u64 * 4, None));
+                w.push(b_rec(bufs[3], pc.out_off as u64 * 4, b * hs * 4, None));
+                if pc.u_save_off != u32::MAX {
+                    w.push(b_rec(bufs[3], pc.u_save_off as u64 * 4, b * hs * 4, None));
+                }
+                if (pc.flags & 1) != 0 {
+                    w.push(b_rec(bufs[4], pc.hist_off as u64 * 4, hist_b, None));
+                }
+            }
+        } else if p == self.p_conv_silu.pipeline && cast_push(std::mem::size_of::<crate::ops::ConvSiluPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::ConvSiluPush) };
+            op = "conv_silu";
+            let d = pc.qkv_dim as u64;
+            let b = pc.batch as u64;
+            r.push(b_rec(bufs[0], pc.in_off as u64 * 4, b * d * 4, None));
+            r.push(b_rec(bufs[2], pc.hist_off as u64 * 4, 3 * d * 4, None));
+            w.push(b_rec(bufs[2], pc.hist_off as u64 * 4, 3 * d * 4, None));
+            w.push(b_rec(bufs[3], pc.out_off as u64 * 4, b * d * 4, None));
+        } else if p == self.p_conv_silu_verify.pipeline && cast_push(std::mem::size_of::<crate::ops::ConvSiluVerifyPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::ConvSiluVerifyPush) };
+            op = "conv_silu_verify";
+            let d = pc.qkv_dim as u64;
+            let b = pc.batch as u64;
+            r.push(b_rec(bufs[0], pc.in_off as u64 * 4, b * d * 4, None));
+            r.push(b_rec(bufs[2], pc.hist_off as u64 * 4, 3 * d * 4, None));
+            w.push(b_rec(bufs[2], pc.hist_off as u64 * 4, 3 * d * 4, None));
+            w.push(b_rec(bufs[3], pc.out_off as u64 * 4, b * d * 4, None));
+            if pc.save_snap != 0 {
+                w.push(b_rec(bufs[4], pc.hist_off as u64 * 4, 3 * d * 4, None));
+            }
+        } else if p == self.p_deltanet.pipeline && cast_push(std::mem::size_of::<crate::ops::DeltaNetPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::DeltaNetPush) };
+            op = "deltanet";
+            let b = pc.batch as u64;
+            let s_b = pc.n_vh as u64 * pc.d_k as u64 * pc.d_v as u64 * 4;
+            r.push(b_rec(bufs[0], pc.q_off as u64 * 4, b * pc.qkv_stride as u64 * 4, None));
+            r.push(b_rec(bufs[0], pc.z_off as u64 * 4, b * pc.z_stride as u64 * 4, None));
+            r.push(b_rec(bufs[0], pc.alpha_off as u64 * 4, b * pc.ab_stride as u64 * 4, None));
+            r.push(b_rec(bufs[0], pc.beta_off as u64 * 4, b * pc.ab_stride as u64 * 4, None));
+            r.push(b_rec(bufs[2], pc.state_s_off as u64 * 4, s_b, None));
+            w.push(b_rec(bufs[2], pc.state_s_off as u64 * 4, s_b, None));
+            w.push(b_rec(bufs[3], pc.y_off as u64 * 4, b * pc.z_stride as u64 * 4, None));
+        } else if p == self.p_deltanet_verify.pipeline && cast_push(std::mem::size_of::<crate::ops::DeltaNetVerifyPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::DeltaNetVerifyPush) };
+            op = "deltanet_verify";
+            let b = pc.batch as u64;
+            let s_b = pc.n_vh as u64 * pc.d_k as u64 * pc.d_v as u64 * 4;
+            let skip_y = (pc.flags & 2) != 0;
+            r.push(b_rec(bufs[0], pc.q_off as u64 * 4, b * pc.qkv_stride as u64 * 4, None));
+            if !skip_y {
+                r.push(b_rec(bufs[0], pc.z_off as u64 * 4, b * pc.z_stride as u64 * 4, None));
+            }
+            r.push(b_rec(bufs[0], pc.alpha_off as u64 * 4, b * pc.ab_stride as u64 * 4, None));
+            r.push(b_rec(bufs[0], pc.beta_off as u64 * 4, b * pc.ab_stride as u64 * 4, None));
+            r.push(b_rec(bufs[2], pc.state_s_off as u64 * 4, s_b, None));
+            w.push(b_rec(bufs[2], pc.state_s_off as u64 * 4, s_b, None));
+            if !skip_y {
+                w.push(b_rec(bufs[3], pc.y_off as u64 * 4, b * pc.z_stride as u64 * 4, None));
+            }
+            if (pc.flags & 1) != 0 {
+                w.push(b_rec(bufs[4], pc.state_s_off as u64 * 4, s_b, None));
+            }
+        } else if p == self.p_moe_topk.pipeline && cast_push(std::mem::size_of::<crate::ops::MoeTopkPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::MoeTopkPush) };
+            op = "moe_topk";
+            let b = gx as u64;
+            r.push(b_rec(bufs[0], pc.logits_off as u64 * 4, b * pc.num_experts as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.ids_off as u64 * 4, b * pc.top_k as u64 * 4, None));
+            w.push(b_rec(bufs[3], pc.weights_off as u64 * 4, b * pc.top_k as u64 * 4, None));
+        } else if p == self.p_moe_group.pipeline && cast_push(std::mem::size_of::<crate::ops::MoeGroupPush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::MoeGroupPush) };
+            op = "moe_group";
+            r.push(b_rec(bufs[0], pc.ids_off as u64 * 4, pc.batch as u64 * pc.top_k as u64 * 4, None));
+            w.push(b_rec(bufs[1], pc.counts_off as u64 * 4, pc.num_experts as u64 * 4, None));
+            w.push(b_rec(bufs[1], pc.slots_off as u64 * 4, pc.num_experts as u64 * pc.batch as u64 * 4, None));
+        } else if p == self.p_moe_reduce.pipeline && cast_push(std::mem::size_of::<crate::ops::MoeReducePush>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::MoeReducePush) };
+            op = "moe_reduce";
+            let b = pc.batch as u64;
+            r.push(b_rec(bufs[0], pc.moe_out_off as u64 * 4, b * pc.top_k as u64 * pc.hs as u64 * 4, None));
+            if pc.shared_off != u32::MAX {
+                r.push(b_rec(bufs[1], pc.shared_off as u64 * 4, b * pc.hs as u64 * 4, None));
+            }
+            w.push(b_rec(bufs[1], pc.dst_off as u64 * 4, b * pc.hs as u64 * 4, None));
+        } else if (in_arr2(&self.p_moe_q4_glu) || in_arr2(&self.p_moe_q3_glu) || in_arr2(&self.p_moe_q2g32_glu))
+            && cast_push(std::mem::size_of::<crate::ops::MoeGluPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::MoeGluPush) };
+            op = "moe_glu";
+            let b = pc.batch as u64;
+            let part = Some((pc.e_start, pc.e_end));
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, b * pc.cols as u64 * 4, None));
+            r.push(b_rec(bufs[3], pc.route_ids_off as u64 * 4, b * pc.top_k as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.y_f32_off as u64 * 4, b * pc.top_k as u64 * pc.rows as u64 * 4, part));
+        } else if (in_arr2(&self.p_moe_q4_down) || in_arr2(&self.p_moe_q3_down) || in_arr2(&self.p_moe_q2g32_down))
+            && cast_push(std::mem::size_of::<crate::ops::MoeDownPush>())
+        {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::MoeDownPush) };
+            op = "moe_down";
+            let b = pc.batch as u64;
+            let part = Some((pc.e_start, pc.e_end));
+            r.push(b_rec(bufs[1], pc.x_vec4_off as u64 * 16, b * pc.top_k as u64 * pc.cols as u64 * 4, None));
+            r.push(b_rec(bufs[3], pc.route_ids_off as u64 * 4, b * pc.top_k as u64 * 4, None));
+            r.push(b_rec(bufs[4], pc.route_w_off as u64 * 4, b * pc.top_k as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.y_f32_off as u64 * 4, b * pc.top_k as u64 * pc.rows as u64 * 4, part));
+        } else if p == self.p_argmax_s1.pipeline && cast_push(std::mem::size_of::<crate::ops::ArgmaxS1Push>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::ArgmaxS1Push) };
+            op = "argmax_s1";
+            push_y_rows(&mut r, bufs[0], pc.in_off, pc.vocab_size, gy, pc.row_stride);
+            w.push(b_rec(bufs[1], 0, gy as u64 * pc.num_blocks as u64 * 4, None));
+            w.push(b_rec(bufs[2], 0, gy as u64 * pc.num_blocks as u64 * 4, None));
+        } else if p == self.p_argmax_s2.pipeline && cast_push(std::mem::size_of::<crate::ops::ArgmaxS2Push>()) {
+            let pc = unsafe { &*(bytes.as_ptr() as *const crate::ops::ArgmaxS2Push) };
+            op = "argmax_s2";
+            r.push(b_rec(bufs[0], 0, gy as u64 * pc.num_blocks as u64 * 4, None));
+            r.push(b_rec(bufs[1], 0, gy as u64 * pc.num_blocks as u64 * 4, None));
+            w.push(b_rec(bufs[2], pc.out_u32_off as u64 * 4, gy as u64 * 4, None));
+        } else {
+            return;
+        }
+
+        self.sync_tracker
+            .lock()
+            .unwrap()
+            .record_op(op, SyncStage::Compute, &r, &w);
     }
 
     #[inline]
@@ -6004,9 +7238,10 @@ impl VkContext {
         if let Some(p) = &self.profiler {
             let mut m = p.marks.lock().unwrap();
             m.clear();
+            let cb = self.cur_cmd_buf();
             unsafe {
-                (p.cmd_reset_query_pool)(self.cmd_buf, p.pool, 0, p.cap);
-                (p.cmd_write_timestamp)(self.cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p.pool, 0);
+                (p.cmd_reset_query_pool)(cb, p.pool, 0, p.cap);
+                (p.cmd_write_timestamp)(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, p.pool, 0);
             }
             m.push("_start");
         }
@@ -6018,8 +7253,9 @@ impl VkContext {
             let mut m = p.marks.lock().unwrap();
             let idx = m.len() as u32;
             if idx < p.cap {
+                let cb = self.cur_cmd_buf();
                 unsafe {
-                    (p.cmd_write_timestamp)(self.cmd_buf, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.pool, idx);
+                    (p.cmd_write_timestamp)(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, p.pool, idx);
                 }
                 m.push(label);
             }
@@ -6168,6 +7404,11 @@ impl Drop for VkContext {
                 &self.p_argmax_s1,
                 &self.p_argmax_s2,
                 &self.p_quant_act_verify,
+                &self.p_moe_topk,
+                &self.p_moe_group,
+                &self.p_moe_reduce,
+                &self.p_shortconv,
+                &self.p_head_gate,
             ] {
                 (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                 if p.owns_layout {
@@ -6177,6 +7418,22 @@ impl Drop for VkContext {
             }
             for row in &self.p_attn_q8_new {
                 for p in row {
+                    (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
+                    if p.owns_layout {
+                        (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
+                        (self.destroy_dsl)(self.device, p.dsl, ptr::null());
+                    }
+                }
+            }
+            for arr in [
+                &self.p_moe_q4_glu,
+                &self.p_moe_q4_down,
+                &self.p_moe_q3_glu,
+                &self.p_moe_q3_down,
+                &self.p_moe_q2g32_glu,
+                &self.p_moe_q2g32_down,
+            ] {
+                for p in arr {
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                     if p.owns_layout {
                         (self.destroy_pipe_layout)(self.device, p.layout, ptr::null());
@@ -9335,5 +10592,92 @@ mod tests {
         assert_eq!(live_after_free, 0);
         vk.free_buffer(w_buf);
         vk.free_buffer(y_buf);
+    }
+
+    #[test]
+    fn split_submit_bit_exact() {
+        let vk = VkContext::new().expect("VkContext::new");
+        let n = 128usize;
+        let rounds = 8usize;
+        let w_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        let a_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        let b_buf = vk.alloc_buffer(n * 4, true).unwrap();
+        let mut init_x = vec![0.0f32; n];
+        unsafe {
+            let wp = std::slice::from_raw_parts_mut(w_buf.mapped as *mut f32, n);
+            for i in 0..n {
+                wp[i] = 0.75 + ((i % 13) as f32) * 0.04;
+                init_x[i] = ((i as f32) - 41.5) * 0.17;
+            }
+        }
+        let push = crate::ops::RmsNormPush {
+            group_size: n as u32,
+            x_off: 0,
+            w_off: 0,
+            y_off: 0,
+            eps: 1e-6,
+        };
+
+        // 1. Reference: single submission
+        unsafe { ptr::copy_nonoverlapping(init_x.as_ptr(), a_buf.mapped as *mut f32, n); }
+        vk.begin_batch().unwrap();
+        for r in 0..rounds {
+            let (src, dst) = if (r & 1) == 0 { (&a_buf, &b_buf) } else { (&b_buf, &a_buf) };
+            vk.dispatch(&vk.p_rmsnorm, &[src, &w_buf, dst], &push, 1, 1, 1).unwrap();
+            if r + 1 < rounds {
+                vk.barrier();
+            }
+        }
+        vk.submit_and_wait().unwrap();
+        let ref_out = unsafe { std::slice::from_raw_parts(a_buf.mapped as *const f32, n) }.to_vec();
+
+        // 2. Multi-submit: split_submit() between every dispatch without fence waits
+        let splits_before = vk.split_submit_count();
+        unsafe { ptr::copy_nonoverlapping(init_x.as_ptr(), a_buf.mapped as *mut f32, n); }
+        vk.begin_batch().unwrap();
+        for r in 0..rounds {
+            if r > 0 {
+                vk.split_submit().unwrap();
+            }
+            let (src, dst) = if (r & 1) == 0 { (&a_buf, &b_buf) } else { (&b_buf, &a_buf) };
+            vk.dispatch(&vk.p_rmsnorm, &[src, &w_buf, dst], &push, 1, 1, 1).unwrap();
+        }
+        vk.submit_and_wait().unwrap();
+        let got_out = unsafe { std::slice::from_raw_parts(a_buf.mapped as *const f32, n) }.to_vec();
+        let splits_after = vk.split_submit_count();
+        assert_eq!(splits_after - splits_before, (rounds - 1) as u64);
+
+        for i in 0..n {
+            assert_eq!(
+                got_out[i].to_bits(),
+                ref_out[i].to_bits(),
+                "split_submit mismatch at idx {i}: got={} ref={}",
+                got_out[i],
+                ref_out[i]
+            );
+        }
+
+        vk.free_buffer(a_buf);
+        vk.free_buffer(b_buf);
+        vk.free_buffer(w_buf);
+    }
+
+    #[test]
+    fn device_lost_gates_subsequent_ops() {
+        let vk = VkContext::new().expect("VkContext::new");
+        assert!(!vk.is_device_lost());
+        vk.force_device_lost_for_test();
+        assert!(vk.is_device_lost());
+
+        let e1 = vk.begin_batch().unwrap_err();
+        assert!(e1.contains("VK_ERROR_DEVICE_LOST"), "unexpected begin_batch err: {e1}");
+        let e2 = vk.alloc_buffer(64, false).err().expect("alloc_buffer must fail on lost device");
+        assert!(e2.contains("VK_ERROR_DEVICE_LOST"), "unexpected alloc_buffer err: {e2}");
+        let e3 = vk.split_submit().unwrap_err();
+        assert!(e3.contains("VK_ERROR_DEVICE_LOST"), "unexpected split_submit err: {e3}");
+        let e4 = vk.submit_async().unwrap_err();
+        assert!(e4.contains("VK_ERROR_DEVICE_LOST"), "unexpected submit_async err: {e4}");
+        let e5 = vk.wait_fence().unwrap_err();
+        assert!(e5.contains("VK_ERROR_DEVICE_LOST"), "unexpected wait_fence err: {e5}");
     }
 }

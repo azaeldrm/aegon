@@ -49,6 +49,11 @@ fn synthetic_qwen35_config(num_layers: usize) -> Qwen35Config {
         ssm_inner_size: 1024,
         tie_word_embeddings: true,
         eos_token_ids: vec![],
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: 1.0 / 16.0,
+        moe: None,
+        conv_mix: None,
     }
 }
 
@@ -73,6 +78,11 @@ fn qwen35_2b_like_config() -> Qwen35Config {
         ssm_inner_size: 2048,
         tie_word_embeddings: true,
         eos_token_ids: vec![],
+        qk_norm: true,
+        gated_attention: true,
+        attention_scale: 1.0 / 16.0,
+        moe: None,
+        conv_mix: None,
     }
 }
 
@@ -197,6 +207,13 @@ fn hexagon_layout_caps_8192_vs_2048_and_deltanet_parity() {
             Qwen35HexLayerOff::DeltaNet { conv_off, s_off } => {
                 assert_eq!(conv_off % DATA_ALIGN as usize, 0);
                 assert_eq!(s_off % DATA_ALIGN as usize, 0);
+            }
+            Qwen35HexLayerOff::SlidingAttn { k_off, v_off, .. } => {
+                assert_eq!(k_off % DATA_ALIGN as usize, 0);
+                assert_eq!(v_off % DATA_ALIGN as usize, 0);
+            }
+            Qwen35HexLayerOff::ShortConv { conv_off, .. } => {
+                assert_eq!(conv_off % DATA_ALIGN as usize, 0);
             }
         }
     }

@@ -450,6 +450,7 @@ pub struct HcOpsBatchPush {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct MoeGatherQ8Push {
     pub cols: u32,
     pub n_assigns: u32,
@@ -458,6 +459,170 @@ pub struct MoeGatherQ8Push {
     pub idx_off: u32,
     pub dst_q_off: u32,
     pub dst_m_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeTopkPush {
+    pub num_experts: u32,
+    pub top_k: u32,
+    pub logits_off: u32,
+    pub bias_off: u32,
+    pub ids_off: u32,
+    pub weights_off: u32,
+    pub routed_scaling: f32,
+    pub norm_eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeGroupPush {
+    pub num_experts: u32,
+    pub batch: u32,
+    pub top_k: u32,
+    pub ids_off: u32,
+    pub counts_off: u32,
+    pub slots_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeGluPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub e_start: u32,
+    pub e_end: u32,
+    pub expert_stride_words: u32,
+    pub g_qs_rel: u32,
+    pub g_hi1_rel: u32,
+    pub g_sc_rel: u32,
+    pub u_qs_rel: u32,
+    pub u_hi1_rel: u32,
+    pub u_sc_rel: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub route_ids_off: u32,
+    pub counts_off: u32,
+    pub slots_off: u32,
+    pub batch: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeDownPush {
+    pub rows: u32,
+    pub cols: u32,
+    pub e_start: u32,
+    pub e_end: u32,
+    pub expert_stride_words: u32,
+    pub d_qs_rel: u32,
+    pub d_hi1_rel: u32,
+    pub d_sc_rel: u32,
+    pub x_vec4_off: u32,
+    pub y_f32_off: u32,
+    pub route_ids_off: u32,
+    pub route_w_off: u32,
+    pub counts_off: u32,
+    pub slots_off: u32,
+    pub batch: u32,
+    pub top_k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MoeReducePush {
+    pub hs: u32,
+    pub top_k: u32,
+    pub moe_out_off: u32,
+    pub shared_off: u32,
+    pub dst_off: u32,
+    pub batch: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ShortConvPush {
+    pub hs: u32,
+    pub kernel: u32,
+    pub in_off: u32,
+    pub w_off: u32,
+    pub hist_off: u32,
+    pub out_off: u32,
+    pub u_save_off: u32,
+    pub batch: u32,
+    pub flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HeadGatePush {
+    pub n_heads: u32,
+    pub hd: u32,
+    pub gate_off: u32,
+    pub out_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct AuxTapPush {
+    pub hs_vec4: u32,
+    pub n_aux: u32,
+    pub slot: u32,
+    pub src_vec4_off: u32,
+    pub dst_vec4_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DSparkAttnPush {
+    pub n_heads: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub kv_stride: u32,
+    pub total_kv: u32,
+    pub q_off: u32,
+    pub k_q8_off: u32,
+    pub k_sc_off: u32,
+    pub v_q8_off: u32,
+    pub v_sc_off: u32,
+    pub out_off: u32,
+    pub scale: f32,
+    pub n_hg: u32,
+    pub n_splits: u32,
+    pub gh: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DSparkMarkovS1Push {
+    pub vocab: u32,
+    pub hs: u32,
+    pub rank: u32,
+    pub step: u32,
+    pub anchor_tok: u32,
+    pub base_off: u32,
+    pub h_f32_off: u32,
+    pub w1_qs_word_off: u32,
+    pub w1_sc_word_off: u32,
+    pub w2_qs_word_off: u32,
+    pub w2_sc_word_off: u32,
+    pub conf_w_f32_off: u32,
+    pub conf_b_f32_off: u32,
+    pub s1_val_off: u32,
+    pub s1_idx_off: u32,
+    pub tok_off: u32,
+    pub conf_logit_off: u32,
+    pub conf_prob_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DSparkMarkovS2Push {
+    pub n_blocks: u32,
+    pub s1_val_off: u32,
+    pub s1_idx_off: u32,
+    pub out_tok_off: u32,
 }
 
 #[repr(C)]

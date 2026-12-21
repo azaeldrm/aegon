@@ -175,6 +175,21 @@ fn main() {
         "vk_argmax_s1",
         "vk_argmax_s2",
         "vk_quant_act_verify",
+        "vk_moe_topk",
+        "vk_moe_group",
+        "vk_moe_reduce",
+        "vk_moe_q4_glu",
+        "vk_moe_q4_down",
+        "vk_moe_q3_glu",
+        "vk_moe_q3_down",
+        "vk_moe_q2g32_glu",
+        "vk_moe_q2g32_down",
+        "vk_shortconv",
+        "vk_head_gate",
+        "vk_aux_tap",
+        "vk_dspark_attn",
+        "vk_dspark_markov_s1",
+        "vk_dspark_markov_s2",
     ] {
         let src = local_shader_dir.join(format!("{name}.comp"));
         let dst = out_dir.join(format!("{name}.spv"));
@@ -206,6 +221,7 @@ fn main() {
         "vk_q3g32_verify_dp4a_glu_b8",
         "vk_q4_verify_dp4a_b8",
         "vk_q4_verify_dp4a_glu_b8",
+        "vk_dspark_markov_s1_dp4a",
     ] {
         let dp4a_src = local_shader_dir.join(format!("{name}.comp"));
         let dp4a_raw = out_dir.join(format!("{name}_raw.spv"));

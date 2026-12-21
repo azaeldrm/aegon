@@ -43,8 +43,13 @@ use std::time::Instant;
 use aegon_core::handoff::{HandoffState, KvStateHandoff};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
+use aegon_hexagon::gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession};
+use aegon_hexagon::qwen35_dsp::{Qwen35HexagonModel, Qwen35HexagonSession};
 use aegon_hexagon::qwen4_moe_dsp::{Qwen4MoeHexagonModel, Qwen4MoeHexagonSession};
-use aegon_vulkan::{Qwen4MoeVulkanModel, Qwen4MoeVulkanSession};
+use aegon_vulkan::{
+    Gemma4VulkanModel, Gemma4VulkanSession, Qwen35VulkanModel, Qwen35VulkanSession,
+    Qwen4MoeVulkanModel, Qwen4MoeVulkanSession,
+};
 
 use crate::hybrid::{
     HybridBackendSession, HybridConfig, HybridHandoffStats, read_proc_self_memory_kib,
@@ -290,6 +295,146 @@ impl Qwen4MoeHybridModel {
         let tokenizer = weights.load_tokenizer()?;
         let eos_token_ids = cfg.eos_token_ids;
         let factory = Qwen4MoeStagedFactory::new(weights, dsp_lib_dir);
+        Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
+    }
+}
+
+/// Staged hybrid factory for Qwen3.5 / GqaDense / GqaDense-MoE (e.g. MiniCPM5-15B-MoE):
+/// Adreno Vulkan prefill -> host export -> full Vulkan drop -> Hexagon v75 decode.
+pub struct Qwen35StagedFactory {
+    weights: WeightSource,
+    dsp_lib_dir: String,
+}
+
+impl Qwen35StagedFactory {
+    pub fn new(weights: WeightSource, dsp_lib_dir: String) -> Self {
+        Self {
+            weights,
+            dsp_lib_dir,
+        }
+    }
+}
+
+impl StagedHybridFactory for Qwen35StagedFactory {
+    type PrefillModel = Qwen35VulkanModel;
+    type PrefillSession = Qwen35VulkanSession;
+    type DecodeModel = Qwen35HexagonModel;
+    type DecodeSession = Qwen35HexagonSession;
+
+    fn load_prefill_model(&self, max_ctx: usize) -> Result<Arc<Self::PrefillModel>, String> {
+        Qwen35VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+    }
+
+    fn create_prefill_session(
+        &self,
+        model: Arc<Self::PrefillModel>,
+        max_ctx: usize,
+        _num_threads: usize,
+    ) -> Result<Self::PrefillSession, String> {
+        Qwen35VulkanSession::new(model, max_ctx)
+    }
+
+    fn load_decode_model(&self, max_ctx: usize) -> Result<Arc<Self::DecodeModel>, String> {
+        Qwen35HexagonModel::load(self.weights.clone(), &self.dsp_lib_dir, max_ctx).map(Arc::new)
+    }
+
+    fn create_decode_session(
+        &self,
+        model: Arc<Self::DecodeModel>,
+        max_ctx: usize,
+        num_threads: usize,
+    ) -> Result<Self::DecodeSession, String> {
+        Qwen35HexagonSession::new(model, max_ctx, num_threads)
+    }
+
+    fn decode_vtcm_bytes(model: &Self::DecodeModel) -> u64 {
+        model.vtcm_bytes
+    }
+}
+
+pub type Qwen35StagedHybridModel = StagedHybridModel<Qwen35StagedFactory>;
+pub type Qwen35StagedHybridSession = StagedHybridSession<Qwen35StagedFactory>;
+
+impl Qwen35StagedHybridModel {
+    pub fn load_qwen35(
+        weights: WeightSource,
+        dsp_lib_dir: String,
+        max_ctx: usize,
+    ) -> Result<Self, String> {
+        let cfg = weights.load_qwen35_config()?;
+        let tokenizer = weights.load_tokenizer()?;
+        let eos_token_ids = cfg.eos_token_ids;
+        let factory = Qwen35StagedFactory::new(weights, dsp_lib_dir);
+        Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
+    }
+}
+
+/// Staged hybrid factory for Gemma 4 when simultaneous Vulkan + Hexagon does not fit RAM:
+/// Adreno Vulkan prefill -> host export -> full Vulkan drop -> Hexagon v75 decode.
+pub struct Gemma4StagedFactory {
+    weights: WeightSource,
+    dsp_lib_dir: String,
+}
+
+impl Gemma4StagedFactory {
+    pub fn new(weights: WeightSource, dsp_lib_dir: String) -> Self {
+        Self {
+            weights,
+            dsp_lib_dir,
+        }
+    }
+}
+
+impl StagedHybridFactory for Gemma4StagedFactory {
+    type PrefillModel = Gemma4VulkanModel;
+    type PrefillSession = Gemma4VulkanSession;
+    type DecodeModel = Gemma4HexagonModel;
+    type DecodeSession = Gemma4HexagonSession;
+
+    fn load_prefill_model(&self, max_ctx: usize) -> Result<Arc<Self::PrefillModel>, String> {
+        Gemma4VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+    }
+
+    fn create_prefill_session(
+        &self,
+        model: Arc<Self::PrefillModel>,
+        max_ctx: usize,
+        num_threads: usize,
+    ) -> Result<Self::PrefillSession, String> {
+        Gemma4VulkanSession::new(model, max_ctx, num_threads)
+    }
+
+    fn load_decode_model(&self, max_ctx: usize) -> Result<Arc<Self::DecodeModel>, String> {
+        Gemma4HexagonModel::load(self.weights.clone(), &self.dsp_lib_dir, max_ctx).map(Arc::new)
+    }
+
+    fn create_decode_session(
+        &self,
+        model: Arc<Self::DecodeModel>,
+        max_ctx: usize,
+        num_threads: usize,
+    ) -> Result<Self::DecodeSession, String> {
+        Gemma4HexagonSession::new(model, max_ctx, num_threads)
+    }
+
+    fn decode_vtcm_bytes(model: &Self::DecodeModel) -> u64 {
+        model.vtcm_bytes
+    }
+}
+
+pub type Gemma4StagedHybridModel = StagedHybridModel<Gemma4StagedFactory>;
+pub type Gemma4StagedHybridSession = StagedHybridSession<Gemma4StagedFactory>;
+
+impl Gemma4StagedHybridModel {
+    pub fn load_gemma4(
+        weights: WeightSource,
+        dsp_lib_dir: String,
+        max_ctx: usize,
+    ) -> Result<Self, String> {
+        let cfg = weights.load_gemma4_config()?;
+        let tokenizer = weights.load_tokenizer()?;
+        let eos_token_ids = cfg.eos_token_ids;
+        let factory = Gemma4StagedFactory::new(weights, dsp_lib_dir);
         Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
     }
 }
@@ -898,6 +1043,51 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         }
     }
 
+    pub fn forward_token_argmax(&mut self, token_id: u32) -> Result<u32, String> {
+        if matches!(self.stage, SessionStage::Unstarted) {
+            self.ensure_decode_direct("single-token decode before prefill")?;
+        }
+        match &mut self.stage {
+            SessionStage::Failed(msg) => Err(msg.clone()),
+            SessionStage::Decode(ds) => {
+                let cur = ds.pos();
+                if cur >= self.max_ctx {
+                    return Err(format!(
+                        "context full: hybrid moe pos={} >= max_ctx={}",
+                        cur, self.max_ctx
+                    ));
+                }
+                ds.forward_token_argmax(token_id)
+            }
+            SessionStage::Unstarted => unreachable!(),
+        }
+    }
+
+    pub fn forward_verify_argmax(
+        &mut self,
+        tokens: &[u32],
+        out_ids: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        match &mut self.stage {
+            SessionStage::Failed(msg) => Err(msg.clone()),
+            SessionStage::Unstarted => {
+                Err("hybrid moe forward_verify_argmax called before decode init".into())
+            }
+            SessionStage::Decode(ds) => {
+                let cur = ds.pos();
+                if cur.saturating_add(tokens.len()) > self.max_ctx {
+                    return Err(format!(
+                        "context full: hybrid moe verify pos={} + batch={} > max_ctx={}",
+                        cur,
+                        tokens.len(),
+                        self.max_ctx
+                    ));
+                }
+                ds.forward_verify_argmax(tokens, out_ids)
+            }
+        }
+    }
+
     pub fn speculative_room(&self) -> usize {
         let SessionStage::Decode(ds) = &self.stage else {
             return 0;
@@ -1305,6 +1495,7 @@ mod tests {
             eos_id: 0,
             is_gpt2_byte_bpe: false,
             add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::SentencePiece,
         }
     }
 

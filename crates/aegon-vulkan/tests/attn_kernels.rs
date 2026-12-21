@@ -275,8 +275,8 @@ fn attn_q8_accuracy_matrix() {
     let vk = VkContext::new().expect("VkContext::new");
     let mut rng = Rng::new(0x1234_5678_9ABC_DEF0);
 
-    let hds = [128usize, 256, 512];
-    let gs = [1usize, 2, 4, 8];
+    let hds = [64usize, 128, 256, 512];
+    let gs = [1usize, 2, 4, 5, 8];
     let seqs = [1u32, 31, 64, 65, 128, 129, 512, 607, 1500, 4096];
 
     let mut worst_old_l2 = 0.0f64;
@@ -296,7 +296,7 @@ fn attn_q8_accuracy_matrix() {
 
     for &hd in &hds {
         for &g in &gs {
-            let n_kv = if g == 8 && hd == 512 { 1usize } else { 2usize };
+            let n_kv = if g == 8 && hd == 512 { 1usize } else if g == 5 && hd == 64 { 8usize } else { 2usize };
             let n_heads = n_kv * g;
             let kv_stride = (n_kv * hd) as u32;
             let q_dim = n_heads * hd;
@@ -838,4 +838,278 @@ fn attn_q8_batch_bit_exact() {
     }
 
     eprintln!("attn_q8_batch_bit_exact PASS ({total_checks} batch/border checks, 0 bit mismatches)");
+}
+
+#[test]
+fn attn_q8_hd64_granite3b_and_qknorm_rope_flags() {
+    use aegon_vulkan::ops::QkNormRopeQ8Push;
+
+    let vk = VkContext::new().expect("VkContext::new");
+    let mut rng = Rng::new(0x6464_0040_0008_CAFE);
+
+    // 1. Granite 3B exact attention shape: n_heads=40, n_kv=8 (G=5), hd=64, scale=1/64, batch=1..=8
+    let n_heads = 40usize;
+    let n_kv = 8usize;
+    let hd = 64usize;
+    let q_tok = n_heads * hd;
+    let kv_cap = 256usize;
+    let max_b = 8usize;
+    let scale = 1.0f32 / 64.0f32;
+    let q_host: Vec<f32> = (0..max_b * q_tok).map(|_| rng.next_f32(0.8)).collect();
+    let (kv_u32, kq, ks, vq, vs) = build_kv_buffer(&mut rng, kv_cap, n_kv, hd, true, Some(&q_host[..hd]));
+    let k_deq = dequant_q8_table(&kv_u32, kq as usize, ks as usize, kv_cap, n_kv, hd);
+    let v_deq = dequant_q8_table(&kv_u32, vq as usize, vs as usize, kv_cap, n_kv, hd);
+    let kv_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(kv_u32.as_ptr() as *const u8, kv_u32.len() * 4)
+    };
+    let kv_buf = vk.upload_device_buffer(kv_bytes).unwrap();
+    let q_buf = vk.alloc_buffer(max_b * q_tok * 4, true).unwrap();
+    let out_b1 = vk.alloc_buffer(max_b * q_tok * 4, true).unwrap();
+    let out_bn = vk.alloc_buffer(max_b * q_tok * 4, true).unwrap();
+    unsafe {
+        std::ptr::copy_nonoverlapping(q_host.as_ptr(), q_buf.mapped as *mut f32, max_b * q_tok);
+    }
+
+    let cfg_new = AttnQ8Config { use_old: false, split_min: 64, max_split: 16, heads_per_wg: 4 };
+    for &seq_len in &[1u32, 15, 16, 31, 32, 64, 65, 130, 200] {
+        // Sequential B=1
+        let mut ref_b1 = vec![0.0f32; max_b * q_tok];
+        for t in 0..max_b {
+            let pc1 = AttnQ8Push {
+                n_heads: n_heads as u32,
+                n_kv: n_kv as u32,
+                hd: hd as u32,
+                kv_stride: (n_kv * hd) as u32,
+                kv_cap: kv_cap as u32,
+                is_sliding: 0,
+                start_pos: 0,
+                seq_len: seq_len + t as u32,
+                q_off: (t * q_tok) as u32,
+                k_q8_off: kq,
+                k_sc_off: ks,
+                v_q8_off: vq,
+                v_sc_off: vs,
+                gate_off: u32::MAX,
+                out_off: (t * q_tok) as u32,
+                scale,
+            };
+            vk.begin_batch().unwrap();
+            vk.dispatch_attn_q8_with(&q_buf, &kv_buf, &q_buf, &out_b1, &pc1, 1, cfg_new).unwrap();
+            vk.submit_and_wait().unwrap();
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(out_b1.mapped as *const f32, ref_b1.as_mut_ptr(), max_b * q_tok);
+        }
+
+        // Compare against f64 CPU oracle
+        let cpu_ref = cpu_attn_ref_f64(
+            &q_host, &k_deq, &v_deq, None, n_heads, n_kv, hd, kv_cap, 0, 0, seq_len, scale, max_b,
+        );
+        let (rel_l2, max_abs) = rel_errors(&ref_b1, &cpu_ref);
+        assert!(
+            rel_l2 < 2e-5 && max_abs < 5e-5,
+            "hd=64 Granite 3B accuracy fail seq={seq_len}: rel_l2={rel_l2:.3e} max_abs={max_abs:.3e}"
+        );
+
+        // Verify B=2, 4, 8 are bit-exact to sequential B=1
+        for &b in &[2usize, 4, 8] {
+            let pcb = AttnQ8Push {
+                n_heads: n_heads as u32,
+                n_kv: n_kv as u32,
+                hd: hd as u32,
+                kv_stride: (n_kv * hd) as u32,
+                kv_cap: kv_cap as u32,
+                is_sliding: 0,
+                start_pos: 0,
+                seq_len,
+                q_off: 0,
+                k_q8_off: kq,
+                k_sc_off: ks,
+                v_q8_off: vq,
+                v_sc_off: vs,
+                gate_off: u32::MAX,
+                out_off: 0,
+                scale,
+            };
+            vk.begin_batch().unwrap();
+            vk.dispatch_attn_q8_with(&q_buf, &kv_buf, &q_buf, &out_bn, &pcb, b as u32, cfg_new).unwrap();
+            vk.submit_and_wait().unwrap();
+            let got = unsafe { std::slice::from_raw_parts(out_bn.mapped as *const f32, b * q_tok) };
+            for i in 0..(b * q_tok) {
+                assert_eq!(
+                    ref_b1[i].to_bits(),
+                    got[i].to_bits(),
+                    "hd=64 B={b} seq={seq_len} bit mismatch at {i}"
+                );
+            }
+        }
+    }
+    vk.free_buffer(kv_buf);
+    vk.free_buffer(q_buf);
+    vk.free_buffer(out_b1);
+    vk.free_buffer(out_bn);
+
+    // 2. Test vk_qknorm_rope_q8 with all 4 (qk_norm, gated) combinations at hd=64 and hd=128
+    for &hd_t in &[64usize, 128] {
+        let nh = 4usize;
+        let nkv = 2usize;
+        let qd = nh * hd_t;
+        let kvd = nkv * hd_t;
+        let batch = 3usize;
+        let theta = 1_000_000.0f32;
+        let eps = 1e-5f32;
+        let pos0 = 7u32;
+
+        let q_norm_w: Vec<f32> = (0..hd_t).map(|_| 0.8 + rng.next_f32(0.3)).collect();
+        let k_norm_w: Vec<f32> = (0..hd_t).map(|_| 0.8 + rng.next_f32(0.3)).collect();
+        let mut params = Vec::with_capacity(2 * hd_t);
+        params.extend_from_slice(&q_norm_w);
+        params.extend_from_slice(&k_norm_w);
+        let p_bytes: &[u8] = unsafe { std::slice::from_raw_parts(params.as_ptr() as *const u8, params.len() * 4) };
+        let param_buf = vk.upload_device_buffer(p_bytes).unwrap();
+
+        for &qk_norm in &[false, true] {
+            for &gated in &[false, true] {
+                let q_in_len = batch * qd * if gated { 2 } else { 1 };
+                let kv_in_len = batch * kvd;
+                let q_in: Vec<f32> = (0..q_in_len).map(|_| rng.next_f32(1.5)).collect();
+                let k_in: Vec<f32> = (0..kv_in_len).map(|_| rng.next_f32(1.5)).collect();
+                let v_in: Vec<f32> = (0..kv_in_len).map(|_| rng.next_f32(1.5)).collect();
+
+                let k_off = q_in_len;
+                let v_off = k_off + kv_in_len;
+                let in_total = v_off + kv_in_len;
+                let in_buf = vk.alloc_buffer(in_total * 4, true).unwrap();
+                let out_buf = vk.alloc_buffer(batch * qd * 2 * 4, true).unwrap();
+                let cap = 16usize;
+                let q8_w = cap * (kvd / 4);
+                let sc_w = cap * (kvd / 64);
+                let kv_u32_len = 2 * (q8_w + sc_w);
+                let kv_out = vk.alloc_buffer(kv_u32_len * 4, true).unwrap();
+                unsafe {
+                    let p = in_buf.mapped as *mut f32;
+                    std::ptr::copy_nonoverlapping(q_in.as_ptr(), p, q_in_len);
+                    std::ptr::copy_nonoverlapping(k_in.as_ptr(), p.add(k_off), kv_in_len);
+                    std::ptr::copy_nonoverlapping(v_in.as_ptr(), p.add(v_off), kv_in_len);
+                    std::ptr::write_bytes(out_buf.mapped, 0, batch * qd * 2 * 4);
+                    std::ptr::write_bytes(kv_out.mapped, 0, kv_u32_len * 4);
+                }
+
+                let gate_out_off = if gated { (batch * qd) as u32 } else { u32::MAX };
+                vk.begin_batch().unwrap();
+                vk.dispatch(
+                    &vk.p_qknorm_rope_q8,
+                    &[&in_buf, &param_buf, &out_buf, &kv_out],
+                    &QkNormRopeQ8Push {
+                        n_heads: nh as u32,
+                        n_kv: nkv as u32,
+                        hd: hd_t as u32,
+                        rope_angles: (hd_t / 2) as u32,
+                        rope_pair_stride: (hd_t / 2) as u32,
+                        rope_denom: hd_t as u32,
+                        q_in_off: 0,
+                        k_in_off: k_off as u32,
+                        v_in_off: v_off as u32,
+                        q_out_off: 0,
+                        gate_out_off,
+                        q_norm_off: if qk_norm { 0 } else { u32::MAX },
+                        k_norm_off: if qk_norm { hd_t as u32 } else { u32::MAX },
+                        kv_k_q8_off: 0,
+                        kv_k_sc_off: q8_w as u32,
+                        kv_v_q8_off: (q8_w + sc_w) as u32,
+                        kv_v_sc_off: (2 * q8_w + sc_w) as u32,
+                        kv_slot: pos0,
+                        kv_stride: kvd as u32,
+                        pos: pos0,
+                        rope_theta: theta,
+                        eps,
+                        norm_v: 0,
+                    },
+                    (nh + nkv) as u32,
+                    batch as u32,
+                    1,
+                ).unwrap();
+                vk.submit_and_wait().unwrap();
+
+                let out_f32 = unsafe { std::slice::from_raw_parts(out_buf.mapped as *const f32, batch * qd * 2) };
+                let kv_got = unsafe { std::slice::from_raw_parts(kv_out.mapped as *const u32, kv_u32_len) };
+                let k_deq_got = dequant_q8_table(kv_got, 0, q8_w, cap, nkv, hd_t);
+
+                // CPU reference
+                for tok in 0..batch {
+                    let cur_p = (pos0 + tok as u32) as f32;
+                    for h in 0..nh {
+                        let sb = if gated { tok * qd * 2 + h * hd_t * 2 } else { tok * qd + h * hd_t };
+                        let mut vec = q_in[sb..sb + hd_t].to_vec();
+                        if gated {
+                            let gb = batch * qd + tok * qd + h * hd_t;
+                            for d in 0..hd_t {
+                                assert_eq!(out_f32[gb + d].to_bits(), q_in[sb + hd_t + d].to_bits());
+                            }
+                        }
+                        if qk_norm {
+                            let ss: f32 = vec.iter().map(|x| x * x).sum();
+                            let inv = 1.0 / (ss / hd_t as f32 + eps).sqrt();
+                            for d in 0..hd_t {
+                                vec[d] = vec[d] * inv * q_norm_w[d];
+                            }
+                        }
+                        let half = hd_t / 2;
+                        for i in 0..half {
+                            let ang = cur_p * theta.powf(-((2 * i) as f32) / hd_t as f32);
+                            let (sn, cs) = ang.sin_cos();
+                            let (x0, x1) = (vec[i], vec[i + half]);
+                            vec[i] = x0 * cs - x1 * sn;
+                            vec[i + half] = x1 * cs + x0 * sn;
+                        }
+                        let db = tok * qd + h * hd_t;
+                        for d in 0..hd_t {
+                            let diff = (out_f32[db + d] - vec[d]).abs();
+                            assert!(
+                                diff < 2e-5,
+                                "qknorm_rope Q mismatch hd={hd_t} norm={qk_norm} gate={gated} tok={tok} h={h} d={d}: got={} ref={}",
+                                out_f32[db + d], vec[d]
+                            );
+                        }
+                    }
+                    for kh in 0..nkv {
+                        let sb = tok * kvd + kh * hd_t;
+                        let mut vec = k_in[sb..sb + hd_t].to_vec();
+                        if qk_norm {
+                            let ss: f32 = vec.iter().map(|x| x * x).sum();
+                            let inv = 1.0 / (ss / hd_t as f32 + eps).sqrt();
+                            for d in 0..hd_t {
+                                vec[d] = vec[d] * inv * k_norm_w[d];
+                            }
+                        }
+                        let half = hd_t / 2;
+                        for i in 0..half {
+                            let ang = cur_p * theta.powf(-((2 * i) as f32) / hd_t as f32);
+                            let (sn, cs) = ang.sin_cos();
+                            let (x0, x1) = (vec[i], vec[i + half]);
+                            vec[i] = x0 * cs - x1 * sn;
+                            vec[i + half] = x1 * cs + x0 * sn;
+                        }
+                        let slot = pos0 as usize + tok;
+                        let kb = slot * kvd + kh * hd_t;
+                        let amax = vec.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+                        for d in 0..hd_t {
+                            let diff = (k_deq_got[kb + d] as f32 - vec[d]).abs();
+                            assert!(
+                                diff <= amax / 127.0 * 0.6 + 1e-3,
+                                "qknorm_rope K mismatch hd={hd_t} norm={qk_norm} gate={gated} tok={tok} kh={kh} d={d}: diff={diff}"
+                            );
+                        }
+                    }
+                }
+
+                vk.free_buffer(in_buf);
+                vk.free_buffer(out_buf);
+                vk.free_buffer(kv_out);
+            }
+        }
+        vk.free_buffer(param_buf);
+    }
+
+    eprintln!("attn_q8_hd64_granite3b_and_qknorm_rope_flags PASS");
 }

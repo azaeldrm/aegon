@@ -567,6 +567,58 @@ Text is identical at both priorities, with and without drafts.
 
 **N3. Splitting a batch into many short submits was not needed.** At normal priority, submits of about 5 ms only cut the longest prefill gap from 594 to 86 ms (30 frames/s). On top of low priority they changed nothing, so the code was left out.
 
+### O. New 2026 small models: MiniCPM5, Granite 4.2, LFM3 (`feature/model-expansion`, 2026-12-20/21, S24 Ultra)
+
+Models packed from the labs' own Hugging Face repos (`openbmb/`, `ibm-granite/`, `LiquidAI/`). Every run uses `--temp 0`, `--max-ctx 2048`, 160 new tokens, the screen off, and the phone idle (thermal status 0–1). Prompts: **prose** = 33–39 tokens of free writing; **needle** = 558–572 tokens of notes with one secret code; **needle_long** = 1,288–1,317 tokens. "Spec" = n-gram drafting (`AEGON_SPECULATIVE=1`); "+DSpark" adds the model's DSpark drafter. Every completed drafted run gave exactly the same text as the plain run (`SPEC=1 == SPEC=0`), and every needle run recalled the code (ORION-9472), except LFM3 on the 558-token needle, which was still thinking at 160 tokens.
+
+**O1. Decode tok/s, plain / spec** (LFM3, MiniCPM5-2B and Granite 3B: build `e1a8acb`, phone charging; Granite 8B: build `e34d0f9`, on battery).
+
+| Model | Backend | Prose | Needle | Needle_long | Needle prefill tok/s | Peak RSS |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| LFM3-1.7B `q4` | Vulkan | 42.2 / 47.5 | 43.6 / **68.0** | 42.8 / 46.2 | 373 | 1.19 GB |
+| LFM3-1.7B `q4` | Hexagon | 41.0 / 43.4 | 39.5 / 55.5 | — | 109 | 1.00 GB |
+| LFM3-1.7B `q4` | Hybrid | 41.1 / 43.9 | 39.7 / 56.2 | 38.2 / 42.0 | 372 | 1.24 GB |
+| MiniCPM5-2B `q4` | Vulkan | 30.1 / 31.7 | 29.7 / **67.8** | 28.3 / 52.1 | 249 | 1.63 GB |
+| MiniCPM5-2B `q4` | Hexagon | 29.7 / 31.4 | 26.7 / 49.0 | 21.0 / 36.6 | 85 | 1.27 GB |
+| MiniCPM5-2B `q4` | Hybrid | 29.9 / 31.6 | 26.9 / 49.8 | 22.8 / 36.3 | 239 | 1.51 GB |
+| Granite 4.2 3B `q4` | Vulkan | 22.9 / 24.3 | 21.2 / **45.5** | 18.9 / 31.3 | 146 | 2.07 GB |
+| Granite 4.2 3B `q4` | Hexagon | 19.3 / 20.5 | 16.8 / 30.4 | 11.6 / 17.9 | 51 | 1.87 GB |
+| Granite 4.2 3B `q4` | Hybrid | 19.2 / 19.6 | 17.0 / 30.9 | 13.8 / 19.2 | 144 | 2.11 GB |
+| Granite 4.2 8B `q4` | Vulkan | 8.2 / 10.6 | 8.2 / **22.3** | 9.7 / 23.1 | 69 | 4.86 GB |
+
+Granite 3B Vulkan needle_long plain is from the six fault-retest runs on `e34d0f9` (18.7–19.3 tok/s, one 12.5 while the phone warmed). Granite 8B runs only on Vulkan here: its weights do not fit the Hexagon 32-bit address window, and it needs 4.6 GB pinned, so it loads only when at least 6.1 GB is free (see O4).
+
+**O2. MiniCPM5-15B-A2.5B `q3_m` (MoE, 7.0 GB) on the NPU only** (`e34d0f9`, on battery). Vulkan and Hybrid are refused on this 12 GB phone (6.5 GB of GPU memory would be pinned).
+
+| Prompt | Plain | Spec | +DSpark | Prefill tok/s | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Prose | 3.19 | 3.53 | 3.07 | 4.8–6.7 | 3.2–3.6 GB |
+| Needle | 2.73 | 2.18 | 2.29 | 4.9–6.8 | 4.4–4.7 GB |
+| Needle_long | 2.30 | 3.32 ¹ | 3.25 ¹ | 4.4–7.6 | 4.6–4.8 GB |
+
+¹ On `e34d0f9` both drafted needle_long runs failed after 0–100 tokens with `0x68` (the NPU process was reset): the step-link serve call was still running on the DSP while batched prefill/verify calls started. `a485318` stops the step link before every batched call; on that build both runs complete with the same text as plain (`d2b496b3`). Retest on `a485318` (charging), decode tok/s: needle_long plain 3.65, spec 3.32, +DSpark 3.25; needle spec 3.88, +DSpark 3.56; prose spec 4.45; prefill 7.3–8.2 tok/s. Qwen4-35B-A3B on the same build: same text as before (prose `a51180f1`, needle spec `8acdc2ec`), 7.70 / 6.04 tok/s.
+
+Needle and needle_long text equals the PC's. The 15B is usable only on the NPU and slowly: expert reads from storage dominate, and the expert cache shrinks to the free memory.
+
+**O3. DSpark drafters on the phone** (`e34d0f9`, on battery, MiniCPM5-2B `q4`, decode tok/s plain → +DSpark).
+
+| Backend | Prose | Needle |
+| :--- | :---: | :---: |
+| Vulkan | 21.4 → 18.2 | 28.9 → **44.8** |
+| Hexagon | 21.4 → 23.2 | 23.5 → **40.3** |
+| Hybrid | 24.4 → 18.6 | 16.9 → **32.9** |
+
+On grounded prompts drafting gives 1.5–1.9×, mostly from n-gram drafts (68 of 88 accepted); on free prose the drafter still does not pay for itself on the phone: one drafter round costs about as much as a plain step, and acceptance is low (7–18 of 9–39). On the PC (RTX 3090, Vulkan) the same drafters give prose 157 → 292 (2B), 145 → 193 (15B), 234 → 278 (LFM2.5-8B) and needle 156 → 428, 145 → 243, 240 → 321 tok/s, with text identical to plain.
+
+**O4. Memory guard (`e34d0f9`).** MiniCPM5-15B `--backend hybrid` loaded the full NPU copy (2.3 GB of pinned rpcmem) and then the full GPU copy (about 6.5 GB of pinned KGSL memory) with 3.9 GB free, and the phone rebooted twice (kernel panic, `BootReason 0x1C`). Every Vulkan, Hexagon and Hybrid load now first compares the memory it will pin (Hexagon always; Vulkan only on GPUs that share system RAM) with `MemAvailable` minus 1.5 GB (`AEGON_MEM_MARGIN_MB`), and fails with a clear message instead. MoE hybrid never pins both copies (GPU prefill, release, then NPU decode), dense hybrid does so only when both fit, and MoE expert caches shrink to the budget. On the phone, Granite 8B Vulkan was refused cleanly at 5.5 GB free (needs 4.6 GB pinned) and ran when 6.4 GB was free; no existing model (Gemma 4, Qwen3.5, Qwen4-35B) is refused across the 4.2–7.4 GB the phone usually has free.
+
+**O5. Checks.**
+- Qwen4-35B-A3B on Hexagon, pre-branch `4eb8ae9` vs `e1a8acb`, alternating: identical text; decode 7.33 / 6.72 vs 6.75 / 7.00 tok/s, needle prefill 12.43 vs 12.42 tok/s: no regression.
+- MiniCPM5-2B, `e1a8acb` vs `e34d0f9`, prose, 6 alternating pairs each: Vulkan 27.3/27.7, 27.8/15.6, 24.8/22.1, 29.2/29.3, 30.3/30.1, 23.2/29.1; Hexagon 33.1/33.7, 25.1/25.0, 30.2/22.2, 33.2/32.8, 33.2/33.3, 19.4/20.5 (old/new): no regression; swings come from the phone's state.
+- GPU device loss: once on `e1a8acb` (Granite 3B Vulkan needle_long, `VK_ERROR_DEVICE_LOST`). Since prefill is split into submits of about 40 G multiply-adds (`1854d26`), 6/6 of the same run and 10/10 `vk_determinism` repeats were clean, with no new GPU faults. One wrong LFM3 Vulkan text on the very first build (hot phone, in use) never came back in about 60 later runs and 35 determinism repeats.
+- Workspace tests on the final code: `scripts/test-all.py --full` (one Vulkan process per RTX 3090, CPU tests alongside, CPU-oracle answers stored in `.local/test-ref-cache/`, fails on any warning). `--quick` reuses the stored answers and skips the pure-CPU self-tests when the CPU-oracle source is unchanged (about 5 min instead of about 35).
+- LFM2.5-8B-A1B and its drafter are PC-verified but not phone-benchmarked (user decision).
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).

@@ -22,7 +22,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// What the DSP answers to an unknown method; `StepLink::new` uses it to check that the link works.
 const RC_UNKNOWN_METHOD: i32 = -99;
 
-pub const STEP_BYTES: usize = 484;
+pub const STEP_BYTES: usize = 508;
 pub const ROUTE_BYTES: usize = 128;
 
 /// Mirrors `step_link_t` in `step_link.inc`.
@@ -36,7 +36,7 @@ pub struct StepLinkMem {
     _pad0: [u32; 12],
     aux: [f32; 128],
     step: [u8; STEP_BYTES],
-    _pad1: [u32; 7],
+    _pad1: [u32; 1],
     done_seq: AtomicU32,
     rc: i32,
     _pad2: [u32; 30],
@@ -89,6 +89,8 @@ fn cache_invalidate(ptr: *const u8, len: usize) {
 struct Control {
     /// Start serving, with this as the last finished sequence number.
     start: Option<u32>,
+    /// True while the worker thread is actively inside `serve(...)` (Method 27).
+    in_serve: bool,
     quit: bool,
     error: Option<String>,
 }
@@ -97,6 +99,7 @@ struct Control {
 struct Shared {
     control: Mutex<Control>,
     wake: Condvar,
+    idle: Condvar,
     serving: AtomicBool,
 }
 
@@ -131,6 +134,7 @@ impl StepLink {
                         let mut c = sh.control.lock().unwrap();
                         loop {
                             if let Some(last) = c.start.take() {
+                                c.in_serve = true;
                                 break last;
                             }
                             if c.quit {
@@ -140,10 +144,15 @@ impl StepLink {
                         }
                     };
                     let res = serve([dsp_va, last, IDLE_TICKS]);
-                    if let Err(e) = res {
-                        sh.control.lock().unwrap().error = Some(e);
+                    {
+                        let mut c = sh.control.lock().unwrap();
+                        if let Err(e) = res {
+                            c.error = Some(e);
+                        }
+                        c.in_serve = false;
+                        sh.serving.store(false, Ordering::Release);
+                        sh.idle.notify_all();
                     }
-                    sh.serving.store(false, Ordering::Release);
                 }
             })
             .map_err(|e| format!("step link thread: {e}"))?;
@@ -156,9 +165,58 @@ impl StepLink {
     }
 
     fn start_serving(&self, last_done: u32) {
+        let mut c = self.shared.control.lock().unwrap();
         self.shared.serving.store(true, Ordering::Release);
-        self.shared.control.lock().unwrap().start = Some(last_done);
+        c.start = Some(last_done);
         self.shared.wake.notify_one();
+    }
+
+    /// True if a Method 27 serving call is currently active or queued to start.
+    #[inline]
+    pub fn is_serving(&self) -> bool {
+        self.shared.serving.load(Ordering::Acquire)
+    }
+
+    /// Stop any active Method 27 serving call and wait until it has returned, while keeping the
+    /// worker thread and mapped mailbox alive for future `post()` calls.
+    ///
+    /// Prevents concurrent overlapping FastRPC invokes on the same `dsp_handle` when transitioning
+    /// from single-token `step_link` decode to batched Method 10/12/16/31 calls.
+    pub fn pause(&mut self) -> Result<(), String> {
+        {
+            let mut c = self.shared.control.lock().unwrap();
+            if !c.in_serve {
+                c.start = None;
+                self.shared.serving.store(false, Ordering::Release);
+                if let Some(e) = c.error.take() {
+                    return Err(format!("step link: {e}"));
+                }
+                return Ok(());
+            }
+        }
+        // SAFETY: we own `mem`, and no other request is in flight when `pause` is called.
+        unsafe {
+            (*self.mem).method = STOP;
+            (*self.mem).n_sync = 0;
+        }
+        self.publish();
+
+        let deadline = Instant::now() + TIMEOUT;
+        let mut c = self.shared.control.lock().unwrap();
+        while c.in_serve {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("step link: timed out waiting for Method 27 to pause".into());
+            };
+            let (guard, wait_res) = self.shared.idle.wait_timeout(c, rem).unwrap();
+            c = guard;
+            if wait_res.timed_out() && c.in_serve {
+                return Err("step link: timed out waiting for Method 27 to pause".into());
+            }
+        }
+        if let Some(e) = c.error.take() {
+            return Err(format!("step link: {e}"));
+        }
+        Ok(())
     }
 
     /// Send a request without waiting. `sync_va` are the DSP addresses of expert slots the CPU has
@@ -261,9 +319,7 @@ impl StepLink {
 
 impl Drop for StepLink {
     fn drop(&mut self) {
-        // SAFETY: as in `post`.
-        unsafe { (*self.mem).method = STOP };
-        self.publish();
+        let _ = self.pause();
         self.shared.control.lock().unwrap().quit = true;
         self.shared.wake.notify_one();
         if let Some(t) = self.thread.take() {

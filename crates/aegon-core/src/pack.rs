@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::config::{Gemma4Config, LayerType, ModelArch};
+use crate::config::{ConvMixConfig, DenseLayerKind, Gemma4Config, LayerType, ModelArch, MoeFfnConfig, Qwen35Config};
 use crate::format::{AegonWriter, ArchId, DType};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::json::{JsonValue, parse_json};
@@ -25,7 +25,7 @@ use crate::quant::{
 };
 use crate::tokenizer::AegonTokenizer;
 use crate::vision_model::{VisionArch, VisionConfig, VisionWeights};
-use crate::weights::{TensorView, WeightSource};
+use crate::weights::{TensorView, WeightSource, aegon_expert_matrix_stride};
 
 /// Default Hadamard block size for `--profile q2_m` (B=64, `had_log2 = 6`).
 pub const DEFAULT_HADAMARD_BLOCK: usize = 64;
@@ -60,6 +60,9 @@ pub enum PackProfile {
     /// - MoE routed experts (`exps_q2g32`): rotated MSE `Q2_G32` (2.50 bpw)
     /// - Embeddings, lm_head, norms, routers, PLE, HC: unchanged from `q3_m` (never rotated).
     Q2M,
+    /// Unquantized BF16 reference profile (exact raw BF16 bytes for trunk, lm_head, and embeddings)
+    /// for CPU reference oracle verification without quantization noise.
+    Bf16,
 }
 
 /// Logical category of a trunk projection used by [`PackProfile::trunk_quant`].
@@ -77,6 +80,7 @@ pub enum MatrixQuant {
     Q3G32,
     Q2G32,
     Q2G64,
+    Bf16,
 }
 
 impl PackProfile {
@@ -86,8 +90,9 @@ impl PackProfile {
             "q3_m" => Ok(Self::Q3M),
             "q3_s" => Ok(Self::Q3S),
             "q2_m" => Ok(Self::Q2M),
+            "bf16" => Ok(Self::Bf16),
             other => Err(format!(
-                "unknown --profile '{other}' (expected q4, q3_m, q3_s, or q2_m)"
+                "unknown --profile '{other}' (expected q4, q3_m, q3_s, q2_m, or bf16)"
             )),
         }
     }
@@ -98,6 +103,7 @@ impl PackProfile {
             Self::Q3M => "q3_m",
             Self::Q3S => "q3_s",
             Self::Q2M => "q2_m",
+            Self::Bf16 => "bf16",
         }
     }
 
@@ -169,6 +175,7 @@ impl PackProfile {
                     MatrixQuant::Q4G32
                 }
             }
+            Self::Bf16 => MatrixQuant::Bf16,
         }
     }
 
@@ -213,7 +220,7 @@ impl PackOptions {
     pub fn new(profile: PackProfile) -> Self {
         Self {
             profile,
-            mse_q4: profile != PackProfile::Q4,
+            mse_q4: !matches!(profile, PackProfile::Q4 | PackProfile::Bf16),
             moe_q2_g64: matches!(profile, PackProfile::Q3M | PackProfile::Q3S),
             had_log2: DEFAULT_HADAMARD_BLOCK.trailing_zeros(),
             verbose_stderr: false,
@@ -222,7 +229,7 @@ impl PackOptions {
 
     #[inline]
     pub fn effective_mse_q4(&self) -> bool {
-        self.mse_q4 || self.profile != PackProfile::Q4
+        self.mse_q4 || !matches!(self.profile, PackProfile::Q4 | PackProfile::Bf16)
     }
 
     #[inline]
@@ -287,6 +294,8 @@ pub struct PackStats {
     pub q2_g64_bytes: u64,
     pub f16_tensors: usize,
     pub f16_bytes: u64,
+    pub bf16_tensors: usize,
+    pub bf16_bytes: u64,
     pub f32_tensors: usize,
     pub f32_bytes: u64,
     pub rotated_tensors: usize,
@@ -370,6 +379,14 @@ impl PackStats {
                 self.f16_tensors,
                 mb(self.f16_bytes),
                 self.f16_bytes
+            );
+        }
+        if self.bf16_tensors > 0 {
+            eprintln!(
+                "  BF16:                {:>4} tensors, {:>8.2} MB ({} bytes)",
+                self.bf16_tensors,
+                mb(self.bf16_bytes),
+                self.bf16_bytes
             );
         }
         eprintln!(
@@ -594,7 +611,7 @@ fn validate_vision_compat(
     let expected = match text_arch {
         ModelArch::Gemma4 => VisionArch::Gemma4,
         ModelArch::Qwen35 => VisionArch::Qwen35,
-        ModelArch::Qwen4Moe => {
+        ModelArch::Qwen4Moe | ModelArch::GqaDense => {
             return Err(PackError::Format(
                 "vision encoder packing is only supported for Gemma 4 and Qwen3.5 text models".into(),
             ));
@@ -887,17 +904,99 @@ fn read_tensor_f32(file: &mut File, info: &StTensorInfo) -> Result<Vec<f32>, Pac
     Ok(out)
 }
 
-fn pack_f32_tensor(
+fn f32_to_bf16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+        // Quiet NaN
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7FFF + lsb;
+    ((bits.wrapping_add(rounding_bias)) >> 16) as u16
+}
+
+fn pack_bf16_streaming_info(
     st: &mut File,
-    map: &HashMap<String, StTensorInfo>,
     src_name: &str,
+    info: &StTensorInfo,
+    dst_name: &str,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<u64, PackError> {
+    if info.shape.len() != 2 {
+        return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
+    }
+    let rows = info.shape[0] as usize;
+    let cols = info.shape[1] as usize;
+    let out_bytes = (rows as u64) * (cols as u64) * 2;
+    let tidx = writer
+        .begin_streaming_tensor(dst_name, DType::BF16, &info.shape)
+        .map_err(PackError::Io)?;
+    st.seek(SeekFrom::Start(info.data_start))
+        .map_err(|e| PackError::Io(e.to_string()))?;
+
+    const CHUNK_BYTES: usize = 16 * 1024 * 1024;
+    if info.dtype == "BF16" {
+        let mut rem = out_bytes as usize;
+        let mut buf = vec![0u8; rem.min(CHUNK_BYTES)];
+        while rem > 0 {
+            let take = rem.min(buf.len());
+            st.read_exact(&mut buf[..take])
+                .map_err(|e| PackError::Io(e.to_string()))?;
+            writer
+                .write_tensor_chunk(tidx, &buf[..take])
+                .map_err(PackError::Io)?;
+            rem -= take;
+            tracker.advance(take as u64, format!("Packing {dst_name}"))?;
+        }
+    } else {
+        let esz = elem_size(&info.dtype);
+        let row_in_bytes = cols * esz;
+        let row_out_bytes = cols * 2;
+        let chunk_rows = (CHUNK_BYTES / row_in_bytes.max(1)).clamp(1, 4096).min(rows.max(1));
+        let mut raw_buf = vec![0u8; chunk_rows * row_in_bytes];
+        let mut f32_row = vec![0.0f32; cols];
+        let mut out_buf = vec![0u8; chunk_rows * row_out_bytes];
+        let mut done = 0usize;
+        while done < rows {
+            let take = chunk_rows.min(rows - done);
+            st.read_exact(&mut raw_buf[..take * row_in_bytes])
+                .map_err(|e| PackError::Io(e.to_string()))?;
+            for r in 0..take {
+                decode_raw_to_f32(
+                    &raw_buf[r * row_in_bytes..(r + 1) * row_in_bytes],
+                    &info.dtype,
+                    &mut f32_row,
+                )
+                .map_err(PackError::Format)?;
+                let dst = &mut out_buf[r * row_out_bytes..(r + 1) * row_out_bytes];
+                for (c, &v) in f32_row.iter().enumerate() {
+                    let b = f32_to_bf16(v).to_le_bytes();
+                    dst[c * 2] = b[0];
+                    dst[c * 2 + 1] = b[1];
+                }
+            }
+            let chunk_out = take * row_out_bytes;
+            writer
+                .write_tensor_chunk(tidx, &out_buf[..chunk_out])
+                .map_err(PackError::Io)?;
+            done += take;
+            tracker.advance(chunk_out as u64, format!("Packing {dst_name}"))?;
+        }
+    }
+    stats.bf16_tensors += 1;
+    stats.bf16_bytes += out_bytes;
+    Ok(out_bytes)
+}
+
+fn pack_f32_tensor_info(
+    st: &mut File,
+    info: &StTensorInfo,
     dst_name: &str,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
 ) -> Result<u64, PackError> {
-    let info = map
-        .get(src_name)
-        .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
     let vals = read_tensor_f32(st, info)?;
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     let len = bytes.len() as u64;
@@ -909,18 +1008,29 @@ fn pack_f32_tensor(
     Ok(len)
 }
 
-fn pack_q4_soa_tensor(
+fn pack_f32_tensor(
     st: &mut File,
     map: &HashMap<String, StTensorInfo>,
     src_name: &str,
     dst_name: &str,
-    use_mse: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
 ) -> Result<u64, PackError> {
     let info = map
         .get(src_name)
         .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
+    pack_f32_tensor_info(st, info, dst_name, writer, stats)
+}
+
+fn pack_q4_soa_tensor_info(
+    st: &mut File,
+    src_name: &str,
+    info: &StTensorInfo,
+    dst_name: &str,
+    use_mse: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
     if info.shape.len() != 2 {
         return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
     }
@@ -1012,17 +1122,29 @@ fn pack_q4_soa_tensor(
     Ok(len)
 }
 
-fn pack_q3_soa_tensor(
+fn pack_q4_soa_tensor(
     st: &mut File,
     map: &HashMap<String, StTensorInfo>,
     src_name: &str,
     dst_name: &str,
+    use_mse: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
 ) -> Result<u64, PackError> {
     let info = map
         .get(src_name)
         .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
+    pack_q4_soa_tensor_info(st, src_name, info, dst_name, use_mse, writer, stats)
+}
+
+fn pack_q3_soa_tensor_info(
+    st: &mut File,
+    src_name: &str,
+    info: &StTensorInfo,
+    dst_name: &str,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
     if info.shape.len() != 2 {
         return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
     }
@@ -1124,10 +1246,10 @@ fn pack_q3_soa_tensor(
     Ok(len)
 }
 
-fn pack_st_matrix_general(
+fn pack_st_matrix_general_info(
     st: &mut File,
-    map: &HashMap<String, StTensorInfo>,
     src_name: &str,
+    info: &StTensorInfo,
     dst_name: &str,
     quant: MatrixQuant,
     had_log2: u32,
@@ -1135,9 +1257,6 @@ fn pack_st_matrix_general(
     writer: &mut AegonWriter,
     stats: &mut PackStats,
 ) -> Result<u64, PackError> {
-    let info = map
-        .get(src_name)
-        .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
     if info.shape.len() != 2 {
         return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
     }
@@ -1148,14 +1267,19 @@ fn pack_st_matrix_general(
     if had_log2 == 0 {
         match quant {
             MatrixQuant::Q4G32 => {
-                let len = pack_q4_soa_tensor(st, map, src_name, dst_name, use_mse_q4, writer, stats)?;
+                let len = pack_q4_soa_tensor_info(st, src_name, info, dst_name, use_mse_q4, writer, stats)?;
                 stats.record_trunk(rows, cols, len);
                 return Ok(len);
             }
             MatrixQuant::Q3G32 => {
-                let len = pack_q3_soa_tensor(st, map, src_name, dst_name, writer, stats)?;
+                let len = pack_q3_soa_tensor_info(st, src_name, info, dst_name, writer, stats)?;
                 stats.record_trunk(rows, cols, len);
                 return Ok(len);
+            }
+            MatrixQuant::Bf16 => {
+                return Err(PackError::InvalidArg(
+                    "BF16 matrices must be packed via streaming BF16 helper".into(),
+                ));
             }
             _ => {}
         }
@@ -1457,6 +1581,11 @@ fn pack_st_matrix_general(
             stats.q4_soa_bytes += out.len() as u64;
             (DType::Q4G32, out)
         }
+        MatrixQuant::Bf16 => {
+            return Err(PackError::InvalidArg(
+                "BF16 matrices do not support Hadamard rotation".into(),
+            ));
+        }
     };
 
     if had_log2 > 0 {
@@ -1470,21 +1599,37 @@ fn pack_st_matrix_general(
     Ok(len)
 }
 
-/// Stream-quantize giant embedding tables (`embed_tokens`, `embed_tokens_per_layer`) in row-packed Q4_G32
-/// so each row is contiguous for O(1) lookup and peak RAM stays tiny.
-fn pack_q4_rowpacked_streaming(
+fn pack_st_matrix_general(
     st: &mut File,
     map: &HashMap<String, StTensorInfo>,
     src_name: &str,
+    dst_name: &str,
+    quant: MatrixQuant,
+    had_log2: u32,
+    use_mse_q4: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    let info = map
+        .get(src_name)
+        .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
+    pack_st_matrix_general_info(
+        st, src_name, info, dst_name, quant, had_log2, use_mse_q4, writer, stats,
+    )
+}
+
+/// Stream-quantize giant embedding tables (`embed_tokens`, `embed_tokens_per_layer`) in row-packed Q4_G32
+/// so each row is contiguous for O(1) lookup and peak RAM stays tiny.
+fn pack_q4_rowpacked_streaming_info(
+    st: &mut File,
+    src_name: &str,
+    info: &StTensorInfo,
     dst_name: &str,
     verbose: bool,
     writer: &mut AegonWriter,
     stats: &mut PackStats,
     tracker: &mut ProgressTracker<'_>,
 ) -> Result<(), PackError> {
-    let info = map
-        .get(src_name)
-        .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
     if info.shape.len() != 2 {
         return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
     }
@@ -1568,6 +1713,22 @@ fn pack_q4_rowpacked_streaming(
     stats.q4_row_tensors += 1;
     stats.q4_row_bytes += (rows as u64) * (row_out_bytes as u64);
     Ok(())
+}
+
+fn pack_q4_rowpacked_streaming(
+    st: &mut File,
+    map: &HashMap<String, StTensorInfo>,
+    src_name: &str,
+    dst_name: &str,
+    verbose: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<(), PackError> {
+    let info = map
+        .get(src_name)
+        .ok_or_else(|| PackError::Format(format!("missing tensor {src_name}")))?;
+    pack_q4_rowpacked_streaming_info(st, src_name, info, dst_name, verbose, writer, stats, tracker)
 }
 
 // ---------------------------------------------------------------------------
@@ -1960,6 +2121,11 @@ fn pack_gguf_matrix_general(
             stats.q4_soa_bytes += out.len() as u64;
             (DType::Q4G32, out)
         }
+        MatrixQuant::Bf16 => {
+            return Err(PackError::InvalidArg(
+                "bf16 profile is only supported for HF safetensors llama/granite models".into(),
+            ));
+        }
     };
 
     if had_log2 > 0 {
@@ -2076,6 +2242,7 @@ fn quant_total_bytes(quant: MatrixQuant, rows: usize, cols: usize) -> u64 {
         MatrixQuant::Q3G32 => q3_g32_total_bytes(rows, cols) as u64,
         MatrixQuant::Q2G32 => q2_g32_total_bytes(rows, cols) as u64,
         MatrixQuant::Q2G64 => q2_g64_total_bytes(rows, cols) as u64,
+        MatrixQuant::Bf16 => (rows as u64) * (cols as u64) * 2,
     }
 }
 
@@ -2143,6 +2310,11 @@ fn pack_from_gguf(
 ) -> Result<PackSummary, PackError> {
     let t0 = Instant::now();
     let profile = opts.profile;
+    if profile == PackProfile::Bf16 {
+        return Err(PackError::InvalidArg(
+            "bf16 profile is only supported for HF safetensors llama/granite models".into(),
+        ));
+    }
     let use_mse_q4 = opts.effective_mse_q4();
     let eff_had = opts.effective_had_log2();
     let verbose = opts.verbose_stderr;
@@ -2180,6 +2352,11 @@ fn pack_from_gguf(
     let mut guard = TmpFileGuard::new(tmp_path.clone());
 
     match arch {
+        ModelArch::GqaDense => {
+            return Err(PackError::Format(
+                "GQA dense models are packed from their Hugging Face safetensors folder".into(),
+            ));
+        }
         ModelArch::Gemma4 => {
             let cfg = w.load_gemma4_config().map_err(PackError::Format)?;
             let vision_plan = match vision {
@@ -2879,11 +3056,1235 @@ fn pack_from_gguf(
 }
 
 // ---------------------------------------------------------------------------
-// HuggingFace Safetensors directory packer (Gemma 4)
+// Sharded Safetensors reader & HF GqaDense (Llama / Granite) packer
 // ---------------------------------------------------------------------------
 
-fn pack_from_safetensors_dir(
+struct StShardSet {
+    files: Vec<File>,
+    tensors: HashMap<String, (usize, StTensorInfo)>,
+}
+
+impl StShardSet {
+    fn open(model_dir: &Path) -> Result<Self, PackError> {
+        let index_path = model_dir.join("model.safetensors.index.json");
+        if index_path.exists() {
+            let idx_bytes = std::fs::read(&index_path)
+                .map_err(|e| PackError::Io(format!("read {}: {e}", index_path.display())))?;
+            let idx_root = parse_json(&idx_bytes).map_err(PackError::Format)?;
+            let weight_map = idx_root
+                .get("weight_map")
+                .and_then(JsonValue::as_obj)
+                .ok_or_else(|| {
+                    PackError::Format("model.safetensors.index.json missing weight_map".into())
+                })?;
+            let mut shard_names: Vec<String> = weight_map
+                .values()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            shard_names.sort();
+            shard_names.dedup();
+            if shard_names.is_empty() {
+                return Err(PackError::Format(
+                    "model.safetensors.index.json weight_map is empty".into(),
+                ));
+            }
+            let mut files = Vec::with_capacity(shard_names.len());
+            let mut shard_idx_by_name: HashMap<String, usize> =
+                HashMap::with_capacity(shard_names.len());
+            let mut shard_maps: Vec<HashMap<String, StTensorInfo>> =
+                Vec::with_capacity(shard_names.len());
+            for (sidx, fname) in shard_names.iter().enumerate() {
+                let spath = model_dir.join(fname);
+                let mut f = File::open(&spath)
+                    .map_err(|e| PackError::Io(format!("open {}: {e}", spath.display())))?;
+                let (_, smap) = parse_safetensors_header(&mut f)?;
+                shard_idx_by_name.insert(fname.clone(), sidx);
+                files.push(f);
+                shard_maps.push(smap);
+            }
+            let mut tensors = HashMap::with_capacity(weight_map.len());
+            for (tname, fval) in weight_map {
+                let fname = fval.as_str().ok_or_else(|| {
+                    PackError::Format(format!("non-string shard name for '{tname}'"))
+                })?;
+                let sidx = shard_idx_by_name[fname];
+                let info = shard_maps[sidx].remove(tname).ok_or_else(|| {
+                    PackError::Format(format!(
+                        "tensor '{tname}' listed in index under '{fname}' not found in shard header"
+                    ))
+                })?;
+                tensors.insert(tname.clone(), (sidx, info));
+            }
+            return Ok(Self { files, tensors });
+        }
+
+        let single = if model_dir.join("model.safetensors").exists() {
+            model_dir.join("model.safetensors")
+        } else if model_dir.join("model-00000-of-00001.safetensors").exists() {
+            model_dir.join("model-00000-of-00001.safetensors")
+        } else {
+            return Err(PackError::Io(format!(
+                "no model.safetensors.index.json, model.safetensors, or model-00000-of-00001.safetensors in {}",
+                model_dir.display()
+            )));
+        };
+        let mut f = File::open(&single)
+            .map_err(|e| PackError::Io(format!("open {}: {e}", single.display())))?;
+        let (_, smap) = parse_safetensors_header(&mut f)?;
+        let tensors = smap.into_iter().map(|(k, v)| (k, (0usize, v))).collect();
+        Ok(Self {
+            files: vec![f],
+            tensors,
+        })
+    }
+
+    fn info(&self, name: &str) -> Result<&StTensorInfo, PackError> {
+        self.tensors
+            .get(name)
+            .map(|(_, info)| info)
+            .ok_or_else(|| PackError::Format(format!("missing tensor {name}")))
+    }
+
+    fn cols(&self, name: &str) -> Result<usize, PackError> {
+        let info = self.info(name)?;
+        info.shape
+            .get(1)
+            .copied()
+            .map(|v| v as usize)
+            .ok_or_else(|| PackError::Format(format!("expected 2D matrix for {name}")))
+    }
+
+    fn file_and_info_mut(&mut self, name: &str) -> Result<(&mut File, &StTensorInfo), PackError> {
+        let (sidx, info) = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| PackError::Format(format!("missing tensor {name}")))?;
+        Ok((&mut self.files[*sidx], info))
+    }
+
+    fn est_matrix_bytes(
+        &self,
+        name: &str,
+        profile: PackProfile,
+        layer: usize,
+        num_layers: usize,
+        kind: TrunkKind,
+    ) -> u64 {
+        self.tensors
+            .get(name)
+            .filter(|(_, i)| i.shape.len() == 2)
+            .map(|(_, i)| {
+                let r = i.shape[0] as usize;
+                let c = i.shape[1] as usize;
+                quant_total_bytes(profile.trunk_quant(layer, num_layers, kind, c), r, c)
+            })
+            .unwrap_or(0)
+    }
+}
+
+fn push_u32_or_list(v: &JsonValue, out: &mut Vec<u32>) {
+    if let Some(u) = v.as_u64() {
+        let id = u as u32;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    } else if let Some(arr) = v.as_arr() {
+        for item in arr {
+            if let Some(u) = item.as_u64() {
+                let id = u as u32;
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+}
+
+fn check_unit_multiplier(root: &JsonValue, key: &str) -> Result<(), PackError> {
+    if let Some(v) = root.get(key) {
+        if !matches!(v, JsonValue::Null) {
+            let f = v.as_f64().ok_or_else(|| {
+                PackError::Format(format!("config.json '{key}' must be a number"))
+            })?;
+            if (f - 1.0).abs() > 1e-6 {
+                return Err(PackError::Format(format!(
+                    "unsupported {key}={f} (only 1.0 is supported)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_hf_gqa_dense_config(
     model_dir: &Path,
+    root: &JsonValue,
+) -> Result<(Qwen35Config, Option<u32>), PackError> {
+    let model_type = root
+        .get("model_type")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if !matches!(
+        model_type,
+        "llama" | "granite" | "minicpm5_moe" | "lfm3" | "lfm2_moe"
+    ) {
+        return Err(PackError::Format(format!(
+            "unsupported model_type '{model_type}' for GqaDense packer"
+        )));
+    }
+    let is_lfm3 = model_type == "lfm3";
+    let is_lfm2_moe = model_type == "lfm2_moe";
+
+    check_unit_multiplier(root, "embedding_multiplier")?;
+    check_unit_multiplier(root, "residual_multiplier")?;
+    check_unit_multiplier(root, "logits_scaling")?;
+
+    for bias_key in ["attention_bias", "qkv_bias", "mlp_bias", "conv_bias"] {
+        if root.get(bias_key).and_then(JsonValue::as_bool) == Some(true) {
+            return Err(PackError::Format(format!(
+                "unsupported {bias_key}=true (attention/MLP/conv biases are not supported)"
+            )));
+        }
+    }
+
+    if let Some(act) = root.get("hidden_act").and_then(JsonValue::as_str) {
+        if act != "silu" {
+            return Err(PackError::Format(format!(
+                "unsupported hidden_act='{act}' (only 'silu' is supported)"
+            )));
+        }
+    }
+
+    if !is_lfm3 {
+        if let Some(rp) = root.get("rope_parameters") {
+            if !matches!(rp, JsonValue::Null) {
+                let rt = rp
+                    .get("rope_type")
+                    .or_else(|| rp.get("type"))
+                    .and_then(JsonValue::as_str);
+                if let Some(rt) = rt {
+                    if rt != "default" {
+                        return Err(PackError::Format(format!(
+                            "unsupported rope_parameters.rope_type='{rt}' (only 'default' is supported)"
+                        )));
+                    }
+                }
+                if let Some(prf) = rp.get("partial_rotary_factor").and_then(JsonValue::as_f64) {
+                    if (prf - 1.0).abs() > 1e-6 {
+                        return Err(PackError::Format(format!(
+                            "unsupported rope_parameters.partial_rotary_factor={prf}"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rs) = root.get("rope_scaling") {
+        if !matches!(rs, JsonValue::Null) {
+            let rt = rs
+                .get("rope_type")
+                .or_else(|| rs.get("type"))
+                .and_then(JsonValue::as_str);
+            if rt != Some("default") {
+                return Err(PackError::Format(format!(
+                    "unsupported rope_scaling (rope_type={rt:?}, only null or 'default' is supported)"
+                )));
+            }
+        }
+    }
+
+    if let Some(prf) = root.get("partial_rotary_factor").and_then(JsonValue::as_f64) {
+        if (prf - 1.0).abs() > 1e-6 {
+            return Err(PackError::Format(format!(
+                "unsupported partial_rotary_factor={prf} (only 1.0 is supported)"
+            )));
+        }
+    }
+
+    let req_usize = |k: &str| -> Result<usize, PackError> {
+        root.get(k)
+            .and_then(JsonValue::as_usize)
+            .ok_or_else(|| PackError::Format(format!("config.json missing '{k}'")))
+    };
+    let vocab_size = req_usize("vocab_size")?;
+    let hidden_size = req_usize("hidden_size")?;
+    let intermediate_size = req_usize("intermediate_size")?;
+    let num_hidden_layers = req_usize("num_hidden_layers")?;
+    let num_attention_heads = req_usize("num_attention_heads")?;
+    let num_key_value_heads = root
+        .get("num_key_value_heads")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(num_attention_heads);
+    if num_attention_heads == 0 || num_key_value_heads == 0 || num_attention_heads % num_key_value_heads != 0 {
+        return Err(PackError::Format(format!(
+            "invalid attention head counts: {num_attention_heads}/{num_key_value_heads}"
+        )));
+    }
+    let head_dim = root
+        .get("head_dim")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(hidden_size / num_attention_heads);
+    if head_dim == 0 || head_dim % 2 != 0 {
+        return Err(PackError::Format(format!("invalid head_dim={head_dim}")));
+    }
+
+    let rms_norm_eps = root
+        .get("rms_norm_eps")
+        .or_else(|| root.get("norm_eps"))
+        .and_then(JsonValue::as_f64)
+        .map(|v| v as f32)
+        .ok_or_else(|| PackError::Format("config.json missing 'rms_norm_eps'/'norm_eps'".into()))?;
+
+    let (rotary_dim, rope_theta, sliding_window, sliding_rope_theta) = if is_lfm3 {
+        let rp = root
+            .get("rope_parameters")
+            .ok_or_else(|| PackError::Format("lfm3 config.json missing 'rope_parameters'".into()))?;
+        let check_sub_rope = |sub: &JsonValue, label: &str| -> Result<(f64, f64), PackError> {
+            if let Some(rt) = sub
+                .get("rope_type")
+                .or_else(|| sub.get("type"))
+                .and_then(JsonValue::as_str)
+            {
+                if rt != "default" {
+                    return Err(PackError::Format(format!(
+                        "unsupported lfm3 rope_parameters.{label}.rope_type='{rt}'"
+                    )));
+                }
+            }
+            let theta = sub
+                .get("rope_theta")
+                .and_then(JsonValue::as_f64)
+                .ok_or_else(|| {
+                    PackError::Format(format!("lfm3 rope_parameters.{label} missing 'rope_theta'"))
+                })?;
+            let prf = sub
+                .get("partial_rotary_factor")
+                .and_then(JsonValue::as_f64)
+                .unwrap_or(1.0);
+            Ok((theta, prf))
+        };
+        let (full_theta, full_prf) = if let Some(fa) = rp.get("full_attention") {
+            check_sub_rope(fa, "full_attention")?
+        } else {
+            check_sub_rope(rp, "rope_parameters")?
+        };
+        let (rdim, adj_theta) = if (full_prf - 1.0).abs() <= 1e-6 {
+            (head_dim, full_theta as f32)
+        } else {
+            let rdim = (full_prf * head_dim as f64).round() as usize;
+            if rdim == 0
+                || rdim > head_dim
+                || rdim % 2 != 0
+                || ((rdim as f64 / head_dim as f64) - full_prf).abs() > 1e-6
+            {
+                return Err(PackError::Format(format!(
+                    "unsupported lfm3 partial_rotary_factor={full_prf} for head_dim={head_dim}"
+                )));
+            }
+            // Equivalent base for prefix partial RoPE after Q/K head-dim permutation:
+            // full_theta^(2d / head_dim) == adj_theta^(2d / rotary_dim).
+            let adj_theta = full_theta.powf(rdim as f64 / head_dim as f64) as f32;
+            (rdim, adj_theta)
+        };
+        let (sw, sw_theta) = if let Some(sa) = rp.get("sliding_attention") {
+            let (st, sprf) = check_sub_rope(sa, "sliding_attention")?;
+            if (sprf - 1.0).abs() > 1e-6 {
+                return Err(PackError::Format(format!(
+                    "unsupported lfm3 sliding_attention partial_rotary_factor={sprf} (must be 1.0)"
+                )));
+            }
+            let sw = root
+                .get("sliding_window")
+                .and_then(JsonValue::as_usize)
+                .unwrap_or(0);
+            (sw, st as f32)
+        } else {
+            (
+                root.get("sliding_window")
+                    .and_then(JsonValue::as_usize)
+                    .unwrap_or(0),
+                0.0f32,
+            )
+        };
+        (rdim, adj_theta, sw, sw_theta)
+    } else {
+        let theta = root
+            .get("rope_parameters")
+            .and_then(|rp| rp.get("rope_theta"))
+            .and_then(JsonValue::as_f64)
+            .or_else(|| root.get("rope_theta").and_then(JsonValue::as_f64))
+            .map(|v| v as f32)
+            .ok_or_else(|| {
+                PackError::Format(
+                    "config.json missing 'rope_theta' (top-level or rope_parameters)".into(),
+                )
+            })?;
+        (head_dim, theta, 0usize, 0.0f32)
+    };
+
+    let attention_scale = root
+        .get("attention_multiplier")
+        .and_then(JsonValue::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or_else(|| Qwen35Config::default_attention_scale(head_dim));
+
+    let tie_word_embeddings = root
+        .get("tie_word_embeddings")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+
+    let mut bos_id = root
+        .get("bos_token_id")
+        .and_then(JsonValue::as_u64)
+        .map(|u| u as u32);
+    let mut eos_token_ids: Vec<u32> = Vec::new();
+    if let Some(v) = root.get("eos_token_id") {
+        push_u32_or_list(v, &mut eos_token_ids);
+    }
+    if let Some(v) = root.get("eos_token_ids") {
+        push_u32_or_list(v, &mut eos_token_ids);
+    }
+
+    let gen_cfg_path = model_dir.join("generation_config.json");
+    if gen_cfg_path.exists() {
+        let gen_bytes = std::fs::read(&gen_cfg_path)
+            .map_err(|e| PackError::Io(format!("read generation_config.json: {e}")))?;
+        let gen_root = parse_json(&gen_bytes).map_err(PackError::Format)?;
+        if let Some(v) = gen_root.get("eos_token_id") {
+            push_u32_or_list(v, &mut eos_token_ids);
+        }
+        if bos_id.is_none() {
+            bos_id = gen_root
+                .get("bos_token_id")
+                .and_then(JsonValue::as_u64)
+                .map(|u| u as u32);
+        }
+    }
+
+    let parse_lfm_layer_kinds = |allow_sliding: bool| -> Result<Vec<DenseLayerKind>, PackError> {
+        let arr = root
+            .get("layer_types")
+            .and_then(JsonValue::as_arr)
+            .ok_or_else(|| PackError::Format("config.json missing 'layer_types' array".into()))?;
+        if arr.len() != num_hidden_layers {
+            return Err(PackError::Format(format!(
+                "layer_types len {} != num_hidden_layers {num_hidden_layers}",
+                arr.len()
+            )));
+        }
+        let mut kinds = Vec::with_capacity(num_hidden_layers);
+        for (idx, item) in arr.iter().enumerate() {
+            match item.as_str() {
+                Some("conv") => kinds.push(DenseLayerKind::ShortConv),
+                Some("full_attention") => kinds.push(DenseLayerKind::FullAttn),
+                Some("sliding_attention") if allow_sliding => {
+                    kinds.push(DenseLayerKind::SlidingAttn);
+                }
+                other => {
+                    return Err(PackError::Format(format!(
+                        "unsupported layer_types[{idx}]={other:?} for {model_type}"
+                    )));
+                }
+            }
+        }
+        Ok(kinds)
+    };
+
+    let (qk_norm, gated_attention, moe, conv_mix) = if model_type == "minicpm5_moe" {
+        if root.get("use_gated_attention").and_then(JsonValue::as_bool) == Some(false) {
+            return Err(PackError::Format(
+                "unsupported use_gated_attention=false for minicpm5_moe".into(),
+            ));
+        }
+        if let Some(v) = root.get("n_group").filter(|v| !matches!(v, JsonValue::Null)) {
+            let ng = v.as_usize().ok_or_else(|| {
+                PackError::Format("config.json 'n_group' must be a positive integer".into())
+            })?;
+            if ng != 1 {
+                return Err(PackError::Format(format!(
+                    "unsupported n_group={ng} for minicpm5_moe (only 1 is supported)"
+                )));
+            }
+        }
+        if let Some(v) = root.get("topk_group").filter(|v| !matches!(v, JsonValue::Null)) {
+            let tg = v.as_usize().ok_or_else(|| {
+                PackError::Format("config.json 'topk_group' must be a positive integer".into())
+            })?;
+            if tg != 1 {
+                return Err(PackError::Format(format!(
+                    "unsupported topk_group={tg} for minicpm5_moe (only 1 is supported)"
+                )));
+            }
+        }
+        if let Some(v) = root
+            .get("norm_topk_prob")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            if v.as_bool() != Some(true) {
+                return Err(PackError::Format(
+                    "unsupported norm_topk_prob=false for minicpm5_moe (must be true)".into(),
+                ));
+            }
+        }
+
+        let num_experts = root
+            .get("n_routed_experts")
+            .or_else(|| root.get("num_local_experts"))
+            .and_then(JsonValue::as_usize)
+            .ok_or_else(|| {
+                PackError::Format("config.json missing 'n_routed_experts'".into())
+            })?;
+        let top_k = req_usize("num_experts_per_tok")?;
+        let expert_intermediate = req_usize("moe_intermediate_size")?;
+        if num_experts == 0 || top_k == 0 || top_k > num_experts || expert_intermediate == 0 {
+            return Err(PackError::Format(format!(
+                "invalid minicpm5_moe expert dimensions: num_experts={num_experts} top_k={top_k} moe_intermediate_size={expert_intermediate}"
+            )));
+        }
+        let n_shared_experts = match root
+            .get("n_shared_experts")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            Some(v) => v.as_usize().ok_or_else(|| {
+                PackError::Format("config.json 'n_shared_experts' must be an integer".into())
+            })?,
+            None => 1,
+        };
+        let shared_intermediate = n_shared_experts * expert_intermediate;
+
+        let first_moe_layer = if let Some(lt) = root
+            .get("mlp_layer_types")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            let arr = lt.as_arr().ok_or_else(|| {
+                PackError::Format("config.json 'mlp_layer_types' must be an array".into())
+            })?;
+            if arr.len() != num_hidden_layers {
+                return Err(PackError::Format(format!(
+                    "mlp_layer_types len {} != num_hidden_layers {num_hidden_layers}",
+                    arr.len()
+                )));
+            }
+            let mut seen_sparse = false;
+            let mut first = num_hidden_layers;
+            for (idx, item) in arr.iter().enumerate() {
+                match item.as_str() {
+                    Some("dense") => {
+                        if seen_sparse {
+                            return Err(PackError::Format(format!(
+                                "unsupported interleaved dense layer {idx} after sparse MoE layer"
+                            )));
+                        }
+                    }
+                    Some("sparse") => {
+                        if !seen_sparse {
+                            seen_sparse = true;
+                            first = idx;
+                        }
+                    }
+                    other => {
+                        return Err(PackError::Format(format!(
+                            "unsupported mlp_layer_types[{idx}]={other:?}"
+                        )));
+                    }
+                }
+            }
+            if let Some(fk) = root
+                .get("first_k_dense_replace")
+                .and_then(JsonValue::as_usize)
+            {
+                if fk != first {
+                    return Err(PackError::Format(format!(
+                        "first_k_dense_replace={fk} disagrees with mlp_layer_types (first sparse={first})"
+                    )));
+                }
+            }
+            first
+        } else {
+            root.get("first_k_dense_replace")
+                .and_then(JsonValue::as_usize)
+                .unwrap_or(1)
+        };
+        if first_moe_layer > num_hidden_layers {
+            return Err(PackError::Format(format!(
+                "first_k_dense_replace={first_moe_layer} > num_hidden_layers={num_hidden_layers}"
+            )));
+        }
+
+        let routed_scaling = root
+            .get("routed_scaling_factor")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(3.66);
+
+        (
+            false,
+            true,
+            Some(MoeFfnConfig {
+                num_experts,
+                top_k,
+                expert_intermediate,
+                shared_intermediate,
+                first_moe_layer,
+                routed_scaling,
+                norm_eps: 1e-20,
+            }),
+            None,
+        )
+    } else if is_lfm3 {
+        let layer_kinds = parse_lfm_layer_kinds(true)?;
+        let conv_kernel = req_usize("conv_L_cache")?;
+        if conv_kernel < 2 {
+            return Err(PackError::Format(format!(
+                "invalid lfm3 conv_L_cache={conv_kernel} (must be >= 2)"
+            )));
+        }
+        let has_sliding = layer_kinds.contains(&DenseLayerKind::SlidingAttn);
+        if has_sliding && (sliding_window == 0 || sliding_rope_theta <= 0.0) {
+            return Err(PackError::Format(format!(
+                "lfm3 sliding_attention requires sliding_window > 0 and sliding_rope_theta > 0 (got {sliding_window}, {sliding_rope_theta})"
+            )));
+        }
+        let sandwich_norm = root
+            .get("use_sandwich_norm")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false);
+        (
+            true,
+            false,
+            None,
+            Some(ConvMixConfig {
+                layer_kinds,
+                conv_kernel,
+                sandwich_norm,
+                head_gate: true,
+                sliding_window: if has_sliding { sliding_window } else { 0 },
+                sliding_rope_theta: if has_sliding { sliding_rope_theta } else { 0.0 },
+            }),
+        )
+    } else if is_lfm2_moe {
+        let layer_kinds = parse_lfm_layer_kinds(false)?;
+        let conv_kernel = req_usize("conv_L_cache")?;
+        if conv_kernel < 2 {
+            return Err(PackError::Format(format!(
+                "invalid lfm2_moe conv_L_cache={conv_kernel} (must be >= 2)"
+            )));
+        }
+        if root.get("use_sandwich_norm").and_then(JsonValue::as_bool) == Some(true) {
+            return Err(PackError::Format(
+                "unsupported use_sandwich_norm=true for lfm2_moe".into(),
+            ));
+        }
+        if let Some(v) = root
+            .get("norm_topk_prob")
+            .filter(|v| !matches!(v, JsonValue::Null))
+        {
+            if v.as_bool() != Some(true) {
+                return Err(PackError::Format(
+                    "unsupported norm_topk_prob=false for lfm2_moe (must be true)".into(),
+                ));
+            }
+        }
+        let num_experts = req_usize("num_experts")?;
+        let top_k = req_usize("num_experts_per_tok")?;
+        let expert_intermediate = req_usize("moe_intermediate_size")?;
+        if num_experts == 0 || top_k == 0 || top_k > num_experts || expert_intermediate == 0 {
+            return Err(PackError::Format(format!(
+                "invalid lfm2_moe expert dimensions: num_experts={num_experts} top_k={top_k} moe_intermediate_size={expert_intermediate}"
+            )));
+        }
+        let first_moe_layer = root
+            .get("num_dense_layers")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(0);
+        if first_moe_layer > num_hidden_layers {
+            return Err(PackError::Format(format!(
+                "num_dense_layers={first_moe_layer} > num_hidden_layers={num_hidden_layers}"
+            )));
+        }
+        let routed_scaling = root
+            .get("routed_scaling_factor")
+            .and_then(JsonValue::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(1.0);
+        (
+            true,
+            false,
+            Some(MoeFfnConfig {
+                num_experts,
+                top_k,
+                expert_intermediate,
+                shared_intermediate: 0,
+                first_moe_layer,
+                routed_scaling,
+                norm_eps: 1e-6,
+            }),
+            Some(ConvMixConfig {
+                layer_kinds,
+                conv_kernel,
+                sandwich_norm: false,
+                head_gate: false,
+                sliding_window: 0,
+                sliding_rope_theta: 0.0,
+            }),
+        )
+    } else {
+        (false, false, None, None)
+    };
+
+    let cfg = Qwen35Config {
+        vocab_size,
+        hidden_size,
+        intermediate_size,
+        num_hidden_layers,
+        full_attention_interval: 1,
+        num_attention_heads,
+        num_key_value_heads,
+        head_dim,
+        rotary_dim,
+        mrope_sections: Qwen35Config::default_mrope_sections(rotary_dim),
+        rope_theta,
+        rms_norm_eps,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings,
+        eos_token_ids,
+        qk_norm,
+        gated_attention,
+        attention_scale,
+        moe,
+        conv_mix,
+    };
+    Ok((cfg, bos_id))
+}
+
+/// Permutation of head dimensions for LFM3 full-attention partial RoPE:
+/// maps source `[0..r_half, half..half+r_half, r_half..half, half+r_half..head_dim]` to `[0..head_dim]`
+/// so Aegon's prefix partial RoPE `(d, d + rotary_dim/2)` with `theta^(rotary_dim/head_dim)` is exact.
+fn lfm3_rope_reorder_perm(head_dim: usize, rotary_dim: usize) -> Vec<usize> {
+    let half = head_dim / 2;
+    let r_half = rotary_dim / 2;
+    let mut perm = Vec::with_capacity(head_dim);
+    for d in 0..r_half {
+        perm.push(d);
+    }
+    for d in half..half + r_half {
+        perm.push(d);
+    }
+    for d in r_half..half {
+        perm.push(d);
+    }
+    for d in half + r_half..head_dim {
+        perm.push(d);
+    }
+    perm
+}
+
+fn pack_f32_permuted_info(
+    st: &mut File,
+    info: &StTensorInfo,
+    perm: &[usize],
+    dst_name: &str,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    let vals = read_tensor_f32(st, info)?;
+    if vals.len() != perm.len() {
+        return Err(PackError::Format(format!(
+            "permuted F32 tensor '{dst_name}' len {} != perm len {}",
+            vals.len(),
+            perm.len()
+        )));
+    }
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &src_idx in perm {
+        bytes.extend_from_slice(&vals[src_idx].to_le_bytes());
+    }
+    let len = bytes.len() as u64;
+    stats.f32_tensors += 1;
+    stats.f32_bytes += len;
+    writer
+        .add_tensor(dst_name, DType::F32, &info.shape, &bytes)
+        .map_err(PackError::Io)?;
+    Ok(len)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_st_matrix_reordered_heads_info(
+    st: &mut File,
+    src_name: &str,
+    info: &StTensorInfo,
+    head_dim: usize,
+    perm: &[usize],
+    dst_name: &str,
+    quant: MatrixQuant,
+    had_log2: u32,
+    use_mse_q4: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+) -> Result<u64, PackError> {
+    if info.shape.len() != 2 {
+        return Err(PackError::Format(format!("expected 2D matrix for {src_name}")));
+    }
+    let rows = info.shape[0] as usize;
+    let cols = info.shape[1] as usize;
+    if rows % head_dim != 0 || perm.len() != head_dim {
+        return Err(PackError::Format(format!(
+            "cannot reorder heads for '{src_name}': rows={rows} head_dim={head_dim}"
+        )));
+    }
+    let n_bytes = (info.data_end - info.data_start) as usize;
+    let mut raw = vec![0u8; n_bytes];
+    st.seek(SeekFrom::Start(info.data_start))
+        .map_err(|e| PackError::Io(e.to_string()))?;
+    st.read_exact(&mut raw)
+        .map_err(|e| PackError::Io(e.to_string()))?;
+
+    let row_bytes = cols * elem_size(&info.dtype);
+    let mut reordered = vec![0u8; n_bytes];
+    let n_heads = rows / head_dim;
+    for h in 0..n_heads {
+        for (dst_d, &src_d) in perm.iter().enumerate() {
+            let sr = h * head_dim + src_d;
+            let dr = h * head_dim + dst_d;
+            reordered[dr * row_bytes..(dr + 1) * row_bytes]
+                .copy_from_slice(&raw[sr * row_bytes..(sr + 1) * row_bytes]);
+        }
+    }
+
+    let dtype = matrix_quant_to_dtype(quant);
+    let total_bytes = quant_total_bytes(quant, rows, cols) as usize;
+    let mut out = vec![0u8; total_bytes];
+    encode_st_matrix_into(
+        &reordered,
+        &info.dtype,
+        rows,
+        cols,
+        quant,
+        had_log2,
+        use_mse_q4,
+        &mut out,
+    )
+    .map_err(PackError::Format)?;
+
+    writer
+        .add_tensor_with_flags(dst_name, dtype, &[rows as u64, cols as u64], had_log2, &out)
+        .map_err(PackError::Io)?;
+    let len = out.len() as u64;
+    match quant {
+        MatrixQuant::Bf16 => {
+            stats.bf16_tensors += 1;
+            stats.bf16_bytes += len;
+        }
+        MatrixQuant::Q4G32 => {
+            stats.q4_soa_tensors += 1;
+            stats.q4_soa_bytes += len;
+        }
+        MatrixQuant::Q3G32 => {
+            stats.q3_tensors += 1;
+            stats.q3_bytes += len;
+        }
+        MatrixQuant::Q2G32 => {
+            stats.q2_g32_tensors += 1;
+            stats.q2_g32_bytes += len;
+        }
+        MatrixQuant::Q2G64 => {
+            stats.q2_g64_tensors += 1;
+            stats.q2_g64_bytes += len;
+        }
+    }
+    if had_log2 > 0 {
+        stats.rotated_tensors += 1;
+    }
+    stats.record_trunk(rows, cols, len);
+    Ok(len)
+}
+
+fn moe_expert_quant_and_had(
+    profile: PackProfile,
+    eff_had: u32,
+    layer: usize,
+    num_layers: usize,
+    moe: &MoeFfnConfig,
+    hidden_size: usize,
+) -> (MatrixQuant, u32) {
+    match profile {
+        PackProfile::Bf16 => (MatrixQuant::Bf16, 0),
+        PackProfile::Q4 => (MatrixQuant::Q4G32, 0),
+        PackProfile::Q3M => {
+            let is_edge = layer < moe.first_moe_layer + 2 || layer + 2 >= num_layers;
+            if is_edge {
+                (MatrixQuant::Q4G32, 0)
+            } else {
+                (MatrixQuant::Q3G32, 0)
+            }
+        }
+        PackProfile::Q3S => (MatrixQuant::Q3G32, 0),
+        PackProfile::Q2M => {
+            let had = if eff_had > 0 {
+                let blk = 1usize << eff_had;
+                if hidden_size % blk == 0 && moe.expert_intermediate % blk == 0 {
+                    eff_had
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            (MatrixQuant::Q2G32, had)
+        }
+    }
+}
+
+fn matrix_quant_to_dtype(quant: MatrixQuant) -> DType {
+    match quant {
+        MatrixQuant::Bf16 => DType::BF16,
+        MatrixQuant::Q4G32 => DType::Q4G32,
+        MatrixQuant::Q3G32 => DType::Q3G32,
+        MatrixQuant::Q2G32 => DType::Q2G32,
+        MatrixQuant::Q2G64 => DType::Q2G64,
+    }
+}
+
+fn encode_st_matrix_into(
+    raw: &[u8],
+    src_dtype: &str,
+    rows: usize,
+    cols: usize,
+    quant: MatrixQuant,
+    had_log2: u32,
+    use_mse_q4: bool,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    if had_log2 > 0 {
+        let blk = 1usize << had_log2;
+        if cols % blk != 0 {
+            return Err(format!("had_log2={had_log2} requires cols % {blk} == 0 (got {cols})"));
+        }
+    }
+    let row_raw_bytes = cols * elem_size(src_dtype);
+    match quant {
+        MatrixQuant::Bf16 => {
+            if src_dtype == "BF16" {
+                dst[..rows * cols * 2].copy_from_slice(raw);
+            } else {
+                let mut f32_row = vec![0.0f32; cols];
+                let row_out_bytes = cols * 2;
+                for r in 0..rows {
+                    decode_raw_to_f32(
+                        &raw[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                        src_dtype,
+                        &mut f32_row,
+                    )?;
+                    let row_dst = &mut dst[r * row_out_bytes..(r + 1) * row_out_bytes];
+                    for (c, &v) in f32_row.iter().enumerate() {
+                        let b = f32_to_bf16(v).to_le_bytes();
+                        row_dst[c * 2] = b[0];
+                        row_dst[c * 2 + 1] = b[1];
+                    }
+                }
+            }
+        }
+        MatrixQuant::Q4G32 => {
+            if cols % 32 != 0 {
+                return Err(format!("Q4_G32 requires cols % 32 == 0 (got {cols})"));
+            }
+            let sc_off = q4_g32_scales_offset(rows, cols);
+            let q_stride = cols / 2;
+            let n_groups = cols / 32;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_part) = dst.split_at_mut(sc_off);
+            let mut f32_row = vec![0.0f32; cols];
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                decode_raw_to_f32(
+                    &raw[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                    src_dtype,
+                    &mut f32_row,
+                )?;
+                if had_log2 > 0 {
+                    fwht_inplace(&mut f32_row, had_log2);
+                }
+                if use_mse_q4 {
+                    quantize_row_q4_g32_mse(
+                        &f32_row,
+                        &mut qs_part[r * q_stride..(r + 1) * q_stride],
+                        &mut sc_tmp,
+                    );
+                } else {
+                    quantize_row_q4_g32(
+                        &f32_row,
+                        &mut qs_part[r * q_stride..(r + 1) * q_stride],
+                        &mut sc_tmp,
+                    );
+                }
+                let sr = &mut sc_part[r * s_stride..(r + 1) * s_stride];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        MatrixQuant::Q3G32 => {
+            if cols % 32 != 0 {
+                return Err(format!("Q3_G32 requires cols % 32 == 0 (got {cols})"));
+            }
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let lo2_stride = cols / 4;
+            let hi1_stride = cols / 8;
+            let n_groups = cols / 32;
+            let s_stride = n_groups * 2;
+            let (lo2_part, rest1) = dst.split_at_mut(hi1_off);
+            let (hi1_part, sc_part) = rest1.split_at_mut(sc_off - hi1_off);
+            let mut f32_row = vec![0.0f32; cols];
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                decode_raw_to_f32(
+                    &raw[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                    src_dtype,
+                    &mut f32_row,
+                )?;
+                if had_log2 > 0 {
+                    fwht_inplace(&mut f32_row, had_log2);
+                }
+                quantize_row_q3_g32(
+                    &f32_row,
+                    &mut lo2_part[r * lo2_stride..(r + 1) * lo2_stride],
+                    &mut hi1_part[r * hi1_stride..(r + 1) * hi1_stride],
+                    &mut sc_tmp,
+                );
+                let sr = &mut sc_part[r * s_stride..(r + 1) * s_stride];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        MatrixQuant::Q2G32 => {
+            if cols % 32 != 0 {
+                return Err(format!("Q2_G32 requires cols % 32 == 0 (got {cols})"));
+            }
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let q_stride = cols / 4;
+            let n_groups = cols / 32;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_part) = dst.split_at_mut(sc_off);
+            let mut f32_row = vec![0.0f32; cols];
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                decode_raw_to_f32(
+                    &raw[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                    src_dtype,
+                    &mut f32_row,
+                )?;
+                if had_log2 > 0 {
+                    fwht_inplace(&mut f32_row, had_log2);
+                }
+                quantize_row_q2_g32_mse(
+                    &f32_row,
+                    &mut qs_part[r * q_stride..(r + 1) * q_stride],
+                    &mut sc_tmp,
+                );
+                let sr = &mut sc_part[r * s_stride..(r + 1) * s_stride];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        MatrixQuant::Q2G64 => {
+            if cols % 64 != 0 {
+                return Err(format!("Q2_G64 requires cols % 64 == 0 (got {cols})"));
+            }
+            let sc_off = q2_g64_scales_offset(rows, cols);
+            let q_stride = cols / 4;
+            let n_groups = cols / 64;
+            let s_stride = n_groups * 2;
+            let (qs_part, sc_part) = dst.split_at_mut(sc_off);
+            let mut f32_row = vec![0.0f32; cols];
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                decode_raw_to_f32(
+                    &raw[r * row_raw_bytes..(r + 1) * row_raw_bytes],
+                    src_dtype,
+                    &mut f32_row,
+                )?;
+                if had_log2 > 0 {
+                    fwht_inplace(&mut f32_row, had_log2);
+                }
+                quantize_row_q2_g64(
+                    &f32_row,
+                    &mut qs_part[r * q_stride..(r + 1) * q_stride],
+                    &mut sc_tmp,
+                );
+                let sr = &mut sc_part[r * s_stride..(r + 1) * s_stride];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sr[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_st_experts_3d(
+    shards: &mut StShardSet,
+    layer: usize,
+    num_layers: usize,
+    num_experts: usize,
+    expected_rows: usize,
+    expected_cols: usize,
+    mlp_prefix: &str,
+    proj_suffix: &str,
+    dst_name: &str,
+    quant: MatrixQuant,
+    had_log2: u32,
+    use_mse_q4: bool,
+    writer: &mut AegonWriter,
+    stats: &mut PackStats,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<u64, PackError> {
+    let dtype = matrix_quant_to_dtype(quant);
+    let exp_stride = aegon_expert_matrix_stride(dtype, expected_rows, expected_cols)
+        .map_err(PackError::Format)?;
+
+    for e in 0..num_experts {
+        let src = format!("model.layers.{layer}.{mlp_prefix}.experts.{e}.{proj_suffix}.weight");
+        let info = shards.info(&src)?;
+        if info.shape.len() != 2
+            || info.shape[0] as usize != expected_rows
+            || info.shape[1] as usize != expected_cols
+        {
+            return Err(PackError::Format(format!(
+                "expert tensor '{src}' shape {:?} != [{expected_rows}, {expected_cols}]",
+                info.shape
+            )));
+        }
+    }
+
+    let tidx = writer
+        .begin_streaming_tensor_with_flags(
+            dst_name,
+            dtype,
+            &[num_experts as u64, expected_rows as u64, expected_cols as u64],
+            had_log2,
+        )
+        .map_err(PackError::Io)?;
+
+    let batch = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(8)
+        .clamp(1, 16)
+        .min(num_experts.max(1));
+    let mut raw_bufs: Vec<(String, Vec<u8>)> = (0..batch).map(|_| (String::new(), Vec::new())).collect();
+    let mut chunk_buf = vec![0u8; batch * exp_stride];
+
+    let mut e0 = 0usize;
+    while e0 < num_experts {
+        let take = batch.min(num_experts - e0);
+        for k in 0..take {
+            let src = format!(
+                "model.layers.{layer}.{mlp_prefix}.experts.{}.{proj_suffix}.weight",
+                e0 + k
+            );
+            let (st, info) = shards.file_and_info_mut(&src)?;
+            let n_bytes = (info.data_end - info.data_start) as usize;
+            let (dt_slot, buf) = &mut raw_bufs[k];
+            dt_slot.clear();
+            dt_slot.push_str(&info.dtype);
+            buf.resize(n_bytes, 0);
+            st.seek(SeekFrom::Start(info.data_start))
+                .map_err(|e| PackError::Io(e.to_string()))?;
+            st.read_exact(buf)
+                .map_err(|e| PackError::Io(e.to_string()))?;
+        }
+
+        let out_slice = &mut chunk_buf[..take * exp_stride];
+        out_slice.fill(0);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            let mut rem = out_slice;
+            for k in 0..take {
+                let (esl, next) = rem.split_at_mut(exp_stride);
+                rem = next;
+                let (dt_ref, raw_ref) = (&raw_bufs[k].0, &raw_bufs[k].1);
+                let err_ref = &first_err;
+                s.spawn(move || {
+                    if let Err(e) = encode_st_matrix_into(
+                        raw_ref,
+                        dt_ref.as_str(),
+                        expected_rows,
+                        expected_cols,
+                        quant,
+                        had_log2,
+                        use_mse_q4,
+                        esl,
+                    ) {
+                        let mut guard = err_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(e);
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = first_err.into_inner().unwrap() {
+            return Err(PackError::Format(e));
+        }
+
+        let chunk_bytes = take * exp_stride;
+        writer
+            .write_tensor_chunk(tidx, &chunk_buf[..chunk_bytes])
+            .map_err(PackError::Io)?;
+        e0 += take;
+        tracker.advance(
+            chunk_bytes as u64,
+            format!(
+                "Packing layer {}/{} {proj_suffix} experts ({}/{})",
+                layer + 1,
+                num_layers,
+                e0,
+                num_experts
+            ),
+        )?;
+    }
+
+    let total_bytes = (num_experts as u64) * (exp_stride as u64);
+    match quant {
+        MatrixQuant::Bf16 => {
+            stats.bf16_tensors += 1;
+            stats.bf16_bytes += total_bytes;
+        }
+        MatrixQuant::Q4G32 => {
+            stats.q4_soa_tensors += 1;
+            stats.q4_soa_bytes += total_bytes;
+        }
+        MatrixQuant::Q3G32 => {
+            stats.q3_tensors += 1;
+            stats.q3_bytes += total_bytes;
+        }
+        MatrixQuant::Q2G32 => {
+            stats.q2_g32_tensors += 1;
+            stats.q2_g32_bytes += total_bytes;
+        }
+        MatrixQuant::Q2G64 => {
+            stats.q2_g64_tensors += 1;
+            stats.q2_g64_bytes += total_bytes;
+        }
+    }
+    if had_log2 > 0 {
+        stats.rotated_tensors += 1;
+    }
+    stats.record_trunk(num_experts * expected_rows, expected_cols, total_bytes);
+    Ok(total_bytes)
+}
+
+fn pack_from_hf_gqa_dense(
+    model_dir: &Path,
+    cfg_root: &JsonValue,
     vision: Option<&VisionWeights>,
     out_path: &Path,
     opts: &PackOptions,
@@ -2896,8 +4297,929 @@ fn pack_from_safetensors_dir(
     let verbose = opts.verbose_stderr;
     let mut stats = PackStats::default();
 
+    let (cfg, bos_id) = parse_hf_gqa_dense_config(model_dir, cfg_root)?;
+    if let Some(vw) = vision {
+        validate_vision_compat(ModelArch::GqaDense, cfg.hidden_size, vw)?;
+    }
+
+    if verbose {
+        eprintln!(
+            "Loaded HF GqaDense config (profile={}, mse_q4={}, had_block={}): layers={} hidden={} inter={} heads={}/{} head_dim={} vocab={} scale={} rope={} eos={:?}",
+            profile.as_str(),
+            use_mse_q4,
+            if eff_had > 0 { 1usize << eff_had } else { 0 },
+            cfg.num_hidden_layers,
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.vocab_size,
+            cfg.attention_scale,
+            cfg.rope_theta,
+            cfg.eos_token_ids,
+        );
+        eprintln!("Compiling tokenizer.json -> AEGTOK1 binary...");
+    }
+
+    let tok_json = std::fs::read(model_dir.join("tokenizer.json"))
+        .map_err(|e| PackError::Io(format!("read tokenizer.json: {e}")))?;
+    let tok_bin = AegonTokenizer::compile_hf_json_with_config(
+        &tok_json,
+        bos_id,
+        cfg.eos_token_ids.first().copied(),
+        Some(false),
+    )
+    .map_err(PackError::Format)?;
+    if verbose {
+        eprintln!(
+            "  Compiled tokenizer: {:.2} MB",
+            tok_bin.len() as f64 / (1024.0 * 1024.0)
+        );
+    }
+
+    let mut shards = StShardSet::open(model_dir)?;
+    if verbose {
+        eprintln!(
+            "Parsed safetensors: {} shards, {} tensors",
+            shards.files.len(),
+            shards.tensors.len()
+        );
+    }
+
+    for name in shards.tensors.keys() {
+        if name.ends_with(".bias")
+            && (name.contains(".self_attn.")
+                || name.contains(".mlp.")
+                || name.contains(".conv.")
+                || name.contains(".feed_forward."))
+        {
+            return Err(PackError::Format(format!(
+                "unsupported bias tensor '{name}' in safetensors"
+            )));
+        }
+    }
+
+    let is_lfm = cfg.conv_mix.is_some();
+    let is_lfm3 = cfg_root.get("model_type").and_then(JsonValue::as_str) == Some("lfm3");
+    let use_lfm2_expert_bias = cfg_root
+        .get("use_expert_bias")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let lfm3_perm: Option<Vec<usize>> = if is_lfm3 && cfg.rotary_dim < cfg.head_dim {
+        Some(lfm3_rope_reorder_perm(cfg.head_dim, cfg.rotary_dim))
+    } else {
+        None
+    };
+
+    let mut est_total = if profile == PackProfile::Bf16 {
+        let mut t = shards
+            .info("model.embed_tokens.weight")
+            .map(|i| i.shape[0] * i.shape[1] * 2)
+            .unwrap_or(0);
+        if !cfg.tie_word_embeddings {
+            t += shards
+                .info("lm_head.weight")
+                .map(|i| i.shape[0] * i.shape[1] * 2)
+                .unwrap_or(0);
+        }
+        t
+    } else {
+        let mut t = shards
+            .info("model.embed_tokens.weight")
+            .map(|i| i.shape[0] * (q4_row_stride_bytes(i.shape[1] as usize) as u64))
+            .unwrap_or(0);
+        if !cfg.tie_word_embeddings {
+            t += shards
+                .info("lm_head.weight")
+                .map(|i| q4_g32_total_bytes(i.shape[0] as usize, i.shape[1] as usize) as u64)
+                .unwrap_or(0);
+        }
+        t
+    };
+    let is_moe_model = cfg.moe.is_some();
+    for l in 0..cfg.num_hidden_layers {
+        let pfx = format!("model.layers.{l}");
+        let kind = cfg.layer_kind(l);
+        let q_name = if shards.tensors.contains_key(&format!("{pfx}.self_attn.q_proj.weight")) {
+            format!("{pfx}.self_attn.q_proj.weight")
+        } else {
+            format!("{pfx}.self_attn.q_gate_proj.weight")
+        };
+        let o_name = if shards.tensors.contains_key(&format!("{pfx}.self_attn.o_proj.weight")) {
+            format!("{pfx}.self_attn.o_proj.weight")
+        } else {
+            format!("{pfx}.self_attn.out_proj.weight")
+        };
+        let (mlp_g, mlp_u, mlp_d) = if is_lfm {
+            (
+                format!("{pfx}.feed_forward.w1.weight"),
+                format!("{pfx}.feed_forward.w3.weight"),
+                format!("{pfx}.feed_forward.w2.weight"),
+            )
+        } else {
+            (
+                format!("{pfx}.mlp.gate_proj.weight"),
+                format!("{pfx}.mlp.up_proj.weight"),
+                format!("{pfx}.mlp.down_proj.weight"),
+            )
+        };
+        if is_moe_model {
+            let trunk_q = if profile == PackProfile::Bf16 {
+                MatrixQuant::Bf16
+            } else {
+                MatrixQuant::Q4G32
+            };
+            let est_fixed = |name: &str| -> u64 {
+                shards
+                    .tensors
+                    .get(name)
+                    .filter(|(_, i)| i.shape.len() == 2)
+                    .map(|(_, i)| quant_total_bytes(trunk_q, i.shape[0] as usize, i.shape[1] as usize))
+                    .unwrap_or(0)
+            };
+            if kind == DenseLayerKind::ShortConv {
+                est_total += est_fixed(&format!("{pfx}.conv.in_proj.weight"));
+                est_total += est_fixed(&format!("{pfx}.conv.out_proj.weight"));
+            } else {
+                est_total += est_fixed(&q_name);
+                est_total += est_fixed(&format!("{pfx}.self_attn.k_proj.weight"));
+                est_total += est_fixed(&format!("{pfx}.self_attn.v_proj.weight"));
+                est_total += est_fixed(&o_name);
+            }
+            if let Some(moe) = cfg.moe.as_ref().filter(|_| cfg.is_moe_layer(l)) {
+                est_total += (moe.num_experts as u64) * (cfg.hidden_size as u64) * 4;
+                if moe.shared_intermediate > 0 {
+                    est_total += est_fixed(&format!("{pfx}.mlp.shared_experts.gate_proj.weight"));
+                    est_total += est_fixed(&format!("{pfx}.mlp.shared_experts.up_proj.weight"));
+                    est_total += est_fixed(&format!("{pfx}.mlp.shared_experts.down_proj.weight"));
+                }
+                let (eq, _) = moe_expert_quant_and_had(
+                    profile,
+                    eff_had,
+                    l,
+                    cfg.num_hidden_layers,
+                    moe,
+                    cfg.hidden_size,
+                );
+                let edt = matrix_quant_to_dtype(eq);
+                let g_stride = aegon_expert_matrix_stride(edt, moe.expert_intermediate, cfg.hidden_size)
+                    .unwrap_or(0) as u64;
+                let d_stride = aegon_expert_matrix_stride(edt, cfg.hidden_size, moe.expert_intermediate)
+                    .unwrap_or(0) as u64;
+                est_total += (moe.num_experts as u64) * (2 * g_stride + d_stride);
+            } else {
+                est_total += est_fixed(&mlp_g);
+                est_total += est_fixed(&mlp_u);
+                est_total += est_fixed(&mlp_d);
+            }
+        } else {
+            if kind == DenseLayerKind::ShortConv {
+                est_total += shards.est_matrix_bytes(&format!("{pfx}.conv.in_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
+                est_total += shards.est_matrix_bytes(&format!("{pfx}.conv.out_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
+            } else {
+                est_total += shards.est_matrix_bytes(&q_name, profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+                est_total += shards.est_matrix_bytes(&format!("{pfx}.self_attn.k_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+                est_total += shards.est_matrix_bytes(&format!("{pfx}.self_attn.v_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+                est_total += shards.est_matrix_bytes(&o_name, profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+            }
+            est_total += shards.est_matrix_bytes(&mlp_g, profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+            est_total += shards.est_matrix_bytes(&mlp_u, profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+            est_total += shards.est_matrix_bytes(&mlp_d, profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+        }
+    }
+    tracker.set_total(est_total);
+    tracker.emit("Preparing GqaDense archive", 0.02)?;
+
+    let cfg_bytes = cfg.to_json_bytes();
+    let tmp_path = tmp_path_for(out_path);
+    let mut guard = TmpFileGuard::new(tmp_path.clone());
+    let mut writer = AegonWriter::create(&tmp_path, ArchId::GqaDense, &cfg_bytes, &tok_bin)
+        .map_err(PackError::Io)?;
+
+    {
+        let (st, info) = shards.file_and_info_mut("model.embed_tokens.weight")?;
+        if profile == PackProfile::Bf16 {
+            if verbose {
+                eprintln!("Packing token_embd.weight (BF16)...");
+            }
+            pack_bf16_streaming_info(
+                st,
+                "model.embed_tokens.weight",
+                info,
+                "token_embd.weight",
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+        } else {
+            if verbose {
+                eprintln!("Packing token_embd.weight (row-packed Q4_G32)...");
+            }
+            pack_q4_rowpacked_streaming_info(
+                st,
+                "model.embed_tokens.weight",
+                info,
+                "token_embd.weight",
+                verbose,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+        }
+    }
+
+    if !cfg.tie_word_embeddings {
+        let (st, info) = shards.file_and_info_mut("lm_head.weight")?;
+        if profile == PackProfile::Bf16 {
+            if verbose {
+                eprintln!("Packing output.weight (BF16)...");
+            }
+            pack_bf16_streaming_info(
+                st,
+                "lm_head.weight",
+                info,
+                "output.weight",
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+        } else {
+            if verbose {
+                eprintln!("Packing output.weight (Q4_G32 SoA)...");
+            }
+            let b = pack_q4_soa_tensor_info(
+                st,
+                "lm_head.weight",
+                info,
+                "output.weight",
+                use_mse_q4,
+                &mut writer,
+                &mut stats,
+            )?;
+            tracker.advance(b, "Packing output.weight")?;
+        }
+    }
+
+    {
+        let final_norm_src = if is_lfm {
+            "model.embedding_norm.weight"
+        } else {
+            "model.norm.weight"
+        };
+        let (st, info) = shards.file_and_info_mut(final_norm_src)?;
+        pack_f32_tensor_info(st, info, "output_norm.weight", &mut writer, &mut stats)?;
+    }
+
+    for l in 0..cfg.num_hidden_layers {
+        let pfx = format!("model.layers.{l}");
+        let dst = format!("blk.{l}");
+        let stage = format!("Packing layer {}/{}", l + 1, cfg.num_hidden_layers);
+        let kind = cfg.layer_kind(l);
+
+        {
+            let src = if is_lfm {
+                format!("{pfx}.operator_norm.weight")
+            } else {
+                format!("{pfx}.input_layernorm.weight")
+            };
+            let (st, info) = shards.file_and_info_mut(&src)?;
+            pack_f32_tensor_info(st, info, &format!("{dst}.attn_norm.weight"), &mut writer, &mut stats)?;
+        }
+        {
+            let src = if is_lfm {
+                format!("{pfx}.ffn_norm.weight")
+            } else {
+                format!("{pfx}.post_attention_layernorm.weight")
+            };
+            let (st, info) = shards.file_and_info_mut(&src)?;
+            pack_f32_tensor_info(
+                st,
+                info,
+                &format!("{dst}.post_attention_norm.weight"),
+                &mut writer,
+                &mut stats,
+            )?;
+        }
+        if cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm) {
+            {
+                let src = format!("{pfx}.post_operator_norm.weight");
+                let (st, info) = shards.file_and_info_mut(&src)?;
+                pack_f32_tensor_info(st, info, &format!("{dst}.post_op_norm.weight"), &mut writer, &mut stats)?;
+            }
+            {
+                let src = format!("{pfx}.post_ffn_norm.weight");
+                let (st, info) = shards.file_and_info_mut(&src)?;
+                pack_f32_tensor_info(st, info, &format!("{dst}.post_ffn_norm.weight"), &mut writer, &mut stats)?;
+            }
+        }
+
+        let pack_trunk_mat = |shards: &mut StShardSet,
+                              src_name: &str,
+                              dst_name: &str,
+                              q: MatrixQuant,
+                              cols: usize,
+                              had: u32,
+                              writer: &mut AegonWriter,
+                              stats: &mut PackStats,
+                              tracker: &mut ProgressTracker<'_>|
+         -> Result<(), PackError> {
+            let (st, info) = shards.file_and_info_mut(src_name)?;
+            if q == MatrixQuant::Bf16 {
+                let rows = info.shape[0] as usize;
+                let len = pack_bf16_streaming_info(
+                    st,
+                    src_name,
+                    info,
+                    dst_name,
+                    writer,
+                    stats,
+                    tracker,
+                )?;
+                stats.record_trunk(rows, cols, len);
+            } else {
+                let b = pack_st_matrix_general_info(
+                    st,
+                    src_name,
+                    info,
+                    dst_name,
+                    q,
+                    had,
+                    use_mse_q4,
+                    writer,
+                    stats,
+                )?;
+                tracker.advance(b, stage.clone())?;
+            }
+            Ok(())
+        };
+
+        let choose_trunk_q = |kind: TrunkKind, cols: usize| -> MatrixQuant {
+            if is_moe_model {
+                if profile == PackProfile::Bf16 {
+                    MatrixQuant::Bf16
+                } else {
+                    MatrixQuant::Q4G32
+                }
+            } else {
+                profile.trunk_quant(l, cfg.num_hidden_layers, kind, cols)
+            }
+        };
+
+        if kind == DenseLayerKind::ShortConv {
+            let conv_k = cfg
+                .conv_mix
+                .as_ref()
+                .map(|m| m.conv_kernel)
+                .ok_or_else(|| PackError::Format("ShortConv layer missing conv_mix".into()))?;
+            let in_src = format!("{pfx}.conv.in_proj.weight");
+            let out_src = format!("{pfx}.conv.out_proj.weight");
+            let conv_src = format!("{pfx}.conv.conv.weight");
+
+            let in_info = shards.info(&in_src)?;
+            if in_info.shape != [(3 * cfg.hidden_size) as u64, cfg.hidden_size as u64] {
+                return Err(PackError::Format(format!(
+                    "'{in_src}' shape {:?} != [{}, {}]",
+                    in_info.shape,
+                    3 * cfg.hidden_size,
+                    cfg.hidden_size
+                )));
+            }
+            let out_info = shards.info(&out_src)?;
+            if out_info.shape != [cfg.hidden_size as u64, cfg.hidden_size as u64] {
+                return Err(PackError::Format(format!(
+                    "'{out_src}' shape {:?} != [{}, {}]",
+                    out_info.shape, cfg.hidden_size, cfg.hidden_size
+                )));
+            }
+            let ic = shards.cols(&in_src)?;
+            let oc = shards.cols(&out_src)?;
+            let in_had = if is_moe_model {
+                0
+            } else {
+                profile.trunk_group_had_log2(eff_had, &[ic])
+            };
+            let out_had = if is_moe_model {
+                0
+            } else {
+                profile.trunk_group_had_log2(eff_had, &[oc])
+            };
+            pack_trunk_mat(
+                &mut shards,
+                &in_src,
+                &format!("{dst}.shortconv.in_proj.weight"),
+                choose_trunk_q(TrunkKind::SlidingOrDeltaNet, ic),
+                ic,
+                in_had,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+            pack_trunk_mat(
+                &mut shards,
+                &out_src,
+                &format!("{dst}.shortconv.out_proj.weight"),
+                choose_trunk_q(TrunkKind::SlidingOrDeltaNet, oc),
+                oc,
+                out_had,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+            {
+                let (st, info) = shards.file_and_info_mut(&conv_src)?;
+                let valid_shape = info.shape == [cfg.hidden_size as u64, 1, conv_k as u64]
+                    || info.shape == [cfg.hidden_size as u64, conv_k as u64];
+                if !valid_shape {
+                    return Err(PackError::Format(format!(
+                        "'{conv_src}' shape {:?} != [{}, 1, {conv_k}]",
+                        info.shape, cfg.hidden_size
+                    )));
+                }
+                let vals = read_tensor_f32(st, info)?;
+                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let len = bytes.len() as u64;
+                stats.f32_tensors += 1;
+                stats.f32_bytes += len;
+                writer
+                    .add_tensor(
+                        &format!("{dst}.shortconv.conv.weight"),
+                        DType::F32,
+                        &[cfg.hidden_size as u64, conv_k as u64],
+                        &bytes,
+                    )
+                    .map_err(PackError::Io)?;
+            }
+        } else {
+            let q_src = if shards.tensors.contains_key(&format!("{pfx}.self_attn.q_proj.weight")) {
+                format!("{pfx}.self_attn.q_proj.weight")
+            } else {
+                format!("{pfx}.self_attn.q_gate_proj.weight")
+            };
+            let q_info = shards.info(&q_src)?;
+            if q_info.shape.len() != 2 || q_info.shape[0] as usize != cfg.attn_q_rows() {
+                return Err(PackError::Format(format!(
+                    "'{q_src}' shape {:?} does not match expected attn_q_rows={}",
+                    q_info.shape,
+                    cfg.attn_q_rows()
+                )));
+            }
+            let k_src = format!("{pfx}.self_attn.k_proj.weight");
+            let v_src = format!("{pfx}.self_attn.v_proj.weight");
+            let o_src = if shards.tensors.contains_key(&format!("{pfx}.self_attn.o_proj.weight")) {
+                format!("{pfx}.self_attn.o_proj.weight")
+            } else {
+                format!("{pfx}.self_attn.out_proj.weight")
+            };
+
+            let qc = shards.cols(&q_src)?;
+            let kc = shards.cols(&k_src)?;
+            let vc = shards.cols(&v_src)?;
+            let oc = shards.cols(&o_src)?;
+
+            let qkv_had = if is_moe_model {
+                0
+            } else {
+                profile.trunk_group_had_log2(eff_had, &[qc, kc, vc])
+            };
+            let o_had = if is_moe_model {
+                0
+            } else {
+                profile.trunk_group_had_log2(eff_had, &[oc])
+            };
+
+            let reorder_full = kind == DenseLayerKind::FullAttn && lfm3_perm.is_some();
+            if let Some(perm) = lfm3_perm.as_deref().filter(|_| reorder_full) {
+                let qq = choose_trunk_q(TrunkKind::FullAttn, qc);
+                let (st, info) = shards.file_and_info_mut(&q_src)?;
+                let b = pack_st_matrix_reordered_heads_info(
+                    st,
+                    &q_src,
+                    info,
+                    cfg.head_dim,
+                    perm,
+                    &format!("{dst}.attn_q.weight"),
+                    qq,
+                    qkv_had,
+                    use_mse_q4,
+                    &mut writer,
+                    &mut stats,
+                )?;
+                tracker.advance(b, stage.clone())?;
+
+                let kq = choose_trunk_q(TrunkKind::FullAttn, kc);
+                let (st, info) = shards.file_and_info_mut(&k_src)?;
+                let b = pack_st_matrix_reordered_heads_info(
+                    st,
+                    &k_src,
+                    info,
+                    cfg.head_dim,
+                    perm,
+                    &format!("{dst}.attn_k.weight"),
+                    kq,
+                    qkv_had,
+                    use_mse_q4,
+                    &mut writer,
+                    &mut stats,
+                )?;
+                tracker.advance(b, stage.clone())?;
+            } else {
+                pack_trunk_mat(
+                    &mut shards,
+                    &q_src,
+                    &format!("{dst}.attn_q.weight"),
+                    choose_trunk_q(TrunkKind::FullAttn, qc),
+                    qc,
+                    qkv_had,
+                    &mut writer,
+                    &mut stats,
+                    tracker,
+                )?;
+                pack_trunk_mat(
+                    &mut shards,
+                    &k_src,
+                    &format!("{dst}.attn_k.weight"),
+                    choose_trunk_q(TrunkKind::FullAttn, kc),
+                    kc,
+                    qkv_had,
+                    &mut writer,
+                    &mut stats,
+                    tracker,
+                )?;
+            }
+            pack_trunk_mat(
+                &mut shards,
+                &v_src,
+                &format!("{dst}.attn_v.weight"),
+                choose_trunk_q(TrunkKind::FullAttn, vc),
+                vc,
+                qkv_had,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+            pack_trunk_mat(
+                &mut shards,
+                &o_src,
+                &format!("{dst}.attn_output.weight"),
+                choose_trunk_q(TrunkKind::FullAttn, oc),
+                oc,
+                o_had,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+
+            if cfg.qk_norm {
+                let qn_src = if shards.tensors.contains_key(&format!("{pfx}.self_attn.q_norm.weight")) {
+                    format!("{pfx}.self_attn.q_norm.weight")
+                } else {
+                    format!("{pfx}.self_attn.q_layernorm.weight")
+                };
+                let kn_src = if shards.tensors.contains_key(&format!("{pfx}.self_attn.k_norm.weight")) {
+                    format!("{pfx}.self_attn.k_norm.weight")
+                } else {
+                    format!("{pfx}.self_attn.k_layernorm.weight")
+                };
+                if let Some(perm) = lfm3_perm.as_deref().filter(|_| reorder_full) {
+                    {
+                        let (st, info) = shards.file_and_info_mut(&qn_src)?;
+                        pack_f32_permuted_info(st, info, perm, &format!("{dst}.attn_q_norm.weight"), &mut writer, &mut stats)?;
+                    }
+                    {
+                        let (st, info) = shards.file_and_info_mut(&kn_src)?;
+                        pack_f32_permuted_info(st, info, perm, &format!("{dst}.attn_k_norm.weight"), &mut writer, &mut stats)?;
+                    }
+                } else {
+                    {
+                        let (st, info) = shards.file_and_info_mut(&qn_src)?;
+                        pack_f32_tensor_info(st, info, &format!("{dst}.attn_q_norm.weight"), &mut writer, &mut stats)?;
+                    }
+                    {
+                        let (st, info) = shards.file_and_info_mut(&kn_src)?;
+                        pack_f32_tensor_info(st, info, &format!("{dst}.attn_k_norm.weight"), &mut writer, &mut stats)?;
+                    }
+                }
+            }
+
+            if cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate) {
+                let gate_src = format!("{pfx}.self_attn.gate_proj.weight");
+                let ginfo = shards.info(&gate_src)?;
+                if ginfo.shape != [cfg.num_attention_heads as u64, cfg.hidden_size as u64] {
+                    return Err(PackError::Format(format!(
+                        "head gate '{gate_src}' shape {:?} != [{}, {}]",
+                        ginfo.shape, cfg.num_attention_heads, cfg.hidden_size
+                    )));
+                }
+                let (st, info) = shards.file_and_info_mut(&gate_src)?;
+                pack_f32_tensor_info(st, info, &format!("{dst}.attn_head_gate.weight"), &mut writer, &mut stats)?;
+            }
+        }
+
+        if let Some(moe) = cfg.moe.as_ref().filter(|_| cfg.is_moe_layer(l)) {
+            let (mlp_pfx, gate_suf, up_suf, down_suf) = if is_lfm {
+                ("feed_forward", "w1", "w3", "w2")
+            } else {
+                ("mlp", "gate_proj", "up_proj", "down_proj")
+            };
+            {
+                let router_src = format!("{pfx}.{mlp_pfx}.gate.weight");
+                let rinfo = shards.info(&router_src)?;
+                if rinfo.shape != [moe.num_experts as u64, cfg.hidden_size as u64] {
+                    return Err(PackError::Format(format!(
+                        "router '{router_src}' shape {:?} != [{}, {}]",
+                        rinfo.shape, moe.num_experts, cfg.hidden_size
+                    )));
+                }
+                let (st, info) = shards.file_and_info_mut(&router_src)?;
+                let b = pack_f32_tensor_info(
+                    st,
+                    info,
+                    &format!("{dst}.ffn_gate_inp.weight"),
+                    &mut writer,
+                    &mut stats,
+                )?;
+                tracker.advance(b, stage.clone())?;
+            }
+            if is_lfm && !use_lfm2_expert_bias {
+                let zeros = vec![0u8; moe.num_experts * 4];
+                stats.f32_tensors += 1;
+                stats.f32_bytes += zeros.len() as u64;
+                writer
+                    .add_tensor(
+                        &format!("{dst}.exp_probs_b.bias"),
+                        DType::F32,
+                        &[moe.num_experts as u64],
+                        &zeros,
+                    )
+                    .map_err(PackError::Io)?;
+            } else {
+                let bias_src = if is_lfm {
+                    format!("{pfx}.feed_forward.expert_bias")
+                } else {
+                    format!("{pfx}.mlp.gate.e_score_correction_bias")
+                };
+                let binfo = shards.info(&bias_src)?;
+                if binfo.shape != [moe.num_experts as u64] {
+                    return Err(PackError::Format(format!(
+                        "router bias '{bias_src}' shape {:?} != [{}]",
+                        binfo.shape, moe.num_experts
+                    )));
+                }
+                let (st, info) = shards.file_and_info_mut(&bias_src)?;
+                pack_f32_tensor_info(
+                    st,
+                    info,
+                    &format!("{dst}.exp_probs_b.bias"),
+                    &mut writer,
+                    &mut stats,
+                )?;
+            }
+
+            if moe.shared_intermediate > 0 {
+                let sg_src = format!("{pfx}.mlp.shared_experts.gate_proj.weight");
+                let su_src = format!("{pfx}.mlp.shared_experts.up_proj.weight");
+                let sd_src = format!("{pfx}.mlp.shared_experts.down_proj.weight");
+                let sgc = shards.cols(&sg_src)?;
+                let suc = shards.cols(&su_src)?;
+                let sdc = shards.cols(&sd_src)?;
+                pack_trunk_mat(
+                    &mut shards,
+                    &sg_src,
+                    &format!("{dst}.ffn_gate_shexp.weight"),
+                    choose_trunk_q(TrunkKind::Mlp, sgc),
+                    sgc,
+                    0,
+                    &mut writer,
+                    &mut stats,
+                    tracker,
+                )?;
+                pack_trunk_mat(
+                    &mut shards,
+                    &su_src,
+                    &format!("{dst}.ffn_up_shexp.weight"),
+                    choose_trunk_q(TrunkKind::Mlp, suc),
+                    suc,
+                    0,
+                    &mut writer,
+                    &mut stats,
+                    tracker,
+                )?;
+                pack_trunk_mat(
+                    &mut shards,
+                    &sd_src,
+                    &format!("{dst}.ffn_down_shexp.weight"),
+                    choose_trunk_q(TrunkKind::Mlp, sdc),
+                    sdc,
+                    0,
+                    &mut writer,
+                    &mut stats,
+                    tracker,
+                )?;
+            }
+
+            let (exp_q, exp_had) = moe_expert_quant_and_had(
+                profile,
+                eff_had,
+                l,
+                cfg.num_hidden_layers,
+                moe,
+                cfg.hidden_size,
+            );
+            pack_st_experts_3d(
+                &mut shards,
+                l,
+                cfg.num_hidden_layers,
+                moe.num_experts,
+                moe.expert_intermediate,
+                cfg.hidden_size,
+                mlp_pfx,
+                gate_suf,
+                &format!("{dst}.ffn_gate_exps.weight"),
+                exp_q,
+                exp_had,
+                use_mse_q4,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+            pack_st_experts_3d(
+                &mut shards,
+                l,
+                cfg.num_hidden_layers,
+                moe.num_experts,
+                moe.expert_intermediate,
+                cfg.hidden_size,
+                mlp_pfx,
+                up_suf,
+                &format!("{dst}.ffn_up_exps.weight"),
+                exp_q,
+                exp_had,
+                use_mse_q4,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+            pack_st_experts_3d(
+                &mut shards,
+                l,
+                cfg.num_hidden_layers,
+                moe.num_experts,
+                cfg.hidden_size,
+                moe.expert_intermediate,
+                mlp_pfx,
+                down_suf,
+                &format!("{dst}.ffn_down_exps.weight"),
+                exp_q,
+                exp_had,
+                use_mse_q4,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+        } else {
+            let (g_src, u_src, d_src) = if is_lfm {
+                (
+                    format!("{pfx}.feed_forward.w1.weight"),
+                    format!("{pfx}.feed_forward.w3.weight"),
+                    format!("{pfx}.feed_forward.w2.weight"),
+                )
+            } else {
+                (
+                    format!("{pfx}.mlp.gate_proj.weight"),
+                    format!("{pfx}.mlp.up_proj.weight"),
+                    format!("{pfx}.mlp.down_proj.weight"),
+                )
+            };
+            let gc = shards.cols(&g_src)?;
+            let uc = shards.cols(&u_src)?;
+            let dc = shards.cols(&d_src)?;
+            let gu_had = if is_moe_model {
+                0
+            } else {
+                profile.trunk_group_had_log2(eff_had, &[gc, uc])
+            };
+            let d_had = if is_moe_model {
+                0
+            } else {
+                profile.trunk_group_had_log2(eff_had, &[dc])
+            };
+            pack_trunk_mat(
+                &mut shards,
+                &g_src,
+                &format!("{dst}.ffn_gate.weight"),
+                choose_trunk_q(TrunkKind::Mlp, gc),
+                gc,
+                gu_had,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+            pack_trunk_mat(
+                &mut shards,
+                &u_src,
+                &format!("{dst}.ffn_up.weight"),
+                choose_trunk_q(TrunkKind::Mlp, uc),
+                uc,
+                gu_had,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+            pack_trunk_mat(
+                &mut shards,
+                &d_src,
+                &format!("{dst}.ffn_down.weight"),
+                choose_trunk_q(TrunkKind::Mlp, dc),
+                dc,
+                d_had,
+                &mut writer,
+                &mut stats,
+                tracker,
+            )?;
+        }
+
+        if verbose && ((l + 1) % 6 == 0 || l + 1 == cfg.num_hidden_layers || is_moe_model) {
+            eprintln!(
+                "  Packed layer {}/{} ({:.1}s)",
+                l + 1,
+                cfg.num_hidden_layers,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+
+    tracker.emit("Finalizing archive", 0.99)?;
+    writer.finish().map_err(PackError::Io)?;
+    std::fs::rename(&tmp_path, out_path).map_err(|e| {
+        PackError::Io(format!(
+            "rename {} -> {}: {e}",
+            tmp_path.display(),
+            out_path.display()
+        ))
+    })?;
+    guard.disarm();
+
+    let output_bytes = std::fs::metadata(out_path)
+        .map_err(|e| PackError::Io(e.to_string()))?
+        .len();
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    tracker.finish();
+
+    if verbose {
+        stats.print(profile, use_mse_q4, eff_had);
+        eprintln!(
+            "DONE: wrote {} ({:.2} GB) in {:.1}s",
+            out_path.display(),
+            output_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            elapsed_secs
+        );
+    }
+
+    Ok(PackSummary {
+        arch: ModelArch::GqaDense,
+        profile,
+        mse_q4: use_mse_q4,
+        had_log2: eff_had,
+        stats,
+        output_bytes,
+        elapsed_secs,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// HuggingFace Safetensors directory packer (Gemma 4 + Llama / Granite)
+// ---------------------------------------------------------------------------
+
+fn pack_from_safetensors_dir(
+    model_dir: &Path,
+    vision: Option<&VisionWeights>,
+    out_path: &Path,
+    opts: &PackOptions,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<PackSummary, PackError> {
     let raw_cfg_bytes = std::fs::read(model_dir.join("config.json"))
         .map_err(|e| PackError::Io(format!("read config.json: {e}")))?;
+    let cfg_root = parse_json(&raw_cfg_bytes).map_err(PackError::Format)?;
+    if matches!(
+        cfg_root.get("model_type").and_then(JsonValue::as_str),
+        Some("llama" | "granite" | "minicpm5_moe" | "lfm3" | "lfm2_moe")
+    ) {
+        return pack_from_hf_gqa_dense(model_dir, &cfg_root, vision, out_path, opts, tracker);
+    }
+
+    let t0 = Instant::now();
+    let profile = opts.profile;
+    if profile == PackProfile::Bf16 {
+        return Err(PackError::InvalidArg(
+            "bf16 profile is only supported for HF safetensors llama/granite models".into(),
+        ));
+    }
+    let use_mse_q4 = opts.effective_mse_q4();
+    let eff_had = opts.effective_had_log2();
+    let verbose = opts.verbose_stderr;
+    let mut stats = PackStats::default();
+
     let cfg = Gemma4Config::from_json_bytes(&raw_cfg_bytes).map_err(PackError::Format)?;
     let vision_plan = match vision {
         Some(vw) => {
@@ -4051,5 +6373,862 @@ mod tests {
 
         let _ = std::fs::remove_file(&gemma_txt);
         let _ = std::fs::remove_file(&gemma_vis);
+    }
+
+    fn write_minimal_safetensors(path: &Path, tensors: &[(&str, &str, Vec<u64>, &[u8])]) {
+        let mut hdr_entries = Vec::new();
+        let mut off = 0usize;
+        for (name, dtype, shape, bytes) in tensors {
+            let end = off + bytes.len();
+            let sh: Vec<String> = shape.iter().map(|d| d.to_string()).collect();
+            hdr_entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{}],\"data_offsets\":[{off},{end}]}}",
+                sh.join(",")
+            ));
+            off = end;
+        }
+        let hdr = format!("{{{}}}", hdr_entries.join(","));
+        let hdr_bytes = hdr.as_bytes();
+        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + off);
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(hdr_bytes);
+        for (_, _, _, bytes) in tensors {
+            out.extend_from_slice(bytes);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn write_minimal_hf_byte_tokenizer(path: &Path) {
+        let mut vocab_entries = Vec::new();
+        for b in 0u8..=255 {
+            let ch = match b {
+                b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF => b as char,
+                _ => {
+                    let mut n = 0u32;
+                    for x in 0..b {
+                        if !matches!(x, b'!'..=b'~' | 0xA1..=0xAC | 0xAE..=0xFF) {
+                            n += 1;
+                        }
+                    }
+                    char::from_u32(256 + n).unwrap()
+                }
+            };
+            let s = match ch {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                c => c.to_string(),
+            };
+            vocab_entries.push(format!("\"{s}\":{b}"));
+        }
+        let json = format!(
+            r#"{{
+                "normalizer": null,
+                "pre_tokenizer": {{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true}},
+                "added_tokens": [
+                    {{"id": 256, "content": "<|im_start|>", "special": true}},
+                    {{"id": 257, "content": "<|im_end|>", "special": true}}
+                ],
+                "model": {{"type": "BPE", "vocab": {{{}}}, "merges": []}}
+            }}"#,
+            vocab_entries.join(",")
+        );
+        std::fs::write(path, json).unwrap();
+    }
+
+    fn build_tiny_hf_gqa_dir(dir: &Path, config_json: &str, sharded: bool, extra_bias: bool) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), config_json).unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": [257, 258]}"#,
+        )
+        .unwrap();
+        write_minimal_hf_byte_tokenizer(&dir.join("tokenizer.json"));
+
+        let vocab = 260usize;
+        let hs = 64usize;
+        let inter = 128usize;
+        let kv_dim = 32usize;
+        let mk_bf16 = |n: usize, seed: usize| -> Vec<u8> {
+            (0..n)
+                .flat_map(|i| {
+                    let v = (((i + seed) % 17) as f32 - 8.0) * 0.05;
+                    f32_to_bf16(v).to_le_bytes()
+                })
+                .collect()
+        };
+        let norm_one = |n: usize| -> Vec<u8> {
+            (0..n).flat_map(|_| f32_to_bf16(1.0).to_le_bytes()).collect()
+        };
+
+        let emb = mk_bf16(vocab * hs, 1);
+        let lm = mk_bf16(vocab * hs, 2);
+        let fnorm = norm_one(hs);
+        let n1 = norm_one(hs);
+        let n2 = norm_one(hs);
+        let q = mk_bf16(hs * hs, 3);
+        let k = mk_bf16(kv_dim * hs, 4);
+        let v = mk_bf16(kv_dim * hs, 5);
+        let o = mk_bf16(hs * hs, 6);
+        let gate = mk_bf16(inter * hs, 7);
+        let up = mk_bf16(inter * hs, 8);
+        let down = mk_bf16(hs * inter, 9);
+        let bias = mk_bf16(hs, 10);
+
+        if sharded {
+            let s1_name = "model-00001-of-00002.safetensors";
+            let s2_name = "model-00002-of-00002.safetensors";
+            let s1_tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
+                ("model.embed_tokens.weight", "BF16", vec![vocab as u64, hs as u64], &emb),
+                ("model.norm.weight", "BF16", vec![hs as u64], &fnorm),
+                ("model.layers.0.input_layernorm.weight", "BF16", vec![hs as u64], &n1),
+                ("model.layers.0.post_attention_layernorm.weight", "BF16", vec![hs as u64], &n2),
+                ("model.layers.0.self_attn.q_proj.weight", "BF16", vec![hs as u64, hs as u64], &q),
+                ("model.layers.0.self_attn.k_proj.weight", "BF16", vec![kv_dim as u64, hs as u64], &k),
+                ("model.layers.0.self_attn.v_proj.weight", "BF16", vec![kv_dim as u64, hs as u64], &v),
+                ("model.layers.0.self_attn.o_proj.weight", "BF16", vec![hs as u64, hs as u64], &o),
+            ];
+            let mut s2_tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
+                ("lm_head.weight", "BF16", vec![vocab as u64, hs as u64], &lm),
+                ("model.layers.0.mlp.gate_proj.weight", "BF16", vec![inter as u64, hs as u64], &gate),
+                ("model.layers.0.mlp.up_proj.weight", "BF16", vec![inter as u64, hs as u64], &up),
+                ("model.layers.0.mlp.down_proj.weight", "BF16", vec![hs as u64, inter as u64], &down),
+            ];
+            if extra_bias {
+                s2_tensors.push(("model.layers.0.self_attn.q_proj.bias", "BF16", vec![hs as u64], &bias));
+            }
+            write_minimal_safetensors(&dir.join(s1_name), &s1_tensors);
+            write_minimal_safetensors(&dir.join(s2_name), &s2_tensors);
+            let mut wm = Vec::new();
+            for (name, _, _, _) in &s1_tensors {
+                wm.push(format!("\"{name}\":\"{s1_name}\""));
+            }
+            for (name, _, _, _) in &s2_tensors {
+                wm.push(format!("\"{name}\":\"{s2_name}\""));
+            }
+            let idx = format!("{{\"weight_map\":{{{}}}}}", wm.join(","));
+            std::fs::write(dir.join("model.safetensors.index.json"), idx).unwrap();
+        } else {
+            let tensors: Vec<(&str, &str, Vec<u64>, &[u8])> = vec![
+                ("model.embed_tokens.weight", "BF16", vec![vocab as u64, hs as u64], &emb),
+                ("lm_head.weight", "BF16", vec![vocab as u64, hs as u64], &lm),
+                ("model.norm.weight", "BF16", vec![hs as u64], &fnorm),
+                ("model.layers.0.input_layernorm.weight", "BF16", vec![hs as u64], &n1),
+                ("model.layers.0.post_attention_layernorm.weight", "BF16", vec![hs as u64], &n2),
+                ("model.layers.0.self_attn.q_proj.weight", "BF16", vec![hs as u64, hs as u64], &q),
+                ("model.layers.0.self_attn.k_proj.weight", "BF16", vec![kv_dim as u64, hs as u64], &k),
+                ("model.layers.0.self_attn.v_proj.weight", "BF16", vec![kv_dim as u64, hs as u64], &v),
+                ("model.layers.0.self_attn.o_proj.weight", "BF16", vec![hs as u64, hs as u64], &o),
+                ("model.layers.0.mlp.gate_proj.weight", "BF16", vec![inter as u64, hs as u64], &gate),
+                ("model.layers.0.mlp.up_proj.weight", "BF16", vec![inter as u64, hs as u64], &up),
+                ("model.layers.0.mlp.down_proj.weight", "BF16", vec![hs as u64, inter as u64], &down),
+            ];
+            write_minimal_safetensors(&dir.join("model-00000-of-00001.safetensors"), &tensors);
+        }
+    }
+
+    #[test]
+    fn pack_hf_granite_sharded_and_llama_single_shard_and_bf16() {
+        let granite_cfg = r#"{
+            "model_type": "granite",
+            "vocab_size": 260,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 10000000, "rope_type": "default"},
+            "attention_multiplier": 0.0625,
+            "embedding_multiplier": 1.0,
+            "residual_multiplier": 1.0,
+            "logits_scaling": 1.0,
+            "attention_bias": false,
+            "mlp_bias": false,
+            "hidden_act": "silu",
+            "tie_word_embeddings": false,
+            "bos_token_id": 256,
+            "eos_token_id": 257
+        }"#;
+        let dir = test_tmp_file("hf_granite_sharded");
+        let out_q4 = test_tmp_file("hf_granite_sharded_q4.aegon");
+        let out_bf16 = test_tmp_file("hf_granite_sharded_bf16.aegon");
+        build_tiny_hf_gqa_dir(&dir, granite_cfg, true, false);
+
+        let sum_q4 = pack_file(&dir, &out_q4, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        assert_eq!(sum_q4.arch, ModelArch::GqaDense);
+        let ws = WeightSource::open(&out_q4).unwrap();
+        assert_eq!(ws.arch(), ModelArch::GqaDense);
+        let cfg = ws.load_qwen35_config().unwrap();
+        assert_eq!(cfg.head_dim, 16);
+        assert_eq!(cfg.rotary_dim, 16);
+        assert_eq!(cfg.full_attention_interval, 1);
+        assert!(!cfg.qk_norm);
+        assert!(!cfg.gated_attention);
+        assert_eq!(cfg.attention_scale, 0.0625);
+        assert_eq!(cfg.rope_theta, 10_000_000.0);
+        assert_eq!(cfg.eos_token_ids, vec![257, 258]);
+        assert!(!ws.has_tensor("blk.0.attn_q_norm.weight"));
+        assert!(ws.has_tensor("output.weight"));
+
+        // BF16 profile keeps exact raw BF16 bytes and exposes TensorView::Gguf(BF16)
+        let sum_bf16 = pack_file(&dir, &out_bf16, &PackOptions::new(PackProfile::Bf16), &mut |_| true).unwrap();
+        assert_eq!(sum_bf16.arch, ModelArch::GqaDense);
+        assert_eq!(sum_bf16.stats.bf16_tensors, 9); // embed + lm_head + 7 trunk
+        let ws_bf16 = WeightSource::open(&out_bf16).unwrap();
+        assert!(matches!(
+            ws_bf16.matrix("blk.0.attn_q.weight").unwrap(),
+            TensorView::Gguf { ggml_type: crate::gguf::GgmlType::BF16, rows: 64, cols: 64, .. }
+        ));
+        assert!(matches!(
+            ws_bf16.matrix("token_embd.weight").unwrap(),
+            TensorView::Gguf { ggml_type: crate::gguf::GgmlType::BF16, rows: 260, cols: 64, .. }
+        ));
+
+        // Single-shard model-00000-of-00001.safetensors without index.json (Llama)
+        let llama_cfg = r#"{
+            "model_type": "llama",
+            "vocab_size": 260,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 5000000,
+            "hidden_act": "silu",
+            "tie_word_embeddings": false,
+            "bos_token_id": 0,
+            "eos_token_id": [1, 257]
+        }"#;
+        let dir2 = test_tmp_file("hf_llama_single");
+        let out2 = test_tmp_file("hf_llama_single.aegon");
+        build_tiny_hf_gqa_dir(&dir2, llama_cfg, false, false);
+        let sum2 = pack_file(&dir2, &out2, &PackOptions::new(PackProfile::Q3M), &mut |_| true).unwrap();
+        assert_eq!(sum2.arch, ModelArch::GqaDense);
+        let ws2 = WeightSource::open(&out2).unwrap();
+        let cfg2 = ws2.load_qwen35_config().unwrap();
+        assert_eq!(cfg2.eos_token_ids, vec![1, 257, 258]);
+        assert_eq!(cfg2.attention_scale, Qwen35Config::default_attention_scale(16));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+        let _ = std::fs::remove_file(&out_q4);
+        let _ = std::fs::remove_file(&out_bf16);
+        let _ = std::fs::remove_file(&out2);
+    }
+
+    #[test]
+    fn pack_hf_gqa_rejects_unsupported_config_options() {
+        let base = |extra: &str| {
+            format!(
+                r#"{{
+                    "model_type": "granite",
+                    "vocab_size": 260, "hidden_size": 64, "intermediate_size": 128,
+                    "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2,
+                    "rms_norm_eps": 1e-5, "rope_theta": 10000000, "hidden_act": "silu",
+                    {extra}
+                    "tie_word_embeddings": false
+                }}"#
+            )
+        };
+        let bad_configs = [
+            base(r#""embedding_multiplier": 12.0,"#),
+            base(r#""residual_multiplier": 0.22,"#),
+            base(r#""logits_scaling": 16.0,"#),
+            base(r#""attention_bias": true,"#),
+            base(r#""mlp_bias": true,"#),
+            base(r#""rope_parameters": {"rope_theta": 10000000, "rope_type": "yarn"},"#),
+            base(r#""rope_scaling": {"rope_type": "llama3", "factor": 8.0},"#),
+            r#"{
+                "model_type": "llama", "vocab_size": 260, "hidden_size": 64, "intermediate_size": 128,
+                "num_hidden_layers": 1, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "rms_norm_eps": 1e-6, "rope_theta": 5000000, "hidden_act": "gelu"
+            }"#
+            .to_string(),
+        ];
+
+        let dir = test_tmp_file("hf_gqa_reject");
+        let out = test_tmp_file("hf_gqa_reject.aegon");
+        for (i, cfg) in bad_configs.iter().enumerate() {
+            build_tiny_hf_gqa_dir(&dir, cfg, true, false);
+            let err = pack_file(&dir, &out, &PackOptions::new(PackProfile::Q4), &mut |_| true)
+                .expect_err(&format!("case {i} must be rejected"));
+            assert!(matches!(err, PackError::Format(_)), "case {i}: {err:?}");
+            assert!(!out.exists());
+        }
+
+        // Also reject unexpected bias tensor even when config doesn't set attention_bias=true
+        build_tiny_hf_gqa_dir(&dir, &base(""), true, true);
+        let err = pack_file(&dir, &out, &PackOptions::new(PackProfile::Q4), &mut |_| true)
+            .expect_err("bias tensor must be rejected");
+        assert!(matches!(err, PackError::Format(_)), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn repack_synthetic_qwen35_and_gemma4_is_byte_identical() {
+        let qwen_src = test_tmp_file("det_qwen.gguf");
+        let qwen_a = test_tmp_file("det_qwen_a.aegon");
+        let qwen_b = test_tmp_file("det_qwen_b.aegon");
+        build_tiny_qwen35_gguf(&qwen_src);
+        pack_file(&qwen_src, &qwen_a, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        pack_file(&qwen_src, &qwen_b, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        assert_eq!(std::fs::read(&qwen_a).unwrap(), std::fs::read(&qwen_b).unwrap());
+
+        let gemma_src = test_tmp_file("det_gemma.gguf");
+        let gemma_a = test_tmp_file("det_gemma_a.aegon");
+        let gemma_b = test_tmp_file("det_gemma_b.aegon");
+        build_tiny_gemma4_gguf(&gemma_src);
+        pack_file(&gemma_src, &gemma_a, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        pack_file(&gemma_src, &gemma_b, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        assert_eq!(std::fs::read(&gemma_a).unwrap(), std::fs::read(&gemma_b).unwrap());
+
+        for p in [qwen_src, qwen_a, qwen_b, gemma_src, gemma_a, gemma_b] {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    fn build_tiny_hf_minicpm5_moe_dir(
+        dir: &Path,
+        config_json: &str,
+        num_layers: usize,
+        first_moe_layer: usize,
+        num_experts: usize,
+        n_shared: usize,
+        extra_bias: bool,
+    ) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), config_json).unwrap();
+        write_minimal_hf_byte_tokenizer(&dir.join("tokenizer.json"));
+
+        let hs = 64usize;
+        let dense_inter = 128usize;
+        let exp_inter = 64usize;
+        let sh_inter = n_shared * exp_inter;
+        let vocab = 260usize;
+        let q_rows = 128usize; // gated: 2 * (4 * 16)
+        let kv_dim = 32usize;  // 2 * 16
+        let q_dim = 64usize;   // 4 * 16
+
+        let make_bf16 = |n: usize, seed: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let v = (((i.wrapping_mul(17).wrapping_add(seed * 31)) % 101) as f32 - 50.0) * 0.01;
+                out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            out
+        };
+        let make_f32_bias = |n: usize, seed: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 4);
+            for i in 0..n {
+                let v = ((i as f32) - (n as f32) * 0.5 + (seed as f32) * 0.1) * 0.05;
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        let mut owned: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+        owned.push(("model.embed_tokens.weight".into(), "BF16".into(), vec![vocab as u64, hs as u64], make_bf16(vocab * hs, 1)));
+        owned.push(("lm_head.weight".into(), "BF16".into(), vec![vocab as u64, hs as u64], make_bf16(vocab * hs, 2)));
+        owned.push(("model.norm.weight".into(), "BF16".into(), vec![hs as u64], make_bf16(hs, 3)));
+
+        for l in 0..num_layers {
+            let p = format!("model.layers.{l}");
+            owned.push((format!("{p}.input_layernorm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 10 + l)));
+            owned.push((format!("{p}.post_attention_layernorm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 20 + l)));
+            owned.push((format!("{p}.self_attn.q_proj.weight"), "BF16".into(), vec![q_rows as u64, hs as u64], make_bf16(q_rows * hs, 30 + l)));
+            owned.push((format!("{p}.self_attn.k_proj.weight"), "BF16".into(), vec![kv_dim as u64, hs as u64], make_bf16(kv_dim * hs, 40 + l)));
+            owned.push((format!("{p}.self_attn.v_proj.weight"), "BF16".into(), vec![kv_dim as u64, hs as u64], make_bf16(kv_dim * hs, 50 + l)));
+            owned.push((format!("{p}.self_attn.o_proj.weight"), "BF16".into(), vec![hs as u64, q_dim as u64], make_bf16(hs * q_dim, 60 + l)));
+            if extra_bias && l == 0 {
+                owned.push((format!("{p}.self_attn.q_proj.bias"), "BF16".into(), vec![q_rows as u64], make_bf16(q_rows, 999)));
+            }
+            if l < first_moe_layer {
+                owned.push((format!("{p}.mlp.gate_proj.weight"), "BF16".into(), vec![dense_inter as u64, hs as u64], make_bf16(dense_inter * hs, 70 + l)));
+                owned.push((format!("{p}.mlp.up_proj.weight"), "BF16".into(), vec![dense_inter as u64, hs as u64], make_bf16(dense_inter * hs, 80 + l)));
+                owned.push((format!("{p}.mlp.down_proj.weight"), "BF16".into(), vec![hs as u64, dense_inter as u64], make_bf16(hs * dense_inter, 90 + l)));
+            } else {
+                owned.push((format!("{p}.mlp.gate.weight"), "BF16".into(), vec![num_experts as u64, hs as u64], make_bf16(num_experts * hs, 100 + l)));
+                owned.push((format!("{p}.mlp.gate.e_score_correction_bias"), "F32".into(), vec![num_experts as u64], make_f32_bias(num_experts, 110 + l)));
+                if sh_inter > 0 {
+                    owned.push((format!("{p}.mlp.shared_experts.gate_proj.weight"), "BF16".into(), vec![sh_inter as u64, hs as u64], make_bf16(sh_inter * hs, 120 + l)));
+                    owned.push((format!("{p}.mlp.shared_experts.up_proj.weight"), "BF16".into(), vec![sh_inter as u64, hs as u64], make_bf16(sh_inter * hs, 130 + l)));
+                    owned.push((format!("{p}.mlp.shared_experts.down_proj.weight"), "BF16".into(), vec![hs as u64, sh_inter as u64], make_bf16(hs * sh_inter, 140 + l)));
+                }
+                for e in 0..num_experts {
+                    owned.push((format!("{p}.mlp.experts.{e}.gate_proj.weight"), "BF16".into(), vec![exp_inter as u64, hs as u64], make_bf16(exp_inter * hs, 200 + l * 32 + e)));
+                    owned.push((format!("{p}.mlp.experts.{e}.up_proj.weight"), "BF16".into(), vec![exp_inter as u64, hs as u64], make_bf16(exp_inter * hs, 300 + l * 32 + e)));
+                    owned.push((format!("{p}.mlp.experts.{e}.down_proj.weight"), "BF16".into(), vec![hs as u64, exp_inter as u64], make_bf16(hs * exp_inter, 400 + l * 32 + e)));
+                }
+            }
+        }
+
+        // Split across 2 shards with index.json to test sharded streaming.
+        let split = owned.len() / 2;
+        let s0 = "model-00001-of-00002.safetensors";
+        let s1 = "model-00002-of-00002.safetensors";
+        let refs0: Vec<(&str, &str, Vec<u64>, &[u8])> = owned[..split]
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.clone(), b.as_slice()))
+            .collect();
+        let refs1: Vec<(&str, &str, Vec<u64>, &[u8])> = owned[split..]
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.clone(), b.as_slice()))
+            .collect();
+        write_minimal_safetensors(&dir.join(s0), &refs0);
+        write_minimal_safetensors(&dir.join(s1), &refs1);
+        let mut wm = String::from("{\"weight_map\":{");
+        for (i, (n, _, _, _)) in owned.iter().enumerate() {
+            if i > 0 {
+                wm.push(',');
+            }
+            let shard = if i < split { s0 } else { s1 };
+            wm.push_str(&format!("\"{n}\":\"{shard}\""));
+        }
+        wm.push_str("}}");
+        std::fs::write(dir.join("model.safetensors.index.json"), wm).unwrap();
+    }
+
+    #[test]
+    fn pack_hf_minicpm5_moe_profiles_and_3d_layout() {
+        // 6 layers: layer 0 dense, layers 1..=5 MoE -> in q3m: edge MoE layers {1,2,4,5} are Q4, middle {3} is Q3!
+        let cfg_json = r#"{
+            "model_type": "minicpm5_moe",
+            "vocab_size": 260,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "num_hidden_layers": 6,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 5000000,
+            "hidden_act": "silu",
+            "tie_word_embeddings": false,
+            "bos_token_id": 0,
+            "eos_token_id": [1, 257],
+            "moe_intermediate_size": 64,
+            "n_routed_experts": 6,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 2,
+            "first_k_dense_replace": 1,
+            "routed_scaling_factor": 3.66,
+            "use_gated_attention": true,
+            "n_group": 1,
+            "topk_group": 1,
+            "norm_topk_prob": true
+        }"#;
+        let dir = test_tmp_file("hf_minicpm5_moe");
+        build_tiny_hf_minicpm5_moe_dir(&dir, cfg_json, 6, 1, 6, 1, false);
+
+        // 1. Q3M: edge MoE layers (1,2,4,5) Q4, middle (3) Q3; trunk/shared/layer0/head Q4
+        let out_q3m = test_tmp_file("hf_minicpm5_moe_q3m.aegon");
+        let mut events = Vec::new();
+        let sum = pack_file(&dir, &out_q3m, &PackOptions::new(PackProfile::Q3M), &mut |p| {
+            events.push(p);
+            true
+        })
+        .unwrap();
+        assert_eq!(sum.arch, ModelArch::GqaDense);
+        assert_progress_monotonic_to_one(&events);
+
+        let ws = WeightSource::open(&out_q3m).unwrap();
+        assert_eq!(ws.arch(), ModelArch::GqaDense);
+        let cfg = ws.load_qwen35_config().unwrap();
+        assert!(cfg.gated_attention && !cfg.qk_norm);
+        let moe = cfg.moe.as_ref().expect("moe config must be present");
+        assert_eq!(moe.num_experts, 6);
+        assert_eq!(moe.top_k, 2);
+        assert_eq!(moe.expert_intermediate, 64);
+        assert_eq!(moe.shared_intermediate, 64);
+        assert_eq!(moe.first_moe_layer, 1);
+        assert_eq!(moe.routed_scaling, 3.66);
+        assert_eq!(moe.norm_eps, 1e-20);
+
+        // Layer 0 dense FFN Q4; attention Q4 everywhere
+        assert!(ws.has_tensor("blk.0.ffn_gate.weight"));
+        assert!(!ws.has_tensor("blk.0.ffn_gate_exps.weight"));
+        assert!(!ws.is_q3_g32("blk.0.ffn_gate.weight"));
+        assert!(!ws.is_q3_g32("blk.3.attn_q.weight"));
+        assert!(!ws.is_q3_g32("blk.3.ffn_gate_shexp.weight"));
+        for l in 1..6 {
+            let expected_dt = if l == 3 { DType::Q3G32 } else { DType::Q4G32 };
+            let g = ws.aegon_expert_tensor(&format!("blk.{l}.ffn_gate_exps.weight")).unwrap();
+            assert_eq!(g.dtype, expected_dt, "layer {l} gate_exps dtype");
+            assert_eq!((g.num_experts, g.rows, g.cols, g.had_log2), (6, 64, 64, 0));
+            assert_eq!(g.expert_stride % 128, 0);
+            assert_eq!(g.bytes.len(), 6 * g.expert_stride);
+            // Every expert addressable by offset via WeightSource::expert_matrix
+            for e in 0..6 {
+                let v = ws.expert_matrix(&format!("blk.{l}.ffn_down_exps.weight"), e).unwrap();
+                match expected_dt {
+                    DType::Q3G32 => assert!(matches!(v, TensorView::AegonQ3Soa { rows: 64, cols: 64, .. })),
+                    DType::Q4G32 => assert!(matches!(v, TensorView::AegonQ4Soa { rows: 64, cols: 64, .. })),
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(ws.read_f32_vec(&format!("blk.{l}.ffn_gate_inp.weight")).unwrap().len(), 6 * 64);
+            assert_eq!(ws.read_f32_vec(&format!("blk.{l}.exp_probs_b.bias")).unwrap().len(), 6);
+        }
+
+        // 2. Q4, Q2M (rotated Q2_G32 experts), and BF16 profiles
+        let out_q4 = test_tmp_file("hf_minicpm5_moe_q4.aegon");
+        pack_file(&dir, &out_q4, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        let ws_q4 = WeightSource::open(&out_q4).unwrap();
+        for l in 1..6 {
+            assert_eq!(ws_q4.aegon_expert_tensor(&format!("blk.{l}.ffn_gate_exps.weight")).unwrap().dtype, DType::Q4G32);
+        }
+
+        let out_q2m = test_tmp_file("hf_minicpm5_moe_q2m.aegon");
+        pack_file(&dir, &out_q2m, &PackOptions::new(PackProfile::Q2M), &mut |_| true).unwrap();
+        let ws_q2m = WeightSource::open(&out_q2m).unwrap();
+        for l in 1..6 {
+            let g = ws_q2m.aegon_expert_tensor(&format!("blk.{l}.ffn_gate_exps.weight")).unwrap();
+            assert_eq!(g.dtype, DType::Q2G32);
+            assert_eq!(g.had_log2, 6);
+            assert_eq!(ws_q2m.hadamard_log2(&format!("blk.{l}.attn_q.weight")), 0);
+            assert_eq!(ws_q2m.hadamard_log2(&format!("blk.{l}.ffn_gate_shexp.weight")), 0);
+        }
+
+        let out_bf16 = test_tmp_file("hf_minicpm5_moe_bf16.aegon");
+        pack_file(&dir, &out_bf16, &PackOptions::new(PackProfile::Bf16), &mut |_| true).unwrap();
+        let ws_bf16 = WeightSource::open(&out_bf16).unwrap();
+        let gb = ws_bf16.aegon_expert_tensor("blk.3.ffn_gate_exps.weight").unwrap();
+        assert_eq!(gb.dtype, DType::BF16);
+        assert!(matches!(
+            ws_bf16.expert_matrix("blk.3.ffn_gate_exps.weight", 2).unwrap(),
+            TensorView::Gguf { ggml_type: crate::gguf::GgmlType::BF16, rows: 64, cols: 64, .. }
+        ));
+
+        for p in [&out_q3m, &out_q4, &out_q2m, &out_bf16] {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_hf_minicpm5_moe_rejects_unsupported_configs_and_biases() {
+        let base = |extra: &str| {
+            format!(
+                r#"{{
+                    "model_type": "minicpm5_moe",
+                    "vocab_size": 260, "hidden_size": 64, "intermediate_size": 128,
+                    "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+                    "head_dim": 16, "rms_norm_eps": 1e-6, "rope_theta": 5000000,
+                    "hidden_act": "silu", "tie_word_embeddings": false,
+                    "moe_intermediate_size": 64, "n_routed_experts": 4, "n_shared_experts": 1,
+                    "num_experts_per_tok": 2, "first_k_dense_replace": 1,
+                    "routed_scaling_factor": 3.66,
+                    {extra}
+                    "bos_token_id": 0
+                }}"#
+            )
+        };
+        let bad = [
+            base(r#""n_group": 2,"#),
+            base(r#""topk_group": 2,"#),
+            base(r#""norm_topk_prob": false,"#),
+            base(r#""use_gated_attention": false,"#),
+            base(r#""attention_bias": true,"#),
+            base(r#""mlp_layer_types": ["sparse", "dense"],"#),
+            r#"{
+                "model_type": "minicpm5_moe",
+                "vocab_size": 260, "hidden_size": 64, "intermediate_size": 128,
+                "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+                "head_dim": 16, "rms_norm_eps": 1e-6, "rope_theta": 5000000,
+                "hidden_act": "gelu", "moe_intermediate_size": 64,
+                "n_routed_experts": 4, "num_experts_per_tok": 2
+            }"#
+            .to_string(),
+        ];
+
+        let dir = test_tmp_file("hf_minicpm5_moe_reject");
+        let out = test_tmp_file("hf_minicpm5_moe_reject.aegon");
+        for (i, cfg) in bad.iter().enumerate() {
+            build_tiny_hf_minicpm5_moe_dir(&dir, cfg, 2, 1, 4, 1, false);
+            let err = pack_file(&dir, &out, &PackOptions::new(PackProfile::Q4), &mut |_| true)
+                .expect_err(&format!("case {i} must be rejected"));
+            assert!(matches!(err, PackError::Format(_)), "case {i}: {err:?}");
+        }
+
+        // Extra .bias tensor rejected even when config has valid options
+        build_tiny_hf_minicpm5_moe_dir(&dir, &base(""), 2, 1, 4, 1, true);
+        let err = pack_file(&dir, &out, &PackOptions::new(PackProfile::Q4), &mut |_| true)
+            .expect_err("extra .bias tensor must be rejected");
+        assert!(matches!(err, PackError::Format(_)), "{err:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    fn build_tiny_hf_lfm3_dir(dir: &Path, config_json: &str, extra_conv_bias: bool) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.json"), config_json).unwrap();
+        write_minimal_hf_byte_tokenizer(&dir.join("tokenizer.json"));
+
+        let hs = 64usize;
+        let inter = 128usize;
+        let vocab = 260usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let hd = 16usize;
+        let q_dim = n_heads * hd;
+        let kv_dim = n_kv * hd;
+        let conv_k = 7usize;
+
+        let make_bf16 = |n: usize, seed: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let v = (((i.wrapping_mul(17).wrapping_add(seed * 31)) % 101) as f32 - 50.0) * 0.01;
+                out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            out
+        };
+        // Distinctive per-row values for Q/K and per-element values for q_norm/k_norm to test permutation!
+        let make_tagged_rows_bf16 = |rows: usize, cols: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(rows * cols * 2);
+            for r in 0..rows {
+                let v = (r as f32 + 1.0) * 0.01;
+                let b = f32_to_bf16(v).to_le_bytes();
+                for _ in 0..cols {
+                    out.extend_from_slice(&b);
+                }
+            }
+            out
+        };
+        let make_ramp_bf16 = |n: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let v = (i as f32 + 1.0) * 0.1;
+                out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            out
+        };
+
+        let mut owned: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+        owned.push(("model.embed_tokens.weight".into(), "BF16".into(), vec![vocab as u64, hs as u64], make_bf16(vocab * hs, 1)));
+        owned.push(("model.embedding_norm.weight".into(), "BF16".into(), vec![hs as u64], make_bf16(hs, 2)));
+
+        // 4 layers: conv, full_attention, sliding_attention, conv
+        let kinds = ["conv", "full_attention", "sliding_attention", "conv"];
+        for (l, &k) in kinds.iter().enumerate() {
+            let p = format!("model.layers.{l}");
+            owned.push((format!("{p}.operator_norm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 10 + l)));
+            owned.push((format!("{p}.ffn_norm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 20 + l)));
+            owned.push((format!("{p}.post_operator_norm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 30 + l)));
+            owned.push((format!("{p}.post_ffn_norm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 40 + l)));
+            if k == "conv" {
+                owned.push((format!("{p}.conv.in_proj.weight"), "BF16".into(), vec![(3 * hs) as u64, hs as u64], make_bf16(3 * hs * hs, 50 + l)));
+                owned.push((format!("{p}.conv.out_proj.weight"), "BF16".into(), vec![hs as u64, hs as u64], make_bf16(hs * hs, 60 + l)));
+                owned.push((format!("{p}.conv.conv.weight"), "BF16".into(), vec![hs as u64, 1, conv_k as u64], make_bf16(hs * conv_k, 70 + l)));
+                if extra_conv_bias && l == 0 {
+                    owned.push((format!("{p}.conv.conv.bias"), "BF16".into(), vec![hs as u64], make_bf16(hs, 999)));
+                }
+            } else {
+                owned.push((format!("{p}.self_attn.q_proj.weight"), "BF16".into(), vec![q_dim as u64, hs as u64], make_tagged_rows_bf16(q_dim, hs)));
+                owned.push((format!("{p}.self_attn.k_proj.weight"), "BF16".into(), vec![kv_dim as u64, hs as u64], make_tagged_rows_bf16(kv_dim, hs)));
+                owned.push((format!("{p}.self_attn.v_proj.weight"), "BF16".into(), vec![kv_dim as u64, hs as u64], make_bf16(kv_dim * hs, 80 + l)));
+                owned.push((format!("{p}.self_attn.o_proj.weight"), "BF16".into(), vec![hs as u64, q_dim as u64], make_bf16(hs * q_dim, 90 + l)));
+                owned.push((format!("{p}.self_attn.q_norm.weight"), "BF16".into(), vec![hd as u64], make_ramp_bf16(hd)));
+                owned.push((format!("{p}.self_attn.k_norm.weight"), "BF16".into(), vec![hd as u64], make_ramp_bf16(hd)));
+                owned.push((format!("{p}.self_attn.gate_proj.weight"), "BF16".into(), vec![n_heads as u64, hs as u64], make_bf16(n_heads * hs, 100 + l)));
+            }
+            owned.push((format!("{p}.feed_forward.w1.weight"), "BF16".into(), vec![inter as u64, hs as u64], make_bf16(inter * hs, 110 + l)));
+            owned.push((format!("{p}.feed_forward.w3.weight"), "BF16".into(), vec![inter as u64, hs as u64], make_bf16(inter * hs, 120 + l)));
+            owned.push((format!("{p}.feed_forward.w2.weight"), "BF16".into(), vec![hs as u64, inter as u64], make_bf16(hs * inter, 130 + l)));
+        }
+        let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = owned
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.clone(), b.as_slice()))
+            .collect();
+        write_minimal_safetensors(&dir.join("model.safetensors"), &refs);
+    }
+
+    #[test]
+    fn pack_hf_lfm3_reorder_and_config_validation() {
+        let valid_cfg = r#"{
+            "model_type": "lfm3",
+            "vocab_size": 260, "hidden_size": 64, "intermediate_size": 128,
+            "num_hidden_layers": 4, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 16, "norm_eps": 1e-5, "conv_L_cache": 7, "conv_bias": false,
+            "layer_types": ["conv", "full_attention", "sliding_attention", "conv"],
+            "rope_parameters": {
+                "full_attention": {"partial_rotary_factor": 0.5, "rope_theta": 1000000.0, "rope_type": "default"},
+                "sliding_attention": {"rope_theta": 10000, "rope_type": "default"}
+            },
+            "sliding_window": 256, "tie_word_embeddings": true, "use_sandwich_norm": true,
+            "bos_token_id": 0, "eos_token_id": 1
+        }"#;
+        let dir = test_tmp_file("hf_lfm3");
+        let out_bf16 = test_tmp_file("hf_lfm3_bf16.aegon");
+        let out_q4 = test_tmp_file("hf_lfm3_q4.aegon");
+        build_tiny_hf_lfm3_dir(&dir, valid_cfg, false);
+
+        pack_file(&dir, &out_bf16, &PackOptions::new(PackProfile::Bf16), &mut |_| true).unwrap();
+        pack_file(&dir, &out_q4, &PackOptions::new(PackProfile::Q4), &mut |_| true).unwrap();
+        let ws = WeightSource::open(&out_bf16).unwrap();
+        let cfg = ws.load_qwen35_config().unwrap();
+        assert!(cfg.qk_norm && !cfg.gated_attention && cfg.tie_word_embeddings);
+        assert_eq!(cfg.rotary_dim, 8);
+        assert!((cfg.rope_theta - 1000.0).abs() < 1e-3);
+        let cm = cfg.conv_mix.as_ref().expect("conv_mix must be set");
+        assert_eq!(cm.conv_kernel, 7);
+        assert!(cm.sandwich_norm && cm.head_gate);
+        assert_eq!(cm.sliding_window, 256);
+        assert_eq!(cm.sliding_rope_theta, 10000.0);
+
+        // Full-attention layer 1 q_norm/k_norm ARE reordered [0..4, 8..12, 4..8, 12..16];
+        // Sliding-attention layer 2 q_norm/k_norm are NOT reordered!
+        let perm = [0usize, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
+        let qn_full = ws.read_f32_vec("blk.1.attn_q_norm.weight").unwrap();
+        let qn_slide = ws.read_f32_vec("blk.2.attn_q_norm.weight").unwrap();
+        for d in 0..16 {
+            let expected_full = bf16_to_f32(f32_to_bf16((perm[d] as f32 + 1.0) * 0.1));
+            let expected_slide = bf16_to_f32(f32_to_bf16((d as f32 + 1.0) * 0.1));
+            assert_eq!(qn_full[d], expected_full, "full q_norm[{d}]");
+            assert_eq!(qn_slide[d], expected_slide, "slide q_norm[{d}]");
+        }
+        // Full-attention layer 1 attn_q rows are reordered per head; layer 2 is untouched
+        let mut row = vec![0.0f32; 64];
+        for h in 0..4 {
+            for d in 0..16 {
+                ws.lookup_row_f32("blk.1.attn_q.weight", h * 16 + d, &mut row).unwrap();
+                let want = bf16_to_f32(f32_to_bf16(((h * 16 + perm[d]) as f32 + 1.0) * 0.01));
+                assert_eq!(row[0], want, "full attn_q head={h} d={d}");
+                ws.lookup_row_f32("blk.2.attn_q.weight", h * 16 + d, &mut row).unwrap();
+                let want_s = bf16_to_f32(f32_to_bf16(((h * 16 + d) as f32 + 1.0) * 0.01));
+                assert_eq!(row[0], want_s, "slide attn_q head={h} d={d}");
+            }
+        }
+        assert_eq!(ws.read_f32_vec("blk.0.shortconv.conv.weight").unwrap().len(), 64 * 7);
+        assert_eq!(ws.read_f32_vec("blk.1.attn_head_gate.weight").unwrap().len(), 4 * 64);
+        assert_eq!(ws.read_f32_vec("blk.1.post_op_norm.weight").unwrap().len(), 64);
+        assert_eq!(ws.read_f32_vec("blk.1.post_ffn_norm.weight").unwrap().len(), 64);
+
+        // Rejection tests: conv_bias=true, bad rope_type, extra conv bias tensor
+        let bad_conv_bias = valid_cfg.replace("\"conv_bias\": false", "\"conv_bias\": true");
+        let bad_rope = valid_cfg.replace("\"rope_type\": \"default\"", "\"rope_type\": \"yarn\"");
+        let out_bad = test_tmp_file("hf_lfm3_bad.aegon");
+        for bad in [&bad_conv_bias, &bad_rope] {
+            build_tiny_hf_lfm3_dir(&dir, bad, false);
+            assert!(pack_file(&dir, &out_bad, &PackOptions::new(PackProfile::Q4), &mut |_| true).is_err());
+        }
+        build_tiny_hf_lfm3_dir(&dir, valid_cfg, true);
+        assert!(pack_file(&dir, &out_bad, &PackOptions::new(PackProfile::Q4), &mut |_| true).is_err());
+
+        for p in [&out_bf16, &out_q4, &out_bad] {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_hf_lfm2_moe_profiles_and_validation() {
+        let cfg_json = r#"{
+            "model_type": "lfm2_moe",
+            "vocab_size": 260, "hidden_size": 64, "intermediate_size": 128,
+            "num_hidden_layers": 6, "num_attention_heads": 4, "num_key_value_heads": 2,
+            "head_dim": 16, "norm_eps": 1e-5, "conv_L_cache": 3, "conv_bias": false,
+            "layer_types": ["conv", "full_attention", "conv", "conv", "full_attention", "conv"],
+            "rope_parameters": {"rope_theta": 5000000, "rope_type": "default"},
+            "tie_word_embeddings": true,
+            "num_dense_layers": 1, "num_experts": 6, "num_experts_per_tok": 2,
+            "moe_intermediate_size": 64, "norm_topk_prob": true,
+            "routed_scaling_factor": 1.0, "use_expert_bias": true,
+            "bos_token_id": 0, "eos_token_id": 1
+        }"#;
+        let dir = test_tmp_file("hf_lfm2_moe");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), cfg_json).unwrap();
+        write_minimal_hf_byte_tokenizer(&dir.join("tokenizer.json"));
+
+        let hs = 64usize;
+        let inter = 128usize;
+        let exp_inter = 64usize;
+        let n_exp = 6usize;
+        let vocab = 260usize;
+        let make_bf16 = |n: usize, seed: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 2);
+            for i in 0..n {
+                let v = (((i.wrapping_mul(19).wrapping_add(seed * 23)) % 97) as f32 - 48.0) * 0.01;
+                out.extend_from_slice(&f32_to_bf16(v).to_le_bytes());
+            }
+            out
+        };
+        let mut owned: Vec<(String, String, Vec<u64>, Vec<u8>)> = Vec::new();
+        owned.push(("model.embed_tokens.weight".into(), "BF16".into(), vec![vocab as u64, hs as u64], make_bf16(vocab * hs, 1)));
+        owned.push(("model.embedding_norm.weight".into(), "BF16".into(), vec![hs as u64], make_bf16(hs, 2)));
+        let kinds = ["conv", "full_attention", "conv", "conv", "full_attention", "conv"];
+        for (l, &k) in kinds.iter().enumerate() {
+            let p = format!("model.layers.{l}");
+            owned.push((format!("{p}.operator_norm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 10 + l)));
+            owned.push((format!("{p}.ffn_norm.weight"), "BF16".into(), vec![hs as u64], make_bf16(hs, 20 + l)));
+            if k == "conv" {
+                owned.push((format!("{p}.conv.in_proj.weight"), "BF16".into(), vec![(3 * hs) as u64, hs as u64], make_bf16(3 * hs * hs, 30 + l)));
+                owned.push((format!("{p}.conv.out_proj.weight"), "BF16".into(), vec![hs as u64, hs as u64], make_bf16(hs * hs, 40 + l)));
+                owned.push((format!("{p}.conv.conv.weight"), "BF16".into(), vec![hs as u64, 1, 3], make_bf16(hs * 3, 50 + l)));
+            } else {
+                owned.push((format!("{p}.self_attn.q_proj.weight"), "BF16".into(), vec![64, hs as u64], make_bf16(64 * hs, 60 + l)));
+                owned.push((format!("{p}.self_attn.k_proj.weight"), "BF16".into(), vec![32, hs as u64], make_bf16(32 * hs, 70 + l)));
+                owned.push((format!("{p}.self_attn.v_proj.weight"), "BF16".into(), vec![32, hs as u64], make_bf16(32 * hs, 80 + l)));
+                owned.push((format!("{p}.self_attn.out_proj.weight"), "BF16".into(), vec![hs as u64, 64], make_bf16(hs * 64, 90 + l)));
+                owned.push((format!("{p}.self_attn.q_layernorm.weight"), "BF16".into(), vec![16], make_bf16(16, 91 + l)));
+                owned.push((format!("{p}.self_attn.k_layernorm.weight"), "BF16".into(), vec![16], make_bf16(16, 92 + l)));
+            }
+            if l == 0 {
+                owned.push((format!("{p}.feed_forward.w1.weight"), "BF16".into(), vec![inter as u64, hs as u64], make_bf16(inter * hs, 100 + l)));
+                owned.push((format!("{p}.feed_forward.w3.weight"), "BF16".into(), vec![inter as u64, hs as u64], make_bf16(inter * hs, 110 + l)));
+                owned.push((format!("{p}.feed_forward.w2.weight"), "BF16".into(), vec![hs as u64, inter as u64], make_bf16(hs * inter, 120 + l)));
+            } else {
+                owned.push((format!("{p}.feed_forward.gate.weight"), "BF16".into(), vec![n_exp as u64, hs as u64], make_bf16(n_exp * hs, 130 + l)));
+                let bias: Vec<u8> = (0..n_exp).flat_map(|e| ((e as f32) * 0.02).to_le_bytes()).collect();
+                owned.push((format!("{p}.feed_forward.expert_bias"), "F32".into(), vec![n_exp as u64], bias));
+                for e in 0..n_exp {
+                    owned.push((format!("{p}.feed_forward.experts.{e}.w1.weight"), "BF16".into(), vec![exp_inter as u64, hs as u64], make_bf16(exp_inter * hs, 200 + l * 16 + e)));
+                    owned.push((format!("{p}.feed_forward.experts.{e}.w3.weight"), "BF16".into(), vec![exp_inter as u64, hs as u64], make_bf16(exp_inter * hs, 300 + l * 16 + e)));
+                    owned.push((format!("{p}.feed_forward.experts.{e}.w2.weight"), "BF16".into(), vec![hs as u64, exp_inter as u64], make_bf16(hs * exp_inter, 400 + l * 16 + e)));
+                }
+            }
+        }
+        let refs: Vec<(&str, &str, Vec<u64>, &[u8])> = owned
+            .iter()
+            .map(|(n, dt, sh, b)| (n.as_str(), dt.as_str(), sh.clone(), b.as_slice()))
+            .collect();
+        write_minimal_safetensors(&dir.join("model.safetensors"), &refs);
+
+        let out_q3m = test_tmp_file("hf_lfm2_moe_q3m.aegon");
+        pack_file(&dir, &out_q3m, &PackOptions::new(PackProfile::Q3M), &mut |_| true).unwrap();
+        let ws = WeightSource::open(&out_q3m).unwrap();
+        let cfg = ws.load_qwen35_config().unwrap();
+        let moe = cfg.moe.as_ref().unwrap();
+        assert_eq!(moe.num_experts, 6);
+        assert_eq!(moe.top_k, 2);
+        assert_eq!(moe.shared_intermediate, 0);
+        assert_eq!(moe.norm_eps, 1e-6);
+        assert_eq!(moe.routed_scaling, 1.0);
+        assert_eq!(cfg.conv_mix.as_ref().unwrap().conv_kernel, 3);
+        // Edge MoE layers (1,2,4,5) Q4; middle MoE layer (3) Q3
+        assert_eq!(ws.aegon_expert_tensor("blk.1.ffn_gate_exps.weight").unwrap().dtype, DType::Q4G32);
+        assert_eq!(ws.aegon_expert_tensor("blk.3.ffn_gate_exps.weight").unwrap().dtype, DType::Q3G32);
+        assert_eq!(ws.aegon_expert_tensor("blk.5.ffn_gate_exps.weight").unwrap().dtype, DType::Q4G32);
+        assert!(!ws.has_tensor("blk.3.ffn_gate_shexp.weight"));
+
+        // Reject norm_topk_prob=false
+        std::fs::write(dir.join("config.json"), cfg_json.replace("\"norm_topk_prob\": true", "\"norm_topk_prob\": false")).unwrap();
+        let out_bad = test_tmp_file("hf_lfm2_moe_bad.aegon");
+        assert!(pack_file(&dir, &out_bad, &PackOptions::new(PackProfile::Q4), &mut |_| true).is_err());
+
+        for p in [&out_q3m, &out_bad] {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
