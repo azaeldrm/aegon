@@ -26,10 +26,13 @@ import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.aegon.chat.chat.ChatController
+import dev.aegon.chat.chat.ChatEngineStatus
+import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.ModelCatalog
 import dev.aegon.chat.models.shortLabel
+import dev.aegon.chat.server.EngineOwner
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.AppShell
 import dev.aegon.chat.ui.AppTab
@@ -40,6 +43,9 @@ import dev.aegon.chat.ui.BenchScreen
 import dev.aegon.chat.ui.ChatScreen
 import dev.aegon.chat.ui.FirstRunPane
 import dev.aegon.chat.ui.KeepScreenOn
+import dev.aegon.chat.ui.LocalServerActions
+import dev.aegon.chat.ui.LocalServerScreen
+import dev.aegon.chat.ui.LocalServerSnippets
 import dev.aegon.chat.ui.ModelsActions
 import dev.aegon.chat.ui.ModelsPage
 import dev.aegon.chat.ui.ModelsScreen
@@ -56,11 +62,15 @@ class MainActivity : ComponentActivity() {
 
   /** The tab a notification or another intent asked for, until it has been opened. */
   private var requestedTab by mutableStateOf<AppTab?>(null)
+  private var requestedLocalServer by mutableStateOf(false)
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
-    if (savedInstanceState == null) requestedTab = tabIn(intent)
+    if (savedInstanceState == null) {
+      requestedTab = tabIn(intent)
+      requestedLocalServer = intent?.getBooleanExtra(EXTRA_OPEN_LOCAL_SERVER, false) == true
+    }
 
     setContent {
       val settings by chatApp.settings.collectAsStateWithLifecycle()
@@ -89,8 +99,11 @@ class MainActivity : ComponentActivity() {
         val attachmentError by chatApp.chatController.attachmentError.collectAsStateWithLifecycle()
 
         val bench by chatApp.bench.state.collectAsStateWithLifecycle()
+        val localServerState by chatApp.localServerController.state.collectAsStateWithLifecycle()
+        val gateOwner by chatApp.engineGate.owner.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
+        var showLocalServer by rememberSaveable { mutableStateOf(requestedLocalServer) }
         var showBenchRunning by remember { mutableStateOf(false) }
         var modelsPage by rememberSaveable { mutableStateOf(ModelsPage.INSTALLED) }
         var showBackends by rememberSaveable { mutableStateOf(false) }
@@ -210,18 +223,36 @@ class MainActivity : ComponentActivity() {
           onDismissNotice = { chatApp.dismissBanner() },
         )
 
-        LaunchedEffect(requestedTab) {
+        LaunchedEffect(requestedTab, requestedLocalServer) {
           requestedTab?.let { tab = it }
           requestedTab = null
+          if (requestedLocalServer) {
+            tab = AppTab.SETTINGS
+            showLocalServer = true
+            requestedLocalServer = false
+          }
         }
-        BackHandler(enabled = tab != AppTab.BENCH) { tab = AppTab.BENCH }
+        BackHandler(enabled = showLocalServer || tab != AppTab.BENCH) {
+          if (tab == AppTab.SETTINGS && showLocalServer) {
+            showLocalServer = false
+          } else {
+            showLocalServer = false
+            tab = AppTab.BENCH
+          }
+        }
         if (bench.live != null) KeepScreenOn()
         val chatHasEngine = {
           if (chatApp.bench.isRunning) showBenchRunning = true
           !chatApp.bench.isRunning
         }
 
-        AppShell(tab = tab, onTabChange = { tab = it }) { shown ->
+        AppShell(
+          tab = tab,
+          onTabChange = { next ->
+            if (next != AppTab.SETTINGS) showLocalServer = false
+            tab = next
+          },
+        ) { shown ->
           when (shown) {
             AppTab.BENCH -> BenchScreen(
               state = bench,
@@ -247,27 +278,52 @@ class MainActivity : ComponentActivity() {
               actions = modelsActions,
             )
 
-            AppTab.SETTINGS -> SettingsScreen(
-              settings = settings,
-              models = modelState,
-              deviceName = chatApp.device.name,
-              actions = SettingsActions(
-                onThemeChange = { chatApp.updateTheme(it) },
-                onProfileChange = modelsActions.onProfileChange,
-                onImportFile = {
-                  importFile()
-                  openModels(ModelsPage.INSTALLED)
-                },
-                onOpenBackends = { showBackends = true },
-                onOpenModels = { openModels(ModelsPage.INSTALLED) },
-                onSpeculativeChange = { chatApp.updateSpeculativeDecoding(it) },
-                onContextSizeChange = { chatApp.updateContextSize(it) },
-                onMaxOutputTokensChange = { chatApp.updateMaxOutputTokens(it) },
-                onTemperatureChange = { chatApp.updateTemperature(it) },
-                onChatTemplateChange = { chatApp.updateChatTemplate(it) },
-                onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
-              ),
-            )
+            AppTab.SETTINGS -> if (showLocalServer) {
+              LocalServerScreen(
+                serverState = localServerState,
+                settings = settings,
+                models = modelState,
+                engineState = engineState,
+                actions = LocalServerActions(
+                  onBack = { showLocalServer = false },
+                  onStart = { port ->
+                    runWithNotificationPermissionCheck {
+                      chatApp.startLocalServer(port)
+                    }
+                  },
+                  onStop = { chatApp.stopLocalServer() },
+                  onPortChange = { chatApp.updateLocalServerPort(it) },
+                  onOpenModels = {
+                    showLocalServer = false
+                    openModels(if (modelState.installed.isEmpty()) ModelsPage.BROWSE else ModelsPage.INSTALLED)
+                  },
+                ),
+              )
+            } else {
+              SettingsScreen(
+                settings = settings,
+                models = modelState,
+                deviceName = chatApp.device.name,
+                localServerValue = LocalServerSnippets.settingsRowValue(localServerState),
+                actions = SettingsActions(
+                  onThemeChange = { chatApp.updateTheme(it) },
+                  onProfileChange = modelsActions.onProfileChange,
+                  onImportFile = {
+                    importFile()
+                    openModels(ModelsPage.INSTALLED)
+                  },
+                  onOpenBackends = { showBackends = true },
+                  onOpenModels = { openModels(ModelsPage.INSTALLED) },
+                  onSpeculativeChange = { chatApp.updateSpeculativeDecoding(it) },
+                  onContextSizeChange = { chatApp.updateContextSize(it) },
+                  onMaxOutputTokensChange = { chatApp.updateMaxOutputTokens(it) },
+                  onTemperatureChange = { chatApp.updateTemperature(it) },
+                  onChatTemplateChange = { chatApp.updateChatTemplate(it) },
+                  onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
+                  onOpenLocalServer = { showLocalServer = true },
+                ),
+              )
+            }
 
             AppTab.CHAT -> {
               val active = modelState.activeModel
@@ -278,6 +334,10 @@ class MainActivity : ComponentActivity() {
                   active.hasVision
                 }
               )
+              val waitingForLocalServer = gateOwner == EngineOwner.SERVER &&
+                messages.lastOrNull()?.let { it.role == ChatRole.ASSISTANT && it.isStreaming } == true &&
+                engineStatus !is ChatEngineStatus.Loading &&
+                engineStatus !is ChatEngineStatus.Generating
               ChatScreen(
                 messages = messages,
                 engineStatus = engineStatus,
@@ -288,6 +348,7 @@ class MainActivity : ComponentActivity() {
                 onNewChat = { chatApp.newChat() },
                 onRegenerate = { if (chatHasEngine()) chatApp.regenerateLast() },
                 canSendNow = chatHasEngine,
+                waitingForLocalServer = waitingForLocalServer,
                 onOpenModels = { tab = AppTab.MODELS },
                 onOpenBackends = { showBackends = true },
                 canAttachImages = canAttachImages,
@@ -350,6 +411,9 @@ class MainActivity : ComponentActivity() {
     super.onNewIntent(intent)
     setIntent(intent)
     requestedTab = tabIn(intent)
+    if (intent.getBooleanExtra(EXTRA_OPEN_LOCAL_SERVER, false)) {
+      requestedLocalServer = true
+    }
   }
 
   override fun onResume() {
@@ -363,6 +427,8 @@ class MainActivity : ComponentActivity() {
   companion object {
     /** Name of the [AppTab] to open. */
     const val EXTRA_TAB = "${BuildConfig.APPLICATION_ID}.extra.TAB"
+    /** Opens the Local server screen inside the Settings tab. */
+    const val EXTRA_OPEN_LOCAL_SERVER = "${BuildConfig.APPLICATION_ID}.extra.OPEN_LOCAL_SERVER"
   }
 }
 

@@ -239,6 +239,8 @@ fun AegonTextField(
   minLines: Int = 1,
   maxLines: Int = if (singleLine) 1 else 6,
   fill: Color = Aegon.colors.surface,
+  enabled: Boolean = true,
+  readOnly: Boolean = false,
   keyboardOptions: KeyboardOptions = KeyboardOptions.Default,
   keyboardActions: KeyboardActions = KeyboardActions.Default,
   visualTransformation: VisualTransformation = VisualTransformation.None,
@@ -248,7 +250,12 @@ fun AegonTextField(
   BasicTextField(
     value = value,
     onValueChange = onValueChange,
-    modifier = modifier.fillMaxWidth().semantics { contentDescription = label },
+    enabled = enabled,
+    readOnly = readOnly,
+    modifier = modifier
+      .fillMaxWidth()
+      .alpha(if (enabled && !readOnly) 1f else 0.55f)
+      .semantics { contentDescription = label },
     textStyle = textStyle.copy(color = c.text),
     cursorBrush = SolidColor(c.signalText),
     singleLine = singleLine,

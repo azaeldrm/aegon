@@ -33,6 +33,7 @@ class SettingsStoreTest {
     assertEquals("", settings.systemPrompt)
     assertEquals(PackProfile.Q3_M, settings.profile)
     assertNull(settings.activeModelId)
+    assertEquals(AppSettings.DEFAULT_LOCAL_SERVER_PORT, settings.localServerPort)
   }
 
   @Test
@@ -150,5 +151,38 @@ class SettingsStoreTest {
 
     val q3s = mutablePreferencesOf(SettingsKeys.DOWNLOAD_PACK_CHOICE to "Q3_S")
     assertEquals(PackProfile.Q3_M, SettingsMapper.fromPreferences(q3s).profile)
+  }
+
+  @Test
+  fun localServerPortValidatesRoundTripsAndDoesNotReloadEngine() = runTest {
+    assertEquals(
+      AppSettings.DEFAULT_LOCAL_SERVER_PORT,
+      SettingsMapper.fromPreferences(mutablePreferencesOf(SettingsKeys.LOCAL_SERVER_PORT to 80)).localServerPort,
+    )
+    assertEquals(
+      AppSettings.DEFAULT_LOCAL_SERVER_PORT,
+      SettingsMapper.fromPreferences(mutablePreferencesOf(SettingsKeys.LOCAL_SERVER_PORT to 70000)).localServerPort,
+    )
+    assertEquals(
+      1024,
+      SettingsMapper.fromPreferences(mutablePreferencesOf(SettingsKeys.LOCAL_SERVER_PORT to 1024)).localServerPort,
+    )
+    assertEquals(
+      65535,
+      SettingsMapper.fromPreferences(mutablePreferencesOf(SettingsKeys.LOCAL_SERVER_PORT to 65535)).localServerPort,
+    )
+
+    val base = AppSettings()
+    assertFalse(SettingsMapper.requiresEngineReload(base, base.copy(localServerPort = 9090)))
+    assertFalse(SettingsMapper.requiresSessionReset(base, base.copy(localServerPort = 9090)))
+
+    val storeFile = tempFolder.newFile("aegon_settings_port_test.preferences_pb")
+    val store = SettingsStore(
+      PreferenceDataStoreFactory.create(scope = backgroundScope, produceFile = { storeFile }),
+    )
+    store.setLocalServerPort(9090)
+    assertEquals(9090, store.settings.first().localServerPort)
+    store.setLocalServerPort(22)
+    assertEquals(AppSettings.DEFAULT_LOCAL_SERVER_PORT, store.settings.first().localServerPort)
   }
 }

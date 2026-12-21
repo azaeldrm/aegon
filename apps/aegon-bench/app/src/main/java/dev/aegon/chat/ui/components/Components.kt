@@ -45,6 +45,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -425,10 +426,12 @@ fun AegonSwitchRow(
   onCheckedChange: (Boolean) -> Unit,
   modifier: Modifier = Modifier,
   subtitle: String? = null,
+  enabled: Boolean = true,
 ) {
   Row(
     modifier = modifier
-      .toggleable(value = checked, role = Role.Switch, onValueChange = onCheckedChange)
+      .alpha(if (enabled) 1f else 0.45f)
+      .toggleable(value = checked, enabled = enabled, role = Role.Switch, onValueChange = onCheckedChange)
       .heightIn(min = 48.dp)
       .padding(vertical = 10.dp),
     verticalAlignment = Alignment.CenterVertically,
@@ -601,7 +604,7 @@ internal fun thinkingAlpha(phase: Float, cell: Int): Float {
   return 0.25f + 0.75f * k
 }
 
-/** Mark, title and a mono subtitle, with an optional trailing slot. */
+/** Mark (or custom [leading]), title and a mono subtitle, with an optional trailing slot. */
 @Composable
 fun AegonTopBar(
   title: String,
@@ -609,6 +612,7 @@ fun AegonTopBar(
   modifier: Modifier = Modifier,
   onTitleClick: (() -> Unit)? = null,
   titleClickLabel: String? = null,
+  leading: (@Composable () -> Unit)? = null,
   trailing: @Composable RowScope.() -> Unit = {},
 ) {
   val c = Aegon.colors
@@ -617,11 +621,14 @@ fun AegonTopBar(
       .fillMaxWidth()
       .bottomHairline(c.line)
       .heightIn(min = 58.dp)
-      .padding(horizontal = 18.dp),
+      .padding(
+        start = if (leading != null) 6.dp else 18.dp,
+        end = 18.dp,
+      ),
     verticalAlignment = Alignment.CenterVertically,
-    horizontalArrangement = Arrangement.spacedBy(10.dp),
+    horizontalArrangement = Arrangement.spacedBy(if (leading != null) 4.dp else 10.dp),
   ) {
-    AegonMark(22.dp)
+    if (leading != null) leading() else AegonMark(22.dp)
     Column(
       modifier = Modifier
         .weight(1f)

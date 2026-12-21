@@ -1,10 +1,14 @@
 package dev.aegon.chat.bench
 
 import android.util.Log
+import dev.aegon.chat.server.EngineGate
+import dev.aegon.chat.server.EngineOwner
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -59,7 +63,7 @@ data class BenchState(
  * Runs one benchmark at a time, one processor after another. It lives as long as the app, so a run goes on
  * while the user looks at another tab or turns the phone. Call it from the main thread.
  */
-class BenchController(
+class BenchController internal constructor(
   private val engine: BenchEngine,
   private val probe: DeviceProbe,
   private val store: BenchStore,
@@ -69,6 +73,10 @@ class BenchController(
   private val io: CoroutineDispatcher = Dispatchers.IO,
   private val clockNs: () -> Long = System::nanoTime,
   private val wallMs: () -> Long = System::currentTimeMillis,
+  private val gate: EngineGate = EngineGate(),
+  /** Stops Chat's own turn before waiting for [gate] so Bench never waits on Chat after user confirmation. */
+  private val stopChatBeforeBench: () -> Unit = {},
+  private val serverWaitTimeoutMs: Long = SERVER_WAIT_TIMEOUT_MS,
 ) {
   private enum class Stop { USER, BACKGROUND }
 
@@ -77,6 +85,9 @@ class BenchController(
 
   @Volatile private var stop: Stop? = null
   @Volatile private var skipCooling = false
+  private val gateWaitLock = Any()
+  private var gateWaitJob: Job? = null
+  private var holdingGate: Boolean = false
   private val loading: Job = scope.launch {
     val runs = withContext(io) { store.load() }
     _state.update { it.copy(runs = runs) }
@@ -112,12 +123,29 @@ class BenchController(
       var current = if (run.id > newest) run else run.copy(id = newest + 1)
       var problem: String? = null
       try {
-        if (!makeRoom()) problem = BenchText.NO_ROOM else current = runAll(current, model, order)
+        stopChatBeforeBench()
+        if (stop == null) {
+          val acquired = acquireGateOrStop {
+            if (stop != null) {
+              current
+            } else if (!makeRoom()) {
+              problem = BenchText.NO_ROOM
+              current
+            } else {
+              runAll(current, model, order)
+            }
+          }
+          if (acquired != null) {
+            current = acquired
+          } else if (stop == null) {
+            problem = BenchText.SERVER_BUSY
+          }
+        }
       } catch (t: Throwable) {
         Log.e(TAG, "Benchmark ended unexpectedly", t)
         current = _state.value.live?.run ?: current
         problem = "The benchmark ended unexpectedly."
-        if (t is kotlinx.coroutines.CancellationException) throw t
+        if (t is CancellationException) throw t
       } finally {
         finish(current, problem)
       }
@@ -141,6 +169,51 @@ class BenchController(
     if (!isRunning) return
     if (stop == null) stop = reason
     updateLive { it.copy(stopping = true) }
+    val waitToCancel = synchronized(gateWaitLock) {
+      if (!holdingGate) gateWaitJob else null
+    }
+    waitToCancel?.cancel()
+  }
+
+  private suspend fun <T> acquireGateOrStop(block: suspend () -> T): T? {
+    var enteredBlock = false
+    return try {
+      coroutineScope {
+        val deferred = async {
+          gate.withEngineOrNull(EngineOwner.BENCH, serverWaitTimeoutMs) {
+            synchronized(gateWaitLock) {
+              holdingGate = true
+              gateWaitJob = null
+            }
+            enteredBlock = true
+            try {
+              block()
+            } finally {
+              synchronized(gateWaitLock) {
+                holdingGate = false
+              }
+            }
+          }
+        }
+        synchronized(gateWaitLock) {
+          if (stop != null && !holdingGate) {
+            deferred.cancel()
+          } else if (!holdingGate) {
+            gateWaitJob = deferred
+          }
+        }
+        try {
+          deferred.await()
+        } finally {
+          synchronized(gateWaitLock) {
+            if (gateWaitJob === deferred) gateWaitJob = null
+            holdingGate = false
+          }
+        }
+      }
+    } catch (ce: CancellationException) {
+      if (stop != null && !enteredBlock) null else throw ce
+    }
   }
 
   private suspend fun runAll(start: BenchRun, model: BenchModel, order: List<BenchProcessor>): BenchRun {
@@ -247,10 +320,11 @@ class BenchController(
   private fun updateLive(change: (LiveBench) -> LiveBench) =
     _state.update { state -> state.copy(live = state.live?.let(change)) }
 
-  private companion object {
-    const val TAG = "AegonBench"
-    const val SAMPLE_MS = 100L
-    const val TEMPERATURE_EVERY = 10
-    const val COOLING_POLL_MS = 250L
+  companion object {
+    internal const val SERVER_WAIT_TIMEOUT_MS = 30_000L
+    private const val TAG = "AegonBench"
+    private const val SAMPLE_MS = 100L
+    private const val TEMPERATURE_EVERY = 10
+    private const val COOLING_POLL_MS = 250L
   }
 }

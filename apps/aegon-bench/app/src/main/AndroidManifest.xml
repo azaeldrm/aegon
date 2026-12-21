@@ -4,6 +4,7 @@
   <uses-permission android:name="android.permission.INTERNET" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
   <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -37,6 +38,15 @@
         android:name=".service.ModelTransferService"
         android:exported="false"
         android:foregroundServiceType="dataSync" />
+
+    <service
+        android:name=".service.LocalServerService"
+        android:exported="false"
+        android:foregroundServiceType="specialUse">
+      <property
+          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+          android:value="Runs a user-initiated local-only loopback HTTP server (127.0.0.1) so apps on the same device can query the loaded on-device LLM while Aegon Bench is in the background." />
+    </service>
 
     <provider
         android:name="androidx.core.content.FileProvider"

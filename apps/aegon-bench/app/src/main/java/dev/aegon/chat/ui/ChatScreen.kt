@@ -161,10 +161,14 @@ fun ChatScreen(
   onDismissAttachmentError: () -> Unit = {},
   /** Asked before a message leaves the input, so it is not lost while something else uses the model. */
   canSendNow: () -> Boolean = { true },
+  /** True while this chat turn is queued behind an active local API server request. */
+  waitingForLocalServer: Boolean = false,
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
   var showAttachSheet by rememberSaveable { mutableStateOf(false) }
-  val isBusy = engineStatus is ChatEngineStatus.Loading || engineStatus is ChatEngineStatus.Generating
+  val isBusy = waitingForLocalServer ||
+    engineStatus is ChatEngineStatus.Loading ||
+    engineStatus is ChatEngineStatus.Generating
   val hasUnsupportedImages = attachedImages.isNotEmpty() && activeModel != null && !canAttachImages
   val listState = rememberLazyListState()
   val scope = rememberCoroutineScope()
@@ -365,6 +369,7 @@ fun ChatScreen(
       engineStatus = engineStatus,
       activeModel = activeModel,
       settings = settings,
+      waitingForLocalServer = waitingForLocalServer,
       onOpenModels = onOpenModels,
       onOpenBackends = onOpenBackends,
     )
@@ -401,6 +406,7 @@ fun ChatScreen(
               ChatRole.ASSISTANT -> AssistantMessageRow(
                 message = msg,
                 isLoadingModel = msg.isStreaming && engineStatus is ChatEngineStatus.Loading,
+                isWaitingForServer = msg.isStreaming && waitingForLocalServer,
                 onRegenerate = onRegenerate.takeIf { msg.id == lastMsg?.id && !isBusy && activeModel != null },
               )
               ChatRole.SYSTEM -> Unit
@@ -445,7 +451,12 @@ fun ChatScreen(
           onDismiss = onDismissAttachmentError,
         )
       }
-      TelemetryLine(messages = messages, engineStatus = engineStatus, contextSize = settings.contextSize)
+      TelemetryLine(
+        messages = messages,
+        engineStatus = engineStatus,
+        contextSize = settings.contextSize,
+        waitingForLocalServer = waitingForLocalServer,
+      )
       ChatComposerBar(
         value = draft,
         onValueChange = { draft = it },
@@ -496,6 +507,7 @@ private fun ChatTopBar(
   engineStatus: ChatEngineStatus,
   activeModel: InstalledModel?,
   settings: AppSettings,
+  waitingForLocalServer: Boolean,
   onOpenModels: () -> Unit,
   onOpenBackends: () -> Unit,
 ) {
@@ -510,7 +522,14 @@ private fun ChatTopBar(
     onTitleClick = onOpenModels,
     titleClickLabel = "Open models",
   ) {
-    when (engineStatus) {
+    if (waitingForLocalServer) {
+      BackendPill(
+        backend = (engineStatus as? ChatEngineStatus.Ready)?.backend?.name ?: settings.backend.name,
+        note = "waiting",
+        active = true,
+        onClick = onOpenBackends,
+      )
+    } else when (engineStatus) {
       ChatEngineStatus.Idle -> BackendPill(
         backend = if (activeModel == null) "IDLE" else settings.backend.name,
         onClick = onOpenBackends,
@@ -550,11 +569,13 @@ private fun TelemetryLine(
   messages: List<ChatUiMessage>,
   engineStatus: ChatEngineStatus,
   contextSize: Int,
+  waitingForLocalServer: Boolean = false,
 ) {
   val stats = messages.lastOrNull { it.stats != null }?.stats
-  val left = when (engineStatus) {
-    is ChatEngineStatus.Loading -> "loading model…"
-    is ChatEngineStatus.Generating -> "prefill — · ${engineStatus.outputTokens} tok"
+  val left = when {
+    waitingForLocalServer -> "Waiting for the local server"
+    engineStatus is ChatEngineStatus.Loading -> "loading model…"
+    engineStatus is ChatEngineStatus.Generating -> "prefill — · ${engineStatus.outputTokens} tok"
     else -> buildString {
       append("prefill ")
       val rate = stats?.prefillTokensPerSec
@@ -814,6 +835,7 @@ private fun AttachSheetRow(
 private fun AssistantMessageRow(
   message: ChatUiMessage,
   isLoadingModel: Boolean,
+  isWaitingForServer: Boolean = false,
   onRegenerate: (() -> Unit)?,
 ) {
   val colors = Aegon.colors
@@ -830,16 +852,21 @@ private fun AssistantMessageRow(
       verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
       if (message.content.isEmpty() && message.isStreaming) {
+        val statusLabel = when {
+          isWaitingForServer -> "Waiting for the local server"
+          isLoadingModel -> "loading model…"
+          else -> null
+        }
         Row(
           horizontalArrangement = Arrangement.spacedBy(8.dp),
           verticalAlignment = Alignment.CenterVertically,
           modifier = Modifier.semantics(mergeDescendants = true) {
-            if (!isLoadingModel) contentDescription = "Thinking"
+            if (statusLabel == null) contentDescription = "Thinking"
           },
         ) {
           ThinkingCells()
-          if (isLoadingModel) {
-            Text("loading model…", style = AegonType.monoMeta, color = colors.textMuted)
+          if (statusLabel != null) {
+            Text(statusLabel, style = AegonType.monoMeta, color = colors.textMuted)
           }
         }
       } else if (message.content.isNotEmpty()) {

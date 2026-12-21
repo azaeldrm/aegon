@@ -15,6 +15,8 @@ object BenchText {
     "The benchmark stopped because Aegon left the screen. Numbers from the background could not be compared."
   const val STOPPED_EMPTY = "Stopped before a processor was finished, so there is nothing to keep."
   const val NO_ROOM = "The benchmark could not start because the model being prepared did not pause. Try again."
+  const val SERVER_BUSY =
+    "The benchmark could not start because the local server is still answering a request. Try again when it finishes."
   const val MEMORY_NOTE =
     "Memory is what the app itself used. Memory that only the GPU or the NPU can see is not included."
   const val HYBRID_LOAD_NOTE =
