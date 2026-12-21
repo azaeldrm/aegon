@@ -1497,6 +1497,7 @@ fn zero_hvx_tail_addr(dst_addr: usize, payload_bytes: usize, slot_stride: usize)
 fn run_direct_miss_jobs(
     pool: &PrefetchPool,
     jobs: &[MissJob<'_>],
+    stripe: ExpertStripeSpec,
     slot_stride: usize,
 ) -> Result<(), String> {
     let mut reqs = Vec::with_capacity(jobs.len());
@@ -1523,6 +1524,10 @@ fn run_direct_miss_jobs(
             .map_err(|e| format!("Hexagon direct demand miss read failed: {e}"))?;
         for job in jobs {
             if let MissSrc::AegonDirect { payload_len, .. } = &job.src {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, slot_stride)
+                };
+                stripe_expert_slot_in_place(dst, stripe);
                 zero_hvx_tail_addr(job.dst_addr, *payload_len, slot_stride);
             }
         }
@@ -1533,6 +1538,7 @@ fn run_direct_miss_jobs(
 fn run_direct_miss_jobs_opt(
     pool: &PrefetchPool,
     jobs: &[Option<MissJob<'_>>],
+    stripe: ExpertStripeSpec,
     slot_stride: usize,
 ) -> Result<(), String> {
     let mut reqs = Vec::with_capacity(jobs.len());
@@ -1559,6 +1565,10 @@ fn run_direct_miss_jobs_opt(
             .map_err(|e| format!("Hexagon direct batch miss read failed: {e}"))?;
         for job in jobs.iter().flatten() {
             if let MissSrc::AegonDirect { payload_len, .. } = &job.src {
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(job.dst_addr as *mut u8, slot_stride)
+                };
+                stripe_expert_slot_in_place(dst, stripe);
                 zero_hvx_tail_addr(job.dst_addr, *payload_len, slot_stride);
             }
         }
@@ -1762,7 +1772,8 @@ fn run_miss_chunk(slice: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
 }
 
 pub(crate) fn run_miss_jobs(jobs: &[MissJob<'_>], en: &ExpertNames, slot_stride: usize) {
-    let _ = run_miss_jobs_dio(jobs, en, slot_stride, None);
+    run_miss_jobs_dio(jobs, en, slot_stride, None)
+        .expect("run_miss_jobs called with AegonDirect job without a DirectIO PrefetchPool");
 }
 
 fn run_miss_jobs_dio(
@@ -1775,13 +1786,22 @@ fn run_miss_jobs_dio(
     if n_misses == 0 {
         return Ok(());
     }
-    if let Some(pool) = dio_pool
-        && jobs.iter().all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
-    {
-        return run_direct_miss_jobs(pool, jobs, slot_stride);
+    let direct_cnt = jobs
+        .iter()
+        .filter(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+        .count();
+    let non_direct_cnt = n_misses - direct_cnt;
+    if direct_cnt > 0 {
+        let Some(pool) = dio_pool else {
+            return Err("AegonDirect miss job requires an active DirectIO PrefetchPool".into());
+        };
+        run_direct_miss_jobs(pool, jobs, en.stripe_spec(), slot_stride)?;
+        if non_direct_cnt == 0 {
+            return Ok(());
+        }
     }
-    if n_misses >= 2 {
-        let n_thr = n_misses.min(4);
+    if non_direct_cnt >= 2 {
+        let n_thr = non_direct_cnt.min(4);
         let chunk = (n_misses + n_thr - 1) / n_thr;
         std::thread::scope(|s| {
             let mut chunks = jobs.chunks(chunk);
@@ -1803,7 +1823,8 @@ pub(crate) fn run_miss_jobs_in_scope<'scope, 'a>(
     en: &'a ExpertNames,
     slot_stride: usize,
 ) {
-    let _ = run_miss_jobs_in_scope_dio(s, jobs, en, slot_stride, None);
+    run_miss_jobs_in_scope_dio(s, jobs, en, slot_stride, None)
+        .expect("run_miss_jobs_in_scope called with AegonDirect job without a DirectIO PrefetchPool");
 }
 
 fn run_miss_jobs_in_scope_dio<'scope, 'a>(
@@ -1817,13 +1838,22 @@ fn run_miss_jobs_in_scope_dio<'scope, 'a>(
     if n_misses == 0 {
         return Ok(());
     }
-    if let Some(pool) = dio_pool
-        && jobs.iter().all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
-    {
-        return run_direct_miss_jobs(pool, jobs, slot_stride);
+    let direct_cnt = jobs
+        .iter()
+        .filter(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+        .count();
+    let non_direct_cnt = n_misses - direct_cnt;
+    if direct_cnt > 0 {
+        let Some(pool) = dio_pool else {
+            return Err("AegonDirect miss job requires an active DirectIO PrefetchPool".into());
+        };
+        run_direct_miss_jobs(pool, jobs, en.stripe_spec(), slot_stride)?;
+        if non_direct_cnt == 0 {
+            return Ok(());
+        }
     }
-    if n_misses >= 2 {
-        let n_thr = n_misses.min(4);
+    if non_direct_cnt >= 2 {
+        let n_thr = non_direct_cnt.min(4);
         let chunk = (n_misses + n_thr - 1) / n_thr;
         let mut chunks = jobs.chunks(chunk);
         let first = chunks.next().unwrap();
@@ -1895,7 +1925,8 @@ fn run_miss_chunk_opt(slice: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stri
 }
 
 pub(crate) fn run_miss_jobs_opt(jobs: &[Option<MissJob<'_>>], en: &ExpertNames, slot_stride: usize) {
-    let _ = run_miss_jobs_opt_dio(jobs, en, slot_stride, None);
+    run_miss_jobs_opt_dio(jobs, en, slot_stride, None)
+        .expect("run_miss_jobs_opt called with AegonDirect job without a DirectIO PrefetchPool");
 }
 
 fn run_miss_jobs_opt_dio(
@@ -1908,16 +1939,23 @@ fn run_miss_jobs_opt_dio(
     if active == 0 {
         return Ok(());
     }
-    if let Some(pool) = dio_pool
-        && jobs
-            .iter()
-            .flatten()
-            .all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
-    {
-        return run_direct_miss_jobs_opt(pool, jobs, slot_stride);
+    let direct_cnt = jobs
+        .iter()
+        .flatten()
+        .filter(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+        .count();
+    let non_direct_cnt = active - direct_cnt;
+    if direct_cnt > 0 {
+        let Some(pool) = dio_pool else {
+            return Err("AegonDirect batch miss job requires an active DirectIO PrefetchPool".into());
+        };
+        run_direct_miss_jobs_opt(pool, jobs, en.stripe_spec(), slot_stride)?;
+        if non_direct_cnt == 0 {
+            return Ok(());
+        }
     }
-    if active >= 2 {
-        let n_thr = active.min(4);
+    if non_direct_cnt >= 2 {
+        let n_thr = non_direct_cnt.min(4);
         let chunk = (jobs.len() + n_thr - 1) / n_thr;
         std::thread::scope(|s| {
             let mut chunks = jobs.chunks(chunk);
@@ -1939,7 +1977,8 @@ pub(crate) fn run_miss_jobs_opt_in_scope<'scope, 'a>(
     en: &'a ExpertNames,
     slot_stride: usize,
 ) {
-    let _ = run_miss_jobs_opt_in_scope_dio(s, jobs, en, slot_stride, None);
+    run_miss_jobs_opt_in_scope_dio(s, jobs, en, slot_stride, None)
+        .expect("run_miss_jobs_opt_in_scope called with AegonDirect job without a DirectIO PrefetchPool");
 }
 
 fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
@@ -1953,16 +1992,23 @@ fn run_miss_jobs_opt_in_scope_dio<'scope, 'a>(
     if active == 0 {
         return Ok(());
     }
-    if let Some(pool) = dio_pool
-        && jobs
-            .iter()
-            .flatten()
-            .all(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
-    {
-        return run_direct_miss_jobs_opt(pool, jobs, slot_stride);
+    let direct_cnt = jobs
+        .iter()
+        .flatten()
+        .filter(|j| matches!(j.src, MissSrc::AegonDirect { .. }))
+        .count();
+    let non_direct_cnt = active - direct_cnt;
+    if direct_cnt > 0 {
+        let Some(pool) = dio_pool else {
+            return Err("AegonDirect batch miss job requires an active DirectIO PrefetchPool".into());
+        };
+        run_direct_miss_jobs_opt(pool, jobs, en.stripe_spec(), slot_stride)?;
+        if non_direct_cnt == 0 {
+            return Ok(());
+        }
     }
-    if active >= 2 {
-        let n_thr = active.min(4);
+    if non_direct_cnt >= 2 {
+        let n_thr = non_direct_cnt.min(4);
         let chunk = (jobs.len() + n_thr - 1) / n_thr;
         let mut chunks = jobs.chunks(chunk);
         let first = chunks.next().unwrap();
@@ -2793,7 +2839,7 @@ impl HexagonCacheEngine {
         mut build_layer_src: F,
     ) -> usize
     where
-        F: FnMut(usize, u32) -> Option<(PrefetchSrc, usize)>,
+        F: FnMut(usize, u32) -> Option<(PrefetchSrc, usize, ExpertStripeSpec)>,
     {
         if per_layer_preds.is_empty() {
             return 0;
@@ -2861,7 +2907,7 @@ impl HexagonCacheEngine {
 
         let mut submitted = 0usize;
         for cand in candidates {
-            let Some((src, payload_bytes)) = build_layer_src(cand.layer, cand.expert) else {
+            let Some((src, payload_bytes, stripe)) = build_layer_src(cand.layer, cand.expert) else {
                 continue;
             };
             let mut src_opt = Some((src, payload_bytes));
@@ -2869,7 +2915,7 @@ impl HexagonCacheEngine {
                 storage,
                 cand.layer,
                 cand.expert,
-                ExpertStripeSpec::default(),
+                stripe,
                 |_| src_opt.take(),
             ) {
                 submitted += 1;
@@ -4407,7 +4453,9 @@ impl MoeExpertStore for HexagonExpertCache {
         self.engine
             .submit_warmup_prefetches(&self.storage, per_layer_preds, |layer, eid| {
                 let en = expert_names.get(layer)?;
-                build_prefetch_src(weights, layer, en, eid, df.as_ref())
+                let (src, payload_bytes) =
+                    build_prefetch_src(weights, layer, en, eid, df.as_ref())?;
+                Some((src, payload_bytes, en.stripe_spec()))
             })
     }
 
@@ -10360,6 +10408,7 @@ mod tests {
                     padded_len,
                 },
                 payload_bytes,
+                ExpertStripeSpec::default(),
             ))
         });
         assert_eq!(warm_sub, 4);
@@ -10795,4 +10844,205 @@ mod tests {
         assert!(!dsp_step_desc_ok(&with_bad_next));
     }
 
+    #[test]
+    fn mixed_aegon_direct_and_aegon_miss_jobs_load_and_stripe_all_slots_and_warmup_stripes() {
+        use aegon_core::moe_prefetch::DirectIoMode;
+        use aegon_core::quant::{q3_g32_total_bytes, q4_g32_total_bytes};
+        use std::alloc::{Layout, alloc, dealloc};
+        use std::io::Write;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp_hvx_dio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp_path = dir.join(format!("hvx_mixed_dio_stripe_{}.bin", std::process::id()));
+
+        // Striped Q3-in / Q4-down expert (hs=512, inter=512) so striping visibly rearranges bytes.
+        let hs = 512usize;
+        let inter = 512usize;
+        let gate_bytes = q3_g32_total_bytes(inter, hs);
+        let up_bytes = q3_g32_total_bytes(inter, hs);
+        let down_bytes = q4_g32_total_bytes(hs, inter);
+        let payload_bytes = gate_bytes + up_bytes + down_bytes;
+        let padded_len = align_up(payload_bytes as u64, 4096) as usize;
+        let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
+        let n_experts = 4usize;
+
+        let mut file_bytes = vec![0u8; n_experts * padded_len];
+        for e in 0..n_experts {
+            for i in 0..payload_bytes {
+                file_bytes[e * padded_len + i] =
+                    (((e + 3).wrapping_mul(67) ^ i.wrapping_mul(29) ^ (i >> 5)) & 0xFF) as u8;
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.flush().unwrap();
+        }
+
+        let en = ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: false,
+            is_aegon_3d: false,
+            aegon_homo_dtype: None,
+            aegon_mixed_dtypes: None,
+            exp_fmt: EXP_FMT_Q3_STRIPE,
+            down_fmt: EXP_FMT_Q4_STRIPE,
+            hs,
+            inter,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes,
+            up_bytes,
+            down_bytes,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+        let stripe_spec = en.stripe_spec();
+        assert_eq!(stripe_spec.exp_fmt, EXP_FMT_Q3_STRIPE);
+        assert_eq!(stripe_spec.down_fmt, EXP_FMT_Q4_STRIPE);
+
+        let expected_slot = |eid: usize| -> Vec<u8> {
+            let mut buf = vec![0u8; payload_bytes];
+            buf.copy_from_slice(&file_bytes[eid * padded_len..eid * padded_len + payload_bytes]);
+            stripe_expert_slot_in_place(&mut buf, stripe_spec);
+            buf
+        };
+        let exp0 = expected_slot(0);
+        let exp1 = expected_slot(1);
+        let exp2 = expected_slot(2);
+        // Sanity check that striping actually transforms the payload.
+        assert_ne!(&exp0[..], &file_bytes[..payload_bytes]);
+
+        let slab_layout = Layout::from_size_align(n_experts * slot_stride, 4096).unwrap();
+        let slab_ptr = unsafe { alloc(slab_layout) };
+        assert!(!slab_ptr.is_null());
+        let storage: Vec<ExpertSlotStorage> = (0..n_experts)
+            .map(|i| {
+                let off = i * slot_stride;
+                ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    ptr: unsafe { slab_ptr.add(off) },
+                    dsp_va: 0x3800_0000 + off as u32,
+                }
+            })
+            .collect();
+
+        let df = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let mut eng = HexagonCacheEngine::new_with_direct(
+            1,
+            n_experts,
+            2,
+            n_experts,
+            slot_stride,
+            2,
+            Some(df.clone()),
+        );
+        let blob1 = &file_bytes[padded_len..padded_len + payload_bytes];
+
+        let make_mixed = || {
+            vec![
+                MissJob {
+                    dst_addr: storage[0].ptr as usize,
+                    src: MissSrc::AegonDirect {
+                        file: df.clone(),
+                        offset: 0,
+                        payload_len: payload_bytes,
+                        padded_len,
+                    },
+                },
+                MissJob {
+                    dst_addr: storage[1].ptr as usize,
+                    src: MissSrc::Aegon(blob1),
+                },
+                MissJob {
+                    dst_addr: storage[2].ptr as usize,
+                    src: MissSrc::AegonDirect {
+                        file: df.clone(),
+                        offset: (2 * padded_len) as u64,
+                        payload_len: payload_bytes,
+                        padded_len,
+                    },
+                },
+            ]
+        };
+
+        let verify_slots = |label: &str| {
+            for (slot, expected) in [(0usize, &exp0), (1, &exp1), (2, &exp2)] {
+                let got = unsafe { std::slice::from_raw_parts(storage[slot].ptr, slot_stride) };
+                assert_eq!(&got[..payload_bytes], &expected[..], "{label}: slot {slot} payload mismatch");
+                let tail_end = (payload_bytes + 128).min(slot_stride);
+                assert!(
+                    got[payload_bytes..tail_end].iter().all(|&b| b == 0),
+                    "{label}: slot {slot} tail not zeroed"
+                );
+            }
+        };
+
+        // 1. run_miss_jobs_dio with mixed AegonDirect + Aegon
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xEE, n_experts * slot_stride) };
+        let jobs = make_mixed();
+        run_miss_jobs_dio(&jobs, &en, slot_stride, eng.direct_pool()).unwrap();
+        verify_slots("run_miss_jobs_dio");
+
+        // 2. run_miss_jobs_in_scope_dio with mixed AegonDirect + Aegon
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xDD, n_experts * slot_stride) };
+        let jobs = make_mixed();
+        std::thread::scope(|s| {
+            run_miss_jobs_in_scope_dio(s, &jobs, &en, slot_stride, eng.direct_pool()).unwrap();
+        });
+        verify_slots("run_miss_jobs_in_scope_dio");
+
+        // 3. run_miss_jobs_opt_dio with mixed AegonDirect + Aegon + None
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xCC, n_experts * slot_stride) };
+        let mut jobs = make_mixed();
+        let opt_jobs = vec![Some(jobs.remove(0)), None, Some(jobs.remove(0)), Some(jobs.remove(0))];
+        run_miss_jobs_opt_dio(&opt_jobs, &en, slot_stride, eng.direct_pool()).unwrap();
+        verify_slots("run_miss_jobs_opt_dio");
+
+        // 4. run_miss_jobs_opt_in_scope_dio with mixed AegonDirect + Aegon + None
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xBB, n_experts * slot_stride) };
+        let mut jobs = make_mixed();
+        let opt_jobs = vec![Some(jobs.remove(0)), None, Some(jobs.remove(0)), Some(jobs.remove(0))];
+        std::thread::scope(|s| {
+            run_miss_jobs_opt_in_scope_dio(s, &opt_jobs, &en, slot_stride, eng.direct_pool())
+                .unwrap();
+        });
+        verify_slots("run_miss_jobs_opt_in_scope_dio");
+
+        // 5. Missing DirectIO pool with AegonDirect must error rather than silently skip.
+        let jobs = make_mixed();
+        assert!(run_miss_jobs_dio(&jobs, &en, slot_stride, None).is_err());
+
+        // 6. submit_warmup_prefetches must apply the per-layer ExpertStripeSpec.
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xAA, n_experts * slot_stride) };
+        let warmup_preds = vec![vec![(0u32, 0.90f32)]];
+        let warm_sub = eng.submit_warmup_prefetches(&storage, &warmup_preds, |_l, eid| {
+            Some((
+                PrefetchSrc::DirectRead {
+                    file: df.clone(),
+                    offset: (eid as usize * padded_len) as u64,
+                    payload_len: payload_bytes,
+                    padded_len,
+                },
+                payload_bytes,
+                en.stripe_spec(),
+            ))
+        });
+        assert_eq!(warm_sub, 1);
+        let warm_slot = eng.inflight_slots[0].0;
+        assert_eq!(eng.prefetch_pool.wait_slot(warm_slot), PrefetchOutcome::Ready);
+        eng.reap_completed_prefetches(&storage);
+        let got_warm = unsafe { std::slice::from_raw_parts(storage[warm_slot].ptr, slot_stride) };
+        assert_eq!(&got_warm[..payload_bytes], &exp0[..], "warmup slot must be striped");
+
+        eng.drain_prefetches();
+        drop(eng);
+        unsafe { dealloc(slab_ptr, slab_layout) };
+        let _ = std::fs::remove_file(&tmp_path);
+    }
 }
