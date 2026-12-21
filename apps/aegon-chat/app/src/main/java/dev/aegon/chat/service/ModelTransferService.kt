@@ -24,12 +24,15 @@ import dev.aegon.chat.models.DownloadProgress
 import dev.aegon.chat.models.DownloadSpec
 import dev.aegon.chat.models.DrafterFormat
 import dev.aegon.chat.models.DrafterSpec
+import dev.aegon.chat.models.ModelFormat
+import dev.aegon.chat.models.ModelUrlValidator
 import dev.aegon.chat.models.PipelineControl
 import dev.aegon.chat.models.PipelineProgress
 import dev.aegon.chat.models.PipelineResult
 import dev.aegon.chat.models.PipelineStage
 import dev.aegon.chat.models.TransferView
 import dev.aegon.chat.models.VisionFileSpec
+import dev.aegon.chat.settings.HfAuth
 import dev.aegon.chat.ui.AppTab
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -171,11 +174,16 @@ class ModelTransferService : Service() {
           vision = visionSpec,
           drafter = drafterSpec,
         )
+        val effectiveProfile = if (ModelUrlValidator.formatForFileName(fileName) == ModelFormat.GGUF) {
+          packChoice.profile
+        } else {
+          null
+        }
         val initialProgress = PipelineProgress(
           stage = PipelineStage.DOWNLOADING,
           sourceFileName = fileName,
           spec = spec,
-          packProfile = packChoice.profile,
+          packProfile = effectiveProfile,
           downloadProgress = DownloadProgress(
             phase = DownloadPhase.DOWNLOADING,
             bytesDone = 0L,
@@ -211,9 +219,10 @@ class ModelTransferService : Service() {
               },
             )
           } catch (t: Throwable) {
+            val safeMsg = HfAuth.redact(t.message ?: t.javaClass.simpleName)
             result = PipelineResult.Failed(
               stage = currentProgress?.stage ?: PipelineStage.DOWNLOADING,
-              message = "Transfer failed: ${t.message ?: t.javaClass.simpleName}",
+              message = "Transfer failed: $safeMsg",
               canResumeDownload = false,
               failedSpec = spec,
               packChoice = packChoice,

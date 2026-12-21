@@ -845,7 +845,17 @@ class DownloadPackPipelineTest {
       expectedBytes = 4_000L,
       expectedSha256 = "a".repeat(64),
     )
-    val testPreset = ModelCatalog.QWEN_35_2B.copy(sizeBytes = 10_000L, vision = visionSpec)
+    val testPreset = ModelPreset(
+      id = "qwen35-2b-gguf-test",
+      displayName = "Qwen3.5-2B",
+      family = dev.aegon.chat.chat.ChatTemplateFamily.QWEN35,
+      quant = "Q4_K_M",
+      fileName = "Qwen3.5-2B-Q4_K_M.gguf",
+      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+      sizeBytes = 10_000L,
+      format = ModelFormat.GGUF,
+      vision = visionSpec,
+    )
     val mainGguf = writeDummyFile(File(modelsDir, testPreset.fileName), 10_000)
     val visionGguf = writeDummyFile(File(modelsDir, visionSpec.fileName), 4_000)
 
@@ -1019,9 +1029,16 @@ class DownloadPackPipelineTest {
     val modelsDir = tempFolder.newFolder("drafter_retry_dash2")
     val drafter = fakeDrafterSpec(id = "qwen-retry-drafter", configBytes = 1_000L, weightsBytes = 9_000L)
     val mainBytes = ByteArray(50_000) { 3 }
-    val testPreset = ModelCatalog.QWEN_35_2B.copy(
+    val testPreset = ModelPreset(
+      id = "qwen35-2b-gguf-retry",
+      displayName = "Qwen3.5-2B",
+      family = dev.aegon.chat.chat.ChatTemplateFamily.QWEN35,
+      quant = "Q4_K_M",
+      fileName = "Qwen3.5-2B-Q4_K_M.gguf",
+      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
       sizeBytes = mainBytes.size.toLong(),
       sha256 = sha256Hex(mainBytes),
+      format = ModelFormat.GGUF,
       vision = null,
       drafter = drafter,
     )
@@ -1124,20 +1141,29 @@ class DownloadPackPipelineTest {
       drafterCalled = true
       DrafterDownloadResult.Success(populateCompleteStaging(modelsDir, dSpec), dSpec.expectedBytes)
     }
-    val presetA = ModelCatalog.QWEN_35_2B.copy(
+    val presetA = ModelPreset(
+      id = "model-a",
+      displayName = "Qwen3.5-2B",
+      family = dev.aegon.chat.chat.ChatTemplateFamily.QWEN35,
+      quant = "Q4_K_M",
       fileName = "model-a-Q4_K_M.gguf",
       url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/model-a-Q4_K_M.gguf",
       sizeBytes = mainBytes.size.toLong(),
       sha256 = sha256Hex(mainBytes),
+      format = ModelFormat.GGUF,
       vision = null,
       drafter = sharedDrafter,
     )
-    val presetB = ModelCatalog.QWEN_35_2B.copy(
+    val presetB = ModelPreset(
       id = "model-b",
+      displayName = "Qwen3.5-2B",
+      family = dev.aegon.chat.chat.ChatTemplateFamily.QWEN35,
+      quant = "Q4_K_M",
       fileName = "model-b-Q4_K_M.gguf",
       url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/model-b-Q4_K_M.gguf",
       sizeBytes = mainBytes.size.toLong(),
       sha256 = sha256Hex(mainBytes),
+      format = ModelFormat.GGUF,
       vision = null,
       drafter = sharedDrafter,
     )
@@ -1244,5 +1270,212 @@ class DownloadPackPipelineTest {
     )
     assertTrue(res is PipelineResult.Installed)
     assertFalse("Orphaned drafter must be removed when packing without drafter", orphanDrafter.exists())
+  }
+
+  @Test
+  fun directAegonDownloadSkipsPackerPromotesDrafterAndInstallsAtomically() = runTest {
+    val modelsDir = tempFolder.newFolder("direct_aegon_ok")
+    val aegonBytes = ByteArray(120_000) { (it * 17 + 3).toByte() }
+    val drafter = fakeDrafterSpec(
+      id = "qwen35-2b-mtp",
+      configBytes = 2_000L,
+      weightsBytes = 28_000L,
+      format = DrafterFormat.QWEN_MTP,
+    )
+    val spec = DownloadSpec(
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
+      fileName = "Qwen3.5-2B-q3_m.aegon",
+      expectedBytes = aegonBytes.size.toLong(),
+      expectedSha256 = sha256Hex(aegonBytes),
+      drafter = drafter,
+    )
+
+    var packerCalled = false
+    var drafterCalled = false
+    val stages = mutableListOf<PipelineStage>()
+
+    val downloader = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = inMemoryHttpClient(mapOf(spec.url to aegonBytes)),
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      progressIntervalNanos = 0L,
+    )
+    val fakeDrafterRunner = DrafterDownloadRunner { dSpec, _, onProgress ->
+      drafterCalled = true
+      val stage = populateCompleteStaging(modelsDir, dSpec)
+      onProgress(DownloadProgress(DownloadPhase.DOWNLOADING, dSpec.expectedBytes, dSpec.expectedBytes, 1_000_000L))
+      DrafterDownloadResult.Success(stage, dSpec.expectedBytes)
+    }
+    val fakePacker = object : ModelPacker {
+      override suspend fun pack(
+        inputFile: File,
+        outputFile: File,
+        profile: PackProfile,
+        control: PackControl,
+        visionFile: File?,
+        onProgress: (PackProgress) -> Unit,
+      ): PackResult {
+        packerCalled = true
+        return PackResult.Failed("Packer MUST NOT be called for direct .aegon downloads")
+      }
+    }
+
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = downloader,
+      packer = fakePacker,
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      drafterRunner = fakeDrafterRunner,
+    )
+
+    val result = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q3_M) { stages += it.stage }
+
+    assertFalse("Packer must never be invoked for direct .aegon download", packerCalled)
+    assertTrue("Companion drafter must be downloaded for direct .aegon preset", drafterCalled)
+    assertTrue("Expected Installed, got $result", result is PipelineResult.Installed)
+    val installed = result as PipelineResult.Installed
+    assertEquals(ModelFormat.AEGON, installed.format)
+    assertFalse(installed.packedFromGguf)
+    assertFalse(installed.deletedSourceGguf)
+    assertEquals("Qwen3.5-2B-q3_m.aegon", installed.modelFile.name)
+    assertEquals(aegonBytes.size.toLong(), installed.modelFile.length())
+    assertFalse(PipelineStage.PACKING in stages)
+
+    val promotedDrafter = DrafterStorage.resolveCompleteDrafterDir(installed.modelFile)
+    assertNotNull("Drafter must be promoted to .drafters/Qwen3.5-2B-q3_m/", promotedDrafter)
+    assertEquals("Qwen3.5-2B-q3_m", promotedDrafter!!.name)
+    assertFalse("Staging dir should be moved away", DrafterStorage.stagingDir(modelsDir, drafter.id).exists())
+  }
+
+  @Test
+  fun directAegonShaMismatchFailsDeletesPartialAndCleansUpStaging() = runTest {
+    val modelsDir = tempFolder.newFolder("direct_aegon_bad_sha")
+    val aegonBytes = ByteArray(80_000) { (it * 5).toByte() }
+    val drafter = fakeDrafterSpec(id = "bad-sha-drafter", configBytes = 1_000L, weightsBytes = 9_000L)
+    val spec = DownloadSpec(
+      url = "https://huggingface.co/AegonInfer/LFM3-1.7B-aegon/resolve/main/LFM3-1.7B-q4.aegon",
+      fileName = "LFM3-1.7B-q4.aegon",
+      expectedBytes = aegonBytes.size.toLong(),
+      expectedSha256 = "0".repeat(64),
+      drafter = drafter,
+    )
+
+    var packerCalled = false
+    val downloader = ModelDownloader(
+      modelsDir = modelsDir,
+      httpClient = inMemoryHttpClient(mapOf(spec.url to aegonBytes)),
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+    )
+    val pipeline = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = downloader,
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult {
+          packerCalled = true
+          return PackResult.Failed("should not pack")
+        }
+      },
+      freeSpaceProvider = { 50_000_000L },
+      headroomBytes = 1_000L,
+      drafterRunner = DrafterDownloadRunner { dSpec, _, _ ->
+        DrafterDownloadResult.Success(populateCompleteStaging(modelsDir, dSpec), dSpec.expectedBytes)
+      },
+    )
+
+    val result = pipeline.runDownloadAndPack(spec, DownloadPackChoice.Q4)
+    assertFalse(packerCalled)
+    assertTrue("Expected Failed, got $result", result is PipelineResult.Failed)
+    val failed = result as PipelineResult.Failed
+    assertEquals(PipelineStage.DOWNLOADING, failed.stage)
+    assertFalse(failed.canResumeDownload)
+    assertTrue(failed.message.contains("SHA-256", ignoreCase = true))
+    assertFalse(File(modelsDir, spec.fileName).exists())
+    assertFalse(downloader.partFileFor(spec.fileName).exists())
+    assertFalse(downloader.metaFileFor(spec.fileName).exists())
+    assertFalse(DrafterStorage.stagingDir(modelsDir, drafter.id).exists())
+  }
+
+  @Test
+  fun directAegonFreeSpaceCheckUsesActualSizesWithoutPackOverhead() = runTest {
+    val modelsDir = tempFolder.newFolder("direct_aegon_space")
+    val aegonBytes = ByteArray(100_000) { 1 }
+    val drafter = fakeDrafterSpec(id = "space-drafter", configBytes = 5_000L, weightsBytes = 15_000L)
+    val spec = DownloadSpec(
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
+      fileName = "Qwen3.5-2B-q3_m.aegon",
+      expectedBytes = aegonBytes.size.toLong(),
+      expectedSha256 = sha256Hex(aegonBytes),
+      drafter = drafter,
+    )
+
+    // Needs 100k + 20k + 1k = 121k (NOT 2x pack overhead).
+    // 110k should fail before HTTP; 130k should succeed!
+    var httpCalled = false
+    val tooTight = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = ModelDownloader(
+        modelsDir = modelsDir,
+        httpClient = HttpFetchClient { _, _, _ ->
+          httpCalled = true
+          error("should not hit network")
+        },
+        freeSpaceProvider = { 110_000L },
+        headroomBytes = 1_000L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = error("should not pack")
+      },
+      freeSpaceProvider = { 110_000L },
+      headroomBytes = 1_000L,
+      drafterRunner = DrafterDownloadRunner { _, _, _ -> error("should not run drafter") },
+    )
+    val failRes = tooTight.runDownloadAndPack(spec, DownloadPackChoice.Q3_M)
+    assertFalse(httpCalled)
+    assertTrue(failRes is PipelineResult.Failed)
+    assertTrue((failRes as PipelineResult.Failed).message.contains("Not enough free storage"))
+
+    val justEnough = DownloadPackPipeline(
+      modelsDir = modelsDir,
+      downloader = ModelDownloader(
+        modelsDir = modelsDir,
+        httpClient = inMemoryHttpClient(mapOf(spec.url to aegonBytes)),
+        freeSpaceProvider = { 130_000L },
+        headroomBytes = 1_000L,
+      ),
+      packer = object : ModelPacker {
+        override suspend fun pack(
+          inputFile: File,
+          outputFile: File,
+          profile: PackProfile,
+          control: PackControl,
+          visionFile: File?,
+          onProgress: (PackProgress) -> Unit,
+        ): PackResult = error("should not pack")
+      },
+      freeSpaceProvider = { 130_000L },
+      headroomBytes = 1_000L,
+      drafterRunner = DrafterDownloadRunner { dSpec, _, _ ->
+        DrafterDownloadResult.Success(populateCompleteStaging(modelsDir, dSpec), dSpec.expectedBytes)
+      },
+    )
+    val okRes = justEnough.runDownloadAndPack(spec, DownloadPackChoice.Q3_M)
+    assertTrue("Expected Installed with 130k free (no pack overhead), got $okRes", okRes is PipelineResult.Installed)
   }
 }

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -29,10 +30,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.chat.ChatTemplateFamily
@@ -40,11 +46,13 @@ import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.ThemeMode
+import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonNavRow
 import dev.aegon.chat.ui.components.AegonSheet
 import dev.aegon.chat.ui.components.AegonSwitchRow
 import dev.aegon.chat.ui.components.AegonTextField
 import dev.aegon.chat.ui.components.AegonTopBar
+import dev.aegon.chat.ui.components.ButtonKind
 import dev.aegon.chat.ui.components.GroupLabel
 import dev.aegon.chat.ui.components.HexDot
 import dev.aegon.chat.ui.components.OptionGroup
@@ -52,6 +60,7 @@ import dev.aegon.chat.ui.components.OptionRow
 import dev.aegon.chat.ui.components.RowLabel
 import dev.aegon.chat.ui.components.SegmentedChoice
 import dev.aegon.chat.ui.components.SheetBody
+import dev.aegon.chat.ui.components.StateText
 import dev.aegon.chat.ui.components.topHairline
 import dev.aegon.chat.ui.theme.Aegon
 import dev.aegon.chat.ui.theme.AegonType
@@ -70,6 +79,8 @@ class SettingsActions(
   val onTemperatureChange: (Double) -> Unit,
   val onChatTemplateChange: (ChatTemplateFamily) -> Unit,
   val onSystemPromptChange: (String) -> Unit,
+  val onHfTokenSave: (String) -> Unit = {},
+  val onHfTokenClear: () -> Unit = {},
 )
 
 @Composable
@@ -79,6 +90,7 @@ fun SettingsScreen(
   deviceName: String,
   actions: SettingsActions,
   modifier: Modifier = Modifier,
+  hasHfToken: Boolean = false,
 ) {
   var showProfiles by rememberSaveable { mutableStateOf(false) }
   var showTemplates by rememberSaveable { mutableStateOf(false) }
@@ -115,6 +127,11 @@ fun SettingsScreen(
         subtitle = "Your original file is left untouched",
         onClick = actions.onImportFile,
         enabled = !models.isTransferActive,
+      )
+      HuggingFaceTokenField(
+        hasToken = hasHfToken,
+        onSave = actions.onHfTokenSave,
+        onClear = actions.onHfTokenClear,
       )
 
       GroupLabel("Inference")
@@ -285,10 +302,96 @@ private fun SystemPromptField(saved: String, onChange: (String) -> Unit) {
   }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HuggingFaceTokenField(
+  hasToken: Boolean,
+  onSave: (String) -> Unit,
+  onClear: () -> Unit,
+) {
+  val c = Aegon.colors
+  val focus = LocalFocusManager.current
+  var draft by remember { mutableStateOf("") }
+  var showToken by remember { mutableStateOf(false) }
+
+  val save = {
+    val trimmed = draft.trim()
+    if (trimmed.isNotEmpty()) {
+      onSave(trimmed)
+      draft = ""
+      showToken = false
+      focus.clearFocus()
+    }
+  }
+
+  Column(
+    modifier = Modifier.topHairline(c.line).padding(vertical = 10.dp),
+    verticalArrangement = Arrangement.spacedBy(8.dp),
+  ) {
+    RowLabel(
+      title = "Hugging Face token",
+      subtitle = "Optional. Sent only to Hugging Face for private or gated models.",
+    )
+    if (hasToken) {
+      StateText("Token saved on this device", c.ok)
+    }
+    AegonTextField(
+      value = draft,
+      onValueChange = { draft = it },
+      label = "Hugging Face token",
+      placeholder = if (hasToken) "Enter new token to replace" else "hf_...",
+      textStyle = AegonType.monoValue,
+      singleLine = true,
+      visualTransformation = if (showToken) VisualTransformation.None else PasswordVisualTransformation(),
+      keyboardOptions = KeyboardOptions(
+        keyboardType = KeyboardType.Password,
+        autoCorrectEnabled = false,
+        imeAction = ImeAction.Done,
+      ),
+      keyboardActions = KeyboardActions(onDone = { save() }),
+    )
+    FlowRow(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+      verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      AegonButton(
+        text = if (showToken) "Hide" else "Show",
+        onClick = { showToken = !showToken },
+        modifier = Modifier.heightIn(min = 48.dp),
+        kind = ButtonKind.GHOST,
+        enabled = draft.isNotEmpty(),
+      )
+      AegonButton(
+        text = "Clear",
+        onClick = {
+          draft = ""
+          showToken = false
+          onClear()
+          focus.clearFocus()
+        },
+        modifier = Modifier.heightIn(min = 48.dp),
+        kind = ButtonKind.GHOST,
+        enabled = hasToken || draft.isNotEmpty(),
+      )
+      AegonButton(
+        text = "Save",
+        onClick = save,
+        modifier = Modifier.heightIn(min = 48.dp),
+        kind = ButtonKind.PRIMARY,
+        enabled = draft.trim().isNotEmpty(),
+      )
+    }
+  }
+}
+
 private fun templateLabel(family: ChatTemplateFamily): String = when (family) {
   ChatTemplateFamily.AUTO -> "Auto"
   ChatTemplateFamily.GEMMA4 -> "Gemma 4"
   ChatTemplateFamily.QWEN35 -> "Qwen3.5"
   ChatTemplateFamily.QWEN4 -> "Qwen4"
+  ChatTemplateFamily.LFM3 -> "LFM3"
+  ChatTemplateFamily.MINICPM5 -> "MiniCPM5"
+  ChatTemplateFamily.GRANITE4 -> "Granite 4.2"
   ChatTemplateFamily.CHATML -> "ChatML"
 }

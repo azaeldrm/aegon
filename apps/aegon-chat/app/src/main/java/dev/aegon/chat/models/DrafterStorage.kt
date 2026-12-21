@@ -190,19 +190,27 @@ object DrafterStorage {
     val existingNames = modelsDir.listFiles()?.map { it.name }.orEmpty()
     val sharingPresets = catalog.filter { it.drafter?.id == drafterId }
     for (preset in sharingPresets) {
-      if (excludingFileName != null && preset.fileName.equals(excludingFileName, ignoreCase = true)) {
-        continue
+      val fileNames = if (preset.artifacts.isNotEmpty()) {
+        preset.artifacts.values.map { it.fileName }
+      } else {
+        listOf(preset.fileName)
       }
-      if (File(modelsDir, preset.fileName).exists()) return true
-      if (File(modelsDir, "${preset.fileName}${ModelDownloader.PART_SUFFIX}").exists()) return true
-      if (File(modelsDir, "${preset.fileName}${ModelDownloader.META_SUFFIX}").exists()) return true
+      for (name in fileNames) {
+        if (excludingFileName != null && name.equals(excludingFileName, ignoreCase = true)) {
+          continue
+        }
+        val isGguf = ModelUrlValidator.formatForFileName(name) == ModelFormat.GGUF
+        if (isGguf && File(modelsDir, name).exists()) return true
+        if (File(modelsDir, "$name${ModelDownloader.PART_SUFFIX}").exists()) return true
+        if (File(modelsDir, "$name${ModelDownloader.META_SUFFIX}").exists()) return true
+        if (isGguf && hasPendingPackTempFor(existingNames, name)) return true
+      }
       val vision = preset.vision
-      if (vision != null) {
+      if (vision != null && (excludingFileName == null || !preset.fileName.equals(excludingFileName, ignoreCase = true))) {
         if (File(modelsDir, vision.fileName).exists()) return true
         if (File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").exists()) return true
         if (File(modelsDir, "${vision.fileName}${ModelDownloader.META_SUFFIX}").exists()) return true
       }
-      if (hasPendingPackTempFor(existingNames, preset.fileName)) return true
     }
     return false
   }

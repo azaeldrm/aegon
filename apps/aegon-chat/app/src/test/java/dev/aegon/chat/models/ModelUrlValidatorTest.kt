@@ -1,12 +1,15 @@
 package dev.aegon.chat.models
 
+import dev.aegon.chat.engine.PackProfile
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ModelUrlValidatorTest {
+  private val hexSha256Regex = Regex("^[0-9a-f]{64}$")
 
   @Test
   fun acceptsHttpsGgufAndAegonUrlsIgnoringQueryStringAndFragment() {
@@ -70,56 +73,129 @@ class ModelUrlValidatorTest {
   }
 
   @Test
-  fun resolvesCatalogPresetWithVerifiedSizeAndSha256() {
+  fun wave1CatalogInvariantsHoldForAllEightPresets() {
+    assertEquals(8, ModelCatalog.presets.size)
+
+    val seenIds = mutableSetOf<String>()
+    val seenFileNames = mutableSetOf<String>()
+
     for (preset in ModelCatalog.presets) {
-      val validated = ModelUrlValidator.validate(preset.url)
-      assertTrue("Preset ${preset.id} must have valid HTTPS URL", validated is UrlValidationResult.Valid)
-      assertEquals(preset.fileName, (validated as UrlValidationResult.Valid).fileName)
-      assertTrue("Preset ${preset.id} size must be > 0", preset.sizeBytes > 0L)
-      assertNotNull("Preset ${preset.id} should have sha256", preset.sha256)
-      assertEquals(64, preset.sha256!!.length)
+      assertTrue("Duplicate preset id: ${preset.id}", seenIds.add(preset.id))
+      assertEquals("Preset ${preset.id} must be prebuilt AEGON", ModelFormat.AEGON, preset.format)
+      assertNull("Wave 1 presets embed vision; no separate mmproj download", preset.vision)
+      assertTrue("Preset ${preset.id} must have at least one profile artifact", preset.artifacts.isNotEmpty())
 
-      val resolved = ModelUrlValidator.resolveDownloadSpec(preset.url)
-      assertNotNull(resolved)
-      assertEquals(preset.sizeBytes, resolved!!.expectedBytes)
-      assertEquals(preset.sha256, resolved.expectedSha256)
-      assertNotNull("Preset ${preset.id} must include vision spec", preset.vision)
-      val vision = requireNotNull(preset.vision)
-      assertEquals(vision, resolved.vision)
-      val visionValidated = ModelUrlValidator.validate(vision.url)
-      assertTrue("Preset ${preset.id} vision URL must be valid HTTPS", visionValidated is UrlValidationResult.Valid)
-      assertTrue("Preset ${preset.id} vision size must be > 0", vision.expectedBytes > 0L)
-      assertEquals(64, vision.expectedSha256.length)
+      for ((profile, art) in preset.artifacts) {
+        assertEquals(profile, art.profile)
+        assertTrue(
+          "Artifact URL must point to AegonInfer org: ${art.url}",
+          art.url.startsWith("${Wave1Artifacts.ORG_BASE_URL}/"),
+        )
+        assertTrue("Artifact URL must use /resolve/main/: ${art.url}", art.url.contains("/resolve/main/"))
+        val validated = ModelUrlValidator.validate(art.url)
+        assertTrue("Artifact ${art.fileName} URL must validate", validated is UrlValidationResult.Valid)
+        validated as UrlValidationResult.Valid
+        assertEquals(ModelFormat.AEGON, validated.format)
+        assertEquals(art.fileName, validated.fileName)
+        assertTrue("Duplicate artifact fileName: ${art.fileName}", seenFileNames.add(art.fileName.lowercase()))
+        assertTrue("Artifact ${art.fileName} size must be > 0", art.sizeBytes > 0L)
+        assertTrue(
+          "Artifact ${art.fileName} sha256 must be TODO_SHA or 64-char hex, got '${art.sha256}'",
+          art.sha256 == Wave1Artifacts.TODO_SHA || hexSha256Regex.matches(art.sha256),
+        )
 
-      assertNotNull("Preset ${preset.id} must include drafter spec", preset.drafter)
-      val drafter = requireNotNull(preset.drafter)
-      assertEquals(drafter, resolved.drafter)
-      assertNull("Drafter repoBaseUrl must validate", DrafterUrlValidator.validate(drafter.repoBaseUrl))
-      assertNull("Drafter configUrl must validate", DrafterUrlValidator.validate(drafter.configUrl))
-      assertNull("Drafter weightsUrl must validate", DrafterUrlValidator.validate(drafter.weightsUrl))
-      assertTrue("Drafter URL must be pinned to a commit SHA, not main", !drafter.repoBaseUrl.contains("/resolve/main"))
-      assertTrue("Drafter expectedBytes must be > 0", drafter.expectedBytes > 0L)
-      assertEquals(64, drafter.configExpectedSha256.length)
-      assertEquals(64, drafter.weightsExpectedSha256.length)
-      assertEquals(
-        preset.sizeBytes + vision.expectedBytes + drafter.expectedBytes,
-        preset.totalDownloadBytes,
-      )
-      assertEquals(preset.totalDownloadBytes, resolved.totalExpectedBytes)
+        val resolved = ModelUrlValidator.resolveDownloadSpec(art.url)
+        assertNotNull(resolved)
+        assertEquals(art.fileName, resolved!!.fileName)
+        assertEquals(art.sizeBytes, resolved.expectedBytes)
+        assertEquals(art.sha256, resolved.expectedSha256)
+        assertEquals(preset.drafter, resolved.drafter)
+        assertEquals(
+          art.sizeBytes + (preset.drafter?.expectedBytes ?: 0L),
+          preset.totalDownloadBytes(profile),
+        )
+        assertEquals(preset.totalDownloadBytes(profile), resolved.totalExpectedBytes)
+      }
+
+      preset.drafter?.let { drafter ->
+        assertTrue(
+          "Drafter must be direct-file (no model.safetensors.index.json): ${drafter.id}",
+          drafter.isDirectWeightsFile,
+        )
+        assertNull(drafter.indexExpectedBytes)
+        assertNull(drafter.indexExpectedSha256)
+        assertTrue(drafter.repoBaseUrl.startsWith("${Wave1Artifacts.ORG_BASE_URL}/"))
+        assertTrue(drafter.configUrl.startsWith("${Wave1Artifacts.ORG_BASE_URL}/"))
+        assertTrue(drafter.weightsUrl.startsWith("${Wave1Artifacts.ORG_BASE_URL}/"))
+        assertNull("Drafter repoBaseUrl must validate", DrafterUrlValidator.validate(drafter.repoBaseUrl))
+        assertNull("Drafter configUrl must validate", DrafterUrlValidator.validate(drafter.configUrl))
+        assertNull("Drafter weightsUrl must validate", DrafterUrlValidator.validate(drafter.weightsUrl))
+        assertTrue(drafter.configExpectedBytes > 0L)
+        assertTrue(drafter.weightsExpectedBytes > 0L)
+        assertTrue(hexSha256Regex.matches(drafter.configExpectedSha256))
+        assertTrue(hexSha256Regex.matches(drafter.weightsExpectedSha256))
+      }
     }
 
-    val visionLocalNames = ModelCatalog.presets.map { it.vision!!.fileName }
-    assertEquals(
-      "Each preset must use a distinct local filename for its vision file",
-      visionLocalNames.size,
-      visionLocalNames.toSet().size,
-    )
+    // Qwen & Gemma: Q3_M + Q4, embedded vision, direct drafter
+    for (preset in listOf(
+      ModelCatalog.QWEN_35_2B,
+      ModelCatalog.QWEN_35_4B,
+      ModelCatalog.GEMMA_4_E2B,
+      ModelCatalog.GEMMA_4_E4B,
+    )) {
+      assertEquals(setOf(PackProfile.Q3_M, PackProfile.Q4), preset.artifacts.keys)
+      assertTrue("${preset.id} must have embedded vision", preset.hasEmbeddedVision)
+      assertTrue("${preset.id} supportsVision", preset.supportsVision)
+      assertNotNull("${preset.id} must have drafter", preset.drafter)
+    }
 
+    // 2026 Q4-only dense models: Q4 only, exact known sizes & real SHAs
+    for (preset in listOf(
+      ModelCatalog.LFM3_1_7B,
+      ModelCatalog.MINICPM5_2B,
+      ModelCatalog.GRANITE_42_3B,
+      ModelCatalog.GRANITE_42_8B,
+    )) {
+      assertEquals(setOf(PackProfile.Q4), preset.artifacts.keys)
+      assertEquals(PackProfile.Q4, preset.resolveProfile(PackProfile.Q3_M))
+      assertFalse(preset.supportsVision)
+      assertNull(preset.drafter)
+      val q4 = requireNotNull(preset.artifacts[PackProfile.Q4])
+      assertTrue("${preset.id} must have verified SHA-256", hexSha256Regex.matches(q4.sha256))
+    }
+
+    // Exact byte sizes for the 4 already-packed models
+    assertEquals(979_953_792L, ModelCatalog.LFM3_1_7B.sizeBytes)
+    assertEquals(1_419_352_320L, ModelCatalog.MINICPM5_2B.sizeBytes)
+    assertEquals(2_061_488_128L, ModelCatalog.GRANITE_42_3B.sizeBytes)
+    assertEquals(4_948_584_448L, ModelCatalog.GRANITE_42_8B.sizeBytes)
+
+    // Granite 4.2 8B is Vulkan-only and high-RAM
+    assertTrue(ModelCatalog.GRANITE_42_8B.vulkanOnly)
+    assertEquals(6_100_000_000L, ModelCatalog.GRANITE_42_8B.minFreeRamBytes)
+    assertEquals(1, ModelCatalog.presets.count { it.vulkanOnly })
+
+    // Custom URL fallback still resolves with null expectedBytes/sha256
     val custom = ModelUrlValidator.resolveDownloadSpec("https://example.com/custom-q3_m.aegon?sig=1")
     assertNotNull(custom)
     assertEquals("custom-q3_m.aegon", custom!!.fileName)
     assertNull(custom.expectedBytes)
     assertNull(custom.expectedSha256)
     assertNull(custom.vision)
+    assertNull(custom.drafter)
+  }
+
+  @Test
+  fun noPlaceholderChecksumsRemain() {
+    val missing = mutableListOf<String>()
+    for (preset in ModelCatalog.presets) {
+      for ((profile, art) in preset.artifacts) {
+        if (art.sha256 == Wave1Artifacts.TODO_SHA || !hexSha256Regex.matches(art.sha256)) {
+          missing += "${preset.id}/${profile.tag} (${art.fileName})"
+        }
+      }
+    }
+    assertTrue("Placeholder SHA-256s remain: $missing", missing.isEmpty())
   }
 }

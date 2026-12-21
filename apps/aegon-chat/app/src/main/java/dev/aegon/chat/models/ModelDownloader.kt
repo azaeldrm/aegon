@@ -1,5 +1,6 @@
 package dev.aegon.chat.models
 
+import dev.aegon.chat.settings.HfAuth
 import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
@@ -57,6 +58,7 @@ interface HttpResponse : Closeable {
   val contentRange: ContentRange?
   val etag: String?
   val body: InputStream
+  val finalUrl: String? get() = null
 }
 
 fun interface HttpFetchClient {
@@ -77,6 +79,7 @@ class HttpUrlConnectionFetchClient(
   private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
   private val maxRedirects: Int = DEFAULT_MAX_REDIRECTS,
   private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+  private val authTokenProvider: () -> String? = { null },
 ) : HttpFetchClient {
   override fun open(url: String, rangeStart: Long?, ifRange: String?): HttpResponse {
     val rangeHeader = if (rangeStart != null && rangeStart > 0L) "bytes=$rangeStart-" else null
@@ -97,6 +100,8 @@ class HttpUrlConnectionFetchClient(
     var fallbackEtag: String? = null
 
     while (true) {
+      val token = authTokenProvider()
+      val authHeader = HfAuth.authorizationHeader(currentUrl, token)
       val conn = connectionFactory(currentUrl).apply {
         requestMethod = "GET"
         instanceFollowRedirects = false
@@ -105,6 +110,9 @@ class HttpUrlConnectionFetchClient(
         useCaches = false
         setRequestProperty("Accept-Encoding", "identity")
         setRequestProperty("User-Agent", "AegonChat/0.1.0")
+        if (authHeader != null) {
+          setRequestProperty("Authorization", authHeader)
+        }
         if (rangeHeader != null) {
           setRequestProperty("Range", rangeHeader)
           if (!ifRange.isNullOrBlank()) {
@@ -117,6 +125,10 @@ class HttpUrlConnectionFetchClient(
         conn.responseCode
       } catch (e: IOException) {
         conn.disconnect()
+        val msg = e.message
+        if (msg != null && HfAuth.redact(msg, token) != msg) {
+          throw IOException(HfAuth.redact(msg, token))
+        }
         throw e
       }
 
@@ -150,12 +162,14 @@ class HttpUrlConnectionFetchClient(
         conn.errorStream ?: ByteArrayInputStream(ByteArray(0))
       }
 
+      val resolvedFinalUrl = currentUrl.toString()
       return object : HttpResponse {
         override val statusCode: Int = status
         override val contentLength: Long? = lengthHeader
         override val contentRange: ContentRange? = rangeHeader
         override val etag: String? = responseEtag
         override val body: InputStream = stream
+        override val finalUrl: String = resolvedFinalUrl
         private val closed = AtomicBoolean(false)
 
         override fun close() {
@@ -372,16 +386,36 @@ class ModelDownloader(
   fun listCombinedPendingDownloads(
     catalog: List<ModelPreset> = ModelCatalog.presets,
   ): List<PendingDownload> {
+    data class Candidate(
+      val preset: ModelPreset,
+      val url: String,
+      val fileName: String,
+      val mainBytes: Long,
+    ) {
+      val totalBytes: Long
+        get() = mainBytes + (preset.vision?.expectedBytes ?: 0L) + (preset.drafter?.expectedBytes ?: 0L)
+    }
+
+    val candidates = catalog.flatMap { preset ->
+      if (preset.artifacts.isNotEmpty()) {
+        preset.artifacts.values.map { art -> Candidate(preset, art.url, art.fileName, art.sizeBytes) }
+      } else {
+        listOf(Candidate(preset, preset.url, preset.fileName, preset.sizeBytes))
+      }
+    }
+
     val raw = listPendingDownloads()
     val byKey = linkedMapOf<String, PendingDownload>()
     for (entry in raw) {
-      val preset = catalog.firstOrNull {
+      val matched = candidates.firstOrNull {
         it.url == entry.url.trim() ||
-          it.vision?.url == entry.url.trim() ||
-          it.fileName.equals(entry.fileName, ignoreCase = true) ||
-          it.vision?.fileName?.equals(entry.fileName, ignoreCase = true) == true
+          it.fileName.equals(entry.fileName, ignoreCase = true)
+      } ?: candidates.firstOrNull {
+        it.preset.vision?.url == entry.url.trim() ||
+          it.preset.vision?.fileName?.equals(entry.fileName, ignoreCase = true) == true
       }
-      if (preset != null && (preset.vision != null || preset.drafter != null)) {
+      if (matched != null && (matched.preset.vision != null || matched.preset.drafter != null)) {
+        val preset = matched.preset
         val visionDone = preset.vision?.let { vision ->
           val visionFile = File(modelsDir, vision.fileName)
           if (visionFile.isFile && visionFile.length() == vision.expectedBytes) {
@@ -391,12 +425,12 @@ class ModelDownloader(
           }
         } ?: 0L
         val drafterDone = preset.drafter?.let { DrafterStorage.stagedBytes(modelsDir, it) } ?: 0L
-        val mainDone = readPendingDownload(preset.fileName)?.partBytes ?: 0L
-        byKey[preset.fileName] = PendingDownload(
-          url = preset.url,
-          fileName = preset.fileName,
-          partBytes = (visionDone + drafterDone + mainDone).coerceAtMost(preset.totalDownloadBytes),
-          expectedBytes = preset.totalDownloadBytes,
+        val mainDone = readPendingDownload(matched.fileName)?.partBytes ?: 0L
+        byKey[matched.fileName] = PendingDownload(
+          url = matched.url,
+          fileName = matched.fileName,
+          partBytes = (visionDone + drafterDone + mainDone).coerceAtMost(matched.totalBytes),
+          expectedBytes = matched.totalBytes,
           etag = entry.etag,
         )
       } else {
@@ -407,9 +441,14 @@ class ModelDownloader(
     if (modelsDir.isDirectory) {
       val existingNames = modelsDir.listFiles()?.map { it.name }.orEmpty()
       for (preset in catalog) {
-        if (byKey.containsKey(preset.fileName)) continue
-        if (File(modelsDir, preset.fileName).exists()) continue
-        if (DrafterStorage.hasPendingPackTempFor(existingNames, preset.fileName)) continue
+        val presetFileNames = if (preset.artifacts.isNotEmpty()) {
+          preset.artifacts.values.map { it.fileName }
+        } else {
+          listOf(preset.fileName)
+        }
+        if (presetFileNames.any { byKey.containsKey(it) }) continue
+        if (preset.format == ModelFormat.GGUF && File(modelsDir, preset.fileName).exists()) continue
+        if (presetFileNames.any { DrafterStorage.hasPendingPackTempFor(existingNames, it) }) continue
 
         val visionDone = preset.vision?.let { vision ->
           val visionFile = File(modelsDir, vision.fileName)
@@ -431,31 +470,30 @@ class ModelDownloader(
 
   /**
    * Deletes partial files, any companion vision file/parts, and any unshared staged drafter
-   * associated with [fileName]. Never deletes a completed main `.gguf` file, and never deletes
-   * drafter staging while a completed main `.gguf` or another preset still needs it.
+   * associated with [fileName]. Never deletes a completed main model file, and never deletes
+   * drafter staging while a completed `.gguf` or another preset still needs it.
    */
   fun clearCompanionDownload(
     fileName: String,
     catalog: List<ModelPreset> = ModelCatalog.presets,
   ) {
     clearPartialDownload(fileName)
-    val preset = catalog.firstOrNull {
-      it.fileName.equals(fileName, ignoreCase = true) ||
-        it.vision?.fileName?.equals(fileName, ignoreCase = true) == true
-    } ?: return
-    clearPartialDownload(preset.fileName)
+    val preset = ModelCatalog.byAnyFileName(fileName, catalog) ?: return
+    if (preset.vision?.fileName?.equals(fileName, ignoreCase = true) == true) {
+      clearPartialDownload(preset.fileName)
+    }
     preset.vision?.let { vision ->
       clearPartialDownload(vision.fileName)
       File(modelsDir, vision.fileName).delete()
     }
     preset.drafter?.let { drafter ->
-      // Keep staging if this preset's own completed main .gguf is still on disk (waiting to pack)
-      // or if another preset sharing this drafter still needs it.
-      if (!File(modelsDir, preset.fileName).exists()) {
+      val isExistingGgufWaitingToPack = ModelUrlValidator.formatForFileName(fileName) == ModelFormat.GGUF &&
+        File(modelsDir, fileName).exists()
+      if (!isExistingGgufWaitingToPack) {
         DrafterStorage.deleteStagingIfUnshared(
           modelsDir = modelsDir,
           drafterId = drafter.id,
-          excludingFileName = preset.fileName,
+          excludingFileName = fileName,
           catalog = catalog,
         )
       }
@@ -653,9 +691,19 @@ class ModelDownloader(
 
           else -> {
             val hasPart = partFile.exists() && partFile.length() > 0L
+            val respondedFromHf = response.finalUrl?.let { HfAuth.isHuggingFaceHost(it) }
+              ?: HfAuth.isHuggingFaceHost(spec.url)
+            val message = if (
+              (status == HttpURLConnection.HTTP_UNAUTHORIZED || status == HttpURLConnection.HTTP_FORBIDDEN) &&
+              respondedFromHf
+            ) {
+              HfAuth.AUTH_ERROR_MESSAGE
+            } else {
+              "Server returned HTTP $status."
+            }
             return DownloadResult.Failed(
               kind = DownloadFailureKind.HTTP_ERROR,
-              message = "Server returned HTTP $status.",
+              message = message,
               canResume = hasPart,
             )
           }
@@ -1031,7 +1079,7 @@ class ModelDownloader(
       is ConnectException -> "Couldn't connect to the server.$resumeHint"
       is MalformedURLException -> "Invalid model URL."
       else -> {
-        val rawMsg = error.message.orEmpty()
+        val rawMsg = HfAuth.redact(error.message.orEmpty())
         if (rawMsg.contains("CLEARTEXT", ignoreCase = true) || rawMsg.contains("insecure redirect", ignoreCase = true)) {
           "Plain HTTP is blocked. Use an https:// URL."
         } else {

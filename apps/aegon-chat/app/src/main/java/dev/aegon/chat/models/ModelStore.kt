@@ -32,6 +32,7 @@ data class InstalledModel(
   val completeShards: Boolean = true,
   val presetId: String? = null,
   val hasVision: Boolean = false,
+  val vulkanOnly: Boolean = false,
 ) {
   val fileName: String get() = file.name
 
@@ -215,13 +216,13 @@ class ModelStore(
     if (target.format == ModelFormat.AEGON) {
       DrafterStorage.deleteDrafterForModel(target.file)
     } else if (target.format == ModelFormat.GGUF) {
-      val preset = catalog.firstOrNull {
-        it.fileName.equals(target.file.name, ignoreCase = true)
-      }
-      preset?.vision?.let { vision ->
-        File(modelsDir, vision.fileName).delete()
-        File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").delete()
-        File(modelsDir, "${vision.fileName}${ModelDownloader.META_SUFFIX}").delete()
+      val preset = ModelCatalog.byFileName(target.file.name, catalog)
+      val visionFileName = preset?.vision?.fileName
+        ?: ModelCatalog.legacyCompanionVisionFileName(target.file.name)
+      if (visionFileName != null) {
+        File(modelsDir, visionFileName).delete()
+        File(modelsDir, "$visionFileName${ModelDownloader.PART_SUFFIX}").delete()
+        File(modelsDir, "$visionFileName${ModelDownloader.META_SUFFIX}").delete()
       }
       preset?.drafter?.let { drafter ->
         DrafterStorage.deleteStagingIfUnshared(
@@ -309,8 +310,9 @@ class ModelStore(
         shardGroups.getOrPut(key) { mutableListOf() }.add(file to shard)
       } else {
         val label = ModelLabelParser.parse(file.name)
-        val preset = ModelCatalog.byFileName(file.name)
+        val preset = ModelCatalog.byFileName(file.name, catalog)
         val vision = label.format == ModelFormat.AEGON && AegonHeaderReader.hasVision(file)
+        val vulkanOnly = ModelCatalog.isVulkanOnly(file.name, catalog)
         result += InstalledModel(
           id = file.name,
           file = file,
@@ -324,6 +326,7 @@ class ModelStore(
           completeShards = true,
           presetId = preset?.id,
           hasVision = vision,
+          vulkanOnly = vulkanOnly,
         )
       }
     }

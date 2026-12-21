@@ -53,14 +53,14 @@ class ModelStoreTest {
     assertEquals(1024L, gguf.sizeBytes)
     assertEquals("Gemma 4 E2B", gguf.familyLabel)
     assertEquals("Q4_K_M", gguf.quantTag)
-    assertEquals(ModelCatalog.GEMMA_4_E2B.id, gguf.presetId)
+    assertNull(gguf.presetId)
 
     val aegon = byName["gemma-4-E2B-it-q3_m.aegon"]!!
     assertEquals(ModelFormat.AEGON, aegon.format)
     assertEquals(512L, aegon.sizeBytes)
     assertEquals("Gemma 4 E2B", aegon.familyLabel)
     assertEquals("q3_m", aegon.quantTag)
-    assertNull(aegon.presetId)
+    assertEquals(ModelCatalog.GEMMA_4_E2B.id, aegon.presetId)
 
     val moe = byName["Qwen4-35B-A3B-Q2_G32.aegon"]!!
     assertEquals(ModelFormat.AEGON, moe.format)
@@ -174,18 +174,34 @@ class ModelStoreTest {
   }
 
   @Test
-  fun deletingPresetGgufAlsoDeletesCompanionVisionFile() {
-    val preset = ModelCatalog.QWEN_35_2B
-    val vision = requireNotNull(preset.vision)
-    val mainFile = File(modelsDir, preset.fileName).apply { writeBytes(ByteArray(512)) }
-    val visionFile = File(modelsDir, vision.fileName).apply { writeBytes(ByteArray(256)) }
-    val visionPart = File(modelsDir, "${vision.fileName}${ModelDownloader.PART_SUFFIX}").apply { writeBytes(ByteArray(64)) }
+  fun deletingLegacyPresetGgufAlsoDeletesCompanionVisionFile() {
+    val mainName = "Qwen3.5-2B-Q4_K_M.gguf"
+    val visionName = "Qwen3.5-2B-mmproj-F16.gguf"
+    val mainFile = File(modelsDir, mainName).apply { writeBytes(ByteArray(512)) }
+    val visionFile = File(modelsDir, visionName).apply { writeBytes(ByteArray(256)) }
+    val visionPart = File(modelsDir, "$visionName${ModelDownloader.PART_SUFFIX}").apply { writeBytes(ByteArray(64)) }
 
-    assertEquals(listOf(preset.fileName), store.listInstalled().map { it.fileName })
-    assertTrue(store.deleteModel(preset.fileName))
+    assertEquals(listOf(mainName), store.listInstalled().map { it.fileName })
+    assertTrue(store.deleteModel(mainName))
     assertFalse(mainFile.exists())
     assertFalse(visionFile.exists())
     assertFalse(visionPart.exists())
+  }
+
+  @Test
+  fun flagsGranite8BAsVulkanOnlyAndMatchesEmbeddedVisionPresets() {
+    File(modelsDir, "granite-4.2-8b-q4.aegon").writeBytes(ByteArray(512))
+    File(modelsDir, "Qwen3.5-2B-q3_m.aegon").writeBytes(ByteArray(512))
+
+    val byName = store.listInstalled().associateBy { it.fileName }
+    val granite8b = requireNotNull(byName["granite-4.2-8b-q4.aegon"])
+    assertTrue(granite8b.vulkanOnly)
+    assertEquals(ModelCatalog.GRANITE_42_8B.id, granite8b.presetId)
+    assertNull(ModelCatalog.visionPresetFor(granite8b))
+
+    val qwen2b = requireNotNull(byName["Qwen3.5-2B-q3_m.aegon"])
+    assertFalse(qwen2b.vulkanOnly)
+    assertEquals(ModelCatalog.QWEN_35_2B, ModelCatalog.visionPresetFor(qwen2b))
   }
 
   @Test

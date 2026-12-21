@@ -39,14 +39,24 @@ object HistoryTrimmer {
   fun tokensPerImage(family: ChatTemplateFamily): Int = when (family) {
     ChatTemplateFamily.GEMMA4 -> GEMMA_IMAGE_TOKENS
     ChatTemplateFamily.QWEN35, ChatTemplateFamily.QWEN4 -> QWEN_IMAGE_TOKENS
-    ChatTemplateFamily.AUTO, ChatTemplateFamily.CHATML -> DEFAULT_IMAGE_TOKENS
+    ChatTemplateFamily.AUTO,
+    ChatTemplateFamily.LFM3,
+    ChatTemplateFamily.MINICPM5,
+    ChatTemplateFamily.GRANITE4,
+    ChatTemplateFamily.CHATML,
+    -> DEFAULT_IMAGE_TOKENS
   }
 
   /** Value passed as `aegon_image_t.max_tokens`: 0 uses Gemma's built-in 280 default; Qwen caps at 512. */
   fun maxImageTokensRequest(family: ChatTemplateFamily): Int = when (family) {
     ChatTemplateFamily.GEMMA4 -> 0
     ChatTemplateFamily.QWEN35, ChatTemplateFamily.QWEN4 -> QWEN_IMAGE_TOKENS
-    ChatTemplateFamily.AUTO, ChatTemplateFamily.CHATML -> QWEN_IMAGE_TOKENS
+    ChatTemplateFamily.AUTO,
+    ChatTemplateFamily.LFM3,
+    ChatTemplateFamily.MINICPM5,
+    ChatTemplateFamily.GRANITE4,
+    ChatTemplateFamily.CHATML,
+    -> QWEN_IMAGE_TOKENS
   }
 
   fun estimateTextTokens(text: String): Int {

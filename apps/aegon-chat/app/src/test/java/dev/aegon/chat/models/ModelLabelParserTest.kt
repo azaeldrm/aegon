@@ -100,4 +100,31 @@ class ModelLabelParserTest {
     assertEquals("q2_m", ModelLabelParser.parse("Qwen4-35B-A3B-q2m.aegon").quantTag)
     assertEquals("q4", ModelLabelParser.parse("Qwen3.5-4B-q4.aegon").quantTag)
   }
+
+  @Test
+  fun parsesWave1New2026AegonFilenames() {
+    val lfm = ModelLabelParser.parse("LFM3-1.7B-q4.aegon")
+    assertEquals("LFM3-1.7B", lfm.familyLabel)
+    assertEquals("q4", lfm.quantTag)
+    assertEquals(ModelFormat.AEGON, lfm.format)
+    assertEquals(ChatTemplateFamily.LFM3, lfm.templateFamily)
+    assertEquals("1.7B", ModelNaming.badge(ModelNaming.shortName(lfm.familyLabel)))
+
+    val minicpm = ModelLabelParser.parse("MiniCPM5-2B-q4.aegon")
+    assertEquals("MiniCPM5-2B", minicpm.familyLabel)
+    assertEquals("q4", minicpm.quantTag)
+    assertEquals(ChatTemplateFamily.MINICPM5, minicpm.templateFamily)
+
+    val granite3b = ModelLabelParser.parse("granite-4.2-3b-q4.aegon")
+    assertEquals("Granite 4.2 3B", granite3b.familyLabel)
+    assertEquals("q4", granite3b.quantTag)
+    assertEquals(ChatTemplateFamily.GRANITE4, granite3b.templateFamily)
+    assertEquals("granite-4.2-3b", ModelNaming.shortName(granite3b.familyLabel))
+
+    val granite8b = ModelLabelParser.parse("granite-4.2-8b-q4.aegon")
+    assertEquals("Granite 4.2 8B", granite8b.familyLabel)
+    assertEquals("q4", granite8b.quantTag)
+    assertEquals(ChatTemplateFamily.GRANITE4, granite8b.templateFamily)
+    assertEquals("granite-4.2-8b", ModelNaming.shortName(granite8b.familyLabel))
+  }
 }

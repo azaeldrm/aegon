@@ -90,6 +90,7 @@ class MainActivity : ComponentActivity() {
         val attachmentError by chatApp.chatController.attachmentError.collectAsStateWithLifecycle()
 
         val bench by chatApp.bench.state.collectAsStateWithLifecycle()
+        val hasHfToken by chatApp.hfTokenStore.hasToken.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
         var showBenchRunning by remember { mutableStateOf(false) }
@@ -181,7 +182,7 @@ class MainActivity : ComponentActivity() {
           },
           onGetPreset = { preset ->
             runWithNotificationPermissionCheck {
-              chatApp.startDownloadAndPack(preset.toDownloadSpec(), settings.downloadPackChoice)
+              chatApp.startDownloadAndPack(preset.toDownloadSpec(settings.profile), settings.downloadPackChoice)
             }
           },
           onGetLink = { spec ->
@@ -200,8 +201,8 @@ class MainActivity : ComponentActivity() {
           },
           onDiscard = { chatApp.discardTransfer() },
           onResumeDownload = { pending ->
-            val spec = ModelCatalog.byAnyUrl(pending.url)?.toDownloadSpec()
-              ?: ModelCatalog.byAnyFileName(pending.fileName)?.toDownloadSpec()
+            val spec = ModelCatalog.downloadSpecByUrl(pending.url)
+              ?: ModelCatalog.downloadSpecByFileName(pending.fileName)
               ?: DownloadSpec(
                 url = pending.url,
                 fileName = pending.fileName,
@@ -263,6 +264,7 @@ class MainActivity : ComponentActivity() {
               settings = settings,
               models = modelState,
               deviceName = chatApp.device.name,
+              hasHfToken = hasHfToken,
               actions = SettingsActions(
                 onThemeChange = { chatApp.updateTheme(it) },
                 onProfileChange = modelsActions.onProfileChange,
@@ -278,6 +280,8 @@ class MainActivity : ComponentActivity() {
                 onTemperatureChange = { chatApp.updateTemperature(it) },
                 onChatTemplateChange = { chatApp.updateChatTemplate(it) },
                 onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
+                onHfTokenSave = { chatApp.updateHfToken(it) },
+                onHfTokenClear = { chatApp.clearHfToken() },
               ),
             )
 
@@ -346,6 +350,7 @@ class MainActivity : ComponentActivity() {
             BackendSheetContent(
               selected = settings.backend,
               modelLabel = modelState.activeModel?.shortLabel,
+              vulkanOnly = modelState.activeModel?.vulkanOnly == true,
               onSelect = {
                 chatApp.updateBackend(it)
                 showBackends = false

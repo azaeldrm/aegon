@@ -58,6 +58,21 @@ object ModelLabelParser {
     option = RegexOption.IGNORE_CASE,
   )
 
+  private val LFM3_REGEX = Regex(
+    pattern = """(?<![A-Za-z0-9])lfm[-_ .]?3(?:[-_ .]?(\d+(?:\.\d+)?b))?(?![A-Za-z0-9])""",
+    option = RegexOption.IGNORE_CASE,
+  )
+
+  private val MINICPM5_REGEX = Regex(
+    pattern = """(?<![A-Za-z0-9])minicpm[-_ .]?5(?:[-_ .]?(\d+(?:\.\d+)?b)(?:[-_ .]?(a\d+(?:\.\d+)?b))?)?(?![A-Za-z0-9])""",
+    option = RegexOption.IGNORE_CASE,
+  )
+
+  private val GRANITE42_REGEX = Regex(
+    pattern = """(?<![A-Za-z0-9])granite[-_ .]?4[._]2(?:[-_ .]?(\d+(?:\.\d+)?b))?(?![A-Za-z0-9])""",
+    option = RegexOption.IGNORE_CASE,
+  )
+
   fun parseShardInfo(fileName: String): ShardInfo? {
     val match = SHARD_REGEX.matchEntire(fileName) ?: return null
     val base = match.groupValues[1]
@@ -153,6 +168,40 @@ object ModelLabelParser {
           append('-')
           append(active.uppercase(Locale.US))
         }
+      }
+    }
+
+    LFM3_REGEX.find(stem)?.let { m ->
+      val size = m.groupValues[1]
+      return if (size.isNotEmpty()) {
+        "LFM3-${size.uppercase(Locale.US)}"
+      } else {
+        "LFM3"
+      }
+    }
+
+    MINICPM5_REGEX.find(stem)?.let { m ->
+      val size = m.groupValues[1]
+      val active = m.groupValues[2]
+      return buildString {
+        append("MiniCPM5")
+        if (size.isNotEmpty()) {
+          append('-')
+          append(size.uppercase(Locale.US))
+        }
+        if (active.isNotEmpty()) {
+          append('-')
+          append(active.uppercase(Locale.US))
+        }
+      }
+    }
+
+    GRANITE42_REGEX.find(stem)?.let { m ->
+      val size = m.groupValues[1]
+      return if (size.isNotEmpty()) {
+        "Granite 4.2 ${size.uppercase(Locale.US)}"
+      } else {
+        "Granite 4.2"
       }
     }
 

@@ -23,10 +23,17 @@ enum class DownloadStart {
   ;
 
   companion object {
-    fun of(spec: DownloadSpec, targetExists: Boolean, unfinishedSourceName: String?): DownloadStart = when {
-      !targetExists -> DOWNLOAD
-      spec.fileName == unfinishedSourceName || ModelCatalog.byUrl(spec.url)?.fileName == spec.fileName ->
-        OPTIMIZE_EXISTING
+    fun of(
+      spec: DownloadSpec,
+      targetExists: Boolean,
+      unfinishedSourceName: String?,
+      allowReplace: Boolean = false,
+    ): DownloadStart = when {
+      !targetExists || allowReplace -> DOWNLOAD
+      ModelUrlValidator.formatForFileName(spec.fileName) == ModelFormat.GGUF && (
+        spec.fileName == unfinishedSourceName ||
+          ModelCatalog.byUrl(spec.url)?.fileName == spec.fileName
+        ) -> OPTIMIZE_EXISTING
       else -> NAME_TAKEN
     }
   }

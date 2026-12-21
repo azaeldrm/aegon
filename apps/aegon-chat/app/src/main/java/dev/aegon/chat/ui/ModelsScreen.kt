@@ -132,7 +132,7 @@ fun ModelsScreen(
   Column(modifier.fillMaxSize()) {
     AegonTopBar(
       title = if (page == ModelsPage.BROWSE) "Browse" else "Models",
-      subtitle = "optimized on-device · ${profile.tag}",
+      subtitle = "profile · ${profile.tag}",
     ) {
       if (page == ModelsPage.INSTALLED) {
         AegonIconButton(
@@ -408,6 +408,14 @@ private fun InstalledCard(
     ) {
       if (isActive) StateText("Active", c.signalText)
     }
+    if (model.vulkanOnly) {
+      FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+      ) {
+        AegonTag("GPU only")
+      }
+    }
     if (!model.isOptimized) {
       Text(
         text = when {
@@ -492,11 +500,16 @@ private fun LazyListScope.browse(
   val all = browseEntries(device, profile)
   val shown = all.filter { it.matches(query) && (!onlyFitting || it.fits) }
   items(shown, key = { it.preset.id }) { entry ->
-    val original = state.installed.firstOrNull { it.file.name == entry.preset.fileName }
+    val original = state.installed.firstOrNull {
+      !it.isOptimized && it.shardCount == 1 && it.shortName == entry.preset.shortName
+    }
     BrowseCard(
       entry = entry,
+      selectedProfile = profile,
       isInstalled = state.installed.any {
-        it.isOptimized && it.shortName == entry.preset.shortName && it.quantTag.equals(profile.tag, ignoreCase = true)
+        it.isOptimized &&
+          it.shortName == entry.preset.shortName &&
+          it.quantTag.equals(entry.effectiveProfile.tag, ignoreCase = true)
       },
       canGet = !state.isTransferActive,
       onGet = { actions.onGetPreset(entry.preset) },
@@ -569,13 +582,20 @@ private fun SearchField(query: String, onQueryChange: (String) -> Unit, modifier
 
 private data class BrowseEntry(
   val preset: ModelPreset,
+  val effectiveProfile: PackProfile,
   val about: String,
+  val sizeBytes: Long,
   val sizeLabel: String,
+  val downloadBytes: Long,
   val fits: Boolean,
 ) {
   fun matches(query: String): Boolean {
     val words = query.trim().lowercase().split(' ').filter { it.isNotEmpty() }
-    val text = "${preset.shortName} ${preset.displayName} $about".lowercase()
+    val tags = buildString {
+      if (preset.vulkanOnly) append(" gpu only vulkan")
+      if (preset.supportsVision) append(" vision image")
+    }
+    val text = "${preset.shortName} ${preset.displayName} $about$tags".lowercase()
     return words.all { it in text }
   }
 }
@@ -583,17 +603,25 @@ private data class BrowseEntry(
 private fun browseEntries(device: DeviceProfile, profile: PackProfile): List<BrowseEntry> =
   ModelCatalog.presets
     .map { preset ->
-      val size = OptimizedSizes.of(preset, profile)
+      val effectiveProfile = preset.resolveProfile(profile)
+      val size = OptimizedSizes.of(preset, effectiveProfile)
       BrowseEntry(
         preset = preset,
+        effectiveProfile = effectiveProfile,
         about = when (preset.id) {
-          ModelCatalog.QWEN_35_2B.id -> "Qwen 3.5 · quickest replies"
-          ModelCatalog.GEMMA_4_E2B.id -> "Google Gemma 4 · fast everyday chat"
-          ModelCatalog.QWEN_35_4B.id -> "Qwen 3.5 · balanced"
-          ModelCatalog.GEMMA_4_E4B.id -> "Google Gemma 4 · stronger, slower"
+          ModelCatalog.LFM3_1_7B.id -> "Liquid LFM3 · fastest replies"
+          ModelCatalog.MINICPM5_2B.id -> "OpenBMB MiniCPM5 · quick and compact"
+          ModelCatalog.QWEN_35_2B.id -> "Qwen 3.5 · fast · vision"
+          ModelCatalog.GRANITE_42_3B.id -> "IBM Granite 4.2 · crisp and capable"
+          ModelCatalog.GEMMA_4_E2B.id -> "Google Gemma 4 · everyday chat · vision"
+          ModelCatalog.QWEN_35_4B.id -> "Qwen 3.5 · balanced · vision"
+          ModelCatalog.GEMMA_4_E4B.id -> "Google Gemma 4 · stronger · vision"
+          ModelCatalog.GRANITE_42_8B.id -> "IBM Granite 4.2 · largest dense"
           else -> preset.displayName
         },
+        sizeBytes = size.bytes,
         sizeLabel = size.label,
+        downloadBytes = preset.totalDownloadBytes(effectiveProfile),
         fits = DeviceFit.fitsInRam(size.bytes, device.totalRamBytes, drafterBytes = preset.drafter?.expectedBytes ?: 0L),
       )
     }
@@ -625,6 +653,7 @@ private fun DeviceStrip(device: DeviceProfile) {
 @Composable
 private fun BrowseCard(
   entry: BrowseEntry,
+  selectedProfile: PackProfile,
   isInstalled: Boolean,
   canGet: Boolean,
   onGet: () -> Unit,
@@ -649,7 +678,14 @@ private fun BrowseCard(
     ) {
       Text(entry.sizeLabel, style = AegonType.monoValue, color = c.text)
       if (entry.fits) AegonTag("Fits in RAM", color = c.ok) else AegonTag("Needs more RAM", color = c.warn)
-      AegonTag("${ByteFormat.formatModelSize(entry.preset.totalDownloadBytes)} download")
+      if (entry.preset.vulkanOnly) AegonTag("GPU only")
+      entry.preset.minFreeRamBytes?.let { minFree ->
+        AegonTag("≥ ${ByteFormat.formatModelSize(minFree)} free", color = c.warn)
+      }
+      if (entry.effectiveProfile != selectedProfile) {
+        AegonTag(entry.effectiveProfile.tag)
+      }
+      AegonTag("${ByteFormat.formatModelSize(entry.downloadBytes)} download")
     }
   }
 }
@@ -766,7 +802,7 @@ internal fun ProfileSheetContent(selected: PackProfile, onSelect: (PackProfile) 
       }
     }
     Text(
-      "Used for the next model you get. Models already on this device do not change.",
+      "Used for the next model you get. Catalog models that only ship q4 download q4 directly. Models already on this device do not change.",
       style = AegonType.caption,
       color = Aegon.colors.textMuted,
       modifier = Modifier.padding(top = 6.dp),

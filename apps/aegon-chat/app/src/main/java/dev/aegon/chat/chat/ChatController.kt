@@ -4,6 +4,7 @@ import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.ChatEngine
 import dev.aegon.chat.engine.EngineStats
 import dev.aegon.chat.engine.GenerationEvent
+import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.shortName
 import dev.aegon.chat.settings.AppSettings
@@ -501,9 +502,10 @@ class ChatController(
   }
 
   private suspend fun ensureLoaded(model: InstalledModel, settings: AppSettings): Backend {
+    val effectiveBackend = DeviceFit.resolveChatBackend(model.vulkanOnly, settings.backend)
     val desired = LoadedConfig(
       modelPath = model.file.absolutePath,
-      backend = settings.backend,
+      backend = effectiveBackend,
       contextSize = settings.contextSize,
       speculative = settings.speculativeDecoding,
     )
@@ -514,7 +516,7 @@ class ChatController(
 
     _engineStatus.value = ChatEngineStatus.Loading(
       modelName = model.displayName,
-      backend = settings.backend,
+      backend = effectiveBackend,
     )
     kvSynced = false
     hasSessionContent = false

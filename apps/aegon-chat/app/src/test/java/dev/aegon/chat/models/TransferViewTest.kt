@@ -114,13 +114,23 @@ class TransferViewTest {
   }
 
   @Test
-  fun anInstalledModelIsNeverReplacedByADownload() {
-    val spec = preset.toDownloadSpec()
-    val link = spec.copy(url = "https://example.com/${spec.fileName}")
-    assertEquals(DownloadStart.DOWNLOAD, DownloadStart.of(spec, targetExists = false, unfinishedSourceName = null))
-    assertEquals(DownloadStart.OPTIMIZE_EXISTING, DownloadStart.of(spec, targetExists = true, unfinishedSourceName = null))
-    assertEquals(DownloadStart.NAME_TAKEN, DownloadStart.of(link, targetExists = true, unfinishedSourceName = null))
-    assertEquals(DownloadStart.OPTIMIZE_EXISTING, DownloadStart.of(link, true, unfinishedSourceName = link.fileName))
+  fun anInstalledModelIsNeverReplacedByADownloadUnlessAllowed() {
+    val aegonSpec = preset.toDownloadSpec()
+    val ggufSpec = DownloadSpec(
+      url = "https://example.com/custom-Q4_K_M.gguf",
+      fileName = "custom-Q4_K_M.gguf",
+    )
+    assertEquals(DownloadStart.DOWNLOAD, DownloadStart.of(aegonSpec, targetExists = false, unfinishedSourceName = null))
+    assertEquals(DownloadStart.NAME_TAKEN, DownloadStart.of(aegonSpec, targetExists = true, unfinishedSourceName = null))
+    assertEquals(
+      DownloadStart.DOWNLOAD,
+      DownloadStart.of(aegonSpec, targetExists = true, unfinishedSourceName = null, allowReplace = true),
+    )
+    assertEquals(DownloadStart.NAME_TAKEN, DownloadStart.of(ggufSpec, targetExists = true, unfinishedSourceName = null))
+    assertEquals(
+      DownloadStart.OPTIMIZE_EXISTING,
+      DownloadStart.of(ggufSpec, targetExists = true, unfinishedSourceName = ggufSpec.fileName),
+    )
   }
 
   @Test
@@ -133,7 +143,7 @@ class TransferViewTest {
 
   @Test
   fun sourceIsTheOwnerOrTheHost() {
-    assertEquals("unsloth", TransferView.sourceOf(preset.url))
+    assertEquals("AegonInfer", TransferView.sourceOf(preset.url))
     assertEquals("example.com", TransferView.sourceOf("https://www.example.com/m/a.gguf"))
   }
 }

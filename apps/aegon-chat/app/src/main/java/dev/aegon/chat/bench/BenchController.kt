@@ -90,8 +90,8 @@ class BenchController(
     get() = _state.value.live?.run?.modelId
 
   fun start(model: BenchModel, processors: Set<BenchProcessor>): Job? {
-    if (isRunning || processors.isEmpty()) return null
-    val order = BenchProcessor.entries.filter { it in processors }
+    val order = BenchProcessor.entries.filter { it in processors && model.supports(it) }
+    if (isRunning || order.isEmpty()) return null
     val now = wallMs()
     val run = BenchRun(
       id = now,

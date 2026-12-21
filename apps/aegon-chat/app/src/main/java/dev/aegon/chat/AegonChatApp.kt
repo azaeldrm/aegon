@@ -48,6 +48,7 @@ import dev.aegon.chat.models.shortName
 import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
+import dev.aegon.chat.settings.HfTokenStore
 import dev.aegon.chat.settings.SettingsStore
 import dev.aegon.chat.settings.ThemeMode
 import java.io.File
@@ -176,6 +177,8 @@ class AegonChatApp : Application() {
   val device: DeviceProfile by lazy { DeviceProfile.read(this) }
   lateinit var settingsStore: SettingsStore
     private set
+  lateinit var hfTokenStore: HfTokenStore
+    private set
   lateinit var settings: StateFlow<AppSettings>
     private set
   lateinit var activeModelPreference: CachedActiveModelPreference
@@ -222,6 +225,7 @@ class AegonChatApp : Application() {
     }
 
     settingsStore = SettingsStore(this)
+    hfTokenStore = HfTokenStore(this)
     activeModelPreference = CachedActiveModelPreference(
       initialId = null,
       onPersist = { id ->
@@ -235,7 +239,9 @@ class AegonChatApp : Application() {
     )
     downloader = ModelDownloader(
       modelsDir = modelsDir,
-      httpClient = HttpUrlConnectionFetchClient(),
+      httpClient = HttpUrlConnectionFetchClient(
+        authTokenProvider = { hfTokenStore.getToken() },
+      ),
       freeSpaceProvider = ::availableModelsSpaceBytes,
     )
     packer = AegonPacker()
@@ -470,7 +476,8 @@ class AegonChatApp : Application() {
     }
     // A download replaces a file with the same name, and cancelling it removes that file.
     val target = File(modelsDir, spec.fileName)
-    when (DownloadStart.of(spec, target.exists(), state.unfinishedSourceName)) {
+    val allowReplace = replacesModelId != null && replacesModelId == spec.fileName
+    when (DownloadStart.of(spec, target.exists(), state.unfinishedSourceName, allowReplace = allowReplace)) {
       DownloadStart.DOWNLOAD -> Unit
       DownloadStart.OPTIMIZE_EXISTING -> {
         val origin = if (state.unfinishedSourceName == target.name) state.transferOrigin else TransferOrigin.EXISTING
@@ -484,6 +491,9 @@ class AegonChatApp : Application() {
         }
         return
       }
+    }
+    if (allowReplace && state.activeModel?.id == replacesModelId) {
+      chatController.releaseEngine()
     }
     replacingModelId = replacesModelId
     _modelManagerState.update {
@@ -506,7 +516,7 @@ class AegonChatApp : Application() {
   fun getImageSupport(model: InstalledModel, preset: ModelPreset) {
     val profile = PackProfile.fromTag(model.quantTag) ?: settings.value.profile
     startDownloadAndPack(
-      spec = preset.toDownloadSpec(),
+      spec = preset.toDownloadSpec(profile),
       packChoice = DownloadPackChoice.of(profile),
       replacesModelId = model.id,
     )
@@ -951,6 +961,14 @@ class AegonChatApp : Application() {
     appScope.launch { settingsStore.setDownloadPackChoice(choice) }
   }
 
+  fun updateHfToken(token: String) {
+    hfTokenStore.setToken(token)
+  }
+
+  fun clearHfToken() {
+    hfTokenStore.clear()
+  }
+
   internal fun onTransferStarted(control: PipelineControl, initialProgress: PipelineProgress) {
     activePipelineControl = control
     _modelManagerState.update {
@@ -1037,7 +1055,7 @@ class AegonChatApp : Application() {
     replacingModelId = null
 
     var finalFile = modelFile
-    var replacedOldActive = false
+    var replacedOldActive = replaceId != null && replaceId == modelFile.name && previousActive?.id == replaceId
     if (replaceId != null && replaceId != modelFile.name) {
       val oldFile = File(modelsDir, replaceId)
       if (oldFile.exists()) {

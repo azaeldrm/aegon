@@ -1,6 +1,7 @@
 package dev.aegon.chat.bench
 
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.ModelNaming
 import dev.aegon.chat.models.profileLabel
@@ -41,15 +42,26 @@ data class BenchModel(
   val name: String,
   val profile: String,
   val sizeBytes: Long,
+  val vulkanOnly: Boolean = false,
 ) {
   val badge: String?
     get() = ModelNaming.badge(name)
+
+  fun supports(processor: BenchProcessor): Boolean =
+    DeviceFit.supportsBackend(vulkanOnly, processor.backend)
 
   companion object {
     /** Null when parts of the model are missing, because it cannot run. */
     fun of(model: InstalledModel): BenchModel? =
       if (!model.completeShards) null
-      else BenchModel(model.id, model.file.absolutePath, model.shortName, model.profileLabel, model.sizeBytes)
+      else BenchModel(
+        id = model.id,
+        path = model.file.absolutePath,
+        name = model.shortName,
+        profile = model.profileLabel,
+        sizeBytes = model.sizeBytes,
+        vulkanOnly = model.vulkanOnly,
+      )
   }
 }
 

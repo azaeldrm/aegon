@@ -183,14 +183,21 @@ class DownloadPackPipeline(
     val fileFormat = ModelUrlValidator.formatForFileName(spec.fileName) ?: ModelFormat.GGUF
     val effectiveProfile: PackProfile? = if (fileFormat == ModelFormat.GGUF) packChoice.profile else null
     val visionSpec: VisionFileSpec? = if (effectiveProfile != null) spec.vision else null
-    val drafterSpec: DrafterSpec? = if (effectiveProfile != null && drafterRunner != null) spec.drafter else null
+    val drafterSpec: DrafterSpec? =
+      if ((fileFormat == ModelFormat.AEGON || effectiveProfile != null) && drafterRunner != null) {
+        spec.drafter
+      } else {
+        null
+      }
 
-    // Combined free-space check: remaining download of all files + packed .aegon output + headroom.
+    // Combined free-space check:
+    // - For GGUF + pack: remaining download of all files + packed .aegon output + headroom.
+    // - For direct .aegon: remaining download of .aegon (+ drafter if any) + headroom.
     val expectedBytes = spec.expectedBytes
     val visionExpectedBytes = visionSpec?.expectedBytes ?: 0L
     val drafterExpectedBytes = drafterSpec?.expectedBytes ?: 0L
     val combinedTotalBytes = expectedBytes?.let { it + visionExpectedBytes + drafterExpectedBytes }
-    if (expectedBytes != null && expectedBytes > 0L && effectiveProfile != null) {
+    if (expectedBytes != null && expectedBytes > 0L && (effectiveProfile != null || fileFormat == ModelFormat.AEGON)) {
       val mainPending = pendingBytesProvider(spec.fileName).coerceAtLeast(0L)
       val visionAlready = if (visionSpec != null) {
         val existingVision = File(modelsDir, visionSpec.fileName)
@@ -209,19 +216,24 @@ class DownloadPackPipeline(
       }
       val totalDownload = expectedBytes + visionExpectedBytes + drafterExpectedBytes
       val alreadyDownloaded = (mainPending + visionAlready + drafterAlready).coerceIn(0L, totalDownload)
-      val needed = PackNaming.requiredFreeBytesForDownloadAndPack(
-        ggufTotalBytes = expectedBytes,
-        alreadyDownloadedBytes = alreadyDownloaded,
-        profile = effectiveProfile,
-        headroomBytes = headroomBytes,
-        visionTotalBytes = visionExpectedBytes,
-        drafterTotalBytes = drafterExpectedBytes,
-      )
+      val needed = if (effectiveProfile != null) {
+        PackNaming.requiredFreeBytesForDownloadAndPack(
+          ggufTotalBytes = expectedBytes,
+          alreadyDownloadedBytes = alreadyDownloaded,
+          profile = effectiveProfile,
+          headroomBytes = headroomBytes,
+          visionTotalBytes = visionExpectedBytes,
+          drafterTotalBytes = drafterExpectedBytes,
+        )
+      } else {
+        (totalDownload - alreadyDownloaded).coerceAtLeast(0L) + headroomBytes
+      }
       val available = freeSpaceProvider()
       if (available < needed) {
+        val actionText = if (effectiveProfile != null) "download and optimize" else "download"
         return PipelineResult.Failed(
           stage = PipelineStage.DOWNLOADING,
-          message = "Not enough free storage to download and optimize this model. " +
+          message = "Not enough free storage to $actionText this model. " +
             "Need ${ByteFormat.formatBytes(needed)}, ${ByteFormat.formatBytes(available)} available.",
           canResumeDownload = false,
           failedSpec = spec,
@@ -455,7 +467,25 @@ class DownloadPackPipeline(
 
     if (effectiveProfile == null) {
       if (fileFormat == ModelFormat.AEGON) {
-        DrafterStorage.deleteDrafterForModel(downloadedFile)
+        var drafterPromoted = false
+        if (drafterSpec != null && drafterCompleted) {
+          val stageDir = DrafterStorage.stagingDir(modelsDir, drafterSpec.id)
+          if (DrafterStorage.isCompleteStagingDir(stageDir, drafterSpec)) {
+            drafterPromoted = DrafterStorage.promoteStagingToModel(
+              modelsDir = modelsDir,
+              spec = drafterSpec,
+              targetAegonFile = downloadedFile,
+              sourceGgufFileName = spec.fileName,
+              catalog = catalog,
+            )
+            if (!drafterPromoted) {
+              warnLog("Could not move staged drafter ${drafterSpec.id} into place for ${downloadedFile.name}")
+            }
+          }
+        }
+        if (!drafterPromoted) {
+          DrafterStorage.deleteDrafterForModel(downloadedFile)
+        }
       }
       return PipelineResult.Installed(
         modelFile = downloadedFile,

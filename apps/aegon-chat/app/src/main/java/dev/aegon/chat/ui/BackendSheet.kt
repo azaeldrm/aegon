@@ -7,6 +7,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.aegon.chat.R
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.models.DeviceFit
 import dev.aegon.chat.ui.components.OptionGroup
 import dev.aegon.chat.ui.components.OptionRow
 import dev.aegon.chat.ui.components.SheetBody
@@ -55,23 +56,34 @@ private val BACKENDS = listOf(
 fun BackendSheetContent(
   selected: Backend,
   modelLabel: String?,
+  vulkanOnly: Boolean = false,
   onSelect: (Backend) -> Unit,
 ) {
   SheetBody(title = "Backend", subtitle = modelLabel) {
     OptionGroup {
       BACKENDS.forEach { option ->
+        val supported = DeviceFit.supportsBackend(vulkanOnly, option.backend)
         OptionRow(
           name = option.backend.name,
-          tag = option.tag,
-          description = option.about,
+          tag = if (supported) option.tag else "GPU only",
+          description = if (supported) {
+            option.about
+          } else {
+            "Not supported for this model. Use Vulkan GPU."
+          },
           selected = option.backend == selected,
           onClick = { onSelect(option.backend) },
           icon = option.icon,
+          enabled = supported,
         )
       }
     }
     Text(
-      "Changing it reloads the model on the next turn.",
+      if (vulkanOnly) {
+        "This model runs on Vulkan GPU only — its weights do not fit the Hexagon NPU."
+      } else {
+        "Changing it reloads the model on the next turn."
+      },
       style = AegonType.caption,
       color = Aegon.colors.textMuted,
       modifier = Modifier.padding(top = 6.dp),
