@@ -465,6 +465,307 @@ pub fn run_vulkan_probe() -> String {
     out
 }
 
+type PfnMapMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *mut *mut c_void) -> VkResult;
+type PfnUnmapMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory);
+type PfnDestroyBuffer = unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void);
+type PfnFreeMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void);
+type PfnDestroyDevice = unsafe extern "C" fn(VkDevice, *const c_void);
+type PfnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
+
+/// RAII mapped Vulkan `HOST_VISIBLE | HOST_COHERENT` buffer (preferring `DEVICE_LOCAL` on UMA
+/// GPUs like Adreno) for testing direct I/O into GPU-mapped memory.
+pub struct VkMappedHostBuf {
+    inst: VkInstance,
+    dev: VkDevice,
+    buf: VkBuffer,
+    mem: VkDeviceMemory,
+    ptr: *mut u8,
+    len: usize,
+    device_name: String,
+    mem_flags: VkFlags,
+    unmap_mem: PfnUnmapMemory,
+    destroy_buf: PfnDestroyBuffer,
+    free_mem: PfnFreeMemory,
+    destroy_dev: PfnDestroyDevice,
+    destroy_inst: PfnDestroyInstance,
+}
+
+impl VkMappedHostBuf {
+    pub fn alloc(size: usize) -> Result<Self, String> {
+        type FnCreateInstance = unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> VkResult;
+        type FnEnumPhysDevs = unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
+        type FnGetPhysProps2 = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
+        type FnGetQueueProps = unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
+        type FnGetMemProps = unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+        type FnCreateDevice = unsafe extern "C" fn(VkPhysicalDevice, *const VkDeviceCreateInfo, *const c_void, *mut VkDevice) -> VkResult;
+        type FnCreateBuffer = unsafe extern "C" fn(VkDevice, *const VkBufferCreateInfo, *const c_void, *mut VkBuffer) -> VkResult;
+        type FnGetBufMemReqs = unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements);
+        type FnAllocMem = unsafe extern "C" fn(VkDevice, *const VkMemoryAllocateInfo, *const c_void, *mut VkDeviceMemory) -> VkResult;
+        type FnBindBufMem = unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) -> VkResult;
+
+        let mut lib = ptr::null_mut();
+        for cand in ["libvulkan.so.1", "libvulkan.so"] {
+            let c = CString::new(cand).unwrap();
+            let h = unsafe { dlopen(c.as_ptr(), RTLD_NOW) };
+            if !h.is_null() {
+                lib = h;
+                break;
+            }
+        }
+        if lib.is_null() {
+            return Err("dlopen(libvulkan.so.1 / libvulkan.so) failed".into());
+        }
+        let sym = CString::new("vkGetInstanceProcAddr").unwrap();
+        let p = unsafe { dlsym(lib, sym.as_ptr()) };
+        if p.is_null() {
+            return Err("dlsym(vkGetInstanceProcAddr) failed".into());
+        }
+        let get_addr: PfnGetInstanceProcAddr = unsafe { std::mem::transmute(p) };
+
+        let create_instance: FnCreateInstance = unsafe { vk_fn(get_addr, ptr::null_mut(), "vkCreateInstance")? };
+        let app_name = CString::new("aegon-io-probe").unwrap();
+        let app_info = VkApplicationInfo {
+            s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+            p_next: ptr::null(),
+            p_application_name: app_name.as_ptr(),
+            application_version: 1,
+            p_engine_name: app_name.as_ptr(),
+            engine_version: 1,
+            api_version: vk_make_api_version(0, 1, 1, 0),
+        };
+        let inst_ci = VkInstanceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            p_application_info: &app_info,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: ptr::null(),
+        };
+        let mut inst: VkInstance = ptr::null_mut();
+        let rc = unsafe { create_instance(&inst_ci, ptr::null(), &mut inst) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkCreateInstance failed: {rc}"));
+        }
+
+        let destroy_inst: PfnDestroyInstance = unsafe { vk_fn(get_addr, inst, "vkDestroyInstance")? };
+        let enum_phys: FnEnumPhysDevs = unsafe { vk_fn(get_addr, inst, "vkEnumeratePhysicalDevices")? };
+        let get_props2: FnGetPhysProps2 = unsafe { vk_fn(get_addr, inst, "vkGetPhysicalDeviceProperties2")? };
+        let get_qprops: FnGetQueueProps = unsafe { vk_fn(get_addr, inst, "vkGetPhysicalDeviceQueueFamilyProperties")? };
+        let get_mprops: FnGetMemProps = unsafe { vk_fn(get_addr, inst, "vkGetPhysicalDeviceMemoryProperties")? };
+        let create_dev: FnCreateDevice = unsafe { vk_fn(get_addr, inst, "vkCreateDevice")? };
+        let destroy_dev: PfnDestroyDevice = unsafe { vk_fn(get_addr, inst, "vkDestroyDevice")? };
+        let create_buf: FnCreateBuffer = unsafe { vk_fn(get_addr, inst, "vkCreateBuffer")? };
+        let destroy_buf: PfnDestroyBuffer = unsafe { vk_fn(get_addr, inst, "vkDestroyBuffer")? };
+        let get_buf_reqs: FnGetBufMemReqs = unsafe { vk_fn(get_addr, inst, "vkGetBufferMemoryRequirements")? };
+        let alloc_mem: FnAllocMem = unsafe { vk_fn(get_addr, inst, "vkAllocateMemory")? };
+        let free_mem: PfnFreeMemory = unsafe { vk_fn(get_addr, inst, "vkFreeMemory")? };
+        let bind_buf: FnBindBufMem = unsafe { vk_fn(get_addr, inst, "vkBindBufferMemory")? };
+        let map_mem: PfnMapMemory = unsafe { vk_fn(get_addr, inst, "vkMapMemory")? };
+        let unmap_mem: PfnUnmapMemory = unsafe { vk_fn(get_addr, inst, "vkUnmapMemory")? };
+
+        let mut count = 0u32;
+        unsafe { enum_phys(inst, &mut count, ptr::null_mut()) };
+        if count == 0 {
+            unsafe { destroy_inst(inst, ptr::null()) };
+            return Err("no Vulkan physical devices".into());
+        }
+        let mut devs = vec![ptr::null_mut(); count as usize];
+        unsafe { enum_phys(inst, &mut count, devs.as_mut_ptr()) };
+        let dev_idx = std::env::var("AEGON_VK_DEVICE")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&i| i < devs.len())
+            .unwrap_or(0);
+        let phys = devs[dev_idx];
+
+        let mut props2 = VkPhysicalDeviceProperties2 {
+            s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            p_next: ptr::null_mut(),
+            properties: unsafe { std::mem::zeroed() },
+        };
+        unsafe { get_props2(phys, &mut props2) };
+        let device_name = unsafe { CStr::from_ptr(props2.properties.device_name.as_ptr()) }
+            .to_string_lossy()
+            .into_owned();
+
+        let mut qcnt = 0u32;
+        unsafe { get_qprops(phys, &mut qcnt, ptr::null_mut()) };
+        let mut qprops = vec![unsafe { std::mem::zeroed::<VkQueueFamilyProperties>() }; qcnt as usize];
+        unsafe { get_qprops(phys, &mut qcnt, qprops.as_mut_ptr()) };
+        let qfam = qprops
+            .iter()
+            .position(|q| (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
+            .unwrap_or(0) as u32;
+
+        let prio = 1.0f32;
+        let qci = VkDeviceQueueCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_family_index: qfam,
+            queue_count: 1,
+            p_queue_priorities: &prio,
+        };
+        let dci = VkDeviceCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            queue_create_info_count: 1,
+            p_queue_create_infos: &qci,
+            enabled_layer_count: 0,
+            pp_enabled_layer_names: ptr::null(),
+            enabled_extension_count: 0,
+            pp_enabled_extension_names: ptr::null(),
+            p_enabled_features: ptr::null(),
+        };
+        let mut dev: VkDevice = ptr::null_mut();
+        let rc = unsafe { create_dev(phys, &dci, ptr::null(), &mut dev) };
+        if rc != VK_SUCCESS {
+            unsafe { destroy_inst(inst, ptr::null()) };
+            return Err(format!("vkCreateDevice failed: {rc}"));
+        }
+
+        let bci = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            size: size as VkDeviceSize,
+            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            sharing_mode: 0,
+            queue_family_index_count: 0,
+            p_queue_family_indices: ptr::null(),
+        };
+        let mut buf: VkBuffer = 0;
+        let rc = unsafe { create_buf(dev, &bci, ptr::null(), &mut buf) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                destroy_dev(dev, ptr::null());
+                destroy_inst(inst, ptr::null());
+            }
+            return Err(format!("vkCreateBuffer failed: {rc}"));
+        }
+
+        let mut reqs: VkMemoryRequirements = unsafe { std::mem::zeroed() };
+        unsafe { get_buf_reqs(dev, buf, &mut reqs) };
+
+        let mut mprops: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
+        unsafe { get_mprops(phys, &mut mprops) };
+
+        let uma_flags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let host_flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        let find_mem = |req_flags: VkFlags| -> Option<(u32, VkFlags)> {
+            for i in 0..mprops.memory_type_count {
+                if (reqs.memory_type_bits & (1u32 << i)) != 0 {
+                    let f = mprops.memory_types[i as usize].property_flags;
+                    if (f & req_flags) == req_flags {
+                        return Some((i, f));
+                    }
+                }
+            }
+            None
+        };
+        let Some((mem_idx, mem_flags)) = find_mem(uma_flags).or_else(|| find_mem(host_flags)) else {
+            unsafe {
+                destroy_buf(dev, buf, ptr::null());
+                destroy_dev(dev, ptr::null());
+                destroy_inst(inst, ptr::null());
+            }
+            return Err("no HOST_VISIBLE|HOST_COHERENT memory type".into());
+        };
+
+        let mai = VkMemoryAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            p_next: ptr::null(),
+            allocation_size: reqs.size,
+            memory_type_index: mem_idx,
+        };
+        let mut mem: VkDeviceMemory = 0;
+        let rc = unsafe { alloc_mem(dev, &mai, ptr::null(), &mut mem) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                destroy_buf(dev, buf, ptr::null());
+                destroy_dev(dev, ptr::null());
+                destroy_inst(inst, ptr::null());
+            }
+            return Err(format!("vkAllocateMemory failed: {rc}"));
+        }
+        let rc = unsafe { bind_buf(dev, buf, mem, 0) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                free_mem(dev, mem, ptr::null());
+                destroy_buf(dev, buf, ptr::null());
+                destroy_dev(dev, ptr::null());
+                destroy_inst(inst, ptr::null());
+            }
+            return Err(format!("vkBindBufferMemory failed: {rc}"));
+        }
+        let mut mapped: *mut c_void = ptr::null_mut();
+        let rc = unsafe { map_mem(dev, mem, 0, size as VkDeviceSize, 0, &mut mapped) };
+        if rc != VK_SUCCESS || mapped.is_null() {
+            unsafe {
+                free_mem(dev, mem, ptr::null());
+                destroy_buf(dev, buf, ptr::null());
+                destroy_dev(dev, ptr::null());
+                destroy_inst(inst, ptr::null());
+            }
+            return Err(format!("vkMapMemory failed: {rc}"));
+        }
+
+        Ok(Self {
+            inst,
+            dev,
+            buf,
+            mem,
+            ptr: mapped.cast(),
+            len: size,
+            device_name,
+            mem_flags,
+            unmap_mem,
+            destroy_buf,
+            free_mem,
+            destroy_dev,
+            destroy_inst,
+        })
+    }
+
+    #[inline]
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    #[inline]
+    pub fn mem_flags(&self) -> u32 {
+        self.mem_flags
+    }
+
+    #[inline]
+    pub fn is_device_local(&self) -> bool {
+        (self.mem_flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for VkMappedHostBuf {
+    fn drop(&mut self) {
+        unsafe {
+            (self.unmap_mem)(self.dev, self.mem);
+            (self.destroy_buf)(self.dev, self.buf, ptr::null());
+            (self.free_mem)(self.dev, self.mem, ptr::null());
+            (self.destroy_dev)(self.dev, ptr::null());
+            (self.destroy_inst)(self.inst, ptr::null());
+        }
+    }
+}
+
 fn run_vulkan_inner(get_addr: PfnGetInstanceProcAddr, out: &mut String) -> Result<(), String> {
     type FnCreateInstance = unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> VkResult;
     type FnDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);

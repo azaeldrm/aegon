@@ -51,6 +51,21 @@ fun interface PackProgressListener {
     fun onProgress(fraction: Float, stage: String): Boolean
 }
 
+/**
+ * Tracks whether [AegonNative] has loaded `libaegon.so` so lifecycle callbacks like
+ * `Application.onTrimMemory` can skip triggering `dlopen` when no model has been loaded yet.
+ */
+object AegonNativeLoadState {
+    @Volatile
+    var isLoaded: Boolean = false
+        internal set
+
+    fun trimMemoryIfLoaded(level: Int): Long {
+        if (!isLoaded) return 0L
+        return AegonNative.nativeTrimMemory(level)
+    }
+}
+
 object AegonNative {
     const val BACKEND_AUTO = 0
     const val BACKEND_CPU = 1
@@ -73,11 +88,25 @@ object AegonNative {
 
     const val IMAGE_MARKER = "<__aegon_image__>"
 
+    const val TRIM_LEVEL_MODERATE = 10
+    const val TRIM_LEVEL_UI_HIDDEN = 20
+    const val TRIM_LEVEL_BACKGROUND = 40
+    const val TRIM_LEVEL_COMPLETE = 80
+
     init {
         // Load libaegon.so first so its C ABI symbols are resolved before libaegon_jni.so loads.
         System.loadLibrary("aegon")
         System.loadLibrary("aegon_jni")
+        AegonNativeLoadState.isLoaded = true
     }
+
+    /**
+     * Releases reclaimable T2 MoE expert RAM chunks across active native sessions.
+     * Levels >= [TRIM_LEVEL_BACKGROUND] (40) drop all T2 chunks immediately.
+     * Returns total bytes freed.
+     */
+    @JvmStatic
+    external fun nativeTrimMemory(level: Int): Long
 
     @JvmStatic
     external fun nativeSetEnv(name: String, value: String?, overwrite: Boolean): Boolean
