@@ -18,17 +18,19 @@ use aegon_core::handoff::{
     f16_head_major_to_q8g32, q8g32_to_f16_head_major,
 };
 use aegon_core::moe_cache::{
-    CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
-    GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision, TURN_HEADROOM_MIN_BYTES,
-    check_mandatory_pinned_for_mem, effective_mem_at_load, plan_slabs_pinned_for_mem,
-    read_system_memory, recheck_pinned_headroom,
+    CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
+    ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision,
+    TURN_HEADROOM_MIN_BYTES, check_mandatory_pinned_for_mem, effective_mem_at_load,
+    plan_slabs_pinned_for_mem, read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prefetch::{
     DirectExpertFile, DirectIoStatsSnapshot, DirectReadReq, LOGITS_HASH_INIT, PrefetchJob,
     PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus, logits_hash_env_enabled,
     logits_hash_fold, open_direct_expert_file_for_weights, predict_router_topk_with_scores,
+    swap_or_demote_ram_tier, try_promote_from_ram_tier,
 };
 use aegon_core::moe_prof;
+use aegon_core::moe_ram_tier::{MoeRamTier, RamTierStats};
 use aegon_core::quant::{
     q2_g32_scales_offset, q2_g32_total_bytes, q2_g64_scales_offset, q2_g64_total_bytes,
     quantize_act_q8_g32,
@@ -214,15 +216,24 @@ struct VkExpertCache {
     miss_chunk_cap: usize,
     slot_stride: usize,
     cache: ExpertCache,
-    // L+1 async lookahead + optional single-thread big-core O_DIRECT I/O worker
+    // L+1 async lookahead + optional single-thread big-core O_DIRECT I/O worker + reclaimable T2 RAM tier
     lookahead: bool,
     direct_file: Option<DirectExpertFile>,
+    ram_tier: Option<Arc<MoeRamTier>>,
+    layer_payload_bytes: Vec<usize>,
     prefetch_pool: Option<PrefetchPool>,
     prefetch_staging: VkBuf, // Host-visible dGPU prefetch staging ring (256B on UMA or lookahead off)
     slot_to_pf_stg: Vec<u16>,
+    slot_pf_from_t2: Vec<bool>,
+    slot_uma_t2_filled: Vec<bool>,
     pf_stg_busy: [bool; VK_PREFETCH_STG_SLOTS],
     pf_stg_to_release: Vec<usize>,
     active_pf_slots: Vec<(usize, usize)>, // (slot, target_layer)
+    // dGPU-only readback staging for demoting evicted VRAM slots into T2 (256B on UMA or T2 off)
+    demote_staging: VkBuf,
+    demote_cap: usize,
+    slot_pending_demote: Vec<Option<(ExpertKey, u8)>>,
+    in_flight_demotes: Vec<(ExpertKey, u8, usize)>, // (old_key, old_freq, demote_stg_off)
 }
 
 struct VkCacheLayoutPlan {
@@ -282,9 +293,11 @@ impl VkExpertCache {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_plan(
         vk: Arc<VkContext>,
         weights: &WeightSource,
+        expert_names: &[ExpertNames],
         num_layers: usize,
         num_experts: usize,
         top_k: usize,
@@ -348,9 +361,40 @@ impl VkExpertCache {
         let cap = slot_locs.len();
         let cache = ExpertCache::new(ExpertCacheConfig::new(num_layers, num_experts, top_k, cap));
 
+        let layer_payload_bytes: Vec<usize> = expert_names
+            .iter()
+            .map(|en| en.gate_bytes + en.up_bytes + en.down_bytes)
+            .collect();
+        let total_model_experts = num_layers.saturating_mul(num_experts);
+        let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
+        let ram_tier = MoeRamTier::from_env(
+            num_layers,
+            num_experts,
+            slot_stride,
+            experts_not_in_t1,
+            direct_file.is_some(),
+        );
+
         let prefetch_staging = match vk.alloc_buffer(pf_stg_bytes, true) {
             Ok(b) => b,
             Err(e) => {
+                vk.free_buffer(staging);
+                for s in slabs.drain(..) {
+                    vk.free_buffer(s);
+                }
+                return Err(e);
+            }
+        };
+        let (demote_cap, demote_stg_bytes) = if !vk.is_uma && ram_tier.is_some() {
+            let dc = miss_chunk_cap.saturating_add(VK_PREFETCH_STG_SLOTS);
+            (dc, dc.saturating_mul(slot_stride))
+        } else {
+            (0, 256)
+        };
+        let demote_staging = match vk.alloc_buffer(demote_stg_bytes, true) {
+            Ok(b) => b,
+            Err(e) => {
+                vk.free_buffer(prefetch_staging);
                 vk.free_buffer(staging);
                 for s in slabs.drain(..) {
                     vk.free_buffer(s);
@@ -378,13 +422,208 @@ impl VkExpertCache {
             cache,
             lookahead,
             direct_file,
+            ram_tier,
+            layer_payload_bytes,
             prefetch_pool,
             prefetch_staging,
             slot_to_pf_stg: vec![u16::MAX; cap],
+            slot_pf_from_t2: vec![false; cap],
+            slot_uma_t2_filled: vec![false; cap],
             pf_stg_busy: [false; VK_PREFETCH_STG_SLOTS],
             pf_stg_to_release: Vec::with_capacity(VK_PREFETCH_STG_SLOTS),
             active_pf_slots: Vec::with_capacity(VK_PREFETCH_STG_SLOTS * 2),
+            demote_staging,
+            demote_cap,
+            slot_pending_demote: vec![None; cap],
+            in_flight_demotes: Vec::with_capacity(demote_cap),
         })
+    }
+
+    #[inline]
+    fn payload_len_for_layer(&self, layer: usize) -> usize {
+        self.layer_payload_bytes
+            .get(layer)
+            .copied()
+            .unwrap_or(self.slot_stride)
+    }
+
+    #[inline]
+    fn ram_tier_stats(&self) -> Option<RamTierStats> {
+        self.ram_tier.as_ref().map(|t| t.stats())
+    }
+
+    #[inline]
+    fn check_t2_pressure_now(&self, pinned_bytes: u64) -> usize {
+        self.ram_tier
+            .as_ref()
+            .map(|t| t.check_pressure_now(pinned_bytes))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn maybe_check_t2_pressure(&self, pinned_bytes: u64) -> usize {
+        self.ram_tier
+            .as_ref()
+            .map(|t| t.maybe_check_pressure(pinned_bytes))
+            .unwrap_or(0)
+    }
+
+    /// On dGPU with T2 enabled, issue `cmd_copy(slab -> demote_staging)` for any evicted VRAM
+    /// slots about to be overwritten by `stg_copies`/`pf_stg_copies`, followed by a transfer
+    /// barrier so readback completes before the overwrite. No-op on UMA or when T2 is disabled.
+    fn record_dgpu_demote_copies(
+        &mut self,
+        stg_copies: &[(usize, usize, usize, usize)],
+        pf_stg_copies: &[(usize, usize, usize, usize)],
+    ) {
+        if self.vk.is_uma || self.ram_tier.is_none() || self.demote_cap == 0 {
+            return;
+        }
+        debug_assert!(self.in_flight_demotes.is_empty());
+        let stride = self.slot_stride;
+        let mut demote_idx = 0usize;
+        for &(_, dst_slab, dst_off, slot) in stg_copies.iter().chain(pf_stg_copies.iter()) {
+            if let Some((old_key, old_freq)) = self.slot_pending_demote[slot].take()
+                && demote_idx < self.demote_cap
+            {
+                let demote_off = demote_idx * stride;
+                self.vk.cmd_copy(
+                    &self.slabs[dst_slab],
+                    dst_off,
+                    &self.demote_staging,
+                    demote_off,
+                    stride,
+                );
+                self.in_flight_demotes.push((old_key, old_freq, demote_off));
+                demote_idx += 1;
+            }
+        }
+        if !self.in_flight_demotes.is_empty() {
+            self.vk.barrier_transfer();
+        }
+    }
+
+    /// After `vk.wait_fence()` completes a GPU batch that ran [`Self::record_dgpu_demote_copies`],
+    /// copy each read-back evicted expert from `demote_staging` into T2, checking `cache.peek`
+    /// so we never create a duplicate with T1.
+    fn finish_dgpu_demotes(&mut self) {
+        if self.in_flight_demotes.is_empty() {
+            return;
+        }
+        let Some(ref t2) = self.ram_tier else {
+            self.in_flight_demotes.clear();
+            return;
+        };
+        let slot_stride = self.slot_stride;
+        for (old_key, old_freq, demote_off) in self.in_flight_demotes.drain(..) {
+            if self
+                .cache
+                .peek(old_key.layer as usize, old_key.expert)
+                .is_some()
+            {
+                continue;
+            }
+            let old_len = self
+                .layer_payload_bytes
+                .get(old_key.layer as usize)
+                .copied()
+                .unwrap_or(slot_stride);
+            let src = unsafe {
+                std::slice::from_raw_parts(self.demote_staging.mapped.add(demote_off), old_len)
+            };
+            let _ = t2.demote(old_key, src, old_freq);
+        }
+    }
+
+    /// Two-pass UMA T2 resolution for a set of `(caller_idx, slot, eid)` misses:
+    /// resolves T2-present keys first (swap/take_into) so demoting T2-miss victims can never
+    /// self-evict a sibling T2 hit in the same layer/wave!
+    fn resolve_uma_misses_against_t2(
+        &self,
+        layer: usize,
+        payload_bytes: usize,
+        misses: &[(usize, usize, u32)],
+        evictions: &[EvictedSlot],
+        filled: &mut [bool],
+    ) {
+        let Some(ref t2) = self.ram_tier else {
+            return;
+        };
+        let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
+
+        for &(ci, slot, eid) in misses {
+            let new_key = ExpertKey::new(layer, eid);
+            if !t2.contains(new_key) {
+                continue;
+            }
+            let (dst_slab, dst_off) = self.slot_locs[slot];
+            let slot_buf = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.slabs[dst_slab].mapped.add(dst_off),
+                    self.slot_stride,
+                )
+            };
+            let hit = if let Some(ev) = find_ev(slot) {
+                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                swap_or_demote_ram_tier(
+                    Some(t2.as_ref()),
+                    ev.key,
+                    ev.freq,
+                    old_len,
+                    new_key,
+                    payload_bytes,
+                    slot_buf,
+                    false,
+                )
+            } else {
+                try_promote_from_ram_tier(
+                    Some(t2.as_ref()),
+                    new_key,
+                    &mut slot_buf[..payload_bytes],
+                    false,
+                )
+            };
+            if hit {
+                filled[ci] = true;
+            }
+        }
+
+        for &(ci, slot, eid) in misses {
+            if filled[ci] {
+                continue;
+            }
+            let new_key = ExpertKey::new(layer, eid);
+            let (dst_slab, dst_off) = self.slot_locs[slot];
+            let slot_buf = unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.slabs[dst_slab].mapped.add(dst_off),
+                    self.slot_stride,
+                )
+            };
+            let hit = if let Some(ev) = find_ev(slot) {
+                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                swap_or_demote_ram_tier(
+                    Some(t2.as_ref()),
+                    ev.key,
+                    ev.freq,
+                    old_len,
+                    new_key,
+                    payload_bytes,
+                    slot_buf,
+                    false,
+                )
+            } else {
+                try_promote_from_ram_tier(
+                    Some(t2.as_ref()),
+                    new_key,
+                    &mut slot_buf[..payload_bytes],
+                    false,
+                )
+            };
+            if hit {
+                filled[ci] = true;
+            }
+        }
     }
 
     #[inline]
@@ -476,9 +715,35 @@ impl VkExpertCache {
     fn cancel_all_prefetches(&mut self) {
         if let Some(pool) = &self.prefetch_pool {
             for (slot, _) in self.active_pf_slots.drain(..) {
-                let _ = pool.cancel_and_wait(slot);
-                self.cache.prefetch_cancel(slot);
+                let from_t2 = self.slot_pf_from_t2[slot];
+                self.slot_pf_from_t2[slot] = false;
+                if !from_t2 {
+                    let _ = pool.cancel_and_wait(slot);
+                }
+                self.slot_pending_demote[slot] = None;
                 let s = self.slot_to_pf_stg[slot];
+                if from_t2
+                    && s != u16::MAX
+                    && let Some(ref t2) = self.ram_tier
+                    && let Some(key) = self.cache.slot_key(slot)
+                {
+                    let len = self
+                        .layer_payload_bytes
+                        .get(key.layer as usize)
+                        .copied()
+                        .unwrap_or(self.slot_stride);
+                    let freq = self.cache.freq_estimate(key);
+                    let src = unsafe {
+                        std::slice::from_raw_parts(
+                            self.prefetch_staging
+                                .mapped
+                                .add((s as usize) * self.slot_stride),
+                            len,
+                        )
+                    };
+                    let _ = t2.demote(key, src, freq);
+                }
+                self.cache.prefetch_cancel(slot);
                 if s != u16::MAX {
                     self.slot_to_pf_stg[slot] = u16::MAX;
                     self.pf_stg_busy[s as usize] = false;
@@ -486,13 +751,15 @@ impl VkExpertCache {
             }
             pool.drain_all();
         }
+        self.in_flight_demotes.clear();
         self.release_pf_staging();
     }
 
     /// Retire unconsumed prefetches from layers `<= cur_layer`:
     /// - On UMA: completed prefetches move to `Ready` in Probation (preserving future-token hits!).
     /// - On dGPU: unconsumed prefetches for `target_layer <= cur_layer` are cancelled to free
-    ///   staging slots and avoid wasted GPU `cmd_copy` bandwidth.
+    ///   staging slots and avoid wasted GPU `cmd_copy` bandwidth (returning T2-sourced experts
+    ///   back to T2 so mispredicted lookaheads do not discard warm T2 entries).
     fn retire_stale_prefetches(&mut self, cur_layer: usize) {
         let Some(pool) = &self.prefetch_pool else {
             return;
@@ -527,9 +794,35 @@ impl VkExpertCache {
                     }
                 }
             } else if target_layer <= cur_layer {
-                let _ = pool.cancel_and_wait(slot);
-                self.cache.prefetch_cancel(slot);
+                let from_t2 = self.slot_pf_from_t2[slot];
+                self.slot_pf_from_t2[slot] = false;
+                if !from_t2 {
+                    let _ = pool.cancel_and_wait(slot);
+                }
+                self.slot_pending_demote[slot] = None;
                 let s = self.slot_to_pf_stg[slot];
+                if from_t2
+                    && s != u16::MAX
+                    && let Some(ref t2) = self.ram_tier
+                    && let Some(key) = self.cache.slot_key(slot)
+                {
+                    let len = self
+                        .layer_payload_bytes
+                        .get(key.layer as usize)
+                        .copied()
+                        .unwrap_or(self.slot_stride);
+                    let freq = self.cache.freq_estimate(key);
+                    let src = unsafe {
+                        std::slice::from_raw_parts(
+                            self.prefetch_staging
+                                .mapped
+                                .add((s as usize) * self.slot_stride),
+                            len,
+                        )
+                    };
+                    let _ = t2.demote(key, src, freq);
+                }
+                self.cache.prefetch_cancel(slot);
                 if s != u16::MAX {
                     self.slot_to_pf_stg[slot] = u16::MAX;
                     self.pf_stg_busy[s as usize] = false;
@@ -571,7 +864,10 @@ impl VkExpertCache {
                 0
             };
 
-            let Some(slot) = self.cache.prefetch_reserve(target_layer, eid_u32) else {
+            let Some((slot, ev_opt)) = self
+                .cache
+                .prefetch_reserve_with_eviction(target_layer, eid_u32)
+            else {
                 continue;
             };
             let (slab_idx, byte_off) = self.slot_locs[slot];
@@ -580,6 +876,51 @@ impl VkExpertCache {
             } else {
                 unsafe { self.prefetch_staging.mapped.add(stg_idx * self.slot_stride) }
             };
+
+            // Lookup order on a T1 miss: T2 hit -> memcpy (and free T2 copy); else flash.
+            if let Some(ref t2) = self.ram_tier {
+                let new_key = ExpertKey::new(target_layer, eid_u32);
+                if is_uma {
+                    let slot_buf = unsafe { std::slice::from_raw_parts_mut(dst, self.slot_stride) };
+                    let hit = if let Some(ev) = ev_opt {
+                        let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                        swap_or_demote_ram_tier(
+                            Some(t2.as_ref()),
+                            ev.key,
+                            ev.freq,
+                            old_len,
+                            new_key,
+                            total_len,
+                            slot_buf,
+                            true,
+                        )
+                    } else {
+                        try_promote_from_ram_tier(
+                            Some(t2.as_ref()),
+                            new_key,
+                            &mut slot_buf[..total_len],
+                            true,
+                        )
+                    };
+                    if hit {
+                        self.cache.prefetch_complete(slot);
+                        continue;
+                    }
+                } else {
+                    if let Some(ev) = ev_opt {
+                        self.slot_pending_demote[slot] = Some((ev.key, ev.freq));
+                    }
+                    let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, total_len) };
+                    if try_promote_from_ram_tier(Some(t2.as_ref()), new_key, dst_slice, true) {
+                        self.pf_stg_busy[stg_idx] = true;
+                        self.slot_to_pf_stg[slot] = stg_idx as u16;
+                        self.slot_pf_from_t2[slot] = true;
+                        self.active_pf_slots.push((slot, target_layer));
+                        continue;
+                    }
+                }
+            }
+
             let (src, job_len) = if let Some(ref df) = self.direct_file
                 && en.is_aegon_q2()
                 && let Ok(loc) = Self::expert_aegon_loc(weights, target_layer, en, eid)
@@ -599,6 +940,7 @@ impl VkExpertCache {
                 let Ok((g_src, u_src, d_src)) =
                     Self::expert_src_ptrs(weights, target_layer, en, eid)
                 else {
+                    self.slot_pending_demote[slot] = None;
                     self.cache.prefetch_cancel(slot);
                     continue;
                 };
@@ -633,6 +975,7 @@ impl VkExpertCache {
                 }
                 self.active_pf_slots.push((slot, target_layer));
             } else {
+                self.slot_pending_demote[slot] = None;
                 self.cache.prefetch_cancel(slot);
             }
         }
@@ -640,16 +983,20 @@ impl VkExpertCache {
 
     /// Complete a demanded `PrefetchPending(slot)` according to the ownership handoff protocol:
     /// `pool.wait_slot(slot)` (Acquire sync) -> on `Ready`, schedule dGPU staging copy (if `!is_uma`),
-    /// on `Cancelled`/`Failed`, fill synchronously -> `cache.prefetch_complete(slot)`.
+    /// on `Cancelled`/`Failed`, try T2 then fill synchronously -> `cache.prefetch_complete(slot)`.
     fn finish_pending_slot(
         &mut self,
         weights: &WeightSource,
         layer: usize,
         en: &ExpertNames,
         info: PendingSlotInfo,
-        pf_stg_copies: &mut Vec<(usize, usize, usize)>,
+        pf_stg_copies: &mut Vec<(usize, usize, usize, usize)>,
     ) -> Result<(), String> {
-        let outcome = if let Some(pool) = &self.prefetch_pool {
+        let from_t2 = self.slot_pf_from_t2[info.slot];
+        self.slot_pf_from_t2[info.slot] = false;
+        let outcome = if from_t2 {
+            PrefetchOutcome::Ready
+        } else if let Some(pool) = &self.prefetch_pool {
             pool.wait_slot(info.slot)
         } else {
             PrefetchOutcome::Cancelled
@@ -672,7 +1019,7 @@ impl VkExpertCache {
 
         if outcome == PrefetchOutcome::Ready {
             if let Some(s) = stg_slot {
-                pf_stg_copies.push((s * self.slot_stride, info.slab_idx, info.byte_off));
+                pf_stg_copies.push((s * self.slot_stride, info.slab_idx, info.byte_off, info.slot));
                 self.pf_stg_to_release.push(s);
             }
         } else {
@@ -680,7 +1027,7 @@ impl VkExpertCache {
             let dst = if is_uma {
                 unsafe { self.slabs[info.slab_idx].mapped.add(info.byte_off) }
             } else if let Some(s) = stg_slot {
-                pf_stg_copies.push((s * self.slot_stride, info.slab_idx, info.byte_off));
+                pf_stg_copies.push((s * self.slot_stride, info.slab_idx, info.byte_off, info.slot));
                 self.pf_stg_to_release.push(s);
                 unsafe { self.prefetch_staging.mapped.add(s * self.slot_stride) }
             } else {
@@ -689,40 +1036,50 @@ impl VkExpertCache {
                     info.slot
                 ));
             };
-            if let (Some(df), Some(pool)) = (&self.direct_file, &self.prefetch_pool)
-                && en.is_aegon_q2()
-                && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, info.eid)
-                && loc.aligned_4k
-            {
-                unsafe {
-                    pool.read_demand(DirectReadReq {
-                        file: df.clone(),
-                        offset: loc.file_offset,
-                        payload_len: loc.payload_len,
-                        padded_len: loc.padded_len,
-                        dst,
-                        dst_cap: self.slot_stride,
-                    })
-                }
-                .map_err(|e| format!("direct demand fallback read failed: {e}"))?;
-            } else {
-                let (g_src, u_src, d_src) = Self::expert_src_ptrs(weights, layer, en, info.eid)?;
-                let total = en.gate_bytes + en.up_bytes + en.down_bytes;
-                unsafe {
-                    if en.is_aegon_q2() {
-                        ptr::copy_nonoverlapping(g_src as *const u8, dst, total);
-                    } else {
-                        ptr::copy_nonoverlapping(g_src as *const u8, dst, en.gate_bytes);
-                        ptr::copy_nonoverlapping(
-                            u_src as *const u8,
-                            dst.add(en.gate_bytes),
-                            en.up_bytes,
-                        );
-                        ptr::copy_nonoverlapping(
-                            d_src as *const u8,
-                            dst.add(en.gate_bytes + en.up_bytes),
-                            en.down_bytes,
-                        );
+            let total = en.gate_bytes + en.up_bytes + en.down_bytes;
+            let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, total) };
+            let t2_hit = try_promote_from_ram_tier(
+                self.ram_tier.as_deref(),
+                ExpertKey::new(layer, info.eid as u32),
+                dst_slice,
+                false,
+            );
+            if !t2_hit {
+                if let (Some(df), Some(pool)) = (&self.direct_file, &self.prefetch_pool)
+                    && en.is_aegon_q2()
+                    && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, info.eid)
+                    && loc.aligned_4k
+                {
+                    unsafe {
+                        pool.read_demand(DirectReadReq {
+                            file: df.clone(),
+                            offset: loc.file_offset,
+                            payload_len: loc.payload_len,
+                            padded_len: loc.padded_len,
+                            dst,
+                            dst_cap: self.slot_stride,
+                        })
+                    }
+                    .map_err(|e| format!("direct demand fallback read failed: {e}"))?;
+                } else {
+                    let (g_src, u_src, d_src) =
+                        Self::expert_src_ptrs(weights, layer, en, info.eid)?;
+                    unsafe {
+                        if en.is_aegon_q2() {
+                            ptr::copy_nonoverlapping(g_src as *const u8, dst, total);
+                        } else {
+                            ptr::copy_nonoverlapping(g_src as *const u8, dst, en.gate_bytes);
+                            ptr::copy_nonoverlapping(
+                                u_src as *const u8,
+                                dst.add(en.gate_bytes),
+                                en.up_bytes,
+                            );
+                            ptr::copy_nonoverlapping(
+                                d_src as *const u8,
+                                dst.add(en.gate_bytes + en.up_bytes),
+                                en.down_bytes,
+                            );
+                        }
                     }
                 }
             }
@@ -732,8 +1089,9 @@ impl VkExpertCache {
     }
 
     /// Phase 1 (< 2 us, zero blocking I/O): resolve top-k experts through `ExpertCache::plan_single`.
-    /// Promotes already-ready UMA prefetches directly to hits; collects in-flight `PrefetchPending`
-    /// slots into `out_pending` and demand misses into `miss_jobs` so GPU Batch A overlaps with both!
+    /// Promotes already-ready UMA prefetches and UMA T2 hits directly to hits; on dGPU fills
+    /// staging directly on T2 hits; collects in-flight `PrefetchPending` slots into `out_pending`
+    /// and flash misses into `miss_jobs` so GPU Batch A overlaps with both!
     fn plan_resolve(
         &mut self,
         weights: &WeightSource,
@@ -741,7 +1099,7 @@ impl VkExpertCache {
         en: &ExpertNames,
         selected: &[(usize, f32)],
         out_locs: &mut [(usize, usize)],
-        out_copies: &mut Vec<(usize, usize, usize)>,
+        out_copies: &mut Vec<(usize, usize, usize, usize)>,
         out_pending: &mut Vec<PendingSlotInfo>,
     ) -> Result<(u16, [MissJob; 16], usize), String> {
         let top_k = selected.len();
@@ -759,6 +1117,34 @@ impl VkExpertCache {
                 .map_err(|e| format!("ExpertCache::plan_single failed: {e:?}"))?;
         }
 
+        let is_uma = self.vk.is_uma;
+        let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+        let mut uma_filled_from_t2 = [false; 16];
+        if self.ram_tier.is_some() {
+            if is_uma {
+                let mut miss_list: Vec<(usize, usize, u32)> = Vec::with_capacity(top_k);
+                for k in 0..top_k {
+                    if let SlotDecision::Miss(slot) = decisions[k] {
+                        miss_list.push((k, slot, eids[k]));
+                    }
+                }
+                if !miss_list.is_empty() {
+                    let evictions = self.cache.last_evictions();
+                    self.resolve_uma_misses_against_t2(
+                        layer,
+                        payload_bytes,
+                        &miss_list,
+                        evictions,
+                        &mut uma_filled_from_t2[..top_k],
+                    );
+                }
+            } else {
+                for &ev in self.cache.last_evictions() {
+                    self.slot_pending_demote[ev.slot] = Some((ev.key, ev.freq));
+                }
+            }
+        }
+
         out_copies.clear();
         out_pending.clear();
         let mut hit_mask = 0u16;
@@ -774,7 +1160,6 @@ impl VkExpertCache {
         }; 16];
         let mut n_jobs = 0usize;
         let mut stg_slot = 0usize;
-        let is_uma = self.vk.is_uma;
 
         for k in 0..top_k {
             let eid = selected[k].0;
@@ -815,14 +1200,32 @@ impl VkExpertCache {
                 SlotDecision::Miss(slot) => {
                     let (dst_slab, dst_off) = self.slot_locs[slot];
                     out_locs[k] = (dst_slab, dst_off);
+                    if is_uma && uma_filled_from_t2[k] {
+                        // Already copied from T2 into mapped UMA slab: zero flash I/O, ready for Batch A!
+                        hit_mask |= 1u16 << k;
+                        continue;
+                    }
                     let write_ptr = if is_uma {
                         unsafe { self.slabs[dst_slab].mapped.add(dst_off) }
                     } else {
                         let soff = stg_slot * self.slot_stride;
                         stg_slot += 1;
-                        out_copies.push((soff, dst_slab, dst_off));
+                        out_copies.push((soff, dst_slab, dst_off, slot));
                         unsafe { self.staging.mapped.add(soff) }
                     };
+                    if !is_uma && self.ram_tier.is_some() {
+                        let dst_slice =
+                            unsafe { std::slice::from_raw_parts_mut(write_ptr, payload_bytes) };
+                        if try_promote_from_ram_tier(
+                            self.ram_tier.as_deref(),
+                            ExpertKey::new(layer, eid as u32),
+                            dst_slice,
+                            false,
+                        ) {
+                            // Filled into staging from T2: GPU copies staging -> slab, zero flash I/O!
+                            continue;
+                        }
+                    }
                     let job = if self.direct_file.is_some()
                         && en.is_aegon_q2()
                         && let Ok(loc) = Self::expert_aegon_loc(weights, layer, en, eid)
@@ -864,6 +1267,7 @@ impl VkExpertCache {
     fn plan_grouped_wave(
         &mut self,
         layer: usize,
+        payload_bytes: usize,
         assignments: &[ExpertAssignment],
         plan: &mut GroupedPlan,
     ) -> Result<(), String> {
@@ -875,13 +1279,41 @@ impl VkExpertCache {
                 .plan_grouped(layer, assignments, plan)
                 .map_err(|e| format!("ExpertCache::plan_grouped failed: {e:?}"))?;
         }
+        if self.ram_tier.is_some() {
+            if self.vk.is_uma {
+                let mut miss_list: Vec<(usize, usize, u32)> =
+                    Vec::with_capacity(plan.miss_groups.len());
+                for (mi, &gi) in plan.miss_groups.iter().enumerate() {
+                    let grp = &plan.groups[gi];
+                    miss_list.push((mi, grp.slot, grp.expert));
+                }
+                if !miss_list.is_empty() {
+                    let mut filled = vec![false; miss_list.len()];
+                    let evictions = self.cache.last_evictions();
+                    self.resolve_uma_misses_against_t2(
+                        layer,
+                        payload_bytes,
+                        &miss_list,
+                        evictions,
+                        &mut filled,
+                    );
+                    for (mi, &(_, slot, _)) in miss_list.iter().enumerate() {
+                        self.slot_uma_t2_filled[slot] = filled[mi];
+                    }
+                }
+            } else {
+                for &ev in self.cache.last_evictions() {
+                    self.slot_pending_demote[ev.slot] = Some((ev.key, ev.freq));
+                }
+            }
+        }
         Ok(())
     }
 
     /// Build CPU `MissJob`s and dGPU `stg_copies` for a chunk of missed groups (`<= miss_chunk_cap`)
     /// using ping-pong staging bank `bank` (`0` or `1`, unused on UMA).
     fn prepare_grouped_miss_chunk(
-        &self,
+        &mut self,
         weights: &WeightSource,
         layer: usize,
         en: &ExpertNames,
@@ -889,21 +1321,38 @@ impl VkExpertCache {
         miss_group_indices: &[usize],
         bank: usize,
         out_jobs: &mut Vec<MissJob>,
-        out_copies: &mut Vec<(usize, usize, usize)>,
+        out_copies: &mut Vec<(usize, usize, usize, usize)>,
     ) -> Result<(), String> {
         out_jobs.clear();
         out_copies.clear();
         let bank_slot_base = (bank & 1) * self.miss_chunk_cap;
+        let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
         for (slot_i, &gi) in miss_group_indices.iter().enumerate() {
             let grp = &plan.groups[gi];
             let (dst_slab, dst_off) = self.slot_locs[grp.slot];
+            if self.vk.is_uma && self.slot_uma_t2_filled[grp.slot] {
+                self.slot_uma_t2_filled[grp.slot] = false;
+                continue;
+            }
             let dst = if self.vk.is_uma {
                 unsafe { self.slabs[dst_slab].mapped.add(dst_off) as usize }
             } else {
                 let soff = (bank_slot_base + slot_i) * self.slot_stride;
-                out_copies.push((soff, dst_slab, dst_off));
+                out_copies.push((soff, dst_slab, dst_off, grp.slot));
                 unsafe { self.staging.mapped.add(soff) as usize }
             };
+            if !self.vk.is_uma && self.ram_tier.is_some() {
+                let dst_slice =
+                    unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, payload_bytes) };
+                if try_promote_from_ram_tier(
+                    self.ram_tier.as_deref(),
+                    ExpertKey::new(layer, grp.expert),
+                    dst_slice,
+                    false,
+                ) {
+                    continue;
+                }
+            }
             let job = if self.direct_file.is_some()
                 && en.is_aegon_q2()
                 && let Ok(loc) =
@@ -1057,6 +1506,18 @@ impl Drop for VkExpertCache {
         );
         if ps.buffer != 0 {
             self.vk.free_buffer(ps);
+        }
+        let ds = std::mem::replace(
+            &mut self.demote_staging,
+            VkBuf {
+                buffer: 0,
+                memory: 0,
+                size: 0,
+                mapped: ptr::null_mut(),
+            },
+        );
+        if ds.buffer != 0 {
+            self.vk.free_buffer(ds);
         }
     }
 }
@@ -1893,6 +2354,7 @@ impl Qwen4MoeVulkanSession {
         let expert_cache = match VkExpertCache::new_with_plan(
             Arc::clone(&model.vk),
             &model.weights,
+            &model.expert_names,
             cfg.num_hidden_layers,
             cfg.num_experts,
             cfg.num_experts_per_tok,
@@ -2790,6 +3252,7 @@ impl Qwen4MoeVulkanSession {
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let _ = self.expert_cache.maybe_check_t2_pressure(self.pinned_bytes());
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
         let vk = &model.vk;
@@ -2810,8 +3273,8 @@ impl Qwen4MoeVulkanSession {
 
         let mut selected = [(0usize, 0.0f32); 16];
         let mut exp_locs = [(0usize, 0usize); 16];
-        let mut stg_copies: Vec<(usize, usize, usize)> = Vec::with_capacity(top_k);
-        let mut pf_stg_copies: Vec<(usize, usize, usize)> = Vec::with_capacity(top_k);
+        let mut stg_copies: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(top_k);
+        let mut pf_stg_copies: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(top_k);
         let mut pending_slots: Vec<PendingSlotInfo> = Vec::with_capacity(top_k);
         let mut trunk_already_run = false;
 
@@ -2951,14 +3414,16 @@ impl Qwen4MoeVulkanSession {
 
                 vk.wait_fence()?;
 
-                // GPU Batch B: upload staging (dGPU only) + run remaining experts + reduce + inject + next trunk!
+                // GPU Batch B: readback evicted dGPU slots -> upload staging (dGPU only) + run remaining experts + reduce + inject + next trunk!
                 vk.begin_batch()?;
                 if !stg_copies.is_empty() || !pf_stg_copies.is_empty() {
+                    self.expert_cache
+                        .record_dgpu_demote_copies(&stg_copies, &pf_stg_copies);
                     let stride = self.expert_cache.slot_stride;
-                    for &(soff, dst_slab, dst_off) in &stg_copies {
+                    for &(soff, dst_slab, dst_off, _) in &stg_copies {
                         vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
                     }
-                    for &(soff, dst_slab, dst_off) in &pf_stg_copies {
+                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
                         vk.cmd_copy(&self.expert_cache.prefetch_staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
                     }
                     vk.barrier_transfer();
@@ -3007,6 +3472,7 @@ impl Qwen4MoeVulkanSession {
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
+                self.expert_cache.finish_dgpu_demotes();
                 self.expert_cache.release_pf_staging();
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             } else {
@@ -3039,11 +3505,13 @@ impl Qwen4MoeVulkanSession {
                 vk.begin_batch()?;
                 vk.cmd_copy(&self.io_buf, self.io_exp_w_f32 as usize * 4, &self.act_buf, self.off_exp_w as usize * 4, top_k * 4);
                 if !stg_copies.is_empty() || !pf_stg_copies.is_empty() {
+                    self.expert_cache
+                        .record_dgpu_demote_copies(&stg_copies, &pf_stg_copies);
                     let stride = self.expert_cache.slot_stride;
-                    for &(soff, dst_slab, dst_off) in &stg_copies {
+                    for &(soff, dst_slab, dst_off, _) in &stg_copies {
                         vk.cmd_copy(&self.expert_cache.staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
                     }
-                    for &(soff, dst_slab, dst_off) in &pf_stg_copies {
+                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
                         vk.cmd_copy(&self.expert_cache.prefetch_staging, soff, &self.expert_cache.slabs[dst_slab], dst_off, stride);
                     }
                 }
@@ -3091,6 +3559,7 @@ impl Qwen4MoeVulkanSession {
                 self.expert_cache.retire_stale_prefetches(l);
                 self.submit_next_layer_lookahead(&model, l);
                 vk.wait_fence()?;
+                self.expert_cache.finish_dgpu_demotes();
                 self.expert_cache.release_pf_staging();
                 if self.profile { self.prof_gpu_us += t_gpu.elapsed().as_micros() as u64; }
             }
@@ -4692,9 +5161,9 @@ impl Qwen4MoeVulkanSession {
         let mut tok_assign_w = vec![0.0f32; n_assigns];
         let mut miss_jobs_cur: Vec<MissJob> = Vec::with_capacity(self.expert_cache.miss_chunk_cap);
         let mut miss_jobs_next: Vec<MissJob> = Vec::with_capacity(self.expert_cache.miss_chunk_cap);
-        let mut stg_copies_cur: Vec<(usize, usize, usize)> =
+        let mut stg_copies_cur: Vec<(usize, usize, usize, usize)> =
             Vec::with_capacity(self.expert_cache.miss_chunk_cap);
-        let mut stg_copies_next: Vec<(usize, usize, usize)> =
+        let mut stg_copies_next: Vec<(usize, usize, usize, usize)> =
             Vec::with_capacity(self.expert_cache.miss_chunk_cap);
         let mut trunk_already_run = false;
 
@@ -4825,7 +5294,7 @@ impl Qwen4MoeVulkanSession {
             let n_waves = (unique_eids.len() + max_wave - 1) / max_wave;
             let mut global_a_cursor = 0u32;
             let mut wave_assignments: Vec<ExpertAssignment> = Vec::with_capacity(n_assigns);
-            let mut pf_stg_copies: Vec<(usize, usize, usize)> = Vec::with_capacity(top_k);
+            let mut pf_stg_copies: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(top_k);
             let mut pending_slot_infos: Vec<PendingSlotInfo> = Vec::with_capacity(top_k);
             let mut grouped_plan = std::mem::take(&mut self.grouped_plan);
 
@@ -4849,8 +5318,13 @@ impl Qwen4MoeVulkanSession {
                     }
 
                     // Resolve this wave via aegon_core::moe_cache::ExpertCache::plan_grouped
-                    self.expert_cache
-                        .plan_grouped_wave(l, &wave_assignments, &mut grouped_plan)?;
+                    let wave_payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+                    self.expert_cache.plan_grouped_wave(
+                        l,
+                        wave_payload_bytes,
+                        &wave_assignments,
+                        &mut grouped_plan,
+                    )?;
 
                     // Partition groups into: hits (including instant-ready UMA prefetches),
                     // pending (still in-flight or needing dGPU staging copy), and misses.
@@ -5150,8 +5624,12 @@ impl Qwen4MoeVulkanSession {
                             vk.begin_batch()?;
                             let has_pf = ci == 0 && !pf_stg_copies.is_empty();
                             if !stg_copies_cur.is_empty() || has_pf {
+                                self.expert_cache.record_dgpu_demote_copies(
+                                    &stg_copies_cur,
+                                    if has_pf { &pf_stg_copies } else { &[] },
+                                );
                                 let stride = self.expert_cache.slot_stride;
-                                for &(soff, dst_slab, dst_off) in &stg_copies_cur {
+                                for &(soff, dst_slab, dst_off, _) in &stg_copies_cur {
                                     vk.cmd_copy(
                                         &self.expert_cache.staging,
                                         soff,
@@ -5161,7 +5639,7 @@ impl Qwen4MoeVulkanSession {
                                     );
                                 }
                                 if has_pf {
-                                    for &(soff, dst_slab, dst_off) in &pf_stg_copies {
+                                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
                                         vk.cmd_copy(
                                             &self.expert_cache.prefetch_staging,
                                             soff,
@@ -5215,6 +5693,7 @@ impl Qwen4MoeVulkanSession {
                                     self.prof_miss_us += t_miss.elapsed().as_micros() as u64;
                                 }
                                 vk.wait_fence()?;
+                                self.expert_cache.finish_dgpu_demotes();
                                 if ci == 0 {
                                     self.expert_cache.release_pf_staging();
                                 }
@@ -5227,6 +5706,7 @@ impl Qwen4MoeVulkanSession {
                                     self.submit_next_layer_lookahead(&model, l);
                                 }
                                 vk.wait_fence()?;
+                                self.expert_cache.finish_dgpu_demotes();
                                 self.expert_cache.release_pf_staging();
                             }
                         }
@@ -5305,8 +5785,12 @@ impl Qwen4MoeVulkanSession {
                             vk.begin_batch()?;
                             let has_pf = ci == 0 && !pf_stg_copies.is_empty();
                             if !stg_copies_cur.is_empty() || has_pf {
+                                self.expert_cache.record_dgpu_demote_copies(
+                                    &stg_copies_cur,
+                                    if has_pf { &pf_stg_copies } else { &[] },
+                                );
                                 let stride = self.expert_cache.slot_stride;
-                                for &(soff, dst_slab, dst_off) in &stg_copies_cur {
+                                for &(soff, dst_slab, dst_off, _) in &stg_copies_cur {
                                     vk.cmd_copy(
                                         &self.expert_cache.staging,
                                         soff,
@@ -5316,7 +5800,7 @@ impl Qwen4MoeVulkanSession {
                                     );
                                 }
                                 if has_pf {
-                                    for &(soff, dst_slab, dst_off) in &pf_stg_copies {
+                                    for &(soff, dst_slab, dst_off, _) in &pf_stg_copies {
                                         vk.cmd_copy(
                                             &self.expert_cache.prefetch_staging,
                                             soff,
@@ -5360,6 +5844,7 @@ impl Qwen4MoeVulkanSession {
                                 self.submit_next_layer_lookahead(&model, l);
                             }
                             vk.wait_fence()?;
+                            self.expert_cache.finish_dgpu_demotes();
                             if ci == 0 || is_final_sub {
                                 self.expert_cache.release_pf_staging();
                             }
@@ -5443,16 +5928,19 @@ impl Qwen4MoeVulkanSession {
             .saturating_add(ws_bytes)
     }
 
-    /// Between-turn headroom re-check (never frees T1 slabs per token; logs a warning if
-    /// live `MemAvailable` dropped below [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
+    /// Between-turn headroom re-check (shrinks reclaimable T2 chunks under pressure; never frees
+    /// T1 slabs per token; logs a warning if live `MemAvailable` remains below
+    /// [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
     fn recheck_turn_headroom(&self) {
+        let pinned = self.pinned_bytes();
+        let _ = self.expert_cache.check_t2_pressure_now(pinned);
         if let HeadroomStatus::Low {
             mem_available,
             pinned_bytes,
             margin_bytes,
             deficit_bytes,
             ..
-        } = recheck_pinned_headroom(self.pinned_bytes(), TURN_HEADROOM_MIN_BYTES)
+        } = recheck_pinned_headroom(pinned, TURN_HEADROOM_MIN_BYTES)
         {
             const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
             eprintln!(
@@ -6320,6 +6808,23 @@ impl Drop for Qwen4MoeVulkanSession {
                 );
             } else {
                 eprintln!("[aegon-dio vk] path=legacy_mmap direct_reads=0 bounce_reads=0 buffered_reads=0 bytes=0");
+            }
+            if let Some(t2) = self.expert_cache.ram_tier_stats() {
+                eprintln!(
+                    "[aegon-t2 vk] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={}",
+                    t2.hits,
+                    t2.misses,
+                    t2.hit_rate() * 100.0,
+                    t2.demotions,
+                    t2.evictions,
+                    t2.bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.peak_bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.chunks_resident,
+                    t2.chunks_freed_pressure,
+                    t2.chunks_freed_trim,
+                );
+            } else {
+                eprintln!("[aegon-t2 vk] disabled");
             }
         }
         if self.logits_hash_enabled && self.logits_hash_steps > 0 {

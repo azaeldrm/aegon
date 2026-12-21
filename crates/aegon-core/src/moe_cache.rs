@@ -124,6 +124,15 @@ pub struct SinglePlanSummary {
     pub misses: usize,
 }
 
+/// Record of a `Ready` expert evicted from a T1 slot so callers (e.g. T2 RAM tier)
+/// can demote its bytes before the slot is overwritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EvictedSlot {
+    pub slot: usize,
+    pub key: ExpertKey,
+    pub freq: u8,
+}
+
 /// One routed `(token, expert, weight)` entry for `ExpertCache::plan_grouped`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpertAssignment {
@@ -694,6 +703,7 @@ pub struct ExpertCache {
     epoch: u64,
     inflight_prefetches: usize,
     stats: CacheStats,
+    last_evictions: Vec<EvictedSlot>,
 }
 
 impl ExpertCache {
@@ -753,6 +763,7 @@ impl ExpertCache {
             epoch: 1,
             inflight_prefetches: 0,
             stats: CacheStats::default(),
+            last_evictions: Vec::new(),
         }
     }
 
@@ -821,6 +832,23 @@ impl ExpertCache {
         self.stats = CacheStats::default();
     }
 
+    /// Evictions recorded during the most recent `plan_single` or `plan_grouped` call.
+    /// Each entry was `SlotState::Ready` immediately before the call and has now been
+    /// reassigned to a demand miss slot (which the caller has not overwritten yet).
+    #[inline]
+    pub fn last_evictions(&self) -> &[EvictedSlot] {
+        &self.last_evictions
+    }
+
+    /// Decayed frequency estimate for `key` (0..=255).
+    #[inline]
+    pub fn freq_estimate(&self, key: ExpertKey) -> u8 {
+        if (key.layer as usize) >= self.num_layers || (key.expert as usize) >= self.num_experts {
+            return 0;
+        }
+        self.freq.estimate(key)
+    }
+
     #[inline]
     pub fn slot_state(&self, slot: usize) -> SlotState {
         self.slots[slot].state
@@ -844,6 +872,7 @@ impl ExpertCache {
         self.probation = SegmentList::empty();
         self.protected = SegmentList::empty();
         self.inflight_prefetches = 0;
+        self.last_evictions.clear();
         let cap = self.capacity;
         for (i, s) in self.slots.iter_mut().enumerate() {
             s.state = SlotState::Empty;
@@ -912,6 +941,7 @@ impl ExpertCache {
             }
         }
         if experts.is_empty() {
+            self.last_evictions.clear();
             return Ok(SinglePlanSummary::default());
         }
 
@@ -949,6 +979,7 @@ impl ExpertCache {
         }
 
         trace('S', layer, experts.iter().copied());
+        self.last_evictions.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.epoch = 1;
@@ -1040,6 +1071,7 @@ impl ExpertCache {
             }
         }
         if assignments.is_empty() {
+            self.last_evictions.clear();
             return Ok(());
         }
 
@@ -1154,6 +1186,7 @@ impl ExpertCache {
             });
         }
 
+        self.last_evictions.clear();
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
             self.epoch = 1;
@@ -1209,6 +1242,17 @@ impl ExpertCache {
     /// On `Some(slot)`, the slot enters `SlotState::Prefetching` and is protected from eviction
     /// until `prefetch_complete(slot)` or `prefetch_cancel(slot)` is called.
     pub fn prefetch_reserve(&mut self, layer: usize, expert: u32) -> Option<usize> {
+        self.prefetch_reserve_with_eviction(layer, expert)
+            .map(|(slot, _)| slot)
+    }
+
+    /// Variant of [`Self::prefetch_reserve`] that also reports the evicted `Ready` entry (if any)
+    /// so callers with a T2 RAM tier can demote the displaced slot's bytes before overwriting it.
+    pub fn prefetch_reserve_with_eviction(
+        &mut self,
+        layer: usize,
+        expert: u32,
+    ) -> Option<(usize, Option<EvictedSlot>)> {
         if layer >= self.num_layers || (expert as usize) >= self.num_experts || self.capacity == 0 {
             return None;
         }
@@ -1227,9 +1271,11 @@ impl ExpertCache {
             self.find_victim_in_segment(Segment::Probation, self.epoch)?
         };
 
-        if self.slots[slot].state != SlotState::Empty {
-            self.evict_occupied_slot(slot);
-        }
+        let evicted = if self.slots[slot].state != SlotState::Empty {
+            Some(self.evict_occupied_slot(slot))
+        } else {
+            None
+        };
 
         let s = &mut self.slots[slot];
         s.key = key;
@@ -1240,7 +1286,7 @@ impl ExpertCache {
         self.push_front(Segment::Probation, slot);
         self.inflight_prefetches += 1;
         self.stats.prefetch_issued += 1;
-        Some(slot)
+        Some((slot, evicted))
     }
 
     /// Mark a `SlotState::Prefetching` slot as `SlotState::Ready` after its async I/O completes
@@ -1346,7 +1392,8 @@ impl ExpertCache {
         };
 
         if self.slots[slot].state != SlotState::Empty {
-            self.evict_occupied_slot(slot);
+            let ev = self.evict_occupied_slot(slot);
+            self.last_evictions.push(ev);
         }
 
         let s = &mut self.slots[slot];
@@ -1380,8 +1427,9 @@ impl ExpertCache {
         Some(slot)
     }
 
-    fn evict_occupied_slot(&mut self, slot: usize) {
+    fn evict_occupied_slot(&mut self, slot: usize) -> EvictedSlot {
         let old_key = self.slots[slot].key;
+        let old_freq = self.freq.estimate(old_key);
         self.key_index.remove(old_key);
         if self.slots[slot].prefetched_unused {
             self.stats.prefetch_wasted += 1;
@@ -1390,6 +1438,11 @@ impl ExpertCache {
         self.stats.evictions += 1;
         self.unlink(slot);
         self.slots[slot].state = SlotState::Empty;
+        EvictedSlot {
+            slot,
+            key: old_key,
+            freq: old_freq,
+        }
     }
 
     /// Scan from LRU tail of `seg` for an unpinned `Ready` slot, comparing up to

@@ -33,7 +33,9 @@
 //! 5. **Teardown**: Drop `PrefetchPool` (or call `pool.drain_all()`) BEFORE freeing any backend
 //!    slabs or unmapping source weight files.
 
+use crate::moe_cache::ExpertKey;
 use crate::moe_prof;
+use crate::moe_ram_tier::MoeRamTier;
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::VecDeque;
 use std::fmt;
@@ -1181,6 +1183,16 @@ pub enum PrefetchSrc {
         payload_len: usize,
         padded_len: usize,
     },
+    /// Lookup order on a T1 miss: try reclaimable T2 RAM tier first (`take_into` -> memcpy + free
+    /// T2 copy to keep zero duplicates), falling back to `O_DIRECT` flash read on T2 miss.
+    RamTierOrDirect {
+        ram_tier: Arc<MoeRamTier>,
+        key: ExpertKey,
+        file: DirectExpertFile,
+        offset: u64,
+        payload_len: usize,
+        padded_len: usize,
+    },
 }
 
 impl PrefetchSrc {
@@ -1197,9 +1209,68 @@ impl PrefetchSrc {
                 sum
             }
             Self::FileRead { len, .. } | Self::FileReadOptDirect { len, .. } => *len,
-            Self::DirectRead { payload_len, .. } => *payload_len,
+            Self::DirectRead { payload_len, .. } | Self::RamTierOrDirect { payload_len, .. } => {
+                *payload_len
+            }
         }
     }
+}
+
+/// Try to satisfy a T1 miss (demand or prefetch) from the reclaimable T2 RAM tier before falling
+/// back to flash (`O_DIRECT` / mmap). On hit, copies `payload_len` bytes into `dst`, removes the
+/// entry from T2 (zero duplicates), records into `moe_prof::DEMAND_RAM` / `PREFETCH_RAM`, and
+/// returns `true`.
+#[inline]
+pub fn try_promote_from_ram_tier(
+    ram_tier: Option<&MoeRamTier>,
+    key: ExpertKey,
+    dst: &mut [u8],
+    is_prefetch: bool,
+) -> bool {
+    let Some(t2) = ram_tier else {
+        return false;
+    };
+    let prof = moe_prof::on().then(Instant::now);
+    let hit = t2.take_into(key, dst).is_some();
+    if hit && let Some(t) = prof {
+        if is_prefetch {
+            moe_prof::PREFETCH_RAM.add(t);
+        } else {
+            moe_prof::DEMAND_RAM.add(t);
+        }
+    }
+    hit
+}
+
+/// Atomic T1↔T2 swap-or-demote helper for a T1 slot that just evicted `old_key` and is being
+/// filled with `new_key`. On T2 hit for `new_key`, swaps bytes in place, records into
+/// `moe_prof::DEMAND_RAM` / `PREFETCH_RAM`, and returns `true` (no flash read needed). On T2
+/// miss, demotes `old_key` into T2 and returns `false` (caller falls back to flash).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn swap_or_demote_ram_tier(
+    ram_tier: Option<&MoeRamTier>,
+    old_key: ExpertKey,
+    old_freq: u8,
+    old_len: usize,
+    new_key: ExpertKey,
+    new_len: usize,
+    t1_slot_buf: &mut [u8],
+    is_prefetch: bool,
+) -> bool {
+    let Some(t2) = ram_tier else {
+        return false;
+    };
+    let prof = moe_prof::on().then(Instant::now);
+    let hit = t2.swap_or_demote(old_key, old_freq, old_len, new_key, new_len, t1_slot_buf);
+    if hit && let Some(t) = prof {
+        if is_prefetch {
+            moe_prof::PREFETCH_RAM.add(t);
+        } else {
+            moe_prof::DEMAND_RAM.add(t);
+        }
+    }
+    hit
 }
 
 /// Synchronous demand-miss read request routed through the dedicated big-core direct I/O thread
@@ -1450,6 +1521,35 @@ fn execute_copy(job: &PrefetchJob, bounce: &mut AlignedBounceBuf) -> io::Result<
             payload_len,
             padded_len,
         } => {
+            let prof = moe_prof::on().then(Instant::now);
+            let res = read_expert_into(
+                file,
+                bounce,
+                *offset,
+                *payload_len,
+                *padded_len,
+                job.dst,
+                job.len,
+            );
+            if let Some(t) = prof {
+                moe_prof::PREFETCH_FLASH.add(t);
+            }
+            res
+        }
+        PrefetchSrc::RamTierOrDirect {
+            ram_tier,
+            key,
+            file,
+            offset,
+            payload_len,
+            padded_len,
+        } => {
+            if *payload_len > 0 && job.len >= *payload_len {
+                let dst_slice = unsafe { std::slice::from_raw_parts_mut(job.dst, *payload_len) };
+                if try_promote_from_ram_tier(Some(ram_tier.as_ref()), *key, dst_slice, true) {
+                    return Ok(());
+                }
+            }
             let prof = moe_prof::on().then(Instant::now);
             let res = read_expert_into(
                 file,
@@ -2642,5 +2742,92 @@ mod tests {
         drop(ws_legacy);
         let _ = std::fs::remove_file(&aligned_path);
         let _ = std::fs::remove_file(&legacy_path);
+    }
+
+    #[test]
+    fn prefetch_ram_tier_hit_skips_flash_and_miss_falls_back_to_direct() {
+        use crate::moe_ram_tier::RamTierConfig;
+
+        let tmp_path = real_fs_temp_path("t2_lookup_order");
+        let padded_len = 8192usize;
+        let payload_len = 7000usize;
+        let mut file_bytes = vec![0u8; 2 * padded_len];
+        for i in 0..payload_len {
+            file_bytes[i] = ((i.wrapping_mul(37) ^ 0x5A) & 0xFF) as u8;
+            file_bytes[padded_len + i] = ((i.wrapping_mul(53) ^ 0xA5) & 0xFF) as u8;
+        }
+        {
+            let mut f = File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.flush().unwrap();
+        }
+
+        let df = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let pool = PrefetchPool::new_direct(4);
+
+        let mut t2_cfg = RamTierConfig::new(2, 8, padded_len, (4 * padded_len) as u64);
+        t2_cfg.chunk_bytes = 2 * padded_len;
+        t2_cfg.reserve_bytes = 0;
+        t2_cfg.register_global = false;
+        let t2 = MoeRamTier::new(t2_cfg);
+
+        // Put expert (0, 0) in T2; leave expert (0, 1) only on flash.
+        let k0 = ExpertKey::new(0, 0);
+        let k1 = ExpertKey::new(0, 1);
+        assert!(t2.demote(k0, &file_bytes[..payload_len], 3));
+
+        let dst0 = AlignedTestBuf::new(padded_len, 0xCC);
+        let dst1 = AlignedTestBuf::new(padded_len, 0xDD);
+
+        // Slot 0: T2 hit -> zero flash reads, removes k0 from T2!
+        unsafe {
+            pool.submit(PrefetchJob {
+                slot: 0,
+                src: PrefetchSrc::RamTierOrDirect {
+                    ram_tier: Arc::clone(&t2),
+                    key: k0,
+                    file: df.clone(),
+                    offset: 0,
+                    payload_len,
+                    padded_len,
+                },
+                dst: dst0.ptr,
+                len: padded_len,
+            })
+            .unwrap();
+        }
+        assert_eq!(pool.wait_slot(0), PrefetchOutcome::Ready);
+        assert_eq!(&dst0.as_slice()[..payload_len], &file_bytes[..payload_len]);
+        assert!(!t2.contains(k0));
+        assert_eq!(t2.stats().hits, 1);
+        assert_eq!(df.stats().direct_reads, 0, "T2 hit must not touch flash");
+
+        // Slot 1: T2 miss -> falls back to O_DIRECT flash read!
+        unsafe {
+            pool.submit(PrefetchJob {
+                slot: 1,
+                src: PrefetchSrc::RamTierOrDirect {
+                    ram_tier: Arc::clone(&t2),
+                    key: k1,
+                    file: df.clone(),
+                    offset: padded_len as u64,
+                    payload_len,
+                    padded_len,
+                },
+                dst: dst1.ptr,
+                len: padded_len,
+            })
+            .unwrap();
+        }
+        assert_eq!(pool.wait_slot(1), PrefetchOutcome::Ready);
+        assert_eq!(
+            &dst1.as_slice()[..payload_len],
+            &file_bytes[padded_len..padded_len + payload_len]
+        );
+        assert_eq!(t2.stats().misses, 1);
+        assert_eq!(df.stats().direct_reads, 1);
+
+        drop(pool);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

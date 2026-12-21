@@ -18,17 +18,19 @@ use aegon_core::handoff::{
     HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState, f32_to_f16_fast,
 };
 use aegon_core::moe_cache::{
-    CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
-    GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision, TURN_HEADROOM_MIN_BYTES,
-    check_mandatory_pinned_for_mem, effective_mem_at_load, plan_slabs_pinned_for_mem,
-    read_system_memory, recheck_pinned_headroom,
+    CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
+    ExpertKey, GroupStatus, GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision,
+    TURN_HEADROOM_MIN_BYTES, check_mandatory_pinned_for_mem, effective_mem_at_load,
+    plan_slabs_pinned_for_mem, read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
     DirectExpertFile, DirectIoStatsSnapshot, DirectReadReq, LOGITS_HASH_INIT, PrefetchJob,
     PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus, RouterI8, logits_hash_env_enabled,
-    logits_hash_fold, open_direct_expert_file_for_weights,
+    logits_hash_fold, open_direct_expert_file_for_weights, swap_or_demote_ram_tier,
+    try_promote_from_ram_tier,
 };
+use aegon_core::moe_ram_tier::{MoeRamTier, RamTierStats};
 use aegon_core::quant::{
     f16_to_f32, q2_g32_total_bytes, q2_g64_total_bytes, q4_g32_scales_offset, quantize_act_q8_g32,
 };
@@ -1719,6 +1721,8 @@ unsafe impl Sync for ExpertSlotStorage {}
 struct HexagonCacheEngine {
     cache: ExpertCache,
     direct_file: Option<DirectExpertFile>,
+    ram_tier: Option<Arc<MoeRamTier>>,
+    layer_payload_bytes: Vec<usize>,
     prefetch_pool: PrefetchPool,
     slot_stride: usize,
     /// `true` whenever ARM64 (or background `PrefetchPool`) wrote new bytes into `slot`
@@ -1740,7 +1744,7 @@ impl HexagonCacheEngine {
         slot_stride: usize,
         prefetch_workers: usize,
     ) -> Self {
-        Self::new_with_direct(
+        Self::new_with_tiers(
             num_layers,
             num_experts,
             top_k,
@@ -1748,9 +1752,12 @@ impl HexagonCacheEngine {
             slot_stride,
             prefetch_workers,
             None,
+            None,
+            vec![slot_stride; num_layers],
         )
     }
 
+    #[cfg(test)]
     fn new_with_direct(
         num_layers: usize,
         num_experts: usize,
@@ -1759,6 +1766,31 @@ impl HexagonCacheEngine {
         slot_stride: usize,
         prefetch_workers: usize,
         direct_file: Option<DirectExpertFile>,
+    ) -> Self {
+        Self::new_with_tiers(
+            num_layers,
+            num_experts,
+            top_k,
+            capacity,
+            slot_stride,
+            prefetch_workers,
+            direct_file,
+            None,
+            vec![slot_stride; num_layers],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_tiers(
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        capacity: usize,
+        slot_stride: usize,
+        prefetch_workers: usize,
+        direct_file: Option<DirectExpertFile>,
+        ram_tier: Option<Arc<MoeRamTier>>,
+        layer_payload_bytes: Vec<usize>,
     ) -> Self {
         let cfg = ExpertCacheConfig::new(num_layers, num_experts, top_k, capacity);
         let prefetch_pool = if direct_file.is_some() {
@@ -1770,12 +1802,128 @@ impl HexagonCacheEngine {
         Self {
             cache: ExpertCache::new(cfg),
             direct_file,
+            ram_tier,
+            layer_payload_bytes,
             prefetch_pool,
             slot_stride,
             needs_dsp_sync: vec![false; capacity],
             inflight_slots: Vec::with_capacity(64),
             grouped_plan: GroupedPlan::with_capacity(num_experts, Q4_PREFILL_MAX_B * top_k),
             assignments_buf: Vec::with_capacity(Q4_PREFILL_MAX_B * top_k),
+        }
+    }
+
+    #[inline]
+    fn payload_len_for_layer(&self, layer: usize) -> usize {
+        self.layer_payload_bytes
+            .get(layer)
+            .copied()
+            .unwrap_or(self.slot_stride)
+    }
+
+    #[inline]
+    fn ram_tier_stats(&self) -> Option<RamTierStats> {
+        self.ram_tier.as_ref().map(|t| t.stats())
+    }
+
+    #[inline]
+    fn check_t2_pressure_now(&self, pinned_bytes: u64) -> usize {
+        self.ram_tier
+            .as_ref()
+            .map(|t| t.check_pressure_now(pinned_bytes))
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    fn maybe_check_t2_pressure(&self, pinned_bytes: u64) -> usize {
+        self.ram_tier
+            .as_ref()
+            .map(|t| t.maybe_check_pressure(pinned_bytes))
+            .unwrap_or(0)
+    }
+
+    /// Resolve a T1 miss batch against T2 (two-pass: T2-present keys first via atomic
+    /// swap/take_into so demoting T2-miss victims can never self-evict a sibling T2 hit!).
+    /// Marks `filled[i] = true` for every `(i, slot, new_key)` satisfied from T2 (already copied
+    /// into `storage[slot].ptr` with 128-byte HVX tail zeroed).
+    fn resolve_misses_against_t2(
+        &self,
+        storage: &[ExpertSlotStorage],
+        layer: usize,
+        payload_bytes: usize,
+        misses: &[(usize, usize, u32)], // (caller_idx, slot, eid)
+        evictions: &[EvictedSlot],
+        filled: &mut [bool],
+    ) {
+        let Some(ref t2) = self.ram_tier else {
+            return;
+        };
+        let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
+
+        // Pass A: satisfy all keys currently in T2 first (zero T2 evictions / frees T2 slots).
+        for &(ci, slot, eid) in misses {
+            let new_key = ExpertKey::new(layer, eid);
+            if !t2.contains(new_key) {
+                continue;
+            }
+            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+            let hit = if let Some(ev) = find_ev(slot) {
+                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                swap_or_demote_ram_tier(
+                    Some(t2.as_ref()),
+                    ev.key,
+                    ev.freq,
+                    old_len,
+                    new_key,
+                    payload_bytes,
+                    slot_buf,
+                    false,
+                )
+            } else {
+                try_promote_from_ram_tier(
+                    Some(t2.as_ref()),
+                    new_key,
+                    &mut slot_buf[..payload_bytes],
+                    false,
+                )
+            };
+            if hit {
+                self.zero_hvx_tail(storage, slot, payload_bytes);
+                filled[ci] = true;
+            }
+        }
+
+        // Pass B: remaining misses (demote any displaced T1 victim to T2; record T2 miss).
+        for &(ci, slot, eid) in misses {
+            if filled[ci] {
+                continue;
+            }
+            let new_key = ExpertKey::new(layer, eid);
+            let slot_buf = unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+            let hit = if let Some(ev) = find_ev(slot) {
+                let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                swap_or_demote_ram_tier(
+                    Some(t2.as_ref()),
+                    ev.key,
+                    ev.freq,
+                    old_len,
+                    new_key,
+                    payload_bytes,
+                    slot_buf,
+                    false,
+                )
+            } else {
+                try_promote_from_ram_tier(
+                    Some(t2.as_ref()),
+                    new_key,
+                    &mut slot_buf[..payload_bytes],
+                    false,
+                )
+            };
+            if hit {
+                self.zero_hvx_tail(storage, slot, payload_bytes);
+                filled[ci] = true;
+            }
         }
     }
 
@@ -1895,9 +2043,43 @@ impl HexagonCacheEngine {
         self.reap_completed_prefetches(storage);
         let mut issued = 0usize;
         for &eid in predicted_eids {
-            let Some(slot) = self.cache.prefetch_reserve(next_layer, eid) else {
+            let Some((slot, ev_opt)) = self.cache.prefetch_reserve_with_eviction(next_layer, eid)
+            else {
                 continue;
             };
+            // Lookup order on a T1 miss: T2 hit -> memcpy into T1 slot (and free T2 copy); else flash.
+            if let Some(ref t2) = self.ram_tier {
+                let new_key = ExpertKey::new(next_layer, eid);
+                let slot_buf =
+                    unsafe { std::slice::from_raw_parts_mut(storage[slot].ptr, self.slot_stride) };
+                let hit = if let Some(ev) = ev_opt {
+                    let old_len = self.payload_len_for_layer(ev.key.layer as usize);
+                    swap_or_demote_ram_tier(
+                        Some(t2.as_ref()),
+                        ev.key,
+                        ev.freq,
+                        old_len,
+                        new_key,
+                        payload_bytes,
+                        slot_buf,
+                        true,
+                    )
+                } else {
+                    try_promote_from_ram_tier(
+                        Some(t2.as_ref()),
+                        new_key,
+                        &mut slot_buf[..payload_bytes],
+                        true,
+                    )
+                };
+                if hit {
+                    self.zero_hvx_tail(storage, slot, payload_bytes);
+                    self.cache.prefetch_complete(slot);
+                    self.needs_dsp_sync[slot] = true;
+                    issued += 1;
+                    continue;
+                }
+            }
             let Some(src) = build_src(eid) else {
                 self.cache.prefetch_cancel(slot);
                 continue;
@@ -1997,6 +2179,9 @@ trait MoeExpertStore {
     fn stats(&self) -> CacheStats;
     fn direct_pool(&self) -> Option<&PrefetchPool>;
     fn direct_io_stats(&self) -> Option<(&'static str, DirectIoStatsSnapshot)>;
+    fn ram_tier_stats(&self) -> Option<RamTierStats>;
+    fn check_t2_pressure_now(&self, pinned_bytes: u64) -> usize;
+    fn maybe_check_t2_pressure(&self, pinned_bytes: u64) -> usize;
     fn plan_decode_layer<'a>(
         &mut self,
         weights: &'a WeightSource,
@@ -2174,6 +2359,7 @@ impl HexagonExpertCache {
         dsp_handle: u64,
         weights: &WeightSource,
         cfg: &Qwen4MoeConfig,
+        expert_names: &[ExpertNames],
         slot_stride: usize,
         budget: PinnedBudgetPlan,
     ) -> Result<Self, String> {
@@ -2303,7 +2489,27 @@ impl HexagonExpertCache {
         }
 
         let cap = storage.len();
-        let engine = HexagonCacheEngine::new_with_direct(
+        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+        let experts_not_in_t1 = total_model_experts.saturating_sub(cap);
+        let layer_payload_bytes: Vec<usize> = expert_names
+            .iter()
+            .map(|en| en.gate_bytes + en.up_bytes + en.down_bytes)
+            .collect();
+        let t2_slot_stride = layer_payload_bytes
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(slot_stride)
+            .next_multiple_of(4096)
+            .min(slot_stride);
+        let ram_tier = MoeRamTier::from_env(
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            t2_slot_stride,
+            experts_not_in_t1,
+            direct_file.is_some(),
+        );
+        let engine = HexagonCacheEngine::new_with_tiers(
             cfg.num_hidden_layers,
             cfg.num_experts,
             cfg.num_experts_per_tok,
@@ -2311,6 +2517,8 @@ impl HexagonExpertCache {
             slot_stride,
             PREFETCH_POOL_WORKERS,
             direct_file,
+            ram_tier,
+            layer_payload_bytes,
         );
         Ok(Self {
             rpc,
@@ -2353,6 +2561,21 @@ impl MoeExpertStore for HexagonExpertCache {
         self.engine.direct_io_stats()
     }
 
+    #[inline]
+    fn ram_tier_stats(&self) -> Option<RamTierStats> {
+        self.engine.ram_tier_stats()
+    }
+
+    #[inline]
+    fn check_t2_pressure_now(&self, pinned_bytes: u64) -> usize {
+        self.engine.check_t2_pressure_now(pinned_bytes)
+    }
+
+    #[inline]
+    fn maybe_check_t2_pressure(&self, pinned_bytes: u64) -> usize {
+        self.engine.maybe_check_t2_pressure(pinned_bytes)
+    }
+
     fn plan_decode_layer<'a>(
         &mut self,
         weights: &'a WeightSource,
@@ -2367,6 +2590,27 @@ impl MoeExpertStore for HexagonExpertCache {
             .plan_single_with_retry(&self.storage, layer, top_idx, &mut decisions[..k_len])?;
 
         let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
+        let mut filled_from_t2 = [false; 16];
+        if self.engine.ram_tier.is_some() {
+            let mut miss_list: Vec<(usize, usize, u32)> = Vec::with_capacity(k_len);
+            for k in 0..k_len {
+                if let SlotDecision::Miss(slot) = decisions[k] {
+                    miss_list.push((k, slot, top_idx[k]));
+                }
+            }
+            if !miss_list.is_empty() {
+                let evictions = self.engine.cache.last_evictions();
+                self.engine.resolve_misses_against_t2(
+                    &self.storage,
+                    layer,
+                    payload_bytes,
+                    &miss_list,
+                    evictions,
+                    &mut filled_from_t2[..k_len],
+                );
+            }
+        }
+
         let mut hits = Vec::with_capacity(k_len);
         let mut miss_exec = Vec::with_capacity(k_len);
         let mut miss_ptrs = Vec::with_capacity(k_len);
@@ -2413,6 +2657,37 @@ impl MoeExpertStore for HexagonExpertCache {
                     miss_ptrs.push(st.ptr as usize);
                     miss_vas.push(st.dsp_va);
                     if !ready {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, payload_bytes) };
+                        if try_promote_from_ram_tier(
+                            self.engine.ram_tier.as_deref(),
+                            ExpertKey::new(layer, eid),
+                            dst,
+                            false,
+                        ) {
+                            self.engine.zero_hvx_tail(&self.storage, slot, payload_bytes);
+                        } else {
+                            let src = build_miss_src(
+                                weights,
+                                layer,
+                                en,
+                                eid,
+                                self.engine.direct_file.as_ref(),
+                            )?;
+                            miss_jobs.push(MissJob {
+                                dst_addr: st.ptr as usize,
+                                src,
+                            });
+                        }
+                    }
+                }
+                SlotDecision::Miss(slot) => {
+                    let st = &self.storage[slot];
+                    self.engine.needs_dsp_sync[slot] = false;
+                    synced_slots.push(slot);
+                    miss_exec.push((st.dsp_va, w, slot_k));
+                    miss_ptrs.push(st.ptr as usize);
+                    miss_vas.push(st.dsp_va);
+                    if !filled_from_t2[k] {
                         let src = build_miss_src(
                             weights,
                             layer,
@@ -2425,25 +2700,6 @@ impl MoeExpertStore for HexagonExpertCache {
                             src,
                         });
                     }
-                }
-                SlotDecision::Miss(slot) => {
-                    let st = &self.storage[slot];
-                    self.engine.needs_dsp_sync[slot] = false;
-                    synced_slots.push(slot);
-                    let src = build_miss_src(
-                        weights,
-                        layer,
-                        en,
-                        eid,
-                        self.engine.direct_file.as_ref(),
-                    )?;
-                    miss_exec.push((st.dsp_va, w, slot_k));
-                    miss_ptrs.push(st.ptr as usize);
-                    miss_vas.push(st.dsp_va);
-                    miss_jobs.push(MissJob {
-                        dst_addr: st.ptr as usize,
-                        src,
-                    });
                 }
                 SlotDecision::DuplicateMiss(slot) => {
                     let st = &self.storage[slot];
@@ -2484,6 +2740,26 @@ impl MoeExpertStore for HexagonExpertCache {
 
         let payload_bytes = en.gate_bytes + en.up_bytes + en.down_bytes;
         let n_groups = self.engine.grouped_plan.groups.len();
+        let mut filled_from_t2 = vec![false; n_groups];
+        if self.engine.ram_tier.is_some() {
+            let mut miss_list: Vec<(usize, usize, u32)> =
+                Vec::with_capacity(self.engine.grouped_plan.miss_groups.len());
+            for &gi in &self.engine.grouped_plan.miss_groups {
+                let eg = self.engine.grouped_plan.groups[gi];
+                miss_list.push((gi, eg.slot, eg.expert));
+            }
+            if !miss_list.is_empty() {
+                let evictions = self.engine.cache.last_evictions();
+                self.engine.resolve_misses_against_t2(
+                    &self.storage,
+                    layer,
+                    payload_bytes,
+                    &miss_list,
+                    evictions,
+                    &mut filled_from_t2,
+                );
+            }
+        }
         let mut hit_groups = Vec::with_capacity(n_groups);
         let mut miss_groups = Vec::with_capacity(n_groups);
         let mut miss_ptrs = Vec::with_capacity(n_groups);
@@ -2535,6 +2811,37 @@ impl MoeExpertStore for HexagonExpertCache {
                     if ready {
                         miss_jobs.push(None);
                     } else {
+                        let dst = unsafe { std::slice::from_raw_parts_mut(st.ptr, payload_bytes) };
+                        if try_promote_from_ram_tier(
+                            self.engine.ram_tier.as_deref(),
+                            ExpertKey::new(layer, eg.expert),
+                            dst,
+                            false,
+                        ) {
+                            self.engine.zero_hvx_tail(&self.storage, slot, payload_bytes);
+                            miss_jobs.push(None);
+                        } else {
+                            let src = build_miss_src(
+                                weights,
+                                layer,
+                                en,
+                                eg.expert,
+                                self.engine.direct_file.as_ref(),
+                            )?;
+                            miss_jobs.push(Some(MissJob {
+                                dst_addr: st.ptr as usize,
+                                src,
+                            }));
+                        }
+                    }
+                }
+                GroupStatus::Miss => {
+                    self.engine.needs_dsp_sync[slot] = false;
+                    miss_groups.push(grp);
+                    miss_ptrs.push(st.ptr as usize);
+                    if filled_from_t2[gi] {
+                        miss_jobs.push(None);
+                    } else {
                         let src = build_miss_src(
                             weights,
                             layer,
@@ -2547,22 +2854,6 @@ impl MoeExpertStore for HexagonExpertCache {
                             src,
                         }));
                     }
-                }
-                GroupStatus::Miss => {
-                    self.engine.needs_dsp_sync[slot] = false;
-                    let src = build_miss_src(
-                        weights,
-                        layer,
-                        en,
-                        eg.expert,
-                        self.engine.direct_file.as_ref(),
-                    )?;
-                    miss_groups.push(grp);
-                    miss_ptrs.push(st.ptr as usize);
-                    miss_jobs.push(Some(MissJob {
-                        dst_addr: st.ptr as usize,
-                        src,
-                    }));
                 }
             }
         }
@@ -3585,6 +3876,7 @@ impl Qwen4MoeHexagonSession {
             model.dsp_handle,
             &model.weights,
             cfg,
+            &model.expert_names,
             slot_stride,
             budget,
         ) {
@@ -4343,6 +4635,7 @@ impl Qwen4MoeHexagonSession {
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
         }
+        let _ = self.expert_cache.maybe_check_t2_pressure(self.pinned_bytes());
         let t_step = moe_prof::start();
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;
@@ -5709,16 +6002,19 @@ impl Qwen4MoeHexagonSession {
             .saturating_add(step_link_bytes)
     }
 
-    /// Between-turn headroom re-check (never frees T1 slabs per token; logs a warning if
-    /// live `MemAvailable` dropped below [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
+    /// Between-turn headroom re-check (shrinks reclaimable T2 chunks under pressure; never frees
+    /// T1 slabs per token; logs a warning if live `MemAvailable` remains below
+    /// [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
     fn recheck_turn_headroom(&self) {
+        let pinned = self.pinned_bytes();
+        let _ = self.expert_cache.check_t2_pressure_now(pinned);
         if let HeadroomStatus::Low {
             mem_available,
             pinned_bytes,
             margin_bytes,
             deficit_bytes,
             ..
-        } = recheck_pinned_headroom(self.pinned_bytes(), TURN_HEADROOM_MIN_BYTES)
+        } = recheck_pinned_headroom(pinned, TURN_HEADROOM_MIN_BYTES)
         {
             const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
             eprintln!(
@@ -5969,6 +6265,23 @@ impl Drop for Qwen4MoeHexagonSession {
                 eprintln!(
                     "[aegon-dio dsp] path=legacy_mmap direct_reads=0 bounce_reads=0 buffered_reads=0 bytes=0"
                 );
+            }
+            if let Some(t2) = self.expert_cache.ram_tier_stats() {
+                eprintln!(
+                    "[aegon-t2 dsp] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB) chunks={} freed_pressure={} freed_trim={}",
+                    t2.hits,
+                    t2.misses,
+                    t2.hit_rate() * 100.0,
+                    t2.demotions,
+                    t2.evictions,
+                    t2.bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.peak_bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.chunks_resident,
+                    t2.chunks_freed_pressure,
+                    t2.chunks_freed_trim,
+                );
+            } else {
+                eprintln!("[aegon-t2 dsp] disabled");
             }
         }
         if self.logits_hash_enabled && self.logits_hash_steps > 0 {
@@ -6613,6 +6926,165 @@ mod tests {
         eng_bounce.drain_prefetches();
         drop(eng_direct);
         drop(eng_bounce);
+        unsafe { dealloc(slab_ptr, slab_layout) };
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn hexagon_cache_engine_t2_demote_promote_and_trim_byte_identical() {
+        use aegon_core::moe_prefetch::DirectIoMode;
+        use aegon_core::moe_ram_tier::RamTierConfig;
+        use std::alloc::{Layout, alloc, dealloc};
+        use std::io::Write;
+
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp_hvx_dio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let tmp_path = dir.join(format!("hvx_t2_test_{}.bin", std::process::id()));
+
+        let padded_len = 8192usize;
+        let payload_bytes = 6000usize;
+        let slot_stride = HexagonExpertCache::slot_stride_for(padded_len);
+        let n_experts = 6usize;
+        let n_slots = 2usize; // tiny T1 so every miss forces an eviction into T2!
+
+        let mut file_bytes = vec![0u8; n_experts * padded_len];
+        for e in 0..n_experts {
+            for i in 0..payload_bytes {
+                file_bytes[e * padded_len + i] =
+                    (((e + 5).wrapping_mul(89) ^ i.wrapping_mul(17) ^ (i >> 4)) & 0xFF) as u8;
+            }
+        }
+        {
+            let mut f = std::fs::File::create(&tmp_path).unwrap();
+            f.write_all(&file_bytes).unwrap();
+            f.flush().unwrap();
+        }
+
+        let slab_layout = Layout::from_size_align(n_slots * slot_stride, 4096).unwrap();
+        let slab_ptr = unsafe { alloc(slab_layout) };
+        assert!(!slab_ptr.is_null());
+        unsafe { std::ptr::write_bytes(slab_ptr, 0xCC, n_slots * slot_stride) };
+        let storage: Vec<ExpertSlotStorage> = (0..n_slots)
+            .map(|i| {
+                let off = i * slot_stride;
+                ExpertSlotStorage {
+                    slab_idx: 0,
+                    offset: off,
+                    ptr: unsafe { slab_ptr.add(off) },
+                    dsp_va: 0x3100_0000 + off as u32,
+                }
+            })
+            .collect();
+
+        let en = ExpertNames {
+            is_aegon_q2g32: false,
+            is_aegon_q2g64: true,
+            exps_had_log2: 0,
+            gate: String::new(),
+            up: String::new(),
+            down: String::new(),
+            gate_bytes: 2000,
+            up_bytes: 2000,
+            down_bytes: 2000,
+            gate_is_q4k: false,
+            up_is_q4k: false,
+            down_is_q4k: false,
+        };
+
+        let df = DirectExpertFile::open(&tmp_path, DirectIoMode::Force).unwrap();
+        let mut t2_cfg = RamTierConfig::new(2, n_experts, padded_len, (8 * padded_len) as u64);
+        t2_cfg.chunk_bytes = 4 * padded_len;
+        t2_cfg.reserve_bytes = 0;
+        t2_cfg.register_global = false;
+        let t2 = MoeRamTier::new(t2_cfg);
+
+        let mut eng = HexagonCacheEngine::new_with_tiers(
+            2,
+            n_experts,
+            2,
+            n_slots,
+            slot_stride,
+            1,
+            Some(df.clone()),
+            Some(Arc::clone(&t2)),
+            vec![payload_bytes; 2],
+        );
+
+        let load_pair = |eng: &mut HexagonCacheEngine, pair: [u32; 2]| {
+            let mut decs = [SlotDecision::Hit(0); 2];
+            eng.plan_single_with_retry(&storage, 0, &pair, &mut decs).unwrap();
+            let mut filled = [false; 2];
+            let misses: Vec<_> = decs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, d)| match *d {
+                    SlotDecision::Miss(slot) => Some((i, slot, pair[i])),
+                    _ => None,
+                })
+                .collect();
+            if !misses.is_empty() {
+                let evs = eng.cache.last_evictions();
+                eng.resolve_misses_against_t2(&storage, 0, payload_bytes, &misses, evs, &mut filled);
+            }
+            let mut jobs = Vec::new();
+            for (i, d) in decs.iter().enumerate() {
+                if let SlotDecision::Miss(slot) = *d
+                    && !filled[i]
+                {
+                    jobs.push(MissJob {
+                        dst_addr: storage[slot].ptr as usize,
+                        src: MissSrc::AegonDirect {
+                            file: df.clone(),
+                            offset: (pair[i] as usize * padded_len) as u64,
+                            payload_len: payload_bytes,
+                            padded_len,
+                        },
+                    });
+                }
+            }
+            run_miss_jobs(&jobs, &en, slot_stride, eng.direct_pool()).unwrap();
+            for (i, d) in decs.iter().enumerate() {
+                let slot = d.slot();
+                let got = unsafe { std::slice::from_raw_parts(storage[slot].ptr, slot_stride) };
+                let eid = pair[i] as usize;
+                assert_eq!(&got[..payload_bytes], &file_bytes[eid * padded_len..eid * padded_len + payload_bytes]);
+                assert!(got[payload_bytes..payload_bytes + 128].iter().all(|&b| b == 0));
+            }
+            // No duplicates between T1 and T2!
+            for s in 0..n_slots {
+                if let Some(k) = eng.cache.slot_key(s) {
+                    assert!(!t2.contains(k), "duplicate key {k:?} in T1 and T2");
+                }
+            }
+        };
+
+        // Step 1: cold load [0, 1] from flash (2 direct reads)
+        load_pair(&mut eng, [0, 1]);
+        assert_eq!(df.stats().direct_reads, 2);
+        assert_eq!(t2.stats().demotions, 0);
+
+        // Step 2: load [2, 3] -> evicts [0, 1] into T2, reads [2, 3] from flash (total 4 direct reads)
+        load_pair(&mut eng, [2, 3]);
+        assert_eq!(df.stats().direct_reads, 4);
+        assert!(t2.contains(ExpertKey::new(0, 0)));
+        assert!(t2.contains(ExpertKey::new(0, 1)));
+
+        // Step 3: reload [0, 1] -> MUST hit T2 (0 additional direct reads!) and demote [2, 3] to T2!
+        load_pair(&mut eng, [0, 1]);
+        assert_eq!(df.stats().direct_reads, 4, "T2 hit must skip flash completely");
+        assert_eq!(t2.stats().hits, 2);
+        assert!(t2.contains(ExpertKey::new(0, 2)));
+        assert!(t2.contains(ExpertKey::new(0, 3)));
+        assert!(!t2.contains(ExpertKey::new(0, 0)));
+        assert!(!t2.contains(ExpertKey::new(0, 1)));
+
+        // Trim frees all T2 chunks
+        assert!(t2.trim_all() > 0);
+        assert_eq!(t2.chunks_resident(), 0);
+
+        eng.drain_prefetches();
+        drop(eng);
         unsafe { dealloc(slab_ptr, slab_layout) };
         let _ = std::fs::remove_file(&tmp_path);
     }

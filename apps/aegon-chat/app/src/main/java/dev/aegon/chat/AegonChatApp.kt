@@ -1,6 +1,7 @@
 package dev.aegon.chat
 
 import android.app.Application
+import android.content.ComponentCallbacks2
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Log
@@ -18,6 +19,7 @@ import dev.aegon.chat.chat.ImageDecodeException
 import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.device.DeviceProfile
 import dev.aegon.chat.engine.AegonEngine
+import dev.aegon.chat.engine.AegonNativeLoadState
 import dev.aegon.chat.engine.AegonPacker
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.DownloadPackChoice
@@ -313,6 +315,27 @@ class AegonChatApp : Application() {
     })
 
     refreshModels(adoptExternal = true)
+  }
+
+  override fun onTrimMemory(level: Int) {
+    super.onTrimMemory(level)
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+      val freed = runCatching { AegonNativeLoadState.trimMemoryIfLoaded(level) }.getOrDefault(0L)
+      if (freed > 0L) {
+        Log.i(TAG, "onTrimMemory(level=$level): freed ${freed / (1024L * 1024L)} MiB T2 expert RAM")
+      }
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  override fun onLowMemory() {
+    super.onLowMemory()
+    val freed = runCatching {
+      AegonNativeLoadState.trimMemoryIfLoaded(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+    }.getOrDefault(0L)
+    if (freed > 0L) {
+      Log.i(TAG, "onLowMemory: freed ${freed / (1024L * 1024L)} MiB T2 expert RAM")
+    }
   }
 
   fun availableModelsSpaceBytes(): Long {
