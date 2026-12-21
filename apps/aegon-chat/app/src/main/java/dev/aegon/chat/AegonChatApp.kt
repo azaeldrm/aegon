@@ -44,6 +44,7 @@ import dev.aegon.chat.models.shortName
 import dev.aegon.chat.service.ModelTransferService
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.CachedActiveModelPreference
+import dev.aegon.chat.settings.HfAuth
 import dev.aegon.chat.settings.HfTokenStore
 import dev.aegon.chat.settings.SettingsStore
 import dev.aegon.chat.settings.ThemeMode
@@ -781,7 +782,9 @@ class AegonChatApp : Application() {
   }
 
   fun updateHfToken(token: String) {
-    hfTokenStore.setToken(token)
+    if (HfAuth.validateToken(token) == null) {
+      hfTokenStore.setToken(token)
+    }
   }
 
   fun clearHfToken() {

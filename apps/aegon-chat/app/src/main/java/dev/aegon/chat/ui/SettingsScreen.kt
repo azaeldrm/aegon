@@ -45,6 +45,7 @@ import dev.aegon.chat.chat.ChatTemplateFamily
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.settings.AppSettings
+import dev.aegon.chat.settings.HfAuth
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonNavRow
@@ -313,14 +314,21 @@ private fun HuggingFaceTokenField(
   val focus = LocalFocusManager.current
   var draft by remember { mutableStateOf("") }
   var showToken by remember { mutableStateOf(false) }
+  var validationError by remember { mutableStateOf<String?>(null) }
 
   val save = {
     val trimmed = draft.trim()
     if (trimmed.isNotEmpty()) {
-      onSave(trimmed)
-      draft = ""
-      showToken = false
-      focus.clearFocus()
+      val error = HfAuth.validateToken(trimmed)
+      if (error != null) {
+        validationError = error
+      } else {
+        validationError = null
+        onSave(trimmed)
+        draft = ""
+        showToken = false
+        focus.clearFocus()
+      }
     }
   }
 
@@ -337,7 +345,10 @@ private fun HuggingFaceTokenField(
     }
     AegonTextField(
       value = draft,
-      onValueChange = { draft = it },
+      onValueChange = {
+        draft = it
+        validationError = null
+      },
       label = "Hugging Face token",
       placeholder = if (hasToken) "Enter new token to replace" else "hf_...",
       textStyle = AegonType.monoValue,
@@ -350,6 +361,9 @@ private fun HuggingFaceTokenField(
       ),
       keyboardActions = KeyboardActions(onDone = { save() }),
     )
+    validationError?.let { error ->
+      StateText(error, c.err, style = AegonType.caption)
+    }
     FlowRow(
       modifier = Modifier.fillMaxWidth(),
       horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
@@ -367,6 +381,7 @@ private fun HuggingFaceTokenField(
         onClick = {
           draft = ""
           showToken = false
+          validationError = null
           onClear()
           focus.clearFocus()
         },
