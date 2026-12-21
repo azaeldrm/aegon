@@ -19,7 +19,9 @@ use aegon_core::handoff::{
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
-    GroupedPlan, SlotDecision, plan_slabs,
+    GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision, TURN_HEADROOM_MIN_BYTES,
+    check_mandatory_pinned_for_mem, effective_mem_at_load, plan_slabs_pinned_for_mem,
+    read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prof;
 use aegon_core::moe_prefetch::{
@@ -1925,28 +1927,52 @@ struct HexagonExpertCache {
 unsafe impl Send for HexagonExpertCache {}
 
 impl HexagonExpertCache {
-    fn new(
+    #[inline]
+    fn slot_stride_for(max_expert_bytes: usize) -> usize {
+        align_up((max_expert_bytes + 128) as u64, 4096) as usize
+    }
+
+    fn plan_budget(
+        max_expert_bytes: usize,
+        trunk_pinned_bytes: u64,
+        kv_pinned_bytes: u64,
+        t2_min_bytes: u64,
+        sys_mem_at_load: Option<(u64, u64)>,
+    ) -> Result<(usize, PinnedBudgetPlan), String> {
+        let slot_stride = Self::slot_stride_for(max_expert_bytes);
+        let budget = plan_slabs_pinned_for_mem(
+            slot_stride,
+            EXPERT_CACHE_SLAB_BYTES,
+            trunk_pinned_bytes,
+            kv_pinned_bytes,
+            t2_min_bytes,
+            sys_mem_at_load,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok((slot_stride, budget))
+    }
+
+    fn new_with_plan(
         rpc: Arc<FastRpc>,
         dsp_handle: u64,
         cfg: &Qwen4MoeConfig,
-        max_expert_bytes: usize,
+        slot_stride: usize,
+        budget: PinnedBudgetPlan,
     ) -> Result<Self, String> {
-        let slot_stride = align_up((max_expert_bytes + 128) as u64, 4096) as usize;
-        let slab_plan = plan_slabs(slot_stride, EXPERT_CACHE_SLAB_BYTES);
+        let slab_plan = budget.slab_plan;
 
         let mut slabs = Vec::new();
         let mut storage = Vec::new();
         let mut total_bytes = 0usize;
 
-        for _ in 0..slab_plan.max_slabs {
-            let slab_bytes = slab_plan.slab_bytes;
+        let mut try_alloc_slab = |slab_bytes: usize, n_slots: usize| -> bool {
             let Ok(ptr) = rpc.alloc_rpcmem(slab_bytes) else {
-                break;
+                return false;
             };
             unsafe { std::ptr::write_bytes(ptr, 0, slab_bytes) };
             let Ok(fd) = rpc.to_fd(ptr) else {
                 rpc.free_rpcmem(ptr);
-                break;
+                return false;
             };
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf {
@@ -1957,17 +1983,17 @@ impl HexagonExpertCache {
             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
             let Ok(rva) = rpc.map_static(fd, ptr as u64, slab_bytes) else {
                 rpc.free_rpcmem(ptr);
-                break;
+                return false;
             };
             if rva == 0 || rva + (slab_bytes as u64) > u32::MAX as u64 {
                 if rva != 0 {
                     rpc.unmap_static(rva, slab_bytes);
                 }
                 rpc.free_rpcmem(ptr);
-                break;
+                return false;
             }
             let slab_idx = slabs.len();
-            for i in 0..slab_plan.slots_per_slab {
+            for i in 0..n_slots {
                 let off = i * slot_stride;
                 storage.push(ExpertSlotStorage {
                     slab_idx,
@@ -1982,15 +2008,42 @@ impl HexagonExpertCache {
                 size: slab_bytes,
                 dsp_va: rva,
             });
+            true
+        };
+
+        let mut full_allocated = 0usize;
+        for _ in 0..slab_plan.max_slabs {
+            if !try_alloc_slab(slab_plan.slab_bytes, slab_plan.slots_per_slab) {
+                break;
+            }
+            full_allocated += 1;
+        }
+        if full_allocated == slab_plan.max_slabs && slab_plan.remainder_slots > 0 {
+            let _ = try_alloc_slab(slab_plan.remainder_bytes, slab_plan.remainder_slots);
         }
 
-        // Graceful fallback slab if device RAM or 32-bit DSP VA is tight
+        // Graceful fallback slab if device RAM or 32-bit DSP VA is tight (strictly <= slab budget)
         if storage.len() < 16 {
-            let fb_slots = slab_plan.fallback_slots.max(64);
-            let fb_bytes = fb_slots * slot_stride;
+            for s in slabs.drain(..) {
+                if s.dsp_va != 0 {
+                    rpc.unmap_static(s.dsp_va, s.size);
+                }
+                rpc.free_rpcmem(s.ptr);
+            }
+            storage.clear();
+            total_bytes = 0;
+
+            let fb_slots = slab_plan.fallback_slots;
+            let fb_bytes = slab_plan.fallback_bytes;
             let ptr = rpc.alloc_rpcmem(fb_bytes)?;
             unsafe { std::ptr::write_bytes(ptr, 0, fb_bytes) };
-            let fd = rpc.to_fd(ptr)?;
+            let fd = match rpc.to_fd(ptr) {
+                Ok(fd) => fd,
+                Err(e) => {
+                    rpc.free_rpcmem(ptr);
+                    return Err(e);
+                }
+            };
             let mut sync_args = [RemoteArg {
                 buf: RemoteBuf {
                     pv: ptr.cast(),
@@ -1998,7 +2051,13 @@ impl HexagonExpertCache {
                 },
             }];
             let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-            let rva = rpc.map_static(fd, ptr as u64, fb_bytes)?;
+            let rva = match rpc.map_static(fd, ptr as u64, fb_bytes) {
+                Ok(rva) => rva,
+                Err(e) => {
+                    rpc.free_rpcmem(ptr);
+                    return Err(e);
+                }
+            };
             if rva == 0 || rva + (fb_bytes as u64) > u32::MAX as u64 {
                 if rva != 0 {
                     rpc.unmap_static(rva, fb_bytes);
@@ -2356,13 +2415,22 @@ pub struct Qwen4MoeHexagonModel {
     restore_entries: Vec<Qwen4RestoreEntry>,
     can_batch_method16: bool,
     inv_freq: Vec<f32>,
+    mem_at_load: Option<(u64, u64)>,
 }
 
 unsafe impl Send for Qwen4MoeHexagonModel {}
 unsafe impl Sync for Qwen4MoeHexagonModel {}
 
 impl Qwen4MoeHexagonModel {
+    /// Total statically-mapped `rpcmem` bytes owned by the model (dense trunk slabs + `lm_head`).
+    #[inline]
+    pub fn pinned_trunk_bytes(&self) -> u64 {
+        let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
+        slabs.saturating_add(self.lm_head_size as u64)
+    }
+
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let output_hc_norm = weights.read_f32_vec("output_hc_norm.weight")?;
@@ -2372,6 +2440,21 @@ impl Qwen4MoeHexagonModel {
             "output.weight".to_string()
         };
         let mut max_expert_bytes = 0usize;
+
+        // 1. Persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn KV)
+        //    + per-step DeltaNet snapshot layout for Method 18 rollback in speculative verify
+        let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx);
+        let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, max_ctx);
+        debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
+        let layer_state_offs = state_snap_layout.layer_state_offs;
+        let layer_snap_offs = state_snap_layout.layer_snap_offs;
+        let restore_entries = state_snap_layout.restore_entries;
+        let state_total_bytes = state_snap_layout.state_total_bytes;
+        let snap_step_stride = state_snap_layout.snap_step_stride;
+
+        // Fail cleanly BEFORE opening FastRPC or allocating rpcmem if state/KV alone exceeds ceiling.
+        check_mandatory_pinned_for_mem(0, state_total_bytes as u64, 0, mem_at_load)
+            .map_err(|e| e.to_string())?;
 
         let rpc = Arc::new(FastRpc::load(Some(dsp_dir))?);
         rpc.enable_unsigned_pd()?;
@@ -2397,19 +2480,9 @@ impl Qwen4MoeHexagonModel {
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let sh_inter = cfg.shared_expert_intermediate_size;
 
-        // 1. Persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn KV)
-        //    + per-step DeltaNet snapshot layout for Method 18 rollback in speculative verify
-        let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx);
-        let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, max_ctx);
-        debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
-        let layer_state_offs = state_snap_layout.layer_state_offs;
-        let layer_snap_offs = state_snap_layout.layer_snap_offs;
-        let restore_entries = state_snap_layout.restore_entries;
-        let state_total_bytes = state_snap_layout.state_total_bytes;
-        let snap_step_stride = state_snap_layout.snap_step_stride;
-
         // 2. Pack 40-layer dense trunk into 5 statically-mapped rpcmem slabs (~216 MB each)
-        let mut slabs = Vec::new();
+        let mut slabs: Vec<Qwen4RpcSlab> = Vec::new();
+        let mut trunk_pinned_so_far = 0u64;
         let mut layer_descs = Vec::with_capacity(cfg.num_hidden_layers);
         let mut expert_names = Vec::with_capacity(cfg.num_hidden_layers);
         let mut ple_weights = Vec::with_capacity(cfg.num_hidden_layers);
@@ -2669,6 +2742,27 @@ impl Qwen4MoeHexagonModel {
             }
 
             let slab_size = align_up(cursor, 4096) as usize;
+            let next_trunk = trunk_pinned_so_far.saturating_add(slab_size as u64);
+            if let Err(e) = check_mandatory_pinned_for_mem(
+                next_trunk,
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            ) {
+                for s in slabs.drain(..) {
+                    if s.dsp_va != 0 {
+                        rpc.unmap_static(s.dsp_va, s.size);
+                    }
+                    rpc.free_rpcmem(s.ptr);
+                }
+                let mut dummy = [0u64; 1];
+                let mut args = [RemoteArg {
+                    buf: RemoteBuf { pv: dummy.as_mut_ptr().cast(), n_len: 8 },
+                }];
+                let _ = rpc.invoke(dsp_handle, 5, 0, 1, &mut args);
+                rpc.close(dsp_handle);
+                return Err(e.to_string());
+            }
             let ptr = rpc.alloc_rpcmem(slab_size)?;
             let slab_slice = unsafe { std::slice::from_raw_parts_mut(ptr, slab_size) };
 
@@ -2729,6 +2823,7 @@ impl Qwen4MoeHexagonModel {
                 d.slab_dsp_va = dsp_va as u32;
                 layer_descs.push(*d);
             }
+            trunk_pinned_so_far = trunk_pinned_so_far.saturating_add(slab_size as u64);
             slabs.push(Qwen4RpcSlab { ptr, size: slab_size, dsp_va });
             start = end;
         }
@@ -2741,27 +2836,30 @@ impl Qwen4MoeHexagonModel {
         let lm_head_dsp_ok = weights.hadamard_log2(&lm_head_name) == 0
             && !weights.is_q2_g32(&lm_head_name)
             && !weights.is_q2_g64(&lm_head_name);
-        if lm_head_dsp_ok {
-            if let Ok(sz) = weights.q4_soa_size_bytes(&lm_head_name) {
-                let alloc_sz = align_up(sz as u64, 4096) as usize;
-                if let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
-                    if weights.write_matrix_as_q4_soa(&lm_head_name, dst).is_ok() {
-                        if let Ok(fd) = rpc.to_fd(p) {
-                            let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
-                            let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
-                            if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
-                                if rva != 0 && rva <= u32::MAX as u64 {
-                                    lm_head_ptr = p;
-                                    lm_head_size = alloc_sz;
-                                    lm_head_dsp_va = rva;
-                                    lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, hs) as u32;
-                                } else if rva != 0 {
-                                    rpc.unmap_static(rva, alloc_sz);
-                                    rpc.free_rpcmem(p);
-                                } else {
-                                    rpc.free_rpcmem(p);
-                                }
+        if lm_head_dsp_ok && let Ok(sz) = weights.q4_soa_size_bytes(&lm_head_name) {
+            let alloc_sz = align_up(sz as u64, 4096) as usize;
+            let lm_fits_ceiling = check_mandatory_pinned_for_mem(
+                trunk_pinned_so_far.saturating_add(alloc_sz as u64),
+                state_total_bytes as u64,
+                0,
+                mem_at_load,
+            )
+            .is_ok();
+            if lm_fits_ceiling && let Ok(p) = rpc.alloc_rpcmem(alloc_sz) {
+                let dst = unsafe { std::slice::from_raw_parts_mut(p, alloc_sz) };
+                if weights.write_matrix_as_q4_soa(&lm_head_name, dst).is_ok() {
+                    if let Ok(fd) = rpc.to_fd(p) {
+                        let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: p.cast(), n_len: alloc_sz } }];
+                        let _ = rpc.invoke(dsp_handle, 6, 1, 0, &mut sync_args);
+                        if let Ok(rva) = rpc.map_static(fd, p as u64, alloc_sz) {
+                            if rva != 0 && rva <= u32::MAX as u64 {
+                                lm_head_ptr = p;
+                                lm_head_size = alloc_sz;
+                                lm_head_dsp_va = rva;
+                                lm_head_sc_off = q4_g32_scales_offset(cfg.vocab_size, hs) as u32;
+                            } else if rva != 0 {
+                                rpc.unmap_static(rva, alloc_sz);
+                                rpc.free_rpcmem(p);
                             } else {
                                 rpc.free_rpcmem(p);
                             }
@@ -2771,6 +2869,8 @@ impl Qwen4MoeHexagonModel {
                     } else {
                         rpc.free_rpcmem(p);
                     }
+                } else {
+                    rpc.free_rpcmem(p);
                 }
             }
         }
@@ -2809,6 +2909,7 @@ impl Qwen4MoeHexagonModel {
             restore_entries,
             can_batch_method16,
             inv_freq,
+            mem_at_load,
         })
     }
 
@@ -3136,13 +3237,79 @@ impl Qwen4MoeHexagonSession {
         let hs = cfg.hidden_size;
         let hc_hs = cfg.hc_hidden_size();
         let state_size = model.state_total_bytes;
+
+        let speculative_wanted = std::env::var("AEGON_SPECULATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        let snap_size_est = if speculative_wanted
+            && model.can_batch_method16
+            && model.snap_step_stride > 0
+        {
+            align_up(((MAX_VERIFY_BATCH - 1) * model.snap_step_stride) as u64, 4096)
+        } else {
+            0
+        };
+        let model_trunk_pinned = model.pinned_trunk_bytes();
+        let trunk_pinned = model_trunk_pinned.saturating_add(size_of::<StepLinkMem>() as u64);
+        let eff_mem = effective_mem_at_load(
+            model.mem_at_load,
+            read_system_memory(),
+            model_trunk_pinned,
+        );
+
+        // Plan and validate the hard pinned ceiling BEFORE allocating session rpcmem.
+        // If optional speculative snapshot buffer would push past the ceiling, drop snap_ptr
+        // first before refusing the session outright.
+        let (allow_snap, slot_stride, budget) = if snap_size_est > 0 {
+            match HexagonExpertCache::plan_budget(
+                model.max_expert_bytes,
+                trunk_pinned,
+                (state_size as u64).saturating_add(snap_size_est),
+                0,
+                eff_mem,
+            ) {
+                Ok((stride, plan)) => (true, stride, plan),
+                Err(_) => {
+                    let (stride, plan) = HexagonExpertCache::plan_budget(
+                        model.max_expert_bytes,
+                        trunk_pinned,
+                        state_size as u64,
+                        0,
+                        eff_mem,
+                    )?;
+                    (false, stride, plan)
+                }
+            }
+        } else {
+            let (stride, plan) = HexagonExpertCache::plan_budget(
+                model.max_expert_bytes,
+                trunk_pinned,
+                state_size as u64,
+                0,
+                eff_mem,
+            )?;
+            (false, stride, plan)
+        };
+
         let state_ptr = model.rpc.alloc_rpcmem(state_size)?;
         unsafe { std::ptr::write_bytes(state_ptr, 0, state_size) };
 
-        let fd = model.rpc.to_fd(state_ptr)?;
+        let fd = match model.rpc.to_fd(state_ptr) {
+            Ok(fd) => fd,
+            Err(e) => {
+                model.rpc.free_rpcmem(state_ptr);
+                return Err(e);
+            }
+        };
         let mut sync_args = [RemoteArg { buf: RemoteBuf { pv: state_ptr.cast(), n_len: state_size } }];
         let _ = model.rpc.invoke(model.dsp_handle, 6, 1, 0, &mut sync_args);
-        let state_dsp_va = model.rpc.map_static(fd, state_ptr as u64, state_size)?;
+        let state_dsp_va = match model.rpc.map_static(fd, state_ptr as u64, state_size) {
+            Ok(va) => va,
+            Err(e) => {
+                model.rpc.free_rpcmem(state_ptr);
+                return Err(e);
+            }
+        };
         if state_dsp_va == 0 || state_dsp_va > u32::MAX as u64 {
             if state_dsp_va != 0 {
                 model.rpc.unmap_static(state_dsp_va, state_size);
@@ -3153,13 +3320,7 @@ impl Qwen4MoeHexagonSession {
 
         // Reserve DeltaNet speculative snapshot buffer BEFORE expert cache slabs so the expert
         // cache cannot starve it out of the 32-bit DSP VA window when AEGON_SPECULATIVE != 0.
-        let speculative_wanted = std::env::var("AEGON_SPECULATIVE")
-            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-            .unwrap_or(true);
-        let (snap_ptr, snap_size, snap_dsp_va) = if speculative_wanted
-            && model.can_batch_method16
-            && model.snap_step_stride > 0
-        {
+        let (snap_ptr, snap_size, snap_dsp_va) = if allow_snap {
             match try_alloc_snap_rpcmem(&model.rpc, model.dsp_handle, model.snap_step_stride) {
                 Ok(t) => t,
                 Err(_) => (std::ptr::null_mut(), 0, 0),
@@ -3168,11 +3329,12 @@ impl Qwen4MoeHexagonSession {
             (std::ptr::null_mut(), 0, 0)
         };
 
-        let expert_cache = match HexagonExpertCache::new(
+        let expert_cache = match HexagonExpertCache::new_with_plan(
             Arc::clone(&model.rpc),
             model.dsp_handle,
             cfg,
-            model.max_expert_bytes,
+            slot_stride,
+            budget,
         ) {
             Ok(c) => c,
             Err(e) => {
@@ -5228,6 +5390,44 @@ impl Qwen4MoeHexagonSession {
         Ok(())
     }
 
+    /// Total statically-mapped `rpcmem` bytes currently held by this session + its model.
+    #[inline]
+    pub fn pinned_bytes(&self) -> u64 {
+        let step_link_bytes = if self.step_link_mem.is_some() {
+            size_of::<StepLinkMem>() as u64
+        } else {
+            0
+        };
+        self.model
+            .pinned_trunk_bytes()
+            .saturating_add(self.state_size as u64)
+            .saturating_add(self.snap_size as u64)
+            .saturating_add(self.expert_cache.total_bytes() as u64)
+            .saturating_add(step_link_bytes)
+    }
+
+    /// Between-turn headroom re-check (never frees T1 slabs per token; logs a warning if
+    /// live `MemAvailable` dropped below [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
+    fn recheck_turn_headroom(&self) {
+        if let HeadroomStatus::Low {
+            mem_available,
+            pinned_bytes,
+            margin_bytes,
+            deficit_bytes,
+            ..
+        } = recheck_pinned_headroom(self.pinned_bytes(), TURN_HEADROOM_MIN_BYTES)
+        {
+            const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
+            eprintln!(
+                "[aegon:hvx-moe] WARNING: low between-turn memory headroom (MemAvailable={:.2} GiB < {:.2} GiB margin, pinned={:.2} GiB, deficit={:.2} GiB)",
+                mem_available as f64 / GIB_F,
+                margin_bytes as f64 / GIB_F,
+                pinned_bytes as f64 / GIB_F,
+                deficit_bytes as f64 / GIB_F,
+            );
+        }
+    }
+
     /// High-throughput batched expert-grouped MoE prefill (Method 16, up to B=32 tokens/pass;
     /// configurable via `AEGON_HEXAGON_PREFILL_B`, automatically clamped to L2 & cache headroom)
     /// for `.aegon` Q2_G32 models with double-buffered DSP + UFS miss pipelining!
@@ -5240,6 +5440,7 @@ impl Qwen4MoeHexagonSession {
         if self.pos + tokens.len() > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.recheck_turn_headroom();
 
         let model = Arc::clone(&self.model);
         let cfg = &model.cfg;

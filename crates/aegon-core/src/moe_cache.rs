@@ -1494,11 +1494,35 @@ impl ExpertCache {
 // Memory budget & slab-count sizing helpers
 // ---------------------------------------------------------------------------
 
+/// Reserved OS / Android `lmkd` / kernel atomic-allocation headroom subtracted from
+/// `MemAvailable_at_load` when computing the hard pinned-memory ceiling (2.5 GiB).
+pub const PINNED_HEADROOM_RESERVE_BYTES: u64 = 2560 * 1024 * 1024;
+
+/// Hard device pinned-memory cap for <= 8 GB RAM class devices (2.75 GiB).
+pub const DEVICE_CAP_8GB_BYTES: u64 = 2816 * 1024 * 1024;
+
+/// Hard device pinned-memory cap for 12 GB RAM class devices (4.25 GiB).
+///
+/// Midpoint of the 4.0–4.5 GiB safety band for 12 GB Android phones (e.g. S24 Ultra,
+/// `MemTotal` ~11.4 GiB): counts trunk + KV + expert slab together so total pinned
+/// KGSL / `rpcmem` never starves the kernel or `lmkd`, while leaving room for T2 RAM.
+pub const DEVICE_CAP_12GB_BYTES: u64 = 4352 * 1024 * 1024;
+
+/// Hard device pinned-memory cap for 16 GB RAM class devices (7.0 GiB).
+pub const DEVICE_CAP_16GB_BYTES: u64 = 7 * 1024 * 1024 * 1024;
+
+/// Minimum usable expert-cache slot count required to run MoE inference without thrashing.
+pub const MIN_EXPERT_CACHE_SLOTS: usize = 64;
+
+/// Default minimum live `MemAvailable` headroom checked between generation turns (1.5 GiB).
+pub const TURN_HEADROOM_MIN_BYTES: u64 = 1536 * 1024 * 1024;
+
 /// Slab allocation plan returned by `plan_slabs` / `plan_slabs_for_budget`.
 ///
-/// Backends loop `0..plan.max_slabs`, allocating `plan.slab_bytes` per slab and breaking
-/// gracefully on the first allocation failure; if fewer than 16 slots succeeded, they fall
-/// back to a single `plan.fallback_bytes` slab (`plan.fallback_slots` slots).
+/// Backends loop `0..plan.max_slabs`, allocating `plan.slab_bytes` per slab (plus an optional
+/// final `plan.remainder_bytes` slab when `plan.remainder_slots > 0`) and breaking gracefully
+/// on the first allocation failure; if fewer than 16 slots succeeded, they fall back to a
+/// single `plan.fallback_bytes` slab (`plan.fallback_slots` slots).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlabPlan {
     pub budget_bytes: usize,
@@ -1506,8 +1530,223 @@ pub struct SlabPlan {
     pub slab_bytes: usize,
     pub slots_per_slab: usize,
     pub max_slabs: usize,
+    pub remainder_slots: usize,
+    pub remainder_bytes: usize,
     pub fallback_slots: usize,
     pub fallback_bytes: usize,
+}
+
+impl SlabPlan {
+    /// Total bytes across all full slabs plus the optional remainder slab.
+    #[inline]
+    pub const fn total_planned_bytes(&self) -> usize {
+        self.max_slabs
+            .saturating_mul(self.slab_bytes)
+            .saturating_add(self.remainder_bytes)
+    }
+
+    /// Total slots across all full slabs plus the optional remainder slab.
+    #[inline]
+    pub const fn total_planned_slots(&self) -> usize {
+        self.max_slabs
+            .saturating_mul(self.slots_per_slab)
+            .saturating_add(self.remainder_slots)
+    }
+}
+
+/// Error returned when a model's mandatory pinned allocations (`trunk + KV`) or the minimum
+/// usable expert cache cannot fit within the hard pinned-memory ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PinnedBudgetError {
+    /// Mandatory pinned memory (`trunk_pinned + kv_pinned`) alone exceeds the safe ceiling.
+    MandatoryExceedsCeiling {
+        trunk_pinned: u64,
+        kv_pinned: u64,
+        ceiling: u64,
+        mem_total: Option<u64>,
+        mem_available: Option<u64>,
+        t2_min: u64,
+    },
+    /// Mandatory pinned memory fits, but `ceiling - trunk - kv` is below the minimum usable
+    /// expert cache (`min_slots * slot_bytes`).
+    InsufficientSlabHeadroom {
+        trunk_pinned: u64,
+        kv_pinned: u64,
+        ceiling: u64,
+        remaining: u64,
+        min_slab_bytes: u64,
+        min_slots: usize,
+        slot_bytes: usize,
+        mem_total: Option<u64>,
+        mem_available: Option<u64>,
+        t2_min: u64,
+    },
+}
+
+impl fmt::Display for PinnedBudgetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
+        match *self {
+            Self::MandatoryExceedsCeiling {
+                trunk_pinned,
+                kv_pinned,
+                ceiling,
+                mem_total,
+                mem_available,
+                t2_min,
+            } => {
+                let mandatory = trunk_pinned.saturating_add(kv_pinned);
+                write!(
+                    f,
+                    "pinned memory ceiling exceeded: mandatory trunk ({:.2} GiB) + KV/state ({:.2} GiB) = {:.2} GiB exceeds safe ceiling {:.2} GiB",
+                    trunk_pinned as f64 / GIB_F,
+                    kv_pinned as f64 / GIB_F,
+                    mandatory as f64 / GIB_F,
+                    ceiling as f64 / GIB_F,
+                )?;
+                if let (Some(tot), Some(avail)) = (mem_total, mem_available) {
+                    write!(
+                        f,
+                        " (MemTotal={:.2} GiB, MemAvailable={:.2} GiB, reserve={:.2} GiB, T2_min={:.2} GiB)",
+                        tot as f64 / GIB_F,
+                        avail as f64 / GIB_F,
+                        PINNED_HEADROOM_RESERVE_BYTES as f64 / GIB_F,
+                        t2_min as f64 / GIB_F,
+                    )?;
+                }
+                write!(f, "; refusing to allocate")
+            }
+            Self::InsufficientSlabHeadroom {
+                trunk_pinned,
+                kv_pinned,
+                ceiling,
+                remaining,
+                min_slab_bytes,
+                min_slots,
+                slot_bytes,
+                mem_total,
+                mem_available,
+                t2_min,
+            } => {
+                write!(
+                    f,
+                    "insufficient pinned headroom for MoE expert cache: remaining {:.2} GiB (ceiling {:.2} GiB - trunk {:.2} GiB - KV/state {:.2} GiB) is below minimum {} slots ({:.2} GiB @ {} KiB/slot)",
+                    remaining as f64 / GIB_F,
+                    ceiling as f64 / GIB_F,
+                    trunk_pinned as f64 / GIB_F,
+                    kv_pinned as f64 / GIB_F,
+                    min_slots,
+                    min_slab_bytes as f64 / GIB_F,
+                    slot_bytes / 1024,
+                )?;
+                if let (Some(tot), Some(avail)) = (mem_total, mem_available) {
+                    write!(
+                        f,
+                        " (MemTotal={:.2} GiB, MemAvailable={:.2} GiB, reserve={:.2} GiB, T2_min={:.2} GiB)",
+                        tot as f64 / GIB_F,
+                        avail as f64 / GIB_F,
+                        PINNED_HEADROOM_RESERVE_BYTES as f64 / GIB_F,
+                        t2_min as f64 / GIB_F,
+                    )?;
+                }
+                write!(f, "; refusing to allocate")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PinnedBudgetError {}
+
+/// Inputs for pure, side-effect-free pinned-memory budget resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedBudgetInput {
+    pub slot_bytes: usize,
+    pub max_slab_bytes: usize,
+    pub trunk_pinned_bytes: u64,
+    pub kv_pinned_bytes: u64,
+    pub t2_min_bytes: u64,
+    /// Minimum usable cache slots (typically [`MIN_EXPERT_CACHE_SLOTS`] = 64).
+    pub min_slots: usize,
+    /// Optional `AEGON_PINNED_CEILING_MB` override (MiB).
+    pub pinned_ceiling_env_mb: Option<u64>,
+    /// Optional `AEGON_MOE_CACHE_MB` override (MiB).
+    pub moe_cache_env_mb: Option<usize>,
+    /// Optional `AEGON_EXPERT_CACHE_MB` legacy alias override (MiB).
+    pub legacy_cache_env_mb: Option<usize>,
+    /// `(MemTotal, MemAvailable_at_load)` from `/proc/meminfo`, or `None` if unavailable.
+    pub sys_mem: Option<(u64, u64)>,
+    /// When `true` (always on Android), explicit `AEGON_MOE_CACHE_MB` / `AEGON_EXPERT_CACHE_MB`
+    /// requests are clamped so `trunk + KV + slab <= ceiling`. When `false` (desktop hosts
+    /// without `AEGON_PINNED_CEILING_MB`), explicit cache overrides are honored directly.
+    pub clamp_explicit_to_ceiling: bool,
+}
+
+/// Result of resolving the MoE expert-slab budget under a hard total-pinned ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PinnedBudgetPlan {
+    /// Effective hard ceiling for `trunk_pinned + kv_pinned + slab_budget`.
+    pub ceiling_bytes: u64,
+    /// Mandatory trunk pinned bytes accounted for.
+    pub trunk_pinned_bytes: u64,
+    /// Mandatory KV / recurrent-state pinned bytes accounted for.
+    pub kv_pinned_bytes: u64,
+    /// T2 minimum reservation subtracted from `MemAvailable`.
+    pub t2_min_bytes: u64,
+    /// Approved expert-slab budget in bytes.
+    pub slab_budget_bytes: usize,
+    /// Original explicit request in bytes if it was clamped down to fit within the ceiling.
+    pub clamped_from_explicit_bytes: Option<u64>,
+    /// Concrete slab allocation geometry strictly bounded by `slab_budget_bytes`.
+    pub slab_plan: SlabPlan,
+}
+
+impl PinnedBudgetPlan {
+    /// Maximum total pinned bytes (trunk + KV + planned expert slabs) that can be allocated.
+    #[inline]
+    pub const fn total_planned_pinned_bytes(&self) -> u64 {
+        self.trunk_pinned_bytes
+            .saturating_add(self.kv_pinned_bytes)
+            .saturating_add(self.slab_plan.total_planned_bytes() as u64)
+    }
+}
+
+/// Status returned by [`recheck_pinned_headroom`] / [`recheck_pinned_headroom_with`] at turn
+/// boundaries (used by Stage 3 to shrink reclaimable T2; never frees T1 slabs per token).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadroomStatus {
+    /// Live `MemAvailable` is above `margin_bytes` and `pinned_bytes <= effective_cap`.
+    Safe {
+        mem_total: u64,
+        mem_available: u64,
+        pinned_bytes: u64,
+        margin_bytes: u64,
+    },
+    /// Live `MemAvailable` dropped below `margin_bytes` or `pinned_bytes` exceeds the cap.
+    Low {
+        mem_total: u64,
+        mem_available: u64,
+        pinned_bytes: u64,
+        margin_bytes: u64,
+        /// Bytes of headroom deficit (how much reclaimable memory should be freed to recover).
+        deficit_bytes: u64,
+    },
+    /// `/proc/meminfo` is unavailable on this platform.
+    Unavailable,
+}
+
+impl HeadroomStatus {
+    #[inline]
+    pub const fn is_safe(self) -> bool {
+        !matches!(self, Self::Low { .. })
+    }
+
+    #[inline]
+    pub const fn deficit_bytes(self) -> u64 {
+        match self {
+            Self::Low { deficit_bytes, .. } => deficit_bytes,
+            Self::Safe { .. } | Self::Unavailable => 0,
+        }
+    }
 }
 
 /// Parse Linux `/proc/meminfo` text into `(mem_total_bytes, mem_available_bytes)`.
@@ -1551,37 +1790,316 @@ pub fn read_system_memory() -> Option<(u64, u64)> {
     parse_proc_meminfo(&contents)
 }
 
-/// Compute the automatic expert-cache byte budget from `(mem_total_bytes, mem_available_bytes)`.
+/// Device-class hard ceiling for total pinned memory (trunk + KV + expert slab) from `MemTotal`.
+///
+/// Thresholds account for real Linux/Android `/proc/meminfo` `MemTotal` carveouts (~92–96% of
+/// nominal DRAM):
+/// - `<= 9 GiB` (<= 8 GB class, e.g. 7.5 GiB): `min(2.75 GiB, MemTotal * 40%)`
+/// - `(9, 13] GiB` (12 GB class, e.g. 11.4 GiB S24 Ultra): **`4.25 GiB`** (`4352 MiB`)
+/// - `(13, 19] GiB` (16 GB class, e.g. 15.2 GiB): **`7.00 GiB`** (`7168 MiB`)
+/// - `> 19 GiB` (>= 24 GB phones & desktop hosts): `min(MemTotal * 45%, AUTO_CACHE_MAX_BYTES (12 GiB))`
+pub fn device_pinned_cap_bytes(mem_total: u64) -> u64 {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if mem_total <= 9 * GIB {
+        let pct40 = (mem_total / 100).saturating_mul(40);
+        DEVICE_CAP_8GB_BYTES.min(pct40)
+    } else if mem_total <= 13 * GIB {
+        DEVICE_CAP_12GB_BYTES
+    } else if mem_total <= 19 * GIB {
+        DEVICE_CAP_16GB_BYTES
+    } else {
+        let pct45 = (mem_total / 100).saturating_mul(45);
+        pct45.min(AUTO_CACHE_MAX_BYTES as u64)
+    }
+}
+
+/// Compute the hard ceiling for total pinned memory (trunk + KV + expert slab combined).
 ///
 /// # Formula
-/// - `headroom = clamp(mem_total / 8, 1 GiB, 2 GiB)` — preserves OS / Android `lmkd` / GPU
-///   driver headroom so slab allocation never triggers OOM kills.
-/// - `avail_budget = mem_available.saturating_sub(headroom)`
-/// - `total_cap    = mem_total * 65 / 100` (~7.4 GiB on 12 GB, ~9.9 GiB on 16 GB phones)
-/// - `raw_budget   = min(avail_budget, total_cap, AUTO_CACHE_MAX_BYTES (12 GiB))`
-/// - Floored at `64 * slot_bytes` (minimum usable cache when `slot_bytes > 0`).
+/// `ceiling = min(device_pinned_cap_bytes(mem_total), mem_available_at_load.saturating_sub(2.5 GiB + t2_min))`
+pub fn pinned_ceiling_bytes(mem_total: u64, mem_available_at_load: u64, t2_min: u64) -> u64 {
+    let device_cap = device_pinned_cap_bytes(mem_total);
+    let reserve = PINNED_HEADROOM_RESERVE_BYTES.saturating_add(t2_min);
+    let avail_cap = mem_available_at_load.saturating_sub(reserve);
+    device_cap.min(avail_cap)
+}
+
+/// Reconstruct safe `(MemTotal, MemAvailable_before_model)` at session creation time given the
+/// `/proc/meminfo` snapshot taken before `Model::load` allocated `model_already_pinned` bytes
+/// and a fresh live reading.
 ///
-/// Examples:
-/// - 12 GB phone (`MemTotal = 11.4 GiB`, `MemAvailable = 6.8 GiB`): `headroom = 1.425 GiB`,
-///   `avail_budget = 5.375 GiB`, `total_cap = 5.47 GiB` -> **`~5.38 GiB`**.
-/// - 8 GB phone (`MemTotal = 7.5 GiB`, `MemAvailable = 4.5 GiB`): `headroom = 1.0 GiB`,
-///   `avail_budget = 3.5 GiB`, `total_cap = 3.6 GiB` -> **`3.5 GiB`**.
-/// - 125 GB desktop (`MemTotal = 125 GiB`, `MemAvailable = 90 GiB`): capped at **`8 GiB`**.
+/// - Prevents double-counting `model_already_pinned` on Android/UMA where `MemAvailable` already
+///   dropped when trunk slabs were allocated.
+/// - Prevents over-counting on discrete GPUs where VRAM does not reduce host `MemAvailable`.
+/// - Still honors fresh RAM pressure from other apps between `Model::load` and `Session::new`.
+pub fn effective_mem_at_load(
+    mem_at_load: Option<(u64, u64)>,
+    live_mem: Option<(u64, u64)>,
+    model_already_pinned: u64,
+) -> Option<(u64, u64)> {
+    match (mem_at_load, live_mem) {
+        (Some((total, avail_at_load)), Some((_, live_avail))) => {
+            let reconstructed = live_avail.saturating_add(model_already_pinned);
+            Some((total, avail_at_load.min(reconstructed)))
+        }
+        (Some(m), None) => Some(m),
+        (None, Some((total, live_avail))) => {
+            Some((total, live_avail.saturating_add(model_already_pinned)))
+        }
+        (None, None) => None,
+    }
+}
+
+/// Pure check that mandatory `trunk_pinned_bytes + kv_pinned_bytes` fits within the safe ceiling.
+pub fn check_mandatory_pinned_with(
+    trunk_pinned_bytes: u64,
+    kv_pinned_bytes: u64,
+    t2_min_bytes: u64,
+    pinned_ceiling_env_mb: Option<u64>,
+    sys_mem: Option<(u64, u64)>,
+) -> Result<u64, PinnedBudgetError> {
+    let mandatory = trunk_pinned_bytes.saturating_add(kv_pinned_bytes);
+    let ceiling = if let Some(mb) = pinned_ceiling_env_mb {
+        mb.saturating_mul(1024 * 1024)
+    } else if let Some((total, avail)) = sys_mem {
+        pinned_ceiling_bytes(total, avail, t2_min_bytes)
+    } else {
+        return Ok(mandatory.saturating_add(FALLBACK_CACHE_BYTES as u64));
+    };
+    if mandatory > ceiling {
+        return Err(PinnedBudgetError::MandatoryExceedsCeiling {
+            trunk_pinned: trunk_pinned_bytes,
+            kv_pinned: kv_pinned_bytes,
+            ceiling,
+            mem_total: sys_mem.map(|m| m.0),
+            mem_available: sys_mem.map(|m| m.1),
+            t2_min: t2_min_bytes,
+        });
+    }
+    Ok(ceiling)
+}
+
+/// Live check that mandatory `trunk_pinned_bytes + kv_pinned_bytes` fits within the ceiling,
+/// using a caller-supplied `/proc/meminfo` snapshot (or `read_system_memory()`) and
+/// `AEGON_PINNED_CEILING_MB`.
+pub fn check_mandatory_pinned_for_mem(
+    trunk_pinned_bytes: u64,
+    kv_pinned_bytes: u64,
+    t2_min_bytes: u64,
+    sys_mem: Option<(u64, u64)>,
+) -> Result<u64, PinnedBudgetError> {
+    check_mandatory_pinned_with(
+        trunk_pinned_bytes,
+        kv_pinned_bytes,
+        t2_min_bytes,
+        read_env_u64("AEGON_PINNED_CEILING_MB"),
+        sys_mem,
+    )
+}
+
+/// Pure pinned-memory budget planner counting trunk + KV + expert slab together under a hard ceiling.
+pub fn plan_pinned_budget_with(input: PinnedBudgetInput) -> Result<PinnedBudgetPlan, PinnedBudgetError> {
+    assert!(input.slot_bytes > 0, "slot_bytes must be > 0");
+    assert!(input.max_slab_bytes > 0, "max_slab_bytes must be > 0");
+
+    let mandatory = input.trunk_pinned_bytes.saturating_add(input.kv_pinned_bytes);
+    let min_slots = input.min_slots.max(1);
+    let min_slab_bytes = (min_slots as u64).saturating_mul(input.slot_bytes as u64);
+
+    let ceiling_bytes = if let Some(mb) = input.pinned_ceiling_env_mb {
+        mb.saturating_mul(1024 * 1024)
+    } else if let Some((total, avail)) = input.sys_mem {
+        pinned_ceiling_bytes(total, avail, input.t2_min_bytes)
+    } else {
+        mandatory.saturating_add(FALLBACK_CACHE_BYTES as u64)
+    };
+
+    let explicit_slab_mb = input.moe_cache_env_mb.or(input.legacy_cache_env_mb);
+    let enforce_ceiling = input.clamp_explicit_to_ceiling
+        || input.pinned_ceiling_env_mb.is_some()
+        || explicit_slab_mb.is_none();
+
+    let (slab_budget_u64, clamped_from_explicit_bytes) = if enforce_ceiling {
+        if mandatory > ceiling_bytes {
+            return Err(PinnedBudgetError::MandatoryExceedsCeiling {
+                trunk_pinned: input.trunk_pinned_bytes,
+                kv_pinned: input.kv_pinned_bytes,
+                ceiling: ceiling_bytes,
+                mem_total: input.sys_mem.map(|m| m.0),
+                mem_available: input.sys_mem.map(|m| m.1),
+                t2_min: input.t2_min_bytes,
+            });
+        }
+        let remaining = ceiling_bytes - mandatory;
+        if remaining < min_slab_bytes {
+            return Err(PinnedBudgetError::InsufficientSlabHeadroom {
+                trunk_pinned: input.trunk_pinned_bytes,
+                kv_pinned: input.kv_pinned_bytes,
+                ceiling: ceiling_bytes,
+                remaining,
+                min_slab_bytes,
+                min_slots,
+                slot_bytes: input.slot_bytes,
+                mem_total: input.sys_mem.map(|m| m.0),
+                mem_available: input.sys_mem.map(|m| m.1),
+                t2_min: input.t2_min_bytes,
+            });
+        }
+        if let Some(mb) = explicit_slab_mb {
+            let requested = (mb as u64)
+                .saturating_mul(1024 * 1024)
+                .max(input.slot_bytes as u64);
+            if requested > remaining {
+                (remaining, Some(requested))
+            } else {
+                (requested, None)
+            }
+        } else {
+            (remaining, None)
+        }
+    } else {
+        let mb = explicit_slab_mb.unwrap();
+        let requested = (mb as u64)
+            .saturating_mul(1024 * 1024)
+            .max(input.slot_bytes as u64);
+        (requested, None)
+    };
+
+    let slab_budget_bytes = slab_budget_u64.min(usize::MAX as u64) as usize;
+    let slab_plan = plan_slabs_for_budget(slab_budget_bytes, input.slot_bytes, input.max_slab_bytes);
+
+    Ok(PinnedBudgetPlan {
+        ceiling_bytes,
+        trunk_pinned_bytes: input.trunk_pinned_bytes,
+        kv_pinned_bytes: input.kv_pinned_bytes,
+        t2_min_bytes: input.t2_min_bytes,
+        slab_budget_bytes,
+        clamped_from_explicit_bytes,
+        slab_plan,
+    })
+}
+
+/// Live pinned-memory budget planner using an explicit `/proc/meminfo` snapshot (e.g. from
+/// [`effective_mem_at_load`]) and environment overrides (`AEGON_PINNED_CEILING_MB`,
+/// `AEGON_MOE_CACHE_MB`, `AEGON_EXPERT_CACHE_MB`).
+///
+/// On Android (or whenever `AEGON_PINNED_CEILING_MB` is set), explicit cache overrides above
+/// `ceiling - trunk - kv` are clamped to fit and emit a warning on `stderr`.
+pub fn plan_slabs_pinned_for_mem(
+    slot_bytes: usize,
+    max_slab_bytes: usize,
+    trunk_pinned_bytes: u64,
+    kv_pinned_bytes: u64,
+    t2_min_bytes: u64,
+    sys_mem: Option<(u64, u64)>,
+) -> Result<PinnedBudgetPlan, PinnedBudgetError> {
+    let plan = plan_pinned_budget_with(PinnedBudgetInput {
+        slot_bytes,
+        max_slab_bytes,
+        trunk_pinned_bytes,
+        kv_pinned_bytes,
+        t2_min_bytes,
+        min_slots: MIN_EXPERT_CACHE_SLOTS,
+        pinned_ceiling_env_mb: read_env_u64("AEGON_PINNED_CEILING_MB"),
+        moe_cache_env_mb: read_env_mb("AEGON_MOE_CACHE_MB"),
+        legacy_cache_env_mb: read_env_mb("AEGON_EXPERT_CACHE_MB"),
+        sys_mem,
+        clamp_explicit_to_ceiling: cfg!(target_os = "android"),
+    })?;
+    if let Some(req) = plan.clamped_from_explicit_bytes {
+        const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
+        eprintln!(
+            "[aegon:moe-budget] WARNING: explicit expert cache request ({:.2} GiB) exceeds safe pinned ceiling ({:.2} GiB minus {:.2} GiB trunk + {:.2} GiB KV/state); clamped to {:.2} GiB",
+            req as f64 / GIB_F,
+            plan.ceiling_bytes as f64 / GIB_F,
+            plan.trunk_pinned_bytes as f64 / GIB_F,
+            plan.kv_pinned_bytes as f64 / GIB_F,
+            plan.slab_budget_bytes as f64 / GIB_F,
+        );
+    }
+    Ok(plan)
+}
+
+/// Live pinned-memory budget planner reading `/proc/meminfo` directly.
+pub fn plan_slabs_pinned(
+    slot_bytes: usize,
+    max_slab_bytes: usize,
+    trunk_pinned_bytes: u64,
+    kv_pinned_bytes: u64,
+    t2_min_bytes: u64,
+) -> Result<PinnedBudgetPlan, PinnedBudgetError> {
+    plan_slabs_pinned_for_mem(
+        slot_bytes,
+        max_slab_bytes,
+        trunk_pinned_bytes,
+        kv_pinned_bytes,
+        t2_min_bytes,
+        read_system_memory(),
+    )
+}
+
+/// Pure testable core of [`recheck_pinned_headroom`].
+///
+/// Because `pinned_bytes` is already allocated when this runs between turns, `mem_available`
+/// from `/proc/meminfo` already reflects our pinned footprint. Headroom is safe iff:
+/// 1. `mem_available >= margin_bytes` (default [`TURN_HEADROOM_MIN_BYTES`] = 1.5 GiB), and
+/// 2. `pinned_bytes <= effective_cap` (`AEGON_PINNED_CEILING_MB` or [`device_pinned_cap_bytes`]).
+pub fn recheck_pinned_headroom_with(
+    pinned_bytes: u64,
+    margin_bytes: u64,
+    pinned_ceiling_env_mb: Option<u64>,
+    sys_mem: Option<(u64, u64)>,
+) -> HeadroomStatus {
+    let Some((mem_total, mem_available)) = sys_mem else {
+        return HeadroomStatus::Unavailable;
+    };
+    let cap = pinned_ceiling_env_mb
+        .map(|mb| mb.saturating_mul(1024 * 1024))
+        .unwrap_or_else(|| device_pinned_cap_bytes(mem_total));
+    let avail_deficit = margin_bytes.saturating_sub(mem_available);
+    let cap_deficit = pinned_bytes.saturating_sub(cap);
+    let deficit_bytes = avail_deficit.max(cap_deficit);
+    if deficit_bytes > 0 {
+        HeadroomStatus::Low {
+            mem_total,
+            mem_available,
+            pinned_bytes,
+            margin_bytes,
+            deficit_bytes,
+        }
+    } else {
+        HeadroomStatus::Safe {
+            mem_total,
+            mem_available,
+            pinned_bytes,
+            margin_bytes,
+        }
+    }
+}
+
+/// Re-read `/proc/meminfo` between generation turns to check whether total pinned memory still
+/// leaves sufficient live headroom for OS / `lmkd` / reclaimable T2.
+pub fn recheck_pinned_headroom(pinned_bytes: u64, margin_bytes: u64) -> HeadroomStatus {
+    recheck_pinned_headroom_with(
+        pinned_bytes,
+        margin_bytes,
+        read_env_u64("AEGON_PINNED_CEILING_MB"),
+        read_system_memory(),
+    )
+}
+
+/// Compute the automatic expert-cache byte ceiling from `(mem_total_bytes, mem_available_bytes)`.
+///
+/// Delegates to [`pinned_ceiling_bytes`] (with `t2_min = 0`) so legacy callers that do not
+/// pass trunk + KV bytes still respect the hard device ceiling (`<= 2.75 GiB` on 8 GB phones,
+/// `4.25 GiB` on 12 GB phones, `7.0 GiB` on 16 GB phones, `12.0 GiB` max on desktop hosts)
+/// and `MemAvailable - 2.5 GiB` safety reserve. Prefer [`plan_slabs_pinned`] for new code.
 pub fn auto_budget_bytes_for_mem(
     mem_total_bytes: u64,
     mem_available_bytes: u64,
-    slot_bytes: usize,
+    _slot_bytes: usize,
 ) -> usize {
-    const GIB: u64 = 1024 * 1024 * 1024;
-    let headroom = (mem_total_bytes / 8).clamp(GIB, 2 * GIB);
-    let avail_budget = mem_available_bytes.saturating_sub(headroom);
-    let total_cap = (mem_total_bytes / 100).saturating_mul(65);
-    let raw = avail_budget
-        .min(total_cap)
-        .min(AUTO_CACHE_MAX_BYTES as u64);
-    let min_floor = (slot_bytes as u64).saturating_mul(64);
-    let capped = raw.max(min_floor).min(usize::MAX as u64);
-    capped as usize
+    pinned_ceiling_bytes(mem_total_bytes, mem_available_bytes, 0).min(usize::MAX as u64) as usize
 }
 
 /// Resolve the expert cache byte budget from environment or system RAM.
@@ -1613,7 +2131,7 @@ pub fn cache_budget_bytes_with(
     if let Some((total, avail)) = sys_mem {
         auto_budget_bytes_for_mem(total, avail, slot_bytes)
     } else {
-        FALLBACK_CACHE_BYTES.max(slot_bytes.saturating_mul(64))
+        FALLBACK_CACHE_BYTES.max(slot_bytes.saturating_mul(MIN_EXPERT_CACHE_SLOTS))
     }
 }
 
@@ -1625,18 +2143,41 @@ fn read_env_mb(var: &str) -> Option<usize> {
         .and_then(|s| s.parse::<usize>().ok())
 }
 
+fn read_env_u64(var: &str) -> Option<u64> {
+    std::env::var(var)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u64>().ok())
+}
+
 /// Compute slab geometry for an explicit `budget_bytes`, `slot_bytes` (aligned stride per slot),
 /// and backend-specific `max_slab_bytes` (e.g., 112 MiB on Vulkan/Adreno, 256 MiB on Hexagon).
+///
+/// Guarantees `total_planned_bytes() <= budget_bytes` and `fallback_bytes <= budget_bytes`
+/// whenever `budget_bytes >= slot_bytes`.
 pub fn plan_slabs_for_budget(
     budget_bytes: usize,
     slot_bytes: usize,
     max_slab_bytes: usize,
 ) -> SlabPlan {
     assert!(slot_bytes > 0, "slot_bytes must be > 0");
-    let slots_per_slab = (max_slab_bytes / slot_bytes).max(1);
+    let effective_max_slab = max_slab_bytes.min(budget_bytes.max(slot_bytes));
+    let slots_per_slab = (effective_max_slab / slot_bytes).max(1);
     let slab_bytes = slots_per_slab * slot_bytes;
-    let max_slabs = (budget_bytes / slab_bytes).max(1);
-    let fallback_slots = 64usize.min(slots_per_slab.max(16));
+    let max_slabs = if budget_bytes >= slab_bytes {
+        budget_bytes / slab_bytes
+    } else {
+        1
+    };
+    let used_by_full = max_slabs.saturating_mul(slab_bytes);
+    let leftover = budget_bytes.saturating_sub(used_by_full);
+    let remainder_slots = leftover / slot_bytes;
+    let remainder_bytes = remainder_slots * slot_bytes;
+    let max_budget_slots = (budget_bytes / slot_bytes).max(1);
+    let fallback_slots = MIN_EXPERT_CACHE_SLOTS
+        .min(slots_per_slab.max(16))
+        .min(max_budget_slots);
     let fallback_bytes = fallback_slots * slot_bytes;
     SlabPlan {
         budget_bytes,
@@ -1644,6 +2185,8 @@ pub fn plan_slabs_for_budget(
         slab_bytes,
         slots_per_slab,
         max_slabs,
+        remainder_slots,
+        remainder_bytes,
         fallback_slots,
         fallback_bytes,
     }
@@ -2152,15 +2695,11 @@ Cached:          2000000 kB
         assert_eq!(avail, 7_130_316 * 1024);
 
         let slot_bytes = 983_040; // ~960 KiB Q2_G32 expert
-        // 12 GB phone: ~11.4 GiB total, ~6.8 GiB avail -> ~5.37 GiB budget
+        // 12 GB phone: ~11.4 GiB total, ~6.8 GiB avail -> hard 4.25 GiB pinned ceiling
         let b_12g = auto_budget_bytes_for_mem(total, avail, slot_bytes);
-        assert!(
-            b_12g >= (5 * GIB) as usize && b_12g <= (5600 * 1024 * 1024),
-            "expected 5.0–5.5 GiB on 12 GB phone, got {:.2} GiB",
-            b_12g as f64 / GIB as f64
-        );
+        assert_eq!(b_12g, DEVICE_CAP_12GB_BYTES as usize);
 
-        // 125 GB server -> capped at AUTO_CACHE_MAX_BYTES (8 GiB)
+        // 125 GB server -> capped at AUTO_CACHE_MAX_BYTES (12 GiB)
         let b_125g = auto_budget_bytes_for_mem(125 * GIB, 90 * GIB, slot_bytes);
         assert_eq!(b_125g, AUTO_CACHE_MAX_BYTES);
 
@@ -2168,7 +2707,8 @@ Cached:          2000000 kB
         let plan = plan_slabs_for_budget(b_12g, slot_bytes, 112 * 1024 * 1024);
         assert!(plan.slots_per_slab >= 100);
         assert_eq!(plan.slab_bytes, plan.slots_per_slab * slot_bytes);
-        assert!(plan.max_slabs >= 45);
+        assert!(plan.max_slabs >= 35);
+        assert!(plan.total_planned_bytes() <= b_12g);
         assert_eq!(plan.fallback_slots, 64);
 
         // Env precedence: AEGON_MOE_CACHE_MB overrides AEGON_EXPERT_CACHE_MB overrides auto.
@@ -2184,6 +2724,370 @@ Cached:          2000000 kB
             cache_budget_bytes_with(slot_bytes, None, None, None),
             FALLBACK_CACHE_BYTES
         );
+    }
+
+    #[test]
+    fn pinned_ceiling_profiles_8g_12g_16g_24g_desktop() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let slot_bytes = 983_040usize; // ~960 KiB Q2_G32 expert
+        let vk_slab = 112 * 1024 * 1024;
+        let hex_slab = 256 * 1024 * 1024;
+        // Realistic Qwen4-35B-A3B Q2_G64/Q2_G32 mandatory footprint (2K ctx):
+        // ~1.37 GiB trunk + lm_head, ~0.15 GiB DeltaNet + FullAttn KV
+        let trunk = 1400 * MIB;
+        let kv = 152 * MIB;
+
+        // 8 GB phone (MemTotal = 7.5 GiB): device cap = 2.75 GiB
+        assert_eq!(device_pinned_cap_bytes(7680 * MIB), DEVICE_CAP_8GB_BYTES);
+        // Plenty free (5.5 GiB): min(2.75, 5.5 - 2.5) = 2.75 GiB -> 1.24 GiB slab
+        assert_eq!(pinned_ceiling_bytes(7680 * MIB, 5632 * MIB, 0), DEVICE_CAP_8GB_BYTES);
+        let p_8g_ok = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: vk_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((7680 * MIB, 4608 * MIB)), // 4.5 GiB avail -> ceiling 2.0 GiB
+            clamp_explicit_to_ceiling: true,
+        })
+        .expect("8 GB phone with 4.5 GiB avail should fit");
+        assert_eq!(p_8g_ok.ceiling_bytes, 2048 * MIB);
+        assert_eq!(p_8g_ok.slab_budget_bytes as u64, 2048 * MIB - trunk - kv);
+        assert!(p_8g_ok.total_planned_pinned_bytes() <= p_8g_ok.ceiling_bytes);
+
+        // 12 GB S24 Ultra (MemTotal = 11.40 GiB): device cap = 4.25 GiB
+        let s24_total = 11_953_766 * 1024;
+        assert_eq!(device_pinned_cap_bytes(s24_total), DEVICE_CAP_12GB_BYTES);
+        // Typical 6.8 GiB avail -> min(4.25, 4.30) = 4.25 GiB (NOT old 5.38 GiB!)
+        let p_12g = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: vk_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((s24_total, 7_130_316 * 1024)),
+            clamp_explicit_to_ceiling: true,
+        })
+        .expect("12 GB phone at 6.8 GiB avail should fit");
+        assert_eq!(p_12g.ceiling_bytes, DEVICE_CAP_12GB_BYTES);
+        assert!(p_12g.total_planned_pinned_bytes() <= DEVICE_CAP_12GB_BYTES);
+        assert!(p_12g.slab_budget_bytes < 3 * GIB as usize);
+
+        // Wave 4 low MemAvailable (1.4 GiB and 1.8 GiB) -> ceiling saturates to 0 -> clean Err
+        for &low_mb in &[1434u64, 1843u64] {
+            let err = plan_pinned_budget_with(PinnedBudgetInput {
+                slot_bytes,
+                max_slab_bytes: hex_slab,
+                trunk_pinned_bytes: trunk,
+                kv_pinned_bytes: kv,
+                t2_min_bytes: 0,
+                min_slots: MIN_EXPERT_CACHE_SLOTS,
+                pinned_ceiling_env_mb: None,
+                moe_cache_env_mb: None,
+                legacy_cache_env_mb: None,
+                sys_mem: Some((s24_total, low_mb * MIB)),
+                clamp_explicit_to_ceiling: true,
+            })
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                PinnedBudgetError::MandatoryExceedsCeiling { ceiling: 0, .. }
+            ));
+        }
+
+        // 16 GB phone (MemTotal = 15.2 GiB): device cap = 7.0 GiB
+        let p16_total = 15_564 * MIB;
+        assert_eq!(device_pinned_cap_bytes(p16_total), DEVICE_CAP_16GB_BYTES);
+        assert_eq!(
+            pinned_ceiling_bytes(p16_total, 10_240 * MIB, 0),
+            DEVICE_CAP_16GB_BYTES
+        );
+        // Tight 16 GB phone (6.0 GiB avail) -> avail-limited to 3.5 GiB
+        assert_eq!(
+            pinned_ceiling_bytes(p16_total, 6 * GIB, 0),
+            3584 * MIB
+        );
+
+        // 24 GB phone (MemTotal = 22.5 GiB): scales at ~45% (~10.125 GiB < 12 GiB max)
+        let p24_total = 23_040 * MIB; // 22.5 GiB
+        let cap_24g = device_pinned_cap_bytes(p24_total);
+        assert!(cap_24g > 10 * GIB && cap_24g < 11 * GIB);
+        assert_eq!(pinned_ceiling_bytes(p24_total, 16 * GIB, 0), cap_24g);
+
+        // 125 GB desktop (MemAvailable = 90 GiB): stays at existing 12 GiB cap
+        let p_desk = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: vk_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((125 * GIB, 90 * GIB)),
+            clamp_explicit_to_ceiling: false,
+        })
+        .expect("125 GB desktop should fit");
+        assert_eq!(p_desk.ceiling_bytes, AUTO_CACHE_MAX_BYTES as u64);
+        assert_eq!(p_desk.slab_budget_bytes as u64, AUTO_CACHE_MAX_BYTES as u64 - trunk - kv);
+        assert!(p_desk.total_planned_pinned_bytes() <= p_desk.ceiling_bytes);
+    }
+
+    #[test]
+    fn pinned_budget_errors_t2_min_and_env_overrides() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let slot_bytes = 983_040usize; // 960 KiB
+        let hex_slab = 256 * 1024 * 1024;
+        let s24_total = 11_953_766 * 1024;
+        let trunk = 1400 * MIB;
+        let kv = 152 * MIB;
+
+        // 1. Trunk + KV alone exceed ceiling -> MandatoryExceedsCeiling
+        let err = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: 2 * GIB,
+            kv_pinned_bytes: 512 * MIB,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: Some(2048), // 2.0 GiB ceiling < 2.5 GiB mandatory
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((s24_total, 7 * GIB)),
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap_err();
+        assert!(matches!(err, PinnedBudgetError::MandatoryExceedsCeiling { .. }));
+        assert!(err.to_string().contains("refusing to allocate"));
+
+        // 2. Mandatory fits, but remaining (< 64 slots = 60 MiB) is too small -> InsufficientSlabHeadroom
+        let err2 = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: Some(1552 + 32), // only 32 MiB left < 60 MiB min
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((s24_total, 7 * GIB)),
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap_err();
+        assert!(matches!(err2, PinnedBudgetError::InsufficientSlabHeadroom { .. }));
+
+        // 3. Tight remaining (128 MiB < 256 MiB Hexagon slab!) -> succeeds AND never exceeds 128 MiB!
+        let p_tight = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: Some(1552 + 128),
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((s24_total, 7 * GIB)),
+            clamp_explicit_to_ceiling: true,
+        })
+        .expect("128 MiB remaining should fit >= 64 slots");
+        assert_eq!(p_tight.slab_budget_bytes, (128 * MIB) as usize);
+        assert!(p_tight.slab_plan.total_planned_bytes() <= (128 * MIB) as usize);
+        assert!(p_tight.slab_plan.fallback_bytes <= (128 * MIB) as usize);
+        assert!(p_tight.total_planned_pinned_bytes() <= p_tight.ceiling_bytes);
+
+        // 4. t2_min reduces ceiling and slab budget dollar-for-dollar
+        let p_no_t2 = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((s24_total, 6 * GIB)), // 6.0 - 2.5 = 3.5 GiB
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap();
+        let p_with_t2 = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 512 * MIB, // 6.0 - 2.5 - 0.5 = 3.0 GiB
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: None,
+            sys_mem: Some((s24_total, 6 * GIB)),
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap();
+        assert_eq!(p_no_t2.ceiling_bytes - p_with_t2.ceiling_bytes, 512 * MIB);
+        assert_eq!(
+            p_no_t2.slab_budget_bytes - p_with_t2.slab_budget_bytes,
+            (512 * MIB) as usize
+        );
+
+        // 5. Android explicit AEGON_MOE_CACHE_MB above ceiling -> clamped + flagged for warning
+        let p_clamped = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: Some(8192), // 8 GiB explicit on 12 GB phone
+            legacy_cache_env_mb: None,
+            sys_mem: Some((s24_total, 7 * GIB)),
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap();
+        assert_eq!(p_clamped.ceiling_bytes, DEVICE_CAP_12GB_BYTES);
+        assert_eq!(p_clamped.slab_budget_bytes as u64, DEVICE_CAP_12GB_BYTES - trunk - kv);
+        assert_eq!(p_clamped.clamped_from_explicit_bytes, Some(8192 * MIB));
+        assert!(p_clamped.total_planned_pinned_bytes() <= DEVICE_CAP_12GB_BYTES);
+
+        // 6. Android explicit AEGON_EXPERT_CACHE_MB below ceiling -> honored unclamped
+        let p_small_exp = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: None,
+            legacy_cache_env_mb: Some(1024),
+            sys_mem: Some((s24_total, 7 * GIB)),
+            clamp_explicit_to_ceiling: true,
+        })
+        .unwrap();
+        assert_eq!(p_small_exp.slab_budget_bytes, (1024 * MIB) as usize);
+        assert_eq!(p_small_exp.clamped_from_explicit_bytes, None);
+
+        // 7. Desktop explicit AEGON_MOE_CACHE_MB without AEGON_PINNED_CEILING_MB -> honored directly
+        let p_desk_exp = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: None,
+            moe_cache_env_mb: Some(14336), // 14 GiB explicit on 125 GB PC
+            legacy_cache_env_mb: None,
+            sys_mem: Some((125 * GIB, 90 * GIB)),
+            clamp_explicit_to_ceiling: false,
+        })
+        .unwrap();
+        assert_eq!(p_desk_exp.slab_budget_bytes, (14336 * MIB) as usize);
+        assert_eq!(p_desk_exp.clamped_from_explicit_bytes, None);
+
+        // 8. Desktop WITH explicit AEGON_PINNED_CEILING_MB -> clamps explicit AEGON_MOE_CACHE_MB
+        let p_desk_ceil = plan_pinned_budget_with(PinnedBudgetInput {
+            slot_bytes,
+            max_slab_bytes: hex_slab,
+            trunk_pinned_bytes: trunk,
+            kv_pinned_bytes: kv,
+            t2_min_bytes: 0,
+            min_slots: MIN_EXPERT_CACHE_SLOTS,
+            pinned_ceiling_env_mb: Some(3072),
+            moe_cache_env_mb: Some(4096),
+            legacy_cache_env_mb: None,
+            sys_mem: Some((125 * GIB, 90 * GIB)),
+            clamp_explicit_to_ceiling: false,
+        })
+        .unwrap();
+        assert_eq!(p_desk_ceil.ceiling_bytes, 3072 * MIB);
+        assert_eq!(p_desk_ceil.slab_budget_bytes as u64, 3072 * MIB - trunk - kv);
+        assert_eq!(p_desk_ceil.clamped_from_explicit_bytes, Some(4096 * MIB));
+    }
+
+    #[test]
+    fn effective_mem_at_load_and_between_turn_headroom_recheck() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let s24_total = 11_953_766 * 1024;
+        let model_trunk = 1400 * MIB;
+
+        // UMA/Android immediate session creation: live_avail dropped by model_trunk -> no double count
+        assert_eq!(
+            effective_mem_at_load(
+                Some((s24_total, 6800 * MIB)),
+                Some((s24_total, 6800 * MIB - model_trunk)),
+                model_trunk,
+            ),
+            Some((s24_total, 6800 * MIB))
+        );
+        // UMA/Android delayed session creation after another app ate 1 GiB -> tracks fresh pressure
+        assert_eq!(
+            effective_mem_at_load(
+                Some((s24_total, 6800 * MIB)),
+                Some((s24_total, 6800 * MIB - model_trunk - GIB)),
+                model_trunk,
+            ),
+            Some((s24_total, 6800 * MIB - GIB))
+        );
+        // Desktop dGPU: VRAM alloc did not reduce host MemAvailable -> does not over-count
+        assert_eq!(
+            effective_mem_at_load(
+                Some((125 * GIB, 90 * GIB)),
+                Some((125 * GIB, 90 * GIB)),
+                model_trunk,
+            ),
+            Some((125 * GIB, 90 * GIB))
+        );
+
+        // Between-turn headroom re-check: safe when live avail >= 1.5 GiB and pinned <= device cap
+        let ok = recheck_pinned_headroom_with(
+            4 * GIB,
+            TURN_HEADROOM_MIN_BYTES,
+            None,
+            Some((s24_total, 2560 * MIB)),
+        );
+        assert!(ok.is_safe());
+        assert_eq!(ok.deficit_bytes(), 0);
+
+        // Low live MemAvailable (Wave 4 1.4 GiB < 1.5 GiB margin) -> Low with exact deficit
+        let low_avail = recheck_pinned_headroom_with(
+            4 * GIB,
+            TURN_HEADROOM_MIN_BYTES,
+            None,
+            Some((s24_total, 1436 * MIB)),
+        );
+        assert!(!low_avail.is_safe());
+        assert_eq!(low_avail.deficit_bytes(), (1536 - 1436) * MIB);
+
+        // Pinned exceeds device cap (e.g. 5 GiB > 4.25 GiB on 12 GB phone) -> Low
+        let over_cap = recheck_pinned_headroom_with(
+            5 * GIB,
+            TURN_HEADROOM_MIN_BYTES,
+            None,
+            Some((s24_total, 3 * GIB)),
+        );
+        assert!(!over_cap.is_safe());
+        assert_eq!(over_cap.deficit_bytes(), 5 * GIB - DEVICE_CAP_12GB_BYTES);
+
+        // Unavailable /proc/meminfo -> Unavailable (safe)
+        let unavail = recheck_pinned_headroom_with(4 * GIB, TURN_HEADROOM_MIN_BYTES, None, None);
+        assert_eq!(unavail, HeadroomStatus::Unavailable);
+        assert!(unavail.is_safe());
     }
 
     #[test]

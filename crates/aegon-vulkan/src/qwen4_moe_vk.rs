@@ -3,9 +3,9 @@
 //! - Dense trunk (~1.08 GB in 5 `DEVICE_LOCAL` Vulkan slabs) + `lm_head` (~286 MB) + persistent
 //!   DeltaNet/GQA state (~152 MB) execute on Vulkan GPU.
 //! - Routed experts execute directly on Vulkan GPU via Q2_G32 (`.aegon`) or Q2_K/Q4_K (GGUF)
-//!   kernels, backed by `aegon_core::moe_cache::ExpertCache` (TinyLFU-SLRU, auto-sized via
-//!   `plan_slabs` up to ~5.4 GiB on 12 GB phones / 8 GiB host) and `L+1` async lookahead
-//!   prefetching via `aegon_core::moe_prefetch::PrefetchPool`.
+//!   kernels, backed by `aegon_core::moe_cache::ExpertCache` (TinyLFU-SLRU, bounded by a hard
+//!   total-pinned ceiling via `plan_slabs_pinned_for_mem`: <= 4.25 GiB on 12 GB phones / 12 GiB
+//!   host) and `L+1` async lookahead prefetching via `aegon_core::moe_prefetch::PrefetchPool`.
 
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,9 @@ use aegon_core::handoff::{
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, ExpertAssignment, ExpertCache, ExpertCacheConfig, GroupStatus,
-    GroupedPlan, SlotDecision, plan_slabs,
+    GroupedPlan, HeadroomStatus, PinnedBudgetPlan, SlotDecision, TURN_HEADROOM_MIN_BYTES,
+    check_mandatory_pinned_for_mem, effective_mem_at_load, plan_slabs_pinned_for_mem,
+    read_system_memory, recheck_pinned_headroom,
 };
 use aegon_core::moe_prefetch::{
     PrefetchJob, PrefetchOutcome, PrefetchPool, PrefetchSrc, PrefetchStatus,
@@ -215,17 +217,79 @@ struct VkExpertCache {
     active_pf_slots: Vec<(usize, usize)>, // (slot, target_layer)
 }
 
+struct VkCacheLayoutPlan {
+    slot_stride: usize,
+    miss_chunk_cap: usize,
+    staging_bytes: usize,
+    pf_stg_bytes: usize,
+    budget: PinnedBudgetPlan,
+}
+
 impl VkExpertCache {
-    fn new(
+    fn compute_layout_and_plan(
+        is_uma: bool,
+        max_expert_bytes: usize,
+        lookahead: bool,
+        trunk_pinned_bytes: u64,
+        kv_pinned_bytes: u64,
+        t2_min_bytes: u64,
+        sys_mem_at_load: Option<(u64, u64)>,
+    ) -> Result<VkCacheLayoutPlan, String> {
+        let slot_stride = align_up(max_expert_bytes as u64, 256) as usize;
+        // Ping-pong staging buffer on discrete GPUs: 2 banks x miss_chunk_cap slots (<= 112 MiB).
+        // On UMA, CPU writes directly into mapped slabs so staging is a minimal 256B placeholder.
+        let miss_chunk_cap = if is_uma {
+            16usize
+        } else {
+            ((56 * 1024 * 1024) / slot_stride.max(1)).clamp(8, 16)
+        };
+        let staging_bytes = if is_uma {
+            256
+        } else {
+            2 * miss_chunk_cap * slot_stride
+        };
+        let pf_stg_bytes = if lookahead && !is_uma {
+            VK_PREFETCH_STG_SLOTS * slot_stride
+        } else {
+            256
+        };
+        let fixed_trunk = trunk_pinned_bytes
+            .saturating_add(staging_bytes as u64)
+            .saturating_add(pf_stg_bytes as u64);
+        let budget = plan_slabs_pinned_for_mem(
+            slot_stride,
+            VK_EXPERT_SLAB_BYTES,
+            fixed_trunk,
+            kv_pinned_bytes,
+            t2_min_bytes,
+            sys_mem_at_load,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(VkCacheLayoutPlan {
+            slot_stride,
+            miss_chunk_cap,
+            staging_bytes,
+            pf_stg_bytes,
+            budget,
+        })
+    }
+
+    fn new_with_plan(
         vk: Arc<VkContext>,
         num_layers: usize,
         num_experts: usize,
         top_k: usize,
-        max_expert_bytes: usize,
         lookahead: bool,
+        layout: VkCacheLayoutPlan,
     ) -> Result<Self, String> {
-        let slot_stride = align_up(max_expert_bytes as u64, 256) as usize;
-        let plan = plan_slabs(slot_stride, VK_EXPERT_SLAB_BYTES);
+        let VkCacheLayoutPlan {
+            slot_stride,
+            miss_chunk_cap,
+            staging_bytes,
+            pf_stg_bytes,
+            budget,
+        } = layout;
+        let plan = budget.slab_plan;
 
         let mut slabs = Vec::new();
         let mut slot_locs = Vec::new();
@@ -235,6 +299,16 @@ impl VkExpertCache {
             };
             let slab_idx = slabs.len();
             for i in 0..plan.slots_per_slab {
+                slot_locs.push((slab_idx, i * slot_stride));
+            }
+            slabs.push(buf);
+        }
+        if slabs.len() == plan.max_slabs
+            && plan.remainder_slots > 0
+            && let Ok(buf) = vk.alloc_buffer(plan.remainder_bytes, vk.is_uma)
+        {
+            let slab_idx = slabs.len();
+            for i in 0..plan.remainder_slots {
                 slot_locs.push((slab_idx, i * slot_stride));
             }
             slabs.push(buf);
@@ -251,34 +325,33 @@ impl VkExpertCache {
             slabs.push(buf);
         }
 
-        // Ping-pong staging buffer on discrete GPUs: 2 banks x miss_chunk_cap slots (strictly <= 112 MiB).
-        // On UMA, CPU writes directly into mapped slabs so staging is a minimal 256B placeholder.
-        let miss_chunk_cap = if vk.is_uma {
-            16usize
-        } else {
-            ((56 * 1024 * 1024) / slot_stride.max(1)).clamp(8, 16)
+        let staging = match vk.alloc_buffer(staging_bytes, true) {
+            Ok(b) => b,
+            Err(e) => {
+                for s in slabs.drain(..) {
+                    vk.free_buffer(s);
+                }
+                return Err(e);
+            }
         };
-        let staging_bytes = if vk.is_uma {
-            256
-        } else {
-            2 * miss_chunk_cap * slot_stride
-        };
-        let staging = vk.alloc_buffer(staging_bytes, true)?;
 
         let cap = slot_locs.len();
         let cache = ExpertCache::new(ExpertCacheConfig::new(num_layers, num_experts, top_k, cap));
 
-        let (prefetch_pool, prefetch_staging) = if lookahead {
-            let pf_stg_bytes = if vk.is_uma {
-                256
-            } else {
-                VK_PREFETCH_STG_SLOTS * slot_stride
-            };
-            let pf_stg = vk.alloc_buffer(pf_stg_bytes, true)?;
-            (Some(PrefetchPool::new(cap, 2)), pf_stg)
+        let prefetch_staging = match vk.alloc_buffer(pf_stg_bytes, true) {
+            Ok(b) => b,
+            Err(e) => {
+                vk.free_buffer(staging);
+                for s in slabs.drain(..) {
+                    vk.free_buffer(s);
+                }
+                return Err(e);
+            }
+        };
+        let prefetch_pool = if lookahead {
+            Some(PrefetchPool::new(cap, 2))
         } else {
-            let pf_stg = vk.alloc_buffer(256, true)?;
-            (None, pf_stg)
+            None
         };
 
         Ok(Self {
@@ -296,6 +369,14 @@ impl VkExpertCache {
             pf_stg_to_release: Vec::with_capacity(VK_PREFETCH_STG_SLOTS),
             active_pf_slots: Vec::with_capacity(VK_PREFETCH_STG_SLOTS * 2),
         })
+    }
+
+    #[inline]
+    fn total_bytes(&self) -> u64 {
+        let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
+        slabs
+            .saturating_add(self.staging.size as u64)
+            .saturating_add(self.prefetch_staging.size as u64)
     }
 
     #[inline]
@@ -849,16 +930,27 @@ pub struct Qwen4MoeVulkanModel {
     state_total_f32: usize,
     num_full_attn: usize,
     max_ctx: usize,
+    mem_at_load: Option<(u64, u64)>,
 }
 
 unsafe impl Send for Qwen4MoeVulkanModel {}
 unsafe impl Sync for Qwen4MoeVulkanModel {}
 
 impl Qwen4MoeVulkanModel {
+    /// Total pinned Vulkan buffer bytes owned by the model (dense trunk slabs + `lm_slab` + `lm_head` chunks).
+    #[inline]
+    pub fn pinned_trunk_bytes(&self) -> u64 {
+        let slabs: u64 = self.slabs.iter().map(|s| s.size as u64).sum();
+        let lm_chunks: u64 = self.lm_chunks.iter().map(|c| c.slab.size as u64).sum();
+        slabs
+            .saturating_add(self.lm_slab.size as u64)
+            .saturating_add(lm_chunks)
+    }
+
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
+        let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
         let tokenizer = weights.load_tokenizer()?;
-        let vk = Arc::new(VkContext::new()?);
         let mut max_expert_bytes = 0usize;
 
         let qkv_dim = cfg.ssm_qkv_dim();
@@ -886,8 +978,16 @@ impl Qwen4MoeVulkanModel {
                 layer_state_offs.push((kv_idx, 0u32, 0u32));
             }
         }
+        let kv_layer_bytes = 2 * (kv_q8_words + kv_sc_words) * 4;
+        let kv_pinned_est = (st_f32 * 4).max(256) as u64
+            + (num_full_attn as u64).saturating_mul(kv_layer_bytes.max(256) as u64);
+        check_mandatory_pinned_for_mem(0, kv_pinned_est, 0, mem_at_load)
+            .map_err(|e| e.to_string())?;
 
-        let mut slabs = Vec::new();
+        let vk = Arc::new(VkContext::new()?);
+
+        let mut slabs: Vec<VkBuf> = Vec::new();
+        let mut trunk_pinned_so_far = 0u64;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut routers_f32 = Vec::with_capacity(cfg.num_hidden_layers);
         let mut expert_names = Vec::with_capacity(cfg.num_hidden_layers);
@@ -1100,7 +1200,24 @@ impl Qwen4MoeVulkanModel {
                     ple_weights.push(None);
                 }
             }
-            slabs.push(sb.upload(&vk)?);
+            let next_trunk = trunk_pinned_so_far.saturating_add(sb.data.len() as u64);
+            if let Err(e) = check_mandatory_pinned_for_mem(next_trunk, kv_pinned_est, 0, mem_at_load) {
+                for s in slabs.drain(..) {
+                    vk.free_buffer(s);
+                }
+                return Err(e.to_string());
+            }
+            let uploaded = match sb.upload(&vk) {
+                Ok(b) => b,
+                Err(e) => {
+                    for s in slabs.drain(..) {
+                        vk.free_buffer(s);
+                    }
+                    return Err(e);
+                }
+            };
+            trunk_pinned_so_far = trunk_pinned_so_far.saturating_add(uploaded.size as u64);
+            slabs.push(uploaded);
             start = end;
         }
 
@@ -1108,9 +1225,50 @@ impl Qwen4MoeVulkanModel {
         let output_hc_norm_f32 = lm_sb.push_f32_vec(&weights, "output_hc_norm.weight")?;
         let output_hc_down = push_matrix_auto(&mut lm_sb, &weights, "output_hc_down.weight")?;
         let output_hc_up = push_matrix_auto(&mut lm_sb, &weights, "output_hc_up.weight")?;
-        let lm_slab = lm_sb.upload(&vk)?;
+        let next_trunk = trunk_pinned_so_far.saturating_add(lm_sb.data.len() as u64);
+        if let Err(e) = check_mandatory_pinned_for_mem(next_trunk, kv_pinned_est, 0, mem_at_load) {
+            for s in slabs.drain(..) {
+                vk.free_buffer(s);
+            }
+            return Err(e.to_string());
+        }
+        let lm_slab = match lm_sb.upload(&vk) {
+            Ok(b) => b,
+            Err(e) => {
+                for s in slabs.drain(..) {
+                    vk.free_buffer(s);
+                }
+                return Err(e);
+            }
+        };
+        trunk_pinned_so_far = trunk_pinned_so_far.saturating_add(lm_slab.size as u64);
         let lm_name = if cfg.tie_word_embeddings { "token_embd.weight" } else { "output.weight" };
-        let lm_chunks = build_lm_head_chunks_auto(&vk, &weights, lm_name)?;
+        let lm_chunks = match build_lm_head_chunks_auto(&vk, &weights, lm_name) {
+            Ok(c) => c,
+            Err(e) => {
+                vk.free_buffer(lm_slab);
+                for s in slabs.drain(..) {
+                    vk.free_buffer(s);
+                }
+                return Err(e);
+            }
+        };
+        let lm_chunks_bytes: u64 = lm_chunks.iter().map(|c| c.slab.size as u64).sum();
+        if let Err(e) = check_mandatory_pinned_for_mem(
+            trunk_pinned_so_far.saturating_add(lm_chunks_bytes),
+            kv_pinned_est,
+            0,
+            mem_at_load,
+        ) {
+            for c in lm_chunks {
+                vk.free_buffer(c.slab);
+            }
+            vk.free_buffer(lm_slab);
+            for s in slabs.drain(..) {
+                vk.free_buffer(s);
+            }
+            return Err(e.to_string());
+        }
 
         Ok(Self {
             weights,
@@ -1131,6 +1289,7 @@ impl Qwen4MoeVulkanModel {
             state_total_f32: st_f32,
             num_full_attn,
             max_ctx,
+            mem_at_load,
         })
     }
 }
@@ -1472,24 +1631,7 @@ impl Qwen4MoeVulkanSession {
 
         let effective_ctx = max_ctx.min(model.max_ctx);
         let state_bytes = model.state_total_f32 * 4;
-        let state_buf = model.vk.alloc_buffer(state_bytes.max(256), true)?;
-        unsafe { ptr::write_bytes(state_buf.mapped, 0, state_bytes) };
-
         let kv_layer_bytes = 2 * (model.max_ctx * (kv_dim / 4) + model.max_ctx * (kv_dim / 64)) * 4;
-        let mut kv_bufs = Vec::with_capacity(model.num_full_attn);
-        for _ in 0..model.num_full_attn {
-            let kb = model.vk.alloc_buffer(kv_layer_bytes.max(256), false)?;
-            kv_bufs.push(kb);
-        }
-
-        let expert_cache = VkExpertCache::new(
-            Arc::clone(&model.vk),
-            cfg.num_hidden_layers,
-            cfg.num_experts,
-            cfg.num_experts_per_tok,
-            model.max_expert_bytes,
-            lookahead,
-        )?;
 
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
@@ -1521,14 +1663,107 @@ impl Qwen4MoeVulkanSession {
         let off_shexp_in_rot = cur; cur = align16(cur + hs as u32);
         let off_exp_in_rot = cur; cur = align16(cur + hs as u32);
 
-        let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
-
+        let act_bytes = cur as usize * 4;
         let io_router_f32 = align16(hc_hs as u32);
         let io_shdot_f32 = align16(io_router_f32 + cfg.num_experts as u32);
         let io_exp_w_f32 = align16(io_shdot_f32 + 16);
         let io_hidden_f32 = align16(io_exp_w_f32 + 16);
         let io_logits_f32 = align16(io_hidden_f32 + hs as u32);
-        let io_buf = model.vk.alloc_buffer((io_logits_f32 as usize + cfg.vocab_size) * 4, true)?;
+        let io_bytes = (io_logits_f32 as usize + cfg.vocab_size) * 4;
+
+        let model_trunk_pinned = model.pinned_trunk_bytes();
+        let trunk_pinned = model_trunk_pinned
+            .saturating_add(act_bytes as u64)
+            .saturating_add(io_bytes as u64);
+        let speculative_wanted = std::env::var("AEGON_SPECULATIVE")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true);
+        // Reserve space for the 3 lazy DeltaNet verify snapshot buffers when speculative verify is on.
+        let verify_snap_reserve = if speculative_wanted && model.state_total_f32 > 0 {
+            3u64.saturating_mul(state_bytes.max(256) as u64)
+        } else {
+            0
+        };
+        let kv_pinned = (state_bytes.max(256) as u64)
+            .saturating_add(
+                (model.num_full_attn as u64).saturating_mul(kv_layer_bytes.max(256) as u64),
+            )
+            .saturating_add(verify_snap_reserve);
+        let eff_mem = effective_mem_at_load(
+            model.mem_at_load,
+            read_system_memory(),
+            model_trunk_pinned,
+        );
+
+        // Plan and validate the hard pinned ceiling BEFORE allocating any session VkBufs.
+        let cache_layout = VkExpertCache::compute_layout_and_plan(
+            model.vk.is_uma,
+            model.max_expert_bytes,
+            lookahead,
+            trunk_pinned,
+            kv_pinned,
+            0,
+            eff_mem,
+        )?;
+
+        let state_buf = model.vk.alloc_buffer(state_bytes.max(256), true)?;
+        unsafe { ptr::write_bytes(state_buf.mapped, 0, state_bytes) };
+
+        let mut kv_bufs = Vec::with_capacity(model.num_full_attn);
+        for _ in 0..model.num_full_attn {
+            match model.vk.alloc_buffer(kv_layer_bytes.max(256), false) {
+                Ok(kb) => kv_bufs.push(kb),
+                Err(e) => {
+                    for b in kv_bufs.drain(..) {
+                        model.vk.free_buffer(b);
+                    }
+                    model.vk.free_buffer(state_buf);
+                    return Err(e);
+                }
+            }
+        }
+
+        let expert_cache = match VkExpertCache::new_with_plan(
+            Arc::clone(&model.vk),
+            cfg.num_hidden_layers,
+            cfg.num_experts,
+            cfg.num_experts_per_tok,
+            lookahead,
+            cache_layout,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                for b in kv_bufs.drain(..) {
+                    model.vk.free_buffer(b);
+                }
+                model.vk.free_buffer(state_buf);
+                return Err(e);
+            }
+        };
+
+        let act_buf = match model.vk.alloc_buffer(act_bytes, false) {
+            Ok(b) => b,
+            Err(e) => {
+                drop(expert_cache);
+                for b in kv_bufs.drain(..) {
+                    model.vk.free_buffer(b);
+                }
+                model.vk.free_buffer(state_buf);
+                return Err(e);
+            }
+        };
+        let io_buf = match model.vk.alloc_buffer(io_bytes, true) {
+            Ok(b) => b,
+            Err(e) => {
+                model.vk.free_buffer(act_buf);
+                drop(expert_cache);
+                for b in kv_bufs.drain(..) {
+                    model.vk.free_buffer(b);
+                }
+                model.vk.free_buffer(state_buf);
+                return Err(e);
+            }
+        };
         let profile = std::env::var("AEGON_PROFILE").map(|v| v == "1").unwrap_or(false);
 
         let ple_state = if !cfg.ple_layers.is_empty() {
@@ -4991,6 +5226,51 @@ impl Qwen4MoeVulkanSession {
         Ok(())
     }
 
+    /// Total pinned Vulkan buffer bytes currently held by this session + its model.
+    #[inline]
+    pub fn pinned_bytes(&self) -> u64 {
+        let kv: u64 = self.kv_bufs.iter().map(|b| b.size as u64).sum();
+        let snaps: u64 = self.verify_snap_bufs.iter().map(|b| b.size as u64).sum();
+        let ws_bytes: u64 = self.verify_ws.as_ref().map_or(0, |w| {
+            (w.act_buf.size as u64)
+                .saturating_add(w.q_buf.size as u64)
+                .saturating_add(w.m_buf.size as u64)
+                .saturating_add(w.meta_buf.size as u64)
+                .saturating_add(w.io_buf.size as u64)
+        });
+        self.model
+            .pinned_trunk_bytes()
+            .saturating_add(self.state_buf.size as u64)
+            .saturating_add(kv)
+            .saturating_add(self.act_buf.size as u64)
+            .saturating_add(self.io_buf.size as u64)
+            .saturating_add(self.expert_cache.total_bytes())
+            .saturating_add(snaps)
+            .saturating_add(ws_bytes)
+    }
+
+    /// Between-turn headroom re-check (never frees T1 slabs per token; logs a warning if
+    /// live `MemAvailable` dropped below [`TURN_HEADROOM_MIN_BYTES`] or pinned exceeds cap).
+    fn recheck_turn_headroom(&self) {
+        if let HeadroomStatus::Low {
+            mem_available,
+            pinned_bytes,
+            margin_bytes,
+            deficit_bytes,
+            ..
+        } = recheck_pinned_headroom(self.pinned_bytes(), TURN_HEADROOM_MIN_BYTES)
+        {
+            const GIB_F: f64 = (1024 * 1024 * 1024) as f64;
+            eprintln!(
+                "[aegon:vk-moe] WARNING: low between-turn memory headroom (MemAvailable={:.2} GiB < {:.2} GiB margin, pinned={:.2} GiB, deficit={:.2} GiB)",
+                mem_available as f64 / GIB_F,
+                margin_bytes as f64 / GIB_F,
+                pinned_bytes as f64 / GIB_F,
+                deficit_bytes as f64 / GIB_F,
+            );
+        }
+    }
+
     /// Batched expert-grouped Vulkan MoE prefill (`B = 32` default; override via
     /// `AEGON_VK_MOE_PREFILL_B` in `1..=64`). Computes logits only for the final token.
     pub fn prefill_tokens(&mut self, tokens: &[u32]) -> Result<(), String> {
@@ -5000,6 +5280,7 @@ impl Qwen4MoeVulkanSession {
         if self.pos + tokens.len() > self.max_ctx {
             return Err("context length exceeded".into());
         }
+        self.recheck_turn_headroom();
         let batch_cap = std::env::var("AEGON_VK_MOE_PREFILL_B")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
