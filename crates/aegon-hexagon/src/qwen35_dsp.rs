@@ -152,9 +152,9 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
         return Err("Hexagon Qwen3.5/GqaDense requires full_attention_interval > 0".into());
     }
-    if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || cfg.hidden_size % 256 != 0 {
+    if cfg.hidden_size == 0 || cfg.hidden_size > 4096 || cfg.hidden_size % 512 != 0 {
         return Err(format!(
-            "Hexagon Qwen3.5/GqaDense requires hidden_size in 256..=4096 (multiple of 256), got {}",
+            "Hexagon Qwen3.5/GqaDense requires hidden_size in 512..=4096 (multiple of 512 for multi-format/FWHT norm-quant kernels), got {}",
             cfg.hidden_size
         ));
     }
@@ -166,10 +166,10 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     if dense_layers > 0
         && (cfg.intermediate_size == 0
             || cfg.intermediate_size > 16384
-            || cfg.intermediate_size % 256 != 0)
+            || cfg.intermediate_size % 512 != 0)
     {
         return Err(format!(
-            "Hexagon Qwen3.5/GqaDense requires intermediate_size in 256..=16384 (multiple of 256), got {}",
+            "Hexagon Qwen3.5/GqaDense requires intermediate_size in 512..=16384 (multiple of 512 for multi-format/FWHT norm-quant kernels), got {}",
             cfg.intermediate_size
         ));
     }
@@ -196,9 +196,9 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
     }
     let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
     let kv_dim = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
-    if q_dim == 0 || q_dim > 8192 || q_dim % 256 != 0 {
+    if q_dim == 0 || q_dim > 8192 || q_dim % 512 != 0 {
         return Err(format!(
-            "Hexagon Qwen3.5/GqaDense requires q_dim=n_heads*head_dim in 256..=8192 (multiple of 256), got {q_dim}"
+            "Hexagon Qwen3.5/GqaDense requires q_dim=n_heads*head_dim in 512..=8192 (multiple of 512 for multi-format/FWHT norm-quant kernels), got {q_dim}"
         ));
     }
     if kv_dim == 0 || kv_dim > 4096 {
@@ -263,6 +263,16 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
                     cfg.hidden_size
                 ));
             }
+            if q_dim > 4096 {
+                return Err(format!(
+                    "Hexagon MoE trunk scratch requires q_dim=n_heads*head_dim <= 4096, got {q_dim}"
+                ));
+            }
+            if kv_dim > 2048 {
+                return Err(format!(
+                    "Hexagon MoE trunk scratch requires kv_dim=n_kv*head_dim <= 2048, got {kv_dim}"
+                ));
+            }
             if moe.num_experts == 0 || moe.num_experts > 512 {
                 return Err(format!(
                     "Hexagon MoE requires num_experts in 1..=512, got {}",
@@ -285,10 +295,10 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
                 ));
             }
             if moe.shared_intermediate != 0
-                && (moe.shared_intermediate > 8192 || moe.shared_intermediate % 256 != 0)
+                && (moe.shared_intermediate > 2048 || moe.shared_intermediate % 256 != 0)
             {
                 return Err(format!(
-                    "Hexagon MoE requires shared_intermediate == 0 or multiple of 256 <= 8192, got {}",
+                    "Hexagon MoE trunk scratch requires shared_intermediate == 0 or multiple of 256 <= 2048, got {}",
                     moe.shared_intermediate
                 ));
             }

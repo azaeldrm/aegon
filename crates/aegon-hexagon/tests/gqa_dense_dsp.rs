@@ -336,6 +336,21 @@ fn gqa_dense_config_validation_and_memory_budget() {
     bad.full_attention_interval = 4; // DeltaNet present with ssm_* == 0
     assert!(validate_qwen35_hexagon_config(&bad).is_err());
 
+    // C3-02: reject dims with % 512 == 256 that would truncate the final 256 elems in
+    // multi-format / FWHT norm-quant kernels lacking an 8-group tail.
+    let mut bad_hs_256 = minicpm5_2b_config();
+    bad_hs_256.hidden_size = 768;
+    assert!(validate_qwen35_hexagon_config(&bad_hs_256).is_err());
+
+    let mut bad_inter_256 = minicpm5_2b_config();
+    bad_inter_256.intermediate_size = 1792;
+    assert!(validate_qwen35_hexagon_config(&bad_inter_256).is_err());
+
+    let mut bad_qdim_256 = granite_3b_config();
+    bad_qdim_256.num_attention_heads = 12; // 12 * 64 = 768 (% 512 == 256), divisible by n_kv=4
+    bad_qdim_256.num_key_value_heads = 4;
+    assert!(validate_qwen35_hexagon_config(&bad_qdim_256).is_err());
+
     // Memory budget check: MiniCPM5-2B (~1.17 GiB slabs+state) & Granite 3B (~1.89 GiB) fit;
     // Granite 8B Q4 (~4.69 GiB) & Q3 (~3.66 GiB) fail early with a clear message.
     let m2b_slabs = 1_170_000_000u64;

@@ -4702,6 +4702,150 @@ unsafe impl Send for Qwen4MoeHexagonModel {}
 unsafe impl Sync for Qwen4MoeHexagonModel {}
 
 /// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// Validate that `cfg` fits the fixed `g_l2_scratch` and `g_q4_*` buffers in the
+/// Hexagon v75 Qwen4 MoE trunk (`run_qwen4_trunk_inplace`) and expert kernels.
+pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), String> {
+    if cfg.num_hidden_layers == 0 {
+        return Err("Hexagon Qwen4 MoE requires num_hidden_layers > 0".into());
+    }
+    if cfg.hidden_size == 0 || cfg.hidden_size > 2048 || cfg.hidden_size % 512 != 0 {
+        return Err(format!(
+            "Hexagon Qwen4 MoE requires hidden_size in 512..=2048 (multiple of 512), got {}",
+            cfg.hidden_size
+        ));
+    }
+    if cfg.hc_count == 0 || cfg.hc_count > 4 {
+        return Err(format!(
+            "Hexagon Qwen4 MoE requires hc_count in 1..=4, got {}",
+            cfg.hc_count
+        ));
+    }
+    if cfg.hc_hidden_size() > 8192 {
+        return Err(format!(
+            "Hexagon Qwen4 MoE requires hc_count*hidden_size <= 8192, got {}",
+            cfg.hc_hidden_size()
+        ));
+    }
+    if cfg.hc_lowrank == 0
+        || cfg.hc_lowrank.saturating_add(cfg.hc_count) > 1024
+        || cfg.hc_lowrank % 256 != 0
+    {
+        return Err(format!(
+            "Hexagon Qwen4 MoE requires hc_lowrank > 0 (multiple of 256) with hc_lowrank+hc_count <= 1024, got hc_lowrank={} hc_count={}",
+            cfg.hc_lowrank, cfg.hc_count
+        ));
+    }
+    if cfg.num_experts == 0 || cfg.num_experts > 1024 {
+        return Err(format!(
+            "Hexagon Qwen4 MoE requires num_experts in 1..=1024, got {}",
+            cfg.num_experts
+        ));
+    }
+    if cfg.num_experts_per_tok == 0
+        || cfg.num_experts_per_tok > 16
+        || cfg.num_experts_per_tok > cfg.num_experts
+    {
+        return Err(format!(
+            "Hexagon Qwen4 MoE requires num_experts_per_tok in 1..=min(16, num_experts={}), got {}",
+            cfg.num_experts, cfg.num_experts_per_tok
+        ));
+    }
+    if cfg.moe_intermediate_size == 0
+        || cfg.moe_intermediate_size > 2048
+        || cfg.moe_intermediate_size % 256 != 0
+    {
+        return Err(format!(
+            "Hexagon Qwen4 MoE requires moe_intermediate_size in 256..=2048 (multiple of 256), got {}",
+            cfg.moe_intermediate_size
+        ));
+    }
+    if cfg.shared_expert_intermediate_size > 2048
+        || cfg.shared_expert_intermediate_size % 256 != 0
+    {
+        return Err(format!(
+            "Hexagon Qwen4 MoE trunk scratch requires shared_expert_intermediate_size <= 2048 (multiple of 256), got {}",
+            cfg.shared_expert_intermediate_size
+        ));
+    }
+
+    let has_full = (0..cfg.num_hidden_layers).any(|l| !cfg.is_recurrent(l));
+    if has_full {
+        if cfg.num_key_value_heads == 0
+            || cfg.num_attention_heads < cfg.num_key_value_heads
+            || cfg.num_attention_heads % cfg.num_key_value_heads != 0
+        {
+            return Err(format!(
+                "Hexagon Qwen4 MoE requires num_attention_heads ({}) divisible by num_key_value_heads ({}) > 0",
+                cfg.num_attention_heads, cfg.num_key_value_heads
+            ));
+        }
+        if cfg.head_dim == 0 || cfg.head_dim > 512 || cfg.head_dim % 64 != 0 {
+            return Err(format!(
+                "Hexagon Qwen4 MoE requires head_dim in 64..=512 (multiple of 64), got {}",
+                cfg.head_dim
+            ));
+        }
+        if cfg.rotary_dim > cfg.head_dim || cfg.rotary_dim > 128 || cfg.rotary_dim % 2 != 0 {
+            return Err(format!(
+                "Hexagon Qwen4 MoE requires even rotary_dim <= min(head_dim, 128), got rotary_dim={} head_dim={}",
+                cfg.rotary_dim, cfg.head_dim
+            ));
+        }
+        let q_dim = cfg.num_attention_heads.saturating_mul(cfg.head_dim);
+        let kv_dim = cfg.num_key_value_heads.saturating_mul(cfg.head_dim);
+        if q_dim == 0 || q_dim > 4096 || q_dim % 512 != 0 {
+            return Err(format!(
+                "Hexagon Qwen4 MoE trunk scratch requires q_dim=n_heads*head_dim in 512..=4096 (multiple of 512), got {q_dim}"
+            ));
+        }
+        if kv_dim == 0 || kv_dim > 2048 {
+            return Err(format!(
+                "Hexagon Qwen4 MoE trunk scratch requires kv_dim=n_kv*head_dim in 1..=2048, got {kv_dim}"
+            ));
+        }
+    }
+
+    let has_rec = (0..cfg.num_hidden_layers).any(|l| cfg.is_recurrent(l));
+    if has_rec {
+        if cfg.ssm_conv_kernel < 1 {
+            return Err(format!(
+                "Hexagon Qwen4 MoE DeltaNet requires ssm_conv_kernel >= 1, got {}",
+                cfg.ssm_conv_kernel
+            ));
+        }
+        if cfg.ssm_num_k_heads == 0
+            || cfg.ssm_num_v_heads == 0
+            || cfg.ssm_num_v_heads > 32
+            || cfg.ssm_state_size == 0
+        {
+            return Err(format!(
+                "Hexagon Qwen4 MoE DeltaNet requires ssm_num_k_heads>0, ssm_num_v_heads in 1..=32, ssm_state_size>0 (got k={} v={} d_k={})",
+                cfg.ssm_num_k_heads, cfg.ssm_num_v_heads, cfg.ssm_state_size
+            ));
+        }
+        let inner = cfg.ssm_inner_size;
+        if inner == 0
+            || inner > 4096
+            || inner % 256 != 0
+            || inner % cfg.ssm_num_v_heads != 0
+        {
+            return Err(format!(
+                "Hexagon Qwen4 MoE DeltaNet trunk scratch requires ssm_inner_size in 256..=4096 (multiple of 256 and ssm_num_v_heads={}), got {inner}",
+                cfg.ssm_num_v_heads
+            ));
+        }
+        let qk_dim = cfg.ssm_num_k_heads.saturating_mul(cfg.ssm_state_size);
+        let qkv_dim = qk_dim.saturating_mul(2).saturating_add(inner);
+        if qkv_dim > 8192 || qkv_dim.saturating_add(inner) > 12288 {
+            return Err(format!(
+                "Hexagon Qwen4 MoE DeltaNet trunk scratch requires qkv_dim <= 8192 and qkv_dim+ssm_inner_size <= 12288 (got qkv_dim={qkv_dim}, inner={inner})"
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// [`Qwen4MoeHexagonModel`] plus its active [`Qwen4MoeHexagonSession`] (40-layer trunk slabs,
 /// optional `lm_head`, KV/DeltaNet state, verify snapshots, `StepLinkMem`, and expert cache).
 /// Performs zero FastRPC or `rpcmem` allocations.
@@ -4879,6 +5023,7 @@ impl Qwen4MoeHexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
+        validate_qwen4_moe_hexagon_config(&cfg)?;
         let planned = planned_qwen4_moe_hexagon_bytes(&weights, max_ctx)?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
@@ -8762,8 +8907,81 @@ mod tests {
         (raw >> 30) & 3
     }
 
+    fn dsp_layer_desc_ok(l: &Qwen4LayerDesc) -> bool {
+        let hs = l.hidden_size;
+        let hc = l.hc_count;
+        let lr = l.hc_lowrank;
+        let std_res = (l.layer_flags & Q4_LAYER_FLAG_STD_RESIDUAL) != 0;
+        let is_shortconv = (l.layer_flags & Q4_LAYER_FLAG_SHORTCONV) != 0;
+        if hs == 0 || hs > 2048 || (hs & 255) != 0 {
+            return false;
+        }
+        if hc == 0 || hc > 4 || (hc as u64) * (hs as u64) > 8192 {
+            return false;
+        }
+        if !std_res && (lr == 0 || lr.saturating_add(hc) > 1024 || (lr & 255) != 0) {
+            return false;
+        }
+        if l.num_experts == 0 || l.num_experts > 1024 {
+            return false;
+        }
+        if l.top_k == 0 || l.top_k > 16 || l.top_k > l.num_experts {
+            return false;
+        }
+        if l.shexp_inter > 2048 || (l.shexp_inter & 255) != 0 {
+            return false;
+        }
+        if is_shortconv {
+            if l.ssm_state_size < 2 || l.ssm_state_size > 8 {
+                return false;
+            }
+        } else if l.is_full_attn == 0 {
+            let n_kh = l.ssm_num_k_heads;
+            let n_vh = l.ssm_num_v_heads;
+            let d_k = l.ssm_state_size;
+            let inner = l.ssm_inner_size;
+            if n_kh == 0 || n_vh == 0 || n_vh > 32 || d_k == 0 {
+                return false;
+            }
+            if inner == 0 || inner > 4096 || (inner & 255) != 0 || (inner % n_vh) != 0 {
+                return false;
+            }
+            let qk_dim = (n_kh as u64) * (d_k as u64);
+            let qkv_dim = 2 * qk_dim + (inner as u64);
+            if qkv_dim > 8192 || qkv_dim + (inner as u64) > 12288 {
+                return false;
+            }
+        } else {
+            let n_heads = l.num_heads;
+            let n_kv = l.num_kv_heads;
+            let hd = l.head_dim;
+            let rot = l.rotary_dim;
+            if n_kv == 0 || n_heads < n_kv || (n_heads % n_kv) != 0 {
+                return false;
+            }
+            if hd == 0 || hd > 512 || (hd & 63) != 0 {
+                return false;
+            }
+            if rot > hd || rot > 128 || (rot & 1) != 0 {
+                return false;
+            }
+            let q_dim = (n_heads as u64) * (hd as u64);
+            let kv_dim = (n_kv as u64) * (hd as u64);
+            if q_dim == 0 || q_dim > 4096 || (q_dim & 255) != 0 {
+                return false;
+            }
+            if kv_dim == 0 || kv_dim > 2048 {
+                return false;
+            }
+        }
+        true
+    }
+
     fn dsp_step_desc_ok(d: &Qwen4MoeStepDesc) -> bool {
-        if d.top_k > 16 || d.total_top_k > 16 || d.hs > 2048 || d.hc > 4 {
+        if d.top_k > 16 || d.total_top_k > 16 || d.hs > 2048 || d.hc > 4 || d.inter > 2048 {
+            return false;
+        }
+        if d.gate_is_q4k > 7 {
             return false;
         }
         for k in 0..d.top_k as usize {
@@ -8771,18 +8989,47 @@ mod tests {
                 return false;
             }
         }
-        if (d.gate_is_q4k == 4 || d.gate_is_q4k == 5) && d.top_k > 0 {
-            if d.hs == 0 || (d.hs & 511) != 0 {
-                return false;
-            }
-            if d.inter == 0 || d.inter > 1024 || (d.inter & 511) != 0 {
-                return false;
-            }
-            if d.gate_is_q4k == 5 {
-                for k in 0..d.top_k {
-                    if dsp_aegon_exp_dtype_at(d.up_is_q4k, k) > 2 {
-                        return false;
+        if d.has_next_layer != 0 && !dsp_layer_desc_ok(&d.next_layer) {
+            return false;
+        }
+        if d.top_k > 0 {
+            if d.gate_is_q4k <= 1 {
+                if d.hs == 0 || (d.hs & 255) != 0 {
+                    return false;
+                }
+                if d.inter == 0 || d.inter > 512 || (d.inter & 255) != 0 {
+                    return false;
+                }
+            } else if d.gate_is_q4k <= 5 {
+                if d.hs == 0 || (d.hs & 511) != 0 {
+                    return false;
+                }
+                if d.inter == 0 || d.inter > 1024 || (d.inter & 511) != 0 {
+                    return false;
+                }
+                if d.gate_is_q4k == 5 {
+                    for k in 0..d.top_k {
+                        if dsp_aegon_exp_dtype_at(d.up_is_q4k, k) > 2 {
+                            return false;
+                        }
                     }
+                }
+            } else {
+                if d.down_is_q4k > 7 {
+                    return false;
+                }
+                let in_align_mask = if d.gate_is_q4k == 7 { 511 } else { 255 };
+                if d.hs == 0 || (d.hs & in_align_mask) != 0 {
+                    return false;
+                }
+                let dn_fmt = if d.down_is_q4k >= 4 {
+                    d.down_is_q4k
+                } else {
+                    d.gate_is_q4k
+                };
+                let dn_align_mask = if dn_fmt == 5 || dn_fmt == 7 { 511 } else { 255 };
+                if d.inter == 0 || (d.inter & dn_align_mask) != 0 {
+                    return false;
                 }
             }
         }
@@ -10387,4 +10634,165 @@ mod tests {
             assert!(va.max_contiguous_free() >= spec_reserve as u64);
         }
     }
+
+    #[test]
+    fn qwen4_moe_config_and_layer_desc_validate_trunk_l2_scratch() {
+        // Real Qwen4-35B-A3B config must pass.
+        let base = sample_qwen4_35b_cfg();
+        validate_qwen4_moe_hexagon_config(&base).unwrap();
+
+        // Oversized q_dim (> 4096 overflows attn_out / conv_out).
+        let mut bad_q = base.clone();
+        bad_q.num_attention_heads = 32; // 32 * 256 = 8192 > 4096
+        assert!(validate_qwen4_moe_hexagon_config(&bad_q).is_err());
+
+        // Oversized kv_dim (> 2048 overflows k_buf / v_buf).
+        let mut bad_kv = base.clone();
+        bad_kv.num_key_value_heads = 16; // 16 * 256 = 4096 > 2048
+        assert!(validate_qwen4_moe_hexagon_config(&bad_kv).is_err());
+
+        // Oversized shared_expert_intermediate_size (> 2048 overflows shexp_gate / shexp_up).
+        let mut bad_sh = base.clone();
+        bad_sh.shared_expert_intermediate_size = 4096;
+        assert!(validate_qwen4_moe_hexagon_config(&bad_sh).is_err());
+
+        // Oversized router num_experts (> 1024 overflows router_logits).
+        let mut bad_exp = base.clone();
+        bad_exp.num_experts = 2048;
+        assert!(validate_qwen4_moe_hexagon_config(&bad_exp).is_err());
+
+        // Oversized DeltaNet beta_alpha (> 32 v-heads overflows beta_alpha[64]).
+        let mut bad_vh = base.clone();
+        bad_vh.ssm_num_v_heads = 64;
+        assert!(validate_qwen4_moe_hexagon_config(&bad_vh).is_err());
+
+        // Oversized DeltaNet qkv_dim + inner (> 12288 overflows qkv_gate_buf).
+        let mut bad_qkv = base.clone();
+        bad_qkv.ssm_num_k_heads = 32; // qk_dim=4096, qkv_dim=12288, +inner=16384
+        assert!(validate_qwen4_moe_hexagon_config(&bad_qkv).is_err());
+
+        // C3-02: hidden_size / q_dim with % 512 == 256 must be rejected.
+        let mut bad_hs_256 = base.clone();
+        bad_hs_256.hidden_size = 768;
+        assert!(validate_qwen4_moe_hexagon_config(&bad_hs_256).is_err());
+
+        // DSP-side qwen4_layer_desc_ok mirror matches real Qwen4-35B DeltaNet & FullAttn layers.
+        let dn_desc = Qwen4LayerDesc {
+            is_full_attn: 0,
+            hidden_size: 2048,
+            hc_count: 4,
+            hc_lowrank: 256,
+            ssm_num_k_heads: 16,
+            ssm_num_v_heads: 32,
+            ssm_state_size: 128,
+            ssm_inner_size: 4096,
+            num_experts: 256,
+            top_k: 8,
+            shexp_inter: 512,
+            ..Qwen4LayerDesc::default()
+        };
+        assert!(dsp_layer_desc_ok(&dn_desc));
+
+        let mut dn_bad_shexp = dn_desc;
+        dn_bad_shexp.shexp_inter = 4096;
+        assert!(!dsp_layer_desc_ok(&dn_bad_shexp));
+
+        let fa_desc = Qwen4LayerDesc {
+            is_full_attn: 1,
+            hidden_size: 2048,
+            hc_count: 4,
+            hc_lowrank: 256,
+            num_heads: 16,
+            num_kv_heads: 2,
+            head_dim: 256,
+            rotary_dim: 64,
+            num_experts: 256,
+            top_k: 8,
+            shexp_inter: 512,
+            ..Qwen4LayerDesc::default()
+        };
+        assert!(dsp_layer_desc_ok(&fa_desc));
+
+        let mut fa_bad_q = fa_desc;
+        fa_bad_q.num_heads = 32; // q_dim = 8192 > 4096
+        assert!(!dsp_layer_desc_ok(&fa_bad_q));
+
+        let mut fa_bad_kv = fa_desc;
+        fa_bad_kv.num_kv_heads = 16; // kv_dim = 4096 > 2048
+        assert!(!dsp_layer_desc_ok(&fa_bad_kv));
+    }
+
+    #[test]
+    fn dsp_step_desc_ok_enforces_exact_per_mode_limits_and_accepts_shipped_packs() {
+        let base_step = |mode: u32, hs: u32, inter: u32, down_mode: u32| Qwen4MoeStepDesc {
+            top_k: 8,
+            hs,
+            hc: 4,
+            inter,
+            gate_is_q4k: mode,
+            up_is_q4k: 0,
+            down_is_q4k: down_mode,
+            total_top_k: 8,
+            ..Qwen4MoeStepDesc::default()
+        };
+
+        // Real shipped Qwen4-35B mixed Q2_G64/Q3_G32 (mode 5, hs=2048, inter=512).
+        let mut q4_mixed = base_step(5, 2048, 512, 0);
+        // Pack alternating Q2_G64 (0) and Q3_G32 (2) across 8 items.
+        let mut packed = 0u32;
+        for k in 0..8u32 {
+            let dt = if k % 2 == 0 { 0u32 } else { 2u32 };
+            packed |= dt << (k * 2);
+        }
+        q4_mixed.up_is_q4k = packed;
+        assert!(dsp_step_desc_ok(&q4_mixed));
+        // Real homogeneous Qwen4-35B modes 0, 1, 2, 3, 4 (hs=2048, inter=512).
+        for mode in 0..=4u32 {
+            assert!(dsp_step_desc_ok(&base_step(mode, 2048, 512, 0)), "mode {mode} failed");
+        }
+        // MiniCPM5-15B striped Q4/Q3 (hs=2048, inter=512, hc=1).
+        assert!(dsp_step_desc_ok(&base_step(6, 2048, 512, 6)));
+        assert!(dsp_step_desc_ok(&base_step(7, 2048, 512, 7)));
+        // LFM2.5-8B striped Q4 (inter=1792) and mixed Q3-in / Q4-down (inter=1792).
+        assert!(dsp_step_desc_ok(&base_step(6, 2048, 1792, 6)));
+        assert!(dsp_step_desc_ok(&base_step(7, 2048, 1792, 6)));
+
+        // Reject unknown gate_is_q4k > 7.
+        assert!(!dsp_step_desc_ok(&base_step(8, 2048, 512, 0)));
+        assert!(!dsp_step_desc_ok(&base_step(99, 2048, 512, 0)));
+
+        // Modes 0/1: inter_buf[512] -> reject inter > 512 or non-256 aligned.
+        assert!(!dsp_step_desc_ok(&base_step(0, 2048, 768, 0)));
+        assert!(!dsp_step_desc_ok(&base_step(1, 2048, 1024, 0)));
+        assert!(!dsp_step_desc_ok(&base_step(0, 128, 256, 0)));
+        assert!(!dsp_step_desc_ok(&base_step(1, 2048, 128, 0)));
+
+        // Modes 2/3/4/5: in_q0..3[256] holds 1024 elems, requires 512 alignment.
+        for mode in 2..=5u32 {
+            assert!(dsp_step_desc_ok(&base_step(mode, 2048, 1024, 0)));
+            assert!(!dsp_step_desc_ok(&base_step(mode, 2048, 1536, 0)));
+            assert!(!dsp_step_desc_ok(&base_step(mode, 2048, 768, 0)));
+            assert!(!dsp_step_desc_ok(&base_step(mode, 768, 512, 0)));
+        }
+        // Mode 5: reject packed dtype 3 (Q4_G32).
+        let mut bad_mix = q4_mixed;
+        bad_mix.up_is_q4k |= 3u32 << (3 * 2);
+        assert!(!dsp_step_desc_ok(&bad_mix));
+
+        // Mode 6/7 striped: reject bad alignments / invalid down_is_q4k / Q3-down with inter=1792.
+        assert!(!dsp_step_desc_ok(&base_step(6, 128, 512, 6)));
+        assert!(!dsp_step_desc_ok(&base_step(6, 2048, 128, 6)));
+        assert!(!dsp_step_desc_ok(&base_step(6, 2048, 2304, 6)));
+        assert!(!dsp_step_desc_ok(&base_step(6, 2048, 512, 8)));
+        assert!(!dsp_step_desc_ok(&base_step(7, 768, 512, 7)));
+        assert!(!dsp_step_desc_ok(&base_step(7, 2048, 1792, 7)));
+        assert!(!dsp_step_desc_ok(&base_step(7, 2048, 1792, 0)));
+
+        // has_next_layer must validate next_layer descriptor too.
+        let mut with_bad_next = q4_mixed;
+        with_bad_next.has_next_layer = 1;
+        with_bad_next.next_layer = Qwen4LayerDesc::default(); // hs=0 -> invalid
+        assert!(!dsp_step_desc_ok(&with_bad_next));
+    }
+
 }

@@ -14120,17 +14120,78 @@ typedef struct {
 } qwen4_moe_step_desc_t;
 _Static_assert(sizeof(qwen4_moe_step_desc_t) == 508, "qwen4_moe_step_desc_t ABI size mismatch with Rust Qwen4MoeStepDesc");
 
-// Every expert must land inside g_q4_exp_out[16][2048].
+// Validate `qwen4_layer_desc_t` against the fixed `g_l2_scratch` and `g_q4_*` slices
+// used by `run_qwen4_trunk_inplace`.
+static int qwen4_layer_desc_ok(const qwen4_layer_desc_t *L) {
+    uint32_t hs = L->hidden_size;
+    uint32_t hc = L->hc_count;
+    uint32_t lr = L->hc_lowrank;
+    uint32_t std_res = (L->layer_flags & Q4_LAYER_FLAG_STD_RESIDUAL) != 0u;
+    uint32_t is_shortconv = (L->layer_flags & Q4_LAYER_FLAG_SHORTCONV) != 0u;
+    if (hs == 0u || hs > 2048u || (hs & 255u) != 0u) return 0;
+    if (hc == 0u || hc > 4u || (uint64_t)hc * (uint64_t)hs > 8192u) return 0;
+    if (!std_res && (lr == 0u || lr + hc > 1024u || (lr & 255u) != 0u)) return 0;
+    if (L->num_experts == 0u || L->num_experts > 1024u) return 0;
+    if (L->top_k == 0u || L->top_k > 16u || L->top_k > L->num_experts) return 0;
+    if (L->shexp_inter > 2048u || (L->shexp_inter & 255u) != 0u) return 0;
+    if (is_shortconv) {
+        if (L->ssm_state_size < 2u || L->ssm_state_size > 8u) return 0;
+    } else if (!L->is_full_attn) {
+        uint32_t n_kh = L->ssm_num_k_heads;
+        uint32_t n_vh = L->ssm_num_v_heads;
+        uint32_t d_k = L->ssm_state_size;
+        uint32_t inner = L->ssm_inner_size;
+        if (n_kh == 0u || n_vh == 0u || n_vh > 32u || d_k == 0u) return 0;
+        if (inner == 0u || inner > 4096u || (inner & 255u) != 0u || (inner % n_vh) != 0u) return 0;
+        uint64_t qk_dim = (uint64_t)n_kh * (uint64_t)d_k;
+        uint64_t qkv_dim = 2u * qk_dim + (uint64_t)inner;
+        if (qkv_dim > 8192u || qkv_dim + (uint64_t)inner > 12288u) return 0;
+    } else {
+        uint32_t n_heads = L->num_heads;
+        uint32_t n_kv = L->num_kv_heads;
+        uint32_t hd = L->head_dim;
+        uint32_t rot = L->rotary_dim;
+        if (n_kv == 0u || n_heads < n_kv || (n_heads % n_kv) != 0u) return 0;
+        if (hd == 0u || hd > 512u || (hd & 63u) != 0u) return 0;
+        if (rot > hd || rot > 128u || (rot & 1u) != 0u) return 0;
+        uint64_t q_dim = (uint64_t)n_heads * (uint64_t)hd;
+        uint64_t kv_dim = (uint64_t)n_kv * (uint64_t)hd;
+        if (q_dim == 0u || q_dim > 4096u || (q_dim & 255u) != 0u) return 0;
+        if (kv_dim == 0u || kv_dim > 2048u) return 0;
+    }
+    return 1;
+}
+
+// Every expert must land inside g_q4_exp_out[16][2048], and each expert kernel's
+// fixed stack/scratch buffers and vector alignment requirements must be satisfied.
 static int qwen4_moe_step_desc_ok(const qwen4_moe_step_desc_t *D) {
     if (D->top_k > 16u || D->total_top_k > 16u || D->hs > 2048u || D->hc > 4u || D->inter > 2048u) return 0;
+    if (D->gate_is_q4k > 7u) return 0;
     for (uint32_t k = 0; k < D->top_k; k++) if (D->exp_slot[k] >= 16u) return 0;
-    if ((D->gate_is_q4k == 4u || D->gate_is_q4k == 5u) && D->top_k > 0u) {
-        if (D->hs == 0u || (D->hs & 511u) != 0u) return 0;
-        if (D->inter == 0u || D->inter > 1024u || (D->inter & 511u) != 0u) return 0;
-        if (D->gate_is_q4k == 5u) {
-            for (uint32_t k = 0; k < D->top_k; k++) {
-                if (aegon_exp_dtype_at(D->up_is_q4k, k) > AEGON_EXP_DTYPE_Q3_G32) return 0;
+    if (D->has_next_layer && !qwen4_layer_desc_ok(&D->next_layer)) return 0;
+    if (D->top_k > 0u) {
+        if (D->gate_is_q4k <= 1u) {
+            // GGUF Q2_K / Q4_K: run_q2k_experts_slice allocates float inter_buf[512]
+            if (D->hs == 0u || (D->hs & 255u) != 0u) return 0;
+            if (D->inter == 0u || D->inter > 512u || (D->inter & 255u) != 0u) return 0;
+        } else if (D->gate_is_q4k <= 5u) {
+            // .aegon Q2_G32 (2), Q2_G64 (3), Q3_G32 (4), mixed (5): in_q0..3[256] holds 1024 elems
+            if (D->hs == 0u || (D->hs & 511u) != 0u) return 0;
+            if (D->inter == 0u || D->inter > 1024u || (D->inter & 511u) != 0u) return 0;
+            if (D->gate_is_q4k == 5u) {
+                for (uint32_t k = 0; k < D->top_k; k++) {
+                    if (aegon_exp_dtype_at(D->up_is_q4k, k) > AEGON_EXP_DTYPE_Q3_G32) return 0;
+                }
             }
+        } else {
+            // Striped Q4_G32 (6) / Q3_G32 (7): g_l2_scratch holds hs<=2048, inter<=2048.
+            // down_is_q4k may override the down-projection format (e.g. LFM2.5 Q3 gate/up + Q4 down with inter=1792).
+            if (D->down_is_q4k > 7u) return 0;
+            uint32_t in_align_mask = (D->gate_is_q4k == 7u) ? 511u : 255u;
+            if (D->hs == 0u || (D->hs & in_align_mask) != 0u) return 0;
+            uint32_t dn_fmt = (D->down_is_q4k >= 4u) ? D->down_is_q4k : D->gate_is_q4k;
+            uint32_t dn_align_mask = (dn_fmt == 5u || dn_fmt == 7u) ? 511u : 255u;
+            if (D->inter == 0u || (D->inter & dn_align_mask) != 0u) return 0;
         }
     }
     return 1;
@@ -14805,6 +14866,7 @@ static void run_qwen4_trunk_inplace(
 static int op_run_qwen4_layer_start(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     const qwen4_layer_desc_t *L = (const qwen4_layer_desc_t *)pra[0].buf.pv;
+    if (!qwen4_layer_desc_ok(L)) return -2;
     const float *aux = (const float *)pra[1].buf.pv;
     const float *h_in = (const float *)pra[2].buf.pv;
     qwen4_route_out_t *ro = (qwen4_route_out_t *)pra[n_in].buf.pv;
