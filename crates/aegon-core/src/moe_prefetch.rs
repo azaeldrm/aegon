@@ -46,7 +46,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // 1. L+1 Router Top-K Prediction
@@ -390,7 +390,8 @@ pub const DEFAULT_PREFETCH_WARMUP_PER_LAYER: usize = 2;
 /// Configuration for the LES-style prefetch confidence gate.
 ///
 /// Controlled via environment variables:
-/// - `AEGON_MOE_PREFETCH_GATE=1|0` (default `1`; `0`/`false`/`off` disables gating for A/B).
+/// - `AEGON_MOE_PREFETCH_GATE=1|0` (default `0`: ungated prefetch was faster on the S24 Ultra
+///   and on PC; `1`/`true`/`on` enables the confidence x timing gate).
 /// - `AEGON_MOE_PREFETCH_MIN_P=<f32>` (default [`DEFAULT_PREFETCH_MIN_P`]).
 /// - `AEGON_MOE_PREFETCH_MAX=<usize>` (default [`DEFAULT_PREFETCH_MAX_PER_LAYER`] when gated,
 ///   unlimited when gate is off unless explicitly specified).
@@ -408,9 +409,9 @@ pub struct PrefetchGateConfig {
 impl Default for PrefetchGateConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             min_expected_prob: DEFAULT_PREFETCH_MIN_P,
-            max_per_layer: DEFAULT_PREFETCH_MAX_PER_LAYER,
+            max_per_layer: usize::MAX,
             warmup_max_total: DEFAULT_PREFETCH_WARMUP_MAX,
             warmup_max_per_layer: DEFAULT_PREFETCH_WARMUP_PER_LAYER,
         }
@@ -425,9 +426,11 @@ impl PrefetchGateConfig {
         max_raw: Option<&str>,
         warmup_raw: Option<&str>,
     ) -> Self {
-        let enabled = !matches!(
+        // Off by default: on the S24 Ultra (UFS 4.0, Hexagon) and on PC NVMe, ungated async
+        // prefetch overlapped with compute decoded faster (Stage 5: G64 prose 10.18 vs 9.12 tok/s).
+        let enabled = matches!(
             gate_raw.map(str::trim),
-            Some(v) if v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off")
+            Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
         );
         let min_expected_prob = min_p_raw
             .and_then(|v| v.trim().parse::<f32>().ok())
@@ -763,18 +766,14 @@ pub fn logits_hash_env_enabled() -> bool {
 }
 
 /// Pure helper selecting the highest-capacity (then highest-max-freq, then highest-ID) online CPU.
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 fn pick_big_core_from_entries(entries: &[(usize, u64, u64)]) -> Option<usize> {
-    entries
-        .iter()
-        .copied()
-        .max_by_key(|&(cpu, cap, freq)| (cap, freq, cpu))
-        .map(|(cpu, _, _)| cpu)
+    rank_big_cores_from_entries(entries).first().copied()
 }
 
 /// Discover the highest-capacity online CPU from `/sys/devices/system/cpu/cpu*`.
 #[cfg(any(target_os = "android", test))]
-fn discover_big_core_cpu() -> Option<usize> {
+fn discover_big_core_cpus() -> Option<Vec<usize>> {
     let cpu_dir = Path::new("/sys/devices/system/cpu");
     let rd = std::fs::read_dir(cpu_dir).ok()?;
     let mut entries: Vec<(usize, u64, u64)> = Vec::new();
@@ -809,7 +808,16 @@ fn discover_big_core_cpu() -> Option<usize> {
             .unwrap_or(0);
         entries.push((cpu, cap, freq));
     }
-    pick_big_core_from_entries(&entries)
+    Some(rank_big_cores_from_entries(&entries)).filter(|v| !v.is_empty())
+}
+
+/// All online CPUs ordered best-first (capacity, then max freq, then ID), so pinning can fall
+/// back to the next big core when the kernel refuses one (e.g. outside the process cpuset).
+#[cfg(any(target_os = "android", test))]
+fn rank_big_cores_from_entries(entries: &[(usize, u64, u64)]) -> Vec<usize> {
+    let mut v: Vec<(usize, u64, u64)> = entries.to_vec();
+    v.sort_by_key(|&(cpu, cap, freq)| std::cmp::Reverse((cap, freq, cpu)));
+    v.into_iter().map(|(cpu, _, _)| cpu).collect()
 }
 
 /// Pin the current thread to the highest-capacity big core on Android via raw `sched_setaffinity`.
@@ -829,23 +837,29 @@ fn pin_current_thread_to_big_core() -> Option<usize> {
 
     #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
-        let cpu = discover_big_core_cpu()?;
+        let ranked = discover_big_core_cpus()?;
         let bits_per_word = usize::BITS as usize;
-        let mut mask = [0usize; 16]; // 1024 CPUs on 64-bit
-        let word = cpu / bits_per_word;
-        if word >= mask.len() {
-            return None;
+        // Only try cores at the top capacity level first, then the rest, best-first.
+        for cpu in ranked {
+            let mut mask = [0usize; 16]; // 1024 CPUs on 64-bit
+            let word = cpu / bits_per_word;
+            if word >= mask.len() {
+                continue;
+            }
+            mask[word] |= 1usize << (cpu % bits_per_word);
+            let rc = unsafe {
+                syscall(
+                    SYS_SCHED_SETAFFINITY,
+                    0 as c_long,
+                    std::mem::size_of_val(&mask) as c_long,
+                    mask.as_ptr() as c_long,
+                )
+            };
+            if rc == 0 {
+                return Some(cpu);
+            }
         }
-        mask[word] |= 1usize << (cpu % bits_per_word);
-        let rc = unsafe {
-            syscall(
-                SYS_SCHED_SETAFFINITY,
-                0 as c_long,
-                std::mem::size_of_val(&mask) as c_long,
-                mask.as_ptr() as c_long,
-            )
-        };
-        if rc == 0 { Some(cpu) } else { None }
+        None
     }
 }
 
@@ -1806,10 +1820,10 @@ impl PoolShared {
     }
 
     fn run_worker(&self, pin_big_core: bool) {
-        if pin_big_core
-            && let Some(cpu) = pin_current_thread_to_big_core()
-        {
-            self.pinned_cpu.store(cpu as i32, Ordering::Release);
+        if pin_big_core {
+            // Always publish the outcome (-1 = not pinned) so `new_direct` stops waiting.
+            let pinned = pin_current_thread_to_big_core().map_or(-1, |cpu| cpu as i32);
+            self.pinned_cpu.store(pinned, Ordering::Release);
         }
         let mut bounce = AlignedBounceBuf::new();
         loop {
@@ -2058,7 +2072,8 @@ impl PrefetchPool {
             }),
             queue_cv: Condvar::new(),
             shutting_down: AtomicBool::new(false),
-            pinned_cpu: AtomicI32::new(-1),
+            // -2 = pinning still pending on the direct I/O thread.
+            pinned_cpu: AtomicI32::new(if is_direct { -2 } else { -1 }),
             queued_prefetches: AtomicUsize::new(0),
             running_io: AtomicUsize::new(0),
             ema_read_us_x100: AtomicU64::new(PoolShared::DEFAULT_EMA_READ_US_X100),
@@ -2077,6 +2092,16 @@ impl PrefetchPool {
                 .spawn(move || sh.run_worker(is_direct))
                 .expect("failed to spawn aegon prefetch worker thread");
             workers.push(h);
+        }
+        if is_direct {
+            // Wait (bounded) for the I/O thread to report its core, so callers and logs see the
+            // real `pinned_cpu` instead of racing the thread start.
+            let t0 = Instant::now();
+            while shared.pinned_cpu.load(Ordering::Acquire) == -2
+                && t0.elapsed() < Duration::from_millis(200)
+            {
+                thread::sleep(Duration::from_micros(200));
+            }
         }
 
         Self {
@@ -2945,9 +2970,14 @@ mod tests {
         let no_cap = [(0, 0, 2400000), (3, 0, 3400000), (2, 0, 3400000)];
         assert_eq!(pick_big_core_from_entries(&no_cap), Some(3));
         assert_eq!(pick_big_core_from_entries(&[]), None);
+        // Fallback order when the best core is refused: capacity, then freq, then ID.
+        assert_eq!(
+            rank_big_cores_from_entries(&[(0, 300, 2000), (7, 1024, 3300), (4, 900, 3000), (5, 900, 3000)]),
+            vec![7, 5, 4, 0]
+        );
 
         // Host sysfs discovery should not panic
-        let _ = discover_big_core_cpu();
+        let _ = discover_big_core_cpus();
     }
 
     #[test]
