@@ -567,6 +567,35 @@ Text is identical at both priorities, with and without drafts.
 
 **N3. Splitting a batch into many short submits was not needed.** At normal priority, submits of about 5 ms only cut the longest prefill gap from 594 to 86 ms (30 frames/s). On top of low priority they changed nothing, so the code was left out.
 
+### O. Pinned-memory ceiling, 4 KiB-aligned experts, O_DIRECT and a reclaimable RAM tier for `Qwen4-35B-A3B` (`feature/moe-tiered-io`, `99caf7f`, 2026-12-21, S24 Ultra)
+
+What changed, all lossless:
+- **Pinned ceiling.** Trunk + KV + expert cache together stay under `min(4.25 GiB, MemAvailable − 2.5 GiB)` on a 12 GB phone (was up to ~5.4 GiB for the expert cache alone). A model that does not fit is refused cleanly.
+- **4 KiB-aligned experts.** Experts used to start at 1920 mod 4096, so the engine could never read them with `O_DIRECT`. `aegon-pack repack` copies an existing file into the aligned layout without re-quantizing (+119 KB on 21 GB; 84–110 s on the phone itself). Old files still load.
+- **O_DIRECT from one I/O thread.** `O_DIRECT` into `rpcmem` fails on the S24 Ultra (`EFAULT`), so Hexagon reads go through an aligned bounce buffer; Adreno `HOST_VISIBLE` memory accepts direct reads. `AEGON_MOE_DIRECT_IO=auto|1|0`.
+- **RAM tier (T2).** Experts evicted from the pinned cache move to anonymous 128 MiB chunks the kernel can take back (`MADV_DONTNEED`), and the app frees them on `onTrimMemory`. `AEGON_MOE_RAM_TIER_MB=auto|0|<N>`.
+- **Prefetch rules.** No waiting on prefetch batches, predicted experts protected from eviction, warm-up after prefill. The confidence gate (`AEGON_MOE_PREFETCH_GATE=1`) is **off by default**: it was slower on the phone (O3).
+
+**O1. Kernel probe** (`aegon-io-probe`, `/data` is f2fs on dm-74): legacy AIO `io_setup` works for a shell process; `STATX_DIOALIGN` = 4096 / 4096; `nr_hw_queues` is not readable (SELinux); one 864 KB expert read with `O_DIRECT`: p50 0.60 ms into heap, 0.76 ms into Vulkan memory, `EFAULT` into `rpcmem`. Engine path (`moe_io_bench --engine`, G64): bounce 0.81 ms p50, buffered 1.42 ms.
+
+**O2. Before / after, Hexagon, `--temp 0`, `--max-ctx 2048`.** Before = `4eb8ae9` on the original file. Prose = 127 tokens, mean of 2 runs in mirrored order; grounded = 613-token `ORION-9472` prompt, 1 run. AC power, 30–36 °C. "Aligned" rows use the repacked file. Every run of the new build gives the same logits hash per prompt and model (also with `AEGON_SPECULATIVE=1`), and the same text as before; every grounded run finds `ORION-9472`.
+
+| `Qwen4-35B-A3B` | Prose prefill | Prose decode | Prose peak RSS | Grounded prefill | Grounded decode | Grounded peak RSS |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| G64 before | 7.59 | 9.34 | 3,052 MiB | 6.17 | 4.28 | 3,336 MiB |
+| G64 aligned, O_DIRECT | **8.63** | 10.09 | **1,418 MiB** | 8.28 | 7.50 | **1,426 MiB** |
+| G64 aligned, O_DIRECT + RAM tier (**default**) | 8.45 | **10.18** (+9%) | 1,926 MiB | **9.99** (+62%) | **7.67** (+79%) | 2,176 MiB |
+| G64 aligned, + gate on | 7.22 | 9.12 | 1,928 MiB | 9.89 | 7.71 | 2,165 MiB |
+| G64 original file, new build, `DIRECT_IO=0` | 8.10 | 8.55* | 2,934 MiB | 10.87 | 7.69 | 3,112 MiB |
+| G32 before | 7.13 | 6.09 | 3,259 MiB | — | — | — |
+| G32 aligned, O_DIRECT + RAM tier (**default**) | 7.91 | 6.69 (8.00 steady) | 2,050 MiB | — | — | — |
+
+\* with the gate on, which was the default at the time. The grounded "before" and "O_DIRECT" rows got 2,416 cache slots, the others 2,718 (more free RAM at load), so compare grounded rows within those two groups. G32 run 1 of the new build followed a 23 GB repack write-back and was slowed by it; "steady" is run 2 (before: 5.14 in run 2).
+
+**O3. Prefetch gate on the phone** (G64 prose, RAM tier on): `MIN_P` 0.012 / 0.009 / 0.006 / off → 9.00 / 9.12 / 9.82 / **10.18** tok/s. Fewer prefetches move misses onto synchronous reads, and the single UFS queue still has room while the NPU computes. The gate stays available for A/B.
+
+**O4. Memory safety.** No low-memory kills during the session; the RAM tier gave back 3 × 128 MiB chunks under pressure during one grounded run, with no errors. Raw logs: `.local/missions/moe-tiered-io/raw/`.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
