@@ -21,15 +21,32 @@ class OptionsAndApiOrchestrationTest {
         val defaults = AegonEngineOptions()
         assertEquals(Backend.AUTO, defaults.backend)
         assertEquals(0, defaults.numThreads)
+        assertEquals(0, defaults.maxContextLen)
+        assertEquals(SpeculativeMode.DEFAULT, defaults.speculativeMode)
+        assertNull(defaults.vkCachePath)
 
-        val custom = AegonEngineOptions(backend = Backend.HYBRID, numThreads = 4)
+        val custom = AegonEngineOptions(
+            backend = Backend.HYBRID,
+            numThreads = 4,
+            maxContextLen = 4096,
+            speculativeMode = SpeculativeMode.OFF,
+            vkCachePath = "/tmp/custom-cache.bin",
+        )
         assertEquals(Backend.HYBRID, custom.backend)
         assertEquals(4, custom.numThreads)
+        assertEquals(4096, custom.maxContextLen)
+        assertEquals(SpeculativeMode.OFF, custom.speculativeMode)
+        assertEquals("/tmp/custom-cache.bin", custom.vkCachePath)
     }
 
     @Test(expected = IllegalArgumentException::class)
     fun engineOptionsRejectsNegativeThreads() {
         AegonEngineOptions(numThreads = -1)
+    }
+
+    @Test(expected = IllegalArgumentException::class)
+    fun engineOptionsRejectsNegativeMaxContextLen() {
+        AegonEngineOptions(maxContextLen = -1)
     }
 
     @Test
@@ -40,6 +57,7 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(0.95f, defaults.topP, 0f)
         assertEquals(64, defaults.topK)
         assertEquals(0L, defaults.seed)
+        assertEquals(SpeculativeMode.DEFAULT, defaults.speculativeMode)
 
         val custom = AegonSessionOptions(
             maxContextLen = 8192,
@@ -47,8 +65,10 @@ class OptionsAndApiOrchestrationTest {
             topP = 1.0f,
             topK = 0,
             seed = 12345L,
+            speculativeMode = SpeculativeMode.ON,
         )
         assertEquals(8192, custom.maxContextLen)
+        assertEquals(SpeculativeMode.ON, custom.speculativeMode)
     }
 
     @Test(expected = IllegalArgumentException::class)
@@ -137,31 +157,39 @@ class OptionsAndApiOrchestrationTest {
         val cacheDir = File("/tmp/fake-aegon-cache")
 
         val engine = AegonEngine.createInternal(
-            options = AegonEngineOptions(backend = Backend.HYBRID, numThreads = 4),
+            options = AegonEngineOptions(
+                backend = Backend.HYBRID,
+                numThreads = 4,
+                maxContextLen = 4096,
+                speculativeMode = SpeculativeMode.OFF,
+            ),
             dspDir = dspDir,
             cacheDir = cacheDir,
             native = fake,
         )
 
-        assertEquals(
-            "${dspDir.absolutePath}${DspAssetExtractor.DSP_SEARCH_SUFFIX}",
-            fake.env["ADSP_LIBRARY_PATH"],
-        )
-        assertEquals(
-            "${dspDir.absolutePath}${DspAssetExtractor.DSP_SEARCH_SUFFIX}",
-            fake.env["DSP_LIBRARY_PATH"],
-        )
+        assertEquals(Backend.HYBRID.nativeCode, fake.lastBackend)
+        assertEquals(4, fake.lastNumThreads)
+        assertEquals(dspDir.absolutePath, fake.lastDspLibDir)
         assertEquals(
             File(cacheDir, "aegon_vk_pipeline_cache.bin").absolutePath,
-            fake.env["AEGON_VK_CACHE_PATH"],
+            fake.lastVkCachePath,
         )
-        assertEquals(dspDir.absolutePath, fake.lastDspLibDir)
+        assertEquals(4096, fake.lastEngineMaxContextLen)
+        assertEquals(SpeculativeMode.OFF.nativeCode, fake.lastEngineSpeculativeMode)
 
         val model = engine.loadModel("/data/local/tmp/gemma4.aegon")
         assertTrue(model.hasVision)
         assertArrayEquals(intArrayOf(1, 2, 3), model.tokenize("hi", addBos = true))
 
-        val session = model.createSession(AegonSessionOptions(maxContextLen = 4096, temperature = 0.2f))
+        val session = model.createSession(
+            AegonSessionOptions(
+                maxContextLen = 4096,
+                temperature = 0.2f,
+                speculativeMode = SpeculativeMode.ON,
+            ),
+        )
+        assertEquals(SpeculativeMode.ON.nativeCode, fake.lastSessionSpeculativeMode)
         session.setDraftModel("/data/local/tmp/draft")
         assertEquals("/data/local/tmp/draft", fake.lastDraftDir)
         session.setDraftModel("")
@@ -326,9 +354,38 @@ class OptionsAndApiOrchestrationTest {
         assertEquals(1, fake.destroyedSessionCount.get())
     }
 
+    @Test
+    fun sdkExposesNoEnvMutatorsAndForwardsExplicitVkCachePathOverride() {
+        val nativeMethodNames = AegonNative::class.java.declaredMethods.map { it.name }
+        assertTrue(nativeMethodNames.none { it.contains("SetEnv", ignoreCase = true) })
+        val bridgeMethodNames = AegonNativeBridge::class.java.declaredMethods.map { it.name }
+        assertTrue(bridgeMethodNames.none { it.contains("setEnv", ignoreCase = true) })
+
+        val fake = FakeNativeBridge()
+        val engine = AegonEngine.createInternal(
+            options = AegonEngineOptions(
+                backend = Backend.VULKAN,
+                vkCachePath = "/custom/vk_cache.bin",
+            ),
+            dspDir = null,
+            cacheDir = File("/tmp/ignored-cache"),
+            native = fake,
+        )
+        assertEquals("/custom/vk_cache.bin", fake.lastVkCachePath)
+        assertNull(fake.lastDspLibDir)
+        assertEquals(0, fake.lastEngineMaxContextLen)
+        assertEquals(SpeculativeMode.DEFAULT.nativeCode, fake.lastEngineSpeculativeMode)
+        engine.close()
+    }
+
     private class FakeNativeBridge : AegonNativeBridge {
-        val env = mutableMapOf<String, String>()
+        var lastBackend: Int = -1
+        var lastNumThreads: Int = -1
         var lastDspLibDir: String? = null
+        var lastVkCachePath: String? = null
+        var lastEngineMaxContextLen: Int = -1
+        var lastEngineSpeculativeMode: Int = -1
+        var lastSessionSpeculativeMode: Int = -1
         var lastDraftDir: String? = "unset"
         var lastMultimodalImageCount: Int = -1
         var lastPackKind: String = ""
@@ -346,19 +403,22 @@ class OptionsAndApiOrchestrationTest {
 
         fun isSessionDestroyed(ptr: Long): Boolean = destroyedSessionPtrs.contains(ptr)
 
-        override fun setEnv(name: String, value: String?, overwrite: Boolean): Boolean {
-            if (value == null) {
-                env.remove(name)
-            } else if (overwrite || !env.containsKey(name)) {
-                env[name] = value
-            }
-            return true
-        }
-
         override fun getLastError(): String = ""
 
-        override fun createEngine(backend: Int, numThreads: Int, dspLibDir: String?): Long {
+        override fun createEngine(
+            backend: Int,
+            numThreads: Int,
+            dspLibDir: String?,
+            vkCachePath: String?,
+            maxContextLen: Int,
+            speculativeMode: Int,
+        ): Long {
+            lastBackend = backend
+            lastNumThreads = numThreads
             lastDspLibDir = dspLibDir
+            lastVkCachePath = vkCachePath
+            lastEngineMaxContextLen = maxContextLen
+            lastEngineSpeculativeMode = speculativeMode
             return 100L
         }
 
@@ -381,7 +441,11 @@ class OptionsAndApiOrchestrationTest {
             topP: Float,
             topK: Int,
             seed: Long,
-        ): Long = 300L
+            speculativeMode: Int,
+        ): Long {
+            lastSessionSpeculativeMode = speculativeMode
+            return 300L
+        }
 
         override fun resetSession(sessionPtr: Long) {
             resetCount += 1
