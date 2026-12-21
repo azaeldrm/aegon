@@ -1,6 +1,7 @@
 package dev.aegon.chat.ui
 
 import android.app.Application
+import android.content.Context
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -13,19 +14,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.unit.dp
+import dev.aegon.chat.AegonChatApp
 import dev.aegon.chat.R
 import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.settings.AppSettings
-import dev.aegon.chat.settings.HfTokenStore
 import dev.aegon.chat.settings.ThemeMode
 import dev.aegon.chat.ui.components.SheetShape
 import dev.aegon.chat.ui.theme.Aegon
 import androidx.test.core.app.ApplicationProvider
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -59,27 +58,24 @@ class SettingsScreensTest {
   }
 
   @Test
-  fun sharedPrefsHfTokenStorePersistsPrivatelyAndRedactsToString() {
+  fun legacyAuthPrefsAreDeletedOnUpgrade() {
     val ctx = ApplicationProvider.getApplicationContext<Application>()
-    val store = HfTokenStore(ctx)
-    store.clear()
-    assertFalse(store.hasToken.value)
-    assertNull(store.getToken())
+    val legacy = ctx.getSharedPreferences("aegon_hf_auth", Context.MODE_PRIVATE)
+    assertTrue(legacy.edit().putString("legacy_key", "stale_value").commit())
 
-    val secret = "hf_RobolectricToken123456"
-    store.setToken(secret)
-    assertTrue(store.hasToken.value)
-    assertEquals(secret, store.getToken())
-    assertFalse(store.toString().contains(secret))
+    AegonChatApp.deleteLegacyAuthPrefs(ctx)
 
-    // Reloading a second store instance reads the persisted MODE_PRIVATE SharedPreferences value.
-    val reloaded = HfTokenStore(ctx)
-    assertTrue(reloaded.hasToken.value)
-    assertEquals(secret, reloaded.getToken())
+    val reopened = ctx.getSharedPreferences("aegon_hf_auth", Context.MODE_PRIVATE)
+    assertTrue("Legacy auth prefs should be empty after startup cleanup", reopened.all.isEmpty())
+  }
 
-    reloaded.clear()
-    assertFalse(reloaded.hasToken.value)
-    assertNull(reloaded.getToken())
+  @Test
+  fun settingsScreenHasNoHuggingFaceTokenUi() {
+    harness.interact({ Settings() }) {
+      val nodes = rule.onAllNodesWithText("Hugging Face", substring = true, ignoreCase = true)
+        .fetchSemanticsNodes()
+      assertTrue("Expected no Hugging Face token UI in Settings", nodes.isEmpty())
+    }
   }
 
   @Test

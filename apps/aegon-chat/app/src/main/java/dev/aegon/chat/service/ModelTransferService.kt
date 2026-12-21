@@ -26,7 +26,6 @@ import dev.aegon.chat.models.PipelineProgress
 import dev.aegon.chat.models.PipelineResult
 import dev.aegon.chat.models.PipelineStage
 import dev.aegon.chat.models.TransferView
-import dev.aegon.chat.settings.HfAuth
 import dev.aegon.chat.ui.AppTab
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -201,10 +200,10 @@ class ModelTransferService : Service() {
             }
             throw ce
           } catch (t: Throwable) {
-            val safeMsg = HfAuth.redact(t.message ?: t.javaClass.simpleName)
+            val msg = t.message ?: t.javaClass.simpleName
             result = PipelineResult.Failed(
               stage = currentProgress?.stage ?: PipelineStage.DOWNLOADING,
-              message = "Transfer failed: $safeMsg",
+              message = "Transfer failed: $msg",
               canResumeDownload = false,
               failedSpec = spec,
             )

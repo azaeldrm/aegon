@@ -6,32 +6,29 @@ import java.net.URI
 import java.util.Locale
 
 /**
- * Validates drafter download URLs separately from [ModelUrlValidator] (which stays restricted to
- * user-supplied `.aegon` links): HTTPS only, host `huggingface.co`, no path traversal.
+ * Validates drafter download URLs using the shared [DownloadSource] policy
+ * (`https://huggingface.co/AegonInfer/<repo>/resolve/...`).
  */
 object DrafterUrlValidator {
-  private const val ALLOWED_HOST = "huggingface.co"
-
-  fun validate(rawUrl: String): String? = validateInternal(rawUrl, allowHttp = false)
+  fun validate(rawUrl: String): String? = DownloadSource.validateRequestUrl(rawUrl)
 
   internal fun validateInternal(rawUrl: String, allowHttp: Boolean): String? {
+    if (!allowHttp) return DownloadSource.validateRequestUrl(rawUrl)
+
     val trimmed = rawUrl.trim()
     if (trimmed.isEmpty()) return "Drafter URL is empty."
     if (trimmed.any { it.isWhitespace() }) return "Drafter URL must not contain spaces."
 
     val uri = runCatching { URI(trimmed) }.getOrNull() ?: return "Drafter URL is malformed."
     val scheme = uri.scheme?.lowercase(Locale.US)
-    if (scheme != "https" && !(allowHttp && scheme == "http")) {
+    if (scheme != "https" && scheme != "http") {
       return "Drafter URL must use https://."
     }
 
     val host = uri.host?.lowercase(Locale.US)
     if (host.isNullOrBlank()) return "Drafter URL has no host."
-    if (!allowHttp && host != ALLOWED_HOST) {
-      return "Drafter URL host must be $ALLOWED_HOST."
-    }
-    if (allowHttp && host != ALLOWED_HOST && host != "127.0.0.1" && host != "localhost") {
-      return "Drafter URL host must be $ALLOWED_HOST."
+    if (host != DownloadSource.ALLOWED_HOST && host != "127.0.0.1" && host != "localhost") {
+      return DownloadSource.DISALLOWED_SOURCE_MESSAGE
     }
 
     val path = uri.rawPath.orEmpty()

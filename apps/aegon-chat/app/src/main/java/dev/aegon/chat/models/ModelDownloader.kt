@@ -1,6 +1,5 @@
 package dev.aegon.chat.models
 
-import dev.aegon.chat.settings.HfAuth
 import java.io.ByteArrayInputStream
 import java.io.Closeable
 import java.io.File
@@ -79,7 +78,8 @@ class HttpUrlConnectionFetchClient(
   private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
   private val maxRedirects: Int = DEFAULT_MAX_REDIRECTS,
   private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
-  private val authTokenProvider: () -> String? = { null },
+  private val requestUrlValidator: (String) -> String? = DownloadSource::validateRequestUrl,
+  private val redirectUrlValidator: (URL) -> String? = DownloadSource::validateRedirectUrl,
 ) : HttpFetchClient {
   override fun open(url: String, rangeStart: Long?, ifRange: String?): HttpResponse {
     val rangeHeader = if (rangeStart != null && rangeStart > 0L) "bytes=$rangeStart-" else null
@@ -95,13 +95,14 @@ class HttpUrlConnectionFetchClient(
   }
 
   private fun openWithRange(url: String, rangeHeader: String?, ifRange: String?): HttpResponse {
+    requestUrlValidator(url)?.let { reason ->
+      throw DisallowedDownloadSourceException(reason)
+    }
     var currentUrl = URL(url)
     var redirects = 0
     var fallbackEtag: String? = null
 
     while (true) {
-      val token = authTokenProvider()
-      val authHeader = HfAuth.authorizationHeader(currentUrl, token)
       val conn = connectionFactory(currentUrl)
       try {
         conn.apply {
@@ -112,9 +113,6 @@ class HttpUrlConnectionFetchClient(
           useCaches = false
           setRequestProperty("Accept-Encoding", "identity")
           setRequestProperty("User-Agent", "AegonChat/0.1.0")
-          if (authHeader != null) {
-            setRequestProperty("Authorization", authHeader)
-          }
           if (rangeHeader != null) {
             setRequestProperty("Range", rangeHeader)
             if (!ifRange.isNullOrBlank()) {
@@ -124,18 +122,13 @@ class HttpUrlConnectionFetchClient(
         }
       } catch (e: IllegalArgumentException) {
         conn.disconnect()
-        val msg = e.message?.let { HfAuth.redact(it, token) } ?: "Invalid HTTP request header."
-        throw IOException(msg)
+        throw IOException(e.message ?: "Invalid HTTP request header.")
       }
 
       val status = try {
         conn.responseCode
       } catch (e: IOException) {
         conn.disconnect()
-        val msg = e.message
-        if (msg != null && HfAuth.redact(msg, token) != msg) {
-          throw IOException(HfAuth.redact(msg, token))
-        }
         throw e
       }
 
@@ -153,7 +146,12 @@ class HttpUrlConnectionFetchClient(
         val prevScheme = currentUrl.protocol.lowercase(Locale.US)
         val nextScheme = nextUrl.protocol.lowercase(Locale.US)
         if (prevScheme == "https" && nextScheme != "https") {
-          throw IOException("Refused insecure redirect from HTTPS to ${nextScheme.uppercase(Locale.US)}.")
+          throw DisallowedDownloadSourceException(
+            "Refused insecure redirect from HTTPS to ${nextScheme.uppercase(Locale.US)}.",
+          )
+        }
+        redirectUrlValidator(nextUrl)?.let { reason ->
+          throw DisallowedDownloadSourceException(reason)
         }
         currentUrl = nextUrl
         redirects += 1
@@ -667,19 +665,9 @@ class ModelDownloader(
 
           else -> {
             val hasPart = partFile.exists() && partFile.length() > 0L
-            val respondedFromHf = response.finalUrl?.let { HfAuth.isHuggingFaceHost(it) }
-              ?: HfAuth.isHuggingFaceHost(spec.url)
-            val message = if (
-              (status == HttpURLConnection.HTTP_UNAUTHORIZED || status == HttpURLConnection.HTTP_FORBIDDEN) &&
-              respondedFromHf
-            ) {
-              HfAuth.AUTH_ERROR_MESSAGE
-            } else {
-              "Server returned HTTP $status."
-            }
             return DownloadResult.Failed(
               kind = DownloadFailureKind.HTTP_ERROR,
-              message = message,
+              message = "Server returned HTTP $status.",
               canResume = hasPart,
             )
           }
@@ -1047,6 +1035,13 @@ class ModelDownloader(
       val currentLen = partFile.takeIf { it.exists() }?.length() ?: fallbackOffset
       return DownloadResult.Paused(currentLen, knownTotalBytes)
     }
+    if (error is DisallowedDownloadSourceException) {
+      return DownloadResult.Failed(
+        kind = DownloadFailureKind.INVALID_URL,
+        message = error.message ?: DownloadSource.DISALLOWED_SOURCE_MESSAGE,
+        canResume = false,
+      )
+    }
     val hasPart = partFile.exists() && partFile.length() > 0L
     val resumeHint = if (hasPart) " Retry to resume." else " Retry to try again."
     val message = when (error) {
@@ -1055,7 +1050,7 @@ class ModelDownloader(
       is ConnectException -> "Couldn't connect to the server.$resumeHint"
       is MalformedURLException -> "Invalid model URL."
       else -> {
-        val rawMsg = HfAuth.redact(error.message.orEmpty())
+        val rawMsg = error.message.orEmpty()
         if (rawMsg.contains("CLEARTEXT", ignoreCase = true) || rawMsg.contains("insecure redirect", ignoreCase = true)) {
           "Plain HTTP is blocked. Use an https:// URL."
         } else {

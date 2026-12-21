@@ -136,7 +136,7 @@ class DownloadPackPipelineTest {
     val modelsDir = tempFolder.newFolder("custom_aegon_ok")
     val aegonBytes = ByteArray(64_000) { (it * 11).toByte() }
     val spec = DownloadSpec(
-      url = "https://example.org/models/custom-q4.aegon",
+      url = "https://huggingface.co/AegonInfer/custom-repo/resolve/main/custom-q4.aegon",
       fileName = "custom-q4.aegon",
       expectedBytes = null,
       expectedSha256 = null,
@@ -191,7 +191,7 @@ class DownloadPackPipelineTest {
     )
 
     val spec = DownloadSpec(
-      url = "https://huggingface.co/unsloth/Qwen3.5-2B-GGUF/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
+      url = "https://huggingface.co/AegonInfer/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-Q4_K_M.gguf",
       fileName = "Qwen3.5-2B-Q4_K_M.gguf",
       expectedBytes = 10_000L,
       drafter = fakeDrafterSpec(),
@@ -204,6 +204,22 @@ class DownloadPackPipelineTest {
     val failed = result as PipelineResult.Failed
     assertEquals(ModelUrlValidator.GGUF_NOT_SUPPORTED_MESSAGE, failed.message)
     assertFalse(failed.canResumeDownload)
+
+    // Non-AegonInfer source is also rejected before drafter or model download runs.
+    val thirdPartySpec = DownloadSpec(
+      url = "https://example.org/models/custom-q4.aegon",
+      fileName = "custom-q4.aegon",
+      expectedBytes = 10_000L,
+      drafter = fakeDrafterSpec(),
+    )
+    val thirdPartyResult = pipeline.runDownload(thirdPartySpec)
+    assertFalse(httpCalled)
+    assertFalse(drafterCalled)
+    assertTrue("Expected Failed, got $thirdPartyResult", thirdPartyResult is PipelineResult.Failed)
+    assertEquals(
+      DownloadSource.DISALLOWED_SOURCE_MESSAGE,
+      (thirdPartyResult as PipelineResult.Failed).message,
+    )
   }
 
   @Test

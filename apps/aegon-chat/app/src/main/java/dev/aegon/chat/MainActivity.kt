@@ -89,7 +89,6 @@ class MainActivity : ComponentActivity() {
         val attachmentError by chatApp.chatController.attachmentError.collectAsStateWithLifecycle()
 
         val bench by chatApp.bench.state.collectAsStateWithLifecycle()
-        val hasHfToken by chatApp.hfTokenStore.hasToken.collectAsStateWithLifecycle()
 
         var tab by rememberSaveable { mutableStateOf(requestedTab ?: AppTab.BENCH) }
         var showBenchRunning by remember { mutableStateOf(false) }
@@ -252,7 +251,6 @@ class MainActivity : ComponentActivity() {
               settings = settings,
               models = modelState,
               deviceName = chatApp.device.name,
-              hasHfToken = hasHfToken,
               actions = SettingsActions(
                 onThemeChange = { chatApp.updateTheme(it) },
                 onProfileChange = modelsActions.onProfileChange,
@@ -268,8 +266,6 @@ class MainActivity : ComponentActivity() {
                 onTemperatureChange = { chatApp.updateTemperature(it) },
                 onChatTemplateChange = { chatApp.updateChatTemplate(it) },
                 onSystemPromptChange = { chatApp.updateSystemPrompt(it) },
-                onHfTokenSave = { chatApp.updateHfToken(it) },
-                onHfTokenClear = { chatApp.clearHfToken() },
               ),
             )
 
