@@ -56,6 +56,8 @@ class ChatControllerTest {
     var cancelCount = 0
 
     var loadError: Throwable? = null
+    var onLoad: (suspend () -> Unit)? = null
+    var onReset: (suspend () -> Unit)? = null
     var generator: suspend (prompt: String, emit: suspend (GenerationEvent) -> Unit) -> Unit = { _, emit ->
       emit(GenerationEvent.Token("Hello "))
       emit(GenerationEvent.Token("world"))
@@ -83,6 +85,7 @@ class ChatControllerTest {
       numThreads: Int,
     ): Backend {
       loadCalls += LoadCall(path, backend, contextLen, speculative)
+      onLoad?.invoke()
       loadError?.let { throw it }
       _state.value = EngineState(
         loadedModelPath = path,
@@ -121,6 +124,7 @@ class ChatControllerTest {
 
     override suspend fun reset() {
       resetCount++
+      onReset?.invoke()
     }
 
     override suspend fun tokenize(text: String, addBos: Boolean): IntArray = IntArray(text.length / 3 + 1)
@@ -565,5 +569,146 @@ class ChatControllerTest {
     assertTrue(controller.pendingAttachments.value.isEmpty())
     assertTrue(controller.messages.value.isEmpty())
     assertTrue(deleted.containsAll(listOf("1", "3", "4")))
+  }
+
+  @Test
+  fun busyGateRejectsConcurrentTurnsDuringResetAndImageDecode() = runTest {
+    val engine = FakeChatEngine(visionCapable = true)
+    val resetEntered = CompletableDeferred<Unit>()
+    val resetRelease = CompletableDeferred<Unit>()
+    val imageEntered = CompletableDeferred<Unit>()
+    val imageRelease = CompletableDeferred<Unit>()
+
+    val controller = ChatController(
+      engine = engine,
+      scope = this,
+      imagePixelLoader = ImagePixelLoader { _, maxTokens ->
+        imageEntered.complete(Unit)
+        imageRelease.await()
+        ImagePixels(rgb = ByteArray(12), width = 2, height = 2, maxTokens = maxTokens)
+      },
+    )
+    val model = sampleModel(hasVision = true)
+    val settings = AppSettings(systemPrompt = "v1")
+
+    // First turn loads model and populates session content.
+    controller.sendMessage("Turn 1", model, settings)!!.join()
+    assertFalse(controller.isBusy)
+
+    // Turn 2 changes system prompt -> triggers engine.reset() and imagePixelLoader.load().
+    engine.onReset = {
+      resetEntered.complete(Unit)
+      resetRelease.await()
+    }
+    val img = ChatImageAttachment("img-1", "/cache/1.jpg", 2, 2)
+    val job2 = controller.sendMessage(
+      "Turn 2",
+      model,
+      settings.copy(systemPrompt = "v2"),
+      images = listOf(img),
+    )
+    assertNotNull(job2)
+    // Immediately after sendMessage returns, isBusy must already be true.
+    assertTrue(controller.isBusy)
+    assertNull(controller.sendMessage("Concurrent before start", model, settings))
+
+    resetEntered.await()
+    assertTrue(controller.isBusy)
+    assertNull(controller.sendMessage("Concurrent during reset", model, settings))
+    assertNull(controller.regenerateLast(model, settings))
+    resetRelease.complete(Unit)
+
+    imageEntered.await()
+    assertTrue(controller.isBusy)
+    assertNull(controller.sendMessage("Concurrent during image decode", model, settings))
+    assertNull(controller.regenerateLast(model, settings))
+    imageRelease.complete(Unit)
+
+    job2!!.join()
+    assertFalse(controller.isBusy)
+    assertEquals(2, engine.generatedPrompts.size)
+  }
+
+  @Test
+  fun stopGenerationDuringModelLoadSkipsGenerate() = runTest {
+    val engine = FakeChatEngine()
+    val loadEntered = CompletableDeferred<Unit>()
+    val loadRelease = CompletableDeferred<Unit>()
+    engine.onLoad = {
+      loadEntered.complete(Unit)
+      loadRelease.await()
+    }
+
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+    val settings = AppSettings()
+
+    val job = controller.sendMessage("Hello during load", model, settings)!!
+    loadEntered.await()
+    controller.stopGeneration()
+    loadRelease.complete(Unit)
+    job.join()
+
+    assertEquals(1, engine.loadCalls.size)
+    assertTrue("generate() must not run when Stop was pressed during load", engine.generatedPrompts.isEmpty())
+    assertFalse(controller.messages.value.last().isStreaming)
+    assertTrue(controller.engineStatus.value is ChatEngineStatus.Ready)
+    assertFalse(controller.isBusy)
+  }
+
+  @Test
+  fun newChatDuringModelLoadSkipsGenerateAndClearsConversation() = runTest {
+    val engine = FakeChatEngine()
+    val loadEntered = CompletableDeferred<Unit>()
+    val loadRelease = CompletableDeferred<Unit>()
+    engine.onLoad = {
+      loadEntered.complete(Unit)
+      loadRelease.await()
+    }
+
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel()
+    val settings = AppSettings()
+
+    val sendJob = controller.sendMessage("Cancel me", model, settings)!!
+    loadEntered.await()
+    val newChatJob = controller.newChat()
+    loadRelease.complete(Unit)
+    sendJob.join()
+    newChatJob.join()
+
+    assertTrue("generate() must not run when New chat was pressed during load", engine.generatedPrompts.isEmpty())
+    assertTrue(controller.messages.value.isEmpty())
+    assertFalse(controller.isBusy)
+  }
+
+  @Test
+  fun stopGenerationDuringImageDecodeSkipsGenerate() = runTest {
+    val engine = FakeChatEngine(visionCapable = true)
+    val imageEntered = CompletableDeferred<Unit>()
+    val imageRelease = CompletableDeferred<Unit>()
+
+    val controller = ChatController(
+      engine = engine,
+      scope = this,
+      imagePixelLoader = ImagePixelLoader { _, maxTokens ->
+        imageEntered.complete(Unit)
+        imageRelease.await()
+        ImagePixels(rgb = ByteArray(12), width = 2, height = 2, maxTokens = maxTokens)
+      },
+    )
+    val model = sampleModel(hasVision = true)
+    val settings = AppSettings()
+    val img = ChatImageAttachment("img-2", "/cache/2.jpg", 2, 2)
+
+    val job = controller.sendMessage("Describe", model, settings, images = listOf(img))!!
+    imageEntered.await()
+    controller.stopGeneration()
+    imageRelease.complete(Unit)
+    job.join()
+
+    assertTrue("generate() must not run when Stop was pressed during image decode", engine.generatedPrompts.isEmpty())
+    assertFalse(controller.messages.value.last().isStreaming)
+    assertFalse(controller.isBusy)
   }
 }

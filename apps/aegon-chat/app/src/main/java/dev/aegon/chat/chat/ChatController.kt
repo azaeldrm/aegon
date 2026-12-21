@@ -11,12 +11,14 @@ import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.settings.SettingsMapper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface ChatEngineStatus {
@@ -132,6 +134,7 @@ class ChatController(
   }
 
   private var generationJob: Job? = null
+  @Volatile private var activeTurnCancelFlag: AtomicBoolean? = null
   private var loadedConfig: LoadedConfig? = null
   private var lastLoadMs: Long? = null
   private var kvSynced: Boolean = false
@@ -141,7 +144,8 @@ class ChatController(
   private var contextEstimated: Boolean = false
 
   val isBusy: Boolean
-    get() = _engineStatus.value is ChatEngineStatus.Loading ||
+    get() = generationJob?.isActive == true ||
+      _engineStatus.value is ChatEngineStatus.Loading ||
       _engineStatus.value is ChatEngineStatus.Generating
 
   fun sendMessage(
@@ -184,9 +188,32 @@ class ChatController(
     )
     _messages.update { it + userMsg + assistantPlaceholder }
 
-    val job = scope.launch {
+    val turnCancelled = AtomicBoolean(false)
+    activeTurnCancelFlag = turnCancelled
+    val job = scope.launch(start = CoroutineStart.LAZY) {
+      fun finishCancelledBeforeGenerate(resolvedBackend: Backend) {
+        kvSynced = false
+        lastKvSnapshot = null
+        updateAssistantMessage(assistantId) { msg ->
+          msg.copy(isStreaming = false)
+        }
+        _engineStatus.value = if (engine.isLoaded) {
+          ChatEngineStatus.Ready(
+            modelName = model.displayName,
+            backend = engine.activeBackend ?: resolvedBackend,
+            loadMs = lastLoadMs,
+          )
+        } else {
+          ChatEngineStatus.Idle
+        }
+      }
+
       try {
         val resolvedBackend = ensureLoaded(model, settings)
+        if (turnCancelled.get()) {
+          finishCancelledBeforeGenerate(resolvedBackend)
+          return@launch
+        }
         val modelCanSeeImages = engine.hasVision
         if (images.isNotEmpty() && !modelCanSeeImages) {
           throw IllegalStateException("${model.shortName} can't read images.")
@@ -244,6 +271,10 @@ class ChatController(
             engine.reset()
             hasSessionContent = false
           }
+          if (turnCancelled.get()) {
+            finishCancelledBeforeGenerate(resolvedBackend)
+            return@launch
+          }
           val promptMessages = trimmed.toPromptMessages(
             systemPrompt = settings.systemPrompt,
             nextUserMessage = userText,
@@ -259,6 +290,11 @@ class ChatController(
           emptyList()
         } else {
           attachmentsToSend.map { imagePixelLoader.load(it, maxImageTokens) }
+        }
+
+        if (turnCancelled.get()) {
+          finishCancelledBeforeGenerate(resolvedBackend)
+          return@launch
         }
 
         _engineStatus.value = ChatEngineStatus.Generating(
@@ -385,12 +421,16 @@ class ChatController(
         }
         _engineStatus.value = ChatEngineStatus.Error(errMsg)
       } finally {
+        if (activeTurnCancelFlag === turnCancelled) {
+          activeTurnCancelFlag = null
+        }
         if (generationJob === coroutineContext[Job]) {
           generationJob = null
         }
       }
     }
     generationJob = job
+    job.start()
     return job
   }
 
@@ -412,10 +452,12 @@ class ChatController(
   }
 
   fun stopGeneration() {
+    activeTurnCancelFlag?.set(true)
     engine.cancel()
   }
 
   fun newChat(): Job = scope.launch {
+    activeTurnCancelFlag?.set(true)
     engine.cancel()
     generationJob?.join()
     kvSynced = false
@@ -488,10 +530,12 @@ class ChatController(
   }
 
   private suspend fun releaseInternal() {
+    activeTurnCancelFlag?.set(true)
     engine.cancel()
     generationJob?.cancel()
     generationJob?.join()
     generationJob = null
+    activeTurnCancelFlag = null
     runCatching { engine.release() }
     loadedConfig = null
     lastLoadMs = null
