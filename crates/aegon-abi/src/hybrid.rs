@@ -651,24 +651,6 @@ where
                 self.stats.prefill_on_decode_tokens += total as u64;
                 return Ok(());
             }
-            self.stats.prefill_on_prefill_tokens += total as u64;
-
-            // Capture post-norm hidden states from the prefill backend before any KEEP_VK=0 drop.
-            let vh = p.verify_hidden(0);
-            self.cached_last_hidden.clear();
-            self.cached_last_hidden.extend_from_slice(vh);
-            if self.prefill_hidden_window > 0 {
-                let (fp, sl) = p.prefill_hidden();
-                self.cached_prefill_hidden_first_pos = fp;
-                self.cached_prefill_hidden.clear();
-                self.cached_prefill_hidden.extend_from_slice(sl);
-            } else {
-                self.cached_prefill_hidden_first_pos = 0;
-                self.cached_prefill_hidden.clear();
-            }
-            self.last_step_from_prefill = true;
-            self.last_prefill_on_prefill = true;
-
             // 3. Handoff updated state + logits from prefill -> decode.
             let (phases, bytes, total_ms, cpu_split) = match run_state_handoff(
                 p,
@@ -695,6 +677,24 @@ where
                     self.decode.pos()
                 ));
             }
+
+            // Capture post-norm hidden states from the prefill backend before any KEEP_VK=0 drop,
+            // only after handoff and position verification have succeeded.
+            let vh = p.verify_hidden(0);
+            self.cached_last_hidden.clear();
+            self.cached_last_hidden.extend_from_slice(vh);
+            if self.prefill_hidden_window > 0 {
+                let (fp, sl) = p.prefill_hidden();
+                self.cached_prefill_hidden_first_pos = fp;
+                self.cached_prefill_hidden.clear();
+                self.cached_prefill_hidden.extend_from_slice(sl);
+            } else {
+                self.cached_prefill_hidden_first_pos = 0;
+                self.cached_prefill_hidden.clear();
+            }
+            self.last_step_from_prefill = true;
+            self.last_prefill_on_prefill = true;
+            self.stats.prefill_on_prefill_tokens += total as u64;
 
             self.stats.handoff_count += 1;
             if phases.used_gpu {
@@ -1038,9 +1038,17 @@ mod tests {
         prefill_calls: usize,
         /// Fail this prefill call (1-based) after half its tokens, like a lost GPU device.
         fail_prefill_call: usize,
+        /// Fail this import_state call (1-based).
+        fail_import_call: usize,
+        /// Corrupt self.pos after this import_state call (1-based) to trigger pos mismatch.
+        corrupt_import_pos_call: usize,
         decode_calls: usize,
         export_calls: usize,
         import_calls: usize,
+        last_hidden: Vec<f32>,
+        prefill_hidden_window: usize,
+        prefill_hidden_first_pos: usize,
+        prefill_hidden_buf: Vec<f32>,
         _model_ref: Option<Arc<DropCounter>>,
     }
 
@@ -1063,9 +1071,15 @@ mod tests {
                 verify_snaps: Vec::new(),
                 prefill_calls: 0,
                 fail_prefill_call: 0,
+                fail_import_call: 0,
+                corrupt_import_pos_call: 0,
                 decode_calls: 0,
                 export_calls: 0,
                 import_calls: 0,
+                last_hidden: vec![0.0; MOCK_HEAD_DIM],
+                prefill_hidden_window: 0,
+                prefill_hidden_first_pos: 0,
+                prefill_hidden_buf: Vec::new(),
                 _model_ref: model_ref,
             }
         }
@@ -1085,6 +1099,9 @@ mod tests {
             // Deterministic state transition sensitive to order, slot, and M-RoPE coordinates.
             self.state_acc = (self.state_acc * 0.75 + (tok as f32) * 0.125 + r_mix)
                 .rem_euclid(1024.0);
+            for d in 0..MOCK_HEAD_DIM {
+                self.last_hidden[d] = self.pos as f32 * 10.0 + d as f32;
+            }
             if compute_logits {
                 self.recompute_logits();
             }
@@ -1126,6 +1143,9 @@ mod tests {
             }
             let rope0 = (self.pos as i64 + self.rope_delta) as u32;
             let (rows, next_rope) = aegon_core::vision::flatten_spans(spans, rope0, true);
+            let start_pos = self.pos;
+            self.prefill_hidden_buf.clear();
+            self.prefill_hidden_first_pos = start_pos;
             for (i, inp) in rows.iter().enumerate() {
                 if self.prefill_calls == self.fail_prefill_call && i == rows.len() / 2 {
                     return Err("mock device lost".into());
@@ -1135,6 +1155,9 @@ mod tests {
                     aegon_core::vision::PrefillRow::Embed(e) => (e[0].abs() as u32) % 64,
                 };
                 self.step_with_rope(tok, inp.rope, i + 1 == rows.len())?;
+                if self.prefill_hidden_window > 0 {
+                    self.prefill_hidden_buf.extend_from_slice(&self.last_hidden);
+                }
             }
             self.rope_delta = next_rope as i64 - self.pos as i64;
             Ok(())
@@ -1174,6 +1197,15 @@ mod tests {
             self.state_acc = kept_acc;
             self.recompute_logits();
             Ok(())
+        }
+        fn verify_hidden(&self, _row: usize) -> &[f32] {
+            &self.last_hidden
+        }
+        fn set_prefill_hidden_window(&mut self, n: usize) {
+            self.prefill_hidden_window = n;
+        }
+        fn prefill_hidden(&self) -> (usize, &[f32]) {
+            (self.prefill_hidden_first_pos, &self.prefill_hidden_buf)
         }
     }
 
@@ -1219,13 +1251,20 @@ mod tests {
 
         fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
             self.import_calls += 1;
+            if self.import_calls == self.fail_import_call {
+                return Err("simulated handoff import failure".into());
+            }
             if st.arch != self.handoff_arch() {
                 return Err(format!("arch mismatch: {}", st.arch));
             }
             if st.pos > self.max_ctx {
                 return Err(format!("import pos {} > max_ctx {}", st.pos, self.max_ctx));
             }
-            self.pos = st.pos;
+            self.pos = if self.import_calls == self.corrupt_import_pos_call {
+                st.pos.saturating_sub(1)
+            } else {
+                st.pos
+            };
             self.rope_delta = st.rope_delta;
             self.history.clear();
             if let LayerState::Kv(kv) = &st.layers[0] {
@@ -1658,5 +1697,54 @@ Threads:\t8
         assert_eq!(hybrid.prefill().unwrap().rope_delta, -20);
         assert_eq!(hybrid.decode().rope_delta, -20);
         assert_eq!(hybrid.logits(), reference.logits());
+    }
+
+    #[test]
+    fn failed_handoff_or_pos_mismatch_does_not_commit_stats_or_hidden_cache() {
+        // Case 1: handoff import fails on Turn 2 after Turn 1 succeeded.
+        let cfg = HybridConfig {
+            keep_prefill: true,
+            prefill_min_tokens: 8,
+            verbose: false,
+            ..Default::default()
+        };
+        let mut decode = MockSession::new(128, None);
+        decode.fail_import_call = 2;
+        let mut hybrid = HybridSession::new(Some(MockSession::new(128, None)), decode, cfg.clone(), None);
+        hybrid.set_prefill_hidden_window(16);
+
+        let turn1: Vec<u32> = (1..=10).collect();
+        hybrid.prefill_tokens(&turn1).unwrap();
+        let saved_vh = hybrid.verify_hidden(0).to_vec();
+        let (saved_fp, saved_ph) = {
+            let (fp, sl) = hybrid.prefill_hidden();
+            (fp, sl.to_vec())
+        };
+        assert_eq!(hybrid.handoff_stats().prefill_on_prefill_tokens, 10);
+
+        // Decode one token so last_step_from_prefill becomes false (verify_hidden reads decode).
+        hybrid.forward_token(42, true).unwrap();
+        let decode_vh = hybrid.verify_hidden(0).to_vec();
+        assert_ne!(decode_vh, saved_vh);
+
+        // Turn 2 long prefill fails at prefill -> decode handoff.
+        let turn2: Vec<u32> = (20..30).collect();
+        let err = hybrid.prefill_tokens(&turn2).unwrap_err();
+        assert!(err.contains("simulated handoff import failure"), "unexpected: {err}");
+        assert_eq!(hybrid.handoff_stats().prefill_on_prefill_tokens, 10);
+        assert_eq!(hybrid.verify_hidden(0), decode_vh.as_slice());
+        assert_eq!(hybrid.prefill_hidden(), (saved_fp, saved_ph.as_slice()));
+
+        // Case 2: position mismatch on Turn 1 handoff must not commit stats or caches.
+        let mut decode2 = MockSession::new(128, None);
+        decode2.corrupt_import_pos_call = 1;
+        let mut hybrid2 = HybridSession::new(Some(MockSession::new(128, None)), decode2, cfg, None);
+        hybrid2.set_prefill_hidden_window(16);
+        let err2 = hybrid2.prefill_tokens(&turn1).unwrap_err();
+        assert!(err2.contains("position mismatch"), "unexpected: {err2}");
+        assert_eq!(hybrid2.handoff_stats().prefill_on_prefill_tokens, 0);
+        assert_eq!(hybrid2.prefill_hidden(), (0, &[][..]));
+        assert!(!hybrid2.last_step_from_prefill);
+        assert!(!hybrid2.last_prefill_on_prefill);
     }
 }
