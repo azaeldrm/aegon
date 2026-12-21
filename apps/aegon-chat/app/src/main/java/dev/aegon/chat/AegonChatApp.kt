@@ -49,12 +49,15 @@ import dev.aegon.chat.settings.SettingsStore
 import dev.aegon.chat.settings.ThemeMode
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -284,9 +287,10 @@ class AegonChatApp : Application() {
     refreshModels(adoptExternal = true)
   }
 
+  @Suppress("DEPRECATION")
   override fun onTrimMemory(level: Int) {
     super.onTrimMemory(level)
-    if (level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND) {
+    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
       val freed = runCatching { AegonNativeLoadState.trimMemoryIfLoaded(level) }.getOrDefault(0L)
       if (freed > 0L) {
         Log.i(TAG, "onTrimMemory(level=$level): freed ${freed / (1024L * 1024L)} MiB T2 expert RAM")
@@ -585,54 +589,23 @@ class AegonChatApp : Application() {
           val input = contentResolver.openInputStream(uri)
             ?: throw IllegalStateException("The selected file could not be opened.")
 
-          input.use { stream ->
-            FileOutputStream(tmp).use { out ->
-              val buffer = ByteArray(1 shl 20)
-              var copied = 0L
-              var lastEmitNs = System.nanoTime()
-              var lastSampleNs = lastEmitNs
-              var bytesSinceSample = 0L
-              var smoothedSpeed = 0.0
-
-              while (true) {
-                val read = stream.read(buffer)
-                if (read < 0) break
-                if (read == 0) continue
-                out.write(buffer, 0, read)
-                copied += read
-                bytesSinceSample += read
-
-                val nowNs = System.nanoTime()
-                val deltaNs = nowNs - lastSampleNs
-                if (deltaNs >= 250_000_000L) {
-                  val instant = bytesSinceSample.toDouble() / (deltaNs / 1e9)
-                  smoothedSpeed = if (smoothedSpeed <= 0.0) instant else 0.35 * instant + 0.65 * smoothedSpeed
-                  lastSampleNs = nowNs
-                  bytesSinceSample = 0L
-                }
-                if (nowNs - lastEmitNs >= 200_000_000L) {
-                  _modelManagerState.update { state ->
-                    state.copy(
-                      importProgress = ImportTransferProgress(
-                        fileName = sanitizedName,
-                        bytesCopied = copied,
-                        totalBytes = expectedSize,
-                        bytesPerSec = smoothedSpeed.toLong(),
-                      ),
-                    )
-                  }
-                  lastEmitNs = nowNs
-                }
+          copyImportStreamToTarget(
+            input = input,
+            tmp = tmp,
+            target = target,
+            onProgress = { copied, bytesPerSec ->
+              _modelManagerState.update { state ->
+                state.copy(
+                  importProgress = ImportTransferProgress(
+                    fileName = sanitizedName,
+                    bytesCopied = copied,
+                    totalBytes = expectedSize,
+                    bytesPerSec = bytesPerSec,
+                  ),
+                )
               }
-              out.flush()
-              runCatching { out.fd.sync() }
-            }
-          }
-
-          if (!tmp.renameTo(target)) {
-            tmp.delete()
-            throw IllegalStateException("The model could not be saved on this device.")
-          }
+            },
+          )
           // Never leave an old drafter attached to a freshly imported model of the same name.
           DrafterStorage.deleteDrafterForModel(target)
           tempFile = null
@@ -954,5 +927,73 @@ class AegonChatApp : Application() {
     private const val TAG = "AegonChatApp"
     private const val IDLE_RELEASE_TIMEOUT_MS = 5L * 60L * 1000L
     private const val PAUSE_TIMEOUT_MS = 15_000L
+
+    internal suspend fun copyImportStreamToTarget(
+      input: InputStream,
+      tmp: File,
+      target: File,
+      bufferSize: Int = 1 shl 20,
+      onProgress: (bytesCopied: Long, bytesPerSec: Long) -> Unit = { _, _ -> },
+    ) {
+      val cancelHook = kotlin.coroutines.coroutineContext[Job]?.invokeOnCompletion { cause ->
+        if (cause is CancellationException) {
+          runCatching { input.close() }
+        }
+      }
+      try {
+        input.use { stream ->
+          FileOutputStream(tmp).use { out ->
+            val buffer = ByteArray(bufferSize.coerceAtLeast(4096))
+            var copied = 0L
+            var lastEmitNs = System.nanoTime()
+            var lastSampleNs = lastEmitNs
+            var bytesSinceSample = 0L
+            var smoothedSpeed = 0.0
+
+            while (true) {
+              kotlin.coroutines.coroutineContext.ensureActive()
+              val read = try {
+                stream.read(buffer)
+              } catch (ioe: IOException) {
+                kotlin.coroutines.coroutineContext.ensureActive()
+                throw ioe
+              }
+              if (read < 0) break
+              if (read == 0) continue
+              kotlin.coroutines.coroutineContext.ensureActive()
+              out.write(buffer, 0, read)
+              copied += read
+              bytesSinceSample += read
+
+              val nowNs = System.nanoTime()
+              val deltaNs = nowNs - lastSampleNs
+              if (deltaNs >= 250_000_000L) {
+                val instant = bytesSinceSample.toDouble() / (deltaNs / 1e9)
+                smoothedSpeed = if (smoothedSpeed <= 0.0) instant else 0.35 * instant + 0.65 * smoothedSpeed
+                lastSampleNs = nowNs
+                bytesSinceSample = 0L
+              }
+              if (nowNs - lastEmitNs >= 200_000_000L) {
+                onProgress(copied, smoothedSpeed.toLong())
+                lastEmitNs = nowNs
+              }
+            }
+            out.flush()
+            runCatching { out.fd.sync() }
+          }
+        }
+
+        kotlin.coroutines.coroutineContext.ensureActive()
+        if (!tmp.renameTo(target)) {
+          tmp.delete()
+          throw IllegalStateException("The model could not be saved on this device.")
+        }
+      } catch (ce: CancellationException) {
+        tmp.delete()
+        throw ce
+      } finally {
+        cancelHook?.dispose()
+      }
+    }
   }
 }
