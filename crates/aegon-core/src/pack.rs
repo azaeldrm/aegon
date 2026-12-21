@@ -13,11 +13,14 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use crate::config::{Gemma4Config, LayerType, ModelArch};
-use crate::format::{AegonWriter, ArchId, DType};
+use crate::format::{AegonWriter, ArchId, DType, EXPS_MAP_MAX_LOCAL_IDX, ExpertDType, encode_expert_map_entry};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::gptq::{
-    CalibLayer, CalibMeta, CalibReport, CalibSplit, GPTQ_DAMP_GATE_UP, LayerCalibMetrics,
-    compute_hessian, compute_hinv_chol, pack_expert_gptq,
+    CalibLayer, CalibMeta, CalibReport, CalibSplit, DEFAULT_MOE_MIXED_ALPHA,
+    DEFAULT_MOE_MIXED_PIN_SUPER, ExpertSensitivity, GPTQ_DAMP_GATE_UP, GPTQ_DAMP_Q3_GATE_UP,
+    LayerCalibMetrics, MixedAllocConfig, MixedAllocPlan, allocate_mixed_experts, compute_hessian,
+    compute_hinv_chol, compute_layer_expert_sensitivities, pack_expert_gptq, pack_expert_gptq_fmt,
+    rtn_quantize_matrix_fmt,
 };
 use crate::json::{JsonValue, parse_json};
 use crate::quant::{
@@ -214,7 +217,7 @@ impl PackProfile {
 }
 
 /// Options controlling `pack_file`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PackOptions {
     pub profile: PackProfile,
     /// Force MSE-optimal clipping on Q4_G32 tensors (also enabled automatically for non-`Q4` profiles).
@@ -234,6 +237,18 @@ pub struct PackOptions {
     /// Override whether calibration uses an 80/20 train/holdout split (by doc).
     /// `None` defaults to `true` when `calib_report.is_some()` and `false` otherwise (fit on 100%).
     pub calib_holdout: Option<bool>,
+    /// Stage 3 per-expert mixed-precision (`{Q2_G64, Q3_G32}`) byte budget multiplier relative to
+    /// uniform `Q2_G32` expert bytes (e.g. `Some(1.00)`). Requires `calib_dir.is_some()`.
+    pub moe_mixed_budget: Option<f64>,
+    /// Empirical-Bayes shrinkage factor `α ∈ [0.0, 1.0]` toward each layer's mean sensitivity
+    /// (default `0.50`). Used only when `moe_mixed_budget.is_some()`.
+    pub moe_mixed_alpha: f64,
+    /// If `true`, normalize per-expert sensitivity by each layer's total output signal energy
+    /// (`false` = raw objective, default). Used only when `moe_mixed_budget.is_some()`.
+    pub moe_mixed_layer_norm: bool,
+    /// Number of top SuMoE super experts (`S_max`) pinned to `Q3_G32` regardless of slope
+    /// (default `20`). Used only when `moe_mixed_budget.is_some()`.
+    pub moe_mixed_pin_super: usize,
 }
 
 impl Default for PackOptions {
@@ -253,6 +268,10 @@ impl PackOptions {
             calib_dir: None,
             calib_report: None,
             calib_holdout: None,
+            moe_mixed_budget: None,
+            moe_mixed_alpha: DEFAULT_MOE_MIXED_ALPHA,
+            moe_mixed_layer_norm: false,
+            moe_mixed_pin_super: DEFAULT_MOE_MIXED_PIN_SUPER,
         }
     }
 
@@ -588,6 +607,24 @@ pub fn pack_file_with_vision(
         return Err(PackError::InvalidArg(
             "--calib-report and --calib-holdout/--calib-all-tokens require --calib".into(),
         ));
+    }
+    if let Some(budget) = opts.moe_mixed_budget {
+        if opts.calib_dir.is_none() {
+            return Err(PackError::InvalidArg(
+                "--moe-mixed requires --calib".into(),
+            ));
+        }
+        if !budget.is_finite() || budget <= 0.0 {
+            return Err(PackError::InvalidArg(format!(
+                "invalid --moe-mixed budget {budget} (must be finite and > 0)"
+            )));
+        }
+        if !opts.moe_mixed_alpha.is_finite() || !(0.0..=1.0).contains(&opts.moe_mixed_alpha) {
+            return Err(PackError::InvalidArg(format!(
+                "invalid --moe-mixed-alpha {} (must be in [0.0, 1.0])",
+                opts.moe_mixed_alpha
+            )));
+        }
     }
     let meta = std::fs::metadata(input)
         .map_err(|e| PackError::Io(format!("stat {}: {e}", input.display())))?;
@@ -2587,6 +2624,84 @@ fn pack_from_gguf(
             let exp_stride = g_bytes + u_bytes + d_bytes;
             let exp_had = profile.trunk_group_had_log2(eff_had, &[hs, moe_inter]);
             let exp_use_mse = profile == PackProfile::Q2M || use_moe_g64;
+            let gptq_threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8)
+                .max(1);
+
+            // Stage 3 Pass 1: per-expert sensitivity + SuMoE S_max + shrunk knapsack allocation.
+            let mixed_plan: Option<MixedAllocPlan> = if let Some(budget) = opts.moe_mixed_budget {
+                if (hs % 64 != 0) || (moe_inter % 64 != 0) {
+                    return Err(PackError::Format(format!(
+                        "--moe-mixed requires hidden_size ({hs}) and moe_intermediate_size ({moe_inter}) divisible by 64"
+                    )));
+                }
+                if cfg.num_experts > EXPS_MAP_MAX_LOCAL_IDX + 1 {
+                    return Err(PackError::Format(format!(
+                        "--moe-mixed supports at most {} experts per layer (got {})",
+                        EXPS_MAP_MAX_LOCAL_IDX + 1,
+                        cfg.num_experts
+                    )));
+                }
+                let (calib_dir, calib_meta, calib_split) = calib_ctx
+                    .as_ref()
+                    .ok_or_else(|| PackError::InvalidArg("--moe-mixed requires --calib".into()))?;
+                let t_sens = Instant::now();
+                let mut all_sens: Vec<ExpertSensitivity> =
+                    Vec::with_capacity(cfg.num_hidden_layers * cfg.num_experts);
+                for l in 0..cfg.num_hidden_layers {
+                    tracker.emit(
+                        format!(
+                            "Analyzing layer {}/{} expert sensitivity",
+                            l + 1,
+                            cfg.num_hidden_layers
+                        ),
+                        0.005
+                            + 0.014 * (l as f32 / cfg.num_hidden_layers.max(1) as f32),
+                    )?;
+                    let calib_layer =
+                        CalibLayer::load(calib_dir, calib_meta, l, exp_had, gptq_threads)
+                            .map_err(PackError::Format)?;
+                    let layer_sens = compute_layer_expert_sensitivities(
+                        &w,
+                        &calib_layer,
+                        l,
+                        hs,
+                        moe_inter,
+                        cfg.num_experts,
+                        exp_had,
+                        calib_split.fit_tokens,
+                        gptq_threads,
+                    )
+                    .map_err(PackError::Format)?;
+                    all_sens.extend(layer_sens);
+                }
+                let mixed_cfg = MixedAllocConfig {
+                    budget,
+                    alpha: opts.moe_mixed_alpha,
+                    layer_normalized: opts.moe_mixed_layer_norm,
+                    pin_super: opts.moe_mixed_pin_super,
+                };
+                let plan = allocate_mixed_experts(
+                    &all_sens,
+                    cfg.num_hidden_layers,
+                    cfg.num_experts,
+                    hs,
+                    moe_inter,
+                    mixed_cfg,
+                )
+                .map_err(PackError::InvalidArg)?;
+                if verbose {
+                    eprintln!(
+                        "Sensitivity scan completed in {:.1}s",
+                        t_sens.elapsed().as_secs_f64()
+                    );
+                    plan.print_stderr();
+                }
+                Some(plan)
+            } else {
+                None
+            };
 
             let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
             if !cfg.tie_word_embeddings {
@@ -2626,7 +2741,11 @@ fn pack_from_gguf(
                     est_total += est_gguf_q4(&w, &format!("{p}.ple_key.weight"));
                     est_total += est_gguf_q4(&w, &format!("{p}.ple_value.weight"));
                 }
-                est_total += (cfg.num_experts as u64) * (exp_stride as u64);
+                if let Some(ref plan) = mixed_plan {
+                    est_total += plan.layers[l].expert_bytes;
+                } else {
+                    est_total += (cfg.num_experts as u64) * (exp_stride as u64);
+                }
             }
             tracker.set_total(est_total);
             tracker.emit("Preparing Qwen4 MoE archive", 0.02)?;
@@ -2733,12 +2852,13 @@ fn pack_from_gguf(
                 }
                 Ok(mat)
             };
-            let gptq_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(8)
-                .max(1);
+            let max_exp_stride = if mixed_plan.is_some() {
+                ExpertDType::Q3G32.record_bytes(hs, moe_inter)
+            } else {
+                exp_stride
+            };
             let mut chunk_buf = if calib_ctx.is_some() {
-                vec![0u8; gptq_threads.min(cfg.num_experts.max(1)) * exp_stride]
+                vec![0u8; gptq_threads.min(cfg.num_experts.max(1)) * max_exp_stride]
             } else {
                 vec![0u8; 8 * exp_stride]
             };
@@ -2854,143 +2974,239 @@ fn pack_from_gguf(
                     pack_gguf_f32(&w, &format!("{p}.ple_conv1d.weight"), &mut writer, &mut stats)?;
                 }
 
-                // Stream-pack all MoE experts contiguously (gate+up+down) into Q2_G64 (2.25 bpw) or Q2_G32 (2.5 bpw).
-                let (exps_name, exps_dtype) = if use_moe_g64 {
-                    (format!("{p}.exps_q2g64"), DType::Q2G64)
-                } else {
-                    (format!("{p}.exps_q2g32"), DType::Q2G32)
-                };
-                let tidx = writer
-                    .begin_streaming_tensor_with_flags(
-                        &exps_name,
-                        exps_dtype,
-                        &[cfg.num_experts as u64, exp_stride as u64],
-                        exp_had,
-                    )
-                    .map_err(PackError::Io)?;
+                // Stream-pack all MoE experts contiguously (gate+up+down).
                 let g_name = format!("{p}.ffn_gate_exps.weight");
                 let u_name = format!("{p}.ffn_up_exps.weight");
                 let d_name = format!("{p}.ffn_down_exps.weight");
-                if let Some((calib_dir, ref calib_meta, ref calib_split)) = calib_ctx {
+                if let Some(ref plan) = mixed_plan {
+                    let (calib_dir, calib_meta, calib_split) = calib_ctx.as_ref().unwrap();
                     let t_exp = Instant::now();
-                    let calib_layer = CalibLayer::load(calib_dir, calib_meta, l, exp_had, gptq_threads)
-                        .map_err(PackError::Format)?;
-                    let h_layer = compute_hessian(
-                        &calib_layer.x_rot[..calib_split.fit_tokens * hs],
-                        calib_split.fit_tokens,
-                        hs,
-                        None,
-                        gptq_threads,
-                    );
-                    let u_gu = compute_hinv_chol(&h_layer, hs, GPTQ_DAMP_GATE_UP);
-                    let fit_routes =
-                        calib_layer.expert_routes(0, calib_split.fit_tokens, cfg.num_experts);
-                    let eval_routes = if do_calib_eval {
-                        Some(calib_layer.expert_routes(
-                            calib_split.eval_start,
-                            calib_split.total_tokens,
+                    let calib_layer =
+                        CalibLayer::load(calib_dir, calib_meta, l, exp_had, gptq_threads)
+                            .map_err(PackError::Format)?;
+                    let layer_dtypes = &plan.dtypes[l];
+                    let mut q2g64_eids = Vec::new();
+                    let mut q3g32_eids = Vec::new();
+                    for (eid, &dt) in layer_dtypes.iter().enumerate() {
+                        match dt {
+                            ExpertDType::Q2G64 => q2g64_eids.push(eid),
+                            ExpertDType::Q3G32 => q3g32_eids.push(eid),
+                            other => {
+                                return Err(PackError::Format(format!(
+                                    "unexpected format {other:?} in mixed plan"
+                                )));
+                            }
+                        }
+                    }
+
+                    let use_gptq = calib_split.fit_tokens > 0;
+                    let (u_gu_q2, u_gu_q3, fit_routes, eval_routes) = if use_gptq {
+                        let h_layer = compute_hessian(
+                            &calib_layer.x_rot[..calib_split.fit_tokens * hs],
+                            calib_split.fit_tokens,
+                            hs,
+                            None,
+                            gptq_threads,
+                        );
+                        let u_q2 = if !q2g64_eids.is_empty() {
+                            Some(compute_hinv_chol(&h_layer, hs, GPTQ_DAMP_GATE_UP))
+                        } else {
+                            None
+                        };
+                        let u_q3 = if !q3g32_eids.is_empty() {
+                            Some(compute_hinv_chol(&h_layer, hs, GPTQ_DAMP_Q3_GATE_UP))
+                        } else {
+                            None
+                        };
+                        let fr = calib_layer.expert_routes(
+                            0,
+                            calib_split.fit_tokens,
                             cfg.num_experts,
-                        ))
+                        );
+                        let er = if do_calib_eval {
+                            Some(calib_layer.expert_routes(
+                                calib_split.eval_start,
+                                calib_split.total_tokens,
+                                cfg.num_experts,
+                            ))
+                        } else {
+                            None
+                        };
+                        (u_q2, u_q3, Some(fr), er)
                     } else {
-                        None
+                        (None, None, None, None)
                     };
+
                     let mut layer_metrics = LayerCalibMetrics {
                         layer: l,
                         ..Default::default()
                     };
-                    let chunk_n = gptq_threads.min(cfg.num_experts).max(1);
-                    let mut e0 = 0usize;
-                    while e0 < cfg.num_experts {
-                        let take = chunk_n.min(cfg.num_experts - e0);
-                        let slice = &mut chunk_buf[..take * exp_stride];
-                        let w_ref = &w;
-                        let g_ref = g_name.as_str();
-                        let u_ref = u_name.as_str();
-                        let d_ref = d_name.as_str();
-                        let u_gu_ref = &u_gu;
-                        let calib_ref = &calib_layer;
-                        let fit_routes_ref = &fit_routes;
-                        let eval_routes_ref = eval_routes.as_deref();
-                        let fit_tokens = calib_split.fit_tokens;
-                        let first_err: Mutex<Option<String>> = Mutex::new(None);
-                        let mut slot_metrics = vec![LayerCalibMetrics::default(); take];
-                        std::thread::scope(|s| {
-                            let mut rem = slice;
-                            for (k, slot_m) in slot_metrics.iter_mut().enumerate() {
-                                let (esl, next) = rem.split_at_mut(exp_stride);
-                                rem = next;
-                                let eid = e0 + k;
-                                let err_ref = &first_err;
-                                let deq_fn = &dequant_gguf_matrix_rot;
-                                s.spawn(move || {
-                                    let (g_sl, rest) = esl.split_at_mut(g_bytes);
-                                    let (u_sl, d_sl) = rest.split_at_mut(u_bytes);
-                                    let res = (|| -> Result<LayerCalibMetrics, String> {
-                                        let mut wg = deq_fn(w_ref.expert_matrix(g_ref, eid)?, exp_had)?;
-                                        let mut wu = deq_fn(w_ref.expert_matrix(u_ref, eid)?, exp_had)?;
-                                        let mut wd = deq_fn(w_ref.expert_matrix(d_ref, eid)?, exp_had)?;
-                                        let ev = eval_routes_ref.map(|er| er[eid].as_slice());
-                                        Ok(pack_expert_gptq(
-                                            eid,
-                                            hs,
-                                            moe_inter,
-                                            exp_had,
-                                            use_moe_g64,
-                                            g_sc_off,
-                                            d_sc_off,
-                                            &mut wg,
-                                            &mut wu,
-                                            &mut wd,
-                                            u_gu_ref,
-                                            calib_ref,
-                                            fit_tokens,
-                                            &fit_routes_ref[eid],
-                                            ev,
-                                            g_sl,
-                                            u_sl,
-                                            d_sl,
-                                        ))
-                                    })();
-                                    match res {
-                                        Ok(m) => *slot_m = m,
-                                        Err(e) => {
-                                            let mut guard = err_ref.lock().unwrap();
-                                            if guard.is_none() {
-                                                *guard = Some(e);
+                    let mut packed_in_layer = 0usize;
+                    let mut layer_exp_bytes = 0u64;
+
+                    for (fmt, eids_list, u_gu_opt) in [
+                        (ExpertDType::Q2G64, &q2g64_eids, u_gu_q2.as_deref()),
+                        (ExpertDType::Q3G32, &q3g32_eids, u_gu_q3.as_deref()),
+                    ] {
+                        if eids_list.is_empty() {
+                            continue;
+                        }
+                        let stride = fmt.record_bytes(hs, moe_inter);
+                        let fg_bytes = fmt.gate_bytes(hs, moe_inter);
+                        let fu_bytes = fg_bytes;
+                        let tidx = writer
+                            .begin_streaming_tensor_with_flags(
+                                &fmt.tensor_name(l),
+                                fmt.dtype(),
+                                &[eids_list.len() as u64, stride as u64],
+                                exp_had,
+                            )
+                            .map_err(PackError::Io)?;
+                        let chunk_n = gptq_threads.min(eids_list.len()).max(1);
+                        let mut pos_i = 0usize;
+                        while pos_i < eids_list.len() {
+                            let take = chunk_n.min(eids_list.len() - pos_i);
+                            let slice = &mut chunk_buf[..take * stride];
+                            let w_ref = &w;
+                            let g_ref = g_name.as_str();
+                            let u_ref = u_name.as_str();
+                            let d_ref = d_name.as_str();
+                            let calib_ref = &calib_layer;
+                            let fr_ref = fit_routes.as_deref();
+                            let er_ref = eval_routes.as_deref();
+                            let fit_tokens = calib_split.fit_tokens;
+                            let first_err: Mutex<Option<String>> = Mutex::new(None);
+                            let mut slot_metrics = vec![LayerCalibMetrics::default(); take];
+                            let sub_eids = &eids_list[pos_i..pos_i + take];
+                            std::thread::scope(|s| {
+                                let mut rem = slice;
+                                for (k, slot_m) in slot_metrics.iter_mut().enumerate() {
+                                    let (esl, next) = rem.split_at_mut(stride);
+                                    rem = next;
+                                    let eid = sub_eids[k];
+                                    let err_ref = &first_err;
+                                    let deq_fn = &dequant_gguf_matrix_rot;
+                                    s.spawn(move || {
+                                        let (g_sl, rest) = esl.split_at_mut(fg_bytes);
+                                        let (u_sl, d_sl) = rest.split_at_mut(fu_bytes);
+                                        let res = (|| -> Result<LayerCalibMetrics, String> {
+                                            let mut wg =
+                                                deq_fn(w_ref.expert_matrix(g_ref, eid)?, exp_had)?;
+                                            let mut wu =
+                                                deq_fn(w_ref.expert_matrix(u_ref, eid)?, exp_had)?;
+                                            let mut wd =
+                                                deq_fn(w_ref.expert_matrix(d_ref, eid)?, exp_had)?;
+                                            if let (Some(u_gu), Some(fr)) = (u_gu_opt, fr_ref) {
+                                                let ev = er_ref.map(|er| er[eid].as_slice());
+                                                Ok(pack_expert_gptq_fmt(
+                                                    eid,
+                                                    hs,
+                                                    moe_inter,
+                                                    exp_had,
+                                                    fmt,
+                                                    &mut wg,
+                                                    &mut wu,
+                                                    &mut wd,
+                                                    u_gu,
+                                                    calib_ref,
+                                                    fit_tokens,
+                                                    &fr[eid],
+                                                    ev,
+                                                    g_sl,
+                                                    u_sl,
+                                                    d_sl,
+                                                ))
+                                            } else {
+                                                rtn_quantize_matrix_fmt(&wg, moe_inter, hs, fmt, g_sl);
+                                                rtn_quantize_matrix_fmt(&wu, moe_inter, hs, fmt, u_sl);
+                                                rtn_quantize_matrix_fmt(&wd, hs, moe_inter, fmt, d_sl);
+                                                Ok(LayerCalibMetrics::default())
+                                            }
+                                        })();
+                                        match res {
+                                            Ok(m) => *slot_m = m,
+                                            Err(e) => {
+                                                let mut guard = err_ref.lock().unwrap();
+                                                if guard.is_none() {
+                                                    *guard = Some(e);
+                                                }
                                             }
                                         }
-                                    }
-                                });
+                                    });
+                                }
+                            });
+                            if let Some(e) = first_err.into_inner().unwrap() {
+                                return Err(PackError::Format(e));
                             }
-                        });
-                        if let Some(e) = first_err.into_inner().unwrap() {
-                            return Err(PackError::Format(e));
+                            for m in &slot_metrics {
+                                layer_metrics.accumulate(m);
+                            }
+                            let chunk_bytes = take * stride;
+                            writer
+                                .write_tensor_chunk(tidx, &chunk_buf[..chunk_bytes])
+                                .map_err(PackError::Io)?;
+                            pos_i += take;
+                            packed_in_layer += take;
+                            tracker.advance(
+                                chunk_bytes as u64,
+                                format!(
+                                    "Packing layer {}/{} mixed experts ({}/{})",
+                                    l + 1,
+                                    cfg.num_hidden_layers,
+                                    packed_in_layer,
+                                    cfg.num_experts
+                                ),
+                            )?;
                         }
-                        for m in &slot_metrics {
-                            layer_metrics.accumulate(m);
+                        let fmt_bytes = (eids_list.len() as u64) * (stride as u64);
+                        layer_exp_bytes += fmt_bytes;
+                        match fmt {
+                            ExpertDType::Q2G64 => {
+                                stats.q2_g64_tensors += 1;
+                                stats.q2_g64_bytes += fmt_bytes;
+                            }
+                            ExpertDType::Q3G32 => {
+                                stats.q3_tensors += 1;
+                                stats.q3_bytes += fmt_bytes;
+                            }
+                            _ => {}
                         }
-                        let chunk_bytes = take * exp_stride;
-                        writer
-                            .write_tensor_chunk(tidx, &chunk_buf[..chunk_bytes])
-                            .map_err(PackError::Io)?;
-                        e0 += take;
-                        tracker.advance(
-                            chunk_bytes as u64,
-                            format!(
-                                "Packing layer {}/{} GPTQ experts ({}/{})",
-                                l + 1,
-                                cfg.num_hidden_layers,
-                                e0,
-                                cfg.num_experts
-                            ),
-                        )?;
+                        if exp_had > 0 {
+                            stats.rotated_tensors += 1;
+                        }
                     }
+
+                    // Write blk.L.exps_map ONLY when the layer is mixed (omitted when homogeneous).
+                    if !q2g64_eids.is_empty() && !q3g32_eids.is_empty() {
+                        let mut map_bytes = vec![0u8; cfg.num_experts * 2];
+                        for (local_idx, &eid) in q2g64_eids.iter().enumerate() {
+                            let entry = encode_expert_map_entry(ExpertDType::Q2G64, local_idx)
+                                .map_err(PackError::Format)?;
+                            map_bytes[eid * 2..eid * 2 + 2].copy_from_slice(&entry.to_le_bytes());
+                        }
+                        for (local_idx, &eid) in q3g32_eids.iter().enumerate() {
+                            let entry = encode_expert_map_entry(ExpertDType::Q3G32, local_idx)
+                                .map_err(PackError::Format)?;
+                            map_bytes[eid * 2..eid * 2 + 2].copy_from_slice(&entry.to_le_bytes());
+                        }
+                        writer
+                            .add_tensor(
+                                &format!("{p}.exps_map"),
+                                DType::U16,
+                                &[cfg.num_experts as u64],
+                                &map_bytes,
+                            )
+                            .map_err(PackError::Io)?;
+                    }
+
                     gptq_experts_secs += t_exp.elapsed().as_secs_f64();
                     calib_totals.accumulate(&layer_metrics);
                     if verbose && do_calib_eval {
                         eprintln!(
-                            "  [GPTQ L{:02}] gate {:.5}->{:.5} | up {:.5}->{:.5} | down {:.5}->{:.5} | e2e {:.5}->{:.5} | cold={} ({:.1}s)",
+                            "  [MIX L{:02} Q3={:>3}/Q2_64={:>3}] gate {:.5}->{:.5} | up {:.5}->{:.5} | down {:.5}->{:.5} | e2e {:.5}->{:.5} | cold={} ({:.1}s)",
                             l,
+                            q3g32_eids.len(),
+                            q2g64_eids.len(),
                             layer_metrics.gate.rtn_rel(),
                             layer_metrics.gate.gptq_rel(),
                             layer_metrics.up.rtn_rel(),
@@ -3004,77 +3220,238 @@ fn pack_from_gguf(
                         );
                     }
                     calib_layer_reports.push(layer_metrics);
+                    let exps_total_elems =
+                        (cfg.num_experts as u64) * 3 * (hs as u64) * (moe_inter as u64);
+                    stats.trunk_elems += exps_total_elems;
+                    stats.trunk_bytes += layer_exp_bytes;
                 } else {
-                    let mut e0 = 0usize;
-                    while e0 < cfg.num_experts {
-                        let take = 8.min(cfg.num_experts - e0);
-                        let slice = &mut chunk_buf[..take * exp_stride];
-                        slice.fill(0);
-                        let w_ref = &w;
-                        let g_ref = g_name.as_str();
-                        let u_ref = u_name.as_str();
-                        let d_ref = d_name.as_str();
-                        let first_err: Mutex<Option<String>> = Mutex::new(None);
-                        std::thread::scope(|s| {
-                            let mut rem = slice;
-                            for k in 0..take {
-                                let (esl, next) = rem.split_at_mut(exp_stride);
-                                rem = next;
-                                let eid = e0 + k;
-                                let err_ref = &first_err;
-                                s.spawn(move || {
-                                    let (g_sl, rest) = esl.split_at_mut(g_bytes);
-                                    let (u_sl, d_sl) = rest.split_at_mut(u_bytes);
-                                    let res = w_ref
-                                        .expert_matrix(g_ref, eid)
-                                        .and_then(|v| pack_mat_q2(v, g_sc_off, g_sl))
-                                        .and_then(|()| w_ref.expert_matrix(u_ref, eid))
-                                        .and_then(|v| pack_mat_q2(v, g_sc_off, u_sl))
-                                        .and_then(|()| w_ref.expert_matrix(d_ref, eid))
-                                        .and_then(|v| pack_mat_q2(v, d_sc_off, d_sl));
-                                    if let Err(e) = res {
-                                        let mut guard = err_ref.lock().unwrap();
-                                        if guard.is_none() {
-                                            *guard = Some(e);
+                    // Homogeneous path (unchanged from Stage 1 / Stage 2 — byte-identical without --moe-mixed).
+                    let (exps_name, exps_dtype) = if use_moe_g64 {
+                        (format!("{p}.exps_q2g64"), DType::Q2G64)
+                    } else {
+                        (format!("{p}.exps_q2g32"), DType::Q2G32)
+                    };
+                    let tidx = writer
+                        .begin_streaming_tensor_with_flags(
+                            &exps_name,
+                            exps_dtype,
+                            &[cfg.num_experts as u64, exp_stride as u64],
+                            exp_had,
+                        )
+                        .map_err(PackError::Io)?;
+                    if let Some((calib_dir, ref calib_meta, ref calib_split)) = calib_ctx {
+                        let t_exp = Instant::now();
+                        let calib_layer =
+                            CalibLayer::load(calib_dir, calib_meta, l, exp_had, gptq_threads)
+                                .map_err(PackError::Format)?;
+                        let h_layer = compute_hessian(
+                            &calib_layer.x_rot[..calib_split.fit_tokens * hs],
+                            calib_split.fit_tokens,
+                            hs,
+                            None,
+                            gptq_threads,
+                        );
+                        let u_gu = compute_hinv_chol(&h_layer, hs, GPTQ_DAMP_GATE_UP);
+                        let fit_routes = calib_layer.expert_routes(
+                            0,
+                            calib_split.fit_tokens,
+                            cfg.num_experts,
+                        );
+                        let eval_routes = if do_calib_eval {
+                            Some(calib_layer.expert_routes(
+                                calib_split.eval_start,
+                                calib_split.total_tokens,
+                                cfg.num_experts,
+                            ))
+                        } else {
+                            None
+                        };
+                        let mut layer_metrics = LayerCalibMetrics {
+                            layer: l,
+                            ..Default::default()
+                        };
+                        let chunk_n = gptq_threads.min(cfg.num_experts).max(1);
+                        let mut e0 = 0usize;
+                        while e0 < cfg.num_experts {
+                            let take = chunk_n.min(cfg.num_experts - e0);
+                            let slice = &mut chunk_buf[..take * exp_stride];
+                            let w_ref = &w;
+                            let g_ref = g_name.as_str();
+                            let u_ref = u_name.as_str();
+                            let d_ref = d_name.as_str();
+                            let u_gu_ref = &u_gu;
+                            let calib_ref = &calib_layer;
+                            let fit_routes_ref = &fit_routes;
+                            let eval_routes_ref = eval_routes.as_deref();
+                            let fit_tokens = calib_split.fit_tokens;
+                            let first_err: Mutex<Option<String>> = Mutex::new(None);
+                            let mut slot_metrics = vec![LayerCalibMetrics::default(); take];
+                            std::thread::scope(|s| {
+                                let mut rem = slice;
+                                for (k, slot_m) in slot_metrics.iter_mut().enumerate() {
+                                    let (esl, next) = rem.split_at_mut(exp_stride);
+                                    rem = next;
+                                    let eid = e0 + k;
+                                    let err_ref = &first_err;
+                                    let deq_fn = &dequant_gguf_matrix_rot;
+                                    s.spawn(move || {
+                                        let (g_sl, rest) = esl.split_at_mut(g_bytes);
+                                        let (u_sl, d_sl) = rest.split_at_mut(u_bytes);
+                                        let res = (|| -> Result<LayerCalibMetrics, String> {
+                                            let mut wg =
+                                                deq_fn(w_ref.expert_matrix(g_ref, eid)?, exp_had)?;
+                                            let mut wu =
+                                                deq_fn(w_ref.expert_matrix(u_ref, eid)?, exp_had)?;
+                                            let mut wd =
+                                                deq_fn(w_ref.expert_matrix(d_ref, eid)?, exp_had)?;
+                                            let ev = eval_routes_ref.map(|er| er[eid].as_slice());
+                                            Ok(pack_expert_gptq(
+                                                eid,
+                                                hs,
+                                                moe_inter,
+                                                exp_had,
+                                                use_moe_g64,
+                                                g_sc_off,
+                                                d_sc_off,
+                                                &mut wg,
+                                                &mut wu,
+                                                &mut wd,
+                                                u_gu_ref,
+                                                calib_ref,
+                                                fit_tokens,
+                                                &fit_routes_ref[eid],
+                                                ev,
+                                                g_sl,
+                                                u_sl,
+                                                d_sl,
+                                            ))
+                                        })();
+                                        match res {
+                                            Ok(m) => *slot_m = m,
+                                            Err(e) => {
+                                                let mut guard = err_ref.lock().unwrap();
+                                                if guard.is_none() {
+                                                    *guard = Some(e);
+                                                }
+                                            }
                                         }
-                                    }
-                                });
+                                    });
+                                }
+                            });
+                            if let Some(e) = first_err.into_inner().unwrap() {
+                                return Err(PackError::Format(e));
                             }
-                        });
-                        if let Some(e) = first_err.into_inner().unwrap() {
-                            return Err(PackError::Format(e));
+                            for m in &slot_metrics {
+                                layer_metrics.accumulate(m);
+                            }
+                            let chunk_bytes = take * exp_stride;
+                            writer
+                                .write_tensor_chunk(tidx, &chunk_buf[..chunk_bytes])
+                                .map_err(PackError::Io)?;
+                            e0 += take;
+                            tracker.advance(
+                                chunk_bytes as u64,
+                                format!(
+                                    "Packing layer {}/{} GPTQ experts ({}/{})",
+                                    l + 1,
+                                    cfg.num_hidden_layers,
+                                    e0,
+                                    cfg.num_experts
+                                ),
+                            )?;
                         }
-                        let chunk_bytes = take * exp_stride;
-                        writer
-                            .write_tensor_chunk(tidx, &chunk_buf[..chunk_bytes])
-                            .map_err(PackError::Io)?;
-                        e0 += take;
-                        tracker.advance(
-                            chunk_bytes as u64,
-                            format!(
-                                "Packing layer {}/{} experts ({}/{})",
-                                l + 1,
-                                cfg.num_hidden_layers,
-                                e0,
-                                cfg.num_experts
-                            ),
-                        )?;
+                        gptq_experts_secs += t_exp.elapsed().as_secs_f64();
+                        calib_totals.accumulate(&layer_metrics);
+                        if verbose && do_calib_eval {
+                            eprintln!(
+                                "  [GPTQ L{:02}] gate {:.5}->{:.5} | up {:.5}->{:.5} | down {:.5}->{:.5} | e2e {:.5}->{:.5} | cold={} ({:.1}s)",
+                                l,
+                                layer_metrics.gate.rtn_rel(),
+                                layer_metrics.gate.gptq_rel(),
+                                layer_metrics.up.rtn_rel(),
+                                layer_metrics.up.gptq_rel(),
+                                layer_metrics.down.rtn_rel(),
+                                layer_metrics.down.gptq_rel(),
+                                layer_metrics.ffn_e2e.rtn_rel(),
+                                layer_metrics.ffn_e2e.gptq_rel(),
+                                layer_metrics.cold_experts,
+                                t_exp.elapsed().as_secs_f64()
+                            );
+                        }
+                        calib_layer_reports.push(layer_metrics);
+                    } else {
+                        let mut e0 = 0usize;
+                        while e0 < cfg.num_experts {
+                            let take = 8.min(cfg.num_experts - e0);
+                            let slice = &mut chunk_buf[..take * exp_stride];
+                            slice.fill(0);
+                            let w_ref = &w;
+                            let g_ref = g_name.as_str();
+                            let u_ref = u_name.as_str();
+                            let d_ref = d_name.as_str();
+                            let first_err: Mutex<Option<String>> = Mutex::new(None);
+                            std::thread::scope(|s| {
+                                let mut rem = slice;
+                                for k in 0..take {
+                                    let (esl, next) = rem.split_at_mut(exp_stride);
+                                    rem = next;
+                                    let eid = e0 + k;
+                                    let err_ref = &first_err;
+                                    s.spawn(move || {
+                                        let (g_sl, rest) = esl.split_at_mut(g_bytes);
+                                        let (u_sl, d_sl) = rest.split_at_mut(u_bytes);
+                                        let res = w_ref
+                                            .expert_matrix(g_ref, eid)
+                                            .and_then(|v| pack_mat_q2(v, g_sc_off, g_sl))
+                                            .and_then(|()| w_ref.expert_matrix(u_ref, eid))
+                                            .and_then(|v| pack_mat_q2(v, g_sc_off, u_sl))
+                                            .and_then(|()| w_ref.expert_matrix(d_ref, eid))
+                                            .and_then(|v| pack_mat_q2(v, d_sc_off, d_sl));
+                                        if let Err(e) = res {
+                                            let mut guard = err_ref.lock().unwrap();
+                                            if guard.is_none() {
+                                                *guard = Some(e);
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            if let Some(e) = first_err.into_inner().unwrap() {
+                                return Err(PackError::Format(e));
+                            }
+                            let chunk_bytes = take * exp_stride;
+                            writer
+                                .write_tensor_chunk(tidx, &chunk_buf[..chunk_bytes])
+                                .map_err(PackError::Io)?;
+                            e0 += take;
+                            tracker.advance(
+                                chunk_bytes as u64,
+                                format!(
+                                    "Packing layer {}/{} experts ({}/{})",
+                                    l + 1,
+                                    cfg.num_hidden_layers,
+                                    e0,
+                                    cfg.num_experts
+                                ),
+                            )?;
+                        }
                     }
+                    let exps_total_bytes = (cfg.num_experts as u64) * (exp_stride as u64);
+                    let exps_total_elems =
+                        (cfg.num_experts as u64) * 3 * (hs as u64) * (moe_inter as u64);
+                    if use_moe_g64 {
+                        stats.q2_g64_tensors += 1;
+                        stats.q2_g64_bytes += exps_total_bytes;
+                    } else {
+                        stats.q2_g32_tensors += 1;
+                        stats.q2_g32_bytes += exps_total_bytes;
+                    }
+                    if exp_had > 0 {
+                        stats.rotated_tensors += 1;
+                    }
+                    stats.trunk_elems += exps_total_elems;
+                    stats.trunk_bytes += exps_total_bytes;
                 }
-                let exps_total_bytes = (cfg.num_experts as u64) * (exp_stride as u64);
-                let exps_total_elems = (cfg.num_experts as u64) * 3 * (hs as u64) * (moe_inter as u64);
-                if use_moe_g64 {
-                    stats.q2_g64_tensors += 1;
-                    stats.q2_g64_bytes += exps_total_bytes;
-                } else {
-                    stats.q2_g32_tensors += 1;
-                    stats.q2_g32_bytes += exps_total_bytes;
-                }
-                if exp_had > 0 {
-                    stats.rotated_tensors += 1;
-                }
-                stats.trunk_elems += exps_total_elems;
-                stats.trunk_bytes += exps_total_bytes;
                 if verbose && ((l + 1) % 4 == 0 || l + 1 == cfg.num_hidden_layers) {
                     eprintln!(
                         "  Packed Qwen4 MoE layer {}/{} ({:.1}s)",
@@ -3088,21 +3465,25 @@ fn pack_from_gguf(
             writer.finish().map_err(PackError::Io)?;
             if let Some((calib_dir, _, calib_split)) = calib_ctx {
                 if do_calib_eval {
+                    let moe_dtype = if mixed_plan.is_some() {
+                        "MIXED(Q2_G64+Q3_G32)".to_string()
+                    } else if use_moe_g64 {
+                        "Q2_G64".to_string()
+                    } else {
+                        "Q2_G32".to_string()
+                    };
                     calib_done_report = Some(CalibReport {
                         calib_dir: calib_dir.display().to_string(),
                         model: gguf_path.display().to_string(),
                         profile: profile.as_str().to_string(),
                         had_block: if exp_had > 0 { 1usize << exp_had } else { 0 },
-                        moe_dtype: if use_moe_g64 {
-                            "Q2_G64".to_string()
-                        } else {
-                            "Q2_G32".to_string()
-                        },
+                        moe_dtype,
                         split: calib_split,
                         pack_secs: 0.0,
                         gptq_experts_secs,
                         layers: calib_layer_reports,
                         totals: calib_totals,
+                        mixed_plan,
                     });
                 } else {
                     calib_applied_info = Some((calib_split.fit_tokens, gptq_experts_secs));
@@ -4829,6 +5210,172 @@ mod tests {
         }
 
         let _ = std::fs::remove_file(&gguf);
+        let _ = std::fs::remove_dir_all(&calib_dir);
+    }
+
+    #[test]
+    fn pack_file_qwen4_moe_mixed_precision_roundtrip_and_report() {
+        let gguf = test_tmp_file("qwen4_moe_s3mix.gguf");
+        let hs = 128usize;
+        let moe_inter = 128usize;
+        let n_layers = 2usize;
+        let n_experts = 10usize;
+        let topk = 2usize;
+        let mut b = TestGgufBuilder::new();
+        b.kv_str("general.architecture", "qwen4exp");
+        b.kv_u32("qwen4exp.block_count", n_layers as u32);
+        b.kv_u32("qwen4exp.embedding_length", hs as u32);
+        b.kv_bool_array("qwen4exp.attention.recurrent_layers", &[true, false]);
+        b.kv_u32("qwen4exp.expert_count", n_experts as u32);
+        b.kv_u32("qwen4exp.expert_used_count", topk as u32);
+        b.kv_u32("qwen4exp.expert_feed_forward_length", moe_inter as u32);
+        b.kv_u32("qwen4exp.expert_shared_feed_forward_length", moe_inter as u32);
+        b.kv_str_array("tokenizer.ggml.tokens", &["<pad>", "<|im_end|>", "moe", "test"]);
+        b.kv_u32("tokenizer.ggml.eos_token_id", 1);
+
+        let mut st = 0x5555_aaaa_1234_5679u64;
+        let mut gen_gauss = |n: usize, scale: f32| -> Vec<f32> {
+            let mut u = || -> f32 {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                (((st >> 40) as u32) as f32 + 1.0) / ((1u32 << 24) as f32 + 1.0)
+            };
+            let mut v = Vec::with_capacity(n);
+            while v.len() < n {
+                let r = (-2.0 * u().ln()).sqrt();
+                let th = 2.0 * std::f32::consts::PI * u();
+                v.push(r * th.cos() * scale);
+                if v.len() < n {
+                    v.push(r * th.sin() * scale);
+                }
+            }
+            v
+        };
+
+        b.add_f32_tensor("token_embd.weight", &[hs as u64, 4], 1);
+        b.add_f32_tensor("output.weight", &[hs as u64, 4], 2);
+        b.add_f32_tensor("output_hc_norm.weight", &[hs as u64], 3);
+        b.add_f32_tensor("output_hc_down.weight", &[hs as u64, 64], 4);
+        b.add_f32_tensor("output_hc_up.weight", &[64, hs as u64], 5);
+        for l in 0..n_layers {
+            let s = 900 + (l as u32) * 30;
+            b.add_f32_tensor(&format!("blk.{l}.hc_attn_norm.weight"), &[hs as u64], s);
+            b.add_f32_tensor(&format!("blk.{l}.hc_attn_down_inject.weight"), &[hs as u64, 64], s + 1);
+            b.add_f32_tensor(&format!("blk.{l}.hc_attn_up.weight"), &[64, hs as u64], s + 2);
+            if l == 0 {
+                b.add_f32_tensor(&format!("blk.{l}.attn_qkv_gate.weight"), &[hs as u64, hs as u64], s + 3);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_beta_alpha.weight"), &[32], s + 4);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_out.weight"), &[hs as u64, hs as u64], s + 5);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_conv1d.weight"), &[32], s + 6);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_a"), &[8], s + 7);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_dt.bias"), &[8], s + 8);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_norm.weight"), &[32], s + 9);
+            } else {
+                b.add_f32_tensor(&format!("blk.{l}.attn_q.weight"), &[hs as u64, hs as u64], s + 3);
+                b.add_f32_tensor(&format!("blk.{l}.attn_k.weight"), &[hs as u64, hs as u64], s + 4);
+                b.add_f32_tensor(&format!("blk.{l}.attn_v.weight"), &[hs as u64, hs as u64], s + 5);
+                b.add_f32_tensor(&format!("blk.{l}.attn_output.weight"), &[hs as u64, hs as u64], s + 6);
+                b.add_f32_tensor(&format!("blk.{l}.attn_q_norm.weight"), &[32], s + 7);
+                b.add_f32_tensor(&format!("blk.{l}.attn_k_norm.weight"), &[32], s + 8);
+            }
+            b.add_f32_tensor(&format!("blk.{l}.hc_ffn_norm.weight"), &[hs as u64], s + 10);
+            b.add_f32_tensor(&format!("blk.{l}.hc_ffn_down_inject.weight"), &[hs as u64, 64], s + 11);
+            b.add_f32_tensor(&format!("blk.{l}.hc_ffn_up.weight"), &[64, hs as u64], s + 12);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_gate_inp.weight"), &[hs as u64], s + 13);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), &[hs as u64], s + 14);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_gate_shexp.weight"), &[hs as u64, moe_inter as u64], s + 15);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_up_shexp.weight"), &[hs as u64, moe_inter as u64], s + 16);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_down_shexp.weight"), &[moe_inter as u64, hs as u64], s + 17);
+            // Make expert scales vary so both layers get mixed allocations
+            let wg = gen_gauss(hs * moe_inter * n_experts, 0.08);
+            let wu = gen_gauss(hs * moe_inter * n_experts, 0.08);
+            let mut wd = gen_gauss(moe_inter * hs * n_experts, 0.08);
+            // Boost expert 0 in layer 0 and expert 1 in layer 1 so they are clear Q3 winners
+            let boost_e = if l == 0 { 0 } else { 1 };
+            for v in &mut wd[boost_e * hs * moe_inter..(boost_e + 1) * hs * moe_inter] {
+                *v *= 4.0;
+            }
+            b.add_f32_tensor_vals(&format!("blk.{l}.ffn_gate_exps.weight"), &[hs as u64, moe_inter as u64, n_experts as u64], &wg);
+            b.add_f32_tensor_vals(&format!("blk.{l}.ffn_up_exps.weight"), &[hs as u64, moe_inter as u64, n_experts as u64], &wu);
+            b.add_f32_tensor_vals(&format!("blk.{l}.ffn_down_exps.weight"), &[moe_inter as u64, hs as u64, n_experts as u64], &wd);
+        }
+        b.write_to(&gguf);
+
+        let calib_dir = test_tmp_file("qwen4_moe_s3mix_calib");
+        write_synthetic_calib_dir(&calib_dir, n_layers, hs, n_experts, topk, &[128, 128, 128, 128, 128]);
+
+        let out_mix = test_tmp_file("qwen4_moe_s3mix.aegon");
+        let rep_path = test_tmp_file("qwen4_moe_s3mix_report.json");
+
+        // Reject --moe-mixed without --calib
+        let mut bad_opts = PackOptions::new(PackProfile::Q2M);
+        bad_opts.moe_mixed_budget = Some(1.00);
+        assert!(matches!(
+            pack_file(&gguf, &out_mix, &bad_opts, &mut |_| true),
+            Err(PackError::InvalidArg(_))
+        ));
+
+        let mut opts = PackOptions::new(PackProfile::Q2M);
+        opts.calib_dir = Some(calib_dir.clone());
+        opts.calib_report = Some(rep_path.clone());
+        opts.moe_mixed_budget = Some(1.00);
+        opts.moe_mixed_pin_super = 2;
+        opts.moe_mixed_layer_norm = true;
+
+        let mut events = Vec::new();
+        pack_file(&gguf, &out_mix, &opts, &mut |p| {
+            events.push(p);
+            true
+        })
+        .unwrap();
+        assert_progress_monotonic_to_one(&events);
+
+        let ws = WeightSource::open(&out_mix).unwrap();
+        assert_eq!(ws.max_expert_bytes(), ExpertDType::Q3G32.record_bytes(hs, moe_inter));
+        let mut total_q3 = 0usize;
+        let mut total_q2g64 = 0usize;
+        for l in 0..n_layers {
+            assert!(ws.has_aegon_experts(l));
+            assert_eq!(ws.layer_expert_had_log2(l), 6);
+            let dts = ws.layer_expert_dtypes(l).unwrap();
+            assert_eq!(dts.len(), n_experts);
+            let n_q3 = dts.iter().filter(|&&d| d == ExpertDType::Q3G32).count();
+            let n_q2 = dts.iter().filter(|&&d| d == ExpertDType::Q2G64).count();
+            assert_eq!(n_q3 + n_q2, n_experts);
+            assert_eq!(ws.has_tensor(&format!("blk.{l}.exps_map")), n_q3 > 0 && n_q2 > 0);
+            for (eid, &dt) in dts.iter().enumerate() {
+                let (loc_dt, _, len, had) = ws.expert_location(l, eid).unwrap();
+                assert_eq!(loc_dt, dt);
+                assert_eq!(len, dt.record_bytes(hs, moe_inter));
+                assert_eq!(had, 6);
+                assert_eq!(ws.expert_bytes(l, eid).unwrap().len(), len);
+            }
+            total_q3 += n_q3;
+            total_q2g64 += n_q2;
+        }
+        assert!(total_q3 > 0 && total_q2g64 > 0);
+        // Boosted experts (L0,E0) and (L1,E1) should be Q3_G32
+        assert_eq!(ws.expert_dtype(0, 0).unwrap(), ExpertDType::Q3G32);
+        assert_eq!(ws.expert_dtype(1, 1).unwrap(), ExpertDType::Q3G32);
+
+        let rep_str = std::fs::read_to_string(&rep_path).unwrap();
+        let rep_json = parse_json(rep_str.as_bytes()).unwrap();
+        assert_eq!(
+            rep_json.get("moe_dtype").and_then(|v| v.as_str()),
+            Some("MIXED(Q2_G64+Q3_G32)")
+        );
+        let ma = rep_json.get("mixed_alloc").expect("mixed_alloc in JSON");
+        assert_eq!(ma.get("total_q3_g32").and_then(|v| v.as_u64()), Some(total_q3 as u64));
+        assert_eq!(ma.get("total_q2_g64").and_then(|v| v.as_u64()), Some(total_q2g64 as u64));
+        let totals = rep_json.get("totals").unwrap();
+        let e2e_rtn = totals.get("ffn_e2e_rtn").and_then(|v| v.as_f64()).unwrap();
+        let e2e_gptq = totals.get("ffn_e2e_gptq").and_then(|v| v.as_f64()).unwrap();
+        assert!(e2e_gptq < e2e_rtn, "mixed GPTQ ({e2e_gptq:.6}) must beat RTN ({e2e_rtn:.6})");
+
+        for p in [gguf, out_mix, rep_path] {
+            let _ = std::fs::remove_file(&p);
+        }
         let _ = std::fs::remove_dir_all(&calib_dir);
     }
 }

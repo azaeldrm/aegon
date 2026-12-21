@@ -18,24 +18,43 @@ use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::format::ExpertDType;
+use crate::gguf_quant::dequantize_gguf_row;
 use crate::quant::{
-    dequantize_row_q2_g32, dequantize_row_q2_g64, f16_to_f32, find_q2_mse_scale, fwht_inplace,
-    quantize_row_q2_g32_mse, quantize_row_q2_g64,
+    dequantize_row_q2_g32, dequantize_row_q2_g64, dequantize_row_q3_g32_bytes, f16_to_f32,
+    find_q2_mse_scale, find_q3_mse_scale, fwht_inplace, q2_g32_scales_offset, q2_g64_scales_offset,
+    q3_g32_hi1_offset, q3_g32_scales_offset, quantize_row_q2_g32_mse, quantize_row_q2_g64,
+    quantize_row_q3_g32,
 };
+use crate::weights::{TensorView, WeightSource};
 
 /// Block size for lazy-batch GPTQ column updates (must be a multiple of 64).
 pub const GPTQ_BLOCK_SIZE: usize = 128;
 
-/// Relative diagonal damping `λ = damp * mean(diag(H))` for `gate` / `up` shared Hessians.
+/// Relative diagonal damping `λ = damp * mean(diag(H))` for `gate` / `up` shared Hessians (Q2).
 /// 2-bit static-group GPTQ (`{-1.5, -0.5, +0.5, +1.5} * s`) requires much stronger damping than
 /// 4-bit (`0.01`) to avoid clipping saturation in trailing columns while preserving compensation
 /// along dominant activation directions (ablated across Qwen4-35B L00/L06/L11/L24/L32/L39).
 pub const GPTQ_DAMP_GATE_UP: f64 = 0.70;
 
-/// Relative diagonal damping `λ = damp * mean(diag(H))` for per-expert `down` Hessians
-/// (applied after Ledoit-Wolf shrinkage toward `μ I`).
+/// Relative diagonal damping `λ = damp * mean(diag(H))` for per-expert `down` Hessians (Q2,
+/// applied after Ledoit-Wolf shrinkage toward `μ I`).
 pub const GPTQ_DAMP_DOWN: f64 = 1.00;
+
+/// Relative diagonal damping for `Q3_G32` (`±3.5 s`) `gate` / `up` shared Hessians.
+pub const GPTQ_DAMP_Q3_GATE_UP: f64 = 0.15;
+
+/// Relative diagonal damping for `Q3_G32` (`±3.5 s`) per-expert `down` Hessians.
+pub const GPTQ_DAMP_Q3_DOWN: f64 = 0.25;
+
+/// Default shrinkage factor `α` toward layer mean for Stage 3 mixed-precision sensitivity.
+pub const DEFAULT_MOE_MIXED_ALPHA: f64 = 0.50;
+
+/// Default number of top SuMoE super experts (`S_max`) pinned to `Q3_G32`.
+pub const DEFAULT_MOE_MIXED_PIN_SUPER: usize = 20;
 
 /// Relative weight `γ` applied to uniform-subsample supplement tokens for cold experts
 /// (`n_routed < moe_inter`) when forming `H_{down,e}` (MoEQuant recipe).
@@ -1338,6 +1357,240 @@ pub fn gptq_quantize_q2(
     }
 }
 
+/// Quantize `[rows, cols]` row-major f32 matrix `w` (already Hadamard-rotated if applicable)
+/// into the 3-plane 128B-aligned `Q3_G32` SoA byte layout (`lo2 | hi1 | scales`)
+/// using blockwise GPTQ with upper-triangular `hinv_u` (`H^{-1} = U^T U`).
+///
+/// `w` is updated in place during GPTQ error propagation.
+/// When `hinv_u == I`, output is byte-identical to [`crate::quant::quantize_matrix_q3_g32`].
+pub fn gptq_quantize_q3_g32(
+    w: &mut [f32],
+    rows: usize,
+    cols: usize,
+    hinv_u: &[f32],
+    dst: &mut [u8],
+    hi1_off: usize,
+    sc_off: usize,
+    mut w_deq_out: Option<&mut [f32]>,
+) {
+    const GROUP_SIZE: usize = 32;
+    debug_assert_eq!(w.len(), rows * cols);
+    debug_assert_eq!(hinv_u.len(), cols * cols);
+    debug_assert_eq!(cols % GROUP_SIZE, 0);
+    if let Some(ref wd) = w_deq_out {
+        debug_assert_eq!(wd.len(), rows * cols);
+    }
+
+    dst.fill(0);
+    let n_groups = cols / GROUP_SIZE;
+    let lo2_stride = cols / 4;
+    let hi1_stride = cols / 8;
+    let s_stride = n_groups * 2;
+    let (lo2_all, rest1) = dst.split_at_mut(hi1_off);
+    let (hi1_all, sc_rest) = rest1.split_at_mut(sc_off - hi1_off);
+
+    let block_size = GPTQ_BLOCK_SIZE;
+    debug_assert_eq!(block_size % GROUP_SIZE, 0);
+    let mut err_buf = vec![0.0f32; rows * block_size];
+    let mut cur_sc_f = vec![0.0f32; rows];
+    let mut cur_inv_s = vec![0.0f32; rows];
+    let mut u_panel = Vec::new();
+
+    for i1 in (0..cols).step_by(block_size) {
+        let i2 = (i1 + block_size).min(cols);
+        let count = i2 - i1;
+
+        for i in 0..count {
+            let col = i1 + i;
+            if col % GROUP_SIZE == 0 {
+                let g = col / GROUP_SIZE;
+                for r in 0..rows {
+                    let blk = &w[r * cols + col..r * cols + col + GROUP_SIZE];
+                    let (h, s) = find_q3_mse_scale(blk);
+                    cur_sc_f[r] = s;
+                    cur_inv_s[r] = if s > 0.0 { 1.0 / s } else { 0.0 };
+                    let sd = &mut sc_rest[r * s_stride + g * 2..r * s_stride + g * 2 + 2];
+                    sd.copy_from_slice(&h.to_le_bytes());
+                }
+            }
+
+            let g = col / GROUP_SIZE;
+            let within = col % GROUP_SIZE;
+            let q_sub = within / 8; // 0..4
+            let j = within % 8; // 0..8
+            let lo2_byte_off = g * 8 + j;
+            let lo2_shift = (q_sub * 2) as u8;
+            let hi1_byte_off = g * 4 + (j / 2);
+            let hi1_shift = ((j & 1) * 4 + q_sub) as u8;
+
+            let d = hinv_u[col * cols + col];
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let u_row_rem = &hinv_u[col * cols + (col + 1)..col * cols + i2];
+            let rem_len = i2 - (col + 1);
+
+            for r in 0..rows {
+                let w_val = w[r * cols + col];
+                let s = cur_sc_f[r];
+                let (u3, q_val) = if s <= 0.0 {
+                    (0u8, 0.0f32)
+                } else {
+                    let u = (w_val * cur_inv_s[r] + 3.5).round().clamp(0.0, 7.0) as u8;
+                    (u, (u as f32 - 3.5) * s)
+                };
+                lo2_all[r * lo2_stride + lo2_byte_off] |= (u3 & 3) << lo2_shift;
+                if (u3 & 4) != 0 {
+                    hi1_all[r * hi1_stride + hi1_byte_off] |= 1u8 << hi1_shift;
+                }
+                if let Some(ref mut wd) = w_deq_out {
+                    wd[r * cols + col] = q_val;
+                }
+                let e = (w_val - q_val) * inv_d;
+                err_buf[r * count + i] = e;
+                let w_rem = &mut w[r * cols + (col + 1)..r * cols + i2];
+                for k in 0..rem_len {
+                    w_rem[k] -= e * u_row_rem[k];
+                }
+            }
+        }
+
+        let rem_cols = cols - i2;
+        if rem_cols > 0 {
+            u_panel.resize(count * rem_cols, 0.0);
+            for i in 0..count {
+                let src = &hinv_u[(i1 + i) * cols + i2..(i1 + i) * cols + cols];
+                u_panel[i * rem_cols..(i + 1) * rem_cols].copy_from_slice(src);
+            }
+            sgemm_sub_strided(
+                &mut w[i2..],
+                cols,
+                &err_buf[..rows * count],
+                count,
+                &u_panel[..count * rem_cols],
+                rem_cols,
+                rows,
+                rem_cols,
+                count,
+            );
+        }
+    }
+}
+
+/// Quantize `[rows, cols]` with MSE RTN into `dst` for `fmt` (`Q2G64`, `Q2G32`, or `Q3G32`).
+pub fn rtn_quantize_matrix_fmt(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    fmt: ExpertDType,
+    dst: &mut [u8],
+) {
+    dst.fill(0);
+    match fmt {
+        ExpertDType::Q2G64 => {
+            let sc_off = q2_g64_scales_offset(rows, cols);
+            let n_groups = cols / 64;
+            let q_stride = cols / 4;
+            let s_stride = n_groups * 2;
+            let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                quantize_row_q2_g64(
+                    &w[r * cols..(r + 1) * cols],
+                    &mut qs_all[r * q_stride..(r + 1) * q_stride],
+                    &mut sc_tmp,
+                );
+                let sd = &mut sc_rest[r * s_stride..(r + 1) * s_stride];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sd[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        ExpertDType::Q2G32 => {
+            let sc_off = q2_g32_scales_offset(rows, cols);
+            let n_groups = cols / 32;
+            let q_stride = cols / 4;
+            let s_stride = n_groups * 2;
+            let (qs_all, sc_rest) = dst.split_at_mut(sc_off);
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                quantize_row_q2_g32_mse(
+                    &w[r * cols..(r + 1) * cols],
+                    &mut qs_all[r * q_stride..(r + 1) * q_stride],
+                    &mut sc_tmp,
+                );
+                let sd = &mut sc_rest[r * s_stride..(r + 1) * s_stride];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sd[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        ExpertDType::Q3G32 => {
+            let hi1_off = q3_g32_hi1_offset(rows, cols);
+            let sc_off = q3_g32_scales_offset(rows, cols);
+            let n_groups = cols / 32;
+            let lo2_stride = cols / 4;
+            let hi1_stride = cols / 8;
+            let s_stride = n_groups * 2;
+            let (lo2_all, rest1) = dst.split_at_mut(hi1_off);
+            let (hi1_all, sc_rest) = rest1.split_at_mut(sc_off - hi1_off);
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                quantize_row_q3_g32(
+                    &w[r * cols..(r + 1) * cols],
+                    &mut lo2_all[r * lo2_stride..(r + 1) * lo2_stride],
+                    &mut hi1_all[r * hi1_stride..(r + 1) * hi1_stride],
+                    &mut sc_tmp,
+                );
+                let sd = &mut sc_rest[r * s_stride..(r + 1) * s_stride];
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sd[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        ExpertDType::Q4G32 => {
+            panic!("rtn_quantize_matrix_fmt does not support Q4G32 experts yet");
+        }
+    }
+}
+
+/// Quantize `[rows, cols]` with MSE RTN (`Q2G64`, `Q2G32`, or `Q3G32`) and immediately dequantize
+/// into `w_deq`.
+fn rtn_quantize_dequant_fmt(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    fmt: ExpertDType,
+    w_deq: &mut [f32],
+) {
+    match fmt {
+        ExpertDType::Q2G64 | ExpertDType::Q2G32 => {
+            rtn_quantize_dequant_q2(w, rows, cols, fmt == ExpertDType::Q2G64, w_deq);
+        }
+        ExpertDType::Q3G32 => {
+            let n_groups = cols / 32;
+            let mut lo2 = vec![0u8; cols / 4];
+            let mut hi1 = vec![0u8; cols / 8];
+            let mut sc = vec![0u16; n_groups];
+            let mut sc_bytes = vec![0u8; n_groups * 2];
+            for r in 0..rows {
+                let row = &w[r * cols..(r + 1) * cols];
+                quantize_row_q3_g32(row, &mut lo2, &mut hi1, &mut sc);
+                for (g, &h) in sc.iter().enumerate() {
+                    sc_bytes[g * 2..g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                }
+                dequantize_row_q3_g32_bytes(
+                    &lo2,
+                    &hi1,
+                    &sc_bytes,
+                    &mut w_deq[r * cols..(r + 1) * cols],
+                );
+            }
+        }
+        ExpertDType::Q4G32 => {
+            panic!("rtn_quantize_dequant_fmt does not support Q4G32 experts yet");
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-expert GPTQ + held-out RTN vs GPTQ evaluation helpers
 // ---------------------------------------------------------------------------
@@ -1468,19 +1721,18 @@ fn accum_weighted_output_error(
     }
 }
 
-/// Pack one routed expert `(gate, up, down)` using GPTQ into `(g_sl, u_sl, d_sl)`.
+/// Pack one routed expert `(gate, up, down)` using GPTQ in `fmt` (`Q2G64`, `Q2G32`, or `Q3G32`)
+/// into `(g_sl, u_sl, d_sl)`.
 ///
 /// Expects `w_gate` (`[moe_inter, hs]`), `w_up` (`[moe_inter, hs]`), and `w_down`
 /// (`[hs, moe_inter]`) to already be dequantized and Hadamard-rotated (`exp_had`).
 #[allow(clippy::too_many_arguments)]
-pub fn pack_expert_gptq(
+pub fn pack_expert_gptq_fmt(
     eid: usize,
     hs: usize,
     moe_inter: usize,
     exp_had: u32,
-    use_g64: bool,
-    g_sc_off: usize,
-    d_sc_off: usize,
+    fmt: ExpertDType,
     w_gate: &mut [f32],
     w_up: &mut [f32],
     w_down: &mut [f32],
@@ -1495,6 +1747,32 @@ pub fn pack_expert_gptq(
 ) -> LayerCalibMetrics {
     let mut metrics = LayerCalibMetrics::default();
     let do_eval = eval_route.is_some_and(|r| !r.is_empty());
+
+    let quantize_with_gptq = |w: &mut [f32],
+                              rows: usize,
+                              cols: usize,
+                              u_inv: &[f32],
+                              dst: &mut [u8],
+                              w_deq_out: Option<&mut [f32]>| {
+        match fmt {
+            ExpertDType::Q2G64 => {
+                let sc_off = q2_g64_scales_offset(rows, cols);
+                gptq_quantize_q2(w, rows, cols, u_inv, true, dst, sc_off, w_deq_out);
+            }
+            ExpertDType::Q2G32 => {
+                let sc_off = q2_g32_scales_offset(rows, cols);
+                gptq_quantize_q2(w, rows, cols, u_inv, false, dst, sc_off, w_deq_out);
+            }
+            ExpertDType::Q3G32 => {
+                let hi1_off = q3_g32_hi1_offset(rows, cols);
+                let sc_off = q3_g32_scales_offset(rows, cols);
+                gptq_quantize_q3_g32(w, rows, cols, u_inv, dst, hi1_off, sc_off, w_deq_out);
+            }
+            ExpertDType::Q4G32 => {
+                panic!("pack_expert_gptq_fmt does not support Q4G32 experts yet");
+            }
+        }
+    };
 
     // Gather held-out eval activations once if needed.
     let (x_eval, w2_eval) = if let Some(er) = eval_route.filter(|r| !r.is_empty()) {
@@ -1522,20 +1800,11 @@ pub fn pack_expert_gptq(
         y_g_gptq.resize(n_ev * moe_inter, 0.0);
         sgemm_nt(&mut y_g_true, &x_eval, w_gate, n_ev, moe_inter, hs);
         w_tmp_rtn.resize(moe_inter * hs, 0.0);
-        rtn_quantize_dequant_q2(w_gate, moe_inter, hs, use_g64, &mut w_tmp_rtn);
+        rtn_quantize_dequant_fmt(w_gate, moe_inter, hs, fmt, &mut w_tmp_rtn);
         sgemm_nt(&mut y_g_rtn, &x_eval, &w_tmp_rtn, n_ev, moe_inter, hs);
     }
     let mut w_gate_deq = vec![0.0f32; moe_inter * hs];
-    gptq_quantize_q2(
-        w_gate,
-        moe_inter,
-        hs,
-        u_gu,
-        use_g64,
-        g_sl,
-        g_sc_off,
-        Some(&mut w_gate_deq),
-    );
+    quantize_with_gptq(w_gate, moe_inter, hs, u_gu, g_sl, Some(&mut w_gate_deq));
     if do_eval {
         sgemm_nt(&mut y_g_gptq, &x_eval, &w_gate_deq, n_ev, moe_inter, hs);
         accum_weighted_output_error(
@@ -1557,20 +1826,11 @@ pub fn pack_expert_gptq(
         y_u_rtn.resize(n_ev * moe_inter, 0.0);
         y_u_gptq.resize(n_ev * moe_inter, 0.0);
         sgemm_nt(&mut y_u_true, &x_eval, w_up, n_ev, moe_inter, hs);
-        rtn_quantize_dequant_q2(w_up, moe_inter, hs, use_g64, &mut w_tmp_rtn);
+        rtn_quantize_dequant_fmt(w_up, moe_inter, hs, fmt, &mut w_tmp_rtn);
         sgemm_nt(&mut y_u_rtn, &x_eval, &w_tmp_rtn, n_ev, moe_inter, hs);
     }
     let mut w_up_deq = vec![0.0f32; moe_inter * hs];
-    gptq_quantize_q2(
-        w_up,
-        moe_inter,
-        hs,
-        u_gu,
-        use_g64,
-        u_sl,
-        g_sc_off,
-        Some(&mut w_up_deq),
-    );
+    quantize_with_gptq(w_up, moe_inter, hs, u_gu, u_sl, Some(&mut w_up_deq));
     if do_eval {
         sgemm_nt(&mut y_u_gptq, &x_eval, &w_up_deq, n_ev, moe_inter, hs);
         accum_weighted_output_error(
@@ -1606,7 +1866,6 @@ pub fn pack_expert_gptq(
     let mean_routed_w2 = if n_routed > 0 && sum_routed_w2 > 0.0 {
         (sum_routed_w2 / (n_routed as f64)) as f32
     } else {
-        // Fallback if all routed weights are zero or expert had 0 routed tokens.
         for wf in &mut w_fit[..n_routed] {
             *wf = 1.0;
         }
@@ -1614,7 +1873,6 @@ pub fn pack_expert_gptq(
     };
     if n_supp > 0 && fit_tokens > 0 {
         let supp_w = DOWN_SUPPLEMENT_GAMMA * mean_routed_w2;
-        // Deterministic expert-shifted evenly-spaced subsample across [0..fit_tokens).
         let step = fit_tokens as f64 / (n_supp as f64);
         let offset = ((eid * 997) % fit_tokens) as f64;
         for k in 0..n_supp {
@@ -1629,7 +1887,6 @@ pub fn pack_expert_gptq(
     let mut u_fit = vec![0.0f32; n_fit_down * moe_inter];
     sgemm_nt(&mut g_fit, &x_fit, &w_gate_deq, n_fit_down, moe_inter, hs);
     sgemm_nt(&mut u_fit, &x_fit, &w_up_deq, n_fit_down, moe_inter, hs);
-    // Reuse g_fit as â_e (rotated if exp_had > 0).
     for idx in 0..g_fit.len() {
         g_fit[idx] = silu(g_fit[idx]) * u_fit[idx];
     }
@@ -1640,11 +1897,13 @@ pub fn pack_expert_gptq(
     }
 
     let mut h_down = compute_hessian(&g_fit, n_fit_down, moe_inter, Some(&w_fit), 1);
-    // Ledoit-Wolf shrinkage toward μI prevents finite-sample Wishart overfitting on
-    // per-expert down Hessians (especially cold experts or low effective sample size n_eff)
-    // while preserving genuine activation correlations.
     let _lw_alpha = ledoit_wolf_shrink_inplace(&mut h_down, moe_inter, &g_fit, n_fit_down, Some(&w_fit));
-    let u_down = compute_hinv_chol(&h_down, moe_inter, GPTQ_DAMP_DOWN);
+    let damp_down = if fmt == ExpertDType::Q3G32 {
+        GPTQ_DAMP_Q3_DOWN
+    } else {
+        GPTQ_DAMP_DOWN
+    };
+    let u_down = compute_hinv_chol(&h_down, moe_inter, damp_down);
 
     let mut a_true_ev = Vec::new();
     let mut a_rtn_ev = Vec::new();
@@ -1673,7 +1932,7 @@ pub fn pack_expert_gptq(
         y_ffn_rtn.resize(n_ev * hs, 0.0);
         sgemm_nt(&mut y_d_true, &a_true_ev, w_down, n_ev, hs, moe_inter);
         w_tmp_rtn.resize(hs * moe_inter, 0.0);
-        rtn_quantize_dequant_q2(w_down, hs, moe_inter, use_g64, &mut w_tmp_rtn);
+        rtn_quantize_dequant_fmt(w_down, hs, moe_inter, fmt, &mut w_tmp_rtn);
         sgemm_nt(&mut y_d_rtn, &a_true_ev, &w_tmp_rtn, n_ev, hs, moe_inter);
         sgemm_nt(&mut y_ffn_rtn, &a_rtn_ev, &w_tmp_rtn, n_ev, hs, moe_inter);
     }
@@ -1683,14 +1942,12 @@ pub fn pack_expert_gptq(
     } else {
         Vec::new()
     };
-    gptq_quantize_q2(
+    quantize_with_gptq(
         w_down,
         hs,
         moe_inter,
         &u_down,
-        use_g64,
         d_sl,
-        d_sc_off,
         if do_eval { Some(&mut w_down_deq) } else { None },
     );
 
@@ -1720,6 +1977,754 @@ pub fn pack_expert_gptq(
     metrics
 }
 
+/// Pack one routed expert `(gate, up, down)` using GPTQ (`Q2_G32` or `Q2_G64`) into `(g_sl, u_sl, d_sl)`.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_expert_gptq(
+    eid: usize,
+    hs: usize,
+    moe_inter: usize,
+    exp_had: u32,
+    use_g64: bool,
+    _g_sc_off: usize,
+    _d_sc_off: usize,
+    w_gate: &mut [f32],
+    w_up: &mut [f32],
+    w_down: &mut [f32],
+    u_gu: &[f32],
+    calib: &CalibLayer,
+    fit_tokens: usize,
+    fit_route: &[(usize, f32)],
+    eval_route: Option<&[(usize, f32)]>,
+    g_sl: &mut [u8],
+    u_sl: &mut [u8],
+    d_sl: &mut [u8],
+) -> LayerCalibMetrics {
+    let fmt = if use_g64 {
+        ExpertDType::Q2G64
+    } else {
+        ExpertDType::Q2G32
+    };
+    pack_expert_gptq_fmt(
+        eid, hs, moe_inter, exp_had, fmt, w_gate, w_up, w_down, u_gu, calib, fit_tokens, fit_route,
+        eval_route, g_sl, u_sl, d_sl,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Per-expert sensitivity, SuMoE S_max, shrinkage & MCKP allocator
+// ---------------------------------------------------------------------------
+
+/// Per-(layer, expert) calibration sensitivity & SuMoE peak output statistics.
+#[derive(Debug, Clone, Default)]
+pub struct ExpertSensitivity {
+    pub layer: usize,
+    pub expert: usize,
+    pub n_fit: usize,
+    /// Usage-weighted reference output energy `Σ w^2 ||y_true||_2^2`.
+    pub sig: f64,
+    /// Usage-weighted FFN output squared error under `Q2_G64` RTN.
+    pub err_q2g64: f64,
+    /// Usage-weighted FFN output squared error under `Q3_G32` RTN.
+    pub err_q3g32: f64,
+    /// SuMoE peak output magnitude `max_{t ∈ routed} ||y_true(x_t)||_∞`.
+    pub s_max: f32,
+}
+
+/// Configuration for Stage 3 per-expert mixed-precision allocation (`{Q2_G64, Q3_G32}`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MixedAllocConfig {
+    /// Target byte budget as a multiplier of uniform `Q2_G32` expert bytes (e.g. `1.00`).
+    pub budget: f64,
+    /// Empirical-Bayes shrinkage factor `α ∈ [0.0, 1.0]` toward each layer's mean error.
+    pub alpha: f64,
+    /// If `true`, normalize each layer's errors by its total signal energy `Σ_e sig(l, e)`.
+    pub layer_normalized: bool,
+    /// Number of top SuMoE super experts (by `s_max`) pinned to `Q3_G32` regardless of slope.
+    pub pin_super: usize,
+}
+
+impl Default for MixedAllocConfig {
+    fn default() -> Self {
+        Self {
+            budget: 1.00,
+            alpha: DEFAULT_MOE_MIXED_ALPHA,
+            layer_normalized: false,
+            pin_super: DEFAULT_MOE_MIXED_PIN_SUPER,
+        }
+    }
+}
+
+/// Per-layer summary of a mixed-precision expert allocation.
+#[derive(Debug, Clone, Default)]
+pub struct LayerAllocSummary {
+    pub layer: usize,
+    pub q3_count: usize,
+    pub q2g64_count: usize,
+    pub pinned_super_count: usize,
+    pub expert_bytes: u64,
+}
+
+/// Result of Stage 3 mixed-precision allocation across all layers and experts.
+#[derive(Debug, Clone)]
+pub struct MixedAllocPlan {
+    pub config: MixedAllocConfig,
+    pub num_layers: usize,
+    pub num_experts: usize,
+    /// Assigned format per `[layer][expert]`.
+    pub dtypes: Vec<Vec<ExpertDType>>,
+    /// List of `(layer, expert, s_max)` pinned as SuMoE super experts.
+    pub pinned_super: Vec<(usize, usize, f32)>,
+    pub layers: Vec<LayerAllocSummary>,
+    pub total_q3: usize,
+    pub total_q2g64: usize,
+    pub total_expert_bytes: u64,
+    pub uniform_q2g32_bytes: u64,
+    pub budget_bytes: u64,
+}
+
+impl MixedAllocPlan {
+    pub fn print_stderr(&self) {
+        let obj = if self.config.layer_normalized {
+            "layer-norm"
+        } else {
+            "raw"
+        };
+        let ratio = if self.uniform_q2g32_bytes > 0 {
+            self.total_expert_bytes as f64 / self.uniform_q2g32_bytes as f64
+        } else {
+            0.0
+        };
+        eprintln!(
+            "Stage 3 mixed-precision allocation [budget={:.3}x | alpha={:.2} | obj={} | pin_super={} ({} pinned)]:",
+            self.config.budget,
+            self.config.alpha,
+            obj,
+            self.config.pin_super,
+            self.pinned_super.len(),
+        );
+        eprintln!(
+            "  {:>5} | {:>6} | {:>6} | {:>6} | {:>12}",
+            "layer", "Q3_G32", "Q2_G64", "pinned", "expert_MiB"
+        );
+        for ls in &self.layers {
+            eprintln!(
+                "  L{:02}   | {:>6} | {:>6} | {:>6} | {:>12.2}",
+                ls.layer,
+                ls.q3_count,
+                ls.q2g64_count,
+                ls.pinned_super_count,
+                ls.expert_bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        eprintln!(
+            "  TOTAL | {:>6} | {:>6} | {:>6} | {:>12.2} ({} B = {:.4}x uniform Q2_G32)",
+            self.total_q3,
+            self.total_q2g64,
+            self.pinned_super.len(),
+            self.total_expert_bytes as f64 / (1024.0 * 1024.0),
+            self.total_expert_bytes,
+            ratio,
+        );
+    }
+}
+
+/// Transpose `src[n, k]` into `dst[k, n]` in 16x16 cache-friendly tiles.
+#[cfg(target_arch = "x86_64")]
+fn transpose_nk_to_kn(src: &[f32], dst: &mut [f32], n: usize, k: usize) {
+    const T: usize = 16;
+    let mut r0 = 0usize;
+    while r0 < n {
+        let r_end = (r0 + T).min(n);
+        let mut c0 = 0usize;
+        while c0 < k {
+            let c_end = (c0 + T).min(k);
+            for r in r0..r_end {
+                let srow = &src[r * k..];
+                for c in c0..c_end {
+                    dst[c * n + r] = srow[c];
+                }
+            }
+            c0 = c_end;
+        }
+        r0 = r_end;
+    }
+}
+
+/// Fast cache-blocked `6x16` AVX2+FMA `C[m, n] = A[m, k] * B_T[k, n]` (handles arbitrary `n`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn sgemm_nn_avx2(c: &mut [f32], a: &[f32], bt: &[f32], m: usize, n: usize, k: usize) {
+    use std::arch::x86_64::*;
+
+    c.fill(0.0);
+    const KC: usize = 256;
+    const NC: usize = 128;
+
+    let mut p0 = 0usize;
+    while p0 < k {
+        let p_end = (p0 + KC).min(k);
+        let mut j0 = 0usize;
+        while j0 < n {
+            let j_end = (j0 + NC).min(n);
+            let j_vec_end = j0 + ((j_end - j0) & !15);
+            let mut i = 0usize;
+            while i + 6 <= m {
+                let mut j = j0;
+                while j < j_vec_end {
+                    unsafe {
+                        let c0p = c.as_mut_ptr().add((i + 0) * n + j);
+                        let c1p = c.as_mut_ptr().add((i + 1) * n + j);
+                        let c2p = c.as_mut_ptr().add((i + 2) * n + j);
+                        let c3p = c.as_mut_ptr().add((i + 3) * n + j);
+                        let c4p = c.as_mut_ptr().add((i + 4) * n + j);
+                        let c5p = c.as_mut_ptr().add((i + 5) * n + j);
+
+                        let mut c00 = _mm256_loadu_ps(c0p);
+                        let mut c01 = _mm256_loadu_ps(c0p.add(8));
+                        let mut c10 = _mm256_loadu_ps(c1p);
+                        let mut c11 = _mm256_loadu_ps(c1p.add(8));
+                        let mut c20 = _mm256_loadu_ps(c2p);
+                        let mut c21 = _mm256_loadu_ps(c2p.add(8));
+                        let mut c30 = _mm256_loadu_ps(c3p);
+                        let mut c31 = _mm256_loadu_ps(c3p.add(8));
+                        let mut c40 = _mm256_loadu_ps(c4p);
+                        let mut c41 = _mm256_loadu_ps(c4p.add(8));
+                        let mut c50 = _mm256_loadu_ps(c5p);
+                        let mut c51 = _mm256_loadu_ps(c5p.add(8));
+
+                        let a0p = a.as_ptr().add((i + 0) * k);
+                        let a1p = a.as_ptr().add((i + 1) * k);
+                        let a2p = a.as_ptr().add((i + 2) * k);
+                        let a3p = a.as_ptr().add((i + 3) * k);
+                        let a4p = a.as_ptr().add((i + 4) * k);
+                        let a5p = a.as_ptr().add((i + 5) * k);
+                        let mut bp = bt.as_ptr().add(p0 * n + j);
+
+                        for p in p0..p_end {
+                            let b0 = _mm256_loadu_ps(bp);
+                            let b1 = _mm256_loadu_ps(bp.add(8));
+                            let a0 = _mm256_set1_ps(*a0p.add(p));
+                            c00 = _mm256_fmadd_ps(a0, b0, c00);
+                            c01 = _mm256_fmadd_ps(a0, b1, c01);
+                            let a1 = _mm256_set1_ps(*a1p.add(p));
+                            c10 = _mm256_fmadd_ps(a1, b0, c10);
+                            c11 = _mm256_fmadd_ps(a1, b1, c11);
+                            let a2 = _mm256_set1_ps(*a2p.add(p));
+                            c20 = _mm256_fmadd_ps(a2, b0, c20);
+                            c21 = _mm256_fmadd_ps(a2, b1, c21);
+                            let a3 = _mm256_set1_ps(*a3p.add(p));
+                            c30 = _mm256_fmadd_ps(a3, b0, c30);
+                            c31 = _mm256_fmadd_ps(a3, b1, c31);
+                            let a4 = _mm256_set1_ps(*a4p.add(p));
+                            c40 = _mm256_fmadd_ps(a4, b0, c40);
+                            c41 = _mm256_fmadd_ps(a4, b1, c41);
+                            let a5 = _mm256_set1_ps(*a5p.add(p));
+                            c50 = _mm256_fmadd_ps(a5, b0, c50);
+                            c51 = _mm256_fmadd_ps(a5, b1, c51);
+                            bp = bp.add(n);
+                        }
+
+                        _mm256_storeu_ps(c0p, c00);
+                        _mm256_storeu_ps(c0p.add(8), c01);
+                        _mm256_storeu_ps(c1p, c10);
+                        _mm256_storeu_ps(c1p.add(8), c11);
+                        _mm256_storeu_ps(c2p, c20);
+                        _mm256_storeu_ps(c2p.add(8), c21);
+                        _mm256_storeu_ps(c3p, c30);
+                        _mm256_storeu_ps(c3p.add(8), c31);
+                        _mm256_storeu_ps(c4p, c40);
+                        _mm256_storeu_ps(c4p.add(8), c41);
+                        _mm256_storeu_ps(c5p, c50);
+                        _mm256_storeu_ps(c5p.add(8), c51);
+                    }
+                    j += 16;
+                }
+                for jj in j_vec_end..j_end {
+                    for rr in i..i + 6 {
+                        let mut acc = c[rr * n + jj];
+                        for p in p0..p_end {
+                            acc += a[rr * k + p] * bt[p * n + jj];
+                        }
+                        c[rr * n + jj] = acc;
+                    }
+                }
+                i += 6;
+            }
+            while i < m {
+                let mut j = j0;
+                while j < j_vec_end {
+                    unsafe {
+                        let cp = c.as_mut_ptr().add(i * n + j);
+                        let mut c0 = _mm256_loadu_ps(cp);
+                        let mut c1 = _mm256_loadu_ps(cp.add(8));
+                        let ap = a.as_ptr().add(i * k);
+                        let mut bp = bt.as_ptr().add(p0 * n + j);
+                        for p in p0..p_end {
+                            let av = _mm256_set1_ps(*ap.add(p));
+                            c0 = _mm256_fmadd_ps(av, _mm256_loadu_ps(bp), c0);
+                            c1 = _mm256_fmadd_ps(av, _mm256_loadu_ps(bp.add(8)), c1);
+                            bp = bp.add(n);
+                        }
+                        _mm256_storeu_ps(cp, c0);
+                        _mm256_storeu_ps(cp.add(8), c1);
+                    }
+                    j += 16;
+                }
+                for jj in j_vec_end..j_end {
+                    let mut acc = c[i * n + jj];
+                    for p in p0..p_end {
+                        acc += a[i * k + p] * bt[p * n + jj];
+                    }
+                    c[i * n + jj] = acc;
+                }
+                i += 1;
+            }
+            j0 = j_end;
+        }
+        p0 = p_end;
+    }
+}
+
+/// Fast `C[m, n] = A[m, k] * B[n, k]^T` using reusable transpose scratch `bt[k * n]`.
+fn sgemm_nt_fast(c: &mut [f32], a: &[f32], b: &[f32], bt: &mut [f32], m: usize, n: usize, k: usize) {
+    let _ = bt;
+    if m == 0 || n == 0 || k == 0 {
+        c.fill(0.0);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            transpose_nk_to_kn(b, &mut bt[..k * n], n, k);
+            unsafe { sgemm_nn_avx2(c, a, &bt[..k * n], m, n, k) };
+            return;
+        }
+    }
+    sgemm_nt(c, a, b, m, n, k);
+}
+
+fn load_gguf_expert_rotated(
+    weights: &WeightSource,
+    name: &str,
+    eid: usize,
+    rows: usize,
+    cols: usize,
+    had_log2: u32,
+    dst: &mut [f32],
+) -> Result<(), String> {
+    match weights.expert_matrix(name, eid)? {
+        TensorView::Gguf {
+            ggml_type,
+            bytes,
+            rows: r,
+            cols: c,
+        } => {
+            if r != rows || c != cols {
+                return Err(format!(
+                    "{name}[{eid}] shape mismatch: got [{r}, {c}], expected [{rows}, {cols}]"
+                ));
+            }
+            let stride = ggml_type.row_bytes(cols)?;
+            for row in 0..rows {
+                let d = &mut dst[row * cols..(row + 1) * cols];
+                dequantize_gguf_row(ggml_type, &bytes[row * stride..(row + 1) * stride], d)?;
+                if had_log2 > 0 {
+                    fwht_inplace(d, had_log2);
+                }
+            }
+            Ok(())
+        }
+        _ => Err(format!("expected GGUF tensor for {name}")),
+    }
+}
+
+/// Compute per-expert `Q2_G64` / `Q3_G32` usage-weighted FFN output error and SuMoE `S_max`
+/// on the `fit` split (`[0..fit_tokens)`) for one Qwen4 MoE layer.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_layer_expert_sensitivities(
+    weights: &WeightSource,
+    calib: &CalibLayer,
+    layer: usize,
+    hs: usize,
+    inter: usize,
+    num_experts: usize,
+    had_log2: u32,
+    fit_tokens: usize,
+    num_threads: usize,
+) -> Result<Vec<ExpertSensitivity>, String> {
+    let mut recs: Vec<ExpertSensitivity> = (0..num_experts)
+        .map(|e| ExpertSensitivity {
+            layer,
+            expert: e,
+            ..Default::default()
+        })
+        .collect();
+    if fit_tokens == 0 || num_experts == 0 {
+        return Ok(recs);
+    }
+
+    let routes = calib.expert_routes(0, fit_tokens, num_experts);
+    let g_name = format!("blk.{layer}.ffn_gate_exps.weight");
+    let u_name = format!("blk.{layer}.ffn_up_exps.weight");
+    let d_name = format!("blk.{layer}.ffn_down_exps.weight");
+
+    let nt = num_threads.max(1).min(num_experts);
+    let next_e = AtomicUsize::new(0);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let recs_ptr = recs.as_mut_ptr() as usize;
+
+    std::thread::scope(|s| {
+        for _ in 0..nt {
+            let routes_ref = &routes;
+            let err_ref = &first_err;
+            let g_ref = g_name.as_str();
+            let u_ref = u_name.as_str();
+            let d_ref = d_name.as_str();
+            let next_ref = &next_e;
+            s.spawn(move || {
+                let mut wg = vec![0.0f32; inter * hs];
+                let mut wu = vec![0.0f32; inter * hs];
+                let mut wd = vec![0.0f32; hs * inter];
+                let mut wg_q = vec![0.0f32; inter * hs];
+                let mut wu_q = vec![0.0f32; inter * hs];
+                let mut wd_q = vec![0.0f32; hs * inter];
+                let mut bt = vec![0.0f32; inter * hs];
+                let mut x_e = Vec::<f32>::new();
+                let mut g_out = Vec::<f32>::new();
+                let mut u_out = Vec::<f32>::new();
+                let mut y_true = Vec::<f32>::new();
+                let mut y_hat = Vec::<f32>::new();
+
+                loop {
+                    let e = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if e >= num_experts {
+                        break;
+                    }
+                    if err_ref.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let rt = &routes_ref[e];
+                    let n = rt.len();
+                    let mut rec = ExpertSensitivity {
+                        layer,
+                        expert: e,
+                        n_fit: n,
+                        ..Default::default()
+                    };
+                    if n == 0 {
+                        unsafe {
+                            *(recs_ptr as *mut ExpertSensitivity).add(e) = rec;
+                        }
+                        continue;
+                    }
+
+                    let res = (|| -> Result<(), String> {
+                        load_gguf_expert_rotated(weights, g_ref, e, inter, hs, had_log2, &mut wg)?;
+                        load_gguf_expert_rotated(weights, u_ref, e, inter, hs, had_log2, &mut wu)?;
+                        load_gguf_expert_rotated(weights, d_ref, e, hs, inter, had_log2, &mut wd)?;
+                        Ok(())
+                    })();
+                    if let Err(err) = res {
+                        let mut guard = err_ref.lock().unwrap();
+                        if guard.is_none() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
+
+                    x_e.resize(n * hs, 0.0);
+                    for (i, &(tok, _)) in rt.iter().enumerate() {
+                        x_e[i * hs..(i + 1) * hs]
+                            .copy_from_slice(&calib.x_rot[tok * hs..(tok + 1) * hs]);
+                    }
+                    g_out.resize(n * inter, 0.0);
+                    u_out.resize(n * inter, 0.0);
+                    y_true.resize(n * hs, 0.0);
+                    y_hat.resize(n * hs, 0.0);
+
+                    sgemm_nt_fast(&mut g_out, &x_e, &wg, &mut bt, n, inter, hs);
+                    sgemm_nt_fast(&mut u_out, &x_e, &wu, &mut bt, n, inter, hs);
+                    for i in 0..n {
+                        let gr = &mut g_out[i * inter..(i + 1) * inter];
+                        let ur = &u_out[i * inter..(i + 1) * inter];
+                        for j in 0..inter {
+                            gr[j] = silu(gr[j]) * ur[j];
+                        }
+                        if had_log2 > 0 {
+                            fwht_inplace(gr, had_log2);
+                        }
+                    }
+                    sgemm_nt_fast(&mut y_true, &g_out, &wd, &mut bt, n, hs, inter);
+
+                    for (i, &(_, rw)) in rt.iter().enumerate() {
+                        let yr = &y_true[i * hs..(i + 1) * hs];
+                        let mut norm2 = 0.0f64;
+                        let mut inf_norm = 0.0f32;
+                        for &v in yr {
+                            let vf = v as f64;
+                            norm2 += vf * vf;
+                            let av = v.abs();
+                            if av > inf_norm {
+                                inf_norm = av;
+                            }
+                        }
+                        let w2 = (rw as f64) * (rw as f64);
+                        rec.sig += w2 * norm2;
+                        if inf_norm > rec.s_max {
+                            rec.s_max = inf_norm;
+                        }
+                    }
+
+                    for fmt in [ExpertDType::Q2G64, ExpertDType::Q3G32] {
+                        rtn_quantize_dequant_fmt(&wg, inter, hs, fmt, &mut wg_q);
+                        rtn_quantize_dequant_fmt(&wu, inter, hs, fmt, &mut wu_q);
+                        rtn_quantize_dequant_fmt(&wd, hs, inter, fmt, &mut wd_q);
+
+                        sgemm_nt_fast(&mut g_out, &x_e, &wg_q, &mut bt, n, inter, hs);
+                        sgemm_nt_fast(&mut u_out, &x_e, &wu_q, &mut bt, n, inter, hs);
+                        for i in 0..n {
+                            let gr = &mut g_out[i * inter..(i + 1) * inter];
+                            let ur = &u_out[i * inter..(i + 1) * inter];
+                            for j in 0..inter {
+                                gr[j] = silu(gr[j]) * ur[j];
+                            }
+                            if had_log2 > 0 {
+                                fwht_inplace(gr, had_log2);
+                            }
+                        }
+                        sgemm_nt_fast(&mut y_hat, &g_out, &wd_q, &mut bt, n, hs, inter);
+
+                        let mut err_sum = 0.0f64;
+                        for (i, &(_, rw)) in rt.iter().enumerate() {
+                            let yt = &y_true[i * hs..(i + 1) * hs];
+                            let yh = &y_hat[i * hs..(i + 1) * hs];
+                            let mut d2 = 0.0f64;
+                            for r in 0..hs {
+                                let d = (yt[r] - yh[r]) as f64;
+                                d2 += d * d;
+                            }
+                            let w2 = (rw as f64) * (rw as f64);
+                            err_sum += w2 * d2;
+                        }
+                        if fmt == ExpertDType::Q2G64 {
+                            rec.err_q2g64 = err_sum;
+                        } else {
+                            rec.err_q3g32 = err_sum;
+                        }
+                    }
+
+                    unsafe {
+                        *(recs_ptr as *mut ExpertSensitivity).add(e) = rec;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(e) = first_err.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(recs)
+}
+
+/// Allocate per-expert `{Q2_G64, Q3_G32}` formats across all `num_layers × num_experts`:
+/// 1. Compute objective errors (raw or layer-normalized by `Σ_e sig(l, e)`).
+/// 2. Shrink each expert's errors toward its layer mean with `alpha` (`(1 - α) e + α mean_l(e)`).
+/// 3. Pin the top `pin_super` super experts by SuMoE `s_max` (> 0) to `Q3_G32` regardless.
+/// 4. Greedily upgrade remaining experts from `Q2_G64 -> Q3_G32` in descending order of
+///    shrunk error reduction per byte `(shrunk_q2 - shrunk_q3) / Δbytes` until `budget_bytes`
+///    (`round(budget * uniform_q2g32_bytes)`) is reached.
+pub fn allocate_mixed_experts(
+    sensitivities: &[ExpertSensitivity],
+    num_layers: usize,
+    num_experts: usize,
+    hs: usize,
+    inter: usize,
+    config: MixedAllocConfig,
+) -> Result<MixedAllocPlan, String> {
+    if !config.budget.is_finite() || config.budget <= 0.0 {
+        return Err(format!("invalid --moe-mixed budget {}", config.budget));
+    }
+    if !config.alpha.is_finite() || !(0.0..=1.0).contains(&config.alpha) {
+        return Err(format!(
+            "invalid --moe-mixed-alpha {} (must be in [0.0, 1.0])",
+            config.alpha
+        ));
+    }
+    let n_total = num_layers * num_experts;
+    if sensitivities.len() != n_total {
+        return Err(format!(
+            "sensitivities len {} != num_layers * num_experts ({n_total})",
+            sensitivities.len()
+        ));
+    }
+
+    let b_q2g64 = ExpertDType::Q2G64.record_bytes(hs, inter) as u64;
+    let b_q2g32 = ExpertDType::Q2G32.record_bytes(hs, inter) as u64;
+    let b_q3g32 = ExpertDType::Q3G32.record_bytes(hs, inter) as u64;
+    if b_q3g32 <= b_q2g64 {
+        return Err("Q3_G32 record size must exceed Q2_G64 record size".into());
+    }
+    let delta_bytes = b_q3g32 - b_q2g64;
+    let uniform_q2g32_bytes = (n_total as u64) * b_q2g32;
+    let budget_bytes = ((uniform_q2g32_bytes as f64) * config.budget).round() as u64;
+    let min_bytes = (n_total as u64) * b_q2g64;
+    if budget_bytes < min_bytes {
+        return Err(format!(
+            "--moe-mixed budget {:.4}x ({budget_bytes} B) is smaller than all-Q2_G64 minimum ({min_bytes} B = {:.4}x)",
+            config.budget,
+            min_bytes as f64 / uniform_q2g32_bytes.max(1) as f64
+        ));
+    }
+
+    // Index sensitivities cleanly by (layer, expert).
+    let mut grid: Vec<Option<&ExpertSensitivity>> = vec![None; n_total];
+    for r in sensitivities {
+        if r.layer >= num_layers || r.expert >= num_experts {
+            return Err(format!(
+                "sensitivity record out of range: layer={} expert={}",
+                r.layer, r.expert
+            ));
+        }
+        grid[r.layer * num_experts + r.expert] = Some(r);
+    }
+    let recs: Vec<&ExpertSensitivity> = grid
+        .into_iter()
+        .enumerate()
+        .map(|(i, o)| o.ok_or_else(|| format!("missing sensitivity record at flat index {i}")))
+        .collect::<Result<_, _>>()?;
+
+    // 1. Objective errors (raw or layer-normalized).
+    let mut layer_sig = vec![0.0f64; num_layers];
+    for r in &recs {
+        layer_sig[r.layer] += r.sig;
+    }
+    let mut obj_q2 = vec![0.0f64; n_total];
+    let mut obj_q3 = vec![0.0f64; n_total];
+    for (idx, r) in recs.iter().enumerate() {
+        if config.layer_normalized {
+            let ls = layer_sig[r.layer];
+            if ls > 1e-30 {
+                obj_q2[idx] = r.err_q2g64 / ls;
+                obj_q3[idx] = r.err_q3g32 / ls;
+            }
+        } else {
+            obj_q2[idx] = r.err_q2g64;
+            obj_q3[idx] = r.err_q3g32;
+        }
+    }
+
+    // 2. Shrink each expert's errors toward its layer mean with α.
+    let alpha = config.alpha;
+    let one_m = 1.0 - alpha;
+    let mut shrunk_gain = vec![0.0f64; n_total];
+    for l in 0..num_layers {
+        let base = l * num_experts;
+        let mean_q2: f64 = obj_q2[base..base + num_experts].iter().sum::<f64>()
+            / (num_experts.max(1) as f64);
+        let mean_q3: f64 = obj_q3[base..base + num_experts].iter().sum::<f64>()
+            / (num_experts.max(1) as f64);
+        for e in 0..num_experts {
+            let idx = base + e;
+            let sq2 = one_m * obj_q2[idx] + alpha * mean_q2;
+            let sq3 = one_m * obj_q3[idx] + alpha * mean_q3;
+            shrunk_gain[idx] = sq2 - sq3;
+        }
+    }
+
+    // 3. Initialize all experts to Q2_G64, then pin top `pin_super` by SuMoE S_max (> 0) to Q3_G32.
+    let mut assign = vec![ExpertDType::Q2G64; n_total];
+    let mut is_pinned = vec![false; n_total];
+    let mut used_bytes = min_bytes;
+    let mut pinned_super = Vec::new();
+
+    if config.pin_super > 0 {
+        let mut by_smax: Vec<(usize, f32)> = recs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.s_max > 0.0 && r.s_max.is_finite())
+            .map(|(idx, r)| (idx, r.s_max))
+            .collect();
+        by_smax.sort_by(|a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        for &(idx, smax) in by_smax.iter().take(config.pin_super) {
+            assign[idx] = ExpertDType::Q3G32;
+            is_pinned[idx] = true;
+            used_bytes += delta_bytes;
+            pinned_super.push((recs[idx].layer, recs[idx].expert, smax));
+        }
+    }
+
+    // 4. Multi-choice knapsack greedy over {Q2_G64, Q3_G32} on remaining budget.
+    // Every upgrade step has identical Δbytes = b_q3g32 - b_q2g64, so sorting by slope
+    // `shrunk_gain / Δbytes` descending is equivalent to sorting by `shrunk_gain` descending.
+    let mut candidates: Vec<(usize, f64)> = (0..n_total)
+        .filter(|&idx| !is_pinned[idx] && shrunk_gain[idx] > 0.0)
+        .map(|idx| (idx, shrunk_gain[idx] / (delta_bytes as f64)))
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+    });
+    for &(idx, _slope) in &candidates {
+        if used_bytes + delta_bytes <= budget_bytes {
+            assign[idx] = ExpertDType::Q3G32;
+            used_bytes += delta_bytes;
+        } else {
+            break;
+        }
+    }
+
+    // Build per-layer summaries.
+    let mut dtypes = Vec::with_capacity(num_layers);
+    let mut layers = Vec::with_capacity(num_layers);
+    let mut total_q3 = 0usize;
+    let mut total_q2g64 = 0usize;
+    for l in 0..num_layers {
+        let base = l * num_experts;
+        let row = assign[base..base + num_experts].to_vec();
+        let mut q3_count = 0usize;
+        let mut q2g64_count = 0usize;
+        let mut pinned_super_count = 0usize;
+        for e in 0..num_experts {
+            if is_pinned[base + e] {
+                pinned_super_count += 1;
+            }
+            match row[e] {
+                ExpertDType::Q3G32 => q3_count += 1,
+                ExpertDType::Q2G64 => q2g64_count += 1,
+                _ => {}
+            }
+        }
+        let expert_bytes = (q3_count as u64) * b_q3g32 + (q2g64_count as u64) * b_q2g64;
+        total_q3 += q3_count;
+        total_q2g64 += q2g64_count;
+        dtypes.push(row);
+        layers.push(LayerAllocSummary {
+            layer: l,
+            q3_count,
+            q2g64_count,
+            pinned_super_count,
+            expert_bytes,
+        });
+    }
+
+    Ok(MixedAllocPlan {
+        config,
+        num_layers,
+        num_experts,
+        dtypes,
+        pinned_super,
+        layers,
+        total_q3,
+        total_q2g64,
+        total_expert_bytes: used_bytes,
+        uniform_q2g32_bytes,
+        budget_bytes,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Report formatting & JSON writer
 // ---------------------------------------------------------------------------
@@ -1735,6 +2740,7 @@ pub struct CalibReport {
     pub gptq_experts_secs: f64,
     pub layers: Vec<LayerCalibMetrics>,
     pub totals: LayerCalibMetrics,
+    pub mixed_plan: Option<MixedAllocPlan>,
 }
 
 fn json_escape(s: &str) -> String {
@@ -1783,6 +2789,35 @@ impl CalibReport {
         let _ = writeln!(out, "  \"eval_docs\": {},", self.split.eval_docs);
         let _ = writeln!(out, "  \"pack_secs\": {:.3},", self.pack_secs);
         let _ = writeln!(out, "  \"gptq_experts_secs\": {:.3},", self.gptq_experts_secs);
+        if let Some(ref mp) = self.mixed_plan {
+            let obj = if mp.config.layer_normalized {
+                "layer_norm"
+            } else {
+                "raw"
+            };
+            let _ = writeln!(out, "  \"mixed_alloc\": {{");
+            let _ = writeln!(out, "    \"budget\": {:.6},", mp.config.budget);
+            let _ = writeln!(out, "    \"alpha\": {:.6},", mp.config.alpha);
+            let _ = writeln!(out, "    \"objective\": {},", json_escape(obj));
+            let _ = writeln!(out, "    \"pin_super\": {},", mp.config.pin_super);
+            let _ = writeln!(out, "    \"pinned_count\": {},", mp.pinned_super.len());
+            let _ = writeln!(out, "    \"total_q3_g32\": {},", mp.total_q3);
+            let _ = writeln!(out, "    \"total_q2_g64\": {},", mp.total_q2g64);
+            let _ = writeln!(out, "    \"total_expert_bytes\": {},", mp.total_expert_bytes);
+            let _ = writeln!(out, "    \"uniform_q2_g32_bytes\": {},", mp.uniform_q2g32_bytes);
+            let _ = writeln!(out, "    \"budget_bytes\": {},", mp.budget_bytes);
+            let _ = writeln!(out, "    \"layers\": [");
+            for (idx, ls) in mp.layers.iter().enumerate() {
+                let comma = if idx + 1 < mp.layers.len() { "," } else { "" };
+                let _ = writeln!(
+                    out,
+                    "      {{\"layer\": {}, \"q3_g32\": {}, \"q2_g64\": {}, \"pinned_super\": {}, \"expert_bytes\": {}}}{comma}",
+                    ls.layer, ls.q3_count, ls.q2g64_count, ls.pinned_super_count, ls.expert_bytes
+                );
+            }
+            let _ = writeln!(out, "    ]");
+            let _ = writeln!(out, "  }},");
+        }
         let t = &self.totals;
         let _ = writeln!(out, "  \"totals\": {{");
         let _ = writeln!(out, "    \"cold_experts\": {},", t.cold_experts);
@@ -2191,5 +3226,208 @@ mod tests {
             alpha_lr < 0.15,
             "expected minimal shrinkage on low-rank signal, got alpha={alpha_lr}"
         );
+    }
+
+    #[test]
+    fn gptq_q3_g32_identity_matches_rtn_and_beats_rtn_on_correlated_data() {
+        use crate::quant::{q3_g32_total_bytes, quantize_matrix_q3_g32};
+
+        let rows = 64usize;
+        let cols = 256usize;
+        let w_orig = gen_normal(rows * cols, 0x3333_4444_5555_6666);
+
+        // 1. Identity Hessian -> exact byte-for-byte match with RTN quantize_matrix_q3_g32
+        let mut id_u = vec![0.0f32; cols * cols];
+        for i in 0..cols {
+            id_u[i * cols + i] = 1.0;
+        }
+        let hi1_off = q3_g32_hi1_offset(rows, cols);
+        let sc_off = q3_g32_scales_offset(rows, cols);
+        let total = q3_g32_total_bytes(rows, cols);
+        let rtn_bytes = quantize_matrix_q3_g32(&w_orig, rows, cols);
+
+        let mut w_work = w_orig.clone();
+        let mut gptq_bytes = vec![0x55u8; total];
+        let mut w_deq = vec![0.0f32; rows * cols];
+        gptq_quantize_q3_g32(
+            &mut w_work,
+            rows,
+            cols,
+            &id_u,
+            &mut gptq_bytes,
+            hi1_off,
+            sc_off,
+            Some(&mut w_deq),
+        );
+        assert_eq!(
+            gptq_bytes, rtn_bytes,
+            "H=I Q3_G32 GPTQ must match quantize_matrix_q3_g32 byte-for-byte"
+        );
+        let mut row_deq = vec![0.0f32; cols];
+        for r in 0..rows {
+            dequantize_row_q3_g32_bytes(
+                &gptq_bytes[r * (cols / 4)..(r + 1) * (cols / 4)],
+                &gptq_bytes[hi1_off + r * (cols / 8)..hi1_off + (r + 1) * (cols / 8)],
+                &gptq_bytes[sc_off + r * (cols / 32) * 2..sc_off + (r + 1) * (cols / 32) * 2],
+                &mut row_deq,
+            );
+            assert_eq!(&w_deq[r * cols..(r + 1) * cols], &row_deq[..]);
+        }
+
+        // 2. Correlated activations -> Q3_G32 GPTQ strictly beats RTN error
+        let n_tok = 512usize;
+        let rank = 64usize;
+        let z = gen_normal(n_tok * rank, 0x7777_8888_9999_aaaa);
+        let f = gen_normal(rank * cols, 0xbbbb_cccc_dddd_eeee);
+        let eps = gen_normal(n_tok * cols, 0x1122_3344_5566_7788);
+        let mut x = vec![0.0f32; n_tok * cols];
+        for t in 0..n_tok {
+            for c in 0..cols {
+                let mut s = 0.0f32;
+                for k in 0..rank {
+                    s += z[t * rank + k] * f[k * cols + c];
+                }
+                x[t * cols + c] = s / (rank as f32).sqrt() + 0.1 * eps[t * cols + c];
+            }
+            fwht_inplace(&mut x[t * cols..(t + 1) * cols], 6);
+        }
+        let mut w_rot = w_orig.clone();
+        for r in 0..rows {
+            fwht_inplace(&mut w_rot[r * cols..(r + 1) * cols], 6);
+        }
+
+        let h = compute_hessian(&x, n_tok, cols, None, 2);
+        let u = compute_hinv_chol(&h, cols, GPTQ_DAMP_Q3_GATE_UP);
+        let mut w_work2 = w_rot.clone();
+        let mut dst2 = vec![0u8; total];
+        let mut w_gptq = vec![0.0f32; rows * cols];
+        gptq_quantize_q3_g32(
+            &mut w_work2,
+            rows,
+            cols,
+            &u,
+            &mut dst2,
+            hi1_off,
+            sc_off,
+            Some(&mut w_gptq),
+        );
+        let mut w_rtn = vec![0.0f32; rows * cols];
+        rtn_quantize_dequant_fmt(&w_rot, rows, cols, ExpertDType::Q3G32, &mut w_rtn);
+
+        let mut y_true = vec![0.0f32; n_tok * rows];
+        let mut y_rtn = vec![0.0f32; n_tok * rows];
+        let mut y_gptq = vec![0.0f32; n_tok * rows];
+        sgemm_nt(&mut y_true, &x, &w_rot, n_tok, rows, cols);
+        sgemm_nt(&mut y_rtn, &x, &w_rtn, n_tok, rows, cols);
+        sgemm_nt(&mut y_gptq, &x, &w_gptq, n_tok, rows, cols);
+
+        let mut acc = ErrorAccum::default();
+        let ones = vec![1.0f32; n_tok];
+        accum_weighted_output_error(&mut acc, &y_true, &y_rtn, &y_gptq, &ones, rows);
+        assert!(
+            acc.gptq_rel() < acc.rtn_rel() * 0.70,
+            "expected substantial Q3_G32 GPTQ gain: rtn={:.5} gptq={:.5}",
+            acc.rtn_rel(),
+            acc.gptq_rel()
+        );
+    }
+
+    #[test]
+    fn mixed_allocator_respects_budget_pins_shrinkage_and_layer_norm() {
+        let hs = 2048usize;
+        let inter = 512usize;
+        let num_layers = 2usize;
+        let num_experts = 10usize;
+
+        // Layer 0 has 100x lower raw signal than Layer 1, except (L0, E0) has huge S_max (super expert).
+        let mut sens = Vec::new();
+        for l in 0..num_layers {
+            let scale = if l == 0 { 1.0 } else { 100.0 };
+            for e in 0..num_experts {
+                let mult = (e + 1) as f64;
+                let sig = scale * mult * 10.0;
+                let err_q2 = scale * mult * 4.0;
+                let err_q3 = scale * mult * 1.0;
+                let s_max = if l == 0 && e == 0 {
+                    999.0f32 // low sensitivity, huge super expert
+                } else if l == 0 && e == 1 {
+                    500.0f32
+                } else {
+                    1.0f32
+                };
+                sens.push(ExpertSensitivity {
+                    layer: l,
+                    expert: e,
+                    n_fit: 100,
+                    sig,
+                    err_q2g64: err_q2,
+                    err_q3g32: err_q3,
+                    s_max,
+                });
+            }
+        }
+
+        // 1. At budget=1.00 (for hs=2048, inter=512: Q2G64=0.90x, Q3G32=1.40x -> 20% = 4 experts get Q3)
+        // Pin top 2 super experts -> (L0, E0) and (L0, E1) MUST be Q3_G32 regardless of low raw error;
+        // remaining 2 Q3 slots must go to highest raw error experts: (L1, E9) and (L1, E8).
+        let plan_raw = allocate_mixed_experts(
+            &sens,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 1.00,
+                alpha: 0.5,
+                layer_normalized: false,
+                pin_super: 2,
+            },
+        )
+        .unwrap();
+        assert!(plan_raw.total_expert_bytes <= plan_raw.budget_bytes);
+        assert_eq!(plan_raw.total_q3, 4);
+        assert_eq!(plan_raw.total_q2g64, 16);
+        assert_eq!(plan_raw.pinned_super.len(), 2);
+        assert_eq!(plan_raw.dtypes[0][0], ExpertDType::Q3G32);
+        assert_eq!(plan_raw.dtypes[0][1], ExpertDType::Q3G32);
+        assert_eq!(plan_raw.dtypes[1][9], ExpertDType::Q3G32);
+        assert_eq!(plan_raw.dtypes[1][8], ExpertDType::Q3G32);
+
+        // 2. Layer-normalized objective with pin_super=0 -> both layers get equal Q3 counts (2 each)
+        let plan_ln = allocate_mixed_experts(
+            &sens,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 1.00,
+                alpha: 0.5,
+                layer_normalized: true,
+                pin_super: 0,
+            },
+        )
+        .unwrap();
+        assert!(plan_ln.total_expert_bytes <= plan_ln.budget_bytes);
+        assert_eq!(plan_ln.layers[0].q3_count, 2);
+        assert_eq!(plan_ln.layers[1].q3_count, 2);
+        assert_eq!(plan_ln.dtypes[0][9], ExpertDType::Q3G32);
+        assert_eq!(plan_ln.dtypes[1][9], ExpertDType::Q3G32);
+
+        // 3. Infeasible budget (< 0.90x all-Q2_G64) is rejected
+        assert!(allocate_mixed_experts(
+            &sens,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 0.50,
+                alpha: 0.5,
+                layer_normalized: false,
+                pin_super: 0,
+            },
+        )
+        .is_err());
     }
 }

@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{Gemma4Config, LayerType, ModelArch, Qwen35Config, Qwen4MoeConfig};
+pub use crate::format::{ExpertDType, decode_expert_map_entry, encode_expert_map_entry};
 use crate::format::{AEGON_MAGIC, AegonFile, ArchId, DType};
 use crate::gguf::{GGUF_MAGIC, GgmlType, GgufFile, GgufValue};
 use crate::gguf_quant::dequantize_gguf_row;
@@ -238,6 +239,108 @@ impl WeightSource {
         }
     }
 
+    /// Zero-copy slice for a single contiguous Q3_G32 MoE expert (`gate + up + down`) in `.aegon`.
+    pub fn aegon_q3g32_expert(&self, layer: usize, expert_idx: usize) -> Result<&[u8], String> {
+        match self {
+            Self::Aegon(f) => {
+                let name = format!("blk.{layer}.exps_q3g32");
+                let (e, bytes) = f.tensor(&name)?;
+                let n_exp = e.shape[0] as usize;
+                let stride = e.shape[1] as usize;
+                if expert_idx >= n_exp {
+                    return Err(format!("expert_idx {expert_idx} out of range for {name} ({n_exp})"));
+                }
+                Ok(&bytes[expert_idx * stride..(expert_idx + 1) * stride])
+            }
+            Self::Gguf(_) => Err("not an .aegon Q3_G32 expert archive".into()),
+        }
+    }
+
+    /// Returns true if `layer` has `.aegon` packed MoE expert tensors (homogeneous or mixed).
+    pub fn has_aegon_experts(&self, layer: usize) -> bool {
+        match self {
+            Self::Aegon(f) => f.moe_experts.contains_key(&layer),
+            Self::Gguf(_) => false,
+        }
+    }
+
+    /// Returns the Hadamard `log2(block_size)` shared by all `.aegon` expert tensors of `layer`
+    /// (`0` if unrotated, GGUF, or no expert tensors in `layer`).
+    pub fn layer_expert_had_log2(&self, layer: usize) -> u32 {
+        match self {
+            Self::Aegon(f) => f.moe_experts.get(&layer).map(|t| t.had_log2).unwrap_or(0),
+            Self::Gguf(_) => 0,
+        }
+    }
+
+    /// Resolve a routed expert's storage format, absolute file byte offset, record byte length,
+    /// and layer Hadamard `had_log2` in an `.aegon` archive (works for both homogeneous legacy
+    /// files and mixed per-expert `blk.L.exps_map` files).
+    pub fn expert_location(
+        &self,
+        layer: usize,
+        eid: usize,
+    ) -> Result<(ExpertDType, u64, usize, u32), String> {
+        match self {
+            Self::Aegon(f) => {
+                let tbl = f
+                    .moe_experts
+                    .get(&layer)
+                    .ok_or_else(|| format!("layer {layer} has no .aegon expert tensors"))?;
+                let slot = tbl.slots.get(eid).ok_or_else(|| {
+                    format!(
+                        "expert_idx {eid} out of range for layer {layer} ({} experts)",
+                        tbl.slots.len()
+                    )
+                })?;
+                Ok((slot.dtype, slot.file_offset, slot.len, tbl.had_log2))
+            }
+            Self::Gguf(_) => Err("expert_location is only supported for .aegon archives".into()),
+        }
+    }
+
+    /// Cheap O(1) lookup of a single routed expert's `ExpertDType` in an `.aegon` archive.
+    pub fn expert_dtype(&self, layer: usize, eid: usize) -> Result<ExpertDType, String> {
+        self.expert_location(layer, eid).map(|(dt, _, _, _)| dt)
+    }
+
+    /// Zero-copy slice for a single routed expert record (`gate | up | down`) in an `.aegon`
+    /// archive, supporting both homogeneous and mixed per-expert layers.
+    pub fn expert_bytes(&self, layer: usize, eid: usize) -> Result<&[u8], String> {
+        match self {
+            Self::Aegon(f) => {
+                let (_, file_offset, len, _) = self.expert_location(layer, eid)?;
+                let start = file_offset as usize;
+                let end = start + len;
+                Ok(&f.mmap.as_bytes()[start..end])
+            }
+            Self::Gguf(_) => Err("expert_bytes is only supported for .aegon archives".into()),
+        }
+    }
+
+    /// Maximum expert record byte length across all layers and experts in an `.aegon` archive
+    /// (`0` if the archive has no `.aegon` MoE experts or is a GGUF file).
+    pub fn max_expert_bytes(&self) -> usize {
+        match self {
+            Self::Aegon(f) => f.max_expert_bytes,
+            Self::Gguf(_) => 0,
+        }
+    }
+
+    /// Returns the `ExpertDType` of every routed expert `0..num_experts` in `layer`.
+    pub fn layer_expert_dtypes(&self, layer: usize) -> Result<Vec<ExpertDType>, String> {
+        match self {
+            Self::Aegon(f) => {
+                let tbl = f
+                    .moe_experts
+                    .get(&layer)
+                    .ok_or_else(|| format!("layer {layer} has no .aegon expert tensors"))?;
+                Ok(tbl.slots.iter().map(|s| s.dtype).collect())
+            }
+            Self::Gguf(_) => Err("layer_expert_dtypes is only supported for .aegon archives".into()),
+        }
+    }
+
     pub fn load_tokenizer(&self) -> Result<AegonTokenizer, String> {
         match self {
             Self::Aegon(f) => AegonTokenizer::from_bytes(f.tokenizer_bytes()),
@@ -316,6 +419,7 @@ impl WeightSource {
                     DType::Q3G32 => Ok(TensorView::AegonQ3Soa { bytes, rows, cols }),
                     DType::Q2G32 => Ok(TensorView::AegonQ2G32Soa { bytes, rows, cols }),
                     DType::Q2G64 => Ok(TensorView::AegonQ2G64Soa { bytes, rows, cols }),
+                    DType::U16 => Err(format!("tensor '{logical_name}' is a U16 map, not a weight matrix")),
                     _ if matches!(
                         logical_name,
                         "embed" | "ple" | "token_embd.weight" | "per_layer_token_embd.weight"
@@ -1676,5 +1780,237 @@ mod tests {
         let mut dst32 = vec![0u8; ws.q2_g32_soa_size_bytes("blk.1.ffn_down.weight").unwrap()];
         assert_eq!(ws.write_matrix_as_q2_g32_soa("blk.1.ffn_down.weight", &mut dst32).unwrap(), (rows, cols));
         assert_eq!(dst32, q2_32);
+    }
+
+    #[test]
+    fn mixed_and_homogeneous_expert_format_roundtrip_and_legacy_compat() {
+        let hs = 64usize;
+        let inter = 64usize;
+        let s_q2g64 = ExpertDType::Q2G64.record_bytes(hs, inter);
+        let s_q2g32 = ExpertDType::Q2G32.record_bytes(hs, inter);
+        let s_q3g32 = ExpertDType::Q3G32.record_bytes(hs, inter);
+        let s_q4g32 = ExpertDType::Q4G32.record_bytes(hs, inter);
+        assert!(s_q2g64 < s_q2g32 && s_q2g32 < s_q3g32 && s_q3g32 < s_q4g32);
+
+        // Distinct deterministic payloads per expert so we verify exact slicing and offsets.
+        let make_rec = |len: usize, tag: u8| -> Vec<u8> {
+            (0..len).map(|i| tag.wrapping_add((i % 251) as u8)).collect()
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "aegon_mixed_experts_rt_{}.aegon",
+            std::process::id()
+        ));
+        // Layer 0: legacy-style homogeneous Q2_G32 (flags=0, no exps_map)
+        let l0_e0 = make_rec(s_q2g32, 10);
+        let l0_e1 = make_rec(s_q2g32, 11);
+        let l0_e2 = make_rec(s_q2g32, 12);
+        let l0_e3 = make_rec(s_q2g32, 13);
+        let mut l0_blob = Vec::new();
+        for b in [&l0_e0, &l0_e1, &l0_e2, &l0_e3] {
+            l0_blob.extend_from_slice(b);
+        }
+
+        // Layer 1: homogeneous Q3_G32 (had_log2=6, no exps_map)
+        let l1_recs: Vec<Vec<u8>> = (0..4).map(|e| make_rec(s_q3g32, 20 + e as u8)).collect();
+        let mut l1_blob = Vec::new();
+        for b in &l1_recs {
+            l1_blob.extend_from_slice(b);
+        }
+
+        // Layer 2: mixed Q2_G64 (eids 0, 2) + Q3_G32 (eids 1, 3) with blk.2.exps_map (had_log2=6)
+        let l2_e0 = make_rec(s_q2g64, 30);
+        let l2_e1 = make_rec(s_q3g32, 31);
+        let l2_e2 = make_rec(s_q2g64, 32);
+        let l2_e3 = make_rec(s_q3g32, 33);
+        let mut l2_q2 = Vec::new();
+        l2_q2.extend_from_slice(&l2_e0);
+        l2_q2.extend_from_slice(&l2_e2);
+        let mut l2_q3 = Vec::new();
+        l2_q3.extend_from_slice(&l2_e1);
+        l2_q3.extend_from_slice(&l2_e3);
+        let l2_map_u16 = [
+            encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+            encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+        ];
+        let l2_map_bytes: Vec<u8> = l2_map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        {
+            let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, b"{}", b"").unwrap();
+            wr.add_tensor("blk.0.exps_q2g32", DType::Q2G32, &[4, s_q2g32 as u64], &l0_blob)
+                .unwrap();
+            wr.add_tensor_with_flags("blk.1.exps_q3g32", DType::Q3G32, &[4, s_q3g32 as u64], 6, &l1_blob)
+                .unwrap();
+            wr.add_tensor_with_flags("blk.2.exps_q2g64", DType::Q2G64, &[2, s_q2g64 as u64], 6, &l2_q2)
+                .unwrap();
+            wr.add_tensor_with_flags("blk.2.exps_q3g32", DType::Q3G32, &[2, s_q3g32 as u64], 6, &l2_q3)
+                .unwrap();
+            wr.add_tensor("blk.2.exps_map", DType::U16, &[4], &l2_map_bytes)
+                .unwrap();
+            wr.finish().unwrap();
+        }
+
+        let ws = WeightSource::open(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(ws.max_expert_bytes(), s_q3g32);
+        assert!(ws.has_aegon_experts(0));
+        assert!(ws.has_aegon_experts(1));
+        assert!(ws.has_aegon_experts(2));
+        assert!(!ws.has_aegon_experts(3));
+
+        // Layer 0 (legacy homogeneous Q2_G32)
+        assert_eq!(ws.layer_expert_had_log2(0), 0);
+        assert_eq!(ws.layer_expert_dtypes(0).unwrap(), vec![ExpertDType::Q2G32; 4]);
+        assert_eq!(ws.expert_bytes(0, 0).unwrap(), l0_e0.as_slice());
+        assert_eq!(ws.expert_bytes(0, 2).unwrap(), l0_e2.as_slice());
+        assert_eq!(ws.aegon_q2g32_expert(0, 2).unwrap(), l0_e2.as_slice());
+        let (dt, off, len, had) = ws.expert_location(0, 3).unwrap();
+        assert_eq!((dt, len, had), (ExpertDType::Q2G32, s_q2g32, 0));
+        assert!(off > 0);
+
+        // Layer 1 (homogeneous Q3_G32)
+        assert_eq!(ws.layer_expert_had_log2(1), 6);
+        assert_eq!(ws.layer_expert_dtypes(1).unwrap(), vec![ExpertDType::Q3G32; 4]);
+        for e in 0..4 {
+            assert_eq!(ws.expert_bytes(1, e).unwrap(), l1_recs[e].as_slice());
+            assert_eq!(ws.aegon_q3g32_expert(1, e).unwrap(), l1_recs[e].as_slice());
+        }
+
+        // Layer 2 (mixed Q2_G64 + Q3_G32)
+        assert_eq!(ws.layer_expert_had_log2(2), 6);
+        assert_eq!(
+            ws.layer_expert_dtypes(2).unwrap(),
+            vec![
+                ExpertDType::Q2G64,
+                ExpertDType::Q3G32,
+                ExpertDType::Q2G64,
+                ExpertDType::Q3G32
+            ]
+        );
+        assert_eq!(ws.expert_bytes(2, 0).unwrap(), l2_e0.as_slice());
+        assert_eq!(ws.expert_bytes(2, 1).unwrap(), l2_e1.as_slice());
+        assert_eq!(ws.expert_bytes(2, 2).unwrap(), l2_e2.as_slice());
+        assert_eq!(ws.expert_bytes(2, 3).unwrap(), l2_e3.as_slice());
+        let (dt1, _, len1, had1) = ws.expert_location(2, 1).unwrap();
+        assert_eq!((dt1, len1, had1), (ExpertDType::Q3G32, s_q3g32, 6));
+        assert!(ws.expert_location(2, 4).is_err());
+    }
+
+    #[test]
+    fn mixed_expert_map_validation_rejects_malformed_files() {
+        let s_q2 = ExpertDType::Q2G64.record_bytes(64, 64);
+        let s_q3 = ExpertDType::Q3G32.record_bytes(64, 64);
+        let p_q2 = vec![0u8; 2 * s_q2];
+        let p_q3 = vec![0u8; 2 * s_q3];
+        let u16_bytes = |vals: &[u16]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        let check_err = |tag: &str, build: &dyn Fn(&mut AegonWriter)| {
+            let path = std::env::temp_dir().join(format!(
+                "aegon_bad_exps_{tag}_{}.aegon",
+                std::process::id()
+            ));
+            {
+                let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, b"{}", b"").unwrap();
+                build(&mut wr);
+                wr.finish().unwrap();
+            }
+            let res = WeightSource::open(&path);
+            let _ = std::fs::remove_file(&path);
+            assert!(res.is_err(), "expected validation failure for case '{tag}'");
+        };
+
+        // 1. Two expert tensors without blk.0.exps_map
+        check_err("missing_map", &|wr| {
+            wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+            wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+        });
+
+        // 2. Duplicate (fmt, local_idx) in map
+        check_err("dup_entry", &|wr| {
+            wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+            wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+            let map = u16_bytes(&[
+                encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+            ]);
+            wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
+        });
+
+        // 3. local_idx out of range
+        check_err("oob_local_idx", &|wr| {
+            wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+            wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+            let map = u16_bytes(&[
+                encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q2G64, 2).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+            ]);
+            wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
+        });
+
+        // 4. Map references absent format tensor
+        check_err("absent_fmt", &|wr| {
+            wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+            let map = u16_bytes(&[
+                encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+            ]);
+            wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
+        });
+
+        // 5. Map length != sum of tensor rows
+        check_err("len_mismatch", &|wr| {
+            wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+            wr.add_tensor("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], &p_q3).unwrap();
+            let map = u16_bytes(&[
+                encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+            ]);
+            wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
+        });
+
+        // 6. Mismatched had_log2 between expert tensors in same layer
+        check_err("mismatched_had", &|wr| {
+            wr.add_tensor_with_flags("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], 6, &p_q2)
+                .unwrap();
+            wr.add_tensor_with_flags("blk.0.exps_q3g32", DType::Q3G32, &[2, s_q3 as u64], 0, &p_q3)
+                .unwrap();
+            let map = u16_bytes(&[
+                encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q3G32, 1).unwrap(),
+            ]);
+            wr.add_tensor("blk.0.exps_map", DType::U16, &[4], &map).unwrap();
+        });
+
+        // 7. Map with wrong DType (F16 instead of U16)
+        check_err("wrong_map_dtype", &|wr| {
+            wr.add_tensor("blk.0.exps_q2g64", DType::Q2G64, &[2, s_q2 as u64], &p_q2).unwrap();
+            let map = u16_bytes(&[
+                encode_expert_map_entry(ExpertDType::Q2G64, 0).unwrap(),
+                encode_expert_map_entry(ExpertDType::Q2G64, 1).unwrap(),
+            ]);
+            wr.add_tensor("blk.0.exps_map", DType::F16, &[2], &map).unwrap();
+        });
+
+        // 8. Map present with 0 expert tensors
+        check_err("map_only", &|wr| {
+            let map = u16_bytes(&[0u16, 1u16]);
+            wr.add_tensor("blk.0.exps_map", DType::U16, &[2], &map).unwrap();
+        });
+
+        // 9. Wrong dtype on expert tensor (exps_q3g32 tagged as Q2G32)
+        check_err("wrong_exp_dtype", &|wr| {
+            wr.add_tensor("blk.0.exps_q3g32", DType::Q2G32, &[2, s_q3 as u64], &p_q3).unwrap();
+        });
     }
 }
