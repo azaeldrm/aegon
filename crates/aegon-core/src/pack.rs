@@ -53,11 +53,13 @@ pub enum PackProfile {
     /// projections with `cols >= 512 && cols % 512 == 0` at Q3_G32, keeping Layer 0, final 2 layers,
     /// PLE, embed/lm_head at Q4_G32.
     Q3S,
-    /// Sub-3-bit QuaRot Hadamard + mixed-precision (~2.35-2.50 bpw trunk):
-    /// - First & last 2 layers (`l == 0 || l + 2 >= num_layers`): rotated MSE `Q3_G32` (3.50 bpw)
-    /// - Middle Full-Attention projections (`q/k/v/o`): rotated MSE `Q3_G32` (3.50 bpw)
-    /// - Middle Sliding-Attention / DeltaNet & MLP projections: rotated MSE `Q2_G64` (2.25 bpw)
-    /// - MoE routed experts (`exps_q2g32`): rotated MSE `Q2_G32` (2.50 bpw)
+    /// Sub-3-bit QuaRot Hadamard + mixed-precision:
+    /// - First & last 2 layers (`l == 0 || l + 2 >= num_layers`): rotated MSE `Q4_G32` (4.50 bpw) for every trunk matrix
+    /// - MoE shared expert (`ffn_{gate,up,down}_shexp`): rotated MSE `Q4_G32` (4.50 bpw) in every layer
+    /// - Full-Attention `attn_v`/`attn_output`: rotated MSE `Q4_G32` (4.50 bpw); `attn_q`/`attn_k`: rotated MSE `Q3_G32` (3.50 bpw) when eligible, else `Q4_G32`
+    /// - Middle Sliding-Attention / DeltaNet (`attn_qkv_gate`, `attn_qkv`, `attn_gate`, `ssm_out`, sliding `q/k/v/o`): rotated MSE `Q3_G32` (3.50 bpw) when eligible, else `Q4_G32`
+    /// - Middle dense MLP (`ffn_{gate,up,down}`): rotated MSE `Q2_G64` (2.25 bpw) / `Q2_G32` (2.50 bpw)
+    /// - MoE routed experts (`exps_q2g32`/`exps_q2g64`): rotated MSE `Q2_G32` (2.50 bpw) / `Q2_G64` (2.25 bpw)
     /// - Embeddings, lm_head, norms, routers, PLE, HC: unchanged from `q3_m` (never rotated).
     Q2M,
 }
@@ -65,9 +67,16 @@ pub enum PackProfile {
 /// Logical category of a trunk projection used by [`PackProfile::trunk_quant`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrunkKind {
-    FullAttn,
+    /// Full-attention query / key projections (`attn_q`, `attn_k`, `q`, `k`).
+    FullAttnQk,
+    /// Full-attention value / output projections (`attn_v`, `attn_output`, `v`, `o`).
+    FullAttnVo,
+    /// Sliding-window attention or Gated DeltaNet projections (`attn_qkv_gate`, `attn_qkv`, `attn_gate`, `ssm_out`, sliding `q/k/v/o`).
     SlidingOrDeltaNet,
+    /// Dense FFN / MLP projections (`ffn_gate`, `ffn_up`, `ffn_down`, `gate`, `up`, `down`).
     Mlp,
+    /// MoE shared-expert projections (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`).
+    SharedExpert,
 }
 
 /// Target quantized matrix format chosen for a trunk projection.
@@ -148,25 +157,37 @@ impl PackProfile {
                 }
             }
             Self::Q3S => {
-                if Self::is_middle_layer(layer, num_layers) && Self::eligible_q3_cols(cols) {
+                if kind != TrunkKind::SharedExpert
+                    && Self::is_middle_layer(layer, num_layers)
+                    && Self::eligible_q3_cols(cols)
+                {
                     MatrixQuant::Q3G32
                 } else {
                     MatrixQuant::Q4G32
                 }
             }
             Self::Q2M => {
-                if Self::is_edge_layer_q2m(layer, num_layers) || kind == TrunkKind::FullAttn {
-                    if Self::eligible_q3_cols(cols) {
-                        MatrixQuant::Q3G32
-                    } else {
-                        MatrixQuant::Q4G32
+                if Self::is_edge_layer_q2m(layer, num_layers) {
+                    return MatrixQuant::Q4G32;
+                }
+                match kind {
+                    TrunkKind::SharedExpert | TrunkKind::FullAttnVo => MatrixQuant::Q4G32,
+                    TrunkKind::FullAttnQk | TrunkKind::SlidingOrDeltaNet => {
+                        if Self::eligible_q3_cols(cols) {
+                            MatrixQuant::Q3G32
+                        } else {
+                            MatrixQuant::Q4G32
+                        }
                     }
-                } else if cols >= 64 && cols % 64 == 0 {
-                    MatrixQuant::Q2G64
-                } else if cols >= 32 && cols % 32 == 0 {
-                    MatrixQuant::Q2G32
-                } else {
-                    MatrixQuant::Q4G32
+                    TrunkKind::Mlp => {
+                        if cols >= 64 && cols % 64 == 0 {
+                            MatrixQuant::Q2G64
+                        } else if cols >= 32 && cols % 32 == 0 {
+                            MatrixQuant::Q2G32
+                        } else {
+                            MatrixQuant::Q4G32
+                        }
+                    }
                 }
             }
         }
@@ -2196,17 +2217,17 @@ fn pack_from_gguf(
             }
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("l{l}");
-                let attn_kind = if cfg.layer_types[l] == LayerType::Full {
-                    TrunkKind::FullAttn
+                let (qk_kind, vo_kind) = if cfg.layer_types[l] == LayerType::Full {
+                    (TrunkKind::FullAttnQk, TrunkKind::FullAttnVo)
                 } else {
-                    TrunkKind::SlidingOrDeltaNet
+                    (TrunkKind::SlidingOrDeltaNet, TrunkKind::SlidingOrDeltaNet)
                 };
-                est_total += est_gguf_trunk(&w, &format!("{p}.q"), profile, l, cfg.num_hidden_layers, attn_kind);
-                est_total += est_gguf_trunk(&w, &format!("{p}.o"), profile, l, cfg.num_hidden_layers, attn_kind);
+                est_total += est_gguf_trunk(&w, &format!("{p}.q"), profile, l, cfg.num_hidden_layers, qk_kind);
+                est_total += est_gguf_trunk(&w, &format!("{p}.o"), profile, l, cfg.num_hidden_layers, vo_kind);
                 if !cfg.is_kv_shared(l) {
-                    est_total += est_gguf_trunk(&w, &format!("{p}.k"), profile, l, cfg.num_hidden_layers, attn_kind);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.k"), profile, l, cfg.num_hidden_layers, qk_kind);
                     if w.has_tensor(&format!("{p}.v")) {
-                        est_total += est_gguf_trunk(&w, &format!("{p}.v"), profile, l, cfg.num_hidden_layers, attn_kind);
+                        est_total += est_gguf_trunk(&w, &format!("{p}.v"), profile, l, cfg.num_hidden_layers, vo_kind);
                     }
                 }
                 est_total += est_gguf_trunk(&w, &format!("{p}.gate"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
@@ -2240,10 +2261,10 @@ fn pack_from_gguf(
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("l{l}");
                 let stage = format!("Packing layer {}/{}", l + 1, cfg.num_hidden_layers);
-                let attn_kind = if cfg.layer_types[l] == LayerType::Full {
-                    TrunkKind::FullAttn
+                let (qk_kind, vo_kind) = if cfg.layer_types[l] == LayerType::Full {
+                    (TrunkKind::FullAttnQk, TrunkKind::FullAttnVo)
                 } else {
-                    TrunkKind::SlidingOrDeltaNet
+                    (TrunkKind::SlidingOrDeltaNet, TrunkKind::SlidingOrDeltaNet)
                 };
                 pack_gguf_f32(&w, &format!("{p}.in_norm"), &mut writer, &mut stats)?;
                 pack_gguf_f32(&w, &format!("{p}.post_attn_norm"), &mut writer, &mut stats)?;
@@ -2271,8 +2292,8 @@ fn pack_from_gguf(
                 let qkv_had = profile.trunk_group_had_log2(eff_had, &qkv_cols);
                 let o_had = profile.trunk_group_had_log2(eff_had, &[o_cols]);
 
-                let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, q_cols);
-                let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, o_cols);
+                let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, q_cols);
+                let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, o_cols);
                 let b = pack_gguf_matrix_general(&w, &q_name, q_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                 tracker.advance(b, stage.clone())?;
                 let b = pack_gguf_matrix_general(&w, &o_name, o_q, o_had, use_mse_q4, &mut writer, &mut stats)?;
@@ -2280,12 +2301,12 @@ fn pack_from_gguf(
                 if !cfg.is_kv_shared(l) {
                     pack_gguf_f32(&w, &format!("{p}.k_norm"), &mut writer, &mut stats)?;
                     let k_cols = w.matrix_shape(&k_name).map_err(PackError::Format)?.1;
-                    let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, k_cols);
+                    let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, k_cols);
                     let b = pack_gguf_matrix_general(&w, &k_name, k_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
                     if has_v {
                         let v_cols = w.matrix_shape(&v_name).map_err(PackError::Format)?.1;
-                        let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, v_cols);
+                        let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, v_cols);
                         let b = pack_gguf_matrix_general(&w, &v_name, v_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                         tracker.advance(b, stage.clone())?;
                     }
@@ -2346,10 +2367,10 @@ fn pack_from_gguf(
             for l in 0..cfg.num_hidden_layers {
                 let p = format!("blk.{l}");
                 if cfg.is_full_attention(l) {
-                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_q.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
-                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_k.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
-                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_v.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
-                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_output.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttn);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_q.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnQk);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_k.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnQk);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_v.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnVo);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_output.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnVo);
                 } else {
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_qkv.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
                     est_total += est_gguf_trunk(&w, &format!("{p}.attn_gate.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
@@ -2405,10 +2426,10 @@ fn pack_from_gguf(
                     let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
                     let qkv_had = profile.trunk_group_had_log2(eff_had, &[qc, kc, vc]);
                     let o_had = profile.trunk_group_had_log2(eff_had, &[oc]);
-                    let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, qc);
-                    let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, kc);
-                    let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, vc);
-                    let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, oc);
+                    let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, qc);
+                    let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, kc);
+                    let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, vc);
+                    let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, oc);
                     let b = pack_gguf_matrix_general(&w, &qn, qq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
                     let b = pack_gguf_matrix_general(&w, &kn, kq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
@@ -2534,16 +2555,16 @@ fn pack_from_gguf(
                     est_total += est_moe_trunk(&format!("{p}.attn_qkv_gate.weight"), l, TrunkKind::SlidingOrDeltaNet);
                     est_total += est_moe_trunk(&format!("{p}.ssm_out.weight"), l, TrunkKind::SlidingOrDeltaNet);
                 } else {
-                    est_total += est_moe_trunk(&format!("{p}.attn_q.weight"), l, TrunkKind::FullAttn);
-                    est_total += est_moe_trunk(&format!("{p}.attn_k.weight"), l, TrunkKind::FullAttn);
-                    est_total += est_moe_trunk(&format!("{p}.attn_v.weight"), l, TrunkKind::FullAttn);
-                    est_total += est_moe_trunk(&format!("{p}.attn_output.weight"), l, TrunkKind::FullAttn);
+                    est_total += est_moe_trunk(&format!("{p}.attn_q.weight"), l, TrunkKind::FullAttnQk);
+                    est_total += est_moe_trunk(&format!("{p}.attn_k.weight"), l, TrunkKind::FullAttnQk);
+                    est_total += est_moe_trunk(&format!("{p}.attn_v.weight"), l, TrunkKind::FullAttnVo);
+                    est_total += est_moe_trunk(&format!("{p}.attn_output.weight"), l, TrunkKind::FullAttnVo);
                 }
                 est_total += est_gguf_q4(&w, &format!("{p}.hc_ffn_down_inject.weight"));
                 est_total += est_gguf_q4(&w, &format!("{p}.hc_ffn_up.weight"));
-                est_total += est_moe_trunk(&format!("{p}.ffn_gate_shexp.weight"), l, TrunkKind::Mlp);
-                est_total += est_moe_trunk(&format!("{p}.ffn_up_shexp.weight"), l, TrunkKind::Mlp);
-                est_total += est_moe_trunk(&format!("{p}.ffn_down_shexp.weight"), l, TrunkKind::Mlp);
+                est_total += est_moe_trunk(&format!("{p}.ffn_gate_shexp.weight"), l, TrunkKind::SharedExpert);
+                est_total += est_moe_trunk(&format!("{p}.ffn_up_shexp.weight"), l, TrunkKind::SharedExpert);
+                est_total += est_moe_trunk(&format!("{p}.ffn_down_shexp.weight"), l, TrunkKind::SharedExpert);
                 if cfg.has_ple(l) {
                     est_total += est_gguf_q4(&w, &format!("{p}.ple_key.weight"));
                     est_total += est_gguf_q4(&w, &format!("{p}.ple_value.weight"));
@@ -2682,10 +2703,10 @@ fn pack_from_gguf(
                         let oc = w.matrix_shape(&on).map_err(PackError::Format)?.1;
                         let qkv_had = profile.trunk_group_had_log2(eff_had, &[qc, kc, vc]);
                         let o_had = profile.trunk_group_had_log2(eff_had, &[oc]);
-                        let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, qc);
-                        let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, kc);
-                        let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, vc);
-                        let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttn, oc);
+                        let qq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, qc);
+                        let kq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnQk, kc);
+                        let vq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, vc);
+                        let oq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::FullAttnVo, oc);
                         let b = pack_gguf_matrix_general(&w, &qn, qq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
                         tracker.advance(b, stage.clone())?;
                         let b = pack_gguf_matrix_general(&w, &kn, kq, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
@@ -2720,8 +2741,8 @@ fn pack_from_gguf(
                     let sdn = format!("{p}.ffn_down_shexp.weight");
                     let sh_in_had = exp_had;
                     let sh_down_had = profile.trunk_group_had_log2(eff_had, &[sh_inter]);
-                    let sgq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, hs);
-                    let sdq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::Mlp, sh_inter);
+                    let sgq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SharedExpert, hs);
+                    let sdq = profile.trunk_quant(l, cfg.num_hidden_layers, TrunkKind::SharedExpert, sh_inter);
                     let b = pack_gguf_matrix_general(&w, &sgn, sgq, sh_in_had, use_mse_q4, &mut writer, &mut stats)?;
                     tracker.advance(b, stage.clone())?;
                     let b = pack_gguf_matrix_general(&w, &sun, sgq, sh_in_had, use_mse_q4, &mut writer, &mut stats)?;
@@ -2956,16 +2977,16 @@ fn pack_from_safetensors_dir(
     }
     for l in 0..cfg.num_hidden_layers {
         let pfx = format!("model.language_model.layers.{l}");
-        let attn_kind = if cfg.layer_types[l] == LayerType::Full {
-            TrunkKind::FullAttn
+        let (qk_kind, vo_kind) = if cfg.layer_types[l] == LayerType::Full {
+            (TrunkKind::FullAttnQk, TrunkKind::FullAttnVo)
         } else {
-            TrunkKind::SlidingOrDeltaNet
+            (TrunkKind::SlidingOrDeltaNet, TrunkKind::SlidingOrDeltaNet)
         };
-        est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.q_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
-        est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.o_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
+        est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.q_proj.weight"), profile, l, cfg.num_hidden_layers, qk_kind);
+        est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.o_proj.weight"), profile, l, cfg.num_hidden_layers, vo_kind);
         if !cfg.is_kv_shared(l) {
-            est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.k_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
-            est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.v_proj.weight"), profile, l, cfg.num_hidden_layers, attn_kind);
+            est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.k_proj.weight"), profile, l, cfg.num_hidden_layers, qk_kind);
+            est_total += est_st_trunk(&map, &format!("{pfx}.self_attn.v_proj.weight"), profile, l, cfg.num_hidden_layers, vo_kind);
         }
         est_total += est_st_trunk(&map, &format!("{pfx}.mlp.gate_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
         est_total += est_st_trunk(&map, &format!("{pfx}.mlp.up_proj.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
@@ -3058,10 +3079,10 @@ fn pack_from_safetensors_dir(
         let pfx = format!("model.language_model.layers.{l}");
         let dst = format!("l{l}");
         let stage = format!("Packing layer {}/{}", l + 1, cfg.num_hidden_layers);
-        let attn_kind = if cfg.layer_types[l] == LayerType::Full {
-            TrunkKind::FullAttn
+        let (qk_kind, vo_kind) = if cfg.layer_types[l] == LayerType::Full {
+            (TrunkKind::FullAttnQk, TrunkKind::FullAttnVo)
         } else {
-            TrunkKind::SlidingOrDeltaNet
+            (TrunkKind::SlidingOrDeltaNet, TrunkKind::SlidingOrDeltaNet)
         };
 
         pack_f32_tensor(&mut st, &map, &format!("{pfx}.input_layernorm.weight"), &format!("{dst}.in_norm"), &mut writer, &mut stats)?;
@@ -3085,8 +3106,8 @@ fn pack_from_safetensors_dir(
         let qkv_had = profile.trunk_group_had_log2(eff_had, &qkv_cols);
         let o_had = profile.trunk_group_had_log2(eff_had, &[o_cols]);
 
-        let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, q_cols);
-        let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, o_cols);
+        let q_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, q_cols);
+        let o_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, o_cols);
         let b = pack_st_matrix_general(&mut st, &map, &q_src, &format!("{dst}.q"), q_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
         tracker.advance(b, stage.clone())?;
         let b = pack_st_matrix_general(&mut st, &map, &o_src, &format!("{dst}.o"), o_q, o_had, use_mse_q4, &mut writer, &mut stats)?;
@@ -3096,8 +3117,8 @@ fn pack_from_safetensors_dir(
             pack_f32_tensor(&mut st, &map, &format!("{pfx}.self_attn.k_norm.weight"), &format!("{dst}.k_norm"), &mut writer, &mut stats)?;
             let k_cols = st_cols(&k_src)?;
             let v_cols = st_cols(&v_src)?;
-            let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, k_cols);
-            let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, attn_kind, v_cols);
+            let k_q = profile.trunk_quant(l, cfg.num_hidden_layers, qk_kind, k_cols);
+            let v_q = profile.trunk_quant(l, cfg.num_hidden_layers, vo_kind, v_cols);
             let b = pack_st_matrix_general(&mut st, &map, &k_src, &format!("{dst}.k"), k_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
             tracker.advance(b, stage.clone())?;
             let b = pack_st_matrix_general(&mut st, &map, &v_src, &format!("{dst}.v"), v_q, qkv_had, use_mse_q4, &mut writer, &mut stats)?;
@@ -3233,22 +3254,107 @@ mod tests {
         assert_eq!(PackProfile::Q2M.trunk_group_had_log2(7, &[2560, 192]), 0);
         assert_eq!(PackProfile::Q2M.trunk_group_had_log2(6, &[2560, 192]), 6);
 
-        // Edge layers (layer 0 + final 2 layers) & full attention -> Q3_G32; middle sliding/DeltaNet & MLP -> Q2_G64
-        assert_eq!(PackProfile::Q2M.trunk_quant(0, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q3G32);
-        assert_eq!(PackProfile::Q2M.trunk_quant(22, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q3G32);
-        assert_eq!(PackProfile::Q2M.trunk_quant(23, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q3G32);
-        assert_eq!(PackProfile::Q2M.trunk_quant(3, 24, TrunkKind::FullAttn, 2048), MatrixQuant::Q3G32);
-        assert_eq!(PackProfile::Q2M.trunk_quant(3, 24, TrunkKind::Mlp, 2048), MatrixQuant::Q2G64);
-        assert_eq!(PackProfile::Q2M.trunk_quant(1, 24, TrunkKind::SlidingOrDeltaNet, 2048), MatrixQuant::Q2G64);
-        assert_eq!(PackProfile::Q2M.trunk_quant(1, 24, TrunkKind::Mlp, 6144), MatrixQuant::Q2G64);
+        // Exhaustive decision table for Q2M: each TrunkKind x edge/middle x eligible/ineligible cols
+        let n = 40usize;
+        let edge_layers = [0usize, n - 2, n - 1];
+        let mid_layers = [1usize, 3, 20, n - 3];
+        let all_kinds = [
+            TrunkKind::FullAttnQk,
+            TrunkKind::FullAttnVo,
+            TrunkKind::SlidingOrDeltaNet,
+            TrunkKind::Mlp,
+            TrunkKind::SharedExpert,
+        ];
+        // Edge layers: Q4_G32 for EVERY trunk kind and column width
+        for &l in &edge_layers {
+            for &k in &all_kinds {
+                for &c in &[16usize, 32, 64, 256, 384, 512, 2048, 4096, 6144] {
+                    assert_eq!(
+                        PackProfile::Q2M.trunk_quant(l, n, k, c),
+                        MatrixQuant::Q4G32,
+                        "edge layer l={l} kind={k:?} cols={c} must be Q4G32"
+                    );
+                }
+            }
+        }
+        // Middle layers:
+        for &l in &mid_layers {
+            // SharedExpert & FullAttnVo: always Q4_G32 regardless of cols
+            for &k in &[TrunkKind::SharedExpert, TrunkKind::FullAttnVo] {
+                for &c in &[32usize, 64, 256, 512, 2048, 4096] {
+                    assert_eq!(
+                        PackProfile::Q2M.trunk_quant(l, n, k, c),
+                        MatrixQuant::Q4G32,
+                        "middle l={l} kind={k:?} cols={c} must be Q4G32"
+                    );
+                }
+            }
+            // FullAttnQk & SlidingOrDeltaNet: Q3_G32 when cols eligible (>=512 && %512==0), else Q4_G32
+            for &k in &[TrunkKind::FullAttnQk, TrunkKind::SlidingOrDeltaNet] {
+                for &c in &[512usize, 1536, 2048, 4096] {
+                    assert_eq!(
+                        PackProfile::Q2M.trunk_quant(l, n, k, c),
+                        MatrixQuant::Q3G32,
+                        "middle l={l} kind={k:?} eligible cols={c} must be Q3G32"
+                    );
+                }
+                for &c in &[32usize, 64, 256, 384, 768] {
+                    assert_eq!(
+                        PackProfile::Q2M.trunk_quant(l, n, k, c),
+                        MatrixQuant::Q4G32,
+                        "middle l={l} kind={k:?} ineligible cols={c} must be Q4G32"
+                    );
+                }
+            }
+            // Dense Mlp: Q2_G64 when %64==0, Q2_G32 when %32==0, else Q4_G32
+            for &c in &[64usize, 256, 512, 2048, 6144] {
+                assert_eq!(
+                    PackProfile::Q2M.trunk_quant(l, n, TrunkKind::Mlp, c),
+                    MatrixQuant::Q2G64,
+                    "middle l={l} Mlp cols={c} must be Q2G64"
+                );
+            }
+            for &c in &[32usize, 96, 160] {
+                assert_eq!(
+                    PackProfile::Q2M.trunk_quant(l, n, TrunkKind::Mlp, c),
+                    MatrixQuant::Q2G32,
+                    "middle l={l} Mlp cols={c} must be Q2G32"
+                );
+            }
+            assert_eq!(PackProfile::Q2M.trunk_quant(l, n, TrunkKind::Mlp, 16), MatrixQuant::Q4G32);
+        }
+
+        // Non-Q2M profiles keep existing behavior across all TrunkKind variants
+        for &l in &[0usize, 1, 3, n - 2, n - 1] {
+            for &k in &all_kinds {
+                assert_eq!(PackProfile::Q4.trunk_quant(l, n, k, 2048), MatrixQuant::Q4G32);
+                let exp_q3m = if k == TrunkKind::Mlp && l >= 1 && l + 2 < n {
+                    MatrixQuant::Q3G32
+                } else {
+                    MatrixQuant::Q4G32
+                };
+                assert_eq!(PackProfile::Q3M.trunk_quant(l, n, k, 2048), exp_q3m);
+                let exp_q3s = if k != TrunkKind::SharedExpert && l >= 1 && l + 2 < n {
+                    MatrixQuant::Q3G32
+                } else {
+                    MatrixQuant::Q4G32
+                };
+                assert_eq!(PackProfile::Q3S.trunk_quant(l, n, k, 2048), exp_q3s);
+            }
+        }
 
         // 1. Qwen3.5-2B (24L, hs=2048, inter=6144, full attn every 4th layer)
         let mut st_qwen2b = PackStats::default();
         for l in 0..24usize {
             let is_full = (l + 1) % 4 == 0;
             if is_full {
-                for &(r, c) in &[(4096, 2048), (512, 2048), (512, 2048), (2048, 2048)] {
-                    let q = PackProfile::Q2M.trunk_quant(l, 24, TrunkKind::FullAttn, c);
+                for &(r, c, k) in &[
+                    (4096, 2048, TrunkKind::FullAttnQk),
+                    (512, 2048, TrunkKind::FullAttnQk),
+                    (512, 2048, TrunkKind::FullAttnVo),
+                    (2048, 2048, TrunkKind::FullAttnVo),
+                ] {
+                    let q = PackProfile::Q2M.trunk_quant(l, 24, k, c);
                     st_qwen2b.record_trunk(r, c, quant_total_bytes(q, r, c));
                 }
             } else {
@@ -3264,8 +3370,8 @@ mod tests {
         }
         let bpw_qwen2b = st_qwen2b.trunk_bpw();
         assert!(
-            (2.35..=2.50).contains(&bpw_qwen2b),
-            "Qwen3.5-2B trunk bpw={bpw_qwen2b:.3} outside 2.35..=2.50"
+            (2.75..=3.05).contains(&bpw_qwen2b),
+            "Qwen3.5-2B trunk bpw={bpw_qwen2b:.3} outside 2.75..=3.05"
         );
 
         // 2. Gemma4-E4B (42L, hs=2560, inter=10240, full attn every 6th layer, 18 shared KV layers)
@@ -3273,15 +3379,19 @@ mod tests {
         for l in 0..42usize {
             let is_full = (l + 1) % 6 == 0;
             let shared = l >= 24;
-            let kind = if is_full { TrunkKind::FullAttn } else { TrunkKind::SlidingOrDeltaNet };
+            let (qk_kind, vo_kind) = if is_full {
+                (TrunkKind::FullAttnQk, TrunkKind::FullAttnVo)
+            } else {
+                (TrunkKind::SlidingOrDeltaNet, TrunkKind::SlidingOrDeltaNet)
+            };
             let (q_dim, kv_dim) = if is_full { (4096, 1024) } else { (2048, 512) };
-            for &(r, c) in &[(q_dim, 2560), (2560, q_dim)] {
-                let q = PackProfile::Q2M.trunk_quant(l, 42, kind, c);
+            for &(r, c, k) in &[(q_dim, 2560, qk_kind), (2560, q_dim, vo_kind)] {
+                let q = PackProfile::Q2M.trunk_quant(l, 42, k, c);
                 st_gemma.record_trunk(r, c, quant_total_bytes(q, r, c));
             }
             if !shared {
-                for &(r, c) in &[(kv_dim, 2560), (kv_dim, 2560)] {
-                    let q = PackProfile::Q2M.trunk_quant(l, 42, kind, c);
+                for &(r, c, k) in &[(kv_dim, 2560, qk_kind), (kv_dim, 2560, vo_kind)] {
+                    let q = PackProfile::Q2M.trunk_quant(l, 42, k, c);
                     st_gemma.record_trunk(r, c, quant_total_bytes(q, r, c));
                 }
             }
@@ -3292,8 +3402,8 @@ mod tests {
         }
         let bpw_gemma = st_gemma.trunk_bpw();
         assert!(
-            (2.35..=2.50).contains(&bpw_gemma),
-            "Gemma4-E4B trunk bpw={bpw_gemma:.3} outside 2.35..=2.50"
+            (2.50..=2.80).contains(&bpw_gemma),
+            "Gemma4-E4B trunk bpw={bpw_gemma:.3} outside 2.50..=2.80"
         );
     }
 
@@ -3649,14 +3759,17 @@ mod tests {
             let ws = WeightSource::open(&out).unwrap();
             assert_eq!(ws.arch(), ModelArch::Gemma4);
             if profile == PackProfile::Q2M {
-                // Edge layers (0, 2, 3) -> rotated Q3_G32
-                assert!(ws.is_q3_g32("l0.gate"));
-                assert!(ws.is_q3_g32("l2.gate"));
-                assert!(ws.is_q3_g32("l3.gate"));
-                assert_eq!(ws.hadamard_log2("l0.gate"), 6);
-                // Middle sliding layer 1 -> rotated Q2_G64
+                // Edge layers (0, 2, 3) -> rotated Q4_G32
+                for t in ["l0.gate", "l0.q", "l2.gate", "l3.gate", "l3.q", "l3.o"] {
+                    assert!(!ws.is_q3_g32(t) && !ws.is_q2_g64(t) && !ws.is_q2_g32(t), "{t} must be Q4_G32");
+                    assert_eq!(ws.hadamard_log2(t), 6, "{t} must be rotated");
+                }
+                // Middle sliding layer 1: MLP -> rotated Q2_G64, sliding attn -> rotated Q3_G32
                 assert!(ws.is_q2_g64("l1.gate"));
-                assert!(ws.is_q2_g64("l1.q"));
+                assert!(ws.is_q3_g32("l1.q"));
+                assert!(ws.is_q3_g32("l1.k"));
+                assert!(ws.is_q3_g32("l1.v"));
+                assert!(ws.is_q3_g32("l1.o"));
                 assert_eq!(ws.hadamard_log2("l1.gate"), 6);
                 assert_eq!(ws.hadamard_log2("l1.q"), 6);
                 // PLE never rotated, stays Q4
@@ -3664,6 +3777,7 @@ mod tests {
                 assert!(!ws.is_q2_g64("l1.ple_proj"));
                 assert_eq!(ws.hadamard_log2("l1.ple_proj"), 0);
                 assert!(summary.stats.q2_g64_tensors > 0);
+                assert!(summary.stats.q3_tensors > 0);
                 assert!(summary.stats.rotated_tensors > 0);
             } else {
                 assert!(!ws.is_q3_g32("l0.gate"));
@@ -3702,12 +3816,24 @@ mod tests {
             let ws = WeightSource::open(&out).unwrap();
             assert_eq!(ws.arch(), ModelArch::Qwen35);
             if profile == PackProfile::Q2M {
+                // Middle DeltaNet layer 1: MLP -> Q2_G64, DeltaNet projections -> Q3_G32
                 assert!(ws.is_q2_g64("blk.1.ffn_gate.weight"));
-                assert!(ws.is_q2_g64("blk.1.attn_qkv.weight"));
+                assert!(ws.is_q3_g32("blk.1.attn_qkv.weight"));
+                assert!(ws.is_q3_g32("blk.1.attn_gate.weight"));
+                assert!(ws.is_q3_g32("blk.1.ssm_out.weight"));
                 assert_eq!(ws.hadamard_log2("blk.1.ffn_gate.weight"), 6);
                 assert_eq!(ws.hadamard_log2("blk.1.attn_qkv.weight"), 6);
-                assert!(ws.is_q3_g32("blk.3.attn_q.weight"));
-                assert_eq!(ws.hadamard_log2("blk.3.attn_q.weight"), 6);
+                // Edge layer 3 (last 2): Q4_G32 (rotated)
+                for t in [
+                    "blk.0.ffn_gate.weight",
+                    "blk.2.ffn_gate.weight",
+                    "blk.3.attn_q.weight",
+                    "blk.3.attn_v.weight",
+                    "blk.3.attn_output.weight",
+                ] {
+                    assert!(!ws.is_q3_g32(t) && !ws.is_q2_g64(t) && !ws.is_q2_g32(t), "{t} must be Q4_G32");
+                    assert_eq!(ws.hadamard_log2(t), 6, "{t} must be rotated");
+                }
             } else {
                 assert_eq!(
                     ws.is_q3_g32("blk.1.ffn_gate.weight"),
@@ -3757,6 +3883,123 @@ mod tests {
 
             let _ = std::fs::remove_file(&out);
         }
+        let _ = std::fs::remove_file(&gguf);
+    }
+
+    #[test]
+    fn pack_file_qwen4_moe_q2m_stage1_allocation() {
+        // 6-layer Qwen4 MoE with cols=512 (Q3-eligible):
+        //   edge layers: 0 (DeltaNet), 4 (DeltaNet), 5 (FullAttn) -> all Q4_G32
+        //   middle DeltaNet: 1, 2 -> attn_qkv_gate & ssm_out Q3_G32; shexp Q4_G32
+        //   middle FullAttn: 3    -> attn_q & attn_k Q3_G32; attn_v & attn_output Q4_G32; shexp Q4_G32
+        let gguf = test_tmp_file("qwen4_moe_6l.gguf");
+        let mut b = TestGgufBuilder::new();
+        let n_layers = 6usize;
+        let rec = [true, true, true, false, true, false];
+        b.kv_str("general.architecture", "qwen4exp");
+        b.kv_u32("qwen4exp.block_count", n_layers as u32);
+        b.kv_u32("qwen4exp.embedding_length", 512);
+        b.kv_bool_array("qwen4exp.attention.recurrent_layers", &rec);
+        b.kv_u32("qwen4exp.expert_count", 2);
+        b.kv_u32("qwen4exp.expert_used_count", 1);
+        b.kv_u32("qwen4exp.expert_feed_forward_length", 512);
+        b.kv_u32("qwen4exp.expert_shared_feed_forward_length", 512);
+        b.kv_str_array("tokenizer.ggml.tokens", &["<pad>", "<|im_end|>", "moe", "test"]);
+        b.kv_u32("tokenizer.ggml.eos_token_id", 1);
+
+        b.add_f32_tensor("token_embd.weight", &[512, 4], 1);
+        b.add_f32_tensor("output.weight", &[512, 4], 2);
+        b.add_f32_tensor("output_hc_norm.weight", &[512], 3);
+        b.add_f32_tensor("output_hc_down.weight", &[512, 64], 4);
+        b.add_f32_tensor("output_hc_up.weight", &[64, 512], 5);
+        for l in 0..n_layers {
+            let s = 500 + (l as u32) * 30;
+            b.add_f32_tensor(&format!("blk.{l}.hc_attn_norm.weight"), &[512], s);
+            b.add_f32_tensor(&format!("blk.{l}.hc_attn_down_inject.weight"), &[512, 64], s + 1);
+            b.add_f32_tensor(&format!("blk.{l}.hc_attn_up.weight"), &[64, 512], s + 2);
+            if rec[l] {
+                b.add_f32_tensor(&format!("blk.{l}.attn_qkv_gate.weight"), &[512, 512], s + 3);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_beta_alpha.weight"), &[32], s + 4);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_out.weight"), &[512, 512], s + 5);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_conv1d.weight"), &[32], s + 6);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_a"), &[8], s + 7);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_dt.bias"), &[8], s + 8);
+                b.add_f32_tensor(&format!("blk.{l}.ssm_norm.weight"), &[32], s + 9);
+            } else {
+                b.add_f32_tensor(&format!("blk.{l}.attn_q.weight"), &[512, 512], s + 3);
+                b.add_f32_tensor(&format!("blk.{l}.attn_k.weight"), &[512, 512], s + 4);
+                b.add_f32_tensor(&format!("blk.{l}.attn_v.weight"), &[512, 512], s + 5);
+                b.add_f32_tensor(&format!("blk.{l}.attn_output.weight"), &[512, 512], s + 6);
+                b.add_f32_tensor(&format!("blk.{l}.attn_q_norm.weight"), &[32], s + 7);
+                b.add_f32_tensor(&format!("blk.{l}.attn_k_norm.weight"), &[32], s + 8);
+            }
+            b.add_f32_tensor(&format!("blk.{l}.hc_ffn_norm.weight"), &[512], s + 10);
+            b.add_f32_tensor(&format!("blk.{l}.hc_ffn_down_inject.weight"), &[512, 64], s + 11);
+            b.add_f32_tensor(&format!("blk.{l}.hc_ffn_up.weight"), &[64, 512], s + 12);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_gate_inp.weight"), &[512], s + 13);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_gate_inp_shexp.weight"), &[512], s + 14);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_gate_shexp.weight"), &[512, 512], s + 15);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_up_shexp.weight"), &[512, 512], s + 16);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_down_shexp.weight"), &[512, 512], s + 17);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_gate_exps.weight"), &[512, 512, 2], s + 24);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_up_exps.weight"), &[512, 512, 2], s + 25);
+            b.add_f32_tensor(&format!("blk.{l}.ffn_down_exps.weight"), &[512, 512, 2], s + 26);
+        }
+        b.write_to(&gguf);
+
+        let out = test_tmp_file("qwen4_moe_6l_q2m.aegon");
+        let summary = pack_file(&gguf, &out, &PackOptions::new(PackProfile::Q2M), &mut |_| true).unwrap();
+        assert_eq!(summary.arch, ModelArch::Qwen4Moe);
+        assert_eq!(summary.stats.q2_g64_tensors, 0, "no trunk tensor should be Q2_G64 in Qwen4 MoE");
+
+        let ws = WeightSource::open(&out).unwrap();
+        let assert_q4_rot = |name: &str| {
+            assert!(!ws.is_q3_g32(name) && !ws.is_q2_g32(name) && !ws.is_q2_g64(name), "{name} must be Q4_G32");
+            assert_eq!(ws.hadamard_log2(name), 6, "{name} must have had_log2=6");
+        };
+        let assert_q3_rot = |name: &str| {
+            assert!(ws.is_q3_g32(name), "{name} must be Q3_G32");
+            assert_eq!(ws.hadamard_log2(name), 6, "{name} must have had_log2=6");
+        };
+
+        // Non-trunk stays unrotated Q4_G32
+        assert_eq!(ws.hadamard_log2("token_embd.weight"), 0);
+        assert_eq!(ws.hadamard_log2("output.weight"), 0);
+        assert!(!ws.is_q3_g32("output.weight"));
+
+        for l in 0..n_layers {
+            let p = format!("blk.{l}");
+            // Shared expert: Q4_G32 (rotated) in EVERY layer
+            assert_q4_rot(&format!("{p}.ffn_gate_shexp.weight"));
+            assert_q4_rot(&format!("{p}.ffn_up_shexp.weight"));
+            assert_q4_rot(&format!("{p}.ffn_down_shexp.weight"));
+            // Routed experts: rotated Q2_G32
+            assert_eq!(ws.hadamard_log2(&format!("{p}.exps_q2g32")), 6);
+
+            let is_edge = l == 0 || l + 2 >= n_layers;
+            if rec[l] {
+                if is_edge {
+                    assert_q4_rot(&format!("{p}.attn_qkv_gate.weight"));
+                    assert_q4_rot(&format!("{p}.ssm_out.weight"));
+                } else {
+                    assert_q3_rot(&format!("{p}.attn_qkv_gate.weight"));
+                    assert_q3_rot(&format!("{p}.ssm_out.weight"));
+                }
+            } else if is_edge {
+                assert_q4_rot(&format!("{p}.attn_q.weight"));
+                assert_q4_rot(&format!("{p}.attn_k.weight"));
+                assert_q4_rot(&format!("{p}.attn_v.weight"));
+                assert_q4_rot(&format!("{p}.attn_output.weight"));
+            } else {
+                // Middle full-attention: Q/K = Q3_G32, V/O = Q4_G32, all sharing qkv_had=6
+                assert_q3_rot(&format!("{p}.attn_q.weight"));
+                assert_q3_rot(&format!("{p}.attn_k.weight"));
+                assert_q4_rot(&format!("{p}.attn_v.weight"));
+                assert_q4_rot(&format!("{p}.attn_output.weight"));
+            }
+        }
+
+        let _ = std::fs::remove_file(&out);
         let _ = std::fs::remove_file(&gguf);
     }
 
