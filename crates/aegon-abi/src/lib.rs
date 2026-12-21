@@ -972,53 +972,54 @@ impl SessionInner {
     fn speculative_room(&self, max_k: usize) -> usize {
         match self {
             SessionInner::Gemma4Cpu(s) => {
-                let r = s.max_ctx.saturating_sub(s.pos + 1).min(3);
-                if r >= 1 && s.can_speculative_verify(1 + r) { r } else { 0 }
+                speculative_room_step_down(s.max_ctx, s.pos, max_k, |b| s.can_speculative_verify(b))
             }
             SessionInner::Qwen35Cpu(s) => {
-                let mut r = s.max_ctx.saturating_sub(s.pos + 1).min(max_k);
-                while r >= 1 && !s.can_speculative_verify(1 + r) {
-                    r -= 1;
-                }
-                r
+                speculative_room_step_down(s.max_ctx, s.pos, max_k, |b| s.can_speculative_verify(b))
             }
-            SessionInner::Qwen35Vulkan(vs) => {
-                let mut r = vs.max_ctx.saturating_sub(vs.pos + 1).min(max_k);
-                while r >= 1 && !vs.can_speculative_verify(1 + r) {
-                    r -= 1;
-                }
-                r
-            }
-            SessionInner::Gemma4Vulkan(gs) => {
-                let mut r = gs.max_ctx.saturating_sub(gs.pos + 1).min(max_k);
-                while r >= 1 && !gs.can_speculative_verify(1 + r) {
-                    r -= 1;
-                }
-                r
-            }
-            SessionInner::Qwen35Hexagon(qs) => {
-                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
-                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Qwen4MoeHexagon(qs) => {
-                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
-                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Qwen4MoeVulkan(qs) => {
-                let r = qs.max_ctx.saturating_sub(qs.pos + 1).min(3);
-                if r >= 1 && qs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Gemma4Hexagon(gs) => {
-                let r = gs.max_ctx.saturating_sub(gs.pos + 1).min(3);
-                if r >= 1 && gs.can_speculative_verify(1 + r) { r } else { 0 }
-            }
-            SessionInner::Gemma4Hybrid(hs) => hs.speculative_room(),
-            SessionInner::Gemma4HybridVk(hs) => hs.speculative_room(),
-            SessionInner::Gemma4StagedHybrid(hs) => hs.speculative_room(),
+            SessionInner::Qwen35Vulkan(vs) => speculative_room_step_down(
+                vs.max_ctx,
+                vs.pos,
+                max_k,
+                |b| vs.can_speculative_verify(b),
+            ),
+            SessionInner::Gemma4Vulkan(gs) => speculative_room_step_down(
+                gs.max_ctx,
+                gs.pos,
+                max_k,
+                |b| gs.can_speculative_verify(b),
+            ),
+            SessionInner::Qwen35Hexagon(qs) => speculative_room_step_down(
+                qs.max_ctx,
+                qs.pos,
+                max_k,
+                |b| qs.can_speculative_verify(b),
+            ),
+            SessionInner::Qwen4MoeHexagon(qs) => speculative_room_step_down(
+                qs.max_ctx,
+                qs.pos,
+                max_k,
+                |b| qs.can_speculative_verify(b),
+            ),
+            SessionInner::Qwen4MoeVulkan(qs) => speculative_room_step_down(
+                qs.max_ctx,
+                qs.pos,
+                max_k,
+                |b| qs.can_speculative_verify(b),
+            ),
+            SessionInner::Gemma4Hexagon(gs) => speculative_room_step_down(
+                gs.max_ctx,
+                gs.pos,
+                max_k,
+                |b| gs.can_speculative_verify(b),
+            ),
+            SessionInner::Gemma4Hybrid(hs) => hs.speculative_room_up_to(max_k),
+            SessionInner::Gemma4HybridVk(hs) => hs.speculative_room_up_to(max_k),
+            SessionInner::Gemma4StagedHybrid(hs) => hs.speculative_room_up_to(max_k),
             SessionInner::Qwen35Hybrid(hs) => hs.speculative_room_up_to(max_k),
             SessionInner::Qwen35HybridVk(hs) => hs.speculative_room_up_to(max_k),
-            SessionInner::Qwen35StagedHybrid(hs) => hs.speculative_room(),
-            SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room(),
+            SessionInner::Qwen35StagedHybrid(hs) => hs.speculative_room_up_to(max_k),
+            SessionInner::Qwen4MoeHybrid(hs) => hs.speculative_room_up_to(max_k),
             SessionInner::Qwen4MoeCpu(_) => 0,
         }
     }
@@ -1397,6 +1398,20 @@ impl SessionInner {
             _ => None,
         }
     }
+}
+
+#[inline]
+fn speculative_room_step_down(
+    max_ctx: usize,
+    pos: usize,
+    max_k: usize,
+    mut can_verify: impl FnMut(usize) -> bool,
+) -> usize {
+    let mut r = max_ctx.saturating_sub(pos + 1).min(max_k);
+    while r >= 1 && !can_verify(1 + r) {
+        r -= 1;
+    }
+    r
 }
 
 /// Parse `AEGON_SPEC_MAX_K` (`1..=7`, default `3`), used only for dense Gemma 4 / Qwen3.5 Vulkan sessions.
@@ -4763,6 +4778,22 @@ mod tests {
         assert_eq!(parse_spec_max_k_str(Some("3")), 3);
         assert_eq!(parse_spec_max_k_str(Some("7")), 7);
         assert_eq!(parse_spec_max_k_str(Some("99")), 7);
+    }
+
+    #[test]
+    fn speculative_room_step_down_respects_verify_cap_and_context_edge() {
+        // Verify cap = 3 (K <= 2): must step down from max_k=3 and max_k=7 to 2, never 0.
+        assert_eq!(speculative_room_step_down(128, 10, 3, |b| b <= 3), 2);
+        assert_eq!(speculative_room_step_down(128, 10, 7, |b| b <= 3), 2);
+        // Verify cap = 8 (DSpark K=7): honors max_k=7 instead of clipping to 3.
+        assert_eq!(speculative_room_step_down(128, 10, 7, |b| b <= 8), 7);
+        // Verify cap = 2 (K=1): steps down to 1.
+        assert_eq!(speculative_room_step_down(128, 10, 7, |b| b <= 2), 1);
+        // Verify cap = 1 (no speculation): returns 0.
+        assert_eq!(speculative_room_step_down(128, 10, 3, |b| b <= 1), 0);
+        // Near max_ctx: clamps to max_ctx - (pos + 1).
+        assert_eq!(speculative_room_step_down(128, 125, 7, |b| b <= 8), 2);
+        assert_eq!(speculative_room_step_down(128, 127, 7, |b| b <= 8), 0);
     }
 
     #[test]

@@ -271,11 +271,11 @@ impl<F: StagedHybridFactory> StagedHybridModel<F> {
 
     /// Returns `true` once the decode model (Hexagon) has been initialized and made resident.
     pub fn has_decode_model(&self) -> bool {
-        matches!(*self.stage.lock().unwrap(), ModelStage::Decode(_))
+        matches!(*self.stage.lock().unwrap_or_else(|e| e.into_inner()), ModelStage::Decode(_))
     }
 
     pub fn decode_vtcm_bytes(&self) -> u64 {
-        match *self.stage.lock().unwrap() {
+        match *self.stage.lock().unwrap_or_else(|e| e.into_inner()) {
             ModelStage::Decode(ref dm) => F::decode_vtcm_bytes(dm),
             ModelStage::Idle => 0,
         }
@@ -473,7 +473,7 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         config: StagedHybridConfig,
     ) -> Result<Self, String> {
         let effective_ctx = max_ctx.min(model.max_ctx);
-        let existing_dm = match *model.stage.lock().unwrap() {
+        let existing_dm = match *model.stage.lock().unwrap_or_else(|e| e.into_inner()) {
             ModelStage::Decode(ref dm) => Some(Arc::clone(dm)),
             ModelStage::Idle => None,
         };
@@ -615,7 +615,7 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             return Ok(());
         }
 
-        let mut guard = self.model.stage.lock().unwrap();
+        let mut guard = self.model.stage.lock().unwrap_or_else(|e| e.into_inner());
         let t_init = Instant::now();
         let (dm, loaded_model) = match *guard {
             ModelStage::Decode(ref existing) => (Arc::clone(existing), false),
@@ -686,9 +686,11 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             SessionStage::Decode(ds) => {
                 let start_pos = ds.pos();
                 let end_pos = start_pos.saturating_add(tokens.len());
-                if end_pos > self.max_ctx {
+                // Reject prompts that fill or exceed max_ctx up front: pos == max_ctx leaves no
+                // room to decode the sampled next token (and Gemma 4 Vulkan prefill requires pos + len < max_ctx).
+                if end_pos >= self.max_ctx {
                     return Err(format!(
-                        "context full: hybrid moe pos={} + prefill={} > max_ctx={}",
+                        "context full: hybrid moe pos={} + prefill={} >= max_ctx={}",
                         start_pos,
                         tokens.len(),
                         self.max_ctx
@@ -711,9 +713,9 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
             SessionStage::Unstarted => {}
         }
 
-        if tokens.len() > self.max_ctx {
+        if tokens.len() >= self.max_ctx {
             return Err(format!(
-                "context full: hybrid moe pos=0 + prefill={} > max_ctx={}",
+                "context full: hybrid moe pos=0 + prefill={} >= max_ctx={}",
                 tokens.len(),
                 self.max_ctx
             ));
@@ -738,7 +740,7 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         // Hold the model transition lock across the entire Vulkan load -> prefill -> export ->
         // drop -> Hexagon init sequence so two sessions can NEVER have Vulkan and Hexagon
         // co-resident at the same time.
-        let mut guard = self.model.stage.lock().unwrap();
+        let mut guard = self.model.stage.lock().unwrap_or_else(|e| e.into_inner());
         if let ModelStage::Decode(ref existing) = *guard {
             let dm = Arc::clone(existing);
             drop(guard);
@@ -1089,15 +1091,20 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
     }
 
     pub fn speculative_room(&self) -> usize {
+        self.speculative_room_up_to(3)
+    }
+
+    /// Maximum draft tokens (`0..=max_k`) supported by the decode backend within `max_ctx`,
+    /// stepping down when the backend's verify batch cap is smaller than `1 + max_k`.
+    pub fn speculative_room_up_to(&self, max_k: usize) -> usize {
         let SessionStage::Decode(ds) = &self.stage else {
             return 0;
         };
-        let r = self.max_ctx.saturating_sub(ds.pos() + 1).min(3);
-        if r >= 1 && ds.can_speculative_verify(1 + r) {
-            r
-        } else {
-            0
+        let mut r = self.max_ctx.saturating_sub(ds.pos() + 1).min(max_k);
+        while r >= 1 && !ds.can_speculative_verify(1 + r) {
+            r -= 1;
         }
+        r
     }
 
     pub fn forward_verify_batch(
@@ -1198,6 +1205,7 @@ mod tests {
     struct MockSession {
         is_prefill: bool,
         max_ctx: usize,
+        max_verify_batch: usize,
         pos: usize,
         history: Vec<u32>,
         ple_prev: [u32; 2],
@@ -1329,7 +1337,10 @@ mod tests {
             &self.logits
         }
         fn can_speculative_verify(&self, batch_len: usize) -> bool {
-            !self.is_prefill && batch_len >= 1 && batch_len <= 4 && self.pos + batch_len <= self.max_ctx
+            !self.is_prefill
+                && batch_len >= 1
+                && batch_len <= self.max_verify_batch
+                && self.pos + batch_len <= self.max_ctx
         }
         fn forward_verify_batch(
             &mut self,
@@ -1359,6 +1370,7 @@ mod tests {
 
     struct MockFactory {
         log: Arc<LifecycleLog>,
+        max_verify_batch: AtomicUsize,
         fail_prefill_load: AtomicBool,
         fail_decode_load: AtomicBool,
         fail_decode_session: AtomicBool,
@@ -1370,6 +1382,7 @@ mod tests {
         fn new(log: Arc<LifecycleLog>) -> Self {
             Self {
                 log,
+                max_verify_batch: AtomicUsize::new(4),
                 fail_prefill_load: AtomicBool::new(false),
                 fail_decode_load: AtomicBool::new(false),
                 fail_decode_session: AtomicBool::new(false),
@@ -1416,6 +1429,7 @@ mod tests {
             Ok(MockSession {
                 is_prefill: true,
                 max_ctx,
+                max_verify_batch: self.max_verify_batch.load(Ordering::SeqCst),
                 pos: 0,
                 history: Vec::new(),
                 ple_prev: [99, 99],
@@ -1468,6 +1482,7 @@ mod tests {
             Ok(MockSession {
                 is_prefill: false,
                 max_ctx,
+                max_verify_batch: self.max_verify_batch.load(Ordering::SeqCst),
                 pos: 0,
                 history: Vec::new(),
                 ple_prev: [99, 99],
@@ -1561,6 +1576,7 @@ mod tests {
         let mut reference = MockSession {
             is_prefill: false,
             max_ctx: 256,
+            max_verify_batch: 4,
             pos: 0,
             history: Vec::new(),
             ple_prev: [99, 99],
@@ -1804,5 +1820,81 @@ mod tests {
         assert_eq!(sess.speculative_room(), 0);
         assert!(sess.forward_token(1, true).is_err());
         assert!(sess.prefill_tokens(&[1]).is_err());
+    }
+
+    #[test]
+    fn prefill_tokens_rejects_exact_max_ctx_before_loading_backends() {
+        let log = Arc::new(LifecycleLog::default());
+        let model = Arc::new(StagedHybridModel::new(
+            MockFactory::new(Arc::clone(&log)),
+            dummy_tokenizer(),
+            vec![0],
+            16,
+        ));
+        let cfg = StagedHybridConfig {
+            prefill_min_tokens: 4,
+            verbose: false,
+            ..Default::default()
+        };
+        let mut sess = StagedHybridSession::new(Arc::clone(&model), 16, 0, cfg).unwrap();
+
+        // Exact max_ctx prompt while Unstarted must fail before loading Vulkan or Hexagon.
+        let full_prompt: Vec<u32> = (1..=16).collect();
+        let err = sess.prefill_tokens(&full_prompt).unwrap_err();
+        assert!(err.contains("context full"), "unexpected error: {err}");
+        assert!(!sess.is_failed());
+        assert_eq!(log.prefill_loads.load(Ordering::SeqCst), 0);
+        assert_eq!(log.decode_loads.load(Ordering::SeqCst), 0);
+
+        // Prompt leaving room for at least 1 decoded token succeeds.
+        let ok_prompt: Vec<u32> = (1..=10).collect();
+        sess.prefill_tokens(&ok_prompt).unwrap();
+        assert_eq!(sess.pos(), 10);
+
+        // Follow-up filling exact max_ctx in Decode stage must also be rejected.
+        let fill_rest: Vec<u32> = (11..=16).collect();
+        let err2 = sess.prefill_tokens(&fill_rest).unwrap_err();
+        assert!(err2.contains("context full"), "unexpected error: {err2}");
+        assert_eq!(sess.pos(), 10);
+    }
+
+    #[test]
+    fn speculative_room_steps_down_against_verify_cap_and_max_k() {
+        let log = Arc::new(LifecycleLog::default());
+        let factory = MockFactory::new(Arc::clone(&log));
+        // Verify cap = 3 (K <= 2), so batch=4 (K=3) is unsupported while K=2 is valid.
+        factory.max_verify_batch.store(3, Ordering::SeqCst);
+        let model = Arc::new(StagedHybridModel::new(factory, dummy_tokenizer(), vec![0], 32));
+        let cfg = StagedHybridConfig {
+            prefill_min_tokens: 4,
+            verbose: false,
+            ..Default::default()
+        };
+        let mut sess = StagedHybridSession::new(Arc::clone(&model), 32, 0, cfg).unwrap();
+        sess.prefill_tokens(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(sess.speculative_room(), 2);
+        assert_eq!(sess.speculative_room_up_to(7), 2);
+
+        // With verify cap = 8, speculative_room_up_to(7) reaches 7 while default speculative_room() stays 3.
+        let log2 = Arc::new(LifecycleLog::default());
+        let factory2 = MockFactory::new(Arc::clone(&log2));
+        factory2.max_verify_batch.store(8, Ordering::SeqCst);
+        let model2 = Arc::new(StagedHybridModel::new(factory2, dummy_tokenizer(), vec![0], 32));
+        let mut sess2 = StagedHybridSession::new(
+            Arc::clone(&model2),
+            32,
+            0,
+            StagedHybridConfig { prefill_min_tokens: 4, verbose: false, ..Default::default() },
+        )
+        .unwrap();
+        sess2.prefill_tokens(&[1, 2, 3, 4]).unwrap();
+        assert_eq!(sess2.speculative_room(), 3);
+        assert_eq!(sess2.speculative_room_up_to(7), 7);
+
+        // Near max_ctx: pos = 28 -> max_ctx - (pos + 1) = 3.
+        let more: Vec<u32> = (5..=28).collect();
+        sess2.prefill_tokens(&more).unwrap();
+        assert_eq!(sess2.pos(), 28);
+        assert_eq!(sess2.speculative_room_up_to(7), 3);
     }
 }
