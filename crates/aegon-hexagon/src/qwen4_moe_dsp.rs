@@ -3797,7 +3797,17 @@ pub(crate) fn open_step_link_raw(rpc: &Arc<FastRpc>, dsp_handle: u64) -> Result<
         unsafe { StepLink::new(ptr.cast(), dsp_va as u32, serve) }
     };
     match link {
-        Ok(link) => Ok((link, (ptr, dsp_va))),
+        Ok(mut link) => {
+            if let Err(e) = link.pause() {
+                drop(link);
+                if dsp_va != 0 {
+                    rpc.unmap_static(dsp_va, size);
+                }
+                rpc.free_rpcmem(ptr);
+                return Err(e);
+            }
+            Ok((link, (ptr, dsp_va)))
+        }
         Err(e) => {
             if dsp_va != 0 {
                 rpc.unmap_static(dsp_va, size);
@@ -5005,6 +5015,9 @@ impl Qwen4MoeHexagonSession {
         aux_batch: &mut [f32],
         routes: &mut [Qwen4RouteOut],
     ) -> Result<(), String> {
+        if let Some(link) = self.step_link.as_mut() {
+            link.pause()?;
+        }
         let cfg = &model.cfg;
         let batch = chunk_toks.len();
         let hs = cfg.hidden_size;

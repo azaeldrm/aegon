@@ -40,7 +40,7 @@ use crate::qwen4_moe_dsp::{
     Qwen4RouteOut, open_step_link_raw, run_miss_jobs, run_miss_jobs_in_scope, run_miss_jobs_opt,
     run_miss_jobs_opt_in_scope, sync_miss_ptrs_fastrpc,
 };
-use crate::step_link::{METHOD_STEP_LINK_SERVE, StepLink, StepLinkMem};
+use crate::step_link::{METHOD_STEP_LINK_SERVE, StepLink, StepLinkMem, cache_write_back};
 use crate::{
     MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hvx_stripe_enabled,
     mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2, pack_mat_dtype,
@@ -3613,9 +3613,17 @@ impl Qwen35MoeSessionState {
             }];
             rpc_c.invoke_untimed(handle, METHOD_STEP_LINK_SERVE, 1, 0, &mut args)
         });
-        if let Ok(link) = unsafe { StepLink::new(ptr.cast(), dsp_va as u32, serve) } {
+        if let Ok(mut link) = unsafe { StepLink::new(ptr.cast(), dsp_va as u32, serve) } {
+            let _ = link.pause();
             self.step_link = Some(link);
         }
+    }
+
+    fn pause_step_link(&mut self) -> Result<(), String> {
+        if let Some(link) = self.step_link.as_mut() {
+            link.pause()?;
+        }
+        Ok(())
     }
 
     /// Release enough statically mapped expert-cache VA so `drafter_va_bytes` fits inside
@@ -3814,6 +3822,9 @@ impl Qwen35MoeSessionState {
     ) -> Result<(), String> {
         let hs = model.cfg.hidden_size;
         if let Some(link) = self.step_link.as_mut() {
+            for &p in miss_ptrs {
+                cache_write_back(p as *const u8, miss_sync_len);
+            }
             let aux_arr: &[f32; 128] = aux_buf[..128]
                 .try_into()
                 .map_err(|_| "aux_buf shorter than 128 floats")?;
@@ -3896,6 +3907,21 @@ impl Qwen35MoeSessionState {
     }
 
     fn run_single(
+        &mut self,
+        model: &Qwen35HexagonModel,
+        moe_data: &Qwen35MoeModelData,
+        pos: usize,
+        state_dsp_va: u64,
+        aux_buf: &[f32],
+        h: &mut [f32],
+    ) -> Result<(), String> {
+        let res = self.run_single_inner(model, moe_data, pos, state_dsp_va, aux_buf, h);
+        let pause_res = self.pause_step_link();
+        res?;
+        pause_res
+    }
+
+    fn run_single_inner(
         &mut self,
         model: &Qwen35HexagonModel,
         moe_data: &Qwen35MoeModelData,
@@ -4185,6 +4211,7 @@ impl Qwen35MoeSessionState {
         h_buf: &mut [f32],
         need_final_h: bool,
     ) -> Result<(), String> {
+        self.pause_step_link()?;
         let cfg = &model.cfg;
         let moe = &moe_data.moe_cfg;
         let hs = cfg.hidden_size;
@@ -4699,6 +4726,7 @@ impl Qwen35HexagonSession {
 
     pub fn reset(&mut self) {
         if let Some(ref mut moe) = self.moe {
+            let _ = moe.pause_step_link();
             moe.expert_cache.drain_prefetches();
         }
         self.pos = 0;
@@ -5252,6 +5280,9 @@ impl Qwen35HexagonSession {
         }
         let rope0 = self.next_rope_pos()?;
         let use_top2 = !want_full_logits && self.can_dsp_lm_top2();
+        if let Some(ref mut moe) = self.moe {
+            moe.pause_step_link()?;
+        }
         self.ensure_verify_bufs(!use_top2)?;
         self.ensure_aux_tap_active()?;
 
@@ -5755,6 +5786,14 @@ impl Qwen35HexagonSession {
         let mut stats = [0u64; 8];
 
         let mut offset = 0usize;
+        if let Some(ref mut moe) = self.moe {
+            if let Err(e) = moe.pause_step_link() {
+                if let Some(sink) = aux_sink.as_mut() {
+                    sink.rollback(initial_pos);
+                }
+                return Err(e);
+            }
+        }
         while offset < rows.len() {
             if let Err(e) = self.ensure_aux_tap_active() {
                 if let Some(sink) = aux_sink.as_mut() {
