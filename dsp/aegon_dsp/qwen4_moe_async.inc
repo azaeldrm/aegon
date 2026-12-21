@@ -72,7 +72,6 @@ static int op_run_qwen4_moe_hits(remote_arg *pra, uint32_t n_in, uint32_t n_out)
     uint64_t *stats = (uint64_t *)pra[n_in].buf.pv;
 
     uint32_t top_k = D->top_k;
-    uint32_t hs = D->hs;
     if (!qwen4_moe_step_desc_ok(D)) return -2;
 
     int locked = 0;
@@ -81,48 +80,7 @@ static int op_run_qwen4_moe_hits(remote_arg *pra, uint32_t n_in, uint32_t n_out)
     uint64_t t0 = read_utimer();
 
     if (top_k > 0u) {
-        if (D->gate_is_q4k == 2u) {
-            quantize_act_q2g32_had(
-                g_q4_mixed_in, hs, D->exps_had_log2,
-                g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3],
-                g_x_q2g_sc_hf, g_x_q2g_sum_x3
-            );
-            g_ctx.job_kind = JOB_KIND_Q2G32_EXPERTS;
-        } else if (D->gate_is_q4k == 3u) {
-            hvx_quantize_act_q2g64_range(
-                g_q4_mixed_in, NULL, 0u, D->exps_had_log2, 0u, hs >> 9,
-                (HVX_Vector *)g_ctx.x_q2g64[0], (HVX_Vector *)g_ctx.x_q2g64[1],
-                (HVX_Vector *)g_ctx.x_q2g64[2], (HVX_Vector *)g_ctx.x_q2g64[3],
-                g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3
-            );
-            hvx_quantize_act_q2g64_pad_tail(hs, g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3);
-            g_ctx.job_kind = JOB_KIND_Q2G64_EXPERTS;
-        } else {
-            if (!D->gate_is_q4k || !D->up_is_q4k) {
-                quantize_act_q2k(g_q4_mixed_in, hs, g_q2k_x_vec, g_q2k_x_sc, g_q2k_x_msum);
-            }
-            if (D->gate_is_q4k || D->up_is_q4k) {
-                quantize_act_q4k(g_q4_mixed_in, hs, g_q4k_x_lo, g_q4k_x_hi, g_q4k_x_sc, g_q4k_x_msum);
-            }
-            g_ctx.job_kind = JOB_KIND_Q2K_EXPERTS;
-        }
-        g_ctx.q2k_job.top_k = top_k;
-        g_ctx.q2k_job.hs = hs;
-        g_ctx.q2k_job.inter = D->inter;
-        g_ctx.q2k_job.gate_bytes = D->gate_bytes;
-        g_ctx.q2k_job.up_bytes = D->up_bytes;
-        g_ctx.q2k_job.gate_is_q4k = D->gate_is_q4k;
-        g_ctx.q2k_job.up_is_q4k = D->up_is_q4k;
-        g_ctx.q2k_job.down_is_q4k = D->down_is_q4k;
-        g_ctx.q2k_job.exps_had_log2 = D->exps_had_log2;
-        g_ctx.q2k_job.exp_out_base = g_q4_exp_out[0];
-        g_ctx.q2k_job.exp_w_base = g_q4_exp_w;
-        for (uint32_t k = 0; k < top_k; k++) {
-            g_ctx.q2k_job.exp_dsp_va[k] = D->exp_dsp_va[k];
-            g_ctx.q2k_job.top_w[k] = D->top_w[k];
-            g_ctx.q2k_job.exp_slot[k] = D->exp_slot[k];
-        }
-        dispatch_current_job();
+        q4_dispatch_single_token_experts(D);
     }
 
     uint64_t t1 = read_utimer();
@@ -168,48 +126,7 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
 
     uint32_t total_top_k = D->total_top_k ? D->total_top_k : top_k;
     if (top_k > 0u) {
-        if (D->gate_is_q4k == 2u) {
-            quantize_act_q2g32_had(
-                g_q4_mixed_in, hs, D->exps_had_log2,
-                g_x_q2g[0], g_x_q2g[1], g_x_q2g[2], g_x_q2g[3],
-                g_x_q2g_sc_hf, g_x_q2g_sum_x3
-            );
-            g_ctx.job_kind = JOB_KIND_Q2G32_EXPERTS;
-        } else if (D->gate_is_q4k == 3u) {
-            hvx_quantize_act_q2g64_range(
-                g_q4_mixed_in, NULL, 0u, D->exps_had_log2, 0u, hs >> 9,
-                (HVX_Vector *)g_ctx.x_q2g64[0], (HVX_Vector *)g_ctx.x_q2g64[1],
-                (HVX_Vector *)g_ctx.x_q2g64[2], (HVX_Vector *)g_ctx.x_q2g64[3],
-                g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3
-            );
-            hvx_quantize_act_q2g64_pad_tail(hs, g_ctx.x_q2g64_sc_hf, g_ctx.x_q2g64_sum_even_x3, g_ctx.x_q2g64_sum_odd_x3);
-            g_ctx.job_kind = JOB_KIND_Q2G64_EXPERTS;
-        } else {
-            if (!D->gate_is_q4k || !D->up_is_q4k) {
-                quantize_act_q2k(g_q4_mixed_in, hs, g_q2k_x_vec, g_q2k_x_sc, g_q2k_x_msum);
-            }
-            if (D->gate_is_q4k || D->up_is_q4k) {
-                quantize_act_q4k(g_q4_mixed_in, hs, g_q4k_x_lo, g_q4k_x_hi, g_q4k_x_sc, g_q4k_x_msum);
-            }
-            g_ctx.job_kind = JOB_KIND_Q2K_EXPERTS;
-        }
-        g_ctx.q2k_job.top_k = top_k;
-        g_ctx.q2k_job.hs = hs;
-        g_ctx.q2k_job.inter = D->inter;
-        g_ctx.q2k_job.gate_bytes = D->gate_bytes;
-        g_ctx.q2k_job.up_bytes = D->up_bytes;
-        g_ctx.q2k_job.gate_is_q4k = D->gate_is_q4k;
-        g_ctx.q2k_job.up_is_q4k = D->up_is_q4k;
-        g_ctx.q2k_job.down_is_q4k = D->down_is_q4k;
-        g_ctx.q2k_job.exps_had_log2 = D->exps_had_log2;
-        g_ctx.q2k_job.exp_out_base = g_q4_exp_out[0];
-        g_ctx.q2k_job.exp_w_base = g_q4_exp_w;
-        for (uint32_t k = 0; k < top_k; k++) {
-            g_ctx.q2k_job.exp_dsp_va[k] = D->exp_dsp_va[k];
-            g_ctx.q2k_job.top_w[k] = D->top_w[k];
-            g_ctx.q2k_job.exp_slot[k] = D->exp_slot[k];
-        }
-        dispatch_current_job();
+        q4_dispatch_single_token_experts(D);
     }
 
     // Canonical rank-order reduction (k = 0..total_top_k-1) over BOTH Method 14 hits & Method 15 misses!
@@ -256,7 +173,7 @@ static int op_run_qwen4_moe_finish(remote_arg *pra, uint32_t n_in, uint32_t n_ou
 typedef struct {
     uint32_t op_code;          // 0 = trunk_b, 1 = moe_group_b, 2 = debug/state probe
     uint32_t batch;            // 1..Q4_PREFILL_MAX_B (32)
-    uint32_t flags;            // op 0: bit0=load_h_in, bit1=return_la; op 1: bit0=prequant, bit1=do_inject, bit2=return_h_out, bit3=is_g64, bit4=has_next_layer, bit5=want_next_la
+    uint32_t flags;            // op 0: bit0=load_h_in, bit1=return_la; op 1: bit0=prequant, bit1=do_inject, bit2=return_h_out, bit3=is_g64, bit4=has_next_layer, bit5=want_next_la, bit6=is_q3g32, bit7=mixed_dtype
     uint32_t hs;
     uint32_t hc;
     uint32_t inter;
@@ -275,20 +192,26 @@ typedef struct {
 _Static_assert(sizeof(qwen4_layer_desc_t) == 288u, "qwen4_layer_desc_t ABI size mismatch");
 _Static_assert(sizeof(qwen4_prefill_desc_t) == 348u, "qwen4_prefill_desc_t ABI size mismatch");
 
+#define Q4P_FLAG_IS_Q3G32    64u   // op 1 bit 6: homogeneous Q3_G32 experts
+#define Q4P_FLAG_MIXED_DTYPE 128u  // op 1 bit 7: per-group 2-bit dtype in groups[g].n_toks[31:30]
+
 // Persistent L2 offsets inside g_prefill_l2 (4096 KB total, all 128B aligned):
 //   [   0 KB .. 1024 KB): h_streams_b[32][8192]
 //   [1024 KB .. 1280 KB): mixed_in_b[32][2048]
 //   [1280 KB .. 1536 KB): shexp_out_b[32][2048]
 //   [1536 KB .. 1540 KB): ffn_inj_b[32][4]
-//   [1540 KB .. 1616 KB): pre-quantized Q2_G32 mixed_in_b[32] (32 * 2432 B = 76 KB)
-//   [1616 KB .. 4096 KB): 2480 KB phase-overlaid scratch
+//   [1540 KB .. 1616 KB): pre-quantized Q2_G32/Q2_G64/Q3_G32 (or mixed G64) table (32 * 2432 B = 76 KB)
+//   [1616 KB .. 1700 KB): mixed G32+Q3 pre-quantized table (32 * 2688 B = 84 KB)
+//   [1700 KB .. 4096 KB): 2396 KB phase-overlaid scratch (fits B=32 DeltaNet=2048 KB, GQA=2176 KB, MoE=2048 KB)
 #define Q4P_OFF_H_STREAMS   (   0u * 1024u)
 #define Q4P_OFF_MIXED_IN    (1024u * 1024u)
 #define Q4P_OFF_SHEXP_OUT   (1280u * 1024u)
 #define Q4P_OFF_FFN_INJ     (1536u * 1024u)
 #define Q4P_OFF_Q2G_TABLE   (1540u * 1024u)
-#define Q4P_OFF_SCRATCH     (1616u * 1024u)
-#define Q4P_Q2G_TOK_STRIDE  2432u // 4*512 (xq0..3) + 128 (sc) + 256 (sum)
+#define Q4P_OFF_Q3G_TABLE   (1616u * 1024u)
+#define Q4P_OFF_SCRATCH     (1700u * 1024u)
+#define Q4P_Q2G_TOK_STRIDE  2432u // 4*512 (xq0..3) + 128 (sc) + 256 (sum or sum_e+sum_o)
+#define Q4P_Q3G_TOK_STRIDE  2688u // 4*512 (xq0..3) + 128 (sc) + 256 (sum_x3) + 256 (sum_x7)
 
 static inline size_t q4p_align128(size_t x) {
     return (x + 127u) & ~((size_t)127u);
@@ -829,37 +752,66 @@ static int q4p_run_moe_group_batch(
     float *shexp_out_b = (float *)(g_prefill_l2 + Q4P_OFF_SHEXP_OUT);
     float *ffn_inj_b   = (float *)(g_prefill_l2 + Q4P_OFF_FFN_INJ);
     uint8_t *q2g_table = g_prefill_l2 + Q4P_OFF_Q2G_TABLE;
+    uint8_t *q3g_table = g_prefill_l2 + Q4P_OFF_Q3G_TABLE;
 
-    uint32_t is_g64 = (D->flags & 8u) != 0u;
+    uint32_t is_g64   = (D->flags & 8u) != 0u;
+    uint32_t is_q3    = (D->flags & Q4P_FLAG_IS_Q3G32) != 0u;
+    uint32_t is_mixed = (D->flags & Q4P_FLAG_MIXED_DTYPE) != 0u;
 
-    // Pre-quantize mixed_in_b[0..batch] into persistent Q2_G32/Q2_G64 table on the first chunk
+    // Pre-quantize mixed_in_b[0..batch] into persistent activation table(s) on the first chunk
     if (D->flags & 1u) {
-        for (uint32_t t = 0; t < batch; t++) {
-            uint8_t *slot = q2g_table + (size_t)t * Q4P_Q2G_TOK_STRIDE;
-            if (is_g64) {
-                hvx_quantize_act_q2g64_range(
-                    mixed_in_b + (size_t)t * hs, NULL, 0u, D->exps_had_log2, 0u, hs >> 9,
-                    (HVX_Vector *)(slot +    0u),
-                    (HVX_Vector *)(slot +  512u),
-                    (HVX_Vector *)(slot + 1024u),
-                    (HVX_Vector *)(slot + 1536u),
-                    (uint16_t *)(slot + 2048u),
-                    (int32_t *)(slot + 2176u),
-                    (int32_t *)(slot + 2304u)
-                );
-                hvx_quantize_act_q2g64_pad_tail(
-                    hs, (uint16_t *)(slot + 2048u), (int32_t *)(slot + 2176u), (int32_t *)(slot + 2304u)
-                );
-            } else {
-                quantize_act_q2g32_had(
+        if (is_mixed) {
+            for (uint32_t t = 0; t < batch; t++) {
+                uint8_t *s64 = q2g_table + (size_t)t * Q4P_Q2G_TOK_STRIDE;
+                uint8_t *s32 = q3g_table + (size_t)t * Q4P_Q3G_TOK_STRIDE;
+                hvx_quantize_act_mixed_all_had(
                     mixed_in_b + (size_t)t * hs, hs, D->exps_had_log2,
-                    (int8_t *)(slot +    0u),
-                    (int8_t *)(slot +  512u),
-                    (int8_t *)(slot + 1024u),
-                    (int8_t *)(slot + 1536u),
-                    (uint16_t *)(slot + 2048u),
-                    (int32_t *)(slot + 2176u)
+                    (HVX_Vector *)(s64 +    0u), (HVX_Vector *)(s64 +  512u),
+                    (HVX_Vector *)(s64 + 1024u), (HVX_Vector *)(s64 + 1536u),
+                    (uint16_t *)(s64 + 2048u), (int32_t *)(s64 + 2176u), (int32_t *)(s64 + 2304u),
+                    (HVX_Vector *)(s32 +    0u), (HVX_Vector *)(s32 +  512u),
+                    (HVX_Vector *)(s32 + 1024u), (HVX_Vector *)(s32 + 1536u),
+                    (uint16_t *)(s32 + 2048u), (int32_t *)(s32 + 2176u), (int32_t *)(s32 + 2432u)
                 );
+            }
+        } else if (is_q3) {
+            for (uint32_t t = 0; t < batch; t++) {
+                uint8_t *slot = q2g_table + (size_t)t * Q4P_Q2G_TOK_STRIDE;
+                hvx_quantize_act_g32_dual_had(
+                    mixed_in_b + (size_t)t * hs, hs, D->exps_had_log2,
+                    (int8_t *)(slot +    0u), (int8_t *)(slot +  512u),
+                    (int8_t *)(slot + 1024u), (int8_t *)(slot + 1536u),
+                    (uint16_t *)(slot + 2048u), NULL, (int32_t *)(slot + 2176u)
+                );
+            }
+        } else {
+            for (uint32_t t = 0; t < batch; t++) {
+                uint8_t *slot = q2g_table + (size_t)t * Q4P_Q2G_TOK_STRIDE;
+                if (is_g64) {
+                    hvx_quantize_act_q2g64_range(
+                        mixed_in_b + (size_t)t * hs, NULL, 0u, D->exps_had_log2, 0u, hs >> 9,
+                        (HVX_Vector *)(slot +    0u),
+                        (HVX_Vector *)(slot +  512u),
+                        (HVX_Vector *)(slot + 1024u),
+                        (HVX_Vector *)(slot + 1536u),
+                        (uint16_t *)(slot + 2048u),
+                        (int32_t *)(slot + 2176u),
+                        (int32_t *)(slot + 2304u)
+                    );
+                    hvx_quantize_act_q2g64_pad_tail(
+                        hs, (uint16_t *)(slot + 2048u), (int32_t *)(slot + 2176u), (int32_t *)(slot + 2304u)
+                    );
+                } else {
+                    quantize_act_q2g32_had(
+                        mixed_in_b + (size_t)t * hs, hs, D->exps_had_log2,
+                        (int8_t *)(slot +    0u),
+                        (int8_t *)(slot +  512u),
+                        (int8_t *)(slot + 1024u),
+                        (int8_t *)(slot + 1536u),
+                        (uint16_t *)(slot + 2048u),
+                        (int32_t *)(slot + 2176u)
+                    );
+                }
             }
         }
     }
@@ -870,14 +822,22 @@ static int q4p_run_moe_group_batch(
 
     uint64_t total_pairs = 0;
     for (uint32_t g = 0; g < n_groups; g++) {
-        uint32_t m = groups[g].n_toks;
+        uint32_t raw_nt = groups[g].n_toks;
+        uint32_t m = is_mixed ? AEGON_GRP_NTOKS(raw_nt) : raw_nt;
+        if (is_mixed && AEGON_GRP_DTYPE(raw_nt) > AEGON_EXP_DTYPE_Q3_G32) return -2;
         if (m > 0u && m <= batch) total_pairs += m;
     }
 
     if (use_canonical && n_groups >= g_ctx.n_threads) {
         // Fast path: ONE 4-HVX work-stealing dispatch across ALL unique experts in this chunk!
         // Zero barriers between experts, multi-token weight sharing (m = 1..4), parallel SwiGLU+quant!
-        g_ctx.job_kind = is_g64 ? JOB_KIND_Q2G64_EXPERTS_BATCH : JOB_KIND_Q2G32_EXPERTS_BATCH;
+        if (is_mixed) {
+            g_ctx.job_kind = JOB_KIND_MIXED_AEGON_EXPERTS_BATCH;
+        } else if (is_q3) {
+            g_ctx.job_kind = JOB_KIND_Q3G32_EXPERTS_BATCH;
+        } else {
+            g_ctx.job_kind = is_g64 ? JOB_KIND_Q2G64_EXPERTS_BATCH : JOB_KIND_Q2G32_EXPERTS_BATCH;
+        }
         g_ctx.q2g_batch_job.groups = groups;
         g_ctx.q2g_batch_job.n_groups = n_groups;
         g_ctx.q2g_batch_job.batch = batch;
@@ -889,6 +849,7 @@ static int q4p_run_moe_group_batch(
         g_ctx.q2g_batch_job.exps_had_log2 = D->exps_had_log2;
         g_ctx.q2g_batch_job.is_g64 = is_g64;
         g_ctx.q2g_batch_job.q2g_table = q2g_table;
+        g_ctx.q2g_batch_job.q3g_table = q3g_table;
         g_ctx.q2g_batch_job.exp_out_b = exp_out_b;
         g_ctx.q2g_batch_job.exp_w_b = &g_q4p_exp_w[0][0];
         g_ctx.q2g_batch_job.shexp_out_b = shexp_out_b;
@@ -896,11 +857,6 @@ static int q4p_run_moe_group_batch(
         dispatch_current_job();
     } else if (n_groups > 0u) {
         // Small chunk (1..3 experts) or oversized prefill fallback: 4-HVX row-sliced multi-token GEMM!
-        uint32_t g_q_stride = hs >> 2;
-        uint32_t g_sc_off = ((inter * g_q_stride) + 127u) & ~127u;
-        uint32_t d_q_stride = inter >> 2;
-        uint32_t d_sc_off = ((hs * d_q_stride) + 127u) & ~127u;
-
         float *row_gate = (float *)(g_l2_scratch +   0u * 1024u); // 4 * 1024 f32 = 16 KB
         float *row_up   = (float *)(g_l2_scratch +  16u * 1024u); // 4 * 1024 f32 = 16 KB
         uint8_t *row_dn = g_l2_scratch + 32u * 1024u;             // 4 * 2048 B = 8 KB
@@ -908,16 +864,13 @@ static int q4p_run_moe_group_batch(
 
         for (uint32_t g = 0; g < n_groups; g++) {
             const qwen4_exp_group_t *grp = &groups[g];
-            uint32_t m_tot = grp->n_toks;
+            uint32_t m_tot = is_mixed ? AEGON_GRP_NTOKS(grp->n_toks) : grp->n_toks;
             if (m_tot == 0u || m_tot > batch) continue;
+            uint32_t grp_dt = is_mixed
+                ? AEGON_GRP_DTYPE(grp->n_toks)
+                : (is_q3 ? AEGON_EXP_DTYPE_Q3_G32 : (is_g64 ? AEGON_EXP_DTYPE_Q2_G64 : AEGON_EXP_DTYPE_Q2_G32));
 
             const uint8_t *base = (const uint8_t *)(uintptr_t)grp->exp_dsp_va;
-            const uint8_t *gate_qs = base;
-            const uint16_t *gate_sc = (const uint16_t *)(base + g_sc_off);
-            const uint8_t *up_qs = base + D->gate_bytes;
-            const uint16_t *up_sc = (const uint16_t *)(up_qs + g_sc_off);
-            const uint8_t *down_qs = up_qs + D->up_bytes;
-            const uint16_t *down_sc = (const uint16_t *)(down_qs + d_sc_off);
 
             for (uint32_t j0 = 0u; j0 < m_tot; j0 += 4u) {
                 uint32_t mc = (m_tot - j0) < 4u ? (m_tot - j0) : 4u;
@@ -935,10 +888,25 @@ static int q4p_run_moe_group_batch(
                     }
                 }
 
-                if (!is_g64) {
+                if (grp_dt == AEGON_EXP_DTYPE_Q2_G32) {
+                    uint32_t g_sc_off, g_bytes, d_sc_off, d_bytes;
+                    aegon_q2g32_mat_layout(inter, hs, &g_sc_off, &g_bytes);
+                    aegon_q2g32_mat_layout(hs, inter, &d_sc_off, &d_bytes);
+                    (void)d_bytes;
+                    uint32_t gb = (!is_mixed && D->gate_bytes) ? D->gate_bytes : g_bytes;
+                    uint32_t ub = (!is_mixed && D->up_bytes)   ? D->up_bytes   : g_bytes;
+                    const uint8_t *gate_qs = base;
+                    const uint16_t *gate_sc = (const uint16_t *)(base + g_sc_off);
+                    const uint8_t *up_qs = base + gb;
+                    const uint16_t *up_sc = (const uint16_t *)(up_qs + g_sc_off);
+                    const uint8_t *down_qs = up_qs + ub;
+                    const uint16_t *down_sc = (const uint16_t *)(down_qs + d_sc_off);
+
                     q2g32_act_view_t g_views[4];
+                    const uint8_t *tbl = is_mixed ? q3g_table : q2g_table;
+                    uint32_t t_stride = is_mixed ? Q4P_Q3G_TOK_STRIDE : Q4P_Q2G_TOK_STRIDE;
                     for (uint32_t c = 0; c < mc; c++) {
-                        const uint8_t *slot = q2g_table + (size_t)grp->tok_idx[j0 + c] * Q4P_Q2G_TOK_STRIDE;
+                        const uint8_t *slot = tbl + (size_t)grp->tok_idx[j0 + c] * t_stride;
                         g_views[c].x0   = (const HVX_Vector *)(slot +    0u);
                         g_views[c].x1   = (const HVX_Vector *)(slot +  512u);
                         g_views[c].x2   = (const HVX_Vector *)(slot + 1024u);
@@ -948,6 +916,7 @@ static int q4p_run_moe_group_batch(
                     }
                     g_ctx.job_kind = JOB_KIND_Q2G_MOE_ROWS_B;
                     g_ctx.q2g_rows_b_job.qs_all = gate_qs;
+                    g_ctx.q2g_rows_b_job.hi1_all = NULL;
                     g_ctx.q2g_rows_b_job.sc_all = gate_sc;
                     g_ctx.q2g_rows_b_job.rows = inter;
                     g_ctx.q2g_rows_b_job.cols = hs;
@@ -991,7 +960,20 @@ static int q4p_run_moe_group_batch(
                     g_ctx.q2g_rows_b_job.views = d_views;
                     for (uint32_t c = 0; c < mc; c++) g_ctx.q2g_rows_b_job.out_ptrs[c] = d_out[c];
                     dispatch_current_job();
-                } else {
+                } else if (grp_dt == AEGON_EXP_DTYPE_Q2_G64) {
+                    uint32_t g_sc_off, g_bytes, d_sc_off, d_bytes;
+                    aegon_q2g64_mat_layout(inter, hs, &g_sc_off, &g_bytes);
+                    aegon_q2g64_mat_layout(hs, inter, &d_sc_off, &d_bytes);
+                    (void)d_bytes;
+                    uint32_t gb = (!is_mixed && D->gate_bytes) ? D->gate_bytes : g_bytes;
+                    uint32_t ub = (!is_mixed && D->up_bytes)   ? D->up_bytes   : g_bytes;
+                    const uint8_t *gate_qs = base;
+                    const uint16_t *gate_sc = (const uint16_t *)(base + g_sc_off);
+                    const uint8_t *up_qs = base + gb;
+                    const uint16_t *up_sc = (const uint16_t *)(up_qs + g_sc_off);
+                    const uint8_t *down_qs = up_qs + ub;
+                    const uint16_t *down_sc = (const uint16_t *)(down_qs + d_sc_off);
+
                     q2g64_act_view_t g_views[4];
                     for (uint32_t c = 0; c < mc; c++) {
                         const uint8_t *slot = q2g_table + (size_t)grp->tok_idx[j0 + c] * Q4P_Q2G_TOK_STRIDE;
@@ -1005,6 +987,7 @@ static int q4p_run_moe_group_batch(
                     }
                     g_ctx.job_kind = JOB_KIND_Q2G_MOE_ROWS_B;
                     g_ctx.q2g_rows_b_job.qs_all = gate_qs;
+                    g_ctx.q2g_rows_b_job.hi1_all = NULL;
                     g_ctx.q2g_rows_b_job.sc_all = gate_sc;
                     g_ctx.q2g_rows_b_job.rows = inter;
                     g_ctx.q2g_rows_b_job.cols = hs;
@@ -1038,6 +1021,79 @@ static int q4p_run_moe_group_batch(
                         d_views[c].xso = (const HVX_Vector *)(ds + 1280u);
                     }
                     g_ctx.q2g_rows_b_job.qs_all = down_qs;
+                    g_ctx.q2g_rows_b_job.sc_all = down_sc;
+                    g_ctx.q2g_rows_b_job.rows = hs;
+                    g_ctx.q2g_rows_b_job.cols = inter;
+                    g_ctx.q2g_rows_b_job.views = d_views;
+                    for (uint32_t c = 0; c < mc; c++) g_ctx.q2g_rows_b_job.out_ptrs[c] = d_out[c];
+                    dispatch_current_job();
+                } else {
+                    uint32_t g_hi1_off, g_sc_off, g_bytes, d_hi1_off, d_sc_off, d_bytes;
+                    aegon_q3g32_mat_layout(inter, hs, &g_hi1_off, &g_sc_off, &g_bytes);
+                    aegon_q3g32_mat_layout(hs, inter, &d_hi1_off, &d_sc_off, &d_bytes);
+                    (void)d_bytes;
+                    uint32_t gb = (!is_mixed && D->gate_bytes) ? D->gate_bytes : g_bytes;
+                    uint32_t ub = (!is_mixed && D->up_bytes)   ? D->up_bytes   : g_bytes;
+                    const uint8_t *gate_lo2 = base;
+                    const uint8_t *gate_hi1 = base + g_hi1_off;
+                    const uint16_t *gate_sc = (const uint16_t *)(base + g_sc_off);
+                    const uint8_t *up_lo2   = base + gb;
+                    const uint8_t *up_hi1   = up_lo2 + g_hi1_off;
+                    const uint16_t *up_sc   = (const uint16_t *)(up_lo2 + g_sc_off);
+                    const uint8_t *down_lo2 = up_lo2 + ub;
+                    const uint8_t *down_hi1 = down_lo2 + d_hi1_off;
+                    const uint16_t *down_sc = (const uint16_t *)(down_lo2 + d_sc_off);
+
+                    q2g32_act_view_t g_views[4];
+                    const uint8_t *tbl = is_mixed ? q3g_table : q2g_table;
+                    uint32_t t_stride = is_mixed ? Q4P_Q3G_TOK_STRIDE : Q4P_Q2G_TOK_STRIDE;
+                    uint32_t sum_off  = is_mixed ? 2432u : 2176u;
+                    for (uint32_t c = 0; c < mc; c++) {
+                        const uint8_t *slot = tbl + (size_t)grp->tok_idx[j0 + c] * t_stride;
+                        g_views[c].x0   = (const HVX_Vector *)(slot +    0u);
+                        g_views[c].x1   = (const HVX_Vector *)(slot +  512u);
+                        g_views[c].x2   = (const HVX_Vector *)(slot + 1024u);
+                        g_views[c].x3   = (const HVX_Vector *)(slot + 1536u);
+                        g_views[c].xsc  = (const HVX_Vector *)(slot + 2048u);
+                        g_views[c].xsum = (const HVX_Vector *)(slot + sum_off);
+                    }
+                    g_ctx.job_kind = JOB_KIND_Q2G_MOE_ROWS_B;
+                    g_ctx.q2g_rows_b_job.qs_all = gate_lo2;
+                    g_ctx.q2g_rows_b_job.hi1_all = gate_hi1;
+                    g_ctx.q2g_rows_b_job.sc_all = gate_sc;
+                    g_ctx.q2g_rows_b_job.rows = inter;
+                    g_ctx.q2g_rows_b_job.cols = hs;
+                    g_ctx.q2g_rows_b_job.m = mc;
+                    g_ctx.q2g_rows_b_job.is_g64 = 2u;
+                    g_ctx.q2g_rows_b_job.views = g_views;
+                    for (uint32_t c = 0; c < mc; c++) g_ctx.q2g_rows_b_job.out_ptrs[c] = g_out[c];
+                    dispatch_current_job();
+
+                    g_ctx.q2g_rows_b_job.qs_all = up_lo2;
+                    g_ctx.q2g_rows_b_job.hi1_all = up_hi1;
+                    g_ctx.q2g_rows_b_job.sc_all = up_sc;
+                    for (uint32_t c = 0; c < mc; c++) g_ctx.q2g_rows_b_job.out_ptrs[c] = u_out[c];
+                    dispatch_current_job();
+
+                    q2g32_act_view_t d_views[4];
+                    for (uint32_t c = 0; c < mc; c++) {
+                        uint8_t *ds = row_dn + (size_t)c * Q4P_MOE_DN_SLOT_STRIDE;
+                        hvx_quantize_act_q3g32_range(
+                            g_out[c], u_out[c], 1u, D->exps_had_log2, 0u, inter >> 9,
+                            (HVX_Vector *)(ds +    0u), (HVX_Vector *)(ds +  256u),
+                            (HVX_Vector *)(ds +  512u), (HVX_Vector *)(ds +  768u),
+                            (uint16_t *)(ds + 1024u), (int32_t *)(ds + 1152u)
+                        );
+                        hvx_quantize_act_q3g32_pad_tail(inter, (uint16_t *)(ds + 1024u), (int32_t *)(ds + 1152u));
+                        d_views[c].x0   = (const HVX_Vector *)(ds +    0u);
+                        d_views[c].x1   = (const HVX_Vector *)(ds +  256u);
+                        d_views[c].x2   = (const HVX_Vector *)(ds +  512u);
+                        d_views[c].x3   = (const HVX_Vector *)(ds +  768u);
+                        d_views[c].xsc  = (const HVX_Vector *)(ds + 1024u);
+                        d_views[c].xsum = (const HVX_Vector *)(ds + 1152u);
+                    }
+                    g_ctx.q2g_rows_b_job.qs_all = down_lo2;
+                    g_ctx.q2g_rows_b_job.hi1_all = down_hi1;
                     g_ctx.q2g_rows_b_job.sc_all = down_sc;
                     g_ctx.q2g_rows_b_job.rows = hs;
                     g_ctx.q2g_rows_b_job.cols = inter;
