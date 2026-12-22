@@ -16,7 +16,8 @@ typedef struct {
     uint32_t n_sync;                        // expert slots filled by the CPU since the DSP last read them
     uint32_t sync_bytes;
     uint32_t sync_va[STEP_LINK_MAX_SYNC];
-    uint32_t _pad0[12];
+    uint16_t sync_len_128[STEP_LINK_MAX_SYNC]; // per-slot sync bytes / 128 (0 = fall back to sync_bytes)
+    uint32_t _pad0[4];
     float    aux[128];
     qwen4_moe_step_desc_t step;
     uint32_t _pad1[1];
@@ -29,6 +30,7 @@ typedef struct {
     qwen4_route_out_t route;
     float    h_out[4 * 2048];
 } step_link_t;
+_Static_assert(__builtin_offsetof(step_link_t, sync_len_128) == 80u, "step_link_t sync_len_128 ABI mismatch with Rust StepLinkMem");
 _Static_assert(__builtin_offsetof(step_link_t, aux) == 128u, "step_link_t ABI mismatch with Rust StepLinkMem");
 _Static_assert(__builtin_offsetof(step_link_t, done_seq) == 1152u, "step_link_t ABI mismatch with Rust StepLinkMem");
 _Static_assert(__builtin_offsetof(step_link_t, stats) == 1280u, "step_link_t ABI mismatch with Rust StepLinkMem");
@@ -39,12 +41,13 @@ _Static_assert(__builtin_offsetof(step_link_t, h_out) == 1536u, "step_link_t ABI
 static void run_step_link_sync_slice(uint32_t tid) {
     const step_link_t *m = (const step_link_t *)g_ctx.step_link_mem;
     uint32_t nt = g_ctx.n_threads;
-    uint32_t chunk = ((m->sync_bytes + nt - 1u) / nt + 127u) & ~127u;
-    uint32_t b0 = tid * chunk;
-    if (b0 >= m->sync_bytes) return;
-    uint32_t len = m->sync_bytes - b0;
-    if (len > chunk) len = chunk;
     for (uint32_t i = 0; i < m->n_sync; i++) {
+        uint32_t sb = m->sync_len_128[i] ? ((uint32_t)m->sync_len_128[i] << 7) : m->sync_bytes;
+        uint32_t chunk = ((sb + nt - 1u) / nt + 127u) & ~127u;
+        uint32_t b0 = tid * chunk;
+        if (b0 >= sb) continue;
+        uint32_t len = sb - b0;
+        if (len > chunk) len = chunk;
         udma_dcache_clean_range((const uint8_t *)(uintptr_t)m->sync_va[i] + b0, len);
     }
 }

@@ -71,12 +71,12 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefi
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | **`69`** | **`8.2–9.7`** (`10.6` n-gram) | — | **`22.3–23.1`** | — | `4.86 GB` |
 
-**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64` aligned `O_DIRECT + RAM tier`, sections K, P & Q)
+**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64` aligned `O_DIRECT + RAM tier`, sections K, P, Q & R)
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | `10.6` | `5.35` | — | `3.3` | — | `6.2–6.7 GB` |
-| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`8.00`** (`G32`) / **`10.18`** (`G64`, Sec P) · `8.08` (Stage 3 GPTQ, Sec Q) | — | **`6.16`** (`G32`) / **`7.67`** (`G64`, Sec P) | — | **`1.42–2.18 GB`** |
+| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`8.00`** (`G32`) / **`10.18`** (`G64`, Sec P) · `8.08` (Stage 3 GPTQ, Sec Q) · **`9.45`** short / `6.51` at 588 tokens (BF16 mixed, Sec R) | — | **`6.16`** (`G32`) / **`7.67`** (`G64`, Sec P) | — | **`1.42–2.18 GB`** |
 | Hybrid (staged) | `6.5` incl. GPU load and release | — | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
 
 **Gap to the references**
@@ -723,6 +723,55 @@ Not a like-for-like speed comparison: the phone had only the old unaligned file,
 **Open follow-up: one slot size for mixed experts.** The Hexagon expert cache sizes every slot for the largest expert. A 3-bit expert is 1.32 MiB, a 2-bit one 0.84 MiB, so a mixed file gets about 24% fewer slots than a uniform 2-bit file in the same memory (1,697 vs ~2,200) and reads more from flash. The fix is two slot sizes in the cache; uniform `Q2_G32` / `Q2_G64` files are not affected. A fair phone A/B (aligned `Q2_G64` vs aligned Stage 3, same path) belongs with that fix.
 
 Raw logs: `.local/missions/packer-quality/scratch/phone2_eval/`.
+
+### R. `Qwen4-35B-A3B` packed from the official BF16 weights, and two slot sizes in the Hexagon expert cache (`feature/wave2a-qwen4-bf16`, `db575b1`, 2026-12-22, RTX 3090 + S24 Ultra)
+
+What changed:
+- **Source weights.** `aegon-pack` now reads the official Hugging Face BF16 safetensors directly (`81dd084`). The Section Q pack started from an already quantized `Q2_K` GGUF, so it was quantized twice.
+- **Same recipe as Q, Stage 3.** Mixed `Q2_G64` / `Q3_G32` experts, GPTQ and a 30K-token calibration, now captured from the BF16 model. Shared experts and `lm_head` stay 4-bit: on raw text that costs roughly 0.055 KL, and 8-bit would still cost roughly 0.029, for about 300 MiB more phone RAM.
+- **Two slot sizes (`db575b1`).** On a mixed pack the Hexagon expert cache is split into a 0.85 MiB pool for 2-bit experts and a 1.32 MiB pool for 3-bit ones (`AEGON_MOE_Q3_POOL_PCT` overrides the default split). Uniform packs keep one pool. This closes the open follow-up from Q.
+
+File: `Qwen4-35B-A3B-q2_m.aegon`, 23,129,326,336 B, SHA-256 `c06797e675d9897b4c90d71caac1cb86fa14d951e012446f36c1f6e0a03e9526`.
+
+**R1. Quality against the official BF16 model** (RTX 3090 Vulkan, `--temp 0`, both packs on the same engine build):
+
+| Pack | KL, raw text | Top-1, raw text | KL, assistant turns | Top-1, assistant turns | End-of-answer top-1 | Suite |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Section Q Stage 3 (from `Q2_K` GGUF) | 0.404 | 77.5% | 0.357 | 85.5% | 14/16 | 78/82 |
+| **From official BF16** | **0.293** | **81.5%** | **0.271** | **87.7%** | **15/16** | **81/82** |
+
+- These KL values use the BF16 model as reference. Q1 used the `Q2_K` GGUF, so the two tables can't be compared.
+- One measure is slightly worse: loss on the reference assistant text rises by 0.083 nats over BF16, against 0.067 for the old pack.
+- The old pack scored 79/82 in Q. It scores 78/82 on the current engine, and did so before this branch too (`733f51d` gives the same text on all 82 prompts).
+
+**R2. S24 Ultra speed and memory of this file** (Hexagon v75, 12 GB phone, default flags, about 6.2–6.5 GiB RAM available at start):
+
+| Prompt | Prefill (tok/s) | Decode (tok/s) | Peak RSS | Pinned expert cache | Cache hit rate |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 30 tokens, counting | 8.80 (8.56–8.82) | **9.45** (9.38–9.62) | 1,775 MiB | 2.2 GiB | 90.2% |
+| 588 tokens, counting | 10.01 (9.97–10.28) | **6.51** (6.41–6.85) | 1,578 MiB | 2.2 GiB | 68.0% |
+| 1,446 tokens, find a code in a long text (1 run) | 9.95 | 5.77 | 1,308 MiB | 2.2 GiB | 60.2% |
+
+- The first two rows are medians of 3 runs (min–max) with 127 decoded tokens. Both ask the model to count to 800, which is repetitive and easy for the cache. Short everyday answers (43–78 decoded tokens, 1 run each) decoded at 6.2–6.7 tok/s.
+- The pinned cache is not part of peak RSS. It shrinks when RAM is short: with 3.8 GiB available the model ran at 4.75 tok/s with a 0.26 GiB cache and 3.4 GiB peak RSS. With 3.5 GiB or less available, the memory guard refused to load it.
+
+**R3. Fair A/B on the phone** (all files 4 KiB-aligned, all runs on the same `bounce_direct` + RAM tier path, runs interleaved, median of 3):
+
+| Setup | Decode, 30 tokens | Decode, 588 tokens | Cache slots | Hit rate | Flash read |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| A: uniform `Q2_G64`, one pool | 9.81 (9.42–10.30) | 7.27 (7.26–7.36) | 2,491 / 2,390 | 90.7% / 69.0% | 5.6 / 34.9 GiB |
+| **B: BF16 mixed, two pools** | **9.45** (9.38–9.62) | **6.51** (6.41–6.85) | 2,318 / 2,315 | 90.2% / 68.0% | 6.4 / 42.6 GiB |
+| C: BF16 mixed, old single pool (`81dd084`) | 8.49 (7.32–8.63) | 6.07 (5.58–6.33) | 1,693 / 1,697 | 86.4% / 62.8% | 11.7 / 50.8 GiB |
+
+- **Two pools vs one (B vs C):** +37% slots, decode +11% at 30 tokens and +7% at 588.
+- **Mixed vs uniform 2-bit (B vs A):** still 4% slower at 30 tokens and 10% slower at 588, because 3-bit experts are 55% larger to read. That is the price of the better quality in R1.
+- At 30 tokens A writes the list as `1,2,3` and B and C as `1, 2, 3`, so A decodes different tokens there. At 588 tokens all three write the same text.
+- One 30-token C run shared the CPU with another app (7.32 tok/s, 1,417 slots). Without it C is 8.56 and B leads by 10%.
+- The phone was on battery for the 30-token rounds and the first 588-token round, and charging for the last two. Each round kept one state.
+
+**R4. Correctness on the phone:** `AEGON_SPECULATIVE=1` and `=0` give byte-identical text on 5 of 5 prompts, and `ORION-9472` is found in both. All 32 completed runs exited cleanly with no DSP errors.
+
+Raw logs: `.local/missions/wave2a-qwen4-bf16/scratch/phone/`.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 

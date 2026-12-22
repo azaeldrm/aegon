@@ -114,7 +114,7 @@ class LicenseSpec:
 
 @dataclasses.dataclass(frozen=True)
 class BenchmarkQuoteSpec:
-    section_kind: str  # "scoreboard" (§0) | "o1" (§O1) | "o2" (§O2)
+    section_kind: str  # "scoreboard" (§0) | "o1" (§O1) | "o2" (§O2) | "r2" (§R2)
     section_ref: str  # e.g. "§0 (combining §§2, H3, I, L, M)" or "§O1"
     lookup_key: str  # heading or model prefix in BENCHMARKS.md
     gguf_origin_note: bool = False  # True for Qwen3.5/Gemma 4 phone numbers
@@ -152,6 +152,7 @@ class ModelEntry:
     benchmark: BenchmarkQuoteSpec
     extra_tags: tuple[str, ...] = ()
     drafter_omission_note: str | None = None
+    in_app_catalog: bool = True  # listed in Aegon Bench's built-in download catalog
 
 
 APACHE_2_0 = LicenseSpec(
@@ -553,24 +554,28 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         has_upstream_license_file=True,
         arch_blurb=(
             "40-layer 256×Top-8 sparse MoE + 20B Engram decoder (3:1 DeltaNet + GQA) "
-            "with streamed `Q2_G64` / `Q2_G32` expert slabs."
+            "with mixed 2-bit / 3-bit experts streamed from storage."
         ),
         expected_arch_id=3,
-        files={"q2_g64": "Qwen4-35B-A3B-q2_g64.aegon"},
+        files={"q2_m": "Qwen4-35B-A3B-q2_m.aegon"},
         drafter=None,
         vision=None,
         backends=("hexagon", "vulkan", "hybrid"),
         backend_notes=(
-            "**Hexagon v75 recommended on 12 GB phones (`BENCHMARKS.md §0, §H4, §K1`):** "
-            "pure Hexagon uses `2.6–3.0 GB` peak RSS and beats both Vulkan and staged Hybrid."
+            "**Hexagon v75 recommended on 12 GB phones (`BENCHMARKS.md §R2, §R3`):** with about "
+            "6 GiB of RAM available, this file used `1.3–1.9 GiB` peak RSS plus a `2.2 GiB` pinned "
+            "expert cache. It needs about 3.8 GiB available to load, and runs slower when RAM is "
+            "short. The counting prompts below are repetitive and easy for the cache; short everyday "
+            "answers decoded at `6.2–6.7 tok/s`. On the phone, this file was tested on Hexagon only."
         ),
         benchmark=BenchmarkQuoteSpec(
-            section_kind="scoreboard",
-            section_ref="§0 (combining §§2.E, H4, J2, K1)",
+            section_kind="r2",
+            section_ref="§R2 (this exact file)",
             lookup_key="Qwen4-35B-A3B",
             gguf_origin_note=False,
         ),
         extra_tags=("qwen4", "moe"),
+        in_app_catalog=False,
     ),
     ModelEntry(
         id="minicpm5-15b-a2.5b",
@@ -604,6 +609,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             gguf_origin_note=False,
         ),
         extra_tags=("minicpm5", "moe"),
+        in_app_catalog=False,
     ),
 )
 
@@ -624,6 +630,13 @@ PROFILE_EXPLANATIONS: dict[str, str] = {
     "q2_g64": (
         "**`q2_g64`** — MoE expert profile using MSE-clipped symmetric group-64 2-bit SoA "
         "(`Q2_G64`, 2.25 bits/weight) for routed experts and `Q4_G32` for shared layers."
+    ),
+    "q2_m": (
+        "**`q2_m`** — Mixed-precision MoE profile: each routed expert is stored either as "
+        "group-64 2-bit SoA (`Q2_G64`, 2.25 bits/weight) or, where it lowers measured error most, "
+        "as group-32 3-bit SoA (`Q3_G32`, 3.5 bits/weight). Experts are quantized with GPTQ "
+        "using a calibration capture from the official BF16 model. Attention, shared experts, "
+        "embeddings and `lm_head` use `Q4_G32`. Expert records are 4 KiB-aligned for direct I/O."
     ),
 }
 
@@ -899,6 +912,10 @@ def validate_aegon_file(
             raise ValueError(f"{path}: profile 'q3_m' has zero Q3G32 tensors ({dtype_counts})")
         if dtype_counts.get("Q4G32", 0) == 0:
             raise ValueError(f"{path}: profile 'q3_m' has zero Q4G32 tensors ({dtype_counts})")
+    elif profile == "q2_m":
+        for need in ("Q2G64", "Q3G32", "Q4G32"):
+            if dtype_counts.get(need, 0) == 0:
+                raise ValueError(f"{path}: profile 'q2_m' has zero {need} tensors ({dtype_counts})")
 
     return AegonHeaderInfo(
         version=version,
@@ -1053,6 +1070,15 @@ def parse_benchmarks_for_model(bench_md_path: Path, spec: BenchmarkQuoteSpec) ->
         header, rows = _extract_markdown_table(lines, sec_idx + 1)
         if not header or not rows:
             raise ValueError(f"Could not find §O2 table in {bench_md_path}")
+        return header, rows
+
+    if spec.section_kind == "r2":
+        sec_idx = next((i for i, l in enumerate(lines) if l.startswith("**R2.")), None)
+        if sec_idx is None:
+            raise ValueError(f"Could not find '**R2.' table in {bench_md_path}")
+        header, rows = _extract_markdown_table(lines, sec_idx + 1)
+        if not header or not rows:
+            raise ValueError(f"Could not find §R2 table in {bench_md_path}")
         return header, rows
 
     raise ValueError(f"Unsupported benchmark section_kind: {spec.section_kind!r}")
@@ -1456,14 +1482,15 @@ def render_model_card(
     lines.append("")
     lines.append("## Usage")
     lines.append("")
-    lines.append("### Aegon Bench (Android)")
-    lines.append("")
-    lines.append(
-        f"Open **Aegon Bench** (see [{AEGON_WEBSITE}]({AEGON_WEBSITE})), go to **Models**, "
-        f"and pick **{entry.display_name}** from the catalog. The app downloads the pre-packed "
-        "`.aegon` directly with SHA-256 verification (no on-device GGUF conversion)."
-    )
-    lines.append("")
+    if entry.in_app_catalog:
+        lines.append("### Aegon Bench (Android)")
+        lines.append("")
+        lines.append(
+            f"Open **Aegon Bench** (see [{AEGON_WEBSITE}]({AEGON_WEBSITE})), go to **Models**, "
+            f"and pick **{entry.display_name}** from the catalog. The app downloads the pre-packed "
+            "`.aegon` directly with SHA-256 verification (no on-device GGUF conversion)."
+        )
+        lines.append("")
     lines.append("### CLI (`aegon-cli`)")
     lines.append("")
     cli_lines = [
