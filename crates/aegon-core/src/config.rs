@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::gguf::{GgufFile, GgufValue};
-use crate::json::parse_json;
+use crate::json::{JsonValue, parse_json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelArch {
@@ -197,6 +197,335 @@ impl Qwen4MoeConfig {
             eos_token_ids,
         })
     }
+
+    /// Parse HuggingFace `config.json` (with nested `text_config`) into `Qwen4MoeConfig`,
+    /// rejecting unsupported settings with a clear error.
+    ///
+    /// Note on `ple_layer_ids`: HF uses 1-based layer numbering (`[2]` = 2nd layer), whereas the
+    /// safetensors weights (`model.language_model.layers.1.ple.*`), GGUF (`qwen4exp.ple.layers = [1]`),
+    /// and runtime (`cfg.has_ple(1)`) are 0-based. We convert `id -> id - 1` and validate bounds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_hf_config(
+        root: &JsonValue,
+        gen_cfg: Option<&JsonValue>,
+        tok_eos_id: Option<u32>,
+        tok_lookup: &dyn Fn(&str) -> Option<u32>,
+        ple_layer_multipliers: Vec<u64>,
+        ple_head_offsets: Vec<u64>,
+        ple_head_vocab_sizes: Vec<u64>,
+    ) -> Result<Self, String> {
+        let tc = root.get("text_config").unwrap_or(root);
+
+        if tc.get("attention_bias").and_then(JsonValue::as_bool) == Some(true) {
+            return Err("unsupported qwen4_moe setting: attention_bias=true".into());
+        }
+        if let Some(act) = tc.get("hidden_act").and_then(JsonValue::as_str) {
+            if act != "silu" {
+                return Err(format!(
+                    "unsupported qwen4_moe hidden_act='{act}' (only 'silu' is supported)"
+                ));
+            }
+        }
+        if let Some(gt) = tc.get("output_gate_type").and_then(JsonValue::as_str) {
+            if gt != "sigmoid" {
+                return Err(format!(
+                    "unsupported qwen4_moe output_gate_type='{gt}' (only 'sigmoid' is supported)"
+                ));
+            }
+        }
+        if let Some(ikh) = tc.get("indexer_kv_heads").and_then(JsonValue::as_usize) {
+            if ikh != 1 {
+                return Err(format!(
+                    "unsupported qwen4_moe indexer_kv_heads={ikh} (only 1 is supported)"
+                ));
+            }
+        }
+
+        let req_u = |k: &str| -> Result<usize, String> {
+            tc.get(k)
+                .and_then(JsonValue::as_usize)
+                .ok_or_else(|| format!("qwen4_moe text_config missing '{k}'"))
+        };
+        let vocab_size = req_u("vocab_size")?;
+        let hidden_size = req_u("hidden_size")?;
+        let num_hidden_layers = req_u("num_hidden_layers")?;
+        let hc_count = req_u("hc_count")?;
+        let hc_lowrank = req_u("hc_lowrank")?;
+        let num_attention_heads = req_u("num_attention_heads")?;
+        let num_key_value_heads = req_u("num_key_value_heads")?;
+        if num_attention_heads == 0
+            || num_key_value_heads == 0
+            || num_attention_heads % num_key_value_heads != 0
+        {
+            return Err(format!(
+                "invalid qwen4_moe attention head counts {num_attention_heads}/{num_key_value_heads}"
+            ));
+        }
+        let head_dim = req_u("head_dim")?;
+        if head_dim == 0 || head_dim % 2 != 0 {
+            return Err(format!("invalid qwen4_moe head_dim={head_dim}"));
+        }
+
+        let rp = tc.get("rope_parameters");
+        if let Some(rp) = rp {
+            if let Some(rt) = rp
+                .get("rope_type")
+                .or_else(|| rp.get("type"))
+                .and_then(JsonValue::as_str)
+            {
+                if rt != "default" {
+                    return Err(format!(
+                        "unsupported qwen4_moe rope_type='{rt}' (only 'default' is supported)"
+                    ));
+                }
+            }
+            if rp.get("mrope_interleaved").and_then(JsonValue::as_bool) == Some(false) {
+                return Err("unsupported qwen4_moe mrope_interleaved=false".into());
+            }
+        }
+        let prf = rp
+            .and_then(|r| r.get("partial_rotary_factor"))
+            .and_then(JsonValue::as_f64)
+            .or_else(|| tc.get("partial_rotary_factor").and_then(JsonValue::as_f64))
+            .unwrap_or(1.0);
+        let rotary_dim = (head_dim as f64 * prf).round() as usize;
+        if rotary_dim == 0
+            || rotary_dim > head_dim
+            || rotary_dim % 2 != 0
+            || ((rotary_dim as f64 / head_dim as f64) - prf).abs() > 1e-6
+        {
+            return Err(format!(
+                "unsupported qwen4_moe partial_rotary_factor={prf} for head_dim={head_dim}"
+            ));
+        }
+        let rope_theta = rp
+            .and_then(|r| r.get("rope_theta"))
+            .and_then(JsonValue::as_f64)
+            .or_else(|| tc.get("rope_theta").and_then(JsonValue::as_f64))
+            .ok_or_else(|| "qwen4_moe text_config missing rope_theta".to_string())?
+            as f32;
+        let rms_norm_eps = tc
+            .get("rms_norm_eps")
+            .and_then(JsonValue::as_f64)
+            .ok_or_else(|| "qwen4_moe text_config missing rms_norm_eps".to_string())?
+            as f32;
+
+        let recurrent_layers: Vec<bool> =
+            if let Some(arr) = tc.get("layer_types").and_then(JsonValue::as_arr) {
+                if arr.len() != num_hidden_layers {
+                    return Err(format!(
+                        "qwen4_moe layer_types len {} != num_hidden_layers {num_hidden_layers}",
+                        arr.len()
+                    ));
+                }
+                let mut out = Vec::with_capacity(num_hidden_layers);
+                for (i, item) in arr.iter().enumerate() {
+                    match item.as_str() {
+                        Some("linear_attention") => out.push(true),
+                        Some("full_attention") => out.push(false),
+                        other => {
+                            return Err(format!(
+                                "unsupported qwen4_moe layer_types[{i}]={other:?}"
+                            ));
+                        }
+                    }
+                }
+                out
+            } else {
+                let interval = tc
+                    .get("full_attention_interval")
+                    .and_then(JsonValue::as_usize)
+                    .unwrap_or(4);
+                (0..num_hidden_layers)
+                    .map(|i| (i + 1) % interval != 0)
+                    .collect()
+            };
+
+        let indexer_n_heads = tc.get("indexer_n_heads").and_then(JsonValue::as_usize).unwrap_or(4);
+        let indexer_head_dim = tc
+            .get("indexer_head_dim")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(128);
+        let indexer_budget = tc
+            .get("indexer_budget")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(2048);
+        let indexer_compress_ratio = tc
+            .get("indexer_compress_ratio")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(4);
+
+        let ssm_conv_kernel = req_u("linear_conv_kernel_dim")?;
+        let ssm_state_size = req_u("linear_key_head_dim")?;
+        let ssm_num_k_heads = req_u("linear_num_key_heads")?;
+        let ssm_num_v_heads = req_u("linear_num_value_heads")?;
+        let ssm_v_head_dim = req_u("linear_value_head_dim")?;
+        if ssm_num_k_heads == 0 || ssm_num_v_heads == 0 || ssm_num_v_heads % ssm_num_k_heads != 0 {
+            return Err(format!(
+                "invalid qwen4_moe SSM head counts k={ssm_num_k_heads} v={ssm_num_v_heads}"
+            ));
+        }
+        let ssm_inner_size = ssm_num_v_heads * ssm_v_head_dim;
+
+        let num_experts = req_u("num_experts")?;
+        let num_experts_per_tok = req_u("num_experts_per_tok")?;
+        let moe_intermediate_size = req_u("moe_intermediate_size")?;
+        let shared_expert_intermediate_size = req_u("shared_expert_intermediate_size")?;
+        if num_experts == 0 || num_experts_per_tok == 0 || num_experts_per_tok > num_experts {
+            return Err(format!(
+                "invalid qwen4_moe expert counts {num_experts_per_tok}/{num_experts}"
+            ));
+        }
+
+        // Convert 1-based HF `ple_layer_ids` (e.g. [2]) -> 0-based `ple_layers` (e.g. [1]).
+        let mut ple_layers = Vec::new();
+        if let Some(arr) = tc.get("ple_layer_ids").and_then(JsonValue::as_arr) {
+            for item in arr {
+                let id_1based = item.as_usize().ok_or_else(|| {
+                    "qwen4_moe ple_layer_ids must contain positive integers".to_string()
+                })?;
+                if id_1based == 0 || id_1based > num_hidden_layers {
+                    return Err(format!(
+                        "invalid 1-based qwen4_moe ple_layer_ids entry {id_1based} for {num_hidden_layers} layers"
+                    ));
+                }
+                ple_layers.push(id_1based - 1);
+            }
+        }
+        if ple_layers.len() > 1 {
+            return Err(format!(
+                "unsupported qwen4_moe ple_layer_ids with {} layers (at most 1 supported)",
+                ple_layers.len()
+            ));
+        }
+        let ple_ngram_size = tc.get("ngram_size").and_then(JsonValue::as_usize).unwrap_or(3);
+        let ple_heads_per_ngram = tc
+            .get("heads_per_ngram")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(8);
+        let ple_conv_kernel = tc
+            .get("ple_conv_kernel_size")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(4);
+        let ple_total_heads = ple_ngram_size.saturating_sub(1) * ple_heads_per_ngram;
+        let ple_embed_dim = tc
+            .get("ple_embed_dim")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(ple_total_heads * 128);
+        if !ple_layers.is_empty() && (ple_total_heads == 0 || ple_embed_dim % ple_total_heads != 0) {
+            return Err(format!(
+                "invalid qwen4_moe PLE dims: ple_embed_dim={ple_embed_dim}, ngram_size={ple_ngram_size}, heads_per_ngram={ple_heads_per_ngram}"
+            ));
+        }
+        let ple_head_dim = if ple_total_heads > 0 {
+            ple_embed_dim / ple_total_heads
+        } else {
+            128
+        };
+        let ple_eos_token_id = tc
+            .get("eos_token_id")
+            .and_then(JsonValue::as_u64)
+            .or_else(|| tok_lookup("<|endoftext|>").map(|v| v as u64))
+            .unwrap_or(248044) as u32;
+
+        let tie_word_embeddings = tc
+            .get("tie_word_embeddings")
+            .and_then(JsonValue::as_bool)
+            .or_else(|| root.get("tie_word_embeddings").and_then(JsonValue::as_bool))
+            .unwrap_or(false);
+
+        let eos_token_ids = collect_qwen_eos_ids(tc, gen_cfg, tok_eos_id, tok_lookup);
+
+        Ok(Self {
+            vocab_size,
+            hidden_size,
+            num_hidden_layers,
+            hc_count,
+            hc_lowrank,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            rotary_dim,
+            rope_theta,
+            rms_norm_eps,
+            recurrent_layers,
+            indexer_n_heads,
+            indexer_head_dim,
+            indexer_budget,
+            indexer_compress_ratio,
+            ssm_conv_kernel,
+            ssm_state_size,
+            ssm_num_k_heads,
+            ssm_num_v_heads,
+            ssm_inner_size,
+            num_experts,
+            num_experts_per_tok,
+            moe_intermediate_size,
+            shared_expert_intermediate_size,
+            ple_layers,
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_head_dim,
+            ple_conv_kernel,
+            ple_eos_token_id,
+            ple_layer_multipliers,
+            ple_head_offsets,
+            ple_head_vocab_sizes,
+            tie_word_embeddings,
+            eos_token_ids,
+        })
+    }
+}
+
+fn collect_qwen_eos_ids(
+    tc: &JsonValue,
+    gen_cfg: Option<&JsonValue>,
+    tok_eos_id: Option<u32>,
+    tok_lookup: &dyn Fn(&str) -> Option<u32>,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut push = |id: u32| {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    };
+    if let Some(id) = tok_eos_id {
+        push(id);
+    }
+    if let Some(g) = gen_cfg {
+        if let Some(v) = g.get("eos_token_id") {
+            if let Some(u) = v.as_u64() {
+                push(u as u32);
+            } else if let Some(arr) = v.as_arr() {
+                for item in arr {
+                    if let Some(u) = item.as_u64() {
+                        push(u as u32);
+                    }
+                }
+            }
+        }
+    }
+    for sp in ["<|im_end|>", "<|endoftext|>"] {
+        if let Some(id) = tok_lookup(sp) {
+            push(id);
+        }
+    }
+    if let Some(v) = tc.get("eos_token_id") {
+        if let Some(u) = v.as_u64() {
+            push(u as u32);
+        } else if let Some(arr) = v.as_arr() {
+            for item in arr {
+                if let Some(u) = item.as_u64() {
+                    push(u as u32);
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(248046);
+        out.push(248044);
+    }
+    out
 }
 
 /// Mixture-of-experts FFN: sigmoid router, top-k choice on `score + bias`, normalized weights,
@@ -540,6 +869,205 @@ impl Qwen35Config {
             attention_scale: get_f("attention_scale", Self::default_attention_scale(head_dim)),
             moe,
             conv_mix,
+        })
+    }
+
+    /// Parse HuggingFace `config.json` (with nested `text_config`) into `Qwen35Config`,
+    /// rejecting unsupported settings with a clear error.
+    pub fn from_hf_config(
+        root: &JsonValue,
+        gen_cfg: Option<&JsonValue>,
+        tok_eos_id: Option<u32>,
+        tok_lookup: &dyn Fn(&str) -> Option<u32>,
+    ) -> Result<Self, String> {
+        let tc = root.get("text_config").unwrap_or(root);
+
+        if tc.get("attention_bias").and_then(JsonValue::as_bool) == Some(true) {
+            return Err("unsupported qwen3_5 setting: attention_bias=true".into());
+        }
+        if tc.get("attn_output_gate").and_then(JsonValue::as_bool) == Some(false) {
+            return Err("unsupported qwen3_5 setting: attn_output_gate=false".into());
+        }
+        if let Some(act) = tc.get("hidden_act").and_then(JsonValue::as_str) {
+            if act != "silu" {
+                return Err(format!(
+                    "unsupported qwen3_5 hidden_act='{act}' (only 'silu' is supported)"
+                ));
+            }
+        }
+        if let Some(arr) = tc.get("mlp_only_layers").and_then(JsonValue::as_arr) {
+            if !arr.is_empty() {
+                return Err(format!(
+                    "unsupported qwen3_5 non-empty mlp_only_layers ({} entries)",
+                    arr.len()
+                ));
+            }
+        }
+
+        let req_u = |k: &str| -> Result<usize, String> {
+            tc.get(k)
+                .and_then(JsonValue::as_usize)
+                .ok_or_else(|| format!("qwen3_5 text_config missing '{k}'"))
+        };
+        let vocab_size = req_u("vocab_size")?;
+        let hidden_size = req_u("hidden_size")?;
+        let intermediate_size = req_u("intermediate_size")?;
+        let num_hidden_layers = req_u("num_hidden_layers")?;
+        let full_attention_interval = tc
+            .get("full_attention_interval")
+            .and_then(JsonValue::as_usize)
+            .unwrap_or(4);
+        if full_attention_interval == 0 {
+            return Err("invalid qwen3_5 full_attention_interval=0".into());
+        }
+
+        if let Some(arr) = tc.get("layer_types").and_then(JsonValue::as_arr) {
+            if arr.len() != num_hidden_layers {
+                return Err(format!(
+                    "qwen3_5 layer_types len {} != num_hidden_layers {num_hidden_layers}",
+                    arr.len()
+                ));
+            }
+            for (l, item) in arr.iter().enumerate() {
+                let expect_full = (l + 1) % full_attention_interval == 0;
+                match (item.as_str(), expect_full) {
+                    (Some("full_attention"), true) | (Some("linear_attention"), false) => {}
+                    (other, _) => {
+                        return Err(format!(
+                            "unsupported qwen3_5 layer_types[{l}]={other:?} (does not match full_attention_interval={full_attention_interval})"
+                        ));
+                    }
+                }
+            }
+        }
+
+        let num_attention_heads = req_u("num_attention_heads")?;
+        let num_key_value_heads = req_u("num_key_value_heads")?;
+        if num_attention_heads == 0
+            || num_key_value_heads == 0
+            || num_attention_heads % num_key_value_heads != 0
+        {
+            return Err(format!(
+                "invalid qwen3_5 attention head counts {num_attention_heads}/{num_key_value_heads}"
+            ));
+        }
+        let head_dim = req_u("head_dim")?;
+        if head_dim == 0 || head_dim % 2 != 0 {
+            return Err(format!("invalid qwen3_5 head_dim={head_dim}"));
+        }
+
+        let rp = tc.get("rope_parameters");
+        if let Some(rp) = rp {
+            if let Some(rt) = rp
+                .get("rope_type")
+                .or_else(|| rp.get("type"))
+                .and_then(JsonValue::as_str)
+            {
+                if rt != "default" {
+                    return Err(format!(
+                        "unsupported qwen3_5 rope_type='{rt}' (only 'default' is supported)"
+                    ));
+                }
+            }
+            if rp.get("mrope_interleaved").and_then(JsonValue::as_bool) == Some(false) {
+                return Err("unsupported qwen3_5 mrope_interleaved=false".into());
+            }
+        }
+        let prf = rp
+            .and_then(|r| r.get("partial_rotary_factor"))
+            .and_then(JsonValue::as_f64)
+            .or_else(|| tc.get("partial_rotary_factor").and_then(JsonValue::as_f64))
+            .unwrap_or(1.0);
+        let rotary_dim = (head_dim as f64 * prf).round() as usize;
+        if rotary_dim == 0
+            || rotary_dim > head_dim
+            || rotary_dim % 2 != 0
+            || ((rotary_dim as f64 / head_dim as f64) - prf).abs() > 1e-6
+        {
+            return Err(format!(
+                "unsupported qwen3_5 partial_rotary_factor={prf} for head_dim={head_dim}"
+            ));
+        }
+        let mrope_sections = if let Some(arr) = rp
+            .and_then(|r| r.get("mrope_section"))
+            .and_then(JsonValue::as_arr)
+        {
+            if arr.len() < 3 {
+                return Err(format!(
+                    "invalid qwen3_5 mrope_section len {} (expected 3)",
+                    arr.len()
+                ));
+            }
+            let s0 = arr[0].as_usize().ok_or("bad mrope_section[0]")?;
+            let s1 = arr[1].as_usize().ok_or("bad mrope_section[1]")?;
+            let s2 = arr[2].as_usize().ok_or("bad mrope_section[2]")?;
+            if s0 + s1 + s2 != rotary_dim / 2 {
+                return Err(format!(
+                    "qwen3_5 mrope_section sum {} != rotary_dim/2 ({})",
+                    s0 + s1 + s2,
+                    rotary_dim / 2
+                ));
+            }
+            [s0, s1, s2]
+        } else {
+            Self::default_mrope_sections(rotary_dim)
+        };
+        let rope_theta = rp
+            .and_then(|r| r.get("rope_theta"))
+            .and_then(JsonValue::as_f64)
+            .or_else(|| tc.get("rope_theta").and_then(JsonValue::as_f64))
+            .ok_or_else(|| "qwen3_5 text_config missing rope_theta".to_string())?
+            as f32;
+        let rms_norm_eps = tc
+            .get("rms_norm_eps")
+            .and_then(JsonValue::as_f64)
+            .ok_or_else(|| "qwen3_5 text_config missing rms_norm_eps".to_string())?
+            as f32;
+
+        let ssm_conv_kernel = req_u("linear_conv_kernel_dim")?;
+        let ssm_state_size = req_u("linear_key_head_dim")?;
+        let ssm_num_k_heads = req_u("linear_num_key_heads")?;
+        let ssm_num_v_heads = req_u("linear_num_value_heads")?;
+        let ssm_v_head_dim = req_u("linear_value_head_dim")?;
+        if ssm_num_k_heads == 0 || ssm_num_v_heads == 0 || ssm_num_v_heads % ssm_num_k_heads != 0 {
+            return Err(format!(
+                "invalid qwen3_5 SSM head counts k={ssm_num_k_heads} v={ssm_num_v_heads}"
+            ));
+        }
+        let ssm_inner_size = ssm_num_v_heads * ssm_v_head_dim;
+
+        let tie_word_embeddings = tc
+            .get("tie_word_embeddings")
+            .and_then(JsonValue::as_bool)
+            .or_else(|| root.get("tie_word_embeddings").and_then(JsonValue::as_bool))
+            .unwrap_or(true);
+        let eos_token_ids = collect_qwen_eos_ids(tc, gen_cfg, tok_eos_id, tok_lookup);
+
+        Ok(Self {
+            vocab_size,
+            hidden_size,
+            intermediate_size,
+            num_hidden_layers,
+            full_attention_interval,
+            num_attention_heads,
+            num_key_value_heads,
+            head_dim,
+            rotary_dim,
+            mrope_sections,
+            rope_theta,
+            rms_norm_eps,
+            ssm_conv_kernel,
+            ssm_state_size,
+            ssm_num_k_heads,
+            ssm_num_v_heads,
+            ssm_inner_size,
+            tie_word_embeddings,
+            eos_token_ids,
+            qk_norm: true,
+            gated_attention: true,
+            attention_scale: Self::default_attention_scale(head_dim),
+            moe: None,
+            conv_mix: None,
         })
     }
 }

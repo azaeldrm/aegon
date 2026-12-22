@@ -1154,7 +1154,9 @@ pub fn open_direct_expert_file_for_weights_with_mode(
     }
     let (path, aligned_4k) = match weights {
         crate::weights::WeightSource::Aegon(af) => (Some(af.path()), af.has_aligned_4k_experts()),
-        crate::weights::WeightSource::Gguf(_) => (None, false),
+        crate::weights::WeightSource::Gguf(_) | crate::weights::WeightSource::HfSafetensors(_) => {
+            (None, false)
+        }
     };
     if !aligned_4k || path.is_none() {
         if mode == DirectIoMode::Force {

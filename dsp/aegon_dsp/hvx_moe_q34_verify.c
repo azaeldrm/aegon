@@ -15,7 +15,55 @@
 #include <unistd.h>
 #include <sys/mman.h>
 
+#define AEGON_TEST_DCACHE_HOOK 1
+static void aegon_test_dcache_clean_hook(const void *addr, uint32_t len);
+
 #include "aegon_dsp_skel.c"
+
+typedef struct {
+    int      active;
+    uint32_t n_slots;
+    uintptr_t base[STEP_LINK_MAX_SYNC];
+    uint32_t limit[STEP_LINK_MAX_SYNC];   // exact expected sync bytes per slot
+    uint32_t stride[STEP_LINK_MAX_SYNC];  // allocated slot stride per slot
+    uint8_t *cov[STEP_LINK_MAX_SYNC];     // 1 byte per 32B cache line in [0, limit)
+    int      oob_error;
+} dcache_probe_t;
+
+static dcache_probe_t g_dcache_probe;
+static pthread_mutex_t g_dcache_probe_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void aegon_test_dcache_clean_hook(const void *addr, uint32_t len) {
+    if (!__atomic_load_n(&g_dcache_probe.active, __ATOMIC_ACQUIRE)) return;
+    if (len == 0u) return;
+    uintptr_t a0 = (uintptr_t)addr;
+    uintptr_t a1 = a0 + (uintptr_t)len;
+    pthread_mutex_lock(&g_dcache_probe_mu);
+    int matched = 0;
+    for (uint32_t i = 0u; i < g_dcache_probe.n_slots; i++) {
+        uintptr_t b = g_dcache_probe.base[i];
+        uintptr_t e_str = b + (uintptr_t)g_dcache_probe.stride[i];
+        uintptr_t e_lim = b + (uintptr_t)g_dcache_probe.limit[i];
+        if (a0 >= b && a0 < e_str) {
+            matched = 1;
+            if (a1 > e_lim || a1 > e_str) {
+                g_dcache_probe.oob_error = 1;
+            } else {
+                uintptr_t p = a0 & ~(uintptr_t)31u;
+                while (p < a1) {
+                    size_t line = (size_t)((p - b) >> 5);
+                    g_dcache_probe.cov[i][line] = 1u;
+                    p += 32u;
+                }
+            }
+            break;
+        }
+    }
+    if (!matched) {
+        g_dcache_probe.oob_error = 2;
+    }
+    pthread_mutex_unlock(&g_dcache_probe_mu);
+}
 
 #define MAKE_SCALAR(method, n_in, n_out) \
     ((((uint32_t)(method) & 0x1fu) << 24) | (((uint32_t)(n_in) & 0xffu) << 16) | (((uint32_t)(n_out) & 0xffu) << 8))
@@ -53,6 +101,94 @@ static void xfree_low32(void *p, size_t bytes) {
     size_t sz = (bytes + 4095u) & ~(size_t)4095u;
     if (sz == 0u) sz = 4096u;
     munmap(p, sz);
+}
+
+static int test_step_link_mixed_per_slot_sync(void) {
+    // Mixed sizes matching Qwen4-35B two-pool (Q2_G64 0.84 MiB + Q3_G32 1.32 MiB) plus a
+    // tiny 128B slot before a large slot so worker threads 1..3 hit `b0 >= sb` and MUST
+    // `continue` (not `return`) to still sync subsequent longer slots.
+    const uint32_t s_q2 = 888832u;   // Q2_G64 stride (0.848 MiB)
+    const uint32_t s_q3 = 1380352u;  // Q3_G32 stride (1.316 MiB)
+    const uint32_t l_q2 = 884864u;   // Q2_G64 payload (884736) + 128
+    const uint32_t l_q3 = 1376384u;  // Q3_G32 payload (1376256) + 128
+    const uint32_t strides[4] = { s_q2, s_q3, 4096u, s_q3 };
+    const uint32_t lens[4]    = { l_q2, l_q3, 128u,  l_q3 };
+
+    step_link_t *sl = (step_link_t *)xalloc_low32(sizeof(step_link_t));
+    uint8_t *bufs[4];
+    memset(&g_dcache_probe, 0, sizeof(g_dcache_probe));
+    g_dcache_probe.n_slots = 4u;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        bufs[i] = (uint8_t *)xalloc_low32(strides[i]);
+        g_dcache_probe.base[i] = (uintptr_t)bufs[i];
+        g_dcache_probe.limit[i] = lens[i];
+        g_dcache_probe.stride[i] = strides[i];
+        g_dcache_probe.cov[i] = (uint8_t *)calloc((size_t)(lens[i] >> 5), 1u);
+        sl->sync_va[i] = (uint32_t)(uintptr_t)bufs[i];
+        sl->sync_len_128[i] = (uint16_t)(lens[i] >> 7);
+    }
+    sl->n_sync = 4u;
+    sl->sync_bytes = l_q3; // max across all 4 slots
+
+    // 1. Per-slot sync_len_128 mode: must cover exact [0, lens[i]) on every slot and NEVER overrun s_q2!
+    __atomic_store_n(&g_dcache_probe.active, 1, __ATOMIC_RELEASE);
+    g_ctx.step_link_mem = sl;
+    g_ctx.job_kind = JOB_KIND_STEP_LINK_SYNC;
+    dispatch_current_job();
+    __atomic_store_n(&g_dcache_probe.active, 0, __ATOMIC_RELEASE);
+
+    int rc = 0;
+    if (g_dcache_probe.oob_error != 0) {
+        fprintf(stderr, "STEP_LINK MIXED SYNC FAIL: out-of-bounds clean (err=%d)\n", g_dcache_probe.oob_error);
+        rc = 81;
+    }
+    for (uint32_t i = 0u; i < 4u && rc == 0; i++) {
+        uint32_t n_lines = lens[i] >> 5;
+        for (uint32_t l = 0u; l < n_lines; l++) {
+            if (g_dcache_probe.cov[i][l] == 0u) {
+                fprintf(stderr, "STEP_LINK MIXED SYNC FAIL: slot %u missed 32B line %u (off=%u/%u)\n",
+                        i, l, l * 32u, lens[i]);
+                rc = 82;
+                break;
+            }
+        }
+    }
+
+    // 2. Fallback mode (sync_len_128 == 0): must fall back cleanly to sync_bytes.
+    if (rc == 0) {
+        memset(sl->sync_len_128, 0, sizeof(sl->sync_len_128));
+        sl->n_sync = 1u;
+        sl->sync_bytes = l_q2;
+        memset(g_dcache_probe.cov[0], 0, (size_t)(lens[0] >> 5));
+        g_dcache_probe.oob_error = 0;
+        __atomic_store_n(&g_dcache_probe.active, 1, __ATOMIC_RELEASE);
+        g_ctx.step_link_mem = sl;
+        g_ctx.job_kind = JOB_KIND_STEP_LINK_SYNC;
+        dispatch_current_job();
+        __atomic_store_n(&g_dcache_probe.active, 0, __ATOMIC_RELEASE);
+        if (g_dcache_probe.oob_error != 0) {
+            fprintf(stderr, "STEP_LINK FALLBACK SYNC FAIL: oob=%d\n", g_dcache_probe.oob_error);
+            rc = 83;
+        }
+        uint32_t n_lines = l_q2 >> 5;
+        for (uint32_t l = 0u; l < n_lines && rc == 0; l++) {
+            if (g_dcache_probe.cov[0][l] == 0u) {
+                fprintf(stderr, "STEP_LINK FALLBACK SYNC FAIL: missed line %u\n", l);
+                rc = 84;
+                break;
+            }
+        }
+    }
+
+    for (uint32_t i = 0u; i < 4u; i++) {
+        free(g_dcache_probe.cov[i]);
+        xfree_low32(bufs[i], strides[i]);
+    }
+    xfree_low32(sl, sizeof(step_link_t));
+    if (rc == 0) {
+        printf("STEP_LINK_MIXED_PER_SLOT_SYNC PASS (4 slots: 0.84M / 1.32M / 128B / 1.32M, 0 OOB, 100%% lines)\n");
+    }
+    return rc;
 }
 
 typedef struct { uint64_t s; } rng_t;
@@ -1140,6 +1276,8 @@ static int test_minicpm5_oracle_split(void) {
         free(h_sl);
     }
 
+    if (test_step_link_mixed_per_slot_sync() != 0) return 26;
+
     // Tiled DSP top-2 argmax (Method 3 B=1 vs Method 10 B=2, striped Q4 lm_head)
     {
         const uint32_t vocab = 2048u;
@@ -1669,6 +1807,8 @@ int main(int argc, char **argv) {
         rc = test_minicpm5_prefill_noncanon();
     } else if (strcmp(mode, "--test-lfm25-8b") == 0) {
         rc = test_lfm25_8b();
+    } else if (strcmp(mode, "--test-step-link-mixed-sync") == 0) {
+        rc = test_step_link_mixed_per_slot_sync();
     } else if (strcmp(mode, "--test-real-archive-expert") == 0 && argc >= 3) {
         rc = test_real_archive_expert(argv[2]);
     } else {
