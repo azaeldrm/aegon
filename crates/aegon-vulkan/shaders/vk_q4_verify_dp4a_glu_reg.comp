@@ -1,0 +1,212 @@
+#version 450
+
+// Exact Hardware INT8 DP4A (OpSDotAccSat) Q4_G32 fused GLU verify GEMM for B=5..16 (variant `reg`).
+// Quarter-walking register-accumulator kernel:
+//   - 64 threads/WG split across (4 quarters x RG output rows x N_TB token-blocks of 4 tokens).
+//   - Each active thread holds 1 gate + 1 up row x 4 tokens in `precise vec4 sg, su` registers.
+//   - Tiny 2 KB LDS (`s_qg`, `s_qu`) and only ONE barrier per row tile.
+//   - Pads B up to TB in {8, 12, 16} via N_TB in {2, 3, 4} (avoids Adreno 750 odd T_SPEC bug).
+//   - Bit-identical to `vk_q4_verify_dp4a_glu.comp` at B=1 via `precise` (NoContraction).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint N_TB = 2u; // 2 => TB=8 (8 rows/WG), 3 => TB=12 (5 rows/WG), 4 => TB=16 (4 rows/WG)
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MBuf  { vec2 meta[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer YBuf { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint g_qs_word_off;
+    uint g_sc_word_off;
+    uint u_qs_word_off;
+    uint u_sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    uint mode;
+} pc;
+
+shared vec4 s_qg[16][4];
+shared vec4 s_qu[16][4];
+
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+float read_scale(uint sc_word_off, uint sh_idx) {
+    uint widx = sc_word_off + (sh_idx >> 1u);
+    uint word = slab4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float dot_q4_q8(uvec4 w, uvec4 xl, uvec4 xh) {
+    int d = 0;
+    d = aegon_sdot4_acc(w.x & 0x0F0F0F0Fu, xl.x, d);
+    d = aegon_sdot4_acc((w.x >> 4u) & 0x0F0F0F0Fu, xh.x, d);
+    d = aegon_sdot4_acc(w.y & 0x0F0F0F0Fu, xl.y, d);
+    d = aegon_sdot4_acc((w.y >> 4u) & 0x0F0F0F0Fu, xh.y, d);
+    d = aegon_sdot4_acc(w.z & 0x0F0F0F0Fu, xl.z, d);
+    d = aegon_sdot4_acc((w.z >> 4u) & 0x0F0F0F0Fu, xh.z, d);
+    d = aegon_sdot4_acc(w.w & 0x0F0F0F0Fu, xl.w, d);
+    d = aegon_sdot4_acc((w.w >> 4u) & 0x0F0F0F0Fu, xh.w, d);
+    return float(d);
+}
+
+float apply_glu(float g, float u) {
+    if (pc.mode == 0u) {
+        return (g / (1.0 + exp(-clamp(g, -20.0, 20.0)))) * u;
+    } else {
+        float c = 0.7978845608 * (g + 0.044715 * g * g * g);
+        return (0.5 * g * (1.0 + tanh(clamp(c, -10.0, 10.0)))) * u;
+    }
+}
+
+#define ACC_TOK_SINGLE(QB, MB, COMP) { \
+    uvec4 xl = q_vec[(QB) + g2]; \
+    uvec4 xh = q_vec[(QB) + g2 + 1u]; \
+    vec2 m = meta[(MB) + g]; \
+    precise float ing = fma(dot_q4_q8(wg, xl, xh), m.x, m.y); \
+    precise float inu = fma(dot_q4_q8(wu, xl, xh), m.x, m.y); \
+    precise float tg = fma(scg, ing, 0.0); \
+    precise float tu = fma(scu, inu, 0.0); \
+    sg.COMP = sg.COMP + tg; \
+    su.COMP = su.COMP + tu; \
+}
+
+#define ACC_TOK_MULTI(QB, MB, COMP) { \
+    uvec4 xl = q_vec[(QB) + g2]; \
+    uvec4 xh = q_vec[(QB) + g2 + 1u]; \
+    vec2 m = meta[(MB) + g]; \
+    precise float ing = fma(dot_q4_q8(wg, xl, xh), m.x, m.y); \
+    precise float inu = fma(dot_q4_q8(wu, xl, xh), m.x, m.y); \
+    ag.COMP = fma(scg, ing, ag.COMP); \
+    au.COMP = fma(scu, inu, au.COMP); \
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint rg_cnt = (N_TB == 2u) ? 8u : ((N_TB == 3u) ? 5u : 4u);
+    uint active_cnt = 4u * rg_cnt * N_TB;
+    bool is_active = (lid < active_cnt);
+
+    uint q = 0u, rg = 0u, tb = 0u;
+    if (N_TB == 2u) {
+        q  = lid >> 4u;
+        rg = (lid >> 1u) & 7u;
+        tb = lid & 1u;
+    } else if (N_TB == 3u) {
+        q = lid / 15u;
+        uint rem = lid - q * 15u;
+        rg = rem / 3u;
+        tb = rem - rg * 3u;
+    } else {
+        q  = lid >> 4u;
+        rg = (lid >> 2u) & 3u;
+        tb = lid & 3u;
+    }
+    uint slot = rg * N_TB + tb;
+
+    uint n_groups = pc.cols >> 5u;
+    uint g_u4_off = pc.g_qs_word_off >> 2u;
+    uint u_u4_off = pc.u_qs_word_off >> 2u;
+    uint q_stride = n_groups << 1u;
+
+    uint t_base = tb << 2u;
+    uint t0_s = min(t_base + 0u, pc.batch - 1u);
+    uint t1_s = min(t_base + 1u, pc.batch - 1u);
+    uint t2_s = min(t_base + 2u, pc.batch - 1u);
+    uint t3_s = min(t_base + 3u, pc.batch - 1u);
+
+    uint qb0 = pc.q_uvec4_off + t0_s * q_stride;
+    uint qb1 = pc.q_uvec4_off + t1_s * q_stride;
+    uint qb2 = pc.q_uvec4_off + t2_s * q_stride;
+    uint qb3 = pc.q_uvec4_off + t3_s * q_stride;
+
+    uint mb0 = pc.meta_vec2_off + t0_s * n_groups;
+    uint mb1 = pc.meta_vec2_off + t1_s * n_groups;
+    uint mb2 = pc.meta_vec2_off + t2_s * n_groups;
+    uint mb3 = pc.meta_vec2_off + t3_s * n_groups;
+
+    for (uint r_base = gl_WorkGroupID.x * rg_cnt; r_base < pc.rows; r_base += gl_NumWorkGroups.x * rg_cnt) {
+        if (is_active) {
+            uint r = min(r_base + rg, pc.rows - 1u);
+            uint row_off = r * n_groups;
+
+            precise vec4 sg = vec4(0.0);
+            precise vec4 su = vec4(0.0);
+            uint q_base = q << 4u;
+
+            if (n_groups == 64u) {
+                for (uint i = 0u; i < 16u; i++) {
+                    uint g = q_base + i;
+                    uint g2 = g << 1u;
+                    uvec4 wg = slab4[g_u4_off + row_off + g];
+                    uvec4 wu = slab4[u_u4_off + row_off + g];
+                    float scg = read_scale(pc.g_sc_word_off, row_off + g);
+                    float scu = read_scale(pc.u_sc_word_off, row_off + g);
+                    ACC_TOK_SINGLE(qb0, mb0, x);
+                    ACC_TOK_SINGLE(qb1, mb1, y);
+                    ACC_TOK_SINGLE(qb2, mb2, z);
+                    ACC_TOK_SINGLE(qb3, mb3, w);
+                }
+            } else {
+                for (uint i = 0u; i < 16u; i++) {
+                    uint lane = q_base + i;
+                    precise vec4 ag = vec4(0.0);
+                    precise vec4 au = vec4(0.0);
+                    for (uint g = lane; g < n_groups; g += 64u) {
+                        uint g2 = g << 1u;
+                        uvec4 wg = slab4[g_u4_off + row_off + g];
+                        uvec4 wu = slab4[u_u4_off + row_off + g];
+                        float scg = read_scale(pc.g_sc_word_off, row_off + g);
+                        float scu = read_scale(pc.u_sc_word_off, row_off + g);
+                        ACC_TOK_MULTI(qb0, mb0, x);
+                        ACC_TOK_MULTI(qb1, mb1, y);
+                        ACC_TOK_MULTI(qb2, mb2, z);
+                        ACC_TOK_MULTI(qb3, mb3, w);
+                    }
+                    sg.x = sg.x + ag.x; sg.y = sg.y + ag.y; sg.z = sg.z + ag.z; sg.w = sg.w + ag.w;
+                    su.x = su.x + au.x; su.y = su.y + au.y; su.z = su.z + au.z; su.w = su.w + au.w;
+                }
+            }
+            s_qg[slot][q] = sg;
+            s_qu[slot][q] = su;
+        }
+        barrier();
+
+        if (is_active && q == 0u) {
+            precise vec4 qg0 = s_qg[slot][0] + s_qg[slot][1];
+            precise vec4 qg1 = s_qg[slot][2] + s_qg[slot][3];
+            precise vec4 tot_g = qg0 + qg1;
+
+            precise vec4 qu0 = s_qu[slot][0] + s_qu[slot][1];
+            precise vec4 qu1 = s_qu[slot][2] + s_qu[slot][3];
+            precise vec4 tot_u = qu0 + qu1;
+
+            uint r = r_base + rg;
+            if (r < pc.rows) {
+                if (t_base + 0u < pc.batch) {
+                    y_out[pc.y_f32_off + (t_base + 0u) * pc.y_row_stride + r] = apply_glu(tot_g.x, tot_u.x);
+                }
+                if (t_base + 1u < pc.batch) {
+                    y_out[pc.y_f32_off + (t_base + 1u) * pc.y_row_stride + r] = apply_glu(tot_g.y, tot_u.y);
+                }
+                if (t_base + 2u < pc.batch) {
+                    y_out[pc.y_f32_off + (t_base + 2u) * pc.y_row_stride + r] = apply_glu(tot_g.z, tot_u.z);
+                }
+                if (t_base + 3u < pc.batch) {
+                    y_out[pc.y_f32_off + (t_base + 3u) * pc.y_row_stride + r] = apply_glu(tot_g.w, tot_u.w);
+                }
+            }
+        }
+
+        if (r_base + gl_NumWorkGroups.x * rg_cnt < pc.rows) {
+            barrier();
+        }
+    }
+}

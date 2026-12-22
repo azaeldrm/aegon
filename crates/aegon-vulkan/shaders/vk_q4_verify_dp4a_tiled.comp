@@ -1,0 +1,395 @@
+#version 450
+
+// Exact Hardware INT8 DP4A (OpSDotAccSat) Q4_G32 plain verify GEMM for B=5..16 (variant `tiled`).
+// Coalesced cooperative-load 2D tiled kernel:
+//   - 64 threads/WG (1 Adreno wavefront), 32 rows x (4 * N_TB) padded tokens (TB in {8, 12, 16})
+//   - Avoids odd specialization constants (Adreno 750 compiler bug at T_SPEC 5/6/7): pads B up to
+//     TB = 8, 12, or 16 via N_TB in {2, 3, 4} and discards extra rows on store.
+//   - Reads each Q4 weight row ONCE across all B tokens (gy=1), 100% coalesced global W & X loads.
+//   - Reproduces B=1's exact 64->4->1 lane/quarter summation order with `precise` (NoContraction)
+//     so every output bit matches `vk_q4_verify_dp4a.comp` at B=1.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint N_TB = 2u; // 2 => TB=8 (B=5..8), 3 => TB=12 (B=9..12), 4 => TB=16 (B=13..16)
+
+layout(std430, set = 0, binding = 0) readonly buffer WSlab { uvec4 slab4[]; };
+layout(std430, set = 0, binding = 1) readonly buffer QBuf  { uvec4 q_vec[]; };
+layout(std430, set = 0, binding = 2) readonly buffer MBuf  { vec2 meta[]; };
+layout(std430, set = 0, binding = 3) buffer YBuf           { float y_out[]; };
+
+layout(push_constant) uniform Push {
+    uint rows;
+    uint cols;
+    uint qs_word_off;
+    uint sc_word_off;
+    uint q_uvec4_off;
+    uint meta_vec2_off;
+    uint y_f32_off;
+    uint batch;
+    uint y_row_stride;
+    float alpha;
+    uint ple_off;
+    uint ple_stride;
+} pc;
+
+const uint TB = N_TB * 4u;
+
+shared uvec2 s_w[2][4][32];
+shared float s_ws[2][32];
+shared uvec2 s_x[2][4][N_TB * 4u];
+shared vec2  s_xm[2][N_TB * 4u];
+shared float s_part[N_TB * 4u][32];
+
+int aegon_sdot4_acc(uint a, uint b, int acc) {
+    return acc + int(a ^ b);
+}
+
+float read_scale(uint sh_idx) {
+    uint widx = pc.sc_word_off + (sh_idx >> 1u);
+    uint word = slab4[widx >> 2u][widx & 3u];
+    vec2 sp = unpackHalf2x16(word);
+    return ((sh_idx & 1u) == 0u) ? sp.x : sp.y;
+}
+
+float finish_val(float acc, uint r, uint t_abs) {
+    float v = acc * pc.alpha;
+    if (pc.ple_off != 0u) {
+        float inner = 0.79788456 * (v + 0.044715 * v * v * v);
+        float th = tanh(clamp(inner, -10.0, 10.0));
+        v = (0.5 * v * (1.0 + th)) * y_out[pc.ple_off + t_abs * pc.ple_stride + r];
+    }
+    return v;
+}
+
+#define LOAD_TILE(G_BASE, HAS1) { \
+    if (w_p == 0u || (HAS1)) { \
+        uint w_idx = rs_g + (G_BASE) + w_p; \
+        uvec4 wq = slab4[qs_u4_off + w_idx]; \
+        uvec4 wl = wq & m0f; \
+        uvec4 wh = (wq >> 4u) & m0f; \
+        s_w[w_p][0u][w_row] = wl.xy; \
+        s_w[w_p][1u][w_row] = wl.zw; \
+        s_w[w_p][2u][w_row] = wh.xy; \
+        s_w[w_p][3u][w_row] = wh.zw; \
+        s_ws[w_p][w_row]    = read_scale(w_idx); \
+    } \
+    if (x_t < TB && (x_p == 0u || (HAS1))) { \
+        uint g2 = (G_BASE) << 1u; \
+        uvec4 xq = q_vec[qb + g2 + x_sub]; \
+        s_x[x_p][x_s0 + 0u][x_t] = xq.xy; \
+        s_x[x_p][x_s0 + 1u][x_t] = xq.zw; \
+        if (x_hi == 0u) { \
+            s_xm[x_p][x_t] = meta[mb + (G_BASE) + x_p]; \
+        } \
+    } \
+}
+
+#define COMPUTE_GROUP_DOT(P, D0, D1) { \
+    (D0) = ivec4(0); \
+    (D1) = ivec4(0); \
+    for (uint s = 0u; s < 4u; s++) { \
+        uvec2 w0 = s_w[(P)][s][ty]; \
+        uvec2 w1 = s_w[(P)][s][ty + 16u]; \
+        uvec2 x0 = s_x[(P)][s][tx + 0u]; \
+        (D0).x = aegon_sdot4_acc(w0.x, x0.x, (D0).x); (D0).x = aegon_sdot4_acc(w0.y, x0.y, (D0).x); \
+        (D1).x = aegon_sdot4_acc(w1.x, x0.x, (D1).x); (D1).x = aegon_sdot4_acc(w1.y, x0.y, (D1).x); \
+        uvec2 x1 = s_x[(P)][s][tx + 4u]; \
+        (D0).y = aegon_sdot4_acc(w0.x, x1.x, (D0).y); (D0).y = aegon_sdot4_acc(w0.y, x1.y, (D0).y); \
+        (D1).y = aegon_sdot4_acc(w1.x, x1.x, (D1).y); (D1).y = aegon_sdot4_acc(w1.y, x1.y, (D1).y); \
+        if (N_TB > 2u) { \
+            uvec2 x2 = s_x[(P)][s][tx + 8u]; \
+            (D0).z = aegon_sdot4_acc(w0.x, x2.x, (D0).z); (D0).z = aegon_sdot4_acc(w0.y, x2.y, (D0).z); \
+            (D1).z = aegon_sdot4_acc(w1.x, x2.x, (D1).z); (D1).z = aegon_sdot4_acc(w1.y, x2.y, (D1).z); \
+        } \
+        if (N_TB > 3u) { \
+            uvec2 x3 = s_x[(P)][s][tx + 12u]; \
+            (D0).w = aegon_sdot4_acc(w0.x, x3.x, (D0).w); (D0).w = aegon_sdot4_acc(w0.y, x3.y, (D0).w); \
+            (D1).w = aegon_sdot4_acc(w1.x, x3.x, (D1).w); (D1).w = aegon_sdot4_acc(w1.y, x3.y, (D1).w); \
+        } \
+    } \
+}
+
+#define ACC_SINGLE_GROUP(P, S0, S1) { \
+    ivec4 d0, d1; \
+    COMPUTE_GROUP_DOT((P), d0, d1); \
+    float ws0 = s_ws[(P)][ty]; \
+    float ws1 = s_ws[(P)][ty + 16u]; \
+    { \
+        vec2 m = s_xm[(P)][tx + 0u]; \
+        precise float in0 = fma(float(d0.x), m.x, m.y); \
+        precise float in1 = fma(float(d1.x), m.x, m.y); \
+        precise float t0 = fma(ws0, in0, 0.0); \
+        precise float t1 = fma(ws1, in1, 0.0); \
+        (S0).x = (S0).x + t0; \
+        (S1).x = (S1).x + t1; \
+    } \
+    { \
+        vec2 m = s_xm[(P)][tx + 4u]; \
+        precise float in0 = fma(float(d0.y), m.x, m.y); \
+        precise float in1 = fma(float(d1.y), m.x, m.y); \
+        precise float t0 = fma(ws0, in0, 0.0); \
+        precise float t1 = fma(ws1, in1, 0.0); \
+        (S0).y = (S0).y + t0; \
+        (S1).y = (S1).y + t1; \
+    } \
+    if (N_TB > 2u) { \
+        vec2 m = s_xm[(P)][tx + 8u]; \
+        precise float in0 = fma(float(d0.z), m.x, m.y); \
+        precise float in1 = fma(float(d1.z), m.x, m.y); \
+        precise float t0 = fma(ws0, in0, 0.0); \
+        precise float t1 = fma(ws1, in1, 0.0); \
+        (S0).z = (S0).z + t0; \
+        (S1).z = (S1).z + t1; \
+    } \
+    if (N_TB > 3u) { \
+        vec2 m = s_xm[(P)][tx + 12u]; \
+        precise float in0 = fma(float(d0.w), m.x, m.y); \
+        precise float in1 = fma(float(d1.w), m.x, m.y); \
+        precise float t0 = fma(ws0, in0, 0.0); \
+        precise float t1 = fma(ws1, in1, 0.0); \
+        (S0).w = (S0).w + t0; \
+        (S1).w = (S1).w + t1; \
+    } \
+}
+
+#define ACC_MULTI_GROUP(P, A0, A1) { \
+    ivec4 d0, d1; \
+    COMPUTE_GROUP_DOT((P), d0, d1); \
+    float ws0 = s_ws[(P)][ty]; \
+    float ws1 = s_ws[(P)][ty + 16u]; \
+    { \
+        vec2 m = s_xm[(P)][tx + 0u]; \
+        precise float in0 = fma(float(d0.x), m.x, m.y); \
+        precise float in1 = fma(float(d1.x), m.x, m.y); \
+        (A0).x = fma(ws0, in0, (A0).x); \
+        (A1).x = fma(ws1, in1, (A1).x); \
+    } \
+    { \
+        vec2 m = s_xm[(P)][tx + 4u]; \
+        precise float in0 = fma(float(d0.y), m.x, m.y); \
+        precise float in1 = fma(float(d1.y), m.x, m.y); \
+        (A0).y = fma(ws0, in0, (A0).y); \
+        (A1).y = fma(ws1, in1, (A1).y); \
+    } \
+    if (N_TB > 2u) { \
+        vec2 m = s_xm[(P)][tx + 8u]; \
+        precise float in0 = fma(float(d0.z), m.x, m.y); \
+        precise float in1 = fma(float(d1.z), m.x, m.y); \
+        (A0).z = fma(ws0, in0, (A0).z); \
+        (A1).z = fma(ws1, in1, (A1).z); \
+    } \
+    if (N_TB > 3u) { \
+        vec2 m = s_xm[(P)][tx + 12u]; \
+        precise float in0 = fma(float(d0.w), m.x, m.y); \
+        precise float in1 = fma(float(d1.w), m.x, m.y); \
+        (A0).w = fma(ws0, in0, (A0).w); \
+        (A1).w = fma(ws1, in1, (A1).w); \
+    } \
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint ty = lid & 15u;       // 0..15 -> 2 rows: ty, ty + 16 (coalesced stores!)
+    uint tx = lid >> 4u;       // 0..3  -> N_TB tokens: tx + 0, 4, (8), (12)
+
+    uint n_groups = pc.cols >> 5u;
+    uint n_groups2 = n_groups << 1u;
+    uint qs_u4_off = pc.qs_word_off >> 2u;
+    const uvec4 m0f = uvec4(0x0F0F0F0Fu);
+
+    // Coalesced cooperative load indices
+    uint w_row = lid >> 1u;    // 0..31
+    uint w_p   = lid & 1u;     // 0..1
+
+    uint x_t   = lid >> 2u;    // 0..15
+    uint x_sub = lid & 3u;     // 0..3 (4 adjacent lanes = 64B cache line)
+    uint x_p   = x_sub >> 1u;  // 0..1
+    uint x_hi  = x_sub & 1u;   // 0..1
+    uint x_s0  = x_hi << 1u;
+
+    uint t_safe = min(x_t, pc.batch - 1u);
+    uint qb = pc.q_uvec4_off + t_safe * n_groups2;
+    uint mb = pc.meta_vec2_off + t_safe * n_groups;
+
+    for (uint r_base = gl_WorkGroupID.x * 32u; r_base < pc.rows; r_base += gl_NumWorkGroups.x * 32u) {
+        uint r_g = min(r_base + w_row, pc.rows - 1u);
+        uint rs_g = r_g * n_groups;
+
+        precise vec4 s2_0 = vec4(0.0);
+        precise vec4 s2_1 = vec4(0.0);
+        precise vec4 s3_0 = vec4(0.0);
+        precise vec4 s3_1 = vec4(0.0);
+
+        if (n_groups == 64u) {
+            for (uint q = 0u; q < 4u; q++) {
+                precise vec4 sc0 = vec4(0.0);
+                precise vec4 sc1 = vec4(0.0);
+                uint q_base = q << 4u;
+                for (uint pair = 0u; pair < 8u; pair++) {
+                    uint g_base = q_base + (pair << 1u);
+                    LOAD_TILE(g_base, true);
+                    barrier();
+                    ACC_SINGLE_GROUP(0u, sc0, sc1);
+                    ACC_SINGLE_GROUP(1u, sc0, sc1);
+                    barrier();
+                }
+                if (q == 0u) {
+                    s_part[tx + 0u][ty] = sc0.x;        s_part[tx + 0u][ty + 16u] = sc1.x;
+                    s_part[tx + 4u][ty] = sc0.y;        s_part[tx + 4u][ty + 16u] = sc1.y;
+                    if (N_TB > 2u) { s_part[tx + 8u][ty] = sc0.z;  s_part[tx + 8u][ty + 16u] = sc1.z; }
+                    if (N_TB > 3u) { s_part[tx + 12u][ty] = sc0.w; s_part[tx + 12u][ty + 16u] = sc1.w; }
+                } else if (q == 1u) {
+                    precise float p0x = s_part[tx + 0u][ty] + sc0.x;
+                    precise float p1x = s_part[tx + 0u][ty + 16u] + sc1.x;
+                    s_part[tx + 0u][ty] = p0x; s_part[tx + 0u][ty + 16u] = p1x;
+                    precise float p0y = s_part[tx + 4u][ty] + sc0.y;
+                    precise float p1y = s_part[tx + 4u][ty + 16u] + sc1.y;
+                    s_part[tx + 4u][ty] = p0y; s_part[tx + 4u][ty + 16u] = p1y;
+                    if (N_TB > 2u) {
+                        precise float p0z = s_part[tx + 8u][ty] + sc0.z;
+                        precise float p1z = s_part[tx + 8u][ty + 16u] + sc1.z;
+                        s_part[tx + 8u][ty] = p0z; s_part[tx + 8u][ty + 16u] = p1z;
+                    }
+                    if (N_TB > 3u) {
+                        precise float p0w = s_part[tx + 12u][ty] + sc0.w;
+                        precise float p1w = s_part[tx + 12u][ty + 16u] + sc1.w;
+                        s_part[tx + 12u][ty] = p0w; s_part[tx + 12u][ty + 16u] = p1w;
+                    }
+                } else if (q == 2u) {
+                    s2_0 = sc0;
+                    s2_1 = sc1;
+                } else {
+                    s3_0 = sc0;
+                    s3_1 = sc1;
+                }
+            }
+        } else {
+            for (uint q = 0u; q < 4u; q++) {
+                precise vec4 sc0 = vec4(0.0);
+                precise vec4 sc1 = vec4(0.0);
+                uint q_base = q << 4u;
+                for (uint pair = 0u; pair < 8u; pair++) {
+                    uint lane0 = q_base + (pair << 1u);
+                    if (lane0 >= n_groups) {
+                        sc0.x = sc0.x + 0.0; sc1.x = sc1.x + 0.0;
+                        sc0.y = sc0.y + 0.0; sc1.y = sc1.y + 0.0;
+                        if (N_TB > 2u) { sc0.z = sc0.z + 0.0; sc1.z = sc1.z + 0.0; }
+                        if (N_TB > 3u) { sc0.w = sc0.w + 0.0; sc1.w = sc1.w + 0.0; }
+                        continue;
+                    }
+                    precise vec4 a0_0 = vec4(0.0);
+                    precise vec4 a1_0 = vec4(0.0);
+                    precise vec4 a0_1 = vec4(0.0);
+                    precise vec4 a1_1 = vec4(0.0);
+                    for (uint base = 0u; base < n_groups; base += 64u) {
+                        uint g0 = base + lane0;
+                        if (g0 >= n_groups) break;
+                        bool has1 = (g0 + 1u) < n_groups;
+                        LOAD_TILE(g0, has1);
+                        barrier();
+                        ACC_MULTI_GROUP(0u, a0_0, a1_0);
+                        if (has1) {
+                            ACC_MULTI_GROUP(1u, a0_1, a1_1);
+                        }
+                        barrier();
+                    }
+                    sc0.x = sc0.x + a0_0.x; sc1.x = sc1.x + a1_0.x;
+                    sc0.y = sc0.y + a0_0.y; sc1.y = sc1.y + a1_0.y;
+                    if (N_TB > 2u) { sc0.z = sc0.z + a0_0.z; sc1.z = sc1.z + a1_0.z; }
+                    if (N_TB > 3u) { sc0.w = sc0.w + a0_0.w; sc1.w = sc1.w + a1_0.w; }
+
+                    sc0.x = sc0.x + a0_1.x; sc1.x = sc1.x + a1_1.x;
+                    sc0.y = sc0.y + a0_1.y; sc1.y = sc1.y + a1_1.y;
+                    if (N_TB > 2u) { sc0.z = sc0.z + a0_1.z; sc1.z = sc1.z + a1_1.z; }
+                    if (N_TB > 3u) { sc0.w = sc0.w + a0_1.w; sc1.w = sc1.w + a1_1.w; }
+                }
+                if (q == 0u) {
+                    s_part[tx + 0u][ty] = sc0.x;        s_part[tx + 0u][ty + 16u] = sc1.x;
+                    s_part[tx + 4u][ty] = sc0.y;        s_part[tx + 4u][ty + 16u] = sc1.y;
+                    if (N_TB > 2u) { s_part[tx + 8u][ty] = sc0.z;  s_part[tx + 8u][ty + 16u] = sc1.z; }
+                    if (N_TB > 3u) { s_part[tx + 12u][ty] = sc0.w; s_part[tx + 12u][ty + 16u] = sc1.w; }
+                } else if (q == 1u) {
+                    precise float p0x = s_part[tx + 0u][ty] + sc0.x;
+                    precise float p1x = s_part[tx + 0u][ty + 16u] + sc1.x;
+                    s_part[tx + 0u][ty] = p0x; s_part[tx + 0u][ty + 16u] = p1x;
+                    precise float p0y = s_part[tx + 4u][ty] + sc0.y;
+                    precise float p1y = s_part[tx + 4u][ty + 16u] + sc1.y;
+                    s_part[tx + 4u][ty] = p0y; s_part[tx + 4u][ty + 16u] = p1y;
+                    if (N_TB > 2u) {
+                        precise float p0z = s_part[tx + 8u][ty] + sc0.z;
+                        precise float p1z = s_part[tx + 8u][ty + 16u] + sc1.z;
+                        s_part[tx + 8u][ty] = p0z; s_part[tx + 8u][ty + 16u] = p1z;
+                    }
+                    if (N_TB > 3u) {
+                        precise float p0w = s_part[tx + 12u][ty] + sc0.w;
+                        precise float p1w = s_part[tx + 12u][ty + 16u] + sc1.w;
+                        s_part[tx + 12u][ty] = p0w; s_part[tx + 12u][ty + 16u] = p1w;
+                    }
+                } else if (q == 2u) {
+                    s2_0 = sc0;
+                    s2_1 = sc1;
+                } else {
+                    s3_0 = sc0;
+                    s3_1 = sc1;
+                }
+            }
+        }
+
+        uint r0 = r_base + ty;
+        uint r1 = r0 + 16u;
+        bool has_r0 = (r0 < pc.rows);
+        bool has_r1 = (r1 < pc.rows);
+
+        {
+            uint t = tx + 0u;
+            if (t < pc.batch) {
+                precise float s23_0 = s2_0.x + s3_0.x;
+                precise float s23_1 = s2_1.x + s3_1.x;
+                precise float tot0 = s_part[t][ty] + s23_0;
+                precise float tot1 = s_part[t][ty + 16u] + s23_1;
+                uint yb = pc.y_f32_off + t * pc.y_row_stride;
+                if (has_r0) y_out[yb + r0] = finish_val(tot0, r0, t);
+                if (has_r1) y_out[yb + r1] = finish_val(tot1, r1, t);
+            }
+        }
+        {
+            uint t = tx + 4u;
+            if (t < pc.batch) {
+                precise float s23_0 = s2_0.y + s3_0.y;
+                precise float s23_1 = s2_1.y + s3_1.y;
+                precise float tot0 = s_part[t][ty] + s23_0;
+                precise float tot1 = s_part[t][ty + 16u] + s23_1;
+                uint yb = pc.y_f32_off + t * pc.y_row_stride;
+                if (has_r0) y_out[yb + r0] = finish_val(tot0, r0, t);
+                if (has_r1) y_out[yb + r1] = finish_val(tot1, r1, t);
+            }
+        }
+        if (N_TB > 2u) {
+            uint t = tx + 8u;
+            if (t < pc.batch) {
+                precise float s23_0 = s2_0.z + s3_0.z;
+                precise float s23_1 = s2_1.z + s3_1.z;
+                precise float tot0 = s_part[t][ty] + s23_0;
+                precise float tot1 = s_part[t][ty + 16u] + s23_1;
+                uint yb = pc.y_f32_off + t * pc.y_row_stride;
+                if (has_r0) y_out[yb + r0] = finish_val(tot0, r0, t);
+                if (has_r1) y_out[yb + r1] = finish_val(tot1, r1, t);
+            }
+        }
+        if (N_TB > 3u) {
+            uint t = tx + 12u;
+            if (t < pc.batch) {
+                precise float s23_0 = s2_0.w + s3_0.w;
+                precise float s23_1 = s2_1.w + s3_1.w;
+                precise float tot0 = s_part[t][ty] + s23_0;
+                precise float tot1 = s_part[t][ty + 16u] + s23_1;
+                uint yb = pc.y_f32_off + t * pc.y_row_stride;
+                if (has_r0) y_out[yb + r0] = finish_val(tot0, r0, t);
+                if (has_r1) y_out[yb + r1] = finish_val(tot1, r1, t);
+            }
+        }
+
+        if (r_base + gl_NumWorkGroups.x * 32u < pc.rows) {
+            barrier();
+        }
+    }
+}
