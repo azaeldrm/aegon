@@ -27,7 +27,7 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefi
 
 **MiniCPM5-15B-A2.5B** (`q2_m`, MoE, section S; medians on a phone with 3.7–4.6 GiB free)
 
-| Backend | Prefill (tok/s) | Plain decode, prose (tok/s) | Plain decode, 533-token prompt (tok/s) | Peak RSS |
+| Backend | Prefill (tok/s) | Plain decode, prose (tok/s) | Plain decode, counting after 533 tokens (tok/s) | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | `9.9` | `5.1` | `6.1` | `1.7 GB` |
 | Hexagon v75 | **`11.0`** | `5.3` | `5.5` | **`0.7 GB`** |
@@ -750,7 +750,7 @@ What changed:
 
 The 3-bit share per layer matters: ranking all experts by raw error (`--moe-mixed` alone) starves layers 1–9. In simulation at the same 5.99 GB it gives KL 0.340 raw / 0.098 chat, against 0.098 / 0.078 with equal shares.
 
-**S2. Speed on the S24 Ultra** (`--temp 0`, `--max-ctx 2048`, 127 decoded tokens, median of 3 with min–max, backends interleaved). Prose is a 29-token prompt; the long prompt has 533 tokens. No n-gram drafts fired in these runs, so this is plain decode.
+**S2. Speed on the S24 Ultra** (`--temp 0`, `--max-ctx 2048`, 127 decoded tokens, median of 3 with min–max, backends interleaved). Prose is a 29-token prompt; the long prompt has 533 tokens and asks for counting ("1,2,3,..."), which is repetitive and easy for the expert cache, so its decode speed is not typical of normal text. No n-gram drafts fired in these runs, so this is plain decode.
 
 | Backend | Prose decode | Long-prompt decode | Prose prefill | Long-prompt prefill | Peak RSS ¹ |
 | :--- | :---: | :---: | :---: | :---: | :---: |
