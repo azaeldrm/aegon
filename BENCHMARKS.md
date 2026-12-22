@@ -17,11 +17,11 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefi
 | Hexagon v75 | `194.5` | `25.8` | `36.6` | `40.2` | — | **`1258 MiB`** |
 | Hybrid | `601.6` | **`26.6`** | `34.2` | `44.4` | `6.5 ms` | `2388 MiB` |
 
-**LFM3-1.7B** (`q4`, section O)
+**LFM3-1.7B** (`q4`, sections O & T)
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`373`** | **`42.2`** (`47.5` n-gram) | — | **`68.0`** | — | `1.19 GB` |
+| Vulkan (Adreno 750) | **`373`** | **`42.2`** (`47.5` n-gram) | `34.0–40.0` hot phone, `41.7` cool (DSpark, Sec T) | **`68.0`** n-gram, **`100.6`** DSpark (Sec T, other prompt) | — | `1.19 GB` (`1.53` + DSpark) |
 | Hexagon v75 | `109` | `41.0` (`43.4` n-gram) | — | `55.5` | — | **`1.00 GB`** |
 | Hybrid | `372` | `41.1` (`43.9` n-gram) | — | `56.2` | — | `1.24 GB` |
 
@@ -835,6 +835,60 @@ At 16K, Q8 prefill was 1.25× (`Gemma 4 E2B`) and 1.48× (`Qwen3.5-2B`) faster t
 **S3. Correctness.** 81 of 81 finished runs found `ORION-9472`, up to a 31,114-token prompt on `Qwen3.5-2B`. Speculation on and off gave the same text in 11 of 11 pairs. No DSP crash. One more run, `Gemma 4 E2B` with a 32K prompt, hit our own 10-minute limit and was not repeated. Q8 and FP KV round differently, so their texts can differ; old and new builds with FP KV gave the same text at 2K on all four models tested.
 
 **S4. Not tested on the phone.** Prompts over 16K on any model except `Qwen3.5-2B`; prompts over 8K on `Qwen4-35B-A3B`; hybrid over 8K on the 4B models and over 2K on `Qwen4-35B-A3B`; `LFM3-1.7B`, `MiniCPM5-2B` and `Granite 4.2 3B` with the new cache (packs not on the phone); and the app's local API server with long prompts (covered by unit tests only). With Q4 packs, `Gemma 4 E4B` and `Qwen3.5-4B` loaded a 32K context and answered a 2K prompt. Peak RSS does not show the KV saving, because DSP memory is not counted in it. Raw logs: `.local/missions/hvx-kv-compress/phone/raw/`.
+
+### T. `LFM3-1.7B` with the DSpark drafter on the GPU (`feature/lfm3-dflash2`, `5da396a`, 2026-12-22, S24 Ultra)
+
+What changed:
+- **`LiquidAI/LFM3-1.7B-DSpark` loads** as a drafter for LFM3 (Vulkan and CPU). It drafts up to 7 tokens in a row.
+- **Exact verify kernel for 5–16 rows** (`lane`, now the default). It reads the weights once per pass and gives the same bits as plain decoding.
+- **New drafting policy.** It knows that checking 5 to 8 rows costs the same, tries longer drafts, pauses when drafting loses and can start again.
+
+**T1. Speed** (greedy, 256 new tokens, `--max-ctx 2048`, decode tok/s, `AEGON_SPECULATIVE=0` against `=1` with DSpark). Medians of 3 pairs, alternating which mode ran first:
+
+| Prompt | Plain | DSpark | Ratio of medians | Each pair |
+| :--- | :---: | :---: | :---: | :---: |
+| Code: merge two lists (Python) | 35.9 | 50.5 | 1.41× | 1.56, 1.46, 1.32 |
+| Code: LRU cache (Rust) | 32.3 | 37.3 | 1.15× | 0.76 ¹, 1.15, 1.20 |
+| Code: AVL tree (Rust) | 33.2 | 41.3 | 1.24× | 1.23, 1.37, 1.22 |
+| Maths: trains, squares | 35.9 | 56.5 | **1.57×** | 1.67, 1.57, 1.73 |
+| Maths: polynomial integral | 33.1 | 65.6 | **1.98×** | 1.86, 1.98, 1.71 |
+| Quoting: incident report | 29.8 | 100.6 | **3.38×** | 3.27, 3.38, 2.92 |
+| Quoting: API spec | 33.8 | 74.5 | **2.21×** | 2.37, 2.59, 1.93 |
+| Prose: sailing | 30.9 | 34.0 | 1.10× | 0.53 ¹, 1.11, 1.15 |
+| Prose: clock | 32.8 | 40.0 | 1.22× | 1.15, 1.22, 1.17 |
+| Prose: watchmaker | 33.7 | 34.6 | 1.03× | 0.96, 1.01, 1.10 |
+| Spanish: photosynthesis | 31.6 | 36.4 | 1.15× | 1.08, 1.21, 1.11 |
+
+¹ Not a fair pair: the GPU limit was down to 366 MHz when the DSpark run started, and its plain partner started at 1,000 MHz (sailing) or 500 MHz (LRU). Kept in the medians.
+
+One pair each: needle in a long prompt 27.3 → 34.6 (1.27×, `ORION-9472` found by both), two-turn prose then code 26.2 → 38.6 (1.47×), code at temperature 0.7 30.8 → 34.8 (1.13×), prose at temperature 0.7 25.9 → 24.9 (**0.96×**).
+
+**Against the goals:**
+- **At least 1.5× on code, maths and document text:** met for maths and quoting, **missed for code** (1.15–1.41×).
+- **Prose never slower than plain:** **missed, narrowly.** All three prose medians are faster, but the watchmaker prompt was 4% slower in the one pair run at the full 1,000 MHz, and so was the single prose pair at temperature 0.7.
+
+**Conditions:** the phone was hot and charging (12–18% battery, skin sensor at 42 °C for most of the run) and did not rest between runs. The GPU limit moved between 366 and 1,000 MHz, so absolute speeds are lower than in section O. Cool, at 1,000 MHz, the first code pair ran 43.4 → 67.9 tok/s.
+
+**T2. Ten minutes without a break**, no fan, alternating the merge-lists code prompt and the watchmaker prose prompt, DSpark first and plain right after:
+
+| Prompt | Plain | DSpark | Ratio |
+| :--- | :---: | :---: | :---: |
+| Code, median | 28.1 (23 runs) | 45.1 (25 runs) | 1.60× |
+| Prose, median | 27.7 (22 runs) | 31.6 (24 runs) | 1.14× |
+
+The plain block ran second, at a lower median GPU limit (578 MHz against 629–655), so these ratios flatter DSpark a little.
+
+**T3. Cost per pass and memory**
+- Verify pass, cool phone, 1–8 rows: 24.1, 27.2, 32.5, 33.7, 47.4, 45.4, 46.2, 45.3 ms (medians from the first phone visit, 2026-12-21).
+- Draft at 1,000 MHz: 16.4 ms for 3 tokens (100 rounds), 21.0 ms for 7 (14 rounds).
+- A plain step while drafting is paused costs no more than with speculation off (22.6 against 23.1 ms at 1,000 MHz).
+- Peak RSS 1,187 MiB plain, 1,531 MiB with DSpark (+344 MiB). The drafter is a 655 MB download.
+
+**T4. Correctness:** text is byte-identical in all 37 plain/DSpark pairs, including the sampled and two-turn ones, and in every run of the ten-minute blocks. `lane` matches plain decoding on all 408 rows checked at 1–16 rows, both full logits and greedy picks. All 171 runs exited cleanly, with no crash or GPU fault in logcat.
+
+**T5. Why code misses.** The drafter gets about 3.4 tokens per round on our code prompts, against 5.0 on maths and 7.0 on quoting. PyTorch with the official BF16 target and drafter gives 3.5 on the same code prompts, so the limit is the drafter, not the engine or the 4-bit weights.
+
+Raw logs: `.local/missions/lfm3-dflash2/phone/raw-final/`; `phone/analyze.py` rebuilds the tables.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
