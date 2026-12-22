@@ -483,7 +483,8 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
         let mid_mult = if any_moe_down_had { 2 } else { 1 };
         m.num_experts + mid_mult * m.top_k * m.expert_intermediate + m.top_k * hs
     });
-    let decode_act_f32 = (VMAX as u64)
+    let vmax = session_vmax(&cfg);
+    let decode_act_f32 = (vmax as u64)
         .saturating_mul(
             (3 * hs
                 + qkv_span
@@ -495,11 +496,11 @@ pub fn planned_qwen35_vulkan_bytes(weights: &WeightSource, max_ctx: usize) -> Re
                 + max_rot
                 + moe_per_tok) as u64,
         )
-        .saturating_add(dn_layers.saturating_mul((VMAX * (qkv_dim + 2 * cfg.ssm_num_v_heads)) as u64))
-        .saturating_add(sc_layers.saturating_mul((VMAX * hs) as u64));
-    let io_and_logits_f32 = ((VMAX + 1) as u64)
+        .saturating_add(dn_layers.saturating_mul((vmax * (qkv_dim + 2 * cfg.ssm_num_v_heads)) as u64))
+        .saturating_add(sc_layers.saturating_mul((vmax * hs) as u64));
+    let io_and_logits_f32 = ((vmax + 1) as u64)
         .saturating_mul(cfg.vocab_size as u64)
-        .saturating_add(((2 * VMAX + 1) * hs) as u64);
+        .saturating_add(((2 * vmax + 1) * hs) as u64);
     // Prefill batch workspace (default batch_cap is 32 when MoE, else PREFILL_BATCH=128).
     let prefill_b = if cfg.moe.is_some() { 32u64 } else { PREFILL_BATCH as u64 };
     let prefill_f32 = prefill_b.saturating_mul(
@@ -1141,7 +1142,20 @@ impl Drop for Qwen35VulkanModel {
     }
 }
 
-const VMAX: usize = 8;
+const VMAX_BASE: usize = 8;
+const VMAX_DENSE: usize = 16;
+
+/// Maximum verify batch size for a `Qwen35Config`. Dense non-MoE, non-DeltaNet models
+/// (e.g. LFM3-1.7B, LFM2.5, MiniCPM5-2B, Granite) support up to 16 rows for tree/block verify;
+/// MoE and DeltaNet models keep 8 so their replay/routing buffers do not grow unnecessarily.
+#[inline]
+fn session_vmax(cfg: &Qwen35Config) -> usize {
+    if cfg.moe.is_some() {
+        return VMAX_BASE;
+    }
+    let has_deltanet = (0..cfg.num_hidden_layers).any(|l| cfg.layer_kind(l) == DenseLayerKind::DeltaNet);
+    if has_deltanet { VMAX_BASE } else { VMAX_DENSE }
+}
 
 enum Qwen35OutMode<'a> {
     NoLogits,
@@ -1171,6 +1185,7 @@ pub struct Qwen35VulkanSession {
     pub max_ctx: usize,
     pub pos: usize,
     pub rope_delta: i64,
+    vmax: usize,
     state_buf: Option<VkBuf>,
     kv_bufs: Vec<VkBuf>,
     kv_q8_words: usize,
@@ -1310,44 +1325,45 @@ impl Qwen35VulkanSession {
             }
         }
 
+        let vmax = session_vmax(cfg);
         let has_shortconv = model.layers.iter().any(|l| matches!(l.spec, VkLayerSpec::ShortConv { .. }));
         let has_head_gate = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
         let align16 = |x: u32| -> u32 { (x + 15) & !15 };
         let mut cur = 0u32;
-        let off_h = cur; cur = align16(cur + (VMAX * hs) as u32);
-        let off_norm = cur; cur = align16(cur + (VMAX * hs) as u32);
-        let off_qkv = cur; cur = align16(cur + (VMAX * qkv_dim.max(cfg.attn_q_rows()).max(if has_shortconv { 3 * hs } else { 0 })) as u32);
-        let off_conv = cur; cur = align16(cur + (VMAX * qkv_dim.max(q_dim)) as u32);
-        let off_z = cur; cur = align16(cur + (VMAX * inner.max(if cfg.gated_attention { q_dim } else { 0 }).max(if has_head_gate { cfg.num_attention_heads } else { 0 })) as u32);
-        let off_k = cur; cur = align16(cur + (VMAX * kv_dim) as u32);
-        let off_v = cur; cur = align16(cur + (VMAX * kv_dim) as u32);
-        let off_attn_out = cur; cur = align16(cur + (VMAX * q_dim.max(inner).max(if has_shortconv { hs } else { 0 })) as u32);
-        let off_o = cur; cur = align16(cur + (VMAX * hs) as u32);
+        let off_h = cur; cur = align16(cur + (vmax * hs) as u32);
+        let off_norm = cur; cur = align16(cur + (vmax * hs) as u32);
+        let off_qkv = cur; cur = align16(cur + (vmax * qkv_dim.max(cfg.attn_q_rows()).max(if has_shortconv { 3 * hs } else { 0 })) as u32);
+        let off_conv = cur; cur = align16(cur + (vmax * qkv_dim.max(q_dim)) as u32);
+        let off_z = cur; cur = align16(cur + (vmax * inner.max(if cfg.gated_attention { q_dim } else { 0 }).max(if has_head_gate { cfg.num_attention_heads } else { 0 })) as u32);
+        let off_k = cur; cur = align16(cur + (vmax * kv_dim) as u32);
+        let off_v = cur; cur = align16(cur + (vmax * kv_dim) as u32);
+        let off_attn_out = cur; cur = align16(cur + (vmax * q_dim.max(inner).max(if has_shortconv { hs } else { 0 })) as u32);
+        let off_o = cur; cur = align16(cur + (vmax * hs) as u32);
         let moe_shared_inter = cfg.moe.as_ref().map(|m| m.shared_intermediate).unwrap_or(0);
         let mlp_inter = inter.max(moe_shared_inter);
-        let off_mlp_act = cur; cur = align16(cur + (VMAX * mlp_inter) as u32);
-        let off_mlp_up = cur; cur = align16(cur + (VMAX * mlp_inter) as u32);
+        let off_mlp_act = cur; cur = align16(cur + (vmax * mlp_inter) as u32);
+        let off_mlp_up = cur; cur = align16(cur + (vmax * mlp_inter) as u32);
         let max_rot = hs.max(mlp_inter).max(q_dim).max(inner).max(16);
-        let off_rot = cur; cur = align16(cur + (VMAX * max_rot) as u32);
+        let off_rot = cur; cur = align16(cur + (vmax * max_rot) as u32);
 
         let (moe_meta_buf, off_router_logits, off_moe_mid, off_moe_mid_rot, off_moe_out, moe_ids_u32, moe_w_f32) =
             if let Some(moe) = &cfg.moe {
                 let r_off = cur;
-                cur = align16(cur + (VMAX * moe.num_experts) as u32);
+                cur = align16(cur + (vmax * moe.num_experts) as u32);
                 let mid_off = cur;
-                cur = align16(cur + (VMAX * moe.top_k * moe.expert_intermediate) as u32);
+                cur = align16(cur + (vmax * moe.top_k * moe.expert_intermediate) as u32);
                 let mid_rot_off = if model.any_moe_down_had {
                     let o = cur;
-                    cur = align16(cur + (VMAX * moe.top_k * moe.expert_intermediate) as u32);
+                    cur = align16(cur + (vmax * moe.top_k * moe.expert_intermediate) as u32);
                     o
                 } else {
                     mid_off
                 };
                 let out_off = cur;
-                cur = align16(cur + (VMAX * moe.top_k * hs) as u32);
+                cur = align16(cur + (vmax * moe.top_k * hs) as u32);
                 let ids_off = 0u32;
-                let w_off = align16((VMAX * moe.top_k) as u32);
-                let meta_words = align16(w_off + (VMAX * moe.top_k) as u32).max(64);
+                let w_off = align16((vmax * moe.top_k) as u32);
+                let meta_words = align16(w_off + (vmax * moe.top_k) as u32).max(64);
                 let buf = model.vk.alloc_buffer(meta_words as usize * 4, false)?;
                 (Some(buf), r_off, mid_off, mid_rot_off, out_off, ids_off, w_off)
             } else {
@@ -1355,13 +1371,13 @@ impl Qwen35VulkanSession {
             };
 
         let dn_layers = model.layers.iter().filter(|l| matches!(l.spec, VkLayerSpec::DeltaNet { .. })).count();
-        let dn_replay_qkv_stride = align16((VMAX * qkv_dim) as u32);
-        let dn_replay_ab_stride = align16((VMAX * cfg.ssm_num_v_heads) as u32);
+        let dn_replay_qkv_stride = align16((vmax * qkv_dim) as u32);
+        let dn_replay_ab_stride = align16((vmax * cfg.ssm_num_v_heads) as u32);
         let dn_replay_layer_stride = dn_replay_qkv_stride + 2 * dn_replay_ab_stride;
         let off_dn_replay = cur;
         cur = align16(cur + (dn_layers as u32) * dn_replay_layer_stride);
         let sc_layers = model.layers.iter().filter(|l| matches!(l.spec, VkLayerSpec::ShortConv { .. })).count();
-        let sc_replay_layer_stride = align16((VMAX * hs) as u32);
+        let sc_replay_layer_stride = align16((vmax * hs) as u32);
         let off_sc_replay = cur;
         cur = align16(cur + (sc_layers as u32) * sc_replay_layer_stride);
         let off_rope = cur; cur = align16(cur + 16);
@@ -1369,19 +1385,20 @@ impl Qwen35VulkanSession {
         let act_buf = model.vk.alloc_buffer(cur as usize * 4, false)?;
         let io_logits_f32 = align16(hs as u32);
         let io_ids_u32 = align16(io_logits_f32 + cfg.vocab_size as u32);
-        let io_h_batch_f32 = align16(io_ids_u32 + 16);
-        let io_hidden_f32 = align16(io_h_batch_f32 + (VMAX * hs) as u32);
-        let io_rope_f32 = align16(io_hidden_f32 + (VMAX * hs) as u32);
+        let io_h_batch_f32 = align16(io_ids_u32 + vmax.max(16) as u32);
+        let io_hidden_f32 = align16(io_h_batch_f32 + (vmax * hs) as u32);
+        let io_rope_f32 = align16(io_hidden_f32 + (vmax * hs) as u32);
         let io_total_f32 = align16(io_rope_f32 + 16) as usize;
         let io_buf = model.vk.alloc_buffer(io_total_f32 * 4, true)?;
-        let logits_dev_buf = model.vk.alloc_buffer(VMAX * cfg.vocab_size * 4, false)?;
-        let argmax_val_buf = model.vk.alloc_buffer(VMAX * 256 * 4, false)?;
-        let argmax_idx_buf = model.vk.alloc_buffer(VMAX * 256 * 4, false)?;
+        let logits_dev_buf = model.vk.alloc_buffer(vmax * cfg.vocab_size * 4, false)?;
+        let argmax_val_buf = model.vk.alloc_buffer(vmax * 256 * 4, false)?;
+        let argmax_idx_buf = model.vk.alloc_buffer(vmax * 256 * 4, false)?;
 
         Ok(Self {
             max_ctx: effective_ctx,
             pos: 0,
             rope_delta: 0,
+            vmax,
             state_buf,
             kv_bufs,
             kv_q8_words,
@@ -1430,8 +1447,8 @@ impl Qwen35VulkanSession {
             verify_io_buf: None,
             verify_snap_buf: None,
             verify_pending_batch: 0,
-            verify_h_tmp: vec![0.0f32; VMAX * hs],
-            verify_hidden_buf: vec![0.0f32; VMAX * hs],
+            verify_h_tmp: vec![0.0f32; vmax * hs],
+            verify_hidden_buf: vec![0.0f32; vmax * hs],
             verify_hidden_rows: 0,
             prefill_hidden_window: 0,
             prefill_hidden_first_pos: 0,
@@ -1497,8 +1514,8 @@ impl Qwen35VulkanSession {
         Ok(p as u32)
     }
 
-    /// Unified bit-exact forward pass for `tokens.len() in 1..=8`.
-    /// Every single shader, arithmetic order, and reduction matches bit-for-bit across B = 1..8!
+    /// Unified bit-exact forward pass for `tokens.len() in 1..=self.vmax`.
+    /// Every single shader, arithmetic order, and reduction matches bit-for-bit across B = 1..=vmax!
     fn run_forward_batch(
         &mut self,
         tokens: &[u32],
@@ -1506,10 +1523,10 @@ impl Qwen35VulkanSession {
         set_pending_verify: bool,
     ) -> Result<(), String> {
         let b = tokens.len();
-        if b == 0 || b > VMAX {
-            return Err("Qwen35 forward batch expects 1..=8 tokens".into());
+        if b == 0 || b > self.vmax {
+            return Err(format!("Qwen35 forward batch expects 1..={} tokens", self.vmax));
         }
-        let mut rows = [PrefillRow::Token(0); VMAX];
+        let mut rows = [PrefillRow::Token(0); VMAX_DENSE];
         for (row, &tok) in rows.iter_mut().zip(tokens) {
             *row = PrefillRow::Token(tok);
         }
@@ -1538,7 +1555,7 @@ impl Qwen35VulkanSession {
         force_aux_host_readback: bool,
     ) -> Result<(), String> {
         let b = rows.len();
-        debug_assert!((1..=VMAX).contains(&b));
+        debug_assert!((1..=self.vmax).contains(&b));
         let pos0 = self.pos;
         if pos0 + b > self.max_ctx {
             return Err("context length exceeded".into());
@@ -1569,7 +1586,7 @@ impl Qwen35VulkanSession {
             self.verify_snap_buf = Some(vk.alloc_buffer(m.state_total_f32 * 4, vk.is_uma)?);
         }
         if b > 1 && matches!(out_mode, Qwen35OutMode::FullLogitsBatch(_)) && self.verify_io_buf.is_none() {
-            self.verify_io_buf = Some(vk.alloc_buffer(VMAX * cfg.vocab_size * 4, true)?);
+            self.verify_io_buf = Some(vk.alloc_buffer(self.vmax * cfg.vocab_size * 4, true)?);
         }
 
         let prof = vk.is_profiling();
@@ -2349,7 +2366,7 @@ impl Qwen35VulkanSession {
         }
         let do_aux_host = !self.aux_layers.is_empty() && (self.aux_host_readback || force_aux_host_readback);
         if do_aux_host {
-            let aux_elems = VMAX * self.aux_layers.len() * hs;
+            let aux_elems = self.vmax * self.aux_layers.len() * hs;
             if self.aux_verify_host_buf.is_none() {
                 self.aux_verify_host_buf = Some(vk.alloc_buffer(aux_elems * 4, true)?);
             }
@@ -2458,10 +2475,10 @@ impl Qwen35VulkanSession {
         Ok(())
     }
 
-    /// Returns whether speculative verification of `batch_len` tokens (`1..=8`) fits within `max_ctx`.
+    /// Returns whether speculative verification of `batch_len` tokens (`1..=self.vmax`) fits within `max_ctx`.
     #[inline]
     pub fn can_speculative_verify(&self, batch_len: usize) -> bool {
-        batch_len >= 1 && batch_len <= VMAX && self.pos + batch_len <= self.max_ctx
+        batch_len >= 1 && batch_len <= self.vmax && self.pos + batch_len <= self.max_ctx
     }
 
     /// Batched multi-token speculative verification (`tokens.len() = M in 1..=8`), returning full
@@ -3640,7 +3657,7 @@ impl Qwen35VulkanSession {
             }
             slots[l] = Some(slot as u32);
         }
-        let need_bytes = VMAX * layers.len() * cfg.hidden_size * 4;
+        let need_bytes = self.vmax * layers.len() * cfg.hidden_size * 4;
         if self.p_aux_tap.is_none() {
             self.p_aux_tap = Some(vk.create_compute_pipeline(
                 SPV_AUX_TAP,
