@@ -14,8 +14,8 @@ use std::sync::Arc;
 use aegon_core::config::{Gemma4Config, LayerType};
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::handoff::{
-    HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, VhfLayerRef,
-    VhfLayerSpec, VhfTransferView,
+    HandoffPhaseTimings, HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
+    VhfLayerRef, VhfLayerSpec, VhfTransferView, kv_q8_scale_offset,
 };
 use aegon_core::quant::{
     f16_to_f32, q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
@@ -29,9 +29,13 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::{
-    MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hvx_stripe_enabled,
-    mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2, pack_mat_dtype,
-    pack_mat_striped, should_stripe_mat,
+    HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat,
+    binary_search_max_ctx, compute_dsp_dynamic_va_reserve_generic, copy_dsp_mat_striped,
+    copy_q8g32_planes_to_hex_buf, copy_q8g32_u16sc_to_hex_buf, dequantize_hex_q8_buf_to_f16,
+    dequantize_q8g32_row_to_f32, dsp_va_reserve_env_override_mb, export_hex_q8_buf_to_planes,
+    hex_kv_format_from_env, hex_kv_format_to_dsp_u32, hex_kv_tensor_bytes, hex_speculative_enabled,
+    hvx_stripe_enabled, mat_dtype_at, mat_is_striped, max_ctx_ceiling, merge_group_had,
+    pack_had_log2, pack_mat_dtype, pack_mat_striped, quantize_f16_to_hex_q8_buf, should_stripe_mat,
 };
 
 const MAX_SLAB_LAYERS: usize = 16;
@@ -105,8 +109,10 @@ struct SlabDesc {
     slab_dsp_va: u32,
     kv_dsp_va: u32,
     sliding_window: u32,
+    kv_format: u32,
     layers: [LayerDesc; MAX_SLAB_LAYERS],
 }
+const _: () = assert!(std::mem::size_of::<SlabDesc>() == 48 + MAX_SLAB_LAYERS * 192);
 
 struct RpcSlab {
     ptr: *mut u8,
@@ -151,6 +157,7 @@ pub struct Gemma4HexagonModel {
     meta_ple_norm_off: u32,
     kv_layout: Vec<HexagonKvLayerDesc>,
     kv_total_bytes: usize,
+    kv_format: KvFormat,
     max_ctx: usize,
     final_norm: Vec<f32>,
     ple_proj_norm: Vec<f32>,
@@ -168,21 +175,29 @@ pub struct HexagonKvLayerDesc {
     pub head_dim: usize,
     pub cap: usize,
     pub sliding: bool,
+    pub format: KvFormat,
 }
 
 impl HexagonKvLayerDesc {
-    /// Byte length of the K (or V) tensor for this layer (`n_kv * cap * head_dim * 2`).
+    /// Byte length of the K (or V) tensor for this layer.
     #[inline]
     pub fn tensor_bytes(&self) -> usize {
-        self.n_kv * self.cap * self.head_dim * 2
+        hex_kv_tensor_bytes(self.format, false, self.n_kv, self.cap, self.head_dim)
+    }
+
+    /// Byte offset of FP16 scales within one K (or V) tensor when `format == KvFormat::Q8G32`.
+    #[inline]
+    pub fn scale_offset(&self) -> usize {
+        kv_q8_scale_offset(self.n_kv, self.cap, self.head_dim)
     }
 }
 
 /// Compute the exact Hexagon `rpcmem` KV cache layout for Gemma 4 producer layers
-/// (`0..cfg.first_kv_shared_layer()`). Matches `Gemma4HexagonModel::load` and `aegon_dsp_skel.c`.
-pub fn compute_gemma4_hexagon_kv_layout(
+/// (`0..cfg.first_kv_shared_layer()`) using `fmt`.
+pub fn compute_gemma4_hexagon_kv_layout_with_format(
     cfg: &Gemma4Config,
     max_ctx: usize,
+    fmt: KvFormat,
 ) -> (Vec<HexagonKvLayerDesc>, usize) {
     let first_shared = cfg.first_kv_shared_layer();
     let n_kv = cfg.num_key_value_heads;
@@ -196,18 +211,34 @@ pub fn compute_gemma4_hexagon_kv_layout(
             max_ctx
         };
         let head_dim = cfg.layer_head_dim(l);
-        // Zero-shuffle native FP16 (Vhf) head-major [n_kv][cap][head_dim], 128B-aligned.
-        let bytes = (cap * n_kv * head_dim * 2) as u64;
+        let bytes = hex_kv_tensor_bytes(fmt, false, n_kv, cap, head_dim) as u64;
         kv_cursor = align_up(kv_cursor, DATA_ALIGN);
         let k_off = kv_cursor as usize;
         kv_cursor += bytes;
         kv_cursor = align_up(kv_cursor, DATA_ALIGN);
         let v_off = kv_cursor as usize;
         kv_cursor += bytes;
-        layout.push(HexagonKvLayerDesc { k_off, v_off, n_kv, head_dim, cap, sliding });
+        layout.push(HexagonKvLayerDesc {
+            k_off,
+            v_off,
+            n_kv,
+            head_dim,
+            cap,
+            sliding,
+            format: fmt,
+        });
     }
     let kv_total_bytes = align_up(kv_cursor, 4096) as usize;
     (layout, kv_total_bytes)
+}
+
+/// Compute the exact Hexagon `rpcmem` KV cache layout for Gemma 4 producer layers
+/// (`0..cfg.first_kv_shared_layer()`) in legacy `F16` (`Vhf`) format.
+pub fn compute_gemma4_hexagon_kv_layout(
+    cfg: &Gemma4Config,
+    max_ctx: usize,
+) -> (Vec<HexagonKvLayerDesc>, usize) {
+    compute_gemma4_hexagon_kv_layout_with_format(cfg, max_ctx, KvFormat::F16)
 }
 
 /// Pack linear IEEE-754 FP16 elements (`src.len() % 64 == 0`) into Hexagon HVX zero-shuffle
@@ -338,28 +369,58 @@ pub fn import_gemma4_kv_to_hexagon_buf(
     }
 
     for (l, (ls, desc)) in st.layers.iter().zip(layout.iter()).enumerate() {
-        let LayerState::Kv(src) = ls else {
-            return Err(format!("gemma4 hexagon import: layer {l} is not LayerState::Kv"));
-        };
         if desc.head_dim == 0 || desc.head_dim % 64 != 0 {
             return Err(format!(
                 "gemma4 hexagon import: layer {l} head_dim {} must be a positive multiple of 64",
                 desc.head_dim
             ));
         }
-        if src.n_kv != desc.n_kv || src.head_dim != desc.head_dim {
+        let (src_n_kv, src_hd, src_cap, src_sliding) = match (desc.format, ls) {
+            (KvFormat::F16, LayerState::Kv(src)) | (KvFormat::Q8G32, LayerState::Kv(src)) => {
+                let src_expected = src.n_kv * src.cap * src.head_dim;
+                if src.k.len() != src_expected || src.v.len() != src_expected {
+                    return Err(format!(
+                        "gemma4 hexagon import: layer {l} k/v len ({},{}) != expected {}",
+                        src.k.len(),
+                        src.v.len(),
+                        src_expected
+                    ));
+                }
+                (src.n_kv, src.head_dim, src.cap, src.sliding)
+            }
+            (KvFormat::Q8G32, LayerState::KvQ8(src)) => {
+                let src_expected = src.n_kv * src.cap * src.head_dim;
+                let sc_expected = src_expected / 32;
+                if src.k.len() != src_expected
+                    || src.v.len() != src_expected
+                    || src.k_sc.len() != sc_expected
+                    || src.v_sc.len() != sc_expected
+                {
+                    return Err(format!(
+                        "gemma4 hexagon import: layer {l} q8 k/v/sc len ({},{},{},{}) != expected ({src_expected},{sc_expected})",
+                        src.k.len(),
+                        src.v.len(),
+                        src.k_sc.len(),
+                        src.v_sc.len(),
+                    ));
+                }
+                (src.n_kv, src.head_dim, src.cap, src.sliding)
+            }
+            (KvFormat::F16, LayerState::KvQ8(_)) => {
+                return Err(format!(
+                    "gemma4 hexagon import: layer {l} is LayerState::KvQ8 but target KV format is F16"
+                ));
+            }
+            (_, _) => {
+                return Err(format!(
+                    "gemma4 hexagon import: layer {l} is not a compatible KV LayerState"
+                ));
+            }
+        };
+        if src_n_kv != desc.n_kv || src_hd != desc.head_dim {
             return Err(format!(
-                "gemma4 hexagon import: layer {l} shape mismatch src=({},{}) dst=({},{})",
-                src.n_kv, src.head_dim, desc.n_kv, desc.head_dim
-            ));
-        }
-        let src_expected = src.n_kv * src.cap * src.head_dim;
-        if src.k.len() != src_expected || src.v.len() != src_expected {
-            return Err(format!(
-                "gemma4 hexagon import: layer {l} k/v len ({},{}) != expected {}",
-                src.k.len(),
-                src.v.len(),
-                src_expected
+                "gemma4 hexagon import: layer {l} shape mismatch src=({src_n_kv},{src_hd}) dst=({},{})",
+                desc.n_kv, desc.head_dim
             ));
         }
         let layer_bytes = desc.tensor_bytes();
@@ -381,23 +442,23 @@ pub fn import_gemma4_kv_to_hexagon_buf(
                     st.pos, desc.cap
                 ));
             }
-            if st.pos > src.cap {
+            if st.pos > src_cap {
                 return Err(format!(
-                    "gemma4 hexagon import: full layer {l} pos {} > src cap {}",
-                    st.pos, src.cap
+                    "gemma4 hexagon import: full layer {l} pos {} > src cap {src_cap}",
+                    st.pos
                 ));
             }
-        } else if src.sliding {
-            if st.pos > src.cap && src.cap < sliding_window {
+        } else if src_sliding {
+            if st.pos > src_cap && src_cap < sliding_window {
                 return Err(format!(
-                    "gemma4 hexagon import: sliding layer {l} src cap {} < sliding_window {} at pos {}",
-                    src.cap, sliding_window, st.pos
+                    "gemma4 hexagon import: sliding layer {l} src cap {src_cap} < sliding_window {sliding_window} at pos {}",
+                    st.pos
                 ));
             }
-        } else if st.pos > src.cap {
+        } else if st.pos > src_cap {
             return Err(format!(
-                "gemma4 hexagon import: sliding layer {l} linear src cap {} < pos {}",
-                src.cap, st.pos
+                "gemma4 hexagon import: sliding layer {l} linear src cap {src_cap} < pos {}",
+                st.pos
             ));
         }
     }
@@ -425,16 +486,31 @@ pub fn import_gemma4_kv_to_hexagon_buf(
 
     if monotonic {
         enum Task<'a> {
-            Contiguous {
+            F16Contiguous {
                 src: &'a [u16],
                 dst: &'a mut [u8],
             },
-            Remap {
+            F16Remap {
                 src: &'a [u16],
                 src_cap: usize,
                 src_sliding: bool,
                 desc: HexagonKvLayerDesc,
                 head: usize,
+                dst: &'a mut [u8],
+            },
+            Q8FromF16 {
+                src: &'a [u16],
+                src_cap: usize,
+                src_sliding: bool,
+                desc: HexagonKvLayerDesc,
+                dst: &'a mut [u8],
+            },
+            Q8FromQ8 {
+                src_q: &'a [u8],
+                src_sc: &'a [u16],
+                src_cap: usize,
+                src_sliding: bool,
+                desc: HexagonKvLayerDesc,
                 dst: &'a mut [u8],
             },
         }
@@ -444,7 +520,6 @@ pub fn import_gemma4_kv_to_hexagon_buf(
         let mut rem = kv_buf;
         let mut cur = 0usize;
         for (ls, &desc) in st.layers.iter().zip(layout.iter()) {
-            let LayerState::Kv(src) = ls else { unreachable!() };
             let b = desc.tensor_bytes();
             let (_, r0) = rem.split_at_mut(desc.k_off - cur);
             let (k_dst, r1) = r0.split_at_mut(b);
@@ -453,50 +528,115 @@ pub fn import_gemma4_kv_to_hexagon_buf(
             rem = r3;
             cur = desc.v_off + b;
 
-            let hd = desc.head_dim;
-            let head_bytes = desc.cap * hd * 2;
-            let direct_contiguous = (src.cap == desc.cap && src.sliding == desc.sliding)
-                || (!desc.sliding && !src.sliding);
-            let live_slots = if desc.sliding { pos.min(desc.cap) } else { pos };
+            let target = if desc.sliding { &mut small } else { &mut big };
+            match (desc.format, ls) {
+                (KvFormat::F16, LayerState::Kv(src)) => {
+                    let hd = desc.head_dim;
+                    let head_bytes = desc.cap * hd * 2;
+                    let direct_contiguous = (src.cap == desc.cap && src.sliding == desc.sliding)
+                        || (!desc.sliding && !src.sliding);
+                    let live_slots = if desc.sliding { pos.min(desc.cap) } else { pos };
 
-            for (src_all, dst_all) in [(src.k.as_slice(), k_dst), (src.v.as_slice(), v_dst)] {
-                for (h, dst_h) in dst_all.chunks_exact_mut(head_bytes).enumerate() {
-                    if direct_contiguous {
-                        let so = h * src.cap * hd;
-                        let mut d_rem = &mut dst_h[..live_slots * hd * 2];
-                        let mut s0 = 0usize;
-                        let target = if desc.sliding { &mut small } else { &mut big };
-                        while s0 < live_slots {
-                            let chunk = (live_slots - s0).min(SLOT_CHUNK);
-                            let elems = chunk * hd;
-                            let (d_c, d_rest) = d_rem.split_at_mut(elems * 2);
-                            d_rem = d_rest;
-                            target.push(Task::Contiguous {
-                                src: &src_all[so + s0 * hd..so + (s0 + chunk) * hd],
-                                dst: d_c,
-                            });
-                            s0 += chunk;
+                    for (src_all, dst_all) in [(src.k.as_slice(), k_dst), (src.v.as_slice(), v_dst)] {
+                        for (h, dst_h) in dst_all.chunks_exact_mut(head_bytes).enumerate() {
+                            if direct_contiguous {
+                                let so = h * src.cap * hd;
+                                let mut d_rem = &mut dst_h[..live_slots * hd * 2];
+                                let mut s0 = 0usize;
+                                while s0 < live_slots {
+                                    let chunk = (live_slots - s0).min(SLOT_CHUNK);
+                                    let elems = chunk * hd;
+                                    let (d_c, d_rest) = d_rem.split_at_mut(elems * 2);
+                                    d_rem = d_rest;
+                                    target.push(Task::F16Contiguous {
+                                        src: &src_all[so + s0 * hd..so + (s0 + chunk) * hd],
+                                        dst: d_c,
+                                    });
+                                    s0 += chunk;
+                                }
+                            } else {
+                                target.push(Task::F16Remap {
+                                    src: src_all,
+                                    src_cap: src.cap,
+                                    src_sliding: src.sliding,
+                                    desc,
+                                    head: h,
+                                    dst: dst_h,
+                                });
+                            }
                         }
-                    } else {
-                        let target = if desc.sliding { &mut small } else { &mut big };
-                        target.push(Task::Remap {
-                            src: src_all,
-                            src_cap: src.cap,
-                            src_sliding: src.sliding,
-                            desc,
-                            head: h,
-                            dst: dst_h,
-                        });
                     }
                 }
+                (KvFormat::Q8G32, LayerState::Kv(src)) => {
+                    target.push(Task::Q8FromF16 {
+                        src: &src.k,
+                        src_cap: src.cap,
+                        src_sliding: src.sliding,
+                        desc,
+                        dst: k_dst,
+                    });
+                    target.push(Task::Q8FromF16 {
+                        src: &src.v,
+                        src_cap: src.cap,
+                        src_sliding: src.sliding,
+                        desc,
+                        dst: v_dst,
+                    });
+                }
+                (KvFormat::Q8G32, LayerState::KvQ8(src)) => {
+                    target.push(Task::Q8FromQ8 {
+                        src_q: &src.k,
+                        src_sc: &src.k_sc,
+                        src_cap: src.cap,
+                        src_sliding: src.sliding,
+                        desc,
+                        dst: k_dst,
+                    });
+                    target.push(Task::Q8FromQ8 {
+                        src_q: &src.v,
+                        src_sc: &src.v_sc,
+                        src_cap: src.cap,
+                        src_sliding: src.sliding,
+                        desc,
+                        dst: v_dst,
+                    });
+                }
+                _ => unreachable!(),
             }
         }
         small.append(&mut big);
 
         let run_task = |t: Task<'_>| match t {
-            Task::Contiguous { src, dst } => pack_linear_f16_to_hvx_vhf(src, dst),
-            Task::Remap { src, src_cap, src_sliding, desc, head, dst } => {
+            Task::F16Contiguous { src, dst } => pack_linear_f16_to_hvx_vhf(src, dst),
+            Task::F16Remap { src, src_cap, src_sliding, desc, head, dst } => {
                 import_one_head_to_hex_slice(src, src_cap, src_sliding, &desc, head, pos, dst);
+            }
+            Task::Q8FromF16 { src, src_cap, src_sliding, desc, dst } => {
+                quantize_f16_to_hex_q8_buf(
+                    src,
+                    desc.n_kv,
+                    desc.head_dim,
+                    src_cap,
+                    src_sliding,
+                    desc.cap,
+                    desc.sliding,
+                    pos,
+                    dst,
+                );
+            }
+            Task::Q8FromQ8 { src_q, src_sc, src_cap, src_sliding, desc, dst } => {
+                copy_q8g32_u16sc_to_hex_buf(
+                    src_q,
+                    src_sc,
+                    desc.n_kv,
+                    desc.head_dim,
+                    src_cap,
+                    src_sliding,
+                    desc.cap,
+                    desc.sliding,
+                    pos,
+                    dst,
+                );
             }
         };
 
@@ -514,8 +654,11 @@ pub fn import_gemma4_kv_to_hexagon_buf(
             let mut loads = vec![0usize; n_threads];
             for t in small.into_iter().rev() {
                 let w = match &t {
-                    Task::Contiguous { src, .. } => src.len(),
-                    Task::Remap { desc, .. } => pos.min(desc.cap) * desc.head_dim,
+                    Task::F16Contiguous { src, .. } => src.len(),
+                    Task::F16Remap { desc, .. } => pos.min(desc.cap) * desc.head_dim,
+                    Task::Q8FromF16 { desc, .. } | Task::Q8FromQ8 { desc, .. } => {
+                        desc.n_kv * pos.min(desc.cap) * desc.head_dim
+                    }
                 };
                 let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
                 loads[bi] += w;
@@ -533,26 +676,35 @@ pub fn import_gemma4_kv_to_hexagon_buf(
         }
     } else {
         for (ls, desc) in st.layers.iter().zip(layout.iter()) {
-            let LayerState::Kv(src) = ls else { unreachable!() };
             let b = desc.tensor_bytes();
-            if desc.k_off < desc.v_off {
+            let (k_dst, v_dst) = if desc.k_off < desc.v_off {
                 let (head, tail) = kv_buf.split_at_mut(desc.v_off);
-                import_one_layer_to_hex_slices(
-                    src,
-                    desc,
-                    pos,
-                    &mut head[desc.k_off..desc.k_off + b],
-                    &mut tail[..b],
-                );
+                (&mut head[desc.k_off..desc.k_off + b], &mut tail[..b])
             } else {
                 let (head, tail) = kv_buf.split_at_mut(desc.k_off);
-                import_one_layer_to_hex_slices(
-                    src,
-                    desc,
-                    pos,
-                    &mut tail[..b],
-                    &mut head[desc.v_off..desc.v_off + b],
-                );
+                (&mut tail[..b], &mut head[desc.v_off..desc.v_off + b])
+            };
+            match (desc.format, ls) {
+                (KvFormat::F16, LayerState::Kv(src)) => {
+                    import_one_layer_to_hex_slices(src, desc, pos, k_dst, v_dst);
+                }
+                (KvFormat::Q8G32, LayerState::Kv(src)) => {
+                    quantize_f16_to_hex_q8_buf(
+                        &src.k, desc.n_kv, desc.head_dim, src.cap, src.sliding, desc.cap, desc.sliding, pos, k_dst,
+                    );
+                    quantize_f16_to_hex_q8_buf(
+                        &src.v, desc.n_kv, desc.head_dim, src.cap, src.sliding, desc.cap, desc.sliding, pos, v_dst,
+                    );
+                }
+                (KvFormat::Q8G32, LayerState::KvQ8(src)) => {
+                    copy_q8g32_u16sc_to_hex_buf(
+                        &src.k, &src.k_sc, desc.n_kv, desc.head_dim, src.cap, src.sliding, desc.cap, desc.sliding, pos, k_dst,
+                    );
+                    copy_q8g32_u16sc_to_hex_buf(
+                        &src.v, &src.v_sc, desc.n_kv, desc.head_dim, src.cap, src.sliding, desc.cap, desc.sliding, pos, v_dst,
+                    );
+                }
+                _ => unreachable!(),
             }
         }
     }
@@ -598,25 +750,82 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
 
     let pos = view.pos;
     for (l, (ls, desc)) in view.layers.iter().zip(layout.iter()).enumerate() {
-        let VhfLayerRef::Kv {
-            n_kv,
-            head_dim,
-            cap: src_cap,
-            head_stride_slots,
-            live_slots,
-            sliding: src_sliding,
-            k,
-            v,
-        } = *ls
-        else {
-            return Err(format!("gemma4 hexagon vhf import: layer {l} is not VhfLayerRef::Kv"));
-        };
         if desc.head_dim == 0 || desc.head_dim % 64 != 0 {
             return Err(format!(
                 "gemma4 hexagon vhf import: layer {l} head_dim {} must be a positive multiple of 64",
                 desc.head_dim
             ));
         }
+        let (n_kv, head_dim, src_cap, head_stride_slots, live_slots, src_sliding) =
+            match (desc.format, ls) {
+                (
+                    KvFormat::F16,
+                    &VhfLayerRef::Kv {
+                        n_kv,
+                        head_dim,
+                        cap,
+                        head_stride_slots,
+                        live_slots,
+                        sliding,
+                        k,
+                        v,
+                    },
+                ) => {
+                    let min_bytes = n_kv * head_stride_slots * head_dim * 2;
+                    if k.len() < min_bytes || v.len() < min_bytes {
+                        return Err(format!(
+                            "gemma4 hexagon vhf import: layer {l} k/v bytes ({},{}) < expected {min_bytes}",
+                            k.len(),
+                            v.len()
+                        ));
+                    }
+                    (n_kv, head_dim, cap, head_stride_slots, live_slots, sliding)
+                }
+                (
+                    KvFormat::Q8G32,
+                    &VhfLayerRef::KvQ8 {
+                        n_kv,
+                        head_dim,
+                        cap,
+                        head_stride_slots,
+                        live_slots,
+                        sliding,
+                        k,
+                        v,
+                        k_sc,
+                        v_sc,
+                    },
+                ) => {
+                    let min_q = n_kv * head_stride_slots * head_dim;
+                    let min_sc = n_kv * head_stride_slots * (head_dim / 32) * 2;
+                    if k.len() < min_q || v.len() < min_q || k_sc.len() < min_sc || v_sc.len() < min_sc {
+                        return Err(format!(
+                            "gemma4 hexagon vhf import: layer {l} q8 bytes (k={},v={},k_sc={},v_sc={}) < expected (q={min_q}, sc={min_sc})",
+                            k.len(),
+                            v.len(),
+                            k_sc.len(),
+                            v_sc.len(),
+                        ));
+                    }
+                    (n_kv, head_dim, cap, head_stride_slots, live_slots, sliding)
+                }
+                (KvFormat::Q8G32, VhfLayerRef::Kv { .. }) => {
+                    return Err(format!(
+                        "gemma4 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::Kv F16, target expects Q8G32)"
+                    ));
+                }
+                (KvFormat::F16, VhfLayerRef::KvQ8 { .. }) => {
+                    return Err(format!(
+                        "gemma4 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::KvQ8, target expects F16)"
+                    ));
+                }
+                (_, _) => {
+                    return Err(format!(
+                        "gemma4 hexagon vhf import: layer {l} is not a KV view matching {:?}",
+                        desc.format
+                    ));
+                }
+            };
         if n_kv != desc.n_kv || head_dim != desc.head_dim {
             return Err(format!(
                 "gemma4 hexagon vhf import: layer {l} shape mismatch src=({n_kv},{head_dim}) dst=({},{})",
@@ -627,14 +836,6 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
         if live_slots < need_src_slots || head_stride_slots < live_slots {
             return Err(format!(
                 "gemma4 hexagon vhf import: layer {l} live_slots={live_slots} stride={head_stride_slots} < need={need_src_slots}"
-            ));
-        }
-        let min_bytes = n_kv * head_stride_slots * head_dim * 2;
-        if k.len() < min_bytes || v.len() < min_bytes {
-            return Err(format!(
-                "gemma4 hexagon vhf import: layer {l} k/v bytes ({},{}) < expected {min_bytes}",
-                k.len(),
-                v.len()
             ));
         }
         let layer_bytes = desc.tensor_bytes();
@@ -673,12 +874,12 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
         return Ok(());
     }
 
-    let copy_one_tensor = |src: &[u8],
-                           src_cap: usize,
-                           src_stride: usize,
-                           src_sliding: bool,
-                           desc: &HexagonKvLayerDesc,
-                           dst: &mut [u8]| {
+    let copy_one_tensor_f16 = |src: &[u8],
+                               src_cap: usize,
+                               src_stride: usize,
+                               src_sliding: bool,
+                               desc: &HexagonKvLayerDesc,
+                               dst: &mut [u8]| {
         let row_bytes = desc.head_dim * 2;
         let same_slot_order = (src_cap == desc.cap && src_sliding == desc.sliding)
             || (!desc.sliding && !src_sliding);
@@ -727,21 +928,29 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
     };
 
     if monotonic {
-        struct CopyJob<'a> {
-            src: &'a [u8],
-            src_cap: usize,
-            src_stride: usize,
-            src_sliding: bool,
-            desc: HexagonKvLayerDesc,
-            dst: &'a mut [u8],
+        enum CopyJob<'a> {
+            F16 {
+                src: &'a [u8],
+                src_cap: usize,
+                src_stride: usize,
+                src_sliding: bool,
+                desc: HexagonKvLayerDesc,
+                dst: &'a mut [u8],
+            },
+            Q8 {
+                src_q: &'a [u8],
+                src_sc: &'a [u8],
+                src_cap: usize,
+                src_stride: usize,
+                src_sliding: bool,
+                desc: HexagonKvLayerDesc,
+                dst: &'a mut [u8],
+            },
         }
         let mut jobs = Vec::with_capacity(layout.len() * 2);
         let mut rem = kv_buf;
         let mut cur = 0usize;
         for (ls, &desc) in view.layers.iter().zip(layout.iter()) {
-            let VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } = *ls else {
-                unreachable!()
-            };
             let b = desc.tensor_bytes();
             let (_, r0) = rem.split_at_mut(desc.k_off - cur);
             let (k_dst, r1) = r0.split_at_mut(b);
@@ -749,13 +958,25 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
             let (v_dst, r3) = r2.split_at_mut(b);
             rem = r3;
             cur = desc.v_off + b;
-            jobs.push(CopyJob { src: k, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
-            jobs.push(CopyJob { src: v, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
+            match ls {
+                &VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
+                    jobs.push(CopyJob::F16 { src: k, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
+                    jobs.push(CopyJob::F16 { src: v, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
+                }
+                &VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
+                    jobs.push(CopyJob::Q8 { src_q: k, src_sc: k_sc, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: k_dst });
+                    jobs.push(CopyJob::Q8 { src_q: v, src_sc: v_sc, src_cap: cap, src_stride: head_stride_slots, src_sliding: sliding, desc, dst: v_dst });
+                }
+                _ => unreachable!(),
+            }
         }
 
         let total_live_bytes: usize = layout
             .iter()
-            .map(|d| 2 * d.n_kv * (if d.sliding { pos.min(d.cap) } else { pos }) * d.head_dim * 2)
+            .map(|d| {
+                let live = if d.sliding { pos.min(d.cap) } else { pos };
+                2 * hex_kv_tensor_bytes(d.format, false, d.n_kv, live, d.head_dim)
+            })
             .sum();
         let n_threads = if total_live_bytes >= 2 * 1024 * 1024 {
             std::thread::available_parallelism()
@@ -767,15 +988,39 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
             1
         };
 
+        let run_job = |j: CopyJob<'_>| match j {
+            CopyJob::F16 { src, src_cap, src_stride, src_sliding, desc, dst } => {
+                copy_one_tensor_f16(src, src_cap, src_stride, src_sliding, &desc, dst);
+            }
+            CopyJob::Q8 { src_q, src_sc, src_cap, src_stride, src_sliding, desc, dst } => {
+                copy_q8g32_planes_to_hex_buf(
+                    src_q,
+                    src_sc,
+                    desc.n_kv,
+                    desc.head_dim,
+                    src_cap,
+                    src_stride,
+                    src_sliding,
+                    desc.cap,
+                    desc.sliding,
+                    pos,
+                    dst,
+                );
+            }
+        };
+
         if n_threads <= 1 {
             for j in jobs {
-                copy_one_tensor(j.src, j.src_cap, j.src_stride, j.src_sliding, &j.desc, j.dst);
+                run_job(j);
             }
         } else {
             let mut buckets: Vec<Vec<CopyJob<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
             let mut loads = vec![0usize; n_threads];
             for j in jobs {
-                let w = j.desc.n_kv * (if j.desc.sliding { pos.min(j.desc.cap) } else { pos }) * j.desc.head_dim;
+                let d = match &j {
+                    CopyJob::F16 { desc, .. } | CopyJob::Q8 { desc, .. } => desc,
+                };
+                let w = d.n_kv * (if d.sliding { pos.min(d.cap) } else { pos }) * d.head_dim;
                 let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
                 loads[bi] += w;
                 buckets[bi].push(j);
@@ -784,7 +1029,7 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
                 for bucket in buckets {
                     s.spawn(move || {
                         for j in bucket {
-                            copy_one_tensor(j.src, j.src_cap, j.src_stride, j.src_sliding, &j.desc, j.dst);
+                            run_job(j);
                         }
                     });
                 }
@@ -792,12 +1037,22 @@ pub fn import_gemma4_vhf_to_hexagon_buf(
         }
     } else {
         for (ls, desc) in view.layers.iter().zip(layout.iter()) {
-            let VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } = *ls else {
-                unreachable!()
-            };
             let b = desc.tensor_bytes();
-            copy_one_tensor(k, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.k_off..desc.k_off + b]);
-            copy_one_tensor(v, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.v_off..desc.v_off + b]);
+            match ls {
+                &VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. } => {
+                    copy_one_tensor_f16(k, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.k_off..desc.k_off + b]);
+                    copy_one_tensor_f16(v, cap, head_stride_slots, sliding, desc, &mut kv_buf[desc.v_off..desc.v_off + b]);
+                }
+                &VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. } => {
+                    copy_q8g32_planes_to_hex_buf(
+                        k, k_sc, desc.n_kv, desc.head_dim, cap, head_stride_slots, sliding, desc.cap, desc.sliding, pos, &mut kv_buf[desc.k_off..desc.k_off + b],
+                    );
+                    copy_q8g32_planes_to_hex_buf(
+                        v, v_sc, desc.n_kv, desc.head_dim, cap, head_stride_slots, sliding, desc.cap, desc.sliding, pos, &mut kv_buf[desc.v_off..desc.v_off + b],
+                    );
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
@@ -833,16 +1088,37 @@ pub fn build_gemma4_hexagon_vhf_layers<'a>(
             ));
         }
         let live_slots = if d.sliding { pos.min(d.cap) } else { pos };
-        layers.push(VhfLayerRef::Kv {
-            n_kv: d.n_kv,
-            head_dim: d.head_dim,
-            cap: d.cap,
-            head_stride_slots: d.cap,
-            live_slots,
-            sliding: d.sliding,
-            k: &kv_buf[d.k_off..d.k_off + b],
-            v: &kv_buf[d.v_off..d.v_off + b],
-        });
+        match d.format {
+            KvFormat::F16 => {
+                layers.push(VhfLayerRef::Kv {
+                    n_kv: d.n_kv,
+                    head_dim: d.head_dim,
+                    cap: d.cap,
+                    head_stride_slots: d.cap,
+                    live_slots,
+                    sliding: d.sliding,
+                    k: &kv_buf[d.k_off..d.k_off + b],
+                    v: &kv_buf[d.v_off..d.v_off + b],
+                });
+            }
+            KvFormat::Q8G32 => {
+                let q_bytes = d.n_kv * d.cap * d.head_dim;
+                let sc_off = d.scale_offset();
+                let sc_bytes = d.n_kv * d.cap * (d.head_dim / 32) * 2;
+                layers.push(VhfLayerRef::KvQ8 {
+                    n_kv: d.n_kv,
+                    head_dim: d.head_dim,
+                    cap: d.cap,
+                    head_stride_slots: d.cap,
+                    live_slots,
+                    sliding: d.sliding,
+                    k: &kv_buf[d.k_off..d.k_off + q_bytes],
+                    v: &kv_buf[d.v_off..d.v_off + q_bytes],
+                    k_sc: &kv_buf[d.k_off + sc_off..d.k_off + sc_off + sc_bytes],
+                    v_sc: &kv_buf[d.v_off + sc_off..d.v_off + sc_off + sc_bytes],
+                });
+            }
+        }
     }
     Ok(layers)
 }
@@ -910,9 +1186,16 @@ pub fn export_gemma4_kv_from_hexagon_buf(
         return Ok(());
     }
 
-    struct Task<'a> {
-        src: &'a [u8],
-        dst: &'a mut [u16],
+    enum Task<'a> {
+        F16 {
+            src: &'a [u8],
+            dst: &'a mut [u16],
+        },
+        Q8Dequant {
+            src: &'a [u8],
+            desc: HexagonKvLayerDesc,
+            dst: &'a mut [u16],
+        },
     }
     const SLOT_CHUNK: usize = 512;
     let mut small = Vec::with_capacity(layout.len() * 4);
@@ -920,32 +1203,47 @@ pub fn export_gemma4_kv_from_hexagon_buf(
     for (ls, &desc) in out.layers.iter_mut().zip(layout.iter()) {
         let LayerState::Kv(kv) = ls else { unreachable!() };
         let b = desc.tensor_bytes();
-        let hd = desc.head_dim;
-        let head_elems = desc.cap * hd;
-        let live_slots = if desc.sliding { pos.min(desc.cap) } else { pos };
         let k_src = &kv_buf[desc.k_off..desc.k_off + b];
         let v_src = &kv_buf[desc.v_off..desc.v_off + b];
         let target = if desc.sliding { &mut small } else { &mut big };
-        for (src_all, dst_all) in [(k_src, kv.k.as_mut_slice()), (v_src, kv.v.as_mut_slice())] {
-            for (h, dst_h) in dst_all.chunks_exact_mut(head_elems).enumerate() {
-                let s_base = h * head_elems * 2;
-                let mut d_rem = &mut dst_h[..live_slots * hd];
-                let mut s0 = 0usize;
-                while s0 < live_slots {
-                    let chunk = (live_slots - s0).min(SLOT_CHUNK);
-                    let elems = chunk * hd;
-                    let (d_c, d_rest) = d_rem.split_at_mut(elems);
-                    d_rem = d_rest;
-                    target.push(Task {
-                        src: &src_all[s_base + s0 * hd * 2..s_base + (s0 + chunk) * hd * 2],
-                        dst: d_c,
-                    });
-                    s0 += chunk;
+        match desc.format {
+            KvFormat::F16 => {
+                let hd = desc.head_dim;
+                let head_elems = desc.cap * hd;
+                let live_slots = if desc.sliding { pos.min(desc.cap) } else { pos };
+                for (src_all, dst_all) in [(k_src, kv.k.as_mut_slice()), (v_src, kv.v.as_mut_slice())] {
+                    for (h, dst_h) in dst_all.chunks_exact_mut(head_elems).enumerate() {
+                        let s_base = h * head_elems * 2;
+                        let mut d_rem = &mut dst_h[..live_slots * hd];
+                        let mut s0 = 0usize;
+                        while s0 < live_slots {
+                            let chunk = (live_slots - s0).min(SLOT_CHUNK);
+                            let elems = chunk * hd;
+                            let (d_c, d_rest) = d_rem.split_at_mut(elems);
+                            d_rem = d_rest;
+                            target.push(Task::F16 {
+                                src: &src_all[s_base + s0 * hd * 2..s_base + (s0 + chunk) * hd * 2],
+                                dst: d_c,
+                            });
+                            s0 += chunk;
+                        }
+                    }
                 }
+            }
+            KvFormat::Q8G32 => {
+                target.push(Task::Q8Dequant { src: k_src, desc, dst: kv.k.as_mut_slice() });
+                target.push(Task::Q8Dequant { src: v_src, desc, dst: kv.v.as_mut_slice() });
             }
         }
     }
     small.append(&mut big);
+
+    let run_task = |t: Task<'_>| match t {
+        Task::F16 { src, dst } => unpack_hvx_vhf_to_linear_f16(src, dst),
+        Task::Q8Dequant { src, desc, dst } => {
+            dequantize_hex_q8_buf_to_f16(src, desc.n_kv, desc.head_dim, desc.cap, desc.sliding, pos, dst);
+        }
+    };
 
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -954,13 +1252,16 @@ pub fn export_gemma4_kv_from_hexagon_buf(
         .min(small.len().max(1));
     if n_threads <= 1 {
         for t in small {
-            unpack_hvx_vhf_to_linear_f16(t.src, t.dst);
+            run_task(t);
         }
     } else {
         let mut buckets: Vec<Vec<Task<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
         let mut loads = vec![0usize; n_threads];
         for t in small.into_iter().rev() {
-            let w = t.dst.len();
+            let w = match &t {
+                Task::F16 { dst, .. } => dst.len(),
+                Task::Q8Dequant { desc, .. } => desc.n_kv * pos.min(desc.cap) * desc.head_dim,
+            };
             let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
             loads[bi] += w;
             buckets[bi].push(t);
@@ -969,7 +1270,151 @@ pub fn export_gemma4_kv_from_hexagon_buf(
             for bucket in buckets {
                 s.spawn(move || {
                     for t in bucket {
-                        unpack_hvx_vhf_to_linear_f16(t.src, t.dst);
+                        run_task(t);
+                    }
+                });
+            }
+        });
+    }
+
+    Ok(())
+}
+
+/// Pure byte-buffer export of Gemma 4 Hexagon `Q8_G32` KV bytes into [`HandoffState`] with
+/// [`LayerState::KvQ8`] layers (zero dequantization).
+pub fn export_gemma4_kv_q8_from_hexagon_buf(
+    kv_buf: &[u8],
+    layout: &[HexagonKvLayerDesc],
+    pos: usize,
+    logits: &[f32],
+    out: &mut HandoffState,
+) -> Result<(), String> {
+    for (l, desc) in layout.iter().enumerate() {
+        if desc.format != KvFormat::Q8G32 {
+            return Err(format!(
+                "gemma4 hexagon q8 export: layer {l} format is {:?}, expected Q8G32",
+                desc.format
+            ));
+        }
+        if desc.head_dim == 0 || desc.head_dim % 64 != 0 {
+            return Err(format!(
+                "gemma4 hexagon q8 export: layer {l} head_dim {} must be a positive multiple of 64",
+                desc.head_dim
+            ));
+        }
+        if !desc.sliding && pos > desc.cap {
+            return Err(format!(
+                "gemma4 hexagon q8 export: full layer {l} pos {pos} > cap {}",
+                desc.cap
+            ));
+        }
+        let b = desc.tensor_bytes();
+        if desc.k_off.checked_add(b).map_or(true, |end| end > kv_buf.len())
+            || desc.v_off.checked_add(b).map_or(true, |end| end > kv_buf.len())
+        {
+            return Err(format!(
+                "gemma4 hexagon q8 export: layer {l} offsets ({}, {}) + {b} exceed kv_buf len {}",
+                desc.k_off,
+                desc.v_off,
+                kv_buf.len()
+            ));
+        }
+    }
+
+    out.arch.clear();
+    out.arch.push_str("gemma4");
+    out.pos = pos;
+    out.rope_delta = 0;
+    out.logits.resize(logits.len(), 0.0);
+    out.logits.copy_from_slice(logits);
+
+    out.layers.truncate(layout.len());
+    for (l, desc) in layout.iter().enumerate() {
+        if l < out.layers.len() {
+            match &mut out.layers[l] {
+                LayerState::KvQ8(kv) => kv.reshape(desc.n_kv, desc.head_dim, desc.cap, desc.sliding),
+                slot => {
+                    *slot = LayerState::KvQ8(KvLayerQ8::new(
+                        desc.n_kv,
+                        desc.head_dim,
+                        desc.cap,
+                        desc.sliding,
+                    ))
+                }
+            }
+        } else {
+            out.layers.push(LayerState::KvQ8(KvLayerQ8::new(
+                desc.n_kv,
+                desc.head_dim,
+                desc.cap,
+                desc.sliding,
+            )));
+        }
+    }
+
+    if pos == 0 || layout.is_empty() {
+        return Ok(());
+    }
+
+    struct Task<'a> {
+        src: &'a [u8],
+        desc: HexagonKvLayerDesc,
+        dst_q: &'a mut [u8],
+        dst_sc: &'a mut [u16],
+    }
+    let mut jobs = Vec::with_capacity(layout.len() * 2);
+    for (ls, &desc) in out.layers.iter_mut().zip(layout.iter()) {
+        let LayerState::KvQ8(kv) = ls else { unreachable!() };
+        let b = desc.tensor_bytes();
+        jobs.push(Task {
+            src: &kv_buf[desc.k_off..desc.k_off + b],
+            desc,
+            dst_q: kv.k.as_mut_slice(),
+            dst_sc: kv.k_sc.as_mut_slice(),
+        });
+        jobs.push(Task {
+            src: &kv_buf[desc.v_off..desc.v_off + b],
+            desc,
+            dst_q: kv.v.as_mut_slice(),
+            dst_sc: kv.v_sc.as_mut_slice(),
+        });
+    }
+
+    let run = |t: Task<'_>| {
+        export_hex_q8_buf_to_planes(
+            t.src,
+            t.desc.n_kv,
+            t.desc.head_dim,
+            t.desc.cap,
+            t.desc.sliding,
+            pos,
+            t.dst_q,
+            t.dst_sc,
+        );
+    };
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(4)
+        .min(jobs.len().max(1));
+    if n_threads <= 1 {
+        for t in jobs {
+            run(t);
+        }
+    } else {
+        let mut buckets: Vec<Vec<Task<'_>>> = (0..n_threads).map(|_| Vec::new()).collect();
+        let mut loads = vec![0usize; n_threads];
+        for t in jobs {
+            let w = t.desc.n_kv * pos.min(t.desc.cap) * t.desc.head_dim;
+            let bi = loads.iter().enumerate().min_by_key(|&(_, &l)| l).unwrap().0;
+            loads[bi] += w;
+            buckets[bi].push(t);
+        }
+        std::thread::scope(|s| {
+            for bucket in buckets {
+                s.spawn(move || {
+                    for t in bucket {
+                        run(t);
                     }
                 });
             }
@@ -1041,8 +1486,21 @@ fn validate_mtp_kv_range(
     Ok(())
 }
 
-/// Unpack raw HVX `Vhf` bytes `[sw_k, sw_v, fl_k, fl_v]` (each `[slot_idx][head][hd*2B]`, as
-/// produced by DSP Method 25) into `f32` `[slot, kv_heads, head_dim]` in `out`.
+/// Packed per-(slot, head) byte width produced by DSP Method 25 (`op_read_gemma4_mtp_kv`).
+#[inline]
+fn gemma4_mtp_kv_raw_row_bytes(fmt: KvFormat, head_dim: usize) -> usize {
+    match fmt {
+        KvFormat::Q8G32 => head_dim + (head_dim / 32) * 2,
+        KvFormat::F16 => head_dim * 2,
+    }
+}
+
+/// Unpack raw Method 25 bytes `[sw_k, sw_v, fl_k, fl_v]` (each `[slot_idx][head]`) into `f32`
+/// `[slot, kv_heads, head_dim]` in `out`.
+///
+/// - `KvFormat::F16`: each row is `hd * 2` bytes in HVX `Vhf` lane layout.
+/// - `KvFormat::Q8G32`: each row is `hd` bytes of `i8` quants immediately followed by
+///   `(hd / 32) * 2` bytes (`hd / 16`) of LE FP16 scales (`row_bytes = hd + hd / 16`).
 pub fn unpack_gemma4_mtp_kv_raw(
     raw: &[u8],
     sw_desc: &HexagonKvLayerDesc,
@@ -1050,10 +1508,17 @@ pub fn unpack_gemma4_mtp_kv_raw(
     n_slots: usize,
     out: &mut MtpKvSlots,
 ) -> Result<(), String> {
+    if sw_desc.format != fl_desc.format {
+        return Err(format!(
+            "gemma4 read_mtp_kv: sliding format {:?} != full format {:?}",
+            sw_desc.format, fl_desc.format
+        ));
+    }
+    let fmt = sw_desc.format;
     let sw_elems = n_slots * sw_desc.n_kv * sw_desc.head_dim;
     let fl_elems = n_slots * fl_desc.n_kv * fl_desc.head_dim;
-    let sw_bytes = sw_elems * 2;
-    let fl_bytes = fl_elems * 2;
+    let sw_bytes = n_slots * sw_desc.n_kv * gemma4_mtp_kv_raw_row_bytes(fmt, sw_desc.head_dim);
+    let fl_bytes = n_slots * fl_desc.n_kv * gemma4_mtp_kv_raw_row_bytes(fmt, fl_desc.head_dim);
     let need_bytes = 2 * (sw_bytes + fl_bytes);
     if raw.len() < need_bytes {
         return Err(format!(
@@ -1066,24 +1531,51 @@ pub fn unpack_gemma4_mtp_kv_raw(
     out.full_k.resize(fl_elems, 0.0f32);
     out.full_v.resize(fl_elems, 0.0f32);
 
-    let mut tmp_f16 = vec![0u16; sw_desc.head_dim.max(fl_desc.head_dim)];
     let mut off = 0usize;
-
-    for (dst, n_kv, hd) in [
-        (out.sliding_k.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
-        (out.sliding_v.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
-        (out.full_k.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
-        (out.full_v.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
-    ] {
-        let row_bytes = hd * 2;
-        let row_f16 = &mut tmp_f16[..hd];
-        for s in 0..n_slots {
-            for h in 0..n_kv {
-                unpack_hvx_vhf_to_linear_f16(&raw[off..off + row_bytes], row_f16);
-                off += row_bytes;
-                let base = (s * n_kv + h) * hd;
-                for d in 0..hd {
-                    dst[base + d] = f16_to_f32(row_f16[d]);
+    match fmt {
+        KvFormat::F16 => {
+            let mut tmp_f16 = vec![0u16; sw_desc.head_dim.max(fl_desc.head_dim)];
+            for (dst, n_kv, hd) in [
+                (out.sliding_k.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
+                (out.sliding_v.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
+                (out.full_k.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
+                (out.full_v.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
+            ] {
+                let row_bytes = hd * 2;
+                let row_f16 = &mut tmp_f16[..hd];
+                for s in 0..n_slots {
+                    for h in 0..n_kv {
+                        unpack_hvx_vhf_to_linear_f16(&raw[off..off + row_bytes], row_f16);
+                        off += row_bytes;
+                        let base = (s * n_kv + h) * hd;
+                        for d in 0..hd {
+                            dst[base + d] = f16_to_f32(row_f16[d]);
+                        }
+                    }
+                }
+            }
+        }
+        KvFormat::Q8G32 => {
+            for (dst, n_kv, hd) in [
+                (out.sliding_k.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
+                (out.sliding_v.as_mut_slice(), sw_desc.n_kv, sw_desc.head_dim),
+                (out.full_k.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
+                (out.full_v.as_mut_slice(), fl_desc.n_kv, fl_desc.head_dim),
+            ] {
+                let sc_row_bytes = (hd / 32) * 2;
+                for s in 0..n_slots {
+                    for h in 0..n_kv {
+                        let q_row = &raw[off..off + hd];
+                        off += hd;
+                        let sc_row = &raw[off..off + sc_row_bytes];
+                        off += sc_row_bytes;
+                        let base = (s * n_kv + h) * hd;
+                        crate::dequantize_q8g32_row_to_f32(
+                            q_row,
+                            sc_row,
+                            &mut dst[base..base + hd],
+                        );
+                    }
                 }
             }
         }
@@ -1092,7 +1584,7 @@ pub fn unpack_gemma4_mtp_kv_raw(
 }
 
 /// Pure byte-buffer extraction of Gemma 4 MTP KV slots for positions `[from, to)` directly from
-/// a Hexagon `kv_buf` (head-major HVX `Vhf` FP16). Used by host tests and bulk/fallback reads.
+/// a Hexagon `kv_buf` (head-major HVX `Vhf` FP16 or `Q8_G32`). Used by host tests and bulk/fallback reads.
 pub fn read_gemma4_mtp_kv_from_buf(
     kv_buf: &[u8],
     layout: &[HexagonKvLayerDesc],
@@ -1134,18 +1626,40 @@ pub fn read_gemma4_mtp_kv_from_buf(
     let mut extract_layer = |desc: &HexagonKvLayerDesc, is_v: bool, dst: &mut [f32]| {
         let base_off = if is_v { desc.v_off } else { desc.k_off };
         let hd = desc.head_dim;
-        let row_bytes = hd * 2;
-        let head_bytes = desc.cap * row_bytes;
-        let row_f16 = &mut tmp_f16[..hd];
-        for s in 0..n_slots {
-            let p = from + s;
-            let phys = if desc.sliding { p % desc.cap } else { p };
-            for h in 0..desc.n_kv {
-                let src_off = base_off + h * head_bytes + phys * row_bytes;
-                unpack_hvx_vhf_to_linear_f16(&kv_buf[src_off..src_off + row_bytes], row_f16);
-                let dst_base = (s * desc.n_kv + h) * hd;
-                for d in 0..hd {
-                    dst[dst_base + d] = f16_to_f32(row_f16[d]);
+        match desc.format {
+            KvFormat::F16 => {
+                let row_bytes = hd * 2;
+                let head_bytes = desc.cap * row_bytes;
+                let row_f16 = &mut tmp_f16[..hd];
+                for s in 0..n_slots {
+                    let p = from + s;
+                    let phys = if desc.sliding { p % desc.cap } else { p };
+                    for h in 0..desc.n_kv {
+                        let src_off = base_off + h * head_bytes + phys * row_bytes;
+                        unpack_hvx_vhf_to_linear_f16(&kv_buf[src_off..src_off + row_bytes], row_f16);
+                        let dst_base = (s * desc.n_kv + h) * hd;
+                        for d in 0..hd {
+                            dst[dst_base + d] = f16_to_f32(row_f16[d]);
+                        }
+                    }
+                }
+            }
+            KvFormat::Q8G32 => {
+                let sc_base = base_off + desc.scale_offset();
+                let sc_row_bytes = (hd / 32) * 2;
+                for s in 0..n_slots {
+                    let p = from + s;
+                    let phys = if desc.sliding { p % desc.cap } else { p };
+                    for h in 0..desc.n_kv {
+                        let q_off = base_off + (h * desc.cap + phys) * hd;
+                        let sc_off = sc_base + (h * desc.cap + phys) * sc_row_bytes;
+                        let dst_base = (s * desc.n_kv + h) * hd;
+                        dequantize_q8g32_row_to_f32(
+                            &kv_buf[q_off..q_off + hd],
+                            &kv_buf[sc_off..sc_off + sc_row_bytes],
+                            &mut dst[dst_base..dst_base + hd],
+                        );
+                    }
                 }
             }
         }
@@ -1160,16 +1674,14 @@ pub fn read_gemma4_mtp_kv_from_buf(
 unsafe impl Send for Gemma4HexagonModel {}
 unsafe impl Sync for Gemma4HexagonModel {}
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// [`Gemma4HexagonModel`] plus its active [`Gemma4HexagonSession`] (layer weight slabs,
-/// optional `lm_head` and `ple_model_proj` slabs, metadata slab, and KV cache).
-/// Performs zero FastRPC or `rpcmem` allocations.
-pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
-    let cfg = weights.load_gemma4_config()?;
+/// Metadata-only breakdown of Gemma 4 static mapped DSP weights:
+/// `(slabs_bytes, optional_lm_head_bytes, ple_mp_plus_meta_bytes)`.
+fn gemma4_static_weight_breakdown(
+    weights: &WeightSource,
+    cfg: &Gemma4Config,
+) -> Result<(u64, u64, u64), String> {
     let first_shared = cfg.first_kv_shared_layer();
-    let (_, kv_total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, max_ctx);
-
-    let mut total = kv_total_bytes as u64;
+    let mut slabs_bytes = 0u64;
     let mut num_slabs = 0usize;
     let mut start = 0usize;
     while start < cfg.num_hidden_layers {
@@ -1230,12 +1742,12 @@ pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
                 )?;
             }
         }
-        total = total.saturating_add(align_up(cursor, 4096));
+        slabs_bytes = slabs_bytes.saturating_add(align_up(cursor, 4096));
         num_slabs += 1;
         start = end;
     }
 
-    // Optional statically-mapped lm_head ("embed").
+    let mut lm_head_bytes = 0u64;
     if std::env::var_os("AEGON_CPU_LM_HEAD").is_none()
         && weights.hadamard_log2("embed") == 0
         && !weights.is_q2_g32("embed")
@@ -1249,11 +1761,11 @@ pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
             weights.q4_soa_size_bytes("embed")
         };
         if let Ok(sz) = sz_res {
-            total = total.saturating_add(align_up(sz as u64, 4096));
+            lm_head_bytes = align_up(sz as u64, 4096);
         }
     }
 
-    // Optional statically-mapped ple_model_proj.
+    let mut aux_static_bytes = 0u64;
     let ple_total_rows = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input;
     if ple_total_rows > 0
         && weights.hadamard_log2("ple_model_proj") == 0
@@ -1269,25 +1781,212 @@ pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
             weights.q4_soa_size_bytes("ple_model_proj")
         };
         if let Ok(sz) = sz_res {
-            total = total.saturating_add(align_up(sz as u64, 4096));
+            aux_static_bytes = aux_static_bytes.saturating_add(align_up(sz as u64, 4096));
         }
     }
 
-    // Static metadata rpcmem slab.
     let descs_bytes = num_slabs * std::mem::size_of::<SlabDesc>();
     let fn_off = align_up(descs_bytes as u64, 128);
     let fn_bytes = (cfg.hidden_size * std::mem::size_of::<f32>()) as u64;
     let pn_off = align_up(fn_off + fn_bytes, 128);
     let pn_bytes = (cfg.hidden_size_per_layer_input * std::mem::size_of::<f32>()) as u64;
-    total = total.saturating_add(align_up(pn_off + pn_bytes, 4096));
+    aux_static_bytes = aux_static_bytes.saturating_add(align_up(pn_off + pn_bytes, 4096));
 
-    Ok(total)
+    Ok((slabs_bytes, lm_head_bytes, aux_static_bytes))
+}
+
+/// Fail early when Gemma 4's mandatory mapped DSP memory (weight slabs + KV cache + dynamic VA
+/// reserve) exceeds the 32-bit CDSP VA window.
+pub fn check_gemma4_hexagon_memory_budget_with_reserve(
+    weight_slab_bytes: u64,
+    kv_total_bytes: u64,
+    va_reserve_bytes: u64,
+) -> Result<(), String> {
+    let required = weight_slab_bytes
+        .saturating_add(kv_total_bytes)
+        .saturating_add(va_reserve_bytes);
+    if required > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        return Err(format!(
+            "Gemma 4 requires {:.2} GiB of Hexagon mapped rpcmem ({:.2} GiB weights + {:.2} GiB KV + {:.2} GiB VA reserve), \
+             exceeding the ~{:.2} GiB 32-bit CDSP address window; reduce max_ctx or use the Vulkan or CPU backend",
+            required as f64 / gib,
+            weight_slab_bytes as f64 / gib,
+            kv_total_bytes as f64 / gib,
+            va_reserve_bytes as f64 / gib,
+            HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / gib,
+        ));
+    }
+    Ok(())
+}
+
+/// Convenience wrapper for [`check_gemma4_hexagon_memory_budget_with_reserve`] using the default
+/// 64 MiB speculative dynamic VA reserve.
+pub fn check_gemma4_hexagon_memory_budget(
+    weight_slab_bytes: u64,
+    kv_total_bytes: u64,
+) -> Result<(), String> {
+    check_gemma4_hexagon_memory_budget_with_reserve(
+        weight_slab_bytes,
+        kv_total_bytes,
+        64 * 1024 * 1024,
+    )
+}
+
+/// Largest Gemma 4 context (multiple of 256) whose mapped DSP memory fits inside
+/// [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] together with weights, metadata, `drafter_reserve_bytes`,
+/// and the commit `737e722` dynamic VA reserve. Optional DSP `lm_head` is excluded (falls back
+/// to CPU `lm_head` when it does not fit). Metadata-only (zero weight reads or allocations).
+pub fn max_hexagon_ctx(
+    weights: &WeightSource,
+    fmt: KvFormat,
+    drafter_reserve_bytes: u64,
+) -> Result<usize, String> {
+    let cfg = weights.load_gemma4_config()?;
+    let (slabs_bytes, _lm_head_bytes, aux_static_bytes) =
+        gemma4_static_weight_breakdown(weights, &cfg)?;
+    let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+        cfg.vocab_size,
+        cfg.hidden_size,
+        cfg.hidden_size,
+        4,
+        32,
+        hex_speculative_enabled(),
+        dsp_va_reserve_env_override_mb(),
+    );
+    let fixed_bytes = slabs_bytes
+        .saturating_add(aux_static_bytes)
+        .saturating_add(va_reserve)
+        .saturating_add(drafter_reserve_bytes);
+    let ceiling = max_ctx_ceiling(weights, fmt);
+    Ok(binary_search_max_ctx(ceiling, |ctx| {
+        let (_, kv_bytes) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, ctx, fmt);
+        fixed_bytes.saturating_add(kv_bytes as u64) <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+    }))
+}
+
+/// Largest Gemma 4 context (multiple of 256, `<= max_hexagon_ctx(weights, fmt, 0)`) for which
+/// optional DSP `lm_head` mapping is still attempted by [`Gemma4HexagonModel::load`] and counted
+/// by [`planned_gemma4_hexagon_bytes_with_format`]. Metadata-only.
+pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
+    let cfg = weights.load_gemma4_config()?;
+    let (slabs_bytes, lm_head_bytes, aux_static_bytes) =
+        gemma4_static_weight_breakdown(weights, &cfg)?;
+    let max_fit = max_hexagon_ctx(weights, fmt, 0)?;
+    if max_fit == 0 || lm_head_bytes == 0 {
+        return Ok(0);
+    }
+    let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+        cfg.vocab_size,
+        cfg.hidden_size,
+        cfg.hidden_size,
+        4,
+        32,
+        hex_speculative_enabled(),
+        dsp_va_reserve_env_override_mb(),
+    );
+    let (_, legacy_2k_fp_kv) = compute_gemma4_hexagon_kv_layout_with_format(
+        &cfg,
+        crate::HEXAGON_LEGACY_DEFAULT_CTX,
+        KvFormat::F16,
+    );
+    Ok(binary_search_max_ctx(max_fit, |ctx| {
+        let (_, kv_bytes) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, ctx, fmt);
+        let mandatory = slabs_bytes
+            .saturating_add(aux_static_bytes)
+            .saturating_add(kv_bytes as u64);
+        crate::should_try_dsp_lm_head(
+            mandatory,
+            lm_head_bytes,
+            va_reserve,
+            kv_bytes as u64,
+            legacy_2k_fp_kv as u64,
+        )
+    }))
+}
+
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Gemma4HexagonModel`] plus its active [`Gemma4HexagonSession`] for an explicit [`KvFormat`].
+pub fn planned_gemma4_hexagon_bytes_with_format(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> Result<u64, String> {
+    let cfg = weights.load_gemma4_config()?;
+    let (_, kv_total_bytes) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, max_ctx, fmt);
+    let (_, legacy_2k_fp_kv) = compute_gemma4_hexagon_kv_layout_with_format(
+        &cfg,
+        crate::HEXAGON_LEGACY_DEFAULT_CTX,
+        KvFormat::F16,
+    );
+    let (slabs_bytes, lm_head_bytes, aux_static_bytes) =
+        gemma4_static_weight_breakdown(weights, &cfg)?;
+    let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+        cfg.vocab_size,
+        cfg.hidden_size,
+        cfg.hidden_size,
+        4,
+        32,
+        hex_speculative_enabled(),
+        dsp_va_reserve_env_override_mb(),
+    );
+    let mandatory = slabs_bytes
+        .saturating_add(aux_static_bytes)
+        .saturating_add(kv_total_bytes as u64);
+    let use_dsp_lm = crate::should_try_dsp_lm_head(
+        mandatory,
+        lm_head_bytes,
+        va_reserve,
+        kv_total_bytes as u64,
+        legacy_2k_fp_kv as u64,
+    );
+    Ok(mandatory.saturating_add(if use_dsp_lm { lm_head_bytes } else { 0 }))
+}
+
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Gemma4HexagonModel`] plus its active [`Gemma4HexagonSession`] (layer weight slabs,
+/// optional `lm_head` and `ple_model_proj` slabs, metadata slab, and KV cache).
+/// Performs zero FastRPC or `rpcmem` allocations.
+pub fn planned_gemma4_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    let fmt = hex_kv_format_from_env()?;
+    planned_gemma4_hexagon_bytes_with_format(weights, max_ctx, fmt)
 }
 
 impl Gemma4HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let kv_format = hex_kv_format_from_env()?;
         let cfg = weights.load_gemma4_config()?;
-        let planned = planned_gemma4_hexagon_bytes(&weights, max_ctx)?;
+        if max_ctx == 0 {
+            return Err("gemma4 hexagon: max_ctx must be > 0".into());
+        }
+        let max_fit = max_hexagon_ctx(&weights, kv_format, 0)?;
+        if max_ctx > max_fit {
+            let mode = match kv_format {
+                KvFormat::Q8G32 => "q8",
+                KvFormat::F16 => "fp",
+            };
+            return Err(format!(
+                "gemma4 hexagon: requested max_ctx {max_ctx} exceeds 32-bit DSP VA / {mode} kernel limit (largest that fits: {max_fit})"
+            ));
+        }
+        let (slabs_est, _, aux_est) = gemma4_static_weight_breakdown(&weights, &cfg)?;
+        let (_, kv_total_bytes_est) =
+            compute_gemma4_hexagon_kv_layout_with_format(&cfg, max_ctx, kv_format);
+        let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+            cfg.vocab_size,
+            cfg.hidden_size,
+            cfg.hidden_size,
+            4,
+            32,
+            hex_speculative_enabled(),
+            dsp_va_reserve_env_override_mb(),
+        );
+        check_gemma4_hexagon_memory_budget_with_reserve(
+            slabs_est.saturating_add(aux_est),
+            kv_total_bytes_est as u64,
+            va_reserve,
+        )?;
+        let planned = planned_gemma4_hexagon_bytes_with_format(&weights, max_ctx, kv_format)?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
 
@@ -1310,7 +2009,9 @@ impl Gemma4HexagonModel {
 
         // Compute KV cache byte layout for all non-shared producer layers (0..first_kv_shared_layer)
         let first_shared = cfg.first_kv_shared_layer();
-        let (kv_layout, kv_total_bytes) = compute_gemma4_hexagon_kv_layout(&cfg, max_ctx);
+        let (kv_layout, kv_total_bytes) =
+            compute_gemma4_hexagon_kv_layout_with_format(&cfg, max_ctx, kv_format);
+        let kv_fmt_u32 = hex_kv_format_to_dsp_u32(kv_format, false);
         let kv_offsets: Vec<(u32, u32, u32)> = kv_layout
             .iter()
             .map(|d| (d.k_off as u32, d.v_off as u32, d.cap as u32))
@@ -1586,6 +2287,7 @@ impl Gemma4HexagonModel {
                 slab_dsp_va: dsp_va as u32,
                 kv_dsp_va: 0,
                 sliding_window: cfg.sliding_window as u32,
+                kv_format: kv_fmt_u32,
                 layers: descs,
             };
             slabs.push(RpcSlab {
@@ -1629,6 +2331,22 @@ impl Gemma4HexagonModel {
             };
             if let Ok(sz) = sz_res {
                 let alloc_sz = align_up(sz as u64, 4096) as usize;
+                let (_, legacy_2k_fp_kv) = compute_gemma4_hexagon_kv_layout_with_format(
+                    &cfg,
+                    crate::HEXAGON_LEGACY_DEFAULT_CTX,
+                    KvFormat::F16,
+                );
+                let mandatory = slabs_est
+                    .saturating_add(aux_est)
+                    .saturating_add(kv_total_bytes as u64);
+                let try_dsp_lm = crate::should_try_dsp_lm_head(
+                    mandatory,
+                    alloc_sz as u64,
+                    va_reserve,
+                    kv_total_bytes as u64,
+                    legacy_2k_fp_kv as u64,
+                );
+                if try_dsp_lm {
                 if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
                     let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
                     let ok = if lm_head_is_q3 {
@@ -1671,6 +2389,7 @@ impl Gemma4HexagonModel {
                     } else {
                         rpc.free_rpcmem(ptr);
                     }
+                }
                 }
             }
         }
@@ -1885,6 +2604,7 @@ impl Gemma4HexagonModel {
             meta_ple_norm_off,
             kv_layout,
             kv_total_bytes,
+            kv_format,
             max_ctx,
             final_norm,
             ple_proj_norm,
@@ -1892,6 +2612,12 @@ impl Gemma4HexagonModel {
             inv_freq_full,
             ple_random,
         })
+    }
+
+    /// KV cache format selected at model load (`AEGON_HEX_KV`).
+    #[inline]
+    pub fn kv_format(&self) -> KvFormat {
+        self.kv_format
     }
 
     /// Whether the statically mapped DSP `lm_head` uses the word-striped layout.
@@ -2290,11 +3016,14 @@ impl Gemma4HexagonSession {
             return Ok(());
         }
 
-        // Fast path: DSP Method 25 copies only the requested slots directly from L2-hot kv_dsp_va
-        // (6-24 KB for 1-4 slots -> < 0.15 ms, avoiding a full 100+ MB KV cache flush).
+        // Fast path: DSP Method 25 copies only the requested slots directly from L2-hot
+        // kv_dsp_va (both F16 Vhf and Q8_G32, avoiding a full KV cache flush every draft round).
         if self.kv_dsp_va != 0 && n_slots <= 256 {
-            let sw_bytes = n_slots * sw_desc.n_kv * sw_desc.head_dim * 2;
-            let fl_bytes = n_slots * fl_desc.n_kv * fl_desc.head_dim * 2;
+            let fmt = self.model.kv_format;
+            let sw_bytes =
+                n_slots * sw_desc.n_kv * gemma4_mtp_kv_raw_row_bytes(fmt, sw_desc.head_dim);
+            let fl_bytes =
+                n_slots * fl_desc.n_kv * gemma4_mtp_kv_raw_row_bytes(fmt, fl_desc.head_dim);
             let need_bytes = 2 * (sw_bytes + fl_bytes);
             if self.mtp_kv_raw.len() < need_bytes {
                 self.mtp_kv_raw.resize(need_bytes, 0u8);
@@ -2314,6 +3043,7 @@ impl Gemma4HexagonSession {
                 from as u32,
                 to as u32,
                 (from % sw_desc.cap) as u32,
+                crate::hex_kv_format_to_dsp_u32(fmt, false),
             ];
             let mut args = [
                 RemoteArg {
@@ -3739,6 +4469,38 @@ impl KvStateHandoff for Gemma4HexagonSession {
         Ok(())
     }
 
+    fn accepts_q8_state(&self) -> bool {
+        self.model.kv_format == KvFormat::Q8G32
+    }
+
+    fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
+        if self.model.kv_format != KvFormat::Q8G32 {
+            return Ok(false);
+        }
+        let mut phases = HandoffPhaseTimings::default();
+        if self.pos > 0 {
+            let t_sync = std::time::Instant::now();
+            let mut sync_args = [RemoteArg {
+                buf: RemoteBuf { pv: self.kv_ptr.cast(), n_len: self.kv_size },
+            }];
+            self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
+            phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+        }
+        let t_cp = std::time::Instant::now();
+        let kv_slice = unsafe { std::slice::from_raw_parts(self.kv_ptr, self.kv_size) };
+        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
+        export_gemma4_kv_q8_from_hexagon_buf(
+            kv_slice,
+            &self.model.kv_layout,
+            self.pos,
+            logits,
+            out,
+        )?;
+        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
+        self.last_handoff_phases = phases;
+        Ok(true)
+    }
+
     fn supports_vhf_handoff(&self) -> bool {
         true
     }
@@ -3754,7 +4516,7 @@ impl KvStateHandoff for Gemma4HexagonSession {
                         head_dim: d.head_dim,
                         cap: d.cap,
                         sliding: d.sliding,
-                        format: aegon_core::handoff::KvFormat::F16,
+                        format: d.format,
                     })
                 })
                 .collect(),
@@ -4111,6 +4873,7 @@ mod tests {
             meta_ple_norm_off: 0,
             kv_layout,
             kv_total_bytes,
+            kv_format: KvFormat::F16,
             max_ctx: 32,
             final_norm: vec![1.0; cfg.hidden_size],
             ple_proj_norm: Vec::new(),
@@ -4171,6 +4934,156 @@ mod tests {
         assert!(exported5.logits.is_empty(), "empty-logit import must clear logits_valid");
 
         drop(sess);
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn gemma4_session_q8_handoff_trait_methods() {
+        use crate::fastrpc::test_va_rpc::TestVaGuard;
+        use aegon_core::format::{AegonWriter, ArchId};
+        use aegon_core::handoff::{LayerState, VhfLayerRef, f32_to_f16_fast};
+
+        let va = TestVaGuard::new(64 * 1024 * 1024);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_gemma4_q8_session_{}.aegon",
+            std::process::id()
+        ));
+        let cfg = Gemma4Config {
+            vocab_size: 32,
+            hidden_size: 256,
+            intermediate_size: 512,
+            use_double_wide_mlp: false,
+            num_hidden_layers: 2,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            head_dim: 64,
+            global_head_dim: 64,
+            sliding_window: 16,
+            num_kv_shared_layers: 0,
+            hidden_size_per_layer_input: 0,
+            vocab_size_per_layer_input: 0,
+            rms_norm_eps: 1e-6,
+            final_logit_softcapping: 30.0,
+            rope_theta_sliding: 10_000.0,
+            rope_theta_full: 1_000_000.0,
+            partial_rotary_factor_full: 1.0,
+            tie_word_embeddings: true,
+            bos_token_id: 2,
+            eos_token_ids: vec![1],
+            layer_types: vec![LayerType::Sliding, LayerType::Full],
+        };
+        {
+            let wr = AegonWriter::create(&tmp_path, ArchId::Gemma4Text, b"{}", b"").unwrap();
+            wr.finish().unwrap();
+        }
+        let tok_json = r#"{"normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+        let tok_bin = AegonTokenizer::compile_hf_json(tok_json.as_bytes()).unwrap();
+        let make_model = |fmt: KvFormat| {
+            let weights = WeightSource::open(&tmp_path).unwrap();
+            let tokenizer = AegonTokenizer::from_bytes(&tok_bin).unwrap();
+            let (kv_layout, kv_total_bytes) =
+                compute_gemma4_hexagon_kv_layout_with_format(&cfg, 32, fmt);
+            Arc::new(Gemma4HexagonModel {
+                weights,
+                cfg: cfg.clone(),
+                tokenizer,
+                rpc: Arc::clone(&va.rpc),
+                dsp_handle: 1,
+                vtcm_bytes: 0,
+                dsp_threads: 4,
+                power_vote_mask: 0,
+                slabs: Vec::new(),
+                lm_head_ptr: std::ptr::null_mut(),
+                lm_head_size: 0,
+                lm_head_dsp_va: 0,
+                lm_head_sc_off: 0,
+                lm_head_hi_off: 0,
+                lm_head_is_q3: false,
+                lm_head_striped: false,
+                ple_mp_ptr: std::ptr::null_mut(),
+                ple_mp_size: 0,
+                ple_mp_dsp_va: 0,
+                ple_mp_sc_off: 0,
+                ple_mp_hi_off: 0,
+                ple_mp_is_q3: false,
+                ple_mp_striped: false,
+                meta_ptr: std::ptr::null_mut(),
+                meta_size: 0,
+                meta_dsp_va: 0,
+                meta_final_norm_off: 0,
+                meta_ple_norm_off: 0,
+                kv_layout,
+                kv_total_bytes,
+                kv_format: fmt,
+                max_ctx: 32,
+                final_norm: vec![1.0; cfg.hidden_size],
+                ple_proj_norm: Vec::new(),
+                inv_freq_sliding: vec![1.0; cfg.head_dim / 2],
+                inv_freq_full: vec![1.0; cfg.global_head_dim / 2],
+                ple_random: false,
+            })
+        };
+
+        let mut fp_sess = Gemma4HexagonSession::new(make_model(KvFormat::F16), 32, 1).unwrap();
+        assert!(!fp_sess.accepts_q8_state());
+        assert!(
+            fp_sess
+                .vhf_layer_specs()
+                .unwrap()
+                .iter()
+                .all(|s| s.as_ref().unwrap().format == KvFormat::F16)
+        );
+
+        let mut q8_sess = Gemma4HexagonSession::new(make_model(KvFormat::Q8G32), 32, 1).unwrap();
+        assert!(q8_sess.accepts_q8_state());
+        assert!(
+            q8_sess
+                .vhf_layer_specs()
+                .unwrap()
+                .iter()
+                .all(|s| s.as_ref().unwrap().format == KvFormat::Q8G32)
+        );
+
+        // Build an FP16 HandoffState with non-trivial data and import into the Q8 session.
+        let mut st_fp = HandoffState::default();
+        fp_sess.export_state(&mut st_fp).unwrap();
+        st_fp.pos = 5;
+        st_fp.logits = (0..cfg.vocab_size).map(|i| i as f32 * 0.5).collect();
+        for layer in &mut st_fp.layers {
+            if let LayerState::Kv(kv) = layer {
+                for (i, w) in kv.k.iter_mut().enumerate() {
+                    *w = f32_to_f16_fast(((i % 37) as f32 - 18.0) * 0.125);
+                }
+                for (i, w) in kv.v.iter_mut().enumerate() {
+                    *w = f32_to_f16_fast(((i % 29) as f32 - 14.0) * 0.125);
+                }
+            }
+        }
+        q8_sess.import_state(&st_fp).unwrap();
+        assert_eq!(q8_sess.pos, 5);
+
+        let mut st_q8 = HandoffState::default();
+        q8_sess.export_state_q8(&mut st_q8).unwrap();
+        assert_eq!(st_q8.pos, 5);
+        assert_eq!(st_q8.logits, st_fp.logits);
+        assert!(st_q8.layers.iter().all(|l| matches!(l, LayerState::KvQ8 { .. })));
+
+        // Re-import Q8 state into Q8 session and verify VHF export exposes KvQ8 refs.
+        q8_sess.reset();
+        q8_sess.import_state(&st_q8).unwrap();
+        q8_sess
+            .export_vhf_with(None, &mut |view| {
+                assert_eq!(view.pos, 5);
+                assert_eq!(view.layers.len(), 2);
+                for l in view.layers {
+                    assert!(matches!(l, VhfLayerRef::KvQ8 { .. }));
+                }
+                Ok(Some(HandoffPhaseTimings::default()))
+            })
+            .unwrap();
+
+        drop(q8_sess);
+        drop(fp_sess);
         let _ = std::fs::remove_file(&tmp_path);
     }
 }

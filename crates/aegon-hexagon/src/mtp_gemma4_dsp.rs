@@ -28,7 +28,9 @@ use crate::gemma4_dsp::{
     Gemma4HexagonModel, Gemma4HexagonSession, HexagonKvLayerDesc, gemma4_mtp_kv_layer_indices,
 };
 use crate::mtp_qwen35_dsp::{MTP_MAX_DRAFT_K, RpcmemMapping};
-use crate::{MAT_DTYPE_Q4_G32, elapsed_ms, ticks_to_ms};
+use crate::{
+    MAT_DTYPE_Q4_G32, elapsed_ms, hex_kv_format_to_dsp_u32, hex_kv_max_ctx_cap, ticks_to_ms,
+};
 
 const DSP_METHOD_MTP: u32 = 31;
 const MTP_SUBOP_GEMMA4_DRAFT: u32 = 4;
@@ -115,7 +117,7 @@ pub(crate) struct MtpGemma4Desc {
     pub final_norm_off: u32,
     pub centroids_qs_off: u32,
     pub centroids_sc_off: u32,
-    pub reserved0: u32,
+    pub kv_format: u32,
 
     pub layers: [MtpGemma4LayerDesc; MTP_GEMMA4_MAX_LAYERS],
 }
@@ -667,6 +669,14 @@ impl Gemma4MtpDspDrafter {
                 fl_desc.n_kv, fl_desc.head_dim
             ));
         }
+        let max_cap = hex_kv_max_ctx_cap(model.kv_format());
+        if fl_desc.cap > max_cap {
+            return Err(format!(
+                "Gemma4MtpDspDrafter target full KV cap ({}) exceeds max supported ({max_cap}) for {:?}",
+                fl_desc.cap,
+                model.kv_format()
+            ));
+        }
 
         let t0 = Instant::now();
         let st = SafetensorsFile::open(dir.join("model.safetensors"))?;
@@ -838,7 +848,7 @@ impl Gemma4MtpDspDrafter {
             final_norm_off: self.layout.final_norm_off,
             centroids_qs_off: self.layout.centroids_qs_off,
             centroids_sc_off: self.layout.centroids_sc_off,
-            reserved0: 0,
+            kv_format: hex_kv_format_to_dsp_u32(self.model.kv_format(), false),
             layers,
         }
     }

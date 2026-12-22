@@ -15,8 +15,8 @@ use aegon_core::config::{DenseLayerKind, MoeFfnConfig, Qwen35Config};
 use aegon_core::dspark::{AuxHiddenChunk, AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink};
 use aegon_core::format::{DATA_ALIGN, DType, align_up};
 use aegon_core::handoff::{
-    HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
-    VhfLayerRef, VhfLayerSpec, VhfTransferView,
+    HandoffPhaseTimings, HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
+    RecurrentLayerState, VhfLayerRef, VhfLayerSpec, VhfTransferView, kv_q8_scale_offset,
 };
 use aegon_core::quant::{
     q3_g32_hi1_offset, q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset,
@@ -32,19 +32,23 @@ use aegon_cpu::pool::CpuPool;
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::qwen4_moe_dsp::{
     EXP_FMT_Q3_STRIPE, EXP_FMT_Q4_STRIPE, ExpertNames, HexagonExpertCache,
-    MAX_BATCH_LOOKAHEAD_EXPERTS, MoeExpertStore, Q4_LAYER_FLAG_KV_FP16, Q4_LAYER_FLAG_NO_QK_NORM,
-    Q4_LAYER_FLAG_NO_SHEXP_GATE, Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS, Q4_LAYER_FLAG_SHORTCONV,
-    Q4_LAYER_FLAG_STD_RESIDUAL, Q4_LAYER_FLAG_UNGATED_ATTN, Q4_PREFILL_MAX_B,
-    Q4_PREFILL_MISS_CHUNK, Q4P_FLAG_EXP_DN_Q4_STRIPE, Q4P_FLAG_EXP_Q3_STRIPE,
+    MAX_BATCH_LOOKAHEAD_EXPERTS, MoeExpertStore, Q4_LAYER_FLAG_KV_FP16, Q4_LAYER_FLAG_KV_Q8,
+    Q4_LAYER_FLAG_NO_QK_NORM, Q4_LAYER_FLAG_NO_SHEXP_GATE, Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS,
+    Q4_LAYER_FLAG_SHORTCONV, Q4_LAYER_FLAG_STD_RESIDUAL, Q4_LAYER_FLAG_UNGATED_ATTN,
+    Q4_PREFILL_MAX_B, Q4_PREFILL_MISS_CHUNK, Q4P_FLAG_EXP_DN_Q4_STRIPE, Q4P_FLAG_EXP_Q3_STRIPE,
     Q4P_FLAG_EXP_Q4_STRIPE, Qwen4ExpGroup, Qwen4LayerDesc, Qwen4MoeStepDesc, Qwen4PrefillDesc,
     Qwen4RouteOut, open_step_link_raw, run_miss_jobs, run_miss_jobs_in_scope, run_miss_jobs_opt,
     run_miss_jobs_opt_in_scope, sync_miss_ptrs_fastrpc,
 };
 use crate::step_link::{METHOD_STEP_LINK_SERVE, StepLink, StepLinkMem, cache_write_back};
 use crate::{
-    MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat_striped, hvx_stripe_enabled,
-    mat_dtype_at, mat_is_striped, merge_group_had, pack_had_log2, pack_mat_dtype,
-    pack_mat_striped, should_stripe_mat,
+    MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
+    binary_search_max_ctx, compute_dsp_dynamic_va_reserve_generic, copy_dsp_mat_striped,
+    copy_q8g32_planes_to_hex_buf, copy_q8g32_u16sc_to_hex_buf, dequantize_hex_q8_buf_to_f16,
+    dsp_va_reserve_env_override_mb, export_hex_q8_buf_to_planes, hex_kv_format_from_env,
+    hex_kv_snapshot_slot_bytes, hex_kv_tensor_bytes, hex_speculative_enabled, hvx_stripe_enabled,
+    mat_dtype_at, mat_is_striped, max_ctx_ceiling, merge_group_had, pack_had_log2, pack_mat_dtype,
+    pack_mat_striped, quantize_f16_to_hex_q8_buf, should_stripe_mat,
 };
 
 const MAX_SLAB_LAYERS: usize = 16;
@@ -69,16 +73,20 @@ pub fn max_verify_batch_for_config(cfg: &Qwen35Config) -> usize {
     }
 }
 
-/// Compute `(max_verify_batch, snap_step_stride, snap_total_bytes)` for `cfg` and `kv_capacity`.
-pub fn qwen35_snap_budget_bytes(cfg: &Qwen35Config, kv_capacity: usize) -> (usize, usize, u64) {
-    let state_layout = Qwen35HexStateLayout::from_config(cfg, kv_capacity);
-    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+/// Compute `(max_verify_batch, snap_step_stride, snap_total_bytes)` for `cfg`, `kv_capacity`, and `fmt`.
+pub fn qwen35_snap_budget_bytes_with_format(
+    cfg: &Qwen35Config,
+    kv_capacity: usize,
+    fmt: KvFormat,
+) -> (usize, usize, u64) {
+    let state_layout = Qwen35HexStateLayout::from_config_with_format(cfg, kv_capacity, fmt);
     let mut snap_cursor = 0u64;
     for off in &state_layout.layers {
         match *off {
             Qwen35HexLayerOff::FullAttn { .. } => {}
             Qwen35HexLayerOff::SlidingAttn { .. } => {
-                let slot_kv_bytes = (kv_dim * 2) as u64;
+                let slot_kv_bytes =
+                    hex_kv_snapshot_slot_bytes(fmt, cfg.num_key_value_heads, cfg.head_dim) as u64;
                 snap_cursor = align_up(snap_cursor, DATA_ALIGN);
                 snap_cursor += slot_kv_bytes;
                 snap_cursor = align_up(snap_cursor, DATA_ALIGN);
@@ -107,6 +115,12 @@ pub fn qwen35_snap_budget_bytes(cfg: &Qwen35Config, kv_capacity: usize) -> (usiz
         0
     };
     (max_b, snap_step_stride, snap_total_bytes)
+}
+
+/// Compute `(max_verify_batch, snap_step_stride, snap_total_bytes)` for `cfg` and `kv_capacity`
+/// in legacy `F16` (`Vhf`) format.
+pub fn qwen35_snap_budget_bytes(cfg: &Qwen35Config, kv_capacity: usize) -> (usize, usize, u64) {
+    qwen35_snap_budget_bytes_with_format(cfg, kv_capacity, KvFormat::F16)
 }
 
 /// Exact static CDSP mapped-VA footprint (`static_mapped_bytes`) accounted by `Qwen35HexagonModel::load`.
@@ -143,6 +157,7 @@ pub const QWEN35_SLAB_FLAG_GATED_ATTN: u32 = 1 << 1;
 pub const QWEN35_SLAB_FLAG_SANDWICH_NORM: u32 = 1 << 2;
 pub const QWEN35_SLAB_FLAG_HEAD_GATE: u32 = 1 << 3;
 pub const QWEN35_SLAB_FLAG_DUAL_ROPE: u32 = 1 << 4;
+pub const QWEN35_SLAB_FLAG_KV_Q8: u32 = 1 << 5;
 
 /// The DSP norm/residual/quant kernels only have a 256-element (8-group) tail for plain,
 /// unrotated Q4_G32 activations. Multi-format (Q3/Q2/striped Q4) and FWHT paths process
@@ -372,27 +387,46 @@ pub fn validate_qwen35_hexagon_config(cfg: &Qwen35Config) -> Result<(), String> 
 }
 
 /// Fail early before allocating gigabytes of rpcmem when mandatory mapped DSP memory
-/// (weight slabs + KV/DeltaNet state + verify snapshots) exceeds the 32-bit CDSP VA window.
+/// (weight slabs + KV/DeltaNet state + verify snapshots + dynamic VA reserve) exceeds the 32-bit
+/// CDSP VA window.
+pub fn check_qwen35_hexagon_memory_budget_with_reserve(
+    total_slab_bytes: u64,
+    state_total_bytes: u64,
+    snap_bytes: u64,
+    va_reserve_bytes: u64,
+) -> Result<(), String> {
+    let required = total_slab_bytes
+        .saturating_add(state_total_bytes)
+        .saturating_add(snap_bytes)
+        .saturating_add(va_reserve_bytes);
+    if required > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
+        let gib = 1024.0 * 1024.0 * 1024.0;
+        return Err(format!(
+            "model requires {:.2} GiB of Hexagon mapped rpcmem ({:.2} GiB weight slabs + {:.2} GiB state + {:.2} GiB VA reserve), \
+             exceeding the ~{:.2} GiB 32-bit CDSP address window; use the Vulkan or CPU backend for this model",
+            required as f64 / gib,
+            total_slab_bytes as f64 / gib,
+            state_total_bytes.saturating_add(snap_bytes) as f64 / gib,
+            va_reserve_bytes as f64 / gib,
+            HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / gib,
+        ));
+    }
+    Ok(())
+}
+
+/// Convenience wrapper for [`check_qwen35_hexagon_memory_budget_with_reserve`] using the default
+/// 64 MiB speculative dynamic VA reserve.
 pub fn check_qwen35_hexagon_memory_budget(
     total_slab_bytes: u64,
     state_total_bytes: u64,
     snap_bytes: u64,
 ) -> Result<(), String> {
-    let required = total_slab_bytes
-        .saturating_add(state_total_bytes)
-        .saturating_add(snap_bytes);
-    if required > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
-        let gib = 1024.0 * 1024.0 * 1024.0;
-        return Err(format!(
-            "model requires {:.2} GiB of Hexagon mapped rpcmem ({:.2} GiB weight slabs + {:.2} GiB state), \
-             exceeding the ~{:.2} GiB 32-bit CDSP address window; use the Vulkan or CPU backend for this model",
-            required as f64 / gib,
-            total_slab_bytes as f64 / gib,
-            state_total_bytes.saturating_add(snap_bytes) as f64 / gib,
-            HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / gib,
-        ));
-    }
-    Ok(())
+    check_qwen35_hexagon_memory_budget_with_reserve(
+        total_slab_bytes,
+        state_total_bytes,
+        snap_bytes,
+        64 * 1024 * 1024,
+    )
 }
 
 /// Byte offsets of one decoder layer's persistent state inside Hexagon's `state_ptr` rpcmem buffer.
@@ -421,6 +455,7 @@ pub struct Qwen35HexStateLayout {
     pub n_kv: usize,
     pub head_dim: usize,
     pub kv_capacity: usize,
+    pub format: KvFormat,
     pub conv_len: usize,
     pub s_len: usize,
     pub layers: Vec<Qwen35HexLayerOff>,
@@ -428,11 +463,16 @@ pub struct Qwen35HexStateLayout {
 }
 
 impl Qwen35HexStateLayout {
-    pub fn from_config(cfg: &Qwen35Config, kv_capacity: usize) -> Self {
+    pub fn from_config_with_format(
+        cfg: &Qwen35Config,
+        kv_capacity: usize,
+        format: KvFormat,
+    ) -> Self {
         let qkv_dim = cfg.ssm_qkv_dim();
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
         let conv_len = cfg.ssm_conv_kernel.saturating_sub(1) * qkv_dim;
         let s_len = cfg.ssm_num_v_heads * d_k * d_v;
         let sc_conv_len = cfg
@@ -446,7 +486,7 @@ impl Qwen35HexStateLayout {
         for l in 0..cfg.num_hidden_layers {
             match cfg.layer_kind(l) {
                 DenseLayerKind::FullAttn => {
-                    let bytes = (kv_capacity * kv_dim * 2) as u64;
+                    let bytes = hex_kv_tensor_bytes(format, false, n_kv, kv_capacity, hd) as u64;
                     st_cursor = align_up(st_cursor, DATA_ALIGN);
                     let k_off = st_cursor as usize;
                     st_cursor += bytes;
@@ -456,7 +496,7 @@ impl Qwen35HexStateLayout {
                     layers.push(Qwen35HexLayerOff::FullAttn { k_off, v_off });
                 }
                 DenseLayerKind::SlidingAttn => {
-                    let bytes = (sw * kv_dim * 2) as u64;
+                    let bytes = hex_kv_tensor_bytes(format, false, n_kv, sw, hd) as u64;
                     st_cursor = align_up(st_cursor, DATA_ALIGN);
                     let k_off = st_cursor as usize;
                     st_cursor += bytes;
@@ -491,9 +531,10 @@ impl Qwen35HexStateLayout {
         let total_bytes = align_up(st_cursor, 4096) as usize;
         Self {
             vocab_size: cfg.vocab_size,
-            n_kv: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
+            n_kv,
+            head_dim: hd,
             kv_capacity,
+            format,
             conv_len,
             s_len,
             layers,
@@ -501,14 +542,18 @@ impl Qwen35HexStateLayout {
         }
     }
 
+    pub fn from_config(cfg: &Qwen35Config, kv_capacity: usize) -> Self {
+        Self::from_config_with_format(cfg, kv_capacity, KvFormat::F16)
+    }
+
     #[inline]
     pub fn kv_tensor_bytes(&self) -> usize {
-        self.n_kv * self.kv_capacity * self.head_dim * 2
+        hex_kv_tensor_bytes(self.format, false, self.n_kv, self.kv_capacity, self.head_dim)
     }
 
     #[inline]
     pub fn kv_tensor_bytes_for_cap(&self, cap: usize) -> usize {
-        self.n_kv * cap * self.head_dim * 2
+        hex_kv_tensor_bytes(self.format, false, self.n_kv, cap, self.head_dim)
     }
 }
 
@@ -655,6 +700,43 @@ pub fn import_qwen35_state_into_bytes(
                     ));
                 }
             }
+            (Qwen35HexLayerOff::FullAttn { .. }, LayerState::KvQ8(kv)) => {
+                if layout.format != KvFormat::Q8G32 {
+                    return Err(format!(
+                        "handoff layer {l}: LayerState::KvQ8 rejected because target KV format is {:?}",
+                        layout.format
+                    ));
+                }
+                if kv.n_kv != layout.n_kv || kv.head_dim != layout.head_dim {
+                    return Err(format!(
+                        "handoff layer {l}: q8 kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
+                        kv.n_kv, kv.head_dim, layout.n_kv, layout.head_dim
+                    ));
+                }
+                if kv.sliding {
+                    return Err(format!(
+                        "handoff layer {l}: Qwen3.5 full-attention layer must be linear (sliding == false)"
+                    ));
+                }
+                if st.pos > kv.cap {
+                    return Err(format!("handoff layer {l}: pos {} exceeds kv.cap {}", st.pos, kv.cap));
+                }
+                let expected = kv.n_kv * kv.cap * kv.head_dim;
+                let sc_expected = expected / 32;
+                if kv.k.len() != expected
+                    || kv.v.len() != expected
+                    || kv.k_sc.len() != sc_expected
+                    || kv.v_sc.len() != sc_expected
+                {
+                    return Err(format!(
+                        "handoff layer {l}: q8 kv buffer len mismatch (k={}, v={}, k_sc={}, v_sc={}, expected=({expected},{sc_expected}))",
+                        kv.k.len(),
+                        kv.v.len(),
+                        kv.k_sc.len(),
+                        kv.v_sc.len()
+                    ));
+                }
+            }
             (Qwen35HexLayerOff::SlidingAttn { cap: exp_cap, .. }, LayerState::Kv(kv)) => {
                 if kv.n_kv != layout.n_kv || kv.head_dim != layout.head_dim {
                     return Err(format!(
@@ -662,10 +744,17 @@ pub fn import_qwen35_state_into_bytes(
                         kv.n_kv, kv.head_dim, layout.n_kv, layout.head_dim
                     ));
                 }
-                if !kv.sliding || kv.cap != *exp_cap {
+                if kv.sliding {
+                    if st.pos > kv.cap && kv.cap < *exp_cap {
+                        return Err(format!(
+                            "handoff layer {l}: sliding src cap {} < dst cap {exp_cap} at pos {}",
+                            kv.cap, st.pos
+                        ));
+                    }
+                } else if st.pos > kv.cap {
                     return Err(format!(
-                        "handoff layer {l}: sliding layer expects sliding=true cap={exp_cap}, got sliding={} cap={}",
-                        kv.sliding, kv.cap
+                        "handoff layer {l}: sliding linear src cap {} < pos {}",
+                        kv.cap, st.pos
                     ));
                 }
                 let expected = kv.n_kv * kv.cap * kv.head_dim;
@@ -674,6 +763,48 @@ pub fn import_qwen35_state_into_bytes(
                         "handoff layer {l}: sliding kv buffer len mismatch (k={}, v={}, expected={expected})",
                         kv.k.len(),
                         kv.v.len()
+                    ));
+                }
+            }
+            (Qwen35HexLayerOff::SlidingAttn { cap: exp_cap, .. }, LayerState::KvQ8(kv)) => {
+                if layout.format != KvFormat::Q8G32 {
+                    return Err(format!(
+                        "handoff layer {l}: LayerState::KvQ8 rejected because target KV format is {:?}",
+                        layout.format
+                    ));
+                }
+                if kv.n_kv != layout.n_kv || kv.head_dim != layout.head_dim {
+                    return Err(format!(
+                        "handoff layer {l}: sliding q8 kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
+                        kv.n_kv, kv.head_dim, layout.n_kv, layout.head_dim
+                    ));
+                }
+                if kv.sliding {
+                    if st.pos > kv.cap && kv.cap < *exp_cap {
+                        return Err(format!(
+                            "handoff layer {l}: sliding q8 src cap {} < dst cap {exp_cap} at pos {}",
+                            kv.cap, st.pos
+                        ));
+                    }
+                } else if st.pos > kv.cap {
+                    return Err(format!(
+                        "handoff layer {l}: sliding q8 linear src cap {} < pos {}",
+                        kv.cap, st.pos
+                    ));
+                }
+                let expected = kv.n_kv * kv.cap * kv.head_dim;
+                let sc_expected = expected / 32;
+                if kv.k.len() != expected
+                    || kv.v.len() != expected
+                    || kv.k_sc.len() != sc_expected
+                    || kv.v_sc.len() != sc_expected
+                {
+                    return Err(format!(
+                        "handoff layer {l}: sliding q8 kv buffer len mismatch (k={}, v={}, k_sc={}, v_sc={}, expected=({expected},{sc_expected}))",
+                        kv.k.len(),
+                        kv.v.len(),
+                        kv.k_sc.len(),
+                        kv.v_sc.len()
                     ));
                 }
             }
@@ -698,7 +829,7 @@ pub fn import_qwen35_state_into_bytes(
                 }
             }
             (Qwen35HexLayerOff::FullAttn { .. } | Qwen35HexLayerOff::SlidingAttn { .. }, _) => {
-                return Err(format!("handoff layer {l}: expected LayerState::Kv for attention"));
+                return Err(format!("handoff layer {l}: expected KV LayerState for attention"));
             }
             (Qwen35HexLayerOff::DeltaNet { .. } | Qwen35HexLayerOff::ShortConv { .. }, _) => {
                 return Err(format!("handoff layer {l}: expected LayerState::Recurrent for recurrent layer"));
@@ -715,7 +846,31 @@ pub fn import_qwen35_state_into_bytes(
     let pos = st.pos;
 
     enum Job<'a> {
-        KvHalf { src: &'a [u16], src_cap: usize, dst_cap: usize, live_slots: usize, dst_bytes: &'a mut [u8] },
+        KvF16 {
+            src: &'a [u16],
+            src_cap: usize,
+            src_sliding: bool,
+            dst_cap: usize,
+            dst_sliding: bool,
+            dst_bytes: &'a mut [u8],
+        },
+        KvQ8FromF16 {
+            src: &'a [u16],
+            src_cap: usize,
+            src_sliding: bool,
+            dst_cap: usize,
+            dst_sliding: bool,
+            dst_bytes: &'a mut [u8],
+        },
+        KvQ8FromQ8 {
+            src_q: &'a [u8],
+            src_sc: &'a [u16],
+            src_cap: usize,
+            src_sliding: bool,
+            dst_cap: usize,
+            dst_sliding: bool,
+            dst_bytes: &'a mut [u8],
+        },
         DeltaNet { conv_src: &'a [f32], s_src: &'a [f32], conv_dst: &'a mut [u8], s_dst: &'a mut [u8] },
         ShortConv { conv_src: &'a [f32], conv_dst: &'a mut [u8] },
     }
@@ -734,8 +889,28 @@ pub fn import_qwen35_state_into_bytes(
                 rest = tail;
                 cursor = *v_off + kv_bytes;
                 if pos > 0 {
-                    jobs.push(Job::KvHalf { src: &kv.k, src_cap: kv.cap, dst_cap, live_slots: pos, dst_bytes: k_dst });
-                    jobs.push(Job::KvHalf { src: &kv.v, src_cap: kv.cap, dst_cap, live_slots: pos, dst_bytes: v_dst });
+                    match layout.format {
+                        KvFormat::F16 => {
+                            jobs.push(Job::KvF16 { src: &kv.k, src_cap: kv.cap, src_sliding: false, dst_cap, dst_sliding: false, dst_bytes: k_dst });
+                            jobs.push(Job::KvF16 { src: &kv.v, src_cap: kv.cap, src_sliding: false, dst_cap, dst_sliding: false, dst_bytes: v_dst });
+                        }
+                        KvFormat::Q8G32 => {
+                            jobs.push(Job::KvQ8FromF16 { src: &kv.k, src_cap: kv.cap, src_sliding: false, dst_cap, dst_sliding: false, dst_bytes: k_dst });
+                            jobs.push(Job::KvQ8FromF16 { src: &kv.v, src_cap: kv.cap, src_sliding: false, dst_cap, dst_sliding: false, dst_bytes: v_dst });
+                        }
+                    }
+                }
+            }
+            (Qwen35HexLayerOff::FullAttn { k_off, v_off }, LayerState::KvQ8(kv)) => {
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(kv_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + kv_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(kv_bytes);
+                rest = tail;
+                cursor = *v_off + kv_bytes;
+                if pos > 0 {
+                    jobs.push(Job::KvQ8FromQ8 { src_q: &kv.k, src_sc: &kv.k_sc, src_cap: kv.cap, src_sliding: false, dst_cap, dst_sliding: false, dst_bytes: k_dst });
+                    jobs.push(Job::KvQ8FromQ8 { src_q: &kv.v, src_sc: &kv.v_sc, src_cap: kv.cap, src_sliding: false, dst_cap, dst_sliding: false, dst_bytes: v_dst });
                 }
             }
             (Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap }, LayerState::Kv(kv)) => {
@@ -746,10 +921,30 @@ pub fn import_qwen35_state_into_bytes(
                 let (v_dst, tail) = after_pad2.split_at_mut(sw_bytes);
                 rest = tail;
                 cursor = *v_off + sw_bytes;
-                let live = pos.min(*cap);
-                if live > 0 {
-                    jobs.push(Job::KvHalf { src: &kv.k, src_cap: kv.cap, dst_cap: *cap, live_slots: live, dst_bytes: k_dst });
-                    jobs.push(Job::KvHalf { src: &kv.v, src_cap: kv.cap, dst_cap: *cap, live_slots: live, dst_bytes: v_dst });
+                if pos > 0 {
+                    match layout.format {
+                        KvFormat::F16 => {
+                            jobs.push(Job::KvF16 { src: &kv.k, src_cap: kv.cap, src_sliding: kv.sliding, dst_cap: *cap, dst_sliding: true, dst_bytes: k_dst });
+                            jobs.push(Job::KvF16 { src: &kv.v, src_cap: kv.cap, src_sliding: kv.sliding, dst_cap: *cap, dst_sliding: true, dst_bytes: v_dst });
+                        }
+                        KvFormat::Q8G32 => {
+                            jobs.push(Job::KvQ8FromF16 { src: &kv.k, src_cap: kv.cap, src_sliding: kv.sliding, dst_cap: *cap, dst_sliding: true, dst_bytes: k_dst });
+                            jobs.push(Job::KvQ8FromF16 { src: &kv.v, src_cap: kv.cap, src_sliding: kv.sliding, dst_cap: *cap, dst_sliding: true, dst_bytes: v_dst });
+                        }
+                    }
+                }
+            }
+            (Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap }, LayerState::KvQ8(kv)) => {
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(*cap);
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(sw_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + sw_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(sw_bytes);
+                rest = tail;
+                cursor = *v_off + sw_bytes;
+                if pos > 0 {
+                    jobs.push(Job::KvQ8FromQ8 { src_q: &kv.k, src_sc: &kv.k_sc, src_cap: kv.cap, src_sliding: kv.sliding, dst_cap: *cap, dst_sliding: true, dst_bytes: k_dst });
+                    jobs.push(Job::KvQ8FromQ8 { src_q: &kv.v, src_sc: &kv.v_sc, src_cap: kv.cap, src_sliding: kv.sliding, dst_cap: *cap, dst_sliding: true, dst_bytes: v_dst });
                 }
             }
             (Qwen35HexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
@@ -782,20 +977,52 @@ pub fn import_qwen35_state_into_bytes(
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf { src, src_cap, dst_cap: layer_dst_cap, live_slots, dst_bytes } => {
+        Job::KvF16 { src, src_cap, src_sliding, dst_cap: layer_dst_cap, dst_sliding, dst_bytes } => {
             let row_bytes = hd * 2;
-            for h in 0..n_kv {
-                let src_head = h * src_cap * hd;
-                let dst_head = h * layer_dst_cap * row_bytes;
-                for p in 0..live_slots {
-                    let s_off = src_head + p * hd;
-                    let d_off = dst_head + p * row_bytes;
-                    vhf_pack_f16_row_to_le_bytes(
-                        &src[s_off..s_off + hd],
-                        &mut dst_bytes[d_off..d_off + row_bytes],
-                    );
+            let same_order = (src_cap == layer_dst_cap && src_sliding == dst_sliding)
+                || (!dst_sliding && !src_sliding);
+            if same_order {
+                let live_slots = if dst_sliding { pos.min(layer_dst_cap) } else { pos };
+                for h in 0..n_kv {
+                    let src_head = h * src_cap * hd;
+                    let dst_head = h * layer_dst_cap * row_bytes;
+                    for p in 0..live_slots {
+                        let s_off = src_head + p * hd;
+                        let d_off = dst_head + p * row_bytes;
+                        vhf_pack_f16_row_to_le_bytes(
+                            &src[s_off..s_off + hd],
+                            &mut dst_bytes[d_off..d_off + row_bytes],
+                        );
+                    }
+                }
+            } else {
+                let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
+                let start = if dst_sliding { src_start.max(pos.saturating_sub(layer_dst_cap)) } else { src_start };
+                for h in 0..n_kv {
+                    let src_head = h * src_cap * hd;
+                    let dst_head = h * layer_dst_cap * row_bytes;
+                    for p in start..pos {
+                        let ss = if src_sliding { p % src_cap } else { p };
+                        let ds = if dst_sliding { p % layer_dst_cap } else { p };
+                        let s_off = src_head + ss * hd;
+                        let d_off = dst_head + ds * row_bytes;
+                        vhf_pack_f16_row_to_le_bytes(
+                            &src[s_off..s_off + hd],
+                            &mut dst_bytes[d_off..d_off + row_bytes],
+                        );
+                    }
                 }
             }
+        }
+        Job::KvQ8FromF16 { src, src_cap, src_sliding, dst_cap: layer_dst_cap, dst_sliding, dst_bytes } => {
+            quantize_f16_to_hex_q8_buf(
+                src, n_kv, hd, src_cap, src_sliding, layer_dst_cap, dst_sliding, pos, dst_bytes,
+            );
+        }
+        Job::KvQ8FromQ8 { src_q, src_sc, src_cap, src_sliding, dst_cap: layer_dst_cap, dst_sliding, dst_bytes } => {
+            copy_q8g32_u16sc_to_hex_buf(
+                src_q, src_sc, n_kv, hd, src_cap, src_sliding, layer_dst_cap, dst_sliding, pos, dst_bytes,
+            );
         }
         Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             copy_f32_to_le_bytes(conv_src, conv_dst);
@@ -998,20 +1225,251 @@ pub fn export_qwen35_state_from_bytes(
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf { src_bytes, layer_cap, live_slots, dst } => {
-            let row_bytes = hd * 2;
-            for h in 0..n_kv {
-                let src_head = h * layer_cap * row_bytes;
-                let dst_head = h * layer_cap * hd;
-                for p in 0..live_slots {
-                    let s_off = src_head + p * row_bytes;
-                    let d_off = dst_head + p * hd;
-                    vhf_unpack_le_bytes_to_f16_row(
-                        &src_bytes[s_off..s_off + row_bytes],
-                        &mut dst[d_off..d_off + hd],
-                    );
+        Job::KvHalf { src_bytes, layer_cap, live_slots, dst } => match layout.format {
+            KvFormat::F16 => {
+                let row_bytes = hd * 2;
+                for h in 0..n_kv {
+                    let src_head = h * layer_cap * row_bytes;
+                    let dst_head = h * layer_cap * hd;
+                    for p in 0..live_slots {
+                        let s_off = src_head + p * row_bytes;
+                        let d_off = dst_head + p * hd;
+                        vhf_unpack_le_bytes_to_f16_row(
+                            &src_bytes[s_off..s_off + row_bytes],
+                            &mut dst[d_off..d_off + hd],
+                        );
+                    }
                 }
             }
+            KvFormat::Q8G32 => {
+                dequantize_hex_q8_buf_to_f16(src_bytes, n_kv, hd, layer_cap, false, live_slots, dst);
+            }
+        },
+        Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
+            copy_le_bytes_to_f32(conv_src, conv_dst);
+            copy_le_bytes_to_f32(s_src, s_dst);
+        }
+        Job::ShortConv { conv_src, conv_dst } => {
+            copy_le_bytes_to_f32(conv_src, conv_dst);
+        }
+    };
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(jobs.len().max(1));
+    if n_threads <= 1 {
+        for job in jobs {
+            run_job(job);
+        }
+    } else {
+        let queue = Mutex::new(jobs);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    while let Some(job) = queue.lock().unwrap().pop() {
+                        run_job(job);
+                    }
+                });
+            }
+        });
+    }
+
+    if logits.is_empty() {
+        out.logits.clear();
+    } else {
+        out.logits.resize(logits.len(), 0.0);
+        out.logits.copy_from_slice(logits);
+    }
+    Ok(())
+}
+
+/// Pure host-testable export from a `Q8_G32` Qwen3.5 Hexagon `state_ptr` buffer into
+/// [`HandoffState`] with [`LayerState::KvQ8`] layers (zero dequantization).
+pub fn export_qwen35_state_q8_from_bytes(
+    layout: &Qwen35HexStateLayout,
+    state_bytes: &[u8],
+    pos: usize,
+    logits: &[f32],
+    out: &mut HandoffState,
+) -> Result<(), String> {
+    if layout.format != KvFormat::Q8G32 {
+        return Err(format!(
+            "qwen35 hexagon q8 export: layout format is {:?}, expected Q8G32",
+            layout.format
+        ));
+    }
+    if layout.head_dim % 64 != 0 {
+        return Err(format!("Hexagon Q8 KV requires head_dim % 64 == 0, got {}", layout.head_dim));
+    }
+    if state_bytes.len() < layout.total_bytes {
+        return Err(format!(
+            "Hexagon state buffer too small: {} < {}",
+            state_bytes.len(),
+            layout.total_bytes
+        ));
+    }
+    if pos > layout.kv_capacity {
+        return Err(format!("pos {pos} exceeds Hexagon kv_capacity {}", layout.kv_capacity));
+    }
+    if !logits.is_empty() && logits.len() != layout.vocab_size {
+        return Err(format!(
+            "logits len mismatch: expected 0 or {}, got {}",
+            layout.vocab_size,
+            logits.len()
+        ));
+    }
+
+    let n_kv = layout.n_kv;
+    let hd = layout.head_dim;
+    let cap = layout.kv_capacity;
+    let kv_bytes = layout.kv_tensor_bytes();
+    let conv_bytes = layout.conv_len * 4;
+    let s_bytes = layout.s_len * 4;
+
+    out.arch.clear();
+    out.arch.push_str("qwen35");
+    out.pos = pos;
+    out.rope_delta = 0;
+
+    if out.layers.len() != layout.layers.len() {
+        out.layers.clear();
+        out.layers.reserve(layout.layers.len());
+        for off in &layout.layers {
+            match *off {
+                Qwen35HexLayerOff::FullAttn { .. } => {
+                    out.layers.push(LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, false)));
+                }
+                Qwen35HexLayerOff::SlidingAttn { cap: sw_cap, .. } => {
+                    out.layers.push(LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, sw_cap, true)));
+                }
+                Qwen35HexLayerOff::DeltaNet { .. } => {
+                    out.layers.push(LayerState::Recurrent(RecurrentLayerState {
+                        conv: vec![0.0; layout.conv_len],
+                        s: vec![0.0; layout.s_len],
+                    }));
+                }
+                Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
+                    out.layers.push(LayerState::Recurrent(RecurrentLayerState {
+                        conv: vec![0.0; conv_len],
+                        s: Vec::new(),
+                    }));
+                }
+            }
+        }
+    } else {
+        for (off, slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
+            match *off {
+                Qwen35HexLayerOff::FullAttn { .. } => match slot {
+                    LayerState::KvQ8(kv) => kv.reshape(n_kv, hd, cap, false),
+                    _ => *slot = LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, false)),
+                },
+                Qwen35HexLayerOff::SlidingAttn { cap: sw_cap, .. } => match slot {
+                    LayerState::KvQ8(kv) => kv.reshape(n_kv, hd, sw_cap, true),
+                    _ => *slot = LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, sw_cap, true)),
+                },
+                Qwen35HexLayerOff::DeltaNet { .. } => match slot {
+                    LayerState::Recurrent(r) => {
+                        r.conv.resize(layout.conv_len, 0.0);
+                        r.s.resize(layout.s_len, 0.0);
+                    }
+                    _ => {
+                        *slot = LayerState::Recurrent(RecurrentLayerState {
+                            conv: vec![0.0; layout.conv_len],
+                            s: vec![0.0; layout.s_len],
+                        });
+                    }
+                },
+                Qwen35HexLayerOff::ShortConv { conv_len, .. } => match slot {
+                    LayerState::Recurrent(r) => {
+                        r.conv.resize(conv_len, 0.0);
+                        r.s.clear();
+                    }
+                    _ => {
+                        *slot = LayerState::Recurrent(RecurrentLayerState {
+                            conv: vec![0.0; conv_len],
+                            s: Vec::new(),
+                        });
+                    }
+                },
+            }
+        }
+    }
+
+    enum Job<'a> {
+        KvQ8 {
+            src_bytes: &'a [u8],
+            layer_cap: usize,
+            sliding: bool,
+            dst_q: &'a mut [u8],
+            dst_sc: &'a mut [u16],
+        },
+        DeltaNet { conv_src: &'a [u8], s_src: &'a [u8], conv_dst: &'a mut [f32], s_dst: &'a mut [f32] },
+        ShortConv { conv_src: &'a [u8], conv_dst: &'a mut [f32] },
+    }
+
+    let mut jobs: Vec<Job<'_>> = Vec::with_capacity(layout.layers.len() * 2);
+    for (off, out_slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
+        match (off, out_slot) {
+            (Qwen35HexLayerOff::FullAttn { k_off, v_off }, LayerState::KvQ8(kv)) => {
+                if pos > 0 {
+                    jobs.push(Job::KvQ8 {
+                        src_bytes: &state_bytes[*k_off..*k_off + kv_bytes],
+                        layer_cap: cap,
+                        sliding: false,
+                        dst_q: &mut kv.k,
+                        dst_sc: &mut kv.k_sc,
+                    });
+                    jobs.push(Job::KvQ8 {
+                        src_bytes: &state_bytes[*v_off..*v_off + kv_bytes],
+                        layer_cap: cap,
+                        sliding: false,
+                        dst_q: &mut kv.v,
+                        dst_sc: &mut kv.v_sc,
+                    });
+                }
+            }
+            (Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap: sw_cap }, LayerState::KvQ8(kv)) => {
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(*sw_cap);
+                if pos > 0 {
+                    jobs.push(Job::KvQ8 {
+                        src_bytes: &state_bytes[*k_off..*k_off + sw_bytes],
+                        layer_cap: *sw_cap,
+                        sliding: true,
+                        dst_q: &mut kv.k,
+                        dst_sc: &mut kv.k_sc,
+                    });
+                    jobs.push(Job::KvQ8 {
+                        src_bytes: &state_bytes[*v_off..*v_off + sw_bytes],
+                        layer_cap: *sw_cap,
+                        sliding: true,
+                        dst_q: &mut kv.v,
+                        dst_sc: &mut kv.v_sc,
+                    });
+                }
+            }
+            (Qwen35HexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
+                jobs.push(Job::DeltaNet {
+                    conv_src: &state_bytes[*conv_off..*conv_off + conv_bytes],
+                    s_src: &state_bytes[*s_off..*s_off + s_bytes],
+                    conv_dst: &mut r.conv,
+                    s_dst: &mut r.s,
+                });
+            }
+            (Qwen35HexLayerOff::ShortConv { conv_off, conv_len }, LayerState::Recurrent(r)) => {
+                let sc_bytes = *conv_len * 4;
+                jobs.push(Job::ShortConv {
+                    conv_src: &state_bytes[*conv_off..*conv_off + sc_bytes],
+                    conv_dst: &mut r.conv,
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let run_job = |job: Job<'_>| match job {
+        Job::KvQ8 { src_bytes, layer_cap, sliding, dst_q, dst_sc } => {
+            export_hex_q8_buf_to_planes(src_bytes, n_kv, hd, layer_cap, sliding, pos, dst_q, dst_sc);
         }
         Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             copy_le_bytes_to_f32(conv_src, conv_dst);
@@ -1123,6 +1581,12 @@ pub fn import_qwen35_vhf_into_bytes(
                     v,
                 },
             ) => {
+                if layout.format != KvFormat::F16 {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::Kv F16, target expects {:?})",
+                        layout.format
+                    ));
+                }
                 if *n_kv != layout.n_kv || *head_dim != layout.head_dim {
                     return Err(format!(
                         "qwen35 hexagon vhf import: layer {l} kv shape mismatch ({n_kv},{head_dim}) != ({},{})",
@@ -1149,6 +1613,55 @@ pub fn import_qwen35_vhf_into_bytes(
                 }
             }
             (
+                Qwen35HexLayerOff::FullAttn { .. },
+                VhfLayerRef::KvQ8 {
+                    n_kv,
+                    head_dim,
+                    cap,
+                    head_stride_slots,
+                    live_slots,
+                    sliding,
+                    k,
+                    v,
+                    k_sc,
+                    v_sc,
+                },
+            ) => {
+                if layout.format != KvFormat::Q8G32 {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::KvQ8, target expects {:?})",
+                        layout.format
+                    ));
+                }
+                if *n_kv != layout.n_kv || *head_dim != layout.head_dim {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} q8 kv shape mismatch ({n_kv},{head_dim}) != ({},{})",
+                        layout.n_kv, layout.head_dim
+                    ));
+                }
+                if *sliding {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} full-attention must be linear (sliding == false)"
+                    ));
+                }
+                if pos > *cap || *live_slots < pos || *head_stride_slots < pos {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} pos={pos} exceeds cap={cap}/live={live_slots}/stride={head_stride_slots}"
+                    ));
+                }
+                let min_q = (*n_kv) * (*head_stride_slots) * (*head_dim);
+                let min_sc = (*n_kv) * (*head_stride_slots) * (*head_dim / 32) * 2;
+                if k.len() < min_q || v.len() < min_q || k_sc.len() < min_sc || v_sc.len() < min_sc {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} q8 bytes (k={},v={},k_sc={},v_sc={}) < expected (q={min_q}, sc={min_sc})",
+                        k.len(),
+                        v.len(),
+                        k_sc.len(),
+                        v_sc.len()
+                    ));
+                }
+            }
+            (
                 Qwen35HexLayerOff::SlidingAttn { cap: exp_cap, .. },
                 VhfLayerRef::Kv {
                     n_kv,
@@ -1161,18 +1674,30 @@ pub fn import_qwen35_vhf_into_bytes(
                     v,
                 },
             ) => {
+                if layout.format != KvFormat::F16 {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::Kv F16, target expects {:?})",
+                        layout.format
+                    ));
+                }
                 if *n_kv != layout.n_kv || *head_dim != layout.head_dim {
                     return Err(format!(
                         "qwen35 hexagon vhf import: layer {l} sliding kv shape mismatch ({n_kv},{head_dim}) != ({},{})",
                         layout.n_kv, layout.head_dim
                     ));
                 }
-                if !*sliding || *cap != *exp_cap {
+                if *sliding {
+                    if pos > *cap && *cap < *exp_cap {
+                        return Err(format!(
+                            "qwen35 hexagon vhf import: layer {l} sliding src cap {cap} < dst cap {exp_cap} at pos {pos}"
+                        ));
+                    }
+                } else if pos > *cap {
                     return Err(format!(
-                        "qwen35 hexagon vhf import: layer {l} sliding expects sliding=true cap={exp_cap}, got sliding={sliding} cap={cap}"
+                        "qwen35 hexagon vhf import: layer {l} sliding linear src cap {cap} < pos {pos}"
                     ));
                 }
-                let need = pos.min(*exp_cap);
+                let need = if *sliding { pos.min(*cap) } else { pos };
                 if *live_slots < need || *head_stride_slots < need {
                     return Err(format!(
                         "qwen35 hexagon vhf import: layer {l} sliding live={live_slots}/stride={head_stride_slots} < {need}"
@@ -1184,6 +1709,62 @@ pub fn import_qwen35_vhf_into_bytes(
                         "qwen35 hexagon vhf import: layer {l} sliding kv bytes ({},{}) < expected {min_bytes}",
                         k.len(),
                         v.len()
+                    ));
+                }
+            }
+            (
+                Qwen35HexLayerOff::SlidingAttn { cap: exp_cap, .. },
+                VhfLayerRef::KvQ8 {
+                    n_kv,
+                    head_dim,
+                    cap,
+                    head_stride_slots,
+                    live_slots,
+                    sliding,
+                    k,
+                    v,
+                    k_sc,
+                    v_sc,
+                },
+            ) => {
+                if layout.format != KvFormat::Q8G32 {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} format mismatch (got VhfLayerRef::KvQ8, target expects {:?})",
+                        layout.format
+                    ));
+                }
+                if *n_kv != layout.n_kv || *head_dim != layout.head_dim {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding q8 kv shape mismatch ({n_kv},{head_dim}) != ({},{})",
+                        layout.n_kv, layout.head_dim
+                    ));
+                }
+                if *sliding {
+                    if pos > *cap && *cap < *exp_cap {
+                        return Err(format!(
+                            "qwen35 hexagon vhf import: layer {l} sliding q8 src cap {cap} < dst cap {exp_cap} at pos {pos}"
+                        ));
+                    }
+                } else if pos > *cap {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding q8 linear src cap {cap} < pos {pos}"
+                    ));
+                }
+                let need = if *sliding { pos.min(*cap) } else { pos };
+                if *live_slots < need || *head_stride_slots < need {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding q8 live={live_slots}/stride={head_stride_slots} < {need}"
+                    ));
+                }
+                let min_q = (*n_kv) * (*head_stride_slots) * (*head_dim);
+                let min_sc = (*n_kv) * (*head_stride_slots) * (*head_dim / 32) * 2;
+                if k.len() < min_q || v.len() < min_q || k_sc.len() < min_sc || v_sc.len() < min_sc {
+                    return Err(format!(
+                        "qwen35 hexagon vhf import: layer {l} sliding q8 bytes (k={},v={},k_sc={},v_sc={}) < expected (q={min_q}, sc={min_sc})",
+                        k.len(),
+                        v.len(),
+                        k_sc.len(),
+                        v_sc.len()
                     ));
                 }
             }
@@ -1213,7 +1794,10 @@ pub fn import_qwen35_vhf_into_bytes(
                 }
             }
             (Qwen35HexLayerOff::FullAttn { .. } | Qwen35HexLayerOff::SlidingAttn { .. }, _) => {
-                return Err(format!("qwen35 hexagon vhf import: layer {l} expected VhfLayerRef::Kv"));
+                return Err(format!(
+                    "qwen35 hexagon vhf import: layer {l} expected KV view matching {:?}",
+                    layout.format
+                ));
             }
             (Qwen35HexLayerOff::DeltaNet { .. } | Qwen35HexLayerOff::ShortConv { .. }, _) => {
                 return Err(format!("qwen35 hexagon vhf import: layer {l} expected VhfLayerRef::Recurrent"));
@@ -1228,7 +1812,25 @@ pub fn import_qwen35_vhf_into_bytes(
     let row_bytes = hd * 2;
 
     enum Job<'a> {
-        KvHalf { src: &'a [u8], src_stride: usize, dst_cap: usize, live_slots: usize, dst: &'a mut [u8] },
+        KvF16 {
+            src: &'a [u8],
+            src_cap: usize,
+            src_stride: usize,
+            src_sliding: bool,
+            dst_cap: usize,
+            dst_sliding: bool,
+            dst: &'a mut [u8],
+        },
+        KvQ8 {
+            src_q: &'a [u8],
+            src_sc: &'a [u8],
+            src_cap: usize,
+            src_stride: usize,
+            src_sliding: bool,
+            dst_cap: usize,
+            dst_sliding: bool,
+            dst: &'a mut [u8],
+        },
         DeltaNet { conv_src: &'a [u8], s_src: &'a [u8], conv_dst: &'a mut [u8], s_dst: &'a mut [u8] },
         ShortConv { conv_src: &'a [u8], conv_dst: &'a mut [u8] },
     }
@@ -1241,7 +1843,7 @@ pub fn import_qwen35_vhf_into_bytes(
         match (off, ls) {
             (
                 Qwen35HexLayerOff::FullAttn { k_off, v_off },
-                VhfLayerRef::Kv { head_stride_slots, k, v, .. },
+                VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. },
             ) => {
                 let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
                 let (k_dst, after_k) = after_pad1.split_at_mut(kv_bytes);
@@ -1250,25 +1852,55 @@ pub fn import_qwen35_vhf_into_bytes(
                 rest = tail;
                 cursor = *v_off + kv_bytes;
                 if pos > 0 {
-                    jobs.push(Job::KvHalf { src: k, src_stride: *head_stride_slots, dst_cap, live_slots: pos, dst: k_dst });
-                    jobs.push(Job::KvHalf { src: v, src_stride: *head_stride_slots, dst_cap, live_slots: pos, dst: v_dst });
+                    jobs.push(Job::KvF16 { src: k, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap, dst_sliding: false, dst: k_dst });
+                    jobs.push(Job::KvF16 { src: v, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap, dst_sliding: false, dst: v_dst });
                 }
             }
             (
-                Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap },
-                VhfLayerRef::Kv { head_stride_slots, k, v, .. },
+                Qwen35HexLayerOff::FullAttn { k_off, v_off },
+                VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. },
             ) => {
-                let sw_bytes = layout.kv_tensor_bytes_for_cap(*cap);
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(kv_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + kv_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(kv_bytes);
+                rest = tail;
+                cursor = *v_off + kv_bytes;
+                if pos > 0 {
+                    jobs.push(Job::KvQ8 { src_q: k, src_sc: k_sc, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap, dst_sliding: false, dst: k_dst });
+                    jobs.push(Job::KvQ8 { src_q: v, src_sc: v_sc, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap, dst_sliding: false, dst: v_dst });
+                }
+            }
+            (
+                Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap: sw_cap },
+                VhfLayerRef::Kv { cap, head_stride_slots, sliding, k, v, .. },
+            ) => {
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(*sw_cap);
                 let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
                 let (k_dst, after_k) = after_pad1.split_at_mut(sw_bytes);
                 let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + sw_bytes));
                 let (v_dst, tail) = after_pad2.split_at_mut(sw_bytes);
                 rest = tail;
                 cursor = *v_off + sw_bytes;
-                let live = pos.min(*cap);
-                if live > 0 {
-                    jobs.push(Job::KvHalf { src: k, src_stride: *head_stride_slots, dst_cap: *cap, live_slots: live, dst: k_dst });
-                    jobs.push(Job::KvHalf { src: v, src_stride: *head_stride_slots, dst_cap: *cap, live_slots: live, dst: v_dst });
+                if pos > 0 {
+                    jobs.push(Job::KvF16 { src: k, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap: *sw_cap, dst_sliding: true, dst: k_dst });
+                    jobs.push(Job::KvF16 { src: v, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap: *sw_cap, dst_sliding: true, dst: v_dst });
+                }
+            }
+            (
+                Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap: sw_cap },
+                VhfLayerRef::KvQ8 { cap, head_stride_slots, sliding, k, v, k_sc, v_sc, .. },
+            ) => {
+                let sw_bytes = layout.kv_tensor_bytes_for_cap(*sw_cap);
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(sw_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + sw_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(sw_bytes);
+                rest = tail;
+                cursor = *v_off + sw_bytes;
+                if pos > 0 {
+                    jobs.push(Job::KvQ8 { src_q: k, src_sc: k_sc, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap: *sw_cap, dst_sliding: true, dst: k_dst });
+                    jobs.push(Job::KvQ8 { src_q: v, src_sc: v_sc, src_cap: *cap, src_stride: *head_stride_slots, src_sliding: *sliding, dst_cap: *sw_cap, dst_sliding: true, dst: v_dst });
                 }
             }
             (
@@ -1299,18 +1931,46 @@ pub fn import_qwen35_vhf_into_bytes(
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf { src, src_stride, dst_cap: layer_dst_cap, live_slots, dst } => {
-            if n_kv == 1 || (live_slots == layer_dst_cap && src_stride == layer_dst_cap) {
-                let bytes = n_kv * live_slots * row_bytes;
-                dst[..bytes].copy_from_slice(&src[..bytes]);
+        Job::KvF16 { src, src_cap, src_stride, src_sliding, dst_cap: layer_dst_cap, dst_sliding, dst } => {
+            let same_order = (src_cap == layer_dst_cap && src_sliding == dst_sliding)
+                || (!dst_sliding && !src_sliding);
+            if same_order {
+                let live_slots = if dst_sliding { pos.min(layer_dst_cap) } else { pos };
+                if n_kv == 1 || (live_slots == layer_dst_cap && src_stride == layer_dst_cap) {
+                    let bytes = n_kv * live_slots * row_bytes;
+                    dst[..bytes].copy_from_slice(&src[..bytes]);
+                } else {
+                    let copy_bytes = live_slots * row_bytes;
+                    for h in 0..n_kv {
+                        let so = h * src_stride * row_bytes;
+                        let d_o = h * layer_dst_cap * row_bytes;
+                        dst[d_o..d_o + copy_bytes].copy_from_slice(&src[so..so + copy_bytes]);
+                    }
+                }
             } else {
-                let copy_bytes = live_slots * row_bytes;
-                for h in 0..n_kv {
-                    let so = h * src_stride * row_bytes;
-                    let d_o = h * layer_dst_cap * row_bytes;
-                    dst[d_o..d_o + copy_bytes].copy_from_slice(&src[so..so + copy_bytes]);
+                let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
+                let start = if dst_sliding { src_start.max(pos.saturating_sub(layer_dst_cap)) } else { src_start };
+                let mut p = start;
+                while p < pos {
+                    let ss = if src_sliding { p % src_cap } else { p };
+                    let ds = if dst_sliding { p % layer_dst_cap } else { p };
+                    let max_s = if src_sliding { src_cap - ss } else { pos - p };
+                    let max_d = if dst_sliding { layer_dst_cap - ds } else { pos - p };
+                    let run = (pos - p).min(max_s).min(max_d);
+                    let run_bytes = run * row_bytes;
+                    for h in 0..n_kv {
+                        let so = (h * src_stride + ss) * row_bytes;
+                        let d_o = (h * layer_dst_cap + ds) * row_bytes;
+                        dst[d_o..d_o + run_bytes].copy_from_slice(&src[so..so + run_bytes]);
+                    }
+                    p += run;
                 }
             }
+        }
+        Job::KvQ8 { src_q, src_sc, src_cap, src_stride, src_sliding, dst_cap: layer_dst_cap, dst_sliding, dst } => {
+            copy_q8g32_planes_to_hex_buf(
+                src_q, src_sc, n_kv, hd, src_cap, src_stride, src_sliding, layer_dst_cap, dst_sliding, pos, dst,
+            );
         }
         Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             conv_dst.copy_from_slice(conv_src);
@@ -1371,31 +2031,69 @@ pub fn build_qwen35_hexagon_vhf_layers<'a>(
     let mut layers = Vec::with_capacity(layout.layers.len());
     for off in &layout.layers {
         match *off {
-            Qwen35HexLayerOff::FullAttn { k_off, v_off } => {
-                layers.push(VhfLayerRef::Kv {
-                    n_kv: layout.n_kv,
-                    head_dim: layout.head_dim,
-                    cap: layout.kv_capacity,
-                    head_stride_slots: layout.kv_capacity,
-                    live_slots: pos,
-                    sliding: false,
-                    k: &state_bytes[k_off..k_off + kv_bytes],
-                    v: &state_bytes[v_off..v_off + kv_bytes],
-                });
-            }
-            Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap } => {
-                let sw_bytes = layout.kv_tensor_bytes_for_cap(cap);
-                layers.push(VhfLayerRef::Kv {
-                    n_kv: layout.n_kv,
-                    head_dim: layout.head_dim,
-                    cap,
-                    head_stride_slots: cap,
-                    live_slots: pos.min(cap),
-                    sliding: true,
-                    k: &state_bytes[k_off..k_off + sw_bytes],
-                    v: &state_bytes[v_off..v_off + sw_bytes],
-                });
-            }
+            Qwen35HexLayerOff::FullAttn { k_off, v_off } => match layout.format {
+                KvFormat::F16 => {
+                    layers.push(VhfLayerRef::Kv {
+                        n_kv: layout.n_kv,
+                        head_dim: layout.head_dim,
+                        cap: layout.kv_capacity,
+                        head_stride_slots: layout.kv_capacity,
+                        live_slots: pos,
+                        sliding: false,
+                        k: &state_bytes[k_off..k_off + kv_bytes],
+                        v: &state_bytes[v_off..v_off + kv_bytes],
+                    });
+                }
+                KvFormat::Q8G32 => {
+                    let q_bytes = layout.n_kv * layout.kv_capacity * layout.head_dim;
+                    let sc_off = kv_q8_scale_offset(layout.n_kv, layout.kv_capacity, layout.head_dim);
+                    let sc_bytes = layout.n_kv * layout.kv_capacity * (layout.head_dim / 32) * 2;
+                    layers.push(VhfLayerRef::KvQ8 {
+                        n_kv: layout.n_kv,
+                        head_dim: layout.head_dim,
+                        cap: layout.kv_capacity,
+                        head_stride_slots: layout.kv_capacity,
+                        live_slots: pos,
+                        sliding: false,
+                        k: &state_bytes[k_off..k_off + q_bytes],
+                        v: &state_bytes[v_off..v_off + q_bytes],
+                        k_sc: &state_bytes[k_off + sc_off..k_off + sc_off + sc_bytes],
+                        v_sc: &state_bytes[v_off + sc_off..v_off + sc_off + sc_bytes],
+                    });
+                }
+            },
+            Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap } => match layout.format {
+                KvFormat::F16 => {
+                    let sw_bytes = layout.kv_tensor_bytes_for_cap(cap);
+                    layers.push(VhfLayerRef::Kv {
+                        n_kv: layout.n_kv,
+                        head_dim: layout.head_dim,
+                        cap,
+                        head_stride_slots: cap,
+                        live_slots: pos.min(cap),
+                        sliding: true,
+                        k: &state_bytes[k_off..k_off + sw_bytes],
+                        v: &state_bytes[v_off..v_off + sw_bytes],
+                    });
+                }
+                KvFormat::Q8G32 => {
+                    let q_bytes = layout.n_kv * cap * layout.head_dim;
+                    let sc_off = kv_q8_scale_offset(layout.n_kv, cap, layout.head_dim);
+                    let sc_bytes = layout.n_kv * cap * (layout.head_dim / 32) * 2;
+                    layers.push(VhfLayerRef::KvQ8 {
+                        n_kv: layout.n_kv,
+                        head_dim: layout.head_dim,
+                        cap,
+                        head_stride_slots: cap,
+                        live_slots: pos.min(cap),
+                        sliding: true,
+                        k: &state_bytes[k_off..k_off + q_bytes],
+                        v: &state_bytes[v_off..v_off + q_bytes],
+                        k_sc: &state_bytes[k_off + sc_off..k_off + sc_off + sc_bytes],
+                        v_sc: &state_bytes[v_off + sc_off..v_off + sc_off + sc_bytes],
+                    });
+                }
+            },
             Qwen35HexLayerOff::DeltaNet { conv_off, s_off } => {
                 layers.push(VhfLayerRef::Recurrent {
                     conv_bytes: &state_bytes[conv_off..conv_off + conv_bytes],
@@ -1613,11 +2311,11 @@ const _: () = assert!(std::mem::size_of::<Qwen35SlabDesc>() == 88 + MAX_SLAB_LAY
 const MAX_RESTORE_ENTRIES: usize = 64;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Qwen35RestoreEntry {
-    dst_off: u32,
-    src_off: u32,
-    n_bytes: u32,
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Qwen35RestoreEntry {
+    pub dst_off: u32,
+    pub src_off: u32,
+    pub n_bytes: u32,
 }
 
 #[repr(C)]
@@ -1837,13 +2535,86 @@ pub(crate) fn compute_q35_moe_max_prefill_batch(
     1
 }
 
-#[derive(Clone, Copy, Debug)]
-struct SlidingRestoreLayer {
-    kv_k_off: u32,
-    kv_v_off: u32,
-    snap_k_off: u32,
-    snap_v_off: u32,
-    cap: usize,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlidingRestoreLayer {
+    pub kv_k_off: u32,
+    pub kv_v_off: u32,
+    pub snap_k_off: u32,
+    pub snap_v_off: u32,
+    pub cap: usize,
+}
+
+/// Build DSP Method 18 restore entries for all sliding-window layers overwritten at `abs_pos`.
+///
+/// In `KvFormat::F16`: emits 2 entries per `(layer, head)` (K row, V row, `head_dim * 2` bytes).
+/// In `KvFormat::Q8G32`: emits 4 entries per `(layer, head)` (K q row + K scale row, V q row +
+/// V scale row), matching the Q8 snapshot layout in `COMMON.md`.
+pub fn build_sliding_restore_entries(
+    layers: &[SlidingRestoreLayer],
+    fmt: KvFormat,
+    n_kv: usize,
+    hd: usize,
+    abs_pos: usize,
+    out: &mut Vec<Qwen35RestoreEntry>,
+) {
+    out.clear();
+    for sl in layers {
+        if abs_pos < sl.cap {
+            continue;
+        }
+        let ring_slot = abs_pos % sl.cap;
+        match fmt {
+            KvFormat::F16 => {
+                let row_bytes = (hd * 2) as u32;
+                for head in 0..n_kv {
+                    let kv_off_bytes = ((head * sl.cap + ring_slot) * hd * 2) as u32;
+                    let sn_off_bytes = (head * hd * 2) as u32;
+                    out.push(Qwen35RestoreEntry {
+                        dst_off: sl.kv_k_off + kv_off_bytes,
+                        src_off: sl.snap_k_off + sn_off_bytes,
+                        n_bytes: row_bytes,
+                    });
+                    out.push(Qwen35RestoreEntry {
+                        dst_off: sl.kv_v_off + kv_off_bytes,
+                        src_off: sl.snap_v_off + sn_off_bytes,
+                        n_bytes: row_bytes,
+                    });
+                }
+            }
+            KvFormat::Q8G32 => {
+                let q_row_bytes = hd as u32;
+                let sc_row_bytes = ((hd / 32) * 2) as u32;
+                let kv_sc_base = kv_q8_scale_offset(n_kv, sl.cap, hd) as u32;
+                let sn_sc_base = kv_q8_scale_offset(n_kv, 1, hd) as u32;
+                for head in 0..n_kv {
+                    let kv_q_off = ((head * sl.cap + ring_slot) * hd) as u32;
+                    let sn_q_off = (head * hd) as u32;
+                    let kv_sc_off = kv_sc_base + ((head * sl.cap + ring_slot) * (hd / 32) * 2) as u32;
+                    let sn_sc_off = sn_sc_base + (head * (hd / 32) * 2) as u32;
+                    out.push(Qwen35RestoreEntry {
+                        dst_off: sl.kv_k_off + kv_q_off,
+                        src_off: sl.snap_k_off + sn_q_off,
+                        n_bytes: q_row_bytes,
+                    });
+                    out.push(Qwen35RestoreEntry {
+                        dst_off: sl.kv_k_off + kv_sc_off,
+                        src_off: sl.snap_k_off + sn_sc_off,
+                        n_bytes: sc_row_bytes,
+                    });
+                    out.push(Qwen35RestoreEntry {
+                        dst_off: sl.kv_v_off + kv_q_off,
+                        src_off: sl.snap_v_off + sn_q_off,
+                        n_bytes: q_row_bytes,
+                    });
+                    out.push(Qwen35RestoreEntry {
+                        dst_off: sl.kv_v_off + kv_sc_off,
+                        src_off: sl.snap_v_off + sn_sc_off,
+                        n_bytes: sc_row_bytes,
+                    });
+                }
+            }
+        }
+    }
 }
 
 pub struct Qwen35HexagonModel {
@@ -1869,6 +2640,7 @@ pub struct Qwen35HexagonModel {
     meta_size: usize,
     meta_dsp_va: u64,
     meta_final_norm_off: u32,
+    kv_format: KvFormat,
     state_layout: Qwen35HexStateLayout,
     state_total_bytes: usize,
     max_verify_batch: usize,
@@ -1886,15 +2658,22 @@ pub struct Qwen35HexagonModel {
 unsafe impl Send for Qwen35HexagonModel {}
 unsafe impl Sync for Qwen35HexagonModel {}
 
-/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
-/// [`Qwen35HexagonModel`] (Qwen3.5, GqaDense, LFM, Granite, or GqaDense-MoE such as MiniCPM5-15B)
-/// plus its active [`Qwen35HexagonSession`] (dense/MoE trunk slabs, optional `lm_head`, metadata,
-/// KV/recurrent state, verify snapshots, `StepLinkMem`, and MoE expert cache).
-/// Performs zero FastRPC or `rpcmem` allocations.
-pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
-    let cfg = weights.load_qwen35_config()?;
-    validate_qwen35_hexagon_config(&cfg)?;
-    validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
+struct Qwen35WeightBreakdown {
+    total_slab_bytes: u64,
+    lm_head_size: usize,
+    meta_size: usize,
+    has_moe: bool,
+    total_model_experts: usize,
+    slot_stride: u64,
+    floor_bytes: u64,
+    min_cache_bytes: u64,
+    max_model_bytes: u64,
+}
+
+fn qwen35_static_weight_breakdown(
+    weights: &WeightSource,
+    cfg: &Qwen35Config,
+) -> Result<Qwen35WeightBreakdown, String> {
     let lm_head_name = if cfg.tie_word_embeddings {
         "token_embd.weight"
     } else {
@@ -1908,37 +2687,6 @@ pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
     let hs = cfg.hidden_size;
     let sandwich_norm = cfg.conv_mix.as_ref().is_some_and(|m| m.sandwich_norm);
     let head_gate_enabled = cfg.conv_mix.as_ref().is_some_and(|m| m.head_gate);
-
-    let state_layout = Qwen35HexStateLayout::from_config(&cfg, max_ctx);
-    let mut snap_cursor = 0u64;
-    for off in &state_layout.layers {
-        match *off {
-            Qwen35HexLayerOff::FullAttn { .. } => {}
-            Qwen35HexLayerOff::SlidingAttn { .. } => {
-                let slot_kv_bytes = (kv_dim * 2) as u64;
-                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + slot_kv_bytes;
-                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + slot_kv_bytes;
-            }
-            Qwen35HexLayerOff::DeltaNet { .. } => {
-                let conv_bytes = (state_layout.conv_len * 4) as u64;
-                let s_bytes = (state_layout.s_len * 4) as u64;
-                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + conv_bytes;
-                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + s_bytes;
-            }
-            Qwen35HexLayerOff::ShortConv { conv_len, .. } => {
-                let conv_bytes = (conv_len * 4) as u64;
-                snap_cursor = align_up(snap_cursor, DATA_ALIGN) + conv_bytes;
-            }
-        }
-    }
-    let state_total_bytes = state_layout.total_bytes;
-    let max_verify_batch = max_verify_batch_for_config(&cfg);
-    let snap_step_stride = align_up(snap_cursor, DATA_ALIGN) as usize;
-    let snap_total_bytes = if snap_step_stride > 0 {
-        align_up(((max_verify_batch - 1) * snap_step_stride) as u64, 4096)
-    } else {
-        0
-    };
 
     let dense_layer_end = cfg
         .moe
@@ -2101,59 +2849,311 @@ pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
         0
     };
 
-    let static_mapped = qwen35_static_mapped_bytes(
+    let (total_model_experts, slot_stride, floor_bytes, min_cache_bytes, max_model_bytes) =
+        if has_moe {
+            let moe = cfg.moe.as_ref().unwrap();
+            let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
+            let total_exps = n_moe_layers.saturating_mul(moe.num_experts);
+            let stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
+            let floor_slots = (moe.top_k * 2).max(32).min(total_exps.max(1));
+            let floor_b = (floor_slots as u64).saturating_mul(stride);
+            let max_b = (total_exps as u64).saturating_mul(stride);
+            let min_b = MOE_MIN_EXPERT_CACHE_BYTES.max(floor_b).min(max_b);
+            (total_exps, stride, floor_b, min_b, max_b)
+        } else {
+            (0, 0, 0, 0, 0)
+        };
+
+    Ok(Qwen35WeightBreakdown {
         total_slab_bytes,
         lm_head_size,
         meta_size,
+        has_moe,
+        total_model_experts,
+        slot_stride,
+        floor_bytes,
+        min_cache_bytes,
+        max_model_bytes,
+    })
+}
+
+/// Largest Qwen3.5 / GqaDense / LFM / MiniCPM5 context (multiple of 256) whose mapped DSP memory
+/// fits inside [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] together with weights, verify snapshots,
+/// `StepLinkMem`, minimum MoE expert cache (for MoE models), `drafter_reserve_bytes`, and the
+/// commit `737e722` dynamic VA reserve. Metadata-only (zero weight reads or allocations).
+pub fn max_hexagon_ctx(
+    weights: &WeightSource,
+    fmt: KvFormat,
+    drafter_reserve_bytes: u64,
+) -> Result<usize, String> {
+    let cfg = weights.load_qwen35_config()?;
+    validate_qwen35_hexagon_config(&cfg)?;
+    validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
+    let wb = qwen35_static_weight_breakdown(weights, &cfg)?;
+    let max_b = max_verify_batch_for_config(&cfg);
+    let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+        cfg.vocab_size,
+        cfg.hidden_size,
+        cfg.hidden_size,
+        max_b,
+        Q4_PREFILL_MAX_B,
+        hex_speculative_enabled(),
+        dsp_va_reserve_env_override_mb(),
+    );
+    let step_link_bytes = if wb.has_moe {
+        align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096)
+    } else {
+        0
+    };
+    let include_lm = wb.has_moe;
+    let fixed_bytes = wb
+        .total_slab_bytes
+        .saturating_add(if include_lm { wb.lm_head_size as u64 } else { 0 })
+        .saturating_add(wb.meta_size as u64)
+        .saturating_add(step_link_bytes)
+        .saturating_add(wb.min_cache_bytes)
+        .saturating_add(va_reserve)
+        .saturating_add(drafter_reserve_bytes);
+    let ceiling = max_ctx_ceiling(weights, fmt);
+    Ok(binary_search_max_ctx(ceiling, |ctx| {
+        let st = Qwen35HexStateLayout::from_config_with_format(&cfg, ctx, fmt);
+        let (_, _, snap_bytes) = qwen35_snap_budget_bytes_with_format(&cfg, ctx, fmt);
+        fixed_bytes
+            .saturating_add(st.total_bytes as u64)
+            .saturating_add(snap_bytes)
+            <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+    }))
+}
+
+/// Largest Qwen3.5 / GqaDense / LFM / MiniCPM5 context (multiple of 256,
+/// `<= max_hexagon_ctx(weights, fmt, 0)`) for which optional DSP `lm_head` mapping is still
+/// attempted by [`Qwen35HexagonModel::load`] and counted by
+/// [`planned_qwen35_hexagon_bytes_with_format`]. Metadata-only.
+pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
+    let cfg = weights.load_qwen35_config()?;
+    validate_qwen35_hexagon_config(&cfg)?;
+    validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
+    let wb = qwen35_static_weight_breakdown(weights, &cfg)?;
+    let max_fit = max_hexagon_ctx(weights, fmt, 0)?;
+    if max_fit == 0 || wb.lm_head_size == 0 {
+        return Ok(0);
+    }
+    if wb.has_moe {
+        return Ok(max_fit);
+    }
+    let max_b = max_verify_batch_for_config(&cfg);
+    let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+        cfg.vocab_size,
+        cfg.hidden_size,
+        cfg.hidden_size,
+        max_b,
+        Q4_PREFILL_MAX_B,
+        hex_speculative_enabled(),
+        dsp_va_reserve_env_override_mb(),
+    );
+    let legacy_st = Qwen35HexStateLayout::from_config_with_format(
+        &cfg,
+        crate::HEXAGON_LEGACY_DEFAULT_CTX,
+        KvFormat::F16,
+    );
+    let (_, _, legacy_snap) = qwen35_snap_budget_bytes_with_format(
+        &cfg,
+        crate::HEXAGON_LEGACY_DEFAULT_CTX,
+        KvFormat::F16,
+    );
+    let legacy_state_kv = (legacy_st.total_bytes as u64).saturating_add(legacy_snap);
+    Ok(binary_search_max_ctx(max_fit, |ctx| {
+        let st = Qwen35HexStateLayout::from_config_with_format(&cfg, ctx, fmt);
+        let (_, _, snap_bytes) = qwen35_snap_budget_bytes_with_format(&cfg, ctx, fmt);
+        let state_kv = (st.total_bytes as u64).saturating_add(snap_bytes);
+        let mandatory = qwen35_static_mapped_bytes(
+            wb.total_slab_bytes,
+            0,
+            wb.meta_size,
+            st.total_bytes,
+            snap_bytes,
+            false,
+        );
+        crate::should_try_dsp_lm_head(
+            mandatory,
+            wb.lm_head_size as u64,
+            va_reserve,
+            state_kv,
+            legacy_state_kv,
+        )
+    }))
+}
+
+/// Metadata-only estimate of `(cache_slots, total_model_experts, slot_stride)` for a
+/// Qwen3.5/GqaDense MoE model at `(max_ctx, fmt)` inside the 32-bit CDSP VA window.
+/// Returns `Ok(None)` for dense models.
+pub fn estimate_qwen35_moe_expert_slots(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> Result<Option<(usize, usize, usize)>, String> {
+    let cfg = weights.load_qwen35_config()?;
+    validate_qwen35_hexagon_config(&cfg)?;
+    validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
+    let wb = qwen35_static_weight_breakdown(weights, &cfg)?;
+    if !wb.has_moe {
+        return Ok(None);
+    }
+    let st = Qwen35HexStateLayout::from_config_with_format(&cfg, max_ctx, fmt);
+    let (_, _, snap_bytes) = qwen35_snap_budget_bytes_with_format(&cfg, max_ctx, fmt);
+    let static_mapped = qwen35_static_mapped_bytes(
+        wb.total_slab_bytes,
+        wb.lm_head_size,
+        wb.meta_size,
+        st.total_bytes,
+        snap_bytes,
+        true,
+    );
+    const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
+    let free_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        .saturating_sub(static_mapped.saturating_add(RUNTIME_VA_HEADROOM));
+    let budget = free_va.min(wb.max_model_bytes);
+    let (full_slabs, per_slab, rem_slots) = crate::qwen4_moe_dsp::plan_expert_cache_slabs_for_va(
+        budget as usize,
+        wb.slot_stride as usize,
+        wb.total_model_experts,
+    );
+    let slots = full_slabs.saturating_mul(per_slab).saturating_add(rem_slots);
+    Ok(Some((slots, wb.total_model_experts, wb.slot_stride as usize)))
+}
+
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Qwen35HexagonModel`] plus its active [`Qwen35HexagonSession`] for an explicit [`KvFormat`].
+pub fn planned_qwen35_hexagon_bytes_with_format(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> Result<u64, String> {
+    let cfg = weights.load_qwen35_config()?;
+    validate_qwen35_hexagon_config(&cfg)?;
+    validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
+    let wb = qwen35_static_weight_breakdown(weights, &cfg)?;
+
+    let state_layout = Qwen35HexStateLayout::from_config_with_format(&cfg, max_ctx, fmt);
+    let (max_b, _, snap_total_bytes) = qwen35_snap_budget_bytes_with_format(&cfg, max_ctx, fmt);
+    let state_total_bytes = state_layout.total_bytes;
+
+    let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+        cfg.vocab_size,
+        cfg.hidden_size,
+        cfg.hidden_size,
+        max_b,
+        Q4_PREFILL_MAX_B,
+        hex_speculative_enabled(),
+        dsp_va_reserve_env_override_mb(),
+    );
+    let lm_head_effective = if wb.has_moe {
+        wb.lm_head_size
+    } else {
+        let base = qwen35_static_mapped_bytes(
+            wb.total_slab_bytes,
+            0,
+            wb.meta_size,
+            state_total_bytes,
+            snap_total_bytes,
+            false,
+        );
+        let legacy_st = Qwen35HexStateLayout::from_config_with_format(
+            &cfg,
+            crate::HEXAGON_LEGACY_DEFAULT_CTX,
+            KvFormat::F16,
+        );
+        let (_, _, legacy_snap) = qwen35_snap_budget_bytes_with_format(
+            &cfg,
+            crate::HEXAGON_LEGACY_DEFAULT_CTX,
+            KvFormat::F16,
+        );
+        let state_kv = (state_total_bytes as u64).saturating_add(snap_total_bytes);
+        let legacy_state_kv = (legacy_st.total_bytes as u64).saturating_add(legacy_snap);
+        if crate::should_try_dsp_lm_head(
+            base,
+            wb.lm_head_size as u64,
+            va_reserve,
+            state_kv,
+            legacy_state_kv,
+        ) {
+            wb.lm_head_size
+        } else {
+            0
+        }
+    };
+
+    let static_mapped = qwen35_static_mapped_bytes(
+        wb.total_slab_bytes,
+        lm_head_effective,
+        wb.meta_size,
         state_total_bytes,
         snap_total_bytes,
-        has_moe,
+        wb.has_moe,
     );
 
-    if has_moe {
-        let moe = cfg.moe.as_ref().unwrap();
-        let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
-        let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
-        let slot_stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
-        let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
-        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
-        let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
+    if wb.has_moe {
         const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
         let free_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
             .saturating_sub(static_mapped.saturating_add(RUNTIME_VA_HEADROOM));
         let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
         let desired = explicit
             .unwrap_or(free_va)
-            .max(slot_stride)
+            .max(wb.slot_stride)
             .min(free_va)
-            .min(max_model_bytes);
+            .min(wb.max_model_bytes);
         let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
             desired,
             explicit,
             static_mapped,
-            floor_bytes,
+            wb.floor_bytes,
             aegon_core::mem_guard::read_mem_available_bytes(),
             aegon_core::mem_guard::mem_margin_bytes(),
         );
         let (full_slabs, per_slab, rem_slots) = crate::qwen4_moe_dsp::plan_expert_cache_slabs_for_va(
             clamped.budget_bytes as usize,
-            slot_stride as usize,
-            total_model_experts,
+            wb.slot_stride as usize,
+            wb.total_model_experts,
         );
         let planned_slots = full_slabs.saturating_mul(per_slab).saturating_add(rem_slots);
         let effective_slots = planned_slots.max(1);
-        let cache_bytes = (effective_slots as u64).saturating_mul(slot_stride);
+        let cache_bytes = (effective_slots as u64).saturating_mul(wb.slot_stride);
         Ok(static_mapped.saturating_add(cache_bytes))
     } else {
         Ok(static_mapped)
     }
 }
 
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Qwen35HexagonModel`] (Qwen3.5, GqaDense, LFM, Granite, or GqaDense-MoE such as MiniCPM5-15B)
+/// plus its active [`Qwen35HexagonSession`] (dense/MoE trunk slabs, optional `lm_head`, metadata,
+/// KV/recurrent state, verify snapshots, `StepLinkMem`, and MoE expert cache).
+/// Performs zero FastRPC or `rpcmem` allocations.
+pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    let fmt = hex_kv_format_from_env()?;
+    planned_qwen35_hexagon_bytes_with_format(weights, max_ctx, fmt)
+}
+
 impl Qwen35HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let kv_format = hex_kv_format_from_env()?;
         let cfg = weights.load_qwen35_config()?;
         validate_qwen35_hexagon_config(&cfg)?;
-        let planned = planned_qwen35_hexagon_bytes(&weights, max_ctx)?;
+        validate_qwen35_hexagon_norm_quant_tails(&cfg, &weights)?;
+        if max_ctx == 0 {
+            return Err("qwen35 hexagon: max_ctx must be > 0".into());
+        }
+        let max_fit = max_hexagon_ctx(&weights, kv_format, 0)?;
+        if max_ctx > max_fit {
+            let mode = match kv_format {
+                KvFormat::Q8G32 => "q8",
+                KvFormat::F16 => "fp",
+            };
+            return Err(format!(
+                "qwen35 hexagon: requested max_ctx {max_ctx} exceeds 32-bit DSP VA / {mode} kernel limit (largest that fits: {max_fit})"
+            ));
+        }
+        let planned = planned_qwen35_hexagon_bytes_with_format(&weights, max_ctx, kv_format)?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
         let lm_head_name = if cfg.tie_word_embeddings {
@@ -2162,7 +3162,7 @@ impl Qwen35HexagonModel {
             "output.weight".to_string()
         };
 
-        // Compute persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn K/V)
+        // Compute persistent state buffer layout (DeltaNet conv_hist + s_mat, Full/Sliding Attn K/V)
         let qkv_dim = cfg.ssm_qkv_dim();
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
@@ -2170,7 +3170,7 @@ impl Qwen35HexagonModel {
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let q_rows = cfg.attn_q_rows();
 
-        let state_layout = Qwen35HexStateLayout::from_config(&cfg, max_ctx);
+        let state_layout = Qwen35HexStateLayout::from_config_with_format(&cfg, max_ctx, kv_format);
         let mut snap_cursor = 0u64;
         let mut layer_state_offs = Vec::with_capacity(cfg.num_hidden_layers);
         let mut layer_snap_offs = Vec::with_capacity(cfg.num_hidden_layers);
@@ -2184,7 +3184,8 @@ impl Qwen35HexagonModel {
                 }
                 Qwen35HexLayerOff::SlidingAttn { k_off, v_off, cap } => {
                     layer_state_offs.push((k_off as u32, v_off as u32));
-                    let slot_kv_bytes = (kv_dim * 2) as u64;
+                    let slot_kv_bytes =
+                        hex_kv_snapshot_slot_bytes(kv_format, cfg.num_key_value_heads, cfg.head_dim) as u64;
                     snap_cursor = align_up(snap_cursor, DATA_ALIGN);
                     let snap_k_off = snap_cursor as u32;
                     snap_cursor += slot_kv_bytes;
@@ -2537,8 +3538,12 @@ impl Qwen35HexagonModel {
                         && weights
                             .read_f32_vec(&format!("{p}.ffn_gate_inp_shexp.weight"))
                             .is_ok();
+                    let kv_flag = match kv_format {
+                        KvFormat::Q8G32 => Q4_LAYER_FLAG_KV_Q8,
+                        KvFormat::F16 => Q4_LAYER_FLAG_KV_FP16,
+                    };
                     let layer_flags = Q4_LAYER_FLAG_STD_RESIDUAL
-                        | Q4_LAYER_FLAG_KV_FP16
+                        | kv_flag
                         | Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS
                         | if !cfg.qk_norm { Q4_LAYER_FLAG_NO_QK_NORM } else { 0 }
                         | if !cfg.gated_attention { Q4_LAYER_FLAG_UNGATED_ATTN } else { 0 }
@@ -2777,10 +3782,20 @@ impl Qwen35HexagonModel {
             moe_min_cache_bytes = min_slots.saturating_mul(slot_stride);
         }
 
-        check_qwen35_hexagon_memory_budget(
+        let va_reserve = compute_dsp_dynamic_va_reserve_generic(
+            cfg.vocab_size,
+            cfg.hidden_size,
+            cfg.hidden_size,
+            max_verify_batch,
+            Q4_PREFILL_MAX_B,
+            hex_speculative_enabled(),
+            dsp_va_reserve_env_override_mb(),
+        );
+        check_qwen35_hexagon_memory_budget_with_reserve(
             total_slab_bytes.saturating_add(moe_min_cache_bytes),
             state_total_bytes as u64,
             snap_total_bytes,
+            va_reserve,
         )?;
 
         // Phase 2: open FastRPC, init persistent HVX pool + VTCM, then allocate & populate slabs.
@@ -2811,7 +3826,8 @@ impl Qwen35HexagonModel {
             | (if cfg.gated_attention { QWEN35_SLAB_FLAG_GATED_ATTN } else { 0 })
             | (if sandwich_norm { QWEN35_SLAB_FLAG_SANDWICH_NORM } else { 0 })
             | (if head_gate_enabled { QWEN35_SLAB_FLAG_HEAD_GATE } else { 0 })
-            | (if sliding_inv_freq.is_some() { QWEN35_SLAB_FLAG_DUAL_ROPE } else { 0 });
+            | (if sliding_inv_freq.is_some() { QWEN35_SLAB_FLAG_DUAL_ROPE } else { 0 })
+            | (if kv_format == KvFormat::Q8G32 { QWEN35_SLAB_FLAG_KV_Q8 } else { 0 });
 
         let copy_shortconv_w_transposed = |buf: &mut [u8], name: &str, off: u32, hs: usize, k: usize| -> Result<(), String> {
             let v = weights.read_f32_vec(name)?;
@@ -3118,6 +4134,47 @@ impl Qwen35HexagonModel {
             };
             if let Ok(sz) = sz_res {
                 let alloc_sz = align_up(sz as u64, 4096) as usize;
+                let try_dsp_lm = if has_moe {
+                    true
+                } else {
+                    let meta_size_est = if !slabs.is_empty() {
+                        let descs_bytes = slabs.len() * std::mem::size_of::<Qwen35SlabDesc>();
+                        let fn_off = align_up(descs_bytes as u64, 128) as usize;
+                        let fn_bytes = cfg.hidden_size * std::mem::size_of::<f32>();
+                        align_up((fn_off + fn_bytes) as u64, 4096) as usize
+                    } else {
+                        0
+                    };
+                    let mandatory = qwen35_static_mapped_bytes(
+                        total_slab_bytes,
+                        0,
+                        meta_size_est,
+                        state_total_bytes,
+                        snap_total_bytes,
+                        false,
+                    );
+                    let legacy_st = Qwen35HexStateLayout::from_config_with_format(
+                        &cfg,
+                        crate::HEXAGON_LEGACY_DEFAULT_CTX,
+                        KvFormat::F16,
+                    );
+                    let (_, _, legacy_snap) = qwen35_snap_budget_bytes_with_format(
+                        &cfg,
+                        crate::HEXAGON_LEGACY_DEFAULT_CTX,
+                        KvFormat::F16,
+                    );
+                    let state_kv = (state_total_bytes as u64).saturating_add(snap_total_bytes);
+                    let legacy_state_kv =
+                        (legacy_st.total_bytes as u64).saturating_add(legacy_snap);
+                    crate::should_try_dsp_lm_head(
+                        mandatory,
+                        alloc_sz as u64,
+                        va_reserve,
+                        state_kv,
+                        legacy_state_kv,
+                    )
+                };
+                if try_dsp_lm {
                 if let Ok(ptr) = rpc.alloc_rpcmem(alloc_sz) {
                     let slice = unsafe { std::slice::from_raw_parts_mut(ptr, sz) };
                     let ok = if lm_head_is_q3 {
@@ -3160,6 +4217,7 @@ impl Qwen35HexagonModel {
                     } else {
                         rpc.free_rpcmem(ptr);
                     }
+                }
                 }
             }
         }
@@ -3259,6 +4317,7 @@ impl Qwen35HexagonModel {
             meta_size,
             meta_dsp_va,
             meta_final_norm_off,
+            kv_format,
             state_layout,
             state_total_bytes,
             max_verify_batch,
@@ -3272,6 +4331,12 @@ impl Qwen35HexagonModel {
             inv_freq,
             sliding_inv_freq,
         })
+    }
+
+    /// KV cache format selected at model load (`AEGON_HEX_KV`).
+    #[inline]
+    pub fn kv_format(&self) -> KvFormat {
+        self.kv_format
     }
 
     /// Whether the statically mapped DSP `lm_head` uses the word-striped layout.
@@ -5705,30 +6770,19 @@ impl Qwen35HexagonSession {
         if need_sliding_restore {
             let n_kv = self.model.cfg.num_key_value_heads;
             let hd = self.model.cfg.head_dim;
-            let row_bytes = (hd * 2) as u32;
-            let mut sw_entries = Vec::with_capacity(self.model.sliding_restore_layers.len() * n_kv * 2);
+            let per_head = if self.model.kv_format == KvFormat::Q8G32 { 4 } else { 2 };
+            let mut sw_entries =
+                Vec::with_capacity(self.model.sliding_restore_layers.len() * n_kv * per_head);
             for t in keep_tokens..batch_len {
                 let abs_pos = pos0 + t;
-                sw_entries.clear();
-                for sl in &self.model.sliding_restore_layers {
-                    if abs_pos >= sl.cap {
-                        let ring_slot = abs_pos % sl.cap;
-                        for head in 0..n_kv {
-                            let kv_off_bytes = ((head * sl.cap + ring_slot) * hd * 2) as u32;
-                            let sn_off_bytes = (head * hd * 2) as u32;
-                            sw_entries.push(Qwen35RestoreEntry {
-                                dst_off: sl.kv_k_off + kv_off_bytes,
-                                src_off: sl.snap_k_off + sn_off_bytes,
-                                n_bytes: row_bytes,
-                            });
-                            sw_entries.push(Qwen35RestoreEntry {
-                                dst_off: sl.kv_v_off + kv_off_bytes,
-                                src_off: sl.snap_v_off + sn_off_bytes,
-                                n_bytes: row_bytes,
-                            });
-                        }
-                    }
-                }
+                build_sliding_restore_entries(
+                    &self.model.sliding_restore_layers,
+                    self.model.kv_format,
+                    n_kv,
+                    hd,
+                    abs_pos,
+                    &mut sw_entries,
+                );
                 if !sw_entries.is_empty() {
                     invoke_restore(t - 1, &sw_entries)?;
                 }
@@ -6370,6 +7424,38 @@ impl KvStateHandoff for Qwen35HexagonSession {
         Ok(())
     }
 
+    fn accepts_q8_state(&self) -> bool {
+        self.model.kv_format == KvFormat::Q8G32
+    }
+
+    fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
+        if self.model.kv_format != KvFormat::Q8G32 {
+            return Ok(false);
+        }
+        let mut phases = HandoffPhaseTimings::default();
+        let t_sync = std::time::Instant::now();
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf { pv: self.state_ptr.cast(), n_len: self.state_size },
+        }];
+        self.model.rpc.invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
+        phases.sync_ms = t_sync.elapsed().as_secs_f64() * 1e3;
+
+        let t_cp = std::time::Instant::now();
+        let state_slice = unsafe { std::slice::from_raw_parts(self.state_ptr, self.state_size) };
+        let logits = if self.logits_valid { &self.logits[..] } else { &[] };
+        export_qwen35_state_q8_from_bytes(
+            &self.model.state_layout,
+            state_slice,
+            self.pos,
+            logits,
+            out,
+        )?;
+        out.rope_delta = self.rope_delta;
+        phases.memcpy_ms = t_cp.elapsed().as_secs_f64() * 1e3;
+        self.last_handoff_phases = phases;
+        Ok(true)
+    }
+
     fn supports_vhf_handoff(&self) -> bool {
         true
     }
@@ -6386,14 +7472,14 @@ impl KvStateHandoff for Qwen35HexagonSession {
                         head_dim: layout.head_dim,
                         cap: self.max_ctx.min(layout.kv_capacity),
                         sliding: false,
-                        format: aegon_core::handoff::KvFormat::F16,
+                        format: layout.format,
                     }),
                     Qwen35HexLayerOff::SlidingAttn { cap, .. } => Some(VhfLayerSpec {
                         n_kv: layout.n_kv,
                         head_dim: layout.head_dim,
                         cap,
                         sliding: true,
-                        format: aegon_core::handoff::KvFormat::F16,
+                        format: layout.format,
                     }),
                     Qwen35HexLayerOff::DeltaNet { .. } | Qwen35HexLayerOff::ShortConv { .. } => None,
                 })

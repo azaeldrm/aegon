@@ -1091,7 +1091,7 @@ static int test_attn_kernels(void) {
             g_ctx.attn_job.is_sliding = 0u;
             g_ctx.attn_job.start_pos = 0u;
             g_ctx.attn_job.seq_len = seq_t;
-            g_ctx.attn_job.kv_is_fp16 = 1u;
+            g_ctx.attn_job.kv_fmt = KV_FMT_F16;
             dispatch_current_job();
 
             ref_attn_gqa_vhf(
@@ -1127,7 +1127,7 @@ static int test_attn_kernels(void) {
         g_ctx.attn_job.batch = batch;
         g_ctx.attn_job.pos0 = pos0;
         g_ctx.attn_job.sliding_window = 0u;
-        g_ctx.attn_job.kv_is_fp16 = 1u;
+        g_ctx.attn_job.kv_fmt = KV_FMT_F16;
         dispatch_current_job();
 
         if (check_bit_exact_f32(out_seq, out_bat, batch * q_dim, C->name) != 0) return 11;

@@ -15,7 +15,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::format::{DATA_ALIGN, ExpertDType, align_up};
 use aegon_core::handoff::{
-    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState, f32_to_f16_fast,
+    HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
+    RecurrentLayerState, f32_to_f16_fast,
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
@@ -42,8 +43,11 @@ use aegon_cpu::pool::CpuPool;
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::step_link::{METHOD_STEP_LINK_SERVE, ROUTE_BYTES, STEP_BYTES, StepLink, StepLinkMem, cache_write_back};
 use crate::{
-    MAT_DTYPE_Q4_G32, alloc_dsp_mat, copy_dsp_mat, mat_dtype_at, merge_group_had, pack_had_log2,
-    pack_mat_dtype, validate_had_log2,
+    HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q4_G32, MOE_MIN_EXPERT_CACHE_BYTES, alloc_dsp_mat,
+    binary_search_max_ctx, copy_dsp_mat, copy_q8g32_u16sc_to_hex_buf,
+    dequantize_hex_q8_buf_to_f16, export_hex_q8_buf_to_planes, hex_kv_format_from_env,
+    hex_kv_tensor_bytes, hex_speculative_enabled, mat_dtype_at, max_ctx_ceiling, merge_group_had,
+    pack_had_log2, pack_mat_dtype, quantize_f16_to_hex_q8_buf, validate_had_log2,
 };
 
 const LAYERS_PER_SLAB: usize = 8; // 40 layers -> 5 slabs (~216 MB each)
@@ -64,6 +68,7 @@ pub(crate) const Q4_LAYER_FLAG_UNGATED_ATTN: u32 = 1 << 3;
 pub(crate) const Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS: u32 = 1 << 4;
 pub(crate) const Q4_LAYER_FLAG_NO_SHEXP_GATE: u32 = 1 << 5;
 pub(crate) const Q4_LAYER_FLAG_SHORTCONV: u32 = 1 << 6;
+pub(crate) const Q4_LAYER_FLAG_KV_Q8: u32 = 1 << 7;
 
 pub(crate) const EXP_FMT_Q4_STRIPE: u32 = 6;
 pub(crate) const EXP_FMT_Q3_STRIPE: u32 = 7;
@@ -408,6 +413,8 @@ pub struct Qwen4MoeHexStateLayout {
     pub n_kv: usize,
     pub head_dim: usize,
     pub kv_capacity: usize,
+    /// `KvFormat::F16` = legacy FP32 slot-major KV; `KvFormat::Q8G32` = head-major `Q8_G32` KV.
+    pub format: KvFormat,
     pub conv_len: usize,
     pub s_len: usize,
     pub has_ple: bool,
@@ -419,11 +426,16 @@ pub struct Qwen4MoeHexStateLayout {
 }
 
 impl Qwen4MoeHexStateLayout {
-    pub fn from_config(cfg: &Qwen4MoeConfig, kv_capacity: usize) -> Self {
+    pub fn from_config_with_format(
+        cfg: &Qwen4MoeConfig,
+        kv_capacity: usize,
+        format: KvFormat,
+    ) -> Self {
         let qkv_dim = cfg.ssm_qkv_dim();
         let d_k = cfg.ssm_state_size;
         let d_v = cfg.ssm_v_head_dim();
-        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let n_kv = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
         let conv_len = (cfg.ssm_conv_kernel - 1) * qkv_dim;
         let s_len = cfg.ssm_num_v_heads * d_k * d_v;
 
@@ -441,7 +453,7 @@ impl Qwen4MoeHexStateLayout {
                 st_cursor += s_bytes;
                 layers.push(Qwen4MoeHexLayerOff::DeltaNet { conv_off, s_off });
             } else {
-                let bytes = (kv_capacity * kv_dim * 4) as u64;
+                let bytes = hex_kv_tensor_bytes(format, true, n_kv, kv_capacity, hd) as u64;
                 st_cursor = align_up(st_cursor, DATA_ALIGN);
                 let k_off = st_cursor as usize;
                 st_cursor += bytes;
@@ -460,9 +472,10 @@ impl Qwen4MoeHexStateLayout {
         };
         Self {
             vocab_size: cfg.vocab_size,
-            n_kv: cfg.num_key_value_heads,
-            head_dim: cfg.head_dim,
+            n_kv,
+            head_dim: hd,
             kv_capacity,
+            format,
             conv_len,
             s_len,
             has_ple,
@@ -474,10 +487,14 @@ impl Qwen4MoeHexStateLayout {
         }
     }
 
-    /// Bytes for one K or V tensor (FP32 slot-major `[kv_capacity][n_kv][head_dim]`).
+    pub fn from_config(cfg: &Qwen4MoeConfig, kv_capacity: usize) -> Self {
+        Self::from_config_with_format(cfg, kv_capacity, KvFormat::F16)
+    }
+
+    /// Bytes for one K or V tensor (FP32 slot-major in legacy `fp` mode, head-major `Q8_G32` in `q8` mode).
     #[inline]
     pub fn kv_tensor_bytes(&self) -> usize {
-        self.kv_capacity * self.n_kv * self.head_dim * 4
+        hex_kv_tensor_bytes(self.format, true, self.n_kv, self.kv_capacity, self.head_dim)
     }
 
     /// Expected `HandoffState::layers.len()` (`num_hidden_layers`, plus 1 trailing PLE slot when `has_ple`).
@@ -630,6 +647,46 @@ pub fn import_qwen4_moe_state_into_bytes(
                     ));
                 }
             }
+            (Qwen4MoeHexLayerOff::FullAttn { .. }, LayerState::KvQ8(kv)) => {
+                if layout.format != KvFormat::Q8G32 {
+                    return Err(format!(
+                        "handoff layer {l}: LayerState::KvQ8 rejected because target KV format is {:?}",
+                        layout.format
+                    ));
+                }
+                if kv.n_kv != layout.n_kv || kv.head_dim != layout.head_dim {
+                    return Err(format!(
+                        "handoff layer {l}: q8 kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
+                        kv.n_kv, kv.head_dim, layout.n_kv, layout.head_dim
+                    ));
+                }
+                if kv.sliding {
+                    return Err(format!(
+                        "handoff layer {l}: Qwen4 MoE full-attention layer must be linear (sliding == false)"
+                    ));
+                }
+                if st.pos > kv.cap {
+                    return Err(format!(
+                        "handoff layer {l}: pos {} exceeds kv.cap {}",
+                        st.pos, kv.cap
+                    ));
+                }
+                let expected = kv.n_kv * kv.cap * kv.head_dim;
+                let sc_expected = expected / 32;
+                if kv.k.len() != expected
+                    || kv.v.len() != expected
+                    || kv.k_sc.len() != sc_expected
+                    || kv.v_sc.len() != sc_expected
+                {
+                    return Err(format!(
+                        "handoff layer {l}: q8 kv buffer len mismatch (k={}, v={}, k_sc={}, v_sc={}, expected=({expected},{sc_expected}))",
+                        kv.k.len(),
+                        kv.v.len(),
+                        kv.k_sc.len(),
+                        kv.v_sc.len()
+                    ));
+                }
+            }
             (Qwen4MoeHexLayerOff::DeltaNet { .. }, LayerState::Recurrent(r)) => {
                 if r.conv.len() != layout.conv_len || r.s.len() != layout.s_len {
                     return Err(format!(
@@ -643,7 +700,7 @@ pub fn import_qwen4_moe_state_into_bytes(
             }
             (Qwen4MoeHexLayerOff::FullAttn { .. }, _) => {
                 return Err(format!(
-                    "handoff layer {l}: expected LayerState::Kv for full attention"
+                    "handoff layer {l}: expected KV LayerState for full attention"
                 ));
             }
             (Qwen4MoeHexLayerOff::DeltaNet { .. }, _) => {
@@ -675,14 +732,26 @@ pub fn import_qwen4_moe_state_into_bytes(
     let n_kv = layout.n_kv;
     let hd = layout.head_dim;
     let kv_dim = n_kv * hd;
+    let dst_cap = layout.kv_capacity;
     let kv_bytes = layout.kv_tensor_bytes();
     let conv_bytes = layout.conv_len * 4;
     let s_bytes = layout.s_len * 4;
     let pos = st.pos;
 
     enum Job<'a> {
-        KvHalf {
+        KvF32FromF16 {
             src: &'a [u16],
+            src_cap: usize,
+            dst_bytes: &'a mut [u8],
+        },
+        KvQ8FromF16 {
+            src: &'a [u16],
+            src_cap: usize,
+            dst_bytes: &'a mut [u8],
+        },
+        KvQ8FromQ8 {
+            src_q: &'a [u8],
+            src_sc: &'a [u16],
             src_cap: usize,
             dst_bytes: &'a mut [u8],
         },
@@ -708,13 +777,51 @@ pub fn import_qwen4_moe_state_into_bytes(
                 rest = tail;
                 cursor = *v_off + kv_bytes;
                 if pos > 0 {
-                    jobs.push(Job::KvHalf {
-                        src: &kv.k,
+                    match layout.format {
+                        KvFormat::F16 => {
+                            jobs.push(Job::KvF32FromF16 {
+                                src: &kv.k,
+                                src_cap: kv.cap,
+                                dst_bytes: k_dst,
+                            });
+                            jobs.push(Job::KvF32FromF16 {
+                                src: &kv.v,
+                                src_cap: kv.cap,
+                                dst_bytes: v_dst,
+                            });
+                        }
+                        KvFormat::Q8G32 => {
+                            jobs.push(Job::KvQ8FromF16 {
+                                src: &kv.k,
+                                src_cap: kv.cap,
+                                dst_bytes: k_dst,
+                            });
+                            jobs.push(Job::KvQ8FromF16 {
+                                src: &kv.v,
+                                src_cap: kv.cap,
+                                dst_bytes: v_dst,
+                            });
+                        }
+                    }
+                }
+            }
+            (Qwen4MoeHexLayerOff::FullAttn { k_off, v_off }, LayerState::KvQ8(kv)) => {
+                let (_, after_pad1) = rest.split_at_mut(*k_off - cursor);
+                let (k_dst, after_k) = after_pad1.split_at_mut(kv_bytes);
+                let (_, after_pad2) = after_k.split_at_mut(*v_off - (*k_off + kv_bytes));
+                let (v_dst, tail) = after_pad2.split_at_mut(kv_bytes);
+                rest = tail;
+                cursor = *v_off + kv_bytes;
+                if pos > 0 {
+                    jobs.push(Job::KvQ8FromQ8 {
+                        src_q: &kv.k,
+                        src_sc: &kv.k_sc,
                         src_cap: kv.cap,
                         dst_bytes: k_dst,
                     });
-                    jobs.push(Job::KvHalf {
-                        src: &kv.v,
+                    jobs.push(Job::KvQ8FromQ8 {
+                        src_q: &kv.v,
+                        src_sc: &kv.v_sc,
                         src_cap: kv.cap,
                         dst_bytes: v_dst,
                     });
@@ -739,7 +846,7 @@ pub fn import_qwen4_moe_state_into_bytes(
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf {
+        Job::KvF32FromF16 {
             src,
             src_cap,
             dst_bytes,
@@ -757,6 +864,23 @@ pub fn import_qwen4_moe_state_into_bytes(
                     }
                 }
             }
+        }
+        Job::KvQ8FromF16 {
+            src,
+            src_cap,
+            dst_bytes,
+        } => {
+            quantize_f16_to_hex_q8_buf(src, n_kv, hd, src_cap, false, dst_cap, false, pos, dst_bytes);
+        }
+        Job::KvQ8FromQ8 {
+            src_q,
+            src_sc,
+            src_cap,
+            dst_bytes,
+        } => {
+            copy_q8g32_u16sc_to_hex_buf(
+                src_q, src_sc, n_kv, hd, src_cap, false, dst_cap, false, pos, dst_bytes,
+            );
         }
         Job::DeltaNet {
             conv_src,
@@ -983,28 +1107,257 @@ pub fn export_qwen4_moe_state_from_bytes(
     }
 
     let run_job = |job: Job<'_>| match job {
-        Job::KvHalf { src_bytes, dst } => {
-            // Hexagon FP32 slot-major [kv_cap][n_kv][hd] -> Canonical FP16 head-major [n_kv][cap][hd]
-            for p in 0..pos {
-                let slot_base = p * kv_dim;
-                for h in 0..n_kv {
-                    let s_off = (slot_base + h * hd) * 4;
-                    let d_off = (h * cap + p) * hd;
-                    let src_row = &src_bytes[s_off..s_off + hd * 4];
-                    let dst_row = &mut dst[d_off..d_off + hd];
-                    for (s4, u) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
-                        let f = f32::from_le_bytes([s4[0], s4[1], s4[2], s4[3]]);
-                        *u = f32_to_f16_fast(f);
+        Job::KvHalf { src_bytes, dst } => match layout.format {
+            KvFormat::F16 => {
+                // Hexagon FP32 slot-major [kv_cap][n_kv][hd] -> Canonical FP16 head-major [n_kv][cap][hd]
+                for p in 0..pos {
+                    let slot_base = p * kv_dim;
+                    for h in 0..n_kv {
+                        let s_off = (slot_base + h * hd) * 4;
+                        let d_off = (h * cap + p) * hd;
+                        let src_row = &src_bytes[s_off..s_off + hd * 4];
+                        let dst_row = &mut dst[d_off..d_off + hd];
+                        for (s4, u) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
+                            let f = f32::from_le_bytes([s4[0], s4[1], s4[2], s4[3]]);
+                            *u = f32_to_f16_fast(f);
+                        }
                     }
                 }
             }
-        }
+            KvFormat::Q8G32 => {
+                dequantize_hex_q8_buf_to_f16(src_bytes, n_kv, hd, cap, false, pos, dst);
+            }
+        },
         Job::DeltaNet {
             conv_src,
             s_src,
             conv_dst,
             s_dst,
         } => {
+            copy_le_bytes_to_f32(conv_src, conv_dst);
+            copy_le_bytes_to_f32(s_src, s_dst);
+        }
+    };
+
+    let n_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(jobs.len().max(1));
+    if n_threads <= 1 {
+        for job in jobs {
+            run_job(job);
+        }
+    } else {
+        let queue = Mutex::new(jobs);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| {
+                    while let Some(job) = queue.lock().unwrap().pop() {
+                        run_job(job);
+                    }
+                });
+            }
+        });
+    }
+
+    if layout.has_ple {
+        let ple = ple_state.unwrap();
+        let LayerState::Recurrent(r) = &mut out.layers[layout.layers.len()] else {
+            unreachable!();
+        };
+        let hc_hs = layout.ple_hc_hs;
+        let st_len = ple.state_len;
+        for i in 0..st_len {
+            let src_row = (ple.ring_pos + i) % st_len;
+            r.conv[i * hc_hs..(i + 1) * hc_hs]
+                .copy_from_slice(&ple.conv_hist[src_row * hc_hs..(src_row + 1) * hc_hs]);
+        }
+        r.s.copy_from_slice(&encode_u32_pair_as_f32s(ple.prev_tokens));
+    }
+
+    out.logits.clear();
+    out.logits.extend_from_slice(logits);
+    Ok(())
+}
+
+/// Pure host-testable export from a `Q8_G32` Hexagon Qwen4 MoE `state_ptr` buffer plus optional
+/// host-side PLE/Engram state into [`HandoffState`] with [`LayerState::KvQ8`] layers (zero dequant).
+pub fn export_qwen4_moe_state_q8_from_bytes(
+    layout: &Qwen4MoeHexStateLayout,
+    state_bytes: &[u8],
+    ple_state: Option<&Qwen4MoePleState>,
+    pos: usize,
+    logits: &[f32],
+    out: &mut HandoffState,
+) -> Result<(), String> {
+    if layout.format != KvFormat::Q8G32 {
+        return Err(format!(
+            "qwen4 moe hexagon q8 export: layout format is {:?}, expected Q8G32",
+            layout.format
+        ));
+    }
+    if state_bytes.len() < layout.total_bytes {
+        return Err(format!(
+            "Hexagon Qwen4 MoE state buffer too small: {} < {}",
+            state_bytes.len(),
+            layout.total_bytes
+        ));
+    }
+    if pos > layout.kv_capacity {
+        return Err(format!(
+            "pos {} exceeds Hexagon kv_capacity {}",
+            pos, layout.kv_capacity
+        ));
+    }
+    if !logits.is_empty() && logits.len() != layout.vocab_size {
+        return Err(format!(
+            "logits len mismatch: expected 0 or {}, got {}",
+            layout.vocab_size,
+            logits.len()
+        ));
+    }
+    let expected_ple_conv = layout.ple_state_len * layout.ple_hc_hs;
+    if layout.has_ple {
+        let Some(ple) = ple_state else {
+            return Err("missing PLE state for Qwen4 MoE config with ple_layers".into());
+        };
+        if ple.state_len != layout.ple_state_len || ple.conv_hist.len() != expected_ple_conv {
+            return Err(format!(
+                "PLE state shape mismatch: got state_len={} conv_len={}, expected state_len={} conv_len={}",
+                ple.state_len,
+                ple.conv_hist.len(),
+                layout.ple_state_len,
+                expected_ple_conv
+            ));
+        }
+        if ple.state_len > 0 && ple.ring_pos >= ple.state_len {
+            return Err(format!(
+                "PLE ring_pos {} out of bounds for state_len {}",
+                ple.ring_pos, ple.state_len
+            ));
+        }
+    }
+
+    let n_kv = layout.n_kv;
+    let hd = layout.head_dim;
+    let cap = layout.kv_capacity;
+    let kv_bytes = layout.kv_tensor_bytes();
+    let conv_bytes = layout.conv_len * 4;
+    let s_bytes = layout.s_len * 4;
+    let total_slots = layout.expected_handoff_slots();
+
+    out.arch.clear();
+    out.arch.push_str(QWEN4_MOE_HANDOFF_ARCH);
+    out.pos = pos;
+
+    if out.layers.len() != total_slots {
+        out.layers.clear();
+        out.layers.reserve(total_slots);
+        for off in &layout.layers {
+            match off {
+                Qwen4MoeHexLayerOff::FullAttn { .. } => {
+                    out.layers.push(LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, false)));
+                }
+                Qwen4MoeHexLayerOff::DeltaNet { .. } => {
+                    out.layers.push(LayerState::Recurrent(RecurrentLayerState {
+                        conv: vec![0.0; layout.conv_len],
+                        s: vec![0.0; layout.s_len],
+                    }));
+                }
+            }
+        }
+        if layout.has_ple {
+            out.layers.push(LayerState::Recurrent(RecurrentLayerState {
+                conv: vec![0.0; expected_ple_conv],
+                s: vec![0.0; 4],
+            }));
+        }
+    } else {
+        for (off, slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
+            match off {
+                Qwen4MoeHexLayerOff::FullAttn { .. } => match slot {
+                    LayerState::KvQ8(kv) => kv.reshape(n_kv, hd, cap, false),
+                    _ => *slot = LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, cap, false)),
+                },
+                Qwen4MoeHexLayerOff::DeltaNet { .. } => match slot {
+                    LayerState::Recurrent(r) => {
+                        r.conv.resize(layout.conv_len, 0.0);
+                        r.s.resize(layout.s_len, 0.0);
+                    }
+                    _ => {
+                        *slot = LayerState::Recurrent(RecurrentLayerState {
+                            conv: vec![0.0; layout.conv_len],
+                            s: vec![0.0; layout.s_len],
+                        });
+                    }
+                },
+            }
+        }
+        if layout.has_ple {
+            let slot = &mut out.layers[layout.layers.len()];
+            match slot {
+                LayerState::Recurrent(r) => {
+                    r.conv.resize(expected_ple_conv, 0.0);
+                    r.s.resize(4, 0.0);
+                }
+                _ => {
+                    *slot = LayerState::Recurrent(RecurrentLayerState {
+                        conv: vec![0.0; expected_ple_conv],
+                        s: vec![0.0; 4],
+                    });
+                }
+            }
+        }
+    }
+
+    enum Job<'a> {
+        KvQ8 {
+            src_bytes: &'a [u8],
+            dst_q: &'a mut [u8],
+            dst_sc: &'a mut [u16],
+        },
+        DeltaNet {
+            conv_src: &'a [u8],
+            s_src: &'a [u8],
+            conv_dst: &'a mut [f32],
+            s_dst: &'a mut [f32],
+        },
+    }
+
+    let mut jobs: Vec<Job<'_>> = Vec::with_capacity(layout.layers.len() * 2);
+    for (off, slot) in layout.layers.iter().zip(out.layers.iter_mut()) {
+        match (off, slot) {
+            (Qwen4MoeHexLayerOff::FullAttn { k_off, v_off }, LayerState::KvQ8(kv)) => {
+                if pos > 0 {
+                    jobs.push(Job::KvQ8 {
+                        src_bytes: &state_bytes[*k_off..*k_off + kv_bytes],
+                        dst_q: &mut kv.k,
+                        dst_sc: &mut kv.k_sc,
+                    });
+                    jobs.push(Job::KvQ8 {
+                        src_bytes: &state_bytes[*v_off..*v_off + kv_bytes],
+                        dst_q: &mut kv.v,
+                        dst_sc: &mut kv.v_sc,
+                    });
+                }
+            }
+            (Qwen4MoeHexLayerOff::DeltaNet { conv_off, s_off }, LayerState::Recurrent(r)) => {
+                jobs.push(Job::DeltaNet {
+                    conv_src: &state_bytes[*conv_off..*conv_off + conv_bytes],
+                    s_src: &state_bytes[*s_off..*s_off + s_bytes],
+                    conv_dst: &mut r.conv,
+                    s_dst: &mut r.s,
+                });
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let run_job = |job: Job<'_>| match job {
+        Job::KvQ8 { src_bytes, dst_q, dst_sc } => {
+            export_hex_q8_buf_to_planes(src_bytes, n_kv, hd, cap, false, pos, dst_q, dst_sc);
+        }
+        Job::DeltaNet { conv_src, s_src, conv_dst, s_dst } => {
             copy_le_bytes_to_f32(conv_src, conv_dst);
             copy_le_bytes_to_f32(s_src, s_dst);
         }
@@ -1061,11 +1414,16 @@ struct StateSnapLayout {
 
 /// Computes persistent DSP state layout (DeltaNet `conv_hist`/`s_state` + Full-Attn KV)
 /// and per-step DeltaNet snapshot layout (128B aligned) for Method 18 rollback.
-fn build_state_and_snap_layout(cfg: &Qwen4MoeConfig, max_ctx: usize) -> StateSnapLayout {
+fn build_state_and_snap_layout(
+    cfg: &Qwen4MoeConfig,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> StateSnapLayout {
     let qkv_dim = cfg.ssm_qkv_dim();
     let d_k = cfg.ssm_state_size;
     let d_v = cfg.ssm_v_head_dim();
-    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    let n_kv = cfg.num_key_value_heads;
+    let hd = cfg.head_dim;
 
     let mut st_cursor = 0u64;
     let mut snap_cursor = 0u64;
@@ -1104,7 +1462,7 @@ fn build_state_and_snap_layout(cfg: &Qwen4MoeConfig, max_ctx: usize) -> StateSna
                 n_bytes: s_bytes as u32,
             });
         } else {
-            let bytes = (max_ctx * kv_dim * 4) as u64;
+            let bytes = hex_kv_tensor_bytes(fmt, true, n_kv, max_ctx, hd) as u64;
             st_cursor = align_up(st_cursor, DATA_ALIGN);
             let k_off = st_cursor as u32;
             st_cursor += bytes;
@@ -5622,6 +5980,7 @@ pub struct Qwen4MoeHexagonModel {
     lm_head_size: usize,
     lm_head_dsp_va: u64,
     lm_head_sc_off: u32,
+    kv_format: KvFormat,
     pub state_layout: Qwen4MoeHexStateLayout,
     state_total_bytes: usize,
     layer_snap_offs: Vec<(u32, u32)>,
@@ -5780,14 +6139,21 @@ pub fn validate_qwen4_moe_hexagon_config(cfg: &Qwen4MoeConfig) -> Result<(), Str
     Ok(())
 }
 
-/// [`Qwen4MoeHexagonModel`] plus its active [`Qwen4MoeHexagonSession`] (40-layer trunk slabs,
-/// optional `lm_head`, KV/DeltaNet state, verify snapshots, `StepLinkMem`, and expert cache).
-/// Performs zero FastRPC or `rpcmem` allocations.
-pub fn planned_qwen4_moe_hexagon_bytes(
+struct Qwen4MoeWeightBreakdown {
+    trunk_plus_lm_bytes: u64,
+    lm_head_bytes: u64,
+    max_expert_bytes: usize,
+    total_model_experts: usize,
+    slot_stride: u64,
+    floor_bytes: u64,
+    min_cache_bytes: u64,
+    max_model_bytes: u64,
+}
+
+fn qwen4_moe_static_weight_breakdown(
     weights: &WeightSource,
-    max_ctx: usize,
-) -> Result<u64, String> {
-    let cfg = weights.load_qwen4_moe_config()?;
+    cfg: &Qwen4MoeConfig,
+) -> Result<Qwen4MoeWeightBreakdown, String> {
     let hs = cfg.hidden_size;
     let qkv_dim = cfg.ssm_qkv_dim();
     let inner = cfg.ssm_inner_size;
@@ -5799,14 +6165,6 @@ pub fn planned_qwen4_moe_hexagon_bytes(
     } else {
         "output.weight"
     };
-
-    let state_snap = build_state_and_snap_layout(&cfg, max_ctx);
-    let mut static_total = state_snap.state_total_bytes as u64;
-    if state_snap.snap_step_stride > 0 {
-        static_total = static_total
-            .saturating_add(align_up((3 * state_snap.snap_step_stride) as u64, 4096));
-    }
-    static_total = static_total.saturating_add(align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096));
 
     let alloc_f32 = |cur: &mut u64, name: &str| -> Result<(), String> {
         let len = weights.f32_vec_bytes(name)? as u64;
@@ -5821,6 +6179,7 @@ pub fn planned_qwen4_moe_hexagon_bytes(
         Ok(())
     };
 
+    let mut trunk_plus_lm_bytes = 0u64;
     let mut max_expert_bytes = 0usize;
     let mut start = 0usize;
     while start < cfg.num_hidden_layers {
@@ -5878,7 +6237,7 @@ pub fn planned_qwen4_moe_hexagon_bytes(
                 max_expert_bytes = max_expert_bytes.max(gb + ub + db);
             }
         }
-        static_total = static_total.saturating_add(align_up(cursor, 4096));
+        trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(align_up(cursor, 4096));
         start = end;
     }
     max_expert_bytes = max_expert_bytes
@@ -5888,29 +6247,163 @@ pub fn planned_qwen4_moe_hexagon_bytes(
     let lm_head_dsp_ok = weights.hadamard_log2(lm_head_name) == 0
         && !weights.is_q2_g32(lm_head_name)
         && !weights.is_q2_g64(lm_head_name);
-    if lm_head_dsp_ok {
-        if let Ok(sz) = weights.q4_soa_size_bytes(lm_head_name) {
-            static_total = static_total.saturating_add(align_up(sz as u64, 4096));
-        }
-    }
+    let lm_head_bytes = if lm_head_dsp_ok {
+        weights
+            .q4_soa_size_bytes(lm_head_name)
+            .map(|sz| align_up(sz as u64, 4096))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    trunk_plus_lm_bytes = trunk_plus_lm_bytes.saturating_add(lm_head_bytes);
 
-    // Expert cache planned size: bounded by 32-bit CDSP VA window, explicit env budget, and
-    // available system RAM (avail - margin - static), floored at the minimum working slot count.
-    let cache_bytes = if max_expert_bytes > 0 {
-        let slot_stride = align_up((max_expert_bytes + 128) as u64, 4096);
-        let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+    let total_model_experts = cfg.num_hidden_layers.saturating_mul(cfg.num_experts);
+    let (slot_stride, floor_bytes, min_cache_bytes, max_model_bytes) = if max_expert_bytes > 0 {
+        let stride = align_up((max_expert_bytes + 128) as u64, 4096);
         let floor_slots = (cfg.num_experts_per_tok * 2)
             .max(64)
             .min(total_model_experts.max(1));
-        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
-        let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
-        let va_rem = crate::qwen35_dsp::HEXAGON_MAX_MAPPED_RPCMEM_BYTES
-            .saturating_sub(static_total);
+        let floor_b = (floor_slots as u64).saturating_mul(stride);
+        let max_b = (total_model_experts as u64).saturating_mul(stride);
+        let min_b = MOE_MIN_EXPERT_CACHE_BYTES.max(floor_b).min(max_b);
+        (stride, floor_b, min_b, max_b)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    Ok(Qwen4MoeWeightBreakdown {
+        trunk_plus_lm_bytes,
+        lm_head_bytes,
+        max_expert_bytes,
+        total_model_experts,
+        slot_stride,
+        floor_bytes,
+        min_cache_bytes,
+        max_model_bytes,
+    })
+}
+
+/// Largest Qwen4 MoE context (multiple of 256) whose mapped DSP memory fits inside
+/// [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] together with weights, DeltaNet verify snapshots,
+/// `StepLinkMem`, minimum expert cache ([`MOE_MIN_EXPERT_CACHE_BYTES`]), `drafter_reserve_bytes`,
+/// and the commit `737e722` dynamic VA reserve. Metadata-only (zero weight reads or allocations).
+pub fn max_hexagon_ctx(
+    weights: &WeightSource,
+    fmt: KvFormat,
+    drafter_reserve_bytes: u64,
+) -> Result<usize, String> {
+    let cfg = weights.load_qwen4_moe_config()?;
+    validate_qwen4_moe_hexagon_config(&cfg)?;
+    let wb = qwen4_moe_static_weight_breakdown(weights, &cfg)?;
+    let spec_on = hex_speculative_enabled();
+    let va_reserve = compute_dsp_dynamic_va_reserve(&cfg, spec_on) as u64;
+    let step_link_bytes = align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096);
+    let fixed_bytes = wb
+        .trunk_plus_lm_bytes
+        .saturating_add(step_link_bytes)
+        .saturating_add(wb.min_cache_bytes)
+        .saturating_add(va_reserve)
+        .saturating_add(drafter_reserve_bytes);
+    let ceiling = max_ctx_ceiling(weights, fmt);
+    Ok(binary_search_max_ctx(ceiling, |ctx| {
+        let state_snap = build_state_and_snap_layout(&cfg, ctx, fmt);
+        let snap_bytes = if spec_on && state_snap.snap_step_stride > 0 {
+            align_up((3 * state_snap.snap_step_stride) as u64, 4096)
+        } else {
+            0
+        };
+        fixed_bytes
+            .saturating_add(state_snap.state_total_bytes as u64)
+            .saturating_add(snap_bytes)
+            <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+    }))
+}
+
+/// Largest Qwen4 MoE context (multiple of 256, `<= max_hexagon_ctx(weights, fmt, 0)`) for which
+/// DSP `lm_head` mapping is attempted. Qwen4 MoE always maps eligible DSP `lm_head` across all
+/// fitting contexts, so this equals [`max_hexagon_ctx`] when `lm_head` is DSP-eligible.
+pub fn dsp_lm_head_max_ctx(weights: &WeightSource, fmt: KvFormat) -> Result<usize, String> {
+    let cfg = weights.load_qwen4_moe_config()?;
+    validate_qwen4_moe_hexagon_config(&cfg)?;
+    let wb = qwen4_moe_static_weight_breakdown(weights, &cfg)?;
+    if wb.lm_head_bytes == 0 {
+        return Ok(0);
+    }
+    max_hexagon_ctx(weights, fmt, 0)
+}
+
+/// Metadata-only estimate of `(cache_slots, total_model_experts, slot_stride)` for Qwen4 MoE at
+/// `(max_ctx, fmt)` inside [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`], subtracting only the KV cost of
+/// `max_ctx` plus the commit `737e722` dynamic VA reserve.
+pub fn estimate_qwen4_moe_expert_slots(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> Result<(usize, usize, usize), String> {
+    let cfg = weights.load_qwen4_moe_config()?;
+    validate_qwen4_moe_hexagon_config(&cfg)?;
+    let wb = qwen4_moe_static_weight_breakdown(weights, &cfg)?;
+    if wb.slot_stride == 0 {
+        return Ok((0, wb.total_model_experts, 0));
+    }
+    let spec_on = hex_speculative_enabled();
+    let state_snap = build_state_and_snap_layout(&cfg, max_ctx, fmt);
+    let snap_bytes = if spec_on && state_snap.snap_step_stride > 0 {
+        align_up((3 * state_snap.snap_step_stride) as u64, 4096)
+    } else {
+        0
+    };
+    let step_link_bytes = align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096);
+    let va_reserve = compute_dsp_dynamic_va_reserve(&cfg, spec_on) as u64;
+    let used = wb
+        .trunk_plus_lm_bytes
+        .saturating_add(state_snap.state_total_bytes as u64)
+        .saturating_add(snap_bytes)
+        .saturating_add(step_link_bytes)
+        .saturating_add(va_reserve);
+    let free_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        .saturating_sub(used)
+        .min(wb.max_model_bytes);
+    let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
+        free_va as usize,
+        wb.slot_stride as usize,
+        wb.total_model_experts,
+    );
+    let slots = full_slabs.saturating_mul(per_slab).saturating_add(rem_slots);
+    Ok((slots, wb.total_model_experts, wb.slot_stride as usize))
+}
+
+/// Metadata-only upper estimate of Hexagon pinned `rpcmem` bytes required by a
+/// [`Qwen4MoeHexagonModel`] plus its active [`Qwen4MoeHexagonSession`] for an explicit [`KvFormat`].
+pub fn planned_qwen4_moe_hexagon_bytes_with_format(
+    weights: &WeightSource,
+    max_ctx: usize,
+    fmt: KvFormat,
+) -> Result<u64, String> {
+    let cfg = weights.load_qwen4_moe_config()?;
+    let wb = qwen4_moe_static_weight_breakdown(weights, &cfg)?;
+    let spec_on = hex_speculative_enabled();
+    let state_snap = build_state_and_snap_layout(&cfg, max_ctx, fmt);
+    let mut static_total = wb
+        .trunk_plus_lm_bytes
+        .saturating_add(state_snap.state_total_bytes as u64);
+    if spec_on && state_snap.snap_step_stride > 0 {
+        static_total = static_total
+            .saturating_add(align_up((3 * state_snap.snap_step_stride) as u64, 4096));
+    }
+    static_total = static_total.saturating_add(align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096));
+    let va_reserve = compute_dsp_dynamic_va_reserve(&cfg, spec_on) as u64;
+
+    // Expert cache planned size: bounded by 32-bit CDSP VA window (minus dynamic VA reserve),
+    // explicit env budget, and available system RAM (avail - margin - static), floored at minimum slots.
+    let cache_bytes = if wb.max_expert_bytes > 0 {
+        let va_rem = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            .saturating_sub(static_total.saturating_add(va_reserve));
         let mem_avail = aegon_core::mem_guard::read_mem_available_bytes();
         let margin = aegon_core::mem_guard::mem_margin_bytes();
         let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
         let desired = if let Some(req) = explicit {
-            req.max(slot_stride).min(va_rem).min(max_model_bytes)
+            req.max(wb.slot_stride).min(va_rem).min(wb.max_model_bytes)
         } else {
             let sys_mem = mem_avail.map(|avail| {
                 let total = read_system_memory()
@@ -5918,32 +6411,43 @@ pub fn planned_qwen4_moe_hexagon_bytes(
                     .unwrap_or(avail);
                 (total, avail)
             });
-            let auto = cache_budget_bytes_with(slot_stride as usize, None, None, sys_mem) as u64;
-            auto.max(slot_stride).min(va_rem).min(max_model_bytes)
+            let auto = cache_budget_bytes_with(wb.slot_stride as usize, None, None, sys_mem) as u64;
+            auto.max(wb.slot_stride).min(va_rem).min(wb.max_model_bytes)
         };
         let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
             desired,
             explicit,
             static_total,
-            floor_bytes,
+            wb.floor_bytes,
             mem_avail,
             margin,
         );
         let (full_slabs, per_slab, rem_slots) = plan_expert_cache_slabs_for_va(
             clamped.budget_bytes as usize,
-            slot_stride as usize,
-            total_model_experts,
+            wb.slot_stride as usize,
+            wb.total_model_experts,
         );
         let planned_slots = full_slabs
             .saturating_mul(per_slab)
             .saturating_add(rem_slots)
             .max(1);
-        (planned_slots as u64).saturating_mul(slot_stride)
+        (planned_slots as u64).saturating_mul(wb.slot_stride)
     } else {
         0
     };
 
     Ok(static_total.saturating_add(cache_bytes))
+}
+
+/// [`Qwen4MoeHexagonModel`] plus its active [`Qwen4MoeHexagonSession`] (40-layer trunk slabs,
+/// optional `lm_head`, KV/DeltaNet state, verify snapshots, `StepLinkMem`, and expert cache).
+/// Performs zero FastRPC or `rpcmem` allocations.
+pub fn planned_qwen4_moe_hexagon_bytes(
+    weights: &WeightSource,
+    max_ctx: usize,
+) -> Result<u64, String> {
+    let fmt = hex_kv_format_from_env()?;
+    planned_qwen4_moe_hexagon_bytes_with_format(weights, max_ctx, fmt)
 }
 
 impl Qwen4MoeHexagonModel {
@@ -5954,11 +6458,31 @@ impl Qwen4MoeHexagonModel {
         slabs.saturating_add(self.lm_head_size as u64)
     }
 
+    /// KV cache format selected at model load (`AEGON_HEX_KV`).
+    #[inline]
+    pub fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let kv_format = hex_kv_format_from_env()?;
         let mem_at_load = read_system_memory();
         let cfg = weights.load_qwen4_moe_config()?;
         validate_qwen4_moe_hexagon_config(&cfg)?;
-        let planned = planned_qwen4_moe_hexagon_bytes(&weights, max_ctx)?;
+        if max_ctx == 0 {
+            return Err("qwen4 moe hexagon: max_ctx must be > 0".into());
+        }
+        let max_fit = max_hexagon_ctx(&weights, kv_format, 0)?;
+        if max_ctx > max_fit {
+            let mode = match kv_format {
+                KvFormat::Q8G32 => "q8",
+                KvFormat::F16 => "fp",
+            };
+            return Err(format!(
+                "qwen4 moe hexagon: requested max_ctx {max_ctx} exceeds 32-bit DSP VA / {mode} kernel limit (largest that fits: {max_fit})"
+            ));
+        }
+        let planned = planned_qwen4_moe_hexagon_bytes_with_format(&weights, max_ctx, kv_format)?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;
         let tokenizer = weights.load_tokenizer()?;
         let output_hc_norm = weights.read_f32_vec("output_hc_norm.weight")?;
@@ -5971,8 +6495,8 @@ impl Qwen4MoeHexagonModel {
 
         // 1. Persistent state buffer layout (DeltaNet conv_hist + s_mat, Full Attn KV)
         //    + per-step DeltaNet snapshot layout for Method 18 rollback in speculative verify
-        let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx);
-        let state_layout = Qwen4MoeHexStateLayout::from_config(&cfg, max_ctx);
+        let state_snap_layout = build_state_and_snap_layout(&cfg, max_ctx, kv_format);
+        let state_layout = Qwen4MoeHexStateLayout::from_config_with_format(&cfg, max_ctx, kv_format);
         debug_assert_eq!(state_layout.total_bytes, state_snap_layout.state_total_bytes);
         let layer_state_offs = state_snap_layout.layer_state_offs;
         let layer_snap_offs = state_snap_layout.layer_snap_offs;
@@ -6107,6 +6631,9 @@ impl Qwen4MoeHexagonModel {
                     let (k_off, v_off) = layer_state_offs[l];
                     d.kv_k_off = k_off;
                     d.kv_v_off = v_off;
+                    if kv_format == KvFormat::Q8G32 {
+                        d.layer_flags |= Q4_LAYER_FLAG_KV_Q8;
+                    }
                     d.q_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_q_norm.weight"))?;
                     d.k_norm_off = alloc_f32(&mut cursor, &format!("{p}.attn_k_norm.weight"))?;
 
@@ -6358,6 +6885,7 @@ impl Qwen4MoeHexagonModel {
             lm_head_size,
             lm_head_dsp_va,
             lm_head_sc_off,
+            kv_format,
             state_layout,
             state_total_bytes,
             layer_snap_offs,
@@ -9204,6 +9732,41 @@ impl KvStateHandoff for Qwen4MoeHexagonSession {
         QWEN4_MOE_HANDOFF_ARCH
     }
 
+    fn accepts_q8_state(&self) -> bool {
+        self.model.kv_format == KvFormat::Q8G32
+    }
+
+    fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
+        if self.model.kv_format != KvFormat::Q8G32 {
+            return Ok(false);
+        }
+        self.pause_step_link()?;
+        let mut sync_args = [RemoteArg {
+            buf: RemoteBuf {
+                pv: self.state_ptr.cast(),
+                n_len: self.state_size,
+            },
+        }];
+        self.model
+            .rpc
+            .invoke(self.model.dsp_handle, 6, 0, 1, &mut sync_args)?;
+        let state_slice = unsafe { std::slice::from_raw_parts(self.state_ptr, self.state_size) };
+        let logits = if self.logits_valid {
+            &self.logits[..]
+        } else {
+            &[]
+        };
+        export_qwen4_moe_state_q8_from_bytes(
+            &self.model.state_layout,
+            state_slice,
+            self.ple_state.as_ref(),
+            self.pos,
+            logits,
+            out,
+        )?;
+        Ok(true)
+    }
+
     /// Export Hexagon `state_ptr` + host-side PLE state into canonical [`HandoffState`]:
     /// - Invokes FastRPC Method 6 `(n_in = 0, n_out = 1)` to flush DSP caches and invalidate CPU D-cache.
     /// - Converts FP32 slot-major KV (`kv_is_fp16 == 0u`) -> canonical FP16 head-major and copies
@@ -9476,7 +10039,7 @@ mod tests {
     #[test]
     fn state_and_snap_layout_is_aligned_and_disjoint() {
         let cfg = sample_qwen4_35b_cfg();
-        let layout = build_state_and_snap_layout(&cfg, 2048);
+        let layout = build_state_and_snap_layout(&cfg, 2048, KvFormat::F16);
 
         // 30 recurrent layers -> 60 restore entries (fits in 1 Method 18 RPC <= 64)
         assert_eq!(layout.restore_entries.len(), 60);
@@ -12305,6 +12868,7 @@ mod tests {
             lm_head_size: 0,
             lm_head_dsp_va: 0x2000_0000, // non-zero so compute_final_logits hits Method 3 path
             lm_head_sc_off: 0,
+            kv_format: KvFormat::F16,
             state_layout,
             state_total_bytes,
             layer_snap_offs: Vec::new(),
