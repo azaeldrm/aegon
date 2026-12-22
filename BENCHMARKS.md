@@ -724,6 +724,69 @@ Not a like-for-like speed comparison: the phone had only the old unaligned file,
 
 Raw logs: `.local/missions/packer-quality/scratch/phone2_eval/`.
 
+### S. 8-bit KV cache on the NPU, and contexts past 2,048 tokens (`feature/hvx-kv-compress`, `31a8eb0`, 2026-12-22, S24 Ultra)
+
+What changed:
+- **`Q8_G32` KV on Hexagon.** Keys and values are stored as int8 with one FP16 scale per 32 values: 1.88× smaller than FP16 (dense models), 3.76× smaller than FP32 (`Qwen4-35B-A3B`). Attention reads int8 directly in HVX. `AEGON_HEX_KV=fp` keeps the old format for A/B.
+- **No fixed 2,048-token cap.** The limit now comes from the KV bytes and the DSP address space. An explicit request above the limit is an error; without a request, dense models get up to 8,192 tokens and MoE up to 4,096.
+- **Measured address window.** The phone mapped 3,017 MiB for the DSP, so dense models plan against 3,084 MiB (was 2,355). MoE keeps 2,355: a larger expert cache would pin more RAM.
+- **Direct hand-off.** Hybrid moves Vulkan's int8 KV to the NPU without going through floats.
+- **Two DSP stack overflows found on the phone and fixed.** FastRPC gives the DSP 16 KB of stack. Inlined KV code overflowed it on `Qwen3.5-4B`, and a wide Q4 kernel overflowed it when 3 draft tokens were checked at once. `tests/dsp_stack.rs` now limits the stack use of these paths.
+
+| Max context, Q8 KV (planned, Q4 packs) | Before | Now |
+| :--- | :---: | :---: |
+| `Gemma 4 E4B` | 2,048 | 65,536 |
+| `Qwen3.5-4B` | 2,048 | 53,248 |
+| `Granite 4.2 3B` | 2,048 | 32,000 |
+
+**Setup.** `--temp 0`, up to 128 new tokens, `ORION-9472` prompt, a fresh process per run, `q3_m` packs (`Qwen4-35B-A3B`: G64, background apps closed before each run). "Old" is `37e19a4`; "FP" is the new build with `AEGON_HEX_KV=fp`. **The phone was warm and often throttled** (32–42 °C, thermal status 0–3, no cooling pauses, partly on battery, partly on AC). Dense 2K and hybrid 1.4K rows are means of 2 runs in mirrored order; every other number is one run. Treat gaps under about 10% as noise, and under about 40% for short hybrid prefill.
+
+**S1. Hexagon, prefill / decode tok/s.**
+
+| Model | Prompt | Old | New, FP KV | New, Q8 KV |
+| :--- | :---: | :---: | :---: | :---: |
+| `Gemma 4 E2B` | 2K | 190.1 / 20.2 | 193.7 / 22.4 | 181.8 / 20.9 |
+| `Gemma 4 E2B` | 8K | refused | 122.2 / 16.5 | 118.4 / 17.2 |
+| `Gemma 4 E2B` | 16K | refused | 64.0 / 11.4 | **80.2** / 11.3 |
+| `Qwen3.5-2B` | 2K | 117.2 / 35.2 | 117.6 / 35.0 | 115.0 / 34.6 |
+| `Qwen3.5-2B` | 8K | refused | 82.5 / 28.5 | 86.1 / 28.5 |
+| `Qwen3.5-2B` | 16K | refused | 43.8 / 17.5 | **64.9** / 19.5 |
+| `Qwen3.5-2B` | 32K | refused | above its limit | 44.0 / 14.5 |
+| `Gemma 4 E4B` | 2K | 65.9 / 13.5 | 66.5 / 14.1 | 64.6 / 13.8 |
+| `Gemma 4 E4B` | 8K | refused | 52.4 / 11.4 | 51.5 / 10.9 |
+| `Gemma 4 E4B` | 16K | refused | 36.4 / 7.4 | 39.7 / 8.8* |
+| `Qwen3.5-4B` | 8K | refused | — | 32.2 / 12.5 |
+| `Qwen3.5-4B` | 16K | refused | — | 23.9 / 10.0 |
+| `Qwen4-35B-A3B` | 2K | 10.5 / 6.8 | 10.4 / 7.0 | 11.0 / 8.8† |
+| `Qwen4-35B-A3B` | 8K | refused | — | 9.4 / 6.3 |
+
+\* The Q8 run was on a cooler phone (36 vs 42 °C), so part of the gap may be heat. Both runs gave the same text.
+† The same setup with speculation on gave 11.8 / 6.7, so this is not evidence of a faster decode.
+
+At 16K, Q8 prefill was 1.25× (`Gemma 4 E2B`) and 1.48× (`Qwen3.5-2B`) faster than FP in back-to-back runs at the same temperature. At 2K, Q8 prefill is 2–6% slower than FP.
+
+**S2. Hybrid (Vulkan prefill, Hexagon decode).** The hand-off is the time to move the KV and recurrent state to the NPU.
+
+| Model | Prompt | FP: prefill / decode | FP hand-off | Q8: prefill / decode | Q8 hand-off |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `Gemma 4 E2B` | 1.4K | 567.0 / 24.7 | 8.2 ms | 645.4 / 24.1 | 6.8 ms |
+| `Gemma 4 E2B` | 8K | 232.8 / 18.4 | 18.6 ms | 235.7 / 17.7 | **12.7 ms** |
+| `Gemma 4 E2B` | 16K | 160.1 / 11.5 | 23.1 ms | 181.7 / 12.7 | **15.6 ms** |
+| `Qwen3.5-2B` | 1.4K | 116.5 / 37.1 | 14.4 ms | 130.6 / 37.7 | 14.8 ms |
+| `Qwen3.5-2B` | 8K | 136.8 / 29.8 | 47.8 ms | 107.0 / 30.3 | **38.7 ms** |
+| `Qwen3.5-2B` | 16K | 105.9 / 18.1 | 54.4 ms | 103.4 / 24.0 | **44.4 ms** |
+| `Gemma 4 E4B` | 1.4K | 83.2 / 14.3 | 59.3 ms‡ | 89.8 / 14.3 | 16.8 ms |
+| `Gemma 4 E4B` | 8K | 75.3 / 12.0 | 41.5 ms | 82.2 / 11.5 | **32.4 ms** |
+| `Qwen3.5-4B` | 1.4K | 47.0 / 16.6 | 35.0 ms | 43.3 / 16.5 | 24.4 ms |
+| `Qwen3.5-4B` | 8K | 43.6 / 12.2 | 86.2 ms | 37.4 / 12.6 | **45.2 ms** |
+| `Qwen4-35B-A3B` | 2K | — | — | 11.8 / 7.2 | 115.9 ms |
+
+‡ 99.4 and 19.2 ms in the two runs.
+
+**S3. Correctness.** 81 of 81 finished runs found `ORION-9472`, up to a 31,114-token prompt on `Qwen3.5-2B`. Speculation on and off gave the same text in 11 of 11 pairs. No DSP crash. One more run, `Gemma 4 E2B` with a 32K prompt, hit our own 10-minute limit and was not repeated. Q8 and FP KV round differently, so their texts can differ; old and new builds with FP KV gave the same text at 2K on all four models tested.
+
+**S4. Not tested on the phone.** Prompts over 16K on any model except `Qwen3.5-2B`; prompts over 8K on `Qwen4-35B-A3B`; hybrid over 8K on the 4B models and over 2K on `Qwen4-35B-A3B`; `LFM3-1.7B`, `MiniCPM5-2B` and `Granite 4.2 3B` with the new cache (packs not on the phone); and the app's local API server with long prompts (covered by unit tests only). With Q4 packs, `Gemma 4 E4B` and `Qwen3.5-4B` loaded a 32K context and answered a 2K prompt. Peak RSS does not show the KV saving, because DSP memory is not counted in it. Raw logs: `.local/missions/hvx-kv-compress/phone/raw/`.
+
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
 S24 Ultra, 2026-12-17, `feature/hybrid-engine`, `q3_m` `.aegon`, `--temp 0`, `--max-ctx 2048`, ~1.48K–1.55K-token `ORION-9472` needle prompt (cool start, 27.7 °C). Handoff = Vulkan `Q8_G32` KV (+ DeltaNet state) → canonical FP16 → Hexagon `Vhf` (CPU, threaded).
