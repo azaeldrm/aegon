@@ -123,8 +123,16 @@ fn dsp_frames_fit_the_fastrpc_stack() {
             f.frame
         );
     }
-    // Attention, including its deepest kernel (FP16 path: about 7.6 and 8.5 KB).
-    for (name, max) in [("run_attn_slice", 7800), ("run_attn_batch_slice", 8800)] {
+    // Whole job chains, run by the server thread below those bodies: attention including its deepest
+    // kernel, and batched GEMM including the 3-token leaf used by odd verify batches.
+    for (name, max) in [
+        ("run_attn_slice", 7800),
+        ("run_attn_batch_slice", 8800),
+        ("run_q4_gemm_batch_udma_slice", 13300),
+        ("run_q3_gemm_batch_udma_slice", 13300),
+        ("run_q4_gemm_glu_quant_b_udma_slice", 13300),
+        ("run_q3_gemm_glu_quant_b_udma_slice", 13300),
+    ] {
         let d = depth(&funcs, name);
         assert!(d > 5000 && d <= max, "{name}: chain {d} B, limit {max} B");
     }

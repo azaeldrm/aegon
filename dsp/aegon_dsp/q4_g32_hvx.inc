@@ -1732,9 +1732,65 @@ static HVX_Vector hvx_accum_tail_gen_interleaved(
     return acc_qf32;
 }
 
+// Row pairs of the 2560/1536-wide matrices. Kept apart from run_q4_gemm_batch_range_general: its
+// 3.6 KB frame on top of the 9-10 KB 2x2/2x3 leaves overflowed the 16 KB FastRPC server stack for
+// odd verify batches. Returns the first row left for the per-row path.
+__attribute__((noinline))
+static uint32_t run_q4_gemm_batch_wide_pairs(
+    const uint8_t *qs_all, const uint16_t *sc_all, float *out,
+    uint32_t out_stride, uint32_t r0, uint32_t r1_fast,
+    uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask, uint32_t do_pf
+) {
+    uint32_t q_stride = cols >> 1;
+    uint32_t n_groups = cols >> 5;
+    const int8_t *xb_base = g_ctx.xb_lohi_vtcm;
+    uint32_t batch2 = (batch & 1u) ? (batch - 3u) : batch;
+    uint32_t has_b3 = batch & 1u;
+
+    uint32_t r_even_end = r0 + ((r1_fast - r0) & ~1u);
+    uint32_t chunk_rows = do_pf ? 8u : (r_even_end - r0);
+    if (do_pf) {
+        uint32_t warm = (r_even_end - r0) < 8u ? (r_even_end - r0) : 8u;
+        l2fetch_1d(qs_all + (size_t)r0 * q_stride, warm * q_stride);
+        l2fetch_1d(sc_all + (size_t)r0 * n_groups, warm * (n_groups << 1));
+    }
+    for (uint32_t rc = r0; rc < r_even_end; rc += chunk_rows) {
+        uint32_t rc_end = rc + chunk_rows;
+        if (rc_end > r_even_end) rc_end = r_even_end;
+        uint32_t n_pairs = (rc_end - rc) >> 1;
+        if (do_pf && rc_end < r_even_end) {
+            uint32_t pf = (r_even_end - rc_end) < 8u ? (r_even_end - rc_end) : 8u;
+            l2fetch_1d(qs_all + (size_t)rc_end * q_stride, pf * q_stride);
+            l2fetch_1d(sc_all + (size_t)rc_end * n_groups, pf * (n_groups << 1));
+        }
+        const HVX_Vector *qv = (const HVX_Vector *)(qs_all + (size_t)rc * q_stride);
+        const uint16_t *sc = sc_all + (size_t)rc * n_groups;
+        for (uint32_t t0 = 0u; t0 < batch2; t0 += 2u) {
+            const HVX_Vector *xt0 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 0u) * XB_LOHI_STRIDE_BYTES);
+            const HVX_Vector *xt1 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 1u) * XB_LOHI_STRIDE_BYTES);
+            const HVX_Vector *xs0 = (const HVX_Vector *)g_xb_sum[t0 + 0u], *xc0 = (const HVX_Vector *)g_xb_sc[t0 + 0u];
+            const HVX_Vector *xs1 = (const HVX_Vector *)g_xb_sum[t0 + 1u], *xc1 = (const HVX_Vector *)g_xb_sc[t0 + 1u];
+            if (cols == 2560u) q4_2row_2560_2x2_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, v_tail_mask, n_pairs, out, out_stride, t0, rc);
+            else               q4_2row_1536_2x2_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, v_tail_mask, n_pairs, out, out_stride, t0, rc);
+        }
+        if (has_b3) {
+            uint32_t t0 = batch2;
+            const HVX_Vector *xt0 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 0u) * XB_LOHI_STRIDE_BYTES);
+            const HVX_Vector *xt1 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 1u) * XB_LOHI_STRIDE_BYTES);
+            const HVX_Vector *xt2 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 2u) * XB_LOHI_STRIDE_BYTES);
+            const HVX_Vector *xs0 = (const HVX_Vector *)g_xb_sum[t0 + 0u], *xc0 = (const HVX_Vector *)g_xb_sc[t0 + 0u];
+            const HVX_Vector *xs1 = (const HVX_Vector *)g_xb_sum[t0 + 1u], *xc1 = (const HVX_Vector *)g_xb_sc[t0 + 1u];
+            const HVX_Vector *xs2 = (const HVX_Vector *)g_xb_sum[t0 + 2u], *xc2 = (const HVX_Vector *)g_xb_sc[t0 + 2u];
+            if (cols == 2560u) q4_2row_2560_2x3_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, xt2, xs2, xc2, v_tail_mask, n_pairs, out, out_stride, t0, rc);
+            else               q4_2row_1536_2x3_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, xt2, xs2, xc2, v_tail_mask, n_pairs, out, out_stride, t0, rc);
+        }
+    }
+    return r_even_end;
+}
+
 // Core batched Q4_G32 GEMM range runner (shared by DDR l2fetch path, VTCM UDMA tiles, and host emulator).
 __attribute__((noinline))
-static void run_q4_gemm_batch_range_core(
+static void run_q4_gemm_batch_range_general(
     const uint8_t *qs_all, const uint16_t *sc_all, float *out,
     uint32_t out_stride, uint32_t r0, uint32_t r1, uint32_t r1_fast,
     uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask, uint64_t *sc_pad64,
@@ -1802,46 +1858,6 @@ static void run_q4_gemm_batch_range_core(
                 }
             }
             r_start = r;
-        } else if ((cols == 2560u || cols == 1536u) && r1_fast >= r0 + 2u) {
-            uint32_t r_even_end = r0 + ((r1_fast - r0) & ~1u);
-            uint32_t chunk_rows = do_pf ? 8u : (r_even_end - r0);
-            if (do_pf) {
-                uint32_t warm = (r_even_end - r0) < 8u ? (r_even_end - r0) : 8u;
-                l2fetch_1d(qs_all + (size_t)r0 * q_stride, warm * q_stride);
-                l2fetch_1d(sc_all + (size_t)r0 * n_groups, warm * (n_groups << 1));
-            }
-            for (uint32_t rc = r0; rc < r_even_end; rc += chunk_rows) {
-                uint32_t rc_end = rc + chunk_rows;
-                if (rc_end > r_even_end) rc_end = r_even_end;
-                uint32_t n_pairs = (rc_end - rc) >> 1;
-                if (do_pf && rc_end < r_even_end) {
-                    uint32_t pf = (r_even_end - rc_end) < 8u ? (r_even_end - rc_end) : 8u;
-                    l2fetch_1d(qs_all + (size_t)rc_end * q_stride, pf * q_stride);
-                    l2fetch_1d(sc_all + (size_t)rc_end * n_groups, pf * (n_groups << 1));
-                }
-                const HVX_Vector *qv = (const HVX_Vector *)(qs_all + (size_t)rc * q_stride);
-                const uint16_t *sc = sc_all + (size_t)rc * n_groups;
-                for (uint32_t t0 = 0u; t0 < batch2; t0 += 2u) {
-                    const HVX_Vector *xt0 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 0u) * XB_LOHI_STRIDE_BYTES);
-                    const HVX_Vector *xt1 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 1u) * XB_LOHI_STRIDE_BYTES);
-                    const HVX_Vector *xs0 = (const HVX_Vector *)g_xb_sum[t0 + 0u], *xc0 = (const HVX_Vector *)g_xb_sc[t0 + 0u];
-                    const HVX_Vector *xs1 = (const HVX_Vector *)g_xb_sum[t0 + 1u], *xc1 = (const HVX_Vector *)g_xb_sc[t0 + 1u];
-                    if (cols == 2560u) q4_2row_2560_2x2_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, v_tail_mask, n_pairs, out, out_stride, t0, rc);
-                    else               q4_2row_1536_2x2_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, v_tail_mask, n_pairs, out, out_stride, t0, rc);
-                }
-                if (has_b3) {
-                    uint32_t t0 = batch2;
-                    const HVX_Vector *xt0 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 0u) * XB_LOHI_STRIDE_BYTES);
-                    const HVX_Vector *xt1 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 1u) * XB_LOHI_STRIDE_BYTES);
-                    const HVX_Vector *xt2 = (const HVX_Vector *)(xb_base + (size_t)(t0 + 2u) * XB_LOHI_STRIDE_BYTES);
-                    const HVX_Vector *xs0 = (const HVX_Vector *)g_xb_sum[t0 + 0u], *xc0 = (const HVX_Vector *)g_xb_sc[t0 + 0u];
-                    const HVX_Vector *xs1 = (const HVX_Vector *)g_xb_sum[t0 + 1u], *xc1 = (const HVX_Vector *)g_xb_sc[t0 + 1u];
-                    const HVX_Vector *xs2 = (const HVX_Vector *)g_xb_sum[t0 + 2u], *xc2 = (const HVX_Vector *)g_xb_sc[t0 + 2u];
-                    if (cols == 2560u) q4_2row_2560_2x3_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, xt2, xs2, xc2, v_tail_mask, n_pairs, out, out_stride, t0, rc);
-                    else               q4_2row_1536_2x3_loop(qv, sc, xt0, xs0, xc0, xt1, xs1, xc1, xt2, xs2, xc2, v_tail_mask, n_pairs, out, out_stride, t0, rc);
-                }
-            }
-            r_start = r_even_end;
         } else if (rem_hvx == 4u && r1_fast >= r0 + 2u) {
             uint32_t q_vecs = (n_blk64 << 3) + 4u;
             uint32_t tb = n_blk64 << 3, txb = n_blk64 << 4, tgb = n_blk64 << 6;
@@ -1999,6 +2015,19 @@ static void run_q4_gemm_batch_range_core(
             }
         }
     }
+}
+
+static __attribute__((noinline)) void run_q4_gemm_batch_range_core(
+    const uint8_t *qs_all, const uint16_t *sc_all, float *out,
+    uint32_t out_stride, uint32_t r0, uint32_t r1, uint32_t r1_fast,
+    uint32_t cols, uint32_t batch, HVX_Vector v_tail_mask, uint64_t *sc_pad64,
+    uint32_t tid, uint32_t do_pf
+) {
+    if (batch >= 2u && (cols == 2560u || cols == 1536u) && r1_fast >= r0 + 2u) {
+        r0 = run_q4_gemm_batch_wide_pairs(qs_all, sc_all, out, out_stride, r0, r1_fast, cols, batch, v_tail_mask, do_pf);
+        if (r0 >= r1) return;
+    }
+    run_q4_gemm_batch_range_general(qs_all, sc_all, out, out_stride, r0, r1, r1_fast, cols, batch, v_tail_mask, sc_pad64, tid, do_pf);
 }
 
 #endif // AEGON_Q4_G32_HVX_INC
