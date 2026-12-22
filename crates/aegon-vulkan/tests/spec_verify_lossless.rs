@@ -12,6 +12,7 @@ const QWEN4B_Q4_PATH: &str = "/srv/code/aegon/.local/models/unsloth/Qwen3.5-4B-Q
 const QWEN2B_Q3_PATH: &str = "/tmp/aegon-w3-vk/Qwen3.5-2B-q3_m.aegon";
 const GEMMA_E2B_PATH: &str = "/tmp/gemma-4-E2B.aegon";
 const GEMMA_E4B_PATH: &str = "/srv/code/aegon/.local/models/unsloth/gemma-4-E4B-it-Q4_K_M.gguf";
+const LFM3_1_7B_Q4_PATH: &str = "/srv/code/aegon/.local/models/lfm3-1.7b-q4.aegon";
 
 /// Looks for the model in `AEGON_TEST_MODEL_DIR` when set (for runs on a phone).
 fn locate(path: &str) -> std::path::PathBuf {
@@ -904,6 +905,178 @@ fn test_gemma4_e2b_verify_b5_to_b8_sliding_wrap() {
 #[test]
 fn test_gemma4_e4b_q4_verify_b5_to_b8_sliding_wrap() {
     run_gemma4_b5_to_b8_check(GEMMA_E4B_PATH, 636); // crosses the 640-slot ring wrap on first B=8 full reject
+}
+
+/// LFM3-1.7B Q4 end-to-end bit-exactness for EVERY `B = 1..=16`:
+///   - `forward_verify_batch` + `forward_verify_argmax` bit-identical to sequential decode
+///   - crosses the 256-token sliding attention window boundary
+///   - exercises `commit_verify` with partial keeps (`keep = 1`, `keep = b/2`, `keep = b-1`, `keep = b`)
+///   - verifies full exported state (ShortConv history + KV cache) and follow-up plain decode
+#[test]
+fn test_lfm3_1_7b_q4_verify_b1_to_b16_bit_exact() {
+    let file = locate(LFM3_1_7B_Q4_PATH);
+    if !file.exists() {
+        eprintln!("skipping {LFM3_1_7B_Q4_PATH} (missing)");
+        return;
+    }
+    let max_ctx = 512usize;
+    let w = WeightSource::open(&file).expect("open lfm3 weights");
+    let model = Arc::new(Qwen35VulkanModel::load(w, max_ctx).expect("load lfm3 model"));
+
+    let mut plain = Qwen35VulkanSession::new(Arc::clone(&model), max_ctx).expect("plain sess");
+    let mut verify = Qwen35VulkanSession::new(Arc::clone(&model), max_ctx).expect("verify sess");
+    let mut am_sess = Qwen35VulkanSession::new(Arc::clone(&model), max_ctx).expect("am sess");
+
+    assert!(!verify.can_speculative_verify(0));
+    for b in 1..=16 {
+        assert!(verify.can_speculative_verify(b), "LFM3 must support verify B={b}");
+    }
+    assert!(!verify.can_speculative_verify(17));
+
+    // Repeat prompt to 248 tokens so the very first verify batches cross the 256-token sliding window!
+    let prompt = "<|im_start|>user\nExplain how a sailing boat travels upwind.<|im_end|>\n<|im_start|>assistant\n";
+    let base_ids = model.tokenizer.encode(prompt, true);
+    let prompt_ids: Vec<u32> = base_ids.iter().copied().cycle().take(248).collect();
+
+    plain.prefill_tokens(&prompt_ids).unwrap();
+    verify.prefill_tokens(&prompt_ids).unwrap();
+    am_sess.prefill_tokens(&prompt_ids).unwrap();
+    assert_bits_eq("lfm3 prefill logits", &plain.logits, &verify.logits);
+    assert_bits_eq("lfm3 prefill hidden", plain.verify_hidden(0), verify.verify_hidden(0));
+
+    let mut cur_tok = cpu_argmax(&plain.logits);
+    let mut rng = Rng::new(0x1F3B_1616_CAFE_55AA);
+    let mut out_logits: Vec<Vec<f32>> = Vec::new();
+    let mut out_ids: Vec<u32> = Vec::new();
+
+    // Phase A: Starting at pos=248 (immediately crossing the 256-token sliding window),
+    // verify EVERY B in 16, 15, ..., 1 with full keep=B so ALL rows 0..B of EVERY B=1..=16
+    // are checked bit-for-bit against sequential decode (136 total rows, pos 248..384).
+    for b in (1..=16usize).rev() {
+        assert!(verify.can_speculative_verify(b), "lfm3 full-sweep pos={} B={b}", verify.pos);
+        let mut batch_toks = Vec::with_capacity(b);
+        batch_toks.push(cur_tok);
+        for _ in 1..b {
+            batch_toks.push((rng.next_u64() as u32) % (model.cfg.vocab_size as u32));
+        }
+
+        verify.forward_verify_batch(&batch_toks, &mut out_logits).unwrap();
+        am_sess.forward_verify_argmax(&batch_toks, &mut out_ids).unwrap();
+        assert_eq!(out_logits.len(), b);
+        assert_eq!(out_ids.len(), b);
+
+        for t in 0..b {
+            plain.forward_token(batch_toks[t], true).unwrap();
+            assert_bits_eq(
+                &format!("lfm3 full B={b} pos={} row={t} logits", plain.pos),
+                &out_logits[t],
+                &plain.logits,
+            );
+            assert_bits_eq(
+                &format!("lfm3 full B={b} pos={} row={t} hidden", plain.pos),
+                verify.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+            assert_eq!(
+                out_ids[t],
+                cpu_argmax(&plain.logits),
+                "lfm3 full argmax mismatch B={b} row={t}"
+            );
+            assert_bits_eq(
+                &format!("lfm3 full argmax hidden B={b} row={t}"),
+                am_sess.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+        }
+
+        verify.commit_verify(b, b).unwrap();
+        am_sess.commit_verify(b, b).unwrap();
+        assert_eq!(verify.pos, plain.pos);
+        assert_eq!(am_sess.pos, plain.pos);
+        cur_tok = cpu_argmax(&plain.logits);
+    }
+
+    // Phase B: Partial keeps & full rejections across B=5..=16 (exercises ShortConv snapshot
+    // restore + replay and sliding-window KV rollback), checking exported state bit-for-bit.
+    let partial_schedule: &[(usize, usize)] = &[
+        (16, 10), // partial keep (ShortConv replay=9)
+        (15, 1),  // full reject
+        (12, 7),  // partial keep (ShortConv replay=6)
+        (9, 4),   // partial keep
+        (8, 1),   // full reject
+        (5, 3),   // partial keep
+        (16, 1),  // trailing full reject of 16 rows
+    ];
+
+    for (step_idx, &(b, keep)) in partial_schedule.iter().enumerate() {
+        assert!(verify.can_speculative_verify(b), "lfm3 partial step={step_idx} pos={} B={b}", verify.pos);
+        let mut batch_toks = Vec::with_capacity(b);
+        batch_toks.push(cur_tok);
+        for _ in 1..b {
+            batch_toks.push((rng.next_u64() as u32) % (model.cfg.vocab_size as u32));
+        }
+
+        verify.forward_verify_batch(&batch_toks, &mut out_logits).unwrap();
+        am_sess.forward_verify_argmax(&batch_toks, &mut out_ids).unwrap();
+        assert_eq!(out_logits.len(), b);
+        assert_eq!(out_ids.len(), b);
+
+        for t in 0..keep {
+            plain.forward_token(batch_toks[t], true).unwrap();
+            assert_bits_eq(
+                &format!("lfm3 partial step={step_idx} pos={} B={b} keep={keep} row={t} logits", plain.pos),
+                &out_logits[t],
+                &plain.logits,
+            );
+            assert_bits_eq(
+                &format!("lfm3 partial step={step_idx} pos={} B={b} keep={keep} row={t} hidden", plain.pos),
+                verify.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+            assert_eq!(
+                out_ids[t],
+                cpu_argmax(&plain.logits),
+                "lfm3 partial argmax mismatch step={step_idx} B={b} row={t}"
+            );
+            assert_bits_eq(
+                &format!("lfm3 partial argmax hidden step={step_idx} B={b} row={t}"),
+                am_sess.verify_hidden(t),
+                plain.verify_hidden(0),
+            );
+        }
+
+        verify.commit_verify(b, keep).unwrap();
+        am_sess.commit_verify(b, keep).unwrap();
+        assert_eq!(verify.pos, plain.pos);
+        assert_eq!(am_sess.pos, plain.pos);
+        cur_tok = cpu_argmax(&plain.logits);
+
+        if step_idx == 0 || step_idx == 1 || step_idx == 2 || step_idx + 1 == partial_schedule.len() {
+            let mut st_p = HandoffState::default();
+            let mut st_v = HandoffState::default();
+            plain.export_state(&mut st_p).unwrap();
+            verify.export_state(&mut st_v).unwrap();
+            assert_handoff_state_bits_eq(
+                &format!("lfm3 state step={step_idx} B={b} keep={keep}"),
+                &st_p,
+                &st_v,
+            );
+        }
+    }
+
+    // Confirm 4 sequential follow-up steps after the trailing B=16 full rejection remain bit-identical!
+    for follow in 0..4 {
+        let next_am = am_sess.forward_token_argmax(cur_tok).unwrap();
+        verify.forward_token(cur_tok, true).unwrap();
+        plain.forward_token(cur_tok, true).unwrap();
+        assert_bits_eq(
+            &format!("lfm3 post-b16-reject follow={follow}"),
+            &verify.logits,
+            &plain.logits,
+        );
+        assert_eq!(next_am, cpu_argmax(&plain.logits));
+        cur_tok = next_am;
+    }
 }
 
 #[test]

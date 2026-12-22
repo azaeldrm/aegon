@@ -934,6 +934,49 @@ const SPV_Q3G32_VERIFY_DP4A_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), 
 const SPV_Q3G32_VERIFY_DP4A_GLU_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_glu_b8.spv"));
 const SPV_Q4_VERIFY_DP4A_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_b8.spv"));
 const SPV_Q4_VERIFY_DP4A_GLU_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_b8.spv"));
+const SPV_Q4_VERIFY_DP4A_LANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_lane.spv"));
+const SPV_Q4_VERIFY_DP4A_GLU_LANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_lane.spv"));
+
+/// Runtime-selectable Q4_G32 B=5..16 DP4A verify kernel variant (`AEGON_VK_Q4_VERIFY_B16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Q4VerifyB16Variant {
+    /// 64-lane coalesced register-accumulator kernel (4 rows plain / 2 GLU, 4.25 KB write-once LDS, TB in {8, 12, 16}).
+    Lane,
+    /// Legacy B=5..8 baseline (`vk_q4_verify_dp4a_b8`, chunked B<=4 fallback for B=9..16).
+    B8,
+}
+
+impl Q4VerifyB16Variant {
+    pub const ALL: &'static [Q4VerifyB16Variant] = &[
+        Q4VerifyB16Variant::Lane,
+        Q4VerifyB16Variant::B8,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Lane => "lane",
+            Self::B8 => "b8",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lane" => Some(Self::Lane),
+            "b8" => Some(Self::B8),
+            _ => None,
+        }
+    }
+
+    /// The variant named by `AEGON_VK_Q4_VERIFY_B16`, or `None` for the default (`Lane`).
+    pub fn from_env() -> Result<Option<Self>, String> {
+        match std::env::var("AEGON_VK_Q4_VERIFY_B16") {
+            Ok(v) if !v.trim().is_empty() => Self::parse(&v).map(Some).ok_or_else(|| {
+                format!("unknown AEGON_VK_Q4_VERIFY_B16='{v}'; expected lane or b8")
+            }),
+            _ => Ok(None),
+        }
+    }
+}
 
 /// Runtime-selectable Q3_G32 & Q4_G32 verify kernel candidate (`AEGON_VK_VERIFY_KERNEL`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1608,11 +1651,14 @@ struct DescCacheState {
 
 #[derive(Default)]
 struct Dp4aB8Pipelines {
-    // Indexed by `batch - 5` for specialized T_SPEC in 5..=8; lazily compiled on first use.
+    // Indexed by `batch - 5` for legacy specialized T_SPEC in 5..=8; lazily compiled on first use.
     q4_gemm: [Option<VkPipelineObj>; 4],
     q4_glu: [Option<VkPipelineObj>; 4],
     q3_gemm: [Option<VkPipelineObj>; 4],
     q3_glu: [Option<VkPipelineObj>; 4],
+    // Indexed by `n_tb - 2` for Q4 B=5..16 (N_TB in 2..=4 => TB in {8, 12, 16}); lazily compiled.
+    q4_lane_gemm: [Option<VkPipelineObj>; 3],
+    q4_lane_glu: [Option<VkPipelineObj>; 3],
 }
 
 #[cfg(debug_assertions)]
@@ -1873,6 +1919,8 @@ pub struct VkContext {
     pub has_f16: bool,
     pub has_pipe_exec_props: bool,
     pub verify_kernel: VerifyKernel,
+    pub q4_verify_b16: Q4VerifyB16Variant,
+    capture_lazy_pipe_stats: bool,
     pub attn_cfg: AttnQ8Config,
     pub f16_decode: bool,
     pub use_flat_gemv: bool,
@@ -2092,6 +2140,7 @@ impl VkContext {
 
     fn new_inner(force_timestamps: bool, explicit_cache_path: Option<&Path>) -> Result<Self, String> {
         let verify_kernel_env = VerifyKernel::from_env()?;
+        let q4_verify_b16 = Q4VerifyB16Variant::from_env()?.unwrap_or(Q4VerifyB16Variant::Lane);
         let attn_cfg = AttnQ8Config::from_env()?;
         let want_priority = GlobalPriority::from_env()?;
         let mut lib = ptr::null_mut();
@@ -2723,6 +2772,8 @@ impl VkContext {
             SPV_SHORTCONV, SPV_HEAD_GATE,
             SPV_MOE_Q4_GLU, SPV_MOE_Q4_DOWN, SPV_MOE_Q3_GLU, SPV_MOE_Q3_DOWN,
             SPV_MOE_Q2G32_GLU, SPV_MOE_Q2G32_DOWN,
+            SPV_Q4_VERIFY_DP4A_B8, SPV_Q4_VERIFY_DP4A_GLU_B8,
+            SPV_Q4_VERIFY_DP4A_LANE, SPV_Q4_VERIFY_DP4A_GLU_LANE,
         ] {
             for &b in spv {
                 cache_sig = (cache_sig ^ b as u64).wrapping_mul(0x100000001b3);
@@ -3180,6 +3231,8 @@ impl VkContext {
             has_f16,
             has_pipe_exec_props,
             verify_kernel,
+            q4_verify_b16,
+            capture_lazy_pipe_stats: force_timestamps && has_pipe_exec_props,
             attn_cfg,
             f16_decode: f16_decode_ok,
             use_flat_gemv,
@@ -3531,6 +3584,17 @@ impl VkContext {
         push_bytes: u32,
         spec_u32: &[u32],
     ) -> Result<VkPipelineObj, String> {
+        self.create_compute_pipeline_spec_flags(spv, num_bindings, push_bytes, spec_u32, 0)
+    }
+
+    fn create_compute_pipeline_spec_flags(
+        &self,
+        spv: &[u8],
+        num_bindings: u32,
+        push_bytes: u32,
+        spec_u32: &[u32],
+        pipe_flags: VkFlags,
+    ) -> Result<VkPipelineObj, String> {
         if spv.len() % 4 != 0 {
             return Err(format!("SPIR-V byte length {} is not a multiple of 4", spv.len()));
         }
@@ -3626,7 +3690,7 @@ impl VkContext {
         let cpci = VkComputePipelineCreateInfo {
             s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             p_next: ptr::null(),
-            flags: 0,
+            flags: pipe_flags,
             stage: VkPipelineShaderStageCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 p_next: ptr::null(),
@@ -5777,13 +5841,31 @@ impl VkContext {
         Ok(())
     }
 
-    /// Count of lazily compiled specialized B=5..8 dp4a verify pipelines (0 until B>=5 is dispatched).
+    /// Human-readable description of the active verify kernel and Q4 B=5..16 variant.
+    pub fn verify_kernel_label(&self) -> String {
+        match self.verify_kernel {
+            VerifyKernel::Cur => "cur".to_string(),
+            VerifyKernel::Dp4a => format!("dp4a/{}", self.q4_verify_b16.name()),
+        }
+    }
+
+    /// Count of lazily compiled B=5..16 dp4a verify pipelines (0 until B>=5 is dispatched).
     pub fn dp4a_b8_compiled_count(&self) -> usize {
         let g = self.dp4a_b8_pipes.lock().unwrap();
         g.q4_gemm.iter().filter(|p| p.is_some()).count()
             + g.q4_glu.iter().filter(|p| p.is_some()).count()
             + g.q3_gemm.iter().filter(|p| p.is_some()).count()
             + g.q3_glu.iter().filter(|p| p.is_some()).count()
+            + g.q4_lane_gemm.iter().filter(|p| p.is_some()).count()
+            + g.q4_lane_glu.iter().filter(|p| p.is_some()).count()
+    }
+
+    fn lazy_pipe_flags(&self) -> VkFlags {
+        if self.capture_lazy_pipe_stats {
+            VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR
+        } else {
+            0
+        }
     }
 
     fn get_or_create_dp4a_b8(
@@ -5821,9 +5903,61 @@ impl VkContext {
         if let Some(p) = *slot {
             return Ok(p);
         }
-        let pipe = self.create_compute_pipeline_spec(spv, 4, push_bytes, &[batch])?;
+        let pipe = self.create_compute_pipeline_spec_flags(spv, 4, push_bytes, &[batch], self.lazy_pipe_flags())?;
         *slot = Some(pipe);
         Ok(pipe)
+    }
+
+    fn get_or_create_q4_dp4a_b16(
+        &self,
+        variant: Q4VerifyB16Variant,
+        glu: bool,
+        n_tb: u32,
+    ) -> Result<VkPipelineObj, String> {
+        debug_assert!((2..=4).contains(&n_tb));
+        let idx = (n_tb - 2) as usize;
+        let mut guard = self.dp4a_b8_pipes.lock().unwrap();
+        let (slot, spv, push_bytes): (&mut Option<VkPipelineObj>, &[u8], u32) = match (variant, glu) {
+            (Q4VerifyB16Variant::Lane, false) => (
+                &mut guard.q4_lane_gemm[idx],
+                SPV_Q4_VERIFY_DP4A_LANE,
+                std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
+            ),
+            (Q4VerifyB16Variant::Lane, true) => (
+                &mut guard.q4_lane_glu[idx],
+                SPV_Q4_VERIFY_DP4A_GLU_LANE,
+                std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
+            ),
+            (Q4VerifyB16Variant::B8, _) => {
+                return Err("get_or_create_q4_dp4a_b16 does not apply to B8 variant".into());
+            }
+        };
+        if let Some(p) = *slot {
+            return Ok(p);
+        }
+        let pipe = self.create_compute_pipeline_spec_flags(spv, 4, push_bytes, &[n_tb], self.lazy_pipe_flags())?;
+        *slot = Some(pipe);
+        Ok(pipe)
+    }
+
+    /// Query `VK_KHR_pipeline_executable_properties` statistics for a lazy Q4 B=5..16 DP4A variant.
+    pub fn q4_b16_pipeline_stats(
+        &self,
+        variant: Q4VerifyB16Variant,
+        glu: bool,
+        batch: u32,
+    ) -> Result<Vec<PipelineExecReport>, String> {
+        if !self.has_dp4a || !self.has_pipe_exec_props {
+            return Ok(Vec::new());
+        }
+        let pipe = match variant {
+            Q4VerifyB16Variant::B8 => self.get_or_create_dp4a_b8(MatKind::Q4G32, glu, batch.clamp(5, 8))?,
+            Q4VerifyB16Variant::Lane => {
+                let n_tb = ((batch + 3) / 4).clamp(2, 4);
+                self.get_or_create_q4_dp4a_b16(variant, glu, n_tb)?
+            }
+        };
+        self.pipeline_stats(&pipe)
     }
 
     /// Dispatch a Q4_G32 or Q3_G32 plain verify GEMM using an explicit candidate pipeline set.
@@ -5846,25 +5980,75 @@ impl VkContext {
         ple_off: u32,
         ple_stride: u32,
     ) -> Result<(), String> {
+        self.dispatch_verify_mat_with_b16(
+            kind,
+            self.q4_verify_b16,
+            q4_pipes,
+            q3_pipes,
+            slab,
+            mat,
+            rows_override,
+            x_buf,
+            y_buf,
+            x_vec4_off,
+            y_f32_off,
+            batch,
+            y_row_stride,
+            alpha,
+            ple_off,
+            ple_stride,
+        )
+    }
+
+    /// Dispatch a Q4_G32 or Q3_G32 plain verify GEMM with an explicit Q4 B=5..16 DP4A variant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_verify_mat_with_b16(
+        &self,
+        kind: VerifyKernel,
+        q4_b16: Q4VerifyB16Variant,
+        q4_pipes: &[VkPipelineObj; 5],
+        q3_pipes: &[VkPipelineObj; 5],
+        slab: &VkBuf,
+        mat: &MatSlice,
+        rows_override: Option<u32>,
+        x_buf: &VkBuf,
+        y_buf: &VkBuf,
+        x_vec4_off: u32,
+        y_f32_off: u32,
+        batch: u32,
+        y_row_stride: u32,
+        alpha: f32,
+        ple_off: u32,
+        ple_stride: u32,
+    ) -> Result<(), String> {
         let rows = rows_override.unwrap_or(mat.rows);
         if rows == 0 || batch == 0 {
             return Ok(());
         }
         let gy = (batch + 3) / 4;
         let spec_idx = if batch <= 4 { batch as usize } else { 0 };
-        let gx = match kind {
-            _ => ((rows + 3) / 4).min(65535),
-        };
+        let gx = ((rows + 3) / 4).min(65535);
         if kind == VerifyKernel::Dp4a {
             self.ensure_verify_quant(x_buf, x_vec4_off, mat.cols, batch)?;
-            let use_b8 = (5..=8).contains(&batch);
-            let eff_gy = if use_b8 { 1 } else { gy };
             return match mat.kind {
                 MatKind::Q4G32 => {
-                    let pipe = if use_b8 {
-                        self.get_or_create_dp4a_b8(MatKind::Q4G32, false, batch)?
+                    let (pipe, eff_gx, eff_gy) = if (5..=16).contains(&batch) {
+                        match q4_b16 {
+                            Q4VerifyB16Variant::Lane => {
+                                let n_tb = (batch + 3) / 4;
+                                let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Lane, false, n_tb)?;
+                                (p, gx, 1)
+                            }
+                            Q4VerifyB16Variant::B8 => {
+                                if batch <= 8 {
+                                    (self.get_or_create_dp4a_b8(MatKind::Q4G32, false, batch)?, gx, 1)
+                                } else {
+                                    (q4_pipes[0], gx, gy)
+                                }
+                            }
+                        }
                     } else {
-                        q4_pipes[spec_idx]
+                        (q4_pipes[spec_idx], gx, gy)
                     };
                     self.dispatch(
                         &pipe,
@@ -5883,12 +6067,14 @@ impl VkContext {
                             ple_off,
                             ple_stride,
                         },
-                        gx,
+                        eff_gx,
                         eff_gy,
                         1,
                     )
                 }
                 MatKind::Q3G32 => {
+                    let use_b8 = (5..=8).contains(&batch);
+                    let eff_gy = if use_b8 { 1 } else { gy };
                     let pipe = if use_b8 {
                         self.get_or_create_dp4a_b8(MatKind::Q3G32, false, batch)?
                     } else {
@@ -5984,24 +6170,70 @@ impl VkContext {
         y_row_stride: u32,
         mode: u32,
     ) -> Result<(), String> {
+        self.dispatch_verify_glu_with_b16(
+            kind,
+            self.q4_verify_b16,
+            q4_glu_pipes,
+            q3_glu_pipes,
+            slab,
+            gate,
+            up,
+            x_buf,
+            y_buf,
+            x_vec4_off,
+            y_f32_off,
+            batch,
+            y_row_stride,
+            mode,
+        )
+    }
+
+    /// Dispatch a Q4_G32 or Q3_G32 fused GLU verify GEMM with an explicit Q4 B=5..16 DP4A variant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_verify_glu_with_b16(
+        &self,
+        kind: VerifyKernel,
+        q4_b16: Q4VerifyB16Variant,
+        q4_glu_pipes: &[VkPipelineObj; 5],
+        q3_glu_pipes: &[VkPipelineObj; 5],
+        slab: &VkBuf,
+        gate: &MatSlice,
+        up: &MatSlice,
+        x_buf: &VkBuf,
+        y_buf: &VkBuf,
+        x_vec4_off: u32,
+        y_f32_off: u32,
+        batch: u32,
+        y_row_stride: u32,
+        mode: u32,
+    ) -> Result<(), String> {
         if gate.rows == 0 || batch == 0 {
             return Ok(());
         }
         let gy = (batch + 3) / 4;
         let spec_idx = if batch <= 4 { batch as usize } else { 0 };
-        let gx = match kind {
-            _ => ((gate.rows + 1) / 2).min(65535),
-        };
+        let gx = ((gate.rows + 1) / 2).min(65535);
         if kind == VerifyKernel::Dp4a {
             self.ensure_verify_quant(x_buf, x_vec4_off, gate.cols, batch)?;
-            let use_b8 = (5..=8).contains(&batch);
-            let eff_gy = if use_b8 { 1 } else { gy };
             return match gate.kind {
                 MatKind::Q4G32 => {
-                    let pipe = if use_b8 {
-                        self.get_or_create_dp4a_b8(MatKind::Q4G32, true, batch)?
+                    let (pipe, eff_gx, eff_gy) = if (5..=16).contains(&batch) {
+                        match q4_b16 {
+                            Q4VerifyB16Variant::Lane => {
+                                let n_tb = (batch + 3) / 4;
+                                let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Lane, true, n_tb)?;
+                                (p, gx, 1)
+                            }
+                            Q4VerifyB16Variant::B8 => {
+                                if batch <= 8 {
+                                    (self.get_or_create_dp4a_b8(MatKind::Q4G32, true, batch)?, gx, 1)
+                                } else {
+                                    (q4_glu_pipes[0], gx, gy)
+                                }
+                            }
+                        }
                     } else {
-                        q4_glu_pipes[spec_idx]
+                        (q4_glu_pipes[spec_idx], gx, gy)
                     };
                     self.dispatch(
                         &pipe,
@@ -6020,12 +6252,14 @@ impl VkContext {
                             y_row_stride,
                             mode,
                         },
-                        gx,
+                        eff_gx,
                         eff_gy,
                         1,
                     )
                 }
                 MatKind::Q3G32 => {
+                    let use_b8 = (5..=8).contains(&batch);
+                    let eff_gy = if use_b8 { 1 } else { gy };
                     let pipe = if use_b8 {
                         self.get_or_create_dp4a_b8(MatKind::Q3G32, true, batch)?
                     } else {
@@ -7088,13 +7322,14 @@ impl VkContext {
             .any(|row| row.iter().any(|x| x.pipeline == p));
         let b8_kind = {
             let g = self.dp4a_b8_pipes.lock().unwrap();
-            if g.q4_gemm.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+            let has = |slice: &[Option<VkPipelineObj>]| slice.iter().any(|o| o.is_some_and(|x| x.pipeline == p));
+            if has(&g.q4_gemm) || has(&g.q4_lane_gemm) {
                 1u8
-            } else if g.q4_glu.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+            } else if has(&g.q4_glu) || has(&g.q4_lane_glu) {
                 2u8
-            } else if g.q3_gemm.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+            } else if has(&g.q3_gemm) {
                 3u8
-            } else if g.q3_glu.iter().any(|o| o.is_some_and(|x| x.pipeline == p)) {
+            } else if has(&g.q3_glu) {
                 4u8
             } else {
                 0u8
@@ -7772,8 +8007,15 @@ impl Drop for VkContext {
                 }
             }
             if let Ok(b8) = self.dp4a_b8_pipes.get_mut() {
-                for arr in [&b8.q4_gemm, &b8.q4_glu, &b8.q3_gemm, &b8.q3_glu] {
-                    for opt_p in arr {
+                for slice in [
+                    &b8.q4_gemm[..],
+                    &b8.q4_glu[..],
+                    &b8.q3_gemm[..],
+                    &b8.q3_glu[..],
+                    &b8.q4_lane_gemm[..],
+                    &b8.q4_lane_glu[..],
+                ] {
+                    for opt_p in slice {
                         if let Some(p) = opt_p {
                             (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
                             if p.owns_layout {

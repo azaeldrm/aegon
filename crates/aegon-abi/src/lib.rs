@@ -1625,6 +1625,8 @@ pub struct AegonSession {
     mtp_drafter: Option<MtpSessionDrafter>,
     dspark_tap_layers: Vec<usize>,
     dspark_paused_for_session: bool,
+    dspark_cpu_aux_start: usize,
+    dspark_cpu_aux_buf: Vec<f32>,
     mtp_kv_slots: MtpKvSlots,
     mtp_commit_tokens: Vec<u32>,
     mtp_commit_hiddens: Vec<f32>,
@@ -2581,6 +2583,8 @@ unsafe fn aegon_session_create_inner(
         mtp_drafter: None,
         dspark_tap_layers: Vec::new(),
         dspark_paused_for_session: false,
+        dspark_cpu_aux_start: 0,
+        dspark_cpu_aux_buf: Vec::new(),
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -2632,6 +2636,8 @@ fn detach_draft_model(s: &mut AegonSession) {
     s.mtp_drafter = None;
     s.dspark_tap_layers.clear();
     s.dspark_paused_for_session = false;
+    s.dspark_cpu_aux_start = 0;
+    s.dspark_cpu_aux_buf.clear();
     s.inner.set_prefill_hidden_window(0);
     s.inner.set_aux_host_readback(true);
     let _ = s.inner.set_aux_hidden_layers(&[]);
@@ -2650,6 +2656,8 @@ fn detach_draft_model(s: &mut AegonSession) {
 fn configure_per_token_mtp(s: &mut AegonSession) {
     s.dspark_tap_layers.clear();
     s.dspark_paused_for_session = false;
+    s.dspark_cpu_aux_start = 0;
+    s.dspark_cpu_aux_buf.clear();
     s.inner.set_aux_host_readback(true);
     let _ = s.inner.set_aux_hidden_layers(&[]);
     s.inner.restore_drafter_va();
@@ -3259,6 +3267,8 @@ pub unsafe extern "C" fn aegon_session_reset(session: *mut AegonSession) {
                     let _ = s.inner.set_aux_hidden_layers(&s.dspark_tap_layers);
                 }
             }
+            s.dspark_cpu_aux_start = 0;
+            s.dspark_cpu_aux_buf.clear();
             s.spec_policy.start_conversation();
             s.spec_stats = AegonSpecStats::default();
             s.pending_tokens.clear();
@@ -3362,10 +3372,41 @@ fn flush_qwen_pending(s: &mut AegonSession) -> Result<f64, String> {
     Ok(t0.elapsed().as_secs_f64() * 1e3)
 }
 
+fn flush_dspark_cpu_aux(s: &mut AegonSession) -> Result<(usize, f64), String> {
+    if s.dspark_cpu_aux_buf.is_empty() {
+        return Ok((0, 0.0));
+    }
+    let Some(MtpSessionDrafter::DSpark(d)) = s.mtp_drafter.as_mut() else {
+        s.dspark_cpu_aux_buf.clear();
+        s.dspark_cpu_aux_start = 0;
+        return Ok((0, 0.0));
+    };
+    let aux_dim = d.cfg.aux_dim();
+    let count = if aux_dim > 0 {
+        s.dspark_cpu_aux_buf.len() / aux_dim
+    } else {
+        0
+    };
+    let start_pos = s.dspark_cpu_aux_start;
+    let t0 = Instant::now();
+    let res = if count > 0 {
+        d.ingest_aux_context(start_pos, count, &s.dspark_cpu_aux_buf)
+    } else {
+        Ok(())
+    };
+    s.dspark_cpu_aux_buf.clear();
+    s.dspark_cpu_aux_start = 0;
+    res?;
+    Ok((count, t0.elapsed().as_secs_f64() * 1e3))
+}
+
 /// Prefill `spans`, update the statistics and sample the first new token.
 fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
     let count = spans_len(spans);
     let prev_pos = s.inner.pos();
+    if prev_pos > 0 && count > 0 {
+        s.spec_policy.on_new_turn();
+    }
     let prev_last_hidden = if s.mtp_drafter.is_some() && prev_pos > 0 && !s.last_hidden.is_empty() {
         Some(s.last_hidden.clone())
     } else {
@@ -3374,6 +3415,12 @@ fn run_prefill(s: &mut AegonSession, spans: &[PrefillSpan<'_>]) -> AegonStatus {
 
     let t0 = Instant::now();
     let dspark_active = !s.dspark_paused_for_session;
+    if dspark_active && !s.dspark_cpu_aux_buf.is_empty() {
+        if let Err(e) = flush_dspark_cpu_aux(s) {
+            set_last_error(format!("DSpark CPU prefill pending flush failed: {e}"));
+            return AegonStatus::ErrBackend;
+        }
+    }
     let result = match s.mtp_drafter.as_mut() {
         Some(MtpSessionDrafter::DSpark(d)) if dspark_active => {
             let r = match spans {
@@ -3704,20 +3751,19 @@ fn decode_step_inner(
             .map(|h| h.disable_ngram)
             .unwrap_or(false);
 
-        // 1. N-gram match first (free). Cap length with verify-cost-aware policy limit so
-        //    attaching a K=7 drafter never pushes N-gram into slow B=5..8 verify kernels.
+        // 1. N-gram match first when free and competitive against plain + active MTP/DSpark.
         if !disable_ngram {
             s.drafter.draft_adaptive(&mut s.draft_buf);
-            let ngram_cap = if s.mtp_drafter.is_some() {
-                s.spec_policy.ngram_max_k(room)
-            } else {
-                room
-            };
-            if s.draft_buf.len() > ngram_cap {
-                s.draft_buf.truncate(ngram_cap);
-            }
             if !s.draft_buf.is_empty() {
-                source = DraftSource::Ngram;
+                let ng_k = if s.mtp_drafter.is_some() {
+                    s.spec_policy.select_ngram_k(s.draft_buf.len().min(room), true)
+                } else {
+                    s.draft_buf.len().min(room)
+                };
+                s.draft_buf.truncate(ng_k);
+                if !s.draft_buf.is_empty() {
+                    source = DraftSource::Ngram;
+                }
             }
         }
 
@@ -3739,10 +3785,13 @@ fn decode_step_inner(
                 Some(k) => (DraftPlan { k, is_probe: true }, true),
                 None => (s.spec_policy.choose_draft_k(room), false),
             };
+            // On Hexagon NPU DSpark (which lacks a DSP-side aux gather buffer), tear down aux
+            // taps on pause to avoid per-step DSP ingest; Vulkan GPU and CPU DSpark keep aux
+            // gathered cheaply so they can recover mid-turn and on follow-up turns.
             if !is_forced
-                && s.spec_policy.is_drafting_stopped()
+                && s.spec_policy.is_paused()
                 && !s.dspark_paused_for_session
-                && s.mtp_drafter.as_ref().is_some_and(|d| d.is_dspark())
+                && matches!(s.mtp_drafter.as_ref(), Some(MtpSessionDrafter::DSparkNpu(_)))
             {
                 s.dspark_paused_for_session = true;
                 let _ = s.inner.set_aux_hidden_layers(&[]);
@@ -3763,6 +3812,35 @@ fn decode_step_inner(
                             set_last_error(format!("MTP pending commit flush failed: {e}"));
                             return AegonStatus::ErrBackend;
                         }
+                    }
+                }
+                // Flush any large gathered aux backlog before timing the steady-state draft pass
+                // (still billed to total decode_ms and spec_stats.draft_ms).
+                if !s.dspark_cpu_aux_buf.is_empty() {
+                    match flush_dspark_cpu_aux(s) {
+                        Ok((rows, ms)) => {
+                            s.spec_stats.draft_ms += ms;
+                            s.decode_ms += ms;
+                            if rows <= 8 {
+                                flush_ms += ms;
+                            }
+                        }
+                        Err(e) => {
+                            set_last_error(format!("DSpark CPU gathered aux flush failed: {e}"));
+                            return AegonStatus::ErrBackend;
+                        }
+                    }
+                }
+                if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
+                    if d.gathered_aux_rows() > 8 {
+                        let t_fl = Instant::now();
+                        if let Err(e) = d.flush_gathered_aux() {
+                            set_last_error(format!("DSpark GPU gathered aux flush failed: {e}"));
+                            return AegonStatus::ErrBackend;
+                        }
+                        let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
+                        s.spec_stats.draft_ms += fl_ms;
+                        s.decode_ms += fl_ms;
                     }
                 }
                 let t_draft = Instant::now();
@@ -3841,8 +3919,8 @@ fn decode_step_inner(
         if !s.dspark_paused_for_session {
             if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
                 let t_fl = Instant::now();
-                if let Err(e) = d.flush_pending_aux() {
-                    set_last_error(format!("DSpark GPU pending flush failed: {e}"));
+                if let Err(e) = d.stash_pending_aux() {
+                    set_last_error(format!("DSpark GPU pending stash failed: {e}"));
                     return AegonStatus::ErrBackend;
                 }
                 let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
@@ -3938,12 +4016,23 @@ fn decode_step_inner(
                 }
                 MtpSessionDrafter::DSpark(drafter) => {
                     let keep = outcome.keep_tokens;
-                    s.mtp_commit_hiddens.clear();
-                    for j in 0..keep {
-                        s.mtp_commit_hiddens
-                            .extend_from_slice(s.inner.verify_aux_hidden(j));
+                    if s.spec_policy.is_paused() || matches!(source, DraftSource::Ngram) {
+                        if s.dspark_cpu_aux_buf.is_empty() {
+                            s.dspark_cpu_aux_start = pos_before;
+                        }
+                        for j in 0..keep {
+                            s.dspark_cpu_aux_buf
+                                .extend_from_slice(s.inner.verify_aux_hidden(j));
+                        }
+                        Ok(())
+                    } else {
+                        s.mtp_commit_hiddens.clear();
+                        for j in 0..keep {
+                            s.mtp_commit_hiddens
+                                .extend_from_slice(s.inner.verify_aux_hidden(j));
+                        }
+                        drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
                     }
-                    drafter.ingest_aux_context(pos_before, keep, &s.mtp_commit_hiddens)
                 }
                 MtpSessionDrafter::DSparkGpu(drafter) => s
                     .inner
@@ -4015,7 +4104,12 @@ fn decode_step_inner(
                 s.spec_stats.ngram_drafted += k as u64;
                 s.spec_stats.ngram_accepted += outcome.accepted_drafts as u64;
                 if s.mtp_drafter.is_some() {
-                    s.spec_policy.record_verify_time_only(k, verify_ms);
+                    s.spec_policy.record_ngram_verify(
+                        k,
+                        verify_ms,
+                        outcome.accepted_drafts,
+                        hit_eos,
+                    );
                 }
             }
             DraftSource::Mtp {
@@ -4058,8 +4152,8 @@ fn decode_step_inner(
     if !s.dspark_paused_for_session {
         if let Some(MtpSessionDrafter::DSparkGpu(d)) = s.mtp_drafter.as_mut() {
             let t_fl = Instant::now();
-            if let Err(e) = d.flush_pending_aux() {
-                set_last_error(format!("DSpark GPU pending flush failed: {e}"));
+            if let Err(e) = d.stash_pending_aux() {
+                set_last_error(format!("DSpark GPU pending stash failed: {e}"));
                 return AegonStatus::ErrBackend;
             }
             let fl_ms = t_fl.elapsed().as_secs_f64() * 1e3;
@@ -4120,9 +4214,13 @@ fn decode_step_inner(
                     drafter.set_kv_len(pos_before + 1);
                     Ok(())
                 }
-                MtpSessionDrafter::DSpark(drafter) => {
-                    let aux0 = s.inner.verify_aux_hidden(0);
-                    drafter.ingest_aux_context(pos_before, 1, aux0)
+                MtpSessionDrafter::DSpark(_drafter) => {
+                    if s.dspark_cpu_aux_buf.is_empty() {
+                        s.dspark_cpu_aux_start = pos_before;
+                    }
+                    s.dspark_cpu_aux_buf
+                        .extend_from_slice(s.inner.verify_aux_hidden(0));
+                    Ok(())
                 }
                 MtpSessionDrafter::DSparkGpu(drafter) => s
                     .inner
@@ -4609,6 +4707,50 @@ pub unsafe fn session_read_mtp_kv(
     unsafe { &mut *session }.inner.read_mtp_kv(from, to, out)
 }
 
+/// Rust-only test helper: query whether the session's adaptive speculation policy is currently paused.
+pub unsafe fn session_spec_policy_is_paused(session: *const AegonSession) -> bool {
+    if session.is_null() {
+        return false;
+    }
+    unsafe { (*session).spec_policy.is_paused() }
+}
+
+/// Rust-only test helper: query how many skipped aux rows are currently staged in the DSpark GPU gather buffer.
+pub unsafe fn session_dspark_gpu_gathered_rows(session: *const AegonSession) -> usize {
+    if session.is_null() {
+        return 0;
+    }
+    match unsafe { (*session).mtp_drafter.as_ref() } {
+        Some(MtpSessionDrafter::DSparkGpu(d)) => d.gathered_aux_rows(),
+        _ => 0,
+    }
+}
+
+/// Rust-only test helper: prime the session's policy with unprofitable observations so the next
+/// decode step organically enters a recoverable pause (used by parity tests to exercise real
+/// mid-turn pause -> aux-gather -> wake-up probe -> recovery through the C ABI).
+pub unsafe fn session_test_prime_recoverable_pause(session: *mut AegonSession, disable_ngram: bool) {
+    if session.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *session };
+    if disable_ngram {
+        s.test_hooks = Some(SpecTestHooks {
+            forced_k_pattern: Vec::new(),
+            disable_ngram: true,
+            corrupt_pos_pattern: Vec::new(),
+        });
+    }
+    // Feed marginal-losing observations (not cost_impossible, so periodic wake-up probes remain active
+    // at INITIAL_PROBE_INTERVAL = 24 and recover organically on the next strong probe!).
+    s.spec_policy.record_plain(4.0);
+    s.spec_policy.record_plain(4.0);
+    for _ in 0..4 {
+        s.spec_policy
+            .record_mtp_verify(3, 2.0, 3, 4.5, 0, &[0.2, 0.2, 0.2], false);
+    }
+}
+
 /// Rust-only test helper: wrap an existing `Gemma4VulkanSession` in an `AegonSession`
 /// (allows tests to reuse one loaded Vulkan model across Vulkan + Hybrid tests without
 /// exceeding driver VkInstance limits).
@@ -4646,6 +4788,8 @@ pub fn session_create_vk_gemma4(
         mtp_drafter: None,
         dspark_tap_layers: Vec::new(),
         dspark_paused_for_session: false,
+        dspark_cpu_aux_start: 0,
+        dspark_cpu_aux_buf: Vec::new(),
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -4699,6 +4843,8 @@ pub fn session_create_vk_qwen35(
         mtp_drafter: None,
         dspark_tap_layers: Vec::new(),
         dspark_paused_for_session: false,
+        dspark_cpu_aux_start: 0,
+        dspark_cpu_aux_buf: Vec::new(),
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(cap),
         mtp_commit_hiddens: Vec::new(),
@@ -5039,6 +5185,8 @@ pub fn session_create_hybrid_vk_gemma4(
         mtp_drafter: None,
         dspark_tap_layers: Vec::new(),
         dspark_paused_for_session: false,
+        dspark_cpu_aux_start: 0,
+        dspark_cpu_aux_buf: Vec::new(),
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(4),
         mtp_commit_hiddens: Vec::new(),
@@ -5091,6 +5239,8 @@ pub fn session_create_hybrid_vk_qwen35(
         mtp_drafter: None,
         dspark_tap_layers: Vec::new(),
         dspark_paused_for_session: false,
+        dspark_cpu_aux_start: 0,
+        dspark_cpu_aux_buf: Vec::new(),
         mtp_kv_slots: MtpKvSlots::default(),
         mtp_commit_tokens: Vec::with_capacity(4),
         mtp_commit_hiddens: Vec::new(),
@@ -6506,15 +6656,14 @@ mod tests {
         let s1 = run_turn(spec_s, &p1, 8);
         assert_eq!(b1, s1, "Turn 1 mismatch");
         unsafe {
-            assert!((*spec_s).dspark_paused_for_session, "expected adaptive pause on Turn 1");
-            if let Some(MtpSessionDrafter::DSpark(d)) = (*spec_s).mtp_drafter.as_ref() {
-                assert_eq!(d.ctx_len(), 0, "paused DSpark drafter should be reset to ctx_len=0");
-            } else {
-                panic!("expected DSpark drafter");
-            }
+            assert!((*spec_s).spec_policy.is_paused(), "expected adaptive pause on Turn 1");
+            assert!(
+                !(*spec_s).dspark_cpu_aux_buf.is_empty(),
+                "paused CPU DSpark should buffer skipped aux rows for cheap recovery"
+            );
         }
 
-        // Turn 2 prefill + decode must succeed despite paused DSpark having ctx_len=0.
+        // Turn 2 prefill + decode must succeed (flushing buffered aux rows cleanly) and match bit-for-bit.
         let b2 = run_turn(base_s, &p2, 8);
         let s2 = run_turn(spec_s, &p2, 8);
         assert_eq!(b2, s2, "Turn 2 mismatch after DSpark pause");
@@ -6524,6 +6673,8 @@ mod tests {
             aegon_session_reset(base_s);
             aegon_session_reset(spec_s);
             assert!(!(*spec_s).dspark_paused_for_session);
+            assert!(!(*spec_s).spec_policy.is_paused());
+            assert!((*spec_s).dspark_cpu_aux_buf.is_empty());
             (*spec_s).test_hooks = Some(SpecTestHooks {
                 forced_k_pattern: vec![3],
                 disable_ngram: true,

@@ -9,7 +9,7 @@ use aegon_core::quant::{
     q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset, q3_g32_scales_offset,
     q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
 };
-use aegon_vulkan::vk::{MatKind, MatSlice, VerifyKernel, VkBuf, VkContext};
+use aegon_vulkan::vk::{MatKind, MatSlice, Q4VerifyB16Variant, VerifyKernel, VkBuf, VkContext};
 
 struct Rng(u64);
 impl Rng {
@@ -417,7 +417,9 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         "B=5..8 dp4a pipelines must stay uncompiled when only B<=4 has been dispatched"
     );
 
-    // 2. Test ALL Q3_G32 and Q4_G32 candidates across real dense-model widths + odd rows + B=1..8
+    // 2. Test ALL Q3_G32 and Q4_G32 candidates (and every Q4 B=5..16 DP4A variant) across real
+    //    dense-model widths, non-multiples of 64 groups, odd row counts not divisible by any tile,
+    //    and every B = 1..=16!
     let mut cands = Vec::new();
     for &k in VerifyKernel::ALL {
         match vk.build_verify_candidate(k, false) {
@@ -432,11 +434,12 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         (MatKind::Q3G32, 37, 2560),
         (MatKind::Q3G32, 19, 6144),
         (MatKind::Q3G32, 17, 10240),
-        (MatKind::Q4G32, 35, 1536),
-        (MatKind::Q4G32, 64, 2048),
-        (MatKind::Q4G32, 37, 2560),
-        (MatKind::Q4G32, 19, 6144),
-        (MatKind::Q4G32, 17, 10240),
+        (MatKind::Q4G32, 35, 1536),  // 48 groups (< 64)
+        (MatKind::Q4G32, 67, 2048),  // 64 groups, odd rows not divisible by 2/4/5/8/10/16/32
+        (MatKind::Q4G32, 37, 2080),  // 65 groups (odd & non-multiple of 64!)
+        (MatKind::Q4G32, 37, 2560),  // 80 groups (non-multiple of 64)
+        (MatKind::Q4G32, 19, 6144),  // 192 groups, odd rows
+        (MatKind::Q4G32, 17, 10240), // 320 groups, odd rows
     ];
 
     for &(kind, rows, cols) in test_shapes {
@@ -447,7 +450,7 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
         slab_bytes.resize(aligned, 0);
         let slab = vk.upload_device_buffer(&slab_bytes).unwrap();
 
-        let max_b = 8usize; // covers B=1..4 + specialized B=5..8 dp4a verify pipelines!
+        let max_b = 16usize; // covers B=1..4 + all B=5..16 variants (and Q3 B=5..8 + chunked B=9..16)
         let x_data: Vec<f32> = (0..max_b * cols).map(|_| rng.f32(1.2)).collect();
         let ple_data: Vec<f32> = (0..max_b * rows).map(|_| rng.f32(1.0)).collect();
         let x_buf = vk.alloc_buffer(x_data.len() * 4, true).unwrap();
@@ -472,6 +475,12 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                 VerifyKernel::Dp4a => 3.5e-2f32,
                 _ => 1e-4f32,
             };
+            let b16_variants: &[Q4VerifyB16Variant] = if cand.kind == VerifyKernel::Dp4a && kind == MatKind::Q4G32 {
+                Q4VerifyB16Variant::ALL
+            } else {
+                &[Q4VerifyB16Variant::B8]
+            };
+
             // Plain + PLE
             for (tag, alpha, use_ple, cpu_ref) in [
                 ("plain", 1.0f32, false, &cpu_p),
@@ -480,8 +489,9 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                 let mut b1_ref = vec![0.0f32; max_b * rows];
                 for t in 0..max_b {
                     vk.begin_batch().unwrap();
-                    vk.dispatch_verify_mat_with(
+                    vk.dispatch_verify_mat_with_b16(
                         cand.kind,
+                        Q4VerifyB16Variant::B8,
                         &cand.q4_gemm,
                         &cand.q3_gemm,
                         &slab,
@@ -508,34 +518,38 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                         cand.kind.name()
                     ));
                 }
-                for b in 2..=max_b {
-                    vk.begin_batch().unwrap();
-                    vk.dispatch_verify_mat_with(
-                        cand.kind,
-                        &cand.q4_gemm,
-                        &cand.q3_gemm,
-                        &slab,
-                        &m_gate,
-                        None,
-                        &x_buf,
-                        &y_buf,
-                        0,
-                        0,
-                        b as u32,
-                        rows as u32,
-                        alpha,
-                        if use_ple { ple_off } else { 0 },
-                        rows as u32,
-                    )
-                    .unwrap();
-                    vk.submit_and_wait().unwrap();
-                    let got = read_f32(&y_buf, 0, b * rows);
-                    let db = diff_bits(&b1_ref[..b * rows], &got);
-                    if db != 0 {
-                        failures.push(format!(
-                            "{} {kind:?} {tag} {rows}x{cols} B={b}: {db} differing bits vs B=1",
-                            cand.kind.name()
-                        ));
+                for &var in b16_variants {
+                    for b in 1..=max_b {
+                        vk.begin_batch().unwrap();
+                        vk.dispatch_verify_mat_with_b16(
+                            cand.kind,
+                            var,
+                            &cand.q4_gemm,
+                            &cand.q3_gemm,
+                            &slab,
+                            &m_gate,
+                            None,
+                            &x_buf,
+                            &y_buf,
+                            0,
+                            0,
+                            b as u32,
+                            rows as u32,
+                            alpha,
+                            if use_ple { ple_off } else { 0 },
+                            rows as u32,
+                        )
+                        .unwrap();
+                        vk.submit_and_wait().unwrap();
+                        let got = read_f32(&y_buf, 0, b * rows);
+                        let db = diff_bits(&b1_ref[..b * rows], &got);
+                        if db != 0 {
+                            failures.push(format!(
+                                "{}/{} {kind:?} {tag} {rows}x{cols} B={b}: {db} differing bits vs B=1",
+                                cand.kind.name(),
+                                var.name()
+                            ));
+                        }
                     }
                 }
             }
@@ -545,8 +559,9 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                 let mut b1_ref = vec![0.0f32; max_b * rows];
                 for t in 0..max_b {
                     vk.begin_batch().unwrap();
-                    vk.dispatch_verify_glu_with(
+                    vk.dispatch_verify_glu_with_b16(
                         cand.kind,
+                        Q4VerifyB16Variant::B8,
                         &cand.q4_glu,
                         &cand.q3_glu,
                         &slab,
@@ -571,32 +586,36 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
                         cand.kind.name()
                     ));
                 }
-                for b in 2..=max_b {
-                    vk.begin_batch().unwrap();
-                    vk.dispatch_verify_glu_with(
-                        cand.kind,
-                        &cand.q4_glu,
-                        &cand.q3_glu,
-                        &slab,
-                        &m_gate,
-                        &m_up,
-                        &x_buf,
-                        &y_buf,
-                        0,
-                        0,
-                        b as u32,
-                        rows as u32,
-                        mode,
-                    )
-                    .unwrap();
-                    vk.submit_and_wait().unwrap();
-                    let got = read_f32(&y_buf, 0, b * rows);
-                    let db = diff_bits(&b1_ref[..b * rows], &got);
-                    if db != 0 {
-                        failures.push(format!(
-                            "{} {kind:?} glu(m={mode}) {rows}x{cols} B={b}: {db} differing bits vs B=1",
-                            cand.kind.name()
-                        ));
+                for &var in b16_variants {
+                    for b in 1..=max_b {
+                        vk.begin_batch().unwrap();
+                        vk.dispatch_verify_glu_with_b16(
+                            cand.kind,
+                            var,
+                            &cand.q4_glu,
+                            &cand.q3_glu,
+                            &slab,
+                            &m_gate,
+                            &m_up,
+                            &x_buf,
+                            &y_buf,
+                            0,
+                            0,
+                            b as u32,
+                            rows as u32,
+                            mode,
+                        )
+                        .unwrap();
+                        vk.submit_and_wait().unwrap();
+                        let got = read_f32(&y_buf, 0, b * rows);
+                        let db = diff_bits(&b1_ref[..b * rows], &got);
+                        if db != 0 {
+                            failures.push(format!(
+                                "{}/{} {kind:?} glu(m={mode}) {rows}x{cols} B={b}: {db} differing bits vs B=1",
+                                cand.kind.name(),
+                                var.name()
+                            ));
+                        }
                     }
                 }
             }
@@ -610,8 +629,8 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
     if vk.has_dp4a {
         assert_eq!(
             vk.dp4a_b8_compiled_count(),
-            16,
-            "expected all 16 lazy B=5..8 dp4a pipelines (Q4/Q3 x plain/GLU x B=5..8) to be compiled"
+            22,
+            "expected all 22 lazy B=5..16 dp4a pipelines (16 legacy B=5..8 + 6 Q4 lane N_TB=2..4) to be compiled"
         );
     }
 

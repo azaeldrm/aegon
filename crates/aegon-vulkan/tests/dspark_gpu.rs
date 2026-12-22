@@ -586,6 +586,45 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     let det_q4_host = gpu_q4_host.draft_detailed(17, 7).unwrap();
     assert_eq!(det_q4_dev.tokens, det_q4_host.tokens);
 
+    // --- 6. Device aux-gather buffer (stash_pending_aux across plain steps + fused wake-up + rollback) ---
+    sess_dev.reset();
+    gpu_q4_dev.reset();
+    gpu_q4_host.reset();
+    sess_dev.prefill_tokens_with_aux(&prompt, Some(&mut gpu_q4_dev)).unwrap();
+    gpu_q4_host.ingest_aux_host(0, prompt.len(), &host_sink.rows).unwrap();
+    let mut seq_gather_tok = argmax_slice(&sess_dev.logits);
+    // Simulate 10 paused plain steps: stash_pending_aux gathers rows into device buffer without running fc+KV!
+    for _ in 0..10 {
+        gpu_q4_dev.stash_pending_aux().unwrap();
+        let pos_before = sess_dev.pos;
+        seq_gather_tok = sess_dev.forward_token_argmax(seq_gather_tok).unwrap();
+        let view = sess_dev.verify_aux_hidden_device().expect("plain dev aux");
+        gpu_q4_dev.defer_device_aux(pos_before, 1, view).unwrap();
+        gpu_q4_host
+            .ingest_aux_device(pos_before, 1, view.handle, view.byte_offset)
+            .unwrap();
+    }
+    assert_eq!(gpu_q4_dev.gathered_aux_rows(), 9);
+    assert_eq!(gpu_q4_dev.ctx_len(), prompt.len() + 10);
+    // Test rollback trimming into gathered buffer
+    let rb_pos = prompt.len() + 6;
+    gpu_q4_dev.rollback(rb_pos);
+    gpu_q4_host.rollback(rb_pos);
+    assert_eq!(gpu_q4_dev.ctx_len(), rb_pos);
+    assert_eq!(gpu_q4_dev.gathered_aux_rows(), 6);
+    // Wake-up draft() fuses the 6 gathered rows into one submission and matches immediate ingest!
+    let det_g_dev = gpu_q4_dev.draft_detailed(seq_gather_tok, 7).unwrap();
+    let det_g_host = gpu_q4_host.draft_detailed(seq_gather_tok, 7).unwrap();
+    assert_eq!(gpu_q4_dev.gathered_aux_rows(), 0);
+    assert_eq!(det_g_dev.tokens, det_g_host.tokens);
+    let max_gd = det_g_dev
+        .base_logits
+        .iter()
+        .zip(det_g_host.base_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_gd < 1e-4, "gathered aux wake-up base_logits diff={max_gd}");
+
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 
@@ -646,6 +685,12 @@ const REAL_PAIRS: &[RealPair] = &[
         target_aegon: "/srv/code/aegon/.local/models/lfm2.5-8b-q4.aegon",
         draft_hf: "/srv/code/aegon/.local/models/hf/LFM2.5-8B-A1B-DSpark",
         ref_stem: "/srv/code/aegon/.local/missions/model-expansion/ref/dspark/ref/lfm2.5-8b",
+    },
+    RealPair {
+        name: "LFM3-1.7B",
+        target_aegon: "/srv/code/aegon/.local/models/lfm3-1.7b-q4.aegon",
+        draft_hf: "/srv/code/aegon/.local/models/hf/LFM3-1.7B-DSpark",
+        ref_stem: "/srv/code/aegon/.local/missions/lfm3-dflash2/ref/lfm3-1.7b-dspark",
     },
 ];
 
@@ -986,6 +1031,28 @@ fn run_real_pair(pair: &RealPair) {
             prof_accum.total_ms / pc,
         );
 
+        // Teacher-forced on the reference text, full-block drafts: tokens/round is directly
+        // comparable with the reference (the rollouts above follow the quantized target's own text).
+        for c in &cases {
+            sess_spec.reset();
+            drafter.reset();
+            let (mut done, mut p, mut rounds, mut full, mut full_toks) = (0usize, c.prompt_len, 0usize, 0usize, 0usize);
+            while p + 1 < c.seq.len() {
+                sess_spec.prefill_tokens_with_aux(&c.seq[done..p], Some(&mut drafter)).unwrap();
+                done = p;
+                drafter.draft(c.seq[p], gamma, &mut draft_toks, &mut draft_conf).unwrap();
+                let acc = draft_toks.iter().zip(&c.seq[p + 1..]).take_while(|(a, b)| a == b).count();
+                if p + 1 + gamma < c.seq.len() {
+                    full += 1;
+                    full_toks += acc + 1;
+                }
+                rounds += 1;
+                p += acc + 1;
+            }
+            let tpr = full_toks as f64 / full.max(1) as f64;
+            eprintln!("  [FORCE] {:7} tpr={:.2} (ref={:.2})  rounds={}", c.name, tpr, c.ref_tok_per_round, rounds);
+        }
+
         // 2c. Long-context (P >= 1152), rollback, reset, and Turn-2 follow-up on Q4G32
         if quant == DSparkGpuQuant::Q4G32 {
             // Build 1152-token prompt by repeating math sequence
@@ -1153,4 +1220,10 @@ fn real_dspark_gpu_minicpm5_15b() {
 #[ignore]
 fn real_dspark_gpu_lfm25_8b() {
     run_real_pair(&REAL_PAIRS[2]);
+}
+
+#[test]
+#[ignore]
+fn real_dspark_gpu_lfm3_1_7b() {
+    run_real_pair(&REAL_PAIRS[3]);
 }

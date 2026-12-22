@@ -463,21 +463,26 @@ impl DSparkConfig {
                 self.rms_norm_eps, target.rms_norm_eps
             ));
         }
-        if (self.rope_theta - target.rope_theta).abs() > 1e-3 * target.rope_theta.max(1.0) {
+        // A target with partial RoPE (LFM3) stores the folded base `theta^(rotary_dim / head_dim)`.
+        // The drafter rotates the whole head, so compare against the unfolded base.
+        let target_theta = if target.rotary_dim > 0 && target.rotary_dim < target.head_dim {
+            let unfold = target.head_dim as f64 / target.rotary_dim as f64;
+            (target.rope_theta as f64).powf(unfold) as f32
+        } else {
+            target.rope_theta
+        };
+        if (self.rope_theta - target_theta).abs() > 1e-3 * target_theta.max(1.0) {
             return Err(format!(
                 "DSpark draft model mismatch: rope_theta {} != target rope_theta {}",
-                self.rope_theta, target.rope_theta
+                self.rope_theta, target_theta
             ));
         }
         if self.architecture.contains("Lfm2") {
-            let Some(cm) = target.conv_mix.as_ref() else {
+            // LFM3 drafters reuse this architecture name; head_dim and rope_theta above tell LFM2.5
+            // and LFM3 pairings apart.
+            if target.conv_mix.is_none() {
                 return Err(
-                    "DSpark LFM2 draft model requires an LFM2 target (target has no conv_mix)".into(),
-                );
-            };
-            if cm.sandwich_norm {
-                return Err(
-                    "DSpark LFM2 draft model cannot pair with an LFM3 sandwich-norm target".into(),
+                    "DSpark LFM draft model requires an LFM target (target has no conv_mix)".into(),
                 );
             }
         } else if self.architecture.contains("Qwen3DSpark") {
@@ -1110,10 +1115,29 @@ mod tests {
         assert!(mc.validate_against_target(&lfm_target).is_err());
         assert!(lfm.validate_against_target(&mc_target).is_err());
 
-        // LFM3-like target (sandwich_norm=true, rope_theta=1000) must be rejected by LFM2 DSpark
+        // LFM3: 128-wide heads, half of each rotated, folded base 1e6^(64/128) = 1000
         let mut lfm3_target = lfm_target.clone();
+        lfm3_target.intermediate_size = 6144;
+        lfm3_target.num_attention_heads = 16;
+        lfm3_target.num_key_value_heads = 4;
+        lfm3_target.head_dim = 128;
+        lfm3_target.rotary_dim = 64;
+        lfm3_target.rope_theta = 1000.0;
+        lfm3_target.gated_attention = true;
         lfm3_target.conv_mix.as_mut().unwrap().sandwich_norm = true;
+        let mut lfm3 = lfm.clone();
+        lfm3.num_attention_heads = 16;
+        lfm3.num_key_value_heads = 4;
+        lfm3.head_dim = 128;
+        lfm3.rope_theta = 1_000_000.0;
+        lfm3.validate_against_target(&lfm3_target).unwrap();
+        // The drafter's base must match the unfolded one, not the folded one
+        let mut folded = lfm3.clone();
+        folded.rope_theta = 1000.0;
+        assert!(folded.validate_against_target(&lfm3_target).is_err());
+        // LFM2.5 and LFM3 drafters are not interchangeable
         assert!(lfm.validate_against_target(&lfm3_target).is_err());
+        assert!(lfm3.validate_against_target(&lfm_target).is_err());
 
         // Non-DSpark config must not detect as DSpark
         assert!(!DSparkConfig::is_dspark_json(
