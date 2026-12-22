@@ -74,9 +74,9 @@ DTYPES = {
 SMOKE_PROMPT = "What is the capital of France? Answer in one sentence."
 SMOKE_EXPECTED_SUBSTRING = "Paris"
 DEFAULT_ORG = "AegonInfer"
-DEFAULT_ARTIFACTS_DIR = "/srv/data/models/aegon/packs/hf-wave1"
-DEFAULT_AEGON_CLI = "/tmp/aegon-target-hf-publish-host/release/aegon-cli"
-DEFAULT_HF_BIN = "/home/azael/.local/bin/hf"
+DEFAULT_ARTIFACTS_DIR = os.environ.get("AEGON_HF_ARTIFACTS_DIR", ".local/packs/hf-wave1")
+DEFAULT_AEGON_CLI = os.environ.get("AEGON_CLI", "target/release/aegon-cli")
+DEFAULT_HF_BIN = os.environ.get("HF_BIN") or shutil.which("hf") or os.path.expanduser("~/.local/bin/hf")
 AEGON_WEBSITE = "https://aegoninfer.dev"
 HF_API_HOST = "huggingface.co"
 
@@ -1951,7 +1951,8 @@ def main(argv: list[str] | None = None) -> int:
     for root in detect_repo_roots():
         hf_models_dirs.append(root / ".local" / "models" / "hf")
         hf_models_dirs.append(root / ".local" / "models")
-    hf_models_dirs.append(Path("/srv/data/models/aegon/hf"))
+    if env_hf_models := os.environ.get("AEGON_HF_MODELS_DIR"):
+        hf_models_dirs.append(Path(env_hf_models))
 
     # Phase 0: Pre-check that artifacts dir and every expected input file exist
     missing: list[str] = []
