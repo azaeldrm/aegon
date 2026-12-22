@@ -1818,6 +1818,21 @@ fn resolve_session_speculative(mode: AegonSpeculativeMode, engine_speculative: b
     }
 }
 
+/// `true` for the Android x86_64 (emulator) build, which runs on the CPU backend only.
+const CPU_ONLY_BUILD: bool = cfg!(all(target_os = "android", target_arch = "x86_64"));
+
+/// Backend an engine actually uses in this build. A CPU-only build resolves `Auto` to `Cpu` up
+/// front (never probing FastRPC or an emulator's Vulkan driver) and rejects accelerator requests.
+fn resolve_build_backend(backend: AegonBackend, cpu_only: bool) -> Result<AegonBackend, String> {
+    match backend {
+        AegonBackend::Auto if cpu_only => Ok(AegonBackend::Cpu),
+        AegonBackend::Hexagon | AegonBackend::Vulkan | AegonBackend::Hybrid if cpu_only => Err(format!(
+            "backend {backend:?} is not supported in the Android x86_64 build (CPU only); use AUTO or CPU"
+        )),
+        other => Ok(other),
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_engine_create(
     opts: *const AegonEngineOpts,
@@ -1881,6 +1896,13 @@ pub unsafe extern "C" fn aegon_engine_create(
                 raw.max_context_len,
                 spec_mode,
             )
+        };
+        let backend = match resolve_build_backend(backend, CPU_ONLY_BUILD) {
+            Ok(b) => b,
+            Err(e) => {
+                set_last_error(e);
+                return AegonStatus::ErrBackend;
+            }
         };
         let (requested_max_ctx, resolved_max_ctx) = resolve_engine_max_ctx(max_ctx_opt);
         let eng = Box::new(AegonEngine {
@@ -6974,6 +6996,19 @@ mod tests {
         wr.add_tensor("blk.0.ffn_up.weight", DType::F32, &[inter as u64, hs as u64], &zeros(inter * hs)).unwrap();
         wr.add_tensor("blk.0.ffn_down.weight", DType::F32, &[hs as u64, inter as u64], &zeros(hs * inter)).unwrap();
         wr.finish().unwrap();
+    }
+
+    #[test]
+    fn cpu_only_build_resolves_auto_to_cpu_and_rejects_accelerators() {
+        use AegonBackend::*;
+        assert_eq!(resolve_build_backend(Auto, true), Ok(Cpu));
+        assert_eq!(resolve_build_backend(Cpu, true), Ok(Cpu));
+        for b in [Hexagon, Vulkan, Hybrid] {
+            assert!(resolve_build_backend(b, true).unwrap_err().contains("CPU only"));
+        }
+        for b in [Auto, Cpu, Hexagon, Vulkan, Hybrid] {
+            assert_eq!(resolve_build_backend(b, false), Ok(b));
+        }
     }
 
     #[test]
