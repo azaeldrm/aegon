@@ -1,11 +1,8 @@
 package dev.aegon.chat.ui
 
-import dev.aegon.chat.engine.Backend
-import dev.aegon.chat.models.DeviceFit
-import dev.aegon.chat.models.InstalledModel
+import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.server.LocalServerState
 import dev.aegon.chat.server.ServerActivity
-import dev.aegon.chat.server.ServerSession
 import dev.aegon.chat.settings.AppSettings
 
 internal enum class ServerStatusTone { MUTED, ACTIVE, OK, ERROR }
@@ -19,9 +16,6 @@ internal data class ServerStatusDisplay(
 internal object LocalServerSnippets {
   const val LOOPBACK_NOTE =
     "Only apps on this phone can connect. Nothing else on your network can reach this server."
-
-  const val HEXAGON_CONTEXT_NOTE =
-    "Hexagon and Hybrid read at most 2048 tokens. Switch to Vulkan in Settings for longer prompts."
 
   fun parsePort(raw: String): Int? =
     raw.trim().toIntOrNull()?.takeIf { it in AppSettings.MIN_LOCAL_SERVER_PORT..AppSettings.MAX_LOCAL_SERVER_PORT }
@@ -62,36 +56,13 @@ internal object LocalServerSnippets {
     }
   }
 
-  /** The backend the next request will most likely use. The engine tries Hexagon first for Auto. */
-  private fun expectedBackend(
-    configuredBackend: Backend,
-    activeModel: InstalledModel?,
-    loadedBackend: Backend?,
-  ): Backend {
-    val backend = loadedBackend
-      ?: activeModel?.let { DeviceFit.resolveChatBackend(it.vulkanOnly, configuredBackend) }
-      ?: configuredBackend
-    return if (backend == Backend.AUTO) Backend.HEXAGON else backend
-  }
-
-  fun shouldShowHexagonContextNote(
-    configuredBackend: Backend,
-    activeModel: InstalledModel?,
-    loadedBackend: Backend?,
-  ): Boolean {
-    val backend = expectedBackend(configuredBackend, activeModel, loadedBackend)
-    return backend == Backend.HEXAGON || backend == Backend.HYBRID
-  }
-
   fun effectiveContextTokens(
     configuredContext: Int,
-    configuredBackend: Backend,
-    activeModel: InstalledModel?,
-    loadedBackend: Backend?,
-  ): Int = ServerSession.effectiveContextLimit(
-    expectedBackend(configuredBackend, activeModel, loadedBackend),
-    configuredContext,
-  )
+    engineState: EngineState,
+  ): Int = if (engineState.isLoaded) engineState.contextLen else configuredContext
+
+  fun contextLimitNote(engineState: EngineState): String? =
+    engineState.contextLimitNote()
 
   fun baseUrl(port: Int): String = "http://127.0.0.1:$port/v1"
 

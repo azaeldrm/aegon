@@ -278,11 +278,12 @@ class ChatController internal constructor(
               priorHistory.map { if (it.images.isEmpty()) it else it.copy(images = emptyList()) }
             }
 
+            val effectiveContextSize = engine.state.value.contextLen
             val trimmed = HistoryTrimmer.trimToBudget(
               systemPrompt = settings.systemPrompt,
               priorHistory = historyForTrim,
               nextUserMessage = userText,
-              contextWindowTokens = settings.contextSize,
+              contextWindowTokens = effectiveContextSize,
               maxOutputTokens = settings.maxOutputTokens,
               nextUserImageCount = images.size,
               tokensPerImage = tokensPerImage,
@@ -634,7 +635,7 @@ class ChatController internal constructor(
     val alreadyLoaded = state.isLoaded &&
       state.loadedModelPath == desired.modelPath &&
       state.requestedBackend == desired.backend &&
-      state.contextLen == desired.contextSize &&
+      state.requestedContextLen == desired.contextSize &&
       state.speculative == desired.speculative &&
       existingBackend != null
     if (alreadyLoaded) {

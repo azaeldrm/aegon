@@ -138,7 +138,7 @@ fun SettingsScreen(
           options = AppSettings.PRESET_CONTEXT_SIZES,
           selected = settings.contextSize,
           onSelect = actions.onContextSizeChange,
-          label = { it.toString() },
+          label = ::contextPresetLabel,
           mono = true,
         )
       }
@@ -294,6 +294,9 @@ private fun SystemPromptField(saved: String, onChange: (String) -> Unit) {
     )
   }
 }
+
+private fun contextPresetLabel(tokens: Int): String =
+  if (tokens % 1024 == 0) "${tokens / 1024}K" else tokens.toString()
 
 private fun templateLabel(family: ChatTemplateFamily): String = when (family) {
   ChatTemplateFamily.AUTO -> "Auto"

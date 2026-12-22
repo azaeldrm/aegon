@@ -81,6 +81,7 @@ import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.ImageDecoder
 import dev.aegon.chat.chat.TurnStatsFormatter
+import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.models.UserText
 import dev.aegon.chat.models.shortLabel
@@ -163,6 +164,8 @@ fun ChatScreen(
   canSendNow: () -> Boolean = { true },
   /** True while this chat turn is queued behind an active local API server request. */
   waitingForLocalServer: Boolean = false,
+  /** Live native engine state, used to show the really loaded context size and any model limit note. */
+  engineState: EngineState = EngineState(),
 ) {
   var draft by rememberSaveable { mutableStateOf("") }
   var showAttachSheet by rememberSaveable { mutableStateOf(false) }
@@ -451,10 +454,23 @@ fun ChatScreen(
           onDismiss = onDismissAttachmentError,
         )
       }
+      val activeMatchesLoaded = activeModel != null &&
+        engineState.isLoaded &&
+        engineState.loadedModelPath == activeModel.file.absolutePath
+      val displayedContextSize = if (activeMatchesLoaded) engineState.contextLen else settings.contextSize
+      val contextLimitNote = if (activeMatchesLoaded) engineState.contextLimitNote() else null
+      if (contextLimitNote != null) {
+        Text(
+          text = contextLimitNote,
+          style = AegonType.caption,
+          color = Aegon.colors.textMuted,
+          modifier = Modifier.padding(horizontal = 4.dp),
+        )
+      }
       TelemetryLine(
         messages = messages,
         engineStatus = engineStatus,
-        contextSize = settings.contextSize,
+        contextSize = displayedContextSize,
         waitingForLocalServer = waitingForLocalServer,
       )
       ChatComposerBar(

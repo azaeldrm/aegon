@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import dev.aegon.chat.ModelManagerUiState
 import dev.aegon.chat.R
 import dev.aegon.chat.device.DeviceProfile
+import dev.aegon.chat.engine.Backend
 import dev.aegon.chat.engine.PackProfile
 import dev.aegon.chat.models.ByteFormat
 import dev.aegon.chat.models.DeviceFit
@@ -59,6 +60,7 @@ import dev.aegon.chat.models.UrlValidationResult
 import dev.aegon.chat.models.profileLabel
 import dev.aegon.chat.models.shortLabel
 import dev.aegon.chat.models.shortName
+import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.components.AegonButton
 import dev.aegon.chat.ui.components.AegonCard
 import dev.aegon.chat.ui.components.AegonDialog
@@ -121,6 +123,8 @@ fun ModelsScreen(
   onPageChange: (ModelsPage) -> Unit,
   actions: ModelsActions,
   modifier: Modifier = Modifier,
+  contextSize: Int = AppSettings.DEFAULT_CONTEXT_SIZE,
+  backend: Backend? = null,
 ) {
   var confirm by remember { mutableStateOf<Confirm?>(null) }
   var showLinkDialog by rememberSaveable { mutableStateOf(false) }
@@ -174,6 +178,8 @@ fun ModelsScreen(
           state = state,
           device = device,
           profile = profile,
+          contextSize = contextSize,
+          backend = backend,
           query = query,
           onQueryChange = { query = it },
           onlyFitting = onlyFitting,
@@ -436,6 +442,8 @@ private fun LazyListScope.browse(
   state: ModelManagerUiState,
   device: DeviceProfile,
   profile: PackProfile,
+  contextSize: Int,
+  backend: Backend?,
   query: String,
   onQueryChange: (String) -> Unit,
   onlyFitting: Boolean,
@@ -463,7 +471,7 @@ private fun LazyListScope.browse(
     }
   }
 
-  val all = browseEntries(device, profile)
+  val all = browseEntries(device, profile, contextSize, backend)
   val shown = all.filter { it.matches(query) && (!onlyFitting || it.fits) }
   items(shown, key = { it.preset.id }) { entry ->
     BrowseCard(
@@ -561,7 +569,12 @@ private data class BrowseEntry(
   }
 }
 
-private fun browseEntries(device: DeviceProfile, profile: PackProfile): List<BrowseEntry> =
+private fun browseEntries(
+  device: DeviceProfile,
+  profile: PackProfile,
+  contextSize: Int = AppSettings.DEFAULT_CONTEXT_SIZE,
+  backend: Backend? = null,
+): List<BrowseEntry> =
   ModelCatalog.presets
     .map { preset ->
       val effectiveProfile = preset.resolveProfile(profile)
@@ -583,7 +596,13 @@ private fun browseEntries(device: DeviceProfile, profile: PackProfile): List<Bro
         sizeBytes = size.bytes,
         sizeLabel = size.label,
         downloadBytes = preset.totalDownloadBytes(effectiveProfile),
-        fits = DeviceFit.fitsInRam(size.bytes, device.totalRamBytes, drafterBytes = preset.drafter?.expectedBytes ?: 0L),
+        fits = DeviceFit.fitsInRam(
+          preset = preset,
+          profile = effectiveProfile,
+          totalRamBytes = device.totalRamBytes,
+          contextSize = contextSize,
+          backend = backend,
+        ),
       )
     }
 

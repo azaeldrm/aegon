@@ -35,6 +35,7 @@ class ChatControllerTest {
   private class FakeChatEngine(
     private val resolvedBackend: Backend = Backend.HEXAGON,
     private val visionCapable: Boolean = false,
+    private val maxContextLimit: Int? = null,
   ) : ChatEngine {
     data class LoadCall(
       val path: String,
@@ -91,11 +92,13 @@ class ChatControllerTest {
       loadCalls += LoadCall(path, backend, contextLen, speculative)
       onLoad?.invoke()
       loadError?.let { throw it }
+      val effectiveCtx = maxContextLimit?.let { minOf(contextLen, it) } ?: contextLen
       _state.value = EngineState(
         loadedModelPath = path,
         requestedBackend = backend,
         activeBackend = resolvedBackend,
-        contextLen = contextLen,
+        contextLen = effectiveCtx,
+        requestedContextLen = contextLen,
         speculative = speculative,
         isGenerating = false,
         hasVision = visionCapable,
@@ -818,5 +821,38 @@ class ChatControllerTest {
 
     serverRelease.complete(Unit)
     serverJob.join()
+  }
+
+  @Test
+  fun reducedLoadedContextDoesNotReloadOnEveryMessageAndTrimsHistoryToRealLimit() = runTest {
+    val engine = FakeChatEngine(
+      resolvedBackend = Backend.HEXAGON,
+      maxContextLimit = 700,
+    )
+    val controller = ChatController(engine = engine, scope = this)
+    val model = sampleModel("Qwen3.5-4B-q3_m.aegon", ChatTemplateFamily.QWEN35)
+    val settings = AppSettings(
+      backend = Backend.HEXAGON,
+      contextSize = 16384,
+      maxOutputTokens = 256,
+    )
+
+    // Turn 1 loads once (setting 16384 -> really loaded 700).
+    val longTurn1 = "alpha ".repeat(140)
+    controller.sendMessage(longTurn1, model, settings)!!.join()
+    assertEquals(1, engine.loadCalls.size)
+    assertEquals(700, engine.state.value.contextLen)
+    assertEquals(16384, engine.state.value.requestedContextLen)
+
+    // Turn 2 with the same setting (16384) must NOT reload, and HistoryTrimmer must trim against
+    // the really loaded 700-token budget (dropping longTurn1 instead of keeping it under 16384).
+    val longTurn2 = "beta ".repeat(140)
+    controller.sendMessage(longTurn2, model, settings)!!.join()
+    assertEquals("Reduced context must not trigger reload loop", 1, engine.loadCalls.size)
+    assertFalse(
+      "HistoryTrimmer must budget against loaded 700 tokens, dropping turn 1",
+      engine.generatedPrompts.last().contains("alpha alpha"),
+    )
+    assertTrue(engine.generatedPrompts.last().contains("beta beta"))
   }
 }

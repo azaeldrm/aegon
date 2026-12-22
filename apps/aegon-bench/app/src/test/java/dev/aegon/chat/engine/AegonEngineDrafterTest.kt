@@ -4,6 +4,8 @@ import dev.aegon.chat.models.DrafterStorage
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -32,14 +34,20 @@ private class FakeNativeBridge(
   var draftStatus: Int = AegonNative.STATUS_OK,
   var draftThrow: Throwable? = null,
   var lastErrorMessage: String = "",
+  var modelMaxContextLimit: Int = 0,
+  var modelMaxContextThrow: Throwable? = null,
+  var sessionMaxContextOverride: Int? = null,
+  var resolvedBackendCode: Int = AegonNative.BACKEND_CPU,
 ) : AegonNativeBridge {
   private val nextSessionId = AtomicLong(100L)
+  private val sessionContexts = java.util.concurrent.ConcurrentHashMap<Long, Int>()
   val engineCreates = CopyOnWriteArrayList<RecordedEngineCreate>()
   val sessionCreates = CopyOnWriteArrayList<RecordedSessionCreate>()
   val createdSessions = CopyOnWriteArrayList<Long>()
   val destroyedSessions = CopyOnWriteArrayList<Long>()
   val attachCalls = CopyOnWriteArrayList<Pair<Long, String>>()
   val generateCalls = CopyOnWriteArrayList<Long>()
+  val modelMaxContextCalls = CopyOnWriteArrayList<String>()
 
   override fun getLastError(): String = lastErrorMessage
   override fun createEngine(
@@ -66,6 +74,11 @@ private class FakeNativeBridge(
   override fun loadModel(enginePtr: Long, modelPath: String): Long = 2L
   override fun freeModel(modelPtr: Long) {}
   override fun modelHasVision(modelPtr: Long): Boolean = false
+  override fun modelMaxContext(enginePtr: Long, modelPath: String): Int {
+    modelMaxContextCalls.add(modelPath)
+    modelMaxContextThrow?.let { throw it }
+    return modelMaxContextLimit
+  }
 
   override fun createSession(
     modelPtr: Long,
@@ -77,6 +90,7 @@ private class FakeNativeBridge(
     speculativeMode: Int,
   ): Long {
     val id = nextSessionId.incrementAndGet()
+    sessionContexts[id] = sessionMaxContextOverride ?: maxContextLen
     createdSessions.add(id)
     sessionCreates.add(
       RecordedSessionCreate(
@@ -98,8 +112,12 @@ private class FakeNativeBridge(
   override fun resetSession(sessionPtr: Long) {}
 
   override fun destroySession(sessionPtr: Long) {
+    sessionContexts.remove(sessionPtr)
     destroyedSessions.add(sessionPtr)
   }
+
+  override fun sessionMaxContext(sessionPtr: Long): Int =
+    sessionMaxContextOverride ?: (sessionContexts[sessionPtr] ?: 0)
 
   override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray = intArrayOf(1, 2)
 
@@ -128,7 +146,7 @@ private class FakeNativeBridge(
   override fun cancelGeneration(sessionPtr: Long) {}
 
   override fun getStats(sessionPtr: Long): NativeStats = NativeStats(
-    activeBackend = AegonNative.BACKEND_CPU,
+    activeBackend = resolvedBackendCode,
     prefillTokens = 4,
     prefillMs = 10.0,
     decodeTokens = 1,
@@ -350,6 +368,106 @@ class AegonEngineDrafterTest {
       assertTrue(bridgeMethodNames.none { it.contains("setEnv", ignoreCase = true) })
     } finally {
       engine.close()
+    }
+  }
+
+  @Test
+  fun hexagonAndHybridQueryModelMaxContextAndLoadWithMinOfSettingAndLimit() = runTest {
+    val modelsDir = tempFolder.newFolder("models_ctx_limit")
+    val modelFile = File(modelsDir, "Qwen3.5-4B-q3_m.aegon").apply { writeBytes(ByteArray(32) { 3 }) }
+
+    // 1) Setting 16384 exceeds model limit 9472 on Hexagon -> loads with 9472 and exposes reduction.
+    val hexBridge = FakeNativeBridge(
+      modelMaxContextLimit = 9472,
+      resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
+    )
+    val hexEngine = newEngine(hexBridge)
+    try {
+      hexEngine.load(modelFile.absolutePath, Backend.HEXAGON, contextLen = 16384)
+      assertEquals(listOf(modelFile.absolutePath), hexBridge.modelMaxContextCalls)
+      assertEquals(2, hexBridge.engineCreates.size)
+      assertEquals(16384, hexBridge.engineCreates[0].maxContextLen)
+      assertEquals(9472, hexBridge.engineCreates[1].maxContextLen)
+      assertEquals(9472, hexBridge.sessionCreates.single().maxContextLen)
+
+      val st = hexEngine.state.value
+      assertEquals(9472, st.contextLen)
+      assertEquals(16384, st.requestedContextLen)
+      assertTrue(st.isContextReduced)
+      assertEquals("This model reads at most 9472 tokens on Hexagon.", st.contextLimitNote())
+    } finally {
+      hexEngine.close()
+    }
+
+    // 2) Setting 16384 exceeds model limit 9472 on Hybrid -> loads with 9472 and notes Hybrid.
+    val hybBridge = FakeNativeBridge(
+      modelMaxContextLimit = 9472,
+      resolvedBackendCode = AegonNative.BACKEND_HYBRID,
+    )
+    val hybEngine = newEngine(hybBridge)
+    try {
+      hybEngine.load(modelFile.absolutePath, Backend.HYBRID, contextLen = 16384)
+      val st = hybEngine.state.value
+      assertEquals(9472, st.contextLen)
+      assertEquals(16384, st.requestedContextLen)
+      assertTrue(st.isContextReduced)
+      assertEquals("This model reads at most 9472 tokens on Hybrid.", st.contextLimitNote())
+    } finally {
+      hybEngine.close()
+    }
+
+    // 3) Setting 8192 fits inside limit 65536 -> loads with 8192 without recreating engine.
+    val fitBridge = FakeNativeBridge(
+      modelMaxContextLimit = 65536,
+      resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
+    )
+    val fitEngine = newEngine(fitBridge)
+    try {
+      fitEngine.load(modelFile.absolutePath, Backend.HEXAGON, contextLen = 8192)
+      assertEquals(1, fitBridge.engineCreates.size)
+      assertEquals(8192, fitBridge.engineCreates.single().maxContextLen)
+      val st = fitEngine.state.value
+      assertEquals(8192, st.contextLen)
+      assertEquals(8192, st.requestedContextLen)
+      assertFalse(st.isContextReduced)
+      assertNull(st.contextLimitNote())
+    } finally {
+      fitEngine.close()
+    }
+
+    // 4) Vulkan does not query Hexagon limit or reduce context.
+    val vkBridge = FakeNativeBridge(
+      modelMaxContextLimit = 9472,
+      resolvedBackendCode = AegonNative.BACKEND_VULKAN,
+    )
+    val vkEngine = newEngine(vkBridge)
+    try {
+      vkEngine.load(modelFile.absolutePath, Backend.VULKAN, contextLen = 32768)
+      assertTrue(vkBridge.modelMaxContextCalls.isEmpty())
+      assertEquals(1, vkBridge.engineCreates.size)
+      assertEquals(32768, vkEngine.state.value.contextLen)
+      assertFalse(vkEngine.state.value.isContextReduced)
+    } finally {
+      vkEngine.close()
+    }
+
+    // 5) AUTO reads back the real session context via sessionMaxContext so reduced contexts are visible.
+    val autoBridge = FakeNativeBridge(
+      sessionMaxContextOverride = 4096,
+      resolvedBackendCode = AegonNative.BACKEND_HEXAGON,
+    )
+    val autoEngine = newEngine(autoBridge)
+    try {
+      autoEngine.load(modelFile.absolutePath, Backend.AUTO, contextLen = 8192)
+      assertTrue(autoBridge.modelMaxContextCalls.isEmpty())
+      val st = autoEngine.state.value
+      assertEquals(Backend.HEXAGON, st.activeBackend)
+      assertEquals(4096, st.contextLen)
+      assertEquals(8192, st.requestedContextLen)
+      assertTrue(st.isContextReduced)
+      assertEquals("This model reads at most 4096 tokens on Hexagon.", st.contextLimitNote())
+    } finally {
+      autoEngine.close()
     }
   }
 }

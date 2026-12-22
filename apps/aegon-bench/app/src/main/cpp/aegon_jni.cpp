@@ -883,6 +883,38 @@ JNIEXPORT jboolean JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeModelHas
         : JNI_FALSE;
 }
 
+JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeModelMaxContext(
+    JNIEnv* env,
+    jclass /*clazz*/,
+    jlong engine_ptr,
+    jstring model_path
+) {
+    if (engine_ptr == 0 || model_path == nullptr) {
+        throw_invalid_arg(env, "engine_ptr and model_path must be non-null");
+        return 0;
+    }
+
+    std::string path_str;
+    if (!copy_jstring_utf8(env, model_path, path_str) || path_str.empty()) {
+        throw_invalid_arg(env, "model_path must be a non-empty string");
+        return 0;
+    }
+
+    uint32_t max_ctx = 0;
+    const aegon_status_t status = aegon_model_max_context(
+        from_handle<const aegon_engine_t>(engine_ptr),
+        path_str.c_str(),
+        &max_ctx
+    );
+    if (status != AEGON_OK) {
+        throw_aegon_exception(env, status, "aegon_model_max_context failed");
+        return 0;
+    }
+
+    const uint32_t max_jint = static_cast<uint32_t>(std::numeric_limits<jint>::max());
+    return static_cast<jint>(std::min(max_ctx, max_jint));
+}
+
 JNIEXPORT jlong JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeCreateSession(
     JNIEnv* env,
     jclass /*clazz*/,
@@ -943,6 +975,19 @@ JNIEXPORT void JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeDestroySessi
     if (session_ptr != 0) {
         aegon_session_destroy(from_handle<aegon_session_t>(session_ptr));
     }
+}
+
+JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSessionMaxContext(
+    JNIEnv* /*env*/,
+    jclass /*clazz*/,
+    jlong session_ptr
+) {
+    if (session_ptr == 0) {
+        return 0;
+    }
+    const uint32_t ctx = aegon_session_max_context(from_handle<const aegon_session_t>(session_ptr));
+    const uint32_t max_jint = static_cast<uint32_t>(std::numeric_limits<jint>::max());
+    return static_cast<jint>(std::min(ctx, max_jint));
 }
 
 JNIEXPORT jint JNICALL Java_dev_aegon_chat_engine_AegonNative_nativeSetDraftModel(

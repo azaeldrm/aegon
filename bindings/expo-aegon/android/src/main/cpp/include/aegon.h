@@ -51,12 +51,15 @@ typedef struct aegon_engine_opts {
     uint32_t num_threads;      /* 0 = auto */
     const char *dsp_lib_dir;   /* directory containing libaegon_dsp_skel.so (optional; applied at most once per process before dlopen(libcdsprpc.so)) */
     const char *vk_cache_path; /* Vulkan pipeline cache file; NULL or "" = default (read-only env AEGON_VK_CACHE_PATH, else temp dir) */
-    uint32_t max_context_len;  /* model-load context cap; 0 = default (read-only env AEGON_MAX_CTX, else 8192; Hexagon caps at 2048) */
+    uint32_t max_context_len;  /* model-load context cap; 0 = default (read-only env AEGON_MAX_CTX, else 8192;
+                                * Hexagon/Hybrid default to min(8192, limit) for dense and min(4096, limit) for MoE;
+                                * explicit requests above a model's Hexagon limit fail instead of clamping) */
     uint32_t speculative_mode; /* aegon_speculative_mode_t: AEGON_SPECULATIVE_DEFAULT (0), _ON (1), _OFF (2) */
 } aegon_engine_opts_t;
 
 typedef struct aegon_session_opts {
-    uint32_t max_context_len;  /* 0 = default (2048) */
+    uint32_t max_context_len;  /* 0 = default (2048); larger values are reduced to the loaded model's
+                                * context (query the effective value with aegon_session_max_context) */
     float temperature;         /* 0.0 = greedy */
     float top_p;               /* e.g. 0.95 */
     uint32_t top_k;            /* e.g. 64, 0 = disabled */
@@ -89,9 +92,27 @@ void aegon_engine_destroy(aegon_engine_t *engine);
 aegon_status_t aegon_model_load(aegon_engine_t *engine, const char *aegon_path, aegon_model_t **out_model);
 void aegon_model_free(aegon_model_t *model);
 
+/* Query the largest context length (in tokens) that `engine`'s backend can load for `model_path`.
+ * Metadata-only: does not start the DSP or GPU and does not load weights.
+ *
+ *   - AEGON_BACKEND_HEXAGON / AEGON_BACKEND_HYBRID:
+ *       Returns AEGON_OK and writes the Hexagon DSP VA / kernel limit (> 0).
+ *       If the model does not fit on Hexagon at all (or is unsupported by Hexagon),
+ *       writes *out_max_context = 0 and returns AEGON_ERR_BACKEND (details in aegon_last_error()).
+ *   - AEGON_BACKEND_VULKAN / AEGON_BACKEND_CPU / AEGON_BACKEND_AUTO:
+ *       Returns AEGON_OK and writes the model's declared maximum context if present in metadata,
+ *       or 0 meaning "no known limit". Because HEXAGON/HYBRID return AEGON_ERR_BACKEND when a
+ *       model does not fit, AEGON_OK with *out_max_context == 0 unambiguously means "no known
+ *       limit". For AEGON_BACKEND_AUTO, long contexts that exceed the Hexagon limit may run on Vulkan.
+ */
+aegon_status_t aegon_model_max_context(const aegon_engine_t *engine, const char *model_path, uint32_t *out_max_context);
+
 aegon_status_t aegon_session_create(aegon_model_t *model, const aegon_session_opts_t *opts, aegon_session_t **out_session);
 void aegon_session_reset(aegon_session_t *session);
 void aegon_session_destroy(aegon_session_t *session);
+
+/* Return the session's effective context length in tokens (0 if session is NULL). */
+uint32_t aegon_session_max_context(const aegon_session_t *session);
 
 aegon_status_t aegon_tokenize(const aegon_model_t *model, const char *text, size_t text_len,
                               int32_t add_bos, int32_t *out_tokens, size_t max_tokens, size_t *out_count);
