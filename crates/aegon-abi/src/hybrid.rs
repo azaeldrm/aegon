@@ -964,8 +964,16 @@ fn run_state_handoff<S: KvStateHandoff, D: KvStateHandoff>(
     }
 
     let t_exp = Instant::now();
-    src.export_state(handoff_buf)
-        .map_err(|e| format!("hybrid handoff {src_label}->{dst_label} export failed: {e}"))?;
+    let exported_q8 = if dst.accepts_q8_state() {
+        src.export_state_q8(handoff_buf)
+            .map_err(|e| format!("hybrid handoff {src_label}->{dst_label} q8 export failed: {e}"))?
+    } else {
+        false
+    };
+    if !exported_q8 {
+        src.export_state(handoff_buf)
+            .map_err(|e| format!("hybrid handoff {src_label}->{dst_label} export failed: {e}"))?;
+    }
     let exp_ms = t_exp.elapsed().as_secs_f64() * 1e3;
 
     let bytes = handoff_buf.payload_bytes() as u64;
@@ -1746,5 +1754,77 @@ Threads:\t8
         assert_eq!(hybrid2.prefill_hidden(), (0, &[][..]));
         assert!(!hybrid2.last_step_from_prefill);
         assert!(!hybrid2.last_prefill_on_prefill);
+    }
+
+    #[test]
+    fn run_state_handoff_prefers_export_state_q8_when_receiver_accepts_it() {
+        use aegon_core::handoff::{KvLayerQ8, LayerState};
+
+        struct Q8Mock {
+            accepts_q8: bool,
+            supports_q8_export: bool,
+            q8_exports: usize,
+            fp_exports: usize,
+            got_q8_import: bool,
+            pos: usize,
+        }
+        impl KvStateHandoff for Q8Mock {
+            fn handoff_arch(&self) -> &'static str {
+                "mock"
+            }
+            fn accepts_q8_state(&self) -> bool {
+                self.accepts_q8
+            }
+            fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
+                if !self.supports_q8_export {
+                    return Ok(false);
+                }
+                self.q8_exports += 1;
+                out.arch = "mock".into();
+                out.pos = self.pos;
+                out.layers = vec![LayerState::KvQ8(KvLayerQ8::new(1, 64, self.pos.max(1), false))];
+                Ok(true)
+            }
+            fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+                self.fp_exports += 1;
+                out.arch = "mock".into();
+                out.pos = self.pos;
+                out.layers = vec![LayerState::Kv(KvLayerF16::new(1, 64, self.pos.max(1), false))];
+                Ok(true).map(|_| ())
+            }
+            fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
+                self.got_q8_import = matches!(st.layers.first(), Some(LayerState::KvQ8(_)));
+                self.pos = st.pos;
+                Ok(())
+            }
+        }
+
+        let mut buf = HandoffState::default();
+        // Receiver accepts Q8, sender exports Q8 -> uses export_state_q8 only.
+        let mut src = Q8Mock { accepts_q8: true, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 12 };
+        let mut dst = Q8Mock { accepts_q8: true, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 0 };
+        run_state_handoff(&mut src, &mut dst, &mut buf, false, "src", "dst").unwrap();
+        assert_eq!(src.q8_exports, 1);
+        assert_eq!(src.fp_exports, 0);
+        assert!(dst.got_q8_import);
+        assert_eq!(dst.pos, 12);
+
+        // Receiver accepts Q8, sender returns Ok(false) -> falls back to export_state.
+        let mut src_no_q8 = Q8Mock { accepts_q8: false, supports_q8_export: false, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 7 };
+        let mut dst2 = Q8Mock { accepts_q8: true, supports_q8_export: false, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 0 };
+        run_state_handoff(&mut src_no_q8, &mut dst2, &mut buf, false, "src", "dst").unwrap();
+        assert_eq!(src_no_q8.q8_exports, 0);
+        assert_eq!(src_no_q8.fp_exports, 1);
+        assert!(!dst2.got_q8_import);
+        assert_eq!(dst2.pos, 7);
+
+        // Receiver does not accept Q8 -> calls export_state directly.
+        let mut src3 = Q8Mock { accepts_q8: true, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 5 };
+        let mut dst3 = Q8Mock { accepts_q8: false, supports_q8_export: true, q8_exports: 0, fp_exports: 0, got_q8_import: false, pos: 0 };
+        run_state_handoff(&mut src3, &mut dst3, &mut buf, false, "src", "dst").unwrap();
+        assert_eq!(src3.q8_exports, 0);
+        assert_eq!(src3.fp_exports, 1);
+        assert!(!dst3.got_q8_import);
+        assert_eq!(dst3.pos, 5);
     }
 }
