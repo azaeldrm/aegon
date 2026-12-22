@@ -586,6 +586,45 @@ fn synthetic_aux_tap_and_dspark_gpu_lifecycle() {
     let det_q4_host = gpu_q4_host.draft_detailed(17, 7).unwrap();
     assert_eq!(det_q4_dev.tokens, det_q4_host.tokens);
 
+    // --- 6. Device aux-gather buffer (stash_pending_aux across plain steps + fused wake-up + rollback) ---
+    sess_dev.reset();
+    gpu_q4_dev.reset();
+    gpu_q4_host.reset();
+    sess_dev.prefill_tokens_with_aux(&prompt, Some(&mut gpu_q4_dev)).unwrap();
+    gpu_q4_host.ingest_aux_host(0, prompt.len(), &host_sink.rows).unwrap();
+    let mut seq_gather_tok = argmax_slice(&sess_dev.logits);
+    // Simulate 10 paused plain steps: stash_pending_aux gathers rows into device buffer without running fc+KV!
+    for _ in 0..10 {
+        gpu_q4_dev.stash_pending_aux().unwrap();
+        let pos_before = sess_dev.pos;
+        seq_gather_tok = sess_dev.forward_token_argmax(seq_gather_tok).unwrap();
+        let view = sess_dev.verify_aux_hidden_device().expect("plain dev aux");
+        gpu_q4_dev.defer_device_aux(pos_before, 1, view).unwrap();
+        gpu_q4_host
+            .ingest_aux_device(pos_before, 1, view.handle, view.byte_offset)
+            .unwrap();
+    }
+    assert_eq!(gpu_q4_dev.gathered_aux_rows(), 9);
+    assert_eq!(gpu_q4_dev.ctx_len(), prompt.len() + 10);
+    // Test rollback trimming into gathered buffer
+    let rb_pos = prompt.len() + 6;
+    gpu_q4_dev.rollback(rb_pos);
+    gpu_q4_host.rollback(rb_pos);
+    assert_eq!(gpu_q4_dev.ctx_len(), rb_pos);
+    assert_eq!(gpu_q4_dev.gathered_aux_rows(), 6);
+    // Wake-up draft() fuses the 6 gathered rows into one submission and matches immediate ingest!
+    let det_g_dev = gpu_q4_dev.draft_detailed(seq_gather_tok, 7).unwrap();
+    let det_g_host = gpu_q4_host.draft_detailed(seq_gather_tok, 7).unwrap();
+    assert_eq!(gpu_q4_dev.gathered_aux_rows(), 0);
+    assert_eq!(det_g_dev.tokens, det_g_host.tokens);
+    let max_gd = det_g_dev
+        .base_logits
+        .iter()
+        .zip(det_g_host.base_logits.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(max_gd < 1e-4, "gathered aux wake-up base_logits diff={max_gd}");
+
     let _ = std::fs::remove_dir_all(&tmp_root);
 }
 

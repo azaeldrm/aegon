@@ -211,6 +211,13 @@ pub struct DSparkVulkanDrafter {
     kv_v_sc: u32,
     ctx_len: usize,
     pending_dev_aux: Option<PendingDevAux>,
+    // Lazily allocated device-local staging buffer for gathering aux rows across
+    // consecutive non-draft steps (pause, N-gram, plain refresh) so `fc + 5x k/v`
+    // runs in one batched pass on wake-up instead of B=1 per plain step.
+    aux_gather_buf: Option<VkBuf>,
+    aux_gather_cap: usize,
+    aux_gather_start_pos: usize,
+    aux_gather_count: usize,
 
     // Device scratch & tiny host-visible IO buffer
     act_buf: VkBuf,
@@ -541,6 +548,8 @@ impl DSparkVulkanDrafter {
         let io_buf = vk.alloc_buffer(io_total * 4, true)?;
 
         let cost = loader.cost();
+        let aux_row_bytes = aux_dim * 4;
+        let aux_gather_cap = (5 * 1024 * 1024 / aux_row_bytes.max(1)).clamp(MAX_AUX_CHUNK, 128);
         Ok(Self {
             cfg,
             quant,
@@ -571,6 +580,10 @@ impl DSparkVulkanDrafter {
             kv_v_sc,
             ctx_len: 0,
             pending_dev_aux: None,
+            aux_gather_buf: None,
+            aux_gather_cap,
+            aux_gather_start_pos: 0,
+            aux_gather_count: 0,
             act_buf,
             batch_q,
             batch_m,
@@ -636,32 +649,52 @@ impl DSparkVulkanDrafter {
         self.ctx_kv_bufs.iter().map(|b| b.size).sum()
     }
 
-    /// Number of committed context positions currently tracked (including any deferred device range).
+    /// Number of committed context positions currently tracked (including gathered and deferred ranges).
     #[inline]
     pub fn ctx_len(&self) -> usize {
         if let Some(p) = self.pending_dev_aux {
             p.start_pos + p.count
+        } else if self.aux_gather_count > 0 {
+            self.aux_gather_start_pos + self.aux_gather_count
         } else {
             self.ctx_len
         }
     }
 
+    /// Number of aux rows currently staged in the device gather buffer (waiting for batched ingest).
+    #[inline]
+    pub fn gathered_aux_rows(&self) -> usize {
+        self.aux_gather_count
+    }
+
     pub fn reset(&mut self) {
         self.ctx_len = 0;
         self.pending_dev_aux = None;
+        self.aux_gather_start_pos = 0;
+        self.aux_gather_count = 0;
     }
 
     pub fn rollback(&mut self, pos: usize) {
         if let Some(mut p) = self.pending_dev_aux.take() {
-            if pos <= p.start_pos {
-                self.ctx_len = self.ctx_len.min(pos);
-            } else if pos < p.start_pos + p.count {
-                p.count = pos - p.start_pos;
+            if pos > p.start_pos {
+                if pos < p.start_pos + p.count {
+                    p.count = pos - p.start_pos;
+                }
                 self.pending_dev_aux = Some(p);
-            } else {
-                self.pending_dev_aux = Some(p);
+                return;
             }
-        } else if pos < self.ctx_len {
+        }
+        if self.aux_gather_count > 0 {
+            if pos <= self.aux_gather_start_pos {
+                self.aux_gather_count = 0;
+            } else if pos < self.aux_gather_start_pos + self.aux_gather_count {
+                self.aux_gather_count = pos - self.aux_gather_start_pos;
+                return;
+            } else {
+                return;
+            }
+        }
+        if pos < self.ctx_len {
             self.ctx_len = pos;
         }
     }
@@ -691,7 +724,7 @@ impl DSparkVulkanDrafter {
             return Ok(());
         }
         if self.pending_dev_aux.is_some() {
-            self.flush_pending_aux()?;
+            self.stash_pending_aux()?;
         }
         let aux_dim = self.cfg.aux_dim();
         if view.dtype != AuxHiddenDtype::F32 {
@@ -728,9 +761,87 @@ impl DSparkVulkanDrafter {
         Ok(())
     }
 
-    /// Flush any deferred target device aux range immediately (must be called before the target
-    /// overwrites `aux_verify_dev` on a plain step, N-gram verify, or Turn-2 prefill).
+    /// Copy any deferred target device aux rows into the drafter's device-local gather buffer
+    /// (avoiding B=1 `fc + 5x k/v` passes across consecutive plain or N-gram steps).
+    /// When the gather buffer fills up, it flushes in one batched pass.
+    pub fn stash_pending_aux(&mut self) -> Result<(), String> {
+        let Some(p) = self.pending_dev_aux.take() else {
+            return Ok(());
+        };
+        if p.count == 0 {
+            return Ok(());
+        }
+        let contiguous = self.aux_gather_count == 0
+            || self.aux_gather_start_pos + self.aux_gather_count == p.start_pos;
+        if !contiguous || self.aux_gather_count + p.count > self.aux_gather_cap {
+            self.flush_gathered_aux()?;
+        }
+        let row_bytes = self.cfg.aux_dim() * 4;
+        let vk = Arc::clone(&self.target_model.vk);
+        if self.aux_gather_buf.is_none() {
+            self.aux_gather_buf = Some(vk.alloc_buffer(self.aux_gather_cap * row_bytes, false)?);
+        }
+        if self.aux_gather_count == 0 {
+            self.aux_gather_start_pos = p.start_pos;
+        }
+        let dst_off = self.aux_gather_count * row_bytes;
+        let copy_bytes = p.count * row_bytes;
+        let aux_ref = VkBuf {
+            buffer: p.handle,
+            memory: 0,
+            size: p.buf_size,
+            mapped: ptr::null_mut(),
+        };
+        let gather_buf = self.aux_gather_buf.as_ref().unwrap();
+        vk.begin_batch()?;
+        vk.cmd_copy(&aux_ref, p.byte_offset as usize, gather_buf, dst_off, copy_bytes);
+        vk.submit_and_wait()?;
+        self.aux_gather_count += p.count;
+        Ok(())
+    }
+
+    /// Ingest all rows currently staged in `aux_gather_buf` into the drafter's KV cache in
+    /// batched chunks of up to `MAX_AUX_CHUNK` rows.
+    pub fn flush_gathered_aux(&mut self) -> Result<(), String> {
+        if self.aux_gather_count == 0 {
+            return Ok(());
+        }
+        let start_pos = self.aux_gather_start_pos;
+        let count = self.aux_gather_count;
+        self.aux_gather_count = 0;
+        let Some(gather_buf) = self.aux_gather_buf.as_ref() else {
+            return Ok(());
+        };
+        let g_handle = gather_buf.buffer;
+        let g_size = gather_buf.size;
+        if start_pos + count > self.max_ctx {
+            return Err(format!(
+                "DSparkVulkanDrafter gathered context overflow: {} + {} > max_ctx={}",
+                start_pos, count, self.max_ctx
+            ));
+        }
+        self.ensure_ctx_kv_allocated()?;
+        let row_bytes = self.cfg.aux_dim() * 4;
+        let vk = Arc::clone(&self.target_model.vk);
+        let mut off = 0usize;
+        while off < count {
+            let chunk = (count - off).min(MAX_AUX_CHUNK);
+            let chunk_byte_off = (off * row_bytes) as u64;
+            vk.begin_batch()?;
+            self.record_ingest_device_cmds(start_pos + off, chunk, g_handle, chunk_byte_off, g_size)?;
+            vk.submit_and_wait()?;
+            off += chunk;
+        }
+        self.ctx_len = start_pos + count;
+        Ok(())
+    }
+
+    /// Flush any gathered and deferred target device aux ranges immediately (must be called before
+    /// the target overwrites `aux_verify_dev` on Turn-2 prefill or external ingest).
     pub fn flush_pending_aux(&mut self) -> Result<(), String> {
+        if self.aux_gather_count > 0 {
+            self.flush_gathered_aux()?;
+        }
         let Some(p) = self.pending_dev_aux.take() else {
             return Ok(());
         };
@@ -761,7 +872,7 @@ impl DSparkVulkanDrafter {
         if count == 0 {
             return Ok(());
         }
-        if self.pending_dev_aux.is_some() {
+        if self.aux_gather_count > 0 || self.pending_dev_aux.is_some() {
             self.flush_pending_aux()?;
         }
         if start_pos + count > self.max_ctx {
@@ -797,7 +908,7 @@ impl DSparkVulkanDrafter {
         if count == 0 {
             return Ok(());
         }
-        if self.pending_dev_aux.is_some() {
+        if self.aux_gather_count > 0 || self.pending_dev_aux.is_some() {
             self.flush_pending_aux()?;
         }
         let aux_dim = self.cfg.aux_dim();
@@ -1779,7 +1890,24 @@ impl DSparkVulkanDrafter {
         }
 
         let vk = Arc::clone(&self.target_model.vk);
-        let pending = self.pending_dev_aux.take();
+        // If gathered rows exist alongside a pending target slice (or exceed one chunk), flush the
+        // gathered buffer first; otherwise fuse <= MAX_AUX_CHUNK gathered rows directly into draft().
+        if self.aux_gather_count > 0
+            && (self.pending_dev_aux.is_some() || self.aux_gather_count > MAX_AUX_CHUNK)
+        {
+            self.flush_gathered_aux()?;
+        }
+        let pending = if let Some(p) = self.pending_dev_aux.take() {
+            Some((p.start_pos, p.count, p.handle, p.byte_offset, p.buf_size))
+        } else if self.aux_gather_count > 0 {
+            let count = self.aux_gather_count;
+            let start_pos = self.aux_gather_start_pos;
+            self.aux_gather_count = 0;
+            let gb = self.aux_gather_buf.as_ref().unwrap();
+            Some((start_pos, count, gb.buffer, 0u64, gb.size))
+        } else {
+            None
+        };
         let base_stage = if out_base_logits.is_some() {
             Some(vk.alloc_buffer(k_keep * self.cfg.vocab_size * 4, true)?)
         } else {
@@ -1789,14 +1917,8 @@ impl DSparkVulkanDrafter {
         // ONE single Vulkan command buffer submission for pending context update + 5 layers + lm_head + Markov walk!
         let rec_res = (|| -> Result<(), String> {
             vk.begin_batch()?;
-            if let Some(p) = pending {
-                self.record_ingest_device_cmds(
-                    p.start_pos,
-                    p.count,
-                    p.handle,
-                    p.byte_offset,
-                    p.buf_size,
-                )?;
+            if let Some((start_pos, count, handle, byte_offset, buf_size)) = pending {
+                self.record_ingest_device_cmds(start_pos, count, handle, byte_offset, buf_size)?;
             }
             self.record_block_layers_cmds(p_after_pending)?;
             self.record_lm_head_cmds(k_keep)?;
@@ -1821,8 +1943,8 @@ impl DSparkVulkanDrafter {
             return Err(e);
         }
 
-        if let Some(p) = pending {
-            self.ctx_len = p.start_pos + p.count;
+        if let Some((start_pos, count, _, _, _)) = pending {
+            self.ctx_len = start_pos + count;
         }
 
         self.read_io_results(k_keep, out_tokens, out_confidence, out_conf_logits);
@@ -1893,6 +2015,9 @@ impl Drop for DSparkVulkanDrafter {
             }
         }
         if let Some(b) = self.aux_upload_buf.take() {
+            vk.free_buffer(b);
+        }
+        if let Some(b) = self.aux_gather_buf.take() {
             vk.free_buffer(b);
         }
     }
