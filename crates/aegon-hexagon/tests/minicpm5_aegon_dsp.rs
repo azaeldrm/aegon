@@ -1223,9 +1223,9 @@ fn minicpm5_aegon_mixed_direct_io_4k_alignment_verified() {
 }
 
 #[test]
-#[ignore = "requires /srv/data/models/aegon/packs/hf-wave2/scratch/minicpm5-15b-fmt-test.aegon"]
+#[ignore = "requires /srv/data/models/aegon/packs/hf-wave2/MiniCPM5-15B-A2.5B-aegon/MiniCPM5-15B-A2.5B-q2_m.aegon"]
 fn minicpm5_real_test_pack_budget_table() {
-    let path = Path::new("/srv/data/models/aegon/packs/hf-wave2/scratch/minicpm5-15b-fmt-test.aegon");
+    let path = Path::new("/srv/data/models/aegon/packs/hf-wave2/MiniCPM5-15B-A2.5B-aegon/MiniCPM5-15B-A2.5B-q2_m.aegon");
     assert!(path.exists(), "missing test pack at {}", path.display());
     let weights = WeightSource::open(path).unwrap();
     let gib = 1024u64 * 1024 * 1024;

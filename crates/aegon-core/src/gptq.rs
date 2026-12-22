@@ -3012,6 +3012,11 @@ pub struct MixedAllocConfig {
     pub alpha: f64,
     /// If `true`, normalize each layer's errors by its total signal energy `Σ_e sig(l, e)`.
     pub layer_normalized: bool,
+    /// If `true`, allocate the same Q3 count to every MoE layer (largest that fits `budget`,
+    /// handing out the remainder one per layer from `first_moe_layer`), ranking experts within
+    /// each layer by sensitivity (ties by expert id). Mutually exclusive with `layer_normalized`
+    /// and `pin_edge_layers > 0`.
+    pub per_layer: bool,
     /// Number of top SuMoE super experts (by `s_max`) pinned to `Q3_G32` regardless of slope.
     pub pin_super: usize,
     /// Optional number of edge MoE layers at both ends (`first_moe_layer..first+N` and
@@ -3025,6 +3030,7 @@ impl Default for MixedAllocConfig {
             budget: 1.00,
             alpha: DEFAULT_MOE_MIXED_ALPHA,
             layer_normalized: false,
+            per_layer: false,
             pin_super: DEFAULT_MOE_MIXED_PIN_SUPER,
             pin_edge_layers: 0,
         }
@@ -3070,7 +3076,9 @@ impl MixedAllocPlan {
     }
 
     pub fn print_stderr(&self) {
-        let obj = if self.config.layer_normalized {
+        let obj = if self.config.per_layer {
+            "per-layer"
+        } else if self.config.layer_normalized {
             "layer-norm"
         } else {
             "raw"
@@ -3571,6 +3579,16 @@ pub fn allocate_mixed_experts_from_layer(
             config.alpha
         ));
     }
+    if config.per_layer && config.layer_normalized {
+        return Err(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-layer-norm".into(),
+        );
+    }
+    if config.per_layer && config.pin_edge_layers > 0 {
+        return Err(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-pin-edge-layers".into(),
+        );
+    }
     if first_moe_layer >= num_layers {
         return Err(format!(
             "first_moe_layer ({first_moe_layer}) >= num_layers ({num_layers})"
@@ -3668,39 +3686,71 @@ pub fn allocate_mixed_experts_from_layer(
     let mut used_bytes = min_bytes;
     let mut pinned_super = Vec::new();
 
-    if config.pin_edge_layers > 0 {
-        let mut edge_idxs: Vec<usize> = Vec::new();
-        for li in 0..moe_layers {
-            if li < config.pin_edge_layers || li + config.pin_edge_layers >= moe_layers {
-                let base = li * num_experts;
-                for e in 0..num_experts {
-                    edge_idxs.push(base + e);
+    if config.per_layer {
+        // Equal Q3 share per MoE layer: largest count that fits `budget_bytes`, handing out
+        // the remainder one per layer from `first_moe_layer`.
+        let total_q3_budget = (((budget_bytes - min_bytes) / delta_bytes) as usize).min(n_total);
+        let base_q3 = total_q3_budget / moe_layers;
+        let rem_q3 = total_q3_budget % moe_layers;
+        let target_q3: Vec<usize> = (0..moe_layers)
+            .map(|li| (base_q3 + usize::from(li < rem_q3)).min(num_experts))
+            .collect();
+        let mut layer_q3_used = vec![0usize; moe_layers];
+
+        // Honor SuMoE super-expert pinning within each layer's equal Q3 quota so per-layer
+        // counts and budget invariants are strictly preserved.
+        if config.pin_super > 0 {
+            let mut by_smax: Vec<(usize, f32)> = recs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.s_max > 0.0 && r.s_max.is_finite())
+                .map(|(idx, r)| (idx, r.s_max))
+                .collect();
+            by_smax.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for &(idx, smax) in by_smax.iter().take(config.pin_super) {
+                let li = idx / num_experts;
+                if !is_pinned[idx] && layer_q3_used[li] < target_q3[li] {
+                    assign[idx] = ExpertDType::Q3G32;
+                    is_pinned[idx] = true;
+                    is_pinned_super[idx] = true;
+                    layer_q3_used[li] += 1;
+                    used_bytes += delta_bytes;
+                    pinned_super.push((recs[idx].layer, recs[idx].expert, smax));
                 }
             }
         }
-        edge_idxs.sort_by(|&a, &b| shrunk_gain[b].total_cmp(&shrunk_gain[a]).then_with(|| a.cmp(&b)));
-        for idx in edge_idxs {
-            if used_bytes + delta_bytes > budget_bytes {
-                break;
-            }
-            assign[idx] = ExpertDType::Q3G32;
-            is_pinned[idx] = true;
-            used_bytes += delta_bytes;
-        }
-    }
 
-    if config.pin_super > 0 {
-        let mut by_smax: Vec<(usize, f32)> = recs
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r.s_max > 0.0 && r.s_max.is_finite())
-            .map(|(idx, r)| (idx, r.s_max))
-            .collect();
-        by_smax.sort_by(|a, b| {
-            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-        });
-        for &(idx, smax) in by_smax.iter().take(config.pin_super) {
-            if !is_pinned[idx] {
+        // Fill remaining per-layer quota by existing within-layer sensitivity ranking
+        // (shrunk_gain descending, ties by expert id ascending).
+        for li in 0..moe_layers {
+            let need = target_q3[li].saturating_sub(layer_q3_used[li]);
+            if need == 0 {
+                continue;
+            }
+            let base = li * num_experts;
+            let mut layer_cands: Vec<(usize, f64)> = (0..num_experts)
+                .filter(|&e| !is_pinned[base + e])
+                .map(|e| (e, shrunk_gain[base + e]))
+                .collect();
+            layer_cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for &(e, _) in layer_cands.iter().take(need) {
+                assign[base + e] = ExpertDType::Q3G32;
+                used_bytes += delta_bytes;
+            }
+        }
+    } else {
+        if config.pin_edge_layers > 0 {
+            let mut edge_idxs: Vec<usize> = Vec::new();
+            for li in 0..moe_layers {
+                if li < config.pin_edge_layers || li + config.pin_edge_layers >= moe_layers {
+                    let base = li * num_experts;
+                    for e in 0..num_experts {
+                        edge_idxs.push(base + e);
+                    }
+                }
+            }
+            edge_idxs.sort_by(|&a, &b| shrunk_gain[b].total_cmp(&shrunk_gain[a]).then_with(|| a.cmp(&b)));
+            for idx in edge_idxs {
                 if used_bytes + delta_bytes > budget_bytes {
                     break;
                 }
@@ -3708,35 +3758,57 @@ pub fn allocate_mixed_experts_from_layer(
                 is_pinned[idx] = true;
                 used_bytes += delta_bytes;
             }
-            is_pinned_super[idx] = true;
-            pinned_super.push((recs[idx].layer, recs[idx].expert, smax));
         }
-    }
 
-    // 4. Multi-choice knapsack greedy over {Q2_G64, Q3_G32} on remaining budget.
-    // Every upgrade step has identical Δbytes = b_q3g32 - b_q2g64, so sorting by slope
-    // `shrunk_gain / Δbytes` descending is equivalent to sorting by `shrunk_gain` descending.
-    let mut candidates: Vec<(usize, f64)> = (0..n_total)
-        .filter(|&idx| !is_pinned[idx] && shrunk_gain[idx] > 0.0)
-        .map(|idx| (idx, shrunk_gain[idx] / (delta_bytes as f64)))
-        .collect();
-    candidates.sort_by(|a, b| {
-        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-    });
-    for &(idx, _slope) in &candidates {
-        if used_bytes + delta_bytes <= budget_bytes {
-            assign[idx] = ExpertDType::Q3G32;
-            used_bytes += delta_bytes;
-        } else {
-            break;
+        if config.pin_super > 0 {
+            let mut by_smax: Vec<(usize, f32)> = recs
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.s_max > 0.0 && r.s_max.is_finite())
+                .map(|(idx, r)| (idx, r.s_max))
+                .collect();
+            by_smax.sort_by(|a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+            });
+            for &(idx, smax) in by_smax.iter().take(config.pin_super) {
+                if !is_pinned[idx] {
+                    if used_bytes + delta_bytes > budget_bytes {
+                        break;
+                    }
+                    assign[idx] = ExpertDType::Q3G32;
+                    is_pinned[idx] = true;
+                    used_bytes += delta_bytes;
+                }
+                is_pinned_super[idx] = true;
+                pinned_super.push((recs[idx].layer, recs[idx].expert, smax));
+            }
         }
-    }
-    // When budget reaches all-Q3_G32, upgrade any remaining cold/zero-gain experts as well.
-    if budget_bytes >= max_bytes {
-        for idx in 0..n_total {
-            if assign[idx] != ExpertDType::Q3G32 && used_bytes + delta_bytes <= budget_bytes {
+
+        // 4. Multi-choice knapsack greedy over {Q2_G64, Q3_G32} on remaining budget.
+        // Every upgrade step has identical Δbytes = b_q3g32 - b_q2g64, so sorting by slope
+        // `shrunk_gain / Δbytes` descending is equivalent to sorting by `shrunk_gain` descending.
+        let mut candidates: Vec<(usize, f64)> = (0..n_total)
+            .filter(|&idx| !is_pinned[idx] && shrunk_gain[idx] > 0.0)
+            .map(|idx| (idx, shrunk_gain[idx] / (delta_bytes as f64)))
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        for &(idx, _slope) in &candidates {
+            if used_bytes + delta_bytes <= budget_bytes {
                 assign[idx] = ExpertDType::Q3G32;
                 used_bytes += delta_bytes;
+            } else {
+                break;
+            }
+        }
+        // When budget reaches all-Q3_G32, upgrade any remaining cold/zero-gain experts as well.
+        if budget_bytes >= max_bytes {
+            for idx in 0..n_total {
+                if assign[idx] != ExpertDType::Q3G32 && used_bytes + delta_bytes <= budget_bytes {
+                    assign[idx] = ExpertDType::Q3G32;
+                    used_bytes += delta_bytes;
+                }
             }
         }
     }
@@ -3870,7 +3942,9 @@ impl CalibReport {
         let _ = writeln!(out, "  \"pack_secs\": {:.3},", self.pack_secs);
         let _ = writeln!(out, "  \"gptq_experts_secs\": {:.3},", self.gptq_experts_secs);
         if let Some(ref mp) = self.mixed_plan {
-            let obj = if mp.config.layer_normalized {
+            let obj = if mp.config.per_layer {
+                "per_layer"
+            } else if mp.config.layer_normalized {
                 "layer_norm"
             } else {
                 "raw"
@@ -4460,6 +4534,7 @@ mod tests {
                 budget: 1.00,
                 alpha: 0.5,
                 layer_normalized: false,
+                per_layer: false,
                 pin_super: 2,
                 pin_edge_layers: 0,
             },
@@ -4485,6 +4560,7 @@ mod tests {
                 budget: 1.00,
                 alpha: 0.5,
                 layer_normalized: true,
+                per_layer: false,
                 pin_super: 0,
                 pin_edge_layers: 0,
             },
@@ -4507,6 +4583,7 @@ mod tests {
                 budget: 0.50,
                 alpha: 0.5,
                 layer_normalized: false,
+                per_layer: false,
                 pin_super: 0,
                 pin_edge_layers: 0,
             },
@@ -4526,6 +4603,7 @@ mod tests {
                 budget: 0.93,
                 alpha: 0.5,
                 layer_normalized: false,
+                per_layer: false,
                 pin_super: 5,
                 pin_edge_layers: 0,
             },
@@ -4552,6 +4630,7 @@ mod tests {
                 budget: 0.90,
                 alpha: 0.5,
                 layer_normalized: false,
+                per_layer: false,
                 pin_super: 5,
                 pin_edge_layers: 0,
             },
@@ -4602,6 +4681,7 @@ mod tests {
                     budget,
                     alpha: 0.0,
                     layer_normalized: false,
+                    per_layer: false,
                     pin_super: 0,
                     pin_edge_layers: 0,
                 },
@@ -4630,6 +4710,7 @@ mod tests {
                 budget: 1.30,
                 alpha: 0.5,
                 layer_normalized: false,
+                per_layer: false,
                 pin_super: 0,
                 pin_edge_layers: 1,
             },
@@ -5005,5 +5086,214 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_allocator_per_layer_equal_counts_remainder_ties_and_conflicts() {
+        let hs = 2048usize;
+        let inter = 512usize;
+        let first_moe_layer = 1usize;
+        let num_layers = 4usize; // L0 dense, L1..L3 MoE (3 MoE layers)
+        let num_experts = 10usize;
+
+        // Layer 3 has 1000x higher sensitivity than layer 1 (raw mode would starve L1),
+        // and inside each layer experts 4 and 5 share an exact sensitivity tie.
+        let mut sens = Vec::new();
+        for l in first_moe_layer..num_layers {
+            let l_scale = match l {
+                1 => 1.0,
+                2 => 50.0,
+                _ => 1000.0,
+            };
+            for e in 0..num_experts {
+                let rank_val = match e {
+                    4 | 5 => 50.0, // exact tie -> expert 4 must win over expert 5
+                    9 => 100.0,
+                    8 => 90.0,
+                    7 => 80.0,
+                    _ => (e + 1) as f64,
+                };
+                sens.push(ExpertSensitivity {
+                    layer: l,
+                    expert: e,
+                    n_fit: 64,
+                    sig: l_scale * 100.0,
+                    err_q2g64: l_scale * rank_val * 2.0,
+                    err_q3g32: l_scale * rank_val,
+                    s_max: if l == 3 && e == 0 { 99.0 } else { 1.0 },
+                });
+            }
+        }
+
+        // 1. Exact equal counts (30 experts, budget=1.10x -> 12 Q3 total => 4 per layer, rem=0)
+        //    Within each layer top-4 are: e=9 (100), e=8 (90), e=7 (80), and tie e=4 before e=5 (50).
+        let cfg_eq = MixedAllocConfig {
+            budget: 1.10,
+            alpha: 0.5,
+            layer_normalized: false,
+            per_layer: true,
+            pin_super: 0,
+            pin_edge_layers: 0,
+        };
+        let p_eq = allocate_mixed_experts_from_layer(
+            &sens,
+            first_moe_layer,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            cfg_eq,
+        )
+        .unwrap();
+        assert!(p_eq.total_expert_bytes <= p_eq.budget_bytes);
+        assert_eq!(p_eq.total_q3, 12);
+        for l in first_moe_layer..num_layers {
+            assert_eq!(p_eq.layer_summary(l).unwrap().q3_count, 4);
+            assert_eq!(p_eq.dtypes[l][9], ExpertDType::Q3G32);
+            assert_eq!(p_eq.dtypes[l][8], ExpertDType::Q3G32);
+            assert_eq!(p_eq.dtypes[l][7], ExpertDType::Q3G32);
+            assert_eq!(p_eq.dtypes[l][4], ExpertDType::Q3G32, "tie must pick lower expert id 4");
+            assert_eq!(p_eq.dtypes[l][5], ExpertDType::Q2G64, "tie loser 5 must stay Q2_G64");
+        }
+
+        // Determinism check: reversed input order gives bit-identical allocation
+        let mut sens_rev = sens.clone();
+        sens_rev.reverse();
+        let p_eq_rev = allocate_mixed_experts_from_layer(
+            &sens_rev,
+            first_moe_layer,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            cfg_eq,
+        )
+        .unwrap();
+        assert_eq!(p_eq.dtypes, p_eq_rev.dtypes);
+        assert_eq!(p_eq.total_expert_bytes, p_eq_rev.total_expert_bytes);
+
+        // 2. Remainder rule: 30 experts, each Q3 upgrade adds 0.5/30 = 1/60x.
+        //    budget = 0.90 + 11/60 = 1.08334 -> 11 Q3 total across 3 MoE layers = 3 base + rem 2
+        //    => L1 gets 4, L2 gets 4, L3 gets 3 (remainder handed out from first_moe_layer).
+        let p_rem = allocate_mixed_experts_from_layer(
+            &sens,
+            first_moe_layer,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 0.90 + 11.0 / 60.0 + 1e-6,
+                alpha: 0.5,
+                layer_normalized: false,
+                per_layer: true,
+                pin_super: 0,
+                pin_edge_layers: 0,
+            },
+        )
+        .unwrap();
+        assert!(p_rem.total_expert_bytes <= p_rem.budget_bytes);
+        assert_eq!(p_rem.total_q3, 11);
+        assert_eq!(p_rem.layer_summary(1).unwrap().q3_count, 4);
+        assert_eq!(p_rem.layer_summary(2).unwrap().q3_count, 4);
+        assert_eq!(p_rem.layer_summary(3).unwrap().q3_count, 3);
+
+        // 3. MiniCPM5-15B shape (27 MoE layers × 160 experts, budget=1.215):
+        //    2,721 Q3 total => L01..L21 get 101 Q3, L22..L27 get 100 Q3, total <= budget.
+        let mut sens_15b = Vec::with_capacity(27 * 160);
+        for l in 1..28usize {
+            for e in 0..160usize {
+                sens_15b.push(ExpertSensitivity {
+                    layer: l,
+                    expert: e,
+                    n_fit: 32,
+                    sig: (l as f64) * 10.0,
+                    err_q2g64: (l as f64) * ((e + 1) as f64) * 2.0,
+                    err_q3g32: (l as f64) * ((e + 1) as f64),
+                    s_max: if l == 27 && e < 20 { 50.0 } else { 1.0 },
+                });
+            }
+        }
+        let p_15b = allocate_mixed_experts_from_layer(
+            &sens_15b,
+            1,
+            28,
+            160,
+            2048,
+            512,
+            MixedAllocConfig {
+                budget: 1.215,
+                alpha: 0.5,
+                layer_normalized: false,
+                per_layer: true,
+                pin_super: 20,
+                pin_edge_layers: 0,
+            },
+        )
+        .unwrap();
+        assert!(p_15b.total_expert_bytes <= p_15b.budget_bytes);
+        assert_eq!(p_15b.total_q3, 2721);
+        for l in 1..=21 {
+            assert_eq!(p_15b.layer_summary(l).unwrap().q3_count, 101, "layer {l}");
+        }
+        for l in 22..=27 {
+            assert_eq!(p_15b.layer_summary(l).unwrap().q3_count, 100, "layer {l}");
+        }
+        // Even at tight budget (0.90x floor -> 0 Q3), pin_super never exceeds budget or layer quota
+        let p_floor = allocate_mixed_experts_from_layer(
+            &sens_15b,
+            1,
+            28,
+            160,
+            2048,
+            512,
+            MixedAllocConfig {
+                budget: 0.90,
+                alpha: 0.5,
+                layer_normalized: false,
+                per_layer: true,
+                pin_super: 20,
+                pin_edge_layers: 0,
+            },
+        )
+        .unwrap();
+        assert!(p_floor.total_expert_bytes <= p_floor.budget_bytes);
+        assert_eq!(p_floor.total_q3, 0);
+
+        // 4. Flag conflict errors: per_layer + layer_normalized, and per_layer + pin_edge_layers > 0
+        assert!(allocate_mixed_experts_from_layer(
+            &sens,
+            first_moe_layer,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 1.10,
+                alpha: 0.5,
+                layer_normalized: true,
+                per_layer: true,
+                pin_super: 0,
+                pin_edge_layers: 0,
+            },
+        )
+        .is_err());
+        assert!(allocate_mixed_experts_from_layer(
+            &sens,
+            first_moe_layer,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 1.10,
+                alpha: 0.5,
+                layer_normalized: false,
+                per_layer: true,
+                pin_super: 0,
+                pin_edge_layers: 1,
+            },
+        )
+        .is_err());
     }
 }

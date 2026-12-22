@@ -294,6 +294,11 @@ pub struct PackOptions {
     /// If `true`, normalize per-expert sensitivity by each layer's total output signal energy
     /// (`false` = raw objective, default). Used only when `moe_mixed_budget.is_some()`.
     pub moe_mixed_layer_norm: bool,
+    /// If `true`, give every MoE layer the same Q3 count (largest that fits `moe_mixed_budget`,
+    /// remainder handed out one per layer from `first_moe_layer`), picking top experts inside each
+    /// layer by sensitivity (ties by expert id). Mutually exclusive with `moe_mixed_layer_norm`
+    /// and `moe_mixed_pin_edge_layers > 0`. Used only when `moe_mixed_budget.is_some()`.
+    pub moe_mixed_per_layer: bool,
     /// Number of top SuMoE super experts (`S_max`) pinned to `Q3_G32` regardless of slope
     /// (default `20`). Used only when `moe_mixed_budget.is_some()`.
     pub moe_mixed_pin_super: usize,
@@ -335,6 +340,7 @@ impl PackOptions {
             moe_mixed_budget: None,
             moe_mixed_alpha: DEFAULT_MOE_MIXED_ALPHA,
             moe_mixed_layer_norm: false,
+            moe_mixed_per_layer: false,
             moe_mixed_pin_super: DEFAULT_MOE_MIXED_PIN_SUPER,
             moe_mixed_pin_edge_layers: 0,
             trunk_gptq: false,
@@ -2989,10 +2995,21 @@ where
         release_layer(l);
         all_sens.extend(layer_sens);
     }
+    if opts.moe_mixed_per_layer && opts.moe_mixed_layer_norm {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-layer-norm".into(),
+        ));
+    }
+    if opts.moe_mixed_per_layer && opts.moe_mixed_pin_edge_layers > 0 {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-pin-edge-layers".into(),
+        ));
+    }
     let mixed_cfg = MixedAllocConfig {
         budget,
         alpha: opts.moe_mixed_alpha,
         layer_normalized: opts.moe_mixed_layer_norm,
+        per_layer: opts.moe_mixed_per_layer,
         pin_super: opts.moe_mixed_pin_super,
         pin_edge_layers: opts.moe_mixed_pin_edge_layers,
     };
@@ -6602,6 +6619,21 @@ fn estimate_hf_gqa_dense_plan(
             "--copy-experts-from cannot be combined with --moe-mixed".into(),
         ));
     }
+    if opts.moe_mixed_budget.is_none() && opts.moe_mixed_per_layer {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer requires --moe-mixed".into(),
+        ));
+    }
+    if opts.moe_mixed_per_layer && opts.moe_mixed_layer_norm {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-layer-norm".into(),
+        ));
+    }
+    if opts.moe_mixed_per_layer && opts.moe_mixed_pin_edge_layers > 0 {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-pin-edge-layers".into(),
+        ));
+    }
     if opts.moe_mixed_budget.is_some() && !use_aegon_expert_records {
         return Err(PackError::InvalidArg(
             "--moe-mixed on GqaDense requires a MoE model with --profile q2_m".into(),
@@ -6908,6 +6940,21 @@ fn pack_from_hf_gqa_dense(
                 "--calib-report cannot be combined with --copy-experts-from".into(),
             ));
         }
+    }
+    if opts.moe_mixed_budget.is_none() && opts.moe_mixed_per_layer {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer requires --moe-mixed".into(),
+        ));
+    }
+    if opts.moe_mixed_per_layer && opts.moe_mixed_layer_norm {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-layer-norm".into(),
+        ));
+    }
+    if opts.moe_mixed_per_layer && opts.moe_mixed_pin_edge_layers > 0 {
+        return Err(PackError::InvalidArg(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-pin-edge-layers".into(),
+        ));
     }
     if opts.moe_mixed_budget.is_some() && !use_aegon_expert_records {
         return Err(PackError::InvalidArg(
@@ -11808,6 +11855,40 @@ mod tests {
             err_bad_h_msg.contains("layer00.attn_in.triu.f64"),
             "expected trunk Hessian error to name layer00.attn_in.triu.f64, got: {err_bad_h_msg}"
         );
+
+        // (f) --moe-mixed-per-layer end-to-end packing (equal Q3 counts + remainder rule) and flag conflicts
+        let out_per_layer = test_tmp_file("hf_gqa_moe_per_layer.aegon");
+        let mut opts_pl = PackOptions::new(PackProfile::Q2M);
+        opts_pl.calib_dir = Some(calib_dir.clone());
+        opts_pl.calib_holdout = Some(false);
+        // 3 MoE layers × 6 experts = 18 experts; each upgrade adds 0.5/18x.
+        // budget = 0.90 + 10/36 + 1e-6 -> 10 Q3 total => L1: 4, L2: 3, L3: 3
+        opts_pl.moe_mixed_budget = Some(0.90 + 10.0 / 36.0 + 1e-4);
+        opts_pl.moe_mixed_per_layer = true;
+        opts_pl.moe_mixed_pin_super = 0;
+        pack_file(&dir, &out_per_layer, &opts_pl, &mut |_| true).unwrap();
+        let ws_pl = WeightSource::open(&out_per_layer).unwrap();
+        let q3_counts: Vec<usize> = (1..4)
+            .map(|l| {
+                ws_pl
+                    .layer_expert_dtypes(l)
+                    .unwrap()
+                    .iter()
+                    .filter(|&&d| d == ExpertDType::Q3G32)
+                    .count()
+            })
+            .collect();
+        assert_eq!(q3_counts, vec![4, 3, 3], "expected equal Q3 counts with remainder on L1");
+        let _ = std::fs::remove_file(&out_per_layer);
+
+        // Flag conflict: --moe-mixed-per-layer + --moe-mixed-layer-norm rejected
+        let mut bad_pl_ln = opts_pl.clone();
+        bad_pl_ln.moe_mixed_layer_norm = true;
+        assert!(pack_file(&dir, &out_bad, &bad_pl_ln, &mut |_| true).is_err());
+        // Flag conflict: --moe-mixed-per-layer without --moe-mixed rejected
+        let mut bad_pl_nobudget = PackOptions::new(PackProfile::Q2M);
+        bad_pl_nobudget.moe_mixed_per_layer = true;
+        assert!(pack_file(&dir, &out_bad, &bad_pl_nobudget, &mut |_| true).is_err());
 
         for p in [&out_base, &out_t0, &out_t64, &out_bad] {
             let _ = std::fs::remove_file(p);

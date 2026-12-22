@@ -13,7 +13,7 @@ use aegon_core::pack::{
 
 const USAGE: &str = "\
 Usage:
-  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
+  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm | --moe-mixed-per-layer] [--moe-mixed-pin-super <N>] [--moe-mixed-pin-edge-layers <N>] [--trunk-gptq] [--trunk-hadamard-block <0|64|128>] [--copy-experts-from <existing.aegon>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>";
 
 enum CliCmd {
@@ -85,6 +85,7 @@ fn parse_cli() -> Result<CliCmd, String> {
     let mut moe_mixed_budget: Option<f64> = None;
     let mut moe_mixed_alpha: Option<f64> = None;
     let mut moe_mixed_layer_norm = false;
+    let mut moe_mixed_per_layer = false;
     let mut moe_mixed_pin_super: Option<usize> = None;
     let mut moe_mixed_pin_edge_layers: Option<usize> = None;
     let mut trunk_gptq = false;
@@ -184,6 +185,8 @@ fn parse_cli() -> Result<CliCmd, String> {
             moe_mixed_alpha = Some(v);
         } else if a == "--moe-mixed-layer-norm" {
             moe_mixed_layer_norm = true;
+        } else if a == "--moe-mixed-per-layer" {
+            moe_mixed_per_layer = true;
         } else if a == "--moe-mixed-pin-super" {
             i += 1;
             if i >= args.len() {
@@ -276,12 +279,23 @@ fn parse_cli() -> Result<CliCmd, String> {
     if moe_mixed_budget.is_none()
         && (moe_mixed_alpha.is_some()
             || moe_mixed_layer_norm
+            || moe_mixed_per_layer
             || moe_mixed_pin_super.is_some()
             || moe_mixed_pin_edge_layers.is_some())
     {
         return Err(
-            "--moe-mixed-alpha, --moe-mixed-layer-norm, --moe-mixed-pin-super, and --moe-mixed-pin-edge-layers require --moe-mixed"
+            "--moe-mixed-alpha, --moe-mixed-layer-norm, --moe-mixed-per-layer, --moe-mixed-pin-super, and --moe-mixed-pin-edge-layers require --moe-mixed"
                 .into(),
+        );
+    }
+    if moe_mixed_per_layer && moe_mixed_layer_norm {
+        return Err(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-layer-norm".into(),
+        );
+    }
+    if moe_mixed_per_layer && moe_mixed_pin_edge_layers.unwrap_or(0) > 0 {
+        return Err(
+            "--moe-mixed-per-layer cannot be combined with --moe-mixed-pin-edge-layers".into(),
         );
     }
     if let Some(b) = moe_mixed_budget {
@@ -315,6 +329,7 @@ fn parse_cli() -> Result<CliCmd, String> {
         moe_mixed_budget,
         moe_mixed_alpha: alpha,
         moe_mixed_layer_norm,
+        moe_mixed_per_layer,
         moe_mixed_pin_super: moe_mixed_pin_super.unwrap_or(DEFAULT_MOE_MIXED_PIN_SUPER),
         moe_mixed_pin_edge_layers: moe_mixed_pin_edge_layers.unwrap_or(0),
         trunk_gptq,

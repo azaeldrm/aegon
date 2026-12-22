@@ -827,15 +827,15 @@ fn fake_uma_budget_sweep_and_refusal_zero_alloc() {
     }
     assert!(saw_refusal && saw_bounded);
 
-    // 2. Real-pack Fake-UMA sweep + zero-alloc refusal check if minicpm5-15b-fmt-test.aegon is present.
+    // 2. Real-pack Fake-UMA sweep + zero-alloc refusal check if MiniCPM5-15B-A2.5B-q2_m.aegon is present.
     let real_path = PathBuf::from(
-        "/srv/data/models/aegon/packs/hf-wave2/scratch/minicpm5-15b-fmt-test.aegon",
+        "/srv/data/models/aegon/packs/hf-wave2/MiniCPM5-15B-A2.5B-aegon/MiniCPM5-15B-A2.5B-q2_m.aegon",
     );
     if real_path.exists() {
         let ws = WeightSource::open(&real_path).unwrap();
         let _uma = ScopedVkUmaOverride::new(true);
         eprintln!(
-            "\n[Fake-UMA Sweep on minicpm5-15b-fmt-test.aegon (max_ctx=4096)]\n\
+            "\n[Fake-UMA Sweep on MiniCPM5-15B-A2.5B-q2_m.aegon (max_ctx=4096)]\n\
              free_GiB | ceiling_MiB | planned_MiB | expert_MiB | static_MiB | mode / refusal"
         );
         let real_free_points = [3.2f64, 3.3, 3.9, 4.5, 5.5, 7.0];
@@ -885,7 +885,7 @@ fn fake_uma_budget_sweep_and_refusal_zero_alloc() {
 fn real_pack_minicpm5_15b_bounded_vs_resident_parity_and_profile() {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let real_path = PathBuf::from(
-        "/srv/data/models/aegon/packs/hf-wave2/scratch/minicpm5-15b-fmt-test.aegon",
+        "/srv/data/models/aegon/packs/hf-wave2/MiniCPM5-15B-A2.5B-aegon/MiniCPM5-15B-A2.5B-q2_m.aegon",
     );
     assert!(
         real_path.exists(),
