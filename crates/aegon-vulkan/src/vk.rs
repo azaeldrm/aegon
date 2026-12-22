@@ -892,6 +892,8 @@ const SPV_QWEN4_CONV_SILU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_
 const SPV_MOE_GATHER_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_moe_gather_q8.spv"));
 const SPV_KV_EXPORT_VHF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_kv_export_vhf.spv"));
 const SPV_KV_IMPORT_VHF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_kv_import_vhf.spv"));
+const SPV_KV_EXPORT_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_kv_export_q8.spv"));
+const SPV_KV_IMPORT_Q8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_kv_import_q8.spv"));
 const SPV_Q4_VERIFY_GEMM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_gemm.spv"));
 const SPV_Q4_VERIFY_FLAT8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_flat8.spv"));
 const SPV_Q4_VERIFY_GEMM_GLU: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_gemm_glu.spv"));
@@ -1014,6 +1016,42 @@ pub struct KvExportVhfPush {
 #[derive(Clone, Copy)]
 pub struct KvImportVhfPush {
     pub in_off: u32,
+    pub q8_off: u32,
+    pub sc_off: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub src_cap: u32,
+    pub src_sliding: u32,
+    pub src_head_stride: u32,
+    pub dst_cap: u32,
+    pub dst_sliding: u32,
+    pub pos_start: u32,
+    pub pos_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvExportQ8Push {
+    pub q8_off: u32,
+    pub sc_off: u32,
+    pub out_q8_off: u32,
+    pub out_sc_off: u32,
+    pub n_kv: u32,
+    pub hd: u32,
+    pub src_cap: u32,
+    pub src_sliding: u32,
+    pub dst_cap: u32,
+    pub dst_sliding: u32,
+    pub dst_head_stride: u32,
+    pub pos_start: u32,
+    pub pos_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct KvImportQ8Push {
+    pub in_q8_off: u32,
+    pub in_sc_off: u32,
     pub q8_off: u32,
     pub sc_off: u32,
     pub n_kv: u32,
@@ -1928,6 +1966,8 @@ pub struct VkContext {
     pub p_moe_gather_q8: VkPipelineObj,
     pub p_kv_export_vhf: Option<VkPipelineObj>,
     pub p_kv_import_vhf: Option<VkPipelineObj>,
+    pub p_kv_export_q8: Option<VkPipelineObj>,
+    pub p_kv_import_q8: Option<VkPipelineObj>,
     pub p_q4_verify_gemm: [VkPipelineObj; 5],
     pub p_q4_verify_flat8: [VkPipelineObj; 5],
     pub p_q4_verify_gemm_glu: [VkPipelineObj; 5],
@@ -3074,6 +3114,8 @@ impl VkContext {
         let p_moe_gather_q8 = make_pipe(SPV_MOE_GATHER_Q8, 5, 28)?;
         let p_kv_export_vhf = make_pipe(SPV_KV_EXPORT_VHF, 2, std::mem::size_of::<KvExportVhfPush>() as u32).ok();
         let p_kv_import_vhf = make_pipe(SPV_KV_IMPORT_VHF, 2, std::mem::size_of::<KvImportVhfPush>() as u32).ok();
+        let p_kv_export_q8 = make_pipe(SPV_KV_EXPORT_Q8, 2, std::mem::size_of::<KvExportQ8Push>() as u32).ok();
+        let p_kv_import_q8 = make_pipe(SPV_KV_IMPORT_Q8, 2, std::mem::size_of::<KvImportQ8Push>() as u32).ok();
         let p_q4_verify_gemm = make_pipe_spec5(spv_q4_vg, vg_bindings, vg_q4_push)?;
         let p_q4_verify_flat8 = make_pipe_spec5(SPV_Q4_VERIFY_FLAT8, 3, std::mem::size_of::<crate::ops::VerifyGemmPush>() as u32)?;
         let p_q4_verify_gemm_glu = make_pipe_spec5(spv_q4_vg_glu, vg_bindings, vg_q4_glu_push)?;
@@ -3233,6 +3275,8 @@ impl VkContext {
             p_moe_gather_q8,
             p_kv_export_vhf,
             p_kv_import_vhf,
+            p_kv_export_q8,
+            p_kv_import_q8,
             p_q4_verify_gemm,
             p_q4_verify_flat8,
             p_q4_verify_gemm_glu,
@@ -4708,6 +4752,12 @@ impl VkContext {
         self.p_kv_export_vhf.is_some() && self.p_kv_import_vhf.is_some()
     }
 
+    /// Whether both GPU KV Q8_G32 export and import compute pipelines are available.
+    #[inline]
+    pub fn has_kv_q8_pipelines(&self) -> bool {
+        self.p_kv_export_q8.is_some() && self.p_kv_import_q8.is_some()
+    }
+
     /// Record GPU Q8_G32 -> Hexagon Vhf FP16 export dispatch(es) for one K or V tensor,
     /// chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
     pub fn cmd_kv_export_vhf(
@@ -4788,6 +4838,102 @@ impl VkContext {
             sub.pos_count = chunk;
             let total_blks = (chunk as u64) * (n_blk as u64);
             let gx = total_blks.div_ceil(2) as u32;
+            self.dispatch_ranges(
+                pipe,
+                &[
+                    (in_buf, in_byte_off, in_byte_range),
+                    (kv_buf, kv_byte_off, kv_byte_range),
+                ],
+                &sub,
+                gx,
+                push.n_kv,
+                1,
+            )?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Record GPU Q8_G32 slot-major -> Hexagon Q8_G32 head-major export dispatch(es) for one K or V
+    /// tensor, chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
+    pub fn cmd_kv_export_q8(
+        &self,
+        kv_buf: &VkBuf,
+        kv_byte_off: u64,
+        kv_byte_range: u64,
+        out_buf: &VkBuf,
+        out_byte_off: u64,
+        out_byte_range: u64,
+        push: &KvExportQ8Push,
+    ) -> Result<(), String> {
+        let pipe = self
+            .p_kv_export_q8
+            .as_ref()
+            .ok_or_else(|| "vk_kv_export_q8 pipeline unavailable".to_string())?;
+        if push.pos_count == 0 || push.n_kv == 0 || push.hd == 0 {
+            return Ok(());
+        }
+        let q8_wpr = push.hd >> 2;
+        let max_wg_x = self.max_compute_workgroup_count[0].min(65535);
+        let max_pos_per_dispatch = ((max_wg_x as u64 * 64) / (q8_wpr as u64).max(1))
+            .min(u32::MAX as u64)
+            .max(1) as u32;
+        let mut done = 0u32;
+        while done < push.pos_count {
+            let chunk = (push.pos_count - done).min(max_pos_per_dispatch);
+            let mut sub = *push;
+            sub.pos_start = push.pos_start + done;
+            sub.pos_count = chunk;
+            let total_words = (chunk as u64) * (q8_wpr as u64);
+            let gx = total_words.div_ceil(64) as u32;
+            self.dispatch_ranges(
+                pipe,
+                &[
+                    (kv_buf, kv_byte_off, kv_byte_range),
+                    (out_buf, out_byte_off, out_byte_range),
+                ],
+                &sub,
+                gx,
+                push.n_kv,
+                1,
+            )?;
+            done += chunk;
+        }
+        Ok(())
+    }
+
+    /// Record GPU Hexagon Q8_G32 head-major -> Q8_G32 slot-major import dispatch(es) for one K or V
+    /// tensor, chunking `pos_count` if needed to stay within `maxComputeWorkGroupCount[0]`.
+    pub fn cmd_kv_import_q8(
+        &self,
+        in_buf: &VkBuf,
+        in_byte_off: u64,
+        in_byte_range: u64,
+        kv_buf: &VkBuf,
+        kv_byte_off: u64,
+        kv_byte_range: u64,
+        push: &KvImportQ8Push,
+    ) -> Result<(), String> {
+        let pipe = self
+            .p_kv_import_q8
+            .as_ref()
+            .ok_or_else(|| "vk_kv_import_q8 pipeline unavailable".to_string())?;
+        if push.pos_count == 0 || push.n_kv == 0 || push.hd == 0 {
+            return Ok(());
+        }
+        let q8_wpr = push.hd >> 2;
+        let max_wg_x = self.max_compute_workgroup_count[0].min(65535);
+        let max_pos_per_dispatch = ((max_wg_x as u64 * 64) / (q8_wpr as u64).max(1))
+            .min(u32::MAX as u64)
+            .max(1) as u32;
+        let mut done = 0u32;
+        while done < push.pos_count {
+            let chunk = (push.pos_count - done).min(max_pos_per_dispatch);
+            let mut sub = *push;
+            sub.pos_start = push.pos_start + done;
+            sub.pos_count = chunk;
+            let total_words = (chunk as u64) * (q8_wpr as u64);
+            let gx = total_words.div_ceil(64) as u32;
             self.dispatch_ranges(
                 pipe,
                 &[
@@ -6855,6 +7001,24 @@ impl VkContext {
                 &[(inp.buffer, inp.size as u64, io, eff_len(inp, io, ir), None)],
                 &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
             );
+        } else if self.p_kv_export_q8.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
+            let (kv, ko, kr) = bufs[0];
+            let (out, oo, or_) = bufs[1];
+            self.sync_tracker.lock().unwrap().record_op(
+                "kv_export_q8",
+                SyncStage::Compute,
+                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
+                &[(out.buffer, out.size as u64, oo, eff_len(out, oo, or_), None)],
+            );
+        } else if self.p_kv_import_q8.is_some_and(|p| p.pipeline == pipe.pipeline) && bufs.len() >= 2 {
+            let (inp, io, ir) = bufs[0];
+            let (kv, ko, kr) = bufs[1];
+            self.sync_tracker.lock().unwrap().record_op(
+                "kv_import_q8",
+                SyncStage::Compute,
+                &[(inp.buffer, inp.size as u64, io, eff_len(inp, io, ir), None)],
+                &[(kv.buffer, kv.size as u64, ko, eff_len(kv, ko, kr), None)],
+            );
         }
     }
 
@@ -7596,6 +7760,8 @@ impl Drop for VkContext {
                 &self.p_q2g64_gemm_dp4a_tiled,
                 &self.p_kv_export_vhf,
                 &self.p_kv_import_vhf,
+                &self.p_kv_export_q8,
+                &self.p_kv_import_q8,
             ] {
                 if let Some(p) = opt_p {
                     (self.destroy_pipeline)(self.device, p.pipeline, ptr::null());
@@ -10439,6 +10605,247 @@ mod tests {
         vk.free_host_buffer(kv_host);
         eprintln!(
             "Vulkan KV Vhf export/import bit-exact PASS (host_cached={cached}, host_coherent={coherent}, all edge groups + {} shape/wrap cases)",
+            cases.len()
+        );
+    }
+
+    #[test]
+    fn vk_kv_q8_export_import_bit_exact_random_and_edges() {
+        use aegon_core::handoff::{
+            kv_q8_scale_offset, kv_q8_tensor_bytes, q8g32_head_to_slot_major,
+            q8g32_slot_to_head_major,
+        };
+        let vk = match VkContext::new() {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[skip] vk_kv_q8_export_import_bit_exact_random_and_edges: {e}");
+                return;
+            }
+        };
+        assert!(vk.has_kv_q8_pipelines(), "vk_kv_export_q8 / vk_kv_import_q8 must compile on Vulkan 1.1");
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u32(&mut self) -> u32 {
+                self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (self.0 >> 32) as u32
+            }
+        }
+        let mut rng = Rng(0xA360_0832_C0DE_0001);
+
+        let cases: &[(usize, usize, usize, bool, usize, bool, usize)] = &[
+            // (n_kv, hd, src_cap, src_sliding, dst_cap, dst_sliding, pos)
+            (1, 64, 32, false, 32, false, 1),
+            (2, 64, 32, false, 32, false, 7),
+            (1, 128, 48, false, 64, false, 48),
+            (1, 192, 64, false, 64, false, 63),
+            (2, 256, 640, true, 544, true, 37),    // SWA before wrap
+            (2, 256, 640, true, 544, true, 544),   // SWA exact dst_cap
+            (2, 256, 640, true, 544, true, 545),   // SWA +1 wrap
+            (2, 256, 640, true, 544, true, 700),   // SWA wrapped beyond src_cap
+            (2, 256, 640, true, 544, true, 1283),  // SWA multi-wrap
+            (2, 256, 544, true, 640, true, 700),   // Hex -> Vk SWA wrap (src_cap < dst_cap)
+            (2, 512, 16, true, 16, true, 37),      // small cap multi-wrap, hd=512
+            (4, 256, 130, false, 130, false, 129), // Qwen3.5-4B n_kv=4 partial block
+        ];
+
+        let align = (vk.min_storage_buffer_offset_alignment as usize).max(128);
+        for &(cn_kv, chd, src_cap, src_sl, dst_cap, dst_sl, cpos) in cases {
+            let ckv_dim = cn_kv * chd;
+            let cq8_w = src_cap * (ckv_dim / 4);
+            let csc_w = src_cap * (ckv_dim / 64);
+            let mut src_q8: Vec<u32> = (0..cq8_w).map(|_| rng.next_u32()).collect();
+            let mut src_sc: Vec<u32> = (0..csc_w).map(|_| rng.next_u32()).collect();
+            // Inject edge byte patterns (-128, -127, 127, 0) and edge scale bit patterns
+            src_q8[0] = 0x80_81_7F_00;
+            src_sc[0] = 0x7FFF_0000;
+
+            let src_start = if src_sl { cpos.saturating_sub(src_cap) } else { 0 };
+            let dst_start = if dst_sl { cpos.saturating_sub(dst_cap) } else { 0 };
+            let live_start = src_start.max(dst_start);
+            let live_range = live_start..cpos;
+            let dst_stride = if dst_sl { cpos.min(dst_cap) } else { cpos };
+
+            // CPU reference Export: slot-major -> head-major (with stride = dst_stride)
+            let mut ref_q = vec![0u8; cn_kv * dst_stride * chd];
+            let mut ref_sc = vec![0u16; cn_kv * dst_stride * (chd / 32)];
+            // Note: q8g32_slot_to_head_major uses dst_cap as head stride; verify per-live-slot match!
+            let mut ref_q_full = vec![0u8; cn_kv * dst_cap * chd];
+            let mut ref_sc_full = vec![0u16; cn_kv * dst_cap * (chd / 32)];
+            q8g32_slot_to_head_major(
+                &src_q8,
+                &src_sc,
+                cn_kv,
+                chd,
+                src_cap,
+                src_sl,
+                dst_cap,
+                dst_sl,
+                live_range.clone(),
+                &mut ref_q_full,
+                &mut ref_sc_full,
+            );
+            for h in 0..cn_kv {
+                for p in live_range.clone() {
+                    let ds = if dst_sl { p % dst_cap } else { p };
+                    let s_q = (h * dst_cap + ds) * chd;
+                    let d_q = (h * dst_stride + ds) * chd;
+                    ref_q[d_q..d_q + chd].copy_from_slice(&ref_q_full[s_q..s_q + chd]);
+                    let s_s = (h * dst_cap + ds) * (chd / 32);
+                    let d_s = (h * dst_stride + ds) * (chd / 32);
+                    ref_sc[d_s..d_s + chd / 32].copy_from_slice(&ref_sc_full[s_s..s_s + chd / 32]);
+                }
+            }
+
+            let out_sc_off = kv_q8_scale_offset(cn_kv, dst_stride, chd);
+            let out_bytes = kv_q8_tensor_bytes(cn_kv, dst_stride, chd);
+            let kv_b = vk.alloc_host_cached_buffer(align + (cq8_w + csc_w) * 4).unwrap();
+            let out_b = vk.alloc_host_cached_buffer(align + out_bytes).unwrap();
+            unsafe {
+                ptr::copy_nonoverlapping(src_q8.as_ptr() as *const u8, kv_b.buf.mapped.add(align), cq8_w * 4);
+                ptr::copy_nonoverlapping(src_sc.as_ptr() as *const u8, kv_b.buf.mapped.add(align + cq8_w * 4), csc_w * 4);
+                ptr::write_bytes(out_b.buf.mapped, 0xA5, align + out_bytes);
+            }
+            vk.flush_host_buf(&kv_b, align, (cq8_w + csc_w) * 4).unwrap();
+
+            vk.begin_batch().unwrap();
+            vk.cmd_kv_export_q8(
+                &kv_b.buf,
+                align as u64,
+                ((cq8_w + csc_w) * 4) as u64,
+                &out_b.buf,
+                align as u64,
+                out_bytes as u64,
+                &KvExportQ8Push {
+                    q8_off: 0,
+                    sc_off: cq8_w as u32,
+                    out_q8_off: 0,
+                    out_sc_off: (out_sc_off / 4) as u32,
+                    n_kv: cn_kv as u32,
+                    hd: chd as u32,
+                    src_cap: src_cap as u32,
+                    src_sliding: u32::from(src_sl),
+                    dst_cap: dst_cap as u32,
+                    dst_sliding: u32::from(dst_sl),
+                    dst_head_stride: dst_stride as u32,
+                    pos_start: live_start as u32,
+                    pos_count: live_range.len() as u32,
+                },
+            )
+            .unwrap();
+            vk.submit_and_wait().unwrap();
+            vk.invalidate_host_buf(&out_b, align, out_bytes).unwrap();
+
+            let gpu_out = unsafe { std::slice::from_raw_parts(out_b.buf.mapped.add(align), out_bytes) };
+            let gpu_q = &gpu_out[..cn_kv * dst_stride * chd];
+            let gpu_sc_bytes = &gpu_out[out_sc_off..out_sc_off + cn_kv * dst_stride * (chd / 16)];
+            let ref_sc_bytes = unsafe {
+                std::slice::from_raw_parts(ref_sc.as_ptr() as *const u8, ref_sc.len() * 2)
+            };
+            for h in 0..cn_kv {
+                for p in live_range.clone() {
+                    let ds = if dst_sl { p % dst_cap } else { p };
+                    let qo = (h * dst_stride + ds) * chd;
+                    let so = (h * dst_stride + ds) * (chd / 16);
+                    assert_eq!(
+                        &gpu_q[qo..qo + chd],
+                        &ref_q[qo..qo + chd],
+                        "GPU Q8 export q mismatch: n_kv={cn_kv} hd={chd} ({src_cap},{src_sl})->({dst_cap},{dst_sl}) pos={cpos} h={h} p={p}"
+                    );
+                    assert_eq!(
+                        &gpu_sc_bytes[so..so + chd / 16],
+                        &ref_sc_bytes[so..so + chd / 16],
+                        "GPU Q8 export sc mismatch: n_kv={cn_kv} hd={chd} ({src_cap},{src_sl})->({dst_cap},{dst_sl}) pos={cpos} h={h} p={p}"
+                    );
+                }
+            }
+
+            // Roundtrip through GPU Import into a fresh slot-major Q8_G32 buffer and verify
+            // bit-for-bit equality against BOTH the original live rows AND CPU q8g32_head_to_slot_major!
+            let dq8_w = src_cap * (ckv_dim / 4);
+            let dsc_w = src_cap * (ckv_dim / 64);
+            let mut ref_imp_q8 = vec![0u32; dq8_w];
+            let mut ref_imp_sc = vec![0u32; dsc_w];
+            q8g32_head_to_slot_major(
+                &ref_q_full,
+                &ref_sc_full,
+                cn_kv,
+                chd,
+                dst_cap,
+                dst_sl,
+                src_cap,
+                src_sl,
+                live_range.clone(),
+                &mut ref_imp_q8,
+                &mut ref_imp_sc,
+            );
+
+            let imp_kv_b = vk.alloc_host_cached_buffer(align + (dq8_w + dsc_w) * 4).unwrap();
+            unsafe { ptr::write_bytes(imp_kv_b.buf.mapped, 0x55, align + (dq8_w + dsc_w) * 4); }
+            vk.flush_host_buf(&out_b, align, out_bytes).unwrap();
+            vk.begin_batch().unwrap();
+            vk.cmd_kv_import_q8(
+                &out_b.buf,
+                align as u64,
+                out_bytes as u64,
+                &imp_kv_b.buf,
+                align as u64,
+                ((dq8_w + dsc_w) * 4) as u64,
+                &KvImportQ8Push {
+                    in_q8_off: 0,
+                    in_sc_off: (out_sc_off / 4) as u32,
+                    q8_off: 0,
+                    sc_off: dq8_w as u32,
+                    n_kv: cn_kv as u32,
+                    hd: chd as u32,
+                    src_cap: dst_cap as u32,
+                    src_sliding: u32::from(dst_sl),
+                    src_head_stride: dst_stride as u32,
+                    dst_cap: src_cap as u32,
+                    dst_sliding: u32::from(src_sl),
+                    pos_start: live_start as u32,
+                    pos_count: live_range.len() as u32,
+                },
+            )
+            .unwrap();
+            vk.submit_and_wait().unwrap();
+            vk.invalidate_host_buf(&imp_kv_b, align, (dq8_w + dsc_w) * 4).unwrap();
+
+            let got_imp = unsafe {
+                std::slice::from_raw_parts(imp_kv_b.buf.mapped.add(align) as *const u32, dq8_w + dsc_w)
+            };
+            let q8_row_w = ckv_dim / 4;
+            let sc_row_w = ckv_dim / 64;
+            for p in live_range.clone() {
+                let ss = if src_sl { p % src_cap } else { p };
+                assert_eq!(
+                    &got_imp[ss * q8_row_w..(ss + 1) * q8_row_w],
+                    &src_q8[ss * q8_row_w..(ss + 1) * q8_row_w],
+                    "GPU Q8 roundtrip vs original q8 mismatch: n_kv={cn_kv} hd={chd} pos={cpos} p={p}"
+                );
+                assert_eq!(
+                    &got_imp[dq8_w + ss * sc_row_w..dq8_w + (ss + 1) * sc_row_w],
+                    &src_sc[ss * sc_row_w..(ss + 1) * sc_row_w],
+                    "GPU Q8 roundtrip vs original sc mismatch: n_kv={cn_kv} hd={chd} pos={cpos} p={p}"
+                );
+                assert_eq!(
+                    &got_imp[ss * q8_row_w..(ss + 1) * q8_row_w],
+                    &ref_imp_q8[ss * q8_row_w..(ss + 1) * q8_row_w],
+                    "GPU Q8 roundtrip vs CPU ref q8 mismatch: n_kv={cn_kv} hd={chd} pos={cpos} p={p}"
+                );
+                assert_eq!(
+                    &got_imp[dq8_w + ss * sc_row_w..dq8_w + (ss + 1) * sc_row_w],
+                    &ref_imp_sc[ss * sc_row_w..(ss + 1) * sc_row_w],
+                    "GPU Q8 roundtrip vs CPU ref sc mismatch: n_kv={cn_kv} hd={chd} pos={cpos} p={p}"
+                );
+            }
+
+            vk.free_host_buffer(kv_b);
+            vk.free_host_buffer(out_b);
+            vk.free_host_buffer(imp_kv_b);
+        }
+        eprintln!(
+            "Vulkan KV Q8 export/import bit-exact PASS ({} shape/wrap cases)",
             cases.len()
         );
     }

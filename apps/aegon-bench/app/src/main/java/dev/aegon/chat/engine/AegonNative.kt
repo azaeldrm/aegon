@@ -141,6 +141,12 @@ object AegonNative {
     external fun nativeModelHasVision(modelPtr: Long): Boolean
 
     @JvmStatic
+    external fun nativeModelMaxContext(
+        enginePtr: Long,
+        modelPath: String,
+    ): Int
+
+    @JvmStatic
     external fun nativeCreateSession(
         modelPtr: Long,
         maxContextLen: Int,
@@ -156,6 +162,9 @@ object AegonNative {
 
     @JvmStatic
     external fun nativeDestroySession(sessionPtr: Long)
+
+    @JvmStatic
+    external fun nativeSessionMaxContext(sessionPtr: Long): Int
 
     /**
      * Attaches a draft model directory to [sessionPtr] via `aegon_session_set_draft_model`.

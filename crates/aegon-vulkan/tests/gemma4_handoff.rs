@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use aegon_core::config::LayerType;
 use aegon_core::handoff::{
-    HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, VhfLayerRef,
-    VhfLayerSpec, VhfTransferView, copy_kv_remap, pack_f16_to_vhf_bytes,
+    HandoffPhaseTimings, HandoffState, KvFormat, KvLayerF16, KvStateHandoff, LayerState,
+    VhfLayerRef, VhfLayerSpec, VhfTransferView, copy_kv_remap, pack_f16_to_vhf_bytes,
 };
 use aegon_core::weights::WeightSource;
 use aegon_cpu::gemma4::{Gemma4CpuModel, Gemma4CpuSession};
@@ -208,6 +208,7 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
                 head_dim: model.cfg.layer_head_dim(l),
                 cap,
                 sliding: is_sliding,
+                format: aegon_core::handoff::KvFormat::F16,
             })
         })
         .collect();
@@ -274,6 +275,153 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     assert_eq!(gpu_step1_diff, 0.0, "[{label}] GPU Vhf import step1 logit diff != 0: {gpu_step1_diff}");
     assert_eq!(tokens_gpu, tokens_a, "[{label}] GPU Vhf imported tokens diverged");
     drop(sess_gpu);
+
+    // Verify Q8_G32 CPU export_state_q8 / import_state AND GPU Q8 view (different caps + wrapped SWA ring)
+    // produce BIT-IDENTICAL live rows and 0.0 next-token logit diff!
+    assert!(sess_b.accepts_q8_state());
+    let mut state_q8 = HandoffState::default();
+    assert!(sess_b.export_state_q8(&mut state_q8).expect("sess_b export_state_q8"));
+    assert_eq!(state_q8.pos, prompt.len());
+    assert_eq!(state_q8.layers.len(), model.cfg.first_kv_shared_layer());
+
+    // 1) CPU export_state_q8 -> import_state roundtrip
+    let mut sess_q8_cpu = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_q8_cpu");
+    sess_q8_cpu.import_state(&state_q8).expect("sess_q8_cpu import KvQ8");
+    let mut state_q8_re = HandoffState::default();
+    assert!(sess_q8_cpu.export_state_q8(&mut state_q8_re).expect("sess_q8_cpu re-export"));
+    for (l, (la, lb)) in state_q8.layers.iter().zip(state_q8_re.layers.iter()).enumerate() {
+        let (LayerState::KvQ8(ka), LayerState::KvQ8(kb)) = (la, lb) else {
+            panic!("layer {l} expected KvQ8");
+        };
+        let live_start = if ka.sliding { prompt.len().saturating_sub(ka.cap) } else { 0 };
+        for h in 0..ka.n_kv {
+            for p in live_start..prompt.len() {
+                let s = if ka.sliding { p % ka.cap } else { p };
+                let qo = (h * ka.cap + s) * ka.head_dim;
+                let so = (h * ka.cap + s) * (ka.head_dim / 32);
+                assert_eq!(&ka.k[qo..qo + ka.head_dim], &kb.k[qo..qo + ka.head_dim], "[{label}] cpu q8 K l={l} h={h} p={p}");
+                assert_eq!(&ka.v[qo..qo + ka.head_dim], &kb.v[qo..qo + ka.head_dim], "[{label}] cpu q8 V l={l} h={h} p={p}");
+                assert_eq!(&ka.k_sc[so..so + ka.head_dim / 32], &kb.k_sc[so..so + ka.head_dim / 32], "[{label}] cpu q8 K_sc l={l} h={h} p={p}");
+                assert_eq!(&ka.v_sc[so..so + ka.head_dim / 32], &kb.v_sc[so..so + ka.head_dim / 32], "[{label}] cpu q8 V_sc l={l} h={h} p={p}");
+            }
+        }
+    }
+    assert_eq!(max_abs_diff(&sess_q8_cpu.logits, &a_step0_logits), 0.0);
+    let mut tokens_q8_cpu = vec![argmax(&sess_q8_cpu.logits)];
+    let mut tok_q = tokens_q8_cpu[0];
+    let mut q8_cpu_step1_diff = 0.0f32;
+    for step in 1..16 {
+        sess_q8_cpu.forward_token(tok_q, true).expect("sess_q8_cpu decode");
+        if step == 1 {
+            q8_cpu_step1_diff = max_abs_diff(&sess_q8_cpu.logits, &a_step1_logits);
+        }
+        tok_q = argmax(&sess_q8_cpu.logits);
+        tokens_q8_cpu.push(tok_q);
+    }
+    assert_eq!(q8_cpu_step1_diff, 0.0, "[{label}] CPU Q8 import step1 logit diff != 0: {q8_cpu_step1_diff}");
+    assert_eq!(tokens_q8_cpu, tokens_a, "[{label}] CPU Q8 imported tokens diverged");
+    drop(sess_q8_cpu);
+
+    // 2) GPU Q8 view roundtrip with Hexagon SWA cap=544 != Vulkan cap=640 (wrapped ring!)
+    let hex_specs_q8: Vec<Option<VhfLayerSpec>> = hex_specs
+        .iter()
+        .map(|s| s.map(|mut sp| { sp.format = KvFormat::Q8G32; sp }))
+        .collect();
+    let mut sess_gpu_q8 = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_gpu_q8");
+    sess_b
+        .export_vhf_with(Some(&hex_specs_q8), &mut |view| {
+            assert_eq!(view.arch, "gemma4");
+            assert_eq!(view.pos, prompt.len());
+            for (l, (v_ls, c_ls)) in view.layers.iter().zip(state_q8.layers.iter()).enumerate() {
+                let VhfLayerRef::KvQ8 {
+                    n_kv,
+                    head_dim,
+                    cap,
+                    head_stride_slots,
+                    live_slots: _,
+                    sliding,
+                    k,
+                    v,
+                    k_sc,
+                    v_sc,
+                } = *v_ls
+                else {
+                    panic!("layer {l} not VhfLayerRef::KvQ8");
+                };
+                let LayerState::KvQ8(cpu_kv) = c_ls else { unreachable!() };
+                let live_start = if sliding { view.pos.saturating_sub(cap) } else { 0 };
+                let k_sc_ref_bytes = unsafe {
+                    std::slice::from_raw_parts(cpu_kv.k_sc.as_ptr() as *const u8, cpu_kv.k_sc.len() * 2)
+                };
+                let v_sc_ref_bytes = unsafe {
+                    std::slice::from_raw_parts(cpu_kv.v_sc.as_ptr() as *const u8, cpu_kv.v_sc.len() * 2)
+                };
+                for h in 0..n_kv {
+                    for p in live_start..view.pos {
+                        let cs = if cpu_kv.sliding { p % cpu_kv.cap } else { p };
+                        let vs = if sliding { p % cap } else { p };
+                        let cqo = (h * cpu_kv.cap + cs) * head_dim;
+                        let vqo = (h * head_stride_slots + vs) * head_dim;
+                        let cso = (h * cpu_kv.cap + cs) * (head_dim / 16);
+                        let vso = (h * head_stride_slots + vs) * (head_dim / 16);
+                        assert_eq!(&k[vqo..vqo + head_dim], &cpu_kv.k[cqo..cqo + head_dim], "[{label}] GPU Q8 K bit mismatch l={l} h={h} p={p}");
+                        assert_eq!(&v[vqo..vqo + head_dim], &cpu_kv.v[cqo..cqo + head_dim], "[{label}] GPU Q8 V bit mismatch l={l} h={h} p={p}");
+                        assert_eq!(&k_sc[vso..vso + head_dim / 16], &k_sc_ref_bytes[cso..cso + head_dim / 16], "[{label}] GPU Q8 K_sc bit mismatch l={l} h={h} p={p}");
+                        assert_eq!(&v_sc[vso..vso + head_dim / 16], &v_sc_ref_bytes[cso..cso + head_dim / 16], "[{label}] GPU Q8 V_sc bit mismatch l={l} h={h} p={p}");
+                    }
+                }
+            }
+            sess_gpu_q8.import_vhf(view)
+        })
+        .expect("gpu q8 export+import")
+        .expect("gpu q8 path active");
+    assert_eq!(sess_gpu_q8.pos, prompt.len());
+    // Re-export and check live rows within Hexagon's cap are byte-identical!
+    let mut state_gpu_q8_re = HandoffState::default();
+    assert!(sess_gpu_q8.export_state_q8(&mut state_gpu_q8_re).expect("sess_gpu_q8 re-export"));
+    for (l, ((la, lb), sp)) in state_q8.layers.iter().zip(state_gpu_q8_re.layers.iter()).zip(hex_specs_q8.iter()).enumerate() {
+        let (LayerState::KvQ8(ka), LayerState::KvQ8(kb)) = (la, lb) else { unreachable!() };
+        let spec = sp.unwrap();
+        let live_start = if spec.sliding { prompt.len().saturating_sub(spec.cap) } else { 0 };
+        for h in 0..ka.n_kv {
+            for p in live_start..prompt.len() {
+                let s = if ka.sliding { p % ka.cap } else { p };
+                let qo = (h * ka.cap + s) * ka.head_dim;
+                let so = (h * ka.cap + s) * (ka.head_dim / 32);
+                assert_eq!(&ka.k[qo..qo + ka.head_dim], &kb.k[qo..qo + ka.head_dim], "[{label}] GPU Q8 roundtrip K l={l} h={h} p={p}");
+                assert_eq!(&ka.v[qo..qo + ka.head_dim], &kb.v[qo..qo + ka.head_dim], "[{label}] GPU Q8 roundtrip V l={l} h={h} p={p}");
+                assert_eq!(&ka.k_sc[so..so + ka.head_dim / 32], &kb.k_sc[so..so + ka.head_dim / 32], "[{label}] GPU Q8 roundtrip K_sc l={l} h={h} p={p}");
+                assert_eq!(&ka.v_sc[so..so + ka.head_dim / 32], &kb.v_sc[so..so + ka.head_dim / 32], "[{label}] GPU Q8 roundtrip V_sc l={l} h={h} p={p}");
+            }
+        }
+    }
+    assert_eq!(max_abs_diff(&sess_gpu_q8.logits, &a_step0_logits), 0.0);
+    let mut tokens_gpu_q8 = vec![argmax(&sess_gpu_q8.logits)];
+    let mut tok_gq = tokens_gpu_q8[0];
+    let mut gpu_q8_step1_diff = 0.0f32;
+    for step in 1..16 {
+        sess_gpu_q8.forward_token(tok_gq, true).expect("sess_gpu_q8 decode");
+        if step == 1 {
+            gpu_q8_step1_diff = max_abs_diff(&sess_gpu_q8.logits, &a_step1_logits);
+        }
+        tok_gq = argmax(&sess_gpu_q8.logits);
+        tokens_gpu_q8.push(tok_gq);
+    }
+    assert_eq!(gpu_q8_step1_diff, 0.0, "[{label}] GPU Q8 import step1 logit diff != 0: {gpu_q8_step1_diff}");
+    assert_eq!(tokens_gpu_q8, tokens_a, "[{label}] GPU Q8 imported tokens diverged");
+    drop(sess_gpu_q8);
+
+    // 3) GPU Q8 view roundtrip with EQUAL caps (Vulkan's own vhf_layer_specs() == KvFormat::Q8G32)
+    let mut sess_gpu_eq = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_gpu_eq");
+    let eq_specs = sess_gpu_eq.vhf_layer_specs().expect("vk vhf_layer_specs");
+    assert!(eq_specs.iter().all(|s| s.unwrap().format == KvFormat::Q8G32));
+    sess_b
+        .export_vhf_with(Some(&eq_specs), &mut |view| sess_gpu_eq.import_vhf(view))
+        .expect("gpu q8 eq cap")
+        .expect("gpu q8 eq cap active");
+    sess_gpu_eq.forward_token(tokens_a[0], true).expect("sess_gpu_eq step1");
+    assert_eq!(max_abs_diff(&sess_gpu_eq.logits, &a_step1_logits), 0.0);
+    drop(sess_gpu_eq);
 
     // Fresh Session C: import state, greedy-decode 16 tokens.
     let mut sess_c = Gemma4VulkanSession::new(Arc::clone(&model), max_ctx, 0).expect("sess_c");
@@ -412,7 +560,63 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
     gpu_exp_runs.sort_by(|a, b| a.total_cmp(b));
     gpu_imp_runs.sort_by(|a, b| a.total_cmp(b));
 
+    // Warm GPU Q8 direct path (Vulkan -> Hexagon-shaped Q8 staging -> Vulkan, median of 3)
+    let mut gpu_q8_exp_runs = [0.0f64; 3];
+    let mut gpu_q8_imp_runs = [0.0f64; 3];
+    let mut gpu_q8_exp_ph = HandoffPhaseTimings::default();
+    let mut gpu_q8_imp_ph = HandoffPhaseTimings::default();
+    let (_, gpu_q8_live_bytes) = sess_b
+        .export_vhf_with(Some(&hex_specs_q8), &mut |view| sess_d.import_vhf(view))
+        .expect("warmup gpu q8 2k")
+        .expect("gpu q8 active");
+    for i in 0..3 {
+        let mut exp_only = 0.0f64;
+        let mut imp_only = 0.0f64;
+        let t0 = Instant::now();
+        let (comb, _) = sess_b
+            .export_vhf_with(Some(&hex_specs_q8), &mut |view| {
+                exp_only = t0.elapsed().as_secs_f64() * 1e3;
+                let t_i = Instant::now();
+                let ph = sess_d.import_vhf(view)?;
+                imp_only = t_i.elapsed().as_secs_f64() * 1e3;
+                Ok(ph)
+            })
+            .expect("timed gpu q8 2k")
+            .expect("gpu q8 active");
+        gpu_q8_exp_runs[i] = exp_only;
+        gpu_q8_imp_runs[i] = imp_only;
+        if i == 1 {
+            gpu_q8_imp_ph = sess_d.last_handoff_phases();
+            gpu_q8_exp_ph = HandoffPhaseTimings {
+                gpu_ms: (comb.gpu_ms - gpu_q8_imp_ph.gpu_ms).max(0.0),
+                memcpy_ms: (comb.memcpy_ms - gpu_q8_imp_ph.memcpy_ms).max(0.0),
+                sync_ms: (comb.sync_ms - gpu_q8_imp_ph.sync_ms).max(0.0),
+                used_gpu: true,
+            };
+        }
+    }
+    gpu_q8_exp_runs.sort_by(|a, b| a.total_cmp(b));
+    gpu_q8_imp_runs.sort_by(|a, b| a.total_cmp(b));
+
+    // Warm CPU Q8 path (export_state_q8 + import_state, median of 3)
+    let mut st_2k_q8 = HandoffState::default();
+    sess_b.export_state_q8(&mut st_2k_q8).expect("warmup 2k q8 export");
+    sess_d.import_state(&st_2k_q8).expect("warmup 2k q8 import");
+    let mut cpu_q8_exp_runs = [0.0f64; 3];
+    let mut cpu_q8_imp_runs = [0.0f64; 3];
+    for i in 0..3 {
+        let t0 = Instant::now();
+        sess_b.export_state_q8(&mut st_2k_q8).expect("timed 2k q8 export");
+        cpu_q8_exp_runs[i] = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        sess_d.import_state(&st_2k_q8).expect("timed 2k q8 import");
+        cpu_q8_imp_runs[i] = t1.elapsed().as_secs_f64() * 1e3;
+    }
+    cpu_q8_exp_runs.sort_by(|a, b| a.total_cmp(b));
+    cpu_q8_imp_runs.sort_by(|a, b| a.total_cmp(b));
+
     let payload_bytes = st_2k.payload_bytes();
+    let payload_q8_bytes = st_2k_q8.payload_bytes();
     let live_f16_bytes: usize = st_2k
         .layers
         .iter()
@@ -438,7 +642,7 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
         .sum();
 
     eprintln!(
-        "[{label} 2K timing @ pos={max_ctx}] CPU export={exp_ms:.2}ms (gpu={:.2}, conv={:.2}, sync={:.2}) import={imp_ms:.2}ms (gpu={:.2}, conv={:.2}, sync={:.2}) | GPU-Vhf export={:.2}ms (gpu={:.2}, sync={:.2}) import={:.2}ms (gpu={:.2}, memcpy={:.2}, sync={:.2}) | q8={:.2}MiB live_f16={:.2}MiB payload={:.2}MiB",
+        "[{label} 2K timing @ pos={max_ctx}] FP16: CPU export={exp_ms:.2}ms (gpu={:.2}, conv={:.2}, sync={:.2}) import={imp_ms:.2}ms (gpu={:.2}, conv={:.2}, sync={:.2}) | GPU-Vhf export={:.2}ms (gpu={:.2}, sync={:.2}) import={:.2}ms (gpu={:.2}, memcpy={:.2}, sync={:.2}) | payload={:.2}MiB (live_f16={:.2}MiB)\n[{label} 2K timing @ pos={max_ctx}] Q8  : CPU export={:.2}ms import={:.2}ms | GPU-Q8 export={:.2}ms (gpu={:.2}, sync={:.2}) import={:.2}ms (gpu={:.2}, memcpy={:.2}, sync={:.2}) | payload_q8={:.2}MiB (gpu_q8_view={:.2}MiB, raw_q8={:.2}MiB)",
         cpu_exp_ph.gpu_ms,
         cpu_exp_ph.memcpy_ms,
         cpu_exp_ph.sync_ms,
@@ -452,9 +656,20 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
         gpu_imp_ph.gpu_ms,
         gpu_imp_ph.memcpy_ms,
         gpu_imp_ph.sync_ms,
-        q8_bytes as f64 / (1024.0 * 1024.0),
-        live_f16_bytes as f64 / (1024.0 * 1024.0),
         payload_bytes as f64 / (1024.0 * 1024.0),
+        live_f16_bytes as f64 / (1024.0 * 1024.0),
+        cpu_q8_exp_runs[1],
+        cpu_q8_imp_runs[1],
+        gpu_q8_exp_runs[1],
+        gpu_q8_exp_ph.gpu_ms,
+        gpu_q8_exp_ph.sync_ms,
+        gpu_q8_imp_runs[1],
+        gpu_q8_imp_ph.gpu_ms,
+        gpu_q8_imp_ph.memcpy_ms,
+        gpu_q8_imp_ph.sync_ms,
+        payload_q8_bytes as f64 / (1024.0 * 1024.0),
+        gpu_q8_live_bytes as f64 / (1024.0 * 1024.0),
+        q8_bytes as f64 / (1024.0 * 1024.0),
     );
 }
 
@@ -537,4 +752,27 @@ fn gemma4_vulkan_import_validation() {
     assert!(sess.import_vhf(&bad_pos_view).is_err());
     assert_eq!(sess.pos, orig_pos);
     assert_eq!(sess.logits, orig_logits);
+
+    // Mixed KV formats in dst_specs (export_vhf_with) must error!
+    let mut mixed_specs = sess.vhf_layer_specs().expect("vk specs");
+    if mixed_specs.len() >= 2 {
+        mixed_specs[0].as_mut().unwrap().format = KvFormat::F16;
+        mixed_specs[1].as_mut().unwrap().format = KvFormat::Q8G32;
+        assert!(
+            sess.export_vhf_with(Some(&mixed_specs), &mut |_| Ok(Some(HandoffPhaseTimings::default())))
+                .is_err(),
+            "mixed dst_specs formats must error"
+        );
+    }
+
+    // Mixed Kv + KvQ8 in HandoffState (import_state) must error and leave session unchanged!
+    let mut valid_q8 = HandoffState::default();
+    assert!(sess.export_state_q8(&mut valid_q8).expect("export_state_q8"));
+    if valid.layers.len() >= 2 {
+        let mut mixed_st = valid.clone();
+        mixed_st.layers[1] = valid_q8.layers[1].clone();
+        assert!(sess.import_state(&mixed_st).is_err(), "mixed Kv/KvQ8 import_state must error");
+        assert_eq!(sess.pos, orig_pos);
+        assert_eq!(sess.logits, orig_logits);
+    }
 }

@@ -17,15 +17,631 @@ pub use gemma4_dsp::MtpKvSlots;
 pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession, planned_gemma4_hexagon_bytes};
 pub use mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
-pub use qwen35_dsp::planned_qwen35_hexagon_bytes;
+pub use qwen35_dsp::{HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, planned_qwen35_hexagon_bytes};
 pub use qwen4_moe_dsp::planned_qwen4_moe_hexagon_bytes;
 
 use aegon_core::format::{DATA_ALIGN, align_up};
+use aegon_core::handoff::{
+    KvFormat, f32_to_f16_fast, kv_q8_scale_offset, kv_q8_tensor_bytes,
+};
 use aegon_core::quant::{
-    q2_g32_scales_offset, q2_g64_scales_offset, q3_g32_hi1_offset, q3_g32_scales_offset,
-    q4_g32_scales_offset,
+    f16_to_f32, q2_g32_scales_offset, q2_g64_scales_offset, q3_g32_hi1_offset,
+    q3_g32_scales_offset, q4_g32_scales_offset,
 };
 use aegon_core::weights::WeightSource;
+
+/// DSP KV format discriminants shared with `dsp/aegon_dsp/`.
+pub const KV_FMT_F32: u32 = 0;
+pub const KV_FMT_F16: u32 = 1;
+pub const KV_FMT_Q8: u32 = 2;
+
+/// Hard maximum context length in legacy `fp` (`F16` / `F32`) mode: per-thread DSP score scratch
+/// holds 16,384 floats.
+pub const HEXAGON_MAX_CTX_FP: usize = 16_384;
+/// Hard maximum context length in `q8` (`Q8_G32`) mode.
+pub const HEXAGON_MAX_CTX_Q8: usize = 65_536;
+/// Context sizing granularity returned by `max_hexagon_ctx`.
+pub const HEXAGON_CTX_GRANULARITY: usize = 256;
+
+/// Minimum MoE expert cache VA reservation (256 MiB = one `EXPERT_CACHE_SLAB_BYTES` slab, floored
+/// at per-model `floor_slots * slot_stride` and capped at total model experts) so long contexts
+/// cannot starve the routed-expert cache into per-token flash thrashing.
+pub const MOE_MIN_EXPERT_CACHE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Parse `AEGON_HEX_KV`: `"q8"` (default when unset/empty) or `"fp"` (legacy F16 / Qwen4 F32).
+/// Any other value is an error.
+pub fn parse_hex_kv_format_str(val: Option<&str>) -> Result<KvFormat, String> {
+    match val.map(str::trim) {
+        None | Some("") => Ok(KvFormat::Q8G32),
+        Some(s) if s.eq_ignore_ascii_case("q8") => Ok(KvFormat::Q8G32),
+        Some(s) if s.eq_ignore_ascii_case("fp") => Ok(KvFormat::F16),
+        Some(other) => Err(format!(
+            "invalid AEGON_HEX_KV={other:?} (expected \"q8\" or \"fp\")"
+        )),
+    }
+}
+
+/// Read `AEGON_HEX_KV` once per model load.
+pub fn hex_kv_format_from_env() -> Result<KvFormat, String> {
+    match std::env::var("AEGON_HEX_KV") {
+        Ok(v) => parse_hex_kv_format_str(Some(&v)),
+        Err(std::env::VarError::NotPresent) => Ok(KvFormat::Q8G32),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err("invalid AEGON_HEX_KV: non-UTF-8 value (expected \"q8\" or \"fp\")".into())
+        }
+    }
+}
+
+/// Map [`KvFormat`] to the DSP descriptor integer (`KV_FMT_F32` / `KV_FMT_F16` / `KV_FMT_Q8`).
+#[inline]
+pub const fn hex_kv_format_to_dsp_u32(fmt: KvFormat, legacy_f32: bool) -> u32 {
+    match fmt {
+        KvFormat::Q8G32 => KV_FMT_Q8,
+        KvFormat::F16 if legacy_f32 => KV_FMT_F32,
+        KvFormat::F16 => KV_FMT_F16,
+    }
+}
+
+/// Hard maximum context allowed by DSP kernels for `fmt`.
+#[inline]
+pub const fn hex_kv_max_ctx_cap(fmt: KvFormat) -> usize {
+    match fmt {
+        KvFormat::Q8G32 => HEXAGON_MAX_CTX_Q8,
+        KvFormat::F16 => HEXAGON_MAX_CTX_FP,
+    }
+}
+
+/// Byte size of one K or V tensor in Hexagon `rpcmem` for `(fmt, legacy_f32, n_kv, cap, head_dim)`.
+///
+/// Single source of truth for state layouts, `planned_*_hexagon_bytes`, snapshot sizes, and
+/// import/export buffer bounds.
+#[inline]
+pub fn hex_kv_tensor_bytes(
+    fmt: KvFormat,
+    legacy_f32: bool,
+    n_kv: usize,
+    cap: usize,
+    head_dim: usize,
+) -> usize {
+    match fmt {
+        KvFormat::Q8G32 => kv_q8_tensor_bytes(n_kv, cap, head_dim),
+        KvFormat::F16 if legacy_f32 => n_kv * cap * head_dim * 4,
+        KvFormat::F16 => n_kv * cap * head_dim * 2,
+    }
+}
+
+/// Byte size of one K or V sliding-window verify snapshot entry (single token across `n_kv` heads).
+///
+/// For `Q8G32`: `i8 [n_kv][head_dim]` at offset 0, followed at `align128(n_kv * head_dim)` by
+/// `u16 [n_kv][head_dim / 32]`. For `F16`: `n_kv * head_dim * 2` bytes (`Vhf`).
+#[inline]
+pub fn hex_kv_snapshot_slot_bytes(fmt: KvFormat, n_kv: usize, head_dim: usize) -> usize {
+    match fmt {
+        KvFormat::Q8G32 => kv_q8_tensor_bytes(n_kv, 1, head_dim),
+        KvFormat::F16 => n_kv * head_dim * 2,
+    }
+}
+
+/// Quantize one linear FP16 row (`src.len() == head_dim`, multiple of 32) into `Q8_G32`
+/// (`dst_q`: `head_dim` `i8` bytes, `dst_sc_le`: `(head_dim / 32) * 2` little-endian FP16 `amax`).
+#[inline]
+pub fn quantize_f16_row_to_q8g32(src: &[u16], dst_q: &mut [u8], dst_sc_le: &mut [u8]) {
+    let hd = src.len();
+    debug_assert_eq!(hd % 32, 0);
+    debug_assert_eq!(dst_q.len(), hd);
+    debug_assert_eq!(dst_sc_le.len(), (hd / 32) * 2);
+    let mut tmp = [0.0f32; 32];
+    for g in 0..hd / 32 {
+        let mut amax = 0.0f32;
+        for i in 0..32 {
+            let v = f16_to_f32(src[g * 32 + i]);
+            tmp[i] = v;
+            amax = amax.max(v.abs());
+        }
+        let sc = if amax > 0.0 { f32_to_f16_fast(amax) } else { 0u16 };
+        dst_sc_le[g * 2..g * 2 + 2].copy_from_slice(&sc.to_le_bytes());
+        let inv = if amax > 0.0 { 1.0 / amax } else { 0.0 };
+        let q_out = &mut dst_q[g * 32..(g + 1) * 32];
+        for i in 0..32 {
+            let q = ((tmp[i] * inv).clamp(-1.0, 1.0) * 127.0).round() as i8;
+            q_out[i] = q as u8;
+        }
+    }
+}
+
+/// Dequantize one `Q8_G32` row (`src_q`: `head_dim` bytes, `src_sc_le`: `(head_dim / 32) * 2`
+/// LE FP16 bytes) into linear `f32` (`dst.len() == head_dim`).
+#[inline]
+pub fn dequantize_q8g32_row_to_f32(src_q: &[u8], src_sc_le: &[u8], dst: &mut [f32]) {
+    let hd = dst.len();
+    debug_assert_eq!(hd % 32, 0);
+    debug_assert_eq!(src_q.len(), hd);
+    debug_assert_eq!(src_sc_le.len(), (hd / 32) * 2);
+    for g in 0..hd / 32 {
+        let sc_bits = u16::from_le_bytes([src_sc_le[g * 2], src_sc_le[g * 2 + 1]]);
+        let amax = f16_to_f32(sc_bits);
+        let s = amax * (1.0 / 127.0);
+        let q_in = &src_q[g * 32..(g + 1) * 32];
+        let out = &mut dst[g * 32..(g + 1) * 32];
+        for i in 0..32 {
+            let q = (q_in[i] as i8).max(-127) as f32;
+            out[i] = q * s;
+        }
+    }
+}
+
+/// Dequantize one `Q8_G32` row into linear FP16 `u16` (`dst.len() == head_dim`).
+#[inline]
+pub fn dequantize_q8g32_row_to_f16(src_q: &[u8], src_sc_le: &[u8], dst: &mut [u16]) {
+    let hd = dst.len();
+    debug_assert_eq!(hd % 32, 0);
+    debug_assert_eq!(src_q.len(), hd);
+    debug_assert_eq!(src_sc_le.len(), (hd / 32) * 2);
+    for g in 0..hd / 32 {
+        let sc_bits = u16::from_le_bytes([src_sc_le[g * 2], src_sc_le[g * 2 + 1]]);
+        let amax = f16_to_f32(sc_bits);
+        let s = amax * (1.0 / 127.0);
+        let q_in = &src_q[g * 32..(g + 1) * 32];
+        let out = &mut dst[g * 32..(g + 1) * 32];
+        for i in 0..32 {
+            let q = (q_in[i] as i8).max(-127) as f32;
+            out[i] = f32_to_f16_fast(q * s);
+        }
+    }
+}
+
+/// Copy `u16` scale slice into little-endian bytes (`dst.len() == src.len() * 2`).
+#[cfg(not(target_endian = "little"))]
+#[inline]
+pub(crate) fn copy_u16_to_le_bytes(src: &[u16], dst: &mut [u8]) {
+    debug_assert_eq!(dst.len(), src.len() * 2);
+    for (x, d2) in src.iter().zip(dst.chunks_exact_mut(2)) {
+        d2.copy_from_slice(&x.to_le_bytes());
+    }
+}
+
+/// Copy little-endian bytes into `u16` scale slice (`src.len() == dst.len() * 2`).
+#[inline]
+pub(crate) fn copy_le_bytes_to_u16(src: &[u8], dst: &mut [u16]) {
+    debug_assert_eq!(src.len(), dst.len() * 2);
+    #[cfg(target_endian = "little")]
+    {
+        let dst_bytes =
+            unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, src.len()) };
+        dst_bytes.copy_from_slice(src);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (s2, x) in src.chunks_exact(2).zip(dst.iter_mut()) {
+            *x = u16::from_le_bytes([s2[0], s2[1]]);
+        }
+    }
+}
+
+/// Copy one head-major `Q8_G32` K or V tensor (both `q` and little-endian `sc` planes) into a
+/// contiguous Hexagon `rpcmem` tensor region (`q` at offset 0, `sc` at [`kv_q8_scale_offset`]).
+///
+/// Uses one `copy_from_slice` per head per contiguous slot run (or one per tensor when contiguous),
+/// remapping ring/capacity differences cleanly without any dequant/re-quant conversion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_q8g32_planes_to_hex_buf(
+    src_q: &[u8],
+    src_sc_le: &[u8],
+    n_kv: usize,
+    hd: usize,
+    src_cap: usize,
+    src_stride: usize,
+    src_sliding: bool,
+    dst_cap: usize,
+    dst_sliding: bool,
+    pos: usize,
+    dst_tensor: &mut [u8],
+) {
+    if pos == 0 {
+        return;
+    }
+    let sc_off = kv_q8_scale_offset(n_kv, dst_cap, hd);
+    let sc_row_bytes = (hd / 32) * 2;
+    let (dst_q, dst_sc) = dst_tensor.split_at_mut(sc_off);
+
+    let same_slot_order =
+        (src_cap == dst_cap && src_sliding == dst_sliding) || (!dst_sliding && !src_sliding);
+    if same_slot_order {
+        let live_slots = if dst_sliding { pos.min(dst_cap) } else { pos };
+        if n_kv == 1 || (live_slots == dst_cap && src_stride == dst_cap) {
+            let qb = n_kv * live_slots * hd;
+            let sb = n_kv * live_slots * sc_row_bytes;
+            dst_q[..qb].copy_from_slice(&src_q[..qb]);
+            dst_sc[..sb].copy_from_slice(&src_sc_le[..sb]);
+        } else {
+            let qb = live_slots * hd;
+            let sb = live_slots * sc_row_bytes;
+            for h in 0..n_kv {
+                let sq = h * src_stride * hd;
+                let dq = h * dst_cap * hd;
+                dst_q[dq..dq + qb].copy_from_slice(&src_q[sq..sq + qb]);
+                let ss = h * src_stride * sc_row_bytes;
+                let ds = h * dst_cap * sc_row_bytes;
+                dst_sc[ds..ds + sb].copy_from_slice(&src_sc_le[ss..ss + sb]);
+            }
+        }
+        return;
+    }
+
+    let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
+    let start = if dst_sliding {
+        src_start.max(pos.saturating_sub(dst_cap))
+    } else {
+        src_start
+    };
+    let mut p = start;
+    while p < pos {
+        let ss = if src_sliding { p % src_cap } else { p };
+        let ds = if dst_sliding { p % dst_cap } else { p };
+        let max_s = if src_sliding { src_cap - ss } else { pos - p };
+        let max_d = if dst_sliding { dst_cap - ds } else { pos - p };
+        let run = (pos - p).min(max_s).min(max_d);
+        let qb = run * hd;
+        let sb = run * sc_row_bytes;
+        for h in 0..n_kv {
+            let sq = (h * src_stride + ss) * hd;
+            let dq = (h * dst_cap + ds) * hd;
+            dst_q[dq..dq + qb].copy_from_slice(&src_q[sq..sq + qb]);
+            let s_sc = (h * src_stride + ss) * sc_row_bytes;
+            let d_sc = (h * dst_cap + ds) * sc_row_bytes;
+            dst_sc[d_sc..d_sc + sb].copy_from_slice(&src_sc_le[s_sc..s_sc + sb]);
+        }
+        p += run;
+    }
+}
+
+/// Same as [`copy_q8g32_planes_to_hex_buf`] when `src_sc` is a `&[u16]` slice (e.g. `KvLayerQ8`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn copy_q8g32_u16sc_to_hex_buf(
+    src_q: &[u8],
+    src_sc: &[u16],
+    n_kv: usize,
+    hd: usize,
+    src_cap: usize,
+    src_sliding: bool,
+    dst_cap: usize,
+    dst_sliding: bool,
+    pos: usize,
+    dst_tensor: &mut [u8],
+) {
+    if pos == 0 {
+        return;
+    }
+    #[cfg(target_endian = "little")]
+    {
+        let sc_le = unsafe {
+            std::slice::from_raw_parts(src_sc.as_ptr() as *const u8, src_sc.len() * 2)
+        };
+        copy_q8g32_planes_to_hex_buf(
+            src_q,
+            sc_le,
+            n_kv,
+            hd,
+            src_cap,
+            src_cap,
+            src_sliding,
+            dst_cap,
+            dst_sliding,
+            pos,
+            dst_tensor,
+        );
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut sc_le = vec![0u8; src_sc.len() * 2];
+        copy_u16_to_le_bytes(src_sc, &mut sc_le);
+        copy_q8g32_planes_to_hex_buf(
+            src_q,
+            &sc_le,
+            n_kv,
+            hd,
+            src_cap,
+            src_cap,
+            src_sliding,
+            dst_cap,
+            dst_sliding,
+            pos,
+            dst_tensor,
+        );
+    }
+}
+
+/// Quantize a canonical head-major FP16 K or V tensor into a Hexagon `Q8_G32` `rpcmem` tensor
+/// region (`q` at offset 0, `sc` at [`kv_q8_scale_offset`]), remapping cap/ring when needed.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_f16_to_hex_q8_buf(
+    src_f16: &[u16],
+    n_kv: usize,
+    hd: usize,
+    src_cap: usize,
+    src_sliding: bool,
+    dst_cap: usize,
+    dst_sliding: bool,
+    pos: usize,
+    dst_tensor: &mut [u8],
+) {
+    if pos == 0 {
+        return;
+    }
+    let sc_off = kv_q8_scale_offset(n_kv, dst_cap, hd);
+    let sc_row_bytes = (hd / 32) * 2;
+    let (dst_q, dst_sc) = dst_tensor.split_at_mut(sc_off);
+
+    let same_slot_order =
+        (src_cap == dst_cap && src_sliding == dst_sliding) || (!dst_sliding && !src_sliding);
+    if same_slot_order {
+        let live_slots = if dst_sliding { pos.min(dst_cap) } else { pos };
+        for h in 0..n_kv {
+            for s in 0..live_slots {
+                let so = (h * src_cap + s) * hd;
+                let dq = (h * dst_cap + s) * hd;
+                let ds = (h * dst_cap + s) * sc_row_bytes;
+                quantize_f16_row_to_q8g32(
+                    &src_f16[so..so + hd],
+                    &mut dst_q[dq..dq + hd],
+                    &mut dst_sc[ds..ds + sc_row_bytes],
+                );
+            }
+        }
+        return;
+    }
+
+    let src_start = if src_sliding { pos.saturating_sub(src_cap) } else { 0 };
+    let start = if dst_sliding {
+        src_start.max(pos.saturating_sub(dst_cap))
+    } else {
+        src_start
+    };
+    for h in 0..n_kv {
+        for p in start..pos {
+            let ss = if src_sliding { p % src_cap } else { p };
+            let ds_slot = if dst_sliding { p % dst_cap } else { p };
+            let so = (h * src_cap + ss) * hd;
+            let dq = (h * dst_cap + ds_slot) * hd;
+            let ds = (h * dst_cap + ds_slot) * sc_row_bytes;
+            quantize_f16_row_to_q8g32(
+                &src_f16[so..so + hd],
+                &mut dst_q[dq..dq + hd],
+                &mut dst_sc[ds..ds + sc_row_bytes],
+            );
+        }
+    }
+}
+
+/// Dequantize a Hexagon `Q8_G32` `rpcmem` tensor region into canonical head-major FP16 `dst_f16`
+/// (same `cap` and `sliding` as the Hexagon tensor).
+pub(crate) fn dequantize_hex_q8_buf_to_f16(
+    src_tensor: &[u8],
+    n_kv: usize,
+    hd: usize,
+    cap: usize,
+    sliding: bool,
+    pos: usize,
+    dst_f16: &mut [u16],
+) {
+    let live_slots = if sliding { pos.min(cap) } else { pos };
+    if live_slots == 0 {
+        return;
+    }
+    let sc_off = kv_q8_scale_offset(n_kv, cap, hd);
+    let sc_row_bytes = (hd / 32) * 2;
+    let src_q = &src_tensor[..sc_off];
+    let src_sc = &src_tensor[sc_off..];
+    for h in 0..n_kv {
+        for s in 0..live_slots {
+            let qo = (h * cap + s) * hd;
+            let so = (h * cap + s) * sc_row_bytes;
+            dequantize_q8g32_row_to_f16(
+                &src_q[qo..qo + hd],
+                &src_sc[so..so + sc_row_bytes],
+                &mut dst_f16[qo..qo + hd],
+            );
+        }
+    }
+}
+
+/// Copy live slots from a Hexagon `Q8_G32` `rpcmem` tensor region into `dst_q` / `dst_sc`
+/// (`KvLayerQ8` with matching `cap` and `sliding`).
+pub(crate) fn export_hex_q8_buf_to_planes(
+    src_tensor: &[u8],
+    n_kv: usize,
+    hd: usize,
+    cap: usize,
+    sliding: bool,
+    pos: usize,
+    dst_q: &mut [u8],
+    dst_sc: &mut [u16],
+) {
+    let live_slots = if sliding { pos.min(cap) } else { pos };
+    if live_slots == 0 {
+        return;
+    }
+    let sc_off = kv_q8_scale_offset(n_kv, cap, hd);
+    let sc_elems = hd / 32;
+    let sc_row_bytes = sc_elems * 2;
+    let src_q = &src_tensor[..sc_off];
+    let src_sc = &src_tensor[sc_off..];
+    if n_kv == 1 || live_slots == cap {
+        let qb = n_kv * live_slots * hd;
+        let se = n_kv * live_slots * sc_elems;
+        dst_q[..qb].copy_from_slice(&src_q[..qb]);
+        copy_le_bytes_to_u16(&src_sc[..se * 2], &mut dst_sc[..se]);
+    } else {
+        let qb = live_slots * hd;
+        let se = live_slots * sc_elems;
+        for h in 0..n_kv {
+            let qo = h * cap * hd;
+            dst_q[qo..qo + qb].copy_from_slice(&src_q[qo..qo + qb]);
+            let so_e = h * cap * sc_elems;
+            let so_b = h * cap * sc_row_bytes;
+            copy_le_bytes_to_u16(&src_sc[so_b..so_b + se * 2], &mut dst_sc[so_e..so_e + se]);
+        }
+    }
+}
+
+/// Whether speculative decoding VA headroom should be reserved (`AEGON_SPECULATIVE != "0"`).
+#[inline]
+pub(crate) fn hex_speculative_enabled() -> bool {
+    std::env::var("AEGON_SPECULATIVE")
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// Dynamic 32-bit CDSP VA headroom (commit `737e722` formula) to keep free for FastRPC
+/// `RemoteArg` mappings (single-token logits, batched prefill buffers, and speculative verify
+/// logits/hidden buffers).
+pub(crate) fn compute_dsp_dynamic_va_reserve_generic(
+    vocab_size: usize,
+    hidden_size: usize,
+    hc_hidden_size: usize,
+    max_verify_batch: usize,
+    prefill_max_b: usize,
+    speculative_enabled: bool,
+    env_override_mb: Option<usize>,
+) -> u64 {
+    if let Some(mb) = env_override_mb {
+        return align_up((mb as u64).saturating_mul(1024 * 1024), 4096);
+    }
+    let single_logits = align_up((vocab_size.saturating_mul(4)) as u64, 4096);
+    let prefill_args = align_up(
+        (prefill_max_b
+            .saturating_mul(hc_hidden_size.saturating_add(hidden_size).saturating_add(128))
+            .saturating_mul(4)) as u64,
+        4096,
+    );
+    let non_spec = align_up(
+        single_logits.max(prefill_args).saturating_mul(4),
+        4 * 1024 * 1024,
+    )
+    .max(16 * 1024 * 1024);
+    if !speculative_enabled {
+        return non_spec;
+    }
+    let verify_logits = align_up(
+        (max_verify_batch
+            .saturating_mul(vocab_size)
+            .saturating_mul(4)) as u64,
+        4096,
+    );
+    let verify_args = align_up(
+        (max_verify_batch
+            .saturating_mul(hc_hidden_size.saturating_add(hidden_size).saturating_add(128))
+            .saturating_mul(4)) as u64,
+        4096,
+    );
+    let spec_extra = align_up(
+        verify_logits.saturating_add(verify_args).saturating_mul(4),
+        4 * 1024 * 1024,
+    )
+    .max(48 * 1024 * 1024);
+    non_spec.saturating_add(spec_extra)
+}
+
+#[inline]
+pub(crate) fn dsp_va_reserve_env_override_mb() -> Option<usize> {
+    std::env::var("AEGON_DSP_VA_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+}
+
+/// Best-effort metadata-only lookup of a model's declared maximum position / context length.
+pub(crate) fn model_max_position(weights: &WeightSource) -> Option<usize> {
+    match weights {
+        WeightSource::Aegon(f) => {
+            let root = aegon_core::json::parse_json(f.config_bytes()).ok()?;
+            let tc = root.get("text_config").unwrap_or(&root);
+            for k in ["max_position_embeddings", "max_seq_len", "context_length"] {
+                if let Some(n) = tc.get(k).and_then(|v| v.as_usize()) {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+            None
+        }
+        WeightSource::Gguf(g) => {
+            for (k, v) in &g.metadata {
+                if k.ends_with(".context_length") {
+                    if let Some(n) = v.as_usize() {
+                        if n > 0 {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Legacy default context length used as the proven-working footprint baseline for optional
+/// DSP `lm_head` mapping on dense models (e.g. Gemma 4 E4B and Qwen3.5-4B already ran DSP
+/// `lm_head` at 2048 tokens in legacy FP mode even though their total VA exceeded the
+/// conservative [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] cap).
+pub const HEXAGON_LEGACY_DEFAULT_CTX: usize = 2048;
+
+/// Decides whether a dense Hexagon backend should attempt to map the optional DSP `lm_head`
+/// slab (falling back to CPU `lm_head` if FastRPC mapping fails).
+///
+/// Returns `true` when `lm_head_bytes > 0` and EITHER:
+/// 1. `mandatory_bytes + lm_head_bytes + va_reserve_bytes <= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`, OR
+/// 2. `state_kv_bytes <= legacy_2k_fp_state_kv_bytes` (state/KV footprint is no larger than the
+///    old 2K legacy-FP default that already ran DSP `lm_head` on device).
+#[inline]
+pub fn should_try_dsp_lm_head(
+    mandatory_bytes: u64,
+    lm_head_bytes: u64,
+    va_reserve_bytes: u64,
+    state_kv_bytes: u64,
+    legacy_2k_fp_state_kv_bytes: u64,
+) -> bool {
+    if lm_head_bytes == 0 {
+        return false;
+    }
+    let fits_budget = mandatory_bytes
+        .saturating_add(lm_head_bytes)
+        .saturating_add(va_reserve_bytes)
+        <= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES;
+    fits_budget || state_kv_bytes <= legacy_2k_fp_state_kv_bytes
+}
+
+/// Upper bound on `max_hexagon_ctx` (multiple of 256):
+/// `min(model_max_position if known, 65536)` and `<= 16384` in `fp` mode.
+#[inline]
+pub(crate) fn max_ctx_ceiling(weights: &WeightSource, fmt: KvFormat) -> usize {
+    let fmt_cap = hex_kv_max_ctx_cap(fmt);
+    let model_cap = model_max_position(weights).unwrap_or(HEXAGON_MAX_CTX_Q8);
+    fmt_cap.min(model_cap) & !(HEXAGON_CTX_GRANULARITY - 1)
+}
+
+/// Largest multiple of `256` in `0..=ceiling` for which `fits(ctx)` is true (0 if even 256 does not fit).
+pub(crate) fn binary_search_max_ctx(ceiling: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
+    let hi_units = ceiling / HEXAGON_CTX_GRANULARITY;
+    if hi_units == 0 || !fits(HEXAGON_CTX_GRANULARITY) {
+        return 0;
+    }
+    if fits(hi_units * HEXAGON_CTX_GRANULARITY) {
+        return hi_units * HEXAGON_CTX_GRANULARITY;
+    }
+    let mut lo = 1usize;
+    let mut hi = hi_units;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if fits(mid * HEXAGON_CTX_GRANULARITY) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo * HEXAGON_CTX_GRANULARITY
+}
 
 pub(crate) const MAT_DTYPE_Q4_G32: u32 = 0;
 pub(crate) const MAT_DTYPE_Q3_G32: u32 = 1;

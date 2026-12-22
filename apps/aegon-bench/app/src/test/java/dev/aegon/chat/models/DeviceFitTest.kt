@@ -139,4 +139,99 @@ class DeviceFitTest {
       assertEquals(backend, DeviceFit.resolveChatBackend(vulkanOnly = false, backend))
     }
   }
+
+  @Test
+  fun default4096EstimateIsUnchangedForEveryCatalogPresetAndBackend() {
+    val backends: List<Backend?> = listOf(null) + Backend.entries
+    for (preset in ModelCatalog.presets) {
+      val drafterBytes = preset.drafter?.expectedBytes ?: 0L
+      for (profile in preset.availableProfiles) {
+        val modelBytes = OptimizedSizes.of(preset, profile).bytes
+        val baseline = modelBytes + drafterBytes + DeviceFit.RUNTIME_OVERHEAD_BYTES
+        for (backend in backends) {
+          assertEquals(
+            "${preset.displayName} (${profile.tag}, $backend) at 4096 must have 0 extra context bytes",
+            0L,
+            DeviceFit.extraContextBytes(4096, preset.kvBytesPerToken, backend, preset.vulkanOnly),
+          )
+          assertEquals(
+            "${preset.displayName} (${profile.tag}, $backend) at 4096 must keep baseline estimate",
+            baseline,
+            DeviceFit.estimatedRuntimeBytes(
+              modelBytes = modelBytes,
+              drafterBytes = drafterBytes,
+              contextSize = 4096,
+              kvBytesPerToken = preset.kvBytesPerToken,
+              backend = backend,
+              vulkanOnly = preset.vulkanOnly,
+            ),
+          )
+          assertEquals(
+            "${preset.displayName} (${profile.tag}, $backend) at 2048 must keep baseline estimate",
+            baseline,
+            DeviceFit.estimatedRuntimeBytes(
+              modelBytes = modelBytes,
+              drafterBytes = drafterBytes,
+              contextSize = 2048,
+              kvBytesPerToken = preset.kvBytesPerToken,
+              backend = backend,
+              vulkanOnly = preset.vulkanOnly,
+            ),
+          )
+        }
+      }
+    }
+  }
+
+  @Test
+  fun longContextEstimateUsesPerPresetKvBytesAndHybridMultiplier() {
+    // Verified catalog FP16 KV bytes/token values.
+    assertEquals(163_840L, ModelCatalog.GRANITE_42_8B.kvBytesPerToken)
+    assertEquals(81_920L, ModelCatalog.GRANITE_42_3B.kvBytesPerToken)
+    assertEquals(43_008L, ModelCatalog.MINICPM5_2B.kvBytesPerToken)
+    assertEquals(32_768L, ModelCatalog.QWEN_35_4B.kvBytesPerToken)
+    assertEquals(16_384L, ModelCatalog.GEMMA_4_E4B.kvBytesPerToken)
+    assertEquals(12_288L, ModelCatalog.QWEN_35_2B.kvBytesPerToken)
+    assertEquals(12_288L, ModelCatalog.LFM3_1_7B.kvBytesPerToken)
+    assertEquals(6_144L, ModelCatalog.GEMMA_4_E2B.kvBytesPerToken)
+
+    // Granite 4.2 8B (vulkanOnly -> 1.0x) at 32768 adds >= 4.6 GB over 4096 baseline (~4.70 GB).
+    val g8bBase = DeviceFit.estimatedRuntimeBytes(
+      modelBytes = size(ModelCatalog.GRANITE_42_8B, PackProfile.Q4),
+      contextSize = 4096,
+      kvBytesPerToken = ModelCatalog.GRANITE_42_8B.kvBytesPerToken,
+      backend = null,
+      vulkanOnly = ModelCatalog.GRANITE_42_8B.vulkanOnly,
+    )
+    val g8bAt32k = DeviceFit.estimatedRuntimeBytes(
+      modelBytes = size(ModelCatalog.GRANITE_42_8B, PackProfile.Q4),
+      contextSize = 32768,
+      kvBytesPerToken = ModelCatalog.GRANITE_42_8B.kvBytesPerToken,
+      backend = null,
+      vulkanOnly = ModelCatalog.GRANITE_42_8B.vulkanOnly,
+    )
+    val g8bExtra = g8bAt32k - g8bBase
+    assertTrue("Granite 8B at 32K must add at least 4.6 GB, got $g8bExtra", g8bExtra >= 4_600_000_000L)
+    assertEquals((32768L - 4096L) * 163_840L, g8bExtra)
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12, contextSize = 4096))
+    assertFalse(DeviceFit.fitsInRam(ModelCatalog.GRANITE_42_8B, PackProfile.Q4, ram12, contextSize = 32768))
+
+    // Hybrid (and unknown backend for non-vulkanOnly) counts 1.53x vs 1.0x on Vulkan and 0.53x on Hexagon.
+    val q4bUnknown = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = null, vulkanOnly = false)
+    val q4bHybrid = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.HYBRID, vulkanOnly = false)
+    val q4bVulkan = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.VULKAN, vulkanOnly = false)
+    val q4bHexagon = DeviceFit.extraContextBytes(32768, ModelCatalog.QWEN_35_4B.kvBytesPerToken, backend = Backend.HEXAGON, vulkanOnly = false)
+    assertEquals(q4bHybrid, q4bUnknown)
+    assertTrue("Hybrid must exceed Vulkan", q4bHybrid > q4bVulkan)
+    assertTrue("Vulkan must exceed Hexagon Q8", q4bVulkan > q4bHexagon)
+
+    // Unknown/imported models default to 163,840 B/tok.
+    assertEquals(
+      DeviceFit.extraContextBytes(32768, 163_840L, backend = Backend.VULKAN, vulkanOnly = false),
+      DeviceFit.extraContextBytes(32768, backend = Backend.VULKAN),
+    )
+
+    // Smaller Qwen3.5-2B still fits 12 GB even at 32K context on Hybrid.
+    assertTrue(DeviceFit.fitsInRam(ModelCatalog.QWEN_35_2B, PackProfile.Q3_M, ram12, contextSize = 32768, backend = Backend.HYBRID))
+  }
 }

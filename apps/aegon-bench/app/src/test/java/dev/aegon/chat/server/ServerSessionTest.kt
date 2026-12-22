@@ -80,6 +80,7 @@ class ServerSessionTest {
    */
   private class StrictFakeChatEngine(
     var resolvedBackend: Backend = Backend.VULKAN,
+    var maxContextLimit: Int? = null,
   ) : ChatEngine {
     private val _state = MutableStateFlow(EngineState())
     override val state: StateFlow<EngineState> = _state.asStateFlow()
@@ -149,11 +150,13 @@ class ServerSessionTest {
         loadCalls += LoadCall(path, backend, contextLen, speculative)
         onLoad?.invoke()
         loadError?.let { throw it }
+        val effectiveCtx = maxContextLimit?.let { minOf(contextLen, it) } ?: contextLen
         _state.value = EngineState(
           loadedModelPath = path,
           requestedBackend = backend,
           activeBackend = resolvedBackend,
-          contextLen = contextLen,
+          contextLen = effectiveCtx,
+          requestedContextLen = contextLen,
           speculative = speculative,
           isGenerating = false,
           hasVision = false,
@@ -982,32 +985,55 @@ class ServerSessionTest {
   }
 
   @Test
-  fun contextFullBeforeFirstTokenThrows400BeforeStartedAndHonorsHexagon2048Limit() = runTest {
-    // Case 1: Hexagon/Hybrid 2048 cap caught via tokenize pre-check (even when setting says 4096)
-    val engineHex = StrictFakeChatEngine(resolvedBackend = Backend.HYBRID)
-    engineHex.tokenizer = { _, _ -> IntArray(2049) }
-    val sessionHex = newSession(
-      engine = engineHex,
-      settings = { AppSettings(backend = Backend.HYBRID, contextSize = 4096) },
+  fun serverAcceptsPromptsOver2048TokensOnHexagonAndHybridAndEnforcesRealLoadedLimit() = runTest {
+    // Case 1: Prompt > 2048 tokens (4000 tokens) is ACCEPTED on Hexagon and Hybrid when loaded at 8192.
+    for (backend in listOf(Backend.HEXAGON, Backend.HYBRID)) {
+      val engine = StrictFakeChatEngine(resolvedBackend = backend)
+      engine.tokenizer = { _, _ -> IntArray(4000) }
+      val session = newSession(
+        engine = engine,
+        settings = { AppSettings(backend = backend, contextSize = 8192) },
+      )
+
+      val events = session.chat(req("Long prompt accepted on $backend")).toList()
+      assertTrue("$backend should emit Started for 4000-token prompt", events.first() is ApiChatEvent.Started)
+      assertTrue("$backend should finish cleanly", events.last() is ApiChatEvent.Finished)
+      assertEquals("$backend should run generate()", 1, engine.generateCalls.size)
+    }
+
+    // Case 2: Request above the REAL loaded limit (setting 16384 reduced to model limit 9472)
+    // is rejected with 400 context_length_exceeded naming 9472, not 2048 or 16384.
+    val engineLimited = StrictFakeChatEngine(
+      resolvedBackend = Backend.HYBRID,
+      maxContextLimit = 9472,
+    )
+    engineLimited.tokenizer = { _, _ -> IntArray(9473) }
+    val sessionLimited = newSession(
+      engine = engineLimited,
+      settings = { AppSettings(backend = Backend.HYBRID, contextSize = 16384) },
     )
 
-    val (ev1, err1) = collectApiError(sessionHex.chat(req("Very long prompt")))
+    val (ev1, err1) = collectApiError(sessionLimited.chat(req("Prompt exceeding real limit")))
     assertTrue("No Started event before 400 error", ev1.isEmpty())
     assertEquals(400, err1.status)
     assertEquals("invalid_request_error", err1.type)
     assertEquals("context_length_exceeded", err1.code)
-    assertTrue("Error must mention 2048 limit: ${err1.message}", err1.message!!.contains("2048"))
-    assertTrue("generate() must not run when tokenize already exceeds limit", engineHex.generateCalls.isEmpty())
+    assertTrue("Error must name real limit 9472: ${err1.message}", err1.message!!.contains("9472"))
+    assertFalse("Error must not repeat stale 2048 cap: ${err1.message}", err1.message!!.contains("2048"))
+    assertTrue("generate() must not run when tokenize already exceeds limit", engineLimited.generateCalls.isEmpty())
 
-    // Case 2: Native status -6 before any token (e.g., tokenize threw or underestimated)
-    val engineNative = StrictFakeChatEngine(resolvedBackend = Backend.HEXAGON)
+    // Case 3: Native status -6 before first token also names the real loaded limit (9472).
+    val engineNative = StrictFakeChatEngine(
+      resolvedBackend = Backend.HEXAGON,
+      maxContextLimit = 9472,
+    )
     engineNative.tokenizer = { _, _ -> throw UnsupportedOperationException("skip precheck") }
     engineNative.generator = { _, _, emit ->
       emit(GenerationEvent.Error("KV cache full", statusCode = AegonNative.STATUS_ERR_CONTEXT_FULL))
     }
     val sessionNative = newSession(
       engine = engineNative,
-      settings = { AppSettings(backend = Backend.HEXAGON, contextSize = 4096) },
+      settings = { AppSettings(backend = Backend.HEXAGON, contextSize = 16384) },
     )
 
     val (ev2, err2) = collectApiError(sessionNative.chat(req("Overflow during prefill")))
@@ -1015,7 +1041,38 @@ class ServerSessionTest {
     assertEquals(400, err2.status)
     assertEquals("invalid_request_error", err2.type)
     assertEquals("context_length_exceeded", err2.code)
-    assertTrue(err2.message!!.contains("2048"))
+    assertTrue("Error must name real limit 9472: ${err2.message}", err2.message!!.contains("9472"))
+  }
+
+  @Test
+  fun reducedHexagonContextDoesNotTriggerServerReloadLoop() = runTest {
+    val engine = StrictFakeChatEngine(
+      resolvedBackend = Backend.HEXAGON,
+      maxContextLimit = 9472,
+    )
+    val session = newSession(
+      engine = engine,
+      settings = { AppSettings(backend = Backend.HEXAGON, contextSize = 16384) },
+    )
+
+    session.chat(req("Turn 1")).toList()
+    assertEquals(1, engine.loadCalls.size)
+    assertEquals(9472, engine.state.value.contextLen)
+    assertEquals(16384, engine.state.value.requestedContextLen)
+
+    // Follow-up request with the same setting (16384) must NOT reload even though loaded context is 9472.
+    session.chat(
+      ApiChatRequest(
+        model = null,
+        messages = listOf(
+          ApiMessage(ApiRole.USER, "Turn 1"),
+          ApiMessage(ApiRole.ASSISTANT, "Hello world"),
+          ApiMessage(ApiRole.USER, "Turn 2"),
+        ),
+      ),
+    ).toList()
+    assertEquals("Engine must not reload when reduced context matches setting", 1, engine.loadCalls.size)
+    assertTrue("KV prefix should be reused on turn 2", session.lastKvDecision is KvDecision.Reuse)
   }
 
   @Test
@@ -1099,6 +1156,7 @@ class ServerSessionTest {
       override fun loadModel(enginePtr: Long, modelPath: String): Long = 2L
       override fun freeModel(modelPtr: Long) {}
       override fun modelHasVision(modelPtr: Long): Boolean = false
+      override fun modelMaxContext(enginePtr: Long, modelPath: String): Int = 0
       override fun createSession(
         modelPtr: Long,
         maxContextLen: Int,
@@ -1111,6 +1169,7 @@ class ServerSessionTest {
       override fun setDraftModel(sessionPtr: Long, draftDir: String): Int = AegonNative.STATUS_OK
       override fun resetSession(sessionPtr: Long) {}
       override fun destroySession(sessionPtr: Long) {}
+      override fun sessionMaxContext(sessionPtr: Long): Int = 0
       override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray = intArrayOf(1, 2)
       override fun generate(
         sessionPtr: Long,

@@ -49,8 +49,8 @@ data class AppSettings(
 
     const val DEFAULT_CONTEXT_SIZE = AegonEngine.DEFAULT_CONTEXT_LEN
     const val MIN_CONTEXT_SIZE = 512
-    const val MAX_CONTEXT_SIZE = 16384
-    val PRESET_CONTEXT_SIZES = listOf(2048, 4096, 8192)
+    const val MAX_CONTEXT_SIZE = 32768
+    val PRESET_CONTEXT_SIZES = listOf(2048, 4096, 8192, 16384, 32768)
 
     const val DEFAULT_SPECULATIVE = true
 

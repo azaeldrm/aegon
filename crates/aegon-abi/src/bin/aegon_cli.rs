@@ -15,7 +15,7 @@ use aegon::{
     aegon_engine_destroy, aegon_generate, aegon_generate_multimodal, aegon_last_error,
     aegon_model_free, aegon_model_load, aegon_session_create, aegon_session_destroy,
     aegon_session_get_spec_stats, aegon_session_get_stats, aegon_session_get_vision_stats,
-    aegon_session_set_draft_model, parse_ppm, read_proc_self_memory_kib, session_hybrid_stats,
+    aegon_session_max_context, aegon_session_set_draft_model, parse_ppm, read_proc_self_memory_kib, session_hybrid_stats,
     session_staged_hybrid_stats,
 };
 
@@ -243,6 +243,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Err(format!("aegon_session_create failed: {}", last_err()).into());
     }
+    eprintln!(
+        "Session context: {} tokens",
+        unsafe { aegon_session_max_context(session) }
+    );
 
     if let Some(ref ddir) = draft_model_dir {
         let t_draft_load = Instant::now();
