@@ -109,6 +109,7 @@ export async function runChatTurn(
     topK: 64,
   });
 
+  // Optional: attach a native MTP draft model directory before prefill (or pass null to detach)
   if (draftModelDir) {
     await setDraftModel(session, draftModelDir);
   }
@@ -145,6 +146,8 @@ export async function runChatTurn(
 ```
 
 ### Multimodal Vision Inference
+
+Models packed with a vision encoder accept image file paths, `file://` URIs, or Android `content://` URIs. Images are decoded natively via Android `Bitmap` (with EXIF uprighting, subsampling/scaling, and alpha compositing) into RGB before invoking `aegon_generate_multimodal()`.
 
 ```ts
 import {
@@ -197,6 +200,8 @@ try {
 
 ### Error Codes
 
+Native C ABI errors (`aegon_status_t`) are rejected as Expo `CodedException`s carrying the message from `aegon_last_error()` and a typed `AegonErrorCode`:
+
 | Native `aegon_status_t` | `AegonStatusCode` | `AegonErrorCode` |
 | --- | --- | --- |
 | `AEGON_ERR_INVALID_ARG` | `-1` | `ERR_INVALID_ARG` |
@@ -211,7 +216,7 @@ Use `isAegonError(err)` or `getAegonErrorCode(err)` in TypeScript to branch on e
 
 ## Murmur Drop-In Adapter (`MurmurEdgeLlm` Compatible)
 
-`expo-aegon` also exports `createMurmurAegonAdapter()`, matching Murmur's `MurmurEdgeLlmModule` contract (`llmLoad`, `llmGenerate`, `llmCancel`, `llmRelease`, 60 s idle auto-release, `EdgeLlmAnswer`, `EdgeLlmErrorCode`, and automatic Gemma 4 / Qwen3.5 / Qwen4 chat templates).
+`expo-aegon` also exports `createMurmurAegonAdapter()`, matching Murmur's `MurmurEdgeLlmModule` contract (`llmLoad`, `llmGenerate` with sequential FIFO queuing and `onToken({ requestId, text })`, `llmCancel`, `llmRelease`, 60 s idle auto-release, `EdgeLlmAnswer`, `EdgeLlmErrorCode`, and automatic Gemma 4 / Qwen3.5 / Qwen4 chat templates).
 
 ## Module Layout
 

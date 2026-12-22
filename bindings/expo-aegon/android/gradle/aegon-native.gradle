@@ -60,12 +60,10 @@ abstract class BuildAegonNativeFromSourceTask extends DefaultTask {
     pb.environment().put("CARGO_TARGET_DIR", cargoTargetDir)
     pb.redirectErrorStream(true)
     def proc = pb.start()
-    def output = new StringBuilder()
     proc.inputStream.withReader("UTF-8") { reader ->
       String line
       while ((line = reader.readLine()) != null) {
         logger.lifecycle(line)
-        output.append(line).append("\n")
       }
     }
     int exitCode = proc.waitFor()

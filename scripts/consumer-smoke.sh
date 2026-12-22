@@ -13,7 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-EXPO_TEMPLATE="${AEGON_SMOKE_EXPO_TEMPLATE:-blank-typescript}"
+EXPO_TEMPLATE="${AEGON_SMOKE_EXPO_TEMPLATE:-blank-typescript@sdk-58}"
 
 usage() {
   cat <<EOF

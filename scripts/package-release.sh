@@ -373,7 +373,7 @@ root_dir, expo_src_dir, npm_stage, npm_ver = sys.argv[1], sys.argv[2], sys.argv[
 
 prefix = "bindings/expo-aegon/"
 raw = subprocess.check_output(
-    ["git", "-C", root_dir, "ls-files", "-co", "--exclude-standard", "-z", "--", "bindings/expo-aegon"]
+    ["git", "-C", root_dir, "ls-files", "-z", "--", "bindings/expo-aegon"]
 )
 
 skip_prefixes = (
