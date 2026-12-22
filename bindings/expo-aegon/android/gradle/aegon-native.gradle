@@ -1,0 +1,410 @@
+import groovy.json.JsonSlurper
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.Locale
+
+// Expo Android native staging, 4-tier prebuilt/source resolution, and CMake wiring for expo-aegon.
+// Resolve every path from this script's own location, never the consumer's rootProject.
+def aegonAndroidDir = buildscript.sourceFile.parentFile.parentFile
+def aegonPkgDir = aegonAndroidDir.parentFile
+def aegonRepoRoot = aegonPkgDir.parentFile?.parentFile
+def aegonBundledPrebuiltDir = new File(aegonAndroidDir, "prebuilt")
+def aegonCmakeListsFile = new File(aegonAndroidDir, "src/main/CMakeLists.txt")
+def aegonProguardFile = new File(aegonAndroidDir, "consumer-rules.pro")
+
+def aegonPkgJson = new File(aegonPkgDir, "package.json")
+def aegonVersion = "0.1.0"
+if (aegonPkgJson.isFile()) {
+  def parsed = new JsonSlurper().parse(aegonPkgJson)
+  def v = (parsed?.version ?: "").toString().trim()
+  if (v) {
+    aegonVersion = v
+  }
+}
+version = aegonVersion
+
+// Runs scripts/build-android.sh from a full Aegon checkout into the module's build directory.
+// Outside a full checkout, stops with an actionable message naming the three ways forward.
+abstract class BuildAegonNativeFromSourceTask extends DefaultTask {
+  @Input abstract Property<String> getRepoRootPath()
+  @OutputDirectory abstract DirectoryProperty getDistDir()
+  @Internal abstract DirectoryProperty getDefaultCargoTargetDir()
+
+  @TaskAction
+  void buildNative() {
+    def repoRoot = new File(repoRootPath.get())
+    def buildScript = new File(repoRoot, "scripts/build-android.sh")
+    def cargoToml = new File(repoRoot, "Cargo.toml")
+    if (!buildScript.isFile() || !cargoToml.isFile()) {
+      throw new GradleException(
+        "expo-aegon: source build requested, but this package is outside a full Aegon repository checkout " +
+        "(missing scripts/build-android.sh or Cargo.toml under ${repoRoot.absolutePath}).\n" +
+        "Choose one of three ways forward:\n" +
+        "  1. Install a prebuilt expo-aegon-<ver>.tgz release tarball (includes android/prebuilt/).\n" +
+        "  2. Pass -PaegonPrebuiltDir=<dir> (or set AEGON_PREBUILT_DIR=<dir>) pointing to an extracted " +
+        "aegon-native-android-<ver>.tar.gz or scripts/build-android.sh output.\n" +
+        "  3. Build from a full Aegon git checkout with Rust, Android NDK, and .toolchain/llvm " +
+        "(installed via ./scripts/setup-toolchain.sh)."
+      )
+    }
+
+    def outDir = distDir.get().asFile
+    outDir.mkdirs()
+
+    def envTarget = (System.getenv("CARGO_TARGET_DIR") ?: "").trim()
+    def cargoTargetDir = envTarget ? envTarget : defaultCargoTargetDir.get().asFile.absolutePath
+
+    def pb = new ProcessBuilder("bash", buildScript.absolutePath, outDir.absolutePath)
+    pb.directory(repoRoot)
+    pb.environment().put("CARGO_TARGET_DIR", cargoTargetDir)
+    pb.redirectErrorStream(true)
+    def proc = pb.start()
+    def output = new StringBuilder()
+    proc.inputStream.withReader("UTF-8") { reader ->
+      String line
+      while ((line = reader.readLine()) != null) {
+        logger.lifecycle(line)
+        output.append(line).append("\n")
+      }
+    }
+    int exitCode = proc.waitFor()
+    if (exitCode != 0) {
+      throw new GradleException(
+        "expo-aegon: scripts/build-android.sh failed with exit code ${exitCode} " +
+        "(CARGO_TARGET_DIR=${cargoTargetDir})."
+      )
+    }
+  }
+}
+
+// Stages lib/<abi>/libaegon.so and include/aegon.h for CMake so configureCMake* always consumes
+// validated, staged artifacts from the selected tier.
+abstract class StageAegonCmakeInputsTask extends DefaultTask {
+  @Input abstract Property<String> getSourceRoot()
+  @Input abstract ListProperty<String> getActiveAbis()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  static List<File> expectedFiles(File rootDir, List<String> abis) {
+    List<File> files = [new File(rootDir, "include/aegon.h")]
+    abis.each { abi ->
+      files.add(new File(rootDir, "lib/${abi}/libaegon.so"))
+    }
+    return files
+  }
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def rootDir = new File(sourceRoot.get())
+    def abis = activeAbis.get()
+    if (!rootDir.isDirectory()) {
+      throw new GradleException(
+        "expo-aegon: native prebuilt directory does not exist: ${rootDir.absolutePath}.\n" +
+        "Provide a valid directory via -PaegonPrebuiltDir=<dir> / AEGON_PREBUILT_DIR, " +
+        "install a prebuilt expo-aegon-<ver>.tgz, or pass -PaegonBuildFromSource=true inside a full checkout."
+      )
+    }
+    def missing = expectedFiles(rootDir, abis).findAll { !it.isFile() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "expo-aegon: required native file(s) missing under ${rootDir.absolutePath}:\n  " +
+        missing.collect { it.absolutePath }.join("\n  ") + "\n" +
+        "Requested ABIs: ${abis.join(', ')}."
+      )
+    }
+
+    def incOut = new File(outRoot, "include")
+    incOut.mkdirs()
+    Files.copy(
+      new File(rootDir, "include/aegon.h").toPath(),
+      new File(incOut, "aegon.h").toPath(),
+      StandardCopyOption.REPLACE_EXISTING
+    )
+
+    abis.each { abi ->
+      def libOut = new File(outRoot, "lib/${abi}")
+      libOut.mkdirs()
+      Files.copy(
+        new File(rootDir, "lib/${abi}/libaegon.so").toPath(),
+        new File(libOut, "libaegon.so").toPath(),
+        StandardCopyOption.REPLACE_EXISTING
+      )
+    }
+  }
+}
+
+// Stages lib/<abi>/libaegon.so into Android variant jniLibs/<abi>/libaegon.so.
+abstract class StageAegonJniLibsTask extends DefaultTask {
+  @Input abstract Property<String> getSourceRoot()
+  @Input abstract ListProperty<String> getActiveAbis()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  static List<File> expectedFiles(File rootDir, List<String> abis) {
+    return abis.collect { abi -> new File(rootDir, "lib/${abi}/libaegon.so") }
+  }
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def rootDir = new File(sourceRoot.get())
+    def abis = activeAbis.get()
+    if (!rootDir.isDirectory()) {
+      throw new GradleException(
+        "expo-aegon: native prebuilt directory does not exist: ${rootDir.absolutePath}."
+      )
+    }
+    def missing = expectedFiles(rootDir, abis).findAll { !it.isFile() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "expo-aegon: required native library missing under ${rootDir.absolutePath}:\n  " +
+        missing.collect { it.absolutePath }.join("\n  ") + "\n" +
+        "Requested ABIs: ${abis.join(', ')}."
+      )
+    }
+    abis.each { abi ->
+      def abiOut = new File(outRoot, abi)
+      abiOut.mkdirs()
+      Files.copy(
+        new File(rootDir, "lib/${abi}/libaegon.so").toPath(),
+        new File(abiOut, "libaegon.so").toPath(),
+        StandardCopyOption.REPLACE_EXISTING
+      )
+    }
+  }
+}
+
+// Verifies dsp/libaegon_dsp_skel.so against dsp/libaegon_dsp_skel.so.sha256 and stages both
+// into assets/dsp/ (never jniLibs/). Fails fast on missing file, malformed hash, or mismatch.
+abstract class StageAegonDspAssetTask extends DefaultTask {
+  @Input abstract Property<String> getSourceRoot()
+  @InputFiles @PathSensitive(PathSensitivity.RELATIVE) abstract ConfigurableFileCollection getSourceFiles()
+  @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+  @TaskAction
+  void stage() {
+    def outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteDir()
+    }
+    def rootDir = new File(sourceRoot.get())
+    if (!rootDir.isDirectory()) {
+      throw new GradleException(
+        "expo-aegon: native prebuilt directory does not exist: ${rootDir.absolutePath}."
+      )
+    }
+    def dspSrc = new File(rootDir, "dsp/libaegon_dsp_skel.so")
+    def shaSrc = new File(rootDir, "dsp/libaegon_dsp_skel.so.sha256")
+    def missing = [dspSrc, shaSrc].findAll { !it.isFile() }
+    if (!missing.isEmpty()) {
+      throw new GradleException(
+        "expo-aegon: required Hexagon DSP file(s) missing under ${rootDir.absolutePath}:\n  " +
+        missing.collect { it.absolutePath }.join("\n  ")
+      )
+    }
+
+    def rawHash = shaSrc.getText("UTF-8").trim()
+    def expectedHash = rawHash ? rawHash.split(/\s+/)[0].toLowerCase(Locale.ROOT) : ""
+    if (!(expectedHash ==~ /^[0-9a-f]{64}$/)) {
+      throw new GradleException(
+        "expo-aegon: malformed SHA-256 in ${shaSrc.absolutePath} (got '${rawHash}')."
+      )
+    }
+
+    def md = MessageDigest.getInstance("SHA-256")
+    dspSrc.withInputStream { input ->
+      byte[] buf = new byte[65536]
+      int n
+      while ((n = input.read(buf)) > 0) {
+        md.update(buf, 0, n)
+      }
+    }
+    def actualHash = md.digest().collect { String.format("%02x", it) }.join()
+    if (actualHash != expectedHash) {
+      throw new GradleException(
+        "expo-aegon: Hexagon DSP SHA-256 mismatch for ${dspSrc.absolutePath}: " +
+        "expected ${expectedHash} from ${shaSrc.absolutePath}, got ${actualHash}."
+      )
+    }
+
+    def dspOutDir = new File(outRoot, "dsp")
+    dspOutDir.mkdirs()
+    Files.copy(
+      dspSrc.toPath(),
+      new File(dspOutDir, "libaegon_dsp_skel.so").toPath(),
+      StandardCopyOption.REPLACE_EXISTING
+    )
+    new File(dspOutDir, "libaegon_dsp_skel.so.sha256").text = "${actualHash}  libaegon_dsp_skel.so\n"
+  }
+}
+
+// Supported Android ABIs (x86_64 is CPU-only for emulators), filtered by reactNativeArchitectures.
+def supportedAbis = ["arm64-v8a", "x86_64"]
+def rawAbis = (providers.gradleProperty("reactNativeArchitectures").orNull ?: "arm64-v8a,x86_64")
+def requestedAbis = rawAbis.split(",").collect { it.trim() }.findAll { it }
+def activeAbis = requestedAbis.findAll { it in supportedAbis }.unique()
+if (activeAbis.isEmpty()) {
+  throw new GradleException(
+    "expo-aegon: reactNativeArchitectures (${requestedAbis.join(', ')}) includes no supported ABI. " +
+    "Supported ABIs: ${supportedAbis.join(', ')}."
+  )
+}
+def aegonIncludeDsp = ("arm64-v8a" in activeAbis)
+
+// Strict 4-tier resolution order:
+//   1. -PaegonBuildFromSource=true or AEGON_BUILD_FROM_SOURCE=1  -> source build
+//   2. -PaegonPrebuiltDir=<dir> or AEGON_PREBUILT_DIR            -> prebuilt (never falls back)
+//   3. bundled android/prebuilt/ folder                          -> prebuilt
+//   4. otherwise                                                 -> source build
+def buildFromSourceProp = (providers.gradleProperty("aegonBuildFromSource").orNull ?: "").trim()
+def buildFromSourceEnv = (providers.environmentVariable("AEGON_BUILD_FROM_SOURCE").orNull ?: "").trim()
+boolean aegonForceSource = buildFromSourceProp.equalsIgnoreCase("true") ||
+  buildFromSourceEnv == "1" ||
+  buildFromSourceEnv.equalsIgnoreCase("true")
+
+def prebuiltProp = (providers.gradleProperty("aegonPrebuiltDir").orNull ?: "").trim()
+def prebuiltEnv = (providers.environmentVariable("AEGON_PREBUILT_DIR").orNull ?: "").trim()
+def explicitPrebuiltSpec = prebuiltProp ? prebuiltProp : prebuiltEnv
+
+File aegonPrebuiltDir = null
+String aegonModeSummary
+if (aegonForceSource) {
+  aegonModeSummary = "source (explicit override)"
+} else if (explicitPrebuiltSpec) {
+  def f = new File(explicitPrebuiltSpec)
+  aegonPrebuiltDir = f.isAbsolute() ? f : new File(rootProject.projectDir, explicitPrebuiltSpec)
+  aegonModeSummary = "prebuilt (explicit ${prebuiltProp ? '-PaegonPrebuiltDir' : 'AEGON_PREBUILT_DIR'}: ${aegonPrebuiltDir.absolutePath})"
+} else if (aegonBundledPrebuiltDir.isDirectory()) {
+  aegonPrebuiltDir = aegonBundledPrebuiltDir
+  aegonModeSummary = "prebuilt (bundled ${aegonBundledPrebuiltDir.absolutePath})"
+} else {
+  aegonModeSummary = "source (default)"
+}
+boolean aegonUsePrebuilt = (aegonPrebuiltDir != null)
+logger.lifecycle("expo-aegon: native mode = ${aegonModeSummary}; ABIs = ${activeAbis.join(', ')}")
+
+def sourceDistDir = layout.buildDirectory.dir("aegon-source-dist")
+def cmakeStageDir = layout.buildDirectory.dir("aegon-cmake-stage")
+def nativeSourceRootPath = aegonUsePrebuilt
+  ? aegonPrebuiltDir.absolutePath
+  : sourceDistDir.get().asFile.absolutePath
+
+def buildFromSourceTask = null
+if (!aegonUsePrebuilt) {
+  buildFromSourceTask = tasks.register("buildAegonNativeFromSource", BuildAegonNativeFromSourceTask) { task ->
+    task.repoRootPath.set(aegonRepoRoot != null ? aegonRepoRoot.absolutePath : aegonPkgDir.absolutePath)
+    task.distDir.set(sourceDistDir)
+    task.defaultCargoTargetDir.set(layout.buildDirectory.dir("aegon-cargo-target"))
+    task.outputs.upToDateWhen { false }
+  }
+}
+
+def stageCmakeInputsTask = tasks.register("stageAegonCmakeInputs", StageAegonCmakeInputsTask) { task ->
+  task.sourceRoot.set(nativeSourceRootPath)
+  task.activeAbis.set(activeAbis)
+  task.outputDir.set(cmakeStageDir)
+  if (aegonUsePrebuilt) {
+    def expected = StageAegonCmakeInputsTask.expectedFiles(aegonPrebuiltDir, activeAbis)
+    task.sourceFiles.from(expected.findAll { it.isFile() })
+    task.outputs.upToDateWhen { expected.every { it.isFile() } }
+  } else {
+    task.dependsOn(buildFromSourceTask)
+    task.outputs.upToDateWhen { false }
+  }
+}
+
+tasks.configureEach { task ->
+  if (task.name.startsWith("configureCMake") || task.name.startsWith("buildCMake")) {
+    task.dependsOn(stageCmakeInputsTask)
+  }
+}
+
+android {
+  def configuredNdk = rootProject.ext.has("ndkVersion")
+    ? rootProject.ext.get("ndkVersion")?.toString()?.trim()
+    : rootProject.findProperty("ndkVersion")?.toString()?.trim()
+  if (configuredNdk) {
+    ndkVersion configuredNdk
+  }
+
+  defaultConfig {
+    consumerProguardFiles aegonProguardFile
+
+    ndk {
+      abiFilters(*activeAbis)
+    }
+
+    externalNativeBuild {
+      cmake {
+        def stagedRoot = cmakeStageDir.get().asFile
+        cppFlags "-std=c++17 -O2 -Wall -Wextra"
+        arguments(
+          "-DANDROID_STL=c++_static",
+          "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+          "-DAEGON_STAGED_LIB_DIR=${new File(stagedRoot, 'lib').absolutePath}",
+          "-DAEGON_INCLUDE_DIR=${new File(stagedRoot, 'include').absolutePath}",
+        )
+      }
+    }
+  }
+
+  externalNativeBuild {
+    cmake {
+      path aegonCmakeListsFile
+      version "3.22.1"
+    }
+  }
+
+  sourceSets {
+    main {
+      jniLibs.srcDirs = []
+      assets.srcDirs = []
+    }
+  }
+}
+
+androidComponents {
+  onVariants(selector().all()) { variant ->
+    def suffix = variant.name.substring(0, 1).toUpperCase(Locale.ROOT) + variant.name.substring(1)
+
+    def jniTask = tasks.register("stageAegonJniLibs${suffix}", StageAegonJniLibsTask) { task ->
+      task.sourceRoot.set(nativeSourceRootPath)
+      task.activeAbis.set(activeAbis)
+      if (aegonUsePrebuilt) {
+        def expected = StageAegonJniLibsTask.expectedFiles(aegonPrebuiltDir, activeAbis)
+        task.sourceFiles.from(expected.findAll { it.isFile() })
+        task.outputs.upToDateWhen { expected.every { it.isFile() } }
+      } else {
+        task.dependsOn(buildFromSourceTask)
+        task.outputs.upToDateWhen { false }
+      }
+    }
+    variant.sources.jniLibs.addGeneratedSourceDirectory(jniTask) { it.outputDir }
+
+    if (aegonIncludeDsp) {
+      def dspTask = tasks.register("stageAegonDspAsset${suffix}", StageAegonDspAssetTask) { task ->
+        task.sourceRoot.set(nativeSourceRootPath)
+        if (aegonUsePrebuilt) {
+          def expected = [
+            new File(aegonPrebuiltDir, "dsp/libaegon_dsp_skel.so"),
+            new File(aegonPrebuiltDir, "dsp/libaegon_dsp_skel.so.sha256"),
+          ]
+          task.sourceFiles.from(expected.findAll { it.isFile() })
+          task.outputs.upToDateWhen { expected.every { it.isFile() } }
+        } else {
+          task.dependsOn(buildFromSourceTask)
+          task.outputs.upToDateWhen { false }
+        }
+      }
+      variant.sources.assets.addGeneratedSourceDirectory(dspTask) { it.outputDir }
+    }
+  }
+}

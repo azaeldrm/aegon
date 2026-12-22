@@ -17,15 +17,17 @@ usage() {
 Usage:
   $(basename "$0") [--target-dir <dir>] [--dist-dir <dir>]
   $(basename "$0") --skip-build [--dist-dir <dir>]
-  $(basename "$0") --from-tarball <aegon-native-android-arm64-<ver>.tar.gz>
+  $(basename "$0") --from-tarball <aegon-native-android-<ver>.tar.gz>
 
-Syncs Aegon's Android ARM64 library (libaegon.so), Hexagon v75 DSP skeleton
-(libaegon_dsp_skel.so), and C ABI header (aegon.h) into the required expo-aegon
-Android packaging locations:
+Syncs Aegon's Android native libraries (arm64-v8a + x86_64), Hexagon v75 DSP
+skeleton + SHA-256 sidecar, and C ABI header into expo-aegon's gitignored
+android/prebuilt/ directory:
 
-  libaegon.so          -> android/src/main/jniLibs/arm64-v8a/libaegon.so
-  aegon.h              -> android/src/main/cpp/include/aegon.h
-  libaegon_dsp_skel.so -> android/src/main/assets/dsp/libaegon_dsp_skel.so
+  android/prebuilt/lib/arm64-v8a/libaegon.so
+  android/prebuilt/lib/x86_64/libaegon.so
+  android/prebuilt/dsp/libaegon_dsp_skel.so
+  android/prebuilt/dsp/libaegon_dsp_skel.so.sha256
+  android/prebuilt/include/aegon.h
 
 Options:
   --target-dir <dir>     CARGO_TARGET_DIR passed to scripts/build-android.sh
@@ -36,8 +38,8 @@ Options:
   --from-tarball <path>  Extract and sync from an Aegon Android native release tarball
   -h, --help             Show this help message
 
-NOTE: libaegon_dsp_skel.so is a Hexagon ELF32 binary and MUST live under assets/dsp/
-(never jniLibs/arm64-v8a/), or Android PackageManager will reject the APK.
+NOTE: libaegon_dsp_skel.so is a Hexagon ELF32 binary and stays under dsp/
+(staged into assets/dsp/ by Gradle, never jniLibs/).
 EOF
 }
 
@@ -99,11 +101,11 @@ fi
 #   bytes 0..3: 7f 45 4c 46 (\x7fELF)
 #   byte 4:     EI_CLASS  (01 = ELF32, 02 = ELF64)
 #   byte 5:     EI_DATA   (01 = little-endian)
-#   bytes 18..19: e_machine LE (b7 00 = 183 EM_AARCH64, a4 00 = 164 EM_QDSP6/Hexagon)
+#   bytes 18..19: e_machine LE (b7 00 = 183 EM_AARCH64, 3e 00 = 62 EM_X86_64, a4 00 = 164 EM_QDSP6)
 verify_elf() {
   local filepath="$1"
   local expected_class="$2"    # "02" (ELF64) or "01" (ELF32)
-  local expected_machine="$3"  # "b7 00" (AArch64) or "a4 00" (Hexagon)
+  local expected_machine="$3"  # "b7 00" (AArch64), "3e 00" (x86_64), or "a4 00" (Hexagon)
   local label="$4"
 
   if [[ ! -f "${filepath}" ]]; then
@@ -142,24 +144,33 @@ verify_elf() {
   fi
 }
 
-find_unique_file() {
-  local root_dir="$1"
-  local filename="$2"
-  local matches=()
-  while IFS= read -r -d '' path; do
-    matches+=("${path}")
-  done < <(find "${root_dir}" -type f -name "${filename}" -print0)
+sha256_file() {
+  local filepath="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${filepath}" | awk '{print tolower($1)}'
+  else
+    shasum -a 256 "${filepath}" | awk '{print tolower($1)}'
+  fi
+}
 
-  if [[ ${#matches[@]} -eq 0 ]]; then
-    echo "ERROR: Could not find '${filename}' under ${root_dir}" >&2
+verify_dsp_sha256() {
+  local dsp_file="$1"
+  local sha_file="$2"
+  if [[ ! -f "${sha_file}" ]]; then
+    echo "ERROR: Missing Hexagon DSP SHA-256 file: ${sha_file}" >&2
     return 1
   fi
-  if [[ ${#matches[@]} -gt 1 ]]; then
-    echo "ERROR: Found multiple '${filename}' files under ${root_dir}:" >&2
-    printf '  %s\n' "${matches[@]}" >&2
+  local expected actual
+  expected="$(awk 'NR==1 {print tolower($1)}' "${sha_file}")"
+  if ! [[ "${expected}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: Malformed SHA-256 in ${sha_file}: '${expected}'" >&2
     return 1
   fi
-  printf '%s\n' "${matches[0]}"
+  actual="$(sha256_file "${dsp_file}")"
+  if [[ "${actual}" != "${expected}" ]]; then
+    echo "ERROR: SHA-256 mismatch for ${dsp_file}: expected ${expected}, got ${actual}" >&2
+    return 1
+  fi
 }
 
 TEMP_EXTRACT_DIR=""
@@ -170,72 +181,91 @@ cleanup() {
 }
 trap cleanup EXIT
 
-SRC_LIBAEGON=""
-SRC_DSP_SKEL=""
-SRC_HEADER=""
-
+SOURCE_ROOT=""
 if [[ -n "${FROM_TARBALL}" ]]; then
-  TEMP_EXTRACT_DIR="$(mktemp -d /tmp/aegon-tarball-XXXXXX)"
+  TEMP_EXTRACT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aegon-tarball-XXXXXX")"
   echo "=== Extracting Aegon native tarball: ${FROM_TARBALL} ==="
   tar -xzf "${FROM_TARBALL}" -C "${TEMP_EXTRACT_DIR}"
 
-  SRC_LIBAEGON="$(find_unique_file "${TEMP_EXTRACT_DIR}" "libaegon.so")"
-  SRC_DSP_SKEL="$(find_unique_file "${TEMP_EXTRACT_DIR}" "libaegon_dsp_skel.so")"
-  SRC_HEADER="$(find_unique_file "${TEMP_EXTRACT_DIR}" "aegon.h")"
+  if [[ -d "${TEMP_EXTRACT_DIR}/lib" && -d "${TEMP_EXTRACT_DIR}/dsp" ]]; then
+    SOURCE_ROOT="${TEMP_EXTRACT_DIR}"
+  else
+    TOP_ENTRIES=("${TEMP_EXTRACT_DIR}"/*)
+    if [[ ${#TOP_ENTRIES[@]} -eq 1 && -d "${TOP_ENTRIES[0]}" ]]; then
+      SOURCE_ROOT="${TOP_ENTRIES[0]}"
+    else
+      echo "ERROR: Unexpected archive layout in ${FROM_TARBALL} (expected lib/, dsp/, include/)" >&2
+      exit 1
+    fi
+  fi
 else
   if [[ "${SKIP_BUILD}" -eq 0 ]]; then
     echo "=== Building Aegon Android artifacts into ${DIST_DIR} (CARGO_TARGET_DIR=${TARGET_DIR}) ==="
     CARGO_TARGET_DIR="${TARGET_DIR}" "${AEGON_ROOT}/scripts/build-android.sh" "${DIST_DIR}"
   fi
-
   if [[ ! -d "${DIST_DIR}" ]]; then
     echo "ERROR: Dist directory not found: ${DIST_DIR}" >&2
     exit 1
   fi
-
-  SRC_LIBAEGON="${DIST_DIR}/libaegon.so"
-  [[ -f "${SRC_LIBAEGON}" ]] || SRC_LIBAEGON="$(find_unique_file "${DIST_DIR}" "libaegon.so")"
-
-  SRC_DSP_SKEL="${DIST_DIR}/libaegon_dsp_skel.so"
-  [[ -f "${SRC_DSP_SKEL}" ]] || SRC_DSP_SKEL="$(find_unique_file "${DIST_DIR}" "libaegon_dsp_skel.so")"
-
-  SRC_HEADER="${DIST_DIR}/aegon.h"
-  [[ -f "${SRC_HEADER}" ]] || SRC_HEADER="$(find_unique_file "${DIST_DIR}" "aegon.h")"
+  SOURCE_ROOT="${DIST_DIR}"
 fi
 
-echo "=== Verifying ELF classes and target machines ==="
-verify_elf "${SRC_LIBAEGON}" "02" "b7 00" "ELF64 AArch64 (libaegon.so)"
-verify_elf "${SRC_DSP_SKEL}" "01" "a4 00" "ELF32 Hexagon QDSP6 (libaegon_dsp_skel.so)"
+SRC_ARM64="${SOURCE_ROOT}/lib/arm64-v8a/libaegon.so"
+SRC_X86_64="${SOURCE_ROOT}/lib/x86_64/libaegon.so"
+SRC_DSP_SKEL="${SOURCE_ROOT}/dsp/libaegon_dsp_skel.so"
+SRC_DSP_SHA="${SOURCE_ROOT}/dsp/libaegon_dsp_skel.so.sha256"
+SRC_HEADER="${SOURCE_ROOT}/include/aegon.h"
 
-JNILIBS_ROOT="${PKG_DIR}/android/src/main/jniLibs"
-JNILIBS_DIR="${JNILIBS_ROOT}/arm64-v8a"
-ASSETS_DSP_DIR="${PKG_DIR}/android/src/main/assets/dsp"
-CPP_INCLUDE_DIR="${PKG_DIR}/android/src/main/cpp/include"
+for req in "${SRC_ARM64}" "${SRC_X86_64}" "${SRC_DSP_SKEL}" "${SRC_DSP_SHA}" "${SRC_HEADER}"; do
+  if [[ ! -f "${req}" ]]; then
+    echo "ERROR: Missing required native artifact: ${req}" >&2
+    exit 1
+  fi
+done
 
-mkdir -p "${JNILIBS_DIR}" "${ASSETS_DSP_DIR}" "${CPP_INCLUDE_DIR}"
+echo "=== Verifying ELF headers and DSP SHA-256 ==="
+verify_elf "${SRC_ARM64}" "02" "b7 00" "ELF64 AArch64 (lib/arm64-v8a/libaegon.so)"
+verify_elf "${SRC_X86_64}" "02" "3e 00" "ELF64 x86-64 (lib/x86_64/libaegon.so)"
+verify_elf "${SRC_DSP_SKEL}" "01" "a4 00" "ELF32 Hexagon QDSP6 (dsp/libaegon_dsp_skel.so)"
+verify_dsp_sha256 "${SRC_DSP_SKEL}" "${SRC_DSP_SHA}"
 
-cp -f "${SRC_LIBAEGON}" "${JNILIBS_DIR}/libaegon.so"
-cp -f "${SRC_DSP_SKEL}" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
-cp -f "${SRC_HEADER}" "${CPP_INCLUDE_DIR}/aegon.h"
+PREBUILT_DIR="${PKG_DIR}/android/prebuilt"
+rm -rf "${PREBUILT_DIR}"
+mkdir -p \
+  "${PREBUILT_DIR}/lib/arm64-v8a" \
+  "${PREBUILT_DIR}/lib/x86_64" \
+  "${PREBUILT_DIR}/dsp" \
+  "${PREBUILT_DIR}/include"
 
-# Guardrail: never allow the Hexagon ELF32 skeleton inside jniLibs/.
-find "${JNILIBS_ROOT}" -type f -name '*dsp_skel*' -delete
-if find "${JNILIBS_ROOT}" -type f -name '*dsp_skel*' | grep -q .; then
-  echo "ERROR: Guardrail violated — DSP skeleton found inside ${JNILIBS_ROOT}" >&2
+cp -f "${SRC_ARM64}" "${PREBUILT_DIR}/lib/arm64-v8a/libaegon.so"
+cp -f "${SRC_X86_64}" "${PREBUILT_DIR}/lib/x86_64/libaegon.so"
+cp -f "${SRC_DSP_SKEL}" "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so"
+cp -f "${SRC_DSP_SHA}" "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256"
+cp -f "${SRC_HEADER}" "${PREBUILT_DIR}/include/aegon.h"
+
+chmod 0755 \
+  "${PREBUILT_DIR}/lib/arm64-v8a/libaegon.so" \
+  "${PREBUILT_DIR}/lib/x86_64/libaegon.so" \
+  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so"
+chmod 0644 \
+  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256" \
+  "${PREBUILT_DIR}/include/aegon.h"
+
+# Guardrail: never allow the Hexagon ELF32 skeleton under lib/.
+if find "${PREBUILT_DIR}/lib" -type f -name '*dsp_skel*' | grep -q .; then
+  echo "ERROR: Guardrail violated — DSP skeleton found under ${PREBUILT_DIR}/lib" >&2
   exit 1
 fi
 
-# Re-verify synced targets on disk.
-verify_elf "${JNILIBS_DIR}/libaegon.so" "02" "b7 00" "ELF64 AArch64 (libaegon.so)"
-verify_elf "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so" "01" "a4 00" "ELF32 Hexagon QDSP6 (libaegon_dsp_skel.so)"
+verify_elf "${PREBUILT_DIR}/lib/arm64-v8a/libaegon.so" "02" "b7 00" "ELF64 AArch64 (arm64-v8a/libaegon.so)"
+verify_elf "${PREBUILT_DIR}/lib/x86_64/libaegon.so" "02" "3e 00" "ELF64 x86-64 (x86_64/libaegon.so)"
+verify_elf "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so" "01" "a4 00" "ELF32 Hexagon QDSP6 (dsp/libaegon_dsp_skel.so)"
+verify_dsp_sha256 "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so" "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256"
 
-echo "=== Synced Aegon artifacts into expo-aegon ==="
+echo "=== Synced Aegon prebuilt artifacts into ${PREBUILT_DIR} ==="
 ls -lh \
-  "${JNILIBS_DIR}/libaegon.so" \
-  "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so" \
-  "${CPP_INCLUDE_DIR}/aegon.h"
-
-if command -v file >/dev/null 2>&1; then
-  file "${JNILIBS_DIR}/libaegon.so"
-  file "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
-fi
+  "${PREBUILT_DIR}/lib/arm64-v8a/libaegon.so" \
+  "${PREBUILT_DIR}/lib/x86_64/libaegon.so" \
+  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so" \
+  "${PREBUILT_DIR}/dsp/libaegon_dsp_skel.so.sha256" \
+  "${PREBUILT_DIR}/include/aegon.h"
