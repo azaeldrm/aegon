@@ -7,13 +7,13 @@ use std::path::PathBuf;
 
 use aegon_core::gptq::{DEFAULT_MOE_MIXED_ALPHA, DEFAULT_MOE_MIXED_PIN_SUPER};
 use aegon_core::pack::{
-    DEFAULT_HADAMARD_BLOCK, PackOptions, PackProfile, pack_file_with_vision, parse_hadamard_block,
-    repack_aegon_align_4k,
+    DEFAULT_HADAMARD_BLOCK, PackOptions, PackProfile, estimate_pack_plan, pack_file_with_vision,
+    parse_hadamard_block, repack_aegon_align_4k,
 };
 
 const USAGE: &str = "\
 Usage:
-  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] <hf_model_dir | model.gguf> <output.aegon>
+  aegon-pack [--profile <q4|q3_m|q3_s|q2_m|bf16>] [--hadamard-block <64|128>] [--moe-g64] [--mse] [--legacy-expert-layout] [--mmproj <vision.gguf>] [--calib <dir>] [--calib-report <file>] [--calib-holdout | --calib-all-tokens] [--moe-mixed <budget>] [--moe-mixed-alpha <0..1>] [--moe-mixed-layer-norm] [--moe-mixed-pin-super <N>] [--dry-run] <hf_model_dir | model.gguf> [output.aegon]
   aegon-pack repack [--no-verify] <input.aegon> <output.aegon>";
 
 enum CliCmd {
@@ -21,6 +21,10 @@ enum CliCmd {
         src_path: PathBuf,
         mmproj: Option<PathBuf>,
         out_path: PathBuf,
+        opts: PackOptions,
+    },
+    DryRun {
+        src_path: PathBuf,
         opts: PackOptions,
     },
     Repack {
@@ -73,6 +77,7 @@ fn parse_cli() -> Result<CliCmd, String> {
     let mut explicit_moe_g64 = false;
     let mut had_log2 = DEFAULT_HADAMARD_BLOCK.trailing_zeros(); // 6 (B=64)
     let mut align_experts_4k = true;
+    let mut dry_run = false;
     let mut mmproj: Option<PathBuf> = None;
     let mut calib_dir: Option<PathBuf> = None;
     let mut calib_report: Option<PathBuf> = None;
@@ -196,6 +201,8 @@ fn parse_cli() -> Result<CliCmd, String> {
             align_experts_4k = false;
         } else if a == "--align-experts-4k" {
             align_experts_4k = true;
+        } else if a == "--dry-run" {
+            dry_run = true;
         } else if a == "-h" || a == "--help" {
             return Err(USAGE.into());
         } else if a.starts_with('-') {
@@ -205,7 +212,11 @@ fn parse_cli() -> Result<CliCmd, String> {
         }
         i += 1;
     }
-    if positional.len() != 2 {
+    if dry_run {
+        if positional.is_empty() || positional.len() > 2 {
+            return Err(USAGE.into());
+        }
+    } else if positional.len() != 2 {
         return Err(USAGE.into());
     }
     if calib_dir.is_none() && (calib_report.is_some() || calib_holdout.is_some()) {
@@ -252,6 +263,12 @@ fn parse_cli() -> Result<CliCmd, String> {
         moe_mixed_layer_norm,
         moe_mixed_pin_super: moe_mixed_pin_super.unwrap_or(DEFAULT_MOE_MIXED_PIN_SUPER),
     };
+    if dry_run {
+        return Ok(CliCmd::DryRun {
+            src_path: PathBuf::from(&positional[0]),
+            opts,
+        });
+    }
     Ok(CliCmd::Pack {
         src_path: PathBuf::from(&positional[0]),
         mmproj,
@@ -269,6 +286,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             opts,
         }) => {
             pack_file_with_vision(&src_path, mmproj.as_deref(), &out_path, &opts, &mut |_| true)?;
+        }
+        Ok(CliCmd::DryRun { src_path, opts }) => {
+            let est = estimate_pack_plan(&src_path, &opts)?;
+            eprintln!(
+                "DRY RUN: {} (arch={:?}, arch_id={:?}, profile={}, align_4k={}, moe_g64={}, had_block={})",
+                src_path.display(),
+                est.arch,
+                est.arch_id,
+                opts.profile.as_str(),
+                opts.align_experts_4k,
+                opts.moe_q2_g64,
+                if opts.effective_had_log2() > 0 { 1usize << opts.effective_had_log2() } else { 0 }
+            );
+            eprintln!(
+                "  config_json: {} B, tokenizer: {:.2} MB ({} B), planned_tensors: {}, est_payload: {:.2} GB ({} B)",
+                est.config_bytes.len(),
+                est.tokenizer_bytes as f64 / (1024.0 * 1024.0),
+                est.tokenizer_bytes,
+                est.planned_tensor_count,
+                est.estimated_payload_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                est.estimated_payload_bytes
+            );
+            if let Some(sk) = est.skipped {
+                eprintln!(
+                    "  skipped: vision={}, mtp={}, indexer={}, ple_meta={}",
+                    sk.vision_tensors, sk.mtp_tensors, sk.indexer_tensors, sk.ple_meta_tensors
+                );
+            }
         }
         Ok(CliCmd::Repack {
             src_path,

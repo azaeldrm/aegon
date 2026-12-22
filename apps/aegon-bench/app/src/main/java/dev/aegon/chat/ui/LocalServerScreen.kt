@@ -120,16 +120,10 @@ internal fun LocalServerScreen(
   val resolvedBackend = engineState.activeBackend
     ?: activeModel?.let { DeviceFit.resolveChatBackend(it.vulkanOnly, settings.backend) }
     ?: settings.backend
-  val showHexagonNote = LocalServerSnippets.shouldShowHexagonContextNote(
-    configuredBackend = settings.backend,
-    activeModel = activeModel,
-    loadedBackend = engineState.activeBackend,
-  )
+  val contextLimitNote = LocalServerSnippets.contextLimitNote(engineState)
   val effectiveContext = LocalServerSnippets.effectiveContextTokens(
     configuredContext = settings.contextSize,
-    configuredBackend = settings.backend,
-    activeModel = activeModel,
-    loadedBackend = engineState.activeBackend,
+    engineState = engineState,
   )
 
   val baseUrl = LocalServerSnippets.baseUrl(activePort)
@@ -231,9 +225,9 @@ internal fun LocalServerScreen(
             color = c.textMuted,
           )
         }
-        if (showHexagonNote) {
+        if (contextLimitNote != null) {
           Text(
-            LocalServerSnippets.HEXAGON_CONTEXT_NOTE,
+            contextLimitNote,
             style = AegonType.caption,
             color = c.textMuted,
             modifier = Modifier.padding(top = 8.dp),

@@ -1,0 +1,17 @@
+# Read by ripgrep and most agent search tools, not by git: tracked files that only add noise to
+# a code search. Open them by path, or search them with `rg --no-ignore`.
+# scripts/repo_policy.py fails if this file ever hides source, docs or build files.
+
+# Benchmark log (very long lines)
+BENCHMARKS.md
+
+# Fonts
+*.ttf
+*.woff2
+
+# Page with inlined SVGs and generated benchmark rows (edit through site/tools/)
+/site/index.html
+
+# Chat-template fixture corpora (the tests and gen.py that use them stay searchable)
+/apps/aegon-bench/app/src/test/resources/server-templates/*
+!/apps/aegon-bench/app/src/test/resources/server-templates/gen.py

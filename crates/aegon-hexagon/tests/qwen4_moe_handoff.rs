@@ -496,3 +496,321 @@ fn qwen4_moe_35b_scale_hexagon_roundtrip_and_timing() {
         }
     }
 }
+
+#[test]
+fn qwen4_moe_q8_layout_handoff_roundtrip_and_error_paths() {
+    use aegon_core::handoff::{
+        KvFormat, KvLayerQ8, f16_head_major_to_q8g32, kv_q8_tensor_bytes, q8g32_to_f16_head_major,
+    };
+    use aegon_hexagon::qwen4_moe_dsp::{
+        Qwen4MoeHexLayerOff, export_qwen4_moe_state_q8_from_bytes,
+    };
+
+    let cfg = synthetic_qwen4_moe_cfg(4, true);
+    let dst_cap = 64usize;
+    let src_cap = 96usize;
+    let pos = 41usize;
+    let f32_layout = Qwen4MoeHexStateLayout::from_config_with_format(&cfg, dst_cap, KvFormat::F16);
+    let q8_layout = Qwen4MoeHexStateLayout::from_config_with_format(&cfg, dst_cap, KvFormat::Q8G32);
+    assert_eq!(q8_layout.format, KvFormat::Q8G32);
+    assert_eq!(q8_layout.total_bytes % 4096, 0);
+    assert!(q8_layout.total_bytes < f32_layout.total_bytes);
+
+    // Alignment and no overlap
+    let mut prev_end = 0usize;
+    for off in &q8_layout.layers {
+        match *off {
+            Qwen4MoeHexLayerOff::FullAttn { k_off, v_off } => {
+                let b = kv_q8_tensor_bytes(cfg.num_key_value_heads, dst_cap, cfg.head_dim);
+                assert_eq!(k_off as u64 % DATA_ALIGN, 0);
+                assert_eq!(v_off as u64 % DATA_ALIGN, 0);
+                assert!(k_off >= prev_end && v_off >= k_off + b);
+                prev_end = v_off + b;
+            }
+            Qwen4MoeHexLayerOff::DeltaNet { conv_off, s_off } => {
+                let cb = q8_layout.conv_len * 4;
+                let sb = q8_layout.s_len * 4;
+                assert_eq!(conv_off as u64 % DATA_ALIGN, 0);
+                assert_eq!(s_off as u64 % DATA_ALIGN, 0);
+                assert!(conv_off >= prev_end && s_off >= conv_off + cb);
+                prev_end = s_off + sb;
+            }
+        }
+    }
+    assert!(prev_end <= q8_layout.total_bytes);
+
+    // 1. Q8 import (with different cap src_cap=96 -> dst_cap=64) -> Q8 export bit-exact
+    let mut rng = Lcg(0xfeed_face);
+    let mut q8_layers = Vec::new();
+    for off in &q8_layout.layers {
+        match *off {
+            Qwen4MoeHexLayerOff::FullAttn { .. } => {
+                let mut kv = KvLayerQ8::new(cfg.num_key_value_heads, cfg.head_dim, src_cap, false);
+                for b in kv.k.iter_mut().chain(kv.v.iter_mut()) {
+                    *b = (((rng.next_u32() % 255) as i32 - 127) as i8) as u8;
+                }
+                for s in kv.k_sc.iter_mut().chain(kv.v_sc.iter_mut()) {
+                    *s = (0x3800 + (rng.next_u32() & 0x07FF)) as u16;
+                }
+                q8_layers.push(LayerState::KvQ8(kv));
+            }
+            Qwen4MoeHexLayerOff::DeltaNet { .. } => {
+                q8_layers.push(LayerState::Recurrent(RecurrentLayerState {
+                    conv: (0..q8_layout.conv_len).map(|_| rng.f32()).collect(),
+                    s: (0..q8_layout.s_len).map(|_| rng.f32()).collect(),
+                }));
+            }
+        }
+    }
+    // Trailing PLE slot
+    let ple_conv_len = q8_layout.ple_state_len * q8_layout.ple_hc_hs;
+    q8_layers.push(LayerState::Recurrent(RecurrentLayerState {
+        conv: (0..ple_conv_len).map(|_| rng.f32()).collect(),
+        s: vec![0.0, 42.0, 0.0, 99.0],
+    }));
+    let logits: Vec<f32> = (0..cfg.vocab_size).map(|_| rng.f32()).collect();
+    let st_q8 = HandoffState {
+        arch: QWEN4_MOE_HANDOFF_ARCH.into(),
+        pos,
+        rope_delta: 0,
+        layers: q8_layers,
+        logits: logits.clone(),
+    };
+
+    let mut q8_buf = vec![0u8; q8_layout.total_bytes];
+    let mut ple = None;
+    import_qwen4_moe_state_into_bytes(&q8_layout, &mut q8_buf, &mut ple, dst_cap, &st_q8).unwrap();
+    let mut out_q8 = HandoffState::default();
+    export_qwen4_moe_state_q8_from_bytes(&q8_layout, &q8_buf, ple.as_ref(), pos, &logits, &mut out_q8)
+        .unwrap();
+    assert_eq!(out_q8.pos, pos);
+    assert_eq!(out_q8.logits, logits);
+    let sc_per = cfg.head_dim / 32;
+    for (l, (sa, sb)) in st_q8.layers.iter().zip(out_q8.layers.iter()).enumerate() {
+        match (sa, sb) {
+            (LayerState::KvQ8(a), LayerState::KvQ8(b)) => {
+                for h in 0..cfg.num_key_value_heads {
+                    for p in 0..pos {
+                        let aq = (h * src_cap + p) * cfg.head_dim;
+                        let bq = (h * dst_cap + p) * cfg.head_dim;
+                        assert_eq!(&a.k[aq..aq + cfg.head_dim], &b.k[bq..bq + cfg.head_dim], "K l={l} h={h} p={p}");
+                        assert_eq!(&a.v[aq..aq + cfg.head_dim], &b.v[bq..bq + cfg.head_dim], "V l={l} h={h} p={p}");
+                        let aso = (h * src_cap + p) * sc_per;
+                        let bso = (h * dst_cap + p) * sc_per;
+                        assert_eq!(&a.k_sc[aso..aso + sc_per], &b.k_sc[bso..bso + sc_per], "Ksc l={l} h={h} p={p}");
+                        assert_eq!(&a.v_sc[aso..aso + sc_per], &b.v_sc[bso..bso + sc_per], "Vsc l={l} h={h} p={p}");
+                    }
+                }
+            }
+            (LayerState::Recurrent(a), LayerState::Recurrent(b)) => {
+                assert_eq!(a.conv, b.conv);
+                assert_eq!(a.s, b.s);
+            }
+            _ => panic!("layer mismatch {l}"),
+        }
+    }
+
+    // 2. FP16 LayerState::Kv import into Q8 mode -> matches core quantizer & dequant export
+    let st_fp16 = build_patterned_state(&cfg, src_cap, pos, [42, 99]);
+    let mut q8_from_fp16 = vec![0u8; q8_layout.total_bytes];
+    let mut ple2 = None;
+    import_qwen4_moe_state_into_bytes(&q8_layout, &mut q8_from_fp16, &mut ple2, dst_cap, &st_fp16)
+        .unwrap();
+    let mut out_fp16 = HandoffState::default();
+    export_qwen4_moe_state_from_bytes(
+        &q8_layout,
+        &q8_from_fp16,
+        ple2.as_ref(),
+        pos,
+        &st_fp16.logits,
+        &mut out_fp16,
+    )
+    .unwrap();
+    for (l, (sa, sb)) in st_fp16.layers.iter().zip(out_fp16.layers.iter()).enumerate() {
+        if let (LayerState::Kv(src), LayerState::Kv(got)) = (sa, sb) {
+            let mut q8_r = vec![0u32; dst_cap * src.n_kv * src.head_dim / 4];
+            let mut sc_r = vec![0u32; dst_cap * src.n_kv * src.head_dim / 64];
+            f16_head_major_to_q8g32(&src.k, src.n_kv, src.head_dim, src.cap, false, dst_cap, false, 0..pos, &mut q8_r, &mut sc_r);
+            let mut exp_k = vec![0u16; got.k.len()];
+            q8g32_to_f16_head_major(&q8_r, &sc_r, src.n_kv, src.head_dim, dst_cap, false, dst_cap, false, 0..pos, &mut exp_k);
+            for h in 0..src.n_kv {
+                for p in 0..pos {
+                    let o = got.offset(h, p);
+                    assert_eq!(&got.k[o..o + src.head_dim], &exp_k[o..o + src.head_dim], "K dequant l={l} h={h} p={p}");
+                }
+            }
+        }
+    }
+
+    // 3. Error paths leave state_bytes and ple_state completely untouched
+    let sentinel = vec![0x6Du8; f32_layout.total_bytes];
+    let mut untouched = sentinel.clone();
+    let orig_ple = ple.clone();
+    assert!(import_qwen4_moe_state_into_bytes(&f32_layout, &mut untouched, &mut ple, dst_cap, &st_q8).is_err());
+    assert_eq!(untouched, sentinel);
+    assert_eq!(ple, orig_ple);
+}
+
+#[test]
+fn qwen4_moe_max_hexagon_ctx_and_all_models_table() {
+    use aegon_core::config::ModelArch;
+    use aegon_core::handoff::KvFormat;
+    use aegon_core::weights::WeightSource;
+    use aegon_hexagon::gemma4_dsp;
+    use aegon_hexagon::qwen35_dsp;
+    use aegon_hexagon::qwen4_moe_dsp::{
+        estimate_qwen4_moe_expert_slots, max_hexagon_ctx,
+    };
+    use aegon_hexagon::{HEXAGON_MAX_CTX_FP, HEXAGON_MAX_CTX_Q8};
+    use std::path::Path;
+
+    let q4_path = Path::new("/srv/code/aegon/.local/models/qwen4-35b-a3b-q2g64-a4k.aegon");
+    if q4_path.exists() {
+        let ws = WeightSource::open(q4_path).unwrap();
+        let ctx_fp = max_hexagon_ctx(&ws, KvFormat::F16, 0).unwrap();
+        let ctx_q8 = max_hexagon_ctx(&ws, KvFormat::Q8G32, 0).unwrap();
+        assert_eq!(ctx_fp % 256, 0);
+        assert_eq!(ctx_q8 % 256, 0);
+        assert!(ctx_fp <= HEXAGON_MAX_CTX_FP);
+        assert!(ctx_q8 <= HEXAGON_MAX_CTX_Q8);
+        assert!(ctx_q8 >= 32_768, "Qwen4-35B Q8 should unlock >= 32K context, got {ctx_q8}");
+        assert!(ctx_q8 > ctx_fp * 2, "Qwen4-35B Q8 ({ctx_q8}) should be >2x FP32 ({ctx_fp})");
+        // Verify exact boundary: fits at ctx_q8 (slots * stride >= MOE_MIN_EXPERT_CACHE_BYTES),
+        // does NOT fit at ctx_q8 + 256 (free VA for cache drops below MOE_MIN_EXPERT_CACHE_BYTES).
+        let (slots_ok, _, stride) = estimate_qwen4_moe_expert_slots(&ws, ctx_q8, KvFormat::Q8G32).unwrap();
+        let (slots_over, _, _) = estimate_qwen4_moe_expert_slots(&ws, ctx_q8 + 256, KvFormat::Q8G32).unwrap();
+        assert!(
+            (slots_ok as u64) * (stride as u64) + (stride as u64) >= aegon_hexagon::MOE_MIN_EXPERT_CACHE_BYTES,
+            "at max_ctx={ctx_q8}, expert cache should meet MOE_MIN_EXPERT_CACHE_BYTES"
+        );
+        assert!(
+            (slots_over as u64) * (stride as u64) < aegon_hexagon::MOE_MIN_EXPERT_CACHE_BYTES,
+            "at max_ctx+256={}, expert cache should fall below MOE_MIN_EXPERT_CACHE_BYTES",
+            ctx_q8 + 256
+        );
+        let (slots_2k_fp, _, _) = estimate_qwen4_moe_expert_slots(&ws, 2048, KvFormat::F16).unwrap();
+        let (slots_2k_q8, _, _) = estimate_qwen4_moe_expert_slots(&ws, 2048, KvFormat::Q8G32).unwrap();
+        let (slots_4k_q8, _, _) = estimate_qwen4_moe_expert_slots(&ws, 4096, KvFormat::Q8G32).unwrap();
+        assert!(slots_2k_q8 >= slots_2k_fp, "2K Q8 slots ({slots_2k_q8}) < 2K FP32 ({slots_2k_fp})");
+        assert!(slots_4k_q8 >= slots_2k_fp, "4K Q8 slots ({slots_4k_q8}) < today's 2K FP32 ({slots_2k_fp})");
+        assert_eq!(
+            aegon_hexagon::qwen4_moe_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::F16).unwrap(),
+            ctx_fp
+        );
+        assert_eq!(
+            aegon_hexagon::qwen4_moe_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32).unwrap(),
+            ctx_q8
+        );
+        // Model::load refuses max_ctx > max_fit with error naming both requested and largest that fits!
+        let over_ctx = ctx_q8 + 256;
+        let err = aegon_hexagon::qwen4_moe_dsp::Qwen4MoeHexagonModel::load(ws.clone(), "/nonexistent", over_ctx)
+            .err()
+            .expect("load with max_ctx > max_fit must fail before opening FastRPC");
+        assert!(err.contains(&over_ctx.to_string()), "error must name requested size {over_ctx}: {err}");
+        assert!(err.contains(&ctx_q8.to_string()), "error must name largest fit {ctx_q8}: {err}");
+    }
+
+    // Print metadata-only table for every model file in /srv/code/aegon/.local/models (zero weight reads)
+    let models_dir = Path::new("/srv/code/aegon/.local/models");
+    if !models_dir.exists() {
+        return;
+    }
+    let mut paths = Vec::new();
+    let collect = |dir: &Path, out: &mut Vec<std::path::PathBuf>| {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                        if ext == "aegon" || ext == "gguf" {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+    };
+    collect(models_dir, &mut paths);
+    collect(&models_dir.join("unsloth"), &mut paths);
+    collect(&models_dir.join("qwen4-35b-a3b-q2k"), &mut paths);
+    paths.sort();
+
+    eprintln!("\n=== Hexagon KV Sizing Table (metadata-only) ===");
+    for p in paths {
+        let name = p.strip_prefix(models_dir).unwrap_or(&p).display().to_string();
+        let Ok(ws) = WeightSource::open(&p) else {
+            eprintln!("| {name} | open failed |");
+            continue;
+        };
+        let arch = ws.arch();
+        match arch {
+            ModelArch::Gemma4 => {
+                let cfg = ws.load_gemma4_config().unwrap();
+                let first_shared = cfg.first_kv_shared_layer();
+                let n_full = (0..first_shared)
+                    .filter(|&l| cfg.layer_types[l] == aegon_core::config::LayerType::Full)
+                    .count();
+                let bpt_fp = n_full * 2 * cfg.num_key_value_heads * cfg.global_head_dim * 2;
+                let bpt_q8 = n_full * 2 * (cfg.num_key_value_heads * cfg.global_head_dim + cfg.num_key_value_heads * (cfg.global_head_dim / 32) * 2);
+                let c_fp = gemma4_dsp::max_hexagon_ctx(&ws, KvFormat::F16, 0);
+                let c_q8 = gemma4_dsp::max_hexagon_ctx(&ws, KvFormat::Q8G32, 0);
+                let lm_fp = gemma4_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::F16);
+                let lm_q8 = gemma4_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32);
+                eprintln!("| {name} | Gemma4 | {bpt_fp} B/tok (F16) | {bpt_q8} B/tok (Q8) | fp={c_fp:?} | q8={c_q8:?} | lm_fp={lm_fp:?}, lm_q8={lm_q8:?} | - |");
+            }
+            ModelArch::Qwen35 | ModelArch::GqaDense => {
+                let cfg = ws.load_qwen35_config().unwrap();
+                let n_full = (0..cfg.num_hidden_layers)
+                    .filter(|&l| cfg.layer_kind(l) == aegon_core::config::DenseLayerKind::FullAttn)
+                    .count();
+                let bpt_fp = n_full * 2 * cfg.num_key_value_heads * cfg.head_dim * 2;
+                let bpt_q8 = n_full * 2 * (cfg.num_key_value_heads * cfg.head_dim + cfg.num_key_value_heads * (cfg.head_dim / 32) * 2);
+                let c_fp = qwen35_dsp::max_hexagon_ctx(&ws, KvFormat::F16, 0);
+                let c_q8 = qwen35_dsp::max_hexagon_ctx(&ws, KvFormat::Q8G32, 0);
+                let lm_fp = qwen35_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::F16);
+                let lm_q8 = qwen35_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32);
+                let moe_str = if cfg.moe.is_some() && c_q8.is_ok() {
+                    let mut parts = Vec::new();
+                    for &ctx in &[2048usize, 4096, 8192, 16384, 32768] {
+                        let s_q8 = qwen35_dsp::estimate_qwen35_moe_expert_slots(&ws, ctx, KvFormat::Q8G32)
+                            .ok()
+                            .flatten()
+                            .map(|(s, tot, _)| format!("{s}/{tot}"))
+                            .unwrap_or_else(|| "-".into());
+                        let s_fp = qwen35_dsp::estimate_qwen35_moe_expert_slots(&ws, ctx, KvFormat::F16)
+                            .ok()
+                            .flatten()
+                            .map(|(s, _, _)| format!("{s}"))
+                            .unwrap_or_else(|| "-".into());
+                        parts.push(format!("{}K:{s_q8}(fp:{s_fp})", ctx / 1024));
+                    }
+                    parts.join(", ")
+                } else {
+                    "-".into()
+                };
+                eprintln!("| {name} | {arch:?} | {bpt_fp} B/tok (F16) | {bpt_q8} B/tok (Q8) | fp={c_fp:?} | q8={c_q8:?} | lm_fp={lm_fp:?}, lm_q8={lm_q8:?} | {moe_str} |");
+            }
+            ModelArch::Qwen4Moe => {
+                let cfg = ws.load_qwen4_moe_config().unwrap();
+                let n_full = (0..cfg.num_hidden_layers).filter(|&l| !cfg.is_recurrent(l)).count();
+                let bpt_fp = n_full * 2 * cfg.num_key_value_heads * cfg.head_dim * 4;
+                let bpt_q8 = n_full * 2 * (cfg.num_key_value_heads * cfg.head_dim + cfg.num_key_value_heads * (cfg.head_dim / 32) * 2);
+                let c_fp = max_hexagon_ctx(&ws, KvFormat::F16, 0);
+                let c_q8 = max_hexagon_ctx(&ws, KvFormat::Q8G32, 0);
+                let lm_fp = aegon_hexagon::qwen4_moe_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::F16);
+                let lm_q8 = aegon_hexagon::qwen4_moe_dsp::dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32);
+                let mut parts = Vec::new();
+                for &ctx in &[2048usize, 4096, 8192, 16384, 32768] {
+                    let s_q8 = estimate_qwen4_moe_expert_slots(&ws, ctx, KvFormat::Q8G32)
+                        .map(|(s, tot, _)| format!("{s}/{tot}"))
+                        .unwrap_or_else(|_| "-".into());
+                    let s_fp = estimate_qwen4_moe_expert_slots(&ws, ctx, KvFormat::F16)
+                        .map(|(s, _, _)| format!("{s}"))
+                        .unwrap_or_else(|_| "-".into());
+                    parts.push(format!("{}K:{s_q8}(fp:{s_fp})", ctx / 1024));
+                }
+                eprintln!("| {name} | Qwen4Moe | {bpt_fp} B/tok (F32) | {bpt_q8} B/tok (Q8) | fp={c_fp:?} | q8={c_q8:?} | lm_fp={lm_fp:?}, lm_q8={lm_q8:?} | {} |", parts.join(", "));
+            }
+        }
+    }
+}

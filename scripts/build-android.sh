@@ -22,14 +22,31 @@ echo "=== Building Hexagon v75 DSP skeleton (upstream LLVM) ==="
   -o "${OUT_DIR}/libaegon_dsp_skel.so"
 
 echo "=== Cross-compiling Rust tools (aarch64-linux-android) ==="
-"${HOME}/.cargo/bin/cargo" build --locked \
+CARGO_BIN="${CARGO:-$(command -v cargo || echo "${HOME}/.cargo/bin/cargo")}"
+if [[ -z "${CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER:-}" ]]; then
+  NDK_ROOT="${ANDROID_NDK_ROOT:-${ANDROID_NDK_HOME:-}}"
+  if [[ -z "${NDK_ROOT}" ]]; then
+    SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-${HOME}/Android/Sdk}}"
+    if [[ -d "${SDK_ROOT}/ndk" ]]; then
+      NDK_ROOT="$(ls -1d "${SDK_ROOT}"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+  fi
+  if [[ -n "${NDK_ROOT}" ]]; then
+    HOST_TAG="$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64"
+    NDK_BIN="${NDK_ROOT}/toolchains/llvm/prebuilt/${HOST_TAG}/bin"
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${NDK_BIN}/aarch64-linux-android34-clang"
+    export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="${NDK_BIN}/llvm-ar"
+  fi
+fi
+
+"${CARGO_BIN}" build --locked \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   --target aarch64-linux-android \
   --release --bins -p aegon-core -p aegon-abi -p aegon-hexagon \
   --target-dir "${TARGET_DIR}"
 
 echo "=== Cross-compiling Rust libaegon.so with DT_SONAME (aarch64-linux-android) ==="
-"${HOME}/.cargo/bin/cargo" rustc --locked \
+"${CARGO_BIN}" rustc --locked \
   --manifest-path "${ROOT_DIR}/Cargo.toml" \
   --target aarch64-linux-android \
   --release -p aegon-abi --lib \

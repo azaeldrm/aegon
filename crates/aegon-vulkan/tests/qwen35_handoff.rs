@@ -5,9 +5,9 @@ use std::time::Instant;
 use aegon_core::config::Qwen35Config;
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::handoff::{
-    HandoffPhaseTimings, HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
-    VhfLayerRef, VhfTransferView, copy_kv_remap, f16_head_major_to_q8g32, f32_to_f16_fast,
-    pack_f16_to_vhf_bytes, q8g32_to_f16_head_major,
+    HandoffPhaseTimings, HandoffState, KvFormat, KvLayerF16, KvStateHandoff, LayerState,
+    RecurrentLayerState, VhfLayerRef, VhfTransferView, copy_kv_remap, f16_head_major_to_q8g32,
+    f32_to_f16_fast, pack_f16_to_vhf_bytes, q8g32_to_f16_head_major,
 };
 use aegon_core::quant::f16_to_f32;
 use aegon_core::weights::WeightSource;
@@ -346,13 +346,18 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     let hex_roundtripped = hexagon_byte_layout_roundtrip(&model.cfg, 2048, &exported);
     assert_handoff_live_bit_exact(&exported, &hex_roundtripped);
 
-    // Verify GPU Vhf export matches CPU reference exporter + pack_f16_to_vhf_bytes BIT FOR BIT
+    // Verify GPU Vhf (FP16) export matches CPU reference exporter + pack_f16_to_vhf_bytes BIT FOR BIT
     // and GPU Vhf import into cap=2048 produces exact 0.0 logit diff across 16 decode steps!
     assert!(sess_b.supports_vhf_handoff());
     let mut sess_gpu = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
-    let dst_specs = sess_gpu.vhf_layer_specs();
+    let dst_specs_q8 = sess_gpu.vhf_layer_specs().unwrap();
+    assert!(dst_specs_q8.iter().flatten().all(|sp| sp.format == KvFormat::Q8G32));
+    let dst_specs_f16: Vec<_> = dst_specs_q8
+        .iter()
+        .map(|o| o.map(|mut sp| { sp.format = KvFormat::F16; sp }))
+        .collect();
     sess_b
-        .export_vhf_with(dst_specs.as_deref(), &mut |view| {
+        .export_vhf_with(Some(&dst_specs_f16), &mut |view| {
             assert_eq!(view.arch, "qwen35");
             assert_eq!(view.pos, prompt.len());
             assert_eq!(view.layers.len(), model.cfg.num_hidden_layers);
@@ -426,6 +431,144 @@ fn qwen35_2b_vulkan_handoff_gpu_roundtrip_and_cpu_parity() {
     assert_eq!(gpu_step1_diff, 0.0, "Qwen3.5 GPU Vhf import step1 logit diff != 0: {gpu_step1_diff}");
     assert_eq!(gpu_tokens, a_tokens, "Qwen3.5 GPU Vhf imported tokens diverged");
     drop(sess_gpu);
+
+    // Verify Q8_G32 path: export_state_q8 -> import_state(KvQ8) AND GPU Q8 view (cap=8192 -> cap=2048)
+    assert!(sess_b.accepts_q8_state());
+    let mut exported_q8 = HandoffState::default();
+    assert!(sess_b.export_state_q8(&mut exported_q8).unwrap());
+    assert_eq!(exported_q8.pos, prompt.len());
+
+    // Mixed dst_specs formats must error
+    let mut mixed_specs = dst_specs_q8.clone();
+    let kv_indices: Vec<usize> = mixed_specs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.as_ref().map(|_| i))
+        .collect();
+    if kv_indices.len() >= 2 {
+        mixed_specs[kv_indices[0]].as_mut().unwrap().format = KvFormat::F16;
+        mixed_specs[kv_indices[1]].as_mut().unwrap().format = KvFormat::Q8G32;
+        assert!(
+            sess_b
+                .export_vhf_with(Some(&mixed_specs), &mut |_| Ok(Some(HandoffPhaseTimings::default())))
+                .is_err(),
+            "Qwen3.5 mixed dst_specs formats must error"
+        );
+    }
+
+    let mut sess_gpu_q8 = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
+    sess_b
+        .export_vhf_with(Some(&dst_specs_q8), &mut |view| {
+            assert_eq!(view.arch, "qwen35");
+            assert_eq!(view.pos, prompt.len());
+            for (l, (vl, cl)) in view.layers.iter().zip(exported_q8.layers.iter()).enumerate() {
+                match (vl, cl) {
+                    (
+                        VhfLayerRef::KvQ8 {
+                            n_kv,
+                            head_dim,
+                            head_stride_slots,
+                            live_slots,
+                            k,
+                            v,
+                            k_sc,
+                            v_sc,
+                            ..
+                        },
+                        LayerState::KvQ8(ckv),
+                    ) => {
+                        assert_eq!(*live_slots, view.pos);
+                        let k_sc_ref = unsafe {
+                            std::slice::from_raw_parts(ckv.k_sc.as_ptr() as *const u8, ckv.k_sc.len() * 2)
+                        };
+                        let v_sc_ref = unsafe {
+                            std::slice::from_raw_parts(ckv.v_sc.as_ptr() as *const u8, ckv.v_sc.len() * 2)
+                        };
+                        for h in 0..*n_kv {
+                            for p in 0..view.pos {
+                                let cqo = (h * ckv.cap + p) * head_dim;
+                                let vqo = (h * head_stride_slots + p) * head_dim;
+                                let cso = (h * ckv.cap + p) * (head_dim / 16);
+                                let vso = (h * head_stride_slots + p) * (head_dim / 16);
+                                assert_eq!(&k[vqo..vqo + head_dim], &ckv.k[cqo..cqo + head_dim], "GPU Q8 K mismatch l={l} h={h} p={p}");
+                                assert_eq!(&v[vqo..vqo + head_dim], &ckv.v[cqo..cqo + head_dim], "GPU Q8 V mismatch l={l} h={h} p={p}");
+                                assert_eq!(&k_sc[vso..vso + head_dim / 16], &k_sc_ref[cso..cso + head_dim / 16], "GPU Q8 K_sc mismatch l={l} h={h} p={p}");
+                                assert_eq!(&v_sc[vso..vso + head_dim / 16], &v_sc_ref[cso..cso + head_dim / 16], "GPU Q8 V_sc mismatch l={l} h={h} p={p}");
+                            }
+                        }
+                    }
+                    (
+                        VhfLayerRef::Recurrent { conv_bytes, s_bytes },
+                        LayerState::Recurrent(cr),
+                    ) => {
+                        let ref_cb = unsafe { std::slice::from_raw_parts(cr.conv.as_ptr() as *const u8, cr.conv.len() * 4) };
+                        let ref_sb = unsafe { std::slice::from_raw_parts(cr.s.as_ptr() as *const u8, cr.s.len() * 4) };
+                        assert_eq!(*conv_bytes, ref_cb, "GPU Q8 DeltaNet conv mismatch l={l}");
+                        assert_eq!(*s_bytes, ref_sb, "GPU Q8 DeltaNet S mismatch l={l}");
+                    }
+                    _ => panic!("layer variant mismatch at {l}"),
+                }
+            }
+            sess_gpu_q8.import_vhf(view)
+        })
+        .expect("qwen35 gpu q8 export+import")
+        .expect("qwen35 gpu q8 active");
+    // Re-export and check byte-identical live rows!
+    let mut re_gpu_q8 = HandoffState::default();
+    assert!(sess_gpu_q8.export_state_q8(&mut re_gpu_q8).unwrap());
+    for (l, (la, lb)) in exported_q8.layers.iter().zip(re_gpu_q8.layers.iter()).enumerate() {
+        match (la, lb) {
+            (LayerState::KvQ8(ka), LayerState::KvQ8(kb)) => {
+                assert_eq!(ka.k, kb.k, "GPU Q8 roundtrip K mismatch l={l}");
+                assert_eq!(ka.v, kb.v, "GPU Q8 roundtrip V mismatch l={l}");
+                assert_eq!(ka.k_sc, kb.k_sc, "GPU Q8 roundtrip K_sc mismatch l={l}");
+                assert_eq!(ka.v_sc, kb.v_sc, "GPU Q8 roundtrip V_sc mismatch l={l}");
+            }
+            (LayerState::Recurrent(ra), LayerState::Recurrent(rb)) => {
+                assert_eq!(ra.conv, rb.conv, "GPU Q8 roundtrip conv l={l}");
+                assert_eq!(ra.s, rb.s, "GPU Q8 roundtrip s l={l}");
+            }
+            _ => panic!("variant mismatch at {l}"),
+        }
+    }
+    let mut gpu_q8_tokens = Vec::with_capacity(16);
+    let mut gpu_q8_step1_diff = 0.0f32;
+    let mut cur_gq = argmax(&sess_gpu_q8.logits) as u32;
+    for step in 0..16 {
+        sess_gpu_q8.forward_token(cur_gq, true).unwrap();
+        if step == 0 {
+            gpu_q8_step1_diff = max_abs_diff(&a_step1_logits, &sess_gpu_q8.logits);
+        }
+        cur_gq = argmax(&sess_gpu_q8.logits) as u32;
+        gpu_q8_tokens.push(cur_gq);
+    }
+    assert_eq!(gpu_q8_step1_diff, 0.0, "Qwen3.5 GPU Q8 import step1 logit diff != 0: {gpu_q8_step1_diff}");
+    assert_eq!(gpu_q8_tokens, a_tokens, "Qwen3.5 GPU Q8 imported tokens diverged");
+    drop(sess_gpu_q8);
+
+    // CPU export_state_q8 -> import_state(KvQ8) into cap=2048
+    let mut sess_cpu_q8 = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
+    sess_cpu_q8.import_state(&exported_q8).unwrap();
+    if kv_indices.len() >= 2 {
+        let mut mixed_st = exported.clone();
+        mixed_st.layers[kv_indices[1]] = exported_q8.layers[kv_indices[1]].clone();
+        assert!(sess_cpu_q8.import_state(&mixed_st).is_err(), "mixed Kv/KvQ8 must error");
+        assert_eq!(sess_cpu_q8.pos, prompt.len());
+    }
+    let mut cpu_q8_tokens = Vec::with_capacity(16);
+    let mut cpu_q8_step1_diff = 0.0f32;
+    let mut cur_cq = argmax(&sess_cpu_q8.logits) as u32;
+    for step in 0..16 {
+        sess_cpu_q8.forward_token(cur_cq, true).unwrap();
+        if step == 0 {
+            cpu_q8_step1_diff = max_abs_diff(&a_step1_logits, &sess_cpu_q8.logits);
+        }
+        cur_cq = argmax(&sess_cpu_q8.logits) as u32;
+        cpu_q8_tokens.push(cur_cq);
+    }
+    assert_eq!(cpu_q8_step1_diff, 0.0, "Qwen3.5 CPU Q8 import step1 logit diff != 0: {cpu_q8_step1_diff}");
+    assert_eq!(cpu_q8_tokens, a_tokens, "Qwen3.5 CPU Q8 imported tokens diverged");
+    drop(sess_cpu_q8);
 
     // Fresh Session C (cap=2048 < 8192): import_state -> verify DeltaNet bit-exact -> greedy-decode 16
     let mut sess_c = Qwen35VulkanSession::new(Arc::clone(&model), 2048).unwrap();
@@ -560,10 +703,14 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
     cpu_exp.sort_by(|a, b| a.total_cmp(b));
     cpu_imp.sort_by(|a, b| a.total_cmp(b));
 
-    // Warm GPU Vhf path (median of 3)
-    let dst_specs = sess_dst.vhf_layer_specs();
-    sess_src
-        .export_vhf_with(dst_specs.as_deref(), &mut |view| sess_dst.import_vhf(view))
+    // Warm GPU Vhf (FP16) path (median of 3)
+    let dst_specs_q8 = sess_dst.vhf_layer_specs().unwrap();
+    let dst_specs_f16: Vec<_> = dst_specs_q8
+        .iter()
+        .map(|o| o.map(|mut sp| { sp.format = KvFormat::F16; sp }))
+        .collect();
+    let (_, gpu_f16_bytes) = sess_src
+        .export_vhf_with(Some(&dst_specs_f16), &mut |view| sess_dst.import_vhf(view))
         .unwrap()
         .unwrap();
     let mut gpu_exp = [0.0f64; 3];
@@ -575,7 +722,7 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
         let mut imp_only = 0.0f64;
         let t0 = Instant::now();
         let (comb, _) = sess_src
-            .export_vhf_with(dst_specs.as_deref(), &mut |view| {
+            .export_vhf_with(Some(&dst_specs_f16), &mut |view| {
                 exp_only = t0.elapsed().as_secs_f64() * 1e3;
                 let t_i = Instant::now();
                 let ph = sess_dst.import_vhf(view)?;
@@ -599,6 +746,61 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
     gpu_exp.sort_by(|a, b| a.total_cmp(b));
     gpu_imp.sort_by(|a, b| a.total_cmp(b));
 
+    // Warm GPU Q8 path (median of 3)
+    let (_, gpu_q8_bytes) = sess_src
+        .export_vhf_with(Some(&dst_specs_q8), &mut |view| sess_dst.import_vhf(view))
+        .unwrap()
+        .unwrap();
+    let mut gpu_q8_exp = [0.0f64; 3];
+    let mut gpu_q8_imp = [0.0f64; 3];
+    let mut gpu_q8_exp_ph = HandoffPhaseTimings::default();
+    let mut gpu_q8_imp_ph = HandoffPhaseTimings::default();
+    for i in 0..3 {
+        let mut exp_only = 0.0f64;
+        let mut imp_only = 0.0f64;
+        let t0 = Instant::now();
+        let (comb, _) = sess_src
+            .export_vhf_with(Some(&dst_specs_q8), &mut |view| {
+                exp_only = t0.elapsed().as_secs_f64() * 1e3;
+                let t_i = Instant::now();
+                let ph = sess_dst.import_vhf(view)?;
+                imp_only = t_i.elapsed().as_secs_f64() * 1e3;
+                Ok(ph)
+            })
+            .unwrap()
+            .unwrap();
+        gpu_q8_exp[i] = exp_only;
+        gpu_q8_imp[i] = imp_only;
+        if i == 1 {
+            gpu_q8_imp_ph = sess_dst.last_handoff_phases();
+            gpu_q8_exp_ph = HandoffPhaseTimings {
+                gpu_ms: (comb.gpu_ms - gpu_q8_imp_ph.gpu_ms).max(0.0),
+                memcpy_ms: (comb.memcpy_ms - gpu_q8_imp_ph.memcpy_ms).max(0.0),
+                sync_ms: (comb.sync_ms - gpu_q8_imp_ph.sync_ms).max(0.0),
+                used_gpu: true,
+            };
+        }
+    }
+    gpu_q8_exp.sort_by(|a, b| a.total_cmp(b));
+    gpu_q8_imp.sort_by(|a, b| a.total_cmp(b));
+
+    // Warm CPU Q8 path (median of 3)
+    let mut state_q8 = HandoffState::default();
+    sess_src.export_state_q8(&mut state_q8).unwrap();
+    sess_dst.import_state(&state_q8).unwrap();
+    let mut cpu_q8_exp = [0.0f64; 3];
+    let mut cpu_q8_imp = [0.0f64; 3];
+    for i in 0..3 {
+        let t0 = Instant::now();
+        sess_src.export_state_q8(&mut state_q8).unwrap();
+        cpu_q8_exp[i] = t0.elapsed().as_secs_f64() * 1e3;
+        let t1 = Instant::now();
+        sess_dst.import_state(&state_q8).unwrap();
+        cpu_q8_imp[i] = t1.elapsed().as_secs_f64() * 1e3;
+    }
+    cpu_q8_exp.sort_by(|a, b| a.total_cmp(b));
+    cpu_q8_imp.sort_by(|a, b| a.total_cmp(b));
+
     let n_full = (0..model.cfg.num_hidden_layers).filter(|&l| model.cfg.is_full_attention(l)).count();
     let n_dn = model.cfg.num_hidden_layers - n_full;
     let kv_f16_bytes = n_full * 2 * model.cfg.num_key_value_heads * 2048 * model.cfg.head_dim * 2;
@@ -608,7 +810,7 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
         * 4;
 
     eprintln!(
-        "[{label} VK 2K] prefill_2048={prefill_ms:.1}ms | CPU export={:.2}ms (conv={:.2}) import={:.2}ms (conv={:.2}) | GPU-Vhf export={:.2}ms (gpu={:.2}, sync={:.2}) import={:.2}ms (gpu={:.2}, memcpy={:.2}, sync={:.2}) | kv_f16={:.2}MiB dn={:.2}MiB payload={:.2}MiB",
+        "[{label} VK 2K] prefill_2048={prefill_ms:.1}ms | FP16: CPU export={:.2}ms (conv={:.2}) import={:.2}ms (conv={:.2}) | GPU-Vhf export={:.2}ms (gpu={:.2}, sync={:.2}) import={:.2}ms (gpu={:.2}, memcpy={:.2}, sync={:.2}) | payload={:.2}MiB (view={:.2}MiB, kv_f16={:.2}MiB, dn={:.2}MiB)\n[{label} VK 2K] Q8  : CPU export={:.2}ms import={:.2}ms | GPU-Q8 export={:.2}ms (gpu={:.2}, sync={:.2}) import={:.2}ms (gpu={:.2}, memcpy={:.2}, sync={:.2}) | payload_q8={:.2}MiB (view={:.2}MiB)",
         cpu_exp[1],
         cpu_exp_ph.memcpy_ms,
         cpu_imp[1],
@@ -620,9 +822,21 @@ fn run_qwen35_2k_timing(model_path: &str, label: &str) {
         gpu_imp_ph.gpu_ms,
         gpu_imp_ph.memcpy_ms,
         gpu_imp_ph.sync_ms,
+        state.payload_bytes() as f64 / (1024.0 * 1024.0),
+        gpu_f16_bytes as f64 / (1024.0 * 1024.0),
         kv_f16_bytes as f64 / (1024.0 * 1024.0),
         dn_bytes as f64 / (1024.0 * 1024.0),
-        state.payload_bytes() as f64 / (1024.0 * 1024.0),
+        cpu_q8_exp[1],
+        cpu_q8_imp[1],
+        gpu_q8_exp[1],
+        gpu_q8_exp_ph.gpu_ms,
+        gpu_q8_exp_ph.sync_ms,
+        gpu_q8_imp[1],
+        gpu_q8_imp_ph.gpu_ms,
+        gpu_q8_imp_ph.memcpy_ms,
+        gpu_q8_imp_ph.sync_ms,
+        state_q8.payload_bytes() as f64 / (1024.0 * 1024.0),
+        gpu_q8_bytes as f64 / (1024.0 * 1024.0),
     );
     assert_eq!(sess_dst.pos, 2048);
 }
@@ -635,4 +849,185 @@ fn qwen35_2b_vulkan_2k_handoff_timing() {
 #[test]
 fn qwen35_4b_vulkan_2k_handoff_timing() {
     run_qwen35_2k_timing(QWEN35_4B_PATH, "Qwen3.5-4B");
+}
+
+#[test]
+fn qwen4_moe_vulkan_q8_state_handoff_roundtrip() {
+    use aegon_core::config::Qwen4MoeConfig;
+    use aegon_core::format::{AegonWriter, ArchId, DType, ExpertDType};
+    use aegon_core::quant::{
+        q4_row_stride_bytes, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
+        quantize_row_packed_q4_g32,
+    };
+    use aegon_core::tokenizer::AegonTokenizer;
+    use aegon_vulkan::qwen4_moe_vk::{Qwen4MoeVulkanModel, Qwen4MoeVulkanSession};
+    use aegon_vulkan::vk::VkContext;
+
+    if VkContext::new().is_err() {
+        eprintln!("[skip] qwen4_moe_vulkan_q8_state_handoff_roundtrip: no Vulkan device");
+        return;
+    }
+
+    let hs = 64usize;
+    let hc = 2usize;
+    let hc_hs = hs * hc;
+    let hc_lr = 64usize;
+    let inter = 64usize;
+    let n_layers = 2usize;
+    let n_experts = 4usize;
+    let topk = 2usize;
+    let vocab = 16usize;
+
+    let cfg = Qwen4MoeConfig {
+        vocab_size: vocab,
+        hidden_size: hs,
+        num_hidden_layers: n_layers,
+        hc_count: hc,
+        hc_lowrank: hc_lr,
+        num_attention_heads: 2,
+        num_key_value_heads: 1,
+        head_dim: 64,
+        rotary_dim: 64,
+        rope_theta: 10000.0,
+        rms_norm_eps: 1e-6,
+        recurrent_layers: vec![false, false],
+        indexer_n_heads: 1,
+        indexer_head_dim: 32,
+        indexer_budget: 64,
+        indexer_compress_ratio: 4,
+        ssm_conv_kernel: 4,
+        ssm_state_size: 32,
+        ssm_num_k_heads: 2,
+        ssm_num_v_heads: 2,
+        ssm_inner_size: 64,
+        num_experts: n_experts,
+        num_experts_per_tok: topk,
+        moe_intermediate_size: inter,
+        shared_expert_intermediate_size: inter,
+        ple_layers: vec![],
+        ple_ngram_size: 3,
+        ple_heads_per_ngram: 2,
+        ple_head_dim: 32,
+        ple_conv_kernel: 4,
+        ple_eos_token_id: 1,
+        ple_layer_multipliers: vec![],
+        ple_head_offsets: vec![],
+        ple_head_vocab_sizes: vec![],
+        tie_word_embeddings: false,
+        eos_token_ids: vec![1],
+    };
+    let tok = AegonTokenizer {
+        vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+        token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+        merges: std::collections::HashMap::new(),
+        special_tokens: vec![],
+        byte_tokens: [0u32; 256],
+        bos_id: 0,
+        eos_id: 1,
+        is_gpt2_byte_bpe: true,
+        add_bos_default: false,
+        pre_tokenizer: aegon_core::tokenizer::PreTokenizer::LegacyQwenGpt2,
+    };
+    let mut rng = Lcg(42);
+    let mut gen_vec = |n: usize, scale: f32| -> Vec<f32> {
+        (0..n).map(|_| rng.f32() * scale).collect()
+    };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let path = std::env::temp_dir().join(format!(
+        "aegon_vk_q4m_q8handoff_{}.aegon",
+        std::process::id()
+    ));
+    {
+        let mut wr = AegonWriter::create(&path, ArchId::QwenMoE, &cfg.to_json_bytes(), &tok.to_bytes()).unwrap();
+        let emb_vals = gen_vec(vocab * hs, 1.0);
+        let rs = q4_row_stride_bytes(hs);
+        let mut emb_out = vec![0u8; vocab * rs];
+        for r in 0..vocab {
+            quantize_row_packed_q4_g32(&emb_vals[r * hs..(r + 1) * hs], &mut emb_out[r * rs..(r + 1) * rs]);
+        }
+        wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &emb_out).unwrap();
+        wr.add_tensor("output.weight", DType::Q4G32, &[vocab as u64, hs as u64], &quantize_matrix_q4_g32(&gen_vec(vocab * hs, 0.4), vocab, hs)).unwrap();
+        wr.add_tensor("output_hc_norm.weight", DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+        wr.add_tensor("output_hc_down.weight", DType::Q4G32, &[hc_lr as u64, hc_hs as u64], &quantize_matrix_q4_g32(&gen_vec(hc_lr * hc_hs, 0.4), hc_lr, hc_hs)).unwrap();
+        wr.add_tensor("output_hc_up.weight", DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &quantize_matrix_q4_g32(&gen_vec(hc_hs * hc_lr, 0.4), hc_hs, hc_lr)).unwrap();
+        for l in 0..n_layers {
+            let p = format!("blk.{l}");
+            wr.add_tensor(&format!("{p}.hc_attn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor(&format!("{p}.hc_attn_down_inject.weight"), DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &quantize_matrix_q4_g32(&gen_vec((hc_lr + hc) * hc_hs, 0.4), hc_lr + hc, hc_hs)).unwrap();
+            wr.add_tensor(&format!("{p}.hc_attn_up.weight"), DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &quantize_matrix_q4_g32(&gen_vec(hc_hs * hc_lr, 0.4), hc_hs, hc_lr)).unwrap();
+            wr.add_tensor(&format!("{p}.attn_q.weight"), DType::Q4G32, &[256, hs as u64], &quantize_matrix_q4_g32(&gen_vec(256 * hs, 0.4), 256, hs)).unwrap();
+            wr.add_tensor(&format!("{p}.attn_k.weight"), DType::Q4G32, &[64, hs as u64], &quantize_matrix_q4_g32(&gen_vec(64 * hs, 0.4), 64, hs)).unwrap();
+            wr.add_tensor(&format!("{p}.attn_v.weight"), DType::Q4G32, &[64, hs as u64], &quantize_matrix_q4_g32(&gen_vec(64 * hs, 0.4), 64, hs)).unwrap();
+            wr.add_tensor(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, 128], &quantize_matrix_q4_g32(&gen_vec(hs * 128, 0.4), hs, 128)).unwrap();
+            wr.add_tensor(&format!("{p}.attn_q_norm.weight"), DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+            wr.add_tensor(&format!("{p}.attn_k_norm.weight"), DType::F32, &[64], &f32_bytes(&vec![1.0; 64])).unwrap();
+            wr.add_tensor(&format!("{p}.hc_ffn_norm.weight"), DType::F32, &[hc_hs as u64], &f32_bytes(&vec![1.0; hc_hs])).unwrap();
+            wr.add_tensor(&format!("{p}.hc_ffn_down_inject.weight"), DType::Q4G32, &[(hc_lr + hc) as u64, hc_hs as u64], &quantize_matrix_q4_g32(&gen_vec((hc_lr + hc) * hc_hs, 0.4), hc_lr + hc, hc_hs)).unwrap();
+            wr.add_tensor(&format!("{p}.hc_ffn_up.weight"), DType::Q4G32, &[hc_hs as u64, hc_lr as u64], &quantize_matrix_q4_g32(&gen_vec(hc_hs * hc_lr, 0.4), hc_hs, hc_lr)).unwrap();
+            wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[n_experts as u64, hs as u64], &f32_bytes(&gen_vec(n_experts * hs, 0.35))).unwrap();
+            wr.add_tensor(&format!("{p}.ffn_gate_inp_shexp.weight"), DType::F32, &[hs as u64], &f32_bytes(&gen_vec(hs, 0.2))).unwrap();
+            wr.add_tensor(&format!("{p}.ffn_gate_shexp.weight"), DType::Q4G32, &[inter as u64, hs as u64], &quantize_matrix_q4_g32(&gen_vec(inter * hs, 0.4), inter, hs)).unwrap();
+            wr.add_tensor(&format!("{p}.ffn_up_shexp.weight"), DType::Q4G32, &[inter as u64, hs as u64], &quantize_matrix_q4_g32(&gen_vec(inter * hs, 0.4), inter, hs)).unwrap();
+            wr.add_tensor(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, inter as u64], &quantize_matrix_q4_g32(&gen_vec(hs * inter, 0.4), hs, inter)).unwrap();
+            let stride = ExpertDType::Q3G32.record_bytes(hs, inter);
+            let mut blob = Vec::new();
+            for _ in 0..n_experts {
+                blob.extend_from_slice(&quantize_matrix_q3_g32(&gen_vec(inter * hs, 0.4), inter, hs));
+                blob.extend_from_slice(&quantize_matrix_q3_g32(&gen_vec(inter * hs, 0.4), inter, hs));
+                blob.extend_from_slice(&quantize_matrix_q3_g32(&gen_vec(hs * inter, 0.4), hs, inter));
+            }
+            wr.add_tensor(&ExpertDType::Q3G32.tensor_name(l), DType::Q3G32, &[n_experts as u64, stride as u64], &blob).unwrap();
+        }
+        wr.finish().unwrap();
+    }
+
+    let model = Arc::new(Qwen4MoeVulkanModel::load(WeightSource::open(&path).unwrap(), 64).unwrap());
+    let _ = std::fs::remove_file(&path);
+    let prompt = [2u32, 5, 7, 3, 11, 4, 9, 6, 13, 8];
+
+    // Reference session
+    let mut sess_a = Qwen4MoeVulkanSession::new(Arc::clone(&model), 64, 2).unwrap();
+    sess_a.prefill_tokens(&prompt).unwrap();
+    let tok0 = argmax(&sess_a.logits) as u32;
+    let ref_step0 = sess_a.logits.clone();
+    sess_a.forward_token(tok0, true).unwrap();
+    let ref_step1 = sess_a.logits.clone();
+
+    // Export Q8 from cap=64, import into cap=32, verify byte-identical re-export + 0.0 logit diff!
+    let mut sess_b = Qwen4MoeVulkanSession::new(Arc::clone(&model), 64, 2).unwrap();
+    assert!(sess_b.accepts_q8_state());
+    sess_b.prefill_tokens(&prompt).unwrap();
+    let mut st_q8 = HandoffState::default();
+    assert!(sess_b.export_state_q8(&mut st_q8).unwrap());
+    assert_eq!(st_q8.pos, prompt.len());
+    for l in 0..n_layers {
+        let LayerState::KvQ8(kv) = &st_q8.layers[l] else { panic!("expected KvQ8 at l={l}") };
+        assert_eq!(kv.cap, prompt.len());
+    }
+
+    let mut sess_c = Qwen4MoeVulkanSession::new(Arc::clone(&model), 32, 2).unwrap();
+    sess_c.import_state(&st_q8).unwrap();
+    assert_eq!(max_abs_diff(&sess_c.logits, &ref_step0), 0.0);
+    let mut st_q8_re = HandoffState::default();
+    assert!(sess_c.export_state_q8(&mut st_q8_re).unwrap());
+    for l in 0..n_layers {
+        let (LayerState::KvQ8(ka), LayerState::KvQ8(kb)) = (&st_q8.layers[l], &st_q8_re.layers[l]) else { unreachable!() };
+        assert_eq!(ka.k, kb.k, "Qwen4 Q8 K mismatch l={l}");
+        assert_eq!(ka.v, kb.v, "Qwen4 Q8 V mismatch l={l}");
+        assert_eq!(ka.k_sc, kb.k_sc, "Qwen4 Q8 K_sc mismatch l={l}");
+        assert_eq!(ka.v_sc, kb.v_sc, "Qwen4 Q8 V_sc mismatch l={l}");
+    }
+    sess_c.forward_token(tok0, true).unwrap();
+    assert_eq!(max_abs_diff(&sess_c.logits, &ref_step1), 0.0, "Qwen4 Q8 step1 logit diff != 0");
+
+    // FP16 export_state -> import_state still works, and mixed Kv/KvQ8 is rejected
+    let mut st_f16 = HandoffState::default();
+    sess_b.export_state(&mut st_f16).unwrap();
+    let mut mixed = st_f16.clone();
+    mixed.layers[1] = st_q8.layers[1].clone();
+    assert!(sess_c.import_state(&mixed).is_err(), "Qwen4 mixed Kv/KvQ8 must error");
+    let mut sess_d = Qwen4MoeVulkanSession::new(Arc::clone(&model), 32, 2).unwrap();
+    sess_d.import_state(&st_f16).unwrap();
+    sess_d.forward_token(tok0, true).unwrap();
+    assert_eq!(argmax(&sess_d.logits), argmax(&ref_step1));
 }

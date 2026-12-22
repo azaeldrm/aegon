@@ -312,7 +312,7 @@ static int q4p_run_trunk_batch(
     uint32_t pos0 = L->pos;
     uint32_t lflags = L->layer_flags;
     uint32_t std_res = (lflags & Q4_LAYER_FLAG_STD_RESIDUAL) != 0u;
-    uint32_t kv_fp16 = (lflags & Q4_LAYER_FLAG_KV_FP16) != 0u;
+    uint32_t kv_fmt = qwen4_kv_fmt_from_flags(lflags);
     uint32_t qk_norm = (lflags & Q4_LAYER_FLAG_NO_QK_NORM) == 0u;
     uint32_t gated_attn = (lflags & Q4_LAYER_FLAG_UNGATED_ATTN) == 0u;
     uint32_t sig_bias_router = (lflags & Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS) != 0u;
@@ -323,6 +323,10 @@ static int q4p_run_trunk_batch(
     float attn_scale = (L->attention_scale > 0.0f) ? L->attention_scale : (1.0f / dsp_sqrtf((float)hd));
 
     if (hs > 2048u || hc > 4u || (hs & 255u) != 0u || (!std_res && (lr & 255u) != 0u)) return -2;
+    if (!is_shortconv && L->is_full_attn) {
+        uint32_t cap_lim = kv_max_capacity_for_fmt(kv_fmt);
+        if (L->kv_capacity == 0u || L->kv_capacity > cap_lim) return -2;
+    }
     if (D->snap_dsp_va != 0u && batch >= 2u) {
         if (is_shortconv) {
             if (batch > AEGON_TOP2_MAX_B) return -2;
@@ -588,7 +592,7 @@ static int q4p_run_trunk_batch(
         g_ctx.qkv_rope_job.kv_capacity = L->kv_capacity;
         g_ctx.qkv_rope_job.is_sliding = 0u;
         g_ctx.qkv_rope_job.pos0 = pos0;
-        g_ctx.qkv_rope_job.kv_is_fp16 = kv_fp16;
+        g_ctx.qkv_rope_job.kv_fmt = kv_fmt;
         dispatch_current_job();
 
         g_ctx.job_kind = JOB_KIND_ATTN_B;
@@ -608,7 +612,7 @@ static int q4p_run_trunk_batch(
         g_ctx.attn_job.batch = batch;
         g_ctx.attn_job.pos0 = pos0;
         g_ctx.attn_job.sliding_window = 0u;
-        g_ctx.attn_job.kv_is_fp16 = kv_fp16;
+        g_ctx.attn_job.kv_fmt = kv_fmt;
         g_ctx.attn_job.head_gate_buf = NULL;
         dispatch_current_job();
 

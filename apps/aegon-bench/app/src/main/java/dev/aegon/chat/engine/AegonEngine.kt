@@ -31,12 +31,28 @@ data class EngineState(
     val requestedBackend: Backend? = null,
     val activeBackend: Backend? = null,
     val contextLen: Int = AegonEngine.DEFAULT_CONTEXT_LEN,
+    val requestedContextLen: Int = contextLen,
     val speculative: Boolean = true,
     val isGenerating: Boolean = false,
     val hasVision: Boolean = false,
 ) {
     val isLoaded: Boolean
         get() = loadedModelPath != null
+
+    val isContextReduced: Boolean
+        get() = isLoaded && contextLen < requestedContextLen
+
+    fun contextLimitNote(): String? {
+        if (!isContextReduced) return null
+        val backendName = when (activeBackend ?: requestedBackend) {
+            Backend.HEXAGON -> "Hexagon"
+            Backend.HYBRID -> "Hybrid"
+            Backend.VULKAN -> "Vulkan"
+            Backend.CPU -> "CPU"
+            Backend.AUTO, null -> return null
+        }
+        return "This model reads at most $contextLen tokens on $backendName."
+    }
 }
 
 internal interface AegonNativeBridge {
@@ -53,6 +69,7 @@ internal interface AegonNativeBridge {
     fun loadModel(enginePtr: Long, modelPath: String): Long
     fun freeModel(modelPtr: Long)
     fun modelHasVision(modelPtr: Long): Boolean
+    fun modelMaxContext(enginePtr: Long, modelPath: String): Int
     fun createSession(
         modelPtr: Long,
         maxContextLen: Int,
@@ -65,6 +82,7 @@ internal interface AegonNativeBridge {
     fun setDraftModel(sessionPtr: Long, draftDir: String): Int
     fun resetSession(sessionPtr: Long)
     fun destroySession(sessionPtr: Long)
+    fun sessionMaxContext(sessionPtr: Long): Int
     fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray
     fun generate(
         sessionPtr: Long,
@@ -109,6 +127,8 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
         AegonNative.nativeLoadModel(enginePtr, modelPath)
     override fun freeModel(modelPtr: Long) = AegonNative.nativeFreeModel(modelPtr)
     override fun modelHasVision(modelPtr: Long): Boolean = AegonNative.nativeModelHasVision(modelPtr)
+    override fun modelMaxContext(enginePtr: Long, modelPath: String): Int =
+        AegonNative.nativeModelMaxContext(enginePtr, modelPath)
     override fun createSession(
         modelPtr: Long,
         maxContextLen: Int,
@@ -130,6 +150,7 @@ private object DefaultAegonNativeBridge : AegonNativeBridge {
         AegonNative.nativeSetDraftModel(sessionPtr, draftDir)
     override fun resetSession(sessionPtr: Long) = AegonNative.nativeResetSession(sessionPtr)
     override fun destroySession(sessionPtr: Long) = AegonNative.nativeDestroySession(sessionPtr)
+    override fun sessionMaxContext(sessionPtr: Long): Int = AegonNative.nativeSessionMaxContext(sessionPtr)
     override fun tokenize(modelPtr: Long, textUtf8: ByteArray, addBos: Boolean): IntArray =
         AegonNative.nativeTokenize(modelPtr, textUtf8, addBos)
     override fun generate(
@@ -286,14 +307,32 @@ class AegonEngine internal constructor(
             var newModel = 0L
             var newSession = 0L
             try {
+                var effectiveCtx = normalizedCtx
                 newEngine = native.createEngine(
                     backend = backend.nativeCode,
                     numThreads = numThreads,
                     dspLibDir = dspDir?.absolutePath,
                     vkCachePath = vkCachePath,
-                    maxContextLen = normalizedCtx,
+                    maxContextLen = effectiveCtx,
                     speculativeMode = specMode,
                 )
+                if (backend == Backend.HEXAGON || backend == Backend.HYBRID) {
+                    val modelLimit = native.modelMaxContext(newEngine, modelFile.absolutePath)
+                    if (modelLimit > 0 && modelLimit < effectiveCtx) {
+                        effectiveCtx = modelLimit
+                        val oldEngine = newEngine
+                        newEngine = 0L
+                        native.destroyEngine(oldEngine)
+                        newEngine = native.createEngine(
+                            backend = backend.nativeCode,
+                            numThreads = numThreads,
+                            dspLibDir = dspDir?.absolutePath,
+                            vkCachePath = vkCachePath,
+                            maxContextLen = effectiveCtx,
+                            speculativeMode = specMode,
+                        )
+                    }
+                }
                 newModel = native.loadModel(newEngine, modelFile.absolutePath)
 
                 val initialSampling = SamplingConfig(
@@ -304,7 +343,7 @@ class AegonEngine internal constructor(
                 )
                 newSession = native.createSession(
                     modelPtr = newModel,
-                    maxContextLen = normalizedCtx,
+                    maxContextLen = effectiveCtx,
                     temperature = initialSampling.temperature,
                     topP = initialSampling.topP,
                     topK = initialSampling.topK,
@@ -315,6 +354,9 @@ class AegonEngine internal constructor(
                 val stats = native.getStats(newSession)
                 val resolvedBackend = Backend.fromNativeCode(stats.activeBackend)
                 val modelHasVision = native.modelHasVision(newModel)
+                val actualContextLen = native.sessionMaxContext(newSession)
+                    .takeIf { it > 0 }
+                    ?: effectiveCtx
 
                 enginePtr = newEngine
                 modelPtr = newModel
@@ -326,7 +368,8 @@ class AegonEngine internal constructor(
                     loadedModelPath = modelFile.absolutePath,
                     requestedBackend = backend,
                     activeBackend = resolvedBackend,
-                    contextLen = normalizedCtx,
+                    contextLen = actualContextLen,
+                    requestedContextLen = normalizedCtx,
                     speculative = speculative,
                     isGenerating = false,
                     hasVision = modelHasVision,
@@ -617,6 +660,10 @@ class AegonEngine internal constructor(
             seed = desired.seed,
             speculativeMode = speculativeMode(currentState.speculative),
         )
+        val actualContextLen = native.sessionMaxContext(created)
+        if (actualContextLen > 0 && actualContextLen != currentState.contextLen) {
+            _state.value = currentState.copy(contextLen = actualContextLen)
+        }
         sessionPtr.set(created)
         currentSampling = desired
         draftAttemptedForSession = false

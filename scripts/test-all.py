@@ -687,7 +687,7 @@ def main() -> int:
 
     t_wall_start = time.monotonic()
     env = dict(os.environ)
-    cargo_bin = "/home/azael/.cargo/bin"
+    cargo_bin = os.path.expanduser("~/.cargo/bin")
     if os.path.isdir(cargo_bin) and cargo_bin not in env.get("PATH", "").split(":"):
         env["PATH"] = f"{cargo_bin}:{env.get('PATH', '')}"
 

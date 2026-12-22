@@ -362,6 +362,7 @@ pub fn detect_mtp_head_from_weights(
             };
             detect_mtp_head(base, nextn, a.tensors.iter().map(|t| t.name.as_str()))
         }
+        WeightSource::HfSafetensors(_) => None,
     }
 }
 

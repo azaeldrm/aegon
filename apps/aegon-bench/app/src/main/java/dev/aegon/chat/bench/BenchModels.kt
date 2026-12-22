@@ -13,7 +13,7 @@ object BenchPlan {
   const val OUTPUT_TOKENS = 128
   const val NEEDED_TOKENS = PROMPT_TOKENS + OUTPUT_TOKENS
 
-  /** The longest context the NPU offers, so every processor is set up alike. Chat's own setting is not used. */
+  /** Fixed context window for the benchmark run so every processor is set up alike. Chat's own setting is not used. */
   const val CONTEXT_TOKENS = 2048
   const val SEED = 42L
 }

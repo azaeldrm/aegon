@@ -157,6 +157,17 @@ static inline HVX_VectorPair Q6_Wuh_vunpack_Vub(HVX_Vector a) {
     return out;
 }
 
+static inline HVX_VectorPair Q6_Wh_vunpack_Vb(HVX_Vector a) {
+    HVX_VectorPair out;
+    for (int i = 0; i < 64; i++) {
+        int16_t lo = (int16_t)(int8_t)a.b[i];
+        int16_t hi = (int16_t)(int8_t)a.b[64 + i];
+        memcpy(out.lo.b + i * 2, &lo, 2);
+        memcpy(out.hi.b + i * 2, &hi, 2);
+    }
+    return out;
+}
+
 static inline HVX_VectorPair Q6_Wuw_vunpack_Vuh(HVX_Vector a) {
     HVX_VectorPair out;
     for (int i = 0; i < 32; i++) {
@@ -308,6 +319,41 @@ static inline HVX_Vector Q6_Vw_vrmpyacc_VwVbVb(HVX_Vector acc, HVX_Vector vb0, H
             sum += (int32_t)a * (int32_t)b;
         }
         memcpy(out.b + w * 4, &sum, 4);
+    }
+    return out;
+}
+
+static inline HVX_VectorPair Q6_Ww_vmpy_VhVh(HVX_Vector a, HVX_Vector b) {
+    HVX_VectorPair out;
+    for (int k = 0; k < 32; k++) {
+        int16_t ae, be, ao, bo;
+        memcpy(&ae, a.b + (2 * k) * 2, 2);
+        memcpy(&be, b.b + (2 * k) * 2, 2);
+        memcpy(&ao, a.b + (2 * k + 1) * 2, 2);
+        memcpy(&bo, b.b + (2 * k + 1) * 2, 2);
+        int32_t pe = (int32_t)ae * (int32_t)be;
+        int32_t po = (int32_t)ao * (int32_t)bo;
+        memcpy(out.lo.b + k * 4, &pe, 4);
+        memcpy(out.hi.b + k * 4, &po, 4);
+    }
+    return out;
+}
+
+static inline HVX_VectorPair Q6_Ww_vmpyacc_WwVhVh(HVX_VectorPair acc, HVX_Vector a, HVX_Vector b) {
+    HVX_VectorPair out;
+    for (int k = 0; k < 32; k++) {
+        int16_t ae, be, ao, bo;
+        int32_t pe, po;
+        memcpy(&pe, acc.lo.b + k * 4, 4);
+        memcpy(&po, acc.hi.b + k * 4, 4);
+        memcpy(&ae, a.b + (2 * k) * 2, 2);
+        memcpy(&be, b.b + (2 * k) * 2, 2);
+        memcpy(&ao, a.b + (2 * k + 1) * 2, 2);
+        memcpy(&bo, b.b + (2 * k + 1) * 2, 2);
+        pe = (int32_t)((uint32_t)pe + (uint32_t)((int32_t)ae * (int32_t)be));
+        po = (int32_t)((uint32_t)po + (uint32_t)((int32_t)ao * (int32_t)bo));
+        memcpy(out.lo.b + k * 4, &pe, 4);
+        memcpy(out.hi.b + k * 4, &po, 4);
     }
     return out;
 }

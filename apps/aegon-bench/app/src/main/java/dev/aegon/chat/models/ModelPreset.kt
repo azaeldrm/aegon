@@ -75,6 +75,12 @@ data class ModelPreset(
   val artifacts: Map<PackProfile, PrebuiltArtifact> = emptyMap(),
   val vulkanOnly: Boolean = false,
   val minFreeRamBytes: Long? = null,
+  /**
+   * FP16 KV-cache growth per context token (`full_attn_layers * 2 * n_kv * head_dim * 2`).
+   * Fixed-window sliding layers are excluded; defaults to the largest dense preset (163,840 B/tok)
+   * for unknown or imported models.
+   */
+  val kvBytesPerToken: Long = DeviceFit.DEFAULT_KV_BYTES_PER_TOKEN,
 ) {
   val supportsVision: Boolean
     get() = hasEmbeddedVision
@@ -269,6 +275,7 @@ object ModelCatalog {
     drafter: DrafterSpec? = null,
     vulkanOnly: Boolean = false,
     minFreeRamBytes: Long? = null,
+    kvBytesPerToken: Long = DeviceFit.DEFAULT_KV_BYTES_PER_TOKEN,
   ): ModelPreset {
     val byProfile = linkedMapOf<PackProfile, PrebuiltArtifact>()
     for (art in artifacts) {
@@ -290,6 +297,7 @@ object ModelCatalog {
       artifacts = byProfile,
       vulkanOnly = vulkanOnly,
       minFreeRamBytes = minFreeRamBytes,
+      kvBytesPerToken = kvBytesPerToken,
     )
   }
 
@@ -297,6 +305,7 @@ object ModelCatalog {
     id = "lfm3-1.7b",
     displayName = "LFM3-1.7B",
     family = ChatTemplateFamily.LFM3,
+    kvBytesPerToken = 12_288L, // 6 full_attention layers * 2 * 4 kv * 128 hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "LFM3-1.7B-aegon",
@@ -311,6 +320,7 @@ object ModelCatalog {
     id = "minicpm5-2b",
     displayName = "MiniCPM5-2B",
     family = ChatTemplateFamily.MINICPM5,
+    kvBytesPerToken = 43_008L, // 42 full layers * 2 * 2 kv * 128 hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "MiniCPM5-2B-aegon",
@@ -326,6 +336,7 @@ object ModelCatalog {
     displayName = "Qwen3.5-2B",
     family = ChatTemplateFamily.QWEN35,
     hasEmbeddedVision = true,
+    kvBytesPerToken = 12_288L, // 6 full layers (24L 3:1) * 2 * 2 kv * 256 hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "Qwen3.5-2B-aegon",
@@ -353,6 +364,7 @@ object ModelCatalog {
     id = "granite-4.2-3b",
     displayName = "Granite 4.2 3B",
     family = ChatTemplateFamily.GRANITE4,
+    kvBytesPerToken = 81_920L, // 40 full layers * 2 * 8 kv * 64 hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "granite-4.2-3b-aegon",
@@ -368,6 +380,7 @@ object ModelCatalog {
     displayName = "Gemma 4 E2B",
     family = ChatTemplateFamily.GEMMA4,
     hasEmbeddedVision = true,
+    kvBytesPerToken = 6_144L, // 3 non-shared full layers * 2 * 1 kv * 512 global_hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "gemma-4-E2B-it-aegon",
@@ -396,6 +409,7 @@ object ModelCatalog {
     displayName = "Qwen3.5-4B",
     family = ChatTemplateFamily.QWEN35,
     hasEmbeddedVision = true,
+    kvBytesPerToken = 32_768L, // 8 full layers (32L 3:1) * 2 * 4 kv * 256 hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "Qwen3.5-4B-aegon",
@@ -424,6 +438,7 @@ object ModelCatalog {
     displayName = "Gemma 4 E4B",
     family = ChatTemplateFamily.GEMMA4,
     hasEmbeddedVision = true,
+    kvBytesPerToken = 16_384L, // 4 non-shared full layers * 2 * 2 kv * 512 global_hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "gemma-4-E4B-it-aegon",
@@ -457,6 +472,7 @@ object ModelCatalog {
     family = ChatTemplateFamily.GRANITE4,
     vulkanOnly = true,
     minFreeRamBytes = 6_100_000_000L,
+    kvBytesPerToken = 163_840L, // 40 full layers * 2 * 8 kv * 128 hd * 2 B
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "granite-4.2-8b-aegon",

@@ -33,7 +33,8 @@ pub struct StepLinkMem {
     n_sync: u32,
     sync_bytes: u32,
     sync_va: [u32; MAX_SYNC],
-    _pad0: [u32; 12],
+    sync_len_128: [u16; MAX_SYNC],
+    _pad0: [u32; 4],
     aux: [f32; 128],
     step: [u8; STEP_BYTES],
     _pad1: [u32; 1],
@@ -46,6 +47,7 @@ pub struct StepLinkMem {
     h_out: [f32; 4 * 2048],
 }
 const _: () = {
+    assert!(std::mem::offset_of!(StepLinkMem, sync_len_128) == 80);
     assert!(std::mem::offset_of!(StepLinkMem, aux) == 128);
     assert!(std::mem::offset_of!(StepLinkMem, done_seq) == 1152);
     assert!(std::mem::offset_of!(StepLinkMem, stats) == 1280);
@@ -221,6 +223,7 @@ impl StepLink {
 
     /// Send a request without waiting. `sync_va` are the DSP addresses of expert slots the CPU has
     /// refilled; the caller has already written them back with `cache_write_back`.
+    /// Uses a single uniform `sync_bytes` length for all slots (`sync_len_128` zeroed on every post).
     pub fn post(
         &mut self,
         method: u32,
@@ -229,15 +232,83 @@ impl StepLink {
         sync_va: &[u32],
         sync_bytes: usize,
     ) -> Result<(), String> {
+        self.post_inner(method, step, aux, sync_va, sync_bytes, [0u16; MAX_SYNC])
+    }
+
+    /// Send a request with explicit per-slot sync lengths (`sync_lens[i]`), rounded UP to 128-byte
+    /// units and validated against `slot_strides[i]` so the DSP never invalidates past a slot's slab.
+    /// Writes all 16 `sync_len_128` entries on every post (0 for unused slots).
+    pub fn post_with_sync_lens(
+        &mut self,
+        method: u32,
+        step: &[u8; STEP_BYTES],
+        aux: &[f32; 128],
+        sync_va: &[u32],
+        sync_lens: &[usize],
+        slot_strides: &[usize],
+    ) -> Result<(), String> {
+        if sync_va.len() > MAX_SYNC {
+            return Err(format!("step link: {} slots to sync, limit {MAX_SYNC}", sync_va.len()));
+        }
+        if sync_lens.len() != sync_va.len() || slot_strides.len() != sync_va.len() {
+            return Err(format!(
+                "step link: sync metadata length mismatch (va={}, lens={}, strides={})",
+                sync_va.len(),
+                sync_lens.len(),
+                slot_strides.len()
+            ));
+        }
+        let mut packed = [0u16; MAX_SYNC];
+        let mut max_sync = 0usize;
+        for i in 0..sync_va.len() {
+            let len = sync_lens[i];
+            let stride = slot_strides[i];
+            if len == 0 {
+                return Err(format!("step link: zero sync_len for slot {i}"));
+            }
+            let units = len.div_ceil(128);
+            if units > u16::MAX as usize {
+                return Err(format!(
+                    "step link: sync_len {len} ({units} x 128B) overflows u16 for slot {i}"
+                ));
+            }
+            let rounded = units * 128;
+            debug_assert!(
+                rounded <= stride,
+                "step link: rounded sync_len {rounded} exceeds slot stride {stride}"
+            );
+            if rounded > stride {
+                return Err(format!(
+                    "step link: rounded sync_len {rounded} exceeds slot stride {stride} for slot {i}"
+                ));
+            }
+            packed[i] = units as u16;
+            max_sync = max_sync.max(len);
+        }
+        self.post_inner(method, step, aux, sync_va, max_sync, packed)
+    }
+
+    fn post_inner(
+        &mut self,
+        method: u32,
+        step: &[u8; STEP_BYTES],
+        aux: &[f32; 128],
+        sync_va: &[u32],
+        sync_bytes: usize,
+        sync_len_128: [u16; MAX_SYNC],
+    ) -> Result<(), String> {
         if sync_va.len() > MAX_SYNC {
             return Err(format!("step link: {} slots to sync, limit {MAX_SYNC}", sync_va.len()));
         }
         // SAFETY: we own `mem`, and the DSP reads the request only after `cmd_seq` changes.
+        // All 16 `sync_len_128` entries live at offset 80..112 (< `done_seq` at 1152) and are
+        // written before `publish()` cleans and publishes `cmd_seq`, so no stale length survives.
         unsafe {
             let m = self.mem;
             (*m).step = *step;
             (*m).aux = *aux;
             (&mut (*m).sync_va)[..sync_va.len()].copy_from_slice(sync_va);
+            (*m).sync_len_128 = sync_len_128;
             (*m).n_sync = sync_va.len() as u32;
             (*m).sync_bytes = sync_bytes as u32;
             (*m).method = method;
@@ -343,6 +414,7 @@ pub(crate) struct RecordedStepLinkReq {
     pub n_sync: u32,
     pub sync_bytes: u32,
     pub sync_va: Vec<u32>,
+    pub sync_len_128: [u16; MAX_SYNC],
     pub step: [u8; STEP_BYTES],
 }
 
@@ -373,6 +445,7 @@ pub(crate) fn fake_dsp_recorder(
                             n_sync,
                             sync_bytes: (*m).sync_bytes,
                             sync_va: (&(*m).sync_va)[..n].to_vec(),
+                            sync_len_128: (*m).sync_len_128,
                             step: (*m).step,
                         });
                         (*m).rc = 0;

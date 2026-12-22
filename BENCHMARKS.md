@@ -71,12 +71,12 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefi
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | **`69`** | **`8.2–9.7`** (`10.6` n-gram) | — | **`22.3–23.1`** | — | `4.86 GB` |
 
-**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64` aligned `O_DIRECT + RAM tier`, sections K, P & Q)
+**Qwen4-35B-A3B** (MoE, `Q2_G32` / `Q2_G64` aligned `O_DIRECT + RAM tier`, sections K, P, Q & R)
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Vulkan (Adreno 750) | `10.6` | `5.35` | — | `3.3` | — | `6.2–6.7 GB` |
-| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`8.00`** (`G32`) / **`10.18`** (`G64`, Sec P) · `8.08` (Stage 3 GPTQ, Sec Q) | — | **`6.16`** (`G32`) / **`7.67`** (`G64`, Sec P) | — | **`1.42–2.18 GB`** |
+| Hexagon v75 (recommended) | **`12.4`** (`G32`) / `11.1` (`G64`) | **`8.00`** (`G32`) / **`10.18`** (`G64`, Sec P) · `8.08` (Stage 3 GPTQ, Sec Q) · **`9.45`** short / `6.51` at 588 tokens (BF16 mixed, Sec R) | — | **`6.16`** (`G32`) / **`7.67`** (`G64`, Sec P) | — | **`1.42–2.18 GB`** |
 | Hybrid (staged) | `6.5` incl. GPU load and release | — | — | `3.3` | `110–191 ms` | `6.5–6.8 GB` |
 
 **Gap to the references**
@@ -723,6 +723,118 @@ Not a like-for-like speed comparison: the phone had only the old unaligned file,
 **Open follow-up: one slot size for mixed experts.** The Hexagon expert cache sizes every slot for the largest expert. A 3-bit expert is 1.32 MiB, a 2-bit one 0.84 MiB, so a mixed file gets about 24% fewer slots than a uniform 2-bit file in the same memory (1,697 vs ~2,200) and reads more from flash. The fix is two slot sizes in the cache; uniform `Q2_G32` / `Q2_G64` files are not affected. A fair phone A/B (aligned `Q2_G64` vs aligned Stage 3, same path) belongs with that fix.
 
 Raw logs: `.local/missions/packer-quality/scratch/phone2_eval/`.
+
+### R. `Qwen4-35B-A3B` packed from the official BF16 weights, and two slot sizes in the Hexagon expert cache (`feature/wave2a-qwen4-bf16`, `db575b1`, 2026-12-22, RTX 3090 + S24 Ultra)
+
+What changed:
+- **Source weights.** `aegon-pack` now reads the official Hugging Face BF16 safetensors directly (`81dd084`). The Section Q pack started from an already quantized `Q2_K` GGUF, so it was quantized twice.
+- **Same recipe as Q, Stage 3.** Mixed `Q2_G64` / `Q3_G32` experts, GPTQ and a 30K-token calibration, now captured from the BF16 model. Shared experts and `lm_head` stay 4-bit: on raw text that costs roughly 0.055 KL, and 8-bit would still cost roughly 0.029, for about 300 MiB more phone RAM.
+- **Two slot sizes (`db575b1`).** On a mixed pack the Hexagon expert cache is split into a 0.85 MiB pool for 2-bit experts and a 1.32 MiB pool for 3-bit ones (`AEGON_MOE_Q3_POOL_PCT` overrides the default split). Uniform packs keep one pool. This closes the open follow-up from Q.
+
+File: `Qwen4-35B-A3B-q2_m.aegon`, 23,129,326,336 B, SHA-256 `c06797e675d9897b4c90d71caac1cb86fa14d951e012446f36c1f6e0a03e9526`.
+
+**R1. Quality against the official BF16 model** (RTX 3090 Vulkan, `--temp 0`, both packs on the same engine build):
+
+| Pack | KL, raw text | Top-1, raw text | KL, assistant turns | Top-1, assistant turns | End-of-answer top-1 | Suite |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Section Q Stage 3 (from `Q2_K` GGUF) | 0.404 | 77.5% | 0.357 | 85.5% | 14/16 | 78/82 |
+| **From official BF16** | **0.293** | **81.5%** | **0.271** | **87.7%** | **15/16** | **81/82** |
+
+- These KL values use the BF16 model as reference. Q1 used the `Q2_K` GGUF, so the two tables can't be compared.
+- One measure is slightly worse: loss on the reference assistant text rises by 0.083 nats over BF16, against 0.067 for the old pack.
+- The old pack scored 79/82 in Q. It scores 78/82 on the current engine, and did so before this branch too (`733f51d` gives the same text on all 82 prompts).
+
+**R2. S24 Ultra speed and memory of this file** (Hexagon v75, 12 GB phone, default flags, about 6.2–6.5 GiB RAM available at start):
+
+| Prompt | Prefill (tok/s) | Decode (tok/s) | Peak RSS | Pinned expert cache | Cache hit rate |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| 30 tokens, counting | 8.80 (8.56–8.82) | **9.45** (9.38–9.62) | 1,775 MiB | 2.2 GiB | 90.2% |
+| 588 tokens, counting | 10.01 (9.97–10.28) | **6.51** (6.41–6.85) | 1,578 MiB | 2.2 GiB | 68.0% |
+| 1,446 tokens, find a code in a long text (1 run) | 9.95 | 5.77 | 1,308 MiB | 2.2 GiB | 60.2% |
+
+- The first two rows are medians of 3 runs (min–max) with 127 decoded tokens. Both ask the model to count to 800, which is repetitive and easy for the cache. Short everyday answers (43–78 decoded tokens, 1 run each) decoded at 6.2–6.7 tok/s.
+- The pinned cache is not part of peak RSS. It shrinks when RAM is short: with 3.8 GiB available the model ran at 4.75 tok/s with a 0.26 GiB cache and 3.4 GiB peak RSS. With 3.5 GiB or less available, the memory guard refused to load it.
+
+**R3. Fair A/B on the phone** (all files 4 KiB-aligned, all runs on the same `bounce_direct` + RAM tier path, runs interleaved, median of 3):
+
+| Setup | Decode, 30 tokens | Decode, 588 tokens | Cache slots | Hit rate | Flash read |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| A: uniform `Q2_G64`, one pool | 9.81 (9.42–10.30) | 7.27 (7.26–7.36) | 2,491 / 2,390 | 90.7% / 69.0% | 5.6 / 34.9 GiB |
+| **B: BF16 mixed, two pools** | **9.45** (9.38–9.62) | **6.51** (6.41–6.85) | 2,318 / 2,315 | 90.2% / 68.0% | 6.4 / 42.6 GiB |
+| C: BF16 mixed, old single pool (`81dd084`) | 8.49 (7.32–8.63) | 6.07 (5.58–6.33) | 1,693 / 1,697 | 86.4% / 62.8% | 11.7 / 50.8 GiB |
+
+- **Two pools vs one (B vs C):** +37% slots, decode +11% at 30 tokens and +7% at 588.
+- **Mixed vs uniform 2-bit (B vs A):** still 4% slower at 30 tokens and 10% slower at 588, because 3-bit experts are 55% larger to read. That is the price of the better quality in R1.
+- At 30 tokens A writes the list as `1,2,3` and B and C as `1, 2, 3`, so A decodes different tokens there. At 588 tokens all three write the same text.
+- One 30-token C run shared the CPU with another app (7.32 tok/s, 1,417 slots). Without it C is 8.56 and B leads by 10%.
+- The phone was on battery for the 30-token rounds and the first 588-token round, and charging for the last two. Each round kept one state.
+
+**R4. Correctness on the phone:** `AEGON_SPECULATIVE=1` and `=0` give byte-identical text on 5 of 5 prompts, and `ORION-9472` is found in both. All 32 completed runs exited cleanly with no DSP errors.
+
+Raw logs: `.local/missions/wave2a-qwen4-bf16/scratch/phone/`.
+
+### S. 8-bit KV cache on the NPU, and contexts past 2,048 tokens (`feature/hvx-kv-compress`, `31a8eb0`, 2026-12-22, S24 Ultra)
+
+What changed:
+- **`Q8_G32` KV on Hexagon.** Keys and values are stored as int8 with one FP16 scale per 32 values: 1.88× smaller than FP16 (dense models), 3.76× smaller than FP32 (`Qwen4-35B-A3B`). Attention reads int8 directly in HVX. `AEGON_HEX_KV=fp` keeps the old format for A/B.
+- **No fixed 2,048-token cap.** The limit now comes from the KV bytes and the DSP address space. An explicit request above the limit is an error; without a request, dense models get up to 8,192 tokens and MoE up to 4,096.
+- **Measured address window.** The phone mapped 3,017 MiB for the DSP, so dense models plan against 3,084 MiB (was 2,355). MoE keeps 2,355: a larger expert cache would pin more RAM.
+- **Direct hand-off.** Hybrid moves Vulkan's int8 KV to the NPU without going through floats.
+- **Two DSP stack overflows found on the phone and fixed.** FastRPC gives the DSP 16 KB of stack. Inlined KV code overflowed it on `Qwen3.5-4B`, and a wide Q4 kernel overflowed it when 3 draft tokens were checked at once. `tests/dsp_stack.rs` now limits the stack use of these paths.
+
+| Max context, Q8 KV (planned, Q4 packs) | Before | Now |
+| :--- | :---: | :---: |
+| `Gemma 4 E4B` | 2,048 | 65,536 |
+| `Qwen3.5-4B` | 2,048 | 53,248 |
+| `Granite 4.2 3B` | 2,048 | 32,000 |
+
+**Setup.** `--temp 0`, up to 128 new tokens, `ORION-9472` prompt, a fresh process per run, `q3_m` packs (`Qwen4-35B-A3B`: G64, background apps closed before each run). "Old" is `37e19a4`; "FP" is the new build with `AEGON_HEX_KV=fp`. **The phone was warm and often throttled** (32–42 °C, thermal status 0–3, no cooling pauses, partly on battery, partly on AC). Dense 2K and hybrid 1.4K rows are means of 2 runs in mirrored order; every other number is one run. Treat gaps under about 10% as noise, and under about 40% for short hybrid prefill.
+
+**S1. Hexagon, prefill / decode tok/s.**
+
+| Model | Prompt | Old | New, FP KV | New, Q8 KV |
+| :--- | :---: | :---: | :---: | :---: |
+| `Gemma 4 E2B` | 2K | 190.1 / 20.2 | 193.7 / 22.4 | 181.8 / 20.9 |
+| `Gemma 4 E2B` | 8K | refused | 122.2 / 16.5 | 118.4 / 17.2 |
+| `Gemma 4 E2B` | 16K | refused | 64.0 / 11.4 | **80.2** / 11.3 |
+| `Qwen3.5-2B` | 2K | 117.2 / 35.2 | 117.6 / 35.0 | 115.0 / 34.6 |
+| `Qwen3.5-2B` | 8K | refused | 82.5 / 28.5 | 86.1 / 28.5 |
+| `Qwen3.5-2B` | 16K | refused | 43.8 / 17.5 | **64.9** / 19.5 |
+| `Qwen3.5-2B` | 32K | refused | above its limit | 44.0 / 14.5 |
+| `Gemma 4 E4B` | 2K | 65.9 / 13.5 | 66.5 / 14.1 | 64.6 / 13.8 |
+| `Gemma 4 E4B` | 8K | refused | 52.4 / 11.4 | 51.5 / 10.9 |
+| `Gemma 4 E4B` | 16K | refused | 36.4 / 7.4 | 39.7 / 8.8* |
+| `Qwen3.5-4B` | 8K | refused | — | 32.2 / 12.5 |
+| `Qwen3.5-4B` | 16K | refused | — | 23.9 / 10.0 |
+| `Qwen4-35B-A3B` | 2K | 10.5 / 6.8 | 10.4 / 7.0 | 11.0 / 8.8† |
+| `Qwen4-35B-A3B` | 8K | refused | — | 9.4 / 6.3 |
+
+\* The Q8 run was on a cooler phone (36 vs 42 °C), so part of the gap may be heat. Both runs gave the same text.
+† The same setup with speculation on gave 11.8 / 6.7, so this is not evidence of a faster decode.
+
+At 16K, Q8 prefill was 1.25× (`Gemma 4 E2B`) and 1.48× (`Qwen3.5-2B`) faster than FP in back-to-back runs at the same temperature. At 2K, Q8 prefill is 2–6% slower than FP.
+
+**S2. Hybrid (Vulkan prefill, Hexagon decode).** The hand-off is the time to move the KV and recurrent state to the NPU.
+
+| Model | Prompt | FP: prefill / decode | FP hand-off | Q8: prefill / decode | Q8 hand-off |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `Gemma 4 E2B` | 1.4K | 567.0 / 24.7 | 8.2 ms | 645.4 / 24.1 | 6.8 ms |
+| `Gemma 4 E2B` | 8K | 232.8 / 18.4 | 18.6 ms | 235.7 / 17.7 | **12.7 ms** |
+| `Gemma 4 E2B` | 16K | 160.1 / 11.5 | 23.1 ms | 181.7 / 12.7 | **15.6 ms** |
+| `Qwen3.5-2B` | 1.4K | 116.5 / 37.1 | 14.4 ms | 130.6 / 37.7 | 14.8 ms |
+| `Qwen3.5-2B` | 8K | 136.8 / 29.8 | 47.8 ms | 107.0 / 30.3 | **38.7 ms** |
+| `Qwen3.5-2B` | 16K | 105.9 / 18.1 | 54.4 ms | 103.4 / 24.0 | **44.4 ms** |
+| `Gemma 4 E4B` | 1.4K | 83.2 / 14.3 | 59.3 ms‡ | 89.8 / 14.3 | 16.8 ms |
+| `Gemma 4 E4B` | 8K | 75.3 / 12.0 | 41.5 ms | 82.2 / 11.5 | **32.4 ms** |
+| `Qwen3.5-4B` | 1.4K | 47.0 / 16.6 | 35.0 ms | 43.3 / 16.5 | 24.4 ms |
+| `Qwen3.5-4B` | 8K | 43.6 / 12.2 | 86.2 ms | 37.4 / 12.6 | **45.2 ms** |
+| `Qwen4-35B-A3B` | 2K | — | — | 11.8 / 7.2 | 115.9 ms |
+
+‡ 99.4 and 19.2 ms in the two runs.
+
+**S3. Correctness.** 81 of 81 finished runs found `ORION-9472`, up to a 31,114-token prompt on `Qwen3.5-2B`. Speculation on and off gave the same text in 11 of 11 pairs. No DSP crash. One more run, `Gemma 4 E2B` with a 32K prompt, hit our own 10-minute limit and was not repeated. Q8 and FP KV round differently, so their texts can differ; old and new builds with FP KV gave the same text at 2K on all four models tested.
+
+**S4. Not tested on the phone.** Prompts over 16K on any model except `Qwen3.5-2B`; prompts over 8K on `Qwen4-35B-A3B`; hybrid over 8K on the 4B models and over 2K on `Qwen4-35B-A3B`; `LFM3-1.7B`, `MiniCPM5-2B` and `Granite 4.2 3B` with the new cache (packs not on the phone); and the app's local API server with long prompts (covered by unit tests only). With Q4 packs, `Gemma 4 E4B` and `Qwen3.5-4B` loaded a 32K context and answered a 2K prompt. Peak RSS does not show the KV saving, because DSP memory is not counted in it. Raw logs: `.local/missions/hvx-kv-compress/phone/raw/`.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 

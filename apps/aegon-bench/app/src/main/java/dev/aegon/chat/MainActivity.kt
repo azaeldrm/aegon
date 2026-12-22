@@ -276,6 +276,8 @@ class MainActivity : ComponentActivity() {
               page = modelsPage,
               onPageChange = { modelsPage = it },
               actions = modelsActions,
+              contextSize = settings.contextSize,
+              backend = settings.backend,
             )
 
             AppTab.SETTINGS -> if (showLocalServer) {
@@ -343,6 +345,7 @@ class MainActivity : ComponentActivity() {
                 engineStatus = engineStatus,
                 activeModel = active,
                 settings = settings,
+                engineState = engineState,
                 onSend = { chatApp.sendMessage(it, pendingImages) },
                 onStop = { chatApp.stopGeneration() },
                 onNewChat = { chatApp.newChat() },

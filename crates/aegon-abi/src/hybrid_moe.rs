@@ -208,6 +208,11 @@ pub trait StagedHybridFactory: Send + Sync + 'static {
     fn decode_vtcm_bytes(_model: &Self::DecodeModel) -> u64 {
         0
     }
+
+    /// Whether the decode session produced by this factory accepts [`aegon_core::handoff::LayerState::KvQ8`].
+    fn decode_accepts_q8_state(&self) -> bool {
+        false
+    }
 }
 
 /// Production factory for Qwen4-35B-A3B MoE: Adreno Vulkan prefill -> Hexagon v75 decode.
@@ -283,6 +288,13 @@ impl StagedHybridFactory for Qwen4MoeStagedFactory {
 
     fn decode_vtcm_bytes(model: &Self::DecodeModel) -> u64 {
         model.vtcm_bytes
+    }
+
+    fn decode_accepts_q8_state(&self) -> bool {
+        matches!(
+            aegon_hexagon::hex_kv_format_from_env(),
+            Ok(aegon_core::handoff::KvFormat::Q8G32)
+        )
     }
 }
 
@@ -411,6 +423,13 @@ impl StagedHybridFactory for Qwen35StagedFactory {
     fn decode_vtcm_bytes(model: &Self::DecodeModel) -> u64 {
         model.vtcm_bytes
     }
+
+    fn decode_accepts_q8_state(&self) -> bool {
+        matches!(
+            aegon_hexagon::hex_kv_format_from_env(),
+            Ok(aegon_core::handoff::KvFormat::Q8G32)
+        )
+    }
 }
 
 pub type Qwen35StagedHybridModel = StagedHybridModel<Qwen35StagedFactory>;
@@ -493,6 +512,13 @@ impl StagedHybridFactory for Gemma4StagedFactory {
 
     fn decode_vtcm_bytes(model: &Self::DecodeModel) -> u64 {
         model.vtcm_bytes
+    }
+
+    fn decode_accepts_q8_state(&self) -> bool {
+        matches!(
+            aegon_hexagon::hex_kv_format_from_env(),
+            Ok(aegon_core::handoff::KvFormat::Q8G32)
+        )
     }
 }
 
@@ -923,10 +949,19 @@ impl<F: StagedHybridFactory> StagedHybridSession<F> {
         }
         let prefill_exec_ms = t_pf.elapsed().as_secs_f64() * 1e3;
 
-        // 3. Export state to host RAM.
+        // 3. Export state to host RAM (prefer Q8_G32 directly when the decode side accepts it).
         let mut handoff = HandoffState::default();
         let t_exp = Instant::now();
-        if let Err(e) = ps.export_state(&mut handoff) {
+        let exp_res = if self.model.factory.decode_accepts_q8_state() {
+            match ps.export_state_q8(&mut handoff) {
+                Ok(true) => Ok(()),
+                Ok(false) => ps.export_state(&mut handoff),
+                Err(e) => Err(e),
+            }
+        } else {
+            ps.export_state(&mut handoff)
+        };
+        if let Err(e) = exp_res {
             drop(ps);
             drop(pm);
             let msg = format!(
@@ -1374,6 +1409,27 @@ mod tests {
             Ok(())
         }
 
+        fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
+            self.log.record("export_state_q8");
+            out.arch = "qwen4_moe".into();
+            out.pos = self.pos;
+            let mut kv = aegon_core::handoff::KvLayerQ8::new(1, 64, self.pos.max(1), false);
+            for (p, &tok) in self.history.iter().enumerate() {
+                let o = p * 64;
+                kv.k[o] = (tok & 0xFF) as u8;
+                kv.k_sc[p * 2] = (tok >> 8) as u16;
+            }
+            out.layers = vec![
+                LayerState::KvQ8(kv),
+                LayerState::Recurrent(RecurrentLayerState {
+                    conv: vec![self.state_acc],
+                    s: vec![self.ple_prev[0] as f32, self.ple_prev[1] as f32],
+                }),
+            ];
+            out.logits = self.logits.clone();
+            Ok(true)
+        }
+
         fn import_state(&mut self, st: &HandoffState) -> Result<(), String> {
             self.log.record("import_state");
             if st.arch != "qwen4_moe" {
@@ -1381,10 +1437,20 @@ mod tests {
             }
             self.pos = st.pos;
             self.history.clear();
-            if let LayerState::Kv(kv) = &st.layers[0] {
-                for p in 0..st.pos {
-                    self.history.push(kv.k[kv.offset(0, p)] as u32);
+            match &st.layers[0] {
+                LayerState::Kv(kv) => {
+                    for p in 0..st.pos {
+                        self.history.push(kv.k[kv.offset(0, p)] as u32);
+                    }
                 }
+                LayerState::KvQ8(kv) => {
+                    self.log.record("import_state_q8");
+                    for p in 0..st.pos {
+                        let tok = (kv.k[p * 64] as u32) | ((kv.k_sc[p * 2] as u32) << 8);
+                        self.history.push(tok);
+                    }
+                }
+                _ => {}
             }
             if let LayerState::Recurrent(r) = &st.layers[1] {
                 self.state_acc = r.conv[0];
@@ -1468,6 +1534,7 @@ mod tests {
         fail_decode_session: AtomicBool,
         retain_prefill_clone: AtomicBool,
         retained_prefill: Mutex<Option<Arc<MockModel>>>,
+        decode_accepts_q8: AtomicBool,
     }
 
     impl MockFactory {
@@ -1480,6 +1547,7 @@ mod tests {
                 fail_decode_session: AtomicBool::new(false),
                 retain_prefill_clone: AtomicBool::new(false),
                 retained_prefill: Mutex::new(None),
+                decode_accepts_q8: AtomicBool::new(false),
             }
         }
     }
@@ -1588,6 +1656,10 @@ mod tests {
 
         fn decode_vtcm_bytes(model: &MockModel) -> u64 {
             model.vtcm
+        }
+
+        fn decode_accepts_q8_state(&self) -> bool {
+            self.decode_accepts_q8.load(Ordering::SeqCst)
         }
     }
 
@@ -1989,5 +2061,28 @@ mod tests {
         sess2.prefill_tokens(&more).unwrap();
         assert_eq!(sess2.pos(), 28);
         assert_eq!(sess2.speculative_room_up_to(7), 3);
+    }
+
+    #[test]
+    fn staged_handoff_uses_export_state_q8_when_decode_accepts_q8() {
+        let log = Arc::new(LifecycleLog::default());
+        let factory = MockFactory::new(Arc::clone(&log));
+        factory.decode_accepts_q8.store(true, Ordering::SeqCst);
+        let model = Arc::new(StagedHybridModel::new(factory, dummy_tokenizer(), vec![0], 64));
+        let mut sess = StagedHybridSession::new(
+            Arc::clone(&model),
+            64,
+            0,
+            StagedHybridConfig { prefill_min_tokens: 4, verbose: false, ..Default::default() },
+        )
+        .unwrap();
+        let prompt: Vec<u32> = (1..=10).collect();
+        sess.prefill_tokens(&prompt).unwrap();
+        assert!(!log.ever_both_resident.load(Ordering::SeqCst));
+        let evs = log.snapshot();
+        assert!(evs.contains(&"export_state_q8"), "expected export_state_q8 in {evs:?}");
+        assert!(!evs.contains(&"export_state"), "should not fall back to export_state: {evs:?}");
+        assert!(evs.contains(&"import_state_q8"), "expected import_state_q8 in {evs:?}");
+        assert_eq!(sess.pos(), 10);
     }
 }

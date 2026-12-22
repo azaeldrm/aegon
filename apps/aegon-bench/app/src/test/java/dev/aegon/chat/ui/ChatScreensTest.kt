@@ -9,13 +9,16 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithText
 import dev.aegon.chat.chat.ChatEngineStatus
 import dev.aegon.chat.chat.ChatImageAttachment
 import dev.aegon.chat.chat.ChatRole
 import dev.aegon.chat.chat.ChatUiMessage
 import dev.aegon.chat.chat.TurnStats
 import dev.aegon.chat.engine.Backend
+import dev.aegon.chat.engine.EngineState
 import dev.aegon.chat.models.InstalledModel
 import dev.aegon.chat.settings.AppSettings
 import dev.aegon.chat.ui.theme.Aegon
@@ -62,12 +65,15 @@ class ChatScreensTest {
     status: ChatEngineStatus = ChatEngineStatus.Idle,
     model: InstalledModel? = SampleData.gemma,
     attachedImages: List<ChatImageAttachment> = emptyList(),
+    settings: AppSettings = AppSettings(),
+    engineState: EngineState = EngineState(),
   ) = AppShell(tab = AppTab.CHAT, onTabChange = {}) {
     ChatScreen(
       messages = messages,
       engineStatus = status,
       activeModel = model,
-      settings = AppSettings(),
+      settings = settings,
+      engineState = engineState,
       onSend = {},
       onStop = {},
       onNewChat = {},
@@ -159,5 +165,28 @@ class ChatScreensTest {
     }
 
     harness.assertClean()
+  }
+
+  @Test
+  fun reducedContextDisplaysLoadedLimitAndPlainWordsNote() {
+    val reducedState = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 9472,
+      requestedContextLen = 16384,
+    )
+    harness.interact({
+      Chat(
+        messages = SampleData.done,
+        status = ready,
+        model = SampleData.gemma,
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+        engineState = reducedState,
+      )
+    }) {
+      rule.onNodeWithText("This model reads at most 9472 tokens on Hexagon.").assertIsDisplayed()
+      rule.onNodeWithText("ctx 92 / 9472").assertIsDisplayed()
+    }
   }
 }

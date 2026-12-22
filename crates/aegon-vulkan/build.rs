@@ -67,17 +67,62 @@ fn patch_dp4a_spirv_asm(asm: &str) -> String {
     out
 }
 
+fn find_ndk_shader_tools_dir() -> Option<PathBuf> {
+    let host_tag = if cfg!(target_os = "macos") {
+        "darwin-x86_64"
+    } else if cfg!(target_os = "windows") {
+        "windows-x86_64"
+    } else {
+        "linux-x86_64"
+    };
+    for var in ["ANDROID_NDK_ROOT", "ANDROID_NDK_HOME"] {
+        if let Ok(ndk) = env::var(var) {
+            let dir = PathBuf::from(ndk).join("shader-tools").join(host_tag);
+            if dir.is_dir() {
+                return Some(dir);
+            }
+        }
+    }
+    let sdk = env::var("ANDROID_HOME")
+        .or_else(|_| env::var("ANDROID_SDK_ROOT"))
+        .map(PathBuf::from)
+        .ok()
+        .or_else(|| env::var("HOME").ok().map(|h| PathBuf::from(h).join("Android/Sdk")))?;
+    let ndk_parent = sdk.join("ndk");
+    let mut versions: Vec<PathBuf> = fs::read_dir(ndk_parent)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    versions.sort();
+    for ndk in versions.into_iter().rev() {
+        let dir = ndk.join("shader-tools").join(host_tag);
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn resolve_shader_tool(env_key: &str, name: &str, tools_dir: Option<&PathBuf>) -> String {
+    env::var(env_key).unwrap_or_else(|_| {
+        tools_dir
+            .map(|d| d.join(name).to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.to_string())
+    })
+}
+
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let shader_dir = manifest_dir.join("../../shaders");
 
-    let tools_dir = "/home/azael/Android/Sdk/ndk/27.1.12297006/shader-tools/linux-x86_64";
-    let glslc = env::var("GLSLC").unwrap_or_else(|_| format!("{tools_dir}/glslc"));
-    let spirv_dis = env::var("SPIRV_DIS").unwrap_or_else(|_| format!("{tools_dir}/spirv-dis"));
-    let spirv_as = env::var("SPIRV_AS").unwrap_or_else(|_| format!("{tools_dir}/spirv-as"));
-    let spirv_opt = env::var("SPIRV_OPT").unwrap_or_else(|_| format!("{tools_dir}/spirv-opt"));
-    let spirv_val = env::var("SPIRV_VAL").unwrap_or_else(|_| format!("{tools_dir}/spirv-val"));
+    let tools_dir = find_ndk_shader_tools_dir();
+    let glslc = resolve_shader_tool("GLSLC", "glslc", tools_dir.as_ref());
+    let spirv_dis = resolve_shader_tool("SPIRV_DIS", "spirv-dis", tools_dir.as_ref());
+    let spirv_as = resolve_shader_tool("SPIRV_AS", "spirv-as", tools_dir.as_ref());
+    let spirv_opt = resolve_shader_tool("SPIRV_OPT", "spirv-opt", tools_dir.as_ref());
+    let spirv_val = resolve_shader_tool("SPIRV_VAL", "spirv-val", tools_dir.as_ref());
 
     let shaders = [
         "vk_q4_gemv",
@@ -160,6 +205,8 @@ fn main() {
     for name in [
         "vk_kv_export_vhf",
         "vk_kv_import_vhf",
+        "vk_kv_export_q8",
+        "vk_kv_import_q8",
         "vk_q4_verify_gemm",
         "vk_q4_verify_flat8",
         "vk_q4_verify_gemm_glu",

@@ -22,7 +22,7 @@ public enum class SpeculativeMode(public val nativeCode: Int) {
  *
  * @property backend Preferred hardware execution backend (default: [Backend.AUTO]).
  * @property numThreads Number of CPU worker threads, or `0` for automatic selection.
- * @property maxContextLen Model-load context cap in tokens, or `0` for native default (8192; Hexagon caps at 2048).
+ * @property maxContextLen Model-load context cap in tokens, or `0` for native default (8192, or 4096 for MoE models on Hexagon and Hybrid, reduced if the model allows less).
  * @property speculativeMode Engine-level speculative decoding mode (default: [SpeculativeMode.DEFAULT]).
  * @property vkCachePath Optional explicit Vulkan pipeline cache file path (`null` uses app cacheDir).
  */

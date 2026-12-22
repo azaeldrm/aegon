@@ -52,15 +52,19 @@ use aegon_hexagon::dspark_dsp::{
     DSparkHexagonConfig, DSparkHexagonDrafter, estimate_dspark_dsp_memory,
 };
 use aegon_hexagon::gemma4_dsp::{
-    Gemma4HexagonModel, Gemma4HexagonSession, planned_gemma4_hexagon_bytes,
+    Gemma4HexagonModel, Gemma4HexagonSession, max_hexagon_ctx as gemma4_max_hexagon_ctx,
+    planned_gemma4_hexagon_bytes,
 };
+use aegon_hexagon::hex_kv_format_from_env;
 use aegon_hexagon::mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 use aegon_hexagon::mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
 use aegon_hexagon::qwen35_dsp::{
-    Qwen35HexagonModel, Qwen35HexagonSession, planned_qwen35_hexagon_bytes,
+    Qwen35HexagonModel, Qwen35HexagonSession, max_hexagon_ctx as qwen35_max_hexagon_ctx,
+    planned_qwen35_hexagon_bytes,
 };
 use aegon_hexagon::qwen4_moe_dsp::{
-    Qwen4MoeHexagonModel, Qwen4MoeHexagonSession, planned_qwen4_moe_hexagon_bytes,
+    Qwen4MoeHexagonModel, Qwen4MoeHexagonSession, max_hexagon_ctx as qwen4_moe_max_hexagon_ctx,
+    planned_qwen4_moe_hexagon_bytes,
 };
 use aegon_vulkan::{
     DSparkGpuQuant, DSparkVulkanDrafter, Gemma4MtpVulkanDrafter, Gemma4VulkanModel,
@@ -300,6 +304,9 @@ pub struct AegonEngine {
     dsp_lib_dir: String,
     vk_cache_path: Option<PathBuf>,
     max_context_len: usize,
+    /// Explicit context request from `AegonEngineOpts::max_context_len` or `AEGON_MAX_CTX`
+    /// (`0` when neither was provided).
+    requested_max_context_len: usize,
     speculative_enabled: bool,
 }
 
@@ -777,6 +784,9 @@ pub struct AegonModel {
     vision: Option<Arc<VisionRuntime>>,
     num_threads: usize,
     active_backend: AegonBackend,
+    /// Fixed context length the model was loaded with on Hexagon/Vulkan/Hybrid (`None` on CPU,
+    /// where sessions allocate KV caches independently for any requested context length).
+    loaded_max_ctx: Option<usize>,
     speculative_enabled: bool,
 }
 
@@ -1654,15 +1664,142 @@ fn resolve_engine_vk_cache_path(opt_path: Option<String>) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-fn resolve_engine_max_ctx(opt_max_ctx: u32) -> usize {
+const DEFAULT_ENGINE_MAX_CTX: usize = 8192;
+const DEFAULT_HEXAGON_DENSE_CTX: usize = 8192;
+const DEFAULT_HEXAGON_MOE_CTX: usize = 4096;
+
+/// Returns `(requested, resolved_default)` where `requested` is `0` when neither
+/// `opts.max_context_len` nor `AEGON_MAX_CTX` specified a context length, and
+/// `resolved_default` is the engine context cap used by Vulkan (defaulting to 8192).
+fn resolve_engine_max_ctx_with_env(opt_max_ctx: u32, env_max_ctx: Option<&str>) -> (usize, usize) {
     if opt_max_ctx > 0 {
-        return (opt_max_ctx as usize).max(256);
+        let n = (opt_max_ctx as usize).max(256);
+        return (n, n);
     }
-    std::env::var("AEGON_MAX_CTX")
-        .ok()
+    if let Some(n) = env_max_ctx
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n >= 256)
-        .unwrap_or(8192)
+    {
+        return (n, n);
+    }
+    (0, DEFAULT_ENGINE_MAX_CTX)
+}
+
+fn resolve_engine_max_ctx(opt_max_ctx: u32) -> (usize, usize) {
+    let env_val = std::env::var("AEGON_MAX_CTX").ok();
+    resolve_engine_max_ctx_with_env(opt_max_ctx, env_val.as_deref())
+}
+
+/// Pure Hexagon / Hybrid context selection helper.
+///
+/// - Explicit request (`requested > 0`, from `opts.max_context_len` or `AEGON_MAX_CTX`):
+///   used as is; fails with a clear error naming both `requested` and `model_limit` if
+///   `requested > model_limit`. Never clamps silently.
+/// - No request (`requested == 0`): dense models use `min(engine_default, 8192, model_limit)`;
+///   MoE models use `min(engine_default, 4096, model_limit)` so the routed-expert cache retains
+///   its slots by default.
+fn choose_hexagon_max_ctx(
+    requested: usize,
+    engine_default: usize,
+    model_limit: usize,
+    is_moe: bool,
+) -> Result<usize, String> {
+    if requested > 0 {
+        if requested > model_limit {
+            return Err(format!(
+                "requested max_context_len ({requested}) exceeds Hexagon limit for this model (largest usable context: {model_limit})"
+            ));
+        }
+        return Ok(requested);
+    }
+    if model_limit == 0 {
+        return Err("model does not fit on Hexagon (largest usable context: 0)".to_string());
+    }
+    let default_cap = if is_moe {
+        engine_default.min(DEFAULT_HEXAGON_MOE_CTX)
+    } else {
+        engine_default.min(DEFAULT_HEXAGON_DENSE_CTX)
+    };
+    let chosen = default_cap.min(model_limit);
+    if chosen == 0 {
+        return Err("resolved Hexagon context is 0 (largest usable context: 0)".to_string());
+    }
+    Ok(chosen)
+}
+
+/// Metadata-only query for a model's Hexagon maximum context and whether it is MoE.
+fn hexagon_model_limit_and_moe(weights: &WeightSource) -> Result<(usize, bool), String> {
+    let fmt = hex_kv_format_from_env()?;
+    match weights.arch() {
+        ModelArch::Gemma4 => Ok((gemma4_max_hexagon_ctx(weights, fmt, 0)?, false)),
+        ModelArch::Qwen35 | ModelArch::GqaDense => {
+            let cfg = weights.load_qwen35_config()?;
+            let is_moe = cfg
+                .moe
+                .as_ref()
+                .is_some_and(|m| m.first_moe_layer < cfg.num_hidden_layers);
+            Ok((qwen35_max_hexagon_ctx(weights, fmt, 0)?, is_moe))
+        }
+        ModelArch::Qwen4Moe => Ok((qwen4_moe_max_hexagon_ctx(weights, fmt, 0)?, true)),
+    }
+}
+
+fn resolve_hexagon_ctx_for_engine(
+    weights: &WeightSource,
+    eng: &AegonEngine,
+) -> Result<usize, String> {
+    let (limit, is_moe) = hexagon_model_limit_and_moe(weights)?;
+    choose_hexagon_max_ctx(
+        eng.requested_max_context_len,
+        eng.max_context_len,
+        limit,
+        is_moe,
+    )
+}
+
+/// Best-effort metadata-only lookup of a model's declared maximum context length.
+fn declared_model_max_context(weights: &WeightSource, path: &Path) -> Option<usize> {
+    fn from_config_bytes(bytes: &[u8]) -> Option<usize> {
+        let root = aegon_core::json::parse_json(bytes).ok()?;
+        let tc = root.get("text_config").unwrap_or(&root);
+        for key in ["max_position_embeddings", "max_seq_len", "context_length"] {
+            if let Some(n) = tc.get(key).and_then(|v| v.as_usize()) {
+                if n > 0 {
+                    return Some(n);
+                }
+            }
+        }
+        if root.get("text_config").is_some() {
+            for key in ["max_position_embeddings", "max_seq_len", "context_length"] {
+                if let Some(n) = root.get(key).and_then(|v| v.as_usize()) {
+                    if n > 0 {
+                        return Some(n);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    match weights {
+        WeightSource::Aegon(f) => from_config_bytes(f.config_bytes()),
+        WeightSource::Gguf(g) => {
+            for (k, v) in &g.metadata {
+                if k.ends_with(".context_length") {
+                    if let Some(n) = v.as_usize() {
+                        if n > 0 {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        WeightSource::HfSafetensors(_) => {
+            let cfg_bytes = std::fs::read(path.join("config.json")).ok()?;
+            from_config_bytes(&cfg_bytes)
+        }
+    }
 }
 
 fn resolve_engine_speculative(mode: AegonSpeculativeMode) -> bool {
@@ -1747,12 +1884,14 @@ pub unsafe extern "C" fn aegon_engine_create(
                 spec_mode,
             )
         };
+        let (requested_max_ctx, resolved_max_ctx) = resolve_engine_max_ctx(max_ctx_opt);
         let eng = Box::new(AegonEngine {
             backend,
             num_threads,
             dsp_lib_dir: dsp_dir,
             vk_cache_path: resolve_engine_vk_cache_path(vk_cache_opt),
-            max_context_len: resolve_engine_max_ctx(max_ctx_opt),
+            max_context_len: resolved_max_ctx,
+            requested_max_context_len: requested_max_ctx,
             speculative_enabled: resolve_engine_speculative(spec_mode),
         });
         unsafe { *out_engine = Box::into_raw(eng) };
@@ -1807,22 +1946,29 @@ unsafe fn aegon_model_load_inner(
         }
     };
     let arch = weights.arch();
-    const HEXAGON_MAX_CTX: usize = 2048;
     let vk_max_ctx = eng.max_context_len;
-    let hex_max_ctx = vk_max_ctx.min(HEXAGON_MAX_CTX);
-    let hybrid_max_ctx = hex_max_ctx;
     let vk_cache = eng.vk_cache_path.as_deref();
-    let (inner, active_backend) = match arch {
+    let (inner, active_backend, loaded_max_ctx) = match arch {
         ModelArch::Gemma4 => match eng.backend {
-            AegonBackend::Hexagon => match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
-                Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-            },
+            AegonBackend::Hexagon => {
+                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
+                match Gemma4HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
+                    Ok(m) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                }
+            }
             AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights, vk_max_ctx)) {
-                Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan),
+                Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
+                let hybrid_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
                 let hex_pinned = match planned_gemma4_hexagon_bytes(&weights, hybrid_max_ctx) {
                     Ok(b) => b,
                     Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
@@ -1854,7 +2000,7 @@ unsafe fn aegon_model_load_inner(
                             Ok(m) => Arc::new(m),
                             Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
                         };
-                        (ModelInner::Gemma4Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+                        (ModelInner::Gemma4Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid, Some(hybrid_max_ctx))
                     }
                     HybridMode::Staged => {
                         match Gemma4StagedHybridModel::load_gemma4_with_vk_cache(
@@ -1863,36 +2009,51 @@ unsafe fn aegon_model_load_inner(
                             hybrid_max_ctx,
                             eng.vk_cache_path.clone(),
                         ) {
-                            Ok(m) => (ModelInner::Gemma4StagedHybrid(Arc::new(m)), AegonBackend::Hybrid),
+                            Ok(m) => (ModelInner::Gemma4StagedHybrid(Arc::new(m)), AegonBackend::Hybrid, Some(hybrid_max_ctx)),
                             Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
                         }
                     }
                 }
             }
             AegonBackend::Auto => {
-                if let Ok(m) = Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_max_ctx) {
-                    (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights.clone(), vk_max_ctx)) {
-                    (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan)
-                } else {
-                    match Gemma4CpuModel::load(weights) {
-                        Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu),
-                        Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-                    }
+                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
+                    Gemma4HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
+                        .map(|m| (m, hex_ctx))
+                });
+                match hex_res {
+                    Ok((m, hex_ctx)) => (ModelInner::Gemma4Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
+                    Err(hex_err) => match with_vk_cache_path(vk_cache, || Gemma4VulkanModel::load(weights.clone(), vk_max_ctx)) {
+                        Ok(m) => (ModelInner::Gemma4Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
+                        Err(vk_err) => match Gemma4CpuModel::load(weights) {
+                            Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu, None),
+                            Err(cpu_err) => {
+                                set_last_error(format!(
+                                    "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
+                                ));
+                                return AegonStatus::ErrFormat;
+                            }
+                        },
+                    },
                 }
             }
             AegonBackend::Cpu => match Gemma4CpuModel::load(weights) {
-                Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu),
+                Ok(m) => (ModelInner::Gemma4Cpu(Arc::new(m)), AegonBackend::Cpu, None),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
             },
         },
         ModelArch::Qwen35 | ModelArch::GqaDense => match eng.backend {
-            AegonBackend::Hexagon => match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
-                Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-            },
+            AegonBackend::Hexagon => {
+                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
+                match Qwen35HexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
+                    Ok(m) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                }
+            }
             AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights, vk_max_ctx)) {
-                Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan),
+                Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
@@ -1904,6 +2065,10 @@ unsafe fn aegon_model_load_inner(
                     .moe
                     .as_ref()
                     .is_some_and(|m| m.first_moe_layer < cfg.num_hidden_layers);
+                let hybrid_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
                 let hex_pinned = match planned_qwen35_hexagon_bytes(&weights, hybrid_max_ctx) {
                     Ok(b) => b,
                     Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
@@ -1935,7 +2100,7 @@ unsafe fn aegon_model_load_inner(
                             Ok(m) => Arc::new(m),
                             Err(e) => { set_last_error(format!("hybrid vulkan load failed: {e}")); return AegonStatus::ErrBackend; }
                         };
-                        (ModelInner::Qwen35Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid)
+                        (ModelInner::Qwen35Hybrid(HybridModelSlot::new(vm, hm, hybrid_max_ctx)), AegonBackend::Hybrid, Some(hybrid_max_ctx))
                     }
                     HybridMode::Staged => {
                         match Qwen35StagedHybridModel::load_qwen35_with_vk_cache(
@@ -1944,39 +2109,58 @@ unsafe fn aegon_model_load_inner(
                             hybrid_max_ctx,
                             eng.vk_cache_path.clone(),
                         ) {
-                            Ok(m) => (ModelInner::Qwen35StagedHybrid(Arc::new(m)), AegonBackend::Hybrid),
+                            Ok(m) => (ModelInner::Qwen35StagedHybrid(Arc::new(m)), AegonBackend::Hybrid, Some(hybrid_max_ctx)),
                             Err(e) => { set_last_error(format!("hybrid staged load failed: {e}")); return AegonStatus::ErrBackend; }
                         }
                     }
                 }
             }
             AegonBackend::Auto => {
-                if let Ok(m) = Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_max_ctx) {
-                    (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights.clone(), vk_max_ctx)) {
-                    (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan)
-                } else {
-                    match Qwen35CpuModel::load(weights) {
-                        Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu),
-                        Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-                    }
+                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
+                    Qwen35HexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
+                        .map(|m| (m, hex_ctx))
+                });
+                match hex_res {
+                    Ok((m, hex_ctx)) => (ModelInner::Qwen35Hexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
+                    Err(hex_err) => match with_vk_cache_path(vk_cache, || Qwen35VulkanModel::load(weights.clone(), vk_max_ctx)) {
+                        Ok(m) => (ModelInner::Qwen35Vulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
+                        Err(vk_err) => match Qwen35CpuModel::load(weights) {
+                            Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu, None),
+                            Err(cpu_err) => {
+                                set_last_error(format!(
+                                    "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
+                                ));
+                                return AegonStatus::ErrFormat;
+                            }
+                        },
+                    },
                 }
             }
             AegonBackend::Cpu => match Qwen35CpuModel::load(weights) {
-                Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu),
+                Ok(m) => (ModelInner::Qwen35Cpu(Arc::new(m)), AegonBackend::Cpu, None),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
             },
         },
         ModelArch::Qwen4Moe => match eng.backend {
-            AegonBackend::Hexagon => match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
-                Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon),
-                Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
-            },
+            AegonBackend::Hexagon => {
+                let hex_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
+                match Qwen4MoeHexagonModel::load(weights, &eng.dsp_lib_dir, hex_max_ctx) {
+                    Ok(m) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_max_ctx)),
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                }
+            }
             AegonBackend::Vulkan => match with_vk_cache_path(vk_cache, || Qwen4MoeVulkanModel::load(weights, vk_max_ctx)) {
-                Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan),
+                Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
+                let hybrid_max_ctx = match resolve_hexagon_ctx_for_engine(&weights, eng) {
+                    Ok(c) => c,
+                    Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                };
                 let hex_pinned = match planned_qwen4_moe_hexagon_bytes(&weights, hybrid_max_ctx) {
                     Ok(b) => b,
                     Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
@@ -2004,24 +2188,33 @@ unsafe fn aegon_model_load_inner(
                     hybrid_max_ctx,
                     eng.vk_cache_path.clone(),
                 ) {
-                    Ok(m) => (ModelInner::Qwen4MoeHybrid(Arc::new(m)), AegonBackend::Hybrid),
+                    Ok(m) => (ModelInner::Qwen4MoeHybrid(Arc::new(m)), AegonBackend::Hybrid, Some(hybrid_max_ctx)),
                     Err(e) => { set_last_error(format!("hybrid moe model load failed: {e}")); return AegonStatus::ErrBackend; }
                 }
             }
             AegonBackend::Auto => {
-                if let Ok(m) = Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_max_ctx) {
-                    (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon)
-                } else if let Ok(m) = with_vk_cache_path(vk_cache, || Qwen4MoeVulkanModel::load(weights.clone(), vk_max_ctx)) {
-                    (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan)
-                } else {
-                    match Qwen4MoeCpuModel::load(weights) {
-                        Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu),
-                        Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
-                    }
+                let hex_res = resolve_hexagon_ctx_for_engine(&weights, eng).and_then(|hex_ctx| {
+                    Qwen4MoeHexagonModel::load(weights.clone(), &eng.dsp_lib_dir, hex_ctx)
+                        .map(|m| (m, hex_ctx))
+                });
+                match hex_res {
+                    Ok((m, hex_ctx)) => (ModelInner::Qwen4MoeHexagon(Arc::new(m)), AegonBackend::Hexagon, Some(hex_ctx)),
+                    Err(hex_err) => match with_vk_cache_path(vk_cache, || Qwen4MoeVulkanModel::load(weights.clone(), vk_max_ctx)) {
+                        Ok(m) => (ModelInner::Qwen4MoeVulkan(Arc::new(m)), AegonBackend::Vulkan, Some(vk_max_ctx)),
+                        Err(vk_err) => match Qwen4MoeCpuModel::load(weights) {
+                            Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu, None),
+                            Err(cpu_err) => {
+                                set_last_error(format!(
+                                    "all backends failed: hexagon: {hex_err}; vulkan: {vk_err}; cpu: {cpu_err}"
+                                ));
+                                return AegonStatus::ErrFormat;
+                            }
+                        },
+                    },
                 }
             }
             AegonBackend::Cpu => match Qwen4MoeCpuModel::load(weights) {
-                Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu),
+                Ok(m) => (ModelInner::Qwen4MoeCpu(Arc::new(m)), AegonBackend::Cpu, None),
                 Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
             },
         },
@@ -2045,6 +2238,7 @@ unsafe fn aegon_model_load_inner(
         vision,
         num_threads: eng.num_threads,
         active_backend,
+        loaded_max_ctx,
         speculative_enabled: eng.speculative_enabled,
     });
     unsafe { *out_model = Box::into_raw(model) };
@@ -2058,6 +2252,66 @@ pub unsafe extern "C" fn aegon_model_free(model: *mut AegonModel) {
             unsafe { drop(Box::from_raw(model)) };
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_model_max_context(
+    engine: *const AegonEngine,
+    model_path: *const c_char,
+    out_max_context: *mut u32,
+) -> AegonStatus {
+    ffi_status_guard("aegon_model_max_context", AegonStatus::ErrBackend, || {
+        unsafe { aegon_model_max_context_inner(engine, model_path, out_max_context) }
+    })
+}
+
+unsafe fn aegon_model_max_context_inner(
+    engine: *const AegonEngine,
+    model_path: *const c_char,
+    out_max_context: *mut u32,
+) -> AegonStatus {
+    if !out_max_context.is_null() {
+        unsafe { *out_max_context = 0 };
+    }
+    if engine.is_null() || model_path.is_null() || out_max_context.is_null() {
+        set_last_error("null argument to aegon_model_max_context");
+        return AegonStatus::ErrInvalidArg;
+    }
+    let eng = unsafe { &*engine };
+    let path_str = unsafe { CStr::from_ptr(model_path) }.to_string_lossy();
+    let path = Path::new(path_str.as_ref());
+    let weights = match WeightSource::open(path) {
+        Ok(w) => w,
+        Err(e) => {
+            set_last_error(e);
+            return AegonStatus::ErrIo;
+        }
+    };
+
+    match eng.backend {
+        AegonBackend::Hexagon | AegonBackend::Hybrid => match hexagon_model_limit_and_moe(&weights) {
+            Ok((limit, _)) if limit > 0 => {
+                unsafe { *out_max_context = limit.min(u32::MAX as usize) as u32 };
+                AegonStatus::Ok
+            }
+            Ok((0, _)) => {
+                set_last_error("model does not fit on Hexagon (largest usable context: 0)");
+                unsafe { *out_max_context = 0 };
+                AegonStatus::ErrBackend
+            }
+            Ok(_) => unreachable!(),
+            Err(e) => {
+                set_last_error(e);
+                unsafe { *out_max_context = 0 };
+                AegonStatus::ErrBackend
+            }
+        },
+        AegonBackend::Vulkan | AegonBackend::Cpu | AegonBackend::Auto => {
+            let declared = declared_model_max_context(&weights, path).unwrap_or(0);
+            unsafe { *out_max_context = declared.min(u32::MAX as usize) as u32 };
+            AegonStatus::Ok
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2112,6 +2366,10 @@ unsafe fn aegon_session_create_inner(
         )
     };
     let speculative_enabled = resolve_session_speculative(spec_mode, m.speculative_enabled);
+    let max_ctx = match m.loaded_max_ctx {
+        Some(model_ctx) => max_ctx.min(model_ctx),
+        None => max_ctx,
+    };
 
     let (inner, vtcm_bytes) = match &m.inner {
         ModelInner::Gemma4Cpu(cm) => (
@@ -2133,7 +2391,7 @@ unsafe fn aegon_session_create_inner(
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
         ModelInner::Gemma4Hybrid(slot) => {
-            let effective_ctx = max_ctx.min(slot.max_ctx);
+            let effective_ctx = max_ctx;
             let vtcm = slot.decode.vtcm_bytes;
             let hex_sess = match Gemma4HexagonSession::new(Arc::clone(&slot.decode), effective_ctx, m.num_threads) {
                 Ok(hs) => hs,
@@ -2155,7 +2413,7 @@ unsafe fn aegon_session_create_inner(
             (SessionInner::Gemma4Hybrid(hybrid), vtcm)
         }
         ModelInner::Gemma4StagedHybrid(hm) => {
-            let effective_ctx = max_ctx.min(hm.max_ctx);
+            let effective_ctx = max_ctx;
             match Gemma4StagedHybridSession::new(
                 Arc::clone(hm),
                 effective_ctx,
@@ -2191,7 +2449,7 @@ unsafe fn aegon_session_create_inner(
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
         ModelInner::Qwen35Hybrid(slot) => {
-            let effective_ctx = max_ctx.min(slot.max_ctx);
+            let effective_ctx = max_ctx;
             let vtcm = slot.decode.vtcm_bytes;
             let hex_sess = match Qwen35HexagonSession::new(Arc::clone(&slot.decode), effective_ctx, m.num_threads) {
                 Ok(hs) => hs,
@@ -2213,7 +2471,7 @@ unsafe fn aegon_session_create_inner(
             (SessionInner::Qwen35Hybrid(hybrid), vtcm)
         }
         ModelInner::Qwen35StagedHybrid(hm) => {
-            let effective_ctx = max_ctx.min(hm.max_ctx);
+            let effective_ctx = max_ctx;
             match Qwen35StagedHybridSession::new(
                 Arc::clone(hm),
                 effective_ctx,
@@ -2259,7 +2517,7 @@ unsafe fn aegon_session_create_inner(
             Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
         },
         ModelInner::Qwen4MoeHybrid(hm) => {
-            let effective_ctx = max_ctx.min(hm.max_ctx);
+            let effective_ctx = max_ctx;
             let mut staged_cfg = StagedHybridConfig::from_env();
             staged_cfg.speculative = speculative_enabled;
             match Qwen4MoeHybridSession::new(
@@ -3004,6 +3262,18 @@ pub unsafe extern "C" fn aegon_session_destroy(session: *mut AegonSession) {
             unsafe { drop(Box::from_raw(session)) };
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_session_max_context(session: *const AegonSession) -> u32 {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if session.is_null() {
+            return 0;
+        }
+        let s = unsafe { &*session };
+        s.inner.max_ctx().min(u32::MAX as usize) as u32
+    }))
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -5953,6 +6223,7 @@ mod tests {
             vision: vision_for_model,
             num_threads: 1,
             active_backend: AegonBackend::Hybrid,
+            loaded_max_ctx: Some(64),
             speculative_enabled: true,
         };
         assert_eq!(unsafe { aegon_model_has_vision(&aegon_model) }, 0);
@@ -6765,6 +7036,328 @@ mod tests {
                 aegon_engine_destroy(engine);
             }
         }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn choose_hexagon_max_ctx_enforces_explicit_and_default_rules() {
+        // Explicit requests within limit are used as is for both dense and MoE.
+        assert_eq!(choose_hexagon_max_ctx(1024, 8192, 9472, false), Ok(1024));
+        assert_eq!(choose_hexagon_max_ctx(16384, 8192, 65536, false), Ok(16384));
+        assert_eq!(choose_hexagon_max_ctx(16384, 8192, 45568, true), Ok(16384));
+        assert_eq!(choose_hexagon_max_ctx(9472, 8192, 9472, false), Ok(9472));
+
+        // Explicit requests above limit fail clearly without clamping silently.
+        let err = choose_hexagon_max_ctx(16384, 8192, 9472, false).unwrap_err();
+        assert!(err.contains("16384"), "missing requested in err: {err}");
+        assert!(err.contains("9472"), "missing limit in err: {err}");
+
+        let err_zero = choose_hexagon_max_ctx(4096, 8192, 0, false).unwrap_err();
+        assert!(err_zero.contains("4096"), "missing requested in err: {err_zero}");
+        assert!(err_zero.contains('0'), "missing limit in err: {err_zero}");
+
+        // No explicit request: dense defaults to min(8192, limit), MoE defaults to min(4096, limit).
+        assert_eq!(choose_hexagon_max_ctx(0, 8192, 65536, false), Ok(8192));
+        assert_eq!(choose_hexagon_max_ctx(0, 8192, 4096, false), Ok(4096));
+        assert_eq!(choose_hexagon_max_ctx(0, 8192, 45568, true), Ok(4096));
+        assert_eq!(choose_hexagon_max_ctx(0, 8192, 2048, true), Ok(2048));
+        assert!(choose_hexagon_max_ctx(0, 8192, 0, false).is_err());
+        assert!(choose_hexagon_max_ctx(0, 8192, 0, true).is_err());
+
+        // Engine env/opt resolution distinguishes explicit requests from default 8192.
+        assert_eq!(resolve_engine_max_ctx_with_env(4096, None), (4096, 4096));
+        assert_eq!(resolve_engine_max_ctx_with_env(4096, Some("16384")), (4096, 4096));
+        assert_eq!(resolve_engine_max_ctx_with_env(64, None), (256, 256));
+        assert_eq!(resolve_engine_max_ctx_with_env(0, Some("12288")), (12288, 12288));
+        assert_eq!(resolve_engine_max_ctx_with_env(0, Some("128")), (0, 8192));
+        assert_eq!(resolve_engine_max_ctx_with_env(0, Some("not-a-num")), (0, 8192));
+        assert_eq!(resolve_engine_max_ctx_with_env(0, None), (0, 8192));
+    }
+
+    fn build_tiny_gqa_aegon_for_ctx_tests(path: &Path, head_dim: usize, max_pos: Option<usize>) {
+        use aegon_core::format::{AegonWriter, ArchId, DType};
+        let hs = 256usize;
+        let nh = 4usize;
+        let nkv = 2usize;
+        let inter = 256usize;
+        let vocab = 64usize;
+        let q_dim = nh * head_dim;
+        let kv_dim = nkv * head_dim;
+
+        let max_pos_field = match max_pos {
+            Some(n) => format!(r#""max_position_embeddings":{n},"#),
+            None => String::new(),
+        };
+        let cfg_json = format!(
+            r#"{{"model_type":"gqa_dense","hidden_size":{hs},"intermediate_size":{inter},"num_hidden_layers":1,"num_attention_heads":{nh},"num_key_value_heads":{nkv},"head_dim":{head_dim},"vocab_size":{vocab},"rms_norm_eps":1e-6,"rope_theta":10000.0,"partial_rotary_factor":1.0,"full_attention_interval":1,"ssm_conv_kernel":0,"ssm_state_size":0,"ssm_num_k_heads":0,"ssm_num_v_heads":0,"ssm_inner_size":0,"eos_token_ids":[0],"tie_word_embeddings":true,"gated_attention":false,"qk_norm":false,"attention_scale":0.125,{max_pos_field}"layer_kinds":["full_attn"]}}"#
+        );
+
+        let dummy_tok = AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 1,
+            eos_id: 0,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelCl100kBase,
+        };
+
+        let zeros = |n: usize| vec![0u8; n * 4];
+        let mut wr = AegonWriter::create(
+            path,
+            ArchId::GqaDense,
+            cfg_json.as_bytes(),
+            &dummy_tok.to_bytes(),
+        )
+        .unwrap();
+        wr.add_tensor("token_embd.weight", DType::F32, &[vocab as u64, hs as u64], &zeros(vocab * hs)).unwrap();
+        wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &zeros(hs)).unwrap();
+        wr.add_tensor("blk.0.attn_norm.weight", DType::F32, &[hs as u64], &zeros(hs)).unwrap();
+        wr.add_tensor("blk.0.post_attention_norm.weight", DType::F32, &[hs as u64], &zeros(hs)).unwrap();
+        wr.add_tensor("blk.0.attn_q.weight", DType::F32, &[q_dim as u64, hs as u64], &zeros(q_dim * hs)).unwrap();
+        wr.add_tensor("blk.0.attn_k.weight", DType::F32, &[kv_dim as u64, hs as u64], &zeros(kv_dim * hs)).unwrap();
+        wr.add_tensor("blk.0.attn_v.weight", DType::F32, &[kv_dim as u64, hs as u64], &zeros(kv_dim * hs)).unwrap();
+        wr.add_tensor("blk.0.attn_output.weight", DType::F32, &[hs as u64, q_dim as u64], &zeros(hs * q_dim)).unwrap();
+        wr.add_tensor("blk.0.ffn_gate.weight", DType::F32, &[inter as u64, hs as u64], &zeros(inter * hs)).unwrap();
+        wr.add_tensor("blk.0.ffn_up.weight", DType::F32, &[inter as u64, hs as u64], &zeros(inter * hs)).unwrap();
+        wr.add_tensor("blk.0.ffn_down.weight", DType::F32, &[hs as u64, inter as u64], &zeros(hs * inter)).unwrap();
+        wr.finish().unwrap();
+    }
+
+    #[test]
+    fn aegon_model_max_context_metadata_only_and_unambiguous_zero() {
+        let with_max = tmp_file("max_ctx_with_declared.aegon");
+        let without_max = tmp_file("max_ctx_without_declared.aegon");
+        let unsupported_hex = tmp_file("max_ctx_unsupported_hex.aegon");
+        build_tiny_gqa_aegon_for_ctx_tests(&with_max, 64, Some(32768));
+        build_tiny_gqa_aegon_for_ctx_tests(&without_max, 64, None);
+        build_tiny_gqa_aegon_for_ctx_tests(&unsupported_hex, 16, Some(8192));
+
+        let c_with = CString::new(with_max.to_string_lossy().as_ref()).unwrap();
+        let c_without = CString::new(without_max.to_string_lossy().as_ref()).unwrap();
+        let c_unsup = CString::new(unsupported_hex.to_string_lossy().as_ref()).unwrap();
+        let c_missing = CString::new("/tmp/aegon_nonexistent_max_ctx_model.aegon").unwrap();
+
+        let make_eng = |backend: AegonBackend, max_ctx: u32| -> *mut AegonEngine {
+            let opts = AegonEngineOpts {
+                backend,
+                num_threads: 1,
+                dsp_lib_dir: std::ptr::null(),
+                vk_cache_path: std::ptr::null(),
+                max_context_len: max_ctx,
+                speculative_mode: 0,
+            };
+            let mut eng = std::ptr::null_mut();
+            assert_eq!(unsafe { aegon_engine_create(&opts, &mut eng) }, AegonStatus::Ok);
+            eng
+        };
+
+        let eng_hex = make_eng(AegonBackend::Hexagon, 0);
+        let eng_hyb = make_eng(AegonBackend::Hybrid, 0);
+        let eng_vk = make_eng(AegonBackend::Vulkan, 0);
+        let eng_cpu = make_eng(AegonBackend::Cpu, 0);
+        let eng_auto = make_eng(AegonBackend::Auto, 0);
+
+        // Null args -> ErrInvalidArg.
+        let mut out: u32 = 999;
+        assert_eq!(
+            unsafe { aegon_model_max_context(std::ptr::null(), c_with.as_ptr(), &mut out) },
+            AegonStatus::ErrInvalidArg
+        );
+        assert_eq!(out, 0);
+        assert_eq!(
+            unsafe { aegon_model_max_context(eng_hex, std::ptr::null(), &mut out) },
+            AegonStatus::ErrInvalidArg
+        );
+        assert_eq!(
+            unsafe { aegon_model_max_context(eng_hex, c_with.as_ptr(), std::ptr::null_mut()) },
+            AegonStatus::ErrInvalidArg
+        );
+
+        // Missing file -> ErrIo.
+        out = 999;
+        assert_eq!(
+            unsafe { aegon_model_max_context(eng_hex, c_missing.as_ptr(), &mut out) },
+            AegonStatus::ErrIo
+        );
+        assert_eq!(out, 0);
+
+        // Model with declared max_position_embeddings = 32768.
+        let mut hex_max: u32 = 0;
+        assert_eq!(
+            unsafe { aegon_model_max_context(eng_hex, c_with.as_ptr(), &mut hex_max) },
+            AegonStatus::Ok
+        );
+        assert_eq!(hex_max, 32768);
+
+        let mut hyb_max: u32 = 0;
+        assert_eq!(
+            unsafe { aegon_model_max_context(eng_hyb, c_with.as_ptr(), &mut hyb_max) },
+            AegonStatus::Ok
+        );
+        assert_eq!(hyb_max, hex_max);
+
+        for eng in [eng_vk, eng_cpu, eng_auto] {
+            let mut declared: u32 = 0;
+            assert_eq!(
+                unsafe { aegon_model_max_context(eng, c_with.as_ptr(), &mut declared) },
+                AegonStatus::Ok
+            );
+            assert_eq!(declared, 32768);
+        }
+
+        // Model without declared max: VULKAN/CPU/AUTO return Ok with 0 ("no known limit").
+        for eng in [eng_vk, eng_cpu, eng_auto] {
+            let mut declared: u32 = 123;
+            assert_eq!(
+                unsafe { aegon_model_max_context(eng, c_without.as_ptr(), &mut declared) },
+                AegonStatus::Ok
+            );
+            assert_eq!(declared, 0);
+        }
+
+        // Unsupported Hexagon geometry: HEXAGON/HYBRID return ErrBackend + 0 (never ambiguous with Ok + 0).
+        for eng in [eng_hex, eng_hyb] {
+            let mut lim: u32 = 123;
+            assert_eq!(
+                unsafe { aegon_model_max_context(eng, c_unsup.as_ptr(), &mut lim) },
+                AegonStatus::ErrBackend
+            );
+            assert_eq!(lim, 0);
+            let err = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy();
+            assert!(!err.is_empty());
+        }
+
+        // Explicit request above Hexagon limit fails cleanly before touching DSP.
+        let eng_hex_over = make_eng(AegonBackend::Hexagon, 65536);
+        let mut model = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { aegon_model_load(eng_hex_over, c_with.as_ptr(), &mut model) },
+            AegonStatus::ErrBackend
+        );
+        assert!(model.is_null());
+        let err = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy().into_owned();
+        assert!(err.contains("65536"), "error should name requested ctx: {err}");
+        assert!(err.contains("32768"), "error should name model limit: {err}");
+
+        let eng_hyb_over = make_eng(AegonBackend::Hybrid, 65536);
+        assert_eq!(
+            unsafe { aegon_model_load(eng_hyb_over, c_with.as_ptr(), &mut model) },
+            AegonStatus::ErrBackend
+        );
+        let err_hyb = unsafe { CStr::from_ptr(aegon_last_error()) }.to_string_lossy().into_owned();
+        assert!(err_hyb.contains("65536") && err_hyb.contains("32768"), "err={err_hyb}");
+
+        unsafe {
+            aegon_engine_destroy(eng_hex);
+            aegon_engine_destroy(eng_hyb);
+            aegon_engine_destroy(eng_vk);
+            aegon_engine_destroy(eng_cpu);
+            aegon_engine_destroy(eng_auto);
+            aegon_engine_destroy(eng_hex_over);
+            aegon_engine_destroy(eng_hyb_over);
+        }
+        let _ = std::fs::remove_file(&with_max);
+        let _ = std::fs::remove_file(&without_max);
+        let _ = std::fs::remove_file(&unsupported_hex);
+    }
+
+    #[test]
+    fn session_max_ctx_clamps_to_loaded_model_and_reports_via_aegon_session_max_context() {
+        assert_eq!(unsafe { aegon_session_max_context(std::ptr::null()) }, 0);
+
+        let path = tmp_file("sess_ctx_bounds.aegon");
+        build_tiny_qwen35_vision_aegon(&path);
+        let c_path = CString::new(path.to_string_lossy().as_ref()).unwrap();
+
+        // 1. CPU model has no model-level cap: sessions larger than engine max_context_len keep
+        // their requested size, and session max_context_len == 0 / NULL stays 2048.
+        let e_opts = AegonEngineOpts {
+            backend: AegonBackend::Cpu,
+            num_threads: 1,
+            dsp_lib_dir: std::ptr::null(),
+            vk_cache_path: std::ptr::null(),
+            max_context_len: 512,
+            speculative_mode: 0,
+        };
+        let mut engine = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_engine_create(&e_opts, &mut engine) }, AegonStatus::Ok);
+        let mut cpu_model = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_model_load(engine, c_path.as_ptr(), &mut cpu_model) }, AegonStatus::Ok);
+
+        let mut sess_big = std::ptr::null_mut();
+        let big_opts = AegonSessionOpts {
+            max_context_len: 4096,
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            seed: 1,
+            speculative_mode: 0,
+        };
+        assert_eq!(unsafe { aegon_session_create(cpu_model, &big_opts, &mut sess_big) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_max_context(sess_big) }, 4096);
+
+        let mut sess_def = std::ptr::null_mut();
+        assert_eq!(unsafe { aegon_session_create(cpu_model, std::ptr::null(), &mut sess_def) }, AegonStatus::Ok);
+        assert_eq!(unsafe { aegon_session_max_context(sess_def) }, 2048);
+
+        unsafe {
+            aegon_session_destroy(sess_big);
+            aegon_session_destroy(sess_def);
+            aegon_model_free(cpu_model);
+            aegon_engine_destroy(engine);
+        }
+
+        // 2. Fixed-context model (loaded_max_ctx = 64): sessions requesting > 64 (including
+        // default 0 -> 2048 and NULL opts) succeed and report the reduced context via
+        // aegon_session_max_context.
+        let ws = WeightSource::open(&path).unwrap();
+        let staged = Qwen35StagedHybridModel::load_qwen35(ws, String::new(), 64).unwrap();
+        let fixed_model = AegonModel {
+            inner: ModelInner::Qwen35StagedHybrid(Arc::new(staged)),
+            model_path: path.clone(),
+            vision: None,
+            num_threads: 1,
+            active_backend: AegonBackend::Hybrid,
+            loaded_max_ctx: Some(64),
+            speculative_enabled: true,
+        };
+        let fixed_ptr = &fixed_model as *const AegonModel as *mut AegonModel;
+
+        for (req_ctx, expected_ctx) in [(32u32, 32u32), (64, 64), (128, 64), (0, 64)] {
+            let mut s = std::ptr::null_mut();
+            let s_opts = AegonSessionOpts {
+                max_context_len: req_ctx,
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 1,
+                seed: 1,
+                speculative_mode: 0,
+            };
+            assert_eq!(
+                unsafe { aegon_session_create(fixed_ptr, &s_opts, &mut s) },
+                AegonStatus::Ok,
+                "req_ctx={req_ctx}"
+            );
+            assert_eq!(
+                unsafe { aegon_session_max_context(s) },
+                expected_ctx,
+                "req_ctx={req_ctx}"
+            );
+            unsafe { aegon_session_destroy(s) };
+        }
+
+        let mut null_opts_sess = std::ptr::null_mut();
+        assert_eq!(
+            unsafe { aegon_session_create(fixed_ptr, std::ptr::null(), &mut null_opts_sess) },
+            AegonStatus::Ok
+        );
+        assert_eq!(unsafe { aegon_session_max_context(null_opts_sess) }, 64);
+        unsafe { aegon_session_destroy(null_opts_sess) };
+
         let _ = std::fs::remove_file(&path);
     }
 }

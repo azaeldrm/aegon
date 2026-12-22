@@ -4,10 +4,26 @@
 *.o
 *.so
 *.apk
+*.aar
 *.dex
 *.spv
 *.keystore
+*.jks
+
+# Gradle / Android / Kotlin / CMake outputs (any depth)
+build/
+.gradle/
+.kotlin/
+.cxx/
+.externalNativeBuild/
+local.properties
+*.hprof
+hs_err_pid*.log
+
+# Python & Node
+__pycache__/
+*.pyc
+node_modules/
 
 # Local scratch & device dumps
 /.local/
-/probes/build/

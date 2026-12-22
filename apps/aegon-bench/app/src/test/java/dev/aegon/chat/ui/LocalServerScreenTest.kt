@@ -28,6 +28,7 @@ import dev.aegon.chat.settings.AppSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -195,7 +196,7 @@ class LocalServerScreenTest {
   }
 
   @Test
-  fun snippetsAndHexagonContextNoteMatchRules() {
+  fun snippetsAndReducedContextNoteMatchRules() {
     assertEquals("http://127.0.0.1:8080/v1", LocalServerSnippets.baseUrl(8080))
     val curl = LocalServerSnippets.curlCommand(8080)
     assertFalse("curl example must be a single line", curl.contains('\n'))
@@ -206,7 +207,7 @@ class LocalServerScreenTest {
       port = 8080,
       modelId = "gemma-4-E2B-it-q3_m.aegon",
       modelName = "Gemma 4 E2B",
-      contextWindow = 2048,
+      contextWindow = 9472,
       maxTokens = 512,
     )
     assertFalse("UI snippet must not expose .aegon", piJson.contains(".aegon"))
@@ -220,16 +221,47 @@ class LocalServerScreenTest {
     assertEquals("gemma-4-E2B-it-q3_m", (modelObj.entries["id"] as MiniJsonValue.Str).value)
     assertNotNull(modelObj.entries["contextWindow"])
 
-    // Hexagon/Hybrid note rules.
-    assertTrue(LocalServerSnippets.shouldShowHexagonContextNote(Backend.HEXAGON, SampleData.gemma, null))
-    assertTrue(LocalServerSnippets.shouldShowHexagonContextNote(Backend.HYBRID, SampleData.gemma, null))
-    assertFalse(LocalServerSnippets.shouldShowHexagonContextNote(Backend.VULKAN, SampleData.gemma, null))
-    // Auto tries Hexagon first, so an agent config must not promise more than Hexagon can read.
-    assertTrue(LocalServerSnippets.shouldShowHexagonContextNote(Backend.AUTO, SampleData.gemma, null))
-    assertEquals(2048, LocalServerSnippets.effectiveContextTokens(4096, Backend.AUTO, SampleData.gemma, null))
-    assertEquals(4096, LocalServerSnippets.effectiveContextTokens(4096, Backend.AUTO, SampleData.gemma, Backend.VULKAN))
-    assertTrue(LocalServerSnippets.shouldShowHexagonContextNote(Backend.AUTO, SampleData.gemma, Backend.HEXAGON))
-    assertTrue(LocalServerSnippets.shouldShowHexagonContextNote(Backend.AUTO, SampleData.gemma, Backend.HYBRID))
-    assertFalse(LocalServerSnippets.shouldShowHexagonContextNote(Backend.AUTO, SampleData.gemma, Backend.VULKAN))
+    // Unloaded engine uses configured context without any hardcoded 2048 cap.
+    assertEquals(8192, LocalServerSnippets.effectiveContextTokens(8192, EngineState()))
+    assertNull(LocalServerSnippets.contextLimitNote(EngineState()))
+
+    // Loaded Hexagon at full requested context: no reduction note.
+    val fullHexagon = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 8192,
+      requestedContextLen = 8192,
+    )
+    assertEquals(8192, LocalServerSnippets.effectiveContextTokens(8192, fullHexagon))
+    assertNull(LocalServerSnippets.contextLimitNote(fullHexagon))
+
+    // Loaded Hexagon reduced from 16384 to 9472: shows really loaded context and plain-words note.
+    val reducedHexagon = EngineState(
+      loadedModelPath = SampleData.gemma.file.absolutePath,
+      requestedBackend = Backend.HEXAGON,
+      activeBackend = Backend.HEXAGON,
+      contextLen = 9472,
+      requestedContextLen = 16384,
+    )
+    assertEquals(9472, LocalServerSnippets.effectiveContextTokens(16384, reducedHexagon))
+    assertEquals(
+      "This model reads at most 9472 tokens on Hexagon.",
+      LocalServerSnippets.contextLimitNote(reducedHexagon),
+    )
+
+    // Rendered LocalServerScreen shows the reduced context and plain-words note.
+    harness.interact({
+      ServerScreen(
+        serverState = LocalServerState.Running(8080, ServerActivity.Idle()),
+        settings = AppSettings(backend = Backend.HEXAGON, contextSize = 16384),
+        engineState = reducedHexagon,
+      )
+    }) {
+      rule.onNodeWithText("Context up to 9472 tokens").performScrollTo().assertIsDisplayed()
+      rule.onNodeWithText("This model reads at most 9472 tokens on Hexagon.")
+        .performScrollTo()
+        .assertIsDisplayed()
+    }
   }
 }

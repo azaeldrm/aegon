@@ -161,7 +161,7 @@ export interface EngineOptions {
   dspLibDir?: string;
   /** Optional explicit Vulkan pipeline cache file path (defaults to app `cacheDir`). */
   vkCachePath?: string;
-  /** Model-load context cap (`0` or omitted = native default: 8192; Hexagon caps at 2048). */
+  /** Model-load context cap (`0` or omitted = native default: 8192, or 4096 for MoE models on Hexagon and Hybrid, reduced if the model allows less). */
   maxContextLen?: number;
   /** Engine-level speculative decoding mode (`'default'` | `'on'` | `'off'`). */
   speculativeMode?: AegonSpeculativeMode;

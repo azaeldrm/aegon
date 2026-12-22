@@ -114,6 +114,16 @@ impl SlotDecision {
     pub const fn needs_fill(self) -> bool {
         matches!(self, Self::Miss(_))
     }
+
+    #[inline]
+    pub const fn offset_slot(self, offset: usize) -> Self {
+        match self {
+            Self::Hit(s) => Self::Hit(s + offset),
+            Self::PrefetchPending(s) => Self::PrefetchPending(s + offset),
+            Self::Miss(s) => Self::Miss(s + offset),
+            Self::DuplicateMiss(s) => Self::DuplicateMiss(s + offset),
+        }
+    }
 }
 
 /// Aggregate counts returned by `ExpertCache::plan_single`.
@@ -284,6 +294,20 @@ impl CacheStats {
             0.0
         } else {
             self.prefetch_hits as f64 / resolved as f64
+        }
+    }
+
+    #[inline]
+    pub const fn combine(self, other: Self) -> Self {
+        Self {
+            hits: self.hits.saturating_add(other.hits),
+            misses: self.misses.saturating_add(other.misses),
+            prefetch_issued: self.prefetch_issued.saturating_add(other.prefetch_issued),
+            prefetch_hits: self.prefetch_hits.saturating_add(other.prefetch_hits),
+            prefetch_wasted: self.prefetch_wasted.saturating_add(other.prefetch_wasted),
+            prefetch_cancelled: self.prefetch_cancelled.saturating_add(other.prefetch_cancelled),
+            evictions: self.evictions.saturating_add(other.evictions),
+            promotions: self.promotions.saturating_add(other.promotions),
         }
     }
 }
@@ -1137,6 +1161,43 @@ impl ExpertCache {
         self.key_index.get(key).map(|s| (s, self.slots[s].state))
     }
 
+    /// Read-only pre-flight check for `plan_single` so multi-pool facades can validate every
+    /// pool before mutating any of them.
+    fn check_single_capacity(&self, layer: usize, experts: &[u32]) -> Result<(), CacheError> {
+        let mut unique_hits_ready = 0usize;
+        let mut unique_misses = 0usize;
+        let mut unique_prefetch_hits = 0usize;
+        for (i, &eid) in experts.iter().enumerate() {
+            if experts[..i].contains(&eid) {
+                continue;
+            }
+            let key = ExpertKey::new(layer, eid);
+            match self.key_index.get(key) {
+                Some(slot) => match self.slots[slot].state {
+                    SlotState::Ready => unique_hits_ready += 1,
+                    SlotState::Prefetching => unique_prefetch_hits += 1,
+                    SlotState::Empty => unique_misses += 1,
+                },
+                None => unique_misses += 1,
+            }
+        }
+        let other_inflight = self.inflight_prefetches.saturating_sub(unique_prefetch_hits);
+        let available_evictable = self
+            .capacity
+            .saturating_sub(unique_hits_ready)
+            .saturating_sub(unique_prefetch_hits)
+            .saturating_sub(other_inflight);
+        if unique_misses > available_evictable {
+            return Err(CacheError::InsufficientCapacity {
+                needed_misses: unique_misses,
+                available_evictable,
+                capacity: self.capacity,
+                inflight_prefetches: self.inflight_prefetches,
+            });
+        }
+        Ok(())
+    }
+
     /// Plan a single token's selected experts for `layer` with zero heap allocations.
     ///
     /// Pass 1 resolves all `Hit` and `PrefetchPending` experts and pins them to the new epoch.
@@ -1179,37 +1240,7 @@ impl ExpertCache {
         }
 
         // Pre-flight capacity check so errors leave cache state untouched.
-        let mut unique_hits_ready = 0usize;
-        let mut unique_misses = 0usize;
-        let mut unique_prefetch_hits = 0usize;
-        for (i, &eid) in experts.iter().enumerate() {
-            if experts[..i].contains(&eid) {
-                continue;
-            }
-            let key = ExpertKey::new(layer, eid);
-            match self.key_index.get(key) {
-                Some(slot) => match self.slots[slot].state {
-                    SlotState::Ready => unique_hits_ready += 1,
-                    SlotState::Prefetching => unique_prefetch_hits += 1,
-                    SlotState::Empty => unique_misses += 1,
-                },
-                None => unique_misses += 1,
-            }
-        }
-        let other_inflight = self.inflight_prefetches.saturating_sub(unique_prefetch_hits);
-        let available_evictable = self
-            .capacity
-            .saturating_sub(unique_hits_ready)
-            .saturating_sub(unique_prefetch_hits)
-            .saturating_sub(other_inflight);
-        if unique_misses > available_evictable {
-            return Err(CacheError::InsufficientCapacity {
-                needed_misses: unique_misses,
-                available_evictable,
-                capacity: self.capacity,
-                inflight_prefetches: self.inflight_prefetches,
-            });
-        }
+        self.check_single_capacity(layer, experts)?;
 
         trace('S', layer, experts.iter().copied());
         self.last_evictions.clear();
@@ -1266,6 +1297,176 @@ impl ExpertCache {
         Ok(summary)
     }
 
+    /// Build CSR groups in `plan` from `assignments` without mutating cache state.
+    fn build_grouped_csr(
+        num_experts: usize,
+        assignments: &[ExpertAssignment],
+        plan: &mut GroupedPlan,
+    ) {
+        plan.groups.clear();
+        plan.hit_groups.clear();
+        plan.pending_groups.clear();
+        plan.miss_groups.clear();
+        plan.tokens.clear();
+        plan.weights.clear();
+        plan.counts.clear();
+        plan.write_pos.clear();
+
+        if assignments.is_empty() {
+            return;
+        }
+
+        if num_experts <= DIRECT_KEY_LIMIT {
+            if plan.eid_to_grp.len() < num_experts {
+                plan.eid_to_grp.resize(num_experts, NONE_IDX);
+            }
+            for a in assignments {
+                let eid = a.expert as usize;
+                let g = plan.eid_to_grp[eid];
+                let gi = if g == NONE_IDX {
+                    let idx = plan.groups.len();
+                    plan.eid_to_grp[eid] = idx as u32;
+                    plan.groups.push(ExpertGroup {
+                        expert: a.expert,
+                        slot: 0,
+                        status: GroupStatus::Miss,
+                        tok_offset: 0,
+                        tok_count: 0,
+                    });
+                    plan.counts.push(0);
+                    idx
+                } else {
+                    g as usize
+                };
+                plan.counts[gi] += 1;
+            }
+            let mut off = 0u32;
+            for (gi, grp) in plan.groups.iter_mut().enumerate() {
+                let c = plan.counts[gi];
+                grp.tok_offset = off;
+                grp.tok_count = c;
+                plan.write_pos.push(off);
+                off += c;
+            }
+            plan.tokens.resize(off as usize, 0);
+            plan.weights.resize(off as usize, 0.0);
+            for a in assignments {
+                let gi = plan.eid_to_grp[a.expert as usize] as usize;
+                let pos = plan.write_pos[gi] as usize;
+                plan.tokens[pos] = a.token;
+                plan.weights[pos] = a.weight;
+                plan.write_pos[gi] += 1;
+            }
+            for grp in &plan.groups {
+                plan.eid_to_grp[grp.expert as usize] = NONE_IDX;
+            }
+        } else {
+            plan.order_scratch.clear();
+            plan.order_scratch.extend(0..assignments.len());
+            plan.order_scratch
+                .sort_unstable_by_key(|&i| (assignments[i].expert, assignments[i].token));
+            let mut i = 0usize;
+            while i < plan.order_scratch.len() {
+                let eid = assignments[plan.order_scratch[i]].expert;
+                let start = plan.tokens.len() as u32;
+                let mut count = 0u32;
+                while i < plan.order_scratch.len()
+                    && assignments[plan.order_scratch[i]].expert == eid
+                {
+                    let a = assignments[plan.order_scratch[i]];
+                    plan.tokens.push(a.token);
+                    plan.weights.push(a.weight);
+                    count += 1;
+                    i += 1;
+                }
+                plan.groups.push(ExpertGroup {
+                    expert: eid,
+                    slot: 0,
+                    status: GroupStatus::Miss,
+                    tok_offset: start,
+                    tok_count: count,
+                });
+            }
+        }
+    }
+
+    /// Read-only capacity pre-flight check against a CSR `plan` built by `build_grouped_csr`.
+    fn check_grouped_csr_capacity(&self, layer: usize, plan: &GroupedPlan) -> Result<(), CacheError> {
+        let mut n_ready = 0usize;
+        let mut n_pending = 0usize;
+        let mut n_miss = 0usize;
+        for grp in &plan.groups {
+            let key = ExpertKey::new(layer, grp.expert);
+            match self.key_index.get(key) {
+                Some(slot) => match self.slots[slot].state {
+                    SlotState::Ready => n_ready += 1,
+                    SlotState::Prefetching => n_pending += 1,
+                    SlotState::Empty => n_miss += 1,
+                },
+                None => n_miss += 1,
+            }
+        }
+        let other_inflight = self.inflight_prefetches.saturating_sub(n_pending);
+        let available_evictable = self
+            .capacity
+            .saturating_sub(n_ready)
+            .saturating_sub(n_pending)
+            .saturating_sub(other_inflight);
+        if n_miss > available_evictable {
+            return Err(CacheError::InsufficientCapacity {
+                needed_misses: n_miss,
+                available_evictable,
+                capacity: self.capacity,
+                inflight_prefetches: self.inflight_prefetches,
+            });
+        }
+        Ok(())
+    }
+
+    /// Commit a pre-checked CSR `plan` into the cache.
+    fn commit_grouped_csr(&mut self, layer: usize, plan: &mut GroupedPlan) {
+        self.last_evictions.clear();
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+        }
+        let cur_epoch = self.epoch;
+
+        // Pass 1: pin all hits and in-flight prefetches.
+        for (gi, grp) in plan.groups.iter_mut().enumerate() {
+            let key = ExpertKey::new(layer, grp.expert);
+            if let Some(slot) = self.key_index.get(key) {
+                let state = self.slots[slot].state;
+                self.touch_hit(slot, key, cur_epoch);
+                grp.slot = slot;
+                match state {
+                    SlotState::Ready => {
+                        grp.status = GroupStatus::Hit;
+                        plan.hit_groups.push(gi);
+                    }
+                    SlotState::Prefetching => {
+                        grp.status = GroupStatus::PrefetchPending;
+                        plan.pending_groups.push(gi);
+                    }
+                    SlotState::Empty => unreachable!("empty slot present in key_index"),
+                }
+            } else {
+                plan.miss_groups.push(gi);
+            }
+        }
+
+        // Pass 2: reserve disjoint victim slots for all unique misses.
+        for &gi in &plan.miss_groups {
+            let eid = plan.groups[gi].expert;
+            let key = ExpertKey::new(layer, eid);
+            let slot = self
+                .allocate_demand_slot(key, cur_epoch)
+                .expect("pre-flight capacity check guaranteed an evictable slot");
+            plan.groups[gi].slot = slot;
+            plan.groups[gi].status = GroupStatus::Miss;
+        }
+    }
+
     /// Group a batch of `B * top_k` `(token, expert, weight)` assignments by unique `expert`
     /// into CSR layout in `plan`, resolving hits / pending prefetches / misses with epoch pinning.
     ///
@@ -1309,157 +1510,17 @@ impl ExpertCache {
         }
 
         trace('G', layer, assignments.iter().map(|a| a.expert));
-
-        // Build CSR groups: O(N) counting sort when num_experts <= DIRECT_KEY_LIMIT,
-        // else sort-by-expert fallback using reusable scratch.
-        if self.num_experts <= DIRECT_KEY_LIMIT {
-            if plan.eid_to_grp.len() < self.num_experts {
-                plan.eid_to_grp.resize(self.num_experts, NONE_IDX);
-            }
-            for a in assignments {
-                let eid = a.expert as usize;
-                let g = plan.eid_to_grp[eid];
-                let gi = if g == NONE_IDX {
-                    let idx = plan.groups.len();
-                    plan.eid_to_grp[eid] = idx as u32;
-                    plan.groups.push(ExpertGroup {
-                        expert: a.expert,
-                        slot: 0,
-                        status: GroupStatus::Miss,
-                        tok_offset: 0,
-                        tok_count: 0,
-                    });
-                    plan.counts.push(0);
-                    idx
-                } else {
-                    g as usize
-                };
-                plan.counts[gi] += 1;
-            }
-            let mut off = 0u32;
-            for (gi, grp) in plan.groups.iter_mut().enumerate() {
-                let c = plan.counts[gi];
-                grp.tok_offset = off;
-                grp.tok_count = c;
-                plan.write_pos.push(off);
-                off += c;
-            }
-            plan.tokens.resize(off as usize, 0);
-            plan.weights.resize(off as usize, 0.0);
-            for a in assignments {
-                let gi = plan.eid_to_grp[a.expert as usize] as usize;
-                let pos = plan.write_pos[gi] as usize;
-                plan.tokens[pos] = a.token;
-                plan.weights[pos] = a.weight;
-                plan.write_pos[gi] += 1;
-            }
-            // O(unique) cleanup of eid_to_grp.
-            for grp in &plan.groups {
-                plan.eid_to_grp[grp.expert as usize] = NONE_IDX;
-            }
-        } else {
-            plan.order_scratch.clear();
-            plan.order_scratch.extend(0..assignments.len());
-            plan.order_scratch
-                .sort_unstable_by_key(|&i| (assignments[i].expert, assignments[i].token));
-            let mut i = 0usize;
-            while i < plan.order_scratch.len() {
-                let eid = assignments[plan.order_scratch[i]].expert;
-                let start = plan.tokens.len() as u32;
-                let mut count = 0u32;
-                while i < plan.order_scratch.len()
-                    && assignments[plan.order_scratch[i]].expert == eid
-                {
-                    let a = assignments[plan.order_scratch[i]];
-                    plan.tokens.push(a.token);
-                    plan.weights.push(a.weight);
-                    count += 1;
-                    i += 1;
-                }
-                plan.groups.push(ExpertGroup {
-                    expert: eid,
-                    slot: 0,
-                    status: GroupStatus::Miss,
-                    tok_offset: start,
-                    tok_count: count,
-                });
-            }
-        }
+        Self::build_grouped_csr(self.num_experts, assignments, plan);
 
         // Pre-flight capacity check so InsufficientCapacity never leaves partial mutations.
-        let mut n_ready = 0usize;
-        let mut n_pending = 0usize;
-        let mut n_miss = 0usize;
-        for grp in &plan.groups {
-            let key = ExpertKey::new(layer, grp.expert);
-            match self.key_index.get(key) {
-                Some(slot) => match self.slots[slot].state {
-                    SlotState::Ready => n_ready += 1,
-                    SlotState::Prefetching => n_pending += 1,
-                    SlotState::Empty => n_miss += 1,
-                },
-                None => n_miss += 1,
-            }
-        }
-        let other_inflight = self.inflight_prefetches.saturating_sub(n_pending);
-        let available_evictable = self
-            .capacity
-            .saturating_sub(n_ready)
-            .saturating_sub(n_pending)
-            .saturating_sub(other_inflight);
-        if n_miss > available_evictable {
+        if let Err(e) = self.check_grouped_csr_capacity(layer, plan) {
             plan.groups.clear();
             plan.tokens.clear();
             plan.weights.clear();
-            return Err(CacheError::InsufficientCapacity {
-                needed_misses: n_miss,
-                available_evictable,
-                capacity: self.capacity,
-                inflight_prefetches: self.inflight_prefetches,
-            });
+            return Err(e);
         }
 
-        self.last_evictions.clear();
-        self.epoch = self.epoch.wrapping_add(1);
-        if self.epoch == 0 {
-            self.epoch = 1;
-        }
-        let cur_epoch = self.epoch;
-
-        // Pass 1: pin all hits and in-flight prefetches.
-        for (gi, grp) in plan.groups.iter_mut().enumerate() {
-            let key = ExpertKey::new(layer, grp.expert);
-            if let Some(slot) = self.key_index.get(key) {
-                let state = self.slots[slot].state;
-                self.touch_hit(slot, key, cur_epoch);
-                grp.slot = slot;
-                match state {
-                    SlotState::Ready => {
-                        grp.status = GroupStatus::Hit;
-                        plan.hit_groups.push(gi);
-                    }
-                    SlotState::Prefetching => {
-                        grp.status = GroupStatus::PrefetchPending;
-                        plan.pending_groups.push(gi);
-                    }
-                    SlotState::Empty => unreachable!("empty slot present in key_index"),
-                }
-            } else {
-                plan.miss_groups.push(gi);
-            }
-        }
-
-        // Pass 2: reserve disjoint victim slots for all unique misses.
-        for &gi in &plan.miss_groups {
-            let eid = plan.groups[gi].expert;
-            let key = ExpertKey::new(layer, eid);
-            let slot = self
-                .allocate_demand_slot(key, cur_epoch)
-                .expect("pre-flight capacity check guaranteed an evictable slot");
-            plan.groups[gi].slot = slot;
-            plan.groups[gi].status = GroupStatus::Miss;
-        }
-
+        self.commit_grouped_csr(layer, plan);
         Ok(())
     }
 
@@ -1811,6 +1872,865 @@ impl ExpertCache {
         }
         self.unlink(idx);
         self.push_front(seg, idx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-size-class expert cache facade (TwoPoolExpertCache & ExpertCachePolicy)
+// ---------------------------------------------------------------------------
+
+/// Two-size-class expert layout summary derived purely from a model file's expert table.
+///
+/// Class `0` is the smaller aligned slot stride (e.g. `Q2_G64`); class `1` is the larger aligned
+/// slot stride (e.g. `Q3_G32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TwoPoolClassInfo {
+    /// Aligned slot stride in bytes for class 0 (smaller) and class 1 (larger).
+    pub slot_strides: [usize; 2],
+    /// Total number of experts in the model belonging to each class.
+    pub total_experts: [usize; 2],
+    /// Maximum number of experts of each class in any single layer.
+    pub max_layer_experts: [usize; 2],
+}
+
+/// Resolved per-class slot capacities, floors, and byte budgets for a two-pool expert cache.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TwoPoolBudgetPlan {
+    pub total_budget_bytes: usize,
+    pub slot_strides: [usize; 2],
+    pub target_slots: [usize; 2],
+    pub floor_slots: [usize; 2],
+    pub pool_bytes: [usize; 2],
+    pub slots_per_slab: [usize; 2],
+    /// Effective percentage (`0.0..=100.0`) of `total_budget_bytes` assigned to class 1 (large).
+    pub large_pct: f64,
+}
+
+impl TwoPoolBudgetPlan {
+    #[inline]
+    pub const fn total_slots(&self) -> usize {
+        self.target_slots[0].saturating_add(self.target_slots[1])
+    }
+
+    #[inline]
+    pub const fn total_planned_bytes(&self) -> usize {
+        self.pool_bytes[0].saturating_add(self.pool_bytes[1])
+    }
+}
+
+/// Read optional `AEGON_MOE_Q3_POOL_PCT` override (`0.0..=100.0`).
+pub fn read_q3_pool_pct_env() -> Option<f64> {
+    let raw = std::env::var("AEGON_MOE_Q3_POOL_PCT").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(0.0, 100.0))
+}
+
+/// Default byte share (`0.0..=100.0`) for class 1 (larger / higher-precision experts) computed
+/// purely from the file's per-class expert counts and slot strides.
+///
+/// Starting from byte-proportional share `b_c = N_c * S_c`, weighting the larger class by
+/// `sqrt(S_1 / S_0)` reflects two file-intrinsic properties: (1) each class-1 miss costs
+/// `S_1 / S_0` times more flash bandwidth than a class-0 miss, and (2) mixed-precision MoE
+/// packers assign higher precision to the higher-impact / higher-frequency experts.
+///
+/// Formula: `w0 = N0 * S0`, `w1 = N1 * S1 * sqrt(S1 / S0)`, `pct_large = 100 * w1 / (w0 + w1)`.
+/// Converges smoothly to count-proportional as `S1 -> S0`, and to 0%/100% as `N1 -> 0`/`N0 -> 0`.
+/// Override anytime via `AEGON_MOE_Q3_POOL_PCT`.
+pub fn default_two_pool_large_pct(info: TwoPoolClassInfo) -> f64 {
+    let s0 = info.slot_strides[0] as f64;
+    let s1 = info.slot_strides[1] as f64;
+    let b0 = (info.total_experts[0] as f64) * s0;
+    let b1 = (info.total_experts[1] as f64) * s1;
+    if b0 <= 0.0 && b1 <= 0.0 {
+        return 50.0;
+    }
+    if b1 <= 0.0 {
+        return 0.0;
+    }
+    if b0 <= 0.0 {
+        return 100.0;
+    }
+    let size_ratio_boost = if s0 > 0.0 && s1 > s0 {
+        (s1 / s0).sqrt()
+    } else {
+        1.0
+    };
+    let w1 = b1 * size_ratio_boost;
+    (100.0 * w1 / (b0 + w1)).clamp(0.0, 100.0)
+}
+
+/// Partition `total_budget_bytes` between class 0 (small) and class 1 (large) respecting:
+/// - `target_slots[0] * stride[0] + target_slots[1] * stride[1] <= total_budget_bytes`
+/// - per-class floors (guaranteeing single-token `top_k`, and speculative `verify_batch` + 16
+///   headroom whenever total budget permits)
+/// - per-class caps at `info.total_experts[c]` (redistributing any excess bytes to the other pool).
+pub fn plan_two_pool_budget(
+    info: TwoPoolClassInfo,
+    total_budget_bytes: usize,
+    max_slab_bytes: usize,
+    top_k: usize,
+    verify_batch: usize,
+    large_pct_override: Option<f64>,
+) -> Result<TwoPoolBudgetPlan, String> {
+    let s0 = info.slot_strides[0];
+    let s1 = info.slot_strides[1];
+    if s0 == 0 || s1 == 0 {
+        return Err("two-pool slot strides must be non-zero".into());
+    }
+    if info.total_experts[0] == 0 || info.total_experts[1] == 0 {
+        return Err("two-pool cache requires non-zero experts in both classes".into());
+    }
+
+    let hard_floor = [
+        top_k
+            .max(1)
+            .min(info.max_layer_experts[0].max(1))
+            .min(info.total_experts[0]),
+        top_k
+            .max(1)
+            .min(info.max_layer_experts[1].max(1))
+            .min(info.total_experts[1]),
+    ];
+    let hard_floor_bytes = hard_floor[0]
+        .saturating_mul(s0)
+        .saturating_add(hard_floor[1].saturating_mul(s1));
+    if total_budget_bytes < hard_floor_bytes {
+        return Err(format!(
+            "two-pool cache budget ({total_budget_bytes} B) below minimum decode floors \
+             ({}x{s0} + {}x{s1} = {hard_floor_bytes} B)",
+            hard_floor[0], hard_floor[1]
+        ));
+    }
+
+    let verify_need = verify_batch.max(1).saturating_mul(top_k.max(1));
+    let pref_floor = [
+        verify_need
+            .min(info.max_layer_experts[0].max(1))
+            .saturating_add(16)
+            .min(info.total_experts[0])
+            .max(hard_floor[0]),
+        verify_need
+            .min(info.max_layer_experts[1].max(1))
+            .saturating_add(16)
+            .min(info.total_experts[1])
+            .max(hard_floor[1]),
+    ];
+    let pref_floor_bytes = pref_floor[0]
+        .saturating_mul(s0)
+        .saturating_add(pref_floor[1].saturating_mul(s1));
+    let floor_slots = if pref_floor_bytes <= total_budget_bytes {
+        pref_floor
+    } else {
+        hard_floor
+    };
+
+    let req_pct = large_pct_override
+        .unwrap_or_else(|| default_two_pool_large_pct(info))
+        .clamp(0.0, 100.0);
+
+    let max_large_by_floor0 =
+        (total_budget_bytes.saturating_sub(floor_slots[0].saturating_mul(s0))) / s1;
+    let max_large = max_large_by_floor0.min(info.total_experts[1]);
+    let desired_large_bytes = ((total_budget_bytes as f64) * (req_pct / 100.0)).round() as usize;
+    let mut large_slots = (desired_large_bytes / s1).clamp(floor_slots[1], max_large.max(floor_slots[1]));
+
+    let rem_for_small = total_budget_bytes.saturating_sub(large_slots.saturating_mul(s1));
+    let small_slots = (rem_for_small / s0)
+        .clamp(floor_slots[0], info.total_experts[0]);
+
+    // If small pool hit its model-wide expert cap, donate leftover bytes back to large pool.
+    let used_bytes = small_slots
+        .saturating_mul(s0)
+        .saturating_add(large_slots.saturating_mul(s1));
+    let leftover = total_budget_bytes.saturating_sub(used_bytes);
+    if leftover >= s1 && large_slots < info.total_experts[1] {
+        let extra = (leftover / s1).min(info.total_experts[1] - large_slots);
+        large_slots += extra;
+    }
+
+    let pool_bytes = [small_slots.saturating_mul(s0), large_slots.saturating_mul(s1)];
+    let total_planned = pool_bytes[0].saturating_add(pool_bytes[1]);
+    let large_pct = if total_planned > 0 {
+        100.0 * (pool_bytes[1] as f64) / (total_planned as f64)
+    } else {
+        0.0
+    };
+    let slots_per_slab = [
+        (max_slab_bytes.max(s0) / s0).max(1),
+        (max_slab_bytes.max(s1) / s1).max(1),
+    ];
+
+    Ok(TwoPoolBudgetPlan {
+        total_budget_bytes,
+        slot_strides: [s0, s1],
+        target_slots: [small_slots, large_slots],
+        floor_slots,
+        pool_bytes,
+        slots_per_slab,
+        large_pct,
+    })
+}
+
+/// Two-size-class MoE expert cache facade over two disjoint [`ExpertCache`] instances.
+///
+/// Pool 0 (small stride) owns global slot indices `0..cap0`; Pool 1 (large stride) owns
+/// global slot indices `cap0..cap0+cap1`. Every `(layer, expert)` has a fixed class in `{0, 1}`
+/// so eviction, admission, promotion, and prefetch stay strictly isolated within its class.
+pub struct TwoPoolExpertCache {
+    num_layers: usize,
+    num_experts: usize,
+    pools: [ExpertCache; 2],
+    /// Flat `[num_layers * num_experts]` map of `(layer, expert) -> class (0 or 1)`.
+    key_classes: Vec<u8>,
+    last_evictions: Vec<EvictedSlot>,
+    assign_scratch: [Vec<ExpertAssignment>; 2],
+    sub_plans: [GroupedPlan; 2],
+}
+
+impl TwoPoolExpertCache {
+    /// Construct a two-pool cache with disjoint key classes (`key_classes.len() == num_layers * num_experts`,
+    /// each entry `0` or `1`) and per-class capacities `[cap0, cap1]`.
+    pub fn new(
+        num_layers: usize,
+        num_experts: usize,
+        top_k: usize,
+        capacities: [usize; 2],
+        key_classes: Vec<u8>,
+        max_grouped_assignments: usize,
+    ) -> Self {
+        assert_eq!(
+            key_classes.len(),
+            num_layers.saturating_mul(num_experts),
+            "key_classes length must equal num_layers * num_experts"
+        );
+        debug_assert!(key_classes.iter().all(|&c| c <= 1));
+        let p0 = ExpertCache::new(ExpertCacheConfig::new(
+            num_layers,
+            num_experts,
+            top_k,
+            capacities[0],
+        ));
+        let p1 = ExpertCache::new(ExpertCacheConfig::new(
+            num_layers,
+            num_experts,
+            top_k,
+            capacities[1],
+        ));
+        Self {
+            num_layers,
+            num_experts,
+            pools: [p0, p1],
+            key_classes,
+            last_evictions: Vec::new(),
+            assign_scratch: [
+                Vec::with_capacity(max_grouped_assignments),
+                Vec::with_capacity(max_grouped_assignments),
+            ],
+            sub_plans: [
+                GroupedPlan::with_capacity(num_experts, max_grouped_assignments),
+                GroupedPlan::with_capacity(num_experts, max_grouped_assignments),
+            ],
+        }
+    }
+
+    #[inline]
+    pub const fn num_layers(&self) -> usize {
+        self.num_layers
+    }
+
+    #[inline]
+    pub const fn num_experts(&self) -> usize {
+        self.num_experts
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.pools[0].capacity() + self.pools[1].capacity()
+    }
+
+    #[inline]
+    pub fn class_capacities(&self) -> [usize; 2] {
+        [self.pools[0].capacity(), self.pools[1].capacity()]
+    }
+
+    #[inline]
+    pub fn class_of(&self, layer: usize, expert: u32) -> usize {
+        self.key_classes[layer * self.num_experts + (expert as usize)] as usize
+    }
+
+    #[inline]
+    fn slot_offset(&self, class: usize) -> usize {
+        if class == 0 { 0 } else { self.pools[0].capacity() }
+    }
+
+    #[inline]
+    pub fn slot_class(&self, global_slot: usize) -> usize {
+        usize::from(global_slot >= self.pools[0].capacity())
+    }
+
+    #[inline]
+    fn split_global_slot(&self, global_slot: usize) -> (usize, usize) {
+        let cap0 = self.pools[0].capacity();
+        if global_slot < cap0 {
+            (0, global_slot)
+        } else {
+            (1, global_slot - cap0)
+        }
+    }
+
+    #[inline]
+    pub fn stats(&self) -> CacheStats {
+        self.pools[0].stats().combine(self.pools[1].stats())
+    }
+
+    #[inline]
+    pub fn class_stats(&self) -> [CacheStats; 2] {
+        [self.pools[0].stats(), self.pools[1].stats()]
+    }
+
+    #[inline]
+    pub fn reset_stats(&mut self) {
+        self.pools[0].reset_stats();
+        self.pools[1].reset_stats();
+    }
+
+    #[inline]
+    pub fn last_evictions(&self) -> &[EvictedSlot] {
+        &self.last_evictions
+    }
+
+    #[inline]
+    pub fn inflight_prefetches(&self) -> usize {
+        self.pools[0].inflight_prefetches() + self.pools[1].inflight_prefetches()
+    }
+
+    #[inline]
+    pub fn pred_protected_count(&self) -> usize {
+        self.pools[0].pred_protected_count() + self.pools[1].pred_protected_count()
+    }
+
+    #[inline]
+    pub fn slot_key(&self, global_slot: usize) -> Option<ExpertKey> {
+        let (c, local) = self.split_global_slot(global_slot);
+        self.pools[c].slot_key(local)
+    }
+
+    #[inline]
+    pub fn peek(&self, layer: usize, expert: u32) -> Option<(usize, SlotState)> {
+        if layer >= self.num_layers || (expert as usize) >= self.num_experts {
+            return None;
+        }
+        let c = self.class_of(layer, expert);
+        let off = self.slot_offset(c);
+        self.pools[c].peek(layer, expert).map(|(s, st)| (s + off, st))
+    }
+
+    #[inline]
+    pub fn protect_predicted(&mut self, layer: usize, expert: u32) -> bool {
+        if layer >= self.num_layers || (expert as usize) >= self.num_experts {
+            return false;
+        }
+        let c = self.class_of(layer, expert);
+        self.pools[c].protect_predicted(layer, expert)
+    }
+
+    #[inline]
+    pub fn retire_predicted_for_layer(&mut self, layer: usize) -> usize {
+        self.pools[0].retire_predicted_for_layer(layer)
+            + self.pools[1].retire_predicted_for_layer(layer)
+    }
+
+    #[inline]
+    pub fn retire_all_predicted(&mut self) -> usize {
+        self.pools[0].retire_all_predicted() + self.pools[1].retire_all_predicted()
+    }
+
+    #[inline]
+    pub fn prefetch_reserve(&mut self, layer: usize, expert: u32) -> Option<usize> {
+        self.prefetch_reserve_with_eviction(layer, expert)
+            .map(|(s, _)| s)
+    }
+
+    pub fn prefetch_reserve_with_eviction(
+        &mut self,
+        layer: usize,
+        expert: u32,
+    ) -> Option<(usize, Option<EvictedSlot>)> {
+        if layer >= self.num_layers || (expert as usize) >= self.num_experts {
+            return None;
+        }
+        let c = self.class_of(layer, expert);
+        let off = self.slot_offset(c);
+        self.pools[c]
+            .prefetch_reserve_with_eviction(layer, expert)
+            .map(|(s, ev)| {
+                (
+                    s + off,
+                    ev.map(|e| EvictedSlot {
+                        slot: e.slot + off,
+                        key: e.key,
+                        freq: e.freq,
+                    }),
+                )
+            })
+    }
+
+    #[inline]
+    pub fn prefetch_complete(&mut self, global_slot: usize) {
+        let (c, local) = self.split_global_slot(global_slot);
+        self.pools[c].prefetch_complete(local);
+    }
+
+    #[inline]
+    pub fn prefetch_cancel(&mut self, global_slot: usize) {
+        let (c, local) = self.split_global_slot(global_slot);
+        self.pools[c].prefetch_cancel(local);
+    }
+
+    #[inline]
+    pub fn prefetch_cancel_queued(&mut self, global_slot: usize) {
+        let (c, local) = self.split_global_slot(global_slot);
+        self.pools[c].prefetch_cancel_queued(local);
+    }
+
+    /// Resize both pools independently, preserving surviving `Ready` residents in each pool's
+    /// kept local slots `0..new_caps[c]`. All in-flight prefetches must be drained first.
+    pub fn resize_capacities(&mut self, new_caps: [usize; 2]) -> [usize; 2] {
+        self.last_evictions.clear();
+        let d0 = self.pools[0].resize_capacity(new_caps[0]);
+        let d1 = self.pools[1].resize_capacity(new_caps[1]);
+        [d0, d1]
+    }
+
+    pub fn clear(&mut self) {
+        self.pools[0].clear();
+        self.pools[1].clear();
+        self.last_evictions.clear();
+    }
+
+    pub fn plan_single(
+        &mut self,
+        layer: usize,
+        experts: &[u32],
+        out: &mut [SlotDecision],
+    ) -> Result<SinglePlanSummary, CacheError> {
+        if out.len() != experts.len() {
+            return Err(CacheError::OutputLenMismatch {
+                expected: experts.len(),
+                got: out.len(),
+            });
+        }
+        if layer >= self.num_layers {
+            return Err(CacheError::KeyOutOfRange {
+                layer,
+                expert: experts.first().copied().unwrap_or(0),
+                num_layers: self.num_layers,
+                num_experts: self.num_experts,
+            });
+        }
+        for &eid in experts {
+            if (eid as usize) >= self.num_experts {
+                return Err(CacheError::KeyOutOfRange {
+                    layer,
+                    expert: eid,
+                    num_layers: self.num_layers,
+                    num_experts: self.num_experts,
+                });
+            }
+        }
+        if experts.is_empty() {
+            self.last_evictions.clear();
+            return Ok(SinglePlanSummary::default());
+        }
+
+        // Stack fast path for normal top_k <= 16 (zero heap alloc); Vec fallback otherwise.
+        if experts.len() <= 16 {
+            let mut eids = [[0u32; 16]; 2];
+            let mut pos = [[0usize; 16]; 2];
+            let mut len = [0usize; 2];
+            for (i, &eid) in experts.iter().enumerate() {
+                let c = self.class_of(layer, eid);
+                let n = len[c];
+                eids[c][n] = eid;
+                pos[c][n] = i;
+                len[c] = n + 1;
+            }
+            for c in 0..2 {
+                if len[c] > 0 {
+                    self.pools[c].check_single_capacity(layer, &eids[c][..len[c]])?;
+                }
+            }
+            self.last_evictions.clear();
+            let mut summary = SinglePlanSummary::default();
+            let mut decs = [SlotDecision::Hit(0); 16];
+            for c in 0..2 {
+                if len[c] == 0 {
+                    continue;
+                }
+                let off = self.slot_offset(c);
+                let s = self.pools[c].plan_single(layer, &eids[c][..len[c]], &mut decs[..len[c]])?;
+                summary.hits += s.hits;
+                summary.prefetch_pending += s.prefetch_pending;
+                summary.misses += s.misses;
+                for j in 0..len[c] {
+                    out[pos[c][j]] = decs[j].offset_slot(off);
+                }
+                for ev in self.pools[c].last_evictions() {
+                    self.last_evictions.push(EvictedSlot {
+                        slot: ev.slot + off,
+                        key: ev.key,
+                        freq: ev.freq,
+                    });
+                }
+            }
+            return Ok(summary);
+        }
+
+        let mut eids = [Vec::new(), Vec::new()];
+        let mut pos = [Vec::new(), Vec::new()];
+        for (i, &eid) in experts.iter().enumerate() {
+            let c = self.class_of(layer, eid);
+            eids[c].push(eid);
+            pos[c].push(i);
+        }
+        for c in 0..2 {
+            if !eids[c].is_empty() {
+                self.pools[c].check_single_capacity(layer, &eids[c])?;
+            }
+        }
+        self.last_evictions.clear();
+        let mut summary = SinglePlanSummary::default();
+        for c in 0..2 {
+            if eids[c].is_empty() {
+                continue;
+            }
+            let off = self.slot_offset(c);
+            let mut decs = vec![SlotDecision::Hit(0); eids[c].len()];
+            let s = self.pools[c].plan_single(layer, &eids[c], &mut decs)?;
+            summary.hits += s.hits;
+            summary.prefetch_pending += s.prefetch_pending;
+            summary.misses += s.misses;
+            for (j, &p) in pos[c].iter().enumerate() {
+                out[p] = decs[j].offset_slot(off);
+            }
+            for ev in self.pools[c].last_evictions() {
+                self.last_evictions.push(EvictedSlot {
+                    slot: ev.slot + off,
+                    key: ev.key,
+                    freq: ev.freq,
+                });
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn plan_grouped(
+        &mut self,
+        layer: usize,
+        assignments: &[ExpertAssignment],
+        plan: &mut GroupedPlan,
+    ) -> Result<(), CacheError> {
+        plan.groups.clear();
+        plan.hit_groups.clear();
+        plan.pending_groups.clear();
+        plan.miss_groups.clear();
+        plan.tokens.clear();
+        plan.weights.clear();
+        plan.counts.clear();
+        plan.write_pos.clear();
+
+        if layer >= self.num_layers {
+            return Err(CacheError::KeyOutOfRange {
+                layer,
+                expert: assignments.first().map(|a| a.expert).unwrap_or(0),
+                num_layers: self.num_layers,
+                num_experts: self.num_experts,
+            });
+        }
+        for a in assignments {
+            if (a.expert as usize) >= self.num_experts {
+                return Err(CacheError::KeyOutOfRange {
+                    layer,
+                    expert: a.expert,
+                    num_layers: self.num_layers,
+                    num_experts: self.num_experts,
+                });
+            }
+        }
+        if assignments.is_empty() {
+            self.last_evictions.clear();
+            return Ok(());
+        }
+
+        self.assign_scratch[0].clear();
+        self.assign_scratch[1].clear();
+        for &a in assignments {
+            let c = self.class_of(layer, a.expert);
+            self.assign_scratch[c].push(a);
+        }
+
+        // Phase 1: build per-class CSR and check capacity on BOTH pools before mutating either.
+        for c in 0..2 {
+            ExpertCache::build_grouped_csr(
+                self.num_experts,
+                &self.assign_scratch[c],
+                &mut self.sub_plans[c],
+            );
+            if !self.sub_plans[c].groups.is_empty() {
+                self.pools[c].check_grouped_csr_capacity(layer, &self.sub_plans[c])?;
+            }
+        }
+
+        trace('G', layer, assignments.iter().map(|a| a.expert));
+
+        // Phase 2: commit both pools and merge their disjoint CSR plans into `plan`.
+        self.last_evictions.clear();
+        let cap0 = self.pools[0].capacity();
+        for c in 0..2 {
+            if self.sub_plans[c].groups.is_empty() {
+                continue;
+            }
+            self.pools[c].commit_grouped_csr(layer, &mut self.sub_plans[c]);
+            let slot_off = if c == 0 { 0 } else { cap0 };
+            let grp_base = plan.groups.len();
+            let tok_base = plan.tokens.len() as u32;
+
+            plan.tokens.extend_from_slice(&self.sub_plans[c].tokens);
+            plan.weights.extend_from_slice(&self.sub_plans[c].weights);
+            for eg in &self.sub_plans[c].groups {
+                plan.groups.push(ExpertGroup {
+                    expert: eg.expert,
+                    slot: eg.slot + slot_off,
+                    status: eg.status,
+                    tok_offset: eg.tok_offset + tok_base,
+                    tok_count: eg.tok_count,
+                });
+            }
+            for &gi in &self.sub_plans[c].hit_groups {
+                plan.hit_groups.push(gi + grp_base);
+            }
+            for &gi in &self.sub_plans[c].pending_groups {
+                plan.pending_groups.push(gi + grp_base);
+            }
+            for &gi in &self.sub_plans[c].miss_groups {
+                plan.miss_groups.push(gi + grp_base);
+            }
+            for ev in self.pools[c].last_evictions() {
+                self.last_evictions.push(EvictedSlot {
+                    slot: ev.slot + slot_off,
+                    key: ev.key,
+                    freq: ev.freq,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Unified single-pool or two-pool expert cache policy.
+///
+/// Uniform files stay on [`Self::Single`] (exact unchanged [`ExpertCache`] fast path);
+/// files with two distinct expert slot strides use [`Self::TwoPool`].
+pub enum ExpertCachePolicy {
+    Single(ExpertCache),
+    TwoPool(TwoPoolExpertCache),
+}
+
+impl ExpertCachePolicy {
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        match self {
+            Self::Single(c) => c.capacity(),
+            Self::TwoPool(tp) => tp.capacity(),
+        }
+    }
+
+    #[inline]
+    pub fn class_capacities(&self) -> Option<[usize; 2]> {
+        match self {
+            Self::Single(_) => None,
+            Self::TwoPool(tp) => Some(tp.class_capacities()),
+        }
+    }
+
+    #[inline]
+    pub fn is_two_pool(&self) -> bool {
+        matches!(self, Self::TwoPool(_))
+    }
+
+    #[inline]
+    pub fn stats(&self) -> CacheStats {
+        match self {
+            Self::Single(c) => c.stats(),
+            Self::TwoPool(tp) => tp.stats(),
+        }
+    }
+
+    #[inline]
+    pub fn class_stats(&self) -> Option<[CacheStats; 2]> {
+        match self {
+            Self::Single(_) => None,
+            Self::TwoPool(tp) => Some(tp.class_stats()),
+        }
+    }
+
+    #[inline]
+    pub fn reset_stats(&mut self) {
+        match self {
+            Self::Single(c) => c.reset_stats(),
+            Self::TwoPool(tp) => tp.reset_stats(),
+        }
+    }
+
+    #[inline]
+    pub fn last_evictions(&self) -> &[EvictedSlot] {
+        match self {
+            Self::Single(c) => c.last_evictions(),
+            Self::TwoPool(tp) => tp.last_evictions(),
+        }
+    }
+
+    #[inline]
+    pub fn pred_protected_count(&self) -> usize {
+        match self {
+            Self::Single(c) => c.pred_protected_count(),
+            Self::TwoPool(tp) => tp.pred_protected_count(),
+        }
+    }
+
+    #[inline]
+    pub fn inflight_prefetches(&self) -> usize {
+        match self {
+            Self::Single(c) => c.inflight_prefetches(),
+            Self::TwoPool(tp) => tp.inflight_prefetches(),
+        }
+    }
+
+    #[inline]
+    pub fn slot_key(&self, slot: usize) -> Option<ExpertKey> {
+        match self {
+            Self::Single(c) => c.slot_key(slot),
+            Self::TwoPool(tp) => tp.slot_key(slot),
+        }
+    }
+
+    #[inline]
+    pub fn peek(&self, layer: usize, expert: u32) -> Option<(usize, SlotState)> {
+        match self {
+            Self::Single(c) => c.peek(layer, expert),
+            Self::TwoPool(tp) => tp.peek(layer, expert),
+        }
+    }
+
+    #[inline]
+    pub fn protect_predicted(&mut self, layer: usize, expert: u32) -> bool {
+        match self {
+            Self::Single(c) => c.protect_predicted(layer, expert),
+            Self::TwoPool(tp) => tp.protect_predicted(layer, expert),
+        }
+    }
+
+    #[inline]
+    pub fn retire_predicted_for_layer(&mut self, layer: usize) -> usize {
+        match self {
+            Self::Single(c) => c.retire_predicted_for_layer(layer),
+            Self::TwoPool(tp) => tp.retire_predicted_for_layer(layer),
+        }
+    }
+
+    #[inline]
+    pub fn retire_all_predicted(&mut self) -> usize {
+        match self {
+            Self::Single(c) => c.retire_all_predicted(),
+            Self::TwoPool(tp) => tp.retire_all_predicted(),
+        }
+    }
+
+    #[inline]
+    pub fn prefetch_reserve_with_eviction(
+        &mut self,
+        layer: usize,
+        expert: u32,
+    ) -> Option<(usize, Option<EvictedSlot>)> {
+        match self {
+            Self::Single(c) => c.prefetch_reserve_with_eviction(layer, expert),
+            Self::TwoPool(tp) => tp.prefetch_reserve_with_eviction(layer, expert),
+        }
+    }
+
+    #[inline]
+    pub fn prefetch_complete(&mut self, slot: usize) {
+        match self {
+            Self::Single(c) => c.prefetch_complete(slot),
+            Self::TwoPool(tp) => tp.prefetch_complete(slot),
+        }
+    }
+
+    #[inline]
+    pub fn prefetch_cancel(&mut self, slot: usize) {
+        match self {
+            Self::Single(c) => c.prefetch_cancel(slot),
+            Self::TwoPool(tp) => tp.prefetch_cancel(slot),
+        }
+    }
+
+    #[inline]
+    pub fn prefetch_cancel_queued(&mut self, slot: usize) {
+        match self {
+            Self::Single(c) => c.prefetch_cancel_queued(slot),
+            Self::TwoPool(tp) => tp.prefetch_cancel_queued(slot),
+        }
+    }
+
+    #[inline]
+    pub fn plan_single(
+        &mut self,
+        layer: usize,
+        experts: &[u32],
+        out: &mut [SlotDecision],
+    ) -> Result<SinglePlanSummary, CacheError> {
+        match self {
+            Self::Single(c) => c.plan_single(layer, experts, out),
+            Self::TwoPool(tp) => tp.plan_single(layer, experts, out),
+        }
+    }
+
+    #[inline]
+    pub fn plan_grouped(
+        &mut self,
+        layer: usize,
+        assignments: &[ExpertAssignment],
+        plan: &mut GroupedPlan,
+    ) -> Result<(), CacheError> {
+        match self {
+            Self::Single(c) => c.plan_grouped(layer, assignments, plan),
+            Self::TwoPool(tp) => tp.plan_grouped(layer, assignments, plan),
+        }
+    }
+
+    #[inline]
+    pub fn resize_capacity(&mut self, new_capacity: usize) -> usize {
+        match self {
+            Self::Single(c) => c.resize_capacity(new_capacity),
+            Self::TwoPool(_) => {
+                panic!("call resize_two_pool_capacities on TwoPool ExpertCachePolicy")
+            }
+        }
+    }
+
+    #[inline]
+    pub fn resize_two_pool_capacities(&mut self, new_caps: [usize; 2]) -> [usize; 2] {
+        match self {
+            Self::Single(_) => panic!("call resize_capacity on Single ExpertCachePolicy"),
+            Self::TwoPool(tp) => tp.resize_capacities(new_caps),
+        }
     }
 }
 
@@ -3611,5 +4531,479 @@ Cached:          2000000 kB
         cache.retire_all_predicted();
         assert_eq!(cache.pred_protected_count(), 0);
         assert_eq!(cache.inflight_prefetches(), 0);
+    }
+
+    #[test]
+    fn twopool_class_isolation_under_eviction_pressure() {
+        let num_layers = 4usize;
+        let num_experts = 64usize;
+        let top_k = 4usize;
+        // Even experts = class 0 (small, cap 16), odd experts = class 1 (large, cap 12).
+        let mut classes = vec![0u8; num_layers * num_experts];
+        for l in 0..num_layers {
+            for e in 0..num_experts {
+                classes[l * num_experts + e] = (e & 1) as u8;
+            }
+        }
+        let mut tp = TwoPoolExpertCache::new(num_layers, num_experts, top_k, [16, 12], classes, 64);
+
+        // Warm 8 class-1 experts (odd: 1, 3, 5, 7, 9, 11, 13, 15) on layer 0.
+        let mut dec = [SlotDecision::Hit(0); 4];
+        for _ in 0..3 {
+            tp.plan_single(0, &[1, 3, 5, 7], &mut dec).unwrap();
+            for d in dec {
+                assert!(d.slot() >= 16 && d.slot() < 28, "class-1 must map to slots 16..28");
+            }
+            tp.plan_single(0, &[9, 11, 13, 15], &mut dec).unwrap();
+            for d in dec {
+                assert!(d.slot() >= 16 && d.slot() < 28);
+            }
+        }
+
+        // Flood class-0 with 100 cold misses across all 4 layers (>> cap 16).
+        for l in 0..num_layers {
+            for chunk in 0..8u32 {
+                let base = chunk * 8;
+                let evens = [base, base + 2, base + 4, base + 6];
+                tp.plan_single(l, &evens, &mut dec).unwrap();
+                for d in dec {
+                    assert!(d.slot() < 16, "class-0 must stay strictly in slots 0..16");
+                }
+            }
+        }
+
+        // Every single warmed class-1 expert MUST still be resident (100% hit)!
+        tp.reset_stats();
+        let s1 = tp.plan_single(0, &[1, 3, 5, 7], &mut dec).unwrap();
+        let s2 = tp.plan_single(0, &[9, 11, 13, 15], &mut dec).unwrap();
+        assert_eq!(s1.hits, 4);
+        assert_eq!(s2.hits, 4);
+        assert_eq!(tp.class_stats()[1].hits, 8);
+        assert_eq!(tp.class_stats()[1].misses, 0);
+        assert_eq!(tp.class_stats()[0].hits + tp.class_stats()[0].misses, 0);
+
+        // Prefetch must also stay inside each key's class and never evict the other class.
+        let pf0 = tp.prefetch_reserve(1, 0).expect("prefetch class 0");
+        assert!(pf0 < 16);
+        let pf1 = tp.prefetch_reserve(1, 1).expect("prefetch class 1");
+        assert!(pf1 >= 16 && pf1 < 28);
+        tp.prefetch_complete(pf0);
+        tp.prefetch_complete(pf1);
+
+        // Grouped planning across mixed classes produces disjoint class-correct slots.
+        let mut gplan = GroupedPlan::with_capacity(num_experts, 32);
+        let assigns = vec![
+            ExpertAssignment { token: 0, expert: 0, weight: 0.5 },
+            ExpertAssignment { token: 0, expert: 1, weight: 0.5 },
+            ExpertAssignment { token: 1, expert: 0, weight: 0.4 },
+            ExpertAssignment { token: 1, expert: 3, weight: 0.6 },
+        ];
+        tp.plan_grouped(0, &assigns, &mut gplan).unwrap();
+        assert_eq!(gplan.groups.len(), 3);
+        for g in &gplan.groups {
+            if (g.expert & 1) == 0 {
+                assert!(g.slot < 16);
+            } else {
+                assert!(g.slot >= 16 && g.slot < 28);
+            }
+        }
+    }
+
+    #[test]
+    fn twopool_floors_budget_ceiling_and_override_clamping() {
+        let s0 = 884_736usize; // Q2_G64 stride
+        let s1 = 1_380_352usize; // Q3_G32 stride
+        let info = TwoPoolClassInfo {
+            slot_strides: [s0, s1],
+            total_experts: [8192, 2048],
+            max_layer_experts: [236, 128],
+        };
+        let budget = 2 * 1024 * 1024 * 1024usize; // 2 GiB
+        let max_slab = 256 * 1024 * 1024usize;
+
+        for pct_opt in [None, Some(0.0), Some(10.0), Some(35.0), Some(50.0), Some(100.0)] {
+            let plan = plan_two_pool_budget(info, budget, max_slab, 8, 4, pct_opt).unwrap();
+            assert!(
+                plan.total_planned_bytes() <= budget,
+                "pct={pct_opt:?} exceeded budget: {} > {budget}",
+                plan.total_planned_bytes()
+            );
+            assert!(plan.target_slots[0] >= plan.floor_slots[0]);
+            assert!(plan.target_slots[1] >= plan.floor_slots[1]);
+            assert!(plan.floor_slots[0] >= 48);
+            assert!(plan.floor_slots[1] >= 48);
+            assert!(plan.target_slots[0] <= info.total_experts[0]);
+            assert!(plan.target_slots[1] <= info.total_experts[1]);
+            if pct_opt == Some(0.0) {
+                assert_eq!(plan.target_slots[1], plan.floor_slots[1]);
+            }
+            if pct_opt == Some(100.0) {
+                assert!(
+                    plan.total_budget_bytes - plan.pool_bytes[1] < plan.floor_slots[0] * s0 + s1,
+                    "100% large should leave < 1 large slot above small floor"
+                );
+            }
+        }
+
+        // Tiny budget below hard floors is rejected cleanly.
+        assert!(plan_two_pool_budget(info, 4 * 1024 * 1024, max_slab, 8, 4, None).is_err());
+
+        // Tight budget between hard_floor and verify_floor falls back to hard_floor (8 slots each).
+        let tight = 8 * s0 + 8 * s1 + 4 * s0;
+        let plan_tight = plan_two_pool_budget(info, tight, max_slab, 8, 4, Some(50.0)).unwrap();
+        assert!(plan_tight.total_planned_bytes() <= tight);
+        assert!(plan_tight.target_slots[0] >= 8);
+        assert!(plan_tight.target_slots[1] >= 8);
+    }
+
+    #[test]
+    fn twopool_shrink_and_regrow_preserves_surviving_residents_in_both_classes() {
+        let num_layers = 2usize;
+        let num_experts = 32usize;
+        let mut classes = vec![0u8; num_layers * num_experts];
+        for l in 0..num_layers {
+            for e in 0..num_experts {
+                classes[l * num_experts + e] = u8::from(e >= 16);
+            }
+        }
+        let mut tp = TwoPoolExpertCache::new(num_layers, num_experts, 4, [16, 12], classes, 32);
+        let mut dec = [SlotDecision::Hit(0); 4];
+
+        // Fill 12 small (0..12) and 10 large (16..26) experts.
+        tp.plan_single(0, &[0, 1, 2, 3], &mut dec).unwrap();
+        tp.plan_single(0, &[4, 5, 6, 7], &mut dec).unwrap();
+        tp.plan_single(0, &[8, 9, 10, 11], &mut dec).unwrap();
+        tp.plan_single(0, &[16, 17, 18, 19], &mut dec).unwrap();
+        tp.plan_single(0, &[20, 21, 22, 23], &mut dec).unwrap();
+        tp.plan_single(0, &[24, 25, 16, 17], &mut dec).unwrap();
+
+        // Record which keys lived in kept local slots (0..8 for small, 0..6 for large).
+        let mut kept_small = Vec::new();
+        for e in 0..12u32 {
+            if let Some((gs, SlotState::Ready)) = tp.peek(0, e)
+                && gs < 8
+            {
+                kept_small.push((e, gs));
+            }
+        }
+        let mut kept_large = Vec::new();
+        for e in 16..26u32 {
+            if let Some((gs, SlotState::Ready)) = tp.peek(0, e)
+                && (gs - 16) < 6
+            {
+                kept_large.push((e, gs - 16));
+            }
+        }
+        assert!(!kept_small.is_empty());
+        assert!(!kept_large.is_empty());
+
+        // Shrink both pools to [8, 6].
+        let dropped = tp.resize_capacities([8, 6]);
+        assert!(dropped[0] > 0 && dropped[1] > 0);
+        assert_eq!(tp.class_capacities(), [8, 6]);
+        assert_eq!(tp.capacity(), 14);
+
+        // Surviving small residents stay at same local slot; surviving large residents shift by new cap0=8!
+        for &(e, local) in &kept_small {
+            assert_eq!(tp.peek(0, e), Some((local, SlotState::Ready)));
+        }
+        for &(e, local) in &kept_large {
+            assert_eq!(tp.peek(0, e), Some((8 + local, SlotState::Ready)));
+        }
+
+        // Regrow to [14, 10]: all surviving residents stay intact and new slots are usable.
+        let dropped2 = tp.resize_capacities([14, 10]);
+        assert_eq!(dropped2, [0, 0]);
+        assert_eq!(tp.class_capacities(), [14, 10]);
+        for &(e, local) in &kept_small {
+            assert_eq!(tp.peek(0, e), Some((local, SlotState::Ready)));
+        }
+        for &(e, local) in &kept_large {
+            assert_eq!(tp.peek(0, e), Some((14 + local, SlotState::Ready)));
+        }
+    }
+
+    #[test]
+    fn uniform_single_pool_policy_matches_legacy_expert_cache_bit_for_bit() {
+        let num_layers = 4usize;
+        let num_experts = 64usize;
+        let top_k = 8usize;
+        let cap = 48usize;
+
+        let mut legacy = ExpertCache::new(ExpertCacheConfig::new(num_layers, num_experts, top_k, cap));
+        let mut wrapped = ExpertCachePolicy::Single(ExpertCache::new(ExpertCacheConfig::new(
+            num_layers, num_experts, top_k, cap,
+        )));
+
+        let mut rng = Rng::new(0x00C0_FFEE_2026_1221);
+        let mut d_old = [SlotDecision::Hit(0); 8];
+        let mut d_new = [SlotDecision::Hit(0); 8];
+        for step in 0..200usize {
+            let layer = step % num_layers;
+            let mut exps = [0u32; 8];
+            for k in 0..top_k {
+                loop {
+                    let cand = (rng.next_u64() as usize % num_experts) as u32;
+                    if !exps[..k].contains(&cand) {
+                        exps[k] = cand;
+                        break;
+                    }
+                }
+            }
+            let s_old = legacy.plan_single(layer, &exps, &mut d_old).unwrap();
+            let s_new = wrapped.plan_single(layer, &exps, &mut d_new).unwrap();
+            assert_eq!(s_old, s_new, "summary diverged at step {step}");
+            assert_eq!(d_old, d_new, "slot assignments diverged at step {step}");
+            assert_eq!(
+                legacy.last_evictions(),
+                wrapped.last_evictions(),
+                "evictions diverged at step {step}"
+            );
+        }
+        assert_eq!(legacy.stats(), wrapped.stats());
+    }
+
+    /// Host-only trace simulation replaying real Qwen4-35B router traces against candidate
+    /// two-pool Q3 byte shares at 1.5, 2.0, and 2.25 GiB budgets.
+    ///
+    /// Run with:
+    /// `AEGON_TWOPOOL_SIM_CALIB=<calib dir> AEGON_TWOPOOL_SIM_MODEL=<mixed .aegon> \
+    /// cargo test -p aegon-core --release twopool_real_trace_sim -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn twopool_real_trace_sim() {
+        use crate::weights::{ExpertDType, WeightSource};
+        use std::path::Path;
+
+        let calib_env = std::env::var("AEGON_TWOPOOL_SIM_CALIB")
+            .expect("set AEGON_TWOPOOL_SIM_CALIB to a calibration capture dir");
+        let model_env = std::env::var("AEGON_TWOPOOL_SIM_MODEL")
+            .expect("set AEGON_TWOPOOL_SIM_MODEL to a mixed-expert .aegon file");
+        let calib_dir = Path::new(&calib_env);
+        let model_path = Path::new(&model_env);
+        assert!(calib_dir.exists(), "missing calib dir: {}", calib_dir.display());
+        assert!(model_path.exists(), "missing mixed model: {}", model_path.display());
+
+        // 1. Parse meta.txt
+        let meta = std::fs::read_to_string(calib_dir.join("meta.txt")).unwrap();
+        let mut layers = 0usize;
+        let mut topk = 0usize;
+        let mut num_experts = 0usize;
+        let mut total_tokens = 0usize;
+        let mut doc_lens: Vec<usize> = Vec::new();
+        for line in meta.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "layers" => layers = v.trim().parse().unwrap(),
+                    "topk" => topk = v.trim().parse().unwrap(),
+                    "experts" => num_experts = v.trim().parse().unwrap(),
+                    "tokens" => total_tokens = v.trim().parse().unwrap(),
+                    "doc_lens" => {
+                        doc_lens = v
+                            .trim()
+                            .split(',')
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.parse::<usize>().unwrap())
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(doc_lens.iter().sum::<usize>(), total_tokens);
+
+        // 2. Read expert dtypes & strides from the real Stage 3 mixed archive
+        let ws = WeightSource::open(model_path).unwrap();
+        let cfg = ws.load_qwen4_moe_config().unwrap();
+        let hs = cfg.hidden_size;
+        let inter = cfg.moe_intermediate_size;
+        let align_stride = |rec: usize| (rec + 128).next_multiple_of(4096);
+        let s_q2 = align_stride(ExpertDType::Q2G64.record_bytes(hs, inter));
+        let s_q3 = align_stride(ExpertDType::Q3G32.record_bytes(hs, inter));
+
+        let mut classes = vec![0u8; layers * num_experts];
+        let mut total_c = [0usize; 2];
+        let mut max_layer_c = [0usize; 2];
+        let mut min_layer_c = [usize::MAX; 2];
+        for l in 0..layers {
+            let dts = ws.layer_expert_dtypes(l).unwrap();
+            let mut lc = [0usize; 2];
+            for (e, &dt) in dts.iter().enumerate() {
+                let c = match dt {
+                    ExpertDType::Q2G64 => 0usize,
+                    ExpertDType::Q3G32 => 1usize,
+                    other => panic!("unexpected dtype {other:?} at layer {l} eid {e}"),
+                };
+                classes[l * num_experts + e] = c as u8;
+                lc[c] += 1;
+                total_c[c] += 1;
+            }
+            for c in 0..2 {
+                max_layer_c[c] = max_layer_c[c].max(lc[c]);
+                min_layer_c[c] = min_layer_c[c].min(lc[c]);
+            }
+        }
+        let info = TwoPoolClassInfo {
+            slot_strides: [s_q2, s_q3],
+            total_experts: total_c,
+            max_layer_experts: max_layer_c,
+        };
+        println!(
+            "Model: layers={layers} experts={num_experts} topk={topk} tokens={total_tokens} docs={}",
+            doc_lens.len()
+        );
+        println!(
+            "Classes: Q2_G64={} (per-layer {}..={}, stride={} B / {:.3} MiB), Q3_G32={} (per-layer {}..={}, stride={} B / {:.3} MiB)",
+            total_c[0], min_layer_c[0], max_layer_c[0], s_q2, s_q2 as f64 / 1_048_576.0,
+            total_c[1], min_layer_c[1], max_layer_c[1], s_q3, s_q3 as f64 / 1_048_576.0,
+        );
+
+        // 3. Load all layerNN.eid.u8 traces
+        let mut eids_by_layer: Vec<Vec<u8>> = Vec::with_capacity(layers);
+        let mut accesses_by_class = [0u64; 2];
+        for l in 0..layers {
+            let bytes = std::fs::read(calib_dir.join(format!("layer{l:02}.eid.u8"))).unwrap();
+            assert_eq!(bytes.len(), total_tokens * topk);
+            for &e in &bytes {
+                accesses_by_class[classes[l * num_experts + e as usize] as usize] += 1;
+            }
+            eids_by_layer.push(bytes);
+        }
+        let tot_acc = (accesses_by_class[0] + accesses_by_class[1]) as f64;
+        println!(
+            "Routing mass: Q2_G64={:.2}% ({}) Q3_G32={:.2}% ({}) | per-expert Q3/Q2 hotness ratio={:.2}x",
+            100.0 * accesses_by_class[0] as f64 / tot_acc,
+            accesses_by_class[0],
+            100.0 * accesses_by_class[1] as f64 / tot_acc,
+            accesses_by_class[1],
+            (accesses_by_class[1] as f64 / total_c[1] as f64)
+                / (accesses_by_class[0] as f64 / total_c[0] as f64),
+        );
+        let byte_prop = 100.0 * (total_c[1] as f64 * s_q3 as f64)
+            / (total_c[0] as f64 * s_q2 as f64 + total_c[1] as f64 * s_q3 as f64);
+        println!(
+            "Byte-proportional Q3 share={byte_prop:.2}%, default_two_pool_large_pct={:.2}%",
+            default_two_pool_large_pct(info)
+        );
+
+        // Helper: replay all documents (cold reset per doc) AND continuous stream
+        let replay = |mode_label: &str, budget_bytes: usize, pct_opt: Option<f64>, single_pool: bool| {
+            let mut per_doc_hits = 0u64;
+            let mut per_doc_misses = 0u64;
+            let mut per_doc_c_hits = [0u64; 2];
+            let mut per_doc_c_miss = [0u64; 2];
+            let mut per_doc_flash_bytes = 0u64;
+            let mut cont_hits = 0u64;
+            let mut cont_misses = 0u64;
+            let mut cont_flash_bytes = 0u64;
+            let mut dec = [SlotDecision::Hit(0); 8];
+            let mut ebuf = [0u32; 8];
+
+            let (slots_desc, mut cache_per_doc, mut cache_cont) = if single_pool {
+                let cap = (budget_bytes / s_q3).min(layers * num_experts);
+                (
+                    format!("{cap:4} (1xQ3)"),
+                    ExpertCachePolicy::Single(ExpertCache::new(ExpertCacheConfig::new(
+                        layers, num_experts, topk, cap,
+                    ))),
+                    ExpertCachePolicy::Single(ExpertCache::new(ExpertCacheConfig::new(
+                        layers, num_experts, topk, cap,
+                    ))),
+                )
+            } else {
+                let plan = plan_two_pool_budget(
+                    info,
+                    budget_bytes,
+                    256 * 1024 * 1024,
+                    topk,
+                    4,
+                    pct_opt,
+                )
+                .unwrap();
+                let caps = plan.target_slots;
+                (
+                    format!("{:4} ({:4}+{:4})", caps[0] + caps[1], caps[0], caps[1]),
+                    ExpertCachePolicy::TwoPool(TwoPoolExpertCache::new(
+                        layers, num_experts, topk, caps, classes.clone(), 64,
+                    )),
+                    ExpertCachePolicy::TwoPool(TwoPoolExpertCache::new(
+                        layers, num_experts, topk, caps, classes.clone(), 64,
+                    )),
+                )
+            };
+
+            let mut tok_off = 0usize;
+            for &dlen in &doc_lens {
+                match &mut cache_per_doc {
+                    ExpertCachePolicy::Single(c) => c.clear(),
+                    ExpertCachePolicy::TwoPool(tp) => tp.clear(),
+                }
+                cache_per_doc.reset_stats();
+                for t in tok_off..tok_off + dlen {
+                    let row_off = t * topk;
+                    for l in 0..layers {
+                        let row = &eids_by_layer[l][row_off..row_off + topk];
+                        for k in 0..topk {
+                            ebuf[k] = row[k] as u32;
+                        }
+                        cache_per_doc.plan_single(l, &ebuf, &mut dec).unwrap();
+                        for k in 0..topk {
+                            if dec[k].needs_fill() {
+                                let c = classes[l * num_experts + ebuf[k] as usize] as usize;
+                                per_doc_flash_bytes += if c == 0 { s_q2 } else { s_q3 } as u64;
+                            }
+                        }
+                        cache_cont.plan_single(l, &ebuf, &mut dec).unwrap();
+                        for k in 0..topk {
+                            if dec[k].needs_fill() {
+                                let c = classes[l * num_experts + ebuf[k] as usize] as usize;
+                                cont_flash_bytes += if c == 0 { s_q2 } else { s_q3 } as u64;
+                            }
+                        }
+                    }
+                }
+                let st = cache_per_doc.stats();
+                per_doc_hits += st.hits;
+                per_doc_misses += st.misses;
+                if let Some(cs) = cache_per_doc.class_stats() {
+                    for c in 0..2 {
+                        per_doc_c_hits[c] += cs[c].hits;
+                        per_doc_c_miss[c] += cs[c].misses;
+                    }
+                }
+                tok_off += dlen;
+            }
+            let st_cont = cache_cont.stats();
+            cont_hits += st_cont.hits;
+            cont_misses += st_cont.misses;
+
+            let hr_doc = 100.0 * per_doc_hits as f64 / (per_doc_hits + per_doc_misses) as f64;
+            let hr_cont = 100.0 * cont_hits as f64 / (cont_hits + cont_misses) as f64;
+            let mb_tok_doc = per_doc_flash_bytes as f64 / (1_048_576.0 * total_tokens as f64);
+            let mb_tok_cont = cont_flash_bytes as f64 / (1_048_576.0 * total_tokens as f64);
+            let hr_c0 = if per_doc_c_hits[0] + per_doc_c_miss[0] > 0 {
+                100.0 * per_doc_c_hits[0] as f64 / (per_doc_c_hits[0] + per_doc_c_miss[0]) as f64
+            } else {
+                0.0
+            };
+            let hr_c1 = if per_doc_c_hits[1] + per_doc_c_miss[1] > 0 {
+                100.0 * per_doc_c_hits[1] as f64 / (per_doc_c_hits[1] + per_doc_c_miss[1]) as f64
+            } else {
+                0.0
+            };
+            println!(
+                "  {mode_label:<18} | {slots_desc:<17} | doc={hr_doc:6.2}% (Q2={hr_c0:5.2}% Q3={hr_c1:5.2}%) {mb_tok_doc:5.2} MiB/tok | cont={hr_cont:6.2}% {mb_tok_cont:5.2} MiB/tok"
+            );
+        };
+
+        for &gib in &[1.5f64, 2.0, 2.25] {
+            let budget = (gib * 1024.0 * 1024.0 * 1024.0) as usize;
+            println!("\n=== Budget {gib:.2} GiB ({:.1} MiB) ===", budget as f64 / 1_048_576.0);
+            replay("single-1.32MiB", budget, None, true);
+            replay("two-pool default", budget, None, false);
+            for &pct in &[15.0, 20.0, 25.0, 28.0, 30.0, 35.0, 40.0, 45.0, 50.0, 60.0] {
+                replay(&format!("two-pool Q3={pct:4.1}%"), budget, Some(pct), false);
+            }
+        }
     }
 }

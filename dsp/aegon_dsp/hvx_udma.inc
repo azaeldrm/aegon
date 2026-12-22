@@ -241,6 +241,8 @@ static inline void udma_dcache_clean_range(const void *addr, uint32_t len) {
         p += 32u;
     }
     __asm__ volatile("syncht" ::: "memory");
+#elif defined(AEGON_TEST_DCACHE_HOOK)
+    aegon_test_dcache_clean_hook(addr, len);
 #else
     (void)addr;
     (void)len;

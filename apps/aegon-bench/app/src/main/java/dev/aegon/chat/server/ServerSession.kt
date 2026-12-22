@@ -180,7 +180,7 @@ internal class ServerSession(
     val alreadyLoaded = engineState.isLoaded &&
       engineState.loadedModelPath == desiredLoad.modelPath &&
       engineState.requestedBackend == desiredLoad.requestedBackend &&
-      engineState.contextLen == desiredLoad.contextLen &&
+      engineState.requestedContextLen == desiredLoad.contextLen &&
       engineState.speculative == desiredLoad.speculative &&
       engineState.activeBackend != null
 
@@ -244,7 +244,7 @@ internal class ServerSession(
       }
     }
 
-    val effectiveContextLen = effectiveContextLimit(resolvedBackend, desiredLoad.contextLen)
+    val effectiveContextLen = engine.state.value.contextLen
     val tokenizedNewPrompt = try {
       engine.tokenize(prompt, addBos = decision is KvDecision.Reset).size
     } catch (ce: CancellationException) {
@@ -611,15 +611,10 @@ internal class ServerSession(
     backend: Backend,
     promptTokens: Int?,
   ): ApiException {
-    val backendNote = if (backend == Backend.HEXAGON || backend == Backend.HYBRID) {
-      "${backend.badgeLabel} supports at most $HEXAGON_MAX_CONTEXT_LEN tokens"
-    } else {
-      "context limit is $effectiveContextLen tokens"
-    }
     val detail = if (promptTokens != null) {
-      "Prompt is $promptTokens tokens, exceeding the limit of $effectiveContextLen tokens ($backendNote)."
+      "Prompt is $promptTokens tokens, exceeding the context limit of $effectiveContextLen tokens on ${backend.badgeLabel}."
     } else {
-      "Prompt exceeds the context limit of $effectiveContextLen tokens ($backendNote)."
+      "Prompt exceeds the context limit of $effectiveContextLen tokens on ${backend.badgeLabel}."
     }
     return ApiException(
       status = 400,
@@ -630,17 +625,9 @@ internal class ServerSession(
   }
 
   companion object {
-    internal const val HEXAGON_MAX_CONTEXT_LEN = 2048
     private const val CALL_ID_LENGTH = 24
     private const val CALL_ID_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
     private val secureRandom = SecureRandom()
-
-    internal fun effectiveContextLimit(backend: Backend, configuredContextLen: Int): Int =
-      if (backend == Backend.HEXAGON || backend == Backend.HYBRID) {
-        minOf(configuredContextLen, HEXAGON_MAX_CONTEXT_LEN)
-      } else {
-        configuredContextLen
-      }
 
     internal fun randomCallId(): String = buildString(5 + CALL_ID_LENGTH) {
       append("call_")

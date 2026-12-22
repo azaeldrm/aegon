@@ -19,8 +19,9 @@ use aegon_core::config::Qwen4MoeConfig;
 use aegon_core::format::{ExpertDType, align_up};
 use aegon_core::gguf::GgmlType;
 use aegon_core::handoff::{
-    HandoffState, KvLayerF16, KvStateHandoff, LayerState, RecurrentLayerState,
-    f16_head_major_to_q8g32, q8g32_to_f16_head_major,
+    HandoffState, KvFormat, KvLayerF16, KvLayerQ8, KvStateHandoff, LayerState,
+    RecurrentLayerState, f16_head_major_to_q8g32, q8g32_head_to_slot_major,
+    q8g32_slot_to_head_major, q8g32_to_f16_head_major,
 };
 use aegon_core::moe_cache::{
     CacheError, CacheStats, EvictedSlot, ExpertAssignment, ExpertCache, ExpertCacheConfig,
@@ -7753,22 +7754,8 @@ impl Drop for VkBufGuard<'_> {
     }
 }
 
-impl KvStateHandoff for Qwen4MoeVulkanSession {
-    fn handoff_arch(&self) -> &'static str {
-        QWEN4_MOE_HANDOFF_ARCH
-    }
-
-    /// Export Qwen4 MoE Vulkan state into canonical [`HandoffState`]:
-    /// - FullAttn layers (`kv_bufs[i]`, `DEVICE_LOCAL` Q8_G32 slot-major): copies live `0..pos`
-    ///   sub-ranges into a temporary host-visible staging buffer in one GPU batch, then dequantizes
-    ///   in parallel to canonical FP16 head-major `[n_kv][self.max_ctx][head_dim]`.
-    /// - DeltaNet layers (`state_buf`, host-visible f32): direct bit-exact `memcpy` of
-    ///   `conv_hist` (oldest-row-first) and `s_state` (`[n_v_heads][d_k][d_v]`).
-    /// - PLE/Engram state (when `!cfg.ple_layers.is_empty()`): trailing state slot
-    ///   `layers[num_hidden_layers]` holds linearized `conv_hist` (rotated so `ring_pos = 0`)
-    ///   and exact u16-pair encoded `prev_tokens: [u32; 2]`.
-    /// - Logits: copied when `logits_valid`, cleared otherwise.
-    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+impl Qwen4MoeVulkanSession {
+    fn export_state_inner(&mut self, out: &mut HandoffState, as_q8: bool) -> Result<(), String> {
         let cfg = &self.model.cfg;
         let vk = &self.model.vk;
         let n_kv = cfg.num_key_value_heads;
@@ -7781,8 +7768,8 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         let kv_dim = n_kv * hd;
         let conv_len = (cfg.ssm_conv_kernel - 1) * cfg.ssm_qkv_dim();
         let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
-        let dst_cap = self.max_ctx;
         let pos = self.pos;
+        let dst_cap = if as_q8 { pos } else { self.max_ctx };
         let has_ple = self.ple_state.is_some();
         let ple_hc_hs = cfg.hc_hidden_size();
         let ple_conv_len = self
@@ -7805,6 +7792,9 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                         conv: vec![0.0; conv_len],
                         s: vec![0.0; s_len],
                     }));
+                } else if as_q8 {
+                    out.layers
+                        .push(LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, dst_cap, false)));
                 } else {
                     out.layers
                         .push(LayerState::Kv(KvLayerF16::new(n_kv, hd, dst_cap, false)));
@@ -7830,6 +7820,11 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                                 s: vec![0.0; s_len],
                             });
                         }
+                    }
+                } else if as_q8 {
+                    match slot {
+                        LayerState::KvQ8(kv) => kv.reshape(n_kv, hd, dst_cap, false),
+                        _ => *slot = LayerState::KvQ8(KvLayerQ8::new(n_kv, hd, dst_cap, false)),
                     }
                 } else {
                     match slot {
@@ -7902,6 +7897,12 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                 sc: &'a [u32],
                 dst: &'a mut [u16],
             },
+            KvQ8Half {
+                q8: &'a [u32],
+                sc: &'a [u32],
+                dst_q: &'a mut [u8],
+                dst_sc: &'a mut [u16],
+            },
             DeltaNet {
                 conv_src: &'a [f32],
                 s_src: &'a [f32],
@@ -7971,6 +7972,48 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                         });
                     }
                 }
+                (VkQwen4Spec::FullAttn { kv_buf_idx, .. }, LayerState::KvQ8(kv)) => {
+                    if let Some(ref stg) = stg_guard {
+                        let base_ptr =
+                            unsafe { stg.get().mapped.add(*kv_buf_idx * layer_stg_bytes) };
+                        let kq = unsafe {
+                            std::slice::from_raw_parts(
+                                base_ptr.add(off_kq) as *const u32,
+                                live_q8_words,
+                            )
+                        };
+                        let ks = unsafe {
+                            std::slice::from_raw_parts(
+                                base_ptr.add(off_ks) as *const u32,
+                                live_sc_words,
+                            )
+                        };
+                        let vq = unsafe {
+                            std::slice::from_raw_parts(
+                                base_ptr.add(off_vq) as *const u32,
+                                live_q8_words,
+                            )
+                        };
+                        let vs = unsafe {
+                            std::slice::from_raw_parts(
+                                base_ptr.add(off_vs) as *const u32,
+                                live_sc_words,
+                            )
+                        };
+                        jobs.push(ExportJob::KvQ8Half {
+                            q8: kq,
+                            sc: ks,
+                            dst_q: &mut kv.k,
+                            dst_sc: &mut kv.k_sc,
+                        });
+                        jobs.push(ExportJob::KvQ8Half {
+                            q8: vq,
+                            sc: vs,
+                            dst_q: &mut kv.v,
+                            dst_sc: &mut kv.v_sc,
+                        });
+                    }
+                }
                 (
                     VkQwen4Spec::DeltaNet {
                         state_conv_f32,
@@ -7995,6 +8038,9 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         let run_job = |job: ExportJob<'_>| match job {
             ExportJob::KvHalf { q8, sc, dst } => {
                 q8g32_to_f16_head_major(q8, sc, n_kv, hd, pos, false, dst_cap, false, 0..pos, dst);
+            }
+            ExportJob::KvQ8Half { q8, sc, dst_q, dst_sc } => {
+                q8g32_slot_to_head_major(q8, sc, n_kv, hd, pos, false, dst_cap, false, 0..pos, dst_q, dst_sc);
             }
             ExportJob::DeltaNet {
                 conv_src,
@@ -8048,6 +8094,36 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         }
         Ok(())
     }
+}
+
+impl KvStateHandoff for Qwen4MoeVulkanSession {
+    fn handoff_arch(&self) -> &'static str {
+        QWEN4_MOE_HANDOFF_ARCH
+    }
+
+    fn accepts_q8_state(&self) -> bool {
+        true
+    }
+
+    /// Export Qwen4 MoE Vulkan state into canonical [`HandoffState`]:
+    /// - FullAttn layers (`kv_bufs[i]`, `DEVICE_LOCAL` Q8_G32 slot-major): copies live `0..pos`
+    ///   sub-ranges into a temporary host-visible staging buffer in one GPU batch, then dequantizes
+    ///   in parallel to canonical FP16 head-major `[n_kv][self.max_ctx][head_dim]`.
+    /// - DeltaNet layers (`state_buf`, host-visible f32): direct bit-exact `memcpy` of
+    ///   `conv_hist` (oldest-row-first) and `s_state` (`[n_v_heads][d_k][d_v]`).
+    /// - PLE/Engram state (when `!cfg.ple_layers.is_empty()`): trailing state slot
+    ///   `layers[num_hidden_layers]` holds linearized `conv_hist` (rotated so `ring_pos = 0`)
+    ///   and exact u16-pair encoded `prev_tokens: [u32; 2]`.
+    /// - Logits: copied when `logits_valid`, cleared otherwise.
+    fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String> {
+        self.export_state_inner(out, false)
+    }
+
+    /// Direct `Q8_G32` head-major export (no dequantization; tightly sized to `pos` slots).
+    fn export_state_q8(&mut self, out: &mut HandoffState) -> Result<bool, String> {
+        self.export_state_inner(out, true)?;
+        Ok(true)
+    }
 
     /// Import canonical [`HandoffState`] into Qwen4 MoE Vulkan session.
     /// Validates all shapes before mutating any GPU or host state; on error the session is untouched.
@@ -8094,6 +8170,7 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         let s_len = cfg.ssm_num_v_heads * cfg.ssm_state_size * cfg.ssm_v_head_dim();
         let pos = st.pos;
 
+        let mut seen_fmt: Option<KvFormat> = None;
         for (l, (layer, ls)) in self
             .model
             .layers
@@ -8103,6 +8180,15 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         {
             match (&layer.spec, ls) {
                 (VkQwen4Spec::FullAttn { .. }, LayerState::Kv(kv)) => {
+                    if let Some(prev) = seen_fmt {
+                        if prev != KvFormat::F16 {
+                            return Err(format!(
+                                "handoff layer {l}: mixed KV formats ({prev:?} vs F16)"
+                            ));
+                        }
+                    } else {
+                        seen_fmt = Some(KvFormat::F16);
+                    }
                     if kv.n_kv != n_kv || kv.head_dim != hd {
                         return Err(format!(
                             "handoff layer {l}: kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
@@ -8129,6 +8215,49 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                         ));
                     }
                 }
+                (VkQwen4Spec::FullAttn { .. }, LayerState::KvQ8(kv)) => {
+                    if let Some(prev) = seen_fmt {
+                        if prev != KvFormat::Q8G32 {
+                            return Err(format!(
+                                "handoff layer {l}: mixed KV formats ({prev:?} vs Q8G32)"
+                            ));
+                        }
+                    } else {
+                        seen_fmt = Some(KvFormat::Q8G32);
+                    }
+                    if kv.n_kv != n_kv || kv.head_dim != hd {
+                        return Err(format!(
+                            "handoff layer {l}: kv shape mismatch (got n_kv={} hd={}, expected n_kv={} hd={})",
+                            kv.n_kv, kv.head_dim, n_kv, hd
+                        ));
+                    }
+                    if kv.sliding {
+                        return Err(format!(
+                            "handoff layer {l}: Qwen4 MoE full-attention layer must be linear (sliding == false)"
+                        ));
+                    }
+                    if pos > kv.cap {
+                        return Err(format!(
+                            "handoff layer {l}: pos {pos} exceeds kv.cap {}",
+                            kv.cap
+                        ));
+                    }
+                    let expected = kv.n_kv * kv.cap * kv.head_dim;
+                    let expected_sc = expected / 32;
+                    if kv.k.len() != expected
+                        || kv.v.len() != expected
+                        || kv.k_sc.len() != expected_sc
+                        || kv.v_sc.len() != expected_sc
+                    {
+                        return Err(format!(
+                            "handoff layer {l}: q8 kv buffer len mismatch (k={}, v={}, k_sc={}, v_sc={}, expected=({expected},{expected_sc}))",
+                            kv.k.len(),
+                            kv.v.len(),
+                            kv.k_sc.len(),
+                            kv.v_sc.len()
+                        ));
+                    }
+                }
                 (VkQwen4Spec::DeltaNet { .. }, LayerState::Recurrent(r)) => {
                     if r.conv.len() != conv_len || r.s.len() != s_len {
                         return Err(format!(
@@ -8142,7 +8271,7 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                 }
                 (VkQwen4Spec::FullAttn { .. }, _) => {
                     return Err(format!(
-                        "handoff layer {l}: expected LayerState::Kv for full attention"
+                        "handoff layer {l}: expected LayerState::Kv or LayerState::KvQ8 for full attention"
                     ));
                 }
                 (VkQwen4Spec::DeltaNet { .. }, _) => {
@@ -8195,6 +8324,13 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
         enum ImportJob<'a> {
             KvHalf {
                 src: &'a [u16],
+                src_cap: usize,
+                q8: &'a mut [u32],
+                sc: &'a mut [u32],
+            },
+            KvQ8Half {
+                src_q: &'a [u8],
+                src_sc: &'a [u16],
                 src_cap: usize,
                 q8: &'a mut [u32],
                 sc: &'a mut [u32],
@@ -8260,6 +8396,50 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                         });
                     }
                 }
+                (VkQwen4Spec::FullAttn { kv_buf_idx, .. }, LayerState::KvQ8(kv)) => {
+                    if let Some(ref stg) = stg_guard {
+                        let base_ptr =
+                            unsafe { stg.get().mapped.add(*kv_buf_idx * layer_stg_bytes) };
+                        let kq = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                base_ptr.add(off_kq) as *mut u32,
+                                live_q8_words,
+                            )
+                        };
+                        let ks = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                base_ptr.add(off_ks) as *mut u32,
+                                live_sc_words,
+                            )
+                        };
+                        let vq = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                base_ptr.add(off_vq) as *mut u32,
+                                live_q8_words,
+                            )
+                        };
+                        let vs = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                base_ptr.add(off_vs) as *mut u32,
+                                live_sc_words,
+                            )
+                        };
+                        jobs.push(ImportJob::KvQ8Half {
+                            src_q: &kv.k,
+                            src_sc: &kv.k_sc,
+                            src_cap: kv.cap,
+                            q8: kq,
+                            sc: ks,
+                        });
+                        jobs.push(ImportJob::KvQ8Half {
+                            src_q: &kv.v,
+                            src_sc: &kv.v_sc,
+                            src_cap: kv.cap,
+                            q8: vq,
+                            sc: vs,
+                        });
+                    }
+                }
                 (
                     VkQwen4Spec::DeltaNet {
                         state_conv_f32,
@@ -8296,6 +8476,15 @@ impl KvStateHandoff for Qwen4MoeVulkanSession {
                 sc,
             } => {
                 f16_head_major_to_q8g32(src, n_kv, hd, src_cap, false, pos, false, 0..pos, q8, sc);
+            }
+            ImportJob::KvQ8Half {
+                src_q,
+                src_sc,
+                src_cap,
+                q8,
+                sc,
+            } => {
+                q8g32_head_to_slot_major(src_q, src_sc, n_kv, hd, src_cap, false, pos, false, 0..pos, q8, sc);
             }
             ImportJob::DeltaNet {
                 conv_src,

@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use aegon_core::config::Qwen35Config;
 use aegon_core::format::{DATA_ALIGN, align_up};
+use aegon_core::handoff::{KvFormat, kv_q8_scale_offset};
 use aegon_core::mtp::{MtpDrafter, MtpQuantFormat};
 use aegon_core::mtp_weights::{SafetensorsFile, q8_g32_scales_offset, q8_g32_total_bytes};
 use aegon_core::quant::{f16_to_f32, q4_g32_scales_offset, q4_g32_total_bytes};
@@ -23,7 +24,10 @@ use aegon_cpu::mtp_qwen35::{FastQwen35MtpDrafter, Qwen35MtpConfig};
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::qwen35_dsp::{Qwen35HexagonModel, vhf_unpack_le_bytes_to_f16_row};
-use crate::{MAT_DTYPE_Q4_G32, elapsed_ms, ticks_to_ms};
+use crate::{
+    MAT_DTYPE_Q4_G32, dequantize_q8g32_row_to_f32, elapsed_ms, hex_kv_format_to_dsp_u32,
+    hex_kv_max_ctx_cap, hex_kv_tensor_bytes, ticks_to_ms,
+};
 
 const DSP_METHOD_MTP: u32 = 31;
 const MTP_SUBOP_QWEN35_COMMIT: u32 = 1;
@@ -154,7 +158,7 @@ pub(crate) struct MtpQwen35Desc {
     pub kv_v_off: u32,
     pub lm_head_va: u32,
     pub lm_head_sc_off: u32,
-    pub reserved0: u32,
+    pub kv_format: u32,
 
     pub pre_fc_norm_e_off: u32,
     pub pre_fc_norm_h_off: u32,
@@ -525,6 +529,7 @@ pub struct Qwen35MtpDspDrafter {
     pub use_extra_shortlist: bool,
     pub confidence_threshold: f32,
     pub max_ctx: usize,
+    kv_format: KvFormat,
 
     draft_dir: Option<PathBuf>,
     layout: MtpSlabLayout,
@@ -618,9 +623,11 @@ impl Qwen35MtpDspDrafter {
                 cfg.rotary_dim
             ));
         }
-        if max_ctx == 0 || max_ctx > 16384 {
+        let kv_format = model.kv_format();
+        let max_supported_ctx = hex_kv_max_ctx_cap(kv_format);
+        if max_ctx == 0 || max_ctx > max_supported_ctx {
             return Err(format!(
-                "Qwen35MtpDspDrafter requires max_ctx ({max_ctx}) in 1..=16384"
+                "Qwen35MtpDspDrafter requires max_ctx ({max_ctx}) in 1..={max_supported_ctx} for {kv_format:?}"
             ));
         }
 
@@ -646,8 +653,11 @@ impl Qwen35MtpDspDrafter {
         )?;
         let weight_va = weight_map.sync_and_map(model.dsp_handle, "mtp_qwen35_weights")?;
 
-        // 2. Allocate & map MTP's own Vhf KV cache ([n_kv, max_ctx, hd] x 2).
-        let kv_half_bytes = align_up((n_kv * max_ctx * hd * 2) as u64, DATA_ALIGN) as usize;
+        // 2. Allocate & map MTP's own KV cache ([n_kv, max_ctx, hd] x 2 in model's KV format).
+        let kv_half_bytes = align_up(
+            hex_kv_tensor_bytes(kv_format, false, n_kv, max_ctx, hd) as u64,
+            DATA_ALIGN,
+        ) as usize;
         let kv_total_bytes = align_up((kv_half_bytes * 2) as u64, 4096) as usize;
         let mut kv_map = RpcmemMapping::alloc_zeroed(Arc::clone(&model.rpc), kv_total_bytes)?;
         let kv_va = kv_map.sync_and_map(model.dsp_handle, "mtp_qwen35_kv")?;
@@ -664,6 +674,7 @@ impl Qwen35MtpDspDrafter {
             use_extra_shortlist: dsp_cfg.use_extra_shortlist,
             confidence_threshold: 0.0,
             max_ctx,
+            kv_format,
             draft_dir: Some(dir.to_path_buf()),
             layout,
             weight_va,
@@ -783,7 +794,7 @@ impl Qwen35MtpDspDrafter {
             kv_v_off: self.kv_v_off,
             lm_head_va: self.lm_head_va,
             lm_head_sc_off: self.lm_head_sc_off,
-            reserved0: 0,
+            kv_format: hex_kv_format_to_dsp_u32(self.kv_format, false),
             pre_fc_norm_e_off: self.layout.pre_fc_norm_e_off,
             pre_fc_norm_h_off: self.layout.pre_fc_norm_h_off,
             input_ln_off: self.layout.input_ln_off,
@@ -1019,23 +1030,55 @@ impl Qwen35MtpDspDrafter {
         let raw = self.kv_map.as_slice();
         let k_base = &raw[..self.kv_v_off as usize];
         let v_base = &raw[self.kv_v_off as usize..];
-        let row_bytes = hd * 2;
         out_k.resize(n * kv_dim, 0.0);
         out_v.resize(n * kv_dim, 0.0);
-        let mut f16_row = vec![0u16; hd];
 
-        for slot in 0..n {
-            for head in 0..n_kv {
-                let off = (head * self.max_ctx + slot) * row_bytes;
-                vhf_unpack_le_bytes_to_f16_row(&k_base[off..off + row_bytes], &mut f16_row);
-                let k_dst = &mut out_k[slot * kv_dim + head * hd..slot * kv_dim + (head + 1) * hd];
-                for d in 0..hd {
-                    k_dst[d] = f16_to_f32(f16_row[d]);
+        match self.kv_format {
+            KvFormat::F16 => {
+                let row_bytes = hd * 2;
+                let mut f16_row = vec![0u16; hd];
+                for slot in 0..n {
+                    for head in 0..n_kv {
+                        let off = (head * self.max_ctx + slot) * row_bytes;
+                        vhf_unpack_le_bytes_to_f16_row(&k_base[off..off + row_bytes], &mut f16_row);
+                        let k_dst =
+                            &mut out_k[slot * kv_dim + head * hd..slot * kv_dim + (head + 1) * hd];
+                        for d in 0..hd {
+                            k_dst[d] = f16_to_f32(f16_row[d]);
+                        }
+                        vhf_unpack_le_bytes_to_f16_row(&v_base[off..off + row_bytes], &mut f16_row);
+                        let v_dst =
+                            &mut out_v[slot * kv_dim + head * hd..slot * kv_dim + (head + 1) * hd];
+                        for d in 0..hd {
+                            v_dst[d] = f16_to_f32(f16_row[d]);
+                        }
+                    }
                 }
-                vhf_unpack_le_bytes_to_f16_row(&v_base[off..off + row_bytes], &mut f16_row);
-                let v_dst = &mut out_v[slot * kv_dim + head * hd..slot * kv_dim + (head + 1) * hd];
-                for d in 0..hd {
-                    v_dst[d] = f16_to_f32(f16_row[d]);
+            }
+            KvFormat::Q8G32 => {
+                let sc_off = kv_q8_scale_offset(n_kv, self.max_ctx, hd);
+                let sc_row_bytes = (hd / 32) * 2;
+                let (k_q, k_sc) = k_base.split_at(sc_off);
+                let (v_q, v_sc) = v_base.split_at(sc_off);
+                for slot in 0..n {
+                    for head in 0..n_kv {
+                        let qo = (head * self.max_ctx + slot) * hd;
+                        let so = (head * self.max_ctx + slot) * sc_row_bytes;
+                        let k_dst =
+                            &mut out_k[slot * kv_dim + head * hd..slot * kv_dim + (head + 1) * hd];
+                        dequantize_q8g32_row_to_f32(
+                            &k_q[qo..qo + hd],
+                            &k_sc[so..so + sc_row_bytes],
+                            k_dst,
+                        );
+                        let v_dst =
+                            &mut out_v[slot * kv_dim + head * hd..slot * kv_dim + (head + 1) * hd];
+                        dequantize_q8g32_row_to_f32(
+                            &v_q[qo..qo + hd],
+                            &v_sc[so..so + sc_row_bytes],
+                            v_dst,
+                        );
+                    }
                 }
             }
         }
