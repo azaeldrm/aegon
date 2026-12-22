@@ -16,7 +16,7 @@ apps/aegon-bench    bindings/expo-aegon    android/aegon-sdk (AAR)    aegon-cli
                     └──────────────┴── aegon-core ──┘
 ```
 
-`build-android.sh` produces two libraries: `libaegon.so` (ARM64, all Rust crates with the shaders embedded) and `libaegon_dsp_skel.so` (Hexagon ELF32, loaded over FastRPC). Vulkan and FastRPC are opened at run time with `dlopen`, so nothing links against a vendor SDK.
+`build-android.sh` produces a `lib/ dsp/ include/` tree: `lib/arm64-v8a/libaegon.so` (Vulkan + Hexagon + CPU with embedded shaders), `lib/x86_64/libaegon.so` (CPU-only for Android emulators), `dsp/libaegon_dsp_skel.so` with its `.sha256` sidecar (Hexagon ELF32, loaded over FastRPC), `include/aegon.h`, plus arm64 CLI tools (`aegon-cli`, `aegon-pack`, `hvx_gemv_bench`). Vulkan and FastRPC are opened at run time with `dlopen`, so nothing links against a vendor SDK.
 
 ## Rust crates (`crates/`)
 
@@ -49,16 +49,16 @@ A new shader needs an entry in the matching list in `build.rs`. DP4A shaders hav
 
 ## Android
 
-Four separate projects. The first three package the same two libraries, each with its own JNI glue (`aegon_jni.cpp`).
+Four separate projects. The first three package the native libraries, each with its own JNI glue (`aegon_jni.cpp`).
 
 | Folder | What it is | Built by |
 |---|---|---|
-| `apps/aegon-bench/` | The Aegon Bench app (`dev.aegoninfer.bench`; Kotlin package `dev.aegon.chat`): chat, benchmarks, model downloads, local API server | `scripts/build-apk.sh` |
-| `android/aegon-sdk/` | Gradle SDK published as an AAR (`aegon-android/`), and `consumer-smoke/`, a small app that proves the AAR can be consumed | `scripts/build-aar.sh` |
-| `bindings/expo-aegon/` | Expo module. `android/` is its native half, built inside the host Expo app; `plugin/` edits that app's manifest | `scripts/sync-libs.sh` in that folder, then the host app |
+| `apps/aegon-bench/` | The Aegon Bench app (`dev.aegoninfer.bench`; Kotlin package `dev.aegon.chat`, `arm64-v8a` only): chat, benchmarks, model downloads, local API server | `scripts/build-apk.sh` (verified by `scripts/verify-apk.sh`) |
+| `android/aegon-sdk/` | Dual-ABI (`arm64-v8a` + `x86_64`) Gradle SDK published as an AAR + Maven zip (`aegon-android/`), and `consumer-smoke/`, a small app that proves the AAR can be consumed | `scripts/build-aar.sh` (verified by `scripts/verify-aar.sh`) |
+| `bindings/expo-aegon/` | Dual-ABI (`arm64-v8a` + `x86_64`) Expo module. `android/` is its native half, built inside the host Expo app; `plugin/` edits that app's manifest; release tarballs bake prebuilts into `android/prebuilt/` | `scripts/sync-libs.sh` fills `bindings/expo-aegon/android/prebuilt/`, then the host app |
 | `probes/apk/` | One-activity app that runs `aegon-probe` on a phone. No Gradle project | by hand |
 
-The scripts copy native libraries into `src/main/jniLibs/` and `src/main/assets/dsp/`; both are gitignored. The DSP library goes only in `assets/dsp/`: Android rejects an ELF32 file in `jniLibs/`.
+The SDK and bench scripts copy native libraries into `src/main/jniLibs/` and `src/main/assets/dsp/` (with `.sha256` verified at Gradle time in the SDK), while `bindings/expo-aegon/scripts/sync-libs.sh` fills `bindings/expo-aegon/android/prebuilt/`; all of these directories are gitignored. The DSP library goes only in `assets/dsp/`: Android rejects an ELF32 file in `jniLibs/`.
 
 ## The rest
 

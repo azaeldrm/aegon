@@ -17,8 +17,9 @@ import repo_policy as policy
 
 VK_BUILD, PROBE_BUILD = policy.SHADER_BUILDS
 BINDING_HEADER = policy.HEADER_COPIES[0]
-# Built from parts, so this file does not trip the check it tests.
+# Built from parts, so this file does not trip the checks it tests.
 HOME = "/" + "home/"
+GRADLEW_STOP_CMD = "./gradlew --st" + "op"
 
 
 class OverlayOnly(policy.Repo):
@@ -31,7 +32,7 @@ class OverlayOnly(policy.Repo):
     packaging_files = files
 
 
-PER_FILE_CHECKS = {"vendor-sdks", "hmx"}
+PER_FILE_CHECKS = {"vendor-sdks", "hmx", "gradle-no-stop"}
 
 
 class PolicyTest(unittest.TestCase):
@@ -171,7 +172,12 @@ class CAbi(PolicyTest):
 
     def test_commented_out_declaration_does_not_count(self):
         header = self.append(policy.HEADER, "\n/* int aegon_ghost(void); */\n// int aegon_ghost(void);\n")
-        self.assertClean("c-abi", {**header, BINDING_HEADER: header[policy.HEADER]})
+        copies = {
+            f: header[policy.HEADER]
+            for f in (*self.real.files(), *self.real.packaging_files(), BINDING_HEADER)
+            if f.endswith("/aegon.h")
+        }
+        self.assertClean("c-abi", {**header, **copies})
 
 
 class Packaging(PolicyTest):
@@ -267,6 +273,27 @@ class AgentFiles(PolicyTest):
         self.assertCaught("agent-files", {"CLAUDE.md": b"@AGENTS.md\n"}, "CLAUDE.md: use AGENTS.md")
         self.assertCaught("agent-files", {"crates/aegon-core/CLAUDE.md": b""}, "use AGENTS.md")
         self.assertCaught("agent-files", {"AGENTS.md": None}, "AGENTS.md: missing")
+
+
+class GradleNoStop(PolicyTest):
+    def test_catches_stop_in_scripts_and_workflows(self):
+        for path in (
+            "scripts/build-apk.sh",
+            "scripts/build-aar.sh",
+            "bindings/expo-aegon/scripts/sync-libs.sh",
+            ".github/workflows/release-apk.yml",
+        ):
+            with self.subTest(path):
+                self.assertCaught("gradle-no-stop", {path: f"\n{GRADLEW_STOP_CMD}\n".encode()}, f"{path}:2: forbidden")
+
+    def test_allows_no_daemon_and_comments(self):
+        self.assertClean(
+            "gradle-no-stop",
+            {
+                "scripts/build-apk.sh": f"# never run {GRADLEW_STOP_CMD}\n./gradlew --no-daemon assembleRelease\n".encode(),
+                ".github/workflows/release-apk.yml": f"# avoid {GRADLEW_STOP_CMD}\nrun: ./gradlew --no-daemon build\n".encode(),
+            },
+        )
 
 
 class CommandLine(unittest.TestCase):

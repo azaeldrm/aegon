@@ -5,13 +5,16 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") <path-to-apk>
 
-Verifies an Aegon Bench APK meets all native packaging, zero-SDK, and manifest invariants:
-  1. Contains lib/arm64-v8a/libaegon.so (ELF64 AArch64)
-  2. Contains lib/arm64-v8a/libaegon_jni.so (ELF64 AArch64)
-  3. Contains assets/dsp/libaegon_dsp_skel.so (ELF32 Hexagon/QDSP6) and NOT under lib/
-  4. Contains ZERO proprietary vendor SDK files (QNN, SNPE, LiteRT, bundled libcdsprpc,
+Verifies an Aegon Bench APK meets all native packaging, ABI, alignment, path-leak,
+zero-SDK, and manifest invariants:
+  1. lib/ contains ONLY arm64-v8a ELF64 AArch64 libraries (rejects other ABIs and ELF32)
+  2. Contains lib/arm64-v8a/libaegon.so and lib/arm64-v8a/libaegon_jni.so
+  3. Every .so under lib/ has PT_LOAD p_align >= 0x4000 (16 KB) and zero build-machine path leaks
+  4. libaegon_jni.so DT_NEEDED records bare 'libaegon.so' (no host paths or libc++_shared.so)
+  5. Contains assets/dsp/libaegon_dsp_skel.so (ELF32 Hexagon/QDSP6, zero path leaks) and NOT under lib/
+  6. Contains ZERO proprietary vendor SDK files (QNN, SNPE, LiteRT, bundled libcdsprpc,
      Hexagon SDK, Qualcomm libs/NOTICEs)
-  5. AndroidManifest.xml enables android:extractNativeLibs="true" and declares
+  7. AndroidManifest.xml enables android:extractNativeLibs="true" and declares
      <uses-native-library android:name="libcdsprpc.so" ... />
 EOF
 }
@@ -72,7 +75,7 @@ find_apkanalyzer() {
 AAPT2_BIN="$(find_aapt2 || true)"
 APKANALYZER_BIN="$(find_apkanalyzer || true)"
 
-echo "=== Verifying APK contents & ELF architectures: ${APK_PATH} ==="
+echo "=== Verifying APK contents, ELF architectures, 16 KB alignment & path hygiene: ${APK_PATH} ==="
 
 python3 - "${APK_PATH}" <<'PY'
 import re
@@ -81,12 +84,124 @@ import sys
 import zipfile
 
 apk_path = sys.argv[1]
-errors = []
+errors: list[str] = []
+
+BUILD_PATH_RE = re.compile(
+    rb"(/(?:srv|home|Users|root|github/workspace)/[^\x00-\x1f\"'\s<>]{1,120}"
+    rb"|(?<!/data/local)(?<!/var)/tmp/[^\x00-\x1f\"'\s<>]{1,120})"
+)
+
+
+def find_build_path_leaks(data: bytes) -> list[str]:
+    hits = []
+    seen = set()
+    for m in BUILD_PATH_RE.finditer(data):
+        s = m.group(1).decode("utf-8", errors="replace")
+        if s not in seen:
+            seen.add(s)
+            hits.append(s)
+            if len(hits) >= 5:
+                break
+    return hits
+
+
+def parse_elf64_pt_loads(elf: bytes) -> list[int]:
+    endian = "<" if elf[5] == 1 else ">"
+    e_phoff = struct.unpack_from(endian + "Q", elf, 32)[0]
+    e_phentsize, e_phnum = struct.unpack_from(endian + "HH", elf, 54)
+    if e_phnum == 0 or e_phentsize < 56 or e_phoff + e_phnum * e_phentsize > len(elf):
+        return []
+    aligns = []
+    for i in range(e_phnum):
+        off = e_phoff + i * e_phentsize
+        p_type = struct.unpack_from(endian + "I", elf, off)[0]
+        if p_type == 1:  # PT_LOAD
+            p_align = struct.unpack_from(endian + "Q", elf, off + 48)[0]
+            aligns.append(p_align)
+    return aligns
+
+
+def parse_elf64_dt_needed(elf: bytes) -> list[str]:
+    endian = "<" if elf[5] == 1 else ">"
+    e_shoff = struct.unpack_from(endian + "Q", elf, 40)[0]
+    e_shentsize, e_shnum = struct.unpack_from(endian + "HH", elf, 58)
+    dyn_sec = None
+    if e_shoff != 0 and e_shnum != 0 and e_shoff + e_shnum * e_shentsize <= len(elf):
+        for idx in range(e_shnum):
+            off = e_shoff + idx * e_shentsize
+            sh_type = struct.unpack_from(endian + "I", elf, off + 4)[0]
+            sh_offset, sh_size, sh_link = struct.unpack_from(endian + "QQI", elf, off + 24)
+            if sh_type == 6:  # SHT_DYNAMIC
+                dyn_sec = (sh_offset, sh_size, sh_link)
+                break
+    if not dyn_sec:
+        return []
+    dyn_off, dyn_sz, str_idx = dyn_sec
+    str_hdr = e_shoff + str_idx * e_shentsize
+    str_off, str_sz = struct.unpack_from(endian + "QQ", elf, str_hdr + 24)
+    dynstr = elf[str_off:str_off + str_sz]
+    needed = []
+    for pos in range(dyn_off, dyn_off + dyn_sz - 15, 16):
+        d_tag, d_val = struct.unpack_from(endian + "qQ", elf, pos)
+        if d_tag == 0:
+            break
+        if d_tag == 1:  # DT_NEEDED
+            end = dynstr.find(b"\x00", d_val)
+            needed.append(dynstr[d_val:end].decode("utf-8", errors="replace"))
+    return needed
+
 
 with zipfile.ZipFile(apk_path, "r") as zf:
     names = zf.namelist()
     name_set = set(names)
 
+    # 1. lib/ must contain ONLY arm64-v8a ELF64 AArch64 libraries (16 KB aligned, zero path leaks).
+    lib_entries = [n for n in names if n.startswith("lib/") and not n.endswith("/")]
+    if not lib_entries:
+        errors.append("No native libraries found under lib/")
+
+    for n in lib_entries:
+        parts = n.split("/")
+        if len(parts) != 3 or parts[1] != "arm64-v8a":
+            errors.append(f"Forbidden non-arm64-v8a native entry under lib/ (aegon-bench is arm64-v8a only): {n}")
+            continue
+        if n.endswith("libaegon_dsp_skel.so"):
+            errors.append(f"Forbidden placement of Hexagon ELF32 skeleton in jniLibs: {n}")
+            continue
+        if n.endswith("libc++_shared.so"):
+            errors.append(f"Unexpected libc++_shared.so under lib/: {n}")
+        if not n.endswith(".so"):
+            continue
+
+        elf = zf.read(n)
+        if len(elf) < 64 or elf[:4] != b"\x7fELF":
+            errors.append(f"{n}: not a valid ELF64 binary")
+            continue
+        ei_class, ei_data = elf[4], elf[5]
+        endian = "<" if ei_data == 1 else ">"
+        e_machine = struct.unpack_from(endian + "H", elf, 18)[0]
+        if ei_class != 2 or ei_data != 1 or e_machine != 183:
+            errors.append(
+                f"{n}: expected ELF64 little-endian AArch64 (class=2, data=1, machine=183), "
+                f"got class={ei_class}, data={ei_data}, machine={e_machine}"
+            )
+            continue
+
+        aligns = parse_elf64_pt_loads(elf)
+        if not aligns:
+            errors.append(f"{n}: no PT_LOAD segments found")
+        else:
+            for seg_idx, align in enumerate(aligns):
+                if align < 16384:
+                    errors.append(
+                        f"{n}: PT_LOAD segment {seg_idx} has alignment {align} ({hex(align)}), expected >= 16384 (0x4000)"
+                    )
+
+        leaks = find_build_path_leaks(elf)
+        if leaks:
+            errors.append(f"{n}: contains build-machine path leak(s): {leaks}")
+
+    # 2. Required binaries exist with expected architectures.
     required = [
         ("lib/arm64-v8a/libaegon.so", 2, 183, "ELF64 AArch64"),
         ("lib/arm64-v8a/libaegon_jni.so", 2, 183, "ELF64 AArch64"),
@@ -97,68 +212,47 @@ with zipfile.ZipFile(apk_path, "r") as zf:
         if entry not in name_set:
             errors.append(f"Missing required entry: {entry}")
             continue
-        hdr = zf.read(entry)[:20]
-        if len(hdr) < 20 or hdr[:4] != b"\x7fELF":
+        raw = zf.read(entry)
+        if len(raw) < 20 or raw[:4] != b"\x7fELF":
             errors.append(f"{entry}: not a valid ELF binary")
             continue
-        ei_class = hdr[4]
-        ei_data = hdr[5]
+        ei_class = raw[4]
+        ei_data = raw[5]
         endian = "<" if ei_data == 1 else ">"
-        e_machine = struct.unpack(endian + "H", hdr[18:20])[0]
-        if ei_class != exp_class or e_machine != exp_machine:
+        e_machine = struct.unpack_from(endian + "H", raw, 18)[0]
+        if ei_class != exp_class or ei_data != 1 or e_machine != exp_machine:
             errors.append(
-                f"{entry}: expected {desc} (class={exp_class}, machine={exp_machine}), "
-                f"got class={ei_class}, machine={e_machine}"
+                f"{entry}: expected {desc} (class={exp_class}, data=1, machine={exp_machine}), "
+                f"got class={ei_class}, data={ei_data}, machine={e_machine}"
             )
         else:
             info = zf.getinfo(entry)
             print(f"  OK: {entry} ({desc}, {info.file_size} bytes)")
+        if entry == "assets/dsp/libaegon_dsp_skel.so":
+            dsp_leaks = find_build_path_leaks(raw)
+            if dsp_leaks:
+                errors.append(f"{entry}: contains build-machine path leak(s): {dsp_leaks}")
 
-    # Verify libaegon_jni.so DT_NEEDED entries contain bare sonames (no build-host '/' paths).
+    # 3. Verify libaegon_jni.so DT_NEEDED entries contain bare sonames (no build-host '/' paths).
     if "lib/arm64-v8a/libaegon_jni.so" in name_set:
-        elf = zf.read("lib/arm64-v8a/libaegon_jni.so")
-        e_shoff = struct.unpack("<Q", elf[40:48])[0]
-        e_shentsize, e_shnum = struct.unpack("<HH", elf[58:62])
-        dyn_sec = None
-        dynstr_sec = None
-        for idx in range(e_shnum):
-            off = e_shoff + idx * e_shentsize
-            sh_type = struct.unpack("<I", elf[off + 4:off + 8])[0]
-            sh_offset, sh_size, sh_link = struct.unpack("<QQI", elf[off + 24:off + 44])
-            if sh_type == 6:  # SHT_DYNAMIC
-                dyn_sec = (sh_offset, sh_size, sh_link)
-                break
-        if dyn_sec:
-            dyn_off, dyn_sz, str_idx = dyn_sec
-            str_hdr = e_shoff + str_idx * e_shentsize
-            str_off, str_sz = struct.unpack("<QQ", elf[str_hdr + 24:str_hdr + 40])
-            dynstr = elf[str_off:str_off + str_sz]
-            needed = []
-            for pos in range(dyn_off, dyn_off + dyn_sz, 16):
-                d_tag, d_val = struct.unpack("<qQ", elf[pos:pos + 16])
-                if d_tag == 0:
-                    break
-                if d_tag == 1:  # DT_NEEDED
-                    end = dynstr.find(b"\x00", d_val)
-                    name = dynstr[d_val:end].decode("utf-8", errors="replace")
-                    needed.append(name)
-                    if "/" in name:
-                        errors.append(f"libaegon_jni.so DT_NEEDED contains absolute/host path: {name}")
-            if "libaegon.so" not in needed:
-                errors.append(f"libaegon_jni.so DT_NEEDED missing bare 'libaegon.so' (got {needed})")
-            else:
-                print(f"  OK: libaegon_jni.so DT_NEEDED = {needed}")
+        needed = parse_elf64_dt_needed(zf.read("lib/arm64-v8a/libaegon_jni.so"))
+        for dep in needed:
+            if "/" in dep:
+                errors.append(f"libaegon_jni.so DT_NEEDED contains absolute/host path: {dep}")
+            if dep == "libc++_shared.so":
+                errors.append("libaegon_jni.so DT_NEEDED depends on libc++_shared.so (expected static libc++)")
+        if "libaegon.so" not in needed:
+            errors.append(f"libaegon_jni.so DT_NEEDED missing bare 'libaegon.so' (got {needed})")
+        else:
+            print(f"  OK: libaegon_jni.so DT_NEEDED = {needed}")
 
-    # DSP skeleton must never live inside lib/ (PackageManager rejects ELF32 in jniLibs).
-    for n in names:
-        if n.startswith("lib/") and n.endswith("libaegon_dsp_skel.so"):
-            errors.append(f"Forbidden placement of Hexagon ELF32 skeleton in jniLibs: {n}")
-
-    # Zero proprietary vendor SDK check.
+    # 4. Zero proprietary vendor SDK check.
     forbidden_patterns = [
         re.compile(r"(^|/)[^/]*qnn[^/]*$", re.IGNORECASE),
         re.compile(r"(^|/)[^/]*snpe[^/]*$", re.IGNORECASE),
         re.compile(r"(^|/)[^/]*litert[^/]*$", re.IGNORECASE),
+        re.compile(r"(^|/)[^/]*qaic[^/]*$", re.IGNORECASE),
+        re.compile(r"(^|/)[^/]*hmx[^/]*$", re.IGNORECASE),
         re.compile(r"(^|/)lib(cdsp|adsp|mdsp|sdsp)rpc[^/]*\.so$", re.IGNORECASE),
         re.compile(r"(^|/)libhtp[^/]*\.so$", re.IGNORECASE),
         re.compile(r"hexagon[-_]?sdk", re.IGNORECASE),
@@ -178,7 +272,7 @@ if errors:
         print(f"ERROR: {err}", file=sys.stderr)
     sys.exit(1)
 
-print("  OK: Zero proprietary vendor SDK entries found.")
+print("  OK: arm64-v8a only, 16 KB PT_LOAD aligned, zero path leaks, zero proprietary vendor SDK entries.")
 PY
 
 echo "=== Verifying AndroidManifest.xml invariants ==="
@@ -192,8 +286,6 @@ import sys
 tree = sys.argv[1]
 errors = []
 
-# Check android:extractNativeLibs="true" on <application>
-# aapt2 dump xmltree formats boolean true as (type 0x12)0xffffffff or =true
 extract_match = re.search(
     r"A:\s+.*extractNativeLibs(?:\([^)]*\))?=(?:\(type 0x12\))?(0xffffffff|0x1|true)\b",
     tree,
@@ -204,7 +296,6 @@ if not extract_match:
 else:
     print("  OK: android:extractNativeLibs=\"true\"")
 
-# Check <uses-native-library android:name="libcdsprpc.so" ... />
 in_uses_native = False
 uses_native_indent = -1
 found_cdsprpc = False

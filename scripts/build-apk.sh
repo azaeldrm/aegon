@@ -16,8 +16,8 @@ usage() {
 Usage: $(basename "$0") [options]
 
 Builds libaegon.so + libaegon_dsp_skel.so, syncs them into apps/aegon-bench/,
-builds the arm64-v8a release APK (debug-signed unless AEGON_KEYSTORE_PATH is set),
-verifies zero-SDK packaging, and writes SHA256SUMS.txt.
+builds the arm64-v8a release APK (debug-signed unless AEGON_KEYSTORE_PATH is set)
+with ./gradlew --no-daemon, verifies packaging, and writes SHA256SUMS.txt.
 
 Options:
   --skip-native        Reuse existing libaegon.so and libaegon_dsp_skel.so in --dist-dir
@@ -83,22 +83,47 @@ if [[ "${SKIP_NATIVE}" -eq 0 ]]; then
   CARGO_TARGET_DIR="${TARGET_DIR}" nice -n 19 "${ROOT_DIR}/scripts/build-android.sh" "${DIST_DIR}"
 fi
 
-for required in libaegon.so libaegon_dsp_skel.so; do
-  if [[ ! -f "${DIST_DIR}/${required}" ]]; then
-    echo "ERROR: Missing ${DIST_DIR}/${required}. Run without --skip-native first." >&2
+LIB_ARM64_SRC="${DIST_DIR}/lib/arm64-v8a/libaegon.so"
+if [[ ! -f "${LIB_ARM64_SRC}" ]]; then
+  LIB_ARM64_SRC="${DIST_DIR}/libaegon.so"
+fi
+DSP_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so"
+if [[ ! -f "${DSP_SRC}" ]]; then
+  DSP_SRC="${DIST_DIR}/libaegon_dsp_skel.so"
+fi
+
+if [[ ! -f "${LIB_ARM64_SRC}" ]]; then
+  echo "ERROR: Missing arm64-v8a libaegon.so in ${DIST_DIR} (checked lib/arm64-v8a/libaegon.so and libaegon.so)." >&2
+  exit 1
+fi
+if [[ ! -f "${DSP_SRC}" ]]; then
+  echo "ERROR: Missing libaegon_dsp_skel.so in ${DIST_DIR} (checked dsp/libaegon_dsp_skel.so and libaegon_dsp_skel.so)." >&2
+  exit 1
+fi
+
+DSP_SHA_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256"
+if [[ -f "${DSP_SHA_SRC}" ]]; then
+  EXPECTED_DSP_SHA="$(awk 'NR==1 { print tolower($1) }' "${DSP_SHA_SRC}")"
+  if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}" >&2
     exit 1
   fi
-done
+  ACTUAL_DSP_SHA="$(sha256sum "${DSP_SRC}" | awk '{ print tolower($1) }')"
+  if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
+    echo "ERROR: DSP skeleton SHA-256 mismatch: expected ${EXPECTED_DSP_SHA}, got ${ACTUAL_DSP_SHA}" >&2
+    exit 1
+  fi
+fi
 
-JNILIBS_DIR="${APP_DIR}/app/src/main/jniLibs/arm64-v8a"
+JNILIBS_ROOT="${APP_DIR}/app/src/main/jniLibs"
+JNILIBS_DIR="${JNILIBS_ROOT}/arm64-v8a"
 ASSETS_DSP_DIR="${APP_DIR}/app/src/main/assets/dsp"
 
+# Clear stale synced native inputs before copying so only arm64-v8a is packaged.
+rm -rf "${JNILIBS_ROOT}" "${ASSETS_DSP_DIR}"
 mkdir -p "${JNILIBS_DIR}" "${ASSETS_DSP_DIR}"
-cp -f "${DIST_DIR}/libaegon.so" "${JNILIBS_DIR}/libaegon.so"
-cp -f "${DIST_DIR}/libaegon_dsp_skel.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
-
-# Guardrail: Hexagon ELF32 skeleton must NEVER exist inside jniLibs/.
-rm -f "${JNILIBS_DIR}/libaegon_dsp_skel.so"
+cp -f "${LIB_ARM64_SRC}" "${JNILIBS_DIR}/libaegon.so"
+cp -f "${DSP_SRC}" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
 
 echo "=== Synced native artifacts into apps/aegon-bench/ ==="
 ls -lh "${JNILIBS_DIR}/libaegon.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
@@ -112,16 +137,18 @@ if [[ "${SYNC_ONLY}" -eq 1 ]]; then
   exit 0
 fi
 
-stop_gradle() {
-  echo "=== Stopping Gradle daemon ==="
-  (cd "${APP_DIR}" && ./gradlew --stop) >/dev/null 2>&1 || true
-}
-trap stop_gradle EXIT
+if [[ -z "${ANDROID_HOME:-}" ]]; then
+  if [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
+    export ANDROID_HOME="${ANDROID_SDK_ROOT}"
+  elif [[ -d "${HOME}/Android/Sdk" ]]; then
+    export ANDROID_HOME="${HOME}/Android/Sdk"
+  fi
+fi
 
 echo "=== Building release APK via Gradle (versionName=${ANDROID_VERSION_NAME}) ==="
 (
   cd "${APP_DIR}"
-  nice -n 19 ./gradlew assembleRelease "-PaegonVersionName=${ANDROID_VERSION_NAME}"
+  nice -n 19 ./gradlew --no-daemon assembleRelease "-PaegonVersionName=${ANDROID_VERSION_NAME}"
 )
 
 RELEASE_APK="${APP_DIR}/app/build/outputs/apk/release/app-release.apk"

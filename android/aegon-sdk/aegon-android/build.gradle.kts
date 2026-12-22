@@ -1,3 +1,24 @@
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import java.util.Locale
+import org.gradle.api.DefaultTask
+import org.gradle.api.GradleException
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.AbstractCopyTask
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFile
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Optional
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.bundling.Zip
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
@@ -5,6 +26,90 @@ plugins {
   id("com.android.library")
   id("org.jetbrains.kotlin.android")
   id("maven-publish")
+}
+
+abstract class StageAegonAttributionTask : DefaultTask() {
+  @get:InputFile
+  abstract val licenseFile: RegularFileProperty
+
+  @get:Optional
+  @get:InputFile
+  abstract val noticeFile: RegularFileProperty
+
+  @get:OutputDirectory
+  abstract val outputDir: DirectoryProperty
+
+  @TaskAction
+  fun stage() {
+    val outRoot = outputDir.get().asFile
+    if (outRoot.exists()) {
+      outRoot.deleteRecursively()
+    }
+    val metaDir = File(outRoot, "META-INF/dev.aegoninfer.aegon")
+    metaDir.mkdirs()
+    val lic = licenseFile.get().asFile
+    if (!lic.isFile) {
+      throw GradleException("aegon: missing LICENSE file at ${lic.absolutePath}")
+    }
+    Files.copy(lic.toPath(), File(metaDir, lic.name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+    val notice = noticeFile.orNull?.asFile
+    if (notice != null && notice.isFile) {
+      Files.copy(notice.toPath(), File(metaDir, notice.name).toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+  }
+}
+
+abstract class VerifyDspAssetTask : DefaultTask() {
+  @get:Input
+  abstract val dspFilePath: Property<String>
+
+  @get:Input
+  abstract val sha256FilePath: Property<String>
+
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.RELATIVE)
+  abstract val sourceFiles: ConfigurableFileCollection
+
+  @get:OutputFile
+  abstract val stampFile: RegularFileProperty
+
+  @TaskAction
+  fun verify() {
+    val dspFile = File(dspFilePath.get())
+    val shaFile = File(sha256FilePath.get())
+    val missing = listOf(dspFile, shaFile).filter { !it.isFile }
+    if (missing.isNotEmpty()) {
+      throw GradleException(
+        "aegon: missing Hexagon DSP asset or checksum:\n  " +
+          missing.joinToString("\n  ") { it.absolutePath } +
+          "\nRun scripts/build-aar.sh to sync lib/, dsp/ (including .sha256), and include/.",
+      )
+    }
+    val rawText = shaFile.readText(Charsets.UTF_8).trim()
+    val expectedHash = rawText.split(Regex("\\s+")).firstOrNull()?.lowercase(Locale.ROOT).orEmpty()
+    if (!Regex("^[0-9a-f]{64}$").matches(expectedHash)) {
+      throw GradleException("aegon: malformed SHA-256 in ${shaFile.absolutePath} (got '$rawText').")
+    }
+    val md = MessageDigest.getInstance("SHA-256")
+    dspFile.inputStream().use { input ->
+      val buf = ByteArray(65536)
+      while (true) {
+        val n = input.read(buf)
+        if (n <= 0) break
+        md.update(buf, 0, n)
+      }
+    }
+    val actualHash = md.digest().joinToString("") { "%02x".format(it) }
+    if (actualHash != expectedHash) {
+      throw GradleException(
+        "aegon: Hexagon DSP SHA-256 mismatch for ${dspFile.absolutePath}: " +
+          "expected $expectedHash from ${shaFile.name}, got $actualHash.",
+      )
+    }
+    val stamp = stampFile.get().asFile
+    stamp.parentFile?.mkdirs()
+    stamp.writeText("$actualHash\n", Charsets.UTF_8)
+  }
 }
 
 val sdkVersion: String =
@@ -25,13 +130,16 @@ android {
     consumerProguardFiles("consumer-rules.pro")
 
     ndk {
-      abiFilters += "arm64-v8a"
+      abiFilters += listOf("arm64-v8a", "x86_64")
     }
 
     externalNativeBuild {
       cmake {
         cppFlags += listOf("-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror")
-        arguments += "-DANDROID_STL=c++_static"
+        arguments += listOf(
+          "-DANDROID_STL=c++_static",
+          "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+        )
       }
     }
   }
@@ -68,6 +176,46 @@ android {
   publishing {
     singleVariant("release") {
       withSourcesJar()
+    }
+  }
+}
+
+val repoRootDir = rootProject.projectDir.parentFile.parentFile
+
+androidComponents {
+  onVariants(selector().all()) { variant ->
+    val suffix = variant.name.replaceFirstChar { it.uppercase(Locale.ROOT) }
+
+    val attrTask = tasks.register<StageAegonAttributionTask>("stageAegonAttribution$suffix") {
+      licenseFile.set(File(repoRootDir, "LICENSE"))
+      val notice = File(repoRootDir, "NOTICE")
+      if (notice.isFile) {
+        noticeFile.set(notice)
+      }
+    }
+    variant.sources.resources?.addGeneratedSourceDirectory(
+      attrTask,
+      StageAegonAttributionTask::outputDir,
+    )
+    tasks.matching { it.name == "source${suffix}Jar" }.configureEach {
+      if (this is AbstractCopyTask) {
+        from(attrTask.flatMap { it.outputDir })
+      }
+    }
+
+    val dspFile = file("src/main/assets/dsp/libaegon_dsp_skel.so")
+    val shaFile = file("src/main/assets/dsp/libaegon_dsp_skel.so.sha256")
+    val verifyDspTask = tasks.register<VerifyDspAssetTask>("verifyDspAsset$suffix") {
+      dspFilePath.set(dspFile.absolutePath)
+      sha256FilePath.set(shaFile.absolutePath)
+      sourceFiles.from(listOf(dspFile, shaFile).filter { it.isFile })
+      stampFile.set(layout.buildDirectory.file("intermediates/aegon-dsp-verify/${variant.name}.sha256"))
+      outputs.upToDateWhen { dspFile.isFile && shaFile.isFile }
+    }
+    tasks.matching {
+      it.name == "merge${suffix}Assets" || it.name == "package${suffix}Assets"
+    }.configureEach {
+      dependsOn(verifyDspTask)
     }
   }
 }

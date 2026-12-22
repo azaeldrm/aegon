@@ -15,15 +15,16 @@ usage() {
   cat <<EOF
 Usage: $(basename "$0") [options]
 
-Builds the Aegon Android SDK library (.aar) and local Maven repository zip,
-then verifies the resulting AAR with scripts/verify-aar.sh.
+Builds the Aegon Android SDK library (.aar) and local Maven repository zip
+for arm64-v8a and x86_64, then verifies the resulting AAR with scripts/verify-aar.sh.
 
 Options:
   --version <V>        SDK/Maven version (default: VERSION_NAME in android/aegon-sdk/gradle.properties)
-  --dist-dir <D>       Native build output directory (default: /tmp/aegon-android-dist)
+  --dist-dir <D>       Native build output directory with lib/, dsp/, include/ layout
+                       (default: /tmp/aegon-android-dist)
   --target-dir <T>     Cargo target directory (default: \$CARGO_TARGET_DIR or /tmp/aegon-target-aar)
   --out <O>            Output directory for .aar and -maven.zip (default: <dist-dir>/aar)
-  --skip-native        Reuse existing libaegon.so, libaegon_dsp_skel.so, aegon.h in --dist-dir
+  --skip-native        Reuse existing lib/, dsp/, include/ artifacts in --dist-dir
   -h, --help           Show this help message
 EOF
 }
@@ -83,45 +84,72 @@ if [[ "${SKIP_NATIVE}" -eq 0 ]]; then
   CARGO_TARGET_DIR="${TARGET_DIR}" nice -n 19 "${ROOT_DIR}/scripts/build-android.sh" "${DIST_DIR}"
 fi
 
-for required in libaegon.so libaegon_dsp_skel.so; do
-  if [[ ! -f "${DIST_DIR}/${required}" ]]; then
-    echo "ERROR: Missing ${DIST_DIR}/${required}. Run without --skip-native or pass --dist-dir." >&2
-    exit 1
+REQUIRED_FILES=(
+  "lib/arm64-v8a/libaegon.so"
+  "lib/x86_64/libaegon.so"
+  "dsp/libaegon_dsp_skel.so"
+  "dsp/libaegon_dsp_skel.so.sha256"
+  "include/aegon.h"
+)
+
+missing=0
+for rel in "${REQUIRED_FILES[@]}"; do
+  if [[ ! -f "${DIST_DIR}/${rel}" ]]; then
+    echo "ERROR: Missing required input ${DIST_DIR}/${rel}. Run without --skip-native or pass a complete --dist-dir." >&2
+    missing=1
   fi
 done
-
-HEADER_SRC="${DIST_DIR}/aegon.h"
-if [[ ! -f "${HEADER_SRC}" ]]; then
-  HEADER_SRC="${ROOT_DIR}/include/aegon.h"
-fi
-if [[ ! -f "${HEADER_SRC}" ]]; then
-  echo "ERROR: Missing aegon.h in ${DIST_DIR} and ${ROOT_DIR}/include" >&2
+if [[ "${missing}" -ne 0 ]]; then
   exit 1
 fi
 
-JNILIBS_DIR="${MODULE_DIR}/src/main/jniLibs/arm64-v8a"
+DSP_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so"
+DSP_SHA_SRC="${DIST_DIR}/dsp/libaegon_dsp_skel.so.sha256"
+EXPECTED_DSP_SHA="$(awk 'NR==1 { print tolower($1) }' "${DSP_SHA_SRC}")"
+if [[ ! "${EXPECTED_DSP_SHA}" =~ ^[0-9a-f]{64}$ ]]; then
+  echo "ERROR: Malformed SHA-256 sidecar in ${DSP_SHA_SRC}: $(cat "${DSP_SHA_SRC}")" >&2
+  exit 1
+fi
+ACTUAL_DSP_SHA="$(sha256sum "${DSP_SRC}" | awk '{ print tolower($1) }')"
+if [[ "${ACTUAL_DSP_SHA}" != "${EXPECTED_DSP_SHA}" ]]; then
+  echo "ERROR: DSP skeleton SHA-256 mismatch for ${DSP_SRC}: expected ${EXPECTED_DSP_SHA} from ${DSP_SHA_SRC}, got ${ACTUAL_DSP_SHA}" >&2
+  exit 1
+fi
+
+JNILIBS_ROOT="${MODULE_DIR}/src/main/jniLibs"
 ASSETS_DSP_DIR="${MODULE_DIR}/src/main/assets/dsp"
-PREBUILT_INC_DIR="${MODULE_DIR}/src/main/cpp/prebuilt/include"
+PREBUILT_ROOT="${MODULE_DIR}/src/main/cpp/prebuilt"
+PREBUILT_INC_DIR="${PREBUILT_ROOT}/include"
 
-mkdir -p "${JNILIBS_DIR}" "${ASSETS_DSP_DIR}" "${PREBUILT_INC_DIR}"
-cp -f "${DIST_DIR}/libaegon.so" "${JNILIBS_DIR}/libaegon.so"
-cp -f "${DIST_DIR}/libaegon_dsp_skel.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
-cp -f "${HEADER_SRC}" "${PREBUILT_INC_DIR}/aegon.h"
+# Clear stale synced files first so removed ABIs or old headers never leak into the AAR.
+rm -rf "${JNILIBS_ROOT}" "${ASSETS_DSP_DIR}" "${PREBUILT_ROOT}"
 
-# Guardrail: Hexagon ELF32 skeleton must NEVER exist inside jniLibs/.
-rm -f "${JNILIBS_DIR}/libaegon_dsp_skel.so"
+mkdir -p \
+  "${JNILIBS_ROOT}/arm64-v8a" \
+  "${JNILIBS_ROOT}/x86_64" \
+  "${ASSETS_DSP_DIR}" \
+  "${PREBUILT_INC_DIR}"
+
+cp -f "${DIST_DIR}/lib/arm64-v8a/libaegon.so" "${JNILIBS_ROOT}/arm64-v8a/libaegon.so"
+cp -f "${DIST_DIR}/lib/x86_64/libaegon.so" "${JNILIBS_ROOT}/x86_64/libaegon.so"
+cp -f "${DSP_SRC}" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so"
+cp -f "${DSP_SHA_SRC}" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so.sha256"
+cp -f "${DIST_DIR}/include/aegon.h" "${PREBUILT_INC_DIR}/aegon.h"
 
 echo "=== Synced native inputs into android/aegon-sdk/aegon-android/ ==="
-ls -lh "${JNILIBS_DIR}/libaegon.so" "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so" "${PREBUILT_INC_DIR}/aegon.h"
+ls -lh \
+  "${JNILIBS_ROOT}/arm64-v8a/libaegon.so" \
+  "${JNILIBS_ROOT}/x86_64/libaegon.so" \
+  "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so" \
+  "${ASSETS_DSP_DIR}/libaegon_dsp_skel.so.sha256" \
+  "${PREBUILT_INC_DIR}/aegon.h"
 
-stop_gradle() {
-  echo "=== Stopping Gradle daemons ==="
-  (cd "${SDK_DIR}" && ./gradlew --stop) >/dev/null 2>&1 || true
-}
-trap stop_gradle EXIT
-
-if [[ -z "${ANDROID_HOME:-}" ]] && [[ -z "${ANDROID_SDK_ROOT:-}" ]] && [[ -d "${HOME}/Android/Sdk" ]]; then
-  export ANDROID_HOME="${HOME}/Android/Sdk"
+if [[ -z "${ANDROID_HOME:-}" ]]; then
+  if [[ -n "${ANDROID_SDK_ROOT:-}" ]]; then
+    export ANDROID_HOME="${ANDROID_SDK_ROOT}"
+  elif [[ -d "${HOME}/Android/Sdk" ]]; then
+    export ANDROID_HOME="${HOME}/Android/Sdk"
+  fi
 fi
 
 echo "=== Building release AAR & local Maven repo (version=${VERSION}) ==="
