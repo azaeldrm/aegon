@@ -8,7 +8,7 @@ use std::sync::Arc;
 use aegon::{
     AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonStatus, HybridBackendSession,
     StagedHybridConfig, StagedHybridFactory, StagedHybridModel, StagedHybridSession,
-    aegon_engine_create, aegon_engine_destroy, aegon_last_error, aegon_model_free,
+    aegon_engine_create, aegon_engine_destroy, aegon_engine_set_moe_top_k, aegon_last_error, aegon_model_free,
     aegon_model_load, aegon_session_create, aegon_session_destroy, aegon_trim_memory,
     session_staged_hybrid_stats,
 };
@@ -316,6 +316,33 @@ fn try_abi_load(path: &PathBuf, backend: AegonBackend) -> (AegonStatus, *mut aeg
         String::new()
     };
     (st, model, engine, err)
+}
+
+/// The model is made with 2 experts per token: 1 loads, 3 is refused, 0 is the default.
+#[test]
+fn engine_moe_top_k_applies_to_the_next_model_load() {
+    let tmp = build_tiny_gqa_dense_moe_file("top_k");
+    let (st, model, engine, err) = try_abi_load(&tmp.0, AegonBackend::Cpu);
+    assert_eq!(st, AegonStatus::Ok, "{err}");
+    unsafe { aegon_model_free(model) };
+    let path = CString::new(tmp.0.to_str().unwrap()).unwrap();
+    for (top_k, want) in [(1, AegonStatus::Ok), (3, AegonStatus::ErrInvalidArg), (0, AegonStatus::Ok)] {
+        let mut model = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(aegon_engine_set_moe_top_k(engine, top_k), AegonStatus::Ok);
+            assert_eq!(aegon_model_load(engine, path.as_ptr(), &mut model), want, "top_k={top_k}");
+        }
+        if want == AegonStatus::Ok {
+            unsafe { aegon_model_free(model) };
+        } else {
+            assert!(model.is_null());
+            assert!(last_err_str().contains("1..=2"), "{}", last_err_str());
+        }
+    }
+    unsafe {
+        aegon_engine_destroy(engine);
+        assert_eq!(aegon_engine_set_moe_top_k(std::ptr::null_mut(), 1), AegonStatus::ErrInvalidArg);
+    }
 }
 
 #[test]

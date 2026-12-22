@@ -1906,7 +1906,7 @@ pub fn planned_qwen35_hexagon_budget_report(
     weights: &WeightSource,
     max_ctx: usize,
 ) -> Result<Qwen35HexagonBudgetReport, String> {
-    let cfg = weights.load_qwen35_config()?;
+    let cfg = weights.load_qwen35_runtime_config()?;
     validate_qwen35_hexagon_config(&cfg)?;
     validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
     let lm_head_name = if cfg.tie_word_embeddings {
@@ -2137,7 +2137,7 @@ pub fn planned_qwen35_hexagon_budget_report(
 impl Qwen35HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
         let mem_avail_at_load = aegon_core::mem_guard::read_mem_available_bytes();
-        let cfg = weights.load_qwen35_config()?;
+        let cfg = weights.load_qwen35_runtime_config()?;
         validate_qwen35_hexagon_config(&cfg)?;
         let planned = planned_qwen35_hexagon_bytes(&weights, max_ctx)?;
         aegon_core::mem_guard::check_pinned_memory(planned, Some("try --backend cpu"))?;

@@ -187,6 +187,17 @@ aegon_status_t aegon_pack_file_with_vision(const char *input_gguf_path, const ch
 
 uint64_t aegon_trim_memory(int32_t level);
 
+/* --- Mixture-of-experts speed setting --- */
+
+/* Experts to run per token in models loaded after this call. Fewer experts mean less reading and
+ * computing per token, at some cost in quality.
+ *   0 = default: read-only env AEGON_MOE_TOP_K, else the model's own default (12 for
+ *       MiniCPM5-15B-A2.5B, which was trained with 16).
+ * A value above the trained count makes aegon_model_load() return AEGON_ERR_INVALID_ARG.
+ * Applies to MiniCPM5-15B and other Qwen3.5-family MoE models. Qwen4 and dense models ignore it.
+ * Models that are already loaded keep their setting. */
+aegon_status_t aegon_engine_set_moe_top_k(aegon_engine_t *engine, uint32_t top_k);
+
 #ifdef __cplusplus
 }
 #endif

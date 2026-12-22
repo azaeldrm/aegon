@@ -378,7 +378,7 @@ pub fn plan_qwen35_vulkan_budget(
     weights: &WeightSource,
     max_ctx: usize,
 ) -> Result<Qwen35VkMoeBudgetPlan, String> {
-    let cfg = weights.load_qwen35_config()?;
+    let cfg = weights.load_qwen35_runtime_config()?;
     if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
         return Err("invalid full_attention_interval=0".into());
     }
@@ -624,7 +624,7 @@ impl Qwen35VulkanModel {
     }
 
     pub fn load(weights: WeightSource, max_ctx: usize) -> Result<Self, String> {
-        let cfg = weights.load_qwen35_config()?;
+        let cfg = weights.load_qwen35_runtime_config()?;
         if cfg.full_attention_interval == 0 && cfg.conv_mix.is_none() {
             return Err("invalid full_attention_interval=0".into());
         }

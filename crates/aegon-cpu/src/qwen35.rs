@@ -367,7 +367,7 @@ pub struct Qwen35CpuModel {
 
 impl Qwen35CpuModel {
     pub fn load(weights: WeightSource) -> Result<Self, String> {
-        let cfg = weights.load_qwen35_config()?;
+        let cfg = weights.load_qwen35_runtime_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let final_norm = weights.read_f32_vec("output_norm.weight")?;
         let lm_head_name = if cfg.tie_word_embeddings {

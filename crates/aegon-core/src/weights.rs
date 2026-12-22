@@ -313,6 +313,14 @@ impl WeightSource {
         }
     }
 
+    /// The config an engine should run: [`Self::load_qwen35_config`] with the experts-per-token
+    /// setting applied (see [`crate::config::with_moe_top_k`]). Packing needs the stored config.
+    pub fn load_qwen35_runtime_config(&self) -> Result<Qwen35Config, String> {
+        let mut cfg = self.load_qwen35_config()?;
+        cfg.apply_runtime_moe_top_k(!matches!(self, Self::HfSafetensors(_)))?;
+        Ok(cfg)
+    }
+
     pub fn load_qwen35_config(&self) -> Result<Qwen35Config, String> {
         match self {
             Self::Gguf(g) => qwen35_config_from_gguf(g),

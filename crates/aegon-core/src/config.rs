@@ -546,6 +546,49 @@ pub struct MoeFfnConfig {
     pub norm_eps: f32,
 }
 
+/// Experts per token MiniCPM5-15B-A2.5B runs with by default. The model was trained with 16;
+/// 12 reads and computes less per token at a small quality cost (`BENCHMARKS.md` section S).
+pub const MINICPM5_15B_DEFAULT_TOP_K: usize = 12;
+
+thread_local! {
+    static MOE_TOP_K: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with an explicit experts-per-token setting for every model loaded on this thread
+/// inside it. `None` keeps the read-only env `AEGON_MOE_TOP_K`, else the model's default.
+pub fn with_moe_top_k<R>(top_k: Option<usize>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MOE_TOP_K.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(MOE_TOP_K.with(|c| c.replace(top_k)));
+    f()
+}
+
+/// Experts per token to run: explicit setting, then env, then `default`. A request must be in
+/// `1..=native`: scores beyond the trained count were never used by the model.
+fn resolve_moe_top_k(
+    explicit: Option<usize>,
+    env: Option<&str>,
+    default: usize,
+    native: usize,
+) -> Result<usize, String> {
+    let (source, k) = match (explicit, env.map(str::trim).filter(|s| !s.is_empty())) {
+        (Some(k), _) => ("moe top_k", k),
+        (None, Some(raw)) => (
+            "AEGON_MOE_TOP_K",
+            raw.parse().map_err(|_| format!("AEGON_MOE_TOP_K='{raw}' is not a number"))?,
+        ),
+        (None, None) => return Ok(default),
+    };
+    if k == 0 || k > native {
+        return Err(format!("{source}={k} is outside 1..={native} for this model"));
+    }
+    Ok(k)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenseLayerKind {
     DeltaNet,
@@ -625,6 +668,27 @@ pub struct Qwen35Config {
 }
 
 impl Qwen35Config {
+    /// Default experts per token of a packed model: the trained count, except for MiniCPM5-15B.
+    fn default_moe_top_k(&self, moe: &MoeFfnConfig) -> usize {
+        let minicpm5_15b = self.num_hidden_layers == 28
+            && self.hidden_size == 2048
+            && moe.num_experts == 160
+            && moe.top_k == 16;
+        if minicpm5_15b { MINICPM5_15B_DEFAULT_TOP_K } else { moe.top_k }
+    }
+
+    /// Replaces the trained `moe.top_k` with the one to run. The chosen experts' weights are
+    /// normalized over the smaller set by every backend, so nothing else changes.
+    /// `packed` is false for original weights, which keep the trained count unless told otherwise.
+    pub(crate) fn apply_runtime_moe_top_k(&mut self, packed: bool) -> Result<(), String> {
+        let Some(moe) = &self.moe else { return Ok(()) };
+        let default = if packed { self.default_moe_top_k(moe) } else { moe.top_k };
+        let env = std::env::var("AEGON_MOE_TOP_K").ok();
+        let k = resolve_moe_top_k(MOE_TOP_K.with(|c| c.get()), env.as_deref(), default, moe.top_k)?;
+        self.moe.as_mut().unwrap().top_k = k;
+        Ok(())
+    }
+
     #[inline]
     pub fn is_moe_layer(&self, layer: usize) -> bool {
         self.moe.as_ref().is_some_and(|m| layer >= m.first_moe_layer)
@@ -1387,6 +1451,26 @@ impl MtpMetadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moe_top_k_setting_order_and_limits() {
+        let r = resolve_moe_top_k;
+        assert_eq!(r(None, None, 12, 16), Ok(12));
+        assert_eq!(r(None, Some(" "), 12, 16), Ok(12));
+        assert_eq!(r(None, Some("10"), 12, 16), Ok(10));
+        assert_eq!(r(Some(16), Some("10"), 12, 16), Ok(16));
+        for bad in ["0", "17", "x", "-1"] {
+            assert!(r(None, Some(bad), 12, 16).unwrap_err().contains("AEGON_MOE_TOP_K"), "{bad}");
+        }
+        assert!(r(Some(17), None, 12, 16).is_err());
+
+        let inner = with_moe_top_k(Some(10), || {
+            with_moe_top_k(None, || MOE_TOP_K.with(|c| c.get()));
+            MOE_TOP_K.with(|c| c.get())
+        });
+        assert_eq!(inner, Some(10));
+        assert_eq!(MOE_TOP_K.with(|c| c.get()), None);
+    }
 
     #[test]
     fn qwen35_mrope_sections_json_roundtrip_and_legacy_default() {

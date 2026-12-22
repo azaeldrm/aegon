@@ -22,9 +22,10 @@ use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config};
+use aegon_core::config::{Gemma4Config, ModelArch, Qwen35Config, with_moe_top_k};
 use aegon_core::dspark::{AuxHiddenDeviceView, AuxHiddenDtype, AuxHiddenSink, DSparkConfig};
 use aegon_core::mem_guard::{HybridMode, choose_hybrid_mode_live};
 use aegon_core::mtp::{
@@ -301,6 +302,8 @@ pub struct AegonEngine {
     vk_cache_path: Option<PathBuf>,
     max_context_len: usize,
     speculative_enabled: bool,
+    /// Experts per token for models loaded next; 0 = env, else the model's default.
+    moe_top_k: AtomicU32,
 }
 
 impl HybridBackendSession for Gemma4VulkanSession {
@@ -1752,6 +1755,7 @@ pub unsafe extern "C" fn aegon_engine_create(
             vk_cache_path: resolve_engine_vk_cache_path(vk_cache_opt),
             max_context_len: resolve_engine_max_ctx(max_ctx_opt),
             speculative_enabled: resolve_engine_speculative(spec_mode),
+            moe_top_k: AtomicU32::new(0),
         });
         unsafe { *out_engine = Box::into_raw(eng) };
         AegonStatus::Ok
@@ -1768,13 +1772,28 @@ pub unsafe extern "C" fn aegon_engine_destroy(engine: *mut AegonEngine) {
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn aegon_engine_set_moe_top_k(engine: *mut AegonEngine, top_k: u32) -> AegonStatus {
+    ffi_status_guard("aegon_engine_set_moe_top_k", AegonStatus::ErrBackend, || {
+        if engine.is_null() {
+            set_last_error("null engine passed to aegon_engine_set_moe_top_k");
+            return AegonStatus::ErrInvalidArg;
+        }
+        unsafe { &*engine }.moe_top_k.store(top_k, Ordering::Relaxed);
+        AegonStatus::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn aegon_model_load(
     engine: *mut AegonEngine,
     aegon_path: *const c_char,
     out_model: *mut *mut AegonModel,
 ) -> AegonStatus {
     ffi_status_guard("aegon_model_load", AegonStatus::ErrBackend, || {
-        unsafe { aegon_model_load_inner(engine, aegon_path, out_model) }
+        let top_k = unsafe { engine.as_ref() }.map_or(0, |e| e.moe_top_k.load(Ordering::Relaxed));
+        with_moe_top_k((top_k > 0).then_some(top_k as usize), || unsafe {
+            aegon_model_load_inner(engine, aegon_path, out_model)
+        })
     })
 }
 
@@ -1805,6 +1824,16 @@ unsafe fn aegon_model_load_inner(
         }
     };
     let arch = weights.arch();
+    if matches!(arch, ModelArch::Qwen35 | ModelArch::GqaDense) {
+        let top_k = |c: Result<Qwen35Config, String>| c.map(|c| c.moe.map(|m| m.top_k));
+        match (top_k(weights.load_qwen35_runtime_config()), top_k(weights.load_qwen35_config())) {
+            (Ok(Some(run)), Ok(Some(trained))) if run != trained => {
+                eprintln!("[aegon] experts per token: {run} (model trained with {trained})");
+            }
+            (Err(e), Ok(_)) => { set_last_error(e); return AegonStatus::ErrInvalidArg; }
+            _ => {}
+        }
+    }
     const HEXAGON_MAX_CTX: usize = 2048;
     let vk_max_ctx = eng.max_context_len;
     let hex_max_ctx = vk_max_ctx.min(HEXAGON_MAX_CTX);
@@ -1894,7 +1923,7 @@ unsafe fn aegon_model_load_inner(
                 Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
             },
             AegonBackend::Hybrid => {
-                let cfg = match weights.load_qwen35_config() {
+                let cfg = match weights.load_qwen35_runtime_config() {
                     Ok(c) => c,
                     Err(e) => { set_last_error(e); return AegonStatus::ErrFormat; }
                 };

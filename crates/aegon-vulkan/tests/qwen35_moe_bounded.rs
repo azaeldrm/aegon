@@ -419,6 +419,17 @@ impl AuxHiddenSink for CollectingAuxSink {
 
 #[test]
 fn synthetic_gqa_dense_moe_q2g64_q3g32_all_paths_bit_identical_and_cpu_parity() {
+    check_q2g64_q3g32_all_paths(4);
+}
+
+/// Same model, half the experts per token it was made with. (With 3, the third and fourth expert
+/// nearly tie in one step, so CPU and GPU may pick different ones; a file made with 3 does the same.)
+#[test]
+fn synthetic_gqa_dense_moe_reduced_top_k_all_paths_bit_identical_and_cpu_parity() {
+    aegon_core::config::with_moe_top_k(Some(2), || check_q2g64_q3g32_all_paths(2));
+}
+
+fn check_q2g64_q3g32_all_paths(top_k: usize) {
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 16 experts per layer: mix Q2_G64 (10) + Q3_G32 (6), layer 1 had_log2=6, layer 2 had_log2=0.
     let mut dtypes = Vec::with_capacity(16);
@@ -441,6 +452,7 @@ fn synthetic_gqa_dense_moe_q2g64_q3g32_all_paths_bit_identical_and_cpu_parity() 
     // 1. Load CPU oracle.
     let cpu_model = Arc::new(Qwen35CpuModel::load(WeightSource::open(&tmp.0).unwrap()).unwrap());
     let mut cpu_sess = Qwen35CpuSession::new(Arc::clone(&cpu_model), 64, 4);
+    assert_eq!(cpu_model.cfg.moe.as_ref().unwrap().top_k, top_k);
 
     // 2. Load Vulkan Resident (no AEGON_MOE_CACHE_MB override -> fits in VRAM -> AegonResident).
     let res_model = {

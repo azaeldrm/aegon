@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 static NEXT_TMP_ID: AtomicU64 = AtomicU64::new(0);
 
-use aegon_core::config::{MoeFfnConfig, Qwen35Config};
+use aegon_core::config::{MoeFfnConfig, Qwen35Config, with_moe_top_k};
 use aegon_core::format::{
     AegonWriter, ArchId, DATA_ALIGN, DType, ExpertDType, TENSOR_FLAG_EXPERT_ALIGN_4K, align_up,
     encode_expert_map_entry,
@@ -1042,8 +1042,10 @@ fn verify_layout_against_cpu_oracle(layout: SynthLayout) {
 }
 
 fn verify_layout_with_trunk_had_against_cpu_oracle(layout: SynthLayout, trunk_had: u32) {
-    let (tmp_model, cfg) = build_synthetic_minicpm5_aegon_with_trunk_had(layout, trunk_had);
+    let (tmp_model, _) = build_synthetic_minicpm5_aegon_with_trunk_had(layout, trunk_had);
     let weights = WeightSource::open(&tmp_model.0).unwrap();
+    let cfg = weights.load_qwen35_runtime_config().unwrap();
+    let top_k = cfg.moe.as_ref().unwrap().top_k;
 
     // 1. Check budget report & two-pool detection
     {
@@ -1084,13 +1086,13 @@ fn verify_layout_with_trunk_had_against_cpu_oracle(layout: SynthLayout, trunk_ha
 
     // 3. Export fixture and run real DSP host emulator (decode, split StepLink, verify B=4 + rollback, prefill B=6 & B=20)
     let fix_path = TempFile(std::env::temp_dir().join(format!(
-        "aegon_minicpm5_fix_{}_had{}_{}.bin",
+        "aegon_minicpm5_fix_{}_had{}_k{top_k}_{}.bin",
         layout.tag(),
         trunk_had,
         std::process::id()
     )));
     let out_path = TempFile(std::env::temp_dir().join(format!(
-        "aegon_minicpm5_out_{}_had{}_{}.bin",
+        "aegon_minicpm5_out_{}_had{}_k{top_k}_{}.bin",
         layout.tag(),
         trunk_had,
         std::process::id()
@@ -1177,6 +1179,15 @@ fn minicpm5_aegon_mixed_q2g64_q3g32_dsp_matches_cpu_oracle_decode_prefill_verify
 #[test]
 fn minicpm5_aegon_mixed_rotated_trunk_had64_dsp_matches_cpu_oracle() {
     verify_layout_with_trunk_had_against_cpu_oracle(SynthLayout::MixedQ2G64Q3G32, 6);
+}
+
+#[test]
+fn minicpm5_aegon_mixed_fewer_experts_per_token_dsp_matches_cpu_oracle() {
+    for k in [12, 10] {
+        with_moe_top_k(Some(k), || {
+            verify_layout_with_trunk_had_against_cpu_oracle(SynthLayout::MixedQ2G64Q3G32, 6)
+        });
+    }
 }
 
 #[test]

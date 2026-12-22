@@ -41,6 +41,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use aegon_core::config::with_moe_top_k;
 use aegon_core::handoff::{HandoffState, KvStateHandoff};
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::weights::WeightSource;
@@ -362,14 +363,21 @@ pub struct Qwen35StagedFactory {
     weights: WeightSource,
     dsp_lib_dir: String,
     vk_cache_path: Option<PathBuf>,
+    moe_top_k: Option<usize>,
 }
 
 impl Qwen35StagedFactory {
-    pub fn new(weights: WeightSource, dsp_lib_dir: String, vk_cache_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        weights: WeightSource,
+        dsp_lib_dir: String,
+        vk_cache_path: Option<PathBuf>,
+        moe_top_k: Option<usize>,
+    ) -> Self {
         Self {
             weights,
             dsp_lib_dir,
             vk_cache_path,
+            moe_top_k,
         }
     }
 }
@@ -382,7 +390,7 @@ impl StagedHybridFactory for Qwen35StagedFactory {
 
     fn load_prefill_model(&self, max_ctx: usize) -> Result<Arc<Self::PrefillModel>, String> {
         with_vk_cache_path(self.vk_cache_path.as_deref(), || {
-            Qwen35VulkanModel::load(self.weights.clone(), max_ctx).map(Arc::new)
+            with_moe_top_k(self.moe_top_k, || Qwen35VulkanModel::load(self.weights.clone(), max_ctx)).map(Arc::new)
         })
     }
 
@@ -396,7 +404,9 @@ impl StagedHybridFactory for Qwen35StagedFactory {
     }
 
     fn load_decode_model(&self, max_ctx: usize) -> Result<Arc<Self::DecodeModel>, String> {
-        Qwen35HexagonModel::load(self.weights.clone(), &self.dsp_lib_dir, max_ctx).map(Arc::new)
+        with_moe_top_k(self.moe_top_k, || {
+            Qwen35HexagonModel::load(self.weights.clone(), &self.dsp_lib_dir, max_ctx).map(Arc::new)
+        })
     }
 
     fn create_decode_session(
@@ -431,10 +441,12 @@ impl Qwen35StagedHybridModel {
         max_ctx: usize,
         vk_cache_path: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let cfg = weights.load_qwen35_config()?;
+        let cfg = weights.load_qwen35_runtime_config()?;
         let tokenizer = weights.load_tokenizer()?;
         let eos_token_ids = cfg.eos_token_ids;
-        let factory = Qwen35StagedFactory::new(weights, dsp_lib_dir, vk_cache_path);
+        // Both models load later, so keep the count this load was asked for.
+        let moe_top_k = cfg.moe.as_ref().map(|m| m.top_k);
+        let factory = Qwen35StagedFactory::new(weights, dsp_lib_dir, vk_cache_path, moe_top_k);
         Ok(Self::new(factory, tokenizer, eos_token_ids, max_ctx))
     }
 }
