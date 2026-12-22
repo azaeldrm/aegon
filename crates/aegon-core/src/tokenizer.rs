@@ -14,6 +14,8 @@ const REGEX_CL100K_QWEN: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const REGEX_CL100K_BASE: &str =
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const REGEX_QWEN35_4: &str =
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
 /// Pre-tokenizer variant encoded in bits `[4:2]` of the trailing `AEGTOK1` flags byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +292,19 @@ fn detect_hf_pre_tokenizer(root: &JsonValue) -> Result<PreTokenizer, String> {
             if items.len() == 2 {
                 let r0 = extract_isolated_split_regex(&items[0])?;
                 check_byte_level_node(&items[1], false)?;
+                if r0 == REGEX_QWEN35_4 {
+                    let norm_ok = match root.get("normalizer") {
+                        None | Some(JsonValue::Null) => true,
+                        Some(n) => n.get("type").and_then(JsonValue::as_str) == Some("NFC"),
+                    };
+                    if !norm_ok {
+                        return Err(
+                            "unsupported normalizer with Qwen3.5/Qwen4 ByteLevel pre_tokenizer (expected null or NFC)"
+                                .into(),
+                        );
+                    }
+                    return Ok(PreTokenizer::LegacyQwenGpt2);
+                }
                 if r0 == REGEX_CL100K_QWEN || r0 == REGEX_CL100K_BASE {
                     if !matches!(root.get("normalizer"), None | Some(JsonValue::Null)) {
                         return Err(
@@ -823,6 +838,203 @@ impl AegonTokenizer {
             out.push(flags);
         }
         Ok(out)
+    }
+
+    /// Load a Qwen3.5 / Qwen4 HuggingFace tokenizer directory (`tokenizer.json` or
+    /// `tokenizer-compat/tokenizer.json`, plus optional `tokenizer_config.json`) into an
+    /// `AegonTokenizer` matching the GGUF `AEGTOK1` layout byte-for-byte.
+    pub fn from_hf_qwen_dir(
+        model_dir: &std::path::Path,
+        pad_vocab_size: usize,
+    ) -> Result<Self, String> {
+        let tok_json_path = if model_dir.join("tokenizer.json").exists() {
+            model_dir.join("tokenizer.json")
+        } else if model_dir.join("tokenizer-compat").join("tokenizer.json").exists() {
+            model_dir.join("tokenizer-compat").join("tokenizer.json")
+        } else {
+            return Err(format!(
+                "missing tokenizer.json (and tokenizer-compat/tokenizer.json) in {}",
+                model_dir.display()
+            ));
+        };
+        let json_bytes = std::fs::read(&tok_json_path)
+            .map_err(|e| format!("read {}: {e}", tok_json_path.display()))?;
+        let root = parse_json(&json_bytes)?;
+        let pre_tokenizer = detect_hf_pre_tokenizer(&root)?;
+        let is_gpt2_byte_bpe = pre_tokenizer != PreTokenizer::SentencePiece;
+
+        let tok_cfg_path = if model_dir.join("tokenizer_config.json").exists() {
+            Some(model_dir.join("tokenizer_config.json"))
+        } else if model_dir
+            .join("tokenizer-compat")
+            .join("tokenizer_config.json")
+            .exists()
+        {
+            Some(model_dir.join("tokenizer-compat").join("tokenizer_config.json"))
+        } else {
+            None
+        };
+        let tok_cfg: Option<JsonValue> = match tok_cfg_path {
+            Some(p) => {
+                let bytes =
+                    std::fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+                Some(parse_json(&bytes)?)
+            }
+            None => None,
+        };
+
+        let model = root.get("model").ok_or("missing model in tokenizer.json")?;
+        let vocab_obj = model
+            .get("vocab")
+            .and_then(JsonValue::as_obj)
+            .ok_or("missing model.vocab")?;
+
+        // Collect added/special tokens from tokenizer.json, then merge any additional entries from
+        // tokenizer_config.json's `added_tokens_decoder` (e.g. Qwen3.5 audio/TTS control tokens
+        // present in tokenizer_config.json and GGUF).
+        let mut added_by_id: HashMap<u32, String> = HashMap::new();
+        if let Some(arr) = root.get("added_tokens").and_then(JsonValue::as_arr) {
+            for item in arr {
+                if let (Some(content), Some(id)) = (
+                    item.get("content").and_then(JsonValue::as_str),
+                    item.get("id").and_then(JsonValue::as_u64),
+                ) {
+                    if !content.is_empty() {
+                        added_by_id.insert(id as u32, content.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(dec) = tok_cfg
+            .as_ref()
+            .and_then(|c| c.get("added_tokens_decoder"))
+            .and_then(JsonValue::as_obj)
+        {
+            for (id_str, item) in dec {
+                if let (Ok(id), Some(content)) = (
+                    id_str.parse::<u32>(),
+                    item.get("content").and_then(JsonValue::as_str),
+                ) {
+                    if !content.is_empty() {
+                        added_by_id.entry(id).or_insert_with(|| content.to_string());
+                    }
+                }
+            }
+        }
+
+        let mut special_tokens: Vec<(String, u32)> =
+            added_by_id.iter().map(|(&id, s)| (s.clone(), id)).collect();
+        // Longest-first, breaking ties by ascending ID (matches GgufFile::build_tokenizer stable sort).
+        special_tokens.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.1.cmp(&b.1)));
+
+        let mut max_id = vocab_obj.len();
+        for id_val in vocab_obj.values() {
+            let id = id_val.as_usize().ok_or("bad vocab id")?;
+            if id + 1 > max_id {
+                max_id = id + 1;
+            }
+        }
+        for &id in added_by_id.keys() {
+            if (id as usize) + 1 > max_id {
+                max_id = (id as usize) + 1;
+            }
+        }
+        let vocab_size = max_id.max(pad_vocab_size);
+        let mut vocab = vec![String::new(); vocab_size];
+        let mut token_to_id: HashMap<String, u32> = HashMap::with_capacity(vocab_size);
+        for (tok, id_val) in vocab_obj {
+            let id = id_val.as_usize().ok_or("bad vocab id")?;
+            if id < vocab_size {
+                vocab[id] = tok.clone();
+            }
+        }
+        for (&id, content) in &added_by_id {
+            let idu = id as usize;
+            if idu < vocab_size && vocab[idu].is_empty() {
+                vocab[idu] = content.clone();
+            }
+        }
+        for (id, slot) in vocab.iter_mut().enumerate() {
+            if slot.is_empty() && id >= max_id {
+                *slot = format!("[PAD{id}]");
+            }
+            token_to_id.insert(slot.clone(), id as u32);
+        }
+
+        let mut byte_tokens = [0u32; 256];
+        if !is_gpt2_byte_bpe {
+            for b in 0..256usize {
+                let name = format!("<0x{b:02X}>");
+                if let Some(&id) = token_to_id.get(&name) {
+                    byte_tokens[b] = id;
+                }
+            }
+        }
+
+        let merges_arr = model
+            .get("merges")
+            .and_then(JsonValue::as_arr)
+            .ok_or("missing model.merges")?;
+        let mut merges: HashMap<(u32, u32), (u32, u32)> = HashMap::with_capacity(merges_arr.len());
+        let mut concat_buf = String::new();
+        for (rank, m) in merges_arr.iter().enumerate() {
+            let (a, b) = if let Some(pair) = m.as_arr() {
+                if pair.len() != 2 {
+                    continue;
+                }
+                match (pair[0].as_str(), pair[1].as_str()) {
+                    (Some(x), Some(y)) => (x, y),
+                    _ => continue,
+                }
+            } else if let Some(s) = m.as_str() {
+                match s.split_once(' ') {
+                    Some((x, y)) => (x, y),
+                    None => continue,
+                }
+            } else {
+                continue;
+            };
+            if let (Some(&la), Some(&rb)) = (token_to_id.get(a), token_to_id.get(b)) {
+                concat_buf.clear();
+                concat_buf.push_str(a);
+                concat_buf.push_str(b);
+                if let Some(&mid) = token_to_id.get(&concat_buf) {
+                    merges.entry((la, rb)).or_insert((rank as u32, mid));
+                }
+            }
+        }
+
+        let cfg_tok_str = |key: &str| -> Option<&str> {
+            let v = tok_cfg.as_ref()?.get(key)?;
+            v.as_str()
+                .or_else(|| v.get("content").and_then(JsonValue::as_str))
+        };
+        let bos_id = cfg_tok_str("bos_token")
+            .and_then(|s| token_to_id.get(s).copied())
+            .unwrap_or(2);
+        let eos_id = cfg_tok_str("eos_token")
+            .and_then(|s| token_to_id.get(s).copied())
+            .or_else(|| token_to_id.get("<|im_end|>").copied())
+            .or_else(|| token_to_id.get("<|endoftext|>").copied())
+            .unwrap_or(1);
+        let add_bos_default = tok_cfg
+            .as_ref()
+            .and_then(|c| c.get("add_bos_token"))
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(!is_gpt2_byte_bpe);
+
+        Ok(Self {
+            vocab,
+            token_to_id,
+            merges,
+            special_tokens,
+            byte_tokens,
+            bos_id,
+            eos_id,
+            is_gpt2_byte_bpe,
+            add_bos_default,
+            pre_tokenizer,
+        })
     }
 
     /// Serialize an already-loaded tokenizer (e.g. from GGUF) into compact `AEGTOK1` binary format.

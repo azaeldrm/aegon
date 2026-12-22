@@ -38,7 +38,9 @@ use crate::quant::{
 };
 use crate::tokenizer::AegonTokenizer;
 use crate::vision_model::{VisionArch, VisionConfig, VisionWeights};
-use crate::weights::{TensorView, WeightSource, aegon_expert_matrix_stride};
+use crate::weights::{
+    HfSafetensorsSource, HfSkippedSummary, TensorView, WeightSource, aegon_expert_matrix_stride,
+};
 
 /// Default Hadamard block size for `--profile q2_m` (B=64, `had_log2 = 6`).
 pub const DEFAULT_HADAMARD_BLOCK: usize = 64;
@@ -1826,8 +1828,65 @@ fn pack_q4_rowpacked_streaming(
 }
 
 // ---------------------------------------------------------------------------
-// GGUF helpers
+// WeightSource (GGUF + HF Safetensors) shared packing helpers
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum PackMatSrc<'a> {
+    Gguf {
+        ggml_type: crate::gguf::GgmlType,
+        bytes: &'a [u8],
+        row_in: usize,
+    },
+    HfVirtual {
+        w: &'a WeightSource,
+        name: &'a str,
+    },
+}
+
+impl<'a> PackMatSrc<'a> {
+    fn open(w: &'a WeightSource, name: &'a str) -> Result<(Self, usize, usize), PackError> {
+        match w.matrix(name) {
+            Ok(TensorView::Gguf {
+                ggml_type,
+                bytes,
+                rows,
+                cols,
+            }) => {
+                let row_in = ggml_type.row_bytes(cols).map_err(PackError::Format)?;
+                Ok((
+                    Self::Gguf {
+                        ggml_type,
+                        bytes,
+                        row_in,
+                    },
+                    rows,
+                    cols,
+                ))
+            }
+            Ok(_) => Err(PackError::Format(format!(
+                "expected GGUF/HF matrix for {name}"
+            ))),
+            Err(_) if matches!(w, WeightSource::HfSafetensors(_)) => {
+                let (rows, cols) = w.matrix_shape(name).map_err(PackError::Format)?;
+                Ok((Self::HfVirtual { w, name }, rows, cols))
+            }
+            Err(e) => Err(PackError::Format(e)),
+        }
+    }
+
+    #[inline]
+    fn read_row(&self, r: usize, dst: &mut [f32]) -> Result<(), String> {
+        match *self {
+            Self::Gguf {
+                ggml_type,
+                bytes,
+                row_in,
+            } => dequantize_gguf_row(ggml_type, &bytes[r * row_in..(r + 1) * row_in], dst),
+            Self::HfVirtual { w, name } => w.read_matrix_row_f32(name, r, dst),
+        }
+    }
+}
 
 fn pack_gguf_f32(
     w: &WeightSource,
@@ -1836,6 +1895,7 @@ fn pack_gguf_f32(
     stats: &mut PackStats,
 ) -> Result<u64, PackError> {
     let vals = w.read_f32_vec(name).map_err(PackError::Format)?;
+    w.release_tensor_pages(name);
     let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     let len = bytes.len() as u64;
     stats.f32_tensors += 1;
@@ -1863,6 +1923,7 @@ fn pack_gguf_q4_soa(
         w.write_matrix_as_q4_soa(name, &mut out)
             .map_err(PackError::Format)?;
     }
+    w.release_tensor_pages(name);
     let len = out.len() as u64;
     stats.q4_soa_tensors += 1;
     stats.q4_soa_bytes += len;
@@ -1883,6 +1944,7 @@ fn pack_gguf_q3_soa(
     let mut out = vec![0u8; total];
     w.write_matrix_as_q3_soa(name, &mut out)
         .map_err(PackError::Format)?;
+    w.release_tensor_pages(name);
     let len = out.len() as u64;
     stats.q3_tensors += 1;
     stats.q3_bytes += len;
@@ -1919,14 +1981,7 @@ fn pack_gguf_matrix_general(
         }
     }
 
-    let view = w.matrix(name).map_err(PackError::Format)?;
-    let (ggml_type, raw_bytes) = match view {
-        TensorView::Gguf {
-            ggml_type, bytes, ..
-        } => (ggml_type, bytes),
-        _ => return Err(PackError::Format(format!("expected GGUF matrix for {name}"))),
-    };
-    let row_in = ggml_type.row_bytes(cols).map_err(PackError::Format)?;
+    let (src, _, _) = PackMatSrc::open(w, name)?;
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
@@ -1958,7 +2013,7 @@ fn pack_gguf_matrix_general(
                     let take = rows_per_thr.min(rows - r0);
                     let (qc, qn) = q_rem.split_at_mut(take * q_stride);
                     let (sc, sn) = s_rem.split_at_mut(take * s_stride);
-                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    let start_r = r0;
                     q_rem = qn;
                     s_rem = sn;
                     r0 += take;
@@ -1967,11 +2022,7 @@ fn pack_gguf_matrix_general(
                         let mut f32_row = vec![0.0f32; cols];
                         let mut sc_tmp = vec![0u16; n_groups];
                         for r in 0..take {
-                            if let Err(e) = dequantize_gguf_row(
-                                ggml_type,
-                                &in_chunk[r * row_in..(r + 1) * row_in],
-                                &mut f32_row,
-                            ) {
+                            if let Err(e) = src.read_row(start_r + r, &mut f32_row) {
                                 let mut guard = err_ref.lock().unwrap();
                                 if guard.is_none() {
                                     *guard = Some(e);
@@ -2024,7 +2075,7 @@ fn pack_gguf_matrix_general(
                     let take = rows_per_thr.min(rows - r0);
                     let (qc, qn) = q_rem.split_at_mut(take * q_stride);
                     let (sc, sn) = s_rem.split_at_mut(take * s_stride);
-                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    let start_r = r0;
                     q_rem = qn;
                     s_rem = sn;
                     r0 += take;
@@ -2033,11 +2084,7 @@ fn pack_gguf_matrix_general(
                         let mut f32_row = vec![0.0f32; cols];
                         let mut sc_tmp = vec![0u16; n_groups];
                         for r in 0..take {
-                            if let Err(e) = dequantize_gguf_row(
-                                ggml_type,
-                                &in_chunk[r * row_in..(r + 1) * row_in],
-                                &mut f32_row,
-                            ) {
+                            if let Err(e) = src.read_row(start_r + r, &mut f32_row) {
                                 let mut guard = err_ref.lock().unwrap();
                                 if guard.is_none() {
                                     *guard = Some(e);
@@ -2096,7 +2143,7 @@ fn pack_gguf_matrix_general(
                     let (lo2_c, lo2_n) = lo2_rem.split_at_mut(take * lo2_stride);
                     let (hi1_c, hi1_n) = hi1_rem.split_at_mut(take * hi1_stride);
                     let (sc_c, sc_n) = sc_rem.split_at_mut(take * sc_stride);
-                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    let start_r = r0;
                     lo2_rem = lo2_n;
                     hi1_rem = hi1_n;
                     sc_rem = sc_n;
@@ -2106,11 +2153,7 @@ fn pack_gguf_matrix_general(
                         let mut f32_row = vec![0.0f32; cols];
                         let mut sc_tmp = vec![0u16; n_groups];
                         for r in 0..take {
-                            if let Err(e) = dequantize_gguf_row(
-                                ggml_type,
-                                &in_chunk[r * row_in..(r + 1) * row_in],
-                                &mut f32_row,
-                            ) {
+                            if let Err(e) = src.read_row(start_r + r, &mut f32_row) {
                                 let mut guard = err_ref.lock().unwrap();
                                 if guard.is_none() {
                                     *guard = Some(e);
@@ -2164,7 +2207,7 @@ fn pack_gguf_matrix_general(
                     let take = rows_per_thr.min(rows - r0);
                     let (qc, qn) = q_rem.split_at_mut(take * q_stride);
                     let (sc, sn) = s_rem.split_at_mut(take * s_stride);
-                    let in_chunk = &raw_bytes[r0 * row_in..(r0 + take) * row_in];
+                    let start_r = r0;
                     q_rem = qn;
                     s_rem = sn;
                     r0 += take;
@@ -2173,11 +2216,7 @@ fn pack_gguf_matrix_general(
                         let mut f32_row = vec![0.0f32; cols];
                         let mut sc_tmp = vec![0u16; n_groups];
                         for r in 0..take {
-                            if let Err(e) = dequantize_gguf_row(
-                                ggml_type,
-                                &in_chunk[r * row_in..(r + 1) * row_in],
-                                &mut f32_row,
-                            ) {
+                            if let Err(e) = src.read_row(start_r + r, &mut f32_row) {
                                 let mut guard = err_ref.lock().unwrap();
                                 if guard.is_none() {
                                     *guard = Some(e);
@@ -2222,6 +2261,7 @@ fn pack_gguf_matrix_general(
         }
     };
 
+    w.release_tensor_pages(name);
     if had_log2 > 0 {
         stats.rotated_tensors += 1;
     }
@@ -2241,17 +2281,7 @@ fn pack_gguf_q4_rowpacked_streaming(
     stats: &mut PackStats,
     tracker: &mut ProgressTracker<'_>,
 ) -> Result<(), PackError> {
-    let view = w.matrix(name).map_err(PackError::Format)?;
-    let (ggml_type, raw_bytes, rows, cols) = match view {
-        TensorView::Gguf {
-            ggml_type,
-            bytes,
-            rows,
-            cols,
-        } => (ggml_type, bytes, rows, cols),
-        _ => return Err(PackError::Format(format!("expected GGUF matrix for {name}"))),
-    };
-    let row_in_bytes = ggml_type.row_bytes(cols).map_err(PackError::Format)?;
+    let (src, rows, cols) = PackMatSrc::open(w, name)?;
     let row_out_bytes = q4_row_stride_bytes(cols);
     let chunk_rows = (32 * 1024 * 1024 / row_out_bytes.max(1)).clamp(64, 131072);
     let alloc_rows = chunk_rows.min(rows.max(1));
@@ -2267,7 +2297,6 @@ fn pack_gguf_q4_rowpacked_streaming(
     while done < rows {
         let take = alloc_rows.min(rows - done);
         let out_slice = &mut out_buf[..take * row_out_bytes];
-        let in_slice = &raw_bytes[done * row_in_bytes..(done + take) * row_in_bytes];
         let per_thr = (take + n_threads - 1) / n_threads;
         let first_err: Mutex<Option<String>> = Mutex::new(None);
         std::thread::scope(|s| {
@@ -2276,18 +2305,14 @@ fn pack_gguf_q4_rowpacked_streaming(
             while r0 < take {
                 let cnt = per_thr.min(take - r0);
                 let (o_ch, o_next) = out_rem.split_at_mut(cnt * row_out_bytes);
-                let r_ch = &in_slice[r0 * row_in_bytes..(r0 + cnt) * row_in_bytes];
+                let start_r = done + r0;
                 out_rem = o_next;
                 r0 += cnt;
                 let err_ref = &first_err;
                 s.spawn(move || {
                     let mut f32_row = vec![0.0f32; cols];
                     for r in 0..cnt {
-                        if let Err(e) = dequantize_gguf_row(
-                            ggml_type,
-                            &r_ch[r * row_in_bytes..(r + 1) * row_in_bytes],
-                            &mut f32_row,
-                        ) {
+                        if let Err(e) = src.read_row(start_r + r, &mut f32_row) {
                             let mut guard = err_ref.lock().unwrap();
                             if guard.is_none() {
                                 *guard = Some(e);
@@ -2309,9 +2334,11 @@ fn pack_gguf_q4_rowpacked_streaming(
         writer
             .write_tensor_chunk(tidx, &out_buf[..chunk_out_bytes])
             .map_err(PackError::Io)?;
+        w.release_matrix_rows(name, done, done + take);
         done += take;
         tracker.advance(chunk_out_bytes as u64, format!("Packing {name}"))?;
     }
+    w.release_tensor_pages(name);
     stats.q4_row_tensors += 1;
     stats.q4_row_bytes += (rows as u64) * (row_out_bytes as u64);
     if verbose {
@@ -2392,11 +2419,213 @@ fn est_st_trunk(
 }
 
 // ---------------------------------------------------------------------------
-// GGUF packer
+// Shared WeightSource packer (GGUF + HF Qwen3.5 / Qwen4MoE safetensors)
 // ---------------------------------------------------------------------------
+
+/// Dry-run header and size plan produced by [`estimate_pack_plan`] without writing output tensors.
+#[derive(Debug, Clone)]
+pub struct PackPlanEstimate {
+    pub arch: ModelArch,
+    pub arch_id: ArchId,
+    pub config_bytes: Vec<u8>,
+    pub tokenizer_bytes: usize,
+    pub planned_tensor_count: usize,
+    pub estimated_payload_bytes: u64,
+    pub skipped: Option<HfSkippedSummary>,
+}
+
+/// Validate an input `.gguf` or HF Qwen3.5 / Qwen4MoE safetensors folder and run the exact
+/// header/size estimator without performing quantization or writing output files.
+pub fn estimate_pack_plan(input: &Path, opts: &PackOptions) -> Result<PackPlanEstimate, PackError> {
+    let meta = std::fs::metadata(input)
+        .map_err(|e| PackError::Io(format!("stat {}: {e}", input.display())))?;
+    let w = if meta.is_file() {
+        let ws = WeightSource::open(input).map_err(|e| {
+            if e.starts_with("open ") || e.starts_with("read header ") {
+                PackError::Io(e)
+            } else {
+                PackError::Format(e)
+            }
+        })?;
+        if !matches!(ws, WeightSource::Gguf(_)) {
+            return Err(PackError::Format(format!(
+                "input file is not a GGUF archive: {}",
+                input.display()
+            )));
+        }
+        ws
+    } else if meta.is_dir() {
+        WeightSource::open_hf_dir(input).map_err(|e| {
+            if e.starts_with("read ") || e.starts_with("open ") || e.starts_with("mmap failed:") {
+                PackError::Io(e)
+            } else {
+                PackError::Format(e)
+            }
+        })?
+    } else {
+        return Err(PackError::InvalidArg(format!(
+            "input path is neither a file nor a directory: {}",
+            input.display()
+        )));
+    };
+
+    let arch = w.arch();
+    let profile = opts.profile;
+    let tok_bin = w.load_tokenizer().map_err(PackError::Format)?.to_bytes();
+    let skipped = w.hf_source().map(|h| h.skipped_summary().clone());
+
+    match arch {
+        ModelArch::Qwen35 => {
+            let cfg = w.load_qwen35_config().map_err(PackError::Format)?;
+            let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
+            let mut tensor_count = 2usize; // token_embd + output_norm
+            if !cfg.tie_word_embeddings {
+                est_total += est_gguf_q4(&w, "output.weight");
+                tensor_count += 1;
+            }
+            for l in 0..cfg.num_hidden_layers {
+                let p = format!("blk.{l}");
+                tensor_count += 2; // attn_norm + post_attention_norm
+                if cfg.is_full_attention(l) {
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_q.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnQk);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_k.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnQk);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_v.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnVo);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_output.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::FullAttnVo);
+                    tensor_count += 6; // q, k, v, o, q_norm, k_norm
+                } else {
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_qkv.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.attn_gate.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
+                    est_total += est_gguf_trunk(&w, &format!("{p}.ssm_out.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::SlidingOrDeltaNet);
+                    tensor_count += 9; // qkv, gate, out, alpha, beta, conv1d, a, dt_bias, norm
+                }
+                est_total += est_gguf_trunk(&w, &format!("{p}.ffn_gate.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.ffn_up.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+                est_total += est_gguf_trunk(&w, &format!("{p}.ffn_down.weight"), profile, l, cfg.num_hidden_layers, TrunkKind::Mlp);
+                tensor_count += 3;
+            }
+            Ok(PackPlanEstimate {
+                arch,
+                arch_id: ArchId::QwenDense,
+                config_bytes: cfg.to_json_bytes(),
+                tokenizer_bytes: tok_bin.len(),
+                planned_tensor_count: tensor_count,
+                estimated_payload_bytes: est_total,
+                skipped,
+            })
+        }
+        ModelArch::Qwen4Moe => {
+            let cfg = w.load_qwen4_moe_config().map_err(PackError::Format)?;
+            let hs = cfg.hidden_size;
+            let moe_inter = cfg.moe_intermediate_size;
+            let use_moe_g64 = opts.moe_q2_g64 && (hs % 64 == 0) && (moe_inter % 64 == 0);
+            let exp_payload_bytes = if use_moe_g64 {
+                ExpertDType::Q2G64.record_bytes(hs, moe_inter)
+            } else {
+                ExpertDType::Q2G32.record_bytes(hs, moe_inter)
+            };
+            let exp_stride = if opts.align_experts_4k {
+                align_up(exp_payload_bytes as u64, EXPERT_ALIGN) as usize
+            } else {
+                exp_payload_bytes
+            };
+            let mut est_total = est_gguf_rowpacked(&w, "token_embd.weight");
+            let mut tensor_count = 4usize; // token_embd + output_hc_{norm,down,up}
+            if !cfg.tie_word_embeddings {
+                est_total += est_gguf_q4(&w, "output.weight");
+                tensor_count += 1;
+            }
+            est_total += est_gguf_q4(&w, "output_hc_down.weight");
+            est_total += est_gguf_q4(&w, "output_hc_up.weight");
+            if !cfg.ple_layers.is_empty() {
+                est_total += est_gguf_rowpacked(&w, "per_layer_token_embd.weight");
+                tensor_count += 1;
+            }
+            let est_moe_trunk = |name: &str, l: usize, kind: TrunkKind| -> u64 {
+                if profile == PackProfile::Q2M {
+                    est_gguf_trunk(&w, name, profile, l, cfg.num_hidden_layers, kind)
+                } else {
+                    est_gguf_q4(&w, name)
+                }
+            };
+            for l in 0..cfg.num_hidden_layers {
+                let p = format!("blk.{l}");
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_attn_down_inject.weight"));
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_attn_up.weight"));
+                tensor_count += 3;
+                if cfg.is_recurrent(l) {
+                    est_total += est_moe_trunk(&format!("{p}.attn_qkv_gate.weight"), l, TrunkKind::SlidingOrDeltaNet);
+                    est_total += est_moe_trunk(&format!("{p}.ssm_out.weight"), l, TrunkKind::SlidingOrDeltaNet);
+                    tensor_count += 7;
+                } else {
+                    est_total += est_moe_trunk(&format!("{p}.attn_q.weight"), l, TrunkKind::FullAttnQk);
+                    est_total += est_moe_trunk(&format!("{p}.attn_k.weight"), l, TrunkKind::FullAttnQk);
+                    est_total += est_moe_trunk(&format!("{p}.attn_v.weight"), l, TrunkKind::FullAttnVo);
+                    est_total += est_moe_trunk(&format!("{p}.attn_output.weight"), l, TrunkKind::FullAttnVo);
+                    tensor_count += 6;
+                }
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_ffn_down_inject.weight"));
+                est_total += est_gguf_q4(&w, &format!("{p}.hc_ffn_up.weight"));
+                est_total += est_moe_trunk(&format!("{p}.ffn_gate_shexp.weight"), l, TrunkKind::SharedExpert);
+                est_total += est_moe_trunk(&format!("{p}.ffn_up_shexp.weight"), l, TrunkKind::SharedExpert);
+                est_total += est_moe_trunk(&format!("{p}.ffn_down_shexp.weight"), l, TrunkKind::SharedExpert);
+                tensor_count += 8; // hc_ffn(3) + gate_inp(2) + shexp(3)
+                if cfg.has_ple(l) {
+                    est_total += est_gguf_q4(&w, &format!("{p}.ple_key.weight"));
+                    est_total += est_gguf_q4(&w, &format!("{p}.ple_value.weight"));
+                    tensor_count += 6;
+                }
+                if let Some(budget) = opts.moe_mixed_budget {
+                    let uniform_q2g32 =
+                        (cfg.num_experts as u64) * (ExpertDType::Q2G32.record_bytes(hs, moe_inter) as u64);
+                    est_total += ((uniform_q2g32 as f64) * budget).round() as u64;
+                    tensor_count += 3; // upper bound: exps_q2g64 + exps_q3g32 + exps_map
+                } else {
+                    est_total += (cfg.num_experts as u64) * (exp_stride as u64);
+                    tensor_count += 1;
+                }
+            }
+            Ok(PackPlanEstimate {
+                arch,
+                arch_id: ArchId::QwenMoE,
+                config_bytes: cfg.to_json_bytes(),
+                tokenizer_bytes: tok_bin.len(),
+                planned_tensor_count: tensor_count,
+                estimated_payload_bytes: est_total,
+                skipped,
+            })
+        }
+        other => Err(PackError::Format(format!(
+            "estimate_pack_plan supports Qwen35 and Qwen4Moe (got {other:?})"
+        ))),
+    }
+}
 
 fn pack_from_gguf(
     gguf_path: &Path,
+    vision: Option<&VisionWeights>,
+    out_path: &Path,
+    opts: &PackOptions,
+    tracker: &mut ProgressTracker<'_>,
+) -> Result<PackSummary, PackError> {
+    let w = WeightSource::open(gguf_path).map_err(|e| {
+        if e.starts_with("open ") || e.starts_with("read header ") {
+            PackError::Io(e)
+        } else {
+            PackError::Format(e)
+        }
+    })?;
+    if !matches!(w, WeightSource::Gguf(_)) {
+        return Err(PackError::Format(format!(
+            "input file is not a GGUF archive: {}",
+            gguf_path.display()
+        )));
+    }
+    pack_from_weight_source(w, gguf_path, vision, out_path, opts, tracker)
+}
+
+fn pack_from_weight_source(
+    w: WeightSource,
+    src_path: &Path,
     vision: Option<&VisionWeights>,
     out_path: &Path,
     opts: &PackOptions,
@@ -2413,33 +2642,39 @@ fn pack_from_gguf(
     let eff_had = opts.effective_had_log2();
     let verbose = opts.verbose_stderr;
 
-    let w = WeightSource::open(gguf_path).map_err(|e| {
-        if e.starts_with("open ") || e.starts_with("read header ") {
-            PackError::Io(e)
-        } else {
-            PackError::Format(e)
-        }
-    })?;
-    if !matches!(w, WeightSource::Gguf(_)) {
-        return Err(PackError::Format(format!(
-            "input file is not a GGUF archive: {}",
-            gguf_path.display()
-        )));
-    }
     let arch = w.arch();
     let tok = w.load_tokenizer().map_err(PackError::Format)?;
     let tok_bin = tok.to_bytes();
     let mut stats = PackStats::default();
     if verbose {
-        eprintln!(
-            "Opened GGUF {:?} (arch={:?}, profile={}, mse_q4={}, had_block={}, tokenizer={:.2} MB)",
-            gguf_path.file_name().unwrap_or_default(),
-            arch,
-            profile.as_str(),
-            use_mse_q4,
-            if eff_had > 0 { 1usize << eff_had } else { 0 },
-            tok_bin.len() as f64 / (1024.0 * 1024.0)
-        );
+        if let Some(hf) = w.hf_source() {
+            let sk = hf.skipped_summary();
+            eprintln!(
+                "Opened HF safetensors {:?} ({} shards, {} tensors; skipped: vision={}, mtp={}, indexer={}, ple_meta={}) (arch={:?}, profile={}, mse_q4={}, had_block={}, tokenizer={:.2} MB)",
+                src_path.file_name().unwrap_or_default(),
+                hf.num_shards(),
+                hf.total_safetensors_tensors(),
+                sk.vision_tensors,
+                sk.mtp_tensors,
+                sk.indexer_tensors,
+                sk.ple_meta_tensors,
+                arch,
+                profile.as_str(),
+                use_mse_q4,
+                if eff_had > 0 { 1usize << eff_had } else { 0 },
+                tok_bin.len() as f64 / (1024.0 * 1024.0)
+            );
+        } else {
+            eprintln!(
+                "Opened GGUF {:?} (arch={:?}, profile={}, mse_q4={}, had_block={}, tokenizer={:.2} MB)",
+                src_path.file_name().unwrap_or_default(),
+                arch,
+                profile.as_str(),
+                use_mse_q4,
+                if eff_had > 0 { 1usize << eff_had } else { 0 },
+                tok_bin.len() as f64 / (1024.0 * 1024.0)
+            );
+        }
     }
 
     let tmp_path = tmp_path_for(out_path);
@@ -2873,6 +3108,7 @@ fn pack_from_gguf(
                         gptq_threads,
                     )
                     .map_err(PackError::Format)?;
+                    w.release_layer_expert_pages(l);
                     all_sens.extend(layer_sens);
                 }
                 let mixed_cfg = MixedAllocConfig {
@@ -3680,6 +3916,7 @@ fn pack_from_gguf(
                     stats.trunk_elems += exps_total_elems;
                     stats.trunk_bytes += exps_total_bytes;
                 }
+                w.release_layer_expert_pages(l);
                 if verbose && ((l + 1) % 4 == 0 || l + 1 == cfg.num_hidden_layers) {
                     eprintln!(
                         "  Packed Qwen4 MoE layer {}/{} ({:.1}s)",
@@ -3702,7 +3939,7 @@ fn pack_from_gguf(
                     };
                     calib_done_report = Some(CalibReport {
                         calib_dir: calib_dir.display().to_string(),
-                        model: gguf_path.display().to_string(),
+                        model: src_path.display().to_string(),
                         profile: profile.as_str().to_string(),
                         had_block: if exp_had > 0 { 1usize << exp_had } else { 0 },
                         moe_dtype,
@@ -3758,7 +3995,7 @@ fn pack_from_gguf(
         stats.print(profile, use_mse_q4, eff_had);
         eprintln!(
             "DONE: packed {} -> {} ({:.2} GB) in {:.1}s",
-            gguf_path.display(),
+            src_path.display(),
             out_path.display(),
             output_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             elapsed_secs
@@ -6455,6 +6692,16 @@ fn pack_from_safetensors_dir(
     let raw_cfg_bytes = std::fs::read(model_dir.join("config.json"))
         .map_err(|e| PackError::Io(format!("read config.json: {e}")))?;
     let cfg_root = parse_json(&raw_cfg_bytes).map_err(PackError::Format)?;
+    if HfSafetensorsSource::detect_qwen_hf_arch(&cfg_root).is_some() {
+        let w = WeightSource::open_hf_dir(model_dir).map_err(|e| {
+            if e.starts_with("read ") || e.starts_with("open ") || e.starts_with("mmap failed:") {
+                PackError::Io(e)
+            } else {
+                PackError::Format(e)
+            }
+        })?;
+        return pack_from_weight_source(w, model_dir, vision, out_path, opts, tracker);
+    }
     if matches!(
         cfg_root.get("model_type").and_then(JsonValue::as_str),
         Some("llama" | "granite" | "minicpm5_moe" | "lfm3" | "lfm2_moe")
