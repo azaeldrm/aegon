@@ -1,15 +1,22 @@
 //! Standalone synthetic Vulkan verify kernel benchmark & correctness tool (`vk_verify_bench`).
 //!
-//! Needs no model files: builds synthetic Q4_G32 (and Q3_G32) matrices matching LFM3-1.7B
-//! (2048x2048, 512x2048, GLU 2x6144x2048, 2048x6144, lm_head 128000x2048) and Qwen3.5 / Gemma 4
-//! shapes, measures GPU timestamps for B=1..=16 across every verify variant (`cur`, `dp4a/b8`,
-//! `dp4a/tiled`, `dp4a/reg`), checks every output element bit-for-bit against B=1 on random data,
-//! prints `VK_KHR_pipeline_executable_properties` statistics when offered, and interleaves bursts
-//! with cool-down rests + `/sys/class/kgsl/kgsl-3d0/max_gpuclk` telemetry for Adreno thermal control.
+//! Needs no model files:
+//!   1. Runs a **Full-Model Context Stress Suite** on every variant (`dp4a/lane`, `dp4a/b8`, `cur`)
+//!      covering everything `Qwen35VulkanSession` does that isolated single-matrix bursts do not:
+//!        - aliased input/output buffer (`x_buf == y_buf`) with non-zero `x_vec4_off` & `y_f32_off`,
+//!        - non-trivial `y_row_stride > rows` and pre-poisoned guard slots (checked untouched!),
+//!        - stale `verify_q8_buf`/`verify_meta_buf` primed by wider/larger `B=16, cols=6144` runs
+//!          before interleaved/descending `B = 16, 15, ..., 1`,
+//!        - multi-dispatch single command buffer: Q/K/V sharing cached `ensure_verify_quant` without
+//!          barriers + chained `GLU -> vk.barrier() -> down` re-quantizing mid-command-buffer,
+//!        - both GLU modes (`0 = SiLU`, `1 = GeLU_tanh`), `alpha != 1.0` + fused PLE epilogue,
+//!          non-multiple-of-64 `cols` (48 and 65 groups), odd `rows`, and adversarial activations
+//!          (exact zeros, `-0.0`, and wide dynamic-range outliers across tokens).
+//!   2. Benchmarks LFM3-1.7B Q4_G32 shapes (2048x2048, 512x2048, 6144x2048, GLU 2x6144x2048,
+//!      2048x6144, row-chunked lm_head 128000x2048) at B=1..=16 with GPU timestamps and bit-exact
+//!      checks vs B=1, plus `VK_KHR_pipeline_executable_properties` and Adreno kgsl telemetry.
 //!
 //! Flags:
-//!   --lfm3         Run only the LFM3-1.7B Q4_G32 shapes (default when no --all-models is passed? No:
-//!                  default runs LFM3-1.7B shapes; pass --all-models for the legacy Q3/Q4 suite too)
 //!   --all-models   Include legacy Qwen3.5 / Gemma 4 Q3_G32 & Q4_G32 shapes
 //!   --max-b <N>    Maximum batch size to benchmark (1..=16, default 16)
 //!   --iters <N>    Timing iterations per (variant, B) (default 3, or 1 with --quick)
@@ -25,6 +32,7 @@ use aegon_core::quant::{
 use aegon_vulkan::vk::{
     MatKind, MatSlice, Q4VerifyB16Variant, VerifyCandidatePipelines, VerifyKernel, VkBuf, VkContext,
 };
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 const MAX_B_LIMIT: usize = 16;
@@ -69,17 +77,11 @@ struct ShapeSpec {
 
 const LFM3_SHAPES: &[ShapeSpec] = &[
     // LFM3-1.7B Q4_G32 shapes (24 layers: 11 attn + 13 shortconv + 24 FFN + lm_head)
-    // Attn Q/O (22) + ShortConv out_proj (13) = 35
     ShapeSpec { name: "LFM3_2048x2048", kind: MatKind::Q4G32, rows: 2048, cols: 2048, glu: false, glu_mode: 0, weight: 35.0, is_lfm3: true },
-    // Attn K/V (22)
     ShapeSpec { name: "LFM3_512x2048",  kind: MatKind::Q4G32, rows: 512,  cols: 2048, glu: false, glu_mode: 0, weight: 22.0, is_lfm3: true },
-    // ShortConv in_proj (13) — plain 6144x2048
     ShapeSpec { name: "LFM3_6144x2048", kind: MatKind::Q4G32, rows: 6144, cols: 2048, glu: false, glu_mode: 0, weight: 13.0, is_lfm3: true },
-    // FFN gate+up GLU (24) — 2 x 6144x2048
     ShapeSpec { name: "LFM3_glu_6144x2048", kind: MatKind::Q4G32, rows: 6144, cols: 2048, glu: true, glu_mode: 0, weight: 24.0, is_lfm3: true },
-    // FFN down (24) — 2048x6144
     ShapeSpec { name: "LFM3_2048x6144", kind: MatKind::Q4G32, rows: 2048, cols: 6144, glu: false, glu_mode: 0, weight: 24.0, is_lfm3: true },
-    // lm_head (1) — 128000x2048 (row-chunked <= 112 MiB for Adreno SSBO limit)
     ShapeSpec { name: "LFM3_lm_head",   kind: MatKind::Q4G32, rows: 128000, cols: 2048, glu: false, glu_mode: 0, weight: 1.0, is_lfm3: true },
 ];
 
@@ -167,7 +169,7 @@ struct ChunkMat {
     slab: VkBuf,
     m1: MatSlice,
     m2: Option<MatSlice>,
-    host_slab: Option<Vec<u8>>, // kept only for small CPU-ref spot check on chunk 0
+    host_slab: Option<Vec<u8>>,
 }
 
 fn build_chunked_shape(
@@ -387,7 +389,6 @@ fn time_variant_ms(
     glu_mode: u32,
     iters: usize,
 ) -> Result<f64, String> {
-    // 1 warmup dispatch so lazy pipelines / caches are hot before timing
     vk.begin_batch()?;
     run_chunked(vk, cand, b16, chunks, x_buf, y_buf, 0, 0, batch, y_stride, glu_mode)?;
     vk.submit_and_wait()?;
@@ -408,6 +409,322 @@ fn time_variant_ms(
         samples.push(ms);
     }
     Ok(median(samples))
+}
+
+fn fill_adversarial_activations(rng: &mut Rng, dst: &mut [f32], batch: usize, cols: usize) {
+    for t in 0..batch {
+        // Vary magnitude dramatically across tokens so every token has a distinct Q8 scale.
+        let tok_scale = match t % 5 {
+            0 => 0.05f32,
+            1 => 1.5f32,
+            2 => 18.0f32,
+            3 => 0.35f32,
+            _ => 6.0f32,
+        };
+        for c in 0..cols {
+            let idx = t * cols + c;
+            let v = match (t * 17 + c) % 37 {
+                0 => 0.0f32,
+                1 => -0.0f32,
+                2 => rng.f32(tok_scale * 4.0),
+                _ => rng.f32(tok_scale),
+            };
+            dst[idx] = v;
+        }
+    }
+}
+
+/// Closes the synthetic-vs-full-model verification gap without needing any model file.
+///
+/// Exercises every pattern `Qwen35VulkanSession` uses inside a single command buffer:
+///   1. Single aliased `act_buf` (`x_buf == y_buf`) with non-zero `x_vec4_off` & `y_f32_off`.
+///   2. Non-trivial `y_row_stride > rows` with pre-poisoned `NaN` / sentinel guard regions
+///      (every untouched guard element is verified bit-identical after dispatch!).
+///   3. Stale `verify_q8_buf`/`verify_meta_buf` primed by a wider/larger `B=16, cols=6144`
+///      dispatch before testing descending/interleaved `B = 16, 15, ..., 1`.
+///   4. Multi-dispatch single command buffer:
+///        - Q, K, V back-to-back sharing cached `ensure_verify_quant` (no intervening barrier),
+///        - Chained `GLU (mode=0 SiLU & mode=1 GeLU) -> vk.barrier() -> down` re-quantizing
+///          mid-command-buffer from a new offset and width,
+///        - Odd rows (`37`, `67`), non-multiple-of-64 `cols` (`2080` = 65 groups, `1536` = 48),
+///          `alpha != 1.0` + fused PLE epilogue (`ple_off != 0`), and adversarial activations.
+///
+/// Returns total bit mismatches + guard corruptions across all checked variants (must be 0).
+fn run_full_model_context_checks(
+    vk: &VkContext,
+    cands: &[VerifyCandidatePipelines],
+    variants: &[BenchVariant],
+    max_b: usize,
+) -> usize {
+    println!("\n=== Full-Model Context Exactness Checks (aliased act_buf, offsets, strides, poison, chained barriers, B=1..={max_b}) ===");
+    let _ = std::io::stdout().flush();
+
+    let mut rng = Rng(0xC0DE_5AFE_1234_9876);
+    let mut slab_bytes = Vec::new();
+
+    // Shapes matching LFM3-1.7B + odd/non-64-group edge cases
+    let m_q = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 2048, 2048, &mut slab_bytes);
+    let m_k = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 512, 2048, &mut slab_bytes);
+    let m_v = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 512, 2048, &mut slab_bytes);
+    let m_g = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 6144, 2048, &mut slab_bytes);
+    let m_u = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 6144, 2048, &mut slab_bytes);
+    let m_dn = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 2048, 6144, &mut slab_bytes);
+    // Odd rows + non-multiple-of-64 groups (65 groups = 2080 cols, 48 groups = 1536 cols) + GeLU GLU + PLE
+    let m_odd_g = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 67, 2080, &mut slab_bytes);
+    let m_odd_u = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 67, 2080, &mut slab_bytes);
+    let m_ple = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 37, 1536, &mut slab_bytes);
+    // Wide primer matrix to dirty `verify_q8_buf` / `verify_meta_buf` with B=max_b, cols=6144
+    let m_prime = fill_synthetic_mat(&mut rng, MatKind::Q4G32, 32, 6144, &mut slab_bytes);
+
+    let slab_aligned = align_up(slab_bytes.len() as u64, 256) as usize;
+    slab_bytes.resize(slab_aligned, 0);
+    let slab = vk.upload_device_buffer(&slab_bytes).expect("upload context slab");
+
+    // Layout inside ONE single aliased `act_buf` (non-zero offsets + padded strides + guard bands!)
+    let align16 = |x: usize| (x + 15) & !15;
+    let guard = 64usize; // poisoned guard floats between every region
+    let mut cur = guard; // start with a leading guard band so EVERY offset is non-zero!
+    let off_prime_x = cur; cur = align16(cur + max_b * 6144 + guard);
+    let off_prime_y = cur; cur = align16(cur + max_b * 32 + guard);
+    let off_x2048 = cur;   cur = align16(cur + max_b * 2048 + guard);
+    let q_stride = 2048 + 37; // non-trivial y_row_stride != rows!
+    let k_stride = 512 + 29;
+    let v_stride = 512 + 19;
+    let off_q = cur;       cur = align16(cur + max_b * q_stride + guard);
+    let off_k = cur;       cur = align16(cur + max_b * k_stride + guard);
+    let off_v = cur;       cur = align16(cur + max_b * v_stride + guard);
+    let off_mid = cur;     cur = align16(cur + max_b * 6144 + guard); // packed for chained ffn_down input
+    let dn_stride = 2048 + 43;
+    let off_dn = cur;      cur = align16(cur + max_b * dn_stride + guard);
+    let off_x2080 = cur;   cur = align16(cur + max_b * 2080 + guard);
+    let odd_stride = 67 + 23;
+    let off_odd = cur;     cur = align16(cur + max_b * odd_stride + guard);
+    let off_x1536 = cur;   cur = align16(cur + max_b * 1536 + guard);
+    let ple_stride = 37 + 15;
+    let off_ple_in = cur;  cur = align16(cur + max_b * ple_stride + guard);
+    let off_ple_out = cur; cur = align16(cur + max_b * ple_stride + guard);
+    let total_f32 = cur;
+
+    // Build initial poisoned host template (NaN/sentinel everywhere except input regions)
+    let poison_f32 = f32::from_bits(0x7FC0_A55A);
+    let mut init_act = vec![poison_f32; total_f32];
+    fill_adversarial_activations(&mut rng, &mut init_act[off_prime_x..off_prime_x + max_b * 6144], max_b, 6144);
+    fill_adversarial_activations(&mut rng, &mut init_act[off_x2048..off_x2048 + max_b * 2048], max_b, 2048);
+    fill_adversarial_activations(&mut rng, &mut init_act[off_x2080..off_x2080 + max_b * 2080], max_b, 2080);
+    fill_adversarial_activations(&mut rng, &mut init_act[off_x1536..off_x1536 + max_b * 1536], max_b, 1536);
+    for t in 0..max_b {
+        for r in 0..37 {
+            init_act[off_ple_in + t * ple_stride + r] = rng.f32(1.5);
+        }
+    }
+
+    let act_buf = vk.alloc_buffer(total_f32 * 4, vk.is_uma).expect("alloc aliased act_buf");
+    let stage_buf = if vk.is_uma {
+        None
+    } else {
+        Some(vk.alloc_buffer(total_f32 * 4, true).expect("alloc context stage_buf"))
+    };
+
+    let upload_init = |vk: &VkContext| {
+        if let Some(st) = stage_buf.as_ref() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(init_act.as_ptr(), st.mapped as *mut f32, total_f32);
+            }
+            vk.begin_batch().unwrap();
+            vk.cmd_copy(st, 0, &act_buf, 0, total_f32 * 4);
+            vk.submit_and_wait().unwrap();
+        } else {
+            unsafe {
+                std::ptr::copy_nonoverlapping(init_act.as_ptr(), act_buf.mapped as *mut f32, total_f32);
+            }
+        }
+    };
+    let read_act = |vk: &VkContext| -> Vec<f32> {
+        if let Some(st) = stage_buf.as_ref() {
+            vk.begin_batch().unwrap();
+            vk.cmd_copy(&act_buf, 0, st, 0, total_f32 * 4);
+            vk.submit_and_wait().unwrap();
+            read_f32(st, total_f32)
+        } else {
+            read_f32(&act_buf, total_f32)
+        }
+    };
+
+    // Helper: record the full multi-dispatch graph in ONE command buffer for batch `b` (or token `t_only` at B=1).
+    let run_graph = |vk: &VkContext,
+                     cand: &VerifyCandidatePipelines,
+                     b16: Q4VerifyB16Variant,
+                     b: usize,
+                     t_single: Option<usize>|
+     -> Result<(), String> {
+        let t0 = t_single.unwrap_or(0);
+        let b_u = if t_single.is_some() { 1u32 } else { b as u32 };
+        let q4_g = &cand.q4_gemm;
+        let q3_g = &cand.q3_gemm;
+        let q4_u = &cand.q4_glu;
+        let q3_u = &cand.q3_glu;
+
+        vk.begin_batch()?;
+        // Step 0: Prime verify_q8_buf/verify_meta_buf with full max_b x 6144 so stale data sits past B!
+        if t_single.is_none() {
+            vk.dispatch_verify_mat_with_b16(
+                cand.kind, b16, q4_g, q3_g, &slab, &m_prime, None, &act_buf, &act_buf,
+                (off_prime_x / 4) as u32, off_prime_y as u32, max_b as u32, 32, 1.0, 0, 0,
+            )?;
+            vk.barrier();
+        }
+        // Step 1: Q, K, V back-to-back sharing ONE ensure_verify_quant call (no barrier between them!),
+        //         reading from aliased act_buf[off_x2048] and writing to strided non-zero offsets!
+        let x2048_v4 = ((off_x2048 + t0 * 2048) / 4) as u32;
+        vk.dispatch_verify_mat_with_b16(
+            cand.kind, b16, q4_g, q3_g, &slab, &m_q, None, &act_buf, &act_buf,
+            x2048_v4, (off_q + t0 * q_stride) as u32, b_u, q_stride as u32, 1.0, 0, 0,
+        )?;
+        vk.dispatch_verify_mat_with_b16(
+            cand.kind, b16, q4_g, q3_g, &slab, &m_k, None, &act_buf, &act_buf,
+            x2048_v4, (off_k + t0 * k_stride) as u32, b_u, k_stride as u32, 1.0, 0, 0,
+        )?;
+        vk.dispatch_verify_mat_with_b16(
+            cand.kind, b16, q4_g, q3_g, &slab, &m_v, None, &act_buf, &act_buf,
+            x2048_v4, (off_v + t0 * v_stride) as u32, b_u, v_stride as u32, 1.0, 0, 0,
+        )?;
+        // Step 2: FFN GLU (SiLU, mode=0) reusing the SAME quantized x2048 -> barrier -> FFN down (6144 cols)
+        //         consuming GLU output directly inside the same command buffer!
+        vk.dispatch_verify_glu_with_b16(
+            cand.kind, b16, q4_u, q3_u, &slab, &m_g, &m_u, &act_buf, &act_buf,
+            x2048_v4, (off_mid + t0 * 6144) as u32, b_u, 6144, 0,
+        )?;
+        vk.barrier();
+        vk.dispatch_verify_mat_with_b16(
+            cand.kind, b16, q4_g, q3_g, &slab, &m_dn, None, &act_buf, &act_buf,
+            ((off_mid + t0 * 6144) / 4) as u32, (off_dn + t0 * dn_stride) as u32, b_u, dn_stride as u32, 1.0, 0, 0,
+        )?;
+        vk.barrier();
+        // Step 3: Odd rows (67) + 65 groups (2080 cols) + GeLU GLU (mode=1) + strided non-zero offset
+        vk.dispatch_verify_glu_with_b16(
+            cand.kind, b16, q4_u, q3_u, &slab, &m_odd_g, &m_odd_u, &act_buf, &act_buf,
+            ((off_x2080 + t0 * 2080) / 4) as u32, (off_odd + t0 * odd_stride) as u32, b_u, odd_stride as u32, 1,
+        )?;
+        // Step 4: Odd rows (37) + 48 groups (<64, 1536 cols) + alpha=0.03125 + fused PLE epilogue (ple_off != 0)
+        vk.dispatch_verify_mat_with_b16(
+            cand.kind, b16, q4_g, q3_g, &slab, &m_ple, None, &act_buf, &act_buf,
+            ((off_x1536 + t0 * 1536) / 4) as u32, (off_ple_out + t0 * ple_stride) as u32, b_u, ple_stride as u32,
+            0.03125, (off_ple_in + t0 * ple_stride) as u32, ple_stride as u32,
+        )?;
+        vk.submit_and_wait()
+    };
+
+    // Build exact B=1 reference image per candidate (`dp4a` and `cur`) by running t=0..max_b one token at a time.
+    let mut b1_refs: Vec<Vec<f32>> = Vec::with_capacity(cands.len());
+    for cand in cands {
+        upload_init(vk);
+        for t in 0..max_b {
+            run_graph(vk, cand, Q4VerifyB16Variant::B8, 1, Some(t)).expect("context B=1 ref");
+        }
+        b1_refs.push(read_act(vk));
+    }
+
+    // Regions to compare (offset, rows, stride, name)
+    let regions: &[(usize, usize, usize, &str)] = &[
+        (off_q, 2048, q_stride, "q(2048x2048,strided)"),
+        (off_k, 512, k_stride, "k(512x2048,shared_quant)"),
+        (off_v, 512, v_stride, "v(512x2048,shared_quant)"),
+        (off_mid, 6144, 6144, "glu_silu(6144x2048)"),
+        (off_dn, 2048, dn_stride, "chained_down(2048x6144)"),
+        (off_odd, 67, odd_stride, "glu_gelu_odd(67x2080)"),
+        (off_ple_out, 37, ple_stride, "ple_alpha(37x1536)"),
+    ];
+
+    // Descending/interleaved B order (large first!) to catch stale-scratch or padding leakage.
+    let mut b_order: Vec<usize> = Vec::with_capacity(max_b);
+    let (mut lo, mut hi) = (1usize, max_b);
+    while lo <= hi {
+        b_order.push(hi);
+        if hi > lo {
+            b_order.push(lo);
+        }
+        lo += 1;
+        hi = hi.saturating_sub(1);
+    }
+
+    let mut total_errors = 0usize;
+    for var in variants {
+        let cand = &cands[var.cand_idx];
+        let ref_act = &b1_refs[var.cand_idx];
+        let mut var_bit_errs = 0usize;
+        let mut var_guard_errs = 0usize;
+        let mut first_fail: Option<String> = None;
+
+        for &b in &b_order {
+            upload_init(vk);
+            run_graph(vk, cand, var.b16, b, None).expect("context graph dispatch");
+            let got = read_act(vk);
+
+            // Track which indices are legitimately written at this `b`
+            let mut valid_mask = vec![false; total_f32];
+            for i in off_prime_y..off_prime_y + max_b * 32 {
+                valid_mask[i] = true;
+            }
+            for &(off, rows, stride, rname) in regions {
+                for t in 0..b {
+                    let base = off + t * stride;
+                    for r in 0..rows {
+                        let idx = base + r;
+                        valid_mask[idx] = true;
+                        if got[idx].to_bits() != ref_act[idx].to_bits() {
+                            var_bit_errs += 1;
+                            if first_fail.is_none() {
+                                first_fail = Some(format!(
+                                    "{} B={b} {rname} t={t} r={r}: got 0x{:08x} ({}) vs ref 0x{:08x} ({})",
+                                    var.label,
+                                    got[idx].to_bits(),
+                                    got[idx],
+                                    ref_act[idx].to_bits(),
+                                    ref_act[idx]
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // Verify EVERY guard / padding / out-of-batch element still matches `init_act` bit-for-bit!
+            for idx in 0..total_f32 {
+                if !valid_mask[idx] && got[idx].to_bits() != init_act[idx].to_bits() {
+                    var_guard_errs += 1;
+                    if first_fail.is_none() {
+                        first_fail = Some(format!(
+                            "{} B={b} GUARD CORRUPTION at f32[{idx}]: got 0x{:08x} vs init 0x{:08x}",
+                            var.label,
+                            got[idx].to_bits(),
+                            init_act[idx].to_bits()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if var_bit_errs == 0 && var_guard_errs == 0 {
+            println!(
+                "  {:<10} | PASS (0 bit diffs, 0 guard corruptions across B=1..={max_b}, 7 chained ops)",
+                var.label
+            );
+        } else {
+            println!(
+                "  {:<10} | FAIL (bit_diffs={var_bit_errs}, guard_corruptions={var_guard_errs}) -> {}",
+                var.label,
+                first_fail.unwrap_or_default()
+            );
+            total_errors += var_bit_errs + var_guard_errs;
+        }
+        let _ = std::io::stdout().flush();
+    }
+
+    vk.free_buffer(slab);
+    vk.free_buffer(act_buf);
+    if let Some(st) = stage_buf {
+        vk.free_buffer(st);
+    }
+    total_errors
 }
 
 fn print_pipeline_stats(vk: &VkContext, cands: &[VerifyCandidatePipelines]) {
@@ -434,7 +751,7 @@ fn print_pipeline_stats(vk: &VkContext, cands: &[VerifyCandidatePipelines]) {
             println!("  [dp4a/{}]", v.name());
             let batches: &[u32] = match v {
                 Q4VerifyB16Variant::B8 => &[8],
-                Q4VerifyB16Variant::Lane | Q4VerifyB16Variant::Tiled | Q4VerifyB16Variant::Reg => &[8, 12, 16],
+                Q4VerifyB16Variant::Lane => &[8, 12, 16],
             };
             for &(glu, label) in &[(false, "Q4_plain"), (true, "Q4_glu  ")] {
                 for &b in batches {
@@ -513,12 +830,12 @@ fn main() {
 
     let mut variants: Vec<BenchVariant> = Vec::new();
     if let Some(di) = dp4a_idx {
-        variants.push(BenchVariant { label: "dp4a/lane",  cand_idx: di, b16: Q4VerifyB16Variant::Lane });
-        variants.push(BenchVariant { label: "dp4a/tiled", cand_idx: di, b16: Q4VerifyB16Variant::Tiled });
-        variants.push(BenchVariant { label: "dp4a/reg",   cand_idx: di, b16: Q4VerifyB16Variant::Reg });
-        variants.push(BenchVariant { label: "dp4a/b8",    cand_idx: di, b16: Q4VerifyB16Variant::B8 });
+        variants.push(BenchVariant { label: "dp4a/lane", cand_idx: di, b16: Q4VerifyB16Variant::Lane });
+        variants.push(BenchVariant { label: "dp4a/b8",   cand_idx: di, b16: Q4VerifyB16Variant::B8 });
     }
     variants.push(BenchVariant { label: "cur", cand_idx: cur_idx, b16: Q4VerifyB16Variant::B8 });
+
+    let ctx_errors = run_full_model_context_checks(&vk, &cands, &variants, max_b);
 
     let mut shapes: Vec<ShapeSpec> = LFM3_SHAPES.to_vec();
     if all_models {
@@ -588,8 +905,6 @@ fn main() {
             clk_pre
         );
 
-        // 1. Compute B=1 reference per underlying candidate (`cur` and `dp4a`), then check EVERY
-        //    variant at EVERY B = 1..=max_b bit-for-bit against B=1!
         let mut b1_refs: Vec<Vec<f32>> = Vec::with_capacity(cands.len());
         for cand in &cands {
             let mut ref_buf = vec![0.0f32; max_b * rows];
@@ -626,7 +941,8 @@ fn main() {
             let b1_ref = &b1_refs[var.cand_idx];
             var_err[vi] = rel_err_strided(&y_cpu, b1_ref, cpu_check_b, check_rows, rows);
             let mut bad = 0usize;
-            for b in 1..=max_b {
+            // Check descending B so stale y_buf/verify_q8_buf contents from larger B are present.
+            for b in (1..=max_b).rev() {
                 vk.begin_batch().unwrap();
                 run_chunked(
                     &vk,
@@ -653,7 +969,6 @@ fn main() {
             }
         }
 
-        // 2. Interleaved GPU timing burst across all B = 1..=max_b and all variants
         let mut var_ms = vec![[0.0f64; MAX_B_LIMIT]; n_vars];
         for b in 1..=max_b {
             for (vi, var) in variants.iter().enumerate() {
@@ -685,7 +1000,6 @@ fn main() {
             }
         }
 
-        // Print compact table in rows of 8 batch sizes
         for chunk_start in (0..max_b).step_by(8) {
             let chunk_end = (chunk_start + 8).min(max_b);
             print!("  {:<10}", "variant");
@@ -716,6 +1030,7 @@ fn main() {
             }
         }
         println!("  post: {}", read_kgsl_clk());
+        let _ = std::io::stdout().flush();
 
         for ch in chunks {
             vk.free_buffer(ch.slab);
@@ -752,9 +1067,12 @@ fn main() {
 
     println!("\nTotal elapsed: {:.1}s", t_start.elapsed().as_secs_f64());
 
-    let any_fail = total_bad_bits.iter().any(|&b| b != 0);
+    let any_fail = ctx_errors != 0 || total_bad_bits.iter().any(|&b| b != 0);
     for c in cands {
         vk.destroy_verify_candidate(c);
     }
-    assert!(!any_fail, "BIT-EXACTNESS FAILURE detected in vk_verify_bench!");
+    assert!(
+        !any_fail,
+        "BIT-EXACTNESS / CONTEXT FAILURE detected in vk_verify_bench (ctx_errors={ctx_errors}, burst_bad_bits={total_bad_bits:?})!"
+    );
 }

@@ -932,10 +932,6 @@ const SPV_Q3G32_VERIFY_DP4A_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), 
 const SPV_Q3G32_VERIFY_DP4A_GLU_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q3g32_verify_dp4a_glu_b8.spv"));
 const SPV_Q4_VERIFY_DP4A_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_b8.spv"));
 const SPV_Q4_VERIFY_DP4A_GLU_B8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_b8.spv"));
-const SPV_Q4_VERIFY_DP4A_TILED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_tiled.spv"));
-const SPV_Q4_VERIFY_DP4A_GLU_TILED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_tiled.spv"));
-const SPV_Q4_VERIFY_DP4A_REG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_reg.spv"));
-const SPV_Q4_VERIFY_DP4A_GLU_REG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_reg.spv"));
 const SPV_Q4_VERIFY_DP4A_LANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_lane.spv"));
 const SPV_Q4_VERIFY_DP4A_GLU_LANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vk_q4_verify_dp4a_glu_lane.spv"));
 
@@ -944,10 +940,6 @@ const SPV_Q4_VERIFY_DP4A_GLU_LANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"
 pub enum Q4VerifyB16Variant {
     /// 64-lane coalesced register-accumulator kernel (4 rows plain / 2 GLU, 4.25 KB write-once LDS, TB in {8, 12, 16}).
     Lane,
-    /// Coalesced cooperative-load 2D tiled kernel (32 rows plain / 16 GLU, BK_G=2, TB in {8, 12, 16}).
-    Tiled,
-    /// Quarter-walking register-accumulator kernel (direct L1 loads, 2 KB LDS, 1 barrier, TB in {8, 12, 16}).
-    Reg,
     /// Legacy B=5..8 baseline (`vk_q4_verify_dp4a_b8`, chunked B<=4 fallback for B=9..16).
     B8,
 }
@@ -955,16 +947,12 @@ pub enum Q4VerifyB16Variant {
 impl Q4VerifyB16Variant {
     pub const ALL: &'static [Q4VerifyB16Variant] = &[
         Q4VerifyB16Variant::Lane,
-        Q4VerifyB16Variant::Tiled,
-        Q4VerifyB16Variant::Reg,
         Q4VerifyB16Variant::B8,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Lane => "lane",
-            Self::Tiled => "tiled",
-            Self::Reg => "reg",
             Self::B8 => "b8",
         }
     }
@@ -972,8 +960,6 @@ impl Q4VerifyB16Variant {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "lane" => Some(Self::Lane),
-            "tiled" => Some(Self::Tiled),
-            "reg" => Some(Self::Reg),
             "b8" => Some(Self::B8),
             _ => None,
         }
@@ -983,7 +969,7 @@ impl Q4VerifyB16Variant {
     pub fn from_env() -> Result<Option<Self>, String> {
         match std::env::var("AEGON_VK_Q4_VERIFY_B16") {
             Ok(v) if !v.trim().is_empty() => Self::parse(&v).map(Some).ok_or_else(|| {
-                format!("unknown AEGON_VK_Q4_VERIFY_B16='{v}'; expected lane, tiled, reg, or b8")
+                format!("unknown AEGON_VK_Q4_VERIFY_B16='{v}'; expected lane or b8")
             }),
             _ => Ok(None),
         }
@@ -1635,10 +1621,6 @@ struct Dp4aB8Pipelines {
     // Indexed by `n_tb - 2` for Q4 B=5..16 (N_TB in 2..=4 => TB in {8, 12, 16}); lazily compiled.
     q4_lane_gemm: [Option<VkPipelineObj>; 3],
     q4_lane_glu: [Option<VkPipelineObj>; 3],
-    q4_tiled_gemm: [Option<VkPipelineObj>; 3],
-    q4_tiled_glu: [Option<VkPipelineObj>; 3],
-    q4_reg_gemm: [Option<VkPipelineObj>; 3],
-    q4_reg_glu: [Option<VkPipelineObj>; 3],
 }
 
 #[cfg(debug_assertions)]
@@ -2751,8 +2733,6 @@ impl VkContext {
             SPV_MOE_Q4_GLU, SPV_MOE_Q4_DOWN, SPV_MOE_Q3_GLU, SPV_MOE_Q3_DOWN,
             SPV_MOE_Q2G32_GLU, SPV_MOE_Q2G32_DOWN,
             SPV_Q4_VERIFY_DP4A_B8, SPV_Q4_VERIFY_DP4A_GLU_B8,
-            SPV_Q4_VERIFY_DP4A_TILED, SPV_Q4_VERIFY_DP4A_GLU_TILED,
-            SPV_Q4_VERIFY_DP4A_REG, SPV_Q4_VERIFY_DP4A_GLU_REG,
             SPV_Q4_VERIFY_DP4A_LANE, SPV_Q4_VERIFY_DP4A_GLU_LANE,
         ] {
             for &b in spv {
@@ -5732,10 +5712,6 @@ impl VkContext {
             + g.q3_glu.iter().filter(|p| p.is_some()).count()
             + g.q4_lane_gemm.iter().filter(|p| p.is_some()).count()
             + g.q4_lane_glu.iter().filter(|p| p.is_some()).count()
-            + g.q4_tiled_gemm.iter().filter(|p| p.is_some()).count()
-            + g.q4_tiled_glu.iter().filter(|p| p.is_some()).count()
-            + g.q4_reg_gemm.iter().filter(|p| p.is_some()).count()
-            + g.q4_reg_glu.iter().filter(|p| p.is_some()).count()
     }
 
     fn lazy_pipe_flags(&self) -> VkFlags {
@@ -5806,26 +5782,6 @@ impl VkContext {
                 SPV_Q4_VERIFY_DP4A_GLU_LANE,
                 std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
             ),
-            (Q4VerifyB16Variant::Tiled, false) => (
-                &mut guard.q4_tiled_gemm[idx],
-                SPV_Q4_VERIFY_DP4A_TILED,
-                std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
-            ),
-            (Q4VerifyB16Variant::Tiled, true) => (
-                &mut guard.q4_tiled_glu[idx],
-                SPV_Q4_VERIFY_DP4A_GLU_TILED,
-                std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
-            ),
-            (Q4VerifyB16Variant::Reg, false) => (
-                &mut guard.q4_reg_gemm[idx],
-                SPV_Q4_VERIFY_DP4A_REG,
-                std::mem::size_of::<crate::ops::VerifyDp4aPush>() as u32,
-            ),
-            (Q4VerifyB16Variant::Reg, true) => (
-                &mut guard.q4_reg_glu[idx],
-                SPV_Q4_VERIFY_DP4A_GLU_REG,
-                std::mem::size_of::<crate::ops::VerifyDp4aGluPush>() as u32,
-            ),
             (Q4VerifyB16Variant::B8, _) => {
                 return Err("get_or_create_q4_dp4a_b16 does not apply to B8 variant".into());
             }
@@ -5850,7 +5806,7 @@ impl VkContext {
         }
         let pipe = match variant {
             Q4VerifyB16Variant::B8 => self.get_or_create_dp4a_b8(MatKind::Q4G32, glu, batch.clamp(5, 8))?,
-            Q4VerifyB16Variant::Lane | Q4VerifyB16Variant::Tiled | Q4VerifyB16Variant::Reg => {
+            Q4VerifyB16Variant::Lane => {
                 let n_tb = ((batch + 3) / 4).clamp(2, 4);
                 self.get_or_create_q4_dp4a_b16(variant, glu, n_tb)?
             }
@@ -5936,17 +5892,6 @@ impl VkContext {
                                 let n_tb = (batch + 3) / 4;
                                 let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Lane, false, n_tb)?;
                                 (p, gx, 1)
-                            }
-                            Q4VerifyB16Variant::Tiled => {
-                                let n_tb = (batch + 3) / 4;
-                                let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Tiled, false, n_tb)?;
-                                (p, ((rows + 31) / 32).min(65535), 1)
-                            }
-                            Q4VerifyB16Variant::Reg => {
-                                let n_tb = (batch + 3) / 4;
-                                let r_tile = match n_tb { 2 => 16u32, 3 => 10u32, _ => 8u32 };
-                                let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Reg, false, n_tb)?;
-                                (p, ((rows + r_tile - 1) / r_tile).min(65535), 1)
                             }
                             Q4VerifyB16Variant::B8 => {
                                 if batch <= 8 {
@@ -6132,17 +6077,6 @@ impl VkContext {
                                 let n_tb = (batch + 3) / 4;
                                 let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Lane, true, n_tb)?;
                                 (p, gx, 1)
-                            }
-                            Q4VerifyB16Variant::Tiled => {
-                                let n_tb = (batch + 3) / 4;
-                                let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Tiled, true, n_tb)?;
-                                (p, ((gate.rows + 15) / 16).min(65535), 1)
-                            }
-                            Q4VerifyB16Variant::Reg => {
-                                let n_tb = (batch + 3) / 4;
-                                let r_tile = match n_tb { 2 => 8u32, 3 => 5u32, _ => 4u32 };
-                                let p = self.get_or_create_q4_dp4a_b16(Q4VerifyB16Variant::Reg, true, n_tb)?;
-                                (p, ((gate.rows + r_tile - 1) / r_tile).min(65535), 1)
                             }
                             Q4VerifyB16Variant::B8 => {
                                 if batch <= 8 {
@@ -7225,9 +7159,9 @@ impl VkContext {
         let b8_kind = {
             let g = self.dp4a_b8_pipes.lock().unwrap();
             let has = |slice: &[Option<VkPipelineObj>]| slice.iter().any(|o| o.is_some_and(|x| x.pipeline == p));
-            if has(&g.q4_gemm) || has(&g.q4_lane_gemm) || has(&g.q4_tiled_gemm) || has(&g.q4_reg_gemm) {
+            if has(&g.q4_gemm) || has(&g.q4_lane_gemm) {
                 1u8
-            } else if has(&g.q4_glu) || has(&g.q4_lane_glu) || has(&g.q4_tiled_glu) || has(&g.q4_reg_glu) {
+            } else if has(&g.q4_glu) || has(&g.q4_lane_glu) {
                 2u8
             } else if has(&g.q3_gemm) {
                 3u8
@@ -7914,10 +7848,6 @@ impl Drop for VkContext {
                     &b8.q3_glu[..],
                     &b8.q4_lane_gemm[..],
                     &b8.q4_lane_glu[..],
-                    &b8.q4_tiled_gemm[..],
-                    &b8.q4_tiled_glu[..],
-                    &b8.q4_reg_gemm[..],
-                    &b8.q4_reg_glu[..],
                 ] {
                     for opt_p in slice {
                         if let Some(p) = opt_p {

@@ -11,8 +11,9 @@
 //!   SPEC_ROUNDS=<N>     Minimum timed+warmup steps per B when SPEC_BATCHES is set (default: 7)
 //!   SPEC_ARGMAX=1       Also benchmarks the greedy (argmax) API on dense sessions
 //!   SPEC_ARGMAX=2       Adds a fresh session running greedy first, then full-score second
-//!   AEGON_VK_Q4_VERIFY_B16=lane|tiled|reg|b8   Select Q4_G32 B=5..16 Vulkan DP4A kernel variant
+//!   AEGON_VK_Q4_VERIFY_B16=lane|b8   Select Q4_G32 B=5..16 Vulkan DP4A kernel variant
 
+use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -42,6 +43,11 @@ fn argmax(v: &[f32]) -> u32 {
 
 fn diff_bits(a: &[f32], b: &[f32]) -> usize {
     a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count()
+}
+
+fn flush_all() {
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
 }
 
 /// `(median, p10)` in milliseconds.
@@ -120,6 +126,8 @@ macro_rules! measure {
                 return Err(format!("session does not support verify batch size B={b}"));
             }
         }
+        eprintln!("[full] prefill {} tokens + plain decode {n} tokens...", ids.len());
+        flush_all();
         s.prefill_tokens(ids)?;
         let mut toks = vec![argmax(&s.logits)];
         let mut plain_logits: Vec<Vec<f32>> = Vec::with_capacity(n);
@@ -148,6 +156,10 @@ macro_rules! measure {
         } else {
             usize::MAX // single pass up to n, matching legacy default
         };
+        if explicit {
+            eprintln!("[full] running {min_rounds} interleaved rounds x {} sizes ({target_rounds} steps)...", order.len());
+            flush_all();
+        }
 
         loop {
             if explicit {
@@ -192,6 +204,11 @@ macro_rules! measure {
             }
             at += b;
             total_checked += b;
+            if explicit && round % order.len() == 0 {
+                let cyc = round / order.len();
+                eprintln!("[full] completed round {cyc}/{min_rounds} ({total_checked} rows checked)");
+                flush_all();
+            }
         }
         // The first two steps of each size pay for allocation and warm-up.
         for v in ms.iter_mut().chain([&mut plain]) {
@@ -220,6 +237,7 @@ macro_rules! measure {
         println!("argmax differences vs plain decode: {sum_am} of {total_checked}");
         println!("logit bit mismatches vs plain decode: {sum_bit_rows} rows ({sum_bit_vals} floats) of {total_checked}");
         println!("text: {}", s.model.tokenizer.decode(&toks).replace('\n', " "));
+        flush_all();
     }};
 }
 
@@ -228,6 +246,16 @@ macro_rules! measure_argmax {
         let (s, ids, n, batches, order, explicit, min_rounds) =
             (&mut $s, &$ids, $n, &$batches, &$order, $explicit, $min_rounds);
         let max_b = *batches.iter().max().unwrap_or(&4);
+        if n < max_b {
+            return Err(format!("[argmax] tokens ({n}) must be >= max batch size ({max_b})"));
+        }
+        for &b in batches {
+            if b > 1 && !s.can_speculative_verify(b) {
+                return Err(format!("[argmax] session does not support verify batch size B={b}"));
+            }
+        }
+        eprintln!("[argmax] prefill {} tokens + plain argmax {n} tokens...", ids.len());
+        flush_all();
         s.prefill_tokens(ids)?;
         let mut toks = vec![argmax(&s.logits)];
         let mut plain_am = Vec::new();
@@ -247,6 +275,10 @@ macro_rules! measure_argmax {
         let mut round = 0usize;
         let mut total_checked = 0usize;
         let target_rounds = if explicit { min_rounds * order.len() } else { usize::MAX };
+        if explicit {
+            eprintln!("[argmax] running {min_rounds} interleaved rounds x {} sizes ({target_rounds} steps)...", order.len());
+            flush_all();
+        }
 
         loop {
             if explicit {
@@ -286,6 +318,11 @@ macro_rules! measure_argmax {
             }
             at += b;
             total_checked += b;
+            if explicit && round % order.len() == 0 {
+                let cyc = round / order.len();
+                eprintln!("[argmax] completed round {cyc}/{min_rounds} ({total_checked} rows checked)");
+                flush_all();
+            }
         }
         for v in ms.iter_mut().chain([&mut plain_am]) {
             if v.len() > 2 {
@@ -309,6 +346,7 @@ macro_rules! measure_argmax {
         let sum_am: usize = bad_am.iter().sum();
         println!("[argmax] text: {}", s.model.tokenizer.decode(&toks).replace('\n', " "));
         println!("[argmax] differences vs plain decode: {sum_am} of {total_checked}");
+        flush_all();
     }};
 }
 
@@ -318,14 +356,34 @@ fn run() -> Result<(), String> {
         return Err("usage: spec_cost <model> <vulkan|hexagon> [dsp_dir] [tokens] [prompt]".into());
     }
     let dsp = a.get(3).map_or(".", String::as_str);
-    let n: usize = a.get(4).and_then(|s| s.parse().ok()).unwrap_or(120);
+    let n: usize = match a.get(4) {
+        Some(s) => s
+            .parse::<usize>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| format!("invalid tokens argument '{s}' (expected positive integer)"))?,
+        None => 120,
+    };
     let prompt = a.get(5).map_or(PROMPT, String::as_str);
     let (batches, order, explicit_batches) = parse_spec_batches()?;
-    let min_rounds: usize = std::env::var("SPEC_ROUNDS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .filter(|&v| v >= 1)
-        .unwrap_or(7);
+    let min_rounds: usize = match std::env::var("SPEC_ROUNDS") {
+        Ok(raw) if !raw.trim().is_empty() => raw
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| format!("invalid SPEC_ROUNDS '{raw}' (expected positive integer)"))?,
+        _ => 7,
+    };
+    let (bench_argmax, bench_argmax_first) = match std::env::var("SPEC_ARGMAX") {
+        Ok(raw) => match raw.trim() {
+            "" | "0" => (false, false),
+            "1" => (true, false),
+            "2" => (true, true),
+            other => return Err(format!("invalid SPEC_ARGMAX '{other}' (expected 0, 1, or 2)")),
+        },
+        Err(_) => (false, false),
+    };
 
     let w = WeightSource::open(Path::new(&a[1]))?;
     let hex = match a[2].as_str() {
@@ -340,9 +398,7 @@ fn run() -> Result<(), String> {
         format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n")
     };
     println!("== {} {} | batches={:?}", a[1], a[2], batches);
-    // SPEC_ARGMAX=2 also runs the greedy path first on a fresh session, then the full-score path on it.
-    let bench_argmax_first = std::env::var("SPEC_ARGMAX").ok().as_deref() == Some("2");
-    let bench_argmax = bench_argmax_first || std::env::var("SPEC_ARGMAX").ok().as_deref() == Some("1");
+    flush_all();
     macro_rules! go {
         ($m:expr, $s:ident $(, $thr:expr)?) => {{
             let m = Arc::new($m);
@@ -355,6 +411,7 @@ fn run() -> Result<(), String> {
         ($m:expr, $s:ident, $print_kern:expr $(, $thr:expr)?) => {{
             let m = Arc::new($m);
             $print_kern(&m);
+            flush_all();
             let ids = m.tokenizer.encode(&text, true);
             let mut s = $s::new(m, MAX_CTX $(, $thr)?)?;
             measure!(s, ids, n, batches, order, explicit_batches, min_rounds);
@@ -388,10 +445,19 @@ fn run() -> Result<(), String> {
                 println!("kernel: vulkan/{} ({})", m.vk.verify_kernel_label(), m.vk.device_name);
             })
         }
-        (ModelArch::Qwen4Moe, true) => go!(Qwen4MoeHexagonModel::load(w, dsp, MAX_CTX)?, Qwen4MoeHexagonSession, 4),
+        (ModelArch::Qwen4Moe, true) => {
+            if bench_argmax {
+                return Err("SPEC_ARGMAX is only supported for dense models".into());
+            }
+            go!(Qwen4MoeHexagonModel::load(w, dsp, MAX_CTX)?, Qwen4MoeHexagonSession, 4)
+        }
         (ModelArch::Qwen4Moe, false) => {
+            if bench_argmax {
+                return Err("SPEC_ARGMAX is only supported for dense models".into());
+            }
             let m = Arc::new(Qwen4MoeVulkanModel::load(w, MAX_CTX)?);
             println!("kernel: vulkan/{} ({})", m.vk.verify_kernel_label(), m.vk.device_name);
+            flush_all();
             let ids = m.tokenizer.encode(&text, true);
             let mut s = Qwen4MoeVulkanSession::new(m, MAX_CTX, 4)?;
             measure!(s, ids, n, batches, order, explicit_batches, min_rounds);
@@ -403,6 +469,7 @@ fn run() -> Result<(), String> {
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
+        flush_all();
         std::process::exit(1);
     }
 }

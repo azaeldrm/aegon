@@ -629,8 +629,8 @@ fn matrix_verify_kernels_match_cpu_and_are_bit_exact() {
     if vk.has_dp4a {
         assert_eq!(
             vk.dp4a_b8_compiled_count(),
-            34,
-            "expected all 34 lazy B=5..16 dp4a pipelines (16 legacy B=5..8 + 18 Q4 lane/tiled/reg N_TB=2..4) to be compiled"
+            22,
+            "expected all 22 lazy B=5..16 dp4a pipelines (16 legacy B=5..8 + 6 Q4 lane N_TB=2..4) to be compiled"
         );
     }
 
