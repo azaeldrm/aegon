@@ -208,6 +208,7 @@ fn run_gpu_handoff_suite(model_path: &str, label: &str, test_cpu: bool) {
                 head_dim: model.cfg.layer_head_dim(l),
                 cap,
                 sliding: is_sliding,
+                format: aegon_core::handoff::KvFormat::F16,
             })
         })
         .collect();

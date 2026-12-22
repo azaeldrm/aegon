@@ -6386,12 +6386,14 @@ impl KvStateHandoff for Qwen35HexagonSession {
                         head_dim: layout.head_dim,
                         cap: self.max_ctx.min(layout.kv_capacity),
                         sliding: false,
+                        format: aegon_core::handoff::KvFormat::F16,
                     }),
                     Qwen35HexLayerOff::SlidingAttn { cap, .. } => Some(VhfLayerSpec {
                         n_kv: layout.n_kv,
                         head_dim: layout.head_dim,
                         cap,
                         sliding: true,
+                        format: aegon_core::handoff::KvFormat::F16,
                     }),
                     Qwen35HexLayerOff::DeltaNet { .. } | Qwen35HexLayerOff::ShortConv { .. } => None,
                 })

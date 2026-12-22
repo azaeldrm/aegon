@@ -3754,6 +3754,7 @@ impl KvStateHandoff for Gemma4HexagonSession {
                         head_dim: d.head_dim,
                         cap: d.cap,
                         sliding: d.sliding,
+                        format: aegon_core::handoff::KvFormat::F16,
                     })
                 })
                 .collect(),

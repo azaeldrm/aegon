@@ -2583,6 +2583,7 @@ impl KvStateHandoff for Gemma4VulkanSession {
                         head_dim: cfg.layer_head_dim(l),
                         cap: layer.kv_cap as usize,
                         sliding: layer.is_sliding,
+                        format: aegon_core::handoff::KvFormat::F16,
                     })
                 })
                 .collect(),

@@ -4520,12 +4520,14 @@ impl KvStateHandoff for Qwen35VulkanSession {
                         head_dim: cfg.head_dim,
                         cap: self.max_ctx,
                         sliding: false,
+                        format: aegon_core::handoff::KvFormat::F16,
                     }),
                     DenseLayerKind::SlidingAttn => Some(VhfLayerSpec {
                         n_kv: cfg.num_key_value_heads,
                         head_dim: cfg.head_dim,
                         cap: sw,
                         sliding: true,
+                        format: aegon_core::handoff::KvFormat::F16,
                     }),
                     DenseLayerKind::DeltaNet | DenseLayerKind::ShortConv => None,
                 })

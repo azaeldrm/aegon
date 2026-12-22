@@ -79,6 +79,71 @@ impl KvLayerF16 {
     }
 }
 
+/// Element format of a backend's KV cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvFormat {
+    /// Hexagon zero-shuffle FP16 (`Vhf`) in transfer views, linear FP16 in [`HandoffState`].
+    #[default]
+    F16,
+    /// `Q8_G32`: same numbers as Vulkan's KV (see "Vulkan Q8_G32 KV layout" below), head-major.
+    Q8G32,
+}
+
+/// One attention KV-producer layer in head-major `Q8_G32`.
+///
+/// `k` / `v` hold `i8` values `[n_kv][cap][head_dim]`; `k_sc` / `v_sc` hold one FP16 `amax` per
+/// 32-element group, `[n_kv][cap][head_dim / 32]`. A slot carries the same bytes as the matching
+/// Vulkan slot-major row, so moving KV between the backends only reorders rows.
+/// Dequant: `x = max(q, -127) / 127 * amax`.
+#[derive(Clone, Debug, Default)]
+pub struct KvLayerQ8 {
+    pub n_kv: usize,
+    pub head_dim: usize,
+    /// Number of slots per head.
+    pub cap: usize,
+    /// Ring buffer (sliding window): position `p` is stored in slot `p % cap`.
+    pub sliding: bool,
+    pub k: Vec<u8>,
+    pub v: Vec<u8>,
+    pub k_sc: Vec<u16>,
+    pub v_sc: Vec<u16>,
+}
+
+impl KvLayerQ8 {
+    pub fn new(n_kv: usize, head_dim: usize, cap: usize, sliding: bool) -> Self {
+        let mut kv = Self::default();
+        kv.reshape(n_kv, head_dim, cap, sliding);
+        kv
+    }
+
+    /// Resize (keeping allocations when the shape is unchanged).
+    pub fn reshape(&mut self, n_kv: usize, head_dim: usize, cap: usize, sliding: bool) {
+        debug_assert_eq!(head_dim % 64, 0, "Q8_G32 KV needs head_dim % 64 == 0");
+        self.n_kv = n_kv;
+        self.head_dim = head_dim;
+        self.cap = cap;
+        self.sliding = sliding;
+        let n = n_kv * cap * head_dim;
+        self.k.resize(n, 0);
+        self.v.resize(n, 0);
+        self.k_sc.resize(n / 32, 0);
+        self.v_sc.resize(n / 32, 0);
+    }
+}
+
+/// Byte layout of one K or V tensor stored as head-major `Q8_G32` in a single buffer region:
+/// `i8` values at offset 0, then the FP16 scales at [`kv_q8_scale_offset`].
+#[inline]
+pub fn kv_q8_scale_offset(n_kv: usize, cap: usize, head_dim: usize) -> usize {
+    (n_kv * cap * head_dim).next_multiple_of(128)
+}
+
+/// Total bytes of one K or V tensor in the layout of [`kv_q8_scale_offset`].
+#[inline]
+pub fn kv_q8_tensor_bytes(n_kv: usize, cap: usize, head_dim: usize) -> usize {
+    kv_q8_scale_offset(n_kv, cap, head_dim) + n_kv * cap * (head_dim / 32) * 2
+}
+
 /// Gated DeltaNet recurrent state of one layer.
 #[derive(Clone, Debug, Default)]
 pub struct RecurrentLayerState {
@@ -91,6 +156,8 @@ pub struct RecurrentLayerState {
 #[derive(Clone, Debug)]
 pub enum LayerState {
     Kv(KvLayerF16),
+    /// `Q8_G32` KV, only written by [`KvStateHandoff::export_state_q8`].
+    KvQ8(KvLayerQ8),
     Recurrent(RecurrentLayerState),
     /// The layer owns no state (e.g. a KV-shared layer when a backend chooses to index every layer).
     None,
@@ -118,6 +185,9 @@ impl HandoffState {
         for l in &self.layers {
             match l {
                 LayerState::Kv(kv) => b += (kv.k.len() + kv.v.len()) * 2,
+                LayerState::KvQ8(kv) => {
+                    b += kv.k.len() + kv.v.len() + (kv.k_sc.len() + kv.v_sc.len()) * 2
+                }
                 LayerState::Recurrent(r) => b += (r.conv.len() + r.s.len()) * 4,
                 LayerState::None => {}
             }
@@ -154,13 +224,15 @@ impl HandoffPhaseTimings {
     }
 }
 
-/// Per-layer KV geometry describing a backend's native Vhf (or target) KV layout.
+/// Per-layer KV geometry and element format describing a backend's native KV layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VhfLayerSpec {
     pub n_kv: usize,
     pub head_dim: usize,
     pub cap: usize,
     pub sliding: bool,
+    /// Format the receiver stores; the exporter must produce exactly this one.
+    pub format: KvFormat,
 }
 
 /// One layer in a direct zero-intermediate-copy Vhf handoff view.
@@ -180,6 +252,21 @@ pub enum VhfLayerRef<'a> {
         sliding: bool,
         k: &'a [u8],
         v: &'a [u8],
+    },
+    /// Head-major `Q8_G32`: `k` / `v` are `i8` `[n_kv][head_stride_slots][head_dim]`, `k_sc` /
+    /// `v_sc` are little-endian FP16 `[n_kv][head_stride_slots][head_dim / 32]`. Slot rules and
+    /// `live_slots` are the same as for `Kv`.
+    KvQ8 {
+        n_kv: usize,
+        head_dim: usize,
+        cap: usize,
+        head_stride_slots: usize,
+        live_slots: usize,
+        sliding: bool,
+        k: &'a [u8],
+        v: &'a [u8],
+        k_sc: &'a [u8],
+        v_sc: &'a [u8],
     },
     /// Gated DeltaNet recurrent state as raw little-endian f32 bytes (`conv` oldest-first,
     /// `s` `[n_v_heads][d_k][d_v]`).
@@ -210,6 +297,9 @@ impl VhfTransferView<'_> {
             match l {
                 VhfLayerRef::Kv { n_kv, head_dim, live_slots, .. } => {
                     b += (2 * (*n_kv) * (*live_slots) * (*head_dim) * 2) as u64;
+                }
+                VhfLayerRef::KvQ8 { n_kv, head_dim, live_slots, .. } => {
+                    b += (2 * (*n_kv) * (*live_slots) * (*head_dim + *head_dim / 16)) as u64;
                 }
                 VhfLayerRef::Recurrent { conv_bytes, s_bytes } => {
                     b += (conv_bytes.len() + s_bytes.len()) as u64;
@@ -283,6 +373,17 @@ pub trait KvStateHandoff {
     fn export_state(&mut self, out: &mut HandoffState) -> Result<(), String>;
     /// Replace this session's state with `st`. On error the session must be left reset or unchanged.
     fn import_state(&mut self, st: &HandoffState) -> Result<(), String>;
+
+    /// Whether [`Self::import_state`] takes [`LayerState::KvQ8`] layers.
+    fn accepts_q8_state(&self) -> bool {
+        false
+    }
+
+    /// Like [`Self::export_state`] with KV layers as [`LayerState::KvQ8`] (no dequantization).
+    /// Returns `Ok(false)`, leaving `out` unspecified, when this backend's KV is not `Q8_G32`.
+    fn export_state_q8(&mut self, _out: &mut HandoffState) -> Result<bool, String> {
+        Ok(false)
+    }
 
     /// Whether this session supports direct Hexagon-native `Vhf` transfer (GPU compute export/import
     /// or direct rpcmem memcpy). Defaults to `false` (falls back to canonical [`HandoffState`]).
@@ -500,6 +601,78 @@ pub fn f16_head_major_to_q8g32(
     }
 }
 
+/// Reorder Vulkan slot-major `Q8_G32` rows of one K or V tensor into head-major `q8_out` / `sc_out`
+/// for `positions`. The output has `dst_cap` slots per head.
+#[allow(clippy::too_many_arguments)]
+pub fn q8g32_slot_to_head_major(
+    q8: &[u32],
+    sc: &[u32],
+    n_kv: usize,
+    hd: usize,
+    src_cap: usize,
+    src_sliding: bool,
+    dst_cap: usize,
+    dst_sliding: bool,
+    positions: std::ops::Range<usize>,
+    q8_out: &mut [u8],
+    sc_out: &mut [u16],
+) {
+    debug_assert_eq!(hd % 64, 0);
+    let (hw, sw) = (hd / 4, hd / 64);
+    for p in positions {
+        let ss = if src_sliding { p % src_cap } else { p };
+        let ds = if dst_sliding { p % dst_cap } else { p };
+        for h in 0..n_kv {
+            let s = (ss * n_kv + h) * hw;
+            let d = (h * dst_cap + ds) * hd;
+            for (w, o) in q8[s..s + hw].iter().zip(q8_out[d..d + hd].chunks_exact_mut(4)) {
+                o.copy_from_slice(&w.to_le_bytes());
+            }
+            let s = (ss * n_kv + h) * sw;
+            let d = (h * dst_cap + ds) * (hd / 32);
+            for (w, o) in sc[s..s + sw].iter().zip(sc_out[d..d + hd / 32].chunks_exact_mut(2)) {
+                o[0] = *w as u16;
+                o[1] = (*w >> 16) as u16;
+            }
+        }
+    }
+}
+
+/// Exact inverse of [`q8g32_slot_to_head_major`].
+#[allow(clippy::too_many_arguments)]
+pub fn q8g32_head_to_slot_major(
+    q8_in: &[u8],
+    sc_in: &[u16],
+    n_kv: usize,
+    hd: usize,
+    src_cap: usize,
+    src_sliding: bool,
+    dst_cap: usize,
+    dst_sliding: bool,
+    positions: std::ops::Range<usize>,
+    q8: &mut [u32],
+    sc: &mut [u32],
+) {
+    debug_assert_eq!(hd % 64, 0);
+    let (hw, sw) = (hd / 4, hd / 64);
+    for p in positions {
+        let ss = if src_sliding { p % src_cap } else { p };
+        let ds = if dst_sliding { p % dst_cap } else { p };
+        for h in 0..n_kv {
+            let s = (h * src_cap + ss) * hd;
+            let d = (ds * n_kv + h) * hw;
+            for (w, i) in q8[d..d + hw].iter_mut().zip(q8_in[s..s + hd].chunks_exact(4)) {
+                *w = u32::from_le_bytes([i[0], i[1], i[2], i[3]]);
+            }
+            let s = (h * src_cap + ss) * (hd / 32);
+            let d = (ds * n_kv + h) * sw;
+            for (w, i) in sc[d..d + sw].iter_mut().zip(sc_in[s..s + hd / 32].chunks_exact(2)) {
+                *w = i[0] as u32 | ((i[1] as u32) << 16);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,6 +733,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn q8_head_major_reorder_is_lossless() {
+        let (n_kv, hd, vk_cap, hex_cap, pos) = (2usize, 128usize, 40usize, 16usize, 53usize);
+        let mut r = Lcg(3);
+        let mut q8: Vec<u32> = (0..vk_cap * n_kv * hd / 4).map(|_| (r.f() * 2e9) as i32 as u32).collect();
+        let mut sc: Vec<u32> = (0..vk_cap * n_kv * hd / 64).map(|_| (r.f() * 2e9) as i32 as u32).collect();
+        let live = pos - hex_cap..pos;
+        let mut kv = KvLayerQ8::new(n_kv, hd, hex_cap, true);
+        q8g32_slot_to_head_major(
+            &q8, &sc, n_kv, hd, vk_cap, true, hex_cap, true, live.clone(), &mut kv.k, &mut kv.k_sc,
+        );
+        // Dequantizing the head-major copy matches the existing FP16 exporter.
+        let mut f16s = vec![0u16; n_kv * hex_cap * hd];
+        q8g32_to_f16_head_major(&q8, &sc, n_kv, hd, vk_cap, true, hex_cap, true, live.clone(), &mut f16s);
+        for (i, &h) in f16s.iter().enumerate() {
+            let amax = f16_to_f32(kv.k_sc[i / 32]);
+            let x = (kv.k[i] as i8).max(-127) as f32 * (amax * (1.0 / 127.0));
+            assert_eq!(f32_to_f16_fast(x), h, "elem {i}");
+        }
+        let (q8_ref, sc_ref) = (q8.clone(), sc.clone());
+        for p in live.clone() {
+            let s = p % vk_cap;
+            q8[s * n_kv * hd / 4..(s + 1) * n_kv * hd / 4].fill(0);
+            sc[s * n_kv * hd / 64..(s + 1) * n_kv * hd / 64].fill(0);
+        }
+        q8g32_head_to_slot_major(
+            &kv.k, &kv.k_sc, n_kv, hd, hex_cap, true, vk_cap, true, live, &mut q8, &mut sc,
+        );
+        assert_eq!((q8, sc), (q8_ref, sc_ref));
+        assert_eq!(kv_q8_tensor_bytes(2, 16, 128), 4096 + 256);
+        assert_eq!(kv_q8_scale_offset(1, 1, 64), 128);
     }
 
     #[test]
