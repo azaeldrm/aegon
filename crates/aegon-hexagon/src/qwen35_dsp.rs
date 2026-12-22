@@ -19,8 +19,7 @@ use aegon_core::handoff::{
     VhfLayerRef, VhfLayerSpec, VhfTransferView,
 };
 use aegon_core::quant::{
-    q3_g32_hi1_offset, q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset,
-    q4_g32_total_bytes, quantize_act_q8_g32,
+    q3_g32_hi1_offset, q3_g32_scales_offset, q4_g32_scales_offset, quantize_act_q8_g32,
 };
 use aegon_core::tokenizer::AegonTokenizer;
 use aegon_core::vision::{PrefillRow, PrefillSpan, RopePos, flatten_spans, mrope_axis, spans_len};
@@ -30,15 +29,20 @@ use crate::{grow_zeroed, rmsnorm_exact as rmsnorm};
 use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
+use crate::qwen35_moe_aegon::{
+    Qwen35BudgetEnv, Qwen35HexagonBudgetReport, budget_report_from_plan,
+    build_qwen35_aegon_expert_cache, build_qwen35_moe_step_desc, build_qwen35_prefill_moe_desc,
+    compute_q35_moe_max_prefill_batch_for_cache, inspect_qwen35_moe_layer_experts,
+    plan_qwen35_moe_cache_with,
+};
 use crate::qwen4_moe_dsp::{
-    EXP_FMT_Q3_STRIPE, EXP_FMT_Q4_STRIPE, ExpertNames, HexagonExpertCache,
-    MAX_BATCH_LOOKAHEAD_EXPERTS, MoeExpertStore, Q4_LAYER_FLAG_KV_FP16, Q4_LAYER_FLAG_NO_QK_NORM,
-    Q4_LAYER_FLAG_NO_SHEXP_GATE, Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS, Q4_LAYER_FLAG_SHORTCONV,
-    Q4_LAYER_FLAG_STD_RESIDUAL, Q4_LAYER_FLAG_UNGATED_ATTN, Q4_PREFILL_MAX_B,
-    Q4_PREFILL_MISS_CHUNK, Q4P_FLAG_EXP_DN_Q4_STRIPE, Q4P_FLAG_EXP_Q3_STRIPE,
-    Q4P_FLAG_EXP_Q4_STRIPE, Qwen4ExpGroup, Qwen4LayerDesc, Qwen4MoeStepDesc, Qwen4PrefillDesc,
-    Qwen4RouteOut, open_step_link_raw, run_miss_jobs, run_miss_jobs_in_scope, run_miss_jobs_opt,
-    run_miss_jobs_opt_in_scope, sync_miss_ptrs_fastrpc,
+    ExpertNames, HexagonExpertCache, MAX_BATCH_LOOKAHEAD_EXPERTS, MoeExpertStore,
+    Q4_LAYER_FLAG_KV_FP16, Q4_LAYER_FLAG_NO_QK_NORM, Q4_LAYER_FLAG_NO_SHEXP_GATE,
+    Q4_LAYER_FLAG_ROUTER_SIGMOID_BIAS, Q4_LAYER_FLAG_SHORTCONV, Q4_LAYER_FLAG_STD_RESIDUAL,
+    Q4_LAYER_FLAG_UNGATED_ATTN, Q4_PREFILL_MAX_B, Q4_PREFILL_MISS_CHUNK, Qwen4ExpGroup,
+    Qwen4LayerDesc, Qwen4MoeStepDesc, Qwen4PrefillDesc, Qwen4RouteOut, StepExpertItem,
+    expert_dtype_label, open_step_link_raw, run_miss_jobs_dio, run_miss_jobs_in_scope_dio,
+    run_miss_jobs_opt_dio, run_miss_jobs_opt_in_scope_dio, sync_miss_ptrs_fastrpc_per_slot,
 };
 use crate::step_link::{METHOD_STEP_LINK_SERVE, StepLink, StepLinkMem, cache_write_back};
 use crate::{
@@ -1877,6 +1881,8 @@ pub struct Qwen35HexagonModel {
     restore_entries: Vec<Qwen35RestoreEntry>,
     sliding_restore_layers: Vec<SlidingRestoreLayer>,
     static_mapped_bytes: u64,
+    model_pinned_bytes: u64,
+    mem_avail_at_load: Option<u64>,
     aux_tap_tracker: AuxTapOwnerTracker,
     final_norm: Vec<f32>,
     inv_freq: Vec<f32>,
@@ -1892,6 +1898,14 @@ unsafe impl Sync for Qwen35HexagonModel {}
 /// KV/recurrent state, verify snapshots, `StepLinkMem`, and MoE expert cache).
 /// Performs zero FastRPC or `rpcmem` allocations.
 pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> Result<u64, String> {
+    planned_qwen35_hexagon_budget_report(weights, max_ctx).map(|r| r.total_planned_bytes)
+}
+
+/// Metadata-only pinned-memory and expert-pool breakdown for `Qwen35` (including MiniCPM5-15B).
+pub fn planned_qwen35_hexagon_budget_report(
+    weights: &WeightSource,
+    max_ctx: usize,
+) -> Result<Qwen35HexagonBudgetReport, String> {
     let cfg = weights.load_qwen35_config()?;
     validate_qwen35_hexagon_config(&cfg)?;
     validate_qwen35_hexagon_norm_quant_tails(&cfg, weights)?;
@@ -2013,10 +2027,10 @@ pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
     }
 
     let mut moe_max_expert_bytes = 0usize;
+    let mut moe_expert_names = Vec::new();
     if has_moe {
         let moe = cfg.moe.as_ref().unwrap();
         let sh_inter = moe.shared_intermediate;
-        let exp_inter = moe.expert_intermediate;
         let mut mstart = dense_layer_end;
         while mstart < cfg.num_hidden_layers {
             let mend = (mstart + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
@@ -2054,25 +2068,17 @@ pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
                     alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_up_shexp.weight"), sh_inter, hs)?;
                     alloc_dsp_mat(weights, &mut cursor, &format!("{p}.ffn_down_shexp.weight"), hs, sh_inter)?;
                 }
-                let gt = weights.aegon_expert_tensor(&format!("{p}.ffn_gate_exps.weight"))?;
-                let ut = weights.aegon_expert_tensor(&format!("{p}.ffn_up_exps.weight"))?;
-                let dt_exp = weights.aegon_expert_tensor(&format!("{p}.ffn_down_exps.weight"))?;
-                let exp_bytes = |dt: DType, rows: usize, cols: usize| -> Result<usize, String> {
-                    match dt {
-                        DType::Q4G32 => Ok(q4_g32_total_bytes(rows, cols)),
-                        DType::Q3G32 => Ok(q3_g32_total_bytes(rows, cols)),
-                        other => Err(format!(
-                            "Hexagon GqaDense+MoE supports Q3_G32 and Q4_G32 experts, got {other:?}"
-                        )),
-                    }
-                };
-                let gb = exp_bytes(gt.dtype, exp_inter, hs)?;
-                let ub = exp_bytes(ut.dtype, exp_inter, hs)?;
-                let db = exp_bytes(dt_exp.dtype, hs, exp_inter)?;
-                moe_max_expert_bytes = moe_max_expert_bytes.max(gb + ub + db);
+                let en = inspect_qwen35_moe_layer_experts(weights, &cfg, moe, l)?;
+                moe_max_expert_bytes = moe_max_expert_bytes.max(en.max_payload_bytes());
+                moe_expert_names.push(en);
             }
             total_slab_bytes = total_slab_bytes.saturating_add(align_up(cursor, 4096));
             mstart = mend;
+        }
+        if moe_expert_names.iter().all(|en| en.is_aegon()) {
+            moe_max_expert_bytes = moe_max_expert_bytes
+                .max(weights.max_expert_bytes())
+                .max(weights.max_expert_padded_bytes());
         }
     }
 
@@ -2112,45 +2118,25 @@ pub fn planned_qwen35_hexagon_bytes(weights: &WeightSource, max_ctx: usize) -> R
 
     if has_moe {
         let moe = cfg.moe.as_ref().unwrap();
-        let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
-        let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
-        let slot_stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
-        let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
-        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
-        let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
-        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
-        let free_va = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
-            .saturating_sub(static_mapped.saturating_add(RUNTIME_VA_HEADROOM));
-        let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
-        let desired = explicit
-            .unwrap_or(free_va)
-            .max(slot_stride)
-            .min(free_va)
-            .min(max_model_bytes);
-        let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
-            desired,
-            explicit,
+        let env = Qwen35BudgetEnv::from_live(None);
+        let plan = plan_qwen35_moe_cache_with(
+            &cfg,
+            moe,
+            &moe_expert_names,
+            moe_max_expert_bytes,
             static_mapped,
-            floor_bytes,
-            aegon_core::mem_guard::read_mem_available_bytes(),
-            aegon_core::mem_guard::mem_margin_bytes(),
+            static_mapped,
+            env,
         );
-        let (full_slabs, per_slab, rem_slots) = crate::qwen4_moe_dsp::plan_expert_cache_slabs_for_va(
-            clamped.budget_bytes as usize,
-            slot_stride as usize,
-            total_model_experts,
-        );
-        let planned_slots = full_slabs.saturating_mul(per_slab).saturating_add(rem_slots);
-        let effective_slots = planned_slots.max(1);
-        let cache_bytes = (effective_slots as u64).saturating_mul(slot_stride);
-        Ok(static_mapped.saturating_add(cache_bytes))
+        Ok(budget_report_from_plan(static_mapped, Some(&plan)))
     } else {
-        Ok(static_mapped)
+        Ok(budget_report_from_plan(static_mapped, None))
     }
 }
 
 impl Qwen35HexagonModel {
     pub fn load(weights: WeightSource, dsp_dir: &str, max_ctx: usize) -> Result<Self, String> {
+        let mem_avail_at_load = aegon_core::mem_guard::read_mem_available_bytes();
         let cfg = weights.load_qwen35_config()?;
         validate_qwen35_hexagon_config(&cfg)?;
         let planned = planned_qwen35_hexagon_bytes(&weights, max_ctx)?;
@@ -2510,7 +2496,6 @@ impl Qwen35HexagonModel {
             let moe = cfg.moe.as_ref().unwrap();
             let hs = cfg.hidden_size;
             let sh_inter = moe.shared_intermediate;
-            let exp_inter = moe.expert_intermediate;
             let mut mstart = dense_layer_end;
             while mstart < cfg.num_hidden_layers {
                 let mend = (mstart + LAYERS_PER_SLAB).min(cfg.num_hidden_layers);
@@ -2692,72 +2677,10 @@ impl Qwen35HexagonModel {
                         pack_had_log2(&mut d.had_log2_pack, 3, sd_had);
                     }
 
-                    // Inspect 3D .aegon routed experts (supports mixed Q3_G32 & Q4_G32 per layer).
-                    let gate_name = format!("{p}.ffn_gate_exps.weight");
-                    let up_name = format!("{p}.ffn_up_exps.weight");
-                    let down_name = format!("{p}.ffn_down_exps.weight");
-                    let gt = weights.aegon_expert_tensor(&gate_name)?;
-                    let ut = weights.aegon_expert_tensor(&up_name)?;
-                    let dt_exp = weights.aegon_expert_tensor(&down_name)?;
-
-                    let inspect_exp = |name: &str, t: &aegon_core::weights::AegonExpertTensor<'_>, rows: usize, cols: usize| -> Result<(u32, usize), String> {
-                        if t.num_experts != moe.num_experts || t.rows != rows || t.cols != cols {
-                            return Err(format!(
-                                "Hexagon MoE expert '{name}' shape [{}, {}, {}] != [{}, {}, {}]",
-                                t.num_experts, t.rows, t.cols, moe.num_experts, rows, cols
-                            ));
-                        }
-                        if t.had_log2 != 0 {
-                            return Err(format!(
-                                "Hexagon Q3/Q4 MoE expert '{name}' does not support Hadamard rotation (had_log2={})",
-                                t.had_log2
-                            ));
-                        }
-                        match t.dtype {
-                            DType::Q4G32 => Ok((EXP_FMT_Q4_STRIPE, q4_g32_total_bytes(rows, cols))),
-                            DType::Q3G32 => {
-                                if cols % 512 != 0 {
-                                    return Err(format!(
-                                        "Hexagon Q3_G32 MoE expert '{name}' requires cols % 512 == 0, got {cols}"
-                                    ));
-                                }
-                                Ok((EXP_FMT_Q3_STRIPE, q3_g32_total_bytes(rows, cols)))
-                            }
-                            other => Err(format!(
-                                "Hexagon GqaDense+MoE supports Q3_G32 and Q4_G32 experts, got {other:?} in '{name}'"
-                            )),
-                        }
-                    };
-                    let (g_fmt, gate_bytes) = inspect_exp(&gate_name, &gt, exp_inter, hs)?;
-                    let (u_fmt, up_bytes) = inspect_exp(&up_name, &ut, exp_inter, hs)?;
-                    let (d_fmt, down_bytes) = inspect_exp(&down_name, &dt_exp, hs, exp_inter)?;
-                    if g_fmt != u_fmt {
-                        return Err(format!(
-                            "Hexagon MoE layer {l}: gate ({g_fmt}) and up ({u_fmt}) expert dtypes must match"
-                        ));
-                    }
-                    moe_max_expert_bytes = moe_max_expert_bytes.max(gate_bytes + up_bytes + down_bytes);
-                    moe_expert_names.push(ExpertNames {
-                        is_aegon_q2g32: false,
-                        is_aegon_q2g64: false,
-                        is_aegon_3d: true,
-                        aegon_homo_dtype: None,
-                        aegon_mixed_dtypes: None,
-                        exp_fmt: g_fmt,
-                        down_fmt: d_fmt,
-                        hs,
-                        inter: exp_inter,
-                        exps_had_log2: 0,
-                        gate: gate_name,
-                        up: up_name,
-                        down: down_name,
-                        gate_is_q4k: false,
-                        up_is_q4k: false,
-                        down_is_q4k: false,
-                        gate_bytes,
-                        up_bytes,
-                        down_bytes,
-                    });
+                    // Inspect routed experts (new 4 KiB-aligned .aegon 2D or legacy 3D Q3_G32/Q4_G32).
+                    let en = inspect_qwen35_moe_layer_experts(&weights, &cfg, moe, l)?;
+                    moe_max_expert_bytes = moe_max_expert_bytes.max(en.max_payload_bytes());
+                    moe_expert_names.push(en);
 
                     mdescs.push(d);
                 }
@@ -2771,6 +2694,11 @@ impl Qwen35HexagonModel {
                     descs: mdescs,
                 });
                 mstart = mend;
+            }
+            if moe_expert_names.iter().all(|en| en.is_aegon()) {
+                moe_max_expert_bytes = moe_max_expert_bytes
+                    .max(weights.max_expert_bytes())
+                    .max(weights.max_expert_padded_bytes());
             }
             let min_slots = (moe.top_k * 2).max(32) as u64;
             let slot_stride = align_up((moe_max_expert_bytes + 128) as u64, 4096);
@@ -2798,7 +2726,8 @@ impl Qwen35HexagonModel {
             }
         };
         let stripe_on = hvx_stripe_enabled(init_out[1]);
-        if has_moe && !stripe_on {
+        let has_3d_moe = moe_expert_names.iter().any(|en| en.is_aegon_3d);
+        if has_3d_moe && !stripe_on {
             rpc.close(dsp_handle);
             return Err(
                 "Hexagon Q3/Q4 MoE requires VTCM striped HVX kernels (VTCM >= 6.5 MB and AEGON_HVX_NO_STRIPE unset)"
@@ -2993,18 +2922,18 @@ impl Qwen35HexagonModel {
                     let is_sc = (d.layer_flags & Q4_LAYER_FLAG_SHORTCONV) != 0;
                     let dtypes = d.mat_dtypes;
                     if is_sc {
-                        pack_mat_striped(&mut d.mat_dtypes, 0, should_stripe_mat(mat_dtype_at(dtypes, 0), 3 * hs, hs));
-                        pack_mat_striped(&mut d.mat_dtypes, 3, should_stripe_mat(mat_dtype_at(dtypes, 3), hs, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 0), 3 * hs, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 3), hs, hs));
                     } else {
-                        pack_mat_striped(&mut d.mat_dtypes, 0, should_stripe_mat(mat_dtype_at(dtypes, 0), q_rows, hs));
-                        pack_mat_striped(&mut d.mat_dtypes, 1, should_stripe_mat(mat_dtype_at(dtypes, 1), kv_dim, hs));
-                        pack_mat_striped(&mut d.mat_dtypes, 2, should_stripe_mat(mat_dtype_at(dtypes, 2), kv_dim, hs));
-                        pack_mat_striped(&mut d.mat_dtypes, 3, should_stripe_mat(mat_dtype_at(dtypes, 3), hs, q_dim));
+                        pack_mat_striped(&mut d.mat_dtypes, 0, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 0), q_rows, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 1, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 1), kv_dim, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 2, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 2), kv_dim, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 3, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 3), hs, q_dim));
                     }
                     if sh_inter > 0 {
-                        pack_mat_striped(&mut d.mat_dtypes, 4, should_stripe_mat(mat_dtype_at(dtypes, 4), sh_inter, hs));
-                        pack_mat_striped(&mut d.mat_dtypes, 5, should_stripe_mat(mat_dtype_at(dtypes, 5), sh_inter, hs));
-                        pack_mat_striped(&mut d.mat_dtypes, 6, should_stripe_mat(mat_dtype_at(dtypes, 6), hs, sh_inter));
+                        pack_mat_striped(&mut d.mat_dtypes, 4, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 4), sh_inter, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 5, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 5), sh_inter, hs));
+                        pack_mat_striped(&mut d.mat_dtypes, 6, stripe_on && should_stripe_mat(mat_dtype_at(dtypes, 6), hs, sh_inter));
                     }
 
                     let md = d.mat_dtypes;
@@ -3235,6 +3164,9 @@ impl Qwen35HexagonModel {
             snap_total_bytes,
             has_moe,
         );
+        let model_pinned_bytes = total_slab_bytes
+            .saturating_add(lm_head_size as u64)
+            .saturating_add(meta_size as u64);
 
         Ok(Self {
             weights,
@@ -3267,6 +3199,8 @@ impl Qwen35HexagonModel {
             restore_entries,
             sliding_restore_layers,
             static_mapped_bytes,
+            model_pinned_bytes,
+            mem_avail_at_load,
             aux_tap_tracker: AuxTapOwnerTracker::new(),
             final_norm,
             inv_freq,
@@ -3540,6 +3474,7 @@ fn fill_qwen35_aux_batch(
 struct Qwen35MoeSessionState {
     expert_cache: HexagonExpertCache,
     cache_budget_bytes: usize,
+    va_reserve_bytes: usize,
     step_link: Option<StepLink>,
     step_link_mem: Option<(*mut u8, u64)>,
     lookahead_enabled: bool,
@@ -3560,51 +3495,84 @@ impl Qwen35MoeSessionState {
         let moe = &moe_data.moe_cfg;
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
-        // Reserve 16 MiB headroom above static mapped buffers for aux_tap / runtime RPC buffers,
-        // and clamp the expert cache to available system RAM (avail - margin) when memory is tight.
-        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
-        let free_va_bytes = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
-            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM));
-        let slot_stride = align_up((moe_data.max_expert_bytes + 128) as u64, 4096);
-        let floor_slots = (moe.top_k * 2).max(32).min(total_model_experts.max(1));
-        let floor_bytes = (floor_slots as u64).saturating_mul(slot_stride);
-        let max_model_bytes = (total_model_experts as u64).saturating_mul(slot_stride);
-        let explicit = aegon_core::mem_guard::explicit_moe_cache_bytes();
-        let desired = explicit
-            .unwrap_or(free_va_bytes)
-            .max(slot_stride)
-            .min(free_va_bytes)
-            .min(max_model_bytes);
-        let snap_bytes = if model.snap_step_stride > 0 {
-            align_up(((model.max_verify_batch - 1) * model.snap_step_stride) as u64, 4096)
-        } else {
-            0
+
+        // Map StepLinkMem BEFORE expert cache slabs (737e722) so all session-lifetime static
+        // buffers are placed in 32-bit CDSP VA before the cache takes slabs.
+        let (step_link, step_link_mem) = match open_step_link_raw(&model.rpc, model.dsp_handle) {
+            Ok((link, mem)) => (Some(link), Some(mem)),
+            Err(_) => (None, None),
         };
-        let unalloc_static = snap_bytes
-            .saturating_add(align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096));
-        let clamped = aegon_core::mem_guard::clamp_moe_cache_budget(
-            desired,
-            explicit,
-            unalloc_static,
-            floor_bytes,
-            aegon_core::mem_guard::read_mem_available_bytes(),
-            aegon_core::mem_guard::mem_margin_bytes(),
+
+        let all_aegon = !moe_data.expert_names.is_empty()
+            && moe_data.expert_names.iter().all(|en| en.is_aegon());
+        let already_pinned = model
+            .model_pinned_bytes
+            .saturating_add(model.state_total_bytes as u64)
+            .saturating_add(if step_link_mem.is_some() {
+                align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096)
+            } else {
+                0
+            });
+        let live_avail = aegon_core::mem_guard::read_mem_available_bytes();
+        let eff_mem_avail = match (model.mem_avail_at_load, live_avail) {
+            (Some(at_load), Some(live)) => Some(at_load.min(live.saturating_add(already_pinned))),
+            (Some(at_load), None) => Some(at_load),
+            (None, Some(live)) => Some(live.saturating_add(already_pinned)),
+            (None, None) => None,
+        };
+        let env = Qwen35BudgetEnv::from_live(eff_mem_avail);
+        let plan = plan_qwen35_moe_cache_with(
+            cfg,
+            moe,
+            &moe_data.expert_names,
+            moe_data.max_expert_bytes,
+            model.static_mapped_bytes,
+            model.static_mapped_bytes,
+            env,
         );
-        if let Some((req, actual)) = clamped.explicit_clamped {
+        if let Some((req, actual)) = plan.explicit_clamped {
             aegon_core::mem_guard::warn_clamped_moe_cache(req, actual);
         }
-        let cache_budget_bytes = clamped.budget_bytes as usize;
-        let expert_cache = HexagonExpertCache::new_with_max_va(
-            Arc::clone(&model.rpc),
-            model.dsp_handle,
-            cfg.num_hidden_layers,
-            moe.num_experts,
-            moe.top_k,
-            moe_data.max_expert_bytes,
-            Some(cache_budget_bytes),
-            total_model_experts,
-        )?;
-        if crate::dense_profile_enabled() {
+        let cache_budget_bytes = plan.cache_budget_bytes;
+        let va_reserve_bytes = plan.va_reserve_bytes;
+
+        let expert_cache_res = if all_aegon {
+            build_qwen35_aegon_expert_cache(
+                Arc::clone(&model.rpc),
+                model.dsp_handle,
+                &model.weights,
+                cfg,
+                moe,
+                &moe_data.expert_names,
+                &plan,
+            )
+        } else {
+            HexagonExpertCache::new_with_max_va(
+                Arc::clone(&model.rpc),
+                model.dsp_handle,
+                cfg.num_hidden_layers,
+                moe.num_experts,
+                moe.top_k,
+                moe_data.max_expert_bytes,
+                Some(cache_budget_bytes),
+                total_model_experts,
+            )
+        };
+        let expert_cache = match expert_cache_res {
+            Ok(c) => c,
+            Err(e) => {
+                drop(step_link);
+                if let Some((ptr, va)) = step_link_mem {
+                    let sz = std::mem::size_of::<StepLinkMem>();
+                    if va != 0 {
+                        model.rpc.unmap_static(va, sz);
+                    }
+                    model.rpc.free_rpcmem(ptr);
+                }
+                return Err(e);
+            }
+        };
+        if crate::dense_profile_enabled() && expert_cache.two_pool_info().is_none() {
             let slots = expert_cache.slot_count();
             let pct = if total_model_experts > 0 {
                 100.0 * (slots as f64) / (total_model_experts as f64)
@@ -3617,10 +3585,6 @@ impl Qwen35MoeSessionState {
                 cache_budget_bytes as f64 / (1024.0 * 1024.0),
             );
         }
-        let (step_link, step_link_mem) = match open_step_link_raw(&model.rpc, model.dsp_handle) {
-            Ok((link, mem)) => (Some(link), Some(mem)),
-            Err(_) => (None, None),
-        };
         let lookahead_enabled = std::env::var("AEGON_MOE_LOOKAHEAD")
             .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
             .unwrap_or(true);
@@ -3634,15 +3598,12 @@ impl Qwen35MoeSessionState {
             .and_then(|s| s.parse().ok())
             .unwrap_or(Q4_PREFILL_MAX_B)
             .clamp(1, Q4_PREFILL_MAX_B);
-        let max_prefill_batch = compute_q35_moe_max_prefill_batch(
-            cfg,
-            moe,
-            expert_cache.slot_count(),
-            requested_b,
-        );
+        let max_prefill_batch =
+            compute_q35_moe_max_prefill_batch_for_cache(cfg, moe, &expert_cache, requested_b);
         Ok(Self {
             expert_cache,
             cache_budget_bytes,
+            va_reserve_bytes,
             step_link,
             step_link_mem,
             lookahead_enabled,
@@ -3702,13 +3663,12 @@ impl Qwen35MoeSessionState {
         moe_data: &Qwen35MoeModelData,
         drafter_va_bytes: usize,
     ) -> Result<usize, String> {
-        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
         let cfg = &model.cfg;
         let moe = &moe_data.moe_cfg;
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
         let max_cache_and_drafter = HEXAGON_MAX_MAPPED_RPCMEM_BYTES
-            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM))
+            .saturating_sub(model.static_mapped_bytes.saturating_add(self.va_reserve_bytes as u64))
             as usize;
         let current_free = max_cache_and_drafter.saturating_sub(self.expert_cache.total_bytes());
         let release_needed = drafter_va_bytes.saturating_sub(current_free);
@@ -3724,10 +3684,10 @@ impl Qwen35MoeSessionState {
             min_slots,
             total_model_experts,
         );
-        self.max_prefill_batch = compute_q35_moe_max_prefill_batch(
+        self.max_prefill_batch = compute_q35_moe_max_prefill_batch_for_cache(
             cfg,
             moe,
-            self.expert_cache.slot_count(),
+            &self.expert_cache,
             self.requested_prefill_b,
         );
         if had_step_link {
@@ -3736,30 +3696,29 @@ impl Qwen35MoeSessionState {
         res
     }
 
-    /// Restore expert-cache VA up to the full `HEXAGON_MAX_MAPPED_RPCMEM_BYTES - static - 16 MiB`
+    /// Restore expert-cache VA up to the full `HEXAGON_MAX_MAPPED_RPCMEM_BYTES - static - va_reserve`
     /// budget (e.g. after a drafter fails to load or is detached).
     fn restore_drafter_va(
         &mut self,
         model: &Qwen35HexagonModel,
         moe_data: &Qwen35MoeModelData,
     ) -> usize {
-        const RUNTIME_VA_HEADROOM: u64 = 16 * 1024 * 1024;
         let cfg = &model.cfg;
         let moe = &moe_data.moe_cfg;
         let n_moe_layers = cfg.num_hidden_layers.saturating_sub(moe.first_moe_layer);
         let total_model_experts = n_moe_layers.saturating_mul(moe.num_experts);
         let target_max_va = (HEXAGON_MAX_MAPPED_RPCMEM_BYTES
-            .saturating_sub(model.static_mapped_bytes.saturating_add(RUNTIME_VA_HEADROOM))
+            .saturating_sub(model.static_mapped_bytes.saturating_add(self.va_reserve_bytes as u64))
             as usize)
             .min(self.cache_budget_bytes);
         let had_step_link = self.step_link.take().is_some();
         let added =
             self.expert_cache
                 .restore_va(model.dsp_handle, target_max_va, total_model_experts);
-        self.max_prefill_batch = compute_q35_moe_max_prefill_batch(
+        self.max_prefill_batch = compute_q35_moe_max_prefill_batch_for_cache(
             cfg,
             moe,
-            self.expert_cache.slot_count(),
+            &self.expert_cache,
             self.requested_prefill_b,
         );
         if had_step_link {
@@ -3768,7 +3727,11 @@ impl Qwen35MoeSessionState {
         added
     }
 
-    fn shutdown(&mut self, rpc: &FastRpc) {
+    fn shutdown(&mut self, rpc: &FastRpc, profile: bool) {
+        let st = self.expert_cache.stats();
+        let tp_stats = self.expert_cache.two_pool_stats();
+        let dio_stats = self.expert_cache.direct_io_stats();
+        let t2_stats = self.expert_cache.ram_tier_stats();
         self.expert_cache.drain_prefetches();
         // Stop DSP step_link worker before unmapping the mailbox rpcmem.
         self.step_link.take();
@@ -3778,6 +3741,50 @@ impl Qwen35MoeSessionState {
                 rpc.unmap_static(va, sz);
             }
             rpc.free_rpcmem(ptr);
+        }
+        if profile && (st.hits + st.misses) > 0 {
+            if let Some((dts, caps, pbytes, cs)) = tp_stats {
+                eprintln!(
+                    "[qwen35-moe Profile] two-pool: {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={}) | {}={:.1}% ({}/{}, {} slots / {:.1} MiB, evict={})",
+                    expert_dtype_label(dts[0]),
+                    cs[0].hit_rate() * 100.0,
+                    cs[0].hits,
+                    cs[0].hits + cs[0].misses,
+                    caps[0],
+                    pbytes[0] as f64 / (1024.0 * 1024.0),
+                    cs[0].evictions,
+                    expert_dtype_label(dts[1]),
+                    cs[1].hit_rate() * 100.0,
+                    cs[1].hits,
+                    cs[1].hits + cs[1].misses,
+                    caps[1],
+                    pbytes[1] as f64 / (1024.0 * 1024.0),
+                    cs[1].evictions,
+                );
+            }
+            if let Some((path_label, dio)) = dio_stats {
+                eprintln!(
+                    "[aegon-dio qwen35-dsp] path={} direct_reads={} bounce_reads={} buffered_reads={} bytes={} ({:.1} MiB)",
+                    path_label,
+                    dio.direct_reads,
+                    dio.bounce_reads,
+                    dio.buffered_reads,
+                    dio.bytes_read,
+                    dio.bytes_read as f64 / (1024.0 * 1024.0),
+                );
+            }
+            if let Some(t2) = t2_stats {
+                eprintln!(
+                    "[aegon-t2 qwen35-dsp] hits={} misses={} ({:.1}%) demotions={} evictions={} resident={:.1} MiB (peak={:.1} MiB)",
+                    t2.hits,
+                    t2.misses,
+                    t2.hit_rate() * 100.0,
+                    t2.demotions,
+                    t2.evictions,
+                    t2.bytes_resident as f64 / (1024.0 * 1024.0),
+                    t2.peak_bytes_resident as f64 / (1024.0 * 1024.0),
+                );
+            }
         }
     }
 
@@ -3793,6 +3800,7 @@ impl Qwen35MoeSessionState {
         want_lookahead: bool,
         route_out: &mut Qwen4RouteOut,
     ) -> Result<(), String> {
+        self.pause_step_link()?;
         let mut desc = moe_data.layer_descs[rel_layer];
         desc.pos = pos as u32;
         desc.state_dsp_va = state_dsp_va as u32;
@@ -3874,6 +3882,7 @@ impl Qwen35MoeSessionState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_moe_step(
         &mut self,
         model: &Qwen35HexagonModel,
@@ -3883,19 +3892,30 @@ impl Qwen35MoeSessionState {
         h_out: &mut [f32],
         miss_ptrs: &[usize],
         miss_vas: &[u32],
-        miss_sync_len: usize,
+        miss_sync_lens: &[usize],
+        miss_slot_strides: &[usize],
         next_route: &mut Qwen4RouteOut,
         stats: &mut [u64; 4],
     ) -> Result<(), String> {
+        debug_assert_eq!(miss_ptrs.len(), miss_sync_lens.len());
+        debug_assert_eq!(miss_vas.len(), miss_sync_lens.len());
+        debug_assert_eq!(miss_slot_strides.len(), miss_sync_lens.len());
         let hs = model.cfg.hidden_size;
         if let Some(link) = self.step_link.as_mut() {
-            for &p in miss_ptrs {
-                cache_write_back(p as *const u8, miss_sync_len);
+            for (&p, &sync_len) in miss_ptrs.iter().zip(miss_sync_lens) {
+                cache_write_back(p as *const u8, sync_len);
             }
             let aux_arr: &[f32; 128] = aux_buf[..128]
                 .try_into()
                 .map_err(|_| "aux_buf shorter than 128 floats")?;
-            link.post(method, step.as_bytes(), aux_arr, miss_vas, miss_sync_len)?;
+            link.post_with_sync_lens(
+                method,
+                step.as_bytes(),
+                aux_arr,
+                miss_vas,
+                miss_sync_lens,
+                miss_slot_strides,
+            )?;
             let h_dst = match step.return_h_streams {
                 1 => &mut h_out[..hs],
                 2 => &mut self.lookahead_hidden[..hs],
@@ -3906,11 +3926,16 @@ impl Qwen35MoeSessionState {
         }
 
         // FastRPC fallback: enforce n_in + n_out <= 16 (n_out = 3, base n_in = 2 => <= 11 inline syncs).
-        let inline_ptrs = if miss_ptrs.len() > 11 {
-            sync_miss_ptrs_fastrpc(&model.rpc, model.dsp_handle, miss_ptrs, miss_sync_len)?;
-            &[][..]
+        let (inline_ptrs, inline_lens): (&[usize], &[usize]) = if miss_ptrs.len() > 11 {
+            sync_miss_ptrs_fastrpc_per_slot(
+                &model.rpc,
+                model.dsp_handle,
+                miss_ptrs,
+                miss_sync_lens,
+            )?;
+            (&[], &[])
         } else {
-            miss_ptrs
+            (miss_ptrs, miss_sync_lens)
         };
 
         let mut dummy_h = [0.0f32; 1];
@@ -3927,11 +3952,11 @@ impl Qwen35MoeSessionState {
                 n_len: 128 * 4,
             },
         });
-        for &mp in inline_ptrs {
+        for (&mp, &sync_len) in inline_ptrs.iter().zip(inline_lens) {
             args.push(RemoteArg {
                 buf: RemoteBuf {
                     pv: mp as *mut c_void,
-                    n_len: miss_sync_len,
+                    n_len: sync_len,
                 },
             });
         }
@@ -4030,7 +4055,6 @@ impl Qwen35MoeSessionState {
 
             let en = &moe_data.expert_names[rel];
             let slot_stride = self.expert_cache.slot_stride();
-            let miss_sync_len = (en.gate_bytes + en.up_bytes + en.down_bytes + 128).min(slot_stride);
 
             let plan = self.expert_cache.plan_decode_layer(
                 &model.weights,
@@ -4059,31 +4083,14 @@ impl Qwen35MoeSessionState {
 
             let can_fuse_next = rel + 1 < n_moe;
             let want_next_lookahead = can_fuse_next && self.lookahead_enabled && (rel + 2 < n_moe);
-            let make_base_step = |k_len: usize, items: &[(u32, f32, u8)], with_next: bool| {
-                let mut s = Qwen4MoeStepDesc {
-                    top_k: k_len as u32,
-                    hs: hs as u32,
-                    hc: 1,
-                    inter: moe.expert_intermediate as u32,
-                    gate_bytes: en.gate_bytes as u32,
-                    up_bytes: en.up_bytes as u32,
-                    gate_is_q4k: en.exp_fmt,
-                    up_is_q4k: en.exp_fmt,
-                    down_is_q4k: en.down_fmt,
-                    has_next_layer: 0,
-                    return_h_streams: 0,
-                    exps_had_log2: 0,
-                    total_top_k: top_k as u32,
-                    exp_dsp_va: [0; 16],
-                    top_w: [0.0; 16],
-                    exp_slot: [0; 16],
-                    next_layer: Qwen4LayerDesc::default(),
-                };
-                for (i, &(va, w, slot_k)) in items.iter().enumerate() {
-                    s.exp_dsp_va[i] = va;
-                    s.top_w[i] = w;
-                    s.exp_slot[i] = slot_k;
-                }
+            let make_base_step = |items: &[StepExpertItem], with_next: bool| {
+                let mut s = build_qwen35_moe_step_desc(
+                    en,
+                    hs,
+                    moe.expert_intermediate,
+                    top_k,
+                    items,
+                );
                 if with_next {
                     if can_fuse_next {
                         s.has_next_layer = 1;
@@ -4101,35 +4108,61 @@ impl Qwen35MoeSessionState {
             };
 
             if plan.miss_exec.is_empty() {
-                let step = make_base_step(plan.hits.len(), &plan.hits, true);
+                let hit_items = plan.hit_items();
+                let step = make_base_step(&hit_items, true);
                 self.invoke_moe_step(
-                    model, 9, &step, aux_buf, h, &[], &[], miss_sync_len, &mut next_route, &mut stats,
+                    model, 9, &step, aux_buf, h, &[], &[], &[], &[], &mut next_route, &mut stats,
                 )?;
             } else if plan.miss_jobs.is_empty() {
-                let mut all_exec = Vec::with_capacity(plan.hits.len() + plan.miss_exec.len());
-                all_exec.extend_from_slice(&plan.hits);
-                all_exec.extend_from_slice(&plan.miss_exec);
-                let step = make_base_step(all_exec.len(), &all_exec, true);
+                let all_exec = plan.all_items();
+                let step = make_base_step(&all_exec, true);
                 self.invoke_moe_step(
-                    model, 9, &step, aux_buf, h, &plan.miss_ptrs, &plan.miss_vas, miss_sync_len, &mut next_route, &mut stats,
+                    model,
+                    9,
+                    &step,
+                    aux_buf,
+                    h,
+                    &plan.miss_ptrs,
+                    &plan.miss_vas,
+                    &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
+                    &mut next_route,
+                    &mut stats,
                 )?;
             } else if plan.hits.len() < 4 || plan.miss_jobs.len() < 2 {
-                run_miss_jobs(&plan.miss_jobs, en, slot_stride);
-                let mut all_exec = Vec::with_capacity(plan.hits.len() + plan.miss_exec.len());
-                all_exec.extend_from_slice(&plan.hits);
-                all_exec.extend_from_slice(&plan.miss_exec);
-                let step = make_base_step(all_exec.len(), &all_exec, true);
+                run_miss_jobs_dio(
+                    &plan.miss_jobs,
+                    en,
+                    slot_stride,
+                    self.expert_cache.direct_pool(),
+                )?;
+                let all_exec = plan.all_items();
+                let step = make_base_step(&all_exec, true);
                 self.invoke_moe_step(
-                    model, 9, &step, aux_buf, h, &plan.miss_ptrs, &plan.miss_vas, miss_sync_len, &mut next_route, &mut stats,
+                    model,
+                    9,
+                    &step,
+                    aux_buf,
+                    h,
+                    &plan.miss_ptrs,
+                    &plan.miss_vas,
+                    &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
+                    &mut next_route,
+                    &mut stats,
                 )?;
             } else {
-                let hit_step = make_base_step(plan.hits.len(), &plan.hits, false);
+                let hit_items = plan.hit_items();
+                let hit_step = make_base_step(&hit_items, false);
+                let dio_pool = self.expert_cache.direct_pool();
                 if let Some(link) = self.step_link.as_mut() {
                     let aux_arr: &[f32; 128] = aux_buf[..128]
                         .try_into()
                         .map_err(|_| "aux_buf shorter than 128 floats")?;
                     link.post(14, hit_step.as_bytes(), aux_arr, &[], 0)?;
-                    std::thread::scope(|s| run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride));
+                    std::thread::scope(|s| {
+                        run_miss_jobs_in_scope_dio(s, &plan.miss_jobs, en, slot_stride, dio_pool)
+                    })?;
                     let mut hit_stats = [0u64; 4];
                     link.wait(&mut hit_stats, None, &mut [])?;
                 } else {
@@ -4152,17 +4185,36 @@ impl Qwen35MoeSessionState {
                             ];
                             model.rpc.invoke(model.dsp_handle, 14, 1, 1, &mut hit_args)
                         });
-                        run_miss_jobs_in_scope(s, &plan.miss_jobs, en, slot_stride);
-                        rpc_handle
+                        let io_res = run_miss_jobs_in_scope_dio(
+                            s,
+                            &plan.miss_jobs,
+                            en,
+                            slot_stride,
+                            dio_pool,
+                        );
+                        let rpc_r = rpc_handle
                             .join()
-                            .map_err(|_| "Method 14 worker thread panicked".to_string())?
+                            .map_err(|_| "Method 14 worker thread panicked".to_string())?;
+                        io_res?;
+                        rpc_r
                     });
                     rpc_res?;
                 }
 
-                let miss_step = make_base_step(plan.miss_exec.len(), &plan.miss_exec, true);
+                let miss_items = plan.miss_items();
+                let miss_step = make_base_step(&miss_items, true);
                 self.invoke_moe_step(
-                    model, 15, &miss_step, aux_buf, h, &plan.miss_ptrs, &plan.miss_vas, miss_sync_len, &mut next_route, &mut stats,
+                    model,
+                    15,
+                    &miss_step,
+                    aux_buf,
+                    h,
+                    &plan.miss_ptrs,
+                    &plan.miss_vas,
+                    &plan.miss_sync_lens,
+                    &plan.miss_slot_strides,
+                    &mut next_route,
+                    &mut stats,
                 )?;
             }
 
@@ -4183,11 +4235,12 @@ impl Qwen35MoeSessionState {
         desc: &Qwen4PrefillDesc,
         groups: &[Qwen4ExpGroup],
         miss_ptrs: &[usize],
-        miss_sync_len: usize,
+        miss_sync_lens: &[usize],
         h_out: Option<&mut [f32]>,
         next_routes: Option<&mut [Qwen4RouteOut]>,
         next_la_out: Option<&mut [f32]>,
     ) -> Result<(), String> {
+        debug_assert_eq!(miss_ptrs.len(), miss_sync_lens.len());
         let mut dummy_grp = Qwen4ExpGroup::default();
         let mut dummy_h = [0.0f32; 1];
         let mut stats = [0u64; 4];
@@ -4214,11 +4267,11 @@ impl Qwen35MoeSessionState {
                 },
             });
         }
-        for &mp in miss_ptrs {
+        for (&mp, &sync_len) in miss_ptrs.iter().zip(miss_sync_lens) {
             args.push(RemoteArg {
                 buf: RemoteBuf {
                     pv: mp as *mut c_void,
-                    n_len: miss_sync_len,
+                    n_len: sync_len,
                 },
             });
         }
@@ -4402,7 +4455,6 @@ impl Qwen35MoeSessionState {
 
             let en = &moe_data.expert_names[rel];
             let slot_stride = self.expert_cache.slot_stride();
-            let miss_sync_len = (en.gate_bytes + en.up_bytes + en.down_bytes + 128).min(slot_stride);
             let plan = self.expert_cache.plan_grouped_batch(
                 &model.weights,
                 l,
@@ -4436,35 +4488,17 @@ impl Qwen35MoeSessionState {
             if want_next_la && self.lookahead_mixed_b.len() < batch * hs {
                 self.lookahead_mixed_b.resize(batch * hs, 0.0f32);
             }
-            let fmt_flags = (if en.exp_fmt == EXP_FMT_Q3_STRIPE {
-                Q4P_FLAG_EXP_Q3_STRIPE
-            } else {
-                Q4P_FLAG_EXP_Q4_STRIPE
-            }) | if en.down_fmt != en.exp_fmt && en.down_fmt == EXP_FMT_Q4_STRIPE {
-                Q4P_FLAG_EXP_DN_Q4_STRIPE
-            } else {
-                0
-            };
 
             let make_moe_desc = |n_groups: usize, extra_flags: u32, fuse_next: bool| {
-                let mut desc = Qwen4PrefillDesc {
-                    op_code: 1,
-                    batch: batch as u32,
-                    flags: fmt_flags | extra_flags,
-                    hs: hs as u32,
-                    hc: 1,
-                    inter: moe.expert_intermediate as u32,
-                    gate_bytes: en.gate_bytes as u32,
-                    up_bytes: en.up_bytes as u32,
-                    n_groups: n_groups as u32,
-                    snap_dsp_va: 0,
-                    snap_step_stride: 0,
-                    snap_conv_off: 0,
-                    snap_s_off: 0,
-                    exps_had_log2: 0,
-                    top_k: top_k as u32,
-                    layer: Qwen4LayerDesc::default(),
-                };
+                let mut desc = build_qwen35_prefill_moe_desc(
+                    en,
+                    batch,
+                    hs,
+                    moe.expert_intermediate,
+                    top_k,
+                    n_groups,
+                    extra_flags,
+                );
                 if fuse_next {
                     desc.flags |= 16u32 | if want_next_la { 32u32 } else { 0u32 };
                     let mut nldesc = moe_data.layer_descs[rel + 1];
@@ -4488,6 +4522,7 @@ impl Qwen35MoeSessionState {
                 miss_ranges.push(ms..me);
                 ms = me;
             }
+            let dio_pool = self.expert_cache.direct_pool();
 
             if miss_ranges.is_empty() {
                 let flags = 1u32 | 2u32 | if !can_fuse_next && need_final_h { 4u32 } else { 0u32 };
@@ -4501,7 +4536,7 @@ impl Qwen35MoeSessionState {
                     &desc,
                     &plan.hit_groups,
                     &[],
-                    miss_sync_len,
+                    &[],
                     h_out_opt,
                     next_ro_opt,
                     next_la_opt,
@@ -4517,26 +4552,34 @@ impl Qwen35MoeSessionState {
                                 &hit_desc,
                                 &plan.hit_groups,
                                 &[],
-                                miss_sync_len,
+                                &[],
                                 None,
                                 None,
                                 None,
                             )
                         });
-                        run_miss_jobs_opt_in_scope(
+                        let io_res = run_miss_jobs_opt_in_scope_dio(
                             s,
                             &plan.miss_jobs[first_miss_range],
                             en,
                             slot_stride,
+                            dio_pool,
                         );
-                        rpc_handle
+                        let rpc_r = rpc_handle
                             .join()
-                            .map_err(|_| "Method 16 hit thread panicked".to_string())?
+                            .map_err(|_| "Method 16 hit thread panicked".to_string())?;
+                        io_res?;
+                        rpc_r
                     });
                     rpc_res?;
                     true
                 } else {
-                    run_miss_jobs_opt(&plan.miss_jobs[first_miss_range], en, slot_stride);
+                    run_miss_jobs_opt_dio(
+                        &plan.miss_jobs[first_miss_range],
+                        en,
+                        slot_stride,
+                        dio_pool,
+                    )?;
                     false
                 };
 
@@ -4561,21 +4604,24 @@ impl Qwen35MoeSessionState {
                                     &desc,
                                     &plan.miss_groups[r_cur.clone()],
                                     &plan.miss_ptrs[r_cur.clone()],
-                                    miss_sync_len,
+                                    &plan.miss_sync_lens[r_cur.clone()],
                                     None,
                                     None,
                                     None,
                                 )
                             });
-                            run_miss_jobs_opt_in_scope(
+                            let io_res = run_miss_jobs_opt_in_scope_dio(
                                 s,
                                 &plan.miss_jobs[r_next],
                                 en,
                                 slot_stride,
+                                dio_pool,
                             );
-                            rpc_handle
+                            let rpc_r = rpc_handle
                                 .join()
-                                .map_err(|_| "Method 16 miss thread panicked".to_string())?
+                                .map_err(|_| "Method 16 miss thread panicked".to_string())?;
+                            io_res?;
+                            rpc_r
                         });
                         rpc_res?;
                     } else {
@@ -4588,8 +4634,8 @@ impl Qwen35MoeSessionState {
                             model,
                             &desc,
                             &plan.miss_groups[r_cur.clone()],
-                            &plan.miss_ptrs[r_cur],
-                            miss_sync_len,
+                            &plan.miss_ptrs[r_cur.clone()],
+                            &plan.miss_sync_lens[r_cur],
                             h_out_opt,
                             next_ro_opt,
                             next_la_opt,
@@ -4789,6 +4835,25 @@ impl Qwen35HexagonSession {
             logits: vec![0.0f32; cfg.vocab_size],
             model,
         })
+    }
+
+    /// Total statically-mapped `rpcmem` bytes currently held by this session + its model.
+    #[inline]
+    pub fn pinned_bytes(&self) -> u64 {
+        let moe_bytes = self.moe.as_ref().map_or(0u64, |m| {
+            let sl = if m.step_link_mem.is_some() {
+                align_up(std::mem::size_of::<StepLinkMem>() as u64, 4096)
+            } else {
+                0
+            };
+            (m.expert_cache.total_bytes() as u64).saturating_add(sl)
+        });
+        self.model
+            .model_pinned_bytes
+            .saturating_add(self.state_size as u64)
+            .saturating_add(self.snap_size as u64)
+            .saturating_add(self.aux_tap_size as u64)
+            .saturating_add(moe_bytes)
     }
 
     pub fn reset(&mut self) {
@@ -5853,7 +5918,9 @@ impl Qwen35HexagonSession {
         let mut stats = [0u64; 8];
 
         let mut offset = 0usize;
+        let pinned_now = self.pinned_bytes();
         if let Some(ref mut moe) = self.moe {
+            let _ = moe.expert_cache.check_t2_pressure_now(pinned_now);
             if let Err(e) = moe.pause_step_link() {
                 if let Some(sink) = aux_sink.as_mut() {
                     sink.rollback(initial_pos);
@@ -6104,6 +6171,10 @@ impl Qwen35HexagonSession {
         let pos = self.pos;
         if pos >= self.max_ctx {
             return Err("context length exceeded".into());
+        }
+        let pinned_now = self.pinned_bytes();
+        if let Some(ref moe_sess) = self.moe {
+            let _ = moe_sess.expert_cache.maybe_check_t2_pressure(pinned_now);
         }
         self.ensure_aux_tap_active()?;
         let model = Arc::clone(&self.model);
@@ -6486,7 +6557,7 @@ impl Drop for Qwen35HexagonSession {
             eprintln!("[dense-prof] logits hash {:016x}", self.logits_hash);
         }
         if let Some(ref mut moe) = self.moe {
-            moe.shutdown(&self.model.rpc);
+            moe.shutdown(&self.model.rpc, self.profile);
         }
         self.moe.take();
         if !self.aux_hidden_layers.is_empty() {

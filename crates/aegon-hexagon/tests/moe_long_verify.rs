@@ -97,8 +97,9 @@ fn qwen35_moe_step_link_flushes_miss_ptrs_and_quiesces_before_batch() {
         .expect("find run_single after invoke_moe_step");
     let invoke_body = &src[invoke_start..invoke_end];
     let post_idx = invoke_body
-        .find("link.post(")
-        .expect("find link.post in invoke_moe_step");
+        .find("link.post_with_sync_lens(")
+        .or_else(|| invoke_body.find("link.post("))
+        .expect("find link.post_with_sync_lens or link.post in invoke_moe_step");
     assert!(
         invoke_body[..post_idx].contains("cache_write_back("),
         "Qwen35MoeSessionState::invoke_moe_step must call cache_write_back on miss_ptrs before link.post"

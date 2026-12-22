@@ -7,6 +7,7 @@ pub mod gemma4_dsp;
 pub mod mtp_gemma4_dsp;
 pub mod mtp_qwen35_dsp;
 pub mod qwen35_dsp;
+pub mod qwen35_moe_aegon;
 pub mod qwen4_moe_dsp;
 pub mod step_link;
 
