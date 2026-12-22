@@ -318,6 +318,16 @@ struct SharedExpertSpec {
     down_had: u32,
 }
 
+enum MoeExpertsSpec {
+    ThreeD {
+        gate_exps: String,
+        up_exps: String,
+        down_exps: String,
+        down_had: u32,
+    },
+    AegonPacked,
+}
+
 enum FfnSpec {
     Dense {
         ffn_gate: String,
@@ -329,11 +339,8 @@ enum FfnSpec {
     Moe {
         router_w: Vec<f32>,
         router_bias: Vec<f32>,
-        gate_exps: String,
-        up_exps: String,
         exps_gate_up_had: u32,
-        down_exps: String,
-        exps_down_had: u32,
+        experts: MoeExpertsSpec,
         shared: Option<SharedExpertSpec>,
     },
 }
@@ -517,34 +524,67 @@ impl Qwen35CpuModel {
                 } else {
                     vec![0.0f32; moe.num_experts]
                 };
-                let gate_exps = format!("{p}.ffn_gate_exps.weight");
-                let up_exps = format!("{p}.ffn_up_exps.weight");
-                let down_exps = format!("{p}.ffn_down_exps.weight");
-                let check_exp = |name: &str, exp_rows: usize, exp_cols: usize| -> Result<(), String> {
-                    let v = weights.expert_matrix(name, 0)?;
-                    let (r, c) = match v {
-                        TensorView::AegonQ4Soa { rows, cols, .. }
-                        | TensorView::AegonQ4RowPacked { rows, cols, .. }
-                        | TensorView::AegonQ3Soa { rows, cols, .. }
-                        | TensorView::AegonQ2G32Soa { rows, cols, .. }
-                        | TensorView::AegonQ2G64Soa { rows, cols, .. }
-                        | TensorView::Gguf { rows, cols, .. } => (rows, cols),
-                    };
-                    if r != exp_rows || c != exp_cols {
+                let (exps_gate_up_had, experts) = if weights.has_aegon_experts(l) {
+                    let dtypes = weights.layer_expert_dtypes(l)?;
+                    if dtypes.len() != moe.num_experts {
                         return Err(format!(
-                            "{name}: expert shape [{r}, {c}] != [{exp_rows}, {exp_cols}]"
+                            "layer {l}: .aegon expert count {} != config num_experts {}",
+                            dtypes.len(),
+                            moe.num_experts
                         ));
                     }
-                    Ok(())
+                    for (eid, &dt) in dtypes.iter().enumerate() {
+                        let (_, _, payload_len, _) = weights.expert_location(l, eid)?;
+                        let expected = dt.record_bytes(cfg.hidden_size, moe.expert_intermediate);
+                        if payload_len != expected {
+                            return Err(format!(
+                                "layer {l} expert {eid} ({dt:?}): payload_len {payload_len} != expected {expected}"
+                            ));
+                        }
+                    }
+                    (weights.layer_expert_had_log2(l), MoeExpertsSpec::AegonPacked)
+                } else {
+                    let gate_exps = format!("{p}.ffn_gate_exps.weight");
+                    let up_exps = format!("{p}.ffn_up_exps.weight");
+                    let down_exps = format!("{p}.ffn_down_exps.weight");
+                    let check_exp =
+                        |name: &str, exp_rows: usize, exp_cols: usize| -> Result<(), String> {
+                            let v = weights.expert_matrix(name, 0)?;
+                            let (r, c) = match v {
+                                TensorView::AegonQ4Soa { rows, cols, .. }
+                                | TensorView::AegonQ4RowPacked { rows, cols, .. }
+                                | TensorView::AegonQ3Soa { rows, cols, .. }
+                                | TensorView::AegonQ2G32Soa { rows, cols, .. }
+                                | TensorView::AegonQ2G64Soa { rows, cols, .. }
+                                | TensorView::Gguf { rows, cols, .. } => (rows, cols),
+                            };
+                            if r != exp_rows || c != exp_cols {
+                                return Err(format!(
+                                    "{name}: expert shape [{r}, {c}] != [{exp_rows}, {exp_cols}]"
+                                ));
+                            }
+                            Ok(())
+                        };
+                    check_exp(&gate_exps, moe.expert_intermediate, cfg.hidden_size)?;
+                    check_exp(&up_exps, moe.expert_intermediate, cfg.hidden_size)?;
+                    check_exp(&down_exps, cfg.hidden_size, moe.expert_intermediate)?;
+                    let exps_gate_up_had = weights.hadamard_log2(&gate_exps);
+                    if weights.hadamard_log2(&up_exps) != exps_gate_up_had {
+                        return Err(format!(
+                            "mismatched had_log2 between {gate_exps} and {up_exps}"
+                        ));
+                    }
+                    let exps_down_had = weights.hadamard_log2(&down_exps);
+                    (
+                        exps_gate_up_had,
+                        MoeExpertsSpec::ThreeD {
+                            gate_exps,
+                            up_exps,
+                            down_exps,
+                            down_had: exps_down_had,
+                        },
+                    )
                 };
-                check_exp(&gate_exps, moe.expert_intermediate, cfg.hidden_size)?;
-                check_exp(&up_exps, moe.expert_intermediate, cfg.hidden_size)?;
-                check_exp(&down_exps, cfg.hidden_size, moe.expert_intermediate)?;
-                let exps_gate_up_had = weights.hadamard_log2(&gate_exps);
-                if weights.hadamard_log2(&up_exps) != exps_gate_up_had {
-                    return Err(format!("mismatched had_log2 between {gate_exps} and {up_exps}"));
-                }
-                let exps_down_had = weights.hadamard_log2(&down_exps);
                 let shared = if moe.shared_intermediate > 0 {
                     let gate = format!("{p}.ffn_gate_shexp.weight");
                     let up = format!("{p}.ffn_up_shexp.weight");
@@ -567,11 +607,8 @@ impl Qwen35CpuModel {
                 FfnSpec::Moe {
                     router_w,
                     router_bias,
-                    gate_exps,
-                    up_exps,
                     exps_gate_up_had,
-                    down_exps,
-                    exps_down_had,
+                    experts,
                     shared,
                 }
             } else {
@@ -2025,11 +2062,8 @@ impl Qwen35CpuSession {
                 FfnSpec::Moe {
                     router_w,
                     router_bias,
-                    gate_exps,
-                    up_exps,
                     exps_gate_up_had,
-                    down_exps,
-                    exps_down_had,
+                    experts,
                     shared,
                 } => {
                     let moe = cfg.moe.as_ref().expect("MoE layer requires cfg.moe");
@@ -2055,23 +2089,48 @@ impl Qwen35CpuSession {
                         &self.norm_buf[..hs]
                     };
                     self.moe_out[..hs].fill(0.0);
-                    run_moe_experts_view_parallel(
-                        &self.pool,
-                        &model.weights,
-                        gate_exps,
-                        up_exps,
-                        down_exps,
-                        *exps_down_had,
-                        &self.selected,
-                        exp_in_x,
-                        &self.act_q[..hs],
-                        &self.act_sc[..hs / 32],
-                        &self.act_sum[..hs / 32],
-                        moe.expert_intermediate,
-                        hs,
-                        &mut self.expert_outs,
-                        &mut self.moe_out[..hs],
-                    )?;
+                    match experts {
+                        MoeExpertsSpec::ThreeD {
+                            gate_exps,
+                            up_exps,
+                            down_exps,
+                            down_had,
+                        } => {
+                            run_moe_experts_view_parallel(
+                                &self.pool,
+                                &model.weights,
+                                gate_exps,
+                                up_exps,
+                                down_exps,
+                                *down_had,
+                                &self.selected,
+                                exp_in_x,
+                                &self.act_q[..hs],
+                                &self.act_sc[..hs / 32],
+                                &self.act_sum[..hs / 32],
+                                moe.expert_intermediate,
+                                hs,
+                                &mut self.expert_outs,
+                                &mut self.moe_out[..hs],
+                            )?;
+                        }
+                        MoeExpertsSpec::AegonPacked => {
+                            crate::qwen4_moe::run_aegon_moe_experts_parallel(
+                                &self.pool,
+                                &model.weights,
+                                l,
+                                *exps_gate_up_had,
+                                &self.selected,
+                                &self.act_q[..hs],
+                                &self.act_sc[..hs / 32],
+                                &self.act_sum[..hs / 32],
+                                moe.expert_intermediate,
+                                hs,
+                                &mut self.expert_outs,
+                                &mut self.moe_out[..hs],
+                            )?;
+                        }
+                    }
                     if let Some(sh) = shared {
                         let sh_inter = moe.shared_intermediate;
                         if sh.gate_up_had != *exps_gate_up_had {
@@ -2805,11 +2864,8 @@ impl Qwen35CpuSession {
                     FfnSpec::Moe {
                         router_w,
                         router_bias,
-                        gate_exps,
-                        up_exps,
                         exps_gate_up_had,
-                        down_exps,
-                        exps_down_had,
+                        experts,
                         shared,
                     } => {
                         let moe = cfg.moe.as_ref().expect("MoE layer requires cfg.moe");
@@ -2841,23 +2897,48 @@ impl Qwen35CpuSession {
                             };
                             let out_t = &mut scratch.moe_out[t * hs..(t + 1) * hs];
                             out_t.fill(0.0);
-                            run_moe_experts_view_parallel(
-                                &self.pool,
-                                &model.weights,
-                                gate_exps,
-                                up_exps,
-                                down_exps,
-                                *exps_down_had,
-                                &scratch.selected,
-                                exp_in_x,
-                                &scratch.act_q[t * hs..(t + 1) * hs],
-                                &scratch.act_sc[t * ng_hs..(t + 1) * ng_hs],
-                                &scratch.act_sum[t * ng_hs..(t + 1) * ng_hs],
-                                moe.expert_intermediate,
-                                hs,
-                                &mut scratch.expert_outs,
-                                out_t,
-                            )?;
+                            match experts {
+                                MoeExpertsSpec::ThreeD {
+                                    gate_exps,
+                                    up_exps,
+                                    down_exps,
+                                    down_had,
+                                } => {
+                                    run_moe_experts_view_parallel(
+                                        &self.pool,
+                                        &model.weights,
+                                        gate_exps,
+                                        up_exps,
+                                        down_exps,
+                                        *down_had,
+                                        &scratch.selected,
+                                        exp_in_x,
+                                        &scratch.act_q[t * hs..(t + 1) * hs],
+                                        &scratch.act_sc[t * ng_hs..(t + 1) * ng_hs],
+                                        &scratch.act_sum[t * ng_hs..(t + 1) * ng_hs],
+                                        moe.expert_intermediate,
+                                        hs,
+                                        &mut scratch.expert_outs,
+                                        out_t,
+                                    )?;
+                                }
+                                MoeExpertsSpec::AegonPacked => {
+                                    crate::qwen4_moe::run_aegon_moe_experts_parallel(
+                                        &self.pool,
+                                        &model.weights,
+                                        l,
+                                        *exps_gate_up_had,
+                                        &scratch.selected,
+                                        &scratch.act_q[t * hs..(t + 1) * hs],
+                                        &scratch.act_sc[t * ng_hs..(t + 1) * ng_hs],
+                                        &scratch.act_sum[t * ng_hs..(t + 1) * ng_hs],
+                                        moe.expert_intermediate,
+                                        hs,
+                                        &mut scratch.expert_outs,
+                                        out_t,
+                                    )?;
+                                }
+                            }
                         }
                         if let Some(sh) = shared {
                             let sh_inter = moe.shared_intermediate;
@@ -4368,5 +4449,686 @@ mod tests {
         assert!(pre.verify_aux_hidden(0).is_empty());
         assert!(pre.set_aux_hidden_layers(&[99]).is_err());
         assert!(pre.set_aux_hidden_layers(&[1, 1]).is_err());
+    }
+
+    #[test]
+    fn gqa_dense_moe_packed_records_cpu_parity_with_3d_layout() {
+        use aegon_core::config::{MoeFfnConfig, Qwen35Config};
+        use aegon_core::format::{
+            AegonWriter, ArchId, DType, EXPERT_ALIGN, ExpertDType, TENSOR_FLAG_EXPERT_ALIGN_4K,
+            align_up, encode_expert_map_entry,
+        };
+        use aegon_core::quant::{
+            fwht_inplace, q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset,
+            q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
+            q4_row_stride_bytes, quantize_row_packed_q4_g32, quantize_row_q2_g64,
+            quantize_row_q3_g32, quantize_row_q4_g32_mse,
+        };
+        use aegon_core::weights::aegon_expert_matrix_stride;
+
+        let hs = 64usize;
+        let dense_inter = 128usize;
+        let exp_inter = 64usize;
+        let shared_inter = 64usize;
+        let num_experts = 6usize;
+        let top_k = 2usize;
+        let num_layers = 3usize;
+        let first_moe_layer = 1usize;
+        let vocab = 32usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let hd = 16usize;
+
+        let cfg = Qwen35Config {
+            num_hidden_layers: num_layers,
+            hidden_size: hs,
+            intermediate_size: dense_inter,
+            vocab_size: vocab,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: hd,
+            mrope_sections: [0, 0, 0],
+            rope_theta: 5_000_000.0,
+            rms_norm_eps: 1e-6,
+            full_attention_interval: 1,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+            qk_norm: false,
+            gated_attention: true,
+            attention_scale: (hd as f32).recip().sqrt(),
+            conv_mix: None,
+            moe: Some(MoeFfnConfig {
+                num_experts,
+                top_k,
+                expert_intermediate: exp_inter,
+                shared_intermediate: shared_inter,
+                first_moe_layer,
+                routed_scaling: 3.66,
+                norm_eps: 1e-20,
+            }),
+        };
+
+        let dummy_tok = aegon_core::tokenizer::AegonTokenizer {
+            vocab: (0..vocab).map(|i| format!("t{i}")).collect(),
+            token_to_id: (0..vocab).map(|i| (format!("t{i}"), i as u32)).collect(),
+            merges: std::collections::HashMap::new(),
+            special_tokens: Vec::new(),
+            byte_tokens: [0; 256],
+            bos_id: 0,
+            eos_id: 1,
+            is_gpt2_byte_bpe: false,
+            add_bos_default: false,
+            pre_tokenizer: aegon_core::tokenizer::PreTokenizer::ByteLevelCl100kBase,
+        };
+        let tok_bytes = dummy_tok.to_bytes();
+        let cfg_bytes = cfg.to_json_bytes();
+
+        let make_f32_vec = |n: usize, val: f32| -> Vec<u8> {
+            (0..n).flat_map(|_| val.to_le_bytes()).collect()
+        };
+        let make_q4_rp = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let rs = q4_row_stride_bytes(cols);
+            let mut out = vec![0u8; rows * rs];
+            let mut row = vec![0.0f32; cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    row[c] = (((r * 13 + c * 7 + seed * 19) % 31) as f32 - 15.0) * 0.015;
+                }
+                quantize_row_packed_q4_g32(&row, &mut out[r * rs..(r + 1) * rs]);
+            }
+            out
+        };
+        let quantize_mat = |dt: ExpertDType, rows: usize, cols: usize, seed: usize, had: u32| -> Vec<u8> {
+            let mut row = vec![0.0f32; cols];
+            match dt {
+                ExpertDType::Q2G64 => {
+                    let sc_off = q2_g64_scales_offset(rows, cols);
+                    let mut out = vec![0u8; q2_g64_total_bytes(rows, cols)];
+                    let mut sc = vec![0u16; cols / 64];
+                    let q_s = cols / 4;
+                    let sc_s = (cols / 64) * 2;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            row[c] = (((r * 13 + c * 7 + seed * 19) % 31) as f32 - 15.0) * 0.015;
+                        }
+                        if had > 0 { fwht_inplace(&mut row, had); }
+                        let (q_p, sc_p) = out.split_at_mut(sc_off);
+                        quantize_row_q2_g64(&row, &mut q_p[r * q_s..(r + 1) * q_s], &mut sc);
+                        for (g, &h) in sc.iter().enumerate() {
+                            sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    out
+                }
+                ExpertDType::Q3G32 => {
+                    let hi1_off = q3_g32_hi1_offset(rows, cols);
+                    let sc_off = q3_g32_scales_offset(rows, cols);
+                    let mut out = vec![0u8; q3_g32_total_bytes(rows, cols)];
+                    let mut sc = vec![0u16; cols / 32];
+                    let lo2_s = cols / 4;
+                    let hi1_s = cols / 8;
+                    let sc_s = (cols / 32) * 2;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            row[c] = (((r * 13 + c * 7 + seed * 19) % 31) as f32 - 15.0) * 0.015;
+                        }
+                        if had > 0 { fwht_inplace(&mut row, had); }
+                        let (lo2_p, rest) = out.split_at_mut(hi1_off);
+                        let (hi1_p, sc_p) = rest.split_at_mut(sc_off - hi1_off);
+                        quantize_row_q3_g32(
+                            &row,
+                            &mut lo2_p[r * lo2_s..(r + 1) * lo2_s],
+                            &mut hi1_p[r * hi1_s..(r + 1) * hi1_s],
+                            &mut sc,
+                        );
+                        for (g, &h) in sc.iter().enumerate() {
+                            sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    out
+                }
+                ExpertDType::Q4G32 => {
+                    let sc_off = q4_g32_scales_offset(rows, cols);
+                    let mut out = vec![0u8; q4_g32_total_bytes(rows, cols)];
+                    let mut sc = vec![0u16; cols / 32];
+                    let q_s = cols / 2;
+                    let sc_s = (cols / 32) * 2;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            row[c] = (((r * 13 + c * 7 + seed * 19) % 31) as f32 - 15.0) * 0.015;
+                        }
+                        if had > 0 { fwht_inplace(&mut row, had); }
+                        let (q_p, sc_p) = out.split_at_mut(sc_off);
+                        quantize_row_q4_g32_mse(&row, &mut q_p[r * q_s..(r + 1) * q_s], &mut sc);
+                        for (g, &h) in sc.iter().enumerate() {
+                            sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    out
+                }
+                ExpertDType::Q2G32 => unreachable!(),
+            }
+        };
+
+        let write_trunk = |wr: &mut AegonWriter| {
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &make_q4_rp(vocab, hs, 1)).unwrap();
+            wr.add_tensor("output.weight", DType::Q4G32, &[vocab as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, vocab, hs, 2, 0)).unwrap();
+            wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0)).unwrap();
+            let q_rows = cfg.attn_q_rows();
+            let kv_dim = n_kv * hd;
+            let q_dim = n_heads * hd;
+            for l in 0..num_layers {
+                let p = format!("blk.{l}");
+                wr.add_tensor(&format!("{p}.attn_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0)).unwrap();
+                wr.add_tensor(&format!("{p}.post_attention_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_q.weight"), DType::Q4G32, &[q_rows as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, q_rows, hs, 10 + l, 0)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_k.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, kv_dim, hs, 20 + l, 0)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_v.weight"), DType::Q4G32, &[kv_dim as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, kv_dim, hs, 30 + l, 0)).unwrap();
+                wr.add_tensor(&format!("{p}.attn_output.weight"), DType::Q4G32, &[hs as u64, q_dim as u64], &quantize_mat(ExpertDType::Q4G32, hs, q_dim, 40 + l, 0)).unwrap();
+                if !cfg.is_moe_layer(l) {
+                    wr.add_tensor(&format!("{p}.ffn_gate.weight"), DType::Q4G32, &[dense_inter as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, dense_inter, hs, 50 + l, 0)).unwrap();
+                    wr.add_tensor(&format!("{p}.ffn_up.weight"), DType::Q4G32, &[dense_inter as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, dense_inter, hs, 60 + l, 0)).unwrap();
+                    wr.add_tensor(&format!("{p}.ffn_down.weight"), DType::Q4G32, &[hs as u64, dense_inter as u64], &quantize_mat(ExpertDType::Q4G32, hs, dense_inter, 70 + l, 0)).unwrap();
+                } else {
+                    let rw: Vec<u8> = (0..num_experts * hs)
+                        .flat_map(|i| ((((i * 11 + l * 29) % 23) as f32 - 11.0) * 0.02).to_le_bytes())
+                        .collect();
+                    let rb: Vec<u8> = (0..num_experts)
+                        .flat_map(|e| (((e as f32) - (num_experts as f32) * 0.5) * 0.03).to_le_bytes())
+                        .collect();
+                    wr.add_tensor(&format!("{p}.ffn_gate_inp.weight"), DType::F32, &[num_experts as u64, hs as u64], &rw).unwrap();
+                    wr.add_tensor(&format!("{p}.exp_probs_b.bias"), DType::F32, &[num_experts as u64], &rb).unwrap();
+                    wr.add_tensor(&format!("{p}.ffn_gate_shexp.weight"), DType::Q4G32, &[shared_inter as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, shared_inter, hs, 80 + l, 0)).unwrap();
+                    wr.add_tensor(&format!("{p}.ffn_up_shexp.weight"), DType::Q4G32, &[shared_inter as u64, hs as u64], &quantize_mat(ExpertDType::Q4G32, shared_inter, hs, 90 + l, 0)).unwrap();
+                    wr.add_tensor(&format!("{p}.ffn_down_shexp.weight"), DType::Q4G32, &[hs as u64, shared_inter as u64], &quantize_mat(ExpertDType::Q4G32, hs, shared_inter, 100 + l, 0)).unwrap();
+                }
+            }
+        };
+
+        // 1. Homogeneous parity against 3D layout across Q2_G64, Q3_G32, Q4_G32 (both rotated had=6 and unrotated had=0)
+        let prompt = [2u32, 7, 13, 5, 19];
+        for (tag, edt, had) in [
+            ("q2g64_rot", ExpertDType::Q2G64, 6u32),
+            ("q2g64_unrot", ExpertDType::Q2G64, 0u32),
+            ("q3g32_rot", ExpertDType::Q3G32, 6u32),
+            ("q3g32_unrot", ExpertDType::Q3G32, 0u32),
+            ("q4g32_unrot", ExpertDType::Q4G32, 0u32),
+        ] {
+            let p3d = std::env::temp_dir().join(format!("aegon_cpu_gqa_3d_{tag}_{}.aegon", std::process::id()));
+            let ppk = std::env::temp_dir().join(format!("aegon_cpu_gqa_pk_{tag}_{}.aegon", std::process::id()));
+
+            {
+                let mut w3 = AegonWriter::create(&p3d, ArchId::GqaDense, &cfg_bytes, &tok_bytes).unwrap();
+                let mut wp = AegonWriter::create(&ppk, ArchId::GqaDense, &cfg_bytes, &tok_bytes).unwrap();
+                write_trunk(&mut w3);
+                write_trunk(&mut wp);
+
+                let g_stride = aegon_expert_matrix_stride(edt.dtype(), exp_inter, hs).unwrap();
+                let d_stride = aegon_expert_matrix_stride(edt.dtype(), hs, exp_inter).unwrap();
+                let rec_payload = edt.record_bytes(hs, exp_inter);
+                let rec_stride = align_up(rec_payload as u64, EXPERT_ALIGN) as usize;
+
+                for l in first_moe_layer..num_layers {
+                    let p = format!("blk.{l}");
+                    let mut g3 = vec![0u8; num_experts * g_stride];
+                    let mut u3 = vec![0u8; num_experts * g_stride];
+                    let mut d3 = vec![0u8; num_experts * d_stride];
+                    let mut pk = vec![0u8; num_experts * rec_stride];
+                    for e in 0..num_experts {
+                        let gm = quantize_mat(edt, exp_inter, hs, 200 + l * 32 + e, had);
+                        let um = quantize_mat(edt, exp_inter, hs, 400 + l * 32 + e, had);
+                        let dm = quantize_mat(edt, hs, exp_inter, 600 + l * 32 + e, had);
+                        g3[e * g_stride..e * g_stride + gm.len()].copy_from_slice(&gm);
+                        u3[e * g_stride..e * g_stride + um.len()].copy_from_slice(&um);
+                        d3[e * d_stride..e * d_stride + dm.len()].copy_from_slice(&dm);
+
+                        let base = e * rec_stride;
+                        pk[base..base + gm.len()].copy_from_slice(&gm);
+                        pk[base + gm.len()..base + gm.len() + um.len()].copy_from_slice(&um);
+                        pk[base + gm.len() + um.len()..base + rec_payload].copy_from_slice(&dm);
+                    }
+                    w3.add_tensor_with_flags(&format!("{p}.ffn_gate_exps.weight"), edt.dtype(), &[num_experts as u64, exp_inter as u64, hs as u64], had, &g3).unwrap();
+                    w3.add_tensor_with_flags(&format!("{p}.ffn_up_exps.weight"), edt.dtype(), &[num_experts as u64, exp_inter as u64, hs as u64], had, &u3).unwrap();
+                    w3.add_tensor_with_flags(&format!("{p}.ffn_down_exps.weight"), edt.dtype(), &[num_experts as u64, hs as u64, exp_inter as u64], had, &d3).unwrap();
+                    wp.add_tensor_with_flags(&edt.tensor_name(l), edt.dtype(), &[num_experts as u64, rec_stride as u64], had | TENSOR_FLAG_EXPERT_ALIGN_4K, &pk).unwrap();
+                }
+                w3.finish().unwrap();
+                wp.finish().unwrap();
+            }
+
+            let m3 = Arc::new(Qwen35CpuModel::load(WeightSource::open(&p3d).unwrap()).unwrap());
+            let mp = Arc::new(Qwen35CpuModel::load(WeightSource::open(&ppk).unwrap()).unwrap());
+            let _ = std::fs::remove_file(&p3d);
+            let _ = std::fs::remove_file(&ppk);
+
+            // Sequential decode parity
+            let mut s3 = Qwen35CpuSession::new(Arc::clone(&m3), 64, 2);
+            let mut sp = Qwen35CpuSession::new(Arc::clone(&mp), 64, 2);
+            for (i, &t) in prompt.iter().enumerate() {
+                let want = i + 1 == prompt.len();
+                s3.forward_token(t, want).unwrap();
+                sp.forward_token(t, want).unwrap();
+            }
+            assert!(sp.logits.iter().all(|v| v.is_finite()), "{tag}: non-finite decode logits");
+            assert_eq!(
+                sp.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                s3.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{tag}: packed-record decode logits diverged from 3D layout"
+            );
+
+            // Batched prefill parity
+            let mut b3 = Qwen35CpuSession::new(Arc::clone(&m3), 64, 2);
+            let mut bp = Qwen35CpuSession::new(Arc::clone(&mp), 64, 2);
+            b3.prefill_tokens(&prompt).unwrap();
+            bp.prefill_tokens(&prompt).unwrap();
+            assert!(bp.logits.iter().all(|v| v.is_finite()), "{tag}: non-finite prefill logits");
+            assert_eq!(
+                bp.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b3.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "{tag}: packed-record prefill logits diverged from 3D layout"
+            );
+        }
+
+        // 2. Mixed layer (Q2_G64 + Q3_G32 + Q4_G32 with exps_map, layer 1 had=6, layer 2 had=0):
+        //    decode and prefill must be finite and bit-identical to each other.
+        let pmix = std::env::temp_dir().join(format!("aegon_cpu_gqa_mixed_{}.aegon", std::process::id()));
+        {
+            let mut wm = AegonWriter::create(&pmix, ArchId::GqaDense, &cfg_bytes, &tok_bytes).unwrap();
+            write_trunk(&mut wm);
+            let layer_fmts: [(usize, u32, [ExpertDType; 6]); 2] = [
+                (1, 6, [ExpertDType::Q2G64, ExpertDType::Q3G32, ExpertDType::Q2G64, ExpertDType::Q4G32, ExpertDType::Q3G32, ExpertDType::Q2G64]),
+                (2, 0, [ExpertDType::Q3G32, ExpertDType::Q2G64, ExpertDType::Q3G32, ExpertDType::Q2G64, ExpertDType::Q4G32, ExpertDType::Q3G32]),
+            ];
+            for (l, had, dts) in layer_fmts {
+                let mut map_u16 = vec![0u16; num_experts];
+                for fmt in [ExpertDType::Q2G64, ExpertDType::Q3G32, ExpertDType::Q4G32] {
+                    let eids: Vec<usize> = dts.iter().enumerate().filter_map(|(e, &d)| (d == fmt).then_some(e)).collect();
+                    if eids.is_empty() { continue; }
+                    let rec_payload = fmt.record_bytes(hs, exp_inter);
+                    let rec_stride = align_up(rec_payload as u64, EXPERT_ALIGN) as usize;
+                    let mut blob = vec![0u8; eids.len() * rec_stride];
+                    for (li, &e) in eids.iter().enumerate() {
+                        map_u16[e] = encode_expert_map_entry(fmt, li).unwrap();
+                        let gm = quantize_mat(fmt, exp_inter, hs, 200 + l * 32 + e, had);
+                        let um = quantize_mat(fmt, exp_inter, hs, 400 + l * 32 + e, had);
+                        let dm = quantize_mat(fmt, hs, exp_inter, 600 + l * 32 + e, had);
+                        let base = li * rec_stride;
+                        blob[base..base + gm.len()].copy_from_slice(&gm);
+                        blob[base + gm.len()..base + gm.len() + um.len()].copy_from_slice(&um);
+                        blob[base + gm.len() + um.len()..base + rec_payload].copy_from_slice(&dm);
+                    }
+                    wm.add_tensor_with_flags(&fmt.tensor_name(l), fmt.dtype(), &[eids.len() as u64, rec_stride as u64], had | TENSOR_FLAG_EXPERT_ALIGN_4K, &blob).unwrap();
+                }
+                let map_bytes: Vec<u8> = map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                wm.add_tensor(&format!("blk.{l}.exps_map"), DType::U16, &[num_experts as u64], &map_bytes).unwrap();
+            }
+            wm.finish().unwrap();
+        }
+        let mm = Arc::new(Qwen35CpuModel::load(WeightSource::open(&pmix).unwrap()).unwrap());
+        let _ = std::fs::remove_file(&pmix);
+        let mut s_seq = Qwen35CpuSession::new(Arc::clone(&mm), 64, 2);
+        for (i, &t) in prompt.iter().enumerate() {
+            s_seq.forward_token(t, i + 1 == prompt.len()).unwrap();
+        }
+        let mut s_pre = Qwen35CpuSession::new(Arc::clone(&mm), 64, 2);
+        s_pre.prefill_tokens(&prompt).unwrap();
+        assert!(s_seq.logits.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            s_pre.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            s_seq.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "mixed packed-record prefill vs decode logits mismatch"
+        );
+    }
+
+    #[test]
+    fn gqa_dense_moe_rotated_trunk_had64_and_packed_experts_cpu_parity() {
+        use aegon_core::config::MoeFfnConfig;
+        use aegon_core::format::{
+            AegonWriter, ArchId, DType, EXPERT_ALIGN, ExpertDType, TENSOR_FLAG_EXPERT_ALIGN_4K,
+            align_up, encode_expert_map_entry,
+        };
+        use aegon_core::quant::{
+            fwht_inplace, q2_g64_scales_offset, q2_g64_total_bytes, q3_g32_hi1_offset,
+            q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
+            q4_row_stride_bytes, quantize_row_packed_q4_g32, quantize_row_q2_g64,
+            quantize_row_q3_g32, quantize_row_q4_g32_mse,
+        };
+
+        let vocab = 64usize;
+        let hs = 128usize;
+        let dense_inter = 128usize;
+        let exp_inter = 128usize;
+        let shared_inter = 128usize;
+        let num_experts = 6usize;
+        let top_k = 2usize;
+        let num_layers = 3usize; // L0 dense, L1..L2 MoE
+        let first_moe_layer = 1usize;
+        let n_heads = 4usize;
+        let n_kv = 2usize;
+        let hd = 32usize;
+
+        let cfg = Qwen35Config {
+            vocab_size: vocab,
+            hidden_size: hs,
+            intermediate_size: dense_inter,
+            num_hidden_layers: num_layers,
+            full_attention_interval: 1,
+            num_attention_heads: n_heads,
+            num_key_value_heads: n_kv,
+            head_dim: hd,
+            rotary_dim: hd,
+            mrope_sections: Qwen35Config::default_mrope_sections(hd),
+            rope_theta: 5_000_000.0,
+            rms_norm_eps: 1e-6,
+            ssm_conv_kernel: 0,
+            ssm_state_size: 0,
+            ssm_num_k_heads: 0,
+            ssm_num_v_heads: 0,
+            ssm_inner_size: 0,
+            tie_word_embeddings: false,
+            eos_token_ids: vec![1],
+            qk_norm: false,
+            gated_attention: true,
+            attention_scale: 1.0 / (hd as f32).sqrt(),
+            moe: Some(MoeFfnConfig {
+                num_experts,
+                top_k,
+                expert_intermediate: exp_inter,
+                shared_intermediate: shared_inter,
+                first_moe_layer,
+                routed_scaling: 3.66,
+                norm_eps: 1e-20,
+            }),
+            conv_mix: None,
+        };
+        let cfg_bytes = cfg.to_json_bytes();
+        let mut tok_bytes = Vec::new();
+        tok_bytes.extend_from_slice(b"AEGTOK1\0");
+        tok_bytes.extend_from_slice(&(vocab as u32).to_le_bytes());
+        tok_bytes.extend_from_slice(&0u32.to_le_bytes());
+        tok_bytes.extend_from_slice(&0u32.to_le_bytes());
+        tok_bytes.extend_from_slice(&1u32.to_le_bytes());
+        tok_bytes.extend_from_slice(&1u32.to_le_bytes());
+        for b in 0..256u32 {
+            tok_bytes.extend_from_slice(&(b % vocab as u32).to_le_bytes());
+        }
+        for id in 0..vocab {
+            let s = format!("t{id}");
+            tok_bytes.extend_from_slice(&(s.len() as u16).to_le_bytes());
+            tok_bytes.extend_from_slice(s.as_bytes());
+        }
+        tok_bytes.push(0);
+
+        let make_f32_vec = |n: usize, val: f32| -> Vec<u8> {
+            (0..n).flat_map(|_| val.to_le_bytes()).collect()
+        };
+        let hash_f32 = |seed: usize, r: usize, c: usize, scale: f32| -> f32 {
+            let mut x = (seed as u64)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ (r as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                ^ (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+            x ^= x >> 31;
+            let u = ((x >> 40) as f32) / ((1u64 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+        let make_q4_rp = |rows: usize, cols: usize, seed: usize| -> Vec<u8> {
+            let rs = q4_row_stride_bytes(cols);
+            let mut out = vec![0u8; rows * rs];
+            let mut row = vec![0.0f32; cols];
+            for r in 0..rows {
+                for c in 0..cols {
+                    row[c] = hash_f32(seed, r, c, 0.35);
+                }
+                quantize_row_packed_q4_g32(&row, &mut out[r * rs..(r + 1) * rs]);
+            }
+            out
+        };
+        let quantize_mat = |edt: ExpertDType, rows: usize, cols: usize, seed: usize, had: u32| -> Vec<u8> {
+            let mut row = vec![0.0f32; cols];
+            match edt {
+                ExpertDType::Q2G64 => {
+                    let sc_off = q2_g64_scales_offset(rows, cols);
+                    let mut out = vec![0u8; q2_g64_total_bytes(rows, cols)];
+                    let mut sc = vec![0u16; cols / 64];
+                    let q_s = cols / 4;
+                    let sc_s = (cols / 64) * 2;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            row[c] = hash_f32(seed, r, c, 0.12);
+                        }
+                        if had > 0 { fwht_inplace(&mut row, had); }
+                        let (q_p, sc_p) = out.split_at_mut(sc_off);
+                        quantize_row_q2_g64(&row, &mut q_p[r * q_s..(r + 1) * q_s], &mut sc);
+                        for (g, &h) in sc.iter().enumerate() {
+                            sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    out
+                }
+                ExpertDType::Q3G32 => {
+                    let hi1_off = q3_g32_hi1_offset(rows, cols);
+                    let sc_off = q3_g32_scales_offset(rows, cols);
+                    let mut out = vec![0u8; q3_g32_total_bytes(rows, cols)];
+                    let mut sc = vec![0u16; cols / 32];
+                    let lo2_s = cols / 4;
+                    let hi1_s = cols / 8;
+                    let sc_s = (cols / 32) * 2;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            row[c] = hash_f32(seed, r, c, 0.12);
+                        }
+                        if had > 0 { fwht_inplace(&mut row, had); }
+                        let (lo2_p, rest) = out.split_at_mut(hi1_off);
+                        let (hi1_p, sc_p) = rest.split_at_mut(sc_off - hi1_off);
+                        quantize_row_q3_g32(
+                            &row,
+                            &mut lo2_p[r * lo2_s..(r + 1) * lo2_s],
+                            &mut hi1_p[r * hi1_s..(r + 1) * hi1_s],
+                            &mut sc,
+                        );
+                        for (g, &h) in sc.iter().enumerate() {
+                            sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    out
+                }
+                ExpertDType::Q4G32 => {
+                    let sc_off = q4_g32_scales_offset(rows, cols);
+                    let mut out = vec![0u8; q4_g32_total_bytes(rows, cols)];
+                    let mut sc = vec![0u16; cols / 32];
+                    let q_s = cols / 2;
+                    let sc_s = (cols / 32) * 2;
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            row[c] = hash_f32(seed, r, c, 0.12);
+                        }
+                        if had > 0 { fwht_inplace(&mut row, had); }
+                        let (q_p, sc_p) = out.split_at_mut(sc_off);
+                        quantize_row_q4_g32_mse(&row, &mut q_p[r * q_s..(r + 1) * q_s], &mut sc);
+                        for (g, &h) in sc.iter().enumerate() {
+                            sc_p[r * sc_s + g * 2..r * sc_s + g * 2 + 2].copy_from_slice(&h.to_le_bytes());
+                        }
+                    }
+                    out
+                }
+                ExpertDType::Q2G32 => unreachable!(),
+            }
+        };
+
+        let make_bf16_mat = |rows: usize, cols: usize, seed: usize, had: u32| -> Vec<u8> {
+            let mut row = vec![0.0f32; cols];
+            let mut out = Vec::with_capacity(rows * cols * 2);
+            for r in 0..rows {
+                for c in 0..cols {
+                    row[c] = hash_f32(seed, r, c, 0.12);
+                }
+                if had > 0 {
+                    fwht_inplace(&mut row, had);
+                }
+                for &v in &row {
+                    let b = ((v.to_bits() + 0x7fff + ((v.to_bits() >> 16) & 1)) >> 16) as u16;
+                    out.extend_from_slice(&b.to_le_bytes());
+                }
+            }
+            out
+        };
+
+        let build_file = |tag: &str, trunk_had: u32, trunk_bf16: bool, mismatch_qkv: bool| -> std::path::PathBuf {
+            let p = std::env::temp_dir().join(format!(
+                "aegon_cpu_rot_trunk_{tag}_{}.aegon",
+                std::process::id()
+            ));
+            let mut wr = AegonWriter::create(&p, ArchId::GqaDense, &cfg_bytes, &tok_bytes).unwrap();
+            wr.add_tensor("token_embd.weight", DType::Q4G32, &[vocab as u64, hs as u64], &make_q4_rp(vocab, hs, 1)).unwrap();
+            // lm_head stays unrotated (had_log2 = 0)
+            let lm_dt = if trunk_bf16 { DType::BF16 } else { DType::Q4G32 };
+            let lm_bytes = if trunk_bf16 {
+                make_bf16_mat(vocab, hs, 2, 0)
+            } else {
+                quantize_mat(ExpertDType::Q4G32, vocab, hs, 2, 0)
+            };
+            wr.add_tensor("output.weight", lm_dt, &[vocab as u64, hs as u64], &lm_bytes).unwrap();
+            wr.add_tensor("output_norm.weight", DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0)).unwrap();
+
+            let add_trunk = |wr: &mut AegonWriter, name: &str, rows: usize, cols: usize, seed: usize, had: u32| {
+                if trunk_bf16 {
+                    wr.add_tensor_with_flags(name, DType::BF16, &[rows as u64, cols as u64], had, &make_bf16_mat(rows, cols, seed, had)).unwrap();
+                } else {
+                    wr.add_tensor_with_flags(name, DType::Q4G32, &[rows as u64, cols as u64], had, &quantize_mat(ExpertDType::Q4G32, rows, cols, seed, had)).unwrap();
+                }
+            };
+
+            let q_rows = cfg.attn_q_rows();
+            let kv_dim = n_kv * hd;
+            let q_dim = n_heads * hd;
+            for l in 0..num_layers {
+                let pfx = format!("blk.{l}");
+                wr.add_tensor(&format!("{pfx}.attn_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0)).unwrap();
+                wr.add_tensor(&format!("{pfx}.post_attention_norm.weight"), DType::F32, &[hs as u64], &make_f32_vec(hs, 1.0)).unwrap();
+                let k_had = if mismatch_qkv && l == 0 { 0 } else { trunk_had };
+                add_trunk(&mut wr, &format!("{pfx}.attn_q.weight"), q_rows, hs, 10 + l, trunk_had);
+                add_trunk(&mut wr, &format!("{pfx}.attn_k.weight"), kv_dim, hs, 20 + l, k_had);
+                add_trunk(&mut wr, &format!("{pfx}.attn_v.weight"), kv_dim, hs, 30 + l, trunk_had);
+                add_trunk(&mut wr, &format!("{pfx}.attn_output.weight"), hs, q_dim, 40 + l, trunk_had);
+                if !cfg.is_moe_layer(l) {
+                    add_trunk(&mut wr, &format!("{pfx}.ffn_gate.weight"), dense_inter, hs, 50 + l, trunk_had);
+                    add_trunk(&mut wr, &format!("{pfx}.ffn_up.weight"), dense_inter, hs, 60 + l, trunk_had);
+                    add_trunk(&mut wr, &format!("{pfx}.ffn_down.weight"), hs, dense_inter, 70 + l, trunk_had);
+                } else {
+                    let rw: Vec<u8> = (0..num_experts * hs)
+                        .flat_map(|i| ((((i * 11 + l * 29) % 23) as f32 - 11.0) * 0.02).to_le_bytes())
+                        .collect();
+                    let rb: Vec<u8> = (0..num_experts)
+                        .flat_map(|e| ((e as f32) * 0.5).to_le_bytes())
+                        .collect();
+                    wr.add_tensor(&format!("{pfx}.ffn_gate_inp.weight"), DType::F32, &[num_experts as u64, hs as u64], &rw).unwrap();
+                    wr.add_tensor(&format!("{pfx}.exp_probs_b.bias"), DType::F32, &[num_experts as u64], &rb).unwrap();
+                    add_trunk(&mut wr, &format!("{pfx}.ffn_gate_shexp.weight"), shared_inter, hs, 80 + l, trunk_had);
+                    add_trunk(&mut wr, &format!("{pfx}.ffn_up_shexp.weight"), shared_inter, hs, 90 + l, trunk_had);
+                    add_trunk(&mut wr, &format!("{pfx}.ffn_down_shexp.weight"), hs, shared_inter, 100 + l, trunk_had);
+
+                    // Mixed Q2_G64 + Q3_G32 rotated (had_log2=6) 4K-aligned 2D expert records + exps_map
+                    let dts = [ExpertDType::Q2G64, ExpertDType::Q3G32, ExpertDType::Q2G64, ExpertDType::Q3G32, ExpertDType::Q2G64, ExpertDType::Q3G32];
+                    let exp_had = 6u32;
+                    let mut map_u16 = vec![0u16; num_experts];
+                    for fmt in [ExpertDType::Q2G64, ExpertDType::Q3G32] {
+                        let eids: Vec<usize> = dts.iter().enumerate().filter_map(|(e, &d)| (d == fmt).then_some(e)).collect();
+                        let rec_payload = fmt.record_bytes(hs, exp_inter);
+                        let rec_stride = align_up(rec_payload as u64, EXPERT_ALIGN) as usize;
+                        let mut blob = vec![0u8; eids.len() * rec_stride];
+                        for (li, &e) in eids.iter().enumerate() {
+                            map_u16[e] = encode_expert_map_entry(fmt, li).unwrap();
+                            let gm = quantize_mat(fmt, exp_inter, hs, 200 + l * 32 + e, exp_had);
+                            let um = quantize_mat(fmt, exp_inter, hs, 400 + l * 32 + e, exp_had);
+                            let dm = quantize_mat(fmt, hs, exp_inter, 600 + l * 32 + e, exp_had);
+                            let base = li * rec_stride;
+                            blob[base..base + gm.len()].copy_from_slice(&gm);
+                            blob[base + gm.len()..base + gm.len() + um.len()].copy_from_slice(&um);
+                            blob[base + gm.len() + um.len()..base + rec_payload].copy_from_slice(&dm);
+                        }
+                        wr.add_tensor_with_flags(&fmt.tensor_name(l), fmt.dtype(), &[eids.len() as u64, rec_stride as u64], exp_had | TENSOR_FLAG_EXPERT_ALIGN_4K, &blob).unwrap();
+                    }
+                    let map_bytes: Vec<u8> = map_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    wr.add_tensor(&format!("{pfx}.exps_map"), DType::U16, &[num_experts as u64], &map_bytes).unwrap();
+                }
+            }
+            wr.finish().unwrap();
+            p
+        };
+
+        let cosine = |a: &[f32], b: &[f32]| -> f64 {
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                dot += (x as f64) * (y as f64);
+                na += (x as f64) * (x as f64);
+                nb += (y as f64) * (y as f64);
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-30)
+        };
+
+        let p_bf_u = build_file("bf_unrot", 0, true, false);
+        let p_bf_r = build_file("bf_rot64", 6, true, false);
+        let p_q4_u = build_file("q4_unrot", 0, false, false);
+        let p_q4_r = build_file("q4_rot64", 6, false, false);
+        let p_bad = build_file("bad_qkv", 6, false, true);
+
+        // Mismatched q/k/v had_log2 must be rejected cleanly
+        assert!(Qwen35CpuModel::load(WeightSource::open(&p_bad).unwrap()).is_err());
+
+        let m_bf_u = Arc::new(Qwen35CpuModel::load(WeightSource::open(&p_bf_u).unwrap()).unwrap());
+        let m_bf_r = Arc::new(Qwen35CpuModel::load(WeightSource::open(&p_bf_r).unwrap()).unwrap());
+        let m_q4_u = Arc::new(Qwen35CpuModel::load(WeightSource::open(&p_q4_u).unwrap()).unwrap());
+        let m_q4_r = Arc::new(Qwen35CpuModel::load(WeightSource::open(&p_q4_r).unwrap()).unwrap());
+        for p in [&p_bf_u, &p_bf_r, &p_q4_u, &p_q4_r, &p_bad] {
+            let _ = std::fs::remove_file(p);
+        }
+
+        let prompt = [3u32, 11, 19, 7, 25];
+        // 1. Exact BF16 rotation invariance proof (W R @ R x == W x across all trunk & shared layers)
+        let mut s_bf_u = Qwen35CpuSession::new(Arc::clone(&m_bf_u), 64, 2);
+        let mut s_bf_r = Qwen35CpuSession::new(Arc::clone(&m_bf_r), 64, 2);
+        for (i, &t) in prompt.iter().enumerate() {
+            let want = i + 1 == prompt.len();
+            s_bf_u.forward_token(t, want).unwrap();
+            s_bf_r.forward_token(t, want).unwrap();
+        }
+        let cos_bf = cosine(&s_bf_u.logits, &s_bf_r.logits);
+        assert!(
+            cos_bf > 0.9999,
+            "BF16 rotated trunk had64 must match unrotated BF16 trunk: cos={cos_bf:.6}"
+        );
+
+        // 2. Q4_G32 rotated trunk + shared + mixed packed experts: decode == prefill bit-for-bit
+        //    and close to BF16 reference (only 4-bit quantization noise).
+        let mut s_q4_u = Qwen35CpuSession::new(Arc::clone(&m_q4_u), 64, 2);
+        let mut s_q4_r = Qwen35CpuSession::new(Arc::clone(&m_q4_r), 64, 2);
+        for (i, &t) in prompt.iter().enumerate() {
+            let want = i + 1 == prompt.len();
+            s_q4_u.forward_token(t, want).unwrap();
+            s_q4_r.forward_token(t, want).unwrap();
+        }
+        let mut s_q4_r_pre = Qwen35CpuSession::new(Arc::clone(&m_q4_r), 64, 2);
+        s_q4_r_pre.prefill_tokens(&prompt).unwrap();
+        assert!(s_q4_r.logits.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            s_q4_r_pre.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            s_q4_r.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "rotated trunk+shared+packed-experts prefill vs decode logits mismatch"
+        );
+        let cos_q4_vs_bf = cosine(&s_bf_u.logits, &s_q4_r.logits);
+        assert!(
+            cos_q4_vs_bf > 0.95,
+            "Q4 rotated trunk vs BF16 reference cosine too low: {cos_q4_vs_bf:.6}"
+        );
     }
 }

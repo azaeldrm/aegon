@@ -3,7 +3,9 @@
 //! Sits between the pinned T1 expert cache (Vulkan SSBO / Hexagon `rpcmem`) and flash (T3,
 //! `O_DIRECT`):
 //! - **Storage**: Anonymous `mmap` chunks (default 128 MiB, grown lazily chunk by chunk; never
-//!   allocated up front), each split into fixed `slot_stride`-byte expert slots.
+//!   allocated up front). Single-size models split each chunk into fixed `slot_stride`-byte slots;
+//!   mixed two-size models assign each chunk to class 0 (`small_slot_stride`) or class 1
+//!   (`slot_stride`) on demand and move chunks between classes when empty.
 //! - **Zero duplicates (Tideway-style)**: An expert lives in T1 or T2, never both. Eviction from
 //!   T1 demotes bytes into T2; a T2 hit copies bytes into T1 and immediately frees the T2 slot
 //!   (or atomically swaps in place via [`MoeRamTier::swap_or_demote`]).
@@ -94,8 +96,14 @@ pub fn ram_tier_mode_from_env() -> RamTierMode {
 pub struct RamTierConfig {
     pub num_layers: usize,
     pub num_experts: usize,
-    /// Fixed byte stride per slot (typically 4096-aligned `padded_len`).
+    /// Fixed byte stride per slot in single-size mode, or the larger (class 1) slot stride in
+    /// two-class mode (typically 4096-aligned `padded_len`).
     pub slot_stride: usize,
+    /// Optional smaller (class 0) slot stride in bytes (`0` = single-size mode, exact legacy
+    /// behaviour). When `0 < small_slot_stride < slot_stride`, experts with
+    /// `payload_len <= small_slot_stride` are stored in class-0 chunks and larger experts in
+    /// class-1 chunks.
+    pub small_slot_stride: usize,
     /// Hard upper cap in bytes (`min(fixed_cap, experts_not_in_t1 * slot_stride)`).
     pub max_bytes: u64,
     /// Target anonymous `mmap` chunk size (defaults to [`DEFAULT_T2_CHUNK_BYTES`] = 128 MiB).
@@ -123,6 +131,35 @@ impl RamTierConfig {
             num_layers,
             num_experts,
             slot_stride,
+            small_slot_stride: 0,
+            max_bytes,
+            chunk_bytes: DEFAULT_T2_CHUNK_BYTES,
+            reserve_bytes: PINNED_HEADROOM_RESERVE_BYTES,
+            turn_headroom_margin_bytes: TURN_HEADROOM_MIN_BYTES,
+            pressure_check_interval_ms: DEFAULT_PRESSURE_CHECK_INTERVAL_MS,
+            register_global: true,
+        }
+    }
+
+    /// Configure a two-size-class RAM tier with `small_slot_stride < large_slot_stride`.
+    /// Collapses cleanly to single-size mode if `small_slot_stride == 0 || small_slot_stride >= large_slot_stride`.
+    pub const fn new_two_class(
+        num_layers: usize,
+        num_experts: usize,
+        small_slot_stride: usize,
+        large_slot_stride: usize,
+        max_bytes: u64,
+    ) -> Self {
+        let small = if small_slot_stride > 0 && small_slot_stride < large_slot_stride {
+            small_slot_stride
+        } else {
+            0
+        };
+        Self {
+            num_layers,
+            num_experts,
+            slot_stride: large_slot_stride,
+            small_slot_stride: small,
             max_bytes,
             chunk_bytes: DEFAULT_T2_CHUNK_BYTES,
             reserve_bytes: PINNED_HEADROOM_RESERVE_BYTES,
@@ -336,6 +373,7 @@ struct T2SlotNode {
     key: ExpertKey,
     payload_len: u32,
     freq: u8,
+    class: u8,
     state: T2SlotState,
     prev: u32,
     next: u32,
@@ -349,6 +387,7 @@ impl T2SlotNode {
             key: ExpertKey { layer: 0, expert: 0 },
             payload_len: 0,
             freq: 0,
+            class: 0,
             state: T2SlotState::Unmapped,
             prev: NONE_IDX,
             next: NONE_IDX,
@@ -377,6 +416,7 @@ impl SlotList {
 struct AnonChunk {
     ptr: *mut u8,
     byte_len: usize,
+    class: u8,
     occupied: usize,
     protected: usize,
     last_touch_seq: u64,
@@ -385,11 +425,33 @@ struct AnonChunk {
 // Safety: AnonChunk pointers are exclusively accessed while holding `MoeRamTier::state`'s Mutex.
 unsafe impl Send for AnonChunk {}
 
+#[inline]
+const fn class_for_len(
+    payload_len: usize,
+    num_classes: usize,
+    class_strides: [usize; 2],
+) -> Option<usize> {
+    let max_stride = if num_classes == 2 {
+        class_strides[1]
+    } else {
+        class_strides[0]
+    };
+    if payload_len == 0 || payload_len > max_stride {
+        return None;
+    }
+    if num_classes == 2 && payload_len > class_strides[0] {
+        Some(1)
+    } else {
+        Some(0)
+    }
+}
+
 struct RamTierState {
     chunks: Vec<Option<AnonChunk>>,
+    chunks_by_class: [usize; 2],
     slots: Vec<T2SlotNode>,
-    free: SlotList,
-    lru: SlotList,
+    free: [SlotList; 2],
+    lru: [SlotList; 2],
     key_index: T2KeyIndex,
     pred_protected_slots: Vec<usize>,
     max_pred_protected: usize,
@@ -407,8 +469,13 @@ struct RamTierState {
 }
 
 impl RamTierState {
-    fn new(num_layers: usize, num_experts: usize, max_chunks: usize, slots_per_chunk: usize) -> Self {
-        let total_slots = max_chunks.saturating_mul(slots_per_chunk);
+    fn new(
+        num_layers: usize,
+        num_experts: usize,
+        max_chunks: usize,
+        max_slots_per_chunk: usize,
+    ) -> Self {
+        let total_slots = max_chunks.saturating_mul(max_slots_per_chunk);
         let max_pred_protected = if total_slots <= 1 {
             0
         } else {
@@ -416,9 +483,10 @@ impl RamTierState {
         };
         Self {
             chunks: (0..max_chunks).map(|_| None).collect(),
+            chunks_by_class: [0, 0],
             slots: vec![T2SlotNode::unmapped(); total_slots],
-            free: SlotList::empty(),
-            lru: SlotList::empty(),
+            free: [SlotList::empty(); 2],
+            lru: [SlotList::empty(); 2],
             key_index: T2KeyIndex::new(num_layers, num_experts),
             pred_protected_slots: Vec::with_capacity(max_pred_protected),
             max_pred_protected,
@@ -437,14 +505,27 @@ impl RamTierState {
     }
 
     #[inline]
-    fn set_pred_protected(&mut self, slot: usize, layer: usize, slots_per_chunk: usize) -> bool {
+    fn resident_slots(&self, slots_per_chunk: [usize; 2]) -> usize {
+        self.chunks_by_class[0]
+            .saturating_mul(slots_per_chunk[0])
+            .saturating_add(self.chunks_by_class[1].saturating_mul(slots_per_chunk[1]))
+    }
+
+    #[inline]
+    fn set_pred_protected(
+        &mut self,
+        slot: usize,
+        layer: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: [usize; 2],
+    ) -> bool {
         if self.slots[slot].protected_for_layer != NONE_IDX {
             self.slots[slot].protected_for_layer = layer as u32;
             return true;
         }
         // Also bound dynamically to at most half the currently resident capacity so small
         // lazily-grown T2 tiers still keep evictable headroom.
-        let resident_slots = self.chunks_resident.saturating_mul(slots_per_chunk);
+        let resident_slots = self.resident_slots(slots_per_chunk);
         let dyn_cap = self
             .max_pred_protected
             .min(resident_slots.saturating_sub(1));
@@ -453,30 +534,30 @@ impl RamTierState {
         }
         self.slots[slot].protected_for_layer = layer as u32;
         self.pred_protected_slots.push(slot);
-        if let Some(c) = self.chunks[slot / slots_per_chunk].as_mut() {
+        if let Some(c) = self.chunks[slot / max_slots_per_chunk].as_mut() {
             c.protected += 1;
         }
         true
     }
 
     #[inline]
-    fn clear_pred_protected(&mut self, slot: usize, slots_per_chunk: usize) {
+    fn clear_pred_protected(&mut self, slot: usize, max_slots_per_chunk: usize) {
         if self.slots[slot].protected_for_layer != NONE_IDX {
             self.slots[slot].protected_for_layer = NONE_IDX;
             if let Some(pos) = self.pred_protected_slots.iter().position(|&s| s == slot) {
                 self.pred_protected_slots.swap_remove(pos);
             }
-            if let Some(c) = self.chunks[slot / slots_per_chunk].as_mut() {
+            if let Some(c) = self.chunks[slot / max_slots_per_chunk].as_mut() {
                 c.protected = c.protected.saturating_sub(1);
             }
         }
     }
 
     #[inline]
-    fn list_mut(&mut self, state: T2SlotState) -> &mut SlotList {
+    fn list_mut(&mut self, state: T2SlotState, cls: usize) -> &mut SlotList {
         match state {
-            T2SlotState::Free => &mut self.free,
-            T2SlotState::Occupied => &mut self.lru,
+            T2SlotState::Free => &mut self.free[cls],
+            T2SlotState::Occupied => &mut self.lru[cls],
             T2SlotState::Unmapped => unreachable!("Unmapped slots are not in any list"),
         }
     }
@@ -484,79 +565,88 @@ impl RamTierState {
     #[inline]
     fn unlink(&mut self, idx: usize) {
         let st = self.slots[idx].state;
+        let cls = self.slots[idx].class as usize;
         let prev = self.slots[idx].prev;
         let next = self.slots[idx].next;
         if prev != NONE_IDX {
             self.slots[prev as usize].next = next;
         } else {
-            self.list_mut(st).head = next;
+            self.list_mut(st, cls).head = next;
         }
         if next != NONE_IDX {
             self.slots[next as usize].prev = prev;
         } else {
-            self.list_mut(st).tail = prev;
+            self.list_mut(st, cls).tail = prev;
         }
-        self.list_mut(st).len -= 1;
+        self.list_mut(st, cls).len -= 1;
         self.slots[idx].prev = NONE_IDX;
         self.slots[idx].next = NONE_IDX;
     }
 
     #[inline]
-    fn push_front(&mut self, st: T2SlotState, idx: usize) {
-        let old_head = self.list_mut(st).head;
+    fn push_front(&mut self, st: T2SlotState, cls: usize, idx: usize) {
+        let old_head = self.list_mut(st, cls).head;
         let idx_u32 = idx as u32;
         self.slots[idx].state = st;
+        self.slots[idx].class = cls as u8;
         self.slots[idx].prev = NONE_IDX;
         self.slots[idx].next = old_head;
         if old_head != NONE_IDX {
             self.slots[old_head as usize].prev = idx_u32;
         } else {
-            self.list_mut(st).tail = idx_u32;
+            self.list_mut(st, cls).tail = idx_u32;
         }
-        self.list_mut(st).head = idx_u32;
-        self.list_mut(st).len += 1;
+        self.list_mut(st, cls).head = idx_u32;
+        self.list_mut(st, cls).len += 1;
     }
 
     #[inline]
     fn move_to_front_lru(&mut self, idx: usize) {
-        if self.lru.head == idx as u32 {
+        let cls = self.slots[idx].class as usize;
+        if self.lru[cls].head == idx as u32 {
             return;
         }
         self.unlink(idx);
-        self.push_front(T2SlotState::Occupied, idx);
+        self.push_front(T2SlotState::Occupied, cls, idx);
     }
 
     #[inline]
-    fn pop_free(&mut self) -> Option<usize> {
-        if self.free.head == NONE_IDX {
+    fn pop_free(&mut self, cls: usize) -> Option<usize> {
+        if self.free[cls].head == NONE_IDX {
             return None;
         }
-        let idx = self.free.head as usize;
+        let idx = self.free[cls].head as usize;
         self.unlink(idx);
         Some(idx)
     }
 
     #[inline]
-    fn slot_ptr(&self, slot_idx: usize, slots_per_chunk: usize, slot_stride: usize) -> *mut u8 {
-        let chunk_idx = slot_idx / slots_per_chunk;
-        let local = slot_idx % slots_per_chunk;
+    fn slot_ptr(
+        &self,
+        slot_idx: usize,
+        max_slots_per_chunk: usize,
+        class_strides: [usize; 2],
+    ) -> *mut u8 {
+        let chunk_idx = slot_idx / max_slots_per_chunk;
+        let local = slot_idx % max_slots_per_chunk;
         let chunk = self.chunks[chunk_idx]
             .as_ref()
             .expect("slot belongs to a mapped chunk");
-        unsafe { chunk.ptr.add(local * slot_stride) }
+        let stride = class_strides[chunk.class as usize];
+        unsafe { chunk.ptr.add(local * stride) }
     }
 
-    fn find_lru_victim(&self) -> Option<usize> {
+    fn find_lru_victim(&self, cls: usize) -> Option<usize> {
         // Pass 1: prefer un-protected slots (protect predicted experts until consumed/retired).
-        if let Some(s) = self.find_lru_victim_inner(false) {
+        if let Some(s) = self.find_lru_victim_inner(cls, false) {
             return Some(s);
         }
         // Pass 2: clean fallback if every resident slot is protected (prevents deadlock/exhaustion).
-        self.find_lru_victim_inner(true)
+        self.find_lru_victim_inner(cls, true)
     }
 
-    fn find_lru_victim_inner(&self, allow_protected: bool) -> Option<usize> {
-        let mut cur = self.lru.tail;
+    fn find_lru_victim_inner(&self, cls: usize, allow_protected: bool) -> Option<usize> {
+        let mut cur = self.lru[cls].tail;
         let mut best_slot: Option<usize> = None;
         let mut best_freq = u8::MAX;
         let mut seen = 0usize;
@@ -582,11 +672,134 @@ impl RamTierState {
         best_slot
     }
 
+    /// Find an already-resident chunk of `cls` that currently has zero occupied slots.
+    fn find_empty_chunk(&self, cls: usize) -> Option<usize> {
+        self.chunks.iter().position(|c_opt| {
+            c_opt
+                .as_ref()
+                .is_some_and(|c| c.class as usize == cls && c.occupied == 0 && c.protected == 0)
+        })
+    }
+
+    /// Reassign an empty resident chunk (`occupied == 0`) from its current class to `new_cls`
+    /// without any `mmap`/`munmap` syscall.
+    fn reassign_empty_chunk(
+        &mut self,
+        chunk_idx: usize,
+        new_cls: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: [usize; 2],
+    ) {
+        let old_cls = self.chunks[chunk_idx]
+            .as_ref()
+            .expect("chunk must be resident")
+            .class as usize;
+        debug_assert_ne!(old_cls, new_cls);
+        debug_assert_eq!(self.chunks[chunk_idx].as_ref().unwrap().occupied, 0);
+
+        let base = chunk_idx * max_slots_per_chunk;
+        for local in 0..slots_per_chunk[old_cls] {
+            let slot_idx = base + local;
+            if self.slots[slot_idx].state == T2SlotState::Free {
+                self.unlink(slot_idx);
+                self.slots[slot_idx] = T2SlotNode::unmapped();
+            }
+        }
+        self.chunks_by_class[old_cls] = self.chunks_by_class[old_cls].saturating_sub(1);
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        let seq = self.touch_seq;
+        if let Some(c) = self.chunks[chunk_idx].as_mut() {
+            c.class = new_cls as u8;
+            c.occupied = 0;
+            c.protected = 0;
+            c.last_touch_seq = seq;
+        }
+        self.chunks_by_class[new_cls] += 1;
+        for local in (0..slots_per_chunk[new_cls]).rev() {
+            let slot_idx = base + local;
+            self.slots[slot_idx] = T2SlotNode::unmapped();
+            self.push_front(T2SlotState::Free, new_cls, slot_idx);
+        }
+    }
+
+    /// Starvation guard: if `to_cls` owns zero chunks and all resident chunks belong to `from_cls`,
+    /// evict the coldest chunk of `from_cls` and reassign it to `to_cls` in place (zero syscalls).
+    fn reclaim_coldest_chunk_for_class(
+        &mut self,
+        from_cls: usize,
+        to_cls: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: [usize; 2],
+    ) -> bool {
+        let mut best: Option<(usize, bool, bool, u64)> = None;
+        for (idx, c_opt) in self.chunks.iter().enumerate() {
+            let Some(c) = c_opt else { continue };
+            if c.class as usize != from_cls {
+                continue;
+            }
+            let is_empty = c.occupied == 0;
+            let no_prot = c.protected == 0;
+            let replace = match best {
+                None => true,
+                Some((_, b_empty, b_no_prot, b_seq)) => {
+                    (is_empty && !b_empty)
+                        || (is_empty == b_empty && no_prot && !b_no_prot)
+                        || (is_empty == b_empty && no_prot == b_no_prot && c.last_touch_seq < b_seq)
+                }
+            };
+            if replace {
+                best = Some((idx, is_empty, no_prot, c.last_touch_seq));
+            }
+        }
+        let Some((chunk_idx, _, _, _)) = best else {
+            return false;
+        };
+
+        let base = chunk_idx * max_slots_per_chunk;
+        for local in 0..slots_per_chunk[from_cls] {
+            let slot_idx = base + local;
+            match self.slots[slot_idx].state {
+                T2SlotState::Occupied => {
+                    let k = self.slots[slot_idx].key;
+                    self.key_index.remove(k);
+                    self.clear_pred_protected(slot_idx, max_slots_per_chunk);
+                    self.unlink(slot_idx);
+                    self.slots[slot_idx] = T2SlotNode::unmapped();
+                    self.evictions += 1;
+                }
+                T2SlotState::Free => {
+                    self.unlink(slot_idx);
+                    self.slots[slot_idx] = T2SlotNode::unmapped();
+                }
+                T2SlotState::Unmapped => {}
+            }
+        }
+        self.chunks_by_class[from_cls] = self.chunks_by_class[from_cls].saturating_sub(1);
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        let seq = self.touch_seq;
+        if let Some(c) = self.chunks[chunk_idx].as_mut() {
+            c.class = to_cls as u8;
+            c.occupied = 0;
+            c.protected = 0;
+            c.last_touch_seq = seq;
+        }
+        self.chunks_by_class[to_cls] += 1;
+        for local in (0..slots_per_chunk[to_cls]).rev() {
+            let slot_idx = base + local;
+            self.slots[slot_idx] = T2SlotNode::unmapped();
+            self.push_front(T2SlotState::Free, to_cls, slot_idx);
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn try_grow_chunk(
         &mut self,
         cfg: &RamTierConfig,
         chunk_mmap_bytes: usize,
-        slots_per_chunk: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: [usize; 2],
+        cls: usize,
         mem_reader: &(dyn Fn() -> Option<(u64, u64)> + Send + Sync),
     ) -> bool {
         if self.bytes_resident.saturating_add(chunk_mmap_bytes as u64) > cfg.max_bytes {
@@ -610,16 +823,18 @@ impl RamTierState {
         self.chunks[chunk_idx] = Some(AnonChunk {
             ptr,
             byte_len: chunk_mmap_bytes,
+            class: cls as u8,
             occupied: 0,
             protected: 0,
             last_touch_seq: seq,
         });
-        let base = chunk_idx * slots_per_chunk;
-        for local in (0..slots_per_chunk).rev() {
+        let base = chunk_idx * max_slots_per_chunk;
+        for local in (0..slots_per_chunk[cls]).rev() {
             let slot_idx = base + local;
             self.slots[slot_idx] = T2SlotNode::unmapped();
-            self.push_front(T2SlotState::Free, slot_idx);
+            self.push_front(T2SlotState::Free, cls, slot_idx);
         }
+        self.chunks_by_class[cls] += 1;
         self.chunks_resident += 1;
         self.chunks_allocated += 1;
         self.bytes_resident = self.bytes_resident.saturating_add(chunk_mmap_bytes as u64);
@@ -629,12 +844,19 @@ impl RamTierState {
         true
     }
 
-    fn free_chunk(&mut self, chunk_idx: usize, slots_per_chunk: usize, is_trim: bool) -> u64 {
+    fn free_chunk(
+        &mut self,
+        chunk_idx: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: [usize; 2],
+        is_trim: bool,
+    ) -> u64 {
         let Some(chunk) = self.chunks[chunk_idx].take() else {
             return 0;
         };
-        let base = chunk_idx * slots_per_chunk;
-        for local in 0..slots_per_chunk {
+        let cls = chunk.class as usize;
+        let base = chunk_idx * max_slots_per_chunk;
+        for local in 0..slots_per_chunk[cls] {
             let slot_idx = base + local;
             match self.slots[slot_idx].state {
                 T2SlotState::Occupied => {
@@ -661,6 +883,7 @@ impl RamTierState {
         }
         let freed = chunk.byte_len as u64;
         unsafe { unix_anon::free_anon(chunk.ptr, chunk.byte_len) };
+        self.chunks_by_class[cls] = self.chunks_by_class[cls].saturating_sub(1);
         self.chunks_resident = self.chunks_resident.saturating_sub(1);
         self.bytes_resident = self.bytes_resident.saturating_sub(freed);
         if is_trim {
@@ -671,8 +894,9 @@ impl RamTierState {
         freed
     }
 
-    /// Pick the coldest allocated chunk: prefer an empty chunk (`occupied == 0`), then chunks
-    /// with fewer prediction-protected slots, then the chunk with the oldest `last_touch_seq`.
+    /// Pick the coldest allocated chunk across all classes: prefer an empty chunk
+    /// (`occupied == 0`), then chunks with no prediction-protected slots, then the chunk with
+    /// the oldest `last_touch_seq`.
     fn pick_coldest_chunk(&self) -> Option<usize> {
         let mut best: Option<(usize, bool, bool, u64)> = None; // (idx, is_empty, has_no_prot, last_touch_seq)
         for (idx, c_opt) in self.chunks.iter().enumerate() {
@@ -694,94 +918,143 @@ impl RamTierState {
         best.map(|(idx, _, _, _)| idx)
     }
 
-    fn trim_all(&mut self, slots_per_chunk: usize) -> u64 {
+    fn trim_all(&mut self, max_slots_per_chunk: usize, slots_per_chunk: [usize; 2]) -> u64 {
         let mut freed = 0u64;
         for c_idx in 0..self.chunks.len() {
             if let Some(chunk) = self.chunks[c_idx].take() {
+                let cls = chunk.class as usize;
                 let len = chunk.byte_len as u64;
                 unsafe { unix_anon::free_anon(chunk.ptr, chunk.byte_len) };
                 freed = freed.saturating_add(len);
                 self.chunks_freed_trim += 1;
-                let base = c_idx * slots_per_chunk;
-                for local in 0..slots_per_chunk {
+                let base = c_idx * max_slots_per_chunk;
+                for local in 0..slots_per_chunk[cls] {
                     self.slots[base + local] = T2SlotNode::unmapped();
                 }
             }
         }
         self.key_index.clear();
         self.pred_protected_slots.clear();
-        self.free = SlotList::empty();
-        self.lru = SlotList::empty();
+        self.free = [SlotList::empty(); 2];
+        self.lru = [SlotList::empty(); 2];
+        self.chunks_by_class = [0, 0];
         self.chunks_resident = 0;
         self.bytes_resident = 0;
         freed
+    }
+
+    #[inline]
+    fn remove_slot(&mut self, slot_idx: usize, max_slots_per_chunk: usize) {
+        let cls = self.slots[slot_idx].class as usize;
+        self.clear_pred_protected(slot_idx, max_slots_per_chunk);
+        self.unlink(slot_idx);
+        self.slots[slot_idx].payload_len = 0;
+        self.push_front(T2SlotState::Free, cls, slot_idx);
+        if let Some(c) = self.chunks[slot_idx / max_slots_per_chunk].as_mut() {
+            c.occupied = c.occupied.saturating_sub(1);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn demote_locked(
         &mut self,
         cfg: &RamTierConfig,
+        num_classes: usize,
+        class_strides: [usize; 2],
         chunk_mmap_bytes: usize,
-        slots_per_chunk: usize,
+        max_slots_per_chunk: usize,
+        slots_per_chunk: [usize; 2],
         mem_reader: &(dyn Fn() -> Option<(u64, u64)> + Send + Sync),
         key: ExpertKey,
         src: &[u8],
         freq: u8,
     ) -> bool {
-        if src.is_empty() || src.len() > cfg.slot_stride {
+        let Some(cls) = class_for_len(src.len(), num_classes, class_strides) else {
             return false;
-        }
+        };
         if (key.layer as usize) >= cfg.num_layers || (key.expert as usize) >= cfg.num_experts {
             return false;
         }
-        // Defensive: if already present, overwrite in place and refresh recency.
+        // Defensive: if already present, overwrite in place if same class, else move to `cls`.
         if let Some(existing) = self.key_index.get(key) {
-            let dst = self.slot_ptr(existing, slots_per_chunk, cfg.slot_stride);
-            unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
-            self.slots[existing].payload_len = src.len() as u32;
-            self.slots[existing].freq = freq;
-            self.move_to_front_lru(existing);
-            self.touch_seq = self.touch_seq.wrapping_add(1);
-            let seq = self.touch_seq;
-            if let Some(c) = self.chunks[existing / slots_per_chunk].as_mut() {
-                c.last_touch_seq = seq;
+            if self.slots[existing].class as usize == cls {
+                let dst = self.slot_ptr(existing, max_slots_per_chunk, class_strides);
+                unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
+                self.slots[existing].payload_len = src.len() as u32;
+                self.slots[existing].freq = freq;
+                self.move_to_front_lru(existing);
+                self.touch_seq = self.touch_seq.wrapping_add(1);
+                let seq = self.touch_seq;
+                if let Some(c) = self.chunks[existing / max_slots_per_chunk].as_mut() {
+                    c.last_touch_seq = seq;
+                }
+                self.demotions += 1;
+                return true;
             }
-            self.demotions += 1;
-            return true;
+            self.key_index.remove(key);
+            self.remove_slot(existing, max_slots_per_chunk);
         }
 
-        let slot_idx = if let Some(s) = self.pop_free() {
+        let slot_idx = if let Some(s) = self.pop_free(cls) {
             s
-        } else if self.try_grow_chunk(cfg, chunk_mmap_bytes, slots_per_chunk, mem_reader) {
-            match self.pop_free() {
+        } else if num_classes == 2
+            && let Some(empty_c) = self.find_empty_chunk(1 - cls)
+        {
+            self.reassign_empty_chunk(empty_c, cls, max_slots_per_chunk, slots_per_chunk);
+            match self.pop_free(cls) {
                 Some(s) => s,
                 None => return false,
             }
-        } else if let Some(victim) = self.find_lru_victim() {
+        } else if self.try_grow_chunk(
+            cfg,
+            chunk_mmap_bytes,
+            max_slots_per_chunk,
+            slots_per_chunk,
+            cls,
+            mem_reader,
+        ) {
+            match self.pop_free(cls) {
+                Some(s) => s,
+                None => return false,
+            }
+        } else if let Some(victim) = self.find_lru_victim(cls) {
             let old_key = self.slots[victim].key;
             self.key_index.remove(old_key);
-            self.clear_pred_protected(victim, slots_per_chunk);
+            self.clear_pred_protected(victim, max_slots_per_chunk);
             self.unlink(victim);
-            if let Some(c) = self.chunks[victim / slots_per_chunk].as_mut() {
+            if let Some(c) = self.chunks[victim / max_slots_per_chunk].as_mut() {
                 c.occupied = c.occupied.saturating_sub(1);
             }
             self.evictions += 1;
             victim
+        } else if num_classes == 2
+            && self.chunks_by_class[1 - cls] > 0
+            && self.reclaim_coldest_chunk_for_class(
+                1 - cls,
+                cls,
+                max_slots_per_chunk,
+                slots_per_chunk,
+            )
+        {
+            match self.pop_free(cls) {
+                Some(s) => s,
+                None => return false,
+            }
         } else {
             // No chunks resident and MemAvailable/cap prevented growing chunk 0: drop silently.
             return false;
         };
 
-        let dst = self.slot_ptr(slot_idx, slots_per_chunk, cfg.slot_stride);
+        let dst = self.slot_ptr(slot_idx, max_slots_per_chunk, class_strides);
         unsafe { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) };
         self.slots[slot_idx].key = key;
         self.slots[slot_idx].payload_len = src.len() as u32;
         self.slots[slot_idx].freq = freq;
         self.key_index.insert(key, slot_idx);
-        self.push_front(T2SlotState::Occupied, slot_idx);
+        self.push_front(T2SlotState::Occupied, cls, slot_idx);
         self.touch_seq = self.touch_seq.wrapping_add(1);
         let seq = self.touch_seq;
-        if let Some(c) = self.chunks[slot_idx / slots_per_chunk].as_mut() {
+        if let Some(c) = self.chunks[slot_idx / max_slots_per_chunk].as_mut() {
             c.occupied += 1;
             c.last_touch_seq = seq;
         }
@@ -852,8 +1125,11 @@ pub fn trim_all_ram_tiers(level: i32) -> u64 {
 /// Shared, thread-safe reclaimable T2 RAM tier for MoE experts.
 pub struct MoeRamTier {
     cfg: RamTierConfig,
+    num_classes: usize,
+    class_strides: [usize; 2],
     chunk_mmap_bytes: usize,
-    slots_per_chunk: usize,
+    slots_per_chunk: [usize; 2],
+    max_slots_per_chunk: usize,
     max_chunks: usize,
     mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
     created_at: Instant,
@@ -883,6 +1159,88 @@ impl MoeRamTier {
             direct_io_active,
             ram_tier_mode_from_env(),
         )
+    }
+
+    /// Construct a two-size-class T2 RAM tier according to `AEGON_MOE_RAM_TIER_MB` (`auto|0|<N>`),
+    /// for mixed-precision models with two distinct expert record strides
+    /// `slot_strides = [small_stride, large_stride]`.
+    ///
+    /// Collapses cleanly to single-size mode when only one size class is present or overflows T1.
+    pub fn from_env_two_class(
+        num_layers: usize,
+        num_experts: usize,
+        slot_strides: [usize; 2],
+        experts_not_in_t1: [usize; 2],
+        direct_io_active: bool,
+    ) -> Option<Arc<Self>> {
+        Self::from_mode_two_class(
+            num_layers,
+            num_experts,
+            slot_strides,
+            experts_not_in_t1,
+            direct_io_active,
+            ram_tier_mode_from_env(),
+        )
+    }
+
+    /// Construct a two-size-class T2 RAM tier for an explicit [`RamTierMode`].
+    pub fn from_mode_two_class(
+        num_layers: usize,
+        num_experts: usize,
+        slot_strides: [usize; 2],
+        experts_not_in_t1: [usize; 2],
+        direct_io_active: bool,
+        mode: RamTierMode,
+    ) -> Option<Arc<Self>> {
+        let [s0, s1] = slot_strides;
+        let [r0, r1] = experts_not_in_t1;
+        if s0 == 0 || s1 == 0 || s0 >= s1 {
+            return Self::from_mode(
+                num_layers,
+                num_experts,
+                s0.max(s1),
+                r0.saturating_add(r1),
+                direct_io_active,
+                mode,
+            );
+        }
+        if r0 == 0 && r1 == 0 {
+            return None;
+        }
+        if r0 == 0 {
+            return Self::from_mode(num_layers, num_experts, s1, r1, direct_io_active, mode);
+        }
+        if r1 == 0 {
+            return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
+        }
+        let remaining_bytes = (r0 as u64)
+            .saturating_mul(s0 as u64)
+            .saturating_add((r1 as u64).saturating_mul(s1 as u64));
+        let max_bytes = match mode {
+            RamTierMode::Disabled => return None,
+            RamTierMode::Auto => {
+                if !direct_io_active {
+                    return None;
+                }
+                remaining_bytes
+            }
+            RamTierMode::FixedMb(mb) => {
+                let cap = (mb as u64).saturating_mul(1024 * 1024);
+                cap.min(remaining_bytes)
+            }
+        };
+        let s1_aligned = s1.next_multiple_of(4096) as u64;
+        if max_bytes < s1_aligned {
+            return Self::from_mode(num_layers, num_experts, s0, r0, direct_io_active, mode);
+        }
+        let mut cfg = RamTierConfig::new_two_class(num_layers, num_experts, s0, s1, max_bytes);
+        // Clamp chunk size if fixed cap is smaller than 2 chunks so both size classes can coexist.
+        if max_bytes >= 2 * s1_aligned && max_bytes / (cfg.chunk_bytes as u64) < 2 {
+            cfg.chunk_bytes = ((max_bytes / 2) as usize).max(s1_aligned as usize);
+        } else if (cfg.chunk_bytes as u64) > max_bytes {
+            cfg.chunk_bytes = max_bytes as usize;
+        }
+        Some(Self::new(cfg))
     }
 
     /// Construct a T2 RAM tier for an explicit [`RamTierMode`].
@@ -933,23 +1291,58 @@ impl MoeRamTier {
         mem_reader: Arc<dyn Fn() -> Option<(u64, u64)> + Send + Sync>,
     ) -> Arc<Self> {
         assert!(cfg.slot_stride > 0, "slot_stride must be > 0");
-        let target_chunk = cfg.chunk_bytes.max(cfg.slot_stride);
-        let max_chunk_by_cap = (cfg.max_bytes.min(usize::MAX as u64) as usize).max(cfg.slot_stride);
-        let eff_chunk_target = target_chunk.min(max_chunk_by_cap);
-        let slots_per_chunk = (eff_chunk_target / cfg.slot_stride).max(1);
-        let raw_chunk_bytes = slots_per_chunk.saturating_mul(cfg.slot_stride);
-        // Page-align mmap length (exact multiple of 4096).
-        let chunk_mmap_bytes = raw_chunk_bytes.next_multiple_of(4096);
-        let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
-            0
-        } else {
-            (cfg.max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
-        };
+        let two_class = cfg.small_slot_stride > 0 && cfg.small_slot_stride < cfg.slot_stride;
+        let (num_classes, class_strides, chunk_mmap_bytes, slots_per_chunk, max_chunks) =
+            if two_class {
+                let s0 = cfg.small_slot_stride;
+                let s1 = cfg.slot_stride;
+                let s1_aligned = s1.next_multiple_of(4096);
+                let target = cfg.chunk_bytes.max(s1_aligned);
+                let cap_usize = cfg.max_bytes.min(usize::MAX as u64) as usize;
+                let chunk_mmap_bytes = if cap_usize >= s1_aligned {
+                    (target.min(cap_usize) & !4095).max(s1_aligned)
+                } else {
+                    s1_aligned
+                };
+                let spc0 = (chunk_mmap_bytes / s0).max(1);
+                let spc1 = (chunk_mmap_bytes / s1).max(1);
+                let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
+                    0
+                } else {
+                    (cfg.max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+                };
+                (2usize, [s0, s1], chunk_mmap_bytes, [spc0, spc1], max_chunks)
+            } else {
+                let target_chunk = cfg.chunk_bytes.max(cfg.slot_stride);
+                let max_chunk_by_cap =
+                    (cfg.max_bytes.min(usize::MAX as u64) as usize).max(cfg.slot_stride);
+                let eff_chunk_target = target_chunk.min(max_chunk_by_cap);
+                let spc = (eff_chunk_target / cfg.slot_stride).max(1);
+                let raw_chunk_bytes = spc.saturating_mul(cfg.slot_stride);
+                // Page-align mmap length (exact multiple of 4096).
+                let chunk_mmap_bytes = raw_chunk_bytes.next_multiple_of(4096);
+                let max_chunks = if cfg.max_bytes < chunk_mmap_bytes as u64 {
+                    0
+                } else {
+                    (cfg.max_bytes / chunk_mmap_bytes as u64).min(usize::MAX as u64) as usize
+                };
+                (
+                    1usize,
+                    [cfg.slot_stride, cfg.slot_stride],
+                    chunk_mmap_bytes,
+                    [spc, spc],
+                    max_chunks,
+                )
+            };
+        let max_slots_per_chunk = slots_per_chunk[0].max(slots_per_chunk[1]);
 
         let tier = Arc::new(Self {
             cfg,
+            num_classes,
+            class_strides,
             chunk_mmap_bytes,
             slots_per_chunk,
+            max_slots_per_chunk,
             max_chunks,
             mem_reader,
             created_at: Instant::now(),
@@ -958,7 +1351,7 @@ impl MoeRamTier {
                 cfg.num_layers,
                 cfg.num_experts,
                 max_chunks,
-                slots_per_chunk,
+                max_slots_per_chunk,
             )),
         });
         if cfg.register_global {
@@ -968,8 +1361,18 @@ impl MoeRamTier {
     }
 
     #[inline]
+    pub const fn is_two_class(&self) -> bool {
+        self.num_classes == 2
+    }
+
+    #[inline]
     pub const fn slot_stride(&self) -> usize {
         self.cfg.slot_stride
+    }
+
+    #[inline]
+    pub const fn class_strides(&self) -> [usize; 2] {
+        self.class_strides
     }
 
     #[inline]
@@ -979,7 +1382,16 @@ impl MoeRamTier {
 
     #[inline]
     pub const fn slots_per_chunk(&self) -> usize {
-        self.slots_per_chunk
+        self.slots_per_chunk[0]
+    }
+
+    #[inline]
+    pub const fn slots_per_chunk_for_class(&self, cls: usize) -> usize {
+        if cls == 0 {
+            self.slots_per_chunk[0]
+        } else {
+            self.slots_per_chunk[1]
+        }
     }
 
     #[inline]
@@ -990,6 +1402,10 @@ impl MoeRamTier {
     #[inline]
     pub const fn max_bytes(&self) -> u64 {
         self.cfg.max_bytes
+    }
+
+    pub fn chunks_resident_by_class(&self) -> [usize; 2] {
+        self.state.lock().unwrap().chunks_by_class
     }
 
     /// Check whether `key` is currently resident in T2 (does not modify stats or LRU).
@@ -1015,7 +1431,12 @@ impl MoeRamTier {
         let Some(slot_idx) = st.key_index.get(key) else {
             return false;
         };
-        st.set_pred_protected(slot_idx, key.layer as usize, self.slots_per_chunk)
+        st.set_pred_protected(
+            slot_idx,
+            key.layer as usize,
+            self.max_slots_per_chunk,
+            self.slots_per_chunk,
+        )
     }
 
     /// Single-lock check: returns `true` if `key` is currently resident in T2, and also marks it
@@ -1030,7 +1451,12 @@ impl MoeRamTier {
         let Some(slot_idx) = st.key_index.get(key) else {
             return false;
         };
-        let _ = st.set_pred_protected(slot_idx, key.layer as usize, self.slots_per_chunk);
+        let _ = st.set_pred_protected(
+            slot_idx,
+            key.layer as usize,
+            self.max_slots_per_chunk,
+            self.slots_per_chunk,
+        );
         true
     }
 
@@ -1058,7 +1484,7 @@ impl MoeRamTier {
             if st.slots[slot].protected_for_layer == target {
                 st.slots[slot].protected_for_layer = NONE_IDX;
                 st.pred_protected_slots.swap_remove(i);
-                if let Some(c) = st.chunks[slot / self.slots_per_chunk].as_mut() {
+                if let Some(c) = st.chunks[slot / self.max_slots_per_chunk].as_mut() {
                     c.protected = c.protected.saturating_sub(1);
                 }
                 retired += 1;
@@ -1076,7 +1502,7 @@ impl MoeRamTier {
         let slots: Vec<usize> = st.pred_protected_slots.drain(..).collect();
         for slot in slots {
             st.slots[slot].protected_for_layer = NONE_IDX;
-            if let Some(c) = st.chunks[slot / self.slots_per_chunk].as_mut() {
+            if let Some(c) = st.chunks[slot / self.max_slots_per_chunk].as_mut() {
                 c.protected = c.protected.saturating_sub(1);
             }
         }
@@ -1107,17 +1533,11 @@ impl MoeRamTier {
             st.misses += 1;
             return None;
         }
-        let src = st.slot_ptr(slot_idx, self.slots_per_chunk, self.cfg.slot_stride);
+        let src = st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
         unsafe { ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), payload_len) };
 
         st.key_index.remove(key);
-        st.clear_pred_protected(slot_idx, self.slots_per_chunk);
-        st.unlink(slot_idx);
-        st.slots[slot_idx].payload_len = 0;
-        st.push_front(T2SlotState::Free, slot_idx);
-        if let Some(c) = st.chunks[slot_idx / self.slots_per_chunk].as_mut() {
-            c.occupied = c.occupied.saturating_sub(1);
-        }
+        st.remove_slot(slot_idx, self.max_slots_per_chunk);
         st.hits += 1;
         Some(payload_len)
     }
@@ -1129,7 +1549,10 @@ impl MoeRamTier {
         let mut st = self.state.lock().unwrap();
         st.demote_locked(
             &self.cfg,
+            self.num_classes,
+            self.class_strides,
             self.chunk_mmap_bytes,
+            self.max_slots_per_chunk,
             self.slots_per_chunk,
             self.mem_reader.as_ref(),
             key,
@@ -1140,8 +1563,9 @@ impl MoeRamTier {
 
     /// Atomic T1↔T2 swap-or-demote for an evicted T1 slot being reused for `new_key`:
     /// - If `new_key` is in T2: swaps `t1_slot_buf` (`old_key`'s bytes) with `new_key`'s bytes
-    ///   in place using a 4 KiB stack buffer, replaces `new_key` with `old_key` in T2's index,
-    ///   and returns `true` (T2 hit — zero extra T2 slot needed, zero chance of self-eviction!).
+    ///   (in place via a 4 KiB stack buffer when both experts belong to the same size class, or
+    ///   across classes when they differ), replaces `new_key` with `old_key` in T2, and returns
+    ///   `true` (T2 hit — zero chance of self-eviction!).
     /// - If `new_key` is NOT in T2: demotes `old_key` (`&t1_slot_buf[..old_len]`) into T2 and
     ///   returns `false` (T2 miss — caller loads `new_key` from flash into `t1_slot_buf`).
     pub fn swap_or_demote(
@@ -1159,58 +1583,68 @@ impl MoeRamTier {
             && (new_key.expert as usize) < self.cfg.num_experts;
         if new_in_range && let Some(slot_idx) = st.key_index.get(new_key) {
             let stored_len = st.slots[slot_idx].payload_len as usize;
+            let stored_cls = st.slots[slot_idx].class as usize;
             if stored_len <= t1_slot_buf.len()
                 && old_len <= self.cfg.slot_stride
                 && old_len <= t1_slot_buf.len()
                 && (new_len == 0 || stored_len == new_len)
             {
-                let t2_ptr = st.slot_ptr(slot_idx, self.slots_per_chunk, self.cfg.slot_stride);
-                let common = old_len.min(stored_len);
-                let mut tmp = [0u8; 4096];
-                let mut off = 0usize;
-                while off < common {
-                    let n = (common - off).min(tmp.len());
-                    unsafe {
-                        ptr::copy_nonoverlapping(t1_slot_buf.as_ptr().add(off), tmp.as_mut_ptr(), n);
-                        ptr::copy_nonoverlapping(t2_ptr.add(off), t1_slot_buf.as_mut_ptr().add(off), n);
-                        ptr::copy_nonoverlapping(tmp.as_ptr(), t2_ptr.add(off), n);
-                    }
-                    off += n;
-                }
-                if stored_len > common {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            t2_ptr.add(common),
-                            t1_slot_buf.as_mut_ptr().add(common),
-                            stored_len - common,
-                        );
-                    }
-                } else if old_len > common {
-                    unsafe {
-                        ptr::copy_nonoverlapping(
-                            t1_slot_buf.as_ptr().add(common),
-                            t2_ptr.add(common),
-                            old_len - common,
-                        );
-                    }
-                }
-
-                // Replace new_key with old_key in the exact same T2 slot.
-                st.key_index.remove(new_key);
-                st.clear_pred_protected(slot_idx, self.slots_per_chunk);
                 let old_in_range = (old_key.layer as usize) < self.cfg.num_layers
                     && (old_key.expert as usize) < self.cfg.num_experts;
-                if old_in_range && old_len > 0 {
-                    // Defensive: if old_key was somehow already in T2, remove duplicate first.
+                let old_cls_opt = if old_in_range && old_len > 0 {
+                    class_for_len(old_len, self.num_classes, self.class_strides)
+                } else {
+                    None
+                };
+
+                if old_cls_opt == Some(stored_cls) {
+                    // Same size class: zero-alloc 4 KiB stack-buffer swap in place.
+                    let t2_ptr =
+                        st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
+                    let common = old_len.min(stored_len);
+                    let mut tmp = [0u8; 4096];
+                    let mut off = 0usize;
+                    while off < common {
+                        let n = (common - off).min(tmp.len());
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                t1_slot_buf.as_ptr().add(off),
+                                tmp.as_mut_ptr(),
+                                n,
+                            );
+                            ptr::copy_nonoverlapping(
+                                t2_ptr.add(off),
+                                t1_slot_buf.as_mut_ptr().add(off),
+                                n,
+                            );
+                            ptr::copy_nonoverlapping(tmp.as_ptr(), t2_ptr.add(off), n);
+                        }
+                        off += n;
+                    }
+                    if stored_len > common {
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                t2_ptr.add(common),
+                                t1_slot_buf.as_mut_ptr().add(common),
+                                stored_len - common,
+                            );
+                        }
+                    } else if old_len > common {
+                        unsafe {
+                            ptr::copy_nonoverlapping(
+                                t1_slot_buf.as_ptr().add(common),
+                                t2_ptr.add(common),
+                                old_len - common,
+                            );
+                        }
+                    }
+
+                    st.key_index.remove(new_key);
+                    st.clear_pred_protected(slot_idx, self.max_slots_per_chunk);
+                    // Defensive: remove duplicate old_key if somehow present.
                     if let Some(dup) = st.key_index.get(old_key) {
                         st.key_index.remove(old_key);
-                        st.clear_pred_protected(dup, self.slots_per_chunk);
-                        st.unlink(dup);
-                        st.slots[dup].payload_len = 0;
-                        st.push_front(T2SlotState::Free, dup);
-                        if let Some(c) = st.chunks[dup / self.slots_per_chunk].as_mut() {
-                            c.occupied = c.occupied.saturating_sub(1);
-                        }
+                        st.remove_slot(dup, self.max_slots_per_chunk);
                     }
                     st.slots[slot_idx].key = old_key;
                     st.slots[slot_idx].payload_len = old_len as u32;
@@ -1219,20 +1653,82 @@ impl MoeRamTier {
                     st.move_to_front_lru(slot_idx);
                     st.touch_seq = st.touch_seq.wrapping_add(1);
                     let seq = st.touch_seq;
-                    if let Some(c) = st.chunks[slot_idx / self.slots_per_chunk].as_mut() {
+                    if let Some(c) = st.chunks[slot_idx / self.max_slots_per_chunk].as_mut() {
                         c.last_touch_seq = seq;
                     }
                     st.demotions += 1;
-                } else {
-                    st.unlink(slot_idx);
-                    st.slots[slot_idx].payload_len = 0;
-                    st.push_front(T2SlotState::Free, slot_idx);
-                    if let Some(c) = st.chunks[slot_idx / self.slots_per_chunk].as_mut() {
-                        c.occupied = c.occupied.saturating_sub(1);
+                    st.hits += 1;
+                    return true;
+                } else if let Some(old_cls) = old_cls_opt {
+                    // Cross-class swap: copy old_key into old_cls and promote new_key from stored_cls.
+                    if let Some(dup) = st.key_index.get(old_key) {
+                        st.key_index.remove(old_key);
+                        st.remove_slot(dup, self.max_slots_per_chunk);
                     }
+                    if let Some(dst_slot) = st.pop_free(old_cls) {
+                        // Zero-alloc fast path: free slot already available in old_cls.
+                        let dst_ptr =
+                            st.slot_ptr(dst_slot, self.max_slots_per_chunk, self.class_strides);
+                        let src_ptr =
+                            st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
+                        unsafe {
+                            ptr::copy_nonoverlapping(t1_slot_buf.as_ptr(), dst_ptr, old_len);
+                            ptr::copy_nonoverlapping(src_ptr, t1_slot_buf.as_mut_ptr(), stored_len);
+                        }
+                        st.key_index.remove(new_key);
+                        st.remove_slot(slot_idx, self.max_slots_per_chunk);
+
+                        st.slots[dst_slot].key = old_key;
+                        st.slots[dst_slot].payload_len = old_len as u32;
+                        st.slots[dst_slot].freq = old_freq;
+                        st.key_index.insert(old_key, dst_slot);
+                        st.push_front(T2SlotState::Occupied, old_cls, dst_slot);
+                        st.touch_seq = st.touch_seq.wrapping_add(1);
+                        let seq = st.touch_seq;
+                        if let Some(c) = st.chunks[dst_slot / self.max_slots_per_chunk].as_mut() {
+                            c.occupied += 1;
+                            c.last_touch_seq = seq;
+                        }
+                        st.demotions += 1;
+                        st.hits += 1;
+                        return true;
+                    }
+                    // Fallback when old_cls has no free slot: free new_key's slot first (so its
+                    // chunk can move to old_cls if now empty), then demote old_key cleanly.
+                    let old_bytes = t1_slot_buf[..old_len].to_vec();
+                    let src_ptr =
+                        st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
+                    unsafe {
+                        ptr::copy_nonoverlapping(src_ptr, t1_slot_buf.as_mut_ptr(), stored_len);
+                    }
+                    st.key_index.remove(new_key);
+                    st.remove_slot(slot_idx, self.max_slots_per_chunk);
+                    st.demote_locked(
+                        &self.cfg,
+                        self.num_classes,
+                        self.class_strides,
+                        self.chunk_mmap_bytes,
+                        self.max_slots_per_chunk,
+                        self.slots_per_chunk,
+                        self.mem_reader.as_ref(),
+                        old_key,
+                        &old_bytes,
+                        old_freq,
+                    );
+                    st.hits += 1;
+                    return true;
+                } else {
+                    // No old_key to demote: promote new_key and free its slot.
+                    let src_ptr =
+                        st.slot_ptr(slot_idx, self.max_slots_per_chunk, self.class_strides);
+                    unsafe {
+                        ptr::copy_nonoverlapping(src_ptr, t1_slot_buf.as_mut_ptr(), stored_len);
+                    }
+                    st.key_index.remove(new_key);
+                    st.remove_slot(slot_idx, self.max_slots_per_chunk);
+                    st.hits += 1;
+                    return true;
                 }
-                st.hits += 1;
-                return true;
             }
         }
 
@@ -1240,7 +1736,10 @@ impl MoeRamTier {
         if old_len > 0 && old_len <= t1_slot_buf.len() {
             st.demote_locked(
                 &self.cfg,
+                self.num_classes,
+                self.class_strides,
                 self.chunk_mmap_bytes,
+                self.max_slots_per_chunk,
                 self.slots_per_chunk,
                 self.mem_reader.as_ref(),
                 old_key,
@@ -1263,13 +1762,7 @@ impl MoeRamTier {
             return false;
         };
         st.key_index.remove(key);
-        st.clear_pred_protected(slot_idx, self.slots_per_chunk);
-        st.unlink(slot_idx);
-        st.slots[slot_idx].payload_len = 0;
-        st.push_front(T2SlotState::Free, slot_idx);
-        if let Some(c) = st.chunks[slot_idx / self.slots_per_chunk].as_mut() {
-            c.occupied = c.occupied.saturating_sub(1);
-        }
+        st.remove_slot(slot_idx, self.max_slots_per_chunk);
         true
     }
 
@@ -1342,7 +1835,12 @@ impl MoeRamTier {
             let Some(c_idx) = st.pick_coldest_chunk() else {
                 break;
             };
-            let b = st.free_chunk(c_idx, self.slots_per_chunk, false);
+            let b = st.free_chunk(
+                c_idx,
+                self.max_slots_per_chunk,
+                self.slots_per_chunk,
+                false,
+            );
             if b == 0 {
                 break;
             }
@@ -1356,7 +1854,7 @@ impl MoeRamTier {
     /// Returns total bytes freed.
     pub fn trim_all(&self) -> u64 {
         let mut st = self.state.lock().unwrap();
-        st.trim_all(self.slots_per_chunk)
+        st.trim_all(self.max_slots_per_chunk, self.slots_per_chunk)
     }
 
     pub fn stats(&self) -> RamTierStats {
@@ -1372,7 +1870,7 @@ impl MoeRamTier {
             chunks_resident: st.chunks_resident as u64,
             chunks_freed_pressure: st.chunks_freed_pressure,
             chunks_freed_trim: st.chunks_freed_trim,
-            slots_occupied: st.lru.len as u64,
+            slots_occupied: (st.lru[0].len + st.lru[1].len) as u64,
         }
     }
 
@@ -1388,7 +1886,7 @@ impl MoeRamTier {
 impl Drop for MoeRamTier {
     fn drop(&mut self) {
         if let Ok(mut st) = self.state.lock() {
-            let _ = st.trim_all(self.slots_per_chunk);
+            let _ = st.trim_all(self.max_slots_per_chunk, self.slots_per_chunk);
         }
     }
 }
@@ -1535,8 +2033,11 @@ mod tests {
         assert_eq!(st.evictions, 8);
     }
 
+    static GLOBAL_TRIM_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn shrink_under_simulated_memavailable_pressure_and_trim_hook() {
+        let _trim_guard = GLOBAL_TRIM_TEST_LOCK.lock().unwrap();
         const MIB: u64 = 1024 * 1024;
         const GIB: u64 = 1024 * MIB;
         let slot_stride = 4096usize;
@@ -1802,5 +2303,388 @@ mod tests {
             assert!(t2.demote(ExpertKey::new(3, e), &blob, 5));
         }
         assert!(!t2.contains(k1));
+    }
+
+    #[test]
+    fn two_class_both_classes_filled_empty_chunk_migration_and_hard_cap() {
+        let small_stride = 4096usize;
+        let large_stride = 8192usize;
+        let chunk_bytes = 32 * 1024usize; // 8 small slots/chunk OR 4 large slots/chunk
+        let max_bytes = (3 * chunk_bytes) as u64; // max 3 chunks total
+        let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
+
+        // Mode constructor checks: auto gating, disabled, single-class collapse, two-class active.
+        assert!(
+            MoeRamTier::from_mode_two_class(4, 32, [4096, 8192], [10, 10], false, RamTierMode::Auto)
+                .is_none()
+        );
+        assert!(
+            MoeRamTier::from_mode_two_class(4, 32, [4096, 8192], [10, 10], true, RamTierMode::Disabled)
+                .is_none()
+        );
+        let collapsed =
+            MoeRamTier::from_mode_two_class(4, 32, [4096, 8192], [0, 10], true, RamTierMode::Auto)
+                .unwrap();
+        assert!(!collapsed.is_two_class());
+        assert_eq!(collapsed.slot_stride(), 8192);
+        let tc =
+            MoeRamTier::from_mode_two_class(4, 32, [4096, 8192], [100, 100], true, RamTierMode::FixedMb(1))
+                .unwrap();
+        assert!(tc.is_two_class());
+        assert_eq!(tc.class_strides(), [4096, 8192]);
+        assert!(tc.max_chunks() >= 2);
+
+        let mut cfg = RamTierConfig::new_two_class(4, 64, small_stride, large_stride, max_bytes);
+        cfg.chunk_bytes = chunk_bytes;
+        cfg.register_global = false;
+        let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(24 * 1024 * 1024 * 1024, avail));
+        assert!(t2.is_two_class());
+        assert_eq!(t2.slots_per_chunk_for_class(0), 8);
+        assert_eq!(t2.slots_per_chunk_for_class(1), 4);
+        assert_eq!(t2.max_chunks(), 3);
+        assert_eq!(t2.bytes_resident(), 0);
+
+        // Fill 2 small chunks (16 small experts) + 1 large chunk (4 large experts) = 20 experts
+        // (single-size 8 KiB would only hold 12 experts in the same 96 KiB cap!).
+        for e in 0..16u32 {
+            assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, 3900), 2));
+        }
+        for e in 0..4u32 {
+            assert!(t2.demote(ExpertKey::new(1, e), &make_pattern(1, e, 7800), 3));
+        }
+        assert_eq!(t2.chunks_resident_by_class(), [2, 1]);
+        assert_eq!(t2.bytes_resident(), max_bytes);
+        assert_eq!(t2.stats().slots_occupied, 20);
+        assert_eq!(t2.stats().chunks_allocated, 3);
+
+        // Additional demotions in both classes must NEVER exceed max_bytes.
+        for e in 16..24u32 {
+            assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, 3900), 4));
+            assert!(t2.bytes_resident() <= max_bytes);
+        }
+        for e in 4..8u32 {
+            assert!(t2.demote(ExpertKey::new(1, e), &make_pattern(1, e, 7800), 4));
+            assert!(t2.bytes_resident() <= max_bytes);
+        }
+        assert_eq!(t2.chunks_resident_by_class(), [2, 1]);
+        assert_eq!(t2.bytes_resident(), max_bytes);
+
+        // Promote all 8 entries from one small chunk out -> chunk becomes empty (occupied == 0).
+        // Next large demotion must reuse that empty chunk with ZERO new mmap allocations!
+        let mut dst = vec![0u8; large_stride];
+        let mut taken = 0usize;
+        for e in 0..24u32 {
+            let k = ExpertKey::new(0, e);
+            if let Some(len) = t2.take_into(k, &mut dst) {
+                assert_eq!(len, 3900);
+                assert_eq!(&dst[..len], make_pattern(0, e, 3900).as_slice());
+                assert!(!t2.contains(k));
+                taken += 1;
+            }
+        }
+        assert_eq!(taken, 16);
+        let allocs_before = t2.stats().chunks_allocated;
+        // Demote 5 new large experts: 4 fill the migrated empty chunk (zero new allocs!).
+        for e in 10..14u32 {
+            assert!(t2.demote(ExpertKey::new(2, e), &make_pattern(2, e, 7800), 2));
+        }
+        assert_eq!(t2.stats().chunks_allocated, allocs_before, "empty chunk must move without new mmap");
+        assert_eq!(t2.chunks_resident_by_class(), [1, 2]);
+        assert_eq!(t2.bytes_resident(), max_bytes);
+
+        // Verify starvation guard: even if class 0 fills ALL 3 chunks first, class 1 can reclaim
+        // a cold class-0 chunk and never gets stuck with 0 capacity.
+        let _ = t2.trim_all();
+        assert_eq!(t2.chunks_resident_by_class(), [0, 0]);
+        for e in 0..24u32 {
+            assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, 3900), 1));
+        }
+        assert_eq!(t2.chunks_resident_by_class(), [3, 0]);
+        assert!(t2.demote(ExpertKey::new(3, 0), &make_pattern(3, 0, 7800), 5));
+        assert_eq!(t2.chunks_resident_by_class(), [2, 1]);
+        assert_eq!(t2.bytes_resident(), max_bytes);
+        assert_eq!(t2.take_into(ExpertKey::new(3, 0), &mut dst), Some(7800));
+        assert_eq!(&dst[..7800], make_pattern(3, 0, 7800).as_slice());
+    }
+
+    #[test]
+    fn two_class_demote_promote_and_cross_class_swap_no_duplicates() {
+        let small_stride = 4096usize;
+        let large_stride = 8192usize;
+        let small_len = 3700usize;
+        let large_len = 7500usize;
+        let chunk_bytes = 16 * 1024usize; // 4 small slots/chunk OR 2 large slots/chunk
+        let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
+        let mut cfg = RamTierConfig::new_two_class(4, 32, small_stride, large_stride, (2 * chunk_bytes) as u64);
+        cfg.chunk_bytes = chunk_bytes;
+        cfg.register_global = false;
+        let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(24 * 1024 * 1024 * 1024, avail));
+
+        let s0 = ExpertKey::new(0, 1);
+        let s1 = ExpertKey::new(0, 2);
+        let l0 = ExpertKey::new(1, 1);
+        let l1 = ExpertKey::new(1, 2);
+        let ps0 = make_pattern(0, 1, small_len);
+        let ps1 = make_pattern(0, 2, small_len);
+        let pl0 = make_pattern(1, 1, large_len);
+        let pl1 = make_pattern(1, 2, large_len);
+
+        assert!(t2.demote(s0, &ps0, 2));
+        assert!(t2.demote(l0, &pl0, 2));
+        assert_eq!(t2.chunks_resident_by_class(), [1, 1]);
+
+        // 1. Same-class swap (small <-> small)
+        let mut buf = vec![0u8; large_stride];
+        buf[..small_len].copy_from_slice(&ps1);
+        assert!(t2.swap_or_demote(s1, 4, small_len, s0, small_len, &mut buf));
+        assert_eq!(&buf[..small_len], ps0.as_slice());
+        assert!(t2.contains(s1));
+        assert!(!t2.contains(s0));
+
+        // 2. Cross-class swap with free slots available (large in T1 <-> small in T2)
+        buf.fill(0);
+        buf[..large_len].copy_from_slice(&pl1);
+        assert!(t2.swap_or_demote(l1, 5, large_len, s1, small_len, &mut buf));
+        assert_eq!(&buf[..small_len], ps1.as_slice());
+        assert!(t2.contains(l1));
+        assert!(!t2.contains(s1));
+
+        // 3. Cross-class swap when target class (large) is FULL (2/2 occupied: l0 & l1)
+        //    Swap large l2 (currently in T1) with small s2 (placed in T2) -> hits fallback path!
+        let s2 = ExpertKey::new(0, 3);
+        let l2 = ExpertKey::new(1, 3);
+        let ps2 = make_pattern(0, 3, small_len);
+        let pl2 = make_pattern(1, 3, large_len);
+        assert!(t2.demote(s2, &ps2, 1));
+        assert_eq!(t2.stats().slots_occupied, 3); // l0, l1 (class 1 full: 2/2) + s2 (class 0: 1/4)
+        buf.fill(0);
+        buf[..large_len].copy_from_slice(&pl2);
+        assert!(t2.swap_or_demote(l2, 6, large_len, s2, small_len, &mut buf));
+        assert_eq!(&buf[..small_len], ps2.as_slice());
+        assert!(t2.contains(l2));
+        assert!(!t2.contains(s2));
+        assert!(t2.bytes_resident() <= (2 * chunk_bytes) as u64);
+
+        // Verify byte-exact recovery of l2 after cross-class swap (and class 0 chunk moved to class 1!)
+        buf.fill(0);
+        assert_eq!(t2.take_into(l2, &mut buf), Some(large_len));
+        assert_eq!(&buf[..large_len], pl2.as_slice());
+        assert!(!t2.contains(l2));
+    }
+
+    #[test]
+    fn two_class_pressure_release_and_trim_both_classes() {
+        let _trim_guard = GLOBAL_TRIM_TEST_LOCK.lock().unwrap();
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let small_stride = 4096usize;
+        let large_stride = 8192usize;
+        let chunk_bytes = 64 * 1024usize; // 16 small / 8 large per chunk
+        let max_chunks = 4usize;
+        let avail = Arc::new(AtomicU64::new(5 * GIB));
+
+        let mut cfg = RamTierConfig::new_two_class(
+            4,
+            128,
+            small_stride,
+            large_stride,
+            (max_chunks * chunk_bytes) as u64,
+        );
+        cfg.chunk_bytes = chunk_bytes;
+        cfg.reserve_bytes = 2560 * MIB;
+        cfg.turn_headroom_margin_bytes = 1536 * MIB;
+        cfg.register_global = true;
+        let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(12 * GIB, Arc::clone(&avail)));
+
+        // Grow 2 small chunks (older) + 2 large chunks (newer).
+        for e in 0..32u32 {
+            assert!(t2.demote(ExpertKey::new(0, e), &make_pattern(0, e, small_stride), 1));
+        }
+        for e in 0..16u32 {
+            assert!(t2.demote(ExpertKey::new(1, e), &make_pattern(1, e, large_stride), 2));
+        }
+        assert_eq!(t2.chunks_resident_by_class(), [2, 2]);
+        assert_eq!(t2.bytes_resident(), (4 * chunk_bytes) as u64);
+
+        // Pressure deficit of 2 chunks frees the 2 coldest chunks (the 2 small chunks).
+        avail.store(cfg.reserve_bytes - (2 * chunk_bytes) as u64, Ordering::Release);
+        assert_eq!(t2.check_pressure_now(3 * GIB), 2);
+        assert_eq!(t2.chunks_resident(), 2);
+        assert_eq!(t2.chunks_resident_by_class(), [0, 2]);
+        assert_eq!(t2.stats().chunks_freed_pressure, 2);
+
+        // Under low MemAvailable, demoting a small expert must NOT grow a new chunk.
+        assert!(t2.demote(ExpertKey::new(2, 0), &make_pattern(2, 0, small_stride), 3));
+        assert_eq!(t2.chunks_resident(), 2);
+        assert_eq!(t2.chunks_resident_by_class(), [1, 1]);
+
+        // Global background trim releases ALL remaining chunks from BOTH classes.
+        let freed = trim_all_ram_tiers(TRIM_LEVEL_BACKGROUND);
+        assert!(freed >= (2 * chunk_bytes) as u64);
+        assert_eq!(t2.chunks_resident(), 0);
+        assert_eq!(t2.chunks_resident_by_class(), [0, 0]);
+        assert_eq!(t2.bytes_resident(), 0);
+        assert_eq!(t2.stats().slots_occupied, 0);
+    }
+
+    #[test]
+    fn two_class_zipf_stress_t1_t2_no_duplicates_and_byte_exact() {
+        use crate::moe_cache::TwoPoolExpertCache;
+
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x >> 12;
+                x ^= x << 25;
+                x ^= x >> 27;
+                self.0 = x;
+                x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+            }
+            fn next_f64(&mut self) -> f64 {
+                (self.next_u64() >> 11) as f64 / ((1u64 << 53) as f64)
+            }
+        }
+
+        let num_layers = 4usize;
+        let num_experts = 48usize;
+        let top_k = 4usize;
+        let small_stride = 4096usize;
+        let large_stride = 8192usize;
+        let small_payload = 3800usize;
+        let large_payload = 7600usize;
+
+        // 2/3 small, 1/3 large interleaved (matching MiniCPM5-15B format-test pack).
+        let mut key_classes = vec![0u8; num_layers * num_experts];
+        let mut file_blobs: Vec<Vec<u8>> = Vec::with_capacity(num_layers * num_experts);
+        for l in 0..num_layers {
+            for e in 0..num_experts {
+                let cls = usize::from(e % 3 == 0);
+                key_classes[l * num_experts + e] = cls as u8;
+                let len = if cls == 0 { small_payload } else { large_payload };
+                file_blobs.push(make_pattern(l, e as u32, len));
+            }
+        }
+
+        let caps = [20usize, 12usize];
+        let mut t1 = TwoPoolExpertCache::new(
+            num_layers,
+            num_experts,
+            top_k,
+            caps,
+            key_classes.clone(),
+            top_k,
+        );
+        let mut t1_mem = vec![vec![0u8; large_stride]; caps[0] + caps[1]];
+
+        let chunk_bytes = 64 * 1024usize; // 16 small or 8 large per chunk
+        let max_bytes = (4 * chunk_bytes) as u64; // 4 chunks = 256 KiB cap
+        let avail = Arc::new(AtomicU64::new(16 * 1024 * 1024 * 1024));
+        let mut cfg = RamTierConfig::new_two_class(
+            num_layers,
+            num_experts,
+            small_stride,
+            large_stride,
+            max_bytes,
+        );
+        cfg.chunk_bytes = chunk_bytes;
+        cfg.register_global = false;
+        let t2 = MoeRamTier::with_mem_reader(cfg, fake_mem(24 * 1024 * 1024 * 1024, Arc::clone(&avail)));
+
+        let mut cdf = Vec::with_capacity(num_experts);
+        let mut acc = 0.0;
+        for r in 1..=num_experts {
+            acc += 1.0 / (r as f64);
+            cdf.push(acc);
+        }
+        for v in &mut cdf {
+            *v /= acc;
+        }
+
+        let mut rng = Rng(0x2C1A_5572_BEEF_9001);
+        let mut out = [SlotDecision::Hit(0); 4];
+        let mut chosen = [0u32; 4];
+
+        for step in 0..350usize {
+            if step == 175 {
+                avail.store(cfg.reserve_bytes - (2 * chunk_bytes) as u64, Ordering::Release);
+                let _ = t2.check_pressure_now(0);
+                avail.store(16 * 1024 * 1024 * 1024, Ordering::Release);
+            } else if step == 260 {
+                let _ = t2.trim_all();
+            }
+
+            for layer in 0..num_layers {
+                let mut k = 0;
+                while k < top_k {
+                    let u = rng.next_f64();
+                    let eid = cdf.partition_point(|&c| c < u).min(num_experts - 1) as u32;
+                    if !chosen[..k].contains(&eid) {
+                        chosen[k] = eid;
+                        k += 1;
+                    }
+                }
+                t1.plan_single(layer, &chosen, &mut out).unwrap();
+                let evictions: Vec<_> = t1.last_evictions().to_vec();
+                let find_ev = |slot: usize| evictions.iter().copied().find(|ev| ev.slot == slot);
+
+                let mut flash_misses = Vec::new();
+                for (i, &dec) in out.iter().enumerate() {
+                    if let SlotDecision::Miss(slot) = dec {
+                        let nk = ExpertKey::new(layer, chosen[i]);
+                        let nlen = file_blobs[layer * num_experts + chosen[i] as usize].len();
+                        if t2.contains(nk) {
+                            if let Some(ev) = find_ev(slot) {
+                                let olen =
+                                    file_blobs[ev.key.layer as usize * num_experts + ev.key.expert as usize].len();
+                                assert!(t2.swap_or_demote(
+                                    ev.key,
+                                    ev.freq,
+                                    olen,
+                                    nk,
+                                    nlen,
+                                    &mut t1_mem[slot],
+                                ));
+                            } else {
+                                assert_eq!(t2.take_into(nk, &mut t1_mem[slot]), Some(nlen));
+                            }
+                        } else {
+                            flash_misses.push((slot, nk, nlen, find_ev(slot)));
+                        }
+                    }
+                }
+                for (slot, nk, nlen, ev_opt) in flash_misses {
+                    if let Some(ev) = ev_opt {
+                        let olen =
+                            file_blobs[ev.key.layer as usize * num_experts + ev.key.expert as usize].len();
+                        t2.demote(ev.key, &t1_mem[slot][..olen], ev.freq);
+                    }
+                    let blob = &file_blobs[nk.layer as usize * num_experts + nk.expert as usize];
+                    t1_mem[slot][..nlen].copy_from_slice(blob);
+                }
+
+                assert!(t2.bytes_resident() <= max_bytes);
+                for (i, &dec) in out.iter().enumerate() {
+                    let slot = dec.slot();
+                    let expected = &file_blobs[layer * num_experts + chosen[i] as usize];
+                    assert_eq!(&t1_mem[slot][..expected.len()], expected.as_slice());
+                }
+                for s in 0..(caps[0] + caps[1]) {
+                    if let Some(k) = t1.slot_key(s) {
+                        assert!(
+                            !t2.contains(k),
+                            "duplicate expert {k:?} in both T1 (slot {s}) and T2 at step {step}"
+                        );
+                    }
+                }
+            }
+        }
+
+        let st = t2.stats();
+        let by_cls = t2.chunks_resident_by_class();
+        assert!(by_cls[0] > 0 && by_cls[1] > 0, "expected both classes active, got {by_cls:?}");
+        assert!(st.hits > 100);
+        assert!(st.chunks_freed_pressure > 0);
+        assert!(st.chunks_freed_trim > 0);
     }
 }

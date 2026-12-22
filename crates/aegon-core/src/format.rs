@@ -533,8 +533,8 @@ pub struct AegonFile {
     pub tensors: Vec<TensorEntry>,
     tensor_map: std::collections::HashMap<String, usize>,
     path: PathBuf,
-    /// Precomputed `(hidden_size, moe_intermediate_size)` for `ArchId::QwenMoE`,
-    /// parsed once at open time.
+    /// Precomputed `(hidden_size, expert_intermediate_size)` for MoE archives
+    /// (`ArchId::QwenMoE` and `ArchId::GqaDense` with `cfg.moe`), parsed once at open time.
     moe_expert_dims: Option<(usize, usize)>,
     pub(crate) moe_experts: std::collections::HashMap<usize, LayerExpertTable>,
     pub(crate) max_expert_bytes: usize,
@@ -564,20 +564,53 @@ fn build_moe_expert_index(
     ),
     String,
 > {
-    // If config JSON is a valid Qwen4MoeConfig, parse dimensions once for payload length & validation.
-    let cfg_check: Option<(usize, usize, usize)> = if header.arch_id == ArchId::QwenMoE
-        && header.config_len > 2
+    // Parse MoE dimensions once for payload length & validation (`ArchId::QwenMoE` and
+    // `ArchId::GqaDense` with `cfg.moe`).
+    struct MoeCfgCheck {
+        num_experts: usize,
+        hidden_size: usize,
+        expert_inter: usize,
+        first_moe_layer: usize,
+        num_hidden_layers: usize,
+    }
+    let mut dense_gqa_without_moe = false;
+    let cfg_check: Option<MoeCfgCheck> = if header.config_len > 2
         && (header.config_offset as usize).saturating_add(header.config_len as usize) <= data.len()
     {
         let s = header.config_offset as usize;
         let e = s + header.config_len as usize;
-        crate::config::Qwen4MoeConfig::from_json_bytes(&data[s..e])
-            .ok()
-            .map(|c| (c.num_experts, c.hidden_size, c.moe_intermediate_size))
+        match header.arch_id {
+            ArchId::QwenMoE => crate::config::Qwen4MoeConfig::from_json_bytes(&data[s..e])
+                .ok()
+                .map(|c| MoeCfgCheck {
+                    num_experts: c.num_experts,
+                    hidden_size: c.hidden_size,
+                    expert_inter: c.moe_intermediate_size,
+                    first_moe_layer: 0,
+                    num_hidden_layers: c.num_hidden_layers,
+                }),
+            ArchId::GqaDense => match crate::config::Qwen35Config::from_json_bytes(&data[s..e]) {
+                Ok(c) => match c.moe {
+                    Some(m) => Some(MoeCfgCheck {
+                        num_experts: m.num_experts,
+                        hidden_size: c.hidden_size,
+                        expert_inter: m.expert_intermediate,
+                        first_moe_layer: m.first_moe_layer,
+                        num_hidden_layers: c.num_hidden_layers,
+                    }),
+                    None => {
+                        dense_gqa_without_moe = true;
+                        None
+                    }
+                },
+                Err(_) => None,
+            },
+            _ => None,
+        }
     } else {
         None
     };
-    let moe_expert_dims = cfg_check.map(|(_, hs, inter)| (hs, inter));
+    let moe_expert_dims = cfg_check.as_ref().map(|c| (c.hidden_size, c.expert_inter));
 
     // Collect all layers that mention any blk.L.exps_* tensor.
     #[derive(Default)]
@@ -603,6 +636,9 @@ fn build_moe_expert_index(
     if raw_layers.is_empty() {
         return Ok((moe_expert_dims, std::collections::HashMap::new(), 0, 0));
     }
+    if dense_gqa_without_moe {
+        return Err("GqaDense archive without cfg.moe cannot contain blk.L.exps_* tensors".into());
+    }
 
     let file_len = data.len() as u64;
     let mut result = std::collections::HashMap::with_capacity(raw_layers.len());
@@ -610,6 +646,14 @@ fn build_moe_expert_index(
     let mut max_expert_padded_bytes = 0usize;
 
     for (layer, rl) in raw_layers {
+        if let Some(ref cc) = cfg_check {
+            if layer < cc.first_moe_layer || layer >= cc.num_hidden_layers {
+                return Err(format!(
+                    "layer {layer} has blk.{layer}.exps_* tensors outside MoE layer range {}..{}",
+                    cc.first_moe_layer, cc.num_hidden_layers
+                ));
+            }
+        }
         // (n_rows, payload_len, padded_stride, data_offset)
         let mut present: [Option<(usize, usize, usize, u64)>; 4] = [None; 4];
         let mut present_count = 0usize;
@@ -661,7 +705,8 @@ fn build_moe_expert_index(
             if end > file_len {
                 return Err(format!("tensor '{}' out of bounds", entry.name));
             }
-            let payload_len = if let Some((_, hs, inter)) = cfg_check {
+            let payload_len = if let Some(ref cc) = cfg_check {
+                let (hs, inter) = (cc.hidden_size, cc.expert_inter);
                 let exact = fmt.record_bytes(hs, inter);
                 if stride < exact {
                     return Err(format!(
@@ -745,11 +790,11 @@ fn build_moe_expert_index(
             if map_end > file_len {
                 return Err(format!("tensor '{}' out of bounds", map_entry.name));
             }
-            if let Some((cfg_ne, _, _)) = cfg_check {
-                if map_len != cfg_ne {
+            if let Some(ref cc) = cfg_check {
+                if map_len != cc.num_experts {
                     return Err(format!(
-                        "tensor '{}' length {map_len} != config num_experts {cfg_ne}",
-                        map_entry.name
+                        "tensor '{}' length {map_len} != config num_experts {}",
+                        map_entry.name, cc.num_experts
                     ));
                 }
             }
@@ -808,11 +853,11 @@ fn build_moe_expert_index(
                 .into_iter()
                 .find_map(|f| present[f as usize].map(|info| (f, info)))
                 .unwrap();
-            if let Some((cfg_ne, _, _)) = cfg_check {
-                if n_rows != cfg_ne {
+            if let Some(ref cc) = cfg_check {
+                if n_rows != cc.num_experts {
                     return Err(format!(
-                        "layer {layer} homogeneous expert tensor '{}' has {n_rows} rows != config num_experts {cfg_ne}",
-                        fmt.tensor_name(layer)
+                        "layer {layer} homogeneous expert tensor '{}' has {n_rows} rows != config num_experts {}",
+                        fmt.tensor_name(layer), cc.num_experts
                     ));
                 }
             }
@@ -894,8 +939,8 @@ impl AegonFile {
         &self.path
     }
 
-    /// Unpadded `gate + up + down` byte length for one Qwen4 MoE expert of `dtype`,
-    /// derived once from the archive's `Qwen4MoeConfig`.
+    /// Unpadded `gate + up + down` byte length for one MoE expert of `dtype`,
+    /// derived once from the archive's `Qwen4MoeConfig` or `Qwen35Config::moe`.
     #[inline]
     pub fn moe_expert_payload_bytes(&self, dtype: DType) -> Option<usize> {
         let (hs, inter) = self.moe_expert_dims?;

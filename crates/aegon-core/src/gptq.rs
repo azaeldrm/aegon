@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -25,9 +25,9 @@ use crate::format::ExpertDType;
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::quant::{
     dequantize_row_q2_g32, dequantize_row_q2_g64, dequantize_row_q3_g32_bytes, f16_to_f32,
-    find_q2_mse_scale, find_q3_mse_scale, fwht_inplace, q2_g32_scales_offset, q2_g64_scales_offset,
-    q3_g32_hi1_offset, q3_g32_scales_offset, quantize_row_q2_g32_mse, quantize_row_q2_g64,
-    quantize_row_q3_g32,
+    f32_to_f16, find_q2_mse_scale, find_q3_mse_scale, fwht_inplace, q2_g32_scales_offset,
+    q2_g64_scales_offset, q3_g32_hi1_offset, q3_g32_scales_offset, quantize_row_q2_g32_mse,
+    quantize_row_q2_g64, quantize_row_q3_g32,
 };
 use crate::weights::{TensorView, WeightSource};
 
@@ -49,6 +49,9 @@ pub const GPTQ_DAMP_Q3_GATE_UP: f64 = 0.15;
 
 /// Relative diagonal damping for `Q3_G32` (`±3.5 s`) per-expert `down` Hessians.
 pub const GPTQ_DAMP_Q3_DOWN: f64 = 0.25;
+
+/// Relative diagonal damping for 4-bit trunk / shared / `lm_head` `Q4_G32 MSE + GPTQ`.
+pub const GPTQ_DAMP_Q4_TRUNK: f64 = 0.01;
 
 /// Default shrinkage factor `α` toward layer mean for Stage 3 mixed-precision sensitivity.
 pub const DEFAULT_MOE_MIXED_ALPHA: f64 = 0.50;
@@ -210,11 +213,12 @@ impl CalibMeta {
         })
     }
 
-    pub fn validate_qwen4_moe(
+    pub fn validate_moe(
         &self,
         num_layers: usize,
         hidden: usize,
         num_experts: usize,
+        topk: Option<usize>,
     ) -> Result<(), String> {
         if self.layers != num_layers {
             return Err(format!(
@@ -234,7 +238,24 @@ impl CalibMeta {
                 self.experts
             ));
         }
+        if let Some(tk) = topk
+            && self.topk != tk
+        {
+            return Err(format!(
+                "calib topk ({}) != model num_experts_per_tok ({tk})",
+                self.topk
+            ));
+        }
         Ok(())
+    }
+
+    pub fn validate_qwen4_moe(
+        &self,
+        num_layers: usize,
+        hidden: usize,
+        num_experts: usize,
+    ) -> Result<(), String> {
+        self.validate_moe(num_layers, hidden, num_experts, None)
     }
 
     /// Compute train/eval split. When `holdout == true`, reserves the final ~20% of documents
@@ -1241,6 +1262,731 @@ pub fn compute_hinv_chol(h: &[f64], cols: usize, damp_ratio: f64) -> Vec<f32> {
     make_identity()
 }
 
+/// Blocked multi-threaded reverse Cholesky `A = R R^T` (`R` upper triangular, positive diagonal)
+/// in-place on the upper triangle of `r` (`[n, n]`).
+fn reverse_cholesky_upper_inplace_parallel(r: &mut [f64], n: usize, num_threads: usize) -> bool {
+    const BLK: usize = 64;
+    if num_threads <= 1 || n < 256 {
+        return reverse_cholesky_upper_inplace(r, n);
+    }
+
+    let mut k1 = n;
+    while k1 > 0 {
+        let k0 = k1.saturating_sub(BLK);
+        let b = k1 - k0;
+
+        // 1. Factor diagonal block A[k0..k1, k0..k1] = R22 R22^T in-place (unblocked, b <= 64).
+        let mut col_buf = [0.0f64; BLK];
+        for k in (k0..k1).rev() {
+            let diag = r[k * n + k];
+            if !diag.is_finite() || diag <= 1e-18 {
+                return false;
+            }
+            let r_kk = diag.sqrt();
+            r[k * n + k] = r_kk;
+            let inv_r_kk = 1.0 / r_kk;
+            let k_rel = k - k0;
+            for i in k0..k {
+                let v = r[i * n + k] * inv_r_kk;
+                r[i * n + k] = v;
+                col_buf[i - k0] = v;
+            }
+            for i in k0..k {
+                let rik = col_buf[i - k0];
+                let row = &mut r[i * n..i * n + k];
+                for j in i..k {
+                    row[j] -= rik * col_buf[j - k0];
+                }
+            }
+            let _ = k_rel;
+        }
+
+        if k0 == 0 {
+            break;
+        }
+
+        // Snapshot R22 upper triangle [b, b] so Step 2 workers only read immutable R22.
+        let mut r22 = [0.0f64; BLK * BLK];
+        for i in 0..b {
+            for j in i..b {
+                r22[i * BLK + j] = r[(k0 + i) * n + (k0 + j)];
+            }
+        }
+        let mut r22_inv_diag = [0.0f64; BLK];
+        for i in 0..b {
+            r22_inv_diag[i] = 1.0 / r22[i * BLK + i];
+        }
+
+        // 2. Solve R12 R22^T = A12 in-place on r[0..k0, k0..k1] (rows 0..k0 are independent)
+        //    and copy contiguous R12 [k0, b] for cache-friendly Step 3 dot products.
+        let (top_rows, _) = r.split_at_mut(k0 * n);
+        let mut r12 = vec![0.0f64; k0 * b];
+        let thr_solve = num_threads.min(k0.max(1));
+        if thr_solve <= 1 || k0 < 128 {
+            for i in 0..k0 {
+                let row = &mut top_rows[i * n + k0..i * n + k1];
+                let dst = &mut r12[i * b..(i + 1) * b];
+                for j in (0..b).rev() {
+                    let mut sum = row[j];
+                    for m in (j + 1)..b {
+                        sum -= dst[m] * r22[j * BLK + m];
+                    }
+                    let v = sum * r22_inv_diag[j];
+                    row[j] = v;
+                    dst[j] = v;
+                }
+            }
+        } else {
+            let rows_per = (k0 + thr_solve - 1) / thr_solve;
+            std::thread::scope(|s| {
+                let mut tr_rem = &mut *top_rows;
+                let mut r12_rem = r12.as_mut_slice();
+                let mut i0 = 0usize;
+                while i0 < k0 {
+                    let take = rows_per.min(k0 - i0);
+                    let (tr_c, tr_n) = tr_rem.split_at_mut(take * n);
+                    let (r12_c, r12_n) = r12_rem.split_at_mut(take * b);
+                    tr_rem = tr_n;
+                    r12_rem = r12_n;
+                    i0 += take;
+                    let r22_ref = &r22;
+                    let inv_ref = &r22_inv_diag;
+                    s.spawn(move || {
+                        for ri in 0..take {
+                            let row = &mut tr_c[ri * n + k0..ri * n + k1];
+                            let dst = &mut r12_c[ri * b..(ri + 1) * b];
+                            for j in (0..b).rev() {
+                                let mut sum = row[j];
+                                for m in (j + 1)..b {
+                                    sum -= dst[m] * r22_ref[j * BLK + m];
+                                }
+                                let v = sum * inv_ref[j];
+                                row[j] = v;
+                                dst[j] = v;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        // 3. Trailing upper-triangle rank-b update: A11[i, j] -= dot(R12[i], R12[j]) for 0 <= i <= j < k0.
+        //    Balance triangular workload across threads using equal-area row splits.
+        let thr_upd = num_threads.min((k0 / 32).max(1));
+        if thr_upd <= 1 {
+            for i in 0..k0 {
+                let ri_sl = &r12[i * b..(i + 1) * b];
+                let dst_row = &mut top_rows[i * n..i * n + k0];
+                for j in i..k0 {
+                    let rj_sl = &r12[j * b..(j + 1) * b];
+                    let mut dot = 0.0f64;
+                    for m in 0..b {
+                        dot += ri_sl[m] * rj_sl[m];
+                    }
+                    dst_row[j] -= dot;
+                }
+            }
+        } else {
+            // Equal-area split of triangle 0 <= i <= j < k0: cumulative rows to reach fraction f
+            // satisfies i = k0 * (1 - sqrt(1 - f)).
+            let mut cuts = Vec::with_capacity(thr_upd + 1);
+            cuts.push(0usize);
+            for t in 1..thr_upd {
+                let frac = (t as f64) / (thr_upd as f64);
+                let c = ((k0 as f64) * (1.0 - (1.0 - frac).sqrt())).round() as usize;
+                let prev = *cuts.last().unwrap();
+                cuts.push(c.clamp(prev, k0));
+            }
+            cuts.push(k0);
+
+            std::thread::scope(|s| {
+                let mut tr_rem = &mut *top_rows;
+                let r12_ref = r12.as_slice();
+                for t in 0..thr_upd {
+                    let r_start = cuts[t];
+                    let r_end = cuts[t + 1];
+                    let take = r_end - r_start;
+                    let (tr_c, tr_n) = tr_rem.split_at_mut(take * n);
+                    tr_rem = tr_n;
+                    if take == 0 {
+                        continue;
+                    }
+                    s.spawn(move || {
+                        for local_i in 0..take {
+                            let i = r_start + local_i;
+                            let ri_sl = &r12_ref[i * b..(i + 1) * b];
+                            let dst_row = &mut tr_c[local_i * n..local_i * n + k0];
+                            for j in i..k0 {
+                                let rj_sl = &r12_ref[j * b..(j + 1) * b];
+                                let mut dot = 0.0f64;
+                                for m in 0..b {
+                                    dot += ri_sl[m] * rj_sl[m];
+                                }
+                                dst_row[j] -= dot;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+
+        k1 = k0;
+    }
+    true
+}
+
+/// Multi-threaded column-block inversion of upper-triangular `R` (`[n, n]` f64) directly into
+/// upper-triangular `U = R^{-1}` (`[n, n]` f32). Each column block `[j0..j1)` is independent,
+/// spawning `num_threads` workers once total with zero unsafe code.
+fn invert_upper_triangular_to_f32_parallel(r: &[f64], n: usize, num_threads: usize) -> Vec<f32> {
+    if num_threads <= 1 || n < 256 {
+        let u_f64 = invert_upper_triangular(r, n);
+        let mut u_f32 = vec![0.0f32; n * n];
+        for i in 0..n {
+            for j in i..n {
+                u_f32[i * n + j] = u_f64[i * n + j] as f32;
+            }
+        }
+        return u_f32;
+    }
+
+    const COL_BLK: usize = 64;
+    let n_blks = (n + COL_BLK - 1) / COL_BLK;
+    let next_blk = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, usize, Vec<f32>)>> = Mutex::new(Vec::with_capacity(n_blks));
+    let n_thr = num_threads.min(n_blks.max(1));
+
+    std::thread::scope(|s| {
+        for _ in 0..n_thr {
+            let next_ref = &next_blk;
+            let res_ref = &results;
+            s.spawn(move || {
+                let mut local_u = Vec::<f64>::new();
+                loop {
+                    let bidx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if bidx >= n_blks {
+                        break;
+                    }
+                    // Process heavy trailing column blocks first for optimal work-stealing balance.
+                    let blk_id = n_blks - 1 - bidx;
+                    let j0 = blk_id * COL_BLK;
+                    let j1 = (j0 + COL_BLK).min(n);
+                    let w = j1 - j0;
+                    local_u.clear();
+                    local_u.resize(j1 * w, 0.0);
+
+                    for i in (0..j1).rev() {
+                        let inv_rii = 1.0 / r[i * n + i];
+                        if i >= j0 {
+                            local_u[i * w + (i - j0)] = inv_rii;
+                        }
+                        let neg_inv = -inv_rii;
+                        let (u_top, u_bot) = local_u.split_at_mut((i + 1) * w);
+                        let u_row_i = &mut u_top[i * w..(i + 1) * w];
+                        for k in (i + 1)..j1 {
+                            let factor = neg_inv * r[i * n + k];
+                            if factor != 0.0 {
+                                let u_row_k = &u_bot[(k - (i + 1)) * w..(k - i) * w];
+                                let jj0 = k.saturating_sub(j0);
+                                for jj in jj0..w {
+                                    u_row_i[jj] += factor * u_row_k[jj];
+                                }
+                            }
+                        }
+                    }
+
+                    let mut out_f32 = vec![0.0f32; j1 * w];
+                    for idx in 0..j1 * w {
+                        out_f32[idx] = local_u[idx] as f32;
+                    }
+                    res_ref.lock().unwrap().push((j0, j1, out_f32));
+                }
+            });
+        }
+    });
+
+    let mut u_f32 = vec![0.0f32; n * n];
+    for (j0, j1, strip) in results.into_inner().unwrap() {
+        let w = j1 - j0;
+        for i in 0..j1 {
+            let jj0 = i.saturating_sub(j0);
+            let src = &strip[i * w + jj0..(i + 1) * w];
+            let dst = &mut u_f32[i * n + j0 + jj0..i * n + j1];
+            dst.copy_from_slice(src);
+        }
+    }
+    u_f32
+}
+
+/// Strict multi-threaded Cholesky inverse factor `U` (`(H + λI)^{-1} = U^T U`) for trunk
+/// Hessians. Returns `Ok((u_f32, damp_mult))` where `damp_mult >= 1.0` is the multiplier on
+/// `damp_ratio` that succeeded, or `Err` if `h` has non-finite entries, a non-positive mean
+/// diagonal, or fails Cholesky factorization at every damping level (never silently falls back
+/// to identity).
+pub fn try_compute_hinv_chol_parallel(
+    h: &[f64],
+    cols: usize,
+    damp_ratio: f64,
+    num_threads: usize,
+) -> Result<(Vec<f32>, f64), String> {
+    if h.len() != cols.saturating_mul(cols) {
+        return Err(format!("Hessian len {} != cols*cols ({}*{} )", h.len(), cols, cols));
+    }
+    if cols == 0 {
+        return Err("empty Hessian (cols == 0)".into());
+    }
+    if !h.iter().all(|v| v.is_finite()) {
+        return Err("Hessian contains non-finite (NaN/Inf) entries".into());
+    }
+    let mut diag_sum = 0.0f64;
+    for i in 0..cols {
+        diag_sum += h[i * cols + i];
+    }
+    let mean_diag = diag_sum / (cols as f64);
+    if !mean_diag.is_finite() || mean_diag <= 0.0 {
+        return Err(format!(
+            "Hessian mean diagonal is non-positive or non-finite ({mean_diag:.6e})"
+        ));
+    }
+
+    let base_damp = (damp_ratio * mean_diag).max(1e-12);
+    let mut work = vec![0.0f64; cols * cols];
+    const MULTS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 50.0, 100.0, 1000.0];
+    for &mult in MULTS {
+        let damp = base_damp * mult;
+        work.copy_from_slice(h);
+        for i in 0..cols {
+            work[i * cols + i] += damp;
+        }
+        if reverse_cholesky_upper_inplace_parallel(&mut work, cols, num_threads) {
+            let u_f32 = invert_upper_triangular_to_f32_parallel(&work, cols, num_threads);
+            if u_f32.iter().all(|v| v.is_finite()) {
+                return Ok((u_f32, mult));
+            }
+        }
+    }
+    Err(format!(
+        "Cholesky factorization failed at all damping levels (base_damp={damp_ratio}, max_mult=1000, mean_diag={mean_diag:.6e})"
+    ))
+}
+
+/// Multi-threaded variant of [`compute_hinv_chol`] for large matrices (`cols` up to 8192).
+pub fn compute_hinv_chol_parallel(
+    h: &[f64],
+    cols: usize,
+    damp_ratio: f64,
+    num_threads: usize,
+) -> Vec<f32> {
+    debug_assert_eq!(h.len(), cols * cols);
+    if cols == 0 {
+        return Vec::new();
+    }
+    if let Ok((u, _)) = try_compute_hinv_chol_parallel(h, cols, damp_ratio, num_threads) {
+        return u;
+    }
+    let mut id = vec![0.0f32; cols * cols];
+    for i in 0..cols {
+        id[i * cols + i] = 1.0;
+    }
+    id
+}
+
+// ---------------------------------------------------------------------------
+// Trunk Calibration Hessian Format (`triu_f64_le`) + Float64 FWHT Rotation
+// ---------------------------------------------------------------------------
+
+/// Parsed `trunk_hess/meta.txt` describing on-disk symmetric `triu_f64_le` trunk Hessians.
+#[derive(Debug, Clone)]
+pub struct TrunkHessMeta {
+    pub version: u32,
+    pub format: String,
+    pub model: String,
+    pub tokens: usize,
+    pub docs: usize,
+    pub layers: usize,
+    pub first_moe_layer: usize,
+    pub hidden: usize,
+    pub attn_o_cols: usize,
+    pub dense_inter: usize,
+    pub shared_inter: usize,
+}
+
+impl TrunkHessMeta {
+    pub fn load(dir: &Path) -> Result<Self, String> {
+        let meta_path = dir.join("meta.txt");
+        let text = std::fs::read_to_string(&meta_path)
+            .map_err(|e| format!("read {}: {e}", meta_path.display()))?;
+        let mut version: Option<u32> = None;
+        let mut format = String::new();
+        let mut model = String::new();
+        let mut tokens: Option<usize> = None;
+        let mut docs: Option<usize> = None;
+        let mut layers: Option<usize> = None;
+        let mut first_moe_layer: Option<usize> = None;
+        let mut hidden: Option<usize> = None;
+        let mut attn_o_cols: Option<usize> = None;
+        let mut dense_inter: Option<usize> = None;
+        let mut shared_inter: Option<usize> = None;
+
+        for (lineno, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(format!(
+                    "{}:{}: expected key=value",
+                    meta_path.display(),
+                    lineno + 1
+                ));
+            };
+            let k = k.trim();
+            let v = v.trim();
+            let parse_u = |name: &str| -> Result<usize, String> {
+                v.parse::<usize>().map_err(|_| {
+                    format!("{}:{}: invalid {name}='{v}'", meta_path.display(), lineno + 1)
+                })
+            };
+            match k {
+                "version" => {
+                    version = Some(v.parse::<u32>().map_err(|_| {
+                        format!("{}:{}: invalid version='{v}'", meta_path.display(), lineno + 1)
+                    })?);
+                }
+                "format" => format = v.to_string(),
+                "model" => model = v.to_string(),
+                "tokens" => tokens = Some(parse_u("tokens")?),
+                "docs" => docs = Some(parse_u("docs")?),
+                "layers" => layers = Some(parse_u("layers")?),
+                "first_moe_layer" => first_moe_layer = Some(parse_u("first_moe_layer")?),
+                "hidden" => hidden = Some(parse_u("hidden")?),
+                "attn_o_cols" => attn_o_cols = Some(parse_u("attn_o_cols")?),
+                "dense_inter" => dense_inter = Some(parse_u("dense_inter")?),
+                "shared_inter" => shared_inter = Some(parse_u("shared_inter")?),
+                _ => {}
+            }
+        }
+
+        let version = version.ok_or_else(|| format!("{}: missing version", meta_path.display()))?;
+        if version != 1 {
+            return Err(format!(
+                "{}: unsupported trunk_hess version {version} (expected 1)",
+                meta_path.display()
+            ));
+        }
+        if format != "triu_f64_le" {
+            return Err(format!(
+                "{}: unsupported trunk_hess format '{format}' (expected 'triu_f64_le')",
+                meta_path.display()
+            ));
+        }
+        let tokens = tokens.ok_or_else(|| format!("{}: missing tokens", meta_path.display()))?;
+        let docs = docs.unwrap_or(0);
+        let layers = layers.ok_or_else(|| format!("{}: missing layers", meta_path.display()))?;
+        let first_moe_layer = first_moe_layer.unwrap_or(layers);
+        let hidden = hidden.ok_or_else(|| format!("{}: missing hidden", meta_path.display()))?;
+        let attn_o_cols =
+            attn_o_cols.ok_or_else(|| format!("{}: missing attn_o_cols", meta_path.display()))?;
+        let dense_inter = dense_inter.unwrap_or(0);
+        let shared_inter = shared_inter.unwrap_or(0);
+        if tokens == 0 || layers == 0 || hidden == 0 || attn_o_cols == 0 {
+            return Err(format!("{}: zero dimension/tokens in trunk_hess meta", meta_path.display()));
+        }
+        Ok(Self {
+            version,
+            format,
+            model,
+            tokens,
+            docs,
+            layers,
+            first_moe_layer,
+            hidden,
+            attn_o_cols,
+            dense_inter,
+            shared_inter,
+        })
+    }
+
+    pub fn validate_gqa_dense(
+        &self,
+        num_layers: usize,
+        first_moe_layer: usize,
+        hidden: usize,
+        attn_o_cols: usize,
+        dense_inter: usize,
+        shared_inter: usize,
+    ) -> Result<(), String> {
+        if self.layers != num_layers {
+            return Err(format!(
+                "trunk_hess layers {} != model layers {num_layers}",
+                self.layers
+            ));
+        }
+        if self.first_moe_layer != first_moe_layer {
+            return Err(format!(
+                "trunk_hess first_moe_layer {} != model first_moe_layer {first_moe_layer}",
+                self.first_moe_layer
+            ));
+        }
+        if self.hidden != hidden {
+            return Err(format!(
+                "trunk_hess hidden {} != model hidden {hidden}",
+                self.hidden
+            ));
+        }
+        if self.attn_o_cols != attn_o_cols {
+            return Err(format!(
+                "trunk_hess attn_o_cols {} != model attn_o_cols {attn_o_cols}",
+                self.attn_o_cols
+            ));
+        }
+        if first_moe_layer > 0 && self.dense_inter != dense_inter {
+            return Err(format!(
+                "trunk_hess dense_inter {} != model intermediate_size {dense_inter}",
+                self.dense_inter
+            ));
+        }
+        if shared_inter > 0 && self.shared_inter != shared_inter {
+            return Err(format!(
+                "trunk_hess shared_inter {} != model shared_intermediate {shared_inter}",
+                self.shared_inter
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Directory handle for on-disk symmetric `triu_f64_le` trunk Hessians.
+#[derive(Debug, Clone)]
+pub struct TrunkHessDir {
+    pub dir: PathBuf,
+    pub meta: TrunkHessMeta,
+}
+
+impl TrunkHessDir {
+    /// Open `calib_dir/trunk_hess` (or `calib_dir` directly if it already contains
+    /// a `format=triu_f64_le` `meta.txt`).
+    pub fn open(calib_or_hess_dir: &Path) -> Result<Self, String> {
+        let sub = calib_or_hess_dir.join("trunk_hess");
+        let dir = if sub.join("meta.txt").is_file() {
+            sub
+        } else {
+            calib_or_hess_dir.to_path_buf()
+        };
+        let meta = TrunkHessMeta::load(&dir)?;
+        Ok(Self { dir, meta })
+    }
+
+    pub fn attn_in_path(&self, layer: usize) -> PathBuf {
+        self.dir.join(format!("layer{layer:02}.attn_in.triu.f64"))
+    }
+    pub fn attn_o_in_path(&self, layer: usize) -> PathBuf {
+        self.dir.join(format!("layer{layer:02}.attn_o_in.triu.f64"))
+    }
+    pub fn mlp_in_path(&self, layer: usize) -> PathBuf {
+        self.dir.join(format!("layer{layer:02}.mlp_in.triu.f64"))
+    }
+    pub fn mlp_down_in_path(&self, layer: usize) -> PathBuf {
+        self.dir.join(format!("layer{layer:02}.mlp_down_in.triu.f64"))
+    }
+    pub fn shared_in_path(&self, layer: usize) -> PathBuf {
+        self.dir.join(format!("layer{layer:02}.shared_in.triu.f64"))
+    }
+    pub fn shared_down_in_path(&self, layer: usize) -> PathBuf {
+        self.dir.join(format!("layer{layer:02}.shared_down_in.triu.f64"))
+    }
+    pub fn lm_head_in_path(&self) -> PathBuf {
+        self.dir.join("lm_head_in.triu.f64")
+    }
+
+    /// Load a `triu_f64_le` Hessian, rotate into `had_log2` basis in float64, and compute
+    /// upper-triangular Cholesky inverse factor `U` (`(H_rot + damp*mean_diag*I)^{-1} = U^T U`).
+    /// Returns `(u_f32, damp_mult)` or an error naming `path` if factorization fails.
+    pub fn load_hinv_chol_with_mult(
+        &self,
+        path: &Path,
+        cols: usize,
+        had_log2: u32,
+        damp_ratio: f64,
+        num_threads: usize,
+    ) -> Result<(Vec<f32>, f64), String> {
+        let mut h = load_triu_f64_hessian(path, cols)?;
+        if had_log2 > 0 {
+            rotate_hessian_fwht_f64(&mut h, cols, had_log2)?;
+        }
+        try_compute_hinv_chol_parallel(&h, cols, damp_ratio, num_threads).map_err(|reason| {
+            format!(
+                "trunk Hessian '{}' cannot be factorized: {reason}",
+                path.display()
+            )
+        })
+    }
+
+    /// Load a `triu_f64_le` Hessian, rotate into `had_log2` basis in float64, and compute
+    /// upper-triangular Cholesky inverse factor `U` (`(H_rot + damp*mean_diag*I)^{-1} = U^T U`).
+    /// Errors naming `path` if factorization fails, and warns on stderr if damping escalated
+    /// beyond `damp_ratio`.
+    pub fn load_hinv_chol(
+        &self,
+        path: &Path,
+        cols: usize,
+        had_log2: u32,
+        damp_ratio: f64,
+        num_threads: usize,
+    ) -> Result<Vec<f32>, String> {
+        let (u, mult) =
+            self.load_hinv_chol_with_mult(path, cols, had_log2, damp_ratio, num_threads)?;
+        if mult > 1.0 {
+            eprintln!(
+                "WARNING: trunk Hessian '{}' required escalated damping {:.4} ({:.0}x base {:.4})",
+                path.display(),
+                damp_ratio * mult,
+                mult,
+                damp_ratio
+            );
+        }
+        Ok(u)
+    }
+}
+
+/// Read an upper-triangular row-major little-endian `f64` Hessian (`cols * (cols + 1) / 2` f64s)
+/// into a dense symmetric `[cols, cols]` `f64` matrix.
+pub fn load_triu_f64_hessian(path: &Path, cols: usize) -> Result<Vec<f64>, String> {
+    let expected_elems = cols
+        .checked_mul(cols + 1)
+        .map(|v| v / 2)
+        .ok_or_else(|| format!("cols={cols} overflow"))?;
+    let expected_bytes = expected_elems
+        .checked_mul(8)
+        .ok_or_else(|| format!("cols={cols} byte size overflow"))?;
+    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len() as usize;
+    if file_len != expected_bytes {
+        return Err(format!(
+            "{}: size {} != expected {} bytes for triu_f64_le cols={cols}",
+            path.display(),
+            file_len,
+            expected_bytes
+        ));
+    }
+
+    let mut h = vec![0.0f64; cols * cols];
+    let mut row_bytes = vec![0u8; cols * 8];
+    for i in 0..cols {
+        let count = cols - i;
+        let rb = &mut row_bytes[..count * 8];
+        file.read_exact(rb)
+            .map_err(|e| format!("read {} row {i}: {e}", path.display()))?;
+        for k in 0..count {
+            let j = i + k;
+            let v = f64::from_le_bytes(rb[k * 8..k * 8 + 8].try_into().unwrap());
+            h[i * cols + j] = v;
+            h[j * cols + i] = v;
+        }
+    }
+    Ok(h)
+}
+
+/// Write a symmetric `[cols, cols]` `f64` matrix in `triu_f64_le` format (symmetrizing `(H + H^T)/2`).
+pub fn write_triu_f64_hessian(path: &Path, h: &[f64], cols: usize) -> Result<(), String> {
+    use std::io::Write as _;
+    if h.len() != cols * cols {
+        return Err(format!("h.len() {} != cols*cols {}", h.len(), cols * cols));
+    }
+    let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    let mut row_bytes = vec![0u8; cols * 8];
+    for i in 0..cols {
+        let count = cols - i;
+        let rb = &mut row_bytes[..count * 8];
+        for k in 0..count {
+            let j = i + k;
+            let v = 0.5 * (h[i * cols + j] + h[j * cols + i]);
+            rb[k * 8..k * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        f.write_all(rb)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// In-place normalized blockwise Sylvester FWHT in `f64` (exact double-precision counterpart
+/// of [`crate::quant::fwht_inplace`]).
+pub fn fwht_inplace_f64(x: &mut [f64], log2_block: u32) {
+    if log2_block == 0 {
+        return;
+    }
+    let blk = 1usize << log2_block;
+    debug_assert_eq!(x.len() % blk, 0);
+    let scale = 1.0 / (blk as f64).sqrt();
+    for chunk in x.chunks_exact_mut(blk) {
+        let mut h = 1usize;
+        while h < blk {
+            let step = h << 1;
+            let mut i = 0usize;
+            while i < blk {
+                for j in i..i + h {
+                    let a = chunk[j];
+                    let b = chunk[j + h];
+                    chunk[j] = a + b;
+                    chunk[j + h] = a - b;
+                }
+                i += step;
+            }
+            h = step;
+        }
+        for v in chunk.iter_mut() {
+            *v *= scale;
+        }
+    }
+}
+
+/// Rotate symmetric `[cols, cols]` Hessian `H` into the blockwise Hadamard basis `R H R`
+/// (`R = I_{cols/B} ⊗ H_B`, symmetric orthogonal) in float64, guaranteeing exact symmetry.
+pub fn rotate_hessian_fwht_f64(h: &mut [f64], cols: usize, had_log2: u32) -> Result<(), String> {
+    if had_log2 == 0 {
+        return Ok(());
+    }
+    let blk = 1usize << had_log2;
+    if cols % blk != 0 {
+        return Err(format!(
+            "rotate_hessian_fwht_f64: cols={cols} not divisible by block size {blk} (had_log2={had_log2})"
+        ));
+    }
+    if h.len() != cols * cols {
+        return Err(format!(
+            "rotate_hessian_fwht_f64: h.len() {} != cols*cols {}",
+            h.len(),
+            cols * cols
+        ));
+    }
+    // 1. Row-wise FWHT: H -> H R
+    for i in 0..cols {
+        fwht_inplace_f64(&mut h[i * cols..(i + 1) * cols], had_log2);
+    }
+    // 2. Transpose in-place: (H R)^T = R H
+    for i in 0..cols {
+        for j in (i + 1)..cols {
+            h.swap(i * cols + j, j * cols + i);
+        }
+    }
+    // 3. Row-wise FWHT: (R H) R = R H R
+    for i in 0..cols {
+        fwht_inplace_f64(&mut h[i * cols..(i + 1) * cols], had_log2);
+    }
+    // 4. Re-symmetrize to cancel 1-ULP floating-point asymmetry
+    for i in 0..cols {
+        for j in (i + 1)..cols {
+            let v = 0.5 * (h[i * cols + j] + h[j * cols + i]);
+            h[i * cols + j] = v;
+            h[j * cols + i] = v;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Blockwise GPTQ Quantizer for Q2_G32 / Q2_G64
 // ---------------------------------------------------------------------------
@@ -1473,6 +2219,233 @@ pub fn gptq_quantize_q3_g32(
             );
         }
     }
+}
+
+/// Find MSE-optimal `Q4_G32` f16 scale for a 32-element weight group using the exact same
+/// `0.65..=1.05` (step `0.05`) search grid as [`crate::quant::quantize_row_q4_g32_mse`].
+#[inline]
+fn find_q4_mse_scale(blk: &[f32]) -> (u16, f32) {
+    debug_assert_eq!(blk.len(), 32);
+    let mut amax = 0.0f32;
+    for &v in blk {
+        let a = v.abs();
+        if a > amax {
+            amax = a;
+        }
+    }
+    if amax == 0.0 {
+        return (0, 0.0);
+    }
+    let base_s = amax / 7.0;
+    let mut best_h = f32_to_f16(base_s);
+    let mut best_s = f16_to_f32(best_h);
+    let mut best_err = f32::INFINITY;
+    for k in 13..=21 {
+        let cand = (k as f32 * 0.05) * base_s;
+        let h = f32_to_f16(cand);
+        let s = f16_to_f32(h);
+        if s <= 0.0 {
+            continue;
+        }
+        let inv_s = 1.0 / s;
+        let mut err = 0.0f32;
+        for &x in blk {
+            let q = (x * inv_s).round().clamp(-8.0, 7.0);
+            let d = x - q * s;
+            err += d * d;
+        }
+        if err < best_err {
+            best_err = err;
+            best_h = h;
+            best_s = s;
+        }
+    }
+    (best_h, best_s)
+}
+
+/// Core blockwise GPTQ quantizer for a row slice (`rows` rows × `cols` cols) writing directly
+/// into contiguous `qs_all` (`[rows, cols/2]`) and `sc_all` (`[rows, cols/32 * 2]`).
+///
+/// When `hinv_u == I`, output is bit-identical to [`crate::quant::quantize_row_q4_g32_mse`].
+pub fn gptq_quantize_q4_g32_mse_slice(
+    w: &mut [f32],
+    rows: usize,
+    cols: usize,
+    hinv_u: &[f32],
+    qs_all: &mut [u8],
+    sc_all: &mut [u8],
+    mut w_deq_out: Option<&mut [f32]>,
+) {
+    const GROUP_SIZE: usize = 32;
+    debug_assert_eq!(w.len(), rows * cols);
+    debug_assert_eq!(hinv_u.len(), cols * cols);
+    debug_assert_eq!(cols % GROUP_SIZE, 0);
+    let q_stride = cols / 2;
+    let n_groups = cols / GROUP_SIZE;
+    let s_stride = n_groups * 2;
+    debug_assert_eq!(qs_all.len(), rows * q_stride);
+    debug_assert_eq!(sc_all.len(), rows * s_stride);
+    if let Some(ref wd) = w_deq_out {
+        debug_assert_eq!(wd.len(), rows * cols);
+    }
+
+    qs_all.fill(0);
+    sc_all.fill(0);
+
+    let block_size = GPTQ_BLOCK_SIZE;
+    debug_assert_eq!(block_size % GROUP_SIZE, 0);
+    let mut err_buf = vec![0.0f32; rows * block_size];
+    let mut cur_sc_f = vec![0.0f32; rows];
+    let mut cur_inv_s = vec![0.0f32; rows];
+    let mut u_panel = Vec::new();
+
+    for i1 in (0..cols).step_by(block_size) {
+        let i2 = (i1 + block_size).min(cols);
+        let count = i2 - i1;
+
+        for i in 0..count {
+            let col = i1 + i;
+            if col % GROUP_SIZE == 0 {
+                let g = col / GROUP_SIZE;
+                for r in 0..rows {
+                    let blk = &w[r * cols + col..r * cols + col + GROUP_SIZE];
+                    let (h, s) = find_q4_mse_scale(blk);
+                    cur_sc_f[r] = s;
+                    cur_inv_s[r] = if s > 0.0 { 1.0 / s } else { 0.0 };
+                    let sd = &mut sc_all[r * s_stride + g * 2..r * s_stride + g * 2 + 2];
+                    sd.copy_from_slice(&h.to_le_bytes());
+                }
+            }
+
+            let g = col / GROUP_SIZE;
+            let within = col % GROUP_SIZE;
+            let is_hi = within >= 16;
+            let byte_off = g * 16 + (within & 15);
+            let shift: u8 = if is_hi { 4 } else { 0 };
+
+            let d = hinv_u[col * cols + col];
+            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+            let u_row_rem = &hinv_u[col * cols + (col + 1)..col * cols + i2];
+            let rem_len = i2 - (col + 1);
+
+            for r in 0..rows {
+                let w_val = w[r * cols + col];
+                let s = cur_sc_f[r];
+                let (u4, q_val) = if s <= 0.0 {
+                    // Matches quantize_row_q4_g32_mse zero-group encoding (0x88: q=0 -> nibble 8)
+                    (8u8, 0.0f32)
+                } else {
+                    let qi = (w_val * cur_inv_s[r]).round().clamp(-8.0, 7.0) as i32;
+                    let u = (qi + 8) as u8;
+                    (u & 0x0f, (qi as f32) * s)
+                };
+                qs_all[r * q_stride + byte_off] |= u4 << shift;
+                if let Some(ref mut wd) = w_deq_out {
+                    wd[r * cols + col] = q_val;
+                }
+                let e = (w_val - q_val) * inv_d;
+                err_buf[r * count + i] = e;
+                let w_rem = &mut w[r * cols + (col + 1)..r * cols + i2];
+                for k in 0..rem_len {
+                    w_rem[k] -= e * u_row_rem[k];
+                }
+            }
+        }
+
+        let rem_cols = cols - i2;
+        if rem_cols > 0 {
+            u_panel.resize(count * rem_cols, 0.0);
+            for i in 0..count {
+                let src = &hinv_u[(i1 + i) * cols + i2..(i1 + i) * cols + cols];
+                u_panel[i * rem_cols..(i + 1) * rem_cols].copy_from_slice(src);
+            }
+            sgemm_sub_strided(
+                &mut w[i2..],
+                cols,
+                &err_buf[..rows * count],
+                count,
+                &u_panel[..count * rem_cols],
+                rem_cols,
+                rows,
+                rem_cols,
+                count,
+            );
+        }
+    }
+}
+
+/// Quantize `[rows, cols]` row-major f32 matrix `w` (already Hadamard-rotated if applicable)
+/// into the `Q4_G32` SoA byte layout (`[qs][scales]`) using blockwise GPTQ with upper-triangular
+/// `hinv_u` (`H^{-1} = U^T U`).
+///
+/// `w` is updated in place during GPTQ error propagation.
+/// When `hinv_u == I`, output is bit-identical to `quantize_row_q4_g32_mse` per row.
+pub fn gptq_quantize_q4_g32_mse(
+    w: &mut [f32],
+    rows: usize,
+    cols: usize,
+    hinv_u: &[f32],
+    dst: &mut [u8],
+    sc_off: usize,
+    w_deq_out: Option<&mut [f32]>,
+) {
+    dst.fill(0);
+    let q_stride = cols / 2;
+    let s_stride = (cols / 32) * 2;
+    let (qs_part, sc_part) = dst.split_at_mut(sc_off);
+    gptq_quantize_q4_g32_mse_slice(
+        w,
+        rows,
+        cols,
+        hinv_u,
+        &mut qs_part[..rows * q_stride],
+        &mut sc_part[..rows * s_stride],
+        w_deq_out,
+    );
+}
+
+/// Multi-threaded row-parallel `Q4_G32 MSE + GPTQ` quantizer writing into `Q4_G32` SoA `dst`.
+/// Each row is mathematically independent, so output is bit-identical regardless of `num_threads`.
+pub fn gptq_quantize_q4_g32_mse_parallel(
+    w: &mut [f32],
+    rows: usize,
+    cols: usize,
+    hinv_u: &[f32],
+    dst: &mut [u8],
+    sc_off: usize,
+    num_threads: usize,
+) {
+    dst.fill(0);
+    let q_stride = cols / 2;
+    let s_stride = (cols / 32) * 2;
+    let (qs_part, sc_part) = dst.split_at_mut(sc_off);
+    let qs_all = &mut qs_part[..rows * q_stride];
+    let sc_all = &mut sc_part[..rows * s_stride];
+    let n_thr = num_threads.clamp(1, rows.max(1));
+    if n_thr == 1 || rows < 64 {
+        gptq_quantize_q4_g32_mse_slice(w, rows, cols, hinv_u, qs_all, sc_all, None);
+        return;
+    }
+    let rows_per = (rows + n_thr - 1) / n_thr;
+    std::thread::scope(|s| {
+        let mut w_rem = w;
+        let mut q_rem = qs_all;
+        let mut s_rem = sc_all;
+        let mut r0 = 0usize;
+        while r0 < rows {
+            let take = rows_per.min(rows - r0);
+            let (wc, wn) = w_rem.split_at_mut(take * cols);
+            let (qc, qn) = q_rem.split_at_mut(take * q_stride);
+            let (sc, sn) = s_rem.split_at_mut(take * s_stride);
+            w_rem = wn;
+            q_rem = qn;
+            s_rem = sn;
+            r0 += take;
+            s.spawn(move || {
+                gptq_quantize_q4_g32_mse_slice(wc, take, cols, hinv_u, qc, sc, None);
+            });
+        }
+    });
 }
 
 /// Quantize `[rows, cols]` with MSE RTN into `dst` for `fmt` (`Q2G64`, `Q2G32`, or `Q3G32`).
@@ -2041,6 +3014,9 @@ pub struct MixedAllocConfig {
     pub layer_normalized: bool,
     /// Number of top SuMoE super experts (by `s_max`) pinned to `Q3_G32` regardless of slope.
     pub pin_super: usize,
+    /// Optional number of edge MoE layers at both ends (`first_moe_layer..first+N` and
+    /// `num_layers-N..num_layers`) pinned to `Q3_G32` (default `0`, off).
+    pub pin_edge_layers: usize,
 }
 
 impl Default for MixedAllocConfig {
@@ -2050,6 +3026,7 @@ impl Default for MixedAllocConfig {
             alpha: DEFAULT_MOE_MIXED_ALPHA,
             layer_normalized: false,
             pin_super: DEFAULT_MOE_MIXED_PIN_SUPER,
+            pin_edge_layers: 0,
         }
     }
 }
@@ -2068,9 +3045,10 @@ pub struct LayerAllocSummary {
 #[derive(Debug, Clone)]
 pub struct MixedAllocPlan {
     pub config: MixedAllocConfig,
+    pub first_moe_layer: usize,
     pub num_layers: usize,
     pub num_experts: usize,
-    /// Assigned format per `[layer][expert]`.
+    /// Assigned format per `[layer][expert]` (`dtypes[l]` is empty for dense layers `l < first_moe_layer`).
     pub dtypes: Vec<Vec<ExpertDType>>,
     /// List of `(layer, expert, s_max)` pinned as SuMoE super experts.
     pub pinned_super: Vec<(usize, usize, f32)>,
@@ -2083,6 +3061,14 @@ pub struct MixedAllocPlan {
 }
 
 impl MixedAllocPlan {
+    /// Look up the allocation summary for model layer `layer`, or `None` for dense layers.
+    pub fn layer_summary(&self, layer: usize) -> Option<&LayerAllocSummary> {
+        if layer < self.first_moe_layer || layer >= self.num_layers {
+            return None;
+        }
+        self.layers.get(layer - self.first_moe_layer)
+    }
+
     pub fn print_stderr(&self) {
         let obj = if self.config.layer_normalized {
             "layer-norm"
@@ -2340,10 +3326,12 @@ fn load_gguf_expert_rotated(
 }
 
 /// Compute per-expert `Q2_G64` / `Q3_G32` usage-weighted FFN output error and SuMoE `S_max`
-/// on the `fit` split (`[0..fit_tokens)`) for one Qwen4 MoE layer.
+/// on the `fit` split (`[0..fit_tokens)`) for one MoE layer using a caller-provided rotated weight loader.
+///
+/// `load_expert(eid, wg, wu, wd)` must fill `wg[inter * hs]`, `wu[inter * hs]`, `wd[hs * inter]`
+/// with `f32` weights already rotated by `had_log2`.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_layer_expert_sensitivities(
-    weights: &WeightSource,
+pub fn compute_layer_expert_sensitivities_with<F>(
     calib: &CalibLayer,
     layer: usize,
     hs: usize,
@@ -2352,7 +3340,11 @@ pub fn compute_layer_expert_sensitivities(
     had_log2: u32,
     fit_tokens: usize,
     num_threads: usize,
-) -> Result<Vec<ExpertSensitivity>, String> {
+    load_expert: F,
+) -> Result<Vec<ExpertSensitivity>, String>
+where
+    F: Fn(usize, &mut [f32], &mut [f32], &mut [f32]) -> Result<(), String> + Sync,
+{
     let mut recs: Vec<ExpertSensitivity> = (0..num_experts)
         .map(|e| ExpertSensitivity {
             layer,
@@ -2365,9 +3357,6 @@ pub fn compute_layer_expert_sensitivities(
     }
 
     let routes = calib.expert_routes(0, fit_tokens, num_experts);
-    let g_name = format!("blk.{layer}.ffn_gate_exps.weight");
-    let u_name = format!("blk.{layer}.ffn_up_exps.weight");
-    let d_name = format!("blk.{layer}.ffn_down_exps.weight");
 
     let nt = num_threads.max(1).min(num_experts);
     let next_e = AtomicUsize::new(0);
@@ -2378,9 +3367,7 @@ pub fn compute_layer_expert_sensitivities(
         for _ in 0..nt {
             let routes_ref = &routes;
             let err_ref = &first_err;
-            let g_ref = g_name.as_str();
-            let u_ref = u_name.as_str();
-            let d_ref = d_name.as_str();
+            let load_ref = &load_expert;
             let next_ref = &next_e;
             s.spawn(move || {
                 let mut wg = vec![0.0f32; inter * hs];
@@ -2419,13 +3406,7 @@ pub fn compute_layer_expert_sensitivities(
                         continue;
                     }
 
-                    let res = (|| -> Result<(), String> {
-                        load_gguf_expert_rotated(weights, g_ref, e, inter, hs, had_log2, &mut wg)?;
-                        load_gguf_expert_rotated(weights, u_ref, e, inter, hs, had_log2, &mut wu)?;
-                        load_gguf_expert_rotated(weights, d_ref, e, hs, inter, had_log2, &mut wd)?;
-                        Ok(())
-                    })();
-                    if let Err(err) = res {
+                    if let Err(err) = load_ref(e, &mut wg, &mut wu, &mut wd) {
                         let mut guard = err_ref.lock().unwrap();
                         if guard.is_none() {
                             *guard = Some(err);
@@ -2528,15 +3509,53 @@ pub fn compute_layer_expert_sensitivities(
     Ok(recs)
 }
 
-/// Allocate per-expert `{Q2_G64, Q3_G32}` formats across all `num_layers × num_experts`:
+/// Compute per-expert `Q2_G64` / `Q3_G32` usage-weighted FFN output error and SuMoE `S_max`
+/// on the `fit` split (`[0..fit_tokens)`) for one Qwen4 MoE layer.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_layer_expert_sensitivities(
+    weights: &WeightSource,
+    calib: &CalibLayer,
+    layer: usize,
+    hs: usize,
+    inter: usize,
+    num_experts: usize,
+    had_log2: u32,
+    fit_tokens: usize,
+    num_threads: usize,
+) -> Result<Vec<ExpertSensitivity>, String> {
+    let g_name = format!("blk.{layer}.ffn_gate_exps.weight");
+    let u_name = format!("blk.{layer}.ffn_up_exps.weight");
+    let d_name = format!("blk.{layer}.ffn_down_exps.weight");
+    compute_layer_expert_sensitivities_with(
+        calib,
+        layer,
+        hs,
+        inter,
+        num_experts,
+        had_log2,
+        fit_tokens,
+        num_threads,
+        |e, wg, wu, wd| {
+            load_gguf_expert_rotated(weights, &g_name, e, inter, hs, had_log2, wg)?;
+            load_gguf_expert_rotated(weights, &u_name, e, inter, hs, had_log2, wu)?;
+            load_gguf_expert_rotated(weights, &d_name, e, hs, inter, had_log2, wd)?;
+            Ok(())
+        },
+    )
+}
+
+/// Allocate per-expert `{Q2_G64, Q3_G32}` formats across MoE layers `first_moe_layer..num_layers`:
 /// 1. Compute objective errors (raw or layer-normalized by `Σ_e sig(l, e)`).
 /// 2. Shrink each expert's errors toward its layer mean with `alpha` (`(1 - α) e + α mean_l(e)`).
-/// 3. Pin the top `pin_super` super experts by SuMoE `s_max` (> 0) to `Q3_G32` regardless.
+/// 3. Optionally pin `pin_edge_layers` edge MoE layers at both ends to `Q3_G32`, then pin the
+///    top `pin_super` super experts by SuMoE `s_max` (> 0) to `Q3_G32` (never exceeding `budget_bytes`).
 /// 4. Greedily upgrade remaining experts from `Q2_G64 -> Q3_G32` in descending order of
 ///    shrunk error reduction per byte `(shrunk_q2 - shrunk_q3) / Δbytes` until `budget_bytes`
-///    (`round(budget * uniform_q2g32_bytes)`) is reached.
-pub fn allocate_mixed_experts(
+///    (`round(budget * uniform_q2g32_bytes)`) is reached. Budgets at or above all-`Q3_G32` upgrade
+///    every MoE expert to `Q3_G32`.
+pub fn allocate_mixed_experts_from_layer(
     sensitivities: &[ExpertSensitivity],
+    first_moe_layer: usize,
     num_layers: usize,
     num_experts: usize,
     hs: usize,
@@ -2552,10 +3571,16 @@ pub fn allocate_mixed_experts(
             config.alpha
         ));
     }
-    let n_total = num_layers * num_experts;
+    if first_moe_layer >= num_layers {
+        return Err(format!(
+            "first_moe_layer ({first_moe_layer}) >= num_layers ({num_layers})"
+        ));
+    }
+    let moe_layers = num_layers - first_moe_layer;
+    let n_total = moe_layers * num_experts;
     if sensitivities.len() != n_total {
         return Err(format!(
-            "sensitivities len {} != num_layers * num_experts ({n_total})",
+            "sensitivities len {} != moe_layers({moe_layers}) * num_experts({num_experts}) ({n_total})",
             sensitivities.len()
         ));
     }
@@ -2570,6 +3595,7 @@ pub fn allocate_mixed_experts(
     let uniform_q2g32_bytes = (n_total as u64) * b_q2g32;
     let budget_bytes = ((uniform_q2g32_bytes as f64) * config.budget).round() as u64;
     let min_bytes = (n_total as u64) * b_q2g64;
+    let max_bytes = (n_total as u64) * b_q3g32;
     if budget_bytes < min_bytes {
         return Err(format!(
             "--moe-mixed budget {:.4}x ({budget_bytes} B) is smaller than all-Q2_G64 minimum ({min_bytes} B = {:.4}x)",
@@ -2578,16 +3604,17 @@ pub fn allocate_mixed_experts(
         ));
     }
 
-    // Index sensitivities cleanly by (layer, expert).
+    // Index sensitivities cleanly by (li = layer - first_moe_layer, expert).
     let mut grid: Vec<Option<&ExpertSensitivity>> = vec![None; n_total];
     for r in sensitivities {
-        if r.layer >= num_layers || r.expert >= num_experts {
+        if r.layer < first_moe_layer || r.layer >= num_layers || r.expert >= num_experts {
             return Err(format!(
-                "sensitivity record out of range: layer={} expert={}",
-                r.layer, r.expert
+                "sensitivity record out of range: layer={} (expected {}..{}) expert={}",
+                r.layer, first_moe_layer, num_layers, r.expert
             ));
         }
-        grid[r.layer * num_experts + r.expert] = Some(r);
+        let li = r.layer - first_moe_layer;
+        grid[li * num_experts + r.expert] = Some(r);
     }
     let recs: Vec<&ExpertSensitivity> = grid
         .into_iter()
@@ -2596,15 +3623,15 @@ pub fn allocate_mixed_experts(
         .collect::<Result<_, _>>()?;
 
     // 1. Objective errors (raw or layer-normalized).
-    let mut layer_sig = vec![0.0f64; num_layers];
+    let mut layer_sig = vec![0.0f64; moe_layers];
     for r in &recs {
-        layer_sig[r.layer] += r.sig;
+        layer_sig[r.layer - first_moe_layer] += r.sig;
     }
     let mut obj_q2 = vec![0.0f64; n_total];
     let mut obj_q3 = vec![0.0f64; n_total];
     for (idx, r) in recs.iter().enumerate() {
         if config.layer_normalized {
-            let ls = layer_sig[r.layer];
+            let ls = layer_sig[r.layer - first_moe_layer];
             if ls > 1e-30 {
                 obj_q2[idx] = r.err_q2g64 / ls;
                 obj_q3[idx] = r.err_q3g32 / ls;
@@ -2619,8 +3646,8 @@ pub fn allocate_mixed_experts(
     let alpha = config.alpha;
     let one_m = 1.0 - alpha;
     let mut shrunk_gain = vec![0.0f64; n_total];
-    for l in 0..num_layers {
-        let base = l * num_experts;
+    for li in 0..moe_layers {
+        let base = li * num_experts;
         let mean_q2: f64 = obj_q2[base..base + num_experts].iter().sum::<f64>()
             / (num_experts.max(1) as f64);
         let mean_q3: f64 = obj_q3[base..base + num_experts].iter().sum::<f64>()
@@ -2633,11 +3660,34 @@ pub fn allocate_mixed_experts(
         }
     }
 
-    // 3. Initialize all experts to Q2_G64, then pin top `pin_super` by SuMoE S_max (> 0) to Q3_G32.
+    // 3. Initialize all experts to Q2_G64, optionally pin edge layers, then pin top `pin_super`
+    //    by SuMoE S_max (> 0) to Q3_G32.
     let mut assign = vec![ExpertDType::Q2G64; n_total];
     let mut is_pinned = vec![false; n_total];
+    let mut is_pinned_super = vec![false; n_total];
     let mut used_bytes = min_bytes;
     let mut pinned_super = Vec::new();
+
+    if config.pin_edge_layers > 0 {
+        let mut edge_idxs: Vec<usize> = Vec::new();
+        for li in 0..moe_layers {
+            if li < config.pin_edge_layers || li + config.pin_edge_layers >= moe_layers {
+                let base = li * num_experts;
+                for e in 0..num_experts {
+                    edge_idxs.push(base + e);
+                }
+            }
+        }
+        edge_idxs.sort_by(|&a, &b| shrunk_gain[b].total_cmp(&shrunk_gain[a]).then_with(|| a.cmp(&b)));
+        for idx in edge_idxs {
+            if used_bytes + delta_bytes > budget_bytes {
+                break;
+            }
+            assign[idx] = ExpertDType::Q3G32;
+            is_pinned[idx] = true;
+            used_bytes += delta_bytes;
+        }
+    }
 
     if config.pin_super > 0 {
         let mut by_smax: Vec<(usize, f32)> = recs
@@ -2650,12 +3700,15 @@ pub fn allocate_mixed_experts(
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         });
         for &(idx, smax) in by_smax.iter().take(config.pin_super) {
-            if used_bytes + delta_bytes > budget_bytes {
-                break;
+            if !is_pinned[idx] {
+                if used_bytes + delta_bytes > budget_bytes {
+                    break;
+                }
+                assign[idx] = ExpertDType::Q3G32;
+                is_pinned[idx] = true;
+                used_bytes += delta_bytes;
             }
-            assign[idx] = ExpertDType::Q3G32;
-            is_pinned[idx] = true;
-            used_bytes += delta_bytes;
+            is_pinned_super[idx] = true;
             pinned_super.push((recs[idx].layer, recs[idx].expert, smax));
         }
     }
@@ -2678,20 +3731,30 @@ pub fn allocate_mixed_experts(
             break;
         }
     }
+    // When budget reaches all-Q3_G32, upgrade any remaining cold/zero-gain experts as well.
+    if budget_bytes >= max_bytes {
+        for idx in 0..n_total {
+            if assign[idx] != ExpertDType::Q3G32 && used_bytes + delta_bytes <= budget_bytes {
+                assign[idx] = ExpertDType::Q3G32;
+                used_bytes += delta_bytes;
+            }
+        }
+    }
 
     // Build per-layer summaries.
-    let mut dtypes = Vec::with_capacity(num_layers);
-    let mut layers = Vec::with_capacity(num_layers);
+    let mut dtypes = vec![Vec::new(); num_layers];
+    let mut layers = Vec::with_capacity(moe_layers);
     let mut total_q3 = 0usize;
     let mut total_q2g64 = 0usize;
-    for l in 0..num_layers {
-        let base = l * num_experts;
+    for li in 0..moe_layers {
+        let model_layer = first_moe_layer + li;
+        let base = li * num_experts;
         let row = assign[base..base + num_experts].to_vec();
         let mut q3_count = 0usize;
         let mut q2g64_count = 0usize;
         let mut pinned_super_count = 0usize;
         for e in 0..num_experts {
-            if is_pinned[base + e] {
+            if is_pinned_super[base + e] {
                 pinned_super_count += 1;
             }
             match row[e] {
@@ -2703,9 +3766,9 @@ pub fn allocate_mixed_experts(
         let expert_bytes = (q3_count as u64) * b_q3g32 + (q2g64_count as u64) * b_q2g64;
         total_q3 += q3_count;
         total_q2g64 += q2g64_count;
-        dtypes.push(row);
+        dtypes[model_layer] = row;
         layers.push(LayerAllocSummary {
-            layer: l,
+            layer: model_layer,
             q3_count,
             q2g64_count,
             pinned_super_count,
@@ -2715,6 +3778,7 @@ pub fn allocate_mixed_experts(
 
     Ok(MixedAllocPlan {
         config,
+        first_moe_layer,
         num_layers,
         num_experts,
         dtypes,
@@ -2726,6 +3790,19 @@ pub fn allocate_mixed_experts(
         uniform_q2g32_bytes,
         budget_bytes,
     })
+}
+
+/// Allocate per-expert `{Q2_G64, Q3_G32}` formats across all `num_layers × num_experts`
+/// (starting at layer 0, e.g., Qwen4 MoE).
+pub fn allocate_mixed_experts(
+    sensitivities: &[ExpertSensitivity],
+    num_layers: usize,
+    num_experts: usize,
+    hs: usize,
+    inter: usize,
+    config: MixedAllocConfig,
+) -> Result<MixedAllocPlan, String> {
+    allocate_mixed_experts_from_layer(sensitivities, 0, num_layers, num_experts, hs, inter, config)
 }
 
 // ---------------------------------------------------------------------------
@@ -3384,6 +4461,7 @@ mod tests {
                 alpha: 0.5,
                 layer_normalized: false,
                 pin_super: 2,
+                pin_edge_layers: 0,
             },
         )
         .unwrap();
@@ -3408,6 +4486,7 @@ mod tests {
                 alpha: 0.5,
                 layer_normalized: true,
                 pin_super: 0,
+                pin_edge_layers: 0,
             },
         )
         .unwrap();
@@ -3429,6 +4508,7 @@ mod tests {
                 alpha: 0.5,
                 layer_normalized: false,
                 pin_super: 0,
+                pin_edge_layers: 0,
             },
         )
         .is_err());
@@ -3447,6 +4527,7 @@ mod tests {
                 alpha: 0.5,
                 layer_normalized: false,
                 pin_super: 5,
+                pin_edge_layers: 0,
             },
         )
         .unwrap();
@@ -3472,11 +4553,457 @@ mod tests {
                 alpha: 0.5,
                 layer_normalized: false,
                 pin_super: 5,
+                pin_edge_layers: 0,
             },
         )
         .unwrap();
         assert!(plan_floor.total_expert_bytes <= plan_floor.budget_bytes);
         assert_eq!(plan_floor.total_q3, 0);
         assert_eq!(plan_floor.pinned_super.len(), 0);
+    }
+
+    #[test]
+    fn mixed_allocator_first_moe_layer_high_budgets_and_pin_edge_layers() {
+        let hs = 2048usize;
+        let inter = 512usize;
+        let first_moe_layer = 1usize;
+        let num_layers = 4usize; // layer 0 dense, layers 1..4 MoE (3 MoE layers)
+        let num_experts = 10usize;
+
+        // Middle MoE layer (layer 2) has 50x higher error than edge MoE layers (1 and 3);
+        // include one cold expert (n_fit=0, zero error) to verify all-Q3 upgrades cold experts too.
+        let mut sens = Vec::new();
+        for l in first_moe_layer..num_layers {
+            let scale = if l == 2 { 50.0 } else { 1.0 };
+            for e in 0..num_experts {
+                let is_cold = l == 1 && e == 0;
+                sens.push(ExpertSensitivity {
+                    layer: l,
+                    expert: e,
+                    n_fit: if is_cold { 0 } else { 64 },
+                    sig: if is_cold { 0.0 } else { scale * (e + 1) as f64 * 10.0 },
+                    err_q2g64: if is_cold { 0.0 } else { scale * (e + 1) as f64 * 4.0 },
+                    err_q3g32: if is_cold { 0.0 } else { scale * (e + 1) as f64 * 1.0 },
+                    s_max: if is_cold { 0.0 } else { 1.0 },
+                });
+            }
+        }
+
+        // Budgets > 1.0 up to all-Q3 (1.40x): 1.15 -> 50% Q3 (15/30), 1.30 -> 80% Q3 (24/30), 1.40 -> 100% Q3 (30/30)
+        for (budget, exp_q3) in [(1.00, 6usize), (1.15, 15), (1.30, 24), (1.40, 30)] {
+            let plan = allocate_mixed_experts_from_layer(
+                &sens,
+                first_moe_layer,
+                num_layers,
+                num_experts,
+                hs,
+                inter,
+                MixedAllocConfig {
+                    budget,
+                    alpha: 0.0,
+                    layer_normalized: false,
+                    pin_super: 0,
+                    pin_edge_layers: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(plan.first_moe_layer, 1);
+            assert!(plan.dtypes[0].is_empty());
+            assert_eq!(plan.layers.len(), 3);
+            assert_eq!(plan.layers.iter().map(|s| s.layer).collect::<Vec<_>>(), vec![1, 2, 3]);
+            assert!(plan.layer_summary(0).is_none());
+            assert_eq!(plan.layer_summary(2).unwrap().layer, 2);
+            assert_eq!(plan.total_q3, exp_q3, "budget={budget}");
+            assert_eq!(plan.total_q2g64, 30 - exp_q3, "budget={budget}");
+            assert!(plan.total_expert_bytes <= plan.budget_bytes);
+        }
+
+        // Optional pin_edge_layers=1 pins layers 1 and 3 (20 experts) when budget fits (1.30 -> 24 Q3 total)
+        let plan_edge = allocate_mixed_experts_from_layer(
+            &sens,
+            first_moe_layer,
+            num_layers,
+            num_experts,
+            hs,
+            inter,
+            MixedAllocConfig {
+                budget: 1.30,
+                alpha: 0.5,
+                layer_normalized: false,
+                pin_super: 0,
+                pin_edge_layers: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_edge.layer_summary(1).unwrap().q3_count, 10);
+        assert_eq!(plan_edge.layer_summary(3).unwrap().q3_count, 10);
+        assert_eq!(plan_edge.layer_summary(2).unwrap().q3_count, 4);
+        assert_eq!(plan_edge.total_q3, 24);
+    }
+
+    #[test]
+    fn trunk_hess_triu_f64_roundtrip_and_fwht_rotation_exact() {
+        let cols = 128usize;
+        let n_tok = 96usize;
+        let mut state = 0x51a7_9921_f00d_beefu64;
+        let mut next_f64 = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f64) / ((1u64 << 31) as f64);
+            u * 2.0 - 1.0
+        };
+
+        // Synthetic activations with an outlier channel to stress symmetry and rotation.
+        let mut x = vec![0.0f64; n_tok * cols];
+        for t in 0..n_tok {
+            for c in 0..cols {
+                let scale = if c == 7 || c == 73 { 18.0 } else { 1.0 };
+                x[t * cols + c] = next_f64() * scale;
+            }
+        }
+        let mut h = vec![0.0f64; cols * cols];
+        for t in 0..n_tok {
+            let row = &x[t * cols..(t + 1) * cols];
+            for i in 0..cols {
+                for j in 0..cols {
+                    h[i * cols + j] += row[i] * row[j];
+                }
+            }
+        }
+        for v in &mut h {
+            *v /= n_tok as f64;
+        }
+
+        // 1. triu_f64_le write/read round-trip is bit-exact.
+        let tmp_path = std::env::temp_dir().join(format!(
+            "aegon_triu_f64_test_{}.triu.f64",
+            std::process::id()
+        ));
+        write_triu_f64_hessian(&tmp_path, &h, cols).unwrap();
+        let h_loaded = load_triu_f64_hessian(&tmp_path, cols).unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+        for i in 0..cols * cols {
+            assert_eq!(h_loaded[i].to_bits(), h[i].to_bits());
+        }
+
+        // 2. rotate_hessian_fwht_f64(H, 6) == (1/N) (X R)^T (X R) to machine precision.
+        let mut h_rot = h_loaded;
+        rotate_hessian_fwht_f64(&mut h_rot, cols, 6).unwrap();
+
+        let mut x_rot = x.clone();
+        for t in 0..n_tok {
+            fwht_inplace_f64(&mut x_rot[t * cols..(t + 1) * cols], 6);
+        }
+        let mut h_ref = vec![0.0f64; cols * cols];
+        for t in 0..n_tok {
+            let row = &x_rot[t * cols..(t + 1) * cols];
+            for i in 0..cols {
+                for j in 0..cols {
+                    h_ref[i * cols + j] += row[i] * row[j];
+                }
+            }
+        }
+        for v in &mut h_ref {
+            *v /= n_tok as f64;
+        }
+        let max_diff = h_rot
+            .iter()
+            .zip(h_ref.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(
+            max_diff < 1e-11,
+            "rotate_hessian_fwht_f64 max_diff={max_diff:e} exceeds 1e-11"
+        );
+    }
+
+    #[test]
+    fn compute_hinv_chol_parallel_matches_scalar() {
+        let cols = 320usize; // >= 256 so parallel path runs
+        let mut state = 0x7712_4455_8899_aabb_u64;
+        let mut next_f64 = || -> f64 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as f64) / ((1u64 << 31) as f64) - 0.5
+        };
+        let n_tok = 400usize;
+        let mut x = vec![0.0f64; n_tok * cols];
+        for v in &mut x {
+            *v = next_f64();
+        }
+        let mut h = vec![0.0f64; cols * cols];
+        for t in 0..n_tok {
+            let row = &x[t * cols..(t + 1) * cols];
+            for i in 0..cols {
+                let ri = row[i];
+                for j in i..cols {
+                    h[i * cols + j] += ri * row[j];
+                }
+            }
+        }
+        for i in 0..cols {
+            h[i * cols + i] /= n_tok as f64;
+            for j in (i + 1)..cols {
+                let v = h[i * cols + j] / (n_tok as f64);
+                h[i * cols + j] = v;
+                h[j * cols + i] = v;
+            }
+        }
+
+        let u_scalar = compute_hinv_chol(&h, cols, GPTQ_DAMP_Q4_TRUNK);
+        let u_par = compute_hinv_chol_parallel(&h, cols, GPTQ_DAMP_Q4_TRUNK, 4);
+        assert_eq!(u_scalar.len(), u_par.len());
+        let max_diff = u_scalar
+            .iter()
+            .zip(u_par.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "compute_hinv_chol_parallel vs scalar max_diff={max_diff:e}"
+        );
+    }
+
+    #[test]
+    fn gptq_q4_g32_mse_identity_matches_rtn_and_reduces_weighted_mse() {
+        use crate::quant::{
+            dequantize_row_q4_g32, q4_g32_scales_offset, q4_g32_total_bytes,
+            quantize_row_q4_g32_mse,
+        };
+        let rows = 96usize;
+        let cols = 256usize;
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next_f32 = || -> f32 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((state >> 33) as f32) / ((1u64 << 31) as f32)) - 0.5
+        };
+
+        let mut w_orig = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                // Include an all-zero group on row 0, group 0 to test zero-group parity (0x88)
+                w_orig[r * cols + c] = if r == 0 && c < 32 { 0.0 } else { next_f32() * 0.4 };
+            }
+        }
+
+        // 1. Identity Hinv -> bit-identical to quantize_row_q4_g32_mse
+        let mut id = vec![0.0f32; cols * cols];
+        for i in 0..cols {
+            id[i * cols + i] = 1.0;
+        }
+        let sc_off = q4_g32_scales_offset(rows, cols);
+        let tot = q4_g32_total_bytes(rows, cols);
+        let mut dst_gptq = vec![0u8; tot];
+        let mut w_work = w_orig.clone();
+        gptq_quantize_q4_g32_mse(&mut w_work, rows, cols, &id, &mut dst_gptq, sc_off, None);
+
+        let mut dst_par = vec![0u8; tot];
+        let mut w_work_par = w_orig.clone();
+        gptq_quantize_q4_g32_mse_parallel(
+            &mut w_work_par,
+            rows,
+            cols,
+            &id,
+            &mut dst_par,
+            sc_off,
+            4,
+        );
+        assert_eq!(dst_gptq, dst_par, "parallel Q4 GPTQ must be bit-identical");
+
+        let mut dst_rtn = vec![0u8; tot];
+        let q_stride = cols / 2;
+        let n_groups = cols / 32;
+        let s_stride = n_groups * 2;
+        {
+            let (qs_p, sc_p) = dst_rtn.split_at_mut(sc_off);
+            let mut sc_tmp = vec![0u16; n_groups];
+            for r in 0..rows {
+                quantize_row_q4_g32_mse(
+                    &w_orig[r * cols..(r + 1) * cols],
+                    &mut qs_p[r * q_stride..(r + 1) * q_stride],
+                    &mut sc_tmp,
+                );
+                for (g, &h) in sc_tmp.iter().enumerate() {
+                    sc_p[r * s_stride + g * 2..r * s_stride + g * 2 + 2]
+                        .copy_from_slice(&h.to_le_bytes());
+                }
+            }
+        }
+        assert_eq!(dst_gptq, dst_rtn, "Q4 GPTQ with U=I must match RTN bit-for-bit");
+
+        // 2. Correlated activations -> GPTQ strictly beats RTN on activation-weighted output MSE
+        let n_tok = 512usize;
+        let mut x = vec![0.0f32; n_tok * cols];
+        for t in 0..n_tok {
+            let z0 = next_f32() * 6.0;
+            let z1 = next_f32() * 4.0;
+            for c in 0..cols {
+                let corr = if c % 4 == 0 { z0 } else if c % 4 == 1 { z1 } else { 0.0 };
+                x[t * cols + c] = corr + next_f32() * 0.5;
+            }
+        }
+        let mut h = vec![0.0f64; cols * cols];
+        for t in 0..n_tok {
+            let xt = &x[t * cols..(t + 1) * cols];
+            for i in 0..cols {
+                let xi = xt[i] as f64;
+                for j in i..cols {
+                    h[i * cols + j] += xi * (xt[j] as f64);
+                }
+            }
+        }
+        for i in 0..cols {
+            h[i * cols + i] /= n_tok as f64;
+            for j in (i + 1)..cols {
+                let v = h[i * cols + j] / (n_tok as f64);
+                h[i * cols + j] = v;
+                h[j * cols + i] = v;
+            }
+        }
+        let u = compute_hinv_chol(&h, cols, GPTQ_DAMP_Q4_TRUNK);
+        let mut w_g = w_orig.clone();
+        let mut w_deq_g = vec![0.0f32; rows * cols];
+        gptq_quantize_q4_g32_mse(
+            &mut w_g,
+            rows,
+            cols,
+            &u,
+            &mut dst_gptq,
+            sc_off,
+            Some(&mut w_deq_g),
+        );
+
+        // Verify w_deq_g matches dequantizing dst_gptq
+        let (qs_p, sc_p) = dst_gptq.split_at(sc_off);
+        let mut row_deq = vec![0.0f32; cols];
+        for r in 0..rows {
+            dequantize_row_q4_g32(
+                &qs_p[r * q_stride..(r + 1) * q_stride],
+                &sc_p[r * s_stride..(r + 1) * s_stride],
+                &mut row_deq,
+            );
+            for c in 0..cols {
+                assert_eq!(row_deq[c].to_bits(), w_deq_g[r * cols + c].to_bits());
+            }
+        }
+
+        // Compute RTN dequantized matrix and compare weighted MSE: tr((W-Ŵ) H (W-Ŵ)^T)
+        let (qs_r, sc_r) = dst_rtn.split_at(sc_off);
+        let mut mse_rtn = 0.0f64;
+        let mut mse_gptq = 0.0f64;
+        for r in 0..rows {
+            dequantize_row_q4_g32(
+                &qs_r[r * q_stride..(r + 1) * q_stride],
+                &sc_r[r * s_stride..(r + 1) * s_stride],
+                &mut row_deq,
+            );
+            for t in 0..n_tok {
+                let xt = &x[t * cols..(t + 1) * cols];
+                let mut er = 0.0f64;
+                let mut eg = 0.0f64;
+                for c in 0..cols {
+                    let xv = xt[c] as f64;
+                    let wv = w_orig[r * cols + c] as f64;
+                    er += (wv - row_deq[c] as f64) * xv;
+                    eg += (wv - w_deq_g[r * cols + c] as f64) * xv;
+                }
+                mse_rtn += er * er;
+                mse_gptq += eg * eg;
+            }
+        }
+        assert!(
+            mse_gptq < mse_rtn * 0.75,
+            "expected Q4 GPTQ ({mse_gptq:.3e}) << RTN ({mse_rtn:.3e})"
+        );
+    }
+
+    #[test]
+    fn trunk_hess_factorization_rejects_bad_and_reports_escalated_damping() {
+        let cols = 64usize;
+        let dir = std::env::temp_dir().join(format!(
+            "aegon_trunk_hess_err_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("meta.txt"),
+            "version=1\nformat=triu_f64_le\nmodel=test\ntokens=100\ndocs=1\nlayers=1\nfirst_moe_layer=1\nhidden=64\nattn_o_cols=64\ndense_inter=64\nshared_inter=0\n",
+        )
+        .unwrap();
+        let th = TrunkHessDir::open(&dir).unwrap();
+
+        // 1. All-zero Hessian -> error naming file
+        let p_zero = dir.join("zero.triu.f64");
+        write_triu_f64_hessian(&p_zero, &vec![0.0f64; cols * cols], cols).unwrap();
+        let err_zero = th
+            .load_hinv_chol(&p_zero, cols, 6, GPTQ_DAMP_Q4_TRUNK, 2)
+            .unwrap_err();
+        assert!(
+            err_zero.contains("zero.triu.f64"),
+            "error must name Hessian file: {err_zero}"
+        );
+
+        // 2. Non-finite (NaN) entry -> error naming file
+        let p_nan = dir.join("nan.triu.f64");
+        let mut h_nan = vec![0.0f64; cols * cols];
+        for i in 0..cols {
+            h_nan[i * cols + i] = 1.0;
+        }
+        h_nan[3 * cols + 5] = f64::NAN;
+        h_nan[5 * cols + 3] = f64::NAN;
+        write_triu_f64_hessian(&p_nan, &h_nan, cols).unwrap();
+        let err_nan = th
+            .load_hinv_chol(&p_nan, cols, 0, GPTQ_DAMP_Q4_TRUNK, 2)
+            .unwrap_err();
+        assert!(
+            err_nan.contains("nan.triu.f64"),
+            "error must name Hessian file: {err_nan}"
+        );
+
+        // 3. Unfactorizable indefinite Hessian (fails all damping levels up to 1000x) -> error naming file
+        let p_fail = dir.join("indef_fail.triu.f64");
+        let mut h_fail = vec![0.0f64; cols * cols];
+        for i in 0..cols {
+            h_fail[i * cols + i] = 1.0;
+        }
+        h_fail[0 * cols + 1] = 1000.0;
+        h_fail[1 * cols + 0] = 1000.0;
+        write_triu_f64_hessian(&p_fail, &h_fail, cols).unwrap();
+        let err_fail = th
+            .load_hinv_chol(&p_fail, cols, 0, GPTQ_DAMP_Q4_TRUNK, 2)
+            .unwrap_err();
+        assert!(
+            err_fail.contains("indef_fail.triu.f64"),
+            "error must name Hessian file: {err_fail}"
+        );
+
+        // 4. Mildly indefinite Hessian (min eigenvalue = -0.02, fails 1x damp=0.01, passes 5x damp=0.05)
+        let p_esc = dir.join("escalated.triu.f64");
+        let mut h_esc = vec![0.0f64; cols * cols];
+        for i in 0..cols {
+            h_esc[i * cols + i] = 1.0;
+        }
+        h_esc[0 * cols + 1] = 1.02;
+        h_esc[1 * cols + 0] = 1.02;
+        write_triu_f64_hessian(&p_esc, &h_esc, cols).unwrap();
+        let (u_esc, mult) = th
+            .load_hinv_chol_with_mult(&p_esc, cols, 0, GPTQ_DAMP_Q4_TRUNK, 2)
+            .unwrap();
+        assert_eq!(u_esc.len(), cols * cols);
+        assert!(mult > 1.0, "expected escalated damping mult > 1.0, got {mult}");
+        // Also exercise the warning-printing load_hinv_chol path
+        let u_esc2 = th
+            .load_hinv_chol(&p_esc, cols, 0, GPTQ_DAMP_Q4_TRUNK, 2)
+            .unwrap();
+        assert_eq!(u_esc, u_esc2);
+
+        // 5. Expert path compute_hinv_chol still falls back to identity unchanged
+        let u_id = compute_hinv_chol(&vec![0.0f64; cols * cols], cols, GPTQ_DAMP_GATE_UP);
+        for i in 0..cols {
+            for j in 0..cols {
+                assert_eq!(u_id[i * cols + j], if i == j { 1.0 } else { 0.0 });
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
