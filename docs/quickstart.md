@@ -1,14 +1,16 @@
 # Aegon developer quickstart
 
-Four ways to use Aegon. None of them needs the Hexagon SDK, QNN or any other vendor SDK. Android builds run on arm64-v8a devices: they use the Hexagon v75 NPU through the device's own `libcdsprpc.so` when it is there, and otherwise Vulkan or the CPU.
+Four ways to use Aegon. None of them needs the Hexagon SDK, QNN or any other vendor SDK. Android releases ship both `arm64-v8a` (Hexagon v75 NPU through the device's own `libcdsprpc.so`, Vulkan GPU, or CPU) and `x86_64` (CPU-only, for Android emulators).
 
 Release builds come with these files (`<ver>` is the release tag):
 
 | File | For |
 |---|---|
-| `aegon-android-<ver>.aar` / `aegon-android-<ver>-maven.zip` | Android apps (Kotlin/Java) |
-| `aegon-native-android-arm64-<ver>.tar.gz` | C/C++ (`libaegon.so`, DSP skeleton, `aegon.h`, `aegon-cli`, `aegon-pack`) |
-| `aegon-bench-<ver>-arm64.apk` | Benchmark app |
+| `aegon-android-<ver>.aar` / `aegon-android-<ver>-maven.zip` | Android apps (Kotlin/Java, `arm64-v8a` + `x86_64`) |
+| `expo-aegon-<ver>.tgz` | Expo / React Native (prebuilt `arm64-v8a` + `x86_64`, no Rust/LLVM needed) |
+| `aegon-native-android-<ver>.tar.gz` | C/C++ (`arm64-v8a` + `x86_64` `libaegon.so`, DSP skeleton + `.sha256`, `aegon.h`, `aegon-cli`, `aegon-pack`) |
+| `aegon-bench-<ver>-arm64.apk` | Benchmark app (`arm64-v8a`) |
+| `aegon-cli-<ver>-arm64` | Standalone Android arm64 CLI |
 | `SHA256SUMS.txt` | Checksums (`sha256sum -c SHA256SUMS.txt`) |
 
 A model is a Hugging Face `.gguf` file or a packed `.aegon` file. See [Packing models](#packing-models).
@@ -25,6 +27,7 @@ dependencyResolutionManagement {
 
 // app/build.gradle.kts
 android {
+  // Optional: filter to arm64-v8a for smaller phone APKs (omit to also run CPU-only on x86_64 emulators).
   defaultConfig { ndk { abiFilters += "arm64-v8a" } }
   packaging { jniLibs { useLegacyPackaging = true } } // native libs must be extracted
 }
@@ -55,9 +58,9 @@ AegonEngine.create(context, AegonEngineOptions(backend = Backend.AUTO)).use { en
 ## C / C++ (native tarball)
 
 ```bash
-tar xzf aegon-native-android-arm64-<ver>.tar.gz && cd aegon-native-android-arm64-<ver>
+tar xzf aegon-native-android-<ver>.tar.gz && cd aegon-native-android-<ver>
 $ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android34-clang \
-  -O2 -Iinclude hello.c -Llib/arm64-v8a -laegon -Wl,-rpath,'$ORIGIN' -o hello
+  -O2 -Iinclude hello.c -Llib/arm64-v8a -laegon -Wl,-z,max-page-size=16384 -Wl,-rpath,'$ORIGIN' -o hello
 ```
 
 ```c
@@ -85,13 +88,17 @@ int main(int argc, char **argv) {
 
 ## Expo / React Native (`expo-aegon`)
 
+Install the prebuilt release tarball, add the config plugin, and prebuild — no Rust, LLVM, or `sync-libs.sh` needed:
+
 ```bash
-npm install /path/to/aegon/bindings/expo-aegon        # not on npm yet
-# Native libs: from a release tarball (no Rust/LLVM needed) or a local build
-npm --prefix node_modules/expo-aegon run sync-libs -- --from-tarball ./aegon-native-android-arm64-<ver>.tar.gz
+npm install ./expo-aegon-<ver>.tgz
 ```
 
-Add the config plugin to `app.json`: `"plugins": ["./node_modules/expo-aegon/plugin/withAegonAndroid"]`. Then run `npx expo prebuild`.
+Add `"plugins": ["expo-aegon"]` to `app.json`, then run `npx expo prebuild --platform android`.
+
+- **ABIs:** ships `arm64-v8a` (Hexagon + Vulkan + CPU) and `x86_64` (CPU-only, for Android emulators). To ship only `arm64-v8a`, set `reactNativeArchitectures=arm64-v8a` in `android/gradle.properties` (or use Play Store AAB splits).
+- **Local checkout with prebuilt libs:** pass `-PaegonPrebuiltDir=/path/to/aegon-native-android-<ver>` (or `AEGON_PREBUILT_DIR`) to Gradle.
+- **Source build:** inside a full Aegon checkout, Gradle builds native libs automatically when no prebuilt dir is present, or when forced with `-PaegonBuildFromSource=true` (`AEGON_BUILD_FROM_SOURCE=1`).
 
 ```ts
 import * as Aegon from 'expo-aegon';

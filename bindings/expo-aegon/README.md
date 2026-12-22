@@ -1,91 +1,79 @@
 # expo-aegon
 
-Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (Qualcomm Hexagon v75 NPU + Adreno/Mali Vulkan 1.1 Compute + Hybrid Vulkan/Hexagon + ARM64 CPU oracle — zero proprietary vendor SDKs).
+Standalone Android / Expo native module bridge for the **Aegon** on-device LLM inference engine (Qualcomm Hexagon v75 NPU + Adreno/Mali Vulkan Compute + Hybrid Vulkan/Hexagon + CPU — zero proprietary vendor SDKs).
 
-## Android & Hexagon DSP Packaging Architecture
+## Quick Install (Prebuilt Release Tarball)
 
-Snapdragon devices running Android 14/15 (such as the Samsung Galaxy S24 Ultra) enforce strict APK validation and linker namespace rules. `expo-aegon` handles all three automatically:
-
-1. **ARM64 Engine Library (`jniLibs/arm64-v8a/libaegon.so`)**
-   The Rust-built C ABI shared library (`libaegon.so`, ELF64 AArch64) and the C++17 JNI shim (`libaegon_jni.so`) are packaged as standard `arm64-v8a` native libraries.
-2. **Hexagon ELF32 DSP Skeleton (`assets/dsp/libaegon_dsp_skel.so`)**
-   Android `PackageManager` rejects ELF32 binaries inside `jniLibs/arm64-v8a/`. `libaegon_dsp_skel.so` is therefore packaged under `android/src/main/assets/dsp/libaegon_dsp_skel.so` and extracted lazily at runtime by `DspAssets.kt` into `context.filesDir/aegon_dsp/` using a **size + SHA-256** content freshness check before passing `dsp_lib_dir` (and `vk_cache_path`) explicitly via `aegon_engine_opts_t` to `aegon_engine_create()`.
-3. **FastRPC Native Library Declaration (`AndroidManifest.xml`)**
-   `android/src/main/AndroidManifest.xml` declares:
-   ```xml
-   <uses-native-library
-       android:name="libcdsprpc.so"
-       android:required="false" />
-   ```
-   Gradle's manifest merger automatically merges this into the host app's `<application>` element so Snapdragon devices can access FastRPC while non-Qualcomm devices still install and fall back cleanly.
-
-## Building & Syncing Native Binaries
-
-Before building an Android APK/AAB, sync `libaegon.so` (ELF64 AArch64), `libaegon_dsp_skel.so` (ELF32 Hexagon), and `aegon.h` into the module using `scripts/sync-libs.sh`. The script validates ELF class/machine headers and enforces that the DSP skeleton never enters `jniLibs/`.
-
-### Option 1: Build locally from the Aegon workspace
-
-Uses an isolated `CARGO_TARGET_DIR` (defaults to `${CARGO_TARGET_DIR:-/tmp/aegon-target-expo-aegon}`, never the shared `/tmp/aegon-target`):
+Download `expo-aegon-<ver>.tgz` from a GitHub Release, install it, add the config plugin, and prebuild. No Rust, no upstream LLVM, and no manual `sync-libs.sh` step are required (only the Android NDK that Expo already uses to compile the small C++ JNI shim).
 
 ```bash
-cd bindings/expo-aegon
-./scripts/sync-libs.sh --target-dir /tmp/aegon-target-expo-aegon
+npm install ./expo-aegon-<ver>.tgz
 ```
 
-### Option 2: Sync from an existing `build-android.sh` output directory
-
-```bash
-./scripts/sync-libs.sh --skip-build --dist-dir /tmp/aegon-android-dist
-```
-
-### Option 3: Sync from a prebuilt Android native release tarball
-
-Accepts an `aegon-native-android-arm64-<ver>.tar.gz` release archive (discovering `libaegon.so`, `libaegon_dsp_skel.so`, and `aegon.h` inside the extracted tree):
-
-```bash
-./scripts/sync-libs.sh --from-tarball /path/to/aegon-native-android-arm64-0.1.0.tar.gz
-```
-
-### Build TypeScript entrypoints
-
-```bash
-npm install
-npm run typecheck
-npm run build
-```
-
-## Drop-In Integration into an Expo App
-
-### 1. Add `expo-aegon` as a local dependency
-
-In your Expo app's `package.json`:
-
-```json
-{
-  "dependencies": {
-    "expo-aegon": "file:../aegon/bindings/expo-aegon"
-  }
-}
-```
-
-### 2. Autolinking, Config Plugin & Prebuild
-
-Because `expo-aegon` ships `expo-module.config.json` and `android/src/main/AndroidManifest.xml`, Expo Modules autolinking wires it up automatically. Add Aegon's zero-SDK config plugin in `app.config.ts` / `app.json` to ensure `expo.useLegacyPackaging=true` and `libcdsprpc.so`:
+Add the config plugin to `app.json` / `app.config.ts`:
 
 ```json
 {
   "expo": {
-    "plugins": ["./node_modules/expo-aegon/plugin/withAegonAndroid"]
+    "plugins": ["expo-aegon"]
   }
 }
 ```
 
-Then prebuild and run a native Android development/release build (Expo Go cannot load custom native modules):
+Then prebuild and build Android (Expo Go cannot load custom native modules):
 
 ```bash
 npx expo prebuild --platform android
 npx expo run:android --variant release
 ```
+
+## ABIs: `arm64-v8a` and `x86_64`
+
+The release tarball bundles prebuilt `libaegon.so` for both `arm64-v8a` (Hexagon v75 NPU + Vulkan GPU + CPU) and `x86_64` (CPU-only, for Android emulators), plus the Hexagon v75 DSP skeleton (`dsp/libaegon_dsp_skel.so` and its `.sha256`).
+
+- **Emulators (`x86_64`):** `x86_64` runs on the CPU backend only; `auto` selects CPU automatically.
+- **Shipping only `arm64-v8a`:** Set `reactNativeArchitectures=arm64-v8a` in your app's `android/gradle.properties` (or pass `-PreactNativeArchitectures=arm64-v8a`, or use Play Store AAB splits) to omit `x86_64` from production APKs.
+
+## Native Artifact Resolution (Local Checkouts & Overrides)
+
+`android/gradle/aegon-native.gradle` resolves native artifacts in strict 4-tier priority order and fails fast on a missing directory, missing ABI, missing file, or DSP SHA-256 mismatch (never silently falling back):
+
+1. **Explicit source build:** `-PaegonBuildFromSource=true` or `AEGON_BUILD_FROM_SOURCE=1` runs `scripts/build-android.sh` from a full Aegon checkout into the module's build directory.
+2. **Explicit prebuilt directory:** `-PaegonPrebuiltDir=<dir>` or `AEGON_PREBUILT_DIR=<dir>` uses an extracted `aegon-native-android-<ver>.tar.gz` or `scripts/build-android.sh` output directory.
+3. **Bundled `android/prebuilt/`:** Used automatically by installed `expo-aegon-<ver>.tgz` releases (or after running `scripts/sync-libs.sh` in a local checkout).
+4. **Default source build:** Runs `scripts/build-android.sh` when inside a full Aegon checkout, or stops with setup instructions outside one.
+
+### Using a local git checkout with prebuilt libs (no Rust/LLVM)
+
+```bash
+tar xzf aegon-native-android-<ver>.tar.gz
+cd android && ./gradlew --no-daemon :app:assembleRelease -PaegonPrebuiltDir=/path/to/aegon-native-android-<ver>
+```
+
+Or sync them once into the gitignored `android/prebuilt/` folder:
+
+```bash
+cd bindings/expo-aegon
+./scripts/sync-libs.sh --from-tarball /path/to/aegon-native-android-<ver>.tar.gz
+# or from an existing build-android.sh output:
+./scripts/sync-libs.sh --skip-build --dist-dir /tmp/aegon-android-dist
+# or build from source into android/prebuilt/:
+./scripts/sync-libs.sh --target-dir /tmp/aegon-target-expo-aegon
+```
+
+### TypeScript check & build (in this repo)
+
+```bash
+npm --prefix bindings/expo-aegon install --no-package-lock
+npm --prefix bindings/expo-aegon run typecheck
+npm --prefix bindings/expo-aegon run build
+```
+
+## Android & Hexagon DSP Packaging Architecture
+
+1. **Engine & JNI Libraries (`libaegon.so`, `libaegon_jni.so`):** Staged per requested ABI (`arm64-v8a`, `x86_64`) with 16 KB `PT_LOAD` page alignment and static C++ STL (`c++_static` + `-Wl,--exclude-libs,ALL`) so `expo-aegon` never conflicts with React Native's `libc++_shared.so`.
+2. **Hexagon ELF32 DSP Skeleton (`assets/dsp/libaegon_dsp_skel.so`):** Verified against `dsp/libaegon_dsp_skel.so.sha256` at Gradle time and staged under `assets/dsp/` (never `jniLibs/`) when `arm64-v8a` is enabled. `DspAssets.kt` extracts it at runtime into `context.filesDir/aegon_dsp/`.
+3. **FastRPC Native Library Declaration (`AndroidManifest.xml`):** Declares `<uses-native-library android:name="libcdsprpc.so" android:required="false" />` and `expo.useLegacyPackaging=true` via the config plugin. `libcdsprpc.so` is provided by the device and never bundled.
 
 ## TypeScript API Usage
 
@@ -98,7 +86,6 @@ import {
   createSession,
   setDraftModel,
   generate,
-  getStats,
   getSpecStats,
   resetSession,
   destroySession,
@@ -225,7 +212,7 @@ Native C ABI errors (`aegon_status_t`) are rejected as Expo `CodedException`s ca
 | `AEGON_ERR_CONTEXT_FULL` | `-6` | `ERR_CONTEXT_FULL` |
 | `AEGON_ERR_CANCELLED` | `-7` | `ERR_CANCELLED` |
 
-Use `isAegonError(err)` or `getAegonErrorCode(err)` in TypeScript to branch cleanly on error codes.
+Use `isAegonError(err)` or `getAegonErrorCode(err)` in TypeScript to branch on error codes.
 
 ## Murmur Drop-In Adapter (`MurmurEdgeLlm` Compatible)
 
@@ -236,9 +223,12 @@ Use `isAegonError(err)` or `getAegonErrorCode(err)` in TypeScript to branch clea
 ```text
 bindings/expo-aegon/
 ├── package.json
+├── app.plugin.js
 ├── expo-module.config.json
 ├── tsconfig.json
 ├── README.md
+├── plugin/
+│   └── withAegonAndroid.js
 ├── scripts/
 │   └── sync-libs.sh
 ├── src/
@@ -249,11 +239,16 @@ bindings/expo-aegon/
 └── android/
     ├── build.gradle
     ├── consumer-rules.pro
+    ├── gradle/
+    │   └── aegon-native.gradle
+    ├── prebuilt/                    # gitignored locally; baked into expo-aegon-<ver>.tgz
+    │   ├── lib/arm64-v8a/libaegon.so
+    │   ├── lib/x86_64/libaegon.so
+    │   ├── dsp/libaegon_dsp_skel.so{,.sha256}
+    │   └── include/aegon.h
     └── src/main/
         ├── AndroidManifest.xml
         ├── CMakeLists.txt
-        ├── assets/dsp/              # libaegon_dsp_skel.so (Hexagon ELF32, gitignored)
-        ├── jniLibs/arm64-v8a/       # libaegon.so (ARM64 ELF64, gitignored)
         ├── cpp/
         │   ├── include/aegon.h
         │   └── aegon_jni.cpp

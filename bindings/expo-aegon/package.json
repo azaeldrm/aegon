@@ -8,8 +8,10 @@
     "build",
     "src",
     "plugin",
+    "app.plugin.js",
     "android",
     "expo-module.config.json",
+    "LICENSE",
     "README.md"
   ],
   "scripts": {

@@ -114,7 +114,7 @@ _XML_TOKENS = re.compile(r"(?P<s>(?!))|<!--.*?-->", re.S)
 _STYLES = {
     **dict.fromkeys((".js", ".mjs", ".cjs", ".ts", ".tsx", ".gradle"), _JS_TOKENS),
     **dict.fromkeys((".xml", ".html"), _XML_TOKENS),
-    **dict.fromkeys((".py", ".sh", ".toml", ".properties", ".txt", ".pro", ".yml", ".cmake"), _HASH_TOKENS),
+    **dict.fromkeys((".py", ".sh", ".toml", ".properties", ".txt", ".pro", ".yml", ".yaml", ".cmake"), _HASH_TOKENS),
     ".json": None,
 }
 
@@ -411,6 +411,22 @@ def check_agent_files(repo: Repo) -> List[str]:
     return bad
 
 
+GRADLEW_STOP = re.compile(r"\bgradlew\b[^\n;|&]*--" + r"stop\b")
+
+
+def check_gradle_no_stop(repo: Repo) -> List[str]:
+    """No tracked script or workflow stops the Gradle daemon (pass --no-daemon instead)."""
+    bad = []
+    for path in repo.files():
+        if path.endswith(".md"):
+            continue
+        if not (path.endswith(".sh") or path.startswith((".github/workflows/", "scripts/"))):
+            continue
+        for line, m in scan_code(repo, path, GRADLEW_STOP, (b"gradlew",)):
+            bad.append(f"{path}:{line}: forbidden {m[0].strip()!r} (use --no-daemon instead)")
+    return bad
+
+
 CHECKS: Dict[str, Callable[[Repo], List[str]]] = {
     "vendor-sdks": check_vendor_sdks,
     "hmx": check_hmx,
@@ -421,6 +437,7 @@ CHECKS: Dict[str, Callable[[Repo], List[str]]] = {
     "portable-paths": check_portable_paths,
     "ignore-files": check_ignore_files,
     "agent-files": check_agent_files,
+    "gradle-no-stop": check_gradle_no_stop,
 }
 
 

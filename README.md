@@ -12,10 +12,10 @@ Standalone, zero-SDK, bare-metal on-edge LLM inference engine written in Rust + 
 
 ## Quickstart
 Want to use Aegon in your own app? **[docs/quickstart.md](docs/quickstart.md)** has copy-paste examples for:
-- **Android (Kotlin/Java):** the `dev.aegoninfer:aegon-android` `.aar` (`android/aegon-sdk/`, built with `./scripts/build-aar.sh`). It extracts the Hexagon DSP skeleton for you.
-- **C/C++:** the `aegon-native-android-arm64-<ver>.tar.gz` bundle (`libaegon.so`, DSP skeleton, `aegon.h`, `aegon-cli`, `aegon-pack`).
-- **Expo / React Native:** [`bindings/expo-aegon`](bindings/expo-aegon/).
-- **CLI:** `aegon-cli` / `aegon-pack` on a phone over adb, or built for Linux.
+- **Android (Kotlin/Java):** `aegon-android-<ver>.aar` / `aegon-android-<ver>-maven.zip` (`dev.aegoninfer:aegon-android`, `arm64-v8a` + CPU-only `x86_64` for emulators). It extracts the Hexagon DSP skeleton for you.
+- **Expo / React Native:** `expo-aegon-<ver>.tgz` ([`bindings/expo-aegon`](bindings/expo-aegon/)) — install the `.tgz`, run `npx expo prebuild`, done (no Rust or LLVM needed; supports `-PaegonPrebuiltDir` and source builds in local checkouts).
+- **C/C++:** `aegon-native-android-<ver>.tar.gz` (`arm64-v8a` + CPU-only `x86_64` `libaegon.so`, DSP skeleton + `.sha256`, `aegon.h`, `aegon-cli`, `aegon-pack`).
+- **CLI:** `aegon-cli-<ver>-arm64` / `aegon-pack` on a phone over adb, or built for Linux.
 
 Tagged releases (`v*`) build all of these with [`.github/workflows/release-apk.yml`](.github/workflows/release-apk.yml) and `./scripts/package-release.sh`.
 

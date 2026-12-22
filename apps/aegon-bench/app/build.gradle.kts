@@ -22,7 +22,10 @@ android {
     externalNativeBuild {
       cmake {
         cppFlags += listOf("-std=c++17", "-O2", "-Wall", "-Wextra")
-        arguments += "-DANDROID_STL=c++_static"
+        arguments += listOf(
+          "-DANDROID_STL=c++_static",
+          "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON",
+        )
       }
     }
   }

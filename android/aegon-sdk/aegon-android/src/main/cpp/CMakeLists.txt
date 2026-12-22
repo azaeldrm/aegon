@@ -34,6 +34,8 @@ endif()
 get_filename_component(AEGON_PREBUILT_DIR "${AEGON_PREBUILT_LIB}" DIRECTORY)
 get_filename_component(AEGON_PREBUILT_NAME "${AEGON_PREBUILT_LIB}" NAME)
 
+get_filename_component(AEGON_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../.." ABSOLUTE)
+
 add_library(aegon_jni SHARED
     aegon_jni.cpp
 )
@@ -42,11 +44,24 @@ target_include_directories(aegon_jni PRIVATE
     "${AEGON_INCLUDE_DIR}"
 )
 
+set(AEGON_PREFIX_MAP_FLAGS)
+if(DEFINED ENV{HOME} AND NOT "$ENV{HOME}" STREQUAL "")
+    list(APPEND AEGON_PREFIX_MAP_FLAGS "-ffile-prefix-map=$ENV{HOME}=/home-dir")
+endif()
+if(DEFINED CMAKE_ANDROID_NDK AND NOT "${CMAKE_ANDROID_NDK}" STREQUAL "")
+    list(APPEND AEGON_PREFIX_MAP_FLAGS "-ffile-prefix-map=${CMAKE_ANDROID_NDK}=/ndk")
+endif()
+list(APPEND AEGON_PREFIX_MAP_FLAGS
+    "-ffile-prefix-map=${AEGON_REPO_ROOT}=/aegon"
+    "-ffile-prefix-map=${CMAKE_BINARY_DIR}=/build"
+)
+
 target_compile_options(aegon_jni PRIVATE
     -Wall
     -Wextra
     -Werror
     -fvisibility=hidden
+    ${AEGON_PREFIX_MAP_FLAGS}
 )
 
 # Android 15+ 16KB page-size alignment compatibility.
