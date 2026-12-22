@@ -25,6 +25,14 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefi
 | Hexagon v75 | `109` | `41.0` (`43.4` n-gram) | — | `55.5` | — | **`1.00 GB`** |
 | Hybrid | `372` | `41.1` (`43.9` n-gram) | — | `56.2` | — | `1.24 GB` |
 
+**MiniCPM5-15B-A2.5B** (`q2_m`, MoE, section S; medians on a phone with 3.7–4.6 GiB free)
+
+| Backend | Prefill (tok/s) | Plain decode, prose (tok/s) | Plain decode, 533-token prompt (tok/s) | Peak RSS |
+| :--- | :---: | :---: | :---: | :---: |
+| Vulkan (Adreno 750) | `9.9` | `5.1` | `6.1` | `1.7 GB` |
+| Hexagon v75 | **`11.0`** | `5.3` | `5.5` | **`0.7 GB`** |
+| Hybrid | `10.0` | **`5.7`** | **`6.3`** | `1.6 GB` |
+
 **MiniCPM5-2B** (`q4`, section O)
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
@@ -618,6 +626,8 @@ Models packed from the labs' own Hugging Face repos (`openbmb/`, `ibm-granite/`,
 
 Granite 3B Vulkan needle_long plain is from the six fault-retest runs on `e34d0f9` (18.7–19.3 tok/s, one 12.5 while the phone warmed). Granite 8B runs only on Vulkan here: its weights do not fit the Hexagon 32-bit address window, and it needs 4.6 GB pinned, so it loads only when at least 6.1 GB is free (see O4).
 
+*(Superseded by section S: smaller, better pack and all three backends.)*
+
 **O2. MiniCPM5-15B-A2.5B `q3_m` (MoE, 7.0 GB) on the NPU only** (`e34d0f9`, on battery). Vulkan and Hybrid are refused on this 12 GB phone (6.5 GB of GPU memory would be pinned).
 
 | Prompt | Plain | Spec | +DSpark | Prefill tok/s | Peak RSS |
@@ -723,6 +733,44 @@ Not a like-for-like speed comparison: the phone had only the old unaligned file,
 **Open follow-up: one slot size for mixed experts.** The Hexagon expert cache sizes every slot for the largest expert. A 3-bit expert is 1.32 MiB, a 2-bit one 0.84 MiB, so a mixed file gets about 24% fewer slots than a uniform 2-bit file in the same memory (1,697 vs ~2,200) and reads more from flash. The fix is two slot sizes in the cache; uniform `Q2_G32` / `Q2_G64` files are not affected. A fair phone A/B (aligned `Q2_G64` vs aligned Stage 3, same path) belongs with that fix.
 
 Raw logs: `.local/missions/packer-quality/scratch/phone2_eval/`.
+
+### S. MiniCPM5-15B on all three backends: calibrated 2/3-bit pack + bounded GPU expert cache (`feature/wave2b-minicpm15b`, `1bf3904`, 2026-12-22, RTX 3090 + S24 Ultra)
+
+What changed:
+- **New pack** `MiniCPM5-15B-A2.5B-q2_m.aegon` (5,988,304,000 B), made from the official BF16 weights: attention, shared experts and `lm_head` `Q4_G32` with GPTQ (Hadamard-64 except `lm_head`); routed experts GPTQ + Hadamard-64, 2,721 `Q3_G32` and 1,599 `Q2_G64`, 4 KiB-aligned. Every MoE layer gets the same number of 3-bit experts (`--moe-mixed-per-layer`, 100 or 101 of 160).
+- **Vulkan streams experts** through a bounded cache with two slot sizes, `O_DIRECT` straight into GPU memory, prefetch and the RAM tier. Before, it pinned all 6.5 GB and was refused on this phone (O2, O4). Hexagon uses the same pack with two slot sizes.
+
+**S1. Quality on the PC** (Vulkan, KL against BF16, 82-prompt suite):
+
+| Pack | Size | KL raw | KL chat | KL assistant | Suite |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`q2_m` (new)** | **5.58 GiB** | **0.118** | **0.085** | **0.072** | 81/82 |
+| old `q4` | 7.9 GiB | 0.315 | 0.276 | 0.208 | 80/82 |
+| old `q3_m` | 7.0 GB | 0.382 | 0.375 | 0.243 | — |
+
+The 3-bit share per layer matters: ranking all experts by raw error (`--moe-mixed` alone) starves layers 1–9. In simulation at the same 5.99 GB it gives KL 0.340 raw / 0.098 chat, against 0.098 / 0.078 with equal shares.
+
+**S2. Speed on the S24 Ultra** (`--temp 0`, `--max-ctx 2048`, 127 decoded tokens, median of 3 with min–max, backends interleaved). Prose is a 29-token prompt; the long prompt has 533 tokens. No n-gram drafts fired in these runs, so this is plain decode.
+
+| Backend | Prose decode | Long-prompt decode | Prose prefill | Long-prompt prefill | Peak RSS ¹ |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Vulkan | 5.12 (4.17–6.54) | 6.14 (5.45–6.68) | 6.7 | 9.9 | 1.7 GB |
+| Hexagon | 5.25 (4.52–5.67) | 5.51 (4.59–5.75) | **11.0** | **10.0** | **0.7 GB** |
+| Hybrid | **5.68** (5.26–5.96) | **6.25** (4.43–7.16) | 10.0 | 8.2 | 1.6 GB |
+
+¹ Median on the long prompt. RSS leaves out memory pinned for the NPU (about 0.7 GiB of weights and KV plus the expert cache).
+
+Conditions, not ideal: 16–62% battery, partly on the charger, 36–41 °C, 3.7–4.6 GiB of RAM free, other apps running. The ranges overlap, so the order of the backends is not settled.
+
+**Free RAM decides the speed.** The cache gets what is left above a 2.5 GiB reserve, here 450–1,189 experts of 4,320. The fastest run (Hybrid prose, RAM tier off) had 4.76 GiB free, 1,320 cached experts, an 87.8% hit rate and **8.68 tok/s**. An earlier block on battery with an app in use (38–45 °C, 3.5–4.2 GiB free) gave 2.4–4.9 tok/s. O2 measured 3.19 tok/s for plain prose with the old pack, on a different day and in a different phone state.
+
+**S3. Correctness.** On each backend, 5 of 5 prompts give byte-identical text with `AEGON_SPECULATIVE=1` and `=0`; `ORION-9472` is found in the 1,288-token prompt; 4 of 5 texts are byte-identical to the PC and the fifth splits after 96 bytes. No Vulkan or DSP errors in 64 runs (53 finished; 7 were cut off by `adbd` restarts, 4 refused by the memory guard).
+
+**S4. RAM tier: not settled.** It stayed empty in most runs because too little RAM was free. In the two prose runs where it filled (896–1,024 MiB), it caught 66–71% of cache misses and decode was 5.86–5.96 tok/s with only 450–524 cached experts. Android closed 21–34 background apps during those runs, which freed about 0.9 GiB, so the gain cannot be credited to the tier alone.
+
+**S5. Memory safety.** Below about 3.3 GiB free, Vulkan and Hybrid refuse to load, with a clear message and nothing allocated. Hexagon still loads at about 2.7 GiB with its smallest cache (32 experts). Android never killed `aegon-cli`. It did close cached background apps: 2.2 per minute during our runs, against 3.0 and 0 per minute in two idle periods without us. The largest bursts (21–34) came in runs where the RAM tier filled.
+
+Raw logs: `.local/missions/wave2b-minicpm15b/scratch/phone/`.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 

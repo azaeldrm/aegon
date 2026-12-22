@@ -152,6 +152,7 @@ class ModelEntry:
     benchmark: BenchmarkQuoteSpec
     extra_tags: tuple[str, ...] = ()
     drafter_omission_note: str | None = None
+    in_app_catalog: bool = True  # listed in Aegon Bench's built-in download catalog
 
 
 APACHE_2_0 = LicenseSpec(
@@ -595,18 +596,20 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         files={"q2_m": "MiniCPM5-15B-A2.5B-q2_m.aegon"},
         drafter=None,
         vision=None,
-        backends=("hexagon",),
+        backends=("hybrid", "hexagon", "vulkan"),
         backend_notes=(
-            "**Hexagon v75 only on 12 GB phones (`BENCHMARKS.md §O2, §O4`):** Vulkan and "
-            "Hybrid are refused by the memory guard (`6.5 GB` pinned GPU memory)."
+            "**All three backends run on 12 GB phones (`BENCHMARKS.md §S`).** Routed experts are "
+            "streamed from flash through a bounded cache, so speed depends on free RAM. Vulkan and "
+            "Hybrid refuse to load below about 3.3 GiB of free memory; Hexagon needs the least."
         ),
         benchmark=BenchmarkQuoteSpec(
-            section_kind="o2",
-            section_ref="§O2 / §O4",
+            section_kind="scoreboard",
+            section_ref="§0 / §S",
             lookup_key="MiniCPM5-15B-A2.5B",
             gguf_origin_note=False,
         ),
         extra_tags=("minicpm5", "moe"),
+        in_app_catalog=False,
     ),
 )
 
@@ -1469,14 +1472,15 @@ def render_model_card(
     lines.append("")
     lines.append("## Usage")
     lines.append("")
-    lines.append("### Aegon Bench (Android)")
-    lines.append("")
-    lines.append(
-        f"Open **Aegon Bench** (see [{AEGON_WEBSITE}]({AEGON_WEBSITE})), go to **Models**, "
-        f"and pick **{entry.display_name}** from the catalog. The app downloads the pre-packed "
-        "`.aegon` directly with SHA-256 verification (no on-device GGUF conversion)."
-    )
-    lines.append("")
+    if entry.in_app_catalog:
+        lines.append("### Aegon Bench (Android)")
+        lines.append("")
+        lines.append(
+            f"Open **Aegon Bench** (see [{AEGON_WEBSITE}]({AEGON_WEBSITE})), go to **Models**, "
+            f"and pick **{entry.display_name}** from the catalog. The app downloads the pre-packed "
+            "`.aegon` directly with SHA-256 verification (no on-device GGUF conversion)."
+        )
+        lines.append("")
     lines.append("### CLI (`aegon-cli`)")
     lines.append("")
     cli_lines = [
