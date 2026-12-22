@@ -888,6 +888,8 @@ The plain block ran second, at a lower median GPU limit (578 MHz against 629–6
 
 **T5. Why code misses.** The drafter gets about 3.4 tokens per round on our code prompts, against 5.0 on maths and 7.0 on quoting. PyTorch with the official BF16 target and drafter gives 3.5 on the same code prompts, so the limit is the drafter, not the engine or the 4-bit weights.
 
+**After this run** one policy bug was fixed: a single inflated timing could switch off copying from the prompt (n-gram) for good. It showed up in a CPU test, not on the phone. In simulation with the phone's timings the fix moves the average speedups by at most 0.01×. It has not been measured on the phone again.
+
 Raw logs: `.local/missions/lfm3-dflash2/phone/raw-final/`; `phone/analyze.py` rebuilds the tables.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)

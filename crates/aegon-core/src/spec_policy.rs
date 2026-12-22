@@ -140,6 +140,8 @@ impl AdaptiveSpecPolicy {
     const NGRAM_PRIOR_WEIGHT: f64 = 1.5;
     const NGRAM_ALPHA: f64 = 0.15;
     const NGRAM_PROBE_STALE_STEPS: u64 = 48;
+    /// Assumed cost of each extra verify row, in plain steps, while its timing is not trustworthy.
+    const NGRAM_TYPICAL_ROW_COST: f64 = 0.35;
 
     pub fn new() -> Self {
         Self::with_max_k(DEFAULT_MAX_DRAFT_K)
@@ -355,6 +357,20 @@ impl AdaptiveSpecPolicy {
                 }
             } else {
                 continue;
+            };
+            // One stalled round must not rule copying out for good: while drafting is paused nothing
+            // else measures `k` again. With few or old samples, judge the cost no worse than a
+            // typical one; the round this allows then refreshes the timing.
+            let doubtful = k <= DEFAULT_MAX_DRAFT_K
+                && (self.t_count[k] < Self::TARGET_WARM_SAMPLES
+                    || self
+                        .step_count
+                        .saturating_sub(self.last_seen_step[k].max(self.ngram_last_step))
+                        >= Self::NGRAM_PROBE_STALE_STEPS);
+            let cost = if doubtful {
+                cost.min(self.t_ms[0] * (1.0 + Self::NGRAM_TYPICAL_ROW_COST * k as f64))
+            } else {
+                cost
             };
             let rk = ng_e_tok(k, q_eval) / cost.max(1e-4);
             if rk > best_r {
@@ -2384,5 +2400,60 @@ mod tests {
             7,
             "free accurate N-gram should win at K=7 over DSpark"
         );
+    }
+
+    #[test]
+    fn one_inflated_timing_does_not_lock_out_accurate_ngram() {
+        // True cost of k drafts is 1 + 0.5k plain steps, so accurate copying wins. The machine was
+        // busy while drafting timed each length once, and drafting then paused, so only N-gram
+        // rounds can measure those lengths again.
+        let true_ms = |k: usize| 100.0 + 50.0 * k as f64;
+        let mut pol = AdaptiveSpecPolicy::with_max_k_and_cost_model(3, DraftCostModel::PerToken);
+        pol.record_plain(100.0);
+        for k in [3usize, 2, 1] {
+            pol.record_mtp_verify(k, 60.0, k, true_ms(k) * 1.9, 0, &[0.5; 3][..k], false);
+        }
+        let mut rounds = 0;
+        for _ in 0..40 {
+            let k = pol.select_ngram_k(3, true);
+            if k > 0 {
+                pol.record_ngram_verify(k, true_ms(k), k, false);
+                rounds += 1;
+            } else {
+                pol.record_plain(100.0);
+            }
+        }
+        assert!(rounds >= 35, "accurate N-gram locked out: {rounds}/40 rounds");
+
+        // The same after a longer slow spell: refused while the timings are fresh, tried again once
+        // they are old.
+        for k in [1usize, 2, 3] {
+            for _ in 0..12 {
+                pol.record_ngram_verify(k, true_ms(k) * 1.9, k, false);
+            }
+        }
+        assert_eq!(pol.select_ngram_k(3, true), 0, "really slow verify must be refused");
+        for _ in 0..AdaptiveSpecPolicy::NGRAM_PROBE_STALE_STEPS {
+            pol.record_plain(100.0);
+        }
+        assert!(pol.select_ngram_k(3, true) > 0, "old timings must be measured again");
+    }
+
+    #[test]
+    fn ngram_reprobing_is_rare_when_verify_is_really_too_slow() {
+        // k = 3 really costs 4.2 plain steps: even perfect copying loses.
+        let mut pol = AdaptiveSpecPolicy::with_max_k_and_cost_model(3, DraftCostModel::PerToken);
+        pol.record_plain(100.0);
+        let mut rounds = 0;
+        for _ in 0..500 {
+            let k = pol.select_ngram_k(3, true);
+            if k > 0 {
+                pol.record_ngram_verify(k, 105.0 * (k as f64 + 1.0), k, false);
+                rounds += 1;
+            } else {
+                pol.record_plain(100.0);
+            }
+        }
+        assert!(rounds <= 30, "{rounds} losing N-gram rounds in 500 steps");
     }
 }
