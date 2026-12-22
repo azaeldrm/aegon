@@ -37,7 +37,7 @@ Options:
 Environment:
   ANDROID_HOME               Android SDK path (falls back to ANDROID_SDK_ROOT or ~/Android/Sdk).
   AEGON_SMOKE_GRADLE_WORKERS Optional --max-workers value for Gradle (defaults to 2 when CI=true).
-  AEGON_SMOKE_EXPO_TEMPLATE  Template passed to create-expo-app (default: blank-typescript).
+  AEGON_SMOKE_EXPO_TEMPLATE  Template passed to create-expo-app (default: blank-typescript@sdk-58).
 EOF
 }
 
