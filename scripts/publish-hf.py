@@ -587,9 +587,12 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         local_hf_dirs=("MiniCPM5-15B-A2.5B",),
         license=APACHE_2_0,
         has_upstream_license_file=False,
-        arch_blurb="Sparse MoE decoder (15B total / 2.5B active parameters).",
+        arch_blurb=(
+            "28-layer sparse MoE decoder (15B total / 2.5B active parameters; 160 experts per "
+            "MoE layer, 16 active, plus one shared expert)."
+        ),
         expected_arch_id=4,
-        files={"q3_m": "MiniCPM5-15B-A2.5B-q3_m.aegon"},
+        files={"q2_m": "MiniCPM5-15B-A2.5B-q2_m.aegon"},
         drafter=None,
         vision=None,
         backends=("hexagon",),
@@ -624,6 +627,12 @@ PROFILE_EXPLANATIONS: dict[str, str] = {
     "q2_g64": (
         "**`q2_g64`** — MoE expert profile using MSE-clipped symmetric group-64 2-bit SoA "
         "(`Q2_G64`, 2.25 bits/weight) for routed experts and `Q4_G32` for shared layers."
+    ),
+    "q2_m": (
+        "**`q2_m`** — Mixed 2/3-bit MoE profile, calibrated with GPTQ in a Hadamard-rotated "
+        "basis: in each layer the most sensitive routed experts use 3-bit `Q3_G32` and the rest "
+        "2-bit `Q2_G64`, stored 4 KiB-aligned so they can be streamed from flash. Attention, "
+        "shared experts and `lm_head` use 4-bit `Q4_G32`."
     ),
 }
 
@@ -899,6 +908,10 @@ def validate_aegon_file(
             raise ValueError(f"{path}: profile 'q3_m' has zero Q3G32 tensors ({dtype_counts})")
         if dtype_counts.get("Q4G32", 0) == 0:
             raise ValueError(f"{path}: profile 'q3_m' has zero Q4G32 tensors ({dtype_counts})")
+    elif profile == "q2_m":
+        for want in ("Q2G64", "Q3G32", "Q4G32"):
+            if dtype_counts.get(want, 0) == 0:
+                raise ValueError(f"{path}: profile 'q2_m' has zero {want} tensors ({dtype_counts})")
 
     return AegonHeaderInfo(
         version=version,
