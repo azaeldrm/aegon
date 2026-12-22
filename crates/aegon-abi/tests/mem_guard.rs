@@ -9,15 +9,22 @@ use aegon::{
     AegonBackend, AegonEngineOpts, AegonSessionOpts, AegonStatus, HybridBackendSession,
     StagedHybridConfig, StagedHybridFactory, StagedHybridModel, StagedHybridSession,
     aegon_engine_create, aegon_engine_destroy, aegon_last_error, aegon_model_free,
-    aegon_model_load, aegon_session_create, aegon_session_destroy, session_staged_hybrid_stats,
+    aegon_model_load, aegon_session_create, aegon_session_destroy, aegon_trim_memory,
+    session_staged_hybrid_stats,
 };
 use aegon_core::config::{MoeFfnConfig, Qwen35Config};
-use aegon_core::format::{AegonWriter, ArchId, DType};
+use aegon_core::format::{
+    AegonWriter, ArchId, DType, EXPERT_ALIGN, ExpertDType, TENSOR_FLAG_EXPERT_ALIGN_4K,
+    encode_expert_map_entry,
+};
 use aegon_core::mem_guard::{
     DEFAULT_MEM_MARGIN_BYTES, HybridMode, ScopedMemAvailableOverride, ScopedVkUmaOverride,
     choose_hybrid_mode,
 };
-use aegon_core::quant::{q4_row_stride_bytes, quantize_matrix_q4_g32, quantize_row_packed_q4_g32};
+use aegon_core::quant::{
+    q4_row_stride_bytes, quantize_matrix_q2_g64, quantize_matrix_q3_g32, quantize_matrix_q4_g32,
+    quantize_row_packed_q4_g32,
+};
 use aegon_core::weights::{WeightSource, aegon_expert_matrix_stride};
 use aegon_hexagon::{planned_qwen35_hexagon_bytes, rpcmem_alloc_count};
 use aegon_vulkan::{
@@ -760,6 +767,204 @@ fn qwen35_moe_hexagon_clamps_cache_to_budget_and_refuses_below_floor() {
         assert!(model.is_null());
         assert!(err.contains("pinned memory"), "unexpected err: {err}");
         unsafe { aegon_engine_destroy(engine) };
+    }
+}
+
+#[test]
+fn qwen35_aegon_moe_bounded_trim_memory_and_hybrid_refusal() {
+    let hs = 512usize;
+    let exp_inter = 512usize;
+    let num_experts = 24usize;
+    let cfg = Qwen35Config {
+        vocab_size: 64,
+        hidden_size: hs,
+        intermediate_size: hs,
+        num_hidden_layers: 3,
+        full_attention_interval: 1,
+        num_attention_heads: 4,
+        num_key_value_heads: 2,
+        head_dim: 64,
+        rotary_dim: 64,
+        mrope_sections: [0, 0, 0],
+        rope_theta: 1_000_000.0,
+        rms_norm_eps: 1e-6,
+        ssm_conv_kernel: 0,
+        ssm_state_size: 0,
+        ssm_num_k_heads: 0,
+        ssm_num_v_heads: 0,
+        ssm_inner_size: 0,
+        tie_word_embeddings: false,
+        eos_token_ids: vec![2],
+        qk_norm: false,
+        gated_attention: true,
+        attention_scale: 1.0 / 64.0f32.sqrt(),
+        conv_mix: None,
+        moe: Some(MoeFfnConfig {
+            num_experts,
+            top_k: 6,
+            expert_intermediate: exp_inter,
+            shared_intermediate: exp_inter,
+            first_moe_layer: 1,
+            routed_scaling: 3.66,
+            norm_eps: 1e-20,
+        }),
+    };
+    let mut rng = Rng::new(0x721a_5eed);
+    let path = std::env::temp_dir().join(format!(
+        "aegon_mem_guard_aegon_moe_t2_{}.aegon",
+        std::process::id()
+    ));
+    let mut wr = AegonWriter::create(
+        &path,
+        ArchId::GqaDense,
+        &cfg.to_json_bytes(),
+        &make_minimal_tokenizer(cfg.vocab_size),
+    )
+    .unwrap();
+    let q_rows = cfg.attn_q_rows();
+    let q_dim = cfg.num_attention_heads * cfg.head_dim;
+    let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+    add_q4_embed(&mut wr, "token_embd.weight", cfg.vocab_size, hs, &mut rng);
+    add_q4_matrix(&mut wr, "output.weight", cfg.vocab_size, hs, &mut rng);
+    add_f32_vec(&mut wr, "output_norm.weight", &vec![1.0f32; hs]);
+
+    let align4k = |x: usize| (x + EXPERT_ALIGN as usize - 1) & !(EXPERT_ALIGN as usize - 1);
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("blk.{l}");
+        add_f32_vec(&mut wr, &format!("{p}.attn_norm.weight"), &vec![1.0f32; hs]);
+        add_f32_vec(&mut wr, &format!("{p}.post_attention_norm.weight"), &vec![1.0f32; hs]);
+        add_q4_matrix(&mut wr, &format!("{p}.attn_q.weight"), q_rows, hs, &mut rng);
+        add_q4_matrix(&mut wr, &format!("{p}.attn_k.weight"), kv_dim, hs, &mut rng);
+        add_q4_matrix(&mut wr, &format!("{p}.attn_v.weight"), kv_dim, hs, &mut rng);
+        add_q4_matrix(&mut wr, &format!("{p}.attn_output.weight"), hs, q_dim, &mut rng);
+        if l == 0 {
+            add_q4_matrix(&mut wr, &format!("{p}.ffn_gate.weight"), hs, hs, &mut rng);
+            add_q4_matrix(&mut wr, &format!("{p}.ffn_up.weight"), hs, hs, &mut rng);
+            add_q4_matrix(&mut wr, &format!("{p}.ffn_down.weight"), hs, hs, &mut rng);
+        } else {
+            let moe = cfg.moe.as_ref().unwrap();
+            let router: Vec<f32> = (0..num_experts * hs).map(|_| rng.f32(0.1)).collect();
+            let bias: Vec<f32> = (0..num_experts).map(|_| rng.f32(0.02)).collect();
+            add_f32_vec(&mut wr, &format!("{p}.ffn_gate_inp.weight"), &router);
+            add_f32_vec(&mut wr, &format!("{p}.exp_probs_b.bias"), &bias);
+            add_q4_matrix(&mut wr, &format!("{p}.ffn_gate_shexp.weight"), exp_inter, hs, &mut rng);
+            add_q4_matrix(&mut wr, &format!("{p}.ffn_up_shexp.weight"), exp_inter, hs, &mut rng);
+            add_q4_matrix(&mut wr, &format!("{p}.ffn_down_shexp.weight"), hs, exp_inter, &mut rng);
+            let mut q2_eids = Vec::new();
+            let mut q3_eids = Vec::new();
+            let mut map_u16 = Vec::with_capacity(num_experts);
+            for e in 0..num_experts {
+                if e % 3 == 0 {
+                    map_u16.push(encode_expert_map_entry(ExpertDType::Q3G32, q3_eids.len()).unwrap());
+                    q3_eids.push(e);
+                } else {
+                    map_u16.push(encode_expert_map_entry(ExpertDType::Q2G64, q2_eids.len()).unwrap());
+                    q2_eids.push(e);
+                }
+            }
+            for (dt, cnt) in [
+                (ExpertDType::Q2G64, q2_eids.len()),
+                (ExpertDType::Q3G32, q3_eids.len()),
+            ] {
+                let rec = dt.record_bytes(hs, exp_inter);
+                let s4k = align4k(rec);
+                let mut blob = vec![0u8; cnt * s4k];
+                for li in 0..cnt {
+                    let gw: Vec<f32> = (0..exp_inter * hs).map(|_| rng.f32(0.05)).collect();
+                    let uw: Vec<f32> = (0..exp_inter * hs).map(|_| rng.f32(0.05)).collect();
+                    let dw: Vec<f32> = (0..hs * exp_inter).map(|_| rng.f32(0.05)).collect();
+                    let (gb, ub, db) = match dt {
+                        ExpertDType::Q2G64 => (
+                            quantize_matrix_q2_g64(&gw, exp_inter, hs),
+                            quantize_matrix_q2_g64(&uw, exp_inter, hs),
+                            quantize_matrix_q2_g64(&dw, hs, exp_inter),
+                        ),
+                        ExpertDType::Q3G32 => (
+                            quantize_matrix_q3_g32(&gw, exp_inter, hs),
+                            quantize_matrix_q3_g32(&uw, exp_inter, hs),
+                            quantize_matrix_q3_g32(&dw, hs, exp_inter),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let b0 = li * s4k;
+                    blob[b0..b0 + gb.len()].copy_from_slice(&gb);
+                    blob[b0 + gb.len()..b0 + gb.len() + ub.len()].copy_from_slice(&ub);
+                    blob[b0 + gb.len() + ub.len()..b0 + rec].copy_from_slice(&db);
+                }
+                wr.add_tensor_with_flags(
+                    &format!("{p}.{}", dt.tensor_suffix()),
+                    dt.dtype(),
+                    &[cnt as u64, s4k as u64],
+                    TENSOR_FLAG_EXPERT_ALIGN_4K | 6,
+                    &blob,
+                )
+                .unwrap();
+            }
+            let mut map_bytes = Vec::with_capacity(map_u16.len() * 2);
+            for &m in &map_u16 {
+                map_bytes.extend_from_slice(&m.to_le_bytes());
+            }
+            wr.add_tensor(
+                &format!("{p}.exps_map"),
+                DType::U16,
+                &[moe.num_experts as u64],
+                &map_bytes,
+            )
+            .unwrap();
+        }
+    }
+    wr.finish().unwrap();
+    let tmp = TempModelFile(path);
+
+    // 1. Bounded Vulkan session populates T2 on T1 eviction; aegon_trim_memory(80) frees it.
+    unsafe {
+        std::env::set_var("AEGON_MOE_CACHE_MB", "1");
+        std::env::set_var("AEGON_RAM_TIER", "64");
+    }
+    let model = Arc::new(Qwen35VulkanModel::load(WeightSource::open(&tmp.0).unwrap(), 64).unwrap());
+    assert_eq!(model.moe_mode(), aegon_vulkan::Qwen35MoeMode::AegonBounded);
+    let mut sess = Qwen35VulkanSession::new(Arc::clone(&model), 64).unwrap();
+    sess.prefill_tokens(&[1, 5, 9, 13, 17, 21, 25, 29]).unwrap();
+    for &t in &[3u32, 7, 11, 15] {
+        sess.forward_token(t, true).unwrap();
+    }
+    let freed_while_alive = unsafe { aegon_trim_memory(80) };
+    assert!(
+        freed_while_alive > 0,
+        "expected aegon_trim_memory(80) to free bounded Qwen35 T2 bytes, got 0"
+    );
+    // Inference continues cleanly after T2 trim.
+    sess.forward_token(19, true).unwrap();
+    drop(sess);
+    drop(model);
+    unsafe {
+        std::env::remove_var("AEGON_MOE_CACHE_MB");
+        std::env::remove_var("AEGON_RAM_TIER");
+    }
+    let freed_after_drop = unsafe { aegon_trim_memory(80) };
+    assert_eq!(
+        freed_after_drop, 0,
+        "dropping bounded Qwen35 session must release all T2 chunks before Hexagon loads"
+    );
+
+    // 2. Fake-UMA refusal on AegonBackend::Vulkan and AegonBackend::Hybrid allocates 0 buffers.
+    {
+        let _uma = ScopedVkUmaOverride::new(true);
+        let _mem = ScopedMemAvailableOverride::new(Some(64 * 1024));
+        let vk_before = vk_alloc_count();
+        let rpc_before = rpcmem_alloc_count();
+        let (st, m_ptr, eng, err) = try_abi_load(&tmp.0, AegonBackend::Vulkan);
+        assert_eq!(st, AegonStatus::ErrBackend, "expected Vulkan ErrBackend, err={err}");
+        assert!(m_ptr.is_null());
+        assert_eq!(vk_alloc_count(), vk_before);
+        unsafe { aegon_engine_destroy(eng) };
+
+        let (st, m_ptr, eng, err) = try_abi_load(&tmp.0, AegonBackend::Hybrid);
+        assert_eq!(st, AegonStatus::ErrBackend, "expected Hybrid ErrBackend, err={err}");
+        assert!(m_ptr.is_null());
+        assert_eq!(vk_alloc_count(), vk_before);
+        assert_eq!(rpcmem_alloc_count(), rpc_before);
+        unsafe { aegon_engine_destroy(eng) };
     }
 }
 

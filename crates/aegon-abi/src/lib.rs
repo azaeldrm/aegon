@@ -1907,10 +1907,15 @@ unsafe fn aegon_model_load_inner(
                     Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
                 };
                 let vk_pinned = if aegon_vulkan::vk_device_shares_system_ram() {
-                    match aegon_vulkan::planned_qwen35_vulkan_bytes(&weights, hybrid_max_ctx) {
-                        Ok(b) => b,
+                    let plan = match aegon_vulkan::plan_qwen35_vulkan_budget(&weights, hybrid_max_ctx) {
+                        Ok(p) => p,
                         Err(e) => { set_last_error(e); return AegonStatus::ErrBackend; }
+                    };
+                    if let Some(refusal) = plan.refusal {
+                        set_last_error(refusal);
+                        return AegonStatus::ErrBackend;
                     }
+                    plan.total_planned_bytes
                 } else {
                     0
                 };
