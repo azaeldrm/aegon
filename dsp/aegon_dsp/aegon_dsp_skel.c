@@ -13372,21 +13372,14 @@ static void run_gemma4_slab_b1_body(
                 while (slot >= L->kv_capacity) slot -= L->kv_capacity;
             }
             if (kv_fmt == KV_FMT_Q8) {
-                size_t sc_off = kv_q8_scale_offset(n_kv, L->kv_capacity, hd);
-                uint32_t n_grp = hd >> 5;
-                int8_t   *kv_k_q  = (int8_t *)kv_k_raw;
-                uint16_t *kv_k_sc = (uint16_t *)(kv_k_raw + sc_off);
-                int8_t   *kv_v_q  = (int8_t *)kv_v_raw;
-                uint16_t *kv_v_sc = (uint16_t *)(kv_v_raw + sc_off);
                 for (uint32_t head = 0; head < n_kv; head++) {
                     size_t hs_idx = (size_t)head * L->kv_capacity + slot;
                     float *kh = k_buf + head * hd;
                     dsp_rmsnorm(kh, k_nw, hd, eps, kh);
                     hvx_rope_head(kh, hd, cos_t, sin_t);
-                    hvx_store_f32_as_kv_q8(kh, kv_k_q + hs_idx * hd, kv_k_sc + hs_idx * n_grp, hd);
                     float *vh = v_buf + head * hd;
                     dsp_rmsnorm(vh, NULL, hd, eps, vh);
-                    hvx_store_f32_as_kv_q8(vh, kv_v_q + hs_idx * hd, kv_v_sc + hs_idx * n_grp, hd);
+                    kv_q8_store_kv_row(kv_k_raw, kv_v_raw, kh, vh, hs_idx, n_kv, L->kv_capacity, hd);
                 }
             } else {
                 uint16_t *kv_k_hf = (uint16_t *)kv_k_raw;
@@ -14050,19 +14043,12 @@ static void run_qwen35_slab_b1_body(
             uint8_t *kv_k_raw = state_buf + L->kv_k_off;
             uint8_t *kv_v_raw = state_buf + L->kv_v_off;
             if (kv_fmt == KV_FMT_Q8) {
-                size_t sc_off = kv_q8_scale_offset(n_kv, layer_kv_cap, hd);
-                uint32_t n_grp = hd >> 5;
-                int8_t   *kv_k_q  = (int8_t *)kv_k_raw;
-                uint16_t *kv_k_sc = (uint16_t *)(kv_k_raw + sc_off);
-                int8_t   *kv_v_q  = (int8_t *)kv_v_raw;
-                uint16_t *kv_v_sc = (uint16_t *)(kv_v_raw + sc_off);
                 for (uint32_t head = 0; head < n_kv; head++) {
                     size_t hs_idx = (size_t)head * layer_kv_cap + kv_slot;
                     float *kh = k_buf + head * hd;
                     if (k_nw) dsp_rmsnorm(kh, k_nw, hd, eps, kh);
                     hvx_rope_head(kh, layer_rot, layer_cos, layer_sin);
-                    hvx_store_f32_as_kv_q8(kh, kv_k_q + hs_idx * hd, kv_k_sc + hs_idx * n_grp, hd);
-                    hvx_store_f32_as_kv_q8(v_buf + head * hd, kv_v_q + hs_idx * hd, kv_v_sc + hs_idx * n_grp, hd);
+                    kv_q8_store_kv_row(kv_k_raw, kv_v_raw, kh, v_buf + head * hd, hs_idx, n_kv, layer_kv_cap, hd);
                 }
             } else {
                 uint16_t *kv_k_hf = (uint16_t *)kv_k_raw;
@@ -14901,19 +14887,12 @@ static void run_qwen4_trunk_inplace(
         if (kv_fmt == KV_FMT_Q8) {
             uint8_t *kv_k_raw = state_buf + L->kv_k_off;
             uint8_t *kv_v_raw = state_buf + L->kv_v_off;
-            size_t sc_off = kv_q8_scale_offset(n_kv, L->kv_capacity, hd);
-            uint32_t n_grp = hd >> 5;
-            int8_t   *kv_k_q  = (int8_t *)kv_k_raw;
-            uint16_t *kv_k_sc = (uint16_t *)(kv_k_raw + sc_off);
-            int8_t   *kv_v_q  = (int8_t *)kv_v_raw;
-            uint16_t *kv_v_sc = (uint16_t *)(kv_v_raw + sc_off);
             for (uint32_t head = 0; head < n_kv; head++) {
                 size_t hs_idx = (size_t)head * L->kv_capacity + pos;
                 float *kh = k_buf + head * hd;
                 if (k_nw) dsp_rmsnorm(kh, k_nw, hd, eps, kh);
                 hvx_rope_head(kh, rotary_dim, cos_t, sin_t);
-                hvx_store_f32_as_kv_q8(kh, kv_k_q + hs_idx * hd, kv_k_sc + hs_idx * n_grp, hd);
-                hvx_store_f32_as_kv_q8(v_buf + head * hd, kv_v_q + hs_idx * hd, kv_v_sc + hs_idx * n_grp, hd);
+                kv_q8_store_kv_row(kv_k_raw, kv_v_raw, kh, v_buf + head * hd, hs_idx, n_kv, L->kv_capacity, hd);
             }
             kv_k_arg = (const float *)kv_k_raw;
             kv_v_arg = (const float *)kv_v_raw;
@@ -16115,28 +16094,11 @@ static int run_qwen35_slab_batch_body(
             if (snap_buf != NULL && is_sliding && layer_kv_cap > 0u && batch >= 2u) {
                 size_t snap_step_bytes = (size_t)snap_stride_f32 * 4u;
                 if (kv_fmt == KV_FMT_Q8) {
-                    size_t kv_sc_off = kv_q8_scale_offset(n_kv, layer_kv_cap, hd);
-                    size_t snap_sc_off = (((size_t)n_kv * hd) + 127u) & ~(size_t)127u;
-                    uint32_t n_grp = hd >> 5;
-                    const int8_t   *kv_k_q  = (const int8_t *)kv_k_base;
-                    const uint16_t *kv_k_sc = (const uint16_t *)((const uint8_t *)kv_k_base + kv_sc_off);
-                    const int8_t   *kv_v_q  = (const int8_t *)kv_v_base;
-                    const uint16_t *kv_v_sc = (const uint16_t *)((const uint8_t *)kv_v_base + kv_sc_off);
                     for (uint32_t t = 1u; t < batch; t++) {
                         uint32_t s = dsp_mod_u32(pos0 + t, layer_kv_cap);
-                        uint8_t *dst_k_base = snap_buf + (size_t)(t - 1u) * snap_step_bytes + L->snap_conv_off;
-                        uint8_t *dst_v_base = snap_buf + (size_t)(t - 1u) * snap_step_bytes + L->snap_s_off;
-                        int8_t   *dk_q  = (int8_t *)dst_k_base;
-                        uint16_t *dk_sc = (uint16_t *)(dst_k_base + snap_sc_off);
-                        int8_t   *dv_q  = (int8_t *)dst_v_base;
-                        uint16_t *dv_sc = (uint16_t *)(dst_v_base + snap_sc_off);
-                        for (uint32_t head = 0u; head < n_kv; head++) {
-                            size_t src_idx = (size_t)head * layer_kv_cap + s;
-                            __builtin_memcpy(dk_q  + (size_t)head * hd,    kv_k_q  + src_idx * hd,    (size_t)hd);
-                            __builtin_memcpy(dk_sc + (size_t)head * n_grp, kv_k_sc + src_idx * n_grp, (size_t)n_grp * 2u);
-                            __builtin_memcpy(dv_q  + (size_t)head * hd,    kv_v_q  + src_idx * hd,    (size_t)hd);
-                            __builtin_memcpy(dv_sc + (size_t)head * n_grp, kv_v_sc + src_idx * n_grp, (size_t)n_grp * 2u);
-                        }
+                        uint8_t *dst = snap_buf + (size_t)(t - 1u) * snap_step_bytes;
+                        kv_q8_save_slot(dst + L->snap_conv_off, kv_k_base, s, n_kv, layer_kv_cap, hd);
+                        kv_q8_save_slot(dst + L->snap_s_off, kv_v_base, s, n_kv, layer_kv_cap, hd);
                     }
                 } else {
                     const uint16_t *kv_k_hf = (const uint16_t *)kv_k_base;
@@ -16189,12 +16151,6 @@ static int run_qwen35_slab_batch_body(
             (void)head_tmp;
 
             if (sw_wrap_hazard) {
-                size_t kv_sc_off = (kv_fmt == KV_FMT_Q8) ? kv_q8_scale_offset(n_kv, layer_kv_cap, hd) : 0u;
-                uint32_t n_grp = hd >> 5;
-                int8_t   *kv_k_q  = (int8_t *)kv_k_base;
-                uint16_t *kv_k_sc = (uint16_t *)((uint8_t *)kv_k_base + kv_sc_off);
-                int8_t   *kv_v_q  = (int8_t *)kv_v_base;
-                uint16_t *kv_v_sc = (uint16_t *)((uint8_t *)kv_v_base + kv_sc_off);
                 uint16_t *kv_k_hf = (uint16_t *)kv_k_base;
                 uint16_t *kv_v_hf = (uint16_t *)kv_v_base;
                 for (uint32_t t = 0u; t < batch; t++) {
@@ -16205,8 +16161,7 @@ static int run_qwen35_slab_batch_body(
                     if (kv_fmt == KV_FMT_Q8) {
                         for (uint32_t head = 0u; head < n_kv; head++) {
                             size_t hs_idx = (size_t)head * layer_kv_cap + s;
-                            hvx_store_f32_as_kv_q8(kt + (size_t)head * hd, kv_k_q + hs_idx * hd, kv_k_sc + hs_idx * n_grp, hd);
-                            hvx_store_f32_as_kv_q8(vt + (size_t)head * hd, kv_v_q + hs_idx * hd, kv_v_sc + hs_idx * n_grp, hd);
+                            kv_q8_store_kv_row(kv_k_base, kv_v_base, kt + (size_t)head * hd, vt + (size_t)head * hd, hs_idx, n_kv, layer_kv_cap, hd);
                         }
                     } else {
                         for (uint32_t head = 0u; head < n_kv; head++) {
@@ -17259,12 +17214,6 @@ static int mtp_qwen35_commit_pairs(
 
         const float *k_nw = (const float *)(slab + D->k_norm_off);
         uint32_t kv_fmt = D->kv_format;
-        size_t sc_off = (kv_fmt == KV_FMT_Q8) ? kv_q8_scale_offset(n_kv, kv_cap, hd) : 0u;
-        uint32_t n_grp = hd >> 5;
-        int8_t   *kv_k_q  = (int8_t *)kv_k_hf;
-        uint16_t *kv_k_sc = (uint16_t *)((uint8_t *)kv_k_hf + sc_off);
-        int8_t   *kv_v_q  = (int8_t *)kv_v_hf;
-        uint16_t *kv_v_sc = (uint16_t *)((uint8_t *)kv_v_hf + sc_off);
         for (uint32_t t = 0u; t < chunk; t++) {
             uint32_t slot = kv_len + t;
             const float *cos_t = rope_cs + (size_t)(off + t) * 128u;
@@ -17277,8 +17226,7 @@ static int mtp_qwen35_commit_pairs(
                 if ((rot & 63u) != 0u) thread_handoff_sync();
                 if (kv_fmt == KV_FMT_Q8) {
                     size_t hs_idx = (size_t)head * kv_cap + slot;
-                    hvx_store_f32_as_kv_q8(kh, kv_k_q + hs_idx * hd, kv_k_sc + hs_idx * n_grp, hd);
-                    hvx_store_f32_as_kv_q8(vh, kv_v_q + hs_idx * hd, kv_v_sc + hs_idx * n_grp, hd);
+                    kv_q8_store_kv_row(kv_k_hf, kv_v_hf, kh, vh, hs_idx, n_kv, kv_cap, hd);
                 } else {
                     hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * kv_cap + slot) * hd, hd);
                     hvx_store_f32_as_vhf(vh, kv_v_hf + ((size_t)head * kv_cap + slot) * hd, hd);
@@ -17425,12 +17373,6 @@ static int mtp_qwen35_draft_steps(
             hvx_rope_head(qd, rot, cos_t, sin_t);
         }
         uint32_t kv_fmt = D->kv_format;
-        size_t sc_off = (kv_fmt == KV_FMT_Q8) ? kv_q8_scale_offset(n_kv, D->kv_capacity, hd) : 0u;
-        uint32_t n_grp = hd >> 5;
-        int8_t   *kv_k_q  = (int8_t *)kv_k_hf;
-        uint16_t *kv_k_sc = (uint16_t *)((uint8_t *)kv_k_hf + sc_off);
-        int8_t   *kv_v_q  = (int8_t *)kv_v_hf;
-        uint16_t *kv_v_sc = (uint16_t *)((uint8_t *)kv_v_hf + sc_off);
         for (uint32_t head = 0u; head < n_kv; head++) {
             float *kh = k_buf + (size_t)head * hd;
             dsp_rmsnorm(kh, k_nw, hd, eps, kh);
@@ -17438,8 +17380,7 @@ static int mtp_qwen35_draft_steps(
             if ((rot & 63u) != 0u) thread_handoff_sync();
             if (kv_fmt == KV_FMT_Q8) {
                 size_t hs_idx = (size_t)head * D->kv_capacity + kv_len;
-                hvx_store_f32_as_kv_q8(kh, kv_k_q + hs_idx * hd, kv_k_sc + hs_idx * n_grp, hd);
-                hvx_store_f32_as_kv_q8(v_buf + (size_t)head * hd, kv_v_q + hs_idx * hd, kv_v_sc + hs_idx * n_grp, hd);
+                kv_q8_store_kv_row(kv_k_hf, kv_v_hf, kh, v_buf + (size_t)head * hd, hs_idx, n_kv, D->kv_capacity, hd);
             } else {
                 hvx_store_f32_as_vhf(kh, kv_k_hf + ((size_t)head * D->kv_capacity + kv_len) * hd, hd);
                 hvx_store_f32_as_vhf(v_buf + (size_t)head * hd, kv_v_hf + ((size_t)head * D->kv_capacity + kv_len) * hd, hd);
