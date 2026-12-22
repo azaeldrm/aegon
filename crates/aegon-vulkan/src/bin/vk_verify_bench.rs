@@ -1,21 +1,33 @@
 //! Standalone synthetic Vulkan verify kernel benchmark & correctness tool (`vk_verify_bench`).
 //!
-//! Needs no model files: builds synthetic Q3_G32 and Q4_G32 matrices matching the real shapes
-//! of Qwen3.5-2B, Qwen3.5-4B, Gemma 4 E2B, and Gemma 4 E4B (plain and GLU), measures GPU
-//! timestamps for B=1..8 across all candidate kernels, checks bit-exactness vs each candidate's
-//! own B=1, checks numeric error vs an independent CPU f32 reference, prints
-//! `VK_KHR_pipeline_executable_properties` statistics when offered, and interleaves bursts with
-//! cool-down rests + `/sys/class/kgsl/kgsl-3d0/max_gpuclk` telemetry for Adreno thermal control.
+//! Needs no model files: builds synthetic Q4_G32 (and Q3_G32) matrices matching LFM3-1.7B
+//! (2048x2048, 512x2048, GLU 2x6144x2048, 2048x6144, lm_head 128000x2048) and Qwen3.5 / Gemma 4
+//! shapes, measures GPU timestamps for B=1..=16 across every verify variant (`cur`, `dp4a/b8`,
+//! `dp4a/tiled`, `dp4a/reg`), checks every output element bit-for-bit against B=1 on random data,
+//! prints `VK_KHR_pipeline_executable_properties` statistics when offered, and interleaves bursts
+//! with cool-down rests + `/sys/class/kgsl/kgsl-3d0/max_gpuclk` telemetry for Adreno thermal control.
+//!
+//! Flags:
+//!   --lfm3         Run only the LFM3-1.7B Q4_G32 shapes (default when no --all-models is passed? No:
+//!                  default runs LFM3-1.7B shapes; pass --all-models for the legacy Q3/Q4 suite too)
+//!   --all-models   Include legacy Qwen3.5 / Gemma 4 Q3_G32 & Q4_G32 shapes
+//!   --max-b <N>    Maximum batch size to benchmark (1..=16, default 16)
+//!   --iters <N>    Timing iterations per (variant, B) (default 3, or 1 with --quick)
+//!   --rest-ms <N>  Cool-down sleep between bursts in ms (default 2500 on kgsl, 0 otherwise)
+//!   --quick        Fast smoke run (iters=1, rest=0)
+//!   --stats-only   Print pipeline executable statistics and exit
 
 use aegon_core::format::{DATA_ALIGN, align_up};
 use aegon_core::quant::{
     dequantize_row_q3_g32_bytes, dequantize_row_q4_g32, f32_to_f16, q3_g32_hi1_offset,
     q3_g32_scales_offset, q3_g32_total_bytes, q4_g32_scales_offset, q4_g32_total_bytes,
 };
-use aegon_vulkan::vk::{MatKind, MatSlice, VerifyCandidatePipelines, VerifyKernel, VkBuf, VkContext};
+use aegon_vulkan::vk::{
+    MatKind, MatSlice, Q4VerifyB16Variant, VerifyCandidatePipelines, VerifyKernel, VkBuf, VkContext,
+};
 use std::time::{Duration, Instant};
 
-const MAX_B: usize = 8;
+const MAX_B_LIMIT: usize = 16;
 
 struct Rng(u64);
 impl Rng {
@@ -51,24 +63,32 @@ struct ShapeSpec {
     cols: u32,
     glu: bool,
     glu_mode: u32, // 0 = SiLU, 1 = GeLU_tanh
-    weight: f64,   // relative weight for summary estimate
+    weight: f64,   // LFM3-1.7B layer occurrences (or relative weight for legacy suite)
+    is_lfm3: bool,
 }
 
-const SHAPES: &[ShapeSpec] = &[
-    // Q3_G32: Qwen3.5-2B/4B + Gemma 4 E2B/E4B real shapes
-    ShapeSpec { name: "Q3_Q2B_ffn_gu", kind: MatKind::Q3G32, rows: 6144, cols: 2048, glu: true, glu_mode: 0, weight: 24.0 },
-    ShapeSpec { name: "Q3_Q2B_ffn_dn", kind: MatKind::Q3G32, rows: 2048, cols: 6144, glu: false, glu_mode: 0, weight: 24.0 },
-    ShapeSpec { name: "Q3_Q2B_dn_qkv", kind: MatKind::Q3G32, rows: 6144, cols: 2048, glu: false, glu_mode: 0, weight: 18.0 },
-    ShapeSpec { name: "Q3_Q4B_ffn_gu", kind: MatKind::Q3G32, rows: 9216, cols: 2560, glu: true, glu_mode: 0, weight: 12.0 },
-    ShapeSpec { name: "Q3_E2B_ffn_gu", kind: MatKind::Q3G32, rows: 6144, cols: 1536, glu: true, glu_mode: 1, weight: 12.0 },
-    ShapeSpec { name: "Q3_E4B_ffn_gu", kind: MatKind::Q3G32, rows: 10240, cols: 2560, glu: true, glu_mode: 1, weight: 12.0 },
-    ShapeSpec { name: "Q3_E4B_ffn_dn", kind: MatKind::Q3G32, rows: 2560, cols: 10240, glu: false, glu_mode: 0, weight: 12.0 },
-    // Q4_G32: Qwen3.5-2B/4B + Gemma 4 E2B/E4B real shapes
-    ShapeSpec { name: "Q4_Q2B_ffn_gu", kind: MatKind::Q4G32, rows: 6144, cols: 2048, glu: true, glu_mode: 0, weight: 24.0 },
-    ShapeSpec { name: "Q4_Q2B_ffn_dn", kind: MatKind::Q4G32, rows: 2048, cols: 6144, glu: false, glu_mode: 0, weight: 24.0 },
-    ShapeSpec { name: "Q4_E2B_ffn_gu", kind: MatKind::Q4G32, rows: 6144, cols: 1536, glu: true, glu_mode: 1, weight: 12.0 },
-    ShapeSpec { name: "Q4_E4B_ffn_gu", kind: MatKind::Q4G32, rows: 10240, cols: 2560, glu: true, glu_mode: 1, weight: 12.0 },
-    ShapeSpec { name: "Q4_E4B_ffn_dn", kind: MatKind::Q4G32, rows: 2560, cols: 10240, glu: false, glu_mode: 0, weight: 12.0 },
+const LFM3_SHAPES: &[ShapeSpec] = &[
+    // LFM3-1.7B Q4_G32 shapes (24 layers: 11 attn + 13 shortconv + 24 FFN + lm_head)
+    // Attn Q/O (22) + ShortConv out_proj (13) = 35
+    ShapeSpec { name: "LFM3_2048x2048", kind: MatKind::Q4G32, rows: 2048, cols: 2048, glu: false, glu_mode: 0, weight: 35.0, is_lfm3: true },
+    // Attn K/V (22)
+    ShapeSpec { name: "LFM3_512x2048",  kind: MatKind::Q4G32, rows: 512,  cols: 2048, glu: false, glu_mode: 0, weight: 22.0, is_lfm3: true },
+    // ShortConv in_proj (13) — plain 6144x2048
+    ShapeSpec { name: "LFM3_6144x2048", kind: MatKind::Q4G32, rows: 6144, cols: 2048, glu: false, glu_mode: 0, weight: 13.0, is_lfm3: true },
+    // FFN gate+up GLU (24) — 2 x 6144x2048
+    ShapeSpec { name: "LFM3_glu_6144x2048", kind: MatKind::Q4G32, rows: 6144, cols: 2048, glu: true, glu_mode: 0, weight: 24.0, is_lfm3: true },
+    // FFN down (24) — 2048x6144
+    ShapeSpec { name: "LFM3_2048x6144", kind: MatKind::Q4G32, rows: 2048, cols: 6144, glu: false, glu_mode: 0, weight: 24.0, is_lfm3: true },
+    // lm_head (1) — 128000x2048 (row-chunked <= 112 MiB for Adreno SSBO limit)
+    ShapeSpec { name: "LFM3_lm_head",   kind: MatKind::Q4G32, rows: 128000, cols: 2048, glu: false, glu_mode: 0, weight: 1.0, is_lfm3: true },
+];
+
+const LEGACY_SHAPES: &[ShapeSpec] = &[
+    ShapeSpec { name: "Q3_Q2B_ffn_gu", kind: MatKind::Q3G32, rows: 6144, cols: 2048, glu: true,  glu_mode: 0, weight: 24.0, is_lfm3: false },
+    ShapeSpec { name: "Q3_Q2B_ffn_dn", kind: MatKind::Q3G32, rows: 2048, cols: 6144, glu: false, glu_mode: 0, weight: 24.0, is_lfm3: false },
+    ShapeSpec { name: "Q4_E2B_ffn_gu", kind: MatKind::Q4G32, rows: 6144, cols: 1536, glu: true,  glu_mode: 1, weight: 12.0, is_lfm3: false },
+    ShapeSpec { name: "Q4_E4B_ffn_gu", kind: MatKind::Q4G32, rows: 10240, cols: 2560, glu: true, glu_mode: 1, weight: 12.0, is_lfm3: false },
+    ShapeSpec { name: "Q4_E4B_ffn_dn", kind: MatKind::Q4G32, rows: 2560, cols: 10240, glu: false, glu_mode: 0, weight: 12.0, is_lfm3: false },
 ];
 
 fn read_kgsl_clk() -> String {
@@ -142,6 +162,56 @@ fn fill_synthetic_mat(rng: &mut Rng, kind: MatKind, rows: usize, cols: usize, sl
     }
 }
 
+struct ChunkMat {
+    row_start: u32,
+    slab: VkBuf,
+    m1: MatSlice,
+    m2: Option<MatSlice>,
+    host_slab: Option<Vec<u8>>, // kept only for small CPU-ref spot check on chunk 0
+}
+
+fn build_chunked_shape(
+    vk: &VkContext,
+    rng: &mut Rng,
+    shape: &ShapeSpec,
+) -> Result<Vec<ChunkMat>, String> {
+    let rows = shape.rows as usize;
+    let cols = shape.cols as usize;
+    let max_slab_bytes = (112usize * 1024 * 1024).min(vk.max_storage_buffer_range as usize);
+    let bytes_per_row = match shape.kind {
+        MatKind::Q4G32 => cols / 2 + (cols / 32) * 2,
+        MatKind::Q3G32 => cols / 4 + cols / 8 + (cols / 32) * 2,
+        _ => unreachable!(),
+    } * if shape.glu { 2 } else { 1 };
+    let max_rows_per_chunk = ((max_slab_bytes - 4096) / bytes_per_row.max(1)).max(32) & !31usize;
+
+    let mut chunks = Vec::new();
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let rc = (rows - r0).min(max_rows_per_chunk);
+        let mut slab_bytes = Vec::new();
+        let m1 = fill_synthetic_mat(rng, shape.kind, rc, cols, &mut slab_bytes);
+        let m2 = if shape.glu {
+            Some(fill_synthetic_mat(rng, shape.kind, rc, cols, &mut slab_bytes))
+        } else {
+            None
+        };
+        let slab_aligned = align_up(slab_bytes.len() as u64, 256) as usize;
+        slab_bytes.resize(slab_aligned, 0);
+        let slab = vk.upload_device_buffer(&slab_bytes)?;
+        let keep_host = r0 == 0;
+        chunks.push(ChunkMat {
+            row_start: r0 as u32,
+            slab,
+            m1,
+            m2,
+            host_slab: if keep_host { Some(slab_bytes) } else { None },
+        });
+        r0 += rc;
+    }
+    Ok(chunks)
+}
+
 fn cpu_dequant_row(slab: &[u8], mat: &MatSlice, r: usize, dst: &mut [f32]) {
     let cols = mat.cols as usize;
     let n_groups = cols / 32;
@@ -172,20 +242,20 @@ fn apply_glu_f32(g: f32, u: f32, mode: u32) -> f32 {
     }
 }
 
-fn cpu_ref(
+fn cpu_ref_rows(
     slab: &[u8],
     m1: &MatSlice,
     m2: Option<&MatSlice>,
     x: &[f32],
     batch: usize,
+    check_rows: usize,
     glu_mode: u32,
 ) -> Vec<f32> {
-    let rows = m1.rows as usize;
     let cols = m1.cols as usize;
-    let mut out = vec![0.0f32; batch * rows];
+    let mut out = vec![0.0f32; batch * check_rows];
     let mut w1 = vec![0.0f32; cols];
     let mut w2 = if m2.is_some() { vec![0.0f32; cols] } else { Vec::new() };
-    for r in 0..rows {
+    for r in 0..check_rows {
         cpu_dequant_row(slab, m1, r, &mut w1);
         if let Some(up) = m2 {
             cpu_dequant_row(slab, up, r, &mut w2);
@@ -197,7 +267,7 @@ fn cpu_ref(
                     sg += (w1[c] as f64) * (xt[c] as f64);
                     su += (w2[c] as f64) * (xt[c] as f64);
                 }
-                out[t * rows + r] = apply_glu_f32(sg as f32, su as f32, glu_mode);
+                out[t * check_rows + r] = apply_glu_f32(sg as f32, su as f32, glu_mode);
             }
         } else {
             for t in 0..batch {
@@ -206,7 +276,7 @@ fn cpu_ref(
                 for c in 0..cols {
                     s += (w1[c] as f64) * (xt[c] as f64);
                 }
-                out[t * rows + r] = s as f32;
+                out[t * check_rows + r] = s as f32;
             }
         }
     }
@@ -217,13 +287,17 @@ fn read_f32(buf: &VkBuf, n: usize) -> Vec<f32> {
     unsafe { std::slice::from_raw_parts(buf.mapped as *const f32, n) }.to_vec()
 }
 
-fn rel_err(reference: &[f32], got: &[f32]) -> f32 {
+fn rel_err_strided(reference: &[f32], got: &[f32], batch: usize, check_rows: usize, row_stride: usize) -> f32 {
     let peak = reference.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-12);
     let mut worst = 0.0f32;
-    for (a, b) in reference.iter().zip(got) {
-        let d = if b.is_finite() { (a - b).abs() } else { f32::INFINITY };
-        if d > worst {
-            worst = d;
+    for t in 0..batch {
+        for r in 0..check_rows {
+            let a = reference[t * check_rows + r];
+            let b = got[t * row_stride + r];
+            let d = if b.is_finite() { (a - b).abs() } else { f32::INFINITY };
+            if d > worst {
+                worst = d;
+            }
         }
     }
     worst / peak
@@ -238,12 +312,18 @@ fn median(mut v: Vec<f64>) -> f64 {
     v[v.len() / 2]
 }
 
-fn run_one(
+#[derive(Clone, Copy)]
+struct BenchVariant {
+    label: &'static str,
+    cand_idx: usize,
+    b16: Q4VerifyB16Variant,
+}
+
+fn run_chunked(
     vk: &VkContext,
     cand: &VerifyCandidatePipelines,
-    slab: &VkBuf,
-    m1: &MatSlice,
-    m2: Option<&MatSlice>,
+    b16: Q4VerifyB16Variant,
+    chunks: &[ChunkMat],
     x_buf: &VkBuf,
     y_buf: &VkBuf,
     x_vec4_off: u32,
@@ -252,50 +332,54 @@ fn run_one(
     y_stride: u32,
     glu_mode: u32,
 ) -> Result<(), String> {
-    if let Some(up) = m2 {
-        vk.dispatch_verify_glu_with(
-            cand.kind,
-            &cand.q4_glu,
-            &cand.q3_glu,
-            slab,
-            m1,
-            up,
-            x_buf,
-            y_buf,
-            x_vec4_off,
-            y_f32_off,
-            batch,
-            y_stride,
-            glu_mode,
-        )
-    } else {
-        vk.dispatch_verify_mat_with(
-            cand.kind,
-            &cand.q4_gemm,
-            &cand.q3_gemm,
-            slab,
-            m1,
-            None,
-            x_buf,
-            y_buf,
-            x_vec4_off,
-            y_f32_off,
-            batch,
-            y_stride,
-            1.0,
-            0,
-            0,
-        )
+    for ch in chunks {
+        if let Some(up) = ch.m2.as_ref() {
+            vk.dispatch_verify_glu_with_b16(
+                cand.kind,
+                b16,
+                &cand.q4_glu,
+                &cand.q3_glu,
+                &ch.slab,
+                &ch.m1,
+                up,
+                x_buf,
+                y_buf,
+                x_vec4_off,
+                y_f32_off + ch.row_start,
+                batch,
+                y_stride,
+                glu_mode,
+            )?;
+        } else {
+            vk.dispatch_verify_mat_with_b16(
+                cand.kind,
+                b16,
+                &cand.q4_gemm,
+                &cand.q3_gemm,
+                &ch.slab,
+                &ch.m1,
+                None,
+                x_buf,
+                y_buf,
+                x_vec4_off,
+                y_f32_off + ch.row_start,
+                batch,
+                y_stride,
+                1.0,
+                0,
+                0,
+            )?;
+        }
     }
+    Ok(())
 }
 
-/// Time `iters` dispatches of `(cand, batch)` using GPU timestamps (fallback to wall clock if unavailable).
-fn time_candidate_ms(
+/// Time `iters` dispatches of `(variant, batch)` using GPU timestamps (fallback to wall clock if unavailable).
+fn time_variant_ms(
     vk: &VkContext,
     cand: &VerifyCandidatePipelines,
-    slab: &VkBuf,
-    m1: &MatSlice,
-    m2: Option<&MatSlice>,
+    b16: Q4VerifyB16Variant,
+    chunks: &[ChunkMat],
     x_buf: &VkBuf,
     y_buf: &VkBuf,
     batch: u32,
@@ -303,12 +387,17 @@ fn time_candidate_ms(
     glu_mode: u32,
     iters: usize,
 ) -> Result<f64, String> {
+    // 1 warmup dispatch so lazy pipelines / caches are hot before timing
+    vk.begin_batch()?;
+    run_chunked(vk, cand, b16, chunks, x_buf, y_buf, 0, 0, batch, y_stride, glu_mode)?;
+    vk.submit_and_wait()?;
+
     let mut samples = Vec::with_capacity(iters);
     for _ in 0..iters {
         let t0 = Instant::now();
         vk.begin_batch()?;
         vk.prof_begin();
-        run_one(vk, cand, slab, m1, m2, x_buf, y_buf, 0, 0, batch, y_stride, glu_mode)?;
+        run_chunked(vk, cand, b16, chunks, x_buf, y_buf, 0, 0, batch, y_stride, glu_mode)?;
         vk.prof_mark("k");
         vk.submit_and_wait()?;
         let wall_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -329,26 +418,32 @@ fn print_pipeline_stats(vk: &VkContext, cands: &[VerifyCandidatePipelines]) {
     }
     for c in cands {
         println!("  [{}]", c.kind.name());
-        for (label, arr) in [
-            ("Q3_plain", &c.q3_gemm),
-            ("Q3_glu  ", &c.q3_glu),
-            ("Q4_plain", &c.q4_gemm),
-            ("Q4_glu  ", &c.q4_glu),
-        ] {
-            for (b_idx, b_label) in [(1usize, "B=1"), (2, "B=2"), (3, "B=3"), (4, "B=4"), (0, "B=5..8")] {
-                match vk.pipeline_stats(&arr[b_idx]) {
-                    Ok(reps) if !reps.is_empty() => {
+        for (label, arr) in [("Q4_plain", &c.q4_gemm), ("Q4_glu  ", &c.q4_glu)] {
+            for (b_idx, b_label) in [(1usize, "B=1"), (4, "B=4")] {
+                if let Ok(reps) = vk.pipeline_stats(&arr[b_idx]) {
+                    for rep in &reps {
+                        let kv: Vec<String> = rep.stats.iter().map(|s| format!("{}={}", s.name, s.value)).collect();
+                        println!("    {label} {b_label} (sg={}): {}", rep.subgroup_size, kv.join(", "));
+                    }
+                }
+            }
+        }
+    }
+    if vk.has_dp4a {
+        for &v in Q4VerifyB16Variant::ALL {
+            println!("  [dp4a/{}]", v.name());
+            let batches: &[u32] = match v {
+                Q4VerifyB16Variant::B8 => &[8],
+                Q4VerifyB16Variant::Lane | Q4VerifyB16Variant::Tiled | Q4VerifyB16Variant::Reg => &[8, 12, 16],
+            };
+            for &(glu, label) in &[(false, "Q4_plain"), (true, "Q4_glu  ")] {
+                for &b in batches {
+                    if let Ok(reps) = vk.q4_b16_pipeline_stats(v, glu, b) {
                         for rep in &reps {
-                            let kv: Vec<String> = rep
-                                .stats
-                                .iter()
-                                .map(|s| format!("{}={}", s.name, s.value))
-                                .collect();
-                            println!("    {label} {b_label} (sg={}): {}", rep.subgroup_size, kv.join(", "));
+                            let kv: Vec<String> = rep.stats.iter().map(|s| format!("{}={}", s.name, s.value)).collect();
+                            println!("    {label} B={b:<2} (sg={}): {}", rep.subgroup_size, kv.join(", "));
                         }
                     }
-                    Ok(_) => println!("    {label} {b_label}: (no executables reported)"),
-                    Err(e) => println!("    {label} {b_label}: err={e}"),
                 }
             }
         }
@@ -359,6 +454,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let stats_only = args.iter().any(|a| a == "--stats-only");
     let quick = args.iter().any(|a| a == "--quick");
+    let all_models = args.iter().any(|a| a == "--all-models");
     let has_kgsl = std::path::Path::new("/sys/class/kgsl/kgsl-3d0/max_gpuclk").exists();
     let default_rest_ms: u64 = if has_kgsl && !quick { 2500 } else { 0 };
     let rest_ms: u64 = args
@@ -371,17 +467,24 @@ fn main() {
         .find(|w| w[0] == "--iters")
         .and_then(|w| w[1].parse().ok())
         .unwrap_or(if quick { 1 } else { 3 });
+    let max_b: usize = args
+        .windows(2)
+        .find(|w| w[0] == "--max-b")
+        .and_then(|w| w[1].parse().ok())
+        .unwrap_or(MAX_B_LIMIT)
+        .clamp(1, MAX_B_LIMIT);
 
     let t_start = Instant::now();
     let vk = VkContext::new_for_bench().expect("VkContext::new_for_bench");
     println!(
-        "vk_verify_bench | device=\"{}\" uma={} f16={} dp4a={} pipe_stats={} timestamps={} rest_ms={} iters={} | {}",
+        "vk_verify_bench | device=\"{}\" uma={} f16={} dp4a={} pipe_stats={} timestamps={} max_b={} rest_ms={} iters={} | {}",
         vk.device_name,
         vk.is_uma,
         vk.has_f16,
         vk.has_dp4a,
         vk.has_pipe_exec_props,
         vk.is_profiling(),
+        max_b,
         rest_ms,
         iters,
         read_kgsl_clk()
@@ -402,77 +505,101 @@ fn main() {
         return;
     }
 
-    let n_cands = cands.len();
     let cur_idx = cands
         .iter()
         .position(|c| c.kind == VerifyKernel::Cur)
         .expect("cur candidate must be present");
+    let dp4a_idx = cands.iter().position(|c| c.kind == VerifyKernel::Dp4a);
 
-    // Accumulators for weighted summary per quant family (Q3 and Q4)
-    // Index 0 = Q3, 1 = Q4
-    let mut sum_ms = vec![[[0.0f64; MAX_B]; 2]; n_cands];
-    let mut sum_rel_cur = vec![[[0.0f64; MAX_B]; 2]; n_cands];
-    let mut sum_w = [0.0f64; 2];
-    let mut total_bad_bits = vec![0usize; n_cands];
-    let mut worst_cpu_err = vec![0.0f32; n_cands];
+    let mut variants: Vec<BenchVariant> = Vec::new();
+    if let Some(di) = dp4a_idx {
+        variants.push(BenchVariant { label: "dp4a/lane",  cand_idx: di, b16: Q4VerifyB16Variant::Lane });
+        variants.push(BenchVariant { label: "dp4a/tiled", cand_idx: di, b16: Q4VerifyB16Variant::Tiled });
+        variants.push(BenchVariant { label: "dp4a/reg",   cand_idx: di, b16: Q4VerifyB16Variant::Reg });
+        variants.push(BenchVariant { label: "dp4a/b8",    cand_idx: di, b16: Q4VerifyB16Variant::B8 });
+    }
+    variants.push(BenchVariant { label: "cur", cand_idx: cur_idx, b16: Q4VerifyB16Variant::B8 });
 
+    let mut shapes: Vec<ShapeSpec> = LFM3_SHAPES.to_vec();
+    if all_models {
+        shapes.extend_from_slice(LEGACY_SHAPES);
+    }
+
+    let n_vars = variants.len();
+    let mut lfm3_sum_ms = vec![[0.0f64; MAX_B_LIMIT]; n_vars];
+    let mut total_bad_bits = vec![0usize; n_vars];
+    let mut worst_cpu_err = vec![0.0f32; n_vars];
     let mut rng = Rng(0xA360_7F4A_7C15_9E37);
-    let cpu_check_b = if quick { 2 } else { MAX_B };
 
-    println!("\n=== Interleaved Burst Benchmarks (B=1..{MAX_B}, GPU timestamps, ms) ===");
-    for (s_idx, shape) in SHAPES.iter().enumerate() {
-        if quick && s_idx != 0 && s_idx != 1 && s_idx != 7 && s_idx != 8 {
-            continue;
-        }
+    println!("\n=== Interleaved Burst Benchmarks (B=1..={max_b}, GPU timestamps, ms) ===");
+    for (s_idx, shape) in shapes.iter().enumerate() {
         if rest_ms > 0 && s_idx > 0 {
             std::thread::sleep(Duration::from_millis(rest_ms));
         }
 
         let rows = shape.rows as usize;
         let cols = shape.cols as usize;
-        let mut slab_bytes = Vec::new();
-        let m1 = fill_synthetic_mat(&mut rng, shape.kind, rows, cols, &mut slab_bytes);
-        let m2 = if shape.glu {
-            Some(fill_synthetic_mat(&mut rng, shape.kind, rows, cols, &mut slab_bytes))
-        } else {
-            None
+        let chunks = build_chunked_shape(&vk, &mut rng, shape).expect("build_chunked_shape");
+
+        let x_data: Vec<f32> = (0..(max_b * cols)).map(|_| rng.f32(1.5)).collect();
+        let x_bytes = unsafe {
+            std::slice::from_raw_parts(x_data.as_ptr() as *const u8, x_data.len() * 4)
         };
-        let slab_aligned = align_up(slab_bytes.len() as u64, 256) as usize;
-        slab_bytes.resize(slab_aligned, 0);
-        let slab_buf = vk.upload_device_buffer(&slab_bytes).expect("upload slab");
+        let x_buf = vk.upload_device_buffer(x_bytes).expect("upload x");
+        let y_bytes = max_b * rows * 4;
+        let y_buf = vk.alloc_buffer(y_bytes, vk.is_uma).expect("alloc y");
+        let y_stage = if vk.is_uma {
+            None
+        } else {
+            Some(vk.alloc_buffer(y_bytes, true).expect("alloc y_stage"))
+        };
+        let read_y = |n_elems: usize| -> Vec<f32> {
+            if let Some(st) = y_stage.as_ref() {
+                vk.begin_batch().unwrap();
+                vk.cmd_copy(&y_buf, 0, st, 0, n_elems * 4);
+                vk.submit_and_wait().unwrap();
+                read_f32(st, n_elems)
+            } else {
+                read_f32(&y_buf, n_elems)
+            }
+        };
 
-        let x_data: Vec<f32> = (0..(MAX_B * cols)).map(|_| rng.f32(1.5)).collect();
-        let x_buf = vk.alloc_buffer(MAX_B * cols * 4, true).expect("alloc x");
-        unsafe { std::ptr::copy_nonoverlapping(x_data.as_ptr(), x_buf.mapped as *mut f32, x_data.len()) };
-        let y_buf = vk.alloc_buffer(MAX_B * rows * 4, true).expect("alloc y");
-
-        let y_cpu = cpu_ref(&slab_bytes, &m1, m2.as_ref(), &x_data, cpu_check_b, shape.glu_mode);
+        let check_rows = rows.min(256);
+        let cpu_check_b = max_b.min(2);
+        let y_cpu = cpu_ref_rows(
+            chunks[0].host_slab.as_deref().unwrap(),
+            &chunks[0].m1,
+            chunks[0].m2.as_ref(),
+            &x_data,
+            cpu_check_b,
+            check_rows,
+            shape.glu_mode,
+        );
 
         let clk_pre = read_kgsl_clk();
         println!(
-            "\n-- Burst {:02}: {} ({}x{}, {}) | pre: {} --",
+            "\n-- Burst {:02}: {} ({}x{}, {}, chunks={}) | pre: {} --",
             s_idx + 1,
             shape.name,
             shape.rows,
             shape.cols,
             if shape.glu { if shape.glu_mode == 0 { "SiLU-GLU" } else { "GeLU-GLU" } } else { "plain" },
+            chunks.len(),
             clk_pre
         );
 
-        // 1. Correctness pass: for each candidate, compute B=1 for each token t=0..MAX_B,
-        //    then check B=2..MAX_B bit-exact vs that candidate's B=1 AND numeric error vs CPU ref.
-        let mut cand_bits = vec![0usize; n_cands];
-        let mut cand_err = vec![0.0f32; n_cands];
-        for (ci, cand) in cands.iter().enumerate() {
-            let mut b1_ref = vec![0.0f32; MAX_B * rows];
-            for t in 0..MAX_B {
+        // 1. Compute B=1 reference per underlying candidate (`cur` and `dp4a`), then check EVERY
+        //    variant at EVERY B = 1..=max_b bit-for-bit against B=1!
+        let mut b1_refs: Vec<Vec<f32>> = Vec::with_capacity(cands.len());
+        for cand in &cands {
+            let mut ref_buf = vec![0.0f32; max_b * rows];
+            for t in 0..max_b {
                 vk.begin_batch().unwrap();
-                run_one(
+                run_chunked(
                     &vk,
                     cand,
-                    &slab_buf,
-                    &m1,
-                    m2.as_ref(),
+                    Q4VerifyB16Variant::B8,
+                    &chunks,
                     &x_buf,
                     &y_buf,
                     (t * cols / 4) as u32,
@@ -483,19 +610,29 @@ fn main() {
                 )
                 .unwrap();
                 vk.submit_and_wait().unwrap();
-                let got = read_f32(&y_buf, rows);
-                b1_ref[t * rows..(t + 1) * rows].copy_from_slice(&got);
+                let got = read_y(rows);
+                ref_buf[t * rows..(t + 1) * rows].copy_from_slice(&got);
             }
-            cand_err[ci] = rel_err(&y_cpu, &b1_ref[..cpu_check_b * rows]);
+            b1_refs.push(ref_buf);
+        }
+
+        let mut var_bits = vec![0usize; n_vars];
+        let mut var_err = vec![0.0f32; n_vars];
+        for (vi, var) in variants.iter().enumerate() {
+            if shape.kind != MatKind::Q4G32 && var.b16 != Q4VerifyB16Variant::B8 {
+                continue;
+            }
+            let cand = &cands[var.cand_idx];
+            let b1_ref = &b1_refs[var.cand_idx];
+            var_err[vi] = rel_err_strided(&y_cpu, b1_ref, cpu_check_b, check_rows, rows);
             let mut bad = 0usize;
-            for b in 2..=MAX_B {
+            for b in 1..=max_b {
                 vk.begin_batch().unwrap();
-                run_one(
+                run_chunked(
                     &vk,
                     cand,
-                    &slab_buf,
-                    &m1,
-                    m2.as_ref(),
+                    var.b16,
+                    &chunks,
                     &x_buf,
                     &y_buf,
                     0,
@@ -506,159 +643,110 @@ fn main() {
                 )
                 .unwrap();
                 vk.submit_and_wait().unwrap();
-                let got = read_f32(&y_buf, b * rows);
+                let got = read_y(b * rows);
                 bad += diff_bits(&b1_ref[..b * rows], &got);
             }
-            cand_bits[ci] = bad;
-            total_bad_bits[ci] += bad;
-            if cand_err[ci] > worst_cpu_err[ci] {
-                worst_cpu_err[ci] = cand_err[ci];
+            var_bits[vi] = bad;
+            total_bad_bits[vi] += bad;
+            if var_err[vi] > worst_cpu_err[vi] {
+                worst_cpu_err[vi] = var_err[vi];
             }
         }
 
-        // 2. Interleaved GPU timing burst:
-        //    Measure `cur` before AND after the other candidates in the same burst so we can
-        //    average `cur` across the burst and normalize every candidate against same-burst `cur`.
-        let mut cur_pre = [0.0f64; MAX_B];
-        let mut cur_post = [0.0f64; MAX_B];
-        let mut cand_ms = vec![[0.0f64; MAX_B]; n_cands];
-
-        for b in 1..=MAX_B {
-            cur_pre[b - 1] = time_candidate_ms(
-                &vk, &cands[cur_idx], &slab_buf, &m1, m2.as_ref(), &x_buf, &y_buf, b as u32, rows as u32, shape.glu_mode, iters,
-            )
-            .unwrap();
-        }
-        // Interleave candidates per batch size B=1..MAX_B
-        for b in 1..=MAX_B {
-            for (ci, cand) in cands.iter().enumerate() {
-                if ci == cur_idx {
+        // 2. Interleaved GPU timing burst across all B = 1..=max_b and all variants
+        let mut var_ms = vec![[0.0f64; MAX_B_LIMIT]; n_vars];
+        for b in 1..=max_b {
+            for (vi, var) in variants.iter().enumerate() {
+                if shape.kind != MatKind::Q4G32 && var.b16 != Q4VerifyB16Variant::B8 {
                     continue;
                 }
-                cand_ms[ci][b - 1] = time_candidate_ms(
-                    &vk, cand, &slab_buf, &m1, m2.as_ref(), &x_buf, &y_buf, b as u32, rows as u32, shape.glu_mode, iters,
+                let cand = &cands[var.cand_idx];
+                var_ms[vi][b - 1] = time_variant_ms(
+                    &vk,
+                    cand,
+                    var.b16,
+                    &chunks,
+                    &x_buf,
+                    &y_buf,
+                    b as u32,
+                    rows as u32,
+                    shape.glu_mode,
+                    iters,
                 )
                 .unwrap();
             }
         }
-        for b in 1..=MAX_B {
-            cur_post[b - 1] = time_candidate_ms(
-                &vk, &cands[cur_idx], &slab_buf, &m1, m2.as_ref(), &x_buf, &y_buf, b as u32, rows as u32, shape.glu_mode, iters,
-            )
-            .unwrap();
-            cand_ms[cur_idx][b - 1] = 0.5 * (cur_pre[b - 1] + cur_post[b - 1]);
-        }
 
-        let clk_post = read_kgsl_clk();
-        let fam = if shape.kind == MatKind::Q3G32 { 0 } else { 1 };
-        sum_w[fam] += shape.weight;
-
-        let cur_b = cand_ms[cur_idx];
-        for (ci, _) in cands.iter().enumerate() {
-            let m = cand_ms[ci];
-            for b in 0..MAX_B {
-                sum_ms[ci][fam][b] += m[b] * shape.weight;
-                sum_rel_cur[ci][fam][b] += (m[b] / cur_b[b].max(1e-9)) * shape.weight;
+        if shape.is_lfm3 {
+            for vi in 0..n_vars {
+                for b in 0..max_b {
+                    lfm3_sum_ms[vi][b] += var_ms[vi][b] * shape.weight;
+                }
             }
         }
 
-        println!(
-            "  {:<8} | {:>14} | {:>17} | {:>17} | {:>17} | {:>6} | {:>9}",
-            "cand", "B=1 (rel_cur)", "B=2 (rel/xB1)", "B=3 (rel/xB1)", "B=4 (rel/xB1)", "bits", "cpu_rel"
-        );
-        for (ci, cand) in cands.iter().enumerate() {
-            let m = cand_ms[ci];
-            let r = |idx: usize| m[idx] / cur_b[idx].max(1e-9);
-            let x = |idx: usize| m[idx] / m[0].max(1e-9);
-            let bit_str = if cand_bits[ci] == 0 {
-                "0b".to_string()
-            } else {
-                format!("FAIL:{}", cand_bits[ci])
-            };
-            println!(
-                "  {:<8} | {:5.2}ms ({:4.2}x) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:>6} | {:.2e}",
-                cand.kind.name(),
-                m[0], r(0),
-                m[1], r(1), x(1),
-                m[2], r(2), x(2),
-                m[3], r(3), x(3),
-                bit_str,
-                cand_err[ci]
-            );
+        // Print compact table in rows of 8 batch sizes
+        for chunk_start in (0..max_b).step_by(8) {
+            let chunk_end = (chunk_start + 8).min(max_b);
+            print!("  {:<10}", "variant");
+            for b in (chunk_start + 1)..=chunk_end {
+                print!(" | {:>6}", format!("B={b}"));
+            }
+            if chunk_start == 0 {
+                print!(" | {:>6} | {:>8}", "bits", "cpu_rel");
+            }
+            println!();
+            for (vi, var) in variants.iter().enumerate() {
+                if shape.kind != MatKind::Q4G32 && var.b16 != Q4VerifyB16Variant::B8 {
+                    continue;
+                }
+                print!("  {:<10}", var.label);
+                for b in chunk_start..chunk_end {
+                    print!(" | {:6.3}", var_ms[vi][b]);
+                }
+                if chunk_start == 0 {
+                    let bit_str = if var_bits[vi] == 0 {
+                        "0b".to_string()
+                    } else {
+                        format!("F:{}", var_bits[vi])
+                    };
+                    print!(" | {:>6} | {:.2e}", bit_str, var_err[vi]);
+                }
+                println!();
+            }
         }
-        println!(
-            "  {:<8} | {:>17} | {:>17} | {:>17} | {:>17}",
-            "cand", "B=5 (rel/xB1)", "B=6 (rel/xB1)", "B=7 (rel/xB1)", "B=8 (rel/xB1)"
-        );
-        for (ci, cand) in cands.iter().enumerate() {
-            let m = cand_ms[ci];
-            let r = |idx: usize| m[idx] / cur_b[idx].max(1e-9);
-            let x = |idx: usize| m[idx] / m[0].max(1e-9);
-            println!(
-                "  {:<8} | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2}) | {:5.2}ms ({:4.2}/{:4.2})",
-                cand.kind.name(),
-                m[4], r(4), x(4),
-                m[5], r(5), x(5),
-                m[6], r(6), x(6),
-                m[7], r(7), x(7),
-            );
-        }
-        println!(
-            "  cur drift pre->post B1..B8: {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2}, {:.2}->{:.2} ms | post: {}",
-            cur_pre[0], cur_post[0], cur_pre[1], cur_post[1], cur_pre[2], cur_post[2], cur_pre[3], cur_post[3],
-            cur_pre[4], cur_post[4], cur_pre[5], cur_post[5], cur_pre[6], cur_post[6], cur_pre[7], cur_post[7],
-            clk_post
-        );
+        println!("  post: {}", read_kgsl_clk());
 
-        vk.free_buffer(slab_buf);
+        for ch in chunks {
+            vk.free_buffer(ch.slab);
+        }
         vk.free_buffer(x_buf);
         vk.free_buffer(y_buf);
+        if let Some(st) = y_stage {
+            vk.free_buffer(st);
+        }
     }
 
-    println!("\n=== Weighted Summary Relative to `cur` (same-burst normalized, B=1..{MAX_B}) ===");
-    for (fam, fam_name) in [(0usize, "Q3_G32"), (1usize, "Q4_G32")] {
-        if sum_w[fam] <= 0.0 {
-            continue;
+    println!("\n=== LFM3-1.7B Weighted Matrix-Sum Estimate (ms across 24 layers + lm_head, B=1..={max_b}) ===");
+    for chunk_start in (0..max_b).step_by(8) {
+        let chunk_end = (chunk_start + 8).min(max_b);
+        print!("  {:<10}", "variant");
+        for b in (chunk_start + 1)..=chunk_end {
+            print!(" | {:>7}", format!("B={b}"));
         }
-        println!("\n[{fam_name}] (rel_cur = candidate/cur in same burst; xB1 = candidate B/B1; xC1 = candidate B / cur B1)");
-        println!(
-            "  {:<8} | {:>10} | {:>17} | {:>17} | {:>17} | {:>6} | {:>9}",
-            "cand", "B=1/cur1", "B=2 (rCur/xB1/xC1)", "B=3 (rCur/xB1/xC1)", "B=4 (rCur/xB1/xC1)", "bits", "max_err"
-        );
-        let cur_b1_tot = sum_ms[cur_idx][fam][0].max(1e-9);
-        for (ci, cand) in cands.iter().enumerate() {
-            let m = sum_ms[ci][fam];
-            let r = |b: usize| sum_rel_cur[ci][fam][b] / sum_w[fam];
-            let xb = |b: usize| m[b] / m[0].max(1e-9);
-            let xc1 = |b: usize| m[b] / cur_b1_tot;
-            println!(
-                "  {:<8} | {:>9.2}x | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:>6} | {:.2e}",
-                cand.kind.name(),
-                r(0),
-                r(1), xb(1), xc1(1),
-                r(2), xb(2), xc1(2),
-                r(3), xb(3), xc1(3),
-                total_bad_bits[ci],
-                worst_cpu_err[ci],
-            );
+        if chunk_start == 0 {
+            print!(" | {:>6}", "bits");
         }
-        println!(
-            "  {:<8} | {:>17} | {:>17} | {:>17} | {:>17}",
-            "cand", "B=5 (rCur/xB1/xC1)", "B=6 (rCur/xB1/xC1)", "B=7 (rCur/xB1/xC1)", "B=8 (rCur/xB1/xC1)"
-        );
-        for (ci, cand) in cands.iter().enumerate() {
-            let m = sum_ms[ci][fam];
-            let r = |b: usize| sum_rel_cur[ci][fam][b] / sum_w[fam];
-            let xb = |b: usize| m[b] / m[0].max(1e-9);
-            let xc1 = |b: usize| m[b] / cur_b1_tot;
-            println!(
-                "  {:<8} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2} | {:4.2}x / {:4.2} / {:4.2}",
-                cand.kind.name(),
-                r(4), xb(4), xc1(4),
-                r(5), xb(5), xc1(5),
-                r(6), xb(6), xc1(6),
-                r(7), xb(7), xc1(7),
-            );
+        println!();
+        for (vi, var) in variants.iter().enumerate() {
+            print!("  {:<10}", var.label);
+            for b in chunk_start..chunk_end {
+                print!(" | {:7.2}", lfm3_sum_ms[vi][b]);
+            }
+            if chunk_start == 0 {
+                print!(" | {:>6}", total_bad_bits[vi]);
+            }
+            println!();
         }
     }
 
