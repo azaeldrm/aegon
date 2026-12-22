@@ -17,7 +17,7 @@ pub use gemma4_dsp::MtpKvSlots;
 pub use gemma4_dsp::{Gemma4HexagonModel, Gemma4HexagonSession, planned_gemma4_hexagon_bytes};
 pub use mtp_gemma4_dsp::Gemma4MtpDspDrafter;
 pub use mtp_qwen35_dsp::{Qwen35MtpDspConfig, Qwen35MtpDspDrafter};
-pub use qwen35_dsp::{HEXAGON_MAX_MAPPED_RPCMEM_BYTES, planned_qwen35_hexagon_bytes};
+pub use qwen35_dsp::{HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, HEXAGON_MAX_MAPPED_RPCMEM_BYTES, planned_qwen35_hexagon_bytes};
 pub use qwen4_moe_dsp::planned_qwen4_moe_hexagon_bytes;
 
 use aegon_core::format::{DATA_ALIGN, align_up};
@@ -591,7 +591,7 @@ pub const HEXAGON_LEGACY_DEFAULT_CTX: usize = 2048;
 /// slab (falling back to CPU `lm_head` if FastRPC mapping fails).
 ///
 /// Returns `true` when `lm_head_bytes > 0` and EITHER:
-/// 1. `mandatory_bytes + lm_head_bytes + va_reserve_bytes <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES`, OR
+/// 1. `mandatory_bytes + lm_head_bytes + va_reserve_bytes <= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`, OR
 /// 2. `state_kv_bytes <= legacy_2k_fp_state_kv_bytes` (state/KV footprint is no larger than the
 ///    old 2K legacy-FP default that already ran DSP `lm_head` on device).
 #[inline]
@@ -608,7 +608,7 @@ pub fn should_try_dsp_lm_head(
     let fits_budget = mandatory_bytes
         .saturating_add(lm_head_bytes)
         .saturating_add(va_reserve_bytes)
-        <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES;
+        <= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES;
     fits_budget || state_kv_bytes <= legacy_2k_fp_state_kv_bytes
 }
 

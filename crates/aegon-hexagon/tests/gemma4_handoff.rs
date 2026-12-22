@@ -1205,7 +1205,7 @@ fn gemma4_max_hexagon_ctx_and_env_parsing() {
         max_hexagon_ctx,
     };
     use aegon_hexagon::{
-        HEXAGON_MAX_CTX_FP, HEXAGON_MAX_CTX_Q8, HEXAGON_MAX_MAPPED_RPCMEM_BYTES,
+        HEXAGON_MAX_CTX_FP, HEXAGON_MAX_CTX_Q8, HEXAGON_DENSE_MAPPED_RPCMEM_BYTES,
         parse_hex_kv_format_str,
     };
 
@@ -1236,28 +1236,27 @@ fn gemma4_max_hexagon_ctx_and_env_parsing() {
         let (_, kv_q8_ok) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, ctx_q8, KvFormat::Q8G32);
         let (_, kv_q8_over) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, ctx_q8 + 256, KvFormat::Q8G32);
         assert!(kv_q8_over > kv_q8_ok);
-        // Optional DSP lm_head: tried when footprint <= old 2K FP default (so E4B tries lm_head at
-        // 2048 FP, 2048 Q8, and 3840 Q8, and drops lm_head at max_ctx).
+        // Optional DSP lm_head: kept at every 32K preset, dropped only close to max_ctx.
         let lm_ctx_fp = dsp_lm_head_max_ctx(&ws, KvFormat::F16).unwrap();
         let lm_ctx_q8 = dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32).unwrap();
-        assert_eq!(lm_ctx_fp, 2048, "E4B FP dsp_lm_head_max_ctx should be 2048");
-        assert!(lm_ctx_q8 >= 3840 && lm_ctx_q8 <= ctx_q8, "E4B Q8 dsp_lm_head_max_ctx={lm_ctx_q8}");
+        assert_eq!(lm_ctx_fp, ctx_fp, "E4B FP keeps DSP lm_head up to the fp cap");
+        assert!(lm_ctx_q8 >= 32768 && lm_ctx_q8 < ctx_q8, "E4B Q8 dsp_lm_head_max_ctx={lm_ctx_q8}");
         assert_eq!(lm_ctx_q8 % 256, 0);
         let lm_bytes = ((ws.q4_soa_size_bytes("embed").unwrap() as u64) + 4095) & !4095;
         let (_, kv_fp_2k) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, 2048, KvFormat::F16);
         let (_, kv_q8_2k) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, 2048, KvFormat::Q8G32);
-        let (_, kv_q8_3840) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, 3840, KvFormat::Q8G32);
+        let (_, kv_q8_32k) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, 32768, KvFormat::Q8G32);
         let planned_fp_2k = planned_gemma4_hexagon_bytes_with_format(&ws, 2048, KvFormat::F16).unwrap();
         let planned_q8_2k = planned_gemma4_hexagon_bytes_with_format(&ws, 2048, KvFormat::Q8G32).unwrap();
-        let planned_q8_3840 = planned_gemma4_hexagon_bytes_with_format(&ws, 3840, KvFormat::Q8G32).unwrap();
+        let planned_q8_32k = planned_gemma4_hexagon_bytes_with_format(&ws, 32768, KvFormat::Q8G32).unwrap();
         let planned_q8_max = planned_gemma4_hexagon_bytes_with_format(&ws, ctx_q8, KvFormat::Q8G32).unwrap();
-        // E4B at 2048 FP, 2048 Q8, and 3840 Q8 all plan WITH lm_head; at ctx_q8 it plans WITHOUT.
+        // E4B at 2048 FP, 2048 Q8, and 32768 Q8 all plan WITH lm_head; at ctx_q8 it plans WITHOUT.
         let non_kv_fp_2k = planned_fp_2k - kv_fp_2k as u64;
         let non_kv_q8_2k = planned_q8_2k - kv_q8_2k as u64;
-        let non_kv_q8_3840 = planned_q8_3840 - kv_q8_3840 as u64;
+        let non_kv_q8_32k = planned_q8_32k - kv_q8_32k as u64;
         let non_kv_q8_max = planned_q8_max - kv_q8_ok as u64;
         assert_eq!(non_kv_q8_2k, non_kv_fp_2k, "E4B Q8@2048 must plan WITH lm_head");
-        assert_eq!(non_kv_q8_3840, non_kv_fp_2k, "E4B Q8@3840 must plan WITH lm_head");
+        assert_eq!(non_kv_q8_32k, non_kv_fp_2k, "E4B Q8@32768 must plan WITH lm_head");
         assert_eq!(
             non_kv_fp_2k - non_kv_q8_max,
             lm_bytes,
@@ -1274,14 +1273,14 @@ fn gemma4_max_hexagon_ctx_and_env_parsing() {
         assert!(err.contains(&over_ctx.to_string()), "err must name requested {over_ctx}: {err}");
         assert!(err.contains(&ctx_q8.to_string()), "err must name max_fit {ctx_q8}: {err}");
         // drafter_reserve_bytes > 0 must NOT pull lm_head into max_hexagon_ctx (so E4B stays > 0).
-        let ctx_with_reserve = max_hexagon_ctx(&ws, KvFormat::Q8G32, 64 * 1024 * 1024).unwrap();
+        let ctx_with_reserve = max_hexagon_ctx(&ws, KvFormat::Q8G32, 512 * 1024 * 1024).unwrap();
         assert!(
             ctx_with_reserve > 0 && ctx_with_reserve < ctx_q8,
-            "E4B with 64 MiB drafter reserve must stay > 0 and < {ctx_q8}, got {ctx_with_reserve}"
+            "E4B with 512 MiB drafter reserve must stay > 0 and < {ctx_q8}, got {ctx_with_reserve}"
         );
         // Budget check rejects huge KV + reserve
         assert!(check_gemma4_hexagon_memory_budget_with_reserve(
-            HEXAGON_MAX_MAPPED_RPCMEM_BYTES - 32 * 1024 * 1024,
+            HEXAGON_DENSE_MAPPED_RPCMEM_BYTES - 32 * 1024 * 1024,
             0,
             64 * 1024 * 1024,
         )

@@ -29,7 +29,7 @@ use aegon_cpu::pool::CpuPool;
 
 use crate::fastrpc::{FastRpc, RemoteArg, RemoteBuf};
 use crate::{
-    HEXAGON_MAX_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat,
+    HEXAGON_DENSE_MAPPED_RPCMEM_BYTES, MAT_DTYPE_Q3_G32, MAT_DTYPE_Q4_G32, alloc_dsp_mat,
     binary_search_max_ctx, compute_dsp_dynamic_va_reserve_generic, copy_dsp_mat_striped,
     copy_q8g32_planes_to_hex_buf, copy_q8g32_u16sc_to_hex_buf, dequantize_hex_q8_buf_to_f16,
     dequantize_q8g32_row_to_f32, dsp_va_reserve_env_override_mb, export_hex_q8_buf_to_planes,
@@ -1805,7 +1805,7 @@ pub fn check_gemma4_hexagon_memory_budget_with_reserve(
     let required = weight_slab_bytes
         .saturating_add(kv_total_bytes)
         .saturating_add(va_reserve_bytes);
-    if required > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
+    if required > HEXAGON_DENSE_MAPPED_RPCMEM_BYTES {
         let gib = 1024.0 * 1024.0 * 1024.0;
         return Err(format!(
             "Gemma 4 requires {:.2} GiB of Hexagon mapped rpcmem ({:.2} GiB weights + {:.2} GiB KV + {:.2} GiB VA reserve), \
@@ -1814,7 +1814,7 @@ pub fn check_gemma4_hexagon_memory_budget_with_reserve(
             weight_slab_bytes as f64 / gib,
             kv_total_bytes as f64 / gib,
             va_reserve_bytes as f64 / gib,
-            HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / gib,
+            HEXAGON_DENSE_MAPPED_RPCMEM_BYTES as f64 / gib,
         ));
     }
     Ok(())
@@ -1834,7 +1834,7 @@ pub fn check_gemma4_hexagon_memory_budget(
 }
 
 /// Largest Gemma 4 context (multiple of 256) whose mapped DSP memory fits inside
-/// [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] together with weights, metadata, `drafter_reserve_bytes`,
+/// [`HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`] together with weights, metadata, `drafter_reserve_bytes`,
 /// and the commit `737e722` dynamic VA reserve. Optional DSP `lm_head` is excluded (falls back
 /// to CPU `lm_head` when it does not fit). Metadata-only (zero weight reads or allocations).
 pub fn max_hexagon_ctx(
@@ -1861,7 +1861,7 @@ pub fn max_hexagon_ctx(
     let ceiling = max_ctx_ceiling(weights, fmt);
     Ok(binary_search_max_ctx(ceiling, |ctx| {
         let (_, kv_bytes) = compute_gemma4_hexagon_kv_layout_with_format(&cfg, ctx, fmt);
-        fixed_bytes.saturating_add(kv_bytes as u64) <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+        fixed_bytes.saturating_add(kv_bytes as u64) <= HEXAGON_DENSE_MAPPED_RPCMEM_BYTES
     }))
 }
 

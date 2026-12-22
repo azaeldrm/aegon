@@ -145,7 +145,23 @@ pub fn qwen35_static_mapped_bytes(
 }
 
 /// Conservative usable 32-bit CDSP SMMU VA window for statically mapped rpcmem (~2.3 GiB).
+///
+/// MoE backends size their expert cache from this value. Raising it would mostly pin more RAM, so
+/// dense models use the measured [`HEXAGON_DENSE_MAPPED_RPCMEM_BYTES`] instead.
 pub const HEXAGON_MAX_MAPPED_RPCMEM_BYTES: u64 = 2355 * 1024 * 1024;
+
+/// VA window for dense models, including the dynamic FastRPC reserve. Measured on an S24 Ultra:
+/// 3017 MiB statically mapped (Qwen3.5-4B Q4, 32K Q8 KV, DSP `lm_head`) plus live speculative
+/// verify buffers (64 MiB reserve) worked.
+pub const HEXAGON_DENSE_MAPPED_RPCMEM_BYTES: u64 = 3084 * 1024 * 1024;
+
+pub(crate) fn hexagon_window_bytes(has_moe: bool) -> u64 {
+    if has_moe {
+        HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+    } else {
+        HEXAGON_DENSE_MAPPED_RPCMEM_BYTES
+    }
+}
 
 pub const QWEN35_LAYER_DELTANET: u32 = 0;
 pub const QWEN35_LAYER_FULL_ATTN: u32 = 1;
@@ -394,12 +410,13 @@ pub fn check_qwen35_hexagon_memory_budget_with_reserve(
     state_total_bytes: u64,
     snap_bytes: u64,
     va_reserve_bytes: u64,
+    window_bytes: u64,
 ) -> Result<(), String> {
     let required = total_slab_bytes
         .saturating_add(state_total_bytes)
         .saturating_add(snap_bytes)
         .saturating_add(va_reserve_bytes);
-    if required > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
+    if required > window_bytes {
         let gib = 1024.0 * 1024.0 * 1024.0;
         return Err(format!(
             "model requires {:.2} GiB of Hexagon mapped rpcmem ({:.2} GiB weight slabs + {:.2} GiB state + {:.2} GiB VA reserve), \
@@ -408,14 +425,14 @@ pub fn check_qwen35_hexagon_memory_budget_with_reserve(
             total_slab_bytes as f64 / gib,
             state_total_bytes.saturating_add(snap_bytes) as f64 / gib,
             va_reserve_bytes as f64 / gib,
-            HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / gib,
+            window_bytes as f64 / gib,
         ));
     }
     Ok(())
 }
 
 /// Convenience wrapper for [`check_qwen35_hexagon_memory_budget_with_reserve`] using the default
-/// 64 MiB speculative dynamic VA reserve.
+/// 64 MiB speculative dynamic VA reserve and the conservative (MoE) window.
 pub fn check_qwen35_hexagon_memory_budget(
     total_slab_bytes: u64,
     state_total_bytes: u64,
@@ -426,6 +443,7 @@ pub fn check_qwen35_hexagon_memory_budget(
         state_total_bytes,
         snap_bytes,
         64 * 1024 * 1024,
+        HEXAGON_MAX_MAPPED_RPCMEM_BYTES,
     )
 }
 
@@ -2878,7 +2896,7 @@ fn qwen35_static_weight_breakdown(
 }
 
 /// Largest Qwen3.5 / GqaDense / LFM / MiniCPM5 context (multiple of 256) whose mapped DSP memory
-/// fits inside [`HEXAGON_MAX_MAPPED_RPCMEM_BYTES`] together with weights, verify snapshots,
+/// fits inside its VA window (`hexagon_window_bytes`) together with weights, verify snapshots,
 /// `StepLinkMem`, minimum MoE expert cache (for MoE models), `drafter_reserve_bytes`, and the
 /// commit `737e722` dynamic VA reserve. Metadata-only (zero weight reads or allocations).
 pub fn max_hexagon_ctx(
@@ -2921,7 +2939,7 @@ pub fn max_hexagon_ctx(
         fixed_bytes
             .saturating_add(st.total_bytes as u64)
             .saturating_add(snap_bytes)
-            <= HEXAGON_MAX_MAPPED_RPCMEM_BYTES
+            <= hexagon_window_bytes(wb.has_moe)
     }))
 }
 
@@ -3796,6 +3814,7 @@ impl Qwen35HexagonModel {
             state_total_bytes as u64,
             snap_total_bytes,
             va_reserve,
+            hexagon_window_bytes(has_moe),
         )?;
 
         // Phase 2: open FastRPC, init persistent HVX pool + VTCM, then allocate & populate slabs.
@@ -6141,13 +6160,13 @@ impl Qwen35HexagonSession {
                 .static_mapped_bytes
                 .saturating_add(drafter_va_bytes as u64)
                 .saturating_add(RUNTIME_VA_HEADROOM);
-            if needed > HEXAGON_MAX_MAPPED_RPCMEM_BYTES {
+            if needed > HEXAGON_DENSE_MAPPED_RPCMEM_BYTES {
                 return Err(format!(
                     "insufficient Hexagon CDSP VA for drafter: target static {:.1} MiB + drafter {:.1} MiB + 16 MiB headroom = {:.1} MiB > {:.1} MiB limit",
                     self.model.static_mapped_bytes as f64 / 1048576.0,
                     drafter_va_bytes as f64 / 1048576.0,
                     needed as f64 / 1048576.0,
-                    HEXAGON_MAX_MAPPED_RPCMEM_BYTES as f64 / 1048576.0,
+                    HEXAGON_DENSE_MAPPED_RPCMEM_BYTES as f64 / 1048576.0,
                 ));
             }
             Ok(())

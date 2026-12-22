@@ -1029,8 +1029,8 @@ fn qwen35_max_hexagon_ctx_boundary_checks() {
     }
 
     // Qwen3.5-4B specific DSP lm_head checks:
-    // - At 2048 FP, 2048 Q8, and 3840 Q8 it must plan WITH lm_head (matching 8696b8f at 2048 FP).
-    // - At 4096 Q8 (> old 2K FP state/KV footprint and > 2355 MiB with lm_head) it drops lm_head.
+    // - At 2048 FP, 2048 Q8, and 32768 Q8 it must plan WITH lm_head (measured on an S24 Ultra).
+    // - At max_hexagon_ctx Q8 it drops lm_head.
     // - drafter_reserve_bytes > 0 must NOT pull lm_head into max_hexagon_ctx.
     let q4b_path = Path::new("/srv/code/aegon/.local/models/unsloth/Qwen3.5-4B-Q4_K_M.gguf");
     if q4b_path.exists() {
@@ -1044,24 +1044,24 @@ fn qwen35_max_hexagon_ctx_boundary_checks() {
             let st_aligned = ((st.total_bytes as u64) + 4095) & !4095;
             st_aligned + snap
         };
-        assert_eq!(dsp_lm_head_max_ctx(&ws, KvFormat::F16).unwrap(), 2048);
-        assert_eq!(dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32).unwrap(), 3840);
+        assert_eq!(dsp_lm_head_max_ctx(&ws, KvFormat::F16).unwrap(), 16384);
+        assert_eq!(dsp_lm_head_max_ctx(&ws, KvFormat::Q8G32).unwrap(), 32768);
+        let ctx_q8 = max_hexagon_ctx(&ws, KvFormat::Q8G32, 0).unwrap();
         let p_fp_2k = planned_qwen35_hexagon_bytes_with_format(&ws, 2048, KvFormat::F16).unwrap();
         let p_q8_2k = planned_qwen35_hexagon_bytes_with_format(&ws, 2048, KvFormat::Q8G32).unwrap();
-        let p_q8_3840 = planned_qwen35_hexagon_bytes_with_format(&ws, 3840, KvFormat::Q8G32).unwrap();
-        let p_q8_4096 = planned_qwen35_hexagon_bytes_with_format(&ws, 4096, KvFormat::Q8G32).unwrap();
+        let p_q8_32k = planned_qwen35_hexagon_bytes_with_format(&ws, 32768, KvFormat::Q8G32).unwrap();
+        let p_q8_max = planned_qwen35_hexagon_bytes_with_format(&ws, ctx_q8, KvFormat::Q8G32).unwrap();
         let base_fp_2k = p_fp_2k - state_snap(2048, KvFormat::F16);
         let base_q8_2k = p_q8_2k - state_snap(2048, KvFormat::Q8G32);
-        let base_q8_3840 = p_q8_3840 - state_snap(3840, KvFormat::Q8G32);
-        let base_q8_4096 = p_q8_4096 - state_snap(4096, KvFormat::Q8G32);
+        let base_q8_32k = p_q8_32k - state_snap(32768, KvFormat::Q8G32);
+        let base_q8_max = p_q8_max - state_snap(ctx_q8, KvFormat::Q8G32);
         assert_eq!(base_q8_2k, base_fp_2k, "Qwen3.5-4B Q8@2048 must plan WITH lm_head");
-        assert_eq!(base_q8_3840, base_fp_2k, "Qwen3.5-4B Q8@3840 must plan WITH lm_head");
+        assert_eq!(base_q8_32k, base_fp_2k, "Qwen3.5-4B Q8@32768 must plan WITH lm_head");
         assert_eq!(
-            base_fp_2k - base_q8_4096,
+            base_fp_2k - base_q8_max,
             lm_bytes,
-            "Qwen3.5-4B Q8@4096 must drop lm_head ({lm_bytes} B)"
+            "Qwen3.5-4B Q8@{ctx_q8} must drop lm_head ({lm_bytes} B)"
         );
-        let ctx_q8 = max_hexagon_ctx(&ws, KvFormat::Q8G32, 0).unwrap();
         let ctx_res = max_hexagon_ctx(&ws, KvFormat::Q8G32, 64 * 1024 * 1024).unwrap();
         assert!(
             ctx_res > 0 && ctx_res < ctx_q8,
