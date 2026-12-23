@@ -97,7 +97,7 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         .unwrap();
     assert!(status.success(), "DSP build failed");
     let out = Command::new(llvm.join("llvm-objdump"))
-        .args(["-d", "--no-show-raw-insn"])
+        .args(["-d", "--no-show-raw-insn", "--mcpu=hexagonv75", "--mattr=+hmx,+hvxv75"])
         .arg(&so)
         .output()
         .unwrap();
@@ -136,5 +136,19 @@ fn dsp_frames_fit_the_fastrpc_stack() {
     ] {
         let d = depth(&funcs, name);
         assert!(d > 5000 && d <= max, "{name}: chain {d} B, limit {max} B");
+    }
+    // HMX job slices keep large scratch in static BSS / VTCM, so their call chains stay tiny.
+    for (name, max) in [
+        ("run_hmx_pack_act_slice", 2048),
+        ("run_hmx_q4_gemm_b_slice", 2048),
+        ("run_hmx_bench_wexp_slice", 2048),
+        ("run_hmx_bench_outcvt_slice", 2048),
+    ] {
+        assert!(
+            funcs.contains_key(name),
+            "{name} missing from disassembly (inlined?)"
+        );
+        let d = depth(&funcs, name);
+        assert!(d > 0 && d <= max, "{name}: chain {d} B, limit {max} B");
     }
 }

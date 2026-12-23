@@ -595,6 +595,48 @@ static inline HVX_VectorPair Q6_Wqf32_vmpy_VhfVhf(HVX_Vector a, HVX_Vector b) {
     return out;
 }
 
+static inline HVX_VectorPair Q6_Wh_vlut16_VbVhR(HVX_Vector vu, HVX_Vector vv, int32_t rt) {
+    HVX_VectorPair out;
+    uint32_t matchval = (uint32_t)rt & 0xfu;
+    uint32_t oddhalf  = ((uint32_t)rt >> 1) & 1u;
+    for (int i = 0; i < 64; i++) {
+        uint8_t idx0 = vu.b[2 * i];
+        uint8_t idx1 = vu.b[2 * i + 1];
+        uint16_t h0 = 0u, h1 = 0u;
+        if ((idx0 & 0xf0u) == (matchval << 4)) {
+            uint32_t w = (uint32_t)(idx0 & 31u);
+            memcpy(&h0, vv.b + w * 4u + oddhalf * 2u, 2);
+        }
+        if ((idx1 & 0xf0u) == (matchval << 4)) {
+            uint32_t w = (uint32_t)(idx1 & 31u);
+            memcpy(&h1, vv.b + w * 4u + oddhalf * 2u, 2);
+        }
+        memcpy(out.lo.b + i * 2, &h0, 2);
+        memcpy(out.hi.b + i * 2, &h1, 2);
+    }
+    return out;
+}
+
+static inline HVX_VectorPair Q6_Wh_vlut16_VbVhI(HVX_Vector vu, HVX_Vector vv, int32_t iu3) {
+    return Q6_Wh_vlut16_VbVhR(vu, vv, iu3 & 7);
+}
+
+static inline HVX_Vector Q6_Vqf16_vmpy_VhfVhf(HVX_Vector a, HVX_Vector b) {
+    HVX_Vector out;
+    for (int k = 0; k < 64; k++) {
+        uint16_t ha, hb;
+        memcpy(&ha, a.b + k * 2, 2);
+        memcpy(&hb, b.b + k * 2, 2);
+        uint16_t h = emu_f32_to_f16_bits(emu_f16_to_f32(ha) * emu_f16_to_f32(hb));
+        memcpy(out.b + k * 2, &h, 2);
+    }
+    return out;
+}
+
+static inline HVX_Vector Q6_Vhf_equals_Vqf16(HVX_Vector a) {
+    return a;
+}
+
 #ifndef AEGON_DSP_SKEL_HOST_EMU
 static inline uint16_t f32_to_f16_bits(float x) {
     return emu_f32_to_f16_bits(x);

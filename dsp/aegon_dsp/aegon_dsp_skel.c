@@ -572,6 +572,10 @@ static inline float f16_bits_to_f32(uint16_t h) {
 #define VTCM_XB_Q3_ST_OFF      (3840u * 1024u)
 #define VTCM_XB_Q3_ST_SIZE     (32u * 16512u)
 #define VTCM_STRIPE_END_BYTES  (VTCM_XB_Q3_ST_OFF + VTCM_XB_Q3_ST_SIZE)
+// HMX FP16 region above VTCM_STRIPE_END_BYTES (4360 KB .. 8192 KB = 3832 KB, 2 KB aligned)
+#define VTCM_HMX_OFF           (4360u * 1024u)
+#define VTCM_HMX_SIZE          (3832u * 1024u)
+#define VTCM_HMX_END_BYTES     (VTCM_HMX_OFF + VTCM_HMX_SIZE)
 
 _Static_assert((VTCM_F16_LUT_OFF    & 127u) == 0u, "VTCM f16_lut 128B aligned");
 _Static_assert((VTCM_THR_OUT_OFF    & 127u) == 0u, "VTCM thr_out_v 128B aligned");
@@ -592,6 +596,9 @@ _Static_assert(VTCM_XB_Q2G64_OFF   + VTCM_XB_Q2G64_SIZE   <= VTCM_XB_LOHI_ST_OFF
 _Static_assert(VTCM_XB_LOHI_ST_OFF + VTCM_XB_LOHI_ST_SIZE <= VTCM_XB_Q3_ST_OFF,   "VTCM overlap: xb_lohi_st -> xb_q3_st");
 _Static_assert(VTCM_TOTAL_USED_BYTES <= (4u * 1024u * 1024u),                     "VTCM base budget must fit 4 MB fallback");
 _Static_assert(VTCM_STRIPE_END_BYTES <  (7u * 1024u * 1024u + 512u * 1024u),      "VTCM striped budget must stay < 7.5 MB");
+_Static_assert((VTCM_HMX_OFF & 2047u) == 0u,                                      "VTCM HMX region 2048B aligned");
+_Static_assert(VTCM_STRIPE_END_BYTES <= VTCM_HMX_OFF,                             "VTCM overlap: xb_q3_st -> hmx");
+_Static_assert(VTCM_HMX_END_BYTES    <= (8u * 1024u * 1024u),                     "VTCM HMX region must fit 8 MB VTCM");
 
 #define MAX_WORKERS 4
 #define JOB_KIND_GEMV            0u
@@ -699,6 +706,10 @@ _Static_assert(VTCM_STRIPE_END_BYTES <  (7u * 1024u * 1024u + 512u * 1024u),    
 #define JOB_KIND_MIXED_AEGON_EXPERTS     103u
 #define JOB_KIND_Q3G32_EXPERTS_BATCH     104u
 #define JOB_KIND_MIXED_AEGON_EXPERTS_BATCH 105u
+#define JOB_KIND_HMX_PACK_ACT            106u
+#define JOB_KIND_HMX_Q4_GEMM_B           107u
+#define JOB_KIND_HMX_BENCH_WEXP          108u
+#define JOB_KIND_HMX_BENCH_OUTCVT        109u
 
 // 2-bit per-projection weight dtype encoding (in LayerDesc::mat_dtypes)
 #define MAT_DTYPE_Q4_G32 0u
@@ -968,8 +979,10 @@ typedef struct {
 /* AEGON_TOP2_BEGIN */
 #define AEGON_TOP2_MAX_B       8u
 #define AEGON_TOP2_TILE_ROWS   256u
-#define AEGON_GEMV_FLAG_TOP2   1u
-#define AEGON_GEMV_FLAG_STRIPE 2u
+#define AEGON_GEMV_FLAG_TOP2      1u
+#define AEGON_GEMV_FLAG_STRIPE    2u
+#define AEGON_GEMV_FLAG_HMX       4u
+#define AEGON_GEMV_FLAG_HMX_BENCH 8u
 
 typedef struct {
     uint32_t best_id;      // lowest index achieving best_bits (0 if all entries are -Inf/NaN)
@@ -11617,6 +11630,12 @@ static void run_q8_cluster256_udma_slice(uint32_t tid) {
     __atomic_fetch_or(&g_ctx.q8_cluster_job.udma_flags, sw_flags, __ATOMIC_RELAXED);
 }
 
+static void run_hmx_pack_act_slice(uint32_t tid);
+static void run_hmx_q4_gemm_b_slice(uint32_t tid);
+static void run_hmx_bench_wexp_slice(uint32_t tid);
+static void run_hmx_bench_outcvt_slice(uint32_t tid);
+static void hmx_release_op_lock(void);
+
 static inline void run_worker_job(uint32_t tid) {
     switch (g_ctx.job_kind) {
         case JOB_KIND_GEMV:         run_q4_gemv_slice(tid); break;
@@ -11724,6 +11743,10 @@ static inline void run_worker_job(uint32_t tid) {
         case JOB_KIND_MIXED_AEGON_EXPERTS:    run_mixed_aegon_experts_slice(tid); break;
         case JOB_KIND_Q3G32_EXPERTS_BATCH:    run_q3g32_experts_batch_slice(tid); break;
         case JOB_KIND_MIXED_AEGON_EXPERTS_BATCH: run_mixed_aegon_experts_batch_slice(tid); break;
+        case JOB_KIND_HMX_PACK_ACT:           run_hmx_pack_act_slice(tid); break;
+        case JOB_KIND_HMX_Q4_GEMM_B:          run_hmx_q4_gemm_b_slice(tid); break;
+        case JOB_KIND_HMX_BENCH_WEXP:         run_hmx_bench_wexp_slice(tid); break;
+        case JOB_KIND_HMX_BENCH_OUTCVT:       run_hmx_bench_outcvt_slice(tid); break;
         default: break;
     }
 }
@@ -11809,6 +11832,7 @@ __attribute__((noinline)) static int hvx_enter(void) {
 }
 
 static void hvx_leave(int locked) {
+    hmx_release_op_lock();
 #ifdef __hexagon__
     g_hvx_last_op_end = read_utimer();
     if (locked && qurt_hvx_unlock) qurt_hvx_unlock();
@@ -11817,6 +11841,8 @@ static void hvx_leave(int locked) {
     (void)g_hvx_last_op_end;
 #endif
 }
+
+#include "hmx_f16.inc"
 
 // S24 Ultra (2026-12-17): UDMA loses on [512x2048] (0.64-0.87x, setup latency dominates) and wins
 // from [1024x2048] fused GLU / [6144x1536] GEMV up. Plain GEMVs below 1.5 M weights stay on l2fetch.
@@ -12984,16 +13010,21 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t req_vtcm = p[1];
     uint32_t has_udma_param = (pra[0].buf.nLen >= 12u) ? 1u : 0u;
     uint32_t udma_flags     = has_udma_param ? p[2] : 0u;
+    uint32_t has_hmx_param  = (pra[0].buf.nLen >= 16u) ? 1u : 0u;
+    uint32_t hmx_enable     = has_hmx_param ? p[3] : 0u;
     if (req_thr < 1) req_thr = 1;
     if (req_thr > MAX_WORKERS) req_thr = MAX_WORKERS;
     if (req_vtcm == 0) req_vtcm = 8u * 1024u * 1024u;
 
     uint64_t *out = (uint64_t *)pra[n_in].buf.pv;
     uint32_t has_out4 = (pra[n_in].buf.nLen >= 40u) ? 1u : 0u;
+    uint32_t has_out5 = (pra[n_in].buf.nLen >= 48u) ? 1u : 0u;
     if (g_ctx.initialized) {
         out[0] = 0; out[1] = g_ctx.vtcm_bytes; out[2] = g_ctx.n_threads; out[3] = 0xff;
         uint64_t udma_res = has_udma_param ? udma_apply_init_flags(udma_flags) : 0ULL;
         if (has_out4) out[4] = udma_res;
+        if (has_hmx_param) hmx_open(hmx_enable);
+        if (has_out5) out[5] = hmx_pack_init_out();
         return 0;
     }
 
@@ -13090,11 +13121,13 @@ static int op_init(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
 
     g_ctx.initialized = 1;
     uint64_t udma_res = has_udma_param ? udma_apply_init_flags(udma_flags) : 0ULL;
+    hmx_open(hmx_enable);
     out[0] = 0;
     out[1] = g_ctx.vtcm_bytes;
     out[2] = g_ctx.n_threads;
     out[3] = pmask;
     if (has_out4) out[4] = udma_res;
+    if (has_out5) out[5] = hmx_pack_init_out();
     return 0;
 }
 
@@ -15705,6 +15738,45 @@ static int op_q4_stripe_bench(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     return 0;
 }
 
+static void run_q4_gemm_batch_hvx_chunked(
+    const uint8_t *w_base, const uint16_t *sc_all, const float *x_all,
+    uint32_t rows, uint32_t cols, uint32_t batch, float *y_all,
+    uint32_t stripe_mode, uint32_t udma_req, uint32_t raw_tile_cap, uint32_t udma_tile_cap,
+    uint32_t *udma_status_acc, uint32_t *udma_flags_acc
+) {
+    for (uint32_t t0 = 0u; t0 < batch; t0 += MAX_PREFILL_B) {
+        uint32_t tb = batch - t0;
+        if (tb > MAX_PREFILL_B) tb = MAX_PREFILL_B;
+        const float *x_sub = x_all + (size_t)t0 * cols;
+        float *y_sub = y_all + (size_t)t0 * rows;
+        if (stripe_mode) {
+            dispatch_q4_stripe_quant_xb(x_sub, tb, cols);
+            if (udma_req == 1u || udma_req == 2u) {
+                dispatch_q4_stripe_gemm_b_mode(
+                    w_base, sc_all, rows, cols, tb, y_sub,
+                    udma_req, raw_tile_cap, udma_status_acc, udma_flags_acc
+                );
+            } else if (udma_req == 3u) {
+                dispatch_q4_stripe_gemm_b_mode(w_base, sc_all, rows, cols, tb, y_sub, 0u, 0u, NULL, NULL);
+            } else {
+                dispatch_q4_stripe_gemm_b(w_base, sc_all, rows, cols, tb, y_sub);
+            }
+        } else {
+            dispatch_quant_xb(x_sub, tb, cols);
+            if (udma_req == 1u || udma_req == 2u) {
+                dispatch_q4_gemm_b_mode(
+                    w_base, sc_all, rows, cols, tb, y_sub,
+                    udma_req, udma_tile_cap, udma_status_acc, udma_flags_acc
+                );
+            } else if (udma_req == 3u) {
+                dispatch_q4_gemm_b_mode(w_base, sc_all, rows, cols, tb, y_sub, 0u, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
+            } else {
+                dispatch_q4_gemm_b(w_base, sc_all, rows, cols, tb, y_sub);
+            }
+        }
+    }
+}
+
 static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     if (!g_ctx.initialized || n_in < 3 || n_out < 2) return -1;
     const uint32_t *params = (const uint32_t *)pra[2].buf.pv;
@@ -15717,14 +15789,18 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     uint32_t raw_tile_cap = (pra[2].buf.nLen >= 28u) ? params[6] : 0u;
     uint32_t udma_tile_cap = raw_tile_cap ? raw_tile_cap : UDMA_DEFAULT_TILE_CAP;
     uint32_t flags = (pra[2].buf.nLen >= 32u) ? params[7] : 0u;
-    if ((flags & ~(AEGON_GEMV_FLAG_TOP2 | AEGON_GEMV_FLAG_STRIPE)) != 0u) return -2;
-    uint32_t top2_mode = (flags & AEGON_GEMV_FLAG_TOP2) ? 1u : 0u;
-    uint32_t stripe_mode = (flags & AEGON_GEMV_FLAG_STRIPE) ? 1u : 0u;
-    if (batch == 0u || batch > MAX_PREFILL_B || cols > 16384u || (cols & 255u) != 0u) return -2;
-    if (top2_mode && (rows == 0u || batch > AEGON_TOP2_MAX_B || pra[n_in].buf.nLen < (size_t)batch * sizeof(aegon_top2_t))) return -2;
+    if ((flags & ~(AEGON_GEMV_FLAG_TOP2 | AEGON_GEMV_FLAG_STRIPE | AEGON_GEMV_FLAG_HMX | AEGON_GEMV_FLAG_HMX_BENCH)) != 0u) return -2;
+    uint32_t top2_mode      = (flags & AEGON_GEMV_FLAG_TOP2) ? 1u : 0u;
+    uint32_t stripe_mode    = (flags & AEGON_GEMV_FLAG_STRIPE) ? 1u : 0u;
+    uint32_t hmx_mode       = (flags & AEGON_GEMV_FLAG_HMX) ? 1u : 0u;
+    uint32_t hmx_bench_mode = (flags & AEGON_GEMV_FLAG_HMX_BENCH) ? 1u : 0u;
+    if (batch == 0u || batch > HMX_MAX_BATCH || cols > 16384u || (cols & 255u) != 0u) return -2;
+    if (top2_mode && (hmx_mode || hmx_bench_mode || rows == 0u || batch > AEGON_TOP2_MAX_B || pra[n_in].buf.nLen < (size_t)batch * sizeof(aegon_top2_t))) return -2;
     if (stripe_mode && (!striped_vtcm_ready() || rows == 0u || cols < 256u)) return -2;
+    if (hmx_bench_mode && pra[n_in + 1].buf.nLen < 16u * sizeof(uint64_t)) return -2;
 
     const uint8_t *w_base = dsp_va ? (const uint8_t *)(uintptr_t)dsp_va : (const uint8_t *)pra[0].buf.pv;
+    const uint16_t *sc_all = (const uint16_t *)(w_base + sc_off);
     const float *x_all = (const float *)pra[1].buf.pv;
     float *y_all = (float *)pra[n_in].buf.pv;
     aegon_top2_t *y_top2 = (aegon_top2_t *)pra[n_in].buf.pv;
@@ -15734,67 +15810,89 @@ static int op_q4_gemm_batch(remote_arg *pra, uint32_t n_in, uint32_t n_out) {
     locked = hvx_enter();
     uint32_t udma_status_acc = 0u;
     uint32_t udma_flags_acc = 0u;
+
+    if (hmx_bench_mode) {
+        // Measure HVX on the same matrix first, then run full HMX breakdown + verified HMX into y_all.
+        uint64_t hc0 = read_upcycle();
+        uint64_t ht0 = read_utimer();
+        run_q4_gemm_batch_hvx_chunked(
+            w_base, sc_all, x_all, rows, cols, batch, y_all,
+            stripe_mode, udma_req, raw_tile_cap, udma_tile_cap,
+            &udma_status_acc, &udma_flags_acc
+        );
+        uint64_t ht1 = read_utimer();
+        uint64_t hc1 = read_upcycle();
+
+        hmx_bench_breakdown(x_all, w_base, sc_all, rows, cols, batch, y_all, stripe_mode, stats);
+        stats[11] = hc1 - hc0;
+        stats[12] = ht1 - ht0;
+        if ((stats[2] & 1u) == 0u) {
+            // HMX did not run (unavailable/disabled/failed): leave HVX output in y_all
+            run_q4_gemm_batch_hvx_chunked(
+                w_base, sc_all, x_all, rows, cols, batch, y_all,
+                stripe_mode, udma_req, raw_tile_cap, udma_tile_cap,
+                &udma_status_acc, &udma_flags_acc
+            );
+        }
+        hvx_leave(locked);
+        return 0;
+    }
+
     uint64_t c0 = read_upcycle();
     uint64_t t0 = read_utimer();
 
-    if (stripe_mode) {
-        dispatch_q4_stripe_quant_xb(x_all, batch, cols);
-        if (top2_mode) {
+    if (hmx_mode) {
+        hmx_prepare_act_f32(x_all, batch, cols);
+        int ran = dispatch_q4_hmx_gemm_b(w_base, sc_all, rows, cols, batch, y_all, stripe_mode);
+        if (!ran) {
+            run_q4_gemm_batch_hvx_chunked(
+                w_base, sc_all, x_all, rows, cols, batch, y_all,
+                stripe_mode, udma_req, raw_tile_cap, udma_tile_cap,
+                &udma_status_acc, &udma_flags_acc
+            );
+        }
+        uint64_t t1 = read_utimer();
+        uint64_t c1 = read_upcycle();
+        hvx_leave(locked);
+        stats[0] = c1 - c0;
+        stats[1] = t1 - t0;
+        stats[2] = batch;
+        stats[3] = (uint64_t)(ran ? 1u : 0u) | ((uint64_t)(g_hmx.step & 0xffu) << 32);
+        return 0;
+    }
+
+    if (top2_mode) {
+        if (stripe_mode) {
+            dispatch_q4_stripe_quant_xb(x_all, batch, cols);
             if (udma_req == 1u || udma_req == 2u) {
                 dispatch_q4_stripe_gemm_b_top2_mode(
-                    w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2,
+                    w_base, sc_all, rows, cols, batch, y_top2,
                     udma_req, raw_tile_cap, &udma_status_acc, &udma_flags_acc
                 );
             } else if (udma_req == 3u) {
-                dispatch_q4_stripe_gemm_b_top2_mode(
-                    w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2,
-                    0u, 0u, NULL, NULL
-                );
+                dispatch_q4_stripe_gemm_b_top2_mode(w_base, sc_all, rows, cols, batch, y_top2, 0u, 0u, NULL, NULL);
             } else {
-                dispatch_q4_stripe_gemm_b_top2(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2);
+                dispatch_q4_stripe_gemm_b_top2(w_base, sc_all, rows, cols, batch, y_top2);
             }
-        } else if (udma_req == 1u || udma_req == 2u) {
-            dispatch_q4_stripe_gemm_b_mode(
-                w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
-                udma_req, raw_tile_cap, &udma_status_acc, &udma_flags_acc
-            );
-        } else if (udma_req == 3u) {
-            dispatch_q4_stripe_gemm_b_mode(
-                w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
-                0u, 0u, NULL, NULL
-            );
         } else {
-            dispatch_q4_stripe_gemm_b(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all);
-        }
-    } else {
-        dispatch_quant_xb(x_all, batch, cols);
-        if (top2_mode) {
+            dispatch_quant_xb(x_all, batch, cols);
             if (udma_req == 1u || udma_req == 2u) {
                 dispatch_q4_gemm_b_top2_mode(
-                    w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2,
+                    w_base, sc_all, rows, cols, batch, y_top2,
                     udma_req, udma_tile_cap, &udma_status_acc, &udma_flags_acc
                 );
             } else if (udma_req == 3u) {
-                dispatch_q4_gemm_b_top2_mode(
-                    w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2,
-                    0u, UDMA_DEFAULT_TILE_CAP, NULL, NULL
-                );
+                dispatch_q4_gemm_b_top2_mode(w_base, sc_all, rows, cols, batch, y_top2, 0u, UDMA_DEFAULT_TILE_CAP, NULL, NULL);
             } else {
-                dispatch_q4_gemm_b_top2(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_top2);
+                dispatch_q4_gemm_b_top2(w_base, sc_all, rows, cols, batch, y_top2);
             }
-        } else if (udma_req == 1u || udma_req == 2u) {
-            dispatch_q4_gemm_b_mode(
-                w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
-                udma_req, udma_tile_cap, &udma_status_acc, &udma_flags_acc
-            );
-        } else if (udma_req == 3u) {
-            dispatch_q4_gemm_b_mode(
-                w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all,
-                0u, UDMA_DEFAULT_TILE_CAP, NULL, NULL
-            );
-        } else {
-            dispatch_q4_gemm_b(w_base, (const uint16_t *)(w_base + sc_off), rows, cols, batch, y_all);
         }
+    } else {
+        run_q4_gemm_batch_hvx_chunked(
+            w_base, sc_all, x_all, rows, cols, batch, y_all,
+            stripe_mode, udma_req, raw_tile_cap, udma_tile_cap,
+            &udma_status_acc, &udma_flags_acc
+        );
     }
 
     uint64_t t1 = read_utimer();
@@ -19738,6 +19836,7 @@ static int op_shutdown(void) {
     for (uint32_t t = 1; t < g_ctx.n_threads; t++) {
         if (pthread_join) pthread_join(g_ctx.worker_tids[t], NULL);
     }
+    hmx_close();
     if (g_ctx.vtcm_base && HAP_release_VTCM) {
         HAP_release_VTCM(g_ctx.vtcm_base);
     }
@@ -19745,6 +19844,7 @@ static int op_shutdown(void) {
         HAP_power_destroy((void *)&g_ctx);
     }
 #else
+    hmx_close();
     free(g_ctx.vtcm_base);
 #endif
     g_ctx.vtcm_base = NULL;

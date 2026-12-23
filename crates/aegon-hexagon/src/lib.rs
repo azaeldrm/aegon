@@ -2101,6 +2101,21 @@ mod tests {
         assert!(String::from_utf8_lossy(&out.stdout).contains("MTP_TARGET_Q4_SELF_TEST PASS"));
     }
 
+    #[test]
+    fn hvx_host_hmx_f16_pack_unpack_bit_exact() {
+        let out = Command::new(build_hvx_host_verify())
+            .arg("--self-test-hmx-f16")
+            .output()
+            .expect("run hvx_host_verify --self-test-hmx-f16");
+        assert!(
+            out.status.success(),
+            "HMX FP16 pack/unpack self-test failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PASS: hmx_f16 self-test"));
+    }
+
     fn stripe_q4_matrix_rows(src: &[u8], sc_off: usize, rows: usize, cols: usize) -> Vec<u8> {
         let mut dst = src.to_vec();
         let q_stride = cols / 2;
