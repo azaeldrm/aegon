@@ -35,6 +35,12 @@ File names say the model family: `qwen35*` also runs LFM, MiniCPM5 and Granite; 
 
 - `dsp/aegon_dsp/aegon_dsp_skel.c` is the single translation unit: FastRPC dispatch plus the kernels, with the `*.inc` files included into it. Include order matters.
 - `hvx_*_verify.c` compile those same kernels for the PC with `hvx_host_emu.h`. The `aegon-hexagon` tests use them.
+- `hmx_f16.inc` and `hmx_attn.inc` run Gemma 4 prefill on the HMX matrix unit:
+  - **When:** batches of 16 or more tokens (prefill uses chunks of 128). Decode and speculative verify always use HVX.
+  - **Matmuls:** HVX threads expand Q4 weights to FP16 tiles in VTCM while thread 0 drives HMX. GEGLU runs on those tiles, so the MLP does not pass through main memory.
+  - **Attention:** Q8 K/V rows are expanded in chunks with a running softmax maximum. No full score table is stored.
+  - **Fallback:** if HMX is missing or fails, the step is redone on HVX and HMX stays off for the session. `AEGON_HEXAGON_HMX=0` turns HMX off; `AEGON_HEXAGON_HMX_ATTN=0` turns off only the attention part.
+  - `hmx_host_sim_verify.c` tests this on the PC with an HMX emulator.
 - `dsp/probe/` is the DSP side of `aegon-probe`. It looks up HMX symbols to report what the device offers, and runs no HMX instruction.
 
 ## Shaders

@@ -33,12 +33,7 @@ BENCH_MANIFEST = "apps/aegon-bench/app/src/main/AndroidManifest.xml"
 SHADER_BUILDS = ("crates/aegon-vulkan/build.rs", "crates/aegon-probe/build.rs")
 VENDOR_ROOTS = ("apps/", "android/", "bindings/", "crates/", "dsp/")
 PACKAGING_ROOTS = ("apps", "android", "bindings")
-HMX_ROOTS = ("dsp/", "crates/aegon-hexagon/")
-# The hardware probe asks the runtime whether these symbols exist. It runs no HMX instruction.
-HMX_PROBE = "dsp/probe/aegon_probe_skel.c"
-HMX_PROBE_NAMES = re.compile(
-    r"(?:qurt_hmx_\w+|qurt_sysenv_get_hmx_info|HAP_compute_res_(?:attr_set_)?hmx_\w+|op_probe_hmx|hmx_ctx)"
-)
+HMX_ROOT = "dsp/"
 
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 SKIP_DIRS = {"build", "node_modules", ".gradle", ".kotlin", ".cxx", ".git"}
@@ -187,25 +182,39 @@ def check_vendor_sdks(repo: Repo) -> List[str]:
     return bad
 
 
-HMX_CODE = re.compile(r"\b\w*hmx\w*|\bmx(?:mem|clr|cvt|shl|swap|mac)\w*|\bQ6_\w*mx\w*", re.I)
-HMX_FLAG = re.compile(r"-mhmx\S*|\+hmx\S*")
+HMX_CODE = re.compile(r"\bmx(?:mem|clr|cvt|shl|swap|mac)\w*|\bcvt\.(?:hf|uh|ub|h|b)\s*=\s*acc\b|\bQ6_\w*mx\w*|hmx_hexagon_protos", re.I)
+# ggml's hmx-utils.h was ported from haozixu/htp-ops-lib, which has no licence.
+HMX_UNLICENSED = re.compile(r"hmx[-_]utils\w*|htp[-_]ops[-_]lib|haozixu", re.I)
+# The only HMX header allowed is the one upstream LLVM installs next to clang.
+HMX_INCLUDE = re.compile(r"#\s*include\s*([<\"][^>\"\n]*hmx[^>\"\n]*[>\"])", re.I)
+HMX_LLVM_HEADER = "<hmx_hexagon_protos.h>"
 
 
 def check_hmx(repo: Repo) -> List[str]:
-    """No HMX instructions, intrinsics, headers or compiler flags (HVX and UDMA only)."""
+    """HMX is clean-room code in dsp/ that states its sources; no unlicensed or SDK HMX code."""
     bad = []
+    names = {f.rsplit("/", 1)[-1] for f in repo.files() if f.startswith("dsp/")}
     for path in repo.files():
-        in_scope = path.startswith(HMX_ROOTS)
-        if in_scope and "hmx" in path.rsplit("/", 1)[-1].lower():
-            bad.append(f"{path}: HMX file")
-        if in_scope and not path.endswith(".md"):
-            for line, m in scan_code(repo, path, HMX_CODE, (b"mx",)):
-                if path == HMX_PROBE and HMX_PROBE_NAMES.fullmatch(m[0]):
-                    continue
-                bad.append(f"{path}:{line}: HMX use {m[0]!r}")
-        elif path.startswith("scripts/") and path.endswith(".sh"):
-            for line, m in scan_code(repo, path, HMX_FLAG, (b"hmx",)):
-                bad.append(f"{path}:{line}: HMX compiler flag {m[0]!r}")
+        code = path.startswith(VENDOR_ROOTS) and not path.endswith(".md")
+        if path.startswith(VENDOR_ROOTS) and HMX_UNLICENSED.search(path):
+            bad.append(f"{path}: unlicensed HMX file")
+        if not code:
+            continue
+        for line, m in scan_code(repo, path, HMX_UNLICENSED, (b"hmx", b"htp", b"haozixu")):
+            bad.append(f"{path}:{line}: unlicensed HMX code {m[0]!r}")
+        for line, m in scan_code(repo, path, HMX_INCLUDE, (b"hmx",)):
+            header = m[1]
+            ours = header.startswith('"') and header.strip('"').rsplit("/", 1)[-1] in names
+            if header != HMX_LLVM_HEADER and not ours:
+                bad.append(f"{path}:{line}: HMX header {header} is not from upstream LLVM or this repo")
+        uses = next(iter(scan_code(repo, path, HMX_CODE, (b"mx", b"cvt"))), None)
+        if uses is None:
+            continue
+        line, m = uses
+        if not path.startswith(HMX_ROOT):
+            bad.append(f"{path}:{line}: HMX use {m[0]!r} outside {HMX_ROOT}")
+        elif "HMX provenance:" not in (repo.read(path) or ""):
+            bad.append(f"{path}:{line}: HMX use {m[0]!r} without an 'HMX provenance:' comment naming its sources")
     return bad
 
 

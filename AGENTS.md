@@ -20,7 +20,8 @@
 
 `scripts/repo_policy.py` enforces the rules marked ✓. When one of them changes, change its check and its test in `scripts/test_repo_policy.py` too.
 
-- ✓ **Zero proprietary vendor SDKs & zero HMX:** never add Qualcomm Hexagon SDK, QNN, SNPE, LiteRT, `qaic`, vendor AARs, bundled `libcdsprpc.so` (enforced by `scripts/verify-apk.sh`), or HMX ops (HVX + UDMA only).
+- ✓ **Zero proprietary vendor SDKs:** never add Qualcomm Hexagon SDK, QNN, SNPE, LiteRT, `qaic`, vendor AARs, or bundled `libcdsprpc.so` (enforced by `scripts/verify-apk.sh`).
+- ✓ **Clean-room HMX only:** HMX code lives in `dsp/`, compiles with upstream LLVM, and carries an `HMX provenance:` comment naming its public sources (Qualcomm's public HMX manual 80-N2040-62, LLVM, XNNPACK, `qualcomm/hexagon-mlir`, `qualcomm/fastrpc`, `oxstack/oxe`). Never read or copy Hexagon SDK headers, or ggml's `hmx-utils.h` / `haozixu/htp-ops-lib` (no licence). HVX must stay a working fallback.
 - ✓ **Zero external Rust dependencies:** keep `Cargo.lock` limited to workspace crates only (`--locked`).
 - ✓ **Hexagon ELF32 packaging:** `libaegon_dsp_skel.so` belongs only in `apps/aegon-bench/app/src/main/assets/dsp/`, **never** in `jniLibs/arm64-v8a/`. Keep `android:extractNativeLibs="true"` and `<uses-native-library android:name="libcdsprpc.so" ... />` in `AndroidManifest.xml`.
 - ✓ **C ABI (`include/aegon.h`):** keep header signatures, enums, and structs in sync with `crates/aegon-abi`. The check compares function names and header copies; argument types, enums and structs are yours to compare.

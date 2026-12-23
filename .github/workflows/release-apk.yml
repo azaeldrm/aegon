@@ -20,7 +20,7 @@ env:
   ANDROID_BUILD_TOOLS: "36.0.0"
   ANDROID_NDK_VERSION: "27.1.12297006"
   ANDROID_CMAKE_VERSION: "3.22.1"
-  LLVM_HEXAGON_VERSION: "23.1.8"
+  LLVM_HEXAGON_DIR: "llvm-hexagon-a3d24e4a4eb6" # named by scripts/setup-toolchain.sh
 
 jobs:
   build-apk:
@@ -39,10 +39,10 @@ jobs:
       - name: Cache upstream LLVM (Hexagon backend)
         uses: actions/cache@v4
         with:
-          path: .toolchain/llvm-${{ env.LLVM_HEXAGON_VERSION }}
+          path: .toolchain/${{ env.LLVM_HEXAGON_DIR }}
           key: llvm-hexagon-${{ runner.os }}-${{ hashFiles('scripts/setup-toolchain.sh') }}
 
-      - name: Install upstream LLVM ${{ env.LLVM_HEXAGON_VERSION }} (Hexagon backend)
+      - name: Build upstream LLVM (Hexagon backend; about an hour when not cached)
         run: ./scripts/setup-toolchain.sh
 
       - name: Set up Node.js 22

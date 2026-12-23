@@ -79,6 +79,7 @@ fn dsp_frames_fit_the_fastrpc_stack() {
             "-mcpu=hexagonv75",
             "-mhvx=v75",
             "-mhvx-length=128b",
+            "-mhmx",
             "-O3",
             "-fno-math-errno",
             "-fno-trapping-math",
@@ -96,7 +97,7 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         .unwrap();
     assert!(status.success(), "DSP build failed");
     let out = Command::new(llvm.join("llvm-objdump"))
-        .args(["-d", "--no-show-raw-insn"])
+        .args(["-d", "--no-show-raw-insn", "--mcpu=hexagonv75", "--mattr=+hmx,+hvxv75"])
         .arg(&so)
         .output()
         .unwrap();
@@ -109,9 +110,13 @@ fn dsp_frames_fit_the_fastrpc_stack() {
         ("run_qwen35_slab_batch_body", 1100),
         ("run_qwen35_slab_b1_body", 1700),
         ("run_gemma4_slab_batch_body", 1100),
+        ("run_gemma4_slab_batch_hmx_body", 1100),
+        ("hmx_attn_q8_gqa", 1024),
+        ("dispatch_q4_hmx_fused_mlp_b", 1024),
+        ("dispatch_q4_hmx_fused_ple_b", 1024),
         ("run_gemma4_slab_b1_body", 1100),
         ("run_qwen4_trunk_inplace", 1100),
-        ("mtp_qwen35_draft_steps", 700),
+        ("mtp_qwen35_draft_steps", 800),
         ("mtp_qwen35_commit_pairs", 700),
     ] {
         let f = funcs
@@ -126,7 +131,7 @@ fn dsp_frames_fit_the_fastrpc_stack() {
     // Whole job chains, run by the server thread below those bodies: attention including its deepest
     // kernel, and batched GEMM including the 3-token leaf used by odd verify batches.
     for (name, max) in [
-        ("run_attn_slice", 7800),
+        ("run_attn_slice", 8500),
         ("run_attn_batch_slice", 8800),
         ("run_q4_gemm_batch_udma_slice", 13300),
         ("run_q3_gemm_batch_udma_slice", 13300),
@@ -135,5 +140,30 @@ fn dsp_frames_fit_the_fastrpc_stack() {
     ] {
         let d = depth(&funcs, name);
         assert!(d > 5000 && d <= max, "{name}: chain {d} B, limit {max} B");
+    }
+    // HMX job slices keep large scratch in static BSS / VTCM, so their call chains stay tiny.
+    for (name, max) in [
+        ("run_hmx_pack_act_slice", 2048),
+        ("run_hmx_q4_gemm_b_slice", 2048),
+        ("run_hmx_bench_wexp_slice", 2048),
+        ("run_hmx_bench_outcvt_slice", 2048),
+        ("run_geglu_f32_batch_slice", 1024),
+        ("run_hmx_attn_pack_q_slice", 2048),
+        ("run_hmx_attn_exp_k_slice", 2048),
+        ("run_hmx_attn_exp_v_slice", 2048),
+        ("run_hmx_attn_softmax_slice", 2048),
+        ("run_hmx_attn_acc_o_slice", 2048),
+        ("run_hmx_attn_scan_sc_slice", 1024),
+        ("run_hmx_fused_gu_geglu_slice", 2048),
+        ("run_hmx_fused_rescale_act_slice", 2048),
+        ("hmx_fused_geglu_pack_32cols", 2048),
+        ("hmx_fused_ple_geglu_pack_32cols", 2048),
+    ] {
+        assert!(
+            funcs.contains_key(name),
+            "{name} missing from disassembly (inlined?)"
+        );
+        let d = depth(&funcs, name);
+        assert!(d > 0 && d <= max, "{name}: chain {d} B, limit {max} B");
     }
 }

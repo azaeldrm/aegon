@@ -44,7 +44,7 @@ aegon-cli gemma-4-E2B.aegon "What does this say?" --image photo.ppm --backend vu
 ```bash
 ./scripts/setup-toolchain.sh
 ```
-Installs upstream LLVM 23.1.8 (with Hexagon backend) into `.toolchain/llvm` (gitignored).
+Builds upstream LLVM for Hexagon from a pinned commit into `.toolchain/llvm` (gitignored). The first run takes about 10 minutes on 24 cores and needs git, a C++17 compiler and python3. The commit is on LLVM main because release 23.1.8 has no HMX support.
 
 ## Build for Android (ARM64 + Hexagon v75)
 ```bash
@@ -68,7 +68,7 @@ Full commit-by-commit benchmark evolution is tracked in [BENCHMARKS.md](BENCHMAR
 ### Adreno 750 Vulkan 1.3 Compute (32×32 Tiled DP4A + `Q8_G32` KV + `VkPipelineCache`) vs Hexagon v75 4-HVX NPU & Speed References (`--temp 0`)
 | Engine / Model | Size (GGUF → Packed) | Load | Architecture / Stack | Prefill (Encoding) | Decode (Writing) | Max Ctx | Notes |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :--- |
-| **`aegon` — `Gemma 4 E2B`** (Adreno 750 / Hexagon v75) | 3.11 → **2.43 / 2.27 GB** | **1.42 s** / **0.44–0.62 s** | 35L SWA+Full + double-wide MLP + PLE (`Q4` & `Q3_G32` `q3_m` Vulkan / HVX FP16 KV) | **`525.7–626.0`** / **`139.4–150.5 tok/s`** | **`22.76`** (**`32.60`** `q3_m` spec) / **`14.40`** (**`29.03`** `q3_m` spec) | **`8,192+`** (`Q8_G32` / `FP16`) | `q3_m` HVX spec **29.03** (+9.3% vs Q4); Vk spec **32.60** (matches OpenCL GPU!); exact `ORION-9472` |
+| **`aegon` — `Gemma 4 E2B`** (Adreno 750 / Hexagon v75) | 3.11 → **2.43 / 2.27 GB** | **1.42 s** / **0.44–0.62 s** | 35L SWA+Full + double-wide MLP + PLE (`Q4` & `Q3_G32` `q3_m` Vulkan / HVX FP16 KV) | **`525.7–626.0`** / **`1,143–1,270 tok/s`** (HMX, [section V](BENCHMARKS.md)) | **`22.76`** (**`32.60`** `q3_m` spec) / **`14.40`** (**`29.03`** `q3_m` spec) | **`8,192+`** (`Q8_G32` / `FP16`) | `q3_m` HVX spec **29.03** (+9.3% vs Q4); Vk spec **32.60** (matches OpenCL GPU!); exact `ORION-9472` |
 | **`aegon` — `Qwen3.5-2B`** (Adreno 750 / Hexagon v75) | 1.28 → **1.00 / 0.91 GB** | 5.7–9.3 s → **0.32–1.17 s** | 24L 3:1 DeltaNet + GQA (`Q4` & `Q3_G32` `q3_m` Vulkan / HVX FP16 KV) | **`194.0–239.5`** / **`76.9–77.3 tok/s`** | **`33.7–36.4`** (**`48.99`** `q3_m` spec) / **`19.72`** (**`37.07`** `q3_m` spec) | **`32,768`** (`Q8_G32` / `FP16`) | `q3_m` Vk spec **48.99** (new record!); HVX spec **37.07** (+26.6% vs Q4); exact `ORION-9472` |
 | **`aegon` — `Qwen3.5-4B`** (Adreno 750 / Hexagon v75) | 2.74 → **1.99 GB** (`q3_m`) | 9.59 s → **3.18–3.54 s** | 32L 3:1 DeltaNet + GQA (`Q4` & `Q3_G32` `q3_m` Vulkan / HVX FP16 KV) | **`99.05`** / **`30.5–35.4 tok/s`** | **`15.6–17.2`** (**`18.62`** `q3_m` spec) / **`8.25–8.36`** (**`16.99`** `q3_m` spec) | **`32,768`** (`Q8_G32` / `FP16`) | `q3_m` **28% smaller**, new Vk (`18.62`) & HVX (`16.99`) spec records; exact `ORION-9472` @ 1.4K |
 | **`aegon` — `Gemma 4 E4B`** (Adreno 750 / Hexagon v75) | 4.98 → **3.92 / 3.56 GB** | 11.2–14.6 s → **0.96–4.01 s** | 42L SWA+Full + PLE + KV-share (`Q4` & `Q3_G32` `q3_m`/`q3_s` Vulkan / HVX FP16 KV) | **`181.2–216.3`** / **`44.0–48.4 tok/s`** | **`14.0`** (**`22.13`** `q3_m` spec) / **`7.20`** (**`16.72`** `q3_m` spec) | **`8,192`** (`Q8_G32` / `FP16`) | `q3_m` sets new Vk (**22.13**) & HVX (**16.72**) records; exact `ORION-9472` @ 1.26K |

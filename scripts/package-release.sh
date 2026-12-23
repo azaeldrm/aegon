@@ -278,7 +278,7 @@ Contents
 --------
   lib/arm64-v8a/libaegon.so      Android arm64-v8a (ELF64 AArch64, 16 KB pages) core engine
   lib/x86_64/libaegon.so         Android x86_64 (ELF64 x86-64, 16 KB pages) CPU-only engine
-  dsp/libaegon_dsp_skel.so       Hexagon v75 DSP skeleton (ELF32 QDSP6, HVX + UDMA, zero HMX)
+  dsp/libaegon_dsp_skel.so       Hexagon v75 DSP skeleton (ELF32 QDSP6, HVX + UDMA + HMX)
   dsp/libaegon_dsp_skel.so.sha256 SHA-256 checksum for dsp/libaegon_dsp_skel.so
   bin/aegon-cli                  Android arm64-v8a (ELF64 AArch64) standalone inference CLI
 EOF
