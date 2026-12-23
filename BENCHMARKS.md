@@ -7,15 +7,15 @@ Primary test device: **Samsung S24 Ultra (SM-S928U1)** — Snapdragon 8 Gen 3 (A
 
 ## 0. Current Best Verified Runs & North Star Scoreboard
 
-Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I, L and M); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
+Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-23). Prefill, decode and RSS in one row can come from different runs; details are in the sections below. "Plain" = `AEGON_SPECULATIVE=0` or prose; "prose + drafter" = ordinary text with the model's MTP drafter attached (`--draft-model`, a separate 117–231 MB file; sections I, L and M); "grounded" = speculative decode while copying from the prompt, with or without the drafter, whichever was faster. Handoff = first Vulkan → Hexagon handoff at ~1.44K tokens.
 
 **Gemma 4 E2B**
 
 | Backend | Prefill (tok/s) | Plain decode (tok/s) | Prose + drafter (tok/s) | Grounded decode (tok/s) | Handoff | Peak RSS |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Vulkan (Adreno 750) | **`658.3`** | `23.7` | **`37.8`** | **`50.9`** | — | `2366 MiB` |
-| Hexagon v75 | `194.5` | `25.8` | `36.6` | `40.2` | — | **`1258 MiB`** |
-| Hybrid | `601.6` | **`26.6`** | `34.2` | `44.4` | `6.5 ms` | `2388 MiB` |
+| Vulkan (Adreno 750) | `658.3` | `23.7` | **`37.8`** | **`50.9`** | — | `2366 MiB` |
+| Hexagon v75 (HMX prefill, section U) | **`1,270`** | **`27.5`** | `36.6` | `40.2` | — | **`1317 MiB`** (`1427` with drafter) |
+| Hybrid | `601.6` | `26.6` | `34.2` | `44.4` | `6.5 ms` | `2388 MiB` |
 
 **LFM3-1.7B** (`q4`, sections O & T)
 
@@ -83,7 +83,7 @@ Best verified S24 Ultra figure per backend (`--temp 0`, as of 2026-12-21). Prefi
 
 | Model | Reference | Prefill: ours / reference | Decode: ours / reference |
 | :--- | :--- | :---: | :---: |
-| Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `658` / `1,118–6,176` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `42–51` |
+| Gemma 4 E2B | Murmur, QNN 2.52 NPU (closed HMX), same phone | `1,143–1,270` (HMX, section U) / `1,118–6,176` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `42–51` |
 | Gemma 4 E2B | Murmur, LiteRT-LM OpenCL GPU, same phone | `658` / `617–715` | `23.7` plain, `37.8` with drafter, `50.9` grounded / `22–33` |
 | Qwen4-35B-A3B | North Star (@redp314), Z Fold 8 Hexagon v81 | `12.4` / up to `675` | `8.00` (`G32`), **`10.18`** (`G64`) / `29–35` (`38.5–51.7` MTP) |
 
@@ -891,6 +891,57 @@ The plain block ran second, at a lower median GPU limit (578 MHz against 629–6
 **After this run** one policy bug was fixed: a single inflated timing could switch off copying from the prompt (n-gram) for good. It showed up in a CPU test, not on the phone. In simulation with the phone's timings the fix moves the average speedups by at most 0.01×. It has not been measured on the phone again.
 
 Raw logs: `.local/missions/lfm3-dflash2/phone/raw-final/`; `phone/analyze.py` rebuilds the tables.
+
+### U. Open-source HMX prefill for Gemma 4 E2B (`feature/hexagon-hmx`, `c1ed2a8`, 2026-12-23, S24 Ultra)
+
+What changed: Gemma 4 prefill on the NPU now uses HMX, the Hexagon matrix unit, for the Q4 matmuls in every layer and for attention. It is built with upstream LLVM only, with no vendor SDK. Prefill runs in chunks of 128 tokens (HVX: 32). Decode and speculative verify still run on HVX. If HMX is missing or fails, the work is redone on HVX. `AEGON_HEXAGON_HMX=0` turns it off.
+
+**U1. Speed, cool phone** (official QAT Q4 pack `ec927488`, greedy, 64 new tokens, no drafter, one run each, prefill tok/s):
+
+| Prompt tokens | Vulkan | HVX | HMX | HMX / Vulkan | HMX / HVX | HMX prefill time |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 242 | 496 | 265 | **1,145** | 2.3× | 4.3× | 0.21 s |
+| 727 | 507 | 239 | **1,270** | 2.5× | 5.3× | 0.57 s |
+| 1,861 | 421 | 207 | **1,244** | 3.0× | 6.0× | 1.50 s |
+| 4,236 | 495 | — ¹ | **1,173** | 2.4× | — | 3.61 s |
+| 7,637 | 318 | — ¹ | **1,143** | 3.6× | — ² | 6.68 s |
+| 15,276 ³ | — | 86 | **965** | — | 11.2× | 15.8 s |
+
+¹ Not measured: the adb connection dropped, and on the retry the memory guard refused to load the model because the phone was in use.
+² On the older text-only pack, the same HVX kernels gave 127 tok/s at this length.
+³ Separate run on a warmer phone (36.8–38.1 °C), 48 new tokens.
+
+Decode on the NPU is unchanged: 27.5, 26.6, 24.1, 21.0 and 17.8 tok/s from 242 to 7,637 tokens (HVX prefill: 28.3, 26.4, 24.9 at the first three). Vulkan: 24.2, 25.6, 19.9, 23.2, 23.2.
+
+**Conditions:** unplugged, 29–31% battery, battery sensor 29.6–32.0 °C, thermal status 0 at the start. Order: Vulkan then HMX at each length, HVX last. Vulkan is below its best earlier figure (658 tok/s, section L); against that figure HMX is 1.7–1.9× faster.
+
+**U2. Hot phone** (41.3–42.1 °C, in a pocket, unplugged): HMX prefill was 1,164, 1,175, 1,194, 1,149 and 1,101 tok/s at the same five lengths, so it lost at most 8%. With the QAT drafter, decode was 34.2, 32.4 and 19.8 tok/s at 727, 1,861 and 7,637 tokens. Vulkan was slowed heavily by heat (113–222 tok/s) and is not used for comparison.
+
+**U3. Where the time goes at 7,637 tokens** (old pack, DSP ms, 60 chunks × 35 layers):
+
+| Step | HVX | HMX |
+| :--- | :---: | :---: |
+| Attention | 35,047 | 1,530 |
+| Gate, up and GEGLU | 9,920 | 1,911 |
+| Down | 4,729 | 681 |
+| QKV | 2,884 | 516 |
+| O | 2,490 | 387 |
+| Per-layer embeddings | 1,804 | 349 |
+| **Total** | **56,935** | **5,388** |
+
+The matmul kernel alone (B=128) is 7.2–10.5× faster than the best HVX kernel on the five shapes tested, with a smaller error against exact arithmetic (relative RMS 3.5e-4 to 1.2e-3, HVX 2.5e-3 to 9.8e-3).
+
+**U4. Memory:** peak RSS 1,310–1,317 MiB with HMX, 1,300–1,307 MiB with HVX, 2,642 MiB on Vulkan. With the drafter, 1,427 MiB.
+
+**U5. Correctness**
+- `ORION-9472` was recalled in every run up to 15,276 tokens. The 16K text is identical to HVX.
+- Speculative decoding with the drafter gives the same text as without it at 242, 727 and 1,861 tokens.
+- Ten sessions in a row gave the same text and left no process behind. No DSP crash and no fallback to HVX in any run.
+- 139 real MurBench prompts (115 lookup plans, 24 answers): HMX text equals Vulkan on a PC on 124. The other 15 differ in wording, JSON formatting or an optional field; none is unusable. On the 11 prompts also run on HVX, HMX matched Vulkan 9 times and HVX 7 times. This compares texts; it is not a scored MurBench run.
+
+**U6. Newer compiler:** HMX needs an LLVM newer than release 23.1.8. The new one makes HVX-only prefill about 2% slower on the DSP (1,861 tokens, two runs each), with identical text.
+
+Power was not measured. Raw logs: `.local/missions/hexagon-hmx/phone/`.
 
 ## 2b. Heterogeneous Hybrid (`--backend hybrid`: Adreno 750 Vulkan prefill → Hexagon v75 decode)
 
