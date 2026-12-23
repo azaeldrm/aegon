@@ -14,17 +14,17 @@ enum class PackProfile(
         nativeCode = AegonNative.PACK_PROFILE_Q3_M,
         tag = "q3_m",
         displayLabel = "q3_m",
-        description = "Recommended",
+        description = "Smaller (3-bit mixed)",
     ),
     Q4(
         nativeCode = AegonNative.PACK_PROFILE_Q4,
         tag = "q4",
         displayLabel = "q4",
-        description = "Highest accuracy",
+        description = "Recommended",
     );
 
     companion object {
-        val DEFAULT: PackProfile = Q3_M
+        val DEFAULT: PackProfile = Q4
 
         fun fromNativeCode(code: Int): PackProfile? =
             entries.firstOrNull { it.nativeCode == code }

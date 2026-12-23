@@ -372,7 +372,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         expected_arch_id=2,
         files={
             "q4": "Qwen3.5-2B-q4.aegon",
-            "q3_m": "Qwen3.5-2B-q3_m.aegon",
         },
         drafter=DrafterSpec(
             kind="qwen_mtp",
@@ -427,7 +426,6 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         expected_arch_id=2,
         files={
             "q4": "Qwen3.5-4B-q4.aegon",
-            "q3_m": "Qwen3.5-4B-q3_m.aegon",
         },
         drafter=DrafterSpec(
             kind="qwen_mtp",
@@ -466,8 +464,7 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
             repo="google/gemma-4-E2B-it-qat-q4_0-unquantized",
             description=(
                 "official Google 4-bit QAT safetensors "
-                "(`google/gemma-4-E2B-it-qat-q4_0-unquantized`, Apache-2.0) for `q4`, "
-                "and official BF16 safetensors (`google/gemma-4-E2B-it`) for `q3_m`"
+                "(`google/gemma-4-E2B-it-qat-q4_0-unquantized`, Apache-2.0)"
             ),
             revision="6befbaca7398925921802abd1f277b495b78b738",
         ),
@@ -481,17 +478,16 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         expected_arch_id=1,
         files={
             "q4": "gemma-4-E2B-it-q4.aegon",
-            "q3_m": "gemma-4-E2B-it-q3_m.aegon",
         },
         drafter=DrafterSpec(
             kind="gemma_assistant",
             config_relpath="drafter/config.json",
             weights_relpath="drafter/model.safetensors",
-            upstream_repo="google/gemma-4-E2B-it-assistant",
+            upstream_repo="google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant",
             description=(
-                "Official Gemma 4 E2B speculative assistant drafter from "
-                "`google/gemma-4-E2B-it-assistant` (`drafter/config.json` + "
-                "`drafter/model.safetensors`)."
+                "Official Google Gemma 4 E2B QAT speculative assistant drafter from "
+                "`google/gemma-4-E2B-it-qat-q4_0-unquantized-assistant` (`drafter/config.json` + "
+                "`drafter/model.safetensors`, Apache-2.0)."
             ),
         ),
         vision=VisionSpec(
@@ -518,11 +514,14 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         upstream_revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
         weights_source=WeightsSource(
             kind="bf16_safetensors",
-            repo="google/gemma-4-E4B-it",
-            description="official upstream BF16 safetensors (`google/gemma-4-E4B-it`)",
-            revision="4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+            repo="google/gemma-4-E4B-it-qat-q4_0-unquantized",
+            description=(
+                "official Google 4-bit QAT safetensors "
+                "(`google/gemma-4-E4B-it-qat-q4_0-unquantized`, Apache-2.0)"
+            ),
+            revision="476025a01dbf99361c062bbeca3d6a76bb4c4566",
         ),
-        local_hf_dirs=("gemma-4-E4B-it",),
+        local_hf_dirs=("gemma-4-E4B-it-qat-q4_0-unquantized", "gemma-4-E4B-it"),
         license=APACHE_2_0,
         has_upstream_license_file=False,
         arch_blurb=(
@@ -532,23 +531,22 @@ MODEL_REGISTRY: tuple[ModelEntry, ...] = (
         expected_arch_id=1,
         files={
             "q4": "gemma-4-E4B-it-q4.aegon",
-            "q3_m": "gemma-4-E4B-it-q3_m.aegon",
         },
         drafter=DrafterSpec(
             kind="gemma_assistant",
             config_relpath="drafter/config.json",
             weights_relpath="drafter/model.safetensors",
-            upstream_repo="google/gemma-4-E4B-it-assistant",
+            upstream_repo="google/gemma-4-E4B-it-qat-q4_0-unquantized-assistant",
             description=(
-                "Official Gemma 4 E4B speculative assistant drafter from "
-                "`google/gemma-4-E4B-it-assistant` (`drafter/config.json` + "
-                "`drafter/model.safetensors`)."
+                "Official Google Gemma 4 E4B QAT speculative assistant drafter from "
+                "`google/gemma-4-E4B-it-qat-q4_0-unquantized-assistant` (`drafter/config.json` + "
+                "`drafter/model.safetensors`, Apache-2.0)."
             ),
         ),
         vision=VisionSpec(
-            mmproj_upstream_repo="unsloth/gemma-4-E4B-it-GGUF",
-            mmproj_file="mmproj-F16.gguf",
-            mmproj_sha256="ddf46c21d7078e95338cfc22306b19b276a29a5ad089023449dd54d4b6170a51",
+            mmproj_upstream_repo="google/gemma-4-E4B-it-qat-q4_0-gguf",
+            mmproj_file="gemma-4-E4B-it-mmproj.gguf",
+            mmproj_sha256="7498a37cb619e55f2fcf87eb931f56e99389ed6d432e4c5c66110694c0d65578",
         ),
         backends=("vulkan", "hexagon", "hybrid"),
         backend_notes=None,

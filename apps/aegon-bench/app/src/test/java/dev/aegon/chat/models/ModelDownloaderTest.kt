@@ -695,18 +695,27 @@ class ModelDownloaderTest {
     assertEquals(drafter.configExpectedBytes + 50_000L, combined.single().partBytes)
     assertEquals(preset.totalDownloadBytes, combined.single().expectedBytes)
 
-    // If the sibling profile artifact (q4.aegon) has a .part file in progress sharing the same
-    // drafterId, clearCompanionDownload for q3_m.aegon must keep staging.
-    val q4Artifact = requireNotNull(preset.artifacts[dev.aegon.chat.engine.PackProfile.Q4])
-    val q4Part = File(modelsDir, "${q4Artifact.fileName}${ModelDownloader.PART_SUFFIX}").apply {
+    // If a sibling profile artifact (q3_m.aegon) has a .part file in progress sharing the same
+    // drafterId, clearCompanionDownload for q4.aegon must keep staging.
+    val siblingArtifact = PrebuiltArtifact(
+      profile = dev.aegon.chat.engine.PackProfile.Q3_M,
+      fileName = "Qwen3.5-2B-q3_m.aegon",
+      url = "${Wave1Artifacts.ORG_BASE_URL}/Qwen3.5-2B-aegon/resolve/main/Qwen3.5-2B-q3_m.aegon",
+      sizeBytes = 1_635_290_368L,
+      sha256 = "a735f6281805bb6ccd94c13b0a70ed24629ecbae1ce2616a3ca6979ca83f4351",
+    )
+    val twoProfileCatalog = listOf(
+      preset.copy(artifacts = preset.artifacts + (dev.aegon.chat.engine.PackProfile.Q3_M to siblingArtifact)),
+    )
+    val siblingPart = File(modelsDir, "${siblingArtifact.fileName}${ModelDownloader.PART_SUFFIX}").apply {
       writeBytes(ByteArray(16))
     }
-    downloader.clearCompanionDownload(preset.fileName)
+    downloader.clearCompanionDownload(preset.fileName, catalog = twoProfileCatalog)
     assertTrue("Shared staging must not be deleted while sibling profile download needs it", stage.exists())
 
     // Once sibling download is gone, clearCompanionDownload cleans up staging completely.
-    assertTrue(q4Part.delete())
-    downloader.clearCompanionDownload(preset.fileName)
+    assertTrue(siblingPart.delete())
+    downloader.clearCompanionDownload(preset.fileName, catalog = twoProfileCatalog)
     assertFalse("Unshared staging must be deleted on discard", stage.exists())
   }
 

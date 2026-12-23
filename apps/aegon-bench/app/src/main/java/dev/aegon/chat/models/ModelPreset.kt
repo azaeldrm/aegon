@@ -150,7 +150,7 @@ data class ModelPreset(
  * Single table of Wave 1 prebuilt `.aegon` artifact sizes and SHA-256 digests published under
  * `https://huggingface.co/AegonInfer/<repo>/resolve/main/<file>`.
  *
- * All 12 `.aegon` archives and 10 companion drafter files hold verified exact byte counts and
+ * All 8 `.aegon` archives and 10 companion drafter files hold verified exact byte counts and
  * SHA-256 digests from `/srv/data/models/aegon/packs/hf-wave1/`.
  */
 object Wave1Artifacts {
@@ -176,38 +176,22 @@ object Wave1Artifacts {
     sha256 = "fb5409602a4e8d2906842f448a4682003b24f8d419e641d1b75902338179a2a8",
   )
 
-  // --- Qwen3.5 & Gemma 4 BF16 `.aegon` packs (embedded vision, verified exact digests) ---
-  val QWEN_35_2B_Q3_M = FileDigest(
-    bytes = 1_635_290_368L,
-    sha256 = "a735f6281805bb6ccd94c13b0a70ed24629ecbae1ce2616a3ca6979ca83f4351",
-  )
+  // --- Qwen3.5 & Gemma 4 Q4 `.aegon` packs (embedded vision, verified exact digests) ---
   val QWEN_35_2B_Q4 = FileDigest(
     bytes = 1_734_380_800L,
     sha256 = "1a9d491c99370848901b728df9f2d71c00ffec6a4cb3ffa90cd20a05bd35791d",
-  )
-  val QWEN_35_4B_Q3_M = FileDigest(
-    bytes = 2_800_104_448L,
-    sha256 = "0115d7d0c345786d9222b92ef56dcfc92bb411eee5de70d0ecc2db8f4e42eba0",
   )
   val QWEN_35_4B_Q4 = FileDigest(
     bytes = 3_056_677_888L,
     sha256 = "16fe96c39b6869fe50547e9a3f61ea86dfa22dc7dde703a632128ab94c6432a9",
   )
-  val GEMMA_4_E2B_Q3_M = FileDigest(
-    bytes = 2_774_039_296L,
-    sha256 = "80c5a42b1e908975634a0a46b2f27b289451171c0d2c2199f303b164f3ca5e9b",
-  )
   val GEMMA_4_E2B_Q4 = FileDigest(
     bytes = 2_952_169_344L,
     sha256 = "ec927488dc9b6107f8c76b445edcbe60cec218f45a0bda723aefc0254b18d299",
   )
-  val GEMMA_4_E4B_Q3_M = FileDigest(
-    bytes = 4_164_508_288L,
-    sha256 = "69f6330f0a08c6c4d2319fc4ea99a81573b080743bcf9e3672c7ba4db674fbf2",
-  )
   val GEMMA_4_E4B_Q4 = FileDigest(
-    bytes = 4_547_893_888L,
-    sha256 = "298e73ba19539396713af67d1385a42b42caa58f1810d63eceb45dcefeab8aa3",
+    bytes = 4_549_076_608L,
+    sha256 = "a6cec0c4d144ee0f3e5986dbec13d314eb88e8b2de5043343a9cddc5b4241fea",
   )
 
   // --- Direct-file companion drafters (exact bytes & SHA-256 verified via sha256sum) ---
@@ -239,20 +223,20 @@ object Wave1Artifacts {
     sha256 = "7e42172e7451bc3a522d986eb15fac88780dc7f7c4c8832dd5844603b590ee35",
   )
   val GEMMA_4_E2B_DRAFTER_CONFIG = FileDigest(
-    bytes = 2_315L,
-    sha256 = "7f42f559a6a69ffaeaf6b61a1ece3a562a2ed5ad00b8d30f16917ba5ab1bcbe9",
+    bytes = 2_356L,
+    sha256 = "5d01e9f3f8e969aa8147201a26e849c05446c7c746fa918101ed0622b201db15",
   )
   val GEMMA_4_E2B_DRAFTER_WEIGHTS = FileDigest(
     bytes = 157_565_344L,
-    sha256 = "93682eb1c97639d18f007704dc880bd74cbe530adaf7b1bb561213863fdad2a6",
+    sha256 = "28b11aa1fef73e655107984e0024ed1b149df4b8b36dcb95f27cca603eabc960",
   )
   val GEMMA_4_E4B_DRAFTER_CONFIG = FileDigest(
-    bytes = 2_315L,
-    sha256 = "13cdf5418e5a89cf951717a953cd11cef4e5c2743c4767e9e5dd72802954f822",
+    bytes = 2_356L,
+    sha256 = "190a55c13f78f2634134a2a9dfc75a58489bc14513d767a16a20272d7fadbbae",
   )
   val GEMMA_4_E4B_DRAFTER_WEIGHTS = FileDigest(
     bytes = 159_138_208L,
-    sha256 = "12875062fc25c51e8fa9b62abd2de7ad48b7d63f8559d5d604fbd5a3d6bcff16",
+    sha256 = "9d0e2053067590cae9a8f4fcc57eefbe20dff90599360458ebd451e5cb5c947d",
   )
 
   fun fileUrl(repo: String, path: String): String = "$ORG_BASE_URL/$repo/resolve/main/$path"
@@ -377,12 +361,6 @@ object ModelCatalog {
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "Qwen3.5-2B-aegon",
-        profile = PackProfile.Q3_M,
-        fileName = "Qwen3.5-2B-q3_m.aegon",
-        digest = Wave1Artifacts.QWEN_35_2B_Q3_M,
-      ),
-      Wave1Artifacts.artifact(
-        repo = "Qwen3.5-2B-aegon",
         profile = PackProfile.Q4,
         fileName = "Qwen3.5-2B-q4.aegon",
         digest = Wave1Artifacts.QWEN_35_2B_Q4,
@@ -421,12 +399,6 @@ object ModelCatalog {
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "gemma-4-E2B-it-aegon",
-        profile = PackProfile.Q3_M,
-        fileName = "gemma-4-E2B-it-q3_m.aegon",
-        digest = Wave1Artifacts.GEMMA_4_E2B_Q3_M,
-      ),
-      Wave1Artifacts.artifact(
-        repo = "gemma-4-E2B-it-aegon",
         profile = PackProfile.Q4,
         fileName = "gemma-4-E2B-it-q4.aegon",
         digest = Wave1Artifacts.GEMMA_4_E2B_Q4,
@@ -450,12 +422,6 @@ object ModelCatalog {
     artifacts = listOf(
       Wave1Artifacts.artifact(
         repo = "Qwen3.5-4B-aegon",
-        profile = PackProfile.Q3_M,
-        fileName = "Qwen3.5-4B-q3_m.aegon",
-        digest = Wave1Artifacts.QWEN_35_4B_Q3_M,
-      ),
-      Wave1Artifacts.artifact(
-        repo = "Qwen3.5-4B-aegon",
         profile = PackProfile.Q4,
         fileName = "Qwen3.5-4B-q4.aegon",
         digest = Wave1Artifacts.QWEN_35_4B_Q4,
@@ -477,12 +443,6 @@ object ModelCatalog {
     hasEmbeddedVision = true,
     kvBytesPerToken = 16_384L, // 4 non-shared full layers * 2 * 2 kv * 512 global_hd * 2 B
     artifacts = listOf(
-      Wave1Artifacts.artifact(
-        repo = "gemma-4-E4B-it-aegon",
-        profile = PackProfile.Q3_M,
-        fileName = "gemma-4-E4B-it-q3_m.aegon",
-        digest = Wave1Artifacts.GEMMA_4_E4B_Q3_M,
-      ),
       Wave1Artifacts.artifact(
         repo = "gemma-4-E4B-it-aegon",
         profile = PackProfile.Q4,

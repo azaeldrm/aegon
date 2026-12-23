@@ -34,7 +34,7 @@ class SettingsStoreTest {
     assertTrue(settings.speculativeDecoding)
     assertEquals(ChatTemplateFamily.AUTO, settings.chatTemplate)
     assertEquals("", settings.systemPrompt)
-    assertEquals(PackProfile.Q3_M, settings.profile)
+    assertEquals(PackProfile.Q4, settings.profile)
     assertNull(settings.activeModelId)
     assertEquals(AppSettings.DEFAULT_LOCAL_SERVER_PORT, settings.localServerPort)
   }
@@ -150,10 +150,10 @@ class SettingsStoreTest {
   @Test
   fun legacyKeepRawAndQ3SChoicesMigrateToDefaultProfile() {
     val keepRaw = mutablePreferencesOf(SettingsKeys.DOWNLOAD_PACK_CHOICE to "KEEP_RAW")
-    assertEquals(PackProfile.Q3_M, SettingsMapper.fromPreferences(keepRaw).profile)
+    assertEquals(PackProfile.Q4, SettingsMapper.fromPreferences(keepRaw).profile)
 
     val q3s = mutablePreferencesOf(SettingsKeys.DOWNLOAD_PACK_CHOICE to "Q3_S")
-    assertEquals(PackProfile.Q3_M, SettingsMapper.fromPreferences(q3s).profile)
+    assertEquals(PackProfile.Q4, SettingsMapper.fromPreferences(q3s).profile)
   }
 
   @Test

@@ -186,14 +186,15 @@ class ModelUrlValidatorTest {
       }
     }
 
-    // Qwen & Gemma: Q3_M + Q4, embedded vision, direct drafter
+    // Qwen & Gemma: Q4-only, embedded vision, direct drafter
     for (preset in listOf(
       ModelCatalog.QWEN_35_2B,
       ModelCatalog.QWEN_35_4B,
       ModelCatalog.GEMMA_4_E2B,
       ModelCatalog.GEMMA_4_E4B,
     )) {
-      assertEquals(setOf(PackProfile.Q3_M, PackProfile.Q4), preset.artifacts.keys)
+      assertEquals(setOf(PackProfile.Q4), preset.artifacts.keys)
+      assertEquals(PackProfile.Q4, preset.resolveProfile(PackProfile.Q3_M))
       assertTrue("${preset.id} must have embedded vision", preset.hasEmbeddedVision)
       assertTrue("${preset.id} supportsVision", preset.supportsVision)
       assertNotNull("${preset.id} must have drafter", preset.drafter)

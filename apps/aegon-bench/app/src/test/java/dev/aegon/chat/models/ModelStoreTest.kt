@@ -35,7 +35,7 @@ class ModelStoreTest {
 
   @Test
   fun listsAegonFilesOnlyAndSafelyIgnoresLegacyGgufPartAndSidecars() {
-    File(modelsDir, "gemma-4-E2B-it-q3_m.aegon").writeBytes(ByteArray(512))
+    File(modelsDir, "gemma-4-E2B-it-q4.aegon").writeBytes(ByteArray(512))
     File(modelsDir, "Qwen4-35B-A3B-Q2_G32.aegon").writeBytes(ByteArray(2048))
     // Legacy GGUF files and sidecars on disk must be silently ignored without crashing:
     File(modelsDir, "gemma-4-E2B-it-Q4_K_M.gguf").writeBytes(ByteArray(1024))
@@ -50,11 +50,11 @@ class ModelStoreTest {
     assertEquals(2, installed.size)
 
     val byName = installed.associateBy { it.fileName }
-    val aegon = byName["gemma-4-E2B-it-q3_m.aegon"]!!
+    val aegon = byName["gemma-4-E2B-it-q4.aegon"]!!
     assertEquals(ModelFormat.AEGON, aegon.format)
     assertEquals(512L, aegon.sizeBytes)
     assertEquals("Gemma 4 E2B", aegon.familyLabel)
-    assertEquals("q3_m", aegon.quantTag)
+    assertEquals("q4", aegon.quantTag)
     assertEquals(ModelCatalog.GEMMA_4_E2B.id, aegon.presetId)
 
     val moe = byName["Qwen4-35B-A3B-Q2_G32.aegon"]!!

@@ -49,7 +49,7 @@ class BackendAndPackProfileTest {
   @Test
   fun packProfileExposesOnlyPrebuiltCatalogProfilesAndMigratesLegacyStoredValues() {
     assertEquals(listOf(PackProfile.Q3_M, PackProfile.Q4), PackProfile.entries)
-    assertEquals(PackProfile.Q3_M, PackProfile.DEFAULT)
+    assertEquals(PackProfile.Q4, PackProfile.DEFAULT)
 
     assertEquals(0, PackProfile.Q4.nativeCode)
     assertEquals(1, PackProfile.Q3_M.nativeCode)
