@@ -1,6 +1,7 @@
 //! Vision encoder configuration and weights, read from an `mmproj` GGUF or from an `.aegon` file
 //! that embeds one. Tensor names are the GGUF names (`v.*`, `mm.*`) in both containers.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use crate::format::{AegonFile, DType};
 use crate::gguf::{GgmlType, GgufFile};
 use crate::gguf_quant::dequantize_gguf_row;
 use crate::json::{JsonValue, parse_json};
-use crate::quant::f16_to_f32;
+use crate::quant::{bf16_to_f32, f16_to_f32, f32_to_f16};
 use crate::weights::WeightSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,9 +171,15 @@ impl VisionConfig {
     }
 }
 
+/// Image encoder tensors; audio ones are left out.
+fn is_encoder_tensor(name: &str) -> bool {
+    name.starts_with("v.") || (name.starts_with("mm.") && !name.starts_with("mm.a."))
+}
+
 #[derive(Clone)]
 enum Source {
-    Gguf(Arc<GgufFile>),
+    /// The file, and its BF16 encoder tensors converted to F16 (Google ships them as BF16; the engines read F16).
+    Gguf(Arc<GgufFile>, Arc<HashMap<String, Vec<u8>>>),
     Aegon(Arc<AegonFile>),
 }
 
@@ -187,7 +194,14 @@ impl VisionWeights {
     /// Open an `mmproj` GGUF.
     pub fn open_gguf(path: &Path) -> Result<Self, String> {
         let g = GgufFile::open(path)?;
-        Ok(Self { cfg: VisionConfig::from_gguf(&g)?, source: Source::Gguf(Arc::new(g)) })
+        let cfg = VisionConfig::from_gguf(&g)?;
+        let mut halves = HashMap::new();
+        for t in g.tensors.iter().filter(|t| t.ggml_type == GgmlType::BF16 && is_encoder_tensor(&t.name)) {
+            let half = g.tensor(&t.name)?.1.chunks_exact(2);
+            let half = half.flat_map(|c| f32_to_f16(bf16_to_f32(u16::from_le_bytes([c[0], c[1]]))).to_le_bytes());
+            halves.insert(t.name.clone(), half.collect());
+        }
+        Ok(Self { cfg, source: Source::Gguf(Arc::new(g), Arc::new(halves)) })
     }
 
     /// The encoder embedded in a loaded model, or `None` when the model is text-only.
@@ -202,7 +216,7 @@ impl VisionWeights {
 
     pub fn has_tensor(&self, name: &str) -> bool {
         match &self.source {
-            Source::Gguf(g) => g.has_tensor(name),
+            Source::Gguf(g, _) => g.has_tensor(name),
             Source::Aegon(f) => f.has_tensor(name),
         }
     }
@@ -210,7 +224,7 @@ impl VisionWeights {
     /// Dimensions with the fastest-varying one first (GGUF order) in both containers.
     pub fn dims(&self, name: &str) -> Result<Vec<usize>, String> {
         Ok(match &self.source {
-            Source::Gguf(g) => g.tensor(name)?.0.dims.iter().map(|&d| d as usize).collect(),
+            Source::Gguf(g, _) => g.tensor(name)?.0.dims.iter().map(|&d| d as usize).collect(),
             Source::Aegon(f) => {
                 let e = f.tensor(name)?.0;
                 e.shape[..e.ndim as usize].iter().map(|&d| d as usize).collect()
@@ -221,8 +235,11 @@ impl VisionWeights {
     /// Raw little-endian bytes and whether they are F16 (`true`) or F32 (`false`).
     pub fn raw(&self, name: &str) -> Result<(&[u8], bool), String> {
         match &self.source {
-            Source::Gguf(g) => {
+            Source::Gguf(g, halves) => {
                 let (info, bytes) = g.tensor(name)?;
+                if let Some(half) = halves.get(name) {
+                    return Ok((half, true));
+                }
                 match info.ggml_type {
                     GgmlType::F16 => Ok((bytes, true)),
                     GgmlType::F32 => Ok((bytes, false)),
@@ -241,7 +258,7 @@ impl VisionWeights {
     }
 
     pub fn tensor_f32(&self, name: &str) -> Result<Vec<f32>, String> {
-        if let Source::Gguf(g) = &self.source {
+        if let Source::Gguf(g, _) = &self.source {
             let (info, bytes) = g.tensor(name)?;
             let mut out = vec![0.0; info.dims.iter().product::<u64>() as usize];
             dequantize_gguf_row(info.ggml_type, bytes, &mut out)?;
@@ -271,11 +288,11 @@ impl VisionWeights {
     /// Every encoder tensor, in file order (audio tensors are left out).
     pub fn tensor_names(&self) -> Vec<String> {
         let all: Vec<&str> = match &self.source {
-            Source::Gguf(g) => g.tensors.iter().map(|t| t.name.as_str()).collect(),
+            Source::Gguf(g, _) => g.tensors.iter().map(|t| t.name.as_str()).collect(),
             Source::Aegon(f) => f.tensors.iter().map(|t| t.name.as_str()).collect(),
         };
         all.into_iter()
-            .filter(|n| n.starts_with("v.") || (n.starts_with("mm.") && !n.starts_with("mm.a.")))
+            .filter(|n| is_encoder_tensor(n))
             .map(str::to_string)
             .collect()
     }

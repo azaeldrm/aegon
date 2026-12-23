@@ -7324,6 +7324,13 @@ mod tests {
             self.tensors.push((name.to_string(), dims.to_vec(), 1u32, data));
         }
 
+        fn add_bf16_tensor(&mut self, name: &str, dims: &[u64], seed: u32) {
+            let n = dims.iter().product::<u64>() as u32;
+            let v = |i: u32| (i.wrapping_add(seed) as f32 * 0.17).cos() * 0.5;
+            let data = (0..n).flat_map(|i| f32_to_bf16(v(i)).to_le_bytes()).collect();
+            self.tensors.push((name.to_string(), dims.to_vec(), 30u32, data));
+        }
+
         fn write_to(&self, path: &Path) {
             use std::io::Write;
             let align = 32usize;
@@ -7911,7 +7918,7 @@ mod tests {
         }
         b.add_f16_tensor("mm.input_projection.weight", &[64, out_dim as u64], 10);
         b.add_f32_tensor("v.blk.0.ln1.weight", &[64], 11);
-        b.add_f16_tensor("v.blk.0.attn_q.weight", &[64, 64], 12);
+        b.add_bf16_tensor("v.blk.0.attn_q.weight", &[64, 64], 12); // Google's own mmproj files are BF16
         b.add_f16_tensor("v.patch_embd.weight", &[16, 16, 3, 64], 13);
         let pos_dims: &[u64] = if projector == "gemma4v" { &[64, 8, 2] } else { &[64, 16] };
         if pos_overflow {
@@ -7985,6 +7992,7 @@ mod tests {
                 assert!(max_err < 1e-3 * max_abs);
             } else {
                 assert_eq!(packed_vw.raw(&name).unwrap(), src_vw.raw(&name).unwrap(), "{name}");
+                assert_eq!(packed_vw.tensor_f32(&name).unwrap(), src_vw.tensor_f32(&name).unwrap(), "{name}");
             }
         }
 

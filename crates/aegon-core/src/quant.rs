@@ -126,6 +126,9 @@ pub fn quantize_row_q4_g32(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u16
 
 /// Quantize a single row of `cols` f32 values into Q4_G32 with MSE-optimal scale clipping
 /// (grid search over scale multipliers `0.65..=1.05` in 0.05 steps, consistent with stored f16 scale).
+///
+/// The search also tries `max / 8`: weights trained for 4 bits (QAT) already sit on a `max / 7` or `max / 8`
+/// grid (the largest weight is code +7 or -8), so those two scales store them without loss.
 pub fn quantize_row_q4_g32_mse(src: &[f32], qs_row: &mut [u8], scales_row: &mut [u16]) {
     let cols = src.len();
     debug_assert_eq!(cols % 32, 0);
@@ -152,8 +155,7 @@ pub fn quantize_row_q4_g32_mse(src: &[f32], qs_row: &mut [u8], scales_row: &mut 
         let mut best_h = f32_to_f16(base_s);
         let mut best_s = f16_to_f32(best_h);
         let mut best_err = f32::INFINITY;
-        for k in 13..=21 {
-            let cand = (k as f32 * 0.05) * base_s;
+        for cand in (13..=21).map(|k| (k as f32 * 0.05) * base_s).chain([amax / 8.0]) {
             let h = f32_to_f16(cand);
             let s = f16_to_f32(h);
             if s <= 0.0 {
@@ -884,6 +886,21 @@ mod tests {
             let h = f32_to_f16(v);
             let r = f16_to_f32(h);
             assert!((v - r).abs() <= v.abs() * 1e-3 + 1e-6, "v={v} r={r}");
+        }
+    }
+
+    /// Weights trained for 4 bits sit on a grid whose extreme is code +7 or -8; clipping must find it.
+    #[test]
+    fn q4_g32_mse_stores_qat_weights_without_loss() {
+        for (lo, hi) in [(-7i32, 7i32), (-8, 7), (-8, 5)] {
+            let step = 0.0123f32;
+            let src: Vec<f32> = (0..32).map(|i| (lo + i * 5 % (hi - lo + 1)) as f32 * step).collect();
+            let (mut qs, mut sc, mut out) = ([0u8; 16], [0u16; 1], [0.0f32; 32]);
+            quantize_row_q4_g32_mse(&src, &mut qs, &mut sc);
+            dequantize_row_q4_g32(&qs, &sc[0].to_le_bytes(), &mut out);
+            for (a, b) in src.iter().zip(&out) {
+                assert!((a - b).abs() < 1e-3 * step * 8.0, "{lo}..{hi}: {a} vs {b}");
+            }
         }
     }
 
